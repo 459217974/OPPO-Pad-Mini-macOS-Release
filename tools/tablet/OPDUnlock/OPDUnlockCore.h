@@ -1300,4 +1300,74 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// AuthorizationDB Backup Planning (Zero Apple-Framework Dependencies)
+// -----------------------------------------------------------------------------
+// enableAuthDb() replaces loginwindow:login with OPDUnlockPlugin:pin in
+// system.login.console, and restore_authdb.sh rolls system.login.console +
+// system.login.screensaver back from pristine backups. Historically NOTHING in
+// the shipped install path created those backups, so a first-time
+// `opd-unlock-ctl enable-authdb` failed with "Missing backup
+// system.login.console.plist" (reproduced on macOS 27.3 / OPD2515, 2026-12).
+// These pure helpers decide, from the on-disk backup state and the CURRENT
+// authdb blob, whether the caller may snapshot the live rights as the pristine
+// restore point. The I/O + plist validation lives in OPDUnlockSystem.h.
+
+// Exact XML <string> element for a mechanism token, e.g.
+//   <string>loginwindow:login</string>
+// Matching the full element (not the bare token) avoids prefix collisions such
+// as "loginwindow:login-extra" or "loginwindow:login,privileged" (the latter is
+// a different mechanism and must not count as the stock login mechanism).
+inline std::string authDbMechanismElement(const std::string &mechanism) {
+    return "<string>" + mechanism + "</string>";
+}
+
+inline bool authDbPlistContainsMechanism(const std::string &plistText,
+                                         const std::string &mechanism) {
+    if (mechanism.empty()) return false;
+    return plistText.find(authDbMechanismElement(mechanism)) != std::string::npos;
+}
+
+enum class AuthDbBackupAction {
+    UseExistingBackup,      // A backup already exists: it is the pristine restore
+                            // point and MUST never be overwritten.
+    CreateFromCurrent,      // No backup, but the current authdb still carries the
+                            // stock login mechanism -> safe to snapshot.
+    RefuseAlreadyModified,  // No backup and the stock mechanism is gone (the plugin
+                            // is already installed): snapshotting would freeze the
+                            // modified DB as the "pristine" restore point.
+    InvalidCurrent,         // The current authdb blob is empty/unrecognizable.
+};
+
+struct AuthDbBackupPlan {
+    AuthDbBackupAction action = AuthDbBackupAction::InvalidCurrent;
+    const char *reason = nullptr;
+};
+
+// Pure decision for the system.login.console backup. `backupExists` reflects
+// the on-disk pristine backup; `currentConsolePlist` is the verbatim output of
+// `security authorizationdb read system.login.console`.
+inline AuthDbBackupPlan planConsoleBackup(bool backupExists,
+                                           const std::string &currentConsolePlist,
+                                           const std::string &stockMechanism,
+                                           const std::string &pluginMechanism) {
+    if (backupExists) {
+        return {AuthDbBackupAction::UseExistingBackup, "pristine backup already present"};
+    }
+    if (currentConsolePlist.empty()) {
+        return {AuthDbBackupAction::InvalidCurrent,
+                "current system.login.console read returned empty"};
+    }
+    if (authDbPlistContainsMechanism(currentConsolePlist, stockMechanism)) {
+        return {AuthDbBackupAction::CreateFromCurrent,
+                "stock login mechanism present; snapshot current authdb as pristine"};
+    }
+    if (authDbPlistContainsMechanism(currentConsolePlist, pluginMechanism)) {
+        return {AuthDbBackupAction::RefuseAlreadyModified,
+                "current authdb already carries the plugin mechanism but no pristine backup exists"};
+    }
+    return {AuthDbBackupAction::InvalidCurrent,
+            "stock login mechanism absent from current authdb"};
+}
+
 } // namespace opd_unlock

@@ -149,6 +149,30 @@ echo macos | sudo -S sh -c '
   chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
   chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
 
+  # Pristine AuthorizationDB backups required by `enable-authdb` and
+  # restore_authdb.sh. Snapshot the live stock rights only when absent so an
+  # existing restore point is never overwritten. (enableAuthDb also self-heals
+  # missing backups for kit/manual installs.)
+  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  for right in system.login.console system.login.screensaver; do
+    bak="/Library/Application Support/org.unixnu.OPDUnlock/backup/$right.plist"
+    if [ ! -f "$bak" ]; then
+      /usr/bin/security authorizationdb read "$right" > "$bak.tmp"
+      # Never freeze an already-plugin-modified console DB as the "pristine"
+      # restore point; enableAuthDb() reports the explicit refusal.
+      if [ "$right" = "system.login.console" ] && ! grep -q "loginwindow:login" "$bak.tmp"; then
+        rm -f "$bak.tmp"
+        echo "WARN: $right already lacks loginwindow:login; skipped pristine backup" >&2
+        continue
+      fi
+      mv "$bak.tmp" "$bak"
+      chmod 0600 "$bak"
+      chown root:wheel "$bak"
+    fi
+  done
+
   rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
   cp -R /tmp/opd_unlock_stage/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
   chown -R root:wheel /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
