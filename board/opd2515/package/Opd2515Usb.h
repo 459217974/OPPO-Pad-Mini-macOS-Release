@@ -30,6 +30,11 @@ int opd2515_usb_is_own_bus(void);
 int opd2515_usb_is_ufp_or_dp_active(void);
 int opd2515_usb_is_ss_host_active(void);
 
+// System sleep: stop the device controller so that its clocks may stop, and set the port up again afterwards.
+// 1: stopped; 0: left alone (the port hosts a device, or is changing over).
+int opd2515_usb_system_sleep(void);
+void opd2515_usb_system_wake(void);
+
 // BATTMGR (owner=0x800a) notification & SOCCP reply hooks called by Opd2515Battery.cpp.
 void opd2515_usb_on_battmgr_notif(uint32_t code);
 void opd2515_usb_on_battmgr_soccp(uint32_t op, uint32_t prop, int32_t val, int32_t res);

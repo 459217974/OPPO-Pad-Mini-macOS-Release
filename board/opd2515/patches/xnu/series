@@ -37,3 +37,6 @@
 0040-opd2515-necp-standalone-signing-identifier.patch
 0041-opd2515-vmm-hide-1024-and-space-escape.patch
 0042-opd2515-hide-zero-cpu-frequency-sysctls.patch
+0043-opd2515-s2idle-core.patch
+0044-opd2515-ufs-hibern8.patch
+0045-opd2515-system-sleep.patch

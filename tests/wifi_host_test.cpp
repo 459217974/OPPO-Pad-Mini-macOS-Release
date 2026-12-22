@@ -264,6 +264,13 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(buf + 0x0cu) == (uint32_t('C') | (uint32_t('N') << 8)));
     assert(buildWmiPdevSetAntennaModeCmd(buf, 0u, 2u, 2u) == 0x0cu);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x02050008u && opd2515_wmi::rdLe32(buf + 0x08u) == 0x00020002u);
+    assert(buildWmiWowWakeEventsCmd(buf, 0u, true, kWowStaWakeEvents) == 0x10u);
+    assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0089000cu && opd2515_wmi::rdLe32(buf + 0x0cu) == 0x535u);
+    assert(buildWmiHwDataFilterCmd(buf, 0u, true) == 0x10u);
+    assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x026c000cu && opd2515_wmi::rdLe32(buf + 0x08u) == 1u);
+    assert(buildWmiWowEnableCmd(buf, 0u, 0u) == 0x10u);
+    assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0077000cu && opd2515_wmi::rdLe32(buf + 0x04u) == 1u);
+    assert(opd2515_wmi::rdLe32(buf + 0x08u) == 0u && opd2515_wmi::rdLe32(buf + 0x0cu) == 0u);
     assert(buildWmiWowHostWakeupCmd(buf, false) == 0x08u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x00780004u && opd2515_wmi::rdLe32(buf + 0x04u) == 0u);
     assert(buildWmiPdevSetBaseMacaddrCmd(buf, 0u, mac) == 0x10u);

@@ -11,7 +11,8 @@
 //       * Volume Down: PM8550  SID 1, pinctrl@8800 gpio6 (PPID 0x18d), INT_RT_STS(0x10) bit 0 (active LOW)
 //
 // Read-Only Bus Architecture:
-//   - NEVER touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
+//   - Polling never touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
+//     Only opd2515_buttons_wake_arm/ack/disarm() do, for the power key while the system is frozen.
 //   - Uses ONLY the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL).
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
 //   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
@@ -84,6 +85,8 @@ enum PwrMode : uint32_t {
 };
 volatile uint32_t gScreenOff = 0;
 volatile uint64_t gScreenOffSinceAbs = 0ULL;
+volatile uint64_t gScreenOnSinceAbs = 0ULL;
+volatile uint64_t gWakeTapUntilAbs = 0ULL; // a power-key release before this belongs to the press that ended system sleep
 IOLock *gScreenLock = nullptr;
 volatile uint32_t gSavedKeepalive = 45u;
 
@@ -292,6 +295,7 @@ void applyScreenOffState(bool wantOff, const char *reason) {
     } else {
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
         opd2515_dpu_set_panel_sleep(0);
+        __atomic_store_n(&gScreenOnSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
         opd2515_touch_set_sleep(0);
@@ -351,7 +355,8 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
             uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
             if (pm == kPwrToggle) {
                 bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
-                applyScreenOffState(!wasOff, "btn");
+                const bool wakeTap = mach_absolute_time() < __atomic_exchange_n(&gWakeTapUntilAbs, 0ULL, __ATOMIC_ACQ_REL);
+                applyScreenOffState(!wasOff && !wakeTap, "btn");
             } else if (pm == kPwrWake) {
                 if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
                 else opd2515_kbd_send_wake();
@@ -669,6 +674,118 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
+}
+
+// System sleep ended: the power key may still be down.
+extern "C" void opd2515_buttons_note_system_wake(void) {
+    uint64_t until = 0;
+    clock_interval_to_deadline(5, kSecondScale, &until);
+    __atomic_store_n(&gWakeTapUntilAbs, until, __ATOMIC_RELEASE);
+}
+
+extern "C" uint64_t opd2515_buttons_screen_on_since(void) {
+    return __atomic_load_n(&gScreenOnSinceAbs, __ATOMIC_ACQUIRE);
+}
+
+// The power key's live level for the suspend-to-idle loop: 1 down, 0 up, <0 unreadable. Callable with interrupts
+// masked while every other thread is stopped; opd2515_buttons_power_ready() has to succeed in thread context first.
+extern "C" int opd2515_buttons_power_level(void) {
+    uint8_t sts = 0;
+    if (!gBtn.obsVa || gBtn.ponApid < 0) return -1;
+    if (spmiObsRead8(gBtn.ponApid, kRegIntRtSts, sts) != 0) return -2;
+    return (sts & kBitPower) ? 1 : 0;
+}
+
+extern "C" int opd2515_buttons_power_ready(void) {
+    discoverButtonsReadOnly();
+    return ensureObsMapped() && opd2515_buttons_power_level() >= 0;
+}
+
+// ---- The power key as a wake interrupt ----
+// The PMIC raises PON interrupt 7 on both edges, the arbiter forwards it on spmi0's periph_irq. Callable with
+// interrupts masked while every other thread is stopped, after opd2515_buttons_wake_ready() in thread context.
+namespace {
+constexpr uint64_t kSpmiChnPhys    = 0x0c900000ULL;
+constexpr uint32_t kChnStrideV8    = 0x200u;
+constexpr uint32_t kChnAccEnable   = 0x100u;
+constexpr uint32_t kChnIrqStatus   = 0x104u;
+constexpr uint32_t kChnIrqClear    = 0x108u;
+constexpr uint8_t  kRegSetType     = 0x11u; // 0x12, 0x13: polarity high, low
+constexpr uint8_t  kRegLatchedClr  = 0x14u;
+constexpr uint8_t  kRegEnSet       = 0x15u;
+constexpr uint8_t  kRegEnClr       = 0x16u;
+
+struct PowerWake {
+    volatile uint8_t *chn;
+    uint32_t acc;
+    uint8_t  type[3];
+    uint8_t  en;
+    bool     armed;
+};
+PowerWake gPowerWake;
+
+int ponWrite8(uint8_t reg, uint8_t val) {
+    volatile uint8_t *c = gPowerWake.chn;
+    mmioWr32(c, 0x10u, val);
+    mmioWr32(c, 0x00u, static_cast<uint32_t>(reg) << 4); // EXT_WRITEL, 1 byte
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        const uint32_t st = mmioRd32(c, 0x08u);
+        if (st & kStatusDone) return st == kStatusDone ? 0 : -3;
+    }
+    return -4;
+}
+}  // namespace
+
+extern "C" int opd2515_buttons_wake_ready(void) {
+    if (!opd2515_buttons_power_ready() || (gBtn.ponOwner & 7u) != 0u) return 0;
+    if (!gPowerWake.chn) {
+        (void)mapMmio(kSpmiChnPhys + static_cast<uint64_t>(gBtn.ponApid) * kChnStrideV8, kChnStrideV8, &gPowerWake.chn, false);
+    }
+    return gPowerWake.chn != nullptr;
+}
+
+// Interrupts the PMIC reported for the power key block and that were not acknowledged yet.
+extern "C" uint32_t opd2515_buttons_wake_status(void) {
+    return mmioRd32(gPowerWake.chn, kChnIrqStatus);
+}
+
+extern "C" int opd2515_buttons_wake_ack(void) {
+    mmioWr32(gPowerWake.chn, kChnIrqClear, kBitPower);
+    return ponWrite8(kRegLatchedClr, kBitPower);
+}
+
+extern "C" int opd2515_buttons_wake_arm(void) {
+    PowerWake &w = gPowerWake;
+    int rc = 0;
+    for (uint8_t i = 0; i < 3u; ++i) rc |= spmiObsRead8(gBtn.ponApid, static_cast<uint8_t>(kRegSetType + i), w.type[i]);
+    rc |= spmiObsRead8(gBtn.ponApid, kRegEnSet, w.en);
+    if (rc != 0) return rc;
+    w.acc = mmioRd32(w.chn, kChnAccEnable);
+    w.armed = true;
+    for (uint8_t i = 0; i < 3u; ++i) rc |= ponWrite8(static_cast<uint8_t>(kRegSetType + i), static_cast<uint8_t>(w.type[i] | kBitPower));
+    rc |= opd2515_buttons_wake_ack();
+    rc |= ponWrite8(kRegEnSet, kBitPower);
+    mmioWr32(w.chn, kChnAccEnable, 1u);
+    return rc;
+}
+
+extern "C" void opd2515_buttons_wake_disarm(void) {
+    PowerWake &w = gPowerWake;
+    if (!w.armed) return;
+    w.armed = false;
+    if ((w.en & kBitPower) == 0u) (void)ponWrite8(kRegEnClr, kBitPower);
+    for (uint8_t i = 0; i < 3u; ++i) (void)ponWrite8(static_cast<uint8_t>(kRegSetType + i), w.type[i]);
+    (void)opd2515_buttons_wake_ack();
+    mmioWr32(w.chn, kChnAccEnable, w.acc);
+}
+
+extern "C" void opd2515_buttons_wake_print(void) {
+    if (!opd2515_buttons_wake_ready()) return;
+    uint8_t v[9] = {};
+    for (uint8_t i = 0; i < 9u; ++i) (void)spmiObsRead8(gBtn.ponApid, static_cast<uint8_t>(0x10u + i), v[i]);
+    sm8845_usbcon_printf("[btn] PON int rt=%02x type=%02x hi=%02x lo=%02x en=%02x latched=%02x | arb acc=%x sts=%x en=%u\r\n",
+                         v[0], v[1], v[2], v[3], v[5], v[8], mmioRd32(gPowerWake.chn, kChnAccEnable),
+                         mmioRd32(gPowerWake.chn, kChnIrqStatus), gPowerWake.armed ? 1u : 0u);
 }
 
 extern "C" int opd2515_buttons_is_screen_off(void) {

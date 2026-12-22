@@ -234,6 +234,7 @@ def compile_record(record, src, dst, extra=(), werror=True):
         cmd.append('-Werror')
     cmd += ['-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-Wno-missing-designated-field-initializers',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
     dep_path = Path(str(dst) + '.d')
     sig_path = Path(str(dst) + '.cmd.sha')
@@ -396,6 +397,7 @@ nld_patches = [
         'extern volatile uint32_t opd2515_fb_perf_active;\n'
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
+        'extern bool opd2515_idle_sleep_on_blank(void);\n'
         'extern int opd2515_buttons_is_screen_off(void);\n'
         'extern int opd2515_buttons_is_sleep_paced(void);\n'
         'extern bool opd2515_gpu_agx_up(void);\n'
@@ -829,7 +831,7 @@ nld_patches = [
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
         '            }',
-        '            if(!dpout && __atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE)) {\n'
+        '            if(!dpout && __atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE) && !opd2515_idle_sleep_on_blank()) {\n'
         '                opd2515_fb_blank_suppressed=opd2515_fb_blank_suppressed+1;\n'
         '                if(opd2515_fb_blank_suppressed<=8) {\n'
         '                    IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'

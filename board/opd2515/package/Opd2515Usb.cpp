@@ -72,6 +72,8 @@ struct UsbState {
     thread_call_t     returnCall;
     thread_call_t     devonCall;
     thread_call_t     otgCall;
+    thread_call_t reattachCall = nullptr;
+    bool     detachSeen    = false; // the port has been empty since the device side was last set up
     thread_call_t     vbusCall;
     IOLock           *lock;
     volatile uint32_t pendingCmd;
@@ -325,6 +327,14 @@ bool ensureRptrProbedLocked() {
         }
     }
     return gUsb.rptrObsVa != nullptr;
+}
+
+__attribute__((noinline))
+bool repeaterResetLocked() {
+    if (!ensureRptrProbedLocked() || !gUsb.rptrWrOk || !gUsb.rptrChnVa) return false;
+    if (chnWrite8(gUsb.rptrChnVa, kRptrRegEnCtl1, 0x00u) != 0) return false;
+    IODelay(100);
+    return chnWrite8(gUsb.rptrChnVa, kRptrRegEnCtl1, 0x80u) == 0;
 }
 
 __attribute__((noinline))
@@ -853,6 +863,7 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
     const uint32_t op = getLe32(data + 8);
     bool needTick = false;
     bool wakeOtg  = false;
+    bool reattach = false;
 
     IOLockLock(gUsb.lock);
     gUsb.ucsiRxCnt++;
@@ -881,11 +892,44 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
             if (gUsb.autoDockEnabled || gUsb.otgEnabled || __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE)) {
                 wakeOtg = true;
             }
+            if (gUsb.ucsi.conn.connected) {
+                reattach = gUsb.detachSeen && gUsb.ucsi.conn.partnerType == kPartnerDfp;
+            } else {
+                gUsb.detachSeen = true;
+            }
         }
     }
     IOLockUnlock(gUsb.lock);
     if (needTick) armCallMs(gUsb.tickCall, 20u);
     if (wakeOtg)  armCallMs(gUsb.otgCall, 100u);
+    if (reattach) armCallMs(gUsb.reattachCall, 300u);
+}
+
+// A computer was plugged in after the port had been empty. The eUSB2 repeater keeps the link state of the previous
+// connection (its registers do not change on unplug), and the computer cannot enumerate the port until the repeater is
+// reset. Like the stock driver, reset and initialise the repeater on every connect, with the controller stopped.
+void onReattach(thread_call_param_t, thread_call_param_t) {
+    if (!gUsb.lock) return;
+    if (__atomic_load_n(&gUsb.hostBusy, __ATOMIC_ACQUIRE) != 0u) { armCallMs(gUsb.reattachCall, 500u); return; }
+    if (__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) != 0u) return; // leaving host mode sets the port up again
+    IOLockLock(gUsb.lock);
+    const bool due = gUsb.detachSeen && gUsb.ucsi.statusValid && gUsb.ucsi.conn.connected &&
+                     gUsb.ucsi.conn.partnerType == kPartnerDfp;
+    if (due) gUsb.detachSeen = false;
+    IOLockUnlock(gUsb.lock);
+    if (!due) return;
+
+    const int src = sm8845_usbcon_suspend_for_host();
+    if (src != 0) {
+        sm8845_usbcon_printf("[usb] reattach: usbcon suspend failed rc=%d\r\n", src);
+        return;
+    }
+    IOLockLock(gUsb.lock);
+    const bool ok = repeaterResetLocked();
+    if (ok) repeaterSetHostLocked(false);
+    IOLockUnlock(gUsb.lock);
+    const int rrc = sm8845_usbcon_resume_from_host();
+    sm8845_usbcon_printf("[usb] reattach: repeater reset=%u rc=%d\r\n", ok ? 1u : 0u, rrc);
 }
 
 void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
@@ -1543,7 +1587,9 @@ extern "C" void opd2515_usb_init(void) {
     gUsb.devonCall    = thread_call_allocate(onDevon, nullptr);
     gUsb.otgCall      = thread_call_allocate(onOtg, nullptr);
     gUsb.vbusCall     = thread_call_allocate(onVbus, nullptr);
-    if (!gUsb.lock || !gUsb.workCall || !gUsb.tickCall || !gUsb.returnCall || !gUsb.devonCall || !gUsb.otgCall || !gUsb.vbusCall) return;
+    gUsb.reattachCall = thread_call_allocate(onReattach, nullptr);
+    if (!gUsb.lock || !gUsb.workCall || !gUsb.tickCall || !gUsb.returnCall || !gUsb.devonCall || !gUsb.otgCall || !gUsb.vbusCall ||
+        !gUsb.reattachCall) return;
 
     const int rcU = opd2515_pmic_glink_register_owner(kOwnerUcsi, onPmicState, onUcsiRx, nullptr);
     const int rcA = opd2515_pmic_glink_register_owner(kOwnerAltmode, nullptr, onAltmodeRx, nullptr);
@@ -1557,6 +1603,25 @@ extern "C" void opd2515_usb_init(void) {
 
 extern "C" int opd2515_usb_is_host_active(void) {
     return __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" int opd2515_usb_system_sleep(void) {
+    if (!gUsb.inited || !gUsb.lock) return 0;
+    if (__atomic_exchange_n(&gUsb.hostBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return 0;
+    if (__atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) == 0u && sm8845_usbcon_suspend_for_host() == 0) return 1;
+    __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// The computer sees a new connection, so the repeater needs the same reset as in onReattach().
+extern "C" void opd2515_usb_system_wake(void) {
+    IOLockLock(gUsb.lock);
+    const bool ok = repeaterResetLocked();
+    if (ok) repeaterSetHostLocked(false);
+    IOLockUnlock(gUsb.lock);
+    const int rc = sm8845_usbcon_resume_from_host();
+    __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[usb] wake: repeater reset=%u rc=%d\r\n", ok ? 1u : 0u, rc);
 }
 
 extern "C" int opd2515_usb_is_own_bus(void) {

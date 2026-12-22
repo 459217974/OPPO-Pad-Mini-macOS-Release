@@ -2133,6 +2133,7 @@ struct MicCapState {
     volatile uint64_t sampleCount = 0;
     volatile uint64_t nonZero = 0;
     uint32_t lastWcdDev = 1u;
+    bool     noCodec = false; // the last start did not find the codec on the bus
 };
 MicCapState gMicCap;
 
@@ -2206,6 +2207,8 @@ static uint32_t popcount32(uint32_t v) {
 }
 
 void runMicCapture(bool liveContinuous) {
+    __atomic_store_n(&gMicCap.stopReq, 0u, __ATOMIC_RELEASE); // first, so that a stop during the setup counts
+    gMicCap.noCodec = false;
     uint32_t amic     = __atomic_load_n(&gMicCap.amicSel,  __ATOMIC_ACQUIRE);
     uint32_t intfType = __atomic_load_n(&gMicCap.intfType, __ATOMIC_ACQUIRE);
     uint32_t intfIdx  = __atomic_load_n(&gMicCap.intfIdx,  __ATOMIC_ACQUIRE);
@@ -2242,7 +2245,9 @@ void runMicCapture(bool liveContinuous) {
         return;
     }
 
+    // A start that fails takes the votes back: they keep the memory out of self-refresh while the system sleeps.
     if (!micPrmVoteAll(true)) {
+        (void)micPrmVoteAll(false);
         rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
         return;
     }
@@ -2310,7 +2315,10 @@ void runMicCapture(bool liveContinuous) {
             if (!wcdDev) IOSleep(10);
         }
         if (!wcdDev) {
-            sm8845_usbcon_printf("[s6] mic cap FAILED: WCD9378 not enumerated on swr2\r\n");
+            sm8845_usbcon_printf("[s6] mic cap FAILED: WCD9378 not enumerated on swr2 (link=%x status=%x irq=%x)\r\n",
+                                 mmioRd32(swr.va, 0x5064u), mmioRd32(swr.va, 0x1090u), mmioRd32(swr.va, 0x5000u));
+            gMicCap.noCodec = true;
+            (void)micPrmVoteAll(false);
             rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
             return;
         }
@@ -2564,6 +2572,7 @@ void runMicCapture(bool liveContinuous) {
     ok = ok && (opd2515_adsp_send_gpr_sync(pkt, n, "START(cap)", &st, &op) == 0);
     if (!ok) {
         sm8845_usbcon_printf("[s6] mic cap FAILED during WCD9378/AudioReach setup\r\n");
+        (void)micPrmVoteAll(false);
         rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
         return;
     }
@@ -2572,7 +2581,6 @@ void runMicCapture(bool liveContinuous) {
     gMicCap.peak = 0; gMicCap.peakCh0 = 0; gMicCap.peakCh1 = 0;
     gMicCap.absSum = 0; gMicCap.sampleCount = 0; gMicCap.nonZero = 0;
     gMicCap.maxPeriods = 25u;
-    __atomic_store_n(&gMicCap.stopReq, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicCap.liveMode, liveContinuous ? 1u : 0u, __ATOMIC_RELEASE);
     opd2515_adsp_set_read_done_cb(micCapReadDoneCb);
     __atomic_store_n(&gMicCap.active, 1u, __ATOMIC_RELEASE);
@@ -2627,6 +2635,7 @@ void runMicCapture(bool liveContinuous) {
                          gMicCap.peakCh0, gMicCap.peakCh1,
                          (unsigned long long)mean, (unsigned long long)gMicCap.nonZero);
     rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
+    if (liveContinuous) (void)micPrmVoteAll(false); // the LPASS core clocks keep the ADSP out of its sleep states
 }
 
 // ============================================================================
@@ -2962,7 +2971,13 @@ volatile uint32_t gS6Busy = 0;
 volatile uint32_t gMicLiveBusy = 0;
 
 void micLiveWorker(void *, wait_result_t) {
-    runMicCapture(true);
+    // The codec sometimes stays off the bus after its reset; each start resets it again.
+    for (unsigned i = 0; i < 3u; ++i) {
+        runMicCapture(true);
+        if (!gMicCap.noCodec) break;
+        IOSleep(200);
+        if (__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE)) break;
+    }
     __atomic_store_n(&gMicLiveBusy, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -3144,6 +3159,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi wakeup") == 0 || strcmp(arg, "wifi regcc") == 0 ||
                strcmp(arg, "wifi temp") == 0 || strcmp(arg, "wifi stats") == 0 ||
                strcmp(arg, "wifi tsf") == 0 || strncmp(arg, "wifi tsf ", 9) == 0 ||
+               strncmp(arg, "wifi wow ", 9) == 0 ||
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
                strncmp(arg, "wifi stats ", 11) == 0 || strncmp(arg, "wifi coex ", 10) == 0 ||
                strcmp(arg, "wifi clear") == 0 ||
@@ -3309,6 +3325,18 @@ extern "C" void opd2515_wifi_dump_smmu_status(const char *tag) {
 
 extern "C" void opd2515_stage6_autostart_mic(void) {
     sm8845_usbcon_printf("[s6] auto-starting built-in WCD9378 dual mic (Stage 6c)...\r\n");
+    (void)launchMicLive();
+}
+
+// System sleep: stops the microphone stream and waits for its worker. Returns whether it was running.
+extern "C" bool opd2515_mic_system_sleep(void) {
+    if (!__atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE)) return false;
+    __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
+    for (uint32_t ms = 0; ms < 3000u && __atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE); ms += 10u) IOSleep(10);
+    return true;
+}
+
+extern "C" void opd2515_mic_system_wake(void) {
     (void)launchMicLive();
 }
 

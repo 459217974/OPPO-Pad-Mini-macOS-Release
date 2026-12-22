@@ -72,6 +72,8 @@ int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrien
                                        uint8_t *outHallOn, uint8_t *outHallClosed);
 int      opd2515_sensors_set_als_enable(int enable);
 int      opd2515_sensors_set_hall_enable(int enable);
+uint32_t opd2515_idle_sleep_get_mode(void);
+bool     opd2515_idle_sleep_set_mode(uint32_t mode);
 
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
@@ -147,6 +149,7 @@ static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidHallEnable = {};
+static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidDdrAuto = {};
@@ -661,6 +664,15 @@ static int sysctlHallEnable(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlIdleSleep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_idle_sleep_get_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || !opd2515_idle_sleep_set_mode(static_cast<uint32_t>(val))) return EINVAL;
+    }
+    return err;
+}
+
 static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_fb_perf_get_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -989,6 +1001,7 @@ static void registerSysctls() {
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
+    regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");

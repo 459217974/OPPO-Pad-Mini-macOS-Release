@@ -27,6 +27,7 @@ struct Opd2515BatteryTelemetry {
     int32_t  batCentiC;    // 0.01 C (e.g. 3300 = 33.00 C)
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
+    int32_t  chargeUah;    // fuel gauge remaining charge, uAh (0 = not read)
 };
 
 struct Opd2515DpuTelemetry {
@@ -1530,6 +1531,14 @@ constexpr LlccV6SliceSpec kAlorLlccGpuSpec = {
 constexpr LlccV6SliceSpec kAlorLlccHtwSpec = {
     kAlorLlccGpuHtwScid, kAlorLlccHtwMaxCapKb, kAlorLlccResWaysNone, kAlorLlccBonusAllWays,
     kAlorLlccAttr1Default, false, false, false, true, true
+};
+
+// ISLAND1, the ADSP's cache while it sleeps in island mode (llcc-qcom.ko alor_data: uid 46). It has to be configured
+// before the ADSP starts and is not activated here: the ADSP activates and releases it itself.
+constexpr uint32_t kAlorLlccIslandScid = 12u;
+constexpr LlccV6SliceSpec kAlorLlccIslandSpec = {
+    kAlorLlccIslandScid, 0x1701u, kAlorLlccResWaysNone, 0x007fffffu,
+    llccV6Attr1(7u, true), false, false, false, true, true
 };
 
 // Gen8 uses 6-bit SCID fields (scid & 0x3f) across CNTL1 (5 slots) and CNTL0 (EN=BIT(8) + 3 slots).

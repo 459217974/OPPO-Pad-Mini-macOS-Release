@@ -3134,10 +3134,23 @@ static inline void llccSetGlobalBit(uint32_t regOff, uint32_t scid, bool setBit)
     }
 }
 
+// The per-SCID flag registers are shared by every slice, so each read-modify-write sequence takes this first.
+extern "C" bool opd2515_llcc_lock(void) {
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        if (__atomic_exchange_n(&gLlccActBusy, 1u, __ATOMIC_ACQ_REL) == 0u) return true;
+        IODelay(10);
+    }
+    return false;
+}
+
+extern "C" void opd2515_llcc_unlock(void) {
+    __atomic_store_n(&gLlccActBusy, 0u, __ATOMIC_RELEASE);
+}
+
 __attribute__((noinline))
 static bool llccConfigAndActivate(const opd2515_power::LlccV6SliceSpec &spec) {
     if (!gLlcc0 || !gLlccOr || !gLlccAnd || spec.scid >= 64u) return false;
-    if (__atomic_exchange_n(&gLlccActBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return false;
+    if (!opd2515_llcc_lock()) return false;
     const uint32_t scid   = spec.scid;
     const uint32_t hwInfo = rd32(gLlccOr + 0x64000u);
     const uint32_t banks  = rd32(gLlcc0  + 0x6400cu) >> 28;

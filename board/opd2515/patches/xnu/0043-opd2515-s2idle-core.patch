@@ -1,0 +1,530 @@
+# SM8845P / OPD2515: suspend-to-idle core (opd2515_s2idle_enter). Parks the seven other CPUs in PSCI CPU_SUSPEND,
+# polls the board's wake sources from the boot CPU, then continues mach_absolute_time() where it stopped and
+# advances the calendar by the time asleep. Nothing calls it at boot; the serial command `pm freeze` does.
+# Adapted from yzddmr6/onepluspad-2pro-macos k27 0062 (BSD-2-Clause-Patent).
+diff --git a/osfmk/arm64/opd2515_s2idle.c b/osfmk/arm64/opd2515_s2idle.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/opd2515_s2idle.c
+@@ -0,0 +1,428 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * OPPO Pad Mini (OPD2515 / SM8845P): suspend-to-idle core.
++ *
++ * The design and the park/freeze handshake are adapted from yzddmr6/onepluspad-2pro-macos (SM8750, k27 0062).
++ *
++ * opd2515_s2idle_enter() stops the whole system for a bounded time and returns:
++ *   1. park:   a kernel thread bound to each other CPU masks interrupts and its virtual timer, then waits in
++ *              PSCI CPU_SUSPEND. IPIs are still served, so a CPU that is not parked yet never waits on one.
++ *   2. freeze: every parked CPU acknowledges that it serves no more interrupts. From here no thread runs.
++ *   3. loop:   the boot CPU sleeps in the same idle state and asks ops->poll() every poll_ms. An interrupt
++ *              that ops->quiesce() left enabled also ends the loop; it stays pending for its driver.
++ *   4. wake:   mach_absolute_time() continues from the value it had at the freeze, the calendar and
++ *              mach_continuous_time() advance by the time asleep, and the other CPUs are released.
++ *
++ * ops callbacks run on the boot CPU with interrupts masked: no blocking, no allocation, no locks.
++ * The PSCI state is chosen by opd2515_psci_idle_wfi() from the mode set with opd2515_psci_idle_set_mode().
++ */
++#include <mach/mach_types.h>
++#include <kern/clock.h>
++#include <kern/cpu_data.h>
++#include <kern/processor.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <kern/timer_queue.h>
++#include <arm/cpu_data_internal.h>
++#include <arm/cpu_internal.h>
++#include <arm/machine_routines.h>
++#include <arm/misc_protos.h>
++#include <arm/rtclock.h>
++#include <arm/commpage/commpage.h>
++#include <arm64/proc_reg.h>
++#include <libkern/OSAtomic.h>
++#include <os/atomic_private.h>
++
++#define S2I_CPUS                8
++#define S2I_MISSES              5000u       /* about 100 ms of attempts, then 1 s in whichever state is granted */
++#define S2I_ICC_IAR1            "S3_0_C12_C12_0"
++#define S2I_ICC_EOIR1           "S3_0_C12_C12_1"
++#define S2I_ICC_HPPIR1          "S3_0_C12_C12_2"
++#define S2I_CTL_ENABLE          1ULL
++#define S2I_CTL_IMASK           2ULL
++#define S2I_INTID_VTIMER        27u
++#define S2I_INTID_NONE          1020u       /* 1020..1023 are the GIC's special INTIDs */
++
++/* Return values: > 0 is the reason ops->poll() gave. */
++#define S2I_WAKE_LIMIT          0
++#define S2I_WAKE_IRQ            (-1)
++#define S2I_ERR_PARK            (-2)
++#define S2I_ERR_FREEZE          (-3)
++#define S2I_ERR_BUSY            (-4)
++#define S2I_ERR_ARGUMENT        (-5)
++
++struct opd2515_s2idle_ops {
++	void (*quiesce)(void);
++	int  (*poll)(void);
++	void (*active)(void);
++	/* Optional. arm(): before every sleep, with the counter value the CPU must be awake at. */
++	void (*arm)(uint64_t cval);
++	/* Optional. irq(): an SPI is pending. True when the board masked it and wants poll() asked every 50 ms. */
++	int  (*irq)(uint32_t id);
++};
++
++/* out[]: 0 slept ns, 1 polls, 2 IPIs taken by hand, 3 other wakes and refused attempts, 4 last INTID, 5 missing CPU mask */
++int opd2515_s2idle_enter(uint32_t max_ms, uint32_t poll_ms, const struct opd2515_s2idle_ops *ops, uint64_t out[6]);
++bool opd2515_s2idle_take_wake_utc(clock_sec_t *secs, clock_usec_t *usecs);
++extern void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
++extern void opd2515_psci_idle_set_strict(uint32_t boot);
++extern bool opd2515_psci_idle_missed(unsigned cpu);
++
++static thread_t s2i_thread[S2I_CPUS];
++static uint32_t s2i_busy;
++static uint32_t s2i_want;
++static _Atomic uint32_t s2i_parked;
++static _Atomic uint32_t s2i_frozen_ack;
++static _Atomic uint32_t s2i_gen;
++static volatile uint32_t s2i_release;
++static volatile uint32_t s2i_frozen;
++static uint64_t s2i_slept_abs;
++static bool s2i_slept_pending;
++
++static inline void
++s2i_hygiene_reset(void)
++{
++#if SCHED_HYGIENE_DEBUG
++	ml_spin_debug_clear_self();
++	abandon_preemption_disable_measurement();
++#endif
++}
++
++/* Acknowledge and end one pending interrupt; XNU's own signal bits stay set and are served after the release. */
++static uint32_t
++s2i_take_one(void)
++{
++	const uint32_t id = (uint32_t)(__builtin_arm_rsr64(S2I_ICC_IAR1) & 0xffffff);
++	if (id < S2I_INTID_NONE) {
++		__builtin_arm_wsr64(S2I_ICC_EOIR1, id);
++		__builtin_arm_isb(ISB_SY);
++	}
++	return id;
++}
++
++static void
++s2i_signal(uint32_t mask)
++{
++	__builtin_arm_dsb(DSB_ISH);
++	for (int cpu = 0; cpu < S2I_CPUS; cpu++) {
++		if ((mask & (1u << cpu)) != 0) {
++			(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
++		}
++	}
++}
++
++static void
++s2i_park_here(int cpu)
++{
++	cpu_data_t *cdp = NULL;
++	bool taken = false;
++
++	disable_preemption();
++	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	cdp = getCpuDatap();
++	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | S2I_CTL_IMASK);
++	__builtin_arm_isb(ISB_SY);
++	os_atomic_or(&s2i_parked, 1u << cpu, release);
++
++	while (!s2i_release) {
++		const bool frozen = s2i_frozen != 0;
++		if (frozen) {
++			os_atomic_or(&s2i_frozen_ack, 1u << cpu, release);
++		}
++		opd2515_psci_idle_wfi((unsigned)cpu, UINT64_MAX);
++		if (s2i_release || __builtin_arm_rsr64("ISR_EL1") == 0) {
++			continue;
++		}
++		if (!frozen) {
++			s2i_hygiene_reset();
++			ml_set_interrupts_enabled(TRUE);
++			ml_set_interrupts_enabled(FALSE);
++		} else if (s2i_take_one() < S2I_INTID_NONE) {
++			taken = true;
++		}
++	}
++
++	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
++	__builtin_arm_isb(ISB_SY);
++	timer_resync_deadlines();
++	ClearIdlePop(FALSE);
++	os_atomic_andnot(&s2i_parked, 1u << cpu, release);
++	s2i_hygiene_reset();
++	ml_set_interrupts_enabled(istate);
++	enable_preemption();
++	if (taken) {
++		(void)cpu_signal(cdp, SIGPnop, NULL, NULL);
++	}
++}
++
++__attribute__((noreturn))
++static void
++s2i_park_main(void *arg, wait_result_t wr __unused)
++{
++	const int cpu = (int)(uintptr_t)arg;
++	uint32_t seen = 0;
++
++	thread_bind(cpu_to_processor(cpu));
++	thread_block(THREAD_CONTINUE_NULL);
++	for (;;) {
++		assert_wait((event_t)&s2i_gen, THREAD_UNINT);
++		if (os_atomic_load(&s2i_gen, acquire) != seen) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		} else {
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		const uint32_t gen = os_atomic_load(&s2i_gen, acquire);
++		if (gen == seen) {
++			continue;
++		}
++		seen = gen;
++		if ((s2i_want & (1u << cpu)) != 0 && cpu_number() == cpu) {
++			s2i_park_here(cpu);
++		}
++	}
++}
++
++/* The CPUs that can park; 0 when a park thread is missing for one that is running. */
++static uint32_t
++s2i_park_setup(int boot)
++{
++	uint32_t mask = 0;
++	const int max = ml_get_max_cpu_number();
++
++	if (max >= S2I_CPUS) {
++		return 0;
++	}
++	for (int cpu = 0; cpu <= max; cpu++) {
++		if (cpu == boot || cpu_datap(cpu) == NULL || cpu_to_processor(cpu) == PROCESSOR_NULL ||
++		    cpu_to_processor(cpu)->state == PROCESSOR_OFF_LINE) {
++			continue;
++		}
++		if (s2i_thread[cpu] == THREAD_NULL) {
++			thread_t t = THREAD_NULL;
++			if (kernel_thread_start_priority(s2i_park_main, (void *)(uintptr_t)cpu, MAXPRI_KERNEL, &t) != KERN_SUCCESS) {
++				return 0;
++			}
++			thread_set_thread_name(t, "opd2515-s2idle-park");
++			s2i_thread[cpu] = t;
++		}
++		mask |= 1u << cpu;
++	}
++	return mask;
++}
++
++static inline void
++s2i_timer_in(uint64_t ticks)
++{
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", __builtin_arm_rsr64("CNTVCT_EL0") + ticks);
++	__builtin_arm_wsr64("CNTV_CTL_EL0", S2I_CTL_ENABLE);
++	__builtin_arm_isb(ISB_SY);
++}
++
++static int
++s2i_loop(int boot, uint64_t start, uint64_t frq, uint32_t max_ms, uint32_t poll_ms,
++    const struct opd2515_s2idle_ops *ops, uint64_t out[6], bool *ipi)
++{
++	const uint64_t limit = frq * max_ms / 1000;
++	uint64_t step = frq * poll_ms / 1000;
++	uint64_t step_abs = 0;
++
++	nanoseconds_to_absolutetime((uint64_t)poll_ms * NSEC_PER_MSEC, &step_abs);
++	for (;;) {
++		const int reason = ops->poll();
++		if (reason > 0) {
++			return reason;
++		}
++		__builtin_arm_isb(ISB_SY);
++		const uint64_t gone = __builtin_arm_rsr64("CNTVCT_EL0") - start;
++		if (gone >= limit) {
++			return S2I_WAKE_LIMIT;
++		}
++		s2i_timer_in(limit - gone < step ? limit - gone : step);
++		if (ops->arm != NULL) {
++			ops->arm(__builtin_arm_rsr64("CNTV_CVAL_EL0"));
++		}
++		opd2515_psci_idle_wfi((unsigned)boot, mach_absolute_time() + step_abs);
++		uint32_t misses = 0;
++		while (opd2515_psci_idle_missed((unsigned)boot) && __builtin_arm_rsr64("ISR_EL1") == 0) {
++			out[3]++;
++			if (++misses == S2I_MISSES) {
++				const uint64_t left = __builtin_arm_rsr64("CNTV_CVAL_EL0") - __builtin_arm_rsr64("CNTVCT_EL0");
++				if ((int64_t)left > (int64_t)frq) {
++					s2i_timer_in(frq);
++					if (ops->arm != NULL) {
++						ops->arm(__builtin_arm_rsr64("CNTV_CVAL_EL0"));
++					}
++				}
++				opd2515_psci_idle_set_strict(0);
++			}
++			opd2515_psci_idle_wfi((unsigned)boot, mach_absolute_time() + step_abs);
++		}
++		opd2515_psci_idle_set_strict((uint32_t)boot + 1);
++
++		const uint32_t id = (uint32_t)(__builtin_arm_rsr64(S2I_ICC_HPPIR1) & 0xffffff);
++		if (id == S2I_INTID_VTIMER) {
++			__builtin_arm_wsr64("CNTV_CTL_EL0", S2I_CTL_ENABLE | S2I_CTL_IMASK);
++			__builtin_arm_isb(ISB_SY);
++			(void)s2i_take_one();
++			out[1]++;
++		} else if (id < 16) {
++			(void)s2i_take_one();
++			*ipi = true;
++			out[2]++;
++		} else if (id >= S2I_INTID_NONE && id < 1024) {
++			out[3]++;
++		} else {
++			out[4] = id;
++			if (ops->irq == NULL || !ops->irq(id)) {
++				return S2I_WAKE_IRQ;
++			}
++			step = frq / 20;
++			nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &step_abs);
++		}
++	}
++}
++
++int
++opd2515_s2idle_enter(uint32_t max_ms, uint32_t poll_ms, const struct opd2515_s2idle_ops *ops, uint64_t out[6])
++{
++	uint64_t deadline;
++	int rc = 0;
++
++	if (max_ms == 0 || poll_ms < 20 || poll_ms > 300000 || ops == NULL || ops->poll == NULL || out == NULL) {
++		return S2I_ERR_ARGUMENT;
++	}
++	if (os_atomic_xchg(&s2i_busy, 1, acquire) != 0) {
++		return S2I_ERR_BUSY;
++	}
++	bzero(out, 6 * sizeof(out[0]));
++
++	const processor_t prev = thread_bind(master_processor);
++	thread_block(THREAD_CONTINUE_NULL);
++	const int boot = cpu_number();
++	const uint32_t want = s2i_park_setup(boot);
++	if (want == 0) {
++		rc = S2I_ERR_PARK;
++		goto unbind;
++	}
++
++	s2i_release = 0;
++	s2i_frozen = 0;
++	s2i_want = want;
++	os_atomic_store(&s2i_parked, 0, relaxed);
++	os_atomic_store(&s2i_frozen_ack, 0, relaxed);
++	os_atomic_inc(&s2i_gen, release);
++	thread_wakeup((event_t)&s2i_gen);
++
++	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
++	while ((os_atomic_load(&s2i_parked, acquire) & want) != want) {
++		if (mach_absolute_time() > deadline) {
++			out[5] = want & ~os_atomic_load(&s2i_parked, acquire);
++			rc = S2I_ERR_PARK;
++			break;
++		}
++		delay(50);
++	}
++
++	disable_preemption();
++	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	bool ipi = false;
++
++	if (rc == 0) {
++		opd2515_psci_idle_set_strict((uint32_t)boot + 1);
++		s2i_frozen = 1;
++		s2i_signal(want);
++		const uint64_t until = __builtin_arm_rsr64("CNTVCT_EL0") + frq / 10;
++		while ((os_atomic_load(&s2i_frozen_ack, acquire) & want) != want) {
++			__builtin_arm_isb(ISB_SY);
++			if (__builtin_arm_rsr64("CNTVCT_EL0") > until) {
++				out[5] = want & ~os_atomic_load(&s2i_frozen_ack, acquire);
++				rc = S2I_ERR_FREEZE;
++				break;
++			}
++		}
++	}
++
++	if (rc == 0) {
++		if (ops->quiesce != NULL) {
++			ops->quiesce();
++		}
++		const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++		const uint64_t abs0 = mach_absolute_time();
++		const uint64_t cnt0 = __builtin_arm_rsr64("CNTVCT_EL0");
++
++		rc = s2i_loop(boot, cnt0, frq, max_ms, poll_ms, ops, out, &ipi);
++
++		__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
++		__builtin_arm_isb(ISB_SY);
++		s2i_slept_abs = mach_absolute_time() - abs0;
++		rtclock_base_abstime = abs0 - ml_get_hwclock();
++		for (int cpu = 0; cpu < S2I_CPUS; cpu++) {
++			if (cpu == boot || (want & (1u << cpu)) != 0) {
++				cpu_datap(cpu)->cpu_base_timebase = rtclock_base_abstime;
++			}
++		}
++		commpage_update_timebase();
++		s2i_slept_pending = true;
++		absolutetime_to_nanoseconds(s2i_slept_abs, &out[0]);
++		if (ops->active != NULL) {
++			ops->active();
++		}
++	}
++
++	opd2515_psci_idle_set_strict(0);
++	s2i_frozen = 0;
++	s2i_release = 1;
++	s2i_signal(want);
++	uint32_t stuck = 0;
++	const uint64_t until = __builtin_arm_rsr64("CNTVCT_EL0") + frq / 2;
++	while ((stuck = os_atomic_load(&s2i_parked, acquire)) != 0) {
++		__builtin_arm_isb(ISB_SY);
++		if (__builtin_arm_rsr64("CNTVCT_EL0") > until) {
++			break;
++		}
++	}
++	timer_resync_deadlines();
++	ClearIdlePop(FALSE);
++	s2i_hygiene_reset();
++	ml_set_interrupts_enabled(istate);
++	enable_preemption();
++	if (stuck != 0) {
++		panic("opd2515-s2idle: CPUs %#x did not leave the park", stuck);
++	}
++	if (ipi) {
++		(void)cpu_signal(getCpuDatap(), SIGPnop, NULL, NULL);
++	}
++	if (s2i_slept_pending) {
++		clock_wakeup_calendar();
++	}
++
++unbind:
++	thread_bind(prev);
++	thread_block(THREAD_CONTINUE_NULL);
++	os_atomic_store(&s2i_busy, 0, release);
++	return rc;
++}
++
++/*
++ * The UTC time at wake for clock_wakeup_calendar(): the architected counter runs through the freeze, so the
++ * calendar as mach_absolute_time() has it plus the time asleep is exact.
++ */
++bool
++opd2515_s2idle_take_wake_utc(clock_sec_t *secs, clock_usec_t *usecs)
++{
++	uint64_t ns = 0;
++
++	if (!s2i_slept_pending) {
++		return false;
++	}
++	s2i_slept_pending = false;
++	clock_get_calendar_microtime(secs, usecs);
++	absolutetime_to_nanoseconds(s2i_slept_abs, &ns);
++	const uint64_t us = (uint64_t)*usecs + ns / NSEC_PER_USEC;
++	*secs += (clock_sec_t)(us / USEC_PER_SEC);
++	*usecs = (clock_usec_t)(us % USEC_PER_SEC);
++	return true;
++}
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1503,16 +1503,42 @@
+ 	if (idle_mask)   *idle_mask   = __atomic_load_n(&opd_psci_idle_mask, __ATOMIC_ACQUIRE);
+ 	if (cl0_mask)    *cl0_mask    = __atomic_load_n(&opd_psci_cl_mask[0], __ATOMIC_RELAXED);
+ 	if (cl1_mask)    *cl1_mask    = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
++}
++
++/*
++ * Suspend-to-idle: `boot` is the CPU number + 1 of the one that must reach the state of the mode, 0 ends it. A state is
++ * refused, or not even asked for, while another CPU is still on its way into CPU_SUSPEND. A lighter one instead would
++ * last for the whole sleep, so opd2515_psci_idle_wfi() returns at once and the caller tries again.
++ */
++static uint32_t opd_psci_strict;
++static bool     opd_psci_missed[OPD_PSCI_CPUS];
++
++void opd2515_psci_idle_set_strict(uint32_t boot);
++void
++opd2515_psci_idle_set_strict(uint32_t boot)
++{
++	__atomic_store_n(&opd_psci_strict, boot, __ATOMIC_RELEASE);
++}
++
++bool opd2515_psci_idle_missed(unsigned cpu);
++bool
++opd2515_psci_idle_missed(unsigned cpu)
++{
++	return cpu < OPD_PSCI_CPUS && opd_psci_missed[cpu];
+ }
+ 
+ void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
+ void
+ opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
+ {
++	const uint32_t strict = __atomic_load_n(&opd_psci_strict, __ATOMIC_ACQUIRE);
++	if (cpu < OPD_PSCI_CPUS) {
++		opd_psci_missed[cpu] = false;
++	}
+ 	const uint32_t mode = __atomic_load_n(&opd_psci_mode, __ATOMIC_ACQUIRE);
+ 	const uint64_t now = mach_absolute_time();
+ 	if (cpu < OPD_PSCI_CPUS && mode >= 1u) {
+-		if (now < __atomic_load_n(&opd_psci_ui_until, __ATOMIC_RELAXED)) {
++		if (strict == 0u && now < __atomic_load_n(&opd_psci_ui_until, __ATOMIC_RELAXED)) {
+ 			opd_psci_ui_skips[cpu]++;
+ 		} else if (pop > now) {
+ 			const uint64_t rem = pop - now;
+@@ -1549,10 +1575,22 @@
+ 						}
+ 					}
+ 				}
++				if (strict == cpu + 1u && chosen < mode) {
++					opd_psci_missed[cpu] = true;
++					__atomic_fetch_and(&opd_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
++					delay(20);
++					return;
++				}
+ 				int32_t r = opd_psci_smc(0xc4000001u, param);
+ 				if (r == OPD_PSCI_ERR_DENIED && chosen >= 2u) {
+ 					if (chosen == 3u) opd_psci_ss3_denied[cpu]++;
+ 					else opd_psci_cl5_denied[cpu]++;
++					if (strict != 0u) {
++						opd_psci_missed[cpu] = true;
++						__atomic_fetch_and(&opd_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
++						delay(20);
++						return;
++					}
+ 					opd_psci_c4_fb[cpu]++;
+ 					chosen = 1u;
+ 					r = opd_psci_smc(0xc4000001u, OPD_PSCI_STATE_C4);
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -71,6 +71,7 @@
+ osfmk/arm64/machine_routines.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+ osfmk/arm64/machine_task.c		standard
++osfmk/arm64/opd2515_s2idle.c	standard
+ osfmk/arm/machine_routines_apple.c	optional nos_arm_asm
+ osfmk/arm/pal_routines.c		standard
+ osfmk/arm/preemption_disable.c	standard
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -1294,7 +1294,10 @@
+ 		/*
+ 		 * Get UTC time and corresponding sys time
+ 		 */
+-		PEGetUTCTimeOfDay(&wake_sec, &wake_usec);
++		extern bool opd2515_s2idle_take_wake_utc(clock_sec_t *secs, clock_usec_t *usecs);
++		if (!opd2515_s2idle_take_wake_utc(&wake_sec, &wake_usec)) {
++			PEGetUTCTimeOfDay(&wake_sec, &wake_usec);
++		}
+ 		wake_abs = mach_absolute_time();
+ 		absolutetime_to_microtime(wake_abs, &wake_sys_sec, &wake_sys_usec);
+ 	}
