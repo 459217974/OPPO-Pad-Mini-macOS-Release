@@ -58,6 +58,7 @@ DEFAULT_IPSW_URL = (
     "UniversalMac_27.3_26C5035r_Restore.ipsw"
 )
 DEFAULT_KERNELCACHE_PIN = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+DEFAULT_KERNELCACHE_ENTRY = "kernelcache.release.mac17j"
 PAYLOAD_FILES = (
     "kernel.macho",
     "kernel.macho.adt",
@@ -505,11 +506,17 @@ def fetch_apple_kernelcache(
         raise RuntimeError("BuildManifest.plist not found in IPSW")
     manifest = plistlib.loads(fetch_entry(bm_ent))
     kc_relpath = None
-    for ident in manifest.get("BuildIdentities", []):
-        kc = ident.get("Manifest", {}).get("KernelCache", {}).get("Info", {}).get("Path")
-        if kc:
-            kc_relpath = kc
-            break
+    if expected_sha256.lower() == DEFAULT_KERNELCACHE_PIN:
+        # The UniversalMac IPSW has multiple hardware identities. Issue #78
+        # confirms the OPD2515 pin belongs to mac17j, not the first mac14j.
+        kc_relpath = DEFAULT_KERNELCACHE_ENTRY
+    else:
+        # Retain manifest-based selection for callers supplying a custom pin.
+        for ident in manifest.get("BuildIdentities", []):
+            kc = ident.get("Manifest", {}).get("KernelCache", {}).get("Info", {}).get("Path")
+            if kc:
+                kc_relpath = kc
+                break
     if not kc_relpath:
         kc_ent = next((e for e in entries if e["name"].startswith("kernelcache.release.")), None)
     else:

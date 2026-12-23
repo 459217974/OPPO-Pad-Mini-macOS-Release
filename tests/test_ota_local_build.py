@@ -291,5 +291,80 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         self.assertEqual(first["trusted_key_sha256"], second["trusted_key_sha256"])
 
 
+class KernelcacheSelectionTests(unittest.TestCase):
+    """Synthetic UniversalMac IPSW with the device order reported in issue #78."""
+
+    def fetch(self, include_target: bool, *, custom_pin: bool = False):
+        import hashlib
+        import plistlib
+        import zipfile
+
+        def der(tag: int, data: bytes) -> bytes:
+            return bytes((tag, len(data))) + data
+
+        def im4p(payload: bytes) -> bytes:
+            return der(0x30, der(0x16, b"IM4P") + der(0x16, b"krnl")
+                       + der(0x16, b"fixture") + der(4, payload))
+
+        names = ["kernelcache.release.mac14j"]
+        if include_target:
+            names.append("kernelcache.release.mac17j")
+        manifest = plistlib.dumps({"BuildIdentities": [
+            {"Manifest": {"KernelCache": {"Info": {"Path": name}}}} for name in names
+        ]})
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as tf:
+            tf.writestr("BuildManifest.plist", manifest)
+            for name in names:
+                tf.writestr(name, im4p(name.encode("ascii")))
+        ipsw = archive.getvalue()
+        target = "kernelcache.release.mac14j" if custom_pin else "kernelcache.release.mac17j"
+        decoded = b"\xcf\xfa\xed\xfe" + target.encode("ascii")
+        target_pin = hashlib.sha256(b"\xcf\xfa\xed\xfe"
+                                    + b"kernelcache.release.mac17j").hexdigest()
+        expected_pin = hashlib.sha256(decoded).hexdigest()
+        decompressed_entries = []
+
+        def read_range(url, start, end, **kwargs):
+            return ipsw[start:end + 1]
+
+        def decompress(args, *, check):
+            payload = Path(args[args.index("-i") + 1]).read_bytes()
+            decompressed_entries.append(payload.decode("ascii"))
+            Path(args[args.index("-o") + 1]).write_bytes(b"\xcf\xfa\xed\xfe" + payload)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "kernelcache.decompressed"
+            with (patch.object(olb, "DEFAULT_KERNELCACHE_PIN", target_pin),
+                  patch.object(olb, "_http_content_length", return_value=len(ipsw)),
+                  patch.object(olb, "_http_range", side_effect=read_range),
+                  patch.object(olb.subprocess, "run", side_effect=decompress)):
+                if not include_target and not custom_pin:
+                    with self.assertRaisesRegex(RuntimeError, "kernelcache.release.mac17j"):
+                        olb.fetch_apple_kernelcache(
+                            out_path=out, ipsw_url="https://example.invalid/fixture.ipsw",
+                            expected_sha256=expected_pin,
+                        )
+                    self.assertFalse(out.exists())
+                    self.assertEqual(decompressed_entries, [])
+                else:
+                    result = olb.fetch_apple_kernelcache(
+                        out_path=out, ipsw_url="https://example.invalid/fixture.ipsw",
+                        expected_sha256=expected_pin,
+                    )
+                    self.assertEqual(out.read_bytes(), decoded)
+                    self.assertEqual(result["sha256"], expected_pin)
+                    self.assertEqual(decompressed_entries, [target])
+
+    def test_default_pin_uses_mac17j_even_when_mac14j_is_first(self) -> None:
+        self.fetch(include_target=True)
+
+    def test_default_pin_requires_the_opd2515_kernelcache_entry(self) -> None:
+        self.fetch(include_target=False)
+
+    def test_explicit_custom_pin_retains_manifest_selection(self) -> None:
+        self.fetch(include_target=True, custom_pin=True)
+
+
 if __name__ == "__main__":
     unittest.main()
