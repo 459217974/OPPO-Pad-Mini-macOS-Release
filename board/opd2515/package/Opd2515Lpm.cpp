@@ -423,6 +423,7 @@ struct FreezeWake {
     bool     ufs;
     bool     railSent;
     bool     remote;
+    bool     net;
     int      ufsRc;    // 1 not asked for, 0 the storage link slept, <0 it stayed up
     int      rc;       // 1 not asked for, 0 armed, <0 the key interrupt could not be armed
     uint32_t irqs;
@@ -518,7 +519,19 @@ void freezeArm(uint64_t cval) {
 
 // The distributor is virtual: a delivered interrupt stays pending, whatever GICD_ICPENDR is told, until it is acknowledged
 // and ended here. The PMIC side is cleared in between, so that the line is low when the interrupt ends.
+void irqEnd(uint32_t id) {
+    const uint32_t got = static_cast<uint32_t>(__builtin_arm_rsr64("S3_0_C12_C12_0") & 0xffffffu); // ICC_IAR1_EL1
+    if (got == id) {
+        __builtin_arm_wsr64("S3_0_C12_C12_1", got); // ICC_EOIR1_EL1
+        __asm__ volatile("isb");
+    }
+}
+
 int freezeIrq(uint32_t id) {
+    if (gFreezeWake.net && id == kIntidWifiCe2) {
+        irqEnd(id);
+        return 0; // ends the sleep
+    }
     if (!gFreezeWake.want || id != kIntidSpmi0) return 0;
     const uint32_t got = static_cast<uint32_t>(__builtin_arm_rsr64("S3_0_C12_C12_0") & 0xffffffu); // ICC_IAR1_EL1
     gFreezeWake.irqs++;
@@ -634,6 +647,7 @@ void freezeQuiesce() {
     gicdSync();
     if (gFreezeWake.want) wakeKeyArm();
     if (gFreezeWake.remote) lpmWr32(gGicd, kGicdIsenabler + 4u * (kIntidIpcc / 32u), 1u << (kIntidIpcc % 32u));
+    if (gFreezeWake.net) lpmWr32(gGicd, kGicdIsenabler + 4u * (kIntidWifiCe2 / 32u), 1u << (kIntidWifiCe2 % 32u));
     FreezeMdp &m = gFreezeMdp;
     if (m.want) {
         m.saved = lpmRd32(gDispcc, kMdpCbcr);
@@ -659,6 +673,7 @@ int freezePoll() {
 }
 
 void freezeActive() {
+    if (gFreezeWake.net) lpmWr32(gGicd, kGicdIcenabler + 4u * (kIntidWifiCe2 / 32u), 1u << (kIntidWifiCe2 % 32u));
     if (gFreezeWake.railSent) railFlush(false);
     clkStart();
     if (gFreezeWake.want) {
@@ -689,6 +704,47 @@ const struct opd2515_s2idle_ops kFreezeOps = { freezeQuiesce, freezePoll, freeze
 
 } // namespace
 
+static bool mapGicd() {
+    if (gGicd) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(kGicdPhys, 0x10000);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (!map) return false;
+    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    const uint32_t words = (lpmRd32(va, kGicdTyper) & 31u) + 1u;
+    gGicdWordCount = words < kGicdWords ? words : kGicdWords;
+    gGicd = va;
+    return true;
+}
+
+// Ends a Wi-Fi interrupt left from before this sleep; it would end the sleep at once. Call before the chip suspends.
+// Returns whether there was one.
+extern "C" bool opd2515_lpm_net_drain(void) {
+    if (!mapGicd()) return false;
+    constexpr uint32_t id = kIntidWifiCe2, word = 4u * (id / 32u), bit = 1u << (id % 32u);
+    const boolean_t on = ml_set_interrupts_enabled(FALSE);
+    const uint32_t route = lpmRd32(gGicd, kGicdRouter + 8u * id);
+    lpmWr32(gGicd, kGicdRouter + 8u * id, static_cast<uint32_t>(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL));
+    // Edge triggered, as in live.dts: the chip writes to the GIC's doorbell once and never withdraws a level.
+    const uint32_t cfg = kGicdConfig + 4u * (id / 16u);
+    lpmWr32(gGicd, cfg, lpmRd32(gGicd, cfg) | (2u << (2u * (id % 16u))));
+    lpmWr32(gGicd, kGicdIcpendr + word, bit);
+    lpmWr32(gGicd, kGicdIsenabler + word, bit);
+    gicdSync();
+    bool left = false;
+    for (uint32_t i = 0; i < 20u && !left; ++i) {
+        __asm__ volatile("isb");
+        left = (__builtin_arm_rsr64("S3_0_C12_C12_2") & 0xffffffu) == id; // ICC_HPPIR1_EL1
+        if (left) irqEnd(id);
+        else IODelay(1);
+    }
+    lpmWr32(gGicd, kGicdIcenabler + word, bit);
+    gicdSync();
+    lpmWr32(gGicd, kGicdRouter + 8u * id, route);
+    (void)ml_set_interrupts_enabled(on);
+    return left;
+}
+
 extern "C" bool opd2515_buttons_screen_hold_off(void);
 extern "C" void opd2515_buttons_screen_unhold(void);
 
@@ -702,19 +758,11 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
     gFreezeWake.rail = (wake & 2u) != 0u && gRailCount != 0u;
     gFreezeWake.ufs = (wake & 4u) != 0u;
     gFreezeWake.remote = (wake & 8u) != 0u;
+    gFreezeWake.net = (wake & 16u) != 0u;
     gFreezeWake.ufsRc = 1;
     gFreezeWake.rc = 1;
     if (wake != 0u && (!opd2515_buttons_wake_ready() || !mapBlock(kPdcPhys, &gPdc) || !mapBlock(kApssRscPhys, &gRsc))) return -13;
-    if (!gGicd) {
-        IODeviceMemory *mem = IODeviceMemory::withRange(kGicdPhys, 0x10000);
-        IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-        OSSafeReleaseNULL(mem);
-        if (!map) return -11;
-        volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-        const uint32_t words = (lpmRd32(va, kGicdTyper) & 31u) + 1u;
-        gGicdWordCount = words < kGicdWords ? words : kGicdWords;
-        gGicd = va;
-    }
+    if (!mapGicd()) return -11;
     if (stopMdp && !gDispcc) {
         IODeviceMemory *mem = IODeviceMemory::withRange(kDispccMdpPhys, 0x1000);
         IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;

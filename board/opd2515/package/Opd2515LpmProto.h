@@ -219,9 +219,12 @@ enum IdleSleepMode : uint32_t {
 // (powernap, tcpkeepalive, scheduled wakes), so the board only has to keep the earliest.
 // Every remote processor's message to the CPUs arrives on this interrupt (IPCC, SPI 246).
 constexpr uint32_t kIntidIpcc = 278u;
+// Interrupt of pipe 2 of the Wi-Fi chip (SPI 0x382, third of `interrupts` of qcom,wcn7750 in live.dts): its firmware asks
+// for the host with a message there. The driver polls, so it is enabled only while the system sleeps.
+constexpr uint32_t kIntidWifiCe2 = 32u + 0x382u;
 
 // Why a sleep ended other than by the power key, an alarm or its limit.
-enum RemoteWake : uint32_t { kRemoteNone = 0u, kRemoteLid = 1u, kRemoteCharger = 2u };
+enum RemoteWake : uint32_t { kRemoteNone = 0u, kRemoteLid = 1u, kRemoteCharger = 2u, kRemoteNet = 3u };
 
 // The cover decides first. Plugging in a charger wakes only with the cover open, as on a MacBook.
 inline uint32_t remoteWake(bool lidOpened, bool lidClosed, bool wasOnline, bool isOnline) {
@@ -238,6 +241,7 @@ enum WakeAlarm : uint32_t {
     kAlarmNone        = kAlarmCount,
 };
 static inline bool alarmIsDark(uint32_t kind) { return kind != kAlarmUser && kind < kAlarmCount; }
+static inline bool wakeIsDark(uint32_t alarm, uint32_t remote) { return alarmIsDark(alarm) || remote == kRemoteNet; }
 
 // The UTC time of an IOPMCalendarStruct, in seconds since 1970; 0 when it is not a date.
 static inline uint64_t calendarToUtc(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t min, uint32_t sec) {

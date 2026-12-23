@@ -137,6 +137,8 @@ static void testRemoteWake() {
     CHECK(remoteWake(false, false, false, true) == kRemoteCharger);
     CHECK(remoteWake(false, true, false, true) == kRemoteNone);   // charger with the cover closed
     CHECK(remoteWake(false, false, true, false) == kRemoteNone);  // unplugged
+    CHECK(wakeIsDark(kAlarmNone, kRemoteNet) && wakeIsDark(kAlarmMaintenance, kRemoteNone));
+    CHECK(!wakeIsDark(kAlarmNone, kRemoteLid) && !wakeIsDark(kAlarmUser, kRemoteNone));
 }
 
 static void testAlarms() {

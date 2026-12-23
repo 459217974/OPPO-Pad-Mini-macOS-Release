@@ -143,7 +143,7 @@ constexpr uint32_t kBarSw2WbmRelR0     = 0x0b437cu; // type 12, ring_id=121(0x79
 constexpr uint32_t kBarSw2WbmRelR2     = 0x0b7010u;
 constexpr uint32_t kBarWbm2Sw0R0       = 0x0b4e08u; // type 13[0], ring_id=128, esz=8, DST, sh=19 (TX comp, rbm=5)
 constexpr uint32_t kBarWbm2Sw0R2       = 0x0b70c8u;
-constexpr uint32_t kBarWbm2Sw3R0       = 0x0b4f70u; // type 13[3], ring_id=131, esz=8, DST, sh=22 (RX rel, rbm=8)
+constexpr uint32_t kBarWbm2Sw3R0       = 0x0b4f70u; // type 13[3], ring_id=131, esz=8, DST, sh=22 (RX rel)
 constexpr uint32_t kBarWbm2Sw3R2       = 0x0b70e0u;
 
 // ---- WBM Global / Active-Ring Enable / Status registers (wpss_seg06.elf @ 0xc0138a5c, 0xc0139244) ----
@@ -176,7 +176,9 @@ constexpr uint32_t kTclBank0StaEthVal      = 0x00000c04u;
 // Bank 1: encap_type=RAW(0<<1=0x0) | addrx_en(1<<10) | addry_en(1<<11) = 0x00000c00
 constexpr uint32_t kTclBank1AwdlRawVal     = 0x00000c00u;
 constexpr uint32_t kRbmTxSw0               = 5u; // WBM2SW_RELEASE[0]
-constexpr uint32_t kRbmRxSw3               = 8u; // WBM2SW_RELEASE[3]
+// Owner of the RX buffers (DP_WBM2SW_RBM). The firmware handles received frames itself when it answers ARP requests, and it
+// asserts on any other owner than this one, itself or a link descriptor list. RX errors arrive on WBM2SW_RELEASE[3] anyway.
+constexpr uint32_t kRbmRxSw1               = 6u;
 
 // ---- REO Configuration registers (hal_reo_setup_generic_be @ 0x420b44, hal_reo_config_7750 @ 0x4334e8) ----
 constexpr uint32_t kBarReoGeneralEnable    = 0x0b8000u; // RMW |= 0x0c
@@ -404,7 +406,7 @@ inline TxCompInfo decodeWbmTxComp(const uint32_t desc[8]) {
 inline void encodeRxdmaBufDesc(uint32_t desc[2], uint64_t bufIova, uint32_t swCookie) {
     desc[0] = static_cast<uint32_t>(bufIova);
     desc[1] = static_cast<uint32_t>((bufIova >> 32) & 0xffu) |
-              ((kRbmRxSw3 & 0xfu) << 8) |
+              ((kRbmRxSw1 & 0xfu) << 8) |
               ((swCookie & 0xfffffu) << 12);
 }
 

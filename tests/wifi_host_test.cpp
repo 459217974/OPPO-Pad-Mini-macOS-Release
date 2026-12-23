@@ -266,8 +266,37 @@ static void testCeHtcWmiWire() {
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x02050008u && opd2515_wmi::rdLe32(buf + 0x08u) == 0x00020002u);
     assert(buildWmiWowWakeEventsCmd(buf, 0u, true, kWowStaWakeEvents) == 0x10u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0089000cu && opd2515_wmi::rdLe32(buf + 0x0cu) == 0x535u);
-    assert(buildWmiHwDataFilterCmd(buf, 0u, true) == 0x10u);
-    assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x026c000cu && opd2515_wmi::rdLe32(buf + 0x08u) == 1u);
+    assert(buildWmiHwDataFilterCmd(buf, 0u, true, kFilterBroadcast) == 0x10u);
+    assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x026c000cu && opd2515_wmi::rdLe32(buf + 0x08u) == 1u &&
+           opd2515_wmi::rdLe32(buf + 0x0cu) == 1u);
+    {
+        uint8_t big[kArpNsOffloadMax];
+        WifiOffloadAddrs a = {};
+        a.v4Count = 1u;
+        a.v6Count = 1u;
+        const uint8_t ip[4] = { 192, 168, 2, 24 };
+        memcpy(a.v4[0], ip, 4u);
+        for (uint8_t i = 0; i < 16u; ++i) a.v6[0][i] = static_cast<uint8_t>(0x10u + i);
+        assert(buildWmiArpNsOffloadCmd(big, 0u, &a, mac) == 0xe8u);
+        assert(opd2515_wmi::rdLe32(big + 0x00u) == 0x007b000cu && opd2515_wmi::rdLe32(big + 0x0cu) == 0u);
+        assert(opd2515_wmi::rdLe32(big + 0x68u) == 0u); // second NS tuple unused
+        assert(opd2515_wmi::rdLe32(big + 0x10u) == 0x001200a0u && opd2515_wmi::rdLe32(big + 0x14u) == 0x007d004cu);
+        assert(opd2515_wmi::rdLe32(big + 0x18u) == 3u && memcmp(big + 0x1cu, a.v6[0], 16u) == 0);
+        assert(big[0x3cu] == 0xffu && big[0x3du] == 0x02u && big[0x47u] == 0x01u && big[0x48u] == 0xffu &&
+               big[0x49u] == 0x1du && big[0x4bu] == 0x1fu);
+        assert(memcmp(big + 0x5cu, mac, 6u) == 0);
+        assert(opd2515_wmi::rdLe32(big + 0xb4u) == 0x00120030u && opd2515_wmi::rdLe32(big + 0xb8u) == 0x007c0014u);
+        assert(opd2515_wmi::rdLe32(big + 0xbcu) == 1u && memcmp(big + 0xc0u, ip, 4u) == 0);
+        assert(opd2515_wmi::rdLe32(big + 0xd4u) == 0u); // second ARP tuple unused
+        assert(buildWmiArpNsOffloadCmd(big, 0u, nullptr, mac) == 0xe8u && opd2515_wmi::rdLe32(big + 0xbcu) == 0u);
+        uint8_t keys[32], replay[8] = { 0, 0, 0, 0, 0, 0, 1, 2 }, gtk[0x34];
+        for (uint8_t i = 0; i < 32u; ++i) keys[i] = i;
+        assert(buildWmiGtkOffloadCmd(gtk, 0u, true, keys, replay) == 0x34u);
+        assert(opd2515_wmi::rdLe32(gtk) == 0x005b0030u && opd2515_wmi::rdLe32(gtk + 8u) == 0x01000000u);
+        assert(gtk[0x0cu] == 16u && gtk[0x1cu] == 0u && gtk[0x2cu] == 2u && gtk[0x2du] == 1u && gtk[0x33u] == 0u);
+        assert(buildWmiGtkOffloadCmd(gtk, 0u, false, keys, replay) == 0x34u);
+        assert(opd2515_wmi::rdLe32(gtk + 8u) == 0x02000000u && gtk[0x1du] == 0u);
+    }
     assert(buildWmiWowEnableCmd(buf, 0u, 0u) == 0x10u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0077000cu && opd2515_wmi::rdLe32(buf + 0x04u) == 1u);
     assert(opd2515_wmi::rdLe32(buf + 0x08u) == 0u && opd2515_wmi::rdLe32(buf + 0x0cu) == 0u);
@@ -544,7 +573,7 @@ static void testDpAndHttCodecs() {
     uint32_t rxd[2] = {};
     encodeRxdmaBufDesc(rxd, 0xb02a0000ULL, 0x45u);
     assert(rxd[0] == 0xb02a0000u);
-    assert(((rxd[1] >> 8) & 0xfu) == kRbmRxSw3);
+    assert(((rxd[1] >> 8) & 0xfu) == kRbmRxSw1);
     assert(((rxd[1] >> 12) & 0xfffffu) == 0x45u);
 
     uint32_t reo[8] = {};

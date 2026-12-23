@@ -86,6 +86,8 @@ int  opd2515_wifi_chip_sleep(void);
 void opd2515_lpm_rail_system(void);
 void opd2515_lpm_soc_ms(uint64_t ms[3]);
 int  opd2515_usb_system_sleep(void);
+void opd2515_wifi_wake_on_magic(bool on);
+bool opd2515_lpm_net_drain(void);
 void opd2515_usb_system_wake(void);
 bool opd2515_lpm_clk_wants_usb(void);
 void opd2515_lpm_clk_usb_halted(bool halted);
@@ -1601,6 +1603,8 @@ static void sysAlarmListen(void) {
     keys[1] = OSSymbol::withCString(kIOPMSettingMaintenanceWakeCalendarKey);
     keys[2] = OSSymbol::withCString(kIOPMSettingSleepServiceWakeCalendarKey);
     if (keys[0] && keys[1] && keys[2]) (void)root->registerPMSettingController(keys, sysAlarmSet, root, 0, &gSys.alarmHandle);
+    static uint32_t netFeature = 0u;
+    root->publishFeature("WakeOnMagicPacket", kIOPMSupportedOnAC, &netFeature);
 }
 
 static uint64_t sysBattery(Opd2515BatteryTelemetry *b);
@@ -1663,7 +1667,7 @@ static uint64_t sysBattery(Opd2515BatteryTelemetry *b) {
 }
 
 static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
-    if (!opd2515_lpm::alarmIsDark(gSys.wake)) opd2515_buttons_set_screen_off(0, "wake");
+    if (!opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote)) opd2515_buttons_set_screen_off(0, "wake");
     Opd2515BatteryTelemetry b = {};
     const uint64_t ms = (sysBattery(&b) - gSys.batNs) / 1000000ULL;
     sm8845_usbcon_printf("[pm] sys sleep #%u: slept=%llums avg_mw=%u uah=%d->%d mv=%d window=%llums usb=%u->%u"
@@ -1673,6 +1677,13 @@ static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
                          b.chargeUah, b.vbatMv, (unsigned long long)ms, gSys.bat.usbOnline, b.usbOnline,
                          (unsigned long long)gSys.soc[0], (unsigned long long)gSys.soc[1], (unsigned long long)gSys.soc[2], gSys.chunks,
                          (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries, gSys.wake, gSys.remote, gSys.remoteIrqs);
+}
+
+// "Wake for network access" in System Settings. It is offered and used with a charger only, as on a MacBook.
+static bool sysNetWake(void) {
+    unsigned long on = 0ul;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    return gSys.bat.usbOnline != 0u && root && root->getAggressiveness(kPMEthernetWakeOnLANSettings, &on) == kIOReturnSuccess && on != 0ul;
 }
 
 static int sysSleep(void) {
@@ -1690,6 +1701,9 @@ static int sysSleep(void) {
     opd2515_psci_idle_get_stats(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &ss3[0], nullptr, nullptr, nullptr, nullptr);
     gSys.audio = opd2515_mic_system_sleep() ? 1u : 0u;
     if (opd2515_audio_system_sleep(1)) gSys.audio |= 2u;
+    const bool net = sysNetWake();
+    opd2515_wifi_wake_on_magic(net);
+    if (net) (void)opd2515_lpm_net_drain();
     gSys.wifiRc = gSys.wifi ? opd2515_wifi_chip_sleep() : 1;
     const bool usb = opd2515_lpm_clk_wants_usb() && opd2515_usb_system_sleep() != 0;
     opd2515_lpm_clk_usb_halted(usb);
@@ -1718,7 +1732,7 @@ static int sysSleep(void) {
         bzero(out, sizeof(out));
         // SS3 stops the CPU timers that the threads running between two freezes wait on; the freeze sets one that runs on.
         (void)opd2515_psci_idle_set_mode(3u);
-        rc = opd2515_lpm_freeze(sec, out, nullptr, &ddrRc, 1, &mdpRc, 15u);
+        rc = opd2515_lpm_freeze(sec, out, nullptr, &ddrRc, 1, &mdpRc, net && gSys.wifiRc == 0 ? 31u : 15u);
         (void)opd2515_psci_idle_set_mode(mode);
         gSys.sleptNs += out[0];
         gSys.retries += out[3];
@@ -1727,6 +1741,8 @@ static int sysSleep(void) {
             gSys.remoteIrqs++;
             gSys.remote = sysRemoteEvent(&notifs, &online);
             if (gSys.remote == opd2515_lpm::kRemoteNone) rc = 0;
+        } else if (rc == -1 && out[4] == opd2515_lpm::kIntidWifiCe2) {
+            gSys.remote = opd2515_lpm::kRemoteNet;
         }
     } while (rc == 0);
     opd2515_lpm_clk_usb_halted(false);
@@ -1741,14 +1757,15 @@ static int sysSleep(void) {
     gSys.rc = rc;
     gSys.count++;
     gSys.wake = rc == 0 ? alarm : static_cast<uint32_t>(opd2515_lpm::kAlarmNone);
-    const bool dark = opd2515_lpm::alarmIsDark(gSys.wake);
+    const bool dark = opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote);
     opd2515_sys_sleep_set_dark(dark);
     if (dark) gSys.darkWakes++;
     // "rtc" makes the root domain tell powerd which alarm this was
     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
         root->claimSystemWakeEvent(root, kIOPMWakeEventSource, rc == 0 ? "rtc" :
                                    gSys.remote == opd2515_lpm::kRemoteLid ? "lid" :
-                                   gSys.remote == opd2515_lpm::kRemoteCharger ? "charger" : "PowerButton");
+                                   gSys.remote == opd2515_lpm::kRemoteCharger ? "charger" :
+                                   gSys.remote == opd2515_lpm::kRemoteNet ? "WiFi.MagicPacket" : "PowerButton");
     }
     __atomic_store_n(&gSys.asleep, 0u, __ATOMIC_RELEASE);
     const int lid = opd2515_sensors_lid_closed();
