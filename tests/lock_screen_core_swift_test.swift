@@ -35,11 +35,12 @@ struct LockScreenCoreSwiftTest {
         testHardwareKeyboard()
         testLoginWindow()
         testNeverVisibleWithoutRaise()
+        testPasswordAreaStaysVisible()
         if failures > 0 {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_core_swift_test (9 suites)")
+        print("PASS: lock_screen_core_swift_test (10 suites)")
     }
 
     private static func testDesktopIsUntouched() {
@@ -105,6 +106,26 @@ struct LockScreenCoreSwiftTest {
         check(p.evaluate(inputs()) == raised, "dismiss works at the login window")
         p.noteUserTouch(insideKeyboard: false)
         check(p.evaluate(inputs()) == shown, "tap brings it back")
+    }
+
+    private static func testPasswordAreaStaysVisible() {
+        // Logical screen sizes of the panel at 2.0x, 2.5x and 2.625x, both orientations.
+        for (w, h) in [(840.0, 1260.0), (672.0, 1008.0), (640.0, 960.0)] {
+            for size in [CGSize(width: w, height: h), CGSize(width: h, height: w)] {
+                let screen = CGRect(origin: .zero, size: size)
+                let kbd = min(max(size.height * 0.335, 236), min(336, size.height * 0.36))
+                let docked = CGRect(x: 6, y: 6, width: size.width - 12, height: kbd)
+                let f = OPDLockScreenPlacement.lifted(docked, in: screen)
+                check(f.minY >= OPDLockScreenPlacement.passwordAreaHeight, "covers the password field on \(size)")
+                check(screen.contains(f) && f.size == docked.size && f.minX == docked.minX, "off screen on \(size)")
+            }
+        }
+        let high = CGRect(x: 10, y: 400, width: 352, height: 258)
+        let tall = CGRect(x: 0, y: 0, width: 672, height: 1008)
+        check(OPDLockScreenPlacement.lifted(high, in: tall) == high, "a keyboard already above stays put")
+        let short = CGRect(x: 0, y: 0, width: 800, height: 400)
+        let g = OPDLockScreenPlacement.lifted(CGRect(x: 6, y: 6, width: 788, height: 258), in: short)
+        check(short.contains(g), "a short screen keeps every key reachable")
     }
 
     private static func testNeverVisibleWithoutRaise() {

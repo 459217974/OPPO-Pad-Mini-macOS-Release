@@ -7,6 +7,7 @@
 //
 // Compiled standalone by tests/lock_screen_core_swift_test.swift.
 
+import CoreGraphics
 import Foundation
 
 /// Snapshot of everything the decision depends on.
@@ -94,5 +95,22 @@ public struct OPDLockScreenKeyboardPolicy: Sendable {
     private mutating func reset() {
         hasUserInteracted = false
         isDismissed = false
+    }
+}
+
+/// Keeps the keyboard clear of what the user has to see on the stock lock screen.
+public enum OPDLockScreenPlacement {
+    /// loginwindow puts the avatar, the password field and its hint at the bottom center of the
+    /// screen, within this distance of the bottom edge. The clock is at the top.
+    public static let passwordAreaHeight: CGFloat = 200
+
+    /// Lifts a keyboard frame above the password area. A screen too short for both keeps the
+    /// whole keyboard on screen.
+    public static func lifted(_ frame: CGRect, in screen: CGRect, margin: CGFloat = 6) -> CGRect {
+        var f = frame
+        let lowest = max(frame.minY, screen.minY + passwordAreaHeight)
+        let highest = max(screen.minY + margin, screen.maxY - margin - frame.height)
+        f.origin.y = min(lowest, highest)
+        return f
     }
 }

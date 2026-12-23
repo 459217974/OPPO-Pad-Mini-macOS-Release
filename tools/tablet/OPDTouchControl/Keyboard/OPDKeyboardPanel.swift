@@ -1935,6 +1935,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     var currentPanelFrame: NSRect { panel.frame }
 
     private func computeTargetFrame() -> NSRect {
+        let frame = computeDesktopFrame()
+        guard isLockScreenActive, let screen = NSScreen.main ?? NSScreen.screens.first else { return frame }
+        return OPDLockScreenPlacement.lifted(frame, in: screen.frame)
+    }
+
+    private func computeDesktopFrame() -> NSRect {
         let scr = NSScreen.main ?? NSScreen.screens.first
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
