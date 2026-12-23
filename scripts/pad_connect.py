@@ -24,10 +24,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from ui_harness import discover_en1_ssh_target  # noqa: E402
+from ui_harness import DEFAULT_SSH_USER as DEFAULT_USER, discover_en1_ssh_target  # noqa: E402
 
 CTL_DIR = Path("/tmp/opd-ssh-ctl")
-DEFAULT_USER = os.environ.get("OPD2515_SSH_USER", "macos")
 DEFAULT_IMG = ROOT / "out" / "opd2515-stage6b.img"
 
 

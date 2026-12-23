@@ -919,6 +919,7 @@ def gate_c_host_unit_test(
         kbd_dir / "OPDQuickTypeEngine.swift",
         kbd_dir / "OPDTopBarView.swift",
         kbd_dir / "OPDMultiTouchKeyView.swift",
+        kbd_dir / "OPDOwnWindowKeys.swift",
         ROOT / "tests/kbd_ui_render_test.swift",
     ]
     if run_macos and all(s.is_file() for s in swift_ui_srcs):

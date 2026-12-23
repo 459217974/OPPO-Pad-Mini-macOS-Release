@@ -128,6 +128,7 @@ int main(int argc, char **argv) {
         LockoutDecision dec = evaluateLockout(lst, static_cast<int64_t>(std::time(nullptr)));
         DisplayAlignState dst;
         bool dstPresent = loadDisplayState(dst);
+        const std::string account = vaultOk ? env.username : ownerAccount();
         printf("{\n"
                "  \"authdbEnabled\": %s,\n"
                "  \"autoLoginEnabled\": %s,\n"
@@ -159,7 +160,7 @@ int main(int argc, char **argv) {
                hasBootAutoLoginMarker() ? "true" : "false",
                vaultOk ? "true" : "false",
                (vaultExists && !vaultOk) ? "true" : "false",
-               vaultOk ? env.username.c_str() : "macos",
+               account.c_str(),
                (vaultOk && env.pinSlot.enabled) ? "true" : "false",
                (vaultOk && env.pinSlot.enabled) ? env.pinSlot.pinLength : 4u,
                (vaultOk && env.patternSlot.enabled) ? "true" : "false",
@@ -362,7 +363,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (keepAuto) {
-            (void)setAutoLogin(true, "macos");
+            (void)setAutoLogin(true);
         }
         printf("PASS: system.login.console updated to OPDUnlockPlugin:pin (autoLogin %s)\n",
                keepAuto ? "kept ON" : "disabled");
@@ -388,7 +389,7 @@ int main(int argc, char **argv) {
         if (!requireRoot("autologin")) return 1;
         if (argc < 3) { usage(); return 2; }
         bool on = (strcmp(argv[2], "on") == 0);
-        std::string user = (argc >= 4) ? argv[3] : "macos";
+        std::string user = (argc >= 4) ? argv[3] : "";
         if (!setAutoLogin(on, user)) {
             fprintf(stderr, "FAIL: autologin toggle failed\n");
             return 1;

@@ -126,7 +126,7 @@ deploy_remote() {
         for cand in "${SCRIPT_DIR}/../../../scripts" "${SCRIPT_DIR}/../../scripts"; do
             if [ -f "${cand}/ui_harness.py" ]; then
                 parent_scripts="$(cd "$cand" && pwd)"
-                target="$(python3 -c "import sys; sys.path.insert(0, '${parent_scripts}'); from ui_harness import discover_en1_ssh_target; _, t = discover_en1_ssh_target(10.0); print('macos@' + t if t else '')")"
+                target="$(python3 -c "import sys; sys.path.insert(0, '${parent_scripts}'); from ui_harness import DEFAULT_SSH_USER, discover_en1_ssh_target; _, t = discover_en1_ssh_target(10.0); print(DEFAULT_SSH_USER + '@' + t if t else '')")"
                 break
             fi
         done

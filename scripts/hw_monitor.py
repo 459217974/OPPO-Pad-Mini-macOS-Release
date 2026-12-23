@@ -193,10 +193,10 @@ class TelemetryCollector:
             self.is_ipv6 = "%" in self.resolved_target or self.resolved_target.count(":") >= 2
             return
         try:
-            from ui_harness import discover_en1_ssh_target
+            from ui_harness import DEFAULT_SSH_USER, discover_en1_ssh_target
             _, target = discover_en1_ssh_target(3.0)
             if target:
-                self.resolved_target = f"macos@{target}"
+                self.resolved_target = f"{DEFAULT_SSH_USER}@{target}"
                 self.is_ipv6 = True
         except Exception:
             pass
@@ -217,7 +217,7 @@ class TelemetryCollector:
             "-o", f"ControlPath={self.ctl_sock}",
             "-o", "ControlPersist=30",
             self.resolved_target,
-            "/Users/macos/bin/opd-hw-check --json 2>/dev/null || /usr/local/bin/opd-hw-check --json",
+            "~/bin/opd-hw-check --json 2>/dev/null || /usr/local/bin/opd-hw-check --json",
         ]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
         if r.returncode == 0 and r.stdout.strip().startswith("{"):

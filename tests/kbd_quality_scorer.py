@@ -66,6 +66,7 @@ def main():
             str(KBD_DIR / "OPDQuickTypeEngine.swift"),
             str(KBD_DIR / "OPDTopBarView.swift"),
             str(KBD_DIR / "OPDMultiTouchKeyView.swift"),
+            str(KBD_DIR / "OPDOwnWindowKeys.swift"),
             str(RELEASE_ROOT / "tests/kbd_ui_render_test.swift"),
             "-framework", "AppKit", "-framework", "QuartzCore",
             "-framework", "AVFoundation", "-framework", "CoreText",

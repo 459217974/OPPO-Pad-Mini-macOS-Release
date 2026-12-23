@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-SCALE_BIN="${SCALE_BIN:-/Users/macos/bin/opd-display-scale}"
+SCALE_BIN="${SCALE_BIN:-$HOME/bin/opd-display-scale}"
 
 show_status() {
     echo "=== OPD2515 8.8\" Small-Screen UX Status ==="

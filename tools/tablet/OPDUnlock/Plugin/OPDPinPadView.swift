@@ -36,7 +36,7 @@ enum OPDHandedness: String, CaseIterable {
 }
 
 struct OPDUnlockStatusModel {
-    var username: String = "macos"
+    var username: String = ""
     var pinEnabled: Bool = true
     var pinLength: Int = 4
     var patternEnabled: Bool = false

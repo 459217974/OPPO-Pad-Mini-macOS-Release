@@ -234,7 +234,7 @@
 | 3 | 已部署支持 AArch64 EFI 启动的 **GBL Fastboot（仅支持 GBL，不支持 Android 原厂 Fastboot，`fastboot getvar product` 须返回 `canoe`）** | 必需 | 必需 | 必需 |
 | 4 | LUN0 `p16 unixnu`（512 GB 推荐 `328 GiB`；256 GB 推荐 `150` 或 `118 GiB`）已通过 `scripts/build_shngroot.py` 写入 `16.395 GiB` macOS 27.3 (`26C5035r`) `SHNGROOT v2` 根系统盘 | 必需 | 必需 | 必需 |
 | 5 | `p16` 中段持久化 `SHNGDATA` 已执行过一次 `boot_macos.sh --init-data` 完成初始化（256 GB 机型已在本地生成 `128`/`96 GiB` 种子） | 必需（仅首次） | 已完成 | 已完成 |
-| 6 | 已用 `scripts/extract_vendor_fw.sh` 从本机 Android 提取 `vpu40_1v.mbn` + `sensors_registry.bin` 并拷入 macOS `/Users/macos/Library/Firmware/` | 必需（硬解/旋屏） | 已完成 | 已完成 |
+| 6 | 已用 `scripts/extract_vendor_fw.sh` 从本机 Android 提取 `vpu40_1v.mbn` + `sensors_registry.bin` 并拷入 macOS `/private/var/ngpu/firmware/` | 必需（硬解/旋屏） | 已完成 | 已完成 |
 | 7 | 已完成 LUN0 主/备 GPT 与 `efisp` 原始只读备份 | 强制必需 | 建议 | 强制必需 |
 
 ### 3. 一键只读检查前置条件（0 写盘，强烈建议引导前先跑！）
@@ -306,7 +306,7 @@ bash scripts/boot_macos.sh --init-data
 bash scripts/boot_macos.sh
 ```
 
-> **初始系统登录凭据**：镜像内预置的初始管理员账户名与密码均为 **`macos`**（用户名：`macos`，密码：`macos`；同样适用于首次 SSH 登录与 `sudo`，建议首次进入桌面后在「系统设置 → 用户与群组」中按需修改密码）。
+> **初始系统登录凭据**：初始管理员的用户名和密码是构建数据种子时自己设置的，同样用于首次 SSH 登录与 `sudo`。设置方法见 [docs/FAQ_AND_RECOVERY.md](docs/FAQ_AND_RECOVERY.md) 的 Q6。
 
 ### 阶段 2：脱离电脑线无损双系统（出门不带线，开机一键选 Android / macOS）
 

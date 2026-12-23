@@ -54,7 +54,7 @@ from fb_snap_decode import (  # noqa: E402
     parse_snapshots_from_text,
     write_rgb888_png,
 )
-from ui_harness import TabletSsh, discover_en1_ssh_target  # noqa: E402
+from ui_harness import DEFAULT_SSH_USER, TabletSsh, discover_en1_ssh_target  # noqa: E402
 from usb_console import find_port, open_serial  # noqa: E402
 
 # Native GT9966 / BOE XN254 portrait panel dimensions (Opd2515TouchGesture.h).
@@ -284,7 +284,7 @@ def _normalize_ssh_spec(spec: str) -> tuple[str, bool]:
     if "@" in s:
         user, host = s.split("@", 1)
     else:
-        user, host = "macos", s
+        user, host = DEFAULT_SSH_USER, s
     host = host.strip()
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
@@ -884,7 +884,7 @@ class PadUI:
         if not self._ssh_discover_failed:
             try:
                 rc, out, _ = self.ssh_exec(
-                    "/Users/macos/bin/opd-display-rotate status 2>/dev/null || "
+                    "~/bin/opd-display-rotate status 2>/dev/null || "
                     "cat /tmp/opd2515_display_rot.txt 2>/dev/null || true",
                     timeout=6.0,
                 )
@@ -949,7 +949,7 @@ class PadUI:
                 "echo \"BUILD_INFO:$(sysctl -n kern.opd2515.build_info 2>/dev/null || echo NONE)\"; "
                 "echo \"BOOT_GUARD:$(sysctl -n kern.opd2515.boot_guard 2>/dev/null || echo NONE)\"; "
                 "echo \"BOOTTIME:$(sysctl -n kern.boottime 2>/dev/null || echo NONE)\"; "
-                "/Users/macos/bin/opd-display-rotate status 2>/dev/null || "
+                "~/bin/opd-display-rotate status 2>/dev/null || "
                 "cat /tmp/opd2515_display_rot.txt 2>/dev/null || true",
                 timeout=6.0,
             )
@@ -1936,7 +1936,7 @@ class PadUI:
     def agent_snap(self) -> dict[str, Any]:
         """Run `opd-agent snap` (or lightweight inline fallback) for daemon PIDs & .ips count."""
         rc, out, _ = self.ssh_exec(
-            "if [ -x /Users/macos/bin/opd-agent ]; then /Users/macos/bin/opd-agent snap; "
+            "if [ -x ~/bin/opd-agent ]; then ~/bin/opd-agent snap; "
             "elif [ -x /usr/local/bin/opd-agent ]; then /usr/local/bin/opd-agent snap; "
             "else echo '__NO_AGENT__'; fi",
             timeout=10.0,
@@ -1954,7 +1954,7 @@ class PadUI:
             'for p in WindowServer loginwindow airportd bluetoothd coreaudiod ControlCenter OPDTouchControl; do '
             '  pid="$(pgrep -x "$p" 2>/dev/null | head -n 1)"; PIDS="${PIDS}\\"$p\\":${pid:-0},"; '
             'done; '
-            'IPS="$(ls -1 /Library/Logs/DiagnosticReports/*.ips /Users/macos/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | wc -l | tr -d " ")"; '
+            'IPS="$(ls -1 /Library/Logs/DiagnosticReports/*.ips ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | wc -l | tr -d " ")"; '
             'printf "{\\"pids\\":{%s},\\"ips_count\\":%s,\\"fallback\\":true}\\n" "${PIDS%,}" "${IPS:-0}"'
         )
         out2 = self._ssh_check(fallback_cmd, timeout=10.0, desc="agent_snap fallback")

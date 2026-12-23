@@ -181,7 +181,7 @@ def run_cmd(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
         return 1, "", str(e)
 
 
-def discover_ecm_ssh_targets(user: str = "macos") -> list[str]:
+def discover_ecm_ssh_targets(user: str = os.environ.get("OPD2515_SSH_USER", "macos")) -> list[str]:
     """Auto-discover OPD2515 USB-C CDC-ECM link-local IPv6 SSH targets.
 
     The OPD2515 USB-C ECM gadget uses deterministic locally-administered MACs

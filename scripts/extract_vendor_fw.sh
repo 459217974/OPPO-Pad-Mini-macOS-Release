@@ -152,9 +152,10 @@ ls -lh "${OUT_DIR}/vpu40_1v.mbn" "${OUT_DIR}/sensors_registry.bin"
 cat <<EOF
 
 Next step (once booted into macOS 27.3):
-  Copy BOTH files into /Users/macos/Library/Firmware/ (or /private/var/ngpu/firmware/)
-  on the tablet via SSH (USB-C en1 or Wi-Fi), then reboot macOS once:
+  Copy BOTH files into /private/var/ngpu/firmware/ on the tablet via SSH (USB-C en1 or Wi-Fi),
+  then reboot macOS once:
 
-    ssh macos@<TABLET_IP> "mkdir -p /Users/macos/Library/Firmware"
-    scp "${OUT_DIR}/vpu40_1v.mbn" "${OUT_DIR}/sensors_registry.bin" macos@<TABLET_IP>:/Users/macos/Library/Firmware/
+    ssh <USER>@<TABLET_IP> "mkdir -p ~/Library/Firmware"
+    scp "${OUT_DIR}/vpu40_1v.mbn" "${OUT_DIR}/sensors_registry.bin" <USER>@<TABLET_IP>:Library/Firmware/
+    ssh -t <USER>@<TABLET_IP> "sudo mkdir -p /private/var/ngpu/firmware && sudo install -m 644 ~/Library/Firmware/vpu40_1v.mbn ~/Library/Firmware/sensors_registry.bin /private/var/ngpu/firmware/"
 EOF

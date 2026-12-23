@@ -224,7 +224,7 @@ if [[ -n "$SSH_USER_TARGET" ]]; then
             mkdir -p /tmp/opd_cam_stage ~/Library/OPDCamera ~/Library/LaunchAgents
             tar -C /tmp/opd_cam_stage -xf -
             mv /tmp/opd_cam_stage/OPDCamera.systemextension ~/Library/OPDCamera/OPDCamera.systemextension
-            mv /tmp/opd_cam_stage/org.unixnu.opd-camera.user.plist ~/Library/LaunchAgents/org.unixnu.opd-camera.plist
+            sed "s#/Users/macos/#$HOME/#" /tmp/opd_cam_stage/org.unixnu.opd-camera.user.plist > ~/Library/LaunchAgents/org.unixnu.opd-camera.plist
             rm -rf /tmp/opd_cam_stage
             echo "Installed ~/Library/OPDCamera/OPDCamera.systemextension & ~/Library/LaunchAgents/org.unixnu.opd-camera.plist"
         '

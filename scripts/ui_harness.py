@@ -29,6 +29,8 @@ from device_lease import (  # noqa: E402
     read_tablet_state,
     update_tablet_state,
 )
+# Short name of the tablet account; set OPD2515_SSH_USER when it is not the image default.
+DEFAULT_SSH_USER = os.environ.get("OPD2515_SSH_USER", "macos")
 HOST_ECM_MAC = "02:4f:50:44:25:16"
 TABLET_ECM_MAC_RE = re.compile(r"0?2:4f:50:44:25:17", re.I)
 
@@ -103,7 +105,7 @@ class TabletSsh:
             "-o", "ControlMaster=auto",
             "-o", f"ControlPath={self.ctl}",
             "-o", "ControlPersist=60",
-            f"macos@{self.target}",
+            f"{DEFAULT_SSH_USER}@{self.target}",
         ]
 
     def exec(self, cmd: str, timeout: float = 20.0) -> tuple[int, str, str]:
@@ -113,7 +115,7 @@ class TabletSsh:
         return self.exec(cmd, timeout=timeout)
 
     def close(self) -> None:
-        subprocess.run(["ssh", "-O", "exit", "-o", f"ControlPath={self.ctl}", f"macos@{self.target}"],
+        subprocess.run(["ssh", "-O", "exit", "-o", f"ControlPath={self.ctl}", f"{DEFAULT_SSH_USER}@{self.target}"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -138,27 +140,27 @@ def deploy_tools(ssh: TabletSsh) -> None:
     if rc != 0:
         raise RuntimeError(f"Failed to compile opd-bench-120hz: {err}")
 
-    ssh.exec("mkdir -p /Users/macos/bin", timeout=10.0)
+    ssh.exec("mkdir -p ~/bin", timeout=10.0)
     # Pipe binaries cleanly over SSH (avoids scp IPv6 bracket quirks)
     with open(bin_tmp, "rb") as f:
-        p = subprocess.run(ssh.base_args() + ["cat > /Users/macos/bin/opd-bench-120hz && chmod +x /Users/macos/bin/opd-bench-120hz"],
+        p = subprocess.run(ssh.base_args() + ["cat > ~/bin/opd-bench-120hz && chmod +x ~/bin/opd-bench-120hz"],
                            input=f.read(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0)
         if p.returncode != 0:
             raise RuntimeError(f"Failed to upload opd-bench-120hz: {p.stderr.decode()}")
 
     agent_sh = ROOT / "tools/tablet/opd-agent.sh"
     with open(agent_sh, "rb") as f:
-        p = subprocess.run(ssh.base_args() + ["cat > /Users/macos/bin/opd-agent && chmod +x /Users/macos/bin/opd-agent"],
+        p = subprocess.run(ssh.base_args() + ["cat > ~/bin/opd-agent && chmod +x ~/bin/opd-agent"],
                            input=f.read(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0)
         if p.returncode != 0:
             raise RuntimeError(f"Failed to upload opd-agent: {p.stderr.decode()}")
     update_tablet_state(overlays=["opd-bench-120hz=deployed", "opd-agent=deployed"], owner="ui_harness:deploy")
-    print("OK: deployed /Users/macos/bin/opd-bench-120hz & /Users/macos/bin/opd-agent")
+    print("OK: deployed ~/bin/opd-bench-120hz & ~/bin/opd-agent")
 
 
 def run_perf_120hz(ssh: TabletSsh, seconds: int, log_path: Path, enable_stage7: bool) -> dict:
     # 1. Pre-snapshot (daemon PIDs + .ips baseline)
-    rc_pre, pre_json, _ = ssh.exec("/Users/macos/bin/opd-agent snap", timeout=10.0)
+    rc_pre, pre_json, _ = ssh.exec("~/bin/opd-agent snap", timeout=10.0)
     pre = json.loads(pre_json.strip()) if rc_pre == 0 and pre_json.strip().startswith("{") else {}
 
     # 2. Setup kernel telemetry (+ optional Stage 7 CPU gov / GPU DCVS / DDR auto)
@@ -179,7 +181,7 @@ def run_perf_120hz(ssh: TabletSsh, seconds: int, log_path: Path, enable_stage7: 
     bench_out: dict[str, str] = {}
 
     def _run_bench() -> None:
-        rc, out, err = ssh.exec_aqua(f"/Users/macos/bin/opd-bench-120hz --ca --seconds {seconds}", timeout=seconds + 20.0)
+        rc, out, err = ssh.exec_aqua(f"~/bin/opd-bench-120hz --ca --seconds {seconds}", timeout=seconds + 20.0)
         bench_out["rc"] = str(rc)
         bench_out["out"] = out.strip()
         bench_out["err"] = err.strip()
@@ -214,7 +216,7 @@ def run_perf_120hz(ssh: TabletSsh, seconds: int, log_path: Path, enable_stage7: 
             r"exec:thermal gov off::\[thermal\] gov=0 running=0::8",
         ]
     serial_exec(teardown_steps, log_path.with_suffix(".teardown.log"), timeout=45.0)
-    rc_post, post_json, _ = ssh.exec("/Users/macos/bin/opd-agent snap", timeout=10.0)
+    rc_post, post_json, _ = ssh.exec("~/bin/opd-agent snap", timeout=10.0)
     post = json.loads(post_json.strip()) if rc_post == 0 and post_json.strip().startswith("{") else {}
 
     # 5. Audit PID drift & new .ips
@@ -263,7 +265,7 @@ def main() -> int:
                 if args.deploy:
                     deploy_tools(ssh)
                 if args.agent_snap:
-                    rc, out, err = ssh.exec("/Users/macos/bin/opd-agent snap", timeout=10.0)
+                    rc, out, err = ssh.exec("~/bin/opd-agent snap", timeout=10.0)
                     print(out.strip() or err.strip())
                     if args.perf_120hz <= 0:
                         return rc

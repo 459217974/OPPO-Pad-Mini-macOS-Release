@@ -57,14 +57,14 @@ if [[ "${1:-}" == "--deploy" || "${1:-}" == "--install" ]]; then
     exit 1
   fi
   if [[ "${1:-}" == "--install" ]]; then
-    tar -C "$ROOT/out" -cf - OPDPenBridge.app | ssh -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "macos@${TARGET}" \
+    tar -C "$ROOT/out" -cf - OPDPenBridge.app | ssh -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${OPD2515_SSH_USER:-macos}@${TARGET}" \
       "rm -rf /Applications/OPDPenBridge.app && tar -C /Applications -xf - && mkdir -p ~/Library/LaunchAgents"
-    scp -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$DIR/org.unixnu.opd-pen-bridge.plist" "macos@[${TARGET}]:~/Library/LaunchAgents/"
-    ssh -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "macos@${TARGET}" \
+    scp -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$DIR/org.unixnu.opd-pen-bridge.plist" "${OPD2515_SSH_USER:-macos}@[${TARGET}]:~/Library/LaunchAgents/"
+    ssh -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${OPD2515_SSH_USER:-macos}@${TARGET}" \
       "launchctl bootout gui/\$(id -u)/org.unixnu.opd-pen-bridge 2>/dev/null || true; pkill -f OPDPenBridge 2>/dev/null || true; sleep 0.2; launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist"
     echo "Installed /Applications/OPDPenBridge.app + LaunchAgent on ${TARGET}"
   else
-    tar -C "$ROOT/out" -cf - OPDPenBridge.app | ssh -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "macos@${TARGET}" "rm -rf /tmp/OPDPenBridge.app && tar -C /tmp -xf -"
+    tar -C "$ROOT/out" -cf - OPDPenBridge.app | ssh -6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${OPD2515_SSH_USER:-macos}@${TARGET}" "rm -rf /tmp/OPDPenBridge.app && tar -C /tmp -xf -"
     echo "Deployed to /tmp/OPDPenBridge.app on ${TARGET}"
   fi
 fi

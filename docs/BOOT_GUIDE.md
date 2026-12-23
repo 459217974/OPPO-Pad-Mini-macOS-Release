@@ -95,7 +95,7 @@ fastboot boot out/opd2515-stage6b.img
 
 发送完 184 MiB 镜像后（USB 3.x 约需 4–6 秒），平板会自动由 `UniXNU.efi → DarwinBoot → XNU` 引导进入原生 macOS 27.3！
 
-> **初始账户与密码**：本镜像初始登录账户名和密码均为 **`macos`**（用户名：`macos`，密码：`macos`，同时适用于 SSH 与 `sudo`；建议首次进入系统后自行修改密码）。
+> **初始账户与密码**：用户名和密码是构建数据种子时自己设置的，同时用于 SSH 与 `sudo`。设置方法见 [FAQ_AND_RECOVERY.md](FAQ_AND_RECOVERY.md) 的 Q6。
 
 ---
 

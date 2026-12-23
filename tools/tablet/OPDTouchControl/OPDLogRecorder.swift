@@ -479,13 +479,11 @@ final class OPDLogRecorder {
         try OPDLogSanitizer.sanitize(sysOut).write(to: stage.appendingPathComponent("sysctls.txt"), atomically: true, encoding: .utf8)
 
         // 3. External firmware inventory & SHA-256.
-        let fwDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Firmware", isDirectory: true)
         let fwNames = ["vpu40_1v.mbn", "sensors_registry.bin"]
         var fwReport: [[String: Any]] = []
         var missingFw: [String] = []
         for fn in fwNames {
-            let p = fwDir.appendingPathComponent(fn)
-            if fm.fileExists(atPath: p.path),
+            if let p = OPDFirmwareLocations.find(fn),
                let attrs = try? fm.attributesOfItem(atPath: p.path),
                let sz = attrs[.size] as? Int64 {
                 let hash = Self.sha256File(p) ?? "error"

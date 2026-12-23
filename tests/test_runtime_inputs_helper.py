@@ -17,6 +17,7 @@ import unittest
 import uuid
 import zlib
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/prepare_runtime_inputs.py"
@@ -91,6 +92,49 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             bad.write_bytes(b"NOTADDON1234567890123456")
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
+
+    def test_resolve_account(self) -> None:
+        resolve = self.mod.resolve_account
+        self.assertEqual(resolve("alice:a:b", "tablet"), ("alice", "a:b"))
+        with mock.patch.object(self.mod.getpass, "getpass", side_effect=["pw", "pw"]):
+            self.assertEqual(resolve("alice", "tablet"), ("alice", "pw"))
+        with mock.patch.object(sys, "stdin") as stdin, mock.patch("builtins.input", return_value=" alice "), \
+                mock.patch.object(self.mod.getpass, "getpass", side_effect=["pw", "pw"]):
+            stdin.isatty.return_value = True
+            self.assertEqual(resolve(None, "tablet"), ("alice", "pw"))
+            stdin.isatty.return_value = False
+            self.assertEqual(resolve(None, "tablet"), ("macos", "macos"))
+        with mock.patch.object(self.mod.getpass, "getpass", side_effect=["pw", "other"]), self.assertRaises(SystemExit):
+            resolve("alice", "tablet")
+        for bad in ("", ":pw", "alice:", "Alice:pw", "1a:pw", "_a:pw", "a b:pw", "../a:pw", "root:pw", "a" * 32 + ":pw", "alice:p\nw"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                resolve(bad, "tablet")
+
+    def _run_data_seed(self, *options: str) -> tuple[list[str], str]:
+        """The seed builder command and its standard input for `build-data-seed OPTIONS`."""
+        with tempfile.TemporaryDirectory() as td:
+            dmg = Path(td) / "os.dmg"
+            dmg.write_bytes(b"")
+            argv = ["prepare", "--unixnu", td, "build-data-seed", "--os-dmg", str(dmg), *options]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(self.mod.subprocess, "run") as run, \
+                    mock.patch.object(self.mod, "validate_dbr_seed", return_value={"encoded_bytes": 1, "logical_gib": 306}):
+                self.assertEqual(self.mod.main(), 0)
+            return run.call_args_list[0].args[0], run.call_args_list[0].kwargs["input"]
+
+    def test_data_seed_account_options(self) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO()):
+            cmd, stdin = self._run_data_seed()
+        self.assertEqual(stdin, "macos:macos\n")
+        self.assertIn("--auto-login", cmd)
+        self.assertNotIn("--remote-login", cmd)
+        self.assertEqual(cmd[cmd.index("--real-name") + 1], "macOS")
+        cmd, stdin = self._run_data_seed("--user", "alice:s3cret", "--no-auto-login", "--remote-login")
+        self.assertIn("--remote-login", cmd)
+        self.assertEqual(stdin, "alice:s3cret\n")
+        self.assertNotIn("--auto-login", cmd)
+        self.assertEqual(cmd[cmd.index("--real-name") + 1], "alice")
+        self.assertFalse([word for word in cmd if "s3cret" in word])
 
     def test_validate_trust_bundle_and_reject_unsorted(self) -> None:
         with tempfile.TemporaryDirectory() as td:

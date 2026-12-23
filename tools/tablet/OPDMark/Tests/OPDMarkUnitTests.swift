@@ -43,7 +43,7 @@ private func makeMockSysInfo(model: String = "MacBookPro18,3", isOpd: Bool = fal
         display_color_space: "Display P3",
         display_is_p3: true,
         is_opd2515: isOpd,
-        opd_hw_check_path: isOpd ? "/Users/macos/bin/opd-hw-check" : nil
+        opd_hw_check_path: isOpd ? "/usr/local/bin/opd-hw-check" : nil
     )
 }
 

@@ -39,10 +39,8 @@ final class OPDOnboardingProbeStore: ObservableObject {
             let markInstalled = fm.fileExists(atPath: "/Applications/OPDMark.app")
             let imeInstalled = fm.fileExists(atPath: "/Library/Input Methods/OPDInputMethod.app")
                 || fm.fileExists(atPath: "\(home)/Library/Input Methods/OPDInputMethod.app")
-            let vpuPresent = fm.fileExists(atPath: "\(home)/Library/Firmware/vpu40_1v.mbn")
-                || fm.fileExists(atPath: "/Users/macos/Library/Firmware/vpu40_1v.mbn")
-            let sensorsPresent = fm.fileExists(atPath: "\(home)/Library/Firmware/sensors_registry.bin")
-                || fm.fileExists(atPath: "/Users/macos/Library/Firmware/sensors_registry.bin")
+            let vpuPresent = OPDFirmwareLocations.find("vpu40_1v.mbn") != nil
+            let sensorsPresent = OPDFirmwareLocations.find("sensors_registry.bin") != nil
             let colorspaceInstalled = fm.fileExists(atPath: "/Library/LaunchDaemons/org.unixnu.opd-colorspace.plist")
 
             let unlockResp = OPDUnlockDaemonClient.send(["cmd": "status"])

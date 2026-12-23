@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "OPDAccountName.h"
 #include "OPDAudioSpinGuard.h"
 #include "OPDUnlockCore.h"
 
@@ -865,6 +866,19 @@ static void testAudioSpinGuard() {
     ++gPassed;
 }
 
+// ---------------------------------------------------------------------------
+// Suite 10: Account name lookup
+// ---------------------------------------------------------------------------
+static void testAccountNameLookup() {
+    const std::vector<LocalAccount> accounts = {{"root", 0}, {"_www", 70}, {"bob", 502}, {"alice", 501}, {"_hidden", 550}, {"nobody", 4294967294u}};
+    CHECK(pickOwnerAccount(accounts, "") == "alice", "lowest user uid owns the tablet");
+    CHECK(pickOwnerAccount(accounts, "bob") == "bob", "existing automatic-login user wins");
+    CHECK(pickOwnerAccount(accounts, "macos") == "alice", "stale automatic-login user is ignored");
+    CHECK(pickOwnerAccount(accounts, "root") == "alice", "system accounts never own the tablet");
+    CHECK(pickOwnerAccount({{"root", 0}}, "").empty(), "no user account");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -875,12 +889,13 @@ int main() {
     testColdBootDevAutoLogin();
     testDisplayOrientationAlignment();
     testAudioSpinGuard();
+    testAccountNameLookup();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/9 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/10 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AccountName + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

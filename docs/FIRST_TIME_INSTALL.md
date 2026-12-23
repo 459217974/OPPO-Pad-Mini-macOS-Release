@@ -321,6 +321,7 @@ bash scripts/setup_build.sh
 (cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
 
 # 3. 基于第 3 步已缓存的 OS DMG 生成持久化 Data 种子（512 GB 用 306；256 GB 改为 128 或 96）
+#    运行时按提示设置自己的用户名和密码；不需要开机自动登录时，本条和第 4 条命令都加 --no-auto-login（详见 FAQ 的 Q6）
 python3 scripts/prepare_runtime_inputs.py build-data-seed --gib 306
 
 # 4. 构建 NativeAdrenoMetal + BlueTool + AutoLogin 并从 Apple CDN 拉取官方 TrustCache
@@ -363,7 +364,7 @@ bash scripts/check_prereqs.sh --data-gib 128
    bash scripts/boot_macos.sh --init-data
    ```
    按提示输入 `INIT-DATA` 确认。脚本会基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）。
-3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已建盘落盘！
+3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（账户和密码是第 5 步设置的），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已建盘落盘！
 
 > **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`，你的所有 macOS 文件、App 和设置都会跨重启永久保留。
 
@@ -371,7 +372,7 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 ## 第 7 步：部署外置固件与开源随行交互套件
 
-进入 macOS 27.3 桌面后，通过 USB-C 单线复合网卡 `en1`（IPv6 Link-Local）或连上 Wi-Fi 后的 SSH 登录平板（用户名 `macos`，密码 `macos`）：
+进入 macOS 27.3 桌面后，通过 USB-C 单线复合网卡 `en1`（IPv6 Link-Local）或连上 Wi-Fi 后的 SSH 登录平板（使用第 5 步设置的用户名和密码，下文以 `macos` 为例）：
 
 ### 7.1 拷贝第 4 步提取的运行期固件（开启视频硬解 + 自动旋屏 + 供未来平板本机 OTA 使用）
 
@@ -379,13 +380,15 @@ bash scripts/check_prereqs.sh --data-gib 128
 TABLET="macos@<TABLET_IP>"   # 或 USB-C en1 IPv6 地址（加 -6）
 
 # 1. 拷贝运行期固件（Iris 4 硬解 + ADSP 自动旋屏）
-ssh "$TABLET" "mkdir -p /Users/macos/Library/Firmware"
+ssh "$TABLET" 'mkdir -p ~/Library/Firmware'
 scp vendor-fw-out/vpu40_1v.mbn vendor-fw-out/sensors_registry.bin \
-    "$TABLET:/Users/macos/Library/Firmware/"
+    "$TABLET:Library/Firmware/"
+#    驱动从 /private/var/ngpu/firmware 读取固件，这个目录与用户名无关（-t 用于输入 sudo 密码）
+ssh -t "$TABLET" 'sudo mkdir -p /private/var/ngpu/firmware && sudo install -m 644 ~/Library/Firmware/vpu40_1v.mbn ~/Library/Firmware/sensors_registry.bin /private/var/ngpu/firmware/'
 
 # （可选，推荐）把构建期 5 个固件也顺手存到平板，后续启用免电脑双槽 OTA 时直接就绪
 scp inputs/gpu-firmware/gen80900_* inputs/wifi-bdf/bdwlan.elf inputs/wifi-bdf/regdb.bin \
-    "$TABLET:/Users/macos/Library/Firmware/"
+    "$TABLET:Library/Firmware/"
 ```
 
 ### 7.2 安装开源随行套件（`OPDTouchControl` + `OPDCamera` + `OPDUnlock` + `opd-colorspace`）
@@ -397,7 +400,7 @@ zstd -dc releases/companion/OPDTouchControl.app.tar.zst | tar -xf - -C /tmp/opd-
 zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/opd-companion
 scp -r /tmp/opd-companion/OPDTouchControl.app "$TABLET:/Applications/"
 ssh "$TABLET" 'mkdir -p "$HOME/bin"'
-scp /tmp/opd-companion/opd-hw-check "$TABLET:/Users/macos/bin/opd-hw-check"
+scp /tmp/opd-companion/opd-hw-check "$TABLET:bin/opd-hw-check"
 ssh "$TABLET" 'chmod +x "$HOME/bin/opd-hw-check" && open -a /Applications/OPDTouchControl.app'
 
 # 2. OPDCamera（原生前后双摄 CMIOExtension，免 sudo）
@@ -426,7 +429,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
 
 确认上述全部功能运行稳定后：
 1. 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)**（约 5 分钟）从 `p16` 尾部收缩 `512 MiB` 建 `p17 unixnu_esp`，实现拔掉电脑线随时切换 Android ↔ macOS；
-2. 脱线双系统就绪后，可在平板终端执行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`，未来版本更新即可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 中完成**免电脑本机增量编译双槽 OTA**！
+2. 脱线双系统就绪后，可在平板终端执行一次 `sudo opd-updater init-builder --fw-dir ~/Library/Firmware`，未来版本更新即可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 中完成**免电脑本机增量编译双槽 OTA**！
 
 ---
 
@@ -475,7 +478,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      - 只把生成的 `out/opd2515-stage6b.img`（压缩后 ~100 MiB）传回本地 Windows/Linux 即可。
 3. **回到本地 Windows / Linux 完成第 6、7 步**：
    - 进 GBL Fastboot 执行首次 `bash scripts/boot_macos.sh --init-data`（Windows 可直接执行 `fastboot boot` 配合 `scripts/patch_bootimg_args.py` 生成的临时初始化镜像），进入 macOS 27.3 桌面。
-   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板终端运行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`——**此后所有升级都在平板本机完成，彻底无需 Mac！**
+   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板终端运行一次 `sudo opd-updater init-builder --fw-dir ~/Library/Firmware`——**此后所有升级都在平板本机完成，彻底无需 Mac！**
 
 ---
 

@@ -215,7 +215,7 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 ```bash
 # 在平板 macOS 终端中执行（需先安装 Xcode Command Line Tools + Homebrew llvm/lld/dtc）
-sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
+sudo opd-updater init-builder --fw-dir ~/Library/Firmware
 ```
 
 初始化会自动：

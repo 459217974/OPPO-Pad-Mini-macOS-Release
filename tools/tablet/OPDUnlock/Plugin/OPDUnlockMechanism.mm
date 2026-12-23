@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <string>
 
+#include "OPDAccountName.h"
 #include "OPDUnlockCore.h"
 #include "OPDUnlockBridge.h"
 
@@ -325,7 +326,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     // 2. Fetch initial status JSON (fallback to safe native password JSON if daemon unreachable)
     std::string statusResp;
     if (!daemonRpc("{\"cmd\":\"status\"}", statusResp)) {
-        statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"macos\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true}";
+        statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"" + json_detail::escape(ownerAccountName()) + "\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true}";
         pluginLog("daemon status unreachable -> forcing native password fallback");
     }
 
@@ -425,7 +426,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 
                     bool ok = false;
                     std::string errCode = "daemon_unreachable";
-                    std::string user = "macos";
+                    std::string user = ownerAccountName();
                     std::string pass;
                     uint64_t failCnt = 0, cdRem = 0, triesLeft = 0;
                     bool forceNative = !rpcOk;
@@ -471,7 +472,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
         auto onVerifyPattern = makeVerifyBlock("verify_pattern", "pattern");
 
         auto onVerifyNative = ^(NSString *username, NSString *password, OPDUnlockVerifyCallback done) {
-            std::string uStr = (username && username.length > 0) ? [username UTF8String] : "macos";
+            std::string uStr = (username && username.length > 0) ? [username UTF8String] : ownerAccountName();
             std::string pStr = password ? [password UTF8String] : "";
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 std::string req = "{\"cmd\":\"verify_native\",\"username\":\"" +

@@ -29,6 +29,7 @@ DEFAULT_COMPUTER_NAME = 'OPPO Pad Mini'
 DEFAULT_LOCAL_HOST_NAME = 'OPPO-Pad-Mini'
 SYSCONFIG_PREFS = 'Library/Preferences/SystemConfiguration/preferences.plist'
 CF_STRING_ENCODING_UTF8 = 0x08000100
+LAUNCHD_OVERRIDES = 'private/var/db/com.apple.xpc.launchd'
 
 
 def add_device_names(upstream, mount: Path, computer_name: str | None,
@@ -50,6 +51,14 @@ def add_device_names(upstream, mount: Path, computer_name: str | None,
         hostnames = system.setdefault('Network', {}).setdefault('HostNames', {})
         hostnames['LocalHostName'] = local_host_name
     upstream.write_root(path, upstream.plistlib.dumps(prefs, fmt=upstream.plistlib.FMT_XML), 0o644)
+
+
+def enable_remote_login(upstream, mount: Path):
+    """Turn on Remote Login (sshd) as `launchctl enable system/com.openssh.sshd` records it."""
+    overrides = mount / LAUNCHD_OVERRIDES
+    upstream.write_root(overrides / 'disabled.plist', upstream.plistlib.dumps({'com.openssh.sshd': False}), 0o644)
+    # launchd rebuilds the overrides from the legacy database unless this marker exists.
+    upstream.write_root(overrides / 'disabled.migrated', b'', 0o644)
 
 
 def load_upstream(unixnu_root: Path):
@@ -74,8 +83,11 @@ def main():
     ap.add_argument('--gib', type=int, default=2, choices=[2], help='Logical APFS size in GiB (must be 2 for RAM-only)')
     ap.add_argument('--skip-setup', action='store_true', help='Skip Setup Assistant (.AppleSetupDone + managed plist)')
     ap.add_argument('--user', default=None, help='Local admin account NAME:PASSWORD')
+    ap.add_argument('--user-stdin', action='store_true',
+                    help='Read NAME:PASSWORD from standard input, so the password is not in the process arguments')
     ap.add_argument('--real-name', default=None, help='Display name for --user')
     ap.add_argument('--auto-login', action='store_true', help='Configure loginwindow autoLoginUser + kcpassword')
+    ap.add_argument('--remote-login', action='store_true', help='Turn on Remote Login (SSH) from the first boot')
     ap.add_argument('--computer-name', default=DEFAULT_COMPUTER_NAME,
                     help=f'Pre-seeded SystemConfiguration ComputerName (default: {DEFAULT_COMPUTER_NAME!r}; empty to omit)')
     ap.add_argument('--local-host-name', default=DEFAULT_LOCAL_HOST_NAME,
@@ -88,8 +100,14 @@ def main():
 
     if os.geteuid() != 0:
         ap.error('run as root (sudo): macOS Data template must preserve system owners (root, _windowserver, etc.)')
+    if args.user_stdin:
+        if args.user:
+            ap.error('use either --user or --user-stdin')
+        args.user = sys.stdin.readline().rstrip('\r\n')
+    if args.user is not None and not all(args.user.partition(':')[::2]):
+        ap.error('the account needs the form NAME:PASSWORD')
     if args.auto_login and not args.user:
-        ap.error('--auto-login requires --user NAME:PASSWORD')
+        ap.error('--auto-login requires --user NAME:PASSWORD or --user-stdin')
     if args.output.exists():
         ap.error(f'refuse to overwrite existing {args.output}; remove it explicitly if regenerating')
 
@@ -129,6 +147,8 @@ def main():
                     upstream.add_home(template, scratch, args.user.split(':', 1)[0])
                 if args.auto_login:
                     upstream.add_auto_login(scratch, *args.user.split(':', 1))
+                if args.remote_login:
+                    enable_remote_login(upstream, scratch)
                 add_device_names(upstream, scratch, args.computer_name, args.local_host_name, args.host_name)
                 upstream.remove_volume_logs(scratch)
                 # Fresh 2 GiB APFS volume holds only the kept files + symlinks; zero blocks are omitted by packed_ramdisk.

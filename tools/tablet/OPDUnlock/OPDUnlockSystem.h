@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "OPDAccountName.h"
 #include "OPDUnlockCore.h"
 #include "Opd2515TouchGesture.h"
 
@@ -373,6 +374,13 @@ inline bool getAutoLoginUser(std::string &outUser) {
     }
 }
 
+// Short name of the account the tablet belongs to.
+inline std::string ownerAccount() {
+    std::string autoUser;
+    (void)getAutoLoginUser(autoUser);
+    return opd_unlock::ownerAccountName(autoUser);
+}
+
 inline bool isAutoLoginEnabled() {
     std::string u;
     return getAutoLoginUser(u);
@@ -423,12 +431,14 @@ inline bool readKcPasswordFile(std::string &outPass) {
     return ok;
 }
 
-inline bool setAutoLogin(bool enable, const std::string &username = "macos") {
+inline bool setAutoLogin(bool enable, const std::string &username = std::string()) {
     @autoreleasepool {
         if (enable) {
+            const std::string user = username.empty() ? ownerAccount() : username;
+            if (user.empty()) return false;
             return runTask(@"/usr/bin/defaults",
                            @[@"write", @"/Library/Preferences/com.apple.loginwindow",
-                             @"autoLoginUser", @"-string", @(username.c_str())],
+                             @"autoLoginUser", @"-string", @(user.c_str())],
                            nil, nil);
         } else {
             // Delete key; returns non-zero if already absent, so check after
@@ -520,7 +530,7 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
             return false;
         }
         if (reenableAutoLogin) {
-            setAutoLogin(true, "macos");
+            setAutoLogin(true);
         }
         return !isAuthDbEnabled();
     }

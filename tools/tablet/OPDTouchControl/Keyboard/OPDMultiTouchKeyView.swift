@@ -1608,6 +1608,11 @@ final class OPDMultiTouchKeyView: NSView {
         }
         quickTapDraining = true
         let next = quickTapQueue.removeFirst()
+        if OPDOwnWindowKeys.deliver(mods: next.mods, usage: next.usage) {
+            next.completion?()
+            drainNextQuickTap()
+            return
+        }
         hidComposer.beginPulse(mods: next.mods, usage: next.usage)
         emitComposedReport()
 

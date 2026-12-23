@@ -783,6 +783,12 @@ def build_from_source_tarball(
     return result
 
 
+def tablet_firmware_dirs() -> list[Path]:
+    """Where the owner's firmware may be on the tablet: the shared directory, then each home folder."""
+    homes = sorted(p for p in Path("/Users").glob("*/Library/Firmware") if not p.parents[1].is_symlink())
+    return [Path("/private/var/ngpu/firmware"), *homes]
+
+
 def init_builder(
     *,
     workspace: Path,
@@ -800,7 +806,7 @@ def init_builder(
         (workspace / sub).mkdir(parents=True, exist_ok=True)
 
     # Import user-extracted firmware if supplied or present in standard locations
-    fw_sources = [d for d in (fw_dir, Path("/Users/macos/Library/Firmware"), repo_dir / "inputs" if repo_dir else None) if d and d.is_dir()]
+    fw_sources = [d for d in (fw_dir, *tablet_firmware_dirs(), repo_dir / "inputs" if repo_dir else None) if d and d.is_dir()]
     fw_targets = {
         "gen80900_gmu.bin": workspace / "inputs" / "gpu-firmware" / "gen80900_gmu.bin",
         "gen80900_sqe.fw": workspace / "inputs" / "gpu-firmware" / "gen80900_sqe.fw",

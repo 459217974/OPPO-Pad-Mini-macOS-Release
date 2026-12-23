@@ -621,6 +621,44 @@ func runLockScreenSuite() {
     print("PASS: kbd lock screen layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
 }
 
+@MainActor
+func runOwnWindowKeysSuite() {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60), styleMask: [.titled],
+                          backing: .buffered, defer: true)
+    let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+    window.contentView?.addSubview(tv)
+    window.makeFirstResponder(tv)
+
+    func send(_ usage: UInt8, _ mods: UInt8 = 0) -> Bool { OPDOwnWindowKeys.deliver(mods: mods, usage: usage, to: tv, usesInputMethod: false) }
+    func reset(_ text: String) { tv.string = text; tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0)) }
+
+    reset("alice")
+    check(send(OPDHidKey.backspace) && tv.string == "alic", "backspace: got \(tv.string)")
+    check(send(0x50) && tv.selectedRange().location == 3, "left arrow: caret \(tv.selectedRange())")
+    check(send(OPDHidKey.forwardDelete) && tv.string == "ali", "forward delete: got \(tv.string)")
+    reset("hello world")
+    check(send(OPDHidKey.backspace, OPDHidMod.opt) && tv.string == "hello ", "word delete: got \(tv.string)")
+    check(send(OPDHidKey.a, OPDHidMod.cmd) && tv.selectedRange().length == 6, "select all: \(tv.selectedRange())")
+    check(send(OPDHidKey.backspace) && tv.string.isEmpty, "clear field: got \(tv.string)")
+
+    reset("abc")
+    check(!send(OPDHidKey.a, OPDHidMod.ctrl) && !send(OPDHidKey.enter) && !send(OPDHidKey.backspace, OPDHidMod.ctrl) && tv.string == "abc",
+          "other keys must stay HID reports")
+    reset("")
+    for usage in UInt8(0x04)...0x27 { check(send(usage), "usage \(usage) not typed") }
+    check(tv.string == "abcdefghijklmnopqrstuvwxyz1234567890", "letters and digits: got \(tv.string)")
+    reset("")
+    for usage in Array(UInt8(0x2C)...0x31) + Array(UInt8(0x33)...0x38) { check(send(usage), "usage \(usage) not typed") }
+    check(tv.string == " -=[]\\;'`,./", "symbols: got \(tv.string)")
+    reset("")
+    for usage in Array(UInt8(0x04)...0x05) + Array(UInt8(0x1E)...0x27) + Array(UInt8(0x2D)...0x31) + Array(UInt8(0x33)...0x38) {
+        check(send(usage, OPDHidMod.shift), "shifted usage \(usage) not typed")
+    }
+    check(tv.string == "AB!@#$%^&*()_+{}|:\"~<>?", "shifted keys: got \(tv.string)")
+    check(OPDOwnWindowKeys.focusedTextView == nil, "no key window: every key must stay a HID report")
+    print("PASS: own window editing keys (typing, delete, word delete, arrows, select all, HID fallback)")
+}
+
 @main
 struct KbdUIRenderTestMain {
     static func main() {
@@ -628,6 +666,7 @@ struct KbdUIRenderTestMain {
         MainActor.assumeIsolated {
             runAll()
             runLockScreenSuite()
+            runOwnWindowKeysSuite()
         }
     }
 }

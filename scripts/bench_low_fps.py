@@ -267,15 +267,15 @@ def deploy_jank_bench(ssh: TabletSsh) -> None:
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
     if p.returncode != 0:
         raise RuntimeError(f"Failed to compile opd-jank-bench.m:\n{p.stderr}")
-    ssh.exec("mkdir -p /Users/macos/bin", timeout=10)
+    ssh.exec("mkdir -p ~/bin", timeout=10)
     with open(bin_tmp, "rb") as f:
         up = subprocess.run(
-            ssh.base_args() + ["cat > /Users/macos/bin/opd-jank-bench && chmod +x /Users/macos/bin/opd-jank-bench"],
+            ssh.base_args() + ["cat > ~/bin/opd-jank-bench && chmod +x ~/bin/opd-jank-bench"],
             input=f.read(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
         )
         if up.returncode != 0:
             raise RuntimeError(f"Failed to upload opd-jank-bench: {up.stderr.decode()}")
-    print("OK: compiled & deployed /Users/macos/bin/opd-jank-bench", flush=True)
+    print("OK: compiled & deployed ~/bin/opd-jank-bench", flush=True)
 
 
 def set_hw_profile(ser: PersistentSerial, profile: str) -> str:
@@ -355,7 +355,7 @@ def run_one_scenario(
     else:
         env_prefix = "NATIVE_METAL_TIMING=1 " if metal_timing else ""
         taps_arg = f" --shader-taps {shader_taps}" if scenario == "gpu_shader_load" else ""
-        remote_cmd = f"{env_prefix}/Users/macos/bin/opd-jank-bench --scenario {scenario} --seconds {seconds}{taps_arg} 2>&1"
+        remote_cmd = f"{env_prefix}~/bin/opd-jank-bench --scenario {scenario} --seconds {seconds}{taps_arg} 2>&1"
 
         res_box: dict[str, Any] = {}
 
@@ -573,7 +573,7 @@ def main() -> int:
         if args.deploy:
             deploy_jank_bench(ssh)
         else:
-            rc, _, _ = ssh.exec("test -x /Users/macos/bin/opd-jank-bench", timeout=6)
+            rc, _, _ = ssh.exec("test -x ~/bin/opd-jank-bench", timeout=6)
             if rc != 0:
                 deploy_jank_bench(ssh)
 

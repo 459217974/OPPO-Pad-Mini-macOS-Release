@@ -81,7 +81,7 @@ public enum SystemProbe {
     /// Detect opd-hw-check binary path on OPD2515 tablets.
     public static func findOpdHwCheck() -> String? {
         let candidates = [
-            "/Users/macos/bin/opd-hw-check",
+            NSHomeDirectory() + "/bin/opd-hw-check",
             "/usr/local/bin/opd-hw-check",
             "/opt/opd/bin/opd-hw-check"
         ]

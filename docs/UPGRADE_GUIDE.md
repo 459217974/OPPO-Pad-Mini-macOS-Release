@@ -46,7 +46,7 @@
 |---|:-:|:-:|:-:|---|
 | `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | 每台本机自建环境会生成独立的 RSA-3072 签名密钥，因此签名后的 `kernel.macho.vroot` 文件指纹（`vroot=`）因机而异；OTA 根盘兼容性统一由确定性内容摘要 `vroot_content=` / `required_root_content_sha256`（`VROOTC01`：`01a06753…`）校验，`26C5035r` 全历史版本一致 |
 | `SHNGDATA` 持久化数据卷（`306`/`128`/`96 GiB`） | **无需改动** | **无需改动** | **无需改动** | **严禁**使用 `--init-data`！升级不覆盖 `p17` 上的自定义 `scratch-data.img` |
-| 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留（启用平板本机 OTA 时再多拷 5 个构建期固件进去即可） |
+| 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | **无需改动** | `/private/var/ngpu/firmware/` 或 `/Users/macos/Library/Firmware/` 里的文件原样保留（启用平板本机 OTA 时再多拷 5 个构建期固件进去即可） |
 | `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | **无需改动** | 底层分区表与启动菜单 0 字节变化 |
 | `UniXNU.efi`（脱线双系统） | **无需改动** | **推荐更新** | **推荐更新** | 最新开源 `releases/efi/UniXNU.efi`（`115,712 B`，SHA-256 `45c277c7…`）含 FDT-less Boot Guard 兜底 |
 | `DarwinBoot.efi`（脱线双系统） | **无需改动** | **无需改动** | **必须更新** | `releases/efi/DarwinBoot.efi`（`60,928 B`，SHA-256 `5f0c2ef9…`）自动生成并持久化每机独立硬件身份 `IDENTITY.BIN` |
@@ -257,7 +257,7 @@ bash scripts/boot_macos.sh
 ### 3.1 前置准备（在平板 macOS 上只需做一次）
 
 1. **先安装新版开源 `OPDTouchControl.app`**（含 `opd-updater v2.0.1` 与 `ota_local_build.py`，支持基于确定性 `vroot_content=` / `required_root_content_sha256` 的自建密钥 OTA 兼容校验，并自动复用本机 `verified-root-26C5035r` 签名密钥），见下方 **[第五节](#五更新开源随行套件opdtouchcontrolapp--可选套件)**；
-2. **确保平板本机已备好 5 个构建期固件**（从你自己的原厂 Android 通过 `extract_vendor_fw.sh --for-build` 提取后拷入 `/Users/macos/Library/Firmware/`）：
+2. **确保平板本机已备好 5 个构建期固件**（从你自己的原厂 Android 通过 `extract_vendor_fw.sh --for-build` 提取后拷入 `~/Library/Firmware/`）：
    - `gen80900_gmu.bin`、`gen80900_sqe.fw`、`gen80900_zap.mbn`、`bdwlan.elf`、`regdb.bin`
 3. **在平板终端安装轻量编译工具并初始化本机构建工作区**：
    ```bash
@@ -266,7 +266,7 @@ bash scripts/boot_macos.sh
    brew install python@3.12 llvm lld dtc
 
    # 一次性初始化免电脑构建工作区（自动克隆 UniXNU、从 Apple CDN HTTP Range 拉取并校验 26C5035r KernelCache、校验本机 5 个固件）
-   sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
+   sudo opd-updater init-builder --fw-dir ~/Library/Firmware
    ```
    检查状态：`opd-updater builder-status` 返回 `ready: true`。
 

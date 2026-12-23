@@ -747,3 +747,19 @@ enum OPDDiagCore {
         return fallback?.url
     }
 }
+
+// MARK: - Runtime firmware lookup
+
+/// Where the kernel drivers read vpu40_1v.mbn and sensors_registry.bin, in their order.
+public enum OPDFirmwareLocations {
+    public static let directories = [
+        "/private/var/ngpu/firmware",
+        "/Users/macos/Library/Firmware",
+    ]
+
+    public static func find(_ name: String, in directories: [String] = directories) -> URL? {
+        directories
+            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(name) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+}

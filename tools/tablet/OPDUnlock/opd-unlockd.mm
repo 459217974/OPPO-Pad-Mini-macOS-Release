@@ -366,7 +366,7 @@ std::string buildStatusJson() {
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
     resp += ",\"vaultPresent\":" + jsonBool(vaultOk);
     resp += ",\"vaultCorrupt\":" + jsonBool(vaultCorrupt);
-    resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : "macos") + "\"";
+    resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : ownerAccount()) + "\"";
     resp += ",\"pinEnabled\":" + jsonBool(vaultOk && env.pinSlot.enabled);
     resp += ",\"pinLength\":" + std::to_string(vaultOk && env.pinSlot.enabled ? env.pinSlot.pinLength : 4u);
     resp += ",\"patternEnabled\":" + jsonBool(vaultOk && env.patternSlot.enabled);

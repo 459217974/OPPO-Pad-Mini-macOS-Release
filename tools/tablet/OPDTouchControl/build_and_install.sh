@@ -68,6 +68,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDLockScreenCore.swift" \
   "$SCRIPT_DIR/Keyboard/OPDLockScreenSpace.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDOwnWindowKeys.swift" \
   "$SCRIPT_DIR/Keyboard/OPDLockScreenCoordinator.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
   "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \

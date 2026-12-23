@@ -88,7 +88,7 @@ from daily_workload_report import (  # noqa: E402
 )
 from device_lease import DeviceLease, EXIT_BUSY, LeaseBusyError  # noqa: E402
 from pad_ui import PadUI, PadUIError  # noqa: E402
-from ui_harness import discover_en1_ssh_target  # noqa: E402
+from ui_harness import DEFAULT_SSH_USER, discover_en1_ssh_target  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # SSH helpers (independent of PadUI so background collector never blocks HID)
@@ -98,18 +98,18 @@ from ui_harness import discover_en1_ssh_target  # noqa: E402
 def resolve_ssh_target(host_override: str | None, wait_sec: float = 10.0) -> tuple[str, bool]:
     """Return (ssh_user_at_host, is_ipv6)."""
     if host_override:
-        t = host_override if "@" in host_override else f"macos@{host_override}"
+        t = host_override if "@" in host_override else f"{DEFAULT_SSH_USER}@{host_override}"
         is_v6 = "%" in t or t.count(":") >= 2
         return t, is_v6
     env_host = os.environ.get("OPD2515_SSH_HOST")
     if env_host:
-        t = env_host if "@" in env_host else f"macos@{env_host}"
+        t = env_host if "@" in env_host else f"{DEFAULT_SSH_USER}@{env_host}"
         is_v6 = "%" in t or t.count(":") >= 2
         return t, is_v6
     iface, addr = discover_en1_ssh_target(wait_sec)
     if not addr:
         raise RuntimeError(f"Could not discover tablet USB-C ECM en1 IPv6 SSH target (iface={iface})")
-    return f"macos@{addr}", True
+    return f"{DEFAULT_SSH_USER}@{addr}", True
 
 
 def ssh_cmd_prefix(target: str, is_ipv6: bool, ctl_sock: str | None = None) -> list[str]:
@@ -205,7 +205,7 @@ sleep 1
 while true; do
   if ! printf "@@TICK_BEGIN\\n"; then exit 0; fi
   printf "@@HW\\n"
-  /Users/macos/bin/opd-hw-check --json 2>/dev/null || /usr/local/bin/opd-hw-check --json 2>/dev/null || echo '{{}}'
+  ~/bin/opd-hw-check --json 2>/dev/null || /usr/local/bin/opd-hw-check --json 2>/dev/null || echo '{{}}'
   printf "\\n@@TOP\\n"
   cat "$TOP_FILE" 2>/dev/null || true
   printf "@@PS\\n"
@@ -484,7 +484,7 @@ class HarnessContext:
             "echo '@@BUILD'; sysctl -n kern.opd2515.build_info 2>/dev/null || uname -v; "
             "echo '@@KLOG_HEAD'; sysctl -n kern.opd2515.klog_head 2>/dev/null || echo 0; "
             "echo '@@COLORSPACE'; /usr/local/bin/opd-colorspace status 2>/dev/null || true; "
-            "echo '@@AGENT'; /Users/macos/bin/opd-agent snap 2>/dev/null || echo '{}'; "
+            "echo '@@AGENT'; ~/bin/opd-agent snap 2>/dev/null || echo '{}'; "
             "echo '@@ASSERT'; pmset -g assertions 2>/dev/null | head -n 60",
             timeout=15.0,
         )
@@ -532,7 +532,7 @@ class HarnessContext:
             (sdir / "trigger_tick.json").write_text(json.dumps(tick, ensure_ascii=False, indent=2) + "\n")
             try:
                 _, out, _ = self.ssh(
-                    "echo '@@HW'; /Users/macos/bin/opd-hw-check --json 2>/dev/null || true; "
+                    "echo '@@HW'; ~/bin/opd-hw-check --json 2>/dev/null || true; "
                     "echo '@@PS'; ps -Arcwwwxo pid=,ppid=,pcpu=,pmem=,rss=,time=,state=,args= 2>/dev/null | head -n 60; "
                     "echo '@@ASSERT'; pmset -g assertions 2>/dev/null || true; "
                     "echo '@@VM'; vm_stat 2>/dev/null || true; "

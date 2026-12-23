@@ -4,6 +4,8 @@
 #
 # Usage:
 #   bash tools/tablet/OPDUnlock/build_and_install.sh [--deploy] [out_dir]
+#
+# --deploy logs in as $OPD2515_SSH_USER (default macos) and uses $OPD_SUDO_PW (default macos) for sudo.
 
 set -euo pipefail
 
@@ -123,7 +125,7 @@ echo "PASS: Built OPDUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')
 if [ "$DEPLOY" -eq 1 ]; then
   echo "==> Deploying OPDUnlock suite to tablet over USB-C en1 SSH..."
   python3 - "$REPO_ROOT" "$OUT_DIR" "$SCRIPT_DIR" <<'PY'
-import io, subprocess, sys, tarfile
+import io, os, subprocess, sys, tarfile
 from pathlib import Path
 repo_root, out_dir, script_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, str(Path(repo_root) / "scripts"))
@@ -143,8 +145,7 @@ try:
         tf.add(f"{script_dir}/org.unixnu.opd-unlockd.plist", arcname="org.unixnu.opd-unlockd.plist")
         tf.add(f"{script_dir}/restore_authdb.sh", arcname="restore_authdb.sh")
     cmd = r'''
-rm -rf /tmp/opd_unlock_stage && mkdir -p /tmp/opd_unlock_stage && tar -xf - -C /tmp/opd_unlock_stage
-echo macos | sudo -S sh -c '
+sudo -S -p "" sh -c '
   mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
   chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
   chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
@@ -183,7 +184,11 @@ echo macos | sudo -S sh -c '
 '
 rm -rf /tmp/opd_unlock_stage
 '''
-    p = subprocess.run(ssh.base_args() + [cmd], input=buf.getvalue(), capture_output=True, timeout=30)
+    stage = "rm -rf /tmp/opd_unlock_stage && mkdir -p /tmp/opd_unlock_stage && tar -xf - -C /tmp/opd_unlock_stage"
+    p = subprocess.run(ssh.base_args() + [stage], input=buf.getvalue(), capture_output=True, timeout=30)
+    if p.returncode == 0:
+        sudo_pw = os.environ.get("OPD_SUDO_PW", "macos")
+        p = subprocess.run(ssh.base_args() + [cmd], input=(sudo_pw + "\n").encode(), capture_output=True, timeout=30)
     sys.stdout.write(p.stdout.decode(errors="replace"))
     if p.stderr:
         sys.stderr.write(p.stderr.decode(errors="replace"))

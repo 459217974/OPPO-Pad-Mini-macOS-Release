@@ -2142,10 +2142,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             isDark: effectiveDark,
             onFire: { [weak self] mods, usage in
                 guard let self else { return }
-                var keys: [UInt8] = [usage]
-                _ = self.bridge?.sendKeyStateMods(mods, keys: &keys, count: 1)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) { [weak self] in
-                    _ = self?.bridge?.sendKeyStateMods(0, keys: nil, count: 0)
+                if !OPDOwnWindowKeys.deliver(mods: mods, usage: usage) {
+                    var keys: [UInt8] = [usage]
+                    _ = self.bridge?.sendKeyStateMods(mods, keys: &keys, count: 1)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) { [weak self] in
+                        _ = self?.bridge?.sendKeyStateMods(0, keys: nil, count: 0)
+                    }
                 }
                 self.dismissPopover()
             },

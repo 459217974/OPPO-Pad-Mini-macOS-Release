@@ -43,7 +43,7 @@ if [ "$MODE" = "remote" ]; then
   [ "$KEEP_PLUGIN" -eq 1 ] && REMOTE_FLAGS="$REMOTE_FLAGS --keep-plugin"
   [ "$ENABLE_AUTOLOGIN" -eq 1 ] && REMOTE_FLAGS="$REMOTE_FLAGS --enable-autologin"
   python3 - "$REPO_ROOT" "$SCRIPT_DIR/restore_authdb.sh" "$REMOTE_FLAGS" <<'PY'
-import subprocess, sys, time
+import os, subprocess, sys, time
 from pathlib import Path
 repo_root, script_path, flags = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, str(Path(repo_root) / "scripts"))
@@ -57,12 +57,12 @@ if not target:
 ssh = ui_harness.TabletSsh(target)
 try:
     script_bytes = Path(script_path).read_bytes()
-    remote_cmd = (
-        "cat > /tmp/opd_restore_authdb.sh && chmod 700 /tmp/opd_restore_authdb.sh && "
-        f"echo macos | sudo -S bash /tmp/opd_restore_authdb.sh {flags} && "
-        "rm -f /tmp/opd_restore_authdb.sh"
-    )
-    p = subprocess.run(ssh.base_args() + [remote_cmd], input=script_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0)
+    upload = "cat > /tmp/opd_restore_authdb.sh && chmod 700 /tmp/opd_restore_authdb.sh"
+    remote_cmd = f"sudo -S -p '' bash /tmp/opd_restore_authdb.sh {flags} && rm -f /tmp/opd_restore_authdb.sh"
+    sudo_pw = os.environ.get("OPD_SUDO_PW", "macos")
+    p = subprocess.run(ssh.base_args() + [upload], input=script_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0)
+    if p.returncode == 0:
+        p = subprocess.run(ssh.base_args() + [remote_cmd], input=(sudo_pw + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0)
     sys.stdout.write(p.stdout.decode(errors="replace"))
     if p.stderr:
         sys.stderr.write(p.stderr.decode(errors="replace"))
@@ -135,8 +135,9 @@ if [ "$KEEP_PLUGIN" -eq 0 ]; then
 fi
 
 if [ "$ENABLE_AUTOLOGIN" -eq 1 ]; then
-  /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string "macos"
-  echo "OK: re-enabled autoLoginUser=macos"
+  LOGIN_USER="$(/usr/bin/id -un 501)"
+  /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string "$LOGIN_USER"
+  echo "OK: re-enabled autoLoginUser=$LOGIN_USER"
 fi
 
 if [ "$NO_RESTART" -eq 0 ]; then

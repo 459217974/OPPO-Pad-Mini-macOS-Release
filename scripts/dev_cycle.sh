@@ -214,10 +214,10 @@ find_ecm_ssh_target() {
   python3 - "$ROOT" <<'PY' 2>/dev/null || true
 import sys
 sys.path.insert(0, sys.argv[1] + "/scripts")
-from ui_harness import discover_en1_ssh_target
+from ui_harness import DEFAULT_SSH_USER, discover_en1_ssh_target
 _, target = discover_en1_ssh_target(wait_sec=3.0)
 if target:
-    print(f"macos@{target}")
+    print(f"{DEFAULT_SSH_USER}@{target}")
 PY
 }
 

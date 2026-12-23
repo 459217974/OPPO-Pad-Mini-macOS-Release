@@ -173,7 +173,7 @@ else
     if [[ -z "$SSH_SPEC" && -f "$ROOT/scripts/ui_harness.py" ]]; then
       EN1_HOST="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from ui_harness import discover_en1_ssh_target; _, t = discover_en1_ssh_target(3.0); print(t or "")' "$ROOT/scripts" 2>/dev/null || true)"
       if [[ -n "$EN1_HOST" ]]; then
-        SSH_SPEC="macos@${EN1_HOST}"
+        SSH_SPEC="${OPD2515_SSH_USER:-macos}@${EN1_HOST}"
         SSH_IS_V6=1
       fi
     elif [[ "$SSH_SPEC" == *:* ]]; then

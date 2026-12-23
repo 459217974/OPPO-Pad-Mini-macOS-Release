@@ -514,11 +514,29 @@ final class OPDFocusMonitor {
             )
             lastAutoShowTime = now
             kbd.show(animated: true, perfContext: ctx)
-        } else if prev && !nowSecure && openedBySecureInput {
+        } else if prev && !nowSecure {
+            let opened = openedBySecureInput
             openedBySecureInput = false
-            if let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
+            if NSApp.keyWindow != nil {
+                followOwnWindowFocus(openedBySecureInput: opened, attemptsLeft: 12)
+            } else if opened, let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
                 scheduleAutoHide()
             }
+        }
+    }
+
+    /// The AX observer does not watch this process, and in this app's window the next field takes focus some time
+    /// after the password field has given it up. Wait up to 0.6 s for it before hiding the keyboard.
+    private func followOwnWindowFocus(openedBySecureInput opened: Bool, attemptsLeft: Int) {
+        guard let kbd = keyboard, kbd.isVisible, !IsSecureEventInputEnabled() else { return }
+        if OPDOwnWindowKeys.focusedTextView != nil {
+            onFocusedElementChanged?(.normal)
+        } else if attemptsLeft > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.followOwnWindowFocus(openedBySecureInput: opened, attemptsLeft: attemptsLeft - 1)
+            }
+        } else if opened && currentFocusedHash == 0 {
+            scheduleAutoHide()
         }
     }
 
@@ -1373,6 +1391,9 @@ final class OPDFocusMonitor {
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
             if IsSecureEventInputEnabled() || kbd.isTypingRecently { return }
+            // This app's panels take the keyboard focus without becoming the front app, so the front app
+            // reports no text field while one of ours is being edited.
+            if OPDOwnWindowKeys.focusedTextView != nil { return }
             opdKbdPerfLog("[kbd-focus] autoHide firing activePID=\(self.activePID) lastFocusedPID=\(self.lastFocusedPID)")
             kbd.hide(animated: true, manual: false)
         }

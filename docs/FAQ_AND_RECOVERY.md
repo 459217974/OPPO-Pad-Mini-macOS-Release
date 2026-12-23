@@ -72,3 +72,23 @@
 
 ### Q5：如何确认系统所有硬件均处于零错误健康态？
 - 通过 USB-C 串口运行 `sys snap`，检查末尾 **`smmu_err=0`**、`cb3_fsr=0x400`、`cb0_fsr=0x0` 即代表全系统 SMMU 与显示/存储/GPU 零异常运行。
+
+### Q6：怎么自定义用户名和密码？
+
+用户名和密码在构建数据种子时写入，运行下面第一条命令时按提示输入即可：
+
+```bash
+python3 scripts/prepare_runtime_inputs.py build-data-seed --gib 306 --no-auto-login
+python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin --no-auto-login
+```
+
+- 用户名只能使用小写字母、数字、`-` 和 `_`，以字母开头，最多 31 个字符。
+- 密码需要输入两次，不会留在命令历史里。也可以用 `--user 用户名` 或 `--user 用户名:密码` 直接指定。在没有终端的自动化环境里，未指定时使用 `macos` / `macos`。
+- 显示名称默认与用户名相同，可以用 `--real-name` 单独指定。
+- 已经生成过数据种子时，需要加 `--force` 才会换成新账户。
+- `--no-auto-login` 让平板开机后停在登录界面。不加这个选项时，平板开机后自动登录，但密码会以可还原的形式保存在启动镜像和数据卷里，并且运行 `build-gpu-and-trust` 时要输入相同的用户名和密码。
+- `--remote-login` 让平板从第一次开机起就打开「远程登录」，适合需要立即用 SSH 安装配套组件的情况。
+
+已经装好的系统要更换用户名，需要用新的数据种子重新初始化数据卷，这会清空 macOS 里的全部文件和设置。
+
+在电脑上运行仓库脚本时，用环境变量 `OPD2515_SSH_USER` 指定用户名。
