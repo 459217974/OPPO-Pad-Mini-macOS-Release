@@ -99,6 +99,8 @@ bool opd2515_audio_system_sleep(int sleep);
 bool opd2515_mic_system_sleep(void);
 int  opd2515_sensors_lid_closed(void);
 uint32_t opd2515_battery_notifs(void);
+uint32_t opd2515_battery_online_answers(uint32_t *online);
+void opd2515_battery_system_sleep(int on);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
@@ -1574,6 +1576,7 @@ struct SysSleep {
     uint32_t darkWakes;
     uint32_t remote;      // why a message from another processor ended the last sleep
     uint32_t remoteIrqs;  // messages that arrived during the last sleep
+    uint32_t onlineSeq;   // answers about the charger already seen
     uint32_t asleep;
     uint32_t lidOpened;
     uint32_t lidTold;     // 0 nothing, 1 open, 2 closed
@@ -1643,15 +1646,18 @@ extern "C" bool opd2515_pm_lid(bool closed) {
 // Another processor sent something while the system slept. Its message is handled by the threads that run now.
 __attribute__((noinline))
 static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
-    IOSleep(50);
-    const uint32_t n = opd2515_battery_notifs();
     const bool was = *online;
-    if (n != *notifs) {
-        Opd2515BatteryTelemetry b = {};
-        (void)sysBattery(&b);
-        *notifs = n;
-        *online = b.usbOnline != 0u;
+    uint32_t now = 0u;
+    const uint32_t seen = gSys.onlineSeq;
+    for (uint32_t ms = 0u; ms < 50u || (ms < 200u && opd2515_battery_notifs() != *notifs); ms += 2u) {
+        IOSleep(2);
+        if (opd2515_battery_notifs() != *notifs && opd2515_battery_online_answers(&now) != seen) {
+            *online = now != 0u;
+            break;
+        }
     }
+    *notifs = opd2515_battery_notifs();
+    gSys.onlineSeq = opd2515_battery_online_answers(&now);
     return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,
                                    opd2515_sensors_lid_closed() == 1, was, *online);
 }
@@ -1721,6 +1727,9 @@ static int sysSleep(void) {
     gSys.remoteIrqs = 0u;
     uint32_t notifs = opd2515_battery_notifs();
     bool online = gSys.bat.usbOnline != 0u;
+    opd2515_battery_system_sleep(1);
+    uint32_t answered = 0u;
+    gSys.onlineSeq = opd2515_battery_online_answers(&answered);
     do {
         int ddrRc = 1, mdpRc = 1;
         uint32_t sec = opd2515_lpm::kFreezeMaxSec;
@@ -1745,6 +1754,7 @@ static int sysSleep(void) {
             gSys.remote = opd2515_lpm::kRemoteNet;
         }
     } while (rc == 0);
+    opd2515_battery_system_sleep(0);
     opd2515_lpm_clk_usb_halted(false);
     if (usb) opd2515_usb_system_wake();
     if (gSys.wifiRc == 0) opd2515_wifi_chip_wake();
