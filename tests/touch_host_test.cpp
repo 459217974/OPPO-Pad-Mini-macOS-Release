@@ -1108,6 +1108,184 @@ static void testFourWayTouchAndTrackpadGestureTrajectories() {
     }
 }
 
+static void fillGoodixChecksum16Le(uint8_t *buf, size_t len) {
+    uint32_t sum = 0u;
+    for (size_t i = 0u; i + 2u < len; ++i) sum += buf[i];
+    buf[len - 2u] = static_cast<uint8_t>(sum & 0xffu);
+    buf[len - 1u] = static_cast<uint8_t>((sum >> 8u) & 0xffu);
+}
+
+static void testGoodixHbpHeaderResetAndSpiPlan() {
+    // 19a. 16-bit LE checksum validation & wraparound safety
+    {
+        assert(!goodixChecksum16LeValid(nullptr, 14u));
+        uint8_t tiny[2] = { 0x00u, 0x00u };
+        assert(!goodixChecksum16LeValid(tiny, 0u));
+        assert(!goodixChecksum16LeValid(tiny, 1u));
+        assert(goodixChecksum16LeValid(tiny, 2u));
+
+        // Exact Boot #179 14-byte header (mask=0x78, fidx=2, flen=848 -> csum=0x0154)
+        uint8_t hdr[16] = {};
+        hdr[0] = 0x80u; hdr[1] = 0x05u; hdr[2] = 0x78u; hdr[3] = 0x02u;
+        hdr[4] = 0x02u; hdr[5] = 0x00u; hdr[6] = 0x50u; hdr[7] = 0x03u; // 848
+        fillGoodixChecksum16Le(hdr, 14u);
+        assert(rdLe16(hdr + 12u) == 0x0154u);
+        assert(goodixChecksum16LeValid(hdr, 14u));
+
+        // Single-bit corruption rejected
+        hdr[6] ^= 0x01u;
+        assert(!goodixChecksum16LeValid(hdr, 14u));
+
+        // Wraparound above 0xffff (260 bytes of 0xff -> sum = 66300 = 0x102fc -> low16 0x02fc)
+        uint8_t wrapBuf[262];
+        memset(wrapBuf, 0xff, 260u);
+        fillGoodixChecksum16Le(wrapBuf, sizeof(wrapBuf));
+        assert(rdLe16(wrapBuf + 260u) == 0x02fcu);
+        assert(goodixChecksum16LeValid(wrapBuf, sizeof(wrapBuf)));
+    }
+
+    // 19b. Legacy 14-byte HBP header auto-detection, flags, uplink/reset, and corruption handling
+    {
+        GoodixHbpProto proto = kHbpProtoAuto;
+
+        // Idle / non-0x80 headers do not lock protocol
+        uint8_t idle[16] = {};
+        GoodixHbpHeader h = parseGoodixHbpHeader(idle, proto, 4096u);
+        assert(h.status == kHbpHdrNotReady && proto == kHbpProtoAuto);
+
+        uint8_t allFf[16];
+        memset(allFf, 0xff, sizeof(allFf));
+        h = parseGoodixHbpHeader(allFf, proto, 4096u);
+        assert(h.status == kHbpHdrNotReady && proto == kHbpProtoAuto);
+        h = parseGoodixHbpHeader(nullptr, proto, 4096u);
+        assert(h.status == kHbpHdrNotReady && proto == kHbpProtoAuto);
+
+        // Valid 3092-byte mutual-cap frame with uplink flag (0x10)
+        uint8_t leg[16] = {};
+        leg[0] = 0x80u; leg[1] = 0x01u; leg[2] = 0x00u; leg[3] = 0x01u;
+        leg[4] = 0x2au; leg[5] = 0x00u;
+        leg[6] = static_cast<uint8_t>(3092u & 0xffu);
+        leg[7] = static_cast<uint8_t>((3092u >> 8u) & 0xffu);
+        leg[9] = 0x10u; // uplink flag
+        fillGoodixChecksum16Le(leg, 14u);
+        h = parseGoodixHbpHeader(leg, proto, 4096u);
+        assert(h.status == kHbpHdrOk);
+        assert(proto == kHbpProtoLegacy14 && h.proto == kHbpProtoLegacy14);
+        assert(h.frameType == 0x01u && h.frameLen == 3092u);
+        assert(h.hasUplink && !h.hasReset);
+        assert(h.seqTag == rdLe16(leg + 12u));
+
+        // Corrupt checksum rejected cleanly
+        leg[4] ^= 0x04u;
+        h = parseGoodixHbpHeader(leg, proto, 4096u);
+        assert(h.status == kHbpHdrBadChecksum);
+
+        // Out-of-bounds frame length (exceeds maxFrameLen or < 16) rejected on normal frames
+        uint8_t badLen[16] = {};
+        badLen[0] = 0x80u; badLen[1] = 0x01u;
+        badLen[6] = 0x00u; badLen[7] = 0x20u; // 8192 > 4096
+        fillGoodixChecksum16Le(badLen, 14u);
+        h = parseGoodixHbpHeader(badLen, proto, 4096u);
+        assert(h.status == kHbpHdrBadLength);
+
+        badLen[6] = 8u; badLen[7] = 0u; // 8 < 16
+        fillGoodixChecksum16Le(badLen, 14u);
+        h = parseGoodixHbpHeader(badLen, proto, 4096u);
+        assert(h.status == kHbpHdrBadLength);
+
+        // Reset flag (hdr[9] & 0x80) accepted even when frameLen == 0 so IC reset is handled
+        uint8_t rstHdr[16] = {};
+        rstHdr[0] = 0x80u; rstHdr[1] = 0x01u; rstHdr[9] = 0x80u;
+        fillGoodixChecksum16Le(rstHdr, 14u);
+        h = parseGoodixHbpHeader(rstHdr, proto, 4096u);
+        assert(h.status == kHbpHdrOk && h.hasReset && !h.hasUplink && h.frameLen == 0u);
+    }
+
+    // 19c. New 16-byte HBP header auto-detection (checksum at [14..15], len at [3..4], reset at hdr[7]&0x01)
+    {
+        GoodixHbpProto proto = kHbpProtoAuto;
+        uint8_t n16[16] = {};
+        n16[0] = 0x80u; n16[1] = 0x02u;
+        n16[3] = static_cast<uint8_t>(2048u & 0xffu);
+        n16[4] = static_cast<uint8_t>((2048u >> 8u) & 0xffu);
+        n16[7] = 0x00u;
+        n16[12] = 0x33u; n16[13] = 0x44u; // non-matching 14B checksum forces 16B detection
+        fillGoodixChecksum16Le(n16, 16u);
+        GoodixHbpHeader h = parseGoodixHbpHeader(n16, proto, 4096u);
+        assert(h.status == kHbpHdrOk && proto == kHbpProtoNew16 && h.proto == kHbpProtoNew16);
+        assert(h.frameLen == 2048u && !h.hasReset && h.seqTag == rdLe16(n16 + 14u));
+
+        // Reset flag on 16B protocol (hdr[7] & 0x01)
+        n16[3] = 0u; n16[4] = 0u; n16[7] = 0x01u;
+        fillGoodixChecksum16Le(n16, 16u);
+        h = parseGoodixHbpHeader(n16, proto, 4096u);
+        assert(h.status == kHbpHdrOk && h.hasReset);
+    }
+
+    // 19d. GT9966 IC reset status classification (@ 0x10274)
+    {
+        assert(classifyGoodixResetEvent(nullptr).kind == kGoodixResetNone);
+
+        const uint8_t badMagic[8] = { 0x00u, 0x00u, 0x06u, 0x08u, 0, 0, 0, 0 };
+        GoodixResetInfo r0 = classifyGoodixResetEvent(badMagic);
+        assert(r0.kind == kGoodixResetNone && !r0.needsRecovery);
+
+        const uint8_t norm[8] = { 0x40u, 0x00u, 0x06u, 0x01u, 0, 0, 0, 0 };
+        GoodixResetInfo r1 = classifyGoodixResetEvent(norm);
+        assert(r1.kind == kGoodixResetNormal && r1.rawCode == 0x01u && !r1.needsRecovery);
+
+        const uint8_t errRst[8] = { 0x40u, 0x00u, 0x06u, 0x04u, 0, 0, 0, 0 };
+        GoodixResetInfo r2 = classifyGoodixResetEvent(errRst);
+        assert(r2.kind == kGoodixResetError && r2.rawCode == 0x04u && r2.needsRecovery);
+
+        const uint8_t wdtRst[8] = { 0x40u, 0x00u, 0x06u, 0x08u, 0, 0, 0, 0 };
+        GoodixResetInfo r3 = classifyGoodixResetEvent(wdtRst);
+        assert(r3.kind == kGoodixResetWatchdog && r3.rawCode == 0x08u && r3.needsRecovery);
+
+        const uint8_t otherRst[8] = { 0x40u, 0x00u, 0x06u, 0x02u, 0, 0, 0, 0 };
+        GoodixResetInfo r4 = classifyGoodixResetEvent(otherRst);
+        assert(r4.kind == kGoodixResetOther && r4.rawCode == 0x02u && r4.needsRecovery);
+    }
+
+    // 19e. SPI DFS clock upgrade plan (default 10 MHz vs opt-in 19 MHz + safe fallbacks)
+    {
+        const uint64_t dfs[8] = {
+            19200000ULL, 32000000ULL, 50000000ULL, 75000000ULL,
+            100000000ULL, 0ULL, 0ULL, 0ULL
+        };
+        GoodixSpiCandidate plan[4] = {};
+
+        // Default 10 MHz cap: 10.0 MHz (50M/5) -> 9.6 MHz (DFS[0]) -> 4.8 MHz (DFS[0])
+        uint32_t n = buildGoodixSpiPlan(dfs, kGoodixSpiDefaultMaxHz, plan);
+        assert(n == 3u);
+        assert(plan[0].actualHz == 10000000u && plan[0].dfsIdx == 2u);
+        assert(plan[1].actualHz == 9600000u && plan[1].dfsIdx == 0u);
+        assert(plan[2].actualHz == 4800000u && plan[2].dfsIdx == 0u);
+
+        // Opt-in 19 MHz cap: 18.75 MHz (75M/4) -> 10.0 MHz (50M/5) -> 9.6 MHz -> 4.8 MHz
+        n = buildGoodixSpiPlan(dfs, kGoodixSpiHbpMaxHz, plan);
+        assert(n == 4u);
+        assert(plan[0].actualHz == 18750000u && plan[0].dfsIdx == 3u);
+        assert(plan[0].actualHz <= kGoodixSpiHbpMaxHz);
+        assert(plan[1].actualHz == 10000000u && plan[1].dfsIdx == 2u);
+        assert(plan[2].actualHz == 9600000u && plan[2].dfsIdx == 0u);
+        assert(plan[3].actualHz == 4800000u && plan[3].dfsIdx == 0u);
+
+        // Oversized cap clamps safely to 19 MHz
+        n = buildGoodixSpiPlan(dfs, 50000000u, plan);
+        assert(n == 4u && plan[0].actualHz <= kGoodixSpiHbpMaxHz);
+
+        // Minimal DFS table (only 19.2 MHz on DFS[0]) never exceeds cap and falls back cleanly
+        const uint64_t dfsMin[8] = { 19200000ULL, 0, 0, 0, 0, 0, 0, 0 };
+        n = buildGoodixSpiPlan(dfsMin, kGoodixSpiHbpMaxHz, plan);
+        assert(n == 2u && plan[0].actualHz == 9600000u && plan[1].actualHz == 4800000u);
+
+        // Low cap (4.8 MHz) emits only 4.8 MHz fallback
+        n = buildGoodixSpiPlan(dfs, 1000000u, plan);
+        assert(n == 1u && plan[0].actualHz == 4800000u && plan[0].dfsIdx == 0u);
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1127,6 +1305,7 @@ int main() {
     testDirectTouchIPadOSSystemAndEditGesturesFourWay();
     testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter();
     testFourWayTouchAndTrackpadGestureTrajectories();
-    printf("PASS: touch_host_test (18/18 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories 100%% GREEN)\n");
+    testGoodixHbpHeaderResetAndSpiPlan();
+    printf("PASS: touch_host_test (19/19 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan 100%% GREEN)\n");
     return 0;
 }
