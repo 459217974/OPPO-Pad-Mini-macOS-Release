@@ -95,6 +95,7 @@ final class OPDTopBarView: NSView {
     }
     var isChineseActive: Bool = false { didSet { if oldValue != isChineseActive { rebuildItems() } } }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
+    var isLockScreen: Bool = false { didSet { if oldValue != isLockScreen { rebuildItems() } } }
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
     var quickTypeCandidates: [String] = [] { didSet { if oldValue != quickTypeCandidates { rebuildItems() } } }
@@ -324,7 +325,7 @@ final class OPDTopBarView: NSView {
     }
 
     func rebuildItems() {
-        let specs = OPDKeyboardLayoutBuilder.topBarItems(
+        let specs = isLockScreen ? OPDKeyboardLayoutBuilder.lockScreenTopBarItems() : OPDKeyboardLayoutBuilder.topBarItems(
             context: contextKind,
             isChinese: isChineseActive,
             quickTypeCandidates: quickTypeCandidates,

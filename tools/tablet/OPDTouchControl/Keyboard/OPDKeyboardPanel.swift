@@ -1090,6 +1090,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     var onAutoPopupSettingChanged: ((Bool) -> Void)?
     var onManualDismiss: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
+    /// Set while a coordinator owns visibility on the lock screen; show/hide gestures go to it.
+    var onLockScreenToggle: (() -> Void)?
+
+    private let lockScreenSpace = OPDLockScreenSpace()
+    /// The keyboard sits above the stock lock screen or login window with its password-only layout.
+    private(set) var isLockScreenActive = false
 
     private let panel: OPDNonActivatingPanel
     private let containerView: NSView
@@ -1492,6 +1498,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func handleRemoteCommand(_ cmd: String) {
+        // Any process in the session can post these; none may steer the keyboard on the lock screen.
+        guard !isLockScreenActive else { return }
         switch cmd {
         case "show":        show(animated: true)
         case "hide":        hide(animated: true, manual: true)
@@ -1676,7 +1684,40 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
+    // MARK: - Lock screen
+
+    /// Lifts the keyboard above the stock lock screen and switches to the password-only layout.
+    /// Returns false when the system refuses the higher space; the layout still applies.
+    @discardableResult
+    func enterLockScreen() -> Bool {
+        guard !isLockScreenActive else { return lockScreenSpace.isRaised }
+        hide(animated: false, manual: false)
+        edgeCapsulePanel?.orderOut(nil)
+        isLockScreenActive = true
+        keyView.isLockScreen = true
+        topBarView.isLockScreen = true
+        keyView.currentLayer = .letters
+        applyContextKind(.password)
+        return lockScreenSpace.raise([panel, calloutPanel] + [variantsPanel].compactMap { $0 })
+    }
+
+    func leaveLockScreen() {
+        guard isLockScreenActive else { return }
+        hide(animated: false, manual: false)
+        lockScreenSpace.lower()
+        isLockScreenActive = false
+        keyView.isLockScreen = false
+        topBarView.isLockScreen = false
+        keyView.currentLayer = .letters
+        applyContextKind(.normal)
+        updateEdgeCapsuleVisibility()
+    }
+
     func toggle() {
+        if isLockScreenActive, let onLockScreenToggle {
+            onLockScreenToggle()
+            return
+        }
         if isVisible { hide(animated: true, manual: true) }
         else         { show(animated: true) }
     }
@@ -2056,6 +2097,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
+        guard !isLockScreenActive else { return }
         let view = OPDDockFloatMenuView(
             currentMode: presentationMode,
             isDark: effectiveDark,
@@ -2126,6 +2168,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {
+        guard !isLockScreenActive else { return }
         if shrink && presentationMode != .floating {
             presentationMode = .floating
         } else if !shrink && presentationMode != .docked {
@@ -2158,7 +2201,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // MARK: - Context Sync & OPDInputMethod IPC
 
     private func applyContextKind(_ kind: OPDInputContextKind) {
-        let effectiveKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : kind
+        let effectiveKind: OPDInputContextKind =
+            (isLockScreenActive || inputSources.isSecureEventInputEnabled) ? .password : kind
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
@@ -2169,7 +2213,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if effectiveKind == .password {
             imeIPC?.send(.clearComposition)
             handleCandidateSnapshot(.empty)
-            if inputSources.isChineseActive, !inputSources.isSecureEventInputEnabled,
+            if inputSources.isChineseActive, !inputSources.isSecureEventInputEnabled, !isLockScreenActive,
                let ascii = inputSources.sources.first(where: { !$0.isChinese }) {
                 _ = inputSources.selectInputSource(id: ascii.id)
             }
@@ -2300,6 +2344,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             p.contentView = OPDVariantsBarView(frame: NSRect(x: 0, y: 0, width: w, height: h))
             variantsPanel = p
+            if isLockScreenActive { lockScreenSpace.raise([p]) }
         }
         guard let vp = variantsPanel, let bar = vp.contentView as? OPDVariantsBarView else { return }
         bar.isDark = effectiveDark
@@ -2416,7 +2461,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // Auto-hides while the keyboard panel itself is visible so it never overlaps keys.
     // -------------------------------------------------------------------------
     private func updateEdgeCapsuleVisibility() {
-        if !showEdgeCapsule || isVisible {
+        if !showEdgeCapsule || isVisible || isLockScreenActive {
             edgeCapsulePanel?.orderOut(nil)
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             return
