@@ -1868,8 +1868,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func hide(animated: Bool = true, manual: Bool = false) {
-        visibilityGeneration &+= 1
-        let gen = visibilityGeneration
         dismissPopover()
         keyboardViewDidHideCallout()
         calloutPanel.orderOut(nil)
@@ -1886,10 +1884,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         bridge?.clearDirectTouchRect()
 
         guard isVisible else {
+            // A fade-out may still be running. Its completion orders the panel out, so its generation stays valid.
             keyView.suspendAudio()
             return
         }
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
         isVisible = false
+        // A transparent panel would still take the taps meant for the window below it.
+        panel.ignoresMouseEvents = true
         keyView.suspendAudio()
         sendIMEKeyboardState()
         updateEdgeCapsuleAppearance()
