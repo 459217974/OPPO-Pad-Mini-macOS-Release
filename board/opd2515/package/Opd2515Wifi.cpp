@@ -31,7 +31,7 @@ extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
-extern "C" void opd2515_wifi_net_notify_recovered(void);
+extern "C" void opd2515_wifi_net_notify_recovered(bool wasConnected);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
 
 namespace {
@@ -5275,6 +5275,7 @@ void recoverWifi() {
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
     const bool joining = gWifi.pendConn.pending || gWifi.staState == OPD_STA_KEYS;
     const uint32_t gen = gWifi.pendConn.pending ? gWifi.pendConn.gen : gWifi.activeConnGen;
+    const bool wasConnected = gWifi.staState == OPD_STA_UP;
     const bool wasAwdl = gWifi.awdlEnabled;
     uint8_t savedAwdlMac[6] = {};
     memcpy(savedAwdlMac, gWifi.awdlMac, 6u);
@@ -5314,7 +5315,7 @@ void recoverWifi() {
     opd2515_wifi_release_recovery();
     if (gWifi.autoInitDone) {
         if (wasAwdl) opd2515_wifi_awdl_start(savedAwdlMac);
-        opd2515_wifi_net_notify_recovered();
+        opd2515_wifi_net_notify_recovered(wasConnected);
     }
 }
 

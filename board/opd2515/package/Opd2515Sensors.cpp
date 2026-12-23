@@ -511,6 +511,42 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
     }
 }
 
+// ---- Restarts of other processors, announced to the ADSP (linux qcom_sysmon.c, SSCTL service version 2) ----
+constexpr uint32_t kQmiSvcSsctl      = 0x2bu;
+constexpr uint32_t kSsctlClientPort  = 0x4031u;
+constexpr uint16_t kSsctlSubsysEvent = 0x23u;
+static uint16_t gSsctlTxn = 0u;
+static uint16_t gSsctlDone = 0u; // transaction of the last answer
+
+} // namespace
+
+// Returns the transaction number that opd2515_adsp_ssctl_done() gives once the ADSP answered, or 0.
+extern "C" uint16_t opd2515_adsp_ssctl_event(const char *name, uint32_t event) {
+    if (!gSns) return 0u;
+    uint32_t node = 0u, port = 0u;
+    for (uint32_t i = 0u; i < gSns->svcCount; ++i) {
+        if (gSns->svcs[i].svc == kQmiSvcSsctl) { node = gSns->svcs[i].node; port = gSns->svcs[i].port; }
+    }
+    const uint32_t n = static_cast<uint32_t>(strlen(name));
+    if (!port || n > 15u) return 0u;
+    if (++gSsctlTxn == 0u) gSsctlTxn = 1u;
+    const uint16_t txn = gSsctlTxn;
+    uint8_t m[48] = { kQmiFlagReq };
+    wrLe16(m + 1u, txn);
+    wrLe16(m + 3u, kSsctlSubsysEvent);
+    uint32_t at = 7u;
+    m[at] = 0x01u; wrLe16(m + at + 1u, static_cast<uint16_t>(n + 1u)); m[at + 3u] = static_cast<uint8_t>(n);
+    memcpy(m + at + 4u, name, n); at += 4u + n;                          // name
+    m[at] = 0x02u; wrLe16(m + at + 1u, 4u); wrLe32(m + at + 3u, event); at += 7u;
+    m[at] = 0x10u; wrLe16(m + at + 1u, 4u); wrLe32(m + at + 3u, 0u); at += 7u; // not requested by the processor itself
+    wrLe16(m + 5u, static_cast<uint16_t>(at - 7u));
+    return adspQrtrSendRaw(kQrtrTypeData, kSsctlClientPort, node, port, m, at) == 0 ? txn : 0u;
+}
+
+extern "C" uint16_t opd2515_adsp_ssctl_done(void) { return __atomic_load_n(&gSsctlDone, __ATOMIC_ACQUIRE); }
+
+namespace {
+
 // ---- ADSP GLINK "IPCRTR" Callbacks ----
 static void adspIpcrtrStateCb(void *, int up) {
     if (!gSns) return;
@@ -578,6 +614,8 @@ static void adspIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
             handleServlocReq(h.srcNode, h.srcPort, pay, h.size);
         } else if (h.dstPort == kSnsClientPort) {
             handleSnsQmiData(pay, h.size);
+        } else if (h.dstPort == kSsctlClientPort && h.size >= 7u && rdLe16(pay + 3u) == kSsctlSubsysEvent) {
+            __atomic_store_n(&gSsctlDone, rdLe16(pay + 1u), __ATOMIC_RELEASE);
         }
     }
 }

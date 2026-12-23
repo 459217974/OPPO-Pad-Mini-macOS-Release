@@ -1114,7 +1114,9 @@ extern "C" bool opd2515_wifi_net_is_attached(void) {
     return __atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE);
 }
 
-extern "C" void opd2515_wifi_net_notify_recovered(void) {
+// airportd tries to join again when it learns that the link went down. While the firmware restarts that attempt fails, and
+// afterwards airportd only scans in the background, so report the lost link again once the firmware can join.
+extern "C" void opd2515_wifi_net_notify_recovered(bool wasConnected) {
     if (!__atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE)) return;
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
@@ -1122,6 +1124,7 @@ extern "C" void opd2515_wifi_net_notify_recovered(void) {
         gNet.linkSuppressed = false;
         postDriverAvailable(true);
         postEvent(kEvPowerChanged, nullptr, 0u);
+        if (wasConnected) postLinkDown(false, 3);
         sm8845_usbcon_printf("[wifi-net] notified airportd of WPSS recovery (power=1)\r\n");
     }
     IOLockUnlock(gNet.ioctlLock);
