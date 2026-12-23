@@ -745,8 +745,9 @@ inline bool saeInit(SaeSession *s, const uint8_t staMac[6], const uint8_t bssid[
 // Build 802.11 SAE Commit Authentication frame (seq=1)
 inline uint32_t saeBuildCommitFrame(const SaeSession *s, uint8_t *out, uint32_t cap, uint16_t seqNum) {
     const uint32_t tokLen = s->antiClogLen;
-    // 24B MAC hdr + 6B Auth hdr + 2B group + tokLen + 32B scalar + 64B element
-    const uint32_t total = 32u + tokLen + 96u;
+    // 24B MAC hdr + 6B Auth hdr + 2B group + 32B scalar + 64B element + tokLen (+3B H2E IE)
+    const uint32_t extraH2e = (s && s->useH2e && tokLen > 0u) ? 3u : 0u;
+    const uint32_t total = 32u + tokLen + extraH2e + 96u;
     if (!s || !s->committed || cap < total) return 0u;
     memset(out, 0, total);
     out[0] = 0xb0u; // Management / Authentication
@@ -759,24 +760,21 @@ inline uint32_t saeBuildCommitFrame(const SaeSession *s, uint8_t *out, uint32_t 
     wrLe16(out + 28u, s->useH2e ? kSaeStatusH2e : kSaeStatusOk);
     wrLe16(out + 30u, kSaeGroupP256);
     uint32_t p = 32u;
-    if (tokLen > 0u) {
-        if (s->useH2e) {
-            // H2E encapsulates Anti-Clogging Token in Container IE 255 ext 93 (if needed)
-            // Keep raw token path for H&P; for H2E container IE 255 ext 93 (+3B):
-            if (cap < total + 3u) return 0u;
-            out[p++] = 255u;
-            out[p++] = static_cast<uint8_t>(1u + tokLen);
-            out[p++] = 93u;
-            memcpy(out + p, s->antiClogToken, tokLen);
-            p += tokLen;
-        } else {
-            memcpy(out + p, s->antiClogToken, tokLen);
-            p += tokLen;
-        }
+    if (tokLen > 0u && !s->useH2e) {
+        memcpy(out + p, s->antiClogToken, tokLen);
+        p += tokLen;
     }
     u256ToBe(s->ownScalar, out + p); p += 32u;
     u256ToBe(s->ownElem.x, out + p); p += 32u;
     u256ToBe(s->ownElem.y, out + p); p += 32u;
+    if (tokLen > 0u && s->useH2e) {
+        // IEEE 802.11-2020 §12.4.7.4: H2E Anti-Clogging Token Container IE (255 ext 93) follows Element
+        out[p++] = 255u;
+        out[p++] = static_cast<uint8_t>(1u + tokLen);
+        out[p++] = 93u;
+        memcpy(out + p, s->antiClogToken, tokLen);
+        p += tokLen;
+    }
     return p;
 }
 

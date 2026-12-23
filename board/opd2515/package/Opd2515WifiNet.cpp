@@ -53,6 +53,7 @@ struct WifiNetState {
     uint32_t expectedJoinGen = 0u;
     volatile uint32_t scanning = 0u;
     uint64_t scanStartMs = 0u;
+    bool scanChainUpdated = false;
     int32_t assocResult = kAssocPending;
     uint32_t scanCursor = 0u;
     uint32_t connectionId = 0u;
@@ -80,6 +81,8 @@ struct WifiNetState {
     uint8_t  dhcpSrv[4] = {};
 
     thread_call_t cachedScanCall = nullptr;
+    NetScanQueue  scanQueue = {};
+    QueuedNetScan scanFollowTmp = {};
 
     // Lock-protected BSS scratch buffers (keep every stack frame <= 512 B!)
     uint8_t               txBuf[2048] = {};
@@ -227,10 +230,28 @@ void noteArpDhcp(const uint8_t *e, uint32_t n, bool out) {
 void onScanDone(bool cacheUpdated) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    if (cacheUpdated) gNet.scanChainUpdated = true;
+    if (gNet.power && !opd2515_wifi_has_pending_connect() &&
+        gNet.scanQueue.takeFollowup(&gNet.scanFollowTmp)) {
+        gNet.scanStartMs = nowMs();
+        gNet.scanCursor = 0u;
+        __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
+        const auto &f = gNet.scanFollowTmp;
+        const uint8_t (*ssids)[32] = f.numSsids ? f.ssids : nullptr;
+        const uint8_t *lens = f.numSsids ? f.ssidLens : nullptr;
+        const uint32_t *freqs = f.numFreqs ? f.freqs : nullptr;
+        int frc = opd2515_wifi_req_scan_multi(ssids, lens, f.numSsids, f.wildcard, freqs, f.numFreqs);
+        if (frc == 0) {
+            IOLockUnlock(gNet.ioctlLock);
+            return;
+        }
+    }
+    gNet.scanQueue.reset();
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
     gNet.scanStartMs = 0u;
     gNet.scanCursor = 0u;
-    const bool publish = cacheUpdated && gNet.power;
+    const bool publish = (cacheUpdated || gNet.scanChainUpdated) && gNet.power;
+    gNet.scanChainUpdated = false;
     IOLockUnlock(gNet.ioctlLock);
     postEvent(kEvScanDone, nullptr, 0u);
     // Notify cache observers after releasing the lock. No auto-join payload.
@@ -300,6 +321,8 @@ void onLinkLost(int reason) {
     opd2515_wifi_forget_scan_coverage();
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
+    gNet.scanQueue.reset();
+    gNet.scanChainUpdated = false;
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
     gNet.linkSuppressed = true;
     gNet.assocResult = kAssocFailed;
@@ -535,6 +558,9 @@ void detectCountry(char cc[3]) {
 
 void disconnectUser() {
     opd2515_wifi_forget_scan_coverage();
+    if (gNet.cachedScanCall) thread_call_cancel(gNet.cachedScanCall);
+    gNet.scanQueue.reset();
+    gNet.scanChainUpdated = false;
     const bool pending = __atomic_exchange_n(&gNet.joinPending, false, __ATOMIC_ACQ_REL);
     gNet.expectedJoinGen = 0u;
     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
@@ -650,28 +676,68 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 rc = 0;
                 break;
             }
-            // Coalesce concurrent scan requests while an on-air scan is already running (with 15s watchdog)
+            // Coalesce concurrent broad scans, but never drop a targeted scan (e.g. hotspot click)
+            const bool targetedScan = (nNamed > 0u) || (nFreqs > 0u && nFreqs <= 3u);
             uint64_t now = nowMs();
             if (__atomic_load_n(&gNet.scanning, __ATOMIC_ACQUIRE) != 0u) {
                 if (opd_scan_guard_expired(1u, gNet.scanStartMs, now, 15000ULL)) {
                     sm8845_usbcon_printf("[wifi-net] WARNING: scan guard timed out after %llu ms, clearing\r\n",
                                          static_cast<unsigned long long>(now - gNet.scanStartMs));
+                    if (gNet.cachedScanCall) thread_call_cancel(gNet.cachedScanCall);
+                    gNet.scanQueue.reset();
+                    gNet.scanChainUpdated = false;
+                    __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
+                    gNet.scanStartMs = 0u;
+                } else if (targetedScan && gNet.scanQueue.cachedTimerActive &&
+                           gNet.cachedScanCall && thread_call_cancel(gNet.cachedScanCall)) {
+                    gNet.scanQueue.reset();
+                    gNet.scanChainUpdated = false;
                     __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
                     gNet.scanStartMs = 0u;
                 } else {
+                    if (targetedScan || nFreqs > 0u) {
+                        memset(&gNet.scanFollowTmp, 0, sizeof(gNet.scanFollowTmp));
+                        gNet.scanFollowTmp.targeted = targetedScan;
+                        gNet.scanFollowTmp.wildcard = scanWildcard;
+                        if (type == kScanReqMultiple && gNet.scanMultTmp.named > 0u) {
+                            const uint8_t lim = static_cast<uint8_t>(
+                                gNet.scanMultTmp.named < kScanMultipleSsidMax ? gNet.scanMultTmp.named : kScanMultipleSsidMax);
+                            gNet.scanFollowTmp.numSsids = lim;
+                            for (uint8_t i = 0u; i < lim; ++i) {
+                                gNet.scanFollowTmp.ssidLens[i] = gNet.scanMultTmp.length[i];
+                                if (gNet.scanMultTmp.length[i] > 0u) {
+                                    memcpy(gNet.scanFollowTmp.ssids[i], gNet.scanMultTmp.ssid[i], gNet.scanMultTmp.length[i]);
+                                }
+                            }
+                        } else if (ssid && ssidLen > 0u && ssidLen <= 32u) {
+                            gNet.scanFollowTmp.numSsids = 1u;
+                            gNet.scanFollowTmp.ssidLens[0] = static_cast<uint8_t>(ssidLen);
+                            memcpy(gNet.scanFollowTmp.ssids[0], ssid, ssidLen);
+                        }
+                        if (nFreqs > 0u) {
+                            const uint32_t flim = nFreqs < kScanMaxFreqs ? nFreqs : kScanMaxFreqs;
+                            gNet.scanFollowTmp.numFreqs = flim;
+                            memcpy(gNet.scanFollowTmp.freqs, gNet.scanFreqsTmp, flim * sizeof(uint32_t));
+                        }
+                        bool abortActive = false;
+                        (void)gNet.scanQueue.enqueueWhileBusy(gNet.scanFollowTmp, &abortActive);
+                        if (abortActive) opd2515_wifi_req_abort_scan();
+                    }
                     gNet.scanCursor = 0u;
                     rc = 0;
                     break;
                 }
             }
-            const bool targetedScan = (nNamed > 0u) || (nFreqs > 0u && nFreqs <= 3u);
             bool joining = (st.state >= OPD_STA_AUTH && st.state < OPD_STA_UP);
-            bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 15000ULL && !targetedScan);
+            bool freshLink = (st.state == OPD_STA_UP && gNet.linkUpMs && (now - gNet.linkUpMs) < 2000ULL && !targetedScan);
             bool recentScan = st.state == OPD_STA_UP && bssCnt > 0 && !targetedScan &&
-                              opd2515_wifi_scan_covers(gNet.scanFreqsTmp, nFreqs, now);
+                              type != kScanReqMultiple &&
+                              opd2515_wifi_scan_covers(gNet.scanFreqsTmp, nFreqs, now, 4000ULL);
             if (joining || freshLink || recentScan) {
                 if (!gNet.cachedScanCall) gNet.cachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
                 if (gNet.cachedScanCall) {
+                    gNet.scanQueue.beginActive(targetedScan, true);
+                    gNet.scanChainUpdated = false;
                     __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
                     gNet.scanStartMs = now;
                     gNet.scanCursor = 0u;
@@ -679,12 +745,16 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                     clock_interval_to_deadline(500, kMillisecondScale, &dl);
                     thread_call_enter_delayed(gNet.cachedScanCall, dl);
                 } else {
+                    gNet.scanQueue.reset();
+                    gNet.scanChainUpdated = false;
                     gNet.scanCursor = 0u;
                     postEvent(kEvScanDone, nullptr, 0u);
                 }
                 rc = 0;
                 break;
             }
+            gNet.scanQueue.beginActive(targetedScan, false);
+            gNet.scanChainUpdated = false;
             __atomic_store_n(&gNet.scanning, 1u, __ATOMIC_RELEASE);
             gNet.scanStartMs = now;
             gNet.scanCursor = 0u;
@@ -698,6 +768,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                                            nFreqs ? gNet.scanFreqsTmp : nullptr, nFreqs);
             }
             if (rc != 0) {
+                gNet.scanQueue.reset();
+                gNet.scanChainUpdated = false;
                 __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
                 gNet.scanStartMs = 0u;
             }
@@ -705,6 +777,9 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         }
         case kAssociate: {
             if (!gNet.power) { rc = ENETDOWN; break; }
+            if (gNet.cachedScanCall) thread_call_cancel(gNet.cachedScanCall);
+            gNet.scanQueue.reset();
+            gNet.scanChainUpdated = false;
             if (rq.req_len != sizeof(AssocReqLegacy) && rq.req_len != sizeof(AssocReq27)) {
                 rc = EINVAL;
                 break;
@@ -822,6 +897,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             rc = 0;
             break;
         case kAbortScan:
+            if (gNet.cachedScanCall) thread_call_cancel(gNet.cachedScanCall);
+            gNet.scanQueue.reset();
             __atomic_store_n(&gNet.scanning, 0u, __ATOMIC_RELEASE);
             gNet.scanStartMs = 0u;
             opd2515_wifi_req_abort_scan();
