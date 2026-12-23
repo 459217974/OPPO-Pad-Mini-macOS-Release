@@ -326,6 +326,25 @@ def validate_dbr_seed(path: Path, expected_uuid: str = DEFAULT_VOLUME_UUID) -> d
     }
 
 
+def _verify_vroot_signature(header: bytes, key: bytes) -> bool:
+    """Verify the fixed RSA-3072/SHA-256 PKCS#1 v1.5 signature in a VROOT01 header."""
+    # The caller has already checked the signed-header length and VROOTKEY
+    # format (3072-bit odd modulus, exponent 65537).
+    modulus = int.from_bytes(key[8:-3], "big")
+    signature = int.from_bytes(header[VROOT_HEADER_BYTES:], "big")
+    if signature >= modulus:
+        return False
+
+    # RFC 8017 sections 8.2.2 and 9.2: compare the complete recovered encoding
+    # with EMSA-PKCS1-v1_5, including padding and the SHA-256 DigestInfo prefix.
+    digest_info = (bytes.fromhex("3031300d060960864801650304020105000420")
+                   + hashlib.sha256(header[:VROOT_HEADER_BYTES]).digest())
+    padding = b"\xff" * (VROOT_SIGNATURE_BYTES - len(digest_info) - 3)
+    expected = b"\x00\x01" + padding + b"\x00" + digest_info
+    recovered = pow(signature, 65537, modulus).to_bytes(VROOT_SIGNATURE_BYTES, "big")
+    return recovered == expected
+
+
 def validate_root_policies(policy_dir: Path) -> dict:
     """Validate verified-root-26C5035r/{OS,SystemOS,App}/{manifest.header.bin,trusted-key.bin,verification.json}."""
     if not policy_dir.is_dir():
@@ -345,8 +364,11 @@ def validate_root_policies(policy_dir: Path) -> dict:
         key = key_p.read_bytes()
         hdr = hdr_p.read_bytes()
         key_sha = hashlib.sha256(key).hexdigest()
-        if len(key) != 395 or key[:8] != b"VROOTKEY" or key[-3:] != b"\x01\x00\x01":
-            raise ValueError(f"{key_p}: invalid 395-byte VROOTKEY anchor")
+        if (
+            len(key) != 395 or key[:8] != b"VROOTKEY" or key[-3:] != b"\x01\x00\x01"
+            or not (key[8] & 0x80) or not (key[-4] & 1)
+        ):
+            raise ValueError(f"{key_p}: invalid 395-byte RSA-3072 VROOTKEY anchor")
         if len(hdr) != 544 or hdr[:8] != b"VROOT01\x00":
             raise ValueError(f"{hdr_p}: invalid 544-byte VROOT01 signed header")
         magic, ver, hsz, bsz, flags, img_b, cnt, vol_u, img_h, tbl_h, key_h, gen = struct.unpack_from(
@@ -367,6 +389,8 @@ def validate_root_policies(policy_dir: Path) -> dict:
             or gen < 1
         ):
             raise ValueError(f"{hdr_p}: header fields do not match pinned 26C5035r {name} invariants")
+        if not _verify_vroot_signature(hdr, key):
+            raise ValueError(f"{hdr_p}: invalid RSA-3072 signature for {name}")
         if (
             rec.get("real_c_signature_and_block_verification") is not True
             or rec.get("original_image_modified") is not False

@@ -329,6 +329,45 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_root_policies(policy_dir)
 
+    def test_cached_root_policy_rejects_invalid_rsa_signatures_and_repairs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_unixnu = Path(td) / "UniXNU"
+            fake_unixnu.mkdir()
+            original = self.mod.ensure_root_policies(fake_unixnu)
+            policy_dir = fake_unixnu / self.mod.ROOT_POLICY_REL
+            hdr_path = policy_dir / "OS/manifest.header.bin"
+            header = hdr_path.read_bytes()
+            signature_offset = self.mod.VROOT_HEADER_BYTES
+            signature = header[signature_offset:]
+            changed = bytearray(signature)
+            changed[-1] ^= 1
+
+            # The independently OpenSSL-signed header and verification.json
+            # still agree on all pinned fields. Only the signature is invalid.
+            wrong_window = (policy_dir / "SystemOS/manifest.header.bin").read_bytes()[signature_offset:]
+            modulus = (policy_dir / "OS/trusted-key.bin").read_bytes()[8:-3]
+            invalid_signatures = {
+                "one-bit corruption": bytes(changed),
+                "all zero": bytes(len(signature)),
+                "signature of another window": wrong_window,
+                "out-of-range representative": modulus,
+            }
+            for label, invalid in invalid_signatures.items():
+                with self.subTest(signature=label):
+                    hdr_path.write_bytes(header[:signature_offset] + invalid)
+                    with self.assertRaisesRegex(ValueError, "signature"):
+                        self.mod.validate_root_policies(policy_dir)
+
+            hdr_path.write_bytes(header)
+            self.assertEqual(self.mod.validate_root_policies(policy_dir), original)
+            self.assertEqual(self.mod.ensure_root_policies(fake_unixnu), original)
+
+            hdr_path.write_bytes(header[:signature_offset] + bytes(changed))
+            repaired = self.mod.ensure_root_policies(fake_unixnu)
+            self.assertNotEqual(repaired["trusted_key_sha256"], original["trusted_key_sha256"])
+            self.assertEqual(repaired["root_content_sha256"], original["root_content_sha256"])
+            self.assertEqual(self.mod.validate_root_policies(policy_dir), repaired)
+
     def test_vroot_content_digest_is_key_and_order_independent_and_mutation_sensitive(self) -> None:
         import hashlib
 
