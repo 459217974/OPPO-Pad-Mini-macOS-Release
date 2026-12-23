@@ -30,6 +30,10 @@
 ![四向自动旋屏](../assets/screenshots/08-auto-rotate-portrait.png)
 ![竖屏掌持形态](../assets/screenshots/08b-portrait-productivity-keyboard.png)
 
+### 系统原生锁屏上的虚拟键盘
+- 不启用 `OPDUnlock` 时，平板使用 macOS 自带的锁屏和登录窗口。点一下屏幕，`OPDTouchControl` 的虚拟键盘就会显示在锁屏上方，用登录密码解锁。
+- 锁屏键盘只保留输入密码所需的按键，不提供粘贴、听写、表情、输入法切换和快捷键。按键经键盘 HID 设备直接送到系统登录进程，应用不保存密码，也不修改系统的登录授权配置。
+
 ### 4. 8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏（`OPDUnlock`）
 - 专为小屏触控打造的原生 `AuthorizationPlugin` + 特权守护进程 `opd-unlockd`，PBKDF2-150k + AES-256-GCM 本地保险箱 + 防回拨退避机制。
 - 覆盖冷开机与电源键锁屏全路径，解锁后自动放行系统 Login Keychain（钥匙串零重复弹窗），支持 4 位 PIN / 3×3 九宫格手势、偏左/居中/偏右单手优化布局与隐藏连线隐私模式。

@@ -251,6 +251,42 @@ struct OPDTopBarItem: Identifiable, Equatable {
 }
 
 enum OPDKeyboardLayoutBuilder {
+    /// Keeps only the keys that type a password into the stock lock screen. Input source, emoji,
+    /// dictation, shortcuts and text that has no HID usage do not work there.
+    static func lockScreenRows(_ rows: [[OPDKeySpec]]) -> [[OPDKeySpec]] {
+        rows.map { row in
+            row.compactMap { spec in
+                switch spec.role {
+                case .character(let usage, let primaryShift, let label, let shiftedLabel, let flickLabel, let flickUsage, let flickShift, let variants):
+                    return OPDKeySpec(
+                        id: spec.id,
+                        role: .character(
+                            usage: usage, primaryShift: primaryShift, label: label, shiftedLabel: shiftedLabel,
+                            flickLabel: flickLabel, flickUsage: flickUsage, flickShift: flickShift,
+                            variants: variants.filter { $0.unicodeText == nil }
+                        ),
+                        style: spec.style, weight: spec.weight, sfSymbol: spec.sfSymbol, secondaryHint: spec.secondaryHint
+                    )
+                case .modifier(let bit, _, _):
+                    return bit == OPDHidMod.shift ? spec : nil
+                case .capsLock, .backspace, .enter, .space, .dismiss, .layerSwitch, .arrow, .spacer:
+                    return spec
+                case .forwardDelete, .tab, .globe, .emoji, .dictation, .combo, .shortcutPage,
+                     .quickTypeCandidate, .comboDeck, .literalText:
+                    return nil
+                }
+            }
+        }
+    }
+
+    static func lockScreenTopBarItems() -> [OPDTopBarItem] {
+        [
+            OPDTopBarItem(id: "lock_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
+            OPDTopBarItem(id: "lock_clear", label: "清空", symbol: "xmark.circle", action: .clearField, minWidth: 64),
+            OPDTopBarItem(id: "lock_spacer_r", action: .spacer, isFlexible: true, minWidth: 8),
+        ]
+    }
+
     /// Context-pruned top bar items (rendered independently by OPDTopBarView).
     static func topBarItems(
         context: OPDInputContextKind,

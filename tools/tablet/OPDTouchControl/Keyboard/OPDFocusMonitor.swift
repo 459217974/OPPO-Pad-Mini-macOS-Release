@@ -88,6 +88,9 @@ final class OPDFocusMonitor {
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
+    /// Receives taps while the keyboard serves the stock lock screen; the argument tells whether
+    /// the tap landed on the keyboard itself.
+    var onLockScreenTouch: ((Bool) -> Void)?
     private var wasScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
@@ -468,12 +471,17 @@ final class OPDFocusMonitor {
     /// the password prompt closes (true -> false).
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
+        if let keyboard, keyboard.isLockScreenActive {
+            // OPDLockScreenCoordinator owns visibility here.
+            wasSecureInputActive = nowSecure
+            wasScreenLocked = true
+            return
+        }
         let locked = nowSecure && isSessionScreenLocked()
         let prevLocked = wasScreenLocked
         wasScreenLocked = locked
-        // If native LockScreen (e.g. Ctrl+Cmd+Q) is active, notify on rising edge ONLY
-        // (fallback in case distnoted delayed com.apple.screenIsLocked) and skip showing
-        // the hidden Aqua keyboard.
+        // On the native LockScreen, notify on the rising edge only (fallback in case distnoted
+        // delayed com.apple.screenIsLocked). OPDUnlock or OPDLockScreenCoordinator takes over.
         if locked {
             wasSecureInputActive = nowSecure
             if !prevLocked {
@@ -631,6 +639,10 @@ final class OPDFocusMonitor {
             lastHidTouchDownTime = timestamp
         }
         guard let kbd = keyboard else { return }
+        if kbd.isLockScreenActive, let onLockScreenTouch {
+            onLockScreenTouch(kbd.containsScreenPoint(loc))
+            return
+        }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
             cancelDoubleTapBurst()
@@ -1126,7 +1138,7 @@ final class OPDFocusMonitor {
         }
 
         if res.editable {
-            // Never pop the Aqua-session virtual keyboard over macOS's native LockScreen
+            // Desktop focus rules do not apply to the native LockScreen
             // (e.g. spurious AXTextField focus on loginwindow while switching to OPDUnlock).
             if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
                 return false

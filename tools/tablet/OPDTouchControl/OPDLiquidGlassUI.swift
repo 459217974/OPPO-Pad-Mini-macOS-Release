@@ -589,6 +589,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var lockKeyMonitor: Any?
     private var sessionActiveObserver: NSObjectProtocol?
     private var loginWindowKbdStarted = false
+    private var lockScreenCoordinator: OPDLockScreenCoordinator?
 
     private static var isLoginWindowSession: Bool {
         geteuid() < 500
@@ -600,7 +601,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         kbd.focusMonitor = focus
         kbdController = kbd
         focusMonitor = focus
-        kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
+        kbd.onManualDismiss = { [weak self, weak focus] in
+            focus?.noteManualDismiss()
+            self?.lockScreenCoordinator?.noteManualDismiss()
+        }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
 
         if Self.isLoginWindowSession {
@@ -629,7 +633,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 let authdbOn = (st?["authdbEnabled"] as? Bool) ?? false
                 let delay: TimeInterval = authdbOn ? 3.5 : 0.0
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    Task { @MainActor in ensureLWKeyboardStarted() }
+                    Task { @MainActor [weak self] in
+                        ensureLWKeyboardStarted()
+                        // The stock login window has no keyboard of its own.
+                        if !authdbOn, let self, let kbd = self.kbdController, let focus = self.focusMonitor {
+                            self.startLockScreenCoordinator(keyboard: kbd, focus: focus, isLoginWindow: true)
+                        }
+                    }
                 }
             }
             return
@@ -637,7 +647,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         OPDUnlockDaemonClient.primeCacheAsync()
         installStandardEditMenuIfNeeded()
         focus.onScreenLockedDetected = { [weak self] in
-            self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
+            self?.handleScreenLocked(source: "secure_watch")
         }
         kbd.onVisibilityChanged = { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -841,6 +851,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         adapter.start()
         kbd.start()
         focus.start()
+        startLockScreenCoordinator(keyboard: kbd, focus: focus, isLoginWindow: false)
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
@@ -865,18 +876,45 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
-            self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
+            self?.handleScreenLocked(source: "dist_screenIsLocked")
         }
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            self?.lockScreenCoordinator?.refresh()
             if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
                let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
                !onConsole {
                 return
             }
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
+        }
+    }
+
+    private func startLockScreenCoordinator(keyboard: OPDKeyboardController, focus: OPDFocusMonitor, isLoginWindow: Bool) {
+        let coordinator = OPDLockScreenCoordinator(
+            keyboard: keyboard,
+            bridge: store.bridge,
+            isLoginWindow: isLoginWindow,
+            isOPDUnlockActive: { OPDUnlockDaemonClient.getCachedAuthDBEnabled() ?? false }
+        )
+        lockScreenCoordinator = coordinator
+        focus.onLockScreenTouch = { [weak coordinator] inside in coordinator?.noteTouch(insideKeyboard: inside) }
+        keyboard.onLockScreenToggle = { [weak coordinator] in coordinator?.toggleRequested() }
+        coordinator.start()
+    }
+
+    /// OPDUnlock takes over when the user enabled it; otherwise the stock lock screen stays and the
+    /// virtual keyboard serves it.
+    private func handleScreenLocked(source: String) {
+        guard !(kbdController?.isLockScreenActive ?? false) else { return }
+        redirectNativeLockToOPDUnlock(source: source)
+        // The notification can arrive before the session dictionary reports the lock.
+        for delay in [0.0, 0.3, 1.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.lockScreenCoordinator?.refresh()
+            }
         }
     }
 
@@ -901,6 +939,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             keyboardStatusItem = nil
         }
         telemetry.stop()
+        lockScreenCoordinator?.stop()
         focusMonitor?.stop()
         kbdController?.stop()
         windowAdapter?.stop()

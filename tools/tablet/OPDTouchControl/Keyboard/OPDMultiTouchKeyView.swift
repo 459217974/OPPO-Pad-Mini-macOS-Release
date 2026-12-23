@@ -174,7 +174,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(isLockScreen ? 1 : 0)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -260,6 +260,15 @@ final class OPDMultiTouchKeyView: NSView {
     var inputContextKind: OPDInputContextKind = .normal {
         didSet {
             if oldValue != inputContextKind {
+                syncEngineFlags()
+                rebuildLayout()
+            }
+        }
+    }
+    /// Password-only layout used above the stock lock screen.
+    var isLockScreen: Bool = false {
+        didSet {
+            if oldValue != isLockScreen {
                 syncEngineFlags()
                 rebuildLayout()
             }
@@ -621,15 +630,16 @@ final class OPDMultiTouchKeyView: NSView {
         let rowGap: CGFloat = isCompactFloating ? 5 : 7
         let keyGap: CGFloat = isCompactFloating ? 4 : 6
 
-        let rows = OPDKeyboardLayoutBuilder.mainRows(
+        let baseRows = OPDKeyboardLayoutBuilder.mainRows(
             layer: currentLayer,
-            isChinese: isChineseActive,
+            isChinese: isChineseActive && !isLockScreen,
             compact: isCompactFloating,
             isSplit: isSplitLayout,
             isPortrait: isPortrait,
             landscapeStyle: landscapeStyle,
             contextKind: inputContextKind
         )
+        let rows = isLockScreen ? OPDKeyboardLayoutBuilder.lockScreenRows(baseRows) : baseRows
 
         let usableH = max(b.height - padTop - padBottom - grabberH, 80)
         let rowCount = CGFloat(rows.count)
@@ -845,7 +855,8 @@ final class OPDMultiTouchKeyView: NSView {
             soundEngine.play(.modifier)
         }
 
-        if debugTouchLogging {
+        // Key identities of a password never reach the log file.
+        if debugTouchLogging && inputContextKind != .password {
             opdKbdPerfLog(String(format: "[kbd-touch] down src=%@ key=%@ pt=(%.1f,%.1f) active=%d",
                                  source, cell.spec.id, pt.x, pt.y, contacts.count + 1))
         }
@@ -920,7 +931,7 @@ final class OPDMultiTouchKeyView: NSView {
                 showCallout(keyID: cell.spec.id, text: displayGlyph, isFlick: false, cellFrame: cell.frame)
 
                 // Opt-in QuickPath (default OFF, strictly disabled in Chinese!)
-                if quickPathEnabled && !isChineseActive && currentLayer == .letters && contacts.count == 1 && label.count == 1 && label.first?.isLetter == true {
+                if quickPathEnabled && inputContextKind != .password && !isChineseActive && currentLayer == .letters && contacts.count == 1 && label.count == 1 && label.first?.isLetter == true {
                     quickPathContactID = id
                     quickPathPoints = [pt]
                     quickPathVisitedKeys = [cell.spec.id]
