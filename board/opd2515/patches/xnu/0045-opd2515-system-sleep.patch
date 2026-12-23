@@ -135,3 +135,13 @@
 +	*result = sleep();
  	return true;
  }
+--- a/bsd/dev/sm8845_usbcon.c	2026-12-23 17:17:23
++++ b/bsd/dev/sm8845_usbcon.c	2026-12-23 17:17:24
+@@ -1707,6 +1707,7 @@
+ 			u.connects++;
+ 			u.high_speed = (rd(DWC(DSTS)) & 7) == 0;
+ 			u.mps = 64;
++			note("[usbcon] connected at %s speed\r\n", u.high_speed ? "high" : "full");
+ 			ep_config(0, E_CONTROL, 64, true, 0);
+ 			ep_config(1, E_CONTROL, 64, true, 0);
+ 			if (!u.ep[0].busy && !u.ep[1].busy) {

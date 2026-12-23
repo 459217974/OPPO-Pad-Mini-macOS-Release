@@ -360,6 +360,31 @@ bool ensureHostMmioLocked() {
     return gUsb.dwcVa && gUsb.qsVa && gUsb.smmuVa;
 }
 
+// Resets both halves of the USB 2 link, repeater first, like the stock PHY driver does on every connect. With only the
+// repeater reset, the high-speed handshake fails and the computer falls back to full speed (12 Mbit/s). The controller must
+// be stopped.
+__attribute__((noinline))
+bool deviceLinkResetLocked() {
+    if (!repeaterResetLocked()) return false;
+    repeaterSetHostLocked(false);
+    if (!gUsb.hsMap) gUsb.hsMap = mapMmio(kHsPhyPhys, 0x1000u, &gUsb.hsVa, false);
+    volatile uint8_t *bcr = nullptr;
+    IOMemoryMap *mBcr = mapMmio(kGccHsPhyBcrPhys, 0x1000u, &bcr, false);
+    if (gUsb.hsVa && bcr) {
+        const uint32_t fsel = mmioRd32(gUsb.hsVa, kM31Common0) & kM31Common0Fsel;
+        mmioRmw32(bcr, 0u, 0u, 1u);
+        IODelay(100);
+        mmioRmw32(bcr, 0u, 1u, 0u);
+        IODelay(10);
+        for (const M31Field &r : kM31Setup) mmioRmw32(gUsb.hsVa, r.reg, r.mask, r.val);
+        mmioRmw32(gUsb.hsVa, kM31Common0, kM31Common0Fsel, fsel);
+        for (const M31Field &r : kM31Start) mmioRmw32(gUsb.hsVa, r.reg, r.mask, r.val);
+    }
+    const bool ok = gUsb.hsVa && bcr;
+    OSSafeReleaseNULL(mBcr);
+    return ok;
+}
+
 __attribute__((noinline))
 int smmuEnableHostLocked() {
     if (gUsb.smmuHostOn) return 0;
@@ -773,7 +798,12 @@ void dumpPhy() {
 
     if (gdsc0 & kGdscPwrOnBit) {
         IOMemoryMap *mHs = mapMmio(kHsPhyPhys, 0x1000u, &hs, true);
-        if (hs) sm8845_usbcon_printf("[usb] hsphy: XCFGI_199_192(0x1bc)=0x%08x\r\n", mmioRd32(hs, kM31Xcfgi199_192));
+        if (hs) {
+            sm8845_usbcon_printf("[usb] hsphy: XCFGI_199_192(0x1bc)=0x%08x COMMON0=0x%08x\r\n", mmioRd32(hs, kM31Xcfgi199_192),
+                                 mmioRd32(hs, kM31Common0));
+            for (const M31Field &r : kM31Start) sm8845_usbcon_printf(" %03x=%08x", r.reg, mmioRd32(hs, r.reg));
+            sm8845_usbcon_printf("\r\n");
+        }
         OSSafeReleaseNULL(mHs);
     } else {
         sm8845_usbcon_printf("[usb] hsphy: skipped (usb30 GDSC OFF)\r\n");
@@ -925,11 +955,10 @@ void onReattach(thread_call_param_t, thread_call_param_t) {
         return;
     }
     IOLockLock(gUsb.lock);
-    const bool ok = repeaterResetLocked();
-    if (ok) repeaterSetHostLocked(false);
+    const bool ok = deviceLinkResetLocked();
     IOLockUnlock(gUsb.lock);
     const int rrc = sm8845_usbcon_resume_from_host();
-    sm8845_usbcon_printf("[usb] reattach: repeater reset=%u rc=%d\r\n", ok ? 1u : 0u, rrc);
+    sm8845_usbcon_printf("[usb] reattach: link reset=%u rc=%d\r\n", ok ? 1u : 0u, rrc);
 }
 
 void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
@@ -1613,15 +1642,14 @@ extern "C" int opd2515_usb_system_sleep(void) {
     return 0;
 }
 
-// The computer sees a new connection, so the repeater needs the same reset as in onReattach().
+// The computer sees a new connection, so the link needs the same reset as in onReattach().
 extern "C" void opd2515_usb_system_wake(void) {
     IOLockLock(gUsb.lock);
-    const bool ok = repeaterResetLocked();
-    if (ok) repeaterSetHostLocked(false);
+    const bool ok = deviceLinkResetLocked();
     IOLockUnlock(gUsb.lock);
     const int rc = sm8845_usbcon_resume_from_host();
     __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
-    sm8845_usbcon_printf("[usb] wake: repeater reset=%u rc=%d\r\n", ok ? 1u : 0u, rc);
+    sm8845_usbcon_printf("[usb] wake: link reset=%u rc=%d\r\n", ok ? 1u : 0u, rc);
 }
 
 extern "C" int opd2515_usb_is_own_bus(void) {

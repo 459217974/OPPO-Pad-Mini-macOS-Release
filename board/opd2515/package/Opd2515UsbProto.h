@@ -83,6 +83,26 @@ constexpr uint32_t kQsPwrEvntIrqStat   = 0x858u;
 
 // M31 eUSB2 PHY offsets (from kHsPhyPhys)
 constexpr uint32_t kM31Xcfgi199_192    = 0x1bcu;        // bit 4 = HS_DISCONNECT_EN_TX
+constexpr uint32_t kM31Common0         = 0x054u;
+constexpr uint32_t kM31Common0Fsel     = 0x70u;         // reference clock: 0x40 = 19.2 MHz, 0x60 = 38.4 MHz
+constexpr uint64_t kGccHsPhyBcrPhys    = 0x00112000ULL; // reset 20 of gcc-alor.ko, "phy_reset" of hsphy@88e3000; bit 0
+
+struct M31Field {
+    uint16_t reg;
+    uint8_t  mask;
+    uint8_t  val; // in place, not shifted
+};
+// phy-msm-m31-eusb2.ko (compatible qcom,usb-m31-eusb2-phy): the values it writes after a PHY reset, before and after the
+// reference clock selection.
+constexpr M31Field kM31Setup[] = {
+    { 0x094u, 0x02u, 0x02u }, { 0x050u, 0x02u, 0x02u }, { 0x054u, 0x01u, 0x01u }, { 0x0b8u, 0x01u, 0x01u },
+};
+constexpr M31Field kM31Start[] = {
+    { 0x1a8u, 0x80u, 0x80u }, { 0x16cu, 0x0cu, 0x00u }, { 0x17cu, 0x0fu, 0x07u }, { 0x168u, 0x07u, 0x00u },
+    { 0x15cu, 0x03u, 0x00u },
+    { 0x064u, 0x08u, 0x08u }, { 0x064u, 0x04u, 0x04u }, { 0x03cu, 0x01u, 0x01u }, { 0x054u, 0x02u, 0x02u },
+    { 0x054u, 0x04u, 0x00u }, { 0x050u, 0x02u, 0x00u }, { 0x064u, 0x08u, 0x00u }, { 0x094u, 0x02u, 0x00u },
+};
 
 // QMP Combo PHY v8 offsets (from kSsPhyPhys = 0x088e8000, verified 166/166 against live.dts)
 constexpr uint32_t kQmpComPhyModeCtrl  = 0x0000u;       // 0x3 = USB3 | DP
