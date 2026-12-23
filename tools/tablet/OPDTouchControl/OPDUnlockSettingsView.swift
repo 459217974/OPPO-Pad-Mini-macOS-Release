@@ -325,10 +325,20 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 ])
                 await MainActor.run {
                     self.busy = false
-                    self.apply(enResp ?? resp)
-                    self.feedbackIsError = false
-                    self.feedbackText = "已保存 \(pin.count) 位 PIN 并启用触控解锁"
-                    completion(true, self.feedbackText)
+                    if (enResp?["ok"] as? Bool) == true {
+                        self.apply(enResp)
+                        self.feedbackIsError = false
+                        self.feedbackText = "已保存 \(pin.count) 位 PIN 并启用触控解锁"
+                        completion(true, self.feedbackText)
+                    } else {
+                        self.apply(resp)
+                        if enResp == nil { self.daemonReachable = false }
+                        let err = (enResp?["error"] as? String) ?? "daemon_unreachable"
+                        let msg = "已保存 \(pin.count) 位 PIN，但未能启用触控锁屏：\(err)"
+                        self.feedbackIsError = true
+                        self.feedbackText = msg
+                        completion(false, msg)
+                    }
                 }
                 return
             }
@@ -369,10 +379,20 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 ])
                 await MainActor.run {
                     self.busy = false
-                    self.apply(enResp ?? resp)
-                    self.feedbackIsError = false
-                    self.feedbackText = "已保存手势并启用触控解锁"
-                    completion(true, self.feedbackText)
+                    if (enResp?["ok"] as? Bool) == true {
+                        self.apply(enResp)
+                        self.feedbackIsError = false
+                        self.feedbackText = "已保存手势并启用触控解锁"
+                        completion(true, self.feedbackText)
+                    } else {
+                        self.apply(resp)
+                        if enResp == nil { self.daemonReachable = false }
+                        let err = (enResp?["error"] as? String) ?? "daemon_unreachable"
+                        let msg = "已保存手势，但未能启用触控锁屏：\(err)"
+                        self.feedbackIsError = true
+                        self.feedbackText = msg
+                        completion(false, msg)
+                    }
                 }
                 return
             }
@@ -970,7 +990,7 @@ struct OPDUnlockControlCard: View {
                 localErr = true; localMsg = "PIN 需为 4–8 位纯数字"; return
             }
             unlockStore.savePin(pin: digits, password: pw, autoEnable: !unlockStore.authdbEnabled) { ok, msg in
-                if ok { editor = .none; macosPassword = ""; newPin = "" }
+                if ok { focusedField = nil; editor = .none; macosPassword = ""; newPin = "" }
                 else { localErr = true; localMsg = msg }
             }
         case .pattern:
@@ -978,12 +998,12 @@ struct OPDUnlockControlCard: View {
                 localErr = true; localMsg = "手势至少需连接 4 个节点"; return
             }
             unlockStore.savePattern(nodes: recordedPattern, password: pw, autoEnable: !unlockStore.authdbEnabled) { ok, msg in
-                if ok { editor = .none; macosPassword = ""; recordedPattern = [] }
+                if ok { focusedField = nil; editor = .none; macosPassword = ""; recordedPattern = [] }
                 else { localErr = true; localMsg = msg }
             }
         case .enableAuth:
             unlockStore.enableUnlock(password: pw) { ok, msg in
-                if ok { editor = .none; macosPassword = "" }
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
                 else { localErr = true; localMsg = msg }
             }
         case .none:
