@@ -40,6 +40,7 @@ clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -o "$OUT_DIR/OPDTelemetryBridge.o"
 
 echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardware Monitor app..."
+# WindowServer refuses connections before login unless the executable has a __CGPreLoginApp,__cgpreloginapp section.
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
@@ -81,6 +82,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
   -framework ApplicationServices -framework AVFoundation -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
+  -Xlinker -sectcreate -Xlinker __CGPreLoginApp -Xlinker __cgpreloginapp -Xlinker /dev/null \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
