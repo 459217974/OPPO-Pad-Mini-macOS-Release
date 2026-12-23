@@ -501,7 +501,7 @@ class Opd2515Battery : public IOPMPowerSource {
             return;
         }
         if (op == kOpNotification) {
-            rxNotif++;
+            __atomic_add_fetch(&rxNotif, 1u, __ATOMIC_RELEASE);
             if (len >= 16u) opd2515_usb_on_battmgr_notif(le32(msg + 12));
             beginCycle();
             return;
@@ -803,6 +803,7 @@ public:
         out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
 
+    uint32_t notifs() const { return __atomic_load_n(&rxNotif, __ATOMIC_ACQUIRE); }
     void requestRefresh() {
         __atomic_store_n(&refreshReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -1062,6 +1063,11 @@ extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out) {
         return;
     }
     gBattery->getTelemetry(out);
+}
+
+// Notifications from the charging firmware since boot: a charger came or went, among others.
+extern "C" uint32_t opd2515_battery_notifs(void) {
+    return gBattery ? gBattery->notifs() : 0u;
 }
 
 extern "C" void opd2515_battery_refresh_now(void) {

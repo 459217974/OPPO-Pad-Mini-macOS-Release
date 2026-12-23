@@ -1,6 +1,6 @@
 # SM8845P / OPD2515: macOS system sleep through the suspend-to-idle core. Off unless a driver installs a sleep function
-# (serial `pm sys on`); then sleep-disabled is overruled, IOCPUSleepKernel() calls that function, and every wake is a
-# full wake. The calendar is advanced once, by the suspend-to-idle core.
+# (serial `pm sys on`); then sleep-disabled is overruled, IOCPUSleepKernel() calls that function, and a wake is a full
+# wake unless the function marked it as a dark one. The calendar is advanced once, by the suspend-to-idle core.
 --- a/iokit/Kernel/IOCPU.cpp
 +++ b/iokit/Kernel/IOCPU.cpp
 @@ -253,6 +253,9 @@
@@ -36,16 +36,17 @@
  
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -529,6 +529,8 @@
+@@ -529,6 +529,9 @@
  };
  
  static IOPMrootDomain * gRootDomain;
 +/* osfmk/arm64/opd2515_s2idle.c */
 +extern "C" bool opd2515_sys_sleep_enabled(void);
++extern "C" bool opd2515_sys_sleep_is_dark(void);
  static IORootParent *   gPatriarch;
  static IONotifier *     gSysPowerDownNotifier = NULL;
  static UInt32           gSleepOrShutdownPending = 0;
-@@ -3237,7 +3239,10 @@
+@@ -3237,7 +3240,10 @@
  		gSleepOrShutdownPending = 0;
  
  		// trip the reset of the calendar clock
@@ -57,23 +58,23 @@
  		clock_get_calendar_microtime(&secs, &microsecs);
  		gIOLastWakeTime.tv_sec  = secs;
  		gIOLastWakeTime.tv_usec = microsecs;
-@@ -3393,9 +3398,14 @@
+@@ -3393,7 +3399,14 @@
  		timeSinceReset = ml_get_time_since_reset();
  		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
  
 -		if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
 +		if (opd2515_sys_sleep_enabled()) {
-+			// the power key is the wake source: a full wake
++			if (!opd2515_sys_sleep_is_dark()) {
++				// the power key or a scheduled wake
++				wranglerTickled = true;
++				fullWakeReason = kFullWakeReasonLocalUser;
++				requestUserActive(this, "suspend-to-idle wake");
++			}
++		} else if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
  			wranglerTickled = true;
  			fullWakeReason = kFullWakeReasonLocalUser;
-+			requestUserActive(this, "suspend-to-idle wake");
-+		} else if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
-+			wranglerTickled = true;
-+			fullWakeReason = kFullWakeReasonLocalUser;
  			requestUserActive(this, "Full wake on dark wake promotion boot-arg");
- 		} else if ((lastDebugWakeSeconds != 0) && !(gDarkWakeFlags & kDarkWakeFlagAlarmIsDark)) {
- 			isRTCAlarmWake = true;
-@@ -7809,7 +7819,7 @@
+@@ -7809,7 +7822,7 @@
  	// Conditions that prevent idle and demand system sleep.
  
  	do {
@@ -84,10 +85,12 @@
  		}
 --- a/osfmk/arm64/opd2515_s2idle.c
 +++ b/osfmk/arm64/opd2515_s2idle.c
-@@ -426,3 +426,34 @@
+@@ -424,5 +424,49 @@
+ 	const uint64_t us = (uint64_t)*usecs + ns / NSEC_PER_USEC;
+ 	*secs += (clock_sec_t)(us / USEC_PER_SEC);
  	*usecs = (clock_usec_t)(us % USEC_PER_SEC);
- 	return true;
- }
++	return true;
++}
 +
 +/*
 + * macOS's own system sleep. A driver installs the board's sleep function; while one is installed IOPMrootDomain
@@ -95,6 +98,7 @@
 + * cannot return from. Without one the device tree's sleep-disabled stands.
 + */
 +static int (*_Atomic s2i_sys_sleep)(void);
++static _Atomic bool s2i_sys_dark; /* the last sleep ended for a wake that leaves the screen off */
 +
 +void
 +opd2515_sys_sleep_set(int (*sleep)(void))
@@ -108,6 +112,18 @@
 +	return os_atomic_load(&s2i_sys_sleep, acquire) != NULL;
 +}
 +
++void
++opd2515_sys_sleep_set_dark(bool dark)
++{
++	os_atomic_store(&s2i_sys_dark, dark, release);
++}
++
++bool
++opd2515_sys_sleep_is_dark(void)
++{
++	return os_atomic_load(&s2i_sys_dark, acquire);
++}
++
 +bool
 +opd2515_sys_sleep_run(int *result)
 +{
@@ -117,5 +133,5 @@
 +		return false;
 +	}
 +	*result = sleep();
-+	return true;
-+}
+ 	return true;
+ }

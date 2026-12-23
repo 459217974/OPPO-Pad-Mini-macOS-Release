@@ -91,9 +91,12 @@ bool opd2515_lpm_clk_wants_usb(void);
 void opd2515_lpm_clk_usb_halted(bool halted);
 void opd2515_sys_sleep_set(int (*sleep)(void));
 bool opd2515_sys_sleep_enabled(void);
+void opd2515_sys_sleep_set_dark(bool dark);
 void opd2515_buttons_note_system_wake(void);
 bool opd2515_audio_system_sleep(int sleep);
 bool opd2515_mic_system_sleep(void);
+int  opd2515_sensors_lid_closed(void);
+uint32_t opd2515_battery_notifs(void);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
@@ -1563,8 +1566,90 @@ struct SysSleep {
     uint64_t retries; // attempts at the deepest state that came too early
     uint64_t soc[3]; // ms in aosd, cxsd, ddr during the last sleep
     thread_call_t screenOn;
+    uint64_t alarm[opd2515_lpm::kAlarmCount]; // UTC seconds, 0: not set
+    uint32_t wake;                            // the WakeAlarm that ended the last sleep, or kAlarmNone
+    uint32_t darkWakes;
+    uint32_t remote;      // why a message from another processor ended the last sleep
+    uint32_t remoteIrqs;  // messages that arrived during the last sleep
+    uint32_t asleep;
+    uint32_t lidOpened;
+    uint32_t lidTold;     // 0 nothing, 1 open, 2 closed
+    OSObject *alarmHandle;
 };
 static SysSleep gSys;
+
+// powerd sets these on its way into sleep.
+static IOReturn sysAlarmSet(OSObject *, const OSSymbol *type, OSObject *val, uintptr_t) {
+    OSData *data = OSDynamicCast(OSData, val);
+    if (!data || data->getLength() < sizeof(IOPMCalendarStruct)) return kIOReturnBadArgument;
+    const IOPMCalendarStruct *c = static_cast<const IOPMCalendarStruct *>(data->getBytesNoCopy());
+    const uint32_t kind = type->isEqualTo(kIOPMSettingAutoWakeCalendarKey) ? opd2515_lpm::kAlarmUser :
+                          type->isEqualTo(kIOPMSettingSleepServiceWakeCalendarKey) ? opd2515_lpm::kAlarmService :
+                          opd2515_lpm::kAlarmMaintenance;
+    const uint64_t utc = opd2515_lpm::calendarToUtc(c->year, c->month, c->day, c->hour, c->minute, c->second);
+    __atomic_store_n(&gSys.alarm[kind], utc, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[pm] wake alarm %s=%llu\r\n", type->getCStringNoCopy(), (unsigned long long)utc);
+    return kIOReturnSuccess;
+}
+
+static void sysAlarmListen(void) {
+    static const OSSymbol *keys[4] = {};
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (gSys.alarmHandle || !root) return;
+    keys[0] = OSSymbol::withCString(kIOPMSettingAutoWakeCalendarKey);
+    keys[1] = OSSymbol::withCString(kIOPMSettingMaintenanceWakeCalendarKey);
+    keys[2] = OSSymbol::withCString(kIOPMSettingSleepServiceWakeCalendarKey);
+    if (keys[0] && keys[1] && keys[2]) (void)root->registerPMSettingController(keys, sysAlarmSet, root, 0, &gSys.alarmHandle);
+}
+
+static uint64_t sysBattery(Opd2515BatteryTelemetry *b);
+
+static uint64_t utcNow(void) {
+    clock_sec_t secs = 0;
+    clock_usec_t usecs = 0;
+    clock_get_calendar_microtime(&secs, &usecs);
+    return static_cast<uint64_t>(secs);
+}
+
+// `kern.opd2515.sleep_alarm`: seconds until a screen-off wake, for tests. A sleep that begins before then ends there.
+extern "C" uint32_t opd2515_sleep_alarm_get(void) {
+    const uint64_t at = __atomic_load_n(&gSys.alarm[opd2515_lpm::kAlarmTest], __ATOMIC_ACQUIRE), now = utcNow();
+    return at > now ? static_cast<uint32_t>(at - now) : 0u;
+}
+
+extern "C" void opd2515_sleep_alarm_set(uint32_t sec) {
+    __atomic_store_n(&gSys.alarm[opd2515_lpm::kAlarmTest], sec ? utcNow() + sec : 0u, __ATOMIC_RELEASE);
+}
+
+// The cover closed or opened. macOS sleeps on a closed cover unless an external display and power are connected.
+// True: the system is asleep and wakes by itself if it has to.
+extern "C" bool opd2515_pm_lid(bool closed) {
+    if (!opd2515_sys_sleep_enabled()) return false;
+    if (!closed) __atomic_store_n(&gSys.lidOpened, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gSys.asleep, __ATOMIC_ACQUIRE) != 0u) return true;
+    // Told again after every wake, macOS would take an open cover for the user's doing and light the screen in a dark wake.
+    if (__atomic_exchange_n(&gSys.lidTold, closed ? 2u : 1u, __ATOMIC_ACQ_REL) == (closed ? 2u : 1u)) return false;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        (void)root->receivePowerNotification(closed ? uint32_t(kIOPMClamshellClosed) : uint32_t(kIOPMClamshellOpened) | uint32_t(kIOPMSetValue));
+    }
+    return false;
+}
+
+// Another processor sent something while the system slept. Its message is handled by the threads that run now.
+__attribute__((noinline))
+static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
+    IOSleep(50);
+    const uint32_t n = opd2515_battery_notifs();
+    const bool was = *online;
+    if (n != *notifs) {
+        Opd2515BatteryTelemetry b = {};
+        (void)sysBattery(&b);
+        *notifs = n;
+        *online = b.usbOnline != 0u;
+    }
+    return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,
+                                   opd2515_sensors_lid_closed() == 1, was, *online);
+}
 
 __attribute__((noinline))
 static uint64_t sysBattery(Opd2515BatteryTelemetry *b) {
@@ -1577,20 +1662,22 @@ static uint64_t sysBattery(Opd2515BatteryTelemetry *b) {
 }
 
 static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
-    opd2515_buttons_set_screen_off(0, "wake");
+    if (!opd2515_lpm::alarmIsDark(gSys.wake)) opd2515_buttons_set_screen_off(0, "wake");
     Opd2515BatteryTelemetry b = {};
     const uint64_t ms = (sysBattery(&b) - gSys.batNs) / 1000000ULL;
     sm8845_usbcon_printf("[pm] sys sleep #%u: slept=%llums avg_mw=%u uah=%d->%d mv=%d window=%llums usb=%u->%u"
-                         " aosd=%llums cxsd=%llums ddr=%llums chunks=%u ss3=%llums retries=%llu\r\n", gSys.count,
+                         " aosd=%llums cxsd=%llums ddr=%llums chunks=%u ss3=%llums retries=%llu alarm=%u remote=%u/%u\r\n", gSys.count,
                          (unsigned long long)(gSys.sleptNs / 1000000ULL),
                          opd2515_lpm::avgPowerMw(gSys.bat.chargeUah, b.chargeUah, b.vbatMv, ms), gSys.bat.chargeUah,
                          b.chargeUah, b.vbatMv, (unsigned long long)ms, gSys.bat.usbOnline, b.usbOnline,
                          (unsigned long long)gSys.soc[0], (unsigned long long)gSys.soc[1], (unsigned long long)gSys.soc[2], gSys.chunks,
-                         (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries);
+                         (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries, gSys.wake, gSys.remote, gSys.remoteIrqs);
 }
 
 static int sysSleep(void) {
     static uint64_t out[6];
+    __atomic_store_n(&gSys.lidOpened, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
     gSys.batNs = sysBattery(&gSys.bat);
     opd2515_lpm_rail_system();
     uint64_t soc[3];
@@ -1607,20 +1694,35 @@ static int sysSleep(void) {
     gSys.chunks = 0u;
     gSys.sleptNs = 0u;
     gSys.retries = 0u;
+    uint64_t alarms[opd2515_lpm::kAlarmCount];
+    for (uint32_t i = 0; i < opd2515_lpm::kAlarmCount; ++i) alarms[i] = __atomic_exchange_n(&gSys.alarm[i], 0u, __ATOMIC_ACQ_REL);
+    uint32_t maxSec = gSys.maxSec, alarmSec = 0u;
+    uint32_t alarm = opd2515_lpm::nextAlarm(alarms, utcNow(), &alarmSec);
+    if (alarm != opd2515_lpm::kAlarmNone && (maxSec == 0u || alarmSec < maxSec)) maxSec = alarmSec;
+    else alarm = opd2515_lpm::kAlarmNone;
     int rc = 0;
+    gSys.remote = opd2515_lpm::kRemoteNone;
+    gSys.remoteIrqs = 0u;
+    uint32_t notifs = opd2515_battery_notifs();
+    bool online = gSys.bat.usbOnline != 0u;
     do {
         int ddrRc = 1, mdpRc = 1;
         uint32_t sec = opd2515_lpm::kFreezeMaxSec;
         const uint32_t gone = static_cast<uint32_t>(gSys.sleptNs / 1000000000ULL);
-        if (gSys.maxSec != 0u) {
-            if (gone + opd2515_lpm::kFreezeMinSec > gSys.maxSec) break;
-            if (gSys.maxSec - gone < sec) sec = gSys.maxSec - gone;
+        if (maxSec != 0u) {
+            if (gone + opd2515_lpm::kFreezeMinSec > maxSec) break;
+            if (maxSec - gone < sec) sec = maxSec - gone;
         }
         bzero(out, sizeof(out));
-        rc = opd2515_lpm_freeze(sec, out, nullptr, &ddrRc, 1, &mdpRc, 7u);
+        rc = opd2515_lpm_freeze(sec, out, nullptr, &ddrRc, 1, &mdpRc, 15u);
         gSys.sleptNs += out[0];
         gSys.retries += out[3];
         gSys.chunks++;
+        if (rc == -1 && out[4] == opd2515_lpm::kIntidIpcc) {
+            gSys.remoteIrqs++;
+            gSys.remote = sysRemoteEvent(&notifs, &online);
+            if (gSys.remote == opd2515_lpm::kRemoteNone) rc = 0;
+        }
     } while (rc == 0);
     opd2515_lpm_clk_usb_halted(false);
     if (usb) opd2515_usb_system_wake();
@@ -1634,7 +1736,20 @@ static int sysSleep(void) {
     for (uint32_t i = 0; i < 3u; ++i) gSys.soc[i] -= soc[i];
     gSys.rc = rc;
     gSys.count++;
-    opd2515_buttons_note_system_wake();
+    gSys.wake = rc == 0 ? alarm : static_cast<uint32_t>(opd2515_lpm::kAlarmNone);
+    const bool dark = opd2515_lpm::alarmIsDark(gSys.wake);
+    opd2515_sys_sleep_set_dark(dark);
+    if (dark) gSys.darkWakes++;
+    // "rtc" makes the root domain tell powerd which alarm this was
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        root->claimSystemWakeEvent(root, kIOPMWakeEventSource, rc == 0 ? "rtc" :
+                                   gSys.remote == opd2515_lpm::kRemoteLid ? "lid" :
+                                   gSys.remote == opd2515_lpm::kRemoteCharger ? "charger" : "PowerButton");
+    }
+    __atomic_store_n(&gSys.asleep, 0u, __ATOMIC_RELEASE);
+    const int lid = opd2515_sensors_lid_closed();
+    if (lid >= 0) (void)opd2515_pm_lid(lid == 1);
+    if (!dark) opd2515_buttons_note_system_wake();
     uint64_t at = 0;
     clock_interval_to_deadline(300, kMillisecondScale, &at);
     (void)thread_call_enter_delayed(gSys.screenOn, at);
@@ -1644,11 +1759,14 @@ static int sysSleep(void) {
 static bool sysInstall(bool on, uint32_t maxSec, uint32_t wifi) {
     if (on && !gSys.screenOn) gSys.screenOn = thread_call_allocate(sysScreenOn, nullptr);
     if (on && !gSys.screenOn) return false;
+    if (on) sysAlarmListen();
     if (on) { // a sleep that has begun already keeps its limit when `pm sys off` arrives
         gSys.maxSec = maxSec;
         gSys.wifi = wifi;
     }
     opd2515_sys_sleep_set(on ? sysSleep : nullptr);
+    const int lid = on ? opd2515_sensors_lid_closed() : -1;
+    if (lid >= 0) (void)opd2515_pm_lid(lid == 1);
     return true;
 }
 
@@ -1699,7 +1817,7 @@ extern "C" bool opd2515_idle_sleep_on_blank(void) {
 }
 
 static void sysPrint(bool on) {
-    sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u screen_offs=%u\r\n", gIdle.mode, gIdle.offs);
+    sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u screen_offs=%u dark_wakes=%u\r\n", gIdle.mode, gIdle.offs, gSys.darkWakes);
     sm8845_usbcon_printf(
         "\r\n[pm] sys on=%u max=%us wifi=%u count=%u last rc=%d wifi=%d audio=%u chunks=%u slept=%llums ss3=%llums\r\n",
         on ? 1u : 0u, gSys.maxSec, gSys.wifi, gSys.count, gSys.rc, gSys.wifiRc, gSys.audio, gSys.chunks,
@@ -1708,7 +1826,7 @@ static void sysPrint(bool on) {
 
 static uint32_t parseU32(const char *&p);
 
-// `pm sys on [<max s>] [wifi]`, `pm sys off|now|status`
+// `pm sys on [<max s>] [wifi]`, `pm sys alarm <s>` (one screen-off wake), `pm sys off|now|status`
 static void cmdPmSys(const char *p) {
     if (strncmp(p, "on", 2) == 0) {
         p += 2;
@@ -1717,6 +1835,9 @@ static void cmdPmSys(const char *p) {
         (void)sysInstall(true, maxSec, strncmp(p, "wifi", 4) == 0 ? 1u : 0u);
     } else if (strcmp(p, "off") == 0) {
         (void)sysInstall(false, 0u, 0u);
+    } else if (strncmp(p, "alarm ", 6) == 0) {
+        p += 6;
+        opd2515_sleep_alarm_set(parseU32(p));
     }
     sysPrint(opd2515_sys_sleep_enabled());
 }

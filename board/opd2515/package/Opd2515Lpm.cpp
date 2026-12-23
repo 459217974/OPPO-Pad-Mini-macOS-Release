@@ -50,6 +50,8 @@ void opd2515_rpmh_unhold(void);
 int  opd2515_rpmh_vote_held(const uint32_t *addrs, const uint32_t *vals, unsigned count);
 uint32_t sm8845_ufs_get_inflight(void);
 int  sm8845_ufs_hibern8(bool enter);
+void opd2515_bt_uart_stop(void);
+void opd2515_bt_uart_start(void);
 }
 
 using namespace opd2515_lpm;
@@ -420,6 +422,7 @@ struct FreezeWake {
     bool     rail;
     bool     ufs;
     bool     railSent;
+    bool     remote;
     int      ufsRc;    // 1 not asked for, 0 the storage link slept, <0 it stayed up
     int      rc;       // 1 not asked for, 0 armed, <0 the key interrupt could not be armed
     uint32_t irqs;
@@ -579,6 +582,7 @@ void clkStop() {
     FreezeClk &c = gFreezeClk;
     c.groups = gGcc ? gccGroupsAllowed(gClkWanted, gFreezeWake.ufsRc == 0, gFreezeMdp.stopped, gClkUsbHalted) : 0u;
     if (c.groups == 0u) return;
+    if ((c.groups & kGccBus) != 0u) opd2515_bt_uart_stop();
     for (uint32_t i = 0; i < kGccGateCount; ++i) {
         const GccGate &g = kGccGates[i];
         if ((g.group & c.groups) == 0u) continue;
@@ -607,6 +611,7 @@ void clkStart() {
         if (!g.branch) IODelay(g.group == kGccPll ? 200u : 5u);
         else if (!clkWait(g.offset, false) && g.group == kGccUfs) panic("opd2515-lpm: storage clock 0x%x did not restart", g.offset);
     }
+    if ((c.groups & kGccBus) != 0u) opd2515_bt_uart_start();
 }
 
 __attribute__((noinline))
@@ -628,6 +633,7 @@ void freezeQuiesce() {
     }
     gicdSync();
     if (gFreezeWake.want) wakeKeyArm();
+    if (gFreezeWake.remote) lpmWr32(gGicd, kGicdIsenabler + 4u * (kIntidIpcc / 32u), 1u << (kIntidIpcc % 32u));
     FreezeMdp &m = gFreezeMdp;
     if (m.want) {
         m.saved = lpmRd32(gDispcc, kMdpCbcr);
@@ -692,6 +698,7 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
     gFreezeWake.want = (wake & 1u) != 0u;
     gFreezeWake.rail = (wake & 2u) != 0u && gRailCount != 0u;
     gFreezeWake.ufs = (wake & 4u) != 0u;
+    gFreezeWake.remote = (wake & 8u) != 0u;
     gFreezeWake.ufsRc = 1;
     gFreezeWake.rc = 1;
     if (wake != 0u && (!opd2515_buttons_wake_ready() || !mapBlock(kPdcPhys, &gPdc) || !mapBlock(kApssRscPhys, &gRsc))) return -13;

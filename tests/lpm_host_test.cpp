@@ -131,10 +131,37 @@ static void testFreeze() {
     CHECK(avgPowerMw(8000000, 0, 4500, 300000ULL) == 432000u);
 }
 
+static void testRemoteWake() {
+    CHECK(remoteWake(true, false, true, true) == kRemoteLid);
+    CHECK(remoteWake(true, true, false, false) == kRemoteNone);   // opened and closed again
+    CHECK(remoteWake(false, false, false, true) == kRemoteCharger);
+    CHECK(remoteWake(false, true, false, true) == kRemoteNone);   // charger with the cover closed
+    CHECK(remoteWake(false, false, true, false) == kRemoteNone);  // unplugged
+}
+
+static void testAlarms() {
+    CHECK(calendarToUtc(1970u, 1u, 1u, 0u, 0u, 0u) == 0u);
+    CHECK(calendarToUtc(1973u, 1u, 1u, 0u, 0u, 0u) == 94694400u);
+    CHECK(calendarToUtc(2026u, 12u, 23u, 7u, 38u, 21u) == 1798011501u);
+    CHECK(calendarToUtc(2028u, 2u, 29u, 0u, 0u, 0u) == 1835395200u);
+    CHECK(calendarToUtc(2028u, 3u, 1u, 0u, 0u, 0u) == 1835481600u);
+    CHECK(calendarToUtc(2026u, 13u, 1u, 0u, 0u, 0u) == 0u);
+    uint32_t sec = 0u;
+    const uint64_t none[kAlarmCount] = {};
+    CHECK(nextAlarm(none, 1000u, &sec) == kAlarmNone);
+    const uint64_t two[kAlarmCount] = { 5000u, 1500u, 0u, 0u };
+    CHECK(nextAlarm(two, 1000u, &sec) == kAlarmMaintenance && sec == 500u);
+    CHECK(nextAlarm(two, 1520u, &sec) == kAlarmMaintenance && sec == kFreezeMinSec); // rang on the way into sleep
+    CHECK(nextAlarm(two, 1600u, &sec) == kAlarmUser && sec == 3400u);                // left over
+    CHECK(!alarmIsDark(kAlarmUser) && alarmIsDark(kAlarmService) && !alarmIsDark(kAlarmNone));
+}
+
 int main() {
     testFreeze();
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
-    std::printf("lpm_host_test: ALL PASS (3/3 suites)\n");
+    testAlarms();
+    testRemoteWake();
+    std::printf("lpm_host_test: ALL PASS (5/5 suites)\n");
     return 0;
 }

@@ -215,6 +215,54 @@ enum IdleSleepMode : uint32_t {
     kIdleSystem = 2u, // and its system-sleep timer powers the SoC down until the power key
     kIdleModes  = 3u,
 };
+// Alarms powerd sets before the system sleeps, each for one point in time. It chooses them by the user's settings
+// (powernap, tcpkeepalive, scheduled wakes), so the board only has to keep the earliest.
+// Every remote processor's message to the CPUs arrives on this interrupt (IPCC, SPI 246).
+constexpr uint32_t kIntidIpcc = 278u;
+
+// Why a sleep ended other than by the power key, an alarm or its limit.
+enum RemoteWake : uint32_t { kRemoteNone = 0u, kRemoteLid = 1u, kRemoteCharger = 2u };
+
+// The cover decides first. Plugging in a charger wakes only with the cover open, as on a MacBook.
+inline uint32_t remoteWake(bool lidOpened, bool lidClosed, bool wasOnline, bool isOnline) {
+    if (lidOpened && !lidClosed) return kRemoteLid;
+    return !lidClosed && !wasOnline && isOnline ? kRemoteCharger : kRemoteNone;
+}
+
+enum WakeAlarm : uint32_t {
+    kAlarmUser        = 0u, // a scheduled wake: the screen goes on
+    kAlarmMaintenance = 1u, // the system wakes with the screen off and goes back to sleep by itself
+    kAlarmService     = 2u,
+    kAlarmTest        = 3u, // `kern.opd2515.sleep_alarm`
+    kAlarmCount       = 4u,
+    kAlarmNone        = kAlarmCount,
+};
+static inline bool alarmIsDark(uint32_t kind) { return kind != kAlarmUser && kind < kAlarmCount; }
+
+// The UTC time of an IOPMCalendarStruct, in seconds since 1970; 0 when it is not a date.
+static inline uint64_t calendarToUtc(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t min, uint32_t sec) {
+    constexpr uint16_t kBefore[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+    if (year < 1970u || year > 2099u || month < 1u || month > 12u || day < 1u || day > 31u) return 0u;
+    const uint64_t days = (year - 1970u) * 365u + (year - 1969u) / 4u + kBefore[month - 1u] +
+                          ((year % 4u == 0u && month > 2u) ? 1u : 0u) + day - 1u;
+    return days * 86400u + hour * 3600u + min * 60u + sec;
+}
+
+// The earliest alarm, and the seconds until it. An alarm that has just passed rings after the shortest sleep; one
+// further back is left over and does not count.
+static inline uint32_t nextAlarm(const uint64_t utc[kAlarmCount], uint64_t now, uint32_t *sec) {
+    constexpr uint64_t kLate = 60u;
+    uint32_t kind = kAlarmNone;
+    for (uint32_t i = 0; i < kAlarmCount; ++i) {
+        if (utc[i] == 0u || utc[i] + kLate < now) continue;
+        if (kind == kAlarmNone || utc[i] < utc[kind]) kind = i;
+    }
+    if (kind == kAlarmNone) return kind;
+    const uint64_t left = utc[kind] > now + kFreezeMinSec ? utc[kind] - now : kFreezeMinSec;
+    *sec = left > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(left);
+    return kind;
+}
+
 constexpr uint32_t kIdleOffQuietMs = 30000u; // without input and with the panel on
 
 // macOS blanks the display when its display-sleep timer ran out, but also while it switches between the desktop and
