@@ -153,7 +153,7 @@ struct OPDOnboardingRootView: View {
                 showTransientHud(title: title, sub: sub, symbol: "cable.connector.horizontal")
             }
         case .unlock:
-            OPDUnlockStepView(store: store) { title, sub in
+            OPDUnlockStepView(store: store, kbd: kbd) { title, sub in
                 showTransientHud(title: title, sub: sub, symbol: "lock.shield.fill")
             }
         case .pencil:
@@ -1231,6 +1231,7 @@ private struct OPDUsbOtgStepView: View {
 @available(macOS 26.0, *)
 private struct OPDUnlockStepView: View {
     @ObservedObject var store: TouchControlStore
+    @ObservedObject var kbd: OPDKeyboardController
     let onFeedback: (String, String) -> Void
 
     @State private var showEnrollSheet = false
@@ -1388,7 +1389,14 @@ private struct OPDUnlockStepView: View {
                 OPDUnlockControlCard(
                     unlockStore: store.unlockStore,
                     expanded: $unlockExpanded,
-                    onDismissPanel: { showEnrollSheet = false }
+                    onDismissPanel: { showEnrollSheet = false },
+                    onRequestKeyboard: { explicit in
+                        if explicit {
+                            kbd.toggle()
+                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+                            kbd.show(animated: true)
+                        }
+                    }
                 )
                 .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .environment(\.colorScheme, .dark)

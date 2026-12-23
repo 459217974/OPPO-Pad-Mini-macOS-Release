@@ -365,7 +365,8 @@ public final class OPDKeyStrokeStateMachine {
         t.currentPoint = point
         var actions: [OPDEngineAction] = []
 
-        // Backspace left-swipe batch word deletion
+        // Backspace left-swipe batch word deletion (stay char-level in password fields because
+        // macOS NSSecureTextField ignores Option+Backspace word-boundary deletion).
         if t.key.isBackspace && !t.cancelledByGesture {
             let stepDx = point.x - t.swipeDeleteLastX
             t.swipeDeleteLastX = point.x
@@ -375,8 +376,13 @@ public final class OPDKeyStrokeStateMachine {
                     t.swipeDeleteAccumX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true
                     backspaceHoldStart = nil // pause auto-repeat while actively swiping
-                    deleteWordFromBuffer()
-                    actions.append(.emitBackspace(wordLevel: true))
+                    if isPasswordField {
+                        if !typedBuffer.isEmpty { typedBuffer.removeLast() }
+                        actions.append(.emitBackspace(wordLevel: false))
+                    } else {
+                        deleteWordFromBuffer()
+                        actions.append(.emitBackspace(wordLevel: true))
+                    }
                 }
             }
             activeTouches[touchID] = t
@@ -458,10 +464,11 @@ public final class OPDKeyStrokeStateMachine {
         return commitKey(finalKey, isFlick: isFlick, timestamp: timestamp)
     }
 
-    /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay.
+    /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay
+    /// (stays char-level in password fields so NSSecureTextField never drops Option+Backspace).
     public func handleBackspaceRepeatTick(timestamp: Double) -> OPDEngineAction {
         let elapsed = backspaceHoldStart.map { timestamp - $0 } ?? 0.0
-        let wordLevel = elapsed >= config.backspaceWordAccelDelaySec
+        let wordLevel = !isPasswordField && (elapsed >= config.backspaceWordAccelDelaySec)
         if wordLevel {
             deleteWordFromBuffer()
         } else if !typedBuffer.isEmpty {

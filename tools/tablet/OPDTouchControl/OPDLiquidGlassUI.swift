@@ -635,6 +635,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         OPDUnlockDaemonClient.primeCacheAsync()
+        installStandardEditMenuIfNeeded()
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
@@ -904,6 +905,39 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         kbdController?.stop()
         windowAdapter?.stop()
         store.stop()
+    }
+
+    private func installStandardEditMenuIfNeeded() {
+        guard NSApp.mainMenu == nil else { return }
+        let mainMenu = NSMenu()
+
+        // Placeholder app menu item (deliberately omits Cmd+Q so the menu-bar daemon is never
+        // accidentally terminated while typing shortcuts inside Control Center windows).
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu(title: "OPPO Pad 控制中心")
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        let winItem = NSMenuItem()
+        let winMenu = NSMenu(title: "窗口")
+        winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winItem.submenu = winMenu
+        mainMenu.addItem(winItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func reconcileActivationPolicy() {

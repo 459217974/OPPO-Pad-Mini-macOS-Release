@@ -516,9 +516,15 @@ enum OPDUnlockEditorMode {
 
 @available(macOS 26.0, *)
 struct OPDUnlockControlCard: View {
+    private enum FocusField: Hashable {
+        case macosPassword
+        case newPin
+    }
+
     @ObservedObject var unlockStore: OPDUnlockSettingsStore
     @Binding var expanded: Bool
     let onDismissPanel: () -> Void
+    var onRequestKeyboard: ((Bool) -> Void)? = nil
 
     @State private var editor: OPDUnlockEditorMode = .none
     @State private var macosPassword: String = ""
@@ -526,6 +532,7 @@ struct OPDUnlockControlCard: View {
     @State private var recordedPattern: [Int] = []
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
+    @FocusState private var focusedField: FocusField?
 
     private var subtitleText: String {
         if !unlockStore.daemonReachable { return "后台服务未连接" }
@@ -751,6 +758,15 @@ struct OPDUnlockControlCard: View {
         .onAppear {
             unlockStore.refresh()
         }
+        .onChange(of: editor) { _, next in
+            if next == .none {
+                focusedField = nil
+            } else {
+                DispatchQueue.main.async {
+                    focusedField = .macosPassword
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -760,22 +776,124 @@ struct OPDUnlockControlCard: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
 
-            SecureField("输入当前 macOS 登录密码校验", text: $macosPassword)
+            // Explicit .labelsHidden() + prompt prevents macOS grouped Form from turning the
+            // placeholder title into an unclickable left-side static label and hiding the actual
+            // plain NSSecureTextField at the trailing edge.
+            HStack(spacing: 6) {
+                SecureField(
+                    "",
+                    text: $macosPassword,
+                    prompt: Text("输入当前 macOS 登录密码校验").foregroundStyle(Color.white.opacity(0.55))
+                )
+                .labelsHidden()
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focused($focusedField, equals: .macosPassword)
+                .onSubmit {
+                    if editor == .pin || editor == .syncPassword {
+                        focusedField = .newPin
+                    } else {
+                        commitEditor()
+                    }
+                }
+
+                if !macosPassword.isEmpty {
+                    Button {
+                        macosPassword = ""
+                        focusedField = .macosPassword
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.60))
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空已输入密码")
+                }
+
+                if let onRequestKeyboard {
+                    Button {
+                        focusedField = .macosPassword
+                        onRequestKeyboard(true)
+                    } label: {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .frame(width: 24, height: 22)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("呼出虚拟键盘")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(
+                                focusedField == .macosPassword ? kUnlockBlue.opacity(0.95) : Color.white.opacity(0.16),
+                                lineWidth: focusedField == .macosPassword ? 1.25 : 0.75
+                            )
+                    )
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                focusedField = .macosPassword
+                onRequestKeyboard?(false)
+            }
 
             if editor == .pin || editor == .syncPassword {
-                SecureField("输入 4 或 6 位数字 PIN", text: $newPin)
+                HStack(spacing: 6) {
+                    SecureField(
+                        "",
+                        text: $newPin,
+                        prompt: Text("输入 4 或 6 位数字 PIN").foregroundStyle(Color.white.opacity(0.55))
+                    )
+                    .labelsHidden()
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focused($focusedField, equals: .newPin)
+                    .onSubmit {
+                        commitEditor()
+                    }
+
+                    if !newPin.isEmpty {
+                        Button {
+                            newPin = ""
+                            focusedField = .newPin
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.60))
+                        }
+                        .buttonStyle(.plain)
+                        .help("清空已输入 PIN")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    focusedField == .newPin ? kUnlockBlue.opacity(0.95) : Color.white.opacity(0.16),
+                                    lineWidth: focusedField == .newPin ? 1.25 : 0.75
+                                )
+                        )
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    focusedField = .newPin
+                    onRequestKeyboard?(false)
+                }
             }
 
             if editor == .pattern {
@@ -797,6 +915,7 @@ struct OPDUnlockControlCard: View {
 
             HStack(spacing: 8) {
                 Button("取消") {
+                    focusedField = nil
                     editor = .none
                     macosPassword = ""
                     newPin = ""

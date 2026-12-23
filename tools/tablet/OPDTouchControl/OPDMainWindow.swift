@@ -240,7 +240,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         case .display:
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
         case .power:
-            return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, telemetry: telemetry)))
+            return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, kbd: kbd, telemetry: telemetry)))
         case .update:
             return NSHostingController(rootView: AnyView(OPDUpdateView(updateStore: updateStore, telemetry: telemetry)))
         }

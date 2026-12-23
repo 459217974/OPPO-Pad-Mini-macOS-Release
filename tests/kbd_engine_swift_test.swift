@@ -201,6 +201,22 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
         check(!rActs.contains(.requestAutoCapitalize(true)), "\(label): return must NOT arm auto-cap!")
     }
 
+    // Password field Backspace guard (Red -> Green):
+    // macOS NSSecureTextField ignores Option+Backspace (deleteWordBackward:), so neither
+    // long-press Backspace repeat (>1.05s) nor left-swipe on Backspace may escalate to wordLevel=true.
+    do {
+        let pwSm = OPDKeyStrokeStateMachine()
+        pwSm.isPasswordField = true
+        pwSm.setExternalContext("secret123")
+        let d0 = pwSm.handleTouchDown(touchID: 20, point: bsPt, timestamp: 5.0, keys: keys)
+        check(d0 == [.emitBackspace(wordLevel: false)], "Password initial Backspace must be char-level, got \(d0)")
+        let repLong = pwSm.handleBackspaceRepeatTick(timestamp: 6.5)
+        check(repLong == .emitBackspace(wordLevel: false), "Password long-press Backspace must stay char-level, got \(repLong)")
+        let swPw = pwSm.handleTouchMove(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.55, keys: keys)
+        check(swPw == [.emitBackspace(wordLevel: false)], "Password left-swipe Backspace must stay char-level, got \(swPw)")
+        _ = pwSm.handleTouchUp(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.60, keys: keys)
+    }
+
     // Backspace & clearContext sync typedBuffer accurately
     let sm = OPDKeyStrokeStateMachine()
     for (i, ch) in ["h", "e", "l", "x"].enumerated() {

@@ -320,6 +320,7 @@ struct OPDDisplaySensorsSettingsView: View {
 @available(macOS 26.0, *)
 struct OPDPowerSystemSettingsView: View {
     @ObservedObject var store: TouchControlStore
+    @ObservedObject var kbd: OPDKeyboardController
     @ObservedObject var telemetry: OPDTelemetryStore
     @State private var unlockExpanded = true
 
@@ -449,7 +450,14 @@ struct OPDPowerSystemSettingsView: View {
                 OPDUnlockControlCard(
                     unlockStore: store.unlockStore,
                     expanded: $unlockExpanded,
-                    onDismissPanel: {}
+                    onDismissPanel: {},
+                    onRequestKeyboard: { explicit in
+                        if explicit {
+                            kbd.toggle()
+                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+                            kbd.show(animated: true)
+                        }
+                    }
                 )
                 .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .environment(\.colorScheme, .dark)

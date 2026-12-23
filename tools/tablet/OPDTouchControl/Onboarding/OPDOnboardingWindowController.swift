@@ -205,8 +205,9 @@ final class OPDOnboardingWindowController: NSObject, NSWindowDelegate {
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
             guard let self, let win = self.window, win.isKeyWindow else { return ev }
-            // Do not hijack arrow/Return keys while typing inside the live Keyboard sandbox TextField
-            if self.navBox.navigator.currentStep == .keyboard && ev.keyCode != 53 {
+            // Do not hijack arrow/Return keys while typing inside the live Keyboard sandbox
+            // or any focused text/password field inside onboarding.
+            if (self.navBox.navigator.currentStep == .keyboard || win.firstResponder is NSTextView) && ev.keyCode != 53 {
                 return ev
             }
             switch ev.keyCode {
