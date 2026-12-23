@@ -1230,8 +1230,9 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         GoodixResetInfo r0 = classifyGoodixResetEvent(badMagic);
         assert(r0.kind == kGoodixResetNone && !r0.needsRecovery);
 
-        const uint8_t norm[8] = { 0x40u, 0x00u, 0x06u, 0x01u, 0, 0, 0, 0 };
-        GoodixResetInfo r1 = classifyGoodixResetEvent(norm);
+        // Exact OPD2515 live GT9966 reset status capture (@0x10274 after `touch reset`: 40 01 06 01)
+        const uint8_t normLive[8] = { 0x40u, 0x01u, 0x06u, 0x01u, 0, 0, 0, 0 };
+        GoodixResetInfo r1 = classifyGoodixResetEvent(normLive);
         assert(r1.kind == kGoodixResetNormal && r1.rawCode == 0x01u && !r1.needsRecovery);
 
         const uint8_t errRst[8] = { 0x40u, 0x00u, 0x06u, 0x04u, 0, 0, 0, 0 };
@@ -1283,6 +1284,19 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         // Low cap (4.8 MHz) emits only 4.8 MHz fallback
         n = buildGoodixSpiPlan(dfs, 1000000u, plan);
         assert(n == 1u && plan[0].actualHz == 4800000u && plan[0].dfsIdx == 0u);
+
+        // Live OPD2515 SM8845P GCC S4 DFS table (DFS[5]=100 MHz, DFS[6]=120 MHz):
+        // default 10 MHz selects DFS[5] 100M/10 = 10.0 MHz; opt-in 19 MHz selects DFS[6] 120M/7 = 17.142 MHz.
+        const uint64_t dfsOpd2515[8] = {
+            19200000ULL, 32000000ULL, 48000000ULL, 64000000ULL,
+            96000000ULL, 100000000ULL, 120000000ULL, 0ULL
+        };
+        n = buildGoodixSpiPlan(dfsOpd2515, kGoodixSpiDefaultMaxHz, plan);
+        assert(n == 3u && plan[0].dfsIdx == 5u && plan[0].actualHz == 10000000u);
+        n = buildGoodixSpiPlan(dfsOpd2515, kGoodixSpiHbpMaxHz, plan);
+        assert(n == 4u);
+        assert(plan[0].dfsIdx == 6u && plan[0].sclkHz == 120000000u && plan[0].actualHz == 17142857u);
+        assert(plan[1].dfsIdx == 5u && plan[1].actualHz == 10000000u && plan[2].actualHz == 9600000u && plan[3].actualHz == 4800000u);
     }
 }
 

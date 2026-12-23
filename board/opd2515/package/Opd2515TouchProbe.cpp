@@ -1019,18 +1019,20 @@ static int opd2515TouchUsbconCmd(const char *line) {
 
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[touch] ready=%u frm=0x%x(%ux%u) irq=0x%x rst=0x%x | hbpFr=%u ev=%u ok=%u spiErr=%u hdrErr=(csum:%u len:%u) icRst=%u(err:%u wdt:%u) proto=%u\r\n"
-            "[touch] peak: cnt=%u now=(+%d/-%d) ever=(+%d/-%d @%d,%d) rc=(%d,%d) px=(%d,%d) autoSign=%d\r\n"
-            "[touch] cfg: thresh=%d cmr=%u sign=%d layout=%u smooth=%u swap=%u flipx=%u flipy=%u csum=%u spi=%u/%u kHz raw=%u(left=%u) hid=%u retire=%u mode=%s\r\n",
+            "\r\n[touch] ready=%u frm=0x%x(%ux%u) irq=0x%x rst=0x%x | hbpFr=%u ev=%u ok=%u spiErr=%u hdrErr=(csum:%u len:%u) icRst=%u(err:%u wdt:%u) proto=%u\r\n",
             gTouchReady,
             gSession ? gSession->frameDataAddr : 0u,
             gSession ? gSession->drvNum : 0u,
             gSession ? gSession->senNum : 0u,
             gLastIrqIo, gLastRstIo,
             gHbpFrames, gTouchEvents, gTouchValid, gTouchSpiErr,
-            gHdrCsumErr, gHdrLenErr, gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt, gHbpProtoVer,
+            gHdrCsumErr, gHdrLenErr, gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt, gHbpProtoVer);
+        sm8845_usbcon_printf(
+            "[touch] peak: cnt=%u now=(+%d/-%d) ever=(+%d/-%d @%d,%d) rc=(%d,%d) px=(%d,%d) autoSign=%d\r\n",
             gLastCnt, gLastMaxPos, gLastMaxNeg, gPeakEverPos, gPeakEverNeg, gPeakEverR, gPeakEverC,
-            gLastPeakR, gLastPeakC, gLastPxX, gLastPxY, gHbpAutoSign,
+            gLastPeakR, gLastPeakC, gLastPxX, gLastPxY, gHbpAutoSign);
+        sm8845_usbcon_printf(
+            "[touch] cfg: thresh=%d cmr=%u sign=%d layout=%u smooth=%u swap=%u flipx=%u flipy=%u csum=%u spi=%u/%u kHz raw=%u(left=%u) hid=%u retire=%u mode=%s\r\n",
             gThresh, gCmrMode, gSign, gLayout, gSmooth,
             gSwapXY, gFlipX, gFlipY, gCsumStrict, gSpiActiveKhz, gSpiTargetMaxHz / 1000u,
             gRawLog, gLogBudget, gHidEnable, native_legacy_retirement_calls,
@@ -1905,6 +1907,10 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
           static_cast<unsigned>(ri.kind), ri.needsRecovery ? 1u : 0u,
           gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt);
     if (ri.needsRecovery) {
+        const uint64_t resetAbs = mach_absolute_time();
+        const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
+        const uint16_t lastPenX = static_cast<uint16_t>(gStylusLastX);
+        const uint16_t lastPenY = static_cast<uint16_t>(gStylusLastY);
         s->baseReady = false;
         s->baseCount = 0u;
         s->downStreak = 0u;
@@ -1916,10 +1922,14 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         gStylusFilter.reset();
         gStylusLastInR = 0u;
         gStylusLastTip = 0u;
+        if (hadStylus && gHidEnable && native_legacy_retirement_calls > 0) {
+            gStylusEmitCnt = gStylusEmitCnt + 1u;
+            opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, resetAbs);
+        }
         // Cancel any active HID touch slots immediately so an IC/WDT reset never leaves a stuck finger.
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         __asm__ volatile("dmb ish" ::: "memory");
-        opd2515_touch_capture_abs = mach_absolute_time();
+        opd2515_touch_capture_abs = resetAbs;
         opd2515_touch_count = 0u;
         opd2515_touch_cancel_mask = 0x1fu;
         __asm__ volatile("dmb ish" ::: "memory");
