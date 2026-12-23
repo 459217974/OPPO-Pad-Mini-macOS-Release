@@ -401,6 +401,22 @@ uint32_t auxTry(bool native, bool read, bool noStop, uint32_t addr, uint8_t *buf
     return rc;
 }
 
+// EDID I2C-over-AUX adapters for the shared robust block reader (Opd2515DpProto.h).
+bool dpEdidWriteOffset(void *ctx, uint8_t off, bool noStop, uint32_t tries) {
+    (void)ctx;
+    return auxTry(false, false, noStop, 0x50u, &off, 1u, tries) == 0u;
+}
+
+bool dpEdidRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
+    (void)ctx;
+    return auxTry(false, true, noStop, 0x50u, dst, 16u, tries) == 0u;
+}
+
+void dpEdidDelayMs(void *ctx, uint32_t ms) {
+    (void)ctx;
+    IOSleep(ms);
+}
+
 __attribute__((noinline))
 uint32_t dpcdWriteBytes(uint32_t addr, const uint8_t *data, uint32_t len) {
     uint8_t tmp[16];
@@ -1305,20 +1321,17 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
                          gDp.dpcd.tps4Supported ? 1u : 0u, gDp.haveExtCaps ? 1u : 0u,
                          gDp.haveLinkSt ? gDp.dpcdLinkSt[0] : 0u);
 
-    uint8_t offByte = 0x00u;
-    bool edidOk = (auxTry(false, false, true, 0x50u, &offByte, 1u, 8u) == 0u);
-    for (uint32_t blk = 0u; edidOk && blk < 8u; ++blk) {
-        if (auxTry(false, true, blk < 7u, 0x50u, gDp.edidBuf + blk * 16u, 16u, 8u) != 0u) edidOk = false;
-    }
+    const EdidBlockIo edidIo = {
+        nullptr,
+        dpEdidWriteOffset,
+        dpEdidRead16,
+        dpEdidDelayMs,
+    };
+    const bool edidOk = readEdidBlockRobust(edidIo, 0x00u, gDp.edidBuf, true);
     if (edidOk) {
         gDp.edidLen = 128u;
         if (gDp.edidBuf[126] >= 1u) {
-            offByte = 0x80u;
-            bool extOk = (auxTry(false, false, true, 0x50u, &offByte, 1u, 8u) == 0u);
-            for (uint32_t blk = 0u; extOk && blk < 8u; ++blk) {
-                if (auxTry(false, true, blk < 7u, 0x50u, gDp.edidBuf + 128u + blk * 16u, 16u, 8u) != 0u) extOk = false;
-            }
-            if (extOk) gDp.edidLen = 256u;
+            if (readEdidBlockRobust(edidIo, 0x80u, gDp.edidBuf + 128u, false)) gDp.edidLen = 256u;
         }
     }
     parseEdidInto(gDp.edidBuf, gDp.edidLen, &gDp.edid);

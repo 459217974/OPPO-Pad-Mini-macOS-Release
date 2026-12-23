@@ -615,6 +615,68 @@ static inline bool edidBlockChecksumOk(const uint8_t blk[128]) {
     return sum == 0u;
 }
 
+// Robust AUX I2C-over-AUX EDID block reader contract (shared by Opd2515Dp.cpp and host tests).
+// DP->HDMI bridge chips (e.g. AG9311) may still be loading the sink EDID when S1 starts
+// and/or may not implement MOT (middle-of-transfer) chained reads. Issue an explicit
+// offset write followed by a STOP-terminated 16-byte read per segment, validate the EDID
+// header (base block only) and block checksum, and retry with a bounded delay.
+constexpr uint32_t kEdidBlockAttempts = 6u;
+constexpr uint32_t kEdidBlockRetryMs  = 50u;
+
+struct EdidBlockIo {
+    void *ctx;
+    bool (*writeOffset)(void *ctx, uint8_t off, bool noStop, uint32_t tries);
+    bool (*read16)(void *ctx, uint8_t *dst, bool noStop, uint32_t tries);
+    void (*delayMs)(void *ctx, uint32_t ms);
+};
+
+static inline bool edidBlockContentOk(const uint8_t *blk, bool checkHeader) {
+    if (checkHeader) {
+        static constexpr uint8_t kHdr[8] = { 0x00u, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0x00u };
+        for (int i = 0; i < 8; ++i) {
+            if (blk[i] != kHdr[i]) return false;
+        }
+    }
+    return edidBlockChecksumOk(blk);
+}
+
+static inline bool readEdidBlockSegmented(const EdidBlockIo &io, uint8_t offBase,
+                                          uint8_t *dst, bool checkHeader,
+                                          uint32_t maxAttempts = kEdidBlockAttempts,
+                                          uint32_t retryDelayMs = kEdidBlockRetryMs) {
+    if (!io.writeOffset || !io.read16 || !dst) return false;
+    for (uint32_t attempt = 0u; attempt < maxAttempts; ++attempt) {
+        bool ok = true;
+        for (uint32_t seg = 0u; seg < 8u && ok; ++seg) {
+            const uint8_t off = static_cast<uint8_t>(offBase + seg * 16u);
+            if (!io.writeOffset(io.ctx, off, false, 4u)) ok = false;
+            else if (!io.read16(io.ctx, dst + seg * 16u, false, 4u)) ok = false;
+        }
+        if (ok && edidBlockContentOk(dst, checkHeader)) return true;
+        if (io.delayMs && retryDelayMs != 0u && attempt + 1u < maxAttempts) {
+            io.delayMs(io.ctx, retryDelayMs);
+        }
+    }
+    return false;
+}
+
+static inline bool readEdidBlockLegacyMot(const EdidBlockIo &io, uint8_t offBase,
+                                          uint8_t *dst, bool checkHeader) {
+    if (!io.writeOffset || !io.read16 || !dst) return false;
+    if (!io.writeOffset(io.ctx, offBase, true, 8u)) return false;
+    bool ok = true;
+    for (uint32_t seg = 0u; ok && seg < 8u; ++seg) {
+        if (!io.read16(io.ctx, dst + seg * 16u, seg < 7u, 8u)) ok = false;
+    }
+    return ok && edidBlockContentOk(dst, checkHeader);
+}
+
+static inline bool readEdidBlockRobust(const EdidBlockIo &io, uint8_t offBase,
+                                       uint8_t *dst, bool checkHeader) {
+    if (readEdidBlockSegmented(io, offBase, dst, checkHeader)) return true;
+    return readEdidBlockLegacyMot(io, offBase, dst, checkHeader);
+}
+
 static inline bool parseEdidDtd(const uint8_t d[18], bool preferred, DpTimingMode *out) {
     const uint32_t pclk10k = static_cast<uint32_t>(d[0]) | (static_cast<uint32_t>(d[1]) << 8);
     if (pclk10k == 0u) return false;
