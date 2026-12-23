@@ -796,6 +796,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             IOServiceAddInterestNotification(_notifyPort, _ctrlService, kIOGeneralInterest,
                                              onServiceInterest, (__bridge void *)self, &_interestNotif);
         }
+        // The driver keeps its last action (e.g. "lock screen") in the registry across launches of this app.
+        // Treat it as handled, or the next property change would run it again and lock a tablet in use.
+        [self readGestureAction:NULL seq:&_lastActionSeq];
     }
 }
 
@@ -834,34 +837,37 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     return ok;
 }
 
-- (void)checkKernelGestureAction {
-    if (!_ctrlService) return;
-    CFNumberRef aRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureAction"), kCFAllocatorDefault, 0);
-    CFNumberRef sRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
-    if (aRef && sRef && CFGetTypeID(aRef) == CFNumberGetTypeID() && CFGetTypeID(sRef) == CFNumberGetTypeID()) {
-        uint32_t act = 0, seq = 0;
-        CFNumberGetValue(aRef, kCFNumberSInt32Type, &act);
-        CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
-        if (seq != 0u && seq != _lastActionSeq) {
-            BOOL hadPrev = (_lastActionSeq != 0u);
-            _lastActionSeq = seq;
-            if (hadPrev || seq >= 1u) {
-                if (act == opd2515_touch::kGestKeyShowDesktop) {
-                    sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
-                } else if (act == opd2515_touch::kGestKeyLaunchpad) {
-                    sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
-                } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
-                    if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
-                } else if (act == opd2515_touch::kGestKeyControlCenter) {
-                    if (self.onTogglePanelRequested) self.onTogglePanelRequested();
-                } else if (act == opd2515_touch::kGestKeyLockScreen) {
-                    if (self.onLockScreenRequested) self.onLockScreenRequested();
-                }
-            }
-        }
+/// The driver writes the action before its sequence number, so the number is read first: a new number then
+/// always comes with its own action. Leaves the outputs alone when the driver has not published any action.
+- (BOOL)readGestureAction:(uint32_t *)outAction seq:(uint32_t *)outSeq {
+    CFTypeRef sRef = IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
+    CFTypeRef aRef = IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureAction"), kCFAllocatorDefault, 0);
+    BOOL ok = aRef && sRef && CFGetTypeID(aRef) == CFNumberGetTypeID() && CFGetTypeID(sRef) == CFNumberGetTypeID();
+    if (ok) {
+        if (outAction) CFNumberGetValue((CFNumberRef)aRef, kCFNumberSInt32Type, outAction);
+        if (outSeq)    CFNumberGetValue((CFNumberRef)sRef, kCFNumberSInt32Type, outSeq);
     }
     if (aRef) CFRelease(aRef);
     if (sRef) CFRelease(sRef);
+    return ok;
+}
+
+- (void)checkKernelGestureAction {
+    if (!_ctrlService) return;
+    uint32_t act = 0, seq = 0;
+    if (![self readGestureAction:&act seq:&seq] || seq == _lastActionSeq) return;
+    _lastActionSeq = seq;
+    if (act == opd2515_touch::kGestKeyShowDesktop) {
+        sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
+    } else if (act == opd2515_touch::kGestKeyLaunchpad) {
+        sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
+    } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
+        if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
+    } else if (act == opd2515_touch::kGestKeyControlCenter) {
+        if (self.onTogglePanelRequested) self.onTogglePanelRequested();
+    } else if (act == opd2515_touch::kGestKeyLockScreen) {
+        if (self.onLockScreenRequested) self.onLockScreenRequested();
+    }
 }
 
 - (void)checkKernelOrientProperty {
