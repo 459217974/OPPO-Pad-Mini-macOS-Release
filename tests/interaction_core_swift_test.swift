@@ -6,6 +6,7 @@
 //   4. Post-resize origin clamping when app enforces a larger minSize
 //   5. Double-tap detector (native clickCount == 2, touch-synthesized clickCount == 1, jitter/timeout/triple-tap)
 //   6. Focused input hit-testing with tolerance and empty-frame fallback
+//   7. Portrait secondary window (AXSheet / AXDialog) classification, monitoring gate, and overflow fit geometry
 
 import CoreGraphics
 import Foundation
@@ -44,12 +45,13 @@ struct InteractionCoreSwiftTest {
         testClampOriginAfterResize()
         testDoubleTapDetector()
         testPointMatchesFocusedInput()
+        testPortraitSecondaryWindowFit()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (6/6 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test 100% GREEN)")
+        print("PASS: interaction_core_swift_test (7/7 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -195,5 +197,142 @@ struct InteractionCoreSwiftTest {
         check(opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 190, y: 644), focusedFrame: box, tolerance: 16), "within tolerance")
         check(!opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 50, y: 100), focusedFrame: box, tolerance: 16), "outside box")
         check(opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 50, y: 100), focusedFrame: .zero), "empty frame allowed")
+    }
+
+    private static func testPortraitSecondaryWindowFit() {
+        // 1. Secondary window classification
+        check(opdClassifySecondaryWindow(role: "AXSheet", subrole: "", isMinimized: false, isFullScreen: false) == .sheet, "AXSheet role")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXSheet", isMinimized: false, isFullScreen: false) == .sheet, "AXSheet subrole")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXDialog", isMinimized: false, isFullScreen: false) == .dialog, "AXDialog")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXSystemDialog", isMinimized: false, isFullScreen: false) == .dialog, "AXSystemDialog")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXStandardWindow", isMinimized: false, isFullScreen: false) == nil, "standard ignored")
+        check(opdClassifySecondaryWindow(role: "AXSheet", subrole: "", isMinimized: true, isFullScreen: false) == nil, "minimized ignored")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXDialog", isMinimized: false, isFullScreen: true) == nil, "fullscreen ignored")
+
+        // 2. Portrait / narrow monitoring gate
+        let portVF = CGRect(x: 0, y: 80, width: 840, height: 1117) // Real OPD2515 2.0x HiDPI portrait visibleFrame
+        let landVF = CGRect(x: 0, y: 80, width: 1260, height: 700)
+        check(opdShouldMonitorSecondaryOverflow(rotationDeg: 0, visibleFrame: portVF), "0 deg portrait monitored")
+        check(opdShouldMonitorSecondaryOverflow(rotationDeg: 180, visibleFrame: portVF), "180 deg portrait monitored")
+        check(!opdShouldMonitorSecondaryOverflow(rotationDeg: 90, visibleFrame: landVF), "90 deg landscape idle")
+        check(!opdShouldMonitorSecondaryOverflow(rotationDeg: 270, visibleFrame: landVF), "270 deg landscape idle")
+
+        // 3. In-bounds sheet in portrait or landscape -> nil (no-op)
+        let inBoundsSheet = CGRect(x: 120, y: 400, width: 600, height: 480)
+        let centeredParent = CGRect(x: 43, y: 350, width: 754, height: 685)
+        check(opdComputeSecondaryWindowFit(
+            secondary: inBoundsSheet,
+            kind: .sheet,
+            secondarySizeSettable: false,
+            secondaryPosSettable: false,
+            parent: centeredParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) == nil, "in-bounds sheet unchanged")
+
+        // 4. Non-draggable System Settings AXSheet overflowing right edge -> shift parent left
+        let rightParent = CGRect(x: 160, y: 512, width: 754, height: 685)
+        let rightOverflowSheet = CGRect(x: 197, y: 650, width: 680, height: 520) // maxX = 877 > 840
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: rightOverflowSheet,
+            kind: .sheet,
+            secondarySizeSettable: false,
+            secondaryPosSettable: false,
+            parent: rightParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            check(adj.targetSecondaryFrame == nil, "fixed sheet not resized directly")
+            if let tp = adj.targetParentFrame {
+                let shiftedSheetMaxX = rightOverflowSheet.maxX + (tp.minX - rightParent.minX)
+                let shiftedSheetMinX = rightOverflowSheet.minX + (tp.minX - rightParent.minX)
+                check(shiftedSheetMaxX <= portVF.maxX && shiftedSheetMinX >= portVF.minX,
+                      "shifted sheet fits horizontally: [\(shiftedSheetMinX), \(shiftedSheetMaxX)]")
+                check(tp.maxY <= portVF.maxY, "parent title bar stays below menu bar: \(tp)")
+            } else {
+                check(false, "expected targetParentFrame for right-overflowing sheet")
+            }
+        } else {
+            check(false, "right-overflowing fixed sheet should produce adjustment")
+        }
+
+        // 5. Real OPD2515 vector: resizable NSOpenPanel sheet caching landscape width 1059x448
+        //    attached to right-aligned System Settings main window (x=86, w=754) on 840x1117 portrait
+        let realParent = CGRect(x: 86, y: 512, width: 754, height: 685)
+        let cachedOpenSheet = CGRect(x: -67, y: 720, width: 1059, height: 448) // overflows both sides
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: cachedOpenSheet,
+            kind: .sheet,
+            secondarySizeSettable: true,
+            secondaryPosSettable: false,
+            parent: realParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            if let ts = adj.targetSecondaryFrame {
+                check(ts.width <= portVF.width - 16 + 1, "oversized open-panel sheet shrunk to fit: \(ts)")
+                check(abs(ts.width - 824) <= 1, "expected 824pt width: \(ts)")
+            } else {
+                check(false, "resizable oversized sheet should shrink")
+            }
+            if let tp = adj.targetParentFrame {
+                check(tp.minX < realParent.minX, "right-biased parent shifted left to center shrunk sheet: \(tp)")
+                check(tp.maxY <= portVF.maxY, "parent top edge stays within visibleFrame: \(tp)")
+            } else {
+                check(false, "right-biased parent should shift left for shrunk sheet")
+            }
+        } else {
+            check(false, "cached 1059pt open-panel sheet should produce adjustment")
+        }
+
+        // 6. Bottom-overflowing attached sheet -> lift parent window without pushing title bar above menu bar
+        let lowParent = CGRect(x: 43, y: 180, width: 754, height: 685)
+        let lowSheet = CGRect(x: 120, y: 10, width: 600, height: 620) // minY = 10 < 80 (behind Dock)
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: lowSheet,
+            kind: .sheet,
+            secondarySizeSettable: false,
+            secondaryPosSettable: false,
+            parent: lowParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            if let tp = adj.targetParentFrame {
+                let liftedSheetMinY = lowSheet.minY + (tp.minY - lowParent.minY)
+                check(liftedSheetMinY >= portVF.minY, "lifted sheet clears bottom Dock: \(liftedSheetMinY)")
+                check(tp.maxY <= portVF.maxY, "lifted parent does not exceed menu bar: \(tp)")
+            } else {
+                check(false, "low sheet should lift parent")
+            }
+        } else {
+            check(false, "bottom-overflowing sheet should produce adjustment")
+        }
+
+        // 7. Movable + resizable AXDialog overflowing screen -> resize & clamp directly without moving parent
+        let bigDialog = CGRect(x: 500, y: 20, width: 920, height: 500)
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: bigDialog,
+            kind: .dialog,
+            secondarySizeSettable: true,
+            secondaryPosSettable: true,
+            parent: centeredParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            check(adj.targetParentFrame == nil, "independent movable dialog should not move parent")
+            if let ts = adj.targetSecondaryFrame {
+                check(ts.minX >= portVF.minX && ts.maxX <= portVF.maxX, "dialog fits X: \(ts)")
+                check(ts.minY >= portVF.minY && ts.maxY <= portVF.maxY, "dialog fits Y: \(ts)")
+            } else {
+                check(false, "movable dialog should return targetSecondaryFrame")
+            }
+        } else {
+            check(false, "overflowing movable dialog should produce adjustment")
+        }
     }
 }

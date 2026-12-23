@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Automatically adapts the frontmost application's resizable standard window
-// to fit the new visible screen frame after display rotation.
+// to fit the new visible screen frame after display rotation, and keeps
+// overflowing secondary windows (AXSheet / AXDialog) inside the visible bounds
+// in portrait mode by shrinking resizable panels or shifting their parent window.
 //
 // Design:
 //   - Captures a lock-free CGWindowList snapshot immediately before rotation so
 //     WindowServer's temporary clamping does not erase the pre-rotation window size.
 //   - Debounces NSApplication.didChangeScreenParametersNotification (~220 ms) so
 //     SLSSetDisplayRotation + preserveHiDPIScale + Dock relayout settle first.
+//   - In portrait / narrow orientations, attaches a lightweight event-driven AXObserver
+//     to the active regular app (kAXSheetCreatedNotification / kAXWindowCreatedNotification /
+//     kAXFocusedWindowChangedNotification) with zero polling and ~140 ms animation settle.
 //   - Runs all cross-process AXUIElement IPC off @MainActor on a serial queue with
 //     short messaging timeouts; stays completely idle (0% CPU, 0 prompts) if untrusted.
 
@@ -16,6 +21,18 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 
+private struct OPDSecondaryWindowMatch {
+    let secondary: AXUIElement
+    let kind: OPDSecondaryWindowKind
+    let secondaryQuartz: CGRect
+    let secSizeSettable: Bool
+    let secPosSettable: Bool
+    let parent: AXUIElement?
+    let parentQuartz: CGRect?
+    let parentSizeSettable: Bool
+    let parentPosSettable: Bool
+}
+
 @available(macOS 26.0, *)
 @MainActor
 final class OPDRotationWindowAdapter {
@@ -24,6 +41,9 @@ final class OPDRotationWindowAdapter {
     var isEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: Self.prefKeyEnabled)
+            if isStarted {
+                reconcileSecondaryObserver()
+            }
         }
     }
 
@@ -44,7 +64,12 @@ final class OPDRotationWindowAdapter {
 
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.winadapt", qos: .userInteractive)
     private var screenObserver: NSObjectProtocol?
+    private var appActivateObserver: NSObjectProtocol?
     private var debounceWork: DispatchWorkItem?
+    private var secondaryDebounceWork: DispatchWorkItem?
+    private var secondaryObserver: AXObserver?
+    private var observedSecondaryApp: AXUIElement?
+    private var observedSecondaryPid: pid_t = 0
     private var isStarted: Bool = false
 
     private var lastSettledDeg: Int = 0
@@ -87,6 +112,18 @@ final class OPDRotationWindowAdapter {
                 self?.handleScreenParametersChanged()
             }
         }
+
+        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reconcileSecondaryObserver()
+            }
+        }
+
+        reconcileSecondaryObserver()
     }
 
     func stop() {
@@ -94,9 +131,16 @@ final class OPDRotationWindowAdapter {
         isStarted = false
         debounceWork?.cancel()
         debounceWork = nil
+        secondaryDebounceWork?.cancel()
+        secondaryDebounceWork = nil
+        detachSecondaryObserver()
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
             screenObserver = nil
+        }
+        if let obs = appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appActivateObserver = nil
         }
     }
 
@@ -166,6 +210,8 @@ final class OPDRotationWindowAdapter {
         preSnapshot = nil
         lastSettledDeg = newDeg
         lastSettledVisible = newVisible
+
+        reconcileSecondaryObserver()
 
         guard isEnabled, Self.isSessionInteractive() else { return }
         guard opdShouldTriggerRotationAdapt(oldDeg: oldDeg, newDeg: newDeg, oldVisible: oldVisible, newVisible: newVisible) else {
@@ -237,6 +283,26 @@ final class OPDRotationWindowAdapter {
                 win.setFrameOrigin(clampedOrigin)
             }
             let actual = win.frame
+            if let sheet = win.attachedSheet, sheet.isVisible {
+                let secResizable = sheet.styleMask.contains(.resizable)
+                if let adj = opdComputeSecondaryWindowFit(
+                    secondary: sheet.frame,
+                    kind: .sheet,
+                    secondarySizeSettable: secResizable,
+                    secondaryPosSettable: false,
+                    parent: actual,
+                    parentSizeSettable: win.styleMask.contains(.resizable),
+                    parentPosSettable: true,
+                    visibleFrame: newVisible
+                ) {
+                    if let targetSheet = adj.targetSecondaryFrame, secResizable {
+                        sheet.setFrame(targetSheet, display: true, animate: false)
+                    }
+                    if let targetParent = adj.targetParentFrame {
+                        win.setFrame(targetParent, display: true, animate: false)
+                    }
+                }
+            }
             opdKbdPerfLog(String(
                 format: "[win-adapt] local app=%@ pid=%d rot=%d->%d base=(%.0f,%.0f,%.0f,%.0f) target=(%.0f,%.0f,%.0f,%.0f) actual=(%.0f,%.0f,%.0f,%.0f)",
                 appName, pid, oldDeg, newDeg,
@@ -261,7 +327,325 @@ final class OPDRotationWindowAdapter {
                 primaryMaxY: primaryMaxY,
                 snapWindows: snapWindows
             )
+            if opdShouldMonitorSecondaryOverflow(rotationDeg: newDeg, visibleFrame: newVisible) {
+                Self.fitOverflowingSecondaryWindowOffMain(
+                    pid: pid,
+                    appName: appName,
+                    visibleFrame: newVisible,
+                    primaryMaxY: primaryMaxY,
+                    trigger: "rotation"
+                )
+            }
         }
+    }
+
+    // MARK: - Portrait Secondary Window (AXSheet / AXDialog) Overflow Guard
+
+    private func reconcileSecondaryObserver() {
+        guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted(),
+              let scr = Self.primaryScreen() else {
+            detachSecondaryObserver()
+            return
+        }
+        let deg = Self.currentMainRotationDeg()
+        let vf = scr.visibleFrame
+        guard opdShouldMonitorSecondaryOverflow(rotationDeg: deg, visibleFrame: vf) else {
+            detachSecondaryObserver()
+            return
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.activationPolicy == .regular else {
+            detachSecondaryObserver()
+            return
+        }
+        let pid = front.processIdentifier
+        let bundleID = front.bundleIdentifier ?? ""
+        if pid <= 0 || pid == ProcessInfo.processInfo.processIdentifier || Self.ignoredBundleIDs.contains(bundleID) {
+            detachSecondaryObserver()
+            return
+        }
+        if observedSecondaryPid == pid && secondaryObserver != nil {
+            return
+        }
+        attachSecondaryObserver(pid: pid)
+    }
+
+    private func attachSecondaryObserver(pid: pid_t) {
+        detachSecondaryObserver()
+        var obs: AXObserver?
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let err = AXObserverCreate(pid, { _, _, notif, refcon in
+            guard let refcon else { return }
+            let adapter = Unmanaged<OPDRotationWindowAdapter>.fromOpaque(refcon).takeUnretainedValue()
+            let notifName = notif as String
+            MainActor.assumeIsolated {
+                adapter.scheduleSecondaryWindowFit(trigger: notifName)
+            }
+        }, &obs)
+        guard err == .success, let obs else { return }
+
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.08)
+        AXObserverAddNotification(obs, appElem, kAXSheetCreatedNotification as CFString, refcon)
+        AXObserverAddNotification(obs, appElem, kAXWindowCreatedNotification as CFString, refcon)
+        AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+
+        secondaryObserver = obs
+        observedSecondaryApp = appElem
+        observedSecondaryPid = pid
+    }
+
+    private func detachSecondaryObserver() {
+        secondaryDebounceWork?.cancel()
+        secondaryDebounceWork = nil
+        if let obs = secondaryObserver {
+            if let appElem = observedSecondaryApp {
+                AXObserverRemoveNotification(obs, appElem, kAXSheetCreatedNotification as CFString)
+                AXObserverRemoveNotification(obs, appElem, kAXWindowCreatedNotification as CFString)
+                AXObserverRemoveNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString)
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            secondaryObserver = nil
+        }
+        observedSecondaryApp = nil
+        observedSecondaryPid = 0
+    }
+
+    private func scheduleSecondaryWindowFit(trigger: String) {
+        guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted() else { return }
+        secondaryDebounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.runSecondaryWindowFit(trigger: trigger)
+            }
+        }
+        secondaryDebounceWork = work
+        // Wait ~140 ms for macOS sheet presentation animation to finish before measuring bounds.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func runSecondaryWindowFit(trigger: String) {
+        secondaryDebounceWork = nil
+        guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted(),
+              let scr = Self.primaryScreen() else { return }
+        let deg = Self.currentMainRotationDeg()
+        let vf = scr.visibleFrame
+        let primaryMaxY = scr.frame.maxY
+        guard opdShouldMonitorSecondaryOverflow(rotationDeg: deg, visibleFrame: vf) else { return }
+
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.activationPolicy == .regular else { return }
+        let pid = front.processIdentifier
+        let bundleID = front.bundleIdentifier ?? ""
+        let appName = front.localizedName ?? bundleID
+        if pid <= 0 || pid == ProcessInfo.processInfo.processIdentifier || Self.ignoredBundleIDs.contains(bundleID) {
+            return
+        }
+
+        axQueue.async {
+            Self.fitOverflowingSecondaryWindowOffMain(
+                pid: pid,
+                appName: appName,
+                visibleFrame: vf,
+                primaryMaxY: primaryMaxY,
+                trigger: trigger
+            )
+        }
+    }
+
+    private nonisolated static func fitOverflowingSecondaryWindowOffMain(
+        pid: pid_t,
+        appName: String,
+        visibleFrame: CGRect,
+        primaryMaxY: CGFloat,
+        trigger: String
+    ) {
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.08)
+
+        guard let target = findSecondaryWindow(in: appElem) else { return }
+        let secAppKit = opdQuartzToAppKitRect(target.secondaryQuartz, primaryScreenMaxY: primaryMaxY)
+        let parentAppKit = target.parentQuartz.map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) }
+
+        guard let adj = opdComputeSecondaryWindowFit(
+            secondary: secAppKit,
+            kind: target.kind,
+            secondarySizeSettable: target.secSizeSettable,
+            secondaryPosSettable: target.secPosSettable,
+            parent: parentAppKit,
+            parentSizeSettable: target.parentSizeSettable,
+            parentPosSettable: target.parentPosSettable,
+            visibleFrame: visibleFrame
+        ) else { return }
+
+        let enhancedAttr = "AXEnhancedUserInterface" as CFString
+        var hadEnhanced = false
+        var enhRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, enhancedAttr, &enhRef) == .success,
+           let n = enhRef as? NSNumber, n.boolValue {
+            hadEnhanced = true
+            AXUIElementSetAttributeValue(appElem, enhancedAttr, kCFBooleanFalse)
+        }
+        defer {
+            if hadEnhanced {
+                AXUIElementSetAttributeValue(appElem, enhancedAttr, kCFBooleanTrue)
+            }
+        }
+
+        if let targetSec = adj.targetSecondaryFrame {
+            let qSec = opdAppKitToQuartzRect(targetSec, primaryScreenMaxY: primaryMaxY)
+            if target.secSizeSettable {
+                setSizeAttr(target.secondary, attr: kAXSizeAttribute, value: qSec.size)
+            }
+            if target.secPosSettable {
+                setPointAttr(target.secondary, attr: kAXPositionAttribute, value: qSec.origin)
+            }
+        }
+
+        if let targetParent = adj.targetParentFrame, let parentElem = target.parent {
+            let qParent = opdAppKitToQuartzRect(targetParent, primaryScreenMaxY: primaryMaxY)
+            if target.parentSizeSettable, let pAppKit = parentAppKit,
+               abs(targetParent.width - pAppKit.width) >= 2.0 || abs(targetParent.height - pAppKit.height) >= 2.0 {
+                setSizeAttr(parentElem, attr: kAXSizeAttribute, value: qParent.size)
+            }
+            if target.parentPosSettable {
+                setPointAttr(parentElem, attr: kAXPositionAttribute, value: qParent.origin)
+            }
+        }
+
+        let secAfter = readRect(target.secondary).map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) } ?? secAppKit
+        opdKbdPerfLog(String(
+            format: "[win-adapt-sheet] app=%@ pid=%d trigger=%@ kind=%@ before=(%.0f,%.0f,%.0f,%.0f) after=(%.0f,%.0f,%.0f,%.0f)",
+            appName, pid, trigger,
+            target.kind == .sheet ? "sheet" : "dialog",
+            secAppKit.minX, secAppKit.minY, secAppKit.width, secAppKit.height,
+            secAfter.minX, secAfter.minY, secAfter.width, secAfter.height
+        ))
+    }
+
+    private nonisolated static func findSecondaryWindow(in appElem: AXUIElement) -> OPDSecondaryWindowMatch? {
+        var windows: [AXUIElement] = []
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElem, attr as CFString, &ref) == .success,
+               let r = ref, CFGetTypeID(r) == AXUIElementGetTypeID() {
+                let el = r as! AXUIElement
+                if !windows.contains(where: { CFEqual($0, el) }) {
+                    windows.append(el)
+                }
+            }
+        }
+        var listRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &listRef) == .success,
+           let arr = listRef as? [AXUIElement] {
+            for el in arr.prefix(8) {
+                if !windows.contains(where: { CFEqual($0, el) }) {
+                    windows.append(el)
+                }
+            }
+        }
+
+        let fallbackParent = windows.first { win in
+            let role = copyStringAttr(win, attr: kAXRoleAttribute) ?? ""
+            let subrole = copyStringAttr(win, attr: kAXSubroleAttribute) ?? ""
+            return role == "AXWindow" && (subrole.isEmpty || subrole == "AXStandardWindow")
+        }
+
+        // 1. Check for attached sheets exposed under each window's AXSheets / AXChildren attributes
+        //    (macOS AppKit / System Settings sheets commonly live here rather than in app.AXWindows).
+        for win in windows {
+            AXUIElementSetMessagingTimeout(win, 0.05)
+            if let sheet = findAttachedSheet(in: win), let secRect = readRect(sheet) {
+                return buildSecondaryMatch(secondary: sheet, kind: .sheet, secRect: secRect, parent: win)
+            }
+        }
+
+        // 2. Check top-level window list for AXSheet or AXDialog / AXSystemDialog elements.
+        for win in windows {
+            AXUIElementSetMessagingTimeout(win, 0.05)
+            let role = copyStringAttr(win, attr: kAXRoleAttribute) ?? ""
+            let subrole = copyStringAttr(win, attr: kAXSubroleAttribute) ?? ""
+            let minimized = copyBoolAttr(win, attr: kAXMinimizedAttribute) ?? false
+            let fullScreen = copyBoolAttr(win, attr: "AXFullScreen") ?? false
+            guard let kind = opdClassifySecondaryWindow(
+                role: role,
+                subrole: subrole,
+                isMinimized: minimized,
+                isFullScreen: fullScreen
+            ) else { continue }
+            guard let secRect = readRect(win) else { continue }
+
+            var ownerWin: AXUIElement? = nil
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXParentAttribute as CFString, &parentRef) == .success,
+               let pr = parentRef, CFGetTypeID(pr) == AXUIElementGetTypeID() {
+                let pEl = pr as! AXUIElement
+                let pRole = copyStringAttr(pEl, attr: kAXRoleAttribute) ?? ""
+                if pRole == "AXWindow" && !CFEqual(pEl, win) {
+                    ownerWin = pEl
+                }
+            }
+            if ownerWin == nil, let fb = fallbackParent, !CFEqual(fb, win) {
+                ownerWin = fb
+            }
+            return buildSecondaryMatch(secondary: win, kind: kind, secRect: secRect, parent: ownerWin)
+        }
+        return nil
+    }
+
+    private nonisolated static func findAttachedSheet(in win: AXUIElement) -> AXUIElement? {
+        for attr in ["AXSheets", kAXChildrenAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, attr as CFString, &ref) == .success,
+               let arr = ref as? [AXUIElement] {
+                for child in arr.prefix(16) {
+                    AXUIElementSetMessagingTimeout(child, 0.04)
+                    let role = copyStringAttr(child, attr: kAXRoleAttribute) ?? ""
+                    let subrole = copyStringAttr(child, attr: kAXSubroleAttribute) ?? ""
+                    if role == "AXSheet" || subrole == "AXSheet" {
+                        return child
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func buildSecondaryMatch(
+        secondary: AXUIElement,
+        kind: OPDSecondaryWindowKind,
+        secRect: CGRect,
+        parent: AXUIElement?
+    ) -> OPDSecondaryWindowMatch {
+        var secSz = DarwinBoolean(false)
+        var secPos = DarwinBoolean(false)
+        let secSizeSettable = (AXUIElementIsAttributeSettable(secondary, kAXSizeAttribute as CFString, &secSz) == .success) && secSz.boolValue
+        let secPosSettable = (AXUIElementIsAttributeSettable(secondary, kAXPositionAttribute as CFString, &secPos) == .success) && secPos.boolValue
+
+        var parentRect: CGRect? = nil
+        var parentSizeSettable = false
+        var parentPosSettable = false
+        if let parent {
+            AXUIElementSetMessagingTimeout(parent, 0.05)
+            parentRect = readRect(parent)
+            var pSz = DarwinBoolean(false)
+            var pPos = DarwinBoolean(false)
+            parentSizeSettable = (AXUIElementIsAttributeSettable(parent, kAXSizeAttribute as CFString, &pSz) == .success) && pSz.boolValue
+            parentPosSettable = (AXUIElementIsAttributeSettable(parent, kAXPositionAttribute as CFString, &pPos) == .success) && pPos.boolValue
+        }
+
+        return OPDSecondaryWindowMatch(
+            secondary: secondary,
+            kind: kind,
+            secondaryQuartz: secRect,
+            secSizeSettable: secSizeSettable,
+            secPosSettable: secPosSettable,
+            parent: parent,
+            parentQuartz: parentRect,
+            parentSizeSettable: parentSizeSettable,
+            parentPosSettable: parentPosSettable
+        )
     }
 
     private nonisolated static func adaptExternalWindowOffMain(
