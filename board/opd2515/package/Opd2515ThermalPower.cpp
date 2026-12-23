@@ -100,6 +100,7 @@ uint32_t opd2515_battery_notifs(void);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
+void opd2515_buttons_system_sleep(void);
 void opd2515_wifi_chip_wake(void);
 int  opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc, int stopMdp, int *mdpRc,
                         uint32_t wake);
@@ -1676,6 +1677,8 @@ static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
 
 static int sysSleep(void) {
     static uint64_t out[6];
+    (void)thread_call_cancel_wait(gSys.screenOn); // the last wake's, still pending when the system sleeps again at once
+    opd2515_buttons_system_sleep();
     __atomic_store_n(&gSys.lidOpened, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
     gSys.batNs = sysBattery(&gSys.bat);
@@ -1688,7 +1691,6 @@ static int sysSleep(void) {
     gSys.audio = opd2515_mic_system_sleep() ? 1u : 0u;
     if (opd2515_audio_system_sleep(1)) gSys.audio |= 2u;
     gSys.wifiRc = gSys.wifi ? opd2515_wifi_chip_sleep() : 1;
-    (void)opd2515_psci_idle_set_mode(3u);
     const bool usb = opd2515_lpm_clk_wants_usb() && opd2515_usb_system_sleep() != 0;
     opd2515_lpm_clk_usb_halted(usb);
     gSys.chunks = 0u;
@@ -1714,7 +1716,10 @@ static int sysSleep(void) {
             if (maxSec - gone < sec) sec = maxSec - gone;
         }
         bzero(out, sizeof(out));
+        // SS3 stops the CPU timers that the threads running between two freezes wait on; the freeze sets one that runs on.
+        (void)opd2515_psci_idle_set_mode(3u);
         rc = opd2515_lpm_freeze(sec, out, nullptr, &ddrRc, 1, &mdpRc, 15u);
+        (void)opd2515_psci_idle_set_mode(mode);
         gSys.sleptNs += out[0];
         gSys.retries += out[3];
         gSys.chunks++;
@@ -1726,7 +1731,6 @@ static int sysSleep(void) {
     } while (rc == 0);
     opd2515_lpm_clk_usb_halted(false);
     if (usb) opd2515_usb_system_wake();
-    (void)opd2515_psci_idle_set_mode(mode);
     if (gSys.wifiRc == 0) opd2515_wifi_chip_wake();
     (void)opd2515_audio_system_sleep(0);
     if (gSys.audio & 1u) opd2515_mic_system_wake();

@@ -258,6 +258,11 @@ static void hallActionWorker(void *, wait_result_t) {
         int32_t req = __atomic_exchange_n(&gSns->hallPendingOff, -1, __ATOMIC_ACQ_REL);
         if (req >= 0) {
             opd2515_buttons_set_screen_off(req ? 1 : 0, "hall");
+            if (req) {
+                // The keys that lock the screen count as user activity, which cancels a sleep that has begun.
+                IOSleep(500);
+                if (gSns->hallState.closed) (void)opd2515_pm_lid(true);
+            }
             continue;
         }
         // Hand off to a new worker or consume a cover-open racing our exit.
@@ -304,7 +309,7 @@ static void processHallEvent(int32_t rawMilli, uint64_t tMs, const char *srcTag)
     const bool known = gSns->hallState.initialized;
     const auto act = opd2515_aux::hallCoverUpdate(gSns->hallState, rawMilli, tMs);
     // With system sleep on, macOS learns the cover's state and decides itself. While it sleeps, sysSleep() lights the panel.
-    const bool asleep = (!known || act != opd2515_aux::kHallActionNone) && opd2515_pm_lid(gSns->hallState.closed);
+    const bool asleep = (!known || act == opd2515_aux::kHallActionOpenWake) && opd2515_pm_lid(gSns->hallState.closed);
     if (act == opd2515_aux::kHallActionCloseSleep) {
         sm8845_usbcon_printf("[sns] HALL(%s): COVER CLOSED (milli=%d) -> sleep/lock\r\n", srcTag, rawMilli);
         dispatchHallScreenAction(1);

@@ -258,7 +258,7 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
-void applyScreenOffState(bool wantOff, const char *reason) {
+void applyScreenOffState(bool wantOff, const char *reason, bool lock = true) {
     // Hall and power events come from different threads. Complete one DSI
     // transition before starting another, including the post-lock delay.
     if (!gScreenLock) return;
@@ -273,7 +273,9 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(0u);
         bool usedUnlockAction = (opd2515_touch_ctrl_active() != 0);
-        if (usedUnlockAction) {
+        if (!lock) {
+            // macOS decides about the lock by itself
+        } else if (usedUnlockAction) {
             // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
             // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
             opd2515_touch_post_lock_action();
@@ -290,7 +292,7 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_dp_set_screen_off(1);      // Pause external DP stream & audio cleanly on sleep
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
+                                 src, !lock ? "no lock" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
@@ -674,6 +676,25 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
+}
+
+// The system sleeps now. macOS leaves the panel on when it sleeps for a closed cover or from the Apple menu. The keys
+// that lock the screen are left out: they would count as user activity and cancel the sleep.
+extern "C" void opd2515_buttons_system_sleep(void) {
+    applyScreenOffState(true, "system sleep", false);
+}
+
+// Keeps the panel as it is until opd2515_buttons_screen_unhold(). False, and nothing held, while it is on.
+extern "C" bool opd2515_buttons_screen_hold_off(void) {
+    if (!gScreenLock) return false;
+    IOLockLock(gScreenLock);
+    if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u) return true;
+    IOLockUnlock(gScreenLock);
+    return false;
+}
+
+extern "C" void opd2515_buttons_screen_unhold(void) {
+    IOLockUnlock(gScreenLock);
 }
 
 // System sleep ended: the power key may still be down.

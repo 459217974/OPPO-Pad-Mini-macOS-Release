@@ -689,8 +689,11 @@ const struct opd2515_s2idle_ops kFreezeOps = { freezeQuiesce, freezePoll, freeze
 
 } // namespace
 
-// ddr: { LLCC, DDR } x { address, low vote, high vote }, or null to leave the votes alone. ddrRc: 1 not asked for,
-// 0 lowered, <0 not lowered.
+extern "C" bool opd2515_buttons_screen_hold_off(void);
+extern "C" void opd2515_buttons_screen_unhold(void);
+
+// Returns -15 while the panel is on. ddr: { LLCC, DDR } x { address, low vote, high vote }, or null to leave the votes
+// alone. ddrRc: 1 not asked for, 0 lowered, <0 not lowered.
 extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc,
                                   int stopMdp, int *mdpRc, uint32_t wake) {
     if (!opd2515_buttons_power_ready()) return -10;
@@ -743,11 +746,17 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
     }
     // No request may be in flight in the RSC while its sleep sets are written or its low votes are sent.
     if (opd2515_rpmh_hold() != 0) return -14;
+    // The DPU reads memory while the panel is on. Without its clock and with the memory in self-refresh, that stalls the SoC.
+    if (!opd2515_buttons_screen_hold_off()) {
+        opd2515_rpmh_unhold();
+        return -15;
+    }
     const uint32_t ms = clampFreezeSec(sec) * 1000u;
     const bool wdt = gWdtWanted && ms <= kWdtFreezeMaxMs;
     if (gWdtWanted) wdtArm(wdt);
     const int rc = opd2515_s2idle_enter(ms, gFreezeWake.want ? ms : kFreezePollMs, &kFreezeOps, out);
     if (gWdtWanted) wdtArm(true);
+    opd2515_buttons_screen_unhold();
     opd2515_rpmh_unhold();
     if (wake != 0u) {
         sm8845_usbcon_printf("[lpm] key interrupt rc=%d count=%u idle=%u status=0x%x left=%u last=%llu rails=%u ufs=%d\r\n", gFreezeWake.rc,
