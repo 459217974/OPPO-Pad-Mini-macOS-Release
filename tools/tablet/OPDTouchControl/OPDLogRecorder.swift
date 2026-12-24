@@ -523,6 +523,8 @@ final class OPDLogRecorder {
         // 5. Companion logs tails (explicitly excluding /tmp/opd-rime-logs!).
         let companionSources: [(String, String)] = [
             ("/tmp/opd-touch-ui.log", "opd-touch-ui.log"),
+            ("/tmp/opd-keyboard-\(getuid()).log", "opd-keyboard.log"),
+            ("/tmp/opd-keyboard-0.log", "opd-keyboard-login.log"),
             ("/var/log/opd-unlockd.err", "opd-unlockd.err"),
             ("/tmp/opd-pen-bridge.log", "opd-pen-bridge.log"),
             ("/tmp/opd-pen-bridge-stdout.log", "opd-pen-bridge-stdout.log")

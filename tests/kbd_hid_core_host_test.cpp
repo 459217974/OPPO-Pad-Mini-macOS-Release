@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host test for OPDKeyboardHIDCore.h, checked against the decoders the driver uses.
+
+#include "../tools/tablet/OPDKeyboard/OPDKeyboardHIDCore.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+
+using namespace opd_kbd_hid;
+
+static void testModeReportCarriesNoSettings() {
+    uint8_t pkt[opd2515_touch::kTouchCtrlReportLen];
+    assert(encodeModeOnlyReport(opd2515_touch::kModeTrackpad, 7u, pkt));
+    opd2515_touch::GestureConfig base = opd2515_touch::defaultGestureConfig();
+    base.naturalScroll = !base.naturalScroll;
+    base.scrollStepPx = 33;
+    opd2515_touch::TouchControlDecoded dec = {};
+    assert(opd2515_touch::decodeTouchControlReport(pkt, base, dec));
+    assert(dec.applyMask == opd2515_touch::kCtrlApplyMode);
+    assert(dec.mode == opd2515_touch::kModeTrackpad && dec.modeSeq == 7u);
+    assert(dec.cfg.naturalScroll == base.naturalScroll && dec.cfg.scrollStepPx == 33);
+    assert(!encodeModeOnlyReport(0u, 0u, pkt));
+    assert(!encodeModeOnlyReport(5u, 0u, pkt));
+}
+
+static opd2515_kbd::KbdInjectDecoded decodeRect(const ScreenRect &panel, const ScreenRect &screen, int rot, bool secondary) {
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen];
+    encodePanelRect(panel, screen, rot, secondary, pkt);
+    opd2515_kbd::KbdInjectDecoded dec = {};
+    assert(opd2515_kbd::decodeKbdInjectReport(pkt, dec));
+    assert(dec.op == opd2515_kbd::kKbdOpSetDirectRect);
+    return dec;
+}
+
+static void testPanelRect() {
+    const ScreenRect screen = {0, 0, 672, 1008};
+    const ScreenRect bottomThird = {0, 0, 672, 336};
+    const auto upright = decodeRect(bottomThird, screen, 0, false);
+    assert(upright.rect.y0 > opd2515_touch::kPanelMaxY / 2 && upright.rect.y1 >= opd2515_touch::kPanelMaxY);
+    assert(upright.rectFlags == 0u);
+    const auto flipped = decodeRect(bottomThird, screen, 180, true);
+    assert(flipped.rect.y0 == 0 && flipped.rect.y1 < opd2515_touch::kPanelMaxY / 2);
+    assert(flipped.rectFlags == (2u | opd2515_kbd::kKbdRectFlagSecondary));
+
+    // A second display to the left moves the origin, not the result.
+    const auto shifted = decodeRect({-1000, 50, 672, 336}, {-1000, 50, 672, 1008}, 0, false);
+    assert(opd2515_kbd::packDirectRect(shifted.rect) == opd2515_kbd::packDirectRect(upright.rect));
+
+    assert(!opd2515_kbd::isDirectRectEnabled(decodeRect({0, 0, 0, 0}, screen, 90, false).rect));
+    const auto clearedWing = decodeRect({0, 0, 0, 0}, screen, 90, true);
+    assert(!opd2515_kbd::isDirectRectEnabled(clearedWing.rect));
+    assert(clearedWing.rectFlags == opd2515_kbd::kKbdRectFlagSecondary);
+    assert(!opd2515_kbd::isDirectRectEnabled(decodeRect(bottomThird, {0, 0, 0, 0}, 0, false).rect));
+}
+
+static void testExternalKeyboardFilter() {
+    assert(!isExternalKeyboard(0x0627, 0x0001, "QEMU USB Keyboard"));
+    assert(!isExternalKeyboard(0x00d2, 0x0580, nullptr));
+    assert(!isExternalKeyboard(0x1234, 0x0001, "OPD2515 Virtual Keyboard"));
+    assert(!isExternalKeyboard(0x1234, 0x0001, "oppo pencil 3"));
+    assert(isExternalKeyboard(0x05ac, 0x029c, "Magic Keyboard"));
+    assert(isExternalKeyboard(0, 0, nullptr));
+    assert(isExternalKeyboard(0x1234, 0x0001, "OPPO Pen"));
+}
+
+static void setFinger(uint8_t *report, unsigned slot, int x, int y) {
+    uint8_t *s = report + 1u + slot * opd2515_touch::kTouchSlotBytes;
+    s[0] = opd2515_touch::kFlagTip;
+    s[2] = static_cast<uint8_t>(x);
+    s[3] = static_cast<uint8_t>(x >> 8);
+    s[4] = static_cast<uint8_t>(y);
+    s[5] = static_cast<uint8_t>(y >> 8);
+}
+
+static void testTouchEdges() {
+    const uint8_t none[opd2515_touch::kTouchReportLen] = {1};
+    uint8_t one[opd2515_touch::kTouchReportLen] = {1};
+    uint8_t two[opd2515_touch::kTouchReportLen] = {1};
+    setFinger(one, 1, 0, opd2515_touch::kPanelMaxY);
+    setFinger(two, 0, 100, 100);
+    setFinger(two, 1, 200, 200);
+
+    TouchEdgeTracker t;
+    assert(t.feed(none, sizeof(none), 0) == TouchEdge::none);
+    assert(t.feed(one, sizeof(one), 0) == TouchEdge::down);
+    assert(fabs(t.normX) < 1e-9 && fabs(t.normY - 1.0) < 1e-9);
+    assert(t.feed(one, sizeof(one), 0) == TouchEdge::none);
+    assert(t.feed(two, sizeof(two), 0) == TouchEdge::none);
+    assert(t.feed(none, sizeof(none), 0) == TouchEdge::up);
+
+    // Two fingers landing together are a gesture, not a tap.
+    assert(t.feed(two, sizeof(two), 0) == TouchEdge::none);
+    assert(t.feed(none, sizeof(none), 0) == TouchEdge::up);
+
+    assert(t.feed(one, sizeof(one), 180) == TouchEdge::down);
+    assert(fabs(t.normX - 1.0) < 1e-9 && fabs(t.normY) < 1e-9);
+    assert(t.feed(none, 3, 0) == TouchEdge::none);
+    assert(t.feed(nullptr, 44, 0) == TouchEdge::none);
+}
+
+int main() {
+    testModeReportCarriesNoSettings();
+    testPanelRect();
+    testExternalKeyboardFilter();
+    testTouchEdges();
+    puts("PASS: kbd_hid_core_host_test");
+    return 0;
+}

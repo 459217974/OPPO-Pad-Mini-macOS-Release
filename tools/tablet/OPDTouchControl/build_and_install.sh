@@ -5,6 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+KBD_DIR="$REPO_ROOT/tools/tablet/OPDKeyboard"
 OUT_DIR="${1:-$REPO_ROOT/out/OPDTouchControl}"
 APP="$OUT_DIR/OPDTouchControl.app"
 APPEX="$APP/Contents/PlugIns/OPDTouchControlWidget.appex"
@@ -59,19 +60,23 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDUpdateStore.swift" \
   "$SCRIPT_DIR/OPDUpdateView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDInputSourcePolicy.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDKeyboardEngine.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDKeyboardIPC.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDQuickTypeEngine.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDKeyboardLayout.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDTopBarView.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDLockScreenCore.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDLockScreenSpace.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDLockScreenCoordinator.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
-  "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \
+  "$SCRIPT_DIR/OPDKeyboardHost.swift" \
+  "$KBD_DIR/OPDKeyboardHID.swift" \
+  "$KBD_DIR/OPDKeyboardLease.swift" \
+  "$KBD_DIR/OPDKeyboardRemote.swift" \
+  "$KBD_DIR/OPDInputSourcePolicy.swift" \
+  "$KBD_DIR/OPDInputSourceManager.swift" \
+  "$KBD_DIR/OPDKeyboardEngine.swift" \
+  "$KBD_DIR/OPDKeyboardIPC.swift" \
+  "$KBD_DIR/OPDQuickTypeEngine.swift" \
+  "$KBD_DIR/OPDKeyboardLayout.swift" \
+  "$KBD_DIR/OPDTopBarView.swift" \
+  "$KBD_DIR/OPDMultiTouchKeyView.swift" \
+  "$KBD_DIR/OPDLockScreenCore.swift" \
+  "$KBD_DIR/OPDLockScreenSpace.swift" \
+  "$KBD_DIR/OPDLockScreenCoordinator.swift" \
+  "$KBD_DIR/OPDKeyboardPanel.swift" \
+  "$KBD_DIR/OPDFocusMonitor.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingCore.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingEnvironmentProbe.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingAnimations.swift" \

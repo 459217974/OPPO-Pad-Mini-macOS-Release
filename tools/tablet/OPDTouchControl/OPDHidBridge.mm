@@ -295,8 +295,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                                                              object:nil];
     [self pullFromKernelNotify:NO];
     [self pushConfigToKernelWithMode:0];
-    [self clearAllKeys];
-    [self clearDirectTouchRect];
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
@@ -316,8 +314,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)stop {
-    [self clearAllKeys];
-    [self clearDirectTouchRect];
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];

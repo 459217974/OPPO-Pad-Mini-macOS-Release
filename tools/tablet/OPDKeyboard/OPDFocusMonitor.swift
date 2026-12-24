@@ -71,7 +71,7 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
 @MainActor
 final class OPDFocusMonitor {
     private weak var keyboard: OPDKeyboardController?
-    private weak var bridge: OPDTouchBridge?
+    private weak var bridge: (any OPDKeyboardHID)?
 
     private var activePID: pid_t = 0
     private var observer: AXObserver?
@@ -182,7 +182,7 @@ final class OPDFocusMonitor {
         kAXSubroleAttribute as CFString,
     ] as CFArray
 
-    init(keyboard: OPDKeyboardController, bridge: OPDTouchBridge) {
+    init(keyboard: OPDKeyboardController, bridge: any OPDKeyboardHID) {
         self.keyboard = keyboard
         self.bridge = bridge
         AXUIElementSetMessagingTimeout(systemWideElement, 0.08)

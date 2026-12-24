@@ -10,7 +10,7 @@ import CoreText
 import Foundation
 import QuartzCore
 
-// Minimal shims for OPDTouchBridge / OPDInputContextKind / opdKbdPerfLog
+// Minimal shims for OPDKeyboardHID / OPDInputContextKind / opdKbdPerfLog
 func opdKbdPerfLog(_ msg: String) { _ = msg }
 
 enum OPDInputContextKind: Int, Equatable, Sendable {
@@ -29,7 +29,16 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
     }
 }
 
-final class OPDTouchBridge {
+final class MockKeyboardHID: OPDKeyboardHID {
+    let mode: UInt32 = 1
+    let hasExternalHardwareKeyboard = false
+    var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
+    func setTouchMode(_ newMode: UInt32) {}
+    func sendConsumerTap(_ usage: UInt16) -> Bool { true }
+    func syncLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool { true }
+    func syncSecondaryLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool { true }
+    func clearDirectTouchRect() -> Bool { true }
+
     var sentReports: [(mods: UInt8, keys: [UInt8])] = []
     @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool {
         var arr: [UInt8] = []
@@ -140,7 +149,7 @@ func runAll() {
 
     let topBar = OPDTopBarView()
     let keyView = OPDMultiTouchKeyView()
-    let bridge = OPDTouchBridge()
+    let bridge = MockKeyboardHID()
     let mockDelegate = MockKeyboardDelegate()
     keyView.bridge = bridge
     keyView.delegate = mockDelegate
@@ -548,7 +557,7 @@ private let usASCII: [UInt8: (Character, Character)] = {
 @MainActor
 func runLockScreenSuite() {
     let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp/opd_kbd_render"
-    let bridge = OPDTouchBridge()
+    let bridge = MockKeyboardHID()
     let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
     let topBar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 656, height: 40))
     keyView.bridge = bridge
@@ -625,7 +634,7 @@ func runLockScreenSuite() {
 /// must never produce one, and the dedicated key must produce exactly one.
 @MainActor
 func runShiftSuite() {
-    let bridge = OPDTouchBridge()
+    let bridge = MockKeyboardHID()
     let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
     keyView.bridge = bridge
     keyView.isPortrait = true

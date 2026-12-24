@@ -46,7 +46,7 @@ clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
 echo "==> [2/5] Compiling OPDInputMethod Swift + InputMethodKit binary..."
 swiftc -target "$TARGET" -sdk "$SDK" -O \
   -import-objc-header "$SCRIPT_DIR/OPDRimeBridge.h" \
-  "$SCRIPT_DIR/../OPDTouchControl/Keyboard/OPDKeyboardIPC.swift" \
+  "$SCRIPT_DIR/../OPDKeyboard/OPDKeyboardIPC.swift" \
   "$SCRIPT_DIR/OPDInputMethodController.swift" \
   "$SCRIPT_DIR/main.swift" \
   "$OUT_DIR/OPDRimeBridge.o" \

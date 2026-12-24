@@ -17,7 +17,7 @@ from pathlib import Path
 
 RELEASE_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = RELEASE_ROOT.parent
-KBD_DIR = RELEASE_ROOT / "tools/tablet/OPDTouchControl/Keyboard"
+KBD_DIR = RELEASE_ROOT / "tools/tablet/OPDKeyboard"
 IM_DIR = RELEASE_ROOT / "tools/tablet/OPDInputMethod"
 OUT_VERIFY = WORKSPACE_ROOT / "out/kbd-verify"
 OUT_VERIFY.mkdir(parents=True, exist_ok=True)

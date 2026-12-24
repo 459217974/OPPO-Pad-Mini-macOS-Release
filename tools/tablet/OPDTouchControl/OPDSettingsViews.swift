@@ -180,7 +180,7 @@ struct OPDKeyboardSettingsView: View {
                 Toggle("双击已聚焦输入框呼出键盘", isOn: $kbd.doubleTapToShowEnabled)
                 Toggle("外接物理键盘时自动静默", isOn: $kbd.silenceOnExternalKeyboard)
 
-                let trusted = AXIsProcessTrusted()
+                let trusted = kbd.isAccessibilityTrusted
                 HStack {
                     Label(trusted ? "设备控制已授权 · 自动弹出就绪" : "自动弹出需开启「设备控制和数据访问」",
                           systemImage: trusted ? "checkmark.shield.fill" : "exclamationmark.shield")
@@ -188,6 +188,7 @@ struct OPDKeyboardSettingsView: View {
                     Spacer()
                     if !trusted {
                         Button("去授权…") {
+                            kbd.requestAccessibilityIfMirroring()
                             store.openAccessibilitySettings()
                         }
                     }

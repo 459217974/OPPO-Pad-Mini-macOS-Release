@@ -85,7 +85,7 @@ sleep:1
         self.assertTrue(cph._needs_gate_c(portable_py))
         self.assertFalse(cph._needs_gate_c_macos(portable_py))
 
-        swift_app = [("M", "tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardEngine.swift")]
+        swift_app = [("M", "tools/tablet/OPDKeyboard/OPDKeyboardEngine.swift")]
         self.assertTrue(cph._needs_gate_c(swift_app))
         self.assertTrue(cph._needs_gate_c_macos(swift_app))
 

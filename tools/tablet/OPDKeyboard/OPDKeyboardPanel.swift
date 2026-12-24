@@ -12,7 +12,7 @@ import Foundation
 import QuartzCore
 import SwiftUI
 
-/// Lightweight stdout telemetry logger (flushed immediately into /tmp/opd-touch-ui.log).
+/// Lightweight stdout telemetry logger; each app redirects stdout to its own log file.
 func opdKbdPerfLog(_ msg: String) {
     let ts = String(format: "%.3f", CACurrentMediaTime())
     fputs("[\(ts)] \(msg)\n", stdout)
@@ -844,7 +844,7 @@ final class OPDPrecisionLongPressAssist {
     var isEnabled: Bool = true {
         didSet { updateMonitors() }
     }
-    weak var bridge: OPDTouchBridge?
+    weak var bridge: (any OPDKeyboardHID)?
     var shouldIgnoreScreenPoint: ((NSPoint) -> Bool)?
 
     private var downMonitor: Any?
@@ -974,7 +974,11 @@ final class OPDPrecisionLongPressAssist {
 }
 
 // -----------------------------------------------------------------------------
-// Main Virtual Keyboard Controller (Shared Single Instance in OPDTouchControl)
+// Main Virtual Keyboard Controller
+//
+// It draws the keyboard between start() and stop(). In OPDTouchControl, while the standalone
+// OPDKeyboard app is at work, it mirrors that app instead: the settings page reads the mirrored
+// values, and every change goes out as a command.
 // -----------------------------------------------------------------------------
 @available(macOS 26.0, *)
 @MainActor
@@ -998,13 +1002,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         didSet {
             dismissPopover()
             UserDefaults.standard.set(presentationMode.rawValue, forKey: Self.prefKeyFloat)
+            settingDidChange("\(presentationMode)")
             let floating = (presentationMode == .floating)
             keyView.isCompactFloating = floating
             keyView.isSplitLayout = (presentationMode == .split)
             topBarView.isFloating = floating
             candidateGridView.isFloating = floating
             updateBackdrop()
-            if isVisible {
+            if isRunning && isVisible {
                 relayoutPanel(animated: true)
                 sendIMEKeyboardState()
             }
@@ -1013,46 +1018,54 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @Published var landscapeLayoutStyle: OPDLandscapeLayoutStyle = .comfort {
         didSet {
             UserDefaults.standard.set(landscapeLayoutStyle.rawValue, forKey: Self.prefKeyLandscape)
+            settingDidChange("landscape:\(landscapeLayoutStyle)")
             keyView.landscapeStyle = landscapeLayoutStyle
         }
     }
     @Published var themeMode: OPDKeyboardThemeMode = .system {
         didSet {
             UserDefaults.standard.set(themeMode.rawValue, forKey: Self.prefKeyTheme)
+            settingDidChange(themeMode == .system ? "theme:auto" : "theme:\(themeMode)")
             applyEffectiveAppearance()
         }
     }
     @Published var showEdgeCapsule: Bool = false {
         didSet {
             UserDefaults.standard.set(showEdgeCapsule, forKey: Self.prefKeyCapsule)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("capsule", showEdgeCapsule))
             updateEdgeCapsuleVisibility()
         }
     }
     @Published var autoPopupEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(autoPopupEnabled, forKey: Self.prefKeyAutoPopup)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("autopopup", autoPopupEnabled))
             onAutoPopupSettingChanged?(autoPopupEnabled)
         }
     }
     @Published var doubleTapToShowEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(doubleTapToShowEnabled, forKey: Self.prefKeyDoubleTap)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("doubletap", doubleTapToShowEnabled))
         }
     }
     @Published var silenceOnExternalKeyboard: Bool = true {
         didSet {
             UserDefaults.standard.set(silenceOnExternalKeyboard, forKey: Self.prefKeyExtSilence)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("extsilence", silenceOnExternalKeyboard))
         }
     }
     @Published var keySoundEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(keySoundEnabled, forKey: Self.prefKeySound)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("sound", keySoundEnabled))
             keyView.keySoundEnabled = keySoundEnabled
         }
     }
     @Published var quickTypeEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(quickTypeEnabled, forKey: Self.prefKeyQuickType)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("quicktype", quickTypeEnabled))
             if !quickTypeEnabled {
                 quickType.clear()
             }
@@ -1061,12 +1074,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     @Published var quickPathEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(quickPathEnabled, forKey: Self.prefKeyQuickPath)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("quickpath", quickPathEnabled))
             keyView.quickPathEnabled = quickPathEnabled
         }
     }
     @Published var dynamicHitBiasEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(dynamicHitBiasEnabled, forKey: Self.prefKeyHitBias)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("hitbias", dynamicHitBiasEnabled))
             keyView.enableDynamicHitBias = dynamicHitBiasEnabled
         }
     }
@@ -1081,17 +1096,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             if let data = try? JSONEncoder().encode(customShortcuts) {
                 UserDefaults.standard.set(data, forKey: Self.prefKeyCustomSlots)
             }
+            settingDidChange(OPDKeyboardRemote.shortcutsCommand(customShortcuts.map(\.id)))
         }
     }
 
     let inputSources = OPDInputSourceManager()
-    weak var bridge: OPDTouchBridge?
+    weak var bridge: (any OPDKeyboardHID)?
     weak var focusMonitor: OPDFocusMonitor?
     var onAutoPopupSettingChanged: ((Bool) -> Void)?
     var onManualDismiss: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
     /// Set while a coordinator owns visibility on the lock screen; show/hide gestures go to it.
     var onLockScreenToggle: (() -> Void)?
+
+    /// Receives the visible state and settings after they change.
+    var onStatusChanged: ((OPDKeyboardStatus) -> Void)?
+    private var statusUpdatePending = false
+
+    private(set) var isRunning = false
+    /// Non-nil while mirroring the standalone keyboard.
+    private var sendToStandalone: ((String) -> Void)?
+    private var mirroredStatus: OPDKeyboardStatus?
+    private var isApplyingStatus = false
 
     private let lockScreenSpace = OPDLockScreenSpace()
     /// The keyboard sits above the stock lock screen or login window with its password-only layout.
@@ -1149,7 +1175,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
     }
 
-    init(bridge: OPDTouchBridge) {
+    init(bridge: any OPDKeyboardHID) {
         self.bridge = bridge
 
         let baseLevel = Self.keyboardBaseLevel
@@ -1260,7 +1286,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
+    /// Long-pressing the screen for a right click works without the keyboard, so OPDTouchControl
+    /// runs it whichever process draws the keyboard.
+    func startLongPressAssist() {
+        precisionAssist.bridge = bridge
+        precisionAssist.isEnabled = precisionLongPressRightClick
+        precisionAssist.shouldIgnoreScreenPoint = { [weak self] pt in
+            self?.containsScreenPoint(pt) ?? false
+        }
+        precisionAssist.start()
+    }
+
+    func stopLongPressAssist() {
+        precisionAssist.stop()
+    }
+
     func start() {
+        guard !isRunning else { return }
+        endMirroring()
+        isRunning = true
+        // The previous owner of the keyboard may have ended with a key or a touch zone set.
+        bridge?.clearAllKeys()
+        bridge?.clearDirectTouchRect()
         quickType.onCandidatesUpdated = { [weak self] cands in
             guard let self else { return }
             self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
@@ -1276,13 +1323,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.setCandidateGridExpanded(false)
             self.applyContextKind(ctxKind)
         }
-        precisionAssist.bridge = bridge
-        precisionAssist.isEnabled = precisionLongPressRightClick
-        precisionAssist.shouldIgnoreScreenPoint = { [weak self] pt in
-            self?.containsScreenPoint(pt) ?? false
-        }
-        precisionAssist.start()
-
         inputSources.onChange = { [weak self] in
             guard let self else { return }
             self.keyView.currentSourceName = self.inputSources.currentSourceName
@@ -1362,20 +1402,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         })
 
-        // Remote CLI control notifications (zero-TCC, scriptable for docs/13 visual verification)
-        dncObservers.append(dnc.addObserver(
-            forName: Notification.Name("org.unixnu.opdkbd.Command"),
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let cmd = (note.object as? String) ?? ""
-            Task { @MainActor [weak self] in
-                self?.handleRemoteCommand(cmd)
-            }
-        })
+        // Commands from the OPDTouchControl settings page and command line (docs/13 visual verification).
+        // The login window has neither.
+        if !OPDKeyboardRemote.isLoginWindowUser(geteuid()) {
+            dncObservers.append(dnc.addObserver(
+                forName: OPDKeyboardRemote.commandNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let cmd = (note.object as? String) ?? ""
+                Task { @MainActor [weak self] in
+                    self?.handleRemoteCommand(cmd)
+                }
+            })
+        }
 
         updateEdgeCapsuleVisibility()
         warmUpPanelIfNeeded()
+        statusDidChange()
     }
 
     /// Pre-sizes the panel, warms CoreGraphics SF Symbol cache, and runs a single
@@ -1411,6 +1455,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func stop() {
+        guard isRunning else { return }
         hide(animated: false, manual: false)
         imeIPC?.send(.keyboardState(visible: false, isDocked: false))
         imeIPC?.stop()
@@ -1418,7 +1463,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         undoHighlightWork?.cancel()
         undoHighlightWork = nil
         quickType.clear()
-        precisionAssist.stop()
         inputSources.stop()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
@@ -1426,6 +1470,107 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         dncObservers.removeAll()
         edgeCapsulePanel?.orderOut(nil)
         edgeCapsulePanel = nil
+        edgeCapsuleHost = nil
+        isRunning = false
+    }
+
+    // MARK: - Mirroring the standalone keyboard
+
+    /// Shows the state of the standalone keyboard and sends it every request made here.
+    func beginMirroring(send: @escaping (String) -> Void) {
+        guard !isRunning else { return }
+        sendToStandalone = send
+        send("status:publish")
+    }
+
+    func endMirroring() {
+        guard sendToStandalone != nil else { return }
+        sendToStandalone = nil
+        mirroredStatus = nil
+        setMirroredVisibility(false)
+    }
+
+    func applyMirroredStatus(_ status: OPDKeyboardStatus) {
+        guard sendToStandalone != nil else { return }
+        mirroredStatus = status
+        isApplyingStatus = true
+        defer { isApplyingStatus = false }
+        func update<T: Equatable>(_ key: ReferenceWritableKeyPath<OPDKeyboardController, T>, _ value: T?) {
+            if let value, self[keyPath: key] != value { self[keyPath: key] = value }
+        }
+        update(\.presentationMode, OPDKeyboardPresentationMode(rawValue: status.presentationMode))
+        update(\.landscapeLayoutStyle, OPDLandscapeLayoutStyle(rawValue: status.landscapeLayoutStyle))
+        update(\.themeMode, OPDKeyboardThemeMode(rawValue: status.themeMode))
+        update(\.showEdgeCapsule, status.showEdgeCapsule)
+        update(\.autoPopupEnabled, status.autoPopupEnabled)
+        update(\.doubleTapToShowEnabled, status.doubleTapToShowEnabled)
+        update(\.silenceOnExternalKeyboard, status.silenceOnExternalKeyboard)
+        update(\.keySoundEnabled, status.keySoundEnabled)
+        update(\.quickTypeEnabled, status.quickTypeEnabled)
+        update(\.quickPathEnabled, status.quickPathEnabled)
+        update(\.dynamicHitBiasEnabled, status.dynamicHitBiasEnabled)
+        update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
+        objectWillChange.send()
+        setMirroredVisibility(status.isVisible)
+    }
+
+    private func setMirroredVisibility(_ visible: Bool) {
+        guard isVisible != visible else { return }
+        isVisible = visible
+        onVisibilityChanged?(visible)
+    }
+
+    /// Whether the process that draws the keyboard may read input fields of other apps.
+    var isAccessibilityTrusted: Bool {
+        sendToStandalone == nil ? AXIsProcessTrusted() : (mirroredStatus?.isAccessibilityTrusted ?? false)
+    }
+
+    /// Lists the standalone keyboard in System Settings; an app appears there only after it asks.
+    func requestAccessibilityIfMirroring() {
+        sendToStandalone?("accessibility:request")
+    }
+
+    private static func shortcuts(withIDs ids: [String]) -> [OPDCustomShortcut]? {
+        let found = ids.compactMap { id in OPDCustomShortcut.presets.first { $0.id == id } }
+        return found.count == ids.count && !found.isEmpty ? found : nil
+    }
+
+    private func settingDidChange(_ command: String) {
+        if !isApplyingStatus { sendToStandalone?(command) }
+        statusDidChange()
+    }
+
+    /// Reports once per run loop turn, after the change that caused it is complete.
+    private func statusDidChange() {
+        guard isRunning, onStatusChanged != nil, !statusUpdatePending else { return }
+        statusUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusUpdatePending = false
+            guard self.isRunning else { return }
+            self.onStatusChanged?(self.currentStatus)
+        }
+    }
+
+    private var currentStatus: OPDKeyboardStatus {
+        let windows: [NSWindow?] = [isVisible ? panel : nil, popoverPanel, edgeCapsulePanel]
+        return OPDKeyboardStatus(
+            isVisible: isVisible,
+            frames: windows.compactMap { $0 }.filter(\.isVisible).map { .init($0.frame) },
+            isAccessibilityTrusted: AXIsProcessTrusted(),
+            presentationMode: presentationMode.rawValue,
+            landscapeLayoutStyle: landscapeLayoutStyle.rawValue,
+            themeMode: themeMode.rawValue,
+            showEdgeCapsule: showEdgeCapsule,
+            autoPopupEnabled: autoPopupEnabled,
+            doubleTapToShowEnabled: doubleTapToShowEnabled,
+            silenceOnExternalKeyboard: silenceOnExternalKeyboard,
+            keySoundEnabled: keySoundEnabled,
+            quickTypeEnabled: quickTypeEnabled,
+            quickPathEnabled: quickPathEnabled,
+            dynamicHitBiasEnabled: dynamicHitBiasEnabled,
+            customShortcuts: customShortcuts.map(\.id)
+        )
     }
 
     private func loadPreferences() {
@@ -1474,11 +1619,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func handleRemoteCommand(_ cmd: String) {
-        // Any process in the session can post these; none may steer the keyboard on the lock screen.
-        guard !isLockScreenActive else { return }
+        guard OPDKeyboardRemote.acceptsCommands(
+            isLoginWindow: OPDKeyboardRemote.isLoginWindowUser(geteuid()),
+            isScreenLocked: OPDKeyboardRemote.isScreenLocked(OPDKeyboardRemote.currentSession),
+            isLockScreenKeyboard: isLockScreenActive
+        ) else { return }
+        if let ids = OPDKeyboardRemote.shortcutIDs(from: cmd) {
+            if let slots = Self.shortcuts(withIDs: ids) { customShortcuts = slots }
+            return
+        }
         switch cmd {
+        case "status:publish": statusDidChange()
+        case "accessibility:request":
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         case "show":        show(animated: true)
         case "hide":        hide(animated: true, manual: true)
+        case "hide:auto":   hide(animated: true, manual: false)
         case "toggle":      toggle()
         case "docked":      presentationMode = .docked
         case "floating":    presentationMode = .floating
@@ -1699,6 +1855,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
+        guard isRunning else {
+            sendToStandalone?("show")
+            return
+        }
         let tShowStart = CACurrentMediaTime()
         visibilityGeneration &+= 1
         dismissPopover()
@@ -1844,6 +2004,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func hide(animated: Bool = true, manual: Bool = false) {
+        guard isRunning else {
+            sendToStandalone?(manual ? "hide" : "hide:auto")
+            return
+        }
         dismissPopover()
         keyboardViewDidHideCallout()
         calloutPanel.orderOut(nil)
@@ -1858,6 +2022,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             applyContextKind(.normal)
         }
         bridge?.clearDirectTouchRect()
+        statusDidChange()
 
         guard isVisible else {
             // A fade-out may still be running. Its completion orders the panel out, so its generation stays valid.
@@ -1905,6 +2070,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     /// True if screenPoint falls inside our keyboard panel or active popover/capsule (for AX focus filtering).
     func containsScreenPoint(_ pt: NSPoint) -> Bool {
+        if let mirroredStatus { return mirroredStatus.frames.contains { $0.rect.contains(pt) } }
         if isVisible && panel.frame.contains(pt) { return true }
         if let p = popoverPanel, p.isVisible && p.frame.contains(pt) { return true }
         if let c = edgeCapsulePanel, c.isVisible && c.frame.contains(pt) { return true }
@@ -1976,6 +2142,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     func syncDirectTouchRectToKernel(panelFrame: NSRect, force: Bool) {
+        guard isRunning else { return }
+        if force { statusDidChange() }
         let targetFrame: NSRect
         if isVisible {
             targetFrame = panelFrame
@@ -2419,6 +2587,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         p.setFrame(NSRect(x: round(x), y: round(y), width: size.width, height: size.height), display: true)
         p.orderFrontRegardless()
         popoverPanel = p
+        statusDidChange()
 
         popoverGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -2435,8 +2604,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             NSEvent.removeMonitor(m)
             popoverGlobalMonitor = nil
         }
-        popoverPanel?.orderOut(nil)
-        popoverPanel = nil
+        guard let popoverPanel else { return }
+        popoverPanel.orderOut(nil)
+        self.popoverPanel = nil
+        statusDidChange()
     }
 
     // -------------------------------------------------------------------------
@@ -2444,6 +2615,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // Auto-hides while the keyboard panel itself is visible so it never overlaps keys.
     // -------------------------------------------------------------------------
     private func updateEdgeCapsuleVisibility() {
+        guard isRunning else { return }
         if !showEdgeCapsule || isVisible || isLockScreenActive {
             edgeCapsulePanel?.orderOut(nil)
             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)

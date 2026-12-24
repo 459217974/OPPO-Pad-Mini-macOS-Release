@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What the keyboard UI needs from the touch panel driver. OPDTouchControl and the standalone
+// OPDKeyboard app each provide their own implementation.
+
+import Foundation
+
+protocol OPDKeyboardHID: AnyObject {
+    /// 1 = direct touch, 2 = absolute mouse, 4 = trackpad.
+    var mode: UInt32 { get }
+    var hasExternalHardwareKeyboard: Bool { get }
+    /// Reports the first finger down and the last finger up. Coordinates are normalized to the
+    /// upright display with a top-left origin.
+    var onTouchScreenEdge: ((Bool, Double, Double) -> Void)? { get set }
+
+    func setTouchMode(_ newMode: UInt32)
+    @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool
+    @discardableResult func sendConsumerTap(_ usage: UInt16) -> Bool
+    @discardableResult func clearAllKeys() -> Bool
+    @discardableResult func syncLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool
+    @discardableResult func syncSecondaryLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool
+    @discardableResult func clearDirectTouchRect() -> Bool
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // L1 Real-Source Swift Automated Unit Test for OPDKeyboardEngine.swift (wired into Gate C).
-// Compiles production tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardEngine.swift directly!
+// Compiles production tools/tablet/OPDKeyboard/OPDKeyboardEngine.swift directly!
 
 import CoreGraphics
 import Foundation

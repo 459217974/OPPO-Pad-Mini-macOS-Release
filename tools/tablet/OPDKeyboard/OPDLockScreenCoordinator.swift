@@ -15,7 +15,7 @@ final class OPDLockScreenCoordinator {
 
     private let isLoginWindow: Bool
     private let isLocked: () -> Bool
-    private let bridge: OPDTouchBridge
+    private let bridge: any OPDKeyboardHID
     private var policy: OPDLockScreenKeyboardPolicy
     private var applied = OPDLockScreenDecision.inactive
     private var isDisplayAwake = true
@@ -33,7 +33,7 @@ final class OPDLockScreenCoordinator {
 
     init(
         keyboard: OPDKeyboardController,
-        bridge: OPDTouchBridge,
+        bridge: any OPDKeyboardHID,
         isLoginWindow: Bool,
         isOPDUnlockActive: @escaping () -> Bool
     ) {

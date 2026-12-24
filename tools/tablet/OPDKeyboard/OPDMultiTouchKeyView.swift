@@ -82,7 +82,7 @@ private final class OPDDirectTouchGestureRecognizer: NSGestureRecognizer {
 @MainActor
 final class OPDMultiTouchKeyView: NSView {
     weak var delegate: OPDKeyboardViewDelegate?
-    weak var bridge: OPDTouchBridge?
+    weak var bridge: (any OPDKeyboardHID)?
 
     // Telemetry counters for automated Gate C tests:
     //   - keyplaneRebuildCount: candidate updates & keypresses MUST cause 0 keyplane rebuilds!

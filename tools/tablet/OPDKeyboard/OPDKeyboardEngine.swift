@@ -2,7 +2,7 @@
 // Pure-Swift Zero-AppKit iPadOS 27.0 Virtual Keyboard Core Engine.
 //
 // Shared directly between:
-//   - Production UI: tools/tablet/OPDTouchControl/Keyboard/*
+//   - Production UI: tools/tablet/OPDKeyboard/*
 //   - L1 Host Tests: tests/kbd_engine_swift_test.swift (compiled & executed in Gate C!)
 //   - Quality Scorer: tests/kbd_quality_scorer.py
 //
