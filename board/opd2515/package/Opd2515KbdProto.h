@@ -270,9 +270,10 @@ inline bool encodeKbdInjectReport(
 }
 
 // The latest input that the tablet's own driver saw. `hidAbs` is the shared activity time, which pings refresh as well;
-// `beforePingAbs` is the driver's input time that the latest ping replaced.
+// `beforePingAbs` is the driver's input time that the latest ping replaced. The ping time is stored before `hidAbs`, so
+// a `hidAbs` that is older than it is still the previous ping's.
 inline uint64_t kbdDriverInputAbs(uint64_t hidAbs, uint64_t pingAbs, uint64_t beforePingAbs) {
-    return hidAbs == pingAbs ? beforePingAbs : hidAbs;
+    return hidAbs <= pingAbs ? beforePingAbs : hidAbs;
 }
 
 // Decode & strictly validate a 12-byte Feature Report ID 7 packet.

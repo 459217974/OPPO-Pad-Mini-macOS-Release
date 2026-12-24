@@ -442,6 +442,10 @@ static void testDriverInputTimeIgnoresPings() {
     assert(kbdDriverInputAbs(hid, ping, before) == 9500u);
     pingAt(10000u);
     assert(kbdDriverInputAbs(hid, ping, before) == 9500u);
+    // A read between the two stores of a ping sees the new ping time with the previous ping in `hid`.
+    before = kbdDriverInputAbs(hid, ping, before);
+    ping = 11000u;
+    assert(kbdDriverInputAbs(hid, ping, before) == 9500u);
 }
 
 int main() {

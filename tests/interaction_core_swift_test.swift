@@ -339,6 +339,7 @@ struct InteractionCoreSwiftTest {
             check(false, "overflowing movable dialog should produce adjustment")
         }
     }
+
     /// A parent window with an attached sheet, or a free dialog when `kind` is `.dialog`. Resizing keeps the top edge.
     private final class FakeWindows {
         let kind: OPDSecondaryWindowKind
@@ -359,7 +360,7 @@ struct InteractionCoreSwiftTest {
             if let t = adj.targetSecondaryFrame {
                 let w = max(t.width, minSize.width), h = max(t.height, minSize.height)
                 let x = kind == .sheet ? secondary.midX - w * 0.5 : t.minX
-                let top = kind == .sheet ? secondary.maxY : t.minY + h
+                let top = kind == .sheet ? secondary.maxY : t.maxY
                 secondary = CGRect(x: x, y: top - h, width: w, height: h)
             }
             if let p = adj.targetParentFrame {
@@ -387,6 +388,12 @@ struct InteractionCoreSwiftTest {
         check(dialog.fit(in: vf), "oversized dialog is adjusted")
         check(dialog.secondary.maxX <= vf.maxX, "dialog at its minimum size stays on screen: \(dialog.secondary)")
         check(dialog.secondary.minX >= vf.minX, "dialog left edge stays on screen: \(dialog.secondary)")
+
+        // The same in height: AX positions the top edge, so the extra height goes below the Dock line.
+        let tall = FakeWindows(kind: .dialog, secondary: CGRect(x: 100, y: -200, width: 600, height: 1300),
+                               parent: parent, minSize: CGSize(width: 400, height: 1112))
+        check(tall.fit(in: vf), "tall dialog is adjusted")
+        check(tall.secondary.minY >= vf.minY && tall.secondary.maxY <= vf.maxY, "tall dialog stays on screen: \(tall.secondary)")
 
         // A sheet that stays taller than requested: its parent has to move up until the bottom edge clears the Dock.
         let sheet = FakeWindows(kind: .sheet, secondary: CGRect(x: 100, y: -100, width: 600, height: 1116),

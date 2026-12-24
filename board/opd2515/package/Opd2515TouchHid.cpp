@@ -1068,14 +1068,13 @@ static IOReturn handleKbdInjectSetReport(IOMemoryDescriptor *report) {
             // External HID bridge (e.g. Bluetooth trackpad) active-input hint:
             // refresh ui_hid_abs + wake CPU/GPU governor only while screen is on,
             // with zero impact on 6KRO keyboard state, direct-touch rects, or idle/video power.
+            // opd2515_last_hid_inject_us stays: macOS also moves the pointer for the tablet's own touches, and a ping's
+            // later time would shorten their measured input-to-photon latency.
             if (opd2515_buttons_is_screen_off() == 0) {
                 const uint64_t now = mach_absolute_time();
-                uint64_t ns = 0ULL;
-                absolutetime_to_nanoseconds(now, &ns);
                 __atomic_store_n(&gBeforePingAbs, opd2515_ui_driver_input_abs(), __ATOMIC_RELEASE);
                 __atomic_store_n(&gPingAbs, now, __ATOMIC_RELEASE);
                 __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
-                __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
                 opd2515_gov_wake_on_input(now);
             }
             return kIOReturnSuccess;
