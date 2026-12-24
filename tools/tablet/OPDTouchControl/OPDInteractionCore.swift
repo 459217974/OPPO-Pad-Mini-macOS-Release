@@ -218,9 +218,12 @@ public struct OPDSecondaryWindowAdjustment: Equatable, Sendable {
 
 /// Classifies an AX element as a secondary modal surface (sheet or dialog) eligible for
 /// portrait overflow recovery. Returns `nil` for standard windows, menus, popovers, or minimized/fullscreen windows.
+/// An open or save panel that is not attached to a window reports itself as a standard window; only its identifier
+/// tells it from a window whose size and place are the user's choice.
 public func opdClassifySecondaryWindow(
     role: String,
     subrole: String,
+    identifier: String = "",
     isMinimized: Bool,
     isFullScreen: Bool
 ) -> OPDSecondaryWindowKind? {
@@ -232,7 +235,15 @@ public func opdClassifySecondaryWindow(
         && (subrole == "AXDialog" || subrole == "AXSystemDialog") {
         return .dialog
     }
+    if role == "AXWindow" && opdIsFilePanel(identifier: identifier) {
+        return .dialog
+    }
     return nil
+}
+
+/// Whether an `AXIdentifier` is the one AppKit gives to `NSOpenPanel` or `NSSavePanel`.
+public func opdIsFilePanel(identifier: String) -> Bool {
+    identifier == "open-panel" || identifier == "save-panel"
 }
 
 /// Enables event-driven secondary-window overflow monitoring only in portrait / narrow-width orientations

@@ -387,6 +387,8 @@ final class OPDRotationWindowAdapter {
             return
         }
         attachSecondaryObserver(pid: pid)
+        // A panel that is already open sends no event: it may have been left open while the screen turned to portrait.
+        scheduleSecondaryWindowFit(trigger: "activate")
     }
 
     private func attachSecondaryObserver(pid: pid_t) {
@@ -637,15 +639,20 @@ final class OPDRotationWindowAdapter {
             let subrole = copyStringAttr(win, attr: kAXSubroleAttribute, reads: reads) ?? ""
             let minimized = copyBoolAttr(win, attr: kAXMinimizedAttribute) ?? false
             let fullScreen = copyBoolAttr(win, attr: "AXFullScreen") ?? false
+            let identifier = copyStringAttr(win, attr: kAXIdentifierAttribute) ?? ""
             guard let kind = opdClassifySecondaryWindow(
                 role: role,
                 subrole: subrole,
+                identifier: identifier,
                 isMinimized: minimized,
                 isFullScreen: fullScreen
             ) else { continue }
             guard let secRect = readRect(win) else {
                 reads.complete = false
                 continue
+            }
+            if subrole != "AXDialog", opdIsFilePanel(identifier: identifier) { // belongs to the app, not to a window
+                return buildSecondaryMatch(secondary: win, kind: kind, secRect: secRect, parent: nil)
             }
 
             var ownerWin: AXUIElement? = nil

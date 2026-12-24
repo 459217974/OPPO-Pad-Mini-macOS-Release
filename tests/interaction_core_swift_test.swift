@@ -219,6 +219,12 @@ struct InteractionCoreSwiftTest {
         check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXDialog", isMinimized: false, isFullScreen: false) == .dialog, "AXDialog")
         check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXSystemDialog", isMinimized: false, isFullScreen: false) == .dialog, "AXSystemDialog")
         check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXStandardWindow", isMinimized: false, isFullScreen: false) == nil, "standard ignored")
+        for id in ["open-panel", "save-panel"] {
+            check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXStandardWindow", identifier: id, isMinimized: false, isFullScreen: false) == .dialog, id)
+            check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXStandardWindow", identifier: id, isMinimized: true, isFullScreen: false) == nil, "minimized \(id)")
+            check(opdClassifySecondaryWindow(role: "AXSheet", subrole: "", identifier: id, isMinimized: false, isFullScreen: false) == .sheet, "attached \(id)")
+        }
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXStandardWindow", identifier: "main", isMinimized: false, isFullScreen: false) == nil, "named standard window ignored")
         check(opdClassifySecondaryWindow(role: "AXSheet", subrole: "", isMinimized: true, isFullScreen: false) == nil, "minimized ignored")
         check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXDialog", isMinimized: false, isFullScreen: true) == nil, "fullscreen ignored")
 
