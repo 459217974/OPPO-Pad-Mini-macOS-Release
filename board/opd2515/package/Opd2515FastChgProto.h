@@ -1304,7 +1304,8 @@ static inline void buckLimitsWant(BuckLimits &b, int32_t fccUa, int32_t fvMv) {
     b.wantFvMv = fvMv;
 }
 
-// For every port but a PD charger, which has computePdBuckPlan(). Below 35 C a charger that never had a limit is left alone.
+// For every port but a PD charger, which has computePdBuckPlan(). The voltage is always written: left alone, the firmware goes
+// above 4500 mV, where the charging switch stops.
 static inline void buckLimitsPlan(BuckLimits &b, int32_t batCentiC, bool screenOn) {
     BuckThermalLimit lim = computeBuckThermalLimit(batCentiC, screenOn, b.capped);
     // From 39 to 41 C a cap goes on with the values of 41 C: a jump from the heat or the cold must not keep 0 A here.
@@ -1318,7 +1319,7 @@ static inline void buckLimitsPlan(BuckLimits &b, int32_t batCentiC, bool screenO
         // Without a cap the current of 39 C is good up to 41 C.
         if (b.port == kChgTypePdSdp) fcc = pdHostFccUa(batCentiC > 3900 ? 3900 : batCentiC);
         else if (fcc >= 0) fcc = buckNormalFccUa(batCentiC);
-        if (fv >= 0 || batCentiC >= 3500) fv = buckNormalFvMv(batCentiC, fv);
+        if (fv >= 0 || b.port != 0u || batCentiC >= 3500) fv = buckNormalFvMv(batCentiC, fv);
     }
     buckLimitsWant(b, fcc, fv);
 }

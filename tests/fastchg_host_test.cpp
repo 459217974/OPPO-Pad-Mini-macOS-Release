@@ -561,7 +561,7 @@ static void testPdHostIcl() {
 // The worker's rounds against the firmware's battery limits. Every value the firmware accepted is recorded.
 struct BuckSim {
     BuckLimits b;
-    int32_t fcc = 340000, fv = 4490;      // what the firmware has
+    int32_t fcc = 340000, fv = 4510;      // what the firmware has
     int32_t maxFcc = -1;                  // highest battery current written
     unsigned writes = 0u, tries = 0u;
     bool refuseFcc = false, refuseFv = false;
@@ -586,35 +586,37 @@ struct BuckSim {
     }
     void firmwareReset() {
         fcc = 340000;
-        fv = 4490;
+        fv = 4510;
     }
 };
 
 static void testBuckLimits() {
     constexpr uint32_t kDcp = 2u, kSdp = 1u, kMac = kChgTypePdSdp;
-    { // A cool charger that never had a limit is left alone; from 35 C it gets the lower voltage, back at 33 C.
+    { // The voltage is written on every known port, the lower one from 35 C to 33 C. The current of a cool charger is left alone.
         BuckSim s;
-        s.round(kDcp, 3499, 100u);
+        s.round(0u, 2500, 100u);
         assert(s.tries == 0u);
+        s.round(kDcp, 3499, 100u);
+        assert(s.writes == 1u && s.fv == 4490 && s.fcc == 340000);
         s.round(kDcp, 3500, 100u);
         s.round(kDcp, 3300, 100u);
-        assert(s.writes == 1u && s.fv == 4470 && s.fcc == 340000);
+        assert(s.writes == 2u && s.fv == 4470 && s.fcc == 340000);
         s.round(kDcp, 3299, 100u);
-        assert(s.writes == 2u && s.fv == 4490 && s.fcc == 340000);
+        assert(s.writes == 3u && s.fv == 4490 && s.fcc == 340000);
     }
     { // Written once, and again by both paths when the firmware went back to its own limits.
         BuckSim s;
         s.round(kMac, 2500, 50u);
-        assert(s.writes == 1u && s.fcc == 2200000);
+        assert(s.writes == 2u && s.fcc == 2200000 && s.fv == 4490);
         s.firmwareReset();
         assert(pdHostWasReset(500000, 2000000) && pdHostWasReset(100000, 2000000));
         assert(!pdHostWasReset(500000, 0) && !pdHostWasReset(500000, 500000));
         assert(!pdHostWasReset(1800000, 2000000) && !pdHostWasReset(0, 2000000) && !pdHostWasReset(-1, 2000000));
         buckLimitsUnknown(s.b);
         s.round(kMac, 2500, 50u);
-        assert(s.writes == 2u && s.fcc == 2200000);
+        assert(s.writes == 4u && s.fcc == 2200000 && s.fv == 4490);
         s.round(kMac, 4600, 50u);
-        assert(s.writes == 4u && s.fcc == 1000000 && s.fv == 4130);
+        assert(s.writes == 6u && s.fcc == 1000000 && s.fv == 4130);
         s.firmwareReset();
         buckLimitsUnknown(s.b);
         s.round(kMac, 4600);
@@ -693,7 +695,7 @@ static void testBuckLimits() {
         BuckSim s;
         s.refuseFv = true;
         s.round(kMac, 4600);
-        assert(s.tries == 2u && s.fcc == 1000000 && s.fv == 4490 && s.b.fvMv == -1);
+        assert(s.tries == 2u && s.fcc == 1000000 && s.fv == 4510 && s.b.fvMv == -1);
         s.round(kMac, 4600, 59u);
         assert(s.tries == 4u);
         s.round(kMac, 5300);
