@@ -7,7 +7,8 @@
 //   5. Double-tap detector (native clickCount == 2, touch-synthesized clickCount == 1, jitter/timeout/triple-tap)
 //   6. Focused input hit-testing with tolerance and empty-frame fallback
 //   7. Portrait secondary window (AXSheet / AXDialog) classification, monitoring gate, and overflow fit geometry
-//   8. External pointer ping rate limit
+//   8. Secondary window fit against windows that enforce a larger minimum size than requested
+//   9. External pointer ping rate limit
 
 import CoreGraphics
 import Foundation
@@ -47,13 +48,14 @@ struct InteractionCoreSwiftTest {
         testDoubleTapDetector()
         testPointMatchesFocusedInput()
         testPortraitSecondaryWindowFit()
+        testSecondaryFitCorrectsForEnforcedMinSize()
         testInputPingGate()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (8/8 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + ping gate 100% GREEN)")
+        print("PASS: interaction_core_swift_test (9/9 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -337,6 +339,69 @@ struct InteractionCoreSwiftTest {
             check(false, "overflowing movable dialog should produce adjustment")
         }
     }
+    /// A parent window with an attached sheet, or a free dialog when `kind` is `.dialog`. Resizing keeps the top edge.
+    private final class FakeWindows {
+        let kind: OPDSecondaryWindowKind
+        var secondary: CGRect
+        var parent: CGRect
+        let minSize: CGSize
+        var applied = 0
+
+        init(kind: OPDSecondaryWindowKind, secondary: CGRect, parent: CGRect, minSize: CGSize) {
+            self.kind = kind
+            self.secondary = secondary
+            self.parent = parent
+            self.minSize = minSize
+        }
+
+        func apply(_ adj: OPDSecondaryWindowAdjustment) {
+            applied += 1
+            if let t = adj.targetSecondaryFrame {
+                let w = max(t.width, minSize.width), h = max(t.height, minSize.height)
+                let x = kind == .sheet ? secondary.midX - w * 0.5 : t.minX
+                let top = kind == .sheet ? secondary.maxY : t.minY + h
+                secondary = CGRect(x: x, y: top - h, width: w, height: h)
+            }
+            if let p = adj.targetParentFrame {
+                secondary = secondary.offsetBy(dx: p.minX - parent.minX, dy: p.minY - parent.minY)
+                parent = p
+            }
+        }
+
+        func fit(in visible: CGRect) -> Bool {
+            opdApplySecondaryWindowFit(
+                kind: kind, secondarySizeSettable: true, secondaryPosSettable: kind == .dialog,
+                parentSizeSettable: false, parentPosSettable: true, visibleFrame: visible,
+                readSecondary: { self.secondary }, readParent: { self.parent }
+            ) { adj, _ in self.apply(adj) }
+        }
+    }
+
+    private static func testSecondaryFitCorrectsForEnforcedMinSize() {
+        let vf = CGRect(x: 0, y: 80, width: 840, height: 1117)
+        let parent = CGRect(x: 0, y: 500, width: 820, height: 600)
+
+        // A dialog that stops shrinking at 836 pt: the position chosen for 824 pt would leave it over the right edge.
+        let dialog = FakeWindows(kind: .dialog, secondary: CGRect(x: 300, y: 400, width: 1000, height: 400),
+                                 parent: parent, minSize: CGSize(width: 836, height: 300))
+        check(dialog.fit(in: vf), "oversized dialog is adjusted")
+        check(dialog.secondary.maxX <= vf.maxX, "dialog at its minimum size stays on screen: \(dialog.secondary)")
+        check(dialog.secondary.minX >= vf.minX, "dialog left edge stays on screen: \(dialog.secondary)")
+
+        // A sheet that stays taller than requested: its parent has to move up until the bottom edge clears the Dock.
+        let sheet = FakeWindows(kind: .sheet, secondary: CGRect(x: 100, y: -100, width: 600, height: 1116),
+                                parent: CGRect(x: 0, y: 410, width: 820, height: 600), minSize: CGSize(width: 400, height: 1116))
+        check(sheet.fit(in: vf), "oversized sheet is adjusted")
+        check(sheet.secondary.minY >= vf.minY - 2.0, "sheet at its minimum size clears the Dock: \(sheet.secondary)")
+        check(sheet.parent.maxY <= vf.maxY, "parent stays below the menu bar: \(sheet.parent)")
+
+        // An app that accepts the requested size needs one adjustment; a window that fits needs none.
+        let plain = FakeWindows(kind: .dialog, secondary: CGRect(x: 300, y: 400, width: 1000, height: 400),
+                                parent: parent, minSize: .zero)
+        check(plain.fit(in: vf) && plain.applied == 1, "honoured resize is not corrected again")
+        check(!plain.fit(in: vf) && plain.applied == 1, "fitting window is left alone")
+    }
+
     private static func testInputPingGate() {
         var gate = OPDInputPingGate()
         check(gate.shouldSend(at: 5.0), "first event sends")

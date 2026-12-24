@@ -285,16 +285,16 @@ final class OPDRotationWindowAdapter {
             let actual = win.frame
             if let sheet = win.attachedSheet, sheet.isVisible {
                 let secResizable = sheet.styleMask.contains(.resizable)
-                if let adj = opdComputeSecondaryWindowFit(
-                    secondary: sheet.frame,
+                _ = opdApplySecondaryWindowFit(
                     kind: .sheet,
                     secondarySizeSettable: secResizable,
                     secondaryPosSettable: false,
-                    parent: actual,
                     parentSizeSettable: win.styleMask.contains(.resizable),
                     parentPosSettable: true,
-                    visibleFrame: newVisible
-                ) {
+                    visibleFrame: newVisible,
+                    readSecondary: { sheet.frame },
+                    readParent: { win.frame }
+                ) { adj, _ in
                     if let targetSheet = adj.targetSecondaryFrame, secResizable {
                         sheet.setFrame(targetSheet, display: true, animate: false)
                     }
@@ -468,7 +468,7 @@ final class OPDRotationWindowAdapter {
         let secAppKit = opdQuartzToAppKitRect(target.secondaryQuartz, primaryScreenMaxY: primaryMaxY)
         let parentAppKit = target.parentQuartz.map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) }
 
-        guard let adj = opdComputeSecondaryWindowFit(
+        guard opdComputeSecondaryWindowFit(
             secondary: secAppKit,
             kind: target.kind,
             secondarySizeSettable: target.secSizeSettable,
@@ -477,7 +477,7 @@ final class OPDRotationWindowAdapter {
             parentSizeSettable: target.parentSizeSettable,
             parentPosSettable: target.parentPosSettable,
             visibleFrame: visibleFrame
-        ) else { return }
+        ) != nil else { return }
 
         let enhancedAttr = "AXEnhancedUserInterface" as CFString
         var hadEnhanced = false
@@ -493,24 +493,35 @@ final class OPDRotationWindowAdapter {
             }
         }
 
-        if let targetSec = adj.targetSecondaryFrame {
-            let qSec = opdAppKitToQuartzRect(targetSec, primaryScreenMaxY: primaryMaxY)
-            if target.secSizeSettable {
-                setSizeAttr(target.secondary, attr: kAXSizeAttribute, value: qSec.size)
+        _ = opdApplySecondaryWindowFit(
+            kind: target.kind,
+            secondarySizeSettable: target.secSizeSettable,
+            secondaryPosSettable: target.secPosSettable,
+            parentSizeSettable: target.parentSizeSettable,
+            parentPosSettable: target.parentPosSettable,
+            visibleFrame: visibleFrame,
+            readSecondary: { readRect(target.secondary).map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) } },
+            readParent: { target.parent.flatMap(readRect).map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) } }
+        ) { adj, parentFrame in
+            if let targetSec = adj.targetSecondaryFrame {
+                let qSec = opdAppKitToQuartzRect(targetSec, primaryScreenMaxY: primaryMaxY)
+                if target.secSizeSettable {
+                    setSizeAttr(target.secondary, attr: kAXSizeAttribute, value: qSec.size)
+                }
+                if target.secPosSettable {
+                    setPointAttr(target.secondary, attr: kAXPositionAttribute, value: qSec.origin)
+                }
             }
-            if target.secPosSettable {
-                setPointAttr(target.secondary, attr: kAXPositionAttribute, value: qSec.origin)
-            }
-        }
 
-        if let targetParent = adj.targetParentFrame, let parentElem = target.parent {
-            let qParent = opdAppKitToQuartzRect(targetParent, primaryScreenMaxY: primaryMaxY)
-            if target.parentSizeSettable, let pAppKit = parentAppKit,
-               abs(targetParent.width - pAppKit.width) >= 2.0 || abs(targetParent.height - pAppKit.height) >= 2.0 {
-                setSizeAttr(parentElem, attr: kAXSizeAttribute, value: qParent.size)
-            }
-            if target.parentPosSettable {
-                setPointAttr(parentElem, attr: kAXPositionAttribute, value: qParent.origin)
+            if let targetParent = adj.targetParentFrame, let parentElem = target.parent {
+                let qParent = opdAppKitToQuartzRect(targetParent, primaryScreenMaxY: primaryMaxY)
+                if target.parentSizeSettable, let pAppKit = parentFrame,
+                   abs(targetParent.width - pAppKit.width) >= 2.0 || abs(targetParent.height - pAppKit.height) >= 2.0 {
+                    setSizeAttr(parentElem, attr: kAXSizeAttribute, value: qParent.size)
+                }
+                if target.parentPosSettable {
+                    setPointAttr(parentElem, attr: kAXPositionAttribute, value: qParent.origin)
+                }
             }
         }
 
@@ -595,11 +606,13 @@ final class OPDRotationWindowAdapter {
     }
 
     private nonisolated static func findAttachedSheet(in win: AXUIElement) -> AXUIElement? {
-        for attr in ["AXSheets", kAXChildrenAttribute] {
+        // AXSheets lists nothing but sheets. AXChildren holds every control of the window, so only its first entries
+        // are worth an AX round trip each.
+        for (attr, limit) in [("AXSheets", Int.max), (kAXChildrenAttribute, 16)] {
             var ref: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, attr as CFString, &ref) == .success,
                let arr = ref as? [AXUIElement] {
-                for child in arr.prefix(16) {
+                for child in arr.prefix(limit) {
                     AXUIElementSetMessagingTimeout(child, 0.04)
                     let role = copyStringAttr(child, attr: kAXRoleAttribute) ?? ""
                     let subrole = copyStringAttr(child, attr: kAXSubroleAttribute) ?? ""

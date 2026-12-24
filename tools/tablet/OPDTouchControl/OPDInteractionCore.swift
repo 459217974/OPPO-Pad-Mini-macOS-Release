@@ -455,6 +455,41 @@ public func opdPointMatchesFocusedInput(
     return focusedFrame.insetBy(dx: -tolerance, dy: -tolerance).contains(clickPoint)
 }
 
+/// Runs `opdComputeSecondaryWindowFit` against live windows. An app may enforce a larger minimum size than requested,
+/// so both frames are read again after the resize and the position is corrected for the size the window really has.
+/// `apply` receives the adjustment and the parent frame it was computed from.
+public func opdApplySecondaryWindowFit(
+    kind: OPDSecondaryWindowKind,
+    secondarySizeSettable: Bool,
+    secondaryPosSettable: Bool,
+    parentSizeSettable: Bool,
+    parentPosSettable: Bool,
+    visibleFrame: CGRect,
+    readSecondary: () -> CGRect?,
+    readParent: () -> CGRect?,
+    apply: (OPDSecondaryWindowAdjustment, CGRect?) -> Void
+) -> Bool {
+    func fit(resize: Bool) -> Bool {
+        guard let secondary = readSecondary() else { return false }
+        let parent = readParent()
+        guard let adj = opdComputeSecondaryWindowFit(
+            secondary: secondary,
+            kind: kind,
+            secondarySizeSettable: resize && secondarySizeSettable,
+            secondaryPosSettable: secondaryPosSettable,
+            parent: parent,
+            parentSizeSettable: resize && parentSizeSettable,
+            parentPosSettable: parentPosSettable,
+            visibleFrame: visibleFrame
+        ) else { return false }
+        apply(adj, parent)
+        return true
+    }
+    guard fit(resize: true) else { return false }
+    _ = fit(resize: false)
+    return true
+}
+
 // MARK: - External Pointer Activity
 
 /// Limits activity pings to one per 120 ms: shorter than the 200 ms GPU activity window they keep open.
