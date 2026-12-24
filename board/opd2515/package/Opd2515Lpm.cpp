@@ -51,6 +51,7 @@ int  opd2515_rpmh_vote_held(const uint32_t *addrs, const uint32_t *vals, unsigne
 uint32_t sm8845_ufs_get_inflight(void);
 int  sm8845_ufs_hibern8(bool enter);
 int  sm8845_ufs_auto_hibern8_hold(bool hold);
+int  opd2515_dpout_is_hw_on(void);
 void opd2515_bt_uart_stop(void);
 void opd2515_bt_uart_start(void);
 }
@@ -749,7 +750,7 @@ extern "C" bool opd2515_lpm_net_drain(void) {
 extern "C" bool opd2515_buttons_screen_hold_off(void);
 extern "C" void opd2515_buttons_screen_unhold(void);
 
-// Returns -15 while the panel is on. ddr: { LLCC, DDR } x { address, low vote, high vote }, or null to leave the votes
+// Returns -15 while the panel is on and -16 while an external display is on. ddr: { LLCC, DDR } x { address, low vote, high vote }, or null to leave the votes
 // alone. ddrRc: 1 not asked for, 0 lowered, <0 not lowered.
 extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc,
                                   int stopMdp, int *mdpRc, uint32_t wake) {
@@ -793,6 +794,8 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         gFreezeDdr.want = true;
         gFreezeDdr.rc = -22;
     }
+    // Turning the panel off also stops the external display, in a worker. Its stream reads memory through the same DPU clock.
+    for (uint32_t t = 0; opd2515_dpout_is_hw_on() && t < 200u; ++t) IOSleep(10);
     // The link takes the freeze's HIBERN8 command only with the controller's own idle timer off.
     if (sm8845_ufs_auto_hibern8_hold(true) != 0) {
         gFreezeWake.ufs = false;
@@ -808,6 +811,13 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         opd2515_rpmh_unhold();
         (void)sm8845_ufs_auto_hibern8_hold(false);
         return -15;
+    }
+    if (opd2515_dpout_is_hw_on()) {
+        opd2515_buttons_screen_unhold();
+        opd2515_rpmh_unhold();
+        (void)sm8845_ufs_auto_hibern8_hold(false);
+        sm8845_usbcon_printf("[lpm] no freeze: the external display is still on\r\n");
+        return -16;
     }
     const uint32_t ms = clampFreezeSec(sec) * 1000u;
     const bool wdt = gWdtWanted && ms <= kWdtFreezeMaxMs;
