@@ -45,3 +45,14 @@ let opdChargeLimitRange = 60...95
 func opdChargeLimitPct(shown: Int, kernelOn: Bool, kernelPct: Int) -> Int {
     kernelOn && opdChargeLimitRange.contains(kernelPct) ? kernelPct : shown
 }
+
+// MARK: - Orientation HUD
+
+func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) -> String {
+    if lockToggleOnly {
+        if locked { return "保持当前 \(label)" }
+        return autoRotate ? "已恢复随重力自动旋转" : "自动旋转未开启 · 方向保持不变"
+    }
+    if locked { return "方向已锁定 · 音量键已同步" }
+    return autoRotate ? "自动旋转开启 · 触控与音量已对齐" : "自动旋转未开启 · 触控与音量已对齐"
+}

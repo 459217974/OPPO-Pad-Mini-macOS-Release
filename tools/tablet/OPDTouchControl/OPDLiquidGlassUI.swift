@@ -177,6 +177,7 @@ final class TouchControlStore: ObservableObject {
     func selectMode(_ m: UInt32) {
         withAnimation(.snappy(duration: 0.24)) { mode = m }
         bridge.setTouchMode(m)
+        if bridge.mode != m { mode = bridge.mode }
     }
 
     func toggleMode() {
@@ -322,7 +323,7 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func showOrientation(deg: Int32, locked: Bool, lockToggleOnly: Bool) {
+    func showOrientation(deg: Int32, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) {
         let label: String
         switch deg {
         case 90:  label = "横屏（90°）"
@@ -335,13 +336,13 @@ final class OPDGlassHUDController {
             c = OPDHUDContent(
                 icon: locked ? "lock.rotation" : "lock.open.rotation",
                 title: locked ? "方向已锁定" : "方向锁定已关闭",
-                subtitle: locked ? "保持当前 \(label)" : "已恢复随重力自动旋转"
+                subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: true)
             )
         } else {
             c = OPDHUDContent(
                 icon: "rectangle.portrait.rotate",
                 title: "已旋转至 \(label)",
-                subtitle: locked ? "方向已锁定 · 音量键已同步" : "自动旋转开启 · 触控与音量已对齐"
+                subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: false)
             )
         }
         show(content: c)
@@ -712,7 +713,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }
-            self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
+            self.hudController?.showOrientation(deg: deg, locked: locked, autoRotate: self.store.autoRotateEnable, lockToggleOnly: lockOnly)
         }
         store.onRotationWillChange = { [weak self] _, commit in
             guard let self, let tc = self.transitionController else { commit(); return }

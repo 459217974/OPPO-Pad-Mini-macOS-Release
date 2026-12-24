@@ -33,12 +33,10 @@ struct OPDTouchSettingsView: View {
             Section("指针与滚动速度") {
                 HStack {
                     Text("跟踪速度")
-                    Slider(value: $store.trackingScale, in: 0.0...3.0) { _ in
-                        store.bridge.setTrackingScaleValue(store.trackingScale)
-                    }
-                    .onChange(of: store.trackingScale) { _, v in
-                        store.bridge.setTrackingScaleValue(v)
-                    }
+                    Slider(value: Binding(
+                        get: { store.trackingScale },
+                        set: { store.bridge.setTrackingScaleValue($0) }
+                    ), in: 0.0...3.0)
                     Text(String(format: "%.2fx", store.gainMultiplier))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -46,10 +44,10 @@ struct OPDTouchSettingsView: View {
                 }
                 HStack {
                     Text("滚动速度")
-                    Slider(value: $store.scrollScale, in: 0.0...1.0)
-                        .onChange(of: store.scrollScale) { _, v in
-                            store.bridge.setScrollScaleValue(v)
-                        }
+                    Slider(value: Binding(
+                        get: { store.scrollScale },
+                        set: { store.bridge.setScrollScaleValue($0) }
+                    ), in: 0.0...1.0)
                     Text(store.scrollScale < 0.25 ? "细腻" : (store.scrollScale < 0.65 ? "适中" : "快速"))
                         .foregroundStyle(.secondary)
                         .frame(width: 48, alignment: .trailing)

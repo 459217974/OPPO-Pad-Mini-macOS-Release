@@ -17,6 +17,7 @@ struct PanelCoreSwiftTest {
     static func main() {
         testKernelSwitchPlan()
         testChargeLimitPct()
+        testOrientationHUD()
         if failures > 0 {
             fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
             exit(1)
@@ -46,5 +47,14 @@ struct PanelCoreSwiftTest {
         check(opdChargeLimitPct(shown: 90, kernelOn: false, kernelPct: 80) == 90, "limit off keeps the user's 90 %")
         check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 70) == 70, "limit on follows the kernel")
         check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 0) == 80, "out-of-range kernel value ignored")
+    }
+
+    static func testOrientationHUD() {
+        for lockOnly in [true, false] {
+            let off = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: false, lockToggleOnly: lockOnly)
+            check(off.contains("未开启"), "automatic rotation off is not announced as on")
+            let on = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: true, lockToggleOnly: lockOnly)
+            check(!on.contains("未开启"), "automatic rotation on")
+        }
     }
 }
