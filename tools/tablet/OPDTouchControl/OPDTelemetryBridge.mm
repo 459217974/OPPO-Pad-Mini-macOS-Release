@@ -2,6 +2,7 @@
 // ObjC++ telemetry bridge implementation for OPDTouchControl.
 
 #import "OPDTelemetryBridge.h"
+#include "OPDPanelPolicy.h"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -37,7 +38,7 @@ static const char *const kTsensNames[49] = {
     NSTimer *_timer;
     NSTimeInterval _requestedInterval;
     BOOL _requestedIncludeSubsys;
-    BOOL _pausedForSleep;
+    opd_panel::SamplingPause _pause;
 
     NSMutableArray<OPDTelemetryHistoryPoint *> *_history;
     OPDCoreTelemetrySample *_latestSample;
@@ -74,10 +75,10 @@ static const char *const kTsensNames[49] = {
         _cachedNewIpsNames = @[];
 
         NSNotificationCenter *wc = [[NSWorkspace sharedWorkspace] notificationCenter];
-        [wc addObserver:self selector:@selector(onSleepOrResign:) name:NSWorkspaceScreensDidSleepNotification object:nil];
-        [wc addObserver:self selector:@selector(onSleepOrResign:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
-        [wc addObserver:self selector:@selector(onWakeOrActive:) name:NSWorkspaceScreensDidWakeNotification object:nil];
-        [wc addObserver:self selector:@selector(onWakeOrActive:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+        [wc addObserver:self selector:@selector(onScreensDidSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+        [wc addObserver:self selector:@selector(onSessionResign:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+        [wc addObserver:self selector:@selector(onScreensDidWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+        [wc addObserver:self selector:@selector(onSessionActive:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
     }
     return self;
 }
@@ -96,27 +97,38 @@ static const char *const kTsensNames[49] = {
     return _timer != nil && _timer.isValid;
 }
 
-- (void)onSleepOrResign:(NSNotification *)note {
-    (void)note;
-    if (_requestedInterval > 0) {
-        _pausedForSleep = YES;
-        [_timer invalidate];
-        _timer = nil;
-    }
+- (BOOL)samplingPaused {
+    return _pause.paused();
 }
 
-- (void)onWakeOrActive:(NSNotification *)note {
+- (void)onScreensDidSleep:(NSNotification *)note {
     (void)note;
-    if (_pausedForSleep && _requestedInterval > 0) {
-        _pausedForSleep = NO;
-        [self armTimer];
-    }
+    _pause.screenAsleep = true;
+    [self armTimer];
+}
+
+- (void)onScreensDidWake:(NSNotification *)note {
+    (void)note;
+    _pause.screenAsleep = false;
+    [self armTimer];
+}
+
+- (void)onSessionResign:(NSNotification *)note {
+    (void)note;
+    _pause.sessionInactive = true;
+    [self armTimer];
+}
+
+- (void)onSessionActive:(NSNotification *)note {
+    (void)note;
+    _pause.sessionInactive = false;
+    [self armTimer];
 }
 
 - (void)armTimer {
     [_timer invalidate];
     _timer = nil;
-    if (_requestedInterval <= 0 || _pausedForSleep) return;
+    if (_requestedInterval <= 0 || _pause.paused()) return;
     __weak __typeof__(self) weakSelf = self;
     _timer = [NSTimer scheduledTimerWithTimeInterval:_requestedInterval repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
@@ -146,7 +158,6 @@ static const char *const kTsensNames[49] = {
 
 - (void)stopPolling {
     _requestedInterval = 0;
-    _pausedForSleep = NO;
     [_timer invalidate];
     _timer = nil;
 }
@@ -236,7 +247,10 @@ static const char *const kTsensNames[49] = {
         @"/Library/Logs/DiagnosticReports",
         userDir ?: @""
     ];
-    NSDate *bootEst = [NSDate dateWithTimeIntervalSinceNow:-(double)uptimeMs / 1000.0];
+    // The driver's uptime stands still during system sleep, so it only serves when the boot time is not available.
+    const uint64_t bootSec = [self readBootTimeEpochSec];
+    NSDate *bootEst = bootSec > 0 ? [NSDate dateWithTimeIntervalSince1970:(double)bootSec]
+                                  : [NSDate dateWithTimeIntervalSinceNow:-(double)uptimeMs / 1000.0];
     NSInteger total = 0, recent = 0;
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableSet<NSString *> *seenDirs = [NSMutableSet set];

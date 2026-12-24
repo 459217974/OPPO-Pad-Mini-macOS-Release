@@ -130,6 +130,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, nullable) OPDCoreTelemetrySample *latestSample;
 @property (nonatomic, readonly) NSArray<OPDSubsysEntry *> *latestSubsystems;
 @property (nonatomic, readonly) BOOL isPolling;
+/// The screen is asleep or another session is in front; the sampling timer is stopped.
+@property (nonatomic, readonly) BOOL samplingPaused;
 @property (nonatomic, copy, nullable) void (^onSampleUpdated)(OPDCoreTelemetrySample *sample,
                                                               NSArray<OPDSubsysEntry *> *subsystems);
 

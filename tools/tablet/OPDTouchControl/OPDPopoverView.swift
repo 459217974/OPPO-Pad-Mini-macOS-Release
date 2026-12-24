@@ -205,6 +205,8 @@ final class OPDTelemetryStore: ObservableObject {
     private var popoverVisible = false
     private var mainWindowVisible = false
     private var mainWindowOverviewActive = true
+    private var mainWindowPowerActive = false
+    private var usbStatusTimer: Timer?
     private var currentMode: Int = 0 // 0=off, 1=blackbox(10s), 2=menubar(3s), 3=popover(1s), 4=window-overview(1s+subsys)
     private var fbPerfOwned = false
     private var fbPerfAppliedMode: Int32 = -1
@@ -506,7 +508,30 @@ final class OPDTelemetryStore: ObservableObject {
         reconcilePolling()
     }
 
+    func setMainWindowPowerActive(_ active: Bool) {
+        mainWindowPowerActive = active
+        reconcileUsbStatusTimer()
+    }
+
+    /// The power page shows the live USB state and its countdown; background sampling is too slow or off for that.
+    private func reconcileUsbStatusTimer() {
+        let want = mainWindowVisible && mainWindowPowerActive
+        guard want != (usbStatusTimer != nil) else { return }
+        usbStatusTimer?.invalidate()
+        usbStatusTimer = nil
+        guard want else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.bridge.samplingPaused else { return }
+                self.refreshUsbStatusFromKernel()
+            }
+        }
+        timer.tolerance = 0.5
+        usbStatusTimer = timer
+    }
+
     func reconcilePolling() {
+        reconcileUsbStatusTimer()
         let desired: Int
         if mainWindowVisible && mainWindowOverviewActive { desired = 4 }
         else if popoverVisible { desired = 3 }
@@ -535,6 +560,7 @@ final class OPDTelemetryStore: ObservableObject {
         mainWindowVisible = false
         popoverVisible = false
         currentMode = 0
+        reconcileUsbStatusTimer()
         reconcileFbPerf()
         bridge.stopPolling()
     }

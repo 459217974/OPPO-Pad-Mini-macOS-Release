@@ -77,7 +77,19 @@ static void testRotationQueue() {
     CHECK(q.take(90, false, true) == 0, "a choice by hand is always carried out");
 }
 
+static void testSamplingPause() {
+    SamplingPause p;
+    CHECK(!p.paused(), "running");
+    p.sessionInactive = true; // locked
+    p.screenAsleep = true;
+    p.screenAsleep = false; // the lock screen lights up
+    CHECK(p.paused(), "the screen waking on the lock screen does not resume the desktop's sampling");
+    p.sessionInactive = false;
+    CHECK(!p.paused(), "unlocked");
+}
+
 int main() {
+    testSamplingPause();
     testGestureGate();
     testImuRotation();
     testRotationQueue();

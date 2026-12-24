@@ -455,7 +455,8 @@ final class OPDGlassPanelController {
     private var measuredHeight: CGFloat = 282
     private let onVisibilityChanged: (Bool) -> Void
 
-    var isVisible: Bool { panel.isVisible }
+    /// False as soon as the panel starts to fade out.
+    private(set) var isVisible = false
 
     init(store: TouchControlStore,
          telemetry: OPDTelemetryStore,
@@ -505,6 +506,7 @@ final class OPDGlassPanelController {
 
     func show(relativeTo button: NSStatusBarButton?) {
         anchorButton = button
+        isVisible = true
         relayout()
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
@@ -519,6 +521,7 @@ final class OPDGlassPanelController {
     }
 
     func hide() {
+        isVisible = false
         removeDismissMonitors()
         onVisibilityChanged(false)
         guard panel.isVisible else { return }
@@ -527,8 +530,9 @@ final class OPDGlassPanelController {
             panel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.panel.orderOut(nil)
-                self?.anchorButton?.highlight(false)
+                guard let self, !self.isVisible else { return }
+                self.panel.orderOut(nil)
+                self.anchorButton?.highlight(false)
             }
         })
     }
@@ -553,7 +557,12 @@ final class OPDGlassPanelController {
     private func installDismissMonitors() {
         removeDismissMonitors()
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.hide() }
+            let at = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                // A click on the menu bar icon is handled by the icon, which closes the panel on mouse up.
+                guard let self, self.anchorButton?.window?.frame.contains(at) != true else { return }
+                self.hide()
+            }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
             if ev.keyCode == 53 { self?.hide(); return nil }

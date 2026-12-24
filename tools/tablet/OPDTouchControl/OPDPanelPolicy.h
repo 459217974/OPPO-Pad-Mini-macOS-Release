@@ -68,4 +68,13 @@ struct RotationQueue {
     }
 };
 
+// Reasons to stop background sampling. They overlap: the screen also sleeps and wakes while another session, such as
+// the lock screen, is in front.
+struct SamplingPause {
+    bool screenAsleep = false;
+    bool sessionInactive = false;
+
+    bool paused() const { return screenAsleep || sessionInactive; }
+};
+
 } // namespace opd_panel
