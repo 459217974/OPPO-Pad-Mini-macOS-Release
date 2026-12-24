@@ -835,6 +835,13 @@ static void testApple80211Abi() {
     const uint8_t fakeIe[6] = { 0x30, 0x04, 1, 2, 3, 4 };
     stampScanResult(sr, fakeIe, sizeof(fakeIe), 500u, 10000000000ULL, kScanResultBytes);
     assert(sr.elements_length == 6u && sr.timestamp == 9500000000ULL);
+    // A smaller Apple80211 caller buffer must still contain complete 802.11 IEs.
+    const uint8_t ies[] = {0, 1, 'X', 3, 1, 6}; // SSID, DS Parameter Set
+    for (unsigned room = 0; room <= sizeof(ies); ++room) {
+        stampScanResult(sr, ies, sizeof(ies), 0, 1, kScanElementsOff + room);
+        assert(sr.elements_length == (room < 3 ? 0 : room < 6 ? 3 : 6));
+    }
+
 }
 
 static void testHttAddbaAndReoCmd() {

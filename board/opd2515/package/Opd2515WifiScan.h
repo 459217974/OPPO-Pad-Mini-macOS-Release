@@ -625,7 +625,8 @@ inline void stampScanResult(ScanResult &r, const uint8_t *ies, uint32_t ieLen,
         uint32_t avail = reqBytes - kScanElementsOff;
         room = static_cast<uint16_t>(avail < kScanElementsMax ? avail : kScanElementsMax);
     }
-    uint16_t copyLen = static_cast<uint16_t>(ieLen < room ? ieLen : room);
+    // CoreWLAN parses this field as a sequence of complete information elements.
+    const uint16_t copyLen = static_cast<uint16_t>(trimIeToBoundary(ies, ieLen, room));
     r.age_ms = ageMs;
     const uint64_t ageNs = static_cast<uint64_t>(ageMs) * 1000000ULL;
     r.timestamp = nowNs > ageNs ? nowNs - ageNs : 0ULL;
