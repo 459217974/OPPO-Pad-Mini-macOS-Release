@@ -35,6 +35,16 @@ struct OpdWpssVotes {
     bool drop() { const bool was = held; held = false; return was; }
 };
 
+// The longest the rproc thread may wait for an event. The ADSP holds 40 ms of sound and this thread refills it, so while a
+// WPSS restart keeps the thread away from its main loop, every wait refills first and stays short. Outside a restart nothing
+// is written here: the waits of the audio start and stop sequences must not feed a graph that is being closed.
+template <typename Pump>
+uint32_t opdRestartWaitMs(bool restarting, bool playing, Pump pump) {
+    if (!restarting || !playing) return 50u;
+    pump();
+    return 5u;
+}
+
 // AWDL has to stop: Wi-Fi goes off or the system goes to sleep. During a WPSS restart no AWDL interface is up, but its start
 // may be queued or running, so the stop always goes to the configure slot, where the latest request wins. Returns whether
 // there is an interface to wait for.

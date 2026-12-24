@@ -686,6 +686,11 @@ void dumpSmemPartitionScan(const char *tag, const QcomSmemPartition &p) {
 void ensureSsrRegistered(OpdGlinkEdgeId edge);
 void serviceEvents(uint32_t bits);
 
+// Set while runWpssRestart runs. The rproc thread only; the audio stop, idle and sleep commands run on the same thread, so
+// none of them is under way while this is set.
+bool gWpssRestarting = false;
+uint32_t restartWaitMs();
+
 template <typename F>
 bool waitUntil(uint32_t ms, F done) {
     uint64_t deadline = 0;
@@ -696,7 +701,8 @@ bool waitUntil(uint32_t ms, F done) {
         uint64_t leftNs = 0;
         absolutetime_to_nanoseconds(deadline - now, &leftNs);
         uint32_t waitMs = static_cast<uint32_t>(leftNs / 1000000ULL) + 1u;
-        if (waitMs > 50u) waitMs = 50u;
+        const uint32_t maxMs = restartWaitMs();
+        if (waitMs > maxMs) waitMs = maxMs;
         serviceEvents(waitEvents(waitMs));
     }
     return true;
@@ -886,6 +892,10 @@ int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {
             if (opd2515_fw_read(img.file, s.file_offset + done, bounce, n)) { rc = -5; break; }
             memcpy(to + done, bounce, n);
             done += n;
+            if (gWpssRestarting) {
+                serviceEvents(waitEvents(0));
+                (void)restartWaitMs();
+            }
         }
         if (!rc && s.memory_size > s.file_size) {
             bzero(to + s.file_size, static_cast<size_t>(s.memory_size - s.file_size));
@@ -2364,6 +2374,12 @@ void audioPumpTick() {
     pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
 }
 
+// Not inlined: the pump's packet buffer stays out of the frames of the functions that wait.
+__attribute__((noinline))
+uint32_t restartWaitMs() {
+    return opdRestartWaitMs(gWpssRestarting, __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u, [] { audioPumpTick(); });
+}
+
 void runAudioStop() {
     sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
     __atomic_store_n(&gAud.running, 0u, __ATOMIC_RELEASE);
@@ -3065,14 +3081,16 @@ void runWpssBringup() {
 }
 
 void runWpssRestart() {
+    gWpssRestarting = true;
     runWpssStop();
     dropWpssVotes();
-    IOSleep(250);
+    waitUntil(250, [] { return false; });
     gWpssForceColdBoot = true;
     announceWpssEvent(kSsrBeforePowerup);
     // The waiter goes on when the ticket completes, so tell the ADSP about the new firmware first.
     const bool ok = startWpssFirmware();
     if (gEdges[OPD_EDGE_WPSS].glinkStarted) announceWpssEvent(kSsrAfterPowerup);
+    gWpssRestarting = false;
     gWpssTickets.complete(ok);
 }
 

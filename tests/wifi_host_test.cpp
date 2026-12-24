@@ -2214,6 +2214,27 @@ static void testWifiRecovery() {
     assert(intent != m.intent && m.cancelled);
 }
 
+static void testRestartFeedsAudio() {
+    int fed = 0;
+    auto pump = [&] { ++fed; };
+    // Audio start and stop wait outside a restart: nothing may be written then, playing or not.
+    assert(opdRestartWaitMs(false, true, pump) == 50u);
+    assert(opdRestartWaitMs(false, false, pump) == 50u);
+    // A restart without playback leaves the graph alone too.
+    assert(opdRestartWaitMs(true, false, pump) == 50u);
+    assert(fed == 0);
+    // The ADSP plays 40 ms. A restart that waits a second for WPSS has to refill it all along.
+    uint32_t elapsed = 0, gap = 0;
+    while (elapsed < 1000u) {
+        const int before = fed;
+        const uint32_t wait = opdRestartWaitMs(true, true, pump);
+        assert(fed == before + 1);
+        gap = wait > gap ? wait : gap;
+        elapsed += wait;
+    }
+    assert(gap <= 10u);
+}
+
 static void testBackgroundSweep() {
     // airportd's sweeps name a known network and carry the wildcard: 13 or 25 channels, or no list for all of them.
     assert(scanIsBackgroundSweep(true, 13u));
@@ -2353,6 +2374,7 @@ static void testWpssRestart() {
 int main() {
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
+    testRestartFeedsAudio();
     testBackgroundSweep();
     testBootAndRestartTickets();
     testWpssBootBits();
