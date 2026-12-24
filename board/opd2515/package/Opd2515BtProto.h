@@ -678,6 +678,9 @@ typedef struct {
     uint32_t count;
 } OpdBtChipErrStat;
 
+/* Status recorded for an internal command the chip never answered */
+#define OPD_BT_ST_TIMEOUT       0xffu
+
 /* ---- 4c. Broadcom Multi-Adv VSC (0xFD48..0xFD4E) -> Legacy LE Adv (0x2005..0x200A) ---- */
 #define OPD_BT_MULTI_ADV_MAX    8u
 #define OPD_BT_CHIP_Q_MAX       16u
@@ -790,8 +793,10 @@ typedef struct {
     uint8_t           madv_scan_paused;
     uint8_t           host_cmd_inflight_cnt;
     uint32_t          host_cmd_inflight_ms;
-    uint8_t           hw_rand_addr_valid;
-    uint8_t           hw_rand_addr[6];
+    uint8_t           hw_rand_addr_valid;  /* chip answered 0x2005 with status 0 */
+    uint8_t           hw_rand_addr[6];     /* random address the chip holds */
+    uint8_t           rand_addr_tx[6];     /* address of the last 0x2005 sent, not confirmed yet */
+    uint8_t           madv_addr_wait;      /* a slot still waits for its own address */
     uint8_t           madv_dirty;
     uint8_t           madv_active_idx;
     uint16_t          intern_inflight_op;
@@ -840,6 +845,7 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->host_cmd_inflight_ms = 0u;
     e->hw_rand_addr_valid = 0u;
     memset(e->hw_rand_addr, 0, sizeof(e->hw_rand_addr));
+    e->madv_addr_wait = 0u;
     e->madv_dirty = 0u;
     e->intern_inflight_op = 0u;
     e->intern_inflight_ms = 0u;
@@ -1175,6 +1181,35 @@ static inline void opd_bt_chip_q_purge_scan_on(OpdBtEngine *e) {
     }
 }
 
+/* Outcome of the last 0x2005. A refusal leaves the previous address in the chip; without
+ * an answer (OPD_BT_ST_TIMEOUT) the address is unknown and must not be used. */
+static inline void opd_bt_rand_addr_result(OpdBtEngine *e, uint8_t st) {
+    if (st == 0x00u) {
+        memcpy(e->hw_rand_addr, e->rand_addr_tx, 6u);
+        e->hw_rand_addr_valid = 1u;
+    } else if (st == OPD_BT_ST_TIMEOUT) {
+        e->hw_rand_addr_valid = 0u;
+    }
+}
+
+/* A Multi-Adv slot's 0x2005 did not take effect: madv_tick retries it later. The queued
+ * advertising goes out with the confirmed address, or not at all if there is none. */
+static inline void opd_bt_madv_addr_failed(OpdBtEngine *e) {
+    e->madv_addr_wait = 1u;
+    if (e->hw_rand_addr_valid) return;
+    uint8_t kept = 0u;
+    for (uint8_t i = 0u; i < e->chip_q_count; ++i) {
+        const OpdBtChipCmdSlot *s = &e->chip_q[(e->chip_q_head + i) % OPD_BT_CHIP_Q_MAX];
+        uint16_t op = opd_bt_rd16(s->pkt + 1u);
+        if (op == 0x2006u || op == 0x2008u || op == 0x2009u || op == 0x200au) continue;
+        if (kept != i) e->chip_q[(e->chip_q_head + kept) % OPD_BT_CHIP_Q_MAX] = *s;
+        kept++;
+    }
+    e->chip_q_count = kept;
+    e->chip_q_tail = (uint8_t)((e->chip_q_head + kept) % OPD_BT_CHIP_Q_MAX);
+    e->hw_adv_on = 0u;
+}
+
 static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t *out, uint32_t *out_len) {
     if (!e || !out || !out_len) return false;
     /* Expire stale inflight trackers after 500ms safety timeout */
@@ -1182,8 +1217,13 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
         e->host_cmd_inflight_cnt = 0u;
     }
     if (e->intern_inflight_op != 0u && (uint32_t)(now_ms - e->intern_inflight_ms) >= 500u) {
+        uint16_t op = e->intern_inflight_op;
         e->intern_inflight_op = 0u;
         e->madv_scan_paused = 0u;
+        if (op == 0x2005u) {
+            opd_bt_rand_addr_result(e, OPD_BT_ST_TIMEOUT);
+            opd_bt_madv_addr_failed(e);
+        }
     }
     if (e->chip_q_count == 0u) {
         if (e->intern_inflight_op == 0u) e->madv_scan_paused = 0u;
@@ -1205,15 +1245,14 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
                 /* Chip scan is already OFF -> drop redundant internal pause */
                 drop = true;
             }
-        } else if (op == 0x2005u && e->hw_le_scan_on != 0u) {
-            /* Never send 0x2005 while HW scan is ON (returns 0x0C): drop & retry cleanly on next tick */
-            e->hw_rand_addr_valid = 0u;
-            e->madv_dirty = 1u;
+        } else if (op == 0x2005u && (e->hw_le_scan_on != 0u || e->le_conn_creating)) {
+            /* The chip refuses 0x2005 (0x0C) while it scans or initiates a connection */
             drop = true;
         }
         if (drop) {
             e->chip_q_head = (uint8_t)((e->chip_q_head + 1u) % OPD_BT_CHIP_Q_MAX);
             e->chip_q_count--;
+            if (op == 0x2005u) opd_bt_madv_addr_failed(e);
             continue;
         }
         memcpy(out, s->pkt, s->len);
@@ -1223,6 +1262,8 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
         if (op == 0x200cu && s->len >= 5u) {
             e->intern_pending_scan_en = (s->pkt[4] != 0u) ? 1u : 0u;
             if (s->pkt[4] == 0u) e->madv_scan_paused = 1u;
+        } else if (op == 0x2005u) {
+            memcpy(e->rand_addr_tx, s->pkt + 4u, 6u);
         }
         e->chip_q_head = (uint8_t)((e->chip_q_head + 1u) % OPD_BT_CHIP_Q_MAX);
         e->chip_q_count--;
@@ -1246,8 +1287,13 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
     /* 1. LE_Set_Random_Address (0x2005) only if instance provided a random address that differs
      * from chip's current random address. Per BT Core 5.4 §7.8.4, 0x2005 fails with 0x0C
      * (Command Disallowed) while LE scanning is enabled — pause/resume scan around 0x2005
-     * based on actual chip hw_le_scan_on state! */
-    if (s->has_addr && (!e->hw_rand_addr_valid || memcmp(e->hw_rand_addr, s->addr, 6u) != 0)) {
+     * based on actual chip hw_le_scan_on state! It is also refused while a connection is being
+     * initiated (0x200D/0x2043): the slot then goes out with the address the chip holds. */
+    const bool addr_differs = s->has_addr &&
+        (!e->hw_rand_addr_valid || memcmp(e->hw_rand_addr, s->addr, 6u) != 0);
+    if (addr_differs && e->le_conn_creating) {
+        e->madv_addr_wait = 1u;
+    } else if (addr_differs) {
         if (e->hw_le_scan_on) {
             const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };
             (void)opd_bt_push_chip_cmd(e, scan_off, sizeof(scan_off));
@@ -1255,8 +1301,6 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
         uint8_t cmd[10] = { 0x01u, 0x05u, 0x20u, 0x06u };
         memcpy(cmd + 4u, s->addr, 6u);
         (void)opd_bt_push_chip_cmd(e, cmd, sizeof(cmd));
-        memcpy(e->hw_rand_addr, s->addr, 6u);
-        e->hw_rand_addr_valid = 1u;
         if (e->hw_le_scan_on) {
             const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
             (void)opd_bt_push_chip_cmd(e, scan_on, sizeof(scan_on));
@@ -1271,7 +1315,7 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
     prm[4] = (uint8_t)minInt;       prm[5] = (uint8_t)(minInt >> 8);
     prm[6] = (uint8_t)maxInt;       prm[7] = (uint8_t)(maxInt >> 8);
     prm[8] = (s->adv_type <= 3u) ? s->adv_type : 0x03u; /* default ADV_NONCONN_IND for Continuity */
-    prm[9] = (s->has_addr && e->hw_rand_addr_valid) ? 0x01u : 0x00u; /* own_addr_type = random if set */
+    prm[9] = s->has_addr ? 0x01u : 0x00u; /* own_addr_type: a slot with an address never uses the public one */
     prm[17] = (s->chan_map & 0x07u) ? (uint8_t)(s->chan_map & 0x07u) : 0x07u;
     prm[18] = 0x00u;
     (void)opd_bt_push_chip_cmd(e, prm, sizeof(prm));
@@ -1301,20 +1345,28 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
     e->madv_active_idx = (uint8_t)slot_idx;
 }
 
+/* A slot with its own address cannot go out while a connection is being initiated and the
+ * chip holds no random address. */
+static inline bool opd_bt_madv_usable(const OpdBtEngine *e, const OpdBtMultiAdvSlot *s) {
+    return s->used && s->enabled && (!s->has_addr || e->hw_rand_addr_valid || !e->le_conn_creating);
+}
+
 static inline void opd_bt_madv_tick(OpdBtEngine *e, uint32_t now_ms) {
     if (!e || e->chip_q_count > 0u || e->host_cmd_inflight_cnt > 0u || e->intern_inflight_op != 0u) return;
     if (e->madv_disabled) {
         if (e->hw_adv_on) opd_bt_madv_program_slot(e, -1);
         return;
     }
-    if (e->le_conn_creating) return;
     uint32_t enCnt = 0u;
     for (uint32_t i = 0; i < OPD_BT_MULTI_ADV_MAX; ++i) {
         if (e->madv[i].used && e->madv[i].enabled) enCnt++;
     }
     bool rotate = (enCnt > 1u && (uint32_t)(now_ms - e->madv_last_rot_ms) >= OPD_BT_ADV_ROTATE_MS);
-    if (!e->madv_dirty && !rotate) return;
+    bool addr_due = (e->madv_addr_wait && !e->le_conn_creating &&
+                     (uint32_t)(now_ms - e->madv_last_rot_ms) >= OPD_BT_ADV_ROTATE_MS);
+    if (!e->madv_dirty && !rotate && !addr_due) return;
     e->madv_dirty = 0u;
+    e->madv_addr_wait = 0u;
     e->madv_last_rot_ms = now_ms;
     if (enCnt == 0u) {
         opd_bt_madv_program_slot(e, -1);
@@ -1324,11 +1376,12 @@ static inline void opd_bt_madv_tick(OpdBtEngine *e, uint32_t now_ms) {
     uint32_t start = rotate ? ((uint32_t)(e->madv_active_idx + 1u) % OPD_BT_MULTI_ADV_MAX) : (uint32_t)e->madv_active_idx;
     for (uint32_t k = 0; k < OPD_BT_MULTI_ADV_MAX; ++k) {
         uint32_t idx = (start + k) % OPD_BT_MULTI_ADV_MAX;
-        if (e->madv[idx].used && e->madv[idx].enabled) {
+        if (opd_bt_madv_usable(e, &e->madv[idx])) {
             pick = (int)idx;
             break;
         }
     }
+    if (pick < 0) e->madv_addr_wait = 1u;
     opd_bt_madv_program_slot(e, pick);
 }
 
@@ -1524,8 +1577,7 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
         } else if (op == 0x200au && n >= 5u) {
             e->hw_adv_on = (p[4] != 0u) ? 1u : 0u;
         } else if (op == 0x2005u && n >= 10u) {
-            memcpy(e->hw_rand_addr, p + 4u, 6u);
-            e->hw_rand_addr_valid = 1u;
+            memcpy(e->rand_addr_tx, p + 4u, 6u);
         } else if (op == 0x0c26u && n >= 6u) { /* Write_Voice_Setting */
             e->sco_last_voice_setting = opd_bt_rd16(p + 4u);
         } else if (op == 0x0c2fu && n >= 5u) { /* Write_Synchronous_Flow_Control_Enable */
@@ -1594,7 +1646,8 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
 
         /* Track LE handles (add on LE Conn Complete; evict on BR/EDR Conn Complete or Disconnect) */
         if (p[1] == 0x3eu && n >= 7u && (p[3] == 0x01u || p[3] == 0x0au || p[3] == 0x29u)) {
-            e->le_conn_creating = false;
+            /* A peer connecting to our advertising (status 0, role 1) leaves our own 0x200D/0x2043 pending */
+            if (p[4] != 0u || n < 8u || p[7] == 0x00u) e->le_conn_creating = false;
             uint16_t hdl = opd_bt_rd16(p + 5u) & 0x0fffu;
             if (p[4] == 0u) opd_bt_track_le_handle(e, hdl, true);
             e->conn_evts++;
@@ -1648,8 +1701,9 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                     if (e->intern_pending_scan_en != 0u || st != 0x00u) {
                         e->madv_scan_paused = 0u;
                     }
-                } else if (op == 0x2005u && st != 0x00u) {
-                    e->hw_rand_addr_valid = 0u;
+                } else if (op == 0x2005u) {
+                    opd_bt_rand_addr_result(e, st);
+                    if (st != 0x00u) opd_bt_madv_addr_failed(e);
                 }
                 if (st == 0x00u) e->madv_cc_ok++;
                 else {
@@ -1667,6 +1721,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 e->host_scan_q_cnt--;
                 if (st == 0x00u) e->hw_le_scan_on = en;
             }
+            if (op == 0x2005u) opd_bt_rand_addr_result(e, st);
             if (op == 0x0c03u && st == 0u) {
                 opd_bt_engine_clear_links(e);
             }

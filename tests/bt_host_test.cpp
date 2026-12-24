@@ -786,14 +786,17 @@ void test_hci_scan_serialization_bug3() {
     opd_bt_process_chip_pkt(&e, fcCc2, sizeof(fcCc2), 401u, EmitLog::emit, &host);
     assert(e.intern_inflight_op == 0u && host.pkts.empty());
 
-    // 6. Internal 0x2005 CC failure invalidates hw_rand_addr_valid so next rotation retries
+    // 6. A refused internal 0x2005 leaves the confirmed address in place and asks for a retry
+    const uint8_t held[6] = { 9, 9, 9, 9, 9, 9 };
     e.hw_rand_addr_valid = 1u;
+    memcpy(e.hw_rand_addr, held, 6u);
     uint8_t randCmd[10] = { 0x01, 0x05, 0x20, 0x06, 1, 2, 3, 4, 5, 6 };
     assert(opd_bt_push_chip_cmd(&e, randCmd, sizeof(randCmd)));
     assert(opd_bt_pop_chip_cmd(&e, 500u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2005u);
     uint8_t addrFailCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x05, 0x20, 0x0c };
     opd_bt_process_chip_pkt(&e, addrFailCc, sizeof(addrFailCc), 501u, EmitLog::emit, &host);
-    assert(e.hw_rand_addr_valid == 0u && e.intern_inflight_op == 0u);
+    assert(e.hw_rand_addr_valid == 1u && memcmp(e.hw_rand_addr, held, 6u) == 0);
+    assert(e.madv_addr_wait == 1u && e.intern_inflight_op == 0u);
 }
 
 // Simulated controller for the bring-up retry loop. Status values are the ones an OPD2515 on
@@ -849,6 +852,134 @@ void test_rampatch_container_retry() {
     }
 }
 
+// Ticks the engine at `t` and answers every queued internal command. `st2005` is the chip's
+// answer to 0x2005. Returns the commands the chip received.
+std::vector<std::vector<uint8_t>> run_madv(OpdBtEngine &e, EmitLog &host, uint32_t t, uint8_t st2005 = 0u) {
+    std::vector<std::vector<uint8_t>> out;
+    opd_bt_engine_tick(&e, t, EmitLog::emit, &host);
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t len = 0u;
+    while (opd_bt_pop_chip_cmd(&e, t, cmd, &len)) {
+        out.emplace_back(cmd, cmd + len);
+        const uint8_t st = opd_bt_rd16(cmd + 1u) == 0x2005u ? st2005 : 0u;
+        uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], st };
+        opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t, EmitLog::emit, &host);
+    }
+    return out;
+}
+
+const std::vector<uint8_t> *find_op(const std::vector<std::vector<uint8_t>> &v, uint16_t op) {
+    for (const auto &p : v) {
+        if (opd_bt_rd16(p.data() + 1u) == op) return &p;
+    }
+    return nullptr;
+}
+
+// Enables instance `inst` with a random address ending in `tag` and payload byte `tag`.
+void madv_enable(OpdBtEngine &e, EmitLog &host, uint8_t inst, uint8_t tag) {
+    uint8_t ad[11] = { 0x01, 0x4e, 0xfd, 0x07, inst, tag, tag, tag, tag, tag, 0xc1 };
+    uint8_t dt[7] = { 0x01, 0x4b, 0xfd, 0x03, inst, 1u, tag };
+    uint8_t en[6] = { 0x01, 0x4d, 0xfd, 0x02, inst, 1u };
+    assert(!opd_bt_process_host_pkt(&e, ad, sizeof(ad), 0u, EmitLog::emit, &host));
+    assert(!opd_bt_process_host_pkt(&e, dt, sizeof(dt), 0u, EmitLog::emit, &host));
+    assert(!opd_bt_process_host_pkt(&e, en, sizeof(en), 0u, EmitLog::emit, &host));
+}
+
+void start_conn_wait(OpdBtEngine &e, EmitLog &host, uint32_t t) {
+    uint8_t conn[29] = { 0x01, 0x0d, 0x20, 0x19 };
+    assert(opd_bt_process_host_pkt(&e, conn, sizeof(conn), t, EmitLog::emit, &host));
+    uint8_t cs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20 };
+    opd_bt_process_chip_pkt(&e, cs, sizeof(cs), t, EmitLog::emit, &host);
+    assert(e.le_conn_creating);
+}
+
+void test_madv_during_conn_wait() {
+    EmitLog host;
+    uint8_t cancelled[22] = { 0x04, 0x3e, 0x13, 0x01, 0x02 };
+
+    // 1. Two slots keep rotating while 0x200D is pending: payloads change, 0x2005 is never sent
+    //    and the address in use stays the confirmed random one.
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    madv_enable(e, host, 1u, 0x11u);
+    auto v = run_madv(e, host, 1000u);
+    assert(find_op(v, 0x2005u) && (*find_op(v, 0x2008u))[5] == 0x11u && e.hw_rand_addr[0] == 0x11u);
+    start_conn_wait(e, host, 1001u);
+    madv_enable(e, host, 2u, 0x22u);
+    bool seen11 = false, seen22 = false;
+    for (uint32_t t = 1500u; t < 4000u; t += 100u) {
+        v = run_madv(e, host, t);
+        assert(!find_op(v, 0x2005u));
+        if (v.empty()) continue;
+        assert((*find_op(v, 0x2006u))[9] == 0x01u);
+        const uint8_t tag = (*find_op(v, 0x2008u))[5];
+        seen11 |= (tag == 0x11u);
+        seen22 |= (tag == 0x22u);
+    }
+    assert(seen11 && seen22 && e.hw_rand_addr[0] == 0x11u);
+
+    // A peer connecting to us (role 1) does not end our own connection attempt
+    uint8_t incoming[22] = { 0x04, 0x3e, 0x13, 0x01, 0x00, 0x45, 0x00, 0x01 };
+    opd_bt_process_chip_pkt(&e, incoming, sizeof(incoming), 4000u, EmitLog::emit, &host);
+    assert(e.le_conn_creating);
+
+    // 2. Once the wait ends, the slot's own address is programmed
+    uint8_t off1[6] = { 0x01, 0x4d, 0xfd, 0x02, 1u, 0u };
+    assert(!opd_bt_process_host_pkt(&e, off1, sizeof(off1), 4001u, EmitLog::emit, &host));
+    v = run_madv(e, host, 4002u);
+    assert(!find_op(v, 0x2005u) && (*find_op(v, 0x2008u))[5] == 0x22u);
+    assert(run_madv(e, host, 5000u).empty()); // a single slot is not reprogrammed over and over
+    opd_bt_process_chip_pkt(&e, cancelled, sizeof(cancelled), 5001u, EmitLog::emit, &host);
+    assert(!e.le_conn_creating);
+    v = run_madv(e, host, 5002u);
+    assert(find_op(v, 0x2005u) && (*find_op(v, 0x2005u))[4] == 0x22u && e.hw_rand_addr[0] == 0x22u);
+
+    // 3. No random address in the chip yet: a slot with an address is held back, a slot without
+    //    one still goes out, and the held one follows after the wait.
+    opd_bt_engine_init(&e);
+    start_conn_wait(e, host, 100u);
+    madv_enable(e, host, 1u, 0x33u);
+    v = run_madv(e, host, 500u);
+    assert(!find_op(v, 0x2006u) && !find_op(v, 0x2005u) && e.hw_adv_on == 0u);
+    uint8_t en2[6] = { 0x01, 0x4d, 0xfd, 0x02, 2u, 1u };
+    assert(!opd_bt_process_host_pkt(&e, en2, sizeof(en2), 501u, EmitLog::emit, &host));
+    v = run_madv(e, host, 502u);
+    assert((*find_op(v, 0x2006u))[9] == 0x00u && !find_op(v, 0x2005u));
+    opd_bt_process_chip_pkt(&e, cancelled, sizeof(cancelled), 1000u, EmitLog::emit, &host);
+    v = run_madv(e, host, 1001u);
+    assert(find_op(v, 0x2005u) && (*find_op(v, 0x2006u))[9] == 0x01u);
+
+    // 4. 0x200D goes out between queueing and sending 0x2005: it is dropped together with the
+    //    advertising that relied on it.
+    opd_bt_engine_init(&e);
+    madv_enable(e, host, 1u, 0x44u);
+    opd_bt_engine_tick(&e, 1000u, EmitLog::emit, &host);
+    assert(e.chip_q_count > 0u);
+    start_conn_wait(e, host, 1001u);
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t len = 0u;
+    assert(!opd_bt_pop_chip_cmd(&e, 1002u, cmd, &len) && e.hw_adv_on == 0u && !e.hw_rand_addr_valid);
+    //    With a confirmed address the advertising survives and keeps using it.
+    opd_bt_engine_init(&e);
+    madv_enable(e, host, 1u, 0x55u);
+    (void)run_madv(e, host, 1000u);
+    madv_enable(e, host, 1u, 0x66u);
+    opd_bt_engine_tick(&e, 1100u, EmitLog::emit, &host);
+    start_conn_wait(e, host, 1101u);
+    v = run_madv(e, host, 1102u);
+    assert(!find_op(v, 0x2005u) && (*find_op(v, 0x2008u))[5] == 0x66u && e.hw_adv_on == 1u);
+    assert(e.hw_rand_addr[0] == 0x55u);
+
+    // 5. A refused 0x2005 without a confirmed address: nothing is advertised, and it is retried
+    opd_bt_engine_init(&e);
+    madv_enable(e, host, 1u, 0x77u);
+    v = run_madv(e, host, 1000u, 0x0cu);
+    assert(find_op(v, 0x2005u) && !find_op(v, 0x2006u) && e.hw_adv_on == 0u);
+    assert(run_madv(e, host, 1100u).empty());
+    v = run_madv(e, host, 1400u);
+    assert(find_op(v, 0x2005u) && find_op(v, 0x200au) && e.hw_rand_addr[0] == 0x77u && e.hw_adv_on == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -864,6 +995,7 @@ int main() {
     test_sco_hfp_telemetry();
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
+    test_madv_during_conn_wait();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }
