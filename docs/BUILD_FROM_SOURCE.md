@@ -249,7 +249,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
     --sign-key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
-  `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。 源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
+  `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 
 ---
 

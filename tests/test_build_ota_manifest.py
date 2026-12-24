@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,6 +106,28 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(source["source_tarball_size"], archive.stat().st_size)
         self.assertEqual(source["source_tarball_sha256"], bom.sha256_file(archive))
         self.assertEqual(sign.call_args.args[0], manifest_path.read_bytes())
+
+    def test_relative_output_uses_caller_directory(self) -> None:
+        caller = self.root / "caller"
+        (caller / "out").mkdir(parents=True)
+        temp_directory = tempfile.TemporaryDirectory
+
+        @contextmanager
+        def legacy_temp_directory(*args, **kwargs):
+            # Python <3.12 could return a relative temp path for a relative dir.
+            with temp_directory(*args, **kwargs) as td:
+                directory = kwargs.get("dir")
+                yield os.path.relpath(td) if directory is not None and not Path(directory).is_absolute() else td
+
+        cwd = Path.cwd()
+        try:
+            os.chdir(caller)
+            with patch.object(bom.tempfile, "TemporaryDirectory", side_effect=legacy_temp_directory):
+                bom.pack_compliant_source_tarball(self.repo, Path("out/source.tar.gz"))
+        finally:
+            os.chdir(cwd)
+        self.assertIn("LICENSE", self.read_archive(caller / "out/source.tar.gz"))
+        self.assertFalse((self.repo / "out").exists())
 
     def test_committed_forbidden_blob_still_rejected(self) -> None:
         # Synthetic bytes in a temporary repo only; no firmware is used.

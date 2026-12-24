@@ -188,7 +188,7 @@ def pack_compliant_source_tarball(
     # git archive reads the same immutable commit, including committed modes.
     # It does not pick up locally edited, staged, deleted or untracked files.
     with tempfile.TemporaryDirectory(prefix=".opd-source-", dir=out_tar.parent) as td:
-        archive = Path(td) / out_tar.name
+        archive = Path(td).resolve() / out_tar.name
         subprocess.run(
             ["git", "-C", str(repo_root), "archive", "--format=tar.gz",
              f"--output={archive}", commit, "--", ".",
