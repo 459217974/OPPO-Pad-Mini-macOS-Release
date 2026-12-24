@@ -999,6 +999,7 @@ struct ChipModel {
     uint32_t cancel_ms = 225u;
     bool lose_cancel_event = false;
     std::map<uint16_t, std::deque<int>> faults;  // next answers to an opcode, 0 = normal
+    std::map<uint16_t, uint32_t> answer_ms;      // answer time of an opcode, default 1 ms
     std::map<uint16_t, int> always;              // answer to every such opcode
     std::vector<std::vector<uint8_t>> log;
     std::deque<std::pair<uint32_t, std::vector<uint8_t>>> out;
@@ -1081,7 +1082,7 @@ struct ChipModel {
         }
         const uint8_t st = (f > 0) ? (uint8_t)f : (f == kIgnored ? (uint8_t)0u : run(c, t));
         if (f == kLost || f == kIgnored) return;
-        const uint32_t at = t + (f == kLate ? 700u : 1u);
+        const uint32_t at = t + (f == kLate ? 700u : (answer_ms.count(op) ? answer_ms[op] : 1u));
         if (op == 0x200du || op == 0x2043u) out.push_back({ at, { 0x04, 0x0f, 0x04, st, 0x01, c[1], c[2] } });
         else out.push_back({ at, { 0x04, 0x0e, 0x04, 0x01, c[1], c[2], st } });
     }
@@ -1124,6 +1125,8 @@ struct Rig {
         if (opd_bt_pop_chip_cmd(&e, t, cmd, &len)) chip.receive({ cmd, cmd + len }, t);
         held = opd_bt_host_cmd_deferred(&e) ? held + 1u : 0u;
         if (held > max_held) max_held = held;
+        // An entry the chip would only recognize by its private address is never active
+        for (const auto &p : chip.peers) assert(p.dev_mode || !chip.res);
         ++t;
     }
     void run(uint32_t ms) { while (ms-- > 0u) step(); }
@@ -1199,8 +1202,6 @@ struct Rig {
         run(5u);
         assert(to_send.empty() && host_cc(0x2007u) == 0);
         if (radio_was_busy) assert(chip.scan && chip.init && chip.adv && e.hw_le_scan_on && e.le_conn_creating);
-        // An entry the chip would only recognize by its private address never stays active
-        for (const auto &p : chip.peers) assert(p.dev_mode || !chip.res);
     }
 };
 
@@ -1394,6 +1395,25 @@ void test_rlist_failures_release_host() {
         p.expect_released(true);
     }
 
+    // The work runs out of time while the chip still owes the answer to 0x2027: resolution is not
+    // turned on around the new entry, whether the answer comes or not (checked in every step)
+    for (int st : { 0, kLost }) {
+        Rig w;
+        w.add_irk(0x01u);
+        w.run(100u);
+        w.busy_radio();
+        w.chip.cancel_ms = 270u;
+        w.chip.faults[0x200cu] = { kIgnored, kIgnored };
+        w.chip.faults[0x2027u] = { st };
+        w.chip.answer_ms[0x2027u] = 60u;
+        w.add_irk(0x02u);
+        w.run(1700u);
+        assert(w.sent(0x2027u) == 1u && w.e.txn_fails == 1u);
+        w.run(6000u);
+        assert(w.has_peer(0x01u) && w.has_peer(0x02u) && w.chip.res);
+        w.expect_released(true);
+    }
+
     // And if it cannot be taken out either, resolution stays off: nobody is locked out
     Rig n;
     n.busy_radio();
@@ -1563,6 +1583,88 @@ void test_host_rand_addr_deferral() {
     assert(d.host_cc(0x2005u) == 0x0c && d.sent(0x200cu) == 1u);
 }
 
+// Paused activities the chip does not take back at once, or that ended on their own meanwhile
+void test_paused_radio_state() {
+    const std::vector<uint8_t> scan_on = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+    const std::vector<uint8_t> scan_off = { 0x01, 0x0c, 0x20, 0x02, 0x00, 0x00 };
+    const std::vector<uint8_t> adv_on = { 0x01, 0x0a, 0x20, 0x01, 0x01 };
+
+    // 1. Scanning was resumed but the answer got lost: the host's "scan off" still reaches the chip
+    Rig a;
+    a.send(scan_on);
+    a.run(10u);
+    a.chip.faults[0x200cu] = { 0, kLost };
+    a.add_irk(0x01u);
+    a.run(600u);
+    assert(a.e.txn.state == OPD_BT_TXN_IDLE);
+    a.send(scan_off);
+    a.run(2000u);
+    assert(!a.chip.scan && a.host_cc(0x200cu) == 0);
+    a.expect_released(false);
+
+    // 2. A Multi-Adv address change pauses the scan and resuming it fails: it is taken up again
+    for (int st : { 0x0c, 0x1f, kIgnored }) {
+        Rig b;
+        b.send(scan_on);
+        b.run(10u);
+        b.chip.faults[0x200cu] = { 0, st };
+        madv_enable(b.e, b.host, 1u, 0x11u);
+        b.run(3000u);
+        assert(b.chip.addr[0] == 0x11u && b.chip.adv && b.chip.scan && b.e.hw_le_scan_on);
+        b.expect_released(false);
+    }
+
+    // 3. The host's own advertising is taken up again when resuming it fails, unless the host
+    //    turned it off by then
+    for (int st : { 0x0c, 0x1f, kIgnored }) {
+        for (bool stop : { false, true }) {
+            Rig c;
+            c.send(adv_on);
+            c.run(10u);
+            c.chip.faults[0x200au] = { 0, st, st };
+            c.add_irk(0x01u);
+            c.run(700u);
+            assert(c.has_peer(0x01u) && !c.chip.adv);
+            if (stop) c.send({ 0x01, 0x0a, 0x20, 0x01, 0x00 });
+            c.run(5000u);
+            assert(c.chip.adv == !stop);
+            c.expect_released(false);
+        }
+    }
+
+    // 4. A peer connected to the host's advertising, or the chip refused it: nothing to resume
+    for (bool refused : { false, true }) {
+        Rig d;
+        if (refused) d.chip.faults[0x200au] = { 0x0c };
+        d.send(adv_on);
+        d.run(10u);
+        if (!refused) {
+            d.chip.adv = false; // advertising ends with the connection
+            d.chip.out.push_back({ d.t, { 0x04, 0x3e, 0x07, 0x0a, 0x00, 0x45, 0x00, 0x01, 0x00, 0x00 } });
+            d.run(5u);
+        }
+        d.add_irk(0x01u);
+        d.run(3000u);
+        assert(d.has_peer(0x01u) && !d.chip.adv);
+        d.expect_released(false);
+    }
+
+    // 5. The only Multi-Adv slot fails to start again after an update, with a connection pending
+    for (int st : { 0x0c, 0x1f, kIgnored }) {
+        Rig f;
+        f.busy_radio();
+        f.chip.faults[0x200au] = { 0, st, st };
+        f.add_irk(0x01u);
+        f.run(800u);
+        assert(f.has_peer(0x01u) && !f.chip.adv);
+        f.run(5000u);
+        f.expect_released(true);
+        const size_t n = f.sent(0x200au);
+        f.run(3000u);
+        assert(f.sent(0x200au) == n);
+    }
+}
+
 // Random answers to everything, with the host busy at the same time. kLate is left out: when the
 // same opcode is sent again before the old answer arrives, HCI cannot tell the two answers apart.
 void test_txn_random_faults() {
@@ -1571,7 +1673,7 @@ void test_txn_random_faults() {
         seed = seed * 1103515245u + 12345u;
         return (seed >> 16) % n;
     };
-    const uint16_t ops[] = { 0x2005u, 0x200cu, 0x200eu, 0x2027u, 0x2028u, 0x2029u, 0x202du, 0x204eu, 0x2043u };
+    const uint16_t ops[] = { 0x2005u, 0x200cu, 0x200eu, 0x2027u, 0x2028u, 0x2029u, 0x202du, 0x204eu, 0x2043u, 0x200au };
     const int sts[] = { 0, 0x01, 0x07, 0x0c, 0x12, kLost, kIgnored };
     for (int round = 0; round < 150; ++round) {
         Rig r;
@@ -1579,7 +1681,7 @@ void test_txn_random_faults() {
         const bool busy = rnd(2u) != 0u;
         if (busy) r.busy_radio();
         for (int k = 0; k < 40; ++k) {
-            const uint16_t op = ops[rnd(9u)];
+            const uint16_t op = ops[rnd(10u)];
             const int st = sts[rnd(7u)];
             // 0x0C for 0x2043 means "already initiating": only the model itself can say that truthfully
             if (op != 0x2043u || st != 0x0c) r.chip.faults[op].push_back(st);
@@ -1614,6 +1716,7 @@ int main() {
     test_rlist_updates();
     test_rlist_selection();
     test_rlist_failures_release_host();
+    test_paused_radio_state();
     test_host_rand_addr_deferral();
     test_txn_random_faults();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");

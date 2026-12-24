@@ -742,6 +742,8 @@ typedef struct {
     /* These outlive the transaction until they are settled */
     uint8_t  cancel_owed;  /* our 0x200E still owes a Connection Complete with status 0x02 */
     uint8_t  scan_resume;  /* scanning paused, not resumed yet */
+    uint8_t  adv_resume;   /* the host's own advertising paused, not resumed yet */
+    uint8_t  adv_on_sent;  /* the 0x200A that resumes it is under way */
     uint8_t  rearm;        /* the host's 0x200D/0x2043 was cancelled, not sent again yet */
     uint8_t  addr[6];      /* host 0x2005 parameter */
     uint32_t start_ms;
@@ -861,6 +863,7 @@ typedef struct {
     uint8_t           hw_rand_addr[6];     /* random address the chip holds */
     uint8_t           rand_addr_tx[6];     /* address of the last 0x2005 sent, not confirmed yet */
     uint8_t           madv_addr_wait;      /* a slot still waits for its own address */
+    uint8_t           madv_retry;          /* turning Multi-Adv on or off failed: program it again */
     uint8_t           madv_hold;           /* the host just set its address: no slot may replace it yet */
     uint8_t           madv_dirty;
     uint8_t           madv_active_idx;
@@ -944,6 +947,7 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->hw_rand_addr_valid = 0u;
     memset(e->hw_rand_addr, 0, sizeof(e->hw_rand_addr));
     e->madv_addr_wait = 0u;
+    e->madv_retry = 0u;
     e->madv_hold = 0u;
     e->madv_dirty = 0u;
     e->intern_inflight_op = 0u;
@@ -1710,14 +1714,23 @@ static inline void opd_bt_intern_result(OpdBtEngine *e, uint16_t op, uint8_t st,
     const bool work = (t->state == OPD_BT_TXN_WORK);
     bool rl = false;
     if (op == 0x200cu) {
+        /* Without an answer the scan may be running: count it as on, so that it can be turned off */
         if (ok) e->hw_le_scan_on = e->intern_pending_scan_en;
+        else if (st == OPD_BT_ST_TIMEOUT) e->hw_le_scan_on = 1u;
         if (e->intern_pending_scan_en != 0u || !ok) e->madv_scan_paused = 0u;
-        if (ok && e->intern_pending_scan_en != 0u) t->scan_resume = 0u;
+        if (e->intern_pending_scan_en != 0u) t->scan_resume = (!ok && e->host_le_scan_on) ? 1u : 0u;
         if (!ok && work) opd_bt_txn_retry(t, now_ms);
     } else if (op == 0x200au) {
-        if (!ok && work) {
+        if (t->adv_on_sent) {
+            t->adv_on_sent = 0u;
+            if (ok) t->adv_resume = 0u;
+            else e->hw_adv_on = (st == OPD_BT_ST_TIMEOUT) ? 1u : 0u;
+        } else if (!ok && work) {
             e->hw_adv_on = 1u;
             opd_bt_txn_retry(t, now_ms);
+        } else if (!ok && !e->host_adv_on) {
+            e->hw_adv_on = 1u; /* it may be running: turn it off before the next try */
+            e->madv_retry = 1u;
         }
     } else if (op == 0x2005u) {
         opd_bt_rand_addr_result(e, st);
@@ -1834,6 +1847,7 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
 
 static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
     e->host_adv_on = 0u;
+    e->txn.adv_resume = 0u;
     if (e->hw_adv_on) {
         const uint8_t dis[5] = { 0x01u, 0x0au, 0x20u, 0x01u, 0x00u };
         (void)opd_bt_push_chip_cmd(e, dis, sizeof(dis));
@@ -1909,7 +1923,7 @@ static inline uint8_t opd_bt_txn_todo(const OpdBtEngine *e) {
     const OpdBtTxn *t = &e->txn;
     uint8_t todo = 0u;
     if (opd_bt_rlist_res_wanted(e) && e->hw_res_en != 1u) todo |= OPD_BT_TODO_RES;
-    if (t->adv_off && e->host_adv_on) todo |= OPD_BT_TODO_ADV;
+    if (t->adv_resume && e->host_adv_on) todo |= OPD_BT_TODO_ADV;
     if (t->scan_resume && e->host_le_scan_on) todo |= OPD_BT_TODO_SCAN;
     if (t->rearm) todo |= OPD_BT_TODO_CONN;
     return todo;
@@ -1930,7 +1944,8 @@ static inline void opd_bt_txn_begin(OpdBtEngine *e, uint8_t state, uint8_t kind,
  * The only way out of a transaction, whether it worked, failed, timed out or found a feature
  * missing. From WORK it answers a host 0x2005 that is still open and moves on to RESUME; when
  * nothing is left to resume, or the total time is up, it goes IDLE and host commands flow again.
- * Scanning and the pending connection stay marked until the chip takes them back.
+ * Scanning, the host's advertising and the pending connection stay marked until the chip takes
+ * them back.
  */
 static inline void opd_bt_txn_end(OpdBtEngine *e, bool ok, uint32_t now_ms, OpdBtEmitFn emit, void *ctx) {
     OpdBtTxn *t = &e->txn;
@@ -1971,7 +1986,7 @@ static inline void opd_bt_txn_end(OpdBtEngine *e, bool ok, uint32_t now_ms, OpdB
         }
     }
     if (!e->host_le_scan_on) t->scan_resume = 0u;
-    if (t->scan_resume || t->rearm) opd_bt_txn_wait(t, now_ms, OPD_BT_TXN_RETRY_MS);
+    if (t->scan_resume || t->adv_resume || t->rearm) opd_bt_txn_wait(t, now_ms, OPD_BT_TXN_RETRY_MS);
 }
 
 /* RESUME: send back one paused activity per call. */
@@ -1980,13 +1995,15 @@ static inline void opd_bt_txn_resume_step(OpdBtEngine *e, uint32_t now_ms, OpdBt
     if (t->todo & OPD_BT_TODO_RES) {
         const uint8_t res_on[5] = { 0x01u, 0x2du, 0x20u, 0x01u, 0x01u };
         t->todo &= (uint8_t)~OPD_BT_TODO_RES;
+        /* An edit that was still under way when the work ended may have changed the list */
+        if (!opd_bt_rlist_res_wanted(e)) return;
         t->res_arg = 1u;
         (void)opd_bt_push_chip_cmd(e, res_on, sizeof(res_on));
     } else if (t->todo & OPD_BT_TODO_ADV) {
         const uint8_t adv_on[5] = { 0x01u, 0x0au, 0x20u, 0x01u, 0x01u };
         t->todo &= (uint8_t)~OPD_BT_TODO_ADV;
         e->hw_adv_on = 1u;
-        (void)opd_bt_push_chip_cmd(e, adv_on, sizeof(adv_on));
+        t->adv_on_sent = opd_bt_push_chip_cmd(e, adv_on, sizeof(adv_on)) ? 1u : 0u;
     } else if (t->todo & OPD_BT_TODO_SCAN) {
         const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
         t->todo &= (uint8_t)~OPD_BT_TODO_SCAN;
@@ -2016,6 +2033,7 @@ static inline void opd_bt_txn_work_step(OpdBtEngine *e, uint32_t now_ms, OpdBtEm
         if (opd_bt_push_chip_cmd(e, adv_off, sizeof(adv_off))) {
             e->hw_adv_on = 0u;
             t->adv_off = 1u;
+            t->adv_resume = e->host_adv_on;
         }
         return;
     }
@@ -2085,7 +2103,7 @@ static inline void opd_bt_txn_tick(OpdBtEngine *e, uint32_t now_ms, OpdBtEmitFn 
                                opd_bt_elapsed(now_ms, e->rlist_dirty_ms) >= OPD_BT_RLIST_SETTLE_MS)) {
             t->cancel_owed = 0u;
             opd_bt_txn_begin(e, OPD_BT_TXN_WORK, OPD_BT_TXN_RLIST, now_ms);
-        } else if (t->scan_resume || t->rearm) {
+        } else if (t->scan_resume || t->adv_resume || t->rearm) {
             opd_bt_txn_begin(e, OPD_BT_TXN_RESUME, OPD_BT_TXN_NONE, now_ms);
         } else {
             return;
@@ -2118,8 +2136,10 @@ static inline void opd_bt_madv_tick(OpdBtEngine *e, uint32_t now_ms) {
     bool rotate = (enCnt > 1u && (uint32_t)(now_ms - e->madv_last_rot_ms) >= OPD_BT_ADV_ROTATE_MS);
     bool addr_due = (e->madv_addr_wait && !e->le_conn_creating &&
                      (uint32_t)(now_ms - e->madv_last_rot_ms) >= OPD_BT_ADV_ROTATE_MS);
-    if (!e->madv_dirty && !rotate && !addr_due) return;
+    bool retry_due = (e->madv_retry && (uint32_t)(now_ms - e->madv_last_rot_ms) >= OPD_BT_TXN_RETRY_MS);
+    if (!e->madv_dirty && !rotate && !addr_due && !retry_due) return;
     e->madv_dirty = 0u;
+    e->madv_retry = 0u;
     e->madv_addr_wait = 0u;
     e->madv_last_rot_ms = now_ms;
     if (enCnt == 0u) {
@@ -2357,6 +2377,8 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
         } else if (op == 0x200au && n >= 5u) {
             e->hw_adv_on = (p[4] != 0u) ? 1u : 0u;
             e->host_adv_on = e->hw_adv_on;
+            e->madv_retry = 0u;
+            e->txn.adv_resume = 0u;
         } else if (op == 0x2005u && n >= 10u) {
             /* Hold it while the radio must be paused first or the host's own 0x200E is not finished.
              * With a connection pending and no cancel, the chip's refusal is the right answer. */
@@ -2445,6 +2467,11 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 /* The host did not cancel anything: keep this from it and send its command again */
                 e->txn.rearm = (ours && e->last_le_conn_len >= 4u) ? 1u : 0u;
                 if (ours) return;
+            } else if (e->host_adv_on) {
+                /* The connection ends the advertising it came in on: there is nothing to resume */
+                e->host_adv_on = 0u;
+                e->hw_adv_on = 0u;
+                e->txn.adv_resume = 0u;
             }
             uint16_t hdl = opd_bt_rd16(p + 5u) & 0x0fffu;
             if (p[4] == 0u) opd_bt_track_le_handle(e, hdl, true);
@@ -2510,6 +2537,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 if (st == 0x00u) e->hw_le_scan_on = en;
             }
             if (op == 0x2005u) opd_bt_rand_addr_result(e, st);
+            if (op == 0x200au && st != 0x00u) e->host_adv_on = 0u;
             if (op == 0x0c03u && st == 0u) {
                 opd_bt_engine_clear_links(e);
             }
