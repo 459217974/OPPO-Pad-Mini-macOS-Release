@@ -13,6 +13,7 @@
 #include <notify.h>
 #include <os/log.h>
 
+#include "OPDDisplayStateRelay.h"
 #include "OPDIdleDisplayMonitor.h"
 #include "OPDIdleDisplayStatus.h"
 #include "OPDIdleDisplayPreferences.h"
@@ -351,10 +352,40 @@ void tick() {
 void settingsChanged(SCDynamicStoreRef, CFArrayRef, void *) {
     schedule();
 }
+
+// The driver decides 40 ms after a black frame, so the relay has a queue that no other work of the daemon holds up.
+dispatch_queue_t gRelayQueue;
+int gRelayToken = NOTIFY_TOKEN_INVALID;
+
+bool relayDisplayState(bool starting) {
+    using namespace opd_display_state;
+    uint64_t policy = 0;
+    if (notify_get_state(gRelayToken, &policy) != NOTIFY_STATUS_OK) return false;
+    int value = valueToWrite(policy, starting);
+    return value == kNothing || sysctlbyname(kSysctl, nullptr, nullptr, &value, sizeof(value)) == 0;
+}
+
+// The driver counts an off only after an on. Its sysctl may appear after the daemon starts, or never on an older kernel.
+void relayFirstState(int triesLeft) {
+    if (relayDisplayState(true) || triesLeft == 0) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), gRelayQueue, ^{ relayFirstState(triesLeft - 1); });
+}
+
+void startDisplayStateRelay() {
+    gRelayQueue = dispatch_queue_create("org.unixnu.opdunlock.display-state",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    dispatch_async(gRelayQueue, ^{
+        const uint32_t rc = notify_register_dispatch(opd_display_state::kPolicyNotification, &gRelayToken, gRelayQueue,
+                                                     ^(int) { relayDisplayState(false); });
+        if (rc == NOTIFY_STATUS_OK) relayFirstState(12);
+        else os_log_error(OS_LOG_DEFAULT, "[idle] no display state from powerd (%u)", rc);
+    });
+}
 } // namespace
 
 void startIdleDisplayMonitor() {
     using namespace opd_unlock_sys;
+    startDisplayStateRelay();
     std::string json;
     // Without a preference, leave early btn idle / sysctl overrides intact.
     struct stat st{};

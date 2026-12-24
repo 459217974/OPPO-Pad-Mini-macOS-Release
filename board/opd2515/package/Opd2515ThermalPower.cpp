@@ -1822,6 +1822,22 @@ static bool sysInstall(bool on, uint32_t maxSec, uint32_t wifi) {
     return true;
 }
 
+// One signal of macOS about the built-in display (opd2515_lpm::MacSignal), in mach time.
+struct MacSignalLog {
+    uint64_t onAt;
+    uint64_t offAt;
+    uint32_t ons;
+    uint32_t offs;
+};
+
+struct BlankRecord {
+    uint64_t at;
+    uint64_t onAt[2], offAt[2]; // WindowServer, powerd
+    uint64_t sinceInputMs;
+    uint32_t action;
+    uint32_t why;
+};
+
 // `kern.opd2515.idle_sleep`
 struct IdleSleep {
     uint32_t mode;
@@ -1829,11 +1845,14 @@ struct IdleSleep {
     uint32_t askedOffs; // of these, turned off because macOS asked for it right after input
     thread_call_t screenOff;
     thread_call_t blank;
-    uint64_t blankAt;   // the blank that waits for a decision, 0 when none does
-    uint64_t macOnAt;   // macOS's latest power requests to the built-in display
-    uint64_t macOffAt;
+    uint64_t blankAt;      // the blank that waits for a decision, 0 when none does
+    MacSignalLog power;    // WindowServer's power requests
+    MacSignalLog display;  // powerd's display state, from kern.opd2515.mac_display
+    int32_t displayState;  // -1 until the first write
+    uint32_t blanks;       // decisions so far; the latest ones are in `log`
+    BlankRecord log[8];
 };
-static IdleSleep gIdle;
+static IdleSleep gIdle = { .displayState = -1 };
 
 static void idleBlankDecide(thread_call_param_t, thread_call_param_t);
 
@@ -1875,13 +1894,35 @@ static uint64_t absToMs(uint64_t abs) {
     return ns / 1000000ULL;
 }
 
+static opd2515_lpm::MacSignal macSignal(const MacSignalLog &s) {
+    return { absToMs(__atomic_load_n(&s.onAt, __ATOMIC_ACQUIRE)), absToMs(__atomic_load_n(&s.offAt, __ATOMIC_ACQUIRE)) };
+}
+
 static opd2515_lpm::BlankAction idleBlankAction(uint64_t blankAt, uint64_t now) {
-    return opd2515_lpm::blankAction(__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE), opd2515_buttons_is_screen_off() != 0,
-                                    __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
-                                    msSince(opd2515_ui_driver_input_abs(), blankAt),
-                                    msSince(opd2515_buttons_screen_on_since(), blankAt), absToMs(now), absToMs(blankAt),
-                                    absToMs(__atomic_load_n(&gIdle.macOnAt, __ATOMIC_ACQUIRE)),
-                                    absToMs(__atomic_load_n(&gIdle.macOffAt, __ATOMIC_ACQUIRE)));
+    const opd2515_lpm::BlankInput in = {
+        .mode = __atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE),
+        .screenOff = opd2515_buttons_is_screen_off() != 0,
+        .noGraphics = __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
+        .sinceInputMs = msSince(opd2515_ui_driver_input_abs(), blankAt),
+        .sinceOnMs = msSince(opd2515_buttons_screen_on_since(), blankAt),
+        .nowMs = absToMs(now),
+        .blankMs = absToMs(blankAt),
+        .power = macSignal(gIdle.power),
+        .display = macSignal(gIdle.display),
+    };
+    const opd2515_lpm::BlankDecision d = opd2515_lpm::blankDecide(in);
+    if (d.action == opd2515_lpm::kBlankWait) return d.action;
+    // For `pm sys status` only: a decision made at the same time on the other thread may mix into the record.
+    BlankRecord &r = gIdle.log[__atomic_fetch_add(&gIdle.blanks, 1u, __ATOMIC_ACQ_REL) % 8u];
+    r.at = blankAt;
+    r.onAt[0] = __atomic_load_n(&gIdle.power.onAt, __ATOMIC_ACQUIRE);
+    r.offAt[0] = __atomic_load_n(&gIdle.power.offAt, __ATOMIC_ACQUIRE);
+    r.onAt[1] = __atomic_load_n(&gIdle.display.onAt, __ATOMIC_ACQUIRE);
+    r.offAt[1] = __atomic_load_n(&gIdle.display.offAt, __ATOMIC_ACQUIRE);
+    r.sinceInputMs = in.sinceInputMs;
+    r.action = d.action;
+    r.why = d.why;
+    return d.action;
 }
 
 // One blank waits at a time; the decision about it covers the blanks that follow within the wait.
@@ -1921,16 +1962,60 @@ extern "C" uint32_t opd2515_idle_sleep_on_blank(void) {
     return action;
 }
 
-// macOS asks the built-in display for power. Runs on WindowServer's thread, which may hold the user client's lock.
-extern "C" void opd2515_idle_sleep_on_power(bool on, bool fromService) {
-    if (!opd2515_lpm::macPowerCounts(on, fromService)) return;
-    __atomic_store_n(on ? &gIdle.macOnAt : &gIdle.macOffAt, mach_absolute_time(), __ATOMIC_SEQ_CST);
-    if (!on && __atomic_load_n(&gIdle.blankAt, __ATOMIC_SEQ_CST) != 0u) (void)thread_call_enter(gIdle.blank);
+static void macSignalRecord(MacSignalLog &s, bool on) {
+    __atomic_store_n(on ? &s.onAt : &s.offAt, mach_absolute_time(), __ATOMIC_RELEASE);
+    __atomic_fetch_add(on ? &s.ons : &s.offs, 1u, __ATOMIC_RELAXED);
+}
+
+// WindowServer asks the built-in display for power, on its own thread, which may hold the user client's lock.
+extern "C" void opd2515_idle_sleep_on_power(bool on) { macSignalRecord(gIdle.power, on); }
+
+// powerd's display state. Only a change is an event: opd-unlockd writes the state again when it starts.
+extern "C" void opd2515_idle_sleep_on_display(bool on) {
+    if (__atomic_exchange_n(&gIdle.displayState, on ? 1 : 0, __ATOMIC_ACQ_REL) != (on ? 1 : 0))
+        macSignalRecord(gIdle.display, on);
+}
+
+extern "C" int32_t opd2515_idle_sleep_display_state(void) {
+    return __atomic_load_n(&gIdle.displayState, __ATOMIC_ACQUIRE);
+}
+
+// Milliseconds from `ref` to the event, negative when the event came first; "never" when there was none.
+static const char *relMs(char (&buf)[24], uint64_t at, uint64_t ref) {
+    if (at == 0u) return "never";
+    const bool before = at < ref;
+    snprintf(buf, sizeof(buf), "%c%llums", before ? '-' : '+',
+             (unsigned long long)(before ? msSince(at, ref) : msSince(ref, at)));
+    return buf;
+}
+
+__attribute__((noinline))
+static void idleBlankPrint(void) {
+    const uint64_t now = mach_absolute_time();
+    const char *const names[2] = { "windowserver", "powerd" };
+    const MacSignalLog *const signals[2] = { &gIdle.power, &gIdle.display };
+    // The ages also show an off that came after the decision about its blank.
+    for (uint32_t i = 0; i < 2u; ++i) {
+        char off[24], on[24];
+        sm8845_usbcon_printf("\r\n[pm] mac %s off=%u last=%s on=%u last=%s\r\n", names[i], signals[i]->offs,
+                             relMs(off, signals[i]->offAt, now), signals[i]->ons, relMs(on, signals[i]->onAt, now));
+    }
+    sm8845_usbcon_printf("\r\n[pm] mac powerd state=%d blanks=%u\r\n", gIdle.displayState, gIdle.blanks);
+    const uint32_t count = __atomic_load_n(&gIdle.blanks, __ATOMIC_ACQUIRE);
+    for (uint32_t i = count > 8u ? count - 8u : 0u; i != count; ++i) {
+        const BlankRecord r = gIdle.log[i % 8u];
+        char a[24], b[24], c[24], d[24];
+        sm8845_usbcon_printf("\r\n[pm] blank #%u %llums ago %s why=%s input=-%llums ws_off=%s ws_on=%s pd_off=%s pd_on=%s\r\n",
+                             i + 1u, (unsigned long long)msSince(r.at, now), opd2515_lpm::blankActionName(r.action),
+                             opd2515_lpm::blankWhyName(r.why), (unsigned long long)r.sinceInputMs, relMs(a, r.offAt[0], r.at),
+                             relMs(b, r.onAt[0], r.at), relMs(c, r.offAt[1], r.at), relMs(d, r.onAt[1], r.at));
+    }
 }
 
 static void sysPrint(bool on) {
     sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u screen_offs=%u asked_offs=%u dark_wakes=%u\r\n", gIdle.mode, gIdle.offs,
                          gIdle.askedOffs, gSys.darkWakes);
+    idleBlankPrint();
     sm8845_usbcon_printf(
         "\r\n[pm] sys on=%u max=%us wifi=%u count=%u last rc=%d wifi=%d audio=%u chunks=%u slept=%llums ss3=%llums\r\n",
         on ? 1u : 0u, gSys.maxSec, gSys.wifi, gSys.count, gSys.rc, gSys.wifiRc, gSys.audio, gSys.chunks,

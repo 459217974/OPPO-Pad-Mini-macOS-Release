@@ -2,6 +2,7 @@
 // Real-source Mac host unit tests for OPD2515 B5 Deep Sleep & DDR/LLCC policy (Opd2515LpmProto.h).
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "Opd2515LpmProto.h"
 
 using namespace opd2515_lpm;
@@ -71,10 +72,68 @@ static void testDdrFloorsAnd4cc() {
     CHECK(qtimerTicksToMs(19200000ULL) == 1000ULL);
 }
 
-// What happens `lateMs` after a blank at `blankMs`, with the system awake and the panel on.
-static BlankAction blankAt(uint32_t mode, uint64_t blankMs, uint64_t sinceInputMs, uint64_t sinceOnMs, uint64_t macOnMs,
-                           uint64_t macOffMs, uint64_t lateMs) {
-    return blankAction(mode, false, false, sinceInputMs, sinceOnMs, blankMs + lateMs, blankMs, macOnMs, macOffMs);
+// A blank at 60 s, 2 s after input, on a panel that has been on for a minute. Both signals reported on at 1 s.
+static BlankInput blankInput() {
+    return { kIdleSystem, false, false, 2000u, 60000u, 60000u, 60000u, { 1000u, 0u }, { 1000u, 0u } };
+}
+
+template <typename Change> static BlankDecision decide(uint64_t lateMs, Change change) {
+    BlankInput in = blankInput();
+    in.nowMs = in.blankMs + lateMs;
+    change(in);
+    return blankDecide(in);
+}
+
+static bool is(BlankDecision d, BlankAction action, BlankWhy why) { return d.action == action && d.why == why; }
+
+static void testBlank() {
+    using In = BlankInput;
+    // "Turn display off" 2 s after input. Either signal is enough, before or after the blank, once the wait is over.
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59998u; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 60039u; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(40u, [](In &i) { i.display.offMs = 59980u; }), kBlankOff, kWhyDisplay));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59998u; i.display.offMs = 59980u; }), kBlankOff, kWhyBoth));
+    CHECK(is(decide(40u, [](In &i) { i.mode = kIdleScreen; i.power.offMs = 60000u; }), kBlankOff, kWhyPower));
+    // One signal alone works when the other never reported anything.
+    CHECK(is(decide(40u, [](In &i) { i.power = { 1000u, 60000u }; i.display = {}; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(40u, [](In &i) { i.display = { 1000u, 60000u }; i.power = {}; }), kBlankOff, kWhyDisplay));
+    // Nothing is decided earlier, not even with both.
+    CHECK(decide(0u, [](In &i) { i.power.offMs = i.display.offMs = 59990u; }).action == kBlankWait);
+    CHECK(decide(39u, [](In &i) { i.power.offMs = i.display.offMs = 59990u; }).action == kBlankWait);
+    // The login window and the desktop change places: no signal, or one from an earlier display-off.
+    CHECK(is(decide(40u, [](In &) {}), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(40u, [](In &i) { i.power = {}; i.display = {}; }), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(40u, [](In &i) { i.power = { 50000u, 40000u }; i.display = { 50000u, 40000u }; }), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59750u; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = i.display.offMs = 59749u; }), kBlankWake, kWhyNoSignal));
+    // Off and on again: an on of either signal cancels the off of both, before the blank and within the wait.
+    CHECK(is(decide(40u, [](In &i) { i.power = { 59900u, 59800u }; }), kBlankWake, kWhyTooSoon));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59800u; i.display.onMs = 59900u; }), kBlankWake, kWhyTooSoon));
+    CHECK(is(decide(40u, [](In &i) { i.power = { 60010u, 60001u }; }), kBlankKeep, kWhyOnAgain));
+    CHECK(is(decide(40u, [](In &i) { i.display.offMs = 59980u; i.power.onMs = 60010u; }), kBlankKeep, kWhyOnAgain));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59998u; i.display.onMs = 60010u; }), kBlankKeep, kWhyOnAgain));
+    // An off counts only a second after an on, and not without one: a new WindowServer sets the display up.
+    CHECK(is(decide(40u, [](In &i) { i.power = { 59001u, 60000u }; }), kBlankWake, kWhyTooSoon));
+    CHECK(is(decide(40u, [](In &i) { i.power = { 59000u, 60000u }; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(40u, [](In &i) { i.power.offMs = 60000u; i.display.onMs = 59001u; }), kBlankWake, kWhyTooSoon));
+    CHECK(is(decide(40u, [](In &i) { i.power = { 0u, 60000u }; }), kBlankWake, kWhyTooSoon));
+    CHECK(is(decide(40u, [](In &i) { i.power = { 60010u, 60020u }; }), kBlankWake, kWhyTooSoon));
+    // The black frame about 10 ms after the panel lit up.
+    CHECK(is(decide(40u, [](In &i) { i.sinceOnMs = 999u; i.power.offMs = 60000u; }), kBlankWake, kWhyJustLit));
+    CHECK(is(decide(40u, [](In &i) { i.sinceOnMs = 1000u; i.power.offMs = 60000u; }), kBlankOff, kWhyPower));
+    // Mode 0 and a panel that is off never wait; the quiet time and the Sleep command need no signal.
+    CHECK(is(decide(0u, [](In &i) { i.mode = kIdleAwake; i.power.offMs = 60000u; }), kBlankWake, kWhyMode));
+    CHECK(is(decide(0u, [](In &i) { i.mode = kIdleModes; i.sinceInputMs = 60000u; }), kBlankWake, kWhyMode));
+    CHECK(is(decide(0u, [](In &i) { i.screenOff = true; i.sinceInputMs = 60000u; }), kBlankWake, kWhyPanelOff));
+    CHECK(is(decide(0u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 30000u; }), kBlankOff, kWhyIdle));
+    CHECK(decide(0u, [](In &i) { i.sinceInputMs = 29999u; }).action == kBlankWait);
+    CHECK(is(decide(0u, [](In &i) { i.noGraphics = true; i.sinceInputMs = 0u; i.sinceOnMs = 1000u; }), kBlankOff, kWhySleep));
+    CHECK(decide(0u, [](In &i) { i.noGraphics = true; i.sinceInputMs = 0u; i.sinceOnMs = 999u; }).action == kBlankWait);
+    // Every reason has a name of its own in `pm sys status`.
+    for (uint32_t a = 0; a < kWhyCount; ++a)
+        for (uint32_t b = 0; b < a; ++b) CHECK(std::strcmp(blankWhyName(a), blankWhyName(b)) != 0);
+    CHECK(std::strcmp(blankWhyName(kWhyCount), "?") == 0 && std::strcmp(blankWhyName(kWhyTooSoon), "off-too-close-to-on") == 0);
+    CHECK(std::strcmp(blankActionName(kBlankOff), "OFF") == 0 && std::strcmp(blankActionName(kBlankWake), "relight") == 0);
 }
 
 static void testFreeze() {
@@ -123,46 +182,6 @@ static void testFreeze() {
     CHECK(idleBlankTurnsOff(kIdleSystem, false, true, 0u, 60000u) && idleBlankTurnsOff(kIdleScreen, false, true, 200u, 1000u));
     CHECK(!idleBlankTurnsOff(kIdleSystem, false, true, 60000u, 999u) && !idleBlankTurnsOff(kIdleSystem, true, true, 0u, 60000u));
     CHECK(!idleBlankTurnsOff(kIdleAwake, false, true, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, true, 0u, 60000u));
-    // "Turn display off" 2 s after input: the off request follows the blank, or comes first when the blank had to queue.
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 0u, 0u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 60000u, 0u) == kBlankOff);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 60001u, 1u) == kBlankOff);
-    CHECK(blankAt(kIdleScreen, 60000u, 0u, 60000u, 1000u, 60039u, 40u) == kBlankOff);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 59750u, 0u) == kBlankOff);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 59749u, 0u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 59749u, 40u) == kBlankWake);
-    // Off and on again while the blank queued: macOS lights the display, so the request no longer counts.
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 59900u, 59800u, 0u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 59900u, 59800u, 40u) == kBlankWake);
-    // The login window switches to the desktop: no request, so the display wakes once the wait is over.
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 0u, 39u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 0u, 40u) == kBlankWake);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 50000u, 40000u, 40u) == kBlankWake);
-    // Off and on again within the wait, or only on: macOS lights the display by itself.
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 60001u, 40u) == kBlankKeep);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 0u, 40u) == kBlankKeep);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 0u, 39u) == kBlankWait);
-    // On and then off within the wait: an off request this soon after an on request does not count.
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 60020u, 20u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 60020u, 40u) == kBlankWake);
-    // An off request before WindowServer has asked for on at all.
-    CHECK(blankAt(kIdleSystem, 9000u, 9000u, 9000u, 0u, 9000u, 0u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 9000u, 9000u, 9000u, 0u, 9000u, 40u) == kBlankWake);
-    // Just lit: the black frame about 10 ms after the on request, also when an off request comes that early.
-    CHECK(blankAt(kIdleSystem, 60000u, 0u, 10u, 59990u, 0u, 0u) == kBlankWait);
-    CHECK(blankAt(kIdleSystem, 60000u, 0u, 10u, 59990u, 30000u, 40u) == kBlankWake);
-    CHECK(blankAt(kIdleSystem, 60000u, 0u, 60000u, 59990u, 60001u, 40u) == kBlankWake);
-    CHECK(blankAt(kIdleSystem, 60000u, 0u, 999u, 1000u, 60001u, 40u) == kBlankWake);
-    // Mode 0 and a panel that is off already never wait; the quiet time and the Sleep command need no request.
-    CHECK(blankAt(kIdleAwake, 60000u, 2000u, 60000u, 1000u, 60000u, 0u) == kBlankWake);
-    CHECK(blankAt(kIdleModes, 60000u, 60000u, 60000u, 1000u, 60000u, 0u) == kBlankWake);
-    CHECK(blankAction(kIdleSystem, true, false, 60000u, 60000u, 60000u, 60000u, 1000u, 60000u) == kBlankWake);
-    CHECK(blankAt(kIdleSystem, 60000u, 30000u, 30000u, 0u, 0u, 0u) == kBlankOff);
-    CHECK(blankAction(kIdleSystem, false, true, 0u, 1000u, 60000u, 60000u, 0u, 0u) == kBlankOff);
-    CHECK(blankAction(kIdleSystem, false, true, 0u, 999u, 60000u, 60000u, 0u, 0u) == kBlankWait);
-    // WindowServer's requests count both ways; the framebuffer's own only lights the display.
-    CHECK(macPowerCounts(true, false) && macPowerCounts(false, false));
-    CHECK(macPowerCounts(true, true) && !macPowerCounts(false, true));
     CHECK(railAllowed(&bus, 1u, false) && !railAllowed(&mmcx, 1u, true));
     CHECK(gccGroupsAllowed(kGccAll, true, true, true) == kGccAll && gccGroupsAllowed(~0u, true, true, true) == kGccAll);
     CHECK(gccGroupsAllowed(kGccAll, false, true, true) == (kGccBus | kGccDisplay | kGccUsb | kGccGpu));
@@ -210,10 +229,11 @@ static void testAlarms() {
 
 int main() {
     testFreeze();
+    testBlank();
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
     testAlarms();
     testRemoteWake();
-    std::printf("lpm_host_test: ALL PASS (5/5 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (6/6 suites)\n");
     return 0;
 }

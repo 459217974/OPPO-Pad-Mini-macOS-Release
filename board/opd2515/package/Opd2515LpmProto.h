@@ -281,10 +281,13 @@ inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, bool noGraphics, ui
     return sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
 }
 
-// "Turn display off" (hot corner, pmset displaysleepnow) also blanks right after input. WindowServer then asks the
-// display for power state 0 within a millisecond of the blank; it does not when it switches to or from the login window.
-// The request can also come first: the blank queues behind the previous frame, whose GPU fence (CPU copy path, 200 ms)
-// and latch (50 ms) both have timeouts.
+// "Turn display off" (hot corner, pmset displaysleepnow) also blanks right after input. Two parts of macOS say so, and
+// neither does when the picture switches between the login window and the desktop:
+//   - WindowServer asks the built-in display for power state 0, within a few milliseconds of the blank.
+//   - powerd publishes the display state, which opd-unlockd writes to kern.opd2515.mac_display, some 20 ms before it.
+// Either is enough. A request can come before the blank by more than that: the blank queues behind the previous frame,
+// whose GPU fence (CPU copy path, 200 ms) and latch (50 ms) both have timeouts.
+// The decision always waits until kBlankOffWaitMs after the blank, so a display that goes on again at once stays lit.
 constexpr uint32_t kBlankOffBeforeMs = 250u;
 constexpr uint32_t kBlankOffWaitMs   = 40u;
 
@@ -295,22 +298,80 @@ enum BlankAction : uint32_t {
     kBlankKeep = 3u, // keep the picture; macOS turned the display on again by itself
 };
 
-// What to do at `nowMs` about a blank from `blankMs`. `sinceInputMs` and `sinceOnMs` are measured at the blank.
-// `macOnMs`, `macOffMs`: the latest power requests of macOS for the built-in display on the same clock, 0 when there was
-// none. An off request counts only a second after an on request, so not before WindowServer has turned this display on.
-inline BlankAction blankAction(uint32_t mode, bool screenOff, bool noGraphics, uint64_t sinceInputMs, uint64_t sinceOnMs,
-                               uint64_t nowMs, uint64_t blankMs, uint64_t macOnMs, uint64_t macOffMs) {
-    if (idleBlankTurnsOff(mode, screenOff, noGraphics, sinceInputMs, sinceOnMs)) return kBlankOff;
-    if (mode == kIdleAwake || mode >= kIdleModes || screenOff) return kBlankWake;
-    if (sinceOnMs >= kSleepOffOnMs && macOnMs != 0u && macOffMs >= macOnMs + kSleepOffOnMs &&
-        macOffMs + kBlankOffBeforeMs >= blankMs) return kBlankOff;
-    if (nowMs < blankMs + kBlankOffWaitMs) return kBlankWait;
-    return macOnMs >= blankMs && macOnMs >= macOffMs ? kBlankKeep : kBlankWake;
+enum BlankWhy : uint32_t {
+    kWhyIdle     = 0u, // no input for kIdleOffQuietMs
+    kWhySleep    = 1u, // the system is on its way into sleep
+    kWhyPower    = 2u, // WindowServer asked for power state 0
+    kWhyDisplay  = 3u, // powerd reported the display off
+    kWhyBoth     = 4u,
+    kWhyMode     = 5u, // idle_sleep is 0
+    kWhyPanelOff = 6u,
+    kWhyJustLit  = 7u, // the panel has been on for less than kSleepOffOnMs
+    kWhyOnAgain  = 8u, // macOS turned the display on after the blank
+    kWhyNoSignal = 9u, // neither part of macOS reported off near the blank
+    kWhyTooSoon  = 10u, // an off came near the blank, but without an on before it or too close to one
+    kWhyCount    = 11u,
+};
+
+inline const char *blankWhyName(uint32_t why) {
+    constexpr const char *kNames[kWhyCount] = { "idle", "system-sleep", "windowserver", "powerd", "windowserver+powerd",
+        "idle_sleep=0", "panel-already-off", "panel-just-lit", "macos-on-again", "no-off-signal", "off-too-close-to-on" };
+    return why < kWhyCount ? kNames[why] : "?";
+}
+inline const char *blankActionName(uint32_t action) {
+    return action == kBlankOff ? "OFF" : action == kBlankKeep ? "keep" : action == kBlankWait ? "wait" : "relight";
 }
 
-// Whether a call of setAPIPowerState says what macOS wants. WindowServer's request passes no service. The framebuffer
-// also calls it for display parameter 0x14 and passes itself; who sets that is unknown, so it cannot turn the panel off.
-inline bool macPowerCounts(bool on, bool fromService) { return on || !fromService; }
+// One signal's latest on and off, on the same clock as the blank; 0 when there was none.
+struct MacSignal {
+    uint64_t onMs;
+    uint64_t offMs;
+};
+
+struct BlankInput {
+    uint32_t  mode;
+    bool      screenOff;
+    bool      noGraphics;
+    uint64_t  sinceInputMs; // at the blank
+    uint64_t  sinceOnMs;    // at the blank
+    uint64_t  nowMs;
+    uint64_t  blankMs;
+    MacSignal power;        // WindowServer
+    MacSignal display;      // powerd
+};
+
+struct BlankDecision {
+    BlankAction action;
+    BlankWhy    why;
+};
+
+inline bool offNearBlank(const MacSignal &s, uint64_t blankMs) {
+    return s.offMs != 0u && s.offMs + kBlankOffBeforeMs >= blankMs;
+}
+
+// An off counts only a second after the latest on of either signal, so one contradicts the other's off. Without an on of
+// its own a signal does not count: WindowServer has then not turned this display on yet.
+inline bool offCounts(const MacSignal &s, uint64_t lastOnMs, uint64_t blankMs) {
+    return offNearBlank(s, blankMs) && s.onMs != 0u && s.offMs >= lastOnMs + kSleepOffOnMs;
+}
+
+inline BlankDecision blankDecide(const BlankInput &in) {
+    if (idleBlankTurnsOff(in.mode, in.screenOff, in.noGraphics, in.sinceInputMs, in.sinceOnMs))
+        return { kBlankOff, in.noGraphics ? kWhySleep : kWhyIdle };
+    if (in.mode == kIdleAwake || in.mode >= kIdleModes) return { kBlankWake, kWhyMode };
+    if (in.screenOff) return { kBlankWake, kWhyPanelOff };
+    if (in.nowMs < in.blankMs + kBlankOffWaitMs) return { kBlankWait, kWhyNoSignal };
+
+    const uint64_t lastOn = in.power.onMs > in.display.onMs ? in.power.onMs : in.display.onMs;
+    const uint64_t lastOff = in.power.offMs > in.display.offMs ? in.power.offMs : in.display.offMs;
+    const bool lit = in.sinceOnMs >= kSleepOffOnMs;
+    const bool power = lit && offCounts(in.power, lastOn, in.blankMs);
+    const bool display = lit && offCounts(in.display, lastOn, in.blankMs);
+    if (power || display) return { kBlankOff, power && display ? kWhyBoth : power ? kWhyPower : kWhyDisplay };
+    if (lastOn >= in.blankMs && lastOn >= lastOff) return { kBlankKeep, kWhyOnAgain };
+    if (!offNearBlank(in.power, in.blankMs) && !offNearBlank(in.display, in.blankMs)) return { kBlankWake, kWhyNoSignal };
+    return { kBlankWake, lit ? kWhyTooSoon : kWhyJustLit };
+}
 
 // Global clock controller (gcc-alor.ko, base 0x00100000). One running branch keeps the crystal and CX on, so a deep
 // sleep needs them stopped. `lpm clk <mask>` selects the groups that a freeze stops.

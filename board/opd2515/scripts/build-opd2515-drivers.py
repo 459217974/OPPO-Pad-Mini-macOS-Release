@@ -320,6 +320,8 @@ public:
   memcpy(self+kLegacyDefaultSurface,&surface,sizeof(surface));
   return true;
  }}
+ // Without this flag the user client refuses every power request before it reaches setAPIPowerState.
+ void acceptPowerRequests() {{ reinterpret_cast<unsigned char *>(this)[{D['power_requests']}]=1; }}
  void installBootDimensions(uint32_t width,uint32_t height) {{
   memcpy(reinterpret_cast<unsigned char *>(this)+{D['width']},&width,4);
   memcpy(reinterpret_cast<unsigned char *>(this)+{D['height']},&height,4);
@@ -399,7 +401,7 @@ nld_patches = [
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
         'extern uint32_t opd2515_idle_sleep_on_blank(void);\n'
-        'extern void opd2515_idle_sleep_on_power(bool on,bool fromService);\n'
+        'extern void opd2515_idle_sleep_on_power(bool on);\n'
         'extern void native_legacy_draw_kept_blank(void);\n'
         'extern int opd2515_buttons_is_screen_off(void);\n'
         'extern int opd2515_buttons_is_sleep_paced(void);\n'
@@ -1985,15 +1987,25 @@ nld_patches = [
         '        return kIOReturnSuccess;\n'
         '    }',
     ),
-    # WindowServer's power request (user client selector request_power_change). The original only records the state for
-    # its own timer and enters the command gate by itself, so it is called without the gate held.
+    # WindowServer's power request (user client selector 12, request_power_change), the only call without a service. It
+    # is recorded and refused: WindowServer ignores the result, and the original would change the family's own power state.
+    # Once requests are accepted, the family's swap wait fails at once unless its state word at 0x21d4 or the idle power
+    # gating call is nonzero. Nothing in the family or here writes that word, and the scanout never stops.
     (
         '    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}',
         '    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}\n'
         '    IOReturn setAPIPowerState(unsigned long state,IOService *from) override {\n'
-        '        if(!dpout && primary)opd2515_idle_sleep_on_power(state!=0,from!=nullptr);\n'
-        '        return IOMobileFramebufferLegacy::setAPIPowerState(state,from);\n'
-        '    }',
+        '        if(dpout || from)return IOMobileFramebufferLegacy::setAPIPowerState(state,from);\n'
+        '        if(primary)opd2515_idle_sleep_on_power(state!=0);\n'
+        '        return kIOReturnUnsupported;\n'
+        '    }\n'
+        '    uint32_t idlePowerGatingSequenceStartedOrEnded() override {return 1;}',
+    ),
+    (
+        '                if(valid)native_legacy_hotplug_notify(this,1);\n#endif',
+        '                if(valid)native_legacy_hotplug_notify(this,1);\n'
+        '                if(valid)acceptPowerRequests(); // start() has cleared the flag before it calls startHardware\n'
+        '#endif',
     ),
     # A blank that was kept off the screen and turned out to be a real one is drawn late, unless a frame followed it.
     (
@@ -2068,6 +2080,8 @@ for i, (name, _) in enumerate(compiled[:len(slots)]):
         require(i < BASE and slots[i][0] not in family_range, f'Slot {i} ({name}) inherited unchanged by original family')
         native.append(i)
 require(pure <= set(owned), 'Every original abstract slot is implemented by the owned backend')
+require({abi['methods'][n] for n in ('setAPIPowerState', 'idlePowerGatingSequenceStartedOrEnded')} <= set(owned),
+        'acceptPowerRequests() needs both overrides: without the second one every swap wait fails')
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 

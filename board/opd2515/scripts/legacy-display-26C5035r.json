@@ -1970,6 +1970,7 @@
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
   "setAPIPowerState": 345,
+  "idlePowerGatingSequenceStartedOrEnded": 446,
   "finfoSupportIOSharedQueue": 461
  },
  "leaves": [],
@@ -2000,6 +2001,7 @@
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
   "setAPIPowerState": "IOReturn setAPIPowerState(unsigned long,IOService *)",
+  "idlePowerGatingSequenceStartedOrEnded": "uint32_t idlePowerGatingSequenceStartedOrEnded()",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()"
  },
  "bindings": {
@@ -2060,7 +2062,8 @@
   "default_surface": 8472,
   "surface_root": 8448,
   "swap_info_time": 264,
-  "swap_info_held": 9114
+  "swap_info_held": 9114,
+  "power_requests": 140
  },
  "request": {
   "rect0": 17,
@@ -2753,7 +2756,7 @@
    "opaque445_212476",
    "Ev"
   ],
-  "opaque446": [
+  "idlePowerGatingSequenceStartedOrEnded": [
    "opaque446_251866",
    "Ev"
   ],

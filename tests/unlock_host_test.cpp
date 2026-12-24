@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "OPDAudioSpinGuard.h"
+#include "OPDDisplayStateRelay.h"
 #include "OPDPeerTrust.h"
 #include "OPDPluginSetup.h"
 #include "OPDServiceCommands.h"
@@ -1445,6 +1446,19 @@ static void testLoginRepair() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 18: powerd's display state for the display driver
+// -----------------------------------------------------------------------------
+static void testDisplayStateRelay() {
+    using namespace opd_display_state;
+    CHECK(valueToWrite(0u, false) == kOn && valueToWrite(3u, false) == kOff, "a change is passed on");
+    CHECK(valueToWrite(0u, true) == kOn, "a display that is on is reported when the daemon starts");
+    CHECK(valueToWrite(3u, true) == kNothing, "a display that was off already is no request to turn it off");
+    for (uint64_t other : {uint64_t{1}, uint64_t{2}, uint64_t{4}, uint64_t{3} << 32, UINT64_MAX})
+        CHECK(valueToWrite(other, false) == kNothing && valueToWrite(other, true) == kNothing, "unknown states are ignored");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1463,12 +1477,13 @@ int main() {
     testServiceCommands();
     testPluginSetup();
     testLoginRepair();
+    testDisplayStateRelay();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/17 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/18 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }
