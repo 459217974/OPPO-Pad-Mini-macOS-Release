@@ -723,6 +723,22 @@ func runHeldKeySuite() {
     let slid = presses()
     check(slid == ["0:\(usage("h"))"], "sliding from g to h typed \(slid)")
 
+    // A short slide between neighbours must not open the variants of the key the finger left.
+    keyView.longPressVariantsEnabled = true
+    guard let wCell = keyView.cells.first(where: { $0.spec.id == "w" }) else { fatalError("no key w") }
+    let wEdge = NSPoint(x: wCell.frame.maxX - 1, y: wCell.frame.midY)
+    keyView.injectSyntheticTouchDown(id: 31, point: wEdge)
+    keyView.injectSyntheticTouchMove(id: 31, point: NSPoint(x: wEdge.x + 14, y: wEdge.y))
+    wait(0.7)
+    keyView.injectSyntheticTouchUp(id: 31)
+    wait(0.05)
+    let shortSlide = presses()
+    check(shortSlide == ["0:\(usage("e"))"] && mock.variantsShown == 0, "short slide from w to e typed \(shortSlide)")
+    hold("e", seconds: 0.6, touch: 32)
+    check(mock.variantsShown > 0, "holding a key opens its variants while the switch is on")
+    _ = presses()
+    keyView.longPressVariantsEnabled = false
+
     // Backspace: a trembling finger that also rolls across the key keeps repeating until it lifts.
     let bs = center("bs")
     let bulkBefore = mock.bulkDeleteCount

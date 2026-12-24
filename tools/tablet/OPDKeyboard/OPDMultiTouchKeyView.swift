@@ -1231,6 +1231,9 @@ final class OPDMultiTouchKeyView: NSView {
                     recheckSlide(id: id, candidateID: candidate.id)
                 }
                 if smTouch.key.id != prevKeyID, let newCell = cellByID[smTouch.key.id] {
+                    // The pending popup holds the variants of the key the finger has left.
+                    c.longPressWork?.cancel()
+                    c.longPressWork = nil
                     let oldFrame = c.cellFrame
                     c.keyID = newCell.spec.id
                     c.spec = newCell.spec

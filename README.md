@@ -105,7 +105,7 @@
 | 横屏停靠态 Liquid Glass 虚拟键盘 + Safari / Terminal 多窗口办公 | 悬浮迷你深色虚拟键盘（专属终端快捷键栏 `^C/^D/^L/^R/Home/End`） |
 | :---: | :---: |
 | ![停靠态虚拟键盘](assets/screenshots/04-ipados-keyboard-docked.png) | ![悬浮迷你虚拟键盘](assets/screenshots/05-ipados-keyboard-floating.png) |
-| 0ms 零延迟直触、6KRO 无冲、Key Flicks 划键、顶部全套日常编辑快捷键 | 像 iPadOS 一样任意拖拽悬浮在屏幕角落，单手拇指敲命令行写代码毫无压力 |
+| 0ms 零延迟直触、6KRO 无冲、顶部全套日常编辑快捷键 | 像 iPadOS 一样任意拖拽悬浮在屏幕角落，单手拇指敲命令行写代码毫无压力 |
 
 | 竖屏单手掌持形态 · Safari + 全宽 Liquid Glass 虚拟键盘 | 四向自动旋屏动态演示（横屏 90° ↔ 竖屏 0° 实机帧缓冲） |
 | :---: | :---: |

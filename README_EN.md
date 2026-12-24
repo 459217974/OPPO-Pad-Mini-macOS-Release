@@ -105,7 +105,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | Landscape Docked Liquid Glass Keyboard + Safari / Terminal Multitasking | Floating Dark Mini Virtual Keyboard (Terminal Shortcut Bar `^C/^D/^L/^R/Home/End`) |
 | :---: | :---: |
 | ![Docked Virtual Keyboard](assets/screenshots/04-ipados-keyboard-docked.png) | ![Floating Mini Virtual Keyboard](assets/screenshots/05-ipados-keyboard-floating.png) |
-| 0ms direct touch, 6KRO, Key Flicks, and full daily editing shortcut bar | Drag freely anywhere on screen for effortless thumb typing in Terminal & browsers |
+| 0ms direct touch, 6KRO, and full daily editing shortcut bar | Drag freely anywhere on screen for effortless thumb typing in Terminal & browsers |
 
 | Portrait Handheld Mode · Safari + Full-Width Liquid Glass Keyboard | 4-Way IMU Auto-Rotation Live Demo (Landscape 90° ↔ Portrait 0°) |
 | :---: | :---: |
