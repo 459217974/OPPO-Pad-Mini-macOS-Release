@@ -305,6 +305,7 @@ struct FastChgState {
     SvoocCurveState curve = {};
     SvoocThermalGate gate = {};
     SvoocTempFilter tempFilt = {};
+    volatile uint32_t fvTestMv = 0u; // s6 chg fv: a lower charging voltage for tests, 0 = none
     BuckLimits buck;
     Sc8547Adc masterAdc = {};
     Sc8547Adc slaveAdc  = {};
@@ -691,6 +692,8 @@ __attribute__((noinline))
 void applyBuckThermalCap(bool tempValid, int32_t batCentiC, bool screenOn, bool teardown) {
     if (!tempValid) return;
     buckLimitsPlan(gFc.buck, batCentiC, screenOn);
+    const int32_t testMv = static_cast<int32_t>(__atomic_load_n(&gFc.fvTestMv, __ATOMIC_ACQUIRE));
+    if (testMv != 0 && testMv < gFc.buck.wantFvMv) buckLimitsWant(gFc.buck, gFc.buck.wantFccUa, testMv);
     if (!teardown) {
         writeBuckLimits(batCentiC);
         return;
@@ -2337,12 +2340,19 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
         const uint32_t prop = parseU32(p);
         const int rc = opd2515_battery_soccp_get_ro(prop);
         sm8845_usbcon_printf("\r\n[chg] soccp RO GET prop=%u (0x%x) send_rc=%d\r\n", prop, prop, rc);
+    } else if (strncmp(sub, "fv ", 3) == 0) {
+        const char *p = sub + 3;
+        const uint32_t mv = parseU32(p);
+        const bool ok = mv == 0u || (mv >= 4000u && mv <= 4490u);
+        if (ok) __atomic_store_n(&gFc.fvTestMv, mv, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[chg] fv test: %u mV%s\r\n", __atomic_load_n(&gFc.fvTestMv, __ATOMIC_ACQUIRE),
+                             ok ? "" : " (0 or 4000..4490)");
     } else if (strncmp(sub, "pd ", 3) == 0) {
         const char *p = sub + 3;
         setFixedPdSafe(parseU32(p));
     } else {
         sm8845_usbcon_printf(
-            "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
+            "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|svooc on [10..61]|svooc off|soccp <prop>|fv <0|4000..4490>|pd <5000|9000|12000>>\r\n");
     }
 
     if (gFc.lock) IOLockUnlock(gFc.lock);
