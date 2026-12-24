@@ -71,6 +71,14 @@
 - 先点一下屏幕，让锁屏显示密码框。连接了实体键盘，并且开启了「外接物理键盘时自动静默」时，虚拟键盘不会弹出。
 - 仍未弹出时，通过 USB-C 串口执行 `kbd type <登录密码>` 和 `kbd enter` 解锁，再查看 `/tmp/opd-touch-ui.log`（安装了 `OPDKeyboard` 时为 `/tmp/opd-keyboard-501.log`）中以 `[kbd-lock]` 开头的记录。`raised=0` 表示系统拒绝把键盘窗口放到锁屏上方。
 
+### Q4.2：怎样修改登录密码？
+1. 在「系统设置 → 用户与群组」修改密码。
+2. 打开控制中心的「触控解锁」，点「同步密码」并输入新密码。设置过 PIN 或手势时，还要输入现在使用的 PIN 或画出手势。这一步会更新自动登录和触控解锁，不会打开已经关闭的自动登录。
+
+`opd-unlockd` 启动时会给自动登录的账户加上 `;DisabledTags;SecureToken`，否则 macOS 会因为没有 SEP 而取消改密。带这个标记的账户得不到 SecureToken，也就不能用于 FileVault。已有 SecureToken 的账户和启动参数带 `aks-fv=1` 时不会添加。
+
+重启后仍会用回构建时的密码，说明 ESP 上的 `.gpuaddon` 还是旧的：用 `bash scripts/build_and_audit.sh` 重新构建并更新 ESP。
+
 ### Q5：如何确认系统所有硬件均处于零错误健康态？
 - 通过 USB-C 串口运行 `sys snap`，检查末尾 **`smmu_err=0`**、`cb3_fsr=0x400`、`cb0_fsr=0x0` 即代表全系统 SMMU 与显示/存储/GPU 零异常运行。
 

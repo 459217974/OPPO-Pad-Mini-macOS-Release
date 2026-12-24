@@ -467,7 +467,7 @@ inline bool readKcPasswordFile(std::string &outPass) {
     outPass.clear();
     int fd = open(kKcPasswordPath, O_RDONLY);
     if (fd < 0) return false;
-    uint8_t buf[512] = {};
+    uint8_t buf[opd_unlock::kKcPasswordMaxFile] = {};
     ssize_t n = read(fd, buf, sizeof(buf));
     close(fd);
     if (n <= 0) {
@@ -477,6 +477,53 @@ inline bool readKcPasswordFile(std::string &outPass) {
     bool ok = opd_unlock::decodeKcPassword(buf, static_cast<size_t>(n), outPass);
     opd_unlock::secureZero(buf, sizeof(buf));
     return ok;
+}
+
+// The new file is staged beside the old one, readable by root only, under a fixed name: the next call removes what a
+// crash left behind.
+inline bool writeKcPasswordFile(const std::string &password,
+                                const char *path = kKcPasswordPath,
+                                uid_t uid = 0,
+                                gid_t gid = 0) {
+    std::vector<uint8_t> raw;
+    if (!opd_unlock::encodeKcPassword(password, raw)) return false;
+    const std::string staged = std::string(path) + ".opd-new";
+    unlink(staged.c_str());
+    const int fd = open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    bool ok = fd >= 0 && fchown(fd, uid, gid) == 0 && fchmod(fd, 0600) == 0 &&
+              write(fd, raw.data(), raw.size()) == static_cast<ssize_t>(raw.size()) && fsync(fd) == 0;
+    opd_unlock::secureZero(raw.data(), raw.size());
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    if (!ok || rename(staged.c_str(), path) != 0) {
+        unlink(staged.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Lets the auto-login account change its password in System Settings, see needsSecureTokenDisabledTag().
+// Returns false when the account could not be read or changed.
+inline bool ensureLocalPasswordChangeable(bool &added) {
+    added = false;
+    std::string user;
+    if (!getAutoLoginUser(user)) return true;
+    if (user.find('/') != std::string::npos) return false;
+    @autoreleasepool {
+        ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession] type:kODNodeTypeLocalNodes error:nil];
+        ODRecord *rec = [node recordWithRecordType:kODRecordTypeUsers name:@(user.c_str()) attributes:nil error:nil];
+        NSArray *values = [rec valuesForAttribute:kODAttributeTypeAuthenticationAuthority error:nil];
+        if (!values) return false;
+        std::vector<std::string> authorities;
+        for (id v in values) {
+            if ([v isKindOfClass:[NSString class]]) authorities.push_back([v UTF8String]);
+        }
+        if (!opd_unlock::needsSecureTokenDisabledTag(authorities, readBootArgs())) return true;
+        added = runTask(@"/usr/bin/dscl",
+                        @[@".", @"-append", [@"/Users/" stringByAppendingString:@(user.c_str())],
+                          @"AuthenticationAuthority", @(opd_unlock::kSecureTokenDisabledTag)],
+                        nil, nil);
+        return added;
+    }
 }
 
 inline bool setAutoLogin(bool enable, const std::string &username = "macos") {

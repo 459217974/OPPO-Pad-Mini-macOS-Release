@@ -3,6 +3,7 @@
 // Gate C macOS host test for OPDUnlockSystem.h HidTouchModeGuard opt-in VM Mock Bridge
 // (`OPD_UNLOCK_MOCK_HID_PATH`): verifies standard spaced/reordered JSON parsing, atomic
 // read/write round-trip, symlink rejection (root safety), and non-ENOENT error propagation.
+// Also covers replacing /etc/kcpassword, on a file in a temporary directory.
 
 #include <cassert>
 #include <cstdio>
@@ -12,6 +13,42 @@
 #include <unistd.h>
 
 #include "../tools/tablet/OPDUnlock/OPDUnlockSystem.h"
+
+static std::string readAll(int fd) {
+    char buf[64];
+    const ssize_t n = pread(fd, buf, sizeof(buf), 0);
+    return std::string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+}
+
+static void testReplaceKcPassword(const std::string &dir) {
+    using opd_unlock_sys::writeKcPasswordFile;
+    const std::string path = dir + "/kcpassword", staged = path + ".opd-new";
+    { std::ofstream(path) << "old"; std::ofstream(staged) << "left by a crash"; }
+    assert(chmod(path.c_str(), 0644) == 0);
+    const int old = open(path.c_str(), O_RDONLY);
+    assert(old >= 0);
+
+    // A refused password leaves the file as it is.
+    assert(!writeKcPasswordFile("", path.c_str(), getuid(), getgid()));
+    assert(readAll(old) == "old" && access(path.c_str(), F_OK) == 0);
+
+    assert(writeKcPasswordFile("macos", path.c_str(), getuid(), getgid()));
+    const int fd = open(path.c_str(), O_RDONLY);
+    assert(readAll(fd) == std::string("\x10\xe8\x31\x4c\xa1\xbc\xdd\xea\xa3\xb9\x1f\x7d", 12));
+    assert(readAll(old) == "old"); // replaced by rename, never written in place
+    struct stat st = {};
+    assert(fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0600);
+    assert(access(staged.c_str(), F_OK) != 0);
+    close(fd);
+    close(old);
+    unlink(path.c_str());
+    assert(!writeKcPasswordFile("macos", (dir + "/missing/kcpassword").c_str(), getuid(), getgid()));
+
+    if (getuid() != 0) { // the default owner is root:wheel, so another user must fail and leave nothing behind
+        assert(!writeKcPasswordFile("macos", path.c_str()));
+        assert(access(path.c_str(), F_OK) != 0 && access(staged.c_str(), F_OK) != 0);
+    }
+}
 
 int main() {
     char dirTmpl[] = "/tmp/opd-unlock-mock-XXXXXX";
@@ -72,12 +109,14 @@ int main() {
     assert(setenv("OPD_UNLOCK_MOCK_HID_PATH", dir.c_str(), 1) == 0);
     assert(!guard.readMode(mode, &cfg));
 
+    testReplaceKcPassword(dir);
+
     unsetenv("OPD_UNLOCK_MOCK_HID_PATH");
     unlink(mockPath.c_str());
     unlink(symPath.c_str());
     unlink(symTarget.c_str());
     rmdir(dir.c_str());
 
-    std::printf("PASS: unlock_mock_hid_host_test (5/5 suites: ENOENT, spaced/reordered JSON, atomic R/W, symlink block, EISDIR)\n");
+    std::printf("PASS: unlock_mock_hid_host_test (6/6 suites: ENOENT, spaced/reordered JSON, atomic R/W, symlink block, EISDIR, kcpassword)\n");
     return 0;
 }

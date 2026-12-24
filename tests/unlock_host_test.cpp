@@ -1159,6 +1159,46 @@ static void testPowerPrefs() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 12: Login password changed in System Settings
+// -----------------------------------------------------------------------------
+static void testLoginPasswordChange() {
+    // Bytes made with the encoder of UniXNU make-macos-autologin-addon.py
+    std::vector<uint8_t> raw;
+    CHECK(encodeKcPassword("macos", raw) && raw == hexBytes("10e8314ca1bcddeaa3b91f7d"), "short password");
+    CHECK(encodeKcPassword("elevenchars", raw) && raw.size() == 12u, "11 characters and the NUL fill one block");
+    CHECK(encodeKcPassword("twelve_chars", raw) && raw.size() == 24u, "12 characters need a second block for the NUL");
+    std::string dec;
+    CHECK(decodeKcPassword(raw.data(), raw.size(), dec) && dec == "twelve_chars", "read back");
+    CHECK(!encodeKcPassword("", raw) && raw.empty(), "empty password");
+    CHECK(!encodeKcPassword(std::string("a\0b", 3), raw), "embedded NUL");
+    CHECK(encodeKcPassword(std::string(503, 'x'), raw) && raw.size() == 504u, "longest password the reader takes");
+    CHECK(!encodeKcPassword(std::string(504, 'x'), raw), "too long for the reader");
+
+    const std::string shadow = ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>";
+    const std::string kerberos = ";Kerberosv5;;anna@LKDC:SHA1.00;LKDC:SHA1.00";
+    CHECK(needsSecureTokenDisabledTag({shadow, kerberos}, "autologin=1 aks-fv=0"), "plain local account");
+    CHECK(!needsSecureTokenDisabledTag({shadow, kerberos, kSecureTokenDisabledTag}, ""), "tag is not added twice");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";DisabledTags;Other"}, ""), "other tags are left alone");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, ""), "account with a SecureToken");
+    CHECK(!needsSecureTokenDisabledTag({shadow}, "autologin=1 aks-fv=1"), "SEP credentials are provided");
+    CHECK(!needsSecureTokenDisabledTag({kerberos}, ""), "no ShadowHash");
+    CHECK(!needsSecureTokenDisabledTag({}, ""), "nothing read");
+
+    const std::string user = "anna", uuid = "1A841893-00F8-5A5F-8AAC-1CCAC7C0D4F3";
+    const uint8_t salt[kSaltLen] = {1}, iv[kIvLen] = {2}, salt2[kSaltLen] = {3}, iv2[kIvLen] = {4};
+    VaultSlot slot;
+    CHECK(encryptSlot("258012", "old", user, uuid, "pin", salt, iv, kMinPbkdf2Iters, slot), "stored PIN");
+    slot.pinLength = 6u;
+    const std::vector<uint8_t> before = slot.ciphertext;
+    CHECK(!rekeySlot(slot, "258013", "new", user, uuid, kVaultVersion, "pin", salt2, iv2) && slot.ciphertext == before,
+          "a wrong PIN changes nothing");
+    CHECK(rekeySlot(slot, "258012", "new", user, uuid, kVaultVersion, "pin", salt2, iv2) && slot.pinLength == 6u,
+          "the PIN in use");
+    CHECK(decryptSlot(slot, "258012", user, uuid, kVaultVersion, "pin", dec) && dec == "new", "PIN gives the new password");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1172,12 +1212,13 @@ int main() {
     testAudioSpinThrottle();
     testAuthDbBackupPlanning();
     testPowerPrefs();
+    testLoginPasswordChange();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/12 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/13 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

@@ -837,6 +837,65 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return buildStatusJson();
     }
 
+    // After the login password was changed elsewhere: bring /etc/kcpassword and the stored PIN and pattern up to date.
+    // Automatic login is never turned on here.
+    if (cmd == "sync_login_password") {
+        if (!peer.isTrustedUi) return errJson("unauthorized");
+        std::string user, pass, pin, pattern;
+        auto finish = [&](const std::string &resp) {
+            secureZeroString(pass);
+            secureZeroString(pin);
+            secureZeroString(pattern);
+            return resp;
+        };
+        const bool complete = json_detail::findJsonString(req, "username", user) &&
+                              json_detail::findJsonString(req, "password", pass);
+        (void)json_detail::findJsonString(req, "pinSecret", pin);
+        (void)json_detail::findJsonString(req, "patternSecret", pattern);
+        if (!complete) return finish(errJson("bad_request"));
+        if (!verifyMacOSPassword(user, pass)) return finish(errJson("invalid_macos_password"));
+
+        std::string autoUser;
+        const bool autoLogin = getAutoLoginUser(autoUser) && autoUser == user;
+        VaultEnvelope env;
+        const bool vault = loadVault(env) && (env.pinSlot.enabled || env.patternSlot.enabled);
+        if (vault) {
+            if (env.username != user) return finish(errJson("vault_user_mismatch"));
+            const std::string hwUuid = getHardwareUuid();
+            if (hwUuid.empty()) return finish(errJson("hw_uuid_missing"));
+            uint8_t salt[kSaltLen], iv[kIvLen];
+            if (env.pinSlot.enabled) {
+                std::string norm;
+                if (!normalizePin(pin, norm)) return finish(errJson("invalid_pin_format"));
+                if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) return finish(errJson("rng_failed"));
+                const bool ok = rekeySlot(env.pinSlot, norm, pass, user, hwUuid, env.version, "pin", salt, iv);
+                secureZeroString(norm);
+                if (!ok) return finish(errJson("wrong_pin"));
+            }
+            if (env.patternSlot.enabled) {
+                std::vector<uint8_t> rawNodes, normNodes;
+                if (!parsePatternString(pattern, rawNodes) || !normalizePattern(rawNodes, normNodes))
+                    return finish(errJson("invalid_pattern_format"));
+                if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) return finish(errJson("rng_failed"));
+                std::string norm = patternToCanonicalString(normNodes);
+                const bool ok = rekeySlot(env.patternSlot, norm, pass, user, hwUuid, env.version, "pattern", salt, iv);
+                secureZeroString(norm);
+                if (!ok) return finish(errJson("wrong_pattern"));
+            }
+        }
+
+        if (autoLogin && !writeKcPasswordFile(pass)) return finish(errJson("kcpassword_save_failed"));
+        if (vault) {
+            if (!saveVault(env)) return finish(errJson("vault_save_failed"));
+            LockoutState lst = loadLockout();
+            recordSuccessfulAuth(lst, now);
+            saveLockout(lst);
+        }
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] sync_login_password OK autoLogin=%d vault=%d", (int)autoLogin, (int)vault);
+        return finish("{\"ok\":true,\"autoLoginUpdated\":" + jsonBool(autoLogin) +
+                      ",\"vaultUpdated\":" + jsonBool(vault) + "}");
+    }
+
     if (cmd == "set_prefs") {
         VaultEnvelope env;
         if (!loadVault(env)) {
@@ -991,6 +1050,13 @@ int main() {
         }
     }
     std::thread(restorePowerPrefs).detach();
+    std::thread([] {
+        bool added = false;
+        const bool ok = ensureLocalPasswordChangeable(added);
+        if (added || !ok) {
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] startup password change support ok=%d added=%d", (int)ok, (int)added);
+        }
+    }).detach();
     gAudioSpinGuard.start();
 
     unlink(kSockPath);

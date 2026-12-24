@@ -777,6 +777,27 @@ inline bool decryptSlot(const VaultSlot &slot,
     return true;
 }
 
+// Encrypts `newPassword` under the PIN or pattern the slot already has. A secret that does not open the slot is refused,
+// so a typing error cannot replace the PIN. The slot is unchanged on failure.
+inline bool rekeySlot(VaultSlot &slot,
+                      const std::string &secret,
+                      const std::string &newPassword,
+                      const std::string &username,
+                      const std::string &hwUuid,
+                      uint32_t version,
+                      const char *slotName,
+                      const uint8_t salt[kSaltLen],
+                      const uint8_t iv[kIvLen]) {
+    std::string stored;
+    const bool opened = decryptSlot(slot, secret, username, hwUuid, version, slotName, stored);
+    secureZeroString(stored);
+    if (!opened) return false;
+    VaultSlot next = slot;
+    if (!encryptSlot(secret, newPassword, username, hwUuid, slotName, salt, iv, kDefaultPbkdf2Iters, next)) return false;
+    slot = next;
+    return true;
+}
+
 // -----------------------------------------------------------------------------
 // Minimal Strict JSON Serialization / Parsing (zero external dependencies)
 // -----------------------------------------------------------------------------
@@ -1083,15 +1104,17 @@ inline bool parseLockoutJson(const std::string &json, LockoutState &out) {
 // -----------------------------------------------------------------------------
 // Matches Apple loginwindow's /etc/kcpassword cyclic 11-byte XOR obfuscation
 // (verified against work/UniXNU/scripts/make-macos-data-seed.py).
+static constexpr uint8_t kKcPasswordKey[11] = {
+    0x7Du, 0x89u, 0x52u, 0x23u, 0xD2u, 0xBCu, 0xDDu, 0xEAu, 0xA3u, 0xB9u, 0x1Fu
+};
+static constexpr size_t kKcPasswordMaxFile = 512u; // what readKcPasswordFile() reads
+
 inline bool decodeKcPassword(const uint8_t *raw, size_t len, std::string &outPassword) {
     outPassword.clear();
     if (!raw || len == 0 || len > 4096) return false;
-    static constexpr uint8_t kKey[11] = {
-        0x7Du, 0x89u, 0x52u, 0x23u, 0xD2u, 0xBCu, 0xDDu, 0xEAu, 0xA3u, 0xB9u, 0x1Fu
-    };
     outPassword.reserve(len);
     for (size_t i = 0; i < len; ++i) {
-        uint8_t ch = static_cast<uint8_t>(raw[i] ^ kKey[i % sizeof(kKey)]);
+        uint8_t ch = static_cast<uint8_t>(raw[i] ^ kKcPasswordKey[i % sizeof(kKcPasswordKey)]);
         if (ch == 0u) {
             break;
         }
@@ -1100,6 +1123,20 @@ inline bool decodeKcPassword(const uint8_t *raw, size_t len, std::string &outPas
     if (outPassword.empty()) {
         secureZeroString(outPassword);
         return false;
+    }
+    return true;
+}
+
+// The password with its NUL, padded with NULs to a multiple of 12 bytes, then obfuscated.
+inline bool encodeKcPassword(const std::string &password, std::vector<uint8_t> &out) {
+    out.clear();
+    if (password.empty() || password.find('\0') != std::string::npos) return false;
+    const size_t len = (password.size() / 12u + 1u) * 12u;
+    if (len > kKcPasswordMaxFile) return false;
+    out.resize(len);
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t ch = i < password.size() ? static_cast<uint8_t>(password[i]) : 0u;
+        out[i] = static_cast<uint8_t>(ch ^ kKcPasswordKey[i % sizeof(kKcPasswordKey)]);
     }
     return true;
 }
@@ -1123,6 +1160,21 @@ inline bool bootArgsHasFlag(const std::string &bootArgs, const char *key, const 
         }
     }
     return false;
+}
+
+// Without the tag opendirectoryd creates a SEP credential on every password change, which AppleKeyStore does not support
+// here, and then cancels the change. The tag also keeps the account from ever getting a SecureToken, so it is not added
+// when aks-fv=1 provides these credentials, nor to an account that has a token or any DisabledTags entry.
+static constexpr const char *kSecureTokenDisabledTag = ";DisabledTags;SecureToken";
+
+inline bool needsSecureTokenDisabledTag(const std::vector<std::string> &authorities, const std::string &bootArgs) {
+    if (bootArgsHasFlag(bootArgs, "aks-fv", "1")) return false;
+    bool shadowHash = false;
+    for (const std::string &a : authorities) {
+        if (a.rfind(";SecureToken;", 0) == 0 || a.rfind(";DisabledTags;", 0) == 0) return false;
+        if (a.rfind(";ShadowHash;", 0) == 0) shadowHash = true;
+    }
+    return shadowHash;
 }
 
 // Pure policy gate for cold-boot dev auto-login (all 4 guards must hold).

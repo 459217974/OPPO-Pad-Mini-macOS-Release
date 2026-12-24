@@ -66,6 +66,15 @@ func opdUnlockAccount(reported: String?, vaultPresent: Bool, exists: (String) ->
     return reported
 }
 
+func opdPasswordSyncText(autoLogin: Bool, vault: Bool) -> String {
+    switch (autoLogin, vault) {
+    case (true, true): return "已更新自动登录和触控解锁"
+    case (true, false): return "已更新自动登录"
+    case (false, true): return "已更新触控解锁；自动登录未打开"
+    case (false, false): return "密码正确；自动登录未打开，无需更新"
+    }
+}
+
 /// `error` is nil when opd-unlockd did not answer.
 func opdUnlockErrorText(error: String?, detail: String?) -> String {
     let text: String
@@ -76,6 +85,11 @@ func opdUnlockErrorText(error: String?, detail: String?) -> String {
     case "vault_save_failed": text = "无法写入解锁数据"
     case "invalid_pin_format": return "PIN 需为 4–8 位纯数字"
     case "invalid_pattern_format": return "手势至少需连接 4 个节点"
+    case "wrong_pin": return "PIN 不正确，请输入现在使用的 PIN"
+    case "wrong_pattern": return "手势不正确，请画现在使用的手势"
+    case "vault_user_mismatch": return "PIN 或手势属于另一个账户，请重新设置"
+    case "kcpassword_save_failed": return "无法更新自动登录"
+    case "unknown_cmd": return "后台服务 opd-unlockd 版本过旧，请更新 OPDUnlock 组件"
     case "enable_authdb_failed": text = "无法修改系统登录设置"
     case "disable_authdb_failed": text = "无法还原系统登录设置"
     case "unauthorized": return "后台服务拒绝了这个请求"

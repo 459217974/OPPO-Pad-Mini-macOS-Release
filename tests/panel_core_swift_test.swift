@@ -71,5 +71,9 @@ struct PanelCoreSwiftTest {
               "the cause is shown")
         check(opdUnlockErrorText(error: "vault_missing", detail: nil) == "请先设置 PIN 或手势", "no PIN yet")
         check(opdUnlockErrorText(error: nil, detail: nil).contains("未响应"), "no answer")
+        check(opdUnlockErrorText(error: "unknown_cmd", detail: "sync_login_password").contains("版本过旧"), "old service")
+        check(opdPasswordSyncText(autoLogin: true, vault: false) == "已更新自动登录", "no PIN set")
+        check(opdPasswordSyncText(autoLogin: false, vault: true).contains("自动登录未打开"), "automatic login is off")
+        check(opdPasswordSyncText(autoLogin: false, vault: false).contains("无需更新"), "nothing to update")
     }
 }

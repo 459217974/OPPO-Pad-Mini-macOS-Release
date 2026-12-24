@@ -446,6 +446,28 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
+    /// `pin` and `pattern` are the ones in use, nil when not set.
+    func syncPassword(password: String, pin: String?, pattern: [Int]?, completion: @escaping (Bool, String) -> Void) {
+        var req: [String: Any] = ["cmd": "sync_login_password", "username": username, "password": password]
+        if let pin { req["pinSecret"] = pin }
+        if let pattern { req["patternSecret"] = pattern.map(String.init).joined(separator: "-") }
+        busy = true
+        Task.detached(priority: .userInitiated) { [req] in
+            let resp = OPDUnlockDaemonClient.send(req)
+            await MainActor.run {
+                self.busy = false
+                let ok = (resp?["ok"] as? Bool) == true
+                self.feedbackIsError = !ok
+                self.feedbackText = ok
+                    ? opdPasswordSyncText(autoLogin: (resp?["autoLoginUpdated"] as? Bool) ?? false,
+                                          vault: (resp?["vaultUpdated"] as? Bool) ?? false)
+                    : "同步失败：\(Self.errorText(resp))"
+                completion(ok, self.feedbackText)
+                self.refresh()
+            }
+        }
+    }
+
     func resetLockout(password: String, completion: @escaping (Bool, String) -> Void) {
         let user = username
         busy = true
@@ -588,6 +610,9 @@ struct OPDUnlockControlCard: View {
 
     /// opd-unlockd keeps these choices next to the PIN or pattern, so there has to be one.
     private var configured: Bool { unlockStore.pinEnabled || unlockStore.patternEnabled }
+
+    private var asksForPin: Bool { editor == .pin || (editor == .syncPassword && unlockStore.pinEnabled) }
+    private var asksForPattern: Bool { editor == .pattern || (editor == .syncPassword && unlockStore.patternEnabled) }
 
     private var subtitleText: String {
         if !unlockStore.daemonReachable { return "后台服务未连接" }
@@ -795,6 +820,7 @@ struct OPDUnlockControlCard: View {
                             editor = (editor == .syncPassword) ? .none : .syncPassword
                             macosPassword = ""
                             newPin = ""
+                            recordedPattern = []
                             localMsg = ""
                         }
                     }
@@ -857,7 +883,7 @@ struct OPDUnlockControlCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .focused($focusedField, equals: .macosPassword)
                 .onSubmit {
-                    if editor == .pin || editor == .syncPassword {
+                    if asksForPin {
                         focusedField = .newPin
                     } else {
                         commitEditor()
@@ -911,12 +937,12 @@ struct OPDUnlockControlCard: View {
                 onRequestKeyboard?(false)
             }
 
-            if editor == .pin || editor == .syncPassword {
+            if asksForPin {
                 HStack(spacing: 6) {
                     SecureField(
                         "",
                         text: $newPin,
-                        prompt: Text("输入 4–8 位数字 PIN").foregroundStyle(Color.white.opacity(0.55))
+                        prompt: Text(editor == .syncPassword ? "输入现在使用的 PIN" : "输入 4–8 位数字 PIN").foregroundStyle(Color.white.opacity(0.55))
                     )
                     .labelsHidden()
                     .textFieldStyle(.plain)
@@ -961,7 +987,7 @@ struct OPDUnlockControlCard: View {
                 }
             }
 
-            if editor == .pattern {
+            if asksForPattern {
                 HStack {
                     Spacer()
                     OPDMiniPatternRecorder(recordedNodes: $recordedPattern)
@@ -1016,7 +1042,7 @@ struct OPDUnlockControlCard: View {
         case .pin:          return "设置 / 修改数字 PIN（4–8 位）"
         case .pattern:      return "录制 3×3 九宫格解锁手势"
         case .enableAuth:   return "校验系统密码以启用触控锁屏"
-        case .syncPassword: return "系统改密后重新加密同步 Vault"
+        case .syncPassword: return "在系统设置改过登录密码后，更新自动登录和触控解锁"
         case .none:         return ""
         }
     }
@@ -1029,7 +1055,13 @@ struct OPDUnlockControlCard: View {
         }
         let pw = macosPassword
         switch editor {
-        case .pin, .syncPassword:
+        case .syncPassword:
+            unlockStore.syncPassword(password: pw, pin: asksForPin ? newPin : nil,
+                                     pattern: asksForPattern ? recordedPattern : nil) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = ""; newPin = ""; recordedPattern = [] }
+                else { localErr = true; localMsg = msg }
+            }
+        case .pin:
             let digits = newPin.filter(\.isNumber)
             guard digits.count >= 4 && digits.count <= 8 && digits == newPin else {
                 localErr = true; localMsg = "PIN 需为 4–8 位纯数字"; return
