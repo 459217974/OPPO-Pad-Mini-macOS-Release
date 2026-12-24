@@ -6,6 +6,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <cstring>
 
 using namespace opd2515_awdl;
@@ -1058,6 +1059,7 @@ struct FakeRadio {
     bool     locked = false;
     bool     roomy = true;
     bool     sendOk = true;
+    uint32_t lossOf4 = 0u; // of 4 frames at a chosen rate, how many are not heard
     uint32_t desc = 0u, sends = 0u, ring = 0u, freed = 0u, lastRate = 99u;
     uint8_t  lastByte = 0u;
     struct Air { uint32_t desc; uint64_t endUs; bool ok; };
@@ -1080,7 +1082,7 @@ struct FakeRadio {
         if (!sendOk) return false;
         const uint64_t start = freeAtUs > us ? freeAtUs : us;
         freeAtUs = start + frameUs;
-        const bool ok = hears(start) && hears(freeAtUs - 1u);
+        const bool ok = hears(start) && hears(freeAtUs - 1u) && !(mbps != 0u && lossOf4 != 0u && desc % 4u < lossOf4);
         if (!ok) freeAtUs += 10u * frameUs; // the firmware's own tries before it reports a failure
         assert(airN < kAwdlUniMaxUnreported);
         *descId = ++desc;
@@ -1090,8 +1092,7 @@ struct FakeRadio {
     }
     void report(AwdlUniQueue &q) {
         while (airN && air[0].endUs <= us) {
-            q.measure(air[0].desc, air[0].ok, *st, nowUs(), tsfUs());
-            if (q.complete(air[0].desc, air[0].ok, nowMs())) ++freed;
+            if (q.report(air[0].desc, air[0].ok, *st, nowMs(), nowUs(), tsfUs())) ++freed;
             for (uint32_t k = 1u; k < airN; ++k) air[k - 1u] = air[k];
             --airN;
         }
@@ -1228,6 +1229,96 @@ void test_unicast_tune() {
     assert(q.pick(now, all) >= 0);
 }
 
+// A device that often misses the chosen rate gets the firmware's 6 Mbit/s for a while.
+void test_unicast_rate_fallback() {
+    AwdlUniRate a{};
+    const auto feed = [&](uint32_t fails, uint32_t oks, uint64_t ms, uint32_t limit = kAwdlUniRateFails) {
+        bool hit = false;
+        for (uint32_t i = 0u; i < oks; ++i) hit = a.report(true, ms, limit) || hit;
+        for (uint32_t i = 0u; i < fails; ++i) hit = a.report(false, ms, limit) || hit;
+        return hit;
+    };
+    // One failure below the limit changes nothing, and the next window starts from zero.
+    for (uint32_t n = 0u; n < 5u; ++n) assert(!feed(kAwdlUniRateFails - 1u, kAwdlUniRateWindow + 1u - kAwdlUniRateFails, 10u));
+    assert(!a.slow(10u) && a.tries == 0u);
+    // At the limit: 2 s, then 4, 8, 16 and 16 s while the rate keeps failing.
+    uint64_t t = 10u;
+    const uint32_t kSlow[5] = { 2000u, 4000u, 8000u, 16000u, 16000u };
+    for (uint32_t s : kSlow) {
+        assert(feed(kAwdlUniRateFails, 0u, t) && a.slow(t + s - 1u) && !a.slow(t + s));
+        assert(!feed(64u, 0u, t + 1u) && a.tries == 0u);   // frames from before the change do not count
+        t += s;
+    }
+    assert(!feed(0u, kAwdlUniRateWindow, t) && feed(kAwdlUniRateFails, 0u, t) && a.slow(t + 1999u) && !a.slow(t + 2000u));
+    a = AwdlUniRate{};
+    assert(!feed(200u, 0u, 1u, 0u) && !a.slow(1u));        // 0 turns it off
+    assert(feed(1u, 0u, 1u, 1u));
+
+    AwdlUniTune tune{};
+    assert(tune.rateFails == 24u && tune.set("slow", 0u) && tune.rateFails == 0u && tune.set("slow", 64u) && !tune.set("slow", 65u));
+
+    // In the queue: per device, for first tries only, and not for frames that went out at 6 Mbit/s anyway.
+    static uint8_t frame[4];
+    static uint8_t scratch[1600];
+    static AwdlUniQueue q;
+    const auto all = [](const uint8_t *) { return true; };
+    const auto failures = [&](bool rated) {
+        q = AwdlUniQueue{};
+        for (uint32_t n = 1u; n <= kAwdlUniRateFails; ++n) {
+            assert(q.add(kPhaseA, frame, 4u, 0u));
+            const int i = q.pick(1u, all);
+            assert(i >= 0);
+            q.sent(i, n, 1u, 1u, rated);
+            (void)q.complete(n, false, 1u);
+            while (q.takeAny()) {}
+            q.flows[0].holdUntilMs = 0u;
+        }
+        return q.stats.slowed;
+    };
+    assert(failures(false) == 0u && q.firstRate(kPhaseA, 24u, 2u) == 24u);
+    assert(failures(true) == 1u && q.firstRate(kPhaseA, 24u, 2u) == 0u && q.firstRate(kPhaseB, 24u, 2u) == 24u);
+    assert(q.firstRate(kPhaseA, 24u, 1u + kAwdlUniSlowMs) == 24u);
+
+    // The pump sends at that rate, and stops earlier before the device leaves, since each frame takes longer.
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kHalfSeq, 500u, 64u * 5u, 64u, 1000000000ULL) != nullptr); // on 149 from 524 to 1048 ms
+    const auto pump = [&](bool slow, uint64_t us, uint32_t *rate) {
+        q = AwdlUniQueue{};
+        for (uint32_t k = 0u; k < 8u; ++k) assert(q.add(kPhaseA, frame, 4u, us / 1000u));
+        if (slow) q.flows[0].rate.slowUntilMs = 5000u;
+        FakeRadio r{};
+        r.st = &st; r.dst = kPhaseA; r.us = us;
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+        *rate = r.lastRate;
+        for (const auto &e : q.entries) assert(e.state != AwdlUniQueue::kSent || e.rated == !slow);
+        return r.sends;
+    };
+    uint32_t rate = 99u;
+    assert(pump(false, 600000u, &rate) == kAwdlUniFlowFlight && rate == 24u);
+    assert(pump(true, 600000u, &rate) == kAwdlUniFlowFlight && rate == 0u);
+    assert(pump(false, 1048576u - 9u * 1024u, &rate) == kAwdlUniFlowFlight && pump(true, 1048576u - 9u * 1024u, &rate) == 2u);
+
+    // Three of four frames at 24 Mbit/s are lost: with the fallback more arrive than without it, and close to a fixed 6 Mbit/s.
+    const auto delivered = [&](uint32_t mbps, uint32_t loss, uint32_t limit) {
+        q = AwdlUniQueue{};
+        q.tune.rateFails = limit;
+        FakeRadio r{};
+        r.st = &st; r.dst = kPhaseA; r.lossOf4 = loss;
+        for (uint32_t ms = 0u; ms < 30000u; ++ms) {
+            r.us = ms * 1000ULL;
+            while (q.expire(ms)) {}
+            r.report(q);
+            while (q.add(kPhaseA, frame, 4u, ms)) {}
+            awdlUniPump(q, st, 149u, mbps, true, false, scratch, r);
+        }
+        return q.stats.delivered;
+    };
+    const uint32_t fixed6 = delivered(0u, 3u, 0u), stuck = delivered(24u, 3u, 0u), adapted = delivered(24u, 3u, kAwdlUniRateFails);
+    assert(adapted > stuck * 3u / 2u && adapted > fixed6 * 85u / 100u);
+    assert(delivered(24u, 0u, kAwdlUniRateFails) == delivered(24u, 0u, 0u) && q.stats.slowed == 0u);
+}
+
 void test_unicast_meter() {
     typedef AwdlUniMeter M;
     assert(M::bucket(0u, 2000u) == 0u && M::bucket(1999u, 2000u) == 0u && M::bucket(2000u, 2000u) == 1u);
@@ -1260,11 +1351,30 @@ void test_unicast_meter() {
     pumpAt(531000u);
     assert(held(kAwdlUniFlowFull) == 1000u);
 
+    // No room does not hold anything back while the device takes no more, is away, or nothing waits.
+    r.roomy = false;
+    pumpAt(531000u);
+    assert(q.meter.waitKind == kAwdlUniFlowFull);
+    {
+        static AwdlUniQueue o;
+        o = AwdlUniQueue{};
+        FakeRadio n{};
+        n.st = &st; n.dst = kPhaseA; n.roomy = false; n.us = 500000u;
+        awdlUniPump(o, st, 149u, 24u, true, false, scratch, n);
+        assert(o.meter.waitKind == kAwdlUniIdle);
+        assert(o.add(kPhaseA, buf[0], 4u, 500u));
+        awdlUniPump(o, st, 149u, 24u, true, false, scratch, n);
+        assert(o.meter.waitKind == kAwdlUniAway);
+        n.us = 600000u;
+        awdlUniPump(o, st, 149u, 24u, true, false, scratch, n);
+        assert(o.meter.waitKind == kAwdlUniNoRoom && o.inFlight == 0u && o.waiting(kPhaseA) && n.sends == 0u);
+    }
+    r.roomy = true;
+
     // Reports: 1 ms, then 3 ms later one more, then a failure 40 ms after the hand-over.
     const auto report = [&](uint32_t desc, bool ok, uint64_t us) {
         r.us = us;
-        q.measure(desc, ok, st, r.nowUs(), r.tsfUs());
-        (void)q.complete(desc, ok, r.nowMs());
+        (void)q.report(desc, ok, st, r.nowMs(), r.nowUs(), r.tsfUs());
     };
     report(1u, true, 531000u);
     assert(q.meter.okDelay[0] == 1u && q.meter.gap[0] + q.meter.gap[1] + q.meter.gap[2] == 0u);
@@ -1295,6 +1405,24 @@ void test_unicast_meter() {
     pumpAt(706000u);
     assert(q.meter.waitKind == kAwdlUniIdle && held(kAwdlUniIdle) == 100000u);
 
+    // With several devices the reason is that of the oldest waiting frame, whatever place its device has in the table.
+    const auto none = [](const uint8_t *) { return false; };
+    for (uint32_t oldFirst = 0u; oldFirst < 2u; ++oldFirst) {
+        q = AwdlUniQueue{};
+        const uint8_t *held1 = oldFirst ? kPhaseA : kPhaseB;
+        assert(q.add(kPhaseA, buf[0], 4u, 0u) && q.add(kPhaseB, buf[1], 4u, 0u));
+        if (!oldFirst) q.entries[0].order = 2u;            // the second device's frame is the older one
+        for (auto &f : q.flows) if (memcmp(f.dst, held1, 6u) == 0) f.holdUntilMs = 100u;
+        assert(q.pick(10u, none) == -1 && q.blocked == kAwdlUniHeld);
+        assert(q.pick(100u, none) == -1 && q.blocked == kAwdlUniAway);
+    }
+    // Everything in the air at the common limit, although neither device is at its own.
+    q = AwdlUniQueue{};
+    q.tune.flow = 6u; q.tune.total = 4u;
+    for (uint32_t k = 0u; k < 6u; ++k) assert(q.add(k & 1u ? kPhaseB : kPhaseA, buf[k], 4u, 0u));
+    for (uint32_t k = 0u; k < 4u; ++k) q.sent(q.pick(1u, [](const uint8_t *) { return true; }), k + 1u, 1u);
+    assert(q.inFlight == 4u && q.pick(1u, [](const uint8_t *) { return true; }) == -1 && q.blocked == kAwdlUniTotalFull);
+
     // The tablet's own absence shows in `phase`: with 25 of every 100 TU away, no report of a delivered frame falls there.
     q = AwdlUniQueue{};
     static uint8_t frame[4];
@@ -1315,30 +1443,70 @@ void test_unicast_meter() {
     }
 }
 
+// Records the commands: 'a' and 'A' turn adaptive scheduling off and on, 's' sets shares.
+struct FakeQuotaIo {
+    char     log[8] = {};
+    uint32_t n = 0u, mhzA = 0u, percentA = 0u, mhzB = 0u;
+    char     fail = 0; // this command cannot be sent
+    bool put(char c) { assert(n < sizeof(log) - 1u); log[n++] = c; return c != fail; }
+    bool adaptive(bool on) { return put(on ? 'A' : 'a'); }
+    bool shares(uint32_t a, uint32_t p, uint32_t b) { mhzA = a; percentA = p; mhzB = b; return put('s'); }
+};
+
 void test_channel_quota() {
     AwdlQuota q{};
+    FakeQuotaIo io{};
+    // One round of the worker; the commands it sent.
+    const auto round = [&](bool cross, uint32_t sta, uint32_t awdl, bool sending, uint64_t ms, char fail = 0) {
+        io = FakeQuotaIo{};
+        io.fail = fail;
+        const auto step = q.next(cross, sta, awdl, sending, ms);
+        const bool ok = q.apply(step, ms, io);
+        assert(ok == (step == AwdlQuota::kKeep || fail == 0));
+        return std::string(io.log);
+    };
     assert(AwdlQuota::valid(0u) && AwdlQuota::valid(20u) && AwdlQuota::valid(80u));
     assert(!AwdlQuota::valid(19u) && !AwdlQuota::valid(81u) && !AwdlQuota::valid(100u));
-    assert(q.next(true, 5200u, 5745u, true, 1000u) == AwdlQuota::kKeep && !q.active); // off by default
+    assert(round(true, 5200u, 5745u, true, 1000u) == "" && !q.active); // off by default
     q.percent = 65u;
-    assert(q.next(true, 5200u, 5745u, false, 9000u) == AwdlQuota::kKeep);  // nothing to send
-    assert(q.next(false, 5745u, 5745u, true, 9000u) == AwdlQuota::kKeep);  // one channel
-    assert(q.next(true, 5200u, 5745u, true, 10000u) == AwdlQuota::kSet && q.setPercent == 65u);
-    assert(q.next(true, 5200u, 5745u, true, 10001u) == AwdlQuota::kKeep);  // once
+    assert(round(true, 5200u, 5745u, false, 9000u) == "");  // nothing to send
+    assert(round(false, 5745u, 5745u, true, 9000u) == "");  // one channel
+    assert(round(true, 5200u, 5745u, true, 10000u) == "as"); // adaptive scheduling off first
+    assert(io.mhzA == 5745u && io.percentA == 65u && io.mhzB == 5200u);
+    assert(round(true, 5200u, 5745u, true, 10001u) == "");  // once
     q.percent = 80u;
-    assert(q.next(true, 5200u, 5745u, true, 10002u) == AwdlQuota::kSet && q.setPercent == 80u);
-    assert(q.next(true, 5180u, 5745u, true, 10003u) == AwdlQuota::kSet && q.setStaMhz == 5180u);
+    assert(round(true, 5200u, 5745u, true, 10002u) == "as" && io.percentA == 80u);
+    assert(round(true, 5180u, 5745u, true, 10003u) == "as" && io.mhzB == 5180u);
+    assert(round(true, 5180u, 5765u, true, 10003u) == "as" && io.mhzA == 5765u);
+    assert(round(true, 5180u, 5745u, true, 10003u) == "as" && io.mhzA == 5745u);
     q.stale = true;
-    assert(q.next(true, 5180u, 5745u, true, 10004u) == AwdlQuota::kSet && !q.stale);
-    assert(q.next(true, 5180u, 5745u, false, 10004u + AwdlQuota::kIdleMs - 1u) == AwdlQuota::kKeep);
-    assert(q.next(true, 5180u, 5745u, false, 10004u + AwdlQuota::kIdleMs) == AwdlQuota::kClear && !q.active);
-    assert(q.next(true, 5180u, 5745u, false, 20000u) == AwdlQuota::kKeep); // and back only once
-    assert(q.next(true, 5180u, 5745u, true, 20001u) == AwdlQuota::kSet);
+    assert(round(true, 5180u, 5745u, true, 10004u) == "as" && !q.stale);
+    assert(round(true, 5180u, 5745u, false, 10004u + AwdlQuota::kIdleMs - 1u) == "");
+    assert(round(true, 5180u, 5745u, false, 10004u + AwdlQuota::kIdleMs) == "sA" && !q.active);
+    assert(io.mhzA == 5745u && io.percentA == 50u && io.mhzB == 5180u); // en0 keeps half if the firmware does not reset them
+    assert(round(true, 5180u, 5745u, false, 20000u) == ""); // and back only once
+    assert(round(true, 5180u, 5745u, true, 20001u) == "as");
     q.percent = 0u;
-    assert(q.next(true, 5180u, 5745u, true, 20002u) == AwdlQuota::kClear);
+    assert(round(true, 5180u, 5745u, true, 20002u) == "sA");
     q.percent = 50u;
-    assert(q.next(true, 5180u, 5745u, true, 20003u) == AwdlQuota::kSet);
-    assert(q.next(false, 0u, 0u, false, 0u) == AwdlQuota::kClear);         // interface down
+    assert(round(true, 5180u, 5745u, true, 20003u) == "as");
+    assert(round(false, 0u, 0u, false, 20004u) == "sA");    // interface down
+
+    // A command that could not be sent is sent again a little later, until it goes out.
+    constexpr uint32_t kR = AwdlQuota::kRetryMs;
+    assert(round(true, 5180u, 5745u, true, 30000u, 's') == "as" && q.active && q.stale);
+    assert(round(true, 5180u, 5745u, true, 30000u + kR - 1u) == "");
+    assert(round(true, 5180u, 5745u, true, 30000u + kR, 'a') == "a" && q.stale);
+    assert(round(true, 5180u, 5745u, true, 30000u + 2u * kR) == "as" && !q.stale);
+    assert(round(true, 5180u, 5745u, true, 30001u + 2u * kR) == "");
+    assert(round(false, 0u, 0u, false, 31000u, 'A') == "sA" && q.active);
+    assert(round(false, 0u, 0u, false, 31000u + kR - 1u) == "");
+    assert(round(false, 0u, 0u, false, 31000u + kR, 's') == "sA" && q.active); // the more important one goes out anyway
+    assert(round(false, 0u, 0u, false, 31000u + 2u * kR) == "sA" && !q.active);
+    assert(round(false, 0u, 0u, false, 32000u) == "");
+    // Shares that never got out are taken back too, since adaptive scheduling is already off then.
+    assert(round(true, 5180u, 5745u, true, 40000u, 's') == "as");
+    assert(round(false, 0u, 0u, false, 40000u + kR) == "sA" && !q.active && !q.stale);
 }
 
 // Channel sequences of a Mac on a router on channel 40, for 20 s each, at 6 Mbit/s and with the tablet away 0 or 15 % of
@@ -1403,6 +1571,7 @@ int main() {
     test_phase_after_tsf_jump();
     test_unicast_pump();
     test_unicast_tune();
+    test_unicast_rate_fallback();
     test_unicast_meter();
     test_channel_quota();
     test_unicast_mac_schedules();

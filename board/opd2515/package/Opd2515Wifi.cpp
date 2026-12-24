@@ -618,7 +618,7 @@ struct WifiCtrlState {
     uint32_t          awdlDeferTail = 0u;
     uint32_t          awdlDeferCount = 0u;
     opd2515_awdl::AwdlUniQueue        awdlUni = {}; // protected by gWifi.lock; owns buffers of kAwdlRawBufBytes
-    uint32_t          awdlUniMbps = 24u; // OFDM rate of a first try with 0x7009; 0 = the firmware's 6 Mbit/s
+    uint32_t          awdlUniMbps = 24u; // OFDM rate of a first try with 0x7009, unless AwdlUniRate lowers it; 0 = the firmware's 6 Mbit/s
     opd2515_awdl::AwdlQuota           awdlQuota = {}; // worker thread; the console only writes `percent`
     WmiResmgrQuota    awdlQuotaEvt = {}; // last report of the shares by the firmware
     uint32_t          awdlQuotaEvts = 0u;
@@ -2617,8 +2617,8 @@ void wmiProcessOneEvent(bool verboseEvents) {
                 uint64_t cntvct = 0u;
                 __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
                 IOLockLock(gWifi.lock);
-                gWifi.awdlUni.measure(oc.descId, oc.status == 0u, gWifi.awdl, wifiNowUs(), gWifi.awdl.clock.nowTsfUs(cntvct));
-                uint8_t *done = gWifi.awdlUni.complete(oc.descId, oc.status == 0u, wifiNowMs());
+                uint8_t *done = gWifi.awdlUni.report(oc.descId, oc.status == 0u, gWifi.awdl, wifiNowMs(), wifiNowUs(),
+                                                     gWifi.awdl.clock.nowTsfUs(cntvct));
                 IOLockUnlock(gWifi.lock);
                 if (done) IOFreeData(done, kAwdlRawBufBytes);
             }
@@ -4444,12 +4444,30 @@ void wifiAwdlUniRelease(bool offchan) {
                               offchan, gWifi.awdlDataTxMode == 1u || !gWifi.awdl.clock.calibrated, gWifi.awdlTxRawBuf, io);
 }
 
-// Gives the decision about the channel time back to the firmware.
+struct AwdlQuotaIo {
+    bool adaptive(bool on) {
+        uint8_t buf[0x0cu];
+        return wmiSendCmd(kWmiCmdResmgrOcs, buf, buildWmiResmgrOcsCmd(buf, on));
+    }
+    bool shares(uint32_t mhzA, uint32_t percentA, uint32_t mhzB) {
+        uint8_t buf[0x1cu];
+        const uint32_t len = buildWmiResmgrQuotaCmd(buf, mhzA, percentA, mhzB);
+        return len != 0u && wmiSendCmd(kWmiCmdResmgrQuota, buf, len);
+    }
+};
+
 __attribute__((noinline))
-void wifiAwdlQuotaClear() {
-    uint8_t buf[0x0cu];
-    const bool ok = wmiSendCmd(kWmiCmdResmgrOcs, buf, buildWmiResmgrOcsCmd(buf, true));
-    if (gWifi.traceEvents || !ok) sm8845_usbcon_printf("[awdl] channel time back to the firmware ok=%u\r\n", ok ? 1u : 0u);
+void wifiAwdlQuotaApply(opd2515_awdl::AwdlQuota::Step step, uint64_t nowMs) {
+    auto &q = gWifi.awdlQuota;
+    if (step == opd2515_awdl::AwdlQuota::kKeep) return;
+    AwdlQuotaIo io;
+    const bool ok = q.apply(step, nowMs, io);
+    if (!gWifi.traceEvents && ok) return;
+    if (step == opd2515_awdl::AwdlQuota::kClear) {
+        sm8845_usbcon_printf("[awdl] channel time back to the firmware ok=%u\r\n", ok ? 1u : 0u);
+    } else {
+        sm8845_usbcon_printf("[awdl] channel time awdl=%u%% en0=%u%% ok=%u\r\n", q.setPercent, 100u - q.setPercent, ok ? 1u : 0u);
+    }
 }
 
 // Worker thread: fixes the shares of the two channels while AWDL sends, if the user asked for it (`s6 wifi awdl quota`).
@@ -4459,18 +4477,7 @@ void wifiAwdlQuotaTick(bool crossChan, uint64_t nowMs) {
     if (q.percent == 0u && !q.active) return;
     if (!gWifi.disableCreditFlow && gWifi.wmiTxCredits < 2u) return; // the next round, a millisecond later, is early enough
     const bool sending = __atomic_load_n(&gWifi.awdlUni.count, __ATOMIC_RELAXED) != 0u;
-    const auto step = q.next(crossChan && gWifi.staState == OPD_STA_UP, gWifi.connFreqMhz, gWifi.awdlFreqMhz, sending, nowMs);
-    if (step == opd2515_awdl::AwdlQuota::kClear) {
-        wifiAwdlQuotaClear();
-    } else if (step == opd2515_awdl::AwdlQuota::kSet) {
-        uint8_t ocs[0x0cu], buf[0x1cu];
-        const uint32_t len = buildWmiResmgrQuotaCmd(buf, q.setAwdlMhz, q.setPercent, q.setStaMhz);
-        const bool ok = len != 0u && wmiSendCmd(kWmiCmdResmgrOcs, ocs, buildWmiResmgrOcsCmd(ocs, false)) &&
-                        wmiSendCmd(kWmiCmdResmgrQuota, buf, len);
-        if (gWifi.traceEvents || !ok) {
-            sm8845_usbcon_printf("[awdl] channel time awdl=%u%% en0=%u%% ok=%u\r\n", q.setPercent, 100u - q.setPercent, ok ? 1u : 0u);
-        }
-    }
+    wifiAwdlQuotaApply(q.next(crossChan && gWifi.staState == OPD_STA_UP, gWifi.connFreqMhz, gWifi.awdlFreqMhz, sending, nowMs), nowMs);
 }
 
 __attribute__((noinline))
@@ -4794,7 +4801,9 @@ bool wifiAwdlRecoverVdev() {
 __attribute__((noinline))
 void wifiAwdlDoStop() {
     gWifi.awdlEnabled = false;
-    if (gWifi.awdlQuota.next(false, 0u, 0u, false, 0u) == opd2515_awdl::AwdlQuota::kClear) wifiAwdlQuotaClear();
+    // While both channels are still in use. If it cannot be sent, wifiAwdlTickWorker() tries again.
+    const uint64_t quotaMs = wifiNowMs();
+    wifiAwdlQuotaApply(gWifi.awdlQuota.next(false, 0u, 0u, false, quotaMs), quotaMs);
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
         gWifi.awdlDeferHead = 0u;
@@ -4861,16 +4870,17 @@ void wifiAwdlDumpCounts16(const char *name, const uint32_t c[16]) {
 __attribute__((noinline))
 void wifiAwdlDumpTune() {
     const auto &t = gWifi.awdlUni.tune;
-    sm8845_usbcon_printf("[awdl] x-chan tune: flow=%u total=%u hold=%u holdmax=%u ms tail=%u head=%u TU period=%u TU\r\n",
-                         t.flow, t.total, t.holdMs, t.holdMaxMs, t.tailTu, t.headTu, t.periodTu);
+    sm8845_usbcon_printf("[awdl] x-chan tune: flow=%u total=%u hold=%u holdmax=%u ms tail=%u head=%u TU period=%u TU slow=%u of %u\r\n",
+                         t.flow, t.total, t.holdMs, t.holdMaxMs, t.tailTu, t.headTu, t.periodTu,
+                         t.rateFails, opd2515_awdl::kAwdlUniRateWindow);
 }
 
 __attribute__((noinline))
 void wifiAwdlDumpQuota() {
     const auto &q = gWifi.awdlQuota;
     const auto &e = gWifi.awdlQuotaEvt;
-    sm8845_usbcon_printf("[awdl] channel time: want=%u%% set=%u firmware(events=%u type=%u %u:%u%% %u:%u%%)\r\n",
-                         q.percent, q.active ? q.setPercent : 0u, gWifi.awdlQuotaEvts, e.type, e.mhz[0], e.percent[0], e.mhz[1],
+    sm8845_usbcon_printf("[awdl] channel time: want=%u%% sent=%u%% firmware(events=%u type=%u %u:%u%% %u:%u%%)\r\n",
+                         q.percent, q.active && !q.stale ? q.setPercent : 0u, gWifi.awdlQuotaEvts, e.type, e.mhz[0], e.percent[0], e.mhz[1],
                          e.percent[1]);
 }
 
@@ -4927,9 +4937,9 @@ void wifiAwdlDumpStatus() {
         a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic);
     const auto &u = gWifi.awdlUni;
     sm8845_usbcon_printf(
-        "[awdl] unicast x-chan: queued=%u delivered=%u retry=%u drop(timeout=%u retries=%u full=%u) noReport=%u now(wait=%u air=%u overdue=%u) rate=%u\r\n",
+        "[awdl] unicast x-chan: queued=%u delivered=%u retry=%u drop(timeout=%u retries=%u full=%u) noReport=%u now(wait=%u air=%u overdue=%u) rate=%u slowed=%u\r\n",
         u.stats.queued, u.stats.delivered, u.stats.retries, u.stats.dropTimeout, u.stats.dropRetries, u.stats.dropFull,
-        u.stats.noReport, u.count - u.inFlight - u.silent, u.inFlight, u.silent, gWifi.awdlUniMbps ? gWifi.awdlUniMbps : 6u);
+        u.stats.noReport, u.count - u.inFlight - u.silent, u.inFlight, u.silent, gWifi.awdlUniMbps ? gWifi.awdlUniMbps : 6u, u.stats.slowed);
     wifiAwdlDumpUniMeter();
 }
 
@@ -5050,7 +5060,10 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     // Before the returns below: the deadline also holds while the interface is down, during a scan and while joining.
     wifiAwdlUniExpire();
 
-    if (!gWifi.awdlEnabled || !gWifi.awdlVdevUp) return;
+    if (!gWifi.awdlEnabled || !gWifi.awdlVdevUp) {
+        wifiAwdlQuotaTick(false, wifiNowMs()); // only has something to do when the clear could not be sent
+        return;
+    }
 
     // Refresh nowMs after any synchronous start/stop/MAC-rotation above so unsigned deltas never underflow!
     nowMs = wifiNowMs();
@@ -6593,6 +6606,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.awdlVdevStarted = false;
     gWifi.awdlVdevUp = false;
     gWifi.awdlQuota.active = gWifi.awdlQuota.stale = false; // the firmware starts without fixed shares
+    gWifi.awdlQuota.retryAtMs = 0u;
     memset(gWifi.txSlotBusy, 0, sizeof(gWifi.txSlotBusy));
     memset(gWifi.txSlotIsAwdl, 0, sizeof(gWifi.txSlotIsAwdl));
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
@@ -7018,7 +7032,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             IOLockUnlock(gWifi.lock);
             if (!ok) {
                 sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl tune [flow <1-24>|total <1-24>|hold <0-500 ms>|holdmax <0-500 ms>|tail <0-32 TU>|"
-                                     "head <0-32 TU>|period <10-2000 TU>|default|clear]\r\n");
+                                     "head <0-32 TU>|period <10-2000 TU>|slow <0-64 failures>|default|clear]\r\n");
             }
             wifiAwdlDumpTune();
             return true;

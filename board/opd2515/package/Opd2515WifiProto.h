@@ -1463,11 +1463,12 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // ---- WMI_RESMGR: how the firmware divides the radio's time between two channels ----
-// Layouts from wmi_unified.h (wmi_resmgr_adaptive_ocs_enable_disable_cmd_fixed_param, wmi_resmgr_set_chan_time_quota_cmd_fixed_param,
-// wmi_resmgr_chan_time_quota_changed_event_fixed_param), as qcacld's send_set_mcc_channel_time_quota_cmd_tlv() fills them.
+// Command layouts from the public wmi_unified.h (wmi_resmgr_adaptive_ocs_enable_disable_cmd_fixed_param,
+// wmi_resmgr_set_chan_time_quota_cmd_fixed_param), as qcacld's send_set_mcc_channel_time_quota_cmd_tlv() fills the second.
 
 // Adaptive scheduling moves the shares by load, so it goes off before fixed shares are set; the firmware does the same
-// (0xc03f9278). Turning it on puts the shares back to its start value and adapts from there (0xc03a1d28). pdev_id 0 means
+// (0xc03f9278). Turning it on puts the shares back to its start value and adapts from there (0xc03a1d28), except when
+// 0xc03a8560 counts two requests of a certain kind; then the shares stay as they are (0xc03a1d8c). pdev_id 0 means
 // every MAC; the firmware asserts on values above 1.
 inline uint32_t buildWmiResmgrOcsCmd(uint8_t out[0x0cu], bool enable) {
     wrLe32(out + 0x00u, makeTlvHdr(kTlvResmgrOcsFixed, 0x08u));
@@ -1490,6 +1491,8 @@ inline uint32_t buildWmiResmgrQuotaCmd(uint8_t out[0x1cu], uint32_t mhzA, uint32
     return 0x1cu;
 }
 
+// The firmware's report of the shares. The layout is the one its sender at 0xc03a0abc writes: 0x04100004, type, an array of
+// structures, and for each channel 0x04110008, MHz, percent.
 struct WmiResmgrQuota {
     uint32_t type = 0u; // 0 cleared, 1 fixed, 2 adaptive
     uint32_t count = 0u;

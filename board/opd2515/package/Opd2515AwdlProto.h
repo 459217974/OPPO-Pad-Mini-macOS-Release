@@ -1511,6 +1511,10 @@ constexpr uint32_t kAwdlUniHoldMaxMs  = 160u;
 constexpr uint32_t kAwdlUniTailTu     = 3u;    // no frame in the last TUs before the device leaves the channel,
 constexpr uint32_t kAwdlUniHeadTu     = 2u;    // and none in the first after it arrives; both cover the error of its phase
 constexpr uint32_t kAwdlUniPeriodTu   = 100u;  // the beacon interval both of our interfaces use
+constexpr uint32_t kAwdlUniRateWindow = 64u;    // reports of first tries at the chosen rate that are judged together
+constexpr uint32_t kAwdlUniRateFails  = 24u;    // failures among them after which the device gets the firmware's 6 Mbit/s
+constexpr uint32_t kAwdlUniSlowMs     = 2000u;  // for this long; it doubles each time the chosen rate fails again
+constexpr uint32_t kAwdlUniSlowMaxMs  = 16000u;
 
 // What `s6 wifi awdl tune` can change while the driver runs.
 struct AwdlUniTune {
@@ -1521,6 +1525,7 @@ struct AwdlUniTune {
     uint32_t tailTu    = kAwdlUniTailTu;
     uint32_t headTu    = kAwdlUniHeadTu;
     uint32_t periodTu  = kAwdlUniPeriodTu; // only for the measurement, see AwdlUniMeter::okPhase
+    uint32_t rateFails = kAwdlUniRateFails; // 0 keeps the chosen rate whatever happens
 
     // False for an unknown name or a value out of range; nothing changes then.
     bool set(const char *name, uint32_t v) {
@@ -1528,7 +1533,7 @@ struct AwdlUniTune {
             { "flow", &flow, 1u, kAwdlUniMaxUnreported }, { "total", &total, 1u, kAwdlUniMaxUnreported },
             { "hold", &holdMs, 0u, 500u },                { "holdmax", &holdMaxMs, 0u, 500u },
             { "tail", &tailTu, 0u, 32u },                 { "head", &headTu, 0u, 32u },
-            { "period", &periodTu, 10u, 2000u },
+            { "period", &periodTu, 10u, 2000u },          { "slow", &rateFails, 0u, kAwdlUniRateWindow },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
@@ -1598,6 +1603,35 @@ struct AwdlUniMeter {
     }
 };
 
+// Whether one device gets its first tries at the chosen rate or at the firmware's 6 Mbit/s. A failed try costs a pause and
+// several tries inside the firmware, so a rate that often fails is slower than 6 Mbit/s. Failures also come from the time the
+// tablet spends on the station's channel, several at once and at any rate; the limit is above what those reach.
+struct AwdlUniRate {
+    uint8_t  tries = 0u;
+    uint8_t  fails = 0u;
+    uint32_t slowMs = 0u; // length of the last slow time; 0 after a window in which the chosen rate worked
+    uint64_t slowUntilMs = 0u;
+
+    bool slow(uint64_t nowMs) const { return nowMs < slowUntilMs; }
+
+    // The report for a first try at the chosen rate. True when it starts a slow time.
+    bool report(bool ok, uint64_t nowMs, uint32_t maxFails) {
+        if (slow(nowMs)) return false; // handed over before the change
+        tries++;
+        if (!ok) fails++;
+        const bool bad = maxFails != 0u && fails >= maxFails;
+        if (!bad && tries < kAwdlUniRateWindow) return false;
+        tries = fails = 0u;
+        if (!bad) {
+            slowMs = 0u;
+            return false;
+        }
+        slowMs = slowMs == 0u ? kAwdlUniSlowMs : slowMs * 2u < kAwdlUniSlowMaxMs ? slowMs * 2u : kAwdlUniSlowMaxMs;
+        slowUntilMs = nowMs + slowMs;
+        return true;
+    }
+};
+
 struct AwdlUniStats {
     uint32_t queued = 0u;
     uint32_t delivered = 0u;
@@ -1605,6 +1639,7 @@ struct AwdlUniStats {
     uint32_t dropTimeout = 0u; // not delivered before the deadline
     uint32_t dropRetries = 0u; // failed kAwdlUniRetries + 1 times
     uint32_t dropFull = 0u;
+    uint32_t slowed = 0u;      // times a device was put on 6 Mbit/s, see AwdlUniRate
     uint32_t noReport = 0u;    // handed to the firmware without a report; not sent again, since it may have arrived
 };
 
@@ -1621,6 +1656,7 @@ struct AwdlUniQueue {
         uint8_t  flow = 0u;
         uint8_t  sends = 0u;
         uint8_t  state = kFree;
+        bool     rated = false; // the last try went out at the chosen rate
     };
     struct Flow {
         uint8_t  dst[6] = {};
@@ -1629,6 +1665,7 @@ struct AwdlUniQueue {
         uint16_t inFlight = 0u;
         uint64_t failMs = 0u;
         uint64_t holdUntilMs = 0u;
+        AwdlUniRate rate = {};
     };
 
     Entry        entries[kAwdlUniCap] = {};
@@ -1683,6 +1720,14 @@ struct AwdlUniQueue {
         return false;
     }
 
+    // Rate of a first try to `dst`: `mbps`, or 0 for the firmware's 6 Mbit/s.
+    uint32_t firstRate(const uint8_t dst[6], uint32_t mbps, uint64_t nowMs) const {
+        for (const Flow &f : flows) {
+            if (memcmp(f.dst, dst, 6u) == 0) return f.rate.slow(nowMs) ? 0u : mbps;
+        }
+        return mbps;
+    }
+
     // Index of the frame to send now, or -1. `ready(dst)` tells whether the device can hear it. sent(), unpick() or
     // finish() has to follow. After a failure a device is left alone for a moment and then tried with one frame at a time
     // until one arrives. That also covers the time in which the firmware has this tablet on the station's channel, which
@@ -1730,14 +1775,15 @@ struct AwdlUniQueue {
         return best;
     }
 
-    // The frame was handed to the firmware. Does nothing when the queue was cleared in between.
-    void sent(int idx, uint32_t descId, uint64_t nowMs, uint64_t nowUs = 0u) {
+    // The frame was handed to the firmware, `rated` at the chosen rate. Does nothing when the queue was cleared in between.
+    void sent(int idx, uint32_t descId, uint64_t nowMs, uint64_t nowUs = 0u, bool rated = false) {
         Entry &e = entries[idx];
         if (e.state != kSending) return;
         e.state  = kSent;
         e.descId = descId;
         e.sentMs = nowMs;
         e.sentUs = nowUs;
+        e.rated  = rated;
         e.sends++;
     }
 
@@ -1751,7 +1797,14 @@ struct AwdlUniQueue {
         return entries[idx].state == kSending ? release(entries[idx]) : nullptr;
     }
 
-    // Enters the firmware's report for `descId` into the measurement. Goes before complete(), which forgets the frame.
+    // The firmware's report for `descId`: measurement first, since complete() forgets the frame. Returns the buffer to free,
+    // or nullptr when the frame stays or is not known.
+    uint8_t *report(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowMs, uint64_t nowUs, uint64_t tsfUs) {
+        measure(descId, ok, st, nowUs, tsfUs);
+        return complete(descId, ok, nowMs);
+    }
+
+    // Enters the firmware's report for `descId` into the measurement.
     void measure(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowUs, uint64_t tsfUs) {
         for (uint32_t i = 0u; i < kAwdlUniCap; ++i) {
             const Entry &e = entries[i];
@@ -1762,7 +1815,7 @@ struct AwdlUniQueue {
         }
     }
 
-    // The firmware's report for `descId`. Returns the buffer to free, or nullptr when the frame stays or is not known.
+    // Acts on the firmware's report for `descId`; the result is that of report().
     uint8_t *complete(uint32_t descId, bool ok, uint64_t nowMs) {
         Entry *e = nullptr;
         for (uint32_t i = 0u; i < kAwdlUniCap && !e; ++i) {
@@ -1770,6 +1823,7 @@ struct AwdlUniQueue {
         }
         if (!e) return nullptr;
         Flow &f = flows[e->flow];
+        if (e->rated && f.rate.report(ok, nowMs, tune.rateFails)) stats.slowed++;
         if (ok) {
             f.failStreak  = 0u;
             f.holdUntilMs = 0u;
@@ -1890,22 +1944,28 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
     io.unlock();
     AwdlUniWait why = kAwdlUniNoRoom;
     for (uint32_t pass = 0u; pass < passes; ++pass) {
-        if (offchan && !io.room()) break;
+        const bool room = !offchan || io.room();
         const uint64_t tsf = io.tsfUs();
         uint32_t len = 0u, rate = 0u;
         io.lock();
-        const uint32_t tailTu = offchan ? awdlUniTailTu(q.inFlight, mbps, q.tune.tailTu) : q.tune.tailTu;
+        const uint64_t nowMs = io.nowMs();
         bool margin = false;
-        const int idx = q.pick(io.nowMs(), [&](const uint8_t *dst) {
+        int idx = q.pick(nowMs, [&](const uint8_t *dst) {
+            const uint32_t tailTu = offchan ? awdlUniTailTu(q.inFlight, q.firstRate(dst, mbps, nowMs), q.tune.tailTu) : q.tune.tailTu;
             if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, q.tune.headTu)) return true;
             margin = margin || st.isPeerOnChanNow(dst, tsf, chan, 0u, 0u);
             return false;
         });
-        if (idx >= 0) {
+        if (idx >= 0 && !room) {
+            // Only now is the lack of room what holds a frame back.
+            q.unpick(idx);
+            idx = -1;
+            why = kAwdlUniNoRoom;
+        } else if (idx >= 0) {
             len  = q.entries[idx].len;
             // Later tries use the firmware's own choice: the most robust rate, and an internal queue that differs from the one
             // for frames with a given rate, so a cause in either of them does not hit all tries of a frame.
-            rate = q.entries[idx].sends == 0u ? mbps : 0u;
+            rate = q.entries[idx].sends == 0u ? q.firstRate(q.flows[q.entries[idx].flow].dst, mbps, nowMs) : 0u;
             memcpy(scratch, q.entries[idx].frame, len);
         } else {
             why = q.blocked == kAwdlUniAway && margin ? kAwdlUniMargin : q.blocked;
@@ -1918,7 +1978,7 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
         uint8_t *done = nullptr;
         io.lock();
         if (!ok) q.unpick(idx);
-        else if (offchan) q.sent(idx, descId, io.nowMs(), io.nowUs());
+        else if (offchan) q.sent(idx, descId, io.nowMs(), io.nowUs(), rate != 0u);
         else done = q.finish(idx);
         io.unlock();
         if (done) io.free(done);
@@ -1937,31 +1997,54 @@ struct AwdlQuota {
     enum Step : uint8_t { kKeep = 0u, kSet, kClear };
     static constexpr uint32_t kMin = 20u, kMax = 80u; // the firmware refuses less than 20 % for either channel
     static constexpr uint32_t kIdleMs = 2000u;
+    static constexpr uint32_t kRetryMs = 200u; // after a command that could not be sent
 
     uint32_t percent = 0u; // wanted for AWDL; 0 leaves it to the firmware
     uint32_t setPercent = 0u, setStaMhz = 0u, setAwdlMhz = 0u;
     uint64_t busyMs = 0u;  // last time AWDL had something to send
-    bool     active = false;
-    bool     stale = false; // a channel was restarted, so the firmware may have forgotten the shares
+    uint64_t retryAtMs = 0u;
+    bool     active = false; // the firmware may no longer decide by itself: from the first try to set until a clear was sent
+    bool     stale = false;  // the shares have to be sent (again): not sent yet, or a channel was restarted
 
     static bool valid(uint32_t p) { return p == 0u || (p >= kMin && p <= kMax); }
 
-    // `cross`: both interfaces are up, on different channels.
+    // What to send now; apply() has to follow. `cross`: both interfaces are up, on different channels.
     Step next(bool cross, uint32_t staMhz, uint32_t awdlMhz, bool sending, uint64_t nowMs) {
         if (sending) busyMs = nowMs;
         const bool want = percent != 0u && cross && busyMs != 0u && nowMs < busyMs + kIdleMs;
+        if (nowMs < retryAtMs) return kKeep;
         if (!want) {
-            const bool was = active;
-            active = stale = false;
-            return was ? kClear : kKeep;
+            if (!active) stale = false;
+            return active ? kClear : kKeep;
         }
         if (active && !stale && setPercent == percent && setStaMhz == staMhz && setAwdlMhz == awdlMhz) return kKeep;
         active = true;
-        stale = false;
+        stale = true;
         setPercent = percent;
         setStaMhz = staMhz;
         setAwdlMhz = awdlMhz;
         return kSet;
+    }
+
+    // Sends the commands for `step`. After a failure the next rounds return the step again. `io` is the driver or the test:
+    //   shares(mhzA, percentA, mhzB)  WMI_RESMGR_SET_CHAN_TIME_QUOTA; the rest goes to mhzB
+    //   adaptive(on)                  WMI_RESMGR_ADAPTIVE_OCS_ENABLE_DISABLE
+    // Both return whether the command was sent. The firmware does not answer either.
+    template <typename Io>
+    bool apply(Step step, uint64_t nowMs, Io &io) {
+        bool ok = true;
+        if (step == kSet) {
+            ok = io.adaptive(false) && io.shares(setAwdlMhz, setPercent, setStaMhz);
+            if (ok) stale = false;
+        } else if (step == kClear) {
+            // Turning adaptive scheduling on normally resets the shares, but the firmware has a case in which it does not
+            // (0xc03a1d8c). Equal shares first, so that en0 is not left with a small one then.
+            const bool even = io.shares(setAwdlMhz, 50u, setStaMhz);
+            ok = io.adaptive(true) && even;
+            if (ok) active = stale = false;
+        }
+        retryAtMs = ok ? 0u : nowMs + kRetryMs;
+        return ok;
     }
 };
 
