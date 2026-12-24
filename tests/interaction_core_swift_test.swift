@@ -12,6 +12,7 @@
 //  10. Panels that stay wider than the screen keep the position the user dragged them to
 //  11. Attached sheet lookup order and its limit on accessibility calls
 //  12. One recheck per window event, void after a newer event or a cancel
+//  13. Which sheets and dialogs count as new
 
 import CoreGraphics
 import Foundation
@@ -54,14 +55,16 @@ struct InteractionCoreSwiftTest {
         testSecondaryFitCorrectsForEnforcedMinSize()
         testInputPingGate()
         testWidePanelKeepsUserPosition()
+        testWideSheetOnWideParent()
         testSheetLookupOrderAndLimit()
         testSecondaryRecheckGate()
+        testSeenWindows()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (12/12 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck 100% GREEN)")
+        print("PASS: interaction_core_swift_test (13/13 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck + seen windows 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -352,13 +355,15 @@ struct InteractionCoreSwiftTest {
         var secondary: CGRect
         var parent: CGRect
         let minSize: CGSize
+        let parentResizable: Bool
         var applied = 0
 
-        init(kind: OPDSecondaryWindowKind, secondary: CGRect, parent: CGRect, minSize: CGSize) {
+        init(kind: OPDSecondaryWindowKind, secondary: CGRect, parent: CGRect, minSize: CGSize, parentResizable: Bool = false) {
             self.kind = kind
             self.secondary = secondary
             self.parent = parent
             self.minSize = minSize
+            self.parentResizable = parentResizable
         }
 
         func apply(_ adj: OPDSecondaryWindowAdjustment) {
@@ -370,7 +375,8 @@ struct InteractionCoreSwiftTest {
                 secondary = CGRect(x: x, y: top - h, width: w, height: h)
             }
             if let p = adj.targetParentFrame {
-                secondary = secondary.offsetBy(dx: p.minX - parent.minX, dy: p.minY - parent.minY)
+                // A sheet stays centered on its parent.
+                secondary = secondary.offsetBy(dx: p.midX - parent.midX, dy: p.maxY - parent.maxY)
                 parent = p
             }
         }
@@ -378,7 +384,7 @@ struct InteractionCoreSwiftTest {
         func fit(in visible: CGRect, alignLeft: Bool = false) -> Bool {
             opdApplySecondaryWindowFit(
                 kind: kind, secondarySizeSettable: true, secondaryPosSettable: kind == .dialog,
-                parentSizeSettable: false, parentPosSettable: true, visibleFrame: visible, alignLeft: alignLeft,
+                parentSizeSettable: parentResizable, parentPosSettable: true, visibleFrame: visible, alignLeft: alignLeft,
                 readSecondary: { self.secondary }, readParent: { self.parent }
             ) { adj, _ in self.apply(adj) }
         }
@@ -458,6 +464,57 @@ struct InteractionCoreSwiftTest {
             check(elastic.secondary.minX >= vf.minX && elastic.secondary.maxX <= vf.maxX,
                   "\(kind) that shrinks fits: \(elastic.secondary)")
         }
+    }
+
+    /// The parent is wider than the screen as well and accepts a new size, which would center the sheet on it again.
+    private static func testWideSheetOnWideParent() {
+        let vf = CGRect(x: 0, y: 80, width: 840, height: 1117)
+        for (x, expected) in [(CGFloat(-300), CGFloat(-219)), (-110, -110), (120, 0)] {
+            let panel = FakeWindows(kind: .sheet, secondary: CGRect(x: x, y: 400, width: 1059, height: 448),
+                                    parent: CGRect(x: x + 29.5, y: 163, width: 1000, height: 685),
+                                    minSize: CGSize(width: 1059, height: 266), parentResizable: true)
+            for _ in 0..<2 { _ = panel.fit(in: vf) }
+            check(abs(panel.secondary.minX - expected) <= 1.5, "sheet at x=\(x) on a wide parent: \(panel.secondary)")
+        }
+
+        // Once the sheet fits, the parent is narrowed to the screen.
+        let elastic = FakeWindows(kind: .sheet, secondary: CGRect(x: 120, y: 400, width: 1059, height: 448),
+                                  parent: CGRect(x: 149.5, y: 163, width: 1000, height: 685), minSize: .zero,
+                                  parentResizable: true)
+        _ = elastic.fit(in: vf)
+        checkRect(elastic.parent, CGRect(x: 0, y: 163, width: 840, height: 685), "wide parent of a fitting sheet")
+        check(elastic.secondary.minX >= vf.minX && elastic.secondary.maxX <= vf.maxX, "sheet fits: \(elastic.secondary)")
+    }
+
+    private static func testSeenWindows() {
+        func make(limit: Int = 64) -> OPDSeenWindows<String> { OPDSeenWindows(limit: limit, isSame: ==) }
+
+        let seen = make()
+        check(seen.isNew("save", app: 1), "first sight")
+        check(seen.isNew("replace?", app: 1), "a confirmation on top of it is new as well")
+        check(!seen.isNew("save", app: 1), "the save panel is still known after the confirmation")
+        check(!seen.isNew("replace?", app: 1), "switching back and forth keeps both")
+        check(seen.isNew("save", app: 2), "apps are separate")
+
+        // A search that fails or comes too early says nothing about the panel.
+        seen.foundNothing(app: 1, isRecheck: false, complete: true)
+        check(!seen.isNew("save", app: 1), "the first search is not the last word")
+        seen.foundNothing(app: 1, isRecheck: true, complete: false)
+        check(!seen.isNew("save", app: 1), "an app that did not answer keeps its panels")
+        seen.foundNothing(app: 1, isRecheck: true, complete: true)
+        check(seen.isNew("save", app: 1) && seen.isNew("replace?", app: 1), "closed panels are new when they return")
+        check(!seen.isNew("save", app: 2), "other apps are not affected")
+
+        seen.removeAll()
+        check(seen.isNew("save", app: 1) && seen.isNew("save", app: 2), "a rotation makes every panel new")
+
+        let small = make(limit: 2)
+        _ = small.isNew("a", app: 1)
+        _ = small.isNew("b", app: 1)
+        _ = small.isNew("a", app: 1)
+        _ = small.isNew("c", app: 1)
+        check(!small.isNew("a", app: 1), "the panel in use is kept")
+        check(small.isNew("b", app: 1), "the panel used least recently goes first")
     }
 
     private static func testSheetLookupOrderAndLimit() {

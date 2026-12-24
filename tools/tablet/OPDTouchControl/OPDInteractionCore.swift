@@ -265,6 +265,7 @@ public func opdShouldMonitorSecondaryOverflow(
 ///   5. A surface that stays wider than the screen can only be used by dragging it sideways, so while it covers the
 ///      whole width its horizontal position belongs to the user. Only a gap at one side is closed.
 ///      `alignLeft` puts its left edge on screen instead, for a panel the user has not had a chance to move yet.
+///      The parent keeps its size here: narrowing it would center the sheet on it again and lose that position.
 public func opdComputeSecondaryWindowFit(
     secondary: CGRect,
     kind: OPDSecondaryWindowKind,
@@ -368,7 +369,7 @@ public func opdComputeSecondaryWindowFit(
             }
         }
 
-        let newParentW = (parentSizeSettable && parent.width > visibleFrame.width && abs(dx) >= 2.0)
+        let newParentW = (parentSizeSettable && parent.width > visibleFrame.width && predSec.width < visibleFrame.width && abs(dx) >= 2.0)
             ? round(visibleFrame.width)
             : parent.width
         let newParentH = parent.height
@@ -473,6 +474,39 @@ public struct OPDSecondaryRecheckGate {
         available = false
         return !found
     }
+}
+
+/// The sheets and dialogs that were already handled, so that only a panel the user could not have moved yet is aligned
+/// to the left edge. An app can have several at once (a confirmation on top of a save panel), and the user can switch
+/// between them or between apps, so more than the latest one is kept. Not synchronized: use it from one queue.
+public final class OPDSeenWindows<Element>: @unchecked Sendable {
+    /// Entries kept over all apps. The one used least recently goes first.
+    public let limit: Int
+    private let isSame: (Element, Element) -> Bool
+    private var entries: [(app: Int32, element: Element)] = []
+
+    public init(limit: Int = 64, isSame: @escaping (Element, Element) -> Bool) {
+        self.limit = limit
+        self.isSame = isSame
+    }
+
+    /// Records the window and tells whether it was unknown.
+    public func isNew(_ element: Element, app: Int32) -> Bool {
+        let known = entries.firstIndex { $0.app == app && isSame($0.element, element) }
+        if let known { entries.remove(at: known) }
+        entries.append((app, element))
+        if entries.count > limit { entries.removeFirst() }
+        return known == nil
+    }
+
+    /// Handles a search that found no sheet or dialog. An app may show the same panel again later, and then it counts as
+    /// new. The app's windows are only forgotten if the recheck found nothing either and every question to the app was
+    /// answered: a busy app or a remote panel that is not in the accessibility tree yet does not mean that it is closed.
+    public func foundNothing(app: Int32, isRecheck: Bool, complete: Bool) {
+        if isRecheck && complete { entries.removeAll { $0.app == app } }
+    }
+
+    public func removeAll() { entries.removeAll() }
 }
 
 // MARK: - Double-Tap Focused Input Detection
