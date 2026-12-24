@@ -1358,13 +1358,18 @@ inline AuthDbBackupPlan planConsoleBackup(bool backupExists,
         return {AuthDbBackupAction::InvalidCurrent,
                 "current system.login.console read returned empty"};
     }
-    if (authDbPlistContainsMechanism(currentConsolePlist, stockMechanism)) {
-        return {AuthDbBackupAction::CreateFromCurrent,
-                "stock login mechanism present; snapshot current authdb as pristine"};
-    }
+    // Check the plugin token FIRST. In an anomalous config both mechanisms can
+    // coexist (e.g. a manual merge left loginwindow:login next to
+    // OPDUnlockPlugin:pin); snapshotting then would freeze a plugin-contaminated
+    // DB as the "pristine" restore point. Any plugin presence without a backup
+    // is therefore a hard refuse, regardless of the stock token.
     if (authDbPlistContainsMechanism(currentConsolePlist, pluginMechanism)) {
         return {AuthDbBackupAction::RefuseAlreadyModified,
                 "current authdb already carries the plugin mechanism but no pristine backup exists"};
+    }
+    if (authDbPlistContainsMechanism(currentConsolePlist, stockMechanism)) {
+        return {AuthDbBackupAction::CreateFromCurrent,
+                "stock login mechanism present; snapshot current authdb as pristine"};
     }
     return {AuthDbBackupAction::InvalidCurrent,
             "stock login mechanism absent from current authdb"};

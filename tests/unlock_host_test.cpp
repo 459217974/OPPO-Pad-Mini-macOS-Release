@@ -25,30 +25,39 @@ using namespace opd_unlock;
 // Golden vector: verbatim `security authorizationdb read system.login.console`
 // output from a stock macOS 27.3 (26C5035r) on OPD2515, captured 2026-12-23
 // BEFORE any OPDUnlock modification (the pristine backup that
-// enableAuthDb() must create on first install).
+// enableAuthDb() must create on first install). The mechanism list is the
+// device-captured truth; the surrounding <dict>/<key>mechanisms</key> envelope
+// is the exact shape `security authorizationdb read` emits (verified on macOS
+// 27.x: top-level is a dict with class=evaluate-mechanisms + mechanisms array,
+// NOT a bare <array>).
 static const char *kStockConsolePlist =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\">\n"
-    "<array>\n"
-    "\t<string>builtin:prelogin</string>\n"
-    "\t<string>builtin:policy-banner</string>\n"
-    "\t<string>loginwindow:login</string>\n"
-    "\t<string>builtin:login-begin</string>\n"
-    "\t<string>builtin:reset-password,privileged</string>\n"
-    "\t<string>loginwindow:FDESupport,privileged</string>\n"
-    "\t<string>builtin:forward-login,privileged</string>\n"
-    "\t<string>builtin:auto-login,privileged</string>\n"
-    "\t<string>builtin:authenticate,privileged</string>\n"
-    "\t<string>builtin:login-success</string>\n"
-    "\t<string>loginwindow:success</string>\n"
-    "\t<string>HomeDirMechanism:login,privileged</string>\n"
-    "\t<string>HomeDirMechanism:status</string>\n"
-    "\t<string>MCXMechanism:login</string>\n"
-    "\t<string>CryptoTokenKit:login</string>\n"
-    "\t<string>loginwindow:done</string>\n"
-    "</array>\n"
+    "<dict>\n"
+    "\t<key>class</key>\n"
+    "\t<string>evaluate-mechanisms</string>\n"
+    "\t<key>mechanisms</key>\n"
+    "\t<array>\n"
+    "\t\t<string>builtin:prelogin</string>\n"
+    "\t\t<string>builtin:policy-banner</string>\n"
+    "\t\t<string>loginwindow:login</string>\n"
+    "\t\t<string>builtin:login-begin</string>\n"
+    "\t\t<string>builtin:reset-password,privileged</string>\n"
+    "\t\t<string>loginwindow:FDESupport,privileged</string>\n"
+    "\t\t<string>builtin:forward-login,privileged</string>\n"
+    "\t\t<string>builtin:auto-login,privileged</string>\n"
+    "\t\t<string>builtin:authenticate,privileged</string>\n"
+    "\t\t<string>builtin:login-success</string>\n"
+    "\t\t<string>loginwindow:success</string>\n"
+    "\t\t<string>HomeDirMechanism:login,privileged</string>\n"
+    "\t\t<string>HomeDirMechanism:status</string>\n"
+    "\t\t<string>MCXMechanism:login</string>\n"
+    "\t\t<string>CryptoTokenKit:login</string>\n"
+    "\t\t<string>loginwindow:done</string>\n"
+    "\t</array>\n"
+    "</dict>\n"
     "</plist>\n";
 
 static const char *kStockMechanism = "loginwindow:login";
@@ -946,6 +955,23 @@ static void testAuthDbBackupPlanning() {
         planConsoleBackup(false, modified, kStockMechanism, kPluginMechanism);
     CHECK(modifiedPlan.action == AuthDbBackupAction::RefuseAlreadyModified,
           "missing backup + plugin-modified current -> RefuseAlreadyModified");
+
+    // 4b. An anomalous DB carrying BOTH the stock token and the plugin token
+    //     (e.g. a manual merge) with no backup must still refuse: the plugin
+    //     check has precedence so the contaminated DB can never be frozen as
+    //     the pristine restore point. (Old stock-first ordering would have
+    //     returned CreateFromCurrent here.)
+    std::string both = stock;
+    both.insert(both.find("</array>"),
+                "\t\t<string>" + std::string(kPluginMechanism) + "</string>\n");
+    CHECK(authDbPlistContainsMechanism(both, kStockMechanism),
+          "test setup: stock element present in both-mechanism fixture");
+    CHECK(authDbPlistContainsMechanism(both, kPluginMechanism),
+          "test setup: plugin element present in both-mechanism fixture");
+    AuthDbBackupPlan bothPlan =
+        planConsoleBackup(false, both, kStockMechanism, kPluginMechanism);
+    CHECK(bothPlan.action == AuthDbBackupAction::RefuseAlreadyModified,
+          "both stock+plugin present without backup -> RefuseAlreadyModified (plugin precedence)");
 
     // 5. Existing backup always wins: never overwrite the pristine restore point,
     //    even if the current DB is empty/unreadable.

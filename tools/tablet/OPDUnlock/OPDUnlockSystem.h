@@ -443,6 +443,13 @@ inline bool setAutoLogin(bool enable, const std::string &username = "macos") {
 }
 
 inline bool ensureAuthDbBackupDir(std::string &errMsg) {
+    // Ensure the parent (/Library/Application Support/org.unixnu.OPDUnlock)
+    // first: mkdir(kBackupDir) alone fails ENOENT when the base dir is absent
+    // (standalone call / future vault-less mode).
+    if (!ensureBaseDir()) {
+        errMsg = std::string("ensure parent dir ") + kBaseDir + " failed";
+        return false;
+    }
     if (mkdir(kBackupDir, 0700) != 0) {
         if (errno != EEXIST) {
             errMsg = std::string("mkdir ") + kBackupDir + " failed: " + std::strerror(errno);
@@ -476,8 +483,28 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
             errMsg = "ensureAuthDbBackup: bad arguments";
             return false;
         }
-        NSString *bakPath = [NSString stringWithUTF8String:backupPath];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:bakPath]) return true;
+        // Self-contained: ensure the backup directory (and its parent) even if
+        // this helper is invoked without enableAuthDb()'s explicit preparation.
+        std::string dirErr;
+        if (!ensureAuthDbBackupDir(dirErr)) {
+            errMsg = dirErr;
+            return false;
+        }
+        // A backup is the immutable restore point: accept only a real,
+        // non-empty regular file. lstat (instead of fileExistsAtPath:) rejects
+        // a symlink/directory placeholder, and st_size>0 rejects truncated
+        // leftovers from a crashed writer. Anything else fails closed rather
+        // than being silently reused as the "pristine" restore point.
+        struct stat bakSt = {};
+        if (lstat(backupPath, &bakSt) == 0) {
+            if (S_ISREG(bakSt.st_mode) && bakSt.st_size > 0) return true;
+            errMsg = std::string("backup path ") + backupPath +
+                     " exists but is not a non-empty regular file; refusing to reuse";
+            return false;
+        } else if (errno != ENOENT) {
+            errMsg = std::string("lstat ") + backupPath + " failed: " + std::strerror(errno);
+            return false;
+        }
 
         std::string xml;
         if (!runTask(@"/usr/bin/security",
@@ -506,17 +533,30 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
                      (perr ? perr.localizedDescription.UTF8String : "unknown error");
             return false;
         }
+        // Shape validation. Every authorizationdb right entry is a dictionary.
+        // system.login.console additionally carries the `mechanisms` array that
+        // enableAuthDb() rewrites. system.login.screensaver instead carries a
+        // `rule` array (verified verbatim on macOS 27), so requiring
+        // `mechanisms` for it would reject a valid stock screensaver backup.
+        if (![plist isKindOfClass:[NSDictionary class]]) {
+            errMsg = std::string("current ") + right + " plist is not a dictionary";
+            return false;
+        }
+        if (std::strcmp(right, "system.login.console") == 0) {
+            id mechanisms = [(NSDictionary *)plist objectForKey:@"mechanisms"];
+            if (![mechanisms isKindOfClass:[NSArray class]]) {
+                errMsg = "current system.login.console plist lacks an NSArray mechanisms";
+                return false;
+            }
+        }
 
-        if (![data writeToFile:bakPath options:NSDataWritingAtomic error:&perr]) {
-            errMsg = std::string("failed writing backup ") + backupPath + ": " +
-                     (perr ? perr.localizedDescription.UTF8String : "unknown error");
+        // Atomic 0600 root:wheel write. writeTextFileAtomic() fchmod/fchown the
+        // temp fd BEFORE rename, so there is no transient world-readable 0644
+        // window (NSDataWritingAtomic + post-hoc chmod had one under umask).
+        if (!writeTextFileAtomic(backupPath, xml, 0600)) {
+            errMsg = std::string("failed writing backup ") + backupPath;
             return false;
         }
-        if (chmod(backupPath, 0600) != 0) {
-            errMsg = std::string("chmod 0600 ") + backupPath + " failed: " + std::strerror(errno);
-            return false;
-        }
-        (void)chown(backupPath, 0, 0);
         return true;
     }
 }

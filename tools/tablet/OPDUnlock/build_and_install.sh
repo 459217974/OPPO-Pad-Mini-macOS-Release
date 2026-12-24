@@ -159,17 +159,36 @@ echo macos | sudo -S sh -c '
   for right in system.login.console system.login.screensaver; do
     bak="/Library/Application Support/org.unixnu.OPDUnlock/backup/$right.plist"
     if [ ! -f "$bak" ]; then
-      /usr/bin/security authorizationdb read "$right" > "$bak.tmp"
-      # Never freeze an already-plugin-modified console DB as the "pristine"
-      # restore point; enableAuthDb() reports the explicit refusal.
-      if [ "$right" = "system.login.console" ] && ! grep -q "loginwindow:login" "$bak.tmp"; then
-        rm -f "$bak.tmp"
-        echo "WARN: $right already lacks loginwindow:login; skipped pristine backup" >&2
+      tmp="$bak.tmp.$$"
+      /usr/bin/security authorizationdb read "$right" > "$tmp"
+      # Validate the snapshot is a parseable plist before it becomes the
+      # immutable restore point.
+      if ! /usr/bin/plutil -lint "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        echo "WARN: $right current authdb is not a valid plist; skipped pristine backup" >&2
         continue
       fi
-      mv "$bak.tmp" "$bak"
-      chmod 0600 "$bak"
-      chown root:wheel "$bak"
+      # Never freeze an already-plugin-modified console DB as the "pristine"
+      # restore point. Match the exact XML <string> element (the bare token
+      # would also match loginwindow:login-extra / loginwindow:login,privileged)
+      # and reject any DB already carrying OPDUnlockPlugin:pin -- including the
+      # anomalous config where both mechanisms coexist (plugin check first).
+      if [ "$right" = "system.login.console" ]; then
+        if grep -q "<string>OPDUnlockPlugin:pin</string>" "$tmp"; then
+          rm -f "$tmp"
+          echo "WARN: $right already carries OPDUnlockPlugin:pin; skipped pristine backup" >&2
+          continue
+        fi
+        if ! grep -q "<string>loginwindow:login</string>" "$tmp"; then
+          rm -f "$tmp"
+          echo "WARN: $right already lacks loginwindow:login; skipped pristine backup" >&2
+          continue
+        fi
+      fi
+      # Lock down the temp file before the atomic rename into the backup dir.
+      chmod 0600 "$tmp"
+      chown root:wheel "$tmp"
+      mv "$tmp" "$bak"
     fi
   done
 
