@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Shared-source Gate C host unit tests (ASan + UBSan) for QcomGlink.c.
+// Shared-source Gate C host unit tests (ASan + UBSan) for QcomGlink.c and Opd2515RprocProto.h.
 // Included by tests/telemetry_host_test.cpp so Linux & macOS Gate C execute it automatically.
 #pragma once
 
@@ -7,12 +7,14 @@
 #include <cstdint>
 #include <cstring>
 
+#include "Opd2515RprocProto.h"
+
 extern "C" {
 #include "qcom/QcomGlink.h"
 #include "qcom/QcomGlink.c"
 }
 
-namespace opd_glink_test {
+namespace opd_glink_rproc_test {
 
 struct MockLink {
     uint32_t d[4]; // d[0]=tx.tail, d[1]=tx.head, d[2]=rx.tail, d[3]=rx.head
@@ -161,7 +163,7 @@ static int run_all() {
     int fails = 0;
     auto check = [&](bool cond, const char *msg) {
         if (!cond) {
-            std::fprintf(stderr, "FAIL [glink_tests]: %s\n", msg);
+            std::fprintf(stderr, "FAIL [glink_rproc_tests]: %s\n", msg);
             fails++;
         }
     };
@@ -284,7 +286,122 @@ static int run_all() {
               "CLOSE emitted exactly 1 CLOSE_ACK + 1 CLOSE after TX drained");
     }
 
+    // ---- 4. Opd2515RprocProto SMP2P restart, handover & SMEM GLINK descriptor guards ----
+    {
+        using namespace opd2515_rproc;
+        // Stop-ack wait skip on fatal (0x107) / already-acked (0x10e)
+        check(!shouldWaitWpssStopAck(0x107u), "skip 1000ms stop-ack wait on fatal 0x107");
+        check(!shouldWaitWpssStopAck(0x10eu), "skip stop-ack wait when stop-ack already set");
+        check(shouldWaitWpssStopAck(0x006u),  "wait stop-ack on healthy running 0x6");
+
+        // SMEM descriptor decoding: live ADSP freeze truth (d0=txTail=13856, d1=txHead=14680 -> 824B unread)
+        GlinkDescDecoded gd = {};
+        decodeGlinkDesc(13856u, 14680u, 4944u, 4944u, 16384u, 16384u, &gd);
+        check(gd.txValid && gd.rxValid && gd.txTail == 13856u && gd.txHead == 14680u &&
+              gd.txPending == 824u && gd.rxPending == 0u,
+              "decodeGlinkDesc matches exact live ADSP 824B unread");
+        // Wraparound case
+        decodeGlinkDesc(16000u, 384u, 16200u, 100u, 16384u, 16384u, &gd);
+        check(gd.txPending == 768u && gd.rxPending == 284u, "decodeGlinkDesc wraparound");
+
+        // QRTR RESUME_TX retry queue (dedup + drop accounting)
+        QrtrResumeQueue q = {};
+        qrtrResumeQueueReset(&q);
+        check(qrtrResumeQueuePush(&q, 5u, 0x10u, 0x4201u), "push #1");
+        check(qrtrResumeQueuePush(&q, 5u, 0x10u, 0x4201u), "dedup same endpoint");
+        check(q.count == 1u && q.retries == 2u && q.drops == 0u, "dedup kept count=1");
+        check(qrtrResumeQueuePush(&q, 5u, 0x11u, 0x4201u), "push #2");
+        check(qrtrResumeQueuePush(&q, 5u, 0x12u, 0x4201u), "push #3");
+        check(qrtrResumeQueuePush(&q, 5u, 0x13u, 0x4201u), "push #4");
+        check(!qrtrResumeQueuePush(&q, 5u, 0x14u, 0x4201u) && q.drops == 1u, "overflow increments drops (zero silence)");
+        QrtrResumeEntry e = {};
+        check(qrtrResumeQueuePeek(&q, &e) && e.srcPort == 0x10u, "FIFO peek #1");
+        qrtrResumeQueuePop(&q);
+        check(qrtrResumeQueuePeek(&q, &e) && e.srcPort == 0x11u && q.count == 3u, "FIFO pop -> #2");
+
+        // HwMon audio & sensor stall detectors (zero false positives when idle/sleeping)
+        uint64_t age = 0ULL;
+        check(!isAudioStalled(false, 4u, 4u, 1000ULL, 99999ULL, 3000ULL, &age), "idle audio never stalled");
+        check(!isAudioStalled(true, 3u, 4u, 1000ULL, 99999ULL, 3000ULL, &age),  "partial inflight not stalled");
+        check(!isAudioStalled(true, 4u, 4u, 5000ULL, 7500ULL, 3000ULL, &age),   "2.5s < 3s not stalled");
+        check(isAudioStalled(true, 4u, 4u, 5000ULL, 8000ULL, 3000ULL, &age) && age == 3000ULL,
+              "active audio inFlight=4 stuck >= 3s flagged as stalled");
+
+        check(!isSensorStalled(true, true, 16646u, 1000ULL, 99999ULL, 5000ULL, &age), "sleeping sensor never stalled");
+        check(!isSensorStalled(false, false, 16646u, 1000ULL, 99999ULL, 5000ULL, &age), "inactive sensor never stalled");
+        check(!isSensorStalled(true, false, 0u, 1000ULL, 99999ULL, 5000ULL, &age), "zero-sample startup never stalled");
+        check(!isSensorStalled(true, false, 16646u, 5000ULL, 9999ULL, 5000ULL, &age), "4.999s < 5s not stalled");
+        check(isSensorStalled(true, false, 16646u, 5000ULL, 10000ULL, 5000ULL, &age) && age == 5000ULL,
+              "awake active accel frozen >= 5s flagged as stalled");
+
+        // Screen off from 10 s to 610 s: the last sample is ten minutes old when the stream resumes.
+        const uint64_t last = 10000ULL, resume = 610000ULL;
+        check(!isSensorStalled(true, false, 100u, streamQuietSinceMs(last, resume), resume + 100ULL), "resumed stream is not stalled at once");
+        check(isSensorStalled(true, false, 100u, streamQuietSinceMs(last, resume), resume + kSensorStallThreshMs, kSensorStallThreshMs, &age) &&
+              age == kSensorStallThreshMs, "stream that does not come back is stalled, counted from the resume");
+        check(streamQuietSinceMs(resume + 40ULL, resume) == resume + 40ULL && streamQuietSinceMs(last, 0ULL) == last,
+              "the last sample counts while the stream runs");
+
+        // ---- 5. GLINK SSR ("glink_ssr") DO_CLEANUP / CLEANUP_DONE wire vectors ----
+        uint8_t ssrBuf[kGlinkSsrDoCleanupBytes];
+        std::memset(ssrBuf, 0xaa, sizeof(ssrBuf));
+        check(encodeGlinkSsrDoCleanup(1u, "", ssrBuf) == 0u, "empty subsys rejected");
+        check(encodeGlinkSsrDoCleanup(7u, "wpss", ssrBuf) == 48u, "DO_CLEANUP('wpss') == 48 B");
+        check(rdLe32(ssrBuf + 0u) == 0u && rdLe32(ssrBuf + 4u) == 0u &&
+              rdLe32(ssrBuf + 8u) == 7u && rdLe32(ssrBuf + 12u) == 4u &&
+              std::memcmp(ssrBuf + 16u, "wpss\0\0\0\0", 8u) == 0,
+              "DO_CLEANUP('wpss') exact wire layout");
+
+        uint32_t doneSeq = 0u;
+        const uint8_t doneOk[12] = { 0,0,0,0, 1,0,0,0, 7,0,0,0 };
+        const uint8_t doneBadVer[12] = { 1,0,0,0, 1,0,0,0, 7,0,0,0 };
+        const uint8_t doneBadResp[12] = { 0,0,0,0, 0,0,0,0, 7,0,0,0 };
+        check(decodeGlinkSsrCleanupDone(doneOk, 12u, &doneSeq) && doneSeq == 7u, "CLEANUP_DONE valid");
+        check(!decodeGlinkSsrCleanupDone(doneOk, 11u, &doneSeq), "CLEANUP_DONE truncated rejected");
+        check(!decodeGlinkSsrCleanupDone(doneBadVer, 12u, &doneSeq), "CLEANUP_DONE bad version rejected");
+        check(!decodeGlinkSsrCleanupDone(doneBadResp, 12u, &doneSeq), "CLEANUP_DONE bad response rejected");
+
+        // ---- 6. QMI SSCTL (0x002b / 0x0023) SUBSYS_EVENT_REQ + RESP wire vectors ----
+        uint8_t qmiBuf[48];
+        const uint32_t qlen = encodeQmiSsctlSubsysEventReq(0x0012u, "wpss",
+                                                           kSsctlBeforeShutdown, kSsctlDrivenForced,
+                                                           qmiBuf, sizeof(qmiBuf));
+        // Expected 29 B: 7B hdr + 8B TLV01(01 05 00 04 "wpss") + 7B TLV02(02 04 00 02 00 00 00) + 7B TLV10(10 04 00 00 00 00 00)
+        const uint8_t expectSsctl[29] = {
+            0x00, 0x12, 0x00, 0x23, 0x00, 0x16, 0x00,
+            0x01, 0x05, 0x00, 0x04, 'w', 'p', 's', 's',
+            0x02, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        check(qlen == 29u && std::memcmp(qmiBuf, expectSsctl, 29u) == 0,
+              "QMI SSCTL BEFORE_SHUTDOWN('wpss') exact 29 B wire vector");
+        check(encodeQmiSsctlSubsysEventReq(0u, "wpss", kSsctlAfterShutdown, kSsctlDrivenForced, qmiBuf, sizeof(qmiBuf)) == 0u,
+              "txnId=0 rejected");
+        check(encodeQmiSsctlSubsysEventReq(1u, "wpss", 99u, kSsctlDrivenForced, qmiBuf, sizeof(qmiBuf)) == 0u,
+              "invalid event rejected");
+        check(encodeQmiSsctlSubsysEventReq(1u, "wpss", kSsctlAfterPowerup, kSsctlDrivenForced, qmiBuf, 28u) == 0u,
+              "small buffer rejected");
+
+        const uint8_t ssctlRespOk[14] = {
+            0x02, 0x12, 0x00, 0x23, 0x00, 0x07, 0x00,
+            0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        const uint8_t ssctlRespErr[14] = {
+            0x02, 0x13, 0x00, 0x23, 0x00, 0x07, 0x00,
+            0x02, 0x04, 0x00, 0x01, 0x00, 0x30, 0x00
+        };
+        uint16_t rTxn = 0u, rRes = 99u, rErr = 99u;
+        check(decodeQmiRespResult(ssctlRespOk, sizeof(ssctlRespOk), kQmiSsctlSubsysEventReq, &rTxn, &rRes, &rErr) &&
+              rTxn == 0x0012u && rRes == 0u && rErr == 0u,
+              "QMI SSCTL RESP OK decoded");
+        check(decodeQmiRespResult(ssctlRespErr, sizeof(ssctlRespErr), kQmiSsctlSubsysEventReq, &rTxn, &rRes, &rErr) &&
+              rTxn == 0x0013u && rRes == 1u && rErr == 0x30u,
+              "QMI SSCTL RESP error code decoded");
+        check(!decodeQmiRespResult(ssctlRespOk, sizeof(ssctlRespOk), 0x0021u, &rTxn, &rRes, &rErr),
+              "QMI RESP wrong msgId rejected");
+    }
+
     return fails;
 }
 
-} // namespace opd_glink_test
+} // namespace opd_glink_rproc_test

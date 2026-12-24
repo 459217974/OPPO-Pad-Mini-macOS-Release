@@ -36,11 +36,11 @@ struct OpdWpssVotes {
 };
 
 // The longest the rproc thread may wait for an event. The ADSP holds 40 ms of sound and this thread refills it, so while a
-// WPSS restart keeps the thread away from its main loop, every wait refills first and stays short. Outside a restart nothing
+// WPSS start or restart keeps the thread away from its main loop, every wait refills first and stays short. Otherwise nothing
 // is written here: the waits of the audio start and stop sequences must not feed a graph that is being closed.
 template <typename Pump>
-uint32_t opdRestartWaitMs(bool restarting, bool playing, Pump pump) {
-    if (!restarting || !playing) return 50u;
+uint32_t opdRestartWaitMs(bool starting, bool playing, Pump pump) {
+    if (!starting || !playing) return 50u;
     pump();
     return 5u;
 }

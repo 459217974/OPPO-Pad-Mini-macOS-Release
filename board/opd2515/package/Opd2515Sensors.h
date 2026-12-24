@@ -17,6 +17,9 @@ void     opd2515_sensors_set_orient_cb(void (*cb)(int32_t orient, uint32_t seq))
 int32_t  opd2515_sensors_get_orient(uint32_t *out_seq);
 void     opd2515_sensors_set_sleep(int sleeping);
 uint32_t opd2515_sensors_get_cb_fsr(void);
+void     opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_accel_active,
+                                    uint8_t *out_sleeping, uint32_t *out_accel_samples,
+                                    uint64_t *out_last_sample_ms, uint32_t *out_resume_drops);
 
 #ifdef __cplusplus
 }

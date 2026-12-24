@@ -783,6 +783,8 @@ void test_shared_80mhz_block() {
     assert(!awdlSharesBlock(5745u, 5775u, 2437u, 0u));    // 2.4 GHz
     assert(!awdlSharesBlock(2437u, 0u, 2462u, 0u));
     assert(!awdlSharesBlock(5745u, 5775u, 0u, 0u));       // not joined
+    assert(awdlSharesBlock(5745u, 5775u, 5765u, 5775u) && awdlSharesBlock(5745u, 5775u, 5805u, 5775u));
+    assert(awdlSharesBlock(5220u, 5210u, 5180u, 5210u));  // awdl0 on 44, en0 on 36
 }
 
 // Feeds one PSF of `mac` into `st`: received at `rxTsf`, `txDown` TU before the end of an extended window.
