@@ -45,6 +45,7 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
                                        int32_t *outCoolDeciC, const uint32_t **outCapTable);
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
+bool    opd2515_low_power_active(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
@@ -1919,10 +1920,12 @@ void gpuDcvsTick() {
         preBusyPct, bwMbps, waitPct, curAb, uiActive, false, bwDcvsOn, bwFloor,
         bwGxCapOpp, bwIdx, bwAbMbps);
 
+    const uint32_t capOpp = opd2515_power::lowPowerGpuCapOpp(gGpuMhz, gDcvs.maxOpp, bwGxCapOpp, opd2515_low_power_active());
+
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp);
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, capOpp);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
     const bool wantMinBw = (nextOpp == prevOpp) &&

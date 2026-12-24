@@ -49,6 +49,9 @@ void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeM
                                        uint32_t *outDdrKbps);
 uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
+uint32_t opd2515_thermal_get_reported_level(void);
+bool     opd2515_low_power_active(void);
+void     opd2515_low_power_set(bool on);
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -160,6 +163,8 @@ static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
+static struct sysctl_oid       gOidThermalLevel = {};
+static struct sysctl_oid       gOidLowPower = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
@@ -672,6 +677,21 @@ static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_
     return err;
 }
 
+static int sysctlThermalLevel(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    const int32_t val = static_cast<int32_t>(opd2515_thermal_get_reported_level());
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+static int sysctlLowPower(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_low_power_active() ? 1 : 0;
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_low_power_set(val == 1);
+    }
+    return err;
+}
+
 static int sysctlDdrAuto(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = opd2515_ddr_get_auto() ? 1 : 0;
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1123,6 +1143,8 @@ static void registerSysctls() {
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
+    regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");

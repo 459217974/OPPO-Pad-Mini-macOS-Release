@@ -21,6 +21,7 @@
 
 #include "OPDAudioSpinGuard.h"
 #include "OPDDisplayStateRelay.h"
+#include "OPDPowerStateRelay.h"
 #include "OPDPeerTrust.h"
 #include "OPDPluginSetup.h"
 #include "OPDServiceCommands.h"
@@ -1466,6 +1467,17 @@ static void testDisplayStateRelay() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 19: the driver's thermal level for ProcessInfo.thermalState
+// -----------------------------------------------------------------------------
+static void testPowerStateRelay() {
+    using namespace opd_power_state;
+    CHECK(pressureLevel(0) == 0 && pressureLevel(1) == 1 && pressureLevel(2) == 3 && pressureLevel(3) == 4,
+          "nominal, fair, serious, critical");
+    CHECK(pressureLevel(-1) == -1 && pressureLevel(4) == -1, "anything else is no level");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1485,12 +1497,13 @@ int main() {
     testPluginSetup();
     testLoginRepair();
     testDisplayStateRelay();
+    testPowerStateRelay();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/18 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/19 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + PowerStateRelay + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

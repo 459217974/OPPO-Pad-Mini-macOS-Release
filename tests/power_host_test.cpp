@@ -1206,6 +1206,73 @@ static void testPollAsleepBattery() {
 }
 } // namespace battery_test
 
+static void testLowPowerMode() {
+    assert(!lowPowerActive(false, kLowPowerAuto) && lowPowerActive(true, kLowPowerAuto));
+    assert(lowPowerActive(false, kLowPowerForceOn) && !lowPowerActive(true, kLowPowerForceOff));
+
+    static constexpr uint32_t kKhz[25] = {
+        384000, 556800, 768000, 960000, 1113600, 1267200, 1497600, 1651200, 1804800, 1996800,
+        2150400, 2323200, 2496000, 2668800, 2841600, 2995200, 3148800, 3244800, 3321600, 3379200,
+        3436800, 3532800, 3648000, 3724800, 3801600
+    };
+    ScmiPerfLevel lvls[25] = {};
+    for (uint32_t i = 0; i < 25u; ++i) { lvls[i].level = i; lvls[i].khz = kKhz[i]; }
+    assert(lowPowerCpuCapIdx(lvls, 25u, 20u, false) == 20u);
+    assert(lowPowerCpuCapIdx(lvls, 25u, 20u, true) == 11u);  // 2323.2 MHz
+    assert(lowPowerCpuCapIdx(lvls, 25u, 6u, true) == 6u);    // a lower thermal or user limit stays
+
+    CpuGovConfig cfg = {};
+    cfg.headroomPct = 145u;
+    cfg.uiFloorIdx = 7u;
+    cfg.yieldFloorIdx = 5u;
+    cfg.topSustainedIdx = 20u;
+    cfg.maxBoostIdx = 24u;
+    cfg.allowBoost = true;
+    cfg.boostMaxTempDeciC = 860;
+    CpuGovDomainState st = {};
+    auto tick = [&](uint32_t ceil, bool lowPower) {
+        return cpuGovStep(lvls, 25u, cfg, st, 980u, 550, ceil, lowPowerCpuCapIdx(lvls, 25u, 20u, lowPower), 0u, true, false);
+    };
+    assert(tick(20u, false) == 24u);  // 3801.6 MHz
+    assert(tick(20u, true) == 11u);   // at once, and without the boost
+    assert(tick(4u, true) == 4u);     // the thermal ceiling still wins
+    assert(tick(20u, true) == 11u);
+    assert(tick(20u, false) == 24u);  // the full range is back
+
+    static constexpr uint32_t kMhz[18] = {
+        0u, 195u, 301u, 403u, 500u, 589u, 646u, 714u, 732u, 795u, 826u, 891u, 925u, 975u, 1025u, 1075u, 1150u, 1225u
+    };
+    assert(lowPowerGpuCapOpp(kMhz, 17u, 17u, false) == 17u && lowPowerGpuCapOpp(kMhz, 17u, 10u, false) == 10u);
+    assert(lowPowerGpuCapOpp(kMhz, 17u, 17u, true) == 7u && lowPowerGpuCapOpp(kMhz, 17u, 4u, true) == 4u);
+    assert(lowPowerGpuCapOpp(kMhz, 5u, 5u, true) == 5u);
+    GpuDcvsState gpu = {};
+    gpu.init(17u);
+    uint64_t ms = 0u;
+    auto gpuTick = [&](uint32_t busyPct, bool lowPower, uint8_t pressure) {
+        ms += 16u;
+        return gpuDcvsStep(kMhz, gpu, busyPct * 160000ULL, 16000000ULL, true, true, 500, false, pressure, ms, 50u, 1050, 1000,
+                           nullptr, lowPowerGpuCapOpp(kMhz, 17u, 17u, lowPower));
+    };
+    assert(gpuTick(99u, true, 0u) == 7u && gpuTick(99u, true, 3u) == 3u);  // 714 MHz; 403 MHz for the heat
+    assert(gpuTick(99u, true, 0u) == 7u && gpuTick(99u, false, 0u) == 17u);
+}
+
+static void testThermalReport() {
+    ThermalReport r = {};
+    uint64_t ms = 1000u;
+    assert(r.step(0u, ms) == 0u);
+    assert(r.step(1u, ms += 100u) == 1u && r.step(3u, ms += 100u) == 3u);  // higher: at once
+    // A pressure that goes up and down every 5 s is one steady level.
+    for (int i = 0; i < 600; ++i) assert(r.step((i / 50) % 2 ? 3u : 1u, ms += 100u) == 3u);
+    assert(r.step(3u, ms += 100u) == 3u);
+    // Lower: after 15 s, to the highest level seen in that time.
+    assert(r.step(0u, ms) == 3u);
+    assert(r.step(2u, ms + 5000u) == 3u);
+    assert(r.step(0u, ms + 14999u) == 3u && r.step(0u, ms + 15000u) == 2u);
+    ms += 15000u;
+    assert(r.step(0u, ms += 100u) == 2u && r.step(0u, ms + 14999u) == 2u && r.step(0u, ms + 15000u) == 0u);
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
@@ -1231,6 +1298,8 @@ int main() {
     testWave3BAlorLlccEncoding();
     testWave3BGen8BwDcvs();
     testWave4BBgCapPolicy();
+    testLowPowerMode();
+    testThermalReport();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

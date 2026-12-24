@@ -17,6 +17,7 @@
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include "OPDIdleDisplayMonitor.h"
+#include "OPDPowerStateRelay.h"
 #include "OPDIdleDisplayPreferences.h"
 #include <pwd.h>
 #include <signal.h>
@@ -1193,6 +1194,7 @@ int main() {
     os_log(OS_LOG_DEFAULT, "[opd-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
 
     startIdleDisplayMonitor();
+    opd_power_state::start();
     serveXpc(xpc_connection_create_mach_service(kMachService, nullptr, XPC_CONNECTION_MACH_SERVICE_LISTENER),
              [](std::string &request, const audit_token_t &sender) { return handleRequest(request, messagePeer(sender)); },
              ^(const char *why) {
