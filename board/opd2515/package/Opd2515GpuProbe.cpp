@@ -95,6 +95,7 @@ void     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
 void     opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
 void     opd2515_gpu_disarm_display_watch(void);
 void     opd2515_agx_usbcon_dump(void);
+void     opd2515_agx_cpulock(int on);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
 int      gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only, uint64_t pteAttr);
@@ -5771,6 +5772,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "agx") == 0) {
         opd2515_agx_usbcon_dump();
+        return 1;
+    }
+    if (strncmp(arg, "cpulock", 7) == 0) {      // a CPU lock of an IOSurface waits for the GPU's last write (Opd2515AgxSurface.h)
+        opd2515_agx_cpulock(strcmp(arg + 7, " on") == 0 ? 1 : strcmp(arg + 7, " off") == 0 ? 0 : -1);
         return 1;
     }
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
