@@ -36,6 +36,7 @@ import sys
 import tempfile
 import uuid
 import zlib
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -718,8 +719,10 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
     runtime_dir.mkdir(parents=True, exist_ok=True)
     local_toml = unixnu_dir / "unixnu.local.toml"
 
-    with tempfile.TemporaryDirectory(prefix="opd-rt-import-") as td:
-        td_p = Path(td)
+    with ExitStack() as staging:
+        td_p = Path(staging.enter_context(
+            tempfile.TemporaryDirectory(prefix=".opd-rt-import-", dir=runtime_dir)
+        ))
         staged_gpu = td_p / "gpu.bin"
         staged_trust = td_p / "trust.bundle"
         staged_data = td_p / "data.dbr"
@@ -743,8 +746,9 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
             shutil.copy2(trust_src, staged_trust)
             shutil.copy2(data_src, staged_data)
         else:
-            fat_img = td_p / "fat32.img"
             if args.boot_img:
+                boot_stage = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix="opd-rt-boot-")))
+                fat_img = boot_stage / "fat32.img"
                 _extract_ramdisk_from_bootimg(args.boot_img.expanduser().resolve(), fat_img)
                 prefixes = ("kernel.macho",)
             else:
@@ -767,7 +771,7 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
             if not copied_ok:
                 raise SystemExit("ERROR: Could not extract .gpuaddon, .trustcache, and scratch-data.img from image")
 
-        # Validate all 3 extracted files strictly before touching runtime/
+        # Validate all 3 extracted files before replacing any existing runtime payload.
         gpu_meta = validate_gpu_addon(staged_gpu)
         trust_meta = validate_trust_bundle(staged_trust)
         data_meta = validate_dbr_seed(staged_data)
@@ -781,17 +785,24 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
         dst_trust = runtime_dir / "opd2515-owner-trust-gpu.bundle"
         dst_data = runtime_dir / data_name
 
-        for src, dst in ((staged_gpu, dst_gpu), (staged_trust, dst_trust), (staged_data, dst_data)):
-            tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
-            shutil.copy2(src, tmp_dst)
-            os.replace(tmp_dst, dst)
-
+        pending = [(staged_gpu, dst_gpu), (staged_trust, dst_trust), (staged_data, dst_data)]
         if local_toml.is_file():
-            update_local_toml_key(local_toml, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
-            update_local_toml_key(local_toml, "owner_trust_cache", str(RUNTIME_REL / dst_trust.name))
-            update_local_toml_key(local_toml, "data_ramdisk", str(RUNTIME_REL / dst_data.name))
+            # Preserve a symlink to the local configuration by replacing its target.
+            toml_target = local_toml.resolve()
+            toml_stage = Path(staging.enter_context(
+                tempfile.TemporaryDirectory(prefix=".opd-rt-config-", dir=toml_target.parent)
+            )) / toml_target.name
+            shutil.copy2(toml_target, toml_stage)
+            update_local_toml_key(toml_stage, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
+            update_local_toml_key(toml_stage, "owner_trust_cache", str(RUNTIME_REL / dst_trust.name))
+            update_local_toml_key(toml_stage, "data_ramdisk", str(RUNTIME_REL / dst_data.name))
+            pending.append((toml_stage, toml_target))
 
+        # Generating or checking local root policies can fail, for example if
+        # OpenSSL is unavailable. Finish that step before publishing the import.
         pmeta = ensure_root_policies(unixnu_dir)
+        for src, dst in pending:
+            os.replace(src, dst)
 
         print("SUCCESS: Imported and verified all 3 runtime payloads from your existing installation!")
         print(f"  1. {dst_gpu.name:34s} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries, sha256={gpu_meta['sha256'][:16]}...)")

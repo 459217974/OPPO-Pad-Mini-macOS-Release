@@ -17,6 +17,8 @@ import unittest
 import uuid
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/prepare_runtime_inputs.py"
@@ -179,6 +181,40 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             updated = local_toml.read_text(encoding="utf-8")
             self.assertIn("data-128g.dbr", updated)
             self.assertNotIn("data-306g.dbr", updated)
+
+    def test_failed_import_preparation_preserves_previous_runtime_and_config(self) -> None:
+        for failure in ("root policy", "configuration"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                unixnu = root / "UniXNU"
+                runtime = unixnu / self.mod.RUNTIME_REL
+                runtime.mkdir(parents=True)
+                toml = unixnu / "unixnu.local.toml"
+                previous = {
+                    runtime / "opd2515-gpu-addon.bin": b"previous GPU addon",
+                    runtime / "opd2515-owner-trust-gpu.bundle": b"previous trust bundle",
+                    runtime / "data-128g.dbr": b"previous Data seed",
+                    toml: b'[build]\ndata_ramdisk = "previous.dbr"\n',
+                }
+                for path, data in previous.items():
+                    path.write_bytes(data)
+                payload = root / "esp" / "EFI/UniXNU/Payloads"
+                payload.mkdir(parents=True)
+                make_synthetic_addon(payload / "kernel-stable.macho.gpuaddon", [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"METAL"),
+                ])
+                make_synthetic_trust_bundle(payload / "kernel-stable.macho.trustcache", [[b"x" * 20]])
+                make_synthetic_dbr(payload / "scratch-data.img", 128, self.mod.DEFAULT_VOLUME_UUID)
+
+                args = SimpleNamespace(esp_dir=root / "esp", esp_img=None, boot_img=None,
+                                       unixnu=unixnu, slot="stable")
+                operation = "ensure_root_policies" if failure == "root policy" else "update_local_toml_key"
+                with patch.object(self.mod, operation, side_effect=OSError("injected preparation failure")):
+                    with self.assertRaisesRegex(OSError, "injected preparation failure"):
+                        self.mod.cmd_import_from_esp(args)
+                for path, data in previous.items():
+                    self.assertEqual(path.read_bytes(), data, str(path))
+                self.assertEqual(set(runtime.iterdir()), set(previous) - {toml})
 
     def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
