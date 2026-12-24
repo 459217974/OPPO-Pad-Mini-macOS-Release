@@ -305,9 +305,7 @@ struct FastChgState {
     SvoocCurveState curve = {};
     SvoocThermalGate gate = {};
     SvoocTempFilter tempFilt = {};
-    bool buckThermCapped = false;
-    int32_t lastBuckFccUa = -1;
-    int32_t lastBuckFvMv = -1;
+    BuckLimits buck;
     Sc8547Adc masterAdc = {};
     Sc8547Adc slaveAdc  = {};
     uint8_t dumpBuf[64];
@@ -671,19 +669,35 @@ bool readEffectiveBatTemp(const Opd2515BatteryTelemetry &t, bool cpActive, int32
     return true;
 }
 
+// Up to 300 ms for each value when the firmware does not answer.
 __attribute__((noinline))
-void applyBuckThermalCap(bool tempValid, int32_t batCentiC, bool screenOn) {
-    if (!tempValid) return;
-    const BuckThermalLimit lim = computeBuckThermalLimit(batCentiC, screenOn, gFc.buckThermCapped);
-    gFc.buckThermCapped = lim.capped;
-    if (lim.apply && (lim.fccUa != gFc.lastBuckFccUa || lim.fvMv != gFc.lastBuckFvMv)) {
-        (void)opd2515_battery_soccp_set(kPropFvMv, lim.fvMv);
-        (void)opd2515_battery_soccp_set(kPropFcc, lim.fccUa);
-        gFc.lastBuckFccUa = lim.fccUa;
-        gFc.lastBuckFvMv = lim.fvMv;
-        traceAppendLine("buck-therm: t=%d scr=%u cap=%u fv=%dmV fcc=%duA",
-                        batCentiC, screenOn ? 1u : 0u, lim.capped ? 1u : 0u, lim.fvMv, lim.fccUa);
+void writeBuckLimits(int32_t batCentiC) {
+    const uint32_t due = buckLimitsDue(gFc.buck);
+    for (uint32_t w = kBuckWriteFv; w <= kBuckWriteFcc; w <<= 1) {
+        if ((due & w) == 0u) continue;
+        const bool fv = w == kBuckWriteFv;
+        const int32_t val = fv ? gFc.buck.wantFvMv : gFc.buck.wantFccUa;
+        int32_t sres = -1;
+        const int rc = sendSoccpSetSync(fv ? kPropFvMv : kPropFcc, val, &sres, nullptr);
+        buckLimitsDone(gFc.buck, w, rc == 0 && sres == 0);
+        traceAppendLine("buck %s=%d t=%d port=%u cap=%u rc=%d res=%d", fv ? "fv" : "fcc", val, batCentiC,
+                        gFc.buck.port, gFc.buck.capped ? 1u : 0u, rc, sres);
     }
+}
+
+// A session that is being torn down does not wait for the answers: the limits stay unconfirmed and the next round writes them
+// again.
+__attribute__((noinline))
+void applyBuckThermalCap(bool tempValid, int32_t batCentiC, bool screenOn, bool teardown) {
+    if (!tempValid) return;
+    buckLimitsPlan(gFc.buck, batCentiC, screenOn);
+    if (!teardown) {
+        writeBuckLimits(batCentiC);
+        return;
+    }
+    if (gFc.buck.wantFvMv >= 0) (void)opd2515_battery_soccp_set(kPropFvMv, gFc.buck.wantFvMv);
+    if (gFc.buck.wantFccUa >= 0) (void)opd2515_battery_soccp_set(kPropFcc, gFc.buck.wantFccUa);
+    buckLimitsUnknown(gFc.buck);
 }
 
 __attribute__((noinline))
@@ -730,7 +744,7 @@ void safeTeardownSession(const char *reason) {
         opd2515_battery_get_telemetry(&t);
         int32_t effT = t.batCentiC;
         const bool tOk = readEffectiveBatTemp(t, false, &effT);
-        applyBuckThermalCap(tOk, effT, opd2515_buttons_is_screen_off() == 0);
+        applyBuckThermalCap(tOk, effT, opd2515_buttons_is_screen_off() == 0, true);
     }
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
     gFc.dualCp = {};
@@ -1432,20 +1446,17 @@ __attribute__((noinline))
 void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTemp,
                       bool screenOn, bool limPaused, uint32_t armedLevel) {
     const int32_t tempUse = tOk ? effTemp : 2500;
-    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, screenOn, armedLevel, limPaused);
+    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, screenOn, armedLevel, limPaused,
+                                              gFc.buck.wantFvMv);
     if (!plan.enableCharging) {
         if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u) {
             (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
             __atomic_store_n(&gFc.pdOverrideMv, 0u, __ATOMIC_RELEASE);
             traceAppendLine("PD buck drop -> 5000mV (lim=%u t=%d)", limPaused ? 1u : 0u, tempUse);
         }
-        if (!limPaused && tOk && (tempUse < 0 || tempUse >= 5300)) {
-            if (gFc.lastBuckFccUa != 0 || gFc.lastBuckFvMv != plan.fvMv) {
-                (void)sendSoccpSetSync(kPropFvMv, plan.fvMv, nullptr, nullptr);
-                (void)sendSoccpSetSync(kPropFcc, 0, nullptr, nullptr);
-                gFc.lastBuckFvMv = plan.fvMv;
-                gFc.lastBuckFccUa = 0;
-            }
+        if (tOk && (tempUse < 0 || tempUse >= 5300)) {
+            buckLimitsWant(gFc.buck, 0, plan.fvMv);
+            writeBuckLimits(tempUse);
         }
         gFc.buckChargingEnabled = false;
         gFc.lastAppliedIclUa = -1;
@@ -1462,14 +1473,8 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTem
         }
         gFc.buckChargingEnabled = true;
     }
-    if (plan.fvMv != gFc.lastBuckFvMv || plan.fccUa != gFc.lastBuckFccUa) {
-        (void)sendSoccpSetSync(kPropFvMv, plan.fvMv, nullptr, nullptr);
-        (void)sendSoccpSetSync(kPropFcc, plan.fccUa, nullptr, nullptr);
-        gFc.lastBuckFvMv = plan.fvMv;
-        gFc.lastBuckFccUa = plan.fccUa;
-        traceAppendLine("PD buck: fv=%dmV fcc=%duA (t=%d scr=%u)",
-                        plan.fvMv, plan.fccUa, tempUse, screenOn ? 1u : 0u);
-    }
+    buckLimitsWant(gFc.buck, plan.fccUa, plan.fvMv);
+    writeBuckLimits(tempUse);
     const uint32_t curPdMv = __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE);
     const uint32_t wantPdOvr = (plan.fixedPdMv > 5000u) ? plan.fixedPdMv : 0u;
     if (wantPdOvr != curPdMv) {
@@ -1498,9 +1503,9 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTem
     }
 }
 
-// Once per plug and then every 30 s, since a computer offers less when it shares its power with other ports.
+// The input limit, once per plug and then every 30 s, since a computer offers less when it shares its power with other ports.
 __attribute__((noinline))
-void applyPdHostLimits(bool tempValid, int32_t batCentiC) {
+void applyPdHostLimits() {
     if (gFc.hostIclWait != 0u) {
         --gFc.hostIclWait;
         return;
@@ -1509,6 +1514,7 @@ void applyPdHostLimits(bool tempValid, int32_t batCentiC) {
     int32_t cur = 0;
     uint32_t cnt = 0u, vmax = 0u, imax = 0u;
     if (!fetchPdosFresh(gFc.pdoBuf, &cnt, &vmax, &imax) || !fetchSoccpPropRo(kPropIclOrSusp, &cur)) return;
+    if (pdHostWasReset(cur, gFc.hostIclUa)) buckLimitsUnknown(gFc.buck);
     const int32_t want = pdHostIclPlan(cur, pdHostOfferMa(gFc.pdoBuf, cnt), gFc.hostIclUa);
     if (want != 0) {
         int32_t sres = -1;
@@ -1516,13 +1522,6 @@ void applyPdHostLimits(bool tempValid, int32_t batCentiC) {
         gFc.hostIclUa = want;
         gFc.lastAppliedIclUa = -1;
         traceAppendLine("PD host icl: %d -> %duA rc=%d res=%d", cur, want, rc, sres);
-    }
-    const int32_t fcc = tempValid && !gFc.buckThermCapped ? pdHostFccUa(batCentiC) : 0;
-    if (fcc != 0 && fcc != gFc.lastBuckFccUa) {
-        int32_t sres = -1;
-        const int rc = sendSoccpSetSync(kPropFcc, fcc, &sres, nullptr);
-        if (rc == 0 && sres == 0) gFc.lastBuckFccUa = fcc;
-        traceAppendLine("PD host fcc: %duA t=%d rc=%d res=%d", fcc, batCentiC, rc, sres);
     }
 }
 
@@ -1532,7 +1531,10 @@ void dropPdHostLimits(bool lower) {
     gFc.hostIclWait = 0u;
     if (gFc.hostIclUa == 0) return;
     int32_t cur = 0;
-    if (lower && fetchSoccpPropRo(kPropIclOrSusp, &cur) && cur > static_cast<int32_t>(kHostMinMa * 1000u)) {
+    const bool readOk = lower && fetchSoccpPropRo(kPropIclOrSusp, &cur);
+    const HostIclDrop drop = hostIclDrop(lower, readOk, cur);
+    if (drop == kHostIclKeep) return;
+    if (drop == kHostIclLower) {
         int32_t sres = -1;
         const int rc = sendSoccpSetSync(kPropIclOrSusp, static_cast<int32_t>(kHostMinMa * 1000u), &sres, nullptr);
         traceAppendLine("host icl: %d -> %uuA rc=%d res=%d", cur, kHostMinMa * 1000u, rc, sres);
@@ -1545,9 +1547,7 @@ void dropPdHostLimits(bool lower) {
 __attribute__((noinline))
 void resetPerPlugState() {
     gFc.hostIclWait = 0u;
-    gFc.buckThermCapped = false;
-    gFc.lastBuckFccUa = -1;
-    gFc.lastBuckFvMv = -1;
+    buckLimitsUnplug(gFc.buck);
     gFc.lastAppliedIclUa = -1;
     gFc.noHsStreak = 0u;
     gFc.ppsFailStreak = 0u;
@@ -1564,8 +1564,14 @@ void resetPerPlugState() {
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
 }
 
-void svoocWorkerEntry(void *, wait_result_t) {
+__attribute__((noinline))
+void svoocWorkerRun() {
     traceAppendLine("worker started");
+    // The charger may have been changed while no worker ran.
+    buckLimitsUnplug(gFc.buck);
+    gFc.hostIclWait = 0u;
+    gFc.lastAppliedIclUa = -1;
+    gFc.buckChargingEnabled = false;
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u) {
         const uint32_t arm = __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE);
         if (arm == 0u) break;
@@ -1588,6 +1594,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
                                                   ok8 ? static_cast<uint32_t>(p8) : 0u);
             const bool wallOk = isConfirmedWallCharger(ok7, ctype);
             if (ok7 && ctype != 0u && ctype != kChgTypePdSdp) dropPdHostLimits(!wallOk);
+            if (ok7 && ctype != 0u) buckLimitsPort(gFc.buck, ctype);
 
             if (wallOk && isPdChargerType(ctype)) {
                 const bool ok121 = fetchSoccpPropRo(kPropPdSvooc, &p121);
@@ -1639,8 +1646,8 @@ void svoocWorkerEntry(void *, wait_result_t) {
                 applyFixedPdBuck(t, tOk, effTemp, screenOn, limPaused, arm);
             } else {
                 // Non-PD path: SuperVOOC on DCP/wall chargers + buck thermal cap
-                applyBuckThermalCap(tOk, effTemp, screenOn);
-                if (ok7 && ctype == kChgTypePdSdp) applyPdHostLimits(tOk, effTemp);
+                applyBuckThermalCap(tOk, effTemp, screenOn, false);
+                if (ok7 && ctype == kChgTypePdSdp) applyPdHostLimits();
                 if (wallOk && gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true);
                     if (rej == kSafeOk) {
@@ -1656,9 +1663,10 @@ void svoocWorkerEntry(void *, wait_result_t) {
                     int32_t osVal = 0;
                     if (fetchSoccpPropRo(kPropOutputSusp, &osVal) && osVal == 0) {
                         (void)sendSoccpSetSync(kPropOutputSusp, 1, nullptr, nullptr);
-                        (void)sendSoccpSetSync(kPropFvMv, 4490, nullptr, nullptr);
-                        (void)sendSoccpSetSync(kPropFcc, 3300000, nullptr, nullptr);
-                        traceAppendLine("DCP buck resumed (outSusp=1 fcc=3.3A)");
+                        // Both are written in the next round, for the temperature it finds.
+                        if (!gFc.buck.capped) buckLimitsWant(gFc.buck, buckNormalFccUa(effTemp), buckNormalFvMv(effTemp, 0));
+                        buckLimitsUnknown(gFc.buck);
+                        traceAppendLine("DCP buck resumed (outSusp=1)");
                     }
                     gFc.buckChargingEnabled = true;
                 }
@@ -1679,8 +1687,13 @@ void svoocWorkerEntry(void *, wait_result_t) {
     }
     __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
-    __atomic_store_n(&gFc.workerRunning, 0u, __ATOMIC_RELEASE);
     traceAppendLine("worker exited");
+}
+
+void svoocWorkerEntry(void *, wait_result_t) {
+    do {
+        svoocWorkerRun();
+    } while (!workerLeave(&gFc.workerRunning, &gFc.armedLevel));
     thread_terminate(current_thread());
 }
 
@@ -1690,13 +1703,13 @@ void setArmedLevel(uint32_t level) {
         if (level < 10u) level = 10u;
         if (level > 61u) level = 61u;
     }
-    __atomic_store_n(&gFc.armedLevel, level, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.armedLevel, level, __ATOMIC_SEQ_CST);
     gFc.noHsStreak = 0u;
     gFc.ppsFailStreak = 0u;
     gFc.pdProbedThisPlug = false;
     gFc.ppsHandoff = {};
     traceAppendLine("armedLevel=%u", level);
-    if (level > 0u && __atomic_exchange_n(&gFc.workerRunning, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    if (level > 0u && workerTake(&gFc.workerRunning)) {
         thread_t th = THREAD_NULL;
         if (kernel_thread_start(svoocWorkerEntry, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
             thread_deallocate(th);
@@ -2008,7 +2021,7 @@ void querySoccpSummaryRo() {
                          __atomic_load_n(&gFc.sessionActive, __ATOMIC_ACQUIRE));
     sm8845_usbcon_printf("[chg] therm: cgcl=%u gate(hi=%u lo=%u) buckCap=%u(fv=%d fcc=%d) press=%u scr=%u\r\n",
                          gFc.cgcl.idx, gFc.gate.overTempLocked ? 1u : 0u, gFc.gate.underTempLocked ? 1u : 0u,
-                         gFc.buckThermCapped ? 1u : 0u, gFc.lastBuckFvMv, gFc.lastBuckFccUa,
+                         gFc.buck.capped ? 1u : 0u, gFc.buck.fvMv, gFc.buck.fccUa,
                          opd2515_thermal_get_pressure(), (opd2515_buttons_is_screen_off() == 0) ? 1u : 0u);
     int32_t icl = 0, p7 = 0, p8 = 0, pres = 0, pdsv = 0, cc = 0, tcm = 0;
     const bool okIcl  = fetchSoccpPropRo(kPropIclOrSusp, &icl);

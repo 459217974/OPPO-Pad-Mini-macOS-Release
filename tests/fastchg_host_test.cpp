@@ -409,7 +409,14 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     auto b3 = computeBuckThermalLimit(4000, true, true);
     assert(!b3.apply && b3.capped); // 39..41 C hold hysteresis
     auto b4 = computeBuckThermalLimit(3900, true, true);
-    assert(b4.apply && !b4.capped && b4.fvMv == 4490 && b4.fccUa == 3300000);
+    assert(b4.apply && !b4.capped && b4.fvMv == 4470 && b4.fccUa == 3300000);
+    auto b4b = computeBuckThermalLimit(3500, true, true);
+    assert(b4b.apply && !b4b.capped && b4b.fvMv == 4470 && b4b.fccUa == 3300000); // 35..45 C
+    auto b4c = computeBuckThermalLimit(3499, true, true);
+    assert(b4c.fvMv == 4490 && b4c.fccUa == 3300000);
+    auto b4d = computeBuckThermalLimit(499, true, true);
+    assert(b4d.apply && !b4d.capped && b4d.fvMv == 4490 && b4d.fccUa == 700000); // 0..5 C
+    assert(computeBuckThermalLimit(500, true, true).fccUa == 3300000);
     auto b5 = computeBuckThermalLimit(5300, true, true);
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
 
@@ -472,6 +479,9 @@ static void testUsbPdAndPpsPolicy(void) {
     const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
     assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
            pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
+    assert(computePdBuckPlan(s1, 499, true, 61u, false).fccUa == 700000 && computePdBuckPlan(s1, 500, true, 61u, false).fccUa == 3300000);
+    assert(computePdBuckPlan(s1, 3500, true, 61u, false).fvMv == 4470 && computePdBuckPlan(s1, 3400, true, 61u, false).fvMv == 4490);
+    assert(computePdBuckPlan(s1, 3400, true, 61u, false, 4470).fvMv == 4470 && computePdBuckPlan(s1, 3299, true, 61u, false, 4470).fvMv == 4490);
     const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, true, 15u, false);
     assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
     const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, true, 61u, false);
@@ -548,8 +558,172 @@ static void testPdHostIcl() {
     assert(pdHostFccUa(500) == 2200000 && pdHostFccUa(3900) == 2200000 && pdHostFccUa(3901) == 0);
 }
 
+// The worker's rounds against the firmware's battery limits. Every value the firmware accepted is recorded.
+struct BuckSim {
+    BuckLimits b;
+    int32_t fcc = 340000, fv = 4490;      // what the firmware has
+    int32_t maxFcc = -1;                  // highest battery current written
+    unsigned writes = 0u, tries = 0u;
+    bool refuseFcc = false, refuseFv = false;
+
+    void round(uint32_t port, int32_t t, unsigned n = 1u, bool screenOn = true) {
+        while (n--) {
+            buckLimitsPort(b, port);
+            buckLimitsPlan(b, t, screenOn);
+            const uint32_t due = buckLimitsDue(b);
+            if (due & kBuckWriteFv) write(kBuckWriteFv, b.wantFvMv, fv, refuseFv);
+            if (due & kBuckWriteFcc) write(kBuckWriteFcc, b.wantFccUa, fcc, refuseFcc);
+        }
+    }
+    void write(uint32_t which, int32_t val, int32_t &reg, bool refuse) {
+        ++tries;
+        if (!refuse) {
+            reg = val;
+            ++writes;
+            if (which == kBuckWriteFcc && val > maxFcc) maxFcc = val;
+        }
+        buckLimitsDone(b, which, !refuse);
+    }
+    void firmwareReset() {
+        fcc = 340000;
+        fv = 4490;
+    }
+};
+
+static void testBuckLimits() {
+    constexpr uint32_t kDcp = 2u, kSdp = 1u, kMac = kChgTypePdSdp;
+    { // A cool charger that never had a limit is left alone; from 35 C it gets the lower voltage, back at 33 C.
+        BuckSim s;
+        s.round(kDcp, 3499, 100u);
+        assert(s.tries == 0u);
+        s.round(kDcp, 3500, 100u);
+        s.round(kDcp, 3300, 100u);
+        assert(s.writes == 1u && s.fv == 4470 && s.fcc == 340000);
+        s.round(kDcp, 3299, 100u);
+        assert(s.writes == 2u && s.fv == 4490 && s.fcc == 340000);
+    }
+    { // Written once, and again by both paths when the firmware went back to its own limits.
+        BuckSim s;
+        s.round(kMac, 2500, 50u);
+        assert(s.writes == 1u && s.fcc == 2200000);
+        s.firmwareReset();
+        assert(pdHostWasReset(500000, 2000000) && pdHostWasReset(100000, 2000000));
+        assert(!pdHostWasReset(500000, 0) && !pdHostWasReset(500000, 500000));
+        assert(!pdHostWasReset(1800000, 2000000) && !pdHostWasReset(0, 2000000) && !pdHostWasReset(-1, 2000000));
+        buckLimitsUnknown(s.b);
+        s.round(kMac, 2500, 50u);
+        assert(s.writes == 2u && s.fcc == 2200000);
+        s.round(kMac, 4600, 50u);
+        assert(s.writes == 4u && s.fcc == 1000000 && s.fv == 4130);
+        s.firmwareReset();
+        buckLimitsUnknown(s.b);
+        s.round(kMac, 4600);
+        assert(s.fcc == 1000000 && s.fv == 4130);
+        s.round(kMac, 4200);
+        assert(s.fcc == 2000000 && s.fv == 4470);
+        s.round(kMac, 4000);
+        s.firmwareReset();
+        buckLimitsUnknown(s.b);
+        s.round(kMac, 4000); // between 39 and 41 C the limit stays, and is written again too
+        assert(s.fcc == 2000000 && s.fv == 4470);
+        s.round(kMac, 3900);
+        assert(s.fcc == 2200000 && s.fv == 4470);
+        s.round(kMac, 3000);
+        assert(s.fcc == 2200000 && s.fv == 4490);
+    }
+    for (const uint32_t port : { kMac, kDcp, kSdp }) { // From below 0 C to above: never more than 0.7 A before 5 C.
+        BuckSim s;
+        s.round(port, -10);
+        assert(s.fcc == 0 && s.fv == 4130);
+        for (int32_t t = 0; t < 500; t += 10) s.round(port, t);
+        assert(s.maxFcc == 700000 && s.fcc == 700000 && s.fv == 4490);
+        s.round(port, 500);
+        assert(s.fcc == (port == kMac ? 2200000 : 3300000));
+    }
+    for (unsigned how = 0; how < 3u; ++how) { // From a computer to a charger, with and without the unplug being seen.
+        for (const int32_t t : { 300, 2000 }) {
+            BuckSim s;
+            s.round(kMac, t, 5u);
+            assert(s.fcc == (t < 500 ? 700000 : 2200000));
+            if (how == 1u) buckLimitsUnplug(s.b);
+            if (how == 2u) s.refuseFcc = true;
+            s.round(kDcp, 2000);
+            s.refuseFcc = false;
+            s.round(kDcp, 2000, kBuckRetryRounds + 1u);
+            assert(s.fcc == 3300000);
+            s.round(kMac, 2000);
+            assert(s.fcc == 2200000);
+        }
+    }
+    { // Unplugged while hot, plugged in again cool: the voltage limit for the heat does not stay.
+        BuckSim s;
+        s.round(kMac, 4600);
+        buckLimitsUnplug(s.b);
+        s.round(kMac, 2500);
+        assert(s.fv == 4490 && s.fcc == 2200000);
+    }
+    { // Refused writes: three in 30 s at most, each value on its own, and a new limit does not wait.
+        BuckSim s;
+        s.refuseFv = true;
+        s.round(kMac, 4600);
+        assert(s.tries == 2u && s.fcc == 1000000 && s.fv == 4490 && s.b.fvMv == -1);
+        s.round(kMac, 4600, 59u);
+        assert(s.tries == 4u);
+        s.round(kMac, 5300);
+        assert(s.fcc == 0);
+        s.refuseFv = false;
+        s.round(kMac, 5300, kBuckRetryRounds + 1u);
+        assert(s.fv == 4130);
+        const unsigned n = s.tries;
+        s.round(kMac, 5300, 200u);
+        assert(s.tries == n);
+        s.refuseFcc = true; // the way back is kept until it is accepted
+        s.round(kMac, 2500, 30u);
+        assert(s.fcc == 0);
+        s.refuseFcc = false;
+        s.round(kMac, 2500, kBuckRetryRounds + 1u);
+        assert(s.fcc == 2200000 && s.fv == 4490);
+    }
+}
+
+static void testHostIclDrop() {
+    assert(hostIclDrop(false, false, 0) == kHostIclForget && hostIclDrop(false, true, 2000000) == kHostIclForget);
+    assert(hostIclDrop(true, true, 500000) == kHostIclForget && hostIclDrop(true, true, 500001) == kHostIclLower);
+    // The first read is not answered: the record stays, and the next round lowers the limit.
+    int32_t last = 2000000, icl = 2000000;
+    for (unsigned round = 0; round < 3u && last != 0; ++round) {
+        const bool ok = round != 0u;
+        const HostIclDrop d = hostIclDrop(true, ok, ok ? icl : 0);
+        assert(d == (ok ? kHostIclLower : kHostIclKeep));
+        if (d == kHostIclKeep) continue;
+        icl = 500000;
+        last = 0;
+    }
+    assert(icl == 500000 && last == 0);
+}
+
+static void testWorkerHandover() {
+    uint32_t running = 0u, armed = 20u;
+    assert(workerTake(&running) && !workerTake(&running)); // one worker
+    armed = 0u;
+    assert(workerLeave(&running, &armed) && running == 0u);
+    // Turned on again after the worker left its loop: no second worker starts, so this one goes on.
+    assert(workerTake(&running));
+    armed = 61u;
+    assert(!workerTake(&running));
+    assert(!workerLeave(&running, &armed) && running == 1u);
+    armed = 0u;
+    assert(workerLeave(&running, &armed) && running == 0u);
+    // Turned on after it was given back: a new worker starts.
+    armed = 20u;
+    assert(workerTake(&running));
+}
+
 int main(void) {
     testPdHostIcl();
+    testBuckLimits();
+    testHostIclDrop();
+    testWorkerHandover();
     testSoccpFramingAndPdo();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();

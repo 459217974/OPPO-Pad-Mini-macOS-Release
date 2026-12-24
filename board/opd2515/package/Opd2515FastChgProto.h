@@ -1123,6 +1123,14 @@ struct BuckThermalLimit {
     int32_t fvMv;
 };
 
+// fccmax-ma-lv (0..5 C) and led_on-fccmax-ma; fv-mv from 35 C, left at 33 C.
+static inline int32_t buckNormalFccUa(int32_t batCentiC) {
+    return batCentiC < 500 ? 700000 : 3300000;
+}
+static inline int32_t buckNormalFvMv(int32_t batCentiC, int32_t lastFvMv) {
+    return batCentiC >= 3500 || (batCentiC >= 3300 && lastFvMv == 4470) ? 4470 : 4490;
+}
+
 static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool screenOn,
                                                        bool currentlyCapped) {
     BuckThermalLimit lim = {};
@@ -1144,8 +1152,8 @@ static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool s
     } else if (currentlyCapped && batCentiC <= 3900) {
         // Cooled back down with 2.0 C hysteresis -> restore stock defaults
         lim.apply = true; lim.capped = false;
-        lim.fccUa = 3300000;
-        lim.fvMv = 4490;
+        lim.fccUa = buckNormalFccUa(batCentiC);
+        lim.fvMv = buckNormalFvMv(batCentiC, 0);
     } else if (currentlyCapped) {
         // Hold current cap inside 39..41 C hysteresis band
         lim.apply = false; lim.capped = true;
@@ -1240,6 +1248,106 @@ static inline int32_t pdHostFccUa(int32_t batCentiC) {
     return (batCentiC < 500) ? 700000 : 2200000;
 }
 
+// The firmware has gone back to its own limits: it reports 500 mA or less although more was written here.
+static inline bool pdHostWasReset(int32_t cur, int32_t last) {
+    return cur > 0 && cur <= static_cast<int32_t>(kHostMinMa * 1000u) && last > static_cast<int32_t>(kHostMinMa * 1000u);
+}
+
+enum HostIclDrop : uint8_t {
+    kHostIclKeep = 0,   // not known: look again in the next round
+    kHostIclLower = 1,  // write 500 mA, then forget
+    kHostIclForget = 2,
+};
+// What becomes of the input limit written for a computer once another port type is seen. A wall charger gets its own.
+static inline HostIclDrop hostIclDrop(bool lower, bool readOk, int32_t cur) {
+    if (!lower) return kHostIclForget;
+    if (!readOk) return kHostIclKeep;
+    return cur > static_cast<int32_t>(kHostMinMa * 1000u) ? kHostIclLower : kHostIclForget;
+}
+
+// Battery current and voltage limit of the main charger. What the firmware has is known only after it accepted a write, and no
+// longer after an unplug, a change of the port type or a reset. A limit written once is kept up from then on, so that no value for
+// a computer or for the heat stays behind on the next charger.
+constexpr uint32_t kBuckRetryRounds = 20u; // worker rounds of 500 ms or more after a refused write
+enum : uint32_t { kBuckWriteFv = 1u, kBuckWriteFcc = 2u };
+
+struct BuckLimits {
+    bool     capped = false;
+    uint32_t port = 0u;        // last known charger type
+    int32_t  wantFccUa = -1;   // -1 = never written here: the firmware's own value stands
+    int32_t  wantFvMv = -1;
+    int32_t  fccUa = -1;       // accepted by the firmware, -1 = not known
+    int32_t  fvMv = -1;
+    uint32_t wait = 0u;
+};
+
+static inline void buckLimitsUnknown(BuckLimits &b) {
+    b.fccUa = b.fvMv = -1;
+    b.wait = 0u;
+}
+
+static inline void buckLimitsUnplug(BuckLimits &b) {
+    b.capped = false;
+    b.port = 0u;
+    buckLimitsUnknown(b);
+}
+
+static inline void buckLimitsPort(BuckLimits &b, uint32_t chgType) {
+    if (chgType == b.port) return;
+    b.port = chgType;
+    buckLimitsUnknown(b);
+}
+
+static inline void buckLimitsWant(BuckLimits &b, int32_t fccUa, int32_t fvMv) {
+    if (fccUa != b.wantFccUa || fvMv != b.wantFvMv) b.wait = 0u;
+    b.wantFccUa = fccUa;
+    b.wantFvMv = fvMv;
+}
+
+// For every port but a PD charger, which has computePdBuckPlan(). Below 35 C a charger that never had a limit is left alone.
+static inline void buckLimitsPlan(BuckLimits &b, int32_t batCentiC, bool screenOn) {
+    const BuckThermalLimit lim = computeBuckThermalLimit(batCentiC, screenOn, b.capped);
+    int32_t fcc = b.wantFccUa, fv = b.wantFvMv;
+    b.capped = lim.capped;
+    if (lim.apply && lim.capped) {
+        fcc = lim.fccUa;
+        fv = lim.fvMv;
+    } else if (!lim.capped) {
+        const int32_t host = (b.port == kChgTypePdSdp) ? pdHostFccUa(batCentiC) : 0;
+        if (host != 0) fcc = host;
+        else if (fcc >= 0 && b.port != kChgTypePdSdp) fcc = buckNormalFccUa(batCentiC);
+        if (fv >= 0 || batCentiC >= 3500) fv = buckNormalFvMv(batCentiC, fv);
+    }
+    buckLimitsWant(b, fcc, fv);
+}
+
+// The writes that are due in this round, voltage first.
+static inline uint32_t buckLimitsDue(BuckLimits &b) {
+    const uint32_t due = (b.wantFvMv >= 0 && b.wantFvMv != b.fvMv ? kBuckWriteFv : 0u) |
+                         (b.wantFccUa >= 0 && b.wantFccUa != b.fccUa ? kBuckWriteFcc : 0u);
+    if (due != 0u && b.wait != 0u) {
+        --b.wait;
+        return 0u;
+    }
+    return due;
+}
+
+static inline void buckLimitsDone(BuckLimits &b, uint32_t write, bool ok) {
+    int32_t &has = (write == kBuckWriteFv) ? b.fvMv : b.fccUa;
+    has = !ok ? -1 : (write == kBuckWriteFv) ? b.wantFvMv : b.wantFccUa;
+    if (!ok) b.wait = kBuckRetryRounds;
+}
+
+// The worker thread. `armed` is set before `running` is taken and looked at again after it is given back, so that a level set
+// while the old worker leaves is served by one of the two.
+static inline bool workerTake(volatile uint32_t *running) {
+    return __atomic_exchange_n(running, 1u, __ATOMIC_SEQ_CST) == 0u;
+}
+static inline bool workerLeave(volatile uint32_t *running, const volatile uint32_t *armed) {
+    __atomic_store_n(running, 0u, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(armed, __ATOMIC_SEQ_CST) == 0u || !workerTake(running);
+}
+
 static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], uint32_t count) {
     PdSelection sel = {};
     sel.fixedMv = 5000u;
@@ -1297,7 +1405,7 @@ struct PdBuckPlan {
 
 static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
                                            bool screenOn, uint32_t armedLevel,
-                                           bool limitPaused) {
+                                           bool limitPaused, int32_t lastFvMv = 0) {
     PdBuckPlan p = {};
     if (limitPaused || batCentiC < 0 || batCentiC >= 5300) {
         p.enableCharging = false;
@@ -1331,8 +1439,8 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
     } else {
         p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
         p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = 3300000;
-        p.fvMv = 4490;
+        p.fccUa = buckNormalFccUa(batCentiC);
+        p.fvMv = buckNormalFvMv(batCentiC, lastFvMv);
     }
     return p;
 }
