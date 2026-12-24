@@ -153,6 +153,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "reboot android",
                 "sm8845_usbcon_psci_reset",
             ],
+            "0044-opd2515-ufs-hibern8.patch": [
+                "sm8845_ufs_hibern8",
+                "sm8845_ufs_auto_hibern8_set",
+                "sm8845_ufs_auto_hibern8_hold",
+                "ah8_disarm",
+            ],
             "0037-opd2515-ufs-esp-write-window.patch": [
                 "opd_ufs_is_gpt_basic_data_guid",
                 "opd_ufs_validate_fat32_bpb",

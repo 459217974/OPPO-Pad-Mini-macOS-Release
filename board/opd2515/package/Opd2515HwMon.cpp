@@ -106,6 +106,8 @@ extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
 int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
+int      sm8845_ufs_auto_hibern8_set(uint32_t ms);
+uint32_t sm8845_ufs_auto_hibern8_get(void);
 void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
@@ -157,6 +159,7 @@ static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
+static struct sysctl_oid       gOidUfsAh8 = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidDdrAuto = {};
@@ -701,6 +704,17 @@ static int sysctlPowerLongPress(struct sysctl_oid *, void *, int, struct sysctl_
     return err;
 }
 
+static int sysctlUfsAh8(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(sm8845_ufs_auto_hibern8_get());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0) return EINVAL;
+        const int rc = sm8845_ufs_auto_hibern8_set(static_cast<uint32_t>(val));
+        if (rc != 0) return rc == -22 ? EINVAL : rc == -16 ? EBUSY : EIO;
+    }
+    return err;
+}
+
 static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_fb_perf_get_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1041,6 +1055,7 @@ static void registerSysctls() {
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwInt,    sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
     regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s shuts down (0=off, 1=on)");
+    regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");

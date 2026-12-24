@@ -50,6 +50,7 @@ void opd2515_rpmh_unhold(void);
 int  opd2515_rpmh_vote_held(const uint32_t *addrs, const uint32_t *vals, unsigned count);
 uint32_t sm8845_ufs_get_inflight(void);
 int  sm8845_ufs_hibern8(bool enter);
+int  sm8845_ufs_auto_hibern8_hold(bool hold);
 void opd2515_bt_uart_stop(void);
 void opd2515_bt_uart_start(void);
 }
@@ -792,11 +793,20 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         gFreezeDdr.want = true;
         gFreezeDdr.rc = -22;
     }
+    // The link takes the freeze's HIBERN8 command only with the controller's own idle timer off.
+    if (sm8845_ufs_auto_hibern8_hold(true) != 0) {
+        gFreezeWake.ufs = false;
+        gFreezeWake.ufsRc = -17;
+    }
     // No request may be in flight in the RSC while its sleep sets are written or its low votes are sent.
-    if (opd2515_rpmh_hold() != 0) return -14;
+    if (opd2515_rpmh_hold() != 0) {
+        (void)sm8845_ufs_auto_hibern8_hold(false);
+        return -14;
+    }
     // The DPU reads memory while the panel is on. Without its clock and with the memory in self-refresh, that stalls the SoC.
     if (!opd2515_buttons_screen_hold_off()) {
         opd2515_rpmh_unhold();
+        (void)sm8845_ufs_auto_hibern8_hold(false);
         return -15;
     }
     const uint32_t ms = clampFreezeSec(sec) * 1000u;
@@ -806,6 +816,7 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
     if (gWdtWanted) wdtArm(true);
     opd2515_buttons_screen_unhold();
     opd2515_rpmh_unhold();
+    (void)sm8845_ufs_auto_hibern8_hold(false);
     if (wake != 0u) {
         sm8845_usbcon_printf("[lpm] key interrupt rc=%d count=%u idle=%u status=0x%x left=%u last=%llu rails=%u ufs=%d\r\n", gFreezeWake.rc,
                              gFreezeWake.irqs, gFreezeWake.idle, gFreezeWake.status,

@@ -1,26 +1,133 @@
-# UFS link HIBERN8 enter/exit for the suspend-to-idle loop (sm8845_ufs_hibern8).
+# UFS link HIBERN8: enter/exit for the suspend-to-idle loop (sm8845_ufs_hibern8), and the controller's own idle timer
+# (sm8845_ufs_auto_hibern8_set, off by default).
 --- a/bsd/dev/sm8845_ufs.c
 +++ b/bsd/dev/sm8845_ufs.c
-@@ -43,6 +43,7 @@
+@@ -43,6 +43,10 @@
  void sm8845_ufs_run_bench(void);
  uint64_t sm8845_ufs_get_io_ops(void);
  uint32_t sm8845_ufs_get_inflight(void);
 +int sm8845_ufs_hibern8(bool enter);
++int sm8845_ufs_auto_hibern8_set(uint32_t ms);
++uint32_t sm8845_ufs_auto_hibern8_get(void);
++int sm8845_ufs_auto_hibern8_hold(bool hold);
  void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
  int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
  int sm8845_ufs_esp_set_lease(uint32_t seconds);
-@@ -87,6 +88,7 @@
+@@ -57,6 +61,7 @@
+ /* UFSHCI standard register offsets */
+ #define REG_CAP             0x00u
+ #define REG_VER             0x08u
++#define REG_AHIT            0x18u
+ #define REG_IS              0x20u
+ #define REG_IE              0x24u
+ #define REG_HCS             0x30u
+@@ -86,7 +91,10 @@
+ #define HCS_DP              (1u << 0)
  #define HCS_UTRLRDY         (1u << 1)
  #define HCS_UCRDY           (1u << 3)
++#define CAP_AUTOH8          (1u << 23)
++#define AHIT_SCALE_1MS      (3u << 10)
  #define UIC_DME_GET         0x01u
 +#define UIC_DME_HIBER_ENTER 0x17u
  #define UIC_DME_HIBER_EXIT  0x18u
  #define WLUN_UFS_DEVICE     OPD_UFS_WLUN_DEVICE
  
-@@ -1510,7 +1512,62 @@
- 	return __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED) |
+@@ -1511,6 +1519,157 @@
  	    __atomic_load_n(&g_ufs_read_active, __ATOMIC_SEQ_CST);
  }
+ 
++/*
++ * Auto-hibernate: the controller puts the idle link into HIBERN8 by itself after g_ah8_ms and wakes it for the next
++ * transfer. The driver sends no UIC command while it is armed; sm8845_ufs_hibern8() needs it held.
++ */
++static uint32_t g_ah8_ms;
++static bool g_ah8_held;
++
++/* Disarms it with the link known to be up: the idle time since the NOP is shorter than the idle timer. */
++static int
++ah8_disarm(uint32_t ms)
++{
++	struct ufs_cmd c;
++	uint8_t resp[64];
++
++	for (uint32_t t = 0; t < 5u; ++t) {
++		make_nop(&c);
++		const uint64_t t0 = now_us();
++		const char *err = run_cmd_slot(&c, NULL, NULL, resp, 1000000ULL);
++		wr32(g_hc + REG_AHIT, 0);
++		dsb_sy();
++		(void)rd32(g_hc + REG_AHIT);
++		if (err == NULL && now_us() - t0 < ms * 1000ULL) {
++			return 0;
++		}
++		wr32(g_hc + REG_AHIT, AHIT_SCALE_1MS | ms);
++		dsb_sy();
++	}
++	return -60;
++}
++
++/* 0 turns it off, else the idle time in ms (5..1023). Not while it is held. */
++int
++sm8845_ufs_auto_hibern8_set(uint32_t ms)
++{
++	int rc = 0;
++
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead) {
++		return -19;
++	}
++	if (ms != 0 && (ms < 5u || ms > 1023u)) {
++		return -22;
++	}
++	const uint32_t cap = rd32(g_hc + REG_CAP);
++	if (cap == 0xffffffffu || (cap & CAP_AUTOH8) == 0) {
++		return -45;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	if (g_ah8_held) {
++		rc = -16;
++	} else {
++		if (g_ah8_ms != 0) {
++			rc = ah8_disarm(g_ah8_ms);
++		}
++		if (rc == 0) {
++			g_ah8_ms = ms;
++			if (ms != 0) {
++				wr32(g_hc + REG_AHIT, AHIT_SCALE_1MS | ms);
++				dsb_sy();
++			}
++		}
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return rc;
++}
++
++uint32_t
++sm8845_ufs_auto_hibern8_get(void)
++{
++	return __atomic_load_n(&g_ah8_ms, __ATOMIC_RELAXED);
++}
++
++/* Around a system sleep: off with the link up, then back to the setting. <0: still armed, send no UIC command. */
++int
++sm8845_ufs_auto_hibern8_hold(bool hold)
++{
++	int rc = 0;
++
++	lck_mtx_lock(&ufs_mtx);
++	if (g_ah8_ms != 0 && hold != g_ah8_held) {
++		if (hold) {
++			rc = ah8_disarm(g_ah8_ms);
++		} else {
++			wr32(g_hc + REG_AHIT, AHIT_SCALE_1MS | g_ah8_ms);
++			dsb_sy();
++		}
++		if (rc == 0) {
++			g_ah8_held = hold;
++		}
++	}
++	lck_mtx_unlock(&ufs_mtx);
++	return rc;
++}
 +
 +/*
 + * Puts the M-PHY link into HIBERN8 or brings it back. For the suspend-to-idle loop: every other thread is stopped
@@ -34,11 +141,14 @@
 +	const uint32_t bits = IS_UCCS | IS_UHXS | IS_UHES | IS_UPMS;
 +	uint64_t t0;
 +	int rc = 0;
- 
++
 +	if (!g_hc) {
 +		return -19;
 +	}
 +	if (sm8845_ufs_get_inflight() != 0 || rd32(g_hc + REG_UTRLDBR) != 0) {
++		return -16;
++	}
++	if (rd32(g_hc + REG_AHIT) != 0) {
 +		return -16;
 +	}
 +	if (!(rd32(g_hc + REG_HCS) & HCS_UCRDY)) {
