@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Observable store for OPDTouchControl "系统更新" tab.
 // Communicates directly with root LaunchDaemon `opd-updaterd` over
-// `/var/run/org.unixnu.opdupdater.sock` (peer-verified via Team ID NCZGHKR266,
+// `/var/run/org.unixnu.opdupdater.sock` (peer-verified via Team ID MH8YJ23A45,
 // zero sudo popups), with automatic read-only CLI fallback for `status` / `check`.
 
 import Combine

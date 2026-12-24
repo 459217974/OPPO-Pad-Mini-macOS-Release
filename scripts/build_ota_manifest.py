@@ -217,7 +217,7 @@ def build_compliant_ota_release(
     companions: list[tuple[str, str, str, Path]],
     signing_key_path: Path,
     kernel_args: str = "",
-    team_id: str = "NCZGHKR266",
+    team_id: str = "MH8YJ23A45",
 ) -> tuple[Path, Path, str]:
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -282,7 +282,7 @@ def build_compliant_ota_release(
         except Exception:
             pass
         source_build_obj = {
-            "repo_url": "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git",
+            "repo_url": "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release.git",
             "ref": release,
             "commit": full_commit,
             "source_tarball_asset": src_asset,
@@ -348,7 +348,7 @@ def build_ota_release(
     companions: list[tuple[str, str, str, Path]],
     signing_key_path: Path,
     pack_opdpkg: bool,
-    team_id: str = "NCZGHKR266",
+    team_id: str = "MH8YJ23A45",
 ) -> tuple[Path, Path, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)

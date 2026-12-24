@@ -232,7 +232,7 @@ private func testDeferredCommitAndRollbackStateMachine() {
 
 func testCompliantSchemaV2SourceBuildAndOssOnly() {
     let sb = OPDOtaSourceBuild(
-        repoUrl: "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git",
+        repoUrl: "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release.git",
         ref: "v0.4.1",
         commit: "e897fb21",
         sourceTarballAsset: "opd2515-v0.4.1-src.tar.gz",
@@ -637,16 +637,16 @@ private func testGitHubRateLimitAndDirectReleaseFallback() {
 
     let directManifest = OPDGitHubReleaseHelper.directDownloadURL(tag: "v0.5.2", assetName: "manifest.json")
     expect(
-        directManifest == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/manifest.json",
+        directManifest == "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/manifest.json",
         "direct download URL mismatch: \(String(describing: directManifest))"
     )
     expect(OPDGitHubReleaseHelper.directDownloadURL(tag: "v0.5.2", assetName: "../etc/passwd") == nil, "path traversal asset rejected")
 
     let parsedTag = OPDGitHubReleaseHelper.parseTagFromReleaseWebURL(
-        "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2?ref=ota"
+        "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2?ref=ota"
     )
     expect(parsedTag == "v0.5.2", "redirect URL must resolve v0.5.2, got \(String(describing: parsedTag))")
-    expect(OPDGitHubReleaseHelper.parseTagFromReleaseWebURL("https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases") == nil, "non-tag URL must return nil")
+    expect(OPDGitHubReleaseHelper.parseTagFromReleaseWebURL("https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases") == nil, "non-tag URL must return nil")
 
     let manifest = OPDOtaManifest(
         schemaVersion: 2,
@@ -665,9 +665,9 @@ private func testGitHubRateLimitAndDirectReleaseFallback() {
         )
     )
     let directUrls = OPDGitHubReleaseHelper.buildDirectAssetURLs(tag: "v0.5.2", manifest: manifest)
-    expect(directUrls["UniXNU.efi"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/UniXNU.efi", "component direct URL")
-    expect(directUrls["OPDTouchControl-kit.tar.zst"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/OPDTouchControl-kit.tar.zst", "companion direct URL")
-    expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
+    expect(directUrls["UniXNU.efi"] == "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/UniXNU.efi", "component direct URL")
+    expect(directUrls["OPDTouchControl-kit.tar.zst"] == "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/OPDTouchControl-kit.tar.zst", "companion direct URL")
+    expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
 }
 
 @main

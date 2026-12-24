@@ -9,12 +9,12 @@ import CryptoKit
 import Foundation
 
 public enum OPDUpdaterConstants {
-    public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
-    public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
+    public static let githubRepo = "459217974/OPPO-Pad-Mini-macOS-Release"
+    public static let githubReleasesAPI = "https://api.github.com/repos/459217974/OPPO-Pad-Mini-macOS-Release/releases"
     public static let updaterVersion = "2.0.1"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
-    public static let expectedTeamID = "NCZGHKR266"
+    public static let expectedTeamID = "MH8YJ23A45"
     public static let trustedClientBundleID = "org.unixnu.OPDTouchControl"
     public static let socketPath = "/var/run/org.unixnu.opdupdater.sock"
     public static let supportDir = "/Library/Application Support/OPDUpdater"
@@ -23,8 +23,8 @@ public enum OPDUpdaterConstants {
     public static let efiVersionFileName = "efi_version.txt"
     public static let defaultLeaseSeconds: Int32 = 120
     public static let maxLeaseSeconds: Int32 = 180
-    // Offline-generated Ed25519 public key (private key stored offline in gitignored capture/.ota_keys/)
-    public static let defaultPublicKeyHex = "04b9d0d688a26abfcf2045794579697050623766800efe10643abd02779ecf1c"
+    // Offline-generated Ed25519 public key (the private key stays on the maintainer machine, outside the repository)
+    public static let defaultPublicKeyHex = "edce29880f10947dd756c423e48fb76bf67d899b3a4b0f9e76e9d85c5f8b76f6"
     // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows
     public static let pinned26C5035rRootContentSha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
     // Known maintainer-signed VROOTB01 bundle SHA-256 published in legacy v0.5.0/v0.5.1 manifests,

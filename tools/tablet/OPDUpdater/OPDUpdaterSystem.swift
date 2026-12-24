@@ -1830,7 +1830,7 @@ public final class OPDUpdaterDaemon {
         }
         if isRoot { return (true, true) }
 
-        // Verify peer audit token against Team ID NCZGHKR266 + org.unixnu.OPDTouchControl
+        // Verify peer audit token against Team ID MH8YJ23A45 + org.unixnu.OPDTouchControl
         var token = audit_token_t()
         var tlen = socklen_t(MemoryLayout<audit_token_t>.size)
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tlen) == 0 else {
@@ -1891,7 +1891,7 @@ public final class OPDUpdaterDaemon {
         let peer = verifyPeerAuthorized(fd)
         let isMutating = ["stage-next", "promote-stable", "rollback", "commit-pending", "update-companions", "init-builder", "reboot"].contains(cmd)
         if isMutating && !peer.isRoot && !peer.isTrustedApp {
-            let err = OPDCommandEnvelope<String>(ok: false, command: cmd, error: "unauthorized", detail: "Peer failed NCZGHKR266 OPDTouchControl code-signature verification")
+            let err = OPDCommandEnvelope<String>(ok: false, command: cmd, error: "unauthorized", detail: "Peer failed MH8YJ23A45 OPDTouchControl code-signature verification")
             if let d = try? JSONEncoder().encode(err) { writeLine(fd, d) }
             return
         }
