@@ -343,8 +343,16 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         # Companion app MUST NOT be replaced yet before reboot!
         self.assertEqual((old_app / "Contents/version.txt").read_text(), "v0.3.2-old")
 
+        # The updater daemon runs commit-pending whenever it starts; before the reboot it MUST keep the staged companions
+        rc, res = self._run_updater(["commit-pending", "--json"], base_env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["action"], "deferred")
+        self.assertIsNone(res["data"]["status"].get("lastRollback"))
+        self.assertTrue(Path(res["data"]["status"]["pendingCommit"]["pendingDir"]).is_dir())
+
         # 9. Simulate Boot Guard auto-rollback (tripped=1 on old v0.3.2 stable) -> commit-pending keeps old app & records rollback
         trip_env = dict(base_env)
+        trip_env["OPD_OTA_MOCK_BOOT_SESSION"] = "after-reboot"
         trip_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=2 tripped=1 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0"
         rc, res = self._run_updater(["commit-pending", "--json"], trip_env)
         self.assertEqual(rc, 0, res)
@@ -357,6 +365,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         rc, _ = self._run_updater(["stage-next", "--local", str(opdpkg), "--json"], base_env)
         self.assertEqual(rc, 0)
         canary_env = dict(base_env)
+        canary_env["OPD_OTA_MOCK_BOOT_SESSION"] = "after-reboot"
         canary_env["OPD_OTA_MOCK_BUILD_INFO"] = f"release=v0.3.3 git=cafe1234 sha=cafe1234 abi=v1 boot=esp vroot={vroot_policy_sha} esp_found=1 esp_rw=0"
         canary_env["OPD_OTA_MOCK_BOOT_GUARD"] = "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
         rc, res = self._run_updater(["commit-pending", "--json"], canary_env)

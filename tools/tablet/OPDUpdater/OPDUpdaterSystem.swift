@@ -113,6 +113,14 @@ public enum OPDSystemProbe {
         return String(cString: buf)
     }
 
+    /// Differs on every boot.
+    public static func readBootSession() -> String? {
+        if let mock = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_BOOT_SESSION"], !mock.isEmpty {
+            return mock
+        }
+        return readSysctlString("kern.bootsessionuuid")
+    }
+
     public static func readSysctlInt(_ name: String) -> Int32? {
         var val: Int32 = 0
         var sz = MemoryLayout<Int32>.size
@@ -1446,7 +1454,8 @@ public final class OPDUpdaterEngine {
                     gitSha: manifest.gitSha,
                     stagedAt: OPDSystemProbe.isoTimestampNow(),
                     pendingDir: pendingRoot.path,
-                    companions: stagedList
+                    companions: stagedList,
+                    stagedBootSession: OPDSystemProbe.readBootSession()
                 )
             }
         } else {
@@ -1703,7 +1712,12 @@ public final class OPDUpdaterEngine {
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
         var state = OPDSystemProbe.loadState()
 
-        let decision = OPDCommitDecision.evaluate(pending: state.pendingCommit, buildInfo: buildInfo, bootGuard: bootGuard)
+        let decision = OPDCommitDecision.evaluate(
+            pending: state.pendingCommit,
+            buildInfo: buildInfo,
+            bootGuard: bootGuard,
+            bootSession: OPDSystemProbe.readBootSession()
+        )
         switch decision {
         case .noPending:
             return ("no_pending", status())

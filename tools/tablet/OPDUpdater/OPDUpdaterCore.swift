@@ -461,13 +461,23 @@ public struct OPDPendingCommitRecord: Codable, Equatable, Sendable {
     public var stagedAt: String
     public var pendingDir: String
     public var companions: [OPDOtaCompanion]
+    /// `kern.bootsessionuuid` of the boot that staged the update. Nil when unknown, as in state files without the field.
+    public var stagedBootSession: String?
 
-    public init(release: String, gitSha: String, stagedAt: String, pendingDir: String, companions: [OPDOtaCompanion]) {
+    public init(
+        release: String,
+        gitSha: String,
+        stagedAt: String,
+        pendingDir: String,
+        companions: [OPDOtaCompanion],
+        stagedBootSession: String? = nil
+    ) {
         self.release = release
         self.gitSha = gitSha
         self.stagedAt = stagedAt
         self.pendingDir = pendingDir
         self.companions = companions
+        self.stagedBootSession = stagedBootSession
     }
 }
 
@@ -1392,13 +1402,18 @@ public enum OPDCommitDecision: Equatable, Sendable {
     public static func evaluate(
         pending: OPDPendingCommitRecord?,
         buildInfo: OPDBuildInfo,
-        bootGuard: OPDBootGuardInfo
+        bootGuard: OPDBootGuardInfo,
+        bootSession: String? = nil
     ) -> OPDCommitDecision {
         guard let p = pending else { return .noPending }
         let releaseMatch = !p.release.isEmpty && buildInfo.release == p.release
         let gitMatch = p.gitSha.isEmpty || buildInfo.git.hasPrefix(p.gitSha) || p.gitSha.hasPrefix(buildInfo.git)
         if releaseMatch && gitMatch {
             return .commitNow
+        }
+        // Until the tablet restarts, Boot Guard describes a boot that came before the staged kernel.
+        if let staged = p.stagedBootSession, !staged.isEmpty, staged == bootSession {
+            return .deferUntilTargetBoot
         }
         if bootGuard.tripped {
             return .recordRollbackAndKeepOld(

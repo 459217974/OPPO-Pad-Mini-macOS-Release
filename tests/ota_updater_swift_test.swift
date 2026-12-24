@@ -228,6 +228,30 @@ private func testDeferredCommitAndRollbackStateMachine() {
 
     expect(OPDCommitDecision.evaluate(pending: nil, buildInfo: matchBuild, bootGuard: nextConfirmed) == .noPending,
            "no pending must return noPending")
+
+    // 4. Staged from the stable slot: the boot session tells "not restarted yet" from "fell back"
+    var staged = pending
+    staged.stagedBootSession = "BOOT-A"
+    let stableBg = OPDBootGuardInfo(sdamOk: true, state: "valid", slot: "stable", pending: false, fails: 0, tripped: false, confirmed: true)
+    for bg in [stableBg, trippedBg] {
+        expect(OPDCommitDecision.evaluate(pending: staged, buildInfo: oldBuild, bootGuard: bg, bootSession: "BOOT-A") == .deferUntilTargetBoot,
+               "same boot as staging must keep the staged companions")
+        for (record, session) in [(staged, "BOOT-B"), (staged, nil), (pending, "BOOT-A"), (pending, nil)] as [(OPDPendingCommitRecord, String?)] {
+            guard case .recordRollbackAndKeepOld = OPDCommitDecision.evaluate(pending: record, buildInfo: oldBuild, bootGuard: bg, bootSession: session) else {
+                expect(false, "another or unknown boot on the stable slot must record rollback")
+                return
+            }
+        }
+    }
+    expect(OPDCommitDecision.evaluate(pending: staged, buildInfo: matchBuild, bootGuard: nextConfirmed, bootSession: "BOOT-B") == .commitNow,
+           "target kernel must commit after the restart")
+
+    // 5. The boot session survives the state file, and a state file without it still loads
+    let saved = try! JSONEncoder().encode(OPDUpdaterPersistentState(pendingCommit: staged))
+    expect((try? JSONDecoder().decode(OPDUpdaterPersistentState.self, from: saved))?.pendingCommit == staged, "boot session round trip")
+    let withoutField = Data(#"{"pendingCommit":{"release":"v0.3.3","gitSha":"abcd1234","stagedAt":"2026-12-20T00:00:00Z","pendingDir":"/tmp/p","companions":[]},"installedCompanionSha256":{}}"#.utf8)
+    expect((try? JSONDecoder().decode(OPDUpdaterPersistentState.self, from: withoutField))?.pendingCommit == pending,
+           "state file without stagedBootSession must load")
 }
 
 func testCompliantSchemaV2SourceBuildAndOssOnly() {
