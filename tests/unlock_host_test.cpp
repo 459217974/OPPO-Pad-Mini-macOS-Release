@@ -11,6 +11,7 @@
 //   6) Anti-bruteforce lockout state machine: 5 (30s) / 8 (300s) / 10 (forceNative),
 //      clock-rollback guard, success reset, JSON round-trip
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -723,11 +724,11 @@ static void testAudioSpinGuard() {
         // While paused, shouldPoll stays true even if consoleIsUid0/touchAcquired queries lag
         CHECK(g.shouldPoll(false, false), "paused guard keeps poll safety net armed");
 
-        // Stay paused on next tick while still UID 0 and stopped
-        s.nowNs = 13 * kSec;
+        // An early tick inside the stop window changes nothing
+        s.nowNs = 12 * kSec + 500 * kMs;
         s.targetIsStopped = true;
         auto d3 = g.evaluateSample(s);
-        CHECK(d3.action == AudioSpinAction::None && d3.pausedByGuard, "remains paused while locked");
+        CHECK(d3.action == AudioSpinAction::None && d3.pausedByGuard, "remains paused inside the stop window");
 
         // Unlock via touch_release -> immediate SIGCONT!
         auto rel = g.onTouchRelease(844, true);
@@ -861,11 +862,14 @@ static void testAudioSpinGuard() {
         CHECK(dStopNew.action == AudioSpinAction::StopTarget && dStopNew.actionPid == 888,
               "new PID 888 stopped after 2 sustained spin intervals");
 
-        // External SIGCONT while locked (CPU advances) -> re-arms detection
-        s.nowNs = 16 * kSec; s.targetCpuTimeNs = 2000 * kMs; s.targetIsStopped = false;
-        auto dExt = g.evaluateSample(s);
-        CHECK(dExt.action == AudioSpinAction::None && !g.isPausedByGuard(),
-              "external SIGCONT detected via CPU advance");
+        // CPU charged between the sample and the SIGSTOP must not make the guard forget its stop
+        s.nowNs = 15 * kSec + 100 * kMs; s.targetCpuTimeNs = 1651 * kMs; s.targetIsStopped = true;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::None && g.isPausedByGuard(),
+              "late CPU accounting keeps the stop tracked");
+        s.nowNs = 16 * kSec;
+        auto dEnd = g.evaluateSample(s);
+        CHECK(dEnd.action == AudioSpinAction::ResumeTarget && dEnd.actionPid == 888 && !g.isPausedByGuard(),
+              "end of the stop window resumes the target");
     }
 
     // 9. Daemon startup self-heal & shutdown cleanup
@@ -903,11 +907,132 @@ static void testAudioSpinGuard() {
         CHECK(sdClean.action == AudioSpinAction::None, "clean shutdown does not spuriously signal");
     }
 
+    // 10. A stop that the guard does not track is undone on the next locked tick
+    {
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 420;
+        s.nowNs = 1 * kSec;
+        s.targetIsStopped = true;
+        auto d = g.evaluateSample(s);
+        CHECK(d.action == AudioSpinAction::ResumeTarget && d.actionPid == 420, "untracked stop is undone while locked");
+    }
+
+    // 11. No configuration can hold the target longer than kMaxStopWindowNs
+    {
+        AudioSpinGuardConfig cfg;
+        cfg.stopWindowNs = 3600 * kSec;
+        cfg.runWindowNs = 0;
+        AudioSpinGuard g(cfg);
+        CHECK(g.config().stopWindowNs == kMaxStopWindowNs && g.config().runWindowNs == kMinRunWindowNs,
+              "stop and run windows are clamped");
+    }
+
     ++gPassed;
 }
 
 // -----------------------------------------------------------------------------
-// Suite 9: AuthorizationDB Pristine-Backup Planning
+// Suite 10: AudioSpinGuard throttle cycle, on a simulated audiomxd and timer
+// -----------------------------------------------------------------------------
+struct AudioSpinSim {
+    static constexpr uint64_t kMs = 1000000ULL;
+
+    AudioSpinGuard guard;
+    uint64_t nowMs = 1000;        // 1 ms steps
+    uint64_t nextTickMs = 1100;
+    bool     locked = true;
+    bool     stopped = false;
+    uint32_t cpuPercent = 68;     // CPU use while running
+    uint64_t cpuNs = 0;
+    uint64_t runMs = 0;           // time the target could run
+    uint64_t stopMs = 0;          // current stop
+    uint64_t longestStopMs = 0;
+    uint32_t stops = 0;
+
+    void apply(const AudioSpinDecision &d) {
+        if (d.action == AudioSpinAction::StopTarget) { stopped = true; ++stops; }
+        if (d.action == AudioSpinAction::ResumeTarget) stopped = false;
+        // Same schedule as AudioSpinGuardRuntime::reconcileTimerLocked().
+        if (guard.isThrottling()) {
+            nextTickMs = nowMs + (guard.windowRemainingNs(nowMs * kMs) + kMs - 1) / kMs;
+        } else {
+            nextTickMs = nowMs + 1000;
+        }
+    }
+
+    void step() {
+        ++nowMs;
+        if (stopped) {
+            longestStopMs = std::max(longestStopMs, ++stopMs);
+        } else {
+            stopMs = 0;
+            ++runMs;
+            cpuNs += cpuPercent * kMs / 100;
+        }
+        if (nowMs < nextTickMs) return;
+        AudioSpinSample s;
+        s.nowNs = nowMs * kMs;
+        s.consoleIsUid0 = locked;
+        s.targetPid = 844;
+        s.targetCpuTimeNs = cpuNs;
+        s.targetIsStopped = stopped;
+        apply(guard.evaluateSample(s));
+    }
+
+    void run(uint64_t ms) { for (uint64_t i = 0; i < ms; ++i) step(); }
+};
+
+static void testAudioSpinThrottle() {
+    // 1. A spin that never ends: every stop is short, the target keeps its share, the CPU use falls.
+    AudioSpinSim sim;
+    sim.run(5000);
+    CHECK(sim.guard.isThrottling(), "a sustained spin starts the throttling");
+    const uint64_t run0 = sim.runMs, cpu0 = sim.cpuNs;
+    sim.run(600000);
+    CHECK(sim.longestStopMs > 0 && sim.longestStopMs * AudioSpinSim::kMs <= kMaxStopWindowNs,
+          "no stop is longer than kMaxStopWindowNs in 10 minutes at the login window");
+    CHECK(sim.runMs - run0 >= 55000, "the target runs at least ~10% of the time");
+    CHECK(sim.cpuNs - cpu0 <= 600000 * AudioSpinSim::kMs / 10, "the spin costs less than 10% of a core");
+
+    // 2. A client that needs 300 ms of audiomxd's time is served within a few seconds.
+    const uint64_t need = sim.runMs + 300, start = sim.nowMs;
+    while (sim.runMs < need && sim.nowMs - start < 60000) sim.step();
+    CHECK(sim.nowMs - start <= 5000, "a pending playback completes while throttled");
+
+    // 3. Login while stopped: full speed at once, and it stays that way whatever the CPU use.
+    while (!sim.stopped) sim.step();
+    sim.locked = false;
+    sim.apply(sim.guard.onConsoleUserChanged(false, 844, true));
+    CHECK(!sim.stopped && !sim.guard.isThrottling() && !sim.guard.shouldPoll(false, false),
+          "login resumes the target and ends the throttling");
+    const uint32_t stopsAtLogin = sim.stops;
+    sim.run(20000);
+    CHECK(!sim.stopped && sim.stops == stopsAtLogin, "no stop after login");
+
+    // 4. Login inside a run window ends the throttling too.
+    AudioSpinSim win;
+    win.run(5000);
+    while (win.stopped || !win.guard.isThrottling()) win.step();
+    win.locked = false;
+    win.apply(win.guard.onConsoleUserChanged(false, 844, false));
+    CHECK(!win.stopped && !win.guard.isThrottling(), "login in a run window ends the throttling");
+
+    // 5. When the spin ends at the login window, the next run window ends the throttling.
+    AudioSpinSim calm;
+    calm.run(5000);
+    calm.cpuPercent = 2;
+    calm.run(2500);
+    CHECK(!calm.stopped && !calm.guard.isThrottling(), "throttling ends with the spin");
+    const uint32_t stopsCalm = calm.stops;
+    calm.run(60000);
+    CHECK(calm.stops == stopsCalm, "a quiet target is not stopped again");
+
+    ++gPassed;
+}
+
+// -----------------------------------------------------------------------------
+// Suite 11: AuthorizationDB Pristine-Backup Planning
 // -----------------------------------------------------------------------------
 // enableAuthDb() snapshots the live stock authdb when the backup is absent;
 // these vectors lock the decision policy.
@@ -1044,6 +1169,7 @@ int main() {
     testColdBootDevAutoLogin();
     testDisplayOrientationAlignment();
     testAudioSpinGuard();
+    testAudioSpinThrottle();
     testAuthDbBackupPlanning();
     testPowerPrefs();
 
@@ -1051,7 +1177,7 @@ int main() {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/11 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/12 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

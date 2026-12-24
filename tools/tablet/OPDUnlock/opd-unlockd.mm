@@ -124,7 +124,7 @@ public:
             if (timer_) {
                 dispatch_source_cancel(timer_);
                 timer_ = nullptr;
-                timerArmed_ = false;
+                timerMode_ = TimerMode::Off;
             }
             if (store_) {
                 SCDynamicStoreSetDispatchQueue(store_, nullptr);
@@ -268,35 +268,54 @@ private:
                 os_log(OS_LOG_DEFAULT,
                        "[opd-unlockd] audio_spin_guard SIGSTOP skipped/failed pid=%d reason=%{public}s",
                        d.actionPid, reason);
-            } else {
+            } else if (d.throttleChanged) {
                 os_log(OS_LOG_DEFAULT,
-                       "[opd-unlockd] audio_spin_guard SIGSTOP audiomxd pid=%d cpu=%.1f%% reason=%{public}s",
+                       "[opd-unlockd] audio_spin_guard throttle on: audiomxd pid=%d cpu=%.1f%% reason=%{public}s",
                        d.actionPid, static_cast<double>(d.cpuPermille) / 10.0, reason);
             }
         } else if (d.action == AudioSpinAction::ResumeTarget && d.actionPid > 1) {
             if (verifyAudioMxdPid(d.actionPid)) {
                 const int rc = kill(d.actionPid, SIGCONT);
-                os_log(OS_LOG_DEFAULT,
-                       "[opd-unlockd] audio_spin_guard SIGCONT audiomxd pid=%d rc=%d reason=%{public}s",
-                       d.actionPid, rc, reason);
+                // One line per resume that is not part of a throttle cycle, or that failed.
+                if (rc != 0 || !guard_.isThrottling()) {
+                    os_log(OS_LOG_DEFAULT,
+                           "[opd-unlockd] audio_spin_guard SIGCONT audiomxd pid=%d rc=%d reason=%{public}s",
+                           d.actionPid, rc, reason);
+                }
             }
+        } else if (d.throttleChanged) {
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] audio_spin_guard throttle off reason=%{public}s", reason);
         }
     }
 
     void reconcileTimerLocked() {
         if (!timer_) return;
-        const bool wantPoll = guard_.shouldPoll(consoleIsUid0_, touchAcquired_);
-        if (wantPoll && !timerArmed_) {
+        if (guard_.isThrottling()) {
+            // One shot at the end of the current window; the tick re-arms it for the next one.
+            const uint64_t left = guard_.windowRemainingNs(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+            dispatch_source_set_timer(timer_,
+                                      dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(left)),
+                                      DISPATCH_TIME_FOREVER,
+                                      5ULL * NSEC_PER_MSEC);
+            timerMode_ = TimerMode::Window;
+            return;
+        }
+        const TimerMode want = guard_.shouldPoll(consoleIsUid0_, touchAcquired_) ? TimerMode::Poll
+                                                                                : TimerMode::Off;
+        if (want == timerMode_) return;
+        if (want == TimerMode::Poll) {
             dispatch_source_set_timer(timer_,
                                       dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
                                       1ULL * NSEC_PER_SEC,
                                       100ULL * NSEC_PER_MSEC);
-            timerArmed_ = true;
-        } else if (!wantPoll && timerArmed_) {
+        } else {
             dispatch_source_set_timer(timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
-            timerArmed_ = false;
         }
+        timerMode_ = want;
     }
+
+    enum class TimerMode : uint8_t { Off, Poll, Window };
 
     dispatch_queue_t          queue_         = nullptr;
     dispatch_source_t         timer_         = nullptr;
@@ -305,7 +324,7 @@ private:
     AudioSpinGuard            guard_;
     bool                      touchAcquired_ = false;
     bool                      consoleIsUid0_ = false;
-    bool                      timerArmed_    = false;
+    TimerMode                 timerMode_     = TimerMode::Off;
     bool                      started_       = false;
     int32_t                   cachedPid_     = -1;
 };

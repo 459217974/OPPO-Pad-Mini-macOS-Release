@@ -191,6 +191,13 @@ text_fixups = [
   # Wi-Fi change notifications arrive before the RunLoop drains.
   "dyld_shared_cache_arm64e.40,6d0ffe0,25008052,05008052",
   "dyld_shared_cache_arm64e.40,6d10078,25008052,05008052",
+  # AudioAccessoryServices -[BTAudioRoutingRequest _ensureXPCStarted] (26C5035r dyld_shared_cache_arm64e.17 +0x162dcac):
+  # `mov x0, x20; bl _objc_msgSend$_handleServerDied; ldr w8, [x21, #0xd60]; cmp w8, #0x32` -> the bl becomes a nop.
+  # This is the branch for "no console user" (login window). There is no server that could die, but the notification
+  # makes audiomxd rebuild its connection and send the state again at once, which takes this branch again without end.
+  # The caller still gets the "No user logged in" error and no connection is kept, so the next state change after
+  # login connects to audioaccessoryd. The interruption and invalidation handlers still report a real server death.
+  "dyld_shared_cache_arm64e.17,162dcac,e00314aa14599895a8624db91fc90071,e00314aa1f2003d5a8624db91fc90071",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

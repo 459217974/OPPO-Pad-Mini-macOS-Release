@@ -5,19 +5,26 @@
 // Compiled identically by both production `opd-unlockd.mm` and Gate C host unit
 // tests (`tests/unlock_host_test.cpp`).
 //
-// Root cause summary:
-//   When OPDUnlock Path 2B switches the console to `loginwindow` (UID 0) via
-//   `SACSwitchToLoginWindow()`, `audioaccessoryd` (LimitLoadToSessionType=Aqua)
-//   exits. If an audio session updates state across the switch, `audiomxd`'s
-//   `-[MXSessionManager audioAccessoryServerDiedCallback:]` enters a 0ms-backoff
-//   infinite loop calling `UpdateAudioState -> SCDynamicStoreCopyConsoleUser`,
-//   pinning `audiomxd` (~76% CPU) and `configd` (~41% CPU) until unlock.
+// The loop (AudioAccessoryServices + MediaExperience, both loaded by audiomxd):
+//   -[BTAudioRoutingRequest _ensureXPCStarted] finds no console user (UID 0), so it
+//   returns kUnexpectedErr and also calls -_handleServerDied. The notification makes
+//   -[MXAudioAccessoryServices handleServerDeath] rebuild the connection, which sends
+//   updateAudioState:withState: at once and fails the same way, with no delay. It costs
+//   ~70% CPU in `audiomxd` and ~40% in `configd` until a user is on the console.
 //
-// Defense-in-depth policy (Layer 2 in `opd-unlockd`):
+// The `_ensureXPCStarted` entry of text_fixups in board/opd2515/board.toml removes that
+// call. This guard covers a kernel without the entry or a build whose bytes differ.
+//
+// Policy:
 //   - Engage ONLY while console user is UID 0 (`loginwindow` / no Aqua user).
-//   - Zero polling overhead when unlocked and not paused (`shouldPoll == false`).
-//   - Trigger `SIGSTOP` only after `audiomxd` sustains >= 30% CPU (300 permille)
-//     across >= 2 consecutive valid sample intervals while at UID 0.
+//   - Zero polling overhead when unlocked and not throttling (`shouldPoll == false`).
+//   - Throttle only after `audiomxd` sustains >= 30% CPU (300 permille) across
+//     >= 2 consecutive valid sample intervals while at UID 0.
+//   - Throttling alternates SIGSTOP for `stopWindowNs` with SIGCONT for `runWindowNs`.
+//     Clients of com.apple.audio.AudioSession wait on `audiomxd` without a timeout, and
+//     systemsoundserverd holds PreventUserIdleSystemSleep while it waits, so one stop
+//     never exceeds `kMaxStopWindowNs` and every cycle lets pending requests progress.
+//   - A run window below the threshold ends the throttling.
 //   - Fail-safe `SIGCONT` guarantees:
 //       1) Immediate resume on `touch_release`
 //       2) Immediate resume on console user transition to UID != 0
@@ -27,17 +34,24 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
 
 namespace opd_unlock {
 
+// Hard limits that AudioSpinGuard applies to any configuration.
+inline constexpr uint64_t kMaxStopWindowNs = 1000000000ULL; // 1 s
+inline constexpr uint64_t kMinRunWindowNs  = 50000000ULL;   // 50 ms
+
 struct AudioSpinGuardConfig {
     uint32_t spinThresholdPermille    = 300u;               // >= 30.0% of 1 CPU core
     uint32_t consecutiveSamplesToStop = 2u;                 // >= 2 consecutive intervals above threshold
     uint64_t minSampleIntervalNs      = 250000000ULL;       // 250 ms minimum delta window
     uint64_t maxSampleIntervalNs      = 30000000000ULL;     // 30 s max delta window (sleep/stall reset)
+    uint64_t stopWindowNs             = 900000000ULL;       // SIGSTOP part of a throttle cycle
+    uint64_t runWindowNs              = 100000000ULL;       // SIGCONT part of a throttle cycle
 };
 
 enum class AudioSpinAction : uint8_t {
@@ -62,6 +76,7 @@ struct AudioSpinDecision {
     uint32_t        cpuPermille     = 0;
     uint32_t        consecutiveHigh = 0;
     bool            pausedByGuard   = false;
+    bool            throttleChanged = false;  // True when throttling starts or ends, not on each cycle
 };
 
 // Classify SCDynamicStoreCopyConsoleUser() result into UID-0 lockscreen vs Aqua user.
@@ -98,6 +113,8 @@ public:
         if (cfg_.consecutiveSamplesToStop == 0u) {
             cfg_.consecutiveSamplesToStop = 1u;
         }
+        cfg_.stopWindowNs = std::min(cfg_.stopWindowNs, kMaxStopWindowNs);
+        cfg_.runWindowNs = std::max(cfg_.runWindowNs, kMinRunWindowNs);
     }
 
     const AudioSpinGuardConfig &config() const { return cfg_; }
@@ -106,17 +123,27 @@ public:
     uint32_t consecutiveHighSamples() const { return consecutiveHigh_; }
     uint32_t lastCpuPermille() const { return lastCpuPermille_; }
 
-    // Zero polling overhead when unlocked, touch is not acquired, and guard has nothing paused.
+    bool isThrottling() const { return pausedByGuard_ || inRunWindow_; }
+
+    // Zero polling overhead when unlocked, touch is not acquired, and guard is not throttling.
     bool shouldPoll(bool consoleIsUid0, bool touchAcquired) const {
-        return consoleIsUid0 || touchAcquired || pausedByGuard_;
+        return consoleIsUid0 || touchAcquired || isThrottling();
+    }
+
+    // Time until the current stop or run window ends (0 when it has ended).
+    // Meaningful only while isThrottling(); the caller must evaluate a sample then.
+    uint64_t windowRemainingNs(uint64_t nowNs) const {
+        const uint64_t window = pausedByGuard_ ? cfg_.stopWindowNs : cfg_.runWindowNs;
+        if (nowNs < windowStartNs_) return 0;
+        const uint64_t elapsed = nowNs - windowStartNs_;
+        return elapsed >= window ? 0 : window - elapsed;
     }
 
     // Called once on `opd-unlockd` startup to self-heal after any daemon crash/restart.
     // Unconditionally resumes `audiomxd` if it is currently stopped (`SSTOP`).
     AudioSpinDecision onDaemonStartup(bool /*consoleIsUid0*/, int32_t liveTargetPid, bool liveTargetStopped) {
         resetSamplingState();
-        pausedByGuard_ = false;
-        pausedPid_ = -1;
+        clearThrottle();
         AudioSpinDecision d;
         if (liveTargetPid > 0 && liveTargetStopped) {
             d.action = AudioSpinAction::ResumeTarget;
@@ -131,8 +158,7 @@ public:
         resetSamplingState();
         AudioSpinDecision d;
         const bool wasPausedSamePid = (pausedByGuard_ && liveTargetPid > 0 && liveTargetPid == pausedPid_);
-        pausedByGuard_ = false;
-        pausedPid_ = -1;
+        clearThrottle();
         if (wasPausedSamePid || (liveTargetPid > 0 && liveTargetStopped)) {
             d.action = AudioSpinAction::ResumeTarget;
             d.actionPid = liveTargetPid;
@@ -146,8 +172,7 @@ public:
         if (!consoleIsUid0) {
             resetSamplingState();
             const bool wasPausedSamePid = (pausedByGuard_ && liveTargetPid > 0 && liveTargetPid == pausedPid_);
-            pausedByGuard_ = false;
-            pausedPid_ = -1;
+            clearThrottle();
             if (wasPausedSamePid || (liveTargetPid > 0 && liveTargetStopped)) {
                 d.action = AudioSpinAction::ResumeTarget;
                 d.actionPid = liveTargetPid;
@@ -165,8 +190,7 @@ public:
         resetSamplingState();
         AudioSpinDecision d;
         const bool wasPausedSamePid = (pausedByGuard_ && liveTargetPid > 0 && liveTargetPid == pausedPid_);
-        pausedByGuard_ = false;
-        pausedPid_ = -1;
+        clearThrottle();
         if (wasPausedSamePid || (liveTargetPid > 0 && liveTargetStopped)) {
             d.action = AudioSpinAction::ResumeTarget;
             d.actionPid = liveTargetPid;
@@ -177,12 +201,11 @@ public:
     // Called if sending SIGSTOP failed (e.g. ESRCH/EPERM or pre-signal PID mismatch)
     // so internal state stays consistent with actual process state.
     void onStopSignalFailed() {
-        pausedByGuard_ = false;
-        pausedPid_ = -1;
+        clearThrottle();
         resetSamplingState();
     }
 
-    // Periodic tick evaluation (invoked ~1s while `shouldPoll` is true).
+    // Periodic tick evaluation (invoked ~1s while `shouldPoll` is true, and at each window end while throttling).
     AudioSpinDecision evaluateSample(const AudioSpinSample &s) {
         AudioSpinDecision d;
 
@@ -190,8 +213,7 @@ public:
         if (!s.consoleIsUid0) {
             resetSamplingState();
             const bool wasPausedSamePid = (pausedByGuard_ && s.targetPid > 0 && s.targetPid == pausedPid_);
-            pausedByGuard_ = false;
-            pausedPid_ = -1;
+            clearThrottle();
             if (wasPausedSamePid || (s.targetPid > 0 && s.targetIsStopped)) {
                 d.action = AudioSpinAction::ResumeTarget;
                 d.actionPid = s.targetPid;
@@ -202,38 +224,59 @@ public:
         // 2. Locked (consoleIsUid0 == true), but target process is absent.
         if (s.targetPid <= 0) {
             resetSamplingState();
-            pausedByGuard_ = false;
-            pausedPid_ = -1;
+            clearThrottle();
             return d;
         }
 
-        // 3. Already paused by guard while locked.
-        if (pausedByGuard_) {
+        // 3. Throttling while locked.
+        if (isThrottling()) {
             if (s.targetPid != pausedPid_) {
                 // Old audiomxd exited and a new PID appeared; re-track cleanly from baseline.
+                clearThrottle();
+                d.throttleChanged = true;
+                rebaseline(s);
+                return d;
+            }
+            if (windowRemainingNs(s.nowNs) != 0) {
+                d.pausedByGuard = pausedByGuard_;
+                d.cpuPermille = lastCpuPermille_;
+                return d;
+            }
+            if (pausedByGuard_) {
+                // Stop window over: always let the target run, whatever its CPU counter says.
                 pausedByGuard_ = false;
-                pausedPid_ = -1;
-                if (s.targetCpuTimeValid) {
-                    setBaseline(s.targetPid, s.nowNs, s.targetCpuTimeNs);
-                } else {
-                    resetSamplingState();
+                inRunWindow_ = true;
+                windowStartNs_ = s.nowNs;
+                rebaseline(s);
+                d.action = AudioSpinAction::ResumeTarget;
+                d.actionPid = s.targetPid;
+                return d;
+            }
+            // Run window over: stop again only if the target still spins.
+            if (s.targetCpuTimeValid && hasBaseline_ && s.nowNs > lastSampleNs_ &&
+                s.targetCpuTimeNs >= lastCpuTimeNs_) {
+                const uint32_t permille = cpuPermille(s.targetCpuTimeNs - lastCpuTimeNs_,
+                                                      s.nowNs - lastSampleNs_);
+                if (permille >= cfg_.spinThresholdPermille) {
+                    enterStopWindow(s, permille, d);
+                    return d;
                 }
-                return d;
             }
-            // If target was externally resumed (CPU time advanced while we thought it was stopped),
-            // drop paused state and resume normal spin detection.
-            if (s.targetCpuTimeValid && hasBaseline_ && s.targetCpuTimeNs > lastCpuTimeNs_) {
-                pausedByGuard_ = false;
-                pausedPid_ = -1;
-                setBaseline(s.targetPid, s.nowNs, s.targetCpuTimeNs);
-                return d;
-            }
-            d.pausedByGuard = true;
-            d.cpuPermille = lastCpuPermille_;
+            clearThrottle();
+            d.throttleChanged = true;
+            rebaseline(s);
             return d;
         }
 
-        // 4. Not paused yet; need valid CPU time sample to compute delta.
+        // A stop that the guard did not make (or whose state it lost) must not outlive one tick.
+        if (s.targetIsStopped) {
+            rebaseline(s);
+            d.action = AudioSpinAction::ResumeTarget;
+            d.actionPid = s.targetPid;
+            return d;
+        }
+
+        // 4. Not throttling; need valid CPU time sample to compute delta.
         if (!s.targetCpuTimeValid) {
             return d;
         }
@@ -258,11 +301,7 @@ public:
         }
 
         const uint64_t dCpuNs = s.targetCpuTimeNs - lastCpuTimeNs_;
-        const unsigned __int128 permille128 =
-            (static_cast<unsigned __int128>(dCpuNs) * 1000u) / static_cast<unsigned __int128>(dtNs);
-        const uint32_t permille = (permille128 > static_cast<unsigned __int128>(std::numeric_limits<uint32_t>::max()))
-            ? std::numeric_limits<uint32_t>::max()
-            : static_cast<uint32_t>(permille128);
+        const uint32_t permille = cpuPermille(dCpuNs, dtNs);
 
         lastSampleNs_ = s.nowNs;
         lastCpuTimeNs_ = s.targetCpuTimeNs;
@@ -271,14 +310,8 @@ public:
         if (permille >= cfg_.spinThresholdPermille) {
             ++consecutiveHigh_;
             if (consecutiveHigh_ >= cfg_.consecutiveSamplesToStop) {
-                pausedByGuard_ = true;
-                pausedPid_ = s.targetPid;
-                consecutiveHigh_ = 0u;
-                d.action = AudioSpinAction::StopTarget;
-                d.actionPid = s.targetPid;
-                d.cpuPermille = permille;
-                d.consecutiveHigh = 0u;
-                d.pausedByGuard = true;
+                enterStopWindow(s, permille, d);
+                d.throttleChanged = true;
                 return d;
             }
         } else {
@@ -292,6 +325,42 @@ public:
     }
 
 private:
+    static uint32_t cpuPermille(uint64_t cpuNs, uint64_t wallNs) {
+        const unsigned __int128 v =
+            (static_cast<unsigned __int128>(cpuNs) * 1000u) / static_cast<unsigned __int128>(wallNs);
+        return (v > static_cast<unsigned __int128>(std::numeric_limits<uint32_t>::max()))
+            ? std::numeric_limits<uint32_t>::max()
+            : static_cast<uint32_t>(v);
+    }
+
+    void enterStopWindow(const AudioSpinSample &s, uint32_t permille, AudioSpinDecision &d) {
+        pausedByGuard_ = true;
+        inRunWindow_ = false;
+        pausedPid_ = s.targetPid;
+        windowStartNs_ = s.nowNs;
+        consecutiveHigh_ = 0u;
+        lastCpuPermille_ = permille;
+        d.action = AudioSpinAction::StopTarget;
+        d.actionPid = s.targetPid;
+        d.cpuPermille = permille;
+        d.pausedByGuard = true;
+    }
+
+    void clearThrottle() {
+        pausedByGuard_ = false;
+        inRunWindow_ = false;
+        pausedPid_ = -1;
+        windowStartNs_ = 0;
+    }
+
+    void rebaseline(const AudioSpinSample &s) {
+        if (s.targetCpuTimeValid) {
+            setBaseline(s.targetPid, s.nowNs, s.targetCpuTimeNs);
+        } else {
+            resetSamplingState();
+        }
+    }
+
     void setBaseline(int32_t pid, uint64_t nowNs, uint64_t cpuTimeNs) {
         trackedPid_ = pid;
         lastSampleNs_ = nowNs;
@@ -318,7 +387,9 @@ private:
     uint32_t consecutiveHigh_ = 0u;
     uint32_t lastCpuPermille_ = 0u;
     bool     pausedByGuard_   = false;
-    int32_t  pausedPid_       = -1;
+    bool     inRunWindow_     = false;   // Between two stop windows, target running
+    int32_t  pausedPid_       = -1;      // Target of the current throttling
+    uint64_t windowStartNs_   = 0;
 };
 
 } // namespace opd_unlock

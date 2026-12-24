@@ -447,6 +447,18 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
 
+    @unittest.skipUnless(os.environ.get("OPD_DSC_DIR"), "OPD_DSC_DIR: folder with the 26C5035r dyld_shared_cache files")
+    def test_shared_cache_text_fixups_match_the_cache(self) -> None:
+        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
+        body = re.search(r"(?m)^text_fixups\s*=\s*\[(.*?)^\]", board_toml, re.S).group(1)
+        entries = re.findall(r'"(dyld_shared_cache_[^"]+)"', re.sub(r"#.*", "", body))
+        self.assertTrue(entries)
+        for entry in entries:
+            name, off, orig, _ = entry.split(",")
+            with self.subTest(entry=entry), open(Path(os.environ["OPD_DSC_DIR"]) / name, "rb") as f:
+                f.seek(int(off, 16))
+                self.assertEqual(f.read(len(orig) // 2).hex(), orig)
+
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
 
@@ -539,6 +551,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             parsed[("sharingd", 0x116E8)],
             (bytes.fromhex("8b000054"), bytes.fromhex("1f2003d5")),
         )
+        # AudioAccessoryServices _ensureXPCStarted: "no console user" is not reported as a server death.
+        # Only the bl to _handleServerDied changes; the instructions around it identify the branch.
+        self.assertIn(("dyld_shared_cache_arm64e.17", 0x162DCAC), parsed)
+        orig, repl = parsed[("dyld_shared_cache_arm64e.17", 0x162DCAC)]
+        self.assertEqual(orig.hex(), "e00314aa14599895a8624db91fc90071")
+        self.assertEqual(orig[7] & 0xFC, 0x94, "the replaced instruction is a bl")
+        self.assertEqual(repl, orig[:4] + bytes.fromhex("1f2003d5") + orig[8:])
         # rapportd RPRemoteDisplayDaemon BLE MyiCloud peer null-safe IDS fallback + camera capabilities query
         self.assertIn(("rapportd", 0xCF2EC), parsed)
         self.assertEqual(
