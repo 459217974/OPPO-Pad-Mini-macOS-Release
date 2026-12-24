@@ -2485,6 +2485,32 @@ static void testLinkCheck() {
     r = run(c, 1000u, 60000u, kNever, 40000u, 0u); // still away after the wake
     assert(r.lostMs == 43000u);
 
+    c.start(1000u); // sleep begins after five probes: those before it do not count after the wake
+    r = run(c, 1000u, 3400u, kNever, 0u, 0u);
+    assert(r.lostMs == kNever && c.probes == 5u);
+    r = run(c, 3400u, 60000u, kNever, 8000u, 0u);
+    assert(r.lostMs == 11000u);
+
+    c.start(1000u); // the firmware reports again and again while the AP is gone
+    for (uint64_t t = 1000u; t < 4000u; t += 500u) {
+        assert(c.step(t, false, false) == LinkStep::Probe);
+        c.sent(static_cast<uint32_t>(t));
+        c.start(t + 10u);
+        assert(c.step(t + 20u, false, false) == LinkStep::None);
+    }
+    assert(c.step(4000u, false, false) == LinkStep::Lost);
+
+    c.start(1000u); // the answer to the first of two probes comes late; a new report asks for all answers again
+    assert(c.step(1000u, false, false) == LinkStep::Probe);
+    c.sent(1u);
+    assert(c.step(1500u, false, false) == LinkStep::Probe);
+    c.sent(2u);
+    c.txDone(1u, true, 1600u);
+    assert(c.active && c.probes == 0u && c.answers == 1u);
+    c.start(1700u);
+    r = run(c, 1700u, 60000u, 0u, 0u, 0u);
+    assert(r.lostMs == kNever && r.probes == kLinkAnswers && !c.active);
+
     c.start(1000u); // the thread stops in the middle of the check
     r = run(c, 1000u, 3600u, kNever, 0u, 0u);
     assert(r.lostMs == kNever && r.probes == 6u);
@@ -2494,6 +2520,11 @@ static void testLinkCheck() {
     c.start(1000u);
     r = run(c, 1000u, 60000u, kNever, 0u, 9000u); // a scan delays the probes
     assert(r.lostMs >= 12000u && r.lostMs <= 12600u);
+    c.start(1000u); // one that begins after the last probe leaves the AP time to answer it
+    r = run(c, 1000u, 3600u, kNever, 0u, 0u);
+    assert(r.lostMs == kNever && c.probes == kLinkProbes);
+    r = run(c, 3600u, 60000u, kNever, 0u, 5000u);
+    assert(r.lostMs == 5490u);
 
     c.start(1000u);
     c.heard(1000u); // may be older than the beacon miss
