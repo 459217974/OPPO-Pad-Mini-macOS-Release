@@ -3,18 +3,22 @@
 # Build, sign & optionally deploy OPDUnlock (OPDUnlockPlugin.bundle + opd-unlockd + opd-unlock-ctl).
 #
 # Usage:
-#   bash tools/tablet/OPDUnlock/build_and_install.sh [--deploy] [out_dir]
+#   bash tools/tablet/OPDUnlock/build_and_install.sh [--deploy [--with-pin]] [out_dir]
+#
+# --deploy runs install.sh on the tablet, which installs the PIN and pattern lock screen only with --with-pin.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 DEPLOY=0
+WITH_PIN=""
 OUT_DIR=""
 
 for arg in "$@"; do
   case "$arg" in
     --deploy) DEPLOY=1 ;;
+    --with-pin) WITH_PIN="--with-pin" ;;
     *) OUT_DIR="$arg" ;;
   esac
 done
@@ -123,10 +127,10 @@ echo "PASS: Built OPDUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')
 
 if [ "$DEPLOY" -eq 1 ]; then
   echo "==> Deploying OPDUnlock suite to tablet over USB-C en1 SSH..."
-  python3 - "$REPO_ROOT" "$OUT_DIR" "$SCRIPT_DIR" <<'PY'
+  python3 - "$REPO_ROOT" "$OUT_DIR" "$SCRIPT_DIR" "$WITH_PIN" <<'PY'
 import io, subprocess, sys, tarfile
 from pathlib import Path
-repo_root, out_dir, script_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+repo_root, out_dir, script_dir, with_pin = sys.argv[1:5]
 sys.path.insert(0, str(Path(repo_root) / "scripts"))
 import ui_harness
 
@@ -143,90 +147,10 @@ try:
         tf.add(f"{out_dir}/opd-unlock-ctl", arcname="opd-unlock-ctl")
         tf.add(f"{script_dir}/org.unixnu.opd-unlockd.plist", arcname="org.unixnu.opd-unlockd.plist")
         tf.add(f"{script_dir}/restore_authdb.sh", arcname="restore_authdb.sh")
-    cmd = r'''
-rm -rf /tmp/opd_unlock_stage && mkdir -p /tmp/opd_unlock_stage && tar -xf - -C /tmp/opd_unlock_stage
-echo macos | sudo -S sh -c '
-  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
-
-  # Pristine AuthorizationDB backups required by `enable-authdb` and
-  # restore_authdb.sh. Snapshot the live stock rights only when absent so an
-  # existing restore point is never overwritten. (enableAuthDb also self-heals
-  # missing backups for kit/manual installs.)
-  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock/backup"
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/backup"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/backup"
-  for right in system.login.console system.login.screensaver; do
-    bak="/Library/Application Support/org.unixnu.OPDUnlock/backup/$right.plist"
-    if [ ! -f "$bak" ]; then
-      tmp="$bak.tmp.$$"
-      /usr/bin/security authorizationdb read "$right" > "$tmp"
-      # Validate the snapshot is a parseable plist before it becomes the
-      # immutable restore point.
-      if ! /usr/bin/plutil -lint "$tmp" >/dev/null 2>&1; then
-        rm -f "$tmp"
-        echo "WARN: $right current authdb is not a valid plist; skipped pristine backup" >&2
-        continue
-      fi
-      # Never freeze an already-plugin-modified console DB as the "pristine"
-      # restore point. Match the exact XML <string> element (the bare token
-      # would also match loginwindow:login-extra / loginwindow:login,privileged)
-      # and reject any DB already carrying OPDUnlockPlugin:pin -- including the
-      # anomalous config where both mechanisms coexist (plugin check first).
-      if [ "$right" = "system.login.console" ]; then
-        if grep -q "<string>OPDUnlockPlugin:pin</string>" "$tmp"; then
-          rm -f "$tmp"
-          echo "WARN: $right already carries OPDUnlockPlugin:pin; skipped pristine backup" >&2
-          continue
-        fi
-        if ! grep -q "<string>loginwindow:login</string>" "$tmp"; then
-          rm -f "$tmp"
-          echo "WARN: $right already lacks loginwindow:login; skipped pristine backup" >&2
-          continue
-        fi
-      fi
-      # Lock down the temp file before the atomic rename into the backup dir.
-      chmod 0600 "$tmp"
-      chown root:wheel "$tmp"
-      mv "$tmp" "$bak"
-    fi
-  done
-
-  rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-  cp -R /tmp/opd_unlock_stage/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
-  chown -R root:wheel /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-  chmod -R 755 /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-
-  cp /tmp/opd_unlock_stage/opd-unlock-ctl /usr/local/bin/opd-unlock-ctl
-  chown root:wheel /usr/local/bin/opd-unlock-ctl
-  chmod 0755 /usr/local/bin/opd-unlock-ctl
-
-  cp /tmp/opd_unlock_stage/restore_authdb.sh "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
-
-  cp /tmp/opd_unlock_stage/opd-unlockd "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
-  mv -f "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new" "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd"
-
-  cp /tmp/opd_unlock_stage/org.unixnu.opd-unlockd.plist /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-  chown root:wheel /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-  chmod 0644 /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-
-  launchctl enable system/org.unixnu.opd-unlockd 2>/dev/null || true
-  if launchctl print system/org.unixnu.opd-unlockd >/dev/null 2>&1; then
-    launchctl kickstart -k system/org.unixnu.opd-unlockd
-  else
-    launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-  fi
-  sleep 0.6
-  pgrep -x opd-unlockd >/dev/null || { echo "FAIL: opd-unlockd did not start" >&2; exit 1; }
-  ls -la /var/run/org.unixnu.opdunlock.sock /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-'
-rm -rf /tmp/opd_unlock_stage
-'''
+        tf.add(f"{script_dir}/install.sh", arcname="install.sh")
+    stage = "/tmp/opd_unlock_stage"
+    cmd = (f"rm -rf {stage} && mkdir -p {stage} && tar -xf - -C {stage} && "
+           f"echo macos | sudo -S bash {stage}/install.sh {with_pin}; rc=$?; rm -rf {stage}; exit $rc")
     p = subprocess.run(ssh.base_args() + [cmd], input=buf.getvalue(), capture_output=True, timeout=30)
     sys.stdout.write(p.stdout.decode(errors="replace"))
     if p.stderr:
