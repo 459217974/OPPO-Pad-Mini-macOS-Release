@@ -704,4 +704,103 @@ inline void encodeReoCmdGetQueueStatsBe(uint32_t desc[10], uint16_t cmdNum, uint
     desc[3] = static_cast<uint32_t>((qdescIova >> 32) & 0xffu) | (clearStats ? 0x100u : 0u);
 }
 
+// The TX buffers and what is in them; the caller holds the TX lock. One buffer belongs to a frame from take() until the
+// hardware reports it, however long that takes: the hardware may still read it.
+template <uint32_t N>
+struct TxSlots {
+    static_assert(N != 0u && (N & (N - 1u)) == 0u && N <= 1024u, "a slot has 10 bits in a report id");
+    bool     busy[N] = {};
+    bool     awdl[N] = {};
+    bool     pair[N] = {};      // the frame also fills the buffer of the next slot
+    uint32_t reportId[N] = {};  // not 0: AwdlUniQueue waits for the report of this frame
+    uint32_t next = 0u;
+    uint32_t seq = 0u;          // goes on after reset(), so that an id from before it matches nothing
+    uint32_t held = 0u;         // slots with a reportId
+
+    struct Done {
+        bool     awdl = false;
+        uint32_t reportId = 0u;
+    };
+
+    // A free slot, followed by another free one with `two`, or N.
+    uint32_t find(bool two = false) {
+        for (uint32_t i = 0u; i < N; ++i) {
+            const uint32_t s = (next + i) & (N - 1u);
+            if (busy[s] || (two && (s + 1u >= N || busy[s + 1u]))) continue;
+            next = (s + (two ? 2u : 1u)) & (N - 1u);
+            return s;
+        }
+        return N;
+    }
+
+    // Takes a slot from find(). Returns the id for the report, or 0 without `reported`. The top bit keeps the ids apart from
+    // those of WMI_OFFCHAN_DATA_TX, and the counter those of two frames in one slot.
+    uint32_t take(uint32_t s, bool isAwdl, bool two = false, bool reported = false) {
+        busy[s] = true;
+        awdl[s] = isAwdl;
+        pair[s] = two;
+        if (two) busy[s + 1u] = awdl[s + 1u] = true;
+        reportId[s] = reported ? 0x80000000u | (++seq & 0x1fffffu) << 10 | s : 0u;
+        held += reported ? 1u : 0u;
+        return reportId[s];
+    }
+
+    // The hardware is done with the frame in `s`. Nothing happens for a slot that is not in use.
+    Done release(uint32_t s) {
+        if (s >= N || !busy[s]) return {};
+        const Done d{ awdl[s], reportId[s] };
+        if (pair[s]) busy[s + 1u] = awdl[s + 1u] = false;
+        if (reportId[s] != 0u) held--;
+        busy[s] = awdl[s] = pair[s] = false;
+        reportId[s] = 0u;
+        return d;
+    }
+
+    void reset() {
+        memset(busy, 0, sizeof(busy));
+        memset(awdl, 0, sizeof(awdl));
+        memset(pair, 0, sizeof(pair));
+        memset(reportId, 0, sizeof(reportId));
+        held = 0u;
+    }
+
+    uint32_t awdlBusy() const {
+        uint32_t n = 0u;
+        for (uint32_t s = 0u; s < N; ++s) n += busy[s] && awdl[s] ? 1u : 0u;
+        return n;
+    }
+};
+
+struct TxReport {
+    uint32_t id;
+    uint8_t  source; // TxCompInfo::bufSource
+    uint8_t  reason; // TxCompInfo::releaseReason
+    uint64_t us;
+};
+
+// Reports on their way from whoever reaps the completion ring to the worker. Both ends hold the TX lock; only pending() does not.
+template <uint32_t N>
+struct TxReports {
+    TxReport items[N] = {};
+    uint32_t head = 0u, tail = 0u;
+    uint32_t lost = 0u; // no room; AwdlUniQueue sends the frame again after kAwdlRingLostMs
+
+    bool pending() const { return __atomic_load_n(&head, __ATOMIC_ACQUIRE) != __atomic_load_n(&tail, __ATOMIC_RELAXED); }
+    void push(const TxReport &r) {
+        if (head - tail >= N) {
+            lost++;
+            return;
+        }
+        items[head % N] = r;
+        __atomic_store_n(&head, head + 1u, __ATOMIC_RELEASE);
+    }
+    bool pop(TxReport *out) {
+        if (head == tail) return false;
+        *out = items[tail % N];
+        __atomic_store_n(&tail, tail + 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    void reset() { __atomic_store_n(&tail, head, __ATOMIC_RELAXED); }
+};
+
 } // namespace opd2515_dp

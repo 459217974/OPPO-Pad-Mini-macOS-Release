@@ -1438,15 +1438,82 @@ inline bool awdlHwMayDelete(const AwdlHwSlot *slots, uint32_t nSlots) {
 }
 
 // The live slot to rebuild next, or nSlots. After PEER_STA_KICKOUT the firmware fails every frame the TCL ring carries to that
-// peer until the peer is deleted and created again. The device with the latest traffic comes first.
-inline uint32_t awdlHwKicked(const AwdlHwSlot *slots, uint32_t nSlots) {
+// peer until the peer is deleted and created again. That ends the peer's receive block-ack sessions and keeps the worker, which
+// also serves the station, waiting for up to 0.8 s, so only a device that `wanted(mac)` says has frames to get is rebuilt. The
+// device with the latest traffic comes first.
+template <typename Wanted>
+uint32_t awdlHwKicked(const AwdlHwSlot *slots, uint32_t nSlots, Wanted wanted) {
     uint32_t best = nSlots;
     for (uint32_t i = 0u; i < nSlots; ++i) {
-        if (slots[i].state != kAwdlHwLive || !slots[i].kicked) continue;
+        if (slots[i].state != kAwdlHwLive || !slots[i].kicked || !wanted(slots[i].mac)) continue;
         if (best == nSlots || slots[i].lastDataMs > slots[best].lastDataMs) best = i;
     }
     return best;
 }
+
+// The devices that unicast frames on the TCL ring went to last.
+struct AwdlRecentTx {
+    static constexpr uint32_t kHoldMs = 2000u;
+    struct { uint8_t mac[6]; uint64_t ms; } to[8] = {};
+
+    void note(const uint8_t mac[6], uint64_t nowMs) {
+        if (mac[0] & 1u) return;
+        uint32_t k = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (memcmp(to[i].mac, mac, 6u) == 0) { k = i; break; }
+            if (to[i].ms < to[k].ms) k = i;
+        }
+        memcpy(to[k].mac, mac, 6u);
+        to[k].ms = nowMs;
+    }
+
+    bool has(const uint8_t mac[6], uint64_t nowMs) const {
+        for (const auto &t : to) {
+            if (t.ms != 0u && nowMs < t.ms + kHoldMs && memcmp(t.mac, mac, 6u) == 0) return true;
+        }
+        return false;
+    }
+};
+
+// When the AWDL interface is restarted after the firmware has refused its management frames, and when a restart that failed is
+// tried again. Without the latter the interface would stay down until the system configures it anew.
+struct AwdlRestarts {
+    static constexpr uint32_t kErrors = 6u;         // refused management frames in a row
+    static constexpr uint32_t kGapMs = 5000u;       // between two restarts
+    static constexpr uint32_t kQuickGapMs = 1000u;  // the same when the last one helped; frames that wait live for 2 s at most
+    static constexpr uint32_t kQuickMax = 3u;       // so many in a row, then the long gap again
+    static constexpr uint32_t kRetryMs = 500u, kRetryMaxMs = 60000u; // it doubles; one try can take a second
+
+    uint64_t lastMs = 0u;
+    uint32_t okMark = 0u;
+    uint32_t quick = 0u;
+    bool     failed = false;
+    uint32_t retryMs = 0u;
+    uint64_t retryAtMs = 0u;
+    uint32_t failures = 0u;
+
+    // `okFrames`: management frames delivered so far. `quickly`: frames that are sent again wait for the interface.
+    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs) const {
+        const bool helped = quickly && quick < kQuickMax && okFrames != okMark;
+        return errors >= kErrors && nowMs >= lastMs + (helped ? kQuickGapMs : kGapMs);
+    }
+
+    void done(bool ok, uint32_t okFrames, uint64_t nowMs) {
+        if (!ok) {
+            failures++;
+            retryMs = !failed ? kRetryMs : retryMs * 2u < kRetryMaxMs ? retryMs * 2u : kRetryMaxMs;
+            retryAtMs = nowMs + retryMs;
+            failed = true;
+            return;
+        }
+        failed = false;
+        quick = lastMs != 0u && nowMs < lastMs + kGapMs ? quick + 1u : 0u;
+        lastMs = nowMs;
+        okMark = okFrames;
+    }
+
+    bool retry(uint64_t nowMs) const { return failed && nowMs >= retryAtMs; }
+};
 
 enum AwdlHwPickKind : uint8_t {
     kAwdlHwReject = 0u,
@@ -1526,7 +1593,8 @@ struct AwdlSelfAway {
     bool     known = false;
     uint32_t startTu = 0u, lenTu = 0u;
     uint32_t learned = 0u, forgot = 0u, moved = 0u;
-    uint32_t key[4] = {};
+    static constexpr uint32_t kKeys = 6u;
+    uint32_t key[kKeys] = {};
 
     static uint32_t phase(uint64_t tsfUs) { return static_cast<uint32_t>(tsfUs / kAwdlTuUs % kTus); }
     uint32_t intoTu(uint64_t tsfUs) const { return (phase(tsfUs) + kTus - startTu) % kTus; }
@@ -1544,10 +1612,12 @@ struct AwdlSelfAway {
         restart();
     }
 
-    // Forgets the window when one of the things it depends on is another one than at the last call.
-    void bind(uint32_t staMhz, uint32_t awdlMhz, uint32_t bssid, uint32_t restarts) {
-        if (key[0] == staMhz && key[1] == awdlMhz && key[2] == bssid && key[3] == restarts) return;
-        key[0] = staMhz; key[1] = awdlMhz; key[2] = bssid; key[3] = restarts;
+    // Forgets the window when one of the things it depends on is another one than at the last call. Each counter is compared by
+    // itself: `tsfJumps` starts at 0 again with each start, so a sum of them can stay the same.
+    void bind(uint32_t staMhz, uint32_t awdlMhz, uint32_t bssid, uint32_t starts, uint32_t recovers, uint32_t tsfJumps) {
+        const uint32_t now[kKeys] = { staMhz, awdlMhz, bssid, starts, recovers, tsfJumps };
+        if (memcmp(key, now, sizeof(key)) == 0) return;
+        memcpy(key, now, sizeof(key));
         forget();
     }
 
@@ -1645,7 +1715,8 @@ constexpr uint32_t kAwdlUniRateWindow = 64u;    // reports of first tries at the
 constexpr uint32_t kAwdlUniRateFails  = 24u;    // failures among them after which the device gets the firmware's 6 Mbit/s
 constexpr uint32_t kAwdlUniSlowMs     = 2000u;  // for this long; it doubles each time the chosen rate fails again
 constexpr uint32_t kAwdlUniSlowMaxMs  = 16000u;
-constexpr uint32_t kAwdlUniGraceMs    = 1000u; // added to the deadline of a frame that lost time to a restart or a lost report
+constexpr uint32_t kAwdlUniGraceMs    = 1000u; // added to the deadline of a frame that lost time to a restart, a lost report or a
+                                               // ring that stopped, and of one behind kAwdlUniFlowCap others
 constexpr uint32_t kAwdlRingFlow      = 8u;    // frames on the ring without a report, for one device
 constexpr uint32_t kAwdlRingTotal     = 12u;   // and for all together
 constexpr uint32_t kAwdlRingLeadTu    = 3u;    // error of the times at which the device and the tablet leave
@@ -1653,12 +1724,20 @@ constexpr uint32_t kAwdlRingBackTu    = 4u;    // and at which they return
 constexpr uint32_t kAwdlRingHoldMs    = 5u;    // pause after a first failure; it doubles with each further one
 constexpr uint32_t kAwdlRingHoldMaxMs = 40u;
 constexpr uint32_t kAwdlRingTries     = 2u;    // a frame that failed this often on the ring takes WMI_OFFCHAN_DATA_TX
-constexpr uint32_t kAwdlRingQueue     = 128u;  // frames for one device; a full queue makes TCP start over with a small window
+constexpr uint32_t kAwdlRingQueue     = 128u;  // frames for one device while the ring carries them; a full queue makes TCP start
+                                               // over with a small window
 constexpr uint32_t kAwdlRingOffMs     = 1000u; // time without the ring after it did not deliver; it doubles each time
 constexpr uint32_t kAwdlRingOffMaxMs  = 64000u;
 constexpr uint32_t kAwdlRingLateMs    = 20u;   // a frame on the ring this long has waited for the tablet to return
 constexpr uint32_t kAwdlRingOverdueMs = 100u;  // no absence of the tablet is that long: the ring does not work
 constexpr uint32_t kAwdlRingLostMs    = 250u;  // the frame is sent again, although it may have arrived
+constexpr uint32_t kAwdlRingBothFails = 4u;    // failures in a row, the last with WMI_OFFCHAN_DATA_TX, that stop the ring
+constexpr uint32_t kAwdlDeadFails     = 5u;    // failures with WMI_OFFCHAN_DATA_TX and nothing delivered, with the ring stopped, that
+                                               // make the driver rebuild the device's peer. They are up to 160 ms apart, so
+                                               // the tablet's own absence does not explain them
+constexpr uint32_t kAwdlDeadHeardMs   = 3000u; // only for a device heard this recently
+constexpr uint32_t kAwdlDeadGapMs     = 2000u; // between two of them for one device; it doubles until a frame arrives
+constexpr uint32_t kAwdlDeadGapMaxMs  = 64000u;
 constexpr uint32_t kAwdlRingFrameUs   = 1000u; // time per frame until it is measured, and the limits of the measured one
 constexpr uint32_t kAwdlRingFrameMinUs = 300u, kAwdlRingFrameMaxUs = 3000u;
 constexpr uint32_t kAwdlAmsduMinLen   = 1000u; // shorter frames, such as TCP acknowledgments, go alone
@@ -1861,6 +1940,7 @@ struct AwdlUniStats {
     uint32_t dropFull = 0u;
     uint32_t slowed = 0u;      // times a device was put on 6 Mbit/s, see AwdlUniRate
     uint32_t noReport = 0u;    // handed to the firmware without a report; not sent again, since it may have arrived
+    uint32_t dead = 0u;        // times neither path reached a device, see takeDead()
 };
 
 struct AwdlUniQueue {
@@ -1893,6 +1973,10 @@ struct AwdlUniQueue {
         AwdlUniRate rate = {};
         AwdlRingHealth health = {};
         bool     ring = false; // path of the frames in flight
+        bool     ringPeer = false; // the ring could reach the device when pick() last looked
+        uint8_t  offFails = 0u;    // failures with WMI_OFFCHAN_DATA_TX since a frame last arrived
+        uint32_t deadGapMs = 0u;
+        uint64_t deadAtMs = 0u;    // not reported by takeDead() before this time
     };
 
     Entry        entries[kAwdlUniCap] = {};
@@ -1923,7 +2007,7 @@ struct AwdlUniQueue {
         }
         uint32_t ei = 0u;
         while (ei < kAwdlUniCap && entries[ei].state != kFree) ++ei;
-        if (fi == kAwdlMaxPeers || ei == kAwdlUniCap || flows[fi].frames >= (ringOn ? tune.queue : kAwdlUniFlowCap)) {
+        if (fi == kAwdlMaxPeers || ei == kAwdlUniCap || flows[fi].frames >= flowCap(flows[fi], dst, nowMs)) {
             stats.dropFull++;
             return false;
         }
@@ -1939,12 +2023,20 @@ struct AwdlUniQueue {
         e.enqMs = nowMs;
         e.order = nextOrder++;
         e.flow  = static_cast<uint8_t>(fi);
-        e.grace = ringOn && sick;
+        // The ring can stop while many frames are in front of this one, and the other path is slower.
+        e.grace = ringOn && (sick || f.frames >= kAwdlUniFlowCap);
         e.state = kQueued;
         f.frames++;
         count++;
         stats.queued++;
         return true;
+    }
+
+    // Frames `f` may hold for `dst`: more than kAwdlUniFlowCap only while the ring is fast enough for them.
+    uint32_t flowCap(const Flow &f, const uint8_t dst[6], uint64_t nowMs) const {
+        const bool fast = ringOn && !sick && away.known && f.ringPeer && f.health.trial == 0u && !f.health.off(nowMs) &&
+                          memcmp(f.dst, dst, 6u) == 0;
+        return fast || (ringOn && tune.queue < kAwdlUniFlowCap) ? tune.queue : kAwdlUniFlowCap;
     }
 
     // True while a frame for `dst` waits to be sent, so that a later one does not take another path ahead of it.
@@ -1999,7 +2091,8 @@ struct AwdlUniQueue {
             Flow &f = flows[i];
             if (head[i] < 0) continue;
             Entry &e = entries[head[i]];
-            const bool ring = ringOn && !sick && away.known && !f.health.off(nowMs) && e.ringSends < kAwdlRingTries && ringPeer(f.dst);
+            f.ringPeer = ringOn && ringPeer(f.dst);
+            const bool ring = f.ringPeer && !sick && away.known && !f.health.off(nowMs) && e.ringSends < kAwdlRingTries;
             const bool single = f.failStreak != 0u || (ring && f.health.trial != 0u);
             AwdlUniWait why = kAwdlUniAway;
             if (full || (ring ? ringInFlight >= tune.ringTotal : inFlight - ringInFlight >= tune.total)) why = kAwdlUniTotalFull;
@@ -2095,11 +2188,44 @@ struct AwdlUniQueue {
     }
 
     // The interface was restarted: reports of the frames handed over before do not come any more, and it is not known whether
-    // they arrived. They go out again, in their order.
+    // they arrived. They go out again, in their order. All peers are new; see rebuilt().
     void resendSent() {
         for (Entry &e : entries) {
             if (e.state >= kSent) backToQueue(e);
-            if (e.state != kFree) e.grace = true;
+        }
+        for (const Flow &f : flows) {
+            if (f.frames != 0u) rebuilt(f.dst);
+        }
+    }
+
+    // A device that neither path reaches although it is heard: the firmware refuses it without having reported a kickout. The
+    // driver rebuilds its peer then.
+    bool takeDead(const AwdlEngineState &st, uint64_t nowMs, uint8_t mac[6]) {
+        for (Flow &f : flows) {
+            if (f.frames == 0u || f.health.trial == 0u || f.offFails < kAwdlDeadFails || nowMs < f.deadAtMs) continue;
+            bool heard = false;
+            for (const AwdlPeerEntry &p : st.peers) {
+                heard = heard || (p.inUse && memcmp(p.mac, f.dst, 6u) == 0 && nowMs < p.lastSeenMs + kAwdlDeadHeardMs);
+            }
+            if (!heard) continue;
+            f.deadGapMs = f.deadGapMs == 0u ? kAwdlDeadGapMs : f.deadGapMs * 2u < kAwdlDeadGapMaxMs ? f.deadGapMs * 2u : kAwdlDeadGapMaxMs;
+            f.deadAtMs = nowMs + f.deadGapMs;
+            f.offFails = 0u;
+            stats.dead++;
+            memcpy(mac, f.dst, 6u);
+            return true;
+        }
+        return false;
+    }
+
+    // The peer of `dst` was rebuilt. Failures before that say nothing about a frame, so all tries are open to it again.
+    void rebuilt(const uint8_t dst[6]) {
+        for (Entry &e : entries) {
+            if (e.state == kFree || memcmp(flows[e.flow].dst, dst, 6u) != 0) continue;
+            e.grace = true;
+            if (e.state == kQueued) e.sends = e.ringSends = 0u;
+            flows[e.flow].holdUntilMs = 0u;
+            flows[e.flow].offFails = 0u;
         }
     }
 
@@ -2223,6 +2349,8 @@ private:
         if (ok) {
             f.failStreak  = 0u;
             f.holdUntilMs = 0u;
+            f.offFails    = 0u;
+            f.deadGapMs   = 0u;
             stats.delivered++;
             return release(e);
         }
@@ -2233,12 +2361,19 @@ private:
             const uint32_t holdMs = (e.ring ? tune.ringHoldMs : tune.holdMs) << (f.failStreak < 8u ? f.failStreak : 8u);
             f.holdUntilMs = nowMs + (holdMs < maxMs ? holdMs : maxMs);
             if (f.failStreak < 255u) f.failStreak++;
+            if (ringOn && !sick && !e.ring) {
+                if (f.offFails < 255u) f.offFails++;
+                // With few frames the ring alone takes long to show that nothing arrives any more.
+                if (f.failStreak >= kAwdlRingBothFails && f.health.trial == 0u) ringStop(f, kAwdlRingFails, nowMs);
+            }
         }
         if (tooOld(e, nowMs)) {
             stats.dropTimeout++;
             return release(e);
         }
-        if (ringOn && sick && !e.ring) e.sends--; // says nothing about the device; the deadline still holds
+        // Until the ring works again the firmware may refuse all frames, which says nothing about this one. The deadline holds,
+        // and the next try is still a later one, with the firmware's own rate.
+        if (ringOn && !e.ring && e.sends > 1u && (sick || f.health.trial != 0u)) e.sends--;
         if (e.sends > kAwdlUniRetries) {
             stats.dropRetries++;
             return release(e);
@@ -2251,6 +2386,7 @@ private:
     void ringStop(Flow &f, AwdlRingStop why, uint64_t nowMs) {
         f.health.stop(nowMs, tune.ringOffMs);
         ringStats.stops[why]++;
+        for (Entry &e : entries) e.grace = e.grace || (e.state != kFree && &flows[e.flow] == &f);
         // Both can mean that the tablet was away when the driver believed it was there.
         if (why == kAwdlRingOverdue || why == kAwdlRingAged) away.forget();
     }
@@ -2329,6 +2465,22 @@ inline uint32_t awdlJoinAmsdu(uint8_t *out, uint32_t cap, const uint8_t *a, uint
     sub(out + kAwdl80211QosHdr, a, bodyA);
     sub(out + kAwdl80211QosHdr + subA, b, bodyB);
     return kAwdl80211QosHdr + amsdu;
+}
+
+// The interface was stopped, which ends every frame handed over. With `resend` the queue takes the reports that still come and
+// sends all other frames again; without it their fate stays unknown and they are dropped. `io` has collect(), which passes on
+// the reports that have come, sleepMs(), and lock(), unlock() and free() as for awdlUniPump().
+constexpr uint32_t kAwdlRestartWaitMs = 100u;
+template <typename Io>
+void awdlUniRestarted(AwdlUniQueue &q, bool resend, Io &io) {
+    for (uint32_t ms = 0u; resend && ms < kAwdlRestartWaitMs && __atomic_load_n(&q.ringInFlight, __ATOMIC_RELAXED) != 0u; ms += 5u) {
+        io.collect();
+        if (__atomic_load_n(&q.ringInFlight, __ATOMIC_RELAXED) != 0u) io.sleepMs(5u);
+    }
+    io.lock();
+    if (resend) q.resendSent();
+    else while (uint8_t *frame = q.abandonSent()) io.free(frame);
+    io.unlock();
 }
 
 constexpr uint32_t kAwdlUniScratch = 3200u; // two full frames in an A-MSDU
