@@ -38,10 +38,12 @@ clang -arch arm64 -fobjc-arc -O2 -Wall -Wextra \
   -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreBluetooth \
   "$DIR/PenHUD.m" "$DIR/main.m" -o "$OUT/Contents/MacOS/OPDPenBridge"
 
-SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-if [[ -z "$SIGN_ID" ]]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
+# OPD_CODESIGN_ID overrides the choice; "-" means ad-hoc.
+SIGN_ID="${OPD_CODESIGN_ID:-}"
+for kind in "Developer ID Application:" "Apple Development:"; do
+  [[ -n "$SIGN_ID" ]] && break
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v kind="$kind" 'index($0, kind) { print $2; exit }')"
+done
 if [[ -n "$SIGN_ID" ]]; then
   codesign --force --sign "$SIGN_ID" "$OUT"
   echo "Signed $OUT with: $SIGN_ID"
