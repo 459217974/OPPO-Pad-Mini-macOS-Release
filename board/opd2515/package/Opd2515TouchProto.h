@@ -526,6 +526,24 @@ inline GoodixHbpHeader parseGoodixHbpHeader(
     return parseGoodixHbpHeaderAs(hdr, lockedProto, maxFrameLen);
 }
 
+enum GoodixHbpAction : uint8_t {
+    kHbpUse    = 0u, // read the frame by the parsed header
+    kHbpUseRaw = 1u, // the header does not check out; read the frame by its raw fields
+    kHbpDrop   = 2u, // no frame, or a bad one in strict mode
+    kHbpReset  = 3u, // the chip reports a reset; its status packet decides
+};
+
+inline GoodixHbpAction goodixHbpAction(const GoodixHbpHeader &h, bool strict) {
+    if (h.status == kHbpHdrNotReady) return kHbpDrop;
+    if (h.status != kHbpHdrOk) return strict ? kHbpDrop : kHbpUseRaw;
+    return h.hasReset ? kHbpReset : kHbpUse;
+}
+
+// Whether a frame that carries the reset flag, but needs no recovery, is still a touch frame to use.
+inline bool goodixResetKeepsFrame(const GoodixHbpHeader &h, bool strict, uint16_t maxFrameLen) {
+    return !strict && h.status == kHbpHdrOk && h.frameLen >= 16u && h.frameLen <= maxFrameLen;
+}
+
 enum GoodixResetEvent : uint8_t {
     kGoodixResetNone     = 0u,
     kGoodixResetNormal   = 1u, // 0x01: normal status packet, no fault recovery needed

@@ -711,7 +711,7 @@ static volatile uint32_t gFlipX          = 0;
 static volatile uint32_t gFlipY          = 0;
 static volatile int32_t  gDivOverride    = 0; // unused in HBP mode, kept for compat
 static volatile int32_t  gAutoDiv        = 1;
-static volatile uint32_t gCsumStrict     = 1;
+static volatile uint32_t gCsumStrict     = 0; // 0 = a frame with a bad header is counted and used, 1 = it is dropped
 static volatile uint32_t gRawLog         = 0; // 0=quiet, 1=finger summary, 2=verbose peak/frame info
 static volatile uint32_t gLogBudget      = 60;
 static volatile uint32_t gHidEnable      = 1;
@@ -1173,7 +1173,8 @@ static int opd2515TouchUsbconCmd(const char *line) {
     }
     if (strncmp(arg, "csum", 4) == 0 && parseIntArg(arg + 4, &val)) {
         gCsumStrict = val ? 1u : 0u;
-        sm8845_usbcon_printf("\r\n[touch] csum strict=%u\r\n", gCsumStrict);
+        sm8845_usbcon_printf("\r\n[touch] csum strict=%u bad=(csum:%u len:%u) of %u frames\r\n",
+                             gCsumStrict, gHdrCsumErr, gHdrLenErr, gHbpFrames);
         return 1;
     }
     if (strncmp(arg, "raw", 3) == 0 && parseIntArg(arg + 3, &val)) {
@@ -1882,27 +1883,30 @@ static void upgradeSpiToStockRate(GoodixSession *s, uint32_t fwAddr, const Goodi
 }
 
 __attribute__((noinline))
-static bool handleGoodixResetFlag(GoodixSession *s) {
+static bool handleGoodixResetFlag(GoodixSession *s, bool keepFrame) {
     const uint32_t gesAddr = s->touchDataAddr ? s->touchDataAddr : kGoodixGesAddrD;
     uint8_t statusBuf[8] = {};
     const bool readOk = goodixSpiRead(*s, gesAddr, statusBuf, sizeof(statusBuf), s->dummyLen);
     uint8_t zero = 0u;
     (void)goodixSpiWrite(*s, gesAddr, &zero, 1u);
-    if (s->frameDataAddr) {
+    const opd2515_touch::GoodixResetInfo ri =
+        opd2515_touch::classifyGoodixResetEvent(readOk ? statusBuf : nullptr);
+    // Clearing the first byte hands the frame buffer back to the chip, so a frame that is still to be read keeps it.
+    if (s->frameDataAddr && (ri.needsRecovery || !keepFrame)) {
         (void)goodixSpiWrite(*s, s->frameDataAddr, &zero, 1u);
     }
     if (!readOk) {
         gTouchSpiErr = gTouchSpiErr + 1u;
         return false;
     }
-    const opd2515_touch::GoodixResetInfo ri = opd2515_touch::classifyGoodixResetEvent(statusBuf);
     gIcResetCnt = gIcResetCnt + 1u;
     if (ri.kind == opd2515_touch::kGoodixResetError) {
         gIcErrResetCnt = gIcErrResetCnt + 1u;
     } else if (ri.kind == opd2515_touch::kGoodixResetWatchdog) {
         gIcWdtResetCnt = gIcWdtResetCnt + 1u;
     }
-    IOLog("OPD2515-TOUCH: GT9966 reset flag @0x%x: status=%02x %02x %02x %02x kind=%u recover=%u (tot=%u err=%u wdt=%u)\n",
+    if (ri.needsRecovery || gIcResetCnt <= 5u || (gIcResetCnt & 0xffu) == 0u)
+        IOLog("OPD2515-TOUCH: GT9966 reset flag @0x%x: status=%02x %02x %02x %02x kind=%u recover=%u (tot=%u err=%u wdt=%u)\n",
           gesAddr, statusBuf[0], statusBuf[1], statusBuf[2], statusBuf[3],
           static_cast<unsigned>(ri.kind), ri.needsRecovery ? 1u : 0u,
           gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt);
@@ -1943,6 +1947,20 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         return true;
     }
     return false;
+}
+
+__attribute__((noinline))
+static void countBadHbpHeader(const opd2515_touch::GoodixHbpHeader &h, opd2515_touch::GoodixHbpProto proto,
+                              const uint8_t *hdr) {
+    const bool badLen = h.status == opd2515_touch::kHbpHdrBadLength;
+    const uint32_t n = (badLen ? gHdrLenErr : gHdrCsumErr) + 1u;
+    if (badLen) gHdrLenErr = n;
+    else gHdrCsumErr = n;
+    if (n > 5u && (n & 0xffu) != 0u) return;
+    IOLog("OPD2515-TOUCH: HBP header bad %s #%u (proto=%u len=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+          badLen ? "length" : "checksum", n, static_cast<unsigned>(proto), static_cast<unsigned>(h.frameLen),
+          hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+          hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]);
 }
 
 void touchBringupThread(void *, wait_result_t) {
@@ -2398,9 +2416,12 @@ void touchBringupThread(void *, wait_result_t) {
         uint16_t peekSeq = le16(hdrPeek + 12);
         uint16_t peekFlen = le16(hdrPeek + 6);
         bool isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
-        if (gCsumStrict != 0u) {
+        const bool strict = gCsumStrict != 0u;
+        bool resetSeen = false;
+        {
             const opd2515_touch::GoodixHbpHeader ph = opd2515_touch::parseGoodixHbpHeader(
                 hdrPeek, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
+            const opd2515_touch::GoodixHbpAction use = opd2515_touch::goodixHbpAction(ph, strict);
             if (ph.status == opd2515_touch::kHbpHdrNotReady) {
                 gHdrPollMisses = gHdrPollMisses + 1;
                 uint64_t retryAbs = 0ULL;
@@ -2408,46 +2429,33 @@ void touchBringupThread(void *, wait_result_t) {
                 clock_delay_until(mach_absolute_time() + retryAbs);
                 continue;
             }
-            if (ph.status == opd2515_touch::kHbpHdrBadChecksum) {
-                uint32_t errCnt = gHdrCsumErr + 1u;
-                gHdrCsumErr = errCnt;
-                if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
-                    IOLog("OPD2515-TOUCH: HBP header checksum mismatch #%u (proto=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                          errCnt, static_cast<unsigned>(s->hbpProto),
-                          hdrPeek[0], hdrPeek[1], hdrPeek[2], hdrPeek[3], hdrPeek[4], hdrPeek[5], hdrPeek[6], hdrPeek[7],
-                          hdrPeek[8], hdrPeek[9], hdrPeek[10], hdrPeek[11], hdrPeek[12], hdrPeek[13], hdrPeek[14], hdrPeek[15]);
-                }
+            if (use == opd2515_touch::kHbpDrop) {
+                countBadHbpHeader(ph, s->hbpProto, hdrPeek);
                 uint64_t retryAbs = 0ULL;
                 nanoseconds_to_absolutetime(500000ULL, &retryAbs);
                 clock_delay_until(mach_absolute_time() + retryAbs);
                 continue;
             }
-            if (ph.status == opd2515_touch::kHbpHdrBadLength) {
-                uint32_t lenErr = gHdrLenErr + 1u;
-                gHdrLenErr = lenErr;
-                if (lenErr <= 5u || (lenErr & 0xffu) == 0u) {
-                    IOLog("OPD2515-TOUCH: HBP header invalid length=%u #%u (proto=%u type=0x%02x)\n",
-                          static_cast<unsigned>(ph.frameLen), lenErr,
-                          static_cast<unsigned>(ph.proto), static_cast<unsigned>(ph.frameType));
-                }
-                uint64_t retryAbs = 0ULL;
-                nanoseconds_to_absolutetime(500000ULL, &retryAbs);
-                clock_delay_until(mach_absolute_time() + retryAbs);
-                continue;
-            }
-            gHbpProtoVer = static_cast<uint32_t>(ph.proto);
-            if (ph.hasReset) {
-                if (handleGoodixResetFlag(s)) {
+            if (use == opd2515_touch::kHbpReset) {
+                const bool keepFrame = opd2515_touch::goodixResetKeepsFrame(
+                    ph, strict, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
+                if (handleGoodixResetFlag(s, keepFrame)) {
                     prevCount = 0u;
                     IOSleep(10);
                     continue;
                 }
-                IOSleep(2);
-                continue;
+                if (!keepFrame) {
+                    IOSleep(2);
+                    continue;
+                }
+                resetSeen = true;
             }
-            peekSeq = ph.seqTag;
-            peekFlen = ph.frameLen;
-            isPenOrUplink = (ph.frameType == 0x05u) || ph.hasUplink;
+            if (use != opd2515_touch::kHbpUseRaw) {
+                gHbpProtoVer = static_cast<uint32_t>(ph.proto);
+                peekSeq = ph.seqTag;
+                peekFlen = ph.frameLen;
+                isPenOrUplink = (ph.frameType == 0x05u) || ph.hasUplink;
+            }
         }
         if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
             gHdrPollMisses = gHdrPollMisses + 1;
@@ -2501,32 +2509,24 @@ void touchBringupThread(void *, wait_result_t) {
         }
         const uint8_t *fbuf = s->frameRx + prefix;
         uint16_t seq = le16(fbuf + 12);
-        if (gCsumStrict != 0u) {
+        {
             const opd2515_touch::GoodixHbpHeader fh = opd2515_touch::parseGoodixHbpHeader(
                 fbuf, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
-            if (fh.status == opd2515_touch::kHbpHdrBadChecksum) {
-                uint32_t errCnt = gHdrCsumErr + 1u;
-                gHdrCsumErr = errCnt;
-                if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
-                    IOLog("OPD2515-TOUCH: full-frame header checksum mismatch #%u\n", errCnt);
-                }
-                continue;
-            }
-            if (fh.status == opd2515_touch::kHbpHdrBadLength) {
-                gHdrLenErr = gHdrLenErr + 1u;
-                continue;
-            }
-            if (fh.status != opd2515_touch::kHbpHdrOk) {
-                continue;
-            }
-            if (fh.hasReset) {
-                if (handleGoodixResetFlag(s)) {
+            const opd2515_touch::GoodixHbpAction use = opd2515_touch::goodixHbpAction(fh, strict);
+            if (fh.status == opd2515_touch::kHbpHdrNotReady) continue;
+            if (fh.status != opd2515_touch::kHbpHdrOk) countBadHbpHeader(fh, s->hbpProto, fbuf);
+            if (use == opd2515_touch::kHbpDrop) continue;
+            if (use == opd2515_touch::kHbpReset && !resetSeen) {
+                const bool keepFrame = opd2515_touch::goodixResetKeepsFrame(
+                    fh, strict, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
+                if (handleGoodixResetFlag(s, keepFrame)) {
                     prevCount = 0u;
                     IOSleep(10);
+                    continue;
                 }
-                continue;
+                if (!keepFrame) continue;
             }
-            seq = fh.seqTag;
+            if (use != opd2515_touch::kHbpUseRaw) seq = fh.seqTag;
         }
         if (fbuf[0] != 0x80u || seq == s->lastFrameSeq) {
             continue;

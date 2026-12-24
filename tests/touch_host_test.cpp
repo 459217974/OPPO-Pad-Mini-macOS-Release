@@ -1214,6 +1214,27 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         fillGoodixChecksum16Le(rstHdr, 14u);
         h = parseGoodixHbpHeader(rstHdr, proto, 4096u);
         assert(h.status == kHbpHdrOk && h.hasReset && !h.hasUplink && h.frameLen == 0u);
+
+        // Counting mode uses a frame whose header does not check out, strict mode drops it. A checked header always
+        // decides, and a reset report is acted on in both modes.
+        assert(goodixHbpAction(h, false) == kHbpReset && goodixHbpAction(h, true) == kHbpReset);
+        assert(!goodixResetKeepsFrame(h, false, 4096u)); // no frame behind it
+        GoodixHbpHeader d = {};
+        d.status = kHbpHdrBadChecksum;
+        assert(goodixHbpAction(d, false) == kHbpUseRaw && goodixHbpAction(d, true) == kHbpDrop);
+        assert(!goodixResetKeepsFrame(d, false, 4096u));
+        d.status = kHbpHdrBadLength;
+        assert(goodixHbpAction(d, false) == kHbpUseRaw && goodixHbpAction(d, true) == kHbpDrop);
+        d.status = kHbpHdrNotReady;
+        assert(goodixHbpAction(d, false) == kHbpDrop && goodixHbpAction(d, true) == kHbpDrop);
+        d.status = kHbpHdrOk;
+        assert(goodixHbpAction(d, false) == kHbpUse && goodixHbpAction(d, true) == kHbpUse);
+        // A reset flag on a full frame: without a fault behind it, counting mode still uses the frame.
+        d.hasReset = true;
+        d.frameLen = 3092u;
+        assert(goodixHbpAction(d, false) == kHbpReset);
+        assert(goodixResetKeepsFrame(d, false, 4096u) && !goodixResetKeepsFrame(d, true, 4096u));
+        assert(!goodixResetKeepsFrame(d, false, 3091u));
     }
 
     // 19c. New 16-byte HBP header auto-detection (checksum at [14..15], len at [3..4], reset at hdr[7]&0x01)
