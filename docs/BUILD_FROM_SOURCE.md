@@ -209,6 +209,8 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
 >
 > `opd-unlockd` 只执行它认识的控制中心发来的设置，因此 `OPDUnlock` 和 `OPDTouchControl` 要用同一个签名身份编译。有签名团队时比对团队和标识符。ad-hoc 签名没有团队，只认管理员确认过的那一次编译：`install.sh` 会确认 `/Applications` 里已有的控制中心，之后更换控制中心时，在它的「触控解锁」里输入管理员登录密码确认。
+>
+> 控制中心通过 launchd 的 Mach 服务 `org.unixnu.opd-unlockd` 联系后台服务，这个名字写在 `org.unixnu.opd-unlockd.plist` 里。launchd 只在重新加载任务时读取 plist，所以要用 `install.sh` 安装；`scripts/hot_deploy.py` 只替换可执行文件，平板上的 plist 没有这一项时会拒绝执行。
 
 `OPDKeyboard` 与控制中心共用一份键盘代码，但作为单独的启动项运行，登录页和桌面各一个实例。把 `out/OPDKeyboard/` 整个目录复制到平板后执行 `sudo ./install.sh`，要求控制中心已经是能移交键盘的版本，脚本会检查。
 

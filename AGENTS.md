@@ -91,6 +91,7 @@
 
 ### 10. 发布新版本镜像强制全量重打随行套件
 - 每次准备发布新版本镜像或打新 Release Tag 前，**必须**执行 `bash scripts/package_companions.sh`，从最新 `tools/tablet/` 源码全量重新编译、签名并打包 `releases/companion/` 下全部 5 套随行套件（`OPDTouchControl.app.tar.zst`、`OPDCamera-kit.tar.zst`、`OPDUnlock-kit.tar.zst`、`opd-hw-check.tar.zst`、`OPDPenBridge-kit.tar.zst`），同时刷新并校验 `releases/SHA256SUMS.txt`，确保用户始终获取最新随行套件。
+- `OPDUnlock-kit` 与 `OPDTouchControl.app` 必须用同一签名身份重打并在同一次提交里更新：`opd-unlockd` 只接受同一团队签名、带库校验标志、通过 Mach 服务发送请求的控制中心，安装文档使用的 `install.sh` 也在 `OPDUnlock-kit` 里。发布前要在平板上确认控制中心能正常显示（库校验与 `/Library/GPUBundles` 里的 Metal 插件）、已启用的 PIN 在锁屏和冷启动登录页都能解锁（日志 `INVOKE mech=… uid=92`），期间保持 SSH 可用。
 - 必须先执行 `bash scripts/package_companions.sh`，再执行 `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust` 与 `bash scripts/build_and_audit.sh` / `scripts/build_ota_manifest.py`，避免 `OPDCamera.systemextension` 的 TrustCache CDHash 或 OTA 清单资产与最新随行套件脱节。
 
 ---
