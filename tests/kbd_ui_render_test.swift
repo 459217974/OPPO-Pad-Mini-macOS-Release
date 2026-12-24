@@ -621,6 +621,78 @@ func runLockScreenSuite() {
     print("PASS: kbd lock screen layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
 }
 
+/// Chinese input methods treat a lone Shift press as their Chinese/English switch: the Shift key
+/// must never produce one, and the dedicated key must produce exactly one.
+@MainActor
+func runShiftSuite() {
+    let bridge = OPDTouchBridge()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.bridge = bridge
+    keyView.isPortrait = true
+    keyView.rebuildLayout()
+    let shift = OPDHidMod.shift
+    let letterA = OPDHidKey.a
+
+    func center(_ id: String) -> NSPoint {
+        guard let c = keyView.cells.first(where: { $0.spec.id == id }) else { fatalError("no key \(id)") }
+        return NSPoint(x: c.frame.midX, y: c.frame.midY)
+    }
+    func tap(_ id: String, touch: Int) {
+        keyView.injectSyntheticTouchDown(id: touch, point: center(id))
+        keyView.injectSyntheticTouchUp(id: touch)
+    }
+    func hasLoneShift() -> Bool { bridge.sentReports.contains { $0.mods == shift && $0.keys.isEmpty } }
+    func settle(_ pred: () -> Bool) {
+        drainRunLoop(timeout: 1.0, until: pred)
+        drainRunLoop(timeout: 0.05) { false }
+    }
+
+    for chinese in [false, true] {
+        keyView.isChineseActive = chinese
+        keyView.resetAllInputState(sendClear: false)
+        bridge.sentReports.removeAll()
+
+        tap("lshift", touch: 1)
+        settle { false }
+        check(bridge.sentReports.isEmpty, "chinese=\(chinese): tapping Shift sent \(bridge.sentReports)")
+        tap("a", touch: 2)
+        settle { bridge.emittedUsages().contains(letterA) }
+        check(bridge.sentReports.contains { $0.mods == shift && $0.keys == [letterA] }, "chinese=\(chinese): Shift tap lost")
+        check(!hasLoneShift(), "chinese=\(chinese): lone Shift around the letter")
+
+        bridge.sentReports.removeAll()
+        tap("a", touch: 3)
+        settle { bridge.emittedUsages().contains(letterA) }
+        check(bridge.sentReports.contains { $0.mods == 0 && $0.keys == [letterA] }, "chinese=\(chinese): one-shot Shift must end")
+
+        bridge.sentReports.removeAll()
+        keyView.injectSyntheticTouchDown(id: 4, point: center("lshift"))
+        tap("a", touch: 5)
+        tap("a", touch: 6)
+        settle { bridge.emittedUsages().filter { $0 == letterA }.count == 2 }
+        keyView.injectSyntheticTouchUp(id: 4)
+        settle { false }
+        let letters = bridge.sentReports.filter { !$0.keys.isEmpty }
+        check(letters.count == 2 && letters.allSatisfy { $0.mods == shift && $0.keys == [letterA] }, "chinese=\(chinese): held Shift: \(letters)")
+        check(!hasLoneShift(), "chinese=\(chinese): held Shift was sent alone")
+    }
+
+    keyView.isChineseActive = true
+    keyView.resetAllInputState(sendClear: false)
+    bridge.sentReports.removeAll()
+    tap("ime_lang", touch: 7)
+    settle { bridge.sentReports.count >= 2 }
+    check(bridge.sentReports.count == 2 && hasLoneShift() && bridge.sentReports[1].mods == 0,
+          "language key must press and release Shift once: \(bridge.sentReports)")
+
+    keyView.inputContextKind = .password
+    check(!keyView.cells.contains { $0.spec.id == "ime_lang" }, "no language key in password fields")
+    keyView.inputContextKind = .normal
+    keyView.isChineseActive = false
+    check(!keyView.cells.contains { $0.spec.id == "ime_lang" }, "no language key for Latin sources")
+    print("PASS: kbd Shift suite (no lone Shift from the Shift key, one from the language key)")
+}
+
 @main
 struct KbdUIRenderTestMain {
     static func main() {
@@ -628,6 +700,7 @@ struct KbdUIRenderTestMain {
         MainActor.assumeIsolated {
             runAll()
             runLockScreenSuite()
+            runShiftSuite()
         }
     }
 }

@@ -1130,8 +1130,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var visibilityGeneration: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
-    private var lastForeignRedirectTime: CFTimeInterval = 0
-    private var foreignRedirectWork: DispatchWorkItem?
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
     var isComposing: Bool { topBarView.candidateState.isComposing }
@@ -1295,28 +1293,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 self.quickType.clear()
             } else {
                 self.handleCandidateSnapshot(.empty)
-            }
-            // Guard against manually selecting a broken/absent system CJK IME (e.g. SCIM/TCIM on
-            // macOS 27.3, where even raw HID keys are swallowed by TSM). Automatically redirect
-            // to OPD 拼音 once the menu closes (never during an in-progress Globe hop).
-            self.foreignRedirectWork?.cancel()
-            self.foreignRedirectWork = nil
-            if self.inputSources.isForeignChineseActive && !self.inputSources.isSwitchingViaGlobe {
-                let now = CACurrentMediaTime()
-                if now - self.lastForeignRedirectTime > 1.5 {
-                    let badID = self.inputSources.currentSourceID
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, self.inputSources.isForeignChineseActive,
-                              !self.inputSources.isSwitchingViaGlobe else { return }
-                        self.lastForeignRedirectTime = CACurrentMediaTime()
-                        opdKbdPerfLog("[kbd-ime] foreign CJK IME (\(badID)) selected; redirecting to OPD 拼音")
-                        self.inputSources.selectOPDPinyin { [weak self] in
-                            _ = self?.bridge?.sendConsumerTap(0x029D)
-                        }
-                    }
-                    self.foreignRedirectWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
-                }
             }
         }
         inputSources.start()
@@ -2076,10 +2052,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidRequestGlobeTap() {
         dismissPopover()
-        inputSources.cycleNextInputSource { [weak self] in
-            // Secure Event Input fallback: HID Consumer 0x029D (AC Next Keyboard Layout / Globe)
-            _ = self?.bridge?.sendConsumerTap(0x029D)
-        }
+        inputSources.cancelGlobeWalk()
+        _ = bridge?.sendConsumerTap(OPDInputSourcePolicy.nextInputSourceUsage)
     }
 
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect) {
@@ -2093,8 +2067,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             guard let self else { return }
             let isZh = items.first(where: { $0.id == sid })?.isChinese ?? false
             if isZh {
-                self.inputSources.switchViaGlobeTo(targetID: sid, remainingHops: 4) { [weak self] in
-                    _ = self?.bridge?.sendConsumerTap(0x029D)
+                self.inputSources.switchViaGlobeTo(targetID: sid) { [weak self] in
+                    _ = self?.bridge?.sendConsumerTap(OPDInputSourcePolicy.nextInputSourceUsage)
                 }
             } else {
                 self.inputSources.selectInputSource(id: sid)

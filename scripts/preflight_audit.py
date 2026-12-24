@@ -831,6 +831,17 @@ def gate_c_host_unit_test(
     if run_macos and swift_lock.is_file() and swift_lock_test.is_file():
         jobs.append(lambda: _run_swift("lock_screen_core_swift_test", [swift_lock, swift_lock_test]))
 
+    swift_source = kbd_dir / "OPDInputSourcePolicy.swift"
+    swift_source_test = ROOT / "tests/kbd_input_source_swift_test.swift"
+    if run_macos and swift_source.is_file() and swift_source_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "kbd_input_source_swift_test",
+                [swift_source, swift_source_test],
+                frameworks=["Foundation"],
+            )
+        )
+
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
     if run_macos and swift_interact.is_file() and swift_interact_test.is_file():

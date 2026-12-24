@@ -59,6 +59,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDUpdateStore.swift" \
   "$SCRIPT_DIR/OPDUpdateView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDInputSourcePolicy.swift" \
   "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardEngine.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardIPC.swift" \

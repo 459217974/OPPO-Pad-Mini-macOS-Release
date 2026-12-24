@@ -458,6 +458,7 @@ final class OPDMultiTouchKeyView: NSView {
         let mods: UInt8
         let usage: UInt8
         let isCursorStep: Bool
+        let holdSec: Double
         let completion: (() -> Void)?
     }
     private var quickTapQueue: [QueuedTap] = []
@@ -1038,6 +1039,11 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id] = contact
             currentLayer = target
 
+        case .imeLanguageToggle:
+            contacts[id] = contact
+            enqueueQuickTap(mods: OPDHidMod.shift, usage: 0, holdSec: 0.03)
+            consumeOneShotModifiersAfterKey()
+
         case .emoji:
             contacts[id] = contact
             delegate?.keyboardViewDidRequestEmoji()
@@ -1588,14 +1594,14 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, completion: (() -> Void)? = nil) {
+    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, holdSec: Double? = nil, completion: (() -> Void)? = nil) {
         if isCursorStep {
             let pendingCursor = quickTapQueue.filter { $0.isCursorStep }.count
             if pendingCursor >= 3, let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
                 quickTapQueue.remove(at: firstIdx)
             }
         }
-        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, completion: completion))
+        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, holdSec: holdSec ?? (isCursorStep ? 0.005 : 0.006), completion: completion))
         if !quickTapDraining {
             drainNextQuickTap()
         }
@@ -1611,9 +1617,8 @@ final class OPDMultiTouchKeyView: NSView {
         hidComposer.beginPulse(mods: next.mods, usage: next.usage)
         emitComposedReport()
 
-        let holdDelay = next.isCursorStep ? 0.005 : 0.006
-        let gapDelay  = next.isCursorStep ? 0.004 : 0.004
-        DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay) { [weak self] in
+        let gapDelay = 0.004
+        DispatchQueue.main.asyncAfter(deadline: .now() + next.holdSec) { [weak self] in
             guard let self else { return }
             self.hidComposer.endPulse()
             self.emitComposedReport()
@@ -2095,6 +2100,9 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .layerSwitch(_, let label):
             drawCenteredText(label, in: gr, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
+
+        case .imeLanguageToggle:
+            drawCenteredText("中/英", in: gr, font: .systemFont(ofSize: isCompactFloating ? 11 : 13, weight: .medium), color: fgColor)
 
         case .literalText(let text):
             drawCenteredText(text, in: gr, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)

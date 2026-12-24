@@ -227,7 +227,12 @@ public final class OPDKeyStrokeStateMachine {
     public var shiftEngaged: Bool = false
     public var contextAllowsAutoCap: Bool = true
     /// Chinese / Terminal / Password guards (prevent double-space period & auto-cap corruption!)
-    public var isChineseActive: Bool = false
+    public var isChineseActive: Bool = false {
+        didSet {
+            // Auto-capitalization is an English rule; a Shift armed by it must not reach pinyin.
+            if isChineseActive && !oldValue { shiftEngaged = false }
+        }
+    }
     public var isTerminalOrCode: Bool = false
     public var isPasswordField: Bool = false
 
@@ -536,14 +541,14 @@ public final class OPDKeyStrokeStateMachine {
             return actions
         }
 
-        let upper = key.isLetter && shiftEngaged && !isChineseActive
+        let upper = key.isLetter && shiftEngaged
         let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
         typedBuffer.append(emitted)
         lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
         lastSpaceCommitTime = -10.0
         actions.append(.emitChar(keyID: key.id, char: emitted, isFlick: false, uppercase: upper))
 
-        if upper || (key.isLetter && shiftEngaged) {
+        if upper {
             shiftEngaged = false
             actions.append(.requestAutoCapitalize(false))
         }
@@ -576,6 +581,8 @@ public struct OPDHidReport: Equatable, Sendable {
 /// spacebar, backspace repeat, cursor arrow) so pulsing a key NEVER clears and re-presses
 /// an already-held key!
 public struct OPDHidStateComposer: Sendable {
+    private static let shiftBit: UInt8 = 0x02
+
     public private(set) var heldMods: UInt8 = 0
     public private(set) var heldKeys: [UInt8] = []
     public private(set) var pulseMods: UInt8 = 0
@@ -583,8 +590,10 @@ public struct OPDHidStateComposer: Sendable {
 
     public init() {}
 
+    /// Chinese input methods read a lone Shift press as their Chinese/English switch, so a finger
+    /// resting on Shift is not reported. Every key pressed meanwhile carries Shift in its pulse.
     public mutating func setHeld(mods: UInt8, keys: [UInt8]) {
-        heldMods = mods
+        heldMods = mods & ~Self.shiftBit
         heldKeys = Array(keys.filter { $0 != 0 }.prefix(6))
     }
 
@@ -606,16 +615,11 @@ public struct OPDHidStateComposer: Sendable {
     }
 
     public func effectiveReport() -> OPDHidReport {
-        var outMods = heldMods | pulseMods
         var outKeys = heldKeys
         if pulseUsage != 0 && !outKeys.contains(pulseUsage) && outKeys.count < 6 {
             outKeys.append(pulseUsage)
         }
-        // Only carry pulseMods/heldMods if something is actually active
-        if outKeys.isEmpty && heldMods == 0 && pulseUsage == 0 {
-            outMods = 0
-        }
-        return OPDHidReport(mods: outMods, keys: outKeys)
+        return OPDHidReport(mods: heldMods | pulseMods, keys: outKeys)
     }
 }
 
