@@ -2436,7 +2436,84 @@ static void testWpssRestart() {
     }
 }
 
+static void testLinkCheck() {
+    using namespace opd2515_wmi;
+    for (uint32_t r = 0u; r < 16u; ++r) assert(roamMayBeLinkLoss(r) == (r == 2u || r == 5u || r == 9u));
+    assert(roamMayBeLinkLoss(0x282u) && roamMayBeLinkLoss(0x12u)); // extended reason, subnet status
+    assert(!roamMayBeLinkLoss(0x181u) && !roamMayBeLinkLoss(0x787u));
+
+    constexpr uint64_t kNever = ~0ull;
+    struct Run { uint64_t lostMs; uint32_t probes; };
+    // The worker's loop, 10 ms a turn. The AP acknowledges probes from backMs on.
+    auto run = [](LinkCheck &c, uint64_t from, uint64_t to, uint64_t backMs, uint64_t sleepTo, uint64_t scanTo) {
+        Run r{kNever, 0u};
+        for (uint64_t t = from; t < to; t += 10u) {
+            const LinkStep s = c.step(t, t < sleepTo, t < scanTo);
+            if (s == LinkStep::Lost) { r.lostMs = t; break; }
+            if (s != LinkStep::Probe) continue;
+            assert(t >= sleepTo && t >= scanTo);
+            c.sent(100u + r.probes);
+            c.txDone(100u + r.probes++, t >= backMs, t);
+        }
+        return r;
+    };
+    LinkCheck c;
+    assert(c.step(5u, false, false) == LinkStep::None); // no beacon miss
+    c.start(1000u);
+    Run r = run(c, 1000u, 60000u, kNever, 0u, 0u); // the AP is gone
+    assert(r.lostMs == 4000u && r.probes == kLinkProbes && !c.active);
+
+    c.start(1000u);
+    r = run(c, 1000u, 60000u, 3400u, 0u, 0u); // back before the last probe
+    assert(r.lostMs == kNever && r.probes == 5u + kLinkAnswers && !c.active);
+
+    c.start(1000u); // answers once, then goes away while the firmware stays silent
+    assert(c.step(1000u, false, false) == LinkStep::Probe);
+    c.sent(7u);
+    c.txDone(8u, true, 1010u);  // another frame
+    c.txDone(7u, false, 1010u); // not acknowledged
+    assert(c.probes == 1u);
+    c.txDone(7u, true, 1020u);
+    assert(c.active && c.probes == 0u && c.answers == 1u);
+    r = run(c, 1030u, 60000u, kNever, 0u, 0u);
+    assert(r.lostMs == 1020u + kLinkRecheckMs + kLinkProbes * kLinkProbeMs);
+
+    c.start(1000u);
+    r = run(c, 1000u, 60000u, 30000u, 40000u, 0u); // away and back while the system sleeps
+    assert(r.lostMs == kNever);
+    c.start(1000u);
+    r = run(c, 1000u, 60000u, kNever, 40000u, 0u); // still away after the wake
+    assert(r.lostMs == 43000u);
+
+    c.start(1000u); // the thread stops in the middle of the check
+    r = run(c, 1000u, 3600u, kNever, 0u, 0u);
+    assert(r.lostMs == kNever && r.probes == 6u);
+    r = run(c, 900000u, 960000u, 900000u, 0u, 0u);
+    assert(r.lostMs == kNever);
+
+    c.start(1000u);
+    r = run(c, 1000u, 60000u, kNever, 0u, 9000u); // a scan delays the probes
+    assert(r.lostMs >= 12000u && r.lostMs <= 12600u);
+
+    c.start(1000u);
+    c.heard(1000u); // may be older than the beacon miss
+    assert(c.active && c.answers == 0u);
+    for (uint64_t t = 1000u; t < 60000u; t += 10u) assert(c.step(t, false, false) != LinkStep::Lost); // probes not handed over
+    c.start(60000u);
+    c.stop();
+    assert(c.step(60000u, false, false) == LinkStep::None);
+
+    const uint8_t sta[6] = {2, 1, 2, 3, 4, 5}, ap[6] = {6, 7, 8, 9, 10, 11};
+    uint8_t f[96];
+    assert(buildProbeReqFrame(f, sizeof(f), sta, ap, reinterpret_cast<const uint8_t *>("Halo"), 4u, true, 3u) == 40u);
+    assert(f[0] == 0x40u && !memcmp(f + 4, ap, 6) && !memcmp(f + 10, sta, 6) && !memcmp(f + 16, ap, 6) && f[22] == 0x30u);
+    assert(f[24] == 0u && f[25] == 4u && !memcmp(f + 26, "Halo", 4) && f[30] == 1u && f[31] == 8u);
+    assert(buildProbeReqFrame(f, sizeof(f), sta, ap, nullptr, 0u, false, 3u) == 42u && f[26] == 1u && f[36] == 50u);
+    assert(buildProbeReqFrame(f, 39u, sta, ap, reinterpret_cast<const uint8_t *>("Halo"), 4u, true, 3u) == 0u);
+}
+
 int main() {
+    testLinkCheck();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testRestartFeedsAudio();

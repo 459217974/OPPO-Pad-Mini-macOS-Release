@@ -160,7 +160,7 @@ constexpr uint32_t kWmiEvtMgmtTxComp          = 0x00007006u; // wmi_tlv_attach @
 constexpr uint32_t kWmiEvtMgmtTxBundleComp    = 0x00007007u; // WMI_MGMT_TX_BUNDLE_COMPLETION_EVENTID
 constexpr uint32_t kWmiEvtOffchanDataTxComp   = 0x00007009u; // FW 0xc0397790 (MSG[10363])
 constexpr uint32_t kWmiEvtMgmtSrngReap        = 0x0000700eu; // target_if_mgmt_srng_reap_event_handler @ 0x5f96f8
-constexpr uint32_t kWmiEvtRoam                = 0x0000b001u; // wmi_tlv_attach @ 0x101d98 (TLV0 +4 vdev, +8 reason: 1/7=BMISS)
+constexpr uint32_t kWmiEvtRoam                = 0x0000b001u; // wmi_tlv_attach @ 0x101d98 (TLV0 +4 vdev, +8 reason: kRoamReason*)
 constexpr uint32_t kWmiEvtWowWakeupHost       = 0x00013001u; // WMI_WOW_WAKEUP_HOST_EVENTID (linux ath12k wmi.h)
 constexpr uint32_t kWmiEvtResmgrQuota         = 0x00021001u; // WMI_RESMGR_CHAN_TIME_QUOTA_CHANGED_EVENTID, FW 0xc03a0abc
 constexpr uint32_t kWmiEvtUpdateStats         = 0x0001d004u; // wmi_tlv_attach @ 0x10244c (TLV 0x0046 fixed + 240B wmi_pdev_stats)
@@ -1092,6 +1092,107 @@ inline uint32_t buildWmiPdevSetAntennaModeCmd(uint8_t out[0x0c], uint32_t pdevId
     wrLe32(out + 0x04u, pdevId);
     wrLe32(out + 0x08u, (static_cast<uint32_t>(txAntMode) << 16) | static_cast<uint32_t>(rxAntMode));
     return 0x0cu;
+}
+
+// ---- WMI_ROAM_EVENTID (0xb001) and the check of a link whose beacons stopped ----
+// Bits 0-3 of the reason word, as the firmware's callers of its roam event builder (wpss 0xc04422cc) pass them. 1 is a
+// better AP, 3 a weak signal, 4 a suitable AP, 6 a failed roam request, 7 the answer to a roam scan command, 8 a BSS
+// transition request: none of them says that the link is gone.
+constexpr uint32_t kRoamReasonMask       = 0xfu;
+constexpr uint32_t kRoamReasonBeaconMiss = 2u;
+constexpr uint32_t kRoamReasonFailed     = 5u; // a roam failed after the old AP was left
+constexpr uint32_t kRoamReasonDeauth     = 9u;
+inline bool roamMayBeLinkLoss(uint32_t reason) {
+    const uint32_t r = reason & kRoamReasonMask;
+    return r == kRoamReasonBeaconMiss || r == kRoamReasonFailed || r == kRoamReasonDeauth;
+}
+
+// The firmware keeps the peer after a beacon miss and does not pass the AP's beacons to the host, so the host asks the AP
+// itself: a probe request to its address, which the AP acknowledges and answers. mac80211 waits as long per probe
+// (probe_wait_ms), and ath12k gives up after 3 s (ATH12K_CONNECTION_LOSS_HZ).
+constexpr uint32_t kLinkProbes     = 6u;
+constexpr uint32_t kLinkProbeMs    = 500u;
+constexpr uint32_t kLinkAnswers    = 3u;    // the firmware reports again only after beacons came back, so one answer is not the end
+constexpr uint32_t kLinkRecheckMs  = 5000u; // between an answer and the next probe
+constexpr uint32_t kLinkGapMs      = 2000u; // the thread did not run for so long: the probes before that prove nothing
+
+enum class LinkStep : uint32_t { None, Probe, Lost };
+
+// Used by the Wi-Fi worker thread only.
+struct LinkCheck {
+    bool     active = false;
+    uint32_t probes = 0u;  // sent without an answer
+    uint32_t answers = 0u;
+    uint32_t desc[kLinkProbes] = {};
+    uint64_t dueMs = 0u;
+    uint64_t seenMs = 0u;
+
+    void stop() { *this = LinkCheck{}; }
+    void start(uint64_t now) {
+        answers = 0u;
+        if (active) return;
+        stop();
+        active = true;
+        dueMs = seenMs = now;
+    }
+    // `asleep`: the system sleeps; the check starts over when it is awake. `scanning`: the radio is on other channels.
+    LinkStep step(uint64_t now, bool asleep, bool scanning) {
+        if (!active) return LinkStep::None;
+        if (asleep || now - seenMs > kLinkGapMs) {
+            probes = 0u;
+            dueMs = now;
+        }
+        seenMs = now;
+        if (asleep) return LinkStep::None;
+        if (scanning) {
+            if (dueMs < now + kLinkProbeMs) dueMs = now + kLinkProbeMs;
+            return LinkStep::None;
+        }
+        if (now < dueMs) return LinkStep::None;
+        if (probes >= kLinkProbes) {
+            stop();
+            return LinkStep::Lost;
+        }
+        dueMs = now + kLinkProbeMs;
+        return LinkStep::Probe;
+    }
+    // A probe that could not be handed to the firmware does not count.
+    void sent(uint32_t descId) {
+        if (active && probes < kLinkProbes) desc[probes++] = descId;
+    }
+    // A frame from the AP. One that came before the first probe may be older than the beacon miss.
+    void heard(uint64_t now) {
+        if (!active || probes == 0u) return;
+        probes = 0u;
+        if (++answers >= kLinkAnswers) stop();
+        else dueMs = now + kLinkRecheckMs;
+    }
+    void txDone(uint32_t descId, bool acked, uint64_t now) {
+        for (uint32_t i = 0u; acked && i < probes; ++i) {
+            if (desc[i] == descId) return heard(now);
+        }
+    }
+};
+
+// Probe request to one AP.
+inline uint32_t buildProbeReqFrame(uint8_t *out, uint32_t cap, const uint8_t sta[6], const uint8_t bssid[6],
+                                   const uint8_t *ssid, uint8_t ssidLen, bool is5Ghz, uint16_t seqNum) {
+    static const uint8_t k5g[]  = { 1, 8, 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };
+    static const uint8_t k2g[]  = { 1, 8, 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24, 50, 4, 0x30,0x48,0x60,0x6c };
+    const uint32_t rates = is5Ghz ? sizeof(k5g) : sizeof(k2g);
+    const uint32_t total = 26u + ssidLen + rates;
+    if (ssidLen > 32u || cap < total) return 0u;
+    memset(out, 0, total);
+    out[0] = 0x40u;
+    memcpy(out + 4u, bssid, 6u);
+    memcpy(out + 10u, sta, 6u);
+    memcpy(out + 16u, bssid, 6u);
+    const uint16_t seq = static_cast<uint16_t>(seqNum << 4);
+    memcpy(out + 22u, &seq, 2u);
+    out[25] = ssidLen;
+    if (ssidLen) memcpy(out + 26u, ssid, ssidLen);
+    memcpy(out + 26u + ssidLen, is5Ghz ? k5g : k2g, rates);
+    return total;
 }
 
 // ---- 20. WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID (0x13005, send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74, 8 B) ----
