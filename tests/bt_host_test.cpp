@@ -7,6 +7,8 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <vector>
 
 namespace {
@@ -980,6 +982,619 @@ void test_madv_during_conn_wait() {
     assert(find_op(v, 0x2005u) && find_op(v, 0x200au) && e.hw_rand_addr[0] == 0x77u && e.hw_adv_on == 1u);
 }
 
+// Controller model for the paused-radio transactions. It enforces the Core 5.4 Vol 4 Part E rules
+// the engine relies on by itself: 0x2005 (7.8.4) and the Resolving List commands (7.8.38..7.8.44,
+// 7.8.77) are refused with 0x0C while advertising, scanning or initiating, a second connection
+// attempt is refused with 0x0C, and a cancelled one ends with Connection Complete status 0x02.
+constexpr int kLost = -1;    // executed, but the answer never arrives
+constexpr int kIgnored = -2; // neither executed nor answered
+constexpr int kLate = -3;    // executed, answered after the engine stopped waiting
+
+struct ChipModel {
+    struct Peer { uint8_t type; uint8_t addr[6]; uint8_t irk[16]; bool dev_mode; };
+    bool adv = false, scan = false, init = false, res = false, addr_set = false;
+    uint8_t addr[6] = {};
+    std::vector<Peer> peers;
+    size_t cap = 32u;
+    uint32_t cancel_ms = 225u;
+    bool lose_cancel_event = false;
+    std::map<uint16_t, std::deque<int>> faults;  // next answers to an opcode, 0 = normal
+    std::map<uint16_t, int> always;              // answer to every such opcode
+    std::vector<std::vector<uint8_t>> log;
+    std::deque<std::pair<uint32_t, std::vector<uint8_t>>> out;
+
+    int find(const uint8_t *p) const {
+        for (size_t i = 0; i < peers.size(); ++i) {
+            if (peers[i].type == p[0] && memcmp(peers[i].addr, p + 1, 6u) == 0) return (int)i;
+        }
+        return -1;
+    }
+    uint8_t run(const std::vector<uint8_t> &c, uint32_t t) {
+        const uint16_t op = opd_bt_rd16(c.data() + 1u);
+        const bool busy = adv || scan || init;
+        const uint8_t *p = c.data() + 4u;
+        switch (op) {
+        case 0x200au: adv = p[0] != 0u; return 0u;
+        case 0x200cu: scan = p[0] != 0u; return 0u;
+        case 0x2005u:
+            if (busy) return 0x0cu;
+            memcpy(addr, p, 6u);
+            addr_set = true;
+            return 0u;
+        case 0x2006u: return adv ? 0x0cu : 0u;
+        case 0x200du: case 0x2043u:
+            if (init) return 0x0cu;
+            init = true;
+            return 0u;
+        case 0x200eu:
+            if (!init) return 0x0cu;
+            if (lose_cancel_event) init = false;
+            else out.push_back({ t + cancel_ms, { 0x04, 0x3e, 0x07, 0x0a, 0x02, 0, 0, 0, 0, 0 } });
+            return 0u;
+        case 0x202du: if (busy) return 0x0cu; res = p[0] != 0u; return 0u;
+        case 0x2029u: if (busy || res) return 0x0cu; peers.clear(); return 0u;
+        case 0x2028u: {
+            if (busy || res) return 0x0cu;
+            int i = find(p);
+            if (i < 0) return 0x02u;
+            peers.erase(peers.begin() + i);
+            return 0u;
+        }
+        case 0x2027u: {
+            assert(c.size() == 43u);
+            if (busy || res) return 0x0cu;
+            if (find(p) >= 0) return 0x12u;
+            if (peers.size() >= cap) return 0x07u;
+            Peer n{};
+            n.type = p[0];
+            memcpy(n.addr, p + 1, 6u);
+            memcpy(n.irk, p + 7, 16u);
+            for (int k = 0; k < 16; ++k) assert(p[23 + k] == 0u); // no local IRK
+            peers.push_back(n);
+            return 0u;
+        }
+        case 0x204eu: {
+            assert(c.size() == 12u);
+            if (busy || res) return 0x0cu;
+            int i = find(p);
+            if (i < 0) return 0x02u;
+            peers[(size_t)i].dev_mode = p[7] == 1u;
+            return 0u;
+        }
+        case 0x0c03u:
+            adv = scan = init = res = addr_set = false;
+            peers.clear();
+            return 0u;
+        default: return 0u;
+        }
+    }
+    void receive(const std::vector<uint8_t> &c, uint32_t t) {
+        const uint16_t op = opd_bt_rd16(c.data() + 1u);
+        log.push_back(c);
+        int f = 0;
+        auto q = faults.find(op);
+        if (q != faults.end() && !q->second.empty()) {
+            f = q->second.front();
+            q->second.pop_front();
+        } else if (always.count(op)) {
+            f = always[op];
+        }
+        const uint8_t st = (f > 0) ? (uint8_t)f : (f == kIgnored ? (uint8_t)0u : run(c, t));
+        if (f == kLost || f == kIgnored) return;
+        const uint32_t at = t + (f == kLate ? 700u : 1u);
+        if (op == 0x200du || op == 0x2043u) out.push_back({ at, { 0x04, 0x0f, 0x04, st, 0x01, c[1], c[2] } });
+        else out.push_back({ at, { 0x04, 0x0e, 0x04, 0x01, c[1], c[2], st } });
+    }
+};
+
+// The worker loop around the engine: chip packets, host commands unless they are held, tick, send.
+struct Rig {
+    OpdBtEngine e;
+    EmitLog host;
+    ChipModel chip;
+    std::deque<std::vector<uint8_t>> to_send;
+    uint32_t t = 1000u;
+    uint32_t held = 0u, max_held = 0u;
+
+    Rig() {
+        opd_bt_engine_init(&e);
+        opd_bt_rlist_probed(&e, 0, 32u);
+    }
+
+    void step() {
+        for (size_t i = 0; i < chip.out.size();) {
+            if (chip.out[i].first > t) { ++i; continue; }
+            std::vector<uint8_t> p = chip.out[i].second;
+            chip.out.erase(chip.out.begin() + (long)i);
+            if (p[1] == 0x3eu && p[4] == 0x02u) chip.init = false;
+            opd_bt_process_chip_pkt(&e, p.data(), (uint32_t)p.size(), t, EmitLog::emit, &host);
+        }
+        while (!to_send.empty() && !opd_bt_host_cmd_deferred(&e)) {
+            std::vector<uint8_t> p = to_send.front();
+            to_send.pop_front();
+            held = 0u;
+            // The worker stamps host packets a little after the tick's own clock
+            if (opd_bt_process_host_pkt(&e, p.data(), (uint32_t)p.size(), t + 1u, EmitLog::emit, &host)) {
+                chip.receive(p, t);
+            }
+        }
+        opd_bt_engine_tick(&e, t, EmitLog::emit, &host);
+        uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+        uint32_t len = 0u;
+        if (opd_bt_pop_chip_cmd(&e, t, cmd, &len)) chip.receive({ cmd, cmd + len }, t);
+        held = opd_bt_host_cmd_deferred(&e) ? held + 1u : 0u;
+        if (held > max_held) max_held = held;
+        ++t;
+    }
+    void run(uint32_t ms) { while (ms-- > 0u) step(); }
+    void send(std::vector<uint8_t> p) { to_send.push_back(std::move(p)); }
+
+    int host_cc(uint16_t op) const { // status of the last Command Complete the host saw, or -1
+        for (size_t i = host.pkts.size(); i-- > 0u;) {
+            const auto &p = host.pkts[i];
+            if (p[1] == 0x0eu && opd_bt_rd16(p.data() + 4u) == op) return p[6];
+        }
+        return -1;
+    }
+    size_t host_count(uint8_t evt, uint16_t op) const {
+        size_t n = 0u;
+        for (const auto &p : host.pkts) {
+            if (p[1] == evt && opd_bt_rd16(p.data() + (evt == 0x0eu ? 4u : 5u)) == op) n++;
+        }
+        return n;
+    }
+    size_t sent(uint16_t op) const {
+        size_t n = 0u;
+        for (const auto &c : chip.log) n += (opd_bt_rd16(c.data() + 1u) == op) ? 1u : 0u;
+        return n;
+    }
+    std::vector<uint16_t> ops() const {
+        std::vector<uint16_t> v;
+        for (const auto &c : chip.log) v.push_back(opd_bt_rd16(c.data() + 1u));
+        return v;
+    }
+
+    void add_irk(uint8_t tag, uint8_t key = 0u) {
+        std::vector<uint8_t> p = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+        p.insert(p.end(), 16u, key ? key : (uint8_t)(tag ^ 0x80u));
+        p.push_back(0x01u);
+        p.insert(p.end(), 6u, tag);
+        send(p);
+    }
+    void remove_irk(uint8_t tag) {
+        std::vector<uint8_t> p = { 0x01, 0xe9, 0xfc, 8u, 0x03u, 0x01u };
+        p.insert(p.end(), 6u, tag);
+        send(p);
+    }
+    void accept_list(uint8_t tag) {
+        std::vector<uint8_t> p = { 0x01, 0x11, 0x20, 0x07, 0x01u };
+        p.insert(p.end(), 6u, tag);
+        send(p);
+    }
+    // Scan, Multi-Adv slot 1 and an accept-list connection attempt all active, as macOS leaves them
+    void busy_radio() {
+        send({ 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 });
+        send({ 0x01, 0x4b, 0xfd, 0x03, 0x01, 0x01, 0x5a });
+        send({ 0x01, 0x4d, 0xfd, 0x02, 0x01, 0x01 });
+        run(50u);
+        std::vector<uint8_t> conn(58u, 0u);
+        conn[0] = 0x01; conn[1] = 0x43; conn[2] = 0x20; conn[3] = 54u; conn[4] = 0x01;
+        send(conn);
+        run(50u);
+        assert(chip.scan && chip.adv && chip.init && e.le_conn_creating);
+        chip.log.clear();
+        host.pkts.clear();
+    }
+    bool has_peer(uint8_t tag) const {
+        const uint8_t key[7] = { 1u, tag, tag, tag, tag, tag, tag };
+        return chip.find(key) >= 0;
+    }
+    // The property every failure has to keep: nothing is held, a host command reaches the chip
+    // and is answered, and what was paused is running again.
+    void expect_released(bool radio_was_busy) {
+        assert(e.txn.state == OPD_BT_TXN_IDLE && !opd_bt_host_cmd_deferred(&e));
+        assert(max_held <= OPD_BT_TXN_TOTAL_MS + 500u);
+        host.pkts.clear();
+        send({ 0x01, 0x07, 0x20, 0x00 });
+        run(5u);
+        assert(to_send.empty() && host_cc(0x2007u) == 0);
+        if (radio_was_busy) assert(chip.scan && chip.init && chip.adv && e.hw_le_scan_on && e.le_conn_creating);
+        // An entry the chip would only recognize by its private address never stays active
+        for (const auto &p : chip.peers) assert(p.dev_mode || !chip.res);
+    }
+};
+
+void test_rlist_updates() {
+    // 1. One IRK on an idle radio: 0x2027 + 0x204E (Device) + 0x202D(1), nothing leaks to the host
+    Rig r;
+    r.add_irk(0x21u);
+    r.run(20u);
+    assert(r.host.pkts.size() == 1u && r.host_cc(0xfce9u) == 0);
+    assert((r.ops() == std::vector<uint16_t>{ 0x2027u, 0x204eu, 0x202du }));
+    assert(r.has_peer(0x21u) && r.chip.peers[0].irk[0] == 0xa1u && r.chip.peers[0].dev_mode && r.chip.res);
+    // The key stays out of the table `bt vsc` prints
+    assert(r.e.vsc_stats[0].op == 0xfce9u && r.e.vsc_stats[0].first_p4[0] == 0x02u);
+    for (int k = 1; k < 4; ++k) assert(r.e.vsc_stats[0].first_p4[k] == 0u);
+
+    // 2. The same IRK again changes nothing
+    r.chip.log.clear();
+    r.add_irk(0x21u);
+    r.run(100u);
+    assert(r.chip.log.empty());
+
+    // 3. Everything active: cancel, pause, update, resume, and the host notices none of it
+    r.busy_radio();
+    r.add_irk(0x22u);
+    r.run(600u);
+    assert((r.ops() == std::vector<uint16_t>{ 0x200eu, 0x200au, 0x200cu, 0x202du, 0x2027u, 0x204eu, 0x202du,
+                                              0x200cu, 0x2043u, 0x2006u, 0x2008u, 0x200au }));
+    assert(r.host.pkts.size() == 1u && r.has_peer(0x22u) && r.chip.res && r.e.txn_fails == 0u);
+    r.expect_released(true);
+
+    // 4. A real connection wins the race against the cancel: it is reported and not repeated
+    r.chip.log.clear();
+    r.host.pkts.clear();
+    r.chip.faults[0x200eu] = { 0x0c };
+    r.remove_irk(0x22u);
+    while (r.sent(0x200eu) == 0u) r.step();
+    r.chip.init = false;
+    r.chip.out.push_front({ r.t, { 0x04, 0x3e, 0x07, 0x0a, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00 } });
+    r.run(1500u);
+    assert(r.host.pkts.size() == 2u && r.host.pkts[1][1] == 0x3eu && r.host.pkts[1][4] == 0x00u);
+    assert(r.sent(0x2043u) == 0u && !r.chip.init && !r.has_peer(0x22u) && r.chip.scan);
+
+    // 5. Clear empties the chip and turns resolution off; so does a reset for the engine's copy
+    r.send({ 0x01, 0xe9, 0xfc, 1u, 0x04u });
+    r.run(100u);
+    assert(r.chip.peers.empty() && !r.chip.res && r.e.hw_res_en == 0u);
+    r.add_irk(0x23u);
+    r.run(100u);
+    assert(r.has_peer(0x23u));
+    r.send({ 0x01, 0x03, 0x0c, 0x00 });
+    r.run(100u);
+    assert(r.chip.peers.empty() && opd_bt_hw_rlist_count(&r.e) == 0u && r.e.hw_res_en == 0u);
+
+    // 6. More peers than one batch: the host gets its turn in between, and all arrive
+    Rig m;
+    m.busy_radio();
+    for (uint8_t i = 1u; i <= 20u; ++i) m.add_irk(i);
+    m.run(3000u);
+    assert(m.chip.peers.size() == 20u && m.chip.res && m.sent(0x2043u) == 3u);
+    m.expect_released(true);
+
+    // 7. `bt rlist 0` empties the chip list and stays off; `bt rlist 1` brings it back
+    opd_bt_rlist_set_enabled(&m.e, false, m.t);
+    m.run(1000u);
+    assert(m.chip.peers.empty() && !m.chip.res);
+    m.add_irk(0x30u);
+    m.run(500u);
+    assert(m.chip.peers.empty());
+    m.expect_released(true);
+    opd_bt_rlist_set_enabled(&m.e, true, m.t);
+    m.run(3000u);
+    assert(m.chip.peers.size() == 21u && m.chip.res);
+}
+
+void test_rlist_selection() {
+    // Size query: capped, unsupported, or unanswered
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    opd_bt_rlist_probed(&e, 0, 200u);
+    assert(e.rlist_supported == 1u && e.hw_rlist_cap == OPD_BT_RLIST_MAX);
+    opd_bt_rlist_probed(&e, 0x01, 0u);
+    assert(e.rlist_supported == 0u);
+    opd_bt_rlist_probed(&e, -1, 0u);
+    assert(e.rlist_supported == 1u && e.hw_rlist_cap == 8u);
+
+    // A chip with two places: newest first
+    Rig r;
+    r.chip.cap = 2u;
+    opd_bt_rlist_probed(&r.e, 0, 2u);
+    r.add_irk(0x01u);
+    r.add_irk(0x02u);
+    r.run(100u);
+    assert(r.has_peer(0x01u) && r.has_peer(0x02u));
+    // With a connection pending, a peer that is not waited for does not interrupt it
+    r.accept_list(0x01u);
+    r.busy_radio();
+    r.add_irk(0x03u);
+    r.run(500u);
+    assert(r.sent(0x200eu) == 0u && r.has_peer(0x01u) && r.has_peer(0x02u));
+    // An accept-listed one does, and replaces the one that is not
+    r.accept_list(0x03u);
+    r.run(1000u);
+    assert(r.has_peer(0x01u) && r.has_peer(0x03u) && !r.has_peer(0x02u));
+    r.expect_released(true);
+
+    // The chip holds fewer entries than it said: 0x07 lowers the limit, the rest works
+    Rig c;
+    c.chip.cap = 3u;
+    for (uint8_t i = 1u; i <= 6u; ++i) c.add_irk(i);
+    c.run(500u);
+    assert(c.chip.peers.size() == 3u && c.e.hw_rlist_cap == 3u && c.chip.res);
+    c.expect_released(false);
+
+    // One refused entry does not keep the others out
+    Rig b;
+    b.chip.faults[0x2027u] = { 0x12 };
+    b.add_irk(0x01u);
+    b.add_irk(0x02u);
+    b.run(500u);
+    assert(b.chip.peers.size() == 1u && b.chip.res && b.sent(0x2027u) == 2u);
+}
+
+void test_rlist_failures_release_host() {
+    // Unsupported, disallowed or out of memory in the middle of a batch of 20
+    for (int st : { 0x01, 0x07, 0x0c, 0x11, 0x1f, kLost, kIgnored }) {
+        Rig r;
+        r.busy_radio();
+        r.chip.faults[0x2027u] = { 0, 0, 0, st };
+        for (uint8_t i = 1u; i <= 20u; ++i) r.add_irk(i);
+        r.run(15000u);
+        r.expect_released(true);
+        if (st == 0x0c || st < 0) assert(r.chip.peers.size() == 20u && r.chip.res); // recovers
+        if (st == 0x01 || st == 0x11) assert(r.e.rlist_supported == 0u);
+    }
+    // Every command of the transaction failing once, then for good
+    for (uint16_t op : { 0x2027u, 0x2028u, 0x2029u, 0x202du, 0x204eu, 0x200au }) {
+        for (int st : { 0x01, 0x07, 0x0c, 0x11, 0x1f, kLost, kIgnored, kLate }) {
+            for (bool forever : { false, true }) {
+                Rig r;
+                r.add_irk(0x01u);
+                r.add_irk(0x02u);
+                r.run(100u);
+                r.busy_radio();
+                if (forever) r.chip.always[op] = st;
+                else r.chip.faults[op] = { st };
+                r.add_irk(0x03u);
+                r.add_irk(0x02u, 0x77u); // changed key: remove and add again
+                r.run(12000u);
+                const size_t tries = r.sent(op);
+                r.run(5000u);
+                if (op != 0x200au) assert(r.sent(op) <= tries); // it gives up
+                r.chip.always.clear();
+                r.run(3000u);
+                // The host only sees the answers to its own two commands
+                assert(r.host.pkts.size() == 2u && r.host_count(0x0eu, 0xfce9u) == 2u);
+                r.expect_released(true);
+            }
+        }
+    }
+
+    // Four failed updates in a row stop it; a new 0xFCE9 starts it again
+    Rig f;
+    f.busy_radio();
+    f.chip.always[0x2027u] = 0x0c;
+    f.add_irk(0x01u);
+    f.run(10000u);
+    assert(f.sent(0x2027u) == OPD_BT_RLIST_MAX_ERR && f.e.rlist_dirty == 0u);
+    f.expect_released(true);
+    f.chip.always.clear();
+    f.add_irk(0x02u);
+    f.run(1000u);
+    assert(f.has_peer(0x01u) && f.has_peer(0x02u) && f.chip.res);
+
+    // 0x204E refused in any way: the entry just added comes out again
+    for (int st : { 0x01, 0x02, 0x0c, 0x11, 0x12, kIgnored }) {
+        Rig p;
+        p.add_irk(0x01u);
+        p.run(100u);
+        p.busy_radio();
+        p.chip.faults[0x204eu] = { st };
+        p.add_irk(0x02u);
+        p.run(3000u);
+        assert(!p.has_peer(0x02u));
+        if (st == 0x01 || st == 0x11) {
+            // No entry can get Device Privacy Mode: the whole list goes
+            assert(p.chip.peers.empty() && !p.chip.res && p.sent(0x2029u) == 1u);
+        } else {
+            const std::vector<uint8_t> *rem = find_op(p.chip.log, 0x2028u);
+            assert(rem && (*rem)[5] == 0x02u && p.has_peer(0x01u) && p.chip.res);
+        }
+        p.expect_released(true);
+    }
+
+    // And if it cannot be taken out either, resolution stays off: nobody is locked out
+    Rig n;
+    n.busy_radio();
+    n.chip.always[0x204eu] = 0x0c;
+    n.chip.always[0x2028u] = 0x0c;
+    n.add_irk(0x02u);
+    n.run(12000u);
+    assert(n.has_peer(0x02u) && !n.chip.peers[0].dev_mode && !n.chip.res);
+    n.expect_released(true);
+
+    // The cancel's event is lost, or its answer, or the chip ignores it: the connection attempt is
+    // sent again, or found still running, and the host never hears of a cancel
+    for (int mode = 0; mode < 3; ++mode) {
+        Rig c;
+        c.busy_radio();
+        if (mode == 0) c.chip.lose_cancel_event = true;
+        if (mode == 1) c.chip.faults[0x200eu] = { kLost };
+        if (mode == 2) c.chip.faults[0x200eu] = { kIgnored };
+        c.add_irk(0x01u);
+        c.run(1200u);
+        assert(c.sent(0x2043u) == 1u);
+        c.chip.lose_cancel_event = false;
+        c.run(4000u);
+        assert(c.has_peer(0x01u) && c.host_count(0x0fu, 0x2043u) == 0u);
+        for (const auto &p : c.host.pkts) assert(p[1] != 0x3eu);
+        c.expect_released(true);
+    }
+    // The event comes long after the transaction gave up: still ours, the attempt is sent again
+    Rig l;
+    l.busy_radio();
+    l.chip.faults[0x200eu] = { kIgnored };
+    l.add_irk(0x01u);
+    l.run(1090u);
+    assert(l.e.txn.state == OPD_BT_TXN_IDLE && l.e.txn.cancel_owed == 1u && l.e.le_conn_creating);
+    l.e.rlist_dirty = 0u;
+    l.chip.init = false;
+    l.chip.out.push_back({ l.t, { 0x04, 0x3e, 0x07, 0x0a, 0x02, 0, 0, 0, 0, 0 } });
+    l.run(1100u);
+    for (const auto &p : l.host.pkts) assert(p[1] != 0x3eu);
+    l.expect_released(true);
+
+    // Resuming fails at first: scanning and the connection attempt are taken up again later
+    for (int st : { 0x0c, 0x1f, kIgnored }) {
+        Rig s;
+        s.busy_radio();
+        s.chip.faults[0x200cu] = { 0, st, st };
+        s.chip.faults[0x2043u] = { 0x1f, kIgnored };
+        s.add_irk(0x01u);
+        s.run(6000u);
+        assert(s.has_peer(0x01u));
+        s.expect_released(true);
+    }
+    // Pausing the scan fails for good: the update is given up, the scan stays
+    for (int st : { 0x0c, 0x1f, kIgnored }) {
+        Rig s;
+        s.busy_radio();
+        s.chip.always[0x200cu] = st;
+        s.add_irk(0x01u);
+        s.run(20000u);
+        assert(!s.has_peer(0x01u) && s.e.rlist_dirty == 0u);
+        s.chip.always.clear();
+        s.run(1500u);
+        s.expect_released(true);
+    }
+    // Without a scan or a connection attempt from the host, none is started
+    Rig q;
+    q.chip.faults[0x2027u] = { 0x0c, kLost };
+    q.add_irk(0x01u);
+    q.run(5000u);
+    assert(q.has_peer(0x01u) && !q.chip.scan && !q.chip.init && !q.chip.adv);
+    // The host's own legacy advertising comes back as well
+    q.send({ 0x01, 0x0a, 0x20, 0x01, 0x01 });
+    q.run(10u);
+    q.add_irk(0x02u);
+    q.run(100u);
+    assert(q.has_peer(0x02u) && q.chip.adv);
+}
+
+void test_host_rand_addr_deferral() {
+    const std::vector<uint8_t> set = { 0x01, 0x05, 0x20, 0x06, 1, 2, 3, 4, 5, 0xc6 };
+
+    // 1. Idle radio: straight through, and only the chip's answer makes the address valid
+    Rig r;
+    r.chip.faults[0x2005u] = { 0x0c };
+    r.send(set);
+    r.run(5u);
+    assert(r.sent(0x2005u) == 1u && r.host_cc(0x2005u) == 0x0c && !r.e.hw_rand_addr_valid);
+    r.send(set);
+    r.run(5u);
+    assert(r.host_cc(0x2005u) == 0 && r.e.hw_rand_addr_valid && r.e.hw_rand_addr[0] == 1u);
+
+    // 2. 0x200E directly followed by 0x2005 while scanning and advertising: it waits for the event
+    Rig c;
+    c.busy_radio();
+    c.send({ 0x01, 0x0e, 0x20, 0x00 });
+    c.send(set);
+    c.send({ 0x01, 0x07, 0x20, 0x00 }); // stays behind the 0x2005
+    c.run(200u);
+    assert(c.sent(0x2005u) == 0u && c.host_cc(0x2005u) == -1 && c.sent(0x2007u) == 0u);
+    c.run(100u);
+    assert(c.sent(0x2005u) == 1u && c.host_cc(0x2005u) == 0 && c.host_cc(0x2007u) == 0);
+    assert(c.host_count(0x0eu, 0x2005u) == 1u && c.host_count(0x0eu, 0x200eu) == 1u);
+    assert(c.chip.addr[0] == 1u && c.chip.scan && !c.chip.init);
+    assert(!c.chip.adv); // the host gets time to use its address before a slot takes over
+    std::vector<uint8_t> again(58u, 0u);
+    again[0] = 0x01; again[1] = 0x43; again[2] = 0x20; again[3] = 54u;
+    c.send(again);
+    c.run(20u);
+    assert(c.chip.init && c.chip.addr[0] == 1u && c.chip.adv);
+    c.expect_released(true);
+
+    // 3. Connection pending and not cancelled: the chip's refusal reaches the host at once
+    Rig p;
+    p.busy_radio();
+    p.send(set);
+    p.run(5u);
+    assert(p.host_cc(0x2005u) == 0x0c && p.sent(0x200eu) == 0u);
+    p.expect_released(true);
+
+    // 4. Refused or unanswered: at most three tries, exactly one answer to the host
+    for (int st : { 0x0c, 0x1f, kLost, kIgnored }) {
+        for (int times : { 1, 9 }) {
+            Rig f;
+            f.send({ 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 });
+            f.run(10u);
+            for (int k = 0; k < times; ++k) f.chip.faults[0x2005u].push_back(st);
+            f.send(set);
+            f.run(4000u);
+            assert(f.sent(0x2005u) <= OPD_BT_TXN_TRIES && f.host_count(0x0eu, 0x2005u) == 1u);
+            const bool ok = (times == 1 && st != 0x1f);
+            assert((f.host_cc(0x2005u) == 0) == ok && (f.e.hw_rand_addr_valid != 0u) == ok);
+            assert(f.chip.scan);
+            f.expect_released(false);
+        }
+    }
+
+    // 5. The scan cannot be paused, or the host's cancel never completes
+    for (int st : { 0x0c, 0x1f, kIgnored }) {
+        Rig s;
+        s.send({ 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 });
+        s.run(10u);
+        s.chip.always[0x200cu] = st;
+        s.send(set);
+        s.run(4000u);
+        assert(s.sent(0x2005u) == 0u && s.host_cc(0x2005u) == 0x0c && s.host_count(0x0eu, 0x2005u) == 1u);
+        s.chip.always.clear();
+        s.run(1500u);
+        assert(s.chip.scan);
+        s.expect_released(false);
+    }
+    Rig l;
+    l.busy_radio();
+    l.chip.lose_cancel_event = true;
+    l.send({ 0x01, 0x0e, 0x20, 0x00 });
+    l.send(set);
+    l.run(700u);
+    assert(l.host_cc(0x2005u) == 0 && l.chip.scan);
+    l.expect_released(false);
+
+    // 6. `bt rlist 0`: passed on as it is
+    Rig d;
+    opd_bt_rlist_set_enabled(&d.e, false, d.t);
+    d.send({ 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 });
+    d.run(10u);
+    d.send(set);
+    d.run(5u);
+    assert(d.host_cc(0x2005u) == 0x0c && d.sent(0x200cu) == 1u);
+}
+
+// Random answers to everything, with the host busy at the same time. kLate is left out: when the
+// same opcode is sent again before the old answer arrives, HCI cannot tell the two answers apart.
+void test_txn_random_faults() {
+    uint32_t seed = 1u;
+    auto rnd = [&seed](uint32_t n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
+    const uint16_t ops[] = { 0x2005u, 0x200cu, 0x200eu, 0x2027u, 0x2028u, 0x2029u, 0x202du, 0x204eu, 0x2043u };
+    const int sts[] = { 0, 0x01, 0x07, 0x0c, 0x12, kLost, kIgnored };
+    for (int round = 0; round < 150; ++round) {
+        Rig r;
+        r.t = 0xffffffffu - rnd(20000u); // the millisecond counter wraps
+        const bool busy = rnd(2u) != 0u;
+        if (busy) r.busy_radio();
+        for (int k = 0; k < 40; ++k) {
+            const uint16_t op = ops[rnd(9u)];
+            const int st = sts[rnd(7u)];
+            // 0x0C for 0x2043 means "already initiating": only the model itself can say that truthfully
+            if (op != 0x2043u || st != 0x0c) r.chip.faults[op].push_back(st);
+            if (rnd(2u)) r.add_irk((uint8_t)(1u + rnd(12u)), (uint8_t)(1u + rnd(3u)));
+            if (rnd(4u) == 0u) r.remove_irk((uint8_t)(1u + rnd(12u)));
+            if (rnd(6u) == 0u) r.send({ 0x01, 0x05, 0x20, 0x06, 1, 2, 3, 4, 5, 0xc6 });
+            r.run(rnd(400u));
+        }
+        r.chip.faults.clear();
+        r.run(20000u);
+        assert(r.to_send.empty());
+        r.expect_released(busy);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -996,6 +1611,11 @@ int main() {
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
     test_madv_during_conn_wait();
+    test_rlist_updates();
+    test_rlist_selection();
+    test_rlist_failures_release_host();
+    test_host_rand_addr_deferral();
+    test_txn_random_faults();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }
