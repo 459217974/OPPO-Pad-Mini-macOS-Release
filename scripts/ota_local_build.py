@@ -58,7 +58,6 @@ DEFAULT_IPSW_URL = (
     "UniversalMac_27.3_26C5035r_Restore.ipsw"
 )
 DEFAULT_KERNELCACHE_PIN = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
-DEFAULT_KERNELCACHE_ENTRY = "kernelcache.release.mac17j"
 PAYLOAD_FILES = (
     "kernel.macho",
     "kernel.macho.adt",
@@ -505,18 +504,33 @@ def fetch_apple_kernelcache(
     if bm_ent is None:
         raise RuntimeError("BuildManifest.plist not found in IPSW")
     manifest = plistlib.loads(fetch_entry(bm_ent))
+    # Match the same k114cap Erase profile as build_shngroot.py. The
+    # BuildManifest supplies the member path, independent of the pin value.
     kc_relpath = None
-    if expected_sha256.lower() == DEFAULT_KERNELCACHE_PIN:
-        # The UniversalMac IPSW has multiple hardware identities. Issue #78
-        # confirms the OPD2515 pin belongs to mac17j, not the first mac14j.
-        kc_relpath = DEFAULT_KERNELCACHE_ENTRY
-    else:
-        # Retain manifest-based selection for callers supplying a custom pin.
-        for ident in manifest.get("BuildIdentities", []):
-            kc = ident.get("Manifest", {}).get("KernelCache", {}).get("Info", {}).get("Path")
-            if kc:
-                kc_relpath = kc
-                break
+    first_path = None
+    for ident in manifest.get("BuildIdentities", []):
+        path = ident.get("Manifest", {}).get("KernelCache", {}).get("Info", {}).get("Path")
+        first_path = first_path or path
+        info = ident.get("Info", {})
+        if info.get("DeviceClass") != "k114cap" or info.get("RestoreBehavior") != "Erase":
+            continue
+        chip = ident.get("ApChipID")
+        board = ident.get("ApBoardID")
+        try:
+            chip = int(chip, 16) if isinstance(chip, str) else chip
+            board = int(board, 16) if isinstance(board, str) else board
+        except ValueError:
+            continue
+        if chip == 0x6050 and board == 0x04:
+            if not path:
+                raise RuntimeError("OPD2515 k114cap Erase identity has no KernelCache path")
+            kc_relpath = path
+            break
+    if kc_relpath is None:
+        if expected_sha256.lower() == DEFAULT_KERNELCACHE_PIN:
+            raise RuntimeError("No OPD2515 k114cap Erase BuildIdentity found for the default KernelCache pin")
+        # Preserve explicit alternate profiles and single-identity fixtures.
+        kc_relpath = first_path
     if not kc_relpath:
         kc_ent = next((e for e in entries if e["name"].startswith("kernelcache.release.")), None)
     else:
