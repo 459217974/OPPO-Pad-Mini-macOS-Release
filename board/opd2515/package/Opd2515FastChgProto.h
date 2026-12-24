@@ -1208,6 +1208,38 @@ struct PdSelection {
     uint16_t fixedMaxMa;
 };
 
+// A computer with USB-PD. The firmware takes 500 mA there although the port offers more at 5 V, and gives the battery about
+// 340 mA. The stock limit for PD at 5 V is 2 A (pd-iclmax-ma).
+constexpr uint32_t kHostMinMa = 500u;
+constexpr uint32_t kPdHostMaxMa = 2000u;
+static inline uint32_t pdHostOfferMa(const uint32_t *pdos, uint32_t count) {
+    uint32_t ma = 0u;
+    for (uint32_t i = 0u; pdos && i < count && i < kPpsMaxPdos; ++i) {
+        if (pdos[i] == 0u) continue;
+        const PdoInfo p = decodePdo(pdos[i]);
+        if (p.type == 0u && p.maxMv == 5000u && p.maxMa > ma) ma = p.maxMa;
+    }
+    return ma;
+}
+
+// The input limit to write, uA, or 0 for none. `cur` is what the firmware reports, 0 when the input was turned off on
+// purpose, and `last` what this driver wrote here. A read-back between 500 mA and `last` is the adapter-limited value and
+// gets no second write.
+static inline int32_t pdHostIclPlan(int32_t cur, uint32_t offerMa, int32_t last) {
+    if (cur <= 0 || offerMa == 0u) return 0;
+    const uint32_t offer = (offerMa < kHostMinMa) ? kHostMinMa : offerMa;
+    const int32_t want = static_cast<int32_t>((offer > kPdHostMaxMa ? kPdHostMaxMa : offer) * 1000u);
+    if (cur > static_cast<int32_t>(offer * 1000u)) return want;
+    if (cur >= want || (last == want && cur > static_cast<int32_t>(kHostMinMa * 1000u))) return 0;
+    return want;
+}
+
+// Battery current for a computer port, uA, from fccmax-ma-lv; 0 leaves it alone. Above 39 C computeBuckThermalLimit() sets it.
+static inline int32_t pdHostFccUa(int32_t batCentiC) {
+    if (batCentiC < 0 || batCentiC > 3900) return 0;
+    return (batCentiC < 500) ? 700000 : 2200000;
+}
+
 static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], uint32_t count) {
     PdSelection sel = {};
     sel.fixedMv = 5000u;

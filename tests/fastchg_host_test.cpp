@@ -521,7 +521,35 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
 }
 
+static void testPdHostIcl() {
+    const uint32_t mac[1] = { 0x2f01912cu };              // 5 V, 3 A
+    const uint32_t half[2] = { 0x2f019096u, 0x0002d12cu }; // 5 V 1.5 A, 9 V 3 A
+    const uint32_t hvOnly[1] = { 0x0002d12cu };
+    assert(pdHostOfferMa(mac, 1u) == 3000u && pdHostOfferMa(half, 2u) == 1500u);
+    assert(pdHostOfferMa(hvOnly, 1u) == 0u && pdHostOfferMa(mac, 0u) == 0u && pdHostOfferMa(nullptr, 1u) == 0u);
+
+    assert(pdHostIclPlan(500000, 3000u, 0) == 2000000);
+    assert(pdHostIclPlan(500000, 1500u, 0) == 1500000);
+    assert(pdHostIclPlan(500000, 500u, 0) == 0);
+    assert(pdHostIclPlan(500000, 100u, 0) == 0);           // every computer port gives 500 mA
+    assert(pdHostIclPlan(2000000, 3000u, 2000000) == 0);
+    assert(pdHostIclPlan(3000000, 3000u, 0) == 0);         // the firmware's own limit, which the port covers
+    assert(pdHostIclPlan(1800000, 3000u, 2000000) == 0);   // read back as the adapter-limited value
+    assert(pdHostIclPlan(500000, 3000u, 2000000) == 2000000); // the firmware reset it
+    assert(pdHostIclPlan(1500000, 3000u, 1500000) == 2000000);
+    assert(pdHostIclPlan(0, 3000u, 0) == 0);               // the input was turned off
+    assert(pdHostIclPlan(-1, 3000u, 0) == 0);
+    // Less than before, whoever wrote the limit.
+    assert(pdHostIclPlan(2000000, 1500u, 2000000) == 1500000 && pdHostIclPlan(2000000, 1500u, 0) == 1500000);
+    assert(pdHostIclPlan(2000000, 500u, 2000000) == 500000 && pdHostIclPlan(2000000, 100u, 0) == 500000);
+    assert(pdHostIclPlan(2000000, 0u, 2000000) == 0);      // no 5 V entry read
+
+    assert(pdHostFccUa(-1) == 0 && pdHostFccUa(0) == 700000 && pdHostFccUa(499) == 700000);
+    assert(pdHostFccUa(500) == 2200000 && pdHostFccUa(3900) == 2200000 && pdHostFccUa(3901) == 0);
+}
+
 int main(void) {
+    testPdHostIcl();
     testSoccpFramingAndPdo();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();

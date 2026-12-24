@@ -293,6 +293,8 @@ struct FastChgState {
     uint32_t ppsReqMv = 0u;
     uint32_t ppsReqMa = 0u;
     int32_t lastAppliedIclUa = -1;
+    uint32_t hostIclWait = 0u; // worker loops until the next applyPdHostLimits()
+    int32_t hostIclUa = 0;     // input limit written for a computer; kept until another port type is seen
     int32_t lastLoggedP12 = -9999;
     int32_t lastLoggedP67 = -9999;
     PdSelection pdSel = {};
@@ -1496,8 +1498,53 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTem
     }
 }
 
+// Once per plug and then every 30 s, since a computer offers less when it shares its power with other ports.
+__attribute__((noinline))
+void applyPdHostLimits(bool tempValid, int32_t batCentiC) {
+    if (gFc.hostIclWait != 0u) {
+        --gFc.hostIclWait;
+        return;
+    }
+    gFc.hostIclWait = 60u;
+    int32_t cur = 0;
+    uint32_t cnt = 0u, vmax = 0u, imax = 0u;
+    if (!fetchPdosFresh(gFc.pdoBuf, &cnt, &vmax, &imax) || !fetchSoccpPropRo(kPropIclOrSusp, &cur)) return;
+    const int32_t want = pdHostIclPlan(cur, pdHostOfferMa(gFc.pdoBuf, cnt), gFc.hostIclUa);
+    if (want != 0) {
+        int32_t sres = -1;
+        const int rc = sendSoccpSetSync(kPropIclOrSusp, want, &sres, nullptr);
+        gFc.hostIclUa = want;
+        gFc.lastAppliedIclUa = -1;
+        traceAppendLine("PD host icl: %d -> %duA rc=%d res=%d", cur, want, rc, sres);
+    }
+    const int32_t fcc = tempValid && !gFc.buckThermCapped ? pdHostFccUa(batCentiC) : 0;
+    if (fcc != 0 && fcc != gFc.lastBuckFccUa) {
+        int32_t sres = -1;
+        const int rc = sendSoccpSetSync(kPropFcc, fcc, &sres, nullptr);
+        if (rc == 0 && sres == 0) gFc.lastBuckFccUa = fcc;
+        traceAppendLine("PD host fcc: %duA t=%d rc=%d res=%d", fcc, batCentiC, rc, sres);
+    }
+}
+
+// The limit written for a computer must not stay on a weaker port. A wall charger gets its own limit.
+__attribute__((noinline))
+void dropPdHostLimits(bool lower) {
+    gFc.hostIclWait = 0u;
+    if (gFc.hostIclUa == 0) return;
+    int32_t cur = 0;
+    if (lower && fetchSoccpPropRo(kPropIclOrSusp, &cur) && cur > static_cast<int32_t>(kHostMinMa * 1000u)) {
+        int32_t sres = -1;
+        const int rc = sendSoccpSetSync(kPropIclOrSusp, static_cast<int32_t>(kHostMinMa * 1000u), &sres, nullptr);
+        traceAppendLine("host icl: %d -> %uuA rc=%d res=%d", cur, kHostMinMa * 1000u, rc, sres);
+        if (rc != 0 || sres != 0) return;
+    }
+    gFc.hostIclUa = 0;
+    gFc.lastAppliedIclUa = -1;
+}
+
 __attribute__((noinline))
 void resetPerPlugState() {
+    gFc.hostIclWait = 0u;
     gFc.buckThermCapped = false;
     gFc.lastBuckFccUa = -1;
     gFc.lastBuckFvMv = -1;
@@ -1540,6 +1587,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
             const uint32_t ctype = mapChargerType(ok7 ? static_cast<uint32_t>(p7) : 0u,
                                                   ok8 ? static_cast<uint32_t>(p8) : 0u);
             const bool wallOk = isConfirmedWallCharger(ok7, ctype);
+            if (ok7 && ctype != 0u && ctype != kChgTypePdSdp) dropPdHostLimits(!wallOk);
 
             if (wallOk && isPdChargerType(ctype)) {
                 const bool ok121 = fetchSoccpPropRo(kPropPdSvooc, &p121);
@@ -1592,6 +1640,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
             } else {
                 // Non-PD path: SuperVOOC on DCP/wall chargers + buck thermal cap
                 applyBuckThermalCap(tOk, effTemp, screenOn);
+                if (ok7 && ctype == kChgTypePdSdp) applyPdHostLimits(tOk, effTemp);
                 if (wallOk && gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true);
                     if (rej == kSafeOk) {
@@ -1622,6 +1671,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
     if (__atomic_load_n(&gFc.hwTouched, __ATOMIC_ACQUIRE)) {
         safeTeardownSession("worker-exit");
     }
+    dropPdHostLimits(true);
     if (__atomic_exchange_n(&gFc.pdOverrideMv, 0u, __ATOMIC_ACQ_REL) != 0u ||
         __atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
         (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
