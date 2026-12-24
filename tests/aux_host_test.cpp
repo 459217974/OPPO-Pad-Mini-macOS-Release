@@ -779,13 +779,13 @@ void testEndOfCharge() {
         assert(s.fv == 4490 && s.st.fvTrimMv == 0 && s.off == 0u);
     }
     const struct { int32_t mv, ma; bool inputValid; int32_t inputMa, limitMa; unsigned polls; bool full; } f[] = {
-        { 4441, 401, true, 1599, 2000, 5u, false }, { 4441, 401, true, 1599, 2000, 6u, true },
+        { 4441, 401, true, 1299, 2000, 5u, false }, { 4441, 401, true, 1299, 2000, 6u, true },
         { 4441, 1, true, 100, 2000, 6u, true }, { 4440, 401, true, 900, 2000, 100u, false },
         { 4441, 402, true, 900, 2000, 100u, false }, { 4441, 0, true, 100, 2000, 10u, false },
         { 4441, 0, true, 100, 2000, 11u, true }, { 4441, -50, true, 900, 2000, 100u, false },
-        { 4441, 300, true, 1600, 2000, 100u, false },  // the load takes all of the input
-        { 4441, 300, true, 400, 500, 100u, false }, { 4441, 40, true, 399, 500, 6u, true },
-        { 4441, 300, true, 900, 0, 100u, false }, { 4441, 40, true, 399, 0, 6u, true }, // the limit is not known
+        { 4441, 300, true, 1300, 2000, 100u, false },  // the load takes all of the input
+        { 4441, 300, true, 325, 500, 100u, false }, { 4441, 40, true, 324, 500, 6u, true },
+        { 4441, 300, true, 900, 0, 100u, false }, { 4441, 40, true, 324, 0, 6u, true }, // the limit is not known
         { 4441, 40, false, 0, 2000, 100u, false },     // the input current is not known
     };
     for (const auto &r : f) {

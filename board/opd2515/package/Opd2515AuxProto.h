@@ -186,7 +186,8 @@ constexpr int32_t  kFvHardMv           = 18;      // hw-fv-inc-mv
 constexpr int32_t  kFullMa             = 401;     // iterm-ma
 constexpr uint32_t kFvRefusedMs        = 60000u;
 constexpr int32_t  kInputLimitMinMa    = 500;     // assumed while the input limit is not known
-constexpr int32_t  kInputRoomPct       = 80;      // from here on the load may be what keeps the battery current small
+constexpr int32_t  kInputRoomPct       = 65;      // from here on the load may be what keeps the battery current small; a
+                                                  // loaded adapter stays at 79 % of a 2 A limit
 
 struct ChargeCounts { uint8_t over, hard, full, idle; };
 static inline ChargeCounts chargeCountsNeeded(bool asleep) {
