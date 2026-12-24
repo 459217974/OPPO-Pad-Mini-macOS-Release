@@ -6,7 +6,7 @@
 
 #include <cassert>
 #include <cstdio>
-#include <string>
+#include <cstdlib>
 #include <cstring>
 
 using namespace opd2515_awdl;
@@ -1075,7 +1075,8 @@ struct FakeRadio {
     uint64_t tsfUs() { assert(!locked); return 1000000000ULL + us; }
     bool room() { assert(!locked); return roomy; }
     void free(uint8_t *) { assert(!locked); ++freed; }
-    bool sendRing(const uint8_t *f, uint32_t) { assert(!locked); ++ring; lastByte = f[0]; return sendOk; }
+    bool ringPeer(const uint8_t *) { return false; }
+    bool sendRing(const uint8_t *f, uint32_t, uint32_t *) { assert(!locked); ++ring; lastByte = f[0]; return sendOk; }
     bool hears(uint64_t t) const {
         return st->isPeerOnChanNow(dst, 1000000000ULL + t, 149u, 0u) && (t / 1000u) % 200u >= awayMs;
     }
@@ -1445,72 +1446,6 @@ void test_unicast_meter() {
     }
 }
 
-// Records the commands: 'a' and 'A' turn adaptive scheduling off and on, 's' sets shares.
-struct FakeQuotaIo {
-    char     log[8] = {};
-    uint32_t n = 0u, mhzA = 0u, percentA = 0u, mhzB = 0u;
-    char     fail = 0; // this command cannot be sent
-    bool put(char c) { assert(n < sizeof(log) - 1u); log[n++] = c; return c != fail; }
-    bool adaptive(bool on) { return put(on ? 'A' : 'a'); }
-    bool shares(uint32_t a, uint32_t p, uint32_t b) { mhzA = a; percentA = p; mhzB = b; return put('s'); }
-};
-
-void test_channel_quota() {
-    AwdlQuota q{};
-    FakeQuotaIo io{};
-    // One round of the worker; the commands it sent.
-    const auto round = [&](bool cross, uint32_t sta, uint32_t awdl, bool sending, uint64_t ms, char fail = 0) {
-        io = FakeQuotaIo{};
-        io.fail = fail;
-        const auto step = q.next(cross, sta, awdl, sending, ms);
-        const bool ok = q.apply(step, ms, io);
-        assert(ok == (step == AwdlQuota::kKeep || fail == 0));
-        return std::string(io.log);
-    };
-    assert(AwdlQuota::valid(0u) && AwdlQuota::valid(20u) && AwdlQuota::valid(80u));
-    assert(!AwdlQuota::valid(19u) && !AwdlQuota::valid(81u) && !AwdlQuota::valid(100u));
-    assert(round(true, 5200u, 5745u, true, 1000u) == "" && !q.active); // off by default
-    q.percent = 65u;
-    assert(round(true, 5200u, 5745u, false, 9000u) == "");  // nothing to send
-    assert(round(false, 5745u, 5745u, true, 9000u) == "");  // one channel
-    assert(round(true, 5200u, 5745u, true, 10000u) == "as"); // adaptive scheduling off first
-    assert(io.mhzA == 5745u && io.percentA == 65u && io.mhzB == 5200u);
-    assert(round(true, 5200u, 5745u, true, 10001u) == "");  // once
-    q.percent = 80u;
-    assert(round(true, 5200u, 5745u, true, 10002u) == "as" && io.percentA == 80u);
-    assert(round(true, 5180u, 5745u, true, 10003u) == "as" && io.mhzB == 5180u);
-    assert(round(true, 5180u, 5765u, true, 10003u) == "as" && io.mhzA == 5765u);
-    assert(round(true, 5180u, 5745u, true, 10003u) == "as" && io.mhzA == 5745u);
-    q.stale = true;
-    assert(round(true, 5180u, 5745u, true, 10004u) == "as" && !q.stale);
-    assert(round(true, 5180u, 5745u, false, 10004u + AwdlQuota::kIdleMs - 1u) == "");
-    assert(round(true, 5180u, 5745u, false, 10004u + AwdlQuota::kIdleMs) == "sA" && !q.active);
-    assert(io.mhzA == 5745u && io.percentA == 50u && io.mhzB == 5180u); // en0 keeps half if the firmware does not reset them
-    assert(round(true, 5180u, 5745u, false, 20000u) == ""); // and back only once
-    assert(round(true, 5180u, 5745u, true, 20001u) == "as");
-    q.percent = 0u;
-    assert(round(true, 5180u, 5745u, true, 20002u) == "sA");
-    q.percent = 50u;
-    assert(round(true, 5180u, 5745u, true, 20003u) == "as");
-    assert(round(false, 0u, 0u, false, 20004u) == "sA");    // interface down
-
-    // A command that could not be sent is sent again a little later, until it goes out.
-    constexpr uint32_t kR = AwdlQuota::kRetryMs;
-    assert(round(true, 5180u, 5745u, true, 30000u, 's') == "as" && q.active && q.stale);
-    assert(round(true, 5180u, 5745u, true, 30000u + kR - 1u) == "");
-    assert(round(true, 5180u, 5745u, true, 30000u + kR, 'a') == "a" && q.stale);
-    assert(round(true, 5180u, 5745u, true, 30000u + 2u * kR) == "as" && !q.stale);
-    assert(round(true, 5180u, 5745u, true, 30001u + 2u * kR) == "");
-    assert(round(false, 0u, 0u, false, 31000u, 'A') == "sA" && q.active);
-    assert(round(false, 0u, 0u, false, 31000u + kR - 1u) == "");
-    assert(round(false, 0u, 0u, false, 31000u + kR, 's') == "sA" && q.active); // the more important one goes out anyway
-    assert(round(false, 0u, 0u, false, 31000u + 2u * kR) == "sA" && !q.active);
-    assert(round(false, 0u, 0u, false, 32000u) == "");
-    // Shares that never got out are taken back too, since adaptive scheduling is already off then.
-    assert(round(true, 5180u, 5745u, true, 40000u, 's') == "as");
-    assert(round(false, 0u, 0u, false, 40000u + kR) == "sA" && !q.active && !q.stale);
-}
-
 // Channel sequences of a Mac on a router on channel 40, for 20 s each, at 6 Mbit/s and with the tablet away 0 or 15 % of
 // the time. A ping every 50 ms loses nothing. A sender that keeps the queue full gets no frame dropped for its age, except
 // with the third sequence, the one of an idle Mac: it leaves room for fewer than 64 frames per second.
@@ -1552,6 +1487,662 @@ void test_unicast_mac_schedules() {
     }
 }
 
+// The time the tablet spends on the station's channel, learned from what it receives.
+void test_self_away() {
+    constexpr uint64_t kT0 = 1000000000ULL / (100u * kAwdlTuUs) * (100u * kAwdlTuUs);
+    const auto at = [&](uint64_t period, uint32_t tu) { return kT0 + (period * 100u + tu) * kAwdlTuUs + 100u; };
+    // One frame per `step` TU whenever the tablet is there; it is away from TU `from` for `len`.
+    const auto learn = [&](AwdlSelfAway &w, uint32_t from, uint32_t len, uint32_t step, uint32_t periods) {
+        for (uint64_t t = 0u; t < periods * 100u; t += step) {
+            const uint32_t tu = static_cast<uint32_t>(t % 100u);
+            if ((tu + 100u - from) % 100u >= len) w.here(at(0u, 0u) + t * kAwdlTuUs, t, true);
+        }
+    };
+    static AwdlSelfAway w;
+    w = AwdlSelfAway{};
+    assert(!w.known && !w.inside(at(0u, 50u)) && !w.clear(at(0u, 50u), 0u, 0u)); // unknown: nothing may go out
+    learn(w, 40u, 35u, 7u, 60u);
+    assert(w.known && w.startTu == 40u && w.lenTu == 35u && w.learned == 1u);
+    assert(!w.inside(at(3u, 39u)) && w.inside(at(3u, 40u)) && w.inside(at(3u, 74u)) && !w.inside(at(3u, 75u)));
+    assert(w.clear(at(3u, 79u), 3u, 4u) && !w.clear(at(3u, 78u), 3u, 4u));
+    assert(w.clear(at(3u, 36u), 3u, 4u) && !w.clear(at(3u, 37u), 3u, 4u));
+    assert(!w.clear(at(3u, 36u), 9u, 4u) && w.clear(at(3u, 30u), 9u, 4u));
+
+    // A window across the end of the beacon interval.
+    w = AwdlSelfAway{};
+    learn(w, 85u, 35u, 7u, 60u);
+    assert(w.known && w.startTu == 85u && w.lenTu == 35u && w.inside(at(3u, 99u)) && w.inside(at(3u, 0u)) && !w.inside(at(3u, 20u)));
+
+    // Too few samples, all from few intervals, too old, or without a gap of the right length: not known.
+    w = AwdlSelfAway{};
+    learn(w, 40u, 35u, 7u, 3u);
+    assert(!w.known);
+    w = AwdlSelfAway{};
+    learn(w, 40u, 35u, 1u, AwdlSelfAway::kPeriods - 1u);
+    assert(!w.known && w.samples > AwdlSelfAway::kSamples);
+    w = AwdlSelfAway{};
+    for (uint32_t k = 0u; k < 200u; ++k) w.here(at(k, (k * 7u) % 40u), k * 600u, true);
+    assert(!w.known && w.samples < AwdlSelfAway::kSamples);
+    w = AwdlSelfAway{};
+    learn(w, 40u, 0u, 7u, 60u);
+    assert(!w.known);
+    w = AwdlSelfAway{};
+    learn(w, 40u, 60u, 7u, 60u);
+    assert(!w.known);
+
+    // Reports that waited long for the worker fall into the window, and it is found all the same.
+    w = AwdlSelfAway{};
+    for (uint32_t t = 0u; t < 1500u && !w.known; ++t) {
+        const uint32_t tu = (t * 7u) % 100u;
+        if (tu < 40u || tu >= 75u) w.here(at(t / 14u, tu), t, false);
+        if (t % 150u == 0u) w.here(at(t / 14u, 45u + t / 150u * 3u), t, false);
+    }
+    assert(w.known && w.startTu == 40u && w.lenTu == 35u);
+
+    // The edges follow the evidence, each on its own; a late report and evidence far away move nothing.
+    w = AwdlSelfAway{};
+    learn(w, 40u, 35u, 7u, 60u);
+    w.here(at(70u, 41u), 7000u, false);
+    w.away(at(70u, 90u));
+    assert(w.startTu == 40u && w.lenTu == 35u && w.moved == 0u);
+    w.here(at(70u, 41u), 7000u, true);
+    assert(w.startTu == 42u && w.lenTu == 33u);
+    w.here(at(70u, 73u), 7000u, true);
+    assert(w.startTu == 42u && w.lenTu == 31u);
+    w.away(at(70u, 38u));
+    assert(w.startTu == 38u && w.lenTu == 35u);
+    w.away(at(70u, 74u));
+    assert(w.startTu == 38u && w.lenTu == 37u && w.moved == 4u);
+    // It moves through the whole interval.
+    for (uint32_t k = 0u; k < 150u; ++k) {
+        w.away(at(80u + k, (75u + k) % 100u));
+        w.here(at(80u + k, (38u + k) % 100u), 8000u, true);
+    }
+    assert(w.known && w.startTu == 88u && w.lenTu == 37u && w.forgot == 0u);
+
+    // Evidence that leaves no window of a possible length: it starts over.
+    w.here(at(300u, (w.startTu + 17u) % 100u), 9000u, true);
+    assert(!w.known && w.forgot == 1u && w.samples == 0u);
+
+    // It holds for one pair of channels, one router and one start of the interfaces.
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        w = AwdlSelfAway{};
+        w.bind(5200u, 5745u, 1u, 1u);
+        learn(w, 40u, 35u, 7u, 60u);
+        w.bind(5200u, 5745u, 1u, 1u);
+        assert(w.known);
+        w.bind(k == 0u ? 5180u : 5200u, k == 1u ? 5220u : 5745u, k == 2u ? 2u : 1u, k == 3u ? 2u : 1u);
+        assert(!w.known);
+    }
+}
+
+constexpr uint64_t kRingT0 = 1000000000ULL;
+const uint8_t kOnSeq[16] = { 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149 };
+
+// A firmware with the TCL ring: the tablet leaves the channel for `awayLen` TU of every 100. Frames on the ring wait then and
+// fail together when it returns, and after 6 such failures in a row the firmware refuses the device until its peer is rebuilt.
+struct RingRadio {
+    const AwdlEngineState *st = nullptr;
+    const uint8_t *dst = nullptr;
+    uint32_t awayFrom = 40u, awayLen = 35u;
+    uint32_t frameUs = 1000u, joinUs = 1500u; // on the ring: one frame, an A-MSDU of two
+    uint32_t offUs = 2283u;
+    uint32_t lossPercent = 0u;
+    bool     peerOk = true, broken = false, mute = false, sendOk = true, locked = false, refused = false;
+    uint64_t us = 0u, ringFreeAt = 0u, offFreeAt = 0u;
+    uint32_t seed = 1u, aged = 0u, agedRun = 0u;
+    uint32_t desc = 0u, ringSends = 0u, offSends = 0u, freed = 0u, most = 0u;
+    uint8_t  order[64] = {};  // first bytes, in the order of the hand-over
+    uint32_t orderN = 0u;
+    uint32_t got[4096] = {};  // how often frame n arrived; its number is in bytes 42 and 43
+    uint32_t arrived = 0u, orderErrs = 0u, lastNo = 0u;
+    struct Air { uint32_t desc; uint64_t endUs; bool ring; uint8_t why; uint8_t n; uint16_t no[2]; };
+    Air      air[kAwdlUniMaxUnreported] = {};
+    uint32_t airN = 0u;
+
+    void lock() { assert(!locked); locked = true; }
+    void unlock() { assert(locked); locked = false; }
+    uint64_t nowMs() { return us / 1000u; }
+    uint64_t nowUs() { return us + 1u; }
+    uint64_t tsfUs() { assert(!locked); return kRingT0 + us; }
+    bool room() { return true; }
+    void free(uint8_t *) { ++freed; }
+    bool ringPeer(const uint8_t *) { assert(locked); return peerOk; }
+    uint32_t phase(uint64_t t) const { return static_cast<uint32_t>((kRingT0 + t) / kAwdlTuUs % 100u); }
+    bool away(uint64_t t) const { return (phase(t) + 100u - awayFrom) % 100u < awayLen; }
+    bool hears(uint64_t t) const { return st->isPeerOnChanNow(dst, kRingT0 + t, 149u, 0u); }
+    bool lost() { seed = seed * 1103515245u + 12345u; return (seed >> 16) % 100u < lossPercent; }
+    void put(const uint8_t *f, uint32_t len, bool ring, uint8_t why, uint64_t end, uint32_t *descId) {
+        assert(airN < kAwdlUniMaxUnreported);
+        Air a{ ++desc | (ring ? 0x80000000u : 0x4000u), end, ring, why, 0u, {} };
+        const auto take = [&](const uint8_t *body) { a.no[a.n++] = static_cast<uint16_t>(body[0] << 8 | body[1]); };
+        if (len > 1600u) {
+            static uint8_t eth[2048];
+            AwdlDropCounters d{};
+            assert(decapAwdlRaw80211Multi(f, len, eth, sizeof(eth), &d, [&](const uint8_t *e, uint32_t) { take(e + 14u); }) == 2u);
+        } else if (len > 44u) {
+            take(f + 42u);
+        }
+        if (orderN < sizeof(order)) order[orderN++] = f[0];
+        *descId = a.desc;
+        air[airN++] = a;
+        uint32_t n = 0u;
+        for (uint32_t k = 0u; k < airN; ++k) n += air[k].ring ? 1u : 0u;
+        if (n > most) most = n;
+    }
+    bool sendRing(const uint8_t *f, uint32_t len, uint32_t *descId) {
+        assert(!locked);
+        if (!sendOk) return false;
+        uint64_t start = ringFreeAt > us ? ringFreeAt : us, end = start + (len > 1600u ? joinUs : frameUs);
+        uint8_t why = broken || refused || lost() ? 1u : 0u;
+        if (away(start) || away(end - 1u)) {
+            while (away(start) || away(end - 1u)) start += 100u, end += 100u;
+            why = 4u;
+            ++aged;
+            refused = refused || ++agedRun >= 6u;
+        } else {
+            agedRun = 0u;
+            if (!hears(start) || !hears(end - 1u)) why = 1u;
+        }
+        ringFreeAt = end;
+        put(f, len, true, why, end, descId);
+        ++ringSends;
+        return true;
+    }
+    bool sendOffchan(const uint8_t *f, uint32_t len, uint32_t, uint32_t *descId) {
+        assert(!locked);
+        if (!sendOk) return false;
+        const uint64_t start = offFreeAt > us ? offFreeAt : us;
+        offFreeAt = start + offUs;
+        const bool ok = !away(start) && !away(offFreeAt - 1u) && hears(start) && hears(offFreeAt - 1u);
+        if (!ok) offFreeAt += 10u * offUs;
+        put(f, len, false, ok ? 0u : 1u, offFreeAt, descId);
+        ++offSends;
+        return true;
+    }
+    void report(AwdlUniQueue &q) {
+        if (mute) return;
+        for (uint32_t k = 0u; k < airN;) {
+            if (air[k].endUs > us) { ++k; continue; }
+            const Air a = air[k];
+            for (uint32_t m = k + 1u; m < airN; ++m) air[m - 1u] = air[m];
+            --airN;
+            for (uint32_t m = 0u; a.why == 0u && m < a.n; ++m) {
+                ++arrived;
+                if (a.no[m] < 4096u) ++got[a.no[m]];
+                if (a.no[m] < lastNo) ++orderErrs;
+                lastNo = a.no[m];
+            }
+            if (a.ring) {
+                uint8_t *done[2] = {};
+                freed += q.ringReport(a.desc, a.why == 0u, a.why == 4u, *st, nowMs(), nowUs(), tsfUs(), done);
+            } else if (q.report(a.desc, a.why == 0u, *st, nowMs(), nowUs(), tsfUs())) {
+                ++freed;
+            }
+        }
+    }
+};
+
+void knowAway(AwdlUniQueue &q, uint32_t from, uint32_t len) {
+    q.away.known = true;
+    q.away.startTu = from;
+    q.away.lenTu = len;
+}
+
+// Which frames go on the ring, when, and how many.
+void test_ring_pump() {
+    static uint8_t buf[24][4];
+    static uint8_t scratch[kAwdlUniScratch];
+    static AwdlUniQueue q;
+    static RingRadio r;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kOnSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr);
+    // The time in us at which the beacon interval is at TU `tu`.
+    const auto at = [](uint32_t tu) { return ((100u + tu - static_cast<uint32_t>(kRingT0 / kAwdlTuUs % 100u)) % 100u + 100u) * kAwdlTuUs; };
+    const auto fresh = [&](uint64_t us) {
+        q = AwdlUniQueue{};
+        q.ringOn = true;
+        knowAway(q, 40u, 35u);
+        for (uint8_t k = 0u; k < 24u; ++k) { buf[k][0] = k; assert(q.add(kPhaseA, buf[k], 4u, us / 1000u)); }
+        r = RingRadio{};
+        r.st = &st; r.dst = kPhaseA; r.us = us;
+    };
+    const auto pump = [&]() { awdlUniPump(q, st, 149u, 24u, true, false, scratch, r); };
+
+    // At most `ring` frames without a report, in order.
+    fresh(at(80u));
+    pump();
+    assert(r.ringSends == kAwdlRingFlow && r.offSends == 0u && q.ringInFlight == kAwdlRingFlow && q.inFlight == kAwdlRingFlow);
+    for (uint8_t k = 0u; k < 8u; ++k) assert(r.order[k] == k);
+    pump();
+    assert(r.ringSends == kAwdlRingFlow);
+    r.us += 3100u;
+    r.report(q);
+    pump();
+    assert(r.ringSends == kAwdlRingFlow + 3u && r.freed == 3u && q.stats.delivered == 3u);
+
+    // Without the mode, the window or a usable peer, and in the time after a failure of the ring, all go the other way.
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        fresh(at(80u));
+        if (k == 0u) q.ringOn = false;
+        if (k == 1u) q.away.forget();
+        if (k == 2u) r.peerOk = false;
+        if (k == 3u) q.ringStopFor(kPhaseA, kAwdlRingKickout, r.us / 1000u);
+        if (k == 4u) q.setSick(true, r.us / 1000u);
+        pump();
+        assert(r.ringSends == 0u && r.offSends == kAwdlUniFlowFlight);
+    }
+
+    // Nothing while the tablet is away or just back; before it leaves only what is sent by then.
+    for (uint32_t tu = 0u; tu < 100u; ++tu) {
+        fresh(at(tu));
+        pump();
+        const uint32_t until = (140u - tu) % 100u; // TU until it leaves
+        const bool back = tu < 40u || tu >= 75u + kAwdlRingBackTu;
+        if (!back || until <= kAwdlRingLeadTu + 1u) assert(r.ringSends == 0u && r.offSends == 0u);
+        else assert(r.ringSends == (until - kAwdlRingLeadTu - 1u < kAwdlRingFlow ? until - kAwdlRingLeadTu - 1u : kAwdlRingFlow));
+        assert(r.aged == 0u);
+        if (r.ringSends == 0u) assert(q.meter.waitKind == kAwdlUniSelfAway);
+    }
+
+    // The device's own channel sequence counts too.
+    AwdlEngineState half{};
+    half.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(half, kPhaseA, kHalfSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr); // on 149 from 524 to 1048 ms
+    fresh(at(80u) + 100u * kAwdlTuUs);
+    r.st = &half;
+    awdlUniPump(q, half, 149u, 24u, true, false, scratch, r);
+    assert(r.us < 524000u && r.ringSends == 0u && q.meter.waitKind == kAwdlUniAway);
+
+    // A hand-over that fails keeps the frame and its place.
+    fresh(at(80u));
+    r.sendOk = false;
+    pump();
+    assert(q.count == 24u && q.inFlight == 0u && q.ringInFlight == 0u && q.entries[0].ringSends == 0u);
+
+    // All devices together have a limit of their own.
+    fresh(at(80u));
+    for (uint8_t k = 0u; k < 24u; ++k) assert(q.add(kPhaseB, buf[k], 4u, r.us / 1000u));
+    q.tune.ring = 24u;
+    q.tune.leadTu = 0u;
+    pump();
+    assert(r.ringSends == kAwdlRingTotal && q.meter.waitKind == kAwdlUniTotalFull);
+
+    // The time per frame follows the reports, and the lead grows with it.
+    fresh(at(80u));
+    const uint32_t lead = q.ringLeadTu();
+    r.frameUs = 2500u;
+    for (uint32_t k = 0u; k < 40u; ++k) { pump(); r.us += 1000u; r.report(q); }
+    assert(q.ringFrameUs > 1500u && q.ringLeadTu() > lead + q.ringInFlight);
+    while (q.takeAny()) {}
+    assert(q.ringInFlight == 0u && q.inFlight == 0u);
+}
+
+// A frame the ring did not deliver goes out again before all others: once more on the ring, then the other way.
+void test_ring_resend() {
+    static uint8_t buf[16][4];
+    static uint8_t scratch[kAwdlUniScratch];
+    static AwdlUniQueue q;
+    static RingRadio r;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kOnSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr);
+    const auto fresh = [&]() {
+        q = AwdlUniQueue{};
+        q.ringOn = true;
+        knowAway(q, 40u, 35u);
+        r = RingRadio{};
+        r.st = &st; r.dst = kPhaseA;
+        while (r.phase(r.us) != 80u) r.us += kAwdlTuUs;
+        for (uint8_t k = 0u; k < 16u; ++k) { buf[k][0] = k; assert(q.add(kPhaseA, buf[k], 4u, r.us / 1000u)); }
+        r.mute = true; // the reports come from the test
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+        assert(r.ringSends == 8u);
+    };
+    const auto pump = [&]() { awdlUniPump(q, st, 149u, 24u, true, false, scratch, r); };
+    uint8_t *out[2] = {};
+    const auto rep = [&](uint32_t desc, bool ok, bool aged = false) {
+        r.airN = 0u;
+        return q.ringReport(0x80000000u | desc, ok, aged, st, r.nowMs(), r.nowUs(), r.tsfUs(), out);
+    };
+
+    fresh();
+    r.us += 1000u;
+    assert(rep(1u, false) == 0u && q.count == 16u && q.stats.retries == 1u && q.ringInFlight == 7u);
+    for (uint32_t d = 2u; d <= 8u; ++d) assert(rep(d, true) == 1u && out[0] == buf[d - 1u]);
+    pump();
+    assert(r.order[8] == 0u && q.entries[0].ringSends == 2u); // a delivered frame ends the pause
+    assert(rep(9u, false) == 0u);
+    r.us += 1000u;
+    pump();
+    const uint32_t later = r.orderN;
+    for (uint32_t d = 10u; d <= r.desc; ++d) (void)rep(d, true);
+    r.us += 6000u;
+    pump();
+    assert(r.offSends == 1u && r.order[later] == 0u && q.entries[0].sends == 1u && !q.entries[0].ring);
+    // Nothing overtakes it on the ring: the frames behind it wait for its report.
+    assert(r.orderN == later + 1u && q.meter.waitKind == kAwdlUniSwitch);
+    assert(q.report(0x4000u | r.desc, true, st, r.nowMs(), r.nowUs(), r.tsfUs()) == buf[0]);
+    r.airN = 0u;
+    pump();
+    assert(r.offSends == 1u && r.orderN > later + 1u);
+
+    // After a failure the device gets a pause and then one frame.
+    fresh();
+    r.us += 9000u;
+    for (uint32_t d = 1u; d <= 3u; ++d) assert(rep(d, true) == 1u);
+    for (uint32_t d = 4u; d <= 8u; ++d) assert(rep(d, false) == 0u);
+    pump();
+    assert(r.orderN == 8u && q.meter.waitKind == kAwdlUniHeld);
+    r.us += kAwdlRingHoldMs * 1000u;
+    pump();
+    assert(r.orderN == 9u && r.order[8] == 3u && q.meter.waitKind == kAwdlUniProbe);
+
+    // A frame without a report stops the ring at once and goes out again later. Its late report finds nothing.
+    fresh();
+    for (uint32_t d = 2u; d <= 8u; ++d) assert(rep(d, true) == 1u);
+    r.us += (kAwdlRingOverdueMs - 5u) * 1000u;
+    pump();
+    assert(q.ringStats.stops[kAwdlRingOverdue] == 0u);
+    r.us += 6000u;
+    pump();
+    assert(q.ringStats.stops[kAwdlRingOverdue] == 1u && !q.away.known && q.ringStats.lost == 0u);
+    r.us += (kAwdlRingLostMs - kAwdlRingOverdueMs) * 1000u;
+    const uint32_t before = r.orderN;
+    pump();
+    assert(q.ringStats.lost == 1u && q.ringInFlight == 0u && r.offSends > 0u && r.order[before] == 0u);
+    assert(rep(1u, true) == 0u && q.entries[0].state == AwdlUniQueue::kSent && q.entries[0].frame == buf[0]);
+
+    // A restart of the interface sends everything without a report again, in order, and allows for the time it took.
+    fresh();
+    assert(rep(1u, true) == 1u);
+    q.resendSent();
+    assert(q.count == 15u && q.inFlight == 0u && q.ringInFlight == 0u);
+    r.airN = 0u;
+    r.us += 1800000u;
+    while (r.phase(r.us) != 80u) r.us += kAwdlTuUs;
+    assert(kAwdlUniDeadlineMs < 1800u && q.expire(r.us / 1000u) == nullptr);
+    const uint32_t start = r.orderN;
+    pump();
+    for (uint32_t k = 0u; k < 8u; ++k) assert(r.order[start + k] == k + 1u);
+    assert(rep(3u, true) == 0u); // from before the restart
+    while (q.takeAny()) {}
+
+    // While the firmware refuses the interface's own frames, a failure does not count against the frame.
+    q = AwdlUniQueue{};
+    q.ringOn = true;
+    assert(q.add(kPhaseA, buf[0], 4u, 0u));
+    q.setSick(true, 0u);
+    uint32_t ms = 0u;
+    const auto ready = [](const uint8_t *) { return true; };
+    for (uint32_t k = 0u; k < kAwdlUniRetries + 3u; ++k) {
+        ms += 200u;
+        const int i = q.pick(ms, ready);
+        assert(i == 0);
+        q.sent(i, 7u, ms, 0u);
+        assert(q.complete(7u, false, ms + 1u) == nullptr);
+    }
+    q.setSick(false, ms);
+    uint8_t *gone = nullptr;
+    for (uint32_t k = 0u; k <= kAwdlUniRetries; ++k) {
+        assert(!gone);
+        ms += 200u;
+        assert(q.pick(ms, ready) == 0);
+        q.sent(0, 7u, ms, 0u);
+        gone = q.complete(7u, false, ms + 1u);
+    }
+    assert(gone == buf[0] && q.count == 0u);
+}
+
+// When the ring is given up, for how long, and how it comes back.
+void test_ring_health() {
+    AwdlRingHealth h{};
+    for (uint32_t k = 0u; k < 5u; ++k) assert(!h.report(false));
+    assert(!h.report(true));
+    assert(!h.report(false) && !h.report(false));
+    assert(h.report(false)); // 8 of the last 32
+    h = AwdlRingHealth{};
+    for (uint32_t k = 0u; k < 200u; ++k) assert(!h.report(k % 5u != 0u)); // 7 of 32
+    h = AwdlRingHealth{};
+    for (uint32_t k = 0u; k < AwdlRingHealth::kStreak; ++k) assert(h.report(false) == (k == AwdlRingHealth::kStreak - 1u));
+
+    // The pause doubles, up to a limit, and is short again after a good time.
+    h = AwdlRingHealth{};
+    uint64_t ms = 1000u;
+    for (uint32_t want = kAwdlRingOffMs; want <= kAwdlRingOffMaxMs; want *= 2u) {
+        h.stop(ms, kAwdlRingOffMs);
+        assert(h.off(ms + want - 1u) && !h.off(ms + want));
+        ms += want;
+    }
+    h.stop(ms, kAwdlRingOffMs);
+    assert(!h.off(ms + kAwdlRingOffMaxMs));
+    assert(!h.report(false) && h.report(false)); // two failures end a trial
+    for (uint32_t k = 0u; k < AwdlRingHealth::kGood; ++k) assert(!h.report(true));
+    h.stop(ms, kAwdlRingOffMs);
+    assert(!h.off(ms + kAwdlRingOffMs));
+
+    // In the queue: frames that keep failing send the device the other way, and one at a time after the pause.
+    static uint8_t frame[200];
+    static uint8_t scratch[kAwdlUniScratch];
+    static AwdlUniQueue q;
+    static RingRadio r;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kOnSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr);
+    q = AwdlUniQueue{};
+    q.ringOn = true;
+    knowAway(q, 40u, 35u);
+    r = RingRadio{};
+    r.st = &st; r.dst = kPhaseA; r.broken = true;
+    uint32_t t = 0u, ringAtFix = 0u;
+    for (; t < 30000u; ++t) {
+        r.us = t * 1000ULL;
+        while (q.expire(t)) ++r.freed;
+        r.report(q);
+        if (t % 10u == 0u) (void)q.add(kPhaseA, frame, sizeof(frame), t);
+        if (t == 10000u) { r.broken = false; ringAtFix = r.ringSends; }
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    }
+    // The bad ring took few frames and nothing was lost for it; the good one carries the traffic again.
+    assert(ringAtFix < 40u && q.ringStats.stops[kAwdlRingFails] >= 3u && q.stats.dropRetries == 0u && q.stats.dropTimeout == 0u);
+    assert(r.ringSends > ringAtFix + 500u && q.flows[0].health.offMs == 0u);
+
+    // After the pause one frame at a time goes on the ring, until enough have arrived.
+    while (q.takeAny()) {}
+    while (r.phase(r.us) != 80u) r.us += kAwdlTuUs;
+    r.airN = 0u;
+    q.flows[0].health = AwdlRingHealth{};
+    q.flows[0].health.stop(0u, kAwdlRingOffMs);
+    for (uint32_t k = 0u; k < 20u; ++k) assert(q.add(kPhaseA, frame, sizeof(frame), r.us / 1000u));
+    for (uint32_t k = 0u; k <= AwdlRingHealth::kTrial; ++k) {
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+        assert(q.ringInFlight == (k < AwdlRingHealth::kTrial ? 1u : kAwdlRingFlow));
+        r.us += 1000u;
+        r.report(q);
+    }
+
+    // Frames the hardware gave up for their age stop it with the first one, and the window is learned again.
+    knowAway(q, 40u, 35u);
+    while (q.takeAny()) {}
+    q.flows[0].health = AwdlRingHealth{};
+    q.ringStats = AwdlRingStats{};
+    assert(q.add(kPhaseA, frame, sizeof(frame), t));
+    r.airN = 0u;
+    while (r.phase(r.us) != 80u) r.us += kAwdlTuUs;
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    uint8_t *out[2] = {};
+    assert(q.ringInFlight == 1u && q.ringReport(0x80000000u | r.desc, false, true, st, r.nowMs(), r.nowUs(), r.tsfUs(), out) == 0u);
+    assert(q.ringStats.stops[kAwdlRingAged] == 1u && q.flows[0].health.off(r.nowMs()) && !q.away.known);
+    while (q.takeAny()) {}
+}
+
+void test_ring_amsdu() {
+    static uint8_t raw[4][1600], joined[kAwdlUniScratch], eth[2048], in[4][1514];
+    const uint32_t ethLen[4] = { 1514u, 1513u, 1100u, 200u };
+    uint32_t len[4];
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        for (uint32_t i = 0u; i < ethLen[k]; ++i) in[k][i] = static_cast<uint8_t>(i * 7u + k);
+        memcpy(in[k], kPhaseA, 6u);
+        memcpy(in[k] + 6u, kPhaseSelf, 6u);
+        in[k][12] = 0x86u; in[k][13] = 0xddu;
+        len[k] = encapEthToAwdlRaw80211(in[k], ethLen[k], kAwdlBssid, static_cast<uint16_t>(k), 0u, raw[k], sizeof(raw[k]));
+        assert(len[k] == ethLen[k] - 14u + kAwdlRawDataHdrLen);
+    }
+    for (uint32_t a = 0u; a < 3u; ++a) {
+        const uint32_t b = (a + 1u) % 3u;
+        memset(joined, 0xee, sizeof(joined));
+        const uint32_t n = awdlJoinAmsdu(joined, sizeof(joined), raw[a], len[a], raw[b], len[b]);
+        assert(n > len[a] + len[b] - 26u && n <= 26u + kAwdlAmsduMaxLen && joined[n] == 0xeeu);
+        assert(memcmp(joined, raw[a], 24u) == 0 && joined[24] == (raw[a][24] | 0x80u));
+        AwdlDropCounters d{};
+        uint32_t k = 0u;
+        assert(decapAwdlRaw80211Multi(joined, n, eth, sizeof(eth), &d, [&](const uint8_t *e, uint32_t l) {
+            const uint32_t i = k++ == 0u ? a : b;
+            assert(l == ethLen[i] && memcmp(e, in[i], l) == 0);
+        }) == 2u);
+    }
+    assert(awdlJoinAmsdu(joined, len[0] + len[1] - 1u, raw[0], len[0], raw[1], len[1]) == 0u);
+    assert(awdlJoinAmsdu(joined, sizeof(joined), raw[0], 26u, raw[1], len[1]) == 0u);
+
+    // Two long frames in a row share one report; a short one, and one that failed before, go alone.
+    static uint8_t scratch[kAwdlUniScratch];
+    static AwdlUniQueue q;
+    static RingRadio r;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kOnSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr);
+    q = AwdlUniQueue{};
+    q.ringOn = true;
+    q.tune.amsdu = 2u;
+    knowAway(q, 40u, 35u);
+    r = RingRadio{};
+    r.st = &st; r.dst = kPhaseA; r.mute = true;
+    while (r.phase(r.us) != 80u) r.us += kAwdlTuUs;
+    const uint32_t order[5] = { 0u, 1u, 3u, 2u, 0u };
+    for (uint32_t k : order) assert(q.add(kPhaseA, raw[k], static_cast<uint16_t>(len[k]), r.us / 1000u));
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.ringSends == 3u && q.ringInFlight == 5u && q.ringStats.joined == 2u && q.ringStats.sent == 3u);
+    assert(r.air[0].n == 2u && r.air[1].n == 1u && r.air[2].n == 2u);
+    uint8_t *out[2] = {};
+    r.us += 3000u;
+    assert(q.ringReport(r.air[1].desc, true, false, st, r.nowMs(), r.nowUs(), r.tsfUs(), out) == 1u && out[0] == raw[3]);
+    assert(q.ringReport(r.air[2].desc, true, false, st, r.nowMs(), r.nowUs(), r.tsfUs(), out) == 2u && out[0] == raw[2] && out[1] == raw[0]);
+    assert(q.ringReport(r.air[0].desc, false, false, st, r.nowMs(), r.nowUs(), r.tsfUs(), out) == 0u);
+    assert(q.count == 2u && q.ringInFlight == 0u && q.stats.retries == 2u && q.ringStats.fail == 1u);
+    r.airN = 0u;
+    r.us += 6000u;
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.airN == 1u && r.air[0].n == 1u && q.ringInFlight == 1u);
+    r.us += 1000u;
+    assert(q.ringReport(r.air[0].desc, true, false, st, r.nowMs(), r.nowUs(), r.tsfUs(), out) == 1u);
+    r.airN = 0u;
+    assert(q.add(kPhaseA, raw[2], static_cast<uint16_t>(len[2]), r.us / 1000u));
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.airN == 2u && r.air[0].n == 1u && r.air[1].n == 1u);
+    while (q.takeAny()) {}
+}
+
+// 3 MB to a Mac whose channel sequence leaves 11 of 16 slots on 149, with the tablet away for 35 of every 100 TU. The window
+// is learned from the Mac's own frames and moves while the transfer runs.
+struct RingRun { uint32_t ms, off, drops, retries, most, aged, dup, missing, orderErrs, leftover, stops; };
+
+// `trouble`: after 1.5 s the window jumps by half an interval, and after 3 s the interface restarts.
+RingRun ringTransfer(uint32_t amsdu, uint32_t lossPercent, uint32_t mode, uint32_t driftMs, bool trouble = false) {
+    static const uint8_t kSeq[16] = { 149, 149, 149, 149, 149, 149, 40, 40, 6, 149, 149, 149, 149, 149, 40, 40 };
+    constexpr uint32_t kFrames = 2170u, kLen = 1486u;
+    static uint8_t frames[kFrames][kLen];
+    static uint8_t scratch[kAwdlUniScratch];
+    static AwdlUniQueue q;
+    static RingRadio r;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr);
+    q = AwdlUniQueue{};
+    q.ringOn = mode == 3u;
+    q.tune.amsdu = amsdu;
+    r = RingRadio{};
+    r.st = &st; r.dst = kPhaseA; r.lossPercent = lossPercent;
+    uint32_t next = 0u, t = 0u, begin = 0u, rebuiltAt = 0u;
+    for (; t < 60000u && (next < kFrames || q.count != 0u); ++t) {
+        r.us = t * 1000ULL;
+        if (driftMs != 0u && t % driftMs == driftMs - 1u) r.awayFrom = (r.awayFrom + 1u) % 100u;
+        if (trouble && begin != 0u && t == begin + 1500u) r.awayFrom = (r.awayFrom + 50u) % 100u;
+        if (trouble && begin != 0u && t == begin + 3000u) {
+            r.airN = 0u; // their reports never come
+            r.ringFreeAt = r.offFreeAt = 0u;
+            q.resendSent();
+        }
+        // What the driver does after PEER_STA_KICKOUT.
+        if (r.refused && r.peerOk) {
+            q.ringStopFor(kPhaseA, kAwdlRingKickout, t);
+            r.peerOk = false;
+            rebuiltAt = t + 300u;
+        }
+        if (!r.peerOk && t == rebuiltAt) { r.peerOk = true; r.refused = false; r.agedRun = 0u; }
+        // Frames of the Mac and the router, each with the time at which it came.
+        if (t % 23u == 0u && !r.away(r.us)) q.away.here(kRingT0 + r.us, t, true);
+        if (t % 31u == 0u && r.away(r.us)) q.away.away(kRingT0 + r.us);
+        while (q.expire(t)) ++r.freed;
+        r.report(q);
+        if (begin == 0u && (q.away.known || t == 5000u)) begin = t;
+        while (begin != 0u && next < kFrames && q.count < (mode == 3u ? 100u : 60u)) {
+            uint8_t eth[14] = {};
+            uint8_t *f = frames[next];
+            memcpy(eth, kPhaseA, 6u); memcpy(eth + 6u, kPhaseSelf, 6u); eth[12] = 0x86u; eth[13] = 0xddu;
+            memset(f, 0, kLen);
+            assert(encapEthToAwdlRaw80211(eth, sizeof(eth), kAwdlBssid, 0u, 0u, f, kLen) == kAwdlRawDataHdrLen);
+            f[42] = static_cast<uint8_t>(next >> 8); f[43] = static_cast<uint8_t>(next);
+            assert(q.add(kPhaseA, f, kLen, t));
+            ++next;
+        }
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    }
+    RingRun out{ t - begin, r.offSends, q.stats.dropTimeout + q.stats.dropRetries + q.stats.dropFull, q.stats.retries, r.most,
+                 r.aged, 0u, 0u, r.orderErrs, q.ringStats.leftover, 0u };
+    for (uint32_t n : q.ringStats.stops) out.stops += n;
+    for (uint32_t k = 0u; k < kFrames; ++k) {
+        out.missing += r.got[k] == 0u ? 1u : 0u;
+        out.dup += r.got[k] > 1u ? 1u : 0u;
+    }
+    assert(r.freed == kFrames && q.inFlight == 0u && q.ringInFlight == 0u);
+    if (std::getenv("AWDL_TEST_PRINT")) {
+        std::printf("amsdu=%u loss=%u mode=%u drift=%u: %u ms off=%u drops=%u retries=%u most=%u aged=%u dup=%u missing=%u order=%u leftover=%u stops=%u\n",
+                    amsdu, lossPercent, mode, driftMs, out.ms, out.off, out.drops, out.retries, out.most, out.aged, out.dup,
+                    out.missing, out.orderErrs, out.leftover, out.stops);
+    }
+    return out;
+}
+
+void test_ring_transfer() {
+    const uint32_t other = ringTransfer(1u, 0u, 0u, 0u).ms;
+    for (uint32_t amsdu = 1u; amsdu <= 2u; ++amsdu) {
+        for (uint32_t loss = 0u; loss <= 5u; loss += 5u) {
+            for (uint32_t drift = 0u; drift <= 1000u; drift += 1000u) {
+                const RingRun a = ringTransfer(amsdu, loss, 3u, drift);
+                assert(a.missing == 0u && a.dup == 0u && a.drops == 0u && a.most <= kAwdlRingFlow);
+                if (loss == 0u && drift == 0u) assert(a.retries == 0u && a.off == 0u && a.orderErrs == 0u && a.leftover == 0u && a.stops == 0u);
+                if (loss == 0u && drift == 0u) assert(a.aged == 0u && a.ms * (amsdu == 1u ? 3u : 5u) < other * 2u);
+                assert(a.ms < other);
+            }
+        }
+        // The ring is left when it fails and used again later, and no frame is given up.
+        const RingRun b = ringTransfer(amsdu, 0u, 3u, 0u, true);
+        assert(b.missing == 0u && b.drops == 0u && b.stops >= 1u && b.off > 0u && b.off < 1500u && b.ms < other);
+    }
+}
+
+void test_hw_peer_kicked() {
+    AwdlHwSlot s[4] = {};
+    assert(awdlHwKicked(s, 4u) == 4u);
+    for (uint32_t i = 0u; i < 4u; ++i) { s[i].state = kAwdlHwLive; s[i].lastDataMs = 100u * i; }
+    assert(awdlHwKicked(s, 4u) == 4u);
+    s[0].kicked = s[2].kicked = true;
+    assert(awdlHwKicked(s, 4u) == 2u);
+    s[2].state = kAwdlHwStuck; // its delete was not confirmed: rebuilding would take the queues away from the firmware
+    assert(awdlHwKicked(s, 4u) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -1575,8 +2166,14 @@ int main() {
     test_unicast_tune();
     test_unicast_rate_fallback();
     test_unicast_meter();
-    test_channel_quota();
     test_unicast_mac_schedules();
+    test_self_away();
+    test_ring_pump();
+    test_ring_resend();
+    test_ring_health();
+    test_ring_amsdu();
+    test_ring_transfer();
+    test_hw_peer_kicked();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }

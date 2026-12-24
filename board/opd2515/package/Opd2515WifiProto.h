@@ -136,8 +136,6 @@ constexpr uint32_t kWmiCmdStaPowersaveMode    = 0x00009001u; // WMI_STA_POWERSAV
 constexpr uint32_t kWmiCmdStaPowersaveParam   = 0x00009002u; // WMI_STA_POWERSAVE_PARAM_CMD (stock seq 1429-1436)
 constexpr uint32_t kWmiCmdStaKeepalive        = 0x0001c005u; // send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4
 constexpr uint32_t kWmiCmdDbglogCfg           = 0x0001d003u; // send_dbglog_cmd_tlv @ 0xeaf64
-constexpr uint32_t kWmiCmdResmgrOcs           = 0x00021001u; // WMI_RESMGR_ADAPTIVE_OCS_ENABLE_DISABLE_CMDID, FW 0xc03a0824
-constexpr uint32_t kWmiCmdResmgrQuota         = 0x00021002u; // WMI_RESMGR_SET_CHAN_TIME_QUOTA_CMDID, FW 0xc03a08a4
 constexpr uint32_t kWmiCmdSetCurrentCountry   = 0x0003a001u; // send_set_country_cmd_tlv @ 0xfb314
 constexpr uint32_t kWmiCmdSetInitCountry      = 0x0003a004u; // send_user_country_code_cmd_tlv @ 0xfb5a0
 
@@ -223,8 +221,6 @@ constexpr uint16_t kTlvPdevSetHwModeFixed     = 0x0203u;
 constexpr uint16_t kTlvPdevSetAntennaModeFixed= 0x0205u;
 constexpr uint16_t kTlvCoexConfigFixed        = 0x020au;
 constexpr uint16_t kTlvSetCurrentCountryFixed = 0x025fu;
-constexpr uint16_t kTlvResmgrOcsFixed         = 0x00cfu;
-constexpr uint16_t kTlvResmgrQuotaFixed       = 0x00d0u;
 constexpr uint16_t kTlvResmgrQuotaEvtFixed    = 0x0410u;
 constexpr uint16_t kTlvResmgrQuotaEvtChan     = 0x0411u;
 constexpr uint16_t kTlvOffchanDataTxFixed     = 0x0283u;
@@ -1463,34 +1459,6 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // ---- WMI_RESMGR: how the firmware divides the radio's time between two channels ----
-// Command layouts from the public wmi_unified.h (wmi_resmgr_adaptive_ocs_enable_disable_cmd_fixed_param,
-// wmi_resmgr_set_chan_time_quota_cmd_fixed_param), as qcacld's send_set_mcc_channel_time_quota_cmd_tlv() fills the second.
-
-// Adaptive scheduling moves the shares by load, so it goes off before fixed shares are set; the firmware does the same
-// (0xc03f9278). Turning it on puts the shares back to its start value and adapts from there (0xc03a1d28), except when
-// 0xc03a8560 counts two requests of a certain kind; then the shares stay as they are (0xc03a1d8c). pdev_id 0 means
-// every MAC; the firmware asserts on values above 1.
-inline uint32_t buildWmiResmgrOcsCmd(uint8_t out[0x0cu], bool enable) {
-    wrLe32(out + 0x00u, makeTlvHdr(kTlvResmgrOcsFixed, 0x08u));
-    wrLe32(out + 0x04u, enable ? 1u : 0u);
-    wrLe32(out + 0x08u, 0u);
-    return 0x0cu;
-}
-
-// Always two channels: the firmware asserts on a count outside 1..3. It ignores the command when a frequency is not a channel
-// in use, a share is below 20 % or the sum is not 100 %. Returns 0 for shares it would ignore.
-inline uint32_t buildWmiResmgrQuotaCmd(uint8_t out[0x1cu], uint32_t mhzA, uint32_t percentA, uint32_t mhzB) {
-    if (percentA < 20u || percentA > 80u || mhzA == 0u || mhzB == 0u || mhzA == mhzB) return 0u;
-    wrLe32(out + 0x00u, makeTlvHdr(kTlvResmgrQuotaFixed, 0x04u));
-    wrLe32(out + 0x04u, 2u);
-    wrLe32(out + 0x08u, makeTlvHdr(kTlvArrayByte, 0x10u));
-    wrLe32(out + 0x0cu, mhzA);
-    wrLe32(out + 0x10u, percentA);
-    wrLe32(out + 0x14u, mhzB);
-    wrLe32(out + 0x18u, 100u - percentA);
-    return 0x1cu;
-}
-
 // The firmware's report of the shares. The layout is the one its sender at 0xc03a0abc writes: 0x04100004, type, an array of
 // structures, and for each channel 0x04110008, MHz, percent.
 struct WmiResmgrQuota {
@@ -1520,7 +1488,10 @@ inline bool parseWmiResmgrQuotaEvent(const uint8_t *tlvs, uint32_t tlvLen, WmiRe
 //   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel. Cross-channel
 //                       unicast waits for the device and is sent again when the firmware reports a failure.
 //   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009), at once and without a second try.
-//   txMode == 2: force TCL Bank 1 RAW.
+//   txMode == 2: force TCL Bank 1 RAW, without a second try.
+//   txMode == 3: like 0, but cross-channel unicast goes out on the TCL ring while both sides are on the channel, and with
+//                WMI_OFFCHAN_DATA_TX when the ring does not deliver.
+constexpr uint32_t kAwdlTxModeRing = 3u;
 inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
     if (txMode == 1u) return true;
     if (txMode == 2u) return false;
@@ -1530,13 +1501,13 @@ inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
 enum class AwdlTxPath : uint8_t {
     kRing,  // TCL ring, on the same-channel path
     kNow,   // WMI_OFFCHAN_DATA_TX as soon as possible
-    kQueue, // AwdlUniQueue: WMI_OFFCHAN_DATA_TX when the device listens, with further tries
+    kQueue, // AwdlUniQueue: when the device listens, with further tries
 };
 
 // `queued`: frames for the same device still wait in AwdlUniQueue. The channels may have become the same since then, and a
 // later frame must not overtake them on the ring.
 inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool group, bool queued) {
-    if (txMode == 0u && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
+    if ((txMode == 0u || txMode == kAwdlTxModeRing) && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
     return awdlSelectDataTxOffchan(txMode, crossChan) ? AwdlTxPath::kNow : AwdlTxPath::kRing;
 }
 

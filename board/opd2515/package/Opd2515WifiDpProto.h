@@ -407,6 +407,11 @@ struct TxCompInfo {
     bool     hwCcDone;
 };
 
+// TxCompInfo::bufSource and, with it, releaseReason: enum hal_wbm_rel_src_module and hal_wbm_tqm_rel_reason of the public
+// ath12k driver. Reason 0 means delivered for either source.
+constexpr uint8_t kTxReleaseTqm   = 0u;
+constexpr uint8_t kTqmReasonAged  = 4u;
+
 // WBM2SW_RELEASE (8 words / 32B) verified from dp_tx_comp_handler_be @ 0x3af78c
 inline TxCompInfo decodeWbmTxComp(const uint32_t desc[8]) {
     TxCompInfo info = {};

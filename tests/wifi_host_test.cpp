@@ -1725,23 +1725,14 @@ static void testWifiDiagAndVrmAgg() {
         assert(awdlSelectDataTxPath(1u, true, false, true) == AwdlTxPath::kNow);
         assert(awdlSelectDataTxPath(1u, false, false, false) == AwdlTxPath::kNow);
         assert(awdlSelectDataTxPath(2u, true, false, true) == AwdlTxPath::kRing);
+        // Mode 3 takes the same decisions as mode 0; the queue then chooses between the ring and OFFCHAN.
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const bool cross = (k & 1u) != 0u, group = (k & 2u) != 0u, waiting = (k & 4u) != 0u;
+            assert(awdlSelectDataTxPath(kAwdlTxModeRing, cross, group, waiting) == awdlSelectDataTxPath(0u, cross, group, waiting));
+        }
     }
-    // WMI_RESMGR: adaptive scheduling, shares of the channel time, and the firmware's report
+    // WMI_RESMGR: the firmware's report of the shares of the channel time
     {
-        uint8_t b[0x20u];
-        memset(b, 0xee, sizeof(b));
-        assert(buildWmiResmgrOcsCmd(b, false) == 12u);
-        assert(rdLe32(b) == 0x00cf0008u && rdLe32(b + 4u) == 0u && rdLe32(b + 8u) == 0u && b[12] == 0xeeu);
-        assert(buildWmiResmgrOcsCmd(b, true) == 12u && rdLe32(b + 4u) == 1u);
-        memset(b, 0xee, sizeof(b));
-        assert(buildWmiResmgrQuotaCmd(b, 5745u, 65u, 5200u) == 28u);
-        const uint32_t want[7] = { 0x00d00004u, 2u, 0x00110010u, 5745u, 65u, 5200u, 35u };
-        for (uint32_t i = 0u; i < 7u; ++i) assert(rdLe32(b + 4u * i) == want[i]);
-        assert(b[28] == 0xeeu);
-        assert(buildWmiResmgrQuotaCmd(b, 5745u, 80u, 5200u) == 28u && buildWmiResmgrQuotaCmd(b, 5745u, 20u, 5200u) == 28u);
-        assert(buildWmiResmgrQuotaCmd(b, 5745u, 81u, 5200u) == 0u && buildWmiResmgrQuotaCmd(b, 5745u, 19u, 5200u) == 0u);
-        assert(buildWmiResmgrQuotaCmd(b, 5745u, 50u, 5745u) == 0u && buildWmiResmgrQuotaCmd(b, 5745u, 50u, 0u) == 0u);
-
         const uint32_t w[9] = { 0x04100004u, 2u, 0x00120018u, 0x04110008u, 5200u, 40u, 0x04110008u, 5745u, 60u };
         uint8_t ev[36];
         for (uint32_t i = 0u; i < 9u; ++i) wrLe32(ev + 4u * i, w[i]);
