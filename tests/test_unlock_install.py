@@ -125,6 +125,14 @@ class UnlockInstallTests(unittest.TestCase):
         service = re.search(r'kMachService = "([^"]+)"', header).group(1)
         self.assertEqual(loaded["MachServices"], {service: True})
 
+    def test_every_reason_has_a_text_in_the_control_center(self):
+        code = "".join((SRC / n).read_text(encoding="utf-8") for n in ("OPDPluginSetup.h", "OPDUnlockSystem.h"))
+        reasons = set(re.findall(r'"([a-z_]+): ', code)) - {"code"}
+        panel = (ROOT / "tools/tablet/OPDTouchControl/OPDPanelCore.swift").read_text(encoding="utf-8")
+        body = panel.split("func opdUnlockReasonText", 1)[1].split("\n}", 1)[0]
+        self.assertGreater(len(reasons), 10)
+        self.assertEqual(reasons, set(re.findall(r'case "([a-z_]+)"', body)))
+
     def test_repeating_the_installation_works(self):
         for _ in range(2):
             self.assertEqual(self.install().returncode, 0)

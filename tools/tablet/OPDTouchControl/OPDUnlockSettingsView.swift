@@ -10,6 +10,8 @@ import Foundation
 import SwiftUI
 
 private let kUnlockBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
+/// opd-unlockd waits for another installation to end, and then for the disk.
+private let kUnlockSetupTimeout: TimeInterval = 60
 private let kUnlockGlassTint = Color.black.opacity(0.18)
 
 // MARK: - Client to opd-unlockd + Path 2B Lock Trigger
@@ -238,10 +240,12 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
-    func setInstalled(_ install: Bool, completion: @escaping (Bool, String) -> Void = { _, _ in }) {
+    func setInstalled(_ install: Bool, completion: @escaping () -> Void) {
         busy = true
+        feedbackText = ""
         Task.detached(priority: .userInitiated) {
-            let resp = OPDUnlockDaemonClient.send(["cmd": install ? "install_plugin" : "remove_plugin"])
+            let resp = OPDUnlockDaemonClient.send(["cmd": install ? "install_plugin" : "remove_plugin"],
+                                                  timeout: kUnlockSetupTimeout)
             await MainActor.run {
                 self.busy = false
                 let ok = (resp?["ok"] as? Bool) == true
@@ -254,7 +258,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     // A failed removal can already have turned the PIN lock screen off.
                     self.refresh()
                 }
-                completion(ok, self.feedbackText)
+                completion()
             }
         }
     }
@@ -280,7 +284,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
             let resp = OPDUnlockDaemonClient.send([
                 "cmd": "disable_authdb",
                 "reenableAutoLogin": reenableAutoLogin,
-            ])
+            ], timeout: kUnlockSetupTimeout)
             await MainActor.run {
                 self.busy = false
                 if (resp?["ok"] as? Bool) == true {
@@ -303,7 +307,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 "cmd": "enable_authdb",
                 "username": user,
                 "password": password,
-            ])
+            ], timeout: kUnlockSetupTimeout)
             await MainActor.run {
                 self.busy = false
                 if (resp?["ok"] as? Bool) == true {
@@ -337,7 +341,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     "cmd": "enable_authdb",
                     "username": user,
                     "password": password,
-                ])
+                ], timeout: kUnlockSetupTimeout)
                 await MainActor.run {
                     self.busy = false
                     if (enResp?["ok"] as? Bool) == true {
@@ -391,7 +395,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     "cmd": "enable_authdb",
                     "username": user,
                     "password": password,
-                ])
+                ], timeout: kUnlockSetupTimeout)
                 await MainActor.run {
                     self.busy = false
                     if (enResp?["ok"] as? Bool) == true {
@@ -591,7 +595,6 @@ struct OPDUnlockControlCard: View {
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
     @State private var asksToRemove = false
-    @State private var setupError = ""
     @FocusState private var focusedField: FocusField?
 
     /// opd-unlockd keeps these choices next to the PIN or pattern, so there has to be one.
@@ -706,13 +709,6 @@ struct OPDUnlockControlCard: View {
                         note("没有连上后台服务 opd-unlockd。请安装 OPDUnlock 组件，然后重新打开这里。")
                     }
 
-                    if !setupError.isEmpty {
-                        Text(setupError)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
                     // Inline editor drawer
                     if editor != .none {
                         editorDrawer
@@ -726,6 +722,7 @@ struct OPDUnlockControlCard: View {
                             Text(unlockStore.feedbackText)
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.88))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -925,11 +922,7 @@ struct OPDUnlockControlCard: View {
     }
 
     private func setInstalled(_ install: Bool) {
-        setupError = ""
-        unlockStore.setInstalled(install) { ok, msg in
-            asksToRemove = false
-            setupError = ok ? "" : msg
-        }
+        unlockStore.setInstalled(install) { asksToRemove = false }
     }
 
     private var removeDrawer: some View {
@@ -1108,7 +1101,7 @@ struct OPDUnlockControlCard: View {
 
                 Spacer()
 
-                Button(unlockStore.busy ? "校验中..." : "确认保存") {
+                Button(unlockStore.busy ? "校验中..." : editorAction) {
                     commitEditor()
                 }
                 .buttonStyle(.plain)
@@ -1132,6 +1125,15 @@ struct OPDUnlockControlCard: View {
         case .syncPassword: return "在系统设置改过登录密码后，更新自动登录和触控解锁"
         case .confirmControlCenter: return "输入当前账户的登录密码，确认这个控制中心"
         case .none:         return ""
+        }
+    }
+
+    private var editorAction: String {
+        switch editor {
+        case .pin, .pattern: return "保存"
+        case .enableAuth: return "启用"
+        case .syncPassword: return "同步"
+        case .confirmControlCenter, .none: return "确认"
         }
     }
 

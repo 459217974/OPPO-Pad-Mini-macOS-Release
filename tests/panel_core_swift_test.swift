@@ -67,12 +67,15 @@ struct PanelCoreSwiftTest {
               "stored name from before the account was renamed")
         check(opdUnlockAccount(reported: "ben", vaultPresent: true, exists: known, current: "anna") == "ben",
               "stored account that exists")
-        check(opdUnlockErrorText(error: "enable_authdb_failed", detail: "Missing backup").contains("Missing backup"),
-              "the cause is shown")
+        let damaged = opdUnlockErrorText(error: "enable_authdb_failed", detail: "damaged: OPDUnlockPlugin.bundle is incomplete")
+        check(damaged.contains("无法修改系统登录设置") && damaged.contains("已损坏"), "the cause is shown")
+        check(!damaged.contains("OPDUnlockPlugin"), "the explanation for the log is not")
+        check(opdUnlockErrorText(error: "remove_plugin_failed", detail: "some new reason") == "无法移除触控解锁",
+              "a cause without a text")
         check(opdUnlockErrorText(error: "vault_missing", detail: nil) == "请先设置 PIN 或手势", "no PIN yet")
         check(opdUnlockErrorText(error: nil, detail: nil).contains("未响应"), "no answer")
         check(opdUnlockErrorText(error: "unknown_cmd", detail: "sync_login_password").contains("版本过旧"), "old service")
-        check(opdUnlockErrorText(error: "remove_plugin_failed", detail: "no backup").contains("no backup"), "why it stays")
+        check(opdUnlockErrorText(error: "remove_plugin_failed", detail: "backup_missing: x").contains("备份丢失"), "why it stays")
 
         let page = { (extra: [String: Any]) in opdTouchUnlockPage(status: extra.merging(["ok": true]) { a, _ in a }) }
         check(page(["pluginInstalled": false, "pluginAvailable": true]) == .notInstalled(canInstall: true), "offered")

@@ -103,6 +103,30 @@ func opdPasswordSyncText(autoLogin: Bool, vault: Bool) -> String {
     }
 }
 
+/// Text for the code at the start of `detail` ("code: explanation for the log"), nil for codes this version does not know.
+func opdUnlockReasonText(_ detail: String) -> String? {
+    switch detail.prefix(while: { $0 != ":" }) {
+    case "setup_busy": return "另一个安装、移除或更改正在进行，请稍后再试"
+    case "setup_lock": return "后台服务的数据文件夹无法写入"
+    case "not_packaged": return "后台服务的安装包里没有触控解锁，请更新 OPDUnlock 组件"
+    case "copy_failed": return "复制文件失败，请检查剩余空间"
+    case "not_saved": return "无法确认数据已写入磁盘，请稍后再试"
+    case "bad_signature": return "安装包里的触控解锁已损坏，或签名和后台服务不同"
+    case "place_failed": return "系统的登录插件文件夹无法写入"
+    case "not_installed": return "触控解锁没有安装"
+    case "damaged": return "已安装的触控解锁已损坏，请移除后重新安装"
+    case "not_checked": return "暂时无法检查触控解锁的签名，请稍后再试"
+    case "no_secret": return "请先设置 PIN 或手势"
+    case "backup_failed": return "无法备份系统登录设置"
+    case "backup_missing": return "系统登录设置的备份丢失，也无法从现有设置还原"
+    case "rights_unreadable": return "读不到系统登录设置，请稍后再试"
+    case "rights_write": return "系统没有接受登录设置的更改"
+    case "rights_unchanged": return "系统登录设置没有变化"
+    case "secrets_left": return "保存的 PIN 和手势没有删掉"
+    default: return nil
+    }
+}
+
 /// `error` is nil when opd-unlockd did not answer.
 func opdUnlockErrorText(error: String?, detail: String?) -> String {
     let text: String
@@ -127,8 +151,8 @@ func opdUnlockErrorText(error: String?, detail: String?) -> String {
     case "control_center_mismatch": return "控制中心和后台服务的签名不同，请用同一份安装包更新两者"
     case "administrator_required": return "当前账户不是管理员"
     case "confirm_save_failed": return "无法保存确认结果"
-    case let other?: text = other
+    case let other?: return "后台服务报告了错误 \(other)"
     }
-    guard let detail, !detail.isEmpty else { return text }
-    return "\(text)（\(detail)）"
+    guard let detail, let reason = opdUnlockReasonText(detail) else { return text }
+    return "\(text)（\(reason)）"
 }
