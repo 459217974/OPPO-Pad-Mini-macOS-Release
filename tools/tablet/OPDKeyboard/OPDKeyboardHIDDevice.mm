@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+
+#import "OPDKeyboardHIDDevice.h"
+#import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
+#import <IOKit/hid/IOHIDManager.h>
+
+#include <math.h>
+#include <vector>
+#include "OPDKeyboardHIDCore.h"
+
+@interface OPDKeyboardHIDDevice ()
+- (void)attachControlDevice:(IOHIDDeviceRef)dev;
+- (void)detachControlDevice:(IOHIDDeviceRef)dev;
+- (void)externalKeyboard:(IOHIDDeviceRef)dev added:(BOOL)added;
+- (void)handleTouchReport:(const uint8_t *)report length:(size_t)length;
+- (void)handleGestureAction;
+@end
+
+static OPDKeyboardHIDDevice *fromContext(void *ctx) { return (__bridge OPDKeyboardHIDDevice *)ctx; }
+
+static void onControlMatched(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) attachControlDevice:dev]; }
+static void onControlRemoved(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) detachControlDevice:dev]; }
+static void onKeyboardMatched(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) externalKeyboard:dev added:YES]; }
+static void onKeyboardRemoved(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) externalKeyboard:dev added:NO]; }
+
+static void onTouchReport(void *ctx, IOReturn, void *, IOHIDReportType, uint32_t reportID, uint8_t *report, CFIndex length) {
+    if (reportID == 1u && length > 0) [fromContext(ctx) handleTouchReport:report length:(size_t)length];
+}
+
+static void onServiceInterest(void *ctx, io_service_t, uint32_t messageType, void *) {
+    if (messageType != kIOMessageServicePropertyChange) return;
+    OPDKeyboardHIDDevice *device = fromContext(ctx);
+    dispatch_async(dispatch_get_main_queue(), ^{ [device handleGestureAction]; });
+}
+
+static int intProperty(IOHIDDeviceRef dev, CFStringRef key) {
+    int v = 0;
+    CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
+    if (ref && CFGetTypeID(ref) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)ref, kCFNumberIntType, &v);
+    return v;
+}
+
+static BOOL readRegistryNumber(io_service_t service, CFStringRef key, uint32_t *out) {
+    if (!service) return NO;
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
+    if (!ref) return NO;
+    BOOL ok = CFGetTypeID(ref) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, out);
+    CFRelease(ref);
+    return ok;
+}
+
+static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
+    NSString *name = nil;
+    CFTypeRef ref = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
+    if (ref && CFGetTypeID(ref) == CFStringGetTypeID()) name = (__bridge NSString *)ref;
+    return opd_kbd_hid::isExternalKeyboard(intProperty(dev, CFSTR(kIOHIDVendorIDKey)),
+                                           intProperty(dev, CFSTR(kIOHIDProductIDKey)), name.UTF8String);
+}
+
+@implementation OPDKeyboardHIDDevice {
+    IOHIDManagerRef _controlMgr;
+    IOHIDManagerRef _touchMgr;
+    IOHIDManagerRef _keyboardMgr;
+    IOHIDDeviceRef _control;
+    IONotificationPortRef _notifyPort;
+    io_object_t _interest;
+    io_service_t _service;
+    uint32_t _lastActionSeq;
+    dispatch_queue_t _ioQueue;
+    NSMutableSet<NSValue *> *_externalKeyboards;
+    opd_kbd_hid::TouchEdgeTracker _edges;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _ioQueue = dispatch_queue_create("org.unixnu.opdkbd.hidio", attr);
+        _externalKeyboards = [NSMutableSet set];
+    }
+    return self;
+}
+
+- (void)start {
+    if (_controlMgr) return;
+    _touchMgr = [self managerMatching:@{ @(kIOHIDVendorIDKey): @(opd_kbd_hid::kVendorId),
+                                         @(kIOHIDProductIDKey): @(opd_kbd_hid::kTouchScreenProductId) }
+                              matched:NULL removed:NULL];
+    IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchReport, (__bridge void *)self);
+    IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+
+    _controlMgr = [self managerMatching:@{ @(kIOHIDVendorIDKey): @(opd_kbd_hid::kVendorId),
+                                           @(kIOHIDProductIDKey): @(opd_kbd_hid::kControlProductId) }
+                                matched:onControlMatched removed:onControlRemoved];
+    IOHIDManagerOpen(_controlMgr, kIOHIDOptionsTypeNone);
+    for (NSValue *dev in [self devicesOf:_controlMgr]) [self attachControlDevice:(IOHIDDeviceRef)dev.pointerValue];
+
+    // Never opened: only presence matters, and opening a keyboard asks for Input Monitoring.
+    _keyboardMgr = [self managerMatching:@{ @(kIOHIDDeviceUsagePageKey): @(kHIDPage_GenericDesktop),
+                                            @(kIOHIDDeviceUsageKey): @(kHIDUsage_GD_Keyboard) }
+                                 matched:onKeyboardMatched removed:onKeyboardRemoved];
+    for (NSValue *dev in [self devicesOf:_keyboardMgr]) {
+        if (isExternalKeyboard((IOHIDDeviceRef)dev.pointerValue)) [_externalKeyboards addObject:dev];
+    }
+}
+
+- (void)stop {
+    dispatch_sync(_ioQueue, ^{});
+    if (_interest) { IOObjectRelease(_interest); _interest = 0; }
+    if (_service) { IOObjectRelease(_service); _service = 0; }
+    if (_notifyPort) { IONotificationPortDestroy(_notifyPort); _notifyPort = NULL; }
+    if (_control) { CFRelease(_control); _control = NULL; }
+    for (IOHIDManagerRef *mgr : { &_touchMgr, &_controlMgr, &_keyboardMgr }) {
+        if (!*mgr) continue;
+        IOHIDManagerUnscheduleFromRunLoop(*mgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        if (mgr != &_keyboardMgr) IOHIDManagerClose(*mgr, kIOHIDOptionsTypeNone);
+        CFRelease(*mgr);
+        *mgr = NULL;
+    }
+    [_externalKeyboards removeAllObjects];
+}
+
+- (IOHIDManagerRef)managerMatching:(NSDictionary *)match
+                           matched:(nullable IOHIDDeviceCallback)matched
+                           removed:(nullable IOHIDDeviceCallback)removed CF_RETURNS_RETAINED {
+    IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
+    if (matched) IOHIDManagerRegisterDeviceMatchingCallback(mgr, matched, (__bridge void *)self);
+    if (removed) IOHIDManagerRegisterDeviceRemovalCallback(mgr, removed, (__bridge void *)self);
+    IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    return mgr;
+}
+
+- (NSArray<NSValue *> *)devicesOf:(IOHIDManagerRef)mgr {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    CFSetRef set = IOHIDManagerCopyDevices(mgr);
+    if (!set) return out;
+    std::vector<const void *> devices((size_t)CFSetGetCount(set));
+    CFSetGetValues(set, devices.data());
+    for (const void *dev : devices) [out addObject:[NSValue valueWithPointer:dev]];
+    CFRelease(set);
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// Control device
+// -----------------------------------------------------------------------------
+- (void)attachControlDevice:(IOHIDDeviceRef)dev {
+    if (!_service) [self attachService];
+    if (_control) return;
+    IOReturn rc = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
+    if (rc == kIOReturnSuccess || rc == kIOReturnExclusiveAccess) {
+        _control = (IOHIDDeviceRef)CFRetain(dev);
+    }
+}
+
+- (void)detachControlDevice:(IOHIDDeviceRef)dev {
+    if (_control != dev) return;
+    CFRelease(_control);
+    _control = NULL;
+}
+
+- (void)attachService {
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("Opd2515TouchHid"), &iter) != KERN_SUCCESS) return;
+    io_service_t svc = 0;
+    while (!_service && (svc = IOIteratorNext(iter)) != 0) {
+        uint32_t pid = 0;
+        if (readRegistryNumber(svc, CFSTR("ProductID"), &pid) && pid == (uint32_t)opd_kbd_hid::kControlProductId) {
+            _service = svc;
+        } else {
+            IOObjectRelease(svc);
+        }
+    }
+    IOObjectRelease(iter);
+    if (!_service) return;
+    _notifyPort = IONotificationPortCreate(kIOMainPortDefault);
+    CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_notifyPort), kCFRunLoopCommonModes);
+    IOServiceAddInterestNotification(_notifyPort, _service, kIOGeneralInterest, onServiceInterest,
+                                     (__bridge void *)self, &_interest);
+    // The registry keeps the last action across launches of this app; it counts as handled.
+    readRegistryNumber(_service, CFSTR("Opd2515GestureActionSeq"), &_lastActionSeq);
+}
+
+- (void)handleGestureAction {
+    // The driver writes the action before its sequence number, so the number is read first.
+    uint32_t seq = 0, action = 0;
+    if (!readRegistryNumber(_service, CFSTR("Opd2515GestureActionSeq"), &seq) || seq == _lastActionSeq) return;
+    if (!readRegistryNumber(_service, CFSTR("Opd2515GestureAction"), &action)) return;
+    _lastActionSeq = seq;
+    if (action == opd2515_touch::kGestKeyToggleKeyboard && self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
+}
+
+/// Feature reports go out on a serial queue so a slow driver call never delays drawing.
+- (BOOL)sendFeature:(uint8_t)reportID bytes:(const uint8_t *)bytes length:(size_t)length {
+    if (!_control) {
+        for (NSValue *dev in _controlMgr ? [self devicesOf:_controlMgr] : @[]) [self attachControlDevice:(IOHIDDeviceRef)dev.pointerValue];
+        if (!_control) return NO;
+    }
+    IOHIDDeviceRef dev = (IOHIDDeviceRef)CFRetain(_control);
+    NSData *payload = [NSData dataWithBytes:bytes length:length];
+    dispatch_async(_ioQueue, ^{
+        const uint8_t *p = (const uint8_t *)payload.bytes;
+        IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, reportID, p, (CFIndex)length);
+        if (rc != kIOReturnSuccess) {
+            // Some transports expect the payload without its leading report ID.
+            IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, reportID, p + 1, (CFIndex)length - 1);
+        }
+        CFRelease(dev);
+    });
+    return YES;
+}
+
+- (uint32_t)mode {
+    uint32_t mode = 0;
+    BOOL ok = readRegistryNumber(_service, CFSTR("Opd2515TouchMode"), &mode) && mode >= 1u && mode <= 4u;
+    return ok ? mode : (uint32_t)opd2515_touch::kModeTouch;
+}
+
+- (void)setTouchMode:(uint32_t)newMode {
+    uint32_t seq = 0;
+    readRegistryNumber(_service, CFSTR("Opd2515TouchModeSeq"), &seq);
+    uint8_t pkt[opd2515_touch::kTouchCtrlReportLen] = {0};
+    if (!opd_kbd_hid::encodeModeOnlyReport(newMode, seq, pkt)) return;
+    [self sendFeature:opd2515_touch::kTouchCtrlReportId bytes:pkt length:sizeof(pkt)];
+}
+
+// -----------------------------------------------------------------------------
+// Keys and direct-touch zones
+// -----------------------------------------------------------------------------
+- (BOOL)sendInject:(const uint8_t *)pkt {
+    return [self sendFeature:opd2515_kbd::kKbdInjectReportId bytes:pkt length:opd2515_kbd::kKbdInjectReportLen];
+}
+
+- (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count {
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdSetKeyState(mods, keys, count, pkt);
+    return [self sendInject:pkt];
+}
+
+- (BOOL)sendConsumerTap:(uint16_t)usage {
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdConsumerTap(usage, pkt);
+    return [self sendInject:pkt];
+}
+
+- (BOOL)clearAllKeys {
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdClearAll(pkt);
+    return [self sendInject:pkt];
+}
+
+- (BOOL)syncPanel:(NSRect)p screen:(NSRect)s rotation:(int32_t)rotationDeg secondary:(BOOL)secondary {
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd_kbd_hid::encodePanelRect({ p.origin.x, p.origin.y, p.size.width, p.size.height },
+                                 { s.origin.x, s.origin.y, s.size.width, s.size.height }, rotationDeg, secondary, pkt);
+    return [self sendInject:pkt];
+}
+
+- (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg {
+    return [self syncPanel:panelFrame screen:screenFrame rotation:rotationDeg secondary:NO];
+}
+
+- (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg {
+    return [self syncPanel:panelFrame screen:screenFrame rotation:rotationDeg secondary:YES];
+}
+
+- (BOOL)clearDirectTouchRect {
+    return [self syncPanel:NSZeroRect screen:NSZeroRect rotation:0 secondary:NO];
+}
+
+// -----------------------------------------------------------------------------
+// Touch edges and external keyboards
+// -----------------------------------------------------------------------------
+- (void)handleTouchReport:(const uint8_t *)report length:(size_t)length {
+    int rotation = (int)llround(CGDisplayRotation(CGMainDisplayID()));
+    opd_kbd_hid::TouchEdge edge = _edges.feed(report, length, rotation);
+    if (edge == opd_kbd_hid::TouchEdge::none || !self.onTouchScreenEdge) return;
+    self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _edges.normX, _edges.normY);
+}
+
+- (BOOL)hasExternalHardwareKeyboard { return _externalKeyboards.count > 0; }
+
+- (void)externalKeyboard:(IOHIDDeviceRef)dev added:(BOOL)added {
+    if (added && !isExternalKeyboard(dev)) return;
+    BOOL before = self.hasExternalHardwareKeyboard;
+    NSValue *key = [NSValue valueWithPointer:dev];
+    if (added) [_externalKeyboards addObject:key];
+    else       [_externalKeyboards removeObject:key];
+    BOOL now = self.hasExternalHardwareKeyboard;
+    if (now != before && self.onExternalKeyboardChanged) self.onExternalKeyboardChanged(now);
+}
+
+@end

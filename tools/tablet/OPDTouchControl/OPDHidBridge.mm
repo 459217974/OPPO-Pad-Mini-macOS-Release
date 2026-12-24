@@ -303,8 +303,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                                                              object:nil];
     [self pullFromKernelNotify:NO];
     [self pushConfigToKernelWithMode:0];
-    [self clearAllKeys];
-    [self clearDirectTouchRect];
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
@@ -325,8 +323,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)stop {
     if (_speedSavePending) [self saveCfgToMacOSTrackpadPreferences];
-    [self clearAllKeys];
-    [self clearDirectTouchRect];
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -890,8 +886,9 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
 
 - (void)checkKernelGestureAction {
     uint32_t act = 0u, seq = 0u;
-    if (!readServiceU32(_ctrlService, CFSTR("Opd2515GestureAction"), &act) ||
-        !readServiceU32(_ctrlService, CFSTR("Opd2515GestureActionSeq"), &seq)) return;
+    // The driver writes the action before its number, so a new number read first comes with its own action.
+    if (!readServiceU32(_ctrlService, CFSTR("Opd2515GestureActionSeq"), &seq) ||
+        !readServiceU32(_ctrlService, CFSTR("Opd2515GestureAction"), &act)) return;
     // Behind the lock screen the desktop's copy of the app leaves gestures to the login window's copy.
     if (!_gestureGate.take(seq, isLoginWindowInstance() || isSessionOnConsole())) return;
     if (act == opd2515_touch::kGestKeyShowDesktop) {

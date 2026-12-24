@@ -72,6 +72,8 @@ enum OPDKeyRole: Equatable {
     case tab
     case space
     case globe
+    /// Sends one lone Shift press: the Chinese/English switch inside most Chinese input methods.
+    case imeLanguageToggle
     case emoji
     case dictation
     case dismiss
@@ -251,6 +253,42 @@ struct OPDTopBarItem: Identifiable, Equatable {
 }
 
 enum OPDKeyboardLayoutBuilder {
+    /// Keeps only the keys that type a password into the stock lock screen. Input source, emoji,
+    /// dictation, shortcuts and text that has no HID usage do not work there.
+    static func lockScreenRows(_ rows: [[OPDKeySpec]]) -> [[OPDKeySpec]] {
+        rows.map { row in
+            row.compactMap { spec in
+                switch spec.role {
+                case .character(let usage, let primaryShift, let label, let shiftedLabel, let flickLabel, let flickUsage, let flickShift, let variants):
+                    return OPDKeySpec(
+                        id: spec.id,
+                        role: .character(
+                            usage: usage, primaryShift: primaryShift, label: label, shiftedLabel: shiftedLabel,
+                            flickLabel: flickLabel, flickUsage: flickUsage, flickShift: flickShift,
+                            variants: variants.filter { $0.unicodeText == nil }
+                        ),
+                        style: spec.style, weight: spec.weight, sfSymbol: spec.sfSymbol, secondaryHint: spec.secondaryHint
+                    )
+                case .modifier(let bit, _, _):
+                    return bit == OPDHidMod.shift ? spec : nil
+                case .capsLock, .backspace, .enter, .space, .dismiss, .layerSwitch, .arrow, .spacer:
+                    return spec
+                case .forwardDelete, .tab, .globe, .imeLanguageToggle, .emoji, .dictation, .combo, .shortcutPage,
+                     .quickTypeCandidate, .comboDeck, .literalText:
+                    return nil
+                }
+            }
+        }
+    }
+
+    static func lockScreenTopBarItems() -> [OPDTopBarItem] {
+        [
+            OPDTopBarItem(id: "lock_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
+            OPDTopBarItem(id: "lock_clear", label: "清空", symbol: "xmark.circle", action: .clearField, minWidth: 64),
+            OPDTopBarItem(id: "lock_spacer_r", action: .spacer, isFlexible: true, minWidth: 8),
+        ]
+    }
+
     /// Context-pruned top bar items (rendered independently by OPDTopBarView).
     static func topBarItems(
         context: OPDInputContextKind,
@@ -514,7 +552,7 @@ enum OPDKeyboardLayoutBuilder {
         }
         r3.append(OPDKeySpec(id: "rshift", role: .modifier(bit: OPDHidMod.shift, symbol: "shift", compactLabel: "⇧"), style: .function, weight: compact ? 1.30 : (showSideKeys ? 1.45 : 1.25), sfSymbol: "shift"))
 
-        let r4 = bottomRow(layer: .letters, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)
+        let r4 = bottomRow(layer: .letters, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, isChinese: isChinese, contextKind: contextKind)
         return [r1, r2, r3, r4]
     }
 
@@ -577,7 +615,7 @@ enum OPDKeyboardLayoutBuilder {
         }
         r3.append(OPDKeySpec(id: "sym_sw3", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: compact ? 1.30 : 1.30))
 
-        return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)]
+        return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, isChinese: isChinese, contextKind: contextKind)]
     }
 
     private static func symbolRows(
@@ -639,7 +677,7 @@ enum OPDKeyboardLayoutBuilder {
         }
         r3.append(OPDKeySpec(id: "num_sw3", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.30))
 
-        return [r1, r2, r3, bottomRow(layer: .symbols, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, contextKind: contextKind)]
+        return [r1, r2, r3, bottomRow(layer: .symbols, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, isChinese: isChinese, contextKind: contextKind)]
     }
 
     private static func bottomRow(
@@ -648,19 +686,27 @@ enum OPDKeyboardLayoutBuilder {
         isPortrait: Bool,
         showArrows: Bool,
         showDesktopMods: Bool,
+        isChinese: Bool,
         contextKind: OPDInputContextKind
     ) -> [OPDKeySpec] {
         let swTarget: OPDKeyboardLayer = (layer == .letters) ? .numbers : .letters
         let swLabel = (layer == .letters) ? ".?123" : "ABC"
+        let languageKey: [OPDKeySpec] = (isChinese && contextKind != .password)
+            ? [OPDKeySpec(id: "ime_lang", role: .imeLanguageToggle, style: .function, weight: 0.96)]
+            : []
 
         if compact {
-            return [
+            var row: [OPDKeySpec] = [
                 OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.30),
                 OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.0, sfSymbol: "globe"),
+            ]
+            row += languageKey
+            row += [
                 OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.95, sfSymbol: "command"),
                 OPDKeySpec(id: "space",   role: .space, style: .spacebar, weight: 4.50),
                 OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.20, sfSymbol: "keyboard.chevron.compact.down"),
             ]
+            return row
         }
 
         if isPortrait {
@@ -668,6 +714,9 @@ enum OPDKeyboardLayoutBuilder {
             var row: [OPDKeySpec] = [
                 OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.28),
                 OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.00, sfSymbol: "globe"),
+            ]
+            row += languageKey
+            row += [
                 OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.96, sfSymbol: "face.smiling"),
             ]
             if contextKind == .url {
@@ -687,6 +736,9 @@ enum OPDKeyboardLayoutBuilder {
         var row: [OPDKeySpec] = [
             OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.18),
             OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.98, sfSymbol: "globe"),
+        ]
+        row += languageKey
+        row += [
             OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.92, sfSymbol: "face.smiling"),
         ]
         if showDesktopMods {

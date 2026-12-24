@@ -199,11 +199,21 @@ bash tools/tablet/OPDPenBridge/build_and_install.sh
 # 5. OPDInputMethod（可选：本地配合 brew install librime 与 rime-ice 构建中文输入法）
 bash tools/tablet/OPDInputMethod/build_and_install.sh
 
-# 6. opd-hw-check（CLI 硬件体检工具）
+# 6. OPDKeyboard（独立虚拟键盘；只构建，在平板上安装见下）
+bash tools/tablet/OPDKeyboard/build_and_install.sh
+
+# 7. opd-hw-check（CLI 硬件体检工具）
 clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
+
+`OPDKeyboard` 与控制中心共用一份键盘代码，但作为单独的启动项运行，登录页和桌面各一个实例。把 `out/OPDKeyboard/` 整个目录复制到平板后执行 `sudo ./install.sh`，要求控制中心已经是能移交键盘的版本，脚本会检查。
+
+- 键盘 app 运行时，控制中心只保留设置页，不显示自己的键盘。
+- 回退：执行 `sudo "/Library/Application Support/org.unixnu.OPDKeyboard/uninstall.sh"`，控制中心随即恢复自带键盘。
+- 自动弹出需要在「系统设置 → 隐私与安全性 → 辅助功能」里给 `OPDKeyboard` 授权；控制中心的授权不适用于它。
+
 
 ---
 

@@ -10,7 +10,7 @@ import CoreText
 import Foundation
 import QuartzCore
 
-// Minimal shims for OPDTouchBridge / OPDInputContextKind / opdKbdPerfLog
+// Minimal shims for OPDKeyboardHID / OPDInputContextKind / opdKbdPerfLog
 func opdKbdPerfLog(_ msg: String) { _ = msg }
 
 enum OPDInputContextKind: Int, Equatable, Sendable {
@@ -29,7 +29,16 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
     }
 }
 
-final class OPDTouchBridge {
+final class MockKeyboardHID: OPDKeyboardHID {
+    let mode: UInt32 = 1
+    let hasExternalHardwareKeyboard = false
+    var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
+    func setTouchMode(_ newMode: UInt32) {}
+    func sendConsumerTap(_ usage: UInt16) -> Bool { true }
+    func syncLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool { true }
+    func syncSecondaryLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool { true }
+    func clearDirectTouchRect() -> Bool { true }
+
     var sentReports: [(mods: UInt8, keys: [UInt8])] = []
     @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool {
         var arr: [UInt8] = []
@@ -140,7 +149,7 @@ func runAll() {
 
     let topBar = OPDTopBarView()
     let keyView = OPDMultiTouchKeyView()
-    let bridge = OPDTouchBridge()
+    let bridge = MockKeyboardHID()
     let mockDelegate = MockKeyboardDelegate()
     keyView.bridge = bridge
     keyView.delegate = mockDelegate
@@ -527,12 +536,180 @@ func runAll() {
                  spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, blueHitsExpected, outDir))
 }
 
+/// US-layout HID usage -> (plain, shifted) characters.
+private let usASCII: [UInt8: (Character, Character)] = {
+    var m: [UInt8: (Character, Character)] = [:]
+    for (i, c) in "abcdefghijklmnopqrstuvwxyz".enumerated() {
+        m[UInt8(0x04 + i)] = (c, Character(c.uppercased()))
+    }
+    for (i, pair) in zip("1234567890", "!@#$%^&*()").enumerated() { m[UInt8(0x1E + i)] = pair }
+    let tail: [(UInt8, Character, Character)] = [
+        (0x2C, " ", " "), (0x2D, "-", "_"), (0x2E, "=", "+"), (0x2F, "[", "{"), (0x30, "]", "}"),
+        (0x31, "\\", "|"), (0x33, ";", ":"), (0x34, "'", "\""), (0x35, "`", "~"), (0x36, ",", "<"),
+        (0x37, ".", ">"), (0x38, "/", "?"),
+    ]
+    for (u, a, b) in tail { m[u] = (a, b) }
+    return m
+}()
+
+/// The lock screen layout must be able to type any printable ASCII password, in every keyboard
+/// shape, and must not offer keys that act on anything but the password field.
+@MainActor
+func runLockScreenSuite() {
+    let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp/opd_kbd_render"
+    let bridge = MockKeyboardHID()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    let topBar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 656, height: 40))
+    keyView.bridge = bridge
+    keyView.inputContextKind = .password
+    topBar.contextKind = .password
+    keyView.isLockScreen = true
+    topBar.isLockScreen = true
+
+    let printable = Set((0x20...0x7E).map { Character(UnicodeScalar($0)!) })
+    for (shape, portrait, compact, split, style) in [
+        ("portrait", true, false, false, OPDLandscapeLayoutStyle.comfort),
+        ("landscape", false, false, false, .comfort),
+        ("landscape-pro", false, false, false, .pro),
+        ("floating", true, true, false, .comfort),
+        ("split", false, false, true, .comfort),
+    ] {
+        for chinese in [false, true] {
+            keyView.isPortrait = portrait
+            keyView.isCompactFloating = compact
+            keyView.isSplitLayout = split
+            keyView.landscapeStyle = style
+            keyView.isChineseActive = chinese
+            var reachable = Set<Character>()
+            for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {
+                keyView.currentLayer = layer
+                keyView.rebuildLayout()
+                let ids = Set(keyView.cells.map(\.spec.id))
+                check(ids.contains("bs") && ids.contains("ret"), "\(shape)/\(layer): backspace and return must stay")
+                check(keyView.cells.contains { if case .layerSwitch = $0.spec.role { return true } else { return false } },
+                      "\(shape)/\(layer): layer switch must stay")
+                let hasShift = keyView.cells.contains {
+                    if case .modifier(let bit, _, _) = $0.spec.role { return bit == OPDHidMod.shift } else { return false }
+                }
+                for cell in keyView.cells {
+                    switch cell.spec.role {
+                    case .character(let usage, let shifted, _, _, _, let flickUsage, let flickShift, let variants):
+                        if let pair = usASCII[usage] {
+                            reachable.insert(shifted ? pair.1 : pair.0)
+                            if hasShift { reachable.insert(pair.1) }
+                        }
+                        if let f = flickUsage, let pair = usASCII[f] { reachable.insert(flickShift ? pair.1 : pair.0) }
+                        for v in variants {
+                            check(v.unicodeText == nil && v.usage != 0, "\(shape): variant \(v.display) has no HID usage")
+                        }
+                    case .space: reachable.insert(" ")
+                    case .modifier(let bit, _, _): check(bit == OPDHidMod.shift, "\(shape): only Shift may stay")
+                    case .capsLock, .backspace, .enter, .dismiss, .layerSwitch, .arrow, .spacer: break
+                    default: check(false, "\(shape)/\(layer): key \(cell.spec.id) does not belong on the lock screen")
+                    }
+                }
+            }
+            let missing = printable.subtracting(reachable).sorted()
+            check(missing.isEmpty, "\(shape) chinese=\(chinese): cannot type \(missing)")
+        }
+    }
+    check(topBar.debugItemSnapshots().allSatisfy { $0.id.hasPrefix("lock_") }, "lock screen top bar must not offer paste")
+
+    keyView.isChineseActive = false
+    keyView.isPortrait = true
+    keyView.isCompactFloating = false
+    keyView.isSplitLayout = false
+    keyView.currentLayer = .letters
+    for (name, w, portrait) in [("lock-portrait", CGFloat(656), true), ("lock-landscape", CGFloat(980), false)] {
+        keyView.isPortrait = portrait
+        keyView.isDarkAppearance = true
+        topBar.isDarkAppearance = true
+        renderSnapshot(topBar: topBar, keyView: keyView, size: NSSize(width: w, height: 300), isDark: true,
+                       isFloating: false, backdropColor: .darkGray, outPath: "\(outDir)/\(name).png")
+    }
+    print("PASS: kbd lock screen layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
+}
+
+/// Chinese input methods treat a lone Shift press as their Chinese/English switch: the Shift key
+/// must never produce one, and the dedicated key must produce exactly one.
+@MainActor
+func runShiftSuite() {
+    let bridge = MockKeyboardHID()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.bridge = bridge
+    keyView.isPortrait = true
+    keyView.rebuildLayout()
+    let shift = OPDHidMod.shift
+    let letterA = OPDHidKey.a
+
+    func center(_ id: String) -> NSPoint {
+        guard let c = keyView.cells.first(where: { $0.spec.id == id }) else { fatalError("no key \(id)") }
+        return NSPoint(x: c.frame.midX, y: c.frame.midY)
+    }
+    func tap(_ id: String, touch: Int) {
+        keyView.injectSyntheticTouchDown(id: touch, point: center(id))
+        keyView.injectSyntheticTouchUp(id: touch)
+    }
+    func hasLoneShift() -> Bool { bridge.sentReports.contains { $0.mods == shift && $0.keys.isEmpty } }
+    func settle(_ pred: () -> Bool) {
+        drainRunLoop(timeout: 1.0, until: pred)
+        drainRunLoop(timeout: 0.05) { false }
+    }
+
+    for chinese in [false, true] {
+        keyView.isChineseActive = chinese
+        keyView.resetAllInputState(sendClear: false)
+        bridge.sentReports.removeAll()
+
+        tap("lshift", touch: 1)
+        settle { false }
+        check(bridge.sentReports.isEmpty, "chinese=\(chinese): tapping Shift sent \(bridge.sentReports)")
+        tap("a", touch: 2)
+        settle { bridge.emittedUsages().contains(letterA) }
+        check(bridge.sentReports.contains { $0.mods == shift && $0.keys == [letterA] }, "chinese=\(chinese): Shift tap lost")
+        check(!hasLoneShift(), "chinese=\(chinese): lone Shift around the letter")
+
+        bridge.sentReports.removeAll()
+        tap("a", touch: 3)
+        settle { bridge.emittedUsages().contains(letterA) }
+        check(bridge.sentReports.contains { $0.mods == 0 && $0.keys == [letterA] }, "chinese=\(chinese): one-shot Shift must end")
+
+        bridge.sentReports.removeAll()
+        keyView.injectSyntheticTouchDown(id: 4, point: center("lshift"))
+        tap("a", touch: 5)
+        tap("a", touch: 6)
+        settle { bridge.emittedUsages().filter { $0 == letterA }.count == 2 }
+        keyView.injectSyntheticTouchUp(id: 4)
+        settle { false }
+        let letters = bridge.sentReports.filter { !$0.keys.isEmpty }
+        check(letters.count == 2 && letters.allSatisfy { $0.mods == shift && $0.keys == [letterA] }, "chinese=\(chinese): held Shift: \(letters)")
+        check(!hasLoneShift(), "chinese=\(chinese): held Shift was sent alone")
+    }
+
+    keyView.isChineseActive = true
+    keyView.resetAllInputState(sendClear: false)
+    bridge.sentReports.removeAll()
+    tap("ime_lang", touch: 7)
+    settle { bridge.sentReports.count >= 2 }
+    check(bridge.sentReports.count == 2 && hasLoneShift() && bridge.sentReports[1].mods == 0,
+          "language key must press and release Shift once: \(bridge.sentReports)")
+
+    keyView.inputContextKind = .password
+    check(!keyView.cells.contains { $0.spec.id == "ime_lang" }, "no language key in password fields")
+    keyView.inputContextKind = .normal
+    keyView.isChineseActive = false
+    check(!keyView.cells.contains { $0.spec.id == "ime_lang" }, "no language key for Latin sources")
+    print("PASS: kbd Shift suite (no lone Shift from the Shift key, one from the language key)")
+}
+
 @main
 struct KbdUIRenderTestMain {
     static func main() {
         let _ = NSApplication.shared
         MainActor.assumeIsolated {
             runAll()
+            runLockScreenSuite()
+            runShiftSuite()
         }
     }
 }

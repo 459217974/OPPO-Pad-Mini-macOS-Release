@@ -117,6 +117,8 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 
 ### 2. 安装 `OPDUnlock`（8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁）
 
+`OPDUnlock` 是可选组件。不安装或不启用时，系统锁屏由 `OPDTouchControl` 提供虚拟键盘，可以直接输入登录密码。
+
 ```bash
 # 解压释放组件包（包含 OPDUnlockPlugin.bundle、opd-unlockd、opd-unlock-ctl 与紧急逃生脚本 restore_authdb.sh）
 mkdir -p /tmp/opdunlock && zstd -d releases/companion/OPDUnlock-kit.tar.zst -c | tar -xf - -C /tmp/opdunlock

@@ -78,9 +78,14 @@
 - **根因**：① 显示等待通知若退回空桩会让 `NativeLegacyDisplay` 落入超时轮询；② Metal 热路径无缓存调 `dladdr()` 会吞噬 `WindowServer` 主线程大量 CPU；③ 对本身非缓存的 `VM_WIMG_WCOMB`/`VM_WIMG_IO` 显示帧缓冲做全量 `dc civac` 每帧空耗数毫秒。
 - **硬规矩**：热路径严禁无缓存 `dladdr()`；全页 `VM_WIMG_WCOMB`/`VM_WIMG_IO` 导入仅需 `dsb sy` 并保持 NC PTE；重打包 GPU addon 必须携带 `GPUBundles/NativeAdrenoMetal.primelist` 并在 trustcache 正确模块按升序更新 CDHash。
 
-### L-15：macOS 27 `kModeTouch` 直触、`SCIM` 缺失与 `Secure Event Input` 虚拟键盘硬约束
-- **根因**：① macOS 27.3 缺少原生 `SCIM` 后端，且后台 `LSUIElement` 直接调 `TISSelectInputSource` 不激活前台 `IMKInputController`；② `kModeTouch` 直触下 `leftMouseUp` 的 `NSEvent.mouseLocation` 滞后；③ `Secure Event Input` 期间 AX 短暂返回非可编辑会误触发自动隐藏丢字。
-- **硬规矩**：切入中文输入源走原生 HID Consumer Globe（`0x029D`）并过滤重定向 `SCIM`/`TCIM`；全局触控结合零 TCC `IOHIDManager` 与 `lastFocusedPID` 保护非激活浮层；`OPDFocusMonitor` 严禁在 `IsSecureEventInputEnabled()` 或正在打字窗口自动隐藏键盘。
+### L-15：macOS 27 `kModeTouch` 直触、输入源切换与 `Secure Event Input` 虚拟键盘硬约束
+- **根因**：① 后台 `LSUIElement` 直接调 `TISSelectInputSource` 不一定激活前台应用的 `IMKInputController`；② 多数中文输入法把单独按一次 Shift 当作中英文切换；③ `kModeTouch` 直触下 `leftMouseUp` 的 `NSEvent.mouseLocation` 滞后；④ `Secure Event Input` 期间 AX 短暂返回非可编辑会误触发自动隐藏丢字。
+- **硬规矩**：地球键短按一律发送 HID Consumer Globe（`0x029D`），由系统选择下一个输入源；不过滤、不自动切换用户启用的输入源（微信输入法、系统拼音等）；手指停在 Shift 上时不发送报告，Shift 只与字母键在同一报告中发出，单独的 Shift 只由「中/英」键发送；全局触控结合零 TCC `IOHIDManager` 与 `lastFocusedPID` 保护非激活浮层；`OPDFocusMonitor` 严禁在 `IsSecureEventInputEnabled()` 或正在打字窗口自动隐藏键盘。
+
+### L-15.1：在系统锁屏上方显示窗口要使用独立的 SkyLight 空间，不能依靠 `NSWindow.level`
+- **根因**：`loginwindow` 把锁屏画在绝对层级为 300 的 SkyLight 空间里，`NSWindow.level` 只决定同一空间内的前后顺序，因此桌面空间里的窗口无论设多高都会被锁屏盖住。
+- **硬规矩**：锁屏期间用 `OPDLockScreenSpace` 把键盘窗口移到层级 400 的空间（系统通知中心在锁屏时使用的层级），解锁后移回并销毁该空间；系统密码框位于屏幕底部中间，锁屏键盘必须放在距底边 200 点以上的位置，避免遮挡；锁屏期间的显示与隐藏只由 `OPDLockScreenCoordinator` 决定；密码场景下日志不得记录按键标识。
+- **登录窗口的额外要求**：用户登录之前，WindowServer 只接受可执行文件带有 `__CGPreLoginApp,__cgpreloginapp` 段的进程，缺少该段时进程无法显示窗口，系统日志会出现 `This program is not permitted to connect to or launch Window Server before login`。`build_and_install.sh` 用链接参数 `-sectcreate` 写入这个空段，可用 `otool -l <可执行文件> | grep -i cgprelogin` 检查。
 
 ### L-17：根因排查严禁未核源码误读派生指标、混比前置状态或对 `kernel_task` 盲猜
 - **根因**：按名称直觉解读派生指标（如 `distinct_fps` 仅抽样 208 字节、`gpu_busy_pct` 在 `gpu_dcvs=0` 时恒为 `0%`、`gpuMhz` 在 IFPC `gx_on==0` 时输出 `0`）或忽略并发进程改写的前置开关，极易得出完全错误的根因。

@@ -127,7 +127,7 @@ struct OPDTouchSettingsView: View {
 struct OPDKeyboardSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
-    @State private var trusted = AXIsProcessTrusted()
+    @State private var trusted = false
 
     var body: some View {
         Form {
@@ -186,6 +186,7 @@ struct OPDKeyboardSettingsView: View {
                     Spacer()
                     if !trusted {
                         Button("去授权…") {
+                            kbd.requestAccessibilityIfMirroring()
                             store.openAccessibilitySettings()
                         }
                     }
@@ -217,10 +218,11 @@ struct OPDKeyboardSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { trusted = AXIsProcessTrusted() }
+        .onAppear { trusted = kbd.isAccessibilityTrusted }
+        .onChange(of: kbd.isAccessibilityTrusted) { _, now in trusted = now }
         // System Settings is in front while the permission is granted.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            trusted = AXIsProcessTrusted()
+            trusted = kbd.isAccessibilityTrusted
         }
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // L1 Real-Source Swift Automated Unit Test for OPDKeyboardEngine.swift (wired into Gate C).
-// Compiles production tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardEngine.swift directly!
+// Compiles production tools/tablet/OPDKeyboard/OPDKeyboardEngine.swift directly!
 
 import CoreGraphics
 import Foundation
@@ -172,6 +172,38 @@ func testHidStateComposerZeroOverwrite() {
     check(comp.effectiveReport() == OPDHidReport(mods: 0x08, keys: [0x04]), "Post-pulse mismatch")
     comp.clearAll()
     check(comp.effectiveReport() == .empty, "ClearAll mismatch")
+
+    // A finger resting on Shift is not reported, alone or next to another modifier.
+    comp.setHeld(mods: 0x02, keys: [])
+    check(comp.effectiveReport() == .empty, "Held Shift must not be sent alone")
+    comp.beginPulse(mods: 0x02, usage: 0x04)
+    check(comp.effectiveReport() == OPDHidReport(mods: 0x02, keys: [0x04]), "Shift must travel with the key")
+    comp.endPulse()
+    check(comp.effectiveReport() == .empty, "Shift must be released together with the key")
+    comp.setHeld(mods: 0x0A, keys: [])
+    check(comp.effectiveReport() == OPDHidReport(mods: 0x08, keys: []), "Held Cmd stays, held Shift waits for a key")
+    comp.clearAll()
+    // The Chinese/English key sends Shift with no other key.
+    comp.beginPulse(mods: 0x02, usage: 0)
+    check(comp.effectiveReport() == OPDHidReport(mods: 0x02, keys: []), "Lone Shift pulse was dropped")
+    comp.endPulse()
+    check(comp.effectiveReport() == .empty, "Lone Shift pulse was not released")
+}
+
+func testShiftInChinese(_ keys: [OPDEngineKeyRect]) {
+    let aPt = centerOf("a", in: keys)
+    let sm = OPDKeyStrokeStateMachine()
+    sm.shiftEngaged = true
+    sm.isChineseActive = true
+    _ = sm.handleTouchDown(touchID: 1, point: aPt, timestamp: 1.0, keys: keys)
+    let plain = sm.handleTouchUp(touchID: 1, point: aPt, timestamp: 1.05, keys: keys)
+    check(plain == [.emitChar(keyID: "a", char: "a", isFlick: false, uppercase: false)],
+          "English auto-cap must not reach pinyin: \(plain)")
+    sm.shiftEngaged = true
+    _ = sm.handleTouchDown(touchID: 2, point: aPt, timestamp: 2.0, keys: keys)
+    let upper = sm.handleTouchUp(touchID: 2, point: aPt, timestamp: 2.05, keys: keys)
+    check(upper.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)),
+          "Shift chosen by the user must reach the letter in Chinese: \(upper)")
 }
 
 func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
@@ -355,11 +387,12 @@ struct KbdEngineSwiftTestMain {
         testRolloverFastTwoThumbTyping(keys)
         testHidStateComposerZeroOverwrite()
         testChineseTerminalPasswordGuards(keys)
+        testShiftInChinese(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testErgonomicsDoubleSpaceAutoCapAndWordBackspace(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (9/9 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (10/10 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

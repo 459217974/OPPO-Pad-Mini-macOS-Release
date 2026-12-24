@@ -169,7 +169,7 @@ final class OPDUnlockDaemonClient {
 
     // Invoked on `com.apple.screenIsLocked` (`.deliverImmediately`), `Ctrl+Cmd+Q`, or
     // `CGSSessionScreenIsLocked` rising edge:
-    // macOS's native LockScreen shield blocks all Aqua-session virtual keyboard windows.
+    // OPDUnlock lives in the login window session, so a native lock has to switch over to it.
     // Strictly latched ONCE per lock cycle (`tryAcquireLockSwitchLatch`) so we never
     // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
     static func switchToLoginWindowIfAuthDBEnabled(source: String = "unknown") {
@@ -686,6 +686,13 @@ struct OPDUnlockControlCard: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
+                    }
+
+                    if !unlockStore.authdbEnabled {
+                        Text("正在使用系统锁屏。锁屏后点一下屏幕，虚拟键盘会自动弹出，用登录密码解锁。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     // Default Unlock Method picker
