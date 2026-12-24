@@ -448,7 +448,7 @@ final class OPDTelemetryStore: ObservableObject {
                     switch resp?["error"] as? String {
                     case nil: self.powerLongPressError = "设置失败：opd-unlockd 未响应，请先安装 OPDUnlock 组件。"
                     case "unknown_cmd": self.powerLongPressError = "设置失败：opd-unlockd 版本过旧，请更新 OPDUnlock 组件。"
-                    case let err?: self.powerLongPressError = "设置失败：\(err)"
+                    case let err?: self.powerLongPressError = "设置失败：\(opdUnlockErrorText(error: err, detail: nil))。"
                     }
                 }
                 self.refreshPowerLongPressFromKernel()

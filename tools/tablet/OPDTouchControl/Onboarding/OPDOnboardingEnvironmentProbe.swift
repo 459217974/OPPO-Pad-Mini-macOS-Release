@@ -46,10 +46,9 @@ final class OPDOnboardingProbeStore: ObservableObject {
             let colorspaceInstalled = fm.fileExists(atPath: "/Library/LaunchDaemons/org.unixnu.opd-colorspace.plist")
 
             let unlockResp = OPDUnlockDaemonClient.send(["cmd": "status"])
-            let unlockReachable = (unlockResp?["ok"] as? Bool) == true
 
             let probed = OPDOnboardingEnvironment(
-                unlockDaemonReachable: unlockReachable,
+                touchUnlockInstalled: opdTouchUnlockInstalled(status: unlockResp),
                 penBridgeInstalled: penInstalled,
                 inputMethodInstalled: imeInstalled,
                 inputMethodEnabled: imeEnabled,

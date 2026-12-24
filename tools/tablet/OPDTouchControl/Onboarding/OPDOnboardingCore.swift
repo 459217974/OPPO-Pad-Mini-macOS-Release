@@ -23,7 +23,8 @@ public enum OPDOnboardingStep: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct OPDOnboardingEnvironment: Equatable, Sendable {
-    public var unlockDaemonReachable: Bool
+    /// The PIN and pattern lock screen, not just the background service that every tablet has.
+    public var touchUnlockInstalled: Bool
     public var penBridgeInstalled: Bool
     public var inputMethodInstalled: Bool
     public var inputMethodEnabled: Bool
@@ -35,7 +36,7 @@ public struct OPDOnboardingEnvironment: Equatable, Sendable {
     public var colorspaceDaemonInstalled: Bool
 
     public init(
-        unlockDaemonReachable: Bool = false,
+        touchUnlockInstalled: Bool = false,
         penBridgeInstalled: Bool = false,
         inputMethodInstalled: Bool = false,
         inputMethodEnabled: Bool = false,
@@ -46,7 +47,7 @@ public struct OPDOnboardingEnvironment: Equatable, Sendable {
         sensorsRegistryPresent: Bool = true,
         colorspaceDaemonInstalled: Bool = true
     ) {
-        self.unlockDaemonReachable = unlockDaemonReachable
+        self.touchUnlockInstalled = touchUnlockInstalled
         self.penBridgeInstalled = penBridgeInstalled
         self.inputMethodInstalled = inputMethodInstalled
         self.inputMethodEnabled = inputMethodEnabled
@@ -70,7 +71,7 @@ public struct OPDOnboardingEnvironment: Equatable, Sendable {
         forcedStep: OPDOnboardingStep? = nil
     ) -> [OPDOnboardingStep] {
         var steps: [OPDOnboardingStep] = [.hello, .touch, .keyboard, .display, .usb]
-        if includeAllOptional || unlockDaemonReachable || forcedStep == .unlock {
+        if includeAllOptional || touchUnlockInstalled || forcedStep == .unlock {
             steps.append(.unlock)
         }
         if includeAllOptional || penBridgeInstalled || forcedStep == .pencil {

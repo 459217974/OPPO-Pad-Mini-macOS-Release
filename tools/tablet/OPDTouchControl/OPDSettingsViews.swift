@@ -314,7 +314,7 @@ private struct OPDIdleDisplaySection: View {
                       enabled == nil || actual == (enabled == true ? 2 : 0) else {
                     mode = previous
                     switch error {
-                    case "unauthorized": feedback = "请从当前登录用户的「应用程序」打开控制面板后重试。"
+                    case "unauthorized": feedback = "请从当前登录用户的「应用程序」打开控制面板后重试；仍不行时，在「触控解锁」里查看后台服务是否认识这个控制中心。"
                     case "idle_display_save_failed": feedback = "无法保存息屏偏好，已恢复原设置。"
                     case "idle_display_restore_pending": feedback = "无法保存息屏偏好，正在重试恢复原设置。请稍后重新读取。"
                     case "idle_display_write_failed": feedback = "无法更改内核息屏设置，请稍后重试。"
@@ -607,9 +607,9 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
-            Section("触控锁屏与冷启自动登录") {
+            Section("触控解锁与冷启自动登录") {
                 OPDAutoLoginRow(unlockStore: store.unlockStore)
-                Text("修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。")
+                Text("自动登录可以在「系统设置 → 用户与群组」里修改。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

@@ -226,6 +226,7 @@ final class OPDUnlockDaemonClient {
 @MainActor
 final class OPDUnlockSettingsStore: ObservableObject {
     @Published var daemonReachable: Bool = false
+    @Published var page: OPDTouchUnlockPage = .notInstalled(canInstall: false)
     @Published var authdbEnabled: Bool = false
     @Published var autoLoginEnabled: Bool = false
     @Published var username: String = NSUserName()
@@ -257,6 +258,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
             return
         }
         daemonReachable = true
+        page = opdTouchUnlockPage(status: resp)
         authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
         autoLoginEnabled = (resp["autoLoginEnabled"] as? Bool) ?? false
         username = opdUnlockAccount(
@@ -296,6 +298,42 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = "设置失败：\(Self.errorText(resp))"
                     self.refresh()
                 }
+            }
+        }
+    }
+
+    func setInstalled(_ install: Bool, completion: @escaping (Bool, String) -> Void = { _, _ in }) {
+        busy = true
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(["cmd": install ? "install_plugin" : "remove_plugin"])
+            await MainActor.run {
+                self.busy = false
+                let ok = (resp?["ok"] as? Bool) == true
+                self.feedbackIsError = !ok
+                if ok {
+                    self.apply(resp)
+                    self.feedbackText = install ? "已安装，设置 PIN 或手势后即可启用" : "已移除，正在使用系统锁屏"
+                } else {
+                    self.feedbackText = "\(install ? "安装" : "移除")失败：\(Self.errorText(resp))"
+                    // A failed removal can already have turned the PIN lock screen off.
+                    self.refresh()
+                }
+                completion(ok, self.feedbackText)
+            }
+        }
+    }
+
+    func confirmControlCenter(password: String, completion: @escaping (Bool, String) -> Void) {
+        busy = true
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(["cmd": "confirm_control_center", "password": password])
+            await MainActor.run {
+                self.busy = false
+                let ok = (resp?["ok"] as? Bool) == true
+                if ok { self.apply(resp) }
+                self.feedbackIsError = !ok
+                self.feedbackText = ok ? "已确认这个控制中心" : "确认失败：\(Self.errorText(resp))"
+                completion(ok, self.feedbackText)
             }
         }
     }
@@ -595,6 +633,7 @@ enum OPDUnlockEditorMode {
     case pattern
     case enableAuth
     case syncPassword
+    case confirmControlCenter
 }
 
 @available(macOS 26.0, *)
@@ -615,16 +654,27 @@ struct OPDUnlockControlCard: View {
     @State private var recordedPattern: [Int] = []
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
+    @State private var asksToRemove = false
+    @State private var setupError = ""
     @FocusState private var focusedField: FocusField?
 
     /// opd-unlockd keeps these choices next to the PIN or pattern, so there has to be one.
     private var configured: Bool { unlockStore.pinEnabled || unlockStore.patternEnabled }
+    private var installed: Bool { unlockStore.page == .installed }
 
-    private var asksForPin: Bool { editor == .pin || (editor == .syncPassword && unlockStore.pinEnabled) }
-    private var asksForPattern: Bool { editor == .pattern || (editor == .syncPassword && unlockStore.patternEnabled) }
+    private var asksForPin: Bool { editor == .pin || (editor == .syncPassword && installed && unlockStore.pinEnabled) }
+    private var asksForPattern: Bool {
+        editor == .pattern || (editor == .syncPassword && installed && unlockStore.patternEnabled)
+    }
 
     private var subtitleText: String {
         if !unlockStore.daemonReachable { return "后台服务未连接" }
+        switch unlockStore.page {
+        case .confirmControlCenter: return "需要确认控制中心"
+        case .otherSigner: return "控制中心和后台服务的签名不同"
+        case .notInstalled: return "没有安装"
+        case .installed: break
+        }
         if !unlockStore.authdbEnabled {
             if unlockStore.pinEnabled || unlockStore.patternEnabled { return "已配置 · 未启用" }
             return "未配置"
@@ -708,130 +758,23 @@ struct OPDUnlockControlCard: View {
                     .padding(.horizontal, 12)
 
                 VStack(alignment: .leading, spacing: 9) {
-                    // Master Enable / Disable switch
-                    HStack {
-                        Text("启用大按钮 PIN / 手势锁屏")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.95))
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { unlockStore.authdbEnabled },
-                            set: { wantOn in
-                                if !wantOn {
-                                    unlockStore.disableUnlock(reenableAutoLogin: false)
-                                } else if unlockStore.pinEnabled || unlockStore.patternEnabled {
-                                    editor = .enableAuth
-                                    macosPassword = ""
-                                    localMsg = ""
-                                } else {
-                                    editor = .pin
-                                    macosPassword = ""
-                                    newPin = ""
-                                    localMsg = ""
-                                }
-                            }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
+                    if unlockStore.daemonReachable {
+                        switch unlockStore.page {
+                        case .confirmControlCenter: confirmRows
+                        case .otherSigner:
+                            note("控制中心和后台服务的签名不同，后台服务不会执行这里的操作。请用同一份安装包更新两者。")
+                        case .notInstalled(let canInstall): notInstalledRows(canInstall: canInstall)
+                        case .installed: installedRows
+                        }
+                    } else {
+                        note("没有连上后台服务 opd-unlockd。请安装 OPDUnlock 组件，然后重新打开这里。")
                     }
 
-                    if !unlockStore.authdbEnabled {
-                        Text("正在使用系统锁屏。锁屏后点一下屏幕，虚拟键盘会自动弹出，用登录密码解锁。")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.78))
+                    if !setupError.isEmpty {
+                        Text(setupError)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    // Default Unlock Method picker
-                    HStack {
-                        Text("默认方式")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                        Spacer()
-                        HStack(spacing: 4) {
-                            modeChoiceChip("PIN 密码", icon: "circle.grid.3x3.fill",
-                                           active: unlockStore.defaultMode == "pin",
-                                           enabled: unlockStore.pinEnabled) {
-                                unlockStore.updatePrefs(defaultMode: "pin")
-                            }
-                            modeChoiceChip("九宫格手势", icon: "point.3.connected.trianglepath.dotted",
-                                           active: unlockStore.defaultMode == "pattern",
-                                           enabled: unlockStore.patternEnabled) {
-                                unlockStore.updatePrefs(defaultMode: "pattern")
-                            }
-                        }
-                    }
-
-                    // One-handed bias picker
-                    HStack {
-                        Text("单手偏置")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                        Spacer()
-                        HStack(spacing: 4) {
-                            handChoiceChip("偏左", icon: "arrow.left.to.line", key: "left")
-                            handChoiceChip("居中", icon: "align.horizontal.center.fill", key: "center")
-                            handChoiceChip("偏右", icon: "arrow.right.to.line", key: "right")
-                        }
-                        .disabled(!configured)
-                        .opacity(configured ? 1 : 0.45)
-                    }
-
-                    // Hide pattern trail toggle
-                    HStack {
-                        Text("手势隐私模式（隐藏连线）")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { unlockStore.hidePattern },
-                            set: { unlockStore.updatePrefs(hidePattern: $0) }
-                        ))
-                        .disabled(!configured)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                    }
-
-                    // Lockout status indicator if non-zero
-                    if unlockStore.failCount > 0 || unlockStore.forceNativePassword {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.orange)
-                            Text(unlockStore.forceNativePassword
-                                 ? "已锁定：需使用系统密码解锁"
-                                 : "累计错误 \(unlockStore.failCount) 次")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.88))
-                            Spacer()
-                        }
-                    }
-
-                    // Action buttons: Set PIN / Record Pattern / Sync Password
-                    HStack(spacing: 6) {
-                        actionPill(icon: "circle.grid.3x3.fill",
-                                   label: unlockStore.pinEnabled ? "改 PIN" : "设 PIN") {
-                            editor = (editor == .pin) ? .none : .pin
-                            macosPassword = ""
-                            newPin = ""
-                            localMsg = ""
-                        }
-                        actionPill(icon: "point.3.connected.trianglepath.dotted",
-                                   label: unlockStore.patternEnabled ? "改手势" : "录手势") {
-                            editor = (editor == .pattern) ? .none : .pattern
-                            macosPassword = ""
-                            recordedPattern = []
-                            localMsg = ""
-                        }
-                        actionPill(icon: "arrow.triangle.2.circlepath", label: "同步密码") {
-                            editor = (editor == .syncPassword) ? .none : .syncPassword
-                            macosPassword = ""
-                            newPin = ""
-                            recordedPattern = []
-                            localMsg = ""
-                        }
                     }
 
                     // Inline editor drawer
@@ -867,6 +810,205 @@ struct OPDUnlockControlCard: View {
                 }
             }
         }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.white.opacity(0.78))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var syncPasswordPill: some View {
+        actionPill(icon: "arrow.triangle.2.circlepath", label: "同步密码") {
+            editor = (editor == .syncPassword) ? .none : .syncPassword
+            macosPassword = ""
+            newPin = ""
+            recordedPattern = []
+            localMsg = ""
+        }
+    }
+
+    @ViewBuilder
+    private var confirmRows: some View {
+        note("这个控制中心是自行编译的，后台服务需要管理员确认一次才会执行它的操作。重新编译后要再确认。")
+        actionPill(icon: "checkmark.shield", label: "确认这个控制中心") {
+            editor = (editor == .confirmControlCenter) ? .none : .confirmControlCenter
+            macosPassword = ""
+            localMsg = ""
+        }
+    }
+
+    @ViewBuilder
+    private func notInstalledRows(canInstall: Bool) -> some View {
+        note(canInstall
+             ? "大按钮 PIN / 手势锁屏没有安装，正在使用系统锁屏：锁屏后点一下屏幕，用虚拟键盘输入登录密码。安装后还要设置 PIN 或手势才会启用。"
+             : "大按钮 PIN / 手势锁屏没有安装，后台服务的安装包里也没有它。更新 OPDUnlock 组件后可以在这里安装。")
+        HStack(spacing: 6) {
+            if canInstall {
+                actionPill(icon: "square.and.arrow.down", label: unlockStore.busy ? "请稍候" : "安装") {
+                    editor = .none
+                    setInstalled(true)
+                }
+                .disabled(unlockStore.busy)
+            }
+            syncPasswordPill
+        }
+    }
+
+    @ViewBuilder
+    private var installedRows: some View {
+        // Master Enable / Disable switch
+        HStack {
+            Text("启用大按钮 PIN / 手势锁屏")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { unlockStore.authdbEnabled },
+                set: { wantOn in
+                    if !wantOn {
+                        unlockStore.disableUnlock(reenableAutoLogin: false)
+                    } else if unlockStore.pinEnabled || unlockStore.patternEnabled {
+                        editor = .enableAuth
+                        macosPassword = ""
+                        localMsg = ""
+                    } else {
+                        editor = .pin
+                        macosPassword = ""
+                        newPin = ""
+                        localMsg = ""
+                    }
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+        }
+
+        if !unlockStore.authdbEnabled {
+            Text("正在使用系统锁屏。锁屏后点一下屏幕，虚拟键盘会自动弹出，用登录密码解锁。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.white.opacity(0.78))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        // Default Unlock Method picker
+        HStack {
+            Text("默认方式")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+            Spacer()
+            HStack(spacing: 4) {
+                modeChoiceChip("PIN 密码", icon: "circle.grid.3x3.fill",
+                               active: unlockStore.defaultMode == "pin",
+                               enabled: unlockStore.pinEnabled) {
+                    unlockStore.updatePrefs(defaultMode: "pin")
+                }
+                modeChoiceChip("九宫格手势", icon: "point.3.connected.trianglepath.dotted",
+                               active: unlockStore.defaultMode == "pattern",
+                               enabled: unlockStore.patternEnabled) {
+                    unlockStore.updatePrefs(defaultMode: "pattern")
+                }
+            }
+        }
+
+        // One-handed bias picker
+        HStack {
+            Text("单手偏置")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+            Spacer()
+            HStack(spacing: 4) {
+                handChoiceChip("偏左", icon: "arrow.left.to.line", key: "left")
+                handChoiceChip("居中", icon: "align.horizontal.center.fill", key: "center")
+                handChoiceChip("偏右", icon: "arrow.right.to.line", key: "right")
+            }
+            .disabled(!configured)
+            .opacity(configured ? 1 : 0.45)
+        }
+
+        // Hide pattern trail toggle
+        HStack {
+            Text("手势隐私模式（隐藏连线）")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { unlockStore.hidePattern },
+                set: { unlockStore.updatePrefs(hidePattern: $0) }
+            ))
+            .disabled(!configured)
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+        }
+
+        // Lockout status indicator if non-zero
+        if unlockStore.failCount > 0 || unlockStore.forceNativePassword {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                Text(unlockStore.forceNativePassword
+                     ? "已锁定：需使用系统密码解锁"
+                     : "累计错误 \(unlockStore.failCount) 次")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                Spacer()
+            }
+        }
+
+        // Action buttons: Set PIN / Record Pattern / Sync Password
+        HStack(spacing: 6) {
+            actionPill(icon: "circle.grid.3x3.fill",
+                       label: unlockStore.pinEnabled ? "改 PIN" : "设 PIN") {
+                editor = (editor == .pin) ? .none : .pin
+                macosPassword = ""
+                newPin = ""
+                localMsg = ""
+            }
+            actionPill(icon: "point.3.connected.trianglepath.dotted",
+                       label: unlockStore.patternEnabled ? "改手势" : "录手势") {
+                editor = (editor == .pattern) ? .none : .pattern
+                macosPassword = ""
+                recordedPattern = []
+                localMsg = ""
+            }
+            syncPasswordPill
+        }
+        if asksToRemove {
+            removeDrawer
+        } else {
+            actionPill(icon: "trash", label: "移除触控解锁") {
+                editor = .none
+                asksToRemove = true
+            }
+            .disabled(unlockStore.busy)
+        }
+    }
+
+    private func setInstalled(_ install: Bool) {
+        setupError = ""
+        unlockStore.setInstalled(install) { ok, msg in
+            asksToRemove = false
+            setupError = ok ? "" : msg
+        }
+    }
+
+    private var removeDrawer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            note("会先恢复系统锁屏，再删除 PIN / 手势锁屏和已保存的 PIN、手势。登录密码不变。")
+            HStack(spacing: 6) {
+                actionPill(icon: "xmark", label: "取消") { asksToRemove = false }
+                actionPill(icon: "trash", label: unlockStore.busy ? "请稍候" : "移除") {
+                    setInstalled(false)
+                }
+                .disabled(unlockStore.busy)
+            }
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     @ViewBuilder
@@ -1052,6 +1194,7 @@ struct OPDUnlockControlCard: View {
         case .pattern:      return "录制 3×3 九宫格解锁手势"
         case .enableAuth:   return "校验系统密码以启用触控锁屏"
         case .syncPassword: return "在系统设置改过登录密码后，更新自动登录和触控解锁"
+        case .confirmControlCenter: return "输入当前账户的登录密码，确认这个控制中心"
         case .none:         return ""
         }
     }
@@ -1089,6 +1232,11 @@ struct OPDUnlockControlCard: View {
             }
         case .enableAuth:
             unlockStore.enableUnlock(password: pw) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
+                else { localErr = true; localMsg = msg }
+            }
+        case .confirmControlCenter:
+            unlockStore.confirmControlCenter(password: pw) { ok, msg in
                 if ok { focusedField = nil; editor = .none; macosPassword = "" }
                 else { localErr = true; localMsg = msg }
             }

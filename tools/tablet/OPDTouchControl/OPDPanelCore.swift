@@ -29,6 +29,8 @@ func opdPlanKernelSwitch(ok: Bool, error: String?) -> OPDKernelSwitchPlan {
         return .writeUntilRestart(hint: "已生效，但重启后不会保留：后台服务 opd-unlockd 未响应，请安装 OPDUnlock 组件。")
     case "unknown_cmd", "bad_request":
         return .writeUntilRestart(hint: "已生效，但重启后不会保留：后台服务 opd-unlockd 版本过旧，请更新 OPDUnlock 组件。")
+    case "unauthorized":
+        return .failed("设置失败：\(opdUnlockErrorText(error: error, detail: nil))。")
     case "power_prefs_save_failed":
         return .writeUntilRestart(hint: "已生效，但重启后不会保留：设置文件写入失败。")
     case "kernel_unsupported":
@@ -58,6 +60,32 @@ func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lo
 }
 
 // MARK: - Touch unlock
+
+/// The PIN and pattern lock screen is an optional plugin; opd-unlockd is always there.
+enum OPDTouchUnlockPage: Equatable, Sendable {
+    /// A self-built control center that an administrator has not confirmed yet.
+    case confirmControlCenter
+    /// opd-unlockd was signed by someone else, so it takes no orders from this control center.
+    case otherSigner
+    case notInstalled(canInstall: Bool)
+    case installed
+}
+
+/// `status` is an answer of opd-unlockd. A service without these fields comes from a package that always has the plugin.
+func opdTouchUnlockPage(status: [String: Any]) -> OPDTouchUnlockPage {
+    switch status["controlCenterTrust"] as? String {
+    case "confirm": return .confirmControlCenter
+    case "mismatch": return .otherSigner
+    default: break
+    }
+    if opdTouchUnlockInstalled(status: status) { return .installed }
+    return .notInstalled(canInstall: (status["pluginAvailable"] as? Bool) ?? false)
+}
+
+func opdTouchUnlockInstalled(status: [String: Any]?) -> Bool {
+    guard let status, status["ok"] as? Bool == true else { return false }
+    return (status["pluginInstalled"] as? Bool) ?? true
+}
 
 /// The account whose password unlocks the stored PIN. Without a stored PIN the service answers with a placeholder name,
 /// and a stored name stops existing when the account is renamed; the panel then uses the account it runs under.
@@ -92,7 +120,13 @@ func opdUnlockErrorText(error: String?, detail: String?) -> String {
     case "unknown_cmd": return "后台服务 opd-unlockd 版本过旧，请更新 OPDUnlock 组件"
     case "enable_authdb_failed": text = "无法修改系统登录设置"
     case "disable_authdb_failed": text = "无法还原系统登录设置"
-    case "unauthorized": return "后台服务拒绝了这个请求"
+    case "install_plugin_failed": text = "无法安装触控解锁"
+    case "remove_plugin_failed": text = "无法移除触控解锁"
+    case "plugin_missing": return "触控解锁没有安装"
+    case "unauthorized": return "后台服务不认识这个控制中心，请在「触控解锁」里查看"
+    case "control_center_mismatch": return "控制中心和后台服务的签名不同，请用同一份安装包更新两者"
+    case "administrator_required": return "当前账户不是管理员"
+    case "confirm_save_failed": return "无法保存确认结果"
     case let other?: text = other
     }
     guard let detail, !detail.isEmpty else { return text }

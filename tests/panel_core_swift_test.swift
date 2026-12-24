@@ -72,6 +72,18 @@ struct PanelCoreSwiftTest {
         check(opdUnlockErrorText(error: "vault_missing", detail: nil) == "请先设置 PIN 或手势", "no PIN yet")
         check(opdUnlockErrorText(error: nil, detail: nil).contains("未响应"), "no answer")
         check(opdUnlockErrorText(error: "unknown_cmd", detail: "sync_login_password").contains("版本过旧"), "old service")
+        check(opdUnlockErrorText(error: "remove_plugin_failed", detail: "no backup").contains("no backup"), "why it stays")
+
+        let page = { (extra: [String: Any]) in opdTouchUnlockPage(status: extra.merging(["ok": true]) { a, _ in a }) }
+        check(page(["pluginInstalled": false, "pluginAvailable": true]) == .notInstalled(canInstall: true), "offered")
+        check(page(["pluginInstalled": false, "pluginAvailable": false]) == .notInstalled(canInstall: false), "not packaged")
+        check(page(["pluginInstalled": true, "controlCenterTrust": "ok"]) == .installed, "installed")
+        check(page([:]) == .installed, "a service that does not report it always has the plugin")
+        check(page(["pluginInstalled": true, "controlCenterTrust": "confirm"]) == .confirmControlCenter, "self-built")
+        check(page(["pluginInstalled": false, "controlCenterTrust": "mismatch"]) == .otherSigner, "other signer")
+        check(!opdTouchUnlockInstalled(status: nil), "no service")
+        check(!opdTouchUnlockInstalled(status: ["ok": true, "pluginInstalled": false]), "service without the plugin")
+
         check(opdPasswordSyncText(autoLogin: true, vault: false) == "已更新自动登录", "no PIN set")
         check(opdPasswordSyncText(autoLogin: false, vault: true).contains("自动登录未打开"), "automatic login is off")
         check(opdPasswordSyncText(autoLogin: false, vault: false).contains("无需更新"), "nothing to update")

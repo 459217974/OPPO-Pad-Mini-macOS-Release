@@ -37,19 +37,19 @@ struct OnboardingCoreSwiftTest {
     }
 
     private static func testDynamicSteps() {
-        let minimal = OPDOnboardingEnvironment(unlockDaemonReachable: false, penBridgeInstalled: false)
+        let minimal = OPDOnboardingEnvironment(touchUnlockInstalled: false, penBridgeInstalled: false)
         check(minimal.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .ready],
               "minimal suite should skip unlock and pencil")
 
-        let withUnlock = OPDOnboardingEnvironment(unlockDaemonReachable: true, penBridgeInstalled: false)
+        let withUnlock = OPDOnboardingEnvironment(touchUnlockInstalled: true, penBridgeInstalled: false)
         check(withUnlock.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .unlock, .ready],
-              "unlock reachable should include .unlock only")
+              "an installed PIN lock screen should include .unlock only")
 
-        let withPen = OPDOnboardingEnvironment(unlockDaemonReachable: false, penBridgeInstalled: true)
+        let withPen = OPDOnboardingEnvironment(touchUnlockInstalled: false, penBridgeInstalled: true)
         check(withPen.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .pencil, .ready],
               "pen installed should include .pencil only")
 
-        let full = OPDOnboardingEnvironment(unlockDaemonReachable: true, penBridgeInstalled: true)
+        let full = OPDOnboardingEnvironment(touchUnlockInstalled: true, penBridgeInstalled: true)
         check(full.activeSteps() == [.hello, .touch, .keyboard, .display, .usb, .unlock, .pencil, .ready],
               "full suite should include all 8 screens")
 
