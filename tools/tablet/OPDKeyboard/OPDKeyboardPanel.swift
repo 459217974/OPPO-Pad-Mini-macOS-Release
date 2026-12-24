@@ -998,6 +998,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyFlick       = "KbdKeyFlickEnabled"
     private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
     private static let prefKeySpaceCursor = "KbdSpaceCursorEnabled"
+    private static let prefKeySlideKey    = "KbdSlideToChangeKeyEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     @Published private(set) var isVisible: Bool = false
@@ -1107,6 +1108,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(spaceCursorEnabled, forKey: Self.prefKeySpaceCursor)
             settingDidChange(OPDKeyboardRemote.toggleCommand("spacecursor", spaceCursorEnabled))
             keyView.spaceCursorEnabled = spaceCursorEnabled
+        }
+    }
+    @Published var slideToChangeKeyEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(slideToChangeKeyEnabled, forKey: Self.prefKeySlideKey)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("slidekey", slideToChangeKeyEnabled))
+            keyView.slideToChangeKeyEnabled = slideToChangeKeyEnabled
         }
     }
     @Published var precisionLongPressRightClick: Bool = true {
@@ -1271,6 +1279,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.keyFlickEnabled = keyFlickEnabled
         keyView.longPressVariantsEnabled = longPressVariantsEnabled
         keyView.spaceCursorEnabled = spaceCursorEnabled
+        keyView.slideToChangeKeyEnabled = slideToChangeKeyEnabled
         topBarView.delegate = self
         topBarView.isFloating = floating
         candidateGridView.delegate = self
@@ -1537,6 +1546,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.keyFlickEnabled, status.keyFlickEnabled)
         update(\.longPressVariantsEnabled, status.longPressVariantsEnabled)
         update(\.spaceCursorEnabled, status.spaceCursorEnabled)
+        update(\.slideToChangeKeyEnabled, status.slideToChangeKeyEnabled)
         update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
         objectWillChange.send()
         setMirroredVisibility(status.isVisible)
@@ -1600,6 +1610,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             keyFlickEnabled: keyFlickEnabled,
             longPressVariantsEnabled: longPressVariantsEnabled,
             spaceCursorEnabled: spaceCursorEnabled,
+            slideToChangeKeyEnabled: slideToChangeKeyEnabled,
             customShortcuts: customShortcuts.map(\.id)
         )
     }
@@ -1647,6 +1658,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySpaceCursor) != nil {
             spaceCursorEnabled = ud.bool(forKey: Self.prefKeySpaceCursor)
+        }
+        if ud.object(forKey: Self.prefKeySlideKey) != nil {
+            slideToChangeKeyEnabled = ud.bool(forKey: Self.prefKeySlideKey)
         }
         if ud.object(forKey: Self.prefKeyLongPress) != nil {
             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
@@ -1705,6 +1719,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "variants:off":  longPressVariantsEnabled = false
         case "spacecursor:on":  spaceCursorEnabled = true
         case "spacecursor:off": spaceCursorEnabled = false
+        case "slidekey:on":   slideToChangeKeyEnabled = true
+        case "slidekey:off":  slideToChangeKeyEnabled = false
         case "layer:letters": keyView.currentLayer = .letters
         case "layer:numbers": keyView.currentLayer = .numbers
         case "layer:symbols": keyView.currentLayer = .symbols
@@ -1907,6 +1923,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         let tShowStart = CACurrentMediaTime()
         visibilityGeneration &+= 1
+        keyView.acceptsKeys = true
         dismissPopover()
         applyEffectiveAppearance()
         // Instant CapsLock flag sync without blocking on full Carbon TIS list IPC
@@ -2058,6 +2075,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyboardViewDidHideCallout()
         calloutPanel.orderOut(nil)
         keyboardViewDidHideVariants()
+        keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
         quickType.clear()
         setCandidateGridExpanded(false)
@@ -2112,6 +2130,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             containerView.layer?.transform = CATransform3DIdentity
             panel.orderOut(nil)
         }
+    }
+
+    /// The display went to sleep: the driver stops reading the panel, so a lift may never be reported.
+    func releaseAllKeys() {
+        guard isRunning else { return }
+        keyView.resetAllInputState(sendClear: true)
+    }
+
+    func noteTouchScreenEdge(isDown: Bool) {
+        guard isRunning else { return }
+        keyView.noteTouchScreenEdge(isDown: isDown)
     }
 
     /// True if screenPoint falls inside our keyboard panel or active popover/capsule (for AX focus filtering).
@@ -2313,12 +2342,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func keyboardViewDidRequestEmoji() {
         dismissPopover()
         // Summon macOS native Character Viewer / Emoji Picker (Ctrl + Cmd + Space)
-        let mods = OPDHidMod.ctrl | OPDHidMod.cmd
-        var keys: [UInt8] = [OPDHidKey.space]
-        _ = bridge?.sendKeyStateMods(mods, keys: &keys, count: 1)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) { [weak self] in
-            _ = self?.bridge?.sendKeyStateMods(0, keys: nil, count: 0)
-        }
+        keyView.sendComboTap(mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.space, holdSec: 0.018)
     }
 
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {
@@ -2330,11 +2354,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             isDark: effectiveDark,
             onFire: { [weak self] mods, usage in
                 guard let self else { return }
-                var keys: [UInt8] = [usage]
-                _ = self.bridge?.sendKeyStateMods(mods, keys: &keys, count: 1)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) { [weak self] in
-                    _ = self?.bridge?.sendKeyStateMods(0, keys: nil, count: 0)
-                }
+                self.keyView.sendComboTap(mods: mods, usage: usage, holdSec: 0.020)
                 self.dismissPopover()
             },
             onClose: { [weak self] in

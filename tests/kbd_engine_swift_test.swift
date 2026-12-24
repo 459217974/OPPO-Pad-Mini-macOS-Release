@@ -69,8 +69,18 @@ func centerOf(_ id: String, in keys: [OPDEngineKeyRect]) -> CGPoint {
     return CGPoint(x: k.hitFrame.midX, y: k.hitFrame.midY)
 }
 
-func replayOverlapping(_ text: String, keys: [OPDEngineKeyRect], overlapSec: Double = 0.025, stepSec: Double = 0.055) -> String {
+/// Puts a finger on a key and lifts it, and returns what was typed.
+func tap(_ sm: OPDKeyStrokeStateMachine, _ id: String, touch: Int, at t: Double, keys: [OPDEngineKeyRect]) -> [OPDEngineAction] {
+    let pt = centerOf(id, in: keys)
+    let acts = sm.handleTouchDown(touchID: touch, point: pt, timestamp: t, keys: keys)
+        + sm.handleTouchUp(touchID: touch, point: pt, timestamp: t + 0.04, keys: keys)
+    return acts.filter { $0 != .holdNextKey(touchID: touch) }
+}
+
+func replayOverlapping(_ text: String, keys: [OPDEngineKeyRect], waiting: Bool, overlapSec: Double = 0.025, stepSec: Double = 0.055) -> String {
     let sm = OPDKeyStrokeStateMachine(config: OPDEngineConfig(enableDynamicHitBias: false))
+    sm.config.enableSlideRetarget = waiting
+    sm.config.enableSpaceCursor = waiting
     sm.config.enableDoubleSpacePeriod = false
     var emitted = ""
     func collect(_ acts: [OPDEngineAction]) {
@@ -139,11 +149,13 @@ func testRolloverFastTwoThumbTyping(_ keys: [OPDEngineKeyRect]) {
         "keyboard input test",
     ]
     for p in phrases {
-        let got = replayOverlapping(p, keys: keys, overlapSec: 0.030, stepSec: 0.048)
-        check(got == p, "Rollover expected '\(p)', got '\(got)'")
+        for waiting in [false, true] {
+            let got = replayOverlapping(p, keys: keys, waiting: waiting, overlapSec: 0.030, stepSec: 0.048)
+            check(got == p, "Rollover waiting=\(waiting) expected '\(p)', got '\(got)'")
+        }
     }
 
-    // 3-finger simultaneous rollover: 't' down, 'h' down (commits 't'), 'e' down (commits 'h'), lift all -> 'the'
+    // 3-finger simultaneous rollover, lifted in another order -> 'the'
     let sm = OPDKeyStrokeStateMachine()
     var out = ""
     func add(_ acts: [OPDEngineAction]) {
@@ -158,58 +170,181 @@ func testRolloverFastTwoThumbTyping(_ keys: [OPDEngineKeyRect]) {
     check(out == "the", "3-finger rollover expected 'the', got '\(out)'")
 }
 
-func testHidStateComposerZeroOverwrite() {
-    var comp = OPDHidStateComposer()
-    // Hold Cmd (0x08) + key 'a' (0x04)
-    comp.setHeld(mods: 0x08, keys: [0x04])
-    check(comp.effectiveReport() == OPDHidReport(mods: 0x08, keys: [0x04]), "Held report mismatch")
-    // Begin pulsing space (0x2C): must NOT drop held 'a' or Cmd!
-    comp.beginPulse(mods: 0x00, usage: 0x2C)
-    let during = comp.effectiveReport()
-    check(during.mods == 0x08 && during.keys == [0x04, 0x2C], "Pulse overwrote held keys: \(during)")
-    // End pulse: 'a' stays smoothly held without ever having been released & re-pressed!
-    comp.endPulse()
-    check(comp.effectiveReport() == OPDHidReport(mods: 0x08, keys: [0x04]), "Post-pulse mismatch")
-    comp.clearAll()
-    check(comp.effectiveReport() == .empty, "ClearAll mismatch")
+/// Keys go down on landing and stay down until the lift. A gesture that is on makes its keys wait.
+func testPressOnLanding(_ keys: [OPDEngineKeyRect]) {
+    func char(_ id: String) -> OPDEngineAction { .emitChar(keyID: id, char: id, isFlick: false, uppercase: false) }
+    let sm = OPDKeyStrokeStateMachine()
+    for (n, (id, action)) in [("q", char("q")), (",", char(",")), ("space", OPDEngineAction.emitSpace), ("return", .emitReturn),
+                              ("backspace", .emitBackspace(wordLevel: false))].enumerated() {
+        let pt = centerOf(id, in: keys)
+        let down = sm.handleTouchDown(touchID: n, point: pt, timestamp: Double(n), keys: keys)
+        check(Array(down.prefix(2)) == [.holdNextKey(touchID: n), action], "\(id) must go down on landing: \(down)")
+        // However long and wherever the finger rests, the engine types nothing more.
+        let moved = sm.handleTouchMove(touchID: n, point: CGPoint(x: pt.x + 90, y: pt.y + 20), timestamp: Double(n) + 0.5, keys: keys)
+        let up = sm.handleTouchUp(touchID: n, point: CGPoint(x: pt.x + 90, y: pt.y + 20), timestamp: Double(n) + 0.9, keys: keys)
+        check(moved.isEmpty && up.isEmpty, "\(id) typed again: \(moved) \(up)")
+    }
 
-    // A finger resting on Shift is not reported, alone or next to another modifier.
-    comp.setHeld(mods: 0x02, keys: [])
-    check(comp.effectiveReport() == .empty, "Held Shift must not be sent alone")
-    comp.beginPulse(mods: 0x02, usage: 0x04)
-    check(comp.effectiveReport() == OPDHidReport(mods: 0x02, keys: [0x04]), "Shift must travel with the key")
-    comp.endPulse()
-    check(comp.effectiveReport() == .empty, "Shift must be released together with the key")
-    comp.setHeld(mods: 0x0A, keys: [])
-    check(comp.effectiveReport() == OPDHidReport(mods: 0x08, keys: []), "Held Cmd stays, held Shift waits for a key")
-    comp.clearAll()
+    let gestures: [(String, (inout OPDEngineConfig) -> Void, waits: Set<String>)] = [
+        ("flick", { $0.enableKeyFlick = true }, ["q", ","]),
+        ("variants", { $0.enableVariants = true }, ["v"]),
+        ("slide", { $0.enableSlideRetarget = true }, ["q", "v"]),
+        ("quickpath", { $0.enableQuickPath = true }, ["q", "v"]),
+        ("space cursor", { $0.enableSpaceCursor = true }, ["space"]),
+    ]
+    let rects = keys.map { k in
+        k.id != "v" ? k : OPDEngineKeyRect(id: "v", primaryChar: "v", isLetter: true, hasVariants: true, hitFrame: k.hitFrame)
+    }
+    for (name, enable, waits) in gestures {
+        let g = OPDKeyStrokeStateMachine()
+        enable(&g.config)
+        for id in ["q", "v", ",", "space", "return", "backspace"] {
+            check(g.waitsForLift(rects.first { $0.id == id }!) == waits.contains(id), "\(name): \(id) waits for the lift")
+        }
+    }
+
+    // A waiting key is typed as a tap before the key that lands next goes down.
+    let mixed = OPDKeyStrokeStateMachine()
+    mixed.config.enableSpaceCursor = true
+    let space = mixed.handleTouchDown(touchID: 1, point: centerOf("space", in: keys), timestamp: 1, keys: keys)
+    let next = mixed.handleTouchDown(touchID: 2, point: centerOf("n", in: keys), timestamp: 1.1, keys: keys)
+    check(space.isEmpty && next == [.emitSpace, .holdNextKey(touchID: 2), char("n")], "order of a waiting key: \(space) \(next)")
+}
+
+func testHidStateComposer() {
+    func rep(_ mods: UInt8, _ keys: [UInt8]) -> OPDHidReport { OPDHidReport(mods: mods, keys: keys) }
+    let a: UInt8 = 0x04, b: UInt8 = 0x05, sp: UInt8 = 0x2C, shift: UInt8 = 0x02, cmd: UInt8 = 0x08
+
+    // Keys under several fingers add up and lift one by one, in any order.
+    var c = OPDHidStateComposer()
+    check(c.press(id: 1, usage: a, mods: 0) == [rep(0, [a])], "first key")
+    check(c.press(id: 2, usage: b, mods: 0) == [rep(0, [a, b])], "second key keeps the first")
+    c.release(id: 1)
+    check(c.effectiveReport() == rep(0, [b]), "first lift keeps the second key")
+    c.release(id: 1)
+    c.release(id: 9)
+    check(c.effectiveReport() == rep(0, [b]), "an unknown lift changes nothing")
+    c.release(id: 2)
+    check(c.effectiveReport() == .empty, "all lifted")
+
+    // Two fingers on one key: the key goes up and down again, and stays down for the later finger.
+    _ = c.press(id: 1, usage: a, mods: 0)
+    check(c.press(id: 2, usage: a, mods: 0) == [rep(0, []), rep(0, [a])], "same key again")
+    c.release(id: 1)
+    check(c.effectiveReport() == rep(0, [a]), "the later finger holds the key")
+    c.release(id: 2)
+    check(c.effectiveReport() == .empty, "same key lifted")
+
+    // Shift that came with a key ends with that key or with the next one, and never returns alone.
+    check(c.press(id: 1, usage: a, mods: shift) == [rep(shift, [a])], "Shift goes down with its key")
+    check(c.press(id: 2, usage: b, mods: 0) == [rep(0, [a]), rep(0, [a, b])], "Shift ends before the next key goes down")
+    c.release(id: 2)
+    check(c.effectiveReport() == rep(0, [a]), "Shift must not return for the key still held")
+    check(c.press(id: 3, usage: b, mods: shift) == [rep(shift, [a]), rep(shift, [a, b])], "Shift starts before its key")
+    c.release(id: 3)
+    check(c.effectiveReport() == rep(0, [a]), "Shift ends with its key")
+    c.clearAll()
+
+    // A finger on Shift is reported only with a key, and lifting it ends the Shift.
+    c.setHeldMods(shift)
+    check(c.effectiveReport() == .empty, "a resting Shift finger is not sent")
+    check(c.press(id: 1, usage: a, mods: 0) == [rep(shift, [a])], "Shift finger joins the key")
+    c.setHeldMods(0)
+    check(c.effectiveReport() == rep(0, [a]), "lifting Shift ends it for the held key")
+    c.setHeldMods(shift)
+    check(c.effectiveReport() == rep(0, [a]), "Shift put down after the key is not sent")
+    c.release(id: 1)
+    _ = c.press(id: 2, usage: 0x1E, mods: shift) // "!" brings its own Shift
+    c.setHeldMods(0)
+    check(c.effectiveReport() == rep(shift, [0x1E]), "a key keeps the Shift it needs")
+    c.release(id: 2)
+    c.setHeldMods(shift)
+    check(c.press(id: 3, usage: 0x2A, mods: 0, takesShiftFinger: false) == [rep(0, [0x2A])], "Backspace ignores the Shift finger")
+    c.release(id: 3)
+    c.setHeldMods(shift | cmd)
+    check(c.effectiveReport() == rep(cmd, []), "a Cmd finger is sent at once")
+    check(c.press(id: 4, usage: a, mods: 0) == [rep(shift | cmd, [a])], "Cmd+Shift+A")
+    c.clearAll()
+    check(c.effectiveReport() == .empty && c.press(id: 5, usage: a, mods: 0) == [rep(0, [a])], "nothing survives clearAll")
+    c.clearAll()
+
+    // A pulse leaves the held keys down, except the one it has to press itself.
+    c.setHeldMods(cmd)
+    _ = c.press(id: 1, usage: a, mods: 0)
+    check(c.beginPulse(mods: 0, usage: sp) == [rep(cmd, [a, sp])], "pulse beside held keys")
+    c.endPulse()
+    check(c.effectiveReport() == rep(cmd, [a]), "held keys after the pulse")
+    check(c.beginPulse(mods: 0, usage: a) == [rep(cmd, []), rep(cmd, [a])], "pulse of a held key")
+    c.endPulse()
+    check(c.effectiveReport() == rep(cmd, []), "the pulse lifted it")
+    c.clearAll()
     // The Chinese/English key sends Shift with no other key.
-    comp.beginPulse(mods: 0x02, usage: 0)
-    check(comp.effectiveReport() == OPDHidReport(mods: 0x02, keys: []), "Lone Shift pulse was dropped")
-    comp.endPulse()
-    check(comp.effectiveReport() == .empty, "Lone Shift pulse was not released")
+    check(c.beginPulse(mods: shift, usage: 0) == [rep(shift, [])], "lone Shift pulse was dropped")
+    c.endPulse()
+    check(c.effectiveReport() == .empty, "lone Shift pulse was not released")
+
+    // Never more than six keys, and the newest one is always among them.
+    for i in 0..<8 { _ = c.press(id: i, usage: UInt8(0x10 + i), mods: 0) }
+    check(c.effectiveReport().keys == [0x12, 0x13, 0x14, 0x15, 0x16, 0x17], "six keys at most: \(c.effectiveReport())")
+    check(c.beginPulse(mods: 0, usage: sp).last?.keys == [0x13, 0x14, 0x15, 0x16, 0x17, sp], "a pulse fits in too")
+}
+
+/// Random fingers: whatever the order of presses, lifts and pulses, no key outlives its finger, and
+/// Shift never goes down and up without a key in between.
+func testComposerNeverSticks() {
+    var rng = SystemRandomNumberGenerator()
+    for _ in 0..<2000 {
+        var c = OPDHidStateComposer()
+        var down: Set<Int> = []
+        var last = OPDHidReport.empty
+        var shiftSawKey = true
+        func see(_ r: OPDHidReport) {
+            let newKey = r.keys.contains { !last.keys.contains($0) }
+            if r.mods & 2 != 0 && last.mods & 2 == 0 { shiftSawKey = newKey }
+            if r.mods & 2 != 0 && newKey { shiftSawKey = true }
+            if r.mods & 2 == 0 && last.mods & 2 != 0 { check(shiftSawKey, "lone Shift: \(last) -> \(r)") }
+            check(r.keys.count <= 6 && Set(r.keys).count == r.keys.count, "bad report \(r)")
+            last = r
+        }
+        for _ in 0..<40 {
+            switch Int.random(in: 0..<6, using: &rng) {
+            case 0, 1:
+                let id = Int.random(in: 0..<5, using: &rng)
+                down.insert(id)
+                c.press(id: id, usage: UInt8.random(in: 4..<8, using: &rng), mods: Bool.random(using: &rng) ? 2 : 0,
+                        takesShiftFinger: Bool.random(using: &rng)).forEach(see)
+            case 2, 3:
+                if let id = down.randomElement(using: &rng) { down.remove(id); c.release(id: id); see(c.effectiveReport()) }
+            case 4:
+                c.setHeldMods([0, 2, 8, 10].randomElement(using: &rng)!)
+                see(c.effectiveReport())
+            default:
+                c.beginPulse(mods: Bool.random(using: &rng) ? 2 : 0, usage: UInt8.random(in: 4..<9, using: &rng)).forEach(see)
+                c.endPulse()
+                see(c.effectiveReport())
+            }
+        }
+        for id in down { c.release(id: id); see(c.effectiveReport()) }
+        c.setHeldMods(0)
+        see(c.effectiveReport())
+        check(last == .empty, "stuck after every finger lifted: \(last)")
+    }
 }
 
 func testShiftInChinese(_ keys: [OPDEngineKeyRect]) {
-    let aPt = centerOf("a", in: keys)
     let sm = OPDKeyStrokeStateMachine()
     sm.shiftEngaged = true
     sm.isChineseActive = true
-    _ = sm.handleTouchDown(touchID: 1, point: aPt, timestamp: 1.0, keys: keys)
-    let plain = sm.handleTouchUp(touchID: 1, point: aPt, timestamp: 1.05, keys: keys)
+    let plain = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
     check(plain == [.emitChar(keyID: "a", char: "a", isFlick: false, uppercase: false)],
           "English auto-cap must not reach pinyin: \(plain)")
     sm.shiftEngaged = true
-    _ = sm.handleTouchDown(touchID: 2, point: aPt, timestamp: 2.0, keys: keys)
-    let upper = sm.handleTouchUp(touchID: 2, point: aPt, timestamp: 2.05, keys: keys)
+    let upper = tap(sm, "a", touch: 2, at: 2.0, keys: keys)
     check(upper.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)),
           "Shift chosen by the user must reach the letter in Chinese: \(upper)")
 }
 
 func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
-    let aPt = centerOf("a", in: keys)
-    let spPt = centerOf("space", in: keys)
-    let retPt = centerOf("return", in: keys)
     let bsPt = centerOf("backspace", in: keys)
 
     for (label, setup) in [
@@ -219,31 +354,25 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
     ] {
         let sm = OPDKeyStrokeStateMachine()
         setup(sm)
-        _ = sm.handleTouchDown(touchID: 1, point: aPt, timestamp: 1.0, keys: keys)
-        _ = sm.handleTouchUp(touchID: 1, point: aPt, timestamp: 1.05, keys: keys)
-        _ = sm.handleTouchDown(touchID: 2, point: spPt, timestamp: 1.12, keys: keys)
-        _ = sm.handleTouchUp(touchID: 2, point: spPt, timestamp: 1.16, keys: keys)
-        _ = sm.handleTouchDown(touchID: 3, point: spPt, timestamp: 1.24, keys: keys)
-        let sp2 = sm.handleTouchUp(touchID: 3, point: spPt, timestamp: 1.28, keys: keys)
+        _ = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
+        _ = tap(sm, "space", touch: 2, at: 1.12, keys: keys)
+        let sp2 = tap(sm, "space", touch: 3, at: 1.24, keys: keys)
         check(!sp2.contains(.emitDoubleSpacePeriod), "\(label): double-space must NOT emit period!")
         check(sp2 == [.emitSpace], "\(label): second space must emit .emitSpace")
 
-        _ = sm.handleTouchDown(touchID: 4, point: retPt, timestamp: 1.40, keys: keys)
-        let rActs = sm.handleTouchUp(touchID: 4, point: retPt, timestamp: 1.44, keys: keys)
+        let rActs = tap(sm, "return", touch: 4, at: 1.40, keys: keys)
         check(!rActs.contains(.requestAutoCapitalize(true)), "\(label): return must NOT arm auto-cap!")
     }
 
     // Password field Backspace guard:
-    // macOS NSSecureTextField ignores Option+Backspace (deleteWordBackward:), so neither
-    // long-press Backspace repeat (>1.05s) nor left-swipe on Backspace may escalate to wordLevel=true.
+    // macOS NSSecureTextField ignores Option+Backspace (deleteWordBackward:), so a left-swipe on
+    // Backspace may not escalate to wordLevel=true.
     do {
         let pwSm = OPDKeyStrokeStateMachine()
         pwSm.isPasswordField = true
         pwSm.setExternalContext("secret123")
         let d0 = pwSm.handleTouchDown(touchID: 20, point: bsPt, timestamp: 5.0, keys: keys)
-        check(d0 == [.emitBackspace(wordLevel: false)], "Password initial Backspace must be char-level, got \(d0)")
-        let repLong = pwSm.handleBackspaceRepeatTick(timestamp: 6.5)
-        check(repLong == .emitBackspace(wordLevel: false), "Password long-press Backspace must stay char-level, got \(repLong)")
+        check(d0 == [.holdNextKey(touchID: 20), .emitBackspace(wordLevel: false)], "Password initial Backspace must be char-level, got \(d0)")
         let swPw = pwSm.handleTouchMove(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.55, keys: keys)
         check(swPw == [.emitBackspace(wordLevel: false)], "Password left-swipe Backspace must stay char-level, got \(swPw)")
         _ = pwSm.handleTouchUp(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.60, keys: keys)
@@ -291,6 +420,12 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     check(sw1 == [.emitBackspace(wordLevel: true)], "Backspace left-swipe must emit word-level delete, got \(sw1)")
     _ = sm.handleTouchUp(touchID: 15, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 3.12, keys: keys)
 
+    // Two swipes in one touch are two taps; none of them is a held key.
+    _ = sm.handleTouchDown(touchID: 17, point: bsPt, timestamp: 3.5, keys: keys)
+    let sw2 = sm.handleTouchMove(touchID: 17, point: CGPoint(x: bsPt.x - 70, y: bsPt.y), timestamp: 3.6, keys: keys)
+    check(sw2 == [.emitBackspace(wordLevel: true), .emitBackspace(wordLevel: true)], "two swipe steps: \(sw2)")
+    _ = sm.handleTouchUp(touchID: 17, point: bsPt, timestamp: 3.7, keys: keys)
+
     // A finger resting on Backspace trembles; two seconds of it must not add up to a swipe.
     _ = sm.handleTouchDown(touchID: 16, point: bsPt, timestamp: 4.0, keys: keys)
     for i in 1...240 {
@@ -298,7 +433,6 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
                                       timestamp: 4.0 + Double(i) / 120, keys: keys)
         check(acts.isEmpty, "Resting tremble swiped a word away at move \(i): \(acts)")
     }
-    check(sm.handleBackspaceRepeatTick(timestamp: 6.0) == .emitBackspace(wordLevel: true), "Tremble must not reset the hold")
     _ = sm.handleTouchUp(touchID: 16, point: bsPt, timestamp: 6.1, keys: keys)
 
     // 4. Modifier 3-state tracker
@@ -310,12 +444,14 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     check(mt.consumeOneShots() && mt.state(for: 0x02) == .off, "consumeOneShots must clear oneShot")
 }
 
-/// A tap types the key it landed on, however the finger rolls; only a deliberate slide changes it.
+/// Without the slide gesture the key is the one the finger landed on. With it, a tap still types that
+/// key however the finger rolls, and only a deliberate slide changes it.
 func testSlideToAnotherLetter(_ keys: [OPDEngineKeyRect]) {
     let g = keys.first { $0.id == "g" }!.hitFrame
     let landed = CGPoint(x: g.maxX - 4, y: g.midY)
-    func typed(_ path: [(dx: CGFloat, dy: CGFloat, t: Double)], next: Bool = false, flick: Bool = false) -> [String] {
+    func typed(_ path: [(dx: CGFloat, dy: CGFloat, t: Double)], next: Bool = false, flick: Bool = false, slide: Bool = true) -> [String] {
         let sm = OPDKeyStrokeStateMachine()
+        sm.config.enableSlideRetarget = slide
         sm.config.enableKeyFlick = flick
         var out = sm.handleTouchDown(touchID: 1, point: landed, timestamp: 1, keys: keys)
         for p in path.dropLast() {
@@ -329,6 +465,11 @@ func testSlideToAnotherLetter(_ keys: [OPDEngineKeyRect]) {
         }
         out += sm.handleTouchUp(touchID: 1, point: end, timestamp: 1 + last.t, keys: keys)
         return out.compactMap { if case .emitChar(_, let ch, _, _) = $0 { return ch } else { return nil } }
+    }
+    check(!OPDEngineConfig().enableSlideRetarget, "the slide gesture is off by default")
+    for next in [false, true] {
+        check(typed([(30, 0, 0.05), (30, 0, 0.15), (96, 0, 0.60), (96, 0, 0.90)], next: next, slide: false) == ["g"],
+              "a typed key is never changed or typed twice")
     }
     // 'h' starts 4 pt to the right, 'b'/'v' below, 't'/'y' above.
     check(typed([(6, 0, 0.05)]) == ["g"], "crossing the gap keeps the key")
@@ -355,32 +496,19 @@ func testSlideToAnotherLetter(_ keys: [OPDEngineKeyRect]) {
     check(typed([(0, 12, 0.3), (0, 24, 0.6)], flick: true) == ["g"], "a slow downward roll is not a flick")
 }
 
-func testErgonomicsDoubleSpaceAutoCapAndWordBackspace(_ keys: [OPDEngineKeyRect]) {
+func testErgonomicsDoubleSpaceAndAutoCap(_ keys: [OPDEngineKeyRect]) {
     let sm = OPDKeyStrokeStateMachine()
-    let aPt = centerOf("a", in: keys)
-    let spPt = centerOf("space", in: keys)
-    let bsPt = centerOf("backspace", in: keys)
-
-    _ = sm.handleTouchDown(touchID: 1, point: aPt, timestamp: 1.0, keys: keys)
-    _ = sm.handleTouchUp(touchID: 1, point: aPt, timestamp: 1.05, keys: keys)
-    _ = sm.handleTouchDown(touchID: 2, point: spPt, timestamp: 1.12, keys: keys)
-    check(sm.handleTouchUp(touchID: 2, point: spPt, timestamp: 1.16, keys: keys) == [.emitSpace], "First space")
-    _ = sm.handleTouchDown(touchID: 3, point: spPt, timestamp: 1.28, keys: keys)
-    let sp2 = sm.handleTouchUp(touchID: 3, point: spPt, timestamp: 1.32, keys: keys)
+    _ = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
+    check(tap(sm, "space", touch: 2, at: 1.12, keys: keys) == [.emitSpace], "First space")
+    let sp2 = tap(sm, "space", touch: 3, at: 1.28, keys: keys)
     check(sp2.contains(.emitDoubleSpacePeriod) && sp2.contains(.requestAutoCapitalize(true)), "Double-space period")
 
-    _ = sm.handleTouchDown(touchID: 4, point: aPt, timestamp: 1.50, keys: keys)
-    let capA = sm.handleTouchUp(touchID: 4, point: aPt, timestamp: 1.55, keys: keys)
+    let capA = tap(sm, "a", touch: 4, at: 1.50, keys: keys)
     check(capA.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)), "Auto-cap A")
     check(capA.contains(.requestAutoCapitalize(false)), "Auto-cap disarm")
 
     sm.setLayerIsNonLetters(true)
-    _ = sm.handleTouchDown(touchID: 5, point: spPt, timestamp: 2.0, keys: keys)
-    check(sm.handleTouchUp(touchID: 5, point: spPt, timestamp: 2.05, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
-
-    _ = sm.handleTouchDown(touchID: 6, point: bsPt, timestamp: 3.0, keys: keys)
-    check(sm.handleBackspaceRepeatTick(timestamp: 3.5) == .emitBackspace(wordLevel: false), "0.5s char BS")
-    check(sm.handleBackspaceRepeatTick(timestamp: 4.3) == .emitBackspace(wordLevel: true), "1.3s word BS")
+    check(tap(sm, "space", touch: 5, at: 2.0, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
 }
 
 func testFloatingKeyboardQuadrantAvoidance() {
@@ -442,15 +570,17 @@ struct KbdEngineSwiftTestMain {
         let keys = buildIPadMiniKeyplane()
         testDynamicHitTestingAndDefaults(keys)
         testRolloverFastTwoThumbTyping(keys)
-        testHidStateComposerZeroOverwrite()
+        testPressOnLanding(keys)
+        testHidStateComposer()
+        testComposerNeverSticks()
         testChineseTerminalPasswordGuards(keys)
         testShiftInChinese(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testSlideToAnotherLetter(keys)
-        testErgonomicsDoubleSpaceAutoCapAndWordBackspace(keys)
+        testErgonomicsDoubleSpaceAndAutoCap(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (11/11 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + slide to another letter + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (13/13 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + slide to another letter + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

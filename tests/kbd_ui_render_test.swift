@@ -43,16 +43,38 @@ final class MockKeyboardHID: OPDKeyboardHID {
     func clearDirectTouchRect() -> Bool { true }
 
     var sentReports: [(mods: UInt8, keys: [UInt8])] = []
+    /// What macOS sees: keys that went down, as "modifiers:usage", and the time of every report.
+    private(set) var presses: [String] = []
+    private(set) var pressTimes: [CFTimeInterval] = []
+    private(set) var releaseTimes: [CFTimeInterval] = []
+    private(set) var reportTimes: [CFTimeInterval] = []
+    private(set) var down: [UInt8] = []
+    private(set) var mods: UInt8 = 0
+    var isIdle: Bool { down.isEmpty && mods == 0 }
+    func takePresses() -> [String] {
+        defer { presses = []; pressTimes = []; releaseTimes = []; reportTimes = [] }
+        return presses
+    }
+    private func observe(_ m: UInt8, _ keys: [UInt8]) {
+        let now = CACurrentMediaTime()
+        reportTimes.append(now)
+        for k in keys where !down.contains(k) { presses.append("\(m):\(k)"); pressTimes.append(now) }
+        for _ in down.filter({ !keys.contains($0) }) { releaseTimes.append(now) }
+        down = keys
+        mods = m
+    }
     @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool {
         var arr: [UInt8] = []
         if let keys, count > 0 {
             for i in 0..<Int(count) { arr.append(keys[i]) }
         }
         sentReports.append((mods, arr))
+        observe(mods, arr)
         return true
     }
     @discardableResult func clearAllKeys() -> Bool {
         sentReports.append((0, []))
+        observe(0, [])
         return true
     }
     func emittedUsages() -> [UInt8] {
@@ -639,8 +661,8 @@ func runLockScreenSuite() {
     print("PASS: kbd lock screen layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
 }
 
-/// Slow and trembling fingers, as in continuous typing: with the touch gestures off nothing but the
-/// pressed key is typed, with the space cursor on no space is lost, and a held Backspace repeats.
+/// Slow and trembling fingers: the key under the finger is down from the landing to the lift, so that
+/// macOS can repeat it, and is pressed once. With the space cursor on no space is lost.
 @MainActor
 func runHeldKeySuite() {
     let bridge = MockKeyboardHID()
@@ -662,12 +684,7 @@ func runHeldKeySuite() {
         keyView.injectSyntheticTouchUp(id: touch)
         wait(0.05)
     }
-    /// Every press as "modifiers:usage".
-    func presses() -> [String] {
-        let out = bridge.sentReports.flatMap { r in r.keys.filter { $0 != 0 }.map { "\(r.mods):\($0)" } }
-        bridge.sentReports.removeAll()
-        return out
-    }
+    func presses() -> [String] { bridge.takePresses() }
     func usage(_ id: String) -> UInt8 {
         for c in keyView.cells where c.spec.id == id {
             if case .character(let u, _, _, _, _, _, _, _) = c.spec.role { return u }
@@ -676,7 +693,13 @@ func runHeldKeySuite() {
     }
 
     for (n, id) in ["q", "e", "h", "j"].enumerated() {
-        hold(id, seconds: 0.6, touch: 10 + n)
+        keyView.injectSyntheticTouchDown(id: 10 + n, point: center(id))
+        check(bridge.down == [usage(id)], "\(id) must go down in the same turn: \(bridge.down)")
+        wait(0.6)
+        check(bridge.down == [usage(id)], "\(id) must stay down with the finger")
+        keyView.injectSyntheticTouchUp(id: 10 + n)
+        wait(0.05)
+        check(bridge.isIdle, "\(id) must go up with the finger")
         let got = presses()
         check(got == ["0:\(usage(id))"] && mock.variantsShown == 0, "holding \(id) typed \(got)")
     }
@@ -711,9 +734,21 @@ func runHeldKeySuite() {
     }
     keyView.spaceCursorEnabled = false
 
-    // A finger that stops on another key sends no more moves; the highlight and the key still follow.
-    mock.callouts.removeAll()
+    // Without the slide gesture the landed key stays down, wherever the finger goes.
     let g = center("g"), h = center("h")
+    mock.callouts.removeAll()
+    keyView.injectSyntheticTouchDown(id: 29, point: g)
+    keyView.injectSyntheticTouchMove(id: 29, point: h)
+    wait(0.4)
+    check(bridge.down == [usage("g")], "the landed key stays down")
+    keyView.injectSyntheticTouchUp(id: 29)
+    wait(0.05)
+    let landed = presses()
+    check(landed == ["0:\(usage("g"))"] && mock.callouts.map(\.text) == ["g"] && bridge.isIdle, "rolling from g to h typed \(landed)")
+
+    // With it, a finger that stops on another key sends no more moves; the highlight and the key still follow.
+    keyView.slideToChangeKeyEnabled = true
+    mock.callouts.removeAll()
     keyView.injectSyntheticTouchDown(id: 30, point: g)
     keyView.injectSyntheticTouchMove(id: 30, point: h)
     drainRunLoop(timeout: 1.0) { mock.callouts.last?.text == "h" }
@@ -738,44 +773,202 @@ func runHeldKeySuite() {
     check(mock.variantsShown > 0, "holding a key opens its variants while the switch is on")
     _ = presses()
     keyView.longPressVariantsEnabled = false
+    keyView.slideToChangeKeyEnabled = false
 
-    // Backspace: a trembling finger that also rolls across the key keeps repeating until it lifts.
+    // Backspace: one press for the whole hold, however the finger trembles, renewed often enough for the
+    // driver's 3 s limit, also while AppKit tracks an event.
     let bs = center("bs")
     let bulkBefore = mock.bulkDeleteCount
-    keyView.inputContextKind = .password // character by character for the whole hold
-    keyView.injectSyntheticTouchDown(id: 40, point: bs)
-    keyView.injectSyntheticTouchMove(id: 40, point: NSPoint(x: bs.x + 14, y: bs.y + 12))
-    let start = Date()
-    var step = 0
-    while Date().timeIntervalSince(start) < 2.0 {
-        step += 1
-        let dx: CGFloat = step % 2 == 0 ? 14 : 12
-        keyView.injectSyntheticTouchMove(id: 40, point: NSPoint(x: bs.x + dx, y: bs.y + 12))
-        wait(0.008)
+    for tracking in [false, true] {
+        keyView.injectSyntheticTouchDown(id: 40, point: bs)
+        let start = Date()
+        var step = 0
+        while Date().timeIntervalSince(start) < 3.6 {
+            step += 1
+            keyView.injectSyntheticTouchMove(id: 40, point: NSPoint(x: bs.x + (step % 2 == 0 ? 14 : 12), y: bs.y + 12))
+            RunLoop.current.run(mode: tracking ? .eventTracking : .default, before: Date().addingTimeInterval(0.01))
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        check(bridge.down == [OPDHidKey.backspace], "Backspace must stay down, tracking=\(tracking)")
+        let times = bridge.reportTimes
+        let gaps = zip(times.dropFirst(), times).map { $0 - $1 }
+        check(times.count >= 3 && gaps.allSatisfy { $0 < 1.5 }, "held Backspace is renewed late, tracking=\(tracking): \(gaps)")
+        keyView.injectSyntheticTouchUp(id: 40)
+        wait(0.05)
+        let got = presses()
+        check(got == ["0:\(OPDHidKey.backspace)"] && bridge.isIdle, "held Backspace pressed \(got), tracking=\(tracking)")
     }
-    let early = presses()
-    wait(0.5)
-    let late = presses()
-    keyView.injectSyntheticTouchUp(id: 40)
-    wait(0.05)
-    _ = presses()
-    wait(0.3)
-    check(early.count >= 10 && Set(early + late) == ["0:\(OPDHidKey.backspace)"], "held Backspace typed \(early.count) deletes in 2 s")
-    check(late.count >= 3, "held Backspace stopped repeating: \(late.count) deletes in the last 0.5 s")
     check(mock.bulkDeleteCount == bulkBefore, "a resting finger must not count as a swipe")
-    check(presses().isEmpty, "Backspace repeats after the finger lifted")
 
-    keyView.injectSyntheticTouchDown(id: 41, point: bs)
-    let trackingEnd = Date().addingTimeInterval(1.0)
-    while Date() < trackingEnd {
-        RunLoop.current.run(mode: .eventTracking, before: Date().addingTimeInterval(0.01))
-        Thread.sleep(forTimeInterval: 0.002)
-    }
-    keyView.injectSyntheticTouchUp(id: 41)
+    // A swipe lets go of the key before it deletes words.
+    keyView.injectSyntheticTouchDown(id: 42, point: bs)
+    keyView.injectSyntheticTouchMove(id: 42, point: NSPoint(x: bs.x - 36, y: bs.y))
     wait(0.05)
-    let tracked = presses().count
-    check(tracked >= 4, "held Backspace while AppKit tracks an event typed \(tracked) deletes")
-    print("PASS: kbd held keys (gestures off, no lost space, slide by dwell, Backspace \(early.count)+\(late.count) repeats under tremble)")
+    check(bridge.isIdle, "a swiping finger holds no key")
+    keyView.injectSyntheticTouchUp(id: 42)
+    wait(0.05)
+    let swiped = presses()
+    check(swiped == ["0:\(OPDHidKey.backspace)", "\(OPDHidMod.opt):\(OPDHidKey.backspace)"], "swipe on Backspace: \(swiped)")
+    print("PASS: kbd held keys (down with the finger, up with the finger, renewed for the driver)")
+}
+
+/// Several fingers, changed layers and lost touches: every key ends with its finger.
+@MainActor
+func runManyFingersSuite() {
+    let bridge = MockKeyboardHID()
+    let mock = MockKeyboardDelegate()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.bridge = bridge
+    keyView.delegate = mock
+    keyView.isPortrait = true
+    keyView.rebuildLayout()
+    let a = OPDHidKey.a, n = OPDHidKey.n, c = OPDHidKey.c
+    let shift = OPDHidMod.shift, cmd = OPDHidMod.cmd
+
+    func center(_ id: String) -> NSPoint {
+        guard let cell = keyView.cells.first(where: { $0.spec.id == id }) else { fatalError("no key \(id)") }
+        return NSPoint(x: cell.frame.midX, y: cell.frame.midY)
+    }
+    func down(_ id: String, _ touch: Int) { keyView.injectSyntheticTouchDown(id: touch, point: center(id)) }
+    func up(_ touch: Int, cancelled: Bool = false) { keyView.injectSyntheticTouchUp(id: touch, cancelled: cancelled) }
+    func wait(_ seconds: TimeInterval) { drainRunLoop(timeout: seconds) { false } }
+    func expectIdle(_ what: String, _ typed: [String]) {
+        wait(0.05)
+        check(bridge.isIdle, "\(what): still down \(bridge.mods):\(bridge.down)")
+        let got = bridge.takePresses()
+        check(got == typed, "\(what): typed \(got), expected \(typed)")
+    }
+
+    // Three letters at once, lifted in another order.
+    down("a", 1); down("n", 2); down("c", 3)
+    check(bridge.down == [a, n, c], "three keys down: \(bridge.down)")
+    wait(0.02)
+    up(2)
+    check(bridge.down == [a, c], "the middle one lifts")
+    up(1); up(3)
+    expectIdle("three fingers", ["0:\(a)", "0:\(n)", "0:\(c)"])
+
+    // Two fingers in turn on one key.
+    down("a", 1); wait(0.02); down("a", 2)
+    up(1)
+    check(bridge.down == [a], "the second finger holds the key")
+    up(2)
+    expectIdle("same key twice", ["0:\(a)", "0:\(a)"])
+
+    // A tap whose start and end arrive together is still long enough to be seen.
+    bridge.sentReports.removeAll()
+    down("a", 1); up(1); down("n", 2); up(2)
+    wait(0.05)
+    let lengths = zip(bridge.releaseTimes, bridge.pressTimes).map { $0 - $1 }
+    check(lengths.count == 2 && lengths.allSatisfy { $0 >= 0.005 }, "coalesced taps are too short: \(lengths)")
+    expectIdle("coalesced taps", ["0:\(a)", "0:\(n)"])
+
+    // Cancelled touches lift their key as well.
+    down("a", 1); wait(0.02); up(1, cancelled: true)
+    expectIdle("cancelled touch", ["0:\(a)"])
+
+    // Shift under another finger, put down and lifted while keys are held.
+    down("lshift", 1); down("a", 2); wait(0.02)
+    check(bridge.mods == shift && bridge.down == [a], "Shift+A is down")
+    up(1); wait(0.02)
+    check(bridge.mods == 0 && bridge.down == [a], "lifting Shift leaves A down")
+    down("lshift", 3); wait(0.02)
+    check(bridge.mods == 0, "Shift alone does not reach a key that is already down")
+    down("n", 4); wait(0.02)
+    up(2); up(3); up(4)
+    expectIdle("Shift around held keys", ["\(shift):\(a)", "\(shift):\(n)"])
+
+    // One-shot Shift belongs to one letter, also when the next one overlaps it.
+    down("lshift", 1); up(1); down("a", 2); wait(0.02); down("n", 3); wait(0.02)
+    up(3); wait(0.02)
+    check(bridge.mods == 0 && bridge.down == [a], "Shift must not come back for the held A")
+    up(2)
+    expectIdle("one-shot Shift", ["\(shift):\(a)", "0:\(n)"])
+
+    // Cmd under a finger, lifted before the letter.
+    down("cmd_l", 1); down("c", 2); wait(0.02); up(1); wait(0.02)
+    check(bridge.mods == 0 && bridge.down == [c], "Cmd lifts on its own")
+    up(2)
+    expectIdle("Cmd+C", ["\(cmd):\(c)"])
+
+    // The layer and the shape change under a held key.
+    for layer in [OPDKeyboardLayer.numbers, .symbols] {
+        down("a", 1); wait(0.02)
+        keyView.currentLayer = layer
+        keyView.isPortrait.toggle()
+        wait(0.02)
+        check(bridge.down == [a], "a changed layer leaves the key with its finger")
+        up(1)
+        keyView.currentLayer = .letters
+        expectIdle("layer \(layer)", ["0:\(a)"])
+    }
+    // With a gesture on, a waiting letter is typed before the layer key replaces its layer.
+    keyView.isPortrait = true
+    keyView.slideToChangeKeyEnabled = true
+    guard let layerKey = keyView.cells.first(where: { if case .layerSwitch = $0.spec.role { return true } else { return false } })?.spec.id
+    else { fatalError("no layer key") }
+    down("a", 1); down(layerKey, 2)
+    check(keyView.currentLayer != .letters, "layer key")
+    up(1); up(2)
+    keyView.slideToChangeKeyEnabled = false
+    keyView.currentLayer = .letters
+    expectIdle("waiting letter and layer key", ["0:\(a)"])
+
+    // Password fields get the same presses.
+    keyView.inputContextKind = .password
+    down("a", 1); wait(0.3)
+    check(bridge.down == [a], "held in a password field")
+    up(1)
+    expectIdle("password field", ["0:\(a)"])
+    keyView.inputContextKind = .normal
+
+    // Hiding, locking and pinching reset the view; the finger that is still there types nothing more.
+    for sendClear in [false, true] {
+        down("a", 1); down("lshift", 2); wait(0.02)
+        keyView.resetAllInputState(sendClear: sendClear)
+        check(bridge.isIdle, "reset must lift every key at once, sendClear=\(sendClear)")
+        keyView.injectSyntheticTouchMove(id: 1, point: center("n"))
+        up(1); up(2)
+        expectIdle("reset", ["0:\(a)"])
+    }
+    // A reset in the middle of queued output.
+    keyView.sendComboTap(mods: cmd, usage: c)
+    keyView.sendComboTap(mods: cmd, usage: n)
+    down("a", 1)
+    keyView.resetAllInputState(sendClear: true)
+    up(1)
+    expectIdle("reset with a queue", ["\(cmd):\(c)"])
+    down("a", 1); wait(0.02); up(1)
+    expectIdle("typing after a reset", ["0:\(a)"])
+    keyView.acceptsKeys = false
+    down("a", 1); up(1)
+    expectIdle("hidden keyboard", [])
+    keyView.acceptsKeys = true
+
+    // AppKit loses the end of a touch: the touch screen's own last lift ends it.
+    down("a", 1); wait(0.02)
+    keyView.noteTouchScreenEdge(isDown: false)
+    wait(0.2)
+    expectIdle("lost lift", ["0:\(a)"])
+    // The next finger is already down: its key must not be cut short.
+    down("a", 1); up(1)
+    keyView.noteTouchScreenEdge(isDown: false)
+    keyView.noteTouchScreenEdge(isDown: true)
+    down("n", 2); wait(0.2)
+    check(bridge.down == [n], "a new touch keeps its key")
+    up(2)
+    expectIdle("lift and new touch", ["0:\(a)", "0:\(n)"])
+
+    // The app hangs beyond the driver's limit: the driver has let go, and nothing is pressed again.
+    down("a", 1); wait(0.02)
+    let reportsBefore = bridge.sentReports.count
+    Thread.sleep(forTimeInterval: 3.2)
+    wait(0.1)
+    let after = bridge.sentReports.dropFirst(reportsBefore)
+    check(!after.isEmpty && after.allSatisfy { $0.keys.isEmpty && $0.mods == 0 }, "after a stall: \(after)")
+    up(1)
+    expectIdle("stall", ["0:\(a)"])
+    print("PASS: kbd many fingers (overlap, same key, Shift, layers, reset, lost lift, stall: no key outlives its finger)")
 }
 
 /// The space bar carries no text: every pixel row across its middle is one colour.
@@ -881,6 +1074,7 @@ struct KbdUIRenderTestMain {
             runLockScreenSuite()
             runShiftSuite()
             runHeldKeySuite()
+            runManyFingersSuite()
             runBlankSpaceBarSuite()
         }
     }

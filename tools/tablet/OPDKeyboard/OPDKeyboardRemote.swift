@@ -87,6 +87,8 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var keyFlickEnabled: Bool
     var longPressVariantsEnabled: Bool
     var spaceCursorEnabled: Bool
+    /// Missing in the reports of a keyboard that has no such setting.
+    var slideToChangeKeyEnabled: Bool?
     var customShortcuts: [String]
 
     func encoded() -> String? {

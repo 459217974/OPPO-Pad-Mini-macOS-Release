@@ -8,13 +8,12 @@
 //
 // Implements:
 //   1. OPDDynamicHitTester: optional centroid Y-bias + bigram expansion (default OFF in prod)
-//   2. OPDKeyStrokeStateMachine: True Touch-Up + Rollover state machine (2nd finger down commits
-//      1st finger immediately in arrival order — including spacebar! — eliminating key swaps like
-//      "thec at" and eliminating "emit-then-Backspace" hacks for Key Flicks & long-press variants)
+//   2. OPDKeyStrokeStateMachine: a key goes down when the finger lands and up when it lifts, like a
+//      physical key. While a touch gesture is on, the keys it can change wait for the lift or for the
+//      next finger, whichever comes first, so no gesture has to take a typed character back.
 //   3. OPDModifierChordTracker: 3-state modifiers (One-Shot / Double-Tap Lock / Physical Chord)
 //      + Chord Slide (hold Cmd/Opt/Ctrl and slide to target key, lift to emit combo)
-//   4. OPDHidStateComposer: separates held 6KRO state from transient quick-tap pulses so
-//      enqueueQuickTap NEVER overwrites held keys or causes ghost double-typing
+//   4. OPDHidStateComposer: merges the keys under the fingers with short pulses into HID reports
 //   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection (never resizes or
 //      moves the active application window)
 //   6. OPDContrastMath & OPDKeyboardPalette: WCAG 2.1 contrast tokens (>= 4.5:1 guaranteed)
@@ -36,6 +35,7 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
     public let isShift: Bool
     public let isModifier: Bool
     public let isCharacter: Bool       // letter or punctuation/number character key
+    public let hasVariants: Bool       // holding it can open accents and symbols
     public let hitFrame: CGRect        // edge-to-edge hit box (flipped top-left coordinates)
 
     public init(
@@ -49,6 +49,7 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
         isShift: Bool = false,
         isModifier: Bool = false,
         isCharacter: Bool? = nil,
+        hasVariants: Bool = false,
         hitFrame: CGRect
     ) {
         self.id = id
@@ -61,11 +62,15 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
         self.isShift = isShift
         self.isModifier = isModifier || isShift
         self.isCharacter = isCharacter ?? (isLetter || (!isSpace && !isBackspace && !isReturn && !isShift && !isModifier && primaryChar.count == 1))
+        self.hasVariants = hasVariants
         self.hitFrame = hitFrame
     }
 }
 
 public enum OPDEngineAction: Equatable, Sendable {
+    /// The next key of the list goes down now and stays down until this touch lifts. Every other key
+    /// is a complete tap.
+    case holdNextKey(touchID: Int)
     case emitChar(keyID: String, char: String, isFlick: Bool, uppercase: Bool)
     case emitSpace
     case emitDoubleSpacePeriod // Backspace + ". " (suppressed in Chinese/Terminal/Password)
@@ -86,8 +91,14 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var flickMaxDurationSec: Double = 0.36
     public var flickMinVerticalRatio: CGFloat = 1.428
     public var doubleSpacePeriodMaxGapSec: Double = 0.42
-    public var backspaceWordAccelDelaySec: Double = 1.05
     public var backspaceSwipeWordStepPt: CGFloat = 32.0
+    /// The switches below, and `enableKeyFlick`, are touch gestures that decide what a key types after
+    /// the finger has landed. Keys they apply to are typed on the lift and do not repeat.
+    /// Default OFF: a landed key is already typed, and only a deleted character could take it back.
+    public var enableSlideRetarget: Bool = false
+    public var enableVariants: Bool = false
+    public var enableSpaceCursor: Bool = false
+    public var enableQuickPath: Bool = false
     /// A finger moves to another letter only after it is this far outside the letter it is on...
     public var slideRetargetMarginPt: CGFloat = 12.0
     /// ...and has stayed on the other letter this long. A shorter tap always types the key it landed on.
@@ -208,7 +219,7 @@ public enum OPDDynamicHitTester {
     }
 }
 
-// MARK: - 2. Unified Touch-Up + Rollover Keystroke State Machine
+// MARK: - 2. Keystroke State Machine
 
 public final class OPDKeyStrokeStateMachine {
     public struct ActiveTouch {
@@ -250,7 +261,6 @@ public final class OPDKeyStrokeStateMachine {
 
     private var lastSpaceCommitTime: Double = -10.0
     private var lastCommittedWasWordChar: Bool = false
-    private var backspaceHoldStart: Double?
 
     public init(config: OPDEngineConfig = OPDEngineConfig()) {
         self.config = config
@@ -295,7 +305,6 @@ public final class OPDKeyStrokeStateMachine {
 
     public func reset() {
         activeTouches.removeAll()
-        backspaceHoldStart = nil
     }
 
     /// Mark an active touch as already handled (e.g. entered 2D cursor trackpad or long-press variants).
@@ -307,14 +316,39 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func handleTouchCancel(touchID: Int) {
-        if let t = activeTouches.removeValue(forKey: touchID), t.key.isBackspace {
-            backspaceHoldStart = nil
-        }
+        activeTouches.removeValue(forKey: touchID)
     }
 
-    /// Touch-Down: implements true iPadOS Rollover commit — if another uncommitted touch
-    /// (including Spacebar!) is already active when this finger lands, IMMEDIATELY commit
-    /// the earlier touch first in arrival order!
+    /// True while a touch gesture can still change what the key types, so it is not sent on landing.
+    public func waitsForLift(_ key: OPDEngineKeyRect) -> Bool {
+        if key.isSpace { return config.enableSpaceCursor }
+        guard key.isCharacter else { return false }
+        return (config.enableKeyFlick && key.flickChar != nil)
+            || (config.enableVariants && key.hasVariants)
+            || (config.enableSlideRetarget && key.isLetter)
+            || (config.enableQuickPath && key.isLetter && !isChineseActive && !isPasswordField)
+    }
+
+    /// Types the keys that still wait for their lift, in arrival order. Called before any later key,
+    /// so overlapping fingers never swap letters.
+    public func commitWaitingTouches(timestamp: Double, keys: [OPDEngineKeyRect]) -> [OPDEngineAction] {
+        guard config.enableRolloverCommit else { return [] }
+        var actions: [OPDEngineAction] = []
+        let waiting = activeTouches.values
+            .filter { !$0.committed && !$0.cancelledByGesture }
+            .sorted { $0.downTime < $1.downTime }
+        for var t in waiting {
+            trackSlide(&t, to: t.currentPoint, timestamp: timestamp, keys: keys)
+            t.committed = true
+            t.previewingFlick = false
+            activeTouches[t.touchID] = t
+            let flicked = isFlick(t, at: t.currentPoint, timestamp: timestamp)
+            actions.append(contentsOf: commitKey(t.key, isFlick: flicked, timestamp: timestamp))
+        }
+        return actions
+    }
+
+    /// Touch-Down: types the keys that still wait, then presses the new one unless it waits too.
     public func handleTouchDown(
         touchID: Int,
         point: CGPoint,
@@ -326,24 +360,8 @@ public final class OPDKeyStrokeStateMachine {
 
         let hitOpt = preResolvedKey ?? OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config)
 
-        // Rollover: when a new non-modifier key lands, commit any earlier uncommitted
-        // character/space/return touch in arrival order so fast typing NEVER swaps "the cat" -> "thec at"!
-        let newIsModifier = hitOpt?.isModifier ?? false
-        if config.enableRolloverCommit && !activeTouches.isEmpty && !newIsModifier {
-            let earlierIDs = activeTouches.values
-                .filter { !$0.committed && !$0.cancelledByGesture && !$0.key.isModifier && !$0.key.isBackspace }
-                .sorted { $0.downTime < $1.downTime }
-                .map { $0.touchID }
-            for eid in earlierIDs {
-                if var prev = activeTouches[eid] {
-                    trackSlide(&prev, to: prev.currentPoint, timestamp: timestamp, keys: keys)
-                    prev.committed = true
-                    prev.previewingFlick = false
-                    activeTouches[eid] = prev
-                    let flicked = isFlick(prev, at: prev.currentPoint, timestamp: timestamp)
-                    actions.append(contentsOf: commitKey(prev.key, isFlick: flicked, timestamp: timestamp))
-                }
-            }
+        if !(hitOpt?.isModifier ?? false) {
+            actions = commitWaitingTouches(timestamp: timestamp, keys: keys)
         }
 
         guard let hit = hitOpt else { return actions }
@@ -359,7 +377,7 @@ public final class OPDKeyStrokeStateMachine {
         )
         if hit.isBackspace {
             touch.committed = true
-            backspaceHoldStart = timestamp
+            actions.append(.holdNextKey(touchID: touchID))
             actions.append(.emitBackspace(wordLevel: false))
             if !typedBuffer.isEmpty { typedBuffer.removeLast() }
             lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
@@ -368,6 +386,10 @@ public final class OPDKeyStrokeStateMachine {
             shiftEngaged = true
         } else if hit.isModifier {
             touch.committed = true
+        } else if !waitsForLift(hit) {
+            touch.committed = true
+            actions.append(.holdNextKey(touchID: touchID))
+            actions.append(contentsOf: commitKey(hit, isFlick: false, timestamp: timestamp))
         }
         activeTouches[touchID] = touch
         return actions
@@ -396,7 +418,6 @@ public final class OPDKeyStrokeStateMachine {
                 while t.swipeDeleteAnchorX - point.x >= config.backspaceSwipeWordStepPt {
                     t.swipeDeleteAnchorX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true
-                    backspaceHoldStart = nil // pause auto-repeat while actively swiping
                     if isPasswordField {
                         if !typedBuffer.isEmpty { typedBuffer.removeLast() }
                         actions.append(.emitBackspace(wordLevel: false))
@@ -445,10 +466,10 @@ public final class OPDKeyStrokeStateMachine {
         return canFlick(t, timestamp: timestamp) && dy >= config.flickCommitDyPt && dy >= abs(dx) * config.flickMinVerticalRatio
     }
 
-    /// Moves the touch to another letter once the finger is clearly off its own and has stayed there.
+    /// Moves a waiting touch to another letter once the finger is clearly off its own and has stayed there.
     private func trackSlide(_ t: inout ActiveTouch, to point: CGPoint, timestamp: Double, keys: [OPDEngineKeyRect]) {
         let margin = config.slideRetargetMarginPt
-        guard t.key.isLetter,
+        guard config.enableSlideRetarget, t.key.isLetter,
               !t.key.hitFrame.insetBy(dx: -margin, dy: -margin).contains(point),
               let hit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
               hit.isLetter, hit.id != t.key.id
@@ -467,7 +488,8 @@ public final class OPDKeyStrokeStateMachine {
         }
     }
 
-    /// Touch-Up: commits an uncommitted touch (or cancels it after a long slide) and clears state.
+    /// Touch-Up: types a key that waited (or cancels it after a long slide) and clears state. A pressed
+    /// key needs no action here; the caller releases it.
     public func handleTouchUp(
         touchID: Int,
         point: CGPoint,
@@ -475,10 +497,6 @@ public final class OPDKeyStrokeStateMachine {
         keys: [OPDEngineKeyRect]
     ) -> [OPDEngineAction] {
         guard var t = activeTouches.removeValue(forKey: touchID) else { return [] }
-        if t.key.isBackspace {
-            backspaceHoldStart = nil
-            return []
-        }
         if t.key.isModifier || t.committed || t.cancelledByGesture {
             return []
         }
@@ -492,20 +510,6 @@ public final class OPDKeyStrokeStateMachine {
             }
         }
         return commitKey(t.key, isFlick: flicked, timestamp: timestamp)
-    }
-
-    /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay
-    /// (stays char-level in password fields so NSSecureTextField never drops Option+Backspace).
-    public func handleBackspaceRepeatTick(timestamp: Double) -> OPDEngineAction {
-        let elapsed = backspaceHoldStart.map { timestamp - $0 } ?? 0.0
-        let wordLevel = !isPasswordField && (elapsed >= config.backspaceWordAccelDelaySec)
-        if wordLevel {
-            deleteWordFromBuffer()
-        } else if !typedBuffer.isEmpty {
-            typedBuffer.removeLast()
-        }
-        lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
-        return .emitBackspace(wordLevel: wordLevel)
     }
 
     private func deleteWordFromBuffer() {
@@ -588,7 +592,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 }
 
-// MARK: - 3. HID 6KRO + Transient Pulse Composer (Zero Ghost Double-Typing!)
+// MARK: - 3. HID Report Composer
 
 public struct OPDHidReport: Equatable, Sendable {
     public let mods: UInt8
@@ -602,49 +606,93 @@ public struct OPDHidReport: Equatable, Sendable {
     public static let empty = OPDHidReport(mods: 0, keys: [])
 }
 
-/// Merges physically held keys/modifiers with transient one-shot pulses (e.g. rollover tap,
-/// spacebar, backspace repeat, cursor arrow) so pulsing a key NEVER clears and re-presses
-/// an already-held key!
+/// Turns the keys under the fingers and short pulses (combos, cursor steps) into HID reports.
+///
+/// A report has one set of modifiers for all keys, so the modifiers that come with a key (one-shot
+/// Shift, the Shift of "!") belong to the key pressed last. They end when that key lifts or another key
+/// goes down, and never return for a key that is still held: Shift would then go down and up with no key
+/// in between, which Chinese input methods read as their Chinese/English switch. For the same reason a
+/// finger resting on Shift is reported only together with a key.
 public struct OPDHidStateComposer: Sendable {
     private static let shiftBit: UInt8 = 0x02
+    private static let maxKeys = 6
+
+    private struct HeldKey: Sendable {
+        let id: Int
+        let usage: UInt8
+    }
 
     public private(set) var heldMods: UInt8 = 0
-    public private(set) var heldKeys: [UInt8] = []
-    public private(set) var pulseMods: UInt8 = 0
-    public private(set) var pulseUsage: UInt8 = 0
+    public private(set) var isShiftFingerDown = false
+    private var held: [HeldKey] = []
+    private var keyMods: UInt8 = 0
+    private var keyModsOwner: Int?
+    private var keyTakesShiftFinger = false
+    private var pulse: (mods: UInt8, usage: UInt8)?
 
     public init() {}
 
-    /// Chinese input methods read a lone Shift press as their Chinese/English switch, so a finger
-    /// resting on Shift is not reported. Every key pressed meanwhile carries Shift in its pulse.
-    public mutating func setHeld(mods: UInt8, keys: [UInt8]) {
+    public var heldKeys: [UInt8] { held.map(\.usage) }
+
+    /// Modifiers under the fingers.
+    public mutating func setHeldMods(_ mods: UInt8) {
         heldMods = mods & ~Self.shiftBit
-        heldKeys = Array(keys.filter { $0 != 0 }.prefix(6))
+        isShiftFingerDown = mods & Self.shiftBit != 0
+        if !isShiftFingerDown { keyTakesShiftFinger = false }
     }
 
-    public mutating func beginPulse(mods: UInt8, usage: UInt8) {
-        pulseMods = mods
-        pulseUsage = usage
+    /// Puts a key down for the touch `id` and returns the reports to send, in order. Modifiers change in a
+    /// report of their own while other keys are down. Two fingers on one key are one HID key, so the
+    /// second press lifts it first.
+    public mutating func press(id: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool = true) -> [OPDHidReport] {
+        let before = effectiveReport()
+        held.removeAll { $0.usage == usage || $0.id == id }
+        if held.count >= Self.maxKeys { held.removeFirst() }
+        keyMods = mods
+        keyModsOwner = id
+        keyTakesShiftFinger = takesShiftFinger && isShiftFingerDown
+        let ready = effectiveReport()
+        held.append(HeldKey(id: id, usage: usage))
+        return (ready == before ? [] : [ready]) + [effectiveReport()]
+    }
+
+    public mutating func release(id: Int) {
+        held.removeAll { $0.id == id }
+        if keyModsOwner == id { dropKeyMods() }
+    }
+
+    /// Presses a key for a short time on top of the held ones and returns the reports to send, in order.
+    @discardableResult
+    public mutating func beginPulse(mods: UInt8, usage: UInt8) -> [OPDHidReport] {
+        let lifts = usage != 0 && held.contains { $0.usage == usage }
+        held.removeAll { usage != 0 && $0.usage == usage }
+        if held.count >= Self.maxKeys { held.removeFirst() }
+        dropKeyMods()
+        let ready = effectiveReport()
+        pulse = (mods, usage)
+        return (lifts ? [ready] : []) + [effectiveReport()]
     }
 
     public mutating func endPulse() {
-        pulseMods = 0
-        pulseUsage = 0
+        pulse = nil
     }
 
     public mutating func clearAll() {
-        heldMods = 0
-        heldKeys.removeAll()
-        pulseMods = 0
-        pulseUsage = 0
+        self = OPDHidStateComposer()
+    }
+
+    private mutating func dropKeyMods() {
+        keyMods = 0
+        keyModsOwner = nil
+        keyTakesShiftFinger = false
     }
 
     public func effectiveReport() -> OPDHidReport {
-        var outKeys = heldKeys
-        if pulseUsage != 0 && !outKeys.contains(pulseUsage) && outKeys.count < 6 {
-            outKeys.append(pulseUsage)
+        if let pulse {
+            return OPDHidReport(mods: heldMods | pulse.mods, keys: heldKeys + (pulse.usage != 0 ? [pulse.usage] : []))
         }
-        return OPDHidReport(mods: heldMods | pulseMods, keys: outKeys)
+        guard !held.isEmpty else { return OPDHidReport(mods: heldMods, keys: []) }
+        return OPDHidReport(mods: heldMods | keyMods | (keyTakesShiftFinger ? Self.shiftBit : 0), keys: heldKeys)
     }
 }
 

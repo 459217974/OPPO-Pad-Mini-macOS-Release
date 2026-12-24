@@ -124,8 +124,12 @@ struct KeyboardHandoverTest {
             presentationMode: 2, landscapeLayoutStyle: 1, themeMode: 0, showEdgeCapsule: true, autoPopupEnabled: false,
             doubleTapToShowEnabled: true, silenceOnExternalKeyboard: true, keySoundEnabled: false, quickTypeEnabled: true,
             quickPathEnabled: false, dynamicHitBiasEnabled: false, keyFlickEnabled: true,
-            longPressVariantsEnabled: false, spaceCursorEnabled: true, customShortcuts: ["newtab"])
+            longPressVariantsEnabled: false, spaceCursorEnabled: true, slideToChangeKeyEnabled: true, customShortcuts: ["newtab"])
         check(OPDKeyboardStatus.decode(status.encoded()) == status, "status survives the trip")
+        let older = status.encoded()?.replacingOccurrences(of: "\"slideToChangeKeyEnabled\":true,", with: "")
+            .replacingOccurrences(of: ",\"slideToChangeKeyEnabled\":true", with: "")
+        check(older != status.encoded() && OPDKeyboardStatus.decode(older)?.slideToChangeKeyEnabled == .some(nil),
+              "a report without the slide setting is still read")
         check(OPDKeyboardStatus.decode(nil) == nil && OPDKeyboardStatus.decode("{\"isVisible\":true}") == nil, "bad status is dropped")
     }
 

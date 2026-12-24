@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Custom Multi-Touch NSView for OPD2515 Apple HI-Aligned Virtual Keyboard.
 //
-// Core architectural guarantees (Phase 0):
+// How it works:
 //   - Direct multi-touch (NSTouch allowedTouchTypes = [.direct]) + mouse fallback
-//   - Driven directly by production OPDKeyStrokeStateMachine (Touch-Up + Rollover,
-//     including spacebar -> zero "thec at" key swaps!)
-//   - Driven directly by OPDHidStateComposer (transient quick-tap pulses NEVER
-//     overwrite held 6KRO keys -> zero ghost double-typing!)
-//   - Zero "emit-then-Backspace" hacks for Key Flicks or long-press variants
-//   - Key Flicks: 14-18 pt, ±35°, primary glyph shifts up & fades, secondary glyph centers & enlarges
+//   - A key goes down when the finger lands and up when it lifts; macOS repeats a held key with the
+//     delay and speed of System Settings. OPDKeyStrokeStateMachine decides which keys wait for the lift
+//     because a touch gesture is on (Key Flicks, variants, slide to another letter, space cursor, QuickPath)
+//   - All key output goes through one ordered queue and OPDHidStateComposer
+//   - A key can never outlive its finger: see "Held keys that must not get stuck" below
 //   - Modifier 3-state (One-Shot / Double-Tap Lock / Physical Chord) + Chord Slide (e.g. Cmd -> C)
 //     + subtle corner shortcut hints on C/V/X/Z/A/S when Cmd is engaged
-//   - Spacebar 220 ms long-press -> 2D cursor trackpad + 2nd finger tap text selection
-//   - Backspace hold acceleration (char -> word) + left-swipe batch word delete (notifies Undo highlight)
+//   - Backspace left-swipe batch word delete (notifies Undo highlight)
 //   - Top bar is strictly external (OPDTopBarView); candidate updates cause 0 keyplane rebuilds!
 //   - WCAG 2.1 >= 4.5:1 palette via OPDKeyboardPalette (3 clear visual weight tiers)
 //   - 100% native SF Symbols — ZERO Emoji characters
@@ -275,12 +273,15 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
     /// Default OFF per HI spec — opt-in only!
-    var quickPathEnabled: Bool = false
+    var quickPathEnabled: Bool = false {
+        didSet { stateMachine.config.enableQuickPath = quickPathEnabled }
+    }
     /// Default OFF per HI spec — pure geometric accuracy until opt-in!
     var enableDynamicHitBias: Bool = false {
         didSet { stateMachine.config.enableDynamicHitBias = enableDynamicHitBias }
     }
-    /// Touch-only gestures, each default OFF: a physical keyboard has none of them.
+    /// Touch-only gestures, each default OFF: a physical keyboard has none of them. Keys that a gesture
+    /// can change are typed on the lift and do not repeat while it is on.
     /// Flicking a key down types the symbol in its corner; the corner symbols show only while this is on.
     var keyFlickEnabled: Bool = false {
         didSet {
@@ -291,9 +292,17 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
     /// Holding a key opens its accents and symbols.
-    var longPressVariantsEnabled: Bool = false
+    var longPressVariantsEnabled: Bool = false {
+        didSet { stateMachine.config.enableVariants = longPressVariantsEnabled }
+    }
     /// Holding the space bar and sliding moves the text cursor.
-    var spaceCursorEnabled: Bool = false
+    var spaceCursorEnabled: Bool = false {
+        didSet { stateMachine.config.enableSpaceCursor = spaceCursorEnabled }
+    }
+    /// A finger that leaves its letter and stays on another one types that one.
+    var slideToChangeKeyEnabled: Bool = false {
+        didSet { stateMachine.config.enableSlideRetarget = slideToChangeKeyEnabled }
+    }
     var enableDoubleSpacePeriod: Bool = true {
         didSet { stateMachine.config.enableDoubleSpacePeriod = enableDoubleSpacePeriod }
     }
@@ -402,7 +411,6 @@ final class OPDMultiTouchKeyView: NSView {
         let startPoint: NSPoint
         var currentPoint: NSPoint
         let downTime: CFTimeInterval
-        var heldHidUsage: UInt8
         var heldModBit: UInt8
         var usedModifierAsChord: Bool
         var chordSlideTargetID: String?
@@ -416,9 +424,7 @@ final class OPDMultiTouchKeyView: NSView {
         var isShowingVariants: Bool
         var variantIndex: Int
         var didBulkSwipeDelete: Bool
-        var repeatCount: Int
         var longPressWork: DispatchWorkItem?
-        var repeatTimer: Timer?
     }
 
     private var contacts: [TouchContactID: ActiveContact] = [:]
@@ -460,18 +466,37 @@ final class OPDMultiTouchKeyView: NSView {
     private var activeCalloutKeyID: String?
     private var calloutHideWork: DispatchWorkItem?
 
-    // Strictly serialized pulse + callback queue (zero Backspace/Unicode race!)
-    private struct QueuedTap {
-        let mods: UInt8
-        let usage: UInt8
-        let isCursorStep: Bool
-        let holdSec: Double
-        let completion: (() -> Void)?
-    }
-    private var quickTapQueue: [QueuedTap] = []
-    private var quickTapDraining: Bool = false
+    // Presses, releases and pulses leave in the order they were made.
+    private enum KeyOutput {
+        case press(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool)
+        case release(touch: Int)
+        case pulse(mods: UInt8, usage: UInt8, isCursorStep: Bool, holdSec: Double, completion: (() -> Void)?)
 
-    private var watchdogHeartbeatTimer: Timer?
+        var isCursorStep: Bool {
+            if case .pulse(_, _, let step, _, _) = self { return step }
+            return false
+        }
+    }
+    /// AppKit can deliver the start and the end of a fast tap in one event; the key still stays down this long.
+    private static let minKeyDownSec: CFTimeInterval = 0.006
+    private static let pulseGapSec: CFTimeInterval = 0.004
+    private var keyOutputs: [KeyOutput] = []
+    private var keyOutputWaiting = false
+    /// Tells a pending wait that the queue it belongs to was thrown away.
+    private var keyOutputGeneration = 0
+    /// Touches whose key is down, with the time it went down.
+    private var keysDown: [Int: CFTimeInterval] = [:]
+
+    private static let heartbeatSec: CFTimeInterval = 1.0
+    private static let driverReleaseSec: CFTimeInterval = 3.0 // kKbdWatchdogTimeoutMs
+    private var heartbeatTimer: Timer?
+    private var lastReportTime: CFTimeInterval = 0
+
+    /// Fingers that were on the glass when the input state was reset. They type nothing until they lift.
+    private var ignoredUntilLift: Set<TouchContactID> = []
+    private var liftCheckWork: DispatchWorkItem?
+    /// False while the panel is hidden or fading out.
+    var acceptsKeys: Bool = true
     private var symbolCache: [String: NSImage] = [:]
 
     override var isFlipped: Bool { true }
@@ -555,8 +580,8 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    func sendComboTap(mods: UInt8, usage: UInt8) {
-        enqueueQuickTap(mods: mods, usage: usage)
+    func sendComboTap(mods: UInt8, usage: UInt8, holdSec: Double? = nil) {
+        enqueueQuickTap(mods: mods, usage: usage, holdSec: holdSec)
     }
 
     func clearTypedContext() {
@@ -574,11 +599,13 @@ final class OPDMultiTouchKeyView: NSView {
         return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber
     }
 
+    /// Forgets every touch and lifts every key. `sendClear` tells the driver even if no key is known to be down.
     func resetAllInputState(sendClear: Bool) {
         for (_, c) in contacts {
             c.longPressWork?.cancel()
-            c.repeatTimer?.invalidate()
         }
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        ignoredUntilLift.formUnion(contacts.keys.filter { $0 != mouseID })
         contacts.removeAll()
         stateMachine.reset()
         visualHoldUntil.removeAll()
@@ -588,8 +615,12 @@ final class OPDMultiTouchKeyView: NSView {
         calloutHideWork?.cancel()
         calloutHideWork = nil
         activeCalloutKeyID = nil
-        quickTapQueue.removeAll()
-        quickTapDraining = false
+        keyOutputs.removeAll()
+        keyOutputWaiting = false
+        keyOutputGeneration &+= 1
+        keysDown.removeAll()
+        liftCheckWork?.cancel()
+        liftCheckWork = nil
         stopHeartbeat()
         cursorTrackpadActive = false
         cursorSelectingText = false
@@ -606,8 +637,9 @@ final class OPDMultiTouchKeyView: NSView {
         delegate?.keyboardViewDidHideVariants()
         modifierTracker.clearAll()
         hidComposer.clearAll()
+        let keysWereDown = lastSentReport != .empty
         lastSentReport = .empty
-        if sendClear {
+        if sendClear || keysWereDown {
             bridge?.clearAllKeys()
         }
         invalidateKeyplaneCache()
@@ -668,9 +700,9 @@ final class OPDMultiTouchKeyView: NSView {
         engineKeyRects = cells.compactMap { cell -> OPDEngineKeyRect? in
             if case .spacer = cell.spec.role { return nil }
             switch cell.spec.role {
-            case .character(_, _, let lbl, _, let flickLbl, _, _, _):
+            case .character(_, _, let lbl, _, let flickLbl, _, _, let variants):
                 let isL = lbl.count == 1 && lbl.first?.isLetter == true
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, isCharacter: true, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, isCharacter: true, hasVariants: !variants.isEmpty, hitFrame: cell.frame)
             case .space:
                 return OPDEngineKeyRect(id: cell.spec.id, primaryChar: " ", isSpace: true, isCharacter: false, hitFrame: cell.frame)
             case .backspace:
@@ -732,6 +764,7 @@ final class OPDMultiTouchKeyView: NSView {
             for sid in staleIDs {
                 handleContactUp(id: sid, cancelled: false)
             }
+            ignoredUntilLift.formIntersection(liveTouching)
         }
 
         if !recentlyEndedDirectIDs.isEmpty {
@@ -744,7 +777,7 @@ final class OPDMultiTouchKeyView: NSView {
             for lt in event.touches(matching: .touching, in: self) {
                 guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
                 let ltid = TouchContactID(touch: lt)
-                if contacts[ltid] == nil && cursorSelectFingerID != ltid && recentlyEndedDirectIDs[ltid] == nil {
+                if contacts[ltid] == nil && cursorSelectFingerID != ltid && recentlyEndedDirectIDs[ltid] == nil && !ignoredUntilLift.contains(ltid) {
                     let lpt = lt.location(in: self)
                     if !(isCompactFloating && grabberRect.contains(lpt)) {
                         handleContactDown(id: ltid, at: lpt, source: "directGR-live-began")
@@ -756,9 +789,14 @@ final class OPDMultiTouchKeyView: NSView {
         for t in event.touches(matching: phase, in: self) {
             let pt = t.location(in: self)
             let tid = TouchContactID(touch: t)
+            if phase != .began && ignoredUntilLift.contains(tid) {
+                if phase != .moved { ignoredUntilLift.remove(tid) }
+                continue
+            }
             switch phase {
             case .began:
                 recentlyEndedDirectIDs.removeValue(forKey: tid)
+                ignoredUntilLift.remove(tid)
                 if isCompactFloating && grabberRect.contains(pt) {
                     isDraggingGrabber = true
                     grabberLastScreenPt = screenPoint(forLocal: pt)
@@ -769,7 +807,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
                 handleContactDown(id: tid, at: pt, source: "directGR")
             case .moved:
-                if isDraggingGrabber {
+                if isDraggingGrabber && contacts[tid] == nil {
                     let sp = screenPoint(forLocal: pt)
                     let delta = NSPoint(x: sp.x - grabberLastScreenPt.x, y: sp.y - grabberLastScreenPt.y)
                     grabberLastScreenPt = sp
@@ -782,7 +820,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
                 handleContactMove(id: tid, to: pt)
             case .ended, .cancelled:
-                if isDraggingGrabber {
+                if isDraggingGrabber && contacts[tid] == nil {
                     isDraggingGrabber = false
                     delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
                     continue
@@ -839,9 +877,10 @@ final class OPDMultiTouchKeyView: NSView {
     /// Key identities of a password never reach the log file.
     private var logsTouches: Bool { debugTouchLogging && inputContextKind != .password }
 
-    // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
+    // MARK: - Core Contact Lifecycle
 
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
+        guard acceptsKeys else { return }
         // A key pressed before the cursor has moved is typing over a slow space, not text selection.
         if cursorTrackpadActive && cursorStepsEmitted == 0 { leaveCursorTrackpadMode() }
         if cursorTrackpadActive {
@@ -873,7 +912,7 @@ final class OPDMultiTouchKeyView: NSView {
                                  source, cell.spec.id, pt.x, pt.y, contacts.count + 1))
         }
 
-        quickTapQueue.removeAll { $0.isCursorStep }
+        keyOutputs.removeAll { $0.isCursorStep }
 
         // 0 ms visual highlight + 68 ms minimum visual hold
         visualHoldUntil[cell.spec.id] = now + Self.minVisualHoldSec
@@ -902,7 +941,6 @@ final class OPDMultiTouchKeyView: NSView {
             startPoint: pt,
             currentPoint: pt,
             downTime: now,
-            heldHidUsage: 0,
             heldModBit: 0,
             usedModifierAsChord: false,
             chordSlideTargetID: nil,
@@ -916,25 +954,26 @@ final class OPDMultiTouchKeyView: NSView {
             isShowingVariants: false,
             variantIndex: 0,
             didBulkSwipeDelete: false,
-            repeatCount: 0,
-            longPressWork: nil,
-            repeatTimer: nil
+            longPressWork: nil
         )
 
         let engineRect = engineKeyRects.first(where: { $0.id == cell.spec.id })
+
+        // Before the switch below can change the layer that the waiting keys belong to.
+        if engineRect?.isModifier != true {
+            dispatchEngineActions(stateMachine.commitWaitingTouches(timestamp: now, keys: engineKeyRects), now: now)
+        }
 
         switch cell.spec.role {
         case .character(let usage, let primaryShift, let label, let shiftedLabel, _, _, _, let variants):
             let nonShiftMods = effectiveAllMods() & ~OPDHidMod.shift
             if nonShiftMods != 0 {
-                // Physical/sticky shortcut chord (e.g. Cmd+C): fire immediately as a pulse and consume one-shot
+                // Physical/sticky shortcut chord (e.g. Cmd+C)
                 contacts[id] = contact
-                let mods = effectiveAllMods() | (primaryShift ? OPDHidMod.shift : 0)
-                enqueueQuickTap(mods: mods, usage: usage)
+                pressKey(touch: numID, usage: usage, mods: modifierTracker.stickyMask() | (primaryShift ? OPDHidMod.shift : 0))
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
             } else {
-                // Normal typing: delegate to OPDKeyStrokeStateMachine (commits earlier overlapping touch via Rollover!)
                 let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
                 contacts[id] = contact
                 dispatchEngineActions(actions, now: now)
@@ -995,27 +1034,24 @@ final class OPDMultiTouchKeyView: NSView {
             let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
             contacts[id] = contact
             dispatchEngineActions(actions, now: now)
-            scheduleBackspaceRepeat(for: id)
 
         case .forwardDelete:
             contacts[id] = contact
-            enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.forwardDelete)
-            scheduleGenericRepeat(for: id, usage: OPDHidKey.forwardDelete)
+            pressKey(touch: numID, usage: OPDHidKey.forwardDelete, mods: modifierTracker.stickyMask())
 
         case .tab:
             contacts[id] = contact
-            enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.tab)
+            pressKey(touch: numID, usage: OPDHidKey.tab, mods: modifierTracker.stickyMask())
             consumeOneShotModifiersAfterKey()
 
         case .capsLock:
             contacts[id] = contact
-            enqueueQuickTap(mods: 0, usage: OPDHidKey.capsLock)
+            pressKey(touch: numID, usage: OPDHidKey.capsLock, mods: 0, takesShiftFinger: false)
 
         case .arrow(let usage, _):
             contacts[id] = contact
-            enqueueQuickTap(mods: effectiveAllMods(), usage: usage)
+            pressKey(touch: numID, usage: usage, mods: modifierTracker.stickyMask())
             consumeOneShotModifiersAfterKey()
-            scheduleGenericRepeat(for: id, usage: usage)
 
         case .modifier(let bit, _, _):
             contact.heldModBit = bit
@@ -1072,7 +1108,7 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .combo(let mods, let usage, _, _):
             contacts[id] = contact
-            enqueueQuickTap(mods: mods, usage: usage)
+            pressKey(touch: numID, usage: usage, mods: mods, takesShiftFinger: false)
             consumeOneShotModifiersAfterKey()
 
         case .shortcutPage, .quickTypeCandidate, .comboDeck, .spacer:
@@ -1205,15 +1241,14 @@ final class OPDMultiTouchKeyView: NSView {
             if !actions.isEmpty {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
-                c.repeatTimer?.invalidate()
-                c.repeatTimer = nil
                 c.didBulkSwipeDelete = true
                 contacts[id] = c
+                releaseKey(touch: c.numericID)
                 dispatchEngineActions(actions, now: now)
                 delegate?.keyboardViewDidBulkDelete()
                 return
             }
-            // The key repeats for as long as the finger is down, wherever on it the finger rolls.
+            // The key stays down as long as the finger, wherever it rolls.
             contacts[id] = c
             return
         } else if case .character = c.spec.role {
@@ -1298,7 +1333,6 @@ final class OPDMultiTouchKeyView: NSView {
             quickPathVisitedKeys.removeAll(keepingCapacity: true)
             if wasQP && !cancelled, let c = contacts.removeValue(forKey: id) {
                 c.longPressWork?.cancel()
-                c.repeatTimer?.invalidate()
                 stateMachine.handleTouchCancel(touchID: c.numericID)
                 let letterKeys = engineKeyRects.filter { $0.isLetter }
                 let cands = OPDQuickPathDecoder.decode(path: pathCopy, letterKeys: letterKeys, maxResults: 3)
@@ -1321,11 +1355,14 @@ final class OPDMultiTouchKeyView: NSView {
         guard let c = contacts.removeValue(forKey: id) else { return }
         let now = CACurrentMediaTime()
         c.longPressWork?.cancel()
-        c.repeatTimer?.invalidate()
+        if keysDown[c.numericID] != nil {
+            releaseKey(touch: c.numericID)
+            if now - c.downTime >= NSEvent.keyRepeatDelay { forgetTypedContext() }
+        }
         if logsTouches {
-            opdKbdPerfLog(String(format: "[kbd-touch] up key=%@ from=(%.1f,%.1f) to=(%.1f,%.1f) held=%.3f cancelled=%d repeats=%d swipeDelete=%d",
+            opdKbdPerfLog(String(format: "[kbd-touch] up key=%@ from=(%.1f,%.1f) to=(%.1f,%.1f) held=%.3f cancelled=%d swipeDelete=%d",
                                  c.keyID, c.startPoint.x, c.startPoint.y, c.currentPoint.x, c.currentPoint.y,
-                                 now - c.downTime, cancelled ? 1 : 0, c.repeatCount, c.didBulkSwipeDelete ? 1 : 0))
+                                 now - c.downTime, cancelled ? 1 : 0, c.didBulkSwipeDelete ? 1 : 0))
         }
 
         if c.isCursorDrag {
@@ -1335,7 +1372,7 @@ final class OPDMultiTouchKeyView: NSView {
             cursorSelectFingerID = nil
             cursorLastDir = 0
             cursorStepsEmitted = 0
-            quickTapQueue.removeAll { $0.isCursorStep }
+            keyOutputs.removeAll { $0.isCursorStep }
             stateMachine.clearContext()
             syncAllLayersNow()
             return
@@ -1433,22 +1470,38 @@ final class OPDMultiTouchKeyView: NSView {
     private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval) {
         guard !actions.isEmpty else { return }
         var contextDirty = false
+        var holder: Int?
+        /// `sticky` leaves out the modifiers under a finger; a held key gets those from the composer.
+        func type(usage: UInt8, sticky: UInt8, all: UInt8, takesShiftFinger: Bool = true) {
+            if let touch = holder {
+                pressKey(touch: touch, usage: usage, mods: sticky, takesShiftFinger: takesShiftFinger)
+                holder = nil
+            } else {
+                enqueueQuickTap(mods: all, usage: usage)
+            }
+        }
         for act in actions {
             switch act {
+            case .holdNextKey(let touchID):
+                holder = touchID
+
             case .emitChar(let keyID, _, let isFlick, let uppercase):
                 guard let cell = cellByID[keyID],
                       case .character(let usage, let primaryShift, _, _, _, let flickUsage, let flickShift, _) = cell.spec.role else { continue }
                 let outUsage = (isFlick ? flickUsage : nil) ?? usage
-                let needShift = isFlick ? flickShift : (primaryShift || uppercase || isShiftPhysuallyHeld())
-                let mods = (modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
-                enqueueQuickTap(mods: mods, usage: outUsage)
+                let others = modifierTracker.stickyMask() & ~OPDHidMod.shift
+                let ownShift = isFlick ? flickShift : (primaryShift || (uppercase && modifierTracker.state(for: OPDHidMod.shift) != .off))
+                let anyShift = ownShift || (!isFlick && (uppercase || isShiftPhysuallyHeld()))
+                type(usage: outUsage,
+                     sticky: others | (ownShift ? OPDHidMod.shift : 0),
+                     all: others | (anyShift ? OPDHidMod.shift : 0))
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
                 contextDirty = true
                 if logsTouches { opdKbdPerfLog("[kbd-touch] emit key=\(keyID) flick=\(isFlick ? 1 : 0)") }
 
             case .emitSpace:
-                enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.space)
+                type(usage: OPDHidKey.space, sticky: modifierTracker.stickyMask(), all: effectiveAllMods())
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
                 contextDirty = true
@@ -1456,18 +1509,20 @@ final class OPDMultiTouchKeyView: NSView {
             case .emitDoubleSpacePeriod:
                 enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
                 enqueueQuickTap(mods: 0, usage: OPDHidKey.period)
-                enqueueQuickTap(mods: 0, usage: OPDHidKey.space)
+                type(usage: OPDHidKey.space, sticky: 0, all: 0, takesShiftFinger: false)
                 lastCharCommitTime = now
                 contextDirty = true
 
             case .emitBackspace(let wordLevel):
-                let mods = wordLevel ? OPDHidMod.opt : (effectiveAllMods() & ~OPDHidMod.shift)
-                enqueueQuickTap(mods: mods, usage: OPDHidKey.backspace)
+                type(usage: OPDHidKey.backspace,
+                     sticky: modifierTracker.stickyMask() & ~OPDHidMod.shift,
+                     all: wordLevel ? OPDHidMod.opt : (effectiveAllMods() & ~OPDHidMod.shift),
+                     takesShiftFinger: false)
                 if wordLevel { delegate?.keyboardViewDidBulkDelete() }
                 contextDirty = true
 
             case .emitReturn:
-                enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.enter)
+                type(usage: OPDHidKey.enter, sticky: modifierTracker.stickyMask(), all: effectiveAllMods())
                 consumeOneShotModifiersAfterKey()
                 delegate?.keyboardViewDidUpdateTypedContext("")
 
@@ -1522,61 +1577,13 @@ final class OPDMultiTouchKeyView: NSView {
         syncAllLayersNow()
     }
 
-    // MARK: - Auto-Repeat
-
-    private func scheduleBackspaceRepeat(for id: TouchContactID) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.contacts[id] != nil else { return }
-            var wordTickToggle = false
-            let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] t in
-                Task { @MainActor [weak self] in
-                    guard let self, self.contacts[id] != nil else {
-                        t.invalidate()
-                        return
-                    }
-                    let now = CACurrentMediaTime()
-                    self.contacts[id]?.repeatCount += 1
-                    let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now)
-                    if case .emitBackspace(let wordLevel) = act, wordLevel {
-                        wordTickToggle.toggle()
-                        if wordTickToggle {
-                            self.dispatchEngineActions([act], now: now)
-                            self.soundEngine.play(.delete)
-                        }
-                    } else {
-                        self.dispatchEngineActions([act], now: now)
-                    }
-                }
-            }
-            // Common modes: the key keeps repeating while AppKit tracks an event.
-            RunLoop.main.add(timer, forMode: .common)
-            self.contacts[id]?.repeatTimer = timer
-        }
-        contacts[id]?.longPressWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+    /// macOS repeats a held key and may open its accent menu, so what the field holds is unknown afterwards.
+    private func forgetTypedContext() {
+        stateMachine.clearContext()
+        if !isChineseActive { delegate?.keyboardViewDidUpdateTypedContext("") }
     }
 
-    private func scheduleGenericRepeat(for id: TouchContactID, usage: UInt8) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.contacts[id] != nil else { return }
-            let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] t in
-                Task { @MainActor [weak self] in
-                    guard let self, self.contacts[id] != nil else {
-                        t.invalidate()
-                        return
-                    }
-                    self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: usage)
-                }
-            }
-            // Common modes: the key keeps repeating while AppKit tracks an event.
-            RunLoop.main.add(timer, forMode: .common)
-            self.contacts[id]?.repeatTimer = timer
-        }
-        contacts[id]?.longPressWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
-    }
-
-    // MARK: - HID 6KRO Composer & Serialized Pulse Queue (Zero Overwrite / Zero Race!)
+    // MARK: - Key Output
 
     private func effectiveAllMods() -> UInt8 {
         var m = modifierTracker.stickyMask()
@@ -1615,92 +1622,158 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func syncHeldHidState() {
-        var heldMods: UInt8 = 0
-        var heldKeys: [UInt8] = []
-        for (_, c) in contacts {
-            heldMods |= c.heldModBit
-            if c.heldHidUsage != 0 && !heldKeys.contains(c.heldHidUsage) {
-                heldKeys.append(c.heldHidUsage)
-            }
-        }
-        hidComposer.setHeld(mods: heldMods, keys: heldKeys)
-        emitComposedReport()
+        hidComposer.setHeldMods(contacts.values.reduce(0) { $0 | $1.heldModBit })
+        send(hidComposer.effectiveReport())
     }
 
-    private func emitComposedReport() {
-        let rep = hidComposer.effectiveReport()
+    private func send(_ rep: OPDHidReport) {
         guard rep != lastSentReport else { return }
         lastSentReport = rep
-        if rep.mods == 0 && rep.keys.isEmpty {
+        transmit(rep)
+        if rep == .empty { stopHeartbeat() } else { startHeartbeat() }
+    }
+
+    private func transmit(_ rep: OPDHidReport) {
+        lastReportTime = CACurrentMediaTime()
+        if rep == .empty {
             _ = bridge?.clearAllKeys()
-            stopHeartbeat()
         } else {
             rep.keys.withUnsafeBufferPointer { ptr in
                 _ = bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
             }
-            ensureHeartbeatRunning()
         }
     }
 
+    /// Puts a key down until `releaseKey`. `mods` leaves out the modifiers under a finger.
+    private func pressKey(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool = true) {
+        keysDown[touch] = CACurrentMediaTime()
+        keyOutputs.append(.press(touch: touch, usage: usage, mods: mods, takesShiftFinger: takesShiftFinger))
+        runKeyOutputs()
+    }
+
+    private func releaseKey(touch: Int) {
+        guard keysDown[touch] != nil else { return }
+        keyOutputs.append(.release(touch: touch))
+        runKeyOutputs()
+    }
+
+    /// Taps a key that no finger holds.
     private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, holdSec: Double? = nil, completion: (() -> Void)? = nil) {
-        if isCursorStep {
-            let pendingCursor = quickTapQueue.filter { $0.isCursorStep }.count
-            if pendingCursor >= 3, let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
-                quickTapQueue.remove(at: firstIdx)
+        if isCursorStep, keyOutputs.filter(\.isCursorStep).count >= 3,
+           let oldest = keyOutputs.firstIndex(where: \.isCursorStep) {
+            keyOutputs.remove(at: oldest)
+        }
+        keyOutputs.append(.pulse(mods: mods, usage: usage, isCursorStep: isCursorStep,
+                                 holdSec: holdSec ?? (isCursorStep ? 0.005 : 0.006), completion: completion))
+        runKeyOutputs()
+    }
+
+    private func runKeyOutputs() {
+        guard !keyOutputWaiting else { return }
+        while let next = keyOutputs.first {
+            switch next {
+            case .press(let touch, let usage, let mods, let takesShiftFinger):
+                keyOutputs.removeFirst()
+                keysDown[touch] = CACurrentMediaTime()
+                hidComposer.press(id: touch, usage: usage, mods: mods, takesShiftFinger: takesShiftFinger).forEach(send)
+
+            case .release(let touch):
+                let left = (keysDown[touch] ?? 0) + Self.minKeyDownSec - CACurrentMediaTime()
+                if left > 0 {
+                    waitThenRunKeyOutputs(left)
+                    return
+                }
+                keyOutputs.removeFirst()
+                keysDown.removeValue(forKey: touch)
+                hidComposer.release(id: touch)
+                send(hidComposer.effectiveReport())
+
+            case .pulse(let mods, let usage, _, let holdSec, let completion):
+                keyOutputs.removeFirst()
+                hidComposer.beginPulse(mods: mods, usage: usage).forEach(send)
+                waitThenRunKeyOutputs(holdSec) { [weak self] in
+                    guard let self else { return }
+                    self.hidComposer.endPulse()
+                    self.send(self.hidComposer.effectiveReport())
+                    completion?()
+                    self.waitThenRunKeyOutputs(Self.pulseGapSec)
+                }
+                return
             }
         }
-        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, holdSec: holdSec ?? (isCursorStep ? 0.005 : 0.006), completion: completion))
-        if !quickTapDraining {
-            drainNextQuickTap()
+    }
+
+    /// Holds the queue back, then runs `then`, or the queue itself without one.
+    private func waitThenRunKeyOutputs(_ seconds: CFTimeInterval, then: (() -> Void)? = nil) {
+        keyOutputWaiting = true
+        let generation = keyOutputGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.keyOutputGeneration == generation else { return }
+            if let then {
+                then()
+            } else {
+                self.keyOutputWaiting = false
+                self.runKeyOutputs()
+            }
         }
     }
 
-    private func drainNextQuickTap() {
-        guard !quickTapQueue.isEmpty else {
-            quickTapDraining = false
+    // MARK: - Held keys that must not get stuck
+    //
+    // macOS repeats a held key until its release arrives, so every way to lose a finger has to end in one:
+    //   - lift or cancel of the touch: handleContactUp
+    //   - hidden keyboard, lock screen change, display sleep, end of the app: resetAllInputState
+    //   - a lift that AppKit does not deliver: noteTouchScreenEdge, or the next touch on the keyboard
+    //   - a hung or crashed app: the driver releases all keys after 3 s without a report
+
+    private func startHeartbeat() {
+        guard heartbeatTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.heartbeatSec, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.renewHeldKeys() }
+        }
+        // Common modes: the keys stay down while AppKit tracks an event.
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeatTimer = timer
+    }
+
+    /// Repeats the current report, which changes no key and restarts the driver's 3 s.
+    private func renewHeldKeys() {
+        guard lastSentReport != .empty else {
+            stopHeartbeat()
             return
         }
-        quickTapDraining = true
-        let next = quickTapQueue.removeFirst()
-        hidComposer.beginPulse(mods: next.mods, usage: next.usage)
-        emitComposedReport()
-
-        let gapDelay = 0.004
-        DispatchQueue.main.asyncAfter(deadline: .now() + next.holdSec) { [weak self] in
-            guard let self else { return }
-            self.hidComposer.endPulse()
-            self.emitComposedReport()
-            next.completion?()
-            if self.quickTapQueue.isEmpty {
-                self.quickTapDraining = false
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + gapDelay) { [weak self] in
-                    self?.drainNextQuickTap()
-                }
-            }
+        // This app was stalled and the driver has let go. Sending the old state would press the keys again.
+        if CACurrentMediaTime() - lastReportTime >= Self.driverReleaseSec {
+            resetAllInputState(sendClear: true)
+            return
         }
-    }
-
-    private func ensureHeartbeatRunning() {
-        guard watchdogHeartbeatTimer == nil else { return }
-        watchdogHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let rep = self.hidComposer.effectiveReport()
-                if rep.mods == 0 && rep.keys.isEmpty {
-                    self.stopHeartbeat()
-                } else {
-                    rep.keys.withUnsafeBufferPointer { ptr in
-                        _ = self.bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
-                    }
-                }
-            }
-        }
+        transmit(lastSentReport)
     }
 
     private func stopHeartbeat() {
-        watchdogHeartbeatTimer?.invalidate()
-        watchdogHeartbeatTimer = nil
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+    }
+
+    /// The touch screen's own report of the first finger down and the last finger up. Touches that are
+    /// still here a moment after the last finger has gone have lost their end.
+    func noteTouchScreenEdge(isDown: Bool) {
+        liftCheckWork?.cancel()
+        liftCheckWork = nil
+        guard !isDown else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.liftCheckWork = nil
+            let mouseID = TouchContactID(mouseToken: self.mouseContactToken)
+            let now = CACurrentMediaTime()
+            for id in self.contacts.keys.filter({ $0 != mouseID }) {
+                self.recentlyEndedDirectIDs[id] = now
+                self.handleContactUp(id: id, cancelled: false)
+            }
+            self.ignoredUntilLift.removeAll()
+        }
+        liftCheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
     // MARK: - Visual Hold & Callout Helpers

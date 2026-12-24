@@ -121,7 +121,10 @@ final class OPDLockScreenCoordinator {
         isDisplayAwake = awake
         presses.noteDisplayChange(at: CACurrentMediaTime())
         // Not on waking: the finger that woke the display would count as a new touch.
-        if !awake { bridge.forgetTouches() }
+        if !awake {
+            bridge.forgetTouches()
+            keyboard?.releaseAllKeys()
+        }
         refresh()
     }
 
