@@ -1110,7 +1110,7 @@ constexpr uint16_t kHtcMsgSuspendNack     = 7u;
 struct WowLimits {
     uint32_t tries;
     uint32_t logAfter; // refusals before the firmware's log is opened
-    uint32_t budgetMs; // no further request after this time
+    uint32_t budgetMs; // a refusal after this time is the last one
 };
 constexpr uint32_t kWowAnswerMs = 1000u; // for the answer to one request
 constexpr uint32_t kWowPauseMs  = 200u;  // between two requests

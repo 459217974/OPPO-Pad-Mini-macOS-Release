@@ -654,6 +654,7 @@ struct WifiCtrlState {
     uint32_t  htcOtherEpRxCount = 0u;
     uint32_t  htcBundleRxCount = 0u;
     uint32_t  wmiUnknownEvtCount = 0u;
+    uint32_t  wmiDiagEvtCount = 0u; // the firmware's log messages among them
     struct UnkWmiEvt {
         uint32_t evtId;
         uint32_t count;
@@ -791,9 +792,9 @@ constexpr uint32_t kWifiRun     = 0u;
 constexpr uint32_t kWifiParkReq = 1u; // the worker thread is asked to stop at the top of its loop
 constexpr uint32_t kWifiParked  = 2u; // the worker thread stopped: nothing polls the rings
 constexpr uint32_t kWifiResume  = 3u; // the chip is awake again: the worker thread tells the firmware and goes on
-constexpr uint32_t kWifiParkWaitMs = 15000u; // longer than wifiWowEnter() takes
-constexpr uint32_t kWifiParkAgainMs = 9000u; // the same with kWowAgain
-constexpr uint32_t kWifiAwdlStopMs = 1500u;  // wifiAwdlDoStop(): its three waits add up to 900 ms
+constexpr uint32_t kWifiParkWaitMs = 17000u; // longer than wifiWowEnter() takes
+constexpr uint32_t kWifiParkAgainMs = 10000u; // the same with kWowAgain
+constexpr uint32_t kWifiAwdlStopMs = 2700u;  // wifiAwdlDoStop(): 200 ms for each of 8 peers, then three waits of 900 ms in all
 static_assert(wowLongestMs(kWowFirst) + kWifiAwdlStopMs < kWifiParkWaitMs && wowLongestMs(kWowAgain) + kWifiAwdlStopMs < kWifiParkAgainMs,
               "the worker thread answers before the sleeping thread gives up");
 volatile uint32_t gWifiPark   = kWifiRun;
@@ -2434,6 +2435,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         }
         // Still record counter in unkEvts bucket so `status` keeps showing total diag count
         gWifi.wmiUnknownEvtCount++;
+        gWifi.wmiDiagEvtCount++;
         bool found = false;
         for (uint32_t i = 0; i < gWifi.numUnkEvts; ++i) {
             if (gWifi.unkEvts[i].evtId == evtId) {
@@ -6226,16 +6228,19 @@ void wifiWowDrain(uint32_t ms) {
 }
 
 // Worker thread: every message until one arrives, which ends the refusals of a firmware with a silent log. The usual level comes
-// back before the firmware is suspended: a log message arrives on the pipe whose interrupt ends the system's sleep.
+// back before the firmware is suspended: a log message arrives on the pipe whose interrupt ends the system's sleep. Returns
+// false when it did not come back; then the firmware must not be suspended, and the worker thread sets the level later.
 __attribute__((noinline))
-void wifiWowOpenLog() {
+bool wifiWowOpenLog() {
     gWifiWowLog = true;
-    const uint32_t seen = gWifi.wmiUnknownEvtCount + gWifi.ce7RxCount;
+    const uint32_t seen = gWifi.wmiDiagEvtCount + gWifi.ce7RxCount;
     const uint64_t startMs = wifiNowMs();
     (void)wifiSetDbglogEnable(true);
-    while (gWifi.wmiUnknownEvtCount + gWifi.ce7RxCount == seen && wifiNowMs() - startMs < kWowLogMs) wifiWowDrain(8u);
+    while (gWifi.wmiDiagEvtCount + gWifi.ce7RxCount == seen && wifiNowMs() - startMs < kWowLogMs) wifiWowDrain(8u);
     gWifiWowLogMs = static_cast<uint32_t>(wifiNowMs() - startMs);
-    (void)wifiSetDbglogEnable(false);
+    if (wifiSetDbglogEnable(false) || wifiSetDbglogEnable(false)) return true;
+    __atomic_store_n(&gWifi.pendDbglogOff, true, __ATOMIC_RELEASE);
+    return false;
 }
 
 // Worker thread: what the driver knows about a firmware that did not suspend.
@@ -6274,7 +6279,7 @@ int32_t wifiWowAsk(const WowLimits &l, uint64_t startMs) {
         if (gWifiWowAck == 0u) return -60;
         const WowNext next = wowRefused(l, gWifiWowTries, static_cast<uint32_t>(wifiNowMs() - startMs), logOn || gWifiWowLog);
         if (next == WowNext::Stop) return -16;
-        if (next == WowNext::OpenLog) wifiWowOpenLog();
+        if (next == WowNext::OpenLog && !wifiWowOpenLog()) return -5;
         wifiWowDrain(kWowPauseMs);
     }
 }
@@ -7717,7 +7722,7 @@ extern "C" int opd2515_wifi_chip_sleep(void) {
 
 // Once more after opd2515_wifi_chip_sleep() failed and while the system still sleeps. Refusals that
 // come at once end it after about a second. Each of the two waits for the worker thread ends after kWifiParkAgainMs, so a
-// worker that does not answer delays the caller by about 18 s.
+// worker that does not answer delays the caller by about 20 s.
 extern "C" int opd2515_wifi_chip_sleep_again(void) {
     // A scan may have ended while no thread ran; the worker thread reads that first.
     for (uint32_t ms = 0u; ms < 300u && gWifi.scanActive; ms += 10u) IOSleep(10);
