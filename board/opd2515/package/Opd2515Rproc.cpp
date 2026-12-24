@@ -2466,7 +2466,7 @@ void runAudioIdle() {
 
 // The last WPSS stop, a restart's included. The ADSP stops answering when it keeps using the link to a stopped WPSS.
 uint32_t gWpssStops = 0u;
-uint64_t gWpssStopMs = 0ULL;
+uint64_t gWpssStopTime = 0ULL; // mach_continuous_time: a resume follows a system sleep, and that time counts too
 
 __attribute__((noinline))
 void reportAudioResumeFailure() {
@@ -2475,8 +2475,10 @@ void reportAudioResumeFailure() {
                          (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
                          (unsigned long long)gAud.writeErrs);
     if (gWpssStops) {
+        uint64_t agoNs = 0ULL;
+        absolutetime_to_nanoseconds(mach_continuous_time() - gWpssStopTime, &agoNs);
         sm8845_usbcon_printf("[rproc]   last WPSS stop %llu ms ago (%u since boot)\r\n",
-                             (unsigned long long)(rprocNowMs() - gWpssStopMs), gWpssStops);
+                             (unsigned long long)(agoNs / 1000000ULL), gWpssStops);
     } else {
         sm8845_usbcon_printf("[rproc]   no WPSS stop since boot\r\n");
     }
@@ -3014,7 +3016,7 @@ void runWpssStop() {
     sm8845_usbcon_printf("\r\n[rproc] === Clean WPSS Stop (SMP2P stop -> PAS_SHUTDOWN(6) -> AOSS wpss=off) ===\r\n");
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
     gWpssStops++;
-    gWpssStopMs = rprocNowMs();
+    gWpssStopTime = mach_continuous_time();
     announceWpssEvent(kSsrBeforeShutdown);
     if (e.p2p.out && e.stopEntry >= 0) {
         if (qcom_smp2p_update(&e.p2p, e.stopEntry, 1u, 1u)) { // master-kernel stop bit
