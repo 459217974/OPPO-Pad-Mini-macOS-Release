@@ -71,6 +71,12 @@ static void testDdrFloorsAnd4cc() {
     CHECK(qtimerTicksToMs(19200000ULL) == 1000ULL);
 }
 
+// What happens `lateMs` after a blank at `blankMs`, with the system awake and the panel on.
+static BlankAction blankAt(uint32_t mode, uint64_t blankMs, uint64_t sinceInputMs, uint64_t sinceOnMs, uint64_t macOnMs,
+                           uint64_t macOffMs, uint64_t lateMs) {
+    return blankAction(mode, false, false, sinceInputMs, sinceOnMs, blankMs + lateMs, blankMs, macOnMs, macOffMs);
+}
+
 static void testFreeze() {
     CHECK(clampFreezeSec(0u) == kFreezeMinSec);
     CHECK(clampFreezeSec(30u) == 30u);
@@ -117,6 +123,46 @@ static void testFreeze() {
     CHECK(idleBlankTurnsOff(kIdleSystem, false, true, 0u, 60000u) && idleBlankTurnsOff(kIdleScreen, false, true, 200u, 1000u));
     CHECK(!idleBlankTurnsOff(kIdleSystem, false, true, 60000u, 999u) && !idleBlankTurnsOff(kIdleSystem, true, true, 0u, 60000u));
     CHECK(!idleBlankTurnsOff(kIdleAwake, false, true, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, true, 0u, 60000u));
+    // "Turn display off" 2 s after input: the off request follows the blank, or comes first when the blank had to queue.
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 0u, 0u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 60000u, 0u) == kBlankOff);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 60001u, 1u) == kBlankOff);
+    CHECK(blankAt(kIdleScreen, 60000u, 0u, 60000u, 1000u, 60039u, 40u) == kBlankOff);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 59750u, 0u) == kBlankOff);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 59749u, 0u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 59749u, 40u) == kBlankWake);
+    // Off and on again while the blank queued: macOS lights the display, so the request no longer counts.
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 59900u, 59800u, 0u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 59900u, 59800u, 40u) == kBlankWake);
+    // The login window switches to the desktop: no request, so the display wakes once the wait is over.
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 0u, 39u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 1000u, 0u, 40u) == kBlankWake);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 50000u, 40000u, 40u) == kBlankWake);
+    // Off and on again within the wait, or only on: macOS lights the display by itself.
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 60001u, 40u) == kBlankKeep);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 0u, 40u) == kBlankKeep);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 0u, 39u) == kBlankWait);
+    // On and then off within the wait: an off request this soon after an on request does not count.
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 60020u, 20u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 60000u, 2000u, 60000u, 60010u, 60020u, 40u) == kBlankWake);
+    // An off request before WindowServer has asked for on at all.
+    CHECK(blankAt(kIdleSystem, 9000u, 9000u, 9000u, 0u, 9000u, 0u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 9000u, 9000u, 9000u, 0u, 9000u, 40u) == kBlankWake);
+    // Just lit: the black frame about 10 ms after the on request, also when an off request comes that early.
+    CHECK(blankAt(kIdleSystem, 60000u, 0u, 10u, 59990u, 0u, 0u) == kBlankWait);
+    CHECK(blankAt(kIdleSystem, 60000u, 0u, 10u, 59990u, 30000u, 40u) == kBlankWake);
+    CHECK(blankAt(kIdleSystem, 60000u, 0u, 60000u, 59990u, 60001u, 40u) == kBlankWake);
+    CHECK(blankAt(kIdleSystem, 60000u, 0u, 999u, 1000u, 60001u, 40u) == kBlankWake);
+    // Mode 0 and a panel that is off already never wait; the quiet time and the Sleep command need no request.
+    CHECK(blankAt(kIdleAwake, 60000u, 2000u, 60000u, 1000u, 60000u, 0u) == kBlankWake);
+    CHECK(blankAt(kIdleModes, 60000u, 60000u, 60000u, 1000u, 60000u, 0u) == kBlankWake);
+    CHECK(blankAction(kIdleSystem, true, false, 60000u, 60000u, 60000u, 60000u, 1000u, 60000u) == kBlankWake);
+    CHECK(blankAt(kIdleSystem, 60000u, 30000u, 30000u, 0u, 0u, 0u) == kBlankOff);
+    CHECK(blankAction(kIdleSystem, false, true, 0u, 1000u, 60000u, 60000u, 0u, 0u) == kBlankOff);
+    CHECK(blankAction(kIdleSystem, false, true, 0u, 999u, 60000u, 60000u, 0u, 0u) == kBlankWait);
+    // WindowServer's requests count both ways; the framebuffer's own only lights the display.
+    CHECK(macPowerCounts(true, false) && macPowerCounts(false, false));
+    CHECK(macPowerCounts(true, true) && !macPowerCounts(false, true));
     CHECK(railAllowed(&bus, 1u, false) && !railAllowed(&mmcx, 1u, true));
     CHECK(gccGroupsAllowed(kGccAll, true, true, true) == kGccAll && gccGroupsAllowed(~0u, true, true, true) == kGccAll);
     CHECK(gccGroupsAllowed(kGccAll, false, true, true) == (kGccBus | kGccDisplay | kGccUsb | kGccGpu));

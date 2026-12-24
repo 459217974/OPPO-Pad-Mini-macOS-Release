@@ -386,6 +386,7 @@ nld_patches = [
         'extern "C" void native_legacy_retirement_observed(IOService *);\n'
         '#include "Opd2515DisplayProto.h"\n'
         '#include "Opd2515Dp.h"\n'
+        '#include "Opd2515LpmProto.h"\n'
         'extern "C" {\n'
         'extern volatile uint32_t opd2515_fb_cpu_fence_wait;\n'
         'extern volatile uint32_t opd2515_fb_noblank;\n'
@@ -397,7 +398,9 @@ nld_patches = [
         'extern volatile uint32_t opd2515_fb_perf_active;\n'
         'extern void opd2515_fb_perf_on_latch(uint64_t latchUs, uint32_t fenceWaitUs, uint32_t latchUsDur, uint64_t contentHash, bool pendingTimeout, bool readErr);\n'
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
-        'extern bool opd2515_idle_sleep_on_blank(void);\n'
+        'extern uint32_t opd2515_idle_sleep_on_blank(void);\n'
+        'extern void opd2515_idle_sleep_on_power(bool on,bool fromService);\n'
+        'extern void native_legacy_draw_kept_blank(void);\n'
         'extern int opd2515_buttons_is_screen_off(void);\n'
         'extern int opd2515_buttons_is_sleep_paced(void);\n'
         'extern bool opd2515_gpu_agx_up(void);\n'
@@ -846,12 +849,15 @@ nld_patches = [
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
         '            }',
-        '            if(!dpout && __atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE) && !opd2515_idle_sleep_on_blank()) {\n'
+        '            uint32_t blankAction=opd2515_lpm::kBlankOff;\n'
+        '            if(!dpout && __atomic_load_n(&opd2515_fb_noblank,__ATOMIC_ACQUIRE))blankAction=opd2515_idle_sleep_on_blank();\n'
+        '            if(blankAction!=opd2515_lpm::kBlankOff) {\n'
         '                opd2515_fb_blank_suppressed=opd2515_fb_blank_suppressed+1;\n'
         '                if(opd2515_fb_blank_suppressed<=8) {\n'
         '                    IOLog("OPD2515-FB: blank swap #%u suppressed (noblank=1)\\n",opd2515_fb_blank_suppressed);\n'
         '                }\n'
-        '                opd2515_fb_notify_blank_suppressed();\n'
+        '                blankKept=!dpout;\n'
+        '                if(blankAction==opd2515_lpm::kBlankWake)opd2515_fb_notify_blank_suppressed();\n'
         '            } else if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n'
         '                if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
@@ -1978,6 +1984,55 @@ nld_patches = [
         '        }\n'
         '        return kIOReturnSuccess;\n'
         '    }',
+    ),
+    # WindowServer's power request (user client selector request_power_change). The original only records the state for
+    # its own timer and enters the command gate by itself, so it is called without the gate held.
+    (
+        '    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}',
+        '    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}\n'
+        '    IOReturn setAPIPowerState(unsigned long state,IOService *from) override {\n'
+        '        if(!dpout && primary)opd2515_idle_sleep_on_power(state!=0,from!=nullptr);\n'
+        '        return IOMobileFramebufferLegacy::setAPIPowerState(state,from);\n'
+        '    }',
+    ),
+    # A blank that was kept off the screen and turned out to be a real one is drawn late, unless a frame followed it.
+    (
+        '        if(!surface->metaCast("IOSurface"))return;',
+        '        blankKept=false;\n'
+        '        if(!surface->metaCast("IOSurface"))return;',
+    ),
+    (
+        '    friend void native_legacy_direct_snapshot(void);',
+        '    friend void native_legacy_direct_snapshot(void);\n'
+        '    friend void native_legacy_draw_kept_blank(void);\n'
+        '    bool blankKept=false; // the boot memory is on screen and holds the picture from before a blank\n'
+        '    void drawKeptBlank() {\n'
+        '        IOWorkLoop *loop=getWorkLoop();\n'
+        '        if(!loop)return;\n'
+        '        loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {\n'
+        '            auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '            PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);\n'
+        '            if(!d->blankKept || !d->directBoot || !d->bootMapping || d->scanVideo(&video) ||\n'
+        '               video.v_baseAddr!=d->bootMapping->getPhysicalAddress())return kIOReturnSuccess;\n'
+        '            d->blankKept=false;d->shadowValid=false;\n'
+        '            (void)native_legacy_fill_pixels(reinterpret_cast<volatile void *>(d->bootMapping->getVirtualAddress()),\n'
+        '                d->bootMapping->getLength(),video.v_rowBytes,width,height,0xff000000U);\n'
+        '            __asm__ volatile("dsb sy" ::: "memory");\n'
+        '            return kIOReturnSuccess;\n'
+        '        },this);\n'
+        '    }',
+    ),
+    (
+        'IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}',
+        '// Takes the display\'s work loop: call it from a thread that may block.\n'
+        'extern "C" void native_legacy_draw_kept_blank(void) {\n'
+        '    IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE);\n'
+        '    if(!lock)return;\n'
+        '    IOLockLock(lock);\n'
+        '    if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->drawKeptBlank();\n'
+        '    IOLockUnlock(lock);\n'
+        '}\n'
+        'IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}',
     ),
 ]
 nld_patched = nld_orig

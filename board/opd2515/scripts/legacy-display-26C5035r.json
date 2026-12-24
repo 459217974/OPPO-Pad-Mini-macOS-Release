@@ -1969,6 +1969,7 @@
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
+  "setAPIPowerState": 345,
   "finfoSupportIOSharedQueue": 461
  },
  "leaves": [],
@@ -1998,6 +1999,7 @@
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
+  "setAPIPowerState": "IOReturn setAPIPowerState(unsigned long,IOService *)",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()"
  },
  "bindings": {
@@ -2347,9 +2349,9 @@
    "opaque344_111630",
    "Ev"
   ],
-  "opaque345": [
-   "opaque345_140309",
-   "Ev"
+  "setAPIPowerState": [
+   "opaque345_142942",
+   "EmP9IOService"
   ],
   "opaque346": [
    "opaque346_130737",

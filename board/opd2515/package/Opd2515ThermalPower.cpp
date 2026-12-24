@@ -104,6 +104,8 @@ uint32_t opd2515_battery_online_answers(uint32_t *online);
 void opd2515_battery_system_sleep(int on);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
+void opd2515_fb_notify_blank_suppressed(void);
+void native_legacy_draw_kept_blank(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 void opd2515_buttons_system_sleep(void);
 void opd2515_wifi_chip_wake(void);
@@ -1824,9 +1826,16 @@ static bool sysInstall(bool on, uint32_t maxSec, uint32_t wifi) {
 struct IdleSleep {
     uint32_t mode;
     uint32_t offs;
+    uint32_t askedOffs; // of these, turned off because macOS asked for it right after input
     thread_call_t screenOff;
+    thread_call_t blank;
+    uint64_t blankAt;   // the blank that waits for a decision, 0 when none does
+    uint64_t macOnAt;   // macOS's latest power requests to the built-in display
+    uint64_t macOffAt;
 };
 static IdleSleep gIdle;
+
+static void idleBlankDecide(thread_call_param_t, thread_call_param_t);
 
 static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
     if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
@@ -1844,6 +1853,10 @@ extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {
         gIdle.screenOff = thread_call_allocate(idleScreenOff, nullptr);
         if (!gIdle.screenOff) return false;
     }
+    if (mode != opd2515_lpm::kIdleAwake && !gIdle.blank) {
+        gIdle.blank = thread_call_allocate(idleBlankDecide, nullptr);
+        if (!gIdle.blank) return false;
+    }
     if (!sysInstall(mode == opd2515_lpm::kIdleSystem, 0u, 1u)) return false;
     __atomic_store_n(&gIdle.mode, mode, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u\r\n", mode);
@@ -1856,19 +1869,68 @@ static uint64_t msSince(uint64_t then, uint64_t now) {
     return ns / 1000000ULL;
 }
 
-// macOS blanked the display. True: the idle-sleep setting covers it, so the blank is drawn and the panel goes off.
-extern "C" bool opd2515_idle_sleep_on_blank(void) {
+static uint64_t absToMs(uint64_t abs) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ULL;
+}
+
+static opd2515_lpm::BlankAction idleBlankAction(uint64_t blankAt, uint64_t now) {
+    return opd2515_lpm::blankAction(__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE), opd2515_buttons_is_screen_off() != 0,
+                                    __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
+                                    msSince(opd2515_ui_driver_input_abs(), blankAt),
+                                    msSince(opd2515_buttons_screen_on_since(), blankAt), absToMs(now), absToMs(blankAt),
+                                    absToMs(__atomic_load_n(&gIdle.macOnAt, __ATOMIC_ACQUIRE)),
+                                    absToMs(__atomic_load_n(&gIdle.macOffAt, __ATOMIC_ACQUIRE)));
+}
+
+// One blank waits at a time; the decision about it covers the blanks that follow within the wait.
+static void idleBlankWait(uint64_t blankAt) {
+    uint64_t none = 0u, wait = 0u;
+    if (!__atomic_compare_exchange_n(&gIdle.blankAt, &none, blankAt, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    nanoseconds_to_absolutetime(opd2515_lpm::kBlankOffWaitMs * 1000000ULL, &wait);
+    (void)thread_call_enter_delayed(gIdle.blank, blankAt + wait);
+}
+
+static void idleBlankDecide(thread_call_param_t, thread_call_param_t) {
+    const uint64_t blankAt = __atomic_exchange_n(&gIdle.blankAt, 0u, __ATOMIC_SEQ_CST);
+    if (blankAt == 0u) return;
+    switch (idleBlankAction(blankAt, mach_absolute_time())) {
+    case opd2515_lpm::kBlankOff:
+        gIdle.askedOffs++;
+        native_legacy_draw_kept_blank(); // the panel must not show the old picture when it goes on again
+        (void)thread_call_enter(gIdle.screenOff);
+        break;
+    case opd2515_lpm::kBlankWait:
+        idleBlankWait(blankAt);
+        break;
+    case opd2515_lpm::kBlankWake:
+        opd2515_fb_notify_blank_suppressed();
+        break;
+    case opd2515_lpm::kBlankKeep:
+        break;
+    }
+}
+
+// macOS blanked the display; returns a BlankAction. Runs on the display's work loop, so it must not block.
+extern "C" uint32_t opd2515_idle_sleep_on_blank(void) {
     const uint64_t now = mach_absolute_time();
-    if (!opd2515_lpm::idleBlankTurnsOff(__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE), opd2515_buttons_is_screen_off() != 0,
-                                        __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
-                                        msSince(opd2515_ui_driver_input_abs(), now),
-                                        msSince(opd2515_buttons_screen_on_since(), now))) return false;
-    (void)thread_call_enter(gIdle.screenOff);
-    return true;
+    const opd2515_lpm::BlankAction action = idleBlankAction(now, now);
+    if (action == opd2515_lpm::kBlankOff) (void)thread_call_enter(gIdle.screenOff);
+    else if (action == opd2515_lpm::kBlankWait) idleBlankWait(now);
+    return action;
+}
+
+// macOS asks the built-in display for power. Runs on WindowServer's thread, which may hold the user client's lock.
+extern "C" void opd2515_idle_sleep_on_power(bool on, bool fromService) {
+    if (!opd2515_lpm::macPowerCounts(on, fromService)) return;
+    __atomic_store_n(on ? &gIdle.macOnAt : &gIdle.macOffAt, mach_absolute_time(), __ATOMIC_SEQ_CST);
+    if (!on && __atomic_load_n(&gIdle.blankAt, __ATOMIC_SEQ_CST) != 0u) (void)thread_call_enter(gIdle.blank);
 }
 
 static void sysPrint(bool on) {
-    sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u screen_offs=%u dark_wakes=%u\r\n", gIdle.mode, gIdle.offs, gSys.darkWakes);
+    sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u screen_offs=%u asked_offs=%u dark_wakes=%u\r\n", gIdle.mode, gIdle.offs,
+                         gIdle.askedOffs, gSys.darkWakes);
     sm8845_usbcon_printf(
         "\r\n[pm] sys on=%u max=%us wifi=%u count=%u last rc=%d wifi=%d audio=%u chunks=%u slept=%llums ss3=%llums\r\n",
         on ? 1u : 0u, gSys.maxSec, gSys.wifi, gSys.count, gSys.rc, gSys.wifiRc, gSys.audio, gSys.chunks,

@@ -281,6 +281,37 @@ inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, bool noGraphics, ui
     return sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
 }
 
+// "Turn display off" (hot corner, pmset displaysleepnow) also blanks right after input. WindowServer then asks the
+// display for power state 0 within a millisecond of the blank; it does not when it switches to or from the login window.
+// The request can also come first: the blank queues behind the previous frame, whose GPU fence (CPU copy path, 200 ms)
+// and latch (50 ms) both have timeouts.
+constexpr uint32_t kBlankOffBeforeMs = 250u;
+constexpr uint32_t kBlankOffWaitMs   = 40u;
+
+enum BlankAction : uint32_t {
+    kBlankWake = 0u, // keep the picture and wake the display
+    kBlankOff  = 1u, // draw the blank and turn the panel off
+    kBlankWait = 2u, // keep the picture and decide again kBlankOffWaitMs after the blank
+    kBlankKeep = 3u, // keep the picture; macOS turned the display on again by itself
+};
+
+// What to do at `nowMs` about a blank from `blankMs`. `sinceInputMs` and `sinceOnMs` are measured at the blank.
+// `macOnMs`, `macOffMs`: the latest power requests of macOS for the built-in display on the same clock, 0 when there was
+// none. An off request counts only a second after an on request, so not before WindowServer has turned this display on.
+inline BlankAction blankAction(uint32_t mode, bool screenOff, bool noGraphics, uint64_t sinceInputMs, uint64_t sinceOnMs,
+                               uint64_t nowMs, uint64_t blankMs, uint64_t macOnMs, uint64_t macOffMs) {
+    if (idleBlankTurnsOff(mode, screenOff, noGraphics, sinceInputMs, sinceOnMs)) return kBlankOff;
+    if (mode == kIdleAwake || mode >= kIdleModes || screenOff) return kBlankWake;
+    if (sinceOnMs >= kSleepOffOnMs && macOnMs != 0u && macOffMs >= macOnMs + kSleepOffOnMs &&
+        macOffMs + kBlankOffBeforeMs >= blankMs) return kBlankOff;
+    if (nowMs < blankMs + kBlankOffWaitMs) return kBlankWait;
+    return macOnMs >= blankMs && macOnMs >= macOffMs ? kBlankKeep : kBlankWake;
+}
+
+// Whether a call of setAPIPowerState says what macOS wants. WindowServer's request passes no service. The framebuffer
+// also calls it for display parameter 0x14 and passes itself; who sets that is unknown, so it cannot turn the panel off.
+inline bool macPowerCounts(bool on, bool fromService) { return on || !fromService; }
+
 // Global clock controller (gcc-alor.ko, base 0x00100000). One running branch keeps the crystal and CX on, so a deep
 // sleep needs them stopped. `lpm clk <mask>` selects the groups that a freeze stops.
 enum GccGroup : uint32_t {

@@ -198,11 +198,13 @@ void opd2515_fb_notify_blank_suppressed(void) {
     if (!opd2515_fb_auto_wake || opd2515_buttons_is_screen_off()) return;
     uint64_t now = mach_absolute_time();
     uint64_t dt_ns = 0;
-    if (opd2515_last_wake_abs && now > opd2515_last_wake_abs) {
-        absolutetime_to_nanoseconds(now - opd2515_last_wake_abs, &dt_ns);
+    // The display's work loop and the delayed decision about a blank both come here.
+    const uint64_t last = __atomic_load_n(&opd2515_last_wake_abs, __ATOMIC_ACQUIRE);
+    if (last && now > last) {
+        absolutetime_to_nanoseconds(now - last, &dt_ns);
         if (dt_ns < 15000000000ULL) return; // debounce: at most once per 15s
     }
-    opd2515_last_wake_abs = now;
+    __atomic_store_n(&opd2515_last_wake_abs, now, __ATOMIC_RELEASE);
     opd2515_kbd_send_wake();
 }
 
