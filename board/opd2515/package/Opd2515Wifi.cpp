@@ -3645,17 +3645,16 @@ void wifiPaceWmiBootBurst() {
 }
 
 // ---- Post-WMI_READY RF / Chainmask / TX-Power / ANI / Base-MAC setup (stock hdd_configure_cds + hdd_set_fw_params) ----
-// `allErrors`: "off" keeps the error messages of every module.
 __attribute__((noinline))
-bool wifiSetDbglogEnable(bool enable, bool allErrors = false) {
+bool wifiSetDbglogEnable(bool enable) {
     uint8_t buf[0x50u];
     uint32_t len = buildWmiDbglogCfgCmd(buf, 4u, enable ? 0xffffu : 0u);
     bool ok1 = wmiSendCmd(kWmiCmdDbglogCfg, buf, len);
-    // "Off" keeps the error messages of one module. With every module silent, the firmware refuses WMI_WOW_ENABLE after the
-    // first WMI_VDEV_DOWN, until logging is turned on again. Errors of all modules are about 1.4 events per second at idle.
+    // "Off" keeps the error messages of one module, since those of all modules are about 1.4 events per second at idle. With
+    // so little logged, the firmware can refuse WMI_WOW_ENABLE after the first WMI_VDEV_DOWN; wifiWowOpenLog() ends that.
     const uint32_t bmOff[2] = { 1u << kDbglogModuleWmi, 0u };
     const uint32_t bmOn[2]  = { 0xffffffffu, 0x1fu };
-    len = buildWmiDbglogCfgCmd(buf, 5u, enable ? kDbglogVerbose : kDbglogError, enable || allErrors ? bmOn : bmOff, 2u);
+    len = buildWmiDbglogCfgCmd(buf, 5u, enable ? kDbglogVerbose : kDbglogError, enable ? bmOn : bmOff, 2u);
     bool ok2 = wmiSendCmd(kWmiCmdDbglogCfg, buf, len);
     if (ok1 && ok2) __atomic_store_n(&gWifi.dbglogEnabled, enable, __ATOMIC_RELEASE);
     return ok1 && ok2;
@@ -6225,14 +6224,14 @@ void wifiWowDrain(uint32_t ms) {
     }
 }
 
-// Worker thread: every message for a moment, which ends the refusals of a firmware with a silent log, then errors only,
-// since the log cannot be changed once the firmware is suspended. wifiWowLeave() sets the usual level again.
+// Worker thread: every message for a moment, which ends the refusals of a firmware with a silent log. The usual level comes
+// back before the firmware is suspended: a log message arrives on the pipe whose interrupt ends the system's sleep.
 __attribute__((noinline))
 void wifiWowOpenLog() {
     gWifiWowLog = true;
     (void)wifiSetDbglogEnable(true);
     wifiWowDrain(kWowLogMs);
-    (void)wifiSetDbglogEnable(false, true);
+    (void)wifiSetDbglogEnable(false);
 }
 
 // Worker thread: what the driver knows about a firmware that did not suspend.
@@ -6328,8 +6327,6 @@ void wifiWowLeave() {
     }
     sm8845_usbcon_printf("[wifi] wow leave: sent=%u answered=%u after %ums\r\n", sent ? 1u : 0u,
                          gWifiWowUp != seen ? 1u : 0u, ms);
-    if (gWifiWowLog) (void)wifiSetDbglogEnable(false);
-    gWifiWowLog = false;
     if (gWifiWowCfg & kWowIdlePs) {
         (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, kWmiPdevParamIdlePs, 0u));
     }
