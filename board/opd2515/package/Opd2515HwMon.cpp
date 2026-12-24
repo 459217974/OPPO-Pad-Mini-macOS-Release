@@ -141,14 +141,6 @@ static Opd2515SubsysSnapshotV1 gSnapBuf = {};
 static Opd2515WifiStatus       gWifiStBuf = {};
 static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
-static char                    gWifiDiagBuf[1024] = {};
-static char                    gUsbStatusBuf[512] = {};
-static char                    gBatteryDiagBuf[640] = {};
-static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
-static char                    gBuildInfoBuf[768] = {};
-static char                    gBootGuardBuf[256] = {};
-static char                    gFlashStatusBuf[256] = {};
-static char                    gDpStatusBuf[384] = {};
 static char                    gBootSourceCached[16] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
@@ -185,7 +177,6 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
-static char                    gIdleStatusBuf[768];
 static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
@@ -731,14 +722,26 @@ static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return err;
 }
 
-static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gWifiDiagBuf, 0, sizeof(gWifiDiagBuf));
-    opd2515_wifi_format_diag(gWifiDiagBuf, sizeof(gWifiDiagBuf));
-    int err = SYSCTL_OUT(req, gWifiDiagBuf, strlen(gWifiDiagBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
+template <typename Formatter>
+static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, Formatter format) {
+    if (!lock) return ENXIO;
+    auto *buf = static_cast<char *>(IOMallocData(cap));
+    if (!buf) return ENOMEM;
+    memset(buf, 0, cap);
+
+    // Formatters can use shared state (e.g. Wi-Fi scratch), but copyout is per request.
+    IOLockLock(lock);
+    format(buf, cap);
+    IOLockUnlock(lock);
+
+    buf[cap - 1u] = '\0';
+    const int err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFreeData(buf, cap);
     return err;
+}
+
+static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wifi_format_diag);
 }
 
 static int sysctlWifiFault(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -782,22 +785,11 @@ static int sysctlUsbVbusMa(struct sysctl_oid *, void *, int, struct sysctl_req *
 }
 
 static int sysctlUsbStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gUsbStatusBuf, 0, sizeof(gUsbStatusBuf));
-    opd2515_usb_format_status(gUsbStatusBuf, static_cast<uint32_t>(sizeof(gUsbStatusBuf)));
-    int err = SYSCTL_OUT(req, gUsbStatusBuf, strlen(gUsbStatusBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 512u, opd2515_usb_format_status);
 }
 
 static int sysctlBatteryDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    opd2515_battery_format_diag(gBatteryDiagBuf, static_cast<uint32_t>(sizeof(gBatteryDiagBuf)));
-    int err = SYSCTL_OUT(req, gBatteryDiagBuf, strlen(gBatteryDiagBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 640u, opd2515_battery_format_diag);
 }
 
 static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -814,32 +806,28 @@ static int sysctlKlogSize(struct sysctl_oid *, void *, int, struct sysctl_req *r
 
 static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
+    // The ring helpers lock internally. Only data reads need a private slice.
     uint32_t cap = 0u;
     uint64_t total = sm8845_usbcon_klog_info(&cap);
     uint64_t avail64 = (total > static_cast<uint64_t>(cap)) ? static_cast<uint64_t>(cap) : total;
     uint32_t avail = static_cast<uint32_t>(avail64);
     if (req->oldptr == USER_ADDR_NULL) {
+        // SYSCTL_OUT only advances oldidx on a size probe. Count the final NUL too.
         uint32_t rem = avail + 1u;
         int err = 0;
         while (rem > 0u && err == 0) {
             uint32_t chunk = (rem > OPD_KLOG_SLICE_BYTES) ? OPD_KLOG_SLICE_BYTES : rem;
-            err = SYSCTL_OUT(req, gKlogChunk, chunk);
+            err = SYSCTL_OUT(req, nullptr, chunk);
             rem -= chunk;
         }
-        IOLockUnlock(gHwMonLock);
         return err;
     }
-    if (req->oldlen == 0u) {
-        IOLockUnlock(gHwMonLock);
-        return ENOMEM;
-    }
-    if (req->oldlen == 1u) {
-        char nul = '\0';
-        int err = SYSCTL_OUT(req, &nul, 1u);
-        IOLockUnlock(gHwMonLock);
-        return err;
-    }
+    if (req->oldlen == 0u) return ENOMEM;
+    const char nul = '\0';
+    if (req->oldlen == 1u || avail == 0u) return SYSCTL_OUT(req, &nul, 1u);
+
+    auto *buf = static_cast<char *>(IOMallocData(OPD_KLOG_SLICE_BYTES));
+    if (!buf) return ENOMEM;
     uint32_t maxBytes = (req->oldlen > static_cast<size_t>(cap) + 1u)
                             ? cap
                             : static_cast<uint32_t>(req->oldlen - 1u);
@@ -852,18 +840,14 @@ static int sysctlKlog(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
     while (rem > 0u && err == 0) {
         uint32_t ask = (rem > OPD_KLOG_SLICE_BYTES) ? OPD_KLOG_SLICE_BYTES : rem;
         uint64_t next = cur;
-        uint32_t got = sm8845_usbcon_klog_copy_at(cur, gKlogChunk, ask, &next);
+        uint32_t got = sm8845_usbcon_klog_copy_at(cur, buf, ask, &next);
         if (got == 0u) break;
-        err = SYSCTL_OUT(req, gKlogChunk, got);
+        err = SYSCTL_OUT(req, buf, got);
         cur = next;
         rem -= got;
     }
-    if (err == 0) {
-        char nul = '\0';
-        err = SYSCTL_OUT(req, &nul, 1u);
-    }
-    IOLockUnlock(gHwMonLock);
-    return err;
+    IOFreeData(buf, OPD_KLOG_SLICE_BYTES);
+    return err ? err : SYSCTL_OUT(req, &nul, 1u);
 }
 
 #ifndef OPD2515_BUILD_RELEASE
@@ -916,9 +900,7 @@ static const char *detectBootSlot(const char *bootSrc) {
     return opd2515_boot_guard_slot_name();
 }
 
-static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
+static void formatBuildInfo(char *buf, uint32_t size) {
     uint32_t cap = 0u;
     (void)sm8845_usbcon_klog_info(&cap);
     int espRw = 0;
@@ -930,14 +912,15 @@ static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *
     const char *bootSrc = detectBootSource();
     const char *bootSlot = detectBootSlot(bootSrc);
     const char *fwSlot = opd2515_fw_active_slot_name();
-    snprintf(gBuildInfoBuf, sizeof(gBuildInfoBuf),
+    snprintf(buf, size,
              "release=%s git=%s sha=%s abi=v%u boot=%s vroot=%s vroot_content=%s esp_found=%d esp_rw=%d built=%s_%s model=OPD2515 klog_ring=%u build_id=%s slot=%s fw_slot=%s",
              OPD2515_BUILD_RELEASE, OPD2515_BUILD_SHA, OPD2515_BUILD_SHA,
              OPD_TELEMETRY_ABI_VERSION, bootSrc, vrootSha, vrootContentSha, espFound, espRw ? 1 : 0,
              __DATE__, __TIME__, cap, OPD2515_BUILD_ID, bootSlot, fwSlot);
-    int err = SYSCTL_OUT(req, gBuildInfoBuf, strlen(gBuildInfoBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+}
+
+static int sysctlBuildInfo(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 768u, formatBuildInfo);
 }
 
 static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -957,12 +940,7 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
 }
 
 static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    opd2515_boot_guard_format_status(gBootGuardBuf, sizeof(gBootGuardBuf));
-    int err = SYSCTL_OUT(req, gBootGuardBuf, strlen(gBootGuardBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_boot_guard_format_status);
 }
 
 static int sysctlBootGuardConfirm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -994,13 +972,7 @@ static int sysctlTorchMa(struct sysctl_oid *, void *, int, struct sysctl_req *re
 }
 
 static int sysctlTorchStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gFlashStatusBuf, 0, sizeof(gFlashStatusBuf));
-    opd2515_flash_format_status(gFlashStatusBuf, static_cast<uint32_t>(sizeof(gFlashStatusBuf)));
-    int err = SYSCTL_OUT(req, gFlashStatusBuf, strlen(gFlashStatusBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_flash_format_status);
 }
 
 static int sysctlDpEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1014,13 +986,7 @@ static int sysctlDpEnable(struct sysctl_oid *, void *, int, struct sysctl_req *r
 }
 
 static int sysctlDpStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (!gHwMonLock) return ENXIO;
-    IOLockLock(gHwMonLock);
-    memset(gDpStatusBuf, 0, sizeof(gDpStatusBuf));
-    opd2515_dp_format_status(gDpStatusBuf, static_cast<uint32_t>(sizeof(gDpStatusBuf)));
-    int err = SYSCTL_OUT(req, gDpStatusBuf, strlen(gDpStatusBuf) + 1u);
-    IOLockUnlock(gHwMonLock);
-    return err;
+    return sysctlDiagString(req, gHwMonLock, 384u, opd2515_dp_format_status);
 }
 
 static int sysctlIdleEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1040,14 +1006,8 @@ static int sysctlIdleRequest(struct sysctl_oid *, void *, int, struct sysctl_req
 }
 
 static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    // Serialize only these readers, including copyout. Camera sampling must
-    // stay independent of gHwMonLock.
-    if (!gIdleStatusLock) return ENXIO;
-    IOLockLock(gIdleStatusLock);
-    opd2515_idle_status(gIdleStatusBuf, sizeof(gIdleStatusBuf));
-    const int err = SYSCTL_OUT(req, gIdleStatusBuf, strlen(gIdleStatusBuf) + 1u);
-    IOLockUnlock(gIdleStatusLock);
-    return err;
+    // Camera sampling must stay independent of gHwMonLock.
+    return sysctlDiagString(req, gIdleStatusLock, 768u, opd2515_idle_status);
 }
 
 static void registerSysctls() {
