@@ -32,6 +32,7 @@ struct LockScreenCoreSwiftTest {
         testDisplaySleepStartsOver()
         testUnlockStartsOver()
         testOPDUnlockOwnsLockScreen()
+        testUnknownUnlockStateKeepsKeyboardDown()
         testHardwareKeyboard()
         testLoginWindow()
         testNeverVisibleWithoutRaise()
@@ -40,7 +41,7 @@ struct LockScreenCoreSwiftTest {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_core_swift_test (10 suites)")
+        print("PASS: lock_screen_core_swift_test (11 suites)")
     }
 
     private static func testDesktopIsUntouched() {
@@ -90,6 +91,19 @@ struct LockScreenCoreSwiftTest {
         var p = OPDLockScreenKeyboardPolicy()
         p.noteUserTouch(insideKeyboard: false)
         check(p.evaluate(inputs(unlock: true)) == .inactive, "OPDUnlock brings its own keyboard")
+    }
+
+    private static func testUnknownUnlockStateKeepsKeyboardDown() {
+        var p = OPDLockScreenKeyboardPolicy()
+        func decide(_ known: Bool?, finished: Bool) -> OPDLockScreenDecision {
+            p.evaluate(inputs(unlock: OPDLockScreenInputs.isOPDUnlockActive(known: known, isQueryFinished: finished)))
+        }
+        check(decide(nil, finished: false) == .inactive, "OPDUnlock may own the lock screen until the daemon answers")
+        check(decide(nil, finished: true) == raised, "no daemon: the stock lock screen gets the keyboard")
+        for finished in [false, true] {
+            check(decide(true, finished: finished) == .inactive, "OPDUnlock is on")
+            check(decide(false, finished: finished) == raised, "OPDUnlock is off")
+        }
     }
 
     private static func testHardwareKeyboard() {

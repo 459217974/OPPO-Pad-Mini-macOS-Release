@@ -601,6 +601,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var loginWindowKbdStarted = false
     private var lockScreenCoordinator: OPDLockScreenCoordinator?
     private var keyboardHost: OPDKeyboardHost?
+    private var isUnlockStatusQueryFinished = false
 
     private static var isLoginWindowSession: Bool {
         geteuid() < 500
@@ -644,6 +645,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                     let delay: TimeInterval = authdbOn ? 3.5 : 0.0
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                         Task { @MainActor [weak self] in
+                            self?.isUnlockStatusQueryFinished = true
                             ensureLWKeyboardStarted()
                             // The stock login window has no keyboard of its own.
                             if !authdbOn, let self, self.keyboardHost?.isDrawing == true, self.lockScreenCoordinator == nil,
@@ -656,7 +658,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        OPDUnlockDaemonClient.primeCacheAsync()
+        OPDUnlockDaemonClient.primeCacheAsync { [weak self] in
+            self?.isUnlockStatusQueryFinished = true
+            self?.lockScreenCoordinator?.refresh()
+        }
         installStandardEditMenuIfNeeded()
         focus.onScreenLockedDetected = { [weak self] in
             self?.handleScreenLocked(source: "secure_watch")
@@ -934,7 +939,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             keyboard: keyboard,
             bridge: store.bridge,
             isLoginWindow: isLoginWindow,
-            isOPDUnlockActive: { OPDUnlockDaemonClient.getCachedAuthDBEnabled() ?? false }
+            isOPDUnlockActive: { [weak self] in
+                OPDLockScreenInputs.isOPDUnlockActive(known: OPDUnlockDaemonClient.getCachedAuthDBEnabled(),
+                                                      isQueryFinished: self?.isUnlockStatusQueryFinished ?? true)
+            }
         )
         lockScreenCoordinator = coordinator
         focus.onLockScreenTouch = { [weak coordinator] inside in coordinator?.noteTouch(insideKeyboard: inside) }

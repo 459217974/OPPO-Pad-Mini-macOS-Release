@@ -133,10 +133,12 @@ final class OPDUnlockDaemonClient {
 
     /// Warms `authdbEnabled` cache and `login.framework` symbol off the main thread so
     /// subsequent `com.apple.screenIsLocked` / Power-key lock triggers incur 0 ms I/O.
-    static func primeCacheAsync() {
+    /// `completion` runs on the main thread, also when the daemon does not answer.
+    static func primeCacheAsync(completion: @escaping @MainActor () -> Void) {
         _ = sacSwitchToLoginWindowFn
         DispatchQueue.global(qos: .utility).async {
             _ = send(["cmd": "status"])
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion() } }
         }
     }
 
