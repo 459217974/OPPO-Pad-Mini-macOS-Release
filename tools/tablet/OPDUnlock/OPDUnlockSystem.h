@@ -37,6 +37,9 @@ static constexpr const char *kLockoutPath     = "/Library/Application Support/or
 static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
 static constexpr const char *kPowerPrefsPath  = "/Library/Application Support/org.unixnu.OPDUnlock/power_prefs.json";
 static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_press";
+static constexpr const char *kAutoBrightnessSysctl = "kern.opd2515.als_enable";
+static constexpr const char *kChargeLimitSysctl    = "kern.opd2515.charge_limit";
+static constexpr const char *kHallCoverSysctl      = "kern.opd2515.hall_enable";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
@@ -174,9 +177,39 @@ inline bool savePowerPrefs(const opd_unlock::PowerPrefs &p) {
     return writeTextFileAtomic(kPowerPrefsPath, opd_unlock::serializePowerPrefsJson(p), 0600);
 }
 
-inline bool applyPowerPrefs(const opd_unlock::PowerPrefs &p) {
-    int32_t on = p.longPressShutdown ? 1 : 0;
-    return sysctlbyname(kPowerLongPressSysctl, nullptr, nullptr, &on, sizeof(on)) == 0;
+// Writes the given fields and reads each one back: charge_limit accepts a write without keeping it while the battery
+// driver is not up yet. Returns the fields that did not take.
+inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields) {
+    uint32_t failed = 0u;
+    auto put = [&](uint32_t bit, const char *name, int32_t want) {
+        if (!(fields & bit)) return;
+        int32_t got = -1;
+        size_t len = sizeof(got);
+        if (sysctlbyname(name, nullptr, nullptr, &want, sizeof(want)) != 0 ||
+            sysctlbyname(name, &got, &len, nullptr, 0) != 0 || got != want) {
+            failed |= bit;
+        }
+    };
+    put(opd_unlock::kPowerPrefLongPress, kPowerLongPressSysctl, p.longPressShutdown ? 1 : 0);
+    put(opd_unlock::kPowerPrefAutoBrightness, kAutoBrightnessSysctl, p.autoBrightness);
+    put(opd_unlock::kPowerPrefChargeLimit, kChargeLimitSysctl, p.chargeLimit);
+    put(opd_unlock::kPowerPrefHallCover, kHallCoverSysctl, p.hallCover);
+    return failed;
+}
+
+// Current kernel values, for undoing a change that could not be saved.
+inline opd_unlock::PowerPrefs readKernelPowerPrefs() {
+    auto get = [](const char *name) {
+        int32_t v = opd_unlock::kPowerPrefUnset;
+        size_t len = sizeof(v);
+        return sysctlbyname(name, &v, &len, nullptr, 0) == 0 ? v : opd_unlock::kPowerPrefUnset;
+    };
+    opd_unlock::PowerPrefs p;
+    p.longPressShutdown = get(kPowerLongPressSysctl) == 1;
+    p.autoBrightness = get(kAutoBrightnessSysctl);
+    p.chargeLimit = get(kChargeLimitSysctl);
+    p.hallCover = get(kHallCoverSysctl);
+    return p;
 }
 
 // Sync macOS system-wide /Library/Preferences/com.apple.windowserver.displays.plist

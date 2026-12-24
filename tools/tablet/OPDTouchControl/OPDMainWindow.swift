@@ -184,6 +184,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         let changed = (activeSection != section)
         activeSection = section
         telemetry.setMainWindowOverviewActive(section == .overview)
+        telemetry.setMainWindowPowerActive(section == .power)
 
         let targetVC: NSViewController
         if let existing = controllers[section] {
@@ -220,12 +221,23 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             if let win = view.window, win.title != section.title {
                 win.title = section.title
             }
-            if section == .power {
-                telemetry.refreshRecorderStatus()
-                store.unlockStore.refresh()
-            } else if section == .update {
-                updateStore.refreshStatus()
-            }
+            if section == .update { updateStore.refreshStatus() }
+        }
+        refreshActiveSection()
+    }
+
+    /// Reads the page's switches again. The pages stay mounted, and lock screen gestures, widgets or the daemon can
+    /// change a setting while the window is closed or another app is in front.
+    func refreshActiveSection() {
+        switch activeSection {
+        case .display:
+            telemetry.refreshSwitchesFromKernel()
+        case .power:
+            telemetry.refreshSwitchesFromKernel()
+            telemetry.refreshRecorderStatus()
+            store.unlockStore.refresh()
+        default:
+            break
         }
     }
 
@@ -467,6 +479,10 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         onVisibilityChanged(false)
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        detailVC?.refreshActiveSection()
+    }
+
     func windowDidMiniaturize(_ notification: Notification) {
         onVisibilityChanged(false)
     }
@@ -544,15 +560,18 @@ struct OPDDiagExportSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                    ShareLink(item: res.zipURL) {
-                        Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
-                    }
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(res.summary, forType: .string)
                         copiedSummary = true
                     } label: {
                         Label(copiedSummary ? "已复制摘要" : "复制摘要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                    }
+                    Spacer()
+                }
+                HStack(spacing: 8) {
+                    ShareLink(item: res.zipURL) {
+                        Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
                     }
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([res.zipURL])

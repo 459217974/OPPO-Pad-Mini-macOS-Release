@@ -236,7 +236,12 @@ final class OPDUnlockSettingsStore: ObservableObject {
         daemonReachable = true
         authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
         autoLoginEnabled = (resp["autoLoginEnabled"] as? Bool) ?? false
-        if let u = resp["username"] as? String, !u.isEmpty { username = u }
+        username = opdUnlockAccount(
+            reported: resp["username"] as? String,
+            vaultPresent: (resp["vaultPresent"] as? Bool) ?? false,
+            exists: { getpwnam($0) != nil },
+            current: NSUserName()
+        )
         pinEnabled = (resp["pinEnabled"] as? Bool) ?? false
         pinLength = (resp["pinLength"] as? Int) ?? 4
         patternEnabled = (resp["patternEnabled"] as? Bool) ?? false
@@ -248,6 +253,10 @@ final class OPDUnlockSettingsStore: ObservableObject {
         forceNativePassword = (resp["forceNativePassword"] as? Bool) ?? false
     }
 
+    private static func errorText(_ resp: [String: Any]?) -> String {
+        opdUnlockErrorText(error: resp?["error"] as? String, detail: resp?["detail"] as? String)
+    }
+
     func updatePrefs(defaultMode: String? = nil, handedness: String? = nil, hidePattern: Bool? = nil) {
         var req: [String: Any] = ["cmd": "set_prefs"]
         if let dm = defaultMode { req["defaultMode"] = dm; self.defaultMode = dm }
@@ -255,7 +264,16 @@ final class OPDUnlockSettingsStore: ObservableObject {
         if let hp = hidePattern { req["hidePattern"] = hp; self.hidePattern = hp }
         Task.detached(priority: .userInitiated) {
             let resp = OPDUnlockDaemonClient.send(req)
-            await MainActor.run { self.apply(resp) }
+            await MainActor.run {
+                if (resp?["ok"] as? Bool) == true {
+                    self.feedbackText = ""
+                    self.apply(resp)
+                } else {
+                    self.feedbackIsError = true
+                    self.feedbackText = "设置失败：\(Self.errorText(resp))"
+                    self.refresh()
+                }
+            }
         }
     }
 
@@ -274,7 +292,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = "已安全还原原生登录界面"
                 } else {
                     self.feedbackIsError = true
-                    self.feedbackText = "停用失败：\((resp?["error"] as? String) ?? "服务未响应")"
+                    self.feedbackText = "停用失败：\(Self.errorText(resp))"
                 }
             }
         }
@@ -297,8 +315,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = "已启用触控 PIN / 手势锁屏"
                     completion(true, self.feedbackText)
                 } else {
-                    let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "启用失败：\(err)"
+                    let err = Self.errorText(resp)
+                    let msg = "启用失败：\(err)"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -333,7 +351,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     } else {
                         self.apply(resp)
                         if enResp == nil { self.daemonReachable = false }
-                        let err = (enResp?["error"] as? String) ?? "daemon_unreachable"
+                        let err = Self.errorText(enResp)
                         let msg = "已保存 \(pin.count) 位 PIN，但未能启用触控锁屏：\(err)"
                         self.feedbackIsError = true
                         self.feedbackText = msg
@@ -350,8 +368,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = "已更新 \(pin.count) 位 PIN 密码"
                     completion(true, self.feedbackText)
                 } else {
-                    let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码错误" : "保存失败：\(err)"
+                    let err = Self.errorText(resp)
+                    let msg = "保存失败：\(err)"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -387,7 +405,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     } else {
                         self.apply(resp)
                         if enResp == nil { self.daemonReachable = false }
-                        let err = (enResp?["error"] as? String) ?? "daemon_unreachable"
+                        let err = Self.errorText(enResp)
                         let msg = "已保存手势，但未能启用触控锁屏：\(err)"
                         self.feedbackIsError = true
                         self.feedbackText = msg
@@ -404,8 +422,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = "已更新 3×3 九宫格手势"
                     completion(true, self.feedbackText)
                 } else {
-                    let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码错误" : "保存失败：\(err)"
+                    let err = Self.errorText(resp)
+                    let msg = "保存失败：\(err)"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -431,9 +449,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackText = "已重置错误计数"
                     completion(true, self.feedbackText)
                 } else {
-                    let err = (resp?["error"] as? String) ?? "failed"
+                    let err = Self.errorText(resp)
                     self.feedbackIsError = true
-                    self.feedbackText = (err == "invalid_macos_password") ? "系统登录密码错误" : "重置失败"
+                    self.feedbackText = "重置失败：\(err)"
                     completion(false, self.feedbackText)
                 }
             }
@@ -553,6 +571,9 @@ struct OPDUnlockControlCard: View {
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
     @FocusState private var focusedField: FocusField?
+
+    /// opd-unlockd keeps these choices next to the PIN or pattern, so there has to be one.
+    private var configured: Bool { unlockStore.pinEnabled || unlockStore.patternEnabled }
 
     private var subtitleText: String {
         if !unlockStore.daemonReachable { return "后台服务未连接" }
@@ -698,6 +719,8 @@ struct OPDUnlockControlCard: View {
                             handChoiceChip("居中", icon: "align.horizontal.center.fill", key: "center")
                             handChoiceChip("偏右", icon: "arrow.right.to.line", key: "right")
                         }
+                        .disabled(!configured)
+                        .opacity(configured ? 1 : 0.45)
                     }
 
                     // Hide pattern trail toggle
@@ -710,6 +733,7 @@ struct OPDUnlockControlCard: View {
                             get: { unlockStore.hidePattern },
                             set: { unlockStore.updatePrefs(hidePattern: $0) }
                         ))
+                        .disabled(!configured)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
@@ -871,7 +895,7 @@ struct OPDUnlockControlCard: View {
                     SecureField(
                         "",
                         text: $newPin,
-                        prompt: Text("输入 4 或 6 位数字 PIN").foregroundStyle(Color.white.opacity(0.55))
+                        prompt: Text("输入 4–8 位数字 PIN").foregroundStyle(Color.white.opacity(0.55))
                     )
                     .labelsHidden()
                     .textFieldStyle(.plain)

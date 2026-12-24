@@ -129,6 +129,9 @@ final class OPDOnboardingProbeStore: ObservableObject {
                 return
             }
         }
+        pencilConnected = false
+        pencilBatteryPct = -1
+        pencilCharging = false
     }
 
     func launchPenBridgeIfNeeded() {

@@ -23,9 +23,9 @@ struct OPDTouchSettingsView: View {
                     get: { store.mode },
                     set: { store.selectMode($0) }
                 )) {
-                    Text("直触模式（原生多点）").tag(UInt32(1))
-                    Text("虚拟触控板（多指指针）").tag(UInt32(4))
-                    Text("绝对鼠标（兼容模式）").tag(UInt32(2))
+                    Text("直触（多点）").tag(UInt32(1))
+                    Text("虚拟触控板").tag(UInt32(4))
+                    Text("鼠标（兼容）").tag(UInt32(2))
                 }
                 .pickerStyle(.segmented)
             }
@@ -33,12 +33,10 @@ struct OPDTouchSettingsView: View {
             Section("指针与滚动速度") {
                 HStack {
                     Text("跟踪速度")
-                    Slider(value: $store.trackingScale, in: 0.0...3.0) { _ in
-                        store.bridge.setTrackingScaleValue(store.trackingScale)
-                    }
-                    .onChange(of: store.trackingScale) { _, v in
-                        store.bridge.setTrackingScaleValue(v)
-                    }
+                    Slider(value: Binding(
+                        get: { store.trackingScale },
+                        set: { store.bridge.setTrackingScaleValue($0) }
+                    ), in: 0.0...3.0)
                     Text(String(format: "%.2fx", store.gainMultiplier))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -46,10 +44,10 @@ struct OPDTouchSettingsView: View {
                 }
                 HStack {
                     Text("滚动速度")
-                    Slider(value: $store.scrollScale, in: 0.0...1.0)
-                        .onChange(of: store.scrollScale) { _, v in
-                            store.bridge.setScrollScaleValue(v)
-                        }
+                    Slider(value: Binding(
+                        get: { store.scrollScale },
+                        set: { store.bridge.setScrollScaleValue($0) }
+                    ), in: 0.0...1.0)
                     Text(store.scrollScale < 0.25 ? "细腻" : (store.scrollScale < 0.65 ? "适中" : "快速"))
                         .foregroundStyle(.secondary)
                         .frame(width: 48, alignment: .trailing)
@@ -129,6 +127,7 @@ struct OPDTouchSettingsView: View {
 struct OPDKeyboardSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
+    @State private var trusted = AXIsProcessTrusted()
 
     var body: some View {
         Form {
@@ -180,7 +179,6 @@ struct OPDKeyboardSettingsView: View {
                 Toggle("双击已聚焦输入框呼出键盘", isOn: $kbd.doubleTapToShowEnabled)
                 Toggle("外接物理键盘时自动静默", isOn: $kbd.silenceOnExternalKeyboard)
 
-                let trusted = AXIsProcessTrusted()
                 HStack {
                     Label(trusted ? "设备控制已授权 · 自动弹出就绪" : "自动弹出需开启「设备控制和数据访问」",
                           systemImage: trusted ? "checkmark.shield.fill" : "exclamationmark.shield")
@@ -219,6 +217,28 @@ struct OPDKeyboardSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { trusted = AXIsProcessTrusted() }
+        // System Settings is in front while the permission is granted.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            trusted = AXIsProcessTrusted()
+        }
+    }
+}
+
+/// What became of the last change when it was not both applied and stored.
+@available(macOS 26.0, *)
+private struct OPDKernelSwitchNote: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    let switches: [OPDKernelSwitch]
+
+    var body: some View {
+        ForEach(switches, id: \.self) { sw in
+            if let note = telemetry.kernelSwitchNotes[sw] {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(note.hasPrefix("设置失败") ? .red : .orange)
+            }
+        }
     }
 }
 
@@ -229,6 +249,8 @@ struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
     @State private var scaleStatus: String = ""
+    @State private var availableScales: Set<Double> = []
+    private static let scales: [Double] = [2.0, 2.5, 2.625]
 
     var body: some View {
         Form {
@@ -254,8 +276,16 @@ struct OPDDisplaySensorsSettingsView: View {
             Section("HiDPI 缩放倍率（8.8\" 1680×2520）") {
                 HStack(spacing: 10) {
                     Button("2.0× 更多空间") { applyHiDpiScale(2.0) }
+                        .disabled(!availableScales.contains(2.0))
                     Button("2.5× 推荐甜点") { applyHiDpiScale(2.5) }
+                        .disabled(!availableScales.contains(2.5))
                     Button("2.625× 更大字体") { applyHiDpiScale(2.625) }
+                        .disabled(!availableScales.contains(2.625))
+                }
+                if availableScales.count < Self.scales.count {
+                    Text("灰色的倍率在当前系统的显示模式中不存在。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if !scaleStatus.isEmpty {
                     Text(scaleStatus)
@@ -273,6 +303,7 @@ struct OPDDisplaySensorsSettingsView: View {
                     get: { telemetry.hallEnable },
                     set: { telemetry.setHallEnable($0) }
                 ))
+                OPDKernelSwitchNote(telemetry: telemetry, switches: [.autoBrightness, .hallCover])
             }
         }
         .formStyle(.grouped)
@@ -280,9 +311,13 @@ struct OPDDisplaySensorsSettingsView: View {
             telemetry.refreshSwitchesFromKernel()
             refreshScaleStatus()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            refreshScaleStatus()
+        }
     }
 
     private func refreshScaleStatus() {
+        availableScales = Set(Self.scales.filter { OPDDisplayScale.mode(for: $0) != nil })
         guard let cur = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return }
         let w = cur.width, h = cur.height
         let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
@@ -290,32 +325,56 @@ struct OPDDisplaySensorsSettingsView: View {
     }
 
     private func applyHiDpiScale(_ factor: Double) {
-        let d = CGMainDisplayID()
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let landscape = cur.width > cur.height
-        let (tw, th): (Int, Int)
-        if abs(factor - 2.0) < 0.01 {
-            (tw, th) = landscape ? (1260, 840) : (840, 1260)
-        } else if abs(factor - 2.5) < 0.01 {
-            (tw, th) = landscape ? (1008, 672) : (672, 1008)
-        } else {
-            (tw, th) = landscape ? (960, 640) : (640, 960)
-        }
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
-        guard let best = modes.first(where: { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }) else {
-            scaleStatus = "未找到 \(tw)×\(th) HiDPI 模式"
+        guard let mode = OPDDisplayScale.mode(for: factor) else {
+            scaleStatus = "当前系统没有 \(factor)× 显示模式"
             return
         }
+        let err = OPDDisplayScale.apply(mode)
+        scaleStatus = err == .success ? "已切换至 \(mode.width)×\(mode.height) pt（\(factor)×）" : "切换失败 err=\(err.rawValue)"
+    }
+}
+
+enum OPDDisplayScale {
+    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation.
+    static func mode(for factor: Double) -> CGDisplayMode? {
+        let d = CGMainDisplayID()
+        guard let cur = CGDisplayCopyDisplayMode(d) else { return nil }
+        let long = Int((2520.0 / factor).rounded()), short = Int((1680.0 / factor).rounded())
+        let (tw, th) = cur.width > cur.height ? (long, short) : (short, long)
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode]
+        return modes?.first { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }
+    }
+
+    static func apply(_ mode: CGDisplayMode) -> CGError {
         var cfg: CGDisplayConfigRef?
-        CGBeginDisplayConfiguration(&cfg)
-        CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
-        let err = CGCompleteDisplayConfiguration(cfg, .permanently)
-        scaleStatus = err == .success ? "已切换至 \(tw)×\(th) pt（\(factor)×）" : "切换失败 err=\(err.rawValue)"
+        let err = CGBeginDisplayConfiguration(&cfg)
+        guard err == .success else { return err }
+        CGConfigureDisplayWithDisplayMode(cfg, CGMainDisplayID(), mode, nil)
+        return CGCompleteDisplayConfiguration(cfg, .permanently)
     }
 }
 
 // MARK: - 4. Power & System
+
+@available(macOS 26.0, *)
+private struct OPDAutoLoginRow: View {
+    @ObservedObject var unlockStore: OPDUnlockSettingsStore
+
+    private var state: String {
+        if !unlockStore.daemonReachable { return "后台服务未连接" }
+        return unlockStore.autoLoginEnabled ? "已开启" : "未开启"
+    }
+
+    var body: some View {
+        HStack {
+            Text("冷开机自动登录（opd-unlockd）")
+            Spacer()
+            Text(state)
+                .foregroundStyle(unlockStore.daemonReachable && unlockStore.autoLoginEnabled ? .green : .secondary)
+        }
+    }
+}
 
 @available(macOS 26.0, *)
 struct OPDPowerSystemSettingsView: View {
@@ -341,6 +400,7 @@ struct OPDPowerSystemSettingsView: View {
                         in: 60...95,
                         step: 5
                     ) { editing in
+                        telemetry.chargeLimitEditing = editing
                         if !editing && telemetry.chargeLimitOn {
                             telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
                         }
@@ -351,6 +411,7 @@ struct OPDPowerSystemSettingsView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 40, alignment: .trailing)
                 }
+                OPDKernelSwitchNote(telemetry: telemetry, switches: [.chargeLimit])
             }
 
             Section("电源键") {
@@ -381,6 +442,11 @@ struct OPDPowerSystemSettingsView: View {
                 Text(telemetry.usbStatus.detailStatusText)
                     .font(.caption)
                     .foregroundStyle(telemetry.usbStatus.hostActive ? .green : .secondary)
+                if !telemetry.usbError.isEmpty {
+                    Text(telemetry.usbError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
 
                 Toggle("无外设闲置 10 分钟自动关闭（原厂策略）", isOn: Binding(
                     get: { telemetry.usbIdleAutoOff },
@@ -455,12 +521,7 @@ struct OPDPowerSystemSettingsView: View {
             }
 
             Section("触控锁屏与冷启自动登录") {
-                HStack {
-                    Text("冷开机自动登录（opd-unlockd）")
-                    Spacer()
-                    Text(store.unlockStore.autoLoginEnabled ? "已开启" : "未开启")
-                        .foregroundStyle(store.unlockStore.autoLoginEnabled ? .green : .secondary)
-                }
+                OPDAutoLoginRow(unlockStore: store.unlockStore)
                 Text("修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

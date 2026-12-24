@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests for OPDPanelCore.swift, the pure decisions of the control center.
+
+import Foundation
+
+private var failures = 0
+
+private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
+    if !cond {
+        fputs("FAIL [line \(line)]: \(msg)\n", stderr)
+        failures += 1
+    }
+}
+
+@main
+struct PanelCoreSwiftTest {
+    static func main() {
+        testKernelSwitchPlan()
+        testChargeLimitPct()
+        testOrientationHUD()
+        testUnlock()
+        if failures > 0 {
+            fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
+            exit(1)
+        }
+        print("PASS: panel_core_swift_test")
+    }
+
+    static func testKernelSwitchPlan() {
+        check(opdPlanKernelSwitch(ok: true, error: nil) == .saved, "stored by the service")
+        for err in [nil, "unknown_cmd", "bad_request", "power_prefs_save_failed"] as [String?] {
+            guard case .writeUntilRestart(let hint) = opdPlanKernelSwitch(ok: false, error: err) else {
+                check(false, "\(err ?? "no answer") falls back to a direct write")
+                continue
+            }
+            check(hint.contains("重启后不会保留"), "the hint says that the change is lost at restart")
+        }
+        for err in ["kernel_unsupported", "unauthorized"] {
+            guard case .failed(let msg) = opdPlanKernelSwitch(ok: false, error: err) else {
+                check(false, "\(err) is a failure")
+                continue
+            }
+            check(msg.hasPrefix("设置失败"), "failure text")
+        }
+    }
+
+    static func testChargeLimitPct() {
+        check(opdChargeLimitPct(shown: 90, kernelOn: false, kernelPct: 80) == 90, "limit off keeps the user's 90 %")
+        check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 70) == 70, "limit on follows the kernel")
+        check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 0) == 80, "out-of-range kernel value ignored")
+    }
+
+    static func testOrientationHUD() {
+        for lockOnly in [true, false] {
+            let off = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: false, lockToggleOnly: lockOnly)
+            check(off.contains("未开启"), "automatic rotation off is not announced as on")
+            let on = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: true, lockToggleOnly: lockOnly)
+            check(!on.contains("未开启"), "automatic rotation on")
+        }
+    }
+
+    static func testUnlock() {
+        let known: (String) -> Bool = { ["anna", "ben"].contains($0) }
+        check(opdUnlockAccount(reported: "macos", vaultPresent: false, exists: known, current: "anna") == "anna",
+              "placeholder name without a stored PIN")
+        check(opdUnlockAccount(reported: "macos", vaultPresent: true, exists: known, current: "anna") == "anna",
+              "stored name from before the account was renamed")
+        check(opdUnlockAccount(reported: "ben", vaultPresent: true, exists: known, current: "anna") == "ben",
+              "stored account that exists")
+        check(opdUnlockErrorText(error: "enable_authdb_failed", detail: "Missing backup").contains("Missing backup"),
+              "the cause is shown")
+        check(opdUnlockErrorText(error: "vault_missing", detail: nil) == "请先设置 PIN 或手势", "no PIN yet")
+        check(opdUnlockErrorText(error: nil, detail: nil).contains("未响应"), "no answer")
+    }
+}

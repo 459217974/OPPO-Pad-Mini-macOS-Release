@@ -78,7 +78,14 @@ final class OPDLogRecorder {
         self.autoEventsURL = base.appendingPathComponent("auto-events", isDirectory: true)
     }
 
-    private func ensureInitialized(bootEpoch: UInt64) {
+    /// Same value for the whole boot. kern.boottime moves when the clock is set, so it is only the fallback.
+    private static func bootID(_ bridge: OPDTelemetryBridge) -> String? {
+        if let uuid = bridge.readSysctlString("kern.bootsessionuuid", maxBytes: 64), !uuid.isEmpty { return uuid }
+        let epoch = bridge.readBootTimeEpochSec()
+        return epoch > 0 ? String(epoch) : nil
+    }
+
+    private func ensureInitialized(bootID curBoot: String?) {
         if initialized { return }
         initialized = true
         let fm = FileManager.default
@@ -90,13 +97,12 @@ final class OPDLogRecorder {
         let markerURL = logsDirectoryURL.appendingPathComponent("boot-id.txt")
         let prevBoot = (try? String(contentsOf: markerURL, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let curBoot = bootEpoch > 0 ? String(bootEpoch) : "unknown"
-        if !prevBoot.isEmpty && prevBoot != curBoot {
+        if !prevBoot.isEmpty && prevBoot != curBoot ?? "unknown" {
             rotateFile(stem: "klog", ext: "log")
             rotateFile(stem: "telemetry", ext: "jsonl")
             archiveCompanionLogsAsPrevious()
         }
-        if bootEpoch > 0 {
+        if let curBoot {
             try? curBoot.write(to: markerURL, atomically: true, encoding: .utf8)
         }
     }
@@ -172,7 +178,7 @@ final class OPDLogRecorder {
     private func processTickLocked(_ s: TickSnapshot, bridge: OPDTelemetryBridge, enabled: Bool) {
         guard enabled else { return }
         let now = Date().timeIntervalSince1970
-        ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+        ensureInitialized(bootID: Self.bootID(bridge))
 
         // Always watch for sudden anomalies (even between 10s flush intervals).
         var anomalyReason: String? = nil
@@ -317,7 +323,7 @@ final class OPDLogRecorder {
     func fetchStatus(bridge: OPDTelemetryBridge, completion: @escaping (OPDDiagRecorderStatus) -> Void) {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+            self.ensureInitialized(bootID: Self.bootID(bridge))
             let fm = FileManager.default
             let hasPrev = fm.fileExists(atPath: self.logsDirectoryURL.appendingPathComponent("klog-prev-1.log").path)
                 || fm.fileExists(atPath: self.logsDirectoryURL.appendingPathComponent("telemetry-prev-1.jsonl").path)
@@ -331,7 +337,7 @@ final class OPDLogRecorder {
     func startReproCapture(bridge: OPDTelemetryBridge, completion: @escaping (OPDReproBaseline) -> Void) {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+            self.ensureInitialized(bootID: Self.bootID(bridge))
             self.drainKlogLocked(bridge: bridge)
             let now = Date()
             let iso = Self.logShowTimestampString(now)
@@ -425,7 +431,7 @@ final class OPDLogRecorder {
         includePreviousBoot: Bool,
         includeUnifiedLog: Bool
     ) throws -> OPDDiagExportResult {
-        ensureInitialized(bootEpoch: bridge.readBootTimeEpochSec())
+        ensureInitialized(bootID: Self.bootID(bridge))
         drainKlogLocked(bridge: bridge)
 
         let fm = FileManager.default
@@ -523,6 +529,8 @@ final class OPDLogRecorder {
         // 5. Companion logs tails (explicitly excluding /tmp/opd-rime-logs!).
         let companionSources: [(String, String)] = [
             ("/tmp/opd-touch-ui.log", "opd-touch-ui.log"),
+            ("/tmp/opd-touch-ui-\(getuid()).log", "opd-touch-ui-user.log"),
+            ("/var/log/opd-touch-ui-login.log", "opd-touch-ui-login.log"),
             ("/var/log/opd-unlockd.err", "opd-unlockd.err"),
             ("/tmp/opd-pen-bridge.log", "opd-pen-bridge.log"),
             ("/tmp/opd-pen-bridge-stdout.log", "opd-pen-bridge-stdout.log")

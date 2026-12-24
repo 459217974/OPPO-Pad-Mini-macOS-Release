@@ -589,7 +589,7 @@ public final class OPDGitHubReleaseClient {
         }
 
         guard let rel = chosen else {
-            throw OPDUpdaterSysError.networkFailed("No signed OTA release found on GitHub Releases for channel \(channel.rawValue)")
+            throw OPDUpdaterSysError.networkFailed("\(OPDUpdaterConstants.noReleaseErrorPrefix) for channel \(channel.rawValue)")
         }
         guard let mAsset = rel.assets.first(where: { $0.name == "manifest.json" }),
               let sAsset = rel.assets.first(where: { $0.name == "manifest.json.sig" }),

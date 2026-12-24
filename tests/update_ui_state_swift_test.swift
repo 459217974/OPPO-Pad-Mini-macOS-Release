@@ -151,12 +151,39 @@ private func testLocalDropFilteringAndFormatting() {
     expect(OPDUpdateUIStateMachine.formatBytes(10 * 1024 * 1024) == "10.0 MiB", "MiB format")
 }
 
+private func testNothingPublishedYet() {
+    let empty = "GitHub Releases request failed: \(OPDUpdaterConstants.noReleaseErrorPrefix) for channel stable"
+    let missing = "GitHub Releases request failed: HTTP 404 for \(OPDUpdaterConstants.githubReleasesAPI)"
+    for detail in [empty, missing] {
+        if case .noRelease(let text) = OPDUpdateUIStateMachine.phaseForFailedOnlineCheck(detail: detail, channel: .stable) {
+            expect(text.contains("还没有"), "says that nothing is published")
+        } else {
+            expect(false, "nothing published yet must not be shown as a failure: \(detail)")
+        }
+    }
+    for detail in ["GitHub Releases request failed: The Internet connection appears to be offline.",
+                   "GitHub Releases request failed: HTTP 404 for https://github.com/x/releases/download/v1/manifest.json",
+                   "GitHub Releases request failed: HTTP 500 for \(OPDUpdaterConstants.githubReleasesAPI)"] {
+        expect(OPDUpdateUIStateMachine.phaseForFailedOnlineCheck(detail: detail, channel: .stable) == .error(detail),
+               "a real failure stays an error: \(detail)")
+    }
+    expect(OPDUpdateUIStateMachine.progressTitle(stage: "daemon") != OPDUpdateUIStateMachine.progressTitle(stage: "download"),
+           "upgrading the service is not described as writing the slot")
+    var res = OPDCheckResult(source: "github_releases", releaseTag: "v1", signatureVerified: true, updateAvailable: false,
+                             canInstall: false, manifest: OPDOtaManifest(release: "v1"), blockers: [],
+                             diffPlan: OPDDiffPlan(items: [], totalBytes: 0, downloadBytes: 0, reusedBytes: 0, skippedCount: 0))
+    expect(!OPDUpdateUIStateMachine.releaseTitle(res).contains("发现"), "the installed release is not announced as found")
+    res.updateAvailable = true
+    expect(OPDUpdateUIStateMachine.releaseTitle(res).contains("发现"), "a new release is")
+}
+
 @main
 struct UpdateUIStateSwiftTestMain {
     static func main() {
         testBannerOrderingAndCanaryPromote()
         testPrimaryActionsAndBlockers()
         testLocalDropFilteringAndFormatting()
-        print("PASS: update_ui_state_swift_test (3/3 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format 100% GREEN)")
+        testNothingPublishedYet()
+        print("PASS: update_ui_state_swift_test (4/4 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet 100% GREEN)")
     }
 }

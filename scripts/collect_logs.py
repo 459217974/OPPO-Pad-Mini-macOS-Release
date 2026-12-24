@@ -549,7 +549,7 @@ def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
         info["prev_klog_bytes"] = str(len(data))
 
     _, cout, _ = run_cmd(
-        ["/bin/sh", "-c", "tail -c 204800 /tmp/opd-touch-ui.log /var/log/opd-unlockd.err /tmp/opd-pen-bridge.log 2>/dev/null"],
+        ["/bin/sh", "-c", "tail -c 204800 /tmp/opd-touch-ui.log /tmp/opd-touch-ui-$(id -u).log /var/log/opd-touch-ui-login.log /var/log/opd-unlockd.err /tmp/opd-pen-bridge.log 2>/dev/null"],
         timeout=8.0,
     )
     if cout:
@@ -1236,7 +1236,7 @@ def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]
             (stage / "klog-current.log").write_text(_sanitize_ssh_text(kout, target), encoding="utf-8")
             info["klog_bytes"] = str(len(kout))
         _, cout, _ = run_cmd(
-            base_cmd + ["tail -c 204800 /tmp/opd-touch-ui.log /var/log/opd-unlockd.err /tmp/opd-pen-bridge.log 2>/dev/null"],
+            base_cmd + ["tail -c 204800 /tmp/opd-touch-ui.log /tmp/opd-touch-ui-$(id -u).log /var/log/opd-touch-ui-login.log /var/log/opd-unlockd.err /tmp/opd-pen-bridge.log 2>/dev/null"],
             timeout=10.0,
         )
         if cout:

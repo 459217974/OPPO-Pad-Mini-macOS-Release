@@ -177,6 +177,7 @@ final class TouchControlStore: ObservableObject {
     func selectMode(_ m: UInt32) {
         withAnimation(.snappy(duration: 0.24)) { mode = m }
         bridge.setTouchMode(m)
+        if bridge.mode != m { mode = bridge.mode }
     }
 
     func toggleMode() {
@@ -322,7 +323,7 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func showOrientation(deg: Int32, locked: Bool, lockToggleOnly: Bool) {
+    func showOrientation(deg: Int32, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) {
         let label: String
         switch deg {
         case 90:  label = "横屏（90°）"
@@ -335,13 +336,13 @@ final class OPDGlassHUDController {
             c = OPDHUDContent(
                 icon: locked ? "lock.rotation" : "lock.open.rotation",
                 title: locked ? "方向已锁定" : "方向锁定已关闭",
-                subtitle: locked ? "保持当前 \(label)" : "已恢复随重力自动旋转"
+                subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: true)
             )
         } else {
             c = OPDHUDContent(
                 icon: "rectangle.portrait.rotate",
                 title: "已旋转至 \(label)",
-                subtitle: locked ? "方向已锁定 · 音量键已同步" : "自动旋转开启 · 触控与音量已对齐"
+                subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: false)
             )
         }
         show(content: c)
@@ -454,7 +455,8 @@ final class OPDGlassPanelController {
     private var measuredHeight: CGFloat = 282
     private let onVisibilityChanged: (Bool) -> Void
 
-    var isVisible: Bool { panel.isVisible }
+    /// False as soon as the panel starts to fade out.
+    private(set) var isVisible = false
 
     init(store: TouchControlStore,
          telemetry: OPDTelemetryStore,
@@ -504,6 +506,7 @@ final class OPDGlassPanelController {
 
     func show(relativeTo button: NSStatusBarButton?) {
         anchorButton = button
+        isVisible = true
         relayout()
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
@@ -518,6 +521,7 @@ final class OPDGlassPanelController {
     }
 
     func hide() {
+        isVisible = false
         removeDismissMonitors()
         onVisibilityChanged(false)
         guard panel.isVisible else { return }
@@ -526,8 +530,9 @@ final class OPDGlassPanelController {
             panel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.panel.orderOut(nil)
-                self?.anchorButton?.highlight(false)
+                guard let self, !self.isVisible else { return }
+                self.panel.orderOut(nil)
+                self.anchorButton?.highlight(false)
             }
         })
     }
@@ -552,7 +557,12 @@ final class OPDGlassPanelController {
     private func installDismissMonitors() {
         removeDismissMonitors()
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.hide() }
+            let at = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                // A click on the menu bar icon is handled by the icon, which closes the panel on mouse up.
+                guard let self, self.anchorButton?.window?.frame.contains(at) != true else { return }
+                self.hide()
+            }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
             if ev.keyCode == 53 { self?.hide(); return nil }
@@ -609,9 +619,6 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             // When OPDUnlock AuthDB is active, OPDUnlockPlugin renders its own Liquid Glass
             // keyboard immediately; defer our Metal keyboard prewarm so we never compete with
             // SecurityAgentHelper for CPU/GPU during the lockscreen transition!
-            // On cold boot launchd creates StandardOutPath (/tmp/opd-touch-ui.log) as root:wheel 0644
-            // before exec; relax permissions so the subsequent Aqua-session (uid 501) instance can append.
-            _ = chmod("/tmp/opd-touch-ui.log", 0o666)
             opdKbdPerfLog("[kbd-session] LoginWindow lightweight launch (euid=\(geteuid()))")
             let ensureLWKeyboardStarted: @MainActor () -> Void = { [weak self] in
                 guard let self, !self.loginWindowKbdStarted else { return }
@@ -712,7 +719,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }
-            self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
+            self.hudController?.showOrientation(deg: deg, locked: locked, autoRotate: self.store.autoRotateEnable, lockToggleOnly: lockOnly)
         }
         store.onRotationWillChange = { [weak self] _, commit in
             guard let self, let tc = self.transitionController else { commit(); return }
@@ -1122,28 +1129,20 @@ struct OPDTouchControlMain {
         }
     }
 
-    /// Redirects stdout/stderr to /tmp/opd-touch-ui.log when launched without a tty or regular
-    /// file redirection (e.g. via launchd). Done in-process instead of LaunchAgent StandardOutPath
-    /// so a root-owned 0644 file created during LoginWindow never causes launchd to loop with
-    /// EX_CONFIG (78) for the Aqua user session (uid 501).
+    /// Redirects stdout/stderr to a log file when launched without a tty or regular file redirection
+    /// (e.g. via launchd). The login-window instance runs as root and logs where only root can create
+    /// files; the user's instance logs to /tmp. Neither follows a symbolic link.
     private static func redirectLogsIfNeeded() {
-        let primary = "/tmp/opd-touch-ui.log"
-        if geteuid() < 500 {
-            _ = chmod(primary, mode_t(0o666))
-        }
         if isatty(STDOUT_FILENO) != 0 { return }
         var st = stat()
         if fstat(STDOUT_FILENO, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
             return
         }
-        let flags = O_WRONLY | O_CREAT | O_APPEND
-        var fd = open(primary, flags, mode_t(0o666))
-        if fd >= 0 && geteuid() < 500 {
-            _ = fchmod(fd, mode_t(0o666))
-        }
-        if fd < 0 {
-            let fallback = "/tmp/opd-touch-ui-\(geteuid()).log"
-            fd = open(fallback, flags, mode_t(0o644))
+        let flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW
+        let primary = geteuid() == 0 ? "/var/log/opd-touch-ui-login.log" : "/tmp/opd-touch-ui.log"
+        var fd = open(primary, flags, mode_t(0o644))
+        if fd < 0 && geteuid() != 0 {
+            fd = open("/tmp/opd-touch-ui-\(geteuid()).log", flags, mode_t(0o644))
         }
         if fd >= 0 {
             _ = dup2(fd, STDOUT_FILENO)

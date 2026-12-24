@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -35,6 +36,7 @@ using namespace opd_unlock_sys;
 namespace {
 
 std::mutex gStateMutex;
+std::mutex gPowerPrefsMutex; // power_prefs.json and the kernel switches it holds
 HidTouchModeGuard gHidGuard;
 volatile sig_atomic_t gRunning = 1;
 
@@ -476,20 +478,26 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!peer.isTrustedUi) {
             return errJson("unauthorized");
         }
-        PowerPrefs prev, next;
-        (void)loadPowerPrefs(prev);
-        if (!json_detail::findJsonBool(req, "longPressShutdown", next.longPressShutdown)) {
-            return errJson("bad_request", "missing longPressShutdown");
+        std::lock_guard<std::mutex> prefsLock(gPowerPrefsMutex);
+        PowerPrefs next;
+        (void)loadPowerPrefs(next);
+        uint32_t bad = 0u;
+        const uint32_t fields = mergePowerPrefsJson(req, next, &bad);
+        if (fields == 0u || bad != 0u) {
+            return errJson("bad_request", "no usable power preference");
         }
-        if (!applyPowerPrefs(next)) {
+        const PowerPrefs before = readKernelPowerPrefs();
+        if (applyPowerPrefs(next, fields) != 0u) {
+            (void)applyPowerPrefs(before, fields & powerPrefsStoredFields(before));
             return errJson("kernel_unsupported");
         }
         if (!savePowerPrefs(next)) {
-            (void)applyPowerPrefs(prev);
+            (void)applyPowerPrefs(before, fields & powerPrefsStoredFields(before));
             return errJson("power_prefs_save_failed");
         }
-        os_log(OS_LOG_DEFAULT, "[opd-unlockd] set_power_prefs longPressShutdown=%d (pid=%d)",
-               (int)next.longPressShutdown, peer.pid);
+        os_log(OS_LOG_DEFAULT,
+               "[opd-unlockd] set_power_prefs fields=0x%x longPressShutdown=%d autoBrightness=%d chargeLimit=%d hallCover=%d (pid=%d)",
+               fields, (int)next.longPressShutdown, next.autoBrightness, next.chargeLimit, next.hallCover, peer.pid);
         return "{\"ok\":true,\"longPressShutdown\":" + jsonBool(next.longPressShutdown) + "}";
     }
 
@@ -862,6 +870,27 @@ void handleClient(int cfd) {
     close(cfd);
 }
 
+// The sensor and battery drivers can come up after this daemon, so fields that did not take are tried again for two
+// minutes. Each round reads the file again and so never puts back a value the user has changed meanwhile.
+void restorePowerPrefs() {
+    uint32_t pending = ~0u;
+    for (int round = 0; round < 60 && gRunning; ++round) {
+        if (round > 0) std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::lock_guard<std::mutex> prefsLock(gPowerPrefsMutex);
+        PowerPrefs prefs;
+        if (!loadPowerPrefs(prefs)) return;
+        const uint32_t failed = applyPowerPrefs(prefs, pending & powerPrefsStoredFields(prefs));
+        if (failed == 0u || round == 0 || round == 59) {
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] startup power_prefs longPressShutdown=%d autoBrightness=%d chargeLimit=%d hallCover=%d "
+                   "failed=0x%x round=%d",
+                   (int)prefs.longPressShutdown, prefs.autoBrightness, prefs.chargeLimit, prefs.hallCover, failed, round);
+        }
+        if (failed == 0u) return;
+        pending = failed;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -890,14 +919,7 @@ int main() {
             }
         }
     }
-    {
-        PowerPrefs prefs;
-        if (loadPowerPrefs(prefs)) {
-            const bool ok = applyPowerPrefs(prefs);
-            os_log(OS_LOG_DEFAULT, "[opd-unlockd] startup power_prefs longPressShutdown=%d ok=%d",
-                   (int)prefs.longPressShutdown, ok ? 1 : 0);
-        }
-    }
+    std::thread(restorePowerPrefs).detach();
     gAudioSpinGuard.start();
 
     unlink(kSockPath);
