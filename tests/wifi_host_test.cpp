@@ -1750,7 +1750,9 @@ static void testWifiDiagAndVrmAgg() {
         assert(awdlSelectDataTxPath(0u, false, false, true) == AwdlTxPath::kQueue);
         assert(awdlSelectDataTxPath(0u, false, false, false) == AwdlTxPath::kRing);
         assert(awdlSelectDataTxPath(0u, true, true, true) == AwdlTxPath::kNow);
-        assert(awdlSelectDataTxPath(0u, false, true, true) == AwdlTxPath::kRing);
+        assert(awdlSelectDataTxPath(0u, false, true, true) == AwdlTxPath::kNow);
+        assert(awdlSelectDataTxPath(0u, false, true, false) == AwdlTxPath::kNow);
+        assert(awdlSelectDataTxPath(2u, false, true, false) == AwdlTxPath::kRing);
         assert(awdlSelectDataTxPath(1u, true, false, true) == AwdlTxPath::kNow);
         assert(awdlSelectDataTxPath(1u, false, false, false) == AwdlTxPath::kNow);
         assert(awdlSelectDataTxPath(2u, true, false, true) == AwdlTxPath::kRing);

@@ -1512,7 +1512,9 @@ inline bool parseWmiResmgrQuotaEvent(const uint8_t *tlvs, uint32_t tlvLen, WmiRe
 
 // AWDL data TX path selector:
 //   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel. Cross-channel
-//                       unicast waits for the device and is sent again when the firmware reports a failure.
+//                       unicast waits for the device and is sent again when the firmware reports a failure. Group frames
+//                       take WMI_OFFCHAN_DATA_TX on a shared channel too: upstream #136 reports about 9 of 10 of them lost
+//                       on the ring, where vdev 1 has no peer entry for a group address.
 //   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009), at once and without a second try.
 //   txMode == 2: force TCL Bank 1 RAW, without a second try.
 //   txMode == 3: like 0, but cross-channel unicast goes out on the TCL ring while both sides are on the channel, and with
@@ -1534,6 +1536,7 @@ enum class AwdlTxPath : uint8_t {
 // later frame must not overtake them on the ring.
 inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool group, bool queued) {
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
+    if ((txMode == 0u || txMode == kAwdlTxModeRing) && group) return AwdlTxPath::kNow;
     return awdlSelectDataTxOffchan(txMode, crossChan) ? AwdlTxPath::kNow : AwdlTxPath::kRing;
 }
 
