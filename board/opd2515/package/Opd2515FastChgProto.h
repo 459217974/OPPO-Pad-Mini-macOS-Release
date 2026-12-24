@@ -96,14 +96,19 @@ static inline uint32_t mapChargerType(uint32_t prop7, uint32_t prop8, bool *need
 
 // Fail-closed guard: ONLY allow switching WAS4783 away from SoC USB (or >5V PD) when SOCCP
 // explicitly returned prop7 (valid=true) AND the type is a confirmed non-host wall charger.
-// Unknown/unfetched (0 or valid=false), SDP (1), and CDP (3) are strictly rejected!
+// Unknown/unfetched (0 or valid=false), SDP (1), CDP (3) and PD_SDP (9) are strictly rejected!
+// PD_SDP is the stock name of a computer port with USB-PD; a Mac reports it (prop7 = 17). PD chargers are 6..8,
+// a SuperVOOC charger is DCP (2) or, by prop8, 13/14. A plain charger seen as SDP has no D+/D- short and so no
+// SuperVOOC to lose.
+constexpr uint32_t kChgTypePdSdp = 9u;
+
 static inline bool isUsbDataHostType(uint32_t chgType) {
-    return chgType == 0u || chgType == 1u || chgType == 3u;
+    return chgType == 0u || chgType == 1u || chgType == 3u || chgType == kChgTypePdSdp;
 }
 
 static inline bool isConfirmedWallCharger(bool prop7Valid, uint32_t chgType) {
     if (!prop7Valid) return false;
-    return chgType == 2u || (chgType >= 4u && chgType <= 14u);
+    return !isUsbDataHostType(chgType) && chgType <= 14u;
 }
 
 static inline bool isValidFixedPdMv(uint32_t mv) {

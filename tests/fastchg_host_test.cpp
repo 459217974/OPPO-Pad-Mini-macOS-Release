@@ -3,6 +3,7 @@
 // Directly #includes production header Opd2515FastChgProto.h (zero copy!).
 
 #include <assert.h>
+#include <initializer_list>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +80,18 @@ static void testSoccpFramingAndPdo(void) {
     assert(!isConfirmedWallCharger(true, 3u));
     assert(isConfirmedWallCharger(true, 2u));
     assert(isConfirmedWallCharger(true, 6u));
+    // A computer with USB-PD (prop7 = 17): no handshake, no switch of the USB data lines.
+    const uint32_t mac = mapChargerType(17u, 0u);
+    assert(mac == kChgTypePdSdp && isUsbDataHostType(mac) && !isConfirmedWallCharger(true, mac));
+    assert(checkFastChgSafety(true, mac, 2500, 3900u, 50u, 0u, false, true) == kSafeRejectUsbHost);
+    // Every charger stays one: DCP both ways, PD 6..8, and VOOC / SuperVOOC named by prop8 whatever prop7 says.
+    for (uint32_t p7 : { 2u, 9u, 6u, 7u, 8u }) assert(isConfirmedWallCharger(true, mapChargerType(p7, 0u)));
+    for (uint32_t p7 : { 2u, 9u, 17u }) {
+        for (uint32_t p8 : { 1u, 2u, 4u }) assert(isConfirmedWallCharger(true, mapChargerType(p7, p8)));
+    }
+    for (uint32_t t = 0u; t <= 15u; ++t) {
+        assert(isConfirmedWallCharger(true, t) == (t <= 14u && t != 0u && t != 1u && t != 3u && t != 9u));
+    }
 }
 
 static void testWas4783AndSc8547(void) {
