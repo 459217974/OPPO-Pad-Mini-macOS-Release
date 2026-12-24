@@ -109,10 +109,14 @@ static void testFreeze() {
     CHECK(!railAllowed(mem, 2u, false) && railAllowed(mem, 2u, true) && !railAllowed(mem, 1u, false));
     const uint32_t sysN = sizeof(kRailSystemSleep) / sizeof(kRailSystemSleep[0]);
     CHECK(sysN <= kRailSetMax && railAllowed(kRailSystemSleep, sysN, true) && !railAllowed(kRailSystemSleep, sysN, false));
-    CHECK(idleBlankTurnsOff(kIdleScreen, false, 60000u, 60000u) && idleBlankTurnsOff(kIdleSystem, false, 30000u, 30000u));
-    CHECK(!idleBlankTurnsOff(kIdleAwake, false, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, 60000u, 60000u));
-    CHECK(!idleBlankTurnsOff(kIdleSystem, true, 60000u, 60000u));
-    CHECK(!idleBlankTurnsOff(kIdleSystem, false, 2000u, 60000u) && !idleBlankTurnsOff(kIdleSystem, false, 60000u, 2000u));
+    CHECK(idleBlankTurnsOff(kIdleScreen, false, false, 60000u, 60000u) && idleBlankTurnsOff(kIdleSystem, false, false, 30000u, 30000u));
+    CHECK(!idleBlankTurnsOff(kIdleAwake, false, false, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, false, 60000u, 60000u));
+    CHECK(!idleBlankTurnsOff(kIdleSystem, true, false, 60000u, 60000u));
+    CHECK(!idleBlankTurnsOff(kIdleSystem, false, false, 2000u, 60000u) && !idleBlankTurnsOff(kIdleSystem, false, false, 60000u, 2000u));
+    // The Sleep command right after a touch: the blank that follows the loss of the graphics capability turns the panel off.
+    CHECK(idleBlankTurnsOff(kIdleSystem, false, true, 0u, 60000u) && idleBlankTurnsOff(kIdleScreen, false, true, 200u, 1000u));
+    CHECK(!idleBlankTurnsOff(kIdleSystem, false, true, 60000u, 999u) && !idleBlankTurnsOff(kIdleSystem, true, true, 0u, 60000u));
+    CHECK(!idleBlankTurnsOff(kIdleAwake, false, true, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, true, 0u, 60000u));
     CHECK(railAllowed(&bus, 1u, false) && !railAllowed(&mmcx, 1u, true));
     CHECK(gccGroupsAllowed(kGccAll, true, true, true) == kGccAll && gccGroupsAllowed(~0u, true, true, true) == kGccAll);
     CHECK(gccGroupsAllowed(kGccAll, false, true, true) == (kGccBus | kGccDisplay | kGccUsb | kGccGpu));

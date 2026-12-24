@@ -269,11 +269,16 @@ static inline uint32_t nextAlarm(const uint64_t utc[kAlarmCount], uint64_t now, 
 
 constexpr uint32_t kIdleOffQuietMs = 30000u; // without input and with the panel on
 
+constexpr uint32_t kSleepOffOnMs   = 1000u;  // the panel has been on for this long before a sleep turns it off
+
 // macOS blanks the display when its display-sleep timer ran out, but also while it switches between the desktop and
 // the login window. The timer's shortest setting is one minute, so only a blank after a quiet time counts.
-inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, uint64_t sinceInputMs, uint64_t sinceOnMs) {
-    return mode != kIdleAwake && mode < kIdleModes && !screenOff &&
-           sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
+// `noGraphics`: the system gave up its graphics capability on the way into sleep. The Sleep command is given by touch
+// or key, so that blank counts without a quiet time; waking the display for it would cancel the sleep.
+inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, bool noGraphics, uint64_t sinceInputMs, uint64_t sinceOnMs) {
+    if (mode == kIdleAwake || mode >= kIdleModes || screenOff) return false;
+    if (noGraphics) return sinceOnMs >= kSleepOffOnMs;
+    return sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
 }
 
 // Global clock controller (gcc-alor.ko, base 0x00100000). One running branch keeps the crystal and CX on, so a deep

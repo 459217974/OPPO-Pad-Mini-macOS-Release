@@ -15,6 +15,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -1581,8 +1582,18 @@ struct SysSleep {
     uint32_t lidOpened;
     uint32_t lidTold;     // 0 nothing, 1 open, 2 closed
     OSObject *alarmHandle;
+    uint32_t noGraphics;  // the system is without its graphics capability: asleep, in a dark wake, or on its way there
 };
 static SysSleep gSys;
+
+static IOReturn sysCapability(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t size) {
+    if (type != kIOMessageSystemCapabilityChange || !arg || size < sizeof(IOPMSystemCapabilityChangeParameters)) {
+        return kIOReturnUnsupported;
+    }
+    const auto *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
+    __atomic_store_n(&gSys.noGraphics, (p->toCapabilities & kIOPMSystemCapabilityGraphics) ? 0u : 1u, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+}
 
 // powerd sets these on its way into sleep.
 static IOReturn sysAlarmSet(OSObject *, const OSSymbol *type, OSObject *val, uintptr_t) {
@@ -1608,6 +1619,8 @@ static void sysAlarmListen(void) {
     if (keys[0] && keys[1] && keys[2]) (void)root->registerPMSettingController(keys, sysAlarmSet, root, 0, &gSys.alarmHandle);
     static uint32_t netFeature = 0u;
     root->publishFeature("WakeOnMagicPacket", kIOPMSupportedOnAC, &netFeature);
+    static IONotifier *capability = nullptr;
+    if (!capability) capability = registerPrioritySleepWakeInterest(sysCapability, &gSys, nullptr);
 }
 
 static uint64_t sysBattery(Opd2515BatteryTelemetry *b);
@@ -1846,6 +1859,7 @@ static uint64_t msSince(uint64_t then, uint64_t now) {
 extern "C" bool opd2515_idle_sleep_on_blank(void) {
     const uint64_t now = mach_absolute_time();
     if (!opd2515_lpm::idleBlankTurnsOff(__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE), opd2515_buttons_is_screen_off() != 0,
+                                        __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
                                         msSince(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE), now),
                                         msSince(opd2515_buttons_screen_on_since(), now))) return false;
     (void)thread_call_enter(gIdle.screenOff);
