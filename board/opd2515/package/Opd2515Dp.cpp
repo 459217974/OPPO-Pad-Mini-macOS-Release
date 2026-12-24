@@ -402,6 +402,10 @@ uint32_t auxTry(bool native, bool read, bool noStop, uint32_t addr, uint8_t *buf
 }
 
 // EDID I2C-over-AUX adapters for the shared robust block reader (Opd2515DpProto.h).
+struct DpEdidReadCtx {
+    uint32_t hpdAborts;
+};
+
 bool dpEdidWriteOffset(void *ctx, uint8_t off, bool noStop, uint32_t tries) {
     (void)ctx;
     return auxTry(false, false, noStop, 0x50u, &off, 1u, tries) == 0u;
@@ -412,9 +416,18 @@ bool dpEdidRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
     return auxTry(false, true, noStop, 0x50u, dst, 16u, tries) == 0u;
 }
 
-void dpEdidDelayMs(void *ctx, uint32_t ms) {
-    (void)ctx;
+bool dpEdidDelayMs(void *ctx, uint32_t ms) {
+    // s1RunProbeLocked() runs with gDp.lock held; release it during retry backoff so
+    // altmode/HPD/status work is not blocked, then reacquire and verify HPD is still high.
+    IOLockUnlock(gDp.lock);
     IOSleep(ms);
+    IOLockLock(gDp.lock);
+    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
+    if (!hpdOk) {
+        DpEdidReadCtx *c = static_cast<DpEdidReadCtx *>(ctx);
+        if (c) c->hpdAborts++;
+    }
+    return hpdOk;
 }
 
 __attribute__((noinline))
@@ -1321,19 +1334,24 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
                          gDp.dpcd.tps4Supported ? 1u : 0u, gDp.haveExtCaps ? 1u : 0u,
                          gDp.haveLinkSt ? gDp.dpcdLinkSt[0] : 0u);
 
+    EdidBlockStats edidStats = {};
+    DpEdidReadCtx edidCtx = {};
     const EdidBlockIo edidIo = {
-        nullptr,
+        &edidCtx,
         dpEdidWriteOffset,
         dpEdidRead16,
         dpEdidDelayMs,
     };
-    const bool edidOk = readEdidBlockRobust(edidIo, 0x00u, gDp.edidBuf, true);
+    const bool edidOk = readEdidBlockRobust(edidIo, 0x00u, gDp.edidBuf, true, &edidStats);
     if (edidOk) {
         gDp.edidLen = 128u;
         if (gDp.edidBuf[126] >= 1u) {
-            if (readEdidBlockRobust(edidIo, 0x80u, gDp.edidBuf + 128u, false)) gDp.edidLen = 256u;
+            if (readEdidBlockRobust(edidIo, 0x80u, gDp.edidBuf + 128u, false, &edidStats)) gDp.edidLen = 256u;
         }
     }
+    sm8845_usbcon_printf("[dp] s1: EDID diag mot=%u seg=%u retry=%u hpd_abort=%u\r\n",
+                         edidStats.motAttempts, edidStats.segAttempts,
+                         edidStats.segRetries, edidCtx.hpdAborts);
     parseEdidInto(gDp.edidBuf, gDp.edidLen, &gDp.edid);
     if (gDp.edid.valid) {
         setStage("edid-ok");
