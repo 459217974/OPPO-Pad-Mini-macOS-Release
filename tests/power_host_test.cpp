@@ -1261,16 +1261,20 @@ static void testThermalReport() {
     ThermalReport r = {};
     uint64_t ms = 1000u;
     assert(r.step(0u, ms) == 0u);
-    assert(r.step(1u, ms += 100u) == 1u && r.step(3u, ms += 100u) == 3u);  // higher: at once
+    assert(r.step(1u, ms += 100u) == 1u && r.step(2u, ms += 100u) == 2u);  // higher: at once
     // A pressure that goes up and down every 5 s is one steady level.
-    for (int i = 0; i < 600; ++i) assert(r.step((i / 50) % 2 ? 3u : 1u, ms += 100u) == 3u);
-    assert(r.step(3u, ms += 100u) == 3u);
+    for (int i = 0; i < 600; ++i) assert(r.step((i / 50) % 2 ? 2u : 0u, ms += 100u) == 2u);
+    assert(r.step(2u, ms += 100u) == 2u);
     // Lower: after 15 s, to the highest level seen in that time.
-    assert(r.step(0u, ms) == 3u);
-    assert(r.step(2u, ms + 5000u) == 3u);
-    assert(r.step(0u, ms + 14999u) == 3u && r.step(0u, ms + 15000u) == 2u);
+    assert(r.step(0u, ms) == 2u);
+    assert(r.step(1u, ms + 5000u) == 2u);
+    assert(r.step(0u, ms + 14999u) == 2u && r.step(0u, ms + 15000u) == 1u);
     ms += 15000u;
-    assert(r.step(0u, ms += 100u) == 2u && r.step(0u, ms + 14999u) == 2u && r.step(0u, ms + 15000u) == 0u);
+    assert(r.step(0u, ms += 100u) == 1u && r.step(0u, ms + 14999u) == 1u && r.step(0u, ms + 15000u) == 0u);
+    // Level 3 ends with the pressure, and 2 is held from then on.
+    ms += 20000u;
+    assert(r.step(3u, ms) == 3u && r.step(2u, ms + 100u) == 2u && r.step(3u, ms + 200u) == 3u);
+    assert(r.step(0u, ms + 300u) == 2u && r.step(0u, ms + 15299u) == 2u && r.step(0u, ms + 15300u) == 0u);
 }
 
 int main() {

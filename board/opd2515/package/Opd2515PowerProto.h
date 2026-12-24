@@ -536,6 +536,8 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
 
 // The thermal level macOS is told. A higher level is told at once; a lower one after kHoldMs without the old level, and then
 // the highest level seen in that time, so that a die temperature near a limit does not make the level go up and down.
+// Level 3 is not held but becomes 2 at once: while the kernel has kIOPMThermalLevelWarning, it does not turn the display on at a
+// wake and ignores the assertions against sleep.
 struct ThermalReport {
     static constexpr uint64_t kHoldMs = 15000ULL;
     uint8_t  level;     // told to macOS, 0..3
@@ -544,6 +546,7 @@ struct ThermalReport {
     uint64_t sinceMs;
 
     uint8_t step(uint8_t pressure, uint64_t nowMs) {
+        if (level > 2u && pressure < level) level = 2u;
         if (pressure >= level) {
             level   = pressure;
             falling = false;
