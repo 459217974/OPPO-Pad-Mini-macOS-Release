@@ -954,7 +954,7 @@ struct AwdlPeerEntry {
     uint32_t lastPhyTxTime = 0u;
     uint8_t  peerVer = 0u;
     uint8_t  devClass = 0u;
-    bool     hwPeerCreated = false;
+    uint64_t hwRetryMs = 0u; // no firmware peer is requested for it before this time
 };
 
 struct AwdlEngineState {
@@ -1297,5 +1297,113 @@ struct AwdlEngineState {
         return n;
     }
 };
+
+// Firmware peers on the AWDL interface. There are fewer of them than devices in a busy room, and only a device that holds
+// one can exchange unicast data, so the rules below keep them for near devices and for transfers that are running.
+enum AwdlHwSlotState : uint8_t {
+    kAwdlHwFree  = 0u,
+    kAwdlHwLive  = 1u,
+    kAwdlHwStuck = 2u, // the firmware has not confirmed PEER_DELETE and may still write the slot's reorder queues
+};
+
+struct AwdlHwSlot {
+    uint8_t  state = kAwdlHwFree;
+    uint8_t  mac[6] = {};
+    uint16_t baTids = 0u;     // TIDs with a receive block-ack session
+    uint64_t lastDataMs = 0u; // last unicast frame or block-ack request from the peer
+};
+
+constexpr int32_t  kAwdlHwWeakDbm        = -72;    // a device below this only gets a slot while many are free
+constexpr uint32_t kAwdlHwNearReserve    = 4u;     // free slots a weak device leaves alone
+constexpr int32_t  kAwdlHwEvictMarginDb  = 10;     // how much stronger a device has to be to take a slot over
+constexpr uint32_t kAwdlHwDataHoldMs     = 10000u;
+constexpr uint32_t kAwdlHwBaHoldMs       = 60000u; // peers do not always send DELBA, so a session does not hold a slot forever
+constexpr uint32_t kAwdlHwRetryMs        = 30000u;
+constexpr uint32_t kAwdlHwMaxStuck       = 4u; // with this many unconfirmed deletions, live peers are left where they are
+constexpr int32_t  kAwdlHwUnknownDbm     = -127;
+
+inline int32_t awdlPeerRssi(const AwdlPeerEntry *peers, uint32_t nPeers, const uint8_t mac[6]) {
+    for (uint32_t i = 0u; i < nPeers; ++i) {
+        if (peers[i].inUse && memcmp(peers[i].mac, mac, 6u) == 0) return peers[i].lastRssi;
+    }
+    return kAwdlHwUnknownDbm;
+}
+
+inline AwdlHwSlot *awdlHwFindLive(AwdlHwSlot *slots, uint32_t nSlots, const uint8_t mac[6]) {
+    for (uint32_t i = 0u; i < nSlots; ++i) {
+        if (slots[i].state == kAwdlHwLive && memcmp(slots[i].mac, mac, 6u) == 0) return &slots[i];
+    }
+    return nullptr;
+}
+
+inline bool awdlHwSlotBusy(const AwdlHwSlot &s, uint64_t nowMs) {
+    if (s.state != kAwdlHwLive || s.lastDataMs == 0u) return false;
+    const uint64_t idle = nowMs > s.lastDataMs ? nowMs - s.lastDataMs : 0u;
+    return idle < (s.baTids ? kAwdlHwBaHoldMs : kAwdlHwDataHoldMs);
+}
+
+// A live slot whose device is no longer heard from and has no transfer running.
+inline bool awdlHwSlotOrphan(const AwdlHwSlot &s, const AwdlPeerEntry *peers, uint32_t nPeers, uint64_t nowMs) {
+    return s.state == kAwdlHwLive && !awdlHwSlotBusy(s, nowMs) &&
+           awdlPeerRssi(peers, nPeers, s.mac) == kAwdlHwUnknownDbm;
+}
+
+inline bool awdlHwMayDelete(const AwdlHwSlot *slots, uint32_t nSlots) {
+    uint32_t stuck = 0u;
+    for (uint32_t i = 0u; i < nSlots; ++i) stuck += slots[i].state == kAwdlHwStuck ? 1u : 0u;
+    return stuck < kAwdlHwMaxStuck;
+}
+
+enum AwdlHwPickKind : uint8_t {
+    kAwdlHwReject = 0u,
+    kAwdlHwHave   = 1u, // the device already holds `slot`
+    kAwdlHwUse    = 2u, // `slot` is free
+    kAwdlHwEvict  = 3u, // delete the peer in `slot` first
+};
+
+struct AwdlHwPick {
+    AwdlHwPickKind kind = kAwdlHwReject;
+    uint32_t       slot = 0u;
+};
+
+inline AwdlHwPick pickAwdlHwSlot(const AwdlHwSlot *slots, uint32_t nSlots, const AwdlPeerEntry *peers, uint32_t nPeers,
+                                 const uint8_t mac[6], uint64_t nowMs) {
+    const int32_t rssi = awdlPeerRssi(peers, nPeers, mac);
+    uint32_t nFree = 0u, freeSlot = 0u, victim = nSlots;
+    int32_t victimRssi = 0;
+    for (uint32_t i = 0u; i < nSlots; ++i) {
+        const AwdlHwSlot &s = slots[i];
+        if (s.state == kAwdlHwFree) {
+            if (nFree++ == 0u) freeSlot = i;
+            continue;
+        }
+        if (memcmp(s.mac, mac, 6u) == 0) return { s.state == kAwdlHwLive ? kAwdlHwHave : kAwdlHwReject, i };
+        if (s.state != kAwdlHwLive || awdlHwSlotBusy(s, nowMs)) continue;
+        const int32_t r = awdlPeerRssi(peers, nPeers, s.mac);
+        if (victim == nSlots || r < victimRssi) {
+            victim = i;
+            victimRssi = r;
+        }
+    }
+    const bool weak = rssi < kAwdlHwWeakDbm;
+    if (nFree > (weak ? kAwdlHwNearReserve : 0u)) return { kAwdlHwUse, freeSlot };
+    if (weak || victim == nSlots || !awdlHwMayDelete(slots, nSlots) || rssi < victimRssi + kAwdlHwEvictMarginDb) return {};
+    return { kAwdlHwEvict, victim };
+}
+
+// The strongest near device that has no slot and could get one, or nPeers. A device can come close, or a slot can become
+// available, long after the device was first heard.
+inline uint32_t nextAwdlHwPeer(const AwdlHwSlot *slots, uint32_t nSlots, const AwdlPeerEntry *peers, uint32_t nPeers,
+                               uint64_t nowMs) {
+    uint32_t best = nPeers;
+    for (uint32_t i = 0u; i < nPeers; ++i) {
+        const AwdlPeerEntry &p = peers[i];
+        if (!p.inUse || p.lastRssi < kAwdlHwWeakDbm || nowMs < p.hwRetryMs) continue;
+        if (best != nPeers && p.lastRssi <= peers[best].lastRssi) continue;
+        const AwdlHwPickKind k = pickAwdlHwSlot(slots, nSlots, peers, nPeers, p.mac, nowMs).kind;
+        if (k == kAwdlHwUse || k == kAwdlHwEvict) best = i;
+    }
+    return best;
+}
 
 } // namespace opd2515_awdl

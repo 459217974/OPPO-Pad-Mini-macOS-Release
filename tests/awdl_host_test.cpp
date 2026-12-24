@@ -648,6 +648,109 @@ void test_continuity_service_allowlist_and_priority() {
     assert(pos_drop < pos_comp); // Tier 1 AirDrop strictly precedes Tier 2 companion-link
 }
 
+void test_hw_peer_slots() {
+    constexpr uint32_t kS = 8u, kP = 16u;
+    AwdlHwSlot slots[kS] = {};
+    AwdlPeerEntry peers[kP] = {};
+    const uint64_t now = 100000u;
+    auto mac = [](uint8_t id, uint8_t out[6]) { std::memset(out, 0, 6u); out[0] = 0x02u; out[5] = id; };
+    auto hear = [&](uint32_t i, uint8_t id, int32_t rssi) {
+        peers[i] = AwdlPeerEntry{};
+        peers[i].inUse = true;
+        mac(id, peers[i].mac);
+        peers[i].lastRssi = rssi;
+    };
+    auto live = [&](uint32_t i, uint8_t id) {
+        slots[i] = AwdlHwSlot{};
+        slots[i].state = kAwdlHwLive;
+        mac(id, slots[i].mac);
+    };
+    auto pick = [&](uint8_t id) {
+        uint8_t m[6];
+        mac(id, m);
+        return pickAwdlHwSlot(slots, kS, peers, kP, m, now);
+    };
+
+    // Weak devices take slots until kAwdlHwNearReserve are left; a near one takes any free slot.
+    for (uint8_t i = 0u; i < 10u; ++i) hear(i, static_cast<uint8_t>(i + 1u), -85 + i);
+    uint32_t used = 0u;
+    for (uint8_t id = 1u; id <= 10u; ++id) {
+        const AwdlHwPick p = pick(id);
+        if (p.kind != kAwdlHwUse) continue;
+        live(p.slot, id);
+        used++;
+    }
+    assert(used == kS - kAwdlHwNearReserve);
+    assert(pick(1u).kind == kAwdlHwHave);
+    assert(nextAwdlHwPeer(slots, kS, peers, kP, now) == kP); // no near device waits
+    hear(10u, 50u, -30);
+    assert(pick(50u).kind == kAwdlHwUse);
+    assert(nextAwdlHwPeer(slots, kS, peers, kP, now) == 10u);
+    peers[10].hwRetryMs = now + 1u;
+    assert(nextAwdlHwPeer(slots, kS, peers, kP, now) == kP);
+    peers[10].hwRetryMs = 0u;
+
+    // All slots taken: the weakest idle one goes, and only to a clearly stronger device.
+    for (uint8_t i = 0u; i < kS; ++i) {
+        hear(i, static_cast<uint8_t>(i + 1u), -60 - i);
+        live(i, static_cast<uint8_t>(i + 1u));
+    }
+    AwdlHwPick p = pick(50u);
+    assert(p.kind == kAwdlHwEvict && p.slot == 7u);
+    hear(10u, 50u, -67 + kAwdlHwEvictMarginDb - 1);
+    assert(pick(50u).kind == kAwdlHwReject);
+    hear(10u, 50u, -67 + kAwdlHwEvictMarginDb);
+    assert(pick(50u).kind == kAwdlHwEvict);
+    hear(10u, 50u, -80);
+    assert(pick(50u).kind == kAwdlHwReject);
+    hear(10u, 50u, -30);
+
+    // Recent data, or a block-ack session that is not long dead, keeps the slot.
+    slots[7].lastDataMs = now - kAwdlHwDataHoldMs + 1u;
+    p = pick(50u);
+    assert(p.kind == kAwdlHwEvict && p.slot == 6u);
+    slots[7].lastDataMs = now - kAwdlHwDataHoldMs;
+    assert(pick(50u).slot == 7u);
+    slots[7].baTids = 1u;
+    assert(pick(50u).slot == 6u);
+    slots[7].lastDataMs = now - kAwdlHwBaHoldMs;
+    assert(pick(50u).slot == 7u);
+    slots[7].lastDataMs = now + 5u; // stamped after `now` was read
+    assert(pick(50u).slot == 6u);
+
+    // A device that is no longer heard from goes first, unless a transfer is running.
+    peers[2].inUse = false;
+    p = pick(50u);
+    assert(p.kind == kAwdlHwEvict && p.slot == 2u);
+    assert(awdlHwSlotOrphan(slots[2], peers, kP, now) && !awdlHwSlotOrphan(slots[3], peers, kP, now));
+    slots[2].lastDataMs = now;
+    assert(!awdlHwSlotOrphan(slots[2], peers, kP, now));
+
+    slots[2].lastDataMs = 0u;
+
+    // The firmware does not confirm deletions: the peers that are left stay.
+    for (uint32_t i = 4u; i < 4u + kAwdlHwMaxStuck - 1u; ++i) slots[i].state = kAwdlHwStuck;
+    assert(awdlHwMayDelete(slots, kS) && pick(50u).kind == kAwdlHwEvict);
+    slots[7].state = kAwdlHwStuck;
+    assert(!awdlHwMayDelete(slots, kS) && pick(50u).kind == kAwdlHwReject);
+
+    // A slot whose deletion is not confirmed is never handed out, not even to the device it belonged to.
+    for (auto &s : slots) s.state = kAwdlHwStuck;
+    assert(pick(50u).kind == kAwdlHwReject && pick(8u).kind == kAwdlHwReject);
+    assert(!awdlHwFindLive(slots, kS, slots[0].mac) && !awdlHwSlotOrphan(slots[2], peers, kP, now));
+    assert(nextAwdlHwPeer(slots, kS, peers, kP, now) == kP);
+    slots[5] = AwdlHwSlot{};
+    p = pick(50u);
+    assert(p.kind == kAwdlHwUse && p.slot == 5u);
+
+    // Every slot busy: nobody is thrown out.
+    for (uint8_t i = 0u; i < kS; ++i) {
+        live(i, static_cast<uint8_t>(i + 1u));
+        slots[i].lastDataMs = now;
+    }
+    assert(pick(50u).kind == kAwdlHwReject);
+}
+
 } // namespace
 
 int main() {
@@ -659,6 +762,7 @@ int main() {
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
+    test_hw_peer_slots();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }
