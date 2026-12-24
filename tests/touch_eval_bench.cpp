@@ -1049,12 +1049,15 @@ static int replayRecordedFile(const char *path) {
 }
 
 // One contact near the logical left or right bezel, held for `frames` * 14 ms. `along` moves it down the bezel by
-// that many px per frame; `growMm` > 0 stretches it along the bezel from the second frame on.
+// that many px per frame; `growMm` > 0 stretches it along the bezel from the second frame on; `landMm` > 0 makes the
+// first frame a weaker round patch of that size; `inward` moves it across the screen by that many px per frame.
 struct EdgeHold {
     double lx, ly, acrossMm, alongMm;
     int    frames;
     double along = 0.0;
     double growMm = 0.0;
+    double landMm = 0.0;
+    double inward = 0.0;
 };
 
 struct EdgeHoldResult {
@@ -1074,11 +1077,13 @@ static EdgeHoldResult runEdgeHold(NewPipeline &p, uint8_t rot, const opd2515_kbd
     const uint32_t t0 = 20000u;
     for (int f = 0; f < h.frames; ++f) {
         int32_t px = 0, py = 0;
-        logicalToPhysPx(static_cast<int32_t>(h.lx), static_cast<int32_t>(h.ly + h.along * f), rot, px, py);
-        const double alongMm = (f > 0 && h.growMm > 0.0) ? h.growMm : h.alongMm;
+        logicalToPhysPx(static_cast<int32_t>(h.lx + h.inward * f), static_cast<int32_t>(h.ly + h.along * f), rot, px, py);
+        const bool landing = f == 0 && h.landMm > 0.0;
+        const double alongMm = landing ? h.landMm : ((f > 0 && h.growMm > 0.0) ? h.growMm : h.alongMm);
+        const double acrossMm = landing ? h.landMm : h.acrossMm;
         SimMatrix sm; sm.clear();
         const bool swapped = (rot & 1u) != 0u;
-        sm.addBlobPx(px, py, 240.0, swapped ? alongMm : h.acrossMm, swapped ? h.acrossMm : alongMm);
+        sm.addBlobPx(px, py, landing ? 180.0 : 240.0, swapped ? alongMm : acrossMm, swapped ? acrossMm : alongMm);
         sm.addNoise(rng, 12, 12, 4);
         const uint32_t t = t0 + static_cast<uint32_t>(f) * 14u;
         if (p.step(sm, t, ox, oy, oid) > 0u && r.firstDownMs == 0xffffffffu) r.firstDownMs = t - t0;
@@ -1095,7 +1100,7 @@ static EdgeHoldResult runEdgeHold(NewPipeline &p, uint8_t rot, const opd2515_kbd
 
 static void assertEdgeHoldRules() {
     auto *p = new NewPipeline();
-    uint32_t flattenCancels = 0u, keyPresses = 0u, keysTyped = 0u;
+    uint32_t thumbCancels = 0u, palmCancels = 0u, keyPresses = 0u, keysAtOnce = 0u;
     const opd2515_kbd::KbdDirectRect none = {};
     for (uint8_t rot = 0u; rot < 4u; ++rot) {
         int32_t maxX = 0, maxY = 0;
@@ -1107,15 +1112,18 @@ static void assertEdgeHoldRules() {
         for (int side = 0; side < 2; ++side) {
             const double lx = side == 0 ? 32.0 : maxX - 32.0;
 
-            // Keys at the bezel report on the first frame and type once, whatever the press length. The bezel cuts
-            // the contact, so sensor noise can still make a round tip look long at a few landing points.
+            // Keys at the bezel type once, whatever the press length. The bezel cuts the contact and the first frame
+            // of a landing is small, so a round tip can look long at first and then reports a few frames later.
             for (int inset = 28; inset <= 48; inset += 4) {
                 for (int frames : { 5, 24, 72 }) {
                     const double x = side == 0 ? inset : maxX - inset;
                     const EdgeHoldResult k = runEdgeHold(*p, rot, kbd, (inset & 4) != 0, { x, keyY, 9.0, 9.0, frames });
-                    assert(k.downs <= 1u && k.clicks == k.downs && k.cancels == 0u && k.activeAfterLift == 0u);
+                    assert(k.downs == 1u && k.clicks == 1u && k.cancels == 0u && k.activeAfterLift == 0u);
                     keyPresses++;
-                    if (k.firstDownMs == 0u && k.clicks == 1u) keysTyped++;
+                    if (k.firstDownMs == 0u) keysAtOnce++;
+                    const EdgeHoldResult s =
+                        runEdgeHold(*p, rot, kbd, false, { x, keyY, 9.0, 9.0, frames, 0.0, 0.0, 6.0 });
+                    assert(s.downs == 1u && s.clicks == 1u && s.cancels == 0u && s.activeAfterLift == 0u);
                 }
             }
             // The same hold is a grip above the keyboard and with the keyboard hidden.
@@ -1133,10 +1141,17 @@ static void assertEdgeHoldRules() {
             assert(p->hbp.stats.palmRejects == 0u && p->hbp.stats.edgeGuardDrops == 1u);
             assert(runEdgeHold(*p, rot, kbd, false, { lx, midY, 9.0, 22.0, 72, 6.0 }).downs == 0u);
 
-            // A thumb that lands on its tip and then flattens is cancelled, never lifted as a key press.
-            const EdgeHoldResult f = runEdgeHold(*p, rot, kbd, false, { lx, keyY, 9.0, 9.0, 72, 0.0, 28.0 });
-            assert(f.clicks == 0u && f.normalUps == 0u && f.cancels == f.downs && f.activeAfterLift == 0u);
-            flattenCancels += f.cancels;
+            // A thumb that lands on its tip and then flattens is cancelled, never lifted as a key press. One of
+            // 28 mm is a palm by size, one of 22 mm only looks long in most frames.
+            for (double grownMm : { 22.0, 28.0 }) {
+                const EdgeHoldResult f = runEdgeHold(*p, rot, kbd, false, { lx, keyY, 9.0, 9.0, 72, 0.0, grownMm });
+                assert(f.downs <= 1u && f.cancels == f.downs && f.normalUps == 0u && f.activeAfterLift == 0u);
+                (grownMm < 25.0 ? thumbCancels : palmCancels) += f.cancels;
+            }
+            // Once it has swiped decisively inward it stays reported, whatever its shape.
+            const EdgeHoldResult w =
+                runEdgeHold(*p, rot, kbd, false, { lx, keyY, 9.0, 9.0, 40, 0.0, 22.0, 0.0, side == 0 ? 8.0 : -8.0 });
+            assert(w.downs == 1u && w.normalUps == 1u && w.cancels == 0u);
 
             // Dragging along the bezel at once (scroll bar) reports; a slow slip does not.
             const EdgeHoldResult d = runEdgeHold(*p, rot, none, false, { lx, midY, 9.0, 9.0, 40, 8.0 });
@@ -1150,9 +1165,9 @@ static void assertEdgeHoldRules() {
             assert(p->hbp.stats.edgeDirectPasses == 0u);
         }
     }
-    assert(flattenCancels > 0u);
-    assert(keysTyped * 100u >= keyPresses * 95u);
-    printf("PASS: edge hold rules (%u/%u bezel key presses typed)\n", keysTyped, keyPresses);
+    assert(thumbCancels > 0u && palmCancels > 0u);
+    assert(keysAtOnce * 100u >= keyPresses * 95u);
+    printf("PASS: edge hold rules (%u/%u bezel key presses reported on the first frame)\n", keysAtOnce, keyPresses);
     delete p;
 }
 

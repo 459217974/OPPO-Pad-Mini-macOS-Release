@@ -67,8 +67,8 @@ struct HbpConfig {
     bool     swapXY;
     bool     flipX;
     bool     flipY;
-    opd2515_kbd::KbdDirectRect directRects[2]; // on-screen keyboard zones in panel px; a compact tip landing in one
-                                               // skips the bezel guard (all zero = none)
+    opd2515_kbd::KbdDirectRect directRects[2]; // on-screen keyboard zones in panel px; a tip that lands in one and is
+                                               // compact in most frames skips the bezel guard (all zero = none)
     bool     zInstabilityGuard; // damp 1-Euro alpha on rapid Z rise/drop to stop tip-roll drift
 };
 
@@ -141,6 +141,8 @@ struct HbpTrackSlot {
     int32_t         vy;
     int32_t         downLogX;      // logical X at initial touch-down (for inward unlock)
     int32_t         downLogY;
+    bool            edgeKey;       // landed in the bezel band on the on-screen keyboard, shape not settled yet
+    int16_t         edgeKeyVotes;  // compact minus non-compact frames within edgeTapMaxMs of touch-down
     int32_t         maxLogTravel;  // max Manhattan travel in logical px (for quick-tap replay)
     int32_t         lastPeak;
     int32_t         lastR;
@@ -1049,32 +1051,52 @@ inline void processHbpFrame(
             if (isNew && (inLeftEdge || inRightEdge)) {
                 const bool onKeyboard = opd2515_kbd::directRectContains(st.cfg.directRects[0], bl.px, bl.py) ||
                                         opd2515_kbd::directRectContains(st.cfg.directRects[1], bl.px, bl.py);
-                if (onKeyboard && isCompactTip) {
-                    // Keys are held on purpose (Backspace repeat, Shift) and often pressed longer than
-                    // edgeTapMaxMs, so a compact tip on the on-screen keyboard is a finger from touch-down.
-                    sl.role = kRoleFinger;
-                    st.stats.edgeDirectPasses++;
-                } else if (inCornerUi && isCompactTip) {
+                if (inCornerUi && isCompactTip) {
                     // Exempt compact fingertip taps in the 4 UI corners (Apple logo, menu bar
                     // clock/CC, virtual keyboard dismiss, Dock) while still blocking palms!
                     sl.role = kRoleFinger;
                     st.stats.edgeCornerPasses++;
+                } else if (onKeyboard && isCompactTip) {
+                    // Keys are held on purpose (Backspace repeat, Shift) and often pressed longer than
+                    // edgeTapMaxMs, so a compact tip on the on-screen keyboard reports from touch-down.
+                    sl.role = kRoleFinger;
+                    sl.edgeKey = true;
+                    sl.edgeKeyVotes = 1;
+                    st.stats.edgeDirectPasses++;
                 } else {
                     sl.role = kRoleEdgeGuard;
+                    sl.edgeKey = onKeyboard;
+                    sl.edgeKeyVotes = -1;
                     st.stats.edgeGuardDrops++;
                 }
-            } else if (sl.role == kRoleEdgeGuard) {
+            } else if (sl.role == kRoleEdgeGuard || sl.edgeKey) {
+                const bool tapWindow = (nowMs - sl.downMs) <= st.cfg.edgeTapMaxMs;
                 const int32_t inward = inLeftEdge ? (lx - sl.downLogX) : (sl.downLogX - lx);
                 const int32_t along = (ly > sl.downLogY) ? (ly - sl.downLogY) : (sl.downLogY - ly);
                 // Promote ONLY if this specific contact moves decisively (never because a second finger
                 // landed in the center of the screen!). A resting grip can slip along the bezel, so travel
                 // along it (scroll bar drag) counts only while the contact could still be a tap.
-                const bool edgeDrag = isCompactTip && along >= st.cfg.edgeUnlockPx &&
-                                      (nowMs - sl.downMs) <= st.cfg.edgeTapMaxMs;
-                if (inward >= st.cfg.edgeUnlockPx || edgeDrag) {
-                    sl.role = kRoleFinger;
-                    sl.stableFrames = 2u;
-                    st.stats.edgeGuardPromotes++;
+                const bool edgeDrag = isCompactTip && along >= st.cfg.edgeUnlockPx && tapWindow;
+                // The first frame of a landing covers one or two taxels, which says little about the shape: a
+                // fingertip can look long and a gripping thumb round. The frames of the tap window vote instead.
+                if (sl.edgeKey && tapWindow) sl.edgeKeyVotes += isCompactTip ? 1 : -1;
+                if (sl.role == kRoleEdgeGuard) {
+                    if (inward >= st.cfg.edgeUnlockPx || edgeDrag) {
+                        sl.role = kRoleFinger;
+                        sl.edgeKey = false;
+                        sl.stableFrames = 2u;
+                        st.stats.edgeGuardPromotes++;
+                    } else if (sl.edgeKey && sl.edgeKeyVotes > 0) {
+                        sl.role = kRoleFinger;
+                        st.stats.edgeDirectPasses++;
+                    }
+                } else if (!tapWindow) {
+                    // Held past a tap and long in most frames: a thumb that landed on its tip. Cancel the key.
+                    if (sl.edgeKeyVotes <= 0 && inward < st.cfg.edgeUnlockPx) {
+                        sl.role = kRoleEdgeGuard;
+                        st.stats.edgeGuardDrops++;
+                    }
+                    sl.edgeKey = false;
                 }
             }
         }
