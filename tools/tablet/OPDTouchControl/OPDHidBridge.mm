@@ -662,11 +662,12 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             [s postOrientationDidChange];
             [s notifyStateChanged];
         }
+        // The rotation settings may have changed on the desktop since the login window was last in front.
+        if (isLoginWindowInstance()) [s loadMacOSTrackpadPreferencesIntoCfg];
         // The login window's copy of the app loads its own gesture settings into the touch driver.
         [s pushConfigToKernelWithMode:0];
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
-        s->_autoRotateLandscapeOnly = [s storedAutoRotateLandscapeOnly];
         [s checkKernelOrientAnimated:NO align:YES];
         s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
         [s syncDisplayStateToUnlockDaemon];
@@ -699,21 +700,19 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
     uint32_t scaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
     if (scaleMilli == 0u) scaleMilli = _displayScaleMilli;
-    BOOL autoRot = _cfg.autoRotateEnable;
-    BOOL locked  = _cfg.rotationLocked;
     BOOL dynVol  = _cfg.dynamicVolumeKeys;
-    // The login window's copy only follows this setting, so it leaves the stored one alone.
-    std::string landscapeOnly;
+    // The login window's copy only follows these settings, so it leaves the stored ones alone.
+    std::string rotationSettings;
     if (!isLoginWindowInstance()) {
-        landscapeOnly = std::string(",\"autoRotateLandscapeOnly\":") + (_autoRotateLandscapeOnly ? "true" : "false");
+        rotationSettings = std::string(",\"autoRotateEnable\":") + (_cfg.autoRotateEnable ? "true" : "false") +
+                           ",\"autoRotateLandscapeOnly\":" + (_autoRotateLandscapeOnly ? "true" : "false") +
+                           ",\"rotationLocked\":" + (_cfg.rotationLocked ? "true" : "false");
     }
 
     dispatch_async(_displaySyncQueue, ^{
         std::string req = "{\"cmd\":\"sync_display_state\",\"rotationDeg\":" + std::to_string(rotDeg) +
                           ",\"scaleMilli\":" + std::to_string(scaleMilli) +
-                          ",\"autoRotateEnable\":" + (autoRot ? "true" : "false") +
-                          landscapeOnly +
-                          ",\"rotationLocked\":" + (locked ? "true" : "false") +
+                          rotationSettings +
                           ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false") + "}";
         std::string resp;
         (void)unlockDaemonRpc(req, resp);
@@ -1241,18 +1240,11 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     return res;
 }
 
-// The login window's copy has no access to the user's defaults; it takes the setting from what opd-unlockd stored for the
-// desktop. The file is read directly because opd-unlockd may start later than the login window.
-- (BOOL)storedAutoRotateLandscapeOnly {
-    if (!isLoginWindowInstance()) {
-        return readCFBoolPref(CFSTR("AutoRotateLandscapeOnly"), (__bridge CFStringRef)kDomainApp, NO);
-    }
+// The login window's copy has no access to the user's defaults; it takes the rotation settings from what opd-unlockd stored
+// for the desktop. The file is read directly because opd-unlockd may start later than the login window.
+static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     NSData *data = [NSData dataWithContentsOfFile:@(opd_unlock::kDisplayStatePath)];
-    opd_unlock::DisplayAlignState saved;
-    if (!data || !opd_unlock::parseDisplayStateJson(std::string((const char *)data.bytes, data.length), saved)) {
-        return _autoRotateLandscapeOnly;
-    }
-    return saved.autoRotateLandscapeOnly;
+    return data && opd_unlock::parseDisplayStateJson(std::string((const char *)data.bytes, data.length), out);
 }
 
 - (BOOL)loadMacOSTrackpadPreferencesIntoCfg {
@@ -1301,7 +1293,14 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, YES);
     next.enableThreeFinger         = (next.enableThreeFingerVert || next.enableThreeFingerHoriz);
 
-    const BOOL landscapeOnly = [self storedAutoRotateLandscapeOnly];
+    BOOL landscapeOnly = readCFBoolPref(CFSTR("AutoRotateLandscapeOnly"), app, NO);
+    if (isLoginWindowInstance()) {
+        opd_unlock::DisplayAlignState desktop;
+        const BOOL stored = readDesktopRotationSettings(desktop);
+        next.autoRotateEnable = stored ? desktop.autoRotateEnable : _cfg.autoRotateEnable;
+        next.rotationLocked   = stored ? desktop.rotationLocked : _cfg.rotationLocked;
+        landscapeOnly         = stored ? desktop.autoRotateLandscapeOnly : _autoRotateLandscapeOnly;
+    }
     BOOL changed = (memcmp(&next, &_cfg, sizeof(next)) != 0) || (landscapeOnly != _autoRotateLandscapeOnly);
     _autoRotateLandscapeOnly = landscapeOnly;
     _cfg = next;
