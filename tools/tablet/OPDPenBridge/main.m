@@ -58,6 +58,12 @@ static int setSysctlStr(const char *name, const char *val) {
     return sysctlbyname(name, NULL, NULL, (void *)val, strlen(val));
 }
 
+// The kernel applies the last pressure it was given to every later pen frame, so a value from an interrupted stroke
+// has to be cleared whenever the reports that would end the stroke cannot arrive.
+static void clearPenPressure(void) {
+    (void)setSysctlStr("kern.opd2515_pen_ctrl", "press 0");
+}
+
 static NSString *getSysctlStr(const char *name) {
     char buf[512] = {};
     size_t len = sizeof(buf) - 1;
@@ -218,6 +224,7 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
         return;
     }
 
+    clearPenPressure();
     self.cm = [[CBCentralManager alloc] initWithDelegate:self queue:dispatch_get_main_queue()];
     self.chgTimer = [NSTimer scheduledTimerWithTimeInterval:0.35 target:self
                                                    selector:@selector(pollChargerStatus)
@@ -307,6 +314,7 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
         self.lowBatWarned = NO;
         // Stop active stylus scanning while docked to save power & avoid BLE uplink churn
         (void)setSysctlStr("kern.opd2515_pen_ctrl", "off");
+        clearPenPressure();
         if (self.lastBattery >= 0) {
             int32_t v = (int32_t)self.lastBattery;
             (void)sysctlbyname("kern.opd2515_penchg_soc", NULL, NULL, &v, sizeof(v));
@@ -339,6 +347,7 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
     plog(@"BLE state=%ld (5=PoweredOn, 3=Unauthorized)", (long)central.state);
     if (central.state != CBManagerStatePoweredOn) {
         self.bleConnected = NO;
+        clearPenPressure();
         return;
     }
     [self findAndConnect];
@@ -394,6 +403,7 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
     plog(@"DISCONNECTED: %@", err.localizedDescription);
     self.bleConnected = NO;
     self.pressChar = nil;
+    clearPenPressure();
     [self.uplinkTimer invalidate];
     self.uplinkTimer = nil;
     NSTimeInterval delay = self.penAttached ? 5.0 : 2.0;

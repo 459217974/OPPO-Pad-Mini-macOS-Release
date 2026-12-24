@@ -1169,6 +1169,34 @@ def gate_c_host_unit_test(
                 return label, "PASS", out, False
         jobs.append(_run_unlock_mock)
 
+    pen_bridge_m = ROOT / "tests/pen_bridge_host_test.m"
+    if run_macos and pen_bridge_m.is_file():
+        def _run_pen_bridge():
+            label = "pen_bridge_host_test"
+            flags = ["-O1", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fsanitize=address,undefined",
+                     "-framework", "Foundation", "-framework", "Cocoa", "-framework", "CoreBluetooth"]
+            cc = _host_cc(cxx=False)
+            deps = _collect_local_includes([pen_bridge_m, ROOT / "tools/tablet/OPDPenBridge/main.m"], [])
+            key = _compute_cache_key(label, deps, [cc, *flags])
+            if use_cache:
+                cached = _read_gate_c_cache(label, key)
+                if cached is not None:
+                    return label, "PASS", cached, True
+            with tempfile.TemporaryDirectory() as td:
+                exe = Path(td) / label
+                c = subprocess.run([cc, *flags, str(pen_bridge_m), "-o", str(exe)], capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+                r = subprocess.run([str(exe)], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+                # The bridge logs to stdout with timestamps; only the verdict line is stable.
+                out = r.stdout.strip().splitlines()[-1]
+                if use_cache:
+                    _write_gate_c_cache(label, key, out)
+                return label, "PASS", out, False
+        jobs.append(_run_pen_bridge)
+
     if run_portable and (ROOT / "scripts/extract_ipados27_golden.py").is_file():
         jobs.append(_run_golden)
 
