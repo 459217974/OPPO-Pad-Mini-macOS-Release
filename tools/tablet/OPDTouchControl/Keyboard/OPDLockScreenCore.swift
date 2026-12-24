@@ -36,6 +36,12 @@ public struct OPDLockScreenInputs: Equatable, Sendable {
         self.isSilencedByHardwareKeyboard = isSilencedByHardwareKeyboard
         self.isDisplayAwake = isDisplayAwake
     }
+
+    /// `known` is what opd-unlockd last reported. Until its first answer arrives OPDUnlock may own the lock screen, so
+    /// the keyboard stays down. A query that ended without an answer means that the daemon is not installed or not running.
+    public static func isOPDUnlockActive(known: Bool?, isQueryFinished: Bool) -> Bool {
+        known ?? !isQueryFinished
+    }
 }
 
 /// What the keyboard should look like right now.
