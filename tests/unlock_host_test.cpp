@@ -907,12 +907,10 @@ static void testAudioSpinGuard() {
 }
 
 // -----------------------------------------------------------------------------
-// Suite 9: AuthorizationDB Pristine-Backup Planning (first-install gap)
+// Suite 9: AuthorizationDB Pristine-Backup Planning
 // -----------------------------------------------------------------------------
-// Regression for the 2026-12 OPD2515 on-device failure: enable-authdb aborted
-// with "Missing backup system.login.console.plist" because no shipped install
-// step created the backups. enableAuthDb() now snapshots the live stock authdb
-// when the backup is absent; these vectors lock the decision policy.
+// enableAuthDb() snapshots the live stock authdb when the backup is absent;
+// these vectors lock the decision policy.
 static void testAuthDbBackupPlanning() {
     const std::string stock = kStockConsolePlist;
 
@@ -959,8 +957,7 @@ static void testAuthDbBackupPlanning() {
     // 4b. An anomalous DB carrying BOTH the stock token and the plugin token
     //     (e.g. a manual merge) with no backup must still refuse: the plugin
     //     check has precedence so the contaminated DB can never be frozen as
-    //     the pristine restore point. (Old stock-first ordering would have
-    //     returned CreateFromCurrent here.)
+    //     the pristine restore point.
     std::string both = stock;
     both.insert(both.find("</array>"),
                 "\t\t<string>" + std::string(kPluginMechanism) + "</string>\n");

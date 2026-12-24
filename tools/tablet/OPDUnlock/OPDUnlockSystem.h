@@ -474,8 +474,7 @@ inline bool ensureAuthDbBackupDir(std::string &errMsg) {
 // system.login.console the pure planConsoleBackup() policy refuses to snapshot
 // an already-plugin-modified DB (which would destroy the ability to restore the
 // stock mechanism). The blob is validated as a plist and written atomically
-// with 0600 root:wheel permissions. This closes the first-install gap where
-// enable-authdb required backups that no shipped step ever created.
+// with 0600 root:wheel permissions.
 inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
                                 std::string &errMsg) {
     @autoreleasepool {
@@ -551,8 +550,7 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
         }
 
         // Atomic 0600 root:wheel write. writeTextFileAtomic() fchmod/fchown the
-        // temp fd BEFORE rename, so there is no transient world-readable 0644
-        // window (NSDataWritingAtomic + post-hoc chmod had one under umask).
+        // temp fd BEFORE rename, so the file is never world-readable.
         if (!writeTextFileAtomic(backupPath, xml, 0600)) {
             errMsg = std::string("failed writing backup ") + backupPath;
             return false;
@@ -574,10 +572,8 @@ inline bool enableAuthDb(std::string &errMsg) {
             return false;
         }
 
-        // Self-heal the pristine AuthDB backups. First-time installs used to
-        // fail here with "Missing backup ..." because no install step created
-        // them; snapshot the live stock rights now (never clobber an existing
-        // backup). Both rights are needed by restore_authdb.sh / disableAuthDb.
+        // Snapshot the live stock rights if they have no backup yet; an existing
+        // backup is kept. restore_authdb.sh and disableAuthDb need both rights.
         std::string backupErr;
         const std::string consoleBak = std::string(kBackupDir) + "/system.login.console.plist";
         const std::string screensaverBak = std::string(kBackupDir) + "/system.login.screensaver.plist";

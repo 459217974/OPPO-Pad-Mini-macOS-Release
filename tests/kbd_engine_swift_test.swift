@@ -201,7 +201,7 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
         check(!rActs.contains(.requestAutoCapitalize(true)), "\(label): return must NOT arm auto-cap!")
     }
 
-    // Password field Backspace guard (Red -> Green):
+    // Password field Backspace guard:
     // macOS NSSecureTextField ignores Option+Backspace (deleteWordBackward:), so neither
     // long-press Backspace repeat (>1.05s) nor left-swipe on Backspace may escalate to wordLevel=true.
     do {

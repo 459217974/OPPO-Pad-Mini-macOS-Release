@@ -1305,11 +1305,8 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
 // -----------------------------------------------------------------------------
 // enableAuthDb() replaces loginwindow:login with OPDUnlockPlugin:pin in
 // system.login.console, and restore_authdb.sh rolls system.login.console +
-// system.login.screensaver back from pristine backups. Historically NOTHING in
-// the shipped install path created those backups, so a first-time
-// `opd-unlock-ctl enable-authdb` failed with "Missing backup
-// system.login.console.plist" (reproduced on macOS 27.3 / OPD2515, 2026-12).
-// These pure helpers decide, from the on-disk backup state and the CURRENT
+// system.login.screensaver back from pristine backups. No install step creates
+// those backups; enableAuthDb() does, the first time it runs. These pure helpers decide, from the on-disk backup state and the CURRENT
 // authdb blob, whether the caller may snapshot the live rights as the pristine
 // restore point. The I/O + plist validation lives in OPDUnlockSystem.h.
 
