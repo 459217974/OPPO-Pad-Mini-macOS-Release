@@ -99,11 +99,34 @@ static void testTouchEdges() {
     assert(t.feed(nullptr, 44, 0) == TouchEdge::none);
 }
 
+// The password field of the login window is centered near the bottom edge, whichever way the tablet is
+// held: 110 pt up on the 1260 pt tall portrait screen, 84 pt up on the 840 pt tall landscape screen.
+// tests/lock_screen_core_swift_test.swift checks what the keyboard does with these positions.
+static void testPasswordFieldPositionFollowsRotation() {
+    const int midX = opd2515_touch::kPanelMaxX / 2, midY = opd2515_touch::kPanelMaxY / 2;
+    const double maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
+    const double portrait = 110.0 / 1260.0, landscape = 84.0 / 840.0;
+    const struct { int rotation, x, y; double fromBottom; } cases[] = {
+        {0, midX, static_cast<int>(maxY * (1.0 - portrait)), portrait},
+        {90, static_cast<int>(maxX * (1.0 - landscape)), midY, landscape},
+        {180, midX, static_cast<int>(maxY * portrait), portrait},
+        {270, static_cast<int>(maxX * landscape), midY, landscape},
+    };
+    for (const auto &c : cases) {
+        uint8_t report[opd2515_touch::kTouchReportLen] = {1};
+        setFinger(report, 0, c.x, c.y);
+        TouchEdgeTracker t;
+        assert(t.feed(report, sizeof(report), c.rotation) == TouchEdge::down);
+        assert(fabs(t.normX - 0.5) < 0.001 && fabs(t.normY - (1.0 - c.fromBottom)) < 0.001);
+    }
+}
+
 int main() {
     testModeReportCarriesNoSettings();
     testPanelRect();
     testExternalKeyboardFilter();
     testTouchEdges();
+    testPasswordFieldPositionFollowsRotation();
     puts("PASS: kbd_hid_core_host_test");
     return 0;
 }

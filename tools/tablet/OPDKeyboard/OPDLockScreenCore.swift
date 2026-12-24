@@ -14,7 +14,8 @@ import Foundation
 public struct OPDLockScreenInputs: Equatable, Sendable {
     /// The Aqua session is on console and covered by the stock lock screen.
     public var isLocked: Bool
-    /// loginwindow has a password field focused (Secure Event Input).
+    /// loginwindow takes a password (Secure Event Input). The login window turns this on as soon as it
+    /// opens, so it is also on for the list of users and while it asks for a user name.
     public var isSecureInput: Bool
     /// OPDUnlock owns the lock screen and brings its own PIN pad and keyboard.
     public var isOPDUnlockActive: Bool
@@ -102,56 +103,81 @@ public struct OPDLockScreenDecision: Equatable, Sendable {
     public static let inactive = OPDLockScreenDecision(isRaised: false, isVisible: false)
 }
 
-/// The keyboard follows the user: it appears once the user touches the lock screen while the
-/// password field has focus, and leaves with the display or the lock screen. A tap outside the
-/// keyboard brings it back after the user has put it away.
+/// The keyboard follows the user: it appears once the user touches the password field while loginwindow
+/// takes a password, and leaves with a touch anywhere else, the display or the lock screen. Nothing
+/// shows it on its own, because it would cover the wallpaper and catch touches meant for other controls.
 public struct OPDLockScreenKeyboardPolicy: Sendable {
-    public private(set) var hasUserInteracted = false
-    public private(set) var isDismissed = false
-    /// The lock screen opens with a clock and asks for a password after a touch. The login window
-    /// asks right away, so the keyboard does not wait there.
-    public let waitsForTouch: Bool
+    /// The user asked for the keyboard. It stays set while no password is accepted, so a touch that comes
+    /// before the field has focus counts, and a rejected password does not cost another touch.
+    public private(set) var isRequested = false
 
-    public init(waitsForTouch: Bool = true) {
-        self.waitsForTouch = waitsForTouch
-    }
+    public init() {}
 
-    public mutating func noteUserTouch(insideKeyboard: Bool) {
-        hasUserInteracted = true
-        if !insideKeyboard { isDismissed = false }
+    /// `point` and `screen` share the bottom-left origin of AppKit in the current display orientation.
+    /// `keyboard` is the frame of the visible keyboard, nil while it is hidden.
+    public mutating func noteUserTouch(at point: CGPoint, in screen: CGRect, keyboard: CGRect?) {
+        let slop = OPDLockScreenPlacement.keyboardTouchSlop
+        if let keyboard, keyboard.insetBy(dx: -slop, dy: -slop).contains(point) { return }
+        isRequested = OPDLockScreenPlacement.passwordTouchArea(in: screen).contains(point)
     }
 
     public mutating func noteManualDismiss() {
-        isDismissed = true
+        isRequested = false
+    }
+
+    /// The five-finger tap works anywhere on the screen. `isVisible` is the state the user saw when the
+    /// fingers came down: the first finger alone already counts as a touch.
+    public mutating func noteToggle(isVisible: Bool) {
+        isRequested = !isVisible
     }
 
     public mutating func evaluate(_ inputs: OPDLockScreenInputs) -> OPDLockScreenDecision {
         guard inputs.isLocked, !inputs.isOPDUnlockActive else {
-            reset()
+            isRequested = false
             return .inactive
         }
         guard inputs.isDisplayAwake else {
-            reset()
+            isRequested = false
             return OPDLockScreenDecision(isRaised: true, isVisible: false)
         }
-        let visible = inputs.isSecureInput
-            && (hasUserInteracted || !waitsForTouch)
-            && !isDismissed
-            && !inputs.isSilencedByHardwareKeyboard
+        let visible = inputs.isSecureInput && isRequested && !inputs.isSilencedByHardwareKeyboard
         return OPDLockScreenDecision(isRaised: true, isVisible: visible)
-    }
-
-    private mutating func reset() {
-        hasUserInteracted = false
-        isDismissed = false
     }
 }
 
-/// Keeps the keyboard clear of what the user has to see on the stock lock screen.
+/// Where the password field of the stock lock screen is, and how the keyboard keeps clear of it.
+///
+/// Neither accessibility nor the window list is available at the login window, so the position comes
+/// from the layout of LoginUIKit in macOS 27.3. The lock screen and the login window share it. All of
+/// it is centered, in points, measured from the bottom of the screen (`field` is `fieldBottom`):
+///
+///     field + 68 ...              list of users; a single avatar starts 8 higher
+///     field + 72 ... field + 100  pop-up button of managed logins, usually hidden
+///     field + 36 ... field + 64   user name: a label, or the text field of "Other User"
+///     field      ... field + 28   password field, 160 wide, with 28 pt buttons 6 pt beside it
+///     field - 24 ... field - 8    hint text
+///
+/// The clock and the menus for power and input sources are at the top.
 public enum OPDLockScreenPlacement {
-    /// loginwindow puts the avatar, the password field and its hint at the bottom center of the
-    /// screen, within this distance of the bottom edge. The clock is at the top.
+    /// The password field, both text fields of "Other User" and the pop-up button lie below this height
+    /// on every screen up to 1260 pt tall. loginwindow does not move them for our keyboard.
     public static let passwordAreaHeight: CGFloat = 200
+    /// A finger that just misses an edge key is still typing.
+    public static let keyboardTouchSlop: CGFloat = 12
+
+    /// Lower edge of the password field.
+    static func fieldBottom(screenHeight: CGFloat) -> CGFloat {
+        18 + 0.062 * screenHeight
+    }
+
+    /// The area whose touches ask for the keyboard: the password field and the user name above it. The
+    /// sides end before the buttons next to the field and the top before the pop-up button and the avatar.
+    /// Fingers tend to land low and only text is below the field, so most of the tolerance is there.
+    public static func passwordTouchArea(in screen: CGRect) -> CGRect {
+        let halfWidth: CGFloat = 84
+        let field = screen.minY + fieldBottom(screenHeight: screen.height)
+        return CGRect(x: screen.midX - halfWidth, y: field - 40, width: halfWidth * 2, height: 106)
+    }
 
     /// Lifts a keyboard frame above the password area. A screen too short for both keeps the
     /// whole keyboard on screen.

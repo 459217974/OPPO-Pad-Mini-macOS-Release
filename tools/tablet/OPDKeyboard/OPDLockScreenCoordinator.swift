@@ -16,7 +16,7 @@ final class OPDLockScreenCoordinator {
     private let isLoginWindow: Bool
     private let isLocked: () -> Bool
     private let bridge: any OPDKeyboardHID
-    private var policy: OPDLockScreenKeyboardPolicy
+    private var policy = OPDLockScreenKeyboardPolicy()
     private var applied = OPDLockScreenDecision.inactive
     private var isDisplayAwake = true
     private var timer: Timer?
@@ -24,12 +24,17 @@ final class OPDLockScreenCoordinator {
 
     /// Pointer clicks older than this belong to the desktop or to waking the display.
     private var clicksCountAfter: CFTimeInterval = 0
+    /// Last time a finger went down or the last one went up.
     private var lastTouchTime: CFTimeInterval = 0
+    private var isTouching = false
+    private var lastTouchDown: (time: CFTimeInterval, wasVisible: Bool) = (0, false)
 
     /// The timer runs only while the lock screen is up and the display is lit.
     private static let pollInterval: TimeInterval = 0.2
-    /// A finger produces a HID edge and, shortly after, a synthesized click at a stale position.
+    /// Fingers also produce synthesized clicks at a stale position, some only after they lift.
     private static let touchClickWindow: CFTimeInterval = 0.5
+    /// The driver reports a five-finger tap after the fingers have lifted.
+    private static let toggleGestureWindow: CFTimeInterval = 1
 
     init(
         keyboard: OPDKeyboardController,
@@ -42,7 +47,6 @@ final class OPDLockScreenCoordinator {
         self.isLoginWindow = isLoginWindow
         // A login window behind an active user session must stay idle.
         self.isLocked = isLoginWindow ? { Self.isSessionOnConsole() } : { Self.isSessionLockedOnConsole() }
-        self.policy = OPDLockScreenKeyboardPolicy(waitsForTouch: !isLoginWindow)
         self.isOPDUnlockActive = isOPDUnlockActive
     }
 
@@ -90,11 +94,20 @@ final class OPDLockScreenCoordinator {
         updateTimer(needed: decision.isRaised && isDisplayAwake)
     }
 
-    func noteTouch(insideKeyboard: Bool) {
+    /// The first finger went down at `point`, in screen coordinates of the current orientation.
+    func noteTouch(at point: NSPoint) {
         guard applied.isRaised else { return }
         lastTouchTime = CACurrentMediaTime()
-        policy.noteUserTouch(insideKeyboard: insideKeyboard)
+        isTouching = true
+        lastTouchDown = (lastTouchTime, applied.isVisible)
+        notePress(at: point, source: "touch")
         refresh()
+    }
+
+    /// The last finger went up. Fingers that land together end here without a `noteTouch`.
+    func noteTouchEnded() {
+        isTouching = false
+        lastTouchTime = CACurrentMediaTime()
     }
 
     func noteManualDismiss() {
@@ -105,11 +118,8 @@ final class OPDLockScreenCoordinator {
 
     func toggleRequested() {
         guard applied.isRaised else { return }
-        if applied.isVisible {
-            policy.noteManualDismiss()
-        } else {
-            policy.noteUserTouch(insideKeyboard: false)
-        }
+        let isSameGesture = CACurrentMediaTime() - lastTouchDown.time < Self.toggleGestureWindow
+        policy.noteToggle(isVisible: isSameGesture ? lastTouchDown.wasVisible : applied.isVisible)
         refresh()
     }
 
@@ -129,8 +139,19 @@ final class OPDLockScreenCoordinator {
         let clickTime = now - CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
         guard clickTime > clicksCountAfter + 0.02 else { return }
         clicksCountAfter = clickTime
-        guard abs(clickTime - lastTouchTime) > Self.touchClickWindow else { return }
-        policy.noteUserTouch(insideKeyboard: keyboard?.containsScreenPoint(NSEvent.mouseLocation) ?? false)
+        guard !isTouching, abs(clickTime - lastTouchTime) > Self.touchClickWindow else { return }
+        notePress(at: NSEvent.mouseLocation, source: "click")
+    }
+
+    private func notePress(at point: NSPoint, source: String) {
+        guard let keyboard, let screen = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
+        let frame = keyboard.isVisible ? keyboard.currentPanelFrame : nil
+        policy.noteUserTouch(at: point, in: screen, keyboard: frame)
+        // Positions on the keyboard would tell the keys of a password, so they are never logged.
+        if frame?.contains(point) != true {
+            opdKbdPerfLog(String(format: "[kbd-lock] %@ at (%.0f,%.0f) of %.0fx%.0f keyboard=%d", source,
+                                 point.x, point.y, screen.width, screen.height, policy.isRequested ? 1 : 0))
+        }
     }
 
     private func updateTimer(needed: Bool) {
@@ -164,6 +185,7 @@ final class OPDLockScreenCoordinator {
             }
         }
         if !decision.isRaised && previous.isRaised {
+            isTouching = false
             keyboard.leaveLockScreen()
             restoreTrackpadMode()
             opdKbdPerfLog("[kbd-lock] native lock screen: keyboard lowered")

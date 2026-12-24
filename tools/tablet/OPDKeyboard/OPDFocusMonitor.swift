@@ -88,9 +88,9 @@ final class OPDFocusMonitor {
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
-    /// Receives taps while the keyboard serves the stock lock screen; the argument tells whether
-    /// the tap landed on the keyboard itself.
-    var onLockScreenTouch: ((Bool) -> Void)?
+    /// Receives touches while the keyboard serves the stock lock screen: where the first finger went
+    /// down, and nil when the last one has lifted.
+    var onLockScreenTouch: ((NSPoint?) -> Void)?
     private var wasScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
@@ -324,6 +324,10 @@ final class OPDFocusMonitor {
                 guard let self, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
                 let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
                 let tNow = CACurrentMediaTime()
+                if let onLockScreenTouch = self.onLockScreenTouch, self.keyboard?.isLockScreenActive == true {
+                    onLockScreenTouch(isDown ? loc : nil)
+                    return
+                }
                 if isDown {
                     if self.debugLogging {
                         opdKbdPerfLog(String(format: "[kbd-focus] hidTouch down loc=(%.0f,%.0f) dt=%.3f", loc.x, loc.y, tNow - self.lastTouchOrMouseDownTime))
@@ -639,10 +643,9 @@ final class OPDFocusMonitor {
             lastHidTouchDownTime = timestamp
         }
         guard let kbd = keyboard else { return }
-        if kbd.isLockScreenActive, let onLockScreenTouch {
-            onLockScreenTouch(kbd.containsScreenPoint(loc))
-            return
-        }
+        // Events carry the pointer position, which lags behind the finger. On the lock screen the touch
+        // screen edge reports touches and OPDLockScreenCoordinator reads real clicks itself.
+        if kbd.isLockScreenActive, onLockScreenTouch != nil { return }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
             cancelDoubleTapBurst()

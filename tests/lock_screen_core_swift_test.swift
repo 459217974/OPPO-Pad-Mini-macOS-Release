@@ -23,12 +23,58 @@ private func inputs(
 private let raised = OPDLockScreenDecision(isRaised: true, isVisible: false)
 private let shown = OPDLockScreenDecision(isRaised: true, isVisible: true)
 
+// The panel at 2x. Upside down has the same screen as upright; tests/kbd_hid_core_host_test.cpp checks
+// how touches are turned into these coordinates for all four rotations.
+private let portrait = CGRect(x: 0, y: 0, width: 840, height: 1260)
+private let landscape = CGRect(x: 0, y: 0, width: 1260, height: 840)
+private let screens = [portrait, landscape]
+
+private func field(_ screen: CGRect) -> CGPoint { CGPoint(x: screen.midX, y: screen == portrait ? 110 : 84) }
+private func userName(_ screen: CGRect) -> CGPoint { CGPoint(x: screen.midX, y: field(screen).y + 36) }
+
+private func others(_ screen: CGRect) -> [(String, CGPoint)] {
+    let y = field(screen).y
+    return [
+        ("avatar", CGPoint(x: screen.midX, y: y + 83)),
+        ("back button", CGPoint(x: screen.midX - 100, y: y)),
+        ("help button", CGPoint(x: screen.midX + 100, y: y)),
+        ("bottom left corner", CGPoint(x: screen.minX + 40, y: 40)),
+        ("bottom right corner", CGPoint(x: screen.maxX - 40, y: 40)),
+        ("bottom edge", CGPoint(x: screen.midX, y: 5)),
+        ("power menu", CGPoint(x: screen.maxX - 34, y: screen.maxY - 15)),
+        ("input menu", CGPoint(x: screen.maxX - 123, y: screen.maxY - 15)),
+        ("clock", CGPoint(x: screen.midX, y: screen.maxY - 200)),
+        ("wallpaper", CGPoint(x: screen.minX + 100, y: screen.midY + 100)),
+    ]
+}
+
+/// The docked keyboard as the lock screen places it.
+private func keyboardFrame(_ screen: CGRect) -> CGRect {
+    let height = min(max(screen.height * 0.335, 236), min(336, screen.height * 0.36))
+    let width = min(screen.width - 12, 980)
+    return OPDLockScreenPlacement.lifted(CGRect(x: screen.midX - width / 2, y: 6, width: width, height: height), in: screen)
+}
+
+private extension OPDLockScreenKeyboardPolicy {
+    mutating func touch(_ point: CGPoint, _ screen: CGRect, keyboard: CGRect? = nil) {
+        noteUserTouch(at: point, in: screen, keyboard: keyboard)
+    }
+}
+
 @main
 struct LockScreenCoreSwiftTest {
     static func main() {
         testDesktopIsUntouched()
-        testAppearsAfterTouch()
-        testDismissAndReturn()
+        testNothingShowsItUnasked()
+        testPasswordFieldTouchShows()
+        testOtherTouchesDoNotShow()
+        testOtherTouchesHide()
+        testAreaMatchesLoginWindow()
+        testAreaEdges()
+        testRotationWhileVisible()
+        testDismissKey()
+        testToggleGesture()
+        testRejectedPassword()
         testDisplaySleepStartsOver()
         testUnlockStartsOver()
         testOPDUnlockOwnsLockScreen()
@@ -36,62 +82,168 @@ struct LockScreenCoreSwiftTest {
         testUnlockReply()
         testUnlockQueryWaitsForDaemon()
         testHardwareKeyboard()
-        testLoginWindow()
         testNeverVisibleWithoutRaise()
         testPasswordAreaStaysVisible()
         if failures > 0 {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_core_swift_test (13 suites)")
+        print("PASS: lock_screen_core_swift_test (20 suites)")
     }
 
     private static func testDesktopIsUntouched() {
         var p = OPDLockScreenKeyboardPolicy()
-        p.noteUserTouch(insideKeyboard: false)
+        p.touch(field(portrait), portrait)
         check(p.evaluate(inputs(locked: false)) == .inactive, "password sheets on the desktop are not lock screen")
-        check(!p.hasUserInteracted, "desktop touches do not count for the next lock")
+        check(!p.isRequested, "desktop touches do not count for the next lock")
     }
 
-    private static func testAppearsAfterTouch() {
+    private static func testNothingShowsItUnasked() {
         var p = OPDLockScreenKeyboardPolicy()
-        check(p.evaluate(inputs()) == raised, "stays hidden until touched")
-        p.noteUserTouch(insideKeyboard: false)
-        check(p.evaluate(inputs(secure: false)) == raised, "no password field, no keyboard")
-        check(p.evaluate(inputs()) == shown, "appears once the field has focus")
+        for _ in 0..<3 { check(p.evaluate(inputs()) == raised, "hidden while nobody touches the password field") }
     }
 
-    private static func testDismissAndReturn() {
+    private static func testPasswordFieldTouchShows() {
+        for screen in screens {
+            for (name, point) in [("password", field(screen)), ("user name", userName(screen))] {
+                var p = OPDLockScreenKeyboardPolicy()
+                p.touch(point, screen)
+                check(p.evaluate(inputs(secure: false)) == raised, "no password asked, no keyboard")
+                check(p.evaluate(inputs()) == shown, "\(name) field touched on \(screen.size)")
+            }
+        }
+    }
+
+    private static func testOtherTouchesDoNotShow() {
+        for screen in screens {
+            for (name, point) in others(screen) {
+                var p = OPDLockScreenKeyboardPolicy()
+                p.touch(point, screen)
+                check(p.evaluate(inputs()) == raised, "\(name) touched on \(screen.size)")
+            }
+        }
+    }
+
+    private static func testOtherTouchesHide() {
+        for screen in screens {
+            let keyboard = keyboardFrame(screen)
+            for (name, point) in others(screen) where !keyboard.insetBy(dx: -12, dy: -12).contains(point) {
+                var p = OPDLockScreenKeyboardPolicy()
+                p.touch(field(screen), screen)
+                p.touch(CGPoint(x: keyboard.midX, y: keyboard.midY), screen, keyboard: keyboard)
+                p.touch(CGPoint(x: keyboard.midX, y: keyboard.minY - 4), screen, keyboard: keyboard)
+                p.touch(field(screen), screen, keyboard: keyboard)
+                check(p.evaluate(inputs()) == shown, "keys, near misses and the field itself keep it on \(screen.size)")
+                p.touch(point, screen, keyboard: keyboard)
+                check(p.evaluate(inputs()) == raised, "\(name) puts it away on \(screen.size)")
+                p.touch(field(screen), screen)
+                check(p.evaluate(inputs()) == shown, "the field brings it back on \(screen.size)")
+            }
+        }
+    }
+
+    /// Frames of LoginUIKit in macOS 27.3, as distances from the bottom of the screen: lower edge of
+    /// the password field and of the list of users.
+    private static func testAreaMatchesLoginWindow() {
+        let measured: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (840, 1260, 96, 164), (1260, 840, 70, 140), (672, 1008, 80, 150),
+            (1008, 672, 60, 130), (640, 960, 78, 146), (960, 640, 58, 128),
+        ]
+        for (w, h, bottom, users) in measured {
+            for origin in [CGPoint.zero, CGPoint(x: -300, y: 50)] {
+                let screen = CGRect(origin: origin, size: CGSize(width: w, height: h))
+                let area = OPDLockScreenPlacement.passwordTouchArea(in: screen)
+                let passwordField = CGRect(x: screen.midX - 80, y: screen.minY + bottom, width: 160, height: 28)
+                let nameField = passwordField.offsetBy(dx: 0, dy: 36)
+                check(area.contains(passwordField.insetBy(dx: -2, dy: 0)) && area.contains(nameField), "text fields on \(w)x\(h)")
+                check(area.minY <= passwordField.minY - 30, "room for a low finger on \(w)x\(h)")
+                check(area.maxY <= screen.minY + users, "avatars stay out on \(w)x\(h)")
+                for x in [screen.midX - 114, screen.midX + 86] {
+                    check(!area.intersects(CGRect(x: x, y: passwordField.minY, width: 28, height: 28)), "field buttons stay out on \(w)x\(h)")
+                }
+                check(screen.contains(area) && area.maxY <= screen.minY + OPDLockScreenPlacement.passwordAreaHeight,
+                      "the raised keyboard leaves the area free on \(w)x\(h)")
+            }
+        }
+    }
+
+    private static func testAreaEdges() {
+        for screen in screens {
+            let a = OPDLockScreenPlacement.passwordTouchArea(in: screen)
+            for (point, inside) in [
+                (CGPoint(x: a.minX + 1, y: a.midY), true), (CGPoint(x: a.minX - 1, y: a.midY), false),
+                (CGPoint(x: a.maxX - 1, y: a.midY), true), (CGPoint(x: a.maxX + 1, y: a.midY), false),
+                (CGPoint(x: a.midX, y: a.minY + 1), true), (CGPoint(x: a.midX, y: a.minY - 1), false),
+                (CGPoint(x: a.midX, y: a.maxY - 1), true), (CGPoint(x: a.midX, y: a.maxY + 1), false),
+            ] {
+                var p = OPDLockScreenKeyboardPolicy()
+                p.touch(point, screen)
+                check(p.evaluate(inputs()).isVisible == inside, "\(point) on \(screen.size)")
+            }
+        }
+    }
+
+    private static func testRotationWhileVisible() {
         var p = OPDLockScreenKeyboardPolicy()
-        p.noteUserTouch(insideKeyboard: false)
+        p.touch(field(portrait), portrait)
+        p.touch(field(landscape), landscape, keyboard: keyboardFrame(landscape))
+        check(p.evaluate(inputs()) == shown, "the field is looked up on the rotated screen")
+        p.touch(CGPoint(x: 420, y: 60), landscape, keyboard: keyboardFrame(landscape))
+        check(p.evaluate(inputs()) == raised, "its place on the portrait screen means nothing any more")
+    }
+
+    private static func testDismissKey() {
+        var p = OPDLockScreenKeyboardPolicy()
+        p.touch(field(portrait), portrait)
+        p.touch(CGPoint(x: 800, y: 230), portrait, keyboard: keyboardFrame(portrait))
         p.noteManualDismiss()
         check(p.evaluate(inputs()) == raised, "dismiss hides")
-        p.noteUserTouch(insideKeyboard: true)
-        check(p.evaluate(inputs()) == raised, "lifting the finger off the dismiss key does not reopen")
-        p.noteUserTouch(insideKeyboard: false)
-        check(p.evaluate(inputs()) == shown, "tap outside brings it back")
+        p.touch(field(portrait), portrait)
+        check(p.evaluate(inputs()) == shown, "the field brings it back")
+    }
+
+    private static func testToggleGesture() {
+        var p = OPDLockScreenKeyboardPolicy()
+        let away = CGPoint(x: 100, y: 900)
+        p.touch(away, portrait)
+        p.noteToggle(isVisible: false)
+        check(p.evaluate(inputs()) == shown, "five fingers show it from anywhere")
+        p.touch(away, portrait, keyboard: keyboardFrame(portrait))
+        p.noteToggle(isVisible: true)
+        check(p.evaluate(inputs()) == raised, "the first finger outside must not turn hiding into showing")
+    }
+
+    private static func testRejectedPassword() {
+        var p = OPDLockScreenKeyboardPolicy()
+        p.touch(field(portrait), portrait)
+        check(p.evaluate(inputs()) == shown, "visible")
+        check(p.evaluate(inputs(secure: false)) == raised, "hidden while the password is checked")
+        check(p.evaluate(inputs()) == shown, "back for the next attempt without a touch")
     }
 
     private static func testDisplaySleepStartsOver() {
         var p = OPDLockScreenKeyboardPolicy()
-        p.noteUserTouch(insideKeyboard: false)
+        p.touch(field(portrait), portrait)
         check(p.evaluate(inputs()) == shown, "visible")
         check(p.evaluate(inputs(awake: false)) == raised, "hidden while the display is off, still raised")
         check(p.evaluate(inputs()) == raised, "waking shows the clock first")
+        p.touch(field(portrait), portrait)
+        check(p.evaluate(inputs(awake: false)) == raised && p.evaluate(inputs()) == raised, "the touch that wakes the display does not count")
+        p.touch(field(portrait), portrait)
+        check(p.evaluate(inputs(secure: false)) == raised, "the first touch only brings up the field")
+        check(p.evaluate(inputs()) == shown, "and is remembered until the field has focus")
     }
 
     private static func testUnlockStartsOver() {
         var p = OPDLockScreenKeyboardPolicy()
-        p.noteUserTouch(insideKeyboard: false)
-        p.noteManualDismiss()
+        p.touch(field(portrait), portrait)
         check(p.evaluate(inputs(locked: false)) == .inactive, "unlock lowers the keyboard")
-        p.noteUserTouch(insideKeyboard: false)
-        check(p.evaluate(inputs()) == shown, "dismissal does not leak into the next lock")
+        check(p.evaluate(inputs()) == raised, "the next lock starts without it")
     }
 
     private static func testOPDUnlockOwnsLockScreen() {
         var p = OPDLockScreenKeyboardPolicy()
-        p.noteUserTouch(insideKeyboard: false)
+        p.touch(field(portrait), portrait)
         check(p.evaluate(inputs(unlock: true)) == .inactive, "OPDUnlock brings its own keyboard")
     }
 
@@ -152,19 +304,14 @@ struct LockScreenCoreSwiftTest {
     }
 
     private static func testHardwareKeyboard() {
-        var p = OPDLockScreenKeyboardPolicy()
-        p.noteUserTouch(insideKeyboard: false)
-        check(p.evaluate(inputs(hw: true)) == raised, "hardware keyboard silences it")
-        check(p.evaluate(inputs()) == shown, "unplugging brings it back")
-    }
-
-    private static func testLoginWindow() {
-        var p = OPDLockScreenKeyboardPolicy(waitsForTouch: false)
-        check(p.evaluate(inputs()) == shown, "login window asks for a password right away")
-        p.noteManualDismiss()
-        check(p.evaluate(inputs()) == raised, "dismiss works at the login window")
-        p.noteUserTouch(insideKeyboard: false)
-        check(p.evaluate(inputs()) == shown, "tap brings it back")
+        for screen in screens {
+            var p = OPDLockScreenKeyboardPolicy()
+            check(p.evaluate(inputs(hw: true)) == raised && p.evaluate(inputs()) == raised, "unplugging alone shows nothing")
+            p.touch(field(screen), screen)
+            check(p.evaluate(inputs(hw: true)) == raised, "hardware keyboard silences it")
+            check(p.evaluate(inputs()) == shown, "unplugging brings it back")
+            check(p.evaluate(inputs(hw: true)) == raised, "plugging in hides it")
+        }
     }
 
     private static func testPasswordAreaStaysVisible() {
@@ -189,9 +336,9 @@ struct LockScreenCoreSwiftTest {
 
     private static func testNeverVisibleWithoutRaise() {
         for bits in 0..<32 {
-            for waits in [true, false] {
-                var p = OPDLockScreenKeyboardPolicy(waitsForTouch: waits)
-                p.noteUserTouch(insideKeyboard: false)
+            for screen in screens {
+                var p = OPDLockScreenKeyboardPolicy()
+                p.touch(field(screen), screen)
                 let i = inputs(locked: bits & 1 != 0, secure: bits & 2 != 0, unlock: bits & 4 != 0,
                                hw: bits & 8 != 0, awake: bits & 16 != 0)
                 let d = p.evaluate(i)

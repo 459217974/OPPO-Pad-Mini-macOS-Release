@@ -150,7 +150,9 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             isOPDUnlockActive: { [unlockStatus] in unlockStatus.isActive }
         )
         coordinator = c
-        focus.onLockScreenTouch = { [weak c] inside in c?.noteTouch(insideKeyboard: inside) }
+        focus.onLockScreenTouch = { [weak c] point in
+            if let point { c?.noteTouch(at: point) } else { c?.noteTouchEnded() }
+        }
         keyboard.onLockScreenToggle = { [weak c] in c?.toggleRequested() }
         c.start()
     }
