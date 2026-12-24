@@ -296,53 +296,122 @@ static void testWiseRgbLux() {
 
 static void testAutoOrientFailover() {
     // 1. Auto mode + device_orient subscribed but NEVER emitted a valid 0..3 event -> accel takes over immediately!
-    CHECK(shouldPublishAccelOrient(0u, true, false, -1, 0ULL, 1, 1000ULL, 1000ULL),
+    CHECK(shouldPublishAccelOrient(0u, true, false, -1, 0ULL, 1, 1000ULL, 0ULL),
           "auto mode fails over to accel when device_orient never emitted valid orient");
     // 2. Auto mode + device_orient inactive -> accel allowed immediately
-    CHECK(shouldPublishAccelOrient(0u, false, false, -1, 0ULL, 0, 1000ULL, 1000ULL),
+    CHECK(shouldPublishAccelOrient(0u, false, false, -1, 0ULL, 0, 1000ULL, 0ULL),
           "auto mode uses accel when device_orient inactive");
     // 3. Stationary on-change device_orient (last emitted 0 at t=1000, quiet for 10s), then user rotates to 1 at t=11000:
     //    must NOT immediately override device_orient just because the tablet was stationary >2s!
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 11000ULL),
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 0ULL),
           "on-change device_orient idle time does not trigger immediate accel override");
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 12999ULL),
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 1999ULL),
           "auto mode lets device_orient respond during 2s failover window");
     // 4. If device_orient stays silent >= 2s after accel commit, accel fails over 0 -> 1!
-    CHECK(shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 13000ULL),
+    CHECK(shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 2000ULL),
           "auto mode fails over to accel 0 -> 1 when device_orient misses rotation for 2s");
     // 5. Once pubOrient=1, same accelOrient=1 does not re-publish; rotating BACK 1 -> 0 MUST recover!
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 1, 11000ULL, 13100ULL),
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 1, 11000ULL, 2100ULL),
           "no duplicate publish when accelOrient already equals pubOrient");
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 0, 15000ULL, 16500ULL),
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 0, 15000ULL, 1500ULL),
           "rotating back 1 -> 0 waits full failover window before accel takeover");
-    CHECK(shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 0, 15000ULL, 17000ULL),
+    CHECK(shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 0, 15000ULL, 2000ULL),
           "rotating back 1 -> 0 recovers cleanly when compared against pubOrient");
     // 6. If device_orient emitted a newer valid event at/after accelCommitMs, old accel never reverts it
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 2, 16000ULL, 0, 15000ULL, 20000ULL),
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 2, 16000ULL, 0, 15000ULL, 5000ULL),
           "older accel commit never overrides newer device_orient verdict");
     // 7. Explicit mode overrides (1 = do-only, 2 = accel-only) + invalid accel bounds
-    CHECK(!shouldPublishAccelOrient(1u, false, false, -1, 0ULL, 1, 1000ULL, 10000ULL),
+    CHECK(!shouldPublishAccelOrient(1u, false, false, -1, 0ULL, 1, 1000ULL, 9000ULL),
           "do-only mode never publishes accel");
-    CHECK(shouldPublishAccelOrient(2u, true, true, 0, 5000ULL, 1, 5000ULL, 5000ULL),
+    CHECK(shouldPublishAccelOrient(2u, true, true, 0, 5000ULL, 1, 5000ULL, 0ULL),
           "accel-only mode immediately publishes when accelOrient != pubOrient");
-    CHECK(!shouldPublishAccelOrient(2u, true, true, 1, 5000ULL, 1, 5000ULL, 5000ULL),
+    CHECK(!shouldPublishAccelOrient(2u, true, true, 1, 5000ULL, 1, 5000ULL, 0ULL),
           "accel-only mode skips duplicate publish when accelOrient == pubOrient");
-    CHECK(!shouldPublishAccelOrient(2u, false, false, -1, 0ULL, -1, 5000ULL, 5000ULL),
+    CHECK(!shouldPublishAccelOrient(2u, false, false, -1, 0ULL, -1, 5000ULL, 0ULL),
           "invalid accel orient rejected");
-    // 8. Turned to 1 at t=11000, screen off before the failover, screen on at 600000: the direction from before the pause is not
-    //    published at the first sample, device_orient's answer wins, and accel follows if none comes.
-    CHECK(shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 600100ULL),
-          "a commit time from before the pause would publish at the first sample");
-    const uint64_t resumed = accelCommitAfterResume(11000ULL, 1000ULL, 600000ULL);
-    CHECK(resumed == 600000ULL && !shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, resumed, 600100ULL),
-          "resume gives device_orient the full failover window");
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 600050ULL, 1, resumed, 603000ULL),
-          "device_orient's answer after the resume wins");
-    CHECK(shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, resumed, 602000ULL),
-          "accel takes over 2s after the resume when device_orient stays silent");
-    // 9. device_orient had already overruled the accelerometer before the pause: a resume does not bring its direction back.
-    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 12000ULL, 1, accelCommitAfterResume(11000ULL, 12000ULL, 600000ULL), 700000ULL),
-          "a direction that device_orient overruled stays overruled after a resume");
+    // 8. A direction that accel does not show now has been held for 0 ms.
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 0ULL),
+          "auto mode does not publish a direction the tablet has left");
+}
+
+// The filter and the arbitration together, fed at 10 Hz like handleSnsQmiData.
+struct OrientSim {
+    OrientFilterState f;
+    int32_t  pub = 0;
+    uint64_t devMs = 0ULL, commitMs = 0ULL, t = 1000ULL, publishedMs = 0ULL;
+    OrientSim() { orientFilterInit(f); }
+    void feed(int32_t x, int32_t y, int32_t z, uint32_t ms) {
+        for (uint32_t k = 0u; k < ms / 100u; ++k) {
+            t += 100ULL;
+            if (orientFilterUpdateAccel(f, x, y, z, t)) commitMs = t;
+            if (shouldPublishAccelOrient(0u, true, true, pub, devMs, f.currentOrient, commitMs, orientFilterHeldMs(f, t))) {
+                pub = f.currentOrient;
+                publishedMs = t;
+            }
+        }
+    }
+    void devOrient(int32_t q) { pub = q; devMs = t; }
+    void screenOff(uint64_t ms) { t += ms; orientFilterResume(f); }
+};
+
+static void testAutoOrientHeldDirection() {
+    const int32_t g = 9807;
+    {   // Turned on its side and kept there, device_orient silent: accel takes over 2 s after its commit.
+        OrientSim s;
+        s.feed(0, g, 0, 3000u); s.devOrient(0);
+        s.feed(g, 0, 0, 4000u);
+        CHECK(s.pub == 3 && s.publishedMs == s.commitMs + 2000ULL, "a held direction is published after 2 s");
+    }
+    {   // On its side for 0.9 s, then flat: the picture stays. Picked up on its side again, the 2 s start anew.
+        OrientSim s;
+        s.feed(0, g, 0, 3000u); s.devOrient(0);
+        s.feed(g, 0, 0, 900u);
+        CHECK(s.f.currentOrient == 3, "accel committed the side direction");
+        s.feed(0, 0, g, 10000u);
+        CHECK(s.pub == 0, "a tablet laid flat keeps its picture");
+        const uint64_t up = s.t;
+        s.feed(g, 0, 0, 1500u);
+        CHECK(s.pub == 0, "the time before the tablet lay flat does not count");
+        s.feed(g, 0, 0, 1500u);
+        CHECK(s.pub == 3 && s.publishedMs >= up + 2000ULL, "a direction held again is published");
+    }
+    {   // On its side, then between two directions.
+        OrientSim s;
+        s.feed(0, g, 0, 3000u); s.devOrient(0);
+        s.feed(g, 0, 0, 900u);
+        s.feed(6300, 7500, 0, 10000u);
+        CHECK(s.f.currentOrient == 3 && s.pub == 0, "the angle between two directions does not count as held");
+    }
+    {   // On its side, screen off for 600 s, screen on while flat.
+        OrientSim s;
+        s.feed(0, g, 0, 3000u); s.devOrient(0);
+        s.feed(g, 0, 0, 900u);
+        s.screenOff(600000ULL);
+        s.feed(0, 0, g, 10000u);
+        CHECK(s.pub == 0, "a wake while flat does not bring back the direction from before the pause");
+    }
+    {   // On its side, screen off, screen on while still on its side: device_orient gets the full 2 s, then accel follows.
+        OrientSim s;
+        s.feed(0, g, 0, 3000u); s.devOrient(0);
+        s.feed(g, 0, 0, 900u);
+        s.screenOff(600000ULL);
+        const uint64_t on = s.t;
+        s.feed(g, 0, 0, 4000u);
+        CHECK(s.pub == 3 && s.publishedMs == on + 2100ULL, "the time before the pause does not count");
+    }
+    {   // device_orient's answer after the resume wins over the direction committed before the pause.
+        OrientSim s;
+        s.feed(0, g, 0, 3000u); s.devOrient(0);
+        s.feed(g, 0, 0, 900u);
+        s.screenOff(600000ULL);
+        s.feed(g, 0, 0, 100u); s.devOrient(0);
+        s.feed(g, 0, 0, 5000u);
+        CHECK(s.pub == 0, "device_orient's answer after the resume wins");
+        // Flat and back does not make the overruled direction new.
+        s.feed(0, 0, g, 1000u);
+        s.feed(g, 0, 0, 5000u);
+        CHECK(s.pub == 0, "a direction that device_orient overruled stays overruled");
+    }
 }
 
 int main() {
@@ -354,6 +423,7 @@ int main() {
     testOrientDebounceStateMachine();
     testWiseRgbLux();
     testAutoOrientFailover();
+    testAutoOrientHeldDirection();
     if (gFails == 0) {
         std::printf("orient_host_test: ALL 8 SUITES PASS\n");
         return 0;

@@ -59,7 +59,7 @@ int opd2515_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void opd2515_fw_close(void *handle);
 void opd2515_fw_survey(void);
 uint16_t opd2515_adsp_ssctl_event(const char *name, uint32_t event); // Opd2515Sensors.cpp
-uint16_t opd2515_adsp_ssctl_done(void);
+bool     opd2515_adsp_ssctl_answer(uint16_t txn, uint16_t *result, uint16_t *err);
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -957,17 +957,18 @@ void pumpEdgeSends(EdgeState &e) {
             c.count--;
             IOLockUnlock(gClientLock);
         }
+        // A reply waits only while this queue is full, and the main loop pumps a queue with messages every 200 ms, so every waiting
+        // reply gets here. Queuing it wakes this thread for the next pump.
+        if (e.id == OPD_EDGE_ADSP && strcmp(c.name, "IPCRTR") == 0) opd2515_sensors_flush_resume_tx();
         if (e.id == OPD_EDGE_WPSS && strcmp(c.name, "IPCRTR") == 0) {
             // The WPSS sends nothing more on a port until its RESUME_TX arrives, so replies that found the queue full go first.
-            opd2515_rproc::QrtrResumeEntry re = {};
-            while (opd2515_rproc::qrtrResumeQueuePeek(&gWpssResumeQ, &re)) {
+            opd2515_rproc::qrtrResumeQueueFlush(&gWpssResumeQ, [&](const opd2515_rproc::QrtrResumeEntry &re) {
                 uint32_t res[13] = {
                     1u, 7u, 1u, re.dstPort, 0u, 20u, re.srcNode, re.srcPort,
                     7u, 1u, re.dstPort, 0u, 0u
                 };
-                if (qcom_glink_send(&e.glink, c.glink, res, sizeof(res)) != QcomGlinkOk) break;
-                opd2515_rproc::qrtrResumeQueuePop(&gWpssResumeQ);
-            }
+                return qcom_glink_send(&e.glink, c.glink, res, sizeof(res)) == QcomGlinkOk;
+            });
             IOLockLock(gClientLock);
             uint32_t bigLen = gWpssBigTxLen;
             uint8_t *bigBuf = gWpssBigTxBuf;
@@ -3039,8 +3040,10 @@ void ensureSsrRegistered(OpdGlinkEdgeId edge) {
 void announceWpssEvent(uint32_t event) {
     const uint16_t txn = opd2515_adsp_ssctl_event("wpss", event);
     if (txn) pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
-    const bool ok = txn && waitUntil(1000, [&] { return opd2515_adsp_ssctl_done() == txn; });
-    sm8845_usbcon_printf("[rproc] adsp ssctl wpss event %u: %s\r\n", event, ok ? "OK" : "no answer");
+    uint16_t res = 0u, err = 0u;
+    const bool answered = txn && waitUntil(1000, [&] { return opd2515_adsp_ssctl_answer(txn, &res, &err); });
+    sm8845_usbcon_printf("[rproc] adsp ssctl wpss event %u: %s (res=%u err=%u)\r\n", event,
+                         opd2515_rproc::ssctlEventVerdict(answered, res, err), res, err);
 }
 
 void announceWpssDown() {

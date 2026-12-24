@@ -318,6 +318,20 @@ static int run_all() {
         check(qrtrResumeQueuePeek(&q, &e) && e.srcPort == 0x10u, "FIFO peek #1");
         qrtrResumeQueuePop(&q);
         check(qrtrResumeQueuePeek(&q, &e) && e.srcPort == 0x11u && q.count == 3u, "FIFO pop -> #2");
+        // A send queue with room for one message: each flush sends one reply, and one that was not sent stays first.
+        uint32_t room = 1u, sent = 0u, lastPort = 0u;
+        const auto sendOne = [&](const QrtrResumeEntry &r) {
+            if (!room) return false;
+            --room; ++sent; lastPort = r.srcPort;
+            return true;
+        };
+        qrtrResumeQueueFlush(&q, sendOne);
+        check(sent == 1u && lastPort == 0x11u && q.count == 2u, "flush stops when the send queue is full");
+        qrtrResumeQueueFlush(&q, sendOne);
+        check(sent == 1u && q.count == 2u, "flush without room keeps every reply");
+        room = 8u;
+        qrtrResumeQueueFlush(&q, sendOne);
+        check(sent == 3u && lastPort == 0x13u && q.count == 0u, "flush with room sends the rest once");
 
         // HwMon audio & sensor stall detectors (zero false positives when idle/sleeping)
         uint64_t age = 0ULL;
@@ -399,6 +413,8 @@ static int run_all() {
               "QMI SSCTL RESP error code decoded");
         check(!decodeQmiRespResult(ssctlRespOk, sizeof(ssctlRespOk), 0x0021u, &rTxn, &rRes, &rErr),
               "QMI RESP wrong msgId rejected");
+        check(strcmp(ssctlEventVerdict(true, 0u, 0u), "OK") == 0 && strcmp(ssctlEventVerdict(true, 1u, 3u), "REFUSED") == 0 &&
+              strcmp(ssctlEventVerdict(false, 0u, 0u), "no answer") == 0, "an ADSP error is not logged as OK");
     }
 
     return fails;

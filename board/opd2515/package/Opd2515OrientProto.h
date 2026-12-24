@@ -830,6 +830,7 @@ struct OrientFilterState {
     int32_t  currentOrient;     // -1 unknown, or 0..3
     int32_t  candOrient;        // -1 none, or 0..3
     uint64_t candSinceMs;
+    uint64_t heldSinceMs;       // start of the current unbroken stay in currentOrient
     uint32_t seq;
     uint32_t rejectedFlat;
     uint32_t rejectedShake;
@@ -841,6 +842,19 @@ static inline void orientFilterInit(OrientFilterState &st) {
     st.cfg           = defaultOrientFilterConfig();
     st.currentOrient = -1;
     st.candOrient    = -1;
+}
+
+// Call before the accelerometer stream resumes after a pause. The committed direction stays, but no sample from before the pause
+// counts toward the filter or toward the time a direction was held: the tablet may have been turned or laid flat meanwhile.
+static inline void orientFilterResume(OrientFilterState &st) {
+    st.hasFilt    = false;
+    st.candOrient = -1;
+}
+
+// How long the samples have shown currentOrient without a break. 0 while the tablet lies flat, shakes or is between directions.
+static inline uint64_t orientFilterHeldMs(const OrientFilterState &st, uint64_t nowMs) {
+    if (st.currentOrient < 0 || st.candOrient != st.currentOrient || nowMs < st.heldSinceMs) return 0ULL;
+    return nowMs - st.heldSinceMs;
 }
 
 static inline int32_t orientAbs32(int32_t v) { return v < 0 ? -v : v; }
@@ -911,6 +925,7 @@ static inline bool orientFilterUpdateAccel(OrientFilterState &st,
     }
 
     if (cand == st.currentOrient) {
+        if (st.candOrient != cand) st.heldSinceMs = nowMs;
         st.candOrient = cand;
         return false;
     }
@@ -921,6 +936,7 @@ static inline bool orientFilterUpdateAccel(OrientFilterState &st,
         st.candSinceMs = nowMs;
         if (st.currentOrient < 0 && st.cfg.dwellMs == 0u) {
             st.currentOrient = cand;
+            st.heldSinceMs = nowMs;
             st.seq++;
             return true;
         }
@@ -929,6 +945,7 @@ static inline bool orientFilterUpdateAccel(OrientFilterState &st,
 
     if (nowMs >= st.candSinceMs && (nowMs - st.candSinceMs) >= st.cfg.dwellMs) {
         st.currentOrient = cand;
+        st.heldSinceMs = nowMs;
         st.seq++;
         return true;
     }
@@ -969,10 +986,11 @@ static inline int32_t mapDeviceOrientMilli(int32_t valMilli, bool oneBased, uint
 //       * If `device_orient` is inactive or has never emitted a valid 0..3 value yet,
 //         publish accel immediately.
 //       * Otherwise (`device_orient` is on-change and stays silent while stationary),
-//         let `device_orient` lead; fail over to accel only if accel has held a
-//         different `accelOrient != pubOrient` for at least `failoverMs` since
-//         `accelCommitMs` AND `device_orient` has not emitted any newer valid event
-//         at or after `accelCommitMs`.
+//         let `device_orient` lead; fail over to accel only if accel shows a
+//         different `accelOrient != pubOrient` now and has for at least `failoverMs`
+//         without a break (`accelHeldMs`, from orientFilterHeldMs) AND `device_orient`
+//         has not emitted any newer valid event at or after `accelCommitMs`.
+//         A tablet that was turned and then laid flat keeps its picture.
 static inline bool shouldPublishAccelOrient(uint32_t orientSource,
                                             bool devOrientActive,
                                             bool devOrientHasValid,
@@ -980,7 +998,7 @@ static inline bool shouldPublishAccelOrient(uint32_t orientSource,
                                             uint64_t devOrientLastValidMs,
                                             int32_t accelOrient,
                                             uint64_t accelCommitMs,
-                                            uint64_t nowMs,
+                                            uint64_t accelHeldMs,
                                             uint64_t failoverMs = 2000ULL) {
     if (accelOrient < 0 || accelOrient > 3) return false;
     if (accelOrient == pubOrient) return false;
@@ -988,14 +1006,7 @@ static inline bool shouldPublishAccelOrient(uint32_t orientSource,
     if (orientSource != 0u) return false;
     if (!devOrientActive || !devOrientHasValid) return true;
     if (devOrientLastValidMs >= accelCommitMs) return false;
-    return (nowMs >= accelCommitMs && (nowMs - accelCommitMs) >= failoverMs);
-}
-
-// The commit time to use when the streams resume after a pause. A direction that still waits for device_orient waits the full
-// time again: the tablet may have been turned meanwhile, and device_orient answers only after the resume. One that
-// device_orient has already overruled stays overruled.
-static inline uint64_t accelCommitAfterResume(uint64_t accelCommitMs, uint64_t devOrientLastValidMs, uint64_t resumeMs) {
-    return accelCommitMs > devOrientLastValidMs ? resumeMs : accelCommitMs;
+    return accelHeldMs >= failoverMs;
 }
 
 } // namespace opd2515_orient

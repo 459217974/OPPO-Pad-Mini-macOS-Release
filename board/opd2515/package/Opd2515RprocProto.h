@@ -119,6 +119,13 @@ static inline void qrtrResumeQueuePop(QrtrResumeQueue *q) {
     q->count--;
 }
 
+// Sends the queued replies in order until `send(entry)` returns false. An entry leaves the queue only after it was sent.
+template <typename F>
+static inline void qrtrResumeQueueFlush(QrtrResumeQueue *q, F send) {
+    QrtrResumeEntry e = {};
+    while (qrtrResumeQueuePeek(q, &e) && send(e)) qrtrResumeQueuePop(q);
+}
+
 // HwMon stall detection helpers (zero false positives on idle/sleeping systems).
 static constexpr uint64_t kAudioStallThreshMs  = 3000ULL;
 static constexpr uint64_t kSensorStallThreshMs = 5000ULL;
@@ -309,6 +316,11 @@ static inline bool decodeQmiRespResult(const uint8_t *data,
         pos += tl;
     }
     return false;
+}
+
+// The word for the log about a restart message to the ADSP. An answer can still carry an error.
+static inline const char *ssctlEventVerdict(bool answered, uint16_t result, uint16_t err) {
+    return !answered ? "no answer" : (result == 0u && err == 0u) ? "OK" : "REFUSED";
 }
 
 } // namespace opd2515_rproc

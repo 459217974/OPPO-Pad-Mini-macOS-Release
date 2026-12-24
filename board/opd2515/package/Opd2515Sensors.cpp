@@ -346,14 +346,12 @@ static void publishOrient(int32_t orient, const char *srcTag) {
 // them at once would remove an entry that neither has sent. opd2515_glink_send only copies the message into its queue.
 static void flushAdspQrtrResumeQueue() {
     if (!gSns || !gSnsLock || !gSns->ipcrtrChan || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE)) return;
-    opd2515_rproc::QrtrResumeEntry re = {};
     IOLockLock(gSnsLock);
-    while (opd2515_rproc::qrtrResumeQueuePeek(&gSns->qrtrResumeQ, &re)) {
+    opd2515_rproc::qrtrResumeQueueFlush(&gSns->qrtrResumeQ, [](const opd2515_rproc::QrtrResumeEntry &re) {
         uint8_t rtx[52];
         buildQrtrResumeTx(re.srcNode, re.srcPort, re.dstPort, rtx);
-        if (opd2515_glink_send(gSns->ipcrtrChan, rtx, sizeof(rtx)) != 0) break;
-        opd2515_rproc::qrtrResumeQueuePop(&gSns->qrtrResumeQ);
-    }
+        return opd2515_glink_send(gSns->ipcrtrChan, rtx, sizeof(rtx)) == 0;
+    });
     IOLockUnlock(gSnsLock);
 }
 
@@ -559,7 +557,7 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
                                          gSns->devOrientLastValidMs,
                                          gSns->orientFilter.currentOrient,
                                          gSns->accelOrientCommitMs,
-                                         tMs)) {
+                                         orientFilterHeldMs(gSns->orientFilter, tMs))) {
                 publishOrient(gSns->orientFilter.currentOrient, "accel");
             }
         }
@@ -569,11 +567,11 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
 // ---- Restarts of other processors, announced to the ADSP (linux qcom_sysmon.c, SSCTL service version 2) ----
 constexpr uint32_t kSsctlClientPort  = 0x4031u;
 static uint16_t gSsctlTxn = 0u;
-static uint16_t gSsctlDone = 0u; // transaction of the last answer
+static uint64_t gSsctlAnswer = 0u; // the last answer: transaction | result << 16 | error << 32
 
 } // namespace
 
-// Returns the transaction number that opd2515_adsp_ssctl_done() gives once the ADSP answered, or 0.
+// Returns the transaction number to ask opd2515_adsp_ssctl_answer() about, or 0 if the message could not be sent.
 extern "C" uint16_t opd2515_adsp_ssctl_event(const char *name, uint32_t event) {
     if (!gSns) return 0u;
     uint32_t node = 0u, port = 0u;
@@ -588,7 +586,16 @@ extern "C" uint16_t opd2515_adsp_ssctl_event(const char *name, uint32_t event) {
     return len && adspQrtrSendRaw(kQrtrTypeData, kSsctlClientPort, node, port, m, len) == 0 ? txn : 0u;
 }
 
-extern "C" uint16_t opd2515_adsp_ssctl_done(void) { return __atomic_load_n(&gSsctlDone, __ATOMIC_ACQUIRE); }
+// Whether the ADSP answered this transaction, and with which QMI result and error (both 0 for success).
+extern "C" bool opd2515_adsp_ssctl_answer(uint16_t txn, uint16_t *result, uint16_t *err) {
+    const uint64_t a = __atomic_load_n(&gSsctlAnswer, __ATOMIC_ACQUIRE);
+    if (!txn || static_cast<uint16_t>(a) != txn) return false;
+    *result = static_cast<uint16_t>(a >> 16);
+    *err    = static_cast<uint16_t>(a >> 32);
+    return true;
+}
+
+extern "C" void opd2515_sensors_flush_resume_tx(void) { flushAdspQrtrResumeQueue(); }
 
 namespace {
 
@@ -670,8 +677,12 @@ static void adspIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
             handleServlocReq(h.srcNode, h.srcPort, pay, h.size);
         } else if (h.dstPort == kSnsClientPort) {
             handleSnsQmiData(pay, h.size);
-        } else if (h.dstPort == kSsctlClientPort && h.size >= 7u && rdLe16(pay + 3u) == opd2515_rproc::kQmiSsctlSubsysEventReq) {
-            __atomic_store_n(&gSsctlDone, rdLe16(pay + 1u), __ATOMIC_RELEASE);
+        } else if (h.dstPort == kSsctlClientPort) {
+            uint16_t txn = 0u, res = 0u, err = 0u;
+            if (opd2515_rproc::decodeQmiRespResult(pay, h.size, opd2515_rproc::kQmiSsctlSubsysEventReq, &txn, &res, &err)) {
+                __atomic_store_n(&gSsctlAnswer, txn | static_cast<uint64_t>(res) << 16 | static_cast<uint64_t>(err) << 32,
+                                 __ATOMIC_RELEASE);
+            }
         }
     }
 }
@@ -1678,11 +1689,10 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
         }
     } else {
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
-            // Neither stream ran while the screen was off, so both the silence and the wait for device_orient count from here.
-            const uint64_t now = nowMs();
-            __atomic_store_n(&gSns->resumeMs, now, __ATOMIC_RELEASE);
-            __atomic_store_n(&gSns->accelOrientCommitMs,
-                             accelCommitAfterResume(gSns->accelOrientCommitMs, gSns->devOrientLastValidMs, now), __ATOMIC_RELEASE);
+            // Neither stream ran while the screen was off, so the silence counts from here and the accelerometer must show a
+            // direction anew. The accelerometer is still off, so nothing else uses the filter.
+            __atomic_store_n(&gSns->resumeMs, nowMs(), __ATOMIC_RELEASE);
+            orientFilterResume(gSns->orientFilter);
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
             if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {

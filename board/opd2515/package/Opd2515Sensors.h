@@ -20,6 +20,8 @@ uint32_t opd2515_sensors_get_cb_fsr(void);
 void     opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_accel_active,
                                     uint8_t *out_sleeping, uint32_t *out_accel_samples,
                                     uint64_t *out_last_sample_ms, uint32_t *out_resume_drops);
+// Queues the RESUME_TX replies to the ADSP that found the send queue full. The rproc thread calls it when the queue has room.
+void     opd2515_sensors_flush_resume_tx(void);
 
 #ifdef __cplusplus
 }
