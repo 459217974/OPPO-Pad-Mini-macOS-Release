@@ -995,6 +995,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyQuickType   = "KbdQuickTypeEnabled"
     private static let prefKeyQuickPath   = "KbdQuickPathEnabled"
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
+    private static let prefKeyFlick       = "KbdKeyFlickEnabled"
+    private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
+    private static let prefKeySpaceCursor = "KbdSpaceCursorEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     @Published private(set) var isVisible: Bool = false
@@ -1083,6 +1086,27 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(dynamicHitBiasEnabled, forKey: Self.prefKeyHitBias)
             settingDidChange(OPDKeyboardRemote.toggleCommand("hitbias", dynamicHitBiasEnabled))
             keyView.enableDynamicHitBias = dynamicHitBiasEnabled
+        }
+    }
+    @Published var keyFlickEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(keyFlickEnabled, forKey: Self.prefKeyFlick)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("flick", keyFlickEnabled))
+            keyView.keyFlickEnabled = keyFlickEnabled
+        }
+    }
+    @Published var longPressVariantsEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(longPressVariantsEnabled, forKey: Self.prefKeyVariants)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("variants", longPressVariantsEnabled))
+            keyView.longPressVariantsEnabled = longPressVariantsEnabled
+        }
+    }
+    @Published var spaceCursorEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(spaceCursorEnabled, forKey: Self.prefKeySpaceCursor)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("spacecursor", spaceCursorEnabled))
+            keyView.spaceCursorEnabled = spaceCursorEnabled
         }
     }
     @Published var precisionLongPressRightClick: Bool = true {
@@ -1244,6 +1268,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.keySoundEnabled = keySoundEnabled
         keyView.quickPathEnabled = quickPathEnabled
         keyView.enableDynamicHitBias = dynamicHitBiasEnabled
+        keyView.keyFlickEnabled = keyFlickEnabled
+        keyView.longPressVariantsEnabled = longPressVariantsEnabled
+        keyView.spaceCursorEnabled = spaceCursorEnabled
         topBarView.delegate = self
         topBarView.isFloating = floating
         candidateGridView.delegate = self
@@ -1325,7 +1352,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         inputSources.onChange = { [weak self] in
             guard let self else { return }
-            self.keyView.currentSourceName = self.inputSources.currentSourceName
             self.keyView.isChineseActive = self.inputSources.isChineseActive
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
             self.topBarView.isChineseActive = self.inputSources.isChineseActive
@@ -1336,7 +1362,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         }
         inputSources.start()
-        keyView.currentSourceName = inputSources.currentSourceName
         keyView.isChineseActive = inputSources.isChineseActive
         keyView.isCapsLockOn = inputSources.isCapsLockOn
         topBarView.isChineseActive = inputSources.isChineseActive
@@ -1509,6 +1534,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.quickTypeEnabled, status.quickTypeEnabled)
         update(\.quickPathEnabled, status.quickPathEnabled)
         update(\.dynamicHitBiasEnabled, status.dynamicHitBiasEnabled)
+        update(\.keyFlickEnabled, status.keyFlickEnabled)
+        update(\.longPressVariantsEnabled, status.longPressVariantsEnabled)
+        update(\.spaceCursorEnabled, status.spaceCursorEnabled)
         update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
         objectWillChange.send()
         setMirroredVisibility(status.isVisible)
@@ -1569,6 +1597,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             quickTypeEnabled: quickTypeEnabled,
             quickPathEnabled: quickPathEnabled,
             dynamicHitBiasEnabled: dynamicHitBiasEnabled,
+            keyFlickEnabled: keyFlickEnabled,
+            longPressVariantsEnabled: longPressVariantsEnabled,
+            spaceCursorEnabled: spaceCursorEnabled,
             customShortcuts: customShortcuts.map(\.id)
         )
     }
@@ -1607,6 +1638,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeyHitBias) != nil {
             dynamicHitBiasEnabled = ud.bool(forKey: Self.prefKeyHitBias)
+        }
+        if ud.object(forKey: Self.prefKeyFlick) != nil {
+            keyFlickEnabled = ud.bool(forKey: Self.prefKeyFlick)
+        }
+        if ud.object(forKey: Self.prefKeyVariants) != nil {
+            longPressVariantsEnabled = ud.bool(forKey: Self.prefKeyVariants)
+        }
+        if ud.object(forKey: Self.prefKeySpaceCursor) != nil {
+            spaceCursorEnabled = ud.bool(forKey: Self.prefKeySpaceCursor)
         }
         if ud.object(forKey: Self.prefKeyLongPress) != nil {
             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
@@ -1659,6 +1699,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "quickpath:off": quickPathEnabled = false
         case "hitbias:on":    dynamicHitBiasEnabled = true
         case "hitbias:off":   dynamicHitBiasEnabled = false
+        case "flick:on":      keyFlickEnabled = true
+        case "flick:off":     keyFlickEnabled = false
+        case "variants:on":   longPressVariantsEnabled = true
+        case "variants:off":  longPressVariantsEnabled = false
+        case "spacecursor:on":  spaceCursorEnabled = true
+        case "spacecursor:off": spaceCursorEnabled = false
         case "layer:letters": keyView.currentLayer = .letters
         case "layer:numbers": keyView.currentLayer = .numbers
         case "layer:symbols": keyView.currentLayer = .symbols

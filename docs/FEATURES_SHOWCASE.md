@@ -17,7 +17,7 @@
 ### 2. 类 iPadOS 26/27 自动弹出 Liquid Glass 虚拟键盘
 - **零 TCC 内核态 6KRO 硬件键盘注入**：通过私有 HID Report ID `7` 直通 XNU，实现 **0 毫秒延迟 6 键无冲** + 3000 ms 卡键看门狗，即使在密码框（`IsSecureEventInputEnabled`）也能零权限自动弹出与安全输入！
 - **停靠全宽 & 悬浮迷你双形态**：大屏编辑用全宽停靠键盘，多窗口查资料/敲终端切悬浮迷你键盘任意拖放；触控板模式下对键盘 2D 物理矩形做内核级直触分流，键盘外继续触控板、键盘内依然零延迟直触敲字！
-- **生产力神技**：顶部三页快捷键栏（日常编辑 / 终端 `^C ^D ^L ^R Home End` / `F1–F12`）、Key Flicks 上划输入数字符号、Key Callout 放大气泡预览、Carbon TIS 地球键无缝切中英文输入法，以及**任意键长按变身 2D 触控板精准移动文本光标**！
+- **生产力神技**：顶部三页快捷键栏（日常编辑 / 终端 `^C ^D ^L ^R Home End` / `F1–F12`）、Key Callout 放大气泡预览、Carbon TIS 地球键无缝切中英文输入法；另有三项默认关闭的触屏操作，可在设置里单独打开：按键下滑输入角标符号、长按按键选择变体字符、按住空格滑动移动光标。
 
 ![停靠态虚拟键盘](../assets/screenshots/04-ipados-keyboard-docked.png)
 ![悬浮迷你虚拟键盘](../assets/screenshots/05-ipados-keyboard-floating.png)

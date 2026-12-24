@@ -78,6 +78,8 @@ public enum OPDEngineAction: Equatable, Sendable {
 public struct OPDEngineConfig: Equatable, Sendable {
     public var touchCentroidYBiasPt: CGFloat = 2.5
     public var dynamicHitExpansionPt: CGFloat = 4.5
+    /// Default OFF: a finger that slips down while typing would turn a letter into a symbol.
+    public var enableKeyFlick: Bool = false
     /// Key Flick thresholds (HI spec: 14–18 pt short travel, ±35° wide angle: 1/tan(35°) ≈ 1.428)
     public var flickPreviewDyPt: CGFloat = 9.0
     public var flickCommitDyPt: CGFloat = 16.0
@@ -86,7 +88,11 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var doubleSpacePeriodMaxGapSec: Double = 0.42
     public var backspaceWordAccelDelaySec: Double = 1.05
     public var backspaceSwipeWordStepPt: CGFloat = 32.0
-    public var spaceCursorHoldDelaySec: Double = 0.22
+    /// A finger moves to another letter only after it is this far outside the letter it is on...
+    public var slideRetargetMarginPt: CGFloat = 12.0
+    /// ...and has stayed on the other letter this long. A shorter tap always types the key it landed on.
+    public var slideRetargetDwellSec: Double = 0.20
+    public var spaceCursorHoldDelaySec: Double = 0.40
     public var enableRolloverCommit: Bool = true
     public var enableDoubleSpacePeriod: Bool = true
     public var enableAutoCapitalize: Bool = true
@@ -210,13 +216,19 @@ public final class OPDKeyStrokeStateMachine {
         public var key: OPDEngineKeyRect
         public let downPoint: CGPoint
         public var currentPoint: CGPoint
+        /// Where the finger last settled on a key: `downPoint` until it slides to another letter.
+        public var settledPoint: CGPoint
+        /// The letter the finger has slid to and has not stayed on long enough.
+        public var slideCandidate: OPDEngineKeyRect?
+        public var slideCandidateSince: Double = 0
+        public var didRetarget: Bool = false
         public let downTime: Double
         public var committed: Bool = false
         public var cancelledByGesture: Bool = false
         public var previewingFlick: Bool = false
         public var committedFlick: Bool = false
-        public var swipeDeleteAccumX: CGFloat = 0
-        public var swipeDeleteLastX: CGFloat = 0
+        /// Rightmost point since the last word deleted by a swipe.
+        public var swipeDeleteAnchorX: CGFloat = 0
         public var didSwipeDelete: Bool = false
     }
 
@@ -324,9 +336,12 @@ public final class OPDKeyStrokeStateMachine {
                 .map { $0.touchID }
             for eid in earlierIDs {
                 if var prev = activeTouches[eid] {
+                    trackSlide(&prev, to: prev.currentPoint, timestamp: timestamp, keys: keys)
                     prev.committed = true
+                    prev.previewingFlick = false
                     activeTouches[eid] = prev
-                    actions.append(contentsOf: commitKey(prev.key, isFlick: prev.previewingFlick, timestamp: timestamp))
+                    let flicked = isFlick(prev, at: prev.currentPoint, timestamp: timestamp)
+                    actions.append(contentsOf: commitKey(prev.key, isFlick: flicked, timestamp: timestamp))
                 }
             }
         }
@@ -338,8 +353,9 @@ public final class OPDKeyStrokeStateMachine {
             key: hit,
             downPoint: point,
             currentPoint: point,
+            settledPoint: point,
             downTime: timestamp,
-            swipeDeleteLastX: point.x
+            swipeDeleteAnchorX: point.x
         )
         if hit.isBackspace {
             touch.committed = true
@@ -358,7 +374,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     /// Touch-Move: tracks Key Flick preview/commit (14-18 pt, ±35°), backspace left-swipe
-    /// batch word delete, and gentle horizontal slide-correction before commit.
+    /// batch word delete, and sliding to another letter before commit.
     public func handleTouchMove(
         touchID: Int,
         point: CGPoint,
@@ -373,12 +389,12 @@ public final class OPDKeyStrokeStateMachine {
         // Backspace left-swipe batch word deletion (stay char-level in password fields because
         // macOS NSSecureTextField ignores Option+Backspace word-boundary deletion).
         if t.key.isBackspace && !t.cancelledByGesture {
-            let stepDx = point.x - t.swipeDeleteLastX
-            t.swipeDeleteLastX = point.x
-            if stepDx < 0 && abs(point.y - t.downPoint.y) < 36.0 {
-                t.swipeDeleteAccumX += -stepDx
-                while t.swipeDeleteAccumX >= config.backspaceSwipeWordStepPt {
-                    t.swipeDeleteAccumX -= config.backspaceSwipeWordStepPt
+            // Measured as net travel: a finger resting on the key trembles by a point or so, and those
+            // steps must not add up to a swipe.
+            t.swipeDeleteAnchorX = max(t.swipeDeleteAnchorX, point.x)
+            if abs(point.y - t.downPoint.y) < 36.0 {
+                while t.swipeDeleteAnchorX - point.x >= config.backspaceSwipeWordStepPt {
+                    t.swipeDeleteAnchorX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true
                     backspaceHoldStart = nil // pause auto-repeat while actively swiping
                     if isPasswordField {
@@ -397,29 +413,20 @@ public final class OPDKeyStrokeStateMachine {
         if !t.committed && !t.cancelledByGesture {
             let dx = point.x - t.downPoint.x
             let dy = point.y - t.downPoint.y
-            let dt = timestamp - t.downTime
-            if t.key.flickChar != nil {
-                let absDx = abs(dx)
-                let verticalOK = dy >= absDx * config.flickMinVerticalRatio
-                if dy >= config.flickCommitDyPt && verticalOK && dt <= config.flickMaxDurationSec {
-                    t.previewingFlick = true
-                    if allowFlickCommitOnMove {
-                        t.committedFlick = true
-                        t.committed = true
-                        actions.append(contentsOf: commitKey(t.key, isFlick: true, timestamp: timestamp))
-                    }
-                } else if dy >= config.flickPreviewDyPt && dy >= absDx * (config.flickMinVerticalRatio * 0.82) {
-                    t.previewingFlick = true
-                } else if dy < config.flickPreviewDyPt - 2.0 {
-                    t.previewingFlick = false
+            if isFlick(t, at: point, timestamp: timestamp) {
+                t.previewingFlick = true
+                if allowFlickCommitOnMove {
+                    t.committedFlick = true
+                    t.committed = true
+                    actions.append(contentsOf: commitKey(t.key, isFlick: true, timestamp: timestamp))
                 }
+            } else if canFlick(t, timestamp: timestamp) && dy >= config.flickPreviewDyPt && dy >= abs(dx) * (config.flickMinVerticalRatio * 0.82) {
+                t.previewingFlick = true
+            } else if !canFlick(t, timestamp: timestamp) || dy < config.flickPreviewDyPt - 2.0 {
+                t.previewingFlick = false
             }
-            // Slide-correction (re-target key while sliding gently horizontally before commit)
-            if !t.committed && !t.previewingFlick && abs(dy) < config.flickPreviewDyPt && t.key.isLetter {
-                if let rehit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
-                   rehit.isLetter && rehit.id != t.key.id {
-                    t.key = rehit
-                }
+            if !t.committed && !t.previewingFlick {
+                trackSlide(&t, to: point, timestamp: timestamp, keys: keys)
             }
         }
 
@@ -427,14 +434,47 @@ public final class OPDKeyStrokeStateMachine {
         return actions
     }
 
-    /// Touch-Up: commits uncommitted touch (with touch-up retest & slide-off cancel) and clears state.
+    private func canFlick(_ t: ActiveTouch, timestamp: Double) -> Bool {
+        config.enableKeyFlick && t.key.flickChar != nil && !t.didRetarget && timestamp - t.downTime <= config.flickMaxDurationSec
+    }
+
+    /// The one rule for a flick, whether it ends in a move, a lift, or the next finger landing.
+    private func isFlick(_ t: ActiveTouch, at point: CGPoint, timestamp: Double) -> Bool {
+        let dx = point.x - t.downPoint.x
+        let dy = point.y - t.downPoint.y
+        return canFlick(t, timestamp: timestamp) && dy >= config.flickCommitDyPt && dy >= abs(dx) * config.flickMinVerticalRatio
+    }
+
+    /// Moves the touch to another letter once the finger is clearly off its own and has stayed there.
+    private func trackSlide(_ t: inout ActiveTouch, to point: CGPoint, timestamp: Double, keys: [OPDEngineKeyRect]) {
+        let margin = config.slideRetargetMarginPt
+        guard t.key.isLetter,
+              !t.key.hitFrame.insetBy(dx: -margin, dy: -margin).contains(point),
+              let hit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
+              hit.isLetter, hit.id != t.key.id
+        else {
+            t.slideCandidate = nil
+            return
+        }
+        if t.slideCandidate?.id != hit.id {
+            t.slideCandidate = hit
+            t.slideCandidateSince = timestamp
+        } else if timestamp - t.slideCandidateSince >= config.slideRetargetDwellSec {
+            t.key = hit
+            t.settledPoint = point
+            t.didRetarget = true
+            t.slideCandidate = nil
+        }
+    }
+
+    /// Touch-Up: commits an uncommitted touch (or cancels it after a long slide) and clears state.
     public func handleTouchUp(
         touchID: Int,
         point: CGPoint,
         timestamp: Double,
         keys: [OPDEngineKeyRect]
     ) -> [OPDEngineAction] {
-        guard let t = activeTouches.removeValue(forKey: touchID) else { return [] }
+        guard var t = activeTouches.removeValue(forKey: touchID) else { return [] }
         if t.key.isBackspace {
             backspaceHoldStart = nil
             return []
@@ -443,30 +483,15 @@ public final class OPDKeyStrokeStateMachine {
             return []
         }
 
-        let dx = point.x - t.downPoint.x
-        let dy = point.y - t.downPoint.y
-        let dt = timestamp - t.downTime
-        let isFlick = (t.key.flickChar != nil) &&
-                      (dy >= config.flickCommitDyPt || (t.previewingFlick && dy >= config.flickPreviewDyPt + 3.0)) &&
-                      dy >= abs(dx) * (config.flickMinVerticalRatio * 0.85) &&
-                      dt <= config.flickMaxDurationSec + 0.14
-
-        // If finger slid far outside the entire keyplane (e.g. > 58 pt from any key), treat as cancel!
-        if !isFlick && !t.key.isSpace {
-            let distFromDown = hypot(dx, dy)
-            if distFromDown > 78.0 {
+        let flicked = isFlick(t, at: point, timestamp: timestamp)
+        if !flicked {
+            trackSlide(&t, to: point, timestamp: timestamp, keys: keys)
+            // A finger that ends far from its key has left it on purpose: treat as cancel.
+            if !t.key.isSpace && hypot(point.x - t.settledPoint.x, point.y - t.settledPoint.y) > 78.0 {
                 return []
             }
         }
-
-        var finalKey = t.key
-        if !isFlick && t.key.isLetter && hypot(dx, dy) > 8.0 && hypot(dx, dy) < 46.0 {
-            if let rehit = OPDDynamicHitTester.hitTest(point: point, keys: keys, recentContext: typedBuffer, config: config),
-               rehit.isLetter {
-                finalKey = rehit
-            }
-        }
-        return commitKey(finalKey, isFlick: isFlick, timestamp: timestamp)
+        return commitKey(t.key, isFlick: flicked, timestamp: timestamp)
     }
 
     /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay

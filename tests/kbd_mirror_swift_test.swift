@@ -48,6 +48,7 @@ struct KeyboardMirrorTest {
         var visibility: [Bool] = []
         kbd.onVisibilityChanged = { visibility.append($0) }
         hid.calls = 0
+        check(!kbd.keyFlickEnabled && !kbd.longPressVariantsEnabled && !kbd.spaceCursorEnabled, "touch gestures are off by default")
 
         kbd.beginMirroring { sent.append($0) }
         check(sent == ["status:publish"], "asks for the current state: \(sent)")
@@ -63,8 +64,12 @@ struct KeyboardMirrorTest {
         kbd.themeMode = .system
         kbd.themeMode = .dark
         kbd.showEdgeCapsule = true
+        kbd.keyFlickEnabled = true
+        kbd.longPressVariantsEnabled = true
+        kbd.spaceCursorEnabled = true
         kbd.customShortcuts = [OPDCustomShortcut.presets[3], OPDCustomShortcut.presets[4], OPDCustomShortcut.presets[5]]
-        check(sent == ["sound:off", "split", "landscape:pro", "theme:auto", "theme:dark", "capsule:on", "shortcuts:reload,back,forward"],
+        check(sent == ["sound:off", "split", "landscape:pro", "theme:auto", "theme:dark", "capsule:on",
+                       "flick:on", "variants:on", "spacecursor:on", "shortcuts:reload,back,forward"],
               "settings go out as commands: \(sent)")
 
         sent = []
@@ -72,11 +77,12 @@ struct KeyboardMirrorTest {
             isVisible: true, frames: [.init(CGRect(x: 0, y: 0, width: 600, height: 300))], isAccessibilityTrusted: true,
             presentationMode: 0, landscapeLayoutStyle: 0, themeMode: 1, showEdgeCapsule: false, autoPopupEnabled: false,
             doubleTapToShowEnabled: false, silenceOnExternalKeyboard: false, keySoundEnabled: true, quickTypeEnabled: false,
-            quickPathEnabled: true, dynamicHitBiasEnabled: true, customShortcuts: ["quit", "unknown"])
+            quickPathEnabled: true, dynamicHitBiasEnabled: true, keyFlickEnabled: false,
+            longPressVariantsEnabled: true, spaceCursorEnabled: false, customShortcuts: ["quit", "unknown"])
         kbd.applyMirroredStatus(status)
         check(sent.isEmpty, "reported settings are not sent back: \(sent)")
         check(kbd.presentationMode == .docked && kbd.themeMode == .light && kbd.keySoundEnabled && !kbd.autoPopupEnabled
-              && kbd.quickPathEnabled, "settings follow the report")
+              && kbd.quickPathEnabled && !kbd.keyFlickEnabled && kbd.longPressVariantsEnabled && !kbd.spaceCursorEnabled, "settings follow the report")
         check(kbd.customShortcuts.map(\.id) == ["reload", "back", "forward"], "unknown shortcut slots are ignored")
         check(kbd.isVisible && visibility == [true] && kbd.isAccessibilityTrusted, "state follows the report")
         check(kbd.containsScreenPoint(NSPoint(x: 10, y: 10)) && !kbd.containsScreenPoint(NSPoint(x: 10, y: 400)), "reported frames")
@@ -95,6 +101,10 @@ struct KeyboardMirrorTest {
         kbd.keySoundEnabled = false
         kbd.applyMirroredStatus(status)
         check(sent.isEmpty && !kbd.isVisible, "a late report has no effect")
+
+        let relaunched = OPDKeyboardController(bridge: hid)
+        check(!relaunched.keyFlickEnabled && relaunched.longPressVariantsEnabled && !relaunched.spaceCursorEnabled,
+              "touch gesture settings survive a relaunch")
 
         if failures > 0 { exit(1) }
         print("PASS: kbd_mirror_swift_test")

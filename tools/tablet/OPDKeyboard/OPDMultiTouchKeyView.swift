@@ -174,7 +174,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(isLockScreen ? 1 : 0)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(keyFlickEnabled ? 1 : 0)|\(cells.count)|\(isLockScreen ? 1 : 0)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -280,6 +280,20 @@ final class OPDMultiTouchKeyView: NSView {
     var enableDynamicHitBias: Bool = false {
         didSet { stateMachine.config.enableDynamicHitBias = enableDynamicHitBias }
     }
+    /// Touch-only gestures, each default OFF: a physical keyboard has none of them.
+    /// Flicking a key down types the symbol in its corner; the corner symbols show only while this is on.
+    var keyFlickEnabled: Bool = false {
+        didSet {
+            guard oldValue != keyFlickEnabled else { return }
+            stateMachine.config.enableKeyFlick = keyFlickEnabled
+            invalidateKeyplaneCache()
+            needsDisplay = true
+        }
+    }
+    /// Holding a key opens its accents and symbols.
+    var longPressVariantsEnabled: Bool = false
+    /// Holding the space bar and sliding moves the text cursor.
+    var spaceCursorEnabled: Bool = false
     var enableDoubleSpacePeriod: Bool = true {
         didSet { stateMachine.config.enableDoubleSpacePeriod = enableDoubleSpacePeriod }
     }
@@ -307,14 +321,6 @@ final class OPDMultiTouchKeyView: NSView {
                     invalidateKeyplaneCache()
                 }
                 rebuildLayout()
-            }
-        }
-    }
-    var currentSourceName: String = "English" {
-        didSet {
-            if oldValue != currentSourceName {
-                invalidateKeyplaneCache()
-                needsDisplay = true
             }
         }
     }
@@ -410,6 +416,7 @@ final class OPDMultiTouchKeyView: NSView {
         var isShowingVariants: Bool
         var variantIndex: Int
         var didBulkSwipeDelete: Bool
+        var repeatCount: Int
         var longPressWork: DispatchWorkItem?
         var repeatTimer: Timer?
     }
@@ -829,9 +836,14 @@ final class OPDMultiTouchKeyView: NSView {
         handleContactUp(id: mouseID, cancelled: false)
     }
 
+    /// Key identities of a password never reach the log file.
+    private var logsTouches: Bool { debugTouchLogging && inputContextKind != .password }
+
     // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
 
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
+        // A key pressed before the cursor has moved is typing over a slow space, not text selection.
+        if cursorTrackpadActive && cursorStepsEmitted == 0 { leaveCursorTrackpadMode() }
         if cursorTrackpadActive {
             cursorSelectingText = true
             cursorSelectFingerID = id
@@ -856,8 +868,7 @@ final class OPDMultiTouchKeyView: NSView {
             soundEngine.play(.modifier)
         }
 
-        // Key identities of a password never reach the log file.
-        if debugTouchLogging && inputContextKind != .password {
+        if logsTouches {
             opdKbdPerfLog(String(format: "[kbd-touch] down src=%@ key=%@ pt=(%.1f,%.1f) active=%d",
                                  source, cell.spec.id, pt.x, pt.y, contacts.count + 1))
         }
@@ -905,6 +916,7 @@ final class OPDMultiTouchKeyView: NSView {
             isShowingVariants: false,
             variantIndex: 0,
             didBulkSwipeDelete: false,
+            repeatCount: 0,
             longPressWork: nil,
             repeatTimer: nil
         )
@@ -940,7 +952,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
 
                 // Long-press variants (440 ms stationary hold) — ZERO Backspace hack!
-                if !variants.isEmpty {
+                if longPressVariantsEnabled && !variants.isEmpty {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, var c = self.contacts[id], !c.didFlick, !c.isCursorDrag else { return }
                         // Only open variants if not already rollover-committed
@@ -965,7 +977,7 @@ final class OPDMultiTouchKeyView: NSView {
             let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
             contacts[id] = contact
             dispatchEngineActions(actions, now: now)
-            // 220 ms long-press enters 2D cursor trackpad
+            guard spaceCursorEnabled else { break }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let c = self.contacts[id], !c.isCursorDrag else { return }
                 if self.stateMachine.activeTouches[c.numericID]?.committed == true { return }
@@ -1177,14 +1189,8 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
 
-        // 5. Spacebar early horizontal glide -> 2D cursor trackpad
-        if c.spec.role == .space, contacts.count == 1 {
-            let elapsed = now - c.downTime
-            if elapsed >= 0.18 && abs(rawDx) >= 14 && abs(rawDx) > abs(rawDy) * 1.25 {
-                contacts[id] = c
-                enterCursorTrackpadMode(id: id)
-                return
-            }
+        // 5. A finger leaving the space bar vertically is not reaching for the cursor
+        if c.spec.role == .space {
             if abs(rawDy) > 30 {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
@@ -1193,7 +1199,7 @@ final class OPDMultiTouchKeyView: NSView {
             return
         }
 
-        // 6. Delegate move to OPDKeyStrokeStateMachine (Key Flicks, Backspace swipe-delete, slide-correction)
+        // 6. Delegate move to OPDKeyStrokeStateMachine (Key Flicks, Backspace swipe-delete, sliding to another letter)
         if case .backspace = c.spec.role {
             let actions = stateMachine.handleTouchMove(touchID: c.numericID, point: pt, timestamp: now, keys: engineKeyRects)
             if !actions.isEmpty {
@@ -1207,6 +1213,9 @@ final class OPDMultiTouchKeyView: NSView {
                 delegate?.keyboardViewDidBulkDelete()
                 return
             }
+            // The key repeats for as long as the finger is down, wherever on it the finger rolls.
+            contacts[id] = c
+            return
         } else if case .character = c.spec.role {
             let wasPreviewing = c.isPreviewingFlick
             let prevKeyID = c.keyID
@@ -1217,6 +1226,9 @@ final class OPDMultiTouchKeyView: NSView {
                     c.didFlick = true
                     c.longPressWork?.cancel()
                     c.longPressWork = nil
+                }
+                if let candidate = smTouch.slideCandidate, smTouch.slideCandidateSince == now {
+                    recheckSlide(id: id, candidateID: candidate.id)
                 }
                 if smTouch.key.id != prevKeyID, let newCell = cellByID[smTouch.key.id] {
                     let oldFrame = c.cellFrame
@@ -1256,6 +1268,15 @@ final class OPDMultiTouchKeyView: NSView {
         contacts[id] = c
     }
 
+    /// A finger that stops on another letter may send no further moves, so the dwell is checked once more.
+    private func recheckSlide(id: TouchContactID, candidateID: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + stateMachine.config.slideRetargetDwellSec + 0.005) { [weak self] in
+            guard let self, let c = self.contacts[id],
+                  self.stateMachine.activeTouches[c.numericID]?.slideCandidate?.id == candidateID else { return }
+            self.handleContactMove(id: id, to: c.currentPoint)
+        }
+    }
+
     private func handleContactUp(id: TouchContactID, cancelled: Bool) {
         if cursorSelectFingerID == id {
             cursorSelectFingerID = nil
@@ -1289,10 +1310,20 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
 
+        // Lifting without having moved the cursor is a slow press of the space bar.
+        if !cancelled, cursorTrackpadActive, cursorStepsEmitted == 0, contacts[id]?.isCursorDrag == true {
+            leaveCursorTrackpadMode()
+        }
+
         guard let c = contacts.removeValue(forKey: id) else { return }
         let now = CACurrentMediaTime()
         c.longPressWork?.cancel()
         c.repeatTimer?.invalidate()
+        if logsTouches {
+            opdKbdPerfLog(String(format: "[kbd-touch] up key=%@ from=(%.1f,%.1f) to=(%.1f,%.1f) held=%.3f cancelled=%d repeats=%d swipeDelete=%d",
+                                 c.keyID, c.startPoint.x, c.startPoint.y, c.currentPoint.x, c.currentPoint.y,
+                                 now - c.downTime, cancelled ? 1 : 0, c.repeatCount, c.didBulkSwipeDelete ? 1 : 0))
+        }
 
         if c.isCursorDrag {
             stateMachine.handleTouchCancel(touchID: c.numericID)
@@ -1411,6 +1442,7 @@ final class OPDMultiTouchKeyView: NSView {
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
                 contextDirty = true
+                if logsTouches { opdKbdPerfLog("[kbd-touch] emit key=\(keyID) flick=\(isFlick ? 1 : 0)") }
 
             case .emitSpace:
                 enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.space)
@@ -1470,12 +1502,20 @@ final class OPDMultiTouchKeyView: NSView {
         c.cursorAccumX = 0
         c.cursorAccumY = 0
         contacts[id] = c
-        stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
         hideCalloutImmediately()
         cursorTrackpadActive = true
         cursorLastDir = 0
         cursorStepsEmitted = 0
         soundEngine.play(.modifier)
+        syncAllLayersNow()
+    }
+
+    /// Leaves a cursor mode that has not moved the cursor. The space bar goes back to being an
+    /// ordinary held key, so its space is typed by the lift or by the next key.
+    private func leaveCursorTrackpadMode() {
+        for (id, c) in contacts where c.isCursorDrag { contacts[id]?.isCursorDrag = false }
+        cursorTrackpadActive = false
+        cursorLastDir = 0
         syncAllLayersNow()
     }
 
@@ -1485,13 +1525,14 @@ final class OPDMultiTouchKeyView: NSView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.contacts[id] != nil else { return }
             var wordTickToggle = false
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.055, repeats: true) { [weak self] t in
+            let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
                     guard let self, self.contacts[id] != nil else {
                         t.invalidate()
                         return
                     }
                     let now = CACurrentMediaTime()
+                    self.contacts[id]?.repeatCount += 1
                     let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now)
                     if case .emitBackspace(let wordLevel) = act, wordLevel {
                         wordTickToggle.toggle()
@@ -1504,6 +1545,8 @@ final class OPDMultiTouchKeyView: NSView {
                     }
                 }
             }
+            // Common modes: the key keeps repeating while AppKit tracks an event.
+            RunLoop.main.add(timer, forMode: .common)
             self.contacts[id]?.repeatTimer = timer
         }
         contacts[id]?.longPressWork = work
@@ -1513,7 +1556,7 @@ final class OPDMultiTouchKeyView: NSView {
     private func scheduleGenericRepeat(for id: TouchContactID, usage: UInt8) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.contacts[id] != nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] t in
+            let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
                     guard let self, self.contacts[id] != nil else {
                         t.invalidate()
@@ -1522,6 +1565,8 @@ final class OPDMultiTouchKeyView: NSView {
                     self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: usage)
                 }
             }
+            // Common modes: the key keeps repeating while AppKit tracks an event.
+            RunLoop.main.add(timer, forMode: .common)
             self.contacts[id]?.repeatTimer = timer
         }
         contacts[id]?.longPressWork = work
@@ -2057,7 +2102,8 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         switch cell.spec.role {
-        case .character(_, _, let label, let shiftedLabel, let flickLabel, _, _, _):
+        case .character(_, _, let label, let shiftedLabel, let keyFlickLabel, _, _, _):
+            let flickLabel = keyFlickEnabled ? keyFlickLabel : nil
             let mainText = shiftEngaged ? (shiftedLabel ?? label.uppercased()) : label
             if isFlicking, let fl = flickLabel, !fl.isEmpty {
                 // HI spec: when flick reaches threshold, primary shifts up & fades, secondary centers & enlarges!
@@ -2087,8 +2133,8 @@ final class OPDMultiTouchKeyView: NSView {
             }
 
         case .space:
-            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
-            drawCenteredText(currentSourceName, in: gr, font: font, color: secColor)
+            // Blank like the key of a physical keyboard; the menu bar shows the input source.
+            break
 
         case .enter:
             if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, gr.width >= 58 {

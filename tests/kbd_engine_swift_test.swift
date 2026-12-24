@@ -267,6 +267,8 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
 
 func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     let sm = OPDKeyStrokeStateMachine()
+    check(!sm.config.enableKeyFlick, "Key Flick must be off by default")
+    sm.config.enableKeyFlick = true
     // 1. Downward flick on 'q' -> '1' (16 pt, ±35°, zero Backspace hack!)
     let qPt = centerOf("q", in: keys)
     let a0 = sm.handleTouchDown(touchID: 10, point: qPt, timestamp: 1.0, keys: keys)
@@ -289,6 +291,16 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     check(sw1 == [.emitBackspace(wordLevel: true)], "Backspace left-swipe must emit word-level delete, got \(sw1)")
     _ = sm.handleTouchUp(touchID: 15, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 3.12, keys: keys)
 
+    // A finger resting on Backspace trembles; two seconds of it must not add up to a swipe.
+    _ = sm.handleTouchDown(touchID: 16, point: bsPt, timestamp: 4.0, keys: keys)
+    for i in 1...240 {
+        let acts = sm.handleTouchMove(touchID: 16, point: CGPoint(x: bsPt.x + (i % 2 == 0 ? 0.4 : -0.4), y: bsPt.y),
+                                      timestamp: 4.0 + Double(i) / 120, keys: keys)
+        check(acts.isEmpty, "Resting tremble swiped a word away at move \(i): \(acts)")
+    }
+    check(sm.handleBackspaceRepeatTick(timestamp: 6.0) == .emitBackspace(wordLevel: true), "Tremble must not reset the hold")
+    _ = sm.handleTouchUp(touchID: 16, point: bsPt, timestamp: 6.1, keys: keys)
+
     // 4. Modifier 3-state tracker
     var mt = OPDModifierTracker()
     check(mt.toggleTap(bit: 0x08, timestamp: 1.0) == .oneShot, "1st tap -> oneShot")
@@ -296,6 +308,51 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     check(mt.toggleTap(bit: 0x08, timestamp: 2.0) == .off, "3rd tap -> off")
     _ = mt.toggleTap(bit: 0x02, timestamp: 3.0)
     check(mt.consumeOneShots() && mt.state(for: 0x02) == .off, "consumeOneShots must clear oneShot")
+}
+
+/// A tap types the key it landed on, however the finger rolls; only a deliberate slide changes it.
+func testSlideToAnotherLetter(_ keys: [OPDEngineKeyRect]) {
+    let g = keys.first { $0.id == "g" }!.hitFrame
+    let landed = CGPoint(x: g.maxX - 4, y: g.midY)
+    func typed(_ path: [(dx: CGFloat, dy: CGFloat, t: Double)], next: Bool = false, flick: Bool = false) -> [String] {
+        let sm = OPDKeyStrokeStateMachine()
+        sm.config.enableKeyFlick = flick
+        var out = sm.handleTouchDown(touchID: 1, point: landed, timestamp: 1, keys: keys)
+        for p in path.dropLast() {
+            out += sm.handleTouchMove(touchID: 1, point: CGPoint(x: landed.x + p.dx, y: landed.y + p.dy), timestamp: 1 + p.t, keys: keys)
+        }
+        let last = path.last!
+        let end = CGPoint(x: landed.x + last.dx, y: landed.y + last.dy)
+        if next {
+            out += sm.handleTouchMove(touchID: 1, point: end, timestamp: 1 + last.t, keys: keys)
+            out += sm.handleTouchDown(touchID: 2, point: centerOf("space", in: keys), timestamp: 1 + last.t, keys: keys)
+        }
+        out += sm.handleTouchUp(touchID: 1, point: end, timestamp: 1 + last.t, keys: keys)
+        return out.compactMap { if case .emitChar(_, let ch, _, _) = $0 { return ch } else { return nil } }
+    }
+    // 'h' starts 4 pt to the right, 'b'/'v' below, 't'/'y' above.
+    check(typed([(6, 0, 0.05)]) == ["g"], "crossing the gap keeps the key")
+    check(typed([(6, 0, 0.1), (6, 0, 0.9)]) == ["g"], "resting just past the edge keeps the key")
+    check(typed([(30, 0, 0.05), (30, 0, 0.12)]) == ["g"], "a short tap that rolls far keeps the key")
+    check(typed([(4, 45, 0.05), (4, 45, 0.12)]) == ["g"], "a short tap that rolls down a row keeps the key")
+    check(typed([(4, -45, 0.05), (4, -45, 0.12)]) == ["g"], "a short tap that rolls up a row keeps the key")
+    check(typed([(30, 0, 0.05), (30, 0, 0.15), (30, 0, 0.30)]) == ["h"], "a slide that stays on the other key changes it")
+    check(typed([(4, -45, 0.1), (4, -45, 0.5)]) == ["t"] || typed([(4, -45, 0.1), (4, -45, 0.5)]) == ["y"], "sliding works between rows")
+    check(typed([(30, 0, 0.1), (0, 0, 0.2), (30, 0, 0.4), (30, 0, 0.5)]) == ["g"], "the stay is counted from the last arrival")
+    check(typed([(30, 0, 0.1), (0, 0, 0.5)]) == ["g"], "sliding back keeps the key")
+    check(typed([(30, 0, 0.1), (96, 0, 0.4), (96, 0, 0.7)]) == ["j"], "a long deliberate slide types the key it ends on")
+    check(typed([(30, 0, 0.05), (30, 0, 0.10)], next: true) == ["g"], "the next key must not make a roll count as a slide")
+
+    // Downward rolls never type the corner symbol while typing, with the gesture off or on.
+    for dy: CGFloat in [9, 12, 15] {
+        for flick in [false, true] {
+            check(typed([(0, dy, 0.05), (0, dy, 0.08)], next: true, flick: flick) == ["g"], "rollover after a \(dy) pt roll, flick=\(flick)")
+            check(typed([(0, dy, 0.05), (0, dy, 0.08)], flick: flick) == ["g"], "lift after a \(dy) pt roll, flick=\(flick)")
+        }
+    }
+    check(typed([(0, 24, 0.05), (0, 24, 0.08)]) == ["g"], "no flick while the gesture is off")
+    check(typed([(0, 24, 0.05), (0, 24, 0.08)], flick: true) == ["*"], "flick while it is on")
+    check(typed([(0, 12, 0.3), (0, 24, 0.6)], flick: true) == ["g"], "a slow downward roll is not a flick")
 }
 
 func testErgonomicsDoubleSpaceAutoCapAndWordBackspace(_ keys: [OPDEngineKeyRect]) {
@@ -389,10 +446,11 @@ struct KbdEngineSwiftTestMain {
         testChineseTerminalPasswordGuards(keys)
         testShiftInChinese(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
+        testSlideToAnotherLetter(keys)
         testErgonomicsDoubleSpaceAutoCapAndWordBackspace(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (10/10 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (11/11 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + slide to another letter + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

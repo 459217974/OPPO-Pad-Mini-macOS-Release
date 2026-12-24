@@ -84,6 +84,9 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var quickTypeEnabled: Bool
     var quickPathEnabled: Bool
     var dynamicHitBiasEnabled: Bool
+    var keyFlickEnabled: Bool
+    var longPressVariantsEnabled: Bool
+    var spaceCursorEnabled: Bool
     var customShortcuts: [String]
 
     func encoded() -> String? {

@@ -123,7 +123,8 @@ struct KeyboardHandoverTest {
             isVisible: true, frames: [.init(CGRect(x: 6, y: 6, width: 660, height: 336))], isAccessibilityTrusted: false,
             presentationMode: 2, landscapeLayoutStyle: 1, themeMode: 0, showEdgeCapsule: true, autoPopupEnabled: false,
             doubleTapToShowEnabled: true, silenceOnExternalKeyboard: true, keySoundEnabled: false, quickTypeEnabled: true,
-            quickPathEnabled: false, dynamicHitBiasEnabled: false, customShortcuts: ["newtab"])
+            quickPathEnabled: false, dynamicHitBiasEnabled: false, keyFlickEnabled: true,
+            longPressVariantsEnabled: false, spaceCursorEnabled: true, customShortcuts: ["newtab"])
         check(OPDKeyboardStatus.decode(status.encoded()) == status, "status survives the trip")
         check(OPDKeyboardStatus.decode(nil) == nil && OPDKeyboardStatus.decode("{\"isVisible\":true}") == nil, "bad status is dropped")
     }

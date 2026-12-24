@@ -69,6 +69,7 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     var callouts: [(text: String, isFlick: Bool)] = []
     var bulkDeleteCount: Int = 0
     var typedUnicode: [String] = []
+    var variantsShown = 0
     func keyboardViewDidRequestDismiss() {}
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
     func keyboardViewDidRequestGlobeTap() {}
@@ -79,7 +80,7 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     func keyboardViewDidUpdateTypedContext(_ text: String) {}
     func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
     func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
-    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) {}
+    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) { variantsShown += 1 }
     func keyboardViewDidHideVariants() {}
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect) {
         callouts.append((text, isFlick))
@@ -163,7 +164,6 @@ func runAll() {
     keyView.isSplitLayout = false
     keyView.isPortrait = true
     keyView.isChineseActive = true
-    keyView.currentSourceName = "OPD 拼音"
     keyView.inputContextKind = .normal
     topBar.isDarkAppearance = true
     topBar.isFloating = false
@@ -398,11 +398,11 @@ func runAll() {
 
     // G2: Spacebar 2D cursor trackpad trajectory + cached HUD + 2nd-finger selection + warm keyplane reuse
     let spPt = centerOf("space")
+    keyView.spaceCursorEnabled = true
     bridge.sentReports.removeAll()
     keyView.injectSyntheticTouchDown(id: 201, point: spPt)
-    // Wait > 180 ms so early horizontal spacebar glide enters 2D cursor trackpad mode
-    Thread.sleep(forTimeInterval: 0.20)
     keyView.injectSyntheticTouchMove(id: 201, point: NSPoint(x: spPt.x + 22, y: spPt.y))
+    drainRunLoop(timeout: 2.0) { keyView.cursorTrackpadActive }
     check(keyView.cursorTrackpadActive && keyView.isCursorHudVisible, "G2: Spacebar glide failed to enter 2D cursor trackpad")
     let hudMissAfterEnter = keyView.cursorHudCacheMissCount
     // Drag right -> down -> left -> up (first pass populates 4 dir HUD bitmaps)
@@ -431,8 +431,11 @@ func runAll() {
           "G2: exiting cursor trackpad rebuilt already-cached normal keyplane (\(rebuildsBeforeCursorExit) -> \(keyView.keyplaneRebuildCount))")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G2: cursor trackpad invoked full-view draw(_:)!")
     _ = hudMissAfterEnter
+    keyView.spaceCursorEnabled = false
 
     // G3: Key Flick-down trajectory (q -> flick '1') — preview callout + zero-Backspace commit + 0 rebuilds
+    keyView.keyFlickEnabled = true
+    keyView.syncAllLayersNow()
     mockDelegate.callouts.removeAll()
     bridge.sentReports.removeAll()
     let rebuildsBeforeG3 = keyView.keyplaneRebuildCount
@@ -448,6 +451,9 @@ func runAll() {
     check(!g3Usages.contains(OPDHidKey.backspace), "G3: Key Flick must NEVER emit Backspace hack")
     check(keyView.keyplaneRebuildCount == rebuildsBeforeG3, "G3: Key Flick rebuilt keyplane!")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G3: Key Flick invoked full-view draw(_:)!")
+
+    keyView.keyFlickEnabled = false
+    keyView.syncAllLayersNow()
 
     // G4: Backspace left-swipe bulk-delete trajectory
     let bsPt = centerOf("bs")
@@ -596,12 +602,12 @@ func runLockScreenSuite() {
                 }
                 for cell in keyView.cells {
                     switch cell.spec.role {
-                    case .character(let usage, let shifted, _, _, _, let flickUsage, let flickShift, let variants):
+                    // Flicks and long-press variants are off by default, so no character may depend on them.
+                    case .character(let usage, let shifted, _, _, _, _, _, let variants):
                         if let pair = usASCII[usage] {
                             reachable.insert(shifted ? pair.1 : pair.0)
                             if hasShift { reachable.insert(pair.1) }
                         }
-                        if let f = flickUsage, let pair = usASCII[f] { reachable.insert(flickShift ? pair.1 : pair.0) }
                         for v in variants {
                             check(v.unicodeText == nil && v.usage != 0, "\(shape): variant \(v.display) has no HID usage")
                         }
@@ -631,6 +637,151 @@ func runLockScreenSuite() {
                        isFloating: false, backdropColor: .darkGray, outPath: "\(outDir)/\(name).png")
     }
     print("PASS: kbd lock screen layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
+}
+
+/// Slow and trembling fingers, as in continuous typing: with the touch gestures off nothing but the
+/// pressed key is typed, with the space cursor on no space is lost, and a held Backspace repeats.
+@MainActor
+func runHeldKeySuite() {
+    let bridge = MockKeyboardHID()
+    let mock = MockKeyboardDelegate()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.bridge = bridge
+    keyView.delegate = mock
+    keyView.isPortrait = true
+    keyView.rebuildLayout()
+
+    func center(_ id: String) -> NSPoint {
+        guard let c = keyView.cells.first(where: { $0.spec.id == id }) else { fatalError("no key \(id)") }
+        return NSPoint(x: c.frame.midX, y: c.frame.midY)
+    }
+    func wait(_ seconds: TimeInterval) { drainRunLoop(timeout: seconds) { false } }
+    func hold(_ id: String, seconds: TimeInterval, touch: Int) {
+        keyView.injectSyntheticTouchDown(id: touch, point: center(id))
+        wait(seconds)
+        keyView.injectSyntheticTouchUp(id: touch)
+        wait(0.05)
+    }
+    /// Every press as "modifiers:usage".
+    func presses() -> [String] {
+        let out = bridge.sentReports.flatMap { r in r.keys.filter { $0 != 0 }.map { "\(r.mods):\($0)" } }
+        bridge.sentReports.removeAll()
+        return out
+    }
+    func usage(_ id: String) -> UInt8 {
+        for c in keyView.cells where c.spec.id == id {
+            if case .character(let u, _, _, _, _, _, _, _) = c.spec.role { return u }
+        }
+        fatalError("no usage for \(id)")
+    }
+
+    for (n, id) in ["q", "e", "h", "j"].enumerated() {
+        hold(id, seconds: 0.6, touch: 10 + n)
+        let got = presses()
+        check(got == ["0:\(usage(id))"] && mock.variantsShown == 0, "holding \(id) typed \(got)")
+    }
+
+    let space = "0:\(OPDHidKey.space)"
+    for cursor in [false, true] {
+        keyView.spaceCursorEnabled = cursor
+        hold("space", seconds: 0.6, touch: 20)
+        var got = presses()
+        check(got == [space], "slow space with cursor=\(cursor) typed \(got)")
+        check(!keyView.cursorTrackpadActive, "cursor mode must end with the finger")
+
+        // The next key lands while the thumb still rests on the space bar.
+        keyView.injectSyntheticTouchDown(id: 21, point: center("space"))
+        wait(0.6)
+        check(keyView.cursorTrackpadActive == cursor, "cursor mode follows its switch")
+        keyView.injectSyntheticTouchDown(id: 22, point: center("n"))
+        keyView.injectSyntheticTouchUp(id: 22)
+        keyView.injectSyntheticTouchUp(id: 21)
+        wait(0.05)
+        got = presses()
+        check(got == [space, "0:\(OPDHidKey.n)"], "letter over a slow space with cursor=\(cursor) typed \(got)")
+
+        // A sliding thumb types a space unless it moved the cursor.
+        keyView.injectSyntheticTouchDown(id: 23, point: center("space"))
+        wait(0.2)
+        keyView.injectSyntheticTouchMove(id: 23, point: NSPoint(x: center("space").x + 40, y: center("space").y))
+        keyView.injectSyntheticTouchUp(id: 23)
+        wait(0.05)
+        got = presses()
+        check(got == [space], "sliding space with cursor=\(cursor) typed \(got)")
+    }
+    keyView.spaceCursorEnabled = false
+
+    // A finger that stops on another key sends no more moves; the highlight and the key still follow.
+    mock.callouts.removeAll()
+    let g = center("g"), h = center("h")
+    keyView.injectSyntheticTouchDown(id: 30, point: g)
+    keyView.injectSyntheticTouchMove(id: 30, point: h)
+    drainRunLoop(timeout: 1.0) { mock.callouts.last?.text == "h" }
+    check(mock.callouts.map(\.text) == ["g", "h"], "slide callouts: \(mock.callouts.map(\.text))")
+    keyView.injectSyntheticTouchUp(id: 30)
+    wait(0.05)
+    let slid = presses()
+    check(slid == ["0:\(usage("h"))"], "sliding from g to h typed \(slid)")
+
+    // Backspace: a trembling finger that also rolls across the key keeps repeating until it lifts.
+    let bs = center("bs")
+    let bulkBefore = mock.bulkDeleteCount
+    keyView.inputContextKind = .password // character by character for the whole hold
+    keyView.injectSyntheticTouchDown(id: 40, point: bs)
+    keyView.injectSyntheticTouchMove(id: 40, point: NSPoint(x: bs.x + 14, y: bs.y + 12))
+    let start = Date()
+    var step = 0
+    while Date().timeIntervalSince(start) < 2.0 {
+        step += 1
+        let dx: CGFloat = step % 2 == 0 ? 14 : 12
+        keyView.injectSyntheticTouchMove(id: 40, point: NSPoint(x: bs.x + dx, y: bs.y + 12))
+        wait(0.008)
+    }
+    let early = presses()
+    wait(0.5)
+    let late = presses()
+    keyView.injectSyntheticTouchUp(id: 40)
+    wait(0.05)
+    _ = presses()
+    wait(0.3)
+    check(early.count >= 10 && Set(early + late) == ["0:\(OPDHidKey.backspace)"], "held Backspace typed \(early.count) deletes in 2 s")
+    check(late.count >= 3, "held Backspace stopped repeating: \(late.count) deletes in the last 0.5 s")
+    check(mock.bulkDeleteCount == bulkBefore, "a resting finger must not count as a swipe")
+    check(presses().isEmpty, "Backspace repeats after the finger lifted")
+
+    keyView.injectSyntheticTouchDown(id: 41, point: bs)
+    let trackingEnd = Date().addingTimeInterval(1.0)
+    while Date() < trackingEnd {
+        RunLoop.current.run(mode: .eventTracking, before: Date().addingTimeInterval(0.01))
+        Thread.sleep(forTimeInterval: 0.002)
+    }
+    keyView.injectSyntheticTouchUp(id: 41)
+    wait(0.05)
+    let tracked = presses().count
+    check(tracked >= 4, "held Backspace while AppKit tracks an event typed \(tracked) deletes")
+    print("PASS: kbd held keys (gestures off, no lost space, slide by dwell, Backspace \(early.count)+\(late.count) repeats under tremble)")
+}
+
+/// The space bar carries no text: every pixel row across its middle is one colour.
+@MainActor
+func runBlankSpaceBarSuite() {
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.rebuildLayout()
+    keyView.syncAllLayersNow()
+    guard let cell = keyView.cells.first(where: { $0.spec.role == .space }),
+          let rep = keyView.bitmapImageRepForCachingDisplay(in: keyView.bounds) else { fatalError("no space bar") }
+    keyView.cacheDisplay(in: keyView.bounds, to: rep)
+    let scale = CGFloat(rep.pixelsWide) / keyView.bounds.width
+    var colours = Set<String>()
+    let area = cell.frame.insetBy(dx: 12, dy: 6)
+    for y in stride(from: area.minY, to: area.maxY, by: 1) {
+        for x in stride(from: area.minX, to: area.maxX, by: 0.5) {
+            guard let c = rep.colorAt(x: Int(x * scale), y: Int(y * scale)) else { continue }
+            colours.insert(String(format: "%.2f %.2f %.2f %.2f", c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent))
+        }
+    }
+    check(colours.count == 1, "the space bar is not blank: \(colours.count) colours")
+    print("PASS: kbd blank space bar")
 }
 
 /// Chinese input methods treat a lone Shift press as their Chinese/English switch: the Shift key
@@ -713,6 +864,8 @@ struct KbdUIRenderTestMain {
             runAll()
             runLockScreenSuite()
             runShiftSuite()
+            runHeldKeySuite()
+            runBlankSpaceBarSuite()
         }
     }
 }
