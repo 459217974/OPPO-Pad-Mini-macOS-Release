@@ -196,7 +196,7 @@
 | [`releases/efi/UniXNU.efi`](releases/efi/UniXNU.efi) / [`DarwinBoot.efi`](releases/efi/DarwinBoot.efi) / [`unixnu.toml.template`](releases/efi/unixnu.toml.template) | 113K / 60K / 1.7K | 纯开源 UEFI 引导套件（`BSD-2-Clause-Patent` / `BSD-2-Clause`，详见 [`releases/efi/LICENSE`](releases/efi/LICENSE)；`UniXNU.efi` 含 FDT-less Boot Guard 兜底；`unixnu.toml.template` 含 `[ui] scale = 4`） |
 | [`releases/companion/OPDTouchControl.app.tar.zst`](releases/companion/OPDTouchControl.app.tar.zst) | ~3.0 MiB | 纯 AppKit Liquid Glass 控制中心 + **K1–K5 虚拟键盘极速响应修复** + **合规双槽 OTA v2.0（`oss_only` 在线更新 / 免电脑 `source_build` 平板本机增量编译 / 离线拖入 `boot.img`）** + 手电筒 + USB-C OTG + 首次引导 + 6 ControlWidget + 硬件监控 |
 | [`releases/companion/OPDCamera-kit.tar.zst`](releases/companion/OPDCamera-kit.tar.zst) | 30 KiB | 原生 macOS 27.3 `CMIOExtension` 前后双摄插件（免 `sudo` 用户域 `install.sh`） |
-| [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 8.8 寸大按钮 Liquid Glass PIN & 3×3 手势锁屏解锁插件（含 `#+=` 符号层与 1 秒恢复脚本） |
+| [`releases/companion/OPDUnlock-kit.tar.zst`](releases/companion/OPDUnlock-kit.tar.zst) | 203 KiB | 后台服务 `opd-unlockd`（屏幕方向、电源偏好、空闲息屏）+ 可选的大按钮 PIN & 3×3 手势锁屏插件（默认不装，含恢复脚本） |
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 1.3 MiB | OPPO Pencil 3 随行套件：Liquid Glass 图标、液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`） |
 | [`tools/tablet/OPDInputMethod/`](tools/tablet/OPDInputMethod/) | 源码 | 可选 Rime 中文输入法构建脚本（用户可在本地配合 Homebrew `librime` 与 `rime-ice` 自行编译） |

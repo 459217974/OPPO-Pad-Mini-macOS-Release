@@ -115,16 +115,23 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 - 如需「点击输入框自动弹出虚拟键盘」，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 `OPDTouchControl`。
 - 可在 **系统设置 → 通用 → 登录项** 中将 `OPDTouchControl` 设为开机自启。
 
-### 2. 安装 `OPDUnlock`（8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁）
+### 2. 安装 `OPDUnlock`（后台服务，可选 PIN & 九宫格手势锁屏）
 
-`OPDUnlock` 是可选组件。不安装或不启用时，系统锁屏由 `OPDTouchControl` 提供虚拟键盘，可以直接输入登录密码。
+`OPDUnlock` 分两部分：
+
+- **后台服务 `opd-unlockd`（必装）**：保存屏幕方向和缩放、长按电源键关机、自动亮度、充电上限、合盖等电源偏好，负责空闲息屏和 `audiomxd` 空转保护，并让登录密码可以修改和同步。
+- **PIN & 九宫格手势锁屏（可选，默认不装）**：不安装或不启用时使用系统锁屏，由 `OPDTouchControl` 提供虚拟键盘，可以直接输入登录密码。
 
 ```bash
-# 解压释放组件包（包含 OPDUnlockPlugin.bundle、opd-unlockd、opd-unlock-ctl 与紧急逃生脚本 restore_authdb.sh）
+# 组件包包含 opd-unlockd、opd-unlock-ctl、OPDUnlockPlugin.bundle、install.sh 与紧急恢复脚本 restore_authdb.sh
 mkdir -p /tmp/opdunlock && zstd -d releases/companion/OPDUnlock-kit.tar.zst -c | tar -xf - -C /tmp/opdunlock
+# 把 /tmp/opdunlock 复制到平板后，在平板上执行（加 --with-pin 同时安装 PIN 和手势锁屏）：
+sudo bash /tmp/opdunlock/install.sh
 ```
 
-安装完成后，可在 `OPDTouchControl` → **触控解锁** 面板中设置 4 位 PIN 码、3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐私隐藏连线模式。首次启用时（App 内开启或 `sudo opd-unlock-ctl enable-authdb`）会**自动把当前原厂 `system.login.console` / `system.login.screensaver` 备份到 `/Library/Application Support/org.unixnu.OPDUnlock/backup/`（0600 root）**，无需手工备份；已有备份永不覆盖，若检测到当前 authdb 已被插件改过但备份缺失会明确拒绝。如遇任何锁屏异常，可随时通过 SSH 运行包内附带的 `sudo bash restore_authdb.sh`（或备份目录内同名脚本）在 1 秒内无损恢复系统原生登录界面。
+要使用 PIN 或手势，打开 `OPDTouchControl` → **触控解锁**，点「安装」，再设置 PIN 码或 3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐藏连线模式。同一页可以移除：先恢复系统登录窗口，再删除插件和保存的 PIN、手势。
+
+启用时会自动把原厂 `system.login.console` / `system.login.screensaver` 备份到 `/Library/Application Support/org.unixnu.OPDUnlock/backup/`（0600 root）。已有备份不会被覆盖；当前登录配置已指向插件而备份缺失时会拒绝启用。如遇锁屏异常，可通过 SSH 运行 `sudo bash restore_authdb.sh` 恢复系统登录界面，这个脚本也在 `/Library/Application Support/org.unixnu.OPDUnlock/` 里。
 
 ### 3. 安装 `opd-hw-check`（零依赖硬件体检 CLI）
 

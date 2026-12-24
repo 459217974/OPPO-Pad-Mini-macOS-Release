@@ -336,7 +336,15 @@ ssh "$TABLET" '
   ```bash
   bash tools/tablet/install-opd-colorspace.sh --deploy --host "$TABLET"
   ```
-- **`OPDUnlock`（从 `v0.1.0`–`v0.2.1` 跨版建议更新）** / **`OPDPenBridge`（OPPO Pencil 3 用户）**：解压 `releases/companion/OPDUnlock-kit.tar.zst` 或 `OPDPenBridge-kit.tar.zst` 后按包内说明替换。
+- **`OPDUnlock`（所有用户，和 `OPDTouchControl` 一起更新）**：
+  ```bash
+  rm -rf /tmp/opd-unlock && mkdir -p /tmp/opd-unlock
+  zstd -dc releases/companion/OPDUnlock-kit.tar.zst | tar -xf - -C /tmp/opd-unlock
+  scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
+  ssh -t "$TABLET" 'sudo bash /tmp/opd-unlock/install.sh && rm -rf /tmp/opd-unlock'
+  ```
+  已经安装 PIN 和手势锁屏的平板会同时更新锁屏插件，是否启用、PIN 和手势都保持不变；没有安装的平板只更新后台服务。后台服务只接受同一签名的控制中心，两者要用同一份发布包；只更新其中一个时，控制中心的「触控解锁」会显示签名不同，设置无法保存。
+- **`OPDPenBridge`（OPPO Pencil 3 用户）**：解压 `releases/companion/OPDPenBridge-kit.tar.zst` 后按包内说明替换。
 - **`OPDInputMethod`（可选 Rime 雾凇拼音输入法）**：在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh` 自行编译安装（依赖 Homebrew `librime`）。
 
 ---

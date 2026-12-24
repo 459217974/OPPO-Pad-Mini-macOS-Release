@@ -409,22 +409,15 @@ ssh "$TABLET" 'bash /tmp/opd-cam/install.sh && rm -rf /tmp/opd-cam'
 # 3. Display P3 持久化守护进程（大幅降低 120 Hz WindowServer 发热）
 bash tools/tablet/install-opd-colorspace.sh --deploy --host "$TABLET"
 
-# 4. （可选）OPDUnlock（大按钮 PIN & 3×3 九宫格手势锁屏）
+# 4. OPDUnlock 后台服务 opd-unlockd（屏幕方向、长按电源键关机、自动亮度、充电上限、空闲息屏、修改登录密码都要用它）
 rm -rf /tmp/opd-unlock && mkdir -p /tmp/opd-unlock
 zstd -dc releases/companion/OPDUnlock-kit.tar.zst | tar -xf - -C /tmp/opd-unlock
 scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
-# 平板上以 root 安装插件/守护/ctl（或直接用 tools/tablet/OPDUnlock/build_and_install.sh --deploy）：
-#   cp -R OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
-#   cp opd-unlockd "/Library/Application Support/org.unixnu.OPDUnlock/"
-#   cp opd-unlock-ctl /usr/local/bin/ && cp org.unixnu.opd-unlockd.plist /Library/LaunchDaemons/
-#   launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-# 配置 PIN 并启用（enable-authdb 会自动把当前原厂 authdb 备份到
-# /Library/Application Support/org.unixnu.OPDUnlock/backup/，无需手工备份）：
-#   opd-unlock-ctl setup-pin macos <你的PIN> --password-stdin
-#   opd-unlock-ctl enable-authdb --keep-autologin
-# 回滚：sudo bash "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
+ssh -t "$TABLET" 'sudo bash /tmp/opd-unlock/install.sh && rm -rf /tmp/opd-unlock'
 ```
 
+> 大按钮 PIN 和九宫格手势锁屏默认不安装，锁屏使用 macOS 自带的界面和虚拟键盘。需要时在控制中心的「触控解锁」里点「安装」，再设置 PIN 或手势；也可以在上面的命令里写 `install.sh --with-pin`。
+>
 > 可选套件：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。
 
 重启一次（使用普通 `bash scripts/boot_macos.sh`，**不带 `--init-data`**）后，在平板终端运行 `~/bin/opd-hw-check --doctor`，预期返回 `Result: HEALTHY`！

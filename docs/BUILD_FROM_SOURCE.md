@@ -190,7 +190,7 @@ bash tools/tablet/OPDTouchControl/build_and_install.sh
 # 2. OPDCamera（原生前后双摄 CMIOExtension）
 bash tools/tablet/OPDCamera/build_and_install.sh
 
-# 3. OPDUnlock（PIN & 九宫格锁屏插件；默认仅构建，加 --deploy 才推送）
+# 3. OPDUnlock（后台服务 + 可选的 PIN & 九宫格锁屏插件；默认仅构建，--deploy 推送并安装服务，再加 --with-pin 安装插件）
 bash tools/tablet/OPDUnlock/build_and_install.sh
 
 # 4. OPDPenBridge（OPPO Pencil 3 桥接）
@@ -207,6 +207,8 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
+>
+> `opd-unlockd` 只执行它认识的控制中心发来的设置，因此 `OPDUnlock` 和 `OPDTouchControl` 要用同一个签名身份编译。有签名团队时比对团队和标识符。ad-hoc 签名没有团队，只认管理员确认过的那一次编译：`install.sh` 会确认 `/Applications` 里已有的控制中心，之后更换控制中心时，在它的「触控解锁」里输入管理员登录密码确认。
 
 `OPDKeyboard` 与控制中心共用一份键盘代码，但作为单独的启动项运行，登录页和桌面各一个实例。把 `out/OPDKeyboard/` 整个目录复制到平板后执行 `sudo ./install.sh`，要求控制中心已经是能移交键盘的版本，脚本会检查。
 
