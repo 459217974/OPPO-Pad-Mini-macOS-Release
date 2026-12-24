@@ -1497,7 +1497,7 @@ void test_self_away() {
     const auto learn = [&](AwdlSelfAway &w, uint32_t from, uint32_t len, uint32_t step, uint32_t periods) {
         for (uint64_t t = 0u; t < periods * 100u; t += step) {
             const uint32_t tu = static_cast<uint32_t>(t % 100u);
-            if ((tu + 100u - from) % 100u >= len) w.here(at(0u, 0u) + t * kAwdlTuUs, t, true);
+            if ((tu + 100u - from) % 100u >= len) w.here(at(0u, 0u) + t * kAwdlTuUs, t);
         }
     };
     static AwdlSelfAway w;
@@ -1523,7 +1523,7 @@ void test_self_away() {
     learn(w, 40u, 35u, 1u, AwdlSelfAway::kPeriods - 1u);
     assert(!w.known && w.samples > AwdlSelfAway::kSamples);
     w = AwdlSelfAway{};
-    for (uint32_t k = 0u; k < 200u; ++k) w.here(at(k, (k * 7u) % 40u), k * 600u, true);
+    for (uint32_t k = 0u; k < 200u; ++k) w.here(at(k, (k * 7u) % 40u), k * 1000u);
     assert(!w.known && w.samples < AwdlSelfAway::kSamples);
     w = AwdlSelfAway{};
     learn(w, 40u, 0u, 7u, 60u);
@@ -1532,60 +1532,50 @@ void test_self_away() {
     learn(w, 40u, 60u, 7u, 60u);
     assert(!w.known);
 
-    // Reports that waited long for the worker fall into the window, and it is found all the same.
-    w = AwdlSelfAway{};
-    for (uint32_t t = 0u; t < 1500u && !w.known; ++t) {
-        const uint32_t tu = (t * 7u) % 100u;
-        if (tu < 40u || tu >= 75u) w.here(at(t / 14u, tu), t, false);
-        if (t % 150u == 0u) w.here(at(t / 14u, 45u + t / 150u * 3u), t, false);
-    }
-    assert(w.known && w.startTu == 40u && w.lenTu == 35u);
-
-    // The edges follow the evidence, each on its own; a late report and evidence far away move nothing.
+    // The edges follow the evidence, each on its own; evidence far away moves nothing.
     w = AwdlSelfAway{};
     learn(w, 40u, 35u, 7u, 60u);
-    w.here(at(70u, 41u), 7000u, false);
     w.away(at(70u, 90u));
     assert(w.startTu == 40u && w.lenTu == 35u && w.moved == 0u);
     // One frame behind an edge moves nothing, the second moves it by one TU; the other edge stays.
-    w.here(at(70u, 41u), 7000u, true);
+    w.here(at(70u, 41u), 7000u);
     assert(w.startTu == 40u && w.lenTu == 35u && w.moved == 0u);
-    w.here(at(71u, 41u), 7000u, true);
+    w.here(at(71u, 41u), 7000u);
     assert(w.startTu == 41u && w.lenTu == 34u);
-    w.here(at(72u, 73u), 7000u, true);
+    w.here(at(72u, 73u), 7000u);
     assert(w.startTu == 41u && w.lenTu == 34u);
-    w.here(at(73u, 73u), 7000u, true);
+    w.here(at(73u, 73u), 7000u);
     assert(w.startTu == 41u && w.lenTu == 33u);
     w.away(at(74u, 38u));
     assert(w.startTu == 38u && w.lenTu == 36u);
     w.away(at(75u, 74u));
     assert(w.startTu == 38u && w.lenTu == 37u && w.moved == 4u);
     // Proof that the tablet is away behind an edge takes back the first frame that counted against that edge.
-    w.here(at(76u, 38u), 7000u, true);
+    w.here(at(76u, 38u), 7000u);
     w.away(at(77u, 37u));
-    w.here(at(78u, 37u), 7000u, true);
+    w.here(at(78u, 37u), 7000u);
     assert(w.startTu == 37u && w.lenTu == 38u);
     w = AwdlSelfAway{};
     learn(w, 38u, 37u, 7u, 60u);
     // It moves through the whole interval.
     for (uint32_t k = 0u; k < 150u; ++k) {
         w.away(at(80u + k, (75u + k) % 100u));
-        for (uint32_t n = 0u; n < AwdlSelfAway::kEdgeHits; ++n) w.here(at(80u + k, (38u + k) % 100u), 8000u, true);
+        for (uint32_t n = 0u; n < AwdlSelfAway::kEdgeHits; ++n) w.here(at(80u + k, (38u + k) % 100u), 8000u);
     }
     assert(w.known && w.startTu == 88u && w.lenTu == 37u && w.forgot == 0u);
 
     // Single frames deep inside do not end the window, however many come over time.
     for (uint32_t k = 0u; k < 640u; ++k)
-        w.here(at(300u + k, (w.startTu + (k % 8u == 0u ? 17u : w.lenTu + 3u)) % 100u), 9000u, true);
+        w.here(at(300u + k, (w.startTu + (k % 8u == 0u ? 17u : w.lenTu + 3u)) % 100u), 9000u);
     assert(w.known && w.startTu == 88u && w.lenTu == 37u && w.forgot == 0u);
     // When they are a large part of all frames, the window is somewhere else: it starts over.
     for (uint32_t k = 0u; k < AwdlSelfAway::kJudge && w.known; ++k)
-        w.here(at(1000u + k, (w.startTu + (k % 4u == 0u ? 17u : w.lenTu + 3u)) % 100u), 9000u, true);
+        w.here(at(1000u + k, (w.startTu + (k % 4u == 0u ? 17u : w.lenTu + 3u)) % 100u), 9000u);
     assert(!w.known && w.forgot == 1u && w.samples == 0u && w.judged == 0u && w.deep == 0u);
     // So does it when its edges move until no window of a possible length is left.
     w = AwdlSelfAway{};
     learn(w, 40u, 35u, 7u, 60u);
-    for (uint32_t k = 0u; k < 60u && w.known; ++k) w.here(at(1100u + k, w.startTu), 9000u, true);
+    for (uint32_t k = 0u; k < 60u && w.known; ++k) w.here(at(1100u + k, w.startTu), 9000u);
     assert(!w.known && w.forgot == 1u);
 
     // It holds for one pair of channels, one router and one start of the interfaces. In the last case a start sets the count of
@@ -1874,7 +1864,7 @@ void test_ring_resend() {
     assert(q.ringStats.stops[kAwdlRingOverdue] == 0u);
     r.us += 6000u;
     pump();
-    assert(q.ringStats.stops[kAwdlRingOverdue] == 1u && !q.away.known && q.ringStats.lost == 0u);
+    assert(q.ringStats.stops[kAwdlRingOverdue] == 1u && q.away.known && q.ringStats.lost == 0u);
     r.us += (kAwdlRingLostMs - kAwdlRingOverdueMs) * 1000u;
     const uint32_t before = r.orderN;
     pump();
@@ -2005,7 +1995,7 @@ void test_ring_health() {
     awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
     uint8_t *out[2] = {};
     assert(q.ringInFlight == 1u && q.ringReport(0x80000000u | r.desc, false, true, st, r.nowMs(), r.nowUs(), r.tsfUs(), out) == 0u);
-    assert(q.ringStats.stops[kAwdlRingAged] == 1u && q.flows[0].health.off(r.nowMs()) && !q.away.known);
+    assert(q.ringStats.stops[kAwdlRingAged] == 1u && q.flows[0].health.off(r.nowMs()) && q.away.known);
     while (q.takeAny()) {}
 }
 
@@ -2114,7 +2104,7 @@ RingRun ringTransfer(uint32_t amsdu, uint32_t lossPercent, uint32_t mode, uint32
         }
         if (!r.peerOk && t == rebuiltAt) { r.peerOk = true; r.refused = false; r.agedRun = 0u; }
         // Frames of the Mac and the router, each with the time at which it came.
-        if (t % 23u == 0u && !r.away(r.us)) q.away.here(kRingT0 + r.us, t, true);
+        if (t % 23u == 0u && !r.away(r.us)) q.away.here(kRingT0 + r.us, t);
         if (t % 31u == 0u && r.away(r.us)) q.away.away(kRingT0 + r.us);
         while (q.expire(t)) ++r.freed;
         r.report(q);
@@ -2324,7 +2314,7 @@ void test_dead_device() {
         peer->lastSeenMs = t;
         while (q.expire(t)) ++r.freed;
         r.report(q);
-        if (t % 23u == 0u && !r.away(r.us)) q.away.here(kRingT0 + r.us, t, true);
+        if (t % 23u == 0u && !r.away(r.us)) q.away.here(kRingT0 + r.us, t);
         if (t % 7u == 0u) (void)q.add(kPhaseA, frame, sizeof(frame), t);
         assert(!q.takeDead(st, t, mac));
         awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);

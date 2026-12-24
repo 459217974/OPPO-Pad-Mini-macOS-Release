@@ -1778,7 +1778,7 @@ __attribute__((noinline))
 void wifiAwdlNotePresence(uint64_t tsfUs, uint32_t freqMhz, bool timed) {
     if (!timed || !gWifi.lock || gWifi.staState != OPD_STA_UP || gWifi.scanActive || !wifiAwdlCrossChan()) return;
     IOLockLock(gWifi.lock);
-    if (freqMhz == gWifi.awdlFreqMhz) gWifi.awdlUni.away.here(tsfUs, wifiNowMs(), true);
+    if (freqMhz == gWifi.awdlFreqMhz) gWifi.awdlUni.away.here(tsfUs, wifiNowMs());
     else if (freqMhz == gWifi.connFreqMhz) gWifi.awdlUni.away.away(tsfUs);
     IOLockUnlock(gWifi.lock);
 }
@@ -4504,7 +4504,6 @@ void wifiAwdlUniState() {
     IOLockLock(gWifi.lock);
     auto &q = gWifi.awdlUni;
     q.ringOn = gWifi.awdlDataTxMode == kAwdlTxModeRing;
-    q.learnAway = cross && gWifi.awdl.clock.calibrated;
     q.away.bind(cross ? gWifi.connFreqMhz : 0u, gWifi.awdlFreqMhz, bssid,
                 gWifi.awdlStartCount, gWifi.awdlRecoverCount, gWifi.awdl.tsfJumps);
     q.setSick(gWifi.awdlMgmtTxConsecErr >= 3u, wifiNowMs());

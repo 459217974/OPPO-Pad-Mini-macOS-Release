@@ -1579,9 +1579,9 @@ inline constexpr bool awdlSharesBlock(uint32_t awdlFreqMhz, uint32_t awdlCenterM
 // position is fixed in our own TSF until an interface restarts, and differs after each restart.
 struct AwdlSelfAway {
     static constexpr uint32_t kTus = 100u;        // the beacon interval of both interfaces; one bin per TU
-    static constexpr uint32_t kSamples = 48u;     // samples and
+    static constexpr uint32_t kSamples = 32u;     // samples and
     static constexpr uint32_t kPeriods = 12u;     // beacon intervals they come from, before the gap between them is trusted
-    static constexpr uint32_t kLearnMs = 20000u;  // the window moves by a few TU per minute, so older samples do not count
+    static constexpr uint32_t kLearnMs = 30000u;  // the window moves by a few TU per minute, so older samples do not count
     static constexpr uint32_t kMinTu = 25u, kMaxTu = 48u;     // a length outside is not this window
     static constexpr uint32_t kLearnTu = 30u;     // a shorter gap can be a part of it, cut by a report that waited long
     static constexpr uint32_t kNearTu = 10u;      // evidence of absence farther outside has another cause
@@ -1596,7 +1596,7 @@ struct AwdlSelfAway {
     // Single frames arrive on the AWDL channel deep inside a window that is right. The window is only wrong when they are a
     // large part of what arrives, and an edge only when frames keep arriving behind it.
     static constexpr uint32_t kEdgeTu = 4u, kEdgeHits = 2u;
-    static constexpr uint32_t kJudge = 64u;       // the deep frames are judged against this many exact ones
+    static constexpr uint32_t kJudge = 64u;       // the deep frames are judged against this many
     static constexpr uint32_t kDeepMax = 10u;
     uint32_t judged = 0u, deep = 0u, edge[2] = {}; // edge: frames behind the start and the end since the edge last moved
     static constexpr uint32_t kSeenTu = 5u;
@@ -1635,12 +1635,12 @@ struct AwdlSelfAway {
         forget();
     }
 
-    // The tablet was on the AWDL channel at `tsfUs`. `exact`: the time is the hardware's. The time of a report from the
-    // firmware includes the wait for the worker, so a single one cannot move a known window.
-    void here(uint64_t tsfUs, uint64_t nowMs, bool exact) {
-        if (exact) note(seenOn, tsfUs);
+    // The tablet received something on the AWDL channel at `tsfUs`, a time taken by the hardware. The time of a report from the
+    // firmware does not serve: it includes the wait for the frame's turn and for the worker, and hides the window.
+    void here(uint64_t tsfUs, uint64_t nowMs) {
+        note(seenOn, tsfUs);
         if (known) {
-            if (exact) judge(tsfUs);
+            judge(tsfUs);
             return;
         }
         if (samples != 0u && nowMs > sinceMs + kLearnMs) restart();
@@ -1703,12 +1703,11 @@ private:
         if (lenTu < kMinTu || lenTu > kMaxTu) forget();
     }
 
-    // The window is the longest run of TUs without samples. With many samples, a few in it are reports that waited long.
+    // The window is the longest run of TUs without samples.
     void learn() {
-        const uint32_t noise = samples / (8u * (kTus - kMinTu));
         uint32_t best = 0u, bestStart = 0u, run = 0u;
         for (uint32_t i = 0u; i < 2u * kTus; ++i) {
-            run = hits[i % kTus] <= noise ? run + 1u : 0u;
+            run = hits[i % kTus] == 0u ? run + 1u : 0u;
             if (run <= best || run > kTus) continue;
             best = run;
             bestStart = (i + 1u - run) % kTus;
@@ -1979,7 +1978,6 @@ struct AwdlUniStats {
 
 struct AwdlUniQueue {
     enum State : uint8_t { kFree = 0u, kQueued, kSending, kSent, kSilent }; // kSilent: sent, overdue report
-    static constexpr uint32_t kReportDelayUs = 1500u; // from the end of a frame to its report in the driver, typically
     struct Entry {
         uint8_t *frame = nullptr;
         uint64_t enqMs = 0u;
@@ -2028,7 +2026,6 @@ struct AwdlUniQueue {
     uint32_t     ringFrameUs = kAwdlRingFrameUs;
     bool         wasInside = false;
     AwdlSelfAway  away = {};
-    bool         learnAway = false; // the two channels differ and the TSF is known, so delivered frames show the tablet's presence
     AwdlRingStats ringStats = {};
     AwdlUniWait  blocked = kAwdlUniIdle; // what held the oldest waiting frame when pick() last returned -1
 
@@ -2300,7 +2297,6 @@ struct AwdlUniQueue {
             if (e.state < kSent || e.descId != descId) continue;
             meter.report(ok, e.sentUs, nowUs, st.slotOf(flows[e.flow].dst, tsfUs), tsfUs, tune.periodTu,
                          inFlight > (e.state == kSent ? 1u : 0u));
-            if (ok && learnAway && tsfUs > kReportDelayUs) away.here(tsfUs - kReportDelayUs, nowUs / 1000u, false);
             return;
         }
     }
@@ -2421,8 +2417,6 @@ private:
         f.health.stop(nowMs, tune.ringOffMs);
         ringStats.stops[why]++;
         for (Entry &e : entries) e.grace = e.grace || (e.state != kFree && &flows[e.flow] == &f);
-        // Both can mean that the tablet was away when the driver believed it was there.
-        if (why == kAwdlRingOverdue || why == kAwdlRingAged) away.forget();
     }
 
     void ringOverdue(Entry &e, uint64_t nowMs) {
