@@ -16,6 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
 @property (nonatomic, copy, nullable) void (^onExtraTouchDown)(double normX, double normY);
 @property (nonatomic, readonly) BOOL isTouchScreenReadable;
+@property (nonatomic, readonly) BOOL isTouchScreenTouched;
 @property (nonatomic, copy, nullable) void (^onToggleKeyboardRequested)(void);
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
 

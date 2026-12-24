@@ -800,6 +800,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 
 - (BOOL)isTouchScreenReadable { return !_touchOpenFailed; }
 
+- (BOOL)isTouchScreenTouched { return _touchEdges.isTouched(); }
+
 - (void)forgetTouches { _touchEdges.forget(); }
 
 - (void)setupIOKitBridge {

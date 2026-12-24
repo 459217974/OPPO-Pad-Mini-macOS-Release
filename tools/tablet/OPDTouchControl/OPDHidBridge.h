@@ -117,6 +117,7 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
 @property (nonatomic, copy, nullable) void (^onExtraTouchDown)(double normX, double normY);
 @property (nonatomic, readonly) BOOL isTouchScreenReadable;
+@property (nonatomic, readonly) BOOL isTouchScreenTouched;
 - (void)forgetTouches;
 
 // Virtual Keyboard zero-TCC Feature Report ID 7 injection & 2D physical sensor direct-touch rect

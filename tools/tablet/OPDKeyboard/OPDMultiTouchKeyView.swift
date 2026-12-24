@@ -40,6 +40,8 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect)
     func keyboardViewDidHideCallout()
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool)
+    /// The driver released all keys on its own, which also clears its direct-touch zone.
+    func keyboardViewDidLoseTouchZone()
 }
 
 @MainActor
@@ -606,6 +608,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         ignoredUntilLift.formUnion(contacts.keys.filter { $0 != mouseID })
+        if let selecting = cursorSelectFingerID, selecting != mouseID { ignoredUntilLift.insert(selecting) }
         contacts.removeAll()
         stateMachine.reset()
         visualHoldUntil.removeAll()
@@ -881,6 +884,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
         guard acceptsKeys else { return }
+        releaseKeysAfterStall()
         // A key pressed before the cursor has moved is typing over a slow space, not text selection.
         if cursorTrackpadActive && cursorStepsEmitted == 0 { leaveCursorTrackpadMode() }
         if cursorTrackpadActive {
@@ -1316,6 +1320,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactUp(id: TouchContactID, cancelled: Bool) {
+        releaseKeysAfterStall()
         if cursorSelectFingerID == id {
             cursorSelectFingerID = nil
             cursorSelectingText = false
@@ -1742,12 +1747,17 @@ final class OPDMultiTouchKeyView: NSView {
             stopHeartbeat()
             return
         }
-        // This app was stalled and the driver has let go. Sending the old state would press the keys again.
-        if CACurrentMediaTime() - lastReportTime >= Self.driverReleaseSec {
-            resetAllInputState(sendClear: true)
-            return
-        }
-        transmit(lastSentReport)
+        if !releaseKeysAfterStall() { transmit(lastSentReport) }
+    }
+
+    /// After a stall of this app the driver has let go of the keys. Any report that still names them would
+    /// press them again, so this runs before every event that can send one.
+    @discardableResult
+    private func releaseKeysAfterStall() -> Bool {
+        guard lastSentReport != .empty, CACurrentMediaTime() - lastReportTime >= Self.driverReleaseSec else { return false }
+        resetAllInputState(sendClear: true)
+        delegate?.keyboardViewDidLoseTouchZone()
+        return true
     }
 
     private func stopHeartbeat() {
@@ -1764,6 +1774,8 @@ final class OPDMultiTouchKeyView: NSView {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.liftCheckWork = nil
+            // Fingers that landed together since then are down without an edge of their own.
+            guard self.bridge?.isTouchScreenTouched != true else { return }
             let mouseID = TouchContactID(mouseToken: self.mouseContactToken)
             let now = CACurrentMediaTime()
             for id in self.contacts.keys.filter({ $0 != mouseID }) {

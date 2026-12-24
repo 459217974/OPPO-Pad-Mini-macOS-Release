@@ -2289,6 +2289,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     // -------------------------------------------------------------------------
     // OPDKeyboardViewDelegate
     // -------------------------------------------------------------------------
+    func keyboardViewDidLoseTouchZone() {
+        syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+    }
+
     func keyboardViewDidRequestDismiss() {
         hide(animated: true, manual: true)
     }

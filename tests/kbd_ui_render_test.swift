@@ -35,6 +35,7 @@ final class MockKeyboardHID: OPDKeyboardHID {
     var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
     var onExtraTouchDown: ((Double, Double) -> Void)?
     let isTouchScreenReadable = true
+    var isTouchScreenTouched = false
     func forgetTouches() {}
     func setTouchMode(_ newMode: UInt32) {}
     func sendConsumerTap(_ usage: UInt16) -> Bool { true }
@@ -109,6 +110,8 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     }
     func keyboardViewDidHideCallout() {}
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool) {}
+    var touchZoneLosses = 0
+    func keyboardViewDidLoseTouchZone() { touchZoneLosses += 1 }
 }
 
 func check(_ cond: Bool, _ msg: String) {
@@ -940,6 +943,15 @@ func runManyFingersSuite() {
     expectIdle("reset with a queue", ["\(cmd):\(c)"])
     down("a", 1); wait(0.02); up(1)
     expectIdle("typing after a reset", ["0:\(a)"])
+    // What was scheduled before a reset must not end the output that follows it.
+    keyView.sendComboTap(mods: cmd, usage: c, holdSec: 0.03)
+    wait(0.02)
+    keyView.resetAllInputState(sendClear: true)
+    _ = bridge.takePresses()
+    keyView.sendComboTap(mods: cmd, usage: n, holdSec: 0.03)
+    wait(0.06)
+    check(bridge.releaseTimes.count == 1 && bridge.releaseTimes[0] - bridge.pressTimes[0] >= 0.028, "a pulse after a reset is cut short")
+    expectIdle("pulse after a reset", ["\(cmd):\(n)"])
     keyView.acceptsKeys = false
     down("a", 1); up(1)
     expectIdle("hidden keyboard", [])
@@ -958,6 +970,15 @@ func runManyFingersSuite() {
     check(bridge.down == [n], "a new touch keeps its key")
     up(2)
     expectIdle("lift and new touch", ["0:\(a)", "0:\(n)"])
+    // Two fingers landing together report no edge.
+    down("a", 1); up(1)
+    keyView.noteTouchScreenEdge(isDown: false)
+    bridge.isTouchScreenTouched = true
+    down("n", 2); down("c", 3); wait(0.2)
+    check(bridge.down == [n, c], "two new touches keep their keys: \(bridge.down)")
+    bridge.isTouchScreenTouched = false
+    up(2); up(3)
+    expectIdle("lift and two new touches", ["0:\(a)", "0:\(n)", "0:\(c)"])
 
     // The app hangs beyond the driver's limit: the driver has let go, and nothing is pressed again.
     down("a", 1); wait(0.02)
@@ -968,7 +989,125 @@ func runManyFingersSuite() {
     check(!after.isEmpty && after.allSatisfy { $0.keys.isEmpty && $0.mods == 0 }, "after a stall: \(after)")
     up(1)
     expectIdle("stall", ["0:\(a)"])
+    check(mock.touchZoneLosses == 1, "the direct-touch zone must be sent again after a stall")
+    // The same when a touch is handled before the timer.
+    down("a", 1); wait(0.02)
+    Thread.sleep(forTimeInterval: 3.2)
+    down("n", 2); wait(0.02)
+    check(bridge.down == [n], "after a stall the next key goes down alone: \(bridge.down)")
+    up(1); up(2)
+    expectIdle("stall and new touch", ["0:\(a)", "0:\(n)"])
+    down("cmd_l", 1); down("c", 2); wait(0.02)
+    Thread.sleep(forTimeInterval: 3.2)
+    let reportsBeforeLift = bridge.sentReports.count
+    up(1); up(2)
+    check(bridge.sentReports.dropFirst(reportsBeforeLift).allSatisfy { $0.keys.isEmpty }, "lifting Cmd after a stall must not press C")
+    expectIdle("stall and lift", ["\(cmd):\(c)"])
     print("PASS: kbd many fingers (overlap, same key, Shift, layers, reset, lost lift, stall: no key outlives its finger)")
+}
+
+/// A finger as AppKit reports it.
+final class FakeTouch: NSTouch {
+    let fakeIdentity: NSNumber
+    var fakePhase: NSTouch.Phase = .began
+    var fakeLocation: NSPoint
+    init(_ id: Int, _ location: NSPoint) {
+        fakeIdentity = NSNumber(value: id)
+        fakeLocation = location
+        super.init()
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override var identity: any NSCopying & NSObjectProtocol { fakeIdentity }
+    override var phase: NSTouch.Phase { fakePhase }
+    override func location(in view: NSView?) -> NSPoint { fakeLocation }
+}
+
+final class FakeTouchEvent: NSEvent {
+    var fingers: [FakeTouch] = []
+    override func touches(matching phase: NSTouch.Phase, in view: NSView?) -> Set<NSTouch> {
+        Set(fingers.filter { phase.contains($0.fakePhase) })
+    }
+}
+
+/// The path from AppKit's touch events to the keys, with events that AppKit leaves out.
+@MainActor
+func runTouchEventSuite() {
+    let bridge = MockKeyboardHID()
+    let mock = MockKeyboardDelegate()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.bridge = bridge
+    keyView.delegate = mock
+    keyView.isPortrait = true
+    keyView.rebuildLayout()
+    let a = OPDHidKey.a, n = OPDHidKey.n
+
+    func finger(_ id: Int, _ key: String) -> FakeTouch {
+        guard let cell = keyView.cells.first(where: { $0.spec.id == key }) else { fatalError("no key \(key)") }
+        return FakeTouch(id, NSPoint(x: cell.frame.midX, y: cell.frame.midY))
+    }
+    /// The given fingers changed; the others on the glass rest.
+    func event(_ phase: NSTouch.Phase, _ changed: [FakeTouch], resting: [FakeTouch] = []) {
+        changed.forEach { $0.fakePhase = phase }
+        resting.forEach { $0.fakePhase = .stationary }
+        let e = FakeTouchEvent()
+        e.fingers = changed + resting
+        keyView.handleDirectTouchEvent(e, phase: phase)
+    }
+    func wait(_ seconds: TimeInterval) { drainRunLoop(timeout: seconds) { false } }
+    func expectIdle(_ what: String, _ typed: [String]) {
+        wait(0.05)
+        check(bridge.isIdle, "\(what): still down \(bridge.mods):\(bridge.down)")
+        let got = bridge.takePresses()
+        check(got == typed, "\(what): typed \(got), expected \(typed)")
+    }
+
+    let f1 = finger(1, "a"), f2 = finger(2, "n")
+    event(.began, [f1]); event(.began, [f2], resting: [f1]); wait(0.4)
+    check(bridge.down == [a, n], "two fingers: \(bridge.down)")
+    event(.moved, [f1, f2])
+    event(.ended, [f1], resting: [f2])
+    check(bridge.down == [n], "the first finger lifts")
+    event(.cancelled, [f2])
+    expectIdle("two fingers", ["0:\(a)", "0:\(n)"])
+
+    // The end of the first touch never comes; the next touch ends it.
+    event(.began, [f1]); wait(0.02)
+    event(.began, [finger(3, "n")]); wait(0.02)
+    check(bridge.down == [n], "a lost touch must end with the next one: \(bridge.down)")
+    event(.ended, [finger(3, "n")])
+    expectIdle("lost end", ["0:\(a)", "0:\(n)"])
+
+    // Fingers that were down at a reset type nothing until they lift, whatever other fingers do.
+    let f4 = finger(4, "a"), f5 = finger(5, "n")
+    event(.began, [f4]); wait(0.02)
+    keyView.resetAllInputState(sendClear: true)
+    wait(0.3)
+    event(.moved, [f4])
+    event(.began, [f5], resting: [f4])
+    event(.moved, [f4], resting: [f5]); wait(0.02)
+    check(bridge.down == [n], "the finger from before the reset pressed a key: \(bridge.down)")
+    event(.ended, [f4], resting: [f5]); event(.ended, [f5])
+    expectIdle("reset", ["0:\(a)", "0:\(n)"])
+    event(.began, [f4]); wait(0.02); event(.ended, [f4])
+    expectIdle("the same finger after its lift", ["0:\(a)"])
+
+    // The finger that selects text in the cursor mode of the space bar is one of them.
+    keyView.spaceCursorEnabled = true
+    let space = finger(6, "space"), selecting = finger(7, "n")
+    event(.began, [space]); wait(0.4)
+    space.fakeLocation.x += 40
+    event(.moved, [space])
+    event(.began, [selecting], resting: [space])
+    wait(0.1)
+    keyView.resetAllInputState(sendClear: true)
+    _ = bridge.takePresses()
+    wait(0.3)
+    event(.moved, [selecting, space]); wait(0.02)
+    check(bridge.isIdle, "the selecting finger pressed a key after a reset: \(bridge.down)")
+    event(.ended, [selecting, space])
+    keyView.spaceCursorEnabled = false
+    expectIdle("reset while selecting", [])
+    print("PASS: kbd touch events (overlap, cancel, lost end, fingers left over from a reset)")
 }
 
 /// The space bar carries no text: every pixel row across its middle is one colour.
@@ -1075,6 +1214,7 @@ struct KbdUIRenderTestMain {
             runShiftSuite()
             runHeldKeySuite()
             runManyFingersSuite()
+            runTouchEventSuite()
             runBlankSpaceBarSuite()
         }
     }

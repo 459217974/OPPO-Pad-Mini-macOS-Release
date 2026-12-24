@@ -84,6 +84,9 @@ public:
     /// finger can go unreported.
     void forget() { mask_ = 0u; }
 
+    /// Fingers that land together are down without a `down` edge.
+    bool isTouched() const { return mask_ != 0u; }
+
     /// `rotationDeg` returns the rotation of the display and is only asked when a finger goes down.
     template <typename Rotation>
     TouchEdge feed(const uint8_t *report, size_t length, Rotation rotationDeg) {

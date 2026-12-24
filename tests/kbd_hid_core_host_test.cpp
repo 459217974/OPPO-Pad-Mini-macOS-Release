@@ -94,8 +94,9 @@ static void testTouchEdges() {
     assert(feed(t, none, sizeof(none), 0) == TouchEdge::up);
 
     // Two fingers landing together are a gesture, not a tap.
-    assert(feed(t, two, sizeof(two), 0) == TouchEdge::none);
-    assert(feed(t, none, sizeof(none), 0) == TouchEdge::up);
+    assert(!t.isTouched());
+    assert(feed(t, two, sizeof(two), 0) == TouchEdge::none && t.isTouched());
+    assert(feed(t, none, sizeof(none), 0) == TouchEdge::up && !t.isTouched());
 
     assert(feed(t, one, sizeof(one), 180) == TouchEdge::down);
     assert(fabs(t.normX - 1.0) < 1e-9 && fabs(t.normY) < 1e-9);

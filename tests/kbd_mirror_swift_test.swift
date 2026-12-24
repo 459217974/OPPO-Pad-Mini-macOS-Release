@@ -11,6 +11,7 @@ private final class RecordingHID: OPDKeyboardHID {
     nonisolated(unsafe) var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
     nonisolated(unsafe) var onExtraTouchDown: ((Double, Double) -> Void)?
     nonisolated let isTouchScreenReadable = true
+    nonisolated let isTouchScreenTouched = false
     nonisolated func forgetTouches() { calls += 1 }
     nonisolated(unsafe) var calls = 0
 

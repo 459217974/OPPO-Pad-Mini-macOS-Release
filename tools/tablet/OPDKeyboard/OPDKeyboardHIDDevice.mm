@@ -279,6 +279,8 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
 // -----------------------------------------------------------------------------
 - (BOOL)isTouchScreenReadable { return !_touchOpenFailed; }
 
+- (BOOL)isTouchScreenTouched { return _edges.isTouched(); }
+
 - (void)forgetTouches { _edges.forget(); }
 
 - (void)handleTouchReport:(const uint8_t *)report length:(size_t)length {

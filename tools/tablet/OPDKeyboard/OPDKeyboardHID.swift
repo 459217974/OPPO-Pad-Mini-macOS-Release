@@ -15,6 +15,8 @@ protocol OPDKeyboardHID: AnyObject {
     var onExtraTouchDown: ((Double, Double) -> Void)? { get set }
     /// False when the touch screen could not be opened, so none of the touches above are reported.
     var isTouchScreenReadable: Bool { get }
+    /// True while a finger is on the glass, also when several landed together and no edge was reported.
+    var isTouchScreenTouched: Bool { get }
 
     /// Treats every finger as lifted.
     func forgetTouches()
