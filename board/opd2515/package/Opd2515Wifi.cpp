@@ -7713,7 +7713,9 @@ extern "C" int opd2515_wifi_chip_sleep(void) {
     return wifiChipSleep(false);
 }
 
-// Once more after opd2515_wifi_chip_sleep() failed and while the system still sleeps. Takes a few seconds at most.
+// Once more after opd2515_wifi_chip_sleep() failed and while the system still sleeps. Refusals that
+// come at once end it after about a second. Each of the two waits for the worker thread ends after kWifiParkAgainMs, so a
+// worker that does not answer delays the caller by about 10 s.
 extern "C" int opd2515_wifi_chip_sleep_again(void) {
     // A scan may have ended while no thread ran; the worker thread reads that first.
     for (uint32_t ms = 0u; ms < 300u && gWifi.scanActive; ms += 10u) IOSleep(10);
