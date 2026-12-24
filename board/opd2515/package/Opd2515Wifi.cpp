@@ -5285,7 +5285,7 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     const bool crossChan = wifiAwdlCrossChan();
     const bool useOffchanNow = awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan);
 
-    // A frame in mode 2, and any on a shared channel, takes the ring too.
+    // A frame in mode 2, and unicast on a shared channel, takes the ring too.
     wifiAwdlRebuildKicked(!useOffchanNow || gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs);
 
     // 3c. Flush AW-slot-deferred unicast data frames in strict FIFO order as soon as target peer enters our channel
@@ -7243,9 +7243,9 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             const char *p = a + 7;
             if (parseHexOrDecU32(&p, &m) && m <= kAwdlTxModeRing) {
                 gWifi.awdlDataTxMode = m;
-                const char *label = (m == 0u) ? "AUTO(MCC->OFFCHAN,SAME->TCL)" :
+                const char *label = (m == 0u) ? "AUTO(MCC,GROUP->OFFCHAN,SAME->TCL)" :
                                     ((m == 1u) ? "FORCE_OFFCHAN_0x7009" :
-                                     ((m == 2u) ? "FORCE_TCL_BANK1_RAW" : "AUTO(MCC->RING+OFFCHAN,SAME->TCL)"));
+                                     ((m == 2u) ? "FORCE_TCL_BANK1_RAW" : "AUTO(MCC->RING+OFFCHAN,GROUP->OFFCHAN,SAME->TCL)"));
                 sm8845_usbcon_printf("[awdl] data txmode=%u (%s)\r\n", gWifi.awdlDataTxMode, label);
             } else {
                 sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl txmode <0=auto|1=offchan|2=tcl|3=auto with the ring across channels>\r\n");
@@ -7855,7 +7855,9 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
     } else if (path == AwdlTxPath::kNow) {
         wifiEnsureLocks();
         IOLockLock(gWifi.lock);
-        if (gWifi.awdlOffTxCount < WifiCtrlState::kAwdlOffTxQSize) {
+        if (!gWifi.awdlEnabled || !gWifi.awdlVdevUp) {
+            rc = -ENETDOWN; // as above
+        } else if (gWifi.awdlOffTxCount < WifiCtrlState::kAwdlOffTxQSize) {
             auto &q = gWifi.pendAwdlOffTx[gWifi.awdlOffTxTail];
             q.len = static_cast<uint16_t>(rawLen);
             memcpy(q.frame, raw, rawLen);
