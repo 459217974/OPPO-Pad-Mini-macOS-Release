@@ -137,6 +137,7 @@ static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
 static char                    gUsbStatusBuf[512] = {};
+static char                    gBatteryDiagBuf[640] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
 static char                    gBuildInfoBuf[768] = {};
 static char                    gBootGuardBuf[256] = {};
@@ -161,6 +162,7 @@ static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
 static struct sysctl_oid       gOidUsbStatus = {};
+static struct sysctl_oid       gOidBatteryDiag = {};
 static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
@@ -746,6 +748,15 @@ static int sysctlUsbStatus(struct sysctl_oid *, void *, int, struct sysctl_req *
     return err;
 }
 
+static int sysctlBatteryDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    opd2515_battery_format_diag(gBatteryDiagBuf, static_cast<uint32_t>(sizeof(gBatteryDiagBuf)));
+    int err = SYSCTL_OUT(req, gBatteryDiagBuf, strlen(gBatteryDiagBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint64_t total = sm8845_usbcon_klog_info(nullptr);
     return SYSCTL_OUT(req, &total, sizeof(total));
@@ -1024,6 +1035,7 @@ static void registerSysctls() {
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
     regChild(&gOidUsbStatus,   "usb_status",   kRoString, sysctlUsbStatus,   "A", "USB-C OTG live role, VBUS telemetry, idle countdown, and deny mask");
+    regChild(&gOidBatteryDiag, "battery_diag", kRoString, sysctlBatteryDiag, "A", "Battery poll progress and PMIC GLINK TX queue counters");
     regChild(&gOidKlogHead,    "klog_head",    kRoQuad,   sysctlKlogHead,    "Q", "Monotonic sm8845_usbcon kernel log byte offset");
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
