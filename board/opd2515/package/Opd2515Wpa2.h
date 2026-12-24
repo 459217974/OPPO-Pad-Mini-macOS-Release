@@ -909,6 +909,7 @@ struct Wpa2Session {
     uint8_t igtk[16];     // 16B BIP-CMAC-128 IGTK (802.11w PMF)
     uint8_t igtkKeyIdx;   // 4 or 5
     uint8_t igtkIpn[8];   // 6B IPN in [0..5]
+    uint8_t replayCtr[8]; // of the last authenticated EAPOL-Key frame from the AP, big endian
     bool    hasPtk;
     bool    hasGtk;
     bool    hasIgtk;
@@ -1152,6 +1153,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
             act.micFailed = true;
             return act;
         }
+        memcpy(s->replayCtr, eapol + 9u, 8u);
 
         // Unwrap encrypted Key Data if present (GTK KDE + optional IGTK KDE for PMF/WPA3)
         if (hasEncData && keyDataLen >= 24u && keyDataLen <= 496u) {

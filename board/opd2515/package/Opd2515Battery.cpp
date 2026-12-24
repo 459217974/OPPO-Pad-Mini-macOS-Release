@@ -130,6 +130,7 @@ constexpr QuerySpec kPollList[] = {
     { kOpUsbGet,  kUsbType },        // [13]
 };
 constexpr unsigned kPollCount = sizeof(kPollList) / sizeof(kPollList[0]);
+constexpr unsigned kPollOnline = 10u;
 
 static inline uint32_t le32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) |
@@ -189,6 +190,7 @@ class Opd2515Battery : public IOPMPowerSource {
     bool inFlight = false;
     uint32_t cursor = kPollCount;
     int32_t vals[kPollCount];
+    volatile uint32_t asleep = 0, onlineSeq = 0;
     uint32_t validMask = 0;
 
     // Diagnostic scan state (`rproc bat scan`)
@@ -229,7 +231,7 @@ class Opd2515Battery : public IOPMPowerSource {
 
     static void onRefresh(OSObject *owner, IOTimerEventSource *) {
         if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
-            self->beginCycle();
+            if (!self->quiet()) self->beginCycle();
             const uint32_t period = __atomic_load_n(&self->chgSuspActive, __ATOMIC_ACQUIRE) ? 2000u : kRefreshMs;
             self->refreshTimer->setTimeoutMS(period);
         }
@@ -302,10 +304,16 @@ class Opd2515Battery : public IOPMPowerSource {
         opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
+    // The charging firmware reports a change about every 30 s. While the system sleeps only a new charger matters, and every
+    // further question keeps that processor, and with it the memory, awake longer. The charge limit needs all values.
+    bool quiet() const {
+        return __atomic_load_n(&asleep, __ATOMIC_ACQUIRE) != 0u && !(chgLimit.enabled && vals[kPollOnline] != 0);
+    }
+
     void beginCycle() {
         if (!wasUp || scanning) return;
         if (cursor < kPollCount) return;
-        cursor = 0;
+        cursor = quiet() ? kPollOnline : 0u;
         pumpNext();
     }
 
@@ -501,7 +509,7 @@ class Opd2515Battery : public IOPMPowerSource {
             return;
         }
         if (op == kOpNotification) {
-            rxNotif++;
+            __atomic_add_fetch(&rxNotif, 1u, __ATOMIC_RELEASE);
             if (len >= 16u) opd2515_usb_on_battmgr_notif(le32(msg + 12));
             beginCycle();
             return;
@@ -580,6 +588,13 @@ class Opd2515Battery : public IOPMPowerSource {
         } else {
             rxErr++;
             validMask &= ~(1u << cursor);
+        }
+        if (cursor == kPollOnline) {
+            __atomic_add_fetch(&onlineSeq, 1u, __ATOMIC_RELEASE);
+            if (quiet()) {
+                cursor = kPollCount;
+                return;
+            }
         }
         cursor++;
         if (cursor >= kPollCount) finishCycle();
@@ -798,10 +813,21 @@ public:
         if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
         if (has(11)) out->vbusMv    = vals[11] / 1000;
         if (has(12)) out->ibusMa    = vals[12] / 1000;
+        if (has(6))  out->chargeUah = vals[6];
         if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
         out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
 
+    uint32_t notifs() const { return __atomic_load_n(&rxNotif, __ATOMIC_ACQUIRE); }
+    uint32_t onlineAnswers(uint32_t *online) const {
+        const uint32_t seq = __atomic_load_n(&onlineSeq, __ATOMIC_ACQUIRE);
+        *online = ((validMask >> kPollOnline) & 1u) != 0u && vals[kPollOnline] != 0 ? 1u : 0u;
+        return seq;
+    }
+    void systemSleep(bool on) {
+        __atomic_store_n(&asleep, on ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!on) requestRefresh();
+    }
     void requestRefresh() {
         __atomic_store_n(&refreshReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -1061,6 +1087,21 @@ extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out) {
         return;
     }
     gBattery->getTelemetry(out);
+}
+
+// Notifications from the charging firmware since boot: a charger came or went, among others.
+extern "C" uint32_t opd2515_battery_notifs(void) {
+    return gBattery ? gBattery->notifs() : 0u;
+}
+
+// Counts the firmware's answers to "is a charger connected" and gives the last one.
+extern "C" uint32_t opd2515_battery_online_answers(uint32_t *online) {
+    *online = 0u;
+    return gBattery ? gBattery->onlineAnswers(online) : 0u;
+}
+
+extern "C" void opd2515_battery_system_sleep(int on) {
+    if (gBattery) gBattery->systemSleep(on != 0);
 }
 
 extern "C" void opd2515_battery_refresh_now(void) {

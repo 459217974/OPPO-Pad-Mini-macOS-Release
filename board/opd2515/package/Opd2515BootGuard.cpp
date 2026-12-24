@@ -148,6 +148,11 @@ int doConfirmHealthy(const char *why) {
     }
     uint32_t rb = 0u;
     int rc = opd2515_sdam71_write_u32_bg(newRaw, &rb);
+    // Tried again: a boot that stays unconfirmed counts as a failed one.
+    for (uint32_t i = 0; rc != 0 && i < 5u; ++i) {
+        IOSleep(500);
+        rc = opd2515_sdam71_write_u32_bg(newRaw, &rb);
+    }
     if (rc == 0) {
         gBg.lastRaw = rb;
         gBg.wdog.confirmed = true;

@@ -1,0 +1,82 @@
+# UFS link HIBERN8 enter/exit for the suspend-to-idle loop (sm8845_ufs_hibern8).
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -43,6 +43,7 @@
+ void sm8845_ufs_run_bench(void);
+ uint64_t sm8845_ufs_get_io_ops(void);
+ uint32_t sm8845_ufs_get_inflight(void);
++int sm8845_ufs_hibern8(bool enter);
+ void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+ int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
+ int sm8845_ufs_esp_set_lease(uint32_t seconds);
+@@ -87,6 +88,7 @@
+ #define HCS_UTRLRDY         (1u << 1)
+ #define HCS_UCRDY           (1u << 3)
+ #define UIC_DME_GET         0x01u
++#define UIC_DME_HIBER_ENTER 0x17u
+ #define UIC_DME_HIBER_EXIT  0x18u
+ #define WLUN_UFS_DEVICE     OPD_UFS_WLUN_DEVICE
+ 
+@@ -1510,7 +1512,62 @@
+ 	return __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED) |
+ 	    __atomic_load_n(&g_ufs_read_active, __ATOMIC_SEQ_CST);
+ }
++
++/*
++ * Puts the M-PHY link into HIBERN8 or brings it back. For the suspend-to-idle loop: every other thread is stopped
++ * and the controller's interrupt is masked at the distributor. Polls; 0, or <0 with the link state then unknown
++ * (-16: a transfer is outstanding, nothing was sent).
++ */
++int
++sm8845_ufs_hibern8(bool enter)
++{
++	const uint32_t changed = enter ? IS_UHES : IS_UHXS;
++	const uint32_t bits = IS_UCCS | IS_UHXS | IS_UHES | IS_UPMS;
++	uint64_t t0;
++	int rc = 0;
+ 
++	if (!g_hc) {
++		return -19;
++	}
++	if (sm8845_ufs_get_inflight() != 0 || rd32(g_hc + REG_UTRLDBR) != 0) {
++		return -16;
++	}
++	if (!(rd32(g_hc + REG_HCS) & HCS_UCRDY)) {
++		return -11;
++	}
++	const uint32_t ie = rd32(g_hc + REG_IE);
++	wr32(g_hc + REG_IE, 0);
++	wr32(g_hc + REG_IS, bits);
++	wr32(g_hc + REG_UCMDARG1, 0);
++	wr32(g_hc + REG_UCMDARG2, 0);
++	wr32(g_hc + REG_UCMDARG3, 0);
++	dsb_sy();
++	wr32(g_hc + REG_UICCMD, enter ? UIC_DME_HIBER_ENTER : UIC_DME_HIBER_EXIT);
++	dsb_sy();
++	for (t0 = now_us(); (rd32(g_hc + REG_IS) & IS_UCCS) == 0;) {
++		if (now_us() - t0 > 200000ULL) {
++			rc = -60;
++			break;
++		}
++	}
++	if (rc == 0 && (rd32(g_hc + REG_UCMDARG2) & 0xffu) != 0) {
++		rc = -5;
++	}
++	for (t0 = now_us(); rc == 0 && (rd32(g_hc + REG_IS) & changed) == 0;) {
++		if (now_us() - t0 > 200000ULL) {
++			rc = -61;
++		}
++	}
++	/* HCS.UPMCRS: 0 PWR_OK, 1 PWR_LOCAL. */
++	if (rc == 0 && ((rd32(g_hc + REG_HCS) >> 8) & 7u) > 1u) {
++		rc = -6;
++	}
++	wr32(g_hc + REG_IS, bits);
++	wr32(g_hc + REG_IE, ie);
++	dsb_sy();
++	return rc;
++}
++
+ void
+ sm8845_ufs_set_io_boost_hook(void (*fn)(void))
+ {

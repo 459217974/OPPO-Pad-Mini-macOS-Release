@@ -16,6 +16,7 @@
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515LpmProto.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -28,6 +29,8 @@
 
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
+extern "C" void opd2515_wifi_chip_wake(void);
+extern "C" int  opd2515_wifi_chip_sleep(void);
 extern "C" int  opd2515_wpss_restart(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
@@ -668,6 +671,28 @@ bool recovering() {
 bool ringFaulted() {
     return __atomic_load_n(&gRingFault, __ATOMIC_ACQUIRE);
 }
+
+// Host access to the Wi-Fi chip is paused so that its processor may sleep (opd2515_wifi_chip_sleep).
+constexpr uint32_t kWifiRun     = 0u;
+constexpr uint32_t kWifiParkReq = 1u; // the worker thread is asked to stop at the top of its loop
+constexpr uint32_t kWifiParked  = 2u; // the worker thread stopped: nothing polls the rings
+constexpr uint32_t kWifiResume  = 3u; // the chip is awake again: the worker thread tells the firmware and goes on
+constexpr uint32_t kWifiParkWaitMs = 15000u; // longer than the 10 attempts of wifiWowEnter()
+volatile uint32_t gWifiPark   = kWifiRun;
+volatile int32_t  gWifiWowRc  = 0;     // result of the last wifiWowEnter()
+volatile uint32_t gWifiWowAck = 0u;    // last HTC suspend answer (kHtcMsgSuspend*), 0 = none yet
+volatile uint32_t gWifiWowUp  = 0u;    // WMI_WOW_WAKEUP_HOST events seen
+bool              gWifiWowAwdl = false; // AWDL ran before the firmware was suspended
+constexpr uint32_t kWowBlockTx    = 1u;  // hold back outgoing data frames
+constexpr uint32_t kWowWakeEvents = 2u;  // tell the firmware which events may wake it
+constexpr uint32_t kWowDataFilter = 4u;  // drop broadcast other than ARP, unless a magic packet may wake the host
+constexpr uint32_t kWowNoPause    = 8u;  // WOW_IFACE_PAUSE_DISABLED
+constexpr uint32_t kWowKeepAwdl   = 16u; // leave AWDL running
+constexpr uint32_t kWowIdlePs     = 32u; // idle power save while suspended
+constexpr uint32_t kWowMagic      = 64u; // a magic packet wakes the host
+uint32_t          gWifiWowCfg   = kWowBlockTx | kWowWakeEvents | kWowDataFilter | kWowIdlePs;
+uint32_t          gWifiWowFlags = 0u;   // flags word of WMI_WOW_ENABLE
+uint32_t          gWifiWowTries = 0u;   // requests sent by the last wifiWowEnter()
 
 void reportRingFault() {
     __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);
@@ -1486,6 +1511,7 @@ bool wifiRunHtcHandshake() {
 
 // ---- WMI TX & Event Parsers ----
 bool wmiSendCmd(uint32_t cmdId, const uint8_t *tlvBuf, uint32_t tlvLen) {
+    if (__atomic_load_n(&gWifiPark, __ATOMIC_ACQUIRE) == kWifiParked) return false;
     if (!gWifi.htcReady || !gWifi.wmiEp) return false;
     uint8_t *pkt = gWifi.wmiTxBuf;
     if (4u + tlvLen > sizeof(gWifi.wmiTxBuf)) return false;
@@ -2146,6 +2172,11 @@ void wmiProcessOneEvent(bool verboseEvents) {
     uint8_t ep = 0xffu;
     uint8_t *buf = gWifi.wmiEvtBuf;
     uint32_t n = htcPollOne(&ep, buf, sizeof(gWifi.wmiEvtBuf));
+    if (n >= 2u && ep == 0u) {
+        const uint16_t msg = rdLe16(buf);
+        if (msg == kHtcMsgSuspendComplete || msg == kHtcMsgSuspendNack) gWifiWowAck = msg;
+        return;
+    }
     if (n < 4u) return;
     if (ep != gWifi.wmiEp) return;
 
@@ -2168,6 +2199,12 @@ void wmiProcessOneEvent(bool verboseEvents) {
         sm8845_usbcon_printf(
             "[wifi] WMI SERVICE_READY_EXT2 (0x4022): len=%u tlv0=0x%08x w04=0x%08x w10=0x%08x w14=0x%08x w20=0x%08x\r\n",
             tlvLen, t0, w1, w4, w5, w8);
+    } else if (evtId == kWmiEvtWowWakeupHost) {
+        gWifiWowUp = gWifiWowUp + 1u;
+        sm8845_usbcon_printf("[wifi] wow event: len=%u %08x %08x %08x %08x %08x\r\n", tlvLen,
+                             tlvLen >= 4u ? rdLe32(tlvs) : 0u, tlvLen >= 8u ? rdLe32(tlvs + 4u) : 0u,
+                             tlvLen >= 12u ? rdLe32(tlvs + 8u) : 0u, tlvLen >= 16u ? rdLe32(tlvs + 12u) : 0u,
+                             tlvLen >= 20u ? rdLe32(tlvs + 16u) : 0u);
     } else if (evtId == kWmiEvtPdevTemp) {
         int32_t degC = (tlvLen >= 8u) ? static_cast<int32_t>(rdLe32(tlvs + 4u)) : 0;
         sm8845_usbcon_printf("[wifi] WMI PDEV_TEMP: %d C (raw=0x%08x len=%u)\r\n",
@@ -2815,6 +2852,7 @@ void dpReapTxCompLocked() {
 int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot = nullptr) {
     if (!gWifi.dpReady || !frame || len < 14u || len > kDpBufStride) return EINVAL;
     if (!forceEapol && gWifi.staState != OPD_STA_UP) return ENOBUFS;
+    if ((gWifiWowCfg & kWowBlockTx) && __atomic_load_n(&gWifiPark, __ATOMIC_ACQUIRE) != kWifiRun) return ENOBUFS;
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
@@ -3290,9 +3328,11 @@ bool wifiSetDbglogEnable(bool enable) {
     uint8_t buf[0x50u];
     uint32_t len = buildWmiDbglogCfgCmd(buf, 4u, enable ? 0xffffu : 0u);
     bool ok1 = wmiSendCmd(kWmiCmdDbglogCfg, buf, len);
-    const uint32_t bmOff[2] = { 0u, 0u };
+    // "Off" keeps the error messages of one module. With every module silent, the firmware refuses WMI_WOW_ENABLE after the
+    // first WMI_VDEV_DOWN, until logging is turned on again. Errors of all modules are about 1.4 events per second at idle.
+    const uint32_t bmOff[2] = { 1u << kDbglogModuleWmi, 0u };
     const uint32_t bmOn[2]  = { 0xffffffffu, 0x1fu };
-    len = buildWmiDbglogCfgCmd(buf, 5u, enable ? 0u : 6u, enable ? bmOn : bmOff, 2u);
+    len = buildWmiDbglogCfgCmd(buf, 5u, enable ? kDbglogVerbose : kDbglogError, enable ? bmOn : bmOff, 2u);
     bool ok2 = wmiSendCmd(kWmiCmdDbglogCfg, buf, len);
     if (ok1 && ok2) __atomic_store_n(&gWifi.dbglogEnabled, enable, __ATOMIC_RELEASE);
     return ok1 && ok2;
@@ -3334,6 +3374,9 @@ void wifiApplyPostConnectParams() {
     bool kaOk = wifiSetStaKeepalive(30u); // stock wifi_live_state.txt: gStaKeepAlivePeriod=30, Method=1 (NULL)
     // Wave 3A T3.2 E3-verified: auto-enable WCN7750 STA Power Save (200 ms inactivity timeout)
     // to eliminate ~124.5-151.7 mW med / ~274.9-378.1 mW mean lit-idle CAM overhead (runtime override: `s6 wifi ps off`).
+    // With power save on, the firmware receives one beacon out of this many: 10 delays incoming packets by up to 1 s and
+    // misses most broadcast (ARP, mDNS), 1 keeps the delay near one beacon period.
+    (void)wmiSetVdevParam(kVdevParamListenInterval, 1u);
     const bool autoPs = __atomic_load_n(&gWifi.staPsAutoEnable, __ATOMIC_ACQUIRE);
     bool psOk = autoPs ? wifiSetStaPowersave(true) : false;
     sm8845_usbcon_printf("[wifi] post-connect params: wmm=%u keepalive(30s)=%u ps(auto=%u)=%u\r\n",
@@ -3368,7 +3411,7 @@ void wifiSendPostReadyRfConfig() {
     //    and 2x2 chainmasks TX/RX + 2G/5G (0x1, 0x2, 0x48, 0x49, 0x4a, 0x4b = 3)
     static const struct { uint32_t id; uint32_t val; } kRfParams[] = {
         { 0x25u, 1u     }, // WMI_PDEV_PARAM_ANI_ENABLE
-        { 0x2cu, 0u     }, // WMI_PDEV_PARAM_IDLE_PS_CONFIG
+        { kWmiPdevParamIdlePs, 0u }, // WMI_PDEV_PARAM_IDLE_PS_CONFIG; on only while the system sleeps (wifiWowEnter)
         { 0x03u, 0x114u }, // WMI_PDEV_PARAM_TXPOWER_LIMIT2G (20 dBm | 0x100)
         { 0x04u, 0x114u }, // WMI_PDEV_PARAM_TXPOWER_LIMIT5G (20 dBm | 0x100)
         { 0x01u, 3u     }, // WMI_PDEV_PARAM_TX_CHAIN_MASK (2x2)
@@ -4029,6 +4072,43 @@ void wifiAwdlRequestTsf(uint32_t vdevId) {
     (void)wmiSendCmd(kWmiCmdVdevTsfTstampAction, buf, len);
 }
 
+// Last part of the stock teardown order (VDEV_STOP -> VDEV_DOWN -> PEER_DELETE -> VDEV_DELETE) for vdev 1. While vdev 1
+// exists, even stopped, the firmware answers WMI_WOW_ENABLE with kHtcMsgSuspendNack and the Wi-Fi processor stays awake.
+__attribute__((noinline))
+bool wifiAwdlDeleteVdev() {
+    if (!gWifi.awdlVdevCreated) return true;
+    memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
+    if (gWifi.awdlBssPeerCreated) {
+        gWifi.gotAwdlPeerDeleteResp = false;
+        uint8_t pbuf[0x14u];
+        buildWmiPeerDeleteCmd(pbuf, 1u, gWifi.awdlVdevMac);
+        (void)wmiSendCmd(kWmiCmdPeerDelete, pbuf, sizeof(pbuf));
+        for (uint32_t ms = 0; ms < 250u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
+            wmiDrainEvents(8u, false);
+            IOSleep(5);
+        }
+        if (!gWifi.gotAwdlPeerDeleteResp) {
+            sm8845_usbcon_printf("[awdl] WARNING: VDEV 1 BSS PEER_DELETE timeout\r\n");
+        }
+        gWifi.awdlBssPeerCreated = false;
+    }
+    gWifi.gotAwdlVdevDeleteResp = false;
+    uint8_t delBuf[8];
+    buildWmiVdevDeleteCmd(delBuf, 1u);
+    (void)wmiSendCmd(kWmiCmdVdevDelete, delBuf, sizeof(delBuf));
+    for (uint32_t ms = 0; ms < 250u && !gWifi.gotAwdlVdevDeleteResp; ms += 5u) {
+        wmiDrainEvents(8u, false);
+        IOSleep(5);
+    }
+    if (!gWifi.gotAwdlVdevDeleteResp) {
+        sm8845_usbcon_printf("[awdl] WARNING: VDEV 1 DELETE_RESP (0x5006) timeout; keeping vdev1 slot to avoid FW assert\r\n");
+        return false;
+    }
+    gWifi.awdlVdevCreated = false;
+    memset(gWifi.awdlVdevMac, 0, 6u);
+    return true;
+}
+
 __attribute__((noinline))
 bool wifiAwdlDoStart(uint32_t freqMhz) {
     if (!gWifi.wmiReady || !gWifi.vdevCreated) {
@@ -4080,35 +4160,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
             (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
             gWifi.awdlVdevUp = false;
         }
-        memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
-        if (gWifi.awdlBssPeerCreated) {
-            gWifi.gotAwdlPeerDeleteResp = false;
-            uint8_t pbuf[0x14u];
-            buildWmiPeerDeleteCmd(pbuf, 1u, gWifi.awdlVdevMac);
-            (void)wmiSendCmd(kWmiCmdPeerDelete, pbuf, sizeof(pbuf));
-            for (uint32_t ms = 0; ms < 250u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
-                wmiDrainEvents(8u, false);
-                IOSleep(5);
-            }
-            if (!gWifi.gotAwdlPeerDeleteResp) {
-                sm8845_usbcon_printf("[awdl] WARNING: VDEV 1 BSS PEER_DELETE timeout\r\n");
-            }
-            gWifi.awdlBssPeerCreated = false;
-        }
-        gWifi.gotAwdlVdevDeleteResp = false;
-        uint8_t delBuf[8];
-        buildWmiVdevDeleteCmd(delBuf, 1u);
-        (void)wmiSendCmd(kWmiCmdVdevDelete, delBuf, sizeof(delBuf));
-        for (uint32_t ms = 0; ms < 250u && !gWifi.gotAwdlVdevDeleteResp; ms += 5u) {
-            wmiDrainEvents(8u, false);
-            IOSleep(5);
-        }
-        if (!gWifi.gotAwdlVdevDeleteResp) {
-            sm8845_usbcon_printf("[awdl] WARNING: VDEV 1 DELETE_RESP (0x5006) timeout; keeping vdev1 slot to avoid FW assert\r\n");
-            return false;
-        }
-        gWifi.awdlVdevCreated = false;
-        memset(gWifi.awdlVdevMac, 0, 6u);
+        if (!wifiAwdlDeleteVdev()) return false;
     }
 
     char cc[3] = {'C', 'N', '\0'};
@@ -4341,6 +4393,7 @@ void wifiAwdlDoStop() {
         (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
         gWifi.awdlVdevUp = false;
     }
+    (void)wifiAwdlDeleteVdev();
     sm8845_usbcon_printf("[awdl] STOPPED (rxPsf=%u rxMif=%u txPsf=%u compOk=%u compErr=%u)\r\n",
                          gWifi.awdl.rxPsfTotal, gWifi.awdl.rxMifTotal, gWifi.awdl.txPsfTotal,
                          gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr);
@@ -5320,6 +5373,109 @@ void recoverWifi() {
 }
 
 // ---- Main Wi-Fi background worker thread ----
+// Worker thread: what the firmware answers for the sleeping host. Without the first, other machines lose this one's address
+// within seconds and a magic packet cannot reach it. Without the second, the AP drops the connection at its next group rekey.
+__attribute__((noinline))
+void wifiWowOffload(bool on) {
+    static uint8_t buf[kArpNsOffloadMax];
+    static WifiOffloadAddrs addrs;
+    if (gWifiWowCfg & kWowMagic) {
+        addrs = {};
+        if (on) {
+            addrs.v4Count = opd2515_wifi_net_addresses(false, addrs.v4[0], 4u, kOffloadV4Max);
+            addrs.v6Count = opd2515_wifi_net_addresses(true, addrs.v6[0], 16u, kOffloadV6Max);
+        }
+        (void)wmiSendCmd(kWmiCmdArpNsOffload, buf, buildWmiArpNsOffloadCmd(buf, 0u, on ? &addrs : nullptr, gWifi.macAddr));
+    }
+    if (gWifi.vdevUp && gWifi.wpa2.handshakeDone) {
+        (void)wmiSendCmd(kWmiCmdGtkOffload, buf, buildWmiGtkOffloadCmd(buf, 0u, on, gWifi.wpa2.ptk, gWifi.wpa2.replayCtr));
+        memset(buf, 0, sizeof(buf));
+    }
+}
+
+// Pipe 2 carries WMI_WOW_WAKEUP_HOST. Its status ring raises an interrupt for every entry: the chip writes the GIC
+// interrupt number (MSI data) to the doorbell behind kMsiIovaAddr. As in linux ath11k_hal_srng_dst_hw_init, the write needs the enable
+// bit in the upper address word; PRODUCER_INT_SETUP holds the batch threshold in words.
+constexpr uint32_t kMsiEnable = 1u << 8;
+void wifiCe2Irq(bool on) {
+    const uint32_t r0 = gWifi.ce2.status.r0;
+    barWr32(gWifi.barVa, r0 + 0x50u, on ? opd2515_lpm::kIntidWifiCe2 : 0u);
+    barWr32(gWifi.barVa, r0 + 0x4cu, on ? kMsiEnable : 0u);
+    barWr32(gWifi.barVa, r0 + 0x24u, on ? gWifi.ce2.status.esz : 0u);
+}
+
+// Worker thread: asks the firmware to suspend and waits until it stopped using the host. The firmware may refuse while
+// it is busy, so ask again a few times (linux ath12k_wow_enable does the same).
+__attribute__((noinline))
+int32_t wifiWowEnter() {
+    gWifiWowAwdl = gWifi.awdlEnabled && !(gWifiWowCfg & kWowKeepAwdl);
+    if (gWifiWowAwdl || (gWifi.awdlVdevCreated && !(gWifiWowCfg & kWowKeepAwdl))) wifiAwdlDoStop();
+    uint8_t buf[0x10u];
+    if (gWifiWowCfg & kWowWakeEvents) {
+        (void)wmiSendCmd(kWmiCmdWowWakeEvents, buf, buildWmiWowWakeEventsCmd(buf, 0u, true,
+                         kWowStaWakeEvents | ((gWifiWowCfg & kWowMagic) ? kWowMagicEvent : 0u)));
+    }
+    if ((gWifiWowCfg & kWowDataFilter) && !(gWifiWowCfg & kWowMagic)) {
+        (void)wmiSendCmd(kWmiCmdHwDataFilter, buf, buildWmiHwDataFilterCmd(buf, 0u, true, kFilterBroadcast));
+    }
+    wifiWowOffload(true);
+    // Without WMI_PDEV_PARAM_IDLE_PS_CONFIG the firmware accepts the suspend but WPSS never enters its sleep state.
+    if (gWifiWowCfg & kWowIdlePs) {
+        (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, kWmiPdevParamIdlePs, 1u));
+    }
+    const uint32_t len = buildWmiWowEnableCmd(buf, (gWifiWowCfg & kWowNoPause) ? 1u : 0u, gWifiWowFlags);
+    for (uint32_t attempt = 0u; attempt < 10u; ++attempt) {
+        gWifiWowAck = 0u;
+        gWifiWowTries = attempt + 1u;
+        if (!wmiSendCmd(kWmiCmdWowEnable, buf, len)) return -5;
+        for (uint32_t ms = 0u; ms < 1000u && gWifiWowAck == 0u; ms += 2u) {
+            wmiDrainEvents(16u, false);
+            (void)wifiPollDp();
+            if (gWifiWowAck == 0u) IOSleep(2);
+        }
+        if (gWifiWowAck == kHtcMsgSuspendComplete) {
+            if (gWifiWowCfg & kWowMagic) wifiCe2Irq(true);
+            return 0;
+        }
+        if (gWifiWowAck == 0u) return -60;
+        for (uint32_t ms = 0u; ms < 200u; ms += 4u) {
+            wmiDrainEvents(16u, false);
+            (void)wifiPollDp();
+            IOSleep(4);
+        }
+    }
+    return -16;
+}
+
+// Worker thread: tells the firmware that the host is back and waits for its answer.
+__attribute__((noinline))
+void wifiWowLeave() {
+    uint8_t buf[0x10u];
+    const uint32_t seen = gWifiWowUp;
+    if (gWifiWowCfg & kWowMagic) wifiCe2Irq(false);
+    const uint32_t len = buildWmiWowHostWakeupCmd(buf, false);
+    const bool sent = wmiSendCmd(kWmiCmdWowHostWakeup, buf, len);
+    uint32_t ms = 0u;
+    for (; sent && gWifiWowRc == 0 && ms < 3000u && gWifiWowUp == seen; ms += 2u) {
+        wmiDrainEvents(16u, false);
+        (void)wifiPollDp();
+        if (gWifiWowUp == seen) IOSleep(2);
+    }
+    sm8845_usbcon_printf("[wifi] wow leave: sent=%u answered=%u after %ums\r\n", sent ? 1u : 0u,
+                         gWifiWowUp != seen ? 1u : 0u, ms);
+    if (gWifiWowCfg & kWowIdlePs) {
+        (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, kWmiPdevParamIdlePs, 0u));
+    }
+    wifiWowOffload(false);
+    if ((gWifiWowCfg & kWowMagic) && (gWifiWowCfg & kWowWakeEvents)) { // the setting may be off at the next sleep
+        (void)wmiSendCmd(kWmiCmdWowWakeEvents, buf, buildWmiWowWakeEventsCmd(buf, 0u, false, kWowMagicEvent));
+    }
+    if (gWifiWowCfg & kWowDataFilter) {
+        (void)wmiSendCmd(kWmiCmdHwDataFilter, buf, buildWmiHwDataFilterCmd(buf, 0u, false, kFilterBroadcast));
+    }
+    if (gWifiWowAwdl) (void)wifiAwdlDoStart(0u);
+}
+
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
     sm8845_usbcon_printf("[wifi] worker thread started: bringing up WCN7750 SNOC + DP + en0...\r\n");
@@ -5354,6 +5510,22 @@ void wifiWorkerLoop(void *, wait_result_t) {
     unsigned busyBatches = 0;
     uint64_t nextRecovery = 0;
     for (;;) {
+        const uint32_t park = __atomic_load_n(&gWifiPark, __ATOMIC_ACQUIRE);
+        if (park == kWifiParkReq) {
+            gWifiWowRc = ringFaulted() ? -5 : wifiWowEnter();
+            uint32_t want = kWifiParkReq;
+            if (!__atomic_compare_exchange_n(&gWifiPark, &want, kWifiParked, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                wifiWowLeave(); // the caller gave up waiting
+                continue;
+            }
+        }
+        if (park == kWifiResume) {
+            __atomic_store_n(&gWifiPark, kWifiRun, __ATOMIC_RELEASE);
+            if (!ringFaulted()) wifiWowLeave();
+        } else if (park != kWifiRun) {
+            IOSleep(2);
+            continue;
+        }
         if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
             IOSleep(50);
             continue;
@@ -6242,6 +6414,26 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         }
         return true;
     }
+    if (strncmp(subcmd, "wow ", 4) == 0) {
+        // Suspends the firmware for `ms` with macOS running, to see whether the Wi-Fi processor sleeps.
+        const char *p = subcmd + 4;
+        uint32_t cfg = 0u, ms = 0u, flags = 0u;
+        if (!parseHexOrDecU32(&p, &cfg) || !parseHexOrDecU32(&p, &ms) || ms > 20000u) {
+            sm8845_usbcon_printf("[wifi] usage: s6 wifi wow <cfg: 1 block tx|2 wake events|4 filter|8 no pause|16 keep awdl|32 idle ps|64 magic packet> <ms> [flags]\r\n");
+            return true;
+        }
+        (void)parseHexOrDecU32(&p, &flags);
+        gWifiWowCfg = cfg;
+        gWifiWowFlags = flags;
+        const int rc = opd2515_wifi_chip_sleep();
+        if (rc == 0) {
+            IOSleep(ms);
+            opd2515_wifi_chip_wake();
+        }
+        sm8845_usbcon_printf("[wifi] wow test: cfg=0x%x flags=0x%x rc=%d tries=%u ack=%u\r\n", cfg, flags, rc,
+                             gWifiWowTries, gWifiWowAck);
+        return true;
+    }
     if (strcmp(subcmd, "recover") == 0) {
         if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
             sm8845_usbcon_printf("[wifi] recover ignored (ceReady=0)\r\n");
@@ -6534,6 +6726,51 @@ extern "C" void opd2515_wifi_awdl_country_get(char cc[3]) {
     } else {
         cc[0] = 'C'; cc[1] = 'N'; cc[2] = '\0';
     }
+}
+
+// Lets the Wi-Fi processor sleep. Its registers must not be touched until opd2515_wifi_chip_wake(), so the worker thread
+// is parked and txLock stays held in between. Both calls must come from the same thread. Returns 0 when it may sleep.
+extern "C" int opd2515_wifi_chip_sleep(void) {
+    if (gWifi.staState != OPD_STA_UP || gWifi.scanActive || !gWifi.dpReady || ringFaulted()) return -11;
+    wifiEnsureLocks();
+    // Only a running worker takes a request: one made during kWifiResume would be lost, and a second caller would wait for
+    // a kWifiParked that the first one ends. Both waits are bounded, since macOS cannot finish going to sleep until then.
+    uint32_t state = kWifiRun;
+    for (uint32_t ms = 0u; !__atomic_compare_exchange_n(&gWifiPark, &state, kWifiParkReq, false, __ATOMIC_ACQ_REL,
+                                                        __ATOMIC_ACQUIRE); ms += 2u) {
+        if (ms >= kWifiParkWaitMs) return -EBUSY;
+        state = kWifiRun;
+        IOSleep(2);
+    }
+    for (uint32_t ms = 0u; __atomic_load_n(&gWifiPark, __ATOMIC_ACQUIRE) != kWifiParked; ms += 2u) {
+        state = kWifiParkReq;
+        if (ms >= kWifiParkWaitMs && __atomic_compare_exchange_n(&gWifiPark, &state, kWifiRun, false, __ATOMIC_ACQ_REL,
+                                                                 __ATOMIC_ACQUIRE)) return -ETIMEDOUT;
+        IOSleep(2);
+    }
+    IOLockLock(gWifi.txLock);
+    if (gWifiWowRc != 0) {
+        const int32_t rc = gWifiWowRc;
+        IOLockUnlock(gWifi.txLock);
+        __atomic_store_n(&gWifiPark, kWifiResume, __ATOMIC_RELEASE);
+        return rc;
+    }
+    const int rc = opd2515_wpss_smp2p_soc_wake(-1);
+    if (rc != 0) opd2515_wifi_chip_wake();
+    return rc;
+}
+
+// Whether a magic packet ends the next opd2515_wifi_chip_sleep().
+extern "C" void opd2515_wifi_wake_on_magic(bool on) {
+    gWifiWowCfg = on ? gWifiWowCfg | kWowMagic : gWifiWowCfg & ~kWowMagic;
+}
+
+extern "C" void opd2515_wifi_chip_wake(void) {
+    int rc = -1;
+    for (unsigned i = 0u; i < 3u && rc != 0; ++i) rc = opd2515_wpss_smp2p_soc_wake(1);
+    if (rc != 0) reportRingFault(); // the worker restarts the Wi-Fi processor instead of touching a sleeping chip
+    IOLockUnlock(gWifi.txLock);
+    __atomic_store_n(&gWifiPark, kWifiResume, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {

@@ -82,6 +82,32 @@ uint32_t opd2515_adsp_get_cb7_fsr(void);
 int opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint32_t *out_unit, uint32_t *out_width);
 int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet);
 
+int  opd2515_wifi_chip_sleep(void);
+void opd2515_lpm_rail_system(void);
+void opd2515_lpm_soc_ms(uint64_t ms[3]);
+int  opd2515_usb_system_sleep(void);
+void opd2515_wifi_wake_on_magic(bool on);
+bool opd2515_lpm_net_drain(void);
+void opd2515_usb_system_wake(void);
+bool opd2515_lpm_clk_wants_usb(void);
+void opd2515_lpm_clk_usb_halted(bool halted);
+void opd2515_sys_sleep_set(int (*sleep)(void));
+bool opd2515_sys_sleep_enabled(void);
+void opd2515_sys_sleep_set_dark(bool dark);
+void opd2515_buttons_note_system_wake(void);
+bool opd2515_audio_system_sleep(int sleep);
+bool opd2515_mic_system_sleep(void);
+int  opd2515_sensors_lid_closed(void);
+uint32_t opd2515_battery_notifs(void);
+uint32_t opd2515_battery_online_answers(uint32_t *online);
+void opd2515_battery_system_sleep(int on);
+void opd2515_mic_system_wake(void);
+uint64_t opd2515_buttons_screen_on_since(void);
+void opd2515_buttons_set_screen_off(int off, const char *reason);
+void opd2515_buttons_system_sleep(void);
+void opd2515_wifi_chip_wake(void);
+int  opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc, int stopMdp, int *mdpRc,
+                        uint32_t wake);
 void opd2515_psci_idle_probe(uint32_t *out_ver, int32_t *out_susp_feat, int32_t *out_set_mode, int32_t *out_res);
 int  opd2515_psci_idle_set_mode(uint32_t mode);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -1447,10 +1473,435 @@ static void dumpPmIdle(bool doProbe) {
         (unsigned long long)uiSk, (unsigned long long)fails, lastErr);
 }
 
+// The one `pm freeze` run in progress (the console worker is the only user).
+struct FreezeRun {
+    int32_t  rc;
+    int32_t  ddrRc;
+    int32_t  mdpRc;
+    int32_t  wifiRc;
+    uint32_t mode;
+    bool     chgSusp;
+    uint64_t out[6];
+    uint64_t ns[2];
+    Opd2515BatteryTelemetry bat[2];
+    uint64_t cl5Cnt[2], cl5Ns[2], ss3Cnt[2], ss3Ns[2], cl5Den[2], ss3Den[2];
+};
+static FreezeRun gFreezeRun;
+static uint32_t  gFreezeWakeMode; // 1: woken by interrupt and RSC timer only, 2: also send the `lpm rail` votes, 4: UFS link in HIBERN8
+static FreezeRun gFreezeFirst; // the first of the two runs of `pm freeze … unplug`, mode 0 = none
+
 __attribute__((noinline))
-static void runPmSleep(uint32_t sec, bool useChgSusp) {
-    if (sec < 3u) sec = 3u;
-    if (sec > 60u) sec = 60u;
+static void freezeSample(unsigned i) {
+    FreezeRun &r = gFreezeRun;
+    opd2515_battery_refresh_now();
+    IOSleep(600);
+    opd2515_battery_get_telemetry(&r.bat[i]);
+    absolutetime_to_nanoseconds(mach_continuous_time(), &r.ns[i]);
+    opd2515_psci_idle_get_stats(nullptr, nullptr, &r.cl5Cnt[i], &r.ss3Cnt[i], nullptr, nullptr, &r.cl5Ns[i], &r.ss3Ns[i],
+                                nullptr, nullptr, nullptr, nullptr);
+    opd2515_psci_idle_get_ext(&r.cl5Den[i], &r.ss3Den[i], nullptr, nullptr, nullptr, nullptr);
+}
+
+__attribute__((noinline))
+static void freezeRun(uint32_t sec, bool lowDdr, bool stopMdp, bool wifiSleep) {
+    gFreezeRun = {};
+    IOSleep(2000);
+    freezeSample(0);
+    int ddrRc = 1, mdpRc = 1, wifiRc = 1;
+    if (wifiSleep) wifiRc = opd2515_wifi_chip_sleep();
+    if (lowDdr && ddrEnsureProbed() && gDdr.voteLock) {
+        IOLockLock(gDdr.voteLock);
+        const uint32_t cur = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+        const uint32_t high = cur > opd2515_lpm::kDdrRestoreKbps ? cur : opd2515_lpm::kDdrRestoreKbps;
+        const auto low = opd2515_lpm::clampDdrSleepPair(1u);
+        const uint32_t ddr[2][3] = {
+            { gDdr.shAddr, rpmhBcmVoteWord(low.shKbps, gDdr.shUnit, gDdr.shWidth, 16u, true),
+              rpmhBcmVoteWord(high, gDdr.shUnit, gDdr.shWidth, 16u, true) },
+            { gDdr.mcAddr, rpmhBcmVoteWord(low.mcKbps, gDdr.mcUnit, gDdr.mcWidth, 4u, true),
+              rpmhBcmVoteWord(high, gDdr.mcUnit, gDdr.mcWidth, 4u, true) },
+        };
+        gFreezeRun.rc = opd2515_lpm_freeze(sec, gFreezeRun.out, ddr, &ddrRc, stopMdp, &mdpRc, gFreezeWakeMode);
+        if (ddrRc <= 0) __atomic_store_n(&gDdr.curKbps, high, __ATOMIC_RELEASE);
+        IOLockUnlock(gDdr.voteLock);
+    } else {
+        gFreezeRun.rc = opd2515_lpm_freeze(sec, gFreezeRun.out, nullptr, &ddrRc, stopMdp, &mdpRc, gFreezeWakeMode);
+    }
+    if (wifiRc == 0) opd2515_wifi_chip_wake();
+    gFreezeRun.wifiRc = wifiRc;
+    gFreezeRun.ddrRc = ddrRc;
+    gFreezeRun.mdpRc = mdpRc;
+    freezeSample(1);
+}
+
+__attribute__((noinline))
+static void freezePrint(const FreezeRun &r) {
+    const uint32_t mode = r.mode;
+    const bool chgSusp = r.chgSusp;
+    const uint64_t winMs = (r.ns[1] - r.ns[0]) / 1000000ULL;
+    sm8845_usbcon_printf(
+        "\r\n[pm] freeze WAKE rc=%d mode=%u slept=%llums polls=%llu ipi=%llu other=%llu irq=%llu missing=0x%llx\r\n",
+        r.rc, mode, (unsigned long long)(r.out[0] / 1000000ULL), (unsigned long long)r.out[1],
+        (unsigned long long)r.out[2], (unsigned long long)r.out[3], (unsigned long long)r.out[4],
+        (unsigned long long)r.out[5]);
+    sm8845_usbcon_printf(
+        "[pm] freeze avg_mw=%u uah=%d->%d mv=%d window=%llums chg_susp=%u usb=%u ddr_low=%d mdp_off=%d wifi=%d\r\n",
+        opd2515_lpm::avgPowerMw(r.bat[0].chargeUah, r.bat[1].chargeUah, r.bat[1].vbatMv, winMs),
+        r.bat[0].chargeUah, r.bat[1].chargeUah, r.bat[1].vbatMv, (unsigned long long)winMs,
+        chgSusp ? 1u : 0u, r.bat[1].usbOnline, r.ddrRc, r.mdpRc, r.wifiRc);
+    sm8845_usbcon_printf(
+        "[pm] freeze cl5=%llu/%llums ss3=%llu/%llums den=%llu/%llu\r\n",
+        (unsigned long long)(r.cl5Cnt[1] - r.cl5Cnt[0]), (unsigned long long)((r.cl5Ns[1] - r.cl5Ns[0]) / 1000000ULL),
+        (unsigned long long)(r.ss3Cnt[1] - r.ss3Cnt[0]), (unsigned long long)((r.ss3Ns[1] - r.ss3Ns[0]) / 1000000ULL),
+        (unsigned long long)(r.cl5Den[1] - r.cl5Den[0]), (unsigned long long)(r.ss3Den[1] - r.ss3Den[0]));
+}
+
+// macOS system sleep (`pm sys on`): IOCPUSleepKernel() calls sysSleep() after the drivers went down.
+struct SysSleep {
+    uint32_t maxSec; // 0: until the power key
+    uint32_t wifi;
+    uint32_t count;
+    uint32_t chunks;
+    int32_t  rc;
+    int32_t  wifiRc;
+    uint32_t audio;  // bit 0: microphone stopped, bit 1: playback stopped
+    uint64_t sleptNs;
+    uint64_t ss3Ns;
+    Opd2515BatteryTelemetry bat; // when the last sleep began
+    uint64_t batNs;
+    uint64_t retries; // attempts at the deepest state that came too early
+    uint64_t soc[3]; // ms in aosd, cxsd, ddr during the last sleep
+    thread_call_t screenOn;
+    uint64_t alarm[opd2515_lpm::kAlarmCount]; // UTC seconds, 0: not set
+    uint32_t wake;                            // the WakeAlarm that ended the last sleep, or kAlarmNone
+    uint32_t darkWakes;
+    uint32_t remote;      // why a message from another processor ended the last sleep
+    uint32_t remoteIrqs;  // messages that arrived during the last sleep
+    uint32_t onlineSeq;   // answers about the charger already seen
+    uint32_t asleep;
+    uint32_t lidOpened;
+    uint32_t lidTold;     // 0 nothing, 1 open, 2 closed
+    OSObject *alarmHandle;
+};
+static SysSleep gSys;
+
+// powerd sets these on its way into sleep.
+static IOReturn sysAlarmSet(OSObject *, const OSSymbol *type, OSObject *val, uintptr_t) {
+    OSData *data = OSDynamicCast(OSData, val);
+    if (!data || data->getLength() < sizeof(IOPMCalendarStruct)) return kIOReturnBadArgument;
+    const IOPMCalendarStruct *c = static_cast<const IOPMCalendarStruct *>(data->getBytesNoCopy());
+    const uint32_t kind = type->isEqualTo(kIOPMSettingAutoWakeCalendarKey) ? opd2515_lpm::kAlarmUser :
+                          type->isEqualTo(kIOPMSettingSleepServiceWakeCalendarKey) ? opd2515_lpm::kAlarmService :
+                          opd2515_lpm::kAlarmMaintenance;
+    const uint64_t utc = opd2515_lpm::calendarToUtc(c->year, c->month, c->day, c->hour, c->minute, c->second);
+    __atomic_store_n(&gSys.alarm[kind], utc, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[pm] wake alarm %s=%llu\r\n", type->getCStringNoCopy(), (unsigned long long)utc);
+    return kIOReturnSuccess;
+}
+
+static void sysAlarmListen(void) {
+    static const OSSymbol *keys[4] = {};
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (gSys.alarmHandle || !root) return;
+    keys[0] = OSSymbol::withCString(kIOPMSettingAutoWakeCalendarKey);
+    keys[1] = OSSymbol::withCString(kIOPMSettingMaintenanceWakeCalendarKey);
+    keys[2] = OSSymbol::withCString(kIOPMSettingSleepServiceWakeCalendarKey);
+    if (keys[0] && keys[1] && keys[2]) (void)root->registerPMSettingController(keys, sysAlarmSet, root, 0, &gSys.alarmHandle);
+    static uint32_t netFeature = 0u;
+    root->publishFeature("WakeOnMagicPacket", kIOPMSupportedOnAC, &netFeature);
+}
+
+static uint64_t sysBattery(Opd2515BatteryTelemetry *b);
+
+static uint64_t utcNow(void) {
+    clock_sec_t secs = 0;
+    clock_usec_t usecs = 0;
+    clock_get_calendar_microtime(&secs, &usecs);
+    return static_cast<uint64_t>(secs);
+}
+
+// `kern.opd2515.sleep_alarm`: seconds until a screen-off wake, for tests. A sleep that begins before then ends there.
+extern "C" uint32_t opd2515_sleep_alarm_get(void) {
+    const uint64_t at = __atomic_load_n(&gSys.alarm[opd2515_lpm::kAlarmTest], __ATOMIC_ACQUIRE), now = utcNow();
+    return at > now ? static_cast<uint32_t>(at - now) : 0u;
+}
+
+extern "C" void opd2515_sleep_alarm_set(uint32_t sec) {
+    __atomic_store_n(&gSys.alarm[opd2515_lpm::kAlarmTest], sec ? utcNow() + sec : 0u, __ATOMIC_RELEASE);
+}
+
+// The cover closed or opened. macOS sleeps on a closed cover unless an external display and power are connected.
+// True: the system is asleep and wakes by itself if it has to.
+extern "C" bool opd2515_pm_lid(bool closed) {
+    if (!opd2515_sys_sleep_enabled()) return false;
+    if (!closed) __atomic_store_n(&gSys.lidOpened, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gSys.asleep, __ATOMIC_ACQUIRE) != 0u) return true;
+    // Told again after every wake, macOS would take an open cover for the user's doing and light the screen in a dark wake.
+    if (__atomic_exchange_n(&gSys.lidTold, closed ? 2u : 1u, __ATOMIC_ACQ_REL) == (closed ? 2u : 1u)) return false;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        (void)root->receivePowerNotification(closed ? uint32_t(kIOPMClamshellClosed) : uint32_t(kIOPMClamshellOpened) | uint32_t(kIOPMSetValue));
+    }
+    return false;
+}
+
+// Another processor sent something while the system slept. Its message is handled by the threads that run now.
+__attribute__((noinline))
+static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
+    const bool was = *online;
+    uint32_t now = 0u;
+    const uint32_t seen = gSys.onlineSeq;
+    for (uint32_t ms = 0u; ms < 50u || (ms < 200u && opd2515_battery_notifs() != *notifs); ms += 2u) {
+        IOSleep(2);
+        if (opd2515_battery_notifs() != *notifs && opd2515_battery_online_answers(&now) != seen) {
+            *online = now != 0u;
+            break;
+        }
+    }
+    *notifs = opd2515_battery_notifs();
+    gSys.onlineSeq = opd2515_battery_online_answers(&now);
+    return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,
+                                   opd2515_sensors_lid_closed() == 1, was, *online);
+}
+
+__attribute__((noinline))
+static uint64_t sysBattery(Opd2515BatteryTelemetry *b) {
+    opd2515_battery_refresh_now();
+    IOSleep(600);
+    opd2515_battery_get_telemetry(b);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns;
+}
+
+static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
+    if (!opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote)) opd2515_buttons_set_screen_off(0, "wake");
+    Opd2515BatteryTelemetry b = {};
+    const uint64_t ms = (sysBattery(&b) - gSys.batNs) / 1000000ULL;
+    sm8845_usbcon_printf("[pm] sys sleep #%u: slept=%llums avg_mw=%u uah=%d->%d mv=%d window=%llums usb=%u->%u"
+                         " aosd=%llums cxsd=%llums ddr=%llums chunks=%u ss3=%llums retries=%llu alarm=%u remote=%u/%u\r\n", gSys.count,
+                         (unsigned long long)(gSys.sleptNs / 1000000ULL),
+                         opd2515_lpm::avgPowerMw(gSys.bat.chargeUah, b.chargeUah, b.vbatMv, ms), gSys.bat.chargeUah,
+                         b.chargeUah, b.vbatMv, (unsigned long long)ms, gSys.bat.usbOnline, b.usbOnline,
+                         (unsigned long long)gSys.soc[0], (unsigned long long)gSys.soc[1], (unsigned long long)gSys.soc[2], gSys.chunks,
+                         (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries, gSys.wake, gSys.remote, gSys.remoteIrqs);
+}
+
+// "Wake for network access" in System Settings. It is offered and used with a charger only, as on a MacBook.
+static bool sysNetWake(void) {
+    unsigned long on = 0ul;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    return gSys.bat.usbOnline != 0u && root && root->getAggressiveness(kPMEthernetWakeOnLANSettings, &on) == kIOReturnSuccess && on != 0ul;
+}
+
+static int sysSleep(void) {
+    static uint64_t out[6];
+    (void)thread_call_cancel_wait(gSys.screenOn); // the last wake's, still pending when the system sleeps again at once
+    opd2515_buttons_system_sleep();
+    __atomic_store_n(&gSys.lidOpened, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
+    gSys.batNs = sysBattery(&gSys.bat);
+    opd2515_lpm_rail_system();
+    uint64_t soc[3];
+    opd2515_lpm_soc_ms(soc);
+    const uint32_t mode = opd2515_psci_idle_get_mode();
+    uint64_t ss3[2] = {};
+    opd2515_psci_idle_get_stats(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &ss3[0], nullptr, nullptr, nullptr, nullptr);
+    gSys.audio = opd2515_mic_system_sleep() ? 1u : 0u;
+    if (opd2515_audio_system_sleep(1)) gSys.audio |= 2u;
+    const bool net = sysNetWake();
+    opd2515_wifi_wake_on_magic(net);
+    if (net) (void)opd2515_lpm_net_drain();
+    gSys.wifiRc = gSys.wifi ? opd2515_wifi_chip_sleep() : 1;
+    const bool usb = opd2515_lpm_clk_wants_usb() && opd2515_usb_system_sleep() != 0;
+    opd2515_lpm_clk_usb_halted(usb);
+    gSys.chunks = 0u;
+    gSys.sleptNs = 0u;
+    gSys.retries = 0u;
+    uint64_t alarms[opd2515_lpm::kAlarmCount];
+    for (uint32_t i = 0; i < opd2515_lpm::kAlarmCount; ++i) alarms[i] = __atomic_exchange_n(&gSys.alarm[i], 0u, __ATOMIC_ACQ_REL);
+    uint32_t maxSec = gSys.maxSec, alarmSec = 0u;
+    uint32_t alarm = opd2515_lpm::nextAlarm(alarms, utcNow(), &alarmSec);
+    if (alarm != opd2515_lpm::kAlarmNone && (maxSec == 0u || alarmSec < maxSec)) maxSec = alarmSec;
+    else alarm = opd2515_lpm::kAlarmNone;
+    int rc = 0;
+    gSys.remote = opd2515_lpm::kRemoteNone;
+    gSys.remoteIrqs = 0u;
+    uint32_t notifs = opd2515_battery_notifs();
+    bool online = gSys.bat.usbOnline != 0u;
+    opd2515_battery_system_sleep(1);
+    uint32_t answered = 0u;
+    gSys.onlineSeq = opd2515_battery_online_answers(&answered);
+    do {
+        int ddrRc = 1, mdpRc = 1;
+        uint32_t sec = opd2515_lpm::kFreezeMaxSec;
+        const uint32_t gone = static_cast<uint32_t>(gSys.sleptNs / 1000000000ULL);
+        if (maxSec != 0u) {
+            if (gone + opd2515_lpm::kFreezeMinSec > maxSec) break;
+            if (maxSec - gone < sec) sec = maxSec - gone;
+        }
+        bzero(out, sizeof(out));
+        // SS3 stops the CPU timers that the threads running between two freezes wait on; the freeze sets one that runs on.
+        (void)opd2515_psci_idle_set_mode(3u);
+        rc = opd2515_lpm_freeze(sec, out, nullptr, &ddrRc, 1, &mdpRc, net && gSys.wifiRc == 0 ? 31u : 15u);
+        (void)opd2515_psci_idle_set_mode(mode);
+        gSys.sleptNs += out[0];
+        gSys.retries += out[3];
+        gSys.chunks++;
+        if (rc == -1 && out[4] == opd2515_lpm::kIntidIpcc) {
+            gSys.remoteIrqs++;
+            gSys.remote = sysRemoteEvent(&notifs, &online);
+            if (gSys.remote == opd2515_lpm::kRemoteNone) rc = 0;
+        } else if (rc == -1 && out[4] == opd2515_lpm::kIntidWifiCe2) {
+            gSys.remote = opd2515_lpm::kRemoteNet;
+        }
+    } while (rc == 0);
+    opd2515_battery_system_sleep(0);
+    opd2515_lpm_clk_usb_halted(false);
+    if (usb) opd2515_usb_system_wake();
+    if (gSys.wifiRc == 0) opd2515_wifi_chip_wake();
+    (void)opd2515_audio_system_sleep(0);
+    if (gSys.audio & 1u) opd2515_mic_system_wake();
+    opd2515_psci_idle_get_stats(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &ss3[1], nullptr, nullptr, nullptr, nullptr);
+    gSys.ss3Ns = ss3[1] - ss3[0];
+    opd2515_lpm_soc_ms(gSys.soc);
+    for (uint32_t i = 0; i < 3u; ++i) gSys.soc[i] -= soc[i];
+    gSys.rc = rc;
+    gSys.count++;
+    gSys.wake = rc == 0 ? alarm : static_cast<uint32_t>(opd2515_lpm::kAlarmNone);
+    const bool dark = opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote);
+    opd2515_sys_sleep_set_dark(dark);
+    if (dark) gSys.darkWakes++;
+    // "rtc" makes the root domain tell powerd which alarm this was
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        root->claimSystemWakeEvent(root, kIOPMWakeEventSource, rc == 0 ? "rtc" :
+                                   gSys.remote == opd2515_lpm::kRemoteLid ? "lid" :
+                                   gSys.remote == opd2515_lpm::kRemoteCharger ? "charger" :
+                                   gSys.remote == opd2515_lpm::kRemoteNet ? "WiFi.MagicPacket" : "PowerButton");
+    }
+    __atomic_store_n(&gSys.asleep, 0u, __ATOMIC_RELEASE);
+    const int lid = opd2515_sensors_lid_closed();
+    if (lid >= 0) (void)opd2515_pm_lid(lid == 1);
+    if (!dark) opd2515_buttons_note_system_wake();
+    uint64_t at = 0;
+    clock_interval_to_deadline(300, kMillisecondScale, &at);
+    (void)thread_call_enter_delayed(gSys.screenOn, at);
+    return rc;
+}
+
+static bool sysInstall(bool on, uint32_t maxSec, uint32_t wifi) {
+    if (on && !gSys.screenOn) gSys.screenOn = thread_call_allocate(sysScreenOn, nullptr);
+    if (on && !gSys.screenOn) return false;
+    if (on) sysAlarmListen();
+    if (on) { // a sleep that has begun already keeps its limit when `pm sys off` arrives
+        gSys.maxSec = maxSec;
+        gSys.wifi = wifi;
+    }
+    opd2515_sys_sleep_set(on ? sysSleep : nullptr);
+    const int lid = on ? opd2515_sensors_lid_closed() : -1;
+    if (lid >= 0) (void)opd2515_pm_lid(lid == 1);
+    return true;
+}
+
+// `kern.opd2515.idle_sleep`
+struct IdleSleep {
+    uint32_t mode;
+    uint32_t offs;
+    thread_call_t screenOff;
+};
+static IdleSleep gIdle;
+
+static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
+    gIdle.offs++;
+    opd2515_buttons_set_screen_off(1, "idle");
+}
+
+extern "C" uint32_t opd2515_idle_sleep_get_mode(void) {
+    return __atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {
+    if (mode >= opd2515_lpm::kIdleModes) return false;
+    if (mode != opd2515_lpm::kIdleAwake && !gIdle.screenOff) {
+        gIdle.screenOff = thread_call_allocate(idleScreenOff, nullptr);
+        if (!gIdle.screenOff) return false;
+    }
+    if (!sysInstall(mode == opd2515_lpm::kIdleSystem, 0u, 1u)) return false;
+    __atomic_store_n(&gIdle.mode, mode, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u\r\n", mode);
+    return true;
+}
+
+static uint64_t msSince(uint64_t then, uint64_t now) {
+    uint64_t ns = 0;
+    if (now > then) absolutetime_to_nanoseconds(now - then, &ns);
+    return ns / 1000000ULL;
+}
+
+// macOS blanked the display. True: the idle-sleep setting covers it, so the blank is drawn and the panel goes off.
+extern "C" bool opd2515_idle_sleep_on_blank(void) {
+    const uint64_t now = mach_absolute_time();
+    if (!opd2515_lpm::idleBlankTurnsOff(__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE), opd2515_buttons_is_screen_off() != 0,
+                                        msSince(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE), now),
+                                        msSince(opd2515_buttons_screen_on_since(), now))) return false;
+    (void)thread_call_enter(gIdle.screenOff);
+    return true;
+}
+
+static void sysPrint(bool on) {
+    sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u screen_offs=%u dark_wakes=%u\r\n", gIdle.mode, gIdle.offs, gSys.darkWakes);
+    sm8845_usbcon_printf(
+        "\r\n[pm] sys on=%u max=%us wifi=%u count=%u last rc=%d wifi=%d audio=%u chunks=%u slept=%llums ss3=%llums\r\n",
+        on ? 1u : 0u, gSys.maxSec, gSys.wifi, gSys.count, gSys.rc, gSys.wifiRc, gSys.audio, gSys.chunks,
+        (unsigned long long)(gSys.sleptNs / 1000000ULL), (unsigned long long)(gSys.ss3Ns / 1000000ULL));
+}
+
+static uint32_t parseU32(const char *&p);
+
+// `pm sys on [<max s>] [wifi]`, `pm sys alarm <s>` (one screen-off wake), `pm sys off|now|status`
+static void cmdPmSys(const char *p) {
+    if (strncmp(p, "on", 2) == 0) {
+        p += 2;
+        const uint32_t maxSec = parseU32(p);
+        while (*p == ' ') p++;
+        (void)sysInstall(true, maxSec, strncmp(p, "wifi", 4) == 0 ? 1u : 0u);
+    } else if (strcmp(p, "off") == 0) {
+        (void)sysInstall(false, 0u, 0u);
+    } else if (strncmp(p, "alarm ", 6) == 0) {
+        p += 6;
+        opd2515_sleep_alarm_set(parseU32(p));
+    }
+    sysPrint(opd2515_sys_sleep_enabled());
+}
+
+// Waits until USB power is gone, then 10 s for the fuel gauge to follow the battery current.
+__attribute__((noinline))
+static bool waitUnplugged(uint32_t limitSec) {
+    sm8845_usbcon_printf("\r\n[pm] waiting up to %us for the cable to be unplugged\r\n", limitSec);
+    for (uint32_t s = 0u; s < limitSec; ++s) {
+        Opd2515BatteryTelemetry b = {};
+        opd2515_battery_refresh_now();
+        IOSleep(1000);
+        opd2515_battery_get_telemetry(&b);
+        if (b.usbOnline == 0u) {
+            IOSleep(10000);
+            return true;
+        }
+    }
+    sm8845_usbcon_printf("[pm] still plugged in, nothing measured\r\n");
+    return false;
+}
+
+// freezeMode 0: the system keeps running with the panel off. 1..3: every CPU is stopped in that PSCI idle mode
+// (`pm freeze`) until `sec` passed or the power key is pressed.
+__attribute__((noinline))
+static void runPmSleep(uint32_t sec, bool useChgSusp, uint32_t freezeMode, bool lowDdr, bool stopMdp,
+                       bool wifiSleep) {
+    if (freezeMode != 0u) {
+        sec = opd2515_lpm::clampFreezeSec(sec);
+    } else {
+        if (sec < 3u) sec = 3u;
+        if (sec > 60u) sec = 60u;
+    }
     sm8845_usbcon_printf("\r\n[pm] sleep ENTER dur=%us chg_susp=%u (OLED 0x28/0x10 + Touch pause + CPU 384MHz + GPU IFPC + PSCI C4 + usbcon quiet)\r\n",
                          sec, useChgSusp ? 1u : 0u);
     const uint32_t prevFreqGov = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE);
@@ -1478,7 +1929,7 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     }
     opd2515_gpu_set_dcvs(1);
     opd2515_gpu_set_ifpc(1);
-    (void)opd2515_psci_idle_set_mode(prevIdleMode >= 1u ? prevIdleMode : 1u);
+    (void)opd2515_psci_idle_set_mode(freezeMode != 0u ? freezeMode : (prevIdleMode >= 1u ? prevIdleMode : 1u));
     opd2515_psci_idle_set_ui_until(0ULL);
 
     // 2b. Explicitly release APPS ACV perfmode before dark sleep, plus optional DDR/LLCC paired sleep floor
@@ -1505,14 +1956,16 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     // 3. Optional plugged-in INPUT_SUSPEND for true battery-only sleep_mw measurement
     bool didSusp = false;
     if (useChgSusp && sec >= 15u) {
-        didSusp = (opd2515_battery_chg_suspend(sec + 4u) == 0);
+        didSusp = (opd2515_battery_chg_suspend(sec + (freezeMode != 0u ? 15u : 4u)) == 0);
     }
 
     // 4. Relax USB-C console polling during sleep window (auto-restores on timeout or RX)
     sm8845_usbcon_set_quiet(sec);
 
+    if (freezeMode != 0u) freezeRun(sec, lowDdr, stopMdp, wifiSleep);
+
     // Sleep in 2s slices, refreshing battery near the end of the window (after 10s gauge settle!)
-    for (uint32_t e = 0; e < sec; e += 2u) {
+    for (uint32_t e = 0; freezeMode == 0u && e < sec; e += 2u) {
         IOSleep(2000);
         if (e + 4u >= sec) {
             opd2515_battery_refresh_now();
@@ -1551,6 +2004,13 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     opd2515_sensors_set_sleep(0);
     opd2515_penchg_set_screen_on(1);
     opd2515_lpm_set_sleeping(0);
+
+    if (freezeMode != 0u) {
+        gFreezeRun.mode = freezeMode;
+        gFreezeRun.chgSusp = didSusp;
+        freezePrint(gFreezeRun);
+        return;
+    }
 
     const uint64_t dTot = (wn1 - wn0) + (cn1 - cn0) + (ln1 - ln0) + (sn1 - sn0);
     sm8845_usbcon_printf(
@@ -1607,6 +2067,7 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtc     = 35,
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
+    kCmdPmSysNow       = 38,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1695,6 +2156,14 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdSysHealth:
         opd2515_hwmon_dump_health();
         break;
+    case kCmdPmSysNow:
+        opd2515_buttons_set_screen_off(1, "sleep");
+        IOSleep(3000);
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            const IOReturn r = root->receivePowerNotification(kIOPMSleepNow);
+            sm8845_usbcon_printf("\r\n[pm] sys sleep requested rc=0x%x\r\n", r);
+        }
+        break;
     case kCmdSysId:
         opd2515_hwmon_dump_build_id();
         break;
@@ -1723,7 +2192,19 @@ static void stage7Worker(void *, wait_result_t) {
         dumpPmIdle(false);
         break;
     case kCmdPmSleep:
-        runPmSleep(a0 ? a0 : 18u, a1 != 0u);
+        gFreezeFirst.mode = 0u;
+        gFreezeWakeMode = (a1 >> 7) & 7u;
+        if (((a1 >> 1) & 3u) != 0u && (a1 & 64u) != 0u) {
+            if (!waitUnplugged(180u)) break;
+            // Same battery, same boot: Wi-Fi suspended first, then the same freeze without it.
+            runPmSleep(a0, false, (a1 >> 1) & 3u, (a1 & 8u) != 0u, (a1 & 16u) != 0u, true);
+            gFreezeFirst = gFreezeRun;
+            IOSleep(5000);
+            runPmSleep(a0, false, (a1 >> 1) & 3u, (a1 & 8u) != 0u, (a1 & 16u) != 0u, false);
+            break;
+        }
+        runPmSleep(a0 ? a0 : 18u, (a1 & 1u) != 0u, (a1 >> 1) & 3u, (a1 & 8u) != 0u, (a1 & 16u) != 0u,
+                   (a1 & 32u) != 0u);
         break;
     case kCmdUfsBench:
         sm8845_ufs_run_bench();
@@ -2057,6 +2538,52 @@ static int parseStage7Cmd(const char *line) {
         while (*p == ' ') p++;
         uint32_t useChg = (strncmp(p, "chg", 3) == 0) ? 1u : 0u;
         dispatchStage7(kCmdPmSleep, sec ? sec : 18u, useChg);
+        return 1;
+    }
+    if (strcmp(line, "pm sys now") == 0) {
+        dispatchStage7(kCmdPmSysNow);
+        return 1;
+    }
+    if (strncmp(line, "pm sys ", 7) == 0) {
+        cmdPmSys(line + 7);
+        return 1;
+    }
+    if (strcmp(line, "pm freeze last") == 0) {
+        if (gFreezeFirst.mode != 0u) freezePrint(gFreezeFirst);
+        freezePrint(gFreezeRun);
+        return 1;
+    }
+    if (strncmp(line, "pm freeze", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {
+        const char *p = line + 9;
+        const uint32_t sec = parseU32(p);
+        uint32_t mode = 1u, useChg = 0u;
+        while (*p == ' ') p++;
+        if (strncmp(p, "c4", 2) == 0)       { mode = 1u; p += 2; }
+        else if (strncmp(p, "cl5", 3) == 0) { mode = 2u; p += 3; }
+        else if (strncmp(p, "ss3", 3) == 0) { mode = 3u; p += 3; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "chg", 3) == 0) { useChg = 1u; p += 3; }
+        while (*p == ' ') p++;
+        uint32_t lowDdr = 0u;
+        if (strncmp(p, "ddr", 3) == 0) { lowDdr = 8u; p += 3; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "mdp", 3) == 0) { lowDdr |= 16u; p += 3; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "wifi", 4) == 0) { lowDdr |= 32u; p += 4; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "irq", 3) == 0) { lowDdr |= 128u; p += 3; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "rail", 4) == 0) { lowDdr |= 256u; p += 4; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "ufs", 3) == 0) { lowDdr |= 512u; p += 3; }
+        while (*p == ' ') p++;
+        if (strncmp(p, "unplug", 6) == 0) { lowDdr |= 64u; p += 6; }
+        if (sec == 0u || *p != '\0') {
+            sm8845_usbcon_printf("\r\n[pm] usage: pm freeze <%u-%u s> [c4|cl5|ss3] [chg] [ddr] [mdp] [wifi] [irq] [rail] [ufs] [unplug] | pm freeze last\r\n",
+                                 opd2515_lpm::kFreezeMinSec, opd2515_lpm::kFreezeMaxSec);
+            return 1;
+        }
+        dispatchStage7(kCmdPmSleep, sec, lowDdr | (mode << 1) | useChg);
         return 1;
     }
     if (strncmp(line, "pm ui_swap_mask", 15) == 0 && (line[15] == '\0' || line[15] == ' ')) {

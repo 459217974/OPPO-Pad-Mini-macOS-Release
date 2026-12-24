@@ -1081,6 +1081,24 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     IOLockUnlock(gNet.ioctlLock);
 }
 
+extern "C" uint32_t opd2515_wifi_net_addresses(bool v6, uint8_t *out, uint32_t size, uint32_t max) {
+    if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
+    ifaddr_t *addrs = nullptr;
+    const sa_family_t family = v6 ? AF_INET6 : AF_INET;
+    if (!gNet.ifp || size != (v6 ? 16u : 4u) || ifnet_get_address_list_family(gNet.ifp, &addrs, family) != 0 || !addrs) return 0u;
+    uint32_t n = 0u;
+    for (size_t i = 0; addrs[i] != nullptr && n < max; ++i) {
+        uint8_t sa[28] = {}; // sockaddr_in6
+        if (ifaddr_address(addrs[i], reinterpret_cast<struct sockaddr *>(sa), sizeof(sa)) != 0 || sa[1] != family) continue;
+        uint8_t *to = out + n * size;
+        memcpy(to, sa + (v6 ? 8u : 4u), size);
+        if (v6 && to[0] == 0xfeu && (to[1] & 0xc0u) == 0x80u) to[2] = to[3] = 0u; // the kernel keeps the interface index here
+        n++;
+    }
+    ifnet_free_address_list(addrs);
+    return n;
+}
+
 extern "C" void opd2515_wifi_net_dump_stats(void) {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
     uint32_t flags = gNet.ifp ? static_cast<uint32_t>(ifnet_flags(gNet.ifp)) : 0u;

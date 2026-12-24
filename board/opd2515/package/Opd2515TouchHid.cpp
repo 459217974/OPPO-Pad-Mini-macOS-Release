@@ -50,6 +50,7 @@ extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
+uint32_t opd2515_idle_sleep_get_mode(void);
 volatile uint64_t opd2515_last_hid_inject_us = 0;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -1099,7 +1100,8 @@ void kbdWorkerThread(void *, wait_result_t) {
         }
         if (!haveEv) {
             checkKbdStuckKeyWatchdog(__atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE));
-            const uint32_t kaSec = __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
+            const uint32_t kaSec = opd2515_idle_sleep_get_mode() != 0u ? 0u
+                                 : __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
             if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
                 uint64_t now = mach_absolute_time(), dtNs = 0;
                 if (now > lastKeepaliveAbs) {

@@ -126,6 +126,253 @@ static inline uint64_t qtimerTicksToMs(uint64_t ticks) {
     return ticks / 19200ULL;
 }
 
+// ---------------------------------------------------------------------------
+// 5. Suspend-to-idle (`pm freeze`, 0043-opd2515-s2idle-core.patch)
+// ---------------------------------------------------------------------------
+constexpr uint32_t kFreezeMinSec       = 3u;
+constexpr uint32_t kFreezeMaxSec       = 300u;
+constexpr uint32_t kWdtFreezeMaxMs     = 25000u;
+constexpr uint32_t kFreezePollMs       = 50u;  // shorter than a quick tap of the power key
+constexpr uint32_t kFreezeKeyHoldPolls = 60u;  // 3 s: a key that stays down still wakes
+constexpr uint32_t kFreezeWakeKey      = 1u;
+
+static inline uint32_t clampFreezeSec(uint32_t sec) {
+    return sec < kFreezeMinSec ? kFreezeMinSec : (sec > kFreezeMaxSec ? kFreezeMaxSec : sec);
+}
+
+// The power key wakes on its release, so the buttons driver never sees the press and does not lock the screen
+// again. A key that is already down at the freeze has to come up first.
+struct FreezeKey {
+    bool     armed;
+    uint32_t heldPolls;
+};
+
+static inline uint32_t freezeKeyPoll(FreezeKey &k, bool readOk, bool down) {
+    if (!readOk) return 0u;
+    if (!k.armed) {
+        k.armed = !down;
+        return 0u;
+    }
+    if (down) return ++k.heldPolls >= kFreezeKeyHoldPolls ? kFreezeWakeKey : 0u;
+    return k.heldPolls != 0u ? kFreezeWakeKey : 0u;
+}
+
+// The key raised its wake interrupt: a tap that was already over when it was read still wakes.
+static inline void freezeKeyIrq(FreezeKey &k) {
+    k.armed = true;
+    if (k.heldPolls == 0u) k.heldPolls = 1u;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wake sources that work with the application processor subsystem off (qcom,pdc + qcom,rpmh-rsc)
+// ---------------------------------------------------------------------------
+constexpr uint64_t kPdcPhys            = 0x0b220000ULL;
+constexpr uint64_t kApssRscPhys        = 0x18920000ULL; // drv-2, the HLOS client
+constexpr uint32_t kPdcEnableBank      = 0x010u;        // one bit per pin before version 3.2; absent from 3.2 on, where a read resets the SoC
+constexpr uint32_t kPdcCfg             = 0x110u;        // one word per pin
+constexpr uint32_t kPdcVersion         = 0x1000u;
+constexpr uint32_t kPdcVersion32       = 0x00030200u;
+constexpr uint32_t kPdcLevelHigh       = 4u;
+constexpr uint32_t kPdcCfgEnable       = 1u << 3;       // version 3.2 and later
+constexpr uint32_t kPdcPinSpmi0        = 1u;            // spmi@c426000 periph_irq: level high
+constexpr uint32_t kIntidSpmi0         = 32u + 0x2e9u + kPdcPinSpmi0; // qcom,pdc-ranges <0 0x2e9 0x26>
+
+// The RSC's wake timer: the counter value goes into 32 low and 24 high bits, valid with bit 31 of the high word.
+constexpr uint32_t kRscNextWakeHi      = 0x038u;
+constexpr uint32_t kRscNextWakeLo      = 0x040u;
+static inline uint32_t rscNextWakeHi(uint64_t cval) {
+    return (static_cast<uint32_t>(cval >> 32) & 0x00ffffffu) | 0x80000000u;
+}
+
+// The sleep and wake request sets the RSC sends by itself when the subsystem goes off and comes back.
+// apps_rsc tcs-config <ACTIVE 3> <SLEEP 2> <WAKE 2> <CONTROL 0> <FAST_PATH 1>.
+constexpr uint32_t kTcsBase            = 0xd00u;
+constexpr uint32_t kTcsStride          = 672u;
+constexpr uint32_t kTcsCmdStride       = 24u;
+constexpr uint32_t kTcsCmdEnable       = 0x2cu;
+constexpr uint32_t kTcsCmdMsgid        = 0x34u;
+constexpr uint32_t kTcsCmdAddr         = 0x38u;
+constexpr uint32_t kTcsCmdData         = 0x3cu;
+constexpr uint32_t kTcsSleepFirst      = 3u;
+constexpr uint32_t kTcsWakeFirst       = 5u;
+constexpr uint32_t kTcsCmds            = 16u;
+constexpr uint32_t kTcsMsgWrite        = 8u | (1u << 16);
+constexpr uint32_t kTcsMsgResponse     = 1u << 8;
+constexpr uint32_t kRailSetMax         = 2u * kTcsCmds;
+
+constexpr uint32_t kRailWakeStanding   = 0xffffffffu;
+
+struct RailVote {
+    uint32_t addr;
+    uint32_t sleep;
+    uint32_t wake;
+};
+
+// `kern.opd2515.idle_sleep`: what an idle macOS may do.
+enum IdleSleepMode : uint32_t {
+    kIdleAwake  = 0u, // the panel stays on
+    kIdleScreen = 1u, // macOS's display-sleep timer turns the panel off and locks
+    kIdleSystem = 2u, // and its system-sleep timer powers the SoC down until the power key
+    kIdleModes  = 3u,
+};
+// Alarms powerd sets before the system sleeps, each for one point in time. It chooses them by the user's settings
+// (powernap, tcpkeepalive, scheduled wakes), so the board only has to keep the earliest.
+// Every remote processor's message to the CPUs arrives on this interrupt (IPCC, SPI 246).
+constexpr uint32_t kIntidIpcc = 278u;
+// Interrupt of pipe 2 of the Wi-Fi chip (SPI 0x382, third of `interrupts` of qcom,wcn7750 in live.dts): its firmware asks
+// for the host with a message there. The driver polls, so it is enabled only while the system sleeps.
+constexpr uint32_t kIntidWifiCe2 = 32u + 0x382u;
+
+// Why a sleep ended other than by the power key, an alarm or its limit.
+enum RemoteWake : uint32_t { kRemoteNone = 0u, kRemoteLid = 1u, kRemoteCharger = 2u, kRemoteNet = 3u };
+
+// The cover decides first. Plugging in a charger wakes only with the cover open, as on a MacBook.
+inline uint32_t remoteWake(bool lidOpened, bool lidClosed, bool wasOnline, bool isOnline) {
+    if (lidOpened && !lidClosed) return kRemoteLid;
+    return !lidClosed && !wasOnline && isOnline ? kRemoteCharger : kRemoteNone;
+}
+
+enum WakeAlarm : uint32_t {
+    kAlarmUser        = 0u, // a scheduled wake: the screen goes on
+    kAlarmMaintenance = 1u, // the system wakes with the screen off and goes back to sleep by itself
+    kAlarmService     = 2u,
+    kAlarmTest        = 3u, // `kern.opd2515.sleep_alarm`
+    kAlarmCount       = 4u,
+    kAlarmNone        = kAlarmCount,
+};
+static inline bool alarmIsDark(uint32_t kind) { return kind != kAlarmUser && kind < kAlarmCount; }
+static inline bool wakeIsDark(uint32_t alarm, uint32_t remote) { return alarmIsDark(alarm) || remote == kRemoteNet; }
+
+// The UTC time of an IOPMCalendarStruct, in seconds since 1970; 0 when it is not a date.
+static inline uint64_t calendarToUtc(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t min, uint32_t sec) {
+    constexpr uint16_t kBefore[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+    if (year < 1970u || year > 2099u || month < 1u || month > 12u || day < 1u || day > 31u) return 0u;
+    const uint64_t days = (year - 1970u) * 365u + (year - 1969u) / 4u + kBefore[month - 1u] +
+                          ((year % 4u == 0u && month > 2u) ? 1u : 0u) + day - 1u;
+    return days * 86400u + hour * 3600u + min * 60u + sec;
+}
+
+// The earliest alarm, and the seconds until it. An alarm that has just passed rings after the shortest sleep; one
+// further back is left over and does not count.
+static inline uint32_t nextAlarm(const uint64_t utc[kAlarmCount], uint64_t now, uint32_t *sec) {
+    constexpr uint64_t kLate = 60u;
+    uint32_t kind = kAlarmNone;
+    for (uint32_t i = 0; i < kAlarmCount; ++i) {
+        if (utc[i] == 0u || utc[i] + kLate < now) continue;
+        if (kind == kAlarmNone || utc[i] < utc[kind]) kind = i;
+    }
+    if (kind == kAlarmNone) return kind;
+    const uint64_t left = utc[kind] > now + kFreezeMinSec ? utc[kind] - now : kFreezeMinSec;
+    *sec = left > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(left);
+    return kind;
+}
+
+constexpr uint32_t kIdleOffQuietMs = 30000u; // without input and with the panel on
+
+// macOS blanks the display when its display-sleep timer ran out, but also while it switches between the desktop and
+// the login window. The timer's shortest setting is one minute, so only a blank after a quiet time counts.
+inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, uint64_t sinceInputMs, uint64_t sinceOnMs) {
+    return mode != kIdleAwake && mode < kIdleModes && !screenOff &&
+           sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
+}
+
+// Global clock controller (gcc-alor.ko, base 0x00100000). One running branch keeps the crystal and CX on, so a deep
+// sleep needs them stopped. `lpm clk <mask>` selects the groups that a freeze stops.
+enum GccGroup : uint32_t {
+    kGccBus     = 1u << 0, // the application processors' votes: serial engines, boot ROM, PCIe
+    kGccUfs     = 1u << 1, // only with the storage link in HIBERN8
+    kGccDisplay = 1u << 2, // only with the DPU clock stopped
+    kGccUsb     = 1u << 3, // only with the USB controller halted
+    kGccGpu     = 1u << 4,
+    kGccPll     = 1u << 5, // the application processors' PLL votes
+    kGccAll     = 0x3fu,
+};
+struct GccGate {
+    uint32_t group;
+    uint32_t offset;
+    uint32_t mask; // bits to clear
+    bool     branch; // the register reports its own state in bit 31
+};
+constexpr GccGate kGccGates[] = {
+    { kGccGpu, 0x71010u, 1u, true },
+    { kGccUsb, 0x39018u, 1u, true }, { kGccUsb, 0x3902cu, 1u, true }, { kGccUsb, 0x39068u, 1u, true },
+    { kGccUsb, 0x3906cu, 1u, true }, { kGccUsb, 0x39070u, 1u, true }, { kGccUsb, 0x39094u, 1u, true },
+    { kGccUsb, 0x39090u, 1u, true }, { kGccUsb, 0x39028u, 1u, true },
+    { kGccDisplay, 0x27008u, 1u, true }, { kGccDisplay, 0x2701cu, 1u, true },
+    { kGccUfs, 0x7702cu, 1u, true }, { kGccUfs, 0x77030u, 1u, true }, { kGccUfs, 0x770d8u, 1u, true },
+    { kGccUfs, 0x7707cu, 1u, true }, { kGccUfs, 0x7706cu, 1u, true }, { kGccUfs, 0x770bcu, 1u, true },
+    { kGccUfs, 0x77018u, 1u, true }, { kGccUfs, 0x770f0u, 1u, true }, { kGccUfs, 0x77028u, 1u, true },
+    { kGccBus, 0x52000u, ~0u, false }, { kGccBus, 0x52008u, ~0u, false }, { kGccBus, 0x52010u, ~0u, false },
+    { kGccBus, 0x52018u, ~0u, false }, { kGccBus, 0x52028u, ~0u, false },
+    { kGccPll, 0x52020u, ~0u, false },
+};
+constexpr uint32_t kGccGateCount = sizeof(kGccGates) / sizeof(kGccGates[0]);
+
+inline uint32_t gccGroupsAllowed(uint32_t want, bool ufsAsleep, bool dpuStopped, bool usbHalted) {
+    uint32_t g = want & kGccAll;
+    if (!ufsAsleep) g &= ~static_cast<uint32_t>(kGccUfs);
+    if (!dpuStopped) g &= ~static_cast<uint32_t>(kGccDisplay);
+    if (!usbHalted) g &= ~static_cast<uint32_t>(kGccUsb);
+    // Every other user of the PLLs has to be stopped first.
+    constexpr uint32_t users = kGccBus | kGccUfs | kGccDisplay | kGccUsb;
+    if ((g & users) != users) g &= ~static_cast<uint32_t>(kGccPll);
+    return g;
+}
+
+// Every branch gcc-alor.ko can report on; bit 31 set: stopped.
+constexpr uint32_t kGccBranches[] = {
+    0x10050u, 0x10058u, 0x10068u, 0x1007cu, 0x14004u, 0x14014u, 0x17004u, 0x17020u, 0x1703cu, 0x17058u, 0x17074u, 0x18004u,
+    0x18140u, 0x1827cu, 0x18290u, 0x183ccu, 0x18508u, 0x18644u, 0x18780u, 0x188bcu, 0x1e004u, 0x1e140u, 0x1e27cu, 0x1e3b8u,
+    0x1e4f4u, 0x1e630u, 0x1e76cu, 0x1e8a8u, 0x23000u, 0x23004u, 0x23140u, 0x23144u, 0x23148u, 0x2315cu, 0x23298u, 0x2329cu,
+    0x232a0u, 0x232b4u, 0x233f0u, 0x233f4u, 0x233f8u, 0x2340cu, 0x26014u, 0x26028u, 0x26040u, 0x27008u, 0x2701cu, 0x32018u,
+    0x3202cu, 0x33004u, 0x33008u, 0x3300cu, 0x38004u, 0x39018u, 0x39028u, 0x3902cu, 0x39068u, 0x3906cu, 0x39070u, 0x39090u,
+    0x39094u, 0x64000u, 0x65000u, 0x66000u, 0x6b01cu, 0x6b020u, 0x6b030u, 0x6b040u, 0x6b044u, 0x6b054u, 0x6b064u, 0x6b074u,
+    0x6b0d8u, 0x71010u, 0x77018u, 0x77028u, 0x7702cu, 0x77030u, 0x7706cu, 0x7707cu, 0x770bcu, 0x770d8u, 0x770f0u, 0x7d000u,
+    0x7d02cu, 0x9f008u, 0x9f01cu, 0xa8004u, 0xa8140u, 0xa827cu, 0xa83b8u, 0xa84f4u, 0xa8630u, 0xa876cu, 0xa8770u, 0xa8774u,
+    0xa8778u,
+};
+constexpr uint32_t kGccBranchCount = sizeof(kGccBranches) / sizeof(kGccBranches[0]);
+
+// Without the memory votes the SoC can drop its rails: only with the storage link asleep, and never the display's rail.
+constexpr uint32_t kRpmhMmcx           = 0x30080u;
+
+// What system sleep gives up: the bus votes the boot chain left standing, the crystal, and the rails nothing here uses.
+constexpr RailVote kRailSystemSleep[] = {
+    { 0x50018u, 0x40000000u, kRailWakeStanding }, { 0x50030u, 0x40000000u, kRailWakeStanding },
+    { 0x50008u, 0x40000000u, kRailWakeStanding }, { 0x50010u, 0x40000000u, kRailWakeStanding },
+    { 0x50004u, 0x40000000u, kRailWakeStanding }, { 0x50000u, 0x40000000u, kRailWakeStanding },
+    { 0x50028u, 0x40000000u, kRailWakeStanding },
+    { 0x300e0u, 0u, 3u }, { 0x30000u, 0u, 0u }, { 0x30010u, 0u, 0u },
+    { 0x30060u, 0u, 0u }, { 0x30090u, 0u, 0u }, { 0x30020u, 0u, 0u },
+    { 0x30050u, 0u, 0u }, { 0x300a0u, 0u, 3u }, { 0x300d0u, 0u, 0u },
+    // SN3 SN4 LP0 CE0 QUP0-3 ACV CN1 MM1 CO0: RPMh keeps the last vote of the boot chain, which nothing can read back, and
+    // the memory only goes to self-refresh once every bus vote of the CPUs is 0. Awake, the ones in use get a low vote.
+    { 0x5001cu, 0x40000000u, 0x613c44f0u }, { 0x50020u, 0x40000000u, 0x613c44f0u },
+    { 0x50050u, 0x40000000u, 0x60000001u }, { 0x50038u, 0x40000000u, 0x60000001u },
+    { 0x50040u, 0x40000000u, 0x60000001u }, { 0x50044u, 0x40000000u, 0x60000001u },
+    { 0x50048u, 0x40000000u, 0x60000001u }, { 0x50060u, 0x40000000u, 0x60000001u },
+    { 0x50068u, 0x40000000u, 0x60000001u }, { 0x50034u, 0x40000000u, 0u },
+    { 0x5002cu, 0x40000000u, 0u }, { 0x5004cu, 0x40000000u, 0u },
+};
+static inline bool railAllowed(const RailVote *v, uint32_t n, bool ufsAsleep) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (v[i].addr == kRpmhMmcx) return false;
+        if (!ufsAsleep && (n > 1u || v[i].addr == 0x50000u || v[i].addr == 0x50004u || (v[i].addr >> 16) == 3u)) return false;
+    }
+    return true;
+}
+
+static inline uint32_t tcsCmdOffset(uint32_t tcs, uint32_t cmd, uint32_t reg) {
+    return kTcsBase + kTcsStride * tcs + kTcsCmdStride * cmd + reg;
+}
+
+// Average battery power from the fuel gauge's remaining charge: uAh * mV * 3.6 / ms = mW. 0 when charging.
+static inline uint32_t avgPowerMw(int32_t uahBefore, int32_t uahAfter, int32_t mv, uint64_t ms) {
+    if (uahBefore <= uahAfter || mv <= 0 || ms == 0ULL) return 0u;
+    const uint64_t uah = static_cast<uint64_t>(static_cast<int64_t>(uahBefore) - uahAfter);
+    return static_cast<uint32_t>(uah * static_cast<uint64_t>(mv) * 36ULL / (ms * 10ULL));
+}
+
 } // namespace opd2515_lpm
 
 #endif // OPD2515_LPM_PROTO_H

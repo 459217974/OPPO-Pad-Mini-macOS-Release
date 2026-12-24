@@ -800,6 +800,9 @@ static void testWave3BAlorLlccEncoding() {
 
     assert(kAlorLlccHtwSpec.scid == 11u && kAlorLlccHtwSpec.maxCapKb == 256u && kAlorLlccHtwSpec.attr1 == 0x00001100u);
     assert(!kAlorLlccHtwSpec.writeScidEn && !kAlorLlccHtwSpec.writeScidCacheableEn && !kAlorLlccHtwSpec.staleEn);
+    // alor_data uid 46: SCID 12, 0x1701 KiB, priority 7, fixed size, 23 bonus ways, no reserved way, not activated on init
+    assert(kAlorLlccIslandSpec.scid == 12u && kAlorLlccIslandSpec.resWays == 0u && kAlorLlccIslandSpec.bonusWays == 0x007fffffu);
+    assert(kAlorLlccIslandSpec.attr1 == 0x00007100u && llccV6Attr3Cap(kAlorLlccIslandSpec.maxCapKb, 4u) == 23556u);
 }
 
 static void testWave3BGen8BwDcvs() {

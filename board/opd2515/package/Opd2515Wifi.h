@@ -99,6 +99,8 @@ void  opd2515_ethernet_publish_ready(void);
 void opd2515_wifi_net_attach(void);
 bool opd2515_wifi_net_is_attached(void);
 void opd2515_wifi_net_dump_stats(void);
+// Copies the interface's addresses without a scope id; returns how many.
+uint32_t opd2515_wifi_net_addresses(bool v6, uint8_t *out, uint32_t size, uint32_t max);
 void opd2515_wifi_net_on_client_opened(void);
 void opd2515_wifi_net_note_manual_join(void);
 void opd2515_wifi_net_on_manual_leave(void);

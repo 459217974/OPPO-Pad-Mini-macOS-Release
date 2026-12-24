@@ -99,11 +99,17 @@ constexpr uint32_t kWmiCmdStopScan            = 0x00003002u; // send_scan_stop_c
 constexpr uint32_t kWmiCmdScanChanList        = 0x00003003u; // send_scan_chan_list_cmd_tlv @ 0xed068
 constexpr uint32_t kWmiCmdPdevSetRegdomain    = 0x00004001u; // send_regdomain_info_to_fw_cmd_tlv @ 0xf0d9c
 constexpr uint32_t kWmiCmdPdevSetParam        = 0x00004003u; // send_pdev_param_cmd_tlv @ 0xea498
+constexpr uint32_t kWmiPdevParamIdlePs        = 0x0000002cu; // WMI_PDEV_PARAM_IDLE_PS_CONFIG
 constexpr uint32_t kWmiCmdPdevSetBaseMacaddr  = 0x0000400du; // send_set_base_macaddr_indicate_cmd_tlv @ 0x5dd448
 constexpr uint32_t kWmiCmdPdevGetTemp         = 0x00004010u; // send_get_temperature_cmd_tlv @ 0x0edc5c
 constexpr uint32_t kWmiCmdPdevSetHwMode       = 0x0000401eu; // send_pdev_set_hw_mode_cmd_tlv @ 0xea6f4
 constexpr uint32_t kWmiCmdPdevSetAntennaMode  = 0x00004020u; // wma_send_pdev_set_antenna_mode @ 0x388600
+constexpr uint32_t kWmiCmdWowWakeEvents       = 0x00013003u; // WMI_WOW_ENABLE_DISABLE_WAKE_EVENT_CMDID (linux ath12k)
+constexpr uint32_t kWmiCmdHwDataFilter        = 0x0003b001u; // WMI_HW_DATA_FILTER_CMDID (linux ath12k)
+constexpr uint32_t kWmiCmdWowEnable           = 0x00013004u; // WMI_WOW_ENABLE_CMDID (linux ath12k wmi.h)
 constexpr uint32_t kWmiCmdWowHostWakeup       = 0x00013005u; // send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74
+constexpr uint32_t kWmiCmdArpNsOffload        = 0x00017001u; // WMI_SET_ARP_NS_OFFLOAD_CMDID (linux ath12k wmi.h)
+constexpr uint32_t kWmiCmdGtkOffload          = 0x00019001u; // WMI_GTK_OFFLOAD_CMDID (linux ath12k wmi.h)
 constexpr uint32_t kWmiCmdRequestStats        = 0x00016001u; // send_stats_request_cmd_tlv @ 0x438c54
 constexpr uint32_t kWmiCmdCoexConfig          = 0x00029003u; // send_coex_config_cmd_tlv @ 0x0f542c
 constexpr uint32_t kWmiCmdVdevCreate          = 0x00005001u; // send_vdev_create_cmd_tlv @ 0xe87d0
@@ -155,6 +161,7 @@ constexpr uint32_t kWmiEvtMgmtTxBundleComp    = 0x00007007u; // WMI_MGMT_TX_BUND
 constexpr uint32_t kWmiEvtOffchanDataTxComp   = 0x00007009u; // FW 0xc0397790 (MSG[10363])
 constexpr uint32_t kWmiEvtMgmtSrngReap        = 0x0000700eu; // target_if_mgmt_srng_reap_event_handler @ 0x5f96f8
 constexpr uint32_t kWmiEvtRoam                = 0x0000b001u; // wmi_tlv_attach @ 0x101d98 (TLV0 +4 vdev, +8 reason: 1/7=BMISS)
+constexpr uint32_t kWmiEvtWowWakeupHost       = 0x00013001u; // WMI_WOW_WAKEUP_HOST_EVENTID (linux ath12k wmi.h)
 constexpr uint32_t kWmiEvtUpdateStats         = 0x0001d004u; // wmi_tlv_attach @ 0x10244c (TLV 0x0046 fixed + 240B wmi_pdev_stats)
 constexpr uint32_t kWmiEvtDiagDataContainer   = 0x0001d00du; // fw_diag_data_event_handler @ 0x45ddc4
 constexpr uint32_t kWmiEvtDiagEvent           = 0x0001d011u; // diag_fw_handler @ 0x45de94
@@ -190,6 +197,13 @@ constexpr uint16_t kTlvPeerAssocFixed         = 0x0065u;
 constexpr uint16_t kTlvVhtRateSet             = 0x0066u;
 constexpr uint16_t kTlvStaPsModeFixed         = 0x006cu;
 constexpr uint16_t kTlvStaPsParamFixed        = 0x006du;
+constexpr uint16_t kTlvWowWakeEventsFixed     = 0x0089u;
+constexpr uint16_t kTlvArpNsOffloadFixed      = 0x007bu;
+constexpr uint16_t kTlvArpOffloadTuple        = 0x007cu;
+constexpr uint16_t kTlvNsOffloadTuple         = 0x007du;
+constexpr uint16_t kTlvGtkOffloadFixed        = 0x005bu;
+constexpr uint16_t kTlvHwDataFilterFixed      = 0x026cu;
+constexpr uint16_t kTlvWowEnableFixed         = 0x0077u;
 constexpr uint16_t kTlvWowHostWakeupFixed     = 0x0078u;
 constexpr uint16_t kTlvStaKeepaliveFixed      = 0x007fu;
 constexpr uint16_t kTlvStaKeepaliveArpResp    = 0x0080u;
@@ -219,6 +233,7 @@ constexpr uint16_t kTlvPeerMultiReoEntry      = 0x04c6u;
 // ---- WMI VDEV/PEER parameter IDs & key constants ----
 constexpr uint32_t kVdevParamRtsThres         = 0x01u;
 constexpr uint32_t kVdevParamFragThres        = 0x02u;
+constexpr uint32_t kVdevParamListenInterval   = 0x04u; // beacons between two wake-ups in power save
 constexpr uint32_t kVdevParamEnableRtsCts     = 0x2cu;
 constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
@@ -1058,6 +1073,104 @@ inline uint32_t buildWmiWowHostWakeupCmd(uint8_t out[0x08], bool enableStats = f
     return 0x08u;
 }
 
+// WMI_WOW_ENABLE_CMDID (0x13004, struct wmi_wow_enable_cmd in linux ath12k, 16 B): the firmware stops using the host and
+// answers on HTC endpoint 0 with kHtcMsgSuspendComplete, or kHtcMsgSuspendNack while it is busy.
+constexpr uint16_t kHtcMsgSuspendComplete = 6u;
+constexpr uint16_t kHtcMsgSuspendNack     = 7u;
+// ifaceCfg 0 = WOW_IFACE_PAUSE_ENABLED, 1 = WOW_IFACE_PAUSE_DISABLED.
+inline uint32_t buildWmiWowEnableCmd(uint8_t out[0x10], uint32_t ifaceCfg, uint32_t flags) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvWowEnableFixed, 0x0cu)); // 0x0077000c
+    wrLe32(out + 0x04u, 1u);
+    wrLe32(out + 0x08u, ifaceCfg);
+    wrLe32(out + 0x0cu, flags);
+    return 0x10u;
+}
+
+// Wake events by bit number (enum wmi_wow_wakeup_event in linux ath12k): 0 beacon miss, 2 deauth, 3 magic packet, 4 GTK error,
+// 5 4-way handshake, 8 disassoc, 10 channel switch.
+constexpr uint32_t kWowStaWakeEvents = (1u << 0) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 8) | (1u << 10);
+constexpr uint32_t kWowMagicEvent = 1u << 3;
+inline uint32_t buildWmiWowWakeEventsCmd(uint8_t out[0x10], uint32_t vdevId, bool add, uint32_t bitmap) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvWowWakeEventsFixed, 0x0cu)); // 0x0089000c
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, add ? 1u : 0u);
+    wrLe32(out + 0x0cu, bitmap);
+    return 0x10u;
+}
+
+// Addresses the firmware answers for while the host sleeps (ARP requests and IPv6 neighbour solicitations).
+constexpr uint32_t kOffloadV4Max = 2u;
+constexpr uint32_t kOffloadV6Max = 2u; // more need num_ns_ext_tuples_cfg in WMI_INIT
+constexpr uint32_t kArpTupleSize = 0x18u;
+constexpr uint32_t kNsTupleSize = 0x50u;
+constexpr uint32_t kArpNsOffloadMax = 0x10u + 4u + kOffloadV6Max * kNsTupleSize + 4u + kOffloadV4Max * kArpTupleSize;
+struct WifiOffloadAddrs {
+    uint32_t v4Count;
+    uint32_t v6Count;
+    uint8_t  v4[kOffloadV4Max][4];
+    uint8_t  v6[kOffloadV6Max][16];
+};
+inline uint32_t putNsTuple(uint8_t *out, const uint8_t *addr, const uint8_t mac[6]) {
+    wrLe32(out, makeTlvHdr(kTlvNsOffloadTuple, kNsTupleSize - 4u));
+    if (addr) {
+        static const uint8_t solicited[13] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff };
+        wrLe32(out + 0x04u, 3u); // valid | target_mac valid
+        memcpy(out + 0x08u, addr, 16u);
+        memcpy(out + 0x28u, solicited, 13u);
+        memcpy(out + 0x35u, addr + 13u, 3u);
+        wrWmiMac(out + 0x48u, mac);
+    }
+    return kNsTupleSize;
+}
+// No address (or a null `a`) turns the offload off.
+inline uint32_t buildWmiArpNsOffloadCmd(uint8_t out[kArpNsOffloadMax], uint32_t vdevId, const WifiOffloadAddrs *a,
+                                        const uint8_t mac[6]) {
+    memset(out, 0, kArpNsOffloadMax);
+    const uint32_t v4 = a ? a->v4Count : 0u, v6 = a ? a->v6Count : 0u;
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvArpNsOffloadFixed, 0x0cu));
+    wrLe32(out + 0x08u, vdevId);
+    uint32_t at = 0x10u;
+    wrLe32(out + at, makeTlvHdr(kTlvArrayStruc, static_cast<uint16_t>(kOffloadV6Max * kNsTupleSize)));
+    at += 4u;
+    for (uint32_t i = 0; i < kOffloadV6Max; ++i) at += putNsTuple(out + at, i < v6 ? a->v6[i] : nullptr, mac);
+    wrLe32(out + at, makeTlvHdr(kTlvArrayStruc, static_cast<uint16_t>(kOffloadV4Max * kArpTupleSize)));
+    at += 4u;
+    for (uint32_t i = 0; i < kOffloadV4Max; ++i, at += kArpTupleSize) {
+        wrLe32(out + at, makeTlvHdr(kTlvArpOffloadTuple, kArpTupleSize - 4u));
+        if (i >= v4) continue;
+        wrLe32(out + at + 0x04u, 1u); // valid
+        memcpy(out + at + 0x08u, a->v4[i], 4u);
+    }
+    return at;
+}
+
+// The firmware answers the AP's group key handshakes while enabled. kckKek: 16 + 16 bytes; replay: big endian.
+inline uint32_t buildWmiGtkOffloadCmd(uint8_t out[0x34], uint32_t vdevId, bool enable, const uint8_t kckKek[32],
+                                      const uint8_t replay[8]) {
+    memset(out, 0, 0x34u);
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvGtkOffloadFixed, 0x30u));
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, enable ? 0x01000000u : 0x02000000u);
+    if (enable) {
+        memcpy(out + 0x0cu, kckKek + 16u, 16u);
+        memcpy(out + 0x1cu, kckKek, 16u);
+        for (uint32_t i = 0; i < 8u; ++i) out[0x2cu + i] = replay[7u - i];
+    }
+    return 0x34u;
+}
+
+// Firmware drops what `filter` names while enabled.
+constexpr uint32_t kFilterBroadcast = 1u << 0; // other than ARP
+// Bit 1 drops multicast other than ICMPv6. While it is set, the firmware also misses most broadcast frames of a sleeping
+// host, so ARP requests stay unanswered and a broadcast magic packet needs up to 10 s.
+inline uint32_t buildWmiHwDataFilterCmd(uint8_t out[0x10], uint32_t vdevId, bool enable, uint32_t filter) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvHwDataFilterFixed, 0x0cu)); // 0x026c000c
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, enable ? 1u : 0u);
+    wrLe32(out + 0x0cu, filter);
+    return 0x10u;
+}
+
 // ---- 21. WMI_PDEV_SET_BASE_MACADDR_CMDID (0x400d, send_set_base_macaddr_indicate_cmd_tlv @ 0x5dd448, 16 B) ----
 inline uint32_t buildWmiPdevSetBaseMacaddrCmd(uint8_t out[0x10], uint32_t pdevId, const uint8_t mac[6]) {
     memset(out, 0, 0x10u);
@@ -1279,6 +1392,9 @@ inline uint32_t buildWmiStaKeepaliveCmd(uint8_t out[40], uint32_t vdevId,
 }
 
 // ---- WMI_DBGLOG_CFG_CMD (0x1d003, 80 B, send_dbglog_cmd_tlv @ 0xeaf64) ----
+constexpr uint32_t kDbglogVerbose = 0u;
+constexpr uint32_t kDbglogError   = 5u; // highest level that still logs
+constexpr uint32_t kDbglogModuleWmi = 1u;
 inline uint32_t buildWmiDbglogCfgCmd(uint8_t out[0x50], uint32_t cfgId, uint32_t val,
                                      const uint32_t *bitmap = nullptr, uint32_t bitmapWords = 0u) {
     memset(out, 0, 0x50u);

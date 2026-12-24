@@ -28,6 +28,7 @@ extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" bool opd2515_dpu_als_held(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
+extern "C" bool opd2515_pm_lid(bool closed);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
 static const char *const kSensorsRegVfsPaths[] = {
@@ -246,12 +247,23 @@ struct SensorState {
 static SensorState *gSns = nullptr;
 static IOLock *gSnsLock = nullptr;
 
+// 1 closed, 0 open, <0 not reported yet or switched off
+extern "C" int opd2515_sensors_lid_closed(void) {
+    if (!gSns || !gSns->hallState.initialized || !gSns->hallState.enabled) return -1;
+    return gSns->hallState.closed ? 1 : 0;
+}
+
 // Async worker for Hall cover screen-off / screen-on so GLINK RX never blocks in IOSleep.
 static void hallActionWorker(void *, wait_result_t) {
     for (;;) {
         int32_t req = __atomic_exchange_n(&gSns->hallPendingOff, -1, __ATOMIC_ACQ_REL);
         if (req >= 0) {
             opd2515_buttons_set_screen_off(req ? 1 : 0, "hall");
+            if (req) {
+                // The keys that lock the screen count as user activity, which cancels a sleep that has begun.
+                IOSleep(500);
+                if (gSns->hallState.closed) (void)opd2515_pm_lid(true);
+            }
             continue;
         }
         // Hand off to a new worker or consume a cover-open racing our exit.
@@ -295,13 +307,16 @@ static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *src
 __attribute__((noinline))
 static void processHallEvent(int32_t rawMilli, uint64_t tMs, const char *srcTag) {
     if (!gSns) return;
+    const bool known = gSns->hallState.initialized;
     const auto act = opd2515_aux::hallCoverUpdate(gSns->hallState, rawMilli, tMs);
+    // With system sleep on, macOS learns the cover's state and decides itself. While it sleeps, sysSleep() lights the panel.
+    const bool asleep = (!known || act == opd2515_aux::kHallActionOpenWake) && opd2515_pm_lid(gSns->hallState.closed);
     if (act == opd2515_aux::kHallActionCloseSleep) {
         sm8845_usbcon_printf("[sns] HALL(%s): COVER CLOSED (milli=%d) -> sleep/lock\r\n", srcTag, rawMilli);
         dispatchHallScreenAction(1);
     } else if (act == opd2515_aux::kHallActionOpenWake) {
         sm8845_usbcon_printf("[sns] HALL(%s): COVER OPEN (milli=%d) -> wake\r\n", srcTag, rawMilli);
-        dispatchHallScreenAction(0);
+        if (!asleep) dispatchHallScreenAction(0);
     }
 }
 

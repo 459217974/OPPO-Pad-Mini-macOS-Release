@@ -1,0 +1,147 @@
+# SM8845P / OPD2515: macOS system sleep through the suspend-to-idle core. Off unless a driver installs a sleep function
+# (serial `pm sys on`); then sleep-disabled is overruled, IOCPUSleepKernel() calls that function, and a wake is a full
+# wake unless the function marked it as a dark one. The calendar is advanced once, by the suspend-to-idle core.
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -253,6 +253,9 @@
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #if !USE_APPLEARMSMP
++extern "C" bool opd2515_sys_sleep_enabled(void);
++extern "C" bool opd2515_sys_sleep_run(int *result);
++
+ void
+ IOCPUSleepKernel(void)
+ {
+@@ -264,6 +267,20 @@
+ 	IOCPU *bootCPU = NULL;
+ 	IOPMrootDomain  *rootDomain = IOService::getPMRootDomain();
+ 
++	if (opd2515_sys_sleep_enabled()) {
++		int result = 0;
++		printf("IOCPUSleepKernel enter (suspend-to-idle)\n");
++		rootDomain->tracePoint( kIOPMTracePointSleepPlatformActions );
++		IOPlatformActionsPreSleep();
++		rootDomain->tracePoint( kIOPMTracePointSleepPlatformDriver );
++		rootDomain->stop_watchdog_timer();
++		(void)opd2515_sys_sleep_run(&result);
++		rootDomain->start_watchdog_timer();
++		rootDomain->tracePoint( kIOPMTracePointWakePlatformActions );
++		IOPlatformActionsPostResume();
++		printf("IOCPUSleepKernel exit (suspend-to-idle, %d)\n", result);
++		return;
++	}
+ 	printf("IOCPUSleepKernel enter\n");
+ 	sched_override_available_cores_for_sleep();
+ 
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -529,6 +529,9 @@
+ };
+ 
+ static IOPMrootDomain * gRootDomain;
++/* osfmk/arm64/opd2515_s2idle.c */
++extern "C" bool opd2515_sys_sleep_enabled(void);
++extern "C" bool opd2515_sys_sleep_is_dark(void);
+ static IORootParent *   gPatriarch;
+ static IONotifier *     gSysPowerDownNotifier = NULL;
+ static UInt32           gSleepOrShutdownPending = 0;
+@@ -3237,7 +3240,10 @@
+ 		gSleepOrShutdownPending = 0;
+ 
+ 		// trip the reset of the calendar clock
+-		clock_wakeup_calendar();
++		// suspend-to-idle has advanced the calendar by the time asleep already
++		if (!opd2515_sys_sleep_enabled()) {
++			clock_wakeup_calendar();
++		}
+ 		clock_get_calendar_microtime(&secs, &microsecs);
+ 		gIOLastWakeTime.tv_sec  = secs;
+ 		gIOLastWakeTime.tv_usec = microsecs;
+@@ -3393,7 +3399,14 @@
+ 		timeSinceReset = ml_get_time_since_reset();
+ 		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
+ 
+-		if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
++		if (opd2515_sys_sleep_enabled()) {
++			if (!opd2515_sys_sleep_is_dark()) {
++				// the power key or a scheduled wake
++				wranglerTickled = true;
++				fullWakeReason = kFullWakeReasonLocalUser;
++				requestUserActive(this, "suspend-to-idle wake");
++			}
++		} else if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
+ 			wranglerTickled = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;
+ 			requestUserActive(this, "Full wake on dark wake promotion boot-arg");
+@@ -7809,7 +7822,7 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag && !opd2515_sys_sleep_enabled()) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
+--- a/osfmk/arm64/opd2515_s2idle.c
++++ b/osfmk/arm64/opd2515_s2idle.c
+@@ -424,5 +424,49 @@
+ 	const uint64_t us = (uint64_t)*usecs + ns / NSEC_PER_USEC;
+ 	*secs += (clock_sec_t)(us / USEC_PER_SEC);
+ 	*usecs = (clock_usec_t)(us % USEC_PER_SEC);
++	return true;
++}
++
++/*
++ * macOS's own system sleep. A driver installs the board's sleep function; while one is installed IOPMrootDomain
++ * allows system sleep and IOCPUSleepKernel() calls it in place of the CPU hot-unplug path, which this SoC's vCPUs
++ * cannot return from. Without one the device tree's sleep-disabled stands.
++ */
++static int (*_Atomic s2i_sys_sleep)(void);
++static _Atomic bool s2i_sys_dark; /* the last sleep ended for a wake that leaves the screen off */
++
++void
++opd2515_sys_sleep_set(int (*sleep)(void))
++{
++	os_atomic_store(&s2i_sys_sleep, sleep, release);
++}
++
++bool
++opd2515_sys_sleep_enabled(void)
++{
++	return os_atomic_load(&s2i_sys_sleep, acquire) != NULL;
++}
++
++void
++opd2515_sys_sleep_set_dark(bool dark)
++{
++	os_atomic_store(&s2i_sys_dark, dark, release);
++}
++
++bool
++opd2515_sys_sleep_is_dark(void)
++{
++	return os_atomic_load(&s2i_sys_dark, acquire);
++}
++
++bool
++opd2515_sys_sleep_run(int *result)
++{
++	int (*sleep)(void) = os_atomic_load(&s2i_sys_sleep, acquire);
++
++	if (sleep == NULL) {
++		return false;
++	}
++	*result = sleep();
+ 	return true;
+ }
+--- a/bsd/dev/sm8845_usbcon.c	2026-12-23 17:17:23
++++ b/bsd/dev/sm8845_usbcon.c	2026-12-23 17:17:24
+@@ -1707,6 +1707,7 @@
+ 			u.connects++;
+ 			u.high_speed = (rd(DWC(DSTS)) & 7) == 0;
+ 			u.mps = 64;
++			note("[usbcon] connected at %s speed\r\n", u.high_speed ? "high" : "full");
+ 			ep_config(0, E_CONTROL, 64, true, 0);
+ 			ep_config(1, E_CONTROL, 64, true, 0);
+ 			if (!u.ep[0].busy && !u.ep[1].busy) {

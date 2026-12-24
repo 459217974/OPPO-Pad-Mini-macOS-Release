@@ -10,6 +10,7 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <kern/debug.h>
 #include <kern/thread_call.h>
 #include <stdint.h>
 #include <string.h>
@@ -23,6 +24,36 @@ void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *
                                  uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
 }
 
+extern "C" {
+struct opd2515_s2idle_ops {
+    void (*quiesce)(void);
+    int  (*poll)(void);
+    void (*active)(void);
+    void (*arm)(uint64_t cval);
+    int  (*irq)(uint32_t id);
+};
+int  opd2515_buttons_wake_ready(void);
+int  opd2515_buttons_wake_arm(void);
+int  opd2515_buttons_wake_ack(void);
+uint32_t opd2515_buttons_wake_status(void);
+void opd2515_buttons_wake_disarm(void);
+void opd2515_buttons_wake_print(void);
+int  opd2515_qmp_send(const char *msg);
+int  opd2515_cmddb_lookup(const char *name, uint32_t *out_addr);
+unsigned opd2515_rpmh_votes(uint32_t *addrs, uint32_t *vals, unsigned max);
+int opd2515_s2idle_enter(uint32_t max_ms, uint32_t poll_ms, const struct opd2515_s2idle_ops *ops, uint64_t out[6]);
+int opd2515_buttons_power_level(void);
+int opd2515_buttons_power_ready(void);
+int  opd2515_rpmh_hold(void);
+void opd2515_rproc_print_sleep_stats(void);
+void opd2515_rpmh_unhold(void);
+int  opd2515_rpmh_vote_held(const uint32_t *addrs, const uint32_t *vals, unsigned count);
+uint32_t sm8845_ufs_get_inflight(void);
+int  sm8845_ufs_hibern8(bool enter);
+void opd2515_bt_uart_stop(void);
+void opd2515_bt_uart_start(void);
+}
+
 using namespace opd2515_lpm;
 
 namespace {
@@ -31,6 +62,11 @@ enum LpmCmdMask : uint32_t {
     kCmdStats = 1u << 0,
     kCmdIdle  = 1u << 1,
     kCmdRaw   = 1u << 2,
+    kCmdVx    = 1u << 3,
+    kCmdSub   = 1u << 4,
+    kCmdWake  = 1u << 5,
+    kCmdVotes = 1u << 8,
+    kCmdMon   = 1u << 9,
 };
 
 struct LpmState {
@@ -42,12 +78,22 @@ struct LpmState {
 
 static LpmState gLpm = {};
 
+// The votes a freeze hands to the RSC.
+static RailVote gRail[kRailSetMax];
+static uint32_t gRailCount = 0u;
+
 __attribute__((noinline))
 uint32_t lpmRd32(volatile uint8_t *base, uint32_t off) {
     uint32_t val;
     volatile uint32_t *addr = reinterpret_cast<volatile uint32_t *>(base + off);
     __asm__ volatile("ldr %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
     return val;
+}
+
+__attribute__((noinline))
+void lpmWr32(volatile uint8_t *base, uint32_t off, uint32_t v) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(base) + off;
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(a) : "memory");
 }
 
 __attribute__((noinline))
@@ -127,6 +173,96 @@ void dumpRpmhStats(bool raw) {
     map->release();
 }
 
+// qcom,sys-pm-violators: which subsystems kept the SoC out of its low-power modes. Read-only, non-zero words.
+__attribute__((noinline))
+void dumpViolators() {
+    IODeviceMemory *mem = IODeviceMemory::withRange(kSysPmVxPhys, kSysPmVxSize);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (!map) return;
+    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    sm8845_usbcon_printf("\r\n[lpm] sys-pm-violators@0x%llx (non-zero words)\r\n", (unsigned long long)kSysPmVxPhys);
+    for (uint32_t off = 0; off < kSysPmVxSize; off += 4u) {
+        const uint32_t v = lpmRd32(va, off);
+        if (v != 0u) sm8845_usbcon_printf("[lpm] vx+0x%03x = 0x%08x\r\n", off, v);
+    }
+    map->release();
+}
+
+volatile uint8_t *gPdc = nullptr;
+volatile uint8_t *gRsc = nullptr;
+
+bool mapBlock(uint64_t phys, volatile uint8_t **va) {
+    if (*va) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, 0x10000);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (!map) return false;
+    *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    return true;
+}
+
+// `lpm wdt on`: the application processors' watchdog resets the tablet when the kernel hangs, awake or in a short
+// freeze. Its counter has 20 bits at 32765 Hz, about 32 s; a longer freeze runs without it.
+constexpr uint64_t kApssWdtPhys = 0x17600000ULL;
+bool gWdtWanted = false;
+// `lpm clk <mask>`: clock groups that a freeze stops (GccGroup).
+uint32_t gClkWanted = kGccAll;
+bool gClkUsbHalted = false;
+thread_call_t gWdtCall = nullptr;
+volatile uint8_t *gWdt = nullptr;
+
+void wdtArm(bool on) {
+    if (!on) {
+        if (gWdt) lpmWr32(gWdt, 0x08u, 0u);
+        return;
+    }
+    if (!mapBlock(kApssWdtPhys, &gWdt)) return;
+    lpmWr32(gWdt, 0x10u, 0xfffffu);
+    lpmWr32(gWdt, 0x14u, 0xfffffu);
+    lpmWr32(gWdt, 0x04u, 1u);
+    lpmWr32(gWdt, 0x08u, 3u);
+}
+
+void wdtPet(thread_call_param_t, thread_call_param_t) {
+    if (!gWdtWanted || !gWdt) return;
+    lpmWr32(gWdt, 0x04u, 1u);
+    uint64_t at = 0;
+    clock_interval_to_deadline(4, kSecondScale, &at);
+    (void)thread_call_enter_delayed(gWdtCall, at);
+}
+
+void wdtSet(bool on) {
+    if (!gWdtCall) gWdtCall = thread_call_allocate(wdtPet, nullptr);
+    gWdtWanted = on && gWdtCall != nullptr;
+    wdtArm(gWdtWanted);
+    if (gWdtWanted) wdtPet(nullptr, nullptr);
+}
+
+__attribute__((noinline))
+void dumpWake() {
+    opd2515_buttons_wake_print();
+    if (!mapBlock(kPdcPhys, &gPdc) || !mapBlock(kApssRscPhys, &gRsc)) return;
+    sm8845_usbcon_printf("[lpm] pdc ver=%08x cfg1=%08x | rsc id=%08x cfg=%08x next=%08x:%08x cntv=%llx cntp=%llx\r\n",
+                         lpmRd32(gPdc, kPdcVersion), lpmRd32(gPdc, kPdcCfg + 4u),
+                         lpmRd32(gRsc, 0u), lpmRd32(gRsc, 0x0cu), lpmRd32(gRsc, kRscNextWakeHi), lpmRd32(gRsc, kRscNextWakeLo),
+                         __builtin_arm_rsr64("CNTVCT_EL0"), __builtin_arm_rsr64("CNTPCT_EL0"));
+    for (uint32_t t = 0; t < 8u; ++t) {
+        sm8845_usbcon_printf("[lpm] tcs%u enable=%04x cmd0=%05x:%08x\r\n", t, lpmRd32(gRsc, tcsCmdOffset(t, 0u, kTcsCmdEnable)),
+                             lpmRd32(gRsc, tcsCmdOffset(t, 0u, kTcsCmdAddr)), lpmRd32(gRsc, tcsCmdOffset(t, 0u, kTcsCmdData)));
+    }
+    for (uint32_t i = 0; i < gRailCount; ++i) {
+        sm8845_usbcon_printf("[lpm] rail 0x%05x sleep=0x%x wake=0x%x\r\n", gRail[i].addr, gRail[i].sleep, gRail[i].wake);
+    }
+}
+
+uint32_t gVoteAddr[96], gVoteVal[96];
+
+void dumpVotes() {
+    const unsigned n = opd2515_rpmh_votes(gVoteAddr, gVoteVal, 96u);
+    for (unsigned i = 0; i < n; ++i) sm8845_usbcon_printf("[lpm] vote 0x%05x = 0x%08x\r\n", gVoteAddr[i], gVoteVal[i]);
+}
+
 void onWork(thread_call_param_t, thread_call_param_t) {
     for (;;) {
         const uint32_t m = __atomic_exchange_n(&gLpm.pending, 0u, __ATOMIC_ACQ_REL);
@@ -134,12 +270,56 @@ void onWork(thread_call_param_t, thread_call_param_t) {
         if (m & kCmdIdle)  dumpIdle();
         if (m & kCmdStats) dumpRpmhStats(false);
         if (m & kCmdRaw)   dumpRpmhStats(true);
+        if (m & kCmdVx)    dumpViolators();
+        if (m & kCmdSub)   opd2515_rproc_print_sleep_stats();
+        if (m & kCmdWake)  dumpWake();
+        if (m & kCmdVotes) dumpVotes();
+        if (m & kCmdMon) {
+            // The AOP then notes in the violators table who keeps the SoC's rails up, once a second.
+            const int rc = opd2515_qmp_send("{class: lpm_mon, type: cxpc, dur: 1000, flush: 5, ts_adj: 1}");
+            sm8845_usbcon_printf("\r\n[lpm] rail monitor on rc=%d\r\n", rc);
+        }
     }
 }
 
 void queueCmd(uint32_t bits) {
     __atomic_fetch_or(&gLpm.pending, bits, __ATOMIC_ACQ_REL);
     if (gLpm.workCall) thread_call_enter(gLpm.workCall);
+}
+
+bool parseHex(const char *&p, uint64_t &v) {
+    while (*p == ' ') ++p;
+    if (p[0] == '0' && p[1] == 'x') p += 2;
+    const char *s = p;
+    v = 0u;
+    for (;; ++p) {
+        const char c = *p;
+        if (c >= '0' && c <= '9')      v = v * 16u + static_cast<uint64_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v = v * 16u + static_cast<uint64_t>(c - 'a' + 10);
+        else break;
+    }
+    return p != s && (*p == '\0' || *p == ' ');
+}
+
+// Milliseconds since the start of the SoC in its three low-power states: aosd, cxsd (core rail off), ddr (self-refresh).
+extern "C" void opd2515_lpm_soc_ms(uint64_t ms[3]) {
+    static volatile uint8_t *va = nullptr;
+    if (!va) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(kRpmhStatsPhys, kRpmhStatsSize);
+        IOMemoryMap *map = mem ? mem->map(static_cast<IOOptionBits>(kIOMapReadOnly) | static_cast<IOOptionBits>(kIOMapInhibitCache)) : nullptr;
+        OSSafeReleaseNULL(mem);
+        if (map) va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()); // stays mapped
+    }
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const uint32_t off = 0x048u + 0x20u * i;
+        ms[i] = va ? qtimerTicksToMs(static_cast<uint64_t>(lpmRd32(va, off + 0x18u)) |
+                                     (static_cast<uint64_t>(lpmRd32(va, off + 0x1cu)) << 32)) : 0u;
+    }
+}
+
+extern "C" void opd2515_lpm_rail_system(void) {
+    gRailCount = 0u;
+    for (const RailVote &v : kRailSystemSleep) gRail[gRailCount++] = v;
 }
 
 int cmdLpm(const char *line) {
@@ -149,15 +329,502 @@ int cmdLpm(const char *line) {
     while (*arg == ' ') ++arg;
     if (*arg == '\0' || strcmp(arg, "idle") == 0) queueCmd(kCmdIdle);
     else if (strcmp(arg, "stats") == 0)           queueCmd(kCmdStats);
+    else if (strncmp(arg, "clk ", 4) == 0) {
+        const char *p = arg + 4;
+        uint64_t v = 0;
+        if (parseHex(p, v)) gClkWanted = static_cast<uint32_t>(v) & kGccAll;
+        sm8845_usbcon_printf("\r\n[lpm] clk=0x%x\r\n", gClkWanted);
+    }
+    else if (strcmp(arg, "wdt on") == 0 || strcmp(arg, "wdt off") == 0) {
+        wdtSet(arg[5] == 'n');
+        sm8845_usbcon_printf("\r\n[lpm] wdt=%u for freezes up to %u ms\r\n", gWdtWanted ? 1u : 0u, kWdtFreezeMaxMs);
+    }
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
+    else if (strcmp(arg, "vx") == 0)              queueCmd(kCmdVx);
+    else if (strcmp(arg, "sub") == 0)             queueCmd(kCmdSub);
+    else if (strcmp(arg, "wake") == 0)            queueCmd(kCmdWake);
+    else if (strcmp(arg, "mon") == 0)             queueCmd(kCmdMon);
+    else if (strcmp(arg, "votes") == 0)           queueCmd(kCmdVotes);
     else if (strcmp(arg, "all") == 0)             queueCmd(kCmdIdle | kCmdStats);
     else {
-        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|all>\r\n");
+        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|vx|sub|wake|votes|mon|clk|wdt|all>\r\n");
     }
     return 1;
 }
 
 } // namespace
+
+// ---- suspend-to-idle: the board side of 0043-opd2515-s2idle-core.patch ----
+// The drivers keep their peripherals running, so every SPI is masked at the distributor while the CPUs are
+// stopped. A masked line stays pending and reaches its handler after the enables are written back.
+namespace {
+
+constexpr uint64_t kGicdPhys       = 0x17000000ULL;
+constexpr uint32_t kGicdCtlr       = 0x000u;
+constexpr uint32_t kGicdTyper      = 0x004u;
+constexpr uint32_t kGicdIsenabler  = 0x100u;
+constexpr uint32_t kGicdIcenabler  = 0x180u;
+constexpr uint32_t kGicdIspendr    = 0x0200u;
+constexpr uint32_t kGicdIcpendr    = 0x280u;
+constexpr uint32_t kGicdRwp        = 1u << 31;
+constexpr uint32_t kGicdPriority   = 0x400u;
+constexpr uint32_t kGicdConfig     = 0xc00u;
+constexpr uint32_t kGicdRouter     = 0x6000u;
+constexpr uint32_t kGicdWords      = 32u;
+
+volatile uint8_t *gGicd = nullptr;
+uint32_t  gGicdWordCount = 0;
+uint32_t  gGicdSaved[kGicdWords];
+FreezeKey gFreezeKey;
+
+// The DDR and LLCC votes for the frozen time. UFS reads are only correct with the high vote, so the low one is
+// sent after every thread has stopped with no UFS request in flight, and the high one before any thread runs again.
+struct FreezeDdr {
+    uint32_t addr[2];
+    uint32_t low[2];
+    uint32_t high[2];
+    bool     want;
+    bool     lowered;
+    int      rc;
+};
+FreezeDdr gFreezeDdr;
+
+// The DPU core clock (disp_cc_mdss_mdp_clk). The panel is asleep and no thread can program the DPU while frozen, and
+// the MDSS power domain stays on, so the registers keep their contents with the clock stopped.
+constexpr uint64_t kDispccMdpPhys = 0x09baa000ULL; // DISPCC 0x09ba2000 + 0x8000
+constexpr uint32_t kMdpCbcr       = 0x010u;
+constexpr uint32_t kCbcrOff       = 1u << 31;
+
+struct FreezeMdp {
+    uint32_t saved;
+    bool     want;
+    bool     stopped;
+    int      rc;
+};
+FreezeMdp gFreezeMdp;
+volatile uint8_t *gDispcc = nullptr;
+
+bool mdpWait(uint32_t off) {
+    for (uint32_t i = 0; i < 500u; ++i) {
+        if ((lpmRd32(gDispcc, kMdpCbcr) & kCbcrOff) == off) return true;
+        IODelay(2);
+    }
+    return false;
+}
+
+void gicdSync() {
+    for (uint32_t i = 0; i < 100000u && (lpmRd32(gGicd, kGicdCtlr) & kGicdRwp) != 0u; ++i) {}
+}
+
+// Wake sources that reach the CPUs through the PDC: the power key's interrupt, and the RSC's wake timer.
+struct FreezeWake {
+    bool     want;
+    bool     rail;
+    bool     ufs;
+    bool     railSent;
+    bool     remote;
+    bool     net;
+    int      ufsRc;    // 1 not asked for, 0 the storage link slept, <0 it stayed up
+    int      rc;       // 1 not asked for, 0 armed, <0 the key interrupt could not be armed
+    uint32_t irqs;
+    uint32_t idle;     // of these, the ones raised without a power key event at the PMIC
+    uint32_t status;   // what the PMIC reported with the last one
+};
+FreezeWake gFreezeWake;
+constexpr uint32_t kFreezeIdleIrqs = 64u;
+
+void pdcEnable(uint32_t pin, bool on) {
+    const uint32_t cfg = kPdcCfg + 4u * pin;
+    if (lpmRd32(gPdc, kPdcVersion) >= kPdcVersion32) {
+        lpmWr32(gPdc, cfg, kPdcLevelHigh | (on ? kPdcCfgEnable : 0u));
+        return;
+    }
+    const uint32_t bank = kPdcEnableBank + 4u * (pin / 32u), bit = 1u << (pin % 32u), v = lpmRd32(gPdc, bank);
+    lpmWr32(gPdc, cfg, (lpmRd32(gPdc, cfg) & ~7u) | kPdcLevelHigh);
+    lpmWr32(gPdc, bank, on ? v | bit : v & ~bit);
+}
+
+// Same priority and target as an SPI the kernel uses, level triggered.
+void wakeSpiEnable(bool on) {
+    constexpr uint32_t id = kIntidSpmi0, word = id / 32u, bit = 1u << (id % 32u);
+    if (!on) {
+        lpmWr32(gGicd, kGicdIcenabler + 4u * word, bit);
+        gicdSync();
+        return;
+    }
+    uint32_t like = 0u;
+    for (uint32_t w = 1; w < gGicdWordCount && like == 0u; ++w) {
+        if (gGicdSaved[w] != 0u) like = 32u * w + static_cast<uint32_t>(__builtin_ctz(gGicdSaved[w]));
+    }
+    if (like == 0u) return;
+    const uint32_t prio = (lpmRd32(gGicd, kGicdPriority + (like & ~3u)) >> (8u * (like & 3u))) & 0xffu;
+    const uint32_t old = lpmRd32(gGicd, kGicdPriority + (id & ~3u));
+    lpmWr32(gGicd, kGicdPriority + (id & ~3u), (old & ~(0xffu << (8u * (id & 3u)))) | (prio << (8u * (id & 3u))));
+    const uint32_t cfg = lpmRd32(gGicd, kGicdConfig + 4u * (id / 16u));
+    lpmWr32(gGicd, kGicdConfig + 4u * (id / 16u), cfg & ~(3u << (2u * (id % 16u))));
+    const uint64_t me = __builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL; // the loop runs on the boot CPU
+    lpmWr32(gGicd, kGicdRouter + 8u * id, static_cast<uint32_t>(me));
+    lpmWr32(gGicd, kGicdRouter + 8u * id + 4u, 0u);
+    lpmWr32(gGicd, kGicdIsenabler + 4u * word, bit);
+}
+
+uint32_t railWake(const RailVote &r, unsigned votes) {
+    if (r.wake != kRailWakeStanding) return r.wake;
+    for (unsigned i = 0; i < votes; ++i) {
+        if (gVoteAddr[i] == r.addr) return gVoteVal[i];
+    }
+    return r.sleep;
+}
+
+void railFlush(bool on) {
+    for (uint32_t t = kTcsSleepFirst; t < kTcsWakeFirst + 2u; ++t) lpmWr32(gRsc, tcsCmdOffset(t, 0u, kTcsCmdEnable), 0u);
+    if (!on) return;
+    const unsigned votes = opd2515_rpmh_votes(gVoteAddr, gVoteVal, 96u);
+    uint32_t enable[2] = {};
+    for (uint32_t i = 0; i < gRailCount; ++i) {
+        const uint32_t set = i / kTcsCmds, c = i % kTcsCmds;
+        enable[set] |= 1u << c;
+        const uint32_t sleep = kTcsSleepFirst + set, wake = kTcsWakeFirst + set;
+        lpmWr32(gRsc, tcsCmdOffset(sleep, c, kTcsCmdMsgid), kTcsMsgWrite);
+        lpmWr32(gRsc, tcsCmdOffset(sleep, c, kTcsCmdAddr), gRail[i].addr);
+        lpmWr32(gRsc, tcsCmdOffset(sleep, c, kTcsCmdData), gRail[i].sleep);
+        lpmWr32(gRsc, tcsCmdOffset(wake, c, kTcsCmdMsgid), kTcsMsgWrite | kTcsMsgResponse);
+        lpmWr32(gRsc, tcsCmdOffset(wake, c, kTcsCmdAddr), gRail[i].addr);
+        lpmWr32(gRsc, tcsCmdOffset(wake, c, kTcsCmdData), railWake(gRail[i], votes));
+    }
+    for (uint32_t s = 0; s < 2u; ++s) {
+        lpmWr32(gRsc, tcsCmdOffset(kTcsSleepFirst + s, 0u, kTcsCmdEnable), enable[s]);
+        lpmWr32(gRsc, tcsCmdOffset(kTcsWakeFirst + s, 0u, kTcsCmdEnable), enable[s]);
+    }
+}
+
+void wakeSpiClear() {
+    lpmWr32(gGicd, kGicdIcpendr + 4u * (kIntidSpmi0 / 32u), 1u << (kIntidSpmi0 % 32u));
+    gicdSync();
+}
+
+void wakeKeyArm() {
+    gFreezeWake.rc = opd2515_buttons_wake_arm();
+    if (gFreezeWake.rc != 0) return;
+    pdcEnable(kPdcPinSpmi0, true);
+    wakeSpiClear();
+    wakeSpiEnable(true);
+}
+
+void freezeArm(uint64_t cval) {
+    if (!gFreezeWake.want) return;
+    lpmWr32(gRsc, kRscNextWakeLo, static_cast<uint32_t>(cval));
+    lpmWr32(gRsc, kRscNextWakeHi, rscNextWakeHi(cval));
+}
+
+// The distributor is virtual: a delivered interrupt stays pending, whatever GICD_ICPENDR is told, until it is acknowledged
+// and ended here. The PMIC side is cleared in between, so that the line is low when the interrupt ends.
+void irqEnd(uint32_t id) {
+    const uint32_t got = static_cast<uint32_t>(__builtin_arm_rsr64("S3_0_C12_C12_0") & 0xffffffu); // ICC_IAR1_EL1
+    if (got == id) {
+        __builtin_arm_wsr64("S3_0_C12_C12_1", got); // ICC_EOIR1_EL1
+        __asm__ volatile("isb");
+    }
+}
+
+int freezeIrq(uint32_t id) {
+    if (gFreezeWake.net && id == kIntidWifiCe2) {
+        irqEnd(id);
+        return 0; // ends the sleep
+    }
+    if (!gFreezeWake.want || id != kIntidSpmi0) return 0;
+    const uint32_t got = static_cast<uint32_t>(__builtin_arm_rsr64("S3_0_C12_C12_0") & 0xffffffu); // ICC_IAR1_EL1
+    gFreezeWake.irqs++;
+    gFreezeWake.status = opd2515_buttons_wake_status();
+    // The line may be reported without a key event. Those do not wake, up to a limit so that a stuck line cannot hang the loop.
+    const bool idle = gFreezeWake.status == 0u && opd2515_buttons_power_level() != 1 && gFreezeWake.idle < kFreezeIdleIrqs;
+    if (idle) {
+        gFreezeWake.idle++;
+    } else {
+        (void)opd2515_buttons_wake_ack();
+        wakeSpiEnable(false);
+        freezeKeyIrq(gFreezeKey);
+    }
+    if (got == id) {
+        __builtin_arm_wsr64("S3_0_C12_C12_1", got); // ICC_EOIR1_EL1
+        __asm__ volatile("isb");
+    }
+    return 1;
+}
+
+void freezeLowerDdr() {
+    FreezeDdr &d = gFreezeDdr;
+    if (!d.want) return;
+    if (sm8845_ufs_get_inflight() != 0u) {
+        d.rc = -16;
+        return;
+    }
+    d.lowered = true;
+    d.rc = opd2515_rpmh_vote_held(&d.addr[0], &d.low[0], 1u);
+    if (d.rc == 0) d.rc = opd2515_rpmh_vote_held(&d.addr[1], &d.low[1], 1u);
+}
+
+// Everything the system runs from is behind this link.
+void freezeUfsBack() {
+    int rc = -1;
+    for (uint32_t t = 0; rc != 0 && t < 3u; ++t) rc = sm8845_ufs_hibern8(false);
+    if (rc != 0) panic("opd2515-lpm: the UFS link did not leave HIBERN8 after the freeze (rc=%d)", rc);
+}
+
+constexpr uint64_t kGccPhys = 0x00100000ULL;
+struct FreezeClk {
+    uint32_t groups;
+    uint32_t late;                         // branches that did not report a stop
+    uint32_t saved[kGccGateCount];
+    uint32_t running[(kGccBranchCount + 31u) / 32u]; // what still ran at the end of the sleep
+    uint32_t lateVal[4];                             // the first late branches' registers at that time
+};
+FreezeClk gFreezeClk;
+volatile uint8_t *gGcc = nullptr;
+
+bool clkWait(uint32_t offset, bool off) {
+    for (uint32_t i = 0; i < 200u; ++i) {
+        if (((lpmRd32(gGcc, offset) >> 31) != 0u) == off) return true;
+        IODelay(1);
+    }
+    return false;
+}
+
+__attribute__((noinline))
+void clkStop() {
+    FreezeClk &c = gFreezeClk;
+    c.groups = gGcc ? gccGroupsAllowed(gClkWanted, gFreezeWake.ufsRc == 0, gFreezeMdp.stopped, gClkUsbHalted) : 0u;
+    if (c.groups == 0u) return;
+    if ((c.groups & kGccBus) != 0u) opd2515_bt_uart_stop();
+    for (uint32_t i = 0; i < kGccGateCount; ++i) {
+        const GccGate &g = kGccGates[i];
+        if ((g.group & c.groups) == 0u) continue;
+        c.saved[i] = lpmRd32(gGcc, g.offset);
+        if ((c.saved[i] & g.mask) == 0u) continue;
+        lpmWr32(gGcc, g.offset, c.saved[i] & ~g.mask);
+        if (g.branch && !clkWait(g.offset, true)) c.late |= 1u << i;
+    }
+}
+
+__attribute__((noinline))
+void clkStart() {
+    FreezeClk &c = gFreezeClk;
+    if (c.groups != 0u) {
+        for (uint32_t i = 0; i < kGccBranchCount; ++i) {
+            if ((lpmRd32(gGcc, kGccBranches[i]) >> 31) == 0u) c.running[i / 32u] |= 1u << (i % 32u);
+        }
+        for (uint32_t i = 0, n = 0; i < kGccGateCount && n < 4u; ++i) {
+            if ((c.late >> i) & 1u) c.lateVal[n++] = lpmRd32(gGcc, kGccGates[i].offset);
+        }
+    }
+    for (uint32_t n = kGccGateCount; c.groups != 0u && n-- > 0u;) {
+        const GccGate &g = kGccGates[n];
+        if ((g.group & c.groups) == 0u || (c.saved[n] & g.mask) == 0u) continue;
+        lpmWr32(gGcc, g.offset, c.saved[n]);
+        if (!g.branch) IODelay(g.group == kGccPll ? 200u : 5u);
+        else if (!clkWait(g.offset, false) && g.group == kGccUfs) panic("opd2515-lpm: storage clock 0x%x did not restart", g.offset);
+    }
+    if ((c.groups & kGccBus) != 0u) opd2515_bt_uart_start();
+}
+
+__attribute__((noinline))
+void clkPrint() {
+    const FreezeClk &c = gFreezeClk;
+    if (gClkWanted == 0u) return;
+    sm8845_usbcon_printf("[lpm] clk groups=0x%x late=0x%x (%08x %08x %08x %08x) running:", c.groups, c.late,
+                         c.lateVal[0], c.lateVal[1], c.lateVal[2], c.lateVal[3]);
+    for (uint32_t i = 0; i < kGccBranchCount; ++i) {
+        if ((c.running[i / 32u] >> (i % 32u)) & 1u) sm8845_usbcon_printf(" %05x", kGccBranches[i]);
+    }
+    sm8845_usbcon_printf("\r\n");
+}
+
+void freezeQuiesce() {
+    for (uint32_t w = 1; w < gGicdWordCount; ++w) {
+        gGicdSaved[w] = lpmRd32(gGicd, kGicdIsenabler + 4u * w);
+        if (gGicdSaved[w] != 0u) lpmWr32(gGicd, kGicdIcenabler + 4u * w, gGicdSaved[w]);
+    }
+    gicdSync();
+    if (gFreezeWake.want) wakeKeyArm();
+    if (gFreezeWake.remote) lpmWr32(gGicd, kGicdIsenabler + 4u * (kIntidIpcc / 32u), 1u << (kIntidIpcc % 32u));
+    if (gFreezeWake.net) lpmWr32(gGicd, kGicdIsenabler + 4u * (kIntidWifiCe2 / 32u), 1u << (kIntidWifiCe2 % 32u));
+    FreezeMdp &m = gFreezeMdp;
+    if (m.want) {
+        m.saved = lpmRd32(gDispcc, kMdpCbcr);
+        if ((m.saved & 1u) != 0u) {
+            m.stopped = true;
+            lpmWr32(gDispcc, kMdpCbcr, m.saved & ~1u);
+            m.rc = mdpWait(kCbcrOff) ? 0 : -60;
+        }
+    }
+    freezeLowerDdr();
+    if (gFreezeWake.ufs) {
+        gFreezeWake.ufsRc = sm8845_ufs_hibern8(true);
+        if (gFreezeWake.ufsRc != 0 && gFreezeWake.ufsRc != -16) freezeUfsBack();
+    }
+    gFreezeWake.railSent = gFreezeWake.rail && railAllowed(gRail, gRailCount, gFreezeWake.ufsRc == 0);
+    clkStop();
+    if (gFreezeWake.railSent) railFlush(true); // after the memory votes: the wake set restores what stands now
+}
+
+int freezePoll() {
+    const int level = opd2515_buttons_power_level();
+    return static_cast<int>(freezeKeyPoll(gFreezeKey, level >= 0, level == 1));
+}
+
+void freezeActive() {
+    if (gFreezeWake.net) lpmWr32(gGicd, kGicdIcenabler + 4u * (kIntidWifiCe2 / 32u), 1u << (kIntidWifiCe2 % 32u));
+    if (gFreezeWake.railSent) railFlush(false);
+    clkStart();
+    if (gFreezeWake.want) {
+        lpmWr32(gRsc, kRscNextWakeHi, 0u);
+        wakeSpiEnable(false);
+        opd2515_buttons_wake_disarm();
+        pdcEnable(kPdcPinSpmi0, false);
+        wakeSpiClear();
+    }
+    FreezeDdr &d = gFreezeDdr;
+    for (uint32_t i = 0; d.lowered && i < 2u; ++i) {
+        int rc = -1;
+        for (uint32_t t = 0; rc != 0 && t < 5u; ++t) rc = opd2515_rpmh_vote_held(&d.addr[i], &d.high[i], 1u);
+        if (rc != 0) panic("opd2515-lpm: DDR vote %u not restored after the freeze (rc=%d)", i, rc);
+    }
+    if (gFreezeWake.ufsRc == 0) freezeUfsBack();
+    if (gFreezeMdp.stopped) {
+        lpmWr32(gDispcc, kMdpCbcr, gFreezeMdp.saved);
+        if (!mdpWait(0u)) panic("opd2515-lpm: the DPU clock did not restart after the freeze");
+    }
+    for (uint32_t w = 1; w < gGicdWordCount; ++w) {
+        if (gGicdSaved[w] != 0u) lpmWr32(gGicd, kGicdIsenabler + 4u * w, gGicdSaved[w]);
+    }
+    gicdSync();
+}
+
+const struct opd2515_s2idle_ops kFreezeOps = { freezeQuiesce, freezePoll, freezeActive, freezeArm, freezeIrq };
+
+} // namespace
+
+static bool mapGicd() {
+    if (gGicd) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(kGicdPhys, 0x10000);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (!map) return false;
+    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    const uint32_t words = (lpmRd32(va, kGicdTyper) & 31u) + 1u;
+    gGicdWordCount = words < kGicdWords ? words : kGicdWords;
+    gGicd = va;
+    return true;
+}
+
+// Ends a Wi-Fi interrupt left from before this sleep; it would end the sleep at once. Call before the chip suspends.
+// Returns whether there was one.
+extern "C" bool opd2515_lpm_net_drain(void) {
+    if (!mapGicd()) return false;
+    constexpr uint32_t id = kIntidWifiCe2, word = 4u * (id / 32u), bit = 1u << (id % 32u);
+    const boolean_t on = ml_set_interrupts_enabled(FALSE);
+    const uint32_t route = lpmRd32(gGicd, kGicdRouter + 8u * id);
+    lpmWr32(gGicd, kGicdRouter + 8u * id, static_cast<uint32_t>(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL));
+    // Edge triggered, as in live.dts: the chip writes to the GIC's doorbell once and never withdraws a level.
+    const uint32_t cfg = kGicdConfig + 4u * (id / 16u);
+    lpmWr32(gGicd, cfg, lpmRd32(gGicd, cfg) | (2u << (2u * (id % 16u))));
+    lpmWr32(gGicd, kGicdIcpendr + word, bit);
+    lpmWr32(gGicd, kGicdIsenabler + word, bit);
+    gicdSync();
+    bool left = false;
+    for (uint32_t i = 0; i < 20u && !left; ++i) {
+        __asm__ volatile("isb");
+        left = (__builtin_arm_rsr64("S3_0_C12_C12_2") & 0xffffffu) == id; // ICC_HPPIR1_EL1
+        if (left) irqEnd(id);
+        else IODelay(1);
+    }
+    lpmWr32(gGicd, kGicdIcenabler + word, bit);
+    gicdSync();
+    lpmWr32(gGicd, kGicdRouter + 8u * id, route);
+    (void)ml_set_interrupts_enabled(on);
+    return left;
+}
+
+extern "C" bool opd2515_buttons_screen_hold_off(void);
+extern "C" void opd2515_buttons_screen_unhold(void);
+
+// Returns -15 while the panel is on. ddr: { LLCC, DDR } x { address, low vote, high vote }, or null to leave the votes
+// alone. ddrRc: 1 not asked for, 0 lowered, <0 not lowered.
+extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc,
+                                  int stopMdp, int *mdpRc, uint32_t wake) {
+    if (!opd2515_buttons_power_ready()) return -10;
+    gFreezeWake = {};
+    gFreezeWake.want = (wake & 1u) != 0u;
+    gFreezeWake.rail = (wake & 2u) != 0u && gRailCount != 0u;
+    gFreezeWake.ufs = (wake & 4u) != 0u;
+    gFreezeWake.remote = (wake & 8u) != 0u;
+    gFreezeWake.net = (wake & 16u) != 0u;
+    gFreezeWake.ufsRc = 1;
+    gFreezeWake.rc = 1;
+    if (wake != 0u && (!opd2515_buttons_wake_ready() || !mapBlock(kPdcPhys, &gPdc) || !mapBlock(kApssRscPhys, &gRsc))) return -13;
+    if (!mapGicd()) return -11;
+    if (stopMdp && !gDispcc) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(kDispccMdpPhys, 0x1000);
+        IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(mem);
+        if (!map) return -12;
+        gDispcc = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    }
+    gFreezeClk = {};
+    if (gClkWanted != 0u && !gGcc) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(kGccPhys, 0x100000);
+        IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(mem);
+        if (map) gGcc = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    }
+    gFreezeMdp = {};
+    gFreezeMdp.want = stopMdp != 0;
+    gFreezeMdp.rc = 1;
+    gFreezeKey = {};
+    gFreezeDdr = {};
+    gFreezeDdr.rc = 1;
+    if (ddr) {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            gFreezeDdr.addr[i] = ddr[i][0];
+            gFreezeDdr.low[i]  = ddr[i][1];
+            gFreezeDdr.high[i] = ddr[i][2];
+        }
+        gFreezeDdr.want = true;
+        gFreezeDdr.rc = -22;
+    }
+    // No request may be in flight in the RSC while its sleep sets are written or its low votes are sent.
+    if (opd2515_rpmh_hold() != 0) return -14;
+    // The DPU reads memory while the panel is on. Without its clock and with the memory in self-refresh, that stalls the SoC.
+    if (!opd2515_buttons_screen_hold_off()) {
+        opd2515_rpmh_unhold();
+        return -15;
+    }
+    const uint32_t ms = clampFreezeSec(sec) * 1000u;
+    const bool wdt = gWdtWanted && ms <= kWdtFreezeMaxMs;
+    if (gWdtWanted) wdtArm(wdt);
+    const int rc = opd2515_s2idle_enter(ms, gFreezeWake.want ? ms : kFreezePollMs, &kFreezeOps, out);
+    if (gWdtWanted) wdtArm(true);
+    opd2515_buttons_screen_unhold();
+    opd2515_rpmh_unhold();
+    if (wake != 0u) {
+        sm8845_usbcon_printf("[lpm] key interrupt rc=%d count=%u idle=%u status=0x%x left=%u last=%llu rails=%u ufs=%d\r\n", gFreezeWake.rc,
+                             gFreezeWake.irqs, gFreezeWake.idle, gFreezeWake.status,
+                             (lpmRd32(gGicd, kGicdIspendr + 4u * (kIntidSpmi0 / 32u)) >> (kIntidSpmi0 % 32u)) & 1u,
+                             (unsigned long long)out[4], gFreezeWake.railSent ? gRailCount : 0u, gFreezeWake.ufsRc);
+    }
+    clkPrint();
+    *ddrRc = gFreezeDdr.rc;
+    *mdpRc = gFreezeMdp.rc;
+    return rc;
+}
+
+extern "C" bool opd2515_lpm_clk_wants_usb(void) {
+    return (gClkWanted & kGccUsb) != 0u;
+}
+
+extern "C" void opd2515_lpm_clk_usb_halted(bool halted) {
+    gClkUsbHalted = halted;
+}
 
 extern "C" void opd2515_lpm_init(void) {
     if (gLpm.inited) return;

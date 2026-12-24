@@ -358,16 +358,55 @@ static bool se_tx(const uint8_t *b, uint32_t n) {
     return se_tx_two(b, n, NULL, 0u);
 }
 
+/* Bytes that were in the RX FIFO when the UART's clock stopped for system sleep */
+static uint8_t  gHeldRx[256];
+static uint32_t gHeldRxLen = 0u, gHeldRxPos = 0u;
+static bool     gRxStopped = false;
+
+static inline bool se_rx_ready(void) {
+    return gHeldRxPos < gHeldRxLen || (bt_rd32(gSe, 0x804u) & 0x1ffffffu) != 0u;
+}
+
+static inline uint8_t se_rx_take(void) {
+    if (gHeldRxPos < gHeldRxLen) return gHeldRx[gHeldRxPos++];
+    return (uint8_t)(bt_rd32(gSe, 0x780u) & 0xffu);
+}
+
 static bool se_rx_byte(uint8_t *out) {
-    if (!gSe || (bt_rd32(gSe, 0x804u) & 0x1ffffffu) == 0u) return false;
-    *out = (uint8_t)(bt_rd32(gSe, 0x780u) & 0xffu);
+    if (!gSe || !se_rx_ready()) return false;
+    *out = se_rx_take();
     gStatRxBytes++;
     return true;
+}
+
+/* The receiver does not survive a stop of its clock: it leaves RFR high and the WCN7750 never sends again. Both run with
+ * every other CPU stopped. While RFR is high the chip holds back what it has to say. */
+void opd2515_bt_uart_stop(void) {
+    if (!gSe || !gHwReady || gRxStopped) return;
+    for (unsigned i = 0; i < 500u && (bt_rd32(gSe, 0x40u) & 1u); ++i) IODelay(10); /* M_GENI_CMD_ACTIVE */
+    bt_wr32(gSe, 0x2acu, (1u << 31) | 2u); /* manual RFR: not ready */
+    IODelay(100);
+    if (gHeldRxPos >= gHeldRxLen) gHeldRxPos = gHeldRxLen = 0u;
+    while (gHeldRxLen < (uint32_t)sizeof(gHeldRx) && (bt_rd32(gSe, 0x804u) & 0x1ffffffu)) {
+        gHeldRx[gHeldRxLen++] = (uint8_t)(bt_rd32(gSe, 0x780u) & 0xffu);
+    }
+    bt_wr32(gSe, 0x634u, 1u << 1); /* S_CMD_ABORT */
+    for (unsigned i = 0; i < 100u && (bt_rd32(gSe, 0x40u) & (1u << 12)); ++i) IODelay(10); /* S_GENI_CMD_ACTIVE */
+    bt_wr32(gSe, 0x648u, 0xffffffffu);
+    gRxStopped = true;
+}
+
+void opd2515_bt_uart_start(void) {
+    if (!gRxStopped) return;
+    gRxStopped = false;
+    bt_wr32(gSe, 0x630u, 1u << 27); /* S_START_READ */
+    bt_wr32(gSe, 0x2acu, 0u);       /* auto RFR */
 }
 
 static void se_drain_ms(uint32_t ms) {
     uint64_t dl = 0;
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
+    gHeldRxPos = gHeldRxLen = 0u;
     do {
         while (bt_rd32(gSe, 0x804u) & 0x1ffffffu) (void)bt_rd32(gSe, 0x780u);
         IODelay(50);
@@ -1707,8 +1746,8 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             /* 1. Drain UART RX FIFO -> chip H4 parser -> /dev/cu.BLTH (with HW RFR backpressure!) */
             if (rx_free_space() >= OPD_BT_PKT_MAX) {
                 uint32_t rxn = 0u;
-                while (rxn < (uint32_t)sizeof(tmp) && (bt_rd32(gSe, 0x804u) & 0x1ffffffu)) {
-                    tmp[rxn++] = (uint8_t)(bt_rd32(gSe, 0x780u) & 0xffu);
+                while (rxn < (uint32_t)sizeof(tmp) && se_rx_ready()) {
+                    tmp[rxn++] = se_rx_take();
                 }
                 if (rxn) {
                     gStatRxBytes += rxn;
@@ -1719,7 +1758,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     gLastActivityMs = now;
                     busy = true;
                 }
-            } else if (bt_rd32(gSe, 0x804u) & 0x1ffffffu) {
+            } else if (se_rx_ready()) {
                 /* Hold UART RX FIFO full so GENI auto-RFR throttles WCN7750 without dropping frames */
                 gStatRfrHold++;
                 rfrHeld = true;
