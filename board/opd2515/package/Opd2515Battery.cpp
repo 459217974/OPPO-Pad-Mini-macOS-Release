@@ -1175,8 +1175,9 @@ public:
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
             __atomic_store_n(&chgSuspActive, 0u, __ATOMIC_RELEASE);
         }
-        // The firmware keeps a 0 across the restart.
-        if (chgSw.wroteOff && !chgSw.overVolt) (void)sendChargeSwitch(true);
+        // The firmware keeps a 0 across the restart. After an over-voltage 1 is written too: the firmware has its own voltage
+        // limit, and this driver counts again once it runs.
+        if (chgSw.wroteOff) (void)sendChargeSwitch(true);
     }
 
     // Charging is to stay off, for the charge limit or after an over-voltage.

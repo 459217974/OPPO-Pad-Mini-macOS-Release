@@ -157,6 +157,14 @@ void testRecharge() {
         s.poll(20u, 100u);
         assert(s.reads == 1u && s.on == 1u);
     }
+    for (unsigned i = 0; i < 2u; ++i) { // The status or the current alone says that it is charging.
+        SwitchSim s;
+        s.idle(4100, i == 0u ? 1 : 2);
+        if (i == 1u) s.in.ibatMa = kSwitchChargingMa;
+        s.prop70 = 0;
+        s.poll(100u);
+        assert(s.reads == 0u && s.on == 0u);
+    }
     { // Large load: prop 70 is 1, so nothing is written, and it is read every ten minutes at most.
         SwitchSim s;
         s.poll();
@@ -319,6 +327,14 @@ void testSwitchLimitAndFailures() {
         s.sendRc = 0;
         s.poll();
         assert(s.on == 2u && s.prop70 == 1);
+    }
+    { // The limit is reached while prop 70 is being read: the answer 0 is its own pause, not a reason to resume.
+        SwitchSim s;
+        s.idle(4420);
+        assert(chargeSwitchEval(s.st, s.in, s.ms) == kSwitchRead);
+        s.in.limitPaused = true;
+        assert(chargeSwitchEval(s.st, s.in, s.ms + 100u) == kSwitchOff);
+        assert(chargeSwitchOnReadReply(s.st, 0, 0, s.ms + 200u) == kSwitchNone && s.st.resumes == 0u && !s.st.askOn);
     }
     { // The limit is released before the pause is answered: the resume waits for that answer.
         SwitchSim s;
