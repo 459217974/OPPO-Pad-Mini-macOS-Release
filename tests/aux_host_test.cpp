@@ -77,7 +77,7 @@ struct SwitchSim {
     unsigned reads = 0u, on = 0u, off = 0u;
 
     SwitchSim() {
-        in.onlineValid = in.online = in.valid = true;
+        in.onlineValid = in.online = in.valid = in.tempValid = true;
         in.status = 1;
         in.socPct = 70u;
         in.vbatMv = 4200;
@@ -359,7 +359,7 @@ void testSwitchLimitAndFailures() {
 }
 
 void testOverVoltage() {
-    { // Three samples in a row turn charging off for this plug.
+    { // Three samples in a row turn charging off until the voltage has been at the recharge voltage for 30 s.
         SwitchSim s;
         s.in.vbatMv = 4501;
         s.poll(2u);
@@ -370,12 +370,81 @@ void testOverVoltage() {
         assert(s.off == 0u);
         s.poll();
         assert(s.off == 1u && s.prop70 == 0 && s.st.hold);
-        s.idle(4000);
+        s.idle(4391);
         s.poll(1000u);
         assert(s.on == 0u && s.reads == 0u && s.off == 1u);
         assert(chargeSwitchRequestOn(s.st, s.ms) == kSwitchNone);
+        s.idle(4390);
+        s.poll(6u);
+        s.idle(4391); // starts the 30 s again
+        s.poll();
+        s.idle(4390);
+        s.poll(6u);
+        assert(s.on == 0u && s.st.hold);
+        s.poll();
+        assert(s.on == 1u && s.prop70 == 1 && !s.st.hold);
+        s.poll(100u);
+        assert(s.on == 1u && s.off == 1u);
+    }
+    { // Unplugged first: released at once.
+        SwitchSim s;
+        s.in.vbatMv = 4510;
+        s.poll(3u);
+        assert(s.off == 1u);
         s.plug(false);
         assert(s.on == 1u && s.prop70 == 1 && !s.st.hold);
+    }
+    { // The limit by temperature, left 2 C below where it starts.
+        const struct { int32_t t, over; } k[] = {
+            { -500, 4500 }, { 3499, 4500 }, { 3500, 4480 }, { 4499, 4480 }, { 4500, 4140 }, { 5300, 4140 },
+        };
+        for (const auto &r : k) assert(overMv(r.t) == r.over);
+        assert(switchBandTemp(0, 3499) == 3499 && switchBandTemp(3500, 3300) == 3500 && switchBandTemp(3500, 3299) == 3299);
+        assert(switchBandTemp(4600, 4300) == 4500 && switchBandTemp(4500, 4299) == 4299 && switchBandTemp(4600, 3400) == 3500);
+        assert(switchBandTemp(3600, 4499) == 4499 && switchBandTemp(3600, 4500) == 4500);
+        SwitchSim s;
+        s.in.vbatMv = 4481;
+        s.poll(10u);
+        assert(s.off == 0u);
+        s.in.tempCentiC = 3500;
+        s.poll(3u);
+        assert(s.off == 1u);
+    }
+    { // 4.3 V and 45 C: one stop however often the temperature crosses the limit, and charging again once it has cooled.
+        SwitchSim s;
+        s.in.vbatMv = 4300;
+        s.in.tempCentiC = 4490;
+        s.poll(10u);
+        assert(s.off == 0u);
+        for (unsigned i = 0; i < 200u; ++i) {
+            s.in.tempCentiC = (i / 10u) % 2u ? 4310 : 4510;
+            s.poll();
+        }
+        assert(s.off == 1u && s.on == 0u);
+        s.in.tempCentiC = 4290;
+        s.poll(6u);
+        assert(s.on == 0u);
+        s.poll();
+        assert(s.on == 1u && s.prop70 == 1);
+        for (unsigned i = 0; i < 200u; ++i) { // no second stop below 45 C
+            s.in.tempCentiC = (i / 10u) % 2u ? 4290 : 4490;
+            s.poll();
+        }
+        assert(s.off == 1u && s.on == 1u);
+    }
+    { // Missing values do not end the stop, and do not count towards the 30 s.
+        SwitchSim s;
+        s.in.vbatMv = 4510;
+        s.poll(3u);
+        s.idle(4300);
+        s.in.valid = false;
+        s.poll(20u);
+        assert(s.on == 0u && s.st.hold);
+        s.in.valid = true;
+        s.poll(6u);
+        assert(s.on == 0u);
+        s.poll();
+        assert(s.on == 1u);
     }
     { // Reports in quick succession count once; a charge pump session has its own limits.
         SwitchSim s;
@@ -398,10 +467,92 @@ void testOverVoltage() {
     }
 }
 
+void testTemperatureStop() {
+    const struct { bool asleep; int32_t in, stop, stay, go; } k[] = {
+        { false, 5299, 5300, 5100, 5099 }, { true, 4499, 4500, 4300, 4299 }, { false, 0, -1, 199, 200 }, { true, 0, -1, 199, 200 },
+    };
+    for (const auto &r : k) {
+        SwitchSim s;
+        s.in.vbatMv = 3900;
+        s.in.asleep = r.asleep;
+        s.in.tempCentiC = r.in;
+        s.poll(10u);
+        assert(s.off == 0u && !s.st.hold);
+        s.in.tempCentiC = r.stop;
+        s.poll();
+        assert(s.off == 1u && s.prop70 == 0 && s.st.hold && !s.st.overVolt);
+        assert(chargeSwitchRequestOn(s.st, s.ms) == kSwitchNone);
+        s.in.tempCentiC = r.stay;
+        s.poll(100u);
+        assert(s.on == 0u && s.off == 1u);
+        s.in.tempCentiC = r.go;
+        s.poll(100u);
+        assert(s.on == 1u && s.off == 1u && s.prop70 == 1);
+    }
+    { // Stopped at 46 C asleep: awake that temperature is left to the current limits.
+        SwitchSim s;
+        s.in.vbatMv = 3900;
+        s.in.tempCentiC = 4600;
+        s.in.asleep = true;
+        s.poll();
+        assert(s.prop70 == 0);
+        s.in.asleep = false;
+        s.poll();
+        assert(s.prop70 == 1);
+    }
+    { // One missed answer is nothing; a minute without a temperature is a stop, which ends with the next reading.
+        SwitchSim s;
+        s.poll();
+        s.in.valid = s.in.tempValid = false;
+        s.poll();
+        s.in.valid = s.in.tempValid = true;
+        s.poll();
+        s.in.valid = s.in.tempValid = false;
+        s.poll(12u);
+        assert(s.off == 0u);
+        s.poll();
+        assert(s.off == 1u && s.prop70 == 0);
+        s.poll(500u);
+        assert(s.off == 1u && s.on == 0u);
+        s.in.valid = s.in.tempValid = true;
+        s.poll();
+        assert(s.on == 1u && s.prop70 == 1);
+    }
+    { // A stop for the heat outlasts a lost temperature.
+        SwitchSim s;
+        s.in.tempCentiC = 5400;
+        s.poll();
+        s.in.valid = s.in.tempValid = false;
+        s.poll(50u);
+        assert(s.on == 0u && s.st.hold);
+    }
+    { // A charge pump session: a reading below 0 C and a lost one are its own business, heat is not.
+        SwitchSim s;
+        s.in.fastCharging = true;
+        s.in.tempCentiC = -200;
+        s.poll(20u);
+        s.in.valid = s.in.tempValid = false;
+        s.poll(50u);
+        assert(s.off == 0u);
+        s.in.valid = s.in.tempValid = true;
+        s.in.tempCentiC = 5300;
+        s.poll();
+        assert(s.off == 1u);
+    }
+    { // Unplugged while hot: prop 70 does not stay at 0.
+        SwitchSim s;
+        s.in.tempCentiC = 5400;
+        s.poll();
+        s.plug(false);
+        assert(s.on == 1u && s.prop70 == 1 && !s.st.hold);
+    }
+}
+
 void testSwitchAsleep() {
     // Asleep the firmware reports every 30 s. Returns the number of battery checks in `n` reports.
     const auto sleep = [](SwitchSim &s, unsigned n) {
         unsigned checks = 0u;
+        s.in.asleep = true;
         while (n--) {
             s.ms += 30000u;
             if (!chargeSwitchSleepDue(s.st, s.ms)) continue;
@@ -418,6 +569,8 @@ void testSwitchAsleep() {
     }
     { // Low while asleep: seen within ten minutes, turned on with the second check.
         SwitchSim s;
+        s.poll();
+        s.idle(4430);
         s.poll();
         s.idle(4300);
         s.prop70 = 0;
@@ -444,6 +597,46 @@ void testSwitchAsleep() {
         s.poll();
         s.lost = false;
         assert(sleep(s, 1u) == 1u && s.prop70 == 1);
+    }
+    { // Charging: a look every three minutes, off at 45 C, then every ten minutes, and on again below 43 C.
+        SwitchSim s;
+        s.in.vbatMv = 3900;
+        s.poll();
+        assert(sleep(s, 120u) == 20u && s.off == 0u);
+        s.in.tempCentiC = 4500;
+        assert(sleep(s, 6u) == 1u && s.off == 1u && s.prop70 == 0);
+        s.idle(3900);
+        s.in.tempCentiC = 4300;
+        assert(sleep(s, 120u) <= 7u && s.on == 0u);
+        s.in.tempCentiC = 4299;
+        unsigned reports = 0u;
+        while (s.on == 0u && reports < 21u) reports += (sleep(s, 1u), 1u);
+        assert(reports <= 20u && s.on == 1u && s.prop70 == 1);
+        s.in.status = 1; // the next look is three minutes later again
+        assert(sleep(s, 5u) == 0u && sleep(s, 1u) == 1u);
+    }
+    { // Put to sleep at 46 C: the first report is enough.
+        SwitchSim s;
+        s.in.vbatMv = 3900;
+        s.in.tempCentiC = 4600;
+        s.poll();
+        assert(s.off == 0u && sleep(s, 1u) == 1u && s.off == 1u);
+    }
+    { // An over-voltage stop ends asleep as well.
+        SwitchSim s;
+        s.in.vbatMv = 4510;
+        s.poll(3u);
+        s.idle(4390);
+        assert(sleep(s, 7u) == 2u && s.on == 1u && s.prop70 == 1);
+    }
+    { // No temperature: looked at with every report until charging stops.
+        SwitchSim s;
+        s.poll();
+        s.in.valid = s.in.tempValid = false;
+        assert(sleep(s, 5u) == 0u && sleep(s, 3u) == 3u && s.off == 1u);
+        assert(sleep(s, 20u) <= 4u && s.on == 0u);
+        s.in.valid = s.in.tempValid = true;
+        assert(sleep(s, 20u) >= 1u && s.on == 1u);
     }
 }
 
@@ -514,6 +707,7 @@ int main() {
     testRechargePlug();
     testSwitchLimitAndFailures();
     testOverVoltage();
+    testTemperatureStop();
     testSwitchAsleep();
     testAutoBrightness();
     testHallCover();

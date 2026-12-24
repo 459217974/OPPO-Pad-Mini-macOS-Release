@@ -132,7 +132,7 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
     return kChgActionNone;
 }
 
-// ---- A3.4: Owner of prop=70 (charging on/off): charge limit, recharge, over-voltage stop ----
+// ---- A3.4: Owner of prop=70 (charging on/off): charge limit, recharge, over-voltage and temperature stop ----
 // The firmware reads back 0 while charging is off, keeps that across a restart, and does not turn it on again by itself.
 constexpr uint32_t kSwitchLowMs        = 30000u;  // not charging and below the recharge voltage for this long
 constexpr uint32_t kSwitchRetryMs      = 5000u;
@@ -144,9 +144,13 @@ constexpr uint32_t kSwitchReadTries    = 3u;
 constexpr uint32_t kSwitchMaxResumes   = 3u;      // per plug, without charging seen in between
 constexpr uint32_t kSwitchSoonMs       = 25000u;  // asleep the firmware reports about every 30 s
 constexpr int32_t  kSwitchChargingMa   = 50;
-constexpr int32_t  kSwitchOverMv       = 4500;    // sw-over-fv-mv
 constexpr uint32_t kSwitchOverSamples  = 3u;
 constexpr uint32_t kSwitchOverGapMs    = 4000u;   // samples closer together count once
+constexpr uint32_t kSwitchChargeCheckMs = 180000u; // asleep, between two looks at the battery while it charges
+constexpr uint32_t kSwitchTempLostMs   = 60000u;  // charging stops after this long without a temperature
+constexpr int32_t  kSwitchHotCentiC    = 5300;
+constexpr int32_t  kSwitchHotSleepCentiC = 4500;  // asleep nothing lowers the current by temperature
+constexpr int32_t  kSwitchTempHystCentiC = 200;
 
 // live.dts oplus,comm: wired-vbatdet-mv (recharge) and sw-fv-mv (full) by batt-them-thr. 0 = do not turn charging on.
 static inline int32_t rechargeMv(int32_t centiC) {
@@ -156,6 +160,16 @@ static inline int32_t rechargeMv(int32_t centiC) {
 static inline int32_t fullMv(int32_t centiC) {
     if (centiC < 0 || centiC >= 5300) return 0;
     return centiC < 3500 ? 4440 : centiC < 4500 ? 4420 : 4080;
+}
+// sw-over-fv-mv
+static inline int32_t overMv(int32_t centiC) {
+    return centiC < 3500 ? 4500 : centiC < 4500 ? 4480 : 4140;
+}
+// The temperature that selects the voltages above for the over-voltage stop: a warmer band is left 2 C below its lower end.
+static inline int32_t switchBandTemp(int32_t last, int32_t centiC) {
+    if (last >= 4500 && centiC < 4500 && centiC >= 4500 - kSwitchTempHystCentiC) return 4500;
+    if (last >= 3500 && centiC < 3500 && centiC >= 3500 - kSwitchTempHystCentiC) return 3500;
+    return centiC;
 }
 
 struct ChargeSwitchInput {
@@ -167,6 +181,8 @@ struct ChargeSwitchInput {
     int32_t  vbatMv;
     int32_t  ibatMa;         // positive = charging
     int32_t  tempCentiC;
+    bool     tempValid;
+    bool     asleep;
     bool     limitPaused;
     bool     inputSuspended;
     bool     fastCharging;   // a charge pump session; it has its own voltage limits
@@ -182,8 +198,12 @@ enum ChargeSwitchAction : uint8_t {
 struct ChargeSwitchState {
     bool     plugged;
     bool     plugChecked;    // the read that follows a plug-in is done
-    bool     overVolt;       // charging stays off until unplugged
-    bool     hold;           // charge limit or over-voltage wants charging off
+    bool     overVolt;       // charging stays off until the voltage has been low for a while, or until unplugged
+    bool     overLow;
+    bool     tempStop;       // too hot, too cold, or no temperature
+    bool     tempLost;
+    bool     charging;       // at the last look
+    bool     hold;           // charge limit, over-voltage or temperature wants charging off
     bool     wroteOff;       // a 0 was sent and no 1 has been confirmed since
     bool     askOn;
     bool     reading;
@@ -195,7 +215,10 @@ struct ChargeSwitchState {
     uint8_t  sendTries;
     uint8_t  readTries;
     uint8_t  resumes;
+    int32_t  bandCentiC;     // switchBandTemp() of the last known temperature
     uint64_t overMs;
+    uint64_t overLowSinceMs;
+    uint64_t tempLostMs;
     uint64_t lowSinceMs;
     uint64_t nextReadMs;
     uint64_t readMs;
@@ -252,12 +275,15 @@ static inline ChargeSwitchAction chargeSwitchOnWriteReply(ChargeSwitchState &st,
         st.confirmed = true;
         st.sendTries = 0u;
         st.nextWriteMs = 0u;
-        if (st.target) st.wroteOff = st.askOn = false;
+        if (st.target) {
+            st.wroteOff = st.askOn = false;
+            st.charging = true;
+        }
     }
     return chargeSwitchNext(st, nowMs);
 }
 
-// Charging on was asked for. The charge limit and the over-voltage stop come first.
+// Charging on was asked for. The charge limit and the over-voltage and temperature stops come first.
 static inline ChargeSwitchAction chargeSwitchRequestOn(ChargeSwitchState &st, uint64_t nowMs) {
     if (st.hold) return kSwitchNone;
     st.askOn = true;
@@ -282,22 +308,44 @@ static inline ChargeSwitchAction chargeSwitchOnReadReply(ChargeSwitchState &st, 
     return chargeSwitchRequestOn(st, nowMs);
 }
 
+// Whether the temperature keeps charging off. A stop ends 2 C inside the limit, and never without a temperature. A charge
+// pump session shifts the reading down by several degrees and has its own lower limit.
+static inline bool chargeSwitchTempStop(const ChargeSwitchState &st, const ChargeSwitchInput &in, uint64_t nowMs) {
+    if (!st.plugged) return false;
+    if (!in.tempValid) return st.tempStop || (!in.fastCharging && nowMs - st.tempLostMs >= kSwitchTempLostMs);
+    const int32_t hot = in.asleep ? kSwitchHotSleepCentiC : kSwitchHotCentiC;
+    if (in.tempCentiC >= hot || (in.tempCentiC < 0 && !in.fastCharging)) return true;
+    return st.tempStop && (in.tempCentiC >= hot - kSwitchTempHystCentiC || in.tempCentiC < kSwitchTempHystCentiC);
+}
+
 static inline ChargeSwitchAction chargeSwitchEval(ChargeSwitchState &st, const ChargeSwitchInput &in, uint64_t nowMs) {
     st.evalMs = nowMs;
     if (in.online) {
         st.plugged = true;
     } else if (in.onlineValid) {
-        st.plugged = st.plugChecked = st.overVolt = st.askOn = st.reading = st.low = false;
+        st.plugged = st.plugChecked = st.overVolt = st.overLow = st.askOn = st.reading = st.low = false;
         st.overCount = st.readTries = st.resumes = 0u;
         st.nextReadMs = 0u;
     }
-    if (in.fastCharging || !st.plugged || (in.valid && in.vbatMv <= kSwitchOverMv)) {
+    if (in.tempValid) st.bandCentiC = switchBandTemp(st.bandCentiC, in.tempCentiC);
+    else if (!st.tempLost) st.tempLostMs = nowMs;
+    st.tempLost = !in.tempValid;
+    st.tempStop = chargeSwitchTempStop(st, in, nowMs);
+    if (!st.plugged) st.charging = false;
+    else if (in.valid) st.charging = in.status == 1 || in.ibatMa >= kSwitchChargingMa;
+    if (st.overVolt) {
+        const bool low = in.valid && in.vbatMv <= rechargeMv(st.bandCentiC);
+        if (low && !st.overLow) st.overLowSinceMs = nowMs;
+        st.overLow = low && nowMs - st.overLowSinceMs < kSwitchLowMs;
+        if (low && !st.overLow) st.overVolt = false;
+    }
+    if (in.fastCharging || !st.plugged || (in.valid && in.vbatMv <= overMv(st.bandCentiC))) {
         st.overCount = 0u;
     } else if (in.valid && !st.overVolt && (st.overCount == 0u || nowMs - st.overMs >= kSwitchOverGapMs)) {
         st.overMs = nowMs;
         if (++st.overCount >= kSwitchOverSamples) st.overVolt = true;
     }
-    st.hold = in.limitPaused || st.overVolt;
+    st.hold = in.limitPaused || st.overVolt || st.tempStop;
     if (st.hold || chargeSwitchWritePending(st)) {
         st.low = false;
         return chargeSwitchNext(st, nowMs);
@@ -338,8 +386,9 @@ static inline ChargeSwitchAction chargeSwitchEval(ChargeSwitchState &st, const C
 static inline bool chargeSwitchSleepDue(const ChargeSwitchState &st, uint64_t nowMs) {
     const bool soon = (chargeSwitchWritePending(st) && nowMs >= st.nextWriteMs) ||
                       (st.low && nowMs >= st.nextReadMs && st.resumes < kSwitchMaxResumes) ||
-                      (st.overCount != 0u && !st.overVolt);
-    return nowMs - st.evalMs >= (soon ? kSwitchSoonMs : kSwitchPauseMs);
+                      (st.overCount != 0u && !st.overVolt) || st.overLow ||
+                      (st.plugged && !st.tempStop && (st.tempLost || (st.charging && st.bandCentiC >= kSwitchHotSleepCentiC)));
+    return nowMs - st.evalMs >= (soon ? kSwitchSoonMs : st.charging ? kSwitchChargeCheckMs : kSwitchPauseMs);
 }
 
 // ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----

@@ -365,7 +365,7 @@ struct Opd2515Battery : BatteryPollFixture {
             sm8845_usbcon_printf("\r\n[bat] CHARGE_LIMIT OUTPUT_SUSPEND %s (op=0x300 prop=70 val=%u reason=%s) send_rc=%d\r\n",
                                  on ? "RESUMED" : "PAUSED", on ? 1u : 0u,
                                  on ? (chgSw.askOn ? "turn-on" : "limit-resume")
-                                    : (chgSw.overVolt ? "over-voltage" : "limit-pause"), rc);
+                                    : (chgSw.overVolt ? "over-voltage" : chgSw.tempStop ? "temperature" : "limit-pause"), rc);
         }
         if (rc != 0) opd2515_aux::chargeSwitchSendFailed(chgSw);
     }
@@ -377,7 +377,9 @@ struct Opd2515Battery : BatteryPollFixture {
         opd2515_aux::ChargeSwitchInput in = {};
         in.onlineValid    = ownBus || ((validMask >> kPollOnline) & 1u) != 0u;
         in.online         = !ownBus && in.onlineValid && vals[kPollOnline] != 0;
-        in.valid          = (validMask & need) == need;
+        in.tempValid      = ((validMask >> 5) & 1u) != 0u && vals[5] > -2000 && vals[5] < 8000;
+        in.valid          = (validMask & need) == need && in.tempValid;
+        in.asleep         = __atomic_load_n(&asleep, __ATOMIC_ACQUIRE) != 0u;
         in.status         = vals[0];
         in.socPct         = static_cast<uint32_t>((vals[2] > 100) ? ((vals[2] + 50) / 100) : vals[2]);
         in.vbatMv         = vals[3] / 1000;
@@ -387,12 +389,17 @@ struct Opd2515Battery : BatteryPollFixture {
         in.inputSuspended = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u;
         // The fixed 9/12 V mode reports no bus voltage of its own: the main charger does the work there, as at 5 V.
         in.fastCharging   = __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE) != 0u;
-        const bool over = chgSw.overVolt;
+        const bool over = chgSw.overVolt, tempStop = chgSw.tempStop;
         const auto act = opd2515_aux::chargeSwitchEval(chgSw, in, sleepClockMs());
         __atomic_store_n(&chgLimitPaused, chgLimit.paused ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&chgHeld, chgSw.hold ? 1u : 0u, __ATOMIC_RELEASE);
         if (chgSw.overVolt && !over) {
-            sm8845_usbcon_printf("\r\n[bat] over-voltage: vbat=%dmV, charging stays off until unplugged\r\n", in.vbatMv);
+            sm8845_usbcon_printf("\r\n[bat] over-voltage: vbat=%dmV temp=%d (0.01C), charging stays off until the voltage is low or the charger is unplugged\r\n",
+                                 in.vbatMv, in.tempCentiC);
+        }
+        if (chgSw.tempStop != tempStop) {
+            sm8845_usbcon_printf("\r\n[bat] temperature stop %s: temp=%d (0.01C) valid=%u asleep=%u\r\n",
+                                 chgSw.tempStop ? "ON" : "OFF", in.tempCentiC, in.tempValid ? 1u : 0u, in.asleep ? 1u : 0u);
         }
         runChargeSwitch(act);
     }
@@ -1161,8 +1168,9 @@ public:
             chgLimit.pauseCount, chgLimit.resumeCount,
             t.socPct, t.usbOnline, t.ibatMa);
         sm8845_usbcon_printf(
-            "[bat] charge switch: last=%u confirmed=%u hold=%u over=%u(%u) pending=%u resumes=%u low=%u checked=%u\r\n",
+            "[bat] charge switch: last=%u confirmed=%u hold=%u over=%u(%u) temp=%u pending=%u resumes=%u low=%u checked=%u\r\n",
             chgSw.target ? 1u : 0u, chgSw.confirmed ? 1u : 0u, chgSw.hold ? 1u : 0u, chgSw.overVolt ? 1u : 0u, chgSw.overCount,
+            chgSw.tempStop ? 1u : 0u,
             opd2515_aux::chargeSwitchWritePending(chgSw) ? 1u : 0u, chgSw.resumes, chgSw.low ? 1u : 0u,
             chgSw.plugChecked ? 1u : 0u);
     }
@@ -1175,12 +1183,12 @@ public:
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
             __atomic_store_n(&chgSuspActive, 0u, __ATOMIC_RELEASE);
         }
-        // The firmware keeps a 0 across the restart. After an over-voltage 1 is written too: the firmware has its own voltage
-        // limit, and this driver counts again once it runs.
+        // The firmware keeps a 0 across the restart. After an over-voltage or temperature stop 1 is written too: the
+        // firmware has its own limits, and this driver looks again once it runs.
         if (chgSw.wroteOff) (void)sendChargeSwitch(true);
     }
 
-    // Charging is to stay off, for the charge limit or after an over-voltage.
+    // Charging is to stay off, for the charge limit, after an over-voltage or because of the temperature.
     uint32_t getChgHeld() const {
         return __atomic_load_n(&chgHeld, __ATOMIC_ACQUIRE);
     }
