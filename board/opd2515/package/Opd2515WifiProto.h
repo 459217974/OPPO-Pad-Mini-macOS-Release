@@ -693,12 +693,26 @@ inline uint32_t buildWmiStopScanCmd(uint8_t out[0x18], uint32_t scanId, uint32_t
 
 // ---- 8b. WMI_OFFCHAN_DATA_TX_SEND_CMDID (0x7009, send_offchan_data_tx_cmd_tlv @ 0xed7b0) ----
 // Verified from .ko: TLV0 is 0x02830020 (32 B), TLV2 (0x02840008) omitted when tx_params_valid==0.
+// Without TLV2 the firmware sends at the lowest 5 GHz rate, 6 Mbit/s OFDM, with 15 retries (0xc0397318, 0xc0396e70). With it
+// (0xc0397388) the preamble, MCS and NSS masks each need one bit; a missing one is ORed with the 6 Mbit/s rate code.
+// The firmware also puts such a frame into another internal queue (0x1e instead of 0x13), so the caller has to ask for it.
+// Legacy rates share one MCS mask: bits 0..3 are CCK, bits 4..11 are OFDM 6, 9, 12, 18, 24, 36, 48, 54 Mbit/s.
+inline uint32_t offchanOfdmMcsMask(uint32_t mbps) {
+    constexpr uint8_t kRates[8] = { 6u, 9u, 12u, 18u, 24u, 36u, 48u, 54u };
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (kRates[i] == mbps) return 1u << (4u + i);
+    }
+    return 0u;
+}
+
 inline uint32_t buildWmiOffchanDataTxCmd(uint8_t *out, uint32_t cap,
                                          uint32_t vdevId, uint32_t descId, uint32_t chanFreqMhz,
-                                         uint64_t frameIova, const uint8_t *frame, uint32_t frameLen) {
+                                         uint64_t frameIova, const uint8_t *frame, uint32_t frameLen,
+                                         uint32_t ofdmMbps = 0u) {
     const uint32_t inlineLen = frameLen < 64u ? frameLen : 64u;
     const uint32_t alignedLen = (inlineLen + 3u) & ~3u;
-    const uint32_t total = 0x28u + alignedLen;
+    const uint32_t mcsMask = offchanOfdmMcsMask(ofdmMbps);
+    const uint32_t total = 0x28u + alignedLen + (mcsMask ? 0x0cu : 0u);
     if (cap < total) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvOffchanDataTxFixed, 0x20u));
@@ -709,9 +723,15 @@ inline uint32_t buildWmiOffchanDataTxCmd(uint8_t *out, uint32_t cap,
     wrLe32(out + 0x14u, static_cast<uint32_t>((frameIova >> 32) & 0x1fu));
     wrLe32(out + 0x18u, frameLen);
     wrLe32(out + 0x1cu, inlineLen);
-    wrLe32(out + 0x20u, 0u); // tx_params_valid = 0 (omit TLV2)
+    wrLe32(out + 0x20u, mcsMask ? 1u : 0u); // tx_params_valid (0 omits TLV2)
     wrLe32(out + 0x24u, makeTlvHdr(kTlvArrayByte, static_cast<uint16_t>(alignedLen)));
     if (inlineLen > 0u && frame) memcpy(out + 0x28u, frame, inlineLen);
+    if (mcsMask) {
+        uint8_t *tp = out + 0x28u + alignedLen;
+        wrLe32(tp, makeTlvHdr(kTlvTxSendParams, 0x08u));
+        wrLe32(tp + 4u, (mcsMask << 8) | (1u << 20) | (7u << 28)); // MCS mask, NSS 1, 7 retries; power 0 = default
+        wrLe32(tp + 8u, 1u << 15);                                 // preamble OFDM; chain and bandwidth default
+    }
     return total;
 }
 
@@ -1436,8 +1456,9 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // AWDL data TX path selector:
-//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel.
-//   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009).
+//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel. Cross-channel
+//                       unicast waits for the device and is sent again when the firmware reports a failure.
+//   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009), at once and without a second try.
 //   txMode == 2: force TCL Bank 1 RAW.
 inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
     if (txMode == 1u) return true;

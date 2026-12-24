@@ -346,6 +346,12 @@ static void testCeHtcWmiWire() {
     assert(n == 0x28u + 32u);
     tlvs = walkTlvs(buf, n);
     assert(tlvs.size() == 2u && tlvs[0] == std::make_pair(kTlvOffchanDataTxFixed, uint16_t(0x20u)));
+    // With a rate: 24 Mbit/s is MCS mask bit 8, and NSS and preamble have their bit too
+    n = buildWmiOffchanDataTxCmd(buf, sizeof(buf), 1u, 7u, 5745u, 0xb01f0000ULL, authFrm, 30u, 24u);
+    assert(n == 0x28u + 32u + 12u && rdLe32(buf + 0x20u) == 1u);
+    assert(rdLe32(buf + 0x48u) == 0x02840008u && rdLe32(buf + 0x4cu) == ((7u << 28) | (1u << 20) | (0x100u << 8)));
+    assert(rdLe32(buf + 0x50u) == 0x8000u);
+    assert(offchanOfdmMcsMask(6u) == 0x10u && offchanOfdmMcsMask(54u) == 0x800u && offchanOfdmMcsMask(11u) == 0u);
     assert(kWmiEvtMgmtRx == 0x00007001u);
     assert(kWmiEvtMgmtSrngReap == 0x0000700eu);
     assert(kWmiEvtDiagDataContainer == 0x0001d00du);

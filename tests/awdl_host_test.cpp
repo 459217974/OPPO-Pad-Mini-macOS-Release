@@ -784,6 +784,214 @@ void test_shared_80mhz_block() {
     assert(!awdlSharesBlock(5745u, 5775u, 0u, 0u));       // not joined
 }
 
+// Feeds one PSF of `mac` into `st`: received at `rxTsf`, `txDown` TU before the end of an extended window.
+AwdlPeerEntry *rxSync(AwdlEngineState &st, const uint8_t mac[6], const uint8_t seq[16], uint32_t metric, uint16_t awSeq,
+                      uint16_t txDown, uint64_t rxTsf) {
+    AwdlBuildActionParams p{};
+    p.srcMac          = mac;
+    p.phyTxTimeUs     = 1u;
+    p.txDownCounter   = txDown;
+    p.nextAwSeq       = awSeq;
+    p.topMasterMetric = metric;
+    p.selfMetric      = metric;
+    memcpy(p.topMaster, mac, 6u);
+    memcpy(p.chanSeq, seq, 16u);
+    uint8_t frm[512] = {};
+    const uint32_t len = buildAwdlActionFrame80211(frm, sizeof(frm), p);
+    assert(len > 0u);
+    return st.onRxActionBody(frm + kAwdl80211MgmtHdr, len - kAwdl80211MgmtHdr, mac, kAwdlBssid, -40, 5745u, rxTsf, 1000u);
+}
+
+const uint8_t kPhaseSelf[6] = { 0xd6, 0xa4, 0xaf, 0xa5, 0x18, 0xf2 };
+const uint8_t kPhaseA[6]    = { 0x12, 0x00, 0x00, 0x00, 0x00, 0x0a };
+const uint8_t kPhaseB[6]    = { 0x12, 0x00, 0x00, 0x00, 0x00, 0x0b };
+const uint8_t kHalfSeq[16]  = { 40, 40, 40, 40, 40, 40, 40, 40, 149, 149, 149, 149, 149, 149, 149, 149 };
+
+void test_peer_phase() {
+    constexpr uint64_t kT0 = 1000000000ULL; // an extended window starts here
+    constexpr uint64_t kTu = kAwdlTuUs;
+
+    // The master (higher metric) is at slot 0 at kT0; device B, with the same sequence, is at slot 8.
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kHalfSeq, 500u, 64u * 5u, 64u, kT0) != nullptr);
+    assert(rxSync(st, kPhaseB, kHalfSeq, 100u, 64u * 9u + 32u, 64u, kT0) != nullptr);
+    assert(st.hasMasterSyncPhase && memcmp(st.topMaster, kPhaseA, 6u) == 0);
+    assert(!st.isPeerOnChanNow(kPhaseA, kT0 + 5000u, 149u));
+    assert(st.isPeerOnChanNow(kPhaseB, kT0 + 5000u, 149u));
+    assert(st.isPeerOnChanNow(kPhaseA, kT0 + 8u * kAwdlSlotUs + 5000u, 149u));
+    assert(!st.isPeerOnChanNow(kPhaseB, kT0 + 8u * kAwdlSlotUs + 5000u, 149u));
+
+    // The slot edges are exact at any AW of the window in which the frame came, before and after the frame, across the
+    // 16-bit wrap of the AW counter, and for a sender that counts one AW less or more.
+    for (int skew = -1; skew <= 1; ++skew) {
+        for (uint32_t into = 0u; into < 64u; into += 7u) {
+            AwdlEngineState e{};
+            e.init(kPhaseSelf, "CN", 60u);
+            const uint16_t aw = static_cast<uint16_t>(65536u - 64u + 28u + into / 16u + static_cast<uint32_t>(skew)); // slot 7
+            assert(rxSync(e, kPhaseB, kHalfSeq, 100u, aw, static_cast<uint16_t>(64u - into), kT0 + into * kTu) != nullptr);
+            const uint64_t on = kT0 + kAwdlSlotUs, off = on + 8u * kAwdlSlotUs;
+            assert(!e.isPeerOnChanNow(kPhaseB, on - 1u, 149u, 0u));
+            assert(e.isPeerOnChanNow(kPhaseB, on, 149u, 0u));
+            assert(e.isPeerOnChanNow(kPhaseB, off - 1u, 149u, 0u));
+            assert(!e.isPeerOnChanNow(kPhaseB, off, 149u, 0u));
+            assert(!e.isPeerOnChanNow(kPhaseB, kT0 - 8u * kAwdlSlotUs + kAwdlSlotUs - 1u + 8u * kAwdlSlotUs, 149u, 0u));
+            assert(e.isPeerOnChanNow(kPhaseB, on - 8u * kAwdlSlotUs - 1u, 149u, 0u));
+            // Guards at both ends, and none between two slots on the same channel.
+            assert(!e.isPeerOnChanNow(kPhaseB, on + 1u * kTu, 149u, 3u, 2u));
+            assert(e.isPeerOnChanNow(kPhaseB, on + 2u * kTu, 149u, 3u, 2u));
+            assert(e.isPeerOnChanNow(kPhaseB, off - 11u * kTu, 149u, 10u, 2u));
+            assert(!e.isPeerOnChanNow(kPhaseB, off - 10u * kTu, 149u, 10u, 2u));
+            assert(e.isPeerOnChanNow(kPhaseB, on + kAwdlSlotUs, 149u, 10u, 2u));
+        }
+    }
+
+    // Values of a captured macOS MIF, received on channel 149: 26 TU left, nextAwSeq 0x088a, slot 2.
+    const uint8_t macSeq[16] = { 56, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
+    AwdlEngineState m{};
+    m.init(kPhaseSelf, "CN", 60u);
+    const AwdlPeerEntry *mp = rxSync(m, kPhaseA, macSeq, 500u, 0x088au, 26u, kT0);
+    assert(mp && mp->hasPhase && mp->awAnchorSeq == 0x0888u && mp->awAnchorLocalUs == kT0 - 38u * kTu);
+    assert(m.isPeerOnChanNow(kPhaseA, kT0, 149u));
+    assert(!m.isPeerOnChanNow(kPhaseA, kT0 + 26u * kTu, 149u));
+
+    // Without its own phase a device is judged by the master's; without any phase nothing is held back.
+    AwdlPeerEntry *b = st.findPeer(kPhaseB);
+    b->hasPhase = false;
+    assert(!st.isPeerOnChanNow(kPhaseB, kT0 + 5000u, 149u));
+    st.hasMasterSyncPhase = false;
+    assert(st.isPeerOnChanNow(kPhaseB, kT0 + 5000u, 149u));
+
+    // 6 Mbit/s needs a longer margin than 24 Mbit/s, and the margin grows with the frames that go out first.
+    assert(awdlUniTailTu(0u, 0u) == 6u && awdlUniTailTu(5u, 0u) == 17u && awdlUniTailTu(5u, 24u) == 8u);
+}
+
+void test_unicast_queue() {
+    static uint8_t buf[kAwdlUniCap + 1u];
+    static AwdlUniQueue q;
+    const auto all  = [](const uint8_t *) { return true; };
+    const auto none = [](const uint8_t *) { return false; };
+    const auto onlyB = [](const uint8_t *d) { return d[5] == 0x0bu; };
+    auto send = [&](uint64_t now, uint32_t desc) -> int {
+        const int i = q.pick(now, all);
+        if (i >= 0) q.sent(i, desc, now);
+        return i;
+    };
+    auto drain = [&]() { uint32_t n = 0u; while (q.takeAny()) ++n; assert(q.count == 0u && q.inFlight == 0u); return n; };
+
+    // A device that is away does not block another, and each device keeps its order.
+    q = AwdlUniQueue{};
+    for (uint32_t i = 0u; i < 4u; ++i) assert(q.add(i < 2u ? kPhaseA : kPhaseB, &buf[i], 100u, 10u));
+    assert(q.pick(10u, none) == -1 && q.inFlight == 0u);
+    int i = q.pick(10u, onlyB);
+    assert(i >= 0 && q.entries[i].frame == &buf[2]); q.sent(i, 1u, 10u);
+    i = q.pick(10u, onlyB);
+    assert(i >= 0 && q.entries[i].frame == &buf[3]); q.sent(i, 2u, 10u);
+    assert(q.pick(10u, onlyB) == -1);
+    i = q.pick(10u, all);
+    assert(i >= 0 && q.entries[i].frame == &buf[0]);
+    q.unpick(i); // not handed over: same place, no try used
+    assert(send(10u, 3u) == i && q.entries[i].sends == 1u);
+    // A frame that arrived is released once and never sent again.
+    assert(q.complete(1u, true, 12u) == &buf[2] && q.complete(1u, true, 12u) == nullptr && q.complete(1u, false, 12u) == nullptr);
+    assert(q.stats.delivered == 1u && q.stats.retries == 0u && drain() == 3u);
+
+    // A failed frame goes out again before the later ones, after a pause, and alone until one arrives.
+    q = AwdlUniQueue{};
+    for (uint32_t k = 0u; k < 4u; ++k) assert(q.add(kPhaseA, &buf[k], 100u, 0u));
+    assert(send(0u, 10u) >= 0 && send(0u, 11u) >= 0);
+    assert(q.complete(10u, false, 5u) == nullptr && q.complete(11u, false, 6u) == nullptr && q.stats.retries == 2u);
+    assert(q.pick(5u + kAwdlUniHoldMs - 1u, all) == -1);
+    i = send(5u + kAwdlUniHoldMs, 12u); // the second failure of the same burst does not lengthen the pause
+    assert(i >= 0 && q.entries[i].frame == &buf[0] && q.pick(30u, all) == -1);
+    assert(q.complete(12u, true, 30u) == &buf[0]);
+    for (uint32_t k = 1u; k < 4u; ++k) {
+        i = send(30u, 20u + k);
+        assert(i >= 0 && q.entries[i].frame == &buf[k]);
+    }
+    assert(drain() == 3u);
+
+    // While every try fails only the first frame uses up its tries: one send and three retries.
+    q = AwdlUniQueue{};
+    assert(q.add(kPhaseA, &buf[0], 100u, 0u) && q.add(kPhaseA, &buf[1], 100u, 0u));
+    uint32_t sends = 0u;
+    uint8_t *freed = nullptr;
+    uint64_t t = 0u;
+    for (; !freed && t < kAwdlUniDeadlineMs; ++t) {
+        const int k = q.pick(t, all);
+        if (k < 0) continue;
+        if (sends == 0u) assert(q.entries[k].frame == &buf[0]);
+        q.sent(k, 100u + sends++, t);
+        freed = q.complete(99u + sends, false, t);
+    }
+    assert(freed == &buf[0] && sends == kAwdlUniRetries + 1u && q.stats.dropRetries == 1u && q.stats.retries == kAwdlUniRetries);
+    assert(t > 100u && q.count == 1u && q.entries[1].sends == 0u);
+    drain();
+
+    // Deadline for a frame that waits, for one that fails late, and for one without a report.
+    q = AwdlUniQueue{};
+    assert(q.add(kPhaseA, &buf[0], 100u, 0u) && q.add(kPhaseB, &buf[1], 100u, 0u) && q.add(kPhaseB, &buf[2], 100u, 0u));
+    i = q.pick(900u, onlyB); q.sent(i, 1u, 900u);
+    i = q.pick(900u, onlyB); q.sent(i, 2u, 900u);
+    assert(q.expire(kAwdlUniDeadlineMs - 1u) == nullptr);
+    assert(q.expire(kAwdlUniDeadlineMs) == &buf[0] && q.expire(kAwdlUniDeadlineMs) == nullptr);
+    assert(q.complete(1u, false, 1100u) == &buf[1] && q.stats.dropTimeout == 2u && q.stats.retries == 0u);
+    assert(q.expire(900u + kAwdlUniReportMs) == &buf[2] && q.stats.noReport == 1u);
+    assert(q.count == 0u && q.inFlight == 0u && q.complete(2u, true, 3000u) == nullptr);
+
+    // Limits: 6 frames in the air for one device, 8 in all, 256 in the queue.
+    q = AwdlUniQueue{};
+    for (uint32_t k = 0u; k < kAwdlUniCap; ++k) assert(q.add(k < 250u ? kPhaseA : kPhaseB, &buf[k], 100u, 0u));
+    assert(!q.add(kPhaseA, &buf[kAwdlUniCap], 100u, 0u) && q.stats.dropFull == 1u);
+    uint32_t nA = 0u, nB = 0u;
+    for (uint32_t d = 0u; (i = send(1u, d)) >= 0; ++d) (q.entries[i].flow == 0u ? nA : nB)++;
+    assert(nA == kAwdlUniFlowFlight && nA + nB == kAwdlUniInFlight && q.inFlight == kAwdlUniInFlight);
+    uint32_t gone = 0u;
+    while (q.abandonSent()) ++gone;
+    assert(gone == kAwdlUniInFlight && q.inFlight == 0u && q.count == kAwdlUniCap - gone);
+    // Cleared between pick() and sent(): the late calls change nothing.
+    i = q.pick(1u, all);
+    assert(i >= 0 && drain() == kAwdlUniCap - gone);
+    q.sent(i, 5u, 1u); q.unpick(i);
+    assert(q.finish(i) == nullptr && q.count == 0u && q.inFlight == 0u);
+}
+
+// A device that is on the AWDL channel half of the time, frames every 5 ms, 1 ms per frame in the air.
+void test_unicast_queue_timeline() {
+    static uint8_t buf[600];
+    static AwdlUniQueue q;
+    q = AwdlUniQueue{};
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kHalfSeq, 500u, 64u * 5u, 64u, 1000000000ULL) != nullptr);
+    uint32_t next = 0u, desc = 0u, blindLost = 0u;
+    uint32_t airDesc[kAwdlUniInFlight] = {};
+    uint32_t airN = 0u;
+    uint64_t airEnd = 0u;
+    for (uint64_t ms = 0u; ms < 5000u; ++ms) {
+        const uint64_t tsf = 1000000000ULL + ms * 1000u;
+        const bool hears = st.isPeerOnChanNow(kPhaseA, tsf, 149u, 0u) && ms % 200u >= 30u; // tablet away 30 of 200 ms
+        while (uint8_t *late = q.expire(ms)) { (void)late; }
+        if (airN && ms >= airEnd) {
+            (void)q.complete(airDesc[0], hears, ms);
+            for (uint32_t k = 1u; k < airN; ++k) airDesc[k - 1u] = airDesc[k];
+            airN--;
+            airEnd = ms + 1u;
+        }
+        if (ms % 5u == 0u && next < 600u) {
+            if (!hears) blindLost++;
+            assert(q.add(kPhaseA, &buf[next++], 100u, ms));
+        }
+        const int i = q.pick(ms, [&](const uint8_t *d) { return st.isPeerOnChanNow(d, tsf, 149u, awdlUniTailTu(q.inFlight, 0u), 2u); });
+        if (i < 0) continue;
+        q.sent(i, ++desc, ms);
+        if (airN == 0u) airEnd = ms + 1u;
+        airDesc[airN++] = desc;
+    }
+    assert(blindLost > 200u);
+    assert(q.count == 0u && q.stats.delivered == 600u && q.stats.dropRetries == 0u && q.stats.dropTimeout == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -798,6 +1006,9 @@ int main() {
     test_continuity_service_allowlist_and_priority();
     test_hw_peer_slots();
     test_shared_80mhz_block();
+    test_peer_phase();
+    test_unicast_queue();
+    test_unicast_queue_timeline();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }

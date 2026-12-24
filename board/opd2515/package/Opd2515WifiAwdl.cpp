@@ -383,7 +383,8 @@ int awdlOutput(void *mbufPtr) {
                 int rc = opd2515_wifi_awdl_tx_eth(flat, len);
                 if (rc == 0) {
                     gAwdlTxCount++;
-                    if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+                    // IONetworkInterface::if_output() has already added the packet's length to the byte count.
+                    if (ifp) ifnet_stat_increment_out(ifp, 1, 0, 0);
                     err = 0;
                 } else {
                     err = (rc == -22) ? EINVAL : ENOBUFS;
