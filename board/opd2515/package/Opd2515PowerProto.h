@@ -534,6 +534,37 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
     return best;
 }
 
+// The thermal level macOS is told. A higher level is told at once; a lower one after kHoldMs without the old level, and then
+// the highest level seen in that time, so that a die temperature near a limit does not make the level go up and down.
+// Level 3 is not held but becomes 2 at once: while the kernel has kIOPMThermalLevelWarning, it does not turn the display on at a
+// wake and ignores the assertions against sleep.
+struct ThermalReport {
+    static constexpr uint64_t kHoldMs = 15000ULL;
+    uint8_t  level;     // told to macOS, 0..3
+    uint8_t  peak;      // highest pressure since `sinceMs`
+    bool     falling;
+    uint64_t sinceMs;
+
+    uint8_t step(uint8_t pressure, uint64_t nowMs) {
+        if (level > 2u && pressure < level) level = 2u;
+        if (pressure >= level) {
+            level   = pressure;
+            falling = false;
+        } else if (!falling) {
+            falling = true;
+            peak    = pressure;
+            sinceMs = nowMs;
+        } else {
+            if (pressure > peak) peak = pressure;
+            if (nowMs - sinceMs >= kHoldMs) {
+                level   = peak;
+                falling = false;
+            }
+        }
+        return level;
+    }
+};
+
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
     uint8_t  batHotReads;
@@ -686,6 +717,28 @@ inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
     return cap < ceiling ? cap : ceiling;
 }
 
+// macOS Low Power Mode: upper clock limits on top of the thermal and user limits; the lowest limit wins.
+//
+// GPU: 714 MHz is the last step before the voltage and the memory bandwidth both rise for little speed. In kAlorGpuOpps it
+// needs level 192 and 6.07 GB/s; 732 MHz, 2.5% faster, needs level 224 and 8.17 GB/s, and 795 MHz needs 256 and 12.45 GB/s.
+// CPU: the firmware gives the clocks (SCMI) but no voltages, so the limit is an estimate and not a measured optimum: 2.4 GHz
+// is about 70% of the sustained clock of both clusters, where the power model of power_thermal_sim_host_test (clock^2.35)
+// gives less than half the power. It is above the touch floor (1.65 GHz).
+constexpr uint32_t kLowPowerCpuCapKhz = 2400000u;
+constexpr uint32_t kLowPowerGpuCapMhz = 714u;
+
+enum LowPowerForce : uint32_t { kLowPowerAuto = 0u, kLowPowerForceOff = 1u, kLowPowerForceOn = 2u };
+
+inline bool lowPowerActive(bool macOsOn, uint32_t force) {
+    return force == kLowPowerForceOn || (force != kLowPowerForceOff && macOsOn);
+}
+
+inline uint32_t lowPowerCpuCapIdx(const ScmiPerfLevel *levels, uint32_t count, uint32_t capIdx, bool active) {
+    if (!active) return capIdx;
+    const uint32_t idx = scmiLevelAtMostKhz(levels, count, kLowPowerCpuCapKhz);
+    return idx < capIdx ? idx : capIdx;
+}
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;
@@ -822,6 +875,14 @@ inline uint32_t gpuOppForMhz(const uint32_t *oppMhz, uint32_t maxOpp, uint64_t t
     uint32_t l = 1u;
     while (l < maxOpp && oppMhz[l] < targetMhz) l++;
     return l;
+}
+
+// `capOpp` limited by Low Power Mode. oppMhz is 1-based as above.
+inline uint32_t lowPowerGpuCapOpp(const uint32_t *oppMhz, uint32_t maxOpp, uint32_t capOpp, bool active) {
+    if (!active) return capOpp;
+    uint32_t opp = 1u;
+    while (opp < maxOpp && oppMhz[opp + 1u] <= kLowPowerGpuCapMhz) opp++;
+    return opp < capOpp ? opp : capOpp;
 }
 
 inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t curGen) {

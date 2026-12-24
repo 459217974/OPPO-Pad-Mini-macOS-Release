@@ -136,6 +136,13 @@ namespace {
 static volatile uint32_t gUserCpuCapKhz[2]    = { 0u, 0u };         // runtime `freq cap <perf_mhz> <prime_mhz>` (0=off)
 static volatile uint32_t gMcHotCapKhz[2]      = { 2800000u, 2500000u }; // Wave 1 T1.1 Balanced default (0/0 in Perf, 2500/2400 in Legacy)
 static volatile uint8_t  gMcHotCapUserOverride = 0u;
+static volatile uint32_t gLowPowerMac   = 0u;            // macOS Low Power Mode, written by opd-unlockd (kern.opd2515.low_power)
+static volatile uint32_t gLowPowerForce = kLowPowerAuto; // `freq lowpower on|off|auto`
+
+static bool lowPowerNow() {
+    return lowPowerActive(__atomic_load_n(&gLowPowerMac, __ATOMIC_ACQUIRE) != 0u,
+                          __atomic_load_n(&gLowPowerForce, __ATOMIC_ACQUIRE));
+}
 
 // Strict Gunyah EL2 ISV=1 single-instruction 32-bit aligned MMIO accessors
 static inline uint32_t mmioRd32(volatile uint8_t *base, uint32_t off) {
@@ -506,6 +513,8 @@ struct Stage7GovState {
     volatile uint32_t bgCapTicks;       // atomic snapshot of bgCapSt.capTicks
     volatile uint32_t lastQosMask[kScmiMaxDomains];
     int32_t           lastIopmWarn;
+    ThermalReport     report;           // gov thread only
+    volatile uint32_t reportedLevel;    // 0..3, kern.opd2515.thermal_level
 
     ThermalDomainCap       tcap[kScmiMaxDomains];
     ThermalShutdownTracker shutdown;
@@ -882,7 +891,10 @@ __attribute__((noinline))
 static void notifyIopmThermal(uint8_t pressure) {
     // Map pressure 0..3 -> IOPM thermal level warning (0=nominal, 10=moderate, 30=heavy, 100=danger)
     static constexpr uint32_t kIopmLvl[4] = { 0u, 10u, 30u, kIOPMThermalLevelWarning };
-    const int32_t want = static_cast<int32_t>(kIopmLvl[pressure > 3u ? 3u : pressure]);
+    const uint32_t lvl = pressure > 3u ? 3u : pressure;
+    // opd-unlockd reads the level when powerd passes the warning below on, so the level comes first.
+    __atomic_store_n(&gGov.reportedLevel, lvl, __ATOMIC_RELEASE);
+    const int32_t want = static_cast<int32_t>(kIopmLvl[lvl]);
     if (want == gGov.lastIopmWarn) return;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root) return;
@@ -936,6 +948,7 @@ static void govInitDomains() {
     __atomic_store_n(&gGov.lastBoardNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.lastOledNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
     gGov.lastIopmWarn      = -1;
+    gGov.report            = {};
     gGov.ticks          = 0u;
 
     const unsigned ncpu = ml_get_cpu_count();
@@ -1071,7 +1084,7 @@ static void govTickOnce() {
             const uint8_t sp = __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE);
             const uint8_t p = (dp > sp) ? dp : sp;
             __atomic_store_n(&gGov.pressure, p, __ATOMIC_RELEASE);
-            notifyIopmThermal(p);
+            notifyIopmThermal(gGov.report.step(p, ms));
         }
 
         // Check hard die shutdown every 12 ms (8 consecutive ticks = 96 ms >= 120.0 C)
@@ -1123,8 +1136,9 @@ static void govTickOnce() {
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
+        const bool lowPower = lowPowerNow();
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-            uint32_t effShellCap = shellCapIdx[d];
+            uint32_t effShellCap = lowPowerCpuCapIdx(gScmi.dom[d].levels, gScmi.dom[d].numLevels, shellCapIdx[d], lowPower);
             if (d == 0u && bgCapPerfKhz > 0u) {
                 const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
                 if (bidx < effShellCap) effShellCap = bidx;
@@ -1343,7 +1357,7 @@ static void dumpThermalGovStatus() {
     fmtDeci(__atomic_load_n(&gGov.lastOledNtcDeciC, __ATOMIC_ACQUIRE), ow, of);
     sm8845_usbcon_printf(
         "\r\n[thermal] gov=%u running=%u pressure=%u(die=%u,shell=%u) shell_gear=%d shell=%d.%dC peak_die=%d.%dC "
-        "ceil=d0:%u/%u d1:%u/%u sd_latch=%u profile=%s ntc=%u(src=%s,b=%d.%d,o=%d.%d,err=%u)\r\n",
+        "ceil=d0:%u/%u d1:%u/%u sd_latch=%u profile=%s ntc=%u(src=%s,b=%d.%d,o=%d.%d,err=%u) macos_level=%u\r\n",
         gGov.thermGovOn, gGov.running, gGov.pressure, gGov.diePressure, gGov.shellPressure,
         static_cast<int>(gGov.shellGear), sw, sf,
         pw, pf,
@@ -1354,7 +1368,8 @@ static void dumpThermalGovStatus() {
         __atomic_load_n(&gGov.ntcShellOn, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gGov.lastShellUsedNtc, __ATOMIC_ACQUIRE) ? "ntc" : "bat",
         bw, bf, ow, of,
-        __atomic_load_n(&gGov.ntcConsecErrs, __ATOMIC_ACQUIRE));
+        __atomic_load_n(&gGov.ntcConsecErrs, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gGov.reportedLevel, __ATOMIC_ACQUIRE));
 }
 
 __attribute__((noinline))
@@ -2857,6 +2872,19 @@ static int parseStage7Cmd(const char *line) {
                              __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) / 1000u);
         return 1;
     }
+    if (strncmp(line, "freq lowpower", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
+        const char *p = line + 13;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0)        __atomic_store_n(&gLowPowerForce, kLowPowerForceOn, __ATOMIC_RELEASE);
+        else if (strcmp(p, "off") == 0)  __atomic_store_n(&gLowPowerForce, kLowPowerForceOff, __ATOMIC_RELEASE);
+        else if (strcmp(p, "auto") == 0) __atomic_store_n(&gLowPowerForce, kLowPowerAuto, __ATOMIC_RELEASE);
+        const uint32_t force = __atomic_load_n(&gLowPowerForce, __ATOMIC_ACQUIRE);
+        sm8845_usbcon_printf("\r\n[freq] lowpower=%u (macos=%u force=%s) cap cpu=%u MHz gpu=%u MHz\r\n",
+                             lowPowerNow() ? 1u : 0u, __atomic_load_n(&gLowPowerMac, __ATOMIC_ACQUIRE),
+                             force == kLowPowerForceOn ? "on" : force == kLowPowerForceOff ? "off" : "auto",
+                             kLowPowerCpuCapKhz / 1000u, kLowPowerGpuCapMhz);
+        return 1;
+    }
     if (strncmp(line, "freq headroom", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
         const char *p = line + 13;
         while (*p == ' ') p++;
@@ -2944,6 +2972,20 @@ static int parseStage7Cmd(const char *line) {
 
 extern "C" uint8_t opd2515_thermal_get_pressure(void) {
     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t opd2515_thermal_get_reported_level(void) {
+    return __atomic_load_n(&gGov.reportedLevel, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool opd2515_low_power_active(void) {
+    return lowPowerNow();
+}
+
+extern "C" void opd2515_low_power_set(bool on) {
+    if (__atomic_exchange_n(&gLowPowerMac, on ? 1u : 0u, __ATOMIC_ACQ_REL) != (on ? 1u : 0u)) {
+        sm8845_usbcon_printf("\r\n[freq] Low Power Mode %s\r\n", on ? "on" : "off");
+    }
 }
 
 extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
