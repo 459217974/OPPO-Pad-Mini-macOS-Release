@@ -24,8 +24,8 @@ static void testDualTfa9866StereoSlotMapping() {
     Tfa9866TdmConfig left{};
     Tfa9866TdmConfig right{};
 
-    CHECK(tdmConfigForAddr(kLeftAddr, &left));
-    CHECK(tdmConfigForAddr(kRightAddr, &right));
+    CHECK(tdmConfigForAddr(kLeftAddr, false, &left));
+    CHECK(tdmConfigForAddr(kRightAddr, false, &right));
 
     // Stock ColorOS tfa98xx.cnt (Issue #105): left 0x21[11:8]=0 [15:12]=1 0x22[3:0]=0, right 0x21[11:8]=1 [15:12]=0
     // 0x22[3:0]=1. TDMSPKS, the played slot, is 0x21[11:8] in the public tfa9866n3_tfafieldnames.h (0x2183).
@@ -66,27 +66,41 @@ static int32_t playedSample(const opd2515_tfa9866::Tfa9866TdmConfig &cfg, int16_
 static void testEachAmplifierPlaysItsOwnChannel() {
     using namespace opd2515_tfa9866;
     Tfa9866TdmConfig left{}, right{};
-    CHECK(tdmConfigForAddr(kLeftAddr, &left) && tdmConfigForAddr(kRightAddr, &right));
+    CHECK(tdmConfigForAddr(kLeftAddr, false, &left) && tdmConfigForAddr(kRightAddr, false, &right));
     CHECK(playedSample(left, 6000, 0) == 6000 * 65536);
     CHECK(playedSample(left, 0, 6000) == 0);
     CHECK(playedSample(right, 0, 6000) == 6000 * 65536);
     CHECK(playedSample(right, 6000, 0) == 0);
 }
 
+// The left channel must come from the speaker on the left of the picture in both landscape rotations.
+static void testChannelsFollowDisplayRotation() {
+    using namespace opd2515_tfa9866;
+    for (uint32_t rot = 0; rot < 4u; ++rot) {
+        Tfa9866TdmConfig far{}, port{}; // far: opposite the USB-C port
+        CHECK(tdmConfigForAddr(kLeftAddr, channelsSwapped(rot), &far) && tdmConfigForAddr(kRightAddr, channelsSwapped(rot), &port));
+        const bool farPlaysLeft = rot != 1u;
+        CHECK((playedSample(far, 6000, 0) != 0) == farPlaysLeft && (playedSample(far, 0, 6000) != 0) != farPlaysLeft);
+        CHECK((playedSample(port, 6000, 0) != 0) != farPlaysLeft && (playedSample(port, 0, 6000) != 0) == farPlaysLeft);
+        CHECK(far.reg21 == (farPlaysLeft ? 0x1007u : 0x0107u));
+    }
+}
+
 static void testFailClosedOnInvalidInputs() {
     using namespace opd2515_tfa9866;
 
     Tfa9866TdmConfig cfg{};
-    CHECK(!tdmConfigForAddr(kLeftAddr, nullptr));
-    CHECK(!tdmConfigForAddr(0x00u, &cfg));
-    CHECK(!tdmConfigForAddr(0x36u, &cfg));
-    CHECK(!tdmConfigForAddr(0x42u, &cfg)); // WAS4783 shares I2C20 bus; must never match TFA9866
+    CHECK(!tdmConfigForAddr(kLeftAddr, false, nullptr));
+    CHECK(!tdmConfigForAddr(0x00u, false, &cfg));
+    CHECK(!tdmConfigForAddr(0x36u, false, &cfg));
+    CHECK(!tdmConfigForAddr(0x42u, false, &cfg)); // WAS4783 shares I2C20 bus; must never match TFA9866
 }
 
 int main() {
     testDualTfa9866StereoSlotMapping();
     testEachAmplifierPlaysItsOwnChannel();
+    testChannelsFollowDisplayRotation();
     testFailClosedOnInvalidInputs();
-    std::printf("PASS: tfa9866_host_test (3/3 suites: stereo L/R I2S slot mapping 0x34->0x1007 / 0x35->0x0107, fail-closed invalid addr)\n");
+    std::printf("PASS: tfa9866_host_test (4/4 suites: display rotation, stereo L/R I2S slot mapping 0x34->0x1007 / 0x35->0x0107, fail-closed invalid addr)\n");
     return 0;
 }

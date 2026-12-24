@@ -48,10 +48,17 @@ static inline uint8_t rxSlotFromReg21(uint16_t reg21) {
     return static_cast<uint8_t>((reg21 >> kTdm1SpkShift) & kTdm1SlotMask);
 }
 
+// The speaker of 0x34 is on the short edge opposite the USB-C port, that of 0x35 on the edge with the port. At a display
+// rotation of 270 degrees (3) the first one is on the left of the picture. At 90 degrees (1) it is on the right, so the
+// amplifiers swap channels. In portrait neither speaker is on the left or right.
+static inline bool channelsSwapped(uint32_t displayRot) {
+    return (displayRot & 3u) == 1u;
+}
+
 // Resolve per-amplifier I2S/TDM registers for OPD2515's dual TFA9866 speakers.
 // Same 0x21 and 0x22 slots as the stock ColorOS tfa98xx.cnt quoted in Issue #105 (0x34 speaker -> slot 0,
-// 0x35 speakerR -> slot 1). Fails closed for unknown addresses.
-static inline bool tdmConfigForAddr(uint8_t i2cAddr, Tfa9866TdmConfig *out) {
+// 0x35 speakerR -> slot 1); `swapped` exchanges them. Fails closed for unknown addresses.
+static inline bool tdmConfigForAddr(uint8_t i2cAddr, bool swapped, Tfa9866TdmConfig *out) {
     if (!out) {
         return false;
     }
@@ -63,6 +70,7 @@ static inline bool tdmConfigForAddr(uint8_t i2cAddr, Tfa9866TdmConfig *out) {
     } else {
         return false;
     }
+    if (swapped) slot ^= 1u;
     out->i2cAddr = i2cAddr;
     out->rxSlot  = slot;
     out->reg20   = kTdm0Val32fs2s;

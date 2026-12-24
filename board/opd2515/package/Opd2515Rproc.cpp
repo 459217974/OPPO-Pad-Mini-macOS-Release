@@ -294,6 +294,7 @@ enum CmdKind : uint32_t {
     kCmdAudioSleep    = 41,
     kCmdAudioWake     = 42,
     kCmdIslandRead    = 36,
+    kCmdTfaSlots      = 43,
 };
 constexpr uint32_t kCmdRingCap   = 16u;
 IOSimpleLock *gCmdLock           = nullptr;
@@ -3541,6 +3542,8 @@ void runTfaSingleOp(bool isWrite) {
     bus.end();
 }
 
+volatile uint32_t gTfaSwap = 0; // from the display rotation: each amplifier plays the other channel
+
 void runTfaInit() {
     sm8845_usbcon_printf("\r\n[rproc] === TFA98xx@34/35 Safe Auto-Detect Init (left PWDN + MUTED) ===\r\n");
     BbI2c bus;
@@ -3558,17 +3561,18 @@ void runTfaInit() {
             // Pure TFA9866 (0xf3==0x0000, verified on OPD2515 Boot #60 & Issue #105):
             // Soft-reset preserves factory TFA9866 OTP (AUD 0x02=0x0008 48kHz, 0x5f=0x00c0, 0x76=0xf000).
             // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S; 0x21 bits[11:8] select the slot each amplifier plays:
+            // Without a swap for the display rotation:
             //   0x34 (Left)  -> 0x21 = 0x1007 (plays Slot 0), 0x22 = 0x0210
             //   0x35 (Right) -> 0x21 = 0x0107 (plays Slot 1), 0x22 = 0x0211
             opd2515_tfa9866::Tfa9866TdmConfig tdm{};
-            if (!opd2515_tfa9866::tdmConfigForAddr(a, &tdm)) {
+            if (!opd2515_tfa9866::tdmConfigForAddr(a, __atomic_load_n(&gTfaSwap, __ATOMIC_ACQUIRE) != 0u, &tdm)) {
                 sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 unmapped I2C addr (skipped)\r\n", a);
                 continue;
             }
             bus.write16(a, opd2515_tfa9866::kRegControl0, 0x0002u); // soft reset (restores 0xf261 PWDN=1 + factory OTP)
             IODelay(2000);
             bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
-            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // playback slot (0x34->Slot0, 0x35->Slot1), 2-slot mode (clears TDMERR)
+            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // playback slot, 2-slot mode (clears TDMERR)
             bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // slot of the data sent back to the SoC
             bus.write16(a, opd2515_tfa9866::kRegStatus0, 0xffffu); // clear latched status flags
             bus.write16(a, opd2515_tfa9866::kRegIntClear, 0xffffu); // clear latched interrupts
@@ -3590,6 +3594,25 @@ void runTfaInit() {
         } else {
             sm8845_usbcon_printf("[rproc]   0x%02x: UNKNOWN REV=0x%04x (not written; use `rproc tfa dump/w`)\r\n",
                                  a, rev & 0xffff);
+        }
+    }
+    bus.end();
+}
+
+// Moves initialized amplifiers to the slots of the present display rotation; playback goes on.
+__attribute__((noinline))
+void runTfaSlots() {
+    const bool swapped = __atomic_load_n(&gTfaSwap, __ATOMIC_ACQUIRE) != 0u;
+    BbI2c bus;
+    if (bus.begin()) {
+        for (unsigned idx = 0; idx < 2u; ++idx) {
+            const uint8_t a = idx == 0u ? opd2515_tfa9866::kLeftAddr : opd2515_tfa9866::kRightAddr;
+            opd2515_tfa9866::Tfa9866TdmConfig tdm{};
+            if (gTfaRev[idx] != opd2515_tfa9866::kChipRev9866 || !opd2515_tfa9866::tdmConfigForAddr(a, swapped, &tdm)) continue;
+            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21);
+            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22);
+            sm8845_usbcon_printf("[rproc] speaker 0x%02x plays slot %u (tdm21=0x%04x)\r\n", a, tdm.rxSlot,
+                                 bus.read16(a, opd2515_tfa9866::kRegTdm1) & 0xffff);
         }
     }
     bus.end();
@@ -3755,6 +3778,7 @@ void rprocThread(void *, wait_result_t) {
         case kCmdTfaWrite:    runTfaSingleOp(true); break;
         case kCmdTfaInit:     runTfaInit(); break;
         case kCmdTfaUp:       runTfaPower(true); break;
+        case kCmdTfaSlots:    runTfaSlots(); break;
         case kCmdTfaDown:     runTfaPower(false); break;
         case kCmdTfaRst:      runTfaResetOp(); break;
         case kCmdAudioProbe:  runAudioGraphProbe(); break;
@@ -4065,6 +4089,11 @@ extern "C" int opd2515_glink_send(OpdGlinkHandle *h, const void *data, uint32_t 
     IOLockUnlock(gClientLock);
     wakeWorker(kEvSend);
     return 0;
+}
+
+extern "C" void opd2515_speakers_set_display_rotation(uint32_t rot) {
+    const uint32_t swap = opd2515_tfa9866::channelsSwapped(rot) ? 1u : 0u;
+    if (__atomic_exchange_n(&gTfaSwap, swap, __ATOMIC_ACQ_REL) != swap && enqueueCmd(kCmdTfaSlots)) wakeWorker(kEvCmd);
 }
 
 extern "C" int opd2515_cmddb_lookup(const char *name, uint32_t *out_addr) {

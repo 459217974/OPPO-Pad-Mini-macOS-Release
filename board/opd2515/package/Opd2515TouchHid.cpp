@@ -47,6 +47,7 @@ extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" {
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
+extern void opd2515_speakers_set_display_rotation(uint32_t rot);
 extern int  opd2515_buttons_is_screen_off(void);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
@@ -772,6 +773,7 @@ public:
                     setProperty("Opd2515DisplayRotation", static_cast<unsigned long long>(dec.cfg.displayRotation & 3u), 32);
                     __atomic_store_n(&opd2515_touch_rotation, dec.cfg.displayRotation & 3u, __ATOMIC_RELEASE);
                     opd2515_buttons_set_display_rotation(dec.cfg.displayRotation, dec.cfg.dynamicVolumeKeys ? 1 : 0);
+                    opd2515_speakers_set_display_rotation(dec.cfg.displayRotation);
                 }
             }
             if ((dec.applyMask & opd2515_touch::kCtrlApplyMode) != 0u) {
