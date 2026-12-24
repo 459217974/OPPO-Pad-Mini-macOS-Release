@@ -17,16 +17,30 @@ private let kUnlockGlassTint = Color.black.opacity(0.18)
 final class OPDUnlockDaemonClient {
     static let sockPath = "/var/run/org.unixnu.opdunlock.sock"
 
+    /// opd-unlockd only recognizes a caller that repeats the nonce from its answer to `hello`. A service that does not
+    /// know `hello` closes the connection, and gets the request as it is on a new one.
     static func send(_ payload: [String: Any]) -> [String: Any]? {
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-              var jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return nil
+        guard let fd = connect() else { return nil }
+        let nonce = exchange(fd, ["cmd": "hello"])?["nonce"] as? String
+        let obj: [String: Any]?
+        if let nonce {
+            obj = exchange(fd, payload.merging(["nonce": nonce]) { _, new in new })
+            Darwin.close(fd)
+        } else {
+            Darwin.close(fd)
+            guard let plain = connect() else { return nil }
+            obj = exchange(plain, payload)
+            Darwin.close(plain)
         }
-        jsonStr.append("\n")
+        if let enabled = obj?["authdbEnabled"] as? Bool {
+            setCachedAuthDBEnabled(enabled)
+        }
+        return obj
+    }
 
+    private static func connect() -> Int32? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 { return nil }
-        defer { Darwin.close(fd) }
 
         var one: Int32 = 1
         Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -36,27 +50,29 @@ final class OPDUnlockDaemonClient {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = sockPath.utf8CString
-        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        if pathBytes.count > maxLen { return nil }
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
-                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
-            }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            sockPath.utf8CString.withUnsafeBytes { dst.copyMemory(from: $0) }
         }
-
         let connectRc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        if connectRc != 0 { return nil }
+        if connectRc != 0 {
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
+    }
 
-        let sendBytes = Array(jsonStr.utf8)
+    /// Sends one line of JSON and reads one back.
+    private static func exchange(_ fd: Int32, _ payload: [String: Any]) -> [String: Any]? {
+        guard var line = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        line.append(UInt8(ascii: "\n"))
         var off = 0
-        while off < sendBytes.count {
-            let w = sendBytes.withUnsafeBytes { raw in
-                Darwin.write(fd, raw.baseAddress!.advanced(by: off), sendBytes.count - off)
+        while off < line.count {
+            let w = line.withUnsafeBytes { raw in
+                Darwin.write(fd, raw.baseAddress!.advanced(by: off), line.count - off)
             }
             if w <= 0 { return nil }
             off += w
@@ -70,14 +86,7 @@ final class OPDUnlockDaemonClient {
             respData.append(buf, count: n)
             if buf[0..<n].contains(UInt8(ascii: "\n")) || respData.count > 16384 { break }
         }
-        guard !respData.isEmpty,
-              let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
-            return nil
-        }
-        if let enabled = obj["authdbEnabled"] as? Bool {
-            setCachedAuthDBEnabled(enabled)
-        }
-        return obj
+        return try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
     }
 
     private static let cacheLock = NSLock()

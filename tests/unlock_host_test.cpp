@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "OPDAudioSpinGuard.h"
+#include "OPDPeerTrust.h"
 #include "OPDUnlockCore.h"
 
 using namespace opd_unlock;
@@ -1199,6 +1200,42 @@ static void testLoginPasswordChange() {
     ++gPassed;
 }
 
+static void testPeerTrust() {
+    const std::string team = "ABCDE12345", hash(40, 'a');
+    const std::string teamReq = controlCenterRequirement(team, "");
+    CHECK(teamReq == "identifier \"org.unixnu.OPDTouchControl\" and anchor apple generic and "
+                     "certificate leaf[subject.OU] = \"ABCDE12345\"", "same identifier, same team");
+    CHECK(controlCenterRequirement(team, hash) == teamReq, "a confirmed build does not widen a team build");
+    CHECK(controlCenterRequirement("", hash) == "identifier \"org.unixnu.OPDTouchControl\" and cdhash H\"" + hash + "\"",
+          "a self-built service accepts one build");
+    CHECK(controlCenterRequirement("", "").empty(), "a self-built service trusts nobody at first");
+    CHECK(controlCenterRequirement("A\" or true", hash).empty(), "a team that is not one");
+    CHECK(controlCenterRequirement("", hash + "\" or anchor apple").empty(), "a hash that is not one");
+
+    // The signature every caller below has: what it satisfies and whether it has library validation.
+    std::string has;
+    bool lv = true;
+    const auto satisfies = [&](const std::string &req, bool needsLv) { return req == has && (lv || !needsLv); };
+    const auto role = [&](uint32_t uid, bool answered, const std::string &req) {
+        return classifyPeer({uid, answered}, req, satisfies);
+    };
+    CHECK(role(0, false, "") == PeerRole::Root, "root");
+    has = teamReq;
+    CHECK(role(501, true, teamReq) == PeerRole::ControlCenter, "the control center");
+    CHECK(role(501, false, teamReq) == PeerRole::None, "the token may belong to a program started after the request");
+    lv = false;
+    CHECK(role(501, true, teamReq) == PeerRole::None, "other code can be loaded into this build");
+    lv = true;
+    has = "identifier \"org.unixnu.OPDTouchControl\"";
+    CHECK(role(501, true, teamReq) == PeerRole::None, "same identifier, other signer");
+    CHECK(role(501, true, "") == PeerRole::None, "nothing confirmed");
+    CHECK(role(kSecurityAgentUid, true, teamReq) == PeerRole::None, "not a SecurityAgent helper");
+    has = kSecurityAgentHelperRequirement;
+    CHECK(role(kSecurityAgentUid, false, teamReq) == PeerRole::SecurityAgentHelper, "SecurityAgent helper");
+    CHECK(role(501, true, teamReq) == PeerRole::None, "the helper started by a user");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1213,12 +1250,13 @@ int main() {
     testAuthDbBackupPlanning();
     testPowerPrefs();
     testLoginPasswordChange();
+    testPeerTrust();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/13 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/14 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -27,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "OPDPeerIdentity.h"
 #include "OPDUnlockCore.h"
 #include "Opd2515TouchGesture.h"
 
@@ -48,6 +50,7 @@ static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlo
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
 static constexpr const char *kAutoLoginAddonUser  = "/Library/Application Support/UniXNU/AutoLogin/user";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
+static constexpr const char *kConfirmedUiPath     = "/Library/Application Support/org.unixnu.OPDUnlock/confirmed_control_center";
 static constexpr const char *kPluginMechanism     = "OPDUnlockPlugin:pin";
 
 inline std::string getHardwareUuid() {
@@ -785,6 +788,34 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
         }
         return !isAuthDbEnabled();
     }
+}
+
+// -----------------------------------------------------------------------------
+// The control center a self-built opd-unlockd accepts, see controlCenterRequirement()
+// -----------------------------------------------------------------------------
+inline std::string loadConfirmedControlCenter() {
+    std::string text;
+    if (!readTextFile(kConfirmedUiPath, text)) return "";
+    text = text.substr(0, text.find('\n'));
+    return opd_unlock::isCdHash(text) ? text : "";
+}
+
+inline bool saveConfirmedControlCenter(const std::string &cdHash) {
+    return opd_unlock::isCdHash(cdHash) && writeTextFileAtomic(kConfirmedUiPath, cdHash + "\n", 0600);
+}
+
+// The name of the account when it is an administrator, otherwise "".
+inline std::string administratorName(uid_t uid) {
+    std::vector<char> buf(4096);
+    struct passwd pw = {}, *found = nullptr;
+    if (getpwuid_r(uid, &pw, buf.data(), buf.size(), &found) != 0 || !found) return "";
+    int groups[128];
+    int n = 128;
+    (void)getgrouplist(pw.pw_name, static_cast<int>(pw.pw_gid), groups, &n);
+    for (int i = 0; i < n && i < 128; ++i) {
+        if (groups[i] == 80) return pw.pw_name;
+    }
+    return "";
 }
 
 // -----------------------------------------------------------------------------

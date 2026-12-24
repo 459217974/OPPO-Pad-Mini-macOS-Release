@@ -1135,39 +1135,38 @@ def gate_c_host_unit_test(
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 
-    unlock_mock_mm = ROOT / "tests/unlock_mock_hid_host_test.mm"
-    if run_macos and unlock_mock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
-        def _run_unlock_mock():
-            label = "unlock_mock_hid_host_test"
-            srcs = [unlock_mock_mm]
-            inc_dirs = [PKG_DIR, UNLOCK_DIR]
-            flags = [
-                "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-ObjC++", "-fobjc-arc",
-                "-framework", "Foundation", "-framework", "OpenDirectory",
-                "-framework", "IOKit", "-framework", "Security",
-            ]
-            cc = _host_cc(cxx=True)
-            deps = _collect_local_includes(srcs, inc_dirs)
-            key = _compute_cache_key(label, deps, [cc, *flags])
+    def _run_unlock_mm(label: str, src: Path):
+        inc_dirs = [PKG_DIR, UNLOCK_DIR]
+        flags = [
+            "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-ObjC++", "-fobjc-arc",
+            "-framework", "Foundation", "-framework", "OpenDirectory",
+            "-framework", "IOKit", "-framework", "Security", "-lbsm",
+        ]
+        cc = _host_cc(cxx=True)
+        deps = _collect_local_includes([src], inc_dirs)
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            cmd = [cc, *flags, f"-I{PKG_DIR}", f"-I{UNLOCK_DIR}", str(src), "-o", str(exe)]
+            c = subprocess.run(cmd, capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
             if use_cache:
-                cached = _read_gate_c_cache(label, key)
-                if cached is not None:
-                    return label, "PASS", cached, True
-            with tempfile.TemporaryDirectory() as td:
-                exe = Path(td) / label
-                cmd = [cc, *flags, f"-I{PKG_DIR}", f"-I{UNLOCK_DIR}", str(unlock_mock_mm), "-o", str(exe)]
-                c = subprocess.run(cmd, capture_output=True, text=True)
-                if c.returncode != 0:
-                    return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
-                r = subprocess.run([str(exe)], capture_output=True, text=True)
-                if r.returncode != 0:
-                    return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
-                out = r.stdout.strip()
-                if use_cache:
-                    _write_gate_c_cache(label, key, out)
-                return label, "PASS", out, False
-        jobs.append(_run_unlock_mock)
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    for unlock_mm in (ROOT / "tests/unlock_mock_hid_host_test.mm", ROOT / "tests/unlock_peer_host_test.mm"):
+        if run_macos and unlock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
+            jobs.append(lambda src=unlock_mm: _run_unlock_mm(src.stem, src))
 
     pen_bridge_m = ROOT / "tests/pen_bridge_host_test.m"
     if run_macos and pen_bridge_m.is_file():

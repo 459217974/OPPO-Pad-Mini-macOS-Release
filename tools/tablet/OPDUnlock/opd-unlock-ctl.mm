@@ -11,6 +11,7 @@
 //   enable-authdb
 //   disable-authdb [--enable-autologin]
 //   autologin <on|off> [user]
+//   confirm-control-center [app]
 //   lock | switch
 
 #import <Foundation/Foundation.h>
@@ -47,6 +48,7 @@ void usage() {
         "  opd-unlock-ctl enable-authdb\n"
         "  opd-unlock-ctl disable-authdb [--enable-autologin]\n"
         "  opd-unlock-ctl autologin <on|off> [user]\n"
+        "  opd-unlock-ctl confirm-control-center [app]\n"
         "  opd-unlock-ctl switch\n");
 }
 
@@ -394,6 +396,23 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("PASS: autoLogin=%s\n", on ? "on" : "off");
+        return 0;
+    }
+
+    // Only a self-built suite needs this; the control center can do the same with an administrator's password.
+    if (cmd == "confirm-control-center") {
+        if (!requireRoot(cmd.c_str())) return 1;
+        if (!ownTeam().empty()) {
+            printf("SKIP: this build recognizes the control center by its signing team\n");
+            return 0;
+        }
+        const char *app = argc >= 3 ? argv[2] : "/Applications/OPDTouchControl.app";
+        const std::string hash = storedCodeHash(app, std::string("identifier \"") + kControlCenterId + "\"", true);
+        if (hash.empty() || !saveConfirmedControlCenter(hash)) {
+            fprintf(stderr, "FAIL: %s is missing or not a valid build of the control center\n", app);
+            return 1;
+        }
+        printf("PASS: confirmed %s (cdhash %s)\n", app, hash.c_str());
         return 0;
     }
 

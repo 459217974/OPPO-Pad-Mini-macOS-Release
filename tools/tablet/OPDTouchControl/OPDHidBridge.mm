@@ -123,10 +123,9 @@ static uint32_t readCurrentEffectiveScaleMilli(CGDirectDisplayID d) {
 
 static constexpr const char *kUnlockDaemonSockPath = "/var/run/org.unixnu.opdunlock.sock";
 
-static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
-    respJson.clear();
+static int connectUnlockDaemon(void) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
+    if (fd < 0) return -1;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     struct timeval tv = { 1, 0 };
@@ -137,13 +136,18 @@ static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
     strlcpy(addr.sun_path, kUnlockDaemonSockPath, sizeof(addr.sun_path));
     if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
         close(fd);
-        return false;
+        return -1;
     }
+    return fd;
+}
+
+static bool unlockDaemonExchange(int fd, const std::string &reqJson, std::string &respJson) {
+    respJson.clear();
     std::string line = reqJson + "\n";
     size_t off = 0;
     while (off < line.size()) {
         ssize_t w = write(fd, line.data() + off, line.size() - off);
-        if (w <= 0) { close(fd); return false; }
+        if (w <= 0) return false;
         off += static_cast<size_t>(w);
     }
     char buf[2048];
@@ -152,8 +156,24 @@ static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
         respJson.append(buf, static_cast<size_t>(n));
         if (respJson.find('\n') != std::string::npos || respJson.size() > 8192) break;
     }
-    close(fd);
     return !respJson.empty();
+}
+
+// Same handshake as OPDUnlockDaemonClient.send. `reqJson` is an object with at least one member.
+static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
+    int fd = connectUnlockDaemon();
+    if (fd < 0) return false;
+    std::string hello, nonce, req = reqJson;
+    if (unlockDaemonExchange(fd, "{\"cmd\":\"hello\"}", hello) &&
+        opd_unlock::json_detail::findJsonString(hello, "nonce", nonce)) {
+        req.insert(1, "\"nonce\":\"" + nonce + "\",");
+    } else {
+        close(fd);
+        if ((fd = connectUnlockDaemon()) < 0) return false;
+    }
+    const bool ok = unlockDaemonExchange(fd, req, respJson);
+    close(fd);
+    return ok;
 }
 
 static int32_t readCurrentDisplayRotationDeg(void) {

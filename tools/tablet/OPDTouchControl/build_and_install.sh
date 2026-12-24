@@ -273,6 +273,8 @@ fi
 echo "    Signing mode: $SIGN_DESC"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
-codesign --force --sign "$SIGN_ID" "$APP"
+# opd-unlockd takes orders from this app. Library validation keeps other code from being loaded into it, and opd-unlockd
+# refuses a build without it.
+codesign --force --options library --sign "$SIGN_ID" "$APP"
 
 echo "PASS: Built $APP ($(du -sh "$APP" | awk '{print $1}'))"
