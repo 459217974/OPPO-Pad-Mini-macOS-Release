@@ -1140,7 +1140,7 @@ static void testPollAsleep() {
     assert(b.cursor == 0 && b.inFlight);
 }
 
-// Asleep on a charger, one report in ten minutes is used to look at the battery: the charger question, then six more.
+// Asleep on a charger, one report in ten minutes is used to look at the battery: the charger question, six about the battery and the input current.
 static void testPollAsleepBattery() {
     Opd2515Battery b{};
     b.rc = 0;
@@ -1171,12 +1171,12 @@ static void testPollAsleepBattery() {
         assert(b.sent == 1 && !b.evaluated);
     }
     report();
-    assert(b.sent == 7 && b.evaluated == 1);
+    assert(b.sent == 8 && b.evaluated == 1);
     // Something to do soon: every report.
     b.chgSw.evalMs = b.clockMs;
     b.chgSw.low = true;
     report();
-    assert(b.sent == 7 && b.evaluated == 2);
+    assert(b.sent == 8 && b.evaluated == 2);
     // One lost answer ends the check.
     b.clockMs += 30000;
     b.sent = 0;
@@ -1186,6 +1186,14 @@ static void testPollAsleepBattery() {
     assert(b.inFlight && b.cursor == 1);
     b.handleTimeout();
     assert(b.sent == 3 && b.cursor == 14 && !b.inFlight && b.evaluated == 2);
+    // Only the one about the input current is missing: the battery is looked at all the same.
+    b.clockMs += 30000;
+    b.beginCycle();
+    for (unsigned i = 0; i < 7; ++i) answer();
+    assert(b.inFlight && b.cursor == 12 && b.evaluated == 2);
+    b.handleTimeout();
+    assert(b.cursor == 14 && !b.inFlight && b.evaluated == 3);
+    b.evaluated = 2;
     // The charger went away: the answer ends it, and the next report asks only for the charger.
     b.clockMs += 30000;
     b.beginCycle();

@@ -19,6 +19,10 @@ int opd2515_fastchg_handle_s6_cmd(const char *arg);
 // Synchronous emergency restore called on reboot/shutdown/panic.
 void opd2515_fastchg_emergency_restore(void);
 
+// The battery driver lowered or restored the voltage limit, or ended charging (stop: 1 full, 2 over-voltage). Goes to the log.
+void opd2515_fastchg_log_charge_end(uint32_t stop, int32_t loweredMv, int32_t fvMv, int32_t vbatMv, int32_t ibatMa,
+                                    int32_t inputMa, int32_t inputLimitMa, int32_t centiC, uint32_t socPct, uint32_t asleep);
+
 // Shared mutex-protected WAS4783@0x42 I2C arbiter (TLMM GPIO 52/53).
 // FastChg exclusively owns 0x04/0x05 mask 0x98 (USB/VOOC D+/D-);
 // DisplayPort AUX exclusively owns 0x04/0x05 mask 0x60 (SBU1/SBU2, OPD2515 0x6548 flipped).

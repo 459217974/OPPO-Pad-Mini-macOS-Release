@@ -2293,6 +2293,14 @@ int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1) {
     return rc;
 }
 
+extern "C" __attribute__((noinline))
+void opd2515_fastchg_log_charge_end(uint32_t stop, int32_t loweredMv, int32_t fvMv, int32_t vbatMv, int32_t ibatMa,
+                                    int32_t inputMa, int32_t inputLimitMa, int32_t centiC, uint32_t socPct, uint32_t asleep) {
+    traceAppendLine("charge end: %s fv=%d (-%d) vbat=%d ibat=%d in=%d/%d t=%d soc=%u sleep=%u",
+                    stop == 1u ? "FULL" : stop == 2u ? "OVER" : "on", fvMv, loweredMv, vbatMv, ibatMa, inputMa, inputLimitMa,
+                    centiC, socPct, asleep);
+}
+
 extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "chg") != 0 && strncmp(arg, "chg ", 4) != 0) return 0;

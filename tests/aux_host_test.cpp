@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C Mac host ASan+UBSan unit test for shared production Opd2515AuxProto.h.
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 
@@ -75,6 +76,9 @@ struct SwitchSim {
     int32_t  res = 0;
     bool     lost = false; // no reply
     unsigned reads = 0u, on = 0u, off = 0u;
+    int32_t  fv = 4510;    // prop 104: what the firmware has
+    unsigned fvWrites = 0u;
+    int32_t  fvRes = 0;
 
     SwitchSim() {
         in.onlineValid = in.online = in.valid = in.tempValid = true;
@@ -83,6 +87,20 @@ struct SwitchSim {
         in.vbatMv = 4200;
         in.ibatMa = 1000;
         in.tempCentiC = 2500;
+        in.inputValid = true;
+        in.inputMa = 1200;
+        in.inputLimitMa = 2000;
+        in.port = 6;
+    }
+    void base(int32_t mv) { // the fast charging driver writes prop 104
+        st.fvBaseMv = mv;
+        writeFv();
+    }
+    void writeFv() {
+        ++fvWrites;
+        st.fvSentMv = chargeSwitchFvMv(st);
+        if (fvRes == 0) fv = st.fvSentMv;
+        else chargeSwitchFvRefused(st, ms);
     }
     void run(ChargeSwitchAction act) {
         while (act != kSwitchNone) {
@@ -98,6 +116,7 @@ struct SwitchSim {
     void poll(unsigned n = 1u, uint64_t step = 5000u) {
         while (n--) {
             run(chargeSwitchEval(st, in, ms));
+            if (chargeSwitchFvDue(st, in.fastCharging, ms)) writeFv();
             ms += step;
         }
     }
@@ -229,12 +248,12 @@ void testRechargePlug() {
         s.poll();
         assert(s.reads == 1u && s.on == 1u);
     }
-    { // Full: left alone until the voltage drops.
+    { // Full: found out from the voltage and no current, and left alone until the voltage drops.
         SwitchSim s;
         s.prop70 = 0;
         s.idle(4450);
         s.poll(50u);
-        assert(s.reads == 0u && s.on == 0u);
+        assert(s.reads == 0u && s.on == 0u && s.st.stop == kStopFull && s.prop70 == 0);
     }
     { // Each plug-in is checked once.
         SwitchSim s;
@@ -359,17 +378,17 @@ void testSwitchLimitAndFailures() {
 }
 
 void testOverVoltage() {
-    { // Three samples in a row turn charging off until the voltage has been at the recharge voltage for 30 s.
+    { // Five samples in a row above the hard limit turn charging off until the voltage has been at the recharge voltage for 30 s.
         SwitchSim s;
-        s.in.vbatMv = 4501;
-        s.poll(2u);
-        s.in.vbatMv = 4500;
+        s.in.vbatMv = 4509;
+        s.poll(4u);
+        s.in.vbatMv = 4508;
         s.poll();
-        s.in.vbatMv = 4501;
-        s.poll(2u);
+        s.in.vbatMv = 4509;
+        s.poll(4u);
         assert(s.off == 0u);
         s.poll();
-        assert(s.off == 1u && s.prop70 == 0 && s.st.hold);
+        assert(s.off == 1u && s.prop70 == 0 && s.st.hold && s.st.stop == kStopOver);
         s.idle(4391);
         s.poll(1000u);
         assert(s.on == 0u && s.reads == 0u && s.off == 1u);
@@ -389,7 +408,7 @@ void testOverVoltage() {
     { // Unplugged first: released at once.
         SwitchSim s;
         s.in.vbatMv = 4510;
-        s.poll(3u);
+        s.poll(5u);
         assert(s.off == 1u);
         s.plug(false);
         assert(s.on == 1u && s.prop70 == 1 && !s.st.hold);
@@ -403,11 +422,11 @@ void testOverVoltage() {
         assert(switchBandTemp(4600, 4300) == 4500 && switchBandTemp(4500, 4299) == 4299 && switchBandTemp(4600, 3400) == 3500);
         assert(switchBandTemp(3600, 4499) == 4499 && switchBandTemp(3600, 4500) == 4500);
         SwitchSim s;
-        s.in.vbatMv = 4481;
+        s.in.vbatMv = 4489;
         s.poll(10u);
-        assert(s.off == 0u);
+        assert(s.off == 0u && s.st.fvTrimMv == 0);
         s.in.tempCentiC = 3500;
-        s.poll(3u);
+        s.poll(5u);
         assert(s.off == 1u);
     }
     { // 4.3 V and 45 C: one stop however often the temperature crosses the limit, and charging again once it has cooled.
@@ -435,7 +454,7 @@ void testOverVoltage() {
     { // Missing values do not end the stop, and do not count towards the 30 s.
         SwitchSim s;
         s.in.vbatMv = 4510;
-        s.poll(3u);
+        s.poll(5u);
         s.idle(4300);
         s.in.valid = false;
         s.poll(20u);
@@ -453,13 +472,13 @@ void testOverVoltage() {
         assert(s.off == 0u);
         s.in.fastCharging = true;
         s.poll(20u);
-        assert(s.off == 0u && s.st.overCount == 0u);
+        assert(s.off == 0u && s.st.overCount == 0u && s.st.fvTrimMv == 0);
     }
     { // The stop is sent until it is confirmed.
         SwitchSim s;
         s.in.vbatMv = 4510;
         s.res = 1;
-        s.poll(5u);
+        s.poll(7u);
         assert(s.off == 3u && s.prop70 == 1);
         s.res = 0;
         s.poll();
@@ -480,7 +499,7 @@ void testTemperatureStop() {
         assert(s.off == 0u && !s.st.hold);
         s.in.tempCentiC = r.stop;
         s.poll();
-        assert(s.off == 1u && s.prop70 == 0 && s.st.hold && !s.st.overVolt);
+        assert(s.off == 1u && s.prop70 == 0 && s.st.hold && s.st.stop == kStopNone);
         assert(chargeSwitchRequestOn(s.st, s.ms) == kSwitchNone);
         s.in.tempCentiC = r.stay;
         s.poll(100u);
@@ -625,7 +644,7 @@ void testSwitchAsleep() {
     { // An over-voltage stop ends asleep as well.
         SwitchSim s;
         s.in.vbatMv = 4510;
-        s.poll(3u);
+        s.poll(5u);
         s.idle(4390);
         assert(sleep(s, 7u) == 2u && s.on == 1u && s.prop70 == 1);
     }
@@ -637,6 +656,327 @@ void testSwitchAsleep() {
         assert(sleep(s, 20u) <= 4u && s.on == 0u);
         s.in.valid = s.in.tempValid = true;
         assert(sleep(s, 20u) >= 1u && s.on == 1u);
+    }
+}
+
+void testEndOfCharge() {
+    const struct { int32_t t, fv; } k[] = { { -500, 4490 }, { 3499, 4490 }, { 3500, 4470 }, { 4499, 4470 }, { 4500, 4130 } };
+    for (const auto &r : k) assert(chargeMv(r.t) == r.fv);
+    { // The limit goes down by 8 mV for every three samples above 4500 mV, and up again only once charging is off.
+        SwitchSim s;
+        s.base(4490);
+        s.in.vbatMv = 4501;
+        s.poll(2u);
+        s.in.vbatMv = 4500;
+        s.poll();
+        s.in.vbatMv = 4501;
+        s.poll(2u);
+        assert(s.fv == 4490);
+        s.poll();
+        assert(s.fv == 4482 && s.st.fvTrimMv == 8 && s.off == 0u);
+        s.poll(3u);
+        assert(s.fv == 4474 && s.fvWrites == 3u);
+        s.base(4490); // the other driver writes its value again
+        assert(s.fv == 4474);
+        s.base(4300);
+        assert(s.fv == 4284);
+        s.base(4490);
+        s.in.vbatMv = 4460;
+        s.poll(20u);
+        assert(s.fv == 4474);
+        s.in.ibatMa = 401;
+        s.res = 1;
+        s.poll(8u);
+        assert(s.st.stop == kStopFull && s.prop70 == 1 && s.fv == 4474);
+        s.res = 0;
+        s.poll();
+        assert(s.prop70 == 0 && s.fv == 4474);
+        s.poll();
+        assert(s.fv == 4490 && s.st.fvTrimMv == 0);
+        s.poll(100u);
+        assert(s.off <= 4u && s.on == 0u);
+    }
+    { // A limit without effect: 80 mV at most, then charging stops. Without the other driver the table value is the start.
+        SwitchSim s;
+        s.in.vbatMv = 4505;
+        s.poll(30u);
+        assert(s.fv == 4410 && s.off == 0u);
+        s.poll(3u);
+        assert(s.off == 1u && s.st.stop == kStopOver && s.fv == 4410);
+        s.poll();
+        assert(s.fv == 4490);
+    }
+    for (unsigned how = 0; how < 3u; ++how) { // Unplugged, another port type, a charge pump session: the table value again.
+        SwitchSim s;
+        s.base(4490);
+        s.in.vbatMv = 4502;
+        s.poll(6u);
+        assert(s.fv == 4474);
+        s.in.vbatMv = 4300;
+        if (how == 0u) {
+            s.plug(false);
+        } else if (how == 1u) {
+            s.in.port = 0; // not known is not another type
+            s.poll();
+            assert(s.fv == 4474);
+            s.in.port = 1;
+            s.poll();
+        } else {
+            s.in.fastCharging = true;
+            s.poll(10u);
+            assert(s.fv == 4474 && s.st.fvTrimMv == 0); // nothing is written during the session
+            s.in.fastCharging = false;
+            s.poll();
+        }
+        assert(s.fv == 4490 && s.off == 0u);
+    }
+    { // Refused: again after a minute. A restart of the firmware: written again.
+        SwitchSim s;
+        s.in.vbatMv = 4502;
+        s.fvRes = 5;
+        s.poll(3u);
+        s.in.vbatMv = 4490;
+        s.poll(11u);
+        assert(s.fvWrites == 1u && s.fv == 4510);
+        s.fvRes = 0;
+        s.poll(2u);
+        assert(s.fvWrites == 2u && s.fv == 4482);
+        s.fv = 4510;
+        chargeSwitchChannelDown(s.st);
+        s.poll(20u);
+        assert(s.fvWrites == 3u && s.fv == 4482);
+    }
+    const struct { int32_t mv, ma; bool inputValid; int32_t inputMa, limitMa; unsigned polls; bool full; } f[] = {
+        { 4441, 401, true, 1599, 2000, 5u, false }, { 4441, 401, true, 1599, 2000, 6u, true },
+        { 4441, 1, true, 100, 2000, 6u, true }, { 4440, 401, true, 900, 2000, 100u, false },
+        { 4441, 402, true, 900, 2000, 100u, false }, { 4441, 0, true, 100, 2000, 10u, false },
+        { 4441, 0, true, 100, 2000, 11u, true }, { 4441, -50, true, 900, 2000, 100u, false },
+        { 4441, 300, true, 1600, 2000, 100u, false },  // the load takes all of the input
+        { 4441, 300, true, 400, 500, 100u, false }, { 4441, 40, true, 399, 500, 6u, true },
+        { 4441, 300, true, 900, 0, 100u, false }, { 4441, 40, true, 399, 0, 6u, true }, // the limit is not known
+        { 4441, 40, false, 0, 2000, 100u, false },     // the input current is not known
+    };
+    for (const auto &r : f) {
+        SwitchSim s;
+        s.in.vbatMv = r.mv;
+        s.in.ibatMa = r.ma;
+        s.in.inputValid = r.inputValid;
+        s.in.inputMa = r.inputMa;
+        s.in.inputLimitMa = r.limitMa;
+        s.poll(r.polls);
+        assert((s.st.stop == kStopFull) == r.full && s.off == (r.full ? 1u : 0u));
+    }
+    for (unsigned i = 0; i < 4u; ++i) { // The charge limit, `batt suspend`, a stop for the heat and a session keep it out.
+        SwitchSim s;
+        s.in.vbatMv = 4502;
+        s.in.ibatMa = 200;
+        s.in.limitPaused = i == 0u;
+        s.in.inputSuspended = i == 1u;
+        s.in.tempCentiC = i == 2u ? 5400 : 2500;
+        s.in.fastCharging = i == 3u;
+        s.poll(50u);
+        assert(s.st.stop == kStopNone && s.st.fvTrimMv == 0 && s.off == (i == 0u || i == 2u ? 1u : 0u));
+    }
+}
+
+void testShownSoc() {
+    ShownSoc s = {};
+    uint64_t ms = 1000u;
+    const auto at = [&](bool powered, bool stopped, uint32_t pct) {
+        ms += 5000u;
+        return shownSocEval(s, powered, stopped, pct, ms);
+    };
+    assert(at(true, false, 96u) == 96u && at(true, true, 96u) == 96u && !s.full);
+    assert(at(true, false, 99u) == 99u && at(true, true, 97u) == 100u && s.full);
+    for (uint32_t p = 97u; p >= 90u; --p) assert(at(true, p % 2u != 0u, p) == 100u); // charging again in between
+    uint32_t last = 100u;
+    for (unsigned i = 0; i < 80u; ++i) { // unplugged: 1% every 30 s down to the gauge
+        const uint32_t now = at(false, false, 94u);
+        assert(now == last || (now + 1u == last && i % 6u == 0u));
+        last = now;
+    }
+    assert(last == 94u && at(false, false, 80u) == 80u && at(true, false, 98u) == 98u);
+    assert(at(true, true, 98u) == 100u && at(true, false, 89u) == 100u && !s.full); // a load the charger cannot carry
+    ms += 3600000u;
+    assert(at(true, false, 85u) == 85u); // after a sleep
+}
+
+// A battery on a 5 V charger, with a gauge that reads above the voltage limit the charger works with.
+struct FullSim : SwitchSim {
+    ShownSoc shown = {};
+    int32_t  offsetMv = 18, maxMa = 1800, loadMw = 1500;
+    int32_t  uiMin = 101, uiMax = -1, maxMv = 0;
+    double   pct = 95.0;
+    bool     tableFv = true; // the fast charging driver runs
+
+    double ocv() const { return 4300.0 + (pct - 95.0) * 34.0; }
+    void model(double sec) {
+        const double r = 0.04, inMw = 5.0 * in.inputLimitMa * 0.9;
+        double ma = -loadMw / 4.4;
+        in.inputMa = 0;
+        if (in.online) {
+            const double free = (inMw - loadMw) / 4.45, cv = (fv + offsetMv - ocv()) / r;
+            ma = 0.0;
+            if (prop70 != 0 && cv > 0.0) ma = std::min(std::min(cv, free), static_cast<double>(maxMa));
+            if (free < 0.0) ma = free; // the battery helps out
+            in.inputMa = static_cast<int32_t>(std::min(static_cast<double>(in.inputLimitMa), (loadMw + ma * 4.45) / 4.5));
+        }
+        in.ibatMa = static_cast<int32_t>(ma);
+        in.status = !in.online ? 2 : ma > 0.0 ? 1 : 3;
+        in.vbatMv = static_cast<int32_t>(ocv() + ma * r);
+        pct += ma * sec / 3600.0 / 8152.0 * 100.0;
+        if (st.stop != kStopNone && ma == 0.0) pct -= sec * 0.0004; // rests and drains
+        in.socPct = static_cast<uint32_t>(pct > 99.4 ? 100.0 : pct + 0.5);
+        if (in.vbatMv > maxMv) maxMv = in.vbatMv;
+    }
+    void step() {
+        model(5.0);
+        if (tableFv && in.online && st.fvBaseMv != chargeMv(in.tempCentiC)) base(chargeMv(in.tempCentiC));
+        const int32_t ui = static_cast<int32_t>(shownSocEval(shown, in.online, st.stop != kStopNone, in.socPct, ms));
+        if (ui < uiMin) uiMin = ui;
+        if (ui > uiMax) uiMax = ui;
+        poll();
+    }
+    template <class F> unsigned until(F done, unsigned max) {
+        unsigned n = 0u;
+        for (; n < max && !done(); ++n) step();
+        return n;
+    }
+};
+
+void testChargeToFull() {
+    for (const int32_t offset : { 0, 18, 40 }) { // From 95% to full, hours of rest with recharges, then unplugged.
+        FullSim s;
+        s.offsetMv = offset;
+        assert(s.until([&] { return s.st.stop != kStopNone; }, 5000u) < 5000u);
+        assert(s.st.stop == kStopFull && s.off == 1u && s.in.socPct >= 97u && s.in.ibatMa <= kFullMa && s.in.ibatMa > 0);
+        assert(s.maxMv <= 4490 + offset && s.in.vbatMv <= 4500 && s.st.fvTrimMv <= offset);
+        s.step();
+        s.step();
+        assert(s.fv == 4490 && s.prop70 == 0 && s.shown.full);
+        s.uiMin = 101;
+        assert(s.until([&] { return s.on != 0u; }, 20000u) < 20000u);
+        assert(s.in.vbatMv <= 4390 && s.prop70 == 1);
+        assert(s.until([&] { return s.off == 2u; }, 20000u) < 20000u && s.st.stop == kStopFull);
+        assert(s.uiMin == 100);
+        s.until([&] { return s.in.vbatMv <= 4400; }, 20000u);
+        s.in.online = false;
+        int32_t last = 100;
+        for (unsigned i = 0; i < 200u; ++i) {
+            s.uiMin = 101;
+            s.step();
+            assert(s.uiMin <= last && s.uiMin >= last - 1);
+            last = s.uiMin;
+        }
+        assert(last == static_cast<int32_t>(s.in.socPct) && s.prop70 == 1);
+        s.in.online = true; // plugged in again: charges to full once more
+        assert(s.until([&] { return s.st.stop == kStopFull; }, 5000u) < 5000u && s.off == 3u);
+    }
+    for (const bool known : { true, false }) { // The screen and the load take the input: not full, however small the current is.
+        FullSim s;
+        s.pct = 98.8;
+        s.loadMw = 7800;
+        const int32_t limit = s.in.inputLimitMa;
+        for (unsigned i = 0; i < 700u; ++i) {
+            s.model(5.0);
+            assert(s.in.ibatMa > 0 && s.in.ibatMa <= kFullMa);
+            if (!known) s.in.inputLimitMa = 0;
+            s.poll();
+            s.in.inputLimitMa = limit;
+        }
+        assert(s.in.vbatMv > 4440 && s.off == 0u && s.st.stop == kStopNone);
+        s.loadMw = 9500;
+        s.until([] { return false; }, 100u);
+        assert(s.in.ibatMa < 0 && s.off == 0u);
+        s.loadMw = 1000;
+        assert(s.until([&] { return s.st.stop != kStopNone; }, 5000u) < 5000u && s.st.stop == kStopFull && s.in.vbatMv > 4480);
+    }
+    { // 35 C near full: the lower limits apply; back below 33 C those of 25 C.
+        FullSim s;
+        s.until([&] { return s.in.vbatMv > 4470; }, 5000u);
+        assert(s.off == 0u);
+        s.in.tempCentiC = 3500;
+        s.step();
+        s.step();
+        assert(s.fv == 4470);
+        s.in.tempCentiC = 3310;
+        s.st.fvBaseMv = chargeMv(3310);
+        s.poll();
+        assert(s.fv == 4470);
+        s.in.tempCentiC = 3500;
+        assert(s.until([&] { return s.st.stop != kStopNone; }, 5000u) < 5000u && s.st.stop == kStopFull && s.in.vbatMv <= 4480);
+        s.in.tempCentiC = 2500;
+        s.step();
+        s.step();
+        assert(s.fv == 4490);
+    }
+    { // 45 C at 4.4 V: far above the hard limit of that range, so charging stops within 25 s and does not count as full.
+        FullSim s;
+        s.until([&] { return s.in.vbatMv > 4400; }, 5000u);
+        s.in.tempCentiC = 4500;
+        assert(s.until([&] { return s.off != 0u; }, 10u) <= 5u && s.st.stop == kStopOver && s.fv == 4130);
+        assert(s.in.socPct < 97u && !s.shown.full && s.uiMax < 100);
+    }
+}
+
+void testEndOfChargeAsleep() {
+    // Asleep the firmware reports every 30 s. Returns how many reports pass until `done`.
+    const auto sleep = [](FullSim &s, auto done, unsigned max) {
+        s.in.asleep = true;
+        unsigned n = 0u;
+        while (n < max && !done()) {
+            ++n;
+            s.model(30.0);
+            s.ms += 30000u;
+            if (chargeSwitchSleepDue(s.st, s.ms)) s.poll(1u, 0u);
+        }
+        return n;
+    };
+    for (const bool worker : { true, false }) { // From 95% to full and to the recharge without waking.
+        FullSim s;
+        s.loadMw = 300;
+        s.step();
+        if (!worker) s.st.fvBaseMv = s.st.fvSentMv = 0;
+        assert(sleep(s, [&] { return s.in.vbatMv > 4440 && s.in.ibatMa <= kFullMa; }, 2000u) < 2000u);
+        assert(s.off == 0u && s.maxMv <= 4508);
+        assert(sleep(s, [&] { return s.prop70 == 0; }, 10u) <= 3u && s.st.stop == kStopFull && s.in.vbatMv <= 4500);
+        assert(sleep(s, [&] { return s.fv == 4490; }, 25u) <= 21u);
+        assert(sleep(s, [&] { return s.on != 0u; }, 5000u) < 5000u && s.in.vbatMv <= 4390);
+        s.in.asleep = false;
+        s.step();
+        assert(s.shown.pct >= 90u);
+    }
+    { // Too high: the limit goes down once a minute, and above the hard limit charging stops within two minutes.
+        SwitchSim s;
+        s.in.vbatMv = 4450;
+        s.poll();
+        s.in.asleep = true;
+        s.in.vbatMv = 4503;
+        for (unsigned i = 0; i < 4u; ++i) {
+            s.ms += 30000u;
+            assert(chargeSwitchSleepDue(s.st, s.ms));
+            s.poll(1u, 0u);
+        }
+        assert(s.fv == 4474 && s.off == 0u);
+        s.in.vbatMv = 4509;
+        s.ms += 30000u;
+        s.poll(1u, 0u);
+        s.poll(5u, 4000u); // reports in quick succession count once
+        assert(s.off == 0u);
+        s.ms += 10000u;
+        s.poll();
+        assert(s.off == 1u && s.st.stop == kStopOver);
+    }
+    { // 35 C asleep: the lower limit is written without the other driver.
+        SwitchSim s;
+        s.base(4490);
+        s.in.vbatMv = 4445;
+        s.poll();
+        s.in.asleep = true;
+        s.in.tempCentiC = 3500;
+        s.ms += 30000u;
+        s.poll();
+        assert(s.fv == 4470 && s.off == 0u);
     }
 }
 
@@ -709,8 +1049,12 @@ int main() {
     testOverVoltage();
     testTemperatureStop();
     testSwitchAsleep();
+    testEndOfCharge();
+    testShownSoc();
+    testChargeToFull();
+    testEndOfChargeAsleep();
     testAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard, A3.3 80%% charge limit, A3.4 recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

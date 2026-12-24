@@ -1305,7 +1305,7 @@ static inline void buckLimitsWant(BuckLimits &b, int32_t fccUa, int32_t fvMv) {
 }
 
 // For every port but a PD charger, which has computePdBuckPlan(). The voltage is always written: left alone, the firmware goes
-// above 4500 mV, where the charging switch stops.
+// above 4500 mV. The battery driver takes its own reduction off this value before it goes out.
 static inline void buckLimitsPlan(BuckLimits &b, int32_t batCentiC, bool screenOn) {
     BuckThermalLimit lim = computeBuckThermalLimit(batCentiC, screenOn, b.capped);
     // From 39 to 41 C a cap goes on with the values of 41 C: a jump from the heat or the cold must not keep 0 A here.

@@ -3,9 +3,9 @@
 //
 // Connects to SOCCP GLINK channel "PMIC_RTR_SOCCP_APPS" (verified from capture/live.dts),
 // queries Qualcomm PMIC-GLINK BATTMGR (owner 32778 = 0x800a), turns charging off and on for the
-// charge limit, recharge and over-voltage (prop 70), sends the settings other drivers ask for, and
-// publishes native macOS MenuBar battery percentage, charging status, voltage, current, temperature,
-// and adapter details.
+// charge limit, end of charge, recharge and temperature (prop 70), lowers the voltage limit when the
+// battery goes above it (prop 104), sends the settings other drivers ask for, and publishes native
+// macOS MenuBar battery percentage, charging status, voltage, current, temperature, and adapter details.
 //
 // Build rule: compiled with __mod_init_func stripped; static init runs via preModLoad/postModLoad.
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
@@ -167,7 +167,9 @@ constexpr QuerySpec kPollList[] = {
 };
 constexpr unsigned kPollCount = sizeof(kPollList) / sizeof(kPollList[0]);
 constexpr unsigned kPollOnline = 10u;
-constexpr unsigned kPollBatteryEnd = 6u; // status..temperature: what the charge switch needs
+constexpr unsigned kPollBatteryEnd = 6u; // status..temperature: what the charge switch needs, with the input current
+constexpr unsigned kPollInputMa = 12u;
+constexpr uint32_t kInputLimitAgeMs = 90000u; // two looks asleep are 30 s apart
 
 static inline uint32_t le32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) |
@@ -220,6 +222,10 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t oemTempValid = 0;
     volatile uint32_t fcActive = 0, fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
+    opd2515_aux::ShownSoc shownSoc = {};
+    int32_t  inputLimitUa = 0;
+    uint64_t inputLimitMs = 0; // 0 = not known
+    bool     inputLimitAsked = false, fvAsked = false;
 #else
 struct Opd2515Battery : BatteryPollFixture {
 #endif
@@ -365,9 +371,28 @@ struct Opd2515Battery : BatteryPollFixture {
             sm8845_usbcon_printf("\r\n[bat] CHARGE_LIMIT OUTPUT_SUSPEND %s (op=0x300 prop=70 val=%u reason=%s) send_rc=%d\r\n",
                                  on ? "RESUMED" : "PAUSED", on ? 1u : 0u,
                                  on ? (chgSw.askOn ? "turn-on" : "limit-resume")
-                                    : (chgSw.overVolt ? "over-voltage" : chgSw.tempStop ? "temperature" : "limit-pause"), rc);
+                                    : (chgSw.stop == opd2515_aux::kStopFull ? "full" :
+                                       chgSw.stop == opd2515_aux::kStopOver ? "over-voltage" : chgSw.tempStop ? "temperature" : "limit-pause"), rc);
         }
         if (rc != 0) opd2515_aux::chargeSwitchSendFailed(chgSw);
+    }
+
+    // Every write of prop 104 goes through here, those of the fast charging driver too.
+    int sendChargeVoltage() {
+        uint8_t pkt[24] = {};
+        const int32_t mv = opd2515_aux::chargeSwitchFvMv(chgSw);
+        opd2515_fastchg::buildSoccpPropSetPkt(pkt, opd2515_aux::kSoccpPropFvMv, mv);
+        const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
+        chgSw.fvSentMv = rc == 0 ? mv : 0;
+        return rc;
+    }
+
+    // The adapter-limited input current. The answer is used at the next look.
+    __attribute__((noinline))
+    void askInputLimit() {
+        uint8_t pkt[24] = {};
+        opd2515_fastchg::buildSoccpPropGetPkt(pkt, opd2515_power::kSoccpPropInputSuspend);
+        inputLimitAsked = opd2515_glink_send(chan, pkt, sizeof(pkt)) == 0;
     }
 
     __attribute__((noinline))
@@ -385,23 +410,34 @@ struct Opd2515Battery : BatteryPollFixture {
         in.vbatMv         = vals[3] / 1000;
         in.ibatMa         = -vals[4] / 1000;
         in.tempCentiC     = vals[5];
+        const uint64_t now = sleepClockMs();
+        if (in.onlineValid && !in.online) inputLimitMs = 0;
+        in.inputValid     = ((validMask >> kPollInputMa) & 1u) != 0u;
+        in.inputMa        = vals[kPollInputMa] / 1000;
+        in.inputLimitMa   = inputLimitMs != 0 && now - inputLimitMs < kInputLimitAgeMs ? inputLimitUa / 1000 : 0;
+        in.port           = ((validMask >> 13) & 1u) != 0u ? vals[13] : 0;
         in.limitPaused    = chgLimit.paused;
         in.inputSuspended = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u;
         // The fixed 9/12 V mode reports no bus voltage of its own: the main charger does the work there, as at 5 V.
         in.fastCharging   = __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE) != 0u;
-        const bool over = chgSw.overVolt, tempStop = chgSw.tempStop;
-        const auto act = opd2515_aux::chargeSwitchEval(chgSw, in, sleepClockMs());
+        const auto stop = chgSw.stop;
+        const bool tempStop = chgSw.tempStop;
+        const int32_t trim = chgSw.fvTrimMv;
+        const auto act = opd2515_aux::chargeSwitchEval(chgSw, in, now);
         __atomic_store_n(&chgLimitPaused, chgLimit.paused ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&chgHeld, chgSw.hold ? 1u : 0u, __ATOMIC_RELEASE);
-        if (chgSw.overVolt && !over) {
-            sm8845_usbcon_printf("\r\n[bat] over-voltage: vbat=%dmV temp=%d (0.01C), charging stays off until the voltage is low or the charger is unplugged\r\n",
-                                 in.vbatMv, in.tempCentiC);
+        if (chgSw.stop != stop || chgSw.fvTrimMv != trim) {
+            opd2515_fastchg_log_charge_end(chgSw.stop, chgSw.fvTrimMv, opd2515_aux::chargeSwitchFvMv(chgSw), in.vbatMv, in.ibatMa,
+                                           in.inputMa, in.inputLimitMa, in.tempCentiC, in.socPct, in.asleep ? 1u : 0u);
         }
         if (chgSw.tempStop != tempStop) {
             sm8845_usbcon_printf("\r\n[bat] temperature stop %s: temp=%d (0.01C) valid=%u asleep=%u\r\n",
                                  chgSw.tempStop ? "ON" : "OFF", in.tempCentiC, in.tempValid ? 1u : 0u, in.asleep ? 1u : 0u);
         }
         runChargeSwitch(act);
+        if (!wasUp || !chan) return;
+        if (opd2515_aux::chargeSwitchFvDue(chgSw, in.fastCharging, now)) fvAsked = sendChargeVoltage() == 0;
+        if (chgSw.high && !chgSw.hold) askInputLimit();
     }
 
     __attribute__((noinline))
@@ -594,8 +630,10 @@ struct Opd2515Battery : BatteryPollFixture {
         if (cursor < kPollCount) {
             validMask &= ~(1u << cursor);
             if (sleepCheck && quiet()) {
+                const bool batteryKnown = cursor == kPollInputMa;
                 sleepCheck = false;
                 cursor = kPollCount;
+                if (batteryKnown) evalChargeSwitch();
                 return;
             }
             cursor++;
@@ -618,7 +656,12 @@ struct Opd2515Battery : BatteryPollFixture {
             }
             return true;
         }
-        if (!sleepCheck || cursor + 1u != kPollBatteryEnd) return false;
+        if (sleepCheck && cursor + 1u == kPollBatteryEnd) {
+            cursor = kPollInputMa;
+            pumpNext();
+            return true;
+        }
+        if (!sleepCheck || cursor != kPollInputMa) return false;
         sleepCheck = false;
         cursor = kPollCount;
         evalChargeSwitch();
@@ -653,6 +696,11 @@ struct Opd2515Battery : BatteryPollFixture {
             if (!have) break;
             if (prop == opd2515_aux::kSoccpPropOutputSuspend) {
                 if (val != 0) runChargeSwitch(opd2515_aux::chargeSwitchRequestOn(chgSw, sleepClockMs()));
+                continue;
+            }
+            if (prop == opd2515_aux::kSoccpPropFvMv) {
+                chgSw.fvBaseMv = val;
+                (void)sendChargeVoltage();
                 continue;
             }
             uint8_t pkt[24] = {};
@@ -792,8 +840,15 @@ struct Opd2515Battery : BatteryPollFixture {
             }
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
             const uint32_t wantProp = __atomic_load_n(&oemGetPendingProp, __ATOMIC_ACQUIRE);
-            const bool ownRead = prop == opd2515_aux::kSoccpPropOutputSuspend && chgSw.reading;
-            if (ownRead) onChargeSwitchRead(val, res);
+            const bool switchRead = prop == opd2515_aux::kSoccpPropOutputSuspend && chgSw.reading;
+            const bool limitRead = prop == opd2515_power::kSoccpPropInputSuspend && inputLimitAsked && prop != wantProp;
+            const bool ownRead = switchRead || limitRead;
+            if (switchRead) onChargeSwitchRead(val, res);
+            if (prop == opd2515_power::kSoccpPropInputSuspend) {
+                inputLimitUa = val;
+                inputLimitMs = res == 0 ? sleepClockMs() : 0;
+                inputLimitAsked = false;
+            }
             if (prop == wantProp || (wantProp == 0xffffffffu && !ownRead)) {
                 __atomic_store_n(&lastSoccpProp, prop, __ATOMIC_RELEASE);
                 __atomic_store_n(&lastSoccpVal, val, __ATOMIC_RELEASE);
@@ -803,7 +858,7 @@ struct Opd2515Battery : BatteryPollFixture {
                 }
                 __atomic_add_fetch(&oemGetSeq, 1u, __ATOMIC_ACQ_REL);
             }
-            if (res != 0 || (prop != 7u && prop != 8u && prop != 16u && prop != 67u)) {
+            if (res != 0 || (!limitRead && prop != 7u && prop != 8u && prop != 16u && prop != 67u)) {
                 sm8845_usbcon_printf("[bat] RO reply op=0x301 prop=%u res=%d val=%d (0x%x) len=%u\r\n",
                                      prop, res, val, static_cast<uint32_t>(val), len);
             }
@@ -815,9 +870,14 @@ struct Opd2515Battery : BatteryPollFixture {
             const int32_t  res  = (len >= 24) ? static_cast<int32_t>(le32(msg + 20))
                                               : static_cast<int32_t>(le32(msg + 12));
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
-            __atomic_store_n(&lastSoccpSetRes, res, __ATOMIC_RELEASE);
-            __atomic_store_n(&lastSoccpSetLen, len, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
+            if (prop == opd2515_aux::kSoccpPropFvMv && res != 0) opd2515_aux::chargeSwitchFvRefused(chgSw, sleepClockMs());
+            if (prop == opd2515_aux::kSoccpPropFvMv && fvAsked) {
+                fvAsked = false; // nobody waits for it
+            } else {
+                __atomic_store_n(&lastSoccpSetRes, res, __ATOMIC_RELEASE);
+                __atomic_store_n(&lastSoccpSetLen, len, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
+            }
             sm8845_usbcon_printf("[bat] SET reply op=0x300 prop=%u res=%d len=%u active=%u\r\n",
                                  prop, res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
             // A short reply does not name the property.
@@ -906,12 +966,17 @@ struct Opd2515Battery : BatteryPollFixture {
         const bool present  = !has(1) || vals[1] != 0;
         const bool ownBus   = opd2515_usb_is_own_bus() != 0;
         const bool ext      = !ownBus && has(10) && vals[10] != 0;
-        const bool full     = has(0) && vals[0] == 4;
+        // One unanswered charger question is not an unplug.
+        const bool powered  = !ownBus && (ext || !has(10)) && __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) == 0u;
+        const uint32_t shown = has(2) ? opd2515_aux::shownSocEval(shownSoc, powered, chgSw.stop != opd2515_aux::kStopNone,
+                                                                 static_cast<uint32_t>(pct), sleepClockMs())
+                                      : shownSoc.full ? 100u : static_cast<uint32_t>(pct);
+        const bool full     = shownSoc.full || (has(0) && vals[0] == 4);
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
         const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
-        const bool charging = !ownBus && ((has(0) && vals[0] == 1) || (ext && !full && fc && ma > 50));
+        const bool charging = !ownBus && !shownSoc.full && ((has(0) && vals[0] == 1) || (ext && !full && fc && ma > 50));
 
         setBatteryInstalled(present);
         setExternalConnected(ext);
@@ -920,7 +985,7 @@ struct Opd2515Battery : BatteryPollFixture {
         setIsCharging(charging);
         setFlag("FullyCharged", full);
         setAtCriticalLevel(!ext && pct <= 5);
-        setCurrentCapacity(static_cast<unsigned>(pct));
+        setCurrentCapacity(shown);
         setMaxCapacity(100u);
         if (mv > 0) setVoltage(static_cast<unsigned>(mv));
         setAmperage(ma);
@@ -1168,11 +1233,16 @@ public:
             chgLimit.pauseCount, chgLimit.resumeCount,
             t.socPct, t.usbOnline, t.ibatMa);
         sm8845_usbcon_printf(
-            "[bat] charge switch: last=%u confirmed=%u hold=%u over=%u(%u) temp=%u pending=%u resumes=%u low=%u checked=%u\r\n",
-            chgSw.target ? 1u : 0u, chgSw.confirmed ? 1u : 0u, chgSw.hold ? 1u : 0u, chgSw.overVolt ? 1u : 0u, chgSw.overCount,
+            "[bat] charge switch: last=%u confirmed=%u hold=%u temp=%u pending=%u resumes=%u low=%u checked=%u\r\n",
+            chgSw.target ? 1u : 0u, chgSw.confirmed ? 1u : 0u, chgSw.hold ? 1u : 0u,
             chgSw.tempStop ? 1u : 0u,
             opd2515_aux::chargeSwitchWritePending(chgSw) ? 1u : 0u, chgSw.resumes, chgSw.low ? 1u : 0u,
             chgSw.plugChecked ? 1u : 0u);
+        sm8845_usbcon_printf(
+            "[bat] end of charge: full=%u over=%u shown=%u%% fv=%dmV (lowered %d, sent %d) counts over=%u hard=%u full=%u | input %dmA of %dmA\r\n",
+            chgSw.stop == opd2515_aux::kStopFull ? 1u : 0u, chgSw.stop == opd2515_aux::kStopOver ? 1u : 0u, shownSoc.pct,
+            opd2515_aux::chargeSwitchFvMv(chgSw), chgSw.fvTrimMv, chgSw.fvSentMv, chgSw.overCount, chgSw.hardCount, chgSw.fullCount,
+            t.ibusMa, inputLimitMs != 0 ? inputLimitUa / 1000 : 0);
     }
 
     void emergencyRestoreSync() {
@@ -1183,12 +1253,12 @@ public:
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
             __atomic_store_n(&chgSuspActive, 0u, __ATOMIC_RELEASE);
         }
-        // The firmware keeps a 0 across the restart. After an over-voltage or temperature stop 1 is written too: the
+        // The firmware keeps a 0 across the restart. After the end of charge or a temperature stop 1 is written too: the
         // firmware has its own limits, and this driver looks again once it runs.
         if (chgSw.wroteOff) (void)sendChargeSwitch(true);
     }
 
-    // Charging is to stay off, for the charge limit, after an over-voltage or because of the temperature.
+    // Charging is to stay off, for the charge limit, after the end of charge or because of the temperature.
     uint32_t getChgHeld() const {
         return __atomic_load_n(&chgHeld, __ATOMIC_ACQUIRE);
     }
