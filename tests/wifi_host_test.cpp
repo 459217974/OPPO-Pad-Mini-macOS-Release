@@ -302,6 +302,35 @@ static void testCeHtcWmiWire() {
     assert(buildWmiWowEnableCmd(buf, 0u, 0u) == 0x10u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0077000cu && opd2515_wmi::rdLe32(buf + 0x04u) == 1u);
     assert(opd2515_wmi::rdLe32(buf + 0x08u) == 0u && opd2515_wmi::rdLe32(buf + 0x0cu) == 0u);
+    {
+        // Refused every time, each answer at once: the log opens after the third refusal, and the tenth is the last.
+        uint32_t opened = 0u, tries = 0u;
+        for (WowNext n = WowNext::Ask; n != WowNext::Stop;) {
+            ++tries;
+            n = wowRefused(kWowFirst, tries, tries * kWowPauseMs, opened != 0u);
+            if (n == WowNext::OpenLog) { assert(opened == 0u); opened = tries; }
+        }
+        assert(tries == 10u && opened == 3u);
+        assert(wowRefused(kWowFirst, 3u, 600u, true) == WowNext::Ask); // `s6 wifi diag on`
+        assert(wowRefused(kWowAgain, 1u, 5u, false) == WowNext::OpenLog && wowRefused(kWowAgain, 2u, 400u, true) == WowNext::Ask);
+        assert(wowRefused(kWowAgain, 4u, 900u, true) == WowNext::Stop);
+        assert(wowRefused(kWowAgain, 1u, 2000u, false) == WowNext::Stop && wowRefused(kWowFirst, 1u, 12000u, false) == WowNext::Stop);
+        // Slow answers: a request started just inside the budget still ends within wowLongestMs().
+        for (const WowLimits &l : { kWowFirst, kWowAgain }) {
+            for (uint32_t answer = 0u; answer <= kWowAnswerMs; answer += 50u) {
+                uint32_t ms = 0u;
+                bool log = false;
+                for (uint32_t t = 1u;; ++t) {
+                    ms += answer;
+                    const WowNext n = wowRefused(l, t, ms, log);
+                    if (n == WowNext::Stop) break;
+                    if (n == WowNext::OpenLog) { log = true; ms += kWowLogMs; }
+                    ms += kWowPauseMs;
+                }
+                assert(ms <= wowLongestMs(l));
+            }
+        }
+    }
     assert(buildWmiWowHostWakeupCmd(buf, false) == 0x08u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x00780004u && opd2515_wmi::rdLe32(buf + 0x04u) == 0u);
     assert(buildWmiPdevSetBaseMacaddrCmd(buf, 0u, mac) == 0x10u);

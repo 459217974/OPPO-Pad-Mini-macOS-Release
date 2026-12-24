@@ -232,6 +232,26 @@ inline uint32_t remoteWake(bool lidOpened, bool lidClosed, bool wasOnline, bool 
     return !lidClosed && !wasOnline && isOnline ? kRemoteCharger : kRemoteNone;
 }
 
+// The Wi-Fi chip did not suspend when the system went to sleep: it can neither save power nor wake the system. It is asked
+// again between two freezes. The wait doubles, so that a firmware that keeps refusing costs little.
+constexpr uint32_t kNetRetryFirstSec = 10u;
+constexpr uint32_t kNetRetryMaxSec   = 600u;
+struct NetRetry {
+    uint32_t count  = 0u;
+    uint32_t dueSec = kNetRetryFirstSec; // seconds since the sleep began
+};
+inline bool netRetryDue(const NetRetry &r, uint32_t gone) { return gone >= r.dueSec; }
+inline void netRetryDone(NetRetry &r, uint32_t gone) {
+    ++r.count;
+    const uint32_t wait = r.count < 6u ? kNetRetryFirstSec << r.count : kNetRetryMaxSec;
+    r.dueSec = gone + (wait < kNetRetryMaxSec ? wait : kNetRetryMaxSec);
+}
+// The length of the next freeze: it ends when the next request is due, even if no other processor interrupts it.
+inline uint32_t netRetryFreezeSec(const NetRetry &r, uint32_t gone, uint32_t sec) {
+    const uint32_t left = r.dueSec > gone + kFreezeMinSec ? r.dueSec - gone : kFreezeMinSec;
+    return left < sec ? left : sec;
+}
+
 enum WakeAlarm : uint32_t {
     kAlarmUser        = 0u, // a scheduled wake: the screen goes on
     kAlarmMaintenance = 1u, // the system wakes with the screen off and goes back to sleep by itself

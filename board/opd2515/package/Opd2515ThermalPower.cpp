@@ -84,6 +84,7 @@ int opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint32_t *out_un
 int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet);
 
 int  opd2515_wifi_chip_sleep(void);
+int  opd2515_wifi_chip_sleep_again(void);
 void opd2515_lpm_rail_system(void);
 void opd2515_lpm_soc_ms(uint64_t ms[3]);
 int  opd2515_usb_system_sleep(void);
@@ -1567,7 +1568,10 @@ struct SysSleep {
     uint32_t count;
     uint32_t chunks;
     int32_t  rc;
-    int32_t  wifiRc;
+    int32_t  wifiRc;      // 0: the Wi-Fi chip is suspended, 1: not asked for
+    int32_t  wifiFirstRc; // when the sleep began
+    opd2515_lpm::NetRetry wifiRetry;
+    uint64_t wifiRetryNs; // awake for the retries
     uint32_t audio;  // bit 0: microphone stopped, bit 1: playback stopped
     uint64_t sleptNs;
     uint64_t ss3Ns;
@@ -1699,12 +1703,14 @@ static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
     Opd2515BatteryTelemetry b = {};
     const uint64_t ms = (sysBattery(&b) - gSys.batNs) / 1000000ULL;
     sm8845_usbcon_printf("[pm] sys sleep #%u: slept=%llums avg_mw=%u uah=%d->%d mv=%d window=%llums usb=%u->%u"
-                         " aosd=%llums cxsd=%llums ddr=%llums chunks=%u ss3=%llums retries=%llu alarm=%u remote=%u/%u\r\n", gSys.count,
+                         " aosd=%llums cxsd=%llums ddr=%llums chunks=%u ss3=%llums retries=%llu alarm=%u remote=%u/%u"
+                         " wifi=%d->%d/%u\r\n", gSys.count,
                          (unsigned long long)(gSys.sleptNs / 1000000ULL),
                          opd2515_lpm::avgPowerMw(gSys.bat.chargeUah, b.chargeUah, b.vbatMv, ms), gSys.bat.chargeUah,
                          b.chargeUah, b.vbatMv, (unsigned long long)ms, gSys.bat.usbOnline, b.usbOnline,
                          (unsigned long long)gSys.soc[0], (unsigned long long)gSys.soc[1], (unsigned long long)gSys.soc[2], gSys.chunks,
-                         (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries, gSys.wake, gSys.remote, gSys.remoteIrqs);
+                         (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries, gSys.wake, gSys.remote, gSys.remoteIrqs,
+                         gSys.wifiFirstRc, gSys.wifiRc, gSys.wifiRetry.count);
 }
 
 // "Wake for network access" in System Settings. It is offered and used with a charger only, as on a MacBook.
@@ -1712,6 +1718,26 @@ static bool sysNetWake(void) {
     unsigned long on = 0ul;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     return gSys.bat.usbOnline != 0u && root && root->getAggressiveness(kPMEthernetWakeOnLANSettings, &on) == kIOReturnSuccess && on != 0ul;
+}
+
+static uint32_t sysGoneSec(void) {
+    return static_cast<uint32_t>((gSys.sleptNs + gSys.wifiRetryNs) / 1000000000ULL);
+}
+
+// Between two freezes: asks the Wi-Fi chip to suspend once more. The threads run meanwhile, so the cover or a charger may
+// report without an interrupt for the next freeze. Returns whether that ends the sleep. The power key needs no check: its
+// thread turns the panel on, and the next freeze does not start with the panel on.
+__attribute__((noinline))
+static bool sysWifiAgain(bool net, uint32_t *notifs, bool *online) {
+    const uint64_t from = mach_absolute_time();
+    if (net) (void)opd2515_lpm_net_drain();
+    gSys.wifiRc = opd2515_wifi_chip_sleep_again();
+    gSys.remote = sysRemoteEvent(notifs, online);
+    uint64_t ns = 0u;
+    absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+    gSys.wifiRetryNs += ns;
+    opd2515_lpm::netRetryDone(gSys.wifiRetry, sysGoneSec());
+    return gSys.remote != opd2515_lpm::kRemoteNone;
 }
 
 static int sysSleep(void) {
@@ -1733,6 +1759,9 @@ static int sysSleep(void) {
     opd2515_wifi_wake_on_magic(net);
     if (net) (void)opd2515_lpm_net_drain();
     gSys.wifiRc = gSys.wifi ? opd2515_wifi_chip_sleep() : 1;
+    gSys.wifiFirstRc = gSys.wifiRc;
+    gSys.wifiRetry = {};
+    gSys.wifiRetryNs = 0u;
     const bool usb = opd2515_lpm_clk_wants_usb() && opd2515_usb_system_sleep() != 0;
     opd2515_lpm_clk_usb_halted(usb);
     gSys.chunks = 0u;
@@ -1755,11 +1784,16 @@ static int sysSleep(void) {
     do {
         int ddrRc = 1, mdpRc = 1;
         uint32_t sec = opd2515_lpm::kFreezeMaxSec;
-        const uint32_t gone = static_cast<uint32_t>(gSys.sleptNs / 1000000000ULL);
+        if (gSys.wifiRc < 0 && opd2515_lpm::netRetryDue(gSys.wifiRetry, sysGoneSec()) && sysWifiAgain(net, &notifs, &online)) {
+            rc = -1;
+            break;
+        }
+        const uint32_t gone = sysGoneSec();
         if (maxSec != 0u) {
             if (gone + opd2515_lpm::kFreezeMinSec > maxSec) break;
             if (maxSec - gone < sec) sec = maxSec - gone;
         }
+        if (gSys.wifiRc < 0) sec = opd2515_lpm::netRetryFreezeSec(gSys.wifiRetry, gone, sec);
         bzero(out, sizeof(out));
         // SS3 stops the CPU timers that the threads running between two freezes wait on; the freeze sets one that runs on.
         (void)opd2515_psci_idle_set_mode(3u);

@@ -1105,6 +1105,32 @@ inline uint32_t buildWmiWowHostWakeupCmd(uint8_t out[0x08], bool enableStats = f
 // answers on HTC endpoint 0 with kHtcMsgSuspendComplete, or kHtcMsgSuspendNack while it is busy.
 constexpr uint16_t kHtcMsgSuspendComplete = 6u;
 constexpr uint16_t kHtcMsgSuspendNack     = 7u;
+
+// How long to go on asking when the firmware refuses. Linux ath12k_wow_enable asks 10 times, 200 ms apart.
+struct WowLimits {
+    uint32_t tries;
+    uint32_t logAfter; // refusals before the firmware's log is opened
+    uint32_t budgetMs; // no further request after this time
+};
+constexpr uint32_t kWowAnswerMs = 1000u; // for the answer to one request
+constexpr uint32_t kWowPauseMs  = 200u;  // between two requests
+constexpr uint32_t kWowLogMs    = 100u;  // with every message of the firmware's log on
+constexpr WowLimits kWowFirst = { 10u, 3u, 12000u };
+// While the system sleeps, a request that failed before is made again. The CPUs run for it, so it is kept short.
+constexpr WowLimits kWowAgain = { 4u, 1u, 2000u };
+
+enum class WowNext : uint32_t { Stop, Ask, OpenLog }; // OpenLog: open the log, then ask
+
+// After refusal number `tries`, `ms` after the first request. With its log silent the firmware can refuse every request
+// until the log is on again, so more requests alone may not help.
+inline WowNext wowRefused(const WowLimits &l, uint32_t tries, uint32_t ms, bool logOpen) {
+    if (tries >= l.tries || ms >= l.budgetMs) return WowNext::Stop;
+    return tries >= l.logAfter && !logOpen ? WowNext::OpenLog : WowNext::Ask;
+}
+constexpr uint32_t wowLongestMs(const WowLimits &l) {
+    const uint32_t all = l.tries * (kWowAnswerMs + kWowPauseMs), cut = l.budgetMs + kWowPauseMs + kWowAnswerMs;
+    return (all < cut ? all : cut) + kWowLogMs;
+}
 // ifaceCfg 0 = WOW_IFACE_PAUSE_ENABLED, 1 = WOW_IFACE_PAUSE_DISABLED.
 inline uint32_t buildWmiWowEnableCmd(uint8_t out[0x10], uint32_t ifaceCfg, uint32_t flags) {
     wrLe32(out + 0x00u, makeTlvHdr(kTlvWowEnableFixed, 0x0cu)); // 0x0077000c

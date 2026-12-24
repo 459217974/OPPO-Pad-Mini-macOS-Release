@@ -261,6 +261,31 @@ static void testRemoteWake() {
     CHECK(!wakeIsDark(kAlarmNone, kRemoteLid) && !wakeIsDark(kAlarmUser, kRemoteNone));
 }
 
+static void testNetRetry() {
+    // A firmware that refuses all night: due times double up to the limit.
+    NetRetry r;
+    const uint32_t due[] = { 10u, 30u, 70u, 150u, 310u, 630u, 1230u, 1830u };
+    for (const uint32_t at : due) {
+        CHECK(!netRetryDue(r, at - 1u) && netRetryDue(r, at));
+        netRetryDone(r, at);
+    }
+    CHECK(r.count == 8u && r.dueSec == 2430u);
+    r.count = 0xfffffff0u; // no shift by more than the table covers
+    netRetryDone(r, 5000u);
+    CHECK(r.dueSec == 5600u);
+    // Seven hours: under 50 requests.
+    NetRetry night;
+    for (uint32_t s = 0u; s < 7u * 3600u; ++s) if (netRetryDue(night, s)) netRetryDone(night, s);
+    CHECK(night.count > 30u && night.count < 50u);
+
+    const NetRetry first;
+    CHECK(netRetryFreezeSec(first, 0u, kFreezeMaxSec) == 10u);   // not the 300 s without an interrupt
+    CHECK(netRetryFreezeSec(first, 0u, 5u) == 5u);               // an alarm comes first
+    CHECK(netRetryFreezeSec(first, 9u, kFreezeMaxSec) == kFreezeMinSec);
+    CHECK(netRetryFreezeSec(first, 60u, kFreezeMaxSec) == kFreezeMinSec); // overdue
+    CHECK(clampFreezeSec(netRetryFreezeSec(first, 8u, 3u)) == 3u);
+}
+
 static void testAlarms() {
     CHECK(calendarToUtc(1970u, 1u, 1u, 0u, 0u, 0u) == 0u);
     CHECK(calendarToUtc(1973u, 1u, 1u, 0u, 0u, 0u) == 94694400u);
@@ -286,6 +311,7 @@ int main() {
     testDdrFloorsAnd4cc();
     testAlarms();
     testRemoteWake();
-    std::printf("lpm_host_test: ALL PASS (7/7 suites)\n");
+    testNetRetry();
+    std::printf("lpm_host_test: ALL PASS (8/8 suites)\n");
     return 0;
 }
