@@ -1647,13 +1647,13 @@ bool startWpssFirmware() {
         releaseFwImg(gWpssImg);
         return false;
     }
-    // Snapshot any stale SMEM slave-kernel bits (e.g. 0x107 from crash or 0x10e from warm restart) BEFORE
-    // PAS_AUTH_AND_RESET so the boot wait loop only reacts to fresh SMP2P transitions from the newly started WPSS!
+    // After a restart the slave-kernel word still holds the stopped firmware's bits (0x107 after a crash, 0x10e after a clean
+    // stop). Hold handedOver until the new firmware clears them, or the old handover bit drops the cx/mx/CE0 votes too early.
+    e.handedOver = true;
     serviceEdgeSmp2p(e);
-    const uint32_t preResetSlave = e.slaveBits;
+    OpdWpssBootBits boot(e.slaveBits);
     __atomic_store_n(&e.slaveBits, 0u, __ATOMIC_RELEASE);
-    e.handedOver = false;
-    bool sawResetClear = (preResetSlave & (kSmp2pReady | kSmp2pFatal)) == 0;
+    e.handedOver = !boot.fresh;
 
     const uint64_t t0 = mach_absolute_time();
     ScmResult r = callScm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasWpss, 0, 0);
@@ -1667,12 +1667,9 @@ bool startWpssFirmware() {
     sm8845_usbcon_printf("[rproc] wpss PAS 6 started, waiting for SMP2P ready...\r\n");
     const bool ready = waitUntil(8000, [&] {
         serviceEdgeSmp2p(e);
-        if (!sawResetClear) {
-            if ((e.slaveBits & (kSmp2pReady | kSmp2pFatal)) == 0) {
-                sawResetClear = true;
-            } else {
-                return false;
-            }
+        if (!boot.fresh) {
+            if (!boot.update(e.slaveBits)) return false;
+            e.handedOver = false;
         }
         return (e.slaveBits & (kSmp2pReady | kSmp2pFatal)) != 0;
     });

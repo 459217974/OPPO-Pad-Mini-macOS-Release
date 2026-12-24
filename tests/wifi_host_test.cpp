@@ -2239,6 +2239,16 @@ static void testBootAndRestartTickets() {
     assert(poll(second, true, false) == State::Ready);
 }
 
+static void testWpssBootBits() {
+    OpdWpssBootBits cold(0u);
+    assert(cold.fresh && cold.update(0x6u));
+    for (uint32_t stale : {0x107u, 0x10eu, 0x4u}) { // crash, clean stop, handover alone
+        OpdWpssBootBits b(stale);
+        assert(!b.fresh && !b.update(stale));
+        assert(b.update(0x100u) && b.update(0x6u));
+    }
+}
+
 static void testWpssRestart() {
     // R07. A previously healthy endpoint never proves completion of our ticket.
     using State = OpdWpssState;
@@ -2280,6 +2290,7 @@ int main() {
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();
+    testWpssBootBits();
     testWpssRestart();
     testWifiRecovery();
     testScanCacheRefresh();

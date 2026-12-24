@@ -14,6 +14,16 @@ inline OpdWpssState opdWpssState(uint32_t ticket, uint32_t issued, uint32_t done
     return up && node && port ? OpdWpssState::Ready : OpdWpssState::Waiting;
 }
 
+// slave-kernel bits: 0 fatal, 1 ready, 2 handover. The word in shared memory keeps the stopped firmware's value until the new
+// firmware clears it, so nothing in it counts before that.
+struct OpdWpssBootBits {
+    static constexpr uint32_t kMask = 7u;
+    bool fresh;
+
+    explicit OpdWpssBootBits(uint32_t beforeReset) : fresh((beforeReset & kMask) == 0u) {}
+    bool update(uint32_t bits) { return fresh || (fresh = (bits & kMask) == 0u); }
+};
+
 // enqueueCmd issues tickets under the ring lock. The sole FIFO consumer
 // publishes the result before advancing done, even on early bring-up errors.
 struct OpdWpssTickets {
