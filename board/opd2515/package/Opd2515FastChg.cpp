@@ -1680,6 +1680,7 @@ void svoocWorkerRun() {
         safeTeardownSession("worker-exit");
     }
     dropPdHostLimits(true);
+    if (buckLimitsRelease(gFc.buck)) (void)opd2515_battery_soccp_set(kPropFcc, gFc.buck.wantFccUa);
     if (__atomic_exchange_n(&gFc.pdOverrideMv, 0u, __ATOMIC_ACQ_REL) != 0u ||
         __atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
         (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
@@ -2221,6 +2222,7 @@ extern "C" void opd2515_fastchg_emergency_restore(void) {
     if (hadPd != 0u || hadPps != 0u) {
         (void)opd2515_battery_soccp_set(kPropFixedPdMv, 5000);
     }
+    if (gFc.buck.wantFccUa == 0) (void)opd2515_battery_soccp_set(kPropFcc, buckNormalFccUa(0));
     if (hadHw != 0u || hadPps != 0u) {
         (void)opd2515_battery_soccp_set(kPropCpWorkStart, 0);
         (void)opd2515_battery_soccp_set(kPropIclOrSusp, -1);

@@ -662,6 +662,33 @@ static void testBuckLimits() {
         s.round(kMac, 2500);
         assert(s.fv == 4490 && s.fcc == 2200000);
     }
+    for (const uint32_t port : { kMac, kDcp }) { // 0 A does not outlast its temperature, with or without an unplug in between.
+        for (const int32_t from : { 5300, -10 }) {
+            for (const bool unplug : { false, true }) {
+                BuckSim s;
+                s.round(port, from);
+                assert(s.fcc == 0 && s.fv == 4130);
+                if (unplug) buckLimitsUnplug(s.b);
+                s.round(port, 4000);
+                assert(s.fcc == (!unplug ? 2000000 : port == kMac ? 2200000 : 3300000) && s.fv == 4470);
+            }
+        }
+    }
+    { // The worker leaves: only 0 A is replaced.
+        BuckSim s;
+        assert(!buckLimitsRelease(s.b));
+        s.round(kMac, 4600);
+        assert(!buckLimitsRelease(s.b) && s.b.wantFccUa == 1000000);
+        s.round(kMac, 5300);
+        assert(buckLimitsRelease(s.b) && s.b.wantFccUa == 700000 && s.b.wantFvMv == 4130);
+    }
+    { // Another port with the same limits, after which the firmware has its own.
+        BuckSim s;
+        s.round(kDcp, 4600);
+        s.firmwareReset();
+        s.round(kSdp, 4600);
+        assert(s.fcc == 1000000 && s.fv == 4130);
+    }
     { // Refused writes: three in 30 s at most, each value on its own, and a new limit does not wait.
         BuckSim s;
         s.refuseFv = true;
