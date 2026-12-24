@@ -841,8 +841,12 @@ struct OPDBuilderOutput {
         while let nl = pending.firstIndex(of: UInt8(ascii: "\n")) {
             let line = Data(pending[...nl])
             pending.removeSubrange(...nl)
-            if let ev = try? decoder.decode(OPDProgressEvent.self, from: line), ev.type == "progress" {
+            // Text without a line end on stderr lands in front of an event. Events are flat and JSON escapes quotes, so
+            // the last `{"` of the line is where an event starts.
+            if let start = line.range(of: Data("{\"".utf8), options: .backwards)?.lowerBound,
+               let ev = try? decoder.decode(OPDProgressEvent.self, from: Data(line[start...])), ev.type == "progress" {
                 events.append(ev)
+                if start > line.startIndex { keep(line[..<start] + [UInt8(ascii: "\n")]) }
             } else {
                 keep(line)
             }

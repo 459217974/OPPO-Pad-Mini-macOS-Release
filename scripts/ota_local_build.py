@@ -790,6 +790,7 @@ def build_from_source_tarball(
                     subprocess.run(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], check=True)
                 subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True)
             # HEAD moves before the submodules do, so a matching HEAD does not prove that an interrupted sync finished.
+            # The build uses the pinned sources: a submodule checked out at another commit is moved back as well.
             subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,

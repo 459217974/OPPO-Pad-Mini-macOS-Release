@@ -49,12 +49,13 @@ struct UpdaterSubprocessSwiftTest {
         testBuildSurvivesLargeStderr(dir)
         testBuildFailureKeepsTheTail(dir)
         testOutputWithoutLineEnds()
+        testEventAfterUnfinishedLine()
 
         if failures > 0 {
             fputs("FAILED: updater_subprocess_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: updater_subprocess_swift_test (runner + build + build failure + long line)")
+        print("PASS: updater_subprocess_swift_test (runner + build + build failure + long line + event after unfinished line)")
     }
 
     private static func testRunnerDrainsBothStreams() throws {
@@ -103,5 +104,15 @@ struct UpdaterSubprocessSwiftTest {
         for _ in 0..<100 { _ = output.append(Data(repeating: UInt8(ascii: "."), count: 4096)) }
         _ = output.append(Data("end".utf8))
         check(output.diagnostics.utf8.count == 8192 && output.diagnostics.hasSuffix("end"), "an endless line keeps its tail")
+    }
+
+    private static func testEventAfterUnfinishedLine() {
+        func event(_ message: String) -> String {
+            #"{"bytesDone": 0, "bytesTotal": 0, "fraction": 0.5, "message": "\#(message)", "stage": "s", "type": "progress"}"# + "\n"
+        }
+        var output = OPDBuilderOutput()
+        let events = output.append(Data(("linking {\"x\"} 50%" + event(#"a {\"b\"}"#) + event("plain") + "{\"note\": 1}\n").utf8))
+        check(events.map(\.message) == [#"a {"b"}"#, "plain"], "the event after unfinished text is reported: \(events.map(\.message))")
+        check(output.diagnostics == "linking {\"x\"} 50%\n{\"note\": 1}", "the text itself is kept: \(output.diagnostics)")
     }
 }
