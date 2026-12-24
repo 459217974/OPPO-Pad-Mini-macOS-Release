@@ -94,6 +94,55 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
 
+    # The kcpassword block of UniXNU scripts/make-macos-autologin-addon.py
+    AUTOLOGIN_SH = (
+        b"changed=0\n"
+        b'if ! /usr/bin/cmp -s "$base/kcpassword" /private/etc/kcpassword; then\n'
+        b'    /usr/bin/install -o root -g wheel -m 600 "$base/kcpassword" /private/etc/kcpassword\n'
+        b"    changed=1\n"
+        b"fi\n"
+    )
+
+    def test_autologin_addon_keeps_a_changed_login_password(self) -> None:
+        base = "Library/Application Support/UniXNU/AutoLogin/"
+        others = [("sbin/BlueTool", 0o755, b"BT"), (base + "user", 0o600, b"anna\n"),
+                  (base + "kcpassword", 0o600, b"build-time")]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            addon = root / "UniXNU" / self.mod.RUNTIME_REL / "opd2515-gpu-addon.bin"
+            addon.parent.mkdir(parents=True)
+            make_synthetic_addon(addon, [*others[:2], (base + "install.sh", 0o700, self.AUTOLOGIN_SH), others[2]])
+            addon.chmod(0o600)
+            cmd = [sys.executable, str(SCRIPT), "--unixnu", str(root / "UniXNU"), "keep-login-password"]
+            subprocess.run(cmd, check=True, capture_output=True)
+            patched = addon.read_bytes()
+            script = self.mod.KCPASSWORD_FILL_IN + self.AUTOLOGIN_SH.split(b"\n", 2)[2]
+            script = b"changed=0\n" + script
+            make_synthetic_addon(root / "want.bin", [*others[:2], (base + "install.sh", 0o700, script), others[2]])
+            self.assertEqual(patched, (root / "want.bin").read_bytes())
+            self.assertEqual(addon.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(addon.parent.iterdir()), [addon])
+            self.mod.validate_gpu_addon(addon)
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.assertEqual(addon.read_bytes(), patched)
+
+            # Run the block the way it runs at boot, on files in a temporary directory.
+            (root / "kcpassword").write_bytes(b"build-time")
+            etc = root / "etc-kcpassword"
+            sh = script.replace(b"/private/etc/kcpassword", b'"$etc"').replace(b"-o root -g wheel ", b"")
+            for before, after in ((None, b"build-time"), (b"changed by the user", b"changed by the user")):
+                if before is not None:
+                    etc.write_bytes(before)
+                subprocess.run(["/bin/sh", "-eu", "-c", sh.decode()], check=True,
+                               env={"base": str(root), "etc": str(etc)})
+                self.assertEqual(etc.read_bytes(), after)
+
+            make_synthetic_addon(addon, others)
+            self.assertFalse(self.mod.keep_changed_login_password(addon))
+            make_synthetic_addon(addon, [(base + "install.sh", 0o700, b"#!/bin/sh\n")])
+            with self.assertRaisesRegex(ValueError, "unknown way"):
+                self.mod.keep_changed_login_password(addon)
+
     def test_validate_trust_bundle_and_reject_unsorted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "trust.bundle"

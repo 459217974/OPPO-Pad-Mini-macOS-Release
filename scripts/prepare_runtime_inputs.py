@@ -17,6 +17,8 @@ Subcommands:
   build-data-seed      [New users, 0->1] Build data-ram2g.dbr + data-<N>g.dbr from local decrypted OS DMG.
   build-gpu-and-trust  [New users, 0->1] Compile BlueTool, fetch 26C5035r IPSW trustcaches via HTTP Range,
                        and assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle.
+  keep-login-password  Make AutoLogin in the configured GPU addon keep a login password changed on the tablet.
+                       build_and_audit.sh runs it before the payload is packed.
 
 Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device.
 """
@@ -239,6 +241,53 @@ def validate_gpu_addon(path: Path) -> dict:
         "has_boot_shim": has_boot_shim,
         "entries": entries,
     }
+
+
+# The kernel writes the addon's Library/ files to the Data volume at every boot and org.unixnu.autologin then runs
+# install.sh. Its kcpassword holds the build-time password, so it may only fill in a missing /etc/kcpassword: replacing
+# the file would undo a password the user changed.
+AUTOLOGIN_INSTALLER = b"Library/Application Support/UniXNU/AutoLogin/install.sh"
+KCPASSWORD_REPLACE = b'if ! /usr/bin/cmp -s "$base/kcpassword" /private/etc/kcpassword; then\n'
+KCPASSWORD_FILL_IN = b"if [ ! -e /private/etc/kcpassword ]; then\n"
+
+
+def keep_changed_login_password(path: Path) -> bool:
+    """Make the AutoLogin installer in a GPU addon keep an existing /etc/kcpassword. Returns True if it was changed.
+
+    All other entries are copied without being unpacked. An addon without AutoLogin is left alone.
+    """
+    path = path.resolve()
+    data = path.read_bytes()
+    if len(data) < 24 or data[:8] != b"NGPUADD2":
+        raise ValueError(f"{path}: invalid magic (expected NGPUADD2)")
+    at = 24
+    for _ in range(struct.unpack_from("<I", data, 8)[0]):
+        entry = at
+        plen, mode, _size, packed = struct.unpack_from("<IIQQ", data, at)
+        body_at = at + 24 + ((plen + 7) & ~7)
+        at = body_at + ((packed + 7) & ~7)
+        if data[entry + 24 : entry + 24 + plen] != AUTOLOGIN_INSTALLER + b"\0":
+            continue
+        script = zlib.decompress(data[body_at : body_at + packed])
+        if KCPASSWORD_FILL_IN in script:
+            return False
+        if script.count(KCPASSWORD_REPLACE) != 1:
+            raise ValueError(f"{path}: AutoLogin/install.sh handles /etc/kcpassword in an unknown way")
+        script = script.replace(KCPASSWORD_REPLACE, KCPASSWORD_FILL_IN)
+        new = zlib.compress(script, 9)
+        head = struct.pack("<IIQQ", plen, mode, len(script), len(new)) + data[entry + 24 : body_at]
+        body = data[24:entry] + head + new + bytes(-len(new) % 8) + data[at:]
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data[:16] + struct.pack("<Q", 24 + len(body)) + body)
+            shutil.copymode(path, tmp)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+        return True
+    return False
 
 
 def validate_trust_bundle(path: Path) -> dict:
@@ -1113,6 +1162,7 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             ],
             input=user_pw + "\n", text=True, check=True,
         )
+        keep_changed_login_password(final_addon_tmp)
 
         # 5. Fetch Apple 26C5035r IPSW trustcaches & append owner CDHashes
         print("==> [5/5] Fetching official Apple 26C5035r IPSW trustcaches & building owner trust bundle...")
@@ -1189,6 +1239,20 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_keep_login_password(args: argparse.Namespace) -> int:
+    unixnu_dir = args.unixnu.resolve()
+    rel = parse_unixnu_local_toml(unixnu_dir / "unixnu.local.toml").get("gpu_addon")
+    addon = unixnu_dir / (rel or RUNTIME_REL / "opd2515-gpu-addon.bin")
+    if not addon.is_file():
+        return 0  # the payload build reports a missing addon
+    try:
+        if keep_changed_login_password(addon):
+            print(f"{addon.name}: AutoLogin keeps a login password changed on the tablet")
+    except ValueError as err:
+        print(f"WARNING: {err}; a login password changed on the tablet may be replaced at boot", file=sys.stderr)
+    return 0
+
+
 def cmd_build_root_policies(args: argparse.Namespace) -> int:
     unixnu_dir = args.unixnu.resolve()
     pmeta = ensure_root_policies(unixnu_dir, force=args.force)
@@ -1229,7 +1293,11 @@ def main() -> int:
     p_rp = sub.add_parser("build-root-policies", help="Generate & verify local RSA-3072 VerifiedRoot policies (verified-root-26C5035r)")
     p_rp.add_argument("--force", action="store_true", help="Regenerate owner RSA-3072 key and policies even if valid")
 
+    sub.add_parser("keep-login-password", help="Make AutoLogin in the configured GPU addon keep a changed login password")
+
     args = ap.parse_args()
+    if args.cmd == "keep-login-password":
+        return cmd_keep_login_password(args)
     if args.cmd == "check":
         return cmd_check(args)
     if args.cmd == "import-from-esp":

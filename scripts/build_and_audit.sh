@@ -122,6 +122,7 @@ fi
 if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
   echo "==> [1/3] Building kernel & payload (UNIXNU_DEVICE=$ROOT/board/opd2515)..."
   T1=$SECONDS
+  python3 "$ROOT/scripts/prepare_runtime_inputs.py" keep-login-password
   (
     cd "$ROOT/work/UniXNU"
     unset SDKROOT
