@@ -1716,6 +1716,15 @@ static void testWifiDiagAndVrmAgg() {
         assert(!awdlSelectDataTxOffchan(0u, false)); // auto + same-ch -> TCL RAW
         assert(awdlSelectDataTxOffchan(1u, false));  // force OFFCHAN
         assert(!awdlSelectDataTxOffchan(2u, true));  // force TCL
+        // Only automatic mode queues, only unicast, and on the same channel only behind frames that still wait.
+        assert(awdlSelectDataTxPath(0u, true, false, false) == AwdlTxPath::kQueue);
+        assert(awdlSelectDataTxPath(0u, false, false, true) == AwdlTxPath::kQueue);
+        assert(awdlSelectDataTxPath(0u, false, false, false) == AwdlTxPath::kRing);
+        assert(awdlSelectDataTxPath(0u, true, true, true) == AwdlTxPath::kNow);
+        assert(awdlSelectDataTxPath(0u, false, true, true) == AwdlTxPath::kRing);
+        assert(awdlSelectDataTxPath(1u, true, false, true) == AwdlTxPath::kNow);
+        assert(awdlSelectDataTxPath(1u, false, false, false) == AwdlTxPath::kNow);
+        assert(awdlSelectDataTxPath(2u, true, false, true) == AwdlTxPath::kRing);
     }
 }
 

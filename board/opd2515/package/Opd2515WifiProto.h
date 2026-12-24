@@ -1466,4 +1466,17 @@ inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
     return crossChan;
 }
 
+enum class AwdlTxPath : uint8_t {
+    kRing,  // TCL ring, on the same-channel path
+    kNow,   // WMI_OFFCHAN_DATA_TX as soon as possible
+    kQueue, // AwdlUniQueue: WMI_OFFCHAN_DATA_TX when the device listens, with further tries
+};
+
+// `queued`: frames for the same device still wait in AwdlUniQueue. The channels may have become the same since then, and a
+// later frame must not overtake them on the ring.
+inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool group, bool queued) {
+    if (txMode == 0u && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
+    return awdlSelectDataTxOffchan(txMode, crossChan) ? AwdlTxPath::kNow : AwdlTxPath::kRing;
+}
+
 } // namespace opd2515_wmi
