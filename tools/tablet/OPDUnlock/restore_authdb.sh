@@ -126,6 +126,15 @@ restore_one() {
   echo "OK: restored $right (normalized SHA256=$got_sha)"
 }
 
+# Reads "name uid" lines and prints the tablet's owner by the rule of pickOwnerAccount() in OPDAccountName.h.
+pick_owner_account() {
+  /usr/bin/awk -v auto="$1" '
+    $2 < 501 || $2 > 65533 || $1 ~ /^_/ { next }
+    auto != "" && $1 == auto { found = $1 }
+    best == "" || $2 < low { best = $1; low = $2 }
+    END { print (found != "" ? found : best) }'
+}
+
 restore_one "system.login.console" "$CONSOLE_BAK"
 restore_one "system.login.screensaver" "$SCREENSAVER_BAK"
 
@@ -135,7 +144,12 @@ if [ "$KEEP_PLUGIN" -eq 0 ]; then
 fi
 
 if [ "$ENABLE_AUTOLOGIN" -eq 1 ]; then
-  LOGIN_USER="$(/usr/bin/id -un 501)"
+  AUTO_USER="$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)"
+  LOGIN_USER="$(/usr/bin/dscl . -list /Users UniqueID | pick_owner_account "$AUTO_USER")"
+  if [ -z "$LOGIN_USER" ]; then
+    echo "FAIL: no local user account found for automatic login" >&2
+    exit 1
+  fi
   /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string "$LOGIN_USER"
   echo "OK: re-enabled autoLoginUser=$LOGIN_USER"
 fi

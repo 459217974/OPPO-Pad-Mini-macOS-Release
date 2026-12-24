@@ -136,6 +136,19 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--real-name") + 1], "alice")
         self.assertFalse([word for word in cmd if "s3cret" in word])
 
+    def test_restore_authdb_picks_owner_account(self) -> None:
+        script = (REPO_ROOT / "tools/tablet/OPDUnlock/restore_authdb.sh").read_text(encoding="utf-8")
+        self.assertNotIn("id -un 501", script)
+        start = script.index("pick_owner_account() {")
+        function = script[start:script.index("\n}\n", start) + 3]
+        users = "_spotlight 89\nbob 503\nalice   502\n_svc 501\nnobody -2\nroot 0\n"
+        for listing, auto, owner in ((users, "", "alice"), (users, "bob", "bob"), (users, "gone", "alice"),
+                                     (users, "root", "alice"), ("root 0\n", "", "")):
+            with self.subTest(auto=auto, owner=owner):
+                res = subprocess.run(["bash", "-c", function + 'pick_owner_account "$1"', "bash", auto],
+                                     input=listing, capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), owner)
+
     def test_remote_login_keeps_other_launchd_overrides(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "make_opd2515_ram_data_seed", REPO_ROOT / "board/opd2515/scripts/make-opd2515-ram-data-seed.py")
