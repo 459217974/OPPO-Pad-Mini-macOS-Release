@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
 
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
+@property (nonatomic, copy, nullable) void (^onExtraTouchDown)(double normX, double normY);
+@property (nonatomic, readonly) BOOL isTouchScreenReadable;
 @property (nonatomic, copy, nullable) void (^onToggleKeyboardRequested)(void);
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
 
@@ -21,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns after every queued report has reached the driver.
 - (void)stop;
 
+- (void)forgetTouches;
 - (void)setTouchMode:(uint32_t)newMode;
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
 - (BOOL)sendConsumerTap:(uint16_t)usage;

@@ -20,6 +20,7 @@
 #include <vector>
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
+#include "../OPDKeyboard/OPDKeyboardHIDCore.h"
 #include "OPDUnlockCore.h"
 #include "OPDPanelPolicy.h"
 #include "OPDIdleDisplayStatus.h"
@@ -219,9 +220,8 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
 @implementation OPDTouchBridge {
     IOHIDManagerRef       _hidMgr;
     IOHIDManagerRef       _touchMgr;
-    uint32_t              _prevTouchMask;
-    double                _lastTouchNormX;
-    double                _lastTouchNormY;
+    opd_kbd_hid::TouchEdgeTracker _touchEdges;
+    BOOL                  _touchOpenFailed;
     IOHIDDeviceRef        _ctrlDev;
     IOHIDManagerRef       _extKbdMgr;
     NSMutableSet<NSValue *> *_extKbdSet;
@@ -768,39 +768,20 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
 // -----------------------------------------------------------------------------
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
-    (void)length;
-    uint32_t mask = 0u;
-    int32_t firstX = 0, firstY = 0;
-    BOOL haveFirst = NO;
-    for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
-        const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
-        const uint8_t flags = slot[0];
-        if ((flags & opd2515_touch::kFlagTip) != 0u) {
-            mask |= (1u << i);
-            if (!haveFirst) {
-                firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
-                firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
-                haveFirst = YES;
-            }
-        }
+    _touchOpenFailed = NO;
+    const opd_kbd_hid::TouchEdge edge =
+        _touchEdges.feed(report, length, [] { return (int)llround(CGDisplayRotation(CGMainDisplayID())); });
+    if (edge == opd_kbd_hid::TouchEdge::extraDown) {
+        if (self.onExtraTouchDown) self.onExtraTouchDown(_touchEdges.extraX, _touchEdges.extraY);
+        return;
     }
-    const uint32_t prev = _prevTouchMask;
-    _prevTouchMask = mask;
-    if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
-        int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
-        uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
-        int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
-        opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
-        opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
-        _lastTouchNormX = (maxX > 0) ? ((double)lx / (double)maxX) : 0.0;
-        _lastTouchNormY = (maxY > 0) ? ((double)ly / (double)maxY) : 0.0;
-        void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
-        if (cb) cb(YES, _lastTouchNormX, _lastTouchNormY);
-    } else if (prev != 0u && mask == 0u) {
-        void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
-        if (cb) cb(NO, _lastTouchNormX, _lastTouchNormY);
-    }
+    if (edge == opd_kbd_hid::TouchEdge::none || !self.onTouchScreenEdge) return;
+    self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _touchEdges.normX, _touchEdges.normY);
 }
+
+- (BOOL)isTouchScreenReadable { return !_touchOpenFailed; }
+
+- (void)forgetTouches { _touchEdges.forget(); }
 
 - (void)setupIOKitBridge {
     _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
@@ -812,7 +793,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         IOHIDManagerSetDeviceMatching(_touchMgr, (__bridge CFDictionaryRef)tMatch);
         IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
         IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-        IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+        const IOReturn rc = IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+        _touchOpenFailed = rc != kIOReturnSuccess;
+        if (_touchOpenFailed) NSLog(@"[kbd-hid] touch screen did not open: 0x%08x", rc);
     }
     _hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (_hidMgr) {

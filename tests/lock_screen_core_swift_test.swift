@@ -72,6 +72,13 @@ struct LockScreenCoreSwiftTest {
         testAreaMatchesLoginWindow()
         testAreaEdges()
         testRotationWhileVisible()
+        testTouchPositionOnEveryDisplay()
+        testRestingHand()
+        testUnlocatedPress()
+        testClicksCausedByFingers()
+        testLostLiftDoesNotBlockClicks()
+        testTypingWhilePasswordIsChecked()
+        testToggleRemembersGestureStart()
         testDismissKey()
         testToggleGesture()
         testRejectedPassword()
@@ -88,7 +95,7 @@ struct LockScreenCoreSwiftTest {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_core_swift_test (20 suites)")
+        print("PASS: lock_screen_core_swift_test (27 suites)")
     }
 
     private static func testDesktopIsUntouched() {
@@ -190,6 +197,104 @@ struct LockScreenCoreSwiftTest {
         check(p.evaluate(inputs()) == shown, "the field is looked up on the rotated screen")
         p.touch(CGPoint(x: 420, y: 60), landscape, keyboard: keyboardFrame(landscape))
         check(p.evaluate(inputs()) == raised, "its place on the portrait screen means nothing any more")
+    }
+
+    /// The touch screen reports a point below and right of the center, upright for the main display.
+    private static func testTouchPositionOnEveryDisplay() {
+        let onPanel: [Int: CGPoint] = [ // physical position, turned by the rotation of the tablet
+            0: CGPoint(x: 0.6, y: 0.9), 90: CGPoint(x: 0.1, y: 0.6), 180: CGPoint(x: 0.4, y: 0.1), 270: CGPoint(x: 0.9, y: 0.4),
+        ]
+        for tablet in [0, 90, 180, 270] {
+            for main in [0, 90, 180, 270] {
+                let size = tablet % 180 == 0 ? portrait.size : landscape.size
+                let screen = CGRect(origin: CGPoint(x: -300, y: 50), size: size)
+                // Seen upright on the tablet every finger is at the physical point turned by `tablet`.
+                let upright = onPanel[(tablet - main + 360) % 360]!
+                let point = OPDLockScreenPlacement.touchPoint(CGPoint(x: 0.6, y: 0.9), mainRotation: main, rotation: tablet, in: screen)
+                check(abs(point.x - (screen.minX + upright.x * size.width)) < 0.01
+                          && abs(point.y - (screen.maxY - upright.y * size.height)) < 0.01,
+                      "tablet at \(tablet), main display at \(main): \(point)")
+            }
+        }
+        // An unrotated external main display, the tablet held in landscape.
+        var p = OPDLockScreenKeyboardPolicy()
+        let physical = CGPoint(x: 0.9, y: 0.5)
+        p.touch(OPDLockScreenPlacement.touchPoint(physical, mainRotation: 0, rotation: 90, in: landscape), landscape)
+        check(p.evaluate(inputs()) == shown, "the field on the tablet is found next to an external main display")
+    }
+
+    private static func testRestingHand() {
+        for screen in screens {
+            var p = OPDLockScreenKeyboardPolicy()
+            p.touch(CGPoint(x: 100, y: 500), screen)
+            for (_, point) in others(screen) { p.noteExtraTouch(at: point, in: screen) }
+            check(p.evaluate(inputs()) == raised, "more fingers elsewhere show nothing")
+            p.noteExtraTouch(at: field(screen), in: screen)
+            check(p.evaluate(inputs()) == shown, "the field works with a palm on the glass")
+            p.noteExtraTouch(at: CGPoint(x: 5, y: 5), in: screen)
+            check(p.evaluate(inputs()) == shown, "a palm that lands while typing does not hide it")
+        }
+    }
+
+    private static func testUnlocatedPress() {
+        var p = OPDLockScreenKeyboardPolicy()
+        check(p.evaluate(inputs()) == raised, "still nothing unasked")
+        p.noteUnlocatedPress()
+        check(p.evaluate(inputs()) == shown, "without touch positions any press shows it")
+        p.noteUnlocatedPress()
+        check(p.evaluate(inputs()) == shown, "typing does not hide it")
+        check(p.evaluate(inputs(hw: true)) == raised, "a hardware keyboard still silences it")
+        p.noteManualDismiss()
+        check(p.evaluate(inputs()) == raised, "the dismiss key hides it")
+    }
+
+    private static func testClicksCausedByFingers() {
+        var log = OPDLockScreenPressLog()
+        log.ignoreClicks(before: 10)
+        check(!log.acceptClick(at: 9.9) && !log.acceptClick(at: 10.01), "clicks from before the lock")
+        check(log.acceptClick(at: 11), "a mouse click")
+        check(!log.acceptClick(at: 11.01), "the same click read again")
+        log.noteTouch(.firstDown(.zero), at: 20, isKeyboardVisible: false)
+        check(!log.acceptClick(at: 25), "a finger is down")
+        log.noteTouch(.lastUp, at: 26, isKeyboardVisible: false)
+        check(!log.acceptClick(at: 26.4), "synthesized after the finger lifted")
+        check(log.acceptClick(at: 26.6), "a mouse click after that")
+        log.noteTouch(.extraDown(.zero), at: 30, isKeyboardVisible: false)
+        check(!log.acceptClick(at: 31), "fingers that landed together")
+    }
+
+    private static func testLostLiftDoesNotBlockClicks() {
+        var log = OPDLockScreenPressLog()
+        log.noteTouch(.firstDown(.zero), at: 10, isKeyboardVisible: false)
+        log.noteDisplayChange(at: 20)
+        check(!log.acceptClick(at: 20.3), "the finger that woke the display may still click")
+        check(log.acceptClick(at: 21), "a lift lost while the display slept does not block the mouse")
+    }
+
+    private static func testTypingWhilePasswordIsChecked() {
+        let screen = portrait
+        let key = CGPoint(x: keyboardFrame(screen).midX, y: keyboardFrame(screen).midY)
+        for (delay, returns) in [(1.0, true), (4.9, true), (5.1, false)] {
+            var p = OPDLockScreenKeyboardPolicy()
+            var log = OPDLockScreenPressLog()
+            check(!log.keyboardOwnsItsPlace(at: 1, isVisible: false), "no keyboard has been there yet")
+            p.touch(field(screen), screen)
+            check(p.evaluate(inputs()) == shown && log.keyboardOwnsItsPlace(at: 1, isVisible: true), "visible")
+            check(p.evaluate(inputs(secure: false)) == raised, "hidden while the password is checked")
+            log.noteKeyboardHidden(at: 10)
+            let owns = log.keyboardOwnsItsPlace(at: 10 + delay, isVisible: false)
+            p.touch(key, screen, keyboard: owns ? keyboardFrame(screen) : nil)
+            check(p.evaluate(inputs()).isVisible == returns, "a key tapped \(delay) s after hiding")
+        }
+    }
+
+    private static func testToggleRemembersGestureStart() {
+        var log = OPDLockScreenPressLog()
+        check(log.wasVisibleBeforeToggle(at: 5, isVisible: true), "no finger seen: the current state counts")
+        log.noteTouch(.firstDown(.zero), at: 10, isKeyboardVisible: true)
+        log.noteTouch(.extraDown(.zero), at: 10.1, isKeyboardVisible: false)
+        check(log.wasVisibleBeforeToggle(at: 10.5, isVisible: false), "the first finger hid it")
+        check(!log.wasVisibleBeforeToggle(at: 11.1, isVisible: false), "an old touch belongs to another gesture")
     }
 
     private static func testDismissKey() {

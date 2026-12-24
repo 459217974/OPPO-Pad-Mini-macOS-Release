@@ -73,6 +73,10 @@ static void setFinger(uint8_t *report, unsigned slot, int x, int y) {
     s[5] = static_cast<uint8_t>(y >> 8);
 }
 
+static TouchEdge feed(TouchEdgeTracker &t, const uint8_t *report, size_t length, int rotationDeg) {
+    return t.feed(report, length, [&] { return rotationDeg; });
+}
+
 static void testTouchEdges() {
     const uint8_t none[opd2515_touch::kTouchReportLen] = {1};
     uint8_t one[opd2515_touch::kTouchReportLen] = {1};
@@ -82,21 +86,53 @@ static void testTouchEdges() {
     setFinger(two, 1, 200, 200);
 
     TouchEdgeTracker t;
-    assert(t.feed(none, sizeof(none), 0) == TouchEdge::none);
-    assert(t.feed(one, sizeof(one), 0) == TouchEdge::down);
+    assert(feed(t, none, sizeof(none), 0) == TouchEdge::none);
+    assert(feed(t, one, sizeof(one), 0) == TouchEdge::down);
     assert(fabs(t.normX) < 1e-9 && fabs(t.normY - 1.0) < 1e-9);
-    assert(t.feed(one, sizeof(one), 0) == TouchEdge::none);
-    assert(t.feed(two, sizeof(two), 0) == TouchEdge::none);
-    assert(t.feed(none, sizeof(none), 0) == TouchEdge::up);
+    assert(feed(t, one, sizeof(one), 0) == TouchEdge::none);
+    assert(feed(t, two, sizeof(two), 0) == TouchEdge::extraDown);
+    assert(feed(t, none, sizeof(none), 0) == TouchEdge::up);
 
     // Two fingers landing together are a gesture, not a tap.
-    assert(t.feed(two, sizeof(two), 0) == TouchEdge::none);
-    assert(t.feed(none, sizeof(none), 0) == TouchEdge::up);
+    assert(feed(t, two, sizeof(two), 0) == TouchEdge::none);
+    assert(feed(t, none, sizeof(none), 0) == TouchEdge::up);
 
-    assert(t.feed(one, sizeof(one), 180) == TouchEdge::down);
+    assert(feed(t, one, sizeof(one), 180) == TouchEdge::down);
     assert(fabs(t.normX - 1.0) < 1e-9 && fabs(t.normY) < 1e-9);
-    assert(t.feed(none, 3, 0) == TouchEdge::none);
-    assert(t.feed(nullptr, 44, 0) == TouchEdge::none);
+    assert(feed(t, none, 3, 0) == TouchEdge::none);
+    assert(feed(t, nullptr, 44, 0) == TouchEdge::none);
+}
+
+static void testFingerJoiningOthers() {
+    const uint8_t none[opd2515_touch::kTouchReportLen] = {1};
+    uint8_t palm[opd2515_touch::kTouchReportLen] = {1};
+    setFinger(palm, 1, 0, 0);
+    uint8_t both[opd2515_touch::kTouchReportLen];
+    memcpy(both, palm, sizeof(both));
+    setFinger(both, 0, opd2515_touch::kPanelMaxX, opd2515_touch::kPanelMaxY);
+    uint8_t four[opd2515_touch::kTouchReportLen];
+    memcpy(four, both, sizeof(four));
+    setFinger(four, 2, 10, 10);
+    setFinger(four, 3, 20, 20);
+
+    TouchEdgeTracker t;
+    int rotationCalls = 0;
+    const auto rotation = [&] { ++rotationCalls; return 0; };
+    assert(t.feed(palm, sizeof(palm), rotation) == TouchEdge::down);
+    assert(t.feed(both, sizeof(both), rotation) == TouchEdge::extraDown);
+    assert(fabs(t.extraX - 1.0) < 1e-9 && fabs(t.extraY - 1.0) < 1e-9);
+    assert(t.normX == 0.0 && t.normY == 0.0);
+    assert(t.feed(both, sizeof(both), rotation) == TouchEdge::none && rotationCalls == 2);
+    // The palm stays while the finger taps again.
+    assert(t.feed(palm, sizeof(palm), rotation) == TouchEdge::none);
+    assert(t.feed(both, sizeof(both), rotation) == TouchEdge::extraDown);
+    assert(t.feed(four, sizeof(four), rotation) == TouchEdge::none);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up);
+
+    // A finger whose lifting was never reported does not swallow the next touch.
+    assert(t.feed(palm, sizeof(palm), rotation) == TouchEdge::down);
+    t.forget();
+    assert(t.feed(palm, sizeof(palm), rotation) == TouchEdge::down);
 }
 
 // The password field of the login window is centered near the bottom edge, whichever way the tablet is
@@ -116,8 +152,21 @@ static void testPasswordFieldPositionFollowsRotation() {
         uint8_t report[opd2515_touch::kTouchReportLen] = {1};
         setFinger(report, 0, c.x, c.y);
         TouchEdgeTracker t;
-        assert(t.feed(report, sizeof(report), c.rotation) == TouchEdge::down);
+        assert(feed(t, report, sizeof(report), c.rotation) == TouchEdge::down);
         assert(fabs(t.normX - 0.5) < 0.001 && fabs(t.normY - (1.0 - c.fromBottom)) < 0.001);
+    }
+}
+
+// Each case is the bottom-right corner of the upright display.
+static void testCornerFollowsRotation() {
+    const int maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
+    const struct { int rotation, x, y; } cases[] = {{0, maxX, maxY}, {90, maxX, 0}, {180, 0, 0}, {270, 0, maxY}};
+    for (const auto &c : cases) {
+        uint8_t report[opd2515_touch::kTouchReportLen] = {1};
+        setFinger(report, 0, c.x, c.y);
+        TouchEdgeTracker t;
+        assert(feed(t, report, sizeof(report), c.rotation) == TouchEdge::down);
+        assert(fabs(t.normX - 1.0) < 1e-9 && fabs(t.normY - 1.0) < 1e-9);
     }
 }
 
@@ -126,6 +175,8 @@ int main() {
     testPanelRect();
     testExternalKeyboardFilter();
     testTouchEdges();
+    testFingerJoiningOthers();
+    testCornerFollowsRotation();
     testPasswordFieldPositionFollowsRotation();
     puts("PASS: kbd_hid_core_host_test");
     return 0;

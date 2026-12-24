@@ -88,9 +88,8 @@ final class OPDFocusMonitor {
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
-    /// Receives touches while the keyboard serves the stock lock screen: where the first finger went
-    /// down, and nil when the last one has lifted.
-    var onLockScreenTouch: ((NSPoint?) -> Void)?
+    /// Receives touches while the keyboard serves the stock lock screen.
+    var onLockScreenTouch: ((OPDLockScreenTouch) -> Void)?
     private var wasScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
@@ -325,7 +324,7 @@ final class OPDFocusMonitor {
                 let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
                 let tNow = CACurrentMediaTime()
                 if let onLockScreenTouch = self.onLockScreenTouch, self.keyboard?.isLockScreenActive == true {
-                    onLockScreenTouch(isDown ? loc : nil)
+                    onLockScreenTouch(isDown ? .firstDown(CGPoint(x: normX, y: normY)) : .lastUp)
                     return
                 }
                 if isDown {
@@ -338,6 +337,13 @@ final class OPDFocusMonitor {
                     self.pendingDoubleTapUpCheck = false
                     self.scheduleDoubleTapUpFollowup(at: loc, allowSelfPid: isLocal)
                 }
+            }
+        }
+
+        bridge?.onExtraTouchDown = { [weak self] normX, normY in
+            Task { @MainActor [weak self] in
+                guard let self, self.keyboard?.isLockScreenActive == true else { return }
+                self.onLockScreenTouch?(.extraDown(CGPoint(x: normX, y: normY)))
             }
         }
 
@@ -413,6 +419,7 @@ final class OPDFocusMonitor {
             directTouchMonitor = nil
         }
         bridge?.onTouchScreenEdge = nil
+        bridge?.onExtraTouchDown = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
     }

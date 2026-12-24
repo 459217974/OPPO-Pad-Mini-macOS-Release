@@ -11,7 +11,13 @@ protocol OPDKeyboardHID: AnyObject {
     /// Reports the first finger down and the last finger up. Coordinates are normalized to the
     /// upright display with a top-left origin.
     var onTouchScreenEdge: ((Bool, Double, Double) -> Void)? { get set }
+    /// Reports a finger that goes down while others are on the glass, in the same coordinates.
+    var onExtraTouchDown: ((Double, Double) -> Void)? { get set }
+    /// False when the touch screen could not be opened, so none of the touches above are reported.
+    var isTouchScreenReadable: Bool { get }
 
+    /// Treats every finger as lifted.
+    func forgetTouches()
     func setTouchMode(_ newMode: UInt32)
     @discardableResult func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool
     @discardableResult func sendConsumerTap(_ usage: UInt16) -> Bool

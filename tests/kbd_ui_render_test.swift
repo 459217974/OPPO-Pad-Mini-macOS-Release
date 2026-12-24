@@ -33,6 +33,9 @@ final class MockKeyboardHID: OPDKeyboardHID {
     let mode: UInt32 = 1
     let hasExternalHardwareKeyboard = false
     var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
+    var onExtraTouchDown: ((Double, Double) -> Void)?
+    let isTouchScreenReadable = true
+    func forgetTouches() {}
     func setTouchMode(_ newMode: UInt32) {}
     func sendConsumerTap(_ usage: UInt16) -> Bool { true }
     func syncLogicalPanelFrame(_ panelFrame: NSRect, inScreenFrame screenFrame: NSRect, rotationDeg: Int32) -> Bool { true }

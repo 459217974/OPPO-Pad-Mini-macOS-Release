@@ -113,6 +113,9 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 // Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).
 // Coordinates are normalized [0, 1] in upright display-logical space (top-left origin, rotation-aware).
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
+@property (nonatomic, copy, nullable) void (^onExtraTouchDown)(double normX, double normY);
+@property (nonatomic, readonly) BOOL isTouchScreenReadable;
+- (void)forgetTouches;
 
 // Virtual Keyboard zero-TCC Feature Report ID 7 injection & 2D physical sensor direct-touch rect
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;

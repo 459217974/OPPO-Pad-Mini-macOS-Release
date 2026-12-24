@@ -114,11 +114,22 @@ public struct OPDLockScreenKeyboardPolicy: Sendable {
     public init() {}
 
     /// `point` and `screen` share the bottom-left origin of AppKit in the current display orientation.
-    /// `keyboard` is the frame of the visible keyboard, nil while it is hidden.
+    /// `keyboard` is the place that belongs to the keyboard, nil while there is none.
     public mutating func noteUserTouch(at point: CGPoint, in screen: CGRect, keyboard: CGRect?) {
-        let slop = OPDLockScreenPlacement.keyboardTouchSlop
-        if let keyboard, keyboard.insetBy(dx: -slop, dy: -slop).contains(point) { return }
+        if OPDLockScreenPlacement.isOnKeyboard(point, keyboard: keyboard) { return }
         isRequested = OPDLockScreenPlacement.passwordTouchArea(in: screen).contains(point)
+    }
+
+    /// A finger that joins others on the glass, such as a palm resting there. It asks for the keyboard like
+    /// any other touch, but does not put it away: hands rest on the glass while typing.
+    public mutating func noteExtraTouch(at point: CGPoint, in screen: CGRect) {
+        if OPDLockScreenPlacement.passwordTouchArea(in: screen).contains(point) { isRequested = true }
+    }
+
+    /// A press at an unknown position. Without the keyboard nobody can log in, so it counts as a request,
+    /// and it may be a key, so it never puts the keyboard away.
+    public mutating func noteUnlocatedPress() {
+        isRequested = true
     }
 
     public mutating func noteManualDismiss() {
@@ -145,6 +156,82 @@ public struct OPDLockScreenKeyboardPolicy: Sendable {
     }
 }
 
+/// What the touch screen reports. Positions are normalized to the upright main display, top-left origin.
+public enum OPDLockScreenTouch: Equatable, Sendable {
+    case firstDown(CGPoint)
+    /// Fingers that land together end with `lastUp` without a `firstDown`.
+    case extraDown(CGPoint)
+    case lastUp
+}
+
+/// Tells real clicks from the ones that fingers cause, and remembers what the user saw before a gesture.
+/// All times are seconds of one monotonic clock.
+public struct OPDLockScreenPressLog: Sendable {
+    /// Fingers also produce synthesized clicks at a stale position, some only after they lift.
+    public static let touchClickWindow: TimeInterval = 0.5
+    /// The driver reports a five-finger tap after the fingers have lifted.
+    public static let toggleGestureWindow: TimeInterval = 1
+    /// The keyboard hides while a password is checked, and the user may still be typing.
+    public static let hiddenKeyboardWindow: TimeInterval = 5
+
+    /// Pointer clicks older than this belong to the desktop or to waking the display.
+    private var clicksCountAfter: TimeInterval = 0
+    /// Last time a finger went down or the last one went up.
+    private var lastTouchTime = -TimeInterval.infinity
+    private var isTouching = false
+    private var gestureStart = -TimeInterval.infinity
+    private var wasVisibleAtGestureStart = false
+    private var hiddenAt = -TimeInterval.infinity
+
+    public init() {}
+
+    public mutating func noteTouch(_ touch: OPDLockScreenTouch, at now: TimeInterval, isKeyboardVisible: Bool) {
+        lastTouchTime = now
+        switch touch {
+        case .firstDown:
+            isTouching = true
+            gestureStart = now
+            wasVisibleAtGestureStart = isKeyboardVisible
+        case .extraDown:
+            isTouching = true
+        case .lastUp:
+            isTouching = false
+        }
+    }
+
+    /// The display went to sleep or woke up. Fingers lifted in between may go unreported.
+    public mutating func noteDisplayChange(at now: TimeInterval) {
+        if isTouching { lastTouchTime = now }
+        isTouching = false
+        clicksCountAfter = now
+    }
+
+    public mutating func ignoreClicks(before now: TimeInterval) {
+        clicksCountAfter = now
+    }
+
+    /// Whether the latest click is new and comes from a mouse or trackpad.
+    public mutating func acceptClick(at time: TimeInterval) -> Bool {
+        guard time > clicksCountAfter + 0.02 else { return false }
+        clicksCountAfter = time
+        return !isTouching && abs(time - lastTouchTime) > Self.touchClickWindow
+    }
+
+    /// Whether the keyboard was visible when the five fingers that end now came down.
+    public func wasVisibleBeforeToggle(at now: TimeInterval, isVisible: Bool) -> Bool {
+        now - gestureStart < Self.toggleGestureWindow ? wasVisibleAtGestureStart : isVisible
+    }
+
+    public mutating func noteKeyboardHidden(at now: TimeInterval) {
+        hiddenAt = now
+    }
+
+    /// Whether touches where the keyboard is, or has just been, are still meant for its keys.
+    public func keyboardOwnsItsPlace(at now: TimeInterval, isVisible: Bool) -> Bool {
+        isVisible || now - hiddenAt < Self.hiddenKeyboardWindow
+    }
+}
+
 /// Where the password field of the stock lock screen is, and how the keyboard keeps clear of it.
 ///
 /// Neither accessibility nor the window list is available at the login window, so the position comes
@@ -164,6 +251,20 @@ public enum OPDLockScreenPlacement {
     public static let passwordAreaHeight: CGFloat = 200
     /// A finger that just misses an edge key is still typing.
     public static let keyboardTouchSlop: CGFloat = 12
+
+    /// The position on the touch screen, in AppKit coordinates. `normalized` is upright for a display turned
+    /// by `mainRotation` degrees. The touch screen itself is turned by `rotation` and occupies `screen`;
+    /// both differ from the main display when that is an external one.
+    public static func touchPoint(_ normalized: CGPoint, mainRotation: Int, rotation: Int, in screen: CGRect) -> CGPoint {
+        var p = normalized
+        for _ in 0..<((((rotation - mainRotation) / 90) % 4 + 4) % 4) { p = CGPoint(x: 1 - p.y, y: p.x) }
+        return CGPoint(x: screen.minX + p.x * screen.width, y: screen.maxY - p.y * screen.height)
+    }
+
+    /// Whether `point` is on the keyboard or just beside it.
+    public static func isOnKeyboard(_ point: CGPoint, keyboard: CGRect?) -> Bool {
+        keyboard?.insetBy(dx: -keyboardTouchSlop, dy: -keyboardTouchSlop).contains(point) == true
+    }
 
     /// Lower edge of the password field.
     static func fieldBottom(screenHeight: CGFloat) -> CGFloat {

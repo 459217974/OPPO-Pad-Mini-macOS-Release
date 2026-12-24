@@ -71,6 +71,7 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
     dispatch_queue_t _ioQueue;
     NSMutableSet<NSValue *> *_externalKeyboards;
     opd_kbd_hid::TouchEdgeTracker _edges;
+    BOOL _touchOpenFailed;
 }
 
 - (instancetype)init {
@@ -89,7 +90,9 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
                                          @(kIOHIDProductIDKey): @(opd_kbd_hid::kTouchScreenProductId) }
                               matched:NULL removed:NULL];
     IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchReport, (__bridge void *)self);
-    IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+    IOReturn rc = IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+    _touchOpenFailed = rc != kIOReturnSuccess;
+    if (_touchOpenFailed) NSLog(@"[kbd-hid] touch screen did not open: 0x%08x", rc);
 
     _controlMgr = [self managerMatching:@{ @(kIOHIDVendorIDKey): @(opd_kbd_hid::kVendorId),
                                            @(kIOHIDProductIDKey): @(opd_kbd_hid::kControlProductId) }
@@ -274,9 +277,17 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
 // -----------------------------------------------------------------------------
 // Touch edges and external keyboards
 // -----------------------------------------------------------------------------
+- (BOOL)isTouchScreenReadable { return !_touchOpenFailed; }
+
+- (void)forgetTouches { _edges.forget(); }
+
 - (void)handleTouchReport:(const uint8_t *)report length:(size_t)length {
-    int rotation = (int)llround(CGDisplayRotation(CGMainDisplayID()));
-    opd_kbd_hid::TouchEdge edge = _edges.feed(report, length, rotation);
+    _touchOpenFailed = NO;
+    opd_kbd_hid::TouchEdge edge = _edges.feed(report, length, [] { return (int)llround(CGDisplayRotation(CGMainDisplayID())); });
+    if (edge == opd_kbd_hid::TouchEdge::extraDown) {
+        if (self.onExtraTouchDown) self.onExtraTouchDown(_edges.extraX, _edges.extraY);
+        return;
+    }
     if (edge == opd_kbd_hid::TouchEdge::none || !self.onTouchScreenEdge) return;
     self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _edges.normX, _edges.normY);
 }

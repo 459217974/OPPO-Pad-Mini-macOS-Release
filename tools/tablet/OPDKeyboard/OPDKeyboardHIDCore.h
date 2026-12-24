@@ -67,36 +67,51 @@ inline bool isExternalKeyboard(int vendor, int product, const char *name) {
     return strcmp(name, "OPD2515 Virtual Keyboard") != 0 && !containsIgnoringCase(name, "OPPO Pencil");
 }
 
-enum class TouchEdge { none, down, up };
+enum class TouchEdge { none, down, up, extraDown };
 
-/// Finds the first finger down and the last finger up in the touch screen's input reports.
+/// Finds the first finger down and the last finger up in the touch screen's input reports, and single
+/// fingers that join others on the glass. The driver keeps each finger in one slot while it is down.
 class TouchEdgeTracker {
 public:
+    /// Where the first finger went down. `up` leaves it alone.
     double normX = 0.0;
     double normY = 0.0;
+    /// Where the finger of the last `extraDown` went down.
+    double extraX = 0.0;
+    double extraY = 0.0;
 
-    TouchEdge feed(const uint8_t *report, size_t length, int rotationDeg) {
+    /// The driver stops reading the panel while the display sleeps, so the lifting of a
+    /// finger can go unreported.
+    void forget() { mask_ = 0u; }
+
+    /// `rotationDeg` returns the rotation of the display and is only asked when a finger goes down.
+    template <typename Rotation>
+    TouchEdge feed(const uint8_t *report, size_t length, Rotation rotationDeg) {
         if (!report || length < opd2515_touch::kTouchReportLen) return TouchEdge::none;
         uint32_t mask = 0u;
-        const uint8_t *first = nullptr;
+        const uint8_t *added = nullptr;
+        uint32_t addedCount = 0u;
         for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
             const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
             if ((slot[0] & opd2515_touch::kFlagTip) == 0u) continue;
             mask |= 1u << i;
-            if (!first) first = slot;
+            if ((mask_ & (1u << i)) != 0u) continue;
+            added = slot;
+            ++addedCount;
         }
         const uint32_t prev = mask_;
         mask_ = mask;
         if (prev != 0u && mask == 0u) return TouchEdge::up;
-        if (prev != 0u || !first || (mask & (mask - 1u)) != 0u) return TouchEdge::none;
+        // Fingers landing together are a gesture, not a tap.
+        if (addedCount != 1u) return TouchEdge::none;
 
-        const uint8_t rot = static_cast<uint8_t>(opd2515_kbd::normalizeRotationDeg(rotationDeg) / 90);
+        const uint8_t rot = static_cast<uint8_t>(opd2515_kbd::normalizeRotationDeg(rotationDeg()) / 90);
         int32_t lx = 0, ly = 0, maxX = 0, maxY = 0;
-        opd2515_touch::physToLogicalPx(first[2] | (first[3] << 8), first[4] | (first[5] << 8), rot, lx, ly);
+        opd2515_touch::physToLogicalPx(added[2] | (added[3] << 8), added[4] | (added[5] << 8), rot, lx, ly);
         opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
-        normX = maxX > 0 ? static_cast<double>(lx) / maxX : 0.0;
-        normY = maxY > 0 ? static_cast<double>(ly) / maxY : 0.0;
-        return TouchEdge::down;
+        (prev != 0u ? extraX : normX) = maxX > 0 ? static_cast<double>(lx) / maxX : 0.0;
+        (prev != 0u ? extraY : normY) = maxY > 0 ? static_cast<double>(ly) / maxY : 0.0;
+        return prev != 0u ? TouchEdge::extraDown : TouchEdge::down;
     }
 
 private:
