@@ -361,7 +361,8 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "--keep-autologin") == 0) keepAuto = true;
         }
         std::string err;
-        if (!enableAuthDb(err)) {
+        const SetupLock lock(err);
+        if (!lock || !enableAuthDb(err)) {
             fprintf(stderr, "FAIL: enable-authdb: %s\n", err.c_str());
             return 1;
         }
@@ -380,7 +381,8 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "--enable-autologin") == 0) reAuto = true;
         }
         std::string err;
-        if (!disableAuthDb(reAuto, err)) {
+        const SetupLock lock(err);
+        if (!lock || !disableAuthDb(reAuto, err)) {
             fprintf(stderr, "FAIL: disable-authdb: %s\n", err.c_str());
             return 1;
         }
@@ -405,7 +407,8 @@ int main(int argc, char **argv) {
         if (!requireRoot(cmd.c_str())) return 1;
         const PluginSteps steps = pluginSteps(ownTeam());
         std::string err;
-        if (!(cmd == "install-plugin" ? installPlugin(steps, err) : removePlugin(steps, err))) {
+        const SetupLock lock(err);
+        if (!lock || !(cmd == "install-plugin" ? installPlugin(steps, err) : removePlugin(steps, err))) {
             fprintf(stderr, "FAIL: %s: %s\n", cmd.c_str(), err.c_str());
             return 1;
         }

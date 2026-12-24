@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -1237,12 +1238,15 @@ static void testPeerTrust() {
     ++gPassed;
 }
 
-// The tablet as the plugin steps see it. Step number `stopAt` fails, or with `crash` the tablet loses power there.
+// The tablet as the plugin steps see it. Step number `stopAt` fails, or with `crash` the tablet loses power there. After
+// a power loss the login rights are the current ones or those that were last known to be on the disk.
 struct FakeTablet {
     struct PowerLoss {};
     int  live = 0; // version of the plugin in place, 0 when there is none
     int  staged = 0;
+    bool damaged = false;
     bool authDbNamesPlugin = false;
+    bool authDbOnDiskNamesPlugin = false;
     bool authDbReadable = true;
     bool secrets = false;
     int  stopAt = 0;
@@ -1250,7 +1254,9 @@ struct FakeTablet {
     int  step = 0;
     bool wasEverLockedOut = false;
 
-    void look() { wasEverLockedOut = wasEverLockedOut || (authDbNamesPlugin && live == 0); }
+    void setEnabled(bool on) { authDbNamesPlugin = authDbOnDiskNamesPlugin = on; }
+
+    void look() { wasEverLockedOut = wasEverLockedOut || ((authDbNamesPlugin || authDbOnDiskNamesPlugin) && live == 0); }
 
     bool run(std::string &err, const std::function<void()> &effect) {
         if (++step == stopAt) {
@@ -1266,13 +1272,14 @@ struct FakeTablet {
     PluginSteps steps() {
         PluginSteps s;
         s.stage = [this](std::string &e) { return run(e, [this] { staged = 2; }); };
-        s.publish = [this](std::string &e) { return run(e, [this] { live = staged; staged = 0; }); };
+        s.publish = [this](std::string &e) { return run(e, [this] { live = staged; staged = 0; damaged = false; }); };
         s.discardStaged = [this] { staged = 0; };
-        s.isInstalled = [this] { return live != 0; };
+        s.health = [this] { return live == 0 ? PluginHealth::Missing : damaged ? PluginHealth::Damaged : PluginHealth::Good; };
         s.readAuthDb = [this] {
             return !authDbReadable ? AuthDbState::Unknown : authDbNamesPlugin ? AuthDbState::UsesPlugin : AuthDbState::Stock;
         };
         s.restoreAuthDb = [this](std::string &e) { return run(e, [this] { authDbNamesPlugin = false; }); };
+        s.persistAuthDb = [this](std::string &e) { return run(e, [this] { authDbOnDiskNamesPlugin = authDbNamesPlugin; }); };
         s.retire = [this](std::string &e) { return run(e, [this] { live = 0; }); };
         s.forgetSecrets = [this](std::string &e) { return run(e, [this] { secrets = false; }); };
         return s;
@@ -1282,6 +1289,29 @@ struct FakeTablet {
 static void testPluginSetup() {
     std::string err;
     {
+        std::map<std::string, std::string> rights = {{"system.login.console", "<plist>loginwindow:login</plist>"},
+                                                     {"system.login.screensaver", "<plist>use-login-window-ui</plist>"}};
+        const auto state = [&] {
+            return authDbStateFrom([&](const char *right, std::string &xml) {
+                const auto it = rights.find(right);
+                if (it == rights.end()) return false;
+                xml = it->second;
+                return true;
+            });
+        };
+        CHECK(state() == AuthDbState::Stock, "stock rights");
+        for (const char *right : {"system.login.console", "system.login.screensaver"}) {
+            const auto before = rights;
+            rights[right] = "<plist>OPDUnlockPlugin:pin</plist>";
+            CHECK(state() == AuthDbState::UsesPlugin, right);
+            rights[right] = "";
+            CHECK(state() == AuthDbState::Unknown, right);
+            rights.erase(right);
+            CHECK(state() == AuthDbState::Unknown, right);
+            rights = before;
+        }
+    }
+    {
         FakeTablet t;
         CHECK(installPlugin(t.steps(), err) && t.live == 2 && t.staged == 0, "install");
         CHECK(!t.authDbNamesPlugin, "installing does not turn the PIN lock screen on");
@@ -1290,11 +1320,11 @@ static void testPluginSetup() {
     for (const bool remove : {false, true}) {
         for (const bool enabled : {false, true}) {
             for (const bool crash : {false, true}) {
-                for (int stopAt = 1; stopAt <= 4; ++stopAt) {
+                for (int stopAt = 1; stopAt <= 5; ++stopAt) {
                     FakeTablet t;
                     t.live = 1;
                     t.secrets = true;
-                    t.authDbNamesPlugin = enabled;
+                    t.setEnabled(enabled);
                     t.stopAt = stopAt;
                     t.crash = crash;
                     bool ok = false, lost = false;
@@ -1316,7 +1346,13 @@ static void testPluginSetup() {
     {
         FakeTablet t;
         t.live = 1;
-        t.authDbNamesPlugin = true;
+        t.authDbOnDiskNamesPlugin = true; // turned off a moment ago
+        CHECK(removePlugin(t.steps(), err) && !t.wasEverLockedOut, "stock rights that are not on the disk yet");
+    }
+    {
+        FakeTablet t;
+        t.live = 1;
+        t.setEnabled(true);
         t.authDbReadable = false;
         CHECK(!removePlugin(t.steps(), err) && t.live == 1, "unreadable login rights are not taken for stock ones");
 
@@ -1326,17 +1362,54 @@ static void testPluginSetup() {
         s.restoreAuthDb = [](std::string &) { return true; };
         CHECK(!removePlugin(s, err) && t.live == 1, "the restore is read back");
     }
+    ++gPassed;
+}
+
+static void testLoginRepair() {
+    std::string err;
+    bool changed = false;
     {
         FakeTablet t; // the plugin was deleted by hand
-        t.authDbNamesPlugin = true;
+        t.setEnabled(true);
         t.authDbReadable = false;
-        CHECK(!repairLogin(t.steps(), err), "tried again while the login rights cannot be read");
+        CHECK(!repairLogin(t.steps(), changed, err) && !changed, "tried again while the login rights cannot be read");
         t.authDbReadable = true;
-        CHECK(repairLogin(t.steps(), err) && !t.authDbNamesPlugin, "stock login window restored");
-        t.live = 1;
-        t.authDbNamesPlugin = true;
-        CHECK(repairLogin(t.steps(), err) && t.authDbNamesPlugin, "a working PIN lock screen stays on");
+        CHECK(repairLogin(t.steps(), changed, err) && !t.authDbNamesPlugin && changed, "stock login window restored");
+        changed = false;
+        CHECK(repairLogin(t.steps(), changed, err) && !changed, "nothing to repair without the plugin");
     }
+    {
+        FakeTablet t;
+        t.live = 1;
+        t.setEnabled(true);
+        CHECK(repairLogin(t.steps(), changed, err) && t.authDbNamesPlugin && t.step == 0 && !changed, "a working PIN lock screen stays on");
+        PluginSteps s = t.steps();
+        s.health = [] { return PluginHealth::Unknown; };
+        CHECK(!repairLogin(s, changed, err) && t.step == 0 && !changed, "a check that is not possible yet turns nothing off");
+        t.damaged = true;
+        CHECK(repairLogin(t.steps(), changed, err) && t.live == 2 && t.authDbNamesPlugin && changed, "replaced by the packaged plugin");
+    }
+    {
+        FakeTablet t;
+        t.live = 1;
+        t.damaged = true;
+        t.setEnabled(true);
+        t.stopAt = 1; // the packaged plugin cannot be used either
+        changed = false;
+        CHECK(repairLogin(t.steps(), changed, err) && !t.authDbNamesPlugin && !t.authDbOnDiskNamesPlugin && changed, "back to the stock login window");
+        FakeTablet off;
+        off.live = 1;
+        off.damaged = true;
+        changed = false;
+        CHECK(repairLogin(off.steps(), changed, err) && off.live == 1 && !changed, "a damaged plugin that is not in use");
+    }
+    CHECK(pluginUsable(PluginHealth::Good, err), "turning on");
+    for (const PluginHealth h : {PluginHealth::Missing, PluginHealth::Damaged, PluginHealth::Unknown}) {
+        err.clear();
+        CHECK(!pluginUsable(h, err) && !err.empty(), "not turned on with a plugin macOS may not load");
+    }
+    CHECK(shouldReloadLoginWindow(true, true), "the login window still waits for the plugin");
+    CHECK(!shouldReloadLoginWindow(true, false) && !shouldReloadLoginWindow(false, true), "nobody is logged out");
     ++gPassed;
 }
 
@@ -1356,12 +1429,13 @@ int main() {
     testLoginPasswordChange();
     testPeerTrust();
     testPluginSetup();
+    testLoginRepair();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/15 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + PluginSetup + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/16 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + PluginSetup + LoginRepair + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

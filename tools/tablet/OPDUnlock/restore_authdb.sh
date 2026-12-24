@@ -86,10 +86,7 @@ START_MS=$(perl -MTime::HiRes=time -e 'printf "%.0f\n", time()*1000')
 CONSOLE_BAK="$BACKUP_DIR/system.login.console.plist"
 SCREENSAVER_BAK="$BACKUP_DIR/system.login.screensaver.plist"
 
-if [ ! -f "$CONSOLE_BAK" ] || [ ! -f "$SCREENSAVER_BAK" ]; then
-  echo "FAIL: missing AuthorizationDB backup files in $BACKUP_DIR" >&2
-  exit 1
-fi
+CTL="/usr/local/bin/opd-unlock-ctl"
 
 normalize_plist_sha256() {
   local src="$1"
@@ -126,8 +123,18 @@ restore_one() {
   echo "OK: restored $right (normalized SHA256=$got_sha)"
 }
 
-restore_one "system.login.console" "$CONSOLE_BAK"
-restore_one "system.login.screensaver" "$SCREENSAVER_BAK"
+if [ -f "$CONSOLE_BAK" ] && [ -f "$SCREENSAVER_BAK" ]; then
+  restore_one "system.login.console" "$CONSOLE_BAK"
+  restore_one "system.login.screensaver" "$SCREENSAVER_BAK"
+elif [ -x "$CTL" ] && "$CTL" disable-authdb; then
+  # Without a backup it takes the plugin out of the current login rights.
+  echo "OK: restored the login rights without the backup files in $BACKUP_DIR"
+else
+  echo "FAIL: missing AuthorizationDB backup files in $BACKUP_DIR" >&2
+  exit 1
+fi
+# The restored rights have to be on the disk before the plugin is deleted.
+/bin/sync
 
 if [ "$KEEP_PLUGIN" -eq 0 ]; then
   rm -rf "$PLUGIN_DIR/OPDUnlockPlugin.bundle" "$PLUGIN_DIR/OPDUnlockProbe.bundle"

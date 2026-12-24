@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/stdio.h>
 #include <sys/sysctl.h>
@@ -29,6 +30,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -59,6 +61,8 @@ static constexpr const char *kPluginBundle        = "/Library/Security/SecurityA
 static constexpr const char *kPackagedPlugin      = "/Library/Application Support/org.unixnu.OPDUnlock/plugin/OPDUnlockPlugin.bundle";
 static constexpr const char *kConfirmedUiPath     = "/Library/Application Support/org.unixnu.OPDUnlock/confirmed_control_center";
 static constexpr const char *kPluginMechanism     = "OPDUnlockPlugin:pin";
+static constexpr const char *kSetupLockPath       = "/Library/Application Support/org.unixnu.OPDUnlock/setup.lock";
+static constexpr const char *kAuthDbPath          = "/var/db/auth.db"; // where authd keeps the login rights
 
 inline std::string getHardwareUuid() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
@@ -428,18 +432,17 @@ inline bool isAuthDbEnabled() {
     }
 }
 
-// Any mention of the plugin counts, in either right.
+inline bool readRight(const char *right, std::string &xml) {
+    return runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @(right)], nil, &xml);
+}
+
+inline bool writeRight(const char *right, const std::string &xml) {
+    return runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @(right)],
+                   [NSData dataWithBytes:xml.data() length:xml.size()], nil);
+}
+
 inline opd_unlock::AuthDbState readAuthDbState() {
-    bool named = false;
-    for (NSString *right in @[@"system.login.console", @"system.login.screensaver"]) {
-        std::string xml;
-        if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", right], nil, &xml) ||
-            xml.find("<plist") == std::string::npos) {
-            return opd_unlock::AuthDbState::Unknown;
-        }
-        named = named || xml.find("OPDUnlockPlugin:") != std::string::npos;
-    }
-    return named ? opd_unlock::AuthDbState::UsesPlugin : opd_unlock::AuthDbState::Stock;
+    return opd_unlock::authDbStateFrom(readRight);
 }
 
 inline bool getAutoLoginUser(std::string &outUser) {
@@ -714,20 +717,17 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
 
 inline bool isPluginBundle(const std::string &path) {
     struct stat st = {};
-    return stat((path + "/Contents/MacOS/OPDUnlockPlugin").c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+    return stat((path + "/Contents/MacOS/OPDUnlockPlugin").c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
            (st.st_mode & S_IXUSR) && access((path + "/Contents/Info.plist").c_str(), R_OK) == 0;
 }
 
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
-        // Safety check: refuse to enable if plugin bundle or backup is missing or no vault slot is enabled
-        if (!isPluginBundle(kPluginBundle)) {
-            errMsg = "OPDUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
-            return false;
-        }
+        // Safety check: refuse to enable if macOS could not load the plugin, the backup is missing or no vault slot is enabled
+        if (!opd_unlock::pluginUsable(pluginHealth(kPluginBundle), errMsg)) return false;
         opd_unlock::VaultEnvelope env;
         if (!loadVault(env) || (!env.pinSlot.enabled && !env.patternSlot.enabled)) {
-            errMsg = "No PIN or pattern configured in vault";
+            errMsg = "no_secret: no PIN or pattern configured in vault";
             return false;
         }
 
@@ -739,14 +739,14 @@ inline bool enableAuthDb(std::string &errMsg) {
         if (!ensureAuthDbBackupDir(backupErr) ||
             !ensureAuthDbBackup("system.login.console", consoleBak.c_str(), backupErr) ||
             !ensureAuthDbBackup("system.login.screensaver", screensaverBak.c_str(), backupErr)) {
-            errMsg = backupErr;
+            errMsg = "backup_failed: " + backupErr;
             return false;
         }
 
         NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
         NSData *bakData = [NSData dataWithContentsOfFile:bakPath];
         if (!bakData) {
-            errMsg = "Missing backup system.login.console.plist after auto-backup";
+            errMsg = "backup_failed: missing backup system.login.console.plist after auto-backup";
             return false;
         }
 
@@ -757,19 +757,19 @@ inline bool enableAuthDb(std::string &errMsg) {
                           format:nil
                            error:&err];
         if (![plist isKindOfClass:[NSMutableDictionary class]]) {
-            errMsg = "Failed to parse backup system.login.console.plist";
+            errMsg = "backup_failed: failed to parse backup system.login.console.plist";
             return false;
         }
         NSMutableArray *mechs = plist[@"mechanisms"];
         if (![mechs isKindOfClass:[NSMutableArray class]]) {
-            errMsg = "Invalid mechanisms array in backup";
+            errMsg = "backup_failed: invalid mechanisms array in backup";
             return false;
         }
 
         // Replace loginwindow:login with OPDUnlockPlugin:pin
         NSUInteger idx = [mechs indexOfObject:@"loginwindow:login"];
         if (idx == NSNotFound) {
-            errMsg = "loginwindow:login not found in backup mechanisms";
+            errMsg = "backup_failed: loginwindow:login not found in backup mechanisms";
             return false;
         }
         [mechs replaceObjectAtIndex:idx withObject:@(kPluginMechanism)];
@@ -779,43 +779,138 @@ inline bool enableAuthDb(std::string &errMsg) {
                                                                 options:0
                                                                   error:&err];
         if (!xml) {
-            errMsg = "Failed to serialize modified system.login.console plist";
+            errMsg = "backup_failed: failed to serialize modified system.login.console plist";
             return false;
         }
         if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.console"], xml, nil)) {
-            errMsg = "security authorizationdb write system.login.console failed";
+            errMsg = "rights_write: security authorizationdb write system.login.console failed";
             return false;
         }
         // Disable AutoLogin so cold boot lands on our PIN/Pattern screen
         setAutoLogin(false);
-        return isAuthDbEnabled();
+        if (isAuthDbEnabled()) return true;
+        errMsg = "rights_unchanged: system.login.console does not name the plugin after the change";
+        return false;
     }
 }
 
-inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
+inline NSMutableDictionary *parseRight(const std::string &xml) {
+    id plist = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:xml.data() length:xml.size()]
+                                                         options:NSPropertyListMutableContainersAndLeaves format:nil error:nil];
+    return [plist isKindOfClass:NSMutableDictionary.class] ? plist : nil;
+}
+
+// The text that puts one login right back to stock: its backup when there is a usable one. Otherwise `current` with the
+// one replacement of enableAuthDb() reversed. Empty when neither is possible.
+inline std::string stockRight(const std::string &backup, const std::string &current) {
     @autoreleasepool {
-        NSString *bakConsole = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
-        NSString *bakSS = [NSString stringWithFormat:@"%s/system.login.screensaver.plist", kBackupDir];
-        NSData *cData = [NSData dataWithContentsOfFile:bakConsole];
-        NSData *sData = [NSData dataWithContentsOfFile:bakSS];
-        if (!cData || !sData) {
-            errMsg = "Missing AuthDB backup plists";
-            return false;
+        if (parseRight(backup) && backup.find("OPDUnlockPlugin:") == std::string::npos) return backup;
+        NSMutableDictionary *right = parseRight(current);
+        if (!right || current.find("OPDUnlockPlugin:") == std::string::npos) return right ? current : "";
+        NSMutableArray *mechs = right[@"mechanisms"];
+        if (![mechs isKindOfClass:NSMutableArray.class]) return "";
+        const NSUInteger at = [mechs indexOfObject:@(kPluginMechanism)];
+        if (at == NSNotFound) return "";
+        if ([mechs containsObject:@"loginwindow:login"]) {
+            [mechs removeObjectAtIndex:at];
+        } else {
+            mechs[at] = @"loginwindow:login";
         }
-        if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.console"], cData, nil)) {
-            errMsg = "Failed to restore system.login.console";
-            return false;
-        }
-        if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.screensaver"], sData, nil)) {
-            errMsg = "Failed to restore system.login.screensaver";
-            return false;
-        }
-        if (reenableAutoLogin) {
-            setAutoLogin(true, "macos");
-        }
-        return !isAuthDbEnabled();
+        NSData *xml = [NSPropertyListSerialization dataWithPropertyList:right format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        std::string out(static_cast<const char *>(xml.bytes), xml.length);
+        return out.find("OPDUnlockPlugin:") == std::string::npos ? out : "";
     }
 }
+
+struct RightsAccess {
+    std::function<bool(const char *right, std::string &xml)>       read       = readRight;
+    std::function<bool(const char *right, const std::string &xml)> write      = writeRight;
+    std::function<void(const char *right, std::string &xml)>       readBackup = [](const char *right, std::string &xml) {
+        (void)readTextFile((std::string(kBackupDir) + "/" + right + ".plist").c_str(), xml);
+    };
+};
+
+inline bool restoreLoginRights(std::string &err, const RightsAccess &access = {}) {
+    for (const char *right : {"system.login.console", "system.login.screensaver"}) {
+        std::string backup, current;
+        access.readBackup(right, backup);
+        (void)access.read(right, current);
+        const std::string stock = stockRight(backup, current);
+        if (stock.empty()) {
+            err = std::string("backup_missing: no backup of ") + right + ", and the current right cannot be converted";
+            return false;
+        }
+        if (stock != current && !access.write(right, stock)) {
+            err = std::string("rights_write: failed to restore ") + right;
+            return false;
+        }
+    }
+    if (opd_unlock::authDbStateFrom(access.read) == opd_unlock::AuthDbState::Stock) return true;
+    err = "rights_unchanged: the login rights are not back to stock after the restore";
+    return false;
+}
+
+inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
+    if (!restoreLoginRights(errMsg)) return false;
+    if (reenableAutoLogin) setAutoLogin(true, "macos");
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Writing to the disk
+// -----------------------------------------------------------------------------
+// fsync() hands the data to the drive; F_FULLFSYNC also makes the drive write out everything it was given so far.
+inline bool syncPath(const std::string &path, bool full) {
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = full ? fcntl(fd, F_FULLFSYNC) == 0 : fsync(fd) == 0;
+    const int saved = errno;
+    close(fd);
+    errno = saved;
+    return ok;
+}
+
+// authd commits to a write-ahead log and need not wait for the disk, so a change it reports can still be lost.
+inline bool persistAuthDb(std::string &err, const std::string &db = kAuthDbPath,
+                          const std::function<bool(const std::string &, bool)> &sync = syncPath) {
+    const std::string wal = db + "-wal";
+    const bool ok = (sync(wal, false) || errno == ENOENT) && sync(std::filesystem::path(db).parent_path(), false) &&
+                    sync(db, true);
+    if (!ok) err = "not_saved: writing the login rights to the disk failed: " + std::string(std::strerror(errno));
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// One installation, removal or change of the login rights at a time, across opd-unlockd and opd-unlock-ctl
+// -----------------------------------------------------------------------------
+class SetupLock {
+public:
+    explicit SetupLock(std::string &err, const char *path = kSetupLockPath, double timeoutSec = 20.0) {
+        fd_ = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd_ < 0) {
+            err = std::string("setup_lock: opening ") + path + " failed: " + std::strerror(errno);
+            return;
+        }
+        for (double waited = 0.0;; waited += 0.1) {
+            if (flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
+            if (errno != EINTR && (errno != EWOULDBLOCK || waited >= timeoutSec)) break;
+            usleep(100000);
+        }
+        err = "setup_busy: another installation, removal or change of the login rights is running";
+        close(fd_);
+        fd_ = -1;
+    }
+    ~SetupLock() {
+        if (fd_ >= 0) close(fd_);
+    }
+    SetupLock(const SetupLock &) = delete;
+    SetupLock &operator=(const SetupLock &) = delete;
+
+    explicit operator bool() const { return fd_ >= 0; }
+
+private:
+    int fd_ = -1;
+};
 
 // -----------------------------------------------------------------------------
 // OPDUnlockPlugin.bundle (optional PIN and pattern lock screen)
@@ -828,6 +923,7 @@ struct PluginPaths {
     std::string retired  = std::string(kBaseDir) + "/OPDUnlockPlugin.retired";
     uid_t       uid      = 0;
     gid_t       gid      = 0;
+    std::function<bool(const std::string &path, bool full)> sync = syncPath;
 };
 
 inline bool removeTree(const std::string &path) {
@@ -839,12 +935,12 @@ inline bool removeTree(const std::string &path) {
 // `requirement` is what the copy has to satisfy. The packaged plugin sits in a directory only root can write to.
 inline bool stagePlugin(const PluginPaths &p, const std::string &requirement, std::string &err) {
     if (!isPluginBundle(p.packaged)) {
-        err = "the package of opd-unlockd does not contain the plugin";
+        err = "not_packaged: the package of opd-unlockd does not contain the plugin";
         return false;
     }
     if (!removeTree(p.staged) ||
         copyfile(p.packaged.c_str(), p.staged.c_str(), nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW) != 0) {
-        err = std::string("copying the plugin failed: ") + std::strerror(errno);
+        err = std::string("copy_failed: copying the plugin failed: ") + std::strerror(errno);
         return false;
     }
     std::error_code ec;
@@ -859,26 +955,44 @@ inline bool stagePlugin(const PluginPaths &p, const std::string &requirement, st
              lchown(item.c_str(), p.uid, p.gid) == 0 && chmod(item.c_str(), 0755) == 0;
     }
     if (!ok) {
-        err = "setting the owner of the plugin failed";
+        err = "copy_failed: setting the owner of the plugin failed";
+        return false;
+    }
+    // Before the check, so that what is checked and later put in place is what a power loss leaves behind.
+    for (const std::string &item : items) ok = ok && p.sync(item, false);
+    if (!ok || !p.sync(p.staged, true)) {
+        err = std::string("not_saved: writing the plugin to the disk failed: ") + std::strerror(errno);
         return false;
     }
     if (!isPluginBundle(p.staged) || storedCodeHash(p.staged, requirement).empty()) {
-        err = "the signature of the plugin does not match opd-unlockd";
+        err = "bad_signature: the signature of the plugin does not match opd-unlockd";
         return false;
     }
     return true;
+}
+
+inline bool syncPluginDirs(const PluginPaths &p) {
+    return p.sync(std::filesystem::path(p.staged).parent_path(), false) &&
+           p.sync(std::filesystem::path(p.live).parent_path(), true);
 }
 
 inline bool publishPlugin(const PluginPaths &p, std::string &err) {
     const std::string dir = std::filesystem::path(p.live).parent_path();
     struct stat st = {};
     if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
-        err = "creating " + dir + " failed: " + std::strerror(errno);
+        err = "place_failed: creating " + dir + " failed: " + std::strerror(errno);
         return false;
     }
     const bool replace = lstat(p.live.c_str(), &st) == 0;
     if (renamex_np(p.staged.c_str(), p.live.c_str(), replace ? RENAME_SWAP : RENAME_EXCL) != 0) {
-        err = std::string("putting the plugin in place failed: ") + std::strerror(errno);
+        err = std::string("place_failed: putting the plugin in place failed: ") + std::strerror(errno);
+        return false;
+    }
+    // The caller deletes the replaced plugin next, so the rename has to be on the disk first.
+    if (!syncPluginDirs(p)) {
+        err = std::string("not_saved: writing the plugin folder to the disk failed: ") + std::strerror(errno);
+        (void)(replace ? renamex_np(p.staged.c_str(), p.live.c_str(), RENAME_SWAP)
+                       : renamex_np(p.live.c_str(), p.staged.c_str(), RENAME_EXCL));
         return false;
     }
     return true;
@@ -886,7 +1000,7 @@ inline bool publishPlugin(const PluginPaths &p, std::string &err) {
 
 inline bool retirePlugin(const PluginPaths &p, std::string &err) {
     if (!removeTree(p.retired) || (rename(p.live.c_str(), p.retired.c_str()) != 0 && errno != ENOENT)) {
-        err = std::string("taking the plugin out of place failed: ") + std::strerror(errno);
+        err = std::string("place_failed: taking the plugin out of place failed: ") + std::strerror(errno);
         return false;
     }
     (void)removeTree(p.retired); // out of reach of macOS either way; the next removal tries again
@@ -901,14 +1015,15 @@ inline opd_unlock::PluginSteps pluginSteps(const std::string &team, const Plugin
     s.stage = [p, req](std::string &err) { return stagePlugin(p, req, err); };
     s.publish = [p](std::string &err) { return publishPlugin(p, err); };
     s.discardStaged = [p] { (void)removeTree(p.staged); };
-    s.isInstalled = [p] { return isPluginBundle(p.live); };
+    s.health = [p] { return pluginHealth(p.live); };
     s.readAuthDb = readAuthDbState;
-    s.restoreAuthDb = [](std::string &err) { return disableAuthDb(false, err); };
+    s.restoreAuthDb = [](std::string &err) { return restoreLoginRights(err); };
+    s.persistAuthDb = [](std::string &err) { return persistAuthDb(err); };
     s.retire = [p](std::string &err) { return retirePlugin(p, err); };
     s.forgetSecrets = [](std::string &err) {
         for (const char *path : {kVaultPath, kLockoutPath}) {
             if (unlink(path) != 0 && errno != ENOENT) {
-                err = std::string("deleting ") + path + " failed: " + std::strerror(errno);
+                err = std::string("secrets_left: deleting ") + path + " failed: " + std::strerror(errno);
                 return false;
             }
         }

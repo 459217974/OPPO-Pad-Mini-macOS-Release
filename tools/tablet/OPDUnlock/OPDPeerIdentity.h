@@ -6,7 +6,9 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <bsm/libbsm.h>
+#include <cerrno>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <cstring>
 #include <mutex>
@@ -14,6 +16,7 @@
 #include <vector>
 
 #include "OPDPeerTrust.h"
+#include "OPDPluginSetup.h"
 #include "OPDUnlockCore.h"
 
 namespace opd_unlock_sys {
@@ -140,6 +143,46 @@ inline std::string storedCodeHash(const std::string &path, const std::string &re
         if (code) CFRelease(code);
         CFRelease(req);
         return hash;
+    }
+}
+
+// Whether the plugin at `path` is complete and as it was signed, by whomever. Only a definite answer about the plugin
+// itself counts as damage: the check can also fail because a service it needs is not up yet.
+inline opd_unlock::PluginHealth pluginHealth(const std::string &path) {
+    using opd_unlock::PluginHealth;
+    struct stat st = {};
+    if (lstat(path.c_str(), &st) != 0) return errno == ENOENT || errno == ENOTDIR ? PluginHealth::Missing : PluginHealth::Unknown;
+    for (const char *file : {"/Contents/MacOS/OPDUnlockPlugin", "/Contents/Info.plist"}) {
+        if (stat((path + file).c_str(), &st) != 0) {
+            return errno == ENOENT || errno == ENOTDIR ? PluginHealth::Damaged : PluginHealth::Unknown;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size == 0) return PluginHealth::Damaged;
+    }
+    @autoreleasepool {
+        SecStaticCodeRef code = nullptr;
+        OSStatus rc = SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:@(path.c_str())], kSecCSDefaultFlags, &code);
+        if (rc == errSecSuccess) rc = SecStaticCodeCheckValidity(code, kSecCSStrictValidate | kSecCSCheckAllArchitectures, nullptr);
+        if (code) CFRelease(code);
+        switch (rc) {
+        case errSecSuccess: return PluginHealth::Good;
+        case errSecCSUnsigned:
+        case errSecCSSignatureFailed:
+        case errSecCSSignatureInvalid:
+        case errSecCSBadBundleFormat:
+        case errSecCSBadDictionaryFormat:
+        case errSecCSResourceDirectoryFailed:
+        case errSecCSBadMainExecutable:
+        case errSecCSBadObjectFormat:
+        case errSecCSBadResource:
+        case errSecCSInfoPlistFailed:
+        case errSecCSNoMainExecutable:
+        case errSecCSResourcesInvalid:
+        case errSecCSResourcesNotFound:
+        case errSecCSResourcesNotSealed:
+        case errSecCSUnsealedAppRoot:
+        case errSecCSUnsealedFrameworkRoot: return PluginHealth::Damaged;
+        default: return PluginHealth::Unknown;
+        }
     }
 }
 

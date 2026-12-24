@@ -807,7 +807,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         const bool install = cmd == "install_plugin";
         const PluginSteps steps = pluginSteps(daemonTeam());
         std::string err;
-        const bool ok = install ? installPlugin(steps, err) : removePlugin(steps, err);
+        const SetupLock setup(err);
+        const bool ok = setup && (install ? installPlugin(steps, err) : removePlugin(steps, err));
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s ok=%d %{public}s", cmd.c_str(), (int)ok, err.c_str());
         return ok ? buildStatusJson(peer) : errJson(cmd + "_failed", err);
     }
@@ -984,7 +985,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(pass);
         }
         std::string err;
-        if (!enableAuthDb(err)) return errJson("enable_authdb_failed", err);
+        const SetupLock setup(err);
+        if (!setup || !enableAuthDb(err)) return errJson("enable_authdb_failed", err);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] enable_authdb OK");
         return buildStatusJson(peer);
     }
@@ -996,7 +998,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("unauthorized");
         }
         std::string err;
-        if (!disableAuthDb(reAuto, err)) return errJson("disable_authdb_failed", err);
+        const SetupLock setup(err);
+        if (!setup || !disableAuthDb(reAuto, err)) return errJson("disable_authdb_failed", err);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] disable_authdb OK (autoLogin=%d)", (int)reAuto);
         return buildStatusJson(peer);
     }
@@ -1095,16 +1098,36 @@ void restorePowerPrefs() {
     }
 }
 
-// Restores the stock login window if the plugin it names is gone. authd may not answer yet, so that is tried again for
-// two minutes.
+// Makes the login window ask for the login rights again. Only the login window itself runs as root; the loginwindow
+// process of a logged-in user runs as that user.
+void reloadLoginWindow() {
+    uid_t uid = 0;
+    NSString *user = CFBridgingRelease(SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr));
+    if (!shouldReloadLoginWindow(true, isConsoleAtLoginWindow(user != nil, uid, user ? user.UTF8String : ""))) return;
+    (void)runTask(@"/usr/bin/killall", @[@"-KILL", @"-u", @"_securityagent", @"SecurityAgent"], nil, nullptr);
+    const bool ok = runTask(@"/usr/bin/killall", @[@"-HUP", @"-u", @"root", @"loginwindow"], nil, nullptr);
+    os_log(OS_LOG_DEFAULT, "[opd-unlockd] login window reloaded ok=%d", (int)ok);
+}
+
+// Repairs a login window whose plugin is gone or damaged. authd and the signature check may not work yet, so that is
+// tried again for two minutes.
 void repairLoginAtStartup() {
     const PluginSteps steps = pluginSteps(daemonTeam());
     std::string err;
-    bool ok = false;
+    bool ok = false, reloaded = false;
     for (int round = 0; round < 60 && gRunning && !ok; ++round) {
         if (round > 0) std::this_thread::sleep_for(std::chrono::seconds(2));
-        std::lock_guard<std::mutex> lock(gStateMutex);
-        ok = repairLogin(steps, err);
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            const SetupLock setup(err);
+            ok = setup && repairLogin(steps, changed, err);
+        }
+        if (changed) os_log(OS_LOG_DEFAULT, "[opd-unlockd] login repaired after a missing or damaged plugin");
+        if (changed && !reloaded) {
+            reloadLoginWindow();
+            reloaded = true;
+        }
     }
     if (!ok) os_log_error(OS_LOG_DEFAULT, "[opd-unlockd] startup login repair failed: %{public}s", err.c_str());
 }

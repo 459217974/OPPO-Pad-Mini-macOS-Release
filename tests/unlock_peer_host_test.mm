@@ -9,7 +9,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <libproc.h>
+#include <map>
+#include <set>
 #include <spawn.h>
 #include <string>
 #include <sys/wait.h>
@@ -226,9 +229,9 @@ static void testPluginFiles() {
     const PluginSteps steps = pluginSteps("", p);
     std::string err;
 
-    assert(!installPlugin(steps, err) && !steps.isInstalled()); // nothing packaged
+    assert(!installPlugin(steps, err) && steps.health() == PluginHealth::Missing); // nothing packaged
     const std::string v1 = makePlugin(p.packaged, "1");
-    assert(!v1.empty() && installPlugin(steps, err) && steps.isInstalled() && liveHash() == v1);
+    assert(!v1.empty() && installPlugin(steps, err) && steps.health() == PluginHealth::Good && liveHash() == v1);
     assert(!fs::exists(p.staged) && fs::exists(p.packaged));
 
     const std::string v2 = makePlugin(p.packaged, "2");
@@ -246,13 +249,148 @@ static void testPluginFiles() {
     fs::create_symlink("/etc/hosts", p.packaged + "/Contents/Info.plist");
     assert(!installPlugin(steps, err) && liveHash() == v2);
 
+    // Every file is on the disk before the plugin gets into place, and the change of place before the old one is deleted.
+    makePlugin(p.packaged, "6");
+    const std::string v6 = storedCodeHash(p.packaged, std::string("identifier \"") + kPluginId + "\"");
+    std::set<std::string> synced;
+    bool fullBefore = false, fullAfter = false;
+    PluginPaths watched = p;
+    watched.sync = [&](const std::string &path, bool full) {
+        if (liveHash() == v2) {
+            synced.insert(path);
+            fullBefore = fullBefore || full;
+        } else {
+            assert(liveHash() == v6 && fs::exists(p.staged)); // the old plugin is still there
+            fullAfter = fullAfter || full;
+        }
+        return syncPath(path, full);
+    };
+    assert(installPlugin(pluginSteps("", watched), err) && liveHash() == v6 && fullBefore && fullAfter);
+    size_t files = 1;
+    for (const auto &item : fs::recursive_directory_iterator(p.live)) {
+        assert(synced.count(p.staged + item.path().string().substr(p.live.size())) == 1);
+        ++files;
+    }
+    assert(files >= 6 && synced.count(p.staged) == 1);
+    // A disk that does not take the data leaves the plugin as it is, also when that shows after the rename.
+    makePlugin(p.packaged, "7");
+    for (const bool afterwards : {false, true}) {
+        watched.sync = [&](const std::string &, bool) { return afterwards && liveHash() == v6; };
+        err.clear();
+        assert(!installPlugin(pluginSteps("", watched), err) && err.rfind("not_saved:", 0) == 0);
+        assert(liveHash() == v6 && !fs::exists(p.staged));
+    }
+    PluginPaths fresh = watched;
+    fresh.live = gDir + "/OtherPlugins/OPDUnlockPlugin.bundle";
+    fresh.sync = [&](const std::string &, bool) { return !fs::exists(fresh.live); };
+    assert(!installPlugin(pluginSteps("", fresh), err) && !fs::exists(fresh.live) && !fs::exists(p.staged));
+
+    // Damage is told apart from a plugin that is not there.
+    const std::string binary = p.live + "/Contents/MacOS/OPDUnlockPlugin", plist = p.live + "/Contents/Info.plist";
+    fs::copy(p.live, gDir + "/good", fs::copy_options::recursive);
+    const auto damagedBy = [&](const std::function<void()> &damage) {
+        fs::remove_all(p.live);
+        fs::copy(gDir + "/good", p.live, fs::copy_options::recursive);
+        assert(steps.health() == PluginHealth::Good);
+        damage();
+        return steps.health() == PluginHealth::Damaged;
+    };
+    assert(damagedBy([&] { fs::resize_file(binary, 0); fs::resize_file(plist, 0); }) && !isPluginBundle(p.live));
+    assert(damagedBy([&] { fs::resize_file(binary, fs::file_size(binary) / 2); }));
+    assert(damagedBy([&] {
+        std::fstream f(binary, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(static_cast<std::streamoff>(fs::file_size(binary) / 4));
+        f.write("damaged", 7);
+    }));
+    assert(damagedBy([&] { std::ofstream(plist, std::ios::app) << " "; }));
+    assert(damagedBy([&] { fs::remove(plist); }));
+    assert(damagedBy([&] { fs::remove_all(p.live + "/Contents/_CodeSignature"); }));
+    makePlugin(p.packaged, "8");
+    assert(installPlugin(steps, err) && steps.health() == PluginHealth::Good);
+    const std::string v8 = liveHash();
+
     // A folder that cannot be written to keeps the plugin whole.
     const std::string dir = fs::path(p.live).parent_path();
     assert(chmod(dir.c_str(), 0555) == 0);
-    assert(!steps.retire(err) && liveHash() == v2);
+    assert(!steps.retire(err) && liveHash() == v8);
     assert(chmod(dir.c_str(), 0755) == 0);
     assert(steps.retire(err) && !fs::exists(p.live) && !fs::exists(p.retired));
     assert(steps.retire(err)); // nothing to take away
+}
+
+static void testLoginRights() {
+    const auto right = [](const std::string &mechs) {
+        return "<plist version=\"1.0\"><dict><key>class</key><string>evaluate-mechanisms</string><key>mechanisms</key><array>"
+               "<string>builtin:prelogin</string>" + mechs + "<string>builtin:login-begin</string></array></dict></plist>";
+    };
+    const std::string stock = right("<string>loginwindow:login</string>");
+    const std::string pin = right("<string>OPDUnlockPlugin:pin</string>");
+    const std::string saver = "<plist version=\"1.0\"><dict><key>rule</key><array><string>use-login-window-ui</string></array></dict></plist>";
+    std::map<std::string, std::string> rights, backups;
+    bool accepts = true;
+    const RightsAccess access = {
+        [&](const char *name, std::string &xml) { xml = rights[name]; return !xml.empty(); },
+        [&](const char *name, const std::string &xml) { if (accepts) rights[name] = xml; return true; },
+        [&](const char *name, std::string &xml) { xml = backups[name]; },
+    };
+    const auto mechanisms = [&] { return (NSArray *)parseRight(rights["system.login.console"])[@"mechanisms"]; };
+    NSArray *const wanted = @[@"builtin:prelogin", @"loginwindow:login", @"builtin:login-begin"];
+    std::string err;
+
+    rights = {{"system.login.console", pin}, {"system.login.screensaver", saver}};
+    backups = {{"system.login.console", stock}, {"system.login.screensaver", saver}};
+    assert(restoreLoginRights(err, access) && rights["system.login.console"] == stock);
+
+    // Without a usable backup only the plugin is taken out of the current right.
+    for (const std::string &backup : {std::string(), std::string("half a pl"), pin}) {
+        rights["system.login.console"] = pin;
+        backups = {{"system.login.console", backup}};
+        assert(restoreLoginRights(err, access) && [mechanisms() isEqual:wanted] && rights["system.login.screensaver"] == saver);
+    }
+    rights["system.login.console"] = right("<string>loginwindow:login</string><string>OPDUnlockPlugin:pin</string>");
+    assert(restoreLoginRights(err, access) && [mechanisms() isEqual:wanted]);
+
+    rights["system.login.console"] = right("<string>OPDUnlockPlugin:other</string>");
+    assert(!restoreLoginRights(err, access) && err.rfind("backup_missing:", 0) == 0);
+    rights["system.login.console"] = "";
+    assert(!restoreLoginRights(err, access));
+    rights["system.login.console"] = pin;
+    accepts = false;
+    assert(!restoreLoginRights(err, access) && err.rfind("rights_unchanged:", 0) == 0);
+}
+
+static void testPersistAuthDb() {
+    const std::string db = gDir + "/auth.db";
+    std::vector<std::pair<std::string, bool>> calls;
+    std::string failing, err;
+    const auto sync = [&](const std::string &path, bool full) {
+        calls.push_back({path, full});
+        if (path == failing) { errno = EIO; return false; }
+        return syncPath(path, full);
+    };
+    assert(!persistAuthDb(err, db, sync)); // no database
+    std::ofstream(db) << "db";
+    assert(persistAuthDb(err, db, sync)); // without a log
+    std::ofstream(db + "-wal") << "log";
+    calls.clear();
+    assert(persistAuthDb(err, db, sync) && calls.size() == 3u && calls[0].first == db + "-wal" && calls.back() == std::make_pair(db, true));
+    for (const std::string &path : {db, db + "-wal", gDir}) {
+        failing = path;
+        assert(!persistAuthDb(err, db, sync) && err.rfind("not_saved:", 0) == 0);
+    }
+}
+
+static void testSetupLock() {
+    const std::string path = gDir + "/setup.lock";
+    std::string err;
+    {
+        const SetupLock first(err, path.c_str(), 0.0);
+        assert(first);
+        const SetupLock second(err, path.c_str(), 0.2);
+        assert(!second && err.rfind("setup_busy:", 0) == 0);
+    }
+    assert(SetupLock(err, path.c_str(), 0.0));
+    assert(!SetupLock(err, (gDir + "/missing/lock").c_str(), 0.0) && err.rfind("setup_lock:", 0) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -266,8 +404,11 @@ int main(int argc, char **argv) {
         gDir = tmpl;
         testCallers();
         testPluginFiles();
+        testLoginRights();
+        testPersistAuthDb();
+        testSetupLock();
         fs::remove_all(gDir);
     }
-    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec races; plugin: install, update, refuse, remove)\n");
+    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec races; plugin: install, update, disk, damage, remove; login rights; lock)\n");
     return 0;
 }
