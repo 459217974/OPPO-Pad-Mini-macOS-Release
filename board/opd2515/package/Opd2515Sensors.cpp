@@ -27,6 +27,8 @@ extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" bool opd2515_dpu_als_held(void);
+extern "C" void opd2515_backlight_sensor_switched(void);
+extern "C" int  opd2515_sensors_set_als_enable(int enable);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" bool opd2515_pm_lid(bool closed);
 extern "C" int  opd2515_buttons_is_screen_off(void);
@@ -1562,10 +1564,9 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
         const char *m = (sub[3] == ' ') ? (sub + 4) : "status";
         while (*m == ' ') ++m;
         if (strcmp(m, "on") == 0) {
-            gSns->alsState.enabled = true;
-            gSns->alsState.anchorMilliLux = -1;
+            (void)opd2515_sensors_set_als_enable(1);
         } else if (strcmp(m, "off") == 0) {
-            gSns->alsState.enabled = false;
+            (void)opd2515_sensors_set_als_enable(0);
         } else if (strncmp(m, "fake ", 5) == 0) {
             const char *p = m + 5;
             int32_t lux = 0;
@@ -1697,6 +1698,7 @@ extern "C" int opd2515_sensors_set_als_enable(int enable) {
     gSns->alsState.enabled = (enable != 0);
     if (enable != 0) gSns->alsState.anchorMilliLux = -1;
     if (gSnsLock) IOLockUnlock(gSnsLock);
+    opd2515_backlight_sensor_switched();
     return 1;
 }
 

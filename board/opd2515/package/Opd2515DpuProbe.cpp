@@ -33,6 +33,9 @@
 #include "Opd2515DpProto.h"
 
 extern "C" void opd2515_backlight_publish(int pct);
+extern "C" bool opd2515_backlight_holds_sensor(void);
+extern "C" int opd2515_backlight_wake(int pct);
+extern "C" void opd2515_backlight_stepped(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
@@ -254,7 +257,6 @@ static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
 static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
 static volatile uint64_t gManualUntil = 0;
-static volatile uint32_t gNativeDimmed = 0; // macOS has dimmed the idle screen
 static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsCur    = 120u;
@@ -780,9 +782,9 @@ void runDsiPanelSleep(bool sleepIn) {
         IOSleep(120);
         (void)dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)");
         IOSleep(20);
-        int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
-        __atomic_store_n(&gNativeDimmed, 0u, __ATOMIC_RELEASE);
+        int32_t pct = opd2515_backlight_wake(__atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED));
         if (pct < 5) pct = 55;
+        __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
         uint32_t lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
         if (lvl < 1u) lvl = 1u;
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
@@ -1275,8 +1277,7 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
 
 // The light sensor leaves the level alone for 30 s after the user sets it, and while macOS dims the screen.
 bool opd2515_dpu_als_held(void) {
-    return __atomic_load_n(&gNativeDimmed, __ATOMIC_ACQUIRE) != 0u ||
-           mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE);
+    return mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE) || opd2515_backlight_holds_sensor();
 }
 
 static void applyBacklight(int requested) {
@@ -1286,10 +1287,9 @@ static void applyBacklight(int requested) {
     launchWorker(kMaskBlSet);
 }
 
-void opd2515_dpu_native_fade_pct(int pct, int dimmed) {
-    if (opd2515_buttons_is_screen_off()) return;
-    __atomic_store_n(&gNativeDimmed, dimmed != 0 ? 1u : 0u, __ATOMIC_RELEASE);
-    if (pct != __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE)) applyBacklight(pct);
+void opd2515_dpu_native_fade_pct(int pct) {
+    if (opd2515_buttons_is_screen_off() || pct == __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE)) return;
+    applyBacklight(pct);
 }
 
 static void requestBacklight(int requested, bool manual) {
@@ -1299,11 +1299,11 @@ static void requestBacklight(int requested, bool manual) {
         uint64_t grace = 0;
         nanoseconds_to_absolutetime(30000000000ULL, &grace);
         __atomic_store_n(&gManualUntil, now + grace, __ATOMIC_RELEASE);
-        __atomic_store_n(&gNativeDimmed, 0u, __ATOMIC_RELEASE);
-    } else if (opd2515_dpu_als_held()) return;
+    } else if (now < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
     applyBacklight(requested);
 }
 void opd2515_dpu_step_backlight(int deltaPct) {
+    opd2515_backlight_stepped();
     requestBacklight(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct, true);
 }
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }

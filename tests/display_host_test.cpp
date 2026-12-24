@@ -1,4 +1,5 @@
 // Gate C real shared-source host unit test for BOE XN254 OLED / DPU 13.0 / DSI0 protocol codec.
+#include <initializer_list>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -6,28 +7,6 @@
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
 using namespace opd2515_disp;
-
-static void test_native_level() {
-    using namespace opd2515_bl;
-    NativeLevel st = {};
-    assert(!nativeRequest(st, 24u, 40u, false).manual); // first report only records macOS's level
-    assert(!nativeRequest(st, 30u, 40u, false, true).manual && st.osPct == 30u); // its first fade
-    assert(nativeRequest(st, 24u, 40u, true).manual); // the slider
-    // Idle dimming from macOS's 24% never lights the panel above the sensor's 8%
-    uint32_t live = 8u;
-    for (uint32_t r = 24u; r >= 5u; --r) {
-        const NativeResult n = nativeRequest(st, r, live, false);
-        assert(!n.manual && n.pct <= live);
-        live = n.pct;
-    }
-    assert(st.dimmed);
-    // A touch undims back to the sensor's level
-    for (uint32_t r = 6u; r <= 24u; ++r) { const NativeResult n = nativeRequest(st, r, live, true); assert(!n.manual); live = n.pct; }
-    assert(!st.dimmed && live == 8u);
-    // The user moves the slider
-    const NativeResult n = nativeRequest(st, 50u, live, true);
-    assert(n.manual && n.pct == 50u && st.osPct == 50u);
-}
 
 static void test_fps_modes_and_batches() {
     assert(findModeByHz(144u) && findModeByHz(144u)->timingId == kTimingId144Hz && findModeByHz(144u)->dcs2fVal == 0x00u);
@@ -156,9 +135,113 @@ static void testNativeBrightness() {
     }
 }
 
+// The sensor set 8% while macOS's own level is 24%.
+static opd2515_bl::NativeLevel nativeAt24() {
+    using namespace opd2515_bl;
+    NativeLevel st = {};
+    // The fade after registration only tells macOS's level, also while the user types
+    assert(!nativeRequest(st, 40u, 8u, 1000u, 0u).manual);
+    assert(nativeRequest(st, 24u, 8u, 2000u, 100u).pct == 8u && st.osPct == 24u);
+    return st;
+}
+static uint32_t dimTo5(opd2515_bl::NativeLevel &st, uint64_t nowMs) {
+    uint32_t live = 8u;
+    for (uint32_t r = 23u; r >= 5u; --r) {
+        const auto n = opd2515_bl::nativeRequest(st, r, live, nowMs, 60000u);
+        assert(!n.manual && n.pct <= live); // never above the sensor's level
+        live = n.pct;
+    }
+    assert(st.phase == opd2515_bl::NativePhase::Dimmed);
+    return live;
+}
+
+static void testNativeLevel() {
+    using namespace opd2515_bl;
+    // Idle dimming holds the sensor; input undims back to the sensor's level
+    NativeLevel st = nativeAt24();
+    uint32_t live = dimTo5(st, 100000u);
+    assert(nativeHoldsSensor(st, 130000u, 90000u));
+    assert(nativeHoldsSensor(st, 130000u, 10u)); // input just came, macOS has not answered yet
+    for (uint32_t r = 6u; r <= 24u; ++r) {
+        const auto n = nativeRequest(st, r, live, 130100u, 100u);
+        assert(!n.manual && n.pct <= 8u);
+        live = n.pct;
+    }
+    assert(live == 8u && !nativeHoldsSensor(st, 130200u, 200u));
+
+    // Keyboard, mouse and touch all shorten the idle time: lowering is the user's choice
+    st = nativeAt24();
+    for (uint32_t r = 23u; r >= 12u; --r) {
+        const auto n = nativeRequest(st, r, 8u, 100000u, 300u);
+        assert(n.manual && n.pct == r);
+        assert(!nativeHoldsSensor(st, 100000u, 300u));
+    }
+    // An unreadable idle time counts as input
+    assert(nativeRequest(st, 6u, 12u, 200000u, 0u).manual);
+
+    // The user picks a level below osPct while macOS undims: the sensor is released
+    st = nativeAt24();
+    live = dimTo5(st, 100000u);
+    (void)nativeRequest(st, 15u, live, 130100u, 100u);
+    assert(nativeHoldsSensor(st, 131000u, 1000u));
+    assert(!nativeHoldsSensor(st, 132200u, 2200u) && st.osPct == 15u);
+}
+
+static void testNativeLevelAcrossWake() {
+    using namespace opd2515_bl;
+    // Dimmed, panel off, panel on: the panel shows the sensor's level, the sensor is
+    // free, and macOS's fade back changes nothing whether or not a key woke it
+    for (const uint64_t idle : { 50u, 90000u }) {
+        NativeLevel st = nativeAt24();
+        const uint32_t live = dimTo5(st, 100000u);
+        assert(nativeWake(st, live, 200000u) == 8u);
+        assert(!nativeHoldsSensor(st, 200000u, idle));
+        for (uint32_t r = 5u; r <= 24u; ++r) {
+            const auto n = nativeRequest(st, r, 8u, 200500u, idle);
+            assert(!n.manual && n.pct == 8u && !nativeHoldsSensor(st, 200500u, idle));
+        }
+        assert(st.phase == NativePhase::Live && st.osPct == 24u);
+    }
+    // Without a fade the wait ends by itself and the slider works again
+    NativeLevel st = nativeAt24();
+    (void)nativeWake(st, 8u, 200000u);
+    assert(nativeRequest(st, 12u, 8u, 206000u, 10u).manual);
+    // A panel wake before macOS reported a level keeps the panel level
+    st = {};
+    assert(nativeWake(st, 55u, 10u) == 55u && nativeRequest(st, 24u, 55u, 20u, 0u).pct == 55u);
+
+    // The brightness buttons release the sensor and macOS's fade back does not undo them
+    st = nativeAt24();
+    (void)dimTo5(st, 100000u);
+    nativeStep(st, 130000u);
+    assert(!nativeHoldsSensor(st, 130000u, 90000u));
+    assert(nativeRequest(st, 10u, 23u, 130100u, 10u).pct == 23u);
+
+    // Switching automatic brightness ends dimming but keeps macOS's level
+    st = nativeAt24();
+    (void)dimTo5(st, 100000u);
+    nativeSensorSwitched(st);
+    assert(!nativeHoldsSensor(st, 100000u, 90000u) && st.osPct == 5u);
+    nativeFollow(st, 40u);
+    assert(nativeRequest(st, 50u, 40u, 300000u, 10u).manual);
+}
+
+static void testSerializedIdleTime() {
+    using opd2515_bl::parseSerializedInteger;
+    uint64_t v = 7u;
+    // OSNumber::serialize() writes this form (xnu libkern/c++/OSNumber.cpp)
+    assert(parseSerializedInteger("<integer size=\"64\" ID=\"0\">0x7289da22</integer>", v) && v == 0x7289da22u);
+    assert(parseSerializedInteger("<integer size=\"64\">0xffffffffffffffff</integer>", v) && v == UINT64_MAX);
+    for (const char *bad : { "", "<integer", "<integer size=\"64\">", "<integer size=\"64\">0x</integer>", "<string>0x1</string>",
+                             "<integer size=\"64\">0x1", "<integer size=\"64\">12</integer>", "<integer size=\"64\">0x11111111111111111</integer>" })
+        assert(!parseSerializedInteger(bad, v) && v == UINT64_MAX);
+}
+
 int main() {
-    test_native_level();
     testNativeBrightness();
+    testNativeLevel();
+    testNativeLevelAcrossWake();
+    testSerializedIdleTime();
     test_fps_modes_and_batches();
     test_ulps_helpers();
     testScreenOffPacing();
