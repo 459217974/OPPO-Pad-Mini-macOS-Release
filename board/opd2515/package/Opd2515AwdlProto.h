@@ -1406,4 +1406,10 @@ inline uint32_t nextAwdlHwPeer(const AwdlHwSlot *slots, uint32_t nSlots, const A
     return best;
 }
 
+// True when AWDL and the station use different primary channels inside the same 5 GHz 80 MHz block, for example awdl0 on
+// 149 and en0 on 157. An 80 MHz AWDL interface then shares its block with the station's narrower channel on the only MAC.
+inline constexpr bool awdlSharesBlock(uint32_t awdlFreqMhz, uint32_t awdlCenterMhz, uint32_t staFreqMhz, uint32_t staCenterMhz) {
+    return staFreqMhz != 0u && staFreqMhz != awdlFreqMhz && awdlCenterMhz != 0u && awdlCenterMhz == staCenterMhz;
+}
+
 } // namespace opd2515_awdl

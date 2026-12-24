@@ -4399,6 +4399,14 @@ bool wifiAwdlDeleteVdev() {
     return true;
 }
 
+// Center frequency for vdev 1, or 0 for 20 MHz. The firmware has stopped with "PCSS watchdog timeout PHY0 IU" with en0 on 5785 MHz
+// and an 80 MHz awdl0 on 5745 MHz, so AWDL uses 20 MHz when the two are on different channels of one 80 MHz block.
+uint32_t wifiAwdlCenterMhz(uint32_t freqMhz) {
+    const uint32_t center = vht80CenterFreqMhz(freqMhz);
+    const uint32_t sta = gWifi.staState >= OPD_STA_AUTH ? gWifi.connFreqMhz : 0u;
+    return opd2515_awdl::awdlSharesBlock(freqMhz, center, sta, vht80CenterFreqMhz(sta)) ? 0u : center;
+}
+
 __attribute__((noinline))
 bool wifiAwdlDoStart(uint32_t freqMhz) {
     if (!gWifi.wmiReady || !gWifi.vdevCreated) {
@@ -4520,7 +4528,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
     }
 
     // 2. Start or Restart vdev 1 on target social channel (prefer 5 GHz VHT80 per stock seq 736, fallback HT20)
-    uint32_t cfreq1 = vht80CenterFreqMhz(freqMhz);
+    uint32_t cfreq1 = wifiAwdlCenterMhz(freqMhz);
     bool tryVht80 = (cfreq1 != 0u);
     uint32_t pmode = tryVht80 ? kWmiPhyMode11acVht80 : ((freqMhz >= 5000u) ? 4u : 5u);
     bool startOk = false;
@@ -4620,7 +4628,8 @@ bool wifiAwdlRecoverVdev() {
         gWifi.awdlVdevUp = false;
     }
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
-    uint32_t cfreq1 = gWifi.awdlVht80 ? vht80CenterFreqMhz(freqMhz) : 0u;
+    uint32_t cfreq1 = gWifi.awdlVht80 ? wifiAwdlCenterMhz(freqMhz) : 0u;
+    gWifi.awdlVht80 = cfreq1 != 0u;
     uint32_t pmode = (cfreq1 != 0u) ? kWmiPhyMode11acVht80 : ((freqMhz >= 5000u) ? 4u : 5u);
     gWifi.gotAwdlVdevStartResp = false;
     gWifi.awdlVdevStartStatus = 0xffu;
@@ -4859,6 +4868,13 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 
     // Pause AWDL TX while vdev 0 is running an off-channel background scan or actively joining (AUTH/ASSOC/KEYS)!
     if (gWifi.scanActive || (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP)) return;
+
+    // The station joined a different channel of the block an 80 MHz AWDL interface is on.
+    if (gWifi.awdlEnabled && gWifi.awdlVdevUp && gWifi.awdlVht80 && wifiAwdlCenterMhz(gWifi.awdlFreqMhz) == 0u) {
+        const bool ok = wifiAwdlRecoverVdev();
+        sm8845_usbcon_printf("[awdl] vdev 1 to 20 MHz: en0=%u awdl=%u ok=%u\r\n", gWifi.connFreqMhz, gWifi.awdlFreqMhz, ok ? 1u : 0u);
+        nowMs = wifiNowMs();
+    }
 
     // Self-healing watchdog: if WPSS ever discards >= 6 consecutive vdev 1 Mgmt TX frames (e.g., after off-channel
     // scan completion), cleanly bounce VDEV_DOWN->STOP->START->UP in-place while preserving peers & service TLVs!
