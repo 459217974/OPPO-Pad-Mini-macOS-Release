@@ -792,7 +792,7 @@ constexpr uint32_t kWifiParkReq = 1u; // the worker thread is asked to stop at t
 constexpr uint32_t kWifiParked  = 2u; // the worker thread stopped: nothing polls the rings
 constexpr uint32_t kWifiResume  = 3u; // the chip is awake again: the worker thread tells the firmware and goes on
 constexpr uint32_t kWifiParkWaitMs = 15000u; // longer than wifiWowEnter() takes
-constexpr uint32_t kWifiParkAgainMs = 5000u; // the same with kWowAgain
+constexpr uint32_t kWifiParkAgainMs = 9000u; // the same with kWowAgain
 constexpr uint32_t kWifiAwdlStopMs = 1500u;  // wifiAwdlDoStop(): its three waits add up to 900 ms
 static_assert(wowLongestMs(kWowFirst) + kWifiAwdlStopMs < kWifiParkWaitMs && wowLongestMs(kWowAgain) + kWifiAwdlStopMs < kWifiParkAgainMs,
               "the worker thread answers before the sleeping thread gives up");
@@ -802,6 +802,7 @@ volatile uint32_t gWifiWowAck = 0u;    // last HTC suspend answer (kHtcMsgSuspen
 volatile uint32_t gWifiWowRaw = 0u;    // that answer's first word
 volatile bool     gWifiWowRetry = false; // the request repeats one that failed earlier in the same sleep
 bool              gWifiWowLog = false; // wifiWowEnter() opened the firmware's log
+uint32_t          gWifiWowLogMs = 0u; // and waited this long for a message
 volatile uint32_t gWifiWowUp  = 0u;    // WMI_WOW_WAKEUP_HOST events seen
 bool              gWifiWowAwdl = false; // AWDL ran before the firmware was suspended
 constexpr uint32_t kWowBlockTx    = 1u;  // hold back outgoing data frames
@@ -6224,13 +6225,16 @@ void wifiWowDrain(uint32_t ms) {
     }
 }
 
-// Worker thread: every message for a moment, which ends the refusals of a firmware with a silent log. The usual level comes
+// Worker thread: every message until one arrives, which ends the refusals of a firmware with a silent log. The usual level comes
 // back before the firmware is suspended: a log message arrives on the pipe whose interrupt ends the system's sleep.
 __attribute__((noinline))
 void wifiWowOpenLog() {
     gWifiWowLog = true;
+    const uint32_t seen = gWifi.wmiUnknownEvtCount + gWifi.ce7RxCount;
+    const uint64_t startMs = wifiNowMs();
     (void)wifiSetDbglogEnable(true);
-    wifiWowDrain(kWowLogMs);
+    while (gWifi.wmiUnknownEvtCount + gWifi.ce7RxCount == seen && wifiNowMs() - startMs < kWowLogMs) wifiWowDrain(8u);
+    gWifiWowLogMs = static_cast<uint32_t>(wifiNowMs() - startMs);
     (void)wifiSetDbglogEnable(false);
 }
 
@@ -6241,9 +6245,9 @@ void wifiWowReport(int32_t rc, uint32_t ms, uint32_t diag0, uint32_t ce70) {
     IOLockLock(gWifi.txLock);
     for (const bool b : gWifi.txSlots.busy) tx += b ? 1u : 0u;
     IOLockUnlock(gWifi.txLock);
-    sm8845_usbcon_printf("[wifi] wow not entered: rc=%d tries=%u in %ums ack=%08x retry=%u log=%u sta=%u scan=%u awdl=%u/%u tx=%u"
+    sm8845_usbcon_printf("[wifi] wow not entered: rc=%d tries=%u in %ums ack=%08x retry=%u log=%u/%ums sta=%u scan=%u awdl=%u/%u tx=%u"
                          " credits=%u stalls=%u events=%u/%u fatal=%u\r\n", rc, gWifiWowTries, ms, gWifiWowRaw,
-                         gWifiWowRetry ? 1u : 0u, gWifiWowLog ? 1u : 0u, gWifi.staState, gWifi.scanActive ? 1u : 0u,
+                         gWifiWowRetry ? 1u : 0u, gWifiWowLog ? 1u : 0u, gWifiWowLogMs, gWifi.staState, gWifi.scanActive ? 1u : 0u,
                          gWifi.awdlVdevCreated ? 1u : 0u, gWifi.awdlVdevUp ? 1u : 0u, tx, gWifi.wmiTxCredits,
                          gWifi.wmiCreditStallCnt, gWifi.wmiUnknownEvtCount - diag0, gWifi.ce7RxCount - ce70,
                          opd2515_wpss_is_fatal() ? 1u : 0u);
@@ -6297,6 +6301,7 @@ int32_t wifiWowEnter() {
     const uint64_t startMs = wifiNowMs();
     gWifiWowTries = 0u;
     gWifiWowLog = false;
+    gWifiWowLogMs = 0u;
     const int32_t rc = wifiWowAsk(gWifiWowRetry ? kWowAgain : kWowFirst, startMs);
     const uint32_t ms = static_cast<uint32_t>(wifiNowMs() - startMs);
     if (rc != 0) {
@@ -6305,8 +6310,8 @@ int32_t wifiWowEnter() {
     }
     if (gWifiWowCfg & kWowMagic) wifiCe2Irq(true);
     if (gWifiWowRetry || gWifiWowTries > 1u) {
-        sm8845_usbcon_printf("[wifi] wow entered: tries=%u in %ums retry=%u log=%u\r\n", gWifiWowTries, ms,
-                             gWifiWowRetry ? 1u : 0u, gWifiWowLog ? 1u : 0u);
+        sm8845_usbcon_printf("[wifi] wow entered: tries=%u in %ums retry=%u log=%u/%ums\r\n", gWifiWowTries, ms,
+                             gWifiWowRetry ? 1u : 0u, gWifiWowLog ? 1u : 0u, gWifiWowLogMs);
     }
     return 0;
 }
@@ -7712,7 +7717,7 @@ extern "C" int opd2515_wifi_chip_sleep(void) {
 
 // Once more after opd2515_wifi_chip_sleep() failed and while the system still sleeps. Refusals that
 // come at once end it after about a second. Each of the two waits for the worker thread ends after kWifiParkAgainMs, so a
-// worker that does not answer delays the caller by about 10 s.
+// worker that does not answer delays the caller by about 18 s.
 extern "C" int opd2515_wifi_chip_sleep_again(void) {
     // A scan may have ended while no thread ran; the worker thread reads that first.
     for (uint32_t ms = 0u; ms < 300u && gWifi.scanActive; ms += 10u) IOSleep(10);

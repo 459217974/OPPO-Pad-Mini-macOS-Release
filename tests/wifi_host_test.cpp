@@ -314,7 +314,7 @@ static void testCeHtcWmiWire() {
         assert(wowRefused(kWowFirst, 3u, 600u, true) == WowNext::Ask); // `s6 wifi diag on`
         assert(wowRefused(kWowAgain, 1u, 5u, false) == WowNext::OpenLog && wowRefused(kWowAgain, 2u, 400u, true) == WowNext::Ask);
         assert(wowRefused(kWowAgain, 4u, 900u, true) == WowNext::Stop);
-        assert(wowRefused(kWowAgain, 1u, 2000u, false) == WowNext::Stop && wowRefused(kWowFirst, 1u, 12000u, false) == WowNext::Stop);
+        assert(wowRefused(kWowAgain, 1u, kWowAgain.budgetMs, false) == WowNext::Stop && wowRefused(kWowFirst, 1u, kWowFirst.budgetMs, false) == WowNext::Stop);
         // Slow answers: a request started just inside the budget still ends within wowLongestMs().
         for (const WowLimits &l : { kWowFirst, kWowAgain }) {
             for (uint32_t answer = 0u; answer <= kWowAnswerMs; answer += 50u) {

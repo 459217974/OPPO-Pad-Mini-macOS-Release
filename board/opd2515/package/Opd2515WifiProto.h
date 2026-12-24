@@ -1114,10 +1114,10 @@ struct WowLimits {
 };
 constexpr uint32_t kWowAnswerMs = 1000u; // for the answer to one request
 constexpr uint32_t kWowPauseMs  = 200u;  // between two requests
-constexpr uint32_t kWowLogMs    = 100u;  // with every message of the firmware's log on
-constexpr WowLimits kWowFirst = { 10u, 3u, 12000u };
+constexpr uint32_t kWowLogMs    = 2000u; // for the first message after the firmware's log was opened
+constexpr WowLimits kWowFirst = { 10u, 3u, 10000u };
 // While the system sleeps, a request that failed before is made again. The CPUs run for it, so it is kept short.
-constexpr WowLimits kWowAgain = { 4u, 1u, 2000u };
+constexpr WowLimits kWowAgain = { 4u, 1u, 4000u };
 
 enum class WowNext : uint32_t { Stop, Ask, OpenLog }; // OpenLog: open the log, then ask
 
