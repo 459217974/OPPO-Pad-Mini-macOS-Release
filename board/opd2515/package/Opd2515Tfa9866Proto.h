@@ -24,9 +24,13 @@ constexpr uint8_t  kRegIntClear   = 0x44u;
 
 // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1 (no CLKOOR)
 constexpr uint16_t kTdm0Val32fs2s = 0x0f21u;
-// 2-slot mode TX config (clears TDMERR)
-constexpr uint16_t kTdm1Val2Slot  = 0x0107u;
-// RX speaker source base (bits[3:0] = TDM_SRC_SPKS I2S slot index: 0=Left, 1=Right)
+// 2-slot mode (clears TDMERR). Bits[11:8] = TDMSPKS, the I2S slot the amplifier plays (0=Left, 1=Right); bits[15:12] = the
+// other slot, as in the stock tfa98xx.cnt.
+constexpr uint16_t kTdm1Base      = 0x0007u;
+constexpr uint16_t kTdm1SpkShift  = 8u;
+constexpr uint16_t kTdm1OtherShift = 12u;
+constexpr uint16_t kTdm1SlotMask  = 0x000fu;
+// Bits[3:0] = TDMSRC0S, the slot of the data the amplifier sends back. It does not select what is played.
 constexpr uint16_t kTdm2Base      = 0x0210u;
 constexpr uint16_t kTdm2SlotMask  = 0x000fu;
 
@@ -38,13 +42,13 @@ struct Tfa9866TdmConfig {
     uint16_t reg22;
 };
 
-static inline uint8_t rxSlotFromReg22(uint16_t reg22) {
-    return static_cast<uint8_t>(reg22 & kTdm2SlotMask);
+static inline uint8_t rxSlotFromReg21(uint16_t reg21) {
+    return static_cast<uint8_t>((reg21 >> kTdm1SpkShift) & kTdm1SlotMask);
 }
 
 // Resolve per-amplifier I2S/TDM registers for OPD2515's dual TFA9866 speakers.
-// Verified against stock ColorOS tfa98xx.cnt (0x34 speaker -> slot 0, 0x35 speakerR -> slot 1)
-// and live OPD2515 I2C20 read-back (Issue #105). Fails closed for unknown addresses.
+// Same 0x21 and 0x22 slots as the stock ColorOS tfa98xx.cnt quoted in Issue #105 (0x34 speaker -> slot 0,
+// 0x35 speakerR -> slot 1). Fails closed for unknown addresses.
 static inline bool tdmConfigForAddr(uint8_t i2cAddr, Tfa9866TdmConfig *out) {
     if (!out) {
         return false;
@@ -60,7 +64,8 @@ static inline bool tdmConfigForAddr(uint8_t i2cAddr, Tfa9866TdmConfig *out) {
     out->i2cAddr = i2cAddr;
     out->rxSlot  = slot;
     out->reg20   = kTdm0Val32fs2s;
-    out->reg21   = kTdm1Val2Slot;
+    out->reg21   = static_cast<uint16_t>(kTdm1Base | (static_cast<uint32_t>(slot) << kTdm1SpkShift) |
+                                          ((slot ^ 1u) << kTdm1OtherShift));
     out->reg22   = static_cast<uint16_t>(kTdm2Base | (slot & kTdm2SlotMask));
     return true;
 }

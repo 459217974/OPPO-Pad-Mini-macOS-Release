@@ -3,7 +3,7 @@
 //
 // Gate C real-source host test for board/opd2515/package/Opd2515Tfa9866Proto.h.
 // Regression coverage for Issue #105: dual TFA9866 speakers MUST map to distinct
-// I2S RX slots (0x34 -> Slot 0 / 0x0210 Left, 0x35 -> Slot 1 / 0x0211 Right).
+// I2S playback slots in 0x21 bits[11:8] (0x34 -> Slot 0 / 0x1007 Left, 0x35 -> Slot 1 / 0x0107 Right).
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,24 +27,27 @@ static void testDualTfa9866StereoSlotMapping() {
     CHECK(tdmConfigForAddr(kLeftAddr, &left));
     CHECK(tdmConfigForAddr(kRightAddr, &right));
 
-    // Verified against stock ColorOS tfa98xx.cnt & live OPD2515 I2C20 read-back (Issue #105):
-    // Left (0x34) reads I2S Slot 0 (0x0210); Right (0x35) reads I2S Slot 1 (0x0211).
+    // Stock ColorOS tfa98xx.cnt (Issue #105): left 0x21[11:8]=0 [15:12]=1 0x22[3:0]=0, right 0x21[11:8]=1 [15:12]=0
+    // 0x22[3:0]=1. TDMSPKS, the played slot, is 0x21[11:8] in the public tfa9866n3_tfafieldnames.h (0x2183).
     CHECK(left.i2cAddr == 0x34u);
     CHECK(left.rxSlot == 0u);
     CHECK(left.reg20 == 0x0f21u);
-    CHECK(left.reg21 == 0x0107u);
+    CHECK(left.reg21 == 0x1007u);
+    CHECK(((left.reg21 >> 8) & 0xfu) == 0u);
     CHECK(left.reg22 == 0x0210u);
-    CHECK(rxSlotFromReg22(left.reg22) == 0u);
+    CHECK(rxSlotFromReg21(left.reg21) == left.rxSlot);
 
     CHECK(right.i2cAddr == 0x35u);
     CHECK(right.rxSlot == 1u);
     CHECK(right.reg20 == 0x0f21u);
     CHECK(right.reg21 == 0x0107u);
+    CHECK(((right.reg21 >> 8) & 0xfu) == 1u);
     CHECK(right.reg22 == 0x0211u);
-    CHECK(rxSlotFromReg22(right.reg22) == 1u);
+    CHECK(rxSlotFromReg21(right.reg21) == right.rxSlot);
 
-    // Fail-before-Fix invariant: the two amplifiers must never share the same RX slot.
-    CHECK(left.reg22 != right.reg22);
+    // The two amplifiers must never play the same slot; the low byte is common to both.
+    CHECK(rxSlotFromReg21(left.reg21) != rxSlotFromReg21(right.reg21));
+    CHECK((left.reg21 & 0xffu) == (right.reg21 & 0xffu));
     CHECK((left.reg22 & 0xfff0u) == (right.reg22 & 0xfff0u));
 }
 
@@ -61,6 +64,6 @@ static void testFailClosedOnInvalidInputs() {
 int main() {
     testDualTfa9866StereoSlotMapping();
     testFailClosedOnInvalidInputs();
-    std::printf("PASS: tfa9866_host_test (2/2 suites: stereo L/R I2S slot mapping 0x34->0x0210 / 0x35->0x0211, fail-closed invalid addr)\n");
+    std::printf("PASS: tfa9866_host_test (2/2 suites: stereo L/R I2S slot mapping 0x34->0x1007 / 0x35->0x0107, fail-closed invalid addr)\n");
     return 0;
 }
