@@ -23,9 +23,9 @@ struct OPDTouchSettingsView: View {
                     get: { store.mode },
                     set: { store.selectMode($0) }
                 )) {
-                    Text("直触模式（原生多点）").tag(UInt32(1))
-                    Text("虚拟触控板（多指指针）").tag(UInt32(4))
-                    Text("绝对鼠标（兼容模式）").tag(UInt32(2))
+                    Text("直触（多点）").tag(UInt32(1))
+                    Text("虚拟触控板").tag(UInt32(4))
+                    Text("鼠标（兼容）").tag(UInt32(2))
                 }
                 .pickerStyle(.segmented)
             }
@@ -317,14 +317,26 @@ struct OPDDisplaySensorsSettingsView: View {
     }
 
     private func refreshScaleStatus() {
-        availableScales = Set(Self.scales.filter { hiDpiMode(for: $0) != nil })
+        availableScales = Set(Self.scales.filter { OPDDisplayScale.mode(for: $0) != nil })
         guard let cur = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return }
         let w = cur.width, h = cur.height
         let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
         scaleStatus = String(format: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）", w, h, cur.refreshRate, eff)
     }
 
-    private func hiDpiMode(for factor: Double) -> CGDisplayMode? {
+    private func applyHiDpiScale(_ factor: Double) {
+        guard let mode = OPDDisplayScale.mode(for: factor) else {
+            scaleStatus = "当前系统没有 \(factor)× 显示模式"
+            return
+        }
+        let err = OPDDisplayScale.apply(mode)
+        scaleStatus = err == .success ? "已切换至 \(mode.width)×\(mode.height) pt（\(factor)×）" : "切换失败 err=\(err.rawValue)"
+    }
+}
+
+enum OPDDisplayScale {
+    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation.
+    static func mode(for factor: Double) -> CGDisplayMode? {
         let d = CGMainDisplayID()
         guard let cur = CGDisplayCopyDisplayMode(d) else { return nil }
         let long = Int((2520.0 / factor).rounded()), short = Int((1680.0 / factor).rounded())
@@ -334,18 +346,12 @@ struct OPDDisplaySensorsSettingsView: View {
         return modes?.first { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }
     }
 
-    private func applyHiDpiScale(_ factor: Double) {
-        guard let mode = hiDpiMode(for: factor) else {
-            scaleStatus = "当前系统没有 \(factor)× 显示模式"
-            return
-        }
+    static func apply(_ mode: CGDisplayMode) -> CGError {
         var cfg: CGDisplayConfigRef?
-        var err = CGBeginDisplayConfiguration(&cfg)
-        if err == .success {
-            CGConfigureDisplayWithDisplayMode(cfg, CGMainDisplayID(), mode, nil)
-            err = CGCompleteDisplayConfiguration(cfg, .permanently)
-        }
-        scaleStatus = err == .success ? "已切换至 \(mode.width)×\(mode.height) pt（\(factor)×）" : "切换失败 err=\(err.rawValue)"
+        let err = CGBeginDisplayConfiguration(&cfg)
+        guard err == .success else { return err }
+        CGConfigureDisplayWithDisplayMode(cfg, CGMainDisplayID(), mode, nil)
+        return CGCompleteDisplayConfiguration(cfg, .permanently)
     }
 }
 

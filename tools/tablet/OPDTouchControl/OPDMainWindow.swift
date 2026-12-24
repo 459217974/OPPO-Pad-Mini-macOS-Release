@@ -560,15 +560,18 @@ struct OPDDiagExportSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                    ShareLink(item: res.zipURL) {
-                        Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
-                    }
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(res.summary, forType: .string)
                         copiedSummary = true
                     } label: {
                         Label(copiedSummary ? "已复制摘要" : "复制摘要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                    }
+                    Spacer()
+                }
+                HStack(spacing: 8) {
+                    ShareLink(item: res.zipURL) {
+                        Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
                     }
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([res.zipURL])

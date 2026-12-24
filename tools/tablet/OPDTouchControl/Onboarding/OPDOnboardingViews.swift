@@ -788,10 +788,13 @@ private struct OPDDisplayStepView: View {
                 ForEach(options, id: \.factor) { opt in
                     let isSelected = abs(selectedFactor - opt.factor) < 0.05
                     Button {
+                        guard applyHiDpiScale(opt.factor) else {
+                            onFeedback(opt.label, String(format: "当前系统没有 %.4g× 显示模式", opt.factor))
+                            return
+                        }
                         withAnimation(OPDOnboardingTheme.snappySpring) {
                             selectedFactor = opt.factor
                         }
-                        applyHiDpiScale(opt.factor)
                         onFeedback(opt.label, String(format: "%.3g× HiDPI 已生效", opt.factor))
                     } label: {
                         VStack(spacing: 10) {
@@ -984,27 +987,9 @@ private struct OPDDisplayStepView: View {
         return 2.5
     }
 
-    private func applyHiDpiScale(_ factor: Double) {
-        let d = CGMainDisplayID()
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let landscape = cur.width > cur.height
-        let (tw, th): (Int, Int)
-        if abs(factor - 2.0) < 0.01 {
-            (tw, th) = landscape ? (1260, 840) : (840, 1260)
-        } else if abs(factor - 2.5) < 0.01 {
-            (tw, th) = landscape ? (1008, 672) : (672, 1008)
-        } else {
-            (tw, th) = landscape ? (960, 640) : (640, 960)
-        }
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode],
-              let best = modes.first(where: { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }) else {
-            return
-        }
-        var cfg: CGDisplayConfigRef?
-        CGBeginDisplayConfiguration(&cfg)
-        CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
-        CGCompleteDisplayConfiguration(cfg, .permanently)
+    private func applyHiDpiScale(_ factor: Double) -> Bool {
+        guard let mode = OPDDisplayScale.mode(for: factor) else { return false }
+        return OPDDisplayScale.apply(mode) == .success
     }
 }
 

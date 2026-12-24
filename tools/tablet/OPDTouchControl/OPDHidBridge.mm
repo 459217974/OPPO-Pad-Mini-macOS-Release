@@ -196,6 +196,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _rotationInFlight;
     BOOL     _hidConnected;
     BOOL     _hasExternalHardwareKeyboard;
+    NSString *_controlStateJson; // state file contents, nil when a control has written to it
     BOOL     _suppressPrefLoop;
     uint32_t _speedSaveGen;     // newest speed change waiting to be saved
     BOOL     _speedSavePending; // preferences on disk are older than _cfg
@@ -1419,6 +1420,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if (!obj) return;
     NSRange eq = [obj rangeOfString:@"="];
     if (eq.location == NSNotFound) return;
+    // The control already wrote the value it asked for into the state file; the next sync writes the real one.
+    _controlStateJson = nil;
     NSString *action = [obj substringToIndex:eq.location];
     NSString *val = [obj substringFromIndex:eq.location + 1];
     if ([action isEqualToString:@"touch_mode"]) {
@@ -1439,7 +1442,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
                                         alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct {
-    static NSString *sLastJson = nil;
+    if (isLoginWindowInstance()) return;
     NSString *modeName = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
                        : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
     NSDictionary *dict = @{
@@ -1455,8 +1458,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingSortedKeys error:nil];
     if (!data) return;
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (sLastJson && [sLastJson isEqualToString:json]) return;
-    sLastJson = json;
+    if ([_controlStateJson isEqualToString:json]) return;
+    _controlStateJson = json;
     [data writeToFile:kControlStatePath options:NSDataWritingAtomic error:nil];
     opd_reload_control_center();
 }

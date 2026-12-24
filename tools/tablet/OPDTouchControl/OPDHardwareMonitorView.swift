@@ -72,39 +72,45 @@ struct OPDHardwareMonitorView: View {
         let powerW = abs(Double(s.powerMw)) / 1000.0
         let tempC = max(s.tsensMaxC, 0)
 
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-            gaugeCard(
-                title: "Oryon 8 核",
-                subtitle: "P \(s.cpuPerfMhz) / X \(s.cpuPrimeMhz) MHz",
-                value: cpuPct,
-                maxValue: 100,
-                centerText: String(format: "%.0f%%", cpuPct),
-                tint: gradientFor(value: cpuPct, warn: 70, crit: 90, base: .blue)
-            )
-            gaugeCard(
-                title: "Adreno 829",
-                subtitle: s.gpuUp ? "\(s.gpuMhz) MHz · IFPC \(s.gpuIfpcPct)%" : "OFF",
-                value: gpuPct,
-                maxValue: 100,
-                centerText: String(format: "%.0f%%", gpuPct),
-                tint: gradientFor(value: gpuPct, warn: 75, crit: 92, base: .mint)
-            )
-            gaugeCard(
-                title: "整机功耗",
-                subtitle: s.chgSusp ? "独立电池 · 基准 4.0W" : "SOC \(s.socPct)% · \(s.ibatMa) mA",
-                value: min(powerW, 8.0),
-                maxValue: 8.0,
-                centerText: String(format: "%.1fW", powerW),
-                tint: gradientFor(value: powerW, warn: 4.0, crit: 6.5, base: .green)
-            )
-            gaugeCard(
-                title: "TSENS 峰值",
-                subtitle: s.tsensHotIdx < 49 ? OPDTelemetryBridge.tsensSensorName(at: Int(s.tsensHotIdx)) : "警戒 85°C",
-                value: min(tempC, 100),
-                maxValue: 100,
-                centerText: s.tsensMaxC > -50 ? String(format: "%.0f°", tempC) : "--",
-                tint: gradientFor(value: tempC, warn: 70, crit: 85, base: .orange)
-            )
+        let cpu = gaugeCard(
+            title: "Oryon 8 核",
+            subtitle: "P \(s.cpuPerfMhz) / X \(s.cpuPrimeMhz) MHz",
+            value: cpuPct,
+            maxValue: 100,
+            centerText: String(format: "%.0f%%", cpuPct),
+            tint: gradientFor(value: cpuPct, warn: 70, crit: 90, base: .blue)
+        )
+        let gpu = gaugeCard(
+            title: "Adreno 829",
+            subtitle: s.gpuUp ? "\(s.gpuMhz) MHz · IFPC \(s.gpuIfpcPct)%" : "OFF",
+            value: gpuPct,
+            maxValue: 100,
+            centerText: String(format: "%.0f%%", gpuPct),
+            tint: gradientFor(value: gpuPct, warn: 75, crit: 92, base: .mint)
+        )
+        let power = gaugeCard(
+            title: "整机功耗",
+            subtitle: s.chgSusp ? "独立电池 · 基准 4.0W" : "SOC \(s.socPct)% · \(s.ibatMa) mA",
+            value: min(powerW, 8.0),
+            maxValue: 8.0,
+            centerText: String(format: "%.1fW", powerW),
+            tint: gradientFor(value: powerW, warn: 4.0, crit: 6.5, base: .green)
+        )
+        let temp = gaugeCard(
+            title: "TSENS 峰值",
+            subtitle: s.tsensHotIdx < 49 ? OPDTelemetryBridge.tsensSensorName(at: Int(s.tsensHotIdx)) : "警戒 85°C",
+            value: min(tempC, 100),
+            maxValue: 100,
+            centerText: s.tsensMaxC > -50 ? String(format: "%.0f°", tempC) : "--",
+            tint: gradientFor(value: tempC, warn: 70, crit: 85, base: .orange)
+        )
+        // Two rows when the window is as narrow as in portrait.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { cpu; gpu; power; temp }
+            VStack(spacing: 12) {
+                HStack(spacing: 12) { cpu; gpu }
+                HStack(spacing: 12) { power; temp }
+            }
         }
     }
 
@@ -131,7 +137,7 @@ struct OPDHardwareMonitorView: View {
                     .lineLimit(1)
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(minWidth: 120, maxWidth: .infinity)
         .padding(.vertical, 12)
         .padding(.horizontal, 8)
         .opdMonitorCard(cornerRadius: 16)
@@ -450,8 +456,8 @@ struct OPDHardwareMonitorView: View {
                                 .font(.caption)
                         }
                         HStack {
-                            Image(systemName: "clock.badge.checkmark")
-                                .foregroundStyle(s.rtcValid ? .green : .secondary)
+                            Image(systemName: "gyroscope")
+                                .foregroundStyle((0...3).contains(s.imuOrient) ? .green : .secondary)
                             Text("IMU 方向：\((0...3).contains(s.imuOrient) ? "\(Int(s.imuOrient) * 90)°" : "未知") · ACC [\(s.accelX), \(s.accelY), \(s.accelZ)]")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -465,7 +471,7 @@ struct OPDHardwareMonitorView: View {
             .opdMonitorCard(cornerRadius: 16)
 
             VStack(alignment: .leading, spacing: 10) {
-                cardHeader("UFS 4.0 · Iris 4 · 音频", icon: "internaldrive", trailing: "QD=16")
+                cardHeader("UFS 4.0 · Iris 4 · 音频", icon: "internaldrive", trailing: "")
                 compactSubsysRow(icon: "internaldrive.fill", color: .blue, entry: telemetry.subsys(id: "ufs"), fallback: "UFS 4.0 等待数据")
                 compactSubsysRow(icon: "film.fill", color: .purple, entry: telemetry.subsys(id: "video"), fallback: "Iris 4 等待数据")
                 compactSubsysRow(icon: "hifispeaker.2.fill", color: .green, entry: telemetry.subsys(id: "audio"), fallback: "ADSP 音频等待数据")
@@ -529,29 +535,12 @@ struct OPDHardwareMonitorView: View {
                        trailing: "错误=\(s.smmuErrCount) · 已注册 \(telemetry.subsystems.count)/32 · 新 .ips=\(s.newIpsCount)")
 
             // 7-channel SMMU LED capsules
-            HStack(spacing: 8) {
-                ForEach(0..<kOPDSmmuCbs.count, id: \.self) { i in
-                    let cb = kOPDSmmuCbs[i]
-                    let fsr: UInt32 = i < s.smmuCbFsr.count ? s.smmuCbFsr[i].uint32Value : 0xFFFF_FFFF
-                    let present = OPDTelemetryBridge.smmuFsrIsPresent(fsr)
-                    let fault = OPDTelemetryBridge.smmuFsrIsFault(fsr, forCb: Int32(cb))
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(!present ? Color.secondary.opacity(0.35) : (fault ? Color.red : Color.green))
-                            .frame(width: 8, height: 8)
-                        Text(kOPDSmmuLabels[i])
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                        if fault {
-                            Text("0x\(String(fsr, radix: 16))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background((fault ? Color.red.opacity(0.18) : Color.primary.opacity(0.06)), in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                smmuCapsules(0..<kOPDSmmuCbs.count)
+                VStack(alignment: .leading, spacing: 8) {
+                    smmuCapsules(0..<4)
+                    smmuCapsules(4..<kOPDSmmuCbs.count)
                 }
-                Spacer(minLength: 0)
             }
 
             if sortedSubs.isEmpty {
@@ -589,6 +578,33 @@ struct OPDHardwareMonitorView: View {
         }
         .padding(14)
         .opdMonitorCard(cornerRadius: 16)
+    }
+
+    private func smmuCapsules(_ range: Range<Int>) -> some View {
+        HStack(spacing: 8) {
+            ForEach(range, id: \.self) { i in
+                let cb = kOPDSmmuCbs[i]
+                let fsr: UInt32 = i < s.smmuCbFsr.count ? s.smmuCbFsr[i].uint32Value : 0xFFFF_FFFF
+                let present = OPDTelemetryBridge.smmuFsrIsPresent(fsr)
+                let fault = OPDTelemetryBridge.smmuFsrIsFault(fsr, forCb: Int32(cb))
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(!present ? Color.secondary.opacity(0.35) : (fault ? Color.red : Color.green))
+                        .frame(width: 8, height: 8)
+                    Text(kOPDSmmuLabels[i])
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                    if fault {
+                        Text("0x\(String(fsr, radix: 16))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background((fault ? Color.red.opacity(0.18) : Color.primary.opacity(0.06)), in: Capsule())
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     // MARK: - Helpers
