@@ -197,7 +197,7 @@ done
 mv -f "$STAGED_RELEASE/SHA256SUMS.txt" "$RELEASE_DIR/SHA256SUMS.txt"
 
 if want_kit "camera" && [[ -x /tmp/opd_camera_build/OPDCamera.systemextension/Contents/MacOS/OPDCamera ]]; then
-  CAM_CDHASH="$(codesign -dvvv /tmp/opd_camera_build/OPDCamera.systemextension 2>&1 | awk -F= '/^CDHash=/ { print $2; exit }')"
+  CAM_CDHASH="$(codesign -dvvv /tmp/opd_camera_build/OPDCamera.systemextension 2>&1 | awk -F= '/^CDHash=/ && !seen { print $2; seen = 1 }')"
   echo "==> NOTE: OPDCamera.systemextension CDHash=${CAM_CDHASH:-unknown}"
   echo "    Re-run 'python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust' before building a release boot.img so TrustCache matches."
 fi

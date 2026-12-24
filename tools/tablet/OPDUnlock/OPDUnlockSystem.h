@@ -15,6 +15,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <Security/Security.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -40,6 +41,7 @@ static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_pr
 static constexpr const char *kAutoBrightnessSysctl = "kern.opd2515.als_enable";
 static constexpr const char *kChargeLimitSysctl    = "kern.opd2515.charge_limit";
 static constexpr const char *kHallCoverSysctl      = "kern.opd2515.hall_enable";
+static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/org.unixnu.OPDUnlock/idle_display.json";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
@@ -109,25 +111,26 @@ inline bool readTextFile(const char *path, std::string &out) {
 
 inline bool writeTextFileAtomic(const char *path, const std::string &content, mode_t mode) {
     if (!ensureBaseDir()) return false;
-    std::string tmpPath = std::string(path) + ".tmp." + std::to_string(getpid());
-    int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+    std::string tmpPath = std::string(path) + ".tmp.XXXXXX";
+    int fd = mkstemp(tmpPath.data());
     if (fd < 0) return false;
-    fchmod(fd, mode);
-    fchown(fd, 0, 0);
-    size_t off = 0;
-    while (off < content.size()) {
-        ssize_t w = write(fd, content.data() + off, content.size() - off);
-        if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
-        off += static_cast<size_t>(w);
-    }
-    fsync(fd);
-    close(fd);
-    if (rename(tmpPath.c_str(), path) != 0) {
+    if (fchown(fd, 0, 0) != 0 || fchmod(fd, mode) != 0) {
+        close(fd);
         unlink(tmpPath.c_str());
         return false;
     }
-    chmod(path, mode);
-    chown(path, 0, 0);
+    size_t off = 0;
+    while (off < content.size()) {
+        ssize_t w = write(fd, content.data() + off, content.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
+        off += static_cast<size_t>(w);
+    }
+    const bool synced = fsync(fd) == 0;
+    if (close(fd) != 0 || !synced || rename(tmpPath.c_str(), path) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -711,10 +714,114 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
 
 // -----------------------------------------------------------------------------
 // Root IOKit HID kDevControl (0x27c6:0x9969) Touch Mode Guard
+// Opt-in L1 macOS VM Sandbox Mock: if `OPD_UNLOCK_MOCK_HID_PATH` is explicitly
+// set in the environment, read/write a JSON state file at that path instead of
+// opening physical 0x27c6:0x9969 IOHIDDevice. Strictly inactive when unset.
 // -----------------------------------------------------------------------------
 class HidTouchModeGuard {
+    static const char *mockHidPath() {
+        const char *p = getenv("OPD_UNLOCK_MOCK_HID_PATH");
+        return (p && p[0] != '\0') ? p : nullptr;
+    }
+
+    static bool mockReadState(const char *path, uint32_t &mode, opd2515_touch::GestureConfig &cfg) {
+        mode = opd2515_touch::kModeTrackpad;
+        cfg = opd2515_touch::defaultGestureConfig();
+        struct stat st = {};
+        if (lstat(path, &st) != 0) {
+            return errno == ENOENT; // only missing file defaults to fresh state; other errors fail
+        }
+        if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+            return false; // refuse symlinks and non-regular files (root safety)
+        }
+        int fd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        std::string txt;
+        char buf[1024];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) {
+            txt.append(buf, static_cast<size_t>(n));
+            if (txt.size() > 65536u) { close(fd); return false; }
+        }
+        close(fd);
+        if (n < 0) return false;
+        if (txt.empty()) return false;
+
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytes:txt.data() length:txt.size()];
+            NSError *err = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+            if (!obj || ![obj isKindOfClass:[NSDictionary class]]) return false;
+            NSDictionary *dict = (NSDictionary *)obj;
+            if ([dict[@"mode"] isKindOfClass:[NSNumber class]]) {
+                mode = [dict[@"mode"] unsignedIntValue];
+            }
+            if ([dict[@"rot"] isKindOfClass:[NSNumber class]]) {
+                uint32_t norm = opd_unlock::normalizeDisplayRotationDeg([dict[@"rot"] intValue]);
+                cfg.displayRotation = static_cast<uint8_t>((norm / 90u) & 3u);
+            }
+            if ([dict[@"auto_rot"] isKindOfClass:[NSNumber class]]) {
+                cfg.autoRotateEnable = [dict[@"auto_rot"] boolValue];
+            }
+            if ([dict[@"rot_lock"] isKindOfClass:[NSNumber class]]) {
+                cfg.rotationLocked = [dict[@"rot_lock"] boolValue];
+            }
+            if ([dict[@"dyn_vol"] isKindOfClass:[NSNumber class]]) {
+                cfg.dynamicVolumeKeys = [dict[@"dyn_vol"] boolValue];
+            }
+        }
+        return true;
+    }
+
+    static bool mockWriteState(const char *path, uint32_t mode, const opd2515_touch::GestureConfig &cfg) {
+        struct stat st = {};
+        if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) {
+            return false; // never follow or overwrite symlinks
+        }
+        char buf[192];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"mode\":%u,\"rot\":%u,\"auto_rot\":%u,\"rot_lock\":%u,\"dyn_vol\":%u}\n",
+                         mode,
+                         static_cast<unsigned>(cfg.displayRotation & 3u) * 90u,
+                         cfg.autoRotateEnable ? 1u : 0u,
+                         cfg.rotationLocked ? 1u : 0u,
+                         cfg.dynamicVolumeKeys ? 1u : 0u);
+        if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return false;
+
+        std::string tmpPath = std::string(path) + ".tmp.XXXXXX";
+        std::vector<char> tmpl(tmpPath.begin(), tmpPath.end());
+        tmpl.push_back('\0');
+        int fd = mkstemp(tmpl.data());
+        if (fd < 0) return false;
+        (void)fchmod(fd, 0600);
+        size_t off = 0u;
+        const size_t total = static_cast<size_t>(n);
+        while (off < total) {
+            ssize_t w = write(fd, buf + off, total - off);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                close(fd);
+                unlink(tmpl.data());
+                return false;
+            }
+            off += static_cast<size_t>(w);
+        }
+        close(fd);
+        if (rename(tmpl.data(), path) != 0) {
+            unlink(tmpl.data());
+            return false;
+        }
+        return true;
+    }
+
 public:
     bool readMode(uint32_t &outMode, opd2515_touch::GestureConfig *outCfg = nullptr) {
+        if (const char *mp = mockHidPath()) {
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            if (!mockReadState(mp, outMode, cfg)) return false;
+            if (outCfg) *outCfg = cfg;
+            return true;
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
@@ -749,6 +856,12 @@ public:
     }
 
     bool writeMode(uint32_t newMode) {
+        if (const char *mp = mockHidPath()) {
+            uint32_t curMode = 0u;
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            (void)mockReadState(mp, curMode, cfg);
+            return mockWriteState(mp, newMode, cfg);
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
@@ -780,6 +893,17 @@ public:
     // Sync rotation & dynamic-volume-key flags to kernel kDevControl (0x27c6:0x9969)
     // using ONLY kCtrlApplyRotation so existing trackpad gesture settings stay untouched.
     bool writeRotation(uint32_t rotDeg, bool autoRotate, bool rotLocked, bool dynVol) {
+        if (const char *mp = mockHidPath()) {
+            uint32_t curMode = opd2515_touch::kModeTrackpad;
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            (void)mockReadState(mp, curMode, cfg);
+            uint32_t norm = opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg));
+            cfg.displayRotation   = static_cast<uint8_t>((norm / 90u) & 3u);
+            cfg.autoRotateEnable  = autoRotate;
+            cfg.rotationLocked    = rotLocked;
+            cfg.dynamicVolumeKeys = dynVol;
+            return mockWriteState(mp, curMode, cfg);
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
