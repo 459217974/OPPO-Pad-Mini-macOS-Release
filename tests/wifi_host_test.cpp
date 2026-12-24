@@ -871,6 +871,13 @@ static void testApple80211Abi() {
     const uint8_t fakeIe[6] = { 0x30, 0x04, 1, 2, 3, 4 };
     stampScanResult(sr, fakeIe, sizeof(fakeIe), 500u, 10000000000ULL, kScanResultBytes);
     assert(sr.elements_length == 6u && sr.timestamp == 9500000000ULL);
+    // A smaller Apple80211 caller buffer must still contain complete 802.11 IEs.
+    const uint8_t ies[] = {0, 1, 'X', 3, 1, 6}; // SSID, DS Parameter Set
+    for (unsigned room = 0; room <= sizeof(ies); ++room) {
+        stampScanResult(sr, ies, sizeof(ies), 0, 1, kScanElementsOff + room);
+        assert(sr.elements_length == (room < 3 ? 0 : room < 6 ? 3 : 6));
+    }
+
 }
 
 static void testHttAddbaAndReoCmd() {
@@ -1837,8 +1844,117 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+static void testHotspotScanCacheAndQueue() {
+    static_assert(kBssCacheMax == 256u, "dense-area BSS cache capacity");
+    constexpr uint64_t now = 500000;
+
+    // 1. All-zero hidden SSID beacons must be treated as empty so they never overwrite ProbeResp SSIDs
+    const uint8_t zeroSsid[6] = {0, 0, 0, 0, 0, 0};
+    const uint8_t realSsid[6] = {'i', 'P', 'h', 'o', 'n', 'e'};
+    const uint8_t embNul[3]   = {'a', 0, 'p'};
+    assert(isAllZeroSsid(zeroSsid, sizeof(zeroSsid)));
+    assert(!isAllZeroSsid(realSsid, sizeof(realSsid)));
+    assert(!isAllZeroSsid(embNul, sizeof(embNul)));
+    assert(!isAllZeroSsid(nullptr, 0));
+
+    // 2. Eviction policy: stale entries evicted first; among fresh entries, weakest RSSI evicted
+    //    before strong nearby hotspot (-20 dBm), and pinned BSSID is never evicted.
+    Opd2515WifiBss aps[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        aps[i].bssid[0] = 0x02;
+        aps[i].bssid[5] = static_cast<uint8_t>(i + 1);
+        aps[i].lastSeenMs = now - 1000;
+        aps[i].rssiDbm = -50;
+    }
+    aps[0].rssiDbm = -20; aps[0].lastSeenMs = now - 3000; // strong hotspot seen 3s ago
+    aps[1].rssiDbm = -91; aps[1].lastSeenMs = now - 500;  // weak office AP seen 0.5s ago
+    aps[2].rssiDbm = -40; aps[2].lastSeenMs = now - 70000; // stale entry (>60s)
+    aps[3].rssiDbm = -95; aps[3].lastSeenMs = now - 200;  // pinned AP
+
+    // Stale slot 2 must be evicted before any fresh slot
+    assert(selectBssEvictionSlot(aps, 4, aps[3].bssid, now) == 2u);
+    // Make slot 2 fresh; now weakest non-pinned fresh slot 1 (-91 dBm) must be evicted, not slot 0 (-20 dBm) or pinned slot 3 (-95 dBm)
+    aps[2].lastSeenMs = now - 400;
+    assert(selectBssEvictionSlot(aps, 4, aps[3].bssid, now) == 1u);
+
+    // 3. Targeted hotspot scan queued while broad background scan is active requests abort & chains once
+    NetScanQueue q = {};
+    q.beginActive(false, false);
+    QueuedNetScan broad = {};
+    broad.targeted = false;
+    bool abortActive = true;
+    assert(!q.enqueueWhileBusy(broad, &abortActive));
+    assert(!abortActive);
+
+    QueuedNetScan hotspot = {};
+    hotspot.targeted = true;
+    hotspot.numSsids = 1u;
+    hotspot.ssidLens[0] = 6u;
+    memcpy(hotspot.ssids[0], realSsid, 6u);
+    hotspot.numFreqs = 1u;
+    hotspot.freqs[0] = 5745u;
+    assert(q.enqueueWhileBusy(hotspot, &abortActive));
+    assert(abortActive);
+
+    // Cached timer active: targeted scan queues without HW abort
+    NetScanQueue qc = {};
+    qc.beginActive(false, true);
+    assert(qc.enqueueWhileBusy(hotspot, &abortActive));
+    assert(!abortActive);
+
+    QueuedNetScan out = {};
+    assert(q.takeFollowup(&out));
+    assert(!out.pending && out.targeted && out.numSsids == 1u && out.freqs[0] == 5745u);
+    assert(q.activeTargeted);
+    assert(!q.takeFollowup(&out));
+
+    // 4. Complementary 2.4G -> 5G split band sweeps queue & merge unique freqs without HW abort
+    NetScanQueue qBand = {};
+    qBand.beginActive(false, false);
+    QueuedNetScan band5g = {};
+    band5g.targeted = false;
+    band5g.wildcard = true;
+    band5g.numFreqs = 2u;
+    band5g.freqs[0] = 5180u;
+    band5g.freqs[1] = 5745u;
+    abortActive = true;
+    assert(qBand.enqueueWhileBusy(band5g, &abortActive));
+    assert(!abortActive);
+    QueuedNetScan band5gExtra = {};
+    band5gExtra.targeted = false;
+    band5gExtra.wildcard = false;
+    band5gExtra.numFreqs = 2u;
+    band5gExtra.freqs[0] = 5745u;
+    band5gExtra.freqs[1] = 5765u;
+    assert(qBand.enqueueWhileBusy(band5gExtra, &abortActive));
+    assert(!abortActive);
+    assert(qBand.takeFollowup(&out));
+    assert(!out.targeted && out.wildcard && out.numFreqs == 3u);
+    assert(out.freqs[0] == 5180u && out.freqs[1] == 5745u && out.freqs[2] == 5765u);
+
+    // 5. Hotspot restart rotates BSSID: stale (>10s) old BSSID is penalized (-20) vs fresh new BSSID
+    Opd2515WifiBss muods[2] = {};
+    memcpy(muods[0].ssid, "MUOD", 4); muods[0].ssidLen = 4;
+    muods[0].bssid[0] = 0xe2; muods[0].bssid[5] = 0x00;
+    muods[0].freqMhz = 5745u; muods[0].rssiDbm = -30; muods[0].lastSeenMs = now - 15000ULL;
+    memcpy(muods[1].ssid, "MUOD", 4); muods[1].ssidLen = 4;
+    muods[1].bssid[0] = 0x46; muods[1].bssid[5] = 0xf1;
+    muods[1].freqMhz = 5745u; muods[1].rssiDbm = -40; muods[1].lastSeenMs = now - 500ULL;
+    assert(selectJoinBss(muods, 2, reinterpret_cast<const uint8_t *>("MUOD"), 4, nullptr, now) == 1);
+
+    // 6. ScanCoverage custom maxAgeMs (4000ms) honors tighter Control Center refresh window
+    ScanCoverage sc = {};
+    const uint32_t f5g[1] = { 5745u };
+    sc.begin(f5g, 1u, true);
+    sc.finish(true, 10000ULL);
+    assert(sc.covers(f5g, 1u, 13999ULL, 4000ULL));
+    assert(!sc.covers(f5g, 1u, 14000ULL, 4000ULL));
+    assert(sc.covers(f5g, 1u, 14000ULL)); // default 20000ms still covered
+}
+
 int main() {
     testJoinBssSelection();
+    testHotspotScanCacheAndQueue();
     testScanCacheRefresh();
     testScanCoverage();
     testBssPrimaryChannelAndBleed();

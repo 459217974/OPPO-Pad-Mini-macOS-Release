@@ -184,6 +184,13 @@ text_fixups = [
   #    path at +0xd7428 over encrypted Rapport RPIdentity for wireless Continuity Camera.
   "rapportd,cf2ec,740500b5,2b000014",
   "rapportd,db3bc,c0110054,1f2003d5",
+  # WiFiCloudSyncEngine -[WiFiCloudSyncEngineCore readStoreValueForKey:] (26C5035r dyld_shared_cache_arm64e.40 +0x6d0ffe0, +0x6d10078):
+  # Patch `mov w5, #1` -> `mov w5, #0` (waitUntilDone:YES -> NO) on both performSelector:onThread:withObject:waitUntilDone: calls
+  # to break the 5-thread circular deadlock between `Cloud Sync Engine` (clientThread waiting on kvsSemaphore in
+  # __WiFiCloudSyncEngineProcessCloudChangeEvent) and the 4 `com.apple.wifi.wcse.kvs_events` workers when >=5 iCloud KVS
+  # Wi-Fi change notifications arrive before the RunLoop drains.
+  "dyld_shared_cache_arm64e.40,6d0ffe0,25008052,05008052",
+  "dyld_shared_cache_arm64e.40,6d10078,25008052,05008052",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

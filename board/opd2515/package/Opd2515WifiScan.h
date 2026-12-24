@@ -68,6 +68,7 @@ enum EvCode : uint32_t {
     kEvDriverAvailable = 55,
 };
 
+constexpr uint32_t kBssCacheMax = 256u;
 constexpr uint64_t kBssCacheMaxAgeMs = 60000ULL;
 
 inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = kBssCacheMaxAgeMs) {
@@ -76,6 +77,50 @@ inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = 
 
 inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
+}
+
+inline bool isAllZeroSsid(const uint8_t *ssid, uint8_t len) {
+    if (!ssid || len == 0u) return false;
+    for (uint8_t i = 0u; i < len; ++i) {
+        if (ssid[i] != 0u) return false;
+    }
+    return true;
+}
+
+// Select which BSS slot to evict when the cache is full:
+// 1) never evict pinnedBssid (connected/joining AP) when other slots exist;
+// 2) evict stale (> kBssCacheMaxAgeMs) entries first (oldest lastSeenMs, tie-break weakest RSSI);
+// 3) when all candidates are fresh, evict weakest RSSI (tie-break oldest lastSeenMs) so nearby
+//    hotspots survive dense -90 dBm office AP floods across 38-channel sweeps.
+inline uint32_t selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
+                                      const uint8_t *pinnedBssid, uint64_t nowMs) {
+    if (!aps || count == 0u) return 0u;
+    const bool hasPin = hasJoinBssid(pinnedBssid);
+    int bestStale = -1;
+    int bestFresh = -1;
+    int firstNonPin = -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto &ap = aps[i];
+        if (hasPin && memcmp(ap.bssid, pinnedBssid, 6u) == 0) continue;
+        if (firstNonPin < 0) firstNonPin = static_cast<int>(i);
+        const bool fresh = bssIsFresh(nowMs, ap.lastSeenMs);
+        if (!fresh) {
+            if (bestStale < 0 ||
+                ap.lastSeenMs < aps[bestStale].lastSeenMs ||
+                (ap.lastSeenMs == aps[bestStale].lastSeenMs && ap.rssiDbm < aps[bestStale].rssiDbm)) {
+                bestStale = static_cast<int>(i);
+            }
+        } else {
+            if (bestFresh < 0 ||
+                ap.rssiDbm < aps[bestFresh].rssiDbm ||
+                (ap.rssiDbm == aps[bestFresh].rssiDbm && ap.lastSeenMs < aps[bestFresh].lastSeenMs)) {
+                bestFresh = static_cast<int>(i);
+            }
+        }
+    }
+    if (bestStale >= 0) return static_cast<uint32_t>(bestStale);
+    if (bestFresh >= 0) return static_cast<uint32_t>(bestFresh);
+    return (firstNonPin >= 0) ? static_cast<uint32_t>(firstNonPin) : 0u;
 }
 
 // A non-null target pins the BSSID, including when a directed scan is needed.
@@ -94,7 +139,10 @@ inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_
             continue;
         }
         if (!sameSsid) continue;
-        const int score = ap.rssiDbm + ((ap.freqMhz >= 5000u && ap.rssiDbm >= -72) ? 25 : 0);
+        int score = ap.rssiDbm + ((ap.freqMhz >= 5000u && ap.rssiDbm >= -72) ? 25 : 0);
+        if (ap.lastSeenMs != 0u && nowMs > ap.lastSeenMs && (nowMs - ap.lastSeenMs) > 10000ULL) {
+            score -= 20;
+        }
         if (best < 0 || score > bestScore || (score == bestScore && ap.lastSeenMs > aps[best].lastSeenMs)) {
             best = static_cast<int>(i);
             bestScore = score;
@@ -406,14 +454,14 @@ struct ScanCoverage {
         }
         pending = 0;
     }
-    bool covers(const uint32_t *freqs, uint32_t count, uint64_t now) const {
+    bool covers(const uint32_t *freqs, uint32_t count, uint64_t now, uint64_t maxAgeMs = 20000ULL) const {
         if (!count) { freqs = kDefaultScanFreqs; count = kDefaultScanFreqCount; }
         if (!freqs || count > kScanMaxFreqs) return false;
         for (uint32_t i = 0; i < count; ++i) {
             const uint64_t mask = bit(freqs[i]);
             if (!mask) return false;
             const uint64_t seen = completed[__builtin_ctzll(mask)];
-            if (!seen || now < seen || now - seen >= 20000ULL) return false;
+            if (!seen || now < seen || now - seen >= maxAgeMs) return false;
         }
         return true;
     }
@@ -448,6 +496,79 @@ inline bool parseScanMultiple(const uint8_t *req, size_t size, ScanMultipleParse
     out->scanType = scanRdU32(req + kScanMultipleTypeOff);
     return true;
 }
+
+struct QueuedNetScan {
+    bool     pending;
+    bool     targeted;
+    bool     wildcard;
+    uint8_t  numSsids;
+    uint8_t  ssidLens[kScanMultipleSsidMax];
+    uint8_t  ssids[kScanMultipleSsidMax][32];
+    uint32_t numFreqs;
+    uint32_t freqs[kScanMaxFreqs];
+};
+
+// Serialize concurrent targeted scans (e.g., user clicking a hotspot while WiFiAgent's
+// 25/38-ch background scan or 500ms cached-scan timer is active) without double-chaining
+// wildcard background scans. Accessed under gNet.ioctlLock.
+struct NetScanQueue {
+    bool          activeTargeted;
+    bool          cachedTimerActive;
+    QueuedNetScan queued;
+
+    void reset() {
+        activeTargeted = false;
+        cachedTimerActive = false;
+        memset(&queued, 0, sizeof(queued));
+    }
+
+    void beginActive(bool targeted, bool cachedTimer) {
+        activeTargeted = targeted;
+        cachedTimerActive = cachedTimer;
+    }
+
+    bool enqueueWhileBusy(const QueuedNetScan &req, bool *outShouldAbortActive) {
+        if (outShouldAbortActive) *outShouldAbortActive = false;
+        if (!req.targeted && req.numFreqs == 0u) return false;
+        if (req.targeted) {
+            queued = req;
+            queued.pending = true;
+            if (outShouldAbortActive) *outShouldAbortActive = !activeTargeted && !cachedTimerActive;
+            return true;
+        }
+        // Complementary band scan (e.g. 5 GHz nFreqs=25 arriving 10ms behind 2.4 GHz nFreqs=13):
+        // queue or merge unique frequencies instead of dropping 5 GHz on the floor.
+        if (!queued.pending) {
+            queued = req;
+            queued.pending = true;
+            return true;
+        }
+        if (queued.targeted) {
+            // Keep pending targeted scan ahead of background band sweeps.
+            return false;
+        }
+        queued.wildcard = queued.wildcard || req.wildcard;
+        for (uint32_t i = 0u; i < req.numFreqs && queued.numFreqs < kScanMaxFreqs; ++i) {
+            const uint32_t f = req.freqs[i];
+            bool dup = false;
+            for (uint32_t j = 0u; j < queued.numFreqs; ++j) {
+                if (queued.freqs[j] == f) { dup = true; break; }
+            }
+            if (!dup) queued.freqs[queued.numFreqs++] = f;
+        }
+        return true;
+    }
+
+    bool takeFollowup(QueuedNetScan *out) {
+        if (!queued.pending || !out) return false;
+        *out = queued;
+        out->pending = false;
+        memset(&queued, 0, sizeof(queued));
+        activeTargeted = out->targeted;
+        cachedTimerActive = false;
+        return true;
+    }
+};
 
 inline void pickScanMultipleTarget(const ScanMultipleParsed &s, const uint8_t **ssid, uint32_t *len) {
     if (s.named == 1u && !s.wildcard) {
@@ -504,7 +625,8 @@ inline void stampScanResult(ScanResult &r, const uint8_t *ies, uint32_t ieLen,
         uint32_t avail = reqBytes - kScanElementsOff;
         room = static_cast<uint16_t>(avail < kScanElementsMax ? avail : kScanElementsMax);
     }
-    uint16_t copyLen = static_cast<uint16_t>(ieLen < room ? ieLen : room);
+    // CoreWLAN parses this field as a sequence of complete information elements.
+    const uint16_t copyLen = static_cast<uint16_t>(trimIeToBoundary(ies, ieLen, room));
     r.age_ms = ageMs;
     const uint64_t ageNs = static_cast<uint64_t>(ageMs) * 1000000ULL;
     r.timestamp = nowNs > ageNs ? nowNs - ageNs : 0ULL;

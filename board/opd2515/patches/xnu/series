@@ -40,3 +40,4 @@
 0043-opd2515-s2idle-core.patch
 0044-opd2515-ufs-hibern8.patch
 0045-opd2515-system-sleep.patch
+0046-opd2515-reapply-text-fixup-on-cs-bitmap-hit.patch

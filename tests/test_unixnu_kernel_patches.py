@@ -178,6 +178,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "#if 0",
                 "ENOENT",
             ],
+            "0046-opd2515-reapply-text-fixup-on-cs-bitmap-hit.patch": [
+                "vm_page_validate_cs_fast",
+                "cs_text_fixup_page",
+                "ml_timebase_user_fixup",
+                "cache_sync_page",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")
