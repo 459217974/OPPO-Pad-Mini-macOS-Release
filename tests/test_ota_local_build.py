@@ -177,6 +177,8 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         self.defconfig_calls = 0
         self.fail_defconfig = False
         self.create_config = True
+        self.submodule_revision = None
+        self.interrupt_submodules = False
 
     def write_source(self, config: bytes) -> None:
         entries = {
@@ -208,9 +210,19 @@ class OtaDefconfigCacheTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout=self.upstream_sha + "\n", stderr="")
         if isinstance(cmd, list) and cmd[0] == "git" and "status" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=" M profiles/test.config\n" if self.upstream_dirty else "", stderr="")
+        if isinstance(cmd, list) and cmd[0] == "git" and "--verify" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if isinstance(cmd, list) and cmd[0] == "git" and "checkout" in cmd:
+            self.upstream_sha = cmd[-1]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if isinstance(cmd, list) and cmd[0] == "git" and cmd[3:] == ["submodule", "update", "--init", "--recursive"]:
+            if self.interrupt_submodules:
+                raise KeyboardInterrupt
+            self.submodule_revision = self.upstream_sha
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         self.fail(f"Unexpected host command: {cmd}")
 
-    def build(self) -> None:
+    def build(self, unixnu_commit: str = "") -> None:
         with (patch.object(olb.os, "environ", dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD="")),
               patch.object(olb.os, "symlink"),
               patch.object(olb, "discover_llvm_bin", return_value=self.llvm_bin),
@@ -219,8 +231,19 @@ class OtaDefconfigCacheTests(unittest.TestCase):
               patch.object(olb, "extract_payloads_from_fat32", return_value=("args", [])),
               patch.object(olb.subprocess, "run", side_effect=self.fake_run)):
             result = olb.build_from_source_tarball(source_tarball=self.tar, workspace=self.workspace,
-                                                   out_dir=self.root / "out")
+                                                   out_dir=self.root / "out", unixnu_commit=unixnu_commit)
             self.assertTrue(result["ok"])
+
+    def test_interrupted_submodule_sync_is_finished_by_the_next_build(self) -> None:
+        target = "c" * 40
+        self.interrupt_submodules = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.build(target)
+        self.assertEqual(self.upstream_sha, target)
+        self.assertIsNone(self.submodule_revision)
+        self.interrupt_submodules = False
+        self.build(target)
+        self.assertEqual(self.submodule_revision, target)
 
     def test_reuses_only_when_source_defconfig_unchanged(self) -> None:
         self.build()

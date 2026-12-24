@@ -66,8 +66,17 @@ public enum OPDProcessRunner {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
+        // Both pipes are drained at the same time: a child blocks once a pipe nobody reads is full (64 KB), and then
+        // never closes the other one.
+        var errData = Data()
+        let errDone = DispatchGroup()
+        errDone.enter()
+        Thread.detachNewThread {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errDone.leave()
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
         proc.waitUntilExit()
         return Output(
             exitCode: proc.terminationStatus,
@@ -813,6 +822,44 @@ public final class OPDLocalPackage {
 
 // MARK: - Self-Hosted Compliant Local Builder Bridge (`ota_local_build.py`)
 
+/// Splits the merged stdout and stderr of the builder into progress events and a tail of everything else.
+struct OPDBuilderOutput {
+    static let tailLimit = 8192
+    private var pending = Data()
+    private var tail = Data()
+    private let decoder = JSONDecoder()
+
+    /// The last `tailLimit` bytes that are not progress events.
+    var diagnostics: String {
+        String(decoding: (tail + pending).suffix(Self.tailLimit), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    mutating func append(_ chunk: Data) -> [OPDProgressEvent] {
+        pending.append(chunk)
+        var events: [OPDProgressEvent] = []
+        while let nl = pending.firstIndex(of: UInt8(ascii: "\n")) {
+            let line = Data(pending[...nl])
+            pending.removeSubrange(...nl)
+            if let ev = try? decoder.decode(OPDProgressEvent.self, from: line), ev.type == "progress" {
+                events.append(ev)
+            } else {
+                keep(line)
+            }
+        }
+        // A progress event is far shorter than this, so an endless line is only worth its tail.
+        if pending.count > 8 * Self.tailLimit {
+            keep(pending)
+            pending = Data()
+        }
+        return events
+    }
+
+    private mutating func keep(_ data: Data) {
+        tail = Data((tail + data).suffix(Self.tailLimit))
+    }
+}
+
 public enum OPDLocalBuilderBridge {
     private struct BuiltComponentJSON: Codable {
         let id: String
@@ -961,32 +1008,22 @@ public enum OPDLocalBuilderBridge {
             args += ["--git-sha", gitSha]
         }
         proc.arguments = args
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        // Compilers write any amount to both streams. One pipe with one reader cannot leave the builder blocked.
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
         try proc.run()
 
-        let decoder = JSONDecoder()
-        var lineBuf = Data()
-        let fh = outPipe.fileHandleForReading
+        var output = OPDBuilderOutput()
+        let fh = pipe.fileHandleForReading
         while true {
             let chunk = try fh.read(upToCount: 4096) ?? Data()
             if chunk.isEmpty { break }
-            lineBuf.append(chunk)
-            while let nl = lineBuf.firstIndex(of: UInt8(ascii: "\n")) {
-                let line = Data(lineBuf[..<nl])
-                lineBuf.removeSubrange(...nl)
-                if let ev = try? decoder.decode(OPDProgressEvent.self, from: line), ev.type == "progress" {
-                    onProgress?(ev)
-                }
-            }
+            for ev in output.append(chunk) { onProgress?(ev) }
         }
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errStr = String(data: errData, encoding: .utf8) ?? ""
-            throw OPDUpdaterSysError.commandFailed("ota_local_build.py build", proc.terminationStatus, errStr.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw OPDUpdaterSysError.commandFailed("ota_local_build.py build", proc.terminationStatus, output.diagnostics)
         }
 
         let resPath = outDir.appendingPathComponent("local-build-result.json")

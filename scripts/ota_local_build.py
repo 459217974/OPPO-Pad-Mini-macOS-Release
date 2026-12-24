@@ -789,7 +789,8 @@ def build_from_source_tarball(
                 if not has_local:
                     subprocess.run(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], check=True)
                 subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True)
-                subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
+            # HEAD moves before the submodules do, so a matching HEAD does not prove that an interrupted sync finished.
+            subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.

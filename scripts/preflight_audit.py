@@ -1059,6 +1059,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_ota_system = ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift"
+    swift_ota_process_test = ROOT / "tests/updater_subprocess_swift_test.swift"
+    if run_macos and all(p.is_file() for p in (swift_ota, swift_ota_system, swift_ota_process_test)):
+        jobs.append(
+            lambda: _run_swift(
+                "updater_subprocess_swift_test",
+                [swift_ota, swift_ota_system, swift_ota_process_test],
+                frameworks=["Foundation", "CryptoKit", "IOKit", "Security"],
+            )
+        )
+
     swift_update_ui = ROOT / "tools/tablet/OPDTouchControl/OPDUpdateStateCore.swift"
     swift_update_ui_test = ROOT / "tests/update_ui_state_swift_test.swift"
     if run_macos and swift_ota.is_file() and swift_update_ui.is_file() and swift_update_ui_test.is_file():
