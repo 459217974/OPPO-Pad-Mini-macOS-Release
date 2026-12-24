@@ -1112,6 +1112,14 @@ def gate_c_host_unit_test(
             )
         )
 
+    package_test = ROOT / "tests/test_package_companions.py"
+    if run_portable and package_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_package_companions", package_test, [ROOT / "scripts/package_companions.sh"],
+            )
+        )
+
     tg_test = ROOT / "tests/test_notify_telegram_release.py"
     if run_portable and tg_test.is_file():
         jobs.append(
