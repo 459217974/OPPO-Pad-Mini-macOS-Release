@@ -1167,10 +1167,12 @@ struct LinkCheck {
         if (++answers >= kLinkAnswers) stop();
         else dueMs = now + kLinkRecheckMs;
     }
-    void txDone(uint32_t descId, bool acked, uint64_t now) {
-        for (uint32_t i = 0u; acked && i < probes; ++i) {
-            if (desc[i] == descId) return heard(now);
+    // Whether `descId` is one of the probes that wait for an answer.
+    bool isProbe(uint32_t descId) const {
+        for (uint32_t i = 0u; active && i < probes; ++i) {
+            if (desc[i] == descId) return true;
         }
+        return false;
     }
 };
 

@@ -2436,6 +2436,10 @@ static void testWpssRestart() {
     }
 }
 
+static void linkTxDone(LinkCheck &c, uint32_t descId, bool acked, uint64_t now) {
+    if (acked && c.isProbe(descId)) c.heard(now);
+}
+
 static void testLinkCheck() {
     using namespace opd2515_wmi;
     for (uint32_t r = 0u; r < 16u; ++r) assert(roamMayBeLinkLoss(r) == (r == 2u || r == 5u || r == 9u));
@@ -2453,7 +2457,7 @@ static void testLinkCheck() {
             if (s != LinkStep::Probe) continue;
             assert(t >= sleepTo && t >= scanTo);
             c.sent(100u + r.probes);
-            c.txDone(100u + r.probes++, t >= backMs, t);
+            linkTxDone(c, 100u + r.probes++, t >= backMs, t);
         }
         return r;
     };
@@ -2470,10 +2474,10 @@ static void testLinkCheck() {
     c.start(1000u); // answers once, then goes away while the firmware stays silent
     assert(c.step(1000u, false, false) == LinkStep::Probe);
     c.sent(7u);
-    c.txDone(8u, true, 1010u);  // another frame
-    c.txDone(7u, false, 1010u); // not acknowledged
+    linkTxDone(c, 8u, true, 1010u);  // another frame
+    linkTxDone(c, 7u, false, 1010u); // not acknowledged
     assert(c.probes == 1u);
-    c.txDone(7u, true, 1020u);
+    linkTxDone(c, 7u, true, 1020u);
     assert(c.active && c.probes == 0u && c.answers == 1u);
     r = run(c, 1030u, 60000u, kNever, 0u, 0u);
     assert(r.lostMs == 1020u + kLinkRecheckMs + kLinkProbes * kLinkProbeMs);
@@ -2505,7 +2509,7 @@ static void testLinkCheck() {
     c.sent(1u);
     assert(c.step(1500u, false, false) == LinkStep::Probe);
     c.sent(2u);
-    c.txDone(1u, true, 1600u);
+    linkTxDone(c, 1u, true, 1600u);
     assert(c.active && c.probes == 0u && c.answers == 1u);
     c.start(1700u);
     r = run(c, 1700u, 60000u, 0u, 0u, 0u);

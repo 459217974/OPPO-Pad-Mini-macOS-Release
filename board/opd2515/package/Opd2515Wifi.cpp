@@ -495,6 +495,8 @@ struct WifiCtrlState {
     PendingConnectReq pendConn = {};
     volatile bool     pendDisconnect = false;
     LinkCheck         linkCheck;
+    volatile uint32_t pendLinkTest = 0u;  // `s6 wifi link`: 1 = ask the AP, 2 = ask an address that no AP has
+    bool              linkTestGone = false;
     volatile bool     dbglogEnabled = true;
     volatile bool     diagAutoDisable = false;
     volatile bool     pendDbglogOff = false;
@@ -1795,6 +1797,20 @@ void wifiAwdlNotePresence(uint64_t tsfUs, uint32_t freqMhz, bool timed) {
     IOLockUnlock(gWifi.lock);
 }
 
+constexpr uint8_t kLinkTestNoAp[6] = { 0x02u, 0u, 0u, 0u, 0u, 1u }; // locally administered: no AP answers for it
+
+// Worker thread: something shows that the AP is still there.
+void wifiLinkHeard(const char *by, bool toProbe = false) {
+    LinkCheck &c = gWifi.linkCheck;
+    if (!c.active || c.probes == 0u || (gWifi.linkTestGone && !toProbe)) return;
+    sm8845_usbcon_printf("[wifi] link check: the AP is there (%s, probe %u)\r\n", by, c.probes);
+    c.heard(wifiNowMs());
+}
+
+void wifiLinkTxDone(uint32_t descId, uint32_t status) {
+    if (status == 0u && gWifi.linkCheck.isProbe(descId)) wifiLinkHeard("acknowledged", true);
+}
+
 void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     if (tlvLen < 0x48u) { gWifi.mgmtDropShort++; return; }
     uint16_t len0 = static_cast<uint16_t>(rdLe32(tlvs) & 0xffffu);
@@ -2117,7 +2133,7 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     }
     if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
         gWifi.connRssiDbm = rssi;
-        gWifi.linkCheck.heard(wifiNowMs());
+        wifiLinkHeard("beacon or probe response");
     }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
 }
@@ -2614,7 +2630,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
                 gWifi.awdlMgmtTxConsecErr++;
             }
         } else if (tlvLen >= 0x0cu) {
-            gWifi.linkCheck.txDone(descId, st == 0u, wifiNowMs());
+            wifiLinkTxDone(descId, st);
         }
         if (st != 0u) sm8845_usbcon_printf("[wifi] WMI MGMT_TX_COMP desc=0x%x status=%u\r\n", descId, st);
     } else if (evtId == kWmiEvtMgmtTxBundleComp) {
@@ -2659,7 +2675,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
                     }
                 }
             } else {
-                gWifi.linkCheck.txDone(descId, st == 0u, wifiNowMs());
+                wifiLinkTxDone(descId, st);
             }
         }
     } else if (evtId == kWmiEvtOffchanDataTxComp) {
@@ -3460,7 +3476,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         } else if (gWifi.staState == OPD_STA_UP && gWifi.cb.onRxEth) {
             gWifi.en0LastDataMs = wifiNowMs();
             __atomic_store_n(&gLastRxMs, wifiNowMs(), __ATOMIC_RELAXED);
-            gWifi.linkCheck.heard(wifiNowMs());
+            wifiLinkHeard("data");
             gWifi.cb.onRxEth(eth, ethLen);
             delivered++;
         } else if (gWifi.staState == OPD_STA_KEYS && gWifi.dpRxKeysNonEapolLogged < 4u) {
@@ -6363,11 +6379,20 @@ void wifiWowLeave() {
 __attribute__((noinline))
 void wifiLinkCheckTick(uint64_t nowMs) {
     LinkCheck &c = gWifi.linkCheck;
-    if (!c.active) return;
+    if (const uint32_t test = __atomic_exchange_n(&gWifi.pendLinkTest, 0u, __ATOMIC_ACQ_REL)) {
+        c.stop();
+        c.start(nowMs);
+        gWifi.linkTestGone = test == 2u;
+    }
+    if (!c.active) {
+        gWifi.linkTestGone = false;
+        return;
+    }
     if (gWifi.staState != OPD_STA_UP) return c.stop();
+    const bool gone = gWifi.linkTestGone;
     const LinkStep step = c.step(nowMs, opd2515_sys_asleep() || opd2515_lpm_is_sleeping() != 0, gWifi.scanActive);
     if (step == LinkStep::Probe) {
-        const uint32_t len = buildProbeReqFrame(gWifi.mgmtFrameBuf, sizeof(gWifi.mgmtFrameBuf), gWifi.macAddr, gWifi.connBssid,
+        const uint32_t len = buildProbeReqFrame(gWifi.mgmtFrameBuf, sizeof(gWifi.mgmtFrameBuf), gWifi.macAddr, gone ? kLinkTestNoAp : gWifi.connBssid,
                                                 gWifi.connSsid, gWifi.connSsidLen, gWifi.connFreqMhz > 3000u, gWifi.mgmtSeqNum++);
         const uint32_t descId = gWifi.mgmtDescSeq & 0x7fffu;
         if (len && wifiSendMgmtFrame(gWifi.mgmtFrameBuf, len, 0u)) c.sent(descId);
@@ -7452,6 +7477,12 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
         bool ok = wifiSetDbglogEnable(true);
         sm8845_usbcon_printf("[wifi] WPSS dbglog ON -> %u\r\n", ok ? 1u : 0u);
+        return true;
+    }
+    if (strcmp(subcmd, "link") == 0 || strcmp(subcmd, "link gone") == 0) {
+        // As after a beacon miss. "gone" ends the connection when the check works.
+        __atomic_store_n(&gWifi.pendLinkTest, subcmd[4] ? 2u : 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("[wifi] link check requested\r\n");
         return true;
     }
     if (strcmp(subcmd, "diag off") == 0) {
