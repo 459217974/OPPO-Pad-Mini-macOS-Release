@@ -1160,6 +1160,21 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         h = parseGoodixHbpHeader(nullptr, proto, 4096u);
         assert(h.status == kHbpHdrNotReady && proto == kHbpProtoAuto);
 
+        // Bad-length 14B header while in Auto must NOT lock protocol
+        uint8_t autoBad14[16] = {};
+        autoBad14[0] = 0x80u; autoBad14[1] = 0x01u;
+        autoBad14[6] = 0x00u; autoBad14[7] = 0x20u; // 8192 > 4096
+        fillGoodixChecksum16Le(autoBad14, 14u);
+        autoBad14[14] = 0x55u; autoBad14[15] = 0xaau; // keep 16B checksum invalid
+        h = parseGoodixHbpHeader(autoBad14, proto, 4096u);
+        assert(h.status == kHbpHdrBadLength && proto == kHbpProtoAuto && h.proto == kHbpProtoAuto);
+
+        autoBad14[6] = 8u; autoBad14[7] = 0u; // 8 < 16
+        fillGoodixChecksum16Le(autoBad14, 14u);
+        autoBad14[14] = 0x55u; autoBad14[15] = 0xaau;
+        h = parseGoodixHbpHeader(autoBad14, proto, 4096u);
+        assert(h.status == kHbpHdrBadLength && proto == kHbpProtoAuto && h.proto == kHbpProtoAuto);
+
         // Valid 3092-byte mutual-cap frame with uplink flag (0x10)
         uint8_t leg[16] = {};
         leg[0] = 0x80u; leg[1] = 0x01u; leg[2] = 0x00u; leg[3] = 0x01u;
@@ -1204,6 +1219,21 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
     // 19c. New 16-byte HBP header auto-detection (checksum at [14..15], len at [3..4], reset at hdr[7]&0x01)
     {
         GoodixHbpProto proto = kHbpProtoAuto;
+
+        // Bad-length 16B header while in Auto must NOT lock protocol
+        uint8_t autoBad16[16] = {};
+        autoBad16[0] = 0x80u; autoBad16[1] = 0x02u;
+        autoBad16[3] = 0x00u; autoBad16[4] = 0x20u; // 8192 > 4096
+        autoBad16[12] = 0x33u; autoBad16[13] = 0x44u; // non-matching 14B checksum
+        fillGoodixChecksum16Le(autoBad16, 16u);
+        GoodixHbpHeader h = parseGoodixHbpHeader(autoBad16, proto, 4096u);
+        assert(h.status == kHbpHdrBadLength && proto == kHbpProtoAuto && h.proto == kHbpProtoAuto);
+
+        autoBad16[3] = 8u; autoBad16[4] = 0u; // 8 < 16
+        fillGoodixChecksum16Le(autoBad16, 16u);
+        h = parseGoodixHbpHeader(autoBad16, proto, 4096u);
+        assert(h.status == kHbpHdrBadLength && proto == kHbpProtoAuto && h.proto == kHbpProtoAuto);
+
         uint8_t n16[16] = {};
         n16[0] = 0x80u; n16[1] = 0x02u;
         n16[3] = static_cast<uint8_t>(2048u & 0xffu);
@@ -1211,7 +1241,7 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         n16[7] = 0x00u;
         n16[12] = 0x33u; n16[13] = 0x44u; // non-matching 14B checksum forces 16B detection
         fillGoodixChecksum16Le(n16, 16u);
-        GoodixHbpHeader h = parseGoodixHbpHeader(n16, proto, 4096u);
+        h = parseGoodixHbpHeader(n16, proto, 4096u);
         assert(h.status == kHbpHdrOk && proto == kHbpProtoNew16 && h.proto == kHbpProtoNew16);
         assert(h.frameLen == 2048u && !h.hasReset && h.seqTag == rdLe16(n16 + 14u));
 
@@ -1220,6 +1250,40 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         fillGoodixChecksum16Le(n16, 16u);
         h = parseGoodixHbpHeader(n16, proto, 4096u);
         assert(h.status == kHbpHdrOk && h.hasReset);
+    }
+
+    // 19c-2. Valid 16B header colliding with 14B checksum (with invalid 14B frameLen)
+    // must fall through to 16B and lock kHbpProtoNew16 instead of locking Legacy14.
+    {
+        GoodixHbpProto proto = kHbpProtoAuto;
+        uint8_t colHi[16] = {};
+        colHi[0] = 0x80u; colHi[1] = 0x02u;
+        colHi[3] = static_cast<uint8_t>(2048u & 0xffu);
+        colHi[4] = static_cast<uint8_t>((2048u >> 8u) & 0xffu); // valid 16B frameLen = 2048
+        colHi[6] = 0x00u; colHi[7] = 0x20u; // invalid 14B frameLen = 8192 > 4096; (colHi[7] & 0x01) == 0
+        fillGoodixChecksum16Le(colHi, 14u); // fabricate 14B checksum collision
+        fillGoodixChecksum16Le(colHi, 16u); // valid 16B checksum
+        assert(goodixChecksum16LeValid(colHi, 14u) && goodixChecksum16LeValid(colHi, 16u));
+
+        GoodixHbpHeader h = parseGoodixHbpHeader(colHi, proto, 4096u);
+        assert(h.status == kHbpHdrOk && proto == kHbpProtoNew16 && h.proto == kHbpProtoNew16);
+        assert(h.frameType == 0x02u && h.frameLen == 2048u && !h.hasReset);
+        assert(h.seqTag == rdLe16(colHi + 14u));
+
+        // Same collision where 14B frameLen is 0 (< 16)
+        proto = kHbpProtoAuto;
+        uint8_t colZero[16] = {};
+        colZero[0] = 0x80u; colZero[1] = 0x02u;
+        colZero[3] = static_cast<uint8_t>(2048u & 0xffu);
+        colZero[4] = static_cast<uint8_t>((2048u >> 8u) & 0xffu);
+        fillGoodixChecksum16Le(colZero, 14u);
+        fillGoodixChecksum16Le(colZero, 16u);
+        assert(goodixChecksum16LeValid(colZero, 14u) && goodixChecksum16LeValid(colZero, 16u));
+
+        h = parseGoodixHbpHeader(colZero, proto, 4096u);
+        assert(h.status == kHbpHdrOk && proto == kHbpProtoNew16 && h.proto == kHbpProtoNew16);
+        assert(h.frameType == 0x02u && h.frameLen == 2048u && !h.hasReset);
+        assert(h.seqTag == rdLe16(colZero + 14u));
     }
 
     // 19d. GT9966 IC reset status classification (@ 0x10274)

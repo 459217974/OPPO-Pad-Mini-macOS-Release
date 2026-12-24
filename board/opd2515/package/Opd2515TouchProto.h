@@ -426,8 +426,66 @@ struct GoodixHbpHeader {
     bool               hasReset;
 };
 
+// Parse and validate a 16-byte Goodix GT9966 HBP header against one concrete protocol candidate.
+inline GoodixHbpHeader parseGoodixHbpHeaderAs(
+    const uint8_t *hdr,
+    GoodixHbpProto cand,
+    uint16_t maxFrameLen
+) {
+    GoodixHbpHeader out = {};
+    out.proto = cand;
+    if (!hdr || hdr[0] != 0x80u) {
+        out.status = kHbpHdrNotReady;
+        return out;
+    }
+
+    if (cand == kHbpProtoLegacy14) {
+        if (!goodixChecksum16LeValid(hdr, 14u)) {
+            out.status = kHbpHdrBadChecksum;
+            return out;
+        }
+        out.frameType = hdr[1];
+        out.frameLen  = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[6]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[7]) << 8u));
+        out.flags     = hdr[9];
+        out.hasUplink = (hdr[9] & 0x10u) != 0u;
+        out.hasReset  = (hdr[9] & 0x80u) != 0u;
+        out.seqTag    = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[12]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[13]) << 8u));
+    } else if (cand == kHbpProtoNew16) {
+        if (!goodixChecksum16LeValid(hdr, 16u)) {
+            out.status = kHbpHdrBadChecksum;
+            return out;
+        }
+        out.frameType = hdr[1];
+        out.frameLen  = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[3]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[4]) << 8u));
+        out.flags     = hdr[7];
+        out.hasUplink = false;
+        out.hasReset  = (hdr[7] & 0x01u) != 0u;
+        out.seqTag    = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[14]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[15]) << 8u));
+    } else {
+        out.status = kHbpHdrBadChecksum;
+        return out;
+    }
+
+    if (!out.hasReset && (out.frameLen < 16u || (maxFrameLen > 0u && out.frameLen > maxFrameLen))) {
+        out.status = kHbpHdrBadLength;
+        return out;
+    }
+    out.status = kHbpHdrOk;
+    return out;
+}
+
 // Parse and checksum-verify a 16-byte Goodix GT9966 HBP frame header.
-// Auto-locks `lockedProto` on the first valid header (14B legacy first, then 16B new).
+// Auto-locks `lockedProto` on the first fully valid header (14B legacy first, then 16B new),
+// only after both checksum and frameLen validation succeed so a corrupted first frame or a
+// 14B checksum collision on a 16B header cannot lock onto the wrong protocol.
 // Reset-flag headers are allowed through even when frameLen == 0 so IC reset status
 // at touch_data/ges_addr (0x10274) is always inspected and cleared.
 inline GoodixHbpHeader parseGoodixHbpHeader(
@@ -443,59 +501,29 @@ inline GoodixHbpHeader parseGoodixHbpHeader(
     }
 
     if (lockedProto == kHbpProtoAuto) {
-        if (goodixChecksum16LeValid(hdr, 14u)) {
+        GoodixHbpHeader h14 = parseGoodixHbpHeaderAs(hdr, kHbpProtoLegacy14, maxFrameLen);
+        if (h14.status == kHbpHdrOk) {
             lockedProto = kHbpProtoLegacy14;
-        } else if (goodixChecksum16LeValid(hdr, 16u)) {
+            return h14;
+        }
+        GoodixHbpHeader h16 = parseGoodixHbpHeaderAs(hdr, kHbpProtoNew16, maxFrameLen);
+        if (h16.status == kHbpHdrOk) {
             lockedProto = kHbpProtoNew16;
-        } else {
-            out.status = kHbpHdrBadChecksum;
-            return out;
+            return h16;
         }
-    } else if (lockedProto == kHbpProtoLegacy14) {
-        if (!goodixChecksum16LeValid(hdr, 14u)) {
-            out.status = kHbpHdrBadChecksum;
-            return out;
+        if (h14.status == kHbpHdrBadLength) {
+            h14.proto = kHbpProtoAuto;
+            return h14;
         }
-    } else if (lockedProto == kHbpProtoNew16) {
-        if (!goodixChecksum16LeValid(hdr, 16u)) {
-            out.status = kHbpHdrBadChecksum;
-            return out;
+        if (h16.status == kHbpHdrBadLength) {
+            h16.proto = kHbpProtoAuto;
+            return h16;
         }
-    } else {
         out.status = kHbpHdrBadChecksum;
         return out;
     }
 
-    out.proto = lockedProto;
-    out.frameType = hdr[1];
-    if (lockedProto == kHbpProtoLegacy14) {
-        out.frameLen = static_cast<uint16_t>(
-            static_cast<uint16_t>(hdr[6]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(hdr[7]) << 8u));
-        out.flags     = hdr[9];
-        out.hasUplink = (hdr[9] & 0x10u) != 0u;
-        out.hasReset  = (hdr[9] & 0x80u) != 0u;
-        out.seqTag    = static_cast<uint16_t>(
-            static_cast<uint16_t>(hdr[12]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(hdr[13]) << 8u));
-    } else {
-        out.frameLen = static_cast<uint16_t>(
-            static_cast<uint16_t>(hdr[3]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(hdr[4]) << 8u));
-        out.flags     = hdr[7];
-        out.hasUplink = false;
-        out.hasReset  = (hdr[7] & 0x01u) != 0u;
-        out.seqTag    = static_cast<uint16_t>(
-            static_cast<uint16_t>(hdr[14]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(hdr[15]) << 8u));
-    }
-
-    if (!out.hasReset && (out.frameLen < 16u || (maxFrameLen > 0u && out.frameLen > maxFrameLen))) {
-        out.status = kHbpHdrBadLength;
-        return out;
-    }
-    out.status = kHbpHdrOk;
-    return out;
+    return parseGoodixHbpHeaderAs(hdr, lockedProto, maxFrameLen);
 }
 
 enum GoodixResetEvent : uint8_t {
