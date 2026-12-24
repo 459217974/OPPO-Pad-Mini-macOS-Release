@@ -147,6 +147,7 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var alsEnable: Bool = false
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
+    @Published var kernelSwitchNotes: [OPDKernelSwitch: String] = [:]
     @Published var hallEnable: Bool = false
     // Written and kept across restarts by opd-unlockd (power_prefs.json)
     @Published var powerLongPressAvailable: Bool = false
@@ -157,6 +158,8 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var torchAvailable: Bool = false
     @Published var torchLevel: Int = 0
     @Published var torchMa: Int = 0
+    @Published var torchError: String = ""
+    @Published var usbError: String = ""
     @Published var torchPreferredLevel: Int = 2
     @Published var usbAutoEnableOnLogin: Bool {
         didSet { UserDefaults.standard.set(usbAutoEnableOnLogin, forKey: "OPDUsbAutoEnableOnLogin") }
@@ -195,6 +198,10 @@ final class OPDTelemetryStore: ObservableObject {
     var onMenuBarMetricsChanged: ((OPDTelemetryStore) -> Void)?
     var onControlSwitchesChanged: (() -> Void)?
 
+    private let kernelSwitchQueue = DispatchQueue(label: "org.unixnu.opdtouch.kernelswitch", qos: .userInitiated)
+    private static let chargeLimitPctKey = "OPDChargeLimitPct"
+    /// The percentage slider is being dragged; samples leave `chargeLimitPct` alone.
+    var chargeLimitEditing = false
     private var popoverVisible = false
     private var mainWindowVisible = false
     private var mainWindowOverviewActive = true
@@ -216,6 +223,8 @@ final class OPDTelemetryStore: ObservableObject {
         } else {
             self.usbIdleAutoOff = true
         }
+        let storedPct = UserDefaults.standard.integer(forKey: Self.chargeLimitPctKey)
+        if opdChargeLimitRange.contains(storedPct) { self.chargeLimitPct = storedPct }
         let storedMa = UserDefaults.standard.integer(forKey: "OPDUsbVbusMaPreset")
         self.usbVbusMaPreset = (storedMa == 1000) ? 1000 : 500
         bridge.onSampleUpdated = { [weak self] s, subs in
@@ -235,8 +244,9 @@ final class OPDTelemetryStore: ObservableObject {
                         self.chargeLimitOn = s.chgLimitOn
                         changed = true
                     }
-                    if s.chgLimitPct >= 60 && s.chgLimitPct <= 95 && self.chargeLimitPct != Int(s.chgLimitPct) {
-                        self.chargeLimitPct = Int(s.chgLimitPct)
+                    let pct = opdChargeLimitPct(shown: self.chargeLimitPct, kernelOn: s.chgLimitOn, kernelPct: Int(s.chgLimitPct))
+                    if self.chargeLimitPct != pct && !self.chargeLimitEditing {
+                        self.chargeLimitPct = pct
                         changed = true
                     }
                     if self.hallEnable != s.hallEnable {
@@ -303,10 +313,14 @@ final class OPDTelemetryStore: ObservableObject {
 
     func setTorchLevel(_ level: Int) {
         let clamped = min(max(level, 0), 4)
+        torchError = ""
         if bridge.setTorchLevel(Int32(clamped)) {
             if clamped > 0 { torchPreferredLevel = clamped }
             refreshTorchStatusFromKernel()
             onControlSwitchesChanged?()
+        } else {
+            refreshTorchStatusFromKernel()
+            torchError = "未能设置"
         }
     }
 
@@ -325,36 +339,37 @@ final class OPDTelemetryStore: ObservableObject {
 
     private func applyUsbAutoRestoreIfNeeded() {
         guard usbAutoEnableOnLogin, usbStatus.available, !usbStatus.isEnabled else { return }
-        _ = bridge.setUsbIdleTimeoutSec(usbIdleAutoOff ? 600 : 0)
-        _ = bridge.setUsbVbusMa(Int32(usbVbusMaPreset))
-        _ = bridge.setUsbOtgMode(usbPreferUsb3 ? 2 : 1)
+        setUsbOtgEnabled(true)
+    }
+
+    private func finishUsbChange(_ ok: Bool, _ what: String) {
+        usbError = ok ? "" : "\(what)失败：驱动拒绝了这次设置，已恢复显示实际状态。"
         refreshUsbStatusFromKernel()
     }
 
     func setUsbOtgEnabled(_ enabled: Bool) {
+        var ok = true
         if enabled {
-            _ = bridge.setUsbIdleTimeoutSec(usbIdleAutoOff ? 600 : 0)
-            _ = bridge.setUsbVbusMa(Int32(usbVbusMaPreset))
-            _ = bridge.setUsbOtgMode(usbPreferUsb3 ? 2 : 1)
+            ok = bridge.setUsbIdleTimeoutSec(usbIdleAutoOff ? 600 : 0)
+            ok = bridge.setUsbVbusMa(Int32(usbVbusMaPreset)) && ok
+            ok = bridge.setUsbOtgMode(usbPreferUsb3 ? 2 : 1) && ok
         } else {
-            _ = bridge.setUsbOtgMode(0)
+            ok = bridge.setUsbOtgMode(0)
         }
-        refreshUsbStatusFromKernel()
+        finishUsbChange(ok, enabled ? "启用 OTG" : "关闭 OTG")
     }
 
     func setUsbPreferUsb3(_ usb3: Bool) {
         usbPreferUsb3 = usb3
         if usbStatus.isEnabled {
-            _ = bridge.setUsbOtgMode(usb3 ? 2 : 1)
-            refreshUsbStatusFromKernel()
+            finishUsbChange(bridge.setUsbOtgMode(usb3 ? 2 : 1), "切换 USB 速度")
         }
     }
 
     func setUsbIdleAutoOff(_ autoOff: Bool) {
         usbIdleAutoOff = autoOff
         if usbStatus.available {
-            _ = bridge.setUsbIdleTimeoutSec(autoOff ? 600 : 0)
-            refreshUsbStatusFromKernel()
+            finishUsbChange(bridge.setUsbIdleTimeoutSec(autoOff ? 600 : 0), "设置自动关闭")
         }
     }
 
@@ -362,32 +377,56 @@ final class OPDTelemetryStore: ObservableObject {
         let clamped = (ma == 1000) ? 1000 : 500
         usbVbusMaPreset = clamped
         if usbStatus.available {
-            _ = bridge.setUsbVbusMa(Int32(clamped))
-            refreshUsbStatusFromKernel()
+            finishUsbChange(bridge.setUsbVbusMa(Int32(clamped)), "设置供电限流")
         }
     }
 
     func setAlsEnable(_ on: Bool) {
-        if bridge.setAlsEnable(on) {
-            alsEnable = on
-            onControlSwitchesChanged?()
-        }
+        alsEnable = on
+        storeKernelSwitch(.autoBrightness, value: on) { $0.setAlsEnable(on) }
     }
 
     func setChargeLimit(enabled: Bool, pct: Int? = nil) {
-        let targetPct = min(max(pct ?? chargeLimitPct, 60), 95)
-        let val: Int32 = enabled ? Int32(targetPct) : 0
-        if bridge.setChargeLimit(val) {
-            chargeLimitOn = enabled
-            chargeLimitPct = targetPct
-            onControlSwitchesChanged?()
-        }
+        let targetPct = min(max(pct ?? chargeLimitPct, opdChargeLimitRange.lowerBound), opdChargeLimitRange.upperBound)
+        let val = enabled ? targetPct : 0
+        chargeLimitOn = enabled
+        chargeLimitPct = targetPct
+        UserDefaults.standard.set(targetPct, forKey: Self.chargeLimitPctKey)
+        storeKernelSwitch(.chargeLimit, value: val) { $0.setChargeLimit(Int32(val)) }
     }
 
     func setHallEnable(_ on: Bool) {
-        if bridge.setHallEnable(on) {
-            hallEnable = on
-            onControlSwitchesChanged?()
+        hallEnable = on
+        storeKernelSwitch(.hallCover, value: on) { $0.setHallEnable(on) }
+    }
+
+    /// Hands the value to opd-unlockd, which writes the kernel and keeps it across restarts. Without a service that can
+    /// store it, `directWrite` sets the kernel until the next restart. The switch then shows what the kernel reports.
+    private func storeKernelSwitch(
+        _ sw: OPDKernelSwitch,
+        value: Any,
+        directWrite: @escaping (OPDTelemetryBridge) -> Bool
+    ) {
+        kernelSwitchNotes[sw] = nil
+        nonisolated(unsafe) let bridge = self.bridge
+        let request: [String: Any] = ["cmd": "set_power_prefs", sw.rawValue: value]
+        kernelSwitchQueue.async { [weak self] in
+            let resp = OPDUnlockDaemonClient.send(request)
+            let note: String?
+            switch opdPlanKernelSwitch(ok: (resp?["ok"] as? Bool) == true, error: resp?["error"] as? String) {
+            case .saved:
+                note = nil
+            case .writeUntilRestart(let hint):
+                note = directWrite(bridge) ? hint : "设置失败：驱动未就绪或当前内核不支持。"
+            case .failed(let message):
+                note = message
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.kernelSwitchNotes[sw] = note
+                self.refreshSwitchesFromKernel()
+                self.onControlSwitchesChanged?()
+            }
         }
     }
 
@@ -820,7 +859,7 @@ struct OPDPopoverView: View {
             Text("USB-C OTG")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.92))
-            Text(st.shortStatusText)
+            Text(telemetry.usbError.isEmpty ? st.shortStatusText : "设置失败，已恢复实际状态")
                 .font(.system(size: 9.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(st.isEnabled ? activeColor : .white.opacity(0.68))
                 .lineLimit(1)
@@ -857,7 +896,11 @@ struct OPDPopoverView: View {
             Text("手电筒")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.92))
-            if on {
+            if !telemetry.torchError.isEmpty {
+                Text(telemetry.torchError)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.orange)
+            } else if on {
                 Text("\(telemetry.torchMa)mA")
                     .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
                     .foregroundStyle(.yellow.opacity(0.95))

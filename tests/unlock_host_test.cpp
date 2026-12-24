@@ -1001,6 +1001,36 @@ static void testPowerPrefs() {
     CHECK(!parsePowerPrefsJson("", p) && !p.longPressShutdown, "empty power_prefs -> off");
     p.longPressShutdown = true;
     CHECK(!parsePowerPrefsJson("{\"version\": 1}", p) && !p.longPressShutdown, "missing key -> off");
+
+    // Switches that were never set stay out of the file and out of the boot-time kernel writes.
+    PowerPrefs def;
+    CHECK(powerPrefsStoredFields(def) == kPowerPrefLongPress, "only the long press has a default to apply");
+    CHECK(serializePowerPrefsJson(def).find("autoBrightness") == std::string::npos, "unset switch is not stored");
+
+    // A request changes the fields it names and keeps the others.
+    PowerPrefs cur;
+    uint32_t bad = 0u;
+    CHECK(mergePowerPrefsJson("{\"cmd\":\"set_power_prefs\",\"chargeLimit\":85}", cur, &bad) == kPowerPrefChargeLimit && bad == 0u,
+          "charge limit request");
+    CHECK(mergePowerPrefsJson("{\"autoBrightness\":false}", cur) == kPowerPrefAutoBrightness, "auto brightness request");
+    CHECK(mergePowerPrefsJson("{\"hallCover\":false}", cur) == kPowerPrefHallCover, "cover request");
+    CHECK(mergePowerPrefsJson("{\"longPressShutdown\":true}", cur) == kPowerPrefLongPress, "long press request");
+    CHECK(cur.chargeLimit == 85 && cur.autoBrightness == 0 && cur.hallCover == 0 && cur.longPressShutdown,
+          "requests add up");
+    PowerPrefs back;
+    CHECK(parsePowerPrefsJson(serializePowerPrefsJson(cur), back) && back.chargeLimit == 85 && back.autoBrightness == 0 &&
+              back.hallCover == 0 && back.longPressShutdown,
+          "every switch survives a restart, off included");
+    CHECK(powerPrefsStoredFields(back) ==
+              (kPowerPrefLongPress | kPowerPrefAutoBrightness | kPowerPrefChargeLimit | kPowerPrefHallCover),
+          "stored switches are applied at boot, off included");
+
+    for (const char *req : {"{\"chargeLimit\":59}", "{\"chargeLimit\":96}", "{\"chargeLimit\":-1}", "{\"autoBrightness\":2}"}) {
+        PowerPrefs same = cur;
+        CHECK(mergePowerPrefsJson(req, same, &bad) == 0u && bad != 0u && same.chargeLimit == 85 && same.autoBrightness == 0,
+              "unusable value is rejected and changes nothing");
+    }
+    CHECK(mergePowerPrefsJson("{\"chargeLimit\":0}", cur) == kPowerPrefChargeLimit && cur.chargeLimit == 0, "0 turns the limit off");
     ++gPassed;
 }
 

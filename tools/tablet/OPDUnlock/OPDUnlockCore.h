@@ -1303,19 +1303,74 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
 // -----------------------------------------------------------------------------
 // Power Settings
 // -----------------------------------------------------------------------------
-// Kernel settings only root can write. opd-unlockd keeps them in power_prefs.json and applies them when it starts;
-// without that file the kernel's defaults stand.
+// Kernel settings that start from their defaults at every boot. opd-unlockd keeps them in power_prefs.json and applies
+// them when it starts; the control center only asks for a change. A field that was never set (kPowerPrefUnset) is left
+// out of the file and out of the kernel writes, so the kernel default or boot argument stays in effect.
+static constexpr int kPowerPrefUnset = -1;
+
 struct PowerPrefs {
-    bool longPressShutdown = false; // kern.opd2515.power_long_press
+    bool longPressShutdown = false;        // kern.opd2515.power_long_press
+    int  autoBrightness = kPowerPrefUnset; // kern.opd2515.als_enable: 0/1
+    int  chargeLimit = kPowerPrefUnset;    // kern.opd2515.charge_limit: 0 = off, 60..95 percent
+    int  hallCover = kPowerPrefUnset;      // kern.opd2515.hall_enable: 0/1
 };
 
+enum PowerPrefField : uint32_t {
+    kPowerPrefLongPress      = 1u << 0,
+    kPowerPrefAutoBrightness = 1u << 1,
+    kPowerPrefChargeLimit    = 1u << 2,
+    kPowerPrefHallCover      = 1u << 3,
+};
+
+inline bool powerPrefChargeLimitValid(uint64_t v) {
+    return v == 0u || (v >= 60u && v <= 95u);
+}
+
+// Copies the fields present in `json` into `io` and returns them as PowerPrefField bits. `outBad` gets the fields that
+// are present with an unusable value; those keep their value in `io`.
+inline uint32_t mergePowerPrefsJson(const std::string &json, PowerPrefs &io, uint32_t *outBad = nullptr) {
+    uint32_t got = 0u, bad = 0u;
+    auto has = [&](const char *key) { return json.find("\"" + std::string(key) + "\"") != std::string::npos; };
+    auto readBool = [&](const char *key, uint32_t bit, auto &&store) {
+        if (!has(key)) return;
+        bool v = false;
+        if (!json_detail::findJsonBool(json, key, v)) { bad |= bit; return; }
+        store(v);
+        got |= bit;
+    };
+    readBool("longPressShutdown", kPowerPrefLongPress, [&](bool v) { io.longPressShutdown = v; });
+    readBool("autoBrightness", kPowerPrefAutoBrightness, [&](bool v) { io.autoBrightness = v ? 1 : 0; });
+    readBool("hallCover", kPowerPrefHallCover, [&](bool v) { io.hallCover = v ? 1 : 0; });
+    if (has("chargeLimit")) {
+        uint64_t v = 0u;
+        if (json_detail::findJsonU64(json, "chargeLimit", v) && powerPrefChargeLimitValid(v)) {
+            io.chargeLimit = static_cast<int>(v);
+            got |= kPowerPrefChargeLimit;
+        } else {
+            bad |= kPowerPrefChargeLimit;
+        }
+    }
+    if (outBad) *outBad = bad;
+    return got;
+}
+
 inline std::string serializePowerPrefsJson(const PowerPrefs &p) {
-    return std::string("{\n  \"version\": 1,\n  \"longPressShutdown\": ") + (p.longPressShutdown ? "true" : "false") + "\n}\n";
+    std::string s = std::string("{\n  \"version\": 1,\n  \"longPressShutdown\": ") + (p.longPressShutdown ? "true" : "false");
+    if (p.autoBrightness >= 0) s += std::string(",\n  \"autoBrightness\": ") + (p.autoBrightness ? "true" : "false");
+    if (p.chargeLimit >= 0)    s += ",\n  \"chargeLimit\": " + std::to_string(p.chargeLimit);
+    if (p.hallCover >= 0)      s += std::string(",\n  \"hallCover\": ") + (p.hallCover ? "true" : "false");
+    return s + "\n}\n";
 }
 
 inline bool parsePowerPrefsJson(const std::string &json, PowerPrefs &out) {
     out = PowerPrefs{};
-    return json_detail::findJsonBool(json, "longPressShutdown", out.longPressShutdown);
+    return mergePowerPrefsJson(json, out) != 0u;
+}
+
+// Fields with a stored value, i.e. what opd-unlockd writes to the kernel when it starts.
+inline uint32_t powerPrefsStoredFields(const PowerPrefs &p) {
+    return kPowerPrefLongPress | (p.autoBrightness >= 0 ? kPowerPrefAutoBrightness : 0u) |
+           (p.chargeLimit >= 0 ? kPowerPrefChargeLimit : 0u) | (p.hallCover >= 0 ? kPowerPrefHallCover : 0u);
 }
 
 // -----------------------------------------------------------------------------

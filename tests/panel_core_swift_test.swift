@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests for OPDPanelCore.swift, the pure decisions of the control center.
+
+import Foundation
+
+private var failures = 0
+
+private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
+    if !cond {
+        fputs("FAIL [line \(line)]: \(msg)\n", stderr)
+        failures += 1
+    }
+}
+
+@main
+struct PanelCoreSwiftTest {
+    static func main() {
+        testKernelSwitchPlan()
+        testChargeLimitPct()
+        if failures > 0 {
+            fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
+            exit(1)
+        }
+        print("PASS: panel_core_swift_test")
+    }
+
+    static func testKernelSwitchPlan() {
+        check(opdPlanKernelSwitch(ok: true, error: nil) == .saved, "stored by the service")
+        for err in [nil, "unknown_cmd", "bad_request", "power_prefs_save_failed"] as [String?] {
+            guard case .writeUntilRestart(let hint) = opdPlanKernelSwitch(ok: false, error: err) else {
+                check(false, "\(err ?? "no answer") falls back to a direct write")
+                continue
+            }
+            check(hint.contains("重启后不会保留"), "the hint says that the change is lost at restart")
+        }
+        for err in ["kernel_unsupported", "unauthorized"] {
+            guard case .failed(let msg) = opdPlanKernelSwitch(ok: false, error: err) else {
+                check(false, "\(err) is a failure")
+                continue
+            }
+            check(msg.hasPrefix("设置失败"), "failure text")
+        }
+    }
+
+    static func testChargeLimitPct() {
+        check(opdChargeLimitPct(shown: 90, kernelOn: false, kernelPct: 80) == 90, "limit off keeps the user's 90 %")
+        check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 70) == 70, "limit on follows the kernel")
+        check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 0) == 80, "out-of-range kernel value ignored")
+    }
+}

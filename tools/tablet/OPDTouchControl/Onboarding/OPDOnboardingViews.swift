@@ -929,7 +929,7 @@ private struct OPDDisplayStepView: View {
                 Button {
                     let next = !telemetry.chargeLimitOn
                     withAnimation(OPDOnboardingTheme.snappySpring) {
-                        telemetry.setChargeLimit(enabled: next, pct: 80)
+                        telemetry.setChargeLimit(enabled: next, pct: next ? 80 : nil)
                         batteryArcProgress = next ? 0.80 : 0.0
                     }
                     onFeedback(next ? "80% 护电池已开启" : "已关闭充电上限", "减少长插电高压老化")

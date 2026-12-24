@@ -222,6 +222,23 @@ struct OPDKeyboardSettingsView: View {
     }
 }
 
+/// What became of the last change when it was not both applied and stored.
+@available(macOS 26.0, *)
+private struct OPDKernelSwitchNote: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    let switches: [OPDKernelSwitch]
+
+    var body: some View {
+        ForEach(switches, id: \.self) { sw in
+            if let note = telemetry.kernelSwitchNotes[sw] {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(note.hasPrefix("设置失败") ? .red : .orange)
+            }
+        }
+    }
+}
+
 // MARK: - 3. Display & Sensors
 
 @available(macOS 26.0, *)
@@ -273,6 +290,7 @@ struct OPDDisplaySensorsSettingsView: View {
                     get: { telemetry.hallEnable },
                     set: { telemetry.setHallEnable($0) }
                 ))
+                OPDKernelSwitchNote(telemetry: telemetry, switches: [.autoBrightness, .hallCover])
             }
         }
         .formStyle(.grouped)
@@ -341,6 +359,7 @@ struct OPDPowerSystemSettingsView: View {
                         in: 60...95,
                         step: 5
                     ) { editing in
+                        telemetry.chargeLimitEditing = editing
                         if !editing && telemetry.chargeLimitOn {
                             telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
                         }
@@ -351,6 +370,7 @@ struct OPDPowerSystemSettingsView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 40, alignment: .trailing)
                 }
+                OPDKernelSwitchNote(telemetry: telemetry, switches: [.chargeLimit])
             }
 
             Section("电源键") {
@@ -381,6 +401,11 @@ struct OPDPowerSystemSettingsView: View {
                 Text(telemetry.usbStatus.detailStatusText)
                     .font(.caption)
                     .foregroundStyle(telemetry.usbStatus.hostActive ? .green : .secondary)
+                if !telemetry.usbError.isEmpty {
+                    Text(telemetry.usbError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
 
                 Toggle("无外设闲置 10 分钟自动关闭（原厂策略）", isOn: Binding(
                     get: { telemetry.usbIdleAutoOff },

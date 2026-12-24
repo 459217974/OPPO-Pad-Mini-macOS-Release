@@ -831,6 +831,11 @@ def gate_c_host_unit_test(
     if run_macos and swift_interact.is_file() and swift_interact_test.is_file():
         jobs.append(lambda: _run_swift("interaction_core_swift_test", [swift_interact, swift_interact_test]))
 
+    swift_panel = ROOT / "tools/tablet/OPDTouchControl/OPDPanelCore.swift"
+    swift_panel_test = ROOT / "tests/panel_core_swift_test.swift"
+    if run_macos and swift_panel.is_file() and swift_panel_test.is_file():
+        jobs.append(lambda: _run_swift("panel_core_swift_test", [swift_panel, swift_panel_test]))
+
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
