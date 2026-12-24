@@ -148,6 +148,10 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
     @Published var hallEnable: Bool = false
+    // Written and kept across restarts by opd-unlockd (power_prefs.json)
+    @Published var powerLongPressAvailable: Bool = false
+    @Published var powerLongPress: Bool = false
+    @Published var powerLongPressError: String = ""
     // USB-C OTG / Host status & user preferences (kernel cold-boot default OFF; login auto-restore opt-in)
     @Published var usbStatus = OPDUsbOtgStatus()
     @Published var torchAvailable: Bool = false
@@ -276,6 +280,7 @@ final class OPDTelemetryStore: ObservableObject {
             chargeLimitOn = false
         }
         hallEnable = bridge.readHallEnable()
+        refreshPowerLongPressFromKernel()
         refreshUsbStatusFromKernel()
         refreshTorchStatusFromKernel()
     }
@@ -383,6 +388,30 @@ final class OPDTelemetryStore: ObservableObject {
         if bridge.setHallEnable(on) {
             hallEnable = on
             onControlSwitchesChanged?()
+        }
+    }
+
+    func refreshPowerLongPressFromKernel() {
+        let v = bridge.readPowerLongPress()
+        powerLongPressAvailable = v >= 0
+        powerLongPress = v == 1
+    }
+
+    func setPowerLongPress(_ on: Bool) {
+        powerLongPress = on
+        powerLongPressError = ""
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(["cmd": "set_power_prefs", "longPressShutdown": on])
+            await MainActor.run {
+                if (resp?["ok"] as? Bool) != true {
+                    switch resp?["error"] as? String {
+                    case nil: self.powerLongPressError = "设置失败：opd-unlockd 未响应，请先安装 OPDUnlock 组件。"
+                    case "unknown_cmd": self.powerLongPressError = "设置失败：opd-unlockd 版本过旧，请更新 OPDUnlock 组件。"
+                    case let err?: self.powerLongPressError = "设置失败：\(err)"
+                    }
+                }
+                self.refreshPowerLongPressFromKernel()
+            }
         }
     }
 

@@ -353,6 +353,24 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
+            Section("电源键") {
+                Toggle("长按电源键 2.5 秒关机", isOn: Binding(
+                    get: { telemetry.powerLongPress },
+                    set: { telemetry.setPowerLongPress($0) }
+                ))
+                .disabled(!telemetry.powerLongPressAvailable)
+                Text(telemetry.powerLongPressAvailable
+                     ? "按满 2.5 秒立即关机，不会询问，未保存的内容会丢失；锁屏和息屏时同样有效。唤醒睡眠的那一次按键不计入。"
+                     : "当前内核不支持，请升级至最新镜像。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !telemetry.powerLongPressError.isEmpty {
+                    Text(telemetry.powerLongPressError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
             Section("USB-C 外设与 OTG 连接") {
                 Toggle("启用 USB-C OTG 连接", isOn: Binding(
                     get: { telemetry.usbStatus.isEnabled },

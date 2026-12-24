@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown. No kernel dependencies; shared by
+// Opd2515Buttons.cpp and tests/buttons_host_test.cpp.
+#pragma once
+
+#include <stdint.h>
+
+namespace opd2515_buttons {
+
+constexpr uint64_t kPowerHoldNs = 2500ULL * 1000000ULL;
+
+enum class KeyLevel : uint8_t { Up, Down, Unknown }; // Unknown: the PMIC could not be read
+
+struct PowerHoldSample {
+    bool     enabled; // `kern.opd2515.power_long_press`
+    bool     asleep;  // the system sleeps, is on its way there, or is still waking
+    KeyLevel power;
+    bool     volume;  // a volume key is down
+    uint64_t nowNs;
+};
+
+// A press counts only from a key that was seen up while the setting was on and the system awake. The press that ends
+// system sleep is therefore never a long press, however long it lasts.
+struct PowerHold {
+    uint64_t sinceNs = 0;
+    uint8_t  ups     = 0;     // consecutive samples with the key up
+    bool     armed   = false; // the next press counts
+    bool     timing  = false; // the key is down since sinceNs
+};
+
+constexpr uint8_t kPowerHoldUps = 2u;
+
+// Call once per poll. True exactly once per press: the power key alone has been down for kPowerHoldNs.
+inline bool powerHoldStep(PowerHold &s, const PowerHoldSample &in) {
+    if (!in.enabled || in.asleep) {
+        s = PowerHold{};
+        return false;
+    }
+    if (in.power != KeyLevel::Down) {
+        s.timing = false;
+        s.ups = in.power == KeyLevel::Unknown ? 0u : s.ups < kPowerHoldUps ? static_cast<uint8_t>(s.ups + 1u) : s.ups;
+        if (s.ups >= kPowerHoldUps) s.armed = true;
+        return false;
+    }
+    s.ups = 0u;
+    if (in.volume) s.armed = false; // a combination, until the key is up again
+    if (!s.armed) {
+        s.timing = false;
+        return false;
+    }
+    if (!s.timing || in.nowNs < s.sinceNs) {
+        s.timing = true;
+        s.sinceNs = in.nowNs;
+        return false;
+    }
+    if (in.nowNs - s.sinceNs < kPowerHoldNs) return false;
+    s.armed = false;
+    s.timing = false;
+    return true;
+}
+
+} // namespace opd2515_buttons

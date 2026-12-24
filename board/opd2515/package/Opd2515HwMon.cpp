@@ -76,6 +76,8 @@ uint32_t opd2515_idle_sleep_get_mode(void);
 bool     opd2515_idle_sleep_set_mode(uint32_t mode);
 uint32_t opd2515_sleep_alarm_get(void);
 void     opd2515_sleep_alarm_set(uint32_t sec);
+uint32_t opd2515_buttons_get_long_press(void);
+void     opd2515_buttons_set_long_press(uint32_t on);
 
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
@@ -154,6 +156,7 @@ static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidSleepAlarm = {};
+static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidDdrAuto = {};
@@ -688,6 +691,16 @@ static int sysctlSleepAlarm(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlPowerLongPress(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_buttons_get_long_press());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_buttons_set_long_press(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
 static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_fb_perf_get_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1027,6 +1040,7 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwInt,    sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
+    regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s shuts down (0=off, 1=on)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");

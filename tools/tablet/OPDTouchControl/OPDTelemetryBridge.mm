@@ -497,6 +497,7 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable { return readSysctlInt("kern.opd2515.hall_enable", 0) != 0; }
 - (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
+- (int32_t)readPowerLongPress { return readSysctlInt("kern.opd2515.power_long_press", -1); }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
 - (int32_t)readUsbOtgMode { return readSysctlInt("kern.opd2515.usb_otg", -1); }

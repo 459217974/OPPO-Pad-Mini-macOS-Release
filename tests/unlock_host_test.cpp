@@ -987,6 +987,23 @@ static void testAuthDbBackupPlanning() {
     ++gPassed;
 }
 
+static void testPowerPrefs() {
+    PowerPrefs p;
+    CHECK(!p.longPressShutdown, "long-press shutdown is off by default");
+    for (bool on : {false, true}) {
+        PowerPrefs in, out;
+        in.longPressShutdown = on;
+        out.longPressShutdown = !on;
+        CHECK(parsePowerPrefsJson(serializePowerPrefsJson(in), out) && out.longPressShutdown == on,
+              "power_prefs round-trip");
+    }
+    p.longPressShutdown = true;
+    CHECK(!parsePowerPrefsJson("", p) && !p.longPressShutdown, "empty power_prefs -> off");
+    p.longPressShutdown = true;
+    CHECK(!parsePowerPrefsJson("{\"version\": 1}", p) && !p.longPressShutdown, "missing key -> off");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -998,12 +1015,13 @@ int main() {
     testDisplayOrientationAlignment();
     testAudioSpinGuard();
     testAuthDbBackupPlanning();
+    testPowerPrefs();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/10 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/11 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

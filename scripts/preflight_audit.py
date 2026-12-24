@@ -64,6 +64,7 @@ STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
+BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
@@ -614,6 +615,7 @@ def gate_c_host_unit_test(
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
+        ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),

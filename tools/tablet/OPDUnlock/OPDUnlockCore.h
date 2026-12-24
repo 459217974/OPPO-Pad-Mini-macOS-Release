@@ -1301,6 +1301,24 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
 }
 
 // -----------------------------------------------------------------------------
+// Power Settings
+// -----------------------------------------------------------------------------
+// Kernel settings only root can write. opd-unlockd keeps them in power_prefs.json and applies them when it starts;
+// without that file the kernel's defaults stand.
+struct PowerPrefs {
+    bool longPressShutdown = false; // kern.opd2515.power_long_press
+};
+
+inline std::string serializePowerPrefsJson(const PowerPrefs &p) {
+    return std::string("{\n  \"version\": 1,\n  \"longPressShutdown\": ") + (p.longPressShutdown ? "true" : "false") + "\n}\n";
+}
+
+inline bool parsePowerPrefsJson(const std::string &json, PowerPrefs &out) {
+    out = PowerPrefs{};
+    return json_detail::findJsonBool(json, "longPressShutdown", out.longPressShutdown);
+}
+
+// -----------------------------------------------------------------------------
 // AuthorizationDB Backup Planning (Zero Apple-Framework Dependencies)
 // -----------------------------------------------------------------------------
 // enableAuthDb() replaces loginwindow:login with OPDUnlockPlugin:pin in

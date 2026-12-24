@@ -1629,6 +1629,11 @@ extern "C" void opd2515_sleep_alarm_set(uint32_t sec) {
     __atomic_store_n(&gSys.alarm[opd2515_lpm::kAlarmTest], sec ? utcNow() + sec : 0u, __ATOMIC_RELEASE);
 }
 
+// From the start of a system sleep until its end, including the time threads run before and after the CPUs stop.
+extern "C" bool opd2515_sys_asleep(void) {
+    return __atomic_load_n(&gSys.asleep, __ATOMIC_ACQUIRE) != 0u;
+}
+
 // The cover closed or opened. macOS sleeps on a closed cover unless an external display and power are connected.
 // True: the system is asleep and wakes by itself if it has to.
 extern "C" bool opd2515_pm_lid(bool closed) {

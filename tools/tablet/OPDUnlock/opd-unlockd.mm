@@ -472,6 +472,27 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return buildDisplayStateJson();
     }
 
+    if (cmd == "set_power_prefs") {
+        if (!peer.isTrustedUi) {
+            return errJson("unauthorized");
+        }
+        PowerPrefs prev, next;
+        (void)loadPowerPrefs(prev);
+        if (!json_detail::findJsonBool(req, "longPressShutdown", next.longPressShutdown)) {
+            return errJson("bad_request", "missing longPressShutdown");
+        }
+        if (!applyPowerPrefs(next)) {
+            return errJson("kernel_unsupported");
+        }
+        if (!savePowerPrefs(next)) {
+            (void)applyPowerPrefs(prev);
+            return errJson("power_prefs_save_failed");
+        }
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] set_power_prefs longPressShutdown=%d (pid=%d)",
+               (int)next.longPressShutdown, peer.pid);
+        return "{\"ok\":true,\"longPressShutdown\":" + jsonBool(next.longPressShutdown) + "}";
+    }
+
     if (cmd == "apply_kernel_rot") {
         if (!peer.isSecurityAgentHelper && !peer.isRoot) {
             return errJson("unauthorized");
@@ -867,6 +888,14 @@ int main() {
                        "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
                        bootDst.rotationDeg, bootDst.scaleMilli, wsOk ? 1 : 0, wsChanged ? 1 : 0);
             }
+        }
+    }
+    {
+        PowerPrefs prefs;
+        if (loadPowerPrefs(prefs)) {
+            const bool ok = applyPowerPrefs(prefs);
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] startup power_prefs longPressShutdown=%d ok=%d",
+                   (int)prefs.longPressShutdown, ok ? 1 : 0);
         }
     }
     gAudioSpinGuard.start();

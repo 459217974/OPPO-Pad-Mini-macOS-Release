@@ -35,6 +35,8 @@ static constexpr const char *kBackupDir       = "/Library/Application Support/or
 static constexpr const char *kVaultPath       = "/Library/Application Support/org.unixnu.OPDUnlock/vault.json";
 static constexpr const char *kLockoutPath     = "/Library/Application Support/org.unixnu.OPDUnlock/lockout.json";
 static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
+static constexpr const char *kPowerPrefsPath  = "/Library/Application Support/org.unixnu.OPDUnlock/power_prefs.json";
+static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_press";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
@@ -159,6 +161,22 @@ inline bool loadDisplayState(opd_unlock::DisplayAlignState &out) {
 
 inline bool saveDisplayState(const opd_unlock::DisplayAlignState &st) {
     return writeTextFileAtomic(kDisplayStatePath, opd_unlock::serializeDisplayStateJson(st), 0600);
+}
+
+inline bool loadPowerPrefs(opd_unlock::PowerPrefs &out) {
+    out = opd_unlock::PowerPrefs{};
+    std::string json;
+    if (!readTextFile(kPowerPrefsPath, json)) return false;
+    return opd_unlock::parsePowerPrefsJson(json, out);
+}
+
+inline bool savePowerPrefs(const opd_unlock::PowerPrefs &p) {
+    return writeTextFileAtomic(kPowerPrefsPath, opd_unlock::serializePowerPrefsJson(p), 0600);
+}
+
+inline bool applyPowerPrefs(const opd_unlock::PowerPrefs &p) {
+    int32_t on = p.longPressShutdown ? 1 : 0;
+    return sysctlbyname(kPowerLongPressSysctl, nullptr, nullptr, &on, sizeof(on)) == 0;
 }
 
 // Sync macOS system-wide /Library/Preferences/com.apple.windowserver.displays.plist

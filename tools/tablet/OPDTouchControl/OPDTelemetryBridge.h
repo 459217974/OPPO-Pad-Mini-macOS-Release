@@ -145,6 +145,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on
 - (BOOL)readHallEnable;
 - (BOOL)setHallEnable:(BOOL)enable;
+- (int32_t)readPowerLongPress; // -1=not in this kernel; only root can write it
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
 - (int32_t)readUsbOtgMode;            // -1 unavailable, 0=off, 1=USB 2.0, 2=USB 3.x exp

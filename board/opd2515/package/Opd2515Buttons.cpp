@@ -20,10 +20,14 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/pwr_mgt/IOPMPrivate.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+
+#include "Opd2515ButtonsProto.h"
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -46,6 +50,7 @@ extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" void opd2515_camera_set_screen_off(int off);
 extern "C" void opd2515_dp_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
+extern "C" bool opd2515_sys_asleep(void);
 
 namespace {
 
@@ -88,6 +93,8 @@ volatile uint64_t gScreenOffSinceAbs = 0ULL;
 volatile uint64_t gScreenOnSinceAbs = 0ULL;
 volatile uint64_t gWakeTapUntilAbs = 0ULL; // a power-key release before this belongs to the press that ended system sleep
 IOLock *gScreenLock = nullptr;
+volatile uint32_t gLongPress = 0; // `kern.opd2515.power_long_press`
+volatile uint32_t gLongPresses = 0;
 volatile uint32_t gSavedKeepalive = 45u;
 
 // Gunyah EL2 ISV=1 compliant non-writeback 32-bit MMIO primitives.
@@ -382,10 +389,21 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
     }
 }
 
+// powerd answers this message with reboot3(RB_HALT): launchd stops the services, the volumes are unmounted and
+// PE_halt_restart powers the tablet off. It is the message the root domain sends for an empty battery.
+void requestShutdown() {
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    const IOReturn rc = root ? root->messageClients(kIOPMMessageRequestSystemShutdown) : kIOReturnNotReady;
+    __atomic_fetch_add(&gLongPresses, 1u, __ATOMIC_RELAXED);
+    IOLog("OPD2515-BTN: power key held, shutdown requested (rc=0x%x)\n", rc);
+    sm8845_usbcon_printf("\r\n[btn] Power held 2.5 s -> shutdown requested (rc=0x%x)\r\n", rc);
+}
+
 void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
     bool comboUsed = false;
+    opd2515_buttons::PowerHold hold;
     sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d)\r\n",
                          gBtn.ponApid, gBtn.volDownApid);
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
@@ -415,6 +433,20 @@ void buttonPollThread(void *, wait_result_t) {
             handleButtonTransition(prev, stableMask, comboUsed);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const opd2515_buttons::PowerHoldSample sample = {
+            __atomic_load_n(&gLongPress, __ATOMIC_ACQUIRE) != 0u,
+            lpmSleep || opd2515_sys_asleep(),
+            rcP != 0 ? opd2515_buttons::KeyLevel::Unknown :
+                (raw & 1u) != 0u ? opd2515_buttons::KeyLevel::Down : opd2515_buttons::KeyLevel::Up,
+            (raw & 6u) != 0u,
+            nowNs,
+        };
+        if (opd2515_buttons::powerHoldStep(hold, sample)) {
+            comboUsed = true; // the release does not switch the screen
+            requestShutdown();
+        }
         const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
         uint32_t pollMs = 25u;
         if (candMask != stableMask) {
@@ -454,12 +486,13 @@ void btnCmdWorker(void *, wait_result_t) {
         uint32_t pm = gBtn.pwrMode < 5u ? gBtn.pwrMode : 0u;
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI ver=0x%08x feat=0x%08x maxApids=%u valid=%u | PON=APID%d(map=0x%08x own=0x%x) VOLDOWN=APID%d(map=0x%08x own=0x%x)\r\n"
-            "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
+            "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s longPress=%u/%u screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
             gBtn.spmiVer, gBtn.spmiFeat, gBtn.maxApids, gBtn.validApids,
             gBtn.ponApid, gBtn.ponMap, gBtn.ponOwner,
             gBtn.volDownApid, gBtn.volDownMap, gBtn.volDownOwner,
             gBtn.running, gBtn.polls, gBtn.readErrs, gBtn.lastPonSts, gBtn.lastGpioSts, gBtn.pressMask,
             gBtn.pwrCount, gBtn.volUpCount, gBtn.volDownCount, kPmNames[pm],
+            __atomic_load_n(&gLongPress, __ATOMIC_ACQUIRE), __atomic_load_n(&gLongPresses, __ATOMIC_RELAXED),
             __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE), gBtn.swapVol, gBtn.dynamicVol, gBtn.displayRot * 90u);
     } else if (mode == kCmdScan) {
         // Dump all SID 0 and SID 1 APIDs matching PON/GPIO ranges purely read-only
@@ -702,6 +735,15 @@ extern "C" void opd2515_buttons_note_system_wake(void) {
     uint64_t until = 0;
     clock_interval_to_deadline(5, kSecondScale, &until);
     __atomic_store_n(&gWakeTapUntilAbs, until, __ATOMIC_RELEASE);
+}
+
+extern "C" uint32_t opd2515_buttons_get_long_press(void) {
+    return __atomic_load_n(&gLongPress, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_buttons_set_long_press(uint32_t on) {
+    __atomic_store_n(&gLongPress, on ? 1u : 0u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("\r\n[btn] power_long_press=%u\r\n", on ? 1u : 0u);
 }
 
 extern "C" uint64_t opd2515_buttons_screen_on_since(void) {
