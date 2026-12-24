@@ -3199,7 +3199,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi wakeup") == 0 || strcmp(arg, "wifi regcc") == 0 ||
                strcmp(arg, "wifi temp") == 0 || strcmp(arg, "wifi stats") == 0 ||
                strcmp(arg, "wifi tsf") == 0 || strncmp(arg, "wifi tsf ", 9) == 0 ||
-               strncmp(arg, "wifi wow ", 9) == 0 ||
+               strncmp(arg, "wifi wow ", 9) == 0 || strcmp(arg, "wifi link") == 0 || strcmp(arg, "wifi link gone") == 0 ||
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
                strncmp(arg, "wifi stats ", 11) == 0 || strncmp(arg, "wifi coex ", 10) == 0 ||
                strcmp(arg, "wifi clear") == 0 ||
