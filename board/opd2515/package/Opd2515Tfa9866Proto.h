@@ -22,8 +22,10 @@ constexpr uint8_t  kRegTdm1       = 0x21u;
 constexpr uint8_t  kRegTdm2       = 0x22u;
 constexpr uint8_t  kRegIntClear   = 0x44u;
 
-// 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1 (no CLKOOR)
-constexpr uint16_t kTdm0Val32fs2s = 0x0f21u;
+// TDME = 1, TDMFSPOL = 1, 32 bit clocks per frame, 2 slots. TDMSLLN (bits[9:8]) and TDMSSIZE (bits[11:10]) are 0, which is
+// 16 bits, the width of one slot on MI2S1. At 3 (32 bits) the amplifier takes the whole frame as one sample: it plays the
+// left channel, and the right one is 96 dB down in the low half.
+constexpr uint16_t kTdm0Val32fs2s = 0x0021u;
 // 2-slot mode (clears TDMERR). Bits[11:8] = TDMSPKS, the I2S slot the amplifier plays (0=Left, 1=Right); bits[15:12] = the
 // other slot, as in the stock tfa98xx.cnt.
 constexpr uint16_t kTdm1Base      = 0x0007u;

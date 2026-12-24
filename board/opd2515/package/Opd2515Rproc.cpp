@@ -2258,6 +2258,28 @@ void audioPinsSet(bool enable) {
     }
 }
 
+// Counts how often each data line is high while WS is low and while WS is high. A silent slot reads 0 on SD1 (pull-down).
+void audioSampleI2sSlots() {
+    constexpr unsigned kSamples = 6000u;
+    Window ws, sd0, sd1;
+    uint32_t total[2] = {}, hi0[2] = {}, hi1[2] = {};
+    if (gAud.pinsActive && ws.open(kTlmmPhys + 123ULL * 0x1000ULL, 0x1000) &&
+        sd0.open(kTlmmPhys + 122ULL * 0x1000ULL, 0x1000) && sd1.open(kTlmmPhys + 124ULL * 0x1000ULL, 0x1000)) {
+        for (unsigned i = 0; i < kSamples; ++i) {
+            const uint32_t before = mmioRd32(ws.va, 0x04u) & 1u;
+            const uint32_t d0 = mmioRd32(sd0.va, 0x04u) & 1u;
+            const uint32_t d1 = mmioRd32(sd1.va, 0x04u) & 1u;
+            if ((mmioRd32(ws.va, 0x04u) & 1u) != before) continue;
+            total[before]++;
+            hi0[before] += d0;
+            hi1[before] += d1;
+        }
+    }
+    ws.close(); sd0.close(); sd1.close();
+    sm8845_usbcon_printf("[rproc] MI2S1 slots: ws=0 n=%u sd0=%u sd1=%u | ws=1 n=%u sd0=%u sd1=%u\r\n",
+                         total[0], hi0[0], hi1[0], total[1], hi0[1], hi1[1]);
+}
+
 void audioSampleI2sClocks() {
     Window wSck, wWs;
     uint32_t sckHi = 0, wsHi = 0;
@@ -3836,6 +3858,8 @@ int cmdRproc(const char *line) {
         }
         __atomic_store_n(&gAudArgMs, ms, __ATOMIC_RELEASE);
         cmd = kCmdAudioBeep;
+    } else if (strcmp(arg, "audio slots") == 0) {
+        audioSampleI2sSlots();
     } else if (strncmp(arg, "audio sd ", 9) == 0) {
         uint32_t sd = 1u;
         const char *p = arg + 9;

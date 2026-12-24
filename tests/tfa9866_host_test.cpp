@@ -31,7 +31,7 @@ static void testDualTfa9866StereoSlotMapping() {
     // 0x22[3:0]=1. TDMSPKS, the played slot, is 0x21[11:8] in the public tfa9866n3_tfafieldnames.h (0x2183).
     CHECK(left.i2cAddr == 0x34u);
     CHECK(left.rxSlot == 0u);
-    CHECK(left.reg20 == 0x0f21u);
+    CHECK(left.reg20 == 0x0021u);
     CHECK(left.reg21 == 0x1007u);
     CHECK(((left.reg21 >> 8) & 0xfu) == 0u);
     CHECK(left.reg22 == 0x0210u);
@@ -39,7 +39,7 @@ static void testDualTfa9866StereoSlotMapping() {
 
     CHECK(right.i2cAddr == 0x35u);
     CHECK(right.rxSlot == 1u);
-    CHECK(right.reg20 == 0x0f21u);
+    CHECK(right.reg20 == 0x0021u);
     CHECK(right.reg21 == 0x0107u);
     CHECK(((right.reg21 >> 8) & 0xfu) == 1u);
     CHECK(right.reg22 == 0x0211u);
@@ -49,6 +49,28 @@ static void testDualTfa9866StereoSlotMapping() {
     CHECK(rxSlotFromReg21(left.reg21) != rxSlotFromReg21(right.reg21));
     CHECK((left.reg21 & 0xffu) == (right.reg21 & 0xffu));
     CHECK((left.reg22 & 0xfff0u) == (right.reg22 & 0xfff0u));
+}
+
+// What an amplifier plays from one 32-bit MI2S1 frame (left sample first), after the TFA9866 fields TDMSLLN and TDMSSIZE
+// in 0x20 and TDMSPKS in 0x21. The result is scaled to 32 bits full scale.
+static int32_t playedSample(const opd2515_tfa9866::Tfa9866TdmConfig &cfg, int16_t l, int16_t r) {
+    static const unsigned kBits[4] = {16u, 20u, 24u, 32u};
+    const uint32_t frame = (static_cast<uint32_t>(static_cast<uint16_t>(l)) << 16) | static_cast<uint16_t>(r);
+    const unsigned slotBits = kBits[(cfg.reg20 >> 8) & 3u];
+    const unsigned sampleBits = kBits[(cfg.reg20 >> 10) & 3u];
+    const unsigned at = slotBits * ((cfg.reg21 >> 8) & 0xfu);
+    if (at >= 32u) return 0;
+    return static_cast<int32_t>((frame << at) & (0xffffffffu << (32u - sampleBits)));
+}
+
+static void testEachAmplifierPlaysItsOwnChannel() {
+    using namespace opd2515_tfa9866;
+    Tfa9866TdmConfig left{}, right{};
+    CHECK(tdmConfigForAddr(kLeftAddr, &left) && tdmConfigForAddr(kRightAddr, &right));
+    CHECK(playedSample(left, 6000, 0) == 6000 * 65536);
+    CHECK(playedSample(left, 0, 6000) == 0);
+    CHECK(playedSample(right, 0, 6000) == 6000 * 65536);
+    CHECK(playedSample(right, 6000, 0) == 0);
 }
 
 static void testFailClosedOnInvalidInputs() {
@@ -63,7 +85,8 @@ static void testFailClosedOnInvalidInputs() {
 
 int main() {
     testDualTfa9866StereoSlotMapping();
+    testEachAmplifierPlaysItsOwnChannel();
     testFailClosedOnInvalidInputs();
-    std::printf("PASS: tfa9866_host_test (2/2 suites: stereo L/R I2S slot mapping 0x34->0x1007 / 0x35->0x0107, fail-closed invalid addr)\n");
+    std::printf("PASS: tfa9866_host_test (3/3 suites: stereo L/R I2S slot mapping 0x34->0x1007 / 0x35->0x0107, fail-closed invalid addr)\n");
     return 0;
 }
