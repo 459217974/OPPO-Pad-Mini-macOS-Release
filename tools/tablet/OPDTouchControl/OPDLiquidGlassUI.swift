@@ -619,9 +619,6 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             // When OPDUnlock AuthDB is active, OPDUnlockPlugin renders its own Liquid Glass
             // keyboard immediately; defer our Metal keyboard prewarm so we never compete with
             // SecurityAgentHelper for CPU/GPU during the lockscreen transition!
-            // On cold boot launchd creates StandardOutPath (/tmp/opd-touch-ui.log) as root:wheel 0644
-            // before exec; relax permissions so the subsequent Aqua-session (uid 501) instance can append.
-            _ = chmod("/tmp/opd-touch-ui.log", 0o666)
             opdKbdPerfLog("[kbd-session] LoginWindow lightweight launch (euid=\(geteuid()))")
             let ensureLWKeyboardStarted: @MainActor () -> Void = { [weak self] in
                 guard let self, !self.loginWindowKbdStarted else { return }
@@ -1132,28 +1129,20 @@ struct OPDTouchControlMain {
         }
     }
 
-    /// Redirects stdout/stderr to /tmp/opd-touch-ui.log when launched without a tty or regular
-    /// file redirection (e.g. via launchd). Done in-process instead of LaunchAgent StandardOutPath
-    /// so a root-owned 0644 file created during LoginWindow never causes launchd to loop with
-    /// EX_CONFIG (78) for the Aqua user session (uid 501).
+    /// Redirects stdout/stderr to a log file when launched without a tty or regular file redirection
+    /// (e.g. via launchd). The login-window instance runs as root and logs where only root can create
+    /// files; the user's instance logs to /tmp. Neither follows a symbolic link.
     private static func redirectLogsIfNeeded() {
-        let primary = "/tmp/opd-touch-ui.log"
-        if geteuid() < 500 {
-            _ = chmod(primary, mode_t(0o666))
-        }
         if isatty(STDOUT_FILENO) != 0 { return }
         var st = stat()
         if fstat(STDOUT_FILENO, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
             return
         }
-        let flags = O_WRONLY | O_CREAT | O_APPEND
-        var fd = open(primary, flags, mode_t(0o666))
-        if fd >= 0 && geteuid() < 500 {
-            _ = fchmod(fd, mode_t(0o666))
-        }
-        if fd < 0 {
-            let fallback = "/tmp/opd-touch-ui-\(geteuid()).log"
-            fd = open(fallback, flags, mode_t(0o644))
+        let flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW
+        let primary = geteuid() == 0 ? "/var/log/opd-touch-ui-login.log" : "/tmp/opd-touch-ui.log"
+        var fd = open(primary, flags, mode_t(0o644))
+        if fd < 0 && geteuid() != 0 {
+            fd = open("/tmp/opd-touch-ui-\(geteuid()).log", flags, mode_t(0o644))
         }
         if fd >= 0 {
             _ = dup2(fd, STDOUT_FILENO)
