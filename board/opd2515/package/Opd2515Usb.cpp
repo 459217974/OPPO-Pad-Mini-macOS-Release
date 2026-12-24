@@ -923,7 +923,7 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
         UcsiReadReply rep = {};
         if (parseUcsiReadReply(data, len, &rep)) { gUsb.lastRead = rep; gUsb.hasLastRead = true; }
     }
-    if (gUsb.ucsi.state != kUcsiIdle && gUsb.ucsi.state != kUcsiFailed) {
+    if (gUsb.ucsi.state != kUcsiIdle) {
         const uint32_t prevRaw = gUsb.ucsi.conn.rawStatus;
         const bool prevValid   = gUsb.ucsi.statusValid;
         const UcsiState prev = gUsb.ucsi.state;
@@ -1023,10 +1023,14 @@ void onTick(thread_call_param_t, thread_call_param_t) {
     if (!gUsb.lock) return;
     IOLockLock(gUsb.lock);
     const bool wasValid = gUsb.ucsi.statusValid;
+    const bool wasFailed = gUsb.ucsi.state == kUcsiFailed;
     const uint32_t outLen = ucsiTick(&gUsb.ucsi, gUsb.txBuf);
     const bool lostPartner = wasValid && !gUsb.ucsi.statusValid;
     sendAndArmUcsi(outLen, false);
+    const bool restarted = wasFailed && gUsb.ucsi.state != kUcsiFailed;
+    const unsigned restarts = gUsb.ucsi.restarts;
     IOLockUnlock(gUsb.lock);
+    if (restarted) sm8845_usbcon_printf("[usb] ucsi: restarted by a notification after a timeout (backoff step %u)\r\n", restarts);
     if (lostPartner) armCallMs(gUsb.otgCall, 0u);
 }
 
