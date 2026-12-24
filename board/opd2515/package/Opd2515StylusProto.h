@@ -109,9 +109,15 @@ struct StylusSample {
     uint16_t frameIdx = 0;
 };
 
+// How long the pen signal may drop out before the pen counts as lifted. Longer bridges more gaps in a stroke and makes
+// every lift later by as much.
+constexpr uint64_t kStylusLiftNs     = 20000000ULL;
+constexpr uint8_t  kStylusLiftFrames = 3u; // and at least this many frames without the pen, so one late frame is no lift
+
 struct StylusFilter {
     bool     active    = false;
     uint8_t  missCount = 0;
+    uint64_t lastInNs  = 0; // time of the last frame with the pen in range
     int32_t  fx        = 0; // Q4 fixed-point
     int32_t  fy        = 0; // Q4 fixed-point
     int32_t  ftx       = 0; // Q4 tiltX
@@ -120,6 +126,7 @@ struct StylusFilter {
     void reset() {
         active = false;
         missCount = 0;
+        lastInNs = 0;
         fx = fy = ftx = fty = 0;
     }
 };
@@ -347,12 +354,13 @@ static inline void decodeStylusSample(const ParsedFrame &pf, uint16_t blePressur
     }
 }
 
-// Adaptive integer EMA smoother + 3-frame lift hysteresis.
+// Adaptive integer EMA smoother + lift hysteresis. nowNs is the capture time of the frame.
 // Returns true if a HID report should be emitted.
-static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out) {
+static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, uint64_t nowNs, StylusSample &out) {
     if (!raw.inRange) {
         if (!st.active) return false;
-        if (++st.missCount < 3u) return false;
+        if (st.missCount < kStylusLiftFrames) ++st.missCount;
+        if (st.missCount < kStylusLiftFrames || nowNs < st.lastInNs + kStylusLiftNs) return false;
         int32_t lx = (st.fx + 8) / 16;
         int32_t ly = (st.fy + 8) / 16;
         if (lx < 0) lx = 0; else if (lx > kStylusMaxX) lx = kStylusMaxX;
@@ -369,6 +377,7 @@ static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw,
     }
 
     st.missCount = 0;
+    st.lastInNs = nowNs;
     const int32_t rx = static_cast<int32_t>(raw.x) * 16;
     const int32_t ry = static_cast<int32_t>(raw.y) * 16;
     const int32_t rtx = static_cast<int32_t>(raw.tiltX) * 16;

@@ -2572,7 +2572,9 @@ void touchBringupThread(void *, wait_result_t) {
                     gStylusValidCnt = gStylusValidCnt + 1u;
                     gStylusLastAbs = captureAbs;
                 }
-                if (opd2515_stylus::filterStylusSample(gStylusFilter, raw, filt)) {
+                uint64_t capNs = 0ULL;
+                absolutetime_to_nanoseconds(captureAbs, &capNs);
+                if (opd2515_stylus::filterStylusSample(gStylusFilter, raw, capNs, filt)) {
                     uint8_t fl = 0u;
                     if (filt.inRange) {
                         fl |= opd2515_stylus::kFlagInRange;

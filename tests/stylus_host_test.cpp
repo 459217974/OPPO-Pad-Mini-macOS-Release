@@ -163,15 +163,31 @@ static void testCentroidTiltAndFilter() {
     assert(rd16(rep + 2) == s.x && rd16(rep + 4) == s.y && rd16(rep + 6) == 4000);
     assert(static_cast<int8_t>(rep[8]) == s.tiltX && static_cast<int8_t>(rep[9]) == s.tiltY);
 
-    // Filter + 3-frame lift hysteresis
+    // Lift hysteresis: a gap in the pen signal shorter than kStylusLiftNs does not end the stroke
+    constexpr uint64_t kFrameNs = 4166667ULL; // 240 Hz
     StylusFilter flt{};
     StylusSample out{};
-    assert(filterStylusSample(flt, s, out) && out.inRange && out.x == s.x);
     StylusSample empty{};
-    assert(!filterStylusSample(flt, empty, out)); // miss 1
-    assert(!filterStylusSample(flt, empty, out)); // miss 2
-    assert(filterStylusSample(flt, empty, out) && !out.inRange && !out.tipDown && out.x == s.x && out.y == s.y); // miss 3 -> lift keeps last (x,y)
-    assert(!filterStylusSample(flt, empty, out)); // stays idle
+    uint64_t t = 1000000000ULL;
+    assert(!filterStylusSample(flt, empty, t, out)); // no pen yet
+    assert(filterStylusSample(flt, s, t, out) && out.inRange && out.x == s.x);
+    for (uint64_t gap = kFrameNs; gap < kStylusLiftNs; gap += kFrameNs) assert(!filterStylusSample(flt, empty, t + gap, out));
+    t += kStylusLiftNs;
+    assert(filterStylusSample(flt, s, t, out) && out.inRange && out.tipDown); // same stroke goes on
+
+    // The time counts from the last frame with the pen, and the lift keeps the last (x, y)
+    assert(!filterStylusSample(flt, empty, t + kFrameNs, out));
+    assert(!filterStylusSample(flt, empty, t + 2u * kFrameNs, out));
+    assert(!filterStylusSample(flt, empty, t + kStylusLiftNs - 1u, out));
+    assert(filterStylusSample(flt, empty, t + kStylusLiftNs, out));
+    assert(!out.inRange && !out.tipDown && out.x == s.x && out.y == s.y);
+    assert(!filterStylusSample(flt, empty, t + 2u * kStylusLiftNs, out)); // stays idle
+
+    // One late frame without the pen is not a lift by itself
+    assert(filterStylusSample(flt, s, t, out));
+    assert(!filterStylusSample(flt, empty, t + kStylusLiftNs + 1u, out));
+    assert(!filterStylusSample(flt, empty, t + kStylusLiftNs + kFrameNs, out));
+    assert(filterStylusSample(flt, empty, t + kStylusLiftNs + 2u * kFrameNs, out) && !out.inRange);
 
     // Hover (pressure=0 -> inRange=1, tipDown=0)
     decodeStylusSample(pf, 0, scratch, s);
