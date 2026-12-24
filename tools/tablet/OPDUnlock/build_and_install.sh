@@ -49,8 +49,9 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
 clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$REPO_ROOT/board/opd2515/package" -I"$SCRIPT_DIR" \
-  "$SCRIPT_DIR/opd-unlockd.mm" \
-  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
+  "$SCRIPT_DIR/opd-unlockd.mm" "$SCRIPT_DIR/OPDIdleDisplayMonitor.mm" \
+  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit \
+  -framework CoreFoundation -framework ApplicationServices -framework SystemConfiguration -framework ServiceManagement -lbsm \
   -o "$OUT_DIR/opd-unlockd"
 
 echo "==> [2/4] Compiling OPDUnlockPlugin (ObjC++ mechanism + Liquid Glass PIN/Pattern SwiftUI)..."

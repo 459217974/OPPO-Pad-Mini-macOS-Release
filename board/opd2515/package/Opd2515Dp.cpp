@@ -12,6 +12,7 @@
 //   - Uses shared mutex-protected bit-masked WAS4783 arbiter (mask 0x60) so USB 2.0 never drops.
 //   - Gunyah EL2 ISV=1 safe MMIO + Gate A <= 512 B single-function stack budget (all large structs static).
 #include "Opd2515Dp.h"
+#include "Opd2515IdleDisplayProto.h"
 #include "Opd2515DpProto.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515Rproc.h"
@@ -1637,6 +1638,21 @@ extern "C" void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t
     }
 }
 
+extern "C" int opd2515_dp_has_active_display(void) {
+    if (!gDp.inited) return 0;
+    // Do not wait for link training from a sysctl. Busy/unstable is a veto.
+    if (!gDp.lock || !IOLockTryLock(gDp.lock)) return 1;
+    const uint32_t pending = __atomic_load_n(&gDp.pendingCmd, __ATOMIC_ACQUIRE);
+    const bool active = opd_idle::activeDisplay({
+        gDp.panOrient, gDp.panPin, gDp.panHpd, gDp.lk.up != 0,
+        __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0,
+        __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) != 0 || opd2515_dpout_is_hw_on(),
+        __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0,
+        (pending & (kDpCmdReconcile | kDpCmdRetrain | kDpCmdSetMode)) != 0});
+    IOLockUnlock(gDp.lock);
+    return active;
+}
+
 extern "C" int opd2515_dp_is_active(void) {
     if (!gDp.inited) return 0;
     return (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) ||
@@ -1777,11 +1793,14 @@ extern "C" __attribute__((noinline)) void opd2515_dp_format_status(char *buf, ui
     const uint32_t xfers = gDp.auxXfers;
     IOLockUnlock(gDp.lock);
 
-    snprintf(buf, bufSize,
-             "en=%d s1=%u s2=%u dpu=%u aud=%u st=%s pan(rx=%u o=%u mux=%u pin=%u m=%u hpd=%u irq=%u) "
+    // Split the two varargs payloads to stay within the kernel stack budget.
+    const int n = snprintf(buf, bufSize,
+             "en=%d s1=%u s2=%u dpu=%u aud=%u st=%s pan(rx=%u o=%u mux=%u pin=%u m=%u hpd=%u irq=%u) ",
+             en, s1, s2, dpu, aud, stage, rx, orient, mux, pin, mode, hpd ? 1u : 0u, irq ? 1u : 0u);
+    if (n < 0 || static_cast<uint32_t>(n) >= bufSize) return;
+    snprintf(buf + n, bufSize - static_cast<uint32_t>(n),
              "st1=0x%02x xfer=%u err=0x%x link(%uMbpsx%u) dpcd(%u rev=0x%02x bw=0x%02x ln=%u) "
              "edid(%u '%s' modes=%u cur=%ux%u@%u)",
-             en, s1, s2, dpu, aud, stage, rx, orient, mux, pin, mode, hpd ? 1u : 0u, irq ? 1u : 0u,
              st1, xfers, err, trMbps, trLn, dOk ? 1u : 0u, dRev, dBw, dLn,
              eOk ? 1u : 0u, name, eModes, cw, ch, chz);
 }

@@ -136,6 +136,18 @@ final class OPDUnlockDaemonClient {
     /// `completion` runs on the main thread, also when the daemon does not answer.
     static func primeCacheAsync(completion: @escaping @MainActor () -> Void) {
         _ = sacSwitchToLoginWindowFn
+        OPDObserveIdleLock {
+            // The daemon binds the one-shot claim to this executable, UID and
+            // audit session. Never do socket I/O on the main dispatch queue.
+            if getCachedAuthDBEnabled() == nil { _ = send(["cmd": "status"]) }
+            guard getCachedAuthDBEnabled() != nil,
+                  let intent = send(["cmd": "claim_idle_lock"]),
+                  intent["ok"] as? Bool == true else { return }
+            DispatchQueue.main.async {
+                guard OPDIdleLockIsCurrent(intent) else { return }
+                triggerLockScreen()
+            }
+        }
         DispatchQueue.global(qos: .utility).async {
             _ = send(["cmd": "status"])
             DispatchQueue.main.async { MainActor.assumeIsolated { completion() } }

@@ -751,6 +751,15 @@ void test_hw_peer_slots() {
     assert(pick(50u).kind == kAwdlHwReject);
 }
 
+void test_shared_80mhz_block() {
+    assert(awdlSharesBlock(5745u, 5775u, 5785u, 5775u));  // awdl0 on 149, en0 on 157
+    assert(!awdlSharesBlock(5745u, 5775u, 5745u, 5775u)); // same channel
+    assert(!awdlSharesBlock(5745u, 5775u, 5220u, 5210u)); // other block
+    assert(!awdlSharesBlock(5745u, 5775u, 2437u, 0u));    // 2.4 GHz
+    assert(!awdlSharesBlock(2437u, 0u, 2462u, 0u));
+    assert(!awdlSharesBlock(5745u, 5775u, 0u, 0u));       // not joined
+}
+
 } // namespace
 
 int main() {
@@ -763,6 +772,7 @@ int main() {
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
     test_hw_peer_slots();
+    test_shared_80mhz_block();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }
