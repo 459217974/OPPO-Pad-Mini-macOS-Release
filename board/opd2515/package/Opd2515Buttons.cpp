@@ -106,7 +106,7 @@ volatile uint32_t gSavedKeepalive = 45u;
 // Low two bits are the mode. Off -> on invalidates old work, including
 // a lock intent in flight when the mode changes twice between polls.
 uint64_t gModeToken = opd_idle::kDefaultMode;
-uint64_t gScreenEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0;
+uint64_t gScreenEpoch = 0, gMacOffEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0;
 uint32_t gInputBusy = 0, gIdleBusy = 0, gManualTransitions = 0;
 uint32_t gEnqueued = 0, gApplied = 0, gFailed = 0, gRejected = 0, gLastReject = 0;
 opd_idle::Request gIdleRequest = {}; // one owner from reservation through worker exit
@@ -289,9 +289,9 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
-// Caller owns gScreenLock for the entire transition. skipLock: the daemon confirmed a locked session (idle worker), or
-// macOS decides about the lock by itself (system sleep).
-bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLock) {
+// Caller owns gScreenLock for the entire transition. quiet: macOS gets no lock request and no wake key, because the
+// daemon confirmed a locked session (idle worker), or macOS decides by itself (system sleep, display off and on).
+bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) {
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
     if (wantOff == wasOff) return false;
     const uint64_t epoch = __atomic_add_fetch(&gScreenEpoch, 1ull, __ATOMIC_RELEASE);
@@ -303,13 +303,13 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(0u);
-        bool usedUnlockAction = !skipLock && (opd2515_touch_ctrl_active() != 0);
+        bool usedUnlockAction = !quiet && (opd2515_touch_ctrl_active() != 0);
         if (usedUnlockAction) {
             // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
             // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
             opd2515_touch_post_lock_action();
             IOSleep(150);
-        } else if (!skipLock) {
+        } else if (!quiet) {
             opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
         }
         opd2515_touch_set_sleep(1);
@@ -321,7 +321,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_dp_set_screen_off(1);      // Pause external DP stream & audio cleanly on sleep
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, skipLock ? "no lock key" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
+                                 src, quiet ? "no lock key" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
@@ -336,9 +336,9 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         opd2515_penchg_set_screen_on(1);   // Switch MT5806 back to fast scan while screen is on
         opd2515_flash_set_screen_off(0);   // Re-allow rear torch when screen is on
         opd2515_dp_set_screen_off(0);      // Resume external DP display if still connected
-        opd2515_kbd_send_wake();           // Full macOS display wake
+        if (!quiet) opd2515_kbd_send_wake(); // Full macOS display wake
         if (gBtn.logEdges) {
-            sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed + full wake)\r\n", src, panelOk);
+            sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed%s)\r\n", src, panelOk, quiet ? "" : " + full wake");
         }
     }
     return panelOk;
@@ -833,6 +833,25 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
 // that lock the screen are left out: they would count as user activity and cancel the sleep.
 extern "C" void opd2515_buttons_system_sleep(void) {
     applyScreenOffState(true, "system sleep", false);
+}
+
+// macOS turned its display off or on again. Off sends no lock request: the lock keys count as user activity, which
+// can light macOS's display behind the dark panel, and macOS locks by itself as set in System Settings. On applies only
+// to a panel that went off here and has not changed since, so it never undoes the power key. True: the panel changed.
+extern "C" bool opd2515_buttons_follow_mac_display(bool on) {
+    if (!gScreenLock) return false;
+    __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
+    IOLockLock(gScreenLock);
+    const bool off = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u;
+    const bool change = on ? off && gMacOffEpoch == __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE) : !off;
+    if (change) {
+        recordInput();
+        applyScreenOffHardwareLocked(!on, "macos", true);
+        if (!on) gMacOffEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);
+    }
+    IOLockUnlock(gScreenLock);
+    __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
+    return change;
 }
 
 // Keeps the panel as it is until opd2515_buttons_screen_unhold(). False, and nothing held, while it is on.

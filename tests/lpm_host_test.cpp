@@ -136,6 +136,52 @@ static void testBlank() {
     CHECK(std::strcmp(blankActionName(kBlankOff), "OFF") == 0 && std::strcmp(blankActionName(kBlankWake), "relight") == 0);
 }
 
+// The two signals of macOS reach the record that the decision reads.
+static void testMacSignals() {
+    MacSignals s = {};
+    CHECK(s.displayState == -1 && macRelights(s, false, false));
+    macPowerNote(s, true, 100u);
+    macPowerNote(s, false, 200u);
+    CHECK(s.power.onAt == 100u && s.power.offAt == 200u && s.power.ons == 1u && s.power.offs == 1u);
+    CHECK(s.display.ons == 0u && s.display.offs == 0u && s.displayState == -1);
+    macDisplayNote(s, true, 300u);
+    macDisplayNote(s, true, 310u); // opd-unlockd started again
+    CHECK(s.display.onAt == 300u && s.display.ons == 1u && s.displayState == 1);
+    macDisplayNote(s, false, 400u);
+    macDisplayNote(s, false, 410u);
+    CHECK(s.display.offAt == 400u && s.display.offs == 1u && s.displayState == 0);
+    CHECK(s.power.onAt == 100u && s.power.offAt == 200u && s.power.ons == 1u && s.power.offs == 1u);
+
+    // Both said off, so both have to say on, in either order.
+    CHECK(!macRelights(s, false, false));
+    macPowerNote(s, true, 500u); // WindowServer changes sessions behind the lock
+    CHECK(!macRelights(s, false, false));
+    macDisplayNote(s, true, 510u);
+    CHECK(macRelights(s, false, false));
+    CHECK(!macRelights(s, true, false) && !macRelights(s, false, true));
+    macDisplayNote(s, false, 600u);
+    macPowerNote(s, false, 610u);
+    macDisplayNote(s, true, 700u);
+    CHECK(!macRelights(s, false, false));
+    macPowerNote(s, true, 710u);
+    CHECK(macRelights(s, false, false));
+
+    // A login where only WindowServer goes off and on: the panel went off for it and goes on again.
+    macPowerNote(s, false, 5000u);
+    CHECK(!macRelights(s, false, false));
+    macPowerNote(s, true, 5300u);
+    CHECK(macRelights(s, false, false));
+
+    // One signal alone, when the other never reported anything.
+    MacSignals power = {}, display = {};
+    macPowerNote(power, false, 10u);
+    macDisplayNote(display, false, 10u);
+    CHECK(!macRelights(power, false, false) && !macRelights(display, false, false));
+    macPowerNote(power, true, 20u);
+    macDisplayNote(display, true, 20u);
+    CHECK(macRelights(power, false, false) && macRelights(display, false, false));
+}
+
 static void testFreeze() {
     CHECK(clampFreezeSec(0u) == kFreezeMinSec);
     CHECK(clampFreezeSec(30u) == 30u);
@@ -230,10 +276,11 @@ static void testAlarms() {
 int main() {
     testFreeze();
     testBlank();
+    testMacSignals();
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
     testAlarms();
     testRemoteWake();
-    std::printf("lpm_host_test: ALL PASS (6/6 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (7/7 suites)\n");
     return 0;
 }

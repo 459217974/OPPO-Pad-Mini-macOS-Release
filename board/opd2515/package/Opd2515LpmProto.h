@@ -373,6 +373,43 @@ inline BlankDecision blankDecide(const BlankInput &in) {
     return { kBlankWake, lit ? kWhyTooSoon : kWhyJustLit };
 }
 
+// The latest on and off of one signal in mach time, 0 when there was none, and how many came.
+struct MacSignalLog {
+    uint64_t onAt;
+    uint64_t offAt;
+    uint32_t ons;
+    uint32_t offs;
+};
+
+struct MacSignals {
+    MacSignalLog power;        // WindowServer's power requests
+    MacSignalLog display;      // powerd's display state, from kern.opd2515.mac_display
+    int32_t displayState = -1; // -1 until the first write
+};
+
+inline void macSignalNote(MacSignalLog &s, bool on, uint64_t at) {
+    __atomic_store_n(on ? &s.onAt : &s.offAt, at, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(on ? &s.ons : &s.offs, 1u, __ATOMIC_RELAXED);
+}
+
+inline void macPowerNote(MacSignals &s, bool on, uint64_t at) { macSignalNote(s.power, on, at); }
+
+// Only a change is an event: opd-unlockd writes the state again when it starts.
+inline void macDisplayNote(MacSignals &s, bool on, uint64_t at) {
+    if (__atomic_exchange_n(&s.displayState, on ? 1 : 0, __ATOMIC_ACQ_REL) != (on ? 1 : 0)) macSignalNote(s.display, on, at);
+}
+
+inline bool macSignalIsOff(const MacSignalLog &s) {
+    return __atomic_load_n(&s.offAt, __ATOMIC_SEQ_CST) > __atomic_load_n(&s.onAt, __ATOMIC_SEQ_CST);
+}
+
+// Whether a panel that went off for a signal goes on again. Neither signal may still say off: WindowServer may light the
+// display for a moment while it changes sessions behind a lock, and powerd's state stays off if nobody uses the system.
+// A closed cover and a system without graphics keep the panel off.
+inline bool macRelights(const MacSignals &s, bool noGraphics, bool lidClosed) {
+    return !noGraphics && !lidClosed && !macSignalIsOff(s.power) && !macSignalIsOff(s.display);
+}
+
 // Global clock controller (gcc-alor.ko, base 0x00100000). One running branch keeps the crystal and CX on, so a deep
 // sleep needs them stopped. `lpm clk <mask>` selects the groups that a freeze stops.
 enum GccGroup : uint32_t {

@@ -136,6 +136,19 @@ def object_vtable(data, symbols, name, count):
     return [entries.get(vt + 16 + i * 8) for i in range(count)]
 
 
+def stores_byte(data, symbols, name, offset):
+    """Whether function `name` has a `strb` of a register other than wzr to `offset` from a register other than sp."""
+    start = next(va for n, va, kind in symbols if n == name and kind != 1)
+    for seg in macho(data)['segments']:
+        for sec in seg['sections']:
+            if sec['va'] <= start < sec['va'] + sec['size']:
+                end = min((va for _, va, kind in symbols if kind & 0xe and start < va), default=sec['va'] + sec['size'])
+                size = (min(end, sec['va'] + sec['size']) - start) // 4
+                words = struct.unpack_from(f'<{size}I', data, sec['fileoff'] + start - sec['va'])
+                return any(w >> 10 == 0x39000000 >> 10 | offset and w >> 5 & 31 != 31 and w & 31 != 31 for w in words)
+    return False
+
+
 # Shared C/C++ compiler helpers matching the exact XNU build flags
 obj_root = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 r_cpp = json.loads((obj_root / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
@@ -1991,6 +2004,8 @@ nld_patches = [
     # is recorded and refused: WindowServer ignores the result, and the original would change the family's own power state.
     # Once requests are accepted, the family's swap wait fails at once unless its state word at 0x21d4 or the idle power
     # gating call is nonzero. Nothing in the family or here writes that word, and the scanout never stops.
+    # The only other reader of the flag that it changes is the family's shutdownNotification, which would then call
+    # setPowerState(0) at a shutdown or restart. Nothing in the kernel collection registers or calls that function.
     (
         '    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}',
         '    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}\n'
@@ -2082,6 +2097,11 @@ for i, (name, _) in enumerate(compiled[:len(slots)]):
 require(pure <= set(owned), 'Every original abstract slot is implemented by the owned backend')
 require({abi['methods'][n] for n in ('setAPIPowerState', 'idlePowerGatingSequenceStartedOrEnded')} <= set(owned),
         'acceptPowerRequests() needs both overrides: without the second one every swap wait fails')
+require(stores_byte(raw, symbols, compiled[abi['methods']['startHardware']][0], abi['display']['power_requests']),
+        'startHardware() sets the flag that lets power requests through')
+# An import is there only if the object uses it.
+require({'_opd2515_idle_sleep_on_power', '_opd2515_idle_sleep_on_blank'} <= {n for n, _, k in symbols if k == 1},
+        "WindowServer's power requests and the blanks reach the idle-sleep code")
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
@@ -2684,6 +2704,8 @@ board_tasks += [
      ('-I', str(KITS), '-I', str(ROOT / 'drivers/QcomGeniSpi'), '-mgeneral-regs-only'), True),
 ]
 run_parallel(board_tasks)
+require('_opd2515_idle_sleep_on_display' in {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515HwMon.o').read_bytes()) if k == 1},
+        "powerd's display state reaches the idle-sleep code")
 
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
