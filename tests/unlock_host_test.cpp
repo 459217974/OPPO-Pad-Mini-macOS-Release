@@ -22,6 +22,7 @@
 #include "OPDAudioSpinGuard.h"
 #include "OPDPeerTrust.h"
 #include "OPDPluginSetup.h"
+#include "OPDServiceCommands.h"
 #include "OPDUnlockCore.h"
 
 using namespace opd_unlock;
@@ -1218,13 +1219,13 @@ static void testPeerTrust() {
     std::string has;
     bool lv = true;
     const auto satisfies = [&](const std::string &req, bool needsLv) { return req == has && (lv || !needsLv); };
-    const auto role = [&](uint32_t uid, bool answered, const std::string &req) {
-        return classifyPeer({uid, answered}, req, satisfies);
+    const auto role = [&](uint32_t uid, bool byMessage, const std::string &req) {
+        return classifyPeer({uid, byMessage}, req, satisfies);
     };
     CHECK(role(0, false, "") == PeerRole::Root, "root");
     has = teamReq;
     CHECK(role(501, true, teamReq) == PeerRole::ControlCenter, "the control center");
-    CHECK(role(501, false, teamReq) == PeerRole::None, "the token may belong to a program started after the request");
+    CHECK(role(501, false, teamReq) == PeerRole::None, "on a socket another program may have written the request");
     lv = false;
     CHECK(role(501, true, teamReq) == PeerRole::None, "other code can be loaded into this build");
     lv = true;
@@ -1235,6 +1236,37 @@ static void testPeerTrust() {
     has = kSecurityAgentHelperRequirement;
     CHECK(role(kSecurityAgentUid, false, teamReq) == PeerRole::SecurityAgentHelper, "SecurityAgent helper");
     CHECK(role(501, true, teamReq) == PeerRole::None, "the helper started by a user");
+    ++gPassed;
+}
+
+// Everything opd-unlockd does besides the PIN lock screen works the same without the plugin.
+static void testServiceCommands() {
+    const PeerRole roles[] = {PeerRole::None, PeerRole::Root, PeerRole::SecurityAgentHelper, PeerRole::ControlCenter};
+    const auto refusal = [](const std::string &cmd, PeerRole role, bool plugin) {
+        const char *r = commandRefusal(cmd, role, plugin);
+        return std::string(r ? r : "");
+    };
+    for (const char *cmd : {"status", "get_display_state", "sync_display_state", "set_power_prefs", "set_idle_display_enable",
+                            "claim_idle_lock", "sync_login_password", "confirm_control_center", "install_plugin",
+                            "remove_plugin", "disable_authdb"}) {
+        CHECK(refusal(cmd, PeerRole::ControlCenter, false).empty(), cmd);
+    }
+    for (const char *cmd : {"setup_pin", "setup_pattern", "enable_authdb"}) {
+        CHECK(refusal(cmd, PeerRole::ControlCenter, false) == "plugin_missing", cmd);
+        CHECK(refusal(cmd, PeerRole::ControlCenter, true).empty(), cmd);
+    }
+    for (const char *cmd : {"sync_display_state", "set_power_prefs", "set_idle_display_enable", "claim_idle_lock",
+                            "sync_login_password", "install_plugin", "remove_plugin", "disable_authdb", "apply_kernel_rot",
+                            "touch_acquire", "touch_release", "try_boot_autologin"}) {
+        for (const bool plugin : {false, true}) CHECK(refusal(cmd, PeerRole::None, plugin) == "unauthorized", cmd);
+    }
+    for (const PeerRole role : roles) {
+        CHECK(refusal("try_boot_autologin", role, true).empty() == (role == PeerRole::SecurityAgentHelper), "login password");
+        CHECK(refusal("install_plugin", role, true).empty() == (role == PeerRole::Root || role == PeerRole::ControlCenter),
+              "the helper does not install plugins");
+        CHECK(refusal("no_such_command", role, true) == "unknown_cmd", "unknown command");
+    }
+    CHECK(refusal("touch_acquire", PeerRole::ControlCenter, true) == "unauthorized", "touch mode of the lock screen");
     ++gPassed;
 }
 
@@ -1428,6 +1460,7 @@ int main() {
     testPowerPrefs();
     testLoginPasswordChange();
     testPeerTrust();
+    testServiceCommands();
     testPluginSetup();
     testLoginRepair();
 
@@ -1435,7 +1468,7 @@ int main() {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/16 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + PluginSetup + LoginRepair + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/17 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

@@ -8,6 +8,11 @@
     <array>
         <string>/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd</string>
     </array>
+    <key>MachServices</key>
+    <dict>
+        <key>org.unixnu.opd-unlockd</key>
+        <true/>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

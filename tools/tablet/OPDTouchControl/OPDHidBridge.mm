@@ -23,6 +23,7 @@
 #include "OPDUnlockCore.h"
 #include "OPDPanelPolicy.h"
 #include "OPDIdleDisplayStatus.h"
+#include "OPDUnlockXpc.h"
 #include <notify.h>
 
 void OPDObserveIdleLock(void (^handler)(void)) {
@@ -123,12 +124,13 @@ static uint32_t readCurrentEffectiveScaleMilli(CGDirectDisplayID d) {
 
 static constexpr const char *kUnlockDaemonSockPath = "/var/run/org.unixnu.opdunlock.sock";
 
-static int connectUnlockDaemon(void) {
+// One request to an opd-unlockd that has no Mach service.
+static bool unlockDaemonSocketRpc(const std::string &reqJson, double timeoutSec, std::string &respJson) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) return false;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 1, 0 };
+    struct timeval tv = { (time_t)timeoutSec, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_un addr = {};
@@ -136,44 +138,40 @@ static int connectUnlockDaemon(void) {
     strlcpy(addr.sun_path, kUnlockDaemonSockPath, sizeof(addr.sun_path));
     if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
         close(fd);
-        return -1;
+        return false;
     }
-    return fd;
-}
-
-static bool unlockDaemonExchange(int fd, const std::string &reqJson, std::string &respJson) {
-    respJson.clear();
-    std::string line = reqJson + "\n";
+    const std::string line = reqJson + "\n";
     size_t off = 0;
     while (off < line.size()) {
         ssize_t w = write(fd, line.data() + off, line.size() - off);
-        if (w <= 0) return false;
+        if (w <= 0) { close(fd); return false; }
         off += static_cast<size_t>(w);
     }
     char buf[2048];
     ssize_t n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
         respJson.append(buf, static_cast<size_t>(n));
-        if (respJson.find('\n') != std::string::npos || respJson.size() > 8192) break;
+        if (respJson.find('\n') != std::string::npos || respJson.size() > 16384) break;
     }
+    close(fd);
     return !respJson.empty();
 }
 
-// Same handshake as OPDUnlockDaemonClient.send. `reqJson` is an object with at least one member.
-static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
-    int fd = connectUnlockDaemon();
-    if (fd < 0) return false;
-    std::string hello, nonce, req = reqJson;
-    if (unlockDaemonExchange(fd, "{\"cmd\":\"hello\"}", hello) &&
-        opd_unlock::json_detail::findJsonString(hello, "nonce", nonce)) {
-        req.insert(1, "\"nonce\":\"" + nonce + "\",");
-    } else {
-        close(fd);
-        if ((fd = connectUnlockDaemon()) < 0) return false;
-    }
-    const bool ok = unlockDaemonExchange(fd, req, respJson);
-    close(fd);
-    return ok;
+// opd-unlockd recognizes this app only over its Mach service. The privileged flag asks the system domain, where only root
+// can register one.
+static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson, double timeoutSec = 1.0) {
+    using namespace opd_unlock_sys;
+    xpc_connection_t connection = xpc_connection_create_mach_service(kMachService, nullptr, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    const XpcResult result = requestOverXpc(connection, reqJson, timeoutSec, respJson);
+    if (result != XpcResult::NoService) return result == XpcResult::Answered;
+    return unlockDaemonSocketRpc(reqJson, timeoutSec, respJson);
+}
+
+NSData *OPDUnlockServiceRequest(NSData *request, NSTimeInterval timeout) {
+    std::string response;
+    const std::string text(static_cast<const char *>(request.bytes), request.length);
+    if (!unlockDaemonRpc(text, response, timeout)) return nil;
+    return [NSData dataWithBytes:response.data() length:response.size()];
 }
 
 static int32_t readCurrentDisplayRotationDeg(void) {

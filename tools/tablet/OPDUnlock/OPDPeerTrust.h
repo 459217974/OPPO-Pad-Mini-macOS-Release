@@ -15,7 +15,8 @@ namespace opd_unlock {
 static constexpr const char *kControlCenterId = "org.unixnu.OPDTouchControl";
 static constexpr const char *kPluginId        = "org.unixnu.OPDUnlockPlugin";
 
-// macOS runs non-privileged authorization mechanisms, and so OPDUnlockPlugin, as _securityagent.
+// com.apple.security.agent.login.plist starts the SecurityAgent of the login window as _securityagent. Its helpers, which
+// run non-privileged mechanisms such as OPDUnlockPlugin, are XPC services inside it and run as the same user.
 static constexpr uint32_t kSecurityAgentUid = 92u;
 static constexpr const char *kSecurityAgentHelperRequirement =
     "anchor apple and (identifier \"com.apple.SecurityAgentHelper.arm64\" or "
@@ -56,16 +57,19 @@ inline std::string controlCenterRequirement(const std::string &team, const std::
 enum class PeerRole { None, Root, SecurityAgentHelper, ControlCenter };
 
 struct PeerFacts {
-    uint32_t uid = 65534u; // effective user when the peer connected
-    bool     answeredChallenge = false;
+    uint32_t uid = 65534u; // effective user: of the message, or of the process that connected to the socket
+    bool     namedByMessage = false; // the kernel attached the sender to this very request
 };
 
-// `satisfies(requirement, needsLibraryValidation)` checks the running code of the process that used the socket last.
+// `satisfies(requirement, needsLibraryValidation)` checks the running code of the caller.
 //
-// That process can start another program after it has written its request, and the check would then see the other
-// program. The user of a SecurityAgent helper rules this out, because only macOS starts processes as _securityagent.
-// The control center runs as the logged-in user, so it has to answer a challenge: see PeerChallenge in
-// OPDPeerIdentity.h.
+// The kernel attaches the sender to every XPC message. For a Unix socket it only knows which process used the other end
+// last. That process need not have written the request: descriptors are shared with and inherited by other programs, and
+// a program can start another one after writing. The control center is therefore only recognized over XPC.
+//
+// On the socket the user has to rule this out. Root may do everything anyway, and only macOS starts processes as
+// _securityagent, so there the signature tells the helpers apart from other parts of macOS.
+//
 // Library validation keeps other code from being loaded into the control center through DYLD_INSERT_LIBRARIES.
 inline PeerRole classifyPeer(const PeerFacts &peer,
                              const std::string &controlCenterReq,
@@ -74,7 +78,7 @@ inline PeerRole classifyPeer(const PeerFacts &peer,
     if (peer.uid == kSecurityAgentUid) {
         return satisfies(kSecurityAgentHelperRequirement, false) ? PeerRole::SecurityAgentHelper : PeerRole::None;
     }
-    if (!peer.answeredChallenge || controlCenterReq.empty()) return PeerRole::None;
+    if (!peer.namedByMessage || controlCenterReq.empty()) return PeerRole::None;
     return satisfies(controlCenterReq, true) ? PeerRole::ControlCenter : PeerRole::None;
 }
 

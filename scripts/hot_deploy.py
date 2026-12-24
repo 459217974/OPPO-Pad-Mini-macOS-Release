@@ -57,6 +57,8 @@ class CompanionSpec:
     needs_sudo: bool = False
     chown_root: bool = False
     is_keepalive: bool = True
+    # (file, text): the file on the tablet that has to contain the text, because this script only replaces the artifact.
+    requires: tuple[str, str] | None = None
 
     @property
     def remote_artifact_path(self) -> str:
@@ -124,6 +126,7 @@ COMPANIONS: dict[str, CompanionSpec] = {
         needs_sudo=True,
         chown_root=True,
         is_keepalive=True,
+        requires=("/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist", "MachServices"),
     ),
     "OPDUpdater": CompanionSpec(
         name="OPDUpdater",
@@ -183,6 +186,11 @@ def build_atomic_swap_shell(spec: CompanionSpec, remote_tar: str, *, use_sudo_st
         f"test {test_flag} {shlex.quote(staged_item)}",
         f"mkdir -p {shlex.quote(spec.install_dir)}",
     ]
+    if spec.requires:
+        path, text = spec.requires
+        hint = f"FAIL: {path} is outdated; run {spec.build_script} --deploy once"
+        inner_lines.insert(0, f"grep -qF {shlex.quote(text)} {shlex.quote(path)} || "
+                              f"{{ echo {shlex.quote(hint)} >&2; exit 1; }}")
     if spec.chown_root:
         inner_lines.append(f"chown -R root:wheel {shlex.quote(staged_item)}")
     inner_lines.extend([

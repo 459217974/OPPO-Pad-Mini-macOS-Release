@@ -1135,7 +1135,7 @@ def gate_c_host_unit_test(
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 
-    def _run_unlock_mm(label: str, src: Path):
+    def _run_unlock_mm(label: str, src: Path, extra: tuple[Path, ...] = ()):
         inc_dirs = [PKG_DIR, UNLOCK_DIR]
         flags = [
             "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
@@ -1143,8 +1143,10 @@ def gate_c_host_unit_test(
             "-framework", "Foundation", "-framework", "OpenDirectory",
             "-framework", "IOKit", "-framework", "Security", "-lbsm",
         ]
+        if extra:
+            flags += ["-framework", "ApplicationServices", "-framework", "SystemConfiguration", "-framework", "ServiceManagement"]
         cc = _host_cc(cxx=True)
-        deps = _collect_local_includes([src], inc_dirs)
+        deps = _collect_local_includes([src, *extra], inc_dirs)
         key = _compute_cache_key(label, deps, [cc, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
@@ -1152,7 +1154,7 @@ def gate_c_host_unit_test(
                 return label, "PASS", cached, True
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / label
-            cmd = [cc, *flags, f"-I{PKG_DIR}", f"-I{UNLOCK_DIR}", str(src), "-o", str(exe)]
+            cmd = [cc, *flags, f"-I{PKG_DIR}", f"-I{UNLOCK_DIR}", str(src), *map(str, extra), "-o", str(exe)]
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
@@ -1167,6 +1169,9 @@ def gate_c_host_unit_test(
     for unlock_mm in (ROOT / "tests/unlock_mock_hid_host_test.mm", ROOT / "tests/unlock_peer_host_test.mm"):
         if run_macos and unlock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
             jobs.append(lambda src=unlock_mm: _run_unlock_mm(src.stem, src))
+    service_mm, monitor_mm = ROOT / "tests/unlock_service_host_test.mm", UNLOCK_DIR / "OPDIdleDisplayMonitor.mm"
+    if run_macos and service_mm.is_file() and monitor_mm.is_file():
+        jobs.append(lambda: _run_unlock_mm(service_mm.stem, service_mm, (monitor_mm,)))
 
     pen_bridge_m = ROOT / "tests/pen_bridge_host_test.m"
     if run_macos and pen_bridge_m.is_file():
@@ -1303,7 +1308,10 @@ def gate_c_host_unit_test(
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
-        ("test_unlock_install", "tests/test_unlock_install.py", ["tools/tablet/OPDUnlock/install.sh"]),
+        ("test_unlock_install", "tests/test_unlock_install.py",
+         ["tools/tablet/OPDUnlock/install.sh", "tools/tablet/OPDUnlock/org.unixnu.opd-unlockd.plist",
+          "tools/tablet/OPDUnlock/OPDUnlockXpc.h", "tools/tablet/OPDUnlock/OPDPluginSetup.h",
+          "tools/tablet/OPDUnlock/OPDUnlockSystem.h", "tools/tablet/OPDTouchControl/OPDPanelCore.swift"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
         ("test_sweep_power_matrix", "tests/test_sweep_power_matrix.py", ["scripts/sweep_power_matrix.py"]),
         ("test_vm_sandbox", "tests/test_vm_sandbox.py", ["scripts/vm_sandbox.py"]),

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import plistlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -25,6 +27,21 @@ if [ "$1" = install-plugin ]; then
   mkdir -p "$(dirname "$root/{LIVE}")"
   cp -R "$root/{BASE}/plugin/OPDUnlockPlugin.bundle" "$root/{LIVE}"
 fi
+exit 0
+"""
+
+
+# Stands in for launchctl: like launchd, it reads the plist only in bootstrap and refuses a job that is still loaded.
+LAUNCHCTL = """#!/bin/bash
+root="$OPD_INSTALL_ROOT"
+echo "$1" >> "$root/launchctl.log"
+case "$1" in
+  bootout) echo 2 > "$root/ending" ;;
+  bootstrap)
+    left="$(cat "$root/ending" 2>/dev/null || echo 0)"
+    [ "$left" -gt 0 ] && { echo $((left - 1)) > "$root/ending"; exit 37; }
+    cp "$3" "$root/loaded.plist" ;;
+esac
 exit 0
 """
 
@@ -93,6 +110,20 @@ class UnlockInstallTests(unittest.TestCase):
         (self.kit / "opd-unlockd").unlink()
         self.assertNotEqual(self.install().returncode, 0)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_an_update_makes_launchd_read_the_new_plist(self):
+        for name, text in (("launchctl", LAUNCHCTL), ("pgrep", "#!/bin/bash\nexit 0\n")):
+            self.write(self.kit / "bin" / name, text)
+            (self.kit / "bin" / name).chmod(0o755)
+        self.write(self.root / "loaded.plist", "old")
+        path = f"{self.kit / 'bin'}:{os.environ['PATH']}"
+        result = self.install(OPD_INSTALL_START="1", PATH=path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (self.root / "loaded.plist").open("rb") as f:
+            loaded = plistlib.load(f)
+        header = (SRC / "OPDUnlockXpc.h").read_text(encoding="utf-8")
+        service = re.search(r'kMachService = "([^"]+)"', header).group(1)
+        self.assertEqual(loaded["MachServices"], {service: True})
 
     def test_repeating_the_installation_works(self):
         for _ in range(2):

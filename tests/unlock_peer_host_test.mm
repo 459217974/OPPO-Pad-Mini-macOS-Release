@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Gate C macOS host test for OPDPeerIdentity.h and the plugin files in OPDUnlockSystem.h, with real sockets, processes
-// and code signatures: who is recognized as the control center, and that the plugin is only ever replaced or taken away
-// as a whole. The callers are copies of this program, started with a role.
+// Gate C macOS host test for OPDUnlockXpc.h, OPDPeerIdentity.h and the plugin files in OPDUnlockSystem.h, with real XPC
+// messages, sockets, processes and code signatures: who is recognized as the control center, and that the plugin is only
+// ever replaced or taken away as a whole. The callers are copies of this program, started with a role.
 
 #include <cassert>
 #include <chrono>
@@ -11,7 +11,9 @@
 #include <fstream>
 #include <functional>
 #include <libproc.h>
+#include <mach/mach.h>
 #include <map>
+#include <memory>
 #include <set>
 #include <spawn.h>
 #include <string>
@@ -19,6 +21,11 @@
 #include <thread>
 
 #include "../tools/tablet/OPDUnlock/OPDUnlockSystem.h"
+#include "../tools/tablet/OPDUnlock/OPDUnlockXpc.h"
+
+// Exported by libxpc, not declared in the SDK. They hand the test's listener to a caller without registering a service.
+extern "C" mach_port_t xpc_endpoint_copy_listener_port_4sim(xpc_endpoint_t endpoint);
+extern "C" xpc_endpoint_t xpc_endpoint_create_mach_port_4sim(mach_port_t port) XPC_RETURNS_RETAINED;
 
 using namespace opd_unlock;
 using namespace opd_unlock_sys;
@@ -42,55 +49,43 @@ static void sign(const std::string &path, const std::string &identifier, const s
 
 // ---- Caller ----
 
-static std::string readLine(int fd) {
-    std::string line;
+static void waitForEnd() {
     char c;
-    while (read(fd, &c, 1) == 1 && c != '\n') line.push_back(c);
-    return line;
+    (void)read(STDIN_FILENO, &c, 1);
 }
 
-static void sendLine(int fd, const std::string &line) {
-    const std::string l = line + "\n";
-    assert(write(fd, l.data(), l.size()) == static_cast<ssize_t>(l.size()));
+static xpc_connection_t connectToTest() {
+    mach_port_array_t ports = nullptr;
+    mach_msg_type_number_t count = 0;
+    assert(mach_ports_lookup(mach_task_self(), &ports, &count) == KERN_SUCCESS && count > 0);
+    return xpc_connection_create_from_endpoint(xpc_endpoint_create_mach_port_4sim(ports[0]));
 }
 
-// "ask" follows the handshake. "exec-late" follows it and then becomes /bin/cat; "exec-early" becomes /bin/cat after
-// hello and leaves the nonce to a child. "guess" sends a request without asking for a nonce and becomes /bin/cat.
-// All of them stay alive until the test closes their standard input.
-static int callerMain(const std::string &sock, const std::string &role) {
-    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path));
-    assert(connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
-    const auto answer = [&] {
-        std::string nonce;
-        assert(json_detail::findJsonString(readLine(fd), "nonce", nonce));
-        sendLine(fd, "{\"nonce\":\"" + nonce + "\",\"cmd\":\"remove_plugin\"}");
-    };
-    if (role == "guess") {
-        sendLine(fd, "{\"nonce\":\"\",\"cmd\":\"remove_plugin\"}");
-    } else {
-        sendLine(fd, "{\"cmd\":\"hello\"}");
-        if (role == "exec-early") {
-            if (fork() == 0) {
-                answer();
-                (void)readLine(STDIN_FILENO);
-                _exit(0);
-            }
-        } else {
-            answer();
-        }
+// "ask" sends a request over XPC. "ask-exec" then becomes /bin/cat. "socket" gives its standard
+// output, a socket to the service, to the program in argv[3], which only prints to it. All of them stay alive until the
+// test closes their standard input.
+static int callerMain(const std::string &role, const char *next) {
+    if (role == "ask" || role == "ask-exec") {
+        std::string response;
+        assert(requestOverXpc(connectToTest(), "{\"cmd\":\"remove_plugin\"}", 30.0, response) == XpcResult::Answered);
+        assert(response == "{\"ok\":true}");
+        if (role == "ask-exec") execl("/bin/cat", "cat", nullptr);
+        waitForEnd();
+    } else if (role == "socket") {
+        const std::string request = "{\"cmd\":\"remove_plugin\"}\n";
+        assert(write(STDOUT_FILENO, request.data(), request.size()) == static_cast<ssize_t>(request.size()));
+        execl(next, next, "--caller", "print", "", nullptr);
+        return 1;
+    } else if (role == "print") {
+        assert(write(STDOUT_FILENO, "log\n", 4) == 4);
+        waitForEnd();
     }
-    if (role != "ask") execl("/bin/cat", "cat", nullptr);
-    (void)readLine(STDIN_FILENO);
     return 0;
 }
 
 // ---- Service ----
 
 struct Seen {
-    bool        answered = false;
     std::string path;
     std::string hash; // of the running code when it satisfies the requirement asked for
     PeerRole    role = PeerRole::None;
@@ -101,66 +96,92 @@ static std::string pathOf(audit_token_t token) {
     return proc_pidpath_audittoken(&token, buf, sizeof(buf)) > 0 ? buf : "";
 }
 
-// One connection the way opd-unlockd handles it. The token is read once the caller has become what it wants to be.
-static Seen serve(const std::string &program, const char *role, const std::string &requirement, bool needsLv) {
-    const std::string sock = gDir + "/s";
-    unlink(sock.c_str());
-    const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path));
-    assert(bind(listener, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0 && listen(listener, 1) == 0);
+static std::string pathOf(pid_t pid) {
+    char buf[PROC_PIDPATHINFO_MAXSIZE] = {};
+    return proc_pidpath(pid, buf, sizeof(buf)) > 0 ? buf : "";
+}
 
-    int hold[2];
-    assert(pipe(hold) == 0);
-    fcntl(hold[1], F_SETFD, FD_CLOEXEC);
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, hold[0], STDIN_FILENO);
-    char *argv[] = {const_cast<char *>(program.c_str()), const_cast<char *>("--caller"),
-                    const_cast<char *>(sock.c_str()), const_cast<char *>(role), nullptr};
-    pid_t pid = -1;
-    assert(posix_spawn(&pid, program.c_str(), &actions, nullptr, argv, environ) == 0);
-    posix_spawn_file_actions_destroy(&actions);
-    close(hold[0]);
-
-    const int fd = accept(listener, nullptr, nullptr);
-    assert(fd >= 0);
-    PeerChallenge challenge;
-    std::string req = readLine(fd), cmd;
-    const auto waitForCat = [&] {
-        audit_token_t t;
-        for (int i = 0; i < 1000; ++i) {
-            char buf[PROC_PIDPATHINFO_MAXSIZE] = {};
-            if (proc_pidpath(pid, buf, sizeof(buf)) > 0 && std::string(buf) == "/bin/cat") return readPeerToken(fd, t);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        return false;
-    };
-    const std::string r = role;
-    if (r == "exec-early") assert(waitForCat());
-    if (json_detail::findJsonString(req, "cmd", cmd) && cmd == "hello") {
-        const std::string nonce = challenge.issue(fd);
-        assert(nonce.size() == 32u);
-        sendLine(fd, "{\"ok\":true,\"nonce\":\"" + nonce + "\"}");
-        req = readLine(fd);
-    }
-    if (r == "exec-late" || r == "guess") assert(waitForCat());
-
+static Seen look(const audit_token_t &token, bool namedByMessage, const std::string &requirement, bool needsLv) {
     Seen seen;
-    audit_token_t token;
-    assert(readPeerToken(fd, token));
-    seen.answered = challenge.answered(req, token);
     seen.path = pathOf(token);
     seen.hash = runningCodeHash(token, requirement, needsLv);
-    seen.role = classifyPeer({getuid(), seen.answered}, requirement, [&](const std::string &wanted, bool) {
+    seen.role = classifyPeer({getuid(), namedByMessage}, requirement, [&](const std::string &wanted, bool) {
         return runningCodeSatisfies(token, wanted, needsLv);
     });
-    close(hold[1]);
-    close(fd);
-    close(listener);
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return seen;
+}
+
+struct Caller {
+    pid_t pid = -1;
+    int   hold = -1;
+
+    Caller(const std::string &program, const char *role, const char *next = "", int output = -1) {
+        int fds[2];
+        assert(pipe(fds) == 0);
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, fds[0], STDIN_FILENO);
+        if (output >= 0) posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO);
+        char *argv[] = {const_cast<char *>(program.c_str()), const_cast<char *>("--caller"), const_cast<char *>(role),
+                        const_cast<char *>(next), nullptr};
+        assert(posix_spawn(&pid, program.c_str(), &actions, nullptr, argv, environ) == 0);
+        posix_spawn_file_actions_destroy(&actions);
+        close(fds[0]);
+        hold = fds[1];
+    }
+    void waitUntil(const std::string &path) const {
+        for (int i = 0; i < 2000 && pathOf(pid) != path; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(pathOf(pid) == path);
+    }
+    void finish() {
+        close(hold);
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+};
+
+// One request over XPC, handled by the code opd-unlockd uses. With `becomes`, the caller is only looked at once it runs
+// that program.
+static Seen serve(const std::string &program, const char *role, const std::string &requirement, bool needsLv,
+                  const char *becomes = nullptr) {
+    __block xpc_connection_t listener = xpc_connection_create(nullptr, nullptr);
+    dispatch_semaphore_t received = dispatch_semaphore_create(0);
+    auto sender = std::make_shared<audit_token_t>();
+    serveXpc(listener, [=](std::string &request, const audit_token_t &token) {
+        assert(request == "{\"cmd\":\"remove_plugin\"}");
+        *sender = token;
+        dispatch_semaphore_signal(received);
+        return std::string("{\"ok\":true}");
+    }, ^(const char *) {});
+    mach_port_t port = xpc_endpoint_copy_listener_port_4sim(xpc_endpoint_create(listener));
+    assert(mach_ports_register(mach_task_self(), &port, 1) == KERN_SUCCESS);
+
+    Caller caller(program, role);
+    assert(dispatch_semaphore_wait(received, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) == 0);
+    if (becomes) caller.waitUntil(becomes);
+    const Seen seen = look(*sender, true, requirement, needsLv);
+    caller.finish();
+    xpc_connection_cancel(listener);
+    return seen;
+}
+
+// A caller that writes a request to a socket and then lets the program `trusted` print to the same socket.
+static Seen serveSocket(const std::string &program, const std::string &trusted, const std::string &requirement) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    Caller caller(program, "socket", trusted.c_str(), fds[1]);
+    close(fds[1]);
+    std::string got;
+    char c;
+    while (got.find("log\n") == std::string::npos && read(fds[0], &c, 1) == 1) got.push_back(c);
+    assert(got.find("remove_plugin") != std::string::npos);
+    audit_token_t token;
+    assert(readPeerToken(fds[0], token));
+    const Seen seen = look(token, false, requirement, false);
+    caller.finish();
+    close(fds[0]);
     return seen;
 }
 
@@ -181,28 +202,33 @@ static void testCallers() {
     const std::string req = controlCenterRequirement("", hash);
 
     Seen s = serve(genuine, "ask", req, false);
-    assert(s.answered && s.hash == hash && s.role == PeerRole::ControlCenter);
+    assert(s.hash == hash && s.role == PeerRole::ControlCenter);
     assert(serve(genuine, "ask", req, true).role == PeerRole::None); // code could be loaded into it
     assert(serve(genuine, "ask", controlCenterRequirement("ABCDE12345", ""), false).role == PeerRole::None);
 
     // The path of the control center says nothing about the program there, and neither does its identifier.
     const std::string other = programAt("fake/OPDTouchControl.app/Contents/MacOS/OPDTouchControl", "someone.else");
     s = serve(other, "ask", req, false);
-    assert(s.path.find("/OPDTouchControl.app/") != std::string::npos && s.answered && s.role == PeerRole::None);
+    assert(s.path.find("/OPDTouchControl.app/") != std::string::npos && s.role == PeerRole::None);
     const std::string rebuilt = programAt("rebuilt/OPDTouchControl.app/Contents/MacOS/OPDTouchControl", "x");
     run({"/usr/bin/codesign", "--force", "--sign", "-", "--identifier", kControlCenterId, "--options", "kill", rebuilt});
     assert(serve(rebuilt, "ask", req, false).role == PeerRole::None);
 
-    // Callers that turn into the trusted program, here /bin/cat, once they have sent their request. The signature alone
-    // would let them through.
+    // A caller that turns into a trusted program, here /bin/cat, before it is looked at. The message still names the
+    // program that sent it.
     const std::string cat = "anchor apple and identifier \"com.apple.cat\"";
-    for (const char *role : {"guess", "exec-late"}) {
-        s = serve(other, role, cat, false);
-        assert(s.path == "/bin/cat" && !s.hash.empty() && !s.answered && s.role == PeerRole::None);
-    }
-    // The program that connected is trusted by now, but a child of it speaks: the child is the one that is checked.
-    s = serve(other, "exec-early", cat, false);
-    assert(s.path != "/bin/cat" && s.role == PeerRole::None);
+    s = serve(other, "ask-exec", cat, false, "/bin/cat");
+    assert(s.path != "/bin/cat" && s.hash.empty() && s.role == PeerRole::None);
+
+    // On a socket the genuine control center is taken for the sender of a request it did not write, because it used the
+    // socket last. That is why nobody is recognized as the control center there.
+    s = serveSocket(other, genuine, req);
+    assert(s.hash == hash && s.role == PeerRole::None);
+
+    // The control center asks an opd-unlockd without the Mach service over the socket.
+    std::string response;
+    const std::string nobody = std::string(kMachService) + ".host-test-" + std::to_string(getpid());
+    assert(requestOverXpc(xpc_connection_create_mach_service(nobody.c_str(), nullptr, 0), "{}", 10.0, response) == XpcResult::NoService);
 }
 
 static std::string makePlugin(const std::string &path, const std::string &version, const std::string &identifier = kPluginId) {
@@ -409,6 +435,6 @@ int main(int argc, char **argv) {
         testSetupLock();
         fs::remove_all(gDir);
     }
-    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec races; plugin: install, update, disk, damage, remove; login rights; lock)\n");
+    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec, shared socket; plugin: install, update, disk, damage, remove; login rights; lock)\n");
     return 0;
 }

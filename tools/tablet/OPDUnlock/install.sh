@@ -21,7 +21,8 @@ for arg in "$@"; do
   esac
 done
 
-# OPD_INSTALL_ROOT is for tests/test_unlock_install.py: files go below it, and nothing is owned by root or started.
+# OPD_INSTALL_ROOT is for tests/test_unlock_install.py: files go below it, and nothing is owned by root. The service is
+# then only started with OPD_INSTALL_START, for which the test has its own launchctl and pgrep.
 ROOT="${OPD_INSTALL_ROOT:-}"
 if [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
   echo "FAIL: install.sh must run as root (use sudo)" >&2
@@ -74,13 +75,17 @@ fi
 # A self-built service has to be told which control center it can trust. The control center offers this too.
 "$CTL" confirm-control-center || echo "NOTE: confirm the control center later in its touch unlock settings"
 
-if [ -z "$ROOT" ]; then
+if [ -z "$ROOT" ] || [ -n "${OPD_INSTALL_START:-}" ]; then
   launchctl enable "$SERVICE" 2>/dev/null || true
-  if launchctl print "$SERVICE" >/dev/null 2>&1; then
-    launchctl kickstart -k "$SERVICE"
-  else
-    launchctl bootstrap system "$DAEMON_PLIST"
-  fi
+  # Only loading the job again makes launchd read its plist, which names the Mach service the control center talks to.
+  # launchd refuses to load it until the old process has ended.
+  launchctl bootout "$SERVICE" 2>/dev/null || true
+  started=0
+  for _ in $(seq 40); do
+    if launchctl bootstrap system "$DAEMON_PLIST" 2>/dev/null; then started=1; break; fi
+    sleep 0.5
+  done
+  [ "$started" -eq 1 ] || { echo "FAIL: launchd did not load opd-unlockd; it starts at the next boot" >&2; exit 1; }
   sleep 0.6
   pgrep -x opd-unlockd >/dev/null || { echo "FAIL: opd-unlockd did not start" >&2; exit 1; }
 fi

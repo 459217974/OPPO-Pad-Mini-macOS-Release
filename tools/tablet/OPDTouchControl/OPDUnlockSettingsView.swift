@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPDUnlockSettingsView — Integrated "触控解锁" Liquid Glass settings module inside OPDTouchControl.app.
-// Talks directly to root LaunchDaemon opd-unlockd over /var/run/org.unixnu.opdunlock.sock
+// Talks directly to root LaunchDaemon opd-unlockd over its Mach service (OPDUnlockServiceRequest)
 // (zero sudo popups, zero plaintext storage, zero extra menu bar icons, 100% native SF Symbols).
 
 import AppKit
@@ -12,81 +12,17 @@ import SwiftUI
 private let kUnlockBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 private let kUnlockGlassTint = Color.black.opacity(0.18)
 
-// MARK: - Unix Domain Socket Client to opd-unlockd + Path 2B Lock Trigger
+// MARK: - Client to opd-unlockd + Path 2B Lock Trigger
 
 final class OPDUnlockDaemonClient {
-    static let sockPath = "/var/run/org.unixnu.opdunlock.sock"
-
-    /// opd-unlockd only recognizes a caller that repeats the nonce from its answer to `hello`. A service that does not
-    /// know `hello` closes the connection, and gets the request as it is on a new one.
-    static func send(_ payload: [String: Any]) -> [String: Any]? {
-        guard let fd = connect() else { return nil }
-        let nonce = exchange(fd, ["cmd": "hello"])?["nonce"] as? String
-        let obj: [String: Any]?
-        if let nonce {
-            obj = exchange(fd, payload.merging(["nonce": nonce]) { _, new in new })
-            Darwin.close(fd)
-        } else {
-            Darwin.close(fd)
-            guard let plain = connect() else { return nil }
-            obj = exchange(plain, payload)
-            Darwin.close(plain)
-        }
+    static func send(_ payload: [String: Any], timeout: TimeInterval = 4) -> [String: Any]? {
+        guard let request = try? JSONSerialization.data(withJSONObject: payload),
+              let reply = OPDUnlockServiceRequest(request, timeout) else { return nil }
+        let obj = try? JSONSerialization.jsonObject(with: reply) as? [String: Any]
         if let enabled = obj?["authdbEnabled"] as? Bool {
             setCachedAuthDBEnabled(enabled)
         }
         return obj
-    }
-
-    private static func connect() -> Int32? {
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        if fd < 0 { return nil }
-
-        var one: Int32 = 1
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 4, tv_usec: 0)
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-            sockPath.utf8CString.withUnsafeBytes { dst.copyMemory(from: $0) }
-        }
-        let connectRc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if connectRc != 0 {
-            Darwin.close(fd)
-            return nil
-        }
-        return fd
-    }
-
-    /// Sends one line of JSON and reads one back.
-    private static func exchange(_ fd: Int32, _ payload: [String: Any]) -> [String: Any]? {
-        guard var line = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        line.append(UInt8(ascii: "\n"))
-        var off = 0
-        while off < line.count {
-            let w = line.withUnsafeBytes { raw in
-                Darwin.write(fd, raw.baseAddress!.advanced(by: off), line.count - off)
-            }
-            if w <= 0 { return nil }
-            off += w
-        }
-
-        var respData = Data()
-        var buf = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 { break }
-            respData.append(buf, count: n)
-            if buf[0..<n].contains(UInt8(ascii: "\n")) || respData.count > 16384 { break }
-        }
-        return try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
     }
 
     private static let cacheLock = NSLock()

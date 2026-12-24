@@ -8,7 +8,8 @@
 // For the optional OPDUnlockPlugin.bundle: vault.json + lockout.json (0600 root:wheel), PIN and pattern checks, the login
 // rights, the HID trackpad<->touch switch on the lock screen, and installing and removing the plugin itself.
 //
-// Clients talk to /var/run/org.unixnu.opdunlock.sock. OPDPeerTrust.h decides who may do what.
+// The control center talks to the Mach service in OPDUnlockXpc.h, everyone else to /var/run/org.unixnu.opdunlock.sock.
+// OPDPeerTrust.h decides who is calling, OPDServiceCommands.h what they may do.
 
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -36,8 +37,10 @@
 
 #include "OPDAudioSpinGuard.h"
 #include "OPDPeerIdentity.h"
+#include "OPDServiceCommands.h"
 #include "OPDUnlockCore.h"
 #include "OPDUnlockSystem.h"
+#include "OPDUnlockXpc.h"
 
 using namespace opd_unlock;
 using namespace opd_unlock_sys;
@@ -349,23 +352,22 @@ struct PeerInfo {
     std::string path;
     audit_token_t token{};
     bool hasToken = false;
-    bool answeredChallenge = false;
+    bool namedByMessage = false;
+    PeerRole role = PeerRole::None;
     bool isRoot = false;
     bool isSecurityAgentHelper = false;
-    bool isControlCenter = false;
     bool isTrustedUi = false;
 };
 
-PeerInfo inspectPeer(int fd, const PeerChallenge &challenge, const std::string &request) {
-    PeerInfo p;
-    struct xucred cred = {};
-    socklen_t clen = sizeof(cred);
-    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &clen) == 0 &&
-        cred.cr_version == XUCRED_VERSION) {
-        p.uid = cred.cr_uid;
-    }
-    if (readPeerToken(fd, p.token) && audit_token_to_euid(p.token) == p.uid) {
-        p.hasToken = true;
+void setRole(PeerInfo &p, PeerRole role) {
+    p.role = role;
+    p.isRoot = role == PeerRole::Root;
+    p.isSecurityAgentHelper = role == PeerRole::SecurityAgentHelper;
+    p.isTrustedUi = role != PeerRole::None;
+}
+
+void identify(PeerInfo &p) {
+    if (p.hasToken) {
         p.pid = audit_token_to_pid(p.token);
         p.audit = static_cast<uint32_t>(audit_token_to_asid(p.token));
         char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
@@ -373,16 +375,31 @@ PeerInfo inspectPeer(int fd, const PeerChallenge &challenge, const std::string &
             p.path = pathBuf;
         }
     }
-    p.answeredChallenge = p.hasToken && challenge.answered(request, p.token);
-
     const std::string ui = controlCenterRequirement(daemonTeam(), daemonTeam().empty() ? loadConfirmedControlCenter() : "");
-    const PeerRole role = classifyPeer({p.uid, p.answeredChallenge}, ui, [&](const std::string &req, bool needsLv) {
+    setRole(p, classifyPeer({p.uid, p.namedByMessage}, ui, [&](const std::string &req, bool needsLv) {
         return p.hasToken && runningCodeSatisfies(p.token, req, needsLv);
-    });
-    p.isRoot = role == PeerRole::Root;
-    p.isSecurityAgentHelper = role == PeerRole::SecurityAgentHelper;
-    p.isControlCenter = role == PeerRole::ControlCenter;
-    p.isTrustedUi = role != PeerRole::None;
+    }));
+}
+
+PeerInfo messagePeer(const audit_token_t &sender) {
+    PeerInfo p;
+    p.token = sender;
+    p.hasToken = p.namedByMessage = true;
+    p.uid = audit_token_to_euid(sender);
+    identify(p);
+    return p;
+}
+
+PeerInfo socketPeer(int fd) {
+    PeerInfo p;
+    struct xucred cred = {};
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &clen) == 0 &&
+        cred.cr_version == XUCRED_VERSION) {
+        p.uid = cred.cr_uid;
+    }
+    p.hasToken = readPeerToken(fd, p.token) && audit_token_to_euid(p.token) == p.uid;
+    identify(p);
     return p;
 }
 
@@ -492,14 +509,18 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     if (!json_detail::findJsonString(req, "cmd", cmd)) {
         return errJson("bad_request", "missing cmd");
     }
+    if (const char *refusal = commandRefusal(cmd, peer.role, isPluginBundle(kPluginBundle))) {
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s refused: %{public}s (pid=%d uid=%u xpc=%d path=%{public}s)",
+               cmd.c_str(), refusal, peer.pid, peer.uid, (int)peer.namedByMessage, peer.path.c_str());
+        return errJson(refusal, cmd);
+    }
 
     if (cmd == "claim_idle_lock") {
-        if (!peer.isControlCenter) return errJson("unauthorized");
         return claimIdleLock(peer.uid, peer.pid, peer.audit, peer.path);
     }
     if (cmd == "set_idle_display_enable") {
         @autoreleasepool {
-            if (!peer.isRoot && (!peer.isControlCenter || !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path)))
+            if (!peer.isRoot && !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path))
                 return errJson("unauthorized");
             const int mode = requestedIdleMode(req);
             if (mode < 0) return errJson("bad_request", "expected enabled: bool or mode: 0, 1, 2");
@@ -519,9 +540,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "sync_display_state") {
-        if (!peer.isTrustedUi) {
-            return errJson("unauthorized");
-        }
         DisplayAlignState prev;
         bool hadPrev = loadDisplayState(prev);
         DisplayAlignState next = hadPrev ? prev : DisplayAlignState{};
@@ -565,9 +583,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "set_power_prefs") {
-        if (!peer.isTrustedUi) {
-            return errJson("unauthorized");
-        }
         std::lock_guard<std::mutex> prefsLock(gPowerPrefsMutex);
         PowerPrefs next;
         (void)loadPowerPrefs(next);
@@ -592,9 +607,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "apply_kernel_rot") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
-            return errJson("unauthorized");
-        }
         DisplayAlignState dst;
         bool hasSaved = loadDisplayState(dst);
         uint64_t u64 = 0;
@@ -613,9 +625,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "try_boot_autologin") {
-        if (!peer.isSecurityAgentHelper) {
-            return errJson("unauthorized");
-        }
         const bool bootArgOn = isDevAutoLoginBootArgEnabled();
         const bool autoLoginOn = isAutoLoginEnabled();
         const bool markerDone = hasBootAutoLoginMarker();
@@ -655,9 +664,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "touch_acquire") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
-            return errJson("unauthorized");
-        }
         uint32_t prev = gHidGuard.acquireDirectTouch();
         gAudioSpinGuard.notifyTouchAcquire();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire prevMode=%u (pid=%d)", prev, peer.pid);
@@ -665,9 +671,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "touch_release") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
-            return errJson("unauthorized");
-        }
         gAudioSpinGuard.notifyTouchRelease();
         uint32_t restored = gHidGuard.releaseDirectTouch();
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_release restoredMode=%u (pid=%d)", restored, peer.pid);
@@ -786,24 +789,26 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     if (cmd == "confirm_control_center") {
         std::string pass;
         (void)json_detail::findJsonString(req, "password", pass);
+        auto finish = [&](const std::string &resp) {
+            secureZeroString(pass);
+            return resp;
+        };
+        if (!daemonTeam().empty()) return finish(errJson("control_center_mismatch"));
+        if (!peer.namedByMessage) return finish(errJson("unauthorized"));
         const std::string user = administratorName(peer.uid);
-        const bool ok = !user.empty() && verifyMacOSPassword(user, pass);
+        if (user.empty()) return finish(errJson("administrator_required"));
+        if (!verifyMacOSPassword(user, pass)) return finish(errJson("invalid_macos_password"));
         secureZeroString(pass);
-        if (!daemonTeam().empty()) return errJson("control_center_mismatch");
-        if (!peer.answeredChallenge) return errJson("unauthorized");
-        if (user.empty()) return errJson("administrator_required");
-        if (!ok) return errJson("invalid_macos_password");
         const std::string hash = runningCodeHash(peer.token, std::string("identifier \"") + kControlCenterId + "\"", true);
         if (hash.empty()) return errJson("unauthorized");
         if (!saveConfirmedControlCenter(hash)) return errJson("confirm_save_failed");
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] control center %{public}s confirmed by %{public}s", hash.c_str(), user.c_str());
         PeerInfo confirmed = peer;
-        confirmed.isTrustedUi = true;
+        setRole(confirmed, PeerRole::ControlCenter);
         return buildStatusJson(confirmed);
     }
 
     if (cmd == "install_plugin" || cmd == "remove_plugin") {
-        if (!peer.isRoot && !peer.isControlCenter) return errJson("unauthorized");
         const bool install = cmd == "install_plugin";
         const PluginSteps steps = pluginSteps(daemonTeam());
         std::string err;
@@ -813,9 +818,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return ok ? buildStatusJson(peer) : errJson(cmd + "_failed", err);
     }
 
-    if ((cmd == "setup_pin" || cmd == "setup_pattern") && !isPluginBundle(kPluginBundle)) {
-        return errJson("plugin_missing");
-    }
     if (cmd == "setup_pin" || cmd == "setup_pattern") {
         std::string user, pass, secret;
         if (!json_detail::findJsonString(req, "username", user) ||
@@ -892,7 +894,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     // After the login password was changed elsewhere: bring /etc/kcpassword and the stored PIN and pattern up to date.
     // Automatic login is never turned on here.
     if (cmd == "sync_login_password") {
-        if (!peer.isTrustedUi) return errJson("unauthorized");
         std::string user, pass, pin, pattern;
         auto finish = [&](const std::string &resp) {
             secureZeroString(pass);
@@ -994,9 +995,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     if (cmd == "disable_authdb") {
         bool reAuto = false;
         (void)json_detail::findJsonBool(req, "reenableAutoLogin", reAuto);
-        if (!peer.isRoot && !peer.isTrustedUi) {
-            return errJson("unauthorized");
-        }
         std::string err;
         const SetupLock setup(err);
         if (!setup || !disableAuthDb(reAuto, err)) return errJson("disable_authdb_failed", err);
@@ -1030,7 +1028,7 @@ std::string readRequest(int fd) {
     ssize_t n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
         req.append(buf, static_cast<size_t>(n));
-        if (req.find('\n') != std::string::npos || req.size() > 16384) break;
+        if (req.find('\n') != std::string::npos || req.size() > kMaxRequest) break;
     }
     secureZero(buf, sizeof(buf));
     return req;
@@ -1046,8 +1044,7 @@ bool writeAll(int fd, const std::string &data) {
     return true;
 }
 
-// A request is one line of JSON. A client that needs to be recognized sends {"cmd":"hello"} first and puts the nonce it
-// gets back into its request.
+// A request is one line of JSON.
 void handleClient(int cfd) {
     int one = 1;
     setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -1055,18 +1052,8 @@ void handleClient(int cfd) {
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    PeerChallenge challenge;
     std::string req = readRequest(cfd);
-    std::string cmd;
-    if (json_detail::findJsonString(req, "cmd", cmd) && cmd == "hello") {
-        const std::string nonce = challenge.issue(cfd);
-        if (nonce.empty() || !writeAll(cfd, "{\"ok\":true,\"nonce\":\"" + nonce + "\"}\n")) {
-            close(cfd);
-            return;
-        }
-        req = readRequest(cfd);
-    }
-    const PeerInfo peer = inspectPeer(cfd, challenge, req);
+    const PeerInfo peer = socketPeer(cfd);
 
     std::string resp = handleRequest(req, peer);
     secureZeroString(req);
@@ -1201,6 +1188,11 @@ int main() {
     os_log(OS_LOG_DEFAULT, "[opd-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
 
     startIdleDisplayMonitor();
+    serveXpc(xpc_connection_create_mach_service(kMachService, nullptr, XPC_CONNECTION_MACH_SERVICE_LISTENER),
+             [](std::string &request, const audit_token_t &sender) { return handleRequest(request, messagePeer(sender)); },
+             ^(const char *why) {
+        os_log_error(OS_LOG_DEFAULT, "[opd-unlockd] Mach service unusable, the control center is not recognized: %{public}s", why);
+    });
     while (gRunning) {
         int cfd = accept(sfd, nullptr, nullptr);
         if (cfd < 0) {

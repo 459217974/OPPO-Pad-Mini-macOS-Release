@@ -11,6 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
 FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 
+// Sends one JSON request to opd-unlockd and returns its JSON answer, or nil. Blocks for up to `timeout` seconds.
+FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NSTimeInterval timeout);
+
 @interface OPDTouchBridge : NSObject
 
 @property (nonatomic, readonly) uint32_t mode; // 1=touch, 2=mouse, 4=trackpad

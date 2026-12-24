@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Facts about the caller for the decisions in OPDPeerTrust.h: the challenge on the socket and code signatures.
+// Facts about the caller for the decisions in OPDPeerTrust.h: the process behind a socket, and code signatures.
 
 #pragma once
 
@@ -21,38 +21,11 @@
 
 namespace opd_unlock_sys {
 
+// The process that used the other end of the socket last, which is not proof that it wrote the request.
 inline bool readPeerToken(int fd, audit_token_t &out) {
     socklen_t len = sizeof(out);
     return getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &out, &len) == 0 && len == sizeof(out);
 }
-
-// The kernel names the process that used the other end of the socket last and returns the token that process has now. A
-// process can write a request and then start another program, which would be taken for the sender.
-//
-// The nonce goes out after the token was read, so whoever sends it back has seen it later than that. If the token is
-// still the same then, the sender has been running the same program all along.
-class PeerChallenge {
-public:
-    std::string issue(int fd) {
-        uint8_t raw[16];
-        nonce_.clear();
-        if (readPeerToken(fd, token_) && SecRandomCopyBytes(kSecRandomDefault, sizeof(raw), raw) == errSecSuccess) {
-            nonce_ = opd_unlock::toHex(raw, sizeof(raw));
-        }
-        return nonce_;
-    }
-
-    // `now` is the token read after the request arrived.
-    bool answered(const std::string &request, const audit_token_t &now) const {
-        std::string got;
-        return !nonce_.empty() && opd_unlock::json_detail::findJsonString(request, "nonce", got) && got == nonce_ &&
-               std::memcmp(&token_, &now, sizeof(token_)) == 0;
-    }
-
-private:
-    audit_token_t token_{};
-    std::string   nonce_;
-};
 
 inline SecRequirementRef createRequirement(const std::string &text) CF_RETURNS_RETAINED {
     SecRequirementRef req = nullptr;

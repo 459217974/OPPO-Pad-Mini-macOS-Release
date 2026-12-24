@@ -29,6 +29,12 @@ class HotDeployTests(unittest.TestCase):
         self.assertIn("chown -R root:wheel", s_unlock)
         self.assertEqual(spec_unlock.remote_binary_path, "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd")
 
+        # Only a complete installation updates the launchd plist, which has to offer the Mach service
+        guard = s_unlock.find("MachServices")
+        self.assertGreater(guard, 0)
+        self.assertLess(guard, s_unlock.find("mv "), "nothing is replaced before the plist was checked")
+        self.assertNotIn("MachServices", script)
+
         # Root daemon verify shell also runs stat + lsof under ONE sudo subshell
         v_unlock = hd.build_verify_shell(spec_unlock, use_sudo_stdin=True)
         self.assertTrue(v_unlock.startswith("sudo -S -p '' bash -euo pipefail -c "))
