@@ -191,14 +191,16 @@ text_fixups = [
   # only after its last readStoreValueForKey: returns, so with 4 workers waiting for the client thread a 5th iCloud KVS
   # change notification blocks both sides.
   # NO is safe here, from the disassembly of this build:
-  # - No result is read early. The method returns nothing; the value is the withObject: argument, fetched before the call,
-  #   and relayReadStoreValueAction: hands it to the add/remove network callbacks on the client thread.
+  # - No result is read early. The method returns nothing; the withObject: argument is the stored dictionary, fetched
+  #   before the call, or the key itself when the store has no dictionary for it (a removed network).
+  #   relayReadStoreValueAction: hands it to the add/remove network callbacks on the client thread.
   # - Foundation retains the receiver and the argument until the selector has run, with either waitUntilDone value.
   # - The engine is reached through -context, which is NOT retained, and the worker drops its own CFRetain once it is done.
-  #   The engine still outlives the queued call: WiFiAgent is the only client in the system image, creates one engine on
-  #   that thread, and never releases it (-[CWWiFiAgent dealloc] skips the ivar). -relayCloudEvent: is queued by the
-  #   framework itself with NO and the same -context, so it relies on the same lifetime.
-  # A client that releases its engine at run time would break the last point; recheck WiFiAgent when the build changes.
+  #   The engine still outlives the queued call: WiFiAgent is the only client in the system image and creates one
+  #   CWWiFiCloudSyncEngine wrapper on that thread. The wrapper's dealloc is what CFReleases the engine, and WiFiAgent
+  #   never releases the wrapper (-[CWWiFiAgent dealloc] skips the ivar). -relayCloudEvent: is queued by the framework
+  #   itself with NO and the same -context, so it relies on the same lifetime.
+  # A client that releases the engine or its wrapper at run time would break the last point; recheck WiFiAgent when the build changes.
   # The clientQueue branch (dispatch_sync) is unchanged; WiFiAgent schedules the engine on a run loop and does not use it.
   "dyld_shared_cache_arm64e.40,6d0ffe0,25008052,05008052",
   "dyld_shared_cache_arm64e.40,6d10078,25008052,05008052",
