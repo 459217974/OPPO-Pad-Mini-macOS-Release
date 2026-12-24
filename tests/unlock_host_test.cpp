@@ -20,6 +20,7 @@
 
 #include "OPDAudioSpinGuard.h"
 #include "OPDPeerTrust.h"
+#include "OPDPluginSetup.h"
 #include "OPDUnlockCore.h"
 
 using namespace opd_unlock;
@@ -1236,6 +1237,109 @@ static void testPeerTrust() {
     ++gPassed;
 }
 
+// The tablet as the plugin steps see it. Step number `stopAt` fails, or with `crash` the tablet loses power there.
+struct FakeTablet {
+    struct PowerLoss {};
+    int  live = 0; // version of the plugin in place, 0 when there is none
+    int  staged = 0;
+    bool authDbNamesPlugin = false;
+    bool authDbReadable = true;
+    bool secrets = false;
+    int  stopAt = 0;
+    bool crash = false;
+    int  step = 0;
+    bool wasEverLockedOut = false;
+
+    void look() { wasEverLockedOut = wasEverLockedOut || (authDbNamesPlugin && live == 0); }
+
+    bool run(std::string &err, const std::function<void()> &effect) {
+        if (++step == stopAt) {
+            if (crash) throw PowerLoss{};
+            err = "step failed";
+            return false;
+        }
+        effect();
+        look();
+        return true;
+    }
+
+    PluginSteps steps() {
+        PluginSteps s;
+        s.stage = [this](std::string &e) { return run(e, [this] { staged = 2; }); };
+        s.publish = [this](std::string &e) { return run(e, [this] { live = staged; staged = 0; }); };
+        s.discardStaged = [this] { staged = 0; };
+        s.isInstalled = [this] { return live != 0; };
+        s.readAuthDb = [this] {
+            return !authDbReadable ? AuthDbState::Unknown : authDbNamesPlugin ? AuthDbState::UsesPlugin : AuthDbState::Stock;
+        };
+        s.restoreAuthDb = [this](std::string &e) { return run(e, [this] { authDbNamesPlugin = false; }); };
+        s.retire = [this](std::string &e) { return run(e, [this] { live = 0; }); };
+        s.forgetSecrets = [this](std::string &e) { return run(e, [this] { secrets = false; }); };
+        return s;
+    }
+};
+
+static void testPluginSetup() {
+    std::string err;
+    {
+        FakeTablet t;
+        CHECK(installPlugin(t.steps(), err) && t.live == 2 && t.staged == 0, "install");
+        CHECK(!t.authDbNamesPlugin, "installing does not turn the PIN lock screen on");
+    }
+    // Every step of installing and removing fails or loses power once, with the PIN lock screen on and off.
+    for (const bool remove : {false, true}) {
+        for (const bool enabled : {false, true}) {
+            for (const bool crash : {false, true}) {
+                for (int stopAt = 1; stopAt <= 4; ++stopAt) {
+                    FakeTablet t;
+                    t.live = 1;
+                    t.secrets = true;
+                    t.authDbNamesPlugin = enabled;
+                    t.stopAt = stopAt;
+                    t.crash = crash;
+                    bool ok = false, lost = false;
+                    try {
+                        ok = remove ? removePlugin(t.steps(), err) : installPlugin(t.steps(), err);
+                    } catch (const FakeTablet::PowerLoss &) {
+                        lost = true;
+                    }
+                    const bool stopped = t.step >= stopAt;
+                    CHECK(!t.wasEverLockedOut, "the login rights never name a missing plugin");
+                    CHECK(ok == !stopped && lost == (stopped && crash), "a failed step is reported");
+                    if (!remove) CHECK(t.live == (ok ? 2 : 1) && t.authDbNamesPlugin == enabled, "an update keeps the old plugin and the switch");
+                    if (remove && ok) CHECK(t.live == 0 && !t.authDbNamesPlugin && !t.secrets, "removed");
+                    CHECK(crash || t.staged == 0, "nothing is left aside");
+                }
+            }
+        }
+    }
+    {
+        FakeTablet t;
+        t.live = 1;
+        t.authDbNamesPlugin = true;
+        t.authDbReadable = false;
+        CHECK(!removePlugin(t.steps(), err) && t.live == 1, "unreadable login rights are not taken for stock ones");
+
+        // A restore that reports success without having had an effect.
+        t.authDbReadable = true;
+        PluginSteps s = t.steps();
+        s.restoreAuthDb = [](std::string &) { return true; };
+        CHECK(!removePlugin(s, err) && t.live == 1, "the restore is read back");
+    }
+    {
+        FakeTablet t; // the plugin was deleted by hand
+        t.authDbNamesPlugin = true;
+        t.authDbReadable = false;
+        CHECK(!repairLogin(t.steps(), err), "tried again while the login rights cannot be read");
+        t.authDbReadable = true;
+        CHECK(repairLogin(t.steps(), err) && !t.authDbNamesPlugin, "stock login window restored");
+        t.live = 1;
+        t.authDbNamesPlugin = true;
+        CHECK(repairLogin(t.steps(), err) && t.authDbNamesPlugin, "a working PIN lock screen stays on");
+    }
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1251,12 +1355,13 @@ int main() {
     testPowerPrefs();
     testLoginPasswordChange();
     testPeerTrust();
+    testPluginSetup();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/14 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/15 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + PluginSetup + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

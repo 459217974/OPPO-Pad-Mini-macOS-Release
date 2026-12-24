@@ -11,6 +11,7 @@
 //   enable-authdb
 //   disable-authdb [--enable-autologin]
 //   autologin <on|off> [user]
+//   install-plugin | remove-plugin
 //   confirm-control-center [app]
 //   lock | switch
 
@@ -48,6 +49,7 @@ void usage() {
         "  opd-unlock-ctl enable-authdb\n"
         "  opd-unlock-ctl disable-authdb [--enable-autologin]\n"
         "  opd-unlock-ctl autologin <on|off> [user]\n"
+        "  opd-unlock-ctl install-plugin | remove-plugin\n"
         "  opd-unlock-ctl confirm-control-center [app]\n"
         "  opd-unlock-ctl switch\n");
 }
@@ -396,6 +398,18 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("PASS: autoLogin=%s\n", on ? "on" : "off");
+        return 0;
+    }
+
+    if (cmd == "install-plugin" || cmd == "remove-plugin") {
+        if (!requireRoot(cmd.c_str())) return 1;
+        const PluginSteps steps = pluginSteps(ownTeam());
+        std::string err;
+        if (!(cmd == "install-plugin" ? installPlugin(steps, err) : removePlugin(steps, err))) {
+            fprintf(stderr, "FAIL: %s: %s\n", cmd.c_str(), err.c_str());
+            return 1;
+        }
+        printf("PASS: %s\n", cmd.c_str());
         return 0;
     }
 

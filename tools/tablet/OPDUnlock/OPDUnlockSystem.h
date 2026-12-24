@@ -5,6 +5,7 @@
 //   - CSPRNG salt/IV generation (SecRandomCopyBytes)
 //   - Atomic 0600 root:wheel Vault & Lockout persistence
 //   - AuthorizationDB backup/enable/disable with SHA-256 verification
+//   - Installing and removing OPDUnlockPlugin.bundle
 //   - Zero-TCC root IOKit HID kDevControl (0x27c6:0x9969) touch mode save/restore
 
 #pragma once
@@ -15,20 +16,24 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <Security/Security.h>
 
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
+#include <sys/stdio.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <map>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "OPDPeerIdentity.h"
+#include "OPDPluginSetup.h"
 #include "OPDUnlockCore.h"
 #include "Opd2515TouchGesture.h"
 
@@ -50,6 +55,8 @@ static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlo
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
 static constexpr const char *kAutoLoginAddonUser  = "/Library/Application Support/UniXNU/AutoLogin/user";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
+// The copy that came with opd-unlockd. macOS does not look here, so an optional plugin that is not wanted stays inert.
+static constexpr const char *kPackagedPlugin      = "/Library/Application Support/org.unixnu.OPDUnlock/plugin/OPDUnlockPlugin.bundle";
 static constexpr const char *kConfirmedUiPath     = "/Library/Application Support/org.unixnu.OPDUnlock/confirmed_control_center";
 static constexpr const char *kPluginMechanism     = "OPDUnlockPlugin:pin";
 
@@ -421,6 +428,20 @@ inline bool isAuthDbEnabled() {
     }
 }
 
+// Any mention of the plugin counts, in either right.
+inline opd_unlock::AuthDbState readAuthDbState() {
+    bool named = false;
+    for (NSString *right in @[@"system.login.console", @"system.login.screensaver"]) {
+        std::string xml;
+        if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", right], nil, &xml) ||
+            xml.find("<plist") == std::string::npos) {
+            return opd_unlock::AuthDbState::Unknown;
+        }
+        named = named || xml.find("OPDUnlockPlugin:") != std::string::npos;
+    }
+    return named ? opd_unlock::AuthDbState::UsesPlugin : opd_unlock::AuthDbState::Stock;
+}
+
 inline bool getAutoLoginUser(std::string &outUser) {
     outUser.clear();
     @autoreleasepool {
@@ -691,10 +712,16 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
     }
 }
 
+inline bool isPluginBundle(const std::string &path) {
+    struct stat st = {};
+    return stat((path + "/Contents/MacOS/OPDUnlockPlugin").c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           (st.st_mode & S_IXUSR) && access((path + "/Contents/Info.plist").c_str(), R_OK) == 0;
+}
+
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
         // Safety check: refuse to enable if plugin bundle or backup is missing or no vault slot is enabled
-        if (access(kPluginBundle, R_OK) != 0) {
+        if (!isPluginBundle(kPluginBundle)) {
             errMsg = "OPDUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
             return false;
         }
@@ -788,6 +815,106 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
         }
         return !isAuthDbEnabled();
     }
+}
+
+// -----------------------------------------------------------------------------
+// OPDUnlockPlugin.bundle (optional PIN and pattern lock screen)
+// -----------------------------------------------------------------------------
+// `staged` and `retired` have to be on the same volume as `live`, which makes every change of `live` a single rename.
+struct PluginPaths {
+    std::string packaged = kPackagedPlugin;
+    std::string live     = kPluginBundle;
+    std::string staged   = std::string(kBaseDir) + "/OPDUnlockPlugin.staged";
+    std::string retired  = std::string(kBaseDir) + "/OPDUnlockPlugin.retired";
+    uid_t       uid      = 0;
+    gid_t       gid      = 0;
+};
+
+inline bool removeTree(const std::string &path) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    return !ec;
+}
+
+// `requirement` is what the copy has to satisfy. The packaged plugin sits in a directory only root can write to.
+inline bool stagePlugin(const PluginPaths &p, const std::string &requirement, std::string &err) {
+    if (!isPluginBundle(p.packaged)) {
+        err = "the package of opd-unlockd does not contain the plugin";
+        return false;
+    }
+    if (!removeTree(p.staged) ||
+        copyfile(p.packaged.c_str(), p.staged.c_str(), nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW) != 0) {
+        err = std::string("copying the plugin failed: ") + std::strerror(errno);
+        return false;
+    }
+    std::error_code ec;
+    std::vector<std::string> items = {p.staged};
+    for (std::filesystem::recursive_directory_iterator it(p.staged, ec), end; !ec && it != end; it.increment(ec)) {
+        items.push_back(it->path());
+    }
+    bool ok = !ec;
+    for (const std::string &item : items) {
+        struct stat st = {};
+        ok = ok && lstat(item.c_str(), &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) &&
+             lchown(item.c_str(), p.uid, p.gid) == 0 && chmod(item.c_str(), 0755) == 0;
+    }
+    if (!ok) {
+        err = "setting the owner of the plugin failed";
+        return false;
+    }
+    if (!isPluginBundle(p.staged) || storedCodeHash(p.staged, requirement).empty()) {
+        err = "the signature of the plugin does not match opd-unlockd";
+        return false;
+    }
+    return true;
+}
+
+inline bool publishPlugin(const PluginPaths &p, std::string &err) {
+    const std::string dir = std::filesystem::path(p.live).parent_path();
+    struct stat st = {};
+    if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
+        err = "creating " + dir + " failed: " + std::strerror(errno);
+        return false;
+    }
+    const bool replace = lstat(p.live.c_str(), &st) == 0;
+    if (renamex_np(p.staged.c_str(), p.live.c_str(), replace ? RENAME_SWAP : RENAME_EXCL) != 0) {
+        err = std::string("putting the plugin in place failed: ") + std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+inline bool retirePlugin(const PluginPaths &p, std::string &err) {
+    if (!removeTree(p.retired) || (rename(p.live.c_str(), p.retired.c_str()) != 0 && errno != ENOENT)) {
+        err = std::string("taking the plugin out of place failed: ") + std::strerror(errno);
+        return false;
+    }
+    (void)removeTree(p.retired); // out of reach of macOS either way; the next removal tries again
+    return true;
+}
+
+inline opd_unlock::PluginSteps pluginSteps(const std::string &team, const PluginPaths &p = {}) {
+    using opd_unlock::kPluginId;
+    const std::string req = team.empty() ? std::string("identifier \"") + kPluginId + "\""
+                                         : opd_unlock::teamRequirement(kPluginId, team);
+    opd_unlock::PluginSteps s;
+    s.stage = [p, req](std::string &err) { return stagePlugin(p, req, err); };
+    s.publish = [p](std::string &err) { return publishPlugin(p, err); };
+    s.discardStaged = [p] { (void)removeTree(p.staged); };
+    s.isInstalled = [p] { return isPluginBundle(p.live); };
+    s.readAuthDb = readAuthDbState;
+    s.restoreAuthDb = [](std::string &err) { return disableAuthDb(false, err); };
+    s.retire = [p](std::string &err) { return retirePlugin(p, err); };
+    s.forgetSecrets = [](std::string &err) {
+        for (const char *path : {kVaultPath, kLockoutPath}) {
+            if (unlink(path) != 0 && errno != ENOENT) {
+                err = std::string("deleting ") + path + " failed: " + std::strerror(errno);
+                return false;
+            }
+        }
+        return true;
+    };
+    return s;
 }
 
 // -----------------------------------------------------------------------------

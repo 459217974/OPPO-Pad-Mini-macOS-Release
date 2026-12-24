@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// opd-unlockd — Root LaunchDaemon for OPPO Pad Mini (OPD2515) PIN & Pattern Unlock.
-// Owns 0600 root:wheel vault.json + lockout.json and the root HID kDevControl (0x27c6:0x9969)
-// trackpad<->touch lockscreen guard.
+// opd-unlockd — root LaunchDaemon for OPPO Pad Mini (OPD2515), always installed.
+//
+// Independent of the PIN lock screen: display orientation and scale for the login window, power preferences (long press,
+// automatic brightness, charge limit, cover), idle display-off, the audiomxd spin guard, making the login password
+// changeable, and bringing /etc/kcpassword up to date after the password was changed.
+//
+// For the optional OPDUnlockPlugin.bundle: vault.json + lockout.json (0600 root:wheel), PIN and pattern checks, the login
+// rights, the HID trackpad<->touch switch on the lock screen, and installing and removing the plugin itself.
 //
 // Clients talk to /var/run/org.unixnu.opdunlock.sock. OPDPeerTrust.h decides who may do what.
 
@@ -453,6 +458,8 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
     resp += idleDisplayFields();
+    resp += ",\"pluginInstalled\":" + jsonBool(isPluginBundle(kPluginBundle));
+    resp += ",\"pluginAvailable\":" + jsonBool(isPluginBundle(kPackagedPlugin));
     resp += std::string(",\"controlCenterTrust\":\"") + controlCenterTrust(peer) + "\"";
     resp += "}";
     return resp;
@@ -795,6 +802,19 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return buildStatusJson(confirmed);
     }
 
+    if (cmd == "install_plugin" || cmd == "remove_plugin") {
+        if (!peer.isRoot && !peer.isControlCenter) return errJson("unauthorized");
+        const bool install = cmd == "install_plugin";
+        const PluginSteps steps = pluginSteps(daemonTeam());
+        std::string err;
+        const bool ok = install ? installPlugin(steps, err) : removePlugin(steps, err);
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s ok=%d %{public}s", cmd.c_str(), (int)ok, err.c_str());
+        return ok ? buildStatusJson(peer) : errJson(cmd + "_failed", err);
+    }
+
+    if ((cmd == "setup_pin" || cmd == "setup_pattern") && !isPluginBundle(kPluginBundle)) {
+        return errJson("plugin_missing");
+    }
     if (cmd == "setup_pin" || cmd == "setup_pattern") {
         std::string user, pass, secret;
         if (!json_detail::findJsonString(req, "username", user) ||
@@ -889,7 +909,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         std::string autoUser;
         const bool autoLogin = (getAutoLoginUser(autoUser) || getNextBootAutoLoginUser(autoUser)) && autoUser == user;
         VaultEnvelope env;
-        const bool vault = loadVault(env) && (env.pinSlot.enabled || env.patternSlot.enabled);
+        // Without the plugin nothing uses a stored PIN, so none is asked for.
+        const bool vault = isPluginBundle(kPluginBundle) && loadVault(env) && (env.pinSlot.enabled || env.patternSlot.enabled);
         if (vault) {
             if (env.username != user) return finish(errJson("vault_user_mismatch"));
             const std::string hwUuid = getHardwareUuid();
@@ -1074,6 +1095,20 @@ void restorePowerPrefs() {
     }
 }
 
+// Restores the stock login window if the plugin it names is gone. authd may not answer yet, so that is tried again for
+// two minutes.
+void repairLoginAtStartup() {
+    const PluginSteps steps = pluginSteps(daemonTeam());
+    std::string err;
+    bool ok = false;
+    for (int round = 0; round < 60 && gRunning && !ok; ++round) {
+        if (round > 0) std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        ok = repairLogin(steps, err);
+    }
+    if (!ok) os_log_error(OS_LOG_DEFAULT, "[opd-unlockd] startup login repair failed: %{public}s", err.c_str());
+}
+
 // opendirectoryd can come up after this daemon, so a failure is tried again for two minutes.
 void restorePasswordChange() {
     bool added = false, ok = false;
@@ -1116,6 +1151,7 @@ int main() {
     }
     std::thread(restorePowerPrefs).detach();
     std::thread(restorePasswordChange).detach();
+    std::thread(repairLoginAtStartup).detach();
     gAudioSpinGuard.start();
 
     unlink(kSockPath);

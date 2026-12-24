@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Gate C macOS host test for OPDPeerIdentity.h, with real sockets, processes and code signatures: who is recognized
-// as the control center. The callers are copies of this program, started with a role.
+// Gate C macOS host test for OPDPeerIdentity.h and the plugin files in OPDUnlockSystem.h, with real sockets, processes
+// and code signatures: who is recognized as the control center, and that the plugin is only ever replaced or taken away
+// as a whole. The callers are copies of this program, started with a role.
 
 #include <cassert>
 #include <chrono>
@@ -201,6 +202,59 @@ static void testCallers() {
     assert(s.path != "/bin/cat" && s.role == PeerRole::None);
 }
 
+static std::string makePlugin(const std::string &path, const std::string &version, const std::string &identifier = kPluginId) {
+    fs::remove_all(path);
+    fs::create_directories(path + "/Contents/MacOS");
+    fs::copy_file("/usr/bin/true", path + "/Contents/MacOS/OPDUnlockPlugin");
+    std::ofstream(path + "/Contents/Info.plist")
+        << "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>OPDUnlockPlugin</string>"
+           "<key>CFBundleIdentifier</key><string>" << identifier << "</string>"
+           "<key>CFBundleVersion</key><string>" << version << "</string></dict></plist>";
+    sign(path, identifier, "library");
+    return storedCodeHash(path, "identifier \"" + identifier + "\"", true);
+}
+
+static void testPluginFiles() {
+    PluginPaths p;
+    p.packaged = gDir + "/base/plugin/OPDUnlockPlugin.bundle";
+    p.live = gDir + "/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
+    p.staged = gDir + "/base/staged";
+    p.retired = gDir + "/base/retired";
+    p.uid = getuid();
+    p.gid = getgid();
+    const auto liveHash = [&] { return storedCodeHash(p.live, std::string("identifier \"") + kPluginId + "\""); };
+    const PluginSteps steps = pluginSteps("", p);
+    std::string err;
+
+    assert(!installPlugin(steps, err) && !steps.isInstalled()); // nothing packaged
+    const std::string v1 = makePlugin(p.packaged, "1");
+    assert(!v1.empty() && installPlugin(steps, err) && steps.isInstalled() && liveHash() == v1);
+    assert(!fs::exists(p.staged) && fs::exists(p.packaged));
+
+    const std::string v2 = makePlugin(p.packaged, "2");
+    assert(v2 != v1 && installPlugin(steps, err) && liveHash() == v2 && !fs::exists(p.staged));
+
+    // A plugin that fails its check never gets into place.
+    makePlugin(p.packaged, "3");
+    { std::ofstream(p.packaged + "/Contents/Info.plist", std::ios::app) << " "; }
+    assert(!installPlugin(steps, err) && liveHash() == v2 && !fs::exists(p.staged));
+    makePlugin(p.packaged, "4", "someone.else");
+    assert(!installPlugin(steps, err) && liveHash() == v2);
+    makePlugin(p.packaged, "5");
+    assert(!installPlugin(pluginSteps("ABCDE12345", p), err) && liveHash() == v2); // service signed by a team
+    fs::remove(p.packaged + "/Contents/Info.plist");
+    fs::create_symlink("/etc/hosts", p.packaged + "/Contents/Info.plist");
+    assert(!installPlugin(steps, err) && liveHash() == v2);
+
+    // A folder that cannot be written to keeps the plugin whole.
+    const std::string dir = fs::path(p.live).parent_path();
+    assert(chmod(dir.c_str(), 0555) == 0);
+    assert(!steps.retire(err) && liveHash() == v2);
+    assert(chmod(dir.c_str(), 0755) == 0);
+    assert(steps.retire(err) && !fs::exists(p.live) && !fs::exists(p.retired));
+    assert(steps.retire(err)); // nothing to take away
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && std::string(argv[1]) == "--caller") return callerMain(argv[2], argv[3]);
     @autoreleasepool {
@@ -211,8 +265,9 @@ int main(int argc, char **argv) {
         assert(mkdtemp(tmpl));
         gDir = tmpl;
         testCallers();
+        testPluginFiles();
         fs::remove_all(gDir);
     }
-    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec races)\n");
+    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec races; plugin: install, update, refuse, remove)\n");
     return 0;
 }
