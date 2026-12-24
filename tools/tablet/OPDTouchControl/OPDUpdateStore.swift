@@ -106,7 +106,7 @@ final class OPDUpdaterDaemonClient {
         proc.arguments = args
         let out = Pipe()
         proc.standardOutput = out
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             let data = out.fileHandleForReading.readDataToEndOfFile()
@@ -165,6 +165,7 @@ final class OPDUpdateStore: ObservableObject {
     func checkForUpdates() {
         guard !phase.isBusy else { return }
         localPackagePath = nil
+        checkResult = nil
         infoMessage = nil
         phase = .checking
         let ch = channel.rawValue
@@ -181,7 +182,7 @@ final class OPDUpdateStore: ObservableObject {
                 data = OPDUpdaterDaemonClient.runCLI(["check", "--channel", ch, "--json"])
                     ?? OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45)
             }
-            await self.handleCheckResponse(data)
+            await self.handleCheckResponse(data, online: true)
         }
     }
 
@@ -204,10 +205,11 @@ final class OPDUpdateStore: ObservableObject {
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             proc.arguments = ["-e", appleScript]
             let errPipe = Pipe()
-            proc.standardOutput = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
             proc.standardError = errPipe
             do {
                 try proc.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 if proc.terminationStatus == 0 {
                     try? await Task.sleep(nanoseconds: 500_000_000)
@@ -217,8 +219,13 @@ final class OPDUpdateStore: ObservableObject {
                         self.refreshStatus()
                     }
                 } else {
-                    let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    let errStr = String(data: errData, encoding: .utf8) ?? ""
                     await MainActor.run {
+                        // userCanceledErr: the administrator prompt was dismissed.
+                        if errStr.contains("(-128)") {
+                            self.phase = .idle
+                            return
+                        }
                         self.phase = .error("升级后台服务失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
                     }
                 }
@@ -237,6 +244,7 @@ final class OPDUpdateStore: ObservableObject {
             return
         }
         localPackagePath = url.path
+        checkResult = nil
         infoMessage = nil
         phase = .checking
         let path = url.path
@@ -244,13 +252,14 @@ final class OPDUpdateStore: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "localPath": path], timeoutSec: 90)
                 ?? OPDUpdaterDaemonClient.runCLI(["check", "--local", path, "--json"])
-            await self.handleCheckResponse(data)
+            await self.handleCheckResponse(data, online: false)
         }
     }
 
-    private func handleCheckResponse(_ data: Data?) async {
+    private func handleCheckResponse(_ data: Data?, online: Bool) async {
         guard let data else {
             await MainActor.run {
+                self.localPackagePath = nil
                 self.phase = .error("无法连接 opd-updaterd 或本地 opd-updater 引擎")
             }
             return
@@ -270,10 +279,18 @@ final class OPDUpdateStore: ObservableObject {
             }
         } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
             await MainActor.run {
-                self.phase = .error(errEnv.detail ?? errEnv.error ?? "检查更新失败")
+                self.localPackagePath = nil
+                let detail = errEnv.detail ?? errEnv.error
+                if online {
+                    self.phase = OPDUpdateUIStateMachine.phaseForFailedOnlineCheck(detail: detail, channel: self.channel)
+                    if case .noRelease = self.phase { self.lastCheckedAt = Date() }
+                } else {
+                    self.phase = .error(detail ?? "无法读取离线包")
+                }
             }
         } else {
             await MainActor.run {
+                self.localPackagePath = nil
                 self.phase = .error("更新引擎返回格式异常")
             }
         }
@@ -301,6 +318,7 @@ final class OPDUpdateStore: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 1200) { ev in
                 Task { @MainActor in
+                    guard case .staging = self.phase else { return }
                     self.phase = .staging(
                         stage: ev.stage,
                         message: ev.message,
@@ -391,8 +409,14 @@ final class OPDUpdateStore: ObservableObject {
     }
 
     func rebootNow() {
+        guard !phase.isBusy else { return }
         Task.detached(priority: .userInitiated) {
-            _ = OPDUpdaterDaemonClient.sendStreaming(["cmd": "reboot"], timeoutSec: 10)
+            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "reboot"], timeoutSec: 10)
+            let reply = data.flatMap { try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: $0) }
+            if reply?.ok == true { return }
+            await MainActor.run {
+                self.phase = .error("重启失败：\(reply?.detail ?? reply?.error ?? "后台服务 opd-updaterd 未响应")。可从苹果菜单重新启动。")
+            }
         }
     }
 }

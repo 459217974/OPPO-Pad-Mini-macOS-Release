@@ -11,6 +11,8 @@ import Foundation
 public enum OPDUpdaterConstants {
     public static let githubRepo = "459217974/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/459217974/OPPO-Pad-Mini-macOS-Release/releases"
+    /// Start of the error for a release list without a signed release. The panel recognizes it.
+    public static let noReleaseErrorPrefix = "No signed OTA release found on GitHub Releases"
     public static let updaterVersion = "2.0.1"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1

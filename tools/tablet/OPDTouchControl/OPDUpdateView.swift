@@ -93,8 +93,8 @@ struct OPDUpdateView: View {
             }
 
             // 4. Progress / Error / Info Feedback
-            if case .staging(_, let msg, let frac, let done, let total) = updateStore.phase {
-                Section("正在写入 next 槽位") {
+            if case .staging(let stage, let msg, let frac, let done, let total) = updateStore.phase {
+                Section(OPDUpdateUIStateMachine.progressTitle(stage: stage)) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(msg).font(.subheadline.weight(.medium))
@@ -109,6 +109,19 @@ struct OPDUpdateView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                }
+            } else if case .busy(let label) = snap.primaryAction {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(label).font(.subheadline)
+                        Spacer()
+                    }
+                }
+            } else if case .noRelease(let text) = updateStore.phase {
+                Section {
+                    Label(text, systemImage: "shippingbox")
+                        .foregroundStyle(.secondary)
                 }
             } else if case .error(let errMsg) = updateStore.phase {
                 Section {
@@ -137,7 +150,7 @@ struct OPDUpdateView: View {
 
             // 5. Discovered Release / Local Package Card & Differential Breakdown
             if let res = updateStore.checkResult {
-                Section(res.source == "github_releases" ? "发现版本：\(res.manifest.release)" : "本地离线包：\(res.manifest.release)") {
+                Section(OPDUpdateUIStateMachine.releaseTitle(res)) {
                     HStack(spacing: 8) {
                         Label(
                             res.signatureVerified ? "Ed25519 签名验证通过" : "本地裸镜像（无在线签名）",
@@ -219,7 +232,7 @@ struct OPDUpdateView: View {
                             }
                             .buttonStyle(.borderedProminent)
                         } else if case .upToDate = updateStore.phase {
-                            Label("当前已是最新稳定版本", systemImage: "checkmark.circle.fill")
+                            Label("当前已是最新版本", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                         } else if snap.canInstallOssOnly {
                             Button {
@@ -421,6 +434,7 @@ struct OPDUpdateView: View {
                     updateStore.rebootNow()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(updateStore.phase.isBusy)
             }
             .padding(4)
         }

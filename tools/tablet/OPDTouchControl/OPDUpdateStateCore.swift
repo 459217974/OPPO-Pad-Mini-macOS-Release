@@ -9,6 +9,8 @@ public enum OPDUpdatePhase: Equatable, Sendable {
     case idle
     case checking
     case upToDate
+    /// The source answered, but has nothing to install yet.
+    case noRelease(String)
     case available
     case blocked
     case staging(stage: String, message: String, fraction: Double, bytesDone: UInt64, bytesTotal: UInt64)
@@ -101,6 +103,28 @@ public enum OPDUpdateUIStateMachine {
             return "差分需下载 \(formatBytes(plan.downloadBytes))（已跳过 \(plan.skippedCount) 项未变组件，节省 \(formatBytes(plan.reusedBytes))）"
         }
         return "完整下载体积 \(formatBytes(plan.downloadBytes))（共 \(plan.items.count) 项）"
+    }
+
+    /// The page for a failed check of the release list. An empty list, or a repository without a public release page
+    /// (HTTP 404), means that nothing has been published yet; everything else is an error.
+    public static func phaseForFailedOnlineCheck(detail: String?, channel: OPDOtaChannel) -> OPDUpdatePhase {
+        let text = detail ?? "检查更新失败"
+        if text.contains("HTTP 404 for \(OPDUpdaterConstants.githubReleasesAPI)") {
+            return .noRelease("更新源还没有公开发布任何版本。")
+        }
+        if text.contains(OPDUpdaterConstants.noReleaseErrorPrefix) {
+            return .noRelease(channel == .stable ? "稳定版通道还没有发布版本。" : "更新源还没有发布版本。")
+        }
+        return .error(text)
+    }
+
+    public static func progressTitle(stage: String) -> String {
+        stage == "daemon" ? "正在升级后台更新服务" : "正在写入 next 槽位"
+    }
+
+    public static func releaseTitle(_ res: OPDCheckResult) -> String {
+        if res.source != "github_releases" { return "本地离线包：\(res.manifest.release)" }
+        return res.updateAvailable ? "发现版本：\(res.manifest.release)" : "最新发布：\(res.manifest.release)"
     }
 
     public static func isSupportedLocalPackageURL(_ url: URL) -> Bool {
