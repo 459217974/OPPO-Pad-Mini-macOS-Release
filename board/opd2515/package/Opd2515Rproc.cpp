@@ -2448,11 +2448,35 @@ void runAudioIdle() {
     sm8845_usbcon_printf("[rproc] audio idle: ok=%u\r\n", ok ? 1u : 0u);
 }
 
+// The last WPSS stop, a restart's included. The ADSP stops answering when it keeps using the link to a stopped WPSS.
+uint32_t gWpssStops = 0u;
+uint64_t gWpssStopMs = 0ULL;
+
+__attribute__((noinline))
+void reportAudioResumeFailure() {
+    const EdgeState &e = gEdges[OPD_EDGE_ADSP];
+    sm8845_usbcon_printf("[rproc] ERROR: audio resume FAILED, the ADSP refused or missed a request and the speakers may stay silent (sent=%llu done=%llu errs=%llu)\r\n",
+                         (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
+                         (unsigned long long)gAud.writeErrs);
+    if (gWpssStops) {
+        sm8845_usbcon_printf("[rproc]   last WPSS stop %llu ms ago (%u since boot)\r\n",
+                             (unsigned long long)(rprocNowMs() - gWpssStopMs), gWpssStops);
+    } else {
+        sm8845_usbcon_printf("[rproc]   no WPSS stop since boot\r\n");
+    }
+    if (!e.glinkStarted) return;
+    auto index = [](volatile uint32_t *p) { return mmioRd32(reinterpret_cast<volatile uint8_t *>(p), 0u); };
+    sm8845_usbcon_printf("[rproc]   ADSP glink tx(h=%u t=%u) rx(h=%u t=%u) txMsg=%u rxMsg=%u broken=%u\r\n",
+                         index(e.glink.tx.head), index(e.glink.tx.tail), index(e.glink.rx.head), index(e.glink.rx.tail),
+                         e.glink.tx_messages, e.glink.rx_messages, e.glink.broken);
+}
+
 void runAudioResume() {
     if (!gAudIdle || !gAud.playOpen || !gGprUp) return;
     bool ok = audioBitClock(1536000u);
     ok = audioGraphs(AR_OP_GRAPH_PREPARE, "GRAPH_PREPARE(resume)") && ok;
     ok = audioGraphs(AR_OP_GRAPH_START, "GRAPH_START(resume)") && ok;
+    if (!ok) reportAudioResumeFailure();
     gAudIdle = false;
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.nextSlot = 0;
@@ -2973,6 +2997,8 @@ void announceWpssDown() {
 void runWpssStop() {
     sm8845_usbcon_printf("\r\n[rproc] === Clean WPSS Stop (SMP2P stop -> PAS_SHUTDOWN(6) -> AOSS wpss=off) ===\r\n");
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
+    gWpssStops++;
+    gWpssStopMs = rprocNowMs();
     announceWpssEvent(kSsrBeforeShutdown);
     if (e.p2p.out && e.stopEntry >= 0) {
         if (qcom_smp2p_update(&e.p2p, e.stopEntry, 1u, 1u)) { // master-kernel stop bit
