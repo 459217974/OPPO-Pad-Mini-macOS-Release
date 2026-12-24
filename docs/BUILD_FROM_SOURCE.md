@@ -252,7 +252,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
     --companion releases/companion/OPDUnlock-kit.tar.zst \
     --companion releases/companion/OPDPenBridge-kit.tar.zst \
     --companion releases/companion/opd-hw-check.tar.zst \
-    --sign-key /path/to/ota-release.ed25519.key \
+    --key /path/to/ota-release.ed25519.key \
     --out out/ota-oss
   ```
 - **零电脑平板本机源码编译双槽模式（`source_build`）**：
@@ -260,10 +260,13 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
   python3 scripts/build_ota_manifest.py --mode source-build --release <tag> \
     --unixnu-efi releases/efi/UniXNU.efi \
     --darwinboot-efi releases/efi/DarwinBoot.efi \
-    --companion releases/companion/OPDTouchControl.app.tar.zst \
-    --sign-key /path/to/ota-release.ed25519.key \
+    --key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
+  发布前先运行 `bash scripts/package_companions.sh` 并提交更新后的套件。源码模式默认从同一提交读取控制中心、手写笔、相机、解锁和硬件检查工具。将输出目录中的五份版本化 `.tar.gz` 与源码包、清单和签名一起上传。旧客户端需先安装带有 `opd-updater 2.1.0` 或更高版本的控制中心并更新守护进程。可选套件只更新已安装的项目。
+
+  每次源码 OTA 都按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
+
   `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 
 ---

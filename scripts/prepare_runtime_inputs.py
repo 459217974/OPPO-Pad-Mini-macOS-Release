@@ -11,6 +11,7 @@ Git or GitHub Releases, local `./unixnu payload` builds need 3 files under:
     3. data-<N>g.dbr                    (DBRDISK1 sparse APFS Data seed, UUID 5D3CFD95-EC1B-400C-9CB9-58D9ADC72197)
 
 Subcommands:
+  ota-gpu              Stage matching GPU and trust files for a source OTA without changing imported inputs.
   check                Read-only audit of runtime/, unixnu.local.toml, and build-time firmware inputs/.
   import-from-esp      [Existing users, ~3s] Import & verify all 3 runtime files from your own
                        p17 unixnu_esp backup image, mounted ESP directory, or existing local boot.img.
@@ -195,8 +196,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def validate_gpu_addon(path: Path) -> dict:
-    """Validate NGPUADD2 container format and list its member paths."""
+def _addon_records(path: Path):
     if not path.is_file():
         raise ValueError(f"GPU addon not found: {path}")
     data = path.read_bytes()
@@ -206,8 +206,9 @@ def validate_gpu_addon(path: Path) -> dict:
     if reserved != 0 or total_bytes != len(data) or count == 0 or count > 4096:
         raise ValueError(f"{path}: malformed NGPUADD2 header (count={count}, total={total_bytes}, actual={len(data)})")
     at = 24
-    entries: list[str] = []
+    seen = set()
     for _ in range(count):
+        start = at
         if at + 24 > len(data):
             raise ValueError(f"{path}: truncated NGPUADD2 entry header at {at}")
         plen, _mode, size, packed = struct.unpack_from("<IIQQ", data, at)
@@ -225,16 +226,24 @@ def validate_gpu_addon(path: Path) -> dict:
         if len(body) != size:
             raise ValueError(f"{path}: decompressed size mismatch for {name} ({len(body)} != {size})")
         at += (packed + 7) & ~7
-        entries.append(name)
+        if name in seen:
+            raise ValueError(f"Duplicate GPU addon entry: {name}")
+        seen.add(name)
+        yield name, data[start:at], body
     if at != len(data):
         raise ValueError(f"{path}: trailing bytes after NGPUADD2 entries ({at} != {len(data)})")
+
+
+def validate_gpu_addon(path: Path) -> dict:
+    """Validate NGPUADD2 container format and list its member paths."""
+    entries = [name for name, _, _ in _addon_records(path)]
     has_metal = any(e.endswith("NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") for e in entries)
     has_bluetool = "sbin/BlueTool" in entries
     has_boot_shim = "bootshim/apfs_boot_util" in entries
     return {
         "path": str(path),
-        "bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": path.stat().st_size,
+        "sha256": sha256_file(path),
         "entry_count": len(entries),
         "has_native_adreno_metal": has_metal,
         "has_bluetool": has_bluetool,
@@ -1009,6 +1018,97 @@ def _extract_addon_macho_cdhashes(addon_path: Path, work_dir: Path) -> dict[str,
     return out
 
 
+GPU_METADATA = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+GPU_PREFIXES = ("GPUBundles/NativeAdrenoMetal.bundle/", "Applications/Shader Cache.app/")
+GPU_FILES = {"GPUBundles/NativeAdrenoMetal.publish", "GPUBundles/NativeAdrenoMetal.primelist",
+             "Library/LaunchAgents/org.unixnu.ShaderCache.register.plist"}
+
+
+def gpu_component(path: Path) -> str:
+    result = ""
+    for name, _, body in _addon_records(path):
+        if name == GPU_METADATA:
+            result = json.loads(body).get("component", "")
+    return result
+
+
+def merge_gpu_addon(original: Path, rebuilt: Path, output: Path) -> None:
+    """Keep the device's non-graphics records byte-for-byte, including its login material."""
+    def graphics(name: str) -> bool:
+        return name.startswith(GPU_PREFIXES) or name in GPU_FILES
+
+    records = [raw for name, raw, _ in _addon_records(original) if not graphics(name)]
+    for name, raw, _ in _addon_records(rebuilt):
+        if not graphics(name):
+            raise ValueError(f"Unexpected GPU package member: {name}")
+        records.append(raw)
+    body = b"".join(records)
+    output.write_bytes(struct.pack("<8sIIQ", b"NGPUADD2", len(records), 0, len(body) + 24) + body)
+    validate_gpu_addon(output)
+
+
+def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path | None = None) -> tuple[Path, Path]:
+    """Assemble a per-build pair. A failed update must never poison the imported ESP cache."""
+    runtime = unixnu / RUNTIME_REL
+    addon = runtime / "opd2515-gpu-addon.bin"
+    trust = runtime / "opd2515-owner-trust-gpu.bundle"
+    validate_trust_bundle(trust)
+    revision = subprocess.check_output(
+        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True,
+    ).strip()
+    hashes = set()
+    if camera:
+        hashes.add(_codesign_cdhash(camera))
+    if gpu_component(addon) != revision:
+        plugin = unixnu / "build/adreno-metal-plugin-macos27"
+        metadata = plugin / GPU_METADATA.split("/", 1)[1]
+        try:
+            built = json.loads(metadata.read_bytes())
+        except (FileNotFoundError, ValueError):
+            built = {}
+        if (built.get("component") != revision or built.get("target") != "macos27"
+                or not (plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister").is_file()):
+            # UniXNU's Rust bridge builder uses hashlib.file_digest (Python 3.11+).
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join([env["PATH"], "/opt/homebrew/bin", "/usr/local/bin"])
+            python = sys.executable
+            if sys.version_info < (3, 11):
+                candidates = ("python3.12", "python3.13", "python3.14", "python3.11", "python3.15")
+                python = next((path for name in candidates if (path := shutil.which(name, path=env["PATH"]))), None)
+                if not python:
+                    raise RuntimeError("AdrenoMetal rebuild requires Python 3.11+ (see docs/BUILD_FROM_SOURCE.md)")
+            print(f"Building AdrenoMetal {revision} for macos27", flush=True)
+            subprocess.run([python, "-c",
+                            "import runpy; runpy.run_path('scripts/build-boot-runtime.py')['build_plugin']('macos27')"],
+                           cwd=unixnu, env=env, check=True)
+        built = json.loads(metadata.read_bytes())
+        if built.get("component") != revision or built.get("target") != "macos27":
+            raise RuntimeError("AdrenoMetal build does not match the UniXNU gitlink")
+        for bundle in ("NativeAdrenoMetal.bundle", "Shader Cache.app"):
+            root = plugin / bundle
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(root)], check=True)
+            for binary in (root / "Contents/MacOS").iterdir():
+                if binary.is_file():
+                    hashes.add(_codesign_cdhash(binary))
+        fresh = destination / "graphics.bin"
+        subprocess.run([sys.executable, str(unixnu / "scripts/make-gpu-addon.py"),
+                        "--prefix", "GPUBundles", "--publish", "--no-daemon",
+                        "--prime-list", str(board / "configs/NativeAdrenoMetal.primelist"), str(fresh)],
+                       env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)), check=True)
+        merged = destination / addon.name
+        merge_gpu_addon(addon, fresh, merged)
+        addon = merged
+        if gpu_component(addon) != revision:
+            raise RuntimeError("Packed GPU revision mismatch")
+    if hashes:
+        combined = destination / trust.name
+        subprocess.run([sys.executable, str(unixnu / "scripts/trust-append-module.py"),
+                        str(trust), str(combined), *sorted(hashes)], check=True)
+        validate_trust_bundle(combined)
+        trust = combined
+    return addon, trust
+
+
 def _find_opd_camera_binary(cam_dir: Path) -> Path | None:
     """Locate the OPDCamera.systemextension Mach-O executable inside an extracted OPDCamera-kit."""
     for sysex in sorted(cam_dir.rglob("OPDCamera.systemextension")):
@@ -1330,6 +1430,11 @@ def main() -> int:
     p_data.add_argument("--real-name", default="macOS", help="Initial user display name")
     p_data.add_argument("--force", action="store_true", help="Overwrite existing .dbr files")
 
+    ota = sub.add_parser("ota-gpu", help="Stage the pinned GPU addon and paired trust cache for one OTA build")
+    ota.add_argument("--stage", required=True, type=Path)
+    ota.add_argument("--board", required=True, type=Path)
+    ota.add_argument("--camera-kit", type=Path)
+
     p_gpu = sub.add_parser("build-gpu-and-trust", help="Assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle")
     p_gpu.add_argument("--ipsw", default=DEFAULT_IPSW_URL, help="Local path or Apple CDN HTTPS URL to 26C5035r IPSW")
     p_gpu.add_argument("--build-plugin", action="store_true", help="Build Turnip + NativeAdrenoMetal plugin first if missing")
@@ -1345,6 +1450,21 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "keep-login-password":
         return cmd_keep_login_password(args)
+    if args.cmd == "ota-gpu":
+        args.stage.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.stage) as td:
+            work = Path(td)
+            camera = None
+            if args.camera_kit:
+                subprocess.run(["/usr/bin/tar", "-xf", str(args.camera_kit), "-C", td,
+                                "OPDCamera.systemextension"], check=True)
+                extension = work / "OPDCamera.systemextension"
+                subprocess.run(["codesign", "--verify", "--strict", str(extension)], check=True)
+                camera = extension / "Contents/MacOS/OPDCamera"
+            addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            shutil.copyfile(addon, args.stage / "gpu.bin")
+            shutil.copyfile(trust, args.stage / "trust.bundle")
+        return 0
     if args.cmd == "check":
         return cmd_check(args)
     if args.cmd == "import-from-esp":

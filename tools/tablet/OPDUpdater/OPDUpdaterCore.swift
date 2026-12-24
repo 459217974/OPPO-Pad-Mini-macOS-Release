@@ -13,7 +13,7 @@ public enum OPDUpdaterConstants {
     public static let githubReleasesAPI = "https://api.github.com/repos/459217974/OPPO-Pad-Mini-macOS-Release/releases"
     /// Start of the error for a release list without a signed release. The panel recognizes it.
     public static let noReleaseErrorPrefix = "No signed OTA release found on GitHub Releases"
-    public static let updaterVersion = "2.0.1"
+    public static let updaterVersion = "2.1.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "MH8YJ23A45"
@@ -1176,7 +1176,7 @@ public enum OPDDiffPlanner {
             total &+= app.size
             let want = app.sha256.lowercased()
             let cur = installedCompanionHashes[app.id]?.lowercased()
-            if cur == want {
+            if cur == want && (ossOnly || manifest.sourceBuild == nil || app.id != "OPDCamera") {
                 reused &+= app.size
                 skipped += 1
                 items.append(OPDDiffPlanItem(

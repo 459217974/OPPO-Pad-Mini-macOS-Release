@@ -38,6 +38,11 @@ class SourceArchiveTests(unittest.TestCase):
         self.write("board/opd2515/board.toml", "committed board\n")
         self.write("scripts/deleted.py", "# committed script\n")
         self.write("releases/efi/LICENSE", "committed EFI license\n")
+        for name in ("OPDTouchControl.app", "OPDCamera-kit", "OPDUnlock-kit", "OPDPenBridge-kit", "opd-hw-check"):
+            kit = f"releases/companion/{name}.tar.zst"
+            target = self.repo / kit
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes((ROOT / kit).read_bytes())
         self.write("releases/excluded.txt", "excluded\n")
         self.write("assets/screenshots/excluded.txt", "excluded\n")
         self.git("add", ".")
@@ -83,6 +88,7 @@ class SourceArchiveTests(unittest.TestCase):
         self.write("releases/efi/LICENSE", "uncommitted EFI license\n")
         key = self.root / "test.key"
         key.write_bytes(b"t" * 32)
+        self.write("releases/companion/OPDUnlock-kit.tar.zst", "dirty")
         out = self.root / "release"
         with patch.object(bom, "ed25519_sign_and_pubkey", return_value=(b"s" * 64, b"p" * 32)) as sign:
             manifest_path, _, _ = bom.build_compliant_ota_release(
@@ -94,6 +100,14 @@ class SourceArchiveTests(unittest.TestCase):
                 companions=[], signing_key_path=key,
             )
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual({item["id"] for item in manifest["companions"]},
+                         {"OPDTouchControl", "OPDCamera", "OPDUnlock", "OPDPenBridge", "opd-hw-check"})
+        self.assertEqual(manifest["min_updater_version"], "2.1.0")
+        for item in manifest["companions"]:
+            kit = out / item["asset_name"]
+            self.assertEqual(bom.sha256_file(kit), item["sha256"])
+            with tarfile.open(kit, "r:gz") as tf:
+                self.assertIn(Path(item["install_path"]).name, tf.getnames())
         source = manifest["source_build"]
         archive = out / source["source_tarball_asset"]
         contents = self.read_archive(archive)

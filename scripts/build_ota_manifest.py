@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -112,8 +113,37 @@ def parse_fw_spec(spec: str) -> dict[str, str]:
     return {"path": path, "sha256": sha, "label": label}
 
 
+# Canonical inputs produced by package_companions.sh and their installed entry points.
+COMPANION_KITS = {
+    "OPDTouchControl": ("OPDTouchControl.app.tar.zst", "org.unixnu.OPDTouchControl", "/Applications/OPDTouchControl.app"),
+    "OPDPenBridge": ("OPDPenBridge-kit.tar.zst", "org.unixnu.opd-pen-bridge", "/Applications/OPDPenBridge.app"),
+    "OPDCamera": ("OPDCamera-kit.tar.zst", "org.unixnu.opd-camera", "~/Library/OPDCamera/OPDCamera.systemextension"),
+    "OPDUnlock": ("OPDUnlock-kit.tar.zst", "org.unixnu.OPDUnlockPlugin", "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"),
+    "opd-hw-check": ("opd-hw-check.tar.zst", "opd-hw-check", "~/bin/opd-hw-check"),
+}
+
+
+CompanionSpec = tuple[str, str, str, Path]
+
+
+def release_companions(repo: Path, specs: list[CompanionSpec]) -> list[CompanionSpec]:
+    result = list(specs)
+    supplied = {item[0] for item in specs}
+    if len(supplied) != len(specs):
+        raise ValueError("Duplicate companion id")
+    for cid, (name, bundle_id, target) in COMPANION_KITS.items():
+        if cid not in supplied:
+            result.append((cid, bundle_id, target, repo / "releases/companion" / name))
+    return result
+
+
 def parse_companion_spec(spec: str) -> tuple[str, str, str, Path]:
     # Format: id:bundle_id:install_path:archive_path
+    if ":" not in spec:
+        path = Path(spec)
+        for cid, (name, bundle_id, target) in COMPANION_KITS.items():
+            if path.name == name:
+                return cid, bundle_id, target, path
     parts = spec.split(":", 3)
     if len(parts) != 4:
         raise ValueError(f"Invalid --companion spec (expected id:bundle_id:install_path:tar_gz_path): {spec}")
@@ -292,14 +322,27 @@ def build_compliant_ota_release(
             "required": False,
         })
 
+    if source_commit:
+        companions = release_companions(repo_root, companions)
     companion_entries: list[dict[str, object]] = []
     for cid, bundle_id, install_path, src_arc in companions:
+        is_kit = cid in COMPANION_KITS and src_arc.name == COMPANION_KITS[cid][0]
         asset_name = f"{cid}-{release}.tar.gz"
         dst = out_dir / asset_name
-        if src_arc.is_dir():
+        if src_arc.is_dir() and not is_kit:
             with tarfile.open(dst, "w:gz") as tf:
                 tf.add(src_arc, arcname=src_arc.name)
-        else:
+        elif is_kit:
+            # The stock macOS tar may depend on an external zstd outside launchd's PATH.
+            if source_commit:
+                packed = _read_commit_file(repo_root, source_commit, f"releases/companion/{src_arc.name}")
+                if not packed:
+                    raise ValueError(f"Missing committed companion: {src_arc.name}")
+            else:
+                packed = src_arc.read_bytes()
+            raw = subprocess.check_output(["zstd", "-dc"], input=packed)
+            dst.write_bytes(gzip.compress(raw, mtime=0))
+        elif src_arc.resolve() != dst.resolve():
             shutil.copy2(src_arc, dst)
         companion_entries.append({
             "id": cid,
@@ -332,6 +375,10 @@ def build_compliant_ota_release(
             ],
         }
 
+    if mode == "source-build" or any(c["id"] in COMPANION_KITS and c["id"] != "OPDTouchControl" for c in companion_entries):
+        version = tuple(int(x) for x in min_updater_version.lstrip("v").split(".") if x)
+        if version < (2, 1, 0):
+            min_updater_version = "2.1.0"
     manifest: dict[str, object] = {
         "schema_version": 2,
         "ota_mode": "source_build" if mode == "source-build" else "oss_only",
@@ -541,7 +588,7 @@ def main() -> int:
     ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional open-source UniXNU.efi binary")
     ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional open-source DarwinBoot.efi binary")
     ap.add_argument("--kernel-args", default="", help="Optional kernel boot args for source-build mode")
-    ap.add_argument("--companion", action="append", default=[], help="Spec: id:bundle_id:install_path:tar_gz_or_app_dir")
+    ap.add_argument("--companion", action="append", default=[], help="Standard kit path or id:bundle_id:install_path:tar_gz_or_app_dir")
     ap.add_argument(
         "--auto-repack-companions",
         action="store_true",

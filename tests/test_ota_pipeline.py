@@ -604,6 +604,55 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         self.assertEqual(src_manifest_obj["required_root_vroot_sha256"], official_vroot_sha)
         self.assertEqual(src_manifest_obj["required_root_content_sha256"], pri.PINNED_ROOT_CONTENT_SHA256)
 
+        self.assertEqual({item["id"] for item in src_manifest_obj["companions"]},
+                         {"OPDTouchControl", "OPDUnlock", "OPDPenBridge", "OPDCamera", "opd-hw-check"})
+
+        # Run the real installer in an isolated directory. A bad last archive must
+        # leave the first app and existing unlock credentials intact.
+        sandbox = work / "kit-esp"
+        installed = sandbox / "installed"
+        for path in ("Applications/OPDTouchControl.app", "Applications/OPDPenBridge.app",
+                     "Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle",
+                     "Library/LaunchDaemons", "Library/Application Support/org.unixnu.OPDUnlock",
+                     "usr/local/bin", "Users/macos/Library/LaunchAgents",
+                     "Users/macos/Library/OPDCamera/OPDCamera.systemextension", "Users/macos/bin"):
+            (installed / path).mkdir(parents=True)
+        vault = installed / "Library/Application Support/org.unixnu.OPDUnlock/vault.json"
+        vault.write_bytes(b"keep")
+        cli = installed / "Users/macos/bin/opd-hw-check"
+        cli.write_bytes(b"old")
+        marker = installed / "Applications/OPDTouchControl.app/old"
+        marker.touch()
+        kit_env = {
+            "OPD_OTA_SUPPORT_DIR": str(work / "kit-state"),
+            "OPD_OTA_MOCK_ESP_DIR": str(sandbox),
+            "OPD_OTA_PUBKEY_HEX": pub_hex,
+            "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+        }
+        install = ["update-companions", "--from", str(ota_out), "--json"]
+        last = ota_out / src_manifest_obj["companions"][-1]["asset_name"]
+        archive = last.read_bytes()
+        last.write_bytes(b"damaged")
+        rc, _ = self._run_updater(install, kit_env)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(marker.exists())
+        last.write_bytes(archive)
+        # Fail during the batch swap after replacing earlier apps, then retry.
+        (installed / "usr/local/bin").rmdir()
+        rc, _ = self._run_updater(install, kit_env)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(marker.exists())
+        self.assertEqual(cli.read_bytes(), b"old")
+        (installed / "usr/local/bin").mkdir()
+        rc, response = self._run_updater(install, kit_env)
+        self.assertEqual(rc, 0, response)
+        self.assertEqual(len(response["data"]), 5)
+        self.assertFalse(marker.exists())
+        self.assertEqual(vault.read_bytes(), b"keep")
+        self.assertNotEqual(cli.read_bytes(), b"old")
+        self.assertTrue((installed / "usr/local/bin/opd-unlock-ctl").is_file())
+        self.assertTrue((installed / "Users/macos/Library/LaunchAgents/org.unixnu.opd-camera.plist").is_file())
+
         # Verify source tarball is 100% clean (contains LICENSE/NOTICE/THIRD_PARTY_NOTICES.md, zero proprietary blobs)
         src_tar = ota_out / "opd2515-v0.4.2-src.tar.gz"
         self.assertTrue(src_tar.is_file())
