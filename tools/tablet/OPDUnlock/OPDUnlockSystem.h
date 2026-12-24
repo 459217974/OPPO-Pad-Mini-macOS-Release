@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -45,6 +46,7 @@ static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/o
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
+static constexpr const char *kAutoLoginAddonUser  = "/Library/Application Support/UniXNU/AutoLogin/user";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
 static constexpr const char *kPluginMechanism     = "OPDUnlockPlugin:pin";
 
@@ -501,12 +503,38 @@ inline bool writeKcPasswordFile(const std::string &password,
     return true;
 }
 
-// Lets the auto-login account change its password in System Settings, see needsSecureTokenDisabledTag().
+// The account the UniXNU AutoLogin addon turns automatic login on for at the next boot. enableAuthDb() clears
+// autoLoginUser but keeps /etc/kcpassword, and the addon then logs in with that file. Without the file the user has
+// turned automatic login off, so there is nothing to keep up to date.
+inline bool getNextBootAutoLoginUser(std::string &outUser,
+                                     const char *addonUserPath = kAutoLoginAddonUser,
+                                     const char *kcPasswordPath = kKcPasswordPath) {
+    outUser.clear();
+    std::string text;
+    if (access(kcPasswordPath, F_OK) != 0 || !readTextFile(addonUserPath, text)) return false;
+    outUser = text.substr(0, text.find_first_of("\r\n"));
+    return !outUser.empty();
+}
+
+// The auto-login account, or the first account created on the tablet when automatic login is off or names an account
+// that does not exist. Returns false while no account can be looked up.
+inline bool getMainLocalUser(std::string &outUser) {
+    std::vector<char> buf(4096);
+    struct passwd pw = {}, *found = nullptr;
+    if (getAutoLoginUser(outUser) &&
+        getpwnam_r(outUser.c_str(), &pw, buf.data(), buf.size(), &found) == 0 && found) return true;
+    outUser.clear();
+    if (getpwuid_r(501, &pw, buf.data(), buf.size(), &found) != 0 || !found) return false;
+    outUser = pw.pw_name;
+    return !outUser.empty();
+}
+
+// Lets the main account change its password in System Settings, see needsSecureTokenDisabledTag().
 // Returns false when the account could not be read or changed.
 inline bool ensureLocalPasswordChangeable(bool &added) {
     added = false;
     std::string user;
-    if (!getAutoLoginUser(user)) return true;
+    if (!getMainLocalUser(user)) return false;
     if (user.find('/') != std::string::npos) return false;
     @autoreleasepool {
         ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession] type:kODNodeTypeLocalNodes error:nil];

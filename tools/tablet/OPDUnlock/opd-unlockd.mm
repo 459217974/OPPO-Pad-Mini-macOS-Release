@@ -856,7 +856,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!verifyMacOSPassword(user, pass)) return finish(errJson("invalid_macos_password"));
 
         std::string autoUser;
-        const bool autoLogin = getAutoLoginUser(autoUser) && autoUser == user;
+        const bool autoLogin = (getAutoLoginUser(autoUser) || getNextBootAutoLoginUser(autoUser)) && autoUser == user;
         VaultEnvelope env;
         const bool vault = loadVault(env) && (env.pinSlot.enabled || env.patternSlot.enabled);
         if (vault) {
@@ -1021,6 +1021,18 @@ void restorePowerPrefs() {
     }
 }
 
+// opendirectoryd can come up after this daemon, so a failure is tried again for two minutes.
+void restorePasswordChange() {
+    bool added = false, ok = false;
+    for (int round = 0; round < 60 && gRunning && !ok; ++round) {
+        if (round > 0) std::this_thread::sleep_for(std::chrono::seconds(2));
+        ok = ensureLocalPasswordChangeable(added);
+    }
+    if (added || !ok) {
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] startup password change support ok=%d added=%d", (int)ok, (int)added);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1050,13 +1062,7 @@ int main() {
         }
     }
     std::thread(restorePowerPrefs).detach();
-    std::thread([] {
-        bool added = false;
-        const bool ok = ensureLocalPasswordChangeable(added);
-        if (added || !ok) {
-            os_log(OS_LOG_DEFAULT, "[opd-unlockd] startup password change support ok=%d added=%d", (int)ok, (int)added);
-        }
-    }).detach();
+    std::thread(restorePasswordChange).detach();
     gAudioSpinGuard.start();
 
     unlink(kSockPath);

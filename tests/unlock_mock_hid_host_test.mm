@@ -50,6 +50,19 @@ static void testReplaceKcPassword(const std::string &dir) {
     }
 }
 
+static void testNextBootAutoLoginUser(const std::string &dir) {
+    using opd_unlock_sys::getNextBootAutoLoginUser;
+    const std::string addon = dir + "/user", kc = dir + "/kcpassword";
+    std::string user;
+    { std::ofstream(addon) << "anna\n"; }
+    assert(!getNextBootAutoLoginUser(user, addon.c_str(), kc.c_str())); // turned off by the user
+    { std::ofstream(kc) << "x"; }
+    assert(getNextBootAutoLoginUser(user, addon.c_str(), kc.c_str()) && user == "anna");
+    unlink(addon.c_str());
+    assert(!getNextBootAutoLoginUser(user, addon.c_str(), kc.c_str()) && user.empty());
+    unlink(kc.c_str());
+}
+
 int main() {
     char dirTmpl[] = "/tmp/opd-unlock-mock-XXXXXX";
     char *td = mkdtemp(dirTmpl);
@@ -110,6 +123,7 @@ int main() {
     assert(!guard.readMode(mode, &cfg));
 
     testReplaceKcPassword(dir);
+    testNextBootAutoLoginUser(dir);
 
     unsetenv("OPD_UNLOCK_MOCK_HID_PATH");
     unlink(mockPath.c_str());
