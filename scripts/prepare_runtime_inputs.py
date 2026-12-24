@@ -814,10 +814,11 @@ DEFAULT_ACCOUNT = "macos:macos"
 def resolve_account(spec: str | None, purpose: str) -> tuple[str, str]:
     """Split NAME[:PASSWORD] and ask for what is missing, so the password stays out of the shell history.
 
-    Without a terminal to ask on, a missing spec means DEFAULT_ACCOUNT.
+    An empty answer, or no terminal to ask on, means DEFAULT_ACCOUNT.
     """
     if spec is None:
-        spec = input(f"User name for the {purpose} account: ").strip() if sys.stdin.isatty() else DEFAULT_ACCOUNT
+        prompt = f"User name for the {purpose} account [Enter for {DEFAULT_ACCOUNT}]: "
+        spec = (input(prompt).strip() if sys.stdin.isatty() else "") or DEFAULT_ACCOUNT
     name, separator, password = spec.partition(":")
     if not ACCOUNT_NAME.fullmatch(name) or name in RESERVED_ACCOUNT_NAMES:
         raise SystemExit(
@@ -1217,7 +1218,7 @@ def main() -> int:
     p_data = sub.add_parser("build-data-seed", help="Build data-ram2g.dbr and data-<N>g.dbr from local decrypted OS DMG")
     p_data.add_argument("--os-dmg", type=Path, default=None, help="Decrypted macOS 27.3 OS DMG (default: auto-find in .shngroot-cache/26C5035r/)")
     p_data.add_argument("--gib", type=int, default=306, help="Target Data volume size in GiB (512GB: 306; 256GB: 128 or 96)")
-    p_data.add_argument("--user", default=None, help="Initial admin NAME, or NAME:PASSWORD. What is left out is asked for (macos:macos without a terminal). An existing seed keeps its account unless --force is given")
+    p_data.add_argument("--user", default=None, help="Initial admin NAME, or NAME:PASSWORD. What is left out is asked for (macos:macos on Enter or without a terminal). An existing seed keeps its account unless --force is given")
     p_data.add_argument("--real-name", default=None, help="Initial user display name (default: macOS for macos, else the user name)")
     p_data.add_argument("--no-auto-login", action="store_true", help="Stop at the login window instead of logging in at boot; stores no recoverable password")
     p_data.add_argument("--remote-login", action="store_true", help="Turn on Remote Login (SSH) from the first boot")
@@ -1226,7 +1227,7 @@ def main() -> int:
     p_gpu = sub.add_parser("build-gpu-and-trust", help="Assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle")
     p_gpu.add_argument("--ipsw", default=DEFAULT_IPSW_URL, help="Local path or Apple CDN HTTPS URL to 26C5035r IPSW")
     p_gpu.add_argument("--build-plugin", action="store_true", help="Build Turnip + NativeAdrenoMetal plugin first if missing")
-    p_gpu.add_argument("--user", default=None, help="AutoLogin NAME, or NAME:PASSWORD; must match the build-data-seed account. What is left out is asked for (macos:macos without a terminal)")
+    p_gpu.add_argument("--user", default=None, help="AutoLogin NAME, or NAME:PASSWORD; must match the build-data-seed account. What is left out is asked for (macos:macos on Enter or without a terminal)")
     p_gpu.add_argument("--no-auto-login", action="store_true", help="Leave the AutoLogin addon out; --user is then not used")
     p_gpu.add_argument("--extra-cdhash", action="append", default=[], help="Additional 40-hex CDHash to append to owner trust module")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")

@@ -104,6 +104,11 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertEqual(resolve(None, "tablet"), ("alice", "pw"))
             stdin.isatty.return_value = False
             self.assertEqual(resolve(None, "tablet"), ("macos", "macos"))
+        with mock.patch.object(sys, "stdin") as stdin, mock.patch("builtins.input", return_value=""), \
+                mock.patch.object(self.mod.getpass, "getpass") as getpass:
+            stdin.isatty.return_value = True
+            self.assertEqual(resolve(None, "AutoLogin"), ("macos", "macos"))
+            getpass.assert_not_called()
         with mock.patch.object(self.mod.getpass, "getpass", side_effect=["pw", "other"]), self.assertRaises(SystemExit):
             resolve("alice", "tablet")
         for bad in ("", ":pw", "alice:", "Alice:pw", "1a:pw", "_a:pw", "a b:pw", "../a:pw", "root:pw", "a" * 32 + ":pw", "alice:p\nw"):
