@@ -183,7 +183,9 @@ public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
 
     /// Without developer tools /usr/bin/python3 is only a stub that offers to install them, so it must not be run.
     public static func developerToolsMissing(fileExists: (String) -> Bool) -> OPDLocalBuilderCheck? {
-        let tools = ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app"]
+        // The last one is the directory chosen with xcode-select, such as an Xcode under another name.
+        let tools = ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app",
+                     "/var/db/xcode_select_link/usr/bin/python3"]
         guard !tools.contains(where: fileExists) else { return nil }
         return OPDLocalBuilderCheck(ready: false, detail: "本机没有安装开发工具，无法在平板上编译这个版本。",
                                     remediation: offlinePackageHint)

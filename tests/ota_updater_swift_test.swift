@@ -294,7 +294,8 @@ func testCompliantSchemaV2SourceBuildAndOssOnly() {
     // A tablet without developer tools is sent to the offline package and never to a terminal command
     let noTools = OPDLocalBuilderCheck.developerToolsMissing(fileExists: { _ in false })
     expect(noTools?.ready == false && noTools?.remediation.contains("离线包") == true, "no developer tools must block")
-    for tool in ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app"] {
+    for tool in ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app",
+                 "/var/db/xcode_select_link/usr/bin/python3"] {
         expect(OPDLocalBuilderCheck.developerToolsMissing(fileExists: { $0 == tool }) == nil, "\(tool) is enough")
     }
     let noHint = OPDBreakingGate.evaluate(
