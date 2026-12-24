@@ -62,19 +62,85 @@ static void testImuRotation() {
     CHECK(p.noteOrient && p.rotateToDeg == -1, "lying flat");
 }
 
+static void testLandscapeOnlyTarget() {
+    // Measured on the tablet: the desktop is 1260x840 at 90 and 270 degrees and upright at 0 and 180.
+    CHECK(isLandscapeDeg(90) && isLandscapeDeg(270) && !isLandscapeDeg(0) && !isLandscapeDeg(180), "landscape angles");
+    for (int32_t orient = 0; orient <= 3; ++orient) {
+        for (int32_t shown = 0; shown < 360; shown += 90) {
+            CHECK(autoRotationTargetDeg(orient, shown, false) == orient * 90, "all four directions are followed");
+            const int32_t deg = autoRotationTargetDeg(orient, shown, true);
+            CHECK(deg == 90 || deg == 270, "landscape only never asks for portrait");
+        }
+    }
+    CHECK(autoRotationTargetDeg(1, 270, true) == 90 && autoRotationTargetDeg(3, 90, true) == 270, "landscape to landscape");
+    CHECK(autoRotationTargetDeg(3, 0, true) == 270, "from portrait to the side the tablet is held on");
+    CHECK(autoRotationTargetDeg(0, 270, true) == 270 && autoRotationTargetDeg(2, 90, true) == 90, "held upright: kept");
+    CHECK(autoRotationTargetDeg(-1, 180, true) == 90 && autoRotationTargetDeg(-1, 270, true) == 270, "lying flat");
+    CHECK(autoRotationTargetDeg(-1, 180, false) == 180, "lying flat, all directions: nothing to follow");
+}
+
+static void testLandscapeOnlyPlan() {
+    ImuRotationInput in;
+    in.autoRotate = true;
+    in.landscapeOnly = true;
+    in.lastSeq = 5u;
+    in.seq = 6u;
+    in.displayDeg = 270;
+    in.orient = 0;
+    ImuRotationPlan p = planImuRotation(in);
+    CHECK(p.noteOrient && p.rotateToDeg == -1, "turned upright: noted, not rotated");
+    in.orient = 1;
+    CHECK(planImuRotation(in).rotateToDeg == 90, "turned to the other landscape side");
+
+    in.displayDeg = 0; // chosen by hand
+    in.orient = 2;
+    CHECK(planImuRotation(in).rotateToDeg == -1, "portrait chosen by hand stays while the tablet is upright");
+    in.orient = 3;
+    CHECK(planImuRotation(in).rotateToDeg == 270, "and ends when the tablet is turned to landscape");
+
+    in.seq = in.lastSeq;
+    in.orient = 0;
+    CHECK(planImuRotation(in).rotateToDeg == -1, "nothing moves between turns");
+    in.align = true;
+    CHECK(planImuRotation(in).rotateToDeg == 90, "start and unlock leave portrait");
+    in.orient = -1;
+    CHECK(planImuRotation(in).rotateToDeg == 90, "also while the direction is unknown");
+    in.locked = true;
+    CHECK(planImuRotation(in).rotateToDeg == -1, "the lock comes first");
+    in.locked = false;
+    in.autoRotate = false;
+    CHECK(planImuRotation(in).rotateToDeg == -1, "automatic rotation off");
+    in.autoRotate = true;
+    in.displayDeg = 270;
+    CHECK(planImuRotation(in).rotateToDeg == -1, "landscape already");
+
+    in.align = false;
+    in.displayDeg = 0;
+    in.orient = 0;
+    in.lastSeq = 0u;
+    in.seq = 1u;
+    CHECK(planImuRotation(in).rotateToDeg == 90, "sensors that come up after the start");
+}
+
 static void testRotationQueue() {
     RotationQueue q;
-    CHECK(q.take(0, true, false) == -1, "nothing waiting");
+    CHECK(q.take(0, true, false, false) == -1, "nothing waiting");
     q.put(90, false);
     q.put(180, false);
-    CHECK(q.take(90, true, false) == 180, "the newest request wins");
-    CHECK(q.take(90, true, false) == -1, "taken once");
+    CHECK(q.take(90, true, false, false) == 180, "the newest request wins");
+    CHECK(q.take(90, true, false, false) == -1, "taken once");
     q.put(90, false);
-    CHECK(q.take(90, true, false) == -1, "already there");
+    CHECK(q.take(90, true, false, false) == -1, "already there");
     q.put(0, false);
-    CHECK(q.take(90, true, true) == -1, "locked meanwhile");
+    CHECK(q.take(90, true, true, false) == -1, "locked meanwhile");
     q.put(0, true);
-    CHECK(q.take(90, false, true) == 0, "a choice by hand is always carried out");
+    CHECK(q.take(90, false, true, false) == 0, "a choice by hand is always carried out");
+    q.put(0, false);
+    CHECK(q.take(90, true, false, true) == -1, "switched to landscape only meanwhile");
+    q.put(270, false);
+    CHECK(q.take(90, true, false, true) == 270, "landscape is still carried out");
+    q.put(0, true);
+    CHECK(q.take(90, true, false, true) == 0, "portrait by hand too");
 }
 
 static void testSamplingPause() {
@@ -92,6 +158,8 @@ int main() {
     testSamplingPause();
     testGestureGate();
     testImuRotation();
+    testLandscapeOnlyTarget();
+    testLandscapeOnlyPlan();
     testRotationQueue();
     if (gFailed) return 1;
     std::printf("PASS: panel_policy_host_test\n");

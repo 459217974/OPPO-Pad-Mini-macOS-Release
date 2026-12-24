@@ -53,6 +53,7 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 // Phase R2/R3: 4-way Auto-Rotation, Rotation Lock & Dynamic Volume Keys
 @property (nonatomic, readonly) int32_t displayRotationDeg; // 0, 90, 180, 270
 @property (nonatomic, readonly) BOOL autoRotateEnable;
+@property (nonatomic, readonly) BOOL autoRotateLandscapeOnly; // automatic rotation uses 90 and 270 degrees only
 @property (nonatomic, readonly) BOOL rotationLocked;
 @property (nonatomic, readonly) BOOL dynamicVolumeKeys;
 @property (nonatomic, readonly) BOOL rotationAnimation;
@@ -105,6 +106,7 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 // Phase R2/R3: 4-way Auto-Rotation controls (SLSSetDisplayRotation + Report ID 6 sync)
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser;
 - (void)setAutoRotateEnableValue:(BOOL)v;
+- (void)setAutoRotateLandscapeOnlyValue:(BOOL)v;
 - (void)setRotationLockedValue:(BOOL)v;
 - (void)toggleRotationLock;
 - (void)setDynamicVolumeKeysValue:(BOOL)v;

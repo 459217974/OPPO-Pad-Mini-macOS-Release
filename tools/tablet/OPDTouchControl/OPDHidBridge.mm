@@ -241,7 +241,9 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     dispatch_queue_t _displaySyncQueue;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
+    BOOL     _autoRotateLandscapeOnly;
     BOOL     _rotationInFlight;
+    int32_t  _rotationTargetDeg; // where the rotation in flight ends
     BOOL     _hidConnected;
     BOOL     _hasExternalHardwareKeyboard;
     NSString *_controlStateJson; // state file contents, nil when a control has written to it
@@ -426,6 +428,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (BOOL)fourFingerSingleTapToggle { return _cfg.fourFingerSingleTapToggle; }
 - (int32_t)displayRotationDeg     { return _displayRotDeg; }
 - (BOOL)autoRotateEnable          { return _cfg.autoRotateEnable; }
+- (BOOL)autoRotateLandscapeOnly   { return _autoRotateLandscapeOnly; }
 - (BOOL)rotationLocked            { return _cfg.rotationLocked; }
 - (BOOL)dynamicVolumeKeys         { return _cfg.dynamicVolumeKeys; }
 - (BOOL)rotationAnimation         { return _rotationAnimation; }
@@ -516,6 +519,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     _cfg.imuValid = prev.imuValid;
     _cfg.imuOrient = prev.imuOrient;
     _rotationAnimation = YES;
+    _autoRotateLandscapeOnly = NO;
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
 }
@@ -540,6 +544,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
+    _rotationTargetDeg = norm;
     double savedScale = currentEffectiveScale(CGMainDisplayID());
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
@@ -574,7 +579,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         }
         s->_rotationInFlight = NO;
         const bool nextFromUser = s->_rotationQueue.pendingFromUser;
-        const int32_t nextDeg = s->_rotationQueue.take(s->_displayRotDeg, s->_cfg.autoRotateEnable, s->_cfg.rotationLocked);
+        const int32_t nextDeg = s->_rotationQueue.take(s->_displayRotDeg, s->_cfg.autoRotateEnable, s->_cfg.rotationLocked,
+                                                      s->_autoRotateLandscapeOnly);
         if (nextDeg >= 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf setDisplayRotationDeg:nextDeg fromUser:nextFromUser];
@@ -589,16 +595,28 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 }
 
+// After a change of the rotation settings: the display goes where automatic rotation wants it without waiting for a turn.
+- (void)applyAutoRotation {
+    if (!_cfg.autoRotateEnable || _cfg.rotationLocked) return;
+    const int32_t shownDeg = _rotationInFlight ? _rotationTargetDeg : _displayRotDeg;
+    const int32_t targetDeg = opd_panel::autoRotationTargetDeg(_imuOrient, shownDeg, _autoRotateLandscapeOnly);
+    if (targetDeg != shownDeg) [self setDisplayRotationDeg:targetDeg fromUser:NO];
+}
+
 - (void)setAutoRotateEnableValue:(BOOL)v {
     _cfg.autoRotateEnable = v;
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
-    if (v && !_cfg.rotationLocked && _imuOrient >= 0 && _imuOrient <= 3) {
-        int32_t targetDeg = _imuOrient * 90;
-        if (targetDeg != _displayRotDeg) {
-            [self setDisplayRotationDeg:targetDeg fromUser:NO];
-        }
-    }
+    [self applyAutoRotation];
+}
+
+- (void)setAutoRotateLandscapeOnlyValue:(BOOL)v {
+    if (_autoRotateLandscapeOnly == v) return;
+    _autoRotateLandscapeOnly = v;
+    [self saveCfgToMacOSTrackpadPreferences];
+    [self notifyStateChanged];
+    [self syncDisplayStateToUnlockDaemon];
+    [self applyAutoRotation];
 }
 
 - (void)setRotationLockedValue:(BOOL)v {
@@ -609,12 +627,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     if (self.onOrientationHUD) {
         self.onOrientationHUD(_displayRotDeg, v, YES);
     }
-    if (!v && _cfg.autoRotateEnable && _imuOrient >= 0 && _imuOrient <= 3) {
-        int32_t targetDeg = _imuOrient * 90;
-        if (targetDeg != _displayRotDeg) {
-            [self setDisplayRotationDeg:targetDeg fromUser:NO];
-        }
-    }
+    [self applyAutoRotation];
 }
 
 - (void)toggleRotationLock {
@@ -653,6 +666,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         [s pushConfigToKernelWithMode:0];
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
+        s->_autoRotateLandscapeOnly = [s storedAutoRotateLandscapeOnly];
         [s checkKernelOrientAnimated:NO align:YES];
         s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
         [s syncDisplayStateToUnlockDaemon];
@@ -688,11 +702,17 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     BOOL autoRot = _cfg.autoRotateEnable;
     BOOL locked  = _cfg.rotationLocked;
     BOOL dynVol  = _cfg.dynamicVolumeKeys;
+    // The login window's copy only follows this setting, so it leaves the stored one alone.
+    std::string landscapeOnly;
+    if (!isLoginWindowInstance()) {
+        landscapeOnly = std::string(",\"autoRotateLandscapeOnly\":") + (_autoRotateLandscapeOnly ? "true" : "false");
+    }
 
     dispatch_async(_displaySyncQueue, ^{
         std::string req = "{\"cmd\":\"sync_display_state\",\"rotationDeg\":" + std::to_string(rotDeg) +
                           ",\"scaleMilli\":" + std::to_string(scaleMilli) +
                           ",\"autoRotateEnable\":" + (autoRot ? "true" : "false") +
+                          landscapeOnly +
                           ",\"rotationLocked\":" + (locked ? "true" : "false") +
                           ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false") + "}";
         std::string resp;
@@ -953,6 +973,7 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
     in.displayDeg = _displayRotDeg;
     in.autoRotate = _cfg.autoRotateEnable;
     in.locked = _cfg.rotationLocked;
+    in.landscapeOnly = _autoRotateLandscapeOnly;
     in.align = align;
     const opd_panel::ImuRotationPlan plan = opd_panel::planImuRotation(in);
     if (!plan.noteOrient) return;
@@ -1220,6 +1241,20 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     return res;
 }
 
+// The login window's copy has no access to the user's defaults; it takes the setting from what opd-unlockd stored for the
+// desktop. The file is read directly because opd-unlockd may start later than the login window.
+- (BOOL)storedAutoRotateLandscapeOnly {
+    if (!isLoginWindowInstance()) {
+        return readCFBoolPref(CFSTR("AutoRotateLandscapeOnly"), (__bridge CFStringRef)kDomainApp, NO);
+    }
+    NSData *data = [NSData dataWithContentsOfFile:@(opd_unlock::kDisplayStatePath)];
+    opd_unlock::DisplayAlignState saved;
+    if (!data || !opd_unlock::parseDisplayStateJson(std::string((const char *)data.bytes, data.length), saved)) {
+        return _autoRotateLandscapeOnly;
+    }
+    return saved.autoRotateLandscapeOnly;
+}
+
 - (BOOL)loadMacOSTrackpadPreferencesIntoCfg {
     CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSynchronize((__bridge CFStringRef)kDomainMultitouch, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -1266,7 +1301,9 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, YES);
     next.enableThreeFinger         = (next.enableThreeFingerVert || next.enableThreeFingerHoriz);
 
-    BOOL changed = (memcmp(&next, &_cfg, sizeof(next)) != 0);
+    const BOOL landscapeOnly = [self storedAutoRotateLandscapeOnly];
+    BOOL changed = (memcmp(&next, &_cfg, sizeof(next)) != 0) || (landscapeOnly != _autoRotateLandscapeOnly);
+    _autoRotateLandscapeOnly = landscapeOnly;
     _cfg = next;
     return changed;
 }
@@ -1334,6 +1371,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     CFPreferencesSetValue(CFSTR("EdgePalmRejection"), _cfg.enableEdgeFilter ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("AutoRotateEnable"), _cfg.autoRotateEnable ? kCFBooleanTrue : kCFBooleanFalse,
+                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("AutoRotateLandscapeOnly"), _autoRotateLandscapeOnly ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("RotationLocked"), _cfg.rotationLocked ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -1466,6 +1505,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         [self setRotationLockedValue:[val isEqualToString:@"1"]];
     } else if ([action isEqualToString:@"auto_rotate"]) {
         [self setAutoRotateEnableValue:[val isEqualToString:@"1"]];
+    } else if ([action isEqualToString:@"auto_rotate_landscape_only"]) {
+        [self setAutoRotateLandscapeOnlyValue:[val isEqualToString:@"1"]];
     }
     if (self.onControlAction) {
         self.onControlAction(action, val);
@@ -1485,6 +1526,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         @"rotationLocked": @(_cfg.rotationLocked),
         @"rotationDeg": @(_displayRotDeg),
         @"autoRotate": @(_cfg.autoRotateEnable),
+        @"autoRotateLandscapeOnly": @(_autoRotateLandscapeOnly),
         @"alsEnable": @(als),
         @"chargeLimitOn": @(chgOn),
         @"chargeLimitPct": @(chgPct > 0 ? chgPct : 80),

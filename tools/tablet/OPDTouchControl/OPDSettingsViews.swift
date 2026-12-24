@@ -352,6 +352,8 @@ struct OPDDisplaySensorsSettingsView: View {
                 .pickerStyle(.segmented)
 
                 Toggle("IMU 重力自动旋转", isOn: Binding(get: { store.autoRotateEnable }, set: { store.bridge.setAutoRotateEnableValue($0) }))
+                Toggle("仅横屏（自动旋转时不转到竖屏）", isOn: Binding(get: { store.autoRotateLandscapeOnly }, set: { store.bridge.setAutoRotateLandscapeOnlyValue($0) }))
+                    .disabled(!store.autoRotateEnable)
                 Toggle("方向锁定", isOn: Binding(get: { store.rotationLocked }, set: { store.bridge.setRotationLockedValue($0) }))
                 Toggle("动态音量键（随方向自动对齐）", isOn: Binding(get: { store.dynamicVolumeKeys }, set: { store.bridge.setDynamicVolumeKeysValue($0) }))
                 Toggle("旋转过渡动画（淡入淡出）", isOn: Binding(get: { store.rotationAnimation }, set: { store.bridge.setRotationAnimationValue($0) }))

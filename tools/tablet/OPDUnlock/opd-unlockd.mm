@@ -472,6 +472,7 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += ",\"displayRotationDeg\":" + std::to_string(dstPresent ? dst.rotationDeg : 0u);
     resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : 2500u);
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
+    resp += ",\"autoRotateLandscapeOnly\":" + jsonBool(dstPresent && dst.autoRotateLandscapeOnly);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
     resp += idleDisplayFields();
@@ -491,6 +492,7 @@ std::string buildDisplayStateJson() {
     resp += ",\"rotationDeg\":" + std::to_string(present ? dst.rotationDeg : 0u);
     resp += ",\"scaleMilli\":" + std::to_string(present ? dst.scaleMilli : 2500u);
     resp += ",\"autoRotateEnable\":" + jsonBool(present ? dst.autoRotateEnable : true);
+    resp += ",\"autoRotateLandscapeOnly\":" + jsonBool(present && dst.autoRotateLandscapeOnly);
     resp += ",\"rotationLocked\":" + jsonBool(present ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(present ? dst.dynamicVolumeKeys : true);
     resp += "}";
@@ -555,6 +557,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (json_detail::findJsonBool(req, "autoRotateEnable", b)) {
             next.autoRotateEnable = b;
         }
+        if (json_detail::findJsonBool(req, "autoRotateLandscapeOnly", b)) {
+            next.autoRotateLandscapeOnly = b;
+        }
         if (json_detail::findJsonBool(req, "rotationLocked", b)) {
             next.rotationLocked = b;
         }
@@ -568,9 +573,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 return errJson("display_state_save_failed");
             }
             os_log(OS_LOG_DEFAULT,
-                   "[opd-unlockd] sync_display_state rot=%u scale=%u autoRot=%d locked=%d dynVol=%d (pid=%d)",
+                   "[opd-unlockd] sync_display_state rot=%u scale=%u autoRot=%d landscapeOnly=%d locked=%d dynVol=%d (pid=%d)",
                    next.rotationDeg, next.scaleMilli, (int)next.autoRotateEnable,
-                   (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
+                   (int)next.autoRotateLandscapeOnly, (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
         }
         bool wsChanged = false;
         bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged);

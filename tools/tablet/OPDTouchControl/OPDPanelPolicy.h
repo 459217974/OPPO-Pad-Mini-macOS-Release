@@ -21,6 +21,17 @@ struct GestureActionGate {
     }
 };
 
+// The panel is mounted upright: 0 and 180 degrees show a portrait desktop, 90 and 270 a landscape one.
+inline bool isLandscapeDeg(int32_t deg) { return deg == 90 || deg == 270; }
+
+// Where automatic rotation wants the display, given how the tablet is held and what the display shows. Limited to
+// landscape, holding the tablet upright keeps the landscape side in use, and a portrait display turns to 90 degrees.
+inline int32_t autoRotationTargetDeg(int32_t orient, int32_t displayDeg, bool landscapeOnly) {
+    const bool valid = orient >= 0 && orient <= 3;
+    if (valid && (!landscapeOnly || isLandscapeDeg(orient * 90))) return orient * 90;
+    return landscapeOnly && !isLandscapeDeg(displayDeg) ? 90 : displayDeg;
+}
+
 struct ImuRotationInput {
     int32_t  orient = -1;      // 0..3 = quarter turns, anything else = lying flat or unknown
     uint32_t seq = 0u;         // counts orientation changes
@@ -28,6 +39,7 @@ struct ImuRotationInput {
     int32_t  displayDeg = 0;
     bool     autoRotate = false;
     bool     locked = false;
+    bool     landscapeOnly = false;
     bool     align = false;    // at start and when the session comes back: follow the current orientation at once
 };
 
@@ -37,13 +49,18 @@ struct ImuRotationPlan {
 };
 
 // The display follows the tablet when the tablet is turned. Between turns it stays where the user put it by hand.
+// Limited to landscape, a portrait display that the user chose also stays when the tablet is turned upright; it is only
+// corrected on align and on the first orientation, which comes later than the start when the sensors were not ready.
 inline ImuRotationPlan planImuRotation(const ImuRotationInput &in) {
     ImuRotationPlan out;
-    const bool valid = in.orient >= 0 && in.orient <= 3;
-    const bool follow = valid && in.autoRotate && !in.locked && in.orient * 90 != in.displayDeg;
+    const int32_t target = autoRotationTargetDeg(in.orient, in.displayDeg, in.landscapeOnly);
     const bool turned = in.seq != 0u && in.seq != in.lastSeq;
-    out.noteOrient = turned || (in.align && follow);
-    if (out.noteOrient && follow) out.rotateToDeg = in.orient * 90;
+    const bool align = in.align || (turned && in.lastSeq == 0u);
+    const bool heldLandscape = in.orient >= 0 && in.orient <= 3 && isLandscapeDeg(in.orient * 90);
+    const bool follow = in.autoRotate && !in.locked && target != in.displayDeg &&
+                        (!in.landscapeOnly || heldLandscape || align);
+    out.noteOrient = turned || (align && follow);
+    if (out.noteOrient && follow) out.rotateToDeg = target;
     return out;
 }
 
@@ -57,14 +74,14 @@ struct RotationQueue {
         pendingFromUser = fromUser;
     }
 
-    // Returns the rotation to start now, or -1. An automatic one is dropped when automatic rotation has been switched off.
-    int32_t take(int32_t displayDeg, bool autoRotate, bool locked) {
+    // Returns the rotation to start now, or -1. An automatic one is dropped when the settings no longer allow it.
+    int32_t take(int32_t displayDeg, bool autoRotate, bool locked, bool landscapeOnly) {
         const int32_t deg = pendingDeg;
         const bool fromUser = pendingFromUser;
         pendingDeg = -1;
         pendingFromUser = false;
         if (deg < 0 || deg == displayDeg) return -1;
-        return (fromUser || (autoRotate && !locked)) ? deg : -1;
+        return (fromUser || (autoRotate && !locked && (!landscapeOnly || isLandscapeDeg(deg)))) ? deg : -1;
     }
 };
 

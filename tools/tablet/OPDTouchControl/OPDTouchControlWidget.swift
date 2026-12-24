@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Native macOS 27 Control Center Widgets (6 ControlWidget tiles + AppIntents)
+// Native macOS 27 Control Center Widgets (7 ControlWidget tiles + AppIntents)
 // Allows adding frequently used OPD2515 hardware toggles directly into Control Center & Menu Bar.
 
 import AppIntents
@@ -17,6 +17,7 @@ private struct OPDControlStateSnapshot: Codable {
     var rotationLocked: Bool = false
     var rotationDeg: Int = 0
     var autoRotate: Bool = true
+    var autoRotateLandscapeOnly: Bool = false
     var alsEnable: Bool = false
     var chargeLimitOn: Bool = false
     var chargeLimitPct: Int = 80
@@ -237,7 +238,48 @@ struct OPDAutoRotateControlWidget: ControlWidget {
     }
 }
 
-// MARK: - 5. Auto Brightness (ALS)
+// MARK: - 5. Auto Rotate in Landscape Only
+
+@available(macOS 26.0, *)
+struct ToggleOPDLandscapeOnlyIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "切换仅横屏"
+    static var description = IntentDescription("自动旋转时只在两个横屏方向之间切换。")
+
+    @Parameter(title: "仅横屏")
+    var value: Bool
+
+    func perform() async throws -> some IntentResult {
+        let v = value ? "1" : "0"
+        writeControlStateAndPost(mutate: { $0.autoRotateLandscapeOnly = value }, action: "auto_rotate_landscape_only", value: v)
+        return .result()
+    }
+}
+
+@available(macOS 26.0, *)
+struct OPDLandscapeOnlyProvider: ControlValueProvider {
+    var previewValue: Bool { false }
+    func currentValue() async throws -> Bool { readControlState().autoRotateLandscapeOnly }
+}
+
+@available(macOS 26.0, *)
+struct OPDLandscapeOnlyControlWidget: ControlWidget {
+    static let kind: String = "org.unixnu.OPDTouchControl.LandscapeOnlyToggle"
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind, provider: OPDLandscapeOnlyProvider()) { enabled in
+            ControlWidgetToggle("仅横屏", isOn: enabled, action: ToggleOPDLandscapeOnlyIntent()) { isOn in
+                Label(
+                    isOn ? "仅横屏" : "四向旋转",
+                    systemImage: "rectangle.landscape.rotate"
+                )
+            }
+        }
+        .displayName("OPD 仅横屏")
+        .description("自动旋转时只在两个横屏方向之间切换")
+    }
+}
+
+// MARK: - 6. Auto Brightness (ALS)
 
 @available(macOS 26.0, *)
 struct ToggleOPDAutoBrightnessIntent: SetValueIntent {
@@ -278,7 +320,7 @@ struct OPDAutoBrightnessControlWidget: ControlWidget {
     }
 }
 
-// MARK: - 6. 80% Charge Limit
+// MARK: - 7. 80% Charge Limit
 
 @available(macOS 26.0, *)
 struct ToggleOPDChargeLimitIntent: SetValueIntent {
@@ -338,6 +380,7 @@ struct OPDTouchControlWidgetBundle: WidgetBundle {
         OPDKeyboardControlWidget()
         OPDRotationLockControlWidget()
         OPDAutoRotateControlWidget()
+        OPDLandscapeOnlyControlWidget()
         OPDAutoBrightnessControlWidget()
         OPDChargeLimitControlWidget()
     }

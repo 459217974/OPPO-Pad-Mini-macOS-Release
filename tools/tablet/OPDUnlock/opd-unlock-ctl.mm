@@ -154,6 +154,7 @@ int main(int argc, char **argv) {
                "  \"displayRotationDeg\": %u,\n"
                "  \"displayScaleMilli\": %u,\n"
                "  \"autoRotateEnable\": %s,\n"
+               "  \"autoRotateLandscapeOnly\": %s,\n"
                "  \"rotationLocked\": %s,\n"
                "  \"dynamicVolumeKeys\": %s\n"
                "}\n",
@@ -176,6 +177,7 @@ int main(int argc, char **argv) {
                dstPresent ? dst.rotationDeg : 0u,
                dstPresent ? dst.scaleMilli : 2500u,
                (dstPresent ? dst.autoRotateEnable : true) ? "true" : "false",
+               (dstPresent && dst.autoRotateLandscapeOnly) ? "true" : "false",
                (dstPresent ? dst.rotationLocked : false) ? "true" : "false",
                (dstPresent ? dst.dynamicVolumeKeys : true) ? "true" : "false");
         return 0;

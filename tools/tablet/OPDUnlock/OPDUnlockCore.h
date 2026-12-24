@@ -1193,10 +1193,14 @@ inline bool shouldAllowColdBootAutoLogin(bool bootArgEnabled,
 //   - OPDUnlockPlugin.bundle (pre-login / lockscreen SecurityAgentHelper)
 // Policy: lockscreen ALWAYS strictly follows the last desktop orientation
 // (and HiDPI effective scale) from before shutdown or lock.
+// Written by opd-unlockd, readable by root only.
+static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
+
 struct DisplayAlignState {
     uint32_t rotationDeg       = 0u;     // Canonical: 0, 90, 180, 270
     uint32_t scaleMilli        = 2500u;  // Effective HiDPI scale * 1000 (e.g. 2000=2.0x, 2500=2.5x, 2625=2.625x; 0=unspecified)
     bool     autoRotateEnable  = true;
+    bool     autoRotateLandscapeOnly = false; // automatic rotation uses 90 and 270 degrees only
     bool     rotationLocked    = false;
     bool     dynamicVolumeKeys = true;
     bool     hasSaved          = false;  // True once desktop has persisted at least one snapshot
@@ -1316,6 +1320,7 @@ inline bool displayAlignStatesEqual(const DisplayAlignState &a, const DisplayAli
                normalizeDisplayRotationDeg(static_cast<int>(b.rotationDeg)) &&
            clampDisplayScaleMilli(a.scaleMilli) == clampDisplayScaleMilli(b.scaleMilli) &&
            a.autoRotateEnable == b.autoRotateEnable &&
+           a.autoRotateLandscapeOnly == b.autoRotateLandscapeOnly &&
            a.rotationLocked == b.rotationLocked &&
            a.dynamicVolumeKeys == b.dynamicVolumeKeys;
 }
@@ -1326,6 +1331,7 @@ inline std::string serializeDisplayStateJson(const DisplayAlignState &st) {
     out += "  \"rotationDeg\": " + std::to_string(normalizeDisplayRotationDeg(static_cast<int>(st.rotationDeg))) + ",\n";
     out += "  \"scaleMilli\": " + std::to_string(clampDisplayScaleMilli(st.scaleMilli)) + ",\n";
     out += "  \"autoRotateEnable\": " + std::string(st.autoRotateEnable ? "true" : "false") + ",\n";
+    out += "  \"autoRotateLandscapeOnly\": " + std::string(st.autoRotateLandscapeOnly ? "true" : "false") + ",\n";
     out += "  \"rotationLocked\": " + std::string(st.rotationLocked ? "true" : "false") + ",\n";
     out += "  \"dynamicVolumeKeys\": " + std::string(st.dynamicVolumeKeys ? "true" : "false") + "\n";
     out += "}\n";
@@ -1338,14 +1344,16 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
     if (!json_detail::findJsonU64(json, "rotationDeg", rot)) return false;
     uint64_t sc = 2500u;
     (void)json_detail::findJsonU64(json, "scaleMilli", sc);
-    bool autoRot = true, locked = false, dynVol = true;
+    bool autoRot = true, landscapeOnly = false, locked = false, dynVol = true;
     (void)json_detail::findJsonBool(json, "autoRotateEnable", autoRot);
+    (void)json_detail::findJsonBool(json, "autoRotateLandscapeOnly", landscapeOnly);
     (void)json_detail::findJsonBool(json, "rotationLocked", locked);
     (void)json_detail::findJsonBool(json, "dynamicVolumeKeys", dynVol);
 
     out.rotationDeg       = normalizeDisplayRotationDeg(static_cast<int>(rot));
     out.scaleMilli        = clampDisplayScaleMilli(static_cast<uint32_t>(sc));
     out.autoRotateEnable  = autoRot;
+    out.autoRotateLandscapeOnly = landscapeOnly;
     out.rotationLocked    = locked;
     out.dynamicVolumeKeys = dynVol;
     out.hasSaved          = true;

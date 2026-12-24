@@ -54,6 +54,7 @@ final class TouchControlStore: ObservableObject {
 
     @Published var displayRotationDeg: Int32 = 0
     @Published var autoRotateEnable: Bool = true
+    @Published var autoRotateLandscapeOnly: Bool = false
     @Published var rotationLocked: Bool = false
     @Published var dynamicVolumeKeys: Bool = true
     @Published var rotationAnimation: Bool = true
@@ -167,6 +168,7 @@ final class TouchControlStore: ObservableObject {
         fourFingerSingleTapToggle = bridge.fourFingerSingleTapToggle
         displayRotationDeg = bridge.displayRotationDeg
         autoRotateEnable = bridge.autoRotateEnable
+        autoRotateLandscapeOnly = bridge.autoRotateLandscapeOnly
         rotationLocked = bridge.rotationLocked
         dynamicVolumeKeys = bridge.dynamicVolumeKeys
         rotationAnimation = bridge.rotationAnimation

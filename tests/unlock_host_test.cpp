@@ -571,6 +571,13 @@ static void testDisplayOrientationAlignment() {
     CHECK(parsed.hasSaved && parsed.rotationDeg == 180u && parsed.scaleMilli == 2500u &&
           !parsed.autoRotateEnable && !parsed.rotationLocked && parsed.dynamicVolumeKeys,
           "all display_state fields preserved");
+    CHECK(!parsed.autoRotateLandscapeOnly, "landscape only is off by default");
+    saved.autoRotateLandscapeOnly = true;
+    CHECK(!displayAlignStatesEqual(saved, parsed), "a change of landscape only is saved");
+    CHECK(parseDisplayStateJson(serializeDisplayStateJson(saved), parsed) && parsed.autoRotateLandscapeOnly,
+          "landscape only preserved");
+    CHECK(parseDisplayStateJson("{\"rotationDeg\":90,\"autoRotateEnable\":true}", parsed) &&
+          !parsed.autoRotateLandscapeOnly, "a file without the field reads as off");
 
     DisplayAlignState bad;
     CHECK(!parseDisplayStateJson("", bad) && !bad.hasSaved, "empty display json rejected");

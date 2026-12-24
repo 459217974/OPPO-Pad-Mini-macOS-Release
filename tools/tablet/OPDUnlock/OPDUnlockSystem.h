@@ -45,7 +45,7 @@ static constexpr const char *kBaseDir         = "/Library/Application Support/or
 static constexpr const char *kBackupDir       = "/Library/Application Support/org.unixnu.OPDUnlock/backup";
 static constexpr const char *kVaultPath       = "/Library/Application Support/org.unixnu.OPDUnlock/vault.json";
 static constexpr const char *kLockoutPath     = "/Library/Application Support/org.unixnu.OPDUnlock/lockout.json";
-static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
+using opd_unlock::kDisplayStatePath;
 static constexpr const char *kPowerPrefsPath  = "/Library/Application Support/org.unixnu.OPDUnlock/power_prefs.json";
 static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_press";
 static constexpr const char *kAutoBrightnessSysctl = "kern.opd2515.als_enable";
