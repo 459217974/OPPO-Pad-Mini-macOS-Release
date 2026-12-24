@@ -18,6 +18,7 @@ struct PanelCoreSwiftTest {
         testKernelSwitchPlan()
         testChargeLimitPct()
         testOrientationHUD()
+        testUnlock()
         if failures > 0 {
             fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
             exit(1)
@@ -56,5 +57,19 @@ struct PanelCoreSwiftTest {
             let on = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: true, lockToggleOnly: lockOnly)
             check(!on.contains("未开启"), "automatic rotation on")
         }
+    }
+
+    static func testUnlock() {
+        let known: (String) -> Bool = { ["anna", "ben"].contains($0) }
+        check(opdUnlockAccount(reported: "macos", vaultPresent: false, exists: known, current: "anna") == "anna",
+              "placeholder name without a stored PIN")
+        check(opdUnlockAccount(reported: "macos", vaultPresent: true, exists: known, current: "anna") == "anna",
+              "stored name from before the account was renamed")
+        check(opdUnlockAccount(reported: "ben", vaultPresent: true, exists: known, current: "anna") == "ben",
+              "stored account that exists")
+        check(opdUnlockErrorText(error: "enable_authdb_failed", detail: "Missing backup").contains("Missing backup"),
+              "the cause is shown")
+        check(opdUnlockErrorText(error: "vault_missing", detail: nil) == "请先设置 PIN 或手势", "no PIN yet")
+        check(opdUnlockErrorText(error: nil, detail: nil).contains("未响应"), "no answer")
     }
 }

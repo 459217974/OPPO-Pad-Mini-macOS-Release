@@ -56,3 +56,31 @@ func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lo
     if locked { return "方向已锁定 · 音量键已同步" }
     return autoRotate ? "自动旋转开启 · 触控与音量已对齐" : "自动旋转未开启 · 触控与音量已对齐"
 }
+
+// MARK: - Touch unlock
+
+/// The account whose password unlocks the stored PIN. Without a stored PIN the service answers with a placeholder name,
+/// and a stored name stops existing when the account is renamed; the panel then uses the account it runs under.
+func opdUnlockAccount(reported: String?, vaultPresent: Bool, exists: (String) -> Bool, current: String) -> String {
+    guard vaultPresent, let reported, !reported.isEmpty, exists(reported) else { return current }
+    return reported
+}
+
+/// `error` is nil when opd-unlockd did not answer.
+func opdUnlockErrorText(error: String?, detail: String?) -> String {
+    let text: String
+    switch error {
+    case nil: return "后台服务 opd-unlockd 未响应"
+    case "invalid_macos_password": return "系统登录密码不正确"
+    case "vault_missing": return "请先设置 PIN 或手势"
+    case "vault_save_failed": text = "无法写入解锁数据"
+    case "invalid_pin_format": return "PIN 需为 4–8 位纯数字"
+    case "invalid_pattern_format": return "手势至少需连接 4 个节点"
+    case "enable_authdb_failed": text = "无法修改系统登录设置"
+    case "disable_authdb_failed": text = "无法还原系统登录设置"
+    case "unauthorized": return "后台服务拒绝了这个请求"
+    case let other?: text = other
+    }
+    guard let detail, !detail.isEmpty else { return text }
+    return "\(text)（\(detail)）"
+}
