@@ -696,13 +696,13 @@ void testEndOfCharge() {
         s.poll(100u);
         assert(s.off <= 4u && s.on == 0u);
     }
-    { // A limit without effect: 80 mV at most, then charging stops. Without the other driver the table value is the start.
+    { // A limit without effect: 48 mV at most, then charging stops. Without the other driver the table value is the start.
         SwitchSim s;
         s.in.vbatMv = 4505;
-        s.poll(30u);
-        assert(s.fv == 4410 && s.off == 0u);
+        s.poll(18u);
+        assert(s.fv == 4442 && s.off == 0u);
         s.poll(3u);
-        assert(s.off == 1u && s.st.stop == kStopOver && s.fv == 4410);
+        assert(s.off == 1u && s.st.stop == kStopOver && s.fv == 4442);
         s.poll();
         assert(s.fv == 4490);
     }
@@ -746,6 +746,38 @@ void testEndOfCharge() {
         s.poll(20u);
         assert(s.fvWrites == 3u && s.fv == 4482);
     }
+    for (const int32_t t : { 0, 2500, 3500, 4500 }) assert(chargeMv(t) - kFvTrimMaxMv > fullMv(t));
+    { // Too high while the limit is refused: one step only, and charging stops in the end.
+        SwitchSim s;
+        s.in.vbatMv = 4502;
+        s.fvRes = 5;
+        s.poll(20u);
+        assert(s.st.fvTrimMv == 8 && s.fv == 4510 && s.off == 0u);
+        s.fvRes = 0;
+        s.poll(8u);
+        assert(s.fv <= 4482 && s.fv >= 4474);
+        SwitchSim n;
+        n.in.vbatMv = 4502;
+        n.fvRes = 5;
+        n.poll(32u);
+        assert(n.off == 0u && n.st.fvTrimMv == 8);
+        n.poll();
+        assert(n.off == 1u && n.st.stop == kStopOver);
+    }
+    { // Another temperature range starts from its table value.
+        SwitchSim s;
+        s.in.tempCentiC = 3600;
+        s.in.vbatMv = 4485;
+        s.poll(9u);
+        assert(s.fv == 4446 && s.st.fvTrimMv == 24);
+        s.in.vbatMv = 4430;
+        s.in.tempCentiC = 3400;
+        s.poll();
+        assert(s.fv == 4446);
+        s.in.tempCentiC = 2500;
+        s.poll();
+        assert(s.fv == 4490 && s.st.fvTrimMv == 0 && s.off == 0u);
+    }
     const struct { int32_t mv, ma; bool inputValid; int32_t inputMa, limitMa; unsigned polls; bool full; } f[] = {
         { 4441, 401, true, 1599, 2000, 5u, false }, { 4441, 401, true, 1599, 2000, 6u, true },
         { 4441, 1, true, 100, 2000, 6u, true }, { 4440, 401, true, 900, 2000, 100u, false },
@@ -765,6 +797,17 @@ void testEndOfCharge() {
         s.in.inputLimitMa = r.limitMa;
         s.poll(r.polls);
         assert((s.st.stop == kStopFull) == r.full && s.off == (r.full ? 1u : 0u));
+    }
+    { // One sample in between that is not small starts the count again.
+        SwitchSim s;
+        s.in.vbatMv = 4441;
+        for (const int32_t ma : { 300, 500, 300 }) {
+            s.in.ibatMa = ma;
+            s.poll(ma == 500 ? 1u : 5u);
+        }
+        assert(s.off == 0u);
+        s.poll();
+        assert(s.off == 1u && s.st.stop == kStopFull);
     }
     for (unsigned i = 0; i < 4u; ++i) { // The charge limit, `batt suspend`, a stop for the heat and a session keep it out.
         SwitchSim s;
@@ -787,7 +830,8 @@ void testShownSoc() {
         return shownSocEval(s, powered, stopped, pct, ms);
     };
     assert(at(true, false, 96u) == 96u && at(true, true, 96u) == 96u && !s.full);
-    assert(at(true, false, 99u) == 99u && at(true, true, 97u) == 100u && s.full);
+    assert(at(true, false, 97u) == 97u);
+    for (const uint32_t want : { 97u, 97u, 98u, 98u, 99u, 99u, 100u }) assert(at(true, true, 97u) == want && s.full); // 1% every 10 s
     for (uint32_t p = 97u; p >= 90u; --p) assert(at(true, p % 2u != 0u, p) == 100u); // charging again in between
     uint32_t last = 100u;
     for (unsigned i = 0; i < 80u; ++i) { // unplugged: 1% every 30 s down to the gauge
@@ -796,7 +840,8 @@ void testShownSoc() {
         last = now;
     }
     assert(last == 94u && at(false, false, 80u) == 80u && at(true, false, 98u) == 98u);
-    assert(at(true, true, 98u) == 100u && at(true, false, 89u) == 100u && !s.full); // a load the charger cannot carry
+    for (unsigned i = 0; i < 5u; ++i) (void)at(true, true, 98u);
+    assert(s.pct == 100u && at(true, false, 89u) == 100u && !s.full); // a load the charger cannot carry
     ms += 3600000u;
     assert(at(true, false, 85u) == 85u); // after a sleep
 }

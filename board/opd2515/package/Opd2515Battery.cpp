@@ -970,7 +970,7 @@ struct Opd2515Battery : BatteryPollFixture {
         const bool powered  = !ownBus && (ext || !has(10)) && __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) == 0u;
         const uint32_t shown = has(2) ? opd2515_aux::shownSocEval(shownSoc, powered, chgSw.stop != opd2515_aux::kStopNone,
                                                                  static_cast<uint32_t>(pct), sleepClockMs())
-                                      : shownSoc.full ? 100u : static_cast<uint32_t>(pct);
+                                      : shownSoc.pct != 0u ? shownSoc.pct : static_cast<uint32_t>(pct);
         const bool full     = shownSoc.full || (has(0) && vals[0] == 4);
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging

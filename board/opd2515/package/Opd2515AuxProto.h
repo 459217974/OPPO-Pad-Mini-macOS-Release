@@ -180,7 +180,8 @@ static inline int32_t switchBandTemp(int32_t last, int32_t centiC) {
 // row; asleep a sample comes about every 30 s and fewer are needed.
 constexpr uint32_t kSoccpPropFvMv      = 104u;    // mV, write only: reads 0
 constexpr int32_t  kFvTrimStepMv       = 8;       // sw-over-fv-dec-mv
-constexpr int32_t  kFvTrimMaxMv        = 80;
+constexpr int32_t  kFvTrimMaxMv        = 48;      // chargeMv() less this is still above fullMv(): a full battery is found out
+constexpr uint8_t  kFvRefusedSamples   = 30u;     // too high for this long while the firmware does not take the limit
 constexpr int32_t  kFvHardMv           = 18;      // hw-fv-inc-mv
 constexpr int32_t  kFullMa             = 401;     // iterm-ma
 constexpr uint32_t kFvRefusedMs        = 60000u;
@@ -362,10 +363,14 @@ static inline int32_t chargeSwitchFvMv(const ChargeSwitchState &st) {
     return (st.fvBaseMv > 0 && st.fvBaseMv < mv ? st.fvBaseMv : mv) - st.fvTrimMv;
 }
 
+// Whether the firmware has another voltage limit than the one wanted. Without a wish it keeps its own.
+static inline bool chargeSwitchFvPending(const ChargeSwitchState &st) {
+    return chargeSwitchFvMv(st) != st.fvSentMv && (st.fvBaseMv != 0 || st.fvTrimMv != 0 || st.fvSentMv != 0);
+}
+
 // Whether the voltage limit has to be written. A short reply does not name its property, so it waits for the one to prop 70.
 static inline bool chargeSwitchFvDue(const ChargeSwitchState &st, bool fastCharging, uint64_t nowMs) {
-    return !fastCharging && !st.writing && nowMs >= st.fvNextMs && chargeSwitchFvMv(st) != st.fvSentMv &&
-           (st.fvBaseMv != 0 || st.fvTrimMv != 0 || st.fvSentMv != 0);
+    return !fastCharging && !st.writing && nowMs >= st.fvNextMs && chargeSwitchFvPending(st);
 }
 
 static inline void chargeSwitchFvRefused(ChargeSwitchState &st, uint64_t nowMs) {
@@ -403,6 +408,9 @@ static inline void chargeSwitchEnd(ChargeSwitchState &st, const ChargeSwitchInpu
         st.stop = kStopOver;
     } else if (full && st.fullCount >= (in.ibatMa > 0 ? need.full : need.idle)) {
         st.stop = kStopFull;
+    } else if (over && chargeSwitchFvPending(st)) {
+        // A step that is not in effect yet must not be followed by the next one.
+        if (st.overCount >= kFvRefusedSamples) st.stop = kStopOver;
     } else if (over && st.overCount >= need.over) {
         st.overCount = 0u;
         if (st.fvTrimMv < kFvTrimMaxMv) st.fvTrimMv += kFvTrimStepMv;
@@ -421,6 +429,7 @@ static inline ChargeSwitchAction chargeSwitchEval(ChargeSwitchState &st, const C
         st.nextReadMs = 0u;
         st.fvTrimMv = st.port = 0;
     }
+    const int32_t tableMv = chargeMv(st.bandCentiC);
     if (in.tempValid) st.bandCentiC = switchBandTemp(st.bandCentiC, in.tempCentiC);
     else if (!st.tempLost) st.tempLostMs = nowMs;
     st.tempLost = !in.tempValid;
@@ -433,8 +442,8 @@ static inline ChargeSwitchAction chargeSwitchEval(ChargeSwitchState &st, const C
         st.stopLow = low && nowMs - st.stopLowSinceMs < kSwitchLowMs;
         if (low && !st.stopLow) st.stop = kStopNone;
     }
-    // The limit goes up again only once charging is off.
-    if (in.fastCharging || (st.port != 0 && in.port != 0 && in.port != st.port) ||
+    // Within one temperature range the limit goes up again only once charging is off.
+    if (in.fastCharging || chargeMv(st.bandCentiC) != tableMv || (st.port != 0 && in.port != 0 && in.port != st.port) ||
         (st.stop != kStopNone && st.confirmed && !st.target)) st.fvTrimMv = 0;
     if (st.plugged && in.port != 0) st.port = in.port;
     chargeSwitchEnd(st, in, nowMs);
@@ -488,11 +497,12 @@ static inline bool chargeSwitchSleepDue(const ChargeSwitchState &st, uint64_t no
 // by a few percent before charging starts again, and a load the charger cannot carry may take it further down.
 constexpr uint32_t kShownFullPct     = 97u;
 constexpr uint32_t kShownFullKeepPct = 90u;
-constexpr uint32_t kShownStepMs      = 30000u; // back to the gauge by 1% at a time
+constexpr uint32_t kShownUpMs        = 10000u; // up to 100 by 1% at a time
+constexpr uint32_t kShownDownMs      = 30000u; // back to the gauge by 1% at a time
 
 struct ShownSoc {
     bool     full;
-    bool     falling;
+    bool     moving;
     uint32_t pct;            // 0 = nothing shown yet
     uint64_t stepMs;
 };
@@ -501,18 +511,18 @@ static inline uint32_t shownSocEval(ShownSoc &s, bool powered, bool stopped, uin
     const bool was = s.full;
     if (!powered || gaugePct < kShownFullKeepPct) s.full = false;
     else if (stopped && gaugePct >= kShownFullPct) s.full = true;
-    if (s.full) return s.pct = 100u;
-    if (was) {
-        s.falling = true;
+    if (s.full != was) {
+        s.moving = s.pct != 0u;
         s.stepMs = nowMs;
     }
-    if (s.falling) {
-        const uint64_t steps = (nowMs - s.stepMs) / kShownStepMs;
-        s.stepMs += steps * kShownStepMs;
-        s.falling = s.pct > gaugePct + steps;
-        if (s.falling) return s.pct -= static_cast<uint32_t>(steps);
+    if (s.moving) {
+        const uint32_t stepMs = s.full ? kShownUpMs : kShownDownMs;
+        const uint64_t steps = (nowMs - s.stepMs) / stepMs;
+        s.stepMs += steps * stepMs;
+        s.moving = s.full ? s.pct + steps < 100u : s.pct > gaugePct + steps;
+        if (s.moving) return s.pct = static_cast<uint32_t>(s.full ? s.pct + steps : s.pct - steps);
     }
-    return s.pct = gaugePct;
+    return s.pct = s.full ? 100u : gaugePct;
 }
 
 // ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----
