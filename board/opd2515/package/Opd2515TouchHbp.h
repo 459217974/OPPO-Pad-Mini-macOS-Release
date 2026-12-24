@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "Opd2515KbdProto.h"
 #include "Opd2515TouchProto.h"
 
 namespace opd2515_touch {
@@ -48,7 +49,8 @@ struct HbpConfig {
     bool     palmRejectEnable;  // enable multi-feature palm + satellite rejection
     bool     edgeGuardEnable;   // enable per-contact logical L/R bezel guard band
     int32_t  edgeMarginPx;      // logical L/R bezel width in px (default 56 px ~= 4.0 mm)
-    int32_t  edgeUnlockPx;      // inward displacement to promote EdgeGuard -> Finger (default 44 px)
+    int32_t  edgeUnlockPx;      // displacement to promote EdgeGuard -> Finger (default 44 px): inward at any time,
+                                // along the bezel only for a compact tip within edgeTapMaxMs of touch-down
     int32_t  edgeCornerTopPx;   // top menu bar corner exemption height (default 140 px ~= 10 mm)
     int32_t  edgeCornerBotPx;   // bottom keyboard/dock corner exemption height (default 170 px ~= 12 mm)
     uint32_t edgeTapMaxMs;      // max duration for mid-edge deferred quick-tap replay (default 220 ms)
@@ -65,6 +67,8 @@ struct HbpConfig {
     bool     swapXY;
     bool     flipX;
     bool     flipY;
+    opd2515_kbd::KbdDirectRect directRects[2]; // on-screen keyboard zones in panel px; a compact tip landing in one
+                                               // skips the bezel guard (all zero = none)
     bool     zInstabilityGuard; // damp 1-Euro alpha on rapid Z rise/drop to stop tip-roll drift
 };
 
@@ -79,7 +83,7 @@ inline HbpConfig defaultHbpConfig() {
     c.palmRejectEnable  = true;
     c.edgeGuardEnable   = true;
     c.edgeMarginPx      = 56;   // ~4.0 mm (balances 8.8" macOS narrow-bezel UI & grip rejection)
-    c.edgeUnlockPx      = 44;   // ~3.2 mm inward swipe promotes to Finger
+    c.edgeUnlockPx      = 44;   // ~3.2 mm swipe promotes to Finger
     c.edgeCornerTopPx   = 140;  // ~10.0 mm top menu bar (Apple logo / clock / Control Center)
     c.edgeCornerBotPx   = 170;  // ~12.2 mm bottom corners (virtual keyboard dismiss / Dock)
     c.edgeTapMaxMs      = 220u; // quick tap <= 220 ms replays on lift; sustained grip > 220 ms drops
@@ -165,6 +169,7 @@ struct HbpStats {
     uint32_t edgeGuardDrops;
     uint32_t edgeGuardPromotes;
     uint32_t edgeCornerPasses;
+    uint32_t edgeDirectPasses;
     uint32_t edgeTapReplays;
     uint32_t singleCancels;
     uint32_t zInstabilityClamps;
@@ -1042,7 +1047,14 @@ inline void processHbpFrame(
                                      (sl.downLogY > (logMaxY - st.cfg.edgeCornerBotPx));
             const bool isCompactTip = (bl.areaTaxels <= 12u) && (bl.aspectQ8 < 420);
             if (isNew && (inLeftEdge || inRightEdge)) {
-                if (inCornerUi && isCompactTip) {
+                const bool onKeyboard = opd2515_kbd::directRectContains(st.cfg.directRects[0], bl.px, bl.py) ||
+                                        opd2515_kbd::directRectContains(st.cfg.directRects[1], bl.px, bl.py);
+                if (onKeyboard && isCompactTip) {
+                    // Keys are held on purpose (Backspace repeat, Shift) and often pressed longer than
+                    // edgeTapMaxMs, so a compact tip on the on-screen keyboard is a finger from touch-down.
+                    sl.role = kRoleFinger;
+                    st.stats.edgeDirectPasses++;
+                } else if (inCornerUi && isCompactTip) {
                     // Exempt compact fingertip taps in the 4 UI corners (Apple logo, menu bar
                     // clock/CC, virtual keyboard dismiss, Dock) while still blocking palms!
                     sl.role = kRoleFinger;
@@ -1053,9 +1065,13 @@ inline void processHbpFrame(
                 }
             } else if (sl.role == kRoleEdgeGuard) {
                 const int32_t inward = inLeftEdge ? (lx - sl.downLogX) : (sl.downLogX - lx);
-                // Promote ONLY if this specific contact moves decisively inward (never because
-                // a second finger landed in the center of the screen!)
-                if (inward >= st.cfg.edgeUnlockPx) {
+                const int32_t along = (ly > sl.downLogY) ? (ly - sl.downLogY) : (sl.downLogY - ly);
+                // Promote ONLY if this specific contact moves decisively (never because a second finger
+                // landed in the center of the screen!). A resting grip can slip along the bezel, so travel
+                // along it (scroll bar drag) counts only while the contact could still be a tap.
+                const bool edgeDrag = isCompactTip && along >= st.cfg.edgeUnlockPx &&
+                                      (nowMs - sl.downMs) <= st.cfg.edgeTapMaxMs;
+                if (inward >= st.cfg.edgeUnlockPx || edgeDrag) {
                     sl.role = kRoleFinger;
                     sl.stableFrames = 2u;
                     st.stats.edgeGuardPromotes++;

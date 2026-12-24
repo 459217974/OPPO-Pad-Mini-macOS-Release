@@ -40,6 +40,7 @@ extern "C" {
 
 extern "C" {
 void opd2515_touch_hid_start(void);
+void opd2515_kbd_get_direct_rects(uint64_t *primary, uint64_t *secondary);
 void opd2515_touch_hid_set_mode(uint32_t mode); // 1=touch, 2=mouse, 3=both, 4=trackpad
 uint32_t opd2515_touch_hid_get_mode(void);
 void opd2515_touch_hid_tick(void);
@@ -1133,9 +1134,9 @@ static int opd2515TouchUsbconCmd(const char *line) {
         }
         const auto &st = gSession->hbp.stats;
         sm8845_usbcon_printf(
-            "\r\n[touch] hbp frames=%u rawPk=%u merged=%u palm=%u sat=%u edgeDrop=%u edgePromo=%u cornerPass=%u edgeTap=%u cancel=%u zClamp=%u rot=%u edgePx=%u\r\n",
+            "\r\n[touch] hbp frames=%u rawPk=%u merged=%u palm=%u sat=%u edgeDrop=%u edgePromo=%u cornerPass=%u kbdPass=%u edgeTap=%u cancel=%u zClamp=%u rot=%u edgePx=%u\r\n",
             st.frames, st.peaksRaw, st.peaksMerged, st.palmRejects, st.palmSatRejects,
-            st.edgeGuardDrops, st.edgeGuardPromotes, st.edgeCornerPasses, st.edgeTapReplays,
+            st.edgeGuardDrops, st.edgeGuardPromotes, st.edgeCornerPasses, st.edgeDirectPasses, st.edgeTapReplays,
             st.singleCancels, st.zInstabilityClamps,
             __atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gEdgeMarginPx, __ATOMIC_ACQUIRE));
@@ -1801,6 +1802,10 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
     s->hbp.cfg.edgeMarginPx = static_cast<int32_t>(__atomic_load_n(&gEdgeMarginPx, __ATOMIC_ACQUIRE));
     s->hbp.cfg.edgeGuardEnable = (s->hbp.cfg.edgeMarginPx > 0);
     s->hbp.cfg.displayRotation = static_cast<uint8_t>(__atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE) & 3u);
+    uint64_t rect1 = 0ULL, rect2 = 0ULL;
+    opd2515_kbd_get_direct_rects(&rect1, &rect2);
+    s->hbp.cfg.directRects[0] = opd2515_kbd::unpackDirectRect(rect1);
+    s->hbp.cfg.directRects[1] = opd2515_kbd::unpackDirectRect(rect2);
     s->hbp.cfg.layout = static_cast<uint8_t>(gLayout ? 1u : 0u);
     s->hbp.cfg.swapXY = (gSwapXY != 0u);
     s->hbp.cfg.flipX = (gFlipX != 0u);

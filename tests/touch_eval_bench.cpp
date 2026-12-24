@@ -17,6 +17,7 @@
 #include "Opd2515TouchHbp.h"
 #include "Opd2515TouchGesture.h"
 
+#include <initializer_list>
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -1047,6 +1048,114 @@ static int replayRecordedFile(const char *path) {
     return 0;
 }
 
+// One contact near the logical left or right bezel, held for `frames` * 14 ms. `along` moves it down the bezel by
+// that many px per frame; `growMm` > 0 stretches it along the bezel from the second frame on.
+struct EdgeHold {
+    double lx, ly, acrossMm, alongMm;
+    int    frames;
+    double along = 0.0;
+    double growMm = 0.0;
+};
+
+struct EdgeHoldResult {
+    uint32_t firstDownMs; // 0xffffffff when the contact never reported before its lift
+    uint32_t clicks, downs, normalUps, cancels;
+    uint32_t activeAfterLift;
+};
+
+static EdgeHoldResult runEdgeHold(NewPipeline &p, uint8_t rot, const opd2515_kbd::KbdDirectRect &rect, bool secondary,
+                                  const EdgeHold &h) {
+    p.init(rot);
+    p.hbp.cfg.directRects[secondary ? 1 : 0] = rect;
+    Rng rng;
+    int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+    EdgeHoldResult r = {};
+    r.firstDownMs = 0xffffffffu;
+    const uint32_t t0 = 20000u;
+    for (int f = 0; f < h.frames; ++f) {
+        int32_t px = 0, py = 0;
+        logicalToPhysPx(static_cast<int32_t>(h.lx), static_cast<int32_t>(h.ly + h.along * f), rot, px, py);
+        const double alongMm = (f > 0 && h.growMm > 0.0) ? h.growMm : h.alongMm;
+        SimMatrix sm; sm.clear();
+        const bool swapped = (rot & 1u) != 0u;
+        sm.addBlobPx(px, py, 240.0, swapped ? alongMm : h.acrossMm, swapped ? h.acrossMm : alongMm);
+        sm.addNoise(rng, 12, 12, 4);
+        const uint32_t t = t0 + static_cast<uint32_t>(f) * 14u;
+        if (p.step(sm, t, ox, oy, oid) > 0u && r.firstDownMs == 0xffffffffu) r.firstDownMs = t - t0;
+    }
+    SimMatrix empty; empty.clear();
+    for (int f = 0; f < 3; ++f) p.step(empty, t0 + static_cast<uint32_t>(h.frames + f) * 14u, ox, oy, oid);
+    r.clicks = p.obs.completedClicks;
+    r.downs = p.obs.downs;
+    r.normalUps = p.obs.normalUps;
+    r.cancels = p.obs.cancelledTouches;
+    r.activeAfterLift = p.obs.activeNow;
+    return r;
+}
+
+static void assertEdgeHoldRules() {
+    auto *p = new NewPipeline();
+    uint32_t flattenCancels = 0u, keyPresses = 0u, keysTyped = 0u;
+    const opd2515_kbd::KbdDirectRect none = {};
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        int32_t maxX = 0, maxY = 0;
+        logicalBoundsForRotation(rot, maxX, maxY);
+        // Docked keyboard: bottom third of the screen, a few px inside the bezel.
+        const opd2515_kbd::KbdDirectRect kbd = opd2515_kbd::logicalRectToSensorRect({ 0.009, 0.66, 0.991, 0.99 }, rot * 90);
+        const double keyY = maxY * 0.75;
+        const double midY = maxY * 0.40;
+        for (int side = 0; side < 2; ++side) {
+            const double lx = side == 0 ? 32.0 : maxX - 32.0;
+
+            // Keys at the bezel report on the first frame and type once, whatever the press length. The bezel cuts
+            // the contact, so sensor noise can still make a round tip look long at a few landing points.
+            for (int inset = 28; inset <= 48; inset += 4) {
+                for (int frames : { 5, 24, 72 }) {
+                    const double x = side == 0 ? inset : maxX - inset;
+                    const EdgeHoldResult k = runEdgeHold(*p, rot, kbd, (inset & 4) != 0, { x, keyY, 9.0, 9.0, frames });
+                    assert(k.downs <= 1u && k.clicks == k.downs && k.cancels == 0u && k.activeAfterLift == 0u);
+                    keyPresses++;
+                    if (k.firstDownMs == 0u && k.clicks == 1u) keysTyped++;
+                }
+            }
+            // The same hold is a grip above the keyboard and with the keyboard hidden.
+            assert(runEdgeHold(*p, rot, kbd, false, { lx, midY, 9.0, 9.0, 72 }).downs == 0u);
+            assert(runEdgeHold(*p, rot, none, false, { lx, keyY, 9.0, 9.0, 72 }).downs == 0u);
+
+            // A gripping thumb held long stays silent on the keyboard and above it, still or slipping.
+            for (double y : { keyY, midY }) {
+                for (double along : { 0.0, 6.0 }) {
+                    assert(runEdgeHold(*p, rot, kbd, false, { lx, y, 9.0, 28.0, 72, along }).downs == 0u);
+                }
+            }
+            // A thumb of 22 mm is no palm by size. Its shape alone keeps it out.
+            assert(runEdgeHold(*p, rot, kbd, false, { lx, keyY, 9.0, 22.0, 72 }).downs == 0u);
+            assert(p->hbp.stats.palmRejects == 0u && p->hbp.stats.edgeGuardDrops == 1u);
+            assert(runEdgeHold(*p, rot, kbd, false, { lx, midY, 9.0, 22.0, 72, 6.0 }).downs == 0u);
+
+            // A thumb that lands on its tip and then flattens is cancelled, never lifted as a key press.
+            const EdgeHoldResult f = runEdgeHold(*p, rot, kbd, false, { lx, keyY, 9.0, 9.0, 72, 0.0, 28.0 });
+            assert(f.clicks == 0u && f.normalUps == 0u && f.cancels == f.downs && f.activeAfterLift == 0u);
+            flattenCancels += f.cancels;
+
+            // Dragging along the bezel at once (scroll bar) reports; a slow slip does not.
+            const EdgeHoldResult d = runEdgeHold(*p, rot, none, false, { lx, midY, 9.0, 9.0, 40, 8.0 });
+            assert(d.firstDownMs <= 220u && d.downs == 1u && d.normalUps == 1u && d.cancels == 0u);
+            assert(runEdgeHold(*p, rot, none, false, { lx, midY, 9.0, 9.0, 72, 2.0 }).downs == 0u);
+        }
+        // Away from the bezels the keyboard zone changes nothing.
+        for (const opd2515_kbd::KbdDirectRect &r : { none, kbd }) {
+            const EdgeHoldResult c = runEdgeHold(*p, rot, r, false, { maxX * 0.5, keyY, 9.0, 9.0, 72 });
+            assert(c.firstDownMs == 0u && c.clicks == 1u);
+            assert(p->hbp.stats.edgeDirectPasses == 0u);
+        }
+    }
+    assert(flattenCancels > 0u);
+    assert(keysTyped * 100u >= keyPresses * 95u);
+    printf("PASS: edge hold rules (%u/%u bezel key presses typed)\n", keysTyped, keyPresses);
+    delete p;
+}
+
 static void assertStrictProductionGates(const BenchMetrics &m) {
     assert(m.close2fRecallPct == 100);
     assert(m.minSeparableMm <= 11.0);
@@ -1101,6 +1210,7 @@ int main(int argc, char **argv) {
     }
 
     assertStrictProductionGates(newM);
+    assertEdgeHoldRules();
     printf("PASS: touch_eval_bench (16/16 physics & A/B suites: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
            computeScore(newM), newM.minSeparableMm, newM.multi5fRecallPct,
            newM.palmSpuriousClicks, newM.palmCancelCount, newM.grip4RotPassPct,

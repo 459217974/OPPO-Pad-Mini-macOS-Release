@@ -331,6 +331,12 @@ static volatile uint64_t gKbdActiveKeysPacked  = 0;
 static volatile uint64_t gKbdDirectRectPacked  = 0;
 static volatile uint64_t gKbdDirectRect2Packed = 0;
 
+// On-screen keyboard zones for the touch driver's bezel guard, packed as in packDirectRect (0 = none).
+extern "C" void opd2515_kbd_get_direct_rects(uint64_t *primary, uint64_t *secondary) {
+    *primary = __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE);
+    *secondary = __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE);
+}
+
 // Forward declarations for async keyboard / mode notifications via kbdWorkerThread
 static bool kbdEnqueue(uint8_t type, uint8_t mods, uint16_t usage);
 static bool kbdEnqueue6(uint8_t mods, const uint8_t keys[opd2515_kbd::kKbdMaxKeys]);
