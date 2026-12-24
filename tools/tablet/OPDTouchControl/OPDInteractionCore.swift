@@ -262,6 +262,9 @@ public func opdShouldMonitorSecondaryOverflow(
 ///      owning parent window's `AXPosition` (and optionally narrow an oversized resizable parent)
 ///      so the bound secondary surface shifts back inside `visibleFrame`, while keeping the parent's
 ///      top edge (title bar) at or below `visibleFrame.maxY`.
+///   5. A surface that stays wider than the screen can only be used by dragging it sideways, so while it covers the
+///      whole width its horizontal position belongs to the user. Only a gap at one side is closed.
+///      `alignLeft` puts its left edge on screen instead, for a panel the user has not had a chance to move yet.
 public func opdComputeSecondaryWindowFit(
     secondary: CGRect,
     kind: OPDSecondaryWindowKind,
@@ -271,7 +274,8 @@ public func opdComputeSecondaryWindowFit(
     parentSizeSettable: Bool,
     parentPosSettable: Bool,
     visibleFrame: CGRect,
-    margin: CGFloat = 8.0
+    margin: CGFloat = 8.0,
+    alignLeft: Bool = false
 ) -> OPDSecondaryWindowAdjustment? {
     guard secondary.width >= 40, secondary.height >= 40,
           visibleFrame.width >= 200, visibleFrame.height >= 200 else {
@@ -299,7 +303,8 @@ public func opdComputeSecondaryWindowFit(
     if kind == .dialog && secondaryPosSettable {
         let clampedX: CGFloat
         if newSecW >= visibleFrame.width {
-            clampedX = round(visibleFrame.minX)
+            clampedX = round(secondary.minX + opdWideSurfaceShift(
+                minX: secondary.minX, width: newSecW, visibleFrame: visibleFrame, alignLeft: alignLeft))
         } else {
             let effM = min(safeMargin, (visibleFrame.width - newSecW) * 0.5)
             clampedX = round(min(max(secondary.minX, visibleFrame.minX + effM), visibleFrame.maxX - effM - newSecW))
@@ -334,9 +339,8 @@ public func opdComputeSecondaryWindowFit(
     if let parent, parentPosSettable, parent.width >= 40, parent.height >= 40 {
         let dx: CGFloat
         if predSec.width >= visibleFrame.width {
-            dx = (predSec.minX < visibleFrame.minX - tol || predSec.maxX > visibleFrame.maxX + tol)
-                ? (visibleFrame.minX - predSec.minX)
-                : 0.0
+            dx = opdWideSurfaceShift(
+                minX: predSec.minX, width: predSec.width, visibleFrame: visibleFrame, alignLeft: alignLeft)
         } else {
             let effMX = min(safeMargin, (visibleFrame.width - predSec.width) * 0.5)
             if predSec.maxX > visibleFrame.maxX + tol {
@@ -404,6 +408,73 @@ public func opdComputeSecondaryWindowFit(
     )
 }
 
+/// Horizontal shift for a surface at least as wide as `visibleFrame`: zero while it covers the whole width, otherwise
+/// the distance that closes the gap at the uncovered side. With `alignLeft` the left edges are matched.
+private func opdWideSurfaceShift(minX: CGFloat, width: CGFloat, visibleFrame: CGRect, alignLeft: Bool) -> CGFloat {
+    let tol: CGFloat = 2.0
+    if alignLeft || minX > visibleFrame.minX + tol {
+        return visibleFrame.minX - minX
+    }
+    let gapRight = visibleFrame.maxX - (minX + width)
+    return gapRight > tol ? gapRight : 0.0
+}
+
+// MARK: - Attached Sheet Lookup
+
+/// Children examined per window. AppKit appends an attached sheet to the end of `AXChildren`, so the end comes first.
+public let opdSheetSearchTail = 32
+public let opdSheetSearchHead = 16
+/// Children examined in one search over all windows of an app. Every child costs up to two AX round trips.
+public let opdSheetSearchBudget = 96
+
+/// Returns the first child that `isSheet` accepts: the last `opdSheetSearchTail` children from the end, then the first
+/// `opdSheetSearchHead`. Each examined child takes one from `budget`; the search stops when it is used up.
+public func opdFindSheetChild<Element>(
+    in children: [Element],
+    budget: inout Int,
+    isSheet: (Element) -> Bool
+) -> Element? {
+    let tailStart = max(0, children.count - opdSheetSearchTail)
+    let order = [Array((tailStart..<children.count).reversed()), Array(0..<min(tailStart, opdSheetSearchHead))].joined()
+    for index in order {
+        guard budget > 0 else { return nil }
+        budget -= 1
+        if isSheet(children[index]) { return children[index] }
+    }
+    return nil
+}
+
+/// Allows one more search when a window event found no sheet or dialog: a remote open/save panel can enter the
+/// accessibility tree after the event that announced it. A newer event or `cancel()` makes earlier tickets void.
+public struct OPDSecondaryRecheckGate {
+    public static let delay: TimeInterval = 0.22
+    private var current = 0
+    private var available = false
+
+    public init() {}
+
+    /// Starts handling a window event and returns its ticket.
+    public mutating func begin() -> Int {
+        current += 1
+        available = true
+        return current
+    }
+
+    public mutating func cancel() {
+        current += 1
+        available = false
+    }
+
+    public func isCurrent(_ ticket: Int) -> Bool { ticket == current }
+
+    /// True once per event, and only if the search for that event found nothing.
+    public mutating func shouldRecheck(ticket: Int, found: Bool) -> Bool {
+        guard isCurrent(ticket), available else { return false }
+        available = false
+        return !found
+    }
+}
+
 // MARK: - Double-Tap Focused Input Detection
 
 /// Detects double-taps from both native `clickCount >= 2` mouse events and touch-synthesized
@@ -458,6 +529,10 @@ public func opdPointMatchesFocusedInput(
 /// Runs `opdComputeSecondaryWindowFit` against live windows. An app may enforce a larger minimum size than requested,
 /// so both frames are read again after the resize and the position is corrected for the size the window really has.
 /// `apply` receives the adjustment and the parent frame it was computed from.
+///
+/// A surface wider than the screen is resized first and positioned afterwards. If the app refuses the size, the surface
+/// is still where the user dragged it when its position is decided. A dialog with a gap on its left goes to the left
+/// edge at any size, so it takes the combined step.
 public func opdApplySecondaryWindowFit(
     kind: OPDSecondaryWindowKind,
     secondarySizeSettable: Bool,
@@ -465,28 +540,46 @@ public func opdApplySecondaryWindowFit(
     parentSizeSettable: Bool,
     parentPosSettable: Bool,
     visibleFrame: CGRect,
+    alignLeft: Bool = false,
     readSecondary: () -> CGRect?,
     readParent: () -> CGRect?,
     apply: (OPDSecondaryWindowAdjustment, CGRect?) -> Void
 ) -> Bool {
-    func fit(resize: Bool) -> Bool {
+    func fit(resizeSecondary: Bool, resizeParent: Bool) -> Bool {
         guard let secondary = readSecondary() else { return false }
         let parent = readParent()
         guard let adj = opdComputeSecondaryWindowFit(
             secondary: secondary,
             kind: kind,
-            secondarySizeSettable: resize && secondarySizeSettable,
+            secondarySizeSettable: resizeSecondary && secondarySizeSettable,
             secondaryPosSettable: secondaryPosSettable,
             parent: parent,
-            parentSizeSettable: resize && parentSizeSettable,
+            parentSizeSettable: resizeParent && parentSizeSettable,
             parentPosSettable: parentPosSettable,
-            visibleFrame: visibleFrame
+            visibleFrame: visibleFrame,
+            alignLeft: alignLeft
         ) else { return false }
         apply(adj, parent)
         return true
     }
-    guard fit(resize: true) else { return false }
-    _ = fit(resize: false)
+
+    if !alignLeft, secondarySizeSettable, let secondary = readSecondary(),
+       secondary.width >= visibleFrame.width, kind == .sheet || secondary.minX <= visibleFrame.minX + 2.0,
+       let size = opdComputeSecondaryWindowFit(
+           secondary: secondary, kind: kind, secondarySizeSettable: true, secondaryPosSettable: secondaryPosSettable,
+           parent: nil, parentSizeSettable: false, parentPosSettable: false, visibleFrame: visibleFrame
+       )?.targetSecondaryFrame?.size {
+        // The top-left corner is the AX origin; keeping it makes this step a pure resize.
+        let resized = CGRect(x: secondary.minX, y: secondary.maxY - size.height, width: size.width, height: size.height)
+        apply(OPDSecondaryWindowAdjustment(targetSecondaryFrame: resized, targetParentFrame: nil), readParent())
+        if fit(resizeSecondary: false, resizeParent: true) {
+            _ = fit(resizeSecondary: false, resizeParent: false)
+        }
+        return true
+    }
+
+    guard fit(resizeSecondary: true, resizeParent: true) else { return false }
+    _ = fit(resizeSecondary: false, resizeParent: false)
     return true
 }
 

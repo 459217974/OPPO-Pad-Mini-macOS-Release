@@ -9,6 +9,9 @@
 //   7. Portrait secondary window (AXSheet / AXDialog) classification, monitoring gate, and overflow fit geometry
 //   8. Secondary window fit against windows that enforce a larger minimum size than requested
 //   9. External pointer ping rate limit
+//  10. Panels that stay wider than the screen keep the position the user dragged them to
+//  11. Attached sheet lookup order and its limit on accessibility calls
+//  12. One recheck per window event, void after a newer event or a cancel
 
 import CoreGraphics
 import Foundation
@@ -50,12 +53,15 @@ struct InteractionCoreSwiftTest {
         testPortraitSecondaryWindowFit()
         testSecondaryFitCorrectsForEnforcedMinSize()
         testInputPingGate()
+        testWidePanelKeepsUserPosition()
+        testSheetLookupOrderAndLimit()
+        testSecondaryRecheckGate()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (9/9 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate 100% GREEN)")
+        print("PASS: interaction_core_swift_test (12/12 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -369,10 +375,10 @@ struct InteractionCoreSwiftTest {
             }
         }
 
-        func fit(in visible: CGRect) -> Bool {
+        func fit(in visible: CGRect, alignLeft: Bool = false) -> Bool {
             opdApplySecondaryWindowFit(
                 kind: kind, secondarySizeSettable: true, secondaryPosSettable: kind == .dialog,
-                parentSizeSettable: false, parentPosSettable: true, visibleFrame: visible,
+                parentSizeSettable: false, parentPosSettable: true, visibleFrame: visible, alignLeft: alignLeft,
                 readSecondary: { self.secondary }, readParent: { self.parent }
             ) { adj, _ in self.apply(adj) }
         }
@@ -407,6 +413,89 @@ struct InteractionCoreSwiftTest {
                                 parent: parent, minSize: .zero)
         check(plain.fit(in: vf) && plain.applied == 1, "honoured resize is not corrected again")
         check(!plain.fit(in: vf) && plain.applied == 1, "fitting window is left alone")
+    }
+
+    private static func testWidePanelKeepsUserPosition() {
+        let vf = CGRect(x: 0, y: 80, width: 840, height: 1117)
+        let minSize = CGSize(width: 1059, height: 266)
+
+        // An open panel that refuses to shrink, dragged so that its right part is visible.
+        for kind in [OPDSecondaryWindowKind.dialog, .sheet] {
+            for x in [CGFloat(-219), -110, 0] {
+                let start = CGRect(x: x, y: 400, width: 1059, height: 448)
+                let parent = CGRect(x: x + 152, y: 163, width: 754, height: 685)
+                let panel = FakeWindows(kind: kind, secondary: start, parent: parent, minSize: minSize)
+                for _ in 0..<3 { _ = panel.fit(in: vf) }
+                checkRect(panel.secondary, start, "\(kind) spanning the screen stays at x=\(x)")
+                checkRect(panel.parent, parent, "\(kind) parent stays at x=\(x)")
+
+                for resizable in [false, true] where !resizable || kind == .dialog {
+                    let adj = opdComputeSecondaryWindowFit(
+                        secondary: start, kind: kind, secondarySizeSettable: false, secondaryPosSettable: kind == .dialog,
+                        parent: parent, parentSizeSettable: resizable, parentPosSettable: true, visibleFrame: vf)
+                    check(adj == nil, "\(kind) that cannot be resized needs no adjustment at x=\(x)")
+                }
+            }
+
+            // A gap at one side is closed from that side.
+            for (x, expected) in [(CGFloat(-300), CGFloat(-219)), (120, 0)] {
+                let panel = FakeWindows(kind: kind, secondary: CGRect(x: x, y: 400, width: 1059, height: 448),
+                                        parent: CGRect(x: x + 152, y: 163, width: 754, height: 685), minSize: minSize)
+                _ = panel.fit(in: vf)
+                check(abs(panel.secondary.minX - expected) <= 1.5, "\(kind) gap at x=\(x) closed: \(panel.secondary)")
+            }
+
+            // A panel seen for the first time starts at its left edge.
+            let fresh = FakeWindows(kind: kind, secondary: CGRect(x: -110, y: 400, width: 1059, height: 448),
+                                    parent: CGRect(x: 42, y: 163, width: 754, height: 685), minSize: minSize)
+            _ = fresh.fit(in: vf, alignLeft: true)
+            check(abs(fresh.secondary.minX) <= 1.5, "new \(kind) starts at the left edge: \(fresh.secondary)")
+
+            // A panel that accepts the size ends up fully on screen from the same start.
+            let elastic = FakeWindows(kind: kind, secondary: CGRect(x: -110, y: 400, width: 1059, height: 448),
+                                      parent: CGRect(x: 42, y: 163, width: 754, height: 685), minSize: .zero)
+            _ = elastic.fit(in: vf)
+            check(elastic.secondary.minX >= vf.minX && elastic.secondary.maxX <= vf.maxX,
+                  "\(kind) that shrinks fits: \(elastic.secondary)")
+        }
+    }
+
+    private static func testSheetLookupOrderAndLimit() {
+        func search(count: Int, sheets: Set<Int>, budget: Int = opdSheetSearchBudget) -> (found: Int?, seen: [Int], left: Int) {
+            var seen: [Int] = [], left = budget
+            let found = opdFindSheetChild(in: Array(0..<count), budget: &left) { seen.append($0); return sheets.contains($0) }
+            return (found, seen, left)
+        }
+        check(search(count: 0, sheets: []).found == nil, "no children")
+        check(search(count: 40, sheets: [39]).seen == [39], "a sheet at the end is found first")
+        check(search(count: 40, sheets: [20]).found == 20, "a sheet after the 16th child is found")
+        check(search(count: 500, sheets: [3]).found == 3, "a sheet at the start is found")
+        check(search(count: 5, sheets: []).seen == [4, 3, 2, 1, 0], "every child is examined once")
+
+        let long = search(count: 500, sheets: [])
+        check(long.seen.count == opdSheetSearchTail + opdSheetSearchHead, "examined children are limited: \(long.seen.count)")
+        check(Set(long.seen).count == long.seen.count, "no child is examined twice")
+        check(long.left == opdSheetSearchBudget - long.seen.count, "examined children are charged to the budget")
+        check(search(count: 500, sheets: [3], budget: 10).seen.count == 10, "the budget ends the search")
+        check(search(count: 5, sheets: [4], budget: 0).seen.isEmpty, "no calls without budget")
+    }
+
+    private static func testSecondaryRecheckGate() {
+        var gate = OPDSecondaryRecheckGate()
+        let first = gate.begin()
+        check(gate.shouldRecheck(ticket: first, found: false), "nothing found: check again")
+        check(gate.isCurrent(first), "the recheck may run")
+        check(!gate.shouldRecheck(ticket: first, found: false), "only one recheck per event")
+
+        let second = gate.begin()
+        check(!gate.isCurrent(first), "a newer event voids the pending recheck")
+        check(!gate.shouldRecheck(ticket: first, found: false), "a late result of an old event is ignored")
+        check(!gate.shouldRecheck(ticket: second, found: true), "no recheck after a match")
+
+        let third = gate.begin()
+        gate.cancel()
+        check(!gate.isCurrent(third) && !gate.shouldRecheck(ticket: third, found: false), "cancel voids the event")
+        check(OPDSecondaryRecheckGate.delay == 0.22, "recheck delay")
     }
 
     private static func testInputPingGate() {

@@ -12,6 +12,7 @@
 //   - In portrait / narrow orientations, attaches a lightweight event-driven AXObserver
 //     to the active regular app (kAXSheetCreatedNotification / kAXWindowCreatedNotification /
 //     kAXFocusedWindowChangedNotification) with zero polling and ~140 ms animation settle.
+//     An event that finds no sheet or dialog is checked once more ~220 ms later.
 //   - Runs all cross-process AXUIElement IPC off @MainActor on a serial queue with
 //     short messaging timeouts; stays completely idle (0% CPU, 0 prompts) if untrusted.
 
@@ -31,6 +32,25 @@ private struct OPDSecondaryWindowMatch {
     let parentQuartz: CGRect?
     let parentSizeSettable: Bool
     let parentPosSettable: Bool
+}
+
+/// The sheet or dialog handled last in each app, so that switching apps does not make a panel count as new.
+/// Only touched on the adapter's AX queue.
+private final class OPDLastSecondaryWindows: @unchecked Sendable {
+    private static let maxApps = 32
+    private var elements: [pid_t: AXUIElement] = [:]
+
+    /// Records the window and tells whether it differs from the app's previous one.
+    func isNew(_ el: AXUIElement, pid: pid_t) -> Bool {
+        if let known = elements[pid], CFEqual(known, el) { return false }
+        if elements.count >= Self.maxApps { elements.removeAll() }
+        elements[pid] = el
+        return true
+    }
+
+    func forget(pid: pid_t) { elements[pid] = nil }
+
+    func removeAll() { elements.removeAll() }
 }
 
 @available(macOS 26.0, *)
@@ -67,6 +87,9 @@ final class OPDRotationWindowAdapter {
     private var appActivateObserver: NSObjectProtocol?
     private var debounceWork: DispatchWorkItem?
     private var secondaryDebounceWork: DispatchWorkItem?
+    private var secondaryRecheckWork: DispatchWorkItem?
+    private var recheckGate = OPDSecondaryRecheckGate()
+    private let lastSecondary = OPDLastSecondaryWindows()
     private var secondaryObserver: AXObserver?
     private var observedSecondaryApp: AXUIElement?
     private var observedSecondaryPid: pid_t = 0
@@ -131,8 +154,6 @@ final class OPDRotationWindowAdapter {
         isStarted = false
         debounceWork?.cancel()
         debounceWork = nil
-        secondaryDebounceWork?.cancel()
-        secondaryDebounceWork = nil
         detachSecondaryObserver()
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -292,6 +313,7 @@ final class OPDRotationWindowAdapter {
                     parentSizeSettable: win.styleMask.contains(.resizable),
                     parentPosSettable: true,
                     visibleFrame: newVisible,
+                    alignLeft: true,
                     readSecondary: { sheet.frame },
                     readParent: { win.frame }
                 ) { adj, _ in
@@ -316,7 +338,10 @@ final class OPDRotationWindowAdapter {
         guard AXIsProcessTrusted() else { return }
         let snapWindows = (snapshot?.frontPid == pid) ? (snapshot?.windows ?? []) : []
 
+        let lastSecondary = lastSecondary
         axQueue.async {
+            // Positions chosen for the previous orientation do not carry over.
+            lastSecondary.removeAll()
             Self.adaptExternalWindowOffMain(
                 pid: pid,
                 appName: appName,
@@ -333,7 +358,8 @@ final class OPDRotationWindowAdapter {
                     appName: appName,
                     visibleFrame: newVisible,
                     primaryMaxY: primaryMaxY,
-                    trigger: "rotation"
+                    trigger: "rotation",
+                    last: lastSecondary
                 )
             }
         }
@@ -399,6 +425,9 @@ final class OPDRotationWindowAdapter {
     private func detachSecondaryObserver() {
         secondaryDebounceWork?.cancel()
         secondaryDebounceWork = nil
+        secondaryRecheckWork?.cancel()
+        secondaryRecheckWork = nil
+        recheckGate.cancel()
         if let obs = secondaryObserver {
             if let appElem = observedSecondaryApp {
                 AXObserverRemoveNotification(obs, appElem, kAXSheetCreatedNotification as CFString)
@@ -415,9 +444,12 @@ final class OPDRotationWindowAdapter {
     private func scheduleSecondaryWindowFit(trigger: String) {
         guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted() else { return }
         secondaryDebounceWork?.cancel()
+        secondaryRecheckWork?.cancel()
+        secondaryRecheckWork = nil
+        let ticket = recheckGate.begin()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                self?.runSecondaryWindowFit(trigger: trigger)
+                self?.runSecondaryWindowFit(trigger: trigger, ticket: ticket)
             }
         }
         secondaryDebounceWork = work
@@ -425,8 +457,19 @@ final class OPDRotationWindowAdapter {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
     }
 
-    private func runSecondaryWindowFit(trigger: String) {
-        secondaryDebounceWork = nil
+    private func scheduleSecondaryRecheck(trigger: String, ticket: Int) {
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.runSecondaryWindowFit(trigger: "\(trigger)+recheck", ticket: ticket)
+            }
+        }
+        secondaryRecheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + OPDSecondaryRecheckGate.delay, execute: work)
+    }
+
+    /// Does nothing if a newer window event, another app or landscape has made `ticket` void.
+    private func runSecondaryWindowFit(trigger: String, ticket: Int) {
+        guard recheckGate.isCurrent(ticket) else { return }
         guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted(),
               let scr = Self.primaryScreen() else { return }
         let deg = Self.currentMainRotationDeg()
@@ -439,32 +482,46 @@ final class OPDRotationWindowAdapter {
         let pid = front.processIdentifier
         let bundleID = front.bundleIdentifier ?? ""
         let appName = front.localizedName ?? bundleID
-        if pid <= 0 || pid == ProcessInfo.processInfo.processIdentifier || Self.ignoredBundleIDs.contains(bundleID) {
+        if pid <= 0 || pid != observedSecondaryPid || Self.ignoredBundleIDs.contains(bundleID) {
             return
         }
 
-        axQueue.async {
-            Self.fitOverflowingSecondaryWindowOffMain(
+        let lastSecondary = lastSecondary
+        axQueue.async { [weak self] in
+            let found = Self.fitOverflowingSecondaryWindowOffMain(
                 pid: pid,
                 appName: appName,
                 visibleFrame: vf,
                 primaryMaxY: primaryMaxY,
-                trigger: trigger
+                trigger: trigger,
+                last: lastSecondary
             )
+            Task { @MainActor [weak self] in
+                guard let self, self.recheckGate.shouldRecheck(ticket: ticket, found: found) else { return }
+                self.scheduleSecondaryRecheck(trigger: trigger, ticket: ticket)
+            }
         }
     }
 
+    /// Returns whether the app has a sheet or dialog, adjusted or not.
+    @discardableResult
     private nonisolated static func fitOverflowingSecondaryWindowOffMain(
         pid: pid_t,
         appName: String,
         visibleFrame: CGRect,
         primaryMaxY: CGFloat,
-        trigger: String
-    ) {
+        trigger: String,
+        last: OPDLastSecondaryWindows
+    ) -> Bool {
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
 
-        guard let target = findSecondaryWindow(in: appElem) else { return }
+        guard let target = findSecondaryWindow(in: appElem) else {
+            last.forget(pid: pid)
+            return false
+        }
+        // A panel too wide for the screen starts at its left edge. After that its position is the user's.
+        let alignLeft = last.isNew(target.secondary, pid: pid)
         let secAppKit = opdQuartzToAppKitRect(target.secondaryQuartz, primaryScreenMaxY: primaryMaxY)
         let parentAppKit = target.parentQuartz.map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) }
 
@@ -476,8 +533,9 @@ final class OPDRotationWindowAdapter {
             parent: parentAppKit,
             parentSizeSettable: target.parentSizeSettable,
             parentPosSettable: target.parentPosSettable,
-            visibleFrame: visibleFrame
-        ) != nil else { return }
+            visibleFrame: visibleFrame,
+            alignLeft: alignLeft
+        ) != nil else { return true }
 
         let enhancedAttr = "AXEnhancedUserInterface" as CFString
         var hadEnhanced = false
@@ -500,6 +558,7 @@ final class OPDRotationWindowAdapter {
             parentSizeSettable: target.parentSizeSettable,
             parentPosSettable: target.parentPosSettable,
             visibleFrame: visibleFrame,
+            alignLeft: alignLeft,
             readSecondary: { readRect(target.secondary).map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) } },
             readParent: { target.parent.flatMap(readRect).map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) } }
         ) { adj, parentFrame in
@@ -533,6 +592,7 @@ final class OPDRotationWindowAdapter {
             secAppKit.minX, secAppKit.minY, secAppKit.width, secAppKit.height,
             secAfter.minX, secAfter.minY, secAfter.width, secAfter.height
         ))
+        return true
     }
 
     private nonisolated static func findSecondaryWindow(in appElem: AXUIElement) -> OPDSecondaryWindowMatch? {
@@ -565,9 +625,10 @@ final class OPDRotationWindowAdapter {
 
         // 1. Check for attached sheets exposed under each window's AXSheets / AXChildren attributes
         //    (macOS AppKit / System Settings sheets commonly live here rather than in app.AXWindows).
+        var budget = opdSheetSearchBudget
         for win in windows {
             AXUIElementSetMessagingTimeout(win, 0.05)
-            if let sheet = findAttachedSheet(in: win), let secRect = readRect(sheet) {
+            if let sheet = findAttachedSheet(in: win, budget: &budget), let secRect = readRect(sheet) {
                 return buildSecondaryMatch(secondary: sheet, kind: .sheet, secRect: secRect, parent: win)
             }
         }
@@ -605,24 +666,22 @@ final class OPDRotationWindowAdapter {
         return nil
     }
 
-    private nonisolated static func findAttachedSheet(in win: AXUIElement) -> AXUIElement? {
-        // AXSheets lists nothing but sheets. AXChildren holds every control of the window, so only its first entries
-        // are worth an AX round trip each.
-        for (attr, limit) in [("AXSheets", Int.max), (kAXChildrenAttribute, 16)] {
-            var ref: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win, attr as CFString, &ref) == .success,
-               let arr = ref as? [AXUIElement] {
-                for child in arr.prefix(limit) {
-                    AXUIElementSetMessagingTimeout(child, 0.04)
-                    let role = copyStringAttr(child, attr: kAXRoleAttribute) ?? ""
-                    let subrole = copyStringAttr(child, attr: kAXSubroleAttribute) ?? ""
-                    if role == "AXSheet" || subrole == "AXSheet" {
-                        return child
-                    }
-                }
-            }
+    private nonisolated static func findAttachedSheet(in win: AXUIElement, budget: inout Int) -> AXUIElement? {
+        func isSheet(_ el: AXUIElement) -> Bool {
+            AXUIElementSetMessagingTimeout(el, 0.04)
+            return copyStringAttr(el, attr: kAXRoleAttribute) == "AXSheet"
+                || copyStringAttr(el, attr: kAXSubroleAttribute) == "AXSheet"
         }
-        return nil
+        func children(_ attr: String) -> [AXUIElement] {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(win, attr as CFString, &ref) == .success else { return [] }
+            return ref as? [AXUIElement] ?? []
+        }
+        // AXSheets lists nothing but sheets, so its first entry settles it and the shared budget is left to AXChildren,
+        // which holds every control of the window.
+        var sheetsBudget = opdSheetSearchTail + opdSheetSearchHead
+        return opdFindSheetChild(in: children("AXSheets"), budget: &sheetsBudget, isSheet: isSheet)
+            ?? opdFindSheetChild(in: children(kAXChildrenAttribute), budget: &budget, isSheet: isSheet)
     }
 
     private nonisolated static func buildSecondaryMatch(
