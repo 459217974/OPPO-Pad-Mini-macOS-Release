@@ -522,6 +522,12 @@ inline bool parseScanMultiple(const uint8_t *req, size_t size, ScanMultipleParse
     return true;
 }
 
+// A wildcard scan of all channels (no list) or of more than three is a background sweep, also when it names a network:
+// airportd adds the names of known networks to its sweeps. Without the wildcard it looks for the named networks only.
+inline bool scanIsBackgroundSweep(bool wildcard, uint32_t numFreqs) {
+    return wildcard && (numFreqs == 0u || numFreqs > 3u);
+}
+
 struct QueuedNetScan {
     bool     pending;
     bool     targeted;

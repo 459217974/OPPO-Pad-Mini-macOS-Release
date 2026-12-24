@@ -2517,7 +2517,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         __atomic_fetch_add(&gWifi.tsfEvtSeq, 1u, __ATOMIC_RELEASE);
         if (r.valid) {
             if (r.tsfUs != 0u) {
-                gWifi.awdl.clock.calibrate(r.tsfUs, cntvct, cntfrq);
+                gWifi.awdl.clock.calibrate(r.tsfUs, opd2515_awdl::awdlTsfSampleTicks(cntvct, cntfrq, r.qtimer), cntfrq);
             }
             uint64_t cntUs = cntfrq ? ((cntvct / cntfrq) * 1000000ULL + ((cntvct % cntfrq) * 1000000ULL) / cntfrq) : 0u;
             int64_t qdiffUs = static_cast<int64_t>(cntUs) - static_cast<int64_t>(r.qtimer);
@@ -5994,8 +5994,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         IOLockUnlock(gWifi.lock);
         if (hasScan) {
             uint64_t scanNowMs = wifiNowMs();
-            const bool targetedReq = (gWifi.activeScanReq.numSsids > 0u) ||
-                                     (gWifi.activeScanReq.numFreqs > 0u && gWifi.activeScanReq.numFreqs <= 3u);
+            const bool targetedReq = !opd2515_a80211::scanIsBackgroundSweep(gWifi.activeScanReq.wildcard, gWifi.activeScanReq.numFreqs);
             if (gWifi.awdlEnabled && gWifi.staState == OPD_STA_UP && gWifi.numAps > 0u &&
                 !targetedReq &&
                 gWifi.awdlLastDataMs != 0u && scanNowMs >= gWifi.awdlLastDataMs &&

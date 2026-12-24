@@ -880,6 +880,17 @@ inline uint32_t decapAwdlRaw80211ToEth(const uint8_t *raw, uint32_t rawLen,
 }
 
 // ---- 3. Calibrated TSF Clock & 16-Slot Schedule ----
+// CNTVCT_EL0 at the moment the firmware sampled the TSF. The report gives that moment in microseconds of the QTimer, the
+// counter behind CNTVCT_EL0, so the time the event waits in the ring (20 ms at the AWDL start) does not shift the clock.
+// Without a plausible QTimer value the sample counts as taken at `cntvct`, when the event is handled.
+inline uint64_t awdlTsfSampleTicks(uint64_t cntvct, uint64_t cntfrq, uint64_t qtimerUs) {
+    if (qtimerUs == 0u || cntfrq == 0u) return cntvct;
+    const uint64_t cntUs = (cntvct / cntfrq) * 1000000ULL + ((cntvct % cntfrq) * 1000000ULL) / cntfrq;
+    const int64_t lateUs = static_cast<int64_t>(cntUs - qtimerUs);
+    if (lateUs <= -500000 || lateUs >= 500000) return cntvct;
+    return cntvct - static_cast<uint64_t>(lateUs * static_cast<int64_t>(cntfrq) / 1000000);
+}
+
 struct AwdlTsfClock {
     bool     calibrated = false;
     uint64_t tsfAtCalUs = 0u;

@@ -199,6 +199,30 @@ void test_tsf_clock_and_wrap() {
     assert(AwdlTsfClock::activeChanForTsf(8ULL * kAwdlSlotUs, seq, 149u) == 6u);
 }
 
+void test_tsf_sample_time() {
+    const uint64_t frq = 19200000ULL;
+    const uint64_t sampleTicks = 100u * frq; // the firmware samples the TSF at 100 s
+    const uint64_t qtimerUs = 100000000ULL;
+    const uint64_t tsf = 0x0000000123456789ULL;
+
+    // Handled 20.9 ms after the sample: the clock is still exact at the sample and later.
+    const uint64_t handled = sampleTicks + 20900u * 192u / 10u;
+    AwdlTsfClock clk{};
+    clk.calibrate(tsf, awdlTsfSampleTicks(handled, frq, qtimerUs), frq);
+    assert(clk.nowTsfUs(sampleTicks) == tsf);
+    assert(clk.nowTsfUs(handled) == tsf + 20900u);
+
+    // A QTimer value slightly ahead of the counter read moves the sample forward.
+    assert(awdlTsfSampleTicks(sampleTicks, frq, qtimerUs + 100u) == sampleTicks + 1920u);
+    // No QTimer value, one that is 500 ms or more away in either direction, or no counter frequency: the handling time.
+    assert(awdlTsfSampleTicks(handled, frq, 0u) == handled);
+    assert(awdlTsfSampleTicks(sampleTicks, frq, qtimerUs - 500000u) == sampleTicks);
+    assert(awdlTsfSampleTicks(sampleTicks, frq, qtimerUs + 500000u) == sampleTicks);
+    assert(awdlTsfSampleTicks(sampleTicks, frq, qtimerUs - 499999u) != sampleTicks);
+    assert(awdlTsfSampleTicks(sampleTicks, frq, ~0ULL) == sampleTicks);
+    assert(awdlTsfSampleTicks(sampleTicks, 0u, qtimerUs) == sampleTicks);
+}
+
 void test_election_and_lru_peer_table() {
     const uint8_t selfMac[6] = { 0xd6, 0xa4, 0xaf, 0xa5, 0x18, 0xf2 };
     AwdlEngineState st{};
@@ -767,6 +791,7 @@ int main() {
     test_action_frame_roundtrip_and_apple_sample();
     test_raw80211_ethernet_roundtrip();
     test_tsf_clock_and_wrap();
+    test_tsf_sample_time();
     test_election_and_lru_peer_table();
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();

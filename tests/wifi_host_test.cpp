@@ -2214,6 +2214,19 @@ static void testWifiRecovery() {
     assert(intent != m.intent && m.cancelled);
 }
 
+static void testBackgroundSweep() {
+    // airportd's sweeps name a known network and carry the wildcard: 13 or 25 channels, or no list for all of them.
+    assert(scanIsBackgroundSweep(true, 13u));
+    assert(scanIsBackgroundSweep(true, 25u));
+    assert(scanIsBackgroundSweep(true, 0u));
+    assert(scanIsBackgroundSweep(true, 4u));
+    // A few channels, or named networks only: somebody waits for this result.
+    assert(!scanIsBackgroundSweep(true, 1u));
+    assert(!scanIsBackgroundSweep(true, 3u));
+    assert(!scanIsBackgroundSweep(false, 0u));
+    assert(!scanIsBackgroundSweep(false, 25u));
+}
+
 static void testBootAndRestartTickets() {
     using State = OpdWpssState;
     OpdWpssTickets q;
@@ -2340,6 +2353,7 @@ static void testWpssRestart() {
 int main() {
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
+    testBackgroundSweep();
     testBootAndRestartTickets();
     testWpssBootBits();
     testWpssVotes();
