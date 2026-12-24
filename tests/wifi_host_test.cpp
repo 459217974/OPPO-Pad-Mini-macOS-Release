@@ -2246,7 +2246,58 @@ static void testWpssBootBits() {
         OpdWpssBootBits b(stale);
         assert(!b.fresh && !b.update(stale));
         assert(b.update(0x100u) && b.update(0x6u));
+        for (uint32_t next : {0x4u, 0x6u, 0x1u}) { // the zero in between was not polled
+            if (next == stale) continue;
+            OpdWpssBootBits missed(stale);
+            assert(!missed.update(stale) && missed.update(next));
+        }
     }
+}
+
+static void testWpssVotes() {
+    // CE0 as voteBcm() counts it, with the ADSP holding one vote throughout.
+    unsigned ce0 = 1;
+    OpdWpssVotes v;
+    auto take = [&] { if (v.take()) ++ce0; };
+    auto drop = [&] { if (v.drop()) --ce0; };
+    drop(); // a handover bit without votes, e.g. firmware that was already running
+    assert(ce0 == 1);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        take();
+        assert(ce0 == 2 && v.held);
+        drop(); // the boot failed
+        drop(); // its handover bit arrives late
+        drop(); // the restart releases what is left
+        assert(ce0 == 1 && !v.held);
+    }
+    take();
+    take(); // booted again without a handover in between
+    assert(ce0 == 2);
+    drop();
+    assert(ce0 == 1);
+}
+
+static void testAwdlQuiesceDuringRestart() {
+    struct Slot { bool pending; int enable; uint32_t mode; };
+    auto quiesce = [](Slot &s, bool up) {
+        return opdAwdlQuiesce(up, [&](int enable, uint32_t mode) { s = {true, enable, mode}; });
+    };
+    auto resume = [](Slot &s, bool up) {
+        bool hasMac = false;
+        s.pending = opdWifiResumeAwdl(up, s.pending, s.enable, s.mode, hasMac);
+    };
+    auto starts = [](const Slot &s) { return s.pending && s.enable && s.mode; };
+
+    Slot s{false, 1, 1}; // AWDL runs, WPSS faults, then Wi-Fi goes off while no interface is up
+    resume(s, true);
+    assert(starts(s));
+    assert(!quiesce(s, false) && s.pending && !starts(s));
+    s = {false, 1, 1}; // the stop comes before the recovery looks at the slot
+    assert(quiesce(s, true));
+    resume(s, true);
+    assert(s.pending && !starts(s));
+    s = {false, 1, 1}; // the worker took the start and is still running it
+    assert(!quiesce(s, false) && s.pending && !starts(s));
 }
 
 static void testWpssRestart() {
@@ -2291,6 +2342,8 @@ int main() {
     testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();
     testWpssBootBits();
+    testWpssVotes();
+    testAwdlQuiesceDuringRestart();
     testWpssRestart();
     testWifiRecovery();
     testScanCacheRefresh();

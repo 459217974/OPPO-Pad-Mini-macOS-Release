@@ -15,14 +15,34 @@ inline OpdWpssState opdWpssState(uint32_t ticket, uint32_t issued, uint32_t done
 }
 
 // slave-kernel bits: 0 fatal, 1 ready, 2 handover. The word in shared memory keeps the stopped firmware's value until the new
-// firmware clears it, so nothing in it counts before that.
+// firmware clears it, so nothing in it counts before that. The new firmware sets handover soon after clearing the word, and a
+// poll can miss the zero in between, so any other value than the old one also comes from the new firmware.
 struct OpdWpssBootBits {
     static constexpr uint32_t kMask = 7u;
+    uint32_t before;
     bool fresh;
 
-    explicit OpdWpssBootBits(uint32_t beforeReset) : fresh((beforeReset & kMask) == 0u) {}
-    bool update(uint32_t bits) { return fresh || (fresh = (bits & kMask) == 0u); }
+    explicit OpdWpssBootBits(uint32_t beforeReset) : before(beforeReset), fresh((beforeReset & kMask) == 0u) {}
+    bool update(uint32_t bits) { return fresh || (fresh = bits != before); }
 };
+
+// Whether WPSS holds its CE0, cx and mx votes. CE0 is counted together with the ADSP's vote, so WPSS adds one at most and only
+// takes back its own. Used by the rproc thread only.
+struct OpdWpssVotes {
+    bool held = false;
+
+    bool take() { return !held && (held = true); }
+    bool drop() { const bool was = held; held = false; return was; }
+};
+
+// AWDL has to stop: Wi-Fi goes off or the system goes to sleep. During a WPSS restart no AWDL interface is up, but its start
+// may be queued or running, so the stop always goes to the configure slot, where the latest request wins. Returns whether
+// there is an interface to wait for.
+template <typename Configure>
+bool opdAwdlQuiesce(bool up, Configure configure) {
+    configure(0, 0u);
+    return up;
+}
 
 // enqueueCmd issues tickets under the ring lock. The sole FIFO consumer
 // publishes the result before advancing done, even on early bring-up errors.

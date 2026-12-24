@@ -10,6 +10,7 @@
 
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiRecoveryProto.h"
+#include "Opd2515WpssProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiScan.h"
@@ -7220,7 +7221,9 @@ extern "C" void opd2515_wifi_chip_wake(void) {
 }
 
 extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {
-    if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;
+    if (!opdAwdlQuiesce(gWifi.awdlEnabled || gWifi.awdlVdevUp, [](int enable, uint32_t mode) {
+            (void)opd2515_wifi_awdl_configure(enable, mode, nullptr);
+        })) return;
     uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gWifi.pendAwdlSleep, true, __ATOMIC_RELEASE);
     for (uint32_t ms = 0; ms < 40u; ms += 2u) {

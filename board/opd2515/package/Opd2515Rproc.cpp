@@ -311,6 +311,7 @@ volatile int32_t  gQmpArgRc      = 0;
 volatile uint32_t gQmpDoneSeq    = 0;
 
 OpdWpssTickets gWpssTickets;
+OpdWpssVotes   gWpssVotes;
 
 bool enqueueCmd(uint32_t cmd, uint32_t *ticket = nullptr) {
     if (!gCmdLock || cmd == kCmdNone) return false;
@@ -764,6 +765,12 @@ int voteWpssRails(uint32_t cxIdx, uint32_t mxIdx) {
     return rpmhVoteN(addrs, vals, 2u, tag);
 }
 
+void dropWpssVotes() {
+    if (!gWpssVotes.drop()) return;
+    voteWpssRails(0, 0);
+    voteBcm("CE0", gCe0.address, false);
+}
+
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
 ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
@@ -1013,8 +1020,7 @@ void serviceEdgeSmp2p(EdgeState &e) {
     }
     if (e.id == OPD_EDGE_WPSS && (val & kSmp2pHandover) && !e.handedOver) {
         e.handedOver = true;
-        voteWpssRails(0, 0);
-        voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
     }
 }
 
@@ -1617,7 +1623,10 @@ bool startWpssFirmware() {
         }
         gWpssRailsResolved = true;
     }
-    voteBcm("CE0", gCe0.address, true);
+    // After a restart the slave-kernel word still holds the stopped firmware's bits (0x107 after a crash, 0x10e after a clean
+    // stop). Hold handedOver until the new firmware clears them, or the old handover bit drops the cx/mx/CE0 votes too early.
+    e.handedOver = true;
+    if (gWpssVotes.take()) voteBcm("CE0", gCe0.address, true);
     uint32_t cxIdx = 0, mxIdx = 0;
     qcom_rpmh_level_index(&gCx, 0x180u, &cxIdx);
     qcom_rpmh_level_index(&gMx, 0x180u, &mxIdx);
@@ -1625,7 +1634,7 @@ bool startWpssFirmware() {
 
     // 3. AOSS QMP load_state wpss=on
     if (!ensureAossOpen()) {
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
@@ -1633,7 +1642,7 @@ bool startWpssFirmware() {
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
         qcom_qmp_abandon(&gQmp);
         sm8845_usbcon_printf("[rproc] AOSS QMP load_state wpss timeout\r\n");
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
@@ -1643,13 +1652,10 @@ bool startWpssFirmware() {
     if ((rc = authFwHeader(gWpssImg, kPasWpss, kWpssBase)) ||
         (rc = loadFwSegments(gWpssImg, kWpssBase, kWpssSize))) {
         sm8845_usbcon_printf("[rproc] wpss auth/load failed rc=%d\r\n", rc);
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
-    // After a restart the slave-kernel word still holds the stopped firmware's bits (0x107 after a crash, 0x10e after a clean
-    // stop). Hold handedOver until the new firmware clears them, or the old handover bit drops the cx/mx/CE0 votes too early.
-    e.handedOver = true;
     serviceEdgeSmp2p(e);
     OpdWpssBootBits boot(e.slaveBits);
     __atomic_store_n(&e.slaveBits, 0u, __ATOMIC_RELEASE);
@@ -1660,7 +1666,7 @@ bool startWpssFirmware() {
     if (r.x0 != 0 || r.x1 != 0) {
         sm8845_usbcon_printf("[rproc] wpss PAS 6 AUTH_AND_RESET failed x0=%lld x1=0x%llx\r\n",
                              (long long)r.x0, (unsigned long long)r.x1);
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
@@ -1683,6 +1689,7 @@ bool startWpssFirmware() {
         sm8845_usbcon_printf("[rproc] WPSS boot FAILED ready=%u slave=0x%x (%llu ms) smpIn=%uB ipccIrqs=%u wpssP2p=%u unk=0x%x\r\n",
                              ready ? 1u : 0u, e.slaveBits, (unsigned long long)(ns / 1000000ULL),
                              inSz, gIpccIrqCount, e.smp2pIrqs, gIpccUnknownId);
+        dropWpssVotes();
         return false;
     }
     sm8845_usbcon_printf("[rproc] WPSS READY in %llu ms! slave=0x%x handover=%u\r\n",
@@ -3011,7 +3018,7 @@ void runWpssBringup() {
 
 void runWpssRestart() {
     runWpssStop();
-    voteWpssRails(0, 0);
+    dropWpssVotes();
     IOSleep(250);
     gWpssForceColdBoot = true;
     announceWpssEvent(kSsrBeforePowerup);
