@@ -1726,6 +1726,34 @@ static void testWifiDiagAndVrmAgg() {
         assert(awdlSelectDataTxPath(1u, false, false, false) == AwdlTxPath::kNow);
         assert(awdlSelectDataTxPath(2u, true, false, true) == AwdlTxPath::kRing);
     }
+    // WMI_RESMGR: adaptive scheduling, shares of the channel time, and the firmware's report
+    {
+        uint8_t b[0x20u];
+        memset(b, 0xee, sizeof(b));
+        assert(buildWmiResmgrOcsCmd(b, false) == 12u);
+        assert(rdLe32(b) == 0x00cf0008u && rdLe32(b + 4u) == 0u && rdLe32(b + 8u) == 0u && b[12] == 0xeeu);
+        assert(buildWmiResmgrOcsCmd(b, true) == 12u && rdLe32(b + 4u) == 1u);
+        memset(b, 0xee, sizeof(b));
+        assert(buildWmiResmgrQuotaCmd(b, 5745u, 65u, 5200u) == 28u);
+        const uint32_t want[7] = { 0x00d00004u, 2u, 0x00110010u, 5745u, 65u, 5200u, 35u };
+        for (uint32_t i = 0u; i < 7u; ++i) assert(rdLe32(b + 4u * i) == want[i]);
+        assert(b[28] == 0xeeu);
+        assert(buildWmiResmgrQuotaCmd(b, 5745u, 80u, 5200u) == 28u && buildWmiResmgrQuotaCmd(b, 5745u, 20u, 5200u) == 28u);
+        assert(buildWmiResmgrQuotaCmd(b, 5745u, 81u, 5200u) == 0u && buildWmiResmgrQuotaCmd(b, 5745u, 19u, 5200u) == 0u);
+        assert(buildWmiResmgrQuotaCmd(b, 5745u, 50u, 5745u) == 0u && buildWmiResmgrQuotaCmd(b, 5745u, 50u, 0u) == 0u);
+
+        const uint32_t w[9] = { 0x04100004u, 2u, 0x00120018u, 0x04110008u, 5200u, 40u, 0x04110008u, 5745u, 60u };
+        uint8_t ev[36];
+        for (uint32_t i = 0u; i < 9u; ++i) wrLe32(ev + 4u * i, w[i]);
+        WmiResmgrQuota r{};
+        assert(parseWmiResmgrQuotaEvent(ev, sizeof(ev), &r) && r.type == 2u && r.count == 2u);
+        assert(r.mhz[0] == 5200u && r.percent[0] == 40u && r.mhz[1] == 5745u && r.percent[1] == 60u);
+        assert(!parseWmiResmgrQuotaEvent(ev, 35u, &r) && !parseWmiResmgrQuotaEvent(ev, 8u, &r));
+        wrLe32(ev + 24u, 0u);
+        assert(!parseWmiResmgrQuotaEvent(ev, sizeof(ev), &r) && r.count == 2u); // the last good report stays
+        wrLe32(ev + 8u, 0x00120000u);
+        assert(parseWmiResmgrQuotaEvent(ev, 12u, &r) && r.count == 0u);
+    }
 }
 
 static void testJoinBssSelection() {

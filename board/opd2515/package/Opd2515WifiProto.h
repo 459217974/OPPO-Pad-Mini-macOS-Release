@@ -136,6 +136,8 @@ constexpr uint32_t kWmiCmdStaPowersaveMode    = 0x00009001u; // WMI_STA_POWERSAV
 constexpr uint32_t kWmiCmdStaPowersaveParam   = 0x00009002u; // WMI_STA_POWERSAVE_PARAM_CMD (stock seq 1429-1436)
 constexpr uint32_t kWmiCmdStaKeepalive        = 0x0001c005u; // send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4
 constexpr uint32_t kWmiCmdDbglogCfg           = 0x0001d003u; // send_dbglog_cmd_tlv @ 0xeaf64
+constexpr uint32_t kWmiCmdResmgrOcs           = 0x00021001u; // WMI_RESMGR_ADAPTIVE_OCS_ENABLE_DISABLE_CMDID, FW 0xc03a0824
+constexpr uint32_t kWmiCmdResmgrQuota         = 0x00021002u; // WMI_RESMGR_SET_CHAN_TIME_QUOTA_CMDID, FW 0xc03a08a4
 constexpr uint32_t kWmiCmdSetCurrentCountry   = 0x0003a001u; // send_set_country_cmd_tlv @ 0xfb314
 constexpr uint32_t kWmiCmdSetInitCountry      = 0x0003a004u; // send_user_country_code_cmd_tlv @ 0xfb5a0
 
@@ -162,6 +164,7 @@ constexpr uint32_t kWmiEvtOffchanDataTxComp   = 0x00007009u; // FW 0xc0397790 (M
 constexpr uint32_t kWmiEvtMgmtSrngReap        = 0x0000700eu; // target_if_mgmt_srng_reap_event_handler @ 0x5f96f8
 constexpr uint32_t kWmiEvtRoam                = 0x0000b001u; // wmi_tlv_attach @ 0x101d98 (TLV0 +4 vdev, +8 reason: 1/7=BMISS)
 constexpr uint32_t kWmiEvtWowWakeupHost       = 0x00013001u; // WMI_WOW_WAKEUP_HOST_EVENTID (linux ath12k wmi.h)
+constexpr uint32_t kWmiEvtResmgrQuota         = 0x00021001u; // WMI_RESMGR_CHAN_TIME_QUOTA_CHANGED_EVENTID, FW 0xc03a0abc
 constexpr uint32_t kWmiEvtUpdateStats         = 0x0001d004u; // wmi_tlv_attach @ 0x10244c (TLV 0x0046 fixed + 240B wmi_pdev_stats)
 constexpr uint32_t kWmiEvtDiagDataContainer   = 0x0001d00du; // fw_diag_data_event_handler @ 0x45ddc4
 constexpr uint32_t kWmiEvtDiagEvent           = 0x0001d011u; // diag_fw_handler @ 0x45de94
@@ -220,6 +223,10 @@ constexpr uint16_t kTlvPdevSetHwModeFixed     = 0x0203u;
 constexpr uint16_t kTlvPdevSetAntennaModeFixed= 0x0205u;
 constexpr uint16_t kTlvCoexConfigFixed        = 0x020au;
 constexpr uint16_t kTlvSetCurrentCountryFixed = 0x025fu;
+constexpr uint16_t kTlvResmgrOcsFixed         = 0x00cfu;
+constexpr uint16_t kTlvResmgrQuotaFixed       = 0x00d0u;
+constexpr uint16_t kTlvResmgrQuotaEvtFixed    = 0x0410u;
+constexpr uint16_t kTlvResmgrQuotaEvtChan     = 0x0411u;
 constexpr uint16_t kTlvOffchanDataTxFixed     = 0x0283u;
 constexpr uint16_t kTlvTxSendParams           = 0x0284u;
 constexpr uint16_t kTlvHeRateSet              = 0x0285u; // WMI_TAG_HE_RATE_SET (stock seq 861)
@@ -1453,6 +1460,57 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
     r.pdevId = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
     r.valid  = true;
     return r;
+}
+
+// ---- WMI_RESMGR: how the firmware divides the radio's time between two channels ----
+// Layouts from wmi_unified.h (wmi_resmgr_adaptive_ocs_enable_disable_cmd_fixed_param, wmi_resmgr_set_chan_time_quota_cmd_fixed_param,
+// wmi_resmgr_chan_time_quota_changed_event_fixed_param), as qcacld's send_set_mcc_channel_time_quota_cmd_tlv() fills them.
+
+// Adaptive scheduling moves the shares by load, so it goes off before fixed shares are set; the firmware does the same
+// (0xc03f9278). Turning it on puts the shares back to its start value and adapts from there (0xc03a1d28). pdev_id 0 means
+// every MAC; the firmware asserts on values above 1.
+inline uint32_t buildWmiResmgrOcsCmd(uint8_t out[0x0cu], bool enable) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvResmgrOcsFixed, 0x08u));
+    wrLe32(out + 0x04u, enable ? 1u : 0u);
+    wrLe32(out + 0x08u, 0u);
+    return 0x0cu;
+}
+
+// Always two channels: the firmware asserts on a count outside 1..3. It ignores the command when a frequency is not a channel
+// in use, a share is below 20 % or the sum is not 100 %. Returns 0 for shares it would ignore.
+inline uint32_t buildWmiResmgrQuotaCmd(uint8_t out[0x1cu], uint32_t mhzA, uint32_t percentA, uint32_t mhzB) {
+    if (percentA < 20u || percentA > 80u || mhzA == 0u || mhzB == 0u || mhzA == mhzB) return 0u;
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvResmgrQuotaFixed, 0x04u));
+    wrLe32(out + 0x04u, 2u);
+    wrLe32(out + 0x08u, makeTlvHdr(kTlvArrayByte, 0x10u));
+    wrLe32(out + 0x0cu, mhzA);
+    wrLe32(out + 0x10u, percentA);
+    wrLe32(out + 0x14u, mhzB);
+    wrLe32(out + 0x18u, 100u - percentA);
+    return 0x1cu;
+}
+
+struct WmiResmgrQuota {
+    uint32_t type = 0u; // 0 cleared, 1 fixed, 2 adaptive
+    uint32_t count = 0u;
+    uint32_t mhz[3] = {};
+    uint32_t percent[3] = {};
+};
+
+inline bool parseWmiResmgrQuotaEvent(const uint8_t *tlvs, uint32_t tlvLen, WmiResmgrQuota *out) {
+    if (!tlvs || tlvLen < 0x0cu || rdLe32(tlvs) != makeTlvHdr(kTlvResmgrQuotaEvtFixed, 0x04u)) return false;
+    const uint32_t arr = rdLe32(tlvs + 0x08u), bytes = arr & 0xffffu;
+    if ((arr >> 16) != kTlvArrayStruc || bytes > tlvLen - 0x0cu) return false;
+    WmiResmgrQuota r = {};
+    r.type = rdLe32(tlvs + 0x04u);
+    for (uint32_t off = 0u; off + 0x0cu <= bytes && r.count < 3u; off += 0x0cu) {
+        const uint8_t *c = tlvs + 0x0cu + off;
+        if (rdLe32(c) != makeTlvHdr(kTlvResmgrQuotaEvtChan, 0x08u)) return false;
+        r.mhz[r.count] = rdLe32(c + 0x04u);
+        r.percent[r.count++] = rdLe32(c + 0x08u);
+    }
+    *out = r;
+    return true;
 }
 
 // AWDL data TX path selector:

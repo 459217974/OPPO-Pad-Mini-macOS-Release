@@ -1136,6 +1136,17 @@ struct AwdlEngineState {
         return true;
     }
 
+    // Channel-sequence slot of `mac` at `nowLocalTsfUs`, or -1 when the device or its phase is not known.
+    int slotOf(const uint8_t mac[6], uint64_t nowLocalTsfUs) const {
+        for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
+            if (!peers[i].inUse || memcmp(peers[i].mac, mac, 6u) != 0) continue;
+            uint8_t slot = 0u;
+            uint32_t leftTu = 0u;
+            return peerSlotNow(peers[i], nowLocalTsfUs, &slot, &leftTu) ? slot : -1;
+        }
+        return -1;
+    }
+
     // Returns true if peerMac is expected to be tuned to `curChan` right now (or unknown/multicast).
     // When false (peer is away on infra Ch 56 / Ch 6), caller defers unicast TX until peer enters `curChan`!
     // The last `tailTu` before the device leaves `curChan` and the first `headTu` after it arrives do not count.
@@ -1495,7 +1506,97 @@ constexpr uint32_t kAwdlUniDeadlineMs = 1000u; // about one 1049 ms channel sequ
 constexpr uint32_t kAwdlUniSilentMs   = 300u;  // a frame without a report no longer takes a place in the air after this time
 constexpr uint32_t kAwdlUniMaxUnreported = 24u; // all frames without a report; 8 of the 32 DMA slots stay for group frames
 constexpr uint32_t kAwdlUniReportMs   = 2000u; // a report this late does not come; the driver reuses the DMA slot then too
-constexpr uint32_t kAwdlUniHoldMs     = 20u;
+constexpr uint32_t kAwdlUniHoldMs     = 20u;   // pause after a first failure; it doubles with each further one
+constexpr uint32_t kAwdlUniHoldMaxMs  = 160u;
+constexpr uint32_t kAwdlUniTailTu     = 3u;    // no frame in the last TUs before the device leaves the channel,
+constexpr uint32_t kAwdlUniHeadTu     = 2u;    // and none in the first after it arrives; both cover the error of its phase
+constexpr uint32_t kAwdlUniPeriodTu   = 100u;  // the beacon interval both of our interfaces use
+
+// What `s6 wifi awdl tune` can change while the driver runs.
+struct AwdlUniTune {
+    uint32_t flow      = kAwdlUniFlowFlight;
+    uint32_t total     = kAwdlUniInFlight;
+    uint32_t holdMs    = kAwdlUniHoldMs;
+    uint32_t holdMaxMs = kAwdlUniHoldMaxMs;
+    uint32_t tailTu    = kAwdlUniTailTu;
+    uint32_t headTu    = kAwdlUniHeadTu;
+    uint32_t periodTu  = kAwdlUniPeriodTu; // only for the measurement, see AwdlUniMeter::okPhase
+
+    // False for an unknown name or a value out of range; nothing changes then.
+    bool set(const char *name, uint32_t v) {
+        const struct { const char *name; uint32_t *value; uint32_t min, max; } kItems[] = {
+            { "flow", &flow, 1u, kAwdlUniMaxUnreported }, { "total", &total, 1u, kAwdlUniMaxUnreported },
+            { "hold", &holdMs, 0u, 500u },                { "holdmax", &holdMaxMs, 0u, 500u },
+            { "tail", &tailTu, 0u, 32u },                 { "head", &headTu, 0u, 32u },
+            { "period", &periodTu, 10u, 2000u },
+        };
+        for (const auto &it : kItems) {
+            if (strcmp(it.name, name) != 0) continue;
+            if (v < it.min || v > it.max) return false;
+            *it.value = v;
+            return true;
+        }
+        return false;
+    }
+};
+
+// Why no further frame goes out at the moment.
+enum AwdlUniWait : uint8_t {
+    kAwdlUniIdle = 0u, // no frame waits
+    kAwdlUniAway,      // the device is on another channel
+    kAwdlUniMargin,    // it is on the channel, but too close to the edge of its slot
+    kAwdlUniHeld,      // pause after a failure
+    kAwdlUniProbe,     // one frame is on its way after a failure, and its report decides
+    kAwdlUniFlowFull,  // AwdlUniTune::flow
+    kAwdlUniTotalFull, // AwdlUniTune::total, or too many frames without a report
+    kAwdlUniNoRoom,    // no WMI credit, CE3 entry or DMA slot
+    kAwdlUniPaused,    // scan or join
+    kAwdlUniWaitKinds,
+};
+
+// Measurement for the serial console: where the time goes, and when the tablet itself is away from the AWDL channel. The
+// firmware does not tell the latter, but frames then fail or are reported late.
+struct AwdlUniMeter {
+    static constexpr uint32_t kBuckets = 8u;
+    uint32_t okDelay[kBuckets] = {};   // hand-over to report: < 2, 4, 8, 16, 32, 64, 128 ms and longer
+    uint32_t failDelay[kBuckets] = {};
+    uint32_t gap[kBuckets] = {};       // between two reports while frames were in the air: < 1, 2, 4 .. 64 ms and longer
+    uint32_t okSlot[16] = {};          // reports by the slot of the device's channel sequence
+    uint32_t failSlot[16] = {};
+    uint32_t okPhase[16] = {};         // reports by the sixteenth of AwdlUniTune::periodTu in our own TSF
+    uint32_t failPhase[16] = {};
+    uint64_t waitUs[kAwdlUniWaitKinds] = {};
+    uint64_t waitSinceUs = 0u;         // 0: not waiting
+    uint64_t lastReportUs = 0u;        // 0: no frame was in the air after the last report
+    uint8_t  waitKind = kAwdlUniIdle;
+
+    static uint32_t bucket(uint64_t us, uint64_t firstUs) {
+        uint32_t k = 0u;
+        while (k < kBuckets - 1u && us >= (firstUs << k)) ++k;
+        return k;
+    }
+
+    // Adds the time since the last waitFor() to its reason.
+    void waitEnd(uint64_t nowUs) {
+        if (waitSinceUs != 0u && nowUs > waitSinceUs) waitUs[waitKind] += nowUs - waitSinceUs;
+        waitSinceUs = 0u;
+    }
+
+    void waitFor(AwdlUniWait kind, uint64_t nowUs) {
+        waitEnd(nowUs);
+        waitKind = kind;
+        waitSinceUs = nowUs;
+    }
+
+    void report(bool ok, uint64_t sentUs, uint64_t nowUs, int slot, uint64_t tsfUs, uint32_t periodTu, bool moreInAir) {
+        (ok ? okDelay : failDelay)[bucket(nowUs > sentUs ? nowUs - sentUs : 0u, 2000u)]++;
+        if (lastReportUs != 0u) gap[bucket(nowUs > lastReportUs ? nowUs - lastReportUs : 0u, 1000u)]++;
+        lastReportUs = moreInAir ? nowUs : 0u;
+        if (slot >= 0) (ok ? okSlot : failSlot)[slot & 0x0f]++;
+        const uint64_t periodUs = static_cast<uint64_t>(periodTu) * kAwdlTuUs;
+        (ok ? okPhase : failPhase)[(tsfUs % periodUs) * 16u / periodUs]++;
+    }
+};
 
 struct AwdlUniStats {
     uint32_t queued = 0u;
@@ -1513,6 +1614,7 @@ struct AwdlUniQueue {
         uint8_t *frame = nullptr;
         uint64_t enqMs = 0u;
         uint64_t sentMs = 0u;
+        uint64_t sentUs = 0u; // for AwdlUniMeter
         uint32_t order = 0u;
         uint32_t descId = 0u;
         uint16_t len = 0u;
@@ -1536,6 +1638,9 @@ struct AwdlUniQueue {
     uint32_t     silent = 0u;
     uint32_t     nextOrder = 0u;
     AwdlUniStats stats = {};
+    AwdlUniTune  tune = {};
+    AwdlUniMeter meter = {};
+    AwdlUniWait  blocked = kAwdlUniIdle; // what held the oldest waiting frame when pick() last returned -1
 
     // Takes ownership of `frame` when it returns true.
     bool add(const uint8_t dst[6], uint8_t *frame, uint16_t len, uint64_t nowMs) {
@@ -1584,6 +1689,7 @@ struct AwdlUniQueue {
     // the driver cannot see: only one frame spends its retries there.
     template <typename Ready>
     int pick(uint64_t nowMs, Ready ready) {
+        blocked = kAwdlUniIdle;
         if (count == 0u) return -1;
         int head[kAwdlMaxPeers];
         for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) head[i] = -1;
@@ -1598,14 +1704,23 @@ struct AwdlUniQueue {
             int &h = head[e.flow];
             if (h < 0 || older(e, entries[h])) h = static_cast<int>(i);
         }
-        if (inFlight >= kAwdlUniInFlight || inFlight + silent >= kAwdlUniMaxUnreported) return -1;
-        int best = -1;
+        const bool full = inFlight >= tune.total || inFlight + silent >= kAwdlUniMaxUnreported;
+        int best = -1, first = -1;
         for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
             const Flow &f = flows[i];
-            if (head[i] < 0 || nowMs < f.holdUntilMs) continue;
-            if (f.inFlight >= (f.failStreak ? 1u : kAwdlUniFlowFlight)) continue;
-            if (best >= 0 && older(entries[best], entries[head[i]])) continue;
-            if (ready(f.dst)) best = head[i];
+            if (head[i] < 0) continue;
+            AwdlUniWait why = kAwdlUniAway;
+            if (full) why = kAwdlUniTotalFull;
+            else if (nowMs < f.holdUntilMs) why = kAwdlUniHeld;
+            else if (f.inFlight >= (f.failStreak ? 1u : tune.flow)) why = f.failStreak ? kAwdlUniProbe : kAwdlUniFlowFull;
+            else if (best >= 0 && older(entries[best], entries[head[i]])) continue;
+            else if (ready(f.dst)) {
+                best = head[i];
+                continue;
+            }
+            if (first >= 0 && older(entries[first], entries[head[i]])) continue;
+            first = head[i];
+            blocked = why;
         }
         if (best >= 0) {
             entries[best].state = kSending;
@@ -1616,12 +1731,13 @@ struct AwdlUniQueue {
     }
 
     // The frame was handed to the firmware. Does nothing when the queue was cleared in between.
-    void sent(int idx, uint32_t descId, uint64_t nowMs) {
+    void sent(int idx, uint32_t descId, uint64_t nowMs, uint64_t nowUs = 0u) {
         Entry &e = entries[idx];
         if (e.state != kSending) return;
         e.state  = kSent;
         e.descId = descId;
         e.sentMs = nowMs;
+        e.sentUs = nowUs;
         e.sends++;
     }
 
@@ -1633,6 +1749,17 @@ struct AwdlUniQueue {
     // The frame went out on a path without a report. Returns the buffer to free, or nullptr.
     uint8_t *finish(int idx) {
         return entries[idx].state == kSending ? release(entries[idx]) : nullptr;
+    }
+
+    // Enters the firmware's report for `descId` into the measurement. Goes before complete(), which forgets the frame.
+    void measure(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowUs, uint64_t tsfUs) {
+        for (uint32_t i = 0u; i < kAwdlUniCap; ++i) {
+            const Entry &e = entries[i];
+            if (e.state < kSent || e.descId != descId) continue;
+            meter.report(ok, e.sentUs, nowUs, st.slotOf(flows[e.flow].dst, tsfUs), tsfUs, tune.periodTu,
+                         inFlight > (e.state == kSent ? 1u : 0u));
+            return;
+        }
     }
 
     // The firmware's report for `descId`. Returns the buffer to free, or nullptr when the frame stays or is not known.
@@ -1652,7 +1779,8 @@ struct AwdlUniQueue {
         // Frames handed over before the last failure was known say nothing new.
         if (f.failStreak == 0u || e->sentMs > f.failMs) {
             f.failMs      = nowMs;
-            f.holdUntilMs = nowMs + (kAwdlUniHoldMs << (f.failStreak < 3u ? f.failStreak : 3u));
+            const uint32_t holdMs = tune.holdMs << (f.failStreak < 8u ? f.failStreak : 8u);
+            f.holdUntilMs = nowMs + (holdMs < tune.holdMaxMs ? holdMs : tune.holdMaxMs);
             if (f.failStreak < 255u) f.failStreak++;
         }
         if (age(*e, nowMs) >= kAwdlUniDeadlineMs) {
@@ -1738,15 +1866,15 @@ private:
 };
 
 // TUs before a device leaves in which no further frame is handed over: `ahead` frames are already waiting in the firmware,
-// each takes the air time of a full frame at `mbps`, and 3 TU remain for the error of the phase.
-inline uint32_t awdlUniTailTu(uint32_t ahead, uint32_t mbps) {
+// each takes the air time of a full frame at `mbps`, and `marginTu` remain for the error of the phase.
+inline uint32_t awdlUniTailTu(uint32_t ahead, uint32_t mbps, uint32_t marginTu = kAwdlUniTailTu) {
     const uint32_t frameUs = 200u + 12500u / (mbps ? mbps : 6u);
-    return 3u + ((ahead + 1u) * frameUs + kAwdlTuUs - 1u) / kAwdlTuUs;
+    return marginTu + ((ahead + 1u) * frameUs + kAwdlTuUs - 1u) / kAwdlTuUs;
 }
 
 // Sends the queued frames whose device is on `chan` now. `io` is the driver, or a model of it in the host test:
 //   lock(), unlock()                    around every use of the queue; never held during a send
-//   nowMs(), tsfUs()
+//   nowMs(), nowUs(), tsfUs()
 //   room()                              whether the firmware can take one more WMI_OFFCHAN_DATA_TX
 //   sendOffchan(frm, len, mbps, &desc)  hands a frame over by WMI_OFFCHAN_DATA_TX; its report comes with `desc`
 //   sendRing(frm, len)                  puts a frame on the TCL ring
@@ -1756,19 +1884,31 @@ inline uint32_t awdlUniTailTu(uint32_t ahead, uint32_t mbps) {
 template <typename Io>
 void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint32_t mbps, bool offchan, bool blind,
                  uint8_t *scratch, Io &io) {
-    for (uint32_t pass = 0u; pass < (offchan ? 2u * kAwdlUniInFlight : 128u); ++pass) {
+    io.lock();
+    q.meter.waitEnd(io.nowUs());
+    const uint32_t passes = offchan ? 2u * q.tune.total : 128u;
+    io.unlock();
+    AwdlUniWait why = kAwdlUniNoRoom;
+    for (uint32_t pass = 0u; pass < passes; ++pass) {
         if (offchan && !io.room()) break;
         const uint64_t tsf = io.tsfUs();
         uint32_t len = 0u, rate = 0u;
         io.lock();
-        const uint32_t tailTu = offchan ? awdlUniTailTu(q.inFlight, mbps) : 3u;
+        const uint32_t tailTu = offchan ? awdlUniTailTu(q.inFlight, mbps, q.tune.tailTu) : q.tune.tailTu;
+        bool margin = false;
         const int idx = q.pick(io.nowMs(), [&](const uint8_t *dst) {
-            return blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, 2u);
+            if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, q.tune.headTu)) return true;
+            margin = margin || st.isPeerOnChanNow(dst, tsf, chan, 0u, 0u);
+            return false;
         });
         if (idx >= 0) {
             len  = q.entries[idx].len;
-            rate = q.entries[idx].sends == 0u ? mbps : 0u; // later tries use the most robust rate
+            // Later tries use the firmware's own choice: the most robust rate, and an internal queue that differs from the one
+            // for frames with a given rate, so a cause in either of them does not hit all tries of a frame.
+            rate = q.entries[idx].sends == 0u ? mbps : 0u;
             memcpy(scratch, q.entries[idx].frame, len);
+        } else {
+            why = q.blocked == kAwdlUniAway && margin ? kAwdlUniMargin : q.blocked;
         }
         io.unlock();
         if (idx < 0) break;
@@ -1778,12 +1918,51 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
         uint8_t *done = nullptr;
         io.lock();
         if (!ok) q.unpick(idx);
-        else if (offchan) q.sent(idx, descId, io.nowMs());
+        else if (offchan) q.sent(idx, descId, io.nowMs(), io.nowUs());
         else done = q.finish(idx);
         io.unlock();
         if (done) io.free(done);
         if (!ok) break;
     }
+    io.lock();
+    q.meter.waitFor(why, io.nowUs());
+    io.unlock();
 }
+
+// ---- 6. Share of the channel time ----
+// With the station on another channel the firmware divides the radio's time between the two and moves the shares by their
+// load. On request the driver fixes the shares while AWDL sends, and hands the decision back afterwards. This takes time from
+// the station, so it is off unless the user asks for it.
+struct AwdlQuota {
+    enum Step : uint8_t { kKeep = 0u, kSet, kClear };
+    static constexpr uint32_t kMin = 20u, kMax = 80u; // the firmware refuses less than 20 % for either channel
+    static constexpr uint32_t kIdleMs = 2000u;
+
+    uint32_t percent = 0u; // wanted for AWDL; 0 leaves it to the firmware
+    uint32_t setPercent = 0u, setStaMhz = 0u, setAwdlMhz = 0u;
+    uint64_t busyMs = 0u;  // last time AWDL had something to send
+    bool     active = false;
+    bool     stale = false; // a channel was restarted, so the firmware may have forgotten the shares
+
+    static bool valid(uint32_t p) { return p == 0u || (p >= kMin && p <= kMax); }
+
+    // `cross`: both interfaces are up, on different channels.
+    Step next(bool cross, uint32_t staMhz, uint32_t awdlMhz, bool sending, uint64_t nowMs) {
+        if (sending) busyMs = nowMs;
+        const bool want = percent != 0u && cross && busyMs != 0u && nowMs < busyMs + kIdleMs;
+        if (!want) {
+            const bool was = active;
+            active = stale = false;
+            return was ? kClear : kKeep;
+        }
+        if (active && !stale && setPercent == percent && setStaMhz == staMhz && setAwdlMhz == awdlMhz) return kKeep;
+        active = true;
+        stale = false;
+        setPercent = percent;
+        setStaMhz = staMhz;
+        setAwdlMhz = awdlMhz;
+        return kSet;
+    }
+};
 
 } // namespace opd2515_awdl
