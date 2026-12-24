@@ -964,6 +964,7 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+#include "../board/opd2515/package/Opd2515AuxProto.h"
 #include "../board/opd2515/package/Opd2515Rproc.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
@@ -985,8 +986,10 @@ struct BatteryPollFixture {
     uint64_t clockMs = 10;
     struct { bool enabled = false; } chgLimit;
     int rc = -1;
-    unsigned sent = 0, finished = 0;
+    unsigned sent = 0, finished = 0, evaluated = 0;
     uint64_t nowMs() const { return clockMs; }
+    uint64_t sleepClockMs() const { return clockMs; }
+    void evalChargeSwitch() { ++evaluated; }
     int opd2515_glink_send(OpdGlinkHandle *, const void *, uint32_t) { ++sent; return rc; }
     void finishCycle() { ++finished; }
     void notifyGlinkOwnersState(int) {}
@@ -1136,11 +1139,77 @@ static void testPollAsleep() {
     b.beginCycle();
     assert(b.cursor == 0 && b.inFlight);
 }
+
+// Asleep on a charger, one report in ten minutes is used to look at the battery: the charger question, then six more.
+static void testPollAsleepBattery() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    b.resetPoll();
+    b.asleep = 1;
+    b.vals[10] = 1;
+    b.validMask = 0x3fffu;
+    b.chgSw.evalMs = b.clockMs;
+    auto answer = [&] {
+        assert(b.inFlight);
+        b.inFlight = false;
+        b.req.cancelTimeout();
+        if (b.advanceAsleep()) return;
+        b.cursor++;
+        b.pumpNext();
+    };
+    auto report = [&] {
+        b.sent = 0;
+        b.clockMs += 30000;
+        b.beginCycle();
+        assert(b.cursor == 10);
+        while (b.inFlight) answer();
+        assert(b.cursor == 14 && !b.req.ms && !b.finished);
+    };
+    for (unsigned i = 1; i < 20; ++i) {
+        report();
+        assert(b.sent == 1 && !b.evaluated);
+    }
+    report();
+    assert(b.sent == 7 && b.evaluated == 1);
+    // Something to do soon: every report.
+    b.chgSw.evalMs = b.clockMs;
+    b.chgSw.low = true;
+    report();
+    assert(b.sent == 7 && b.evaluated == 2);
+    // One lost answer ends the check.
+    b.clockMs += 30000;
+    b.sent = 0;
+    b.beginCycle();
+    answer();
+    answer();
+    assert(b.inFlight && b.cursor == 1);
+    b.handleTimeout();
+    assert(b.sent == 3 && b.cursor == 14 && !b.inFlight && b.evaluated == 2);
+    // The charger went away: the answer ends it, and the next report asks only for the charger.
+    b.clockMs += 30000;
+    b.beginCycle();
+    b.vals[10] = 0;
+    b.sent = 0;
+    answer();
+    assert(b.cursor == 14 && !b.sent);
+    report();
+    assert(b.sent == 1 && b.evaluated == 2);
+    // Waking up in the middle turns it into a full cycle.
+    b.vals[10] = 1;
+    b.clockMs += 30000;
+    b.beginCycle();
+    answer();
+    b.asleep = 0;
+    for (unsigned i = 0; i < 13; ++i) answer();
+    assert(b.cursor == 13 && b.inFlight && b.evaluated == 2);
+}
 } // namespace battery_test
 
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
+    battery_test::testPollAsleepBattery();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);

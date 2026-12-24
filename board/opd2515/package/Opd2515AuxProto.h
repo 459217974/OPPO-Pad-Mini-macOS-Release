@@ -2,6 +2,7 @@
 // Zero-kernel-dependency protocol & state-machine core for OPD2515 Workstream 2:
 //   - A7:   PMK8550 Hardware RTC (PPID 0x061) + SDAM@7100 offset cell guard
 //   - A3.3: 80% Charge Limit hysteresis controller (SOCCP OUTPUT_SUSPEND prop=70)
+//   - A3.4: Automatic recharge and over-voltage stop (same prop=70)
 //   - A2.3: Under-OLED tcs3720 auto-brightness curve + hysteresis + smoothing
 //   - A2.4: bu52053nvx Hall magnetic cover open/close state machine
 //
@@ -129,6 +130,216 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         return kChgActionResume;
     }
     return kChgActionNone;
+}
+
+// ---- A3.4: Owner of prop=70 (charging on/off): charge limit, recharge, over-voltage stop ----
+// The firmware reads back 0 while charging is off, keeps that across a restart, and does not turn it on again by itself.
+constexpr uint32_t kSwitchLowMs        = 30000u;  // not charging and below the recharge voltage for this long
+constexpr uint32_t kSwitchRetryMs      = 5000u;
+constexpr uint32_t kSwitchReplyMs      = 3000u;
+constexpr uint32_t kSwitchTries        = 5u;      // writes 5 s apart, then a pause
+constexpr uint32_t kSwitchOffPauseMs   = 60000u;
+constexpr uint32_t kSwitchPauseMs      = 600000u; // between two reads or resumes, and after failed writes of 1
+constexpr uint32_t kSwitchReadTries    = 3u;
+constexpr uint32_t kSwitchMaxResumes   = 3u;      // per plug, without charging seen in between
+constexpr uint32_t kSwitchSoonMs       = 25000u;  // asleep the firmware reports about every 30 s
+constexpr int32_t  kSwitchChargingMa   = 50;
+constexpr int32_t  kSwitchOverMv       = 4500;    // sw-over-fv-mv
+constexpr uint32_t kSwitchOverSamples  = 3u;
+constexpr uint32_t kSwitchOverGapMs    = 4000u;   // samples closer together count once
+
+// live.dts oplus,comm: wired-vbatdet-mv (recharge) and sw-fv-mv (full) by batt-them-thr. 0 = do not turn charging on.
+static inline int32_t rechargeMv(int32_t centiC) {
+    if (centiC < 0 || centiC >= 5300) return 0;
+    return centiC < 500 ? 4290 : centiC < 3500 ? 4390 : centiC < 4500 ? 4370 : 4030;
+}
+static inline int32_t fullMv(int32_t centiC) {
+    if (centiC < 0 || centiC >= 5300) return 0;
+    return centiC < 3500 ? 4440 : centiC < 4500 ? 4420 : 4080;
+}
+
+struct ChargeSwitchInput {
+    bool     onlineValid;
+    bool     online;
+    bool     valid;          // status, soc, vbat, ibat and temperature are all known
+    int32_t  status;         // 1 = charging, 4 = full
+    uint32_t socPct;
+    int32_t  vbatMv;
+    int32_t  ibatMa;         // positive = charging
+    int32_t  tempCentiC;
+    bool     limitPaused;
+    bool     inputSuspended;
+    bool     fastCharging;   // a charge pump session; it has its own voltage limits
+};
+
+enum ChargeSwitchAction : uint8_t {
+    kSwitchNone = 0,
+    kSwitchRead = 1, // op=0x301 prop=70
+    kSwitchOff  = 2, // op=0x300 prop=70 val=0
+    kSwitchOn   = 3, // op=0x300 prop=70 val=1
+};
+
+struct ChargeSwitchState {
+    bool     plugged;
+    bool     plugChecked;    // the read that follows a plug-in is done
+    bool     overVolt;       // charging stays off until unplugged
+    bool     hold;           // charge limit or over-voltage wants charging off
+    bool     wroteOff;       // a 0 was sent and no 1 has been confirmed since
+    bool     askOn;
+    bool     reading;
+    bool     writing;
+    bool     target;         // value of the last write
+    bool     confirmed;      // the firmware accepted it
+    bool     low;
+    uint8_t  overCount;
+    uint8_t  sendTries;
+    uint8_t  readTries;
+    uint8_t  resumes;
+    uint64_t overMs;
+    uint64_t lowSinceMs;
+    uint64_t nextReadMs;
+    uint64_t readMs;
+    uint64_t writeMs;
+    uint64_t nextWriteMs;
+    uint64_t evalMs;
+};
+
+static inline bool chargeSwitchWritePending(const ChargeSwitchState &st) {
+    return st.hold ? !(st.confirmed && !st.target) : (st.wroteOff || st.askOn);
+}
+
+// The next write, if one is due. One write at a time, so that a reply belongs to it.
+static inline ChargeSwitchAction chargeSwitchNext(ChargeSwitchState &st, uint64_t nowMs) {
+    if (!chargeSwitchWritePending(st)) return kSwitchNone;
+    if (st.writing && nowMs - st.writeMs < kSwitchReplyMs) return kSwitchNone;
+    const bool on = !st.hold;
+    if (on != st.target) {
+        st.sendTries = 0u;
+        st.nextWriteMs = 0u;
+    }
+    if (nowMs < st.nextWriteMs) return kSwitchNone;
+    if (++st.sendTries >= kSwitchTries) {
+        st.sendTries = 0u;
+        st.nextWriteMs = nowMs + (on ? kSwitchPauseMs : kSwitchOffPauseMs);
+    } else {
+        st.nextWriteMs = nowMs + kSwitchRetryMs;
+    }
+    st.target = on;
+    st.confirmed = false;
+    st.writing = true;
+    st.writeMs = nowMs;
+    if (!on) st.wroteOff = true;
+    return on ? kSwitchOn : kSwitchOff;
+}
+
+static inline void chargeSwitchSendFailed(ChargeSwitchState &st) {
+    st.reading = false;
+    st.writing = false;
+}
+
+static inline void chargeSwitchChannelDown(ChargeSwitchState &st) {
+    chargeSwitchSendFailed(st);
+    st.confirmed = false;
+    st.plugChecked = false;
+    st.sendTries = st.readTries = 0u;
+    st.nextWriteMs = 0u;
+}
+
+static inline ChargeSwitchAction chargeSwitchOnWriteReply(ChargeSwitchState &st, int32_t res, uint64_t nowMs) {
+    if (!st.writing) return kSwitchNone;
+    st.writing = false;
+    if (res == 0) {
+        st.confirmed = true;
+        st.sendTries = 0u;
+        st.nextWriteMs = 0u;
+        if (st.target) st.wroteOff = st.askOn = false;
+    }
+    return chargeSwitchNext(st, nowMs);
+}
+
+// Charging on was asked for. The charge limit and the over-voltage stop come first.
+static inline ChargeSwitchAction chargeSwitchRequestOn(ChargeSwitchState &st, uint64_t nowMs) {
+    if (st.hold) return kSwitchNone;
+    st.askOn = true;
+    return chargeSwitchNext(st, nowMs);
+}
+
+// 1 means that the load is large or that the firmware has its own reason not to charge: leave it alone.
+static inline ChargeSwitchAction chargeSwitchOnReadReply(ChargeSwitchState &st, int32_t val, int32_t res, uint64_t nowMs) {
+    if (!st.reading) return kSwitchNone;
+    st.reading = false;
+    if (res != 0) return kSwitchNone;
+    const bool plug = !st.plugChecked;
+    st.readTries = 0u;
+    st.plugChecked = true;
+    if (val != 0) {
+        if (!plug) st.nextReadMs = nowMs + kSwitchPauseMs;
+        return kSwitchNone;
+    }
+    if (st.hold) return kSwitchNone;
+    st.nextReadMs = nowMs + kSwitchPauseMs;
+    st.resumes++;
+    return chargeSwitchRequestOn(st, nowMs);
+}
+
+static inline ChargeSwitchAction chargeSwitchEval(ChargeSwitchState &st, const ChargeSwitchInput &in, uint64_t nowMs) {
+    st.evalMs = nowMs;
+    if (in.online) {
+        st.plugged = true;
+    } else if (in.onlineValid) {
+        st.plugged = st.plugChecked = st.overVolt = st.askOn = st.reading = st.low = false;
+        st.overCount = st.readTries = st.resumes = 0u;
+        st.nextReadMs = 0u;
+    }
+    if (in.fastCharging || !st.plugged || (in.valid && in.vbatMv <= kSwitchOverMv)) {
+        st.overCount = 0u;
+    } else if (in.valid && !st.overVolt && (st.overCount == 0u || nowMs - st.overMs >= kSwitchOverGapMs)) {
+        st.overMs = nowMs;
+        if (++st.overCount >= kSwitchOverSamples) st.overVolt = true;
+    }
+    st.hold = in.limitPaused || st.overVolt;
+    if (st.hold || chargeSwitchWritePending(st)) {
+        st.low = false;
+        return chargeSwitchNext(st, nowMs);
+    }
+    if (!st.plugged || !in.valid || in.inputSuspended || in.fastCharging) {
+        st.low = false;
+        return kSwitchNone;
+    }
+    if (in.status == 1 || in.ibatMa >= kSwitchChargingMa) {
+        st.low = false;
+        st.plugChecked = true;
+        st.resumes = 0u;
+        return kSwitchNone;
+    }
+    const int32_t full = fullMv(in.tempCentiC);
+    if (!st.plugChecked && full != 0 && (in.status == 4 || in.socPct >= 100u || in.vbatMv >= full)) st.plugChecked = true;
+    const bool low = in.vbatMv <= rechargeMv(in.tempCentiC);
+    if (low && !st.low) st.lowSinceMs = nowMs;
+    st.low = low;
+    const bool plugRead = !st.plugChecked && full != 0;
+    const bool lowRead = low && nowMs - st.lowSinceMs >= kSwitchLowMs && nowMs >= st.nextReadMs &&
+                         st.resumes < kSwitchMaxResumes;
+    if ((!plugRead && !lowRead) || (st.reading && nowMs - st.readMs < kSwitchReplyMs)) return kSwitchNone;
+    if (st.readTries >= kSwitchReadTries) {
+        st.reading = false;
+        st.readTries = 0u;
+        st.plugChecked = true;
+        st.nextReadMs = nowMs + kSwitchPauseMs;
+        return kSwitchNone;
+    }
+    st.readTries++;
+    st.reading = true;
+    st.readMs = nowMs;
+    return kSwitchRead;
+}
+
+// Asleep: whether the next report of the firmware should be used to look at the battery as well.
+static inline bool chargeSwitchSleepDue(const ChargeSwitchState &st, uint64_t nowMs) {
+    const bool soon = (chargeSwitchWritePending(st) && nowMs >= st.nextWriteMs) ||
+                      (st.low && nowMs >= st.nextReadMs && st.resumes < kSwitchMaxResumes) ||
+                      (st.overCount != 0u && !st.overVolt);
+    return nowMs - st.evalMs >= (soon ? kSwitchSoonMs : kSwitchPauseMs);
 }
 
 // ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----

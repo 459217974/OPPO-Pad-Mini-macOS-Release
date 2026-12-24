@@ -65,6 +65,372 @@ void testChargeLimit() {
     assert(st.pauseCount == 3u && st.resumeCount == 3u);
 }
 
+// The charging firmware as far as prop 70 goes, driven as the battery driver does it: one evaluation per poll.
+struct SwitchSim {
+    ChargeSwitchState st = {};
+    ChargeSwitchInput in = {};
+    uint64_t ms = 1000u;
+    int32_t  prop70 = 1;
+    int      sendRc = 0;
+    int32_t  res = 0;
+    bool     lost = false; // no reply
+    unsigned reads = 0u, on = 0u, off = 0u;
+
+    SwitchSim() {
+        in.onlineValid = in.online = in.valid = true;
+        in.status = 1;
+        in.socPct = 70u;
+        in.vbatMv = 4200;
+        in.ibatMa = 1000;
+        in.tempCentiC = 2500;
+    }
+    void run(ChargeSwitchAction act) {
+        while (act != kSwitchNone) {
+            const bool read = act == kSwitchRead;
+            const int32_t val = act == kSwitchOn ? 1 : 0;
+            ++(read ? reads : val ? on : off);
+            if (sendRc != 0) return chargeSwitchSendFailed(st);
+            if (!read && !lost && res == 0) prop70 = val;
+            if (lost) return;
+            act = read ? chargeSwitchOnReadReply(st, prop70, res, ms) : chargeSwitchOnWriteReply(st, res, ms);
+        }
+    }
+    void poll(unsigned n = 1u, uint64_t step = 5000u) {
+        while (n--) {
+            run(chargeSwitchEval(st, in, ms));
+            ms += step;
+        }
+    }
+    void idle(int32_t mv, int32_t status = 2) {
+        in.status = status;
+        in.ibatMa = -2;
+        in.vbatMv = mv;
+    }
+    void plug(bool on_) {
+        in.online = on_;
+        poll();
+    }
+};
+
+void testRechargeThresholds() {
+    const struct { int32_t t, rech, full; } k[] = {
+        { -1, 0, 0 }, { 0, 4290, 4440 }, { 499, 4290, 4440 }, { 500, 4390, 4440 }, { 3499, 4390, 4440 },
+        { 3500, 4370, 4420 }, { 4499, 4370, 4420 }, { 4500, 4030, 4080 }, { 5299, 4030, 4080 }, { 5300, 0, 0 },
+    };
+    for (const auto &r : k) assert(rechargeMv(r.t) == r.rech && fullMv(r.t) == r.full);
+}
+
+void testRecharge() {
+    { // Charges to full, stays there, and is turned on again once the voltage has been low for 30 s.
+        SwitchSim s;
+        s.poll(20u);
+        assert(s.reads == 0u && s.on == 0u && s.off == 0u);
+        s.idle(4440, 4);
+        s.in.socPct = 100u;
+        s.prop70 = 0;
+        s.poll(1000u);
+        assert(s.reads == 0u && s.on == 0u);
+        s.idle(4391);
+        s.poll(100u);
+        assert(s.reads == 0u);
+        s.idle(4390);
+        s.poll(6u);
+        assert(s.reads == 0u);
+        s.poll();
+        assert(s.reads == 1u && s.on == 1u && s.prop70 == 1 && !chargeSwitchWritePending(s.st));
+        s.in.status = 1;
+        s.in.ibatMa = 340;
+        s.poll(500u);
+        assert(s.reads == 1u && s.on == 1u && s.st.resumes == 0u);
+    }
+    { // Reports in quick succession do not shorten the 30 s; a voltage that recovers starts them again.
+        SwitchSim s;
+        s.poll();
+        s.idle(4300);
+        s.prop70 = 0;
+        s.poll(290u, 100u);
+        s.idle(4400);
+        s.poll(1u, 100u);
+        s.idle(4300);
+        s.poll(290u, 100u);
+        assert(s.reads == 0u);
+        s.poll(20u, 100u);
+        assert(s.reads == 1u && s.on == 1u);
+    }
+    { // Large load: prop 70 is 1, so nothing is written, and it is read every ten minutes at most.
+        SwitchSim s;
+        s.poll();
+        s.idle(4100);
+        s.in.ibatMa = -900;
+        s.poll(720u); // one hour
+        assert(s.reads >= 5u && s.reads <= 7u && s.on == 0u && s.off == 0u);
+    }
+    { // The firmware turns it off again each time: three resumes per plug, ten minutes apart.
+        SwitchSim s;
+        s.poll();
+        s.idle(4100);
+        uint64_t last = 0u;
+        for (unsigned i = 0; i < 2000u; ++i) {
+            const unsigned was = s.on;
+            s.prop70 = 0;
+            s.poll();
+            if (s.on == was) continue;
+            assert(last == 0u || s.ms - last >= kSwitchPauseMs);
+            last = s.ms;
+        }
+        assert(s.on == 3u);
+        s.plug(false);
+        s.plug(true);
+        assert(s.on == 4u);
+    }
+    { // Temperature: off below 0 C and from 53 C, lower limits when warm.
+        const struct { int32_t t, mv; bool on; } k[] = {
+            { -1, 3900, false }, { 5300, 3900, false }, { 100, 4300, false }, { 100, 4290, true },
+            { 4000, 4371, false }, { 4000, 4370, true }, { 4600, 4031, false }, { 4600, 4030, true },
+        };
+        for (const auto &r : k) {
+            SwitchSim s;
+            s.poll();
+            s.prop70 = 0;
+            s.idle(r.mv);
+            s.in.tempCentiC = r.t;
+            s.poll(20u);
+            assert(s.on == (r.on ? 1u : 0u));
+        }
+    }
+    { // `batt suspend`, a charge pump session and missing values keep it out.
+        for (unsigned i = 0; i < 3u; ++i) {
+            SwitchSim s;
+            s.poll();
+            s.prop70 = 0;
+            s.idle(4100);
+            s.in.inputSuspended = i == 0u;
+            s.in.fastCharging = i == 1u;
+            s.in.valid = i != 2u;
+            s.poll(100u);
+            assert(s.reads == 0u && s.on == 0u);
+        }
+    }
+}
+
+void testRechargePlug() {
+    { // Boot with the charger in and prop 70 left at 0: the first poll restores it, above the recharge voltage too.
+        SwitchSim s;
+        s.prop70 = 0;
+        s.idle(4420);
+        s.poll();
+        assert(s.reads == 1u && s.on == 1u);
+    }
+    { // Full: left alone until the voltage drops.
+        SwitchSim s;
+        s.prop70 = 0;
+        s.idle(4450);
+        s.poll(50u);
+        assert(s.reads == 0u && s.on == 0u);
+    }
+    { // Each plug-in is checked once.
+        SwitchSim s;
+        s.idle(4420);
+        s.poll(50u);
+        assert(s.reads == 1u && s.on == 0u);
+        s.plug(false);
+        s.poll(10u);
+        s.prop70 = 0;
+        s.plug(true);
+        assert(s.reads == 2u && s.on == 1u);
+    }
+    { // One unanswered online question is not an unplug.
+        SwitchSim s;
+        s.idle(4420);
+        s.poll();
+        s.in.online = s.in.onlineValid = false;
+        s.poll();
+        s.in.online = s.in.onlineValid = true;
+        s.poll();
+        assert(s.reads == 1u);
+    }
+    { // The read gets no answer: three tries, then a pause.
+        SwitchSim s;
+        s.idle(4420);
+        s.lost = true;
+        s.poll(50u);
+        assert(s.reads == 3u && s.on == 0u);
+    }
+}
+
+void testSwitchLimitAndFailures() {
+    { // Charge limit: one write each way, no recharge while paused.
+        SwitchSim s;
+        s.poll();
+        s.in.limitPaused = true;
+        s.idle(4100);
+        s.poll(500u);
+        assert(s.off == 1u && s.on == 0u && s.reads == 0u && s.prop70 == 0);
+        // Another driver asks for charging: refused.
+        assert(chargeSwitchRequestOn(s.st, s.ms) == kSwitchNone && !s.st.askOn);
+        s.in.limitPaused = false;
+        s.poll();
+        assert(s.on == 1u && s.prop70 == 1);
+        s.run(chargeSwitchRequestOn(s.st, s.ms));
+        assert(s.on == 2u);
+    }
+    for (unsigned how = 0; how < 3u; ++how) { // The resume is refused by the queue, unanswered, or refused by the firmware.
+        SwitchSim s;
+        s.poll();
+        s.in.limitPaused = true;
+        s.poll();
+        s.in.limitPaused = false;
+        s.sendRc = how == 0u ? -1 : 0;
+        s.lost = how == 1u;
+        s.res = how == 2u ? 5 : 0;
+        s.poll(3u);
+        assert(s.on == 3u && s.prop70 == 0 && chargeSwitchWritePending(s.st));
+        s.poll(100u);
+        assert(s.on == 5u); // then a pause of ten minutes
+        s.sendRc = 0;
+        s.lost = false;
+        s.res = 0;
+        s.poll(30u);
+        assert(s.on == 6u && s.prop70 == 1 && !chargeSwitchWritePending(s.st));
+        s.poll(500u);
+        assert(s.on == 6u);
+    }
+    { // A lost pause is sent again, and after five tries once a minute.
+        SwitchSim s;
+        s.poll();
+        s.sendRc = -1;
+        s.in.limitPaused = true;
+        s.poll(5u);
+        assert(s.off == 5u);
+        s.poll(11u);
+        assert(s.off == 5u);
+        s.sendRc = 0;
+        s.poll(2u);
+        assert(s.off == 6u && s.prop70 == 0);
+    }
+    { // Unplugged while paused: the resume goes out without a charger as well.
+        SwitchSim s;
+        s.poll();
+        s.in.limitPaused = true;
+        s.poll();
+        s.in.limitPaused = false;
+        s.sendRc = -1;
+        s.plug(false);
+        s.sendRc = 0;
+        s.poll();
+        assert(s.on == 2u && s.prop70 == 1);
+    }
+    { // The limit is released before the pause is answered: the resume waits for that answer.
+        SwitchSim s;
+        s.poll();
+        s.in.limitPaused = true;
+        assert(chargeSwitchEval(s.st, s.in, s.ms) == kSwitchOff);
+        s.in.limitPaused = false;
+        assert(chargeSwitchEval(s.st, s.in, s.ms + 100u) == kSwitchNone);
+        assert(chargeSwitchOnWriteReply(s.st, 0, s.ms + 200u) == kSwitchOn);
+        assert(chargeSwitchOnWriteReply(s.st, 0, s.ms + 300u) == kSwitchNone && !chargeSwitchWritePending(s.st));
+    }
+    { // The firmware restarts while paused: the pause is written again.
+        SwitchSim s;
+        s.poll();
+        s.in.limitPaused = true;
+        s.poll();
+        chargeSwitchChannelDown(s.st);
+        s.prop70 = 1;
+        s.poll();
+        assert(s.off == 2u && s.prop70 == 0);
+    }
+}
+
+void testOverVoltage() {
+    { // Three samples in a row turn charging off for this plug.
+        SwitchSim s;
+        s.in.vbatMv = 4501;
+        s.poll(2u);
+        s.in.vbatMv = 4500;
+        s.poll();
+        s.in.vbatMv = 4501;
+        s.poll(2u);
+        assert(s.off == 0u);
+        s.poll();
+        assert(s.off == 1u && s.prop70 == 0 && s.st.hold);
+        s.idle(4000);
+        s.poll(1000u);
+        assert(s.on == 0u && s.reads == 0u && s.off == 1u);
+        assert(chargeSwitchRequestOn(s.st, s.ms) == kSwitchNone);
+        s.plug(false);
+        assert(s.on == 1u && s.prop70 == 1 && !s.st.hold);
+    }
+    { // Reports in quick succession count once; a charge pump session has its own limits.
+        SwitchSim s;
+        s.in.vbatMv = 4510;
+        s.poll(20u, 100u);
+        assert(s.off == 0u);
+        s.in.fastCharging = true;
+        s.poll(20u);
+        assert(s.off == 0u && s.st.overCount == 0u);
+    }
+    { // The stop is sent until it is confirmed.
+        SwitchSim s;
+        s.in.vbatMv = 4510;
+        s.res = 1;
+        s.poll(5u);
+        assert(s.off == 3u && s.prop70 == 1);
+        s.res = 0;
+        s.poll();
+        assert(s.off == 4u && s.prop70 == 0);
+    }
+}
+
+void testSwitchAsleep() {
+    // Asleep the firmware reports every 30 s. Returns the number of battery checks in `n` reports.
+    const auto sleep = [](SwitchSim &s, unsigned n) {
+        unsigned checks = 0u;
+        while (n--) {
+            s.ms += 30000u;
+            if (!chargeSwitchSleepDue(s.st, s.ms)) continue;
+            ++checks;
+            s.poll(1u, 0u);
+        }
+        return checks;
+    };
+    { // Nothing to do: six checks an hour.
+        SwitchSim s;
+        s.poll();
+        s.idle(4430);
+        assert(sleep(s, 120u) == 6u);
+    }
+    { // Low while asleep: seen within ten minutes, turned on with the second check.
+        SwitchSim s;
+        s.poll();
+        s.idle(4300);
+        s.prop70 = 0;
+        assert(sleep(s, 20u) <= 2u);
+        assert(s.prop70 == 0 || s.on == 1u);
+        assert(sleep(s, 1u) <= 1u && s.on == 1u && s.prop70 == 1);
+    }
+    { // Large load or a firmware that keeps refusing: the checks stay rare.
+        SwitchSim s;
+        s.poll();
+        s.idle(4100);
+        assert(sleep(s, 120u) <= 14u && s.on == 0u);
+        s.prop70 = 0;
+        s.res = 7;
+        assert(sleep(s, 120u) <= 30u);
+    }
+    { // A resume that was not confirmed before the sleep is sent again there.
+        SwitchSim s;
+        s.poll();
+        s.in.limitPaused = true;
+        s.poll();
+        s.in.limitPaused = false;
+        s.lost = true;
+        s.poll();
+        s.lost = false;
+        assert(sleep(s, 1u) == 1u && s.prop70 == 1);
+    }
+}
+
 void testAutoBrightness() {
     AutoBrightnessState st = {};
     autoBrightnessInit(st, 55u);
@@ -127,8 +493,14 @@ void testHallCover() {
 int main() {
     testRtcLogic();
     testChargeLimit();
+    testRechargeThresholds();
+    testRecharge();
+    testRechargePlug();
+    testSwitchLimitAndFailures();
+    testOverVoltage();
+    testSwitchAsleep();
     testAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (4/4 suites: A7 RTC cell guard, A3.3 80%% charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard, A3.3 80%% charge limit, A3.4 recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }
