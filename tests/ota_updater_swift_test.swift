@@ -291,6 +291,22 @@ func testCompliantSchemaV2SourceBuildAndOssOnly() {
     )
     expect(blocked.contains(where: { $0.code == .builderNotReady }), "source_build must block when local builder not ready")
 
+    // A tablet without developer tools is sent to the offline package and never to a terminal command
+    let noTools = OPDLocalBuilderCheck.developerToolsMissing(fileExists: { _ in false })
+    expect(noTools?.ready == false && noTools?.remediation.contains("离线包") == true, "no developer tools must block")
+    for tool in ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app"] {
+        expect(OPDLocalBuilderCheck.developerToolsMissing(fileExists: { $0 == tool }) == nil, "\(tool) is enough")
+    }
+    let noHint = OPDBreakingGate.evaluate(
+        manifest: srcManifest,
+        buildInfo: goodBuild,
+        efiVersion: "0x3d,0x3e-74ed59f",
+        firmwareVerifier: { _ in (true, true) },
+        builderVerifier: { _ in OPDLocalBuilderCheck(ready: false) }
+    ).first(where: { $0.code == .builderNotReady })
+    expect(noHint?.remediation.contains("离线包") == true && noHint?.remediation.contains("sudo") == false,
+           "default remediation must be the offline package")
+
     // 2. Ready local builder passes cleanly & diffPlan includes source-tarball
     let okBlockers = OPDBreakingGate.evaluate(
         manifest: srcManifest,

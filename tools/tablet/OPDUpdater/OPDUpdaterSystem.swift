@@ -870,6 +870,10 @@ public enum OPDLocalBuilderBridge {
                 remediation: "请先升级新版 OPDTouchControl.app（内置 ota_local_build.py）或设置 OPD_OTA_BUILDER_SCRIPT。"
             )
         }
+        if let missing = OPDLocalBuilderCheck.developerToolsMissing(
+            fileExists: { FileManager.default.fileExists(atPath: $0) }) {
+            return missing
+        }
         do {
             let out = try OPDProcessRunner.run(
                 "/usr/bin/python3",
@@ -886,7 +890,7 @@ public enum OPDLocalBuilderBridge {
             return OPDLocalBuilderCheck(
                 ready: out.exitCode == 0,
                 detail: (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines),
-                remediation: "运行 `sudo opd-updater init-builder` 初始化本地构建工作区。"
+                remediation: OPDLocalBuilderCheck.offlinePackageHint
             )
         } catch {
             return OPDLocalBuilderCheck(

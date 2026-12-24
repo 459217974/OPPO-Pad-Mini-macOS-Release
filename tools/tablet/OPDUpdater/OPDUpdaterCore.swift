@@ -178,6 +178,16 @@ public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
         self.detail = detail
         self.remediation = remediation
     }
+
+    public static let offlinePackageHint = "请改用离线包更新：在电脑上生成 .opdpkg 文件，再拖进「系统更新」页安装。"
+
+    /// Without developer tools /usr/bin/python3 is only a stub that offers to install them, so it must not be run.
+    public static func developerToolsMissing(fileExists: (String) -> Bool) -> OPDLocalBuilderCheck? {
+        let tools = ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app"]
+        guard !tools.contains(where: fileExists) else { return nil }
+        return OPDLocalBuilderCheck(ready: false, detail: "本机没有安装开发工具，无法在平板上编译这个版本。",
+                                    remediation: offlinePackageHint)
+    }
 }
 
 public struct OPDOtaManifest: Codable, Equatable, Sendable {
@@ -1064,7 +1074,7 @@ public enum OPDBreakingGate {
                     title: "本机合规构建环境尚未就绪",
                     detail: bCheck.detail.isEmpty ? "本版本采用开源源码本机增量编译 OTA，需先初始化本机工作区。" : bCheck.detail,
                     remediation: bCheck.remediation.isEmpty
-                        ? "在平板终端运行 `sudo opd-updater init-builder` 初始化本地 UniXNU 工作区与固件缓存（仅需一次）。"
+                        ? OPDLocalBuilderCheck.offlinePackageHint
                         : bCheck.remediation
                 ))
             }
