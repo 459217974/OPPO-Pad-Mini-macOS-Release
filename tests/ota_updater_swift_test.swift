@@ -711,6 +711,35 @@ private func testGitHubRateLimitAndDirectReleaseFallback() {
     expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/459217974/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
 }
 
+func physicalFootprint() -> UInt64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let rc = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return rc == KERN_SUCCESS ? info.phys_footprint : 0
+}
+
+/// Hashing a boot image must not leave the image's bytes in the memory of a daemon that runs for weeks.
+func testFileHashReleasesChunks() {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("ota-hash-\(getpid()).bin")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let size = 128 << 20
+    expect(FileManager.default.createFile(atPath: url.path, contents: nil), "create the hash test file")
+    do {
+        let fh = try FileHandle(forWritingTo: url)
+        try fh.truncate(atOffset: UInt64(size))
+        try fh.close()
+    } catch { expect(false, "write the hash test file: \(error)") }
+    let before = physicalFootprint()
+    let digest = try? OPDOtaCrypto.sha256Hex(fileURL: url)
+    let after = physicalFootprint()
+    expect(digest == OPDOtaCrypto.sha256Hex(data: Data(count: size)), "file and data digests must match")
+    expect(before > 0 && after < before + (32 << 20), "hashing 128 MB kept \((after &- before) >> 20) MB")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -723,6 +752,7 @@ struct OtaUpdaterSwiftTestMain {
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
-        print("PASS: ota_updater_swift_test (9/9 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback 100% GREEN)")
+        testFileHashReleasesChunks()
+        print("PASS: ota_updater_swift_test (10/10 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
     }
 }

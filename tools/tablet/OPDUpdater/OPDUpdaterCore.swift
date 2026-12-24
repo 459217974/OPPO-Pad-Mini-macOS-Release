@@ -710,11 +710,12 @@ public enum OPDOtaCrypto {
         let fh = try FileHandle(forReadingFrom: fileURL)
         defer { try? fh.close() }
         var hasher = SHA256()
-        while true {
+        // The daemon's threads drain no autorelease pool of their own, so each chunk would stay until the process ends.
+        while try autoreleasepool(invoking: {
             let chunk = try fh.read(upToCount: 1 << 20) ?? Data()
-            if chunk.isEmpty { break }
             hasher.update(data: chunk)
-        }
+            return !chunk.isEmpty
+        }) {}
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
     }
