@@ -33,6 +33,8 @@ struct LockScreenCoreSwiftTest {
         testUnlockStartsOver()
         testOPDUnlockOwnsLockScreen()
         testUnknownUnlockStateKeepsKeyboardDown()
+        testUnlockReply()
+        testUnlockQueryWaitsForDaemon()
         testHardwareKeyboard()
         testLoginWindow()
         testNeverVisibleWithoutRaise()
@@ -41,7 +43,7 @@ struct LockScreenCoreSwiftTest {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_core_swift_test (11 suites)")
+        print("PASS: lock_screen_core_swift_test (13 suites)")
     }
 
     private static func testDesktopIsUntouched() {
@@ -104,6 +106,49 @@ struct LockScreenCoreSwiftTest {
             check(decide(true, finished: finished) == .inactive, "OPDUnlock is on")
             check(decide(false, finished: finished) == raised, "OPDUnlock is off")
         }
+    }
+
+    private static func testUnlockReply() {
+        func reply(_ s: String) -> OPDUnlockReply { OPDUnlockReply(status: Data(s.utf8)) }
+        check(reply("{\"ok\":true,\"authdbEnabled\":true}\n") == .enabled, "OPDUnlock is on")
+        check(reply("{\"ok\":true,\"authdbEnabled\":false}\n") == .disabled, "OPDUnlock is off")
+        check(reply("{\"ok\":false,\"error\":\"unknown_cmd\"}\n") == .disabled, "a daemon that answers is not asked again")
+        check(reply("") == .noAnswer && reply("{\"ok\":tr") == .noAnswer, "nothing or a cut-off line is no answer")
+    }
+
+    /// Runs the query against a daemon that starts answering `answer` at `readyAt`. A silent attempt takes
+    /// `silence` seconds, or its whole limit if that is shorter.
+    private static func runQuery(
+        patience: TimeInterval, readyAt: TimeInterval, answer: OPDUnlockReply, silence: TimeInterval = 0
+    ) -> (enabled: Bool, attempts: Int, elapsed: TimeInterval) {
+        var clock: TimeInterval = 0
+        var attempts = 0
+        let enabled = OPDUnlockQuery.isEnabled(patience: patience, now: { clock }, sleep: { clock += $0 }) { limit in
+            attempts += 1
+            check(limit > 0 && limit <= OPDUnlockQuery.timeout, "attempt limit \(limit)")
+            if clock >= readyAt { return answer }
+            clock += min(silence, limit)
+            return .noAnswer
+        }
+        return (enabled, attempts, clock)
+    }
+
+    private static func testUnlockQueryWaitsForDaemon() {
+        let wait = OPDUnlockQuery.loginWindowPatience
+        let late = runQuery(patience: wait, readyAt: 1.5, answer: .enabled)
+        check(late.enabled && late.elapsed < 1.8, "a daemon that starts late is found soon after it listens (\(late))")
+        for answer in [OPDUnlockReply.enabled, .disabled] {
+            let ready = runQuery(patience: wait, readyAt: 0, answer: answer)
+            check(ready.enabled == (answer == .enabled) && ready.attempts == 1 && ready.elapsed == 0,
+                  "an answer ends the wait (\(ready))")
+        }
+        for silence in [0, 0.7, 4, 10] {
+            let r = runQuery(patience: wait, readyAt: .infinity, answer: .enabled, silence: silence)
+            check(!r.enabled && r.attempts > 1 && r.elapsed > wait - 0.5 && r.elapsed < wait + 0.5,
+                  "a silent daemon counts as off after the wait (\(r))")
+        }
+        let absent = runQuery(patience: 0, readyAt: 1, answer: .enabled)
+        check(!absent.enabled && absent.attempts == 1 && absent.elapsed == 0, "no daemon installed, no wait (\(absent))")
     }
 
     private static func testHardwareKeyboard() {

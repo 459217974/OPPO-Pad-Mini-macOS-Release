@@ -112,7 +112,7 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         hid.start()
 
         if isLoginWindow {
-            unlockStatus.refresh { [weak self] in
+            unlockStatus.refresh(waitsForDaemon: true) { [weak self] in
                 guard let self else { return }
                 let delay = self.unlockStatus.isActive ? Self.unlockScreenStartDelay : 0
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in

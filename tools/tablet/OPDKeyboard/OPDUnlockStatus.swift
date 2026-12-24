@@ -8,9 +8,14 @@ import Foundation
 final class OPDUnlockStatus {
     private(set) var isActive = false
 
-    func refresh(completion: (@MainActor () -> Void)? = nil) {
+    /// Readable by every user, unlike the daemon's own directory.
+    private nonisolated static let daemonPlist = "/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist"
+
+    /// `waitsForDaemon` gives an installed daemon time to start listening.
+    func refresh(waitsForDaemon: Bool = false, completion: (@MainActor () -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let active = Self.query()
+            let waits = waitsForDaemon && FileManager.default.fileExists(atPath: Self.daemonPlist)
+            let active = OPDUnlockQuery.isEnabled(patience: waits ? OPDUnlockQuery.loginWindowPatience : 0, ask: Self.query)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self?.isActive = active
@@ -20,14 +25,13 @@ final class OPDUnlockStatus {
         }
     }
 
-    /// False when the daemon is not installed or does not answer.
-    private nonisolated static func query() -> Bool {
+    private nonisolated static func query(timeout: TimeInterval) -> OPDUnlockReply {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return .noAnswer }
         defer { close(fd) }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 4, tv_usec: 0)
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32(timeout.truncatingRemainder(dividingBy: 1) * 1_000_000))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -42,7 +46,7 @@ final class OPDUnlockStatus {
             }
         }
         let request = Array("{\"cmd\":\"status\"}\n".utf8)
-        guard connected == 0, write(fd, request, request.count) == request.count else { return false }
+        guard connected == 0, write(fd, request, request.count) == request.count else { return .noAnswer }
 
         var reply = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -51,7 +55,6 @@ final class OPDUnlockStatus {
             if n <= 0 { break }
             reply.append(contentsOf: buf[0..<n])
         }
-        let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any]
-        return object?["authdbEnabled"] as? Bool ?? false
+        return OPDUnlockReply(status: reply)
     }
 }

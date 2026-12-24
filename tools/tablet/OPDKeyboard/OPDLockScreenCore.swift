@@ -44,6 +44,49 @@ public struct OPDLockScreenInputs: Equatable, Sendable {
     }
 }
 
+/// What a status query to opd-unlockd returned.
+public enum OPDUnlockReply: Equatable, Sendable {
+    case enabled
+    case disabled
+    /// The daemon is not running, not listening yet, or too slow.
+    case noAnswer
+
+    public init(status reply: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] else {
+            self = .noAnswer
+            return
+        }
+        self = object["authdbEnabled"] as? Bool == true ? .enabled : .disabled
+    }
+}
+
+/// Asks opd-unlockd whether OPDUnlock is on. At a cold boot the login window can come up before the daemon listens.
+public enum OPDUnlockQuery {
+    public static let timeout: TimeInterval = 4
+    public static let retryInterval: TimeInterval = 0.2
+    /// How long the login window waits for an installed daemon.
+    public static let loginWindowPatience: TimeInterval = 5
+
+    /// Asks once, then again after each `noAnswer` until `patience` seconds have passed. No answer counts as off.
+    /// `ask` gets the number of seconds it may take.
+    public static func isEnabled(
+        patience: TimeInterval,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        ask: (TimeInterval) -> OPDUnlockReply
+    ) -> Bool {
+        let deadline = now() + patience
+        var limit = timeout
+        while true {
+            let reply = ask(limit)
+            if reply != .noAnswer { return reply == .enabled }
+            guard now() + retryInterval < deadline else { return false }
+            sleep(retryInterval)
+            limit = min(timeout, max(retryInterval, deadline - now()))
+        }
+    }
+}
+
 /// What the keyboard should look like right now.
 public struct OPDLockScreenDecision: Equatable, Sendable {
     /// Keep the keyboard windows in the space above the lock screen.
