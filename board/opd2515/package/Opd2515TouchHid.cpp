@@ -47,6 +47,7 @@ extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" {
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
+extern int  opd2515_buttons_is_screen_off(void);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
@@ -312,6 +313,16 @@ static volatile uint32_t gCtrlSetCount = 0;
 // Virtual Keyboard Report ID 7 injection telemetry & atomic 2D physical sensor direct-touch rect
 static volatile uint32_t gKbdInjectSetCnt  = 0;
 static volatile uint32_t gKbdInjectDropCnt = 0;
+static volatile uint64_t gPingAbs          = 0; // the latest activity ping of an external pointer
+static volatile uint64_t gBeforePingAbs    = 0; // the driver's own input time before that ping
+
+// Input that the touch driver itself saw. A display-off request is given with the pointer that sends the pings, so the
+// blank decision uses this time instead of opd2515_ui_hid_abs.
+extern "C" uint64_t opd2515_ui_driver_input_abs(void) {
+    return opd2515_kbd::kbdDriverInputAbs(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE),
+                                          __atomic_load_n(&gPingAbs, __ATOMIC_ACQUIRE),
+                                          __atomic_load_n(&gBeforePingAbs, __ATOMIC_ACQUIRE));
+}
 static volatile uint32_t gKbdInjectErrCnt  = 0;
 static volatile uint32_t gKbdWdogReleases  = 0;
 static volatile uint32_t gKbdActiveMods    = 0;
@@ -1050,6 +1061,22 @@ static IOReturn handleKbdInjectSetReport(IOMemoryDescriptor *report) {
                 if (packed == 0ULL) {
                     __atomic_store_n(&gKbdDirectRect2Packed, 0ULL, __ATOMIC_RELEASE);
                 }
+            }
+            return kIOReturnSuccess;
+        }
+        case opd2515_kbd::kKbdOpUserInputPing: {
+            // External HID bridge (e.g. Bluetooth trackpad) active-input hint:
+            // refresh ui_hid_abs + wake CPU/GPU governor only while screen is on,
+            // with zero impact on 6KRO keyboard state, direct-touch rects, or idle/video power.
+            if (opd2515_buttons_is_screen_off() == 0) {
+                const uint64_t now = mach_absolute_time();
+                uint64_t ns = 0ULL;
+                absolutetime_to_nanoseconds(now, &ns);
+                __atomic_store_n(&gBeforePingAbs, opd2515_ui_driver_input_abs(), __ATOMIC_RELEASE);
+                __atomic_store_n(&gPingAbs, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
+                opd2515_gov_wake_on_input(now);
             }
             return kIOReturnSuccess;
         }

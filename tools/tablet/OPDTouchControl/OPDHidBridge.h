@@ -115,6 +115,8 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
 - (BOOL)sendConsumerTap:(uint16_t)usage;
 - (BOOL)clearAllKeys;
+// Tells the kernel that an external pointer is in use, so the CPU/GPU governors keep the UI responsive.
+- (BOOL)sendUserInputPing;
 - (BOOL)setDirectTouchRectX0:(uint16_t)x0 y0:(uint16_t)y0 x1:(uint16_t)x1 y1:(uint16_t)y1 flags:(uint8_t)flags;
 - (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
 - (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;

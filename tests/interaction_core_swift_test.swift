@@ -7,6 +7,7 @@
 //   5. Double-tap detector (native clickCount == 2, touch-synthesized clickCount == 1, jitter/timeout/triple-tap)
 //   6. Focused input hit-testing with tolerance and empty-frame fallback
 //   7. Portrait secondary window (AXSheet / AXDialog) classification, monitoring gate, and overflow fit geometry
+//   8. External pointer ping rate limit
 
 import CoreGraphics
 import Foundation
@@ -46,12 +47,13 @@ struct InteractionCoreSwiftTest {
         testDoubleTapDetector()
         testPointMatchesFocusedInput()
         testPortraitSecondaryWindowFit()
+        testInputPingGate()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (7/7 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit 100% GREEN)")
+        print("PASS: interaction_core_swift_test (8/8 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + ping gate 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -334,5 +336,18 @@ struct InteractionCoreSwiftTest {
         } else {
             check(false, "overflowing movable dialog should produce adjustment")
         }
+    }
+    private static func testInputPingGate() {
+        var gate = OPDInputPingGate()
+        check(gate.shouldSend(at: 5.0), "first event sends")
+        check(!gate.shouldSend(at: 5.0), "same timestamp is limited")
+        check(!gate.shouldSend(at: 5.119), "119 ms is limited")
+        check(gate.shouldSend(at: 5.121), "121 ms sends")
+        check(!gate.shouldSend(at: 5.2), "interval counts from the last ping")
+        check(gate.shouldSend(at: 1.0), "a timestamp that went backwards sends")
+
+        var busy = OPDInputPingGate()
+        let sent = (0..<240).filter { busy.shouldSend(at: 100.0 + Double($0) / 240.0) }.count
+        check(sent <= 9 && sent >= 7, "240 events in one second give 7...9 pings: \(sent)")
     }
 }

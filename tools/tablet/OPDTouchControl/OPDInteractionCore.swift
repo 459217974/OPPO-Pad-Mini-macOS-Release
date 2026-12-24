@@ -454,3 +454,20 @@ public func opdPointMatchesFocusedInput(
     }
     return focusedFrame.insetBy(dx: -tolerance, dy: -tolerance).contains(clickPoint)
 }
+
+// MARK: - External Pointer Activity
+
+/// Limits activity pings to one per 120 ms: shorter than the 200 ms GPU activity window they keep open.
+public struct OPDInputPingGate {
+    public static let interval: TimeInterval = 0.12
+    private var last: TimeInterval = -.infinity
+
+    public init() {}
+
+    /// `timestamp` is the event time in seconds since boot. A time before the last ping also counts as due.
+    public mutating func shouldSend(at timestamp: TimeInterval) -> Bool {
+        if timestamp >= last && timestamp - last < Self.interval { return false }
+        last = timestamp
+        return true
+    }
+}

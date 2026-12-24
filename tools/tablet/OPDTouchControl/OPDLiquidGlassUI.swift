@@ -597,6 +597,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var transitionController: OPDRotationTransitionController?
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
+    private var pointerPingMonitor: Any?
+    private var pointerPingGate = OPDInputPingGate()
     private var sessionActiveObserver: NSObjectProtocol?
     private var loginWindowKbdStarted = false
     private var lockScreenCoordinator: OPDLockScreenCoordinator?
@@ -836,6 +838,17 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // A Bluetooth or USB pointer bypasses the touch driver, so the kernel learns about its activity from here.
+        // Pointer events need no Accessibility or Input Monitoring grant.
+        pointerPingMonitor = NSEvent.addGlobalMonitorForEvents(matching: [
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
+        ]) { [weak self] ev in
+            let timestamp = ev.timestamp
+            MainActor.assumeIsolated {
+                guard let self, self.pointerPingGate.shouldSend(at: timestamp) else { return }
+                _ = self.store.bridge.sendUserInputPing()
+            }
+        }
         // Backward-compatible section-open shortcuts
         dnc.addObserver(forName: Notification.Name("org.unixnu.opdtouch.SetExpanded"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.mainWindowController?.show(section: .touch) }
@@ -978,6 +991,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         if let m = lockKeyMonitor {
             NSEvent.removeMonitor(m)
             lockKeyMonitor = nil
+        }
+        if let m = pointerPingMonitor {
+            NSEvent.removeMonitor(m)
+            pointerPingMonitor = nil
         }
         if let item = keyboardStatusItem {
             NSStatusBar.system.removeStatusItem(item)

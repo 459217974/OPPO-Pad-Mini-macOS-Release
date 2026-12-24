@@ -123,6 +123,7 @@ extern volatile uint32_t opd2515_ui_swap_mask;
 extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
+uint64_t opd2515_ui_driver_input_abs(void);
 extern volatile uint32_t native_legacy_swap_accepted_count;
 }
 
@@ -1860,7 +1861,7 @@ extern "C" bool opd2515_idle_sleep_on_blank(void) {
     const uint64_t now = mach_absolute_time();
     if (!opd2515_lpm::idleBlankTurnsOff(__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE), opd2515_buttons_is_screen_off() != 0,
                                         __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
-                                        msSince(__atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE), now),
+                                        msSince(opd2515_ui_driver_input_abs(), now),
                                         msSince(opd2515_buttons_screen_on_since(), now))) return false;
     (void)thread_call_enter(gIdle.screenOff);
     return true;

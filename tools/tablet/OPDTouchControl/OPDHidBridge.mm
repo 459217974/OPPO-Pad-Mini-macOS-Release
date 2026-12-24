@@ -1092,6 +1092,12 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
     return [self sendKbdInjectPacket:pkt];
 }
 
+- (BOOL)sendUserInputPing {
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdUserInputPing(pkt);
+    return [self sendKbdInjectPacket:pkt];
+}
+
 - (BOOL)setDirectTouchRectX0:(uint16_t)x0 y0:(uint16_t)y0 x1:(uint16_t)x1 y1:(uint16_t)y1 flags:(uint8_t)flags {
     uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
     opd2515_kbd::KbdDirectRect r = { x0, y0, x1, y1 };

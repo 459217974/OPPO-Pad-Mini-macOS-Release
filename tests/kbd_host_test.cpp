@@ -390,6 +390,60 @@ static void testSplitKeyboardDualDirectRects() {
     splitTrackpadTouchesForDirectRects(sp, leftR, rightR, 0, nullptr, nullptr, nullptr, nullptr);
 }
 
+static void testUserInputPingCodecAndStrictValidation() {
+    uint8_t pkt[kKbdInjectReportLen] = {};
+    encodeKbdUserInputPing(pkt);
+    assert(pkt[0] == kKbdInjectReportId);
+    assert(pkt[1] == static_cast<uint8_t>((kKbdInjectVersion << 4) | kKbdOpUserInputPing));
+    for (uint32_t i = 2u; i <= 10u; ++i) assert(pkt[i] == 0u);
+    assert(pkt[11] == computeKbdChecksum(pkt));
+
+    KbdInjectDecoded dec = {};
+    assert(decodeKbdInjectReport(pkt, dec));
+    assert(dec.version == kKbdInjectVersion);
+    assert(dec.op == kKbdOpUserInputPing);
+    assert(dec.mods == 0u && dec.consumerUsage == 0u && dec.rectFlags == 0u);
+
+    // Generic dispatcher round-trip
+    uint8_t pkt2[kKbdInjectReportLen] = {};
+    KbdInjectDecoded in = {};
+    in.op = kKbdOpUserInputPing;
+    assert(encodeKbdInjectReport(in, pkt2));
+    assert(memcmp(pkt, pkt2, kKbdInjectReportLen) == 0);
+
+    // Corrupted checksum MUST be rejected
+    pkt[11] ^= 0x80u;
+    assert(!decodeKbdInjectReport(pkt, dec));
+    pkt[11] ^= 0x80u;
+
+    // Any non-zero byte in reserved payload [2..10] MUST be rejected even with valid checksum
+    for (uint32_t i = 2u; i <= 10u; ++i) {
+        encodeKbdUserInputPing(pkt);
+        pkt[i] = 0x01u;
+        pkt[11] = computeKbdChecksum(pkt);
+        assert(!decodeKbdInjectReport(pkt, dec));
+    }
+}
+
+static void testDriverInputTimeIgnoresPings() {
+    uint64_t hid = 1000u, ping = 0u, before = 0u;
+    const auto pingAt = [&](uint64_t now) {
+        before = kbdDriverInputAbs(hid, ping, before);
+        ping = now;
+        hid = now;
+    };
+    assert(kbdDriverInputAbs(hid, ping, before) == 1000u);
+    // A stream of pings keeps the time of the last touch.
+    for (uint64_t t = 2000u; t <= 9000u; t += 1000u) pingAt(t);
+    assert(hid == 9000u);
+    assert(kbdDriverInputAbs(hid, ping, before) == 1000u);
+    // The next touch counts at once and survives further pings.
+    hid = 9500u;
+    assert(kbdDriverInputAbs(hid, ping, before) == 9500u);
+    pingAt(10000u);
+    assert(kbdDriverInputAbs(hid, ping, before) == 9500u);
+}
+
 int main() {
     testDescriptorLayout();
     testEncodeDecodeRoundTripAndChecksumRejection();
@@ -399,6 +453,8 @@ int main() {
     testTrackpad2DRectSplitRoutingAndCrossBoundary();
     testFiveFingerKeyboardToggleNoConflictWithFourFinger();
     testSplitKeyboardDualDirectRects();
-    printf("PASS: kbd_host_test (8/8 suites: ReportID7 desc, codec+csum, 6KRO norm/filter, 4-way 2D rect, 3000ms watchdog, K3 2D+Split router, 5f toggle)\n");
+    testUserInputPingCodecAndStrictValidation();
+    testDriverInputTimeIgnoresPings();
+    printf("PASS: kbd_host_test (10/10 suites: ReportID7 desc, codec+csum, 6KRO norm/filter, 4-way 2D rect, 3000ms watchdog, K3 2D+Split router, 5f toggle, UserInputPing, driver input time)\n");
     return 0;
 }

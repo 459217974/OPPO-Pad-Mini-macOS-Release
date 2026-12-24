@@ -60,6 +60,7 @@ enum KbdInjectOp : uint8_t {
     kKbdOpConsumerTap   = 2u, // Consumer Control tap (e.g., 0x029D Globe / volume / brightness)
     kKbdOpClearAll      = 3u, // Immediately release all modifiers & keys
     kKbdOpSetDirectRect = 4u, // 2D GT9966 sensor physical direct-touch rect [x0, y0, x1, y1]
+    kKbdOpUserInputPing = 5u, // External HID user-activity ping (refreshes ui_hid_abs; zero key/rect side effects)
 };
 
 // Standard USB HID Modifier bitmask (Report byte 1)
@@ -213,6 +214,13 @@ inline void encodeKbdClearAll(uint8_t out[kKbdInjectReportLen]) {
     out[11] = computeKbdChecksum(out);
 }
 
+inline void encodeKbdUserInputPing(uint8_t out[kKbdInjectReportLen]) {
+    memset(out, 0, kKbdInjectReportLen);
+    out[0] = kKbdInjectReportId;
+    out[1] = static_cast<uint8_t>((kKbdInjectVersion << 4) | static_cast<uint8_t>(kKbdOpUserInputPing));
+    out[11] = computeKbdChecksum(out);
+}
+
 inline void encodeKbdSetDirectRect(
     const KbdDirectRect &rect,
     uint8_t rectFlags,
@@ -253,9 +261,18 @@ inline bool encodeKbdInjectReport(
         case kKbdOpSetDirectRect:
             encodeKbdSetDirectRect(in.rect, in.rectFlags, out);
             return true;
+        case kKbdOpUserInputPing:
+            encodeKbdUserInputPing(out);
+            return true;
         default:
             return false;
     }
+}
+
+// The latest input that the tablet's own driver saw. `hidAbs` is the shared activity time, which pings refresh as well;
+// `beforePingAbs` is the driver's input time that the latest ping replaced.
+inline uint64_t kbdDriverInputAbs(uint64_t hidAbs, uint64_t pingAbs, uint64_t beforePingAbs) {
+    return hidAbs == pingAbs ? beforePingAbs : hidAbs;
 }
 
 // Decode & strictly validate a 12-byte Feature Report ID 7 packet.
@@ -313,6 +330,13 @@ inline bool decodeKbdInjectReport(
             if (x0 >= x1 || y0 >= y1) return false;
             if (x1 >= kSensorWidth || y1 >= kSensorHeight) return false;
             out.rect = { x0, y0, x1, y1 };
+            return true;
+        }
+        case kKbdOpUserInputPing: {
+            for (uint32_t i = 2u; i <= 10u; ++i) {
+                if (in[i] != 0u) return false;
+            }
+            out.op = kKbdOpUserInputPing;
             return true;
         }
         default:
