@@ -56,7 +56,10 @@ def add_device_names(upstream, mount: Path, computer_name: str | None,
 def enable_remote_login(upstream, mount: Path):
     """Turn on Remote Login (sshd) as `launchctl enable system/com.openssh.sshd` records it."""
     overrides = mount / LAUNCHD_OVERRIDES
-    upstream.write_root(overrides / 'disabled.plist', upstream.plistlib.dumps({'com.openssh.sshd': False}), 0o644)
+    path = overrides / 'disabled.plist'
+    disabled = upstream.plistlib.loads(path.read_bytes()) if path.is_file() else {}
+    disabled['com.openssh.sshd'] = False
+    upstream.write_root(path, upstream.plistlib.dumps(disabled), 0o644)
     # launchd rebuilds the overrides from the legacy database unless this marker exists.
     upstream.write_root(overrides / 'disabled.migrated', b'', 0o644)
 

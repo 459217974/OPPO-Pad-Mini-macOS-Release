@@ -136,6 +136,29 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--real-name") + 1], "alice")
         self.assertFalse([word for word in cmd if "s3cret" in word])
 
+    def test_remote_login_keeps_other_launchd_overrides(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "make_opd2515_ram_data_seed", REPO_ROOT / "board/opd2515/scripts/make-opd2515-ram-data-seed.py")
+        seed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(seed)
+
+        class Upstream:
+            plistlib = plistlib
+
+            @staticmethod
+            def write_root(path: Path, data: bytes, mode: int) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+        for present in ({}, {"com.example.off": True, "com.openssh.sshd": True}):
+            with self.subTest(present=present), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / seed.LAUNCHD_OVERRIDES / "disabled.plist"
+                if present:
+                    Upstream.write_root(path, plistlib.dumps(present), 0o644)
+                seed.enable_remote_login(Upstream, Path(td))
+                self.assertEqual(plistlib.loads(path.read_bytes()), {**present, "com.openssh.sshd": False})
+                self.assertTrue((path.parent / "disabled.migrated").is_file())
+
     def test_validate_trust_bundle_and_reject_unsorted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "trust.bundle"
