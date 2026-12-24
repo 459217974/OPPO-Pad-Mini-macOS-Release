@@ -4472,6 +4472,12 @@ void wifiAwdlDumpRing() {
     for (const auto &f : q.flows) off += f.frames != 0u && f.health.off(now) ? 1u : 0u;
     sm8845_usbcon_printf("[awdl] self away: known=%u from=%u len=%u of 100 TU samples=%u/%u learned=%u moved=%u forgot=%u\r\n",
                          w.known ? 1u : 0u, w.startTu, w.lenTu, w.samples, w.periods, w.learned, w.moved, w.forgot);
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        const auto &n = c == 0u ? w.seenOn : w.seenOff;
+        sm8845_usbcon_printf("[awdl] seen on %s per 5 TU:", c == 0u ? "awdl" : "en0 ");
+        for (uint32_t i = 0u; i < sizeof(n) / sizeof(n[0]); ++i) sm8845_usbcon_printf(" %u", n[i]);
+        sm8845_usbcon_printf("\r\n");
+    }
     sm8845_usbcon_printf("[awdl] ring: sent=%u ok=%u fail=%u lost=%u late=%u amsdu=%u air=%u frame=%u us leaves=%u leftover=%u slots=%u/%u repLost=%u\r\n",
                          r.sent, r.ok, r.fail, r.lost, r.late, r.joined, q.ringInFlight, q.ringFrameUs, r.leaves, r.leftover,
                          gWifi.txSlots.awdlBusy(), gWifi.txSlots.held, gWifi.awdlRingRep.lost);
@@ -7201,6 +7207,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             else if (strcmp(name, "clear") == 0) {
                 gWifi.awdlUni.meter = {};
                 gWifi.awdlUni.ringStats = {};
+                gWifi.awdlUni.away.clearSeen();
                 memset(gWifi.awdlRingRel, 0, sizeof(gWifi.awdlRingRel));
             }
             else if (name[0] != 0) ok = haveValue && *p == 0 && gWifi.awdlUni.tune.set(name, v);

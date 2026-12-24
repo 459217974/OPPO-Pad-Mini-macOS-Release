@@ -1593,6 +1593,14 @@ struct AwdlSelfAway {
     bool     known = false;
     uint32_t startTu = 0u, lenTu = 0u;
     uint32_t learned = 0u, forgot = 0u, moved = 0u;
+    // Single frames arrive on the AWDL channel deep inside a window that is right. The window is only wrong when they are a
+    // large part of what arrives, and an edge only when frames keep arriving behind it.
+    static constexpr uint32_t kEdgeTu = 4u, kEdgeHits = 2u;
+    static constexpr uint32_t kJudge = 64u;       // the deep frames are judged against this many exact ones
+    static constexpr uint32_t kDeepMax = 10u;
+    uint32_t judged = 0u, deep = 0u, edge[2] = {}; // edge: frames behind the start and the end since the edge last moved
+    static constexpr uint32_t kSeenTu = 5u;
+    uint16_t seenOn[kTus / kSeenTu] = {}, seenOff[kTus / kSeenTu] = {}; // exact arrivals on the AWDL and the station's channel
     static constexpr uint32_t kKeys = 6u;
     uint32_t key[kKeys] = {};
 
@@ -1604,6 +1612,12 @@ struct AwdlSelfAway {
         memset(hits, 0, sizeof(hits));
         samples = periods = 0u;
         lastPeriod = sinceMs = 0u;
+        judged = deep = edge[0] = edge[1] = 0u;
+    }
+
+    void clearSeen() {
+        memset(seenOn, 0, sizeof(seenOn));
+        memset(seenOff, 0, sizeof(seenOff));
     }
 
     void forget() {
@@ -1624,16 +1638,9 @@ struct AwdlSelfAway {
     // The tablet was on the AWDL channel at `tsfUs`. `exact`: the time is the hardware's. The time of a report from the
     // firmware includes the wait for the worker, so a single one cannot move a known window.
     void here(uint64_t tsfUs, uint64_t nowMs, bool exact) {
+        if (exact) note(seenOn, tsfUs);
         if (known) {
-            if (!exact || !inside(tsfUs)) return;
-            const uint32_t into = intoTu(tsfUs);
-            if (into < lenTu / 2u) {
-                startTu = (startTu + into + 1u) % kTus;
-                lenTu -= into + 1u;
-            } else {
-                lenTu = into;
-            }
-            checkMoved();
+            if (exact) judge(tsfUs);
             return;
         }
         if (samples != 0u && nowMs > sinceMs + kLearnMs) restart();
@@ -1649,11 +1656,13 @@ struct AwdlSelfAway {
 
     // The tablet was on the station's channel at `tsfUs`.
     void away(uint64_t tsfUs) {
+        note(seenOff, tsfUs);
         if (!known || inside(tsfUs)) return;
         const uint32_t before = kTus - intoTu(tsfUs), after = intoTu(tsfUs) - lenTu + 1u;
         if ((before < after ? before : after) > kNearTu) return;
         if (before < after) startTu = phase(tsfUs), lenTu += before;
         else lenTu += after;
+        edge[before < after ? 0u : 1u] = 0u;
         checkMoved();
     }
 
@@ -1664,6 +1673,31 @@ struct AwdlSelfAway {
     }
 
 private:
+    static void note(uint16_t (&seen)[kTus / kSeenTu], uint64_t tsfUs) {
+        uint16_t &n = seen[phase(tsfUs) / kSeenTu];
+        if (n < 0xffffu) n++;
+    }
+
+    void judge(uint64_t tsfUs) {
+        if (inside(tsfUs)) {
+            const uint32_t into = intoTu(tsfUs), side = into < lenTu / 2u ? 0u : 1u;
+            const uint32_t depth = side == 0u ? into + 1u : lenTu - into;
+            if (depth > kEdgeTu) {
+                deep++;
+            } else if (++edge[side] >= kEdgeHits) {
+                edge[side] = 0u;
+                if (side == 0u) startTu = (startTu + 1u) % kTus;
+                lenTu--;
+                checkMoved();
+                if (!known) return;
+            }
+        }
+        if (++judged < kJudge) return;
+        const bool wrong = deep > kDeepMax;
+        judged = deep = 0u;
+        if (wrong) forget();
+    }
+
     void checkMoved() {
         moved++;
         if (lenTu < kMinTu || lenTu > kMaxTu) forget();

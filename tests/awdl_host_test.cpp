@@ -1547,24 +1547,46 @@ void test_self_away() {
     w.here(at(70u, 41u), 7000u, false);
     w.away(at(70u, 90u));
     assert(w.startTu == 40u && w.lenTu == 35u && w.moved == 0u);
+    // One frame behind an edge moves nothing, the second moves it by one TU; the other edge stays.
     w.here(at(70u, 41u), 7000u, true);
-    assert(w.startTu == 42u && w.lenTu == 33u);
-    w.here(at(70u, 73u), 7000u, true);
-    assert(w.startTu == 42u && w.lenTu == 31u);
-    w.away(at(70u, 38u));
-    assert(w.startTu == 38u && w.lenTu == 35u);
-    w.away(at(70u, 74u));
+    assert(w.startTu == 40u && w.lenTu == 35u && w.moved == 0u);
+    w.here(at(71u, 41u), 7000u, true);
+    assert(w.startTu == 41u && w.lenTu == 34u);
+    w.here(at(72u, 73u), 7000u, true);
+    assert(w.startTu == 41u && w.lenTu == 34u);
+    w.here(at(73u, 73u), 7000u, true);
+    assert(w.startTu == 41u && w.lenTu == 33u);
+    w.away(at(74u, 38u));
+    assert(w.startTu == 38u && w.lenTu == 36u);
+    w.away(at(75u, 74u));
     assert(w.startTu == 38u && w.lenTu == 37u && w.moved == 4u);
+    // Proof that the tablet is away behind an edge takes back the first frame that counted against that edge.
+    w.here(at(76u, 38u), 7000u, true);
+    w.away(at(77u, 37u));
+    w.here(at(78u, 37u), 7000u, true);
+    assert(w.startTu == 37u && w.lenTu == 38u);
+    w = AwdlSelfAway{};
+    learn(w, 38u, 37u, 7u, 60u);
     // It moves through the whole interval.
     for (uint32_t k = 0u; k < 150u; ++k) {
         w.away(at(80u + k, (75u + k) % 100u));
-        w.here(at(80u + k, (38u + k) % 100u), 8000u, true);
+        for (uint32_t n = 0u; n < AwdlSelfAway::kEdgeHits; ++n) w.here(at(80u + k, (38u + k) % 100u), 8000u, true);
     }
     assert(w.known && w.startTu == 88u && w.lenTu == 37u && w.forgot == 0u);
 
-    // Evidence that leaves no window of a possible length: it starts over.
-    w.here(at(300u, (w.startTu + 17u) % 100u), 9000u, true);
-    assert(!w.known && w.forgot == 1u && w.samples == 0u);
+    // Single frames deep inside do not end the window, however many come over time.
+    for (uint32_t k = 0u; k < 640u; ++k)
+        w.here(at(300u + k, (w.startTu + (k % 8u == 0u ? 17u : w.lenTu + 3u)) % 100u), 9000u, true);
+    assert(w.known && w.startTu == 88u && w.lenTu == 37u && w.forgot == 0u);
+    // When they are a large part of all frames, the window is somewhere else: it starts over.
+    for (uint32_t k = 0u; k < AwdlSelfAway::kJudge && w.known; ++k)
+        w.here(at(1000u + k, (w.startTu + (k % 4u == 0u ? 17u : w.lenTu + 3u)) % 100u), 9000u, true);
+    assert(!w.known && w.forgot == 1u && w.samples == 0u && w.judged == 0u && w.deep == 0u);
+    // So does it when its edges move until no window of a possible length is left.
+    w = AwdlSelfAway{};
+    learn(w, 40u, 35u, 7u, 60u);
+    for (uint32_t k = 0u; k < 60u && w.known; ++k) w.here(at(1100u + k, w.startTu), 9000u, true);
+    assert(!w.known && w.forgot == 1u);
 
     // It holds for one pair of channels, one router and one start of the interfaces. In the last case a start sets the count of
     // TSF jumps back, so that the sum of the counters stays the same.
