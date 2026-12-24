@@ -403,6 +403,13 @@ inline bool macSignalIsOff(const MacSignalLog &s) {
     return __atomic_load_n(&s.offAt, __ATOMIC_SEQ_CST) > __atomic_load_n(&s.onAt, __ATOMIC_SEQ_CST);
 }
 
+// Whether macOS handles a blank after a quiet time by itself: it reported its display off, so it locks as set in System
+// Settings and also reports when the display goes on. Without a report the driver has to ask for the lock. On the way into
+// sleep (`noGraphics`) the sleep code decides when the panel goes on.
+inline bool macOwnsIdleOff(const MacSignals &s, bool noGraphics) {
+    return !noGraphics && (macSignalIsOff(s.power) || macSignalIsOff(s.display));
+}
+
 // Whether a panel that went off for a signal goes on again. Neither signal may still say off: WindowServer may light the
 // display for a moment while it changes sessions behind a lock, and powerd's state stays off if nobody uses the system.
 // A closed cover and a system without graphics keep the panel off.

@@ -1835,7 +1835,7 @@ struct BlankRecord {
 struct IdleSleep {
     uint32_t mode;
     uint32_t offs;
-    uint32_t askedOffs; // of these, turned off because macOS asked for it right after input
+    uint32_t askedOffs; // of these, turned off because macOS reported its display off
     uint32_t relights;  // the panel went on again because macOS turned its display on
     uint32_t asked;     // macOS has asked at least once
     thread_call_t screenOff;
@@ -1851,12 +1851,6 @@ static IdleSleep gIdle = {}; // constant-initialized: no static constructor runs
 
 static void idleBlankDecide(thread_call_param_t, thread_call_param_t);
 
-static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
-    if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
-    gIdle.offs++;
-    opd2515_buttons_set_screen_off(1, "idle");
-}
-
 static void idleRelight(thread_call_param_t, thread_call_param_t) {
     if (opd2515_lpm::macRelights(gIdle.mac, __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u,
                                  opd2515_sensors_lid_closed() == 1) &&
@@ -1869,6 +1863,18 @@ static void idleAskedOff(thread_call_param_t, thread_call_param_t) {
     gIdle.offs++;
     gIdle.askedOffs++;
     idleRelight(nullptr, nullptr); // macOS may have turned its display on while the panel went off
+}
+
+static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
+    IOSleep(opd2515_lpm::kBlankOffWaitMs); // a signal can come shortly after the blank
+    if (opd2515_lpm::macOwnsIdleOff(gIdle.mac, __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u)) {
+        __atomic_store_n(&gIdle.asked, 1u, __ATOMIC_SEQ_CST);
+        idleAskedOff(nullptr, nullptr);
+        return;
+    }
+    gIdle.offs++;
+    opd2515_buttons_set_screen_off(1, "idle");
 }
 
 static bool idleCall(thread_call_t &call, thread_call_func_t func) {

@@ -140,6 +140,7 @@ static void testBlank() {
 static void testMacSignals() {
     MacSignals s = {};
     CHECK(s.displayState == -1 && macRelights(s, false, false));
+    CHECK(!macOwnsIdleOff(s, false)); // no signal: the driver asks for the lock
     macPowerNote(s, true, 100u);
     macPowerNote(s, false, 200u);
     CHECK(s.power.onAt == 100u && s.power.offAt == 200u && s.power.ons == 1u && s.power.offs == 1u);
@@ -152,12 +153,16 @@ static void testMacSignals() {
     CHECK(s.display.offAt == 400u && s.display.offs == 1u && s.displayState == 0);
     CHECK(s.power.onAt == 100u && s.power.offAt == 200u && s.power.ons == 1u && s.power.offs == 1u);
 
+    CHECK(macOwnsIdleOff(s, false) && !macOwnsIdleOff(s, true));
+
     // Both said off, so both have to say on, in either order.
     CHECK(!macRelights(s, false, false));
     macPowerNote(s, true, 500u); // WindowServer changes sessions behind the lock
     CHECK(!macRelights(s, false, false));
+    CHECK(macOwnsIdleOff(s, false)); // one of them is enough
     macDisplayNote(s, true, 510u);
     CHECK(macRelights(s, false, false));
+    CHECK(!macOwnsIdleOff(s, false));
     CHECK(!macRelights(s, true, false) && !macRelights(s, false, true));
     macDisplayNote(s, false, 600u);
     macPowerNote(s, false, 610u);
