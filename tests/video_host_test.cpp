@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "../board/opd2515/package/qcom_iris/kernel/VtKeep.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtLost.h"
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
@@ -194,6 +195,306 @@ static void testUcRegionAndQueueWrap() {
     assert(gotWrap == static_cast<int>(verLen));
     assert(memcmp(pkt, rx, verLen) == 0);
     assert(qt->q[1].read_idx == 6u);
+}
+
+// --- Surfaces kept ready (VtKeep.h) ---
+// The guest here has memory at addresses, which it can change; what was made ready is wired until it is released, once. The device
+// writes into what a slot holds: that must be the memory the address leads to, and still wired.
+struct GuestMemory {
+    static constexpr unsigned Places = 64;
+    unsigned at[Places];       // the memory at each address
+    int wired[4096];           // how often each memory is
+    unsigned releases;
+};
+static GuestMemory gGuest;
+struct ReadyMemory {
+    unsigned place, memory;
+    vtwire::KeepDiffers differs() const {
+        return gGuest.at[place] == memory ? vtwire::KeepDiffers::None : vtwire::KeepDiffers::Object;
+    }
+    void release() { assert(gGuest.wired[memory] > 0); --gGuest.wired[memory]; ++gGuest.releases; }
+};
+using Keeper = vtwire::SurfaceKeeper<ReadyMemory>;
+struct KeepSession {
+    Keeper kept;
+    vtwire::KeepCounts counts = {};
+    static uint64_t address(unsigned place) { return 0x100000000ull + uint64_t(place) * 0x2000000; }
+    static ReadyMemory ready(unsigned place) { ++gGuest.wired[gGuest.at[place]]; return {place, gGuest.at[place]}; }
+    // A slot takes the surface (its ID is its address's number here): the table's place, or below 0 when it does without.
+    int slot(unsigned place, uint64_t length) {
+        int at = kept.take(counts, place + 1, address(place), length);
+        if (at == Keeper::Absent) {
+            ReadyMemory m = ready(place);
+            at = kept.put(counts, place + 1, address(place), length, m);
+            if (at < 0) m.release();
+        }
+        if (at >= 0) assert(kept.at(at).memory == gGuest.at[place] && gGuest.wired[gGuest.at[place]] > 0);
+        return at;
+    }
+};
+static void newGuest() {
+    gGuest = {};
+    for (unsigned i = 0; i < GuestMemory::Places; ++i) gGuest.at[i] = i + 1;
+}
+static int wiredNow() {
+    int n = 0;
+    for (const int w : gGuest.wired) { assert(w >= 0 && w <= 1); n += w; }
+    return n;
+}
+
+static void testKeptSurfaces() {
+    constexpr uint64_t MB = 1 << 20, small = 3 * MB;
+    // Six slots and a pool of ten surfaces going round: made ready once each, 1000 pictures.
+    {
+        newGuest();
+        KeepSession s;
+        int slots[6];
+        unsigned next = 0;
+        for (int &slot : slots) slot = s.slot(next++ % 10, small);
+        for (unsigned picture = 0; picture < 1000; ++picture) {
+            s.kept.idle(s.counts, slots[picture % 6]);
+            slots[picture % 6] = s.slot(next++ % 10, small);
+            assert(slots[picture % 6] >= 0);
+        }
+        assert(s.counts.misses == 10 && s.counts.hits == 996 && !gGuest.releases && wiredNow() == 10);
+        assert(!s.counts.changed && !s.counts.evicted && !s.counts.expired);
+        assert(s.kept.idleBytes() == 4 * small && s.counts.idleBytes == 4 * small);
+        // The end of the session: every one let go, the slots' too, each once.
+        s.kept.releaseAll(s.counts);
+        assert(gGuest.releases == 10 && !wiredNow() && !s.kept.idleBytes() && !s.counts.idleBytes);
+        s.kept.releaseAll(s.counts);
+        assert(gGuest.releases == 10);
+    }
+    // Other memory at the same address under the same ID; another address or length under the same ID.
+    {
+        newGuest();
+        KeepSession s;
+        s.kept.idle(s.counts, s.slot(5, small));
+        gGuest.at[5] = 1000;
+        int at = s.slot(5, small);
+        assert(at >= 0 && s.kept.at(at).memory == 1000 && s.counts.changed == 1 && !s.counts.hits && s.counts.misses == 2);
+        assert(!gGuest.wired[6] && gGuest.wired[1000] == 1);
+        s.kept.idle(s.counts, at);
+        assert(s.slot(5, 2 * small) >= 0 && s.counts.changed == 2 && gGuest.releases == 2);
+        s.kept.idle(s.counts, s.slot(7, small));
+        assert(s.kept.take(s.counts, 8, KeepSession::address(9), small) == Keeper::Absent && s.counts.changed == 3 && !gGuest.wired[8]);
+        assert(!s.counts.hits);
+        assert(s.counts.differs[unsigned(vtwire::KeepDiffers::Object)] == 1 && s.counts.differs[unsigned(vtwire::KeepDiffers::Address)] == 2);
+        s.kept.releaseAll(s.counts);
+        assert(!wiredNow());
+    }
+    // One a slot holds: not a second time, whatever the guest says, and never let go.
+    {
+        newGuest();
+        KeepSession s;
+        const int held = s.slot(3, small);
+        assert(s.slot(3, small) == Keeper::InUse && s.kept.put(s.counts, 4, 0, small, {3, 4}) == Keeper::Absent);
+        gGuest.at[3] = 1001;
+        assert(s.slot(3, small) == Keeper::InUse && !gGuest.releases && gGuest.wired[4] == 1 && s.kept.at(held).memory == 4);
+        s.kept.releaseIdle(s.counts);
+        assert(!gGuest.releases);
+        s.kept.idle(s.counts, held);
+        assert(s.slot(3, small) >= 0 && gGuest.releases == 1 && s.counts.changed == 1);   // and then the change shows
+        // Every place a slot's: there is none for another, and none is taken from a slot.
+        for (unsigned i = 10; i < 10 + vtwire::KeptSurfaces - 1; ++i) assert(s.slot(i, small) >= 0);
+        const unsigned released = gGuest.releases;
+        assert(s.slot(40, small) == Keeper::Absent && gGuest.releases == released + 1 && !gGuest.wired[41]);   // the one offered
+        assert(wiredNow() == int(vtwire::KeptSurfaces) && !s.counts.evicted);
+        s.kept.releaseAll(s.counts);
+        assert(!wiredNow());
+    }
+    // The table full of idle ones: the one longest away goes for a new one.
+    {
+        newGuest();
+        KeepSession s;
+        for (unsigned i = 0; i < vtwire::KeptSurfaces; ++i) s.kept.idle(s.counts, s.slot(i, small));
+        s.kept.idle(s.counts, s.slot(0, small));   // place 1 is the oldest now
+        s.kept.idle(s.counts, s.slot(50, small));
+        assert(s.counts.evicted == 1 && gGuest.wired[1] == 1 && !gGuest.wired[2] && gGuest.wired[3] == 1 && gGuest.wired[51] == 1);
+        s.kept.releaseAll(s.counts);
+    }
+    // The bytes: idle 8K pictures in 10 bits (99532800 bytes), four at most; what the slots hold does not count.
+    {
+        newGuest();
+        KeepSession s;
+        constexpr uint64_t large = 7680ull * 2 * 4320 * 3 / 2;   // P010: two bytes a sample, half as many of colour again
+        assert(large == 99532800 && 4 * large <= 384 * MB && 5 * large > 384 * MB);
+        int slots[10];
+        for (unsigned i = 0; i < 10; ++i) assert((slots[i] = s.slot(i, large)) >= 0);
+        for (unsigned i = 0; i < 10; ++i) {
+            s.kept.idle(s.counts, slots[i]);
+            assert(s.kept.idleBytes() <= 384 * MB && wiredNow() == int(i < 4 ? 10 : 13 - i));
+        }
+        for (unsigned i = 0; i < 10; ++i) assert(gGuest.wired[i + 1] == (i >= 6));
+        // Another session's count towards the 512 MiB of all: with 200 MiB idle elsewhere three of these are too many.
+        s.counts.idleBytes = s.counts.idleBytes + 200 * MB;
+        s.kept.idle(s.counts, s.slot(9, large));
+        assert(wiredNow() == 3 && s.kept.idleBytes() == 3 * large);
+        assert(s.counts.idleBytes == 3 * large + 200 * MB);
+        s.kept.releaseAll(s.counts);
+        assert(s.counts.idleBytes == 200 * MB);
+    }
+    // A queue taken down: parked, nothing let go while the device may still write, however much it is.
+    {
+        newGuest();
+        KeepSession s;
+        int slots[8];
+        for (unsigned i = 0; i < 8; ++i) slots[i] = s.slot(i, 100 * MB);
+        for (const int slot : slots) s.kept.park(s.counts, slot);
+        assert(!gGuest.releases && s.kept.idleBytes() == 800 * MB);
+        s.kept.park(s.counts, slots[0]);   // twice is once
+        s.kept.park(s.counts, -1);
+        assert(s.kept.idleBytes() == 800 * MB);
+        s.kept.releaseIdle(s.counts);
+        assert(gGuest.releases == 8 && !wiredNow() && !s.counts.idleBytes);
+    }
+    // One the pool gives no more is let go after a while; the ones that go round stay.
+    {
+        newGuest();
+        KeepSession s;
+        s.kept.idle(s.counts, s.slot(20, small));
+        for (unsigned i = 0; i < 200; ++i) s.kept.idle(s.counts, s.slot(i % 12, small));
+        assert(s.counts.expired == 1 && gGuest.releases == 1 && !gGuest.wired[21] && wiredNow() == 12 && s.counts.misses == 13);
+        s.kept.releaseAll(s.counts);
+    }
+}
+
+// A guest's map and the pages behind it, as XNU has them: entries showing a part of a VM object each; an object's pages, each at a
+// physical address of its own. A write through an entry still copy-on-write gives the entry a new object, with a copy.
+struct MapModel {
+    static constexpr uint64_t PageBytes = 16384;
+    struct Entry { uint64_t start, end, offset; unsigned object; bool copyOnWrite; };
+    std::vector<Entry> entries;
+    unsigned objects = 100;
+    bool unwirable = false;
+    static uint32_t hash(unsigned object) { return object % 1000; }   // two objects can have the same
+    static uint64_t page(unsigned object, uint64_t offset) { return (uint64_t(object) << 32 | (offset & ~(PageBytes - 1))) + (offset & (PageBytes - 1)); }
+    Entry *find(uint64_t at) {
+        for (Entry &e : entries) if (at >= e.start && at < e.end) return &e;
+        return nullptr;
+    }
+    // vm_map_region_recurse_64: the entry there, else the next.
+    bool region(uint64_t at, vtwire::MapRegion &r) const {
+        for (const Entry &e : entries) if (at < e.end) { r = {e.start, e.end, e.offset, hash(e.object)}; return true; }
+        return false;
+    }
+    uint64_t write(uint64_t at) {
+        Entry *e = find(at);
+        if (!e || unwirable) return 0;
+        if (e->copyOnWrite) { e->object = objects++; e->copyOnWrite = false; }
+        return page(e->object, e->offset + (at - e->start));
+    }
+};
+struct ModelSurface {
+    MapModel *guest;
+    uint64_t address, length;
+    vtwire::MapRegion was;
+    std::vector<uint64_t> pages;   // the wired ones, by 4096 bytes
+    unsigned object;
+    static ModelSurface wire(MapModel &guest, uint64_t address, uint64_t length) {
+        ModelSurface s = {&guest, address, length, {}, {}, 0};
+        for (uint64_t at = 0; at < length; at += 4096) s.pages.push_back(guest.write(address + at));
+        assert(guest.region(address, s.was));
+        s.object = guest.find(address)->object;
+        return s;
+    }
+    vtwire::KeepDiffers differs() const {
+        return vtwire::compareMemory(address, length, was, [this](uint64_t at, vtwire::MapRegion &r) { return guest->region(at, r); },
+                                     [this](uint64_t at) { return guest->write(at); }, [this](uint64_t offset) { return pages[offset / 4096]; });
+    }
+    // What the device writes to is what the guest reads there.
+    bool visible() const {
+        for (uint64_t at = 0; at < length; at += 4096) {
+            const MapModel::Entry *e = guest->find(address + at);
+            if (!e || MapModel::page(e->object, e->offset + (address + at - e->start)) != pages[at / 4096]) return false;
+        }
+        return true;
+    }
+    // XNU's own rule for the same memory entry (osfmk/vm/vm_memory_entry.c, mach_make_memory_entry_share, MAP_MEM_NAMED_REUSE):
+    // the object, the offset and the size equal, and the first entry's offset 0.
+    bool xnuReuses() const {
+        const MapModel::Entry *e = guest->find(address);
+        return e && e->object == object && e->offset + (address - e->start) == was.offsetAt(address) && was.offsetAt(address) == 0 &&
+               e->end - address >= length;
+    }
+    void release() {}
+};
+
+static void testKeptIdentity() {
+    using Differs = vtwire::KeepDiffers;
+    constexpr uint64_t base = 0x120000000ull, length = 3112960 /* 190 pages of 16384 */, half = 95 * MapModel::PageBytes;
+    // A surface whose picture begins behind the object's start, nothing changed. By XNU's rule another one each time (the tablet, 6600
+    // of 6600), and it is the same; at offset 0 the two agree.
+    for (const uint64_t lead : {uint64_t(0), uint64_t(4096), uint64_t(16384), uint64_t(0x210000)}) {
+        MapModel guest;
+        guest.entries = {{base, base + 0x800000, 0, 1, false}};
+        const ModelSurface s = ModelSurface::wire(guest, base + lead, length);
+        assert(s.was.holds(base + lead, length) && s.differs() == Differs::None && s.visible());
+        assert(s.xnuReuses() == !lead);
+    }
+    // The same through the table: a pool of ten in one object going round six slots.
+    {
+        MapModel guest;
+        guest.entries = {{base, base + 10 * 0x400000, 0, 1, false}};
+        vtwire::SurfaceKeeper<ModelSurface> kept;
+        vtwire::KeepCounts counts = {};
+        int slots[6] = {-1, -1, -1, -1, -1, -1};
+        for (unsigned n = 0; n < 600; ++n) {
+            const uint64_t address = base + (n % 10) * 0x400000 + 4096;
+            int &slot = slots[n % 6];
+            kept.idle(counts, slot);
+            slot = kept.take(counts, n % 10 + 1, address, length);
+            if (slot < 0) slot = kept.put(counts, n % 10 + 1, address, length, ModelSurface::wire(guest, address, length));
+            assert(slot >= 0 && kept.at(slot).visible());
+        }
+        assert(counts.misses == 10 && counts.hits == 590 && !counts.changed);
+    }
+    // What the guest can have done meanwhile, and the reason given; never None unless every wired page still is what it sees.
+    const MapModel::Entry whole = {base, base + 0x400000, 0x8000, 1, false};
+    struct { std::vector<MapModel::Entry> now; Differs why; } const cases[] = {
+        {{whole}, Differs::None},
+        {{{base, base + 0x400000, 0x8000, 2, false}}, Differs::Object},
+        {{{base, base + 0x400000, 0xc000, 1, false}}, Differs::Offset},
+        {{{base, base + 0x400000, 0x8000, 1001, false}}, Differs::Page},   // another object with the same hash
+        {{{base, base + 0x400000, 0x8000, 1, true}}, Differs::Object},     // shared copy-on-write since: the guest's is the copy
+        {{}, Differs::Gone},
+        {{{base + 0x400000, base + 0x800000, 0x8000, 1, false}}, Differs::Gone},   // only one behind it
+        {{{base, base + half, 0x8000, 1, false}}, Differs::Gone},                  // its end unmapped
+        {{{base, base + half, 0x8000, 1, false}, {base + half + 16384, base + 0x400000, 0x8000 + half + 16384, 1, false}}, Differs::Gone},
+        // Split, the same memory; and with another object's in the second part, or the middle.
+        {{{base, base + half, 0x8000, 1, false}, {base + half, base + 0x400000, 0x8000 + half, 1, false}}, Differs::None},
+        {{{base, base + half, 0x8000, 1, false}, {base + half, base + 0x400000, 0x8000 + half, 2, false}}, Differs::Page},
+        {{{base, base + half, 0x8000, 1, false}, {base + half, base + half + 16384, 0, 3, false},
+          {base + half + 16384, base + 0x400000, 0x8000 + half + 16384, 1, false}}, Differs::Page},
+        {{{base, base + 16384, 0x8000, 1, false}, {base + 16384, base + 32768, 0xc000, 1, false}, {base + 32768, base + 49152, 0x10000, 1, false},
+          {base + 49152, base + 65536, 0x14000, 1, false}, {base + 65536, base + 0x400000, 0x18000, 1, false}}, Differs::Split},
+    };
+    for (const auto &c : cases) {
+        MapModel guest;
+        guest.entries = {whole};
+        const ModelSurface s = ModelSurface::wire(guest, base, length);
+        guest.entries = c.now;
+        assert(s.differs() == c.why);
+        if (c.why == Differs::None) assert(s.visible());
+    }
+    {
+        MapModel guest;
+        guest.entries = {whole};
+        const ModelSurface s = ModelSurface::wire(guest, base, length);
+        guest.unwirable = true;
+        assert(s.differs() == Differs::Unwired);
+    }
+    // Wired from two objects, and all of the first one's later: one page of the entry would prove the wrong thing. Not kept, then.
+    {
+        MapModel guest;
+        guest.entries = {{base, base + half, 0, 1, false}, {base + half, base + 0x400000, 0, 2, false}};
+        const ModelSurface s = ModelSurface::wire(guest, base, length);
+        assert(!s.was.holds(base, length));
+        guest.entries = {{base, base + 0x400000, 0, 1, false}};
+        assert(s.differs() == Differs::None && !s.visible());
+    }
+    const vtwire::MapRegion r = {0x10000, 0x20000, 0, 1};
+    assert(r.holds(0x10000, 0x10000) && r.holds(0x1c000, 0x4000) && !r.holds(0x1c000, 0x4001) && !r.holds(0xc000, 0x4000) && !r.holds(0x20000, 0));
 }
 
 static void testParseSysResponse() {
@@ -1106,6 +1407,37 @@ static void testFrameReplies() {
     }
 }
 
+// What VtHost.cpp adds to the table: whether to keep now, and the reference to a surface, which goes only after its memory.
+struct WatchedMemory {
+    const vtwire::SurfaceKeeper<WatchedMemory> *kept;
+    uint32_t id;
+    vtwire::KeepDiffers differs() const { return vtwire::KeepDiffers::None; }
+    void release() { assert(kept->holds(id)); }   // still held while it is let go
+};
+static void testKeptReferences() {
+    assert(vtwire::keepsNow(1, 0) && !vtwire::keepsNow(0, 0) && !vtwire::keepsNow(1, 1) && !vtwire::keepsNow(1, 2) && !vtwire::keepsNow(0, 1));
+    vtwire::SurfaceKeeper<WatchedMemory> kept;
+    vtwire::KeepCounts counts = {};
+    const auto put = [&](uint32_t id) { return kept.put(counts, id, id * 0x100000ull, 4096, {&kept, id}); };
+    assert(!kept.holds(0) && !kept.holds(7));
+    const int a = put(7), b = put(8);
+    assert(a >= 0 && b >= 0 && kept.holds(7) && kept.holds(8) && !kept.holds(0));
+    kept.idle(counts, a);
+    assert(kept.holds(7));
+    kept.releaseIdle(counts, true);
+    assert(!kept.holds(7) && kept.holds(8) && counts.tight == 1 && !counts.expired && kept.idleBytes() == 0);
+    kept.park(counts, b);
+    kept.releaseIdle(counts);
+    assert(!kept.holds(8) && counts.expired == 1);
+    for (uint32_t id = 1; id <= vtwire::KeptSurfaces; ++id) kept.idle(counts, put(id));
+    kept.idle(counts, put(100));
+    unsigned held = 0;
+    for (uint32_t id = 1; id <= 100; ++id) held += kept.holds(id);
+    assert(held == vtwire::KeptSurfaces && kept.holds(100) && counts.evicted == 1);
+    kept.releaseAll(counts);
+    for (uint32_t id = 1; id <= 100; ++id) assert(!kept.holds(id));
+}
+
 static void testLostFrames() {
     using namespace vtwire;
     // selfContained (VP9, AV1), a sync sample lost: whether a frame that is none is dropped after it.
@@ -1174,6 +1506,9 @@ int main() {
     testChangeAtLast();
     testRoomVictims();
     testUcRegionAndQueueWrap();
+    testKeptSurfaces();
+    testKeptIdentity();
+    testKeptReferences();
     testLostFrames();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
