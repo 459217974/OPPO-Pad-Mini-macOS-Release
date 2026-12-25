@@ -26,6 +26,13 @@ struct PackReading {
     bool    full;
 };
 
+// Same limits as the power source's own Temperature: the firmware also answers with placeholder values.
+constexpr bool packTemperatureValid(int64_t centiC) { return centiC > -2000 && centiC < 8000; }
+
+// FullyCharged of the pack stands beside StateOfCharge, the real percentage. The power source's own flag stays set while
+// the shown percentage is held at 100 and the battery runs down on the charger, so it does not fit here.
+constexpr bool packFull(bool firmwareSaysFull, int64_t percent) { return firmwareSaysFull || percent >= 100; }
+
 // `put` takes (key, int64_t) and (key, const char *).
 template <class Put>
 void describePack(const PackReading &r, Put &&put) {

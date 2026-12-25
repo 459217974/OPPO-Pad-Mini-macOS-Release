@@ -997,12 +997,14 @@ struct Opd2515Battery : BatteryPollFixture {
         if (fresh) {
             AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
             AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
-            if (p && b && p->init() && b->init() &&
+            const bool attached = p && b && p->init() && b->init() &&
                 p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
-                b->setProperty("ID", 0ULL, 32) && p->attach(this) && b->attach(p)) {
+                b->setProperty("ID", 0ULL, 32) && p->attach(this);
+            if (attached && b->attach(p)) {
                 pack = p;
                 bank = b;
             } else {
+                if (attached) p->detach(this); // the registry holds a reference while it is attached
                 OSSafeReleaseNULL(b);
                 OSSafeReleaseNULL(p);
             }
@@ -1114,8 +1116,10 @@ struct Opd2515Battery : BatteryPollFixture {
         }
 
         constexpr uint32_t kPackProps = 0x3fcu; // kPollList[2]..[9]: a value not read yet must not count as 0 mAh
-        if ((validMask & kPackProps) == kPackProps && vals[6] > 0 && vals[7] >= 0 && vals[8] > 0 && vals[9] > 0) {
-            publishPack({pct, mv, ma, temp, vals[6] / 1000, vals[9] / 1000, vals[8] / 1000, vals[7], full});
+        if ((validMask & kPackProps) == kPackProps && vals[6] > 0 && vals[7] >= 0 && vals[8] > 0 && vals[9] > 0 &&
+            opd2515_battery::packTemperatureValid(temp)) {
+            publishPack({pct, mv, ma, temp, vals[6] / 1000, vals[9] / 1000, vals[8] / 1000, vals[7],
+                         opd2515_battery::packFull(has(0) && vals[0] == 4, pct)});
         }
 
         if (!published && validMask != 0) {

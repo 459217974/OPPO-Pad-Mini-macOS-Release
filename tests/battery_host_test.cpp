@@ -51,9 +51,21 @@ void testWhatPowerdNeeds() {
     assert(a.numbers.at("PermanentFailureStatus") == 0);
 }
 
+void testReadingsOutOfRange() {
+    assert(packTemperatureValid(3300) && packTemperatureValid(-1999) && packTemperatureValid(7999));
+    assert(!packTemperatureValid(-2000) && !packTemperatureValid(8000) && !packTemperatureValid(-27315));
+}
+
+void testFullAgreesWithStateOfCharge() {
+    assert(packFull(true, 99) && packFull(false, 100));
+    assert(!packFull(false, 91)); // still on the charger, the menu bar shows 100 %
+}
+
 } // namespace
 
 int main() {
+    testReadingsOutOfRange();
+    testFullAgreesWithStateOfCharge();
     testWhatPowerdNeeds();
     testHealthRecordHasASerialNumber();
     std::printf("  PASS: battery_host_test\n");
