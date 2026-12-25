@@ -266,6 +266,8 @@ constexpr uint64_t kKnownFcDb[kScmiMaxDomains]   = { 0x1998011cULL, 0x1a98011cUL
 
 struct ScmiDomainState {
     bool                discovered;
+    bool                attrRead;
+    bool                levelsWhole;
     ScmiPerfDomainAttr  attr;
     uint32_t            numLevels;
     uint32_t            topSustainedIdx;
@@ -375,21 +377,14 @@ static void scmiProbeDomainLocked(uint32_t d) {
     uint32_t in[2] = { d, 0u };
 
     if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDomAttr, in, 1u, &nw) == 0) {
-        (void)scmiParseDomainAttr(gScmi.outBuf, nw, &ds.attr);
+        ds.attrRead = scmiParseDomainAttr(gScmi.outBuf, nw, &ds.attr);
     }
 
-    ds.numLevels = 0u;
-    uint32_t idx = 0u;
-    for (uint32_t iter = 0; iter < 32u; ++iter) {
+    ds.levelsWhole = scmiReadLevels(gScmi.outBuf, [&](uint32_t first) {
         in[0] = d;
-        in[1] = idx;
-        if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDescLevels, in, 2u, &nw) != 0) break;
-        ScmiDescribeLevelsBatch b = {};
-        if (!scmiParseDescribeLevels(gScmi.outBuf, nw, gScmi.perfVer, ds.attr.indexingMode,
-                                     ds.levels, &ds.numLevels, kScmiMaxLevels, &b)) break;
-        if (b.numReturned == 0u || b.numRemaining == 0u) break;
-        idx += b.numReturned;
-    }
+        in[1] = first;
+        return scmiXferLocked(kScmiProtoPerf, kScmiMsgDescLevels, in, 2u, &nw) == 0 ? nw : 0u;
+    }, gScmi.perfVer, ds.attr.indexingMode, ds.levels, &ds.numLevels, kScmiMaxLevels);
 
     // Identify highest sustained (non-boost) level index
     ds.topSustainedIdx = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
@@ -467,6 +462,26 @@ static bool scmiProbeReadOnly() {
     bool ok = gScmi.ok;
     IOLockUnlock(gScmi.lock);
     return ok;
+}
+
+// Forgets a probe that a lost reply left incomplete, so that the next caller probes again. Returns whether it did.
+__attribute__((noinline))
+static bool scmiForgetIncomplete() {
+    if (!gScmi.lock) return true;
+    IOLockLock(gScmi.lock);
+    ScmiDomainParts parts[kScmiMaxDomains];
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+        const ScmiDomainState &ds = gScmi.dom[d];
+        parts[d] = { ds.attrRead, ds.levelsWhole, ds.fcTrusted };
+    }
+    const bool again = scmiNeedsReprobe(gScmi.ok, parts);
+    if (again) {
+        gScmi.ok = false;
+        bzero(gScmi.dom, sizeof(gScmi.dom));
+        gScmi.probed = false;
+    }
+    IOLockUnlock(gScmi.lock);
+    return again;
 }
 
 // FastChannel 32-bit ISV=1 level write (strictly verified pdp0/pdp1 TX addresses only; NEVER touches RX!)
@@ -3227,17 +3242,19 @@ static uint32_t bootClockMhz(uint32_t dom) {
 __attribute__((noinline))
 static void govStartEarly(uint32_t afterMs) {
     const uint32_t before[kScmiMaxDomains] = { bootClockMhz(0u), bootClockMhz(1u) };
-    __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
-    const bool ok = ensureGovThreadStarted();
+    bool ok = __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u;
     if (!ok) {
-        // The start with the rest asks the firmware again.
-        __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gGov.thermGovOn, 0u, __ATOMIC_RELEASE);
-        if (gScmi.lock) {
-            IOLockLock(gScmi.lock);
-            if (!gScmi.ok) gScmi.probed = false;
-            IOLockUnlock(gScmi.lock);
+        // With a reply missing, nothing starts here and the start with the rest asks the firmware for everything again.
+        (void)scmiProbeReadOnly();
+        ok = !scmiForgetIncomplete();
+    }
+    if (ok) {
+        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+        ok = ensureGovThreadStarted();
+        if (!ok) {
+            __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.thermGovOn, 0u, __ATOMIC_RELEASE);
         }
     }
     sm8845_usbcon_printf("\r\n[s7] early gov %s at %u ms, clocks before %u/%u MHz\r\n", ok ? "on" : "FAILED", afterMs, before[0],

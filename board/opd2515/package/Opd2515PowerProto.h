@@ -276,6 +276,37 @@ inline bool scmiParseDescribeLevels(const uint32_t *out, uint32_t nwords,
     return true;
 }
 
+// Reads the whole level table. ask(first) requests the levels from number `first` on and returns the words of the reply, 0 for
+// none. False when the firmware announced levels that did not arrive: the table then ends too low.
+template <class Ask>
+inline bool scmiReadLevels(const uint32_t *out, Ask &&ask, uint32_t protoVer, uint8_t indexingMode,
+                           ScmiPerfLevel *levels, uint32_t *count, uint32_t maxLevels) {
+    *count = 0u;
+    uint32_t first = 0u;
+    for (uint32_t iter = 0u; iter < 32u; ++iter) {
+        const uint32_t nw = ask(first);
+        ScmiDescribeLevelsBatch b = {};
+        if (nw == 0u || !scmiParseDescribeLevels(out, nw, protoVer, indexingMode, levels, count, maxLevels, &b)) return false;
+        if (b.numRemaining == 0u) return *count > 0u;
+        if (b.numReturned == 0u) return false;
+        first += b.numReturned;
+    }
+    return false;
+}
+
+// What the governor needs to know about a domain. Without the attributes the boost levels pass for sustained ones.
+struct ScmiDomainParts {
+    bool attr;
+    bool levels;    // the whole table
+    bool channel;   // the FastChannel, at the verified address
+};
+
+// Whether a probe lacks something that a lost reply would explain, so that it is worth another one.
+inline bool scmiNeedsReprobe(bool ok, const ScmiDomainParts (&dom)[2]) {
+    for (const ScmiDomainParts &p : dom) ok = ok && p.attr && p.levels && p.channel;
+    return !ok;
+}
+
 inline uint32_t scmiLookupLevelKhz(const ScmiPerfLevel *levels, uint32_t count, uint32_t level) {
     for (uint32_t i = 0; i < count; ++i) {
         if (levels[i].level == level) return levels[i].khz;

@@ -1292,6 +1292,51 @@ static void testGovEarly() {
     assert(govEarlyMs(20000u) == 20000u && kGovStartMs - govEarlyMs(74999u) == 1u);
 }
 
+// The firmware's table of 25 levels, 4 per reply, which is what fits; reply number `lost` never comes.
+struct LevelFirmware {
+    uint32_t out[kScmiMaxPayloadWords];
+    int lost;
+    int asked;
+    uint32_t operator()(uint32_t first) {
+        if (asked++ == lost) return 0u;
+        const uint32_t n = first + 4u < 25u ? 4u : 25u - first;
+        out[0] = 0u;
+        out[1] = n | ((25u - first - n) << 16);
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint32_t *e = &out[2u + i * 5u];
+            e[0] = e[4] = first + i;
+            e[1] = e[2] = 0u;
+            e[3] = 384000u + (first + i) * 100000u;
+        }
+        return 2u + n * 5u;
+    }
+};
+
+static void testScmiReprobe() {
+    ScmiPerfLevel l[kScmiMaxLevels];
+    uint32_t n = 0u;
+    LevelFirmware f = {};
+    f.lost = -1;
+    assert(scmiReadLevels(f.out, f, 0x40000u, 1u, l, &n, kScmiMaxLevels) && n == 25u && l[24].level == 24u && l[24].khz == 2784000u);
+    for (int lost = 0; lost < 7; ++lost) {
+        LevelFirmware g = {};
+        g.lost = lost;
+        n = 99u;
+        assert(!scmiReadLevels(g.out, g, 0x40000u, 1u, l, &n, kScmiMaxLevels) && n == static_cast<uint32_t>(lost) * 4u);
+    }
+    uint32_t stuck[2] = { 0u, 5u << 16 };   // more to come, but none in the reply
+    assert(!scmiReadLevels(stuck, [](uint32_t) { return 2u; }, 0x40000u, 1u, l, &n, kScmiMaxLevels));
+    uint32_t none[2] = { 0u, 0u };
+    assert(!scmiReadLevels(none, [](uint32_t) { return 2u; }, 0x40000u, 1u, l, &n, kScmiMaxLevels));
+
+    // One lost reply, whichever of the seven, asks for another probe.
+    for (uint32_t lost = 0u; lost < 8u; ++lost) {
+        ScmiDomainParts p[2];
+        for (uint32_t d = 0u; d < 2u; ++d) p[d] = { lost != d * 3u, lost != d * 3u + 1u, lost != d * 3u + 2u };
+        assert(scmiNeedsReprobe(lost != 6u, p) == (lost != 7u));
+    }
+}
+
 static void testDarkBusy() {
     ScmiPerfLevel l[5] = {};
     l[0].khz = 384000; l[1].khz = 1152000; l[2].khz = 2016000; l[3].khz = 2476800; l[4].khz = 3800000;
@@ -1413,6 +1458,7 @@ int main() {
     testLowPowerMode();
     testThermalReport();
     testGovEarly();
+    testScmiReprobe();
     testDarkBusy();
     testThermalBlind();
     testGovTicks();
