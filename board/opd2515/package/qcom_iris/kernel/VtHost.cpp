@@ -52,6 +52,7 @@
 #include "VtWire.h"
 #include "VtEncode.h"
 #include "VtPieces.h"
+#include "VtReplies.h"
 #include "VtRoom.h"
 #include "VtSurface.h"
 #include "IrisMedia.h"
@@ -184,8 +185,6 @@ constexpr unsigned OutputBuffers = 4, MaxCaptureBuffers = 32, MaxInputs = 4096;
 // (26.7 MB) of the player's: four sessions' 14 were the aerials' 1.49 GB, killed at its memory limit (11-04 on the reference device).
 constexpr unsigned CaptureInFlight = 6;
 constexpr unsigned Av1CaptureInFlight = 14;   // with the AV1 switch "capture"
-// Synchronous dfrms waiting for their frame (the guest sends the next only once one is answered: one at a time per thread).
-constexpr unsigned MaxSyncReplies = 8;
 // Asynchronous frames given and not handed over before a dfrm's reply waits (Apple's host: at most 3 in flight).
 constexpr unsigned AsyncInFlight = 3;
 constexpr uint32_t AsyncDemtMs = 2000;
@@ -488,13 +487,12 @@ struct Session {
     uint64_t evictDrainUntil = 0;   // evicted with frames inside the codec: drained first, till then (evictNow)
     bool idleDrained = false;   // drained for having been given nothing for IdleDrainMs, since the last frame given
     // Decode order (the device's display delay 0, set at startSession): a frame out for every one given, as soon as it is
-    // decoded -- what Apple's host does. Only then is a synchronous dfrm answered after its frame's Demt (syncReplies); in
+    // decoded -- what Apple's host does. Only then is a synchronous dfrm answered after its frame's Demt (replies); in
     // display order the device keeps frames back till later ones come, and a player waiting on each would wait for ever.
     bool decodeOrder = false;
-    // demt: its Demt's request, sent from the guest's message thread (not waited for there): the dfrm answered when the Demt is.
-    // async: an asynchronous dfrm's, held while AsyncInFlight frames are out (releaseAsync), not tied to its frame.
-    struct SyncReply { int64_t frame; uint64_t request, demt; bool async; } syncReplies[MaxSyncReplies];
-    unsigned syncReplyCount = 0;
+    // The dfrms not answered yet: synchronous ones till their frame's Demt is (in display order those of failed frames only),
+    // asynchronous ones while AsyncInFlight frames are out (releaseAsync).
+    FrameReplies replies;
     // Demts of asynchronous frames sent and not yet answered by the guest (request, when sent): out still, as VideoToolbox sees
     // it (its queue behind). One unanswered for AsyncDemtMs no longer counts (an answer lost must not hold the player for ever).
     struct SentDemt { uint64_t request, at; } sentDemts[32];
@@ -1357,8 +1355,7 @@ void releaseAsync(Session *s, int32_t error = 0, bool all = false);
 // Whether `frame` is a synchronous dfrm's, still unanswered.
 bool syncFrame(Session *s, int64_t frame) {
     IOLockLock(s->lock);
-    bool found = false;
-    for (unsigned i = 0; i < s->syncReplyCount && !found; ++i) found = !s->syncReplies[i].async && s->syncReplies[i].frame == frame;
+    const bool found = s->replies.waits(frame);
     IOLockUnlock(s->lock);
     return found;
 }
@@ -1367,14 +1364,8 @@ bool syncFrame(Session *s, int64_t frame) {
 // Demt that is (its answer come).
 void answerFrame(Session *s, int64_t frame, int32_t error, uint64_t demt = 0) {
     uint64_t request = 0;
-    bool found = false;
     IOLockLock(s->lock);
-    for (unsigned i = 0; i < s->syncReplyCount && !found; ++i)
-        if (!s->syncReplies[i].async && (demt ? s->syncReplies[i].demt == demt : s->syncReplies[i].frame == frame)) {
-            request = s->syncReplies[i].request;
-            s->syncReplies[i] = s->syncReplies[--s->syncReplyCount];
-            found = true;
-        }
+    const bool found = demt ? s->replies.takeDemt(demt, request) : s->replies.takeFrame(frame, request);
     IOLockUnlock(s->lock);
     if (found) answerRequest(s, request, error, false);
 }
@@ -1383,19 +1374,8 @@ void answerFrame(Session *s, int64_t frame, int32_t error, uint64_t demt = 0) {
 void releaseAsync(Session *s, int32_t error, bool all) {
     for (;;) {
         uint64_t request = 0;
-        bool found = false;
         IOLockLock(s->lock);
-        if (all || asyncOut(s) <= AsyncInFlight) {
-            unsigned oldest = s->syncReplyCount;
-            for (unsigned i = 0; i < s->syncReplyCount; ++i)
-                if (s->syncReplies[i].async && (oldest == s->syncReplyCount || s->syncReplies[i].request < s->syncReplies[oldest].request))
-                    oldest = i;
-            if (oldest < s->syncReplyCount) {
-                request = s->syncReplies[oldest].request;
-                s->syncReplies[oldest] = s->syncReplies[--s->syncReplyCount];
-                found = true;
-            }
-        }
+        const bool found = (all || asyncOut(s) <= AsyncInFlight) && s->replies.takeOldestAsync(request);
         IOLockUnlock(s->lock);
         if (!found) return;
         answerRequest(s, request, error, true);
@@ -1407,8 +1387,8 @@ void answerAllFrames(Session *s, int32_t error) {
     releaseAsync(s, error, true);
     for (;;) {
         IOLockLock(s->lock);
-        const bool any = s->syncReplyCount;
-        const int64_t frame = any ? s->syncReplies[0].frame : 0;
+        const bool any = s->replies.count();
+        const int64_t frame = s->replies.firstFrame();
         IOLockUnlock(s->lock);
         if (!any) return;
         answerFrame(s, frame, error);
@@ -1438,8 +1418,7 @@ bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, i
     }
     // Answered when the Demt's answer comes (vt_host_message) if not here: a wait cut short (evict, stopping) too.
     IOLockLock(s->lock);
-    for (unsigned i = 0; i < s->syncReplyCount; ++i)
-        if (s->syncReplies[i].frame == frame) s->syncReplies[i].demt = request;
+    s->replies.sent(frame, request);
     IOLockUnlock(s->lock);
     const bool sent = wait ? hostRequest(s, e, message, request) : sendToGuest(s->client, e, message);
     if (sent == wait) answerFrame(s, frame, 0);   // waited and answered; or never went (sent without waiting: its answer will)
@@ -3665,19 +3644,32 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
 // dfrm: the frame's NAL units as Annex B, kept for the worker (selector 3 never waits for an OUTPUT buffer).
 int queueFrame(Session *s, const uint8_t *m, uint32_t n);
 
-// A dfrm: a synchronous one, in decode order, answered after its frame's Demt (answerFrame: Deferred); otherwise answered by the
-// caller with what queueFrame says, at once.
+// Not to be answered by the caller: held (FrameReplies).
 constexpr int Deferred = 1;
 // queueFrame's when the worker let the device session go while the frame was being copied: given again, it starts a new one or is
 // dropped, as any frame after that.
 constexpr int LetGo = 2;
 constexpr unsigned LetGoTries = 3;
+
+// A frame never queued: handed over failed, and then the dfrm answered (what the caller is to answer it with, or Deferred: a
+// synchronous one waits for the Demt's answer, in either order). The answer alone ends nothing: VTDecompressionSession only logs
+// the error of it and counts the frame as being decoded until a Demt names it (VTDecompressionSessionWaitForAsynchronousFrames
+// would not return).
+int answerFailed(Session *s, int64_t frame, uint64_t request, bool sync, int32_t error) {
+    IOLockLock(s->lock);
+    const bool deferred = sync && s->replies.holdFailed(frame, request);
+    IOLockUnlock(s->lock);
+    handOverDropped(s, frame, false, error);
+    return deferred ? Deferred : error;
+}
+
+// A dfrm: a synchronous one, in decode order, answered after its frame's Demt (answerFrame: Deferred), and in display order
+// too when the frame failed; otherwise answered by the caller with what queueFrame says, at once.
 int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool sync) {
     int64_t frame = 0;
     if (!paramS64(m, n, cc(",frm"), frame)) return -12902;   // no frame to hand back
     IOLockLock(s->lock);
-    const bool deferred = sync && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
-    if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, false};
+    const bool deferred = sync && s->decodeOrder && s->replies.hold(frame, request, false);
     IOLockUnlock(s->lock);
     int error = queueFrame(s, m, n);
     for (unsigned tries = 1; error == LetGo && tries < LetGoTries; ++tries) error = queueFrame(s, m, n);
@@ -3690,24 +3682,26 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
         vt_host_frames_in = vt_host_frames_in + 1;
         error = 0;
     }
-    if (error) {
-        // Never queued: handed over failed, and then the dfrm answered. The answer alone ends nothing: VTDecompressionSession only
-        // logs the error of it and counts the frame as being decoded until a Demt names it
-        // (VTDecompressionSessionWaitForAsynchronousFrames would not return).
-        handOverDropped(s, frame, false, error);
-        return deferred ? Deferred : error;   // a deferred one is answered when the Demt is (sendDemt)
-    }
+    if (error) return answerFailed(s, frame, request, sync, error);
     if (!deferred && !sync) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
-        const bool held = s->decodeOrder && asyncOut(s) > AsyncInFlight && s->syncReplyCount < MaxSyncReplies;
-        if (held) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, true};
+        const bool held = s->decodeOrder && asyncOut(s) > AsyncInFlight && s->replies.hold(frame, request, true);
         IOLockUnlock(s->lock);
         if (!held) return 0;
         releaseAsync(s);   // a frame handed over meanwhile
         return Deferred;
     }
     return deferred ? Deferred : 0;
+}
+
+// How much of a dfrm coming in pieces the session may keep: a decoder session that has started, beside what the client's others
+// keep. Client::lock.
+uint32_t pieceRoom(const Client *c, const Session *s) {
+    if (s->encoder || (!s->outputStreaming && !s->startMessage)) return 0;
+    uint64_t others = 0;
+    for (const Session *o = c->sessions; o; o = o->next) if (o != s) others += o->pieces.held();
+    return roomForPieces(others);
 }
 
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
@@ -4054,7 +4048,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("dfrm"): {
         using Pieces = decltype(Session::pieces);
         if (!s && (h.flags & FlagPiece)) break;
-        const Pieces::Result taken = s ? s->pieces.take(m, n, h) : Pieces::Result::Whole;
+        const Pieces::Result taken = s ? s->pieces.take(m, n, h, [&] { return pieceRoom(c, s); }) : Pieces::Result::Whole;
         if (taken == Pieces::Result::Held) break;
         if (taken == Pieces::Result::Joined) {
             m = s->pieces.bytes();
@@ -4063,7 +4057,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         }
         // ,dfl: kVTDecodeFrame_EnableAsynchronousDecompression the low bit; absent, 0 (synchronous).
         int32_t flags = 0;
-        paramS32(m, n, cc(",dfl"), flags);
+        if (taken == Pieces::Result::Failed) flags = s->pieces.decodeFlags();
+        else paramS32(m, n, cc(",dfl"), flags);
         const bool sync = !(flags & 1);
         if (s && !s->dflLogged) {
             s->dflLogged = true;
@@ -4074,7 +4069,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         if (taken == Pieces::Result::Failed) {
             error = s->pieces.error();
             failed(107, error);
-            handOverDropped(s, s->pieces.frame(), false, error);
+            error = answerFailed(s, s->pieces.frame(), h.request, sync, error);
         } else if (s) {
             error = queueFrameAnswered(s, m, n, h.request, sync);
         }

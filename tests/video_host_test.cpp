@@ -10,6 +10,7 @@
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtPieces.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtReplies.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtTransport.h"
@@ -908,11 +909,11 @@ static Message sampleOf(size_t n, uint8_t seed) {
 }
 
 // From memory of the message's exact size, gone after the call, as the transport's buffer holds another message by the next.
-static Pieces::Result take(Pieces &pieces, const Message &m) {
+static Pieces::Result take(Pieces &pieces, const Message &m, uint32_t room = vtwire::roomForPieces(0)) {
     const Message copy(m);
     vtwire::Header h;
     assert(vtwire::header(copy.data(), uint32_t(copy.size()), h));
-    return pieces.take(copy.data(), uint32_t(copy.size()), h);
+    return pieces.take(copy.data(), uint32_t(copy.size()), h, [room] { return room; });
 }
 
 // Every piece but the last held, and the whole the message the guest would send without a limit.
@@ -991,7 +992,7 @@ static void testMessagePieces() {
             PieceHeap::failAfter = allowed;
             for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(pieces, sent[i]) == Result::Held);
             assert(PieceHeap::held == 0 && take(pieces, sent.back()) == Result::Failed);
-            assert(pieces.frame() == -8 && pieces.error() == -12904);
+            assert(pieces.frame() == -8 && pieces.error() == -12904 && pieces.decodeFlags() == 1);
             pieces.clear();
             PieceHeap::failAfter = -1;
             expectJoined(pieces, -8, sample, sent, 21);
@@ -1026,11 +1027,87 @@ static void testMessagePieces() {
             assert(take(pieces, sent.back()) == Result::Failed && pieces.frame() == 9);
         }
     }
+    {
+        // What the client's sessions keep together is limited, and a session that may keep nothing keeps nothing: the frame fails
+        // with its ,dfl still known, and the sessions that kept theirs go on.
+        assert(vtwire::roomForPieces(0) == vtwire::MaxJoinedBytes && vtwire::roomForPieces(vtwire::MaxHeldBytes) == 0);
+        assert(vtwire::roomForPieces(vtwire::MaxHeldBytes - 5) == 5 && vtwire::roomForPieces(~0ull) == 0);
+        const Message sample = sampleOf(12u << 20, 6);
+        const auto sent = guestFrame(7, sample, 51);
+        std::vector<Pieces> sessions(12);
+        const auto room = [&](const Pieces &own) {
+            uint64_t others = 0;
+            for (const Pieces &p : sessions) if (&p != &own) others += p.held();
+            return vtwire::roomForPieces(others);
+        };
+        for (size_t i = 0; i + 1 < sent.size(); ++i)
+            for (Pieces &p : sessions) {
+                assert(take(p, sent[i], room(p)) == Result::Held);
+                assert(PieceHeap::held <= vtwire::MaxHeldBytes);
+            }
+        unsigned joined = 0, failed = 0;
+        for (Pieces &p : sessions) {
+            const Result result = take(p, sent.back(), room(p));
+            if (result == Result::Joined) ++joined;
+            else {
+                assert(result == Result::Failed && p.error() == -12904 && p.frame() == 7 && p.decodeFlags() == 1);
+                ++failed;
+            }
+            p.clear();
+            assert(p.held() == 0);
+        }
+        assert(joined && failed && PieceHeap::held == 0);
+
+        Pieces none;
+        for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(none, sent[i], 0) == Result::Held && none.held() == 0);
+        assert(take(none, sent.back(), 0) == Result::Failed && none.error() == -12904 && none.decodeFlags() == 1);
+        // A synchronous frame after an asynchronous one: without ,dfl, 0.
+        none.clear();
+        Message bare = dfrmHeader(0x10, 0);
+        uint8_t frame[8];
+        vtwire::put64(frame, 8);
+        addPara(bare, ",frm", "=s64", frame, 8);
+        assert(take(none, bare, 0) == Result::Held && take(none, sent.back(), 0) == Result::Failed);
+        assert(none.frame() == 8 && none.decodeFlags() == 0);
+    }
     assert(PieceHeap::held == 0);
+}
+
+static void testFrameReplies() {
+    uint64_t request = 0;
+    {
+        // A frame that failed, in display order (nothing held it before): answered only by its own Demt's answer.
+        vtwire::FrameReplies r;
+        assert(!r.waits(5) && r.holdFailed(5, 50) && r.waits(5) && r.count() == 1);
+        r.sent(5, 900);
+        assert(!r.takeDemt(901, request) && !r.takeDemt(0, request) && r.takeDemt(900, request) && request == 50 && !r.count());
+        assert(!r.takeDemt(900, request) && !r.takeFrame(5, request));
+        // In decode order it is held already: not twice.
+        assert(r.hold(6, 60, false) && r.holdFailed(6, 60) && r.count() == 1);
+        assert(r.takeFrame(6, request) && request == 60 && !r.count());
+    }
+    {
+        // Every place for the player's pace taken: a failed frame still waits, up to its own places, and no other does.
+        vtwire::FrameReplies r;
+        for (unsigned i = 0; i < vtwire::MaxSyncReplies; ++i) assert(r.hold(i, 100 + i, i & 1));
+        assert(!r.hold(20, 120, false) && !r.hold(20, 120, true));
+        for (unsigned i = 0; i < vtwire::MaxSyncReplies; ++i) {
+            assert(r.holdFailed(20 + i, 120 + i));
+            r.sent(20 + i, 920 + i);
+        }
+        assert(!r.holdFailed(40, 140) && !r.waits(40) && r.holdFailed(20, 120) && !r.hold(41, 141, false));
+        for (unsigned i = vtwire::MaxSyncReplies; i--;) assert(r.takeDemt(920 + i, request) && request == 120 + i);
+        // The asynchronous ones, the first first, tied to no frame.
+        assert(!r.waits(1) && !r.takeFrame(1, request) && r.waits(0));
+        for (unsigned i = 1; i < vtwire::MaxSyncReplies; i += 2) assert(r.takeOldestAsync(request) && request == 100 + i);
+        assert(!r.takeOldestAsync(request) && r.count() == vtwire::MaxSyncReplies / 2);
+        while (r.count()) assert(r.takeFrame(r.firstFrame(), request));
+    }
 }
 
 int main() {
     testMessagePieces();
+    testFrameReplies();
     testMessageSurfaces();
     testKnownSurfaces();
     testHvcC();

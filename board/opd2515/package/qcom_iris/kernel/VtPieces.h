@@ -20,7 +20,16 @@
 namespace vtwire {
 
 constexpr uint32_t FlagPiece = 0x10;
-constexpr uint32_t MaxJoinedBytes = 64u << 20;   // as a single message's limit (VtParavirt.cpp)
+// One frame's: above any the device takes (its largest OUTPUT buffer is 13.5 MiB, VP9's and AV1's; iris_dec_bitstream_buffer_size),
+// with room for the sample buffer's other atoms.
+constexpr uint32_t MaxJoinedBytes = 16u << 20;
+constexpr uint32_t MaxHeldBytes = 64u << 20;     // of all sessions of a client, as a single message's limit (VtParavirt.cpp)
+
+// What one session's message may take while the client's others keep `others` bytes.
+constexpr uint32_t roomForPieces(uint64_t others) {
+    const uint64_t left = others < MaxHeldBytes ? MaxHeldBytes - others : 0;
+    return left < MaxJoinedBytes ? uint32_t(left) : MaxJoinedBytes;
+}
 
 // Memory: static void *allocate(uint32_t bytes), null when there is none, and static void release(void *, uint32_t bytes).
 // The caller locks.
@@ -38,7 +47,8 @@ public:
     MessagePieces &operator=(const MessagePieces &) = delete;
     ~MessagePieces() { clear(); }
 
-    Result take(const uint8_t *m, uint32_t n, const Header &h) {
+    // room(): the bytes that may be kept now, asked for only when there is a piece to keep.
+    template <typename Room> Result take(const uint8_t *m, uint32_t n, const Header &h, Room &&room) {
         const bool more = h.flags & FlagPiece;
         int64_t frame;
         if (paramS64(m, n, cc(",frm"), frame)) {
@@ -46,11 +56,16 @@ public:
             if (!more) return Result::Whole;
             open_ = true;
             frame_ = frame;
+            paramS32(m, n, cc(",dfl"), decodeFlags_);
+            room_ = room();
             begin(m, n);
             return Result::Held;
         }
         if (!open_) return more ? Result::Held : Result::Whole;
-        if (!error_) append(m, n);
+        if (!error_) {
+            room_ = room();
+            append(m, n);
+        }
         if (more) return Result::Held;
         open_ = false;
         if (error_) return Result::Failed;
@@ -65,11 +80,14 @@ public:
         open_ = false;
         error_ = 0;
         frame_ = 0;
+        decodeFlags_ = 0;
     }
 
     const uint8_t *bytes() const { return bytes_; }
     uint32_t size() const { return size_; }
+    uint32_t held() const { return capacity_; }
     int64_t frame() const { return frame_; }
+    int32_t decodeFlags() const { return decodeFlags_; }   // the frame's ,dfl, which only the first piece has
     int32_t error() const { return error_; }
 
 private:
@@ -86,11 +104,13 @@ private:
         const uint64_t need = uint64_t(size_) + extra;
         if (need > MaxJoinedBytes) { fail(-12902); return false; }      // kVTParameterErr
         if (need <= capacity_) return true;
+        if (need > room_) { fail(-12904); return false; }               // kVTAllocationFailedErr
         uint64_t capacity = uint64_t(capacity_) * 2;
         if (capacity < need) capacity = need;
         if (capacity > MaxJoinedBytes) capacity = MaxJoinedBytes;
+        if (capacity > room_) capacity = room_;
         uint8_t *larger = static_cast<uint8_t *>(Memory::allocate(uint32_t(capacity)));
-        if (!larger) { fail(-12904); return false; }                    // kVTAllocationFailedErr
+        if (!larger) { fail(-12904); return false; }
         if (size_) memcpy(larger, bytes_, size_);
         if (bytes_) Memory::release(bytes_, capacity_);
         bytes_ = larger;
@@ -130,9 +150,11 @@ private:
 
     uint8_t *bytes_ = nullptr;
     uint32_t size_ = 0, capacity_ = 0;
+    uint32_t room_ = 0;     // capacity_'s limit for the piece being taken
     uint32_t sample_ = 0;   // where the ,sbf para is; 0: none yet
     int64_t frame_ = 0;
     int32_t error_ = 0;
+    int32_t decodeFlags_ = 0;
     bool open_ = false;     // a first piece came, the last has not
 };
 
