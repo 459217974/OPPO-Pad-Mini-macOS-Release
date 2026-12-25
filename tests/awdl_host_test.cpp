@@ -3089,6 +3089,33 @@ void test_mif_store() {
     assert(n == AwdlMifStore::kMaxDumps);
 }
 
+// What our MIF announces: by default the HT TLV has 8 bytes, there is no VHT TLV, and the version is 0x42.
+void test_our_caps() {
+    AwdlBuildActionParams p{};
+    p.subtype = kAwdlSubtypeMif;
+    p.srcMac = kPhaseSelf;
+    uint8_t plain[512], changed[512];
+    const uint8_t *v = nullptr;
+    uint16_t n = 0u;
+    const uint32_t from = kAwdl80211MgmtHdr + kAwdlAfHdrLen, len = buildAwdlActionFrame80211(plain, sizeof(plain), p);
+    const uint8_t kHt[9] = { 0u, 0u, 0xceu, 0x11u, 0x1bu, 0xffu, 0xffu, 0u, 0u };
+    assert(findAwdlTlv(plain + from, len - from, kTlvHtCaps, &v, &n) && n == 8u && memcmp(v, kHt, 8u) == 0);
+    assert(!findAwdlTlv(plain + from, len - from, kTlvVhtCaps, &v, &n));
+    assert(findAwdlTlv(plain + from, len - from, kTlvVersion, &v, &n) && n == 2u && v[0] == 0x42u && v[1] == 1u);
+    p.caps.htLong = p.caps.vht = true;
+    p.caps.version = 0x50u;
+    const uint32_t more = buildAwdlActionFrame80211(changed, sizeof(changed), p);
+    assert(more == len + 1u + 17u && findAwdlTlv(changed + from, more - from, kTlvHtCaps, &v, &n) && n == 9u && memcmp(v, kHt, 9u) == 0);
+    assert(findAwdlTlv(changed + from, more - from, kTlvVersion, &v, &n) && v[0] == 0x50u);
+    ParsedAwdlAction pa{};
+    assert(parseAwdlActionBody(changed + kAwdl80211MgmtHdr, more - kAwdl80211MgmtHdr, kPhaseSelf, kAwdlBssid, &pa));
+    assert(pa.hasHt && pa.htStreams == 2u && pa.hasVht && pa.vhtStreams == 2u && pa.vhtCaps == 0x31c001b0u && pa.hasVersion);
+    // A PSF has no capabilities.
+    p.subtype = kAwdlSubtypePsf;
+    const uint32_t psf = buildAwdlActionFrame80211(changed, sizeof(changed), p);
+    assert(!findAwdlTlv(changed + from, psf - from, kTlvHtCaps, &v, &n) && !findAwdlTlv(changed + from, psf - from, kTlvVhtCaps, &v, &n));
+}
+
 void test_addba_resend() {
     AwdlAddbaResponses a{};
     const auto here = [](const uint8_t *) { return true; };
@@ -3214,6 +3241,7 @@ int main() {
     test_rx_meter();
     test_rx_format();
     test_mif_store();
+    test_our_caps();
     test_addba_resend();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;

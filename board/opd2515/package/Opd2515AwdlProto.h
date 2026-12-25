@@ -449,6 +449,16 @@ inline bool parseAwdlActionBody(const uint8_t *body, uint32_t len,
     return true;
 }
 
+// Parts of what our MIF announces that `s6 wifi awdl caps` changes, to see what other devices make of them.
+constexpr uint8_t kAwdlOurVersion = 0x42u;
+struct AwdlCaps {
+    // The HT TLV has two octets after the RX MCS set (Wireshark packet-awdl.c, OWL frame.h). With 8 bytes there is room for the
+    // octet of one stream, and the second 0xff is in those two; with 9 bytes both streams are in the set.
+    bool    htLong = false;
+    bool    vht = false;    // VHT capabilities, element 191 in the container TLV 0x11
+    uint8_t version = kAwdlOurVersion; // TLV 0x15, major and minor in one half each
+};
+
 struct AwdlBuildActionParams {
     uint8_t        subtype = kAwdlSubtypePsf;
     const uint8_t *dstMac = kAwdlBcast;
@@ -475,6 +485,7 @@ struct AwdlBuildActionParams {
     uint16_t       serviceParamsLen = 0u;
     const uint8_t *extraTlvs = nullptr;
     uint32_t       extraTlvsLen = 0u;
+    AwdlCaps       caps = {};
 };
 
 // Locate the first TLV of `wantType` in a packed [u8 type, u16le len, val[len]] buffer.
@@ -620,15 +631,21 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
     }
     if (!pos) return 0u;
 
-    // 8. TLV 0x07: HT Capabilities (8 bytes, on MIF) — Apple 0x11ce caps + 2x2 MIMO (MCS 0..15)
+    // 8. TLV 0x07: HT Capabilities (8 or 9 bytes, on MIF) — Apple 0x11ce caps, see AwdlCaps::htLong
     if (p.subtype == kAwdlSubtypeMif) {
-        uint8_t ht[8] = {};
+        uint8_t ht[9] = {};
         wrLe16(ht + 2u, 0x11ceu);
         ht[4] = 0x1bu;
         ht[5] = 0xffu;
         ht[6] = 0xffu;
-        pos = appendAwdlTlv(out, pos, cap, kTlvHtCaps, ht, sizeof(ht));
+        pos = appendAwdlTlv(out, pos, cap, kTlvHtCaps, ht, p.caps.htLong ? 9u : 8u);
         if (!pos) return 0u;
+        if (p.caps.vht) {
+            // What en0 announces at 80 MHz: MPDUs up to 3895 bytes, since a receive buffer has 2048; MCS 0 to 9, two streams.
+            const uint8_t vht[14] = { 191u, 12u, 0xb0u, 0x01u, 0xc0u, 0x31u, 0xfau, 0xffu, 0x0cu, 0x03u, 0xfau, 0xffu, 0x0cu, 0x03u };
+            pos = appendAwdlTlv(out, pos, cap, kTlvVhtCaps, vht, sizeof(vht));
+            if (!pos) return 0u;
+        }
     }
 
     // 9. TLV 0x14: Sync Tree (6 bytes if master, 12 bytes if child)
@@ -656,8 +673,8 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
     pos = appendAwdlTlv(out, pos, cap, kTlvDataPathState, dp, sizeof(dp));
     if (!pos) return 0u;
 
-    // 11. TLV 0x15: Version (2 bytes: ver=0x42, devClass=0x01 macOS)
-    const uint8_t ver[2] = { 0x42u, 0x01u };
+    // 11. TLV 0x15: Version (2 bytes: version, devClass=0x01 macOS)
+    const uint8_t ver[2] = { p.caps.version, 0x01u };
     pos = appendAwdlTlv(out, pos, cap, kTlvVersion, ver, sizeof(ver));
     if (!pos) return 0u;
 

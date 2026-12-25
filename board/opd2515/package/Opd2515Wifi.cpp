@@ -644,6 +644,7 @@ struct WifiCtrlState {
     opd2515_awdl::AwdlRxMeter         awdlRxMeter = {}; // worker thread, like the next one
     RxFormatMeter                     awdlRxFormat = {}, en0RxFormat = {};
     opd2515_awdl::AwdlMifStore        awdlMifs = {};
+    opd2515_awdl::AwdlCaps            awdlCaps = {}; // for the next MIF
     uint32_t                          awdlAddbaTid[16] = {}; // ADDBA requests to awdl0
     opd2515_awdl::AwdlAddbaResponses  awdlAddba = {};
     WmiResmgrQuota    awdlQuotaEvt = {}; // how the firmware divides the time between the two channels, from its last report
@@ -4143,6 +4144,7 @@ bool wifiAwdlSendAction(uint8_t subtype) {
     auto &p = gWifi.awdlBuildTmp;
     memset(&p, 0, sizeof(p));
     p.subtype        = subtype;
+    p.caps           = gWifi.awdlCaps;
     p.dstMac         = opd2515_awdl::kAwdlBcast;
     p.srcMac         = gWifi.awdlMac;
     p.bssid          = opd2515_awdl::kAwdlBssid;
@@ -7555,6 +7557,29 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             wifiAwdlDumpPeers();
             return true;
         }
+        if (strcmp(a, "caps") == 0 || strncmp(a, "caps ", 5) == 0) {
+            const char *p = a + 4;
+            while (*p == ' ') p++;
+            auto c = gWifi.awdlCaps;
+            uint32_t v = 0u;
+            const auto value = [&](const char *name) {
+                const size_t n = strlen(name);
+                if (strncmp(p, name, n) != 0) return false;
+                p += n;
+                return parseHexOrDecU32(&p, &v) && *p == 0;
+            };
+            bool ok = true;
+            if (strcmp(p, "default") == 0) c = {};
+            else if (value("ht ") && (v == 8u || v == 9u)) c.htLong = v == 9u;
+            else if (value("vht ") && v <= 1u) c.vht = v != 0u;
+            else if (value("ver ") && v >= 0x10u && v <= 0xffu) c.version = static_cast<uint8_t>(v);
+            else ok = *p == 0;
+            if (ok) gWifi.awdlCaps = c;
+            else sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl caps [ht <8|9>|vht <0|1>|ver <0x10-0xff>|default]\r\n");
+            sm8845_usbcon_printf("[awdl] our MIF: ht tlv=%u bytes, vht=%u, version=0x%02x\r\n", gWifi.awdlCaps.htLong ? 9u : 8u,
+                                 gWifi.awdlCaps.vht ? 1u : 0u, gWifi.awdlCaps.version);
+            return true;
+        }
         if (strncmp(a, "txmode ", 7) == 0) {
             uint32_t m = 0u;
             const char *p = a + 7;
@@ -7664,7 +7689,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
                 return true;
             }
         } else {
-            sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl <start [mhz]|stop|status|peers|mif <n>|reoq <hw> <tid>|txmode|txrate|tune|psf|chan <mhz>|roc <mhz> [ms]>\r\n");
+            sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl <start [mhz]|stop|status|peers|mif <n>|reoq <hw> <tid>|caps|txmode|txrate|tune|psf|chan <mhz>|roc <mhz> [ms]>\r\n");
             return true;
         }
         uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
