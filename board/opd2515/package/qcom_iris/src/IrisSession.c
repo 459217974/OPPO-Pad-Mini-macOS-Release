@@ -372,7 +372,7 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
     s->codec = codec;
     s->num_vpp_pipe = num_vpp_pipe;
     s->state = QcomIrisDeinit;
-    s->frame_rate = 30;
+    s->frame_rate_q16 = 30u << 16;
     s->operating_rate = 30;
     const struct cap_def *defs = encoder ? enc_caps : dec_caps;
     const unsigned count = encoder ? sizeof enc_caps / sizeof enc_caps[0] : sizeof dec_caps / sizeof dec_caps[0];
@@ -583,11 +583,13 @@ static uint32_t color_info(const struct qcom_iris_session *s)
 {
     uint32_t primaries = HFI_PRIMARIES_RESERVED, transfer = HFI_TRANSFER_RESERVED, matrix = HFI_MATRIX_COEFF_RESERVED;
     uint32_t described = 0, signal = 0, full = 0;
-    if (s->color_described) {
+    if (s->color_primaries || s->transfer || s->matrix) {
         described = 1; signal = 1;
-        primaries = s->color_primaries; transfer = s->transfer; matrix = s->matrix;
-        full = s->full_range;
+        primaries = s->color_primaries ? s->color_primaries : HFI_PRIMARIES_UNSPECIFIED;
+        transfer = s->transfer ? s->transfer : HFI_TRANSFER_UNSPECIFIED;
+        matrix = s->matrix ? s->matrix : HFI_MATRIX_COEFF_UNSPECIFIED;
     }
+    if (s->full_range) full = signal = 1;
     return (matrix & 0xff) | ((transfer << 8) & 0xff00) | ((primaries << 16) & 0xff0000) | ((described << 24) & 0x1000000) |
            ((full << 25) & 0x2000000) | ((UNSPECIFIED_COLOR_FORMAT << 26) & 0x1c000000) | ((signal << 29) & 0x20000000);
 }
@@ -661,7 +663,7 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
         return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);
     }
     case HFI_PROP_UBWC_STRIDE_SCANLINE: return 0;   /* AV1 only */
-    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate << 16);
+    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate_q16);
     default: return 0;
     }
 }
@@ -969,8 +971,23 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
     s->src_width = ALIGN_UP(w, 128u); s->src_height = ALIGN_UP(h, 32u);
     s->crop_left = s->crop_top = 0; s->crop_width = w; s->crop_height = h;
     s->dst_width = ALIGN_UP(w, codec_align(s)); s->dst_height = ALIGN_UP(h, codec_align(s));
-    if (frame_rate) s->frame_rate = frame_rate;
+    if (frame_rate) s->frame_rate_q16 = frame_rate << 16;
     return 0;
+}
+/* msm_venc_s_param (OPPO's video-driver, msm_venc.c): the rate the bit rate is divided by to get a picture's share; kept for the
+ * start, and sent at once on the bitstream port while that side streams. */
+int qcom_iris_encoder_set_frame_rate(struct qcom_iris_session *s, uint32_t q16)
+{
+    if (!s->encoder || q16 < 1u << 16 || q16 > QcomIrisMaxFrameRate << 16) return -EINVAL_;
+    s->frame_rate_q16 = q16;
+    return output_streaming(s) ? property_u32(s, HFI_PROP_FRAME_RATE, port_of(s, false), HFI_PAYLOAD_Q16, q16) : 0;
+}
+/* OPPO's SIGNAL_COLOR_INFO capability of an encoder (msm_vidc_alor.c: the raw port, dynamic). */
+int qcom_iris_encoder_set_color(struct qcom_iris_session *s, uint32_t primaries, uint32_t transfer, uint32_t matrix, bool full_range)
+{
+    if (!s->encoder || primaries > 255 || transfer > 255 || matrix > 255) return -EINVAL_;
+    s->color_primaries = primaries; s->transfer = transfer; s->matrix = matrix; s->full_range = full_range;
+    return input_streaming(s) ? config_param(s, HFI_PROP_SIGNAL_COLOR_INFO, true) : 0;
 }
 
 /* iris_venc_streamon_input */
@@ -1084,6 +1101,7 @@ static void frame_flags(const struct qcom_iris_session *s, uint32_t hfi_flags, s
     f->error = (!hidden_ref_ok && noshow) || s->frame_info.data_corrupt || s->frame_info.overflow;
     f->keyframe = !noshow && (s->frame_info.picture_type & keyframe);
     f->last = (hfi_flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)) != 0;
+    f->drained = (hfi_flags & HFI_BUF_FW_FLAG_LAST) != 0;
 }
 
 static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
@@ -1125,7 +1143,8 @@ static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hf
         const bool av1_vp9_noshow = !s->encoder && (s->codec == QcomIrisCodecAv1 || s->codec == QcomIrisCodecVp9) &&
                                     ((s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) || s->frame_info.no_output) &&
                                     !s->frame_info.data_corrupt && !s->frame_info.overflow;
-        if (!f.data_size && s->state == QcomIrisStreaming && !(b->flags & HFI_BUF_FW_FLAG_LAST) && !av1_vp9_noshow) f.error = true;
+        /* an empty buffer that only carries a last flag, a drain's or a change's, is no failed picture (OPPO's handle_output_buffer) */
+        if (!f.data_size && s->state == QcomIrisStreaming && !f.last && !av1_vp9_noshow) f.error = true;
         if (s->ops->output_done) s->ops->output_done(s->ops->context, s, &f);
         return;
     }
@@ -1266,13 +1285,17 @@ static void handle_info(struct qcom_iris_session *s, const struct qcom_iris_hfi_
     case HFI_INFO_DATA_CORRUPT: s->frame_info.data_corrupt = true; break;
     case HFI_INFO_BUFFER_OVERFLOW: s->frame_info.overflow = true; break;
     case HFI_INFO_HFI_FLAG_DRAIN_LAST:
-        if (!(s->sub_state & QcomIrisSubDrainLast) && (s->sub_state & QcomIrisSubDrain))
+        if (!(s->sub_state & QcomIrisSubDrainLast) && (s->sub_state & QcomIrisSubDrain)) {
             change_sub_state(s, 0, QcomIrisSubDrainLast | QcomIrisSubOutputPause);
+            if (s->ops->last_passed) s->ops->last_passed(s->ops->context, s, true);
+        }
         break;
     case HFI_INFO_HFI_FLAG_PSC_LAST:
         if (!(s->sub_state & QcomIrisSubDrcLast) && (s->sub_state & QcomIrisSubDrc) && (s->sub_state & QcomIrisSubInputPause) &&
-            !(s->sub_state & QcomIrisSubFirstIpsc))
+            !(s->sub_state & QcomIrisSubFirstIpsc)) {
             change_sub_state(s, 0, QcomIrisSubDrcLast | QcomIrisSubOutputPause);
+            if (s->ops->last_passed) s->ops->last_passed(s->ops->context, s, false);
+        }
         break;
     default: break;
     }

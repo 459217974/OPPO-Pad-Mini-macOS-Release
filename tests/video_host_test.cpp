@@ -7,7 +7,9 @@
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -25,6 +27,33 @@ static void testHardwareConstants() {
     assert(kAlorProtectRegions[1].cpId == 5u && kAlorProtectRegions[1].start == 0x25800000u && kAlorProtectRegions[1].size == 0xda400000u);
     assert(kAlorPresetRegs[0].offset == 0xb0088u && kAlorPresetRegs[0].value == 0u);
     assert(kAlorPresetRegs[7].offset == 0xa013cu && kAlorPresetRegs[7].value == 0x99u);
+}
+
+// When the guest's pixel buffers take the stream's own size.
+static void testStreamSize() {
+    using vtwire::takeStreamSize;
+    uint32_t w = 854, h = 480;
+    assert(!takeStreamSize(856, 480, false, w, h) && w == 854 && h == 480);     // the coded size rounded up: the same picture
+    assert(!takeStreamSize(854, 480, false, w, h) && !takeStreamSize(0, 0, true, w, h) && w == 854);
+    assert(takeStreamSize(1920, 1080, true, w, h) && w == 1920 && h == 1080);   // a change inside the stream
+    assert(!takeStreamSize(1920, 1088, false, w, h) && h == 1080);
+    assert(!takeStreamSize(1920, 1080, true, w, h));                            // a change of something else
+    assert(takeStreamSize(1918, 1080, true, w, h) && w == 1918);                // there nothing else says the size
+    w = 1920;
+    assert(takeStreamSize(640, 360, false, w, h) && w == 640 && h == 360);      // started again after a change, from the old description
+}
+
+// Which LAST ends a drain and which one a change, the switch turned while a stream plays.
+static void testChangeAtLast() {
+    using vtwire::changeAtLast;
+    bool change = false;
+    assert(!changeAtLast(change, false) && !changeAtLast(change, true));    // no change: a drain's
+    change = true;
+    assert(changeAtLast(change, true) && !change);
+    assert(!changeAtLast(change, true));                                    // the drain behind the change, or its EOS
+    change = true;
+    assert(!changeAtLast(change, false) && !change);                        // not followed: used up all the same
+    assert(!changeAtLast(change, true));                                    // switched on since: the next drain's LAST is a drain's
 }
 
 // How many decoder sessions stay open at once. The 4K cases are the numbers of the rule before (2 others: an idle one goes,
@@ -429,6 +458,126 @@ static void testVtWireBplistAndEncoderProps() {
     }
 }
 
+static std::vector<uint8_t> hex(const char *h) {
+    std::vector<uint8_t> out;
+    for (; *h; h += 2) {
+        unsigned v = 0;
+        assert(std::sscanf(h, "%2x", &v) == 1);
+        out.push_back(uint8_t(v));
+    }
+    return out;
+}
+
+// The hvcC made of an encoder's parameter sets, against the one ffmpeg 9.1 writes into an mp4 for the same stream of x265's: Main 10
+// (HDR10, 1920x1080p60), Main, and Main 10 in the high tier with three temporal layers. ffmpeg leaves array_completeness 0, because
+// x265 repeats the sets in the stream, and adds an array for the SEI: both apart from what is compared.
+static void testHvcC() {
+    using namespace vtwire;
+    const struct { const char *record; uint8_t profile, depth, level; } cases[] = {
+        {"0102200000009000000000007bf000fcfdfafa00000f04a00001001840010c01ffff02200000030090000003000003007b959809a10001002f"
+         "42010102200000030090000003000003007ba003c08010e4d96566924caf016a12201208000003000800000301e040a2000100074401c172b46240"
+         "27000200094e01900403e8019080001e4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180", 2, 10, 123},
+        {"0101600000009000000000007bf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003007b959809a10001002d"
+         "42010101600000030090000003000003007ba003c08010e596566924caf016a020202080000003008000001e04a2000100074401c172b46240", 1, 8, 123},
+        {"01222000000090000000000096f000fcfdfafa00001b03a00001001e40010c04ffff22200000030090000003000003009600009594aca5650240"
+         "a1000100314201042220000003009000000300000300960000a00280802d13659594aca565924caf016808000003000800000300f040"
+         "a2000100074401c172b46240", 0x22, 10, 150},
+    };
+    for (const auto &c : cases) {
+        const std::vector<uint8_t> want = hex(c.record);
+        std::vector<uint8_t> nal[3];
+        size_t at = 23;
+        for (auto &n : nal) {
+            const size_t size = size_t(want[at + 3]) << 8 | want[at + 4];
+            n.assign(want.begin() + long(at + 5), want.begin() + long(at + 5 + size));
+            at += 5 + size;
+        }
+        uint8_t got[512];
+        const uint32_t size = hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()),
+                                                      nal[2].data(), uint32_t(nal[2].size()), got, sizeof got);
+        assert(size == at);
+        assert(got[1] == c.profile && got[12] == c.level && (got[17] & 7) + 8 == c.depth && (got[18] & 7) + 8 == c.depth);
+        for (size_t i = 0, array = 23; i < at; ++i) {
+            if (i == 22) { assert(got[i] == 3); continue; }   // VPS, SPS and PPS
+            if (i == array) {
+                assert(got[i] == (want[i] | 0x80));
+                array += 5 + (size_t(want[i + 3]) << 8 | want[i + 4]);
+            } else assert(got[i] == want[i]);
+        }
+        assert(!hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()), nal[2].data(),
+                                        uint32_t(nal[2].size()), got, size - 1));
+        for (size_t n = 0; n < 30; ++n) {   // cut off: no read outside, no record
+            const std::vector<uint8_t> part(nal[1].begin(), nal[1].begin() + long(n));
+            HevcFormat f;
+            assert(!hevcFormat(part.data(), uint32_t(n), f) || n > 20);
+        }
+    }
+    // A chroma format that is one only in its low byte: 257, Exp-Golomb 00000000100000010, after sps_seq_parameter_set_id 0.
+    std::vector<uint8_t> odd = {0x42, 1, 1, 1, 0x60, 0, 0, 1, 0, 1, 0, 1, 0, 1, 93, 0x80, 0x40, 0x9f, 0xff, 0xff};
+    HevcFormat f;
+    assert(!hevcFormat(odd.data(), uint32_t(odd.size()), f));
+}
+
+// The frame rate an encoder's rate control is told. The times are CMTimes as CoreMedia defines them (value / timescale seconds);
+// the rates expected are the clips' own.
+static void testEncoderFrameRate() {
+    using namespace vtwire;
+    auto time = [](int64_t value, int32_t scale, uint32_t flags, uint8_t *big) {
+        put64(big, uint64_t(value));
+        put32(big + 8, uint32_t(scale));
+        put32(big + 12, flags);
+        put64(big + 16, 0);
+    };
+    uint8_t t[24];
+    int64_t us = 0;
+    time(1001, 30000, 1, t);
+    assert(cmTimeUs(t, us) && us == 33366);
+    time(123456789012345678ll, 1000000000, 1, t);   // a host time in nanoseconds
+    assert(cmTimeUs(t, us) && us == 123456789012345ll);
+    time(-3, 600, 3, t);
+    assert(cmTimeUs(t, us) && us == -5000);
+    time(1, 60, 0, t);              assert(!cmTimeUs(t, us));   // invalid
+    time(0, 0, 1, t);               assert(!cmTimeUs(t, us));
+    time(0, 0, 0x11, t);            assert(!cmTimeUs(t, us));   // indefinite
+    time(0, 0, 5, t);               assert(!cmTimeUs(t, us));   // plus infinity
+    time(INT64_MAX, 1, 1, t);       assert(!cmTimeUs(t, us));
+
+    const struct { int64_t numerator; int32_t scale; double fps; } clips[] = {
+        {1, 60, 60}, {1001, 60000, 60000.0 / 1001}, {1001, 24000, 24000.0 / 1001}, {20, 600, 30}, {1, 120, 120}, {1, 240, 240}, {1, 1, 1}};
+    for (const auto &c : clips) {
+        FrameRateMeter m;
+        for (int i = 0; i < 300; ++i) {
+            time(i * c.numerator, c.scale, 1, t);
+            assert(cmTimeUs(t, us));
+            m.add(us);
+            if (i < 2) assert(!m.q16);
+            else assert(m.q16 > c.fps * 65536 * 0.999 && m.q16 < c.fps * 65536 * 1.001);
+        }
+    }
+    // Milliseconds: 60 a second as 0 17 33 50 67 ...; near enough to 60 not to be told again.
+    FrameRateMeter m;
+    for (int i = 0; i < 100; ++i) {
+        m.add((i * 1000 + 30) / 60 * 1000);
+        if (i > 8) assert(!frameRateMoved(60u << 16, m.q16));
+    }
+    // A pause, then a jump back: neither is a rate, and the steady rate before is kept until the new one is known.
+    const uint32_t before = m.q16;
+    m.add(1000000000);             assert(m.q16 == before);
+    m.add(1000033333);             assert(m.q16 == before);
+    m.add(1000066667);             assert(m.q16 > 29u << 16 && m.q16 < 31u << 16);
+    m.add(5);                      assert(m.q16 > 29u << 16 && m.q16 < 31u << 16);
+
+    // 60 expected, before the first pictures; a clip of 60 in an app that said 30, or nothing; a screen that stands still.
+    assert(encoderFrameRate(60u << 16, 0, false) == 60u << 16);
+    assert(encoderFrameRate(0, 0, false) == 30u << 16);
+    assert(encoderFrameRate(30u << 16, 60u << 16, false) == 60u << 16);
+    assert(encoderFrameRate(0, 60u << 16, true) == 60u << 16);
+    assert(encoderFrameRate(60u << 16, 24u << 16, false) == 24u << 16);
+    assert(encoderFrameRate(60u << 16, 1u << 16, true) == 60u << 16);
+    assert(frameRateMoved(0, 30u << 16) && frameRateMoved(30u << 16, 60u << 16) && frameRateMoved(60u << 16, 50u << 16));
+    assert(!frameRateMoved(60u << 16, 3928228u));   // 59.94
+}
+
 // A context bank with write-1-to-clear FSR.
 struct FakeBank {
     uint32_t fsr = 0x400u, farLo = 0u, farHi = 0u, fsynr0 = 0u;
@@ -536,14 +685,106 @@ static void testAvcInterlaced() {
     assert(!record({bad}) && !record({bad, sets[0]}) && record({bad, sets[5]}));
 }
 
+// An export gives frames as fast as they are taken: every one is held or answered at once, never more in the encoder than
+// VtHost.cpp's ring of 64 holds, and each held one is answered once, in order.
+static void testEncodeGate() {
+    using namespace vtwire;
+    for (const unsigned threads : {1u, 4u}) {
+        EncodeGate gate;
+        unsigned given = 0, out = 0, answered = 0, waiting = 0, most = 0;
+        for (uint64_t now = 1; out < 700; ++now) {
+            while (given < 700 && waiting < threads) {
+                ++given;
+                most = given - out > most ? given - out : most;
+                if (gate.hold(given, int64_t(given), now, given - out)) ++waiting;
+                else { assert(given - out <= EncodeInFlight); ++answered; }
+            }
+            ++out;   // the encoder hands over one
+            HeldEncode held;
+            while (gate.release(given - out, held)) {
+                assert(held.request > out && int64_t(held.request) == held.frame);
+                --waiting;
+                ++answered;
+            }
+        }
+        assert(answered == 700 && !waiting && !gate.count() && most == EncodeInFlight + threads);
+    }
+    // An encoder that hangs: one wait, then no more held till frames come out again.
+    EncodeGate gate;
+    HeldEncode held;
+    assert(gate.since() == UINT64_MAX && !gate.take(held) && !gate.releasable(0));
+    assert(!gate.hold(1, 1, 5, EncodeInFlight) && gate.hold(2, 2, 6, EncodeInFlight + 1) && gate.hold(3, 3, 7, EncodeInFlight + 2));
+    assert(gate.since() == 6 && !gate.release(EncodeInFlight + 1, held));
+    gate.stall();
+    assert(gate.take(held) && held.request == 2 && gate.take(held) && held.request == 3 && !gate.take(held));
+    for (unsigned n = EncodeInFlight + 3; n <= 64; ++n) assert(!gate.hold(n, n, 8, n));
+    assert(!gate.release(EncodeInFlight, held) && gate.hold(65, 65, 9, EncodeInFlight + 1));
+    // No more than MaxHeldEncodes; reset forgets them and a stall.
+    for (unsigned i = 1; i < MaxHeldEncodes; ++i) assert(gate.hold(65 + i, 0, 9, 40));
+    assert(gate.count() == MaxHeldEncodes && !gate.hold(99, 0, 9, 40));
+    gate.stall();
+    gate.reset();
+    assert(!gate.count() && gate.hold(1, 1, 1, EncodeInFlight + 1));
+}
+
+// The pixel buffers the guest is asked for must hold the device's whole buffer, or every picture is copied. The numbers for 854x480
+// are CoreVideo's of macOS 27.3 (tests/surface_macos_test.mm asks it for every size).
+static void testSurfaceAttributes() {
+    using namespace vtwire;
+    assert(pictureAllocation(854, 480, false) == 647168u);
+    assert(pictureAllocation(1920, 1080, false) == 1920u * 1088u * 3u / 2u);   // whole pages as it is
+    assert(pictureAllocation(3840, 2160, true) == 7680u * 2176u * 3u / 2u);
+    assert(pictureAllocation(854, 480, true) == ((1792u * 480u * 3u / 2u + 4095u) & ~4095u));
+    // The luma a page into the surface: what CoreVideo allocates by itself, and what it is asked for.
+    const SurfaceLayout own = {0x100000000, 651008, {4096, 4096 + 896 * 480}, {896, 896}};
+    assert(!deviceLayout(own, 896, 480, 647168));
+    SurfaceLayout asked = own;
+    asked.size = 647168 + SurfacePage;
+    assert(deviceLayout(asked, 896, 480, 647168) && !deviceLayout(asked, 896, 512, 647168) && !deviceLayout(asked, 1024, 480, 647168));
+    asked.base += 2048;
+    assert(!deviceLayout(asked, 896, 480, 647168));
+
+    const auto written = [](const SurfaceWish &wish) {
+        Plist *p = new Plist();
+        std::vector<uint8_t> out(1024);   // VtHost.cpp's message, which the header shares
+        out.resize(p->write(surfaceAttributes(*p, wish), out.data(), uint32_t(out.size()) - 128));
+        delete p;
+        assert(out.size() > 8 && !memcmp(out.data(), "bplist00", 8));
+        return out;
+    };
+    const auto integer = [](const std::vector<uint8_t> &plist, const char *dict, const char *name) {
+        BplistView view;
+        assert(view.init(plist.data(), uint32_t(plist.size())));
+        uint64_t in = view.top;
+        int64_t value = -1;
+        if (dict) view.forEachDict(view.top, [&](const char *key, uint64_t at) { if (!strcmp(key, dict)) in = at; });
+        view.forEachDict(in, [&](const char *key, uint64_t at) { if (!strcmp(key, name)) assert(view.readInt64(at, value)); });
+        return value;
+    };
+    // The longest one fits its message.
+    const auto direct = written({854, 470, 10, cc("xf20"), true, true, "SMPTE_240M_1995", "ITU_R_709_2", "SMPTE_ST_2084_PQ"});
+    assert(integer(direct, "IOSurfaceProperties", "IOSurfaceAllocSize") == int64_t(pictureAllocation(854, 480, true) + SurfacePage));
+    assert(integer(direct, nullptr, "BytesPerRowAlignment") == 256 && integer(direct, nullptr, "PlaneAlignment") == 4096);
+    assert(integer(direct, nullptr, "ExtendedPixelsBottom") == 10 && integer(direct, nullptr, "Height") == 470);
+    const auto copied = written({854, 480, 0, cc("420v"), false, false, nullptr, nullptr, nullptr});
+    assert(integer(copied, "IOSurfaceProperties", "IOSurfaceAllocSize") == -1 && integer(copied, nullptr, "PlaneAlignment") == 256);
+    assert(integer(copied, nullptr, "BytesPerRowAlignment") == 128 && integer(copied, nullptr, "ExtendedPixelsBottom") == -1);
+}
+
 int main() {
+    testHvcC();
+    testSurfaceAttributes();
+    testEncodeGate();
     testCbFaultRecord();
     testHardwareConstants();
     testDeviceRoom();
+    testStreamSize();
+    testChangeAtLast();
     testRoomVictims();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
+    testEncoderFrameRate();
     testAvcInterlaced();
     std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + SMMU fault record + VtWire bplist00 ASan+UBSan 100%% OK)\n");
     return 0;

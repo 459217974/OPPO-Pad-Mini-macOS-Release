@@ -24,7 +24,17 @@ struct mock_ctx {
     uint32_t out_done_cnt;
     bool last_out_err;
     uint32_t last_out_size;
+    /* every property and command sent, in order */
+    struct {uint32_t type, port, payload_type, value[2];} log[512];
+    unsigned logged;
 };
+
+/* The last packet of `type` sent since `from`, or NULL. */
+static const uint32_t *mock_last(const struct mock_ctx *m, uint32_t type, unsigned from) {
+    for (unsigned i = m->logged; i > from; --i)
+        if (m->log[i - 1].type == type) return &m->log[i - 1].type;
+    return NULL;
+}
 
 static void mock_out_done(void *c, struct qcom_iris_session *s, const struct qcom_iris_frame *f) {
     (void)s;
@@ -40,6 +50,12 @@ static int mock_send(void *c, const void *msg, uint32_t size) {
     m->sent_pkts++;
     for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(msg, NULL); p;
          p = qcom_iris_hfi_next(msg, p)) {
+        assert(m->logged < 512);
+        m->log[m->logged].type = p->type;
+        m->log[m->logged].port = p->port;
+        m->log[m->logged].payload_type = p->payload_info;
+        for (unsigned i = 0; i < 2; ++i) m->log[m->logged].value[i] = p->size >= sizeof(*p) + 4 * (i + 1) ? p->payload[i] : 0;
+        m->logged++;
         if (p->type == HFI_PROP_CODEC && p->size >= sizeof(*p) + 4) {
             m->saw_codec = p->payload[0];
         } else if (p->type == HFI_PROP_AV1_FILM_GRAIN_PRESENT) {
@@ -186,6 +202,89 @@ static void test_encoder_sessions(void) {
     }
 }
 
+/* The frame rate the firmware shares the bit rate out over. The packet is OPPO's (msm_venc_s_param, msm_vidc_alor.c: FRAME_RATE is
+ * 16.16, HFI_PAYLOAD_Q16, on the bitstream port); 59.94 pictures a second are 60000/1001 x 65536 = 3928228.0. */
+static void test_encoder_frame_rate(void) {
+    struct mock_ctx mc = { .next_iova = 0x30000000ULL };
+    struct qcom_iris_session_ops ops = {
+        .context = &mc, .send = mock_send, .allocate = mock_alloc, .release = mock_release, .wait = mock_wait,
+    };
+    uint32_t hid = 1, pid = 1;
+    struct qcom_iris_session s;
+    qcom_iris_session_init(&s, &ops, &hid, &pid, 30, true, QcomIrisCodecHevc, 1);
+    assert(qcom_iris_session_open(&s) == 0);
+    assert(qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 0) == 0);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 0) != 0);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 481u << 16) != 0);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 60u << 16) == 0);
+    assert(!mock_last(&mc, HFI_PROP_FRAME_RATE, 0));       /* nothing streams yet: kept for the start */
+    assert(qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 0) == 0);   /* the raw format, set after it, leaves it */
+    assert(qcom_iris_encoder_start_input(&s) == 0);
+    assert(qcom_iris_encoder_start_output(&s) == 0);
+    const uint32_t *p = mock_last(&mc, HFI_PROP_FRAME_RATE, 0);
+    assert(p && p[1] == HFI_PORT_BITSTREAM && p[2] == HFI_PAYLOAD_Q16 && p[3] == 60u << 16);
+    const unsigned streaming = mc.logged;
+    assert(qcom_iris_encoder_set_frame_rate(&s, 3928228u) == 0);   /* sent at once while it streams */
+    p = mock_last(&mc, HFI_PROP_FRAME_RATE, streaming);
+    assert(p && p[1] == HFI_PORT_BITSTREAM && p[2] == HFI_PAYLOAD_Q16 && p[3] == 3928228u);
+    assert(qcom_iris_session_close(&s) == 0);
+    assert(mc.alloc_cnt == mc.release_cnt);
+    qcom_iris_session_init(&s, &ops, &hid, &pid, 31, false, QcomIrisCodecHevc, 1);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 60u << 16) != 0);   /* a decoder has none */
+}
+
+/* The encoder's colours: SIGNAL_COLOR_INFO as OPPO's msm_venc_set_colorspace packs it (matrix, transfer << 8, primaries << 16, described
+ * bit 24, full range bit 25, video format 5 (unspecified) << 26, signal present bit 29) on the raw port; the numbers are the code points
+ * of ITU-T H.273, tables 2 to 4. */
+static void test_encoder_colors(void) {
+    static const struct {const char *primaries, *transfer, *matrix; bool full; uint32_t word;} cases[] = {
+        {"ITU_R_709_2", "ITU_R_709_2", "ITU_R_709_2", false, 0x35010101u},
+        {"ITU_R_2020", "SMPTE_ST_2084_PQ", "ITU_R_2020", false, 0x35091009u},
+        {"ITU_R_2020", "ITU_R_2100_HLG", "ITU_R_2020", true, 0x37091209u},
+        {"P3_D65", "IEC_sRGB", "ITU_R_709_2", true, 0x370c0d01u},
+        {"SMPTE_C", "ITU_R_709_2", "ITU_R_601_4", false, 0x35060106u},
+        {"EBU_3213", "SMPTE_240M_1995", "SMPTE_240M_1995", false, 0x35050707u},
+        {"DCI_P3", "SMPTE_ST_428_1", "ITU_R_709_2", false, 0x350b1101u},
+        {"P22", "UseGamma", "ITU_R_601_4", false, 0x35020206u},     /* names without a code point: unspecified (2) */
+        {"", "", "", true, 0x36000003u},                            /* the range alone */
+        {"", "", "", false, 0x14000003u},                           /* nothing known: no video_signal_type in the stream */
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        struct mock_ctx mc = { .next_iova = 0x30000000ULL };
+        struct qcom_iris_session_ops ops = {
+            .context = &mc, .send = mock_send, .allocate = mock_alloc, .release = mock_release, .wait = mock_wait,
+        };
+        uint32_t hid = 1, pid = 1;
+        struct qcom_iris_session s;
+        qcom_iris_session_init(&s, &ops, &hid, &pid, 40, true, i & 1 ? QcomIrisCodecHevc : QcomIrisCodecH264, 1);
+        assert(qcom_iris_session_open(&s) == 0);
+        assert(qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 30) == 0);
+        const uint32_t primaries = qcom_iris_apple_color_code(cases[i].primaries, QcomColorPrimaries);
+        const uint32_t transfer = qcom_iris_apple_color_code(cases[i].transfer, QcomColorTransfer);
+        const uint32_t matrix = qcom_iris_apple_color_code(cases[i].matrix, QcomColorMatrix);
+        assert(qcom_iris_encoder_set_color(&s, primaries, transfer, matrix, cases[i].full) == 0);
+        assert(!mock_last(&mc, HFI_PROP_SIGNAL_COLOR_INFO, 0));
+        assert(qcom_iris_encoder_start_input(&s) == 0);
+        assert(qcom_iris_encoder_start_output(&s) == 0);
+        const uint32_t *p = mock_last(&mc, HFI_PROP_SIGNAL_COLOR_INFO, 0);
+        assert(p && p[1] == HFI_PORT_RAW && p[2] == HFI_PAYLOAD_32_PACKED && p[3] == cases[i].word);
+        const unsigned streaming = mc.logged;
+        assert(qcom_iris_encoder_set_color(&s, 9, 16, 9, false) == 0);   /* while it streams: at once */
+        p = mock_last(&mc, HFI_PROP_SIGNAL_COLOR_INFO, streaming);
+        assert(p && p[1] == HFI_PORT_RAW && p[3] == 0x35091009u);
+        assert(qcom_iris_session_close(&s) == 0);
+        /* the way back, for the format description */
+        const char *name = qcom_iris_apple_color_name((uint8_t)primaries, QcomColorPrimaries);
+        assert(primaries ? !strcmp(name, cases[i].primaries) : !name);
+        name = qcom_iris_apple_color_name((uint8_t)transfer, QcomColorTransfer);
+        assert(transfer ? !strcmp(name, cases[i].transfer) : !name);
+        name = qcom_iris_apple_color_name((uint8_t)matrix, QcomColorMatrix);
+        assert(matrix ? !strcmp(name, cases[i].matrix) : !name);
+    }
+    assert(!qcom_iris_apple_color_code("ITU_R_709", QcomColorPrimaries) && !qcom_iris_apple_color_code("ITU_R_709_22", QcomColorPrimaries));
+    assert(qcom_iris_apple_color_code("ITU_R_2020", QcomColorTransfer) == 14);
+}
+
 static void test_av1_noshow_handling(void) {
     /* Verify AV1 hidden reference frames (HFI_GEN2_PICTURE_NOSHOW, data_size=0) do NOT set f.error,
      * while real DATA_CORRUPT errors on AV1 and empty output buffers on H.264 STILL set f.error. */
@@ -280,6 +379,8 @@ int main(void) {
     test_iris4_buffers();
     test_av1_and_vp9_sessions();
     test_encoder_sessions();
+    test_encoder_frame_rate();
+    test_encoder_colors();
     test_av1_noshow_handling();
     test_hdr_color_metadata();
     printf("PASS: iris_session_host_test (Iris4 VPU4x AV1/VP9 dec + NOSHOW + HDR color metadata + H264/HEVC enc + ASan/UBSan)\n");

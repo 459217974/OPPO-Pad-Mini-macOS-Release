@@ -75,6 +75,8 @@ void     opd2515_agx_set_lazy_mb(uint32_t mb);
 int      opd2515_agx_nm_set(const char *names);
 void     opd2515_agx_nm_get(char *buf, size_t cap);
 void     opd2515_agx_nm_status(char *buf, size_t cap);
+extern volatile uint32_t vt_host_encoder_props;
+extern volatile uint32_t vt_host_size_change;
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -239,6 +241,7 @@ static struct sysctl_oid       gOidGpuShare = {};
 static struct sysctl_oid       gOidGpuFrameFence = {};
 static struct sysctl_oid       gOidGpuShareStatus = {};
 static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
+static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {}, gOidVtEncProps = {}, gOidVtSizeChange = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -1289,6 +1292,24 @@ static int sysctlNmStatus(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return sysctlDiagString(req, gHwMonLock, 384u, opd2515_agx_nm_status);
 }
 
+static int sysctlVtEncProps(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(vt_host_encoder_props);
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    vt_host_encoder_props = static_cast<uint32_t>(val);
+    return 0;
+}
+
+static int sysctlVtSizeChange(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(vt_host_size_change);
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    vt_host_size_change = static_cast<uint32_t>(val);
+    return 0;
+}
+
 static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
@@ -1412,6 +1433,8 @@ static void registerSysctls() {
     regChild(&gOidGpuShareStatus, "gpu_share_status", kRoString, sysctlGpuShareStatus, "A", "GPU submissions held and frames that waited for less");
     regChild(&gOidNmList,      "nm_list",      kRwStringRoot, sysctlNmList, "A", "Processes that get NativeMetal when they start: NAME,NAME | / | /,-NAME | off | boot=the boot arguments decide");
     regChild(&gOidNmStatus,    "nm_status",    kRoString, sysctlNmStatus, "A", "NativeMetal list in effect and the fallback's strikes");
+    regChild(&gOidVtEncProps,  "vt_enc_props", kRwIntRoot, sysctlVtEncProps, "I", "Video encoder: 1=start at the first frame, with the app's settings, 2=and tell changes while encoding (0=off)");
+    regChild(&gOidVtSizeChange,"vt_size_change", kRwIntRoot, sysctlVtSizeChange, "I", "Video decoder: follow a stream that changes its size inside it (0=off)");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }
