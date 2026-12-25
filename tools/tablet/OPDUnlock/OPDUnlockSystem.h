@@ -52,6 +52,9 @@ static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_pr
 static constexpr const char *kAutoBrightnessSysctl = "kern.opd2515.als_enable";
 static constexpr const char *kChargeLimitSysctl    = "kern.opd2515.charge_limit";
 static constexpr const char *kHallCoverSysctl      = "kern.opd2515.hall_enable";
+static constexpr const char *kAutoRefreshSysctl    = "kern.opd2515.auto_refresh";
+static constexpr const char *kWifiAutoRejoinSysctl = "kern.opd2515.wifi_auto_rejoin";
+static constexpr const char *kGpuRecoverSysctl     = "kern.opd2515.gpu_recover";
 static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/org.unixnu.OPDUnlock/idle_display.json";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
@@ -200,23 +203,25 @@ inline bool savePowerPrefs(const opd_unlock::PowerPrefs &p) {
     return writeTextFileAtomic(kPowerPrefsPath, opd_unlock::serializePowerPrefsJson(p), 0600);
 }
 
-// Writes the given fields and reads each one back: charge_limit accepts a write without keeping it while the battery
-// driver is not up yet. Returns the fields that did not take.
+// Writes the given fields and returns those the kernel does not have afterwards. Only the value read back counts:
+// charge_limit accepts a write without keeping it while the battery driver is not up yet, and auto_refresh refuses even
+// "off" while the display driver is not up, although it is off then.
 inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields) {
     uint32_t failed = 0u;
     auto put = [&](uint32_t bit, const char *name, int32_t want) {
         if (!(fields & bit)) return;
         int32_t got = -1;
         size_t len = sizeof(got);
-        if (sysctlbyname(name, nullptr, nullptr, &want, sizeof(want)) != 0 ||
-            sysctlbyname(name, &got, &len, nullptr, 0) != 0 || got != want) {
-            failed |= bit;
-        }
+        (void)sysctlbyname(name, nullptr, nullptr, &want, sizeof(want));
+        if (sysctlbyname(name, &got, &len, nullptr, 0) != 0 || got != want) failed |= bit;
     };
     put(opd_unlock::kPowerPrefLongPress, kPowerLongPressSysctl, p.longPressShutdown ? 1 : 0);
     put(opd_unlock::kPowerPrefAutoBrightness, kAutoBrightnessSysctl, p.autoBrightness);
     put(opd_unlock::kPowerPrefChargeLimit, kChargeLimitSysctl, p.chargeLimit);
     put(opd_unlock::kPowerPrefHallCover, kHallCoverSysctl, p.hallCover);
+    put(opd_unlock::kPowerPrefAutoRefresh, kAutoRefreshSysctl, p.autoRefresh);
+    put(opd_unlock::kPowerPrefWifiAutoRejoin, kWifiAutoRejoinSysctl, p.wifiAutoRejoin);
+    put(opd_unlock::kPowerPrefGpuRecover, kGpuRecoverSysctl, p.gpuRecover);
     return failed;
 }
 
@@ -232,6 +237,9 @@ inline opd_unlock::PowerPrefs readKernelPowerPrefs() {
     p.autoBrightness = get(kAutoBrightnessSysctl);
     p.chargeLimit = get(kChargeLimitSysctl);
     p.hallCover = get(kHallCoverSysctl);
+    p.autoRefresh = get(kAutoRefreshSysctl);
+    p.wifiAutoRejoin = get(kWifiAutoRejoinSysctl);
+    p.gpuRecover = get(kGpuRecoverSysctl);
     return p;
 }
 

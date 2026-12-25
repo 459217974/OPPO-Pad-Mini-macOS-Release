@@ -148,6 +148,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)readHallEnable;
 - (BOOL)setHallEnable:(BOOL)enable;
 - (int32_t)readPowerLongPress; // -1=not in this kernel; only root can write it
+- (int32_t)readAutoRefresh;    // -1=not in this kernel, 0=off, 1=on, 2=measure only; only root can write it
+- (int32_t)readWifiAutoRejoin; // -1=not in this kernel; only root can write it
+- (int32_t)readGpuRecover;     // -1=not in this kernel; only root can write it
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
 - (int32_t)readUsbOtgMode;            // -1 unavailable, 0=off, 1=USB 2.0, 2=USB 3.x exp

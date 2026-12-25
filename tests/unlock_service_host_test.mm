@@ -47,6 +47,7 @@ int main() {
     // Without the plugin these get as far as looking at their arguments.
     const PeerRole ui = PeerRole::ControlCenter;
     assert(ask("status", PeerRole::None).empty() && ask("get_display_state", PeerRole::None).empty());
+    assert(handleRequest("{\"cmd\":\"status\"}", peerWith(ui)).find("\"savedSwitches\":{}") != std::string::npos);
     assert(ask("sync_display_state", ui) == "display_state_save_failed");
     assert(ask("set_power_prefs", ui) == "bad_request");
     assert(ask("set_idle_display_enable", PeerRole::Root) == "bad_request");

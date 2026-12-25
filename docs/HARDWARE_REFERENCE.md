@@ -41,6 +41,7 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
+sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
@@ -49,7 +50,7 @@ sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默�
 
 ### 3. 显卡卡死后自动恢复（默认关闭，需要 `sudo`）
 ```bash
-sudo sysctl -w kern.opd2515.gpu_recover=1         # 打开；重启平板后回到关闭
+sudo sysctl -w kern.opd2515.gpu_recover=1         # 打开；重启平板后回到关闭。在控制中心「电源与系统」里打开则重启后保留
 sysctl kern.opd2515.gpu_recover_status            # 恢复次数、停在哪一步、最近一次卡死时的寄存器；串口为 gpu recover
 sudo sysctl -w kern.opd2515.gpu_recover_inject=4  # 测试：显卡空闲时断电重启一次
 sudo sysctl -w kern.opd2515.gpu_recover_inject=1  # 测试：驱动自己的命令卡死；2 = 下一个应用的命令，3 = 窗口服务的命令
@@ -60,6 +61,7 @@ sudo sysctl -w kern.opd2515.gpu_recover_inject=0  # 放行测试造成的卡死�
 - **卡死的应用**：第一次收到出错计数，第二次起不能再提交，由应用自己的驱动报告设备丢失。窗口服务例外：只丢掉画面，不禁止提交。
 - **断电前命令又有进展**：说明只是慢，不算卡死，不计出错；没完成的命令全部重新执行。卡死期间提交太多、要重新执行的命令已被覆盖时，未完成的命令全部丢掉。
 - **限频**：10 分钟内最多重启 3 次，之后的卡死不处理；重新写入 `gpu_recover=1` 会清零计数。
+- **显卡没有启动或已停用时**：只能写 0，写 1 返回 `ENXIO`。控制中心里保存过「开」时仍显示为开，注明没有生效，可以关闭。
 - **不会硬断电的情况**：显卡总线不确认停止，或显卡核心、CX 电源域没有真正断电。这时显卡停用到下次开机，未完成命令用到的内存不归还，状态里 `dead=1`，`step` 是停下的步骤。
 - **尚未在真机验证**：同一次开机内第二次上电（包括 TrustZone 重新认证 zap 着色器）。首次测试请连着串口，保存好文件，先用 `gpu_recover_inject=4`。
 

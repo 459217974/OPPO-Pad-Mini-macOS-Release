@@ -103,6 +103,8 @@ void     opd2515_buttons_set_long_press(uint32_t on);
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
 void     opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxErr);
+bool     opd2515_wifi_get_auto_rejoin(void);
+void     opd2515_wifi_set_auto_rejoin(bool on);
 
 void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
                               uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
@@ -189,6 +191,7 @@ static struct sysctl_oid       gOidLowPower = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
+static struct sysctl_oid       gOidWifiAutoRejoin = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -904,6 +907,15 @@ static int sysctlAutoRefreshStatus(struct sysctl_oid *, void *, int, struct sysc
     return sysctlDiagString(req, gHwMonLock, 512u, opd2515_dpu_auto_refresh_format);
 }
 
+static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_wifi_get_auto_rejoin() ? 1 : 0;
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    opd2515_wifi_set_auto_rejoin(val == 1);
+    return 0;
+}
+
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1252,6 +1264,7 @@ static void registerSysctls() {
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
+    regChild(&gOidWifiAutoRejoin, "wifi_auto_rejoin", kRwIntRoot, sysctlWifiAutoRejoin, "I", "Join again when the AP disowns us (0/1)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

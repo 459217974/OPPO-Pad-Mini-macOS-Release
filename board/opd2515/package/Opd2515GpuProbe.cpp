@@ -5169,9 +5169,14 @@ uint32_t opd2515_gpu_space_faults(uint32_t space) {
 uint32_t opd2515_gpu_recover_get(void) { return __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE); }
 
 // kern.opd2515.gpu_recover. Turning it off also ends a test hang; either way the restarts are counted anew.
+// Without a running GPU it can only be turned off, and there is no test hang to end.
 int opd2515_gpu_recover_set(uint32_t on) {
     if (on > 1u) return EINVAL;
-    if (!opd2515_gpu_agx_up() || !gRec.journal.jobs || !gRec.savedRing || !gTook.cx) return ENXIO;
+    if (!opd2515_gpu_agx_up() || !gRec.journal.jobs || !gRec.savedRing || !gTook.cx) {
+        if (on != 0u) return ENXIO;
+        __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
     IOLockLock(gSubmitLock);
     gRec.limit.reset();
     if (on == 0u) recReleaseHold();

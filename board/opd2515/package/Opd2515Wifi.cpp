@@ -503,7 +503,7 @@ struct WifiCtrlState {
     StaTraffic        staTraffic;
     GroupKeyRetry     groupKeys;
     QuietWatch        quietWatch;
-    volatile bool     saQueryOn = false;   // `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see wifiQuietTick()
+    volatile bool     saQueryOn = false;   // kern.opd2515.wifi_auto_rejoin, `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see wifiQuietTick()
     bool              saQuerySent = false; // the command for it went out on this connection
     uint64_t          saQueryNextMs = 0u;  // not sent again before this, after a send that failed
     uint32_t          quietCount = 0u;     // silences found
@@ -7046,6 +7046,10 @@ extern "C" void opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxE
     if (outRxErr)  *outRxErr  = gWifi.dpRxErr;
 }
 
+// See wifiQuietTick(). Can be set before the Wi-Fi chip is up.
+extern "C" bool opd2515_wifi_get_auto_rejoin(void) { return __atomic_load_n(&gWifi.saQueryOn, __ATOMIC_ACQUIRE); }
+extern "C" void opd2515_wifi_set_auto_rejoin(bool on) { __atomic_store_n(&gWifi.saQueryOn, on, __ATOMIC_RELEASE); }
+
 extern "C" bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out) {
     if (!out || idx < 0) return false;
     wifiEnsureLocks();
@@ -7921,7 +7925,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
     }
     if (strcmp(subcmd, "link auto on") == 0 || strcmp(subcmd, "link auto off") == 0) {
         const bool on = subcmd[11] == 'n';
-        __atomic_store_n(&gWifi.saQueryOn, on, __ATOMIC_RELEASE);
+        opd2515_wifi_set_auto_rejoin(on);
         sm8845_usbcon_printf("[wifi] reconnect when the AP disowns the tablet and does not answer the firmware's SA Queries: %s\r\n", on ? "on" : "off");
         return true;
     }
