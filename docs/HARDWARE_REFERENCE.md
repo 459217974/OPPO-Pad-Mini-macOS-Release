@@ -63,6 +63,14 @@ sudo sysctl -w kern.opd2515.gpu_recover_inject=0  # 放行测试造成的卡死�
 - **不会硬断电的情况**：显卡总线不确认停止，或显卡核心、CX 电源域没有真正断电。这时显卡停用到下次开机，未完成命令用到的内存不归还，状态里 `dead=1`，`step` 是停下的步骤。
 - **尚未在真机验证**：同一次开机内第二次上电（包括 TrustZone 重新认证 zap 着色器）。首次测试请连着串口，保存好文件，先用 `gpu_recover_inject=4`。
 
+### 4. 每个应用占用的显存
+```bash
+python3 scripts/usb_console.py --send 'gpu agx'
+# [agx] TextInputSwitch(812): bo=207 own=323584K view=25600K big=131072K imp=0K
+# [agx] END clients=22 busy=0 own=6889472K
+```
+上面的数字只是格式示例。每个连接一行，没有提交过命令的也列出：`bo` 是缓冲个数；`own` 是内核替它分配并锁住的物理内存（`footprint` 和 `vmmap` 里看不到）；`view` 是其中 CPU 映射过的部分；`big` 是 `own` 里最大的一块；`imp` 是应用自己的内存（IOSurface 等），不算在 `own` 里。末行 `own` 是合计，`busy` 是当时被占用、没有统计到的连接数。
+
 ---
 
 ## 三、本地 `capture/` 目录布局约定（gitignored，严禁入仓）

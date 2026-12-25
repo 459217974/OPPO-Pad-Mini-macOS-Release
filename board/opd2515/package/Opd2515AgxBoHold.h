@@ -188,4 +188,26 @@ agx_bo_retire_partition_locked(
 	return false;
 }
 
+/*
+ * One connection's buffers in bytes, for `gpu agx`. `own` is wired kernel memory held for the client; `viewed` the part of
+ * it with a CPU view, `imported` the client's own pages.
+ */
+struct AgxBoTally {
+	uint32_t count;
+	uint64_t own, viewed, largest, imported;
+};
+
+static inline void
+agx_bo_tally(AgxBoTally * t, uint64_t bytes, bool imported, bool viewed)
+{
+	t->count++;
+	if (imported) {
+		t->imported += bytes;
+	} else {
+		t->own += bytes;
+		t->viewed += viewed ? bytes : 0;
+		t->largest = bytes > t->largest ? bytes : t->largest;
+	}
+}
+
 #endif /* OPD2515_AGX_BO_HOLD_H */

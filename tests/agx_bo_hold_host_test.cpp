@@ -207,6 +207,19 @@ static void test_concurrent_bo_vs_view_drop()
 	}
 }
 
+static void test_tally()
+{
+	AgxBoTally t{};
+	agx_bo_tally(&t, 65536, false, true);
+	agx_bo_tally(&t, 16u << 20, false, false);
+	agx_bo_tally(&t, 64u << 20, true, false);
+	assert(t.count == 3);
+	assert(t.own == (16u << 20) + 65536);
+	assert(t.viewed == 65536);
+	assert(t.largest == 16u << 20);     // an import is the client's own memory
+	assert(t.imported == 64u << 20);
+}
+
 } // namespace
 
 int main()
@@ -217,6 +230,7 @@ int main()
 	test_out_of_order_deadlines_earliest_rearm();
 	test_intentional_gpu_leak_stays_pinned();
 	test_concurrent_bo_vs_view_drop();
-	std::printf("PASS: agx_bo_hold_host_test (6/6 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race ASan+UBSan 100%% OK)\n");
+	test_tally();
+	std::printf("PASS: agx_bo_hold_host_test (7/7 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race + tally ASan+UBSan 100%% OK)\n");
 	return 0;
 }

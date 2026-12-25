@@ -1720,6 +1720,7 @@ AGXDeviceUserClient::usbconDump(void)
 		return;
 	}
 	uint32_t total = 0, busy = 0;
+	uint64_t ownAll = 0;
 	uint64_t bhSync = __atomic_load_n(&agx_retire_q.sync_freed, __ATOMIC_RELAXED);
 	uint64_t bhDef = 0, bhRet = 0, bhPend = 0, bhRearm = 0;
 	uint64_t bhFail = __atomic_load_n(&agx_retire_q.init_fail, __ATOMIC_RELAXED);
@@ -1753,6 +1754,14 @@ AGXDeviceUserClient::usbconDump(void)
 		const uint32_t csubs = c->cleanSubs_;
 		const uint32_t invw = c->invWalks_;
 		const uint64_t mckb = c->mCleanKb_;
+		AgxBoTally mem = {};
+		for (uint32_t i = 0; i < c->cap_; i++) {
+			const AGXBo * b = &c->bos_[i];
+
+			if (b->handle != 0) {
+				agx_bo_tally(&mem, b->bytes, b->imported, b->view != NULL);
+			}
+		}
 		uint64_t lookNs = 0, lookMaxNs = 0, waitNs = 0, cleanNs = 0, cleanMaxNs = 0;
 		absolutetime_to_nanoseconds(c->look_, &lookNs);
 		absolutetime_to_nanoseconds(c->lookMax_, &lookMaxNs);
@@ -1760,6 +1769,10 @@ AGXDeviceUserClient::usbconDump(void)
 		absolutetime_to_nanoseconds(c->cleanAbs_, &cleanNs);
 		absolutetime_to_nanoseconds(c->cleanMax_, &cleanMaxNs);
 		IOLockUnlock(c->lock_);
+		ownAll += mem.own;
+		/* every client, also one that never submitted: its buffers are wired all the same */
+		sm8845_usbcon_printf("[agx] %s(%d): bo=%u own=%lluK view=%lluK big=%lluK imp=%lluK\r\n", c->name_, c->pid_,
+		    mem.count, mem.own >> 10, mem.viewed >> 10, mem.largest >> 10, mem.imported >> 10);
 		if (subs == 0 && waits == 0) {
 			continue;
 		}
@@ -1776,7 +1789,7 @@ AGXDeviceUserClient::usbconDump(void)
 		    longw, msubs, mskips, (unsigned long long)mckb);
 	}
 	IOLockUnlock(agx_clients_lock);
-	sm8845_usbcon_printf("[agx] END clients=%u busy=%u\r\n", total, busy);
+	sm8845_usbcon_printf("[agx] END clients=%u busy=%u own=%lluK\r\n", total, busy, ownAll >> 10);
 }
 
 extern "C" void opd2515_agx_usbcon_dump(void);
