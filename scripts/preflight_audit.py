@@ -1328,6 +1328,14 @@ def gate_c_host_unit_test(
                 dpout_fault_test,
                 [ROOT / "tests/dpout_fault_host_test.cpp", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
                  PKG_DIR / "Opd2515DpuFault.h", PKG_DIR / "Opd2515DpuProbe.cpp"],
+    ufs_driver_test = ROOT / "tests/test_ufs_driver.py"
+    if run_portable and ufs_driver_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ufs_driver",
+                ufs_driver_test,
+                [ROOT / "tests/ufs_driver_host_test.cpp", ROOT / "tests/ufs_sim_kernel.h", PKG_DIR / "Opd2515UfsQueue.h",
+                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*ufs*.patch"))],
             )
         )
 

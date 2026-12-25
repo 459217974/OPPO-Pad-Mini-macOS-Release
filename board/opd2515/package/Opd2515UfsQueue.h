@@ -34,13 +34,18 @@ extern "C" {
 #define OPD_UFS_DEAD_STALLS      4u                         /* stalls with a timeout before the controller is given up */
 #define OPD_UFS_SLOW_US          1000000u                   /* a command slower than this is counted */
 #define OPD_UFS_RETRY_MAX        5u                         /* repeats after BUSY / TASK SET FULL */
+#define OPD_UFS_RESEND_MAX       5u                         /* repeats after a controller reset */
+#define OPD_UFS_RESET_TRIES      5u                         /* attempts within one controller reset */
 #define OPD_UFS_INJECT_MAX       2u                         /* test BUSY answers per request, below OPD_UFS_RETRY_MAX */
+#define OPD_UFS_PIPE_MAX         4u                         /* commands one request may have in flight: NativeRamBlock has 4 buffers for one */
+#define OPD_UFS_RUNS_MAX         8u                         /* runs of one request */
 #define OPD_UFS_LOG_BURST        8u
 #define OPD_UFS_LOG_GAP_US       10000000ULL
 #define OPD_UFS_FAILURES         32u                        /* records per ring, above the 16 requests NativeRamBlock runs at once */
 #define OPD_UFS_UPIU_RESPONSE    0x21u
 #define OPD_UFS_SCSI_SYNC10      0x35u
 #define OPD_UFS_SENSE_UA         0x06u                      /* UNIT ATTENTION */
+#define OPD_UFS_ASC_RESET        0x29u                      /* POWER ON, RESET, OR BUS DEVICE RESET OCCURRED */
 #define OPD_UFS_SCSI_CHECK       0x02u
 #define OPD_UFS_SCSI_BUSY        0x08u
 #define OPD_UFS_SCSI_TSF         0x28u                      /* TASK SET FULL */
@@ -61,7 +66,9 @@ enum {
     OPD_UFS_END_NO_SLOT,    /* every slot the command may use is out of service after a timeout */
     OPD_UFS_END_TIMEOUT,
     OPD_UFS_END_OCS,        /* controller error */
-    OPD_UFS_END_STATUS      /* UPIU response or SCSI status */
+    OPD_UFS_END_STATUS,     /* UPIU response or SCSI status */
+    OPD_UFS_END_RESET,      /* a controller reset came first, and the device reported that it was reset too: the command is gone */
+    OPD_UFS_END_RESET_OPEN  /* the same without that report: the device may still run the command */
 };
 
 typedef struct {
@@ -77,6 +84,45 @@ typedef struct {
     uint32_t us;            /* doorbell to completion */
 } OpdUfsResult;
 
+/* A run of blocks and its memory. A request has up to OPD_UFS_RUNS_MAX of them. */
+typedef struct {
+    uint64_t lba;
+    uint32_t blocks;
+    void    *buf;           /* only read from by a write */
+} OpdUfsRun;
+
+/* A command in flight. */
+typedef struct {
+    uint64_t sent_us;
+    uint32_t slot;
+} OpdUfsSent;
+
+/* How a piece of a request is, or was, sent. */
+enum {
+    OPD_UFS_TRY_FIRST = 0,
+    OPD_UFS_TRY_BUSY,       /* the device was busy: again after a pause */
+    OPD_UFS_TRY_RESET       /* a controller reset took it away: again at once */
+};
+
+/* What OpdUfsPipeOps.send and .wait return. */
+enum {
+    OPD_UFS_PIPE_OK = 0,    /* sent; or answered without an error */
+    OPD_UFS_PIPE_LATER,     /* send: no slot is free now, nothing was sent */
+    OPD_UFS_PIPE_ALONE,     /* send: this one has to go through .run */
+    OPD_UFS_PIPE_BUSY,      /* wait: OPD_UFS_TRY_BUSY */
+    OPD_UFS_PIPE_RESET,     /* wait: OPD_UFS_TRY_RESET */
+    OPD_UFS_PIPE_FAILED
+};
+
+typedef struct {
+    /* Sends one piece. `holding`: the request has others in flight, so it must not wait for a slot. */
+    int  (*send)(void *ctx, uint32_t piece, bool holding, OpdUfsSent *out);
+    /* Waits for one piece and gives its slot back. */
+    int  (*wait)(void *ctx, uint32_t piece, const OpdUfsSent *sent);
+    /* Runs one piece to its end, repeats included, with nothing else of the request in flight. `how`: OPD_UFS_TRY_*. */
+    bool (*run)(void *ctx, uint32_t piece, uint32_t how);
+} OpdUfsPipeOps;
+
 /* Each field is updated on its own with atomic operations. */
 typedef struct {
     uint32_t write_max_us;
@@ -90,6 +136,8 @@ typedef struct {
     uint32_t timeouts;      /* filled in by the reader of the statistics, like dead */
     uint32_t dead;
     uint32_t cache_lost;
+    uint32_t resets;        /* controller resets, failed ones included */
+    uint32_t resets_failed;
 } OpdUfsIoStats;
 
 /* A read, write or SYNC that failed for good. */
@@ -146,6 +194,10 @@ typedef struct {
     uint64_t total_timeouts;
     uint64_t last_stall_us;
     uint32_t total_stalls;
+    uint32_t lost_mask;         /* done because of a controller reset, without an answer */
+    uint32_t gone_mask;         /* those of lost_mask that the device has dropped as well */
+    uint32_t reset_gen;         /* counts the controller resets */
+    bool     resetting;         /* nothing is sent, and UTRLDBR says nothing about the commands */
 } OpdUfsQueueState;
 
 static inline uint32_t opd_ufs_be32(const uint8_t *p) {
@@ -364,6 +416,31 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
     }
 }
 
+// The commands a controller reset sends on its own slot while the queue is closed. None of them moves data.
+static inline bool opd_ufs_reset_permitted(const uint8_t u[32], uint32_t dw0) {
+    unsigned i;
+    if (!u || dw0 != opd_ufs_utrd_dw0(false, false) || u[1] != 0u) {
+        return false;
+    }
+    switch (u[0]) {
+    case 0x00u: /* NOP OUT */
+        for (i = 1u; i < 32u; i++) {
+            if (u[i] != 0u) return false;
+        }
+        return true;
+    case 0x16u: /* QUERY: SET FLAG and READ FLAG fDeviceInit, READ ATTRIBUTE bCurrentPowerMode */
+        return u[2] == 0u && ((u[5] == 0x81u && u[12] == 0x06u && u[13] == 0x01u) ||
+                              (u[5] == 0x01u && u[12] == 0x05u && u[13] == 0x01u) ||
+                              (u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u));
+    case 0x01u: /* TEST UNIT READY on LUN 0..5, START STOP UNIT (Active) on the device W-LUN */
+        if (opd_ufs_be32(u + 12) != 0u) return false;
+        if (u[2] == OPD_UFS_WLUN_DEVICE) return u[16] == 0x1bu && (u[17] & 1u) == 0u && u[20] == 0x10u;
+        return u[2] <= 5u && u[16] == 0x00u;
+    default:
+        return false;
+    }
+}
+
 static inline uint32_t opd_ufs_popcount32(uint32_t x) {
     uint32_t c = 0u;
     while (x != 0u) {
@@ -391,6 +468,10 @@ static inline void opd_ufs_q_init(OpdUfsQueueState *st, uint32_t max_slots) {
     st->total_timeouts = 0u;
     st->last_stall_us = 0u;
     st->total_stalls = 0u;
+    st->lost_mask = 0u;
+    st->gone_mask = 0u;
+    st->reset_gen = 0u;
+    st->resetting = false;
 }
 
 static inline uint32_t opd_ufs_q_valid_mask(const OpdUfsQueueState *st) {
@@ -444,7 +525,7 @@ static inline bool opd_ufs_q_mark_inflight(OpdUfsQueueState *st, uint32_t slot) 
 static inline uint32_t opd_ufs_q_reap_hw_dbr(OpdUfsQueueState *st, uint32_t hw_dbr, bool from_irq) {
     uint32_t completed;
     uint32_t n;
-    if (!st) return 0u;
+    if (!st || st->resetting) return 0u;
     completed = st->in_flight_mask & ~hw_dbr;
     if (completed == 0u) return 0u;
     st->in_flight_mask &= ~completed;
@@ -481,7 +562,31 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
     st->alloc_mask &= ~bit;
     st->in_flight_mask &= ~bit;
     st->done_mask &= ~bit;
+    st->lost_mask &= ~bit;
+    st->gone_mask &= ~bit;
     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
+}
+
+// Ends a controller reset that began by setting `resetting`. Returns the commands it took away; their owners find them done.
+// `ok`: the controller was stopped and works again, so it has forgotten the timed-out commands too and their slots return to
+// service. `device_reset`: the device reported a reset of its own.
+static inline uint32_t opd_ufs_q_reset_end(OpdUfsQueueState *st, bool ok, bool device_reset) {
+    const uint32_t lost = st->in_flight_mask;
+    st->in_flight_mask = 0u;
+    st->cur_inflight = 0u;
+    st->done_mask |= lost;
+    st->lost_mask |= lost;
+    if (device_reset) st->gone_mask |= lost;
+    if (ok) st->err_mask = 0u;
+    st->reset_gen++;
+    st->resetting = false;
+    return lost;
+}
+
+// How a done command ended when a reset took it away, or OPD_UFS_END_OK when the device answered it.
+static inline uint8_t opd_ufs_q_lost(const OpdUfsQueueState *st, uint32_t slot) {
+    if (((st->lost_mask >> slot) & 1u) == 0u) return OPD_UFS_END_OK;
+    return ((st->gone_mask >> slot) & 1u) != 0u ? OPD_UFS_END_RESET : OPD_UFS_END_RESET_OPEN;
 }
 
 // Whether waiting for a slot can end. A timed-out slot stays out of service, so waiting for that slot alone, or with every
@@ -524,6 +629,8 @@ static inline const char *opd_ufs_end_name(uint8_t end) {
     case OPD_UFS_END_NO_SLOT:   return "no-slot";
     case OPD_UFS_END_TIMEOUT:   return "timeout";
     case OPD_UFS_END_OCS:       return "ocs";
+    case OPD_UFS_END_RESET:     return "reset";
+    case OPD_UFS_END_RESET_OPEN: return "reset-open";
     default:                    return "status";
     }
 }
@@ -572,6 +679,21 @@ static inline bool opd_ufs_loses_cache(uint8_t lun, uint8_t opcode, const OpdUfs
     return opcode == OPD_UFS_SCSI_SYNC10 && r->end >= OPD_UFS_END_TIMEOUT && !opd_ufs_is_busy(r);
 }
 
+// The device says that it was reset, so it has dropped every command it was given before.
+static inline bool opd_ufs_is_reset_ua(const OpdUfsResult *r) {
+    return r->end == OPD_UFS_END_STATUS && r->sense_key == OPD_UFS_SENSE_UA && r->asc == OPD_UFS_ASC_RESET;
+}
+
+// Whether a command that a controller reset took away is sent again. A read or SYNC may run twice. A write may not while the
+// device can still hold the first one: that one could land later, over newer data. Whether cached writes were lost is a
+// separate question (opd_ufs_loses_cache). `used` counts the repeats of this command.
+static inline bool opd_ufs_resend(uint32_t *used, uint8_t op, const OpdUfsResult *r) {
+    if (r->end != OPD_UFS_END_RESET && (r->end != OPD_UFS_END_RESET_OPEN || op == OPD_UFS_OP_WRITE)) return false;
+    if (*used >= OPD_UFS_RESEND_MAX) return false;
+    (*used)++;
+    return true;
+}
+
 static inline uint32_t opd_ufs_fail_ring(const OpdUfsFailure *f) {
     if (f->op != OPD_UFS_OP_READ) return OPD_UFS_RING_WRITE;
     return f->tries != 0u ? OPD_UFS_RING_READ : OPD_UFS_RING_READ_UNSENT;
@@ -613,6 +735,81 @@ static inline uint32_t opd_ufs_retry_next(uint32_t *used, const OpdUfsResult *r,
     if (injected) return kDelayMs[0];
     if (*used >= OPD_UFS_RETRY_MAX) return 0u;
     return kDelayMs[(*used)++];
+}
+
+// The number of commands a request needs, or 0 when its runs are not valid.
+static inline uint32_t opd_ufs_pieces(const OpdUfsRun *runs, uint32_t count, uint64_t first, uint64_t last) {
+    uint32_t i, n = 0u;
+    if (!runs || count == 0u || count > OPD_UFS_RUNS_MAX) return 0u;
+    for (i = 0u; i < count; ++i) {
+        if (!runs[i].buf || runs[i].blocks == 0u || !opd_ufs_lba_in_window(runs[i].lba, runs[i].blocks, first, last)) return 0u;
+        n += (runs[i].blocks - 1u) / OPD_UFS_SLOT_BLOCKS + 1u;
+    }
+    return n;
+}
+
+// Piece `piece` of a request that opd_ufs_pieces() accepted: at most one slot buffer of one run.
+static inline OpdUfsRun opd_ufs_piece(const OpdUfsRun *runs, uint32_t piece) {
+    OpdUfsRun p;
+    uint32_t at;
+    for (;; ++runs) {
+        const uint32_t n = (runs->blocks - 1u) / OPD_UFS_SLOT_BLOCKS + 1u;
+        if (piece < n) break;
+        piece -= n;
+    }
+    at = piece * OPD_UFS_SLOT_BLOCKS;
+    p.lba = runs->lba + at;
+    p.blocks = runs->blocks - at < OPD_UFS_SLOT_BLOCKS ? runs->blocks - at : OPD_UFS_SLOT_BLOCKS;
+    p.buf = (uint8_t *)runs->buf + (size_t)at * OPD_UFS_BLOCK_SIZE;
+    return p;
+}
+
+// Runs the pieces of one request with up to `depth` of them in flight. True when every piece ended without an error. Whatever
+// happens, nothing of the request is in flight any more when this returns, so its memory and its blocks are free again.
+// A piece that has to be sent again waits until the others have ended: a request that kept slots while it waits for another
+// one could wait for ever, with every slot held by requests like it. After a failure no further piece is sent.
+static inline bool opd_ufs_pipe_run(const OpdUfsPipeOps *ops, void *ctx, uint32_t pieces, uint32_t depth) {
+    OpdUfsSent sent[OPD_UFS_PIPE_MAX];
+    uint32_t again[OPD_UFS_PIPE_MAX];       /* piece * 4 + OPD_UFS_TRY_* */
+    uint32_t head = 0u, next = 0u;          /* the pieces in flight */
+    if (depth < 1u) depth = 1u;
+    if (depth > OPD_UFS_PIPE_MAX) depth = OPD_UFS_PIPE_MAX;
+    for (;;) {
+        uint32_t n = 0u, i;
+        bool alone = false, failed = false;
+        do {
+            while (!failed && !alone && n == 0u && next < pieces && next - head < depth) {
+                const int k = ops->send(ctx, next, next != head, &sent[next % OPD_UFS_PIPE_MAX]);
+                if (k == OPD_UFS_PIPE_OK) {
+                    next++;
+                } else if (k == OPD_UFS_PIPE_LATER && next != head) {
+                    break;
+                } else if (k == OPD_UFS_PIPE_FAILED) {
+                    failed = true;
+                } else {
+                    alone = true;
+                }
+            }
+            if (next != head) {
+                const int k = ops->wait(ctx, head, &sent[head % OPD_UFS_PIPE_MAX]);
+                if (k == OPD_UFS_PIPE_BUSY || k == OPD_UFS_PIPE_RESET) {
+                    again[n++] = head * 4u + (k == OPD_UFS_PIPE_BUSY ? OPD_UFS_TRY_BUSY : OPD_UFS_TRY_RESET);
+                } else if (k != OPD_UFS_PIPE_OK) {
+                    failed = true;
+                }
+                head++;
+            }
+        } while (next != head);
+        if (failed) return false;
+        for (i = 0u; i < n; ++i) {
+            if (!ops->run(ctx, again[i] / 4u, again[i] % 4u)) return false;
+        }
+        if (alone) {
+            if (!ops->run(ctx, next, OPD_UFS_TRY_FIRST)) return false;
+            head = ++next;
+        }
+        if (next == pieces) return true;
+    }
 }
 
 static inline bool opd_ufs_inject_set(OpdUfsIoStats *st, uint32_t n) {

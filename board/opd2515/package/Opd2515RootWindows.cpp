@@ -31,6 +31,7 @@
 #include "verified_root.h"
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
+#include "Opd2515UfsQueue.h"
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
@@ -38,6 +39,9 @@ void sm8845_usbcon_printf(const char *fmt, ...);
 int sm8845_ufs_gpt_verify(void);
 int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
 int sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua);
+int sm8845_ufs_read_runs(const OpdUfsRun *runs, uint32_t count);
+int sm8845_ufs_write_runs(const OpdUfsRun *runs, uint32_t count, int fua);
+uint32_t sm8845_ufs_write_pipe(void);
 int sm8845_ufs_sync(void);
 void sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
 extern const struct vr_crypto vr_xnu_crypto;
@@ -127,15 +131,32 @@ struct NativeUfsStoreRun {
     void *dst;
 };
 
-__attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
-    if (!runs && count) return 0;
+// The runs in disk blocks. False when one of them is not inside of the store.
+static bool storeRuns(const NativeUfsStoreRun *runs, uint32_t count, OpdUfsRun *out) {
+    if (!runs || !count || count > OPD_UFS_RUNS_MAX) return false;
     for (uint32_t i = 0; i < count; ++i) {
-        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
-            return 0;
-        }
+        const NativeUfsStoreRun &r = runs[i];
+        if (!r.dst || !r.blocks || r.rel >= gDataStore.openBlocks || r.blocks > gDataStore.openBlocks - r.rel) return false;
+        out[i] = {gDataStore.openFirst + r.rel, r.blocks, r.dst};
     }
-    return 1;
+    return true;
 }
+
+__attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
+    OpdUfsRun out[OPD_UFS_RUNS_MAX];
+    if (!__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE) || !storeRuns(runs, count, out)) return 0;
+    return sm8845_ufs_read_runs(out, count) == 0 ? 1 : 0;
+}
+
+// The runs of one request, `cached` as for native_ufs_store_write_cached(). After a failure any part of them may be written.
+__attribute__((visibility("hidden"))) int native_ufs_store_writev(const NativeUfsStoreRun *runs, uint32_t count, int cached) {
+    OpdUfsRun out[OPD_UFS_RUNS_MAX];
+    if (__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE) != 2 || !storeRuns(runs, count, out)) return 0;
+    return sm8845_ufs_write_runs(out, count, cached ? 0 : 1) == 0 ? 1 : 0;
+}
+
+// More than 1 with ufs-write-pipe: a large write goes out faster through native_ufs_store_writev().
+__attribute__((visibility("hidden"))) unsigned native_ufs_store_write_pipe(void) { return sm8845_ufs_write_pipe(); }
 
 __attribute__((visibility("hidden"))) int native_ufs_store_write(uint64_t rel, uint32_t blocks, const void *src) {
     if (__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE) != 2 || !src || !blocks ||

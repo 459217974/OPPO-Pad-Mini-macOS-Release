@@ -56,3 +56,5 @@
 0062-opd2515-work-interval-thread-group.patch
 0063-opd2515-sleep-late-clients.patch
 0064-opd2515-slide-pages-in-one-read.patch
+0066-opd2515-ufs-host-reset.patch
+0067-opd2515-ufs-parallel-commands.patch

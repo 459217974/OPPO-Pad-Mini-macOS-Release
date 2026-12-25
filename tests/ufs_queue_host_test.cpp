@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C Mac host ASan+UBSan unit test for shared production Opd2515UfsQueue.h.
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 #include "../board/opd2515/package/Opd2515RamLatch.h"
 #include "../board/opd2515/package/Opd2515UfsQueue.h"
@@ -549,6 +551,163 @@ void testWriteLatch() {
     assert(!w.note(false, Opd2515StoreFault::kWrite, 7, 64) && strcmp(w.entry(false), "write") == 0);
 }
 
+void testResetWhitelist() {
+    const uint32_t dw0 = opd_ufs_utrd_dw0(false, false);
+    uint8_t u[32] = {};
+    assert(opd_ufs_reset_permitted(u, dw0) && !opd_ufs_reset_permitted(u, opd_ufs_utrd_dw0(true, false)));
+    u[31] = 1;
+    assert(!opd_ufs_reset_permitted(u, dw0));
+
+    const auto query = [&](uint8_t fn, uint8_t op, uint8_t idn) {
+        uint8_t q[32] = {0x16};
+        q[5] = fn; q[12] = op; q[13] = idn;
+        return opd_ufs_reset_permitted(q, dw0);
+    };
+    assert(query(0x81, 0x06, 1) && query(0x01, 0x05, 1) && query(0x01, 0x03, 2));
+    assert(!query(0x81, 0x04, 1) && !query(0x81, 0x06, 3) && !query(0x81, 0x08, 1) && !query(0x01, 0x05, 6) && !query(0x01, 0x01, 0));
+
+    for (unsigned op = 0; op < 256; ++op) {
+        for (unsigned lun = 0; lun < 256; ++lun) {
+            uint8_t s[32] = {0x01, 0, uint8_t(lun)};
+            s[16] = uint8_t(op);
+            assert(opd_ufs_reset_permitted(s, dw0) == (op == 0 && lun <= 5));
+        }
+    }
+    uint8_t ssu[32] = {0x01, 0, OPD_UFS_WLUN_DEVICE};
+    ssu[16] = 0x1b;
+    assert(!opd_ufs_reset_permitted(ssu, dw0));     // no power condition: that would be a stop
+    ssu[20] = 0x10;
+    assert(opd_ufs_reset_permitted(ssu, dw0));
+    ssu[20] = 0x20;
+    assert(!opd_ufs_reset_permitted(ssu, dw0));     // sleep
+    ssu[20] = 0x10; ssu[1] = 0x20;
+    assert(!opd_ufs_reset_permitted(ssu, dw0));     // data out
+}
+
+void testResetTakesTheCommandsAway() {
+    OpdUfsQueueState q = {};
+    opd_ufs_q_init(&q, 4);
+    uint32_t s[3];
+    for (uint32_t &x : s) assert(opd_ufs_q_alloc_slot(&q, &x));
+    opd_ufs_q_mark_inflight(&q, 0);
+    opd_ufs_q_mark_inflight(&q, 1);
+    assert(opd_ufs_q_reap_hw_dbr(&q, 1u << 1, false) == 1u);    // the device had answered slot 0
+    q.resetting = true;
+    assert(opd_ufs_q_reap_hw_dbr(&q, 0, false) == 0);           // an empty doorbell says nothing now
+    const uint32_t gen = q.reset_gen;
+    assert(opd_ufs_q_reset_end(&q, true, true) == 1u << 1 && !q.resetting && q.reset_gen != gen);
+    assert(opd_ufs_q_is_done(&q, 0) && opd_ufs_q_lost(&q, 0) == OPD_UFS_END_OK);
+    assert(opd_ufs_q_is_done(&q, 1) && opd_ufs_q_lost(&q, 1) == OPD_UFS_END_RESET);
+    assert(!opd_ufs_q_is_done(&q, 2) && opd_ufs_q_lost(&q, 2) == OPD_UFS_END_OK); // allocated, not sent yet
+    opd_ufs_q_free_slot(&q, 1);
+    assert(opd_ufs_q_lost(&q, 1) == OPD_UFS_END_OK);
+    // A reset without success leaves the timed-out slot out of service.
+    opd_ufs_q_mark_inflight(&q, 2);
+    opd_ufs_q_mark_timeout(&q, 0);
+    opd_ufs_q_free_slot(&q, 0);
+    q.resetting = true;
+    assert(opd_ufs_q_reset_end(&q, false, false) == 1u << 2 && opd_ufs_q_lost(&q, 2) == OPD_UFS_END_RESET_OPEN && q.err_mask == 1u);
+}
+
+void testResendAfterReset() {
+    OpdUfsResult gone = {}, open = {}, other = {};
+    gone.end = OPD_UFS_END_RESET;
+    open.end = OPD_UFS_END_RESET_OPEN;
+    other.end = OPD_UFS_END_TIMEOUT;
+    for (uint8_t op : {OPD_UFS_OP_READ, OPD_UFS_OP_WRITE, OPD_UFS_OP_SYNC}) {
+        uint32_t used = 0;
+        assert(!opd_ufs_resend(&used, op, &other) && used == 0);
+        assert(opd_ufs_resend(&used, op, &open) == (op != OPD_UFS_OP_WRITE));
+        used = 0;
+        for (uint32_t i = 0; i < OPD_UFS_RESEND_MAX; ++i) assert(opd_ufs_resend(&used, op, &gone));
+        assert(!opd_ufs_resend(&used, op, &gone));
+        assert(!opd_ufs_is_busy(&gone) && !opd_ufs_is_busy(&open));
+    }
+    assert(strcmp(opd_ufs_end_name(OPD_UFS_END_RESET), "reset") == 0 && strcmp(opd_ufs_end_name(OPD_UFS_END_RESET_OPEN), "reset-open") == 0);
+}
+
+void testPieces() {
+    static uint8_t mem[65 * 4096];
+    OpdUfsRun r[3] = {{100, 64, mem}, {500, 65, mem}, {900, 1, mem}};
+    assert(opd_ufs_pieces(r, 3, 100, 901) == 4 && opd_ufs_pieces(r, 3, 100, 900) == 0 && opd_ufs_pieces(r, 3, 101, 901) == 0);
+    assert(opd_ufs_pieces(r, 0, 0, 901) == 0 && opd_ufs_pieces(r, OPD_UFS_RUNS_MAX + 1, 0, 901) == 0 && opd_ufs_pieces(nullptr, 1, 0, 901) == 0);
+    const uint64_t lba[4] = {100, 500, 564, 900};
+    const uint32_t blocks[4] = {64, 64, 1, 1};
+    for (uint32_t i = 0; i < 4; ++i) assert(opd_ufs_piece(r, i).lba == lba[i] && opd_ufs_piece(r, i).blocks == blocks[i]);
+    assert(opd_ufs_piece(r, 2).buf == mem + 64 * 4096);
+    r[1].blocks = 0;
+    assert(opd_ufs_pieces(r, 3, 0, 1000) == 0);
+    r[1] = {~0ull - 3, 8, mem};
+    assert(opd_ufs_pieces(r, 3, 0, ~0ull) == 0);
+}
+
+// Every combination of what the first commands of a request can meet, on every depth and with few or no free slots.
+struct PipeModel {
+    std::vector<int> sendAs, waitAs;
+    int runFails = -1;
+    uint32_t inFlight = 0, peak = 0, slots = 0;
+    std::vector<int> state;     // 0 not sent, 1 in flight, 2 ended well, 3 to be repeated, 4 failed
+    bool failed = false;
+
+    static int send(void *ctx, uint32_t piece, bool holding, OpdUfsSent *out) {
+        PipeModel &m = *static_cast<PipeModel *>(ctx);
+        assert(m.state[piece] == 0 && !m.failed && holding == (m.inFlight != 0));
+        const int k = m.sendAs[piece];
+        if (k == OPD_UFS_PIPE_FAILED) { m.failed = true; m.state[piece] = 4; return k; }
+        if (k == OPD_UFS_PIPE_ALONE) return k;
+        if (holding && m.inFlight >= m.slots) return OPD_UFS_PIPE_LATER;
+        out->slot = piece;
+        m.state[piece] = 1;
+        m.peak = std::max(m.peak, ++m.inFlight);
+        return OPD_UFS_PIPE_OK;
+    }
+    static int wait(void *ctx, uint32_t piece, const OpdUfsSent *sent) {
+        PipeModel &m = *static_cast<PipeModel *>(ctx);
+        assert(m.state[piece] == 1 && sent->slot == piece);
+        --m.inFlight;
+        const int k = m.waitAs[piece];
+        m.state[piece] = k == OPD_UFS_PIPE_OK ? 2 : k == OPD_UFS_PIPE_FAILED ? 4 : 3;
+        m.failed = m.failed || k == OPD_UFS_PIPE_FAILED;
+        return k;
+    }
+    static bool run(void *ctx, uint32_t piece, uint32_t how) {
+        PipeModel &m = *static_cast<PipeModel *>(ctx);
+        assert(m.inFlight == 0 && !m.failed); // it may wait for a slot, so the request must not hold any
+        assert(m.state[piece] == (how == OPD_UFS_TRY_FIRST ? 0 : 3));
+        if (how != OPD_UFS_TRY_FIRST) assert((how == OPD_UFS_TRY_BUSY) == (m.waitAs[piece] == OPD_UFS_PIPE_BUSY));
+        if (int(piece) == m.runFails) { m.failed = true; m.state[piece] = 4; return false; }
+        m.state[piece] = 2;
+        return true;
+    }
+};
+
+void testPipeEndsWithNothingInFlight() {
+    static const OpdUfsPipeOps ops = {PipeModel::send, PipeModel::wait, PipeModel::run};
+    const int kSend[] = {OPD_UFS_PIPE_OK, OPD_UFS_PIPE_ALONE, OPD_UFS_PIPE_FAILED};
+    const int kWait[] = {OPD_UFS_PIPE_OK, OPD_UFS_PIPE_BUSY, OPD_UFS_PIPE_RESET, OPD_UFS_PIPE_FAILED};
+    for (uint32_t pieces = 1; pieces <= 4; ++pieces) {
+        uint32_t cases = 1;
+        for (uint32_t i = 0; i < pieces; ++i) cases *= 6;
+        for (uint32_t depth : {0u, 1u, 2u, 3u, 4u, 99u}) for (uint32_t slots : {1u, 2u, 8u}) for (int runFails = -1; runFails < int(pieces); ++runFails) {
+            for (uint32_t c = 0; c < cases; ++c) {
+                PipeModel m;
+                m.slots = slots;
+                m.runFails = runFails;
+                m.state.assign(pieces, 0);
+                uint32_t v = c;
+                for (uint32_t i = 0; i < pieces; ++i, v /= 6) {
+                    m.sendAs.push_back(v % 6 < 4 ? OPD_UFS_PIPE_OK : kSend[v % 6 - 3]);
+                    m.waitAs.push_back(v % 6 < 4 ? kWait[v % 6] : OPD_UFS_PIPE_OK);
+                }
+                const bool ok = opd_ufs_pipe_run(&ops, &m, pieces, depth);
+                assert(m.inFlight == 0 && ok == !m.failed);
+                assert(m.peak <= std::min(std::max(1u, std::min(depth, OPD_UFS_PIPE_MAX)), slots));
+                for (int s : m.state) assert(ok ? s == 2 : s != 1);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -564,6 +723,11 @@ int main() {
     testSlotOutOfServiceEndsTheWait();
     testStatisticsAndLogLimit();
     testWriteLatch();
-    std::printf("PASS: ufs_queue_host_test (12/12 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost cached writes, stalls, failure records, lost slots, statistics, write latch + ASan/UBSan)\n");
+    testResetWhitelist();
+    testResetTakesTheCommandsAway();
+    testResendAfterReset();
+    testPieces();
+    testPipeEndsWithNothingInFlight();
+    std::printf("PASS: ufs_queue_host_test (17/17 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost cached writes, stalls, failure records, lost slots, statistics, write latch, controller reset, several commands per request + ASan/UBSan)\n");
     return 0;
 }

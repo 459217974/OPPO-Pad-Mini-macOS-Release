@@ -66,6 +66,7 @@ int  opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC, int32_t *outOledDe
 void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
 int  sm8845_ufs_inject_busy(uint32_t count);
+int  sm8845_ufs_inject_reset(bool timeout);
 extern volatile uint32_t native_data_write_latched;
 extern volatile uint64_t native_data_persist_errors;
 uint64_t sm8845_ufs_get_io_ops(void);
@@ -2304,6 +2305,7 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
     kCmdPmSysNow       = 38,
+    kCmdUfsReset       = 39,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -2445,6 +2447,12 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdUfsBench:
         sm8845_ufs_run_bench();
         break;
+    case kCmdUfsReset: {
+        const int rc = sm8845_ufs_inject_reset(a0 != 0u);
+        sm8845_usbcon_printf("\r\n[ufs] inject %s: %s (%d)\r\n", a0 != 0u ? "timeout" : "reset",
+                             rc == 0 ? (a0 != 0u ? "armed" : "done") : rc == -45 ? "refused, needs ufs-reset=1" : "failed", rc);
+        break;
+    }
     case kCmdRtcDump:
         opd2515_rtc_dump();
         break;
@@ -2667,8 +2675,12 @@ static int parseStage7Cmd(const char *line) {
         sm8845_usbcon_printf("\r\n[ufs] inject busy %u: %s\r\n", n, rc == 0 ? "armed" : "refused, the Data window is not writable");
         return 1;
     }
+    // Test only, with ufs-reset=1: resets the controller now, or lets the next command end like one without an answer. Writes
+    // that are only in the device's cache may be lost, which stops all writes until a restart.
+    if (strcmp(line, "ufs inject reset") == 0)   { dispatchStage7(kCmdUfsReset, 0u); return 1; }
+    if (strcmp(line, "ufs inject timeout") == 0) { dispatchStage7(kCmdUfsReset, 1u); return 1; }
     if (strcmp(line, "ufs") == 0 || strncmp(line, "ufs ", 4) == 0) {
-        sm8845_usbcon_printf("\r\n[ufs] usage: ufs <diag|status|bench|inject busy 0..2>\r\n");
+        sm8845_usbcon_printf("\r\n[ufs] usage: ufs <diag|status|bench|inject <busy 0..2|reset|timeout>>\r\n");
         return 1;
     }
     if (strcmp(line, "isa") == 0 || strcmp(line, "isa status") == 0) {

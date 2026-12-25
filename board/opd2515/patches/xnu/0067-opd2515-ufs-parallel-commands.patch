@@ -1,0 +1,635 @@
+# Several UFS commands in flight for one large request (boot arguments ufs-read-pipe and ufs-write-pipe, 1 to 4, default 1).
+#
+# - With 1, sm8845_ufs_read_runs() and sm8845_ufs_write_runs() are loops over the single-run functions, one command at a time.
+# - A request sends its next command as soon as fewer than the allowed number are in flight. Each has its own slot, bounce buffer
+#   and time limit, and the rules of a single command apply to it (retries, cache loss, resend after a reset).
+# - The call returns only when nothing of the request is in flight. After a failure no further command is sent; the ones already
+#   sent are waited for, and the first failure is the one reported. Any part of a failed write may then be on the medium.
+# - A command that has to be sent again waits until the others of its request have ended, and a request that holds slots never
+#   waits for another one. So requests cannot block each other with the slots they hold.
+# - The memory clock vote of a read spans the whole request.
+# - ufs_finish() looks at the completions that the interrupt found before it reads UTRLDBR.
+#
+# After 0051-opd2515-ufs-parallel-reads.patch, 0052-opd2515-ufs-writes.patch and 0072-opd2515-ufs-no-early-poll.patch of Songyt1110.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -37,6 +37,8 @@
+ #define OPD_UFS_RESEND_MAX       5u                         /* repeats after a controller reset */
+ #define OPD_UFS_RESET_TRIES      5u                         /* attempts within one controller reset */
+ #define OPD_UFS_INJECT_MAX       2u                         /* test BUSY answers per request, below OPD_UFS_RETRY_MAX */
++#define OPD_UFS_PIPE_MAX         4u                         /* commands one request may have in flight: NativeRamBlock has 4 buffers for one */
++#define OPD_UFS_RUNS_MAX         8u                         /* runs of one request */
+ #define OPD_UFS_LOG_BURST        8u
+ #define OPD_UFS_LOG_GAP_US       10000000ULL
+ #define OPD_UFS_FAILURES         32u                        /* records per ring, above the 16 requests NativeRamBlock runs at once */
+@@ -81,6 +83,45 @@
+     uint8_t  deferred;      /* the sense data is about an earlier command */
+     uint32_t us;            /* doorbell to completion */
+ } OpdUfsResult;
++
++/* A run of blocks and its memory. A request has up to OPD_UFS_RUNS_MAX of them. */
++typedef struct {
++    uint64_t lba;
++    uint32_t blocks;
++    void    *buf;           /* only read from by a write */
++} OpdUfsRun;
++
++/* A command in flight. */
++typedef struct {
++    uint64_t sent_us;
++    uint32_t slot;
++} OpdUfsSent;
++
++/* How a piece of a request is, or was, sent. */
++enum {
++    OPD_UFS_TRY_FIRST = 0,
++    OPD_UFS_TRY_BUSY,       /* the device was busy: again after a pause */
++    OPD_UFS_TRY_RESET       /* a controller reset took it away: again at once */
++};
++
++/* What OpdUfsPipeOps.send and .wait return. */
++enum {
++    OPD_UFS_PIPE_OK = 0,    /* sent; or answered without an error */
++    OPD_UFS_PIPE_LATER,     /* send: no slot is free now, nothing was sent */
++    OPD_UFS_PIPE_ALONE,     /* send: this one has to go through .run */
++    OPD_UFS_PIPE_BUSY,      /* wait: OPD_UFS_TRY_BUSY */
++    OPD_UFS_PIPE_RESET,     /* wait: OPD_UFS_TRY_RESET */
++    OPD_UFS_PIPE_FAILED
++};
++
++typedef struct {
++    /* Sends one piece. `holding`: the request has others in flight, so it must not wait for a slot. */
++    int  (*send)(void *ctx, uint32_t piece, bool holding, OpdUfsSent *out);
++    /* Waits for one piece and gives its slot back. */
++    int  (*wait)(void *ctx, uint32_t piece, const OpdUfsSent *sent);
++    /* Runs one piece to its end, repeats included, with nothing else of the request in flight. `how`: OPD_UFS_TRY_*. */
++    bool (*run)(void *ctx, uint32_t piece, uint32_t how);
++} OpdUfsPipeOps;
+ 
+ /* Each field is updated on its own with atomic operations. */
+ typedef struct {
+@@ -694,8 +735,83 @@
+     if (injected) return kDelayMs[0];
+     if (*used >= OPD_UFS_RETRY_MAX) return 0u;
+     return kDelayMs[(*used)++];
++}
++
++// The number of commands a request needs, or 0 when its runs are not valid.
++static inline uint32_t opd_ufs_pieces(const OpdUfsRun *runs, uint32_t count, uint64_t first, uint64_t last) {
++    uint32_t i, n = 0u;
++    if (!runs || count == 0u || count > OPD_UFS_RUNS_MAX) return 0u;
++    for (i = 0u; i < count; ++i) {
++        if (!runs[i].buf || runs[i].blocks == 0u || !opd_ufs_lba_in_window(runs[i].lba, runs[i].blocks, first, last)) return 0u;
++        n += (runs[i].blocks - 1u) / OPD_UFS_SLOT_BLOCKS + 1u;
++    }
++    return n;
++}
++
++// Piece `piece` of a request that opd_ufs_pieces() accepted: at most one slot buffer of one run.
++static inline OpdUfsRun opd_ufs_piece(const OpdUfsRun *runs, uint32_t piece) {
++    OpdUfsRun p;
++    uint32_t at;
++    for (;; ++runs) {
++        const uint32_t n = (runs->blocks - 1u) / OPD_UFS_SLOT_BLOCKS + 1u;
++        if (piece < n) break;
++        piece -= n;
++    }
++    at = piece * OPD_UFS_SLOT_BLOCKS;
++    p.lba = runs->lba + at;
++    p.blocks = runs->blocks - at < OPD_UFS_SLOT_BLOCKS ? runs->blocks - at : OPD_UFS_SLOT_BLOCKS;
++    p.buf = (uint8_t *)runs->buf + (size_t)at * OPD_UFS_BLOCK_SIZE;
++    return p;
+ }
+ 
++// Runs the pieces of one request with up to `depth` of them in flight. True when every piece ended without an error. Whatever
++// happens, nothing of the request is in flight any more when this returns, so its memory and its blocks are free again.
++// A piece that has to be sent again waits until the others have ended: a request that kept slots while it waits for another
++// one could wait for ever, with every slot held by requests like it. After a failure no further piece is sent.
++static inline bool opd_ufs_pipe_run(const OpdUfsPipeOps *ops, void *ctx, uint32_t pieces, uint32_t depth) {
++    OpdUfsSent sent[OPD_UFS_PIPE_MAX];
++    uint32_t again[OPD_UFS_PIPE_MAX];       /* piece * 4 + OPD_UFS_TRY_* */
++    uint32_t head = 0u, next = 0u;          /* the pieces in flight */
++    if (depth < 1u) depth = 1u;
++    if (depth > OPD_UFS_PIPE_MAX) depth = OPD_UFS_PIPE_MAX;
++    for (;;) {
++        uint32_t n = 0u, i;
++        bool alone = false, failed = false;
++        do {
++            while (!failed && !alone && n == 0u && next < pieces && next - head < depth) {
++                const int k = ops->send(ctx, next, next != head, &sent[next % OPD_UFS_PIPE_MAX]);
++                if (k == OPD_UFS_PIPE_OK) {
++                    next++;
++                } else if (k == OPD_UFS_PIPE_LATER && next != head) {
++                    break;
++                } else if (k == OPD_UFS_PIPE_FAILED) {
++                    failed = true;
++                } else {
++                    alone = true;
++                }
++            }
++            if (next != head) {
++                const int k = ops->wait(ctx, head, &sent[head % OPD_UFS_PIPE_MAX]);
++                if (k == OPD_UFS_PIPE_BUSY || k == OPD_UFS_PIPE_RESET) {
++                    again[n++] = head * 4u + (k == OPD_UFS_PIPE_BUSY ? OPD_UFS_TRY_BUSY : OPD_UFS_TRY_RESET);
++                } else if (k != OPD_UFS_PIPE_OK) {
++                    failed = true;
++                }
++                head++;
++            }
++        } while (next != head);
++        if (failed) return false;
++        for (i = 0u; i < n; ++i) {
++            if (!ops->run(ctx, again[i] / 4u, again[i] % 4u)) return false;
++        }
++        if (alone) {
++            if (!ops->run(ctx, next, OPD_UFS_TRY_FIRST)) return false;
++            head = ++next;
++        }
++        if (next == pieces) return true;
++    }
++}
++
+ static inline bool opd_ufs_inject_set(OpdUfsIoStats *st, uint32_t n) {
+     if (n > OPD_UFS_INJECT_MAX) return false;
+     __atomic_store_n(&st->inject_pending, n, __ATOMIC_RELEASE);
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -14,6 +14,7 @@
+  *     to guarantee zero 64-byte cache-line false sharing across adjacent 32B UTRDs.
+  *   - Each slot (0..g_qd-1) owns a dedicated 4 KiB UCD page and 256 KiB data buffer.
+  *   - Boot-arg guardrails: ufs-qd=1..32 (default 16), ufs-irq=0|1 (default 1).
++ *   - ufs-read-pipe=1..4, ufs-write-pipe=1..4 (default 1): commands that one large request may have in flight.
+  *   - ufs-reset=0|1 (default 0): a controller that stops answering is reset and the commands it lost are sent again.
+  */
+ #include <kern/clock.h>
+@@ -58,6 +59,9 @@
+ int sm8845_ufs_failure_text(uint64_t since, char *buf, size_t len);
+ int sm8845_ufs_inject_busy(uint32_t count);
+ int sm8845_ufs_inject_reset(bool timeout);
++int sm8845_ufs_read_runs(const OpdUfsRun *runs, uint32_t count);
++int sm8845_ufs_write_runs(const OpdUfsRun *runs, uint32_t count, int fua);
++uint32_t sm8845_ufs_write_pipe(void);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -148,6 +152,8 @@
+ static struct ufs_slot_res g_slots[OPD_UFS_MAX_SLOTS];
+ static OpdUfsQueueState g_q;
+ static uint32_t g_qd = 16u;
++static uint32_t g_read_pipe = 1u;
++static uint32_t g_write_pipe = 1u;
+ static volatile uint32_t g_irq_enabled;
+ static uint64_t g_irq_count;
+ static uint32_t g_dline = 64;
+@@ -513,9 +519,9 @@
+ 	(void)ml_set_interrupts_enabled(intr);
+ }
+ 
+-/* False when the controller is dead or no slot this command may use will ever be free again. */
++/* False when the controller is dead or no slot this command may use will ever be free again; with `now`, when none is free. */
+ static bool
+-ufs_acquire_slot(uint32_t *out_slot, bool force_slot0)
++ufs_acquire_slot(uint32_t *out_slot, bool force_slot0, bool now)
+ {
+ 	for (;;) {
+ 		if (g_dead) {
+@@ -543,6 +549,11 @@
+ 			(void)ml_set_interrupts_enabled(intr);
+ 			return true;
+ 		}
++		if (now) {
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			return false;
++		}
+ 		assert_wait_timeout(&g_q, THREAD_UNINT, 50, NSEC_PER_MSEC);
+ 		lck_spin_unlock(&g_q_lock);
+ 		(void)ml_set_interrupts_enabled(intr);
+@@ -1072,20 +1083,17 @@
+ }
+ 
+ /*
+- * Execute a UFS command on any free slot (or slot 0 if c->nop).
+- * If c->read && dst != NULL, copies read data out of the slot's bounce buffer before releasing.
++ * Sends a UFS command on any free slot (or slot 0 if c->nop); ufs_finish() has to follow when this returns NULL.
+  * If c->write && src != NULL, copies write data into the slot's bounce buffer before submitting.
++ * `now`: ends with OPD_UFS_END_NO_SLOT instead of waiting for a slot.
+  */
+-static const char *
+-run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++static __attribute__((noinline)) const char *
++ufs_submit(const struct ufs_cmd *c, const void *src, bool now, OpdUfsResult *r, OpdUfsSent *sent)
+ {
+ 	uint32_t slot = 0u;
+-	uint32_t prdt = 0u, dw0, ocs;
++	uint32_t prdt = 0u, dw0;
+ 	uint8_t check[32];
+-	uint64_t t0;
+ 	OpdUfsPolicy pol;
+-	OpdUfsResult own;
+-	OpdUfsResult *r = c->res != NULL ? c->res : &own;
+ 
+ 	bzero(r, sizeof(*r));
+ 	if (g_dead) {
+@@ -1107,7 +1115,7 @@
+ 			return "UTRL not ready";
+ 		}
+ 	}
+-	if (!ufs_acquire_slot(&slot, c->nop)) {
++	if (!ufs_acquire_slot(&slot, c->nop, now)) {
+ 		r->end = g_dead ? OPD_UFS_END_DEAD : OPD_UFS_END_NO_SLOT;
+ 		return "slot acquire failed (dead or out of service)";
+ 	}
+@@ -1192,8 +1200,27 @@
+ 		(void)ml_set_interrupts_enabled(intr);
+ 	}
+ 
++	sent->slot = slot;
++	sent->sent_us = now_us();
++	return NULL;
++}
++
++/*
++ * Waits for a command that ufs_submit() sent and gives its slot back. If c->read && dst != NULL, copies read data out of the
++ * slot's bounce buffer before that. `piped`: other commands of the same request were sent after this one, so its answer is
++ * not looked for in a loop that takes the queue lock again and again.
++ */
++static __attribute__((noinline)) const char *
++ufs_finish(const struct ufs_cmd *c, const OpdUfsSent *sent, void *dst, uint8_t *resp, uint64_t timeout_us, bool piped, OpdUfsResult *r)
++{
++	const uint32_t slot = sent->slot;
++	const uint64_t t0 = sent->sent_us;
++	const vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
++	const vm_offset_t ucd  = g_slots[slot].ucd_va;
++	const vm_offset_t buf  = g_slots[slot].buf_va;
++	uint32_t ocs;
++
+ 	/* Wait for completion: IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+-	t0 = now_us();
+ 	bool done = false;
+ 	uint8_t lost = OPD_UFS_END_OK;
+ 	if (__atomic_load_n(&g_inject_timeout, __ATOMIC_RELAXED) != 0u && ufs_can_reset() &&
+@@ -1203,8 +1230,12 @@
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+-		uint32_t reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++		uint32_t reaped = 0u;
+ 		done = opd_ufs_q_is_done(&g_q, slot);
++		if (!done) {                    /* the interrupt has seen most answers already: no register read then */
++			reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++			done = opd_ufs_q_is_done(&g_q, slot);
++		}
+ 		if (done) {
+ 			lost = opd_ufs_q_lost(&g_q, slot);
+ 			lck_spin_unlock(&g_q_lock);
+@@ -1232,7 +1263,7 @@
+ 			}
+ 			break;
+ 		}
+-		if (g_q.resetting || (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL))) {
++		if (g_q.resetting || (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (piped || now_us() - t0 >= 10ULL))) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -1309,15 +1340,34 @@
+ 	return NULL;
+ }
+ 
++/* Execute a UFS command: ufs_submit() and ufs_finish(). */
++static __attribute__((noinline)) const char *
++run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++{
++	OpdUfsResult own;
++	OpdUfsResult *r = c->res != NULL ? c->res : &own;
++	OpdUfsSent sent;
++	const char *err = ufs_submit(c, src, false, r, &sent);
++
++	return err != NULL ? err : ufs_finish(c, &sent, dst, resp, timeout_us, false, r);
++}
++
++/* Around reads: the memory clock goes up before the first one and does not go down until the last one has ended. */
++static void
++ufs_read_begin(void)
++{
++	__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
++	if (hook != NULL) {
++		hook();
++	}
++}
++
+ static const char *
+ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+ 	if (c->read) {
+-		__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
+-		void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
+-		if (hook != NULL) {
+-			hook();
+-		}
++		ufs_read_begin();
+ 		const char *err = run_cmd_slot_inner(c, dst, src, resp, timeout_us);
+ 		__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
+ 		return err;
+@@ -1390,10 +1440,11 @@
+  * Thread context without a spin lock, like the wait for any command: the pause sleeps. No slot is held during the pause, but
+  * the caller stays inside this call, so the locks it holds over the request (NativeRamBlock's page range and flush lock)
+  * still keep other writes to the same pages out and a SYNC in its place. `data` marks a write or SYNC of the Data window,
+- * the only commands that take test answers.
++ * the only commands that take test answers. `how`: OPD_UFS_TRY_*, how a first try outside of this function ended.
+  */
+ static const char *
+-ufs_run_io(struct ufs_cmd *c, uint8_t op, bool data, uint64_t lba, uint32_t blocks, void *dst, const void *src, uint64_t timeout_us)
++ufs_run_io(struct ufs_cmd *c, uint8_t op, bool data, uint64_t lba, uint32_t blocks, void *dst, const void *src, uint64_t timeout_us,
++    uint32_t how)
+ {
+ 	OpdUfsFailure f;
+ 	uint32_t used = 0u, resent = 0u;
+@@ -1404,6 +1455,18 @@
+ 	if (op != OPD_UFS_OP_READ) {
+ 		c->cached = data ? CACHED_DATA : CACHED_ESP;
+ 	}
++	if (how != OPD_UFS_TRY_FIRST) {
++		f.tries = 1u;
++		__atomic_fetch_add(&g_io_stats.retries, 1u, __ATOMIC_RELAXED);
++		if (how == OPD_UFS_TRY_BUSY) {
++			f.res.end = OPD_UFS_END_STATUS;
++			f.res.trans = OPD_UFS_UPIU_RESPONSE;
++			f.res.scsi = OPD_UFS_SCSI_BUSY;
++			delay_for_interval(opd_ufs_retry_next(&used, &f.res, false), NSEC_PER_MSEC);
++		} else {
++			resent = 1u;
++		}
++	}
+ 	for (;;) {
+ 		const char *err = "test BUSY, not sent";
+ 		const bool injected = data && opd_ufs_inject_take(&g_io_stats, &f.res);
+@@ -1437,8 +1500,132 @@
+ 			    opd_ufs_op_name(op), lba, blocks, pause_ms);
+ 		}
+ 		delay_for_interval(pause_ms, NSEC_PER_MSEC);
++	}
++}
++
++/* A request of the Data window or a read of LUN 0 with several commands in flight (opd_ufs_pipe_run). */
++struct ufs_pipe {
++	const OpdUfsRun *runs;
++	bool write;
++	bool fua;
++	bool reported;                  /* the first failure of the request was reported */
++};
++
++static OpdUfsRun
++pipe_cmd(const struct ufs_pipe *p, uint32_t piece, struct ufs_cmd *c)
++{
++	const OpdUfsRun q = opd_ufs_piece(p->runs, piece);
++	uint8_t cdb[16];
++
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = p->write ? 0x8a : 0x88;        /* WRITE(16), READ(16) */
++	cdb[1] = p->fua ? 0x08u : 0x00u;
++	put_be32(cdb + 2, (uint32_t)(q.lba >> 32));
++	put_be32(cdb + 6, (uint32_t)q.lba);
++	put_be32(cdb + 10, q.blocks);
++	if (p->write) {
++		make_write_cmd(c, cdb, q.blocks * BLOCK_SIZE);
++		c->cached = CACHED_DATA;
++	} else {
++		make_cmd(c, 0, cdb, 16, q.blocks * BLOCK_SIZE);
++	}
++	return q;
++}
++
++static int
++pipe_failed(struct ufs_pipe *p, const OpdUfsRun *q, const OpdUfsResult *r, uint32_t tries)
++{
++	OpdUfsFailure f;
++
++	if (!p->reported) {
++		p->reported = true;
++		bzero(&f, sizeof(f));
++		f.op = p->write ? OPD_UFS_OP_WRITE : OPD_UFS_OP_READ;
++		f.lba = q->lba;
++		f.blocks = q->blocks;
++		f.tries = tries;
++		f.total_ms = r->us / 1000u;
++		f.res = *r;
++		ufs_failure_report(&f);
+ 	}
++	return OPD_UFS_PIPE_FAILED;
++}
++
++static int
++pipe_send(void *ctx, uint32_t piece, bool holding, OpdUfsSent *out)
++{
++	struct ufs_pipe *p = ctx;
++	struct ufs_cmd c;
++	OpdUfsResult r;
++	const OpdUfsRun q = pipe_cmd(p, piece, &c);
++
++	if (p->write) {
++		if (__atomic_load_n(&g_io_stats.inject_pending, __ATOMIC_ACQUIRE) != 0u) {
++			return OPD_UFS_PIPE_ALONE;      /* ufs_run_io() takes the test answers */
++		}
++		if (!p->fua) {
++			__atomic_fetch_add(&g_data_cached, 1u, __ATOMIC_ACQ_REL);
++		}
++	}
++	if (ufs_submit(&c, q.buf, holding, &r, out) == NULL) {
++		return OPD_UFS_PIPE_OK;
++	}
++	if (holding && r.end == OPD_UFS_END_NO_SLOT) {
++		return OPD_UFS_PIPE_LATER;
++	}
++	return pipe_failed(p, &q, &r, 0u);
++}
++
++static void
++pipe_count(const struct ufs_pipe *p, uint32_t blocks)
++{
++	__atomic_fetch_add(p->write ? &g_write_ops : &g_read_ops, 1u, __ATOMIC_RELAXED);
++	__atomic_fetch_add(p->write ? &g_write_blocks : &g_read_blocks, blocks, __ATOMIC_RELAXED);
++}
++
++static int
++pipe_wait(void *ctx, uint32_t piece, const OpdUfsSent *sent)
++{
++	struct ufs_pipe *p = ctx;
++	const uint8_t op = p->write ? OPD_UFS_OP_WRITE : OPD_UFS_OP_READ;
++	struct ufs_cmd c;
++	OpdUfsResult r;
++	uint32_t used = 0u;
++	const OpdUfsRun q = pipe_cmd(p, piece, &c);
++
++	bzero(&r, sizeof(r));
++	(void)ufs_finish(&c, sent, p->write ? NULL : q.buf, NULL, p->write ? OPD_UFS_WRITE_TIMEOUT_US : OPD_UFS_READ_TIMEOUT_US,
++	    true, &r);
++	opd_ufs_stat_time(&g_io_stats, op, r.us);
++	if (r.end == OPD_UFS_END_OK) {
++		pipe_count(p, q.blocks);
++		return OPD_UFS_PIPE_OK;
++	}
++	if (opd_ufs_is_busy(&r)) {
++		return OPD_UFS_PIPE_BUSY;
++	}
++	return opd_ufs_resend(&used, op, &r) ? OPD_UFS_PIPE_RESET : pipe_failed(p, &q, &r, 1u);
++}
++
++static bool
++pipe_run(void *ctx, uint32_t piece, uint32_t how)
++{
++	struct ufs_pipe *p = ctx;
++	struct ufs_cmd c;
++	const OpdUfsRun q = pipe_cmd(p, piece, &c);
++
++	if (p->write && !p->fua) {
++		__atomic_fetch_add(&g_data_cached, 1u, __ATOMIC_ACQ_REL);
++	}
++	if (ufs_run_io(&c, p->write ? OPD_UFS_OP_WRITE : OPD_UFS_OP_READ, p->write, q.lba, q.blocks, p->write ? NULL : q.buf,
++	    p->write ? q.buf : NULL, p->write ? OPD_UFS_WRITE_TIMEOUT_US : OPD_UFS_READ_TIMEOUT_US, how) != NULL) {
++		return false;
++	}
++	pipe_count(p, q.blocks);
++	return true;
+ }
++
++static const OpdUfsPipeOps g_pipe_ops = { pipe_send, pipe_wait, pipe_run };
+ 
+ static bool
+ setup_own_list(uint32_t hw_nutrs)
+@@ -1568,7 +1755,7 @@
+ 	put_be32(cdb + 6, (uint32_t)lba);
+ 	put_be32(cdb + 10, blocks);
+ 	make_cmd(&c, lun, cdb, 16, blocks * BLOCK_SIZE);
+-	return ufs_run_io(&c, OPD_UFS_OP_READ, false, lba, blocks, dst, NULL, OPD_UFS_READ_TIMEOUT_US);
++	return ufs_run_io(&c, OPD_UFS_OP_READ, false, lba, blocks, dst, NULL, OPD_UFS_READ_TIMEOUT_US, OPD_UFS_TRY_FIRST);
+ }
+ 
+ static void
+@@ -1736,6 +1923,11 @@
+ 	}
+ 
+ 	lck_mtx_lock(&ufs_mtx);
++
++	(void)PE_parse_boot_argn("ufs-read-pipe", &g_read_pipe, sizeof(g_read_pipe));
++	(void)PE_parse_boot_argn("ufs-write-pipe", &g_write_pipe, sizeof(g_write_pipe));
++	g_read_pipe = MIN(MAX(g_read_pipe, 1u), OPD_UFS_PIPE_MAX);
++	g_write_pipe = MIN(MAX(g_write_pipe, 1u), OPD_UFS_PIPE_MAX);
+ 
+ 	try_hiber_exit();
+ 	{
+@@ -1895,7 +2087,61 @@
+ 	return 0;
+ }
+ 
++/* Like sm8845_ufs_read_blocks() for each run, with up to ufs-read-pipe commands in flight. */
+ int
++sm8845_ufs_read_runs(const OpdUfsRun *runs, uint32_t count)
++{
++	struct ufs_pipe p = { .runs = runs };
++	const uint32_t pieces = opd_ufs_pieces(runs, count, 0ULL, g_lun0_blocks);
++
++	if (g_read_pipe <= 1u || pieces <= 1u) {
++		for (uint32_t i = 0u; i < count; ++i) {
++			if (sm8845_ufs_read_blocks(runs[i].lba, runs[i].blocks, runs[i].buf) != 0) {
++				return -1;
++			}
++		}
++		return 0;
++	}
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead) {
++		return ufs_not_sent(OPD_UFS_OP_READ, runs[0].lba, runs[0].blocks, OPD_UFS_END_REFUSED);
++	}
++	ufs_read_begin();
++	const bool ok = opd_ufs_pipe_run(&g_pipe_ops, &p, pieces, g_read_pipe);
++	__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	return ok ? 0 : -1;
++}
++
++/*
++ * Like sm8845_ufs_write_blocks() for each run, with up to ufs-write-pipe commands in flight. They reach the device in any
++ * order, so after a failure any part of the request may be on the medium.
++ */
++int
++sm8845_ufs_write_runs(const OpdUfsRun *runs, uint32_t count, int fua)
++{
++	struct ufs_pipe p = { .runs = runs, .write = true, .fua = fua != 0 };
++	const uint32_t pieces = opd_ufs_pieces(runs, count, g_data_win_first, g_data_win_last);
++
++	if (g_write_pipe <= 1u || pieces <= 1u) {
++		for (uint32_t i = 0u; i < count; ++i) {
++			if (sm8845_ufs_write_blocks(runs[i].lba, runs[i].blocks, runs[i].buf, fua) != 0) {
++				return -1;
++			}
++		}
++		return 0;
++	}
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_data_win_set || !g_data_win_rw) {
++		return ufs_not_sent(OPD_UFS_OP_WRITE, runs[0].lba, runs[0].blocks, OPD_UFS_END_REFUSED);
++	}
++	return opd_ufs_pipe_run(&g_pipe_ops, &p, pieces, g_write_pipe) ? 0 : -1;
++}
++
++uint32_t
++sm8845_ufs_write_pipe(void)
++{
++	return g_write_pipe;
++}
++
++int
+ sm8845_ufs_gpt_verify(void)
+ {
+ 	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_gpt_recorded || !g_unixnu_found) {
+@@ -1996,7 +2242,7 @@
+ 			__atomic_fetch_add(&g_data_cached, 1u, __ATOMIC_ACQ_REL);
+ 		}
+ 		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, true, lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
+-		    OPD_UFS_WRITE_TIMEOUT_US) != NULL) {
++		    OPD_UFS_WRITE_TIMEOUT_US, OPD_UFS_TRY_FIRST) != NULL) {
+ 			return -1;
+ 		}
+ 		__atomic_fetch_add(&g_write_ops, 1u, __ATOMIC_RELAXED);
+@@ -2021,7 +2267,7 @@
+ 		return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
+ 	}
+ 	const uint32_t cached = __atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE);
+-	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, true, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US);
++	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, true, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US, OPD_UFS_TRY_FIRST);
+ 	if (err == NULL) {
+ 		/* A read may have got the only notice of a loss just before this SYNC. */
+ 		ufs_wait_answers();
+@@ -2129,7 +2375,7 @@
+ 			__atomic_fetch_add(&g_esp_cached, 1u, __ATOMIC_ACQ_REL);
+ 		}
+ 		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, false, abs_lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
+-		    OPD_UFS_WRITE_TIMEOUT_US) != NULL) {
++		    OPD_UFS_WRITE_TIMEOUT_US, OPD_UFS_TRY_FIRST) != NULL) {
+ 			return -1;
+ 		}
+ 		__atomic_fetch_add(&g_esp_write_ops, 1u, __ATOMIC_RELAXED);
+@@ -2155,7 +2401,7 @@
+ 	make_cmd(&c, 0, cdb, 10, 0);
+ 	const uint32_t cached = __atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE);
+ 	const uint32_t losses = __atomic_load_n(&g_esp_losses_old, __ATOMIC_ACQUIRE);  /* a new lease may begin meanwhile */
+-	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, false, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US);
++	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, false, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US, OPD_UFS_TRY_FIRST);
+ 	if (err == NULL) {
+ 		if (g_reset_slot != 0u) {
+ 			ufs_wait_answers();
+@@ -2514,11 +2760,11 @@
+ 	sm8845_ufs_get_io_stats(&st);
+ 	sm8845_usbcon_printf(
+ 	    "[ufs] io: max wr=%u ms sync=%u ms over1s wr=%u sync=%u retries=%u timeouts=%u failures=%u dead=%u cache_lost=%u "
+-	    "stalls=%u lost_slots=%#x test_busy=%u done=%u resets=%u failed=%u (%s)\r\n",
++	    "stalls=%u lost_slots=%#x test_busy=%u done=%u resets=%u failed=%u (%s) pipe=%u/%u\r\n",
+ 	    st.write_max_us / 1000u, st.sync_max_us / 1000u, st.write_slow, st.sync_slow, st.retries, st.timeouts, st.failures,
+ 	    st.dead, st.cache_lost, __atomic_load_n(&g_q.total_stalls, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&g_q.err_mask, __ATOMIC_RELAXED), st.inject_pending, st.injected, st.resets, st.resets_failed,
+-	    g_reset_slot != 0u ? "on" : "off");
++	    g_reset_slot != 0u ? "on" : "off", g_read_pipe, g_write_pipe);
+ 	if (ufs_failure_find(THREAD_NULL, 0ULL, &f)) {
+ 		ufs_failure_format(&f, text, sizeof(text));
+ 		sm8845_usbcon_printf("[ufs] last failure: %s\r\n", text);

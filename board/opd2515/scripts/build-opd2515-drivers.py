@@ -3191,7 +3191,9 @@ ram_block_patches = [
      'volatile uint32_t native_data_write_back = 0;\n'
      'volatile uint32_t native_data_write_latched = 0;   // 1: a store write or flush failed, every later write fails until a restart\n'
      'void sm8845_usbcon_printf(const char *, ...);\n'
-     'int sm8845_ufs_failure_text(uint64_t since, char *, size_t);\n'),
+     'int sm8845_ufs_failure_text(uint64_t since, char *, size_t);\n'
+     'int native_ufs_store_writev(const NativeUfsStoreRun *, uint32_t count, int cached);\n'
+     'unsigned native_ufs_store_write_pipe(void);\n'),
     ('  struct StoreOps {\n'
      '    bool cached = false;\n',
      '  struct StoreOps {\n'
@@ -3200,7 +3202,16 @@ ram_block_patches = [
     ('return native_ufs_store_read(b, n, d); }',
      'return fault.note(native_ufs_store_read(b, n, d) != 0, Opd2515StoreFault::kRead, b, n); }'),
     ('{ return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }',
-     '{ return fault.note((cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s)) != 0, Opd2515StoreFault::kWrite, b, n); }'),
+     '{ return fault.note((cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s)) != 0, Opd2515StoreFault::kWrite, b, n); }\n'
+     '    bool writev(const DirectRun *runs, unsigned count) {\n'
+     '      NativeUfsStoreRun out[1 + kDirectMaxExtra];\n'
+     '      uint32_t blocks = 0;\n'
+     '      for (unsigned k = 0; k < count; ++k) { out[k] = {runs[k].block, runs[k].count, runs[k].dst}; blocks += runs[k].count; }\n'
+     '      return fault.note(native_ufs_store_writev(out, count, cached) != 0, Opd2515StoreFault::kWrite, runs[0].block, blocks);\n'
+     '    }'),
+    # Only with ufs-write-pipe does a write borrow stage buffers, and only free ones: it holds its pages and the flush lock already.
+    ('  if (!write && bytes > (uint64_t) kStagePages * 4096) {',
+     '  if ((!write || native_ufs_store_write_pipe() > 1) && bytes > (uint64_t) kStagePages * 4096) {'),
     ('    bool sync() { return native_ufs_store_sync(); }\n'
      '  };\n',
      '    bool sync() { return fault.note(native_ufs_store_sync() != 0, Opd2515StoreFault::kSync, 0, 0); }\n'
@@ -3238,6 +3249,45 @@ ram_block_patches = [
      '      const bool ok = !__atomic_load_n(&disk->directFailed, __ATOMIC_ACQUIRE) && disk->overlay.commitRun(store, index, count);\n'
      '      if (!ok) disk->latchWrites(false, store, t0);\n'),
 ]
+# A write with extra stage buffers gathers its next whole pages in them and hands them to the store in one call. No page bit is set
+# before all of those pages are written, so a failure leaves none that names a missing page.
+direct_disk_patches = [
+    ('template<class Seed, class Store, class Buf, class Commit>\n'
+     'static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,\n'
+     '                             uint8_t *const *extra,',
+     'template<class T> struct DirectHasWritev {\n'
+     '  template<class U> static char test(decltype(&U::writev));\n'
+     '  template<class U> static long test(...);\n'
+     '  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;\n'
+     '};\n'
+     '\n'
+     'template<class Seed, class Store, class Buf, class Commit>\n'
+     'static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,\n'
+     '                             uint8_t *const *extra,'),
+    ('    if (skip == 0 && length - done >= 4096) {          // whole pages: one run, one durable commit\n',
+     '    if constexpr (DirectHasWritev<Store>::value) {\n'
+     '      const uint64_t whole = skip == 0 ? (length - done) / 4096 : 0;\n'
+     '      if (extra && extraCount && whole > stagePages) {\n'
+     '        const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);\n'
+     '        DirectRun runs[1 + kDirectMaxExtra];\n'
+     '        unsigned count = 0;\n'
+     '        uint32_t pages = 0;\n'
+     '        bool shortRead = false;\n'
+     '        while (count < most && pages < whole && !shortRead) {\n'
+     '          uint8_t *to = count ? extra[count - 1] : stage;\n'
+     '          const uint32_t m = whole - pages < stagePages ? (uint32_t) (whole - pages) : stagePages;\n'
+     '          shortRead = buf.read(done + (uint64_t) pages * 4096, to, (uint64_t) m * 4096) != (uint64_t) m * 4096;\n'
+     '          runs[count++] = {persist::pageBlock(ov.pages, index + pages), m, to};\n'
+     '          pages += m;\n'
+     '        }\n'
+     '        if (shortRead) break;\n'
+     '        if (index >= ov.pages || pages > ov.pages - index || !store.writev(runs, count) || !commit(index, pages)) { *storeError = true; break; }\n'
+     '        done += (uint64_t) pages * 4096;\n'
+     '        continue;\n'
+     '      }\n'
+     '    }\n'
+     '    if (skip == 0 && length - done >= 4096) {          // whole pages: one run, one durable commit\n'),
+]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
     assert old in ram_block_patched, f'NativeRamBlock patch anchor missing: {old[:60]!r}'
@@ -3253,6 +3303,9 @@ def share_zero_page(name, text, count):
 ram_block_patched = share_zero_page('NativeRamBlock.cpp', ram_block_patched, 2)
 for ram_header in ('SparseDisk.h', 'SeedDisk.h', 'DirectDisk.h'):
     ram_text = share_zero_page(ram_header, (ROOT / 'drivers/RamBlock' / ram_header).read_text(), 1)
+    for old, new in direct_disk_patches if ram_header == 'DirectDisk.h' else []:
+        assert ram_text.count(old) == 1, f'DirectDisk.h patch anchor missing: {old[:60]!r}'
+        ram_text = ram_text.replace(old, new, 1)
     if ram_header == 'SparseDisk.h':
         assert ram_text.count('#pragma once\n') == 1
         ram_text = ram_text.replace('#pragma once\n', '#pragma once\n#include <stdint.h>\nstatic const uint8_t ramZeroPage[4096] = {};\n')
