@@ -38,7 +38,7 @@ struct qcom_iris_core_ops {
     int (*load_firmware)(void *context);
     void (*unload_firmware)(void *context);
     int (*set_remote_state)(void *context, bool resume);
-    /* The interrupt line: power-on enables it, power-off disables it (the thread left it disabled after a watchdog). */
+    /* The interrupt line (qcom_iris_irq_line): power-on enables it, power-off disables it unless a watchdog's thread left it so. */
     void (*enable_irq)(void *context);
     void (*disable_irq)(void *context);
     /* Waits on core_init_done with the lock dropped; true when signalled. */
@@ -106,6 +106,20 @@ int qcom_iris_core_close_session(struct qcom_iris_core *, struct qcom_iris_sessi
 bool qcom_iris_core_answer_pending(const struct qcom_iris_core *, const struct qcom_iris_session *);
 /* iris_hfi_isr_handler after the line was disabled: true when the caller enables the line again. */
 bool qcom_iris_core_thread(struct qcom_iris_core *);
+/* How often the line is disabled, for the platform's enable_irq and disable_irq; it starts at 1, masked. The interrupt handler
+ * masks the line without counting. The platform serializes the calls and keeps the mask the same as the count. */
+struct qcom_iris_irq_line {unsigned disabled;};
+/* True when the caller unmasks the line. */
+static inline bool qcom_iris_irq_enable(struct qcom_iris_irq_line *l) {return l->disabled && --l->disabled == 0;}
+/* True when the caller masks the line. */
+static inline bool qcom_iris_irq_disable(struct qcom_iris_irq_line *l) {return l->disabled++ == 0;}
+/* With what qcom_iris_core_thread returned, before the core's lock is dropped: true when the caller unmasks the line. After a
+ * watchdog the handler's mask becomes a counted one, which the next power-on takes back: power-off adds none. */
+static inline bool qcom_iris_irq_thread_done(struct qcom_iris_irq_line *l, bool again)
+{
+    if (!again) l->disabled++;
+    return !l->disabled;
+}
 /* iris_sys_error_handler: deinit, then init again. Does nothing when the failed firmware has been stopped meanwhile. */
 void qcom_iris_core_recover(struct qcom_iris_core *);
 #ifdef __cplusplus
