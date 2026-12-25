@@ -147,6 +147,7 @@ void refreshSdamSnapshot() {
     }
 }
 
+// One attempt. The callers repeat it: a boot that stays unconfirmed counts as a failed one.
 __attribute__((noinline))
 int doConfirmHealthy(const char *why) {
     refreshSdamSnapshot();
@@ -158,11 +159,6 @@ int doConfirmHealthy(const char *why) {
     }
     uint32_t rb = 0u;
     int rc = opd2515_sdam71_write_u32_bg(newRaw, &rb);
-    // Tried again: a boot that stays unconfirmed counts as a failed one.
-    for (uint32_t i = 0; rc != 0 && i < 5u; ++i) {
-        IOSleep(500);
-        rc = opd2515_sdam71_write_u32_bg(newRaw, &rb);
-    }
     if (rc == 0) {
         gBg.lastRaw = rb;
         gBg.wdog.confirmed = true;
@@ -173,6 +169,16 @@ int doConfirmHealthy(const char *why) {
     } else {
         sm8845_usbcon_printf("\r\n[boot-guard] confirm write FAILED rc=%d (new=0x%08x rb=0x%08x)\r\n",
                              rc, newRaw, rb);
+    }
+    return rc;
+}
+
+// Somebody waits, or the tablet restarts in a moment: an attempt that failed is repeated at once.
+int confirmNow(const char *why) {
+    int rc = doConfirmHealthy(why);
+    for (unsigned turn = 1; turn < 3u && rc != 0; ++turn) {
+        IOSleep(10);
+        rc = doConfirmHealthy(why);
     }
     return rc;
 }
@@ -271,7 +277,7 @@ void bgCmdWorker(void *, wait_result_t) {
         formatStatus(gBgCmdStatusBuf, sizeof(gBgCmdStatusBuf));
         sm8845_usbcon_printf("\r\n[boot-guard] %s\r\n", gBgCmdStatusBuf);
     } else if (req == kCmdConfirm) {
-        (void)doConfirmHealthy("serial");
+        (void)confirmNow("serial");
     } else if (req == kCmdReset) {
         (void)doResetCell();
     } else if (req == kCmdArmNext) {
@@ -330,20 +336,15 @@ void launchBgCmd(uint32_t req, uint32_t arg) {
     }
 }
 
-// The tablet restarts in a moment: a write that failed is tried again at once.
-void confirmNow(const char *why) {
-    for (unsigned turn = 0; turn < 3u && doConfirmHealthy(why) != 0; ++turn) IOSleep(10);
-}
-
 // Before the serial console or kern.opd2515_reboot_gbl (switch to Android) restarts, in the thread that does it.
 void bgSwitching(void) {
-    if (bgConfirmOnReset(gBg.wdog)) confirmNow("switch");
+    if (bgConfirmOnReset(gBg.wdog)) (void)confirmNow("switch");
 }
 
 // Called by IOPMrootDomain in the thread that restarts, before the drivers are stopped.
 IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     if ((message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) && bgConfirmOnLeaving(gBg.wdog)) {
-        confirmNow("ordered restart");
+        (void)confirmNow("ordered restart");
     }
     return kIOReturnSuccess;
 }
@@ -437,7 +438,7 @@ void bgMonitorThread(void *, wait_result_t) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET TIMEOUT (%us >= %us) -> PSCI reset!\r\n",
                 up, arDeadline);
-            if (bgConfirmOnReset(gBg.wdog)) confirmNow("autoreset");
+            if (bgConfirmOnReset(gBg.wdog)) (void)confirmNow("autoreset");
             IOSleep(150);
             sm8845_usbcon_psci_reset();
             break;
@@ -532,7 +533,7 @@ extern "C" int opd2515_boot_guard_is_confirmed(void) {
 }
 
 extern "C" int opd2515_boot_guard_ctl(int op) {
-    if (op == 1) return doConfirmHealthy("sysctl");
+    if (op == 1) return confirmNow("sysctl");
     if (op == 2) return doResetCell();
     return -22; // EINVAL
 }
