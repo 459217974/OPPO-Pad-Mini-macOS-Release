@@ -412,6 +412,24 @@ struct OPDDisplaySensorsSettingsView: View {
                 Toggle("动态音量键（随方向自动对齐）", isOn: Binding(get: { store.dynamicVolumeKeys }, set: { store.bridge.setDynamicVolumeKeysValue($0) }))
                 Toggle("旋转过渡动画（淡入淡出）", isOn: Binding(get: { store.rotationAnimation }, set: { store.bridge.setRotationAnimationValue($0) }))
                 Toggle("旋转后自动适应窗口大小", isOn: $store.autoResizeWindowOnRotation)
+
+                if store.hasExternalDisplay {
+                    HStack {
+                        Label(
+                            store.externalDisplayRotationDeg == 0
+                                ? "外接显示器方向：0°（标准横屏，不受平板重力旋转影响）"
+                                : "外接显示器当前为 \(store.externalDisplayRotationDeg)°（与标准横屏不一致）",
+                            systemImage: store.externalDisplayRotationDeg == 0 ? "display" : "exclamationmark.triangle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(store.externalDisplayRotationDeg == 0 ? Color.secondary : Color.orange)
+                        Spacer()
+                        Button("重置外接屏为 0°") {
+                            store.bridge.resetExternalDisplaysToUpright()
+                        }
+                        .disabled(store.externalDisplayRotationDeg == 0)
+                    }
+                }
             }
 
             Section("HiDPI 缩放倍率（8.8\" 1680×2520）") {
@@ -469,7 +487,7 @@ struct OPDDisplaySensorsSettingsView: View {
 
     private func refreshScaleStatus() {
         availableScales = Set(Self.scales.filter { OPDDisplayScale.mode(for: $0) != nil })
-        guard let cur = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return }
+        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return }
         let w = cur.width, h = cur.height
         let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
         scaleStatus = String(format: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）", w, h, cur.refreshRate, eff)
@@ -488,7 +506,7 @@ struct OPDDisplaySensorsSettingsView: View {
 enum OPDDisplayScale {
     /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation.
     static func mode(for factor: Double) -> CGDisplayMode? {
-        let d = CGMainDisplayID()
+        let d = opdResolveBuiltinDisplayID()
         guard let cur = CGDisplayCopyDisplayMode(d) else { return nil }
         let long = Int((2520.0 / factor).rounded()), short = Int((1680.0 / factor).rounded())
         let (tw, th) = cur.width > cur.height ? (long, short) : (short, long)
@@ -501,7 +519,7 @@ enum OPDDisplayScale {
         var cfg: CGDisplayConfigRef?
         let err = CGBeginDisplayConfiguration(&cfg)
         guard err == .success else { return err }
-        CGConfigureDisplayWithDisplayMode(cfg, CGMainDisplayID(), mode, nil)
+        CGConfigureDisplayWithDisplayMode(cfg, opdResolveBuiltinDisplayID(), mode, nil)
         return CGCompleteDisplayConfiguration(cfg, .permanently)
     }
 }

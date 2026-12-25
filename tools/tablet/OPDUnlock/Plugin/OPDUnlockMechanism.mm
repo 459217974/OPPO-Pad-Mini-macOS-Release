@@ -27,6 +27,7 @@
 #include <string>
 
 #include "OPDUnlockCore.h"
+#include "../../OPDKeyboard/OPDBuiltinDisplay.h"
 #include "OPDUnlockBridge.h"
 
 using namespace opd_unlock;
@@ -164,8 +165,16 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
     CFRelease(modes);
 }
 
-NSRect currentMainDisplayFrame(void) {
-    CGDirectDisplayID d = CGMainDisplayID();
+using opd_display::resolveBuiltinDisplayID;
+
+NSRect currentBuiltinDisplayFrame(void) {
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
+    for (NSScreen *scr in [NSScreen screens]) {
+        NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+        if (num && num.unsignedIntValue == static_cast<uint32_t>(d)) {
+            return scr.frame;
+        }
+    }
     CGRect b = CGDisplayBounds(d);
     if (b.size.width > 1.0 && b.size.height > 1.0) {
         return NSMakeRect(b.origin.x, b.origin.y, b.size.width, b.size.height);
@@ -356,9 +365,9 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        // 3. Strictly align loginwindow display rotation & HiDPI scale to the pre-shutdown/pre-lock
+        // 3. Strictly align loginwindow built-in display rotation & HiDPI scale to the pre-shutdown/pre-lock
         //    desktop orientation BEFORE creating OPDUnlockWindow so the very first frame is aligned.
-        CGDirectDisplayID mainDisp = CGMainDisplayID();
+        CGDirectDisplayID mainDisp = resolveBuiltinDisplayID();
         uint32_t liveDeg = readLiveDisplayRotationDeg(mainDisp);
         uint32_t liveScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
         uint32_t targetDeg = computeLockscreenTargetRotation(savedDisplay, static_cast<int>(liveDeg));
@@ -391,7 +400,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             });
         }
 
-        NSRect scrFrame = currentMainDisplayFrame();
+        NSRect scrFrame = currentBuiltinDisplayFrame();
         NSScreen *scr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
 
         OPDUnlockWindow *win = [[OPDUnlockWindow alloc]
@@ -547,7 +556,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             (void)note;
             OPDUnlockWindow *w = weakWin;
             if (!w || m->completed) return;
-            CGDirectDisplayID d = CGMainDisplayID();
+            CGDirectDisplayID d = resolveBuiltinDisplayID();
             uint32_t curDeg = readLiveDisplayRotationDeg(d);
             if (m->targetDisplayState.hasSaved && m->realignRetries < 2u) {
                 uint32_t wantDeg = normalizeDisplayRotationDeg(static_cast<int>(m->targetDisplayState.rotationDeg));
@@ -573,7 +582,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     applyHiDPIScaleForSession(d, m->targetDisplayState.scaleMilli);
                 }
             }
-            NSRect f = currentMainDisplayFrame();
+            NSRect f = currentBuiltinDisplayFrame();
             [w setFrame:f display:YES];
             w.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{

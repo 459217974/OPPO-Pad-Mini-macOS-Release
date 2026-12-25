@@ -920,8 +920,8 @@ final class OPDPrecisionLongPressAssist {
         holdWork = nil
         let pt = NSEvent.mouseLocation
         guard hypot(pt.x - downPt.x, pt.y - downPt.y) <= 8.0 else { return }
-        guard let scr = NSScreen.main ?? NSScreen.screens.first else { return }
-        // Convert AppKit bottom-left screen point to CGEvent top-left display point
+        // Quartz measures from the top of the primary screen, whichever screen the point is on.
+        guard let scr = NSScreen.screens.first else { return }
         let cgPt = CGPoint(x: pt.x, y: scr.frame.maxY - pt.y)
         showPulseRing(atScreenPoint: pt)
         if let src = CGEventSource(stateID: .hidSystemState) {
@@ -1293,7 +1293,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func syncCalloutPanelFrame(for panelFrame: NSRect) {
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let extraTop: CGFloat = 28.0
         let x = round(max(sf.minX, panelFrame.minX - 12.0))
@@ -1403,7 +1403,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         guard !didWarmUp else { return }
         didWarmUp = true
         let t0 = CACurrentMediaTime()
-        if let sf = (NSScreen.main ?? NSScreen.screens.first)?.frame {
+        if let sf = opdBuiltinNSScreen()?.frame {
             keyView.isPortrait = (sf.height >= sf.width)
         }
         let target = computeTargetFrame()
@@ -1738,11 +1738,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 try? data.write(to: URL(fileURLWithPath: "/tmp/opd-kbd-state.json"))
             }
         case "dump:keys":
-            let scrH = (NSScreen.main ?? NSScreen.screens.first)?.frame.height ?? 840
-            let scrW = (NSScreen.main ?? NSScreen.screens.first)?.frame.width ?? 1260
+            let scrF = opdBuiltinNSScreen()?.frame ?? NSRect(x: 0, y: 0, width: 1260, height: 840)
+            let scrH = scrF.height
+            let scrW = scrF.width
             func toTopLeft(_ rect: NSRect, in view: NSView) -> [String: Any] {
                 let winR = view.convert(rect, to: nil)
-                let scrR = panel.convertToScreen(winR)
+                let scrR = panel.convertToScreen(winR).offsetBy(dx: -scrF.minX, dy: -scrF.minY)
                 let tlY = scrH - scrR.maxY
                 let cx = scrR.midX
                 let cy = tlY + scrR.height * 0.5
@@ -1863,7 +1864,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         applyContextKind(ctxKind)
 
         // Update orientation flag before computing frame
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
         keyView.isPortrait = (sf.height >= sf.width)
@@ -2068,12 +2069,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func computeTargetFrame() -> NSRect {
         let frame = computeDesktopFrame()
-        guard isLockScreenActive, let screen = NSScreen.main ?? NSScreen.screens.first else { return frame }
+        guard isLockScreenActive, let screen = opdBuiltinNSScreen() else { return frame }
         return OPDLockScreenPlacement.lifted(frame, in: screen.frame)
     }
 
     private func computeDesktopFrame() -> NSRect {
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
 
@@ -2113,7 +2114,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func relayoutPanel(animated: Bool) {
         let target = computeTargetFrame()
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         if let sf = scr?.frame {
             keyView.isPortrait = (sf.height >= sf.width)
         }
@@ -2146,9 +2147,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if !force && (now - lastRectSyncTime) < (1.0 / 30.0) { return }
         lastRectSyncTime = now
 
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
-        let rot = Int32(CGDisplayRotation(CGMainDisplayID()).rounded())
+        let rot = Int32(CGDisplayRotation(opdResolveBuiltinDisplayID()).rounded())
         if isVisible && presentationMode == .split {
             // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
             let wingW = round(targetFrame.width * 0.405)
@@ -2403,7 +2404,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         bar.isDark = effectiveDark
         bar.variants = variants
         bar.selectedIndex = selectedIndex
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let x = min(max(anchorRectInScreen.midX - w * 0.5, sf.minX + 6), sf.maxX - w - 6)
         let y = anchorRectInScreen.maxY + 4
@@ -2427,7 +2428,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         let w = round(max(anchorRectInScreen.width + 16, 56))
         let h: CGFloat = 62
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let x = round(min(max(anchorRectInScreen.midX - w * 0.5, sf.minX + 2), sf.maxX - w - 2))
         // Sit right above the pressed keycap so the enlarged glyph is clearly visible above the fingertip
@@ -2450,7 +2451,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool) {
         guard presentationMode == .floating else { return }
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
         var f = panel.frame
@@ -2482,7 +2483,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         host.frame = NSRect(origin: .zero, size: size)
         p.contentView = host
 
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen()
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let x = min(max(anchorRectInScreen.midX - size.width * 0.5, sf.minX + 6), sf.maxX - size.width - 6)
         let y = min(anchorRectInScreen.maxY + 4, sf.maxY - size.height - 28)
@@ -2550,7 +2551,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
             drag.onDragDelta = { [weak self] delta, ended in
                 guard let self, let cp = self.edgeCapsulePanel else { return }
-                let sf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+                let sf = opdBuiltinNSScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
                 var o = cp.frame.origin
                 o.x = min(max(o.x + delta.x, sf.minX + 4), sf.maxX - cp.frame.width - 4)
                 o.y = min(max(o.y + delta.y, sf.minY + 4), sf.maxY - cp.frame.height - 4)
@@ -2576,7 +2577,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func repositionEdgeCapsule() {
         guard let cp = edgeCapsulePanel else { return }
-        let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let vf = opdBuiltinNSScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let origin = customCapsuleOrigin ?? NSPoint(x: round(vf.maxX - cp.frame.width - 6), y: round(vf.minY + 96))
         let clampedX = min(max(origin.x, vf.minX + 4), vf.maxX - cp.frame.width - 4)
         let clampedY = min(max(origin.y, vf.minY + 4), vf.maxY - cp.frame.height - 4)

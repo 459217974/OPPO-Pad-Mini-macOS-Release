@@ -1009,4 +1009,127 @@ static inline bool shouldPublishAccelOrient(uint32_t orientSource,
     return accelHeldMs >= failoverMs;
 }
 
+// ---------------------------------------------------------------------------
+// 9. Multi-Display Orientation Target Selection & External Display Guard
+// ---------------------------------------------------------------------------
+// Shared verbatim between OPDTouchControl (OPDHidBridge.mm), OPDUnlock
+// (OPDUnlockMechanism.mm), CLI tools, and Gate C host tests (orient_host_test.cpp).
+//
+// OPD2515 architecture:
+//   - Built-in BOE OLED (1680x2520 native portrait, CGDisplayIsBuiltin == true) rotates
+//     through 0/90/180/270 deg in WindowServer so the tablet stays upright in all 4 holds.
+//   - External USB-C DP / HDMI monitors (e.g. DELL D2421H 1920x1080 native landscape,
+//     NativeLegacyDisplay external=Yes -> CGDisplayIsBuiltin == false) are independent
+//     displays standing upright on a desk: their upright WindowServer rotation is 0 deg
+//     across all 4 tablet holds (both Extended and Mirror modes).
+static constexpr uint32_t kOpdBuiltinNativeW = 1680u;
+static constexpr uint32_t kOpdBuiltinNativeH = 2520u;
+
+struct OnlineDisplayInfo {
+    uint32_t displayId;
+    bool     isBuiltin;
+    bool     isMain;
+    bool     isInMirrorSet;
+    uint32_t mirrorsDisplayId; // 0 if not mirroring another display
+    uint32_t rotationDeg;      // 0, 90, 180, 270
+    uint32_t nativeWidth;      // un-rotated physical width
+    uint32_t nativeHeight;     // un-rotated physical height
+};
+
+struct ExternalRotationPlan {
+    bool     shouldApply;
+    uint32_t targetDeg;
+};
+
+static inline uint32_t normalizeDisplayRotDeg(int32_t deg) {
+    int32_t m = deg % 360;
+    if (m < 0) m += 360;
+    return static_cast<uint32_t>((((m + 45) / 90) % 4) * 90);
+}
+
+// Recover physical panel dimensions from active mode pixel dimensions and current rotation.
+static inline void unrotateDisplayDims(uint32_t curW, uint32_t curH, uint32_t rotDeg,
+                                       uint32_t *outNativeW, uint32_t *outNativeH) {
+    const uint32_t norm = normalizeDisplayRotDeg(static_cast<int32_t>(rotDeg));
+    const bool swapped = (norm == 90u || norm == 270u);
+    if (outNativeW) *outNativeW = swapped ? curH : curW;
+    if (outNativeH) *outNativeH = swapped ? curW : curH;
+}
+
+static inline bool matchesOpdBuiltinGeometry(uint32_t w, uint32_t h) {
+    return (w == kOpdBuiltinNativeW && h == kOpdBuiltinNativeH) ||
+           (w == kOpdBuiltinNativeH && h == kOpdBuiltinNativeW);
+}
+
+// Always select the built-in tablet OLED from CGGetOnlineDisplayList (which includes
+// mirror slaves even when "Optimize for External Display" makes an external monitor Main,
+// and even if macOS reports CGDisplayIsBuiltin==true on a second NativeLegacyDisplay).
+static inline uint32_t selectBuiltinDisplayId(const OnlineDisplayInfo *displays,
+                                              size_t count,
+                                              uint32_t fallbackMainId) {
+    if (!displays || count == 0u) return fallbackMainId;
+    for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].isBuiltin && displays[i].displayId != 0u &&
+            matchesOpdBuiltinGeometry(displays[i].nativeWidth, displays[i].nativeHeight)) {
+            return displays[i].displayId;
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].displayId != 0u &&
+            matchesOpdBuiltinGeometry(displays[i].nativeWidth, displays[i].nativeHeight)) {
+            return displays[i].displayId;
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].isBuiltin && displays[i].displayId != 0u) {
+            return displays[i].displayId;
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].isMain && displays[i].displayId != 0u) {
+            return displays[i].displayId;
+        }
+    }
+    return displays[0].displayId ? displays[0].displayId : fallbackMainId;
+}
+
+static inline bool isExternalOnlineDisplay(const OnlineDisplayInfo &d, uint32_t builtinDisplayId) {
+    if (d.displayId == 0u) return false;
+    if (builtinDisplayId != 0u) return d.displayId != builtinDisplayId;
+    return !d.isBuiltin;
+}
+
+// Guard an external display after rotating the built-in OLED (or on hot-plug/mirror change):
+//   - Never touches the built-in display itself.
+//   - If SkyLight propagated our built-in rotation onto an external display (`curDeg != extPrevDeg`),
+//     immediately restore `extPrevDeg` (preserving upright 0 deg or intentional pivot rotation).
+//   - If a native-landscape external display is in a mirror set and carries a non-zero rotation
+//     matching the tablet's rotated portrait angle (90/180/270), heal it back to upright 0 deg
+//     so mirrored content aligns upright with the tablet instead of sideways/upside-down.
+//   - Otherwise leaves external displays untouched (preserving Extended mode & user pivot settings).
+static inline ExternalRotationPlan planExternalDisplayPostRotation(uint32_t tabletTargetDeg,
+                                                                   const OnlineDisplayInfo &ext,
+                                                                   uint32_t extPrevDeg,
+                                                                   uint32_t builtinDisplayId = 0u) {
+    const uint32_t curNorm  = normalizeDisplayRotDeg(static_cast<int32_t>(ext.rotationDeg));
+    const uint32_t prevNorm = normalizeDisplayRotDeg(static_cast<int32_t>(extPrevDeg));
+    const uint32_t tabNorm  = normalizeDisplayRotDeg(static_cast<int32_t>(tabletTargetDeg));
+    if (!isExternalOnlineDisplay(ext, builtinDisplayId)) {
+        return { false, curNorm };
+    }
+    if (curNorm != prevNorm) {
+        return { true, prevNorm };
+    }
+    const bool isNativeLandscape = (ext.nativeWidth > ext.nativeHeight && ext.nativeHeight > 0u);
+    if (ext.isInMirrorSet && isNativeLandscape && curNorm != 0u && curNorm == tabNorm) {
+        return { true, 0u };
+    }
+    return { false, curNorm };
+}
+
+static inline bool shouldPreserveBuiltinHiDpiScale(uint32_t targetDisplayId,
+                                                   uint32_t builtinDisplayId) {
+    return targetDisplayId != 0u && targetDisplayId == builtinDisplayId;
+}
+
 } // namespace opd2515_orient

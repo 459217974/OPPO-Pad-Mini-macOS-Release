@@ -199,28 +199,19 @@ struct LockScreenCoreSwiftTest {
         check(p.evaluate(inputs()) == raised, "its place on the portrait screen means nothing any more")
     }
 
-    /// The touch screen reports a point below and right of the center, upright for the main display.
+    /// The tablet's screen starts away from the origin when an external display is the main one.
     private static func testTouchPositionOnEveryDisplay() {
-        let onPanel: [Int: CGPoint] = [ // physical position, turned by the rotation of the tablet
-            0: CGPoint(x: 0.6, y: 0.9), 90: CGPoint(x: 0.1, y: 0.6), 180: CGPoint(x: 0.4, y: 0.1), 270: CGPoint(x: 0.9, y: 0.4),
-        ]
-        for tablet in [0, 90, 180, 270] {
-            for main in [0, 90, 180, 270] {
-                let size = tablet % 180 == 0 ? portrait.size : landscape.size
-                let screen = CGRect(origin: CGPoint(x: -300, y: 50), size: size)
-                // Seen upright on the tablet every finger is at the physical point turned by `tablet`.
-                let upright = onPanel[(tablet - main + 360) % 360]!
-                let point = OPDLockScreenPlacement.touchPoint(CGPoint(x: 0.6, y: 0.9), mainRotation: main, rotation: tablet, in: screen)
-                check(abs(point.x - (screen.minX + upright.x * size.width)) < 0.01
-                          && abs(point.y - (screen.maxY - upright.y * size.height)) < 0.01,
-                      "tablet at \(tablet), main display at \(main): \(point)")
-            }
+        for size in [portrait.size, landscape.size] {
+            let screen = CGRect(origin: CGPoint(x: -300, y: 50), size: size)
+            let point = OPDLockScreenPlacement.touchPoint(CGPoint(x: 0.6, y: 0.9), in: screen)
+            check(abs(point.x - (screen.minX + 0.6 * size.width)) < 0.01 && abs(point.y - (screen.minY + 0.1 * size.height)) < 0.01,
+                  "\(size): \(point)")
+            var p = OPDLockScreenKeyboardPolicy()
+            let field = OPDLockScreenPlacement.passwordTouchArea(in: screen)
+            let normalized = CGPoint(x: 0.5, y: (screen.maxY - field.midY) / size.height)
+            p.touch(OPDLockScreenPlacement.touchPoint(normalized, in: screen), screen)
+            check(p.evaluate(inputs()) == shown, "the field on the tablet is found next to an external main display")
         }
-        // An unrotated external main display, the tablet held in landscape.
-        var p = OPDLockScreenKeyboardPolicy()
-        let physical = CGPoint(x: 0.9, y: 0.5)
-        p.touch(OPDLockScreenPlacement.touchPoint(physical, mainRotation: 0, rotation: 90, in: landscape), landscape)
-        check(p.evaluate(inputs()) == shown, "the field on the tablet is found next to an external main display")
     }
 
     private static func testRestingHand() {

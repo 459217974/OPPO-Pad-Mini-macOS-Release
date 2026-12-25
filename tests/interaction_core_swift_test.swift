@@ -59,12 +59,13 @@ struct InteractionCoreSwiftTest {
         testSheetLookupOrderAndLimit()
         testSecondaryRecheckGate()
         testSeenWindows()
+        testMultiDisplayOrientationAndWindowScoping()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (13/13 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck + seen windows 100% GREEN)")
+        print("PASS: interaction_core_swift_test (14/14 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck + seen windows + multi-display 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -573,5 +574,47 @@ struct InteractionCoreSwiftTest {
         var busy = OPDInputPingGate()
         let sent = (0..<240).filter { busy.shouldSend(at: 100.0 + Double($0) / 240.0) }.count
         check(sent <= 9 && sent >= 7, "240 events in one second give 7...9 pings: \(sent)")
+    }
+
+    private static func testMultiDisplayOrientationAndWindowScoping() {
+        let extMain = OPDDisplayDescriptor(
+            id: 2,
+            isBuiltin: false,
+            isMain: true,
+            isInMirrorSet: false,
+            rotationDeg: 0,
+            nativeWidth: 1920,
+            nativeHeight: 1080,
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1055)
+        )
+        let builtinSecondary = OPDDisplayDescriptor(
+            id: 1,
+            isBuiltin: true,
+            isMain: false,
+            isInMirrorSet: false,
+            rotationDeg: 270,
+            nativeWidth: 1680,
+            nativeHeight: 2520,
+            frame: CGRect(x: 1920, y: 0, width: 1260, height: 840),
+            visibleFrame: CGRect(x: 1920, y: 60, width: 1260, height: 756)
+        )
+
+        // 1. Always picks built-in display even when external DP is Main Display
+        let picked = opdSelectBuiltinDisplay([extMain, builtinSecondary])
+        check(picked?.id == 1, "selectBuiltinDisplay picks builtin id=1 over external main id=2")
+
+        // 2. Windows on the external monitor keep their size when the tablet turns
+        let screens = OPDScreenLayout(builtin: builtinSecondary.frame, others: [extMain.frame])
+        check(!screens.isOnBuiltin(CGRect(x: 100, y: 100, width: 1400, height: 900)), "window on external monitor")
+        check(screens.isOnBuiltin(CGRect(x: 2000, y: 100, width: 900, height: 600)), "window on built-in display")
+        check(screens.isOnBuiltin(CGRect(x: 1800, y: 100, width: 1500, height: 600)), "mostly on built-in display")
+        check(!screens.isOnBuiltin(CGRect(x: 1000, y: 100, width: 1200, height: 600)), "mostly on external monitor")
+        check(!screens.isOnBuiltin(CGRect(x: 5000, y: 5000, width: 100, height: 100)), "window on no screen")
+
+        // 3. A window at the top of the portrait screen is above the landscape one, and still the tablet's
+        let top = CGRect(x: 100, y: 700, width: 400, height: 300)
+        check(OPDScreenLayout(builtin: CGRect(x: 0, y: 0, width: 1008, height: 672), others: []).isOnBuiltin(top),
+              "every window is on the only display")
     }
 }

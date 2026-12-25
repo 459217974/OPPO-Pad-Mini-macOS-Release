@@ -414,6 +414,123 @@ static void testAutoOrientHeldDirection() {
     }
 }
 
+static void testMultiDisplayOrientationSync() {
+    // 1. Built-in display selection MUST ignore CGMainDisplayID() when an external DP monitor
+    //    becomes Main Display (live QA Config 1: DELL D2421H at Origin=(0,0) = Main, BOE OLED secondary)
+    //    or when Built-in is a mirror slave ("Optimize for External Display").
+    {
+        const OnlineDisplayInfo extIsMain[2] = {
+            // displayId, isBuiltin, isMain, isInMirrorSet, mirrorsDisplayId, rotDeg, nativeW, nativeH
+            { 2u, false, true,  false, 0u, 0u,   1920u, 1080u }, // DELL D2421H (Main!)
+            { 1u, true,  false, false, 0u, 270u, 1680u, 2520u }, // Built-in BOE OLED
+        };
+        CHECK(selectBuiltinDisplayId(extIsMain, 2u, 2u) == 1u,
+              "selects builtin display even when external DP is Main");
+
+        const OnlineDisplayInfo mirrorExtMaster[2] = {
+            { 2u, false, true,  true, 0u, 0u,   1920u, 1080u }, // External mirror master
+            { 1u, true,  false, true, 2u, 270u, 1680u, 2520u }, // Built-in mirror slave
+        };
+        CHECK(selectBuiltinDisplayId(mirrorExtMaster, 2u, 2u) == 1u,
+              "selects builtin display when builtin mirrors external");
+
+        // Fallback when isBuiltin is unavailable: match OPD2515 native 1680x2520 geometry
+        const OnlineDisplayInfo geomFallback[2] = {
+            { 2u, false, true,  false, 0u, 0u,   1920u, 1080u },
+            { 3u, false, false, false, 0u, 270u, 1680u, 2520u },
+        };
+        CHECK(selectBuiltinDisplayId(geomFallback, 2u, 2u) == 3u,
+              "falls back to 1680x2520 native panel geometry");
+
+        // Defensive: even if macOS reports isBuiltin=true on both NativeLegacyDisplay instances,
+        // native 1680x2520 geometry STILL picks the tablet OLED and marks DELL 1920x1080 as external!
+        const OnlineDisplayInfo bothFlaggedBuiltin[2] = {
+            { 2u, true, true,  true, 0u, 270u, 1920u, 1080u }, // DELL D2421H mistakenly flagged builtin
+            { 1u, true, false, true, 2u, 270u, 1680u, 2520u }, // Built-in BOE OLED
+        };
+        const uint32_t pickedBoth = selectBuiltinDisplayId(bothFlaggedBuiltin, 2u, 2u);
+        CHECK(pickedBoth == 1u, "geometry tiebreaker beats duplicate isBuiltin flag");
+        CHECK(isExternalOnlineDisplay(bothFlaggedBuiltin[0], pickedBoth), "DELL treated as external by ID");
+        CHECK(!isExternalOnlineDisplay(bothFlaggedBuiltin[1], pickedBoth), "OLED not external");
+        const ExternalRotationPlan healBoth = planExternalDisplayPostRotation(270u, bothFlaggedBuiltin[0], 0u, pickedBoth);
+        CHECK(healBoth.shouldApply && healBoth.targetDeg == 0u,
+              "heals external display even if macOS flagged it isBuiltin=true");
+
+        // Standalone single built-in display
+        const OnlineDisplayInfo standalone[1] = {
+            { 1u, true, true, false, 0u, 270u, 1680u, 2520u },
+        };
+        CHECK(selectBuiltinDisplayId(standalone, 1u, 1u) == 1u,
+              "standalone builtin display preserved");
+    }
+
+    // 2. Un-rotating active display dimensions back to physical panel space across all 4 angles
+    {
+        uint32_t nw = 0u, nh = 0u;
+        // DELL D2421H (1920x1080 physical) reported as 1080x1920 when rotated 90/270
+        unrotateDisplayDims(1920u, 1080u, 0u,   &nw, &nh);
+        CHECK(nw == 1920u && nh == 1080u, "unrotate 0 deg landscape");
+        unrotateDisplayDims(1080u, 1920u, 90u,  &nw, &nh);
+        CHECK(nw == 1920u && nh == 1080u, "unrotate 90 deg landscape -> 1920x1080");
+        unrotateDisplayDims(1920u, 1080u, 180u, &nw, &nh);
+        CHECK(nw == 1920u && nh == 1080u, "unrotate 180 deg landscape");
+        unrotateDisplayDims(1080u, 1920u, 270u, &nw, &nh);
+        CHECK(nw == 1920u && nh == 1080u, "unrotate 270 deg landscape -> 1920x1080");
+
+        // Built-in BOE OLED (1680x2520 physical) reported as 2520x1680 at 270 deg
+        unrotateDisplayDims(2520u, 1680u, 270u, &nw, &nh);
+        CHECK(nw == 1680u && nh == 2520u, "unrotate 270 deg portrait panel -> 1680x2520");
+    }
+
+    // 3. All 4 tablet angles (0/90/180/270): Extended mode + Mirror mode external DELL 1920x1080
+    //    External standing 16:9 monitor MUST stay upright (0 deg), NEVER inherit 90/180/270 from tablet!
+    const uint32_t kAngles[4] = { 0u, 90u, 180u, 270u };
+    for (uint32_t deg : kAngles) {
+        // 3a. Extended mode: external monitor at 0 deg -> no change needed at any tablet angle
+        const OnlineDisplayInfo extUpright = { 2u, false, false, false, 0u, 0u, 1920u, 1080u };
+        const ExternalRotationPlan extExt = planExternalDisplayPostRotation(deg, extUpright, 0u);
+        CHECK(!extExt.shouldApply && extExt.targetDeg == 0u,
+              "extended upright external stays untouched for all 4 tablet angles");
+
+        // 3b. Extended mode with user-configured vertical pivot monitor (90 deg): untouched if not mutated
+        const OnlineDisplayInfo extPivot = { 2u, false, false, false, 0u, 90u, 1920u, 1080u };
+        const ExternalRotationPlan pivotPlan = planExternalDisplayPostRotation(deg, extPivot, 90u);
+        CHECK(!pivotPlan.shouldApply && pivotPlan.targetDeg == 90u,
+              "extended intentional pivot monitor preserved across all 4 tablet angles");
+
+        // 3c. Mirror mode: SkyLight propagates tablet's rotation onto external monitor (0 -> deg)
+        //     -> MUST immediately restore external monitor back to 0 deg!
+        const OnlineDisplayInfo extProp = { 2u, false, false, true, 1u, deg, 1920u, 1080u };
+        const ExternalRotationPlan propPlan = planExternalDisplayPostRotation(deg, extProp, 0u);
+        if (deg == 0u) {
+            CHECK(!propPlan.shouldApply && propPlan.targetDeg == 0u,
+                  "mirror 0 deg needs no restore");
+        } else {
+            CHECK(propPlan.shouldApply && propPlan.targetDeg == 0u,
+                  "mirror propagation restores external monitor to upright 0 deg");
+        }
+
+        // 3d. Mirror mode hot-plug / initial drift: landscape external monitor starts already
+        //     corrupted at tablet's non-zero rotation (90/180/270) -> MUST heal to 0 deg!
+        const ExternalRotationPlan hotplugHeal = planExternalDisplayPostRotation(deg, extProp, deg);
+        if (deg == 0u) {
+            CHECK(!hotplugHeal.shouldApply, "mirror hotplug 0 deg already upright");
+        } else {
+            CHECK(hotplugHeal.shouldApply && hotplugHeal.targetDeg == 0u,
+                  "mirror hotplug heals corrupted non-zero rotation on landscape external to 0 deg");
+        }
+
+        // 3e. Built-in display is NEVER touched by external post-rotation guard
+        const OnlineDisplayInfo builtinInfo = { 1u, true, true, true, 0u, deg, 1680u, 2520u };
+        const ExternalRotationPlan builtinPlan = planExternalDisplayPostRotation(deg, builtinInfo, 0u);
+        CHECK(!builtinPlan.shouldApply, "builtin display ignored by external guard");
+    }
+
+    // 4. Built-in HiDPI scale preservation guard (never apply 1680x2520 math to external monitor)
+    CHECK(shouldPreserveBuiltinHiDpiScale(1u, 1u), "preserve HiDPI on builtin");
+    CHECK(!shouldPreserveBuiltinHiDpiScale(2u, 1u), "never apply 1680x2520 HiDPI math to external");
+}
+
 int main() {
     testSmmuGuard();
     testPathMappingAndArchive();
@@ -424,8 +541,9 @@ int main() {
     testWiseRgbLux();
     testAutoOrientFailover();
     testAutoOrientHeldDirection();
+    testMultiDisplayOrientationSync();
     if (gFails == 0) {
-        std::printf("orient_host_test: ALL 8 SUITES PASS\n");
+        std::printf("orient_host_test: ALL 10 SUITES PASS\n");
         return 0;
     }
     std::fprintf(stderr, "orient_host_test: %d FAILURES\n", gFails);

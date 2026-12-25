@@ -21,6 +21,17 @@
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
 
+static CGDirectDisplayID resolveBuiltinDisplayID(void) {
+    CGDirectDisplayID ids[16] = {0};
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess && count > 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (CGDisplayIsBuiltin(ids[i])) return ids[i];
+        }
+    }
+    return CGMainDisplayID();
+}
+
 static double now_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
@@ -159,7 +170,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
 @implementation OPDTouchProbeView
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)logEvent:(const char *)kind event:(NSEvent *)ev {
-    CGDirectDisplayID d = CGMainDisplayID();
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
     CGRect b = CGDisplayBounds(d);
     double rot = CGDisplayRotation(d);
     NSPoint nsLoc = [NSEvent mouseLocation];
@@ -182,7 +193,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff) {
 static int runTouchProbe(double seconds, int maxEvents) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    CGDirectDisplayID d = CGMainDisplayID();
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
     printDisplayStatus("probe-start", d);
     NSScreen *scr = [NSScreen mainScreen];
     NSRect frame = scr ? scr.frame : NSMakeRect(0, 0, 672, 1008);
@@ -228,7 +239,7 @@ static int runTouchProbe(double seconds, int maxEvents) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        CGDirectDisplayID d = CGMainDisplayID();
+        CGDirectDisplayID d = resolveBuiltinDisplayID();
         if (argc < 2 || strcmp(argv[1], "status") == 0) {
             printDisplayStatus("status", d);
             (void)loadMPDisplay(d, YES);

@@ -68,6 +68,7 @@ final class OPDRotationWindowAdapter {
         let timestamp: CFTimeInterval
         let deg: Int
         let visibleFrame: CGRect
+        let screens: OPDScreenLayout
         let frontPid: pid_t
         let windows: [WindowSnapshot]
     }
@@ -159,10 +160,10 @@ final class OPDRotationWindowAdapter {
     /// Fast, non-blocking snapshot called right before SLSSetDisplayRotation runs.
     func capturePreRotationSnapshot() {
         guard isEnabled, Self.isSessionInteractive() else { return }
-        let deg = Self.currentMainRotationDeg()
-        guard let scr = Self.primaryScreen() else { return }
+        let deg = Self.currentBuiltinRotationDeg()
+        guard let scr = Self.builtinScreen() else { return }
         let vf = scr.visibleFrame
-        let maxY = scr.frame.maxY
+        let maxY = Self.quartzPrimaryMaxY()
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         var wins: [WindowSnapshot] = []
         if frontPid > 0 {
@@ -172,6 +173,7 @@ final class OPDRotationWindowAdapter {
             timestamp: CACurrentMediaTime(),
             deg: deg,
             visibleFrame: vf,
+            screens: Self.screenLayout(builtin: scr),
             frontPid: frontPid,
             windows: wins
         )
@@ -182,8 +184,8 @@ final class OPDRotationWindowAdapter {
     }
 
     private func refreshBaseline() {
-        lastSettledDeg = Self.currentMainRotationDeg()
-        lastSettledVisible = Self.primaryScreen()?.visibleFrame ?? .zero
+        lastSettledDeg = Self.currentBuiltinRotationDeg()
+        lastSettledVisible = Self.builtinScreen()?.visibleFrame ?? .zero
     }
 
     private func handleScreenParametersChanged() {
@@ -203,15 +205,16 @@ final class OPDRotationWindowAdapter {
 
     private func onScreenParametersSettled() {
         debounceWork = nil
-        guard let scr = Self.primaryScreen() else {
+        guard let scr = Self.builtinScreen() else {
             pendingOldDeg = nil
             pendingOldVisible = nil
             preSnapshot = nil
             return
         }
-        let newDeg = Self.currentMainRotationDeg()
+        let newDeg = Self.currentBuiltinRotationDeg()
         let newVisible = scr.visibleFrame
-        let primaryMaxY = scr.frame.maxY
+        let screens = Self.screenLayout(builtin: scr)
+        let primaryMaxY = Self.quartzPrimaryMaxY()
 
         let oldDeg = pendingOldDeg ?? lastSettledDeg
         let oldVisible = pendingOldVisible ?? lastSettledVisible
@@ -250,6 +253,7 @@ final class OPDRotationWindowAdapter {
             newDeg: newDeg,
             oldVisible: effOldVisible,
             newVisible: newVisible,
+            screens: screens,
             primaryMaxY: primaryMaxY,
             snapshot: validSnap
         )
@@ -260,6 +264,7 @@ final class OPDRotationWindowAdapter {
         newDeg: Int,
         oldVisible: CGRect,
         newVisible: CGRect,
+        screens: OPDScreenLayout,
         primaryMaxY: CGFloat,
         snapshot: PreRotationSnapshot?
     ) {
@@ -282,12 +287,16 @@ final class OPDRotationWindowAdapter {
                 return
             }
             let baseFrame: CGRect
+            let baseScreens: OPDScreenLayout
             if let snapshot, snapshot.frontPid == pid,
                let matched = Self.matchSnapshotFrame(title: win.title, snapshots: snapshot.windows) {
                 baseFrame = matched
+                baseScreens = snapshot.screens
             } else {
                 baseFrame = win.frame
+                baseScreens = screens
             }
+            guard baseScreens.isOnBuiltin(baseFrame) else { return }
             guard let target = opdComputeAdaptedWindowFrame(
                 current: baseFrame,
                 oldVisible: oldVisible,
@@ -330,7 +339,7 @@ final class OPDRotationWindowAdapter {
         }
 
         guard AXIsProcessTrusted() else { return }
-        let snapWindows = (snapshot?.frontPid == pid) ? (snapshot?.windows ?? []) : []
+        let ownSnapshot = snapshot?.frontPid == pid ? snapshot : nil
 
         let seenSecondary = seenSecondary
         axQueue.async {
@@ -341,14 +350,16 @@ final class OPDRotationWindowAdapter {
                 newDeg: newDeg,
                 oldVisible: oldVisible,
                 newVisible: newVisible,
+                screens: screens,
                 primaryMaxY: primaryMaxY,
-                snapWindows: snapWindows
+                snapshot: ownSnapshot
             )
             if opdShouldMonitorSecondaryOverflow(rotationDeg: newDeg, visibleFrame: newVisible) {
                 Self.fitOverflowingSecondaryWindowOffMain(
                     pid: pid,
                     appName: appName,
                     visibleFrame: newVisible,
+                    screens: screens,
                     primaryMaxY: primaryMaxY,
                     trigger: "rotation",
                     isRecheck: false,
@@ -362,11 +373,11 @@ final class OPDRotationWindowAdapter {
 
     private func reconcileSecondaryObserver() {
         guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted(),
-              let scr = Self.primaryScreen() else {
+              let scr = Self.builtinScreen() else {
             detachSecondaryObserver()
             return
         }
-        let deg = Self.currentMainRotationDeg()
+        let deg = Self.currentBuiltinRotationDeg()
         let vf = scr.visibleFrame
         guard opdShouldMonitorSecondaryOverflow(rotationDeg: deg, visibleFrame: vf) else {
             detachSecondaryObserver()
@@ -466,10 +477,11 @@ final class OPDRotationWindowAdapter {
     private func runSecondaryWindowFit(trigger: String, ticket: Int, isRecheck: Bool) {
         guard recheckGate.isCurrent(ticket) else { return }
         guard isStarted, isEnabled, Self.isSessionInteractive(), AXIsProcessTrusted(),
-              let scr = Self.primaryScreen() else { return }
-        let deg = Self.currentMainRotationDeg()
+              let scr = Self.builtinScreen() else { return }
+        let deg = Self.currentBuiltinRotationDeg()
         let vf = scr.visibleFrame
-        let primaryMaxY = scr.frame.maxY
+        let screens = Self.screenLayout(builtin: scr)
+        let primaryMaxY = Self.quartzPrimaryMaxY()
         guard opdShouldMonitorSecondaryOverflow(rotationDeg: deg, visibleFrame: vf) else { return }
 
         guard let front = NSWorkspace.shared.frontmostApplication,
@@ -487,6 +499,7 @@ final class OPDRotationWindowAdapter {
                 pid: pid,
                 appName: appName,
                 visibleFrame: vf,
+                screens: screens,
                 primaryMaxY: primaryMaxY,
                 trigger: trigger,
                 isRecheck: isRecheck,
@@ -505,6 +518,7 @@ final class OPDRotationWindowAdapter {
         pid: pid_t,
         appName: String,
         visibleFrame: CGRect,
+        screens: OPDScreenLayout,
         primaryMaxY: CGFloat,
         trigger: String,
         isRecheck: Bool,
@@ -518,9 +532,10 @@ final class OPDRotationWindowAdapter {
             seen.foundNothing(app: pid, isRecheck: isRecheck, complete: reads.complete)
             return false
         }
+        let secAppKit = opdQuartzToAppKitRect(target.secondaryQuartz, primaryScreenMaxY: primaryMaxY)
+        guard screens.isOnBuiltin(secAppKit) else { return true }
         // A panel too wide for the screen starts at its left edge. After that its position is the user's.
         let alignLeft = seen.isNew(target.secondary, app: pid)
-        let secAppKit = opdQuartzToAppKitRect(target.secondaryQuartz, primaryScreenMaxY: primaryMaxY)
         let parentAppKit = target.parentQuartz.map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) }
 
         guard opdComputeSecondaryWindowFit(
@@ -732,8 +747,9 @@ final class OPDRotationWindowAdapter {
         newDeg: Int,
         oldVisible: CGRect,
         newVisible: CGRect,
+        screens: OPDScreenLayout,
         primaryMaxY: CGFloat,
-        snapWindows: [WindowSnapshot]
+        snapshot: PreRotationSnapshot?
     ) {
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
@@ -744,11 +760,15 @@ final class OPDRotationWindowAdapter {
 
         let liveAppKit = opdQuartzToAppKitRect(liveQuartz, primaryScreenMaxY: primaryMaxY)
         let baseFrame: CGRect
-        if let matched = matchSnapshotFrame(title: title, snapshots: snapWindows) {
+        let baseScreens: OPDScreenLayout
+        if let snapshot, let matched = matchSnapshotFrame(title: title, snapshots: snapshot.windows) {
             baseFrame = matched
+            baseScreens = snapshot.screens
         } else {
             baseFrame = liveAppKit
+            baseScreens = screens
         }
+        guard baseScreens.isOnBuiltin(baseFrame) else { return }
 
         guard let targetAppKit = opdComputeAdaptedWindowFrame(
             current: baseFrame,
@@ -880,12 +900,20 @@ final class OPDRotationWindowAdapter {
         return out
     }
 
-    private static func primaryScreen() -> NSScreen? {
-        NSScreen.screens.first ?? NSScreen.main
+    private static func quartzPrimaryMaxY() -> CGFloat {
+        (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
     }
 
-    private static func currentMainRotationDeg() -> Int {
-        opdNormalizeRotationDeg(Int(CGDisplayRotation(CGMainDisplayID()).rounded()))
+    private static func builtinScreen() -> NSScreen? {
+        opdBuiltinNSScreen()
+    }
+
+    private static func screenLayout(builtin: NSScreen) -> OPDScreenLayout {
+        OPDScreenLayout(builtin: builtin.frame, others: NSScreen.screens.filter { $0 != builtin }.map(\.frame))
+    }
+
+    private static func currentBuiltinRotationDeg() -> Int {
+        opdNormalizeRotationDeg(Int(CGDisplayRotation(opdResolveBuiltinDisplayID()).rounded()))
     }
 
     private static func isSessionInteractive() -> Bool {

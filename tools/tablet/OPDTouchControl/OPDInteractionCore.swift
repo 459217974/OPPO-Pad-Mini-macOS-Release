@@ -644,3 +644,86 @@ public struct OPDInputPingGate {
         return true
     }
 }
+
+// MARK: - Multi-Display Built-in Selection & Window Placement
+
+public struct OPDDisplayDescriptor: Equatable, Sendable {
+    public let id: UInt32
+    public let isBuiltin: Bool
+    public let isMain: Bool
+    public let isInMirrorSet: Bool
+    public let rotationDeg: Int
+    public let nativeWidth: Int
+    public let nativeHeight: Int
+    public let frame: CGRect
+    public let visibleFrame: CGRect
+
+    public init(
+        id: UInt32,
+        isBuiltin: Bool,
+        isMain: Bool,
+        isInMirrorSet: Bool,
+        rotationDeg: Int,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        frame: CGRect,
+        visibleFrame: CGRect
+    ) {
+        self.id = id
+        self.isBuiltin = isBuiltin
+        self.isMain = isMain
+        self.isInMirrorSet = isInMirrorSet
+        self.rotationDeg = rotationDeg
+        self.nativeWidth = nativeWidth
+        self.nativeHeight = nativeHeight
+        self.frame = frame
+        self.visibleFrame = visibleFrame
+    }
+}
+
+/// Selects the built-in OPD2515 tablet display even when an external USB-C DP/HDMI monitor
+/// becomes the macOS Main Display (`Origin=(0,0)`) or Mirror Master.
+public func opdSelectBuiltinDisplay(_ displays: [OPDDisplayDescriptor]) -> OPDDisplayDescriptor? {
+    let matchesOpdPanel: (OPDDisplayDescriptor) -> Bool = {
+        ($0.nativeWidth == 1680 && $0.nativeHeight == 2520) ||
+        ($0.nativeWidth == 2520 && $0.nativeHeight == 1680)
+    }
+    if let exact = displays.first(where: { $0.isBuiltin && matchesOpdPanel($0) }) {
+        return exact
+    }
+    if let geom = displays.first(where: matchesOpdPanel) {
+        return geom
+    }
+    if let builtin = displays.first(where: { $0.isBuiltin }) {
+        return builtin
+    }
+    if let main = displays.first(where: { $0.isMain }) {
+        return main
+    }
+    return displays.first
+}
+
+/// The screens at one moment, in AppKit coordinates. A rotation moves them, so a window frame recorded before it belongs
+/// to the layout recorded with it.
+public struct OPDScreenLayout: Equatable, Sendable {
+    public let builtin: CGRect
+    public let others: [CGRect]
+
+    public init(builtin: CGRect, others: [CGRect]) {
+        self.builtin = builtin
+        self.others = others
+    }
+
+    /// Whether the window is on the tablet's own screen: the one it overlaps most. Windows on an external display keep
+    /// their size when the tablet turns. Without an external display every window is on the tablet, also one that hangs
+    /// over the edge.
+    public func isOnBuiltin(_ window: CGRect) -> Bool {
+        func overlap(_ screen: CGRect) -> CGFloat {
+            let part = window.intersection(screen)
+            return part.isNull ? 0 : part.width * part.height
+        }
+        guard let most = others.map(overlap).max() else { return true }
+        let own = overlap(builtin)
+        return own > 0 && own >= most
+    }
+}

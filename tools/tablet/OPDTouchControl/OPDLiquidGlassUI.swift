@@ -53,6 +53,8 @@ final class TouchControlStore: ObservableObject {
     @Published var fourFingerSingleTapToggle: Bool = false
 
     @Published var displayRotationDeg: Int32 = 0
+    @Published var hasExternalDisplay: Bool = false
+    @Published var externalDisplayRotationDeg: Int32 = 0
     @Published var autoRotateEnable: Bool = true
     @Published var autoRotateLandscapeOnly: Bool = false
     @Published var rotationLocked: Bool = false
@@ -167,6 +169,8 @@ final class TouchControlStore: ObservableObject {
         smartZoom = bridge.smartZoom
         fourFingerSingleTapToggle = bridge.fourFingerSingleTapToggle
         displayRotationDeg = bridge.displayRotationDeg
+        hasExternalDisplay = bridge.hasExternalDisplay
+        externalDisplayRotationDeg = bridge.externalDisplayRotationDeg
         autoRotateEnable = bridge.autoRotateEnable
         autoRotateLandscapeOnly = bridge.autoRotateLandscapeOnly
         rotationLocked = bridge.rotationLocked
@@ -354,7 +358,7 @@ final class OPDGlassHUDController {
         hideTimer?.invalidate()
         hideTimer = nil
         hosting.rootView = OPDGlassHUDView(content: content)
-        if let scr = NSScreen.main ?? NSScreen.screens.first {
+        if let scr = opdBuiltinNSScreen() {
             let vf = scr.visibleFrame
             panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 38)))
         }
@@ -391,7 +395,7 @@ final class OPDRotationTransitionController {
     private var overlayWindow: NSWindow?
 
     func performTransition(commit: @escaping () -> Void) {
-        guard let scr = NSScreen.main ?? NSScreen.screens.first else { commit(); return }
+        guard let scr = opdBuiltinNSScreen() else { commit(); return }
         let win = NSWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.isOpaque = false
         win.backgroundColor = NSColor.black.withAlphaComponent(0.01)
@@ -417,7 +421,7 @@ final class OPDRotationTransitionController {
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
                 commit()
-                if let newScr = NSScreen.main ?? NSScreen.screens.first {
+                if let newScr = opdBuiltinNSScreen() {
                     win.setFrame(newScr.frame, display: true)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {

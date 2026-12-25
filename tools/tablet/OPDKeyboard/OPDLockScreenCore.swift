@@ -252,13 +252,10 @@ public enum OPDLockScreenPlacement {
     /// A finger that just misses an edge key is still typing.
     public static let keyboardTouchSlop: CGFloat = 12
 
-    /// The position on the touch screen, in AppKit coordinates. `normalized` is upright for a display turned
-    /// by `mainRotation` degrees. The touch screen itself is turned by `rotation` and occupies `screen`;
-    /// both differ from the main display when that is an external one.
-    public static func touchPoint(_ normalized: CGPoint, mainRotation: Int, rotation: Int, in screen: CGRect) -> CGPoint {
-        var p = normalized
-        for _ in 0..<((((rotation - mainRotation) / 90) % 4 + 4) % 4) { p = CGPoint(x: 1 - p.y, y: p.x) }
-        return CGPoint(x: screen.minX + p.x * screen.width, y: screen.maxY - p.y * screen.height)
+    /// Where a finger is on `screen`. The touch screen reports positions from 0 to 1, from the top left corner of the
+    /// tablet's display as it is turned now.
+    public static func touchPoint(_ normalized: CGPoint, in screen: CGRect) -> CGPoint {
+        CGPoint(x: screen.minX + normalized.x * screen.width, y: screen.maxY - normalized.y * screen.height)
     }
 
     /// Whether `point` is on the keyboard or just beside it.

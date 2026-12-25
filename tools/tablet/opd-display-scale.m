@@ -20,9 +20,20 @@ static void printCurrent(CGDirectDisplayID d) {
     CGDisplayModeRelease(cur);
 }
 
+static CGDirectDisplayID resolveBuiltinDisplayID(void) {
+    CGDirectDisplayID ids[16] = {0};
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess && count > 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (CGDisplayIsBuiltin(ids[i])) return ids[i];
+        }
+    }
+    return CGMainDisplayID();
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        CGDirectDisplayID d = CGMainDisplayID();
+        CGDirectDisplayID d = resolveBuiltinDisplayID();
         if (argc < 2 || strcmp(argv[1], "status") == 0) {
             printCurrent(d);
             return 0;

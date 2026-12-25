@@ -641,6 +641,43 @@ static void testDisplayOrientationAlignment() {
               "empty candidate list returns -1");
     }
 
+    // 7. WindowServer plist UUID scoping (prevents opd-unlockd from overwriting external DP
+    //    monitor Rotation / CurrentInfo in /Library/Preferences/com.apple.windowserver.displays.plist!)
+    {
+        const std::string kBuiltinUuid = "A5F39EE9-5488-5A55-9C1C-93C845F89991";
+        const std::string kExtDellUuid = "F1CA00AD-3A8F-4C56-B6F1-5FC0279FBD88";
+        const std::string kExtAirUuid  = "8C05F19F-BC73-46C0-9CBB-8FF0F4F77A21";
+
+        // Built-in UUID matches (case-insensitive) in both single-display and multi-display configs
+        CHECK(shouldPatchWindowServerDisplayEntry(kBuiltinUuid, kBuiltinUuid, 1u),
+              "builtin UUID allowed in single-display config");
+        CHECK(shouldPatchWindowServerDisplayEntry("a5f39ee9-5488-5a55-9c1c-93c845f89991", kBuiltinUuid, 2u),
+              "builtin UUID allowed case-insensitively in multi-display config");
+
+        // External display UUIDs MUST NEVER be overwritten when builtin UUID is known!
+        CHECK(!shouldPatchWindowServerDisplayEntry(kExtDellUuid, kBuiltinUuid, 2u),
+              "external DELL D2421H UUID must NOT be overwritten");
+        CHECK(!shouldPatchWindowServerDisplayEntry(kExtAirUuid, kBuiltinUuid, 2u),
+              "external mirrored UUID must NOT be overwritten");
+        CHECK(!shouldPatchWindowServerDisplayEntry("", kBuiltinUuid, 2u),
+              "empty entry UUID rejected");
+
+        // Fallback when builtin UUID is unknown: ONLY allow single-display configs, NEVER multi-display!
+        CHECK(shouldPatchWindowServerDisplayEntry(kBuiltinUuid, "", 1u),
+              "unknown builtin UUID fallback allows single-display config");
+        CHECK(!shouldPatchWindowServerDisplayEntry(kExtDellUuid, "", 2u),
+              "unknown builtin UUID fallback refuses multi-display config to protect external monitors");
+
+        // builtinDisplayUuid round-trips through display_state.json
+        DisplayAlignState withUuid = saved;
+        withUuid.builtinDisplayUuid = kBuiltinUuid;
+        const std::string jsUuid = serializeDisplayStateJson(withUuid);
+        DisplayAlignState parsedUuid;
+        CHECK(parseDisplayStateJson(jsUuid, parsedUuid), "parse display state with builtinDisplayUuid");
+        CHECK(parsedUuid.builtinDisplayUuid == kBuiltinUuid, "builtinDisplayUuid preserved across JSON round-trip");
+        CHECK(displayAlignStatesEqual(withUuid, parsedUuid), "equal with matching builtinDisplayUuid");
+    }
+
     ++gPassed;
 }
 

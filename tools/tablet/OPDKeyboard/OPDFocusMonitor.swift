@@ -292,8 +292,8 @@ final class OPDFocusMonitor {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.keyboard?.noteTouchScreenEdge(isDown: isDown)
-                guard let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
-                let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
+                guard let scr = opdBuiltinNSScreen()?.frame else { return }
+                let loc = OPDLockScreenPlacement.touchPoint(CGPoint(x: normX, y: normY), in: scr)
                 let tNow = CACurrentMediaTime()
                 if let onLockScreenTouch = self.onLockScreenTouch, self.keyboard?.isLockScreenActive == true {
                     onLockScreenTouch(isDown ? .firstDown(CGPoint(x: normX, y: normY)) : .lastUp)

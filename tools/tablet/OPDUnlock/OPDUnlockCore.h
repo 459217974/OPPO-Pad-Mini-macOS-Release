@@ -1226,7 +1226,35 @@ struct DisplayAlignState {
     bool     rotationLocked    = false;
     bool     dynamicVolumeKeys = true;
     bool     hasSaved          = false;  // True once desktop has persisted at least one snapshot
+    std::string builtinDisplayUuid;      // Optional built-in BOE OLED UUID (protects external displays in DisplaySets)
 };
+
+inline bool asciiCaseInsensitiveEqual(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+// Guard for opd-unlockd's /Library/Preferences/com.apple.windowserver.displays.plist sync:
+//   - When builtinDisplayUuid is known, ONLY patch entries matching that exact built-in UUID
+//     (never overwrite external DP/HDMI monitors' Rotation or CurrentInfo!).
+//   - When builtinDisplayUuid is unknown (fallback), ONLY patch single-display configs
+//     (displayCount == 1) and never touch multi-display entries.
+inline bool shouldPatchWindowServerDisplayEntry(const std::string &entryUuid,
+                                                const std::string &builtinDisplayUuid,
+                                                uint32_t displayCount) {
+    if (entryUuid.empty()) return false;
+    if (!builtinDisplayUuid.empty()) {
+        return asciiCaseInsensitiveEqual(entryUuid, builtinDisplayUuid);
+    }
+    return displayCount == 1u;
+}
 
 inline uint32_t normalizeDisplayRotationDeg(int deg) {
     int m = deg % 360;
@@ -1344,7 +1372,8 @@ inline bool displayAlignStatesEqual(const DisplayAlignState &a, const DisplayAli
            a.autoRotateEnable == b.autoRotateEnable &&
            a.autoRotateLandscapeOnly == b.autoRotateLandscapeOnly &&
            a.rotationLocked == b.rotationLocked &&
-           a.dynamicVolumeKeys == b.dynamicVolumeKeys;
+           a.dynamicVolumeKeys == b.dynamicVolumeKeys &&
+           asciiCaseInsensitiveEqual(a.builtinDisplayUuid, b.builtinDisplayUuid);
 }
 
 inline std::string serializeDisplayStateJson(const DisplayAlignState &st) {
@@ -1355,7 +1384,12 @@ inline std::string serializeDisplayStateJson(const DisplayAlignState &st) {
     out += "  \"autoRotateEnable\": " + std::string(st.autoRotateEnable ? "true" : "false") + ",\n";
     out += "  \"autoRotateLandscapeOnly\": " + std::string(st.autoRotateLandscapeOnly ? "true" : "false") + ",\n";
     out += "  \"rotationLocked\": " + std::string(st.rotationLocked ? "true" : "false") + ",\n";
-    out += "  \"dynamicVolumeKeys\": " + std::string(st.dynamicVolumeKeys ? "true" : "false") + "\n";
+    out += "  \"dynamicVolumeKeys\": " + std::string(st.dynamicVolumeKeys ? "true" : "false");
+    if (!st.builtinDisplayUuid.empty()) {
+        out += ",\n  \"builtinDisplayUuid\": \"" + json_detail::escape(st.builtinDisplayUuid) + "\"\n";
+    } else {
+        out += "\n";
+    }
     out += "}\n";
     return out;
 }
@@ -1371,14 +1405,17 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
     (void)json_detail::findJsonBool(json, "autoRotateLandscapeOnly", landscapeOnly);
     (void)json_detail::findJsonBool(json, "rotationLocked", locked);
     (void)json_detail::findJsonBool(json, "dynamicVolumeKeys", dynVol);
+    std::string uuid;
+    (void)json_detail::findJsonString(json, "builtinDisplayUuid", uuid);
 
-    out.rotationDeg       = normalizeDisplayRotationDeg(static_cast<int>(rot));
-    out.scaleMilli        = clampDisplayScaleMilli(static_cast<uint32_t>(sc));
-    out.autoRotateEnable  = autoRot;
+    out.rotationDeg        = normalizeDisplayRotationDeg(static_cast<int>(rot));
+    out.scaleMilli         = clampDisplayScaleMilli(static_cast<uint32_t>(sc));
+    out.autoRotateEnable   = autoRot;
     out.autoRotateLandscapeOnly = landscapeOnly;
-    out.rotationLocked    = locked;
-    out.dynamicVolumeKeys = dynVol;
-    out.hasSaved          = true;
+    out.rotationLocked     = locked;
+    out.dynamicVolumeKeys  = dynVol;
+    out.builtinDisplayUuid = uuid;
+    out.hasSaved           = true;
     return true;
 }
 

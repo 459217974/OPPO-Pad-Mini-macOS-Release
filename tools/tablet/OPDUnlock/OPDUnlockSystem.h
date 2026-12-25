@@ -243,17 +243,59 @@ inline opd_unlock::PowerPrefs readKernelPowerPrefs() {
     return p;
 }
 
+// Resolve the built-in BOE OLED's IOMFBUUID from IORegistry (NativeLegacyDisplay without external=true).
+// Works even during early boot before WindowServer starts, preventing opd-unlockd from ever
+// overwriting external USB-C DP/HDMI displays' Rotation or CurrentInfo in WindowServer plists.
+inline std::string resolveBuiltinDisplayUuidFromIORegistry() {
+    CFMutableDictionaryRef match = IOServiceMatching("NativeLegacyDisplay");
+    if (!match) return {};
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) {
+        return {};
+    }
+    std::string out;
+    io_service_t svc = 0;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        CFTypeRef extRef = IORegistryEntryCreateCFProperty(svc, CFSTR("external"), kCFAllocatorDefault, 0);
+        bool isExt = (extRef && CFGetTypeID(extRef) == CFBooleanGetTypeID() &&
+                      CFBooleanGetValue(static_cast<CFBooleanRef>(extRef)));
+        if (extRef) CFRelease(extRef);
+        if (!isExt) {
+            CFTypeRef uRef = IORegistryEntryCreateCFProperty(svc, CFSTR("IOMFBUUID"), kCFAllocatorDefault, 0);
+            if (uRef && CFGetTypeID(uRef) == CFStringGetTypeID()) {
+                char buf[96] = {};
+                if (CFStringGetCString(static_cast<CFStringRef>(uRef), buf, sizeof(buf), kCFStringEncodingUTF8) &&
+                    buf[0] != '\0') {
+                    out = buf;
+                }
+            }
+            if (uRef) CFRelease(uRef);
+            IOObjectRelease(svc);
+            if (!out.empty()) break;
+        } else {
+            IOObjectRelease(svc);
+        }
+    }
+    IOObjectRelease(iter);
+    return out;
+}
+
 // Sync macOS system-wide /Library/Preferences/com.apple.windowserver.displays.plist
 // ("DisplaySets" & "DisplayAnyUserSets") via native CFPreferences so WindowServer's
 // pre-login / cold-boot & SACSwitchToLoginWindow display configuration strictly matches
 // the desktop orientation AND HiDPI resolution/scale (preventing tiny 1x loginwindow UI
 // and forced mode 0 <-> 4 display reconfigures on lock/unlock).
+// Strictly scoped to the built-in display UUID so external DP/HDMI monitors are NEVER mutated.
 inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
                                                   uint32_t scaleMilli = 0u,
-                                                  bool *outChanged = nullptr) {
+                                                  bool *outChanged = nullptr,
+                                                  const std::string &builtinUuidHint = {}) {
     if (outChanged) *outChanged = false;
     const int targetRot = static_cast<int>(opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg)));
     const uint32_t targetScale = opd_unlock::clampDisplayScaleMilli(scaleMilli);
+    const std::string builtinUuid = !builtinUuidHint.empty()
+                                        ? builtinUuidHint
+                                        : resolveBuiltinDisplayUuidFromIORegistry();
     @autoreleasepool {
         CFStringRef domain = CFSTR("com.apple.windowserver.displays");
         CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
@@ -305,6 +347,8 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
                         NSString *uuid = dcObj[@"UUID"];
                         NSDictionary *ci = dcObj[@"CurrentInfo"];
                         if (![uuid isKindOfClass:[NSString class]] || ![ci isKindOfClass:[NSDictionary class]]) continue;
+                        const std::string uuidStr([uuid UTF8String] ?: "");
+                        if (!opd_unlock::shouldPatchWindowServerDisplayEntry(uuidStr, builtinUuid, dispCount)) continue;
                         NSNumber *w = ci[@"Wide"];
                         NSNumber *h = ci[@"High"];
                         NSNumber *sc = ci[@"Scale"];
@@ -344,16 +388,21 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
                 if (![cfgObj isKindOfClass:[NSMutableDictionary class]]) continue;
                 NSMutableArray *dcs = cfgObj[@"DisplayConfig"];
                 if (![dcs isKindOfClass:[NSMutableArray class]]) continue;
+                const uint32_t dispCount = static_cast<uint32_t>(dcs.count);
                 for (id dcObj in dcs) {
                     if (![dcObj isKindOfClass:[NSMutableDictionary class]]) continue;
                     NSMutableDictionary *dc = (NSMutableDictionary *)dcObj;
+                    NSString *uuid = dc[@"UUID"];
+                    const std::string uuidStr([uuid isKindOfClass:[NSString class]] ? ([uuid UTF8String] ?: "") : "");
+                    if (!opd_unlock::shouldPatchWindowServerDisplayEntry(uuidStr, builtinUuid, dispCount)) {
+                        continue;
+                    }
                     NSNumber *curRot = dc[@"Rotation"];
                     if (![curRot isKindOfClass:[NSNumber class]] || curRot.intValue != targetRot) {
                         dc[@"Rotation"] = @(targetRot);
                         mutated = YES;
                     }
                     if (syncCurrentInfo) {
-                        NSString *uuid = dc[@"UUID"];
                         NSDictionary *wantCi = ([uuid isKindOfClass:[NSString class]]) ? bestInfoByUuid[uuid] : nil;
                         if (wantCi) {
                             NSDictionary *curCi = dc[@"CurrentInfo"];

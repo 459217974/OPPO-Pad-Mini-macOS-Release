@@ -45,6 +45,7 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "board/opd2515/package/Opd2515TouchGesture.h",
             "board/opd2515/package/Opd2515TouchProto.h",
             "board/opd2515/package/Opd2515KbdProto.h",
+            "board/opd2515/package/Opd2515OrientProto.h",
             "board/opd2515/package/Opd2515TelemetryProto.h",
             "board/opd2515/package/Opd2515IdleDisplayProto.h",
             "scripts/package_companions.sh",
@@ -64,6 +65,8 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "companion/OPDUnlock-kit.tar.zst",
         (
             "tools/tablet/OPDUnlock",
+            "tools/tablet/OPDKeyboard/OPDBuiltinDisplay.h",
+            "board/opd2515/package/Opd2515OrientProto.h",
             "board/opd2515/package/Opd2515TouchGesture.h",
             "board/opd2515/package/Opd2515TouchProto.h",
             "board/opd2515/package/Opd2515IdleDisplayProto.h",

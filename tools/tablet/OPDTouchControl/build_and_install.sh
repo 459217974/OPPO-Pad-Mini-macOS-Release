@@ -62,6 +62,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDUpdateView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
   "$SCRIPT_DIR/OPDKeyboardHost.swift" \
+  "$KBD_DIR/OPDBuiltinDisplay.swift" \
   "$KBD_DIR/OPDKeyboardHID.swift" \
   "$KBD_DIR/OPDKeyboardLease.swift" \
   "$KBD_DIR/OPDKeyboardRemote.swift" \

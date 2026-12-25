@@ -51,7 +51,9 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 @property (nonatomic, readonly) BOOL fourFingerSingleTapToggle;
 
 // Phase R2/R3: 4-way Auto-Rotation, Rotation Lock & Dynamic Volume Keys
-@property (nonatomic, readonly) int32_t displayRotationDeg; // 0, 90, 180, 270
+@property (nonatomic, readonly) int32_t displayRotationDeg; // 0, 90, 180, 270 (built-in OLED)
+@property (nonatomic, readonly) BOOL hasExternalDisplay;
+@property (nonatomic, readonly) int32_t externalDisplayRotationDeg; // 0, 90, 180, 270
 @property (nonatomic, readonly) BOOL autoRotateEnable;
 @property (nonatomic, readonly) BOOL autoRotateLandscapeOnly; // automatic rotation uses 90 and 270 degrees only
 @property (nonatomic, readonly) BOOL rotationLocked;
@@ -112,6 +114,7 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 - (void)toggleRotationLock;
 - (void)setDynamicVolumeKeysValue:(BOOL)v;
 - (void)setRotationAnimationValue:(BOOL)v;
+- (void)resetExternalDisplaysToUpright;
 
 // Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).
 // Coordinates are normalized [0, 1] in upright display-logical space (top-left origin, rotation-aware).

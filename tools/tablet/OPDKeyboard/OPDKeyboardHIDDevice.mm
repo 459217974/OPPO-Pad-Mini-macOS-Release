@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <vector>
+#include "OPDBuiltinDisplay.h"
 #include "OPDKeyboardHIDCore.h"
 
 @interface OPDKeyboardHIDDevice ()
@@ -285,7 +286,7 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
 
 - (void)handleTouchReport:(const uint8_t *)report length:(size_t)length {
     _touchOpenFailed = NO;
-    opd_kbd_hid::TouchEdge edge = _edges.feed(report, length, [] { return (int)llround(CGDisplayRotation(CGMainDisplayID())); });
+    opd_kbd_hid::TouchEdge edge = _edges.feed(report, length, [] { return (int)llround(CGDisplayRotation(opd_display::resolveBuiltinDisplayID())); });
     if (edge == opd_kbd_hid::TouchEdge::extraDown) {
         if (self.onExtraTouchDown) self.onExtraTouchDown(_edges.extraX, _edges.extraY);
         return;

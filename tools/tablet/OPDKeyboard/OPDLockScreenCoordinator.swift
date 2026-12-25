@@ -149,16 +149,8 @@ final class OPDLockScreenCoordinator {
 
     /// Touches land on the built-in display, also while an external one is the main display.
     private static func locate(_ normalized: CGPoint) -> (point: CGPoint, screen: CGRect) {
-        func id(_ screen: NSScreen) -> CGDirectDisplayID {
-            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
-        }
-        func rotation(_ display: CGDirectDisplayID) -> Int { Int(CGDisplayRotation(display).rounded()) }
-        let screen = NSScreen.screens.first { CGDisplayIsBuiltin(id($0)) != 0 } ?? NSScreen.screens.first
-        let frame = screen?.frame ?? CGDisplayBounds(CGMainDisplayID())
-        let point = OPDLockScreenPlacement.touchPoint(
-            normalized, mainRotation: rotation(CGMainDisplayID()),
-            rotation: rotation(screen.map(id) ?? CGMainDisplayID()), in: frame)
-        return (point, frame)
+        let frame = opdBuiltinNSScreen()?.frame ?? CGDisplayBounds(opdResolveBuiltinDisplayID())
+        return (OPDLockScreenPlacement.touchPoint(normalized, in: frame), frame)
     }
 
     private func notePress(at point: NSPoint, in screen: CGRect, source: String) {

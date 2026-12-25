@@ -577,6 +577,12 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (json_detail::findJsonBool(req, "dynamicVolumeKeys", b)) {
             next.dynamicVolumeKeys = b;
         }
+        std::string builtinUuid;
+        if (json_detail::findJsonString(req, "builtinDisplayUuid", builtinUuid) && !builtinUuid.empty()) {
+            next.builtinDisplayUuid = builtinUuid;
+        } else if (next.builtinDisplayUuid.empty()) {
+            next.builtinDisplayUuid = resolveBuiltinDisplayUuidFromIORegistry();
+        }
         next.hasSaved = true;
 
         if (!hadPrev || !displayAlignStatesEqual(prev, next)) {
@@ -589,7 +595,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                    (int)next.autoRotateLandscapeOnly, (int)next.rotationLocked, (int)next.dynamicVolumeKeys, peer.pid);
         }
         bool wsChanged = false;
-        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged);
+        bool wsOk = syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged, next.builtinDisplayUuid);
         if (wsChanged || !wsOk) {
             os_log(OS_LOG_DEFAULT,
                    "[opd-unlockd] sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
@@ -1180,7 +1186,7 @@ int main() {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {
             bool wsChanged = false;
-            bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged);
+            bool wsOk = syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli, &wsChanged, bootDst.builtinDisplayUuid);
             if (wsChanged || !wsOk) {
                 os_log(OS_LOG_DEFAULT,
                        "[opd-unlockd] startup sync_windowserver_displays rot=%u scale=%u ok=%d changed=%d",
