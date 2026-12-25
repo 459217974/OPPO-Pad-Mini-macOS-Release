@@ -386,6 +386,10 @@ static void testGiveUp() {
     CHECK(onHang(true, limit.allow(5000u)) == OnHang::giveUp);
     CHECK(onHang(true, limit.allow(kWindowMs)) == OnHang::restart);
 
+    CHECK(!mayRestartTablet(0u, false) && !mayRestartTablet(kMinUpMs - 1u, false) && mayRestartTablet(kMinUpMs, false));
+    CHECK(!mayRestartTablet(kMinUpMs, true));
+    CHECK(forceCounts(kInjectLost, true) && !forceCounts(kInjectLost, false) && forceCounts(kInjectRestart, false) && !forceCounts(0u, true));
+
     uint32_t slept = 0u, waiting = 3u;
     const auto sleep = [&](uint32_t ms) { slept += ms; if (waiting != 0u) --waiting; };
     CHECK(allLeft([&] { return waiting; }, sleep) && slept == 3u * kLeaveStepMs);

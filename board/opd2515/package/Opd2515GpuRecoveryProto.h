@@ -58,6 +58,12 @@ struct RestartLimit {
 enum class OnHang : uint8_t { report, restart, giveUp };
 inline OnHang onHang(bool on, bool allowed) { return !on ? OnHang::report : allowed ? OnHang::restart : OnHang::giveUp; }
 
+// When the tablet may restart because the GPU is lost. Not in the first minutes after a boot: a GPU that fails at every start
+// would keep the tablet restarting, with no time to turn the recovery off over the network. Not during a system sleep: the
+// restart needs the power management that is busy with it.
+constexpr uint64_t kMinUpMs = 300000ULL;
+inline bool mayRestartTablet(uint64_t upMs, bool asleep) { return upMs >= kMinUpMs && !asleep; }
+
 // Without the GPU there is no picture and nobody can save or shut down by hand. An orderly restart ends the applications and
 // writes the files, as "Restart" does. First every thread that waits for a fence has to leave the driver: a process with
 // such a thread cannot end. `waiting()` counts them, `wait(ms)` sleeps. Returns whether all left in time.
@@ -275,6 +281,9 @@ enum Inject : uint32_t {
     kInjectLost    = 5u,  // the same, but the GPU stays off as after a failed restart: the tablet restarts
     kInjectCount   = 6u,
 };
+
+// The watchdog's look at a forced restart: switching the GPU off for good is left out once the recovery was turned off.
+inline bool forceCounts(uint32_t force, bool on) { return force != 0u && (force != kInjectLost || on); }
 
 inline bool injectHere(uint32_t armed, bool exempt) {
     return armed == (exempt ? kInjectServer : kInjectApp);

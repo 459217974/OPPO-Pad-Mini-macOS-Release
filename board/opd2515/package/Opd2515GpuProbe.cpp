@@ -49,6 +49,7 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 bool    opd2515_low_power_active(void);
+extern "C" bool opd2515_sys_asleep(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" int reboot_kernel(int howto, char *message); // bsd/sys/reboot.h
@@ -2483,6 +2484,7 @@ struct GpuRecovery {
     volatile uint32_t armed;             // kInjectApp or kInjectServer
     volatile uint32_t holdSeq;           // a test hang waits for this number at kHoldOff
     volatile uint32_t tries, refused, lastMs;
+    uint64_t bootMs;                     // recNowMs() when the GPU's thread started, soon after the boot
     uint32_t powerTries;                 // power-ups the last restart needed
     const char *volatile step;           // the step in progress, or the one that failed
     opd2515_gpu_recovery::Journal journal;
@@ -4358,7 +4360,17 @@ static bool recRestartLocked(bool hang, const char *stayOff, uint32_t issued, ui
 // The GPU is off for good. The caller is the watchdog thread and holds nothing.
 __attribute__((noinline))
 static void recRestartTablet() {
-    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) == 0u) return;
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) == 0u) return;
+    bool told = false;
+    for (;;) {
+        if (__atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) == 0u) return;
+        const uint64_t upMs = recNowMs() - gRec.bootMs;
+        if (opd2515_gpu_recovery::mayRestartTablet(upMs, opd2515_sys_asleep())) break;
+        if (!told) sm8845_usbcon_printf("\r\n[gpu] recover: the GPU is lost, the restart waits (up %llu s); gpu_recover=0 calls it off\r\n",
+                                        (unsigned long long)(upMs / 1000ULL));
+        told = true;
+        IOSleep(500);
+    }
     const auto waiting = [] { return __atomic_load_n(&gRec.waiting, __ATOMIC_SEQ_CST); };
     (void)opd2515_gpu_recovery::allLeft(waiting, [](uint32_t ms) { IOSleep(ms); });
     sm8845_usbcon_printf("\r\n[gpu] recover: the GPU is lost, restarting the tablet (%u still wait)\r\n", waiting());
@@ -4459,6 +4471,7 @@ static void gpuReportStall(uint32_t issued, uint32_t retired, uint32_t fsr) {
 }
 
 void runGpuProbe(void *arg, wait_result_t) {
+    gRec.bootMs = recNowMs();
     const unsigned rawLevel = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
     const unsigned mode     = rawLevel & 0xfu;
     const unsigned flags    = rawLevel & ~0xfu;
@@ -4619,7 +4632,8 @@ void runGpuProbe(void *arg, wait_result_t) {
                             gpuIfpcTick();
                         }
 
-                        if (const uint32_t force = __atomic_exchange_n(&gRec.force, 0u, __ATOMIC_ACQ_REL); force != 0u) {
+                        if (const uint32_t force = __atomic_exchange_n(&gRec.force, 0u, __ATOMIC_ACQ_REL);
+                            opd2515_gpu_recovery::forceCounts(force, __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) != 0u)) {
                             gpuRecover(false, force == opd2515_gpu_recovery::kInjectLost ? "test" : nullptr);
                             continue;
                         }
