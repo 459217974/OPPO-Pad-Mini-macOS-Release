@@ -2110,10 +2110,11 @@ struct AwdlAutoRate {
     static constexpr uint32_t kDownFails = 8u; // so many, or
     static constexpr uint32_t kDownRow = 4u;   // so many in a row: one level down
     static constexpr uint32_t kWaitMs = 4000u, kWaitMaxMs = 64000u; // before the next step up; doubles with each step down
-    static constexpr uint32_t kSettled = 8u;   // good windows after which that time is short again
+    static constexpr uint32_t kSettled = 8u;   // good windows in a row at `failLevel` or above after which that time is short again
 
     uint8_t  level = kStart;
     uint8_t  tries = 0u, fails = 0u, row = 0u, good = 0u;
+    uint8_t  failLevel = 0u; // highest level that was given up since waitMs was last 0
     uint32_t waitMs = 0u;
     uint32_t ups = 0u, downs = 0u;
     uint64_t failMs = 0u, changedMs = 0u, upAtMs = 0u;
@@ -2149,7 +2150,7 @@ struct AwdlAutoRate {
         if (row >= kDownRow || fails >= kDownFails) {
             waitMs = waitMs == 0u ? kWaitMs : waitMs * 2u < kWaitMaxMs ? waitMs * 2u : kWaitMaxMs;
             upAtMs = nowMs + waitMs;
-            good = 0u;
+            if (level > failLevel) failLevel = level;
             downs++;
             step(level - 1u, nowMs);
             return;
@@ -2161,7 +2162,11 @@ struct AwdlAutoRate {
             good = 0u;
             return;
         }
-        if (good < kSettled && ++good == kSettled) waitMs = 0u;
+        // Good results at a lower level say nothing about the one that failed.
+        if (level >= failLevel && good < kSettled && ++good == kSettled) {
+            waitMs = 0u;
+            failLevel = 0u;
+        }
         if (level < (most(peer) > 1u ? kTop : kTop - 1u) && nowMs >= upAtMs) {
             ups++;
             step(level + 1u, nowMs);
@@ -2177,7 +2182,7 @@ private:
     void step(uint32_t to, uint64_t nowMs) {
         level = static_cast<uint8_t>(to);
         changedMs = nowMs;
-        tries = fails = row = 0u;
+        tries = fails = row = good = 0u;
     }
 };
 
@@ -2256,6 +2261,7 @@ struct AwdlUniQueue {
         uint8_t  failStreak = 0u;
         uint16_t frames = 0u;
         uint16_t inFlight = 0u;
+        uint64_t usedMs = 0u; // when a frame was last added
         uint64_t failMs = 0u;
         uint64_t holdUntilMs = 0u;
         AwdlUniRate rate = {};
@@ -2294,13 +2300,25 @@ struct AwdlUniQueue {
     AwdlRingStats ringStats = {};
     AwdlUniWait  blocked = kAwdlUniIdle; // what held the oldest waiting frame when pick() last returned -1
 
+    // The flow of `dst`, else one that was never used, else the one without frames that is unused for longest: a flow holds what
+    // was learned about its device. kAwdlMaxPeers when all have frames.
+    uint32_t flowFor(const uint8_t dst[6]) const {
+        constexpr uint8_t kNone[6] = {};
+        uint32_t best = kAwdlMaxPeers;
+        bool fresh = false;
+        for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
+            const Flow &f = flows[i];
+            if (memcmp(f.dst, dst, 6u) == 0) return i;
+            if (fresh || f.frames != 0u) continue;
+            fresh = memcmp(f.dst, kNone, 6u) == 0;
+            if (fresh || best == kAwdlMaxPeers || f.usedMs < flows[best].usedMs) best = i;
+        }
+        return best;
+    }
+
     // Takes ownership of `frame` when it returns true.
     bool add(const uint8_t dst[6], uint8_t *frame, uint16_t len, uint64_t nowMs) {
-        uint32_t fi = kAwdlMaxPeers;
-        for (uint32_t i = 0u; i < kAwdlMaxPeers; ++i) {
-            if (memcmp(flows[i].dst, dst, 6u) == 0) { fi = i; break; }
-            if (fi == kAwdlMaxPeers && flows[i].frames == 0u) fi = i;
-        }
+        const uint32_t fi = flowFor(dst);
         uint32_t ei = 0u;
         while (ei < kAwdlUniCap && entries[ei].state != kFree) ++ei;
         if (fi == kAwdlMaxPeers || ei == kAwdlUniCap || flows[fi].frames >= flowCap(flows[fi], dst, nowMs)) {
@@ -2312,6 +2330,7 @@ struct AwdlUniQueue {
             f = Flow{};
             memcpy(f.dst, dst, 6u);
         }
+        f.usedMs = nowMs;
         Entry &e = entries[ei];
         e = Entry{};
         e.frame = frame;

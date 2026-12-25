@@ -2902,6 +2902,52 @@ void test_auto_rate() {
     for (uint32_t k = 0u; k < 12u; ++k) { ms = a.upAtMs + 1u; (void)a.rate(&p, true, ms); feed(5u, false); }
     assert(a.level == 0u && a.waitMs == AwdlAutoRate::kWaitMaxMs);
 
+    // A level that never works is tried less and less often, however well the one below it goes in between.
+    a = AwdlAutoRate{};
+    ms = 10u;
+    uint64_t downAt[7] = {};
+    for (uint32_t downs = 0u; downs < 7u; ms += 6u) {
+        a.report(a.level != 4u, ms, ms + 3u, &p);
+        if (a.downs != downs) downAt[downs++] = ms;
+    }
+    for (uint32_t k = 1u; k < 7u; ++k) {
+        const uint64_t gap = downAt[k] - downAt[k - 1u], wait = k < 5u ? AwdlAutoRate::kWaitMs << (k - 1u) : AwdlAutoRate::kWaitMaxMs;
+        assert(gap >= wait && gap < wait + 400u);
+    }
+    // Once it does work for a while the next wait is short again.
+    while (a.level != 4u) feed(1u, true);
+    feed(AwdlAutoRate::kWindow * (AwdlAutoRate::kSettled - 1u), true);
+    assert(a.waitMs == AwdlAutoRate::kWaitMaxMs);
+    feed(AwdlAutoRate::kWindow, true);
+    assert(a.level == 4u && a.waitMs == 0u);
+    feed(4u, false);
+    assert(a.level == 3u && a.waitMs == AwdlAutoRate::kWaitMs);
+
+    // Each device keeps its level while others get frames; only a 17th one takes the place of the one unused for longest.
+    static AwdlUniQueue q;
+    q = AwdlUniQueue{};
+    uint8_t frame[64] = {};
+    const auto visit = [&](uint8_t id, uint64_t at) {
+        const uint8_t dst[6] = { 0x02u, 0u, 0u, 0u, 0u, id };
+        assert(q.add(dst, frame, sizeof(frame), at) && q.takeAny() == frame && q.count == 0u);
+        for (auto &f : q.flows) {
+            if (memcmp(f.dst, dst, 6u) == 0) return &f;
+        }
+        assert(false);
+        return &q.flows[0];
+    };
+    auto *first = visit(1u, 10u);
+    first->fit.level = 0u; first->fit.waitMs = 64000u; first->fit.upAtMs = 70000u;
+    auto *second = visit(2u, 20u);
+    second->fit.level = 4u;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        assert(visit(1u, 30u + k) == first && visit(2u, 40u + k) == second);
+        assert(first->fit.level == 0u && first->fit.waitMs == 64000u && first->fit.upAtMs == 70000u && second->fit.level == 4u);
+    }
+    for (uint8_t id = 3u; id <= kAwdlMaxPeers; ++id) (void)visit(id, 100u + id);
+    assert(visit(1u, 200u) == first && first->fit.level == 0u && second->fit.level == 4u);
+    assert(visit(200u, 201u) == second && second->fit.level == AwdlAutoRate::kStart && first->fit.level == 0u);
+
     // The streams in the frames of a device: an octet per HT stream and two more behind, two bits per VHT stream.
     uint8_t body[16u + 12u + 17u] = { 0x7fu, 0x00u, 0x17u, 0xf2u, 0x08u, 0x10u, 0x03u, 0x00u };
     const uint8_t kTlvs[29] = { 0x07u, 9u, 0u, 0u, 0u, 0x6fu, 0x88u, 0x17u, 0xffu, 0xffu, 0u, 0u,
