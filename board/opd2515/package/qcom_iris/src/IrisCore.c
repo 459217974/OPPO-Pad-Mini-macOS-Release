@@ -216,6 +216,13 @@ int qcom_iris_core_send(struct qcom_iris_core *c, const void *message, uint32_t 
     return ret;
 }
 
+int qcom_iris_core_debug(struct qcom_iris_core *c, uint32_t level)
+{
+    if (c->state != QcomIrisCoreInit) return -EINVAL;
+    const uint32_t n = qcom_iris_system_debug(c->command, sizeof c->command, &c->header_id, &c->packet_id, level);
+    return n ? write_locked(c, c->command, n) : -EINVAL;
+}
+
 uint32_t qcom_iris_core_session_id(struct qcom_iris_core *c)
 {
     for (;;) {

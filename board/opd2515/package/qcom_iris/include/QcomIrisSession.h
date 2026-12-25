@@ -65,6 +65,7 @@ struct qcom_iris_frame {
     uint32_t hfi_flags;              /* HFI_BUF_FW_FLAG_* */
     uint32_t picture_type;           /* HFI_GEN2_PICTURE_* (0 when the firmware sent none) */
     bool error, last, keyframe;
+    bool no_output, data_corrupt, overflow;   /* what the firmware said with the buffer */
 };
 /* What a settings change says about the stream (iris_hfi_gen2_read_input_subcr_params). */
 struct qcom_iris_stream_info {
@@ -74,6 +75,7 @@ struct qcom_iris_stream_info {
                                                * sample, rows of the width x 2 aligned to 256) when bit_depth says 10 */
     uint32_t output_size;                     /* bytes of one output buffer */
     uint32_t output_min_count;                /* buffers the client must give */
+    uint32_t fw_min_count;                    /* the firmware's own minimum, reference pictures included */
     uint32_t bit_depth, color_info, profile, level;
     bool supported;                           /* 8 or 10 bits, progressive */
 };
@@ -136,6 +138,7 @@ struct qcom_iris_session {
     struct qcom_iris_subscription src_subcr, dst_subcr;
     bool ipsc_properties_set, opsc_properties_set;
     uint32_t fw_min_count, output_min_count;
+    bool comv_margin_told;           /* AV1: the motion vector buffer count told includes the allocation's margin */
     struct qcom_iris_internal internal[QcomIrisInternalMax];
     struct {uint32_t picture_type; bool data_corrupt, overflow, no_output;} frame_info;
     bool responded;                  /* a waited-for response arrived */

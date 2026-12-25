@@ -83,6 +83,7 @@ FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
+IRIS_AV1_HOST_TEST_C = ROOT / "tests/iris_av1_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -965,6 +966,8 @@ def gate_c_host_unit_test(
         if IRIS_CORE_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_core_host_test", IRIS_CORE_HOST_TEST_C,
                                           ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))
+        if IRIS_AV1_HOST_TEST_C.is_file():
+            jobs.append(lambda: _run_iris("iris_av1_host_test", IRIS_AV1_HOST_TEST_C))
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
 
