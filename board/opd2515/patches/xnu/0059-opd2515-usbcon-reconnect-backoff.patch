@@ -1,0 +1,48 @@
+usbcon: wait longer between reconnects while nobody answers.
+
+On a wall charger the console never gets configured, so the self-heal of 0016 restarted the
+link about every 8 s for ever and filled the console log. The pause now doubles after every
+fourth attempt without a single SETUP packet, up to 64 s. The first attempts, a configured
+link and a suspended link work as before. kern.opd2515_usbcon_reconnect=1 still reconnects at
+once, and the pauses start again at 8 s after it.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+index 3bd590c..85eb085 100644
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2118,6 +2118,7 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	uint64_t uncfg_since = 0;
+ 	uint64_t susp_since = 0;
+ 	uint64_t last_reconn_us = 0;
++	uint32_t reconn_vain = 0, reconn_setups = 0;
+ 	uint32_t last_soffn = 0;
+ 
+ 	while (os_atomic_load(&u.state, acquire) == S_RUN ||
+@@ -2171,6 +2172,7 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 			uncfg_since = 0;
+ 			susp_since = 0;
+ 			last_reconn_us = now_us();
++			reconn_vain = 0;
+ 			usbcon_soft_reconnect("sysctl");
+ 		}
+ 
+@@ -2204,7 +2206,18 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 				if (uncfg_since == 0) {
+ 					uncfg_since = now;
+ 				} else if (now - uncfg_since >= 6000000ULL &&
+-				    (last_reconn_us == 0 || now - last_reconn_us >= 8000000ULL)) {
++				    (last_reconn_us == 0 || now - last_reconn_us >= (8000000ULL << (reconn_vain / 4u)))) {
++					/*
++					 * On a wall charger no host ever answers: wait twice as long after every
++					 * fourth attempt in vain, 64 s at the most. RUN_STOP stays set in between,
++					 * so a host plugged in later finds the device without another attempt.
++					 */
++					if (u.setups != reconn_setups) {
++						reconn_setups = u.setups;
++						reconn_vain = 0;
++					} else if (reconn_vain < 12u) {
++						reconn_vain++;
++					}
+ 					uncfg_since = now;
+ 					last_reconn_us = now;
+ 					usbcon_soft_reconnect("unconfigured-timeout");

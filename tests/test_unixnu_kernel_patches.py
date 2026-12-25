@@ -990,6 +990,132 @@ int main(void) {
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
+    def test_usbcon_reconnect_backoff_same_source_host_behavior(self) -> None:
+        """Run the self-heal block of usbcon_thread() as the patch series leaves it, on a simulated clock.
+
+        Expected values: the first retries keep the 6 s and 8 s of patch 0016. A wall charger never sends a
+        SETUP packet (USB 2.0, 9.3: only a host does), so the retries have to become rare there, but must not end.
+        """
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("No C compiler or git available for the same-source usbcon test")
+
+        source_path = "bsd/dev/sm8845_usbcon.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.parent)
+            # The series creates this file, so it can be put together without the XNU sources.
+            for name in _parse_series(SERIES_FILE):
+                if f"+++ b/{source_path}" not in (XNU_DIR / name).read_text(encoding="utf-8"):
+                    continue
+                res = subprocess.run(
+                    ["git", "apply", f"--include={source_path}", str(XNU_DIR / name)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+            source = (tmp_dir / source_path).read_text(encoding="utf-8")
+
+            thread = source[source.index("\nusbcon_thread(__unused void *arg"):]
+            locals_c = thread[thread.index("{") + 1:thread.index("\twhile (")]
+            block = thread[thread.index("\t\t/* Auto soft-reconnect on sustained disconnect"):
+                           thread.index("\t\tdelay_for_interval(ms, NSEC_PER_MSEC);")]
+            manual = thread[thread.index("sreq == 3u) {") + len("sreq == 3u) {"):]
+            manual = manual[:manual.index("\n\t\t}")]
+
+            harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define os_atomic_load(p, order) (*(p))
+#define DWC(reg) (reg)
+#define DSTS 0u
+#define S 1000000ull
+static struct { uint32_t configured, setups; } u;
+static uint64_t usbcon_quiet_until, clock_us, at[4096];
+static uint32_t dsts, count, failed;
+static uint64_t now_us(void) { return clock_us; }
+static uint32_t rd(uint32_t reg) { (void)reg; return dsts; }
+static void usbcon_soft_reconnect(const char *why) {
+    (void)why;
+    if (count < 4096u) at[count++] = clock_us;
+    clock_us += 60000u; /* the detach time of the real one */
+}
+static int manual;
+static void host_side(void);
+static void run(uint64_t end) {
+    memset(&u, 0, sizeof(u));
+    clock_us = S; dsts = 0; count = 0; manual = 0;
+    @LOCALS@
+    for (; clock_us < end; clock_us += 4000u) { /* the thread's idle step */
+        host_side();
+        if (manual) { /* sysctl kern.opd2515_usbcon_reconnect=1 */
+            manual = 0;
+            @MANUAL@
+        }
+        @BLOCK@
+    }
+}
+static int scene;
+static void host_side(void) {
+    if (scene == 1) { u.configured = 1; dsts = (uint32_t)((clock_us / 125u) & 0x3fffu) << 3; } /* frames go on */
+    if (scene == 2 && clock_us > 3600 * S) u.setups = 5; /* a host that gives up in the middle */
+    if (scene == 3) { u.configured = 1; dsts = 3u << 18; } /* U3, the frame number stands still */
+    if (scene == 4 && clock_us > 3600 * S && clock_us <= 3600 * S + 4000u) manual = 1;
+}
+#define CHECK(c) do { if (!(c)) { printf("FAIL scene %d: %s (count=%u)\n", scene, #c, count); failed = 1; } } while (0)
+int main(void) {
+    /* 0: one hour on a wall charger. */
+    scene = 0; run(3601 * S);
+    CHECK(count >= 4u && at[0] <= 8 * S);
+    for (uint32_t i = 1; i < count; i++) {
+        uint64_t gap = at[i] - at[i - 1];
+        if (i < 4u) CHECK(gap >= 8 * S && gap < 9 * S);
+        if (i > 1u) CHECK(gap + 100000u >= at[i - 1] - at[i - 2]);
+        if (gap > 65 * S) CHECK(!"no attempt for more than 65 s");
+    }
+    if (count) CHECK(3601 * S - at[count - 1] <= 65 * S);
+    CHECK(count <= 3600u / 60u + 12u);
+    printf("wall charger, 1 h: %u reconnects\n", count);
+
+    /* 1: a configured link in use is left alone. */
+    scene = 1; run(600 * S);
+    CHECK(count == 0u);
+
+    /* 2: after an hour on the charger a host talks once, but never configures: quick attempts again, then rare ones. */
+    scene = 2; run(7201 * S);
+    uint32_t i = 0;
+    while (i < count && at[i] <= 3600 * S) i++;
+    CHECK(i + 3u < count && at[i] <= 3665 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+    CHECK(count - i <= 3600u / 60u + 12u);
+
+    /* 3: the suspended link keeps its own 8 s and 10 s. */
+    scene = 3; run(100 * S);
+    CHECK(count >= 8u && count <= 10u);
+
+    /* 4: the sysctl after an hour on the charger: at once, and quick attempts after it. */
+    scene = 4; run(3800 * S);
+    for (i = 0; i < count && at[i] <= 3600 * S; i++) { }
+    CHECK(i + 3u < count && at[i] <= 3601 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+    return failed;
+}
+'''.replace("@LOCALS@", locals_c).replace("@MANUAL@", manual).replace("@BLOCK@", block)
+            c_file = tmp_dir / "usbcon_backoff.c"
+            bin_file = tmp_dir / "usbcon_backoff"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
