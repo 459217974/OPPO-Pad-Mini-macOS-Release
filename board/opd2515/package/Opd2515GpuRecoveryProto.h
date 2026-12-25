@@ -9,26 +9,33 @@
 namespace opd2515_gpu_recovery {
 
 constexpr uint32_t kKernelSpace   = 0xffffffffu;  // a ring entry of the driver itself, not of an application
-constexpr uint32_t kStallTicks    = 5u;           // watchdog ticks of 2 s without a retired fence
+constexpr uint64_t kStallMs       = 10000ULL;     // no retired fence for this long is a hang
 constexpr uint32_t kMaxRestarts   = 3u;           // restarts tried within kWindowMs; a further hang is left alone
 constexpr uint64_t kWindowMs      = 600000ULL;
 constexpr uint32_t kSpaceMaxHangs = 2u;           // an application that hung the GPU this often may not submit any more
 
 // The ring runs in order, so the ring hangs when the retired fence stays the same while a newer one is outstanding.
+// The time counts from the first look that finds an entry outstanding behind this fence. The entry was submitted before
+// that look, so it always had at least kStallMs.
 struct StallWatch {
-    uint32_t fence;
-    uint32_t ticks;
+    uint32_t fence;      // retired at the last look
+    bool     waiting;    // an entry was outstanding at the last look
+    bool     moved;      // the last look found the ring idle or a newer retired fence
+    bool     first;      // the last look is the first one that found this hang
+    uint64_t sinceMs;
+    uint64_t forMs;
 
-    void note(uint32_t issued, uint32_t retired) {
-        if (issued == retired || retired != fence) {
-            fence = retired;
-            ticks = 0u;
-        } else if (ticks < 0xffffffffu) {
-            ++ticks;
-        }
+    void note(uint64_t nowMs, uint32_t issued, uint32_t retired) {
+        const bool before = stalled();
+        moved = issued == retired || retired != fence;
+        if (moved || !waiting) sinceMs = nowMs;
+        fence   = retired;
+        waiting = issued != retired;
+        forMs   = nowMs - sinceMs;
+        first   = stalled() && !before;
     }
-    bool stalled() const { return ticks >= kStallTicks; }
-    bool justStalled() const { return ticks == kStallTicks; }
+    bool stalled() const { return waiting && forMs >= kStallMs; }
+    bool justStalled() const { return first; }
 };
 
 struct RestartLimit {
@@ -97,11 +104,12 @@ struct Plan {
     uint32_t retired, issued;
     uint32_t guiltyFence;   // the entry that hung; `retired` when none did
     uint32_t guiltySpace;   // kKernelSpace: no application is to blame
-    bool     complete;      // every outstanding entry is in the journal; otherwise none is replayed
+    bool     complete;      // the words of every entry to replay are known and still in the ring; otherwise none is
     uint32_t replayed, dropped;
 
     bool hang() const { return guiltyFence != retired; }
-    // The fence the restarted ring writes first. It ends the entry that hung and never moves the fence backwards.
+    // The fence the restarted ring writes first. It ends the entry that hung. `retired` is read with the GPU off, so this
+    // never moves the fence backwards.
     uint32_t firstFence() const { return guiltyFence; }
 };
 
@@ -116,25 +124,39 @@ inline bool dropped(const Plan &p, const Job &j) {
 
 constexpr uint32_t kReplayExtra = 32u;  // words a replay may add: one switch and one fence write
 
-inline void makePlan(Plan &p, const Journal &journal, uint32_t retired, uint32_t issued, uint32_t ringWords) {
+// `hang` false: the ring was stopped although it still made progress, so everything outstanding runs again and nobody is
+// to blame.
+//
+// Room in the ring is counted from the CP's read pointer, and the CP fetches ahead of the entry it runs. New entries can
+// therefore lie over the words of the oldest outstanding ones, which are then lost.
+inline void makePlan(Plan &p, const Journal &journal, uint32_t retired, uint32_t issued, uint32_t ringWords, bool hang) {
     p = Plan{retired, issued, retired, kKernelSpace, true, 0u, 0u};
     const uint32_t count = issued - retired;
     if (count == 0u) return;
-    uint32_t words = 0u;
+    uint32_t words = 0u, all = 0u, before = 0u;
     if (count > kJobs) p.complete = false;
+    for (uint32_t i = 1u; p.complete && i <= count; ++i) {
+        const Job *j = journal.find(retired + i);
+        if (j) all += j->words;
+    }
+    const uint32_t lost = all > ringWords ? all - ringWords : 0u;  // of the oldest words
     for (uint32_t i = 1u; p.complete && i <= count; ++i) {
         const Job *j = journal.find(retired + i);
         if (!j) {
             p.complete = false;
-        } else if (j->words != 0u && !p.hang()) {
+            break;
+        }
+        if (hang && j->words != 0u && !p.hang()) {
             p.guiltyFence = j->fence;
             p.guiltySpace = j->space;
         } else if (!dropped(p, *j)) {
+            if (before < lost) p.complete = false;
             ++p.replayed;
             words += j->words;
         }
+        before += j->words;
     }
-    if (!p.hang()) p.guiltyFence = p.complete ? issued : retired + 1u;
+    if (hang && !p.hang()) p.guiltyFence = p.complete ? issued : retired + 1u;
     if (!p.complete || words + kReplayExtra >= ringWords) p.replayed = 0u;
     p.dropped = count - p.replayed;
 }

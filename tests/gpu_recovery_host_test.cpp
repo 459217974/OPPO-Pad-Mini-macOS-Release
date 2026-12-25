@@ -36,9 +36,10 @@ struct Ring {
         return f;
     }
     // Restarts with everything up to `retired` done. Returns the plan; `ran` gets the fences of the bodies that run.
-    Plan restart(uint32_t retired, std::vector<uint32_t> &ran, uint32_t &endFence, uint32_t base = 0u) {
+    Plan restart(uint32_t retired, std::vector<uint32_t> &ran, uint32_t &endFence, uint32_t base = 0u,
+                 bool hang = true) {
         Plan p;
-        makePlan(p, journal, retired, issued, kRing);
+        makePlan(p, journal, retired, issued, kRing, hang);
         const std::vector<uint32_t> saved = words;
         at = base;
         space = replay(p, journal, saved.data(), kRing, [&](uint32_t w) { push(w); },
@@ -70,17 +71,37 @@ using Fences = std::vector<uint32_t>;
 
 void testStall() {
     StallWatch w{};
-    w.note(10u, 10u);
-    for (uint32_t i = 1u; i <= kStallTicks; ++i) {
-        CHECK(!w.stalled());
-        w.note(11u, 10u);
+    uint64_t t = 50000u;
+    w.note(t, 10u, 10u);
+    CHECK(w.moved && !w.stalled());
+    // Submitted at any time after an idle look: the first look that finds it starts the clock.
+    t += 2000u;
+    w.note(t, 11u, 10u);
+    CHECK(!w.moved && !w.stalled());
+    const uint64_t seen = t;
+    while (t + 2016u < seen + kStallMs) {
+        t += 2016u;
+        w.note(t, 11u, 10u);
+        CHECK(!w.stalled() && !w.justStalled());
     }
-    CHECK(w.stalled() && w.justStalled());
-    w.note(12u, 10u);
-    CHECK(w.stalled() && !w.justStalled());
-    w.note(12u, 11u);  // one fence of progress is enough
+    w.note(seen + kStallMs - 1u, 12u, 10u);
     CHECK(!w.stalled());
-    for (uint32_t i = 0u; i < 100u; ++i) w.note(12u, 12u);
+    w.note(seen + kStallMs, 12u, 10u);
+    CHECK(w.stalled() && w.justStalled());
+    w.note(seen + kStallMs + 2000u, 12u, 10u);
+    CHECK(w.stalled() && !w.justStalled());
+    t = seen + kStallMs + 4000u;
+    w.note(t, 12u, 11u);  // one fence of progress is enough
+    CHECK(w.moved && !w.stalled());
+    w.note(t + kStallMs - 1u, 12u, 11u);
+    CHECK(!w.stalled());
+    w.note(t + kStallMs, 12u, 11u);
+    CHECK(w.justStalled());
+    for (uint32_t i = 0u; i < 100u; ++i) w.note(t += 60000u, 12u, 12u);
+    CHECK(!w.stalled() && !w.justStalled());
+    // Cleared after a restart, with entries outstanding: the clock starts again.
+    w = {};
+    w.note(t, 20u, 12u);
     CHECK(!w.stalled());
 }
 
@@ -194,7 +215,7 @@ void testIdleRestart() {
     r.submit(1u);
     Fences ran;
     uint32_t end = 0u;
-    const Plan p = r.restart(1u, ran, end);
+    const Plan p = r.restart(1u, ran, end, 0u, false);
     CHECK(!p.hang() && p.complete && p.firstFence() == 1u && ran.empty() && end == 1u);
     r.submit(1u);
     r.run(0u, 1u, ran, end);
@@ -214,14 +235,50 @@ void testUnknownEntryReplaysNothing() {
     CHECK(r.space == kKernelSpace && r.journal.find(3u) != nullptr);
 }
 
+// The fence moved between the decision and the end of the bus: what is done stays done, the rest runs, nobody is blamed.
+void testSlowRingIsNotAHang() {
+    Ring r;
+    r.submit(1u);
+    r.submit(2u);  // looked hung, and is done by the time the GPU is off
+    r.submit(2u);
+    r.submit(1u);
+    Fences ran;
+    uint32_t end = 0u;
+    const Plan p = r.restart(2u, ran, end, 0u, false);
+    CHECK(p.complete && !p.hang() && p.guiltySpace == kKernelSpace && p.firstFence() == 2u);
+    CHECK(p.replayed == 2u && p.dropped == 0u && (ran == Fences{3u, 4u}) && end == 4u);
+}
+
 void testNoRoom() {
     Ring r;
-    for (uint32_t i = 0u; i < 60u; ++i) r.submit(1u + (i & 1u) * i);  // 239 words
+    for (uint32_t i = 0u; i < 60u; ++i) r.submit(1u + (i & 1u) * i);  // 239 or 240 words
     Plan p;
-    makePlan(p, r.journal, 0u, r.issued, kRing);
+    makePlan(p, r.journal, 0u, r.issued, kRing, true);
     CHECK(p.complete && p.hang() && p.replayed == 30u);
-    makePlan(p, r.journal, 0u, r.issued, 100u);
-    CHECK(p.replayed == 0u && p.dropped == 60u);
+    makePlan(p, r.journal, 0u, r.issued, kRing, false);  // all fit, but not together with what a replay adds
+    CHECK(p.complete && p.replayed == 0u && p.dropped == 60u && p.firstFence() == 0u);
+}
+
+// The CP fetched past the entry that hung, and submissions went on until they lay over the oldest outstanding words.
+void testOverwrittenEntries() {
+    Ring r;
+    r.submit(1u);                                           // hangs, 4 words
+    r.submit(2u);                                           // 4 words
+    while (r.issued < 64u) r.submit(1u + (r.issued & 1u));  // 256 words: exactly the ring
+    Plan p;
+    makePlan(p, r.journal, 0u, r.issued, kRing, true);
+    CHECK(p.complete && p.replayed == 32u);
+    r.submit(1u);  // over the entry that hung, whose words nobody needs
+    makePlan(p, r.journal, 0u, r.issued, kRing, true);
+    CHECK(p.complete && p.guiltySpace == 1u && p.replayed == 32u);
+    makePlan(p, r.journal, 0u, r.issued, kRing, false);  // without a hang that entry would have to run
+    CHECK(!p.complete && p.replayed == 0u);
+    r.submit(3u);  // over entry 2, which would have to run
+    Fences ran;
+    uint32_t end = 0u;
+    p = r.restart(0u, ran, end);
+    CHECK(!p.complete && p.guiltySpace == 1u && p.firstFence() == 1u);
+    CHECK(p.replayed == 0u && p.dropped == 66u && ran.empty() && end == 66u);
 }
 
 void testWrap() {
@@ -245,21 +302,26 @@ void testRandom() {
         Ring r;
         uint32_t retired = 0u;
         for (int hang = 0; hang < 8; ++hang) {
-            for (uint32_t n = 1u + rnd(8u); n; --n) r.submit(rnd(6u) == 0u ? kKernelSpace : rnd(4u));
+            // At most 40 entries of up to 5 words outstanding, so that every replay fits into the ring.
+            for (uint32_t n = 1u + rnd(8u); n && r.issued - retired < 40u; --n) r.submit(rnd(6u) == 0u ? kKernelSpace : rnd(4u));
             retired += rnd(r.issued - retired);
+            const bool hung = rnd(4u) != 0u;
             Fences want;
             Plan q;
-            makePlan(q, r.journal, retired, r.issued, kRing);
+            makePlan(q, r.journal, retired, r.issued, kRing, hung);
             for (uint32_t f = retired + 1u; f <= r.issued; ++f) {
                 const Job *j = r.journal.find(f);
-                // An entry that only holds the fence of dropped ones has a single word.
-                if (j->words > 1u && f != q.guiltyFence && (q.guiltySpace == kKernelSpace || j->space != q.guiltySpace)) {
+                bool body = false;  // an entry that only holds the fence of dropped ones has none
+                for (uint32_t w = 0u; w < j->words; ++w) {
+                    body = body || (r.words[(j->start + w) % kRing] & 0xff000000u) == kBody;
+                }
+                if (body && f != q.guiltyFence && (!hung || q.guiltySpace == kKernelSpace || j->space != q.guiltySpace)) {
                     want.push_back(f);
                 }
             }
             Fences ran;
             uint32_t end = 0u;
-            const Plan p = r.restart(retired, ran, end);
+            const Plan p = r.restart(retired, ran, end, 0u, hung);
             CHECK(p.complete && ran == want && end == r.issued);
             retired = p.firstFence();
             if (retired == r.issued) r.submit(0u);
@@ -286,7 +348,9 @@ int main() {
     testOnlyGuilty();
     testIdleRestart();
     testUnknownEntryReplaysNothing();
+    testSlowRingIsNotAHang();
     testNoRoom();
+    testOverwrittenEntries();
     testWrap();
     testRandom();
     testInject();

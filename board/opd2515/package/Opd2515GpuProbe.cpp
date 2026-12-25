@@ -2435,13 +2435,16 @@ volatile SharedStatLine *gStatLine = nullptr;
 volatile uint32_t gStatSeq = 0;
 
 // ---- Hang recovery state (gpuRecover) ----
+struct GpuSmmuFault {
+    uint32_t fsr, farHi, farLo, fsynr0;
+};
 struct GpuHangRegs {
     uint32_t issued, retired, guiltySpace;
     uint32_t gxOn;                       // 0: the CP and RBBM values below were not read
     uint32_t rptr, wptr, rbbm, rbbm1, int0, cpInt;
     uint32_t hwFault[2], pipeInt[2], protect[2], sqe[2];  // BR, BV
     uint32_t gmuInit, pwrClk, cxBusy, hfi, fenceSt, rscc;
-    uint32_t fsr, farHi, farLo, fsynr0;
+    GpuSmmuFault smmu;
 };
 struct GpuRecovery {
     volatile uint32_t on;                // kern.opd2515.gpu_recover, 0 at boot
@@ -2457,6 +2460,8 @@ struct GpuRecovery {
     opd2515_gpu_recovery::Plan plan;     // of the last restart
     volatile uint32_t *savedRing;        // the ring's words during a restart
     GpuHangRegs regs;                    // at the last hang
+    GpuSmmuFault fault;                  // the fault the watchdog cleared last while an entry was outstanding, fsr 0: none
+    uint32_t faultRetired;               // the retired fence at that time
 };
 GpuRecovery gRec = {};
 
@@ -3857,7 +3862,8 @@ bool coreUp(unsigned level) {
 }
 
 // Stops the 3D core. For a restart the bus must be seen to stop (the return value), GX on or off, and the SQE is stopped
-// before the bus is released, so that nothing is in flight when power goes.
+// before the bus is released, so that nothing is in flight when power goes. A restart whose bus does not stop ends here
+// with the halt still requested: memory accesses may be under way, and everything they need stays as it is.
 __attribute__((noinline))
 bool coreQuiesce(bool restart) {
     bool halted = false;
@@ -3873,9 +3879,10 @@ bool coreQuiesce(bool restart) {
         W_G(GBIF_HALT, kGbifArbHalt);
         halted = waitBits(gGpu + 4UL * GBIF_HALT_ACK, kGbifArbHalt, kGbifArbHalt, 100000) && halted;
         if (restart && gxOn) W_G(CP_SQE_CNTL, 0);
-        W_G(GBIF_HALT, 0);
+        if (!restart || halted) W_G(GBIF_HALT, 0);
         if (!restart) W_G(CP_SQE_CNTL, 0);
     }
+    if (restart && !halted) return false;
     if (__atomic_exchange_n(&gGpuLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
         if (gGpu && gmuReadable()) {
             W_G(GBIF_SCACHE_CNTL0, 0u);
@@ -4119,6 +4126,11 @@ static bool recStep(const char *step) {
     return true;
 }
 
+static GpuSmmuFault recReadFault() {
+    const vm_offset_t cb = gSmmu + smmuCb(0);
+    return {rd32(cb + kCbFsr), rd32(cb + kCbFar + 4), rd32(cb + kCbFar), rd32(cb + kCbFsynr0)};
+}
+
 // Reads what a hang leaves behind. CP and RBBM registers need GX, which is only certain while OOB_GPU is held.
 __attribute__((noinline))
 static void recReadRegs(uint32_t issued, uint32_t retired) {
@@ -4126,7 +4138,9 @@ static void recReadRegs(uint32_t issued, uint32_t retired) {
     bzero(&r, sizeof(r));
     r.issued = issued;
     r.retired = retired;
-    r.guiltySpace = gRec.plan.guiltySpace;
+    r.guiltySpace = kSpaceKernel;
+    // The watchdog clears a fault long before the hang counts as one.
+    if (gRec.faultRetired == retired) r.smmu = gRec.fault;
     if (!gmuReadable()) return;
     r.gmuInit = rdG(GMU_CM3_FW_INIT_RESULT);
     r.pwrClk  = rdG(GMU_PWR_CLK_STATUS);
@@ -4135,10 +4149,8 @@ static void recReadRegs(uint32_t issued, uint32_t retired) {
     r.fenceSt = rdG(GMU_AHB_FENCE_STATUS);
     r.rscc    = rdRscc(GPU_RSCC_RSC_STATUS0_DRV0);
     if (smmuReadable()) {
-        r.fsr    = rd32(gSmmu + smmuCb(0) + kCbFsr);
-        r.farHi  = rd32(gSmmu + smmuCb(0) + kCbFar + 4);
-        r.farLo  = rd32(gSmmu + smmuCb(0) + kCbFar);
-        r.fsynr0 = rd32(gSmmu + smmuCb(0) + kCbFsynr0);
+        const GpuSmmuFault now = recReadFault();
+        if ((now.fsr & kFsrAll) != 0u) r.smmu = now;
     }
     if (!gCoreOob || (rdG(GMU_PWR_CLK_STATUS) & 3u) != 0u) return;
     r.gxOn  = 1u;
@@ -4231,7 +4243,7 @@ static void recReleaseHold() {
 
 // The part under the locks. Returns false with gRec.step set when the GPU could not be brought back.
 __attribute__((noinline))
-static bool recRestartLocked(uint32_t issued, uint32_t retired) {
+static bool recRestartLocked(bool hang, uint32_t issued, uint32_t retired) {
     const bool prevQuiet = gWlogQuiet;
     gWlogQuiet = true;
     recStep("registers");
@@ -4241,9 +4253,7 @@ static bool recRestartLocked(uint32_t issued, uint32_t retired) {
         opd2515_gpu_recovery::Job &j = gRec.journal.jobs[i];
         if (j.space != kSpaceKernel && !(j.space < kMaxSpaces && gSpaces[j.space].used)) j.valid = false;
     }
-    opd2515_gpu_recovery::makePlan(gRec.plan, gRec.journal, retired, issued, kRingWords);
     recReadRegs(issued, retired);
-    for (uint32_t i = 0; i < kRingWords; ++i) gRec.savedRing[i] = gRingView[i];
 
     __atomic_store_n(&gGpuDcvsOn, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
@@ -4251,6 +4261,16 @@ static bool recRestartLocked(uint32_t issued, uint32_t retired) {
     __atomic_store_n(&gGpuBusyPct, 0u, __ATOMIC_RELEASE);
     recStep("bus halt");
     bool ok = coreQuiesce(true) && recPowerOff();
+
+    // The GPU runs until the bus stops, and what the halt held back is written when it is released. Only now is the
+    // fence final. Owners of buffers see the same value, so an entry it covers must not run again. A fence that moved
+    // means that the ring was slow and did not hang.
+    settle();
+    retired = gFenceView[kFenceOff / 4u];
+    opd2515_gpu_recovery::makePlan(gRec.plan, gRec.journal, retired, issued, kRingWords,
+                                   hang && retired == gRec.stall.fence);
+    gRec.regs.guiltySpace = gRec.plan.guiltySpace;
+    for (uint32_t i = 0; i < kRingWords; ++i) gRec.savedRing[i] = gRingView[i];
     if (ok) {
         // Below every fence to come, so that BR waits for BV again in what is replayed.
         gFenceView[kBvFenceOff / 4u] = retired;
@@ -4263,8 +4283,11 @@ static bool recRestartLocked(uint32_t issued, uint32_t retired) {
         if (gRec.plan.hang() && gRec.plan.guiltySpace < kMaxSpaces) gSpaces[gRec.plan.guiltySpace].health.hung();
         recStep("done");
     } else {
-        // The GPU may not reach memory any more: its owners get it back from here on.
-        coreSmmuOff();
+        // The SMMU keeps the core's streams and page tables: the GPU may still be on, and whether the SMMU stops or passes
+        // a stream without an SMR depends on sCR0.USFCFG. No fence counts as done from here on, so the memory of what is
+        // in the ring stays with it.
+        gRec.plan.dropped += gRec.plan.replayed;
+        gRec.plan.replayed = 0u;
     }
     gWlogQuiet = prevQuiet;
     return ok;
@@ -4291,7 +4314,7 @@ static void gpuRecover(bool hang) {
     if (go) {
         gRec.limit.note(t0);
         gRec.tries = gRec.tries + 1u;
-        ok = recRestartLocked(issued, retired);
+        ok = recRestartLocked(hang, issued, retired);
         gRec.lastMs = static_cast<uint32_t>(recNowMs() - t0);
         if (ok) {
             __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
@@ -4307,6 +4330,7 @@ static void gpuRecover(bool hang) {
     IOLockUnlock(gSubmitLock);
     if (ok) __atomic_store_n(&gHwClosed, 0u, __ATOMIC_SEQ_CST);
     gRec.stall = {};
+    gRec.fault = {};
     recWakeWaiters();
     sm8845_usbcon_printf("\r\n[gpu] recover: %s at \"%s\" in %u ms (fence %u of %u, space %d, replayed %u, dropped %u)\r\n",
                          !go ? "not needed" : ok ? "OK" : "FAILED, GPU off until the next boot",
@@ -4519,17 +4543,21 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t fsr = smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u;
                         if ((fsr & kFsrAll) && fsr != lastLoggedFsr) {
                             lastLoggedFsr = fsr;
+                            gRec.fault = recReadFault();
                             sm8845_usbcon_printf(
                                 "\r\n[gpu] CORE SMMU FAULT (live): fsr=0x%x far=0x%x%08x fsynr0=0x%x curSpace=%u\r\n",
-                                fsr, rd32(gSmmu + smmuCb(0) + kCbFar + 4),
-                                rd32(gSmmu + smmuCb(0) + kCbFar), rd32(gSmmu + smmuCb(0) + kCbFsynr0), gCurSpace);
+                                fsr, gRec.fault.farHi, gRec.fault.farLo, gRec.fault.fsynr0, gCurSpace);
+                            gRec.faultRetired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
+                            if (gRec.faultRetired == __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE)) gRec.fault = {};
                             wr32(gSmmu + smmuCb(0) + kCbFsr, fsr);
                         }
                         const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                         const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
-                        gRec.stall.note(issued, retired);
+                        uint64_t nowNs = 0ULL;
+                        absolutetime_to_nanoseconds(nowAbs, &nowNs);
+                        gRec.stall.note(nowNs / NSEC_PER_MSEC, issued, retired);
                         // A hang makes frequency votes fail, which turns the governor off; a restart turns it on again.
-                        if (gRec.stall.ticks == 0u) dcvsWanted = __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE);
+                        if (gRec.stall.moved) dcvsWanted = __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE);
                         if (gRec.stall.justStalled()) gpuReportStall(issued, retired, fsr);
                         if (gRec.stall.stalled() && __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) != 0u) {
                             if (gRec.limit.allow(recNowMs())) {
@@ -4641,6 +4669,10 @@ bool opd2515_gpu_agx_up(void) {
 int opd2515_gpu_space_create(uint32_t *space) {
     if (!opd2515_gpu_agx_up() || !space || !gSpaceLock || !gSpaces) return -1;
     IOLockLock(gSpaceLock);
+    if (!opd2515_gpu_agx_up()) {  // a restart that failed while this waited for the lock leaves the SMMU without clocks
+        IOLockUnlock(gSpaceLock);
+        return -1;
+    }
     int slot = -1;
     for (uint32_t i = 0; i < kMaxSpaces; ++i) {
         if (!gSpaces[i].used) { slot = static_cast<int>(i); break; }
@@ -4689,7 +4721,7 @@ int opd2515_gpu_space_create(uint32_t *space) {
 
     s.asid = 2u + static_cast<uint32_t>(slot);
     s.used = true;
-    (void)cb0TlbInvAsid(s.asid);
+    if (smmuReadable()) (void)cb0TlbInvAsid(s.asid);
     *space = static_cast<uint32_t>(slot);
     IOLockUnlock(gSpaceLock);
     return 0;
@@ -5190,7 +5222,7 @@ static size_t recFormatGmu(char *buf, size_t cap) {
     const GpuHangRegs &r = gRec.regs;
     const int n = snprintf(buf, cap,
         "gmu: init=0x%x pwr=0x%x busy=0x%x hfi=0x%x fence=0x%x rscc=0x%x\nsmmu: fsr=0x%x far=0x%x%08x fsynr0=0x%x\n",
-        r.gmuInit, r.pwrClk, r.cxBusy, r.hfi, r.fenceSt, r.rscc, r.fsr, r.farHi, r.farLo, r.fsynr0);
+        r.gmuInit, r.pwrClk, r.cxBusy, r.hfi, r.fenceSt, r.rscc, r.smmu.fsr, r.smmu.farHi, r.smmu.farLo, r.smmu.fsynr0);
     return n < 0 ? 0u : static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1u;
 }
 
