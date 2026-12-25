@@ -630,7 +630,66 @@ static void testConnectorStatusReplies() {
     }
 }
 
+// Expected: the ring of the console driver (0006-sm8845-dwc3-usb-cdc-console.patch: ECM_RING_SLOTS 32, one frame a round, a
+// round every millisecond) must not fill between two looks, and a conversation keeps its 4 ms.
+static void testNetPace() {
+    const uint32_t ringSlots = 32u;
+    // Switched off: 20 / 4 / 1 ms, asleep 250 / 200 / 1 ms, whatever happened before
+    NetPace o{};
+    for (uint64_t t = 0; t < 100000u; t += 7u) {
+        const uint64_t frames = t / 5000u;
+        CHECK(netStepMs(o, t, false, frames, false, false, false) == 20u);
+        CHECK(netStepMs(o, t, false, frames, false, true, false) == 250u);
+        CHECK(netStepMs(o, t, true, frames, false, false, false) == 4u);
+        CHECK(netStepMs(o, t, true, frames, false, true, false) == 200u);
+        CHECK(netStepMs(o, t, true, frames, true, false, false) == 1u);
+        CHECK(netStepMs(o, t, true, frames, true, true, false) == 1u);
+    }
+
+    NetPace p{};
+    uint64_t now = 5000u, frames = 0u;
+    auto step = [&](bool there, bool taken) { return netStepMs(p, now, there, frames, taken, false, true); };
+    // No cable for a minute: ten looks a second instead of fifty
+    uint32_t looks = 0u;
+    for (uint32_t t = 0; t < 60000u; ++looks) {
+        const uint32_t s = step(false, false);
+        t += s;
+        now += s;
+    }
+    CHECK(looks <= 600u);
+    // The host opens the interface: awake at once, even though nothing has come yet
+    CHECK(step(true, false) == 4u);
+    // Frames keep it at 1 ms, the gap after them at 4 ms for a second
+    now += 4u; ++frames;
+    CHECK(step(true, true) == 1u);
+    now += 999u;
+    CHECK(step(true, false) == 4u);
+    now += 1u;
+    CHECK(step(true, false) == 16u);
+    // Quiet: a burst that starts right after a look fits into the ring twice
+    looks = 0u;
+    for (uint32_t t = 0; t < 10000u; ++looks) {
+        const uint32_t s = step(true, false);
+        CHECK(s * 2u <= ringSlots);
+        t += s;
+        now += s;
+    }
+    CHECK(looks <= 700u);
+    // A frame that goes out ends the pause as well
+    ++frames;
+    CHECK(step(true, false) == 4u);
+    // Cable out and in again: not the quiet step from before
+    now += 10000u;
+    CHECK(step(false, false) == 100u);
+    now += 100u;
+    CHECK(step(true, false) == 4u);
+    // Asleep it waits as long as with the switch off
+    CHECK(netStepMs(p, now + 5000u, true, frames, false, true, true) == 200u);
+    CHECK(netStepMs(p, now + 5000u, false, frames, false, true, true) == 250u);
+}
+
 int main() {
+    testNetPace();
     testConnectorStatusReplies();
     testRepeaterTables();
     testUcsiWireAndStockVectors();
@@ -641,6 +700,6 @@ int main() {
     testSmmuPlanAndTable();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (9/9 suites)\n");
+    std::printf("usb_host_test: ALL PASS (10/10 suites)\n");
     return 0;
 }

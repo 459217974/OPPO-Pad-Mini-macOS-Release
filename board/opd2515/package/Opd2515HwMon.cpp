@@ -112,6 +112,7 @@ int      opd2515_wifi_get_link_quality(void);
 void     opd2515_wifi_set_link_quality(int on);
 int      opd2515_bt_get_le_reset(void);
 void     opd2515_bt_set_le_reset(int on);
+extern volatile uint32_t opd2515_usbnet_lazy;
 
 void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
                               uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
@@ -201,7 +202,7 @@ static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
 static struct sysctl_oid       gOidWifiAutoRejoin = {};
-static struct sysctl_oid       gOidWifiLinkQuality = {}, gOidBtLeReset = {};
+static struct sysctl_oid       gOidWifiLinkQuality = {}, gOidBtLeReset = {}, gOidUsbNetLazy = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -956,6 +957,10 @@ static int sysctlBtLeReset(struct sysctl_oid *, void *, int, struct sysctl_req *
     return sysctlSwitch(req, opd2515_bt_get_le_reset(), opd2515_bt_set_le_reset);
 }
 
+static int sysctlUsbNetLazy(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlSwitch(req, static_cast<int>(opd2515_usbnet_lazy), [](int on) { opd2515_usbnet_lazy = static_cast<uint32_t>(on); });
+}
+
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1309,6 +1314,7 @@ static void registerSysctls() {
     regChild(&gOidWifiAutoRejoin, "wifi_auto_rejoin", kRwIntRoot, sysctlWifiAutoRejoin, "I", "Join again when the AP disowns us (0/1)");
     regChild(&gOidWifiLinkQuality, "wifi_link_quality", kRwIntRoot, sysctlWifiLinkQuality, "I", "Report en0's link quality to macOS (0/1)");
     regChild(&gOidBtLeReset,   "bt_le_reset",  kRwIntRoot, sysctlBtLeReset,   "I", "Reset a Bluetooth chip that refuses all legacy LE commands (0/1)");
+    regChild(&gOidUsbNetLazy,  "usbnet_lazy",  kRwIntRoot, sysctlUsbNetLazy,  "I", "en1 looks for frames less often without traffic (0/1)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
