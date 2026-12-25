@@ -46,6 +46,10 @@ static void test_smmu_fsr_rules() {
     CHECK(opd_smmu_fsr_is_fault(0x2u), "0x2 is fault");
     CHECK(opd_smmu_cb_fsr_is_fault(0, 0x400u), "CB0 0x400 is fault");
     CHECK(!opd_smmu_cb_fsr_is_fault(0, 0u), "CB0 0 is clean");
+    CHECK(opd_ufs_health(0u, 0u, 0u) == OPD_SUBSYS_HEALTH_OK, "storage without errors");
+    CHECK(opd_ufs_health(0u, 0u, 3u) == OPD_SUBSYS_HEALTH_WARN, "storage with errors that writes survived");
+    CHECK(opd_ufs_health(1u, 0u, 1u) == OPD_SUBSYS_HEALTH_FAULT, "stopped writes are a fault");
+    CHECK(opd_ufs_health(0u, 1u, 0u) == OPD_SUBSYS_HEALTH_FAULT, "a dead controller is a fault");
     CHECK(!opd_smmu_cb_fsr_is_fault(3, 0x400u), "CB3 0x400 is clean");
     CHECK(!opd_smmu_cb_fsr_is_fault(78, 0x400u), "CB78 0x400 is clean");
     CHECK(opd_smmu_cb_fsr_is_fault(78, 0x402u), "CB78 0x402 is fault");

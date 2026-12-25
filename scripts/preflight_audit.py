@@ -1256,6 +1256,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    latch_test = ROOT / "tests/test_ram_block_latch.py"
+    if run_portable and latch_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ram_block_latch",
+                latch_test,
+                [ROOT / "tests/ram_block_latch_host_test.cpp", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 PKG_DIR / "Opd2515RamLatch.h", *sorted((ROOT / "work/UniXNU/drivers/RamBlock").glob("*.[ch]*"))],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [

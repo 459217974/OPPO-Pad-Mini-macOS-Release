@@ -28,6 +28,95 @@ extern "C" {
 #define OPD_UFS_ESP_MIN_BLOCKS  65536u                      /* 256 MiB / 4 KiB */
 #define OPD_UFS_ESP_MAX_BLOCKS  262144u                     /* 1 GiB / 4 KiB */
 #define OPD_UFS_ESP_MAX_LEASE_S 180u                        /* max RW lease duration (seconds) */
+#define OPD_UFS_READ_TIMEOUT_US  30000000ULL                /* a device that pauses may hold reads up as long as writes */
+#define OPD_UFS_WRITE_TIMEOUT_US 30000000ULL
+#define OPD_UFS_SYNC_TIMEOUT_US  60000000ULL
+#define OPD_UFS_DEAD_STALLS      4u                         /* stalls with a timeout before the controller is given up */
+#define OPD_UFS_SLOW_US          1000000u                   /* a command slower than this is counted */
+#define OPD_UFS_RETRY_MAX        5u                         /* repeats after BUSY / TASK SET FULL */
+#define OPD_UFS_INJECT_MAX       2u                         /* test BUSY answers per request, below OPD_UFS_RETRY_MAX */
+#define OPD_UFS_LOG_BURST        8u
+#define OPD_UFS_LOG_GAP_US       10000000ULL
+#define OPD_UFS_FAILURES         32u                        /* records per ring, above the 16 requests NativeRamBlock runs at once */
+#define OPD_UFS_UPIU_RESPONSE    0x21u
+#define OPD_UFS_SCSI_SYNC10      0x35u
+#define OPD_UFS_SENSE_UA         0x06u                      /* UNIT ATTENTION */
+#define OPD_UFS_SCSI_CHECK       0x02u
+#define OPD_UFS_SCSI_BUSY        0x08u
+#define OPD_UFS_SCSI_TSF         0x28u                      /* TASK SET FULL */
+
+enum {
+    OPD_UFS_OP_READ = 0,
+    OPD_UFS_OP_WRITE,
+    OPD_UFS_OP_SYNC
+};
+
+/* How a command ended. Up to OPD_UFS_END_NO_SLOT the device has not run it. */
+enum {
+    OPD_UFS_END_OK = 0,
+    OPD_UFS_END_DEAD,       /* the driver stopped using the controller */
+    OPD_UFS_END_NOT_READY,
+    OPD_UFS_END_REFUSED,    /* by the whitelist or a window check */
+    OPD_UFS_END_CACHE_LOST, /* the device may have dropped cached Data writes; also ends a SYNC that the device reported good */
+    OPD_UFS_END_NO_SLOT,    /* every slot the command may use is out of service after a timeout */
+    OPD_UFS_END_TIMEOUT,
+    OPD_UFS_END_OCS,        /* controller error */
+    OPD_UFS_END_STATUS      /* UPIU response or SCSI status */
+};
+
+typedef struct {
+    uint8_t  end;           /* OPD_UFS_END_* */
+    uint8_t  ocs;
+    uint8_t  trans;         /* transaction type of the answer */
+    uint8_t  response;
+    uint8_t  scsi;
+    uint8_t  sense_key;
+    uint8_t  asc;
+    uint8_t  ascq;
+    uint8_t  deferred;      /* the sense data is about an earlier command */
+    uint32_t us;            /* doorbell to completion */
+} OpdUfsResult;
+
+/* Each field is updated on its own with atomic operations. */
+typedef struct {
+    uint32_t write_max_us;
+    uint32_t sync_max_us;
+    uint32_t write_slow;
+    uint32_t sync_slow;
+    uint32_t retries;
+    uint32_t failures;
+    uint32_t injected;
+    uint32_t inject_pending;
+    uint32_t timeouts;      /* filled in by the reader of the statistics, like dead */
+    uint32_t dead;
+    uint32_t cache_lost;
+} OpdUfsIoStats;
+
+/* A read, write or SYNC that failed for good. */
+typedef struct {
+    const void *owner;      /* the thread; compared only, never dereferenced */
+    uint64_t when;          /* mach_absolute_time */
+    uint64_t lba;
+    uint32_t blocks;
+    uint32_t total_ms;      /* all tries and the pauses between them */
+    uint32_t tries;         /* 0: refused before any command */
+    uint8_t  op;            /* OPD_UFS_OP_* */
+    OpdUfsResult res;
+} OpdUfsFailure;
+
+typedef struct {
+    OpdUfsFailure e[OPD_UFS_FAILURES];
+    uint32_t count;
+} OpdUfsFailRing;
+
+/* Writes and SYNCs, reads the device failed, and reads that were never sent do not push each other out. */
+enum { OPD_UFS_RING_WRITE = 0, OPD_UFS_RING_READ, OPD_UFS_RING_READ_UNSENT, OPD_UFS_RINGS };
+
+typedef struct {
+    uint32_t burst;
+    uint32_t suppressed;
+    uint64_t last_us;
+} OpdUfsLogLimit;
 
 typedef struct {
     bool     data_win_set;
@@ -55,6 +144,8 @@ typedef struct {
     uint64_t total_irq_reaps;
     uint64_t total_poll_reaps;
     uint64_t total_timeouts;
+    uint64_t last_stall_us;
+    uint32_t total_stalls;
 } OpdUfsQueueState;
 
 static inline uint32_t opd_ufs_be32(const uint8_t *p) {
@@ -298,6 +389,8 @@ static inline void opd_ufs_q_init(OpdUfsQueueState *st, uint32_t max_slots) {
     st->total_irq_reaps = 0u;
     st->total_poll_reaps = 0u;
     st->total_timeouts = 0u;
+    st->last_stall_us = 0u;
+    st->total_stalls = 0u;
 }
 
 static inline uint32_t opd_ufs_q_valid_mask(const OpdUfsQueueState *st) {
@@ -389,6 +482,187 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
     st->in_flight_mask &= ~bit;
     st->done_mask &= ~bit;
     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
+}
+
+// Whether waiting for a slot can end. A timed-out slot stays out of service, so waiting for that slot alone, or with every
+// slot timed out, would never end.
+static inline bool opd_ufs_q_can_alloc(const OpdUfsQueueState *st, bool slot0_only) {
+    uint32_t usable;
+    if (!st) return false;
+    usable = opd_ufs_q_valid_mask(st) & ~st->err_mask;
+    if (slot0_only) usable &= 1u;
+    return usable != 0u;
+}
+
+// Counts the stall behind a timed-out command. Commands that were already waiting when the last counted one timed out met the
+// same stall and are not counted again. True when the controller has to be given up: after OPD_UFS_DEAD_STALLS stalls, or
+// with no slot left.
+static inline bool opd_ufs_q_count_stall(OpdUfsQueueState *st, uint64_t sent_us, uint64_t now_us) {
+    if (st->total_stalls == 0u || sent_us > st->last_stall_us) {
+        st->total_stalls++;
+        st->last_stall_us = now_us;
+    }
+    return st->total_stalls >= OPD_UFS_DEAD_STALLS || !opd_ufs_q_can_alloc(st, false);
+}
+
+// Slots whose command the device has finished but whose owner has not read the answer yet.
+static inline uint32_t opd_ufs_q_answered(const OpdUfsQueueState *st, uint32_t hw_dbr) {
+    return st->alloc_mask & (st->done_mask | (st->in_flight_mask & ~hw_dbr));
+}
+
+static inline const char *opd_ufs_op_name(uint8_t op) {
+    return op == OPD_UFS_OP_WRITE ? "write" : (op == OPD_UFS_OP_SYNC ? "sync" : "read");
+}
+
+static inline const char *opd_ufs_end_name(uint8_t end) {
+    switch (end) {
+    case OPD_UFS_END_OK:        return "ok";
+    case OPD_UFS_END_DEAD:      return "dead";
+    case OPD_UFS_END_NOT_READY: return "not-ready";
+    case OPD_UFS_END_REFUSED:   return "refused";
+    case OPD_UFS_END_CACHE_LOST: return "cache-lost";
+    case OPD_UFS_END_NO_SLOT:   return "no-slot";
+    case OPD_UFS_END_TIMEOUT:   return "timeout";
+    case OPD_UFS_END_OCS:       return "ocs";
+    default:                    return "status";
+    }
+}
+
+// Sorts a completed SCSI command from its OCS and Response UPIU. The time in `r` is left alone. The UPIU says nothing when
+// the controller reports an error. Without a Response UPIU nothing confirms the command, so it failed. Sense data (fixed
+// format) starts at byte 34, after its length.
+static inline void opd_ufs_classify(uint8_t ocs, const uint8_t resp[64], OpdUfsResult *r) {
+    r->end = OPD_UFS_END_OK;
+    r->ocs = ocs;
+    r->trans = r->response = r->scsi = 0u;
+    r->sense_key = r->asc = r->ascq = r->deferred = 0u;
+    if (ocs != 0u) {
+        r->end = OPD_UFS_END_OCS;
+        return;
+    }
+    r->trans = resp[0];
+    r->response = resp[6];
+    r->scsi = resp[7];
+    if (r->trans == OPD_UFS_UPIU_RESPONSE && r->response == 0u && r->scsi == 0u) {
+        return;
+    }
+    r->end = OPD_UFS_END_STATUS;
+    if (r->trans == OPD_UFS_UPIU_RESPONSE && r->scsi == OPD_UFS_SCSI_CHECK && (((uint32_t)resp[32] << 8) | resp[33]) >= 14u &&
+        (resp[34] & 0x7eu) == 0x70u) {
+        r->sense_key = resp[36] & 0x0fu;
+        r->asc = resp[46];
+        r->ascq = resp[47];
+        r->deferred = resp[34] & 1u;
+    }
+}
+
+// The device did not take the command, so sending it again cannot repeat or reorder anything. Every other failure is final:
+// a UNIT ATTENTION may mean that a reset dropped cached writes, and a timed-out command may still run in the device.
+static inline bool opd_ufs_is_busy(const OpdUfsResult *r) {
+    return r->end == OPD_UFS_END_STATUS && r->trans == OPD_UFS_UPIU_RESPONSE && r->response == 0u &&
+           (r->scsi == OPD_UFS_SCSI_BUSY || r->scsi == OPD_UFS_SCSI_TSF);
+}
+
+// Whether this answer means that writes the device had already accepted may be gone. Data, the system volume and the ESP share
+// the cache of LUN 0. A UNIT ATTENTION (such as a reset) or a deferred error goes to whichever command comes next, once. A
+// SYNC that the device took and failed leaves the cache in doubt for every writer.
+static inline bool opd_ufs_loses_cache(uint8_t lun, uint8_t opcode, const OpdUfsResult *r) {
+    if (lun != 0u) return false;
+    if (r->end == OPD_UFS_END_STATUS && (r->sense_key == OPD_UFS_SENSE_UA || r->deferred != 0u)) return true;
+    return opcode == OPD_UFS_SCSI_SYNC10 && r->end >= OPD_UFS_END_TIMEOUT && !opd_ufs_is_busy(r);
+}
+
+static inline uint32_t opd_ufs_fail_ring(const OpdUfsFailure *f) {
+    if (f->op != OPD_UFS_OP_READ) return OPD_UFS_RING_WRITE;
+    return f->tries != 0u ? OPD_UFS_RING_READ : OPD_UFS_RING_READ_UNSENT;
+}
+
+// The caller serializes the calls for these two.
+static inline void opd_ufs_fail_add(OpdUfsFailRing rings[OPD_UFS_RINGS], const OpdUfsFailure *f) {
+    OpdUfsFailRing *q = &rings[opd_ufs_fail_ring(f)];
+    q->e[q->count % OPD_UFS_FAILURES] = *f;
+    q->count++;
+}
+
+// The newest failure, or with `owner` the newest one of that thread since `since`. Without `owner`, a read that was never
+// sent counts only when there is nothing else.
+static inline bool opd_ufs_fail_find(const OpdUfsFailRing rings[OPD_UFS_RINGS], const void *owner, uint64_t since,
+                                     OpdUfsFailure *out) {
+    const OpdUfsFailure *best = 0;
+    uint32_t k, i;
+    for (k = 0u; k < OPD_UFS_RINGS; ++k) {
+        const OpdUfsFailRing *q = &rings[k];
+        if (owner == 0 && k == OPD_UFS_RING_READ_UNSENT && best != 0) break;
+        for (i = 1u; i <= OPD_UFS_FAILURES && i <= q->count; ++i) {
+            const OpdUfsFailure *f = &q->e[(q->count - i) % OPD_UFS_FAILURES];
+            if (owner != 0 && (f->owner != owner || f->when < since)) continue;
+            if (best == 0 || f->when > best->when) best = f;
+            break;
+        }
+    }
+    if (best == 0) return false;
+    *out = *best;
+    return true;
+}
+
+// The pause in ms before the command is sent again, or 0 when `r` is final. `used` counts the repeats of this command.
+// A test answer does not use one up, so a test cannot make a command fail.
+static inline uint32_t opd_ufs_retry_next(uint32_t *used, const OpdUfsResult *r, bool injected) {
+    static const uint8_t kDelayMs[OPD_UFS_RETRY_MAX] = { 10u, 20u, 50u, 100u, 200u };
+    if (!opd_ufs_is_busy(r)) return 0u;
+    if (injected) return kDelayMs[0];
+    if (*used >= OPD_UFS_RETRY_MAX) return 0u;
+    return kDelayMs[(*used)++];
+}
+
+static inline bool opd_ufs_inject_set(OpdUfsIoStats *st, uint32_t n) {
+    if (n > OPD_UFS_INJECT_MAX) return false;
+    __atomic_store_n(&st->inject_pending, n, __ATOMIC_RELEASE);
+    return true;
+}
+
+// Takes one pending test answer and fills it in as a BUSY from the device.
+static inline bool opd_ufs_inject_take(OpdUfsIoStats *st, OpdUfsResult *r) {
+    static const OpdUfsResult kBusy = {
+        OPD_UFS_END_STATUS, 0u, OPD_UFS_UPIU_RESPONSE, 0u, OPD_UFS_SCSI_BUSY, 0u, 0u, 0u, 0u, 0u
+    };
+    uint32_t v = __atomic_load_n(&st->inject_pending, __ATOMIC_ACQUIRE);
+    while (v != 0u) {
+        if (__atomic_compare_exchange_n(&st->inject_pending, &v, v - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&st->injected, 1u, __ATOMIC_RELAXED);
+            *r = kBusy;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void opd_ufs_stat_time(OpdUfsIoStats *st, uint8_t op, uint32_t us) {
+    uint32_t *max = op == OPD_UFS_OP_WRITE ? &st->write_max_us : &st->sync_max_us;
+    uint32_t cur;
+    if (op == OPD_UFS_OP_READ) return;
+    cur = __atomic_load_n(max, __ATOMIC_RELAXED);
+    while (us > cur &&
+           !__atomic_compare_exchange_n(max, &cur, us, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    if (us > OPD_UFS_SLOW_US) {
+        __atomic_fetch_add(op == OPD_UFS_OP_WRITE ? &st->write_slow : &st->sync_slow, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+// Limits the failure lines: a burst, then one per gap. `suppressed` receives the lines dropped since the last one. The
+// caller serializes the calls.
+static inline bool opd_ufs_log_allow(OpdUfsLogLimit *l, uint64_t now_us, uint32_t *suppressed) {
+    if (l->burst < OPD_UFS_LOG_BURST) {
+        l->burst++;
+    } else if (now_us - l->last_us < OPD_UFS_LOG_GAP_US) {
+        l->suppressed++;
+        return false;
+    }
+    l->last_us = now_us;
+    *suppressed = l->suppressed;
+    l->suppressed = 0u;
+    return true;
 }
 
 #ifdef __cplusplus

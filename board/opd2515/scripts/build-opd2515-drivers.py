@@ -3064,7 +3064,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 ram_block_orig = (ROOT / 'drivers/RamBlock/NativeRamBlock.cpp').read_text()
 ram_block_patches = [
     ('#include "SparseDisk.h"',
-     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"'),
+     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"\n#include "Opd2515RamLatch.h"'),
     ('  SeedDisk big = {};',
      '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;'),
     ('              if (!self->sparse.pages[i]) {\n'
@@ -3099,12 +3099,64 @@ ram_block_patches = [
      '  }\n'
      '  pagePool.release();\n'
      '  if(false){'),
+    # The first failure that stops the writes of the Data disk is logged with the UFS command behind it.
+    ('volatile uint32_t native_data_write_back = 0;\n',
+     'volatile uint32_t native_data_write_back = 0;\n'
+     'volatile uint32_t native_data_write_latched = 0;   // 1: a store write or flush failed, every later write fails until a restart\n'
+     'void sm8845_usbcon_printf(const char *, ...);\n'
+     'int sm8845_ufs_failure_text(uint64_t since, char *, size_t);\n'),
+    ('  struct StoreOps {\n'
+     '    bool cached = false;\n',
+     '  struct StoreOps {\n'
+     '    bool cached = false;\n'
+     '    Opd2515StoreFault fault;\n'),
+    ('return native_ufs_store_read(b, n, d); }',
+     'return fault.note(native_ufs_store_read(b, n, d) != 0, Opd2515StoreFault::kRead, b, n); }'),
+    ('{ return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }',
+     '{ return fault.note((cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s)) != 0, Opd2515StoreFault::kWrite, b, n); }'),
+    ('    bool sync() { return native_ufs_store_sync(); }\n'
+     '  };\n',
+     '    bool sync() { return fault.note(native_ufs_store_sync() != 0, Opd2515StoreFault::kSync, 0, 0); }\n'
+     '  };\n'
+     '  // Stops all further writes. Only the first caller logs: the entry, the store block and the UFS failure of this thread since `since`.\n'
+     '  __attribute__((noinline)) void latchWrites(bool flush, const StoreOps &store, uint64_t since) {\n'
+     '    if (!opd2515_write_latch(&directFailed)) return;\n'
+     '    __atomic_store_n(&native_data_write_latched, 1u, __ATOMIC_RELEASE);\n'
+     '    char why[176];\n'
+     '    sm8845_ufs_failure_text(since, why, sizeof(why));\n'
+     '    sm8845_usbcon_printf("[data] WRITE LATCH by=%s blk=%llu cnt=%u ufs=\\"%s\\": writes fail until a restart\\r\\n",\n'
+     '                         store.fault.entry(flush), (unsigned long long) store.fault.block, store.fault.count, why);\n'
+     '  }\n'),
+    ('      if (!ok) {\n'
+     '        __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
+     '      if (!ok) {\n'
+     '        latchWrites(true, store, t0);\n'),
+    ('    if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
+     '    if (write) latchWrites(false, store, t0);\n'),
+    # A timed-out write may still run in the device, so a write that waited for its pages must not be sent after it.
+    ('  *waited += mach_absolute_time() - t0;\n',
+     '  *waited += mach_absolute_time() - t0;\n'
+     '  // The writes may have stopped while this one waited. The failed write stops them before it gives its pages back.\n'
+     '  if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) {\n'
+     '    IORWLockUnlock(flushRw);\n'
+     '    giveRange(first, last);\n'
+     '    giveStage(buf);\n'
+     '    return kIOReturnIOError;\n'
+     '  }\n'),
+    # The same for a bitmap block, which writes to different pages share (write through sends it from commitRun).
+    ('      IOLockLock(disk->bitLock);\n'
+     '      const bool ok = disk->overlay.commitRun(store, index, count);\n',
+     '      IOLockLock(disk->bitLock);\n'
+     '      const uint64_t t0 = mach_absolute_time();\n'
+     '      const bool ok = !__atomic_load_n(&disk->directFailed, __ATOMIC_ACQUIRE) && disk->overlay.commitRun(store, index, count);\n'
+     '      if (!ok) disk->latchWrites(false, store, t0);\n'),
 ]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
-    assert old in ram_block_patched, f'NativeRamBlock RamPagePool patch anchor missing: {old[:60]!r}'
+    assert old in ram_block_patched, f'NativeRamBlock patch anchor missing: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
+assert '__atomic_store_n(&directFailed' not in ram_block_patched, 'NativeRamBlock.cpp stops its writes without logging it'
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
 compile_cpp(ram_block_src, STOR_OUT / 'NativeRamBlock.o',
@@ -3253,6 +3305,8 @@ sources = [
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
     ram_block_src,
+    KITS / 'Opd2515RamLatch.h',
+    KITS / 'Opd2515UfsQueue.h',
     vr_src,
     vr_xnu_src,
     legacy_probe,
