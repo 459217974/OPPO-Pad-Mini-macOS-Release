@@ -417,7 +417,8 @@ struct Session {
     struct FrameTime { int64_t frame = -1, ptsUs = -1; uint32_t sequence = 0; } frameTimes[FrameTimes];
     uint32_t givenCount = 0;
     // AV1's frames without an answer (av1Unanswered): when a picture last came or, with none waiting before it, a frame was
-    // given; the verdicts since pictures last came steadily, kept across device sessions; the pictures since the last verdict.
+    // given; the verdicts since pictures last came steadily, kept when the device session is started again (resumeSession); the
+    // pictures since the last verdict.
     uint64_t av1QuietSince = 0;
     unsigned av1Stalls = 0, av1Pictures = 0;
     int64_t lastShownUs = INT64_MIN;
@@ -3113,8 +3114,13 @@ void resumeSession(Session *s) {
     // The same stream: the layers kept stay as they were (frames above them were never given, and nothing can refer to them).
     const int64_t minStepUs = s->minStepUs, lastInputUs = s->lastInputUs;
     const unsigned steps = s->steps;
+    // And an AV1 stream that stalled the device is let go at the first stall again, till pictures come steadily.
+    const unsigned av1Stalls = s->av1Stalls;
     const int error = startSession(s, s->startMessage, s->startSize, false);
     if (error) failed(90, error);
+    IOLockLock(s->lock);   // the new worker reads it
+    s->av1Stalls = av1Stalls;
+    IOLockUnlock(s->lock);
     s->minStepUs = minStepUs;
     s->lastInputUs = lastInputUs;
     s->steps = steps;
