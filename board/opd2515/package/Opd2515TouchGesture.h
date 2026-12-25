@@ -30,7 +30,7 @@ constexpr uint8_t  kTouchCtrlVersion   = 2u;
 
 // TouchControlPacket flagsLo bitmask (buf[3], maps 1:1 to macOS System Settings -> Trackpad)
 constexpr uint8_t kCtrlFlagNaturalScroll     = 1u << 0; // -g com.apple.swipescrolldirection
-constexpr uint8_t kCtrlFlagTapToClick        = 1u << 1; // com.apple.AppleMultitouchTrackpad Clicking
+constexpr uint8_t kCtrlFlagTapToClick        = 1u << 1; // always sent as 1 and never read: a tap is the only left click the panel has
 constexpr uint8_t kCtrlFlagTwoFingerRClick   = 1u << 2; // com.apple.AppleMultitouchTrackpad TrackpadRightClick
 constexpr uint8_t kCtrlFlagTapDrag           = 1u << 3; // com.apple.AppleMultitouchTrackpad Dragging
 constexpr uint8_t kCtrlFlagInertiaScroll     = 1u << 4; // com.apple.AppleMultitouchTrackpad TrackpadMomentumScroll
@@ -191,7 +191,6 @@ struct GestureConfig {
     bool     naturalScroll;       // true = macOS natural direction
     bool     enableThreeFinger;   // true = master enable for 3-finger trackpad swipes
     bool     enableEdgeFilter;    // true = L/R edge palm rejection
-    bool     enableTapToClick;        // Clicking
     bool     enableTwoFingerRightClick;// TrackpadRightClick
     bool     enableTapDrag;           // Dragging (double-tap-and-hold)
     bool     enableInertiaScroll;     // TrackpadMomentumScroll
@@ -243,7 +242,6 @@ inline GestureConfig defaultGestureConfig() {
     c.naturalScroll             = true;
     c.enableThreeFinger         = true;
     c.enableEdgeFilter          = true;
-    c.enableTapToClick          = true;
     c.enableTwoFingerRightClick = true;
     c.enableTapDrag             = true;
     c.enableInertiaScroll       = true;
@@ -399,9 +397,8 @@ inline void encodeTouchControlReport(
     out[1] = kTouchCtrlVersion;
     out[2] = static_cast<uint8_t>(mode & 0xffu);
 
-    uint8_t fl = 0;
+    uint8_t fl = kCtrlFlagTapToClick;
     if (cfg.naturalScroll)             fl |= kCtrlFlagNaturalScroll;
-    if (cfg.enableTapToClick)          fl |= kCtrlFlagTapToClick;
     if (cfg.enableTwoFingerRightClick) fl |= kCtrlFlagTwoFingerRClick;
     if (cfg.enableTapDrag)             fl |= kCtrlFlagTapDrag;
     if (cfg.enableInertiaScroll)       fl |= kCtrlFlagInertiaScroll;
@@ -492,7 +489,6 @@ inline bool decodeTouchControlReport(
         const uint8_t fl = in[3];
         const uint8_t fh = in[4];
         out.cfg.naturalScroll             = (fl & kCtrlFlagNaturalScroll) != 0u;
-        out.cfg.enableTapToClick          = (fl & kCtrlFlagTapToClick) != 0u;
         out.cfg.enableTwoFingerRightClick = (fl & kCtrlFlagTwoFingerRClick) != 0u;
         out.cfg.enableTapDrag             = (fl & kCtrlFlagTapDrag) != 0u;
         out.cfg.enableInertiaScroll       = (fl & kCtrlFlagInertiaScroll) != 0u;
@@ -1742,7 +1738,8 @@ inline GestureOutput processGestureFrame(
                     g.pulseReleaseMs = nowMs + 24u;
                     g.stats.rclicks++;
                     buttonChanged = true;
-                } else if (g.cfg.enableTapToClick) {
+                } else {
+                    // No setting turns this off: the panel has no button to press instead.
                     g.pulseButton = 0x01u;
                     g.pulseReleaseMs = nowMs + 24u;
                     g.lastTapUpMs = nowMs;
