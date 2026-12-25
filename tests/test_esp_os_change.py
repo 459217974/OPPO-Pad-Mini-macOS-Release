@@ -56,7 +56,8 @@ class OsChangeTests(unittest.TestCase):
         status, text = self.first()
         self.assertEqual(status, 0, text)
         config, stable, new = self.entries()
-        self.assertEqual(config["boot"], {**tomllib.loads(OLD)["boot"], "default": "macos-next"})
+        self.assertEqual(config["boot"], {**tomllib.loads(OLD)["boot"], "default": "macos-next",
+                                          "fallback": "macos-next"})
         self.assertEqual(new["args"], "cpus=8 -v vsync=60 mine=1 new=1 boot-guard-timeout=600")
         self.assertIn("27.3.1 (build)", new["title"])
         self.assertEqual(stable, tomllib.loads(OLD)["entry"][0])

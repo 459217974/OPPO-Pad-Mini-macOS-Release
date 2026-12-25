@@ -396,7 +396,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
 
 ### 8.1 先了解
 
-- **Stable 不可用**：`unixnu` 分区只能放一份系统盘，内核只接受与它配套的那一份。写入 27.3.1 系统盘后，Stable 里的旧内核不能启动。Next 连续两次没有启动成功时，Boot Guard 仍会切换到 Stable，这时要在菜单里手动选 Next，或回到原厂 Android 按 8.5 节回退。
+- **Stable 不可用**：`unixnu` 分区只能放一份系统盘，内核只接受与它配套的那一份。写入 27.3.1 系统盘后，Stable 里的旧内核不能启动。8.3 生成的配置把 `fallback` 也设为 `macos-next`，收尾之前 Boot Guard 不会切换启动项，也不会限时重启；Next 启动不了时，回到原厂 Android 按 8.5 节回退。
 - **首次启动时限**：平时 120 秒内没有进入桌面，内核会强制重启。首次启动可能要迁移数据，所以把时限放宽到 600 秒（上限）。实际需要多久没有测量过。
 - **严禁使用 `--init-data`**，它会清空数据。也不要替换启动分区里的 `scratch-data.img`，数据区与它绑定，换掉后数据卷不能挂载。
 - 所有写入都在原厂 Android（Root ADB）下进行。`scripts/android_partition.py` 不带 `--write` 时只读取和比较；写入要用 `--confirm-partition` 和 `--confirm-bytes` 写明目标分区和容量。
@@ -439,7 +439,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
      --os-change first-boot --os-label "27.3.1 (26C91)" \
      --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
    ```
-   脚本把 `default` 改成 `macos-next`，加上 `boot-guard-timeout=600`，保留平板现有的启动参数，并列出与新镜像的每一处差异。逐项看一遍：不要的用 `--drop-arg <名称>` 去掉，要改用新镜像的值就加 `--image-arg <名称>`。例如 `ca-free-wakeup=1` 会让非 120 Hz 的刷新率掉帧，新镜像里没有它，可以加 `--drop-arg ca-free-wakeup`。参数总长超过 1000 字符时脚本会停止。
+   脚本把 `default` 和 `fallback` 改成 `macos-next`，加上 `boot-guard-timeout=600`，保留平板现有的启动参数，并列出与新镜像的每一处差异。逐项看一遍：不要的用 `--drop-arg <名称>` 去掉，要改用新镜像的值就加 `--image-arg <名称>`。例如 `ca-free-wakeup=1` 会让非 120 Hz 的刷新率掉帧，新镜像里没有它，可以加 `--drop-arg ca-free-wakeup`。参数总长超过 1000 字符时脚本会停止。
 2. 把 Next 的 5 个文件和 `unixnu.toml` 写入启动分区。Stable 的文件和 `scratch-data.img` 不动：
    ```bash
    cat > esp-stage/install-next.sh <<'EOF'
@@ -486,7 +486,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
      --os-change finish --os-label "27.3.1 (26C91)" \
      --existing-toml esp-backup/unixnu.toml.next --out esp-stage/stable
    ```
-   这会恢复 120 秒时限和默认启动 Stable。再按 8.3 第 2 步写入，把脚本和命令里的 `next` 全部换成 `stable`。
+   这会恢复 120 秒时限，`default` 和 `fallback` 都改回 `macos-stable`。再按 8.3 第 2 步写入，把脚本和命令里的 `next` 全部换成 `stable`。
 
 ### 8.5 回退：三样必须全部恢复
 

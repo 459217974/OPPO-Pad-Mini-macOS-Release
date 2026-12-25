@@ -444,6 +444,9 @@ def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> 
     check_args(merged)
     default = "macos-next" if first else "macos-stable"
     changes = {("boot", "default"): default}
+    if "fallback" in boot:
+        # Boot Guard neither changes the entry nor limits the start of the fallback itself.
+        changes["boot", "fallback"] = default
     for slot, name in (("macos-next", "Next"),) if first else (("macos-next", "Next"), ("macos-stable", "Stable")):
         changes[slot, "args"] = merged
         changes[slot, "title"] = f"OPPO Pad Mini (OPD2515) - macOS {args.os_label} ({name})"
@@ -457,9 +460,11 @@ def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> 
         raise ValueError("unixnu.toml could not be changed without changing other settings")
     report = [f"default: {boot.get('default')} -> {default}", f"boot arguments of {source}, compared with the image's:",
               *(f"  {note}" for note in notes or ["(identical)"]), f"length: {len(merged)} of at most {MAX_ARGS}"]
-    if first and boot.get("fallback") == "macos-stable":
-        report.append("macos-stable does not start with the new system disk. After "
-                      f"{boot.get('max_failures', 0)} failed starts the menu selects it: choose Next by hand or go back to Android.")
+    if "fallback" in boot:
+        report.append(f"fallback: {boot['fallback']} -> {default}")
+    if first:
+        report.append("macos-stable does not start with the new system disk, and Boot Guard does not help until `finish`: "
+                      "if Next does not start, go back to Android.")
     return text, report
 
 

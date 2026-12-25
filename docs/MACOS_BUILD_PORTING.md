@@ -141,7 +141,7 @@ bash scripts/build_and_audit.sh --build-only
 
 换 macOS 版本要同时换系统盘和内核，与同一版本内更新内核不同：
 
-- 写入 27.3.1 系统盘后，Stable 里的 26C5035r 内核不能启动，Boot Guard 切换到 Stable 也不能恢复系统。
+- 写入 27.3.1 系统盘后，Stable 里的 26C5035r 内核不能启动，也不能用来自动退回。`first-boot` 把 `fallback` 设为 `macos-next`，避免切换到它。
 - 反过来，只写回 26C5035r 系统盘，Next 里的 27.3.1 内核也不能启动。
 - 27.3.1 启动过以后，数据卷可能已经被新系统改动，旧系统能否继续使用没有验证。
 
