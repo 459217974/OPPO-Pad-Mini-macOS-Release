@@ -1352,19 +1352,42 @@ int main(void) {
 }
 """)
 
-    def test_compressor_reserve_in_bytes(self) -> None:
+    def test_compressor_reserve_after_the_boot_calls(self) -> None:
+        """Run the reserve code before and after patch 0061 with the calls of a boot, then ask when swapping starts."""
         hunks = _patch_hunks("0061-opd2515-compressor-reserve-2mb.patch")
-        joined = "".join(after for _, after in hunks)
-        m = re.search(r"#else.*\n#define COMPRESSOR_FREE_RESERVED_LIMIT\s+(\d+)", joined)
-        self.assertIsNotNone(m)
-        assert m is not None
-        limit = int(m.group(1))
-        self.assertEqual(limit * 4096, 128 * 16384)  # an Apple Silicon Mac: 128 pages of 16 KB
-        margin = re.search(r"vm_page_free_count < \(vm_page_free_reserved - (\d+)\)", joined)
-        self.assertIsNotNone(margin)
-        assert margin is not None
-        # vm_pageout() makes the reserve at least 6 * 128 + 8 cores plus the limit. Swapping must not start later than with 128 pages.
-        self.assertGreaterEqual(776 + limit - int(margin.group(1)), 776 + 128 - 2 * 128)
+        self.assertEqual(len(hunks), 4)
+        # (reserve, first free count that does not start swapping) in 4 KB pages
+        for side, reserve, swap in ((0, 904, 648), (1, 1288, 1032)):
+            condition, limits, add, init = (hunk[side] for hunk in hunks)
+            limits = "".join(re.findall(r"#define COMPRESSOR_FREE_RESERVED_.*\n", limits.split("#else")[1]))
+            condition = condition[condition.index("if (vm_page_free_count"):condition.index("{")]
+            add = add[:add.index("\t} else {\n\t\tif")]
+            init = init[init.index("*/\n", init.index("free_target")) + 3:init.index("\t}\n", init.index("(0);")) + 3]
+            self._run_c(limits + r"""
+#include <assert.h>
+#include <stdbool.h>
+#define VM_PAGE_FREE_RESERVED(n) ((unsigned)(6 * 128UL) + (n))
+static const unsigned int free_reserved_limit = 1700 * 4;
+static const unsigned int processor_count = 8;
+static unsigned int vm_page_free_reserved, vm_page_free_count;
+static void vm_page_free_reserve(int pages) {
+""" + add + r"""}
+static void vm_pageout(void) {
+""" + init + r"""}
+static bool swaps(unsigned int free_pages) {
+    vm_page_free_count = free_pages;
+    """ + condition + r""" return true;
+    return false;
+}
+int main(void) {
+    vm_page_free_reserve(2);                                 /* thread_call_daemon() */
+    for (int i = 0; i < 3; i++) vm_page_free_reserve(1);     /* memorystatus_thread_init() */
+    vm_pageout();
+""" + f"    assert(vm_page_free_reserved == {reserve});\n    assert(swaps({swap} - 1) && !swaps({swap}));\n" + r"""    return 0;
+}
+""")
+        # 128 pages of 16 KB on an Apple Silicon Mac
+        self.assertIn(f"COMPRESSOR_FREE_RESERVED_LIMIT          {128 * 16384 // 4096} ", hunks[1][1])
 
     def test_work_interval_gives_its_thread_group_back(self) -> None:
         ((before, after),) = _patch_hunks("0062-opd2515-work-interval-thread-group.patch")
