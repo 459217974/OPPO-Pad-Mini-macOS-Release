@@ -33,6 +33,7 @@
 #include "Opd2515FastChgProto.h"
 #include "Opd2515BatteryPack.h"
 #include "Opd2515BatteryWatch.h"
+#include "Opd2515ChargeRules.h"
 
 extern "C" {
 #include "Opd2515FastChg.h"
@@ -224,6 +225,8 @@ class Opd2515Battery : public IOPMPowerSource {
     OpdGlinkHandle *chan = nullptr;
     volatile uint32_t refreshReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
     volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
+    opd2515_charge::InputAsk input = {};
+    volatile uint32_t inputOff = 0;   // the firmware has confirmed that the charger's input is off
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0, chgHeld = 0;
     volatile uint32_t oemGetReq = 0, oemGetProp = 0, oemGetPendingProp = 0xffffffffu;
     volatile uint32_t oemGetSeq = 0, oemSetSeq = 0, pdoSeq = 0;
@@ -352,6 +355,7 @@ struct Opd2515Battery : BatteryPollFixture {
             else if (!self->quiet()) self->beginCycle();
             self->publishPollSnapshot();
             self->watchChargingThread();
+            if (self->input.leaving && nowMs() - self->input.at >= opd2515_charge::kInputAgainMs) self->sendChgSuspendVal(-1, "not-confirmed");
             const uint32_t period = self->fast() || self->handBack.due ? kFastRefreshMs :
                                     __atomic_load_n(&self->chgSuspActive, __ATOMIC_ACQUIRE) ? 2000u : kRefreshMs;
             self->refreshTimer->setTimeoutMS(period);
@@ -364,13 +368,25 @@ struct Opd2515Battery : BatteryPollFixture {
         }
     }
 
+    bool guards() const { return opd2515_fastchg_switch_get(kOpdChargeGuards) != 0u; }
+    void publishInput() {
+        __atomic_store_n(&inputOff, opd2515_charge::inputIsOff(input) ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&chgSuspActive, input.held ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+
     void sendChgSuspendVal(int32_t val, const char *reason) {
-        if (!wasUp || !chan) return;
+        if (!wasUp || !chan) {
+            if (val != 0 && guards()) opd2515_charge::inputRelease(input, true); // said once the channel is there again
+            return;
+        }
         uint8_t pkt[24] = {};
         opd2515_power::buildSoccpPropSetPkt(pkt, opd2515_power::kSoccpPropInputSuspend, val);
         const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
-        const uint32_t active = (val == 0 && rc == 0) ? 1u : 0u;
-        __atomic_store_n(&chgSuspActive, active, __ATOMIC_RELEASE);
+        opd2515_charge::inputSaid(input, val, rc == 0, nowMs());
+        if (val == 0) opd2515_charge::inputHold(input, rc == 0);
+        else opd2515_charge::inputRelease(input, guards());
+        publishInput();
+        const uint32_t active = input.held ? 1u : 0u;
         if (val != 0 && suspTimer) suspTimer->cancelTimeout();
         if (refreshTimer) refreshTimer->setTimeoutMS(active ? 2000u : kRefreshMs);
         sm8845_usbcon_printf("\r\n[bat] INPUT_SUSPEND %s (op=0x300 prop=5 val=%d reason=%s) send_rc=%d\r\n",
@@ -380,7 +396,19 @@ struct Opd2515Battery : BatteryPollFixture {
     void sendOemSet(uint32_t prop, int32_t val) {
         uint8_t pkt[24] = {};
         opd2515_fastchg::buildSoccpPropSetPkt(pkt, prop, val);
-        (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
+        const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
+        if (prop != opd2515_power::kSoccpPropInputSuspend) return;
+        opd2515_charge::inputSaid(input, val, rc == 0, nowMs());
+        publishInput();
+    }
+
+    // A short answer names no property: it is for the input unless somebody waits for another one.
+    void onInputAnswer(uint32_t prop, int32_t res, uint32_t len) {
+        const uint32_t want = __atomic_load_n(&oemSetWant, __ATOMIC_ACQUIRE);
+        const bool other = chgSw.writing || fvAsked || (want != opd2515_fastchg::kNoSetProp && want != opd2515_power::kSoccpPropInputSuspend);
+        if (len >= 24u ? prop != opd2515_power::kSoccpPropInputSuspend : other) return;
+        opd2515_charge::inputAnswered(input, res);
+        publishInput();
     }
 
     // The charging thread has the charger's input off and shows no sign of life: nobody but this loop can give the input back.
@@ -626,6 +654,8 @@ struct Opd2515Battery : BatteryPollFixture {
         } else {
             chanDownCnt++;
             opd2515_aux::chargeSwitchChannelDown(chgSw);
+            opd2515_charge::inputForgotten(input);
+            publishInput();
             memset(seenMs, 0, sizeof(seenMs)); // what was read before says nothing about a firmware that has started again
             __atomic_store_n(&oemTempValid, 0u, __ATOMIC_RELEASE);
             watchTempOk = false;
@@ -959,6 +989,7 @@ struct Opd2515Battery : BatteryPollFixture {
             const int32_t  res  = (len >= 24) ? static_cast<int32_t>(le32(msg + 20))
                                               : static_cast<int32_t>(le32(msg + 12));
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
+            onInputAnswer(prop, res, len);
             if (prop == opd2515_aux::kSoccpPropFvMv && res != 0) opd2515_aux::chargeSwitchFvRefused(chgSw, sleepClockMs());
             if (prop == opd2515_aux::kSoccpPropFvMv && fvAsked) {
                 fvAsked = false; // nobody waits for it
@@ -1339,6 +1370,7 @@ public:
     void setFastPoll(uint32_t on) {
         if (__atomic_exchange_n(&fastPoll, on, __ATOMIC_ACQ_REL) != on && on != 0u) requestRefresh();
     }
+    uint32_t inputIsOff() const { return __atomic_load_n(&inputOff, __ATOMIC_ACQUIRE); }
     void setPumps(uint32_t on) { __atomic_store_n(&pumpsOn, on, __ATOMIC_RELEASE); }
 
     uint32_t notifs() const { return __atomic_load_n(&rxNotif, __ATOMIC_ACQUIRE); }
@@ -1435,6 +1467,7 @@ public:
             uint8_t pkt[24] = {};
             opd2515_power::buildSoccpPropSetPkt(pkt, opd2515_power::kSoccpPropInputSuspend, -1);
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
+            opd2515_charge::inputRelease(input, false);
             __atomic_store_n(&chgSuspActive, 0u, __ATOMIC_RELEASE);
         }
         // The firmware keeps a 0 across the restart. After the end of charge or a temperature stop 1 is written too: the
@@ -1701,6 +1734,10 @@ extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) {
 
 extern "C" uint32_t opd2515_battery_expect_set(uint32_t prop) {
     return gBattery ? gBattery->expectSet(prop) : 0u;
+}
+
+extern "C" uint32_t opd2515_battery_input_is_off(void) {
+    return gBattery ? gBattery->inputIsOff() : 0u;
 }
 
 extern "C" void opd2515_battery_get_sample(opd2515_watch::BatterySample *out) {

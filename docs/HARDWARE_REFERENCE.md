@@ -63,7 +63,8 @@ sudo sysctl -w kern.opd2515.usbnet_lazy=1      # USB 网卡 en1 空闲时少查�
                                                # 停顿后的第一个包最多晚 12 ms；串口 usbnet 显示当前间隔和累计次数
 sudo sysctl -w kern.opd2515.charge_rescue=1    # 快充线程 10 秒没有动静时，由电池驱动停掉快充、恢复普通充电，之后到重启前不再快充
                                                # （0 默认：只记日志和次数；次数看 kern.opd2515_fastchg_diag 的 guard 行）
-sudo sysctl -w kern.opd2515.charge_guards=0    # 关掉充电的核对（1 默认）。打开时：充电泵停机后读回确认，没确认就留着泵自己的 1 秒看门狗并等它停泵
+sudo sysctl -w kern.opd2515.charge_guards=0    # 关掉充电的核对（1 默认）。打开时：充电泵停机后读回确认，没确认就留着泵自己的 1 秒看门狗并等它停泵；
+                                               # 固件确认输入已关才启动泵，5 秒没确认就结束这次快充；batt suspend 恢复时，-1 得到确认才算恢复，否则每 1–2 秒重发
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)

@@ -28,6 +28,7 @@
 
 #include "Opd2515PowerProto.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515ChargeRules.h"
 #include "Opd2515DpProto.h"
 #include "Opd2515BatteryWatch.h"
 
@@ -304,6 +305,7 @@ struct FastChgState {
     bool wasSwitched = false;
     bool pdProbedThisPlug = false;
     bool buckChargingEnabled = false;
+    uint64_t inputAskMs = 0u, inputHeldMs = 0u;   // the input was told to go off: last time, first time in this session
     bool inputOwed = false;    // the input was given back and the firmware has not confirmed it
     bool plugged = false;      // see plugged()
     bool pdUnsure = false;     // a fixed PD voltage was asked for and nobody has answered: it counts, and is asked for again
@@ -833,11 +835,44 @@ void giveInput() {
     if (gFc.inputOwed) traceAppendLine("input back NOT CONFIRMED rc=%d res=%d", rc, res);
 }
 
+void askInputOff() {
+    gFc.inputAskMs = nowMs();
+    if (!revoked()) (void)opd2515_battery_soccp_set(kPropIclOrSusp, 0);
+}
+
 // The input goes off for a session. From here on the battery driver watches this thread.
 void holdInput() {
     gFc.buckSuspended = true;
     __atomic_store_n(&gFc.inputHeld, 1u, __ATOMIC_SEQ_CST);
-    if (!revoked()) (void)opd2515_battery_soccp_set(kPropIclOrSusp, 0);
+    askInputOff();
+    gFc.inputHeldMs = gFc.inputAskMs;
+}
+
+// May a pump start? Input and pump must not both charge the battery. False: the firmware has not confirmed yet that the input is off. It is
+// told again every second; the caller gives up after kInputOffMs.
+constexpr uint64_t kInputOffMs = 5000u;
+__attribute__((noinline))
+bool inputOffNow() {
+    if (!guards() || opd2515_battery_input_is_off() != 0u) return true;
+    if (nowMs() - gFc.inputAskMs >= opd2515_charge::kInputAgainMs) askInputOff();
+    return false;
+}
+bool inputOffLate() { return nowMs() - gFc.inputHeldMs >= kInputOffMs; }
+
+// For PPS, where the adapter waits for nothing. False also when the session has to end.
+__attribute__((noinline))
+bool inputOffWait() {
+    while (!inputOffNow()) {
+        if (armedNow() == 0u) return false;
+        if (inputOffLate()) {
+            opd2515_watch::restAfterFault(gFc.rest, nowMs());
+            traceAppendLine("INPUT NOT CONFIRMED as off");
+            return false;
+        }
+        IOSleep(20);
+        alive();
+    }
+    return true;
 }
 
 // A pump begins to charge. Not any more once the charger was taken away from this thread, also when that happens at this very moment.
@@ -1165,6 +1200,7 @@ void runSvoocSession(uint8_t initLevel) {
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
     uint32_t repCnt = 0u;
+    bool vbusOk = false;                       // the adapter was told so
     const char *exitReason = "stopped";
 
     while (true) {
@@ -1230,10 +1266,18 @@ void runSvoocSession(uint8_t initLevel) {
                         sb.end();
                         IOSleep(15); // let ADC settle before first cmd 0x02
                     }
-                    if (step.enableMasterCp && !gFc.masterCpOn) {
-                        traceAppendLine("VBUS_OK! master CHG_EN=1 (vbus=%u vbat=%u)",
-                                        gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv);
-                        gFc.masterCpOn = pumpStart(mb, gFc.masterId, false);
+                    if (step.enableMasterCp) vbusOk = true;
+                    // The adapter asks for this only once, so a later frame starts the pump if the input was not off yet.
+                    if (vbusOk && !gFc.masterCpOn && (step.enableMasterCp || guards())) {
+                        if (inputOffNow()) {
+                            traceAppendLine("VBUS_OK! master CHG_EN=1 (vbus=%u vbat=%u)",
+                                            gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv);
+                            gFc.masterCpOn = pumpStart(mb, gFc.masterId, false);
+                        } else if (inputOffLate()) {
+                            opd2515_watch::restAfterFault(gFc.rest, nowMs());
+                            exitReason = "input-not-off";
+                            break;
+                        }
                     }
                     // Refresh status (resets 1s WDT) + ADC after TX window is satisfied
                     const uint32_t mf = readCpStatusAndAdc(mb, gFc.masterAdc, gFc.fsm.fastchgAllowedTx);
@@ -1501,6 +1545,12 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         mb.end();
         if (armedNow() != 0u) gFc.ppsFailStreak++;
         safeTeardownSession("pps-prepos-timeout");
+        return;
+    }
+
+    if (!inputOffWait()) {
+        mb.end();
+        safeTeardownSession("pps-input-not-off");
         return;
     }
 

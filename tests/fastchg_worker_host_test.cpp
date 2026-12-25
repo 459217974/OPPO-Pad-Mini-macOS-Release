@@ -19,6 +19,7 @@
 #include "../board/opd2515/package/Opd2515BatteryWatch.h"
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 #include "../board/opd2515/package/Opd2515FastChgProto.h"
+#include "../board/opd2515/package/Opd2515ChargeRules.h"
 #include "../board/opd2515/package/Opd2515DpProto.h"
 #include "../board/opd2515/package/Opd2515FastChg.h"
 #include "../board/opd2515/package/Opd2515Usb.h"
@@ -122,6 +123,7 @@ struct Driver {
     uint64_t readAt = 0u;
     uint32_t fast = 0u, pumps = 0u, susp = 0u, limit = 0u;
     HandBack back = {};
+    opd2515_charge::InputAsk input = {};
     uint32_t want = kNoSetProp, setSeq = 0u, getSeq = 0u, getProp = 0u, pdoSeq = 0u;
     int32_t  setRes = -1, getVal = 0;
 };
@@ -290,6 +292,7 @@ struct BbI2cBus {
             if ((val & 0x80u) == 0u && pumpOn(chip) && W.stuck[chip]) return 0;
             if ((val & 0x80u) != 0u) mayHang(kBeforePump);
             if ((val & 0x40u) != 0u) val = 0u;                                       // reset
+            if ((val & 0x80u) != 0u && W.fw[kPropIclOrSusp] != 0) W.bothOn++;
             if ((val & 0x80u) != 0u && !pumpOn(chip)) { W.enables++; W.fedAt[chip] = now(); }
         }
         if (chip == kMaster && reg == kScRegVoocCtrl && val == 0x81u) { W.step = 0u; W.frameAt = now() + 60u; }
@@ -303,6 +306,7 @@ struct BbI2cBus {
 // ---- What the battery driver offers ----
 static void tell(uint32_t prop, int32_t val) {                    // a SET on its way to the firmware
     W.said.push_back({ prop, val, now(), W.vbus ? W.mv : 0u });
+    if (prop == kPropIclOrSusp) opd2515_charge::inputSaid(D.input, val, true, now());
     if (prop == kPropIclOrSusp && val != 0 && (pumpOn(kMaster) || pumpOn(kSlave))) W.bothOn++;
     if (gSay) printf("    %8.3f   firmware <- %u = %d (VBUS %u mV)\n", static_cast<double>(now()) / 1000.0, prop, val, W.vbus ? W.mv : 0u);
     if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
@@ -320,6 +324,7 @@ extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) {
     return 0;
 }
 extern "C" uint32_t opd2515_battery_expect_set(uint32_t prop) { D.want = prop; return D.setSeq; }
+extern "C" uint32_t opd2515_battery_input_is_off(void) { return opd2515_charge::inputIsOff(D.input) ? 1u : 0u; }
 extern "C" int opd2515_battery_soccp_get_ro(uint32_t prop) { W.getProp = prop; W.getAt = now() + 8u; return 0; }
 extern "C" int opd2515_battery_req_pdo_ro(void) { W.pdoAt = now() + 15u; return 0; }
 extern "C" int opd2515_battery_get_soccp_last(uint32_t prop, int32_t *val, int32_t *res) {
@@ -413,6 +418,7 @@ static void driverRound() {                                     // onRefresh and
 }
 
 static void answered(const World::Msg &m) {
+    if (m.prop == kPropIclOrSusp) opd2515_charge::inputAnswered(D.input, static_cast<int32_t>(m.prop) == W.refuse ? -22 : 0);
     if (!setAnswerFor(D.want, m.prop, false)) return;
     D.setRes = static_cast<int32_t>(m.prop) == W.refuse ? -22 : 0;
     D.want = kNoSetProp;
@@ -1034,6 +1040,32 @@ static void testDeafPump() {
     W.stuck[kMaster] = false;
 }
 
+// The message that switches the input off gets lost, once or always, or the firmware is slow or refuses: no pump starts next to the input.
+static void testInputStaysOn() {
+    const Adapter both[] = { kVooc, kPdPps };
+    for (const Adapter kind : both) for (unsigned how = 0u; how < 4u; ++how) {
+        begin(kind);
+        // From the first message on that switches it off; the way back is not lost.
+        at(1u, [&] { if (how == 0u) { W.lose = kPropIclOrSusp; W.loseTimes = 1u; } if (how == 1u) { W.lose = kPropIclOrSusp; W.loseTimes = 5u; } });
+        if (how == 2u) W.answerMs = 280u;
+        if (how == 3u) W.refuse = kPropIclOrSusp;
+        uint32_t ma = 0u;
+        at(20000u, [&] { ma = pumpedMa(); });
+        run(30);
+        same("a pump next to the input", W.bothOn, 0u);
+        same("sessions", W.sessions, 1u);
+        assert((how == 0u || how == 2u) == (ma >= 2000u));
+        assert(logHas(kind == kVooc ? "teardown: input-not-off" : "teardown: pps-input-not-off") == (how == 1u || how == 3u));
+        assert(gFaults == (how == 1u || how == 3u ? 1u : 0u));
+    }
+    begin(kVooc);
+    opd2515_fastchg_switch_set(kOpdChargeGuards, 0u);
+    W.lose = kPropIclOrSusp;
+    W.loseTimes = 1u;
+    run(20);
+    same("without the guard: a pump next to the input", W.bothOn != 0u ? 1u : 0u, 1u);
+}
+
 static void testEverything() {
     testCharges();
     testComputer();
@@ -1057,6 +1089,7 @@ int main(int argc, char **) {
     for (gGuards = 0u; gGuards < 2u; ++gGuards) testEverything();
     gGuards = 1u;
     testDeafPump();
+    testInputStaysOn();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

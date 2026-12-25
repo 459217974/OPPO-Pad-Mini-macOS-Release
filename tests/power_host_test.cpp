@@ -966,6 +966,7 @@ static void testGov12msTickTimingContracts() {
 }
 
 #include "../board/opd2515/package/Opd2515AuxProto.h"
+#include "../board/opd2515/package/Opd2515ChargeRules.h"
 #include "../board/opd2515/package/Opd2515Rproc.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
@@ -994,6 +995,9 @@ struct BatteryPollFixture {
     int opd2515_glink_send(OpdGlinkHandle *, const void *, uint32_t) { ++sent; return rc; }
     void finishCycle() { ++finished; }
     void notifyGlinkOwnersState(int) {}
+    opd2515_charge::InputAsk input = {};
+    bool inputOffSaid = false;
+    void publishInput() { inputOffSaid = opd2515_charge::inputIsOff(input); }
     void sm8845_usbcon_printf(const char *, ...) {}
 };
 #define OPD2515_BATTERY_POLL_HOST_TEST
@@ -1046,7 +1050,12 @@ static void testPoll() {
     b.beginCycle(); // lost retry timer must not invalidate the cached SOC
     assert(b.recoverStall == 3 && b.retryCount == 2 && b.req.ms == 100);
     assert(b.cursor == 2 && (b.validMask & 4u) && b.vals[2] == 8100);
+    opd2515_charge::inputSaid(b.input, 0, true, b.clockMs);
+    opd2515_charge::inputAnswered(b.input, 0);
+    b.publishInput();
+    assert(b.inputOffSaid);
     b.setChannelUp(false);
+    assert(!b.inputOffSaid);                  // the firmware may have started again
     assert(!b.wasUp && !b.req.ms && !b.inFlight && !b.retryPending && !b.retryCount && b.cursor == 14);
     b.rc = 0;
     b.setChannelUp(true);
