@@ -13,7 +13,7 @@
 #include <mutex>
 
 namespace opd_host {
-struct Caller { uint32_t uid = 501; bool entitled = true; };
+struct Caller { uint32_t uid = 501; bool entitled = true, loginwindow = true; };
 inline thread_local Caller caller;
 inline std::atomic<uint64_t> clockMs{1000000};
 inline std::atomic<int> liveObjects{0};
@@ -45,7 +45,9 @@ inline OSObject hostTrue, hostFalse;
 inline int current_task() { return 0; }
 struct IOUserClient {
     static OSObject *copyClientEntitlement(int, const char *name) {
-        if (!opd_host::caller.entitled || std::strcmp(name, "com.apple.keystore.device")) return nullptr;
+        const bool device = !std::strcmp(name, "com.apple.keystore.device") && opd_host::caller.entitled;
+        const bool set = !std::strcmp(name, "com.apple.keystore.config.set") && opd_host::caller.loginwindow;
+        if (!device && !set) return nullptr;
         ++opd_host::liveObjects;
         return &hostTrue;
     }

@@ -5,8 +5,8 @@
 //   8  aks_lock_device               scalar: handle. Locks once the delay of "Require password after ..." has passed.
 //   32 aks_lock_device (immediate)   scalar: handle. Locks at once: Lock Screen command, session off the console.
 //   9  aks_unlock_device             scalars: handle, address and length of a secret, 1 if the secret is an ACM handle.
-//      Without a secret it succeeds only while the session is not locked. loginwindow asks this when the display comes
-//      back: success means that no password is needed.
+//      Without a secret it succeeds only while the session is not locked, and never for a handle without a session.
+//      loginwindow asks this when the display comes back: success means that no password is needed.
 //   12 aks_unlock_bag                scalars: bag, address, length, flags, options. The bag comes from selector 2 or 6,
 //      which are not supported here, so there is no bag to unlock.
 //
@@ -35,20 +35,17 @@ enum LockState : uint32_t { kStateOff = 0, kUnlocked = 1, kPending = 2, kLocked 
 constexpr uint32_t kNever = 0x7fffffff;  // seconds
 
 // The account that a keybag handle stands for. -3 is the session of the caller, -501 the session of uid 501.
-// Returns false when the caller may not use the handle. uid 0: no login session, and nothing to lock.
-inline bool handleUid(uint64_t scalar, uint32_t caller, uint32_t &uid) {
+// 0: a handle without a login session, or root. Nothing is recorded for it, and unlocking it never succeeds.
+inline uint32_t handleUid(uint64_t scalar, uint32_t caller) {
     const uint32_t low = static_cast<uint32_t>(scalar);
     int32_t handle;
     __builtin_memcpy(&handle, &low, sizeof(handle));
-    uid = 0;
-    if (handle == -3) {
-        uid = caller;
-    } else if (handle < -3 && handle != -6) {  // -6: system keychain
-        uid = 0u - low;
-        if (caller && caller != uid) return false;
-    }
-    return true;
+    if (handle == -3) return caller;
+    return handle < -3 && handle != -6 ? 0u - low : 0;  // -6: system keychain
 }
+
+// Whether `caller` may lock or unlock the session of `uid`.
+inline bool mayUse(uint32_t uid, uint32_t caller) { return !uid || !caller || caller == uid; }
 
 // Sessions are unlocked after a restart: getting to one takes a password, or automatic login. The caller serializes all
 // calls. Times are milliseconds of a clock that also counts sleep.
@@ -121,7 +118,7 @@ struct LockTable {
 
     // Without a password.
     bool resume(uint32_t uid, uint64_t now) {
-        if (state(uid, now) == kLocked) return false;
+        if (!uid || state(uid, now) == kLocked) return false;
         if (Slot *s = find(uid)) s->state = kUnlocked;
         return true;
     }

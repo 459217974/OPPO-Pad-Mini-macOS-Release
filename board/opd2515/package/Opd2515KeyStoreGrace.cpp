@@ -33,13 +33,14 @@ struct Patience {
 };
 constexpr Patience kChangePatience = {3, 15};
 constexpr Patience kUnlockPatience = {2, 8};  // the lock screen of loginwindow stands still meanwhile
-// opd-unlockd is back in kSelGraceTakeAny right after each answer. Without it an unlock fails at once.
+// opd-unlockd is back in kSelGraceTakeAny right after each answer. Without it an unlock fails at once, and so it does after
+// a request that it left unanswered, until it is back: loginwindow makes several unlocks in a row.
 constexpr uint64_t kCheckerSeconds = 20;
 
 IOLock *gLock;       // guards everything below but gLevel
 GraceBoard gBoard;
 uint32_t gCheckers;      // threads in kSelGraceTakeAny
-uint64_t gCheckerTook;   // seconds(), 0: it has gone
+uint64_t gCheckerTook;   // seconds(), 0: it has gone or does not answer
 uint32_t gLevel = kLockIgnored;  // LockLevel
 
 bool lockBoard() {
@@ -86,18 +87,20 @@ bool waitChange(uint64_t deadline, int32_t &rc) {
     return false;
 }
 
-IOReturn request(uint32_t kind, uint32_t uid, uint32_t value, const Bytes &password) {
+IOReturn request(Origin from, uint32_t uid, uint32_t value, const Bytes &password) {
     if (!lockBoard()) return kIOReturnNoMemory;
-    const Patience patience = kind == kGraceUnlock ? kUnlockPatience : kChangePatience;
-    int32_t rc = kind == kGraceUnlock && !checkerPresent() ? kNotReady : kOk;
+    const Patience patience = from == kFromSettings ? kChangePatience : kUnlockPatience;
+    int32_t rc = from != kFromSettings && !checkerPresent() ? kNotReady : kOk;
     const uint64_t idleBy = deadlineAfter(patience.answer);
     while (rc == kOk && gBoard.state != GraceBoard::kIdle && waitChange(idleBy, rc)) {}
-    if (rc == kOk) rc = gBoard.post(kind, uid, value, password, seconds());
+    if (rc == kOk && from != kFromSettings && !checkerPresent()) rc = kNotReady;  // the request before was not answered
+    if (rc == kOk) rc = gBoard.post(from, uid, value, password, seconds());
     if (rc == kOk) {
         changed();
         const uint64_t takeBy = deadlineAfter(patience.take), answerBy = deadlineAfter(patience.answer);
         while (gBoard.state != GraceBoard::kDone &&
                waitChange(gBoard.state == GraceBoard::kPosted ? takeBy : answerBy, rc)) {}
+        if (rc == kNotReady && gBoard.state != GraceBoard::kDone) gCheckerTook = 0;  // the deadline has passed
         rc = gBoard.finish(rc, seconds());
         changed();
     }
@@ -129,17 +132,21 @@ IOReturn setConfiguration(const IOExternalMethodArguments *args, SetWork &work) 
     }
     const uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (!uid || !set.password.data) return kDenied;  // root has no login password here
-    return request(kGraceChange, uid, set.seconds, set.password);
+    return request(kFromSettings, uid, set.seconds, set.password);
 }
 
-// loginwindow, applekeystored, keybagd and sharingd have this entitlement. Others could lock the session or try passwords.
-bool mayLock() {
-    if (kauth_cred_issuser(kauth_cred_get())) return true;
-    OSObject *value = IOUserClient::copyClientEntitlement(current_task(), "com.apple.keystore.device");
+bool entitled(const char *name) {
+    OSObject *value = IOUserClient::copyClientEntitlement(current_task(), name);
     const bool granted = value == kOSBooleanTrue;
     OSSafeReleaseNULL(value);
     return granted;
 }
+
+// loginwindow, applekeystored, keybagd and sharingd have this entitlement. Others could lock the session or try passwords.
+bool mayLock() { return kauth_cred_issuser(kauth_cred_get()) || entitled("com.apple.keystore.device"); }
+
+// Of the programs above, only loginwindow has this one.
+Origin unlockOrigin() { return entitled("com.apple.keystore.config.set") ? kFromLockScreen : kFromOthers; }
 
 struct UnlockWork {
     uint8_t secret[kGraceMaxPassword];
@@ -158,30 +165,29 @@ IOReturn unlockWithSecret(const IOExternalMethodArguments *args, uint32_t uid, U
         if (read != kIOReturnSuccess) return read;
         password = {work.fromAcm, n};
     }
-    return request(kGraceUnlock, uid, 0, password);
+    return request(unlockOrigin(), uid, 0, password);
 }
 
 IOReturn lockSelector(uint32_t selector, const IOExternalMethodArguments *args) {
     if (level() == kLockIgnored) return selector == kSelLock || selector == kSelLockNow ? kUnsupported : kOk;
     if (selector == kSelUnlockBag) return kNotFound;
     if (args->scalarInputCount != (selector == kSelUnlock ? 4u : 1u) || !args->scalarInput) return kIOReturnBadArgument;
-    uint32_t uid;
-    if (!handleUid(args->scalarInput[0], kauth_cred_getuid(kauth_cred_get()), uid) || !mayLock())
-        return kIOReturnNotPrivileged;
+    const uint32_t caller = kauth_cred_getuid(kauth_cred_get()), uid = handleUid(args->scalarInput[0], caller);
+    if (!mayUse(uid, caller) || !mayLock()) return kIOReturnNotPrivileged;
     if (selector != kSelUnlock) {
         if (!lockBoard()) return kIOReturnNoMemory;
         gBoard.lock.lock(uid, selector == kSelLockNow ? 0 : gBoard.table.get(uid), milliseconds());
         IOLockUnlock(gLock);
         return kOk;
     }
+    if (!args->scalarInput[1] && args->scalarInput[2]) return kIOReturnBadArgument;
+    if (!uid) return kNotFound;
     if (!args->scalarInput[1]) {
-        if (args->scalarInput[2]) return kIOReturnBadArgument;
         if (!lockBoard()) return kIOReturnNoMemory;
         const bool open = gBoard.lock.resume(uid, milliseconds());
         IOLockUnlock(gLock);
         return open ? kOk : kDenied;
     }
-    if (!uid) return kNotFound;
     UnlockWork *work = static_cast<UnlockWork *>(IOMallocData(sizeof(UnlockWork)));
     if (!work) return kIOReturnNoMemory;
     const IOReturn rc = unlockWithSecret(args, uid, *work);
@@ -250,14 +256,14 @@ int sysctlLevel(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 }
 
 // Of the calling user: LockState, seconds until a pending lock, seconds of the setting, 1 if opd-unlockd can check a
-// password.
+// password. Root has no session here, and its state is kStateOff.
 int sysctlState(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int out[4] = {};
     const uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (level() != kLockIgnored) {
         if (!lockBoard()) return ENOMEM;
         const uint64_t now = milliseconds();
-        out[0] = static_cast<int>(gBoard.lock.state(uid, now));
+        out[0] = static_cast<int>(uid ? gBoard.lock.state(uid, now) : kStateOff);
         out[1] = static_cast<int>((gBoard.lock.remaining(uid, now) + 999) / 1000);
         out[2] = static_cast<int>(gBoard.table.get(uid));
         out[3] = checkerPresent() ? 1 : 0;
@@ -295,8 +301,9 @@ extern "C" void opd2515_lock_publish(void) {
 
 extern "C" bool opd2515_lock_reported(const IOExternalMethodArguments *args) {
     if (level() != kLockReported || !args->scalarInputCount || !args->scalarInput) return false;
-    uint32_t uid;
-    if (!handleUid(args->scalarInput[0], kauth_cred_getuid(kauth_cred_get()), uid) || !uid || !lockBoard()) return false;
+    // Reading needs no right: the I/O Registry shows every program whether a session is locked.
+    const uint32_t uid = handleUid(args->scalarInput[0], kauth_cred_getuid(kauth_cred_get()));
+    if (!uid || !lockBoard()) return false;
     const bool locked = gBoard.lock.state(uid, milliseconds()) == kLocked;
     IOLockUnlock(gLock);
     return locked;

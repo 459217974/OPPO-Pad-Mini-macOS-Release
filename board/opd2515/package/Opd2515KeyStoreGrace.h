@@ -101,6 +101,14 @@ struct GraceTable {
     }
 };
 
+// Wrong passwords are counted per account and separately for each origin, so that one cannot hold up another.
+enum Origin : uint32_t {
+    kFromSettings = 0,    // changes of the setting
+    kFromLockScreen = 1,  // unlocks by loginwindow
+    kFromOthers = 2,      // unlocks by others. Any program can cause these: securityd passes on the password of a keychain
+    kOrigins = 3,
+};
+
 // One change or unlock at a time on its way to opd-unlockd and back. The caller serializes all calls.
 // `now` is in seconds.
 struct GraceBoard {
@@ -110,40 +118,39 @@ struct GraceBoard {
     uint64_t lastId;
     GraceRequest request;
     uint64_t lockId;      // LockTable::lockId when an unlock was posted
+    uint32_t origin;      // Origin of the request
     GraceTable table;
     LockTable lock;
-    opd2515_sec::FvLimiter limiter;        // changes
-    opd2515_sec::FvLimiter unlockLimiter;  // unlocks; wrong passwords in System Settings do not get in their way
+    opd2515_sec::FvLimiter limiters[kOrigins];
 
     static void account(uint32_t uid, uint8_t out[16]) {
         __builtin_memset(out, 0, 16);
         opd2515_sec::storeLe32(out, uid);
     }
 
-    opd2515_sec::FvLimiter &limiterFor(uint32_t kind) { return kind == kGraceUnlock ? unlockLimiter : limiter; }
-
     // The board must be idle.
-    int32_t post(uint32_t kind, uint32_t uid, uint32_t seconds, const Bytes &password, uint64_t now) {
-        if (state != kIdle || !uid || seconds > kGraceNever) return kBadArgument;
+    int32_t post(Origin from, uint32_t uid, uint32_t seconds, const Bytes &password, uint64_t now) {
+        if (state != kIdle || !uid || seconds > kGraceNever || from >= kOrigins) return kBadArgument;
         if (!opd2515_sec::isPassword(password) || password.size > kGraceMaxPassword) return kDenied;
         uint8_t key[16];
         account(uid, key);
-        if (limiterFor(kind).remaining(key, now)) return kNotReady;
+        if (limiters[from].remaining(key, now)) return kNotReady;
         request.id = ++lastId;
         request.uid = uid;
         request.seconds = seconds;
         request.passwordLength = static_cast<uint32_t>(password.size);
-        request.kind = kind;
+        request.kind = from == kFromSettings ? kGraceChange : kGraceUnlock;
+        origin = from;
         __builtin_memcpy(request.password, password.data, password.size);
         lockId = lock.lockId(uid);
         state = kPosted;
         return kOk;
     }
     int32_t post(uint32_t uid, uint32_t seconds, const Bytes &password, uint64_t now) {
-        return post(kGraceChange, uid, seconds, password, now);
+        return post(kFromSettings, uid, seconds, password, now);
     }
     int32_t postUnlock(uint32_t uid, const Bytes &password, uint64_t now) {
-        return post(kGraceUnlock, uid, 0, password, now);
+        return post(kFromLockScreen, uid, 0, password, now);
     }
 
     bool take(GraceRequest &out, bool unlocksToo = false) {
@@ -161,12 +168,12 @@ struct GraceBoard {
         account(request.uid, key);
         switch (verdict) {
         case kGraceVerified:
-            limiterFor(request.kind).succeeded(key);
+            limiters[origin].succeeded(key);
             if (request.kind == kGraceUnlock) result = lock.verified(request.uid, lockId) ? kOk : kNotReady;
             else result = table.set(request.uid, request.seconds) ? kOk : kNoSpace;
             break;
         case kGraceWrong:
-            limiterFor(request.kind).failed(key, now);
+            limiters[origin].failed(key, now);
             result = kDenied;
             break;
         default: result = kNotReady; break;
@@ -181,7 +188,7 @@ struct GraceBoard {
         if (state == kTaken) {
             uint8_t key[16];
             account(request.uid, key);
-            limiterFor(request.kind).failed(key, now);
+            limiters[origin].failed(key, now);
         }
         const int32_t rc = state == kDone ? result : unanswered == kOk ? kNotReady : unanswered;
         opd2515_sec::wipe(&request, sizeof(request));

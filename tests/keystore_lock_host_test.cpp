@@ -68,7 +68,7 @@ static void restoreSetting(uint32_t uid, uint32_t s) {
 
 static void testTable() {
     LockTable t{};
-    assert(t.state(501, 0) == kUnlocked && t.resume(501, 0));
+    assert(t.state(501, 0) == kUnlocked && t.resume(501, 0) && !t.resume(0, 0));
     t.lock(501, 300, 1000);
     assert(t.state(501, 300999) == kPending && t.remaining(501, 300999) == 1 && t.state(502, 0) == kUnlocked);
     t.lock(501, 300, 200000);  // a second request does not start the delay again
@@ -124,13 +124,11 @@ static void testKinds() {
 }
 
 static void testHandles() {
-    uint32_t uid = 9;
-    assert(handleUid(handleOf(-3), 501, uid) && uid == 501);
-    assert(handleUid(static_cast<uint64_t>(int64_t(-3)), 501, uid) && uid == 501);
-    assert(handleUid(handleOf(-501), 501, uid) && uid == 501 && handleUid(handleOf(-501), 0, uid) && uid == 501);
-    assert(!handleUid(handleOf(-501), 502, uid));
-    for (const int32_t h : {0, 1, -1, -2, -6, INT32_MAX}) assert(handleUid(handleOf(h), 501, uid) && uid == 0);
-    assert(handleUid(handleOf(INT32_MIN), 0, uid) && uid == 0x80000000u);
+    assert(handleUid(handleOf(-3), 501) == 501 && handleUid(static_cast<uint64_t>(int64_t(-3)), 501) == 501);
+    assert(handleUid(handleOf(-501), 501) == 501 && handleUid(handleOf(-501), 0) == 501 && handleUid(handleOf(-3), 0) == 0);
+    for (const int32_t h : {0, 1, -1, -2, -6, INT32_MAX}) assert(handleUid(handleOf(h), 501) == 0);
+    assert(handleUid(handleOf(INT32_MIN), 0) == 0x80000000u);
+    assert(mayUse(501, 501) && mayUse(501, 0) && mayUse(0, 501) && !mayUse(501, 502));
 }
 
 static opd_screen_lock::Ops ops(const std::string &right, unsigned &saves) {
@@ -211,9 +209,12 @@ static void testSelectors() {
     assert(lockNow() == kOkay);
     caller = {0, false};
     assert(unlock("wrong", -501) == kDeniedError && unlock("right", -501) == kOkay);
-    assert(lockNow() == kOkay && enter() == kOkay && unlock("right") == kNotFoundError);  // root itself has no session
+    // Root itself and the handles without a session have nothing to unlock, and that is not a success.
+    assert(lockNow() == kOkay && enter() == kNotFoundError && unlock("right") == kNotFoundError && sessionState()[0] == 0);
     caller = {501, true};
-    assert(enter() == kOkay);
+    assert(enter() == kOkay && lockNow() == kOkay);
+    for (const int32_t h : {0, 1, 5, -1, -2, -6}) assert(enter(h) == kNotFoundError && unlock("right", h) == kNotFoundError);
+    assert(enter() == kDeniedError && unlock("right") == kOkay);
 
     // Others: another account, a program without the entitlement.
     caller = {502, true};
@@ -259,7 +260,7 @@ static void testSelectors() {
     caller = {0, false};
     assert(reported(-501) && !reported(-3) && !reported(-502));
     caller = {502, true};
-    assert(!reported(-3) && !reported(-501));
+    assert(!reported(-3) && reported(-501));  // reading needs no right
     caller = {501, true};
 
     // The switch.
@@ -282,6 +283,41 @@ static void testSelectors() {
     caller = {501, true};
     clockMs += 30000;
     assert(unlock("right") == kOkay && enter() == kOkay);
+    // Any program can make securityd try passwords. That does not hold up the lock screen, nor the other way round.
+    assert(lockNow() == kOkay);
+    const opd_host::Caller applekeystored = {0, true, false};
+    caller = applekeystored;
+    for (tries = 0; unlock("guess", -501) == kDeniedError; ++tries) assert(tries < 20);
+    assert(tries == opd2515_sec::kFvFreeFailures && unlock("right", -501) == kNotReadyError);
+    caller = {501, true};
+    assert(enter() == kDeniedError && unlock("right") == kOkay && enter() == kOkay);
+    d.stop();
+
+    // opd-unlockd hangs: only the first unlock waits for it. The next ones fail at once until it is back.
+    std::atomic<bool> hang{true};
+    std::thread stuck([&] {
+        caller = {0, false};
+        GraceRequest r{};
+        assert(call(0x4f504404, {reinterpret_cast<uint64_t>(&r), sizeof(r)}) == kOkay);
+        while (hang) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(call(0x4f504402, {r.id, kGraceVerified}) == kNotFoundError);
+    });
+    while (sessionState()[3] == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // A second caller queues up behind the first and is not posted.
+    assert(lockNow() == kOkay);
+    const uint64_t posted = gBoard.lastId;
+    std::thread second([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        assert(unlock("right") == kNotReadyError);
+    });
+    assert(unlock("right") == kNotReadyError);
+    second.join();
+    assert(sessionState()[3] == 0 && unlock("right") == kNotReadyError && gBoard.lastId == posted + 1);
+    hang = false;
+    stuck.join();
+    assert(enter() == kDeniedError);  // the late answer changed nothing
+    d.start(0x4f504404);
+    assert(sessionState()[3] == 1 && unlock("right") == kOkay && enter() == kOkay);
     d.stop();
 
     // opd-unlockd has gone.
