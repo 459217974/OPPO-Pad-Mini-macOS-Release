@@ -20,6 +20,84 @@
 
 using namespace opd2515_video;
 
+static std::vector<uint8_t> bytesOf(const char *h) {
+    std::vector<uint8_t> out;
+    for (; *h; h += 2) {
+        unsigned v = 0;
+        assert(std::sscanf(h, "%2x", &v) == 1);
+        out.push_back(uint8_t(v));
+    }
+    return out;
+}
+
+// The key of a codec property, as a program sends it. The good ones are Python's plistlib.dumps(name, fmt=FMT_BINARY), the others such a
+// list with one thing changed. Each lies in memory of its own size: a read past it is seen.
+static void testPropertyName() {
+    using Bytes = std::vector<uint8_t>;
+    char name[96];
+    const auto read = [&name](const Bytes &list, uint32_t room = sizeof name) {
+        const std::vector<uint8_t> exact(list);   // no room behind the last byte
+        memset(name, 'x', sizeof name);
+        return vtwire::plistString(exact.data(), uint32_t(exact.size()), name, room);
+    };
+    const Bytes brief = bytesOf("62706c69737430305b546872656164436f756e74080000000000000101000000000000000100000000000000000000000000000014");
+    const Bytes lengthy = bytesOf("62706c69737430305f102645787065637465644672616d65526174655f45787065637465644672616d65526174655f3630"
+                              "080000000000000101000000000000000100000000000000000000000000000031");
+    assert(read(brief) && !strcmp(name, "ThreadCount"));
+    assert(read(lengthy) && !strcmp(name, "ExpectedFrameRate_ExpectedFrameRate_60"));
+    assert(read(brief, 12) && !read(brief, 11) && !read(brief, 0));   // the NUL has to fit
+    assert(!read(bytesOf("62706c6973743030d1010251611001080b0d000000000000010100000000000000030000000000000000000000000000000f")));   // {"a": 1}
+    assert(!read(bytesOf("62706c69737430306100e908000000000000010100000000000000010000000000000000000000000000000b")));                 // UTF-16
+
+    // `list` with the 8 bytes at `at` from its end replaced: 24 the count of objects, 16 the top one, 8 where the table of offsets is.
+    const auto with = [](Bytes list, std::initializer_list<std::pair<size_t, uint64_t>> changes) {
+        for (const auto &c : changes) for (unsigned i = 0; i < 8; ++i) list[list.size() - c.first + i] = uint8_t(c.second >> (56 - 8 * i));
+        return list;
+    };
+    // The table's place plus its size wraps to 0: the read went to an address of the sender's choice, 2^46 bytes away here.
+    Bytes wraps(48);
+    memcpy(wraps.data(), "bplist00", 8);
+    wraps[16 + 6] = wraps[16 + 7] = 1;
+    assert(!read(with(wraps, {{24, ~0ull - 15}, {16, 1ull << 46}, {8, 16}})));
+    for (const uint64_t top : {0ull, 1ull, 1ull << 32, 1ull << 63, ~0ull - 16}) {
+        assert(!read(with(brief, {{24, ~0ull - 19}, {16, top}})));             // the table at 20, its end at 0
+        assert(!read(with(brief, {{24, ~0ull}, {16, top}, {8, 21}})));         // ... at 20
+        assert(!read(with(brief, {{24, ~0ull}, {16, top}, {8, ~0ull}})));
+        assert(!read(with(brief, {{8, top}})) || top == 20);                   // the table elsewhere: before the objects, past the end
+    }
+    for (unsigned size = 0; size < 256; ++size) {   // the size of an offset
+        Bytes list = brief;
+        list[list.size() - 26] = uint8_t(size);
+        assert(read(list) == (size == 1));
+        list = with(list, {{24, 1ull << 63}, {16, 1ull << 62}});   // times 2, 4, 8: wraps
+        assert(!read(list));
+    }
+    for (unsigned form = 0; form < 256; ++form) {   // the marker of a long string's length: 0x10 one byte, ... 0x1f 32768 of them
+        Bytes list = lengthy;
+        list[9] = uint8_t(form);
+        assert(read(list) == (form == 0x10));
+    }
+    for (unsigned length = 0; length < 256; ++length) {   // the length itself: 38 there are, and the table's byte after them
+        Bytes list = lengthy;
+        list[10] = uint8_t(length);
+        assert(read(list) == (length <= 39));
+    }
+    Bytes far = lengthy;   // a length of 8 bytes that wraps with its place
+    far[9] = 0x13;
+    for (unsigned i = 10; i < 18; ++i) far[i] = 0xff;
+    assert(!read(far));
+    for (unsigned at = 0; at < 256; ++at) {   // where the string is: its marker is at 8, and the T after it (0x54) reads as one for 4 characters
+        Bytes list = brief;
+        list[20] = uint8_t(at);
+        assert(read(list) == (at == 8 || at == 9));
+    }
+    for (const Bytes &whole : {brief, lengthy})
+        for (size_t n = 0; n < whole.size(); ++n) {   // cut short, at the end and at the start
+            assert(!read(Bytes(whole.begin(), whole.begin() + long(n))));
+            assert(!read(Bytes(whole.end() - long(n), whole.end())));
+        }
+}
+
 static void testHardwareConstants() {
     assert(kVpuBase == 0x02000000ULL);
     assert(kVideoCcBase == 0x020f0000ULL);
@@ -1729,6 +1807,7 @@ static void testLostFrames() {
 }
 
 int main() {
+    testPropertyName();
     testMessagePieces();
     testFrameReplies();
     testMessageSurfaces();
