@@ -79,11 +79,21 @@ static double currentEffectiveScale(CGDirectDisplayID d) {
     return shortSide ? (1680.0 / (double)shortSide) : 0.0;
 }
 
-static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
+static double currentRefreshHz(CGDirectDisplayID d) {
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+    if (!cur) return 0.0;
+    double hz = CGDisplayModeGetRefreshRate(cur);
+    CGDisplayModeRelease(cur);
+    return hz;
+}
+
+// Sets the HiDPI mode of targetEff, if it exists. wantHz is the refresh rate from before a rotation, 0 to keep the current one.
+static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double wantHz) {
     if (targetEff <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
     BOOL landscape = (cw > ch);
     CGDisplayModeRelease(cur);
 
@@ -91,24 +101,28 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
     size_t longTarget  = (size_t)llround(2520.0 / targetEff);
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
-    if (cw == tw && ch == th) return;
+    uint32_t targetMilli = (uint32_t)llround(targetEff * 1000.0);
+    if (cw == tw && ch == th && !opd_unlock::scaledModeLostRefreshRate(targetMilli, wantHz, curHz)) return;
+    if (wantHz <= 0.0) wantHz = curHz;
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
     if (!modes) return;
 
     CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
+    opd_unlock::DisplayModeFit bestFit;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
         size_t pw = CGDisplayModeGetPixelWidth(m);
         if (pw != w * 2) continue;
         if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        if (diff < bestDiff) { bestDiff = diff; best = m; }
+        opd_unlock::DisplayModeFit fit;
+        fit.sizeDiff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
+        fit.refreshHz = CGDisplayModeGetRefreshRate(m);
+        if (opd_unlock::isBetterDisplayMode(fit, bestFit, wantHz)) { bestFit = fit; best = m; }
     }
-    if (best) {
+    if (best && opd_unlock::isWantedDisplaySize(bestFit)) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
@@ -600,6 +614,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     const auto beforeDisplays = collectOnlineDisplays();
     const CGDirectDisplayID builtinBefore = builtinDisplayIn(beforeDisplays);
     double savedScale = currentEffectiveScale(builtinBefore);
+    double savedHz = currentRefreshHz(builtinBefore);
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
     }
@@ -619,7 +634,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             if (savedScale > 0.5 &&
                 opd2515_orient::shouldPreserveBuiltinHiDpiScale(static_cast<uint32_t>(d),
                                                                 static_cast<uint32_t>(builtinBefore))) {
-                preserveHiDPIScale(d, savedScale);
+                preserveHiDPIScale(d, savedScale, savedHz);
             }
             guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
@@ -853,7 +868,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         uint32_t curScale = readCurrentEffectiveScaleMilli(d);
         int32_t diff = (int32_t)curScale - (int32_t)saved.scaleMilli;
         if (curScale > 0u && (diff > 25 || diff < -25)) {
-            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0);
+            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0, 0.0);
         }
     }
 }

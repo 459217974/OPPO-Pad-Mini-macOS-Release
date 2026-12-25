@@ -5,6 +5,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@ int main(int argc, const char *argv[]) {
         CGDirectDisplayID d = resolveBuiltinDisplayID();
         if (argc < 2 || strcmp(argv[1], "status") == 0) {
             printCurrent(d);
+            printf("display: vendor=0x%x product=0x%x\n", CGDisplayVendorNumber(d), CGDisplayModelNumber(d));
             return 0;
         }
         NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
@@ -60,6 +62,7 @@ int main(int argc, const char *argv[]) {
 
         CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
         BOOL landscape = cur && (CGDisplayModeGetWidth(cur) > CGDisplayModeGetHeight(cur));
+        double curHz = cur ? CGDisplayModeGetRefreshRate(cur) : 0.0;
         if (cur) CGDisplayModeRelease(cur);
 
         size_t tw = 0, th = 0;
@@ -83,11 +86,32 @@ int main(int argc, const char *argv[]) {
         }
 
         CGDisplayModeRef best = NULL;
+        double bestHzDiff = 1e9;
+        double bestHz = -1.0;
         for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
             CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
             size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
             size_t pw = CGDisplayModeGetPixelWidth(m);
-            if (w == tw && h == th && pw == w * 2) { best = m; break; }
+            if (w == tw && h == th && pw == w * 2) {
+                double hz = CGDisplayModeGetRefreshRate(m);
+                double hzDiff = (curHz > 0.0) ? fabs(hz - curHz) : 0.0;
+                BOOL better = NO;
+                if (!best) {
+                    better = YES;
+                } else if (curHz > 0.0) {
+                    if (hzDiff < bestHzDiff - 0.01 ||
+                        (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
+                        better = YES;
+                    }
+                } else if (hz > bestHz) {
+                    better = YES;
+                }
+                if (better) {
+                    best = m;
+                    bestHzDiff = hzDiff;
+                    bestHz = hz;
+                }
+            }
         }
         if (!best) {
             fprintf(stderr, "HiDPI mode %zux%zu not found\n", tw, th);

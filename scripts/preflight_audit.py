@@ -1174,6 +1174,22 @@ def gate_c_host_unit_test(
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
+    swift_scale = ROOT / "tools/tablet/OPDTouchControl/OPDDisplayScaleCore.swift"
+    swift_scale_test = ROOT / "tests/display_scale_swift_test.swift"
+    if run_macos and swift_scale.is_file() and swift_scale_test.is_file():
+        jobs.append(lambda: _run_swift("display_scale_swift_test", [swift_scale, swift_scale_test]))
+
+    override_test = ROOT / "tests/test_display_override_installer.py"
+    if run_macos and override_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_display_override_installer",
+                override_test,
+                [ROOT / "tools/tablet/install-opd-display-override.sh",
+                 ROOT / "tools/tablet/DisplayVendorID-610/DisplayProductID-756e6b6e"],
+            )
+        )
+
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"
     if run_macos and swift_sanitizer.is_file() and swift_sanitizer_test.is_file():
@@ -1399,6 +1415,7 @@ def gate_c_host_unit_test(
             ROOT / "board/opd2515/package/Opd2515Ethernet.cpp",
             ROOT / "board/opd2515/package/Opd2515BtService.cpp",
             ROOT / "board/opd2515/package/Opd2515HwMon.cpp",
+            ROOT / "tools/tablet/DisplayVendorID-610/DisplayProductID-756e6b6e",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):

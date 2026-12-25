@@ -966,9 +966,11 @@ nld_patches = [
         '        }\n'
         '        if(!dpout && us>native_legacy_direct[4])native_legacy_direct[4]=us;',
     ),
-    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer)
-    # so macOS WindowServer/QuartzCore performs 100% GPU rotation (0/90/180/270) & HiDPI scaling (2.5x/2.625x)
-    # into a 1:1 1680x2520 scanout surface for DPU13 120Hz zero-copy direct flips, plus reason=3 diag capture.
+    # Phase R0: Truthful IOMFB capability properties: no HW scaler, no HW rotation/flip, single full-frame layer.
+    # Built-in RGBLayer_MaxScale=2 is the exception: SkyLight only offers modes drawn smaller than the panel (2.5x, 2.625x)
+    # when it is above 1. The text fixup of AppleDisplay::update_display_limits in board.toml keeps QuartzCore from taking
+    # it for a hardware scaler, so the GPU enlarges those modes to a 1:1 1680x2520 scanout surface. Also captures diagnostics
+    # of rejected surfaces (reason=3).
     (
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);',
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);\n'
@@ -997,8 +999,10 @@ nld_patches = [
         '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);',
-        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) ||\n'
-        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;\n'
+        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) ||\n'
+        '               !putNumber(scaling,"RGBLayer_MaxScale",opd2515_disp::rgbLayerMaxScale(dpout)) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",1) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MaxScale",1))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
         '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&\n'

@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
                dec.forceNativePassword ? "true" : "false",
                dstPresent ? "true" : "false",
                dstPresent ? dst.rotationDeg : 0u,
-               dstPresent ? dst.scaleMilli : 2500u,
+               dstPresent ? dst.scaleMilli : kDefaultDisplayScaleMilli,
                (dstPresent ? dst.autoRotateEnable : true) ? "true" : "false",
                (dstPresent && dst.autoRotateLandscapeOnly) ? "true" : "false",
                (dstPresent ? dst.rotationLocked : false) ? "true" : "false",

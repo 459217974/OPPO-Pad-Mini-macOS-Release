@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1218,9 +1219,12 @@ inline NextBootAutoLogin nextBootAutoLogin(bool userSet, bool addon, bool saved,
 // Written by opd-unlockd, readable by root only.
 static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
 
+// The panel's own pixels at 2 pixels per point. Any other scale is drawn smaller and enlarged by the GPU.
+static constexpr uint32_t kDefaultDisplayScaleMilli = 2000u;
+
 struct DisplayAlignState {
     uint32_t rotationDeg       = 0u;     // Canonical: 0, 90, 180, 270
-    uint32_t scaleMilli        = 2500u;  // Effective HiDPI scale * 1000 (e.g. 2000=2.0x, 2500=2.5x, 2625=2.625x; 0=unspecified)
+    uint32_t scaleMilli        = kDefaultDisplayScaleMilli;  // Effective HiDPI scale * 1000 (e.g. 2000=2.0x, 2500=2.5x, 2625=2.625x; 0=unspecified)
     bool     autoRotateEnable  = true;
     bool     autoRotateLandscapeOnly = false; // automatic rotation uses 90 and 270 degrees only
     bool     rotationLocked    = false;
@@ -1268,6 +1272,34 @@ inline uint32_t clampDisplayScaleMilli(uint32_t scaleMilli) {
     if (scaleMilli < 1000u) return 1000u;
     if (scaleMilli > 4000u) return 4000u;
     return scaleMilli;
+}
+
+// A HiDPI mode while the one for a wanted size is being chosen.
+struct DisplayModeFit {
+    double sizeDiff  = 1e9;  // width and height difference to the wanted size, in points
+    double refreshHz = 0.0;
+};
+
+// Whether the mode found is the wanted size, up to rounding. When the wanted scale does not exist, for example after its
+// display override was removed, the current mode stays.
+inline bool isWantedDisplaySize(const DisplayModeFit &fit) {
+    return fit.sizeDiff <= 4.0;
+}
+
+// The mode list holds one entry per refresh rate for each size. Size decides first; among equal sizes the entry nearest to
+// wantHz wins, and the first one when wantHz is unknown.
+inline bool isBetterDisplayMode(const DisplayModeFit &candidate, const DisplayModeFit &best, double wantHz) {
+    if (candidate.sizeDiff != best.sizeDiff) return candidate.sizeDiff < best.sizeDiff;
+    if (!(wantHz > 0.0)) return false;
+    return std::fabs(candidate.refreshHz - wantHz) + 0.01 < std::fabs(best.refreshHz - wantHz);
+}
+
+// Whether a rotation at a scale other than 2x kept the size but changed the refresh rate, so the mode has to be set again.
+inline bool scaledModeLostRefreshRate(uint32_t scaleMilli, double beforeHz, double nowHz) {
+    if (scaleMilli < 1000u || beforeHz <= 0.0) return false;
+    const uint32_t off = scaleMilli > kDefaultDisplayScaleMilli ? scaleMilli - kDefaultDisplayScaleMilli
+                                                               : kDefaultDisplayScaleMilli - scaleMilli;
+    return off > 25u && std::fabs(nowHz - beforeHz) > 0.5;
 }
 
 inline uint32_t computeLockscreenTargetRotation(const DisplayAlignState &saved, int liveDisplayDeg) {
@@ -1398,7 +1430,7 @@ inline bool parseDisplayStateJson(const std::string &json, DisplayAlignState &ou
     out = DisplayAlignState{};
     uint64_t rot = 0;
     if (!json_detail::findJsonU64(json, "rotationDeg", rot)) return false;
-    uint64_t sc = 2500u;
+    uint64_t sc = kDefaultDisplayScaleMilli;
     (void)json_detail::findJsonU64(json, "scaleMilli", sc);
     bool autoRot = true, landscapeOnly = false, locked = false, dynVol = true;
     (void)json_detail::findJsonBool(json, "autoRotateEnable", autoRot);

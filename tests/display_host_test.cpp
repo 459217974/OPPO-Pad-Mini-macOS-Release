@@ -357,6 +357,12 @@ static void testSerializedIdleTime() {
         assert(!parseSerializedInteger(bad, v) && v == UINT64_MAX);
 }
 
+static void test_rgb_layer_max_scale() {
+    static_assert(rgbLayerMaxScale(true) == 1u, "external displays have no scaled modes");
+    // 1680/1280 = 1.3125 is the largest enlargement of the offered modes.
+    static_assert(rgbLayerMaxScale(false) * 1280u >= 1680u, "the panel accepts the 2.625x mode");
+}
+
 static void test_dpu_vblank_irq_state_machine() {
     // Independent hardware truth assertions from alor-sde-common.dtsi & DPU 13.0 INTF_1 map:
     static_assert(kMdssGicSpi == 83u && kMdssGicIntId == 115u, "MDSS GIC SPI 83 -> INTID 115");
@@ -964,6 +970,7 @@ int main() {
     test_ulps_helpers();
     testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
+    test_rgb_layer_max_scale();
     test_dpu_vblank_irq_state_machine();
     if (idle_display_tests::run() != 0) return 1;
     printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, automatic refresh)\n");
