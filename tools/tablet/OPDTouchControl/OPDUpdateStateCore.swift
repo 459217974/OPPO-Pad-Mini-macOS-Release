@@ -29,9 +29,35 @@ public enum OPDUpdatePhase: Equatable, Sendable {
     }
 }
 
+/// The root service that writes updates. Without it the page can only look for them.
+public enum OPDUpdateServiceState: Equatable, Sendable {
+    case unknown
+    case running
+    /// Its files are in place, but it does not answer.
+    case notResponding
+    case notInstalled
+
+    public static func of(answered: Bool, filesInstalled: Bool) -> OPDUpdateServiceState {
+        if answered { return .running }
+        return filesInstalled ? .notResponding : .notInstalled
+    }
+
+    public var isMissing: Bool { self == .notResponding || self == .notInstalled }
+
+    public var text: String {
+        switch self {
+        case .unknown: return "正在连接…"
+        case .running: return "opd-updaterd 在线（免密签名校验）"
+        case .notResponding: return "已安装，没有响应（只能检查更新）"
+        case .notInstalled: return "没有安装（只能检查更新）"
+        }
+    }
+}
+
 public enum OPDUpdateBanner: Equatable, Sendable, Identifiable {
     case autoRollbackDetected(OPDRollbackRecord)
     case daemonNeedsUpgrade(currentVersion: String, targetVersion: String, reachable: Bool)
+    case serviceMissing(installed: Bool)
     case canaryReadyToPromote(release: String, gitSha: String)
     case stagedAwaitingReboot(release: String)
 
@@ -39,6 +65,7 @@ public enum OPDUpdateBanner: Equatable, Sendable, Identifiable {
         switch self {
         case .autoRollbackDetected(let r): return "rollback:\(r.failedRelease):\(r.detectedAt)"
         case .daemonNeedsUpgrade(let cur, let tgt, let r): return "daemon:\(cur):\(tgt):\(r)"
+        case .serviceMissing(let installed): return "service:\(installed)"
         case .canaryReadyToPromote(let rel, _): return "promote:\(rel)"
         case .stagedAwaitingReboot(let rel): return "reboot:\(rel)"
         }
@@ -119,7 +146,11 @@ public enum OPDUpdateUIStateMachine {
     }
 
     public static func progressTitle(stage: String) -> String {
-        stage == "daemon" ? "正在升级后台更新服务" : "正在写入 next 槽位"
+        switch stage {
+        case "daemon": return "正在升级后台更新服务"
+        case "daemon-install": return "正在安装后台更新服务"
+        default: return "正在写入 next 槽位"
+        }
     }
 
     public static func releaseTitle(_ res: OPDCheckResult) -> String {
@@ -181,7 +212,8 @@ public enum OPDUpdateUIStateMachine {
     public static func deriveSnapshot(
         status: OPDUpdaterStatus,
         checkResult: OPDCheckResult?,
-        phase: OPDUpdatePhase
+        phase: OPDUpdatePhase,
+        service: OPDUpdateServiceState = .unknown
     ) -> OPDUpdateUISnapshot {
         var banners: [OPDUpdateBanner] = []
 
@@ -199,6 +231,10 @@ public enum OPDUpdateUIStateMachine {
                 targetVersion: OPDUpdaterConstants.updaterVersion,
                 reachable: status.daemonReachable
             ))
+        }
+
+        if service.isMissing {
+            banners.append(.serviceMissing(installed: service == .notResponding))
         }
 
         // 2. Canary healthy on next slot -> promote/rollback banner (green)

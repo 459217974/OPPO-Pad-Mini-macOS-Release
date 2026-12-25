@@ -53,8 +53,8 @@ struct OPDUpdateView: View {
                         .foregroundStyle(bg.tripped ? .orange : (bg.confirmed ? .green : .secondary))
                 }
                 LabeledContent("后台更新守护") {
-                    Text(updateStore.status.daemonReachable ? "opd-updaterd 在线（免密签名校验）" : "未连接（仅可只读检查）")
-                        .foregroundStyle(updateStore.status.daemonReachable ? .green : .secondary)
+                    Text(updateStore.service.text)
+                        .foregroundStyle(updateStore.service == .running ? .green : .secondary)
                 }
 
                 HStack {
@@ -223,7 +223,7 @@ struct OPDUpdateView: View {
                                 Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy)
+                            .disabled(updateStore.phase.isBusy || updateStore.service.isMissing)
                         } else if case .rebootToTryCanary = snap.primaryAction {
                             Button {
                                 updateStore.rebootNow()
@@ -244,7 +244,7 @@ struct OPDUpdateView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade)
+                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || updateStore.service.isMissing)
                         }
                         Spacer()
                     }
@@ -373,7 +373,29 @@ struct OPDUpdateView: View {
                 }
                 Spacer()
                 Button("一键升级守护进程") {
-                    updateStore.upgradeDaemon()
+                    updateStore.installDaemon()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(updateStore.phase.isBusy)
+            }
+            .padding(4)
+
+        case .serviceMissing(let installed):
+            HStack(spacing: 10) {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(installed ? "后台更新服务没有响应" : "没有安装后台更新服务")
+                        .font(.subheadline.weight(.semibold))
+                    Text("现在只能检查更新，不能写入新版本。\(installed ? "重新安装" : "安装")时 macOS 会要求输入管理员密码。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(installed ? "重新安装" : "安装") {
+                    updateStore.installDaemon()
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)

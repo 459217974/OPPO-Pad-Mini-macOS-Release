@@ -177,6 +177,20 @@ private func testNothingPublishedYet() {
     expect(OPDUpdateUIStateMachine.releaseTitle(res).contains("发现"), "a new release is")
 }
 
+private func testUpdateServiceInstall() {
+    expect(OPDUpdateServiceState.of(answered: true, filesInstalled: false) == .running, "an answer means that it runs")
+    expect(OPDUpdateServiceState.of(answered: false, filesInstalled: true) == .notResponding, "installed but silent")
+    expect(OPDUpdateServiceState.of(answered: false, filesInstalled: false) == .notInstalled, "not installed")
+
+    func banners(_ service: OPDUpdateServiceState) -> [OPDUpdateBanner] {
+        OPDUpdateUIStateMachine.deriveSnapshot(status: OPDUpdaterStatus(), checkResult: nil, phase: .idle, service: service).banners
+    }
+    expect(banners(.notInstalled) == [.serviceMissing(installed: false)], "offers to install the service")
+    expect(banners(.notResponding) == [.serviceMissing(installed: true)], "offers to install it again")
+    expect(banners(.running).isEmpty && banners(.unknown).isEmpty, "no offer while it runs or before the first answer")
+    expect(OPDUpdateUIStateMachine.progressTitle(stage: "daemon-install").contains("安装"), "installing is not called upgrading")
+}
+
 @main
 struct UpdateUIStateSwiftTestMain {
     static func main() {
@@ -184,6 +198,7 @@ struct UpdateUIStateSwiftTestMain {
         testPrimaryActionsAndBlockers()
         testLocalDropFilteringAndFormatting()
         testNothingPublishedYet()
-        print("PASS: update_ui_state_swift_test (4/4 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet 100% GREEN)")
+        testUpdateServiceInstall()
+        print("PASS: update_ui_state_swift_test (5/5 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet, service install 100% GREEN)")
     }
 }

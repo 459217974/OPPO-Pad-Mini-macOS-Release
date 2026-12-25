@@ -24,6 +24,12 @@ final class OPDUpdaterDaemonClient {
         return nil
     }
 
+    /// The files that `opd-updater install-daemon` puts in place.
+    static func isDaemonInstalled() -> Bool {
+        FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist") &&
+            FileManager.default.isExecutableFile(atPath: "/Library/Application Support/org.unixnu.OPDUpdater/opd-updater")
+    }
+
     static func sendStreaming(
         _ payload: [String: Any],
         timeoutSec: Int = 300,
@@ -128,6 +134,7 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
     @Published var status: OPDUpdaterStatus = OPDUpdaterStatus()
+    @Published var service: OPDUpdateServiceState = .unknown
     @Published var checkResult: OPDCheckResult? = nil
     @Published var localPackagePath: String? = nil
     @Published var phase: OPDUpdatePhase = .idle
@@ -135,7 +142,7 @@ final class OPDUpdateStore: ObservableObject {
     @Published var infoMessage: String? = nil
 
     var uiSnapshot: OPDUpdateUISnapshot {
-        OPDUpdateUIStateMachine.deriveSnapshot(status: status, checkResult: checkResult, phase: phase)
+        OPDUpdateUIStateMachine.deriveSnapshot(status: status, checkResult: checkResult, phase: phase, service: service)
     }
 
     init() {
@@ -149,15 +156,22 @@ final class OPDUpdateStore: ObservableObject {
 
     func refreshStatus() {
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 15)
-                ?? OPDUpdaterDaemonClient.runCLI(["status", "--json"])
-            guard let data,
-                  let env = try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: data),
-                  env.ok, let st = env.data else {
-                return
-            }
-            await MainActor.run {
-                self.status = st
+            let answer = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 15)
+            let service = OPDUpdateServiceState.of(answered: answer != nil,
+                                                   filesInstalled: OPDUpdaterDaemonClient.isDaemonInstalled())
+            let data = answer ?? OPDUpdaterDaemonClient.runCLI(["status", "--json"])
+            var st = data
+                .flatMap { try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: $0) }
+                .flatMap { $0.ok ? $0.data : nil }
+            // The command line tool only looks whether the socket exists, and that outlives the service.
+            if answer == nil { st?.daemonReachable = false }
+            await MainActor.run { [st] in
+                self.service = service
+                if let st {
+                    self.status = st
+                } else if answer == nil {
+                    self.status.daemonReachable = false
+                }
             }
         }
     }
@@ -186,14 +200,17 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
 
-    func upgradeDaemon() {
+    /// Installs the service, or replaces it with the version in this app. macOS asks for an administrator password.
+    func installDaemon() {
         guard !phase.isBusy else { return }
         guard let bin = OPDUpdaterDaemonClient.bundledCLIPath() else {
             phase = .error("未找到内置 opd-updater 可执行文件")
             return
         }
         infoMessage = nil
-        phase = .staging(stage: "daemon", message: "正在升级后台更新服务 opd-updaterd…", fraction: 0.3, bytesDone: 0, bytesTotal: 0)
+        let upgrade = service == .running
+        let verb = upgrade ? "升级" : "安装"
+        phase = .staging(stage: upgrade ? "daemon" : "daemon-install", message: "正在\(verb)后台更新服务 opd-updaterd…", fraction: 0.3, bytesDone: 0, bytesTotal: 0)
         let appPath = Bundle.main.bundlePath
         let escapedBin = bin.replacingOccurrences(of: "'", with: "'\\''")
         let escapedApp = appPath.replacingOccurrences(of: "'", with: "'\\''")
@@ -212,10 +229,18 @@ final class OPDUpdateStore: ObservableObject {
                 let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 if proc.terminationStatus == 0 {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    await MainActor.run {
-                        self.phase = .idle
-                        self.infoMessage = "后台更新服务已升级至 opd-updaterd v\(OPDUpdaterConstants.updaterVersion)。"
+                    var answered = false
+                    for _ in 0..<10 where !answered {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        answered = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 5) != nil
+                    }
+                    await MainActor.run { [answered] in
+                        if answered {
+                            self.phase = .idle
+                            self.infoMessage = "后台更新服务已\(verb)（opd-updaterd v\(OPDUpdaterConstants.updaterVersion)）。"
+                        } else {
+                            self.phase = .error("后台更新服务已\(verb)，但没有响应。请重启平板后再打开这里。")
+                        }
                         self.refreshStatus()
                     }
                 } else {
@@ -226,7 +251,7 @@ final class OPDUpdateStore: ObservableObject {
                             self.phase = .idle
                             return
                         }
-                        self.phase = .error("升级后台服务失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+                        self.phase = .error("\(verb)后台更新服务失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
                     }
                 }
             } catch {
