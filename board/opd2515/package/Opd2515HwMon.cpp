@@ -61,6 +61,10 @@ void     opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64
                                      uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
 
 void     opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
+uint32_t opd2515_gpu_recover_get(void);
+int      opd2515_gpu_recover_set(uint32_t on);
+int      opd2515_gpu_recover_inject(uint32_t what);
+void     opd2515_gpu_recover_format(char *buf, size_t cap);
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -200,6 +204,7 @@ static struct sysctl_oid       gOidTorchMa = {};
 static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
+static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -1132,6 +1137,24 @@ static int sysctlDpStatus(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return sysctlDiagString(req, gHwMonLock, 384u, opd2515_dp_format_status);
 }
 
+static int sysctlGpuRecover(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(opd2515_gpu_recover_get());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    return val < 0 ? EINVAL : opd2515_gpu_recover_set(static_cast<uint32_t>(val));
+}
+
+static int sysctlGpuInject(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = 0;
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    return val < 0 ? EINVAL : opd2515_gpu_recover_inject(static_cast<uint32_t>(val));
+}
+
+static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
+}
+
 static int sysctlIdleEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = static_cast<int>(opd2515_idle_mode());
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -1234,6 +1257,9 @@ static void registerSysctls() {
     regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
+    regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
+    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
+    regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }
 

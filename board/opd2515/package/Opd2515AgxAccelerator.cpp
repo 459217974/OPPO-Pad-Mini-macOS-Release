@@ -386,6 +386,9 @@ void ml_phys_write_word(vm_offset_t paddr, unsigned int data);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
 void opd2515_gpu_agx_stat(void * line);
+uint32_t opd2515_gpu_close_wait_ms(void);
+void opd2515_gpu_space_exempt(uint32_t space);
+uint32_t opd2515_gpu_space_faults(uint32_t space);
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);     /* KFP, KFIX: the physical aperture (sptm pmap.h) */
 boolean_t pmap_valid_address(uint64_t addr);
 void _disable_preemption(void);
@@ -899,7 +902,8 @@ agx_owned_coherent(void)
 /*
  * NMK (K-NM1, 30 Nov; NMPREP P1 4 Dec on kit2-app1), boot-arg agx-getstatus=1 (default 0: GetStatus answers
  * kIOReturnUnsupported, "no counters", as before): GetStatus answers NativeAdrenoAbiStatus with the GPU half's counts
- * (opd2515_gpu_agx_status: faults = restarts that failed, suspends = restarts done; 0 / 0 on the software stand-in).
+ * (opd2515_gpu_agx_status: faults = restarts that failed, suspends = restarts done; 0 / 0 on the software stand-in), and in
+ * faults also the hangs this connection caused itself (opd2515_gpu_space_faults; never for the render server).
  * NativeMetal b17c4b7 needs it: its device open fails on any GetStatus error (rust/backend-xnu-adreno/src/lib.rs:509-517); a
  * faults change is a GpuFault + purge, a suspends change a purge only (:1650-1672). Behind a word because Turnip reads the
  * answer: our pinned Turnip (UniXNU fce0acbe turnip-darwin-kmd.patch :1741-1754 + turnip-darwin-keep-device-after-restart.patch)
@@ -1833,6 +1837,9 @@ AGXDeviceUserClient::mount(void)
 			}
 		}
 		if (r == kIOReturnSuccess) {
+			if (gpu_ == &agx_a840 && agx_is_render_server(name_, sizeof(name_))) {
+				opd2515_gpu_space_exempt(space_);
+			}
 			next_ = 1;
 			queues_ = 1;
 			live_ = true;
@@ -2081,7 +2088,7 @@ AGXDeviceUserClient::releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor *
 
 /*
  * Every buffer out of the GPU's space and the space given back (lock_ held): after this connection's last fence, waited up
- * to 2 s when `wait`. A fence that never comes (a hang) leaves the buffers mapped and wired and the space kept: nothing the
+ * to opd2515_gpu_close_wait_ms when `wait`. A fence that never comes (a hang) leaves the buffers mapped and wired and the space kept: nothing the
  * GPU may still touch goes back to the VM (Adreno740 clientClose, NativeAdrenoPublish.cpp:577-583).
  */
 void
@@ -2101,7 +2108,7 @@ AGXDeviceUserClient::unmapAll(bool wait)
 		    "attributes), last fence %u\n", name_, space_, made_, imports_, submits_, ibs_, ns / 1000, last_);
 	}
 	if (wait && last_ != 0 && !gpu_->done(last_)) {
-		(void)gpu_->wait(last_, 2000);
+		(void)gpu_->wait(last_, opd2515_gpu_close_wait_ms());
 	}
 	idle = last_ == 0 || gpu_->done(last_);
 	if (idle) {
@@ -2391,6 +2398,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if (gpu_ == &agx_a840) {
 			opd2515_gpu_agx_status(&c[0], &c[1], &c[2], &c[3]);
 		}
+		if (gpu_ == &agx_a840 && !stopped_) {
+			c[0] += opd2515_gpu_space_faults(space_);       /* (hangs of this connection's own; the GPU went on) */
+		}
 		st.faults = c[0];
 		st.suspends = c[1];
 		memcpy(out, &st, sizeof(st));
@@ -2398,7 +2408,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			refused_ |= 1u << mGetStatus;
 			said[0] = c[0];
 			said[1] = c[1];
-			IOLog("agx: %s: GetStatus (agx-getstatus=1): faults %u (restarts failed), suspends %u (restarts done); fences "
+			IOLog("agx: %s: GetStatus (agx-getstatus=1): faults %u (own hangs + restarts failed), suspends %u (restarts done); fences "
 			    "%u issued, %u retired\n", name_, c[0], c[1], c[2], c[3]);
 		}
 		return kIOReturnSuccess;
