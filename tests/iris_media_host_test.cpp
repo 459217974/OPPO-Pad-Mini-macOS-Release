@@ -349,6 +349,27 @@ void startAtChange() {
     d.close();
 }
 
+// Why a drain's last buffer must not be taken for a change's: with CAPTURE set up again the drain is over, and the START that ends it
+// for the client fails the session.
+void drainIsNoChange() {
+    for (const bool again : {false, true}) {
+        Decoder d;
+        d.open(0x30395056, 1920, 1080);
+        settings(1920, 1080);
+        expectEvent(SourceChange);
+        d.capture(1920, 1088, 1920, 1080);
+        uint32_t stop[18] = {1}, start[18] = {0};
+        assert(!d.call(DecoderCmd, stop, sizeof stop));
+        last(HFI_BUF_FW_FLAG_LAST);
+        expectLast();
+        expectEvent(Eos);
+        if (again) { d.release(); d.capture(1920, 1088, 1920, 1080); }
+        assert(!d.call(DecoderCmd, start, sizeof start) == !again);
+        assert((gSession->state == QcomIrisError) == again);
+        d.close();
+    }
+}
+
 // The firmware does not answer the stop: the client's buffers stay mapped, and are not given back (REQBUFS), until the session is closed.
 void stopWithoutAnswer() {
     Decoder d;
@@ -379,6 +400,7 @@ int main() {
     drainAcross();
     lastWithoutBuffer();
     startAtChange();
+    drainIsNoChange();
     stopWithoutAnswer();
     puts("iris_media_host_test: PASS");
 }

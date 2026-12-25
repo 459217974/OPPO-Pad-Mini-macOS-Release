@@ -581,6 +581,15 @@ inline bool takeStreamSize(uint32_t visibleWidth, uint32_t visibleHeight, bool c
     return true;
 }
 
+// The LAST flag of a decoder, on a buffer or as EOS: true where it ends the pictures before a change inside the stream and CAPTURE is to
+// be set up again, false where it ends a drain. Each change has one LAST. It uses the change up even where the change is not followed:
+// left standing, the next drain's LAST would be taken for it once `follow` (a sysctl, at any time) is on.
+inline bool changeAtLast(bool &streamChange, bool follow) {
+    const bool change = streamChange && follow;
+    streamChange = false;
+    return change;
+}
+
 // The rate of the pictures given to an encoder (16.16 a second), from their presentation times: the mean of the last steps, eight at
 // most. OPPO's driver measures it too (msm_vidc_set_auto_framerate). A step backwards or of more than a second is a break in the
 // stream, not its rate: the count starts anew there.

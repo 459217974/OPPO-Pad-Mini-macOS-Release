@@ -1078,7 +1078,7 @@ __attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
             s->colorChanged = true;
         }
     }
-    if (vt_host_size_change) followStream(s, change);
+    if (change || vt_host_size_change) followStream(s, change);   // a change begun is finished, the switch off meanwhile or not
     uint32_t control[2] = {CidMinBuffersForCapture, 0};
     unsigned count = ioctl(s, IocGCtrl, control, sizeof control, sizeof control) ? 8 : control[1] + 2;
     const unsigned inFlight = av1Session(s) && qcom_iris_av1_switches[QcomIrisAv1Capture] ? Av1CaptureInFlight : CaptureInFlight;
@@ -1114,7 +1114,6 @@ void clearReplay(Session *s);
 // buffer attributes. A device that does not take them loses its session, as after an error: a new one at the next sync sample, not
 // from the frames kept, which hold the change. Its buffers are closeDevice's then: a STREAMOFF that failed gave none back.
 __attribute__((noinline)) void changeCapture(Session *s) {
-    s->streamChange = false;
     uint32_t type = TypeCaptureMplane;
     int r = ioctl(s, IocStreamoff, &type, 4, 0);
     if (r) failed(103, r);
@@ -1925,7 +1924,7 @@ void workerMain(void *argument, wait_result_t) {
                 if (s->pendingFrames) --s->pendingFrames;
                 IOLockUnlock(s->lock);
             }
-            const bool change = (e.flags & BufFlagLast) && s->streamChange && vt_host_size_change;
+            const bool change = (e.flags & BufFlagLast) && changeAtLast(s->streamChange, vt_host_size_change);
             if ((e.flags & BufFlagLast) && !change) endDrain(s);
             if (handedOver) dropSurface(s->capture[e.index]);
             if (change) {
@@ -1944,8 +1943,9 @@ void workerMain(void *argument, wait_result_t) {
             if (av1 && answered) av1Answered(s, e.bytesused && !(e.flags & BufFlagError));   // after the surfaces, each of which may take seconds
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             // Inside a change: the LAST flag without a buffer.
-            if (!s->streamChange) endDrain(s);
-            else if (vt_host_size_change) {
+            if (!changeAtLast(s->streamChange, vt_host_size_change)) {
+                endDrain(s);
+            } else {
                 changeCapture(s);
                 if (av1Session(s)) av1Answered(s, false);
             }

@@ -29,9 +29,7 @@ static void testHardwareConstants() {
     assert(kAlorPresetRegs[7].offset == 0xa013cu && kAlorPresetRegs[7].value == 0x99u);
 }
 
-// How many decoder sessions stay open at once. The 4K cases are the numbers of the rule before (2 others: an idle one goes,
-// 3 others: any goes); the upper bounds are those of OPPO's driver for this chip (msm_vidc_alor.c: 16 sessions of 1080p, 4 of
-// 4K, MAX_MBPF 139264) and IrisMedia.cpp's 8 places.
+// When the guest's pixel buffers take the stream's own size.
 static void testStreamSize() {
     using vtwire::takeStreamSize;
     uint32_t w = 854, h = 480;
@@ -45,6 +43,22 @@ static void testStreamSize() {
     assert(takeStreamSize(640, 360, false, w, h) && w == 640 && h == 360);      // started again after a change, from the old description
 }
 
+// Which LAST ends a drain and which one a change, the switch turned while a stream plays.
+static void testChangeAtLast() {
+    using vtwire::changeAtLast;
+    bool change = false;
+    assert(!changeAtLast(change, false) && !changeAtLast(change, true));    // no change: a drain's
+    change = true;
+    assert(changeAtLast(change, true) && !change);
+    assert(!changeAtLast(change, true));                                    // the drain behind the change, or its EOS
+    change = true;
+    assert(!changeAtLast(change, false) && !change);                        // not followed: used up all the same
+    assert(!changeAtLast(change, true));                                    // switched on since: the next drain's LAST is a drain's
+}
+
+// How many decoder sessions stay open at once. The 4K cases are the numbers of the rule before (2 others: an idle one goes,
+// 3 others: any goes); the upper bounds are those of OPPO's driver for this chip (msm_vidc_alor.c: 16 sessions of 1080p, 4 of
+// 4K, MAX_MBPF 139264) and IrisMedia.cpp's 8 places.
 static void testDeviceRoom() {
     using namespace vtwire;
     const uint64_t hd = pictureBlocks(1920, 1080), uhd = pictureBlocks(3840, 2160), dci = pictureBlocks(4096, 2160);
@@ -765,6 +779,7 @@ int main() {
     testHardwareConstants();
     testDeviceRoom();
     testStreamSize();
+    testChangeAtLast();
     testRoomVictims();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
