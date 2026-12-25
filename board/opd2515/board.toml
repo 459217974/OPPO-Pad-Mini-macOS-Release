@@ -375,6 +375,11 @@ opd2515-efi-map = "0000000000000000000000000000000000000000000000000000000000000
 # No Apple PMGR / SEP on SM8845P; required so AMFI does not panic waiting for PMGR.
 vmm-present = 1
 "sleep-disabled" = 1
+# The storage has no effaceable area. Without this property APFS looks for one to get the wrapping key of the container
+# keybag, and writing the first login record of an account fails with ENXIO (apfs_keybag_create, err = 6). With it the
+# key is made from the container and volume UUIDs, so the keybag gives no secrecy. Keep it once a record was written:
+# without it APFS cannot read the keybag, and the account credentials (docs/ACCOUNT_CREDENTIALS.md) stop working.
+"no-effaceable-storage" = 1
 # Size of the kernel's file table; without this it is CONFIG_VNODES (1024) and the desktop runs out of vnodes.
 # When the table is full, opening a file throws out another one with its cached pages. Songyt1110 measured on an
 # OPD2515 that reading 60000 small files again takes 1.3 s with 131072 and 2.3-2.7 s with 32768. A full table takes an
