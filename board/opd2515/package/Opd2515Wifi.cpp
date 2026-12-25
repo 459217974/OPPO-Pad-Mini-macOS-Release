@@ -509,7 +509,7 @@ struct WifiCtrlState {
     SaQueryProof      saProof;
     bool              saTest = false;      // not because of a silence: only the answer counts
     volatile bool     pendSaTest = false;
-    volatile bool     quietRejoin = false; // `s6 wifi link auto on`: end a connection whose AP no longer answers them
+    volatile bool     quietRejoin = false; // kern.opd2515.wifi_auto_rejoin, `s6 wifi link auto on`: end a connection whose AP no longer answers them
     uint32_t          quietCount = 0u;     // silences found, then how the AP answered and what followed
     uint32_t          saAnswered = 0u;
     uint32_t          saUnanswered = 0u;
@@ -7092,6 +7092,10 @@ extern "C" void opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxE
     if (outRxErr)  *outRxErr  = gWifi.dpRxErr;
 }
 
+// See wifiQuietTick(). Can be set before the Wi-Fi chip is up.
+extern "C" bool opd2515_wifi_get_auto_rejoin(void) { return __atomic_load_n(&gWifi.quietRejoin, __ATOMIC_ACQUIRE); }
+extern "C" void opd2515_wifi_set_auto_rejoin(bool on) { __atomic_store_n(&gWifi.quietRejoin, on, __ATOMIC_RELEASE); }
+
 extern "C" bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out) {
     if (!out || idx < 0) return false;
     wifiEnsureLocks();
@@ -7972,7 +7976,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
     }
     if (strcmp(subcmd, "link auto on") == 0 || strcmp(subcmd, "link auto off") == 0) {
         const bool on = subcmd[11] == 'n';
-        __atomic_store_n(&gWifi.quietRejoin, on, __ATOMIC_RELEASE);
+        opd2515_wifi_set_auto_rejoin(on);
         sm8845_usbcon_printf("[wifi] reconnect when frames go out, none come back and the AP no longer answers SA Queries: %s\r\n", on ? "on" : "off");
         if (on) sm8845_usbcon_printf("[wifi] acts only on a connection whose AP answered one before; asks it now if the network protects management frames\r\n");
         return true;
