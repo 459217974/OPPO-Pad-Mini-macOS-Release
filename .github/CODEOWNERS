@@ -26,6 +26,7 @@
 /tests/lpm_host_test.cpp @Songyt1110 @GuangYiDing
 /tests/power_thermal_sim_host_test.cpp @Songyt1110 @GuangYiDing
 /tests/agx_bo_hold_host_test.cpp @Songyt1110 @GuangYiDing
+/tests/agx_route_host_test.cpp @Songyt1110 @GuangYiDing
 /tests/gpu_recovery_host_test.cpp @Songyt1110 @GuangYiDing
 
 # Apple ecosystem (AirDrop / AWDL, Keychain / AKS, /Library/Apple)

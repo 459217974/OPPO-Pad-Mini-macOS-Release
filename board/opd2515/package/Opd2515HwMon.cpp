@@ -67,6 +67,9 @@ int      opd2515_gpu_recover_inject(uint32_t what);
 void     opd2515_gpu_recover_format(char *buf, size_t cap);
 uint32_t opd2515_agx_lazy_mb(void);
 void     opd2515_agx_set_lazy_mb(uint32_t mb);
+int      opd2515_agx_nm_set(const char *names);
+void     opd2515_agx_nm_get(char *buf, size_t cap);
+void     opd2515_agx_nm_status(char *buf, size_t cap);
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -215,6 +218,7 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {};
+static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -1193,6 +1197,21 @@ static int sysctlGpuLazy(struct sysctl_oid *, void *, int, struct sysctl_req *re
     return 0;
 }
 
+static int sysctlNmList(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kCap = 160u;
+    auto *names = static_cast<char *>(IOMallocZeroData(kCap));
+    if (!names) return ENOMEM;
+    opd2515_agx_nm_get(names, kCap);
+    int err = sysctl_handle_string(nullptr, names, static_cast<int>(kCap), req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && opd2515_agx_nm_set(names) != 0) err = EINVAL;
+    IOFreeData(names, kCap);
+    return err;
+}
+
+static int sysctlNmStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 384u, opd2515_agx_nm_status);
+}
+
 static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
@@ -1258,6 +1277,7 @@ static void registerSysctls() {
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
+    const int kRwStringRoot = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
     regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
     regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
@@ -1305,6 +1325,8 @@ static void registerSysctls() {
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
     regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
+    regChild(&gOidNmList,      "nm_list",      kRwStringRoot, sysctlNmList, "A", "Processes that get NativeMetal when they start: NAME,NAME | / | /,-NAME | off | boot=the boot arguments decide");
+    regChild(&gOidNmStatus,    "nm_status",    kRoString, sysctlNmStatus, "A", "NativeMetal list in effect and the fallback's strikes");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }

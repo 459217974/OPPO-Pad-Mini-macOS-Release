@@ -73,6 +73,28 @@ sudo sysctl -w kern.opd2515.gpu_recover_inject=0  # 放行测试造成的卡死�
 - **重启时不关显卡的两个 LLCC 缓存分区**（SCID 9、11）：系统运行中关掉它们，约 1 秒后音频处理器会一直卡死；分区保持打开，重新上电时原样使用。
 - **尚未在真机验证**：同一次开机内第二次上电（包括 TrustZone 重新认证 zap 着色器）。首次测试请连着串口，保存好文件，先用 `gpu_recover_inject=4`。
 
+### 3.1 选择哪些程序用 NativeMetal（默认全部用 AdrenoMetal，需要 `sudo`）
+先把 `NMAdrenoMetal.bundle` 装进 `/Library/GPUBundles`，并让它的 CDHash 进入信任缓存；没装时，名单里的程序找不到 Metal 设备。
+```bash
+sudo sysctl -w kern.opd2515.nm_list=OPDMark            # 只有这些程序用，逗号分隔，写完整进程名（最多 32 个字符）
+sudo sysctl -w kern.opd2515.nm_list=/                  # 全部程序
+sudo sysctl -w kern.opd2515.nm_list=/,-WindowServer    # 全部，除了窗口服务
+sudo sysctl -w kern.opd2515.nm_list=off                # 谁都不用
+sudo sysctl -w kern.opd2515.nm_list=boot               # 交回给启动参数，开机时就是这个值
+sysctl kern.opd2515.nm_status                          # 生效的名单、来源、自动退回是否打开、计数、是否已退回
+```
+只影响之后启动的程序，已经打开的程序继续用原来的驱动。重启平板后回到 `boot`。
+
+名单按这个顺序决定，第一个成立的生效：
+
+| 顺序 | 条件 | 谁用 NativeMetal | 自动退回 |
+|---|---|---|---|
+| 1 | `nm_list` 不是 `boot` | `nm_list` 写的程序，不看启动参数 | 开；启动参数 `agx-nmfb=0` 关闭 |
+| 2 | 启动参数 `agx-nmone=0` | `agx-nmv2=` 写的程序，写法与上面相同 | 关；`agx-nmfb=1` 打开 |
+| 3 | 都没有（`agx-nmone` 默认为 1，此时不读 `agx-nmv2`） | 没有，全部用 AdrenoMetal | 不适用 |
+
+**自动退回**：窗口服务用 NativeMetal 启动后没有出过画面就结束，或活了不到 1 分钟，记一次；连续两次后，之后启动的程序全部用 AdrenoMetal，直到重启平板或重新写入 `nm_list`。活过 1 分钟且出过画面则清零。结束是在下一个窗口服务启动时发现的，所以 1 分钟内连续两次注销也会算进去。窗口服务结束会带走整个登录会话，没保存的内容会丢。
+
 ### 4. 每个应用占用的显存
 ```bash
 python3 scripts/usb_console.py --send 'gpu agx'
