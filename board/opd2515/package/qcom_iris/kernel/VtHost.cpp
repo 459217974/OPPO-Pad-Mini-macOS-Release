@@ -49,6 +49,7 @@
 #include <kern/thread.h>
 #include <stdarg.h>
 #include "VtWire.h"
+#include "VtEncode.h"
 #include "VtRoom.h"
 #include "IrisMedia.h"
 #include "QcomIrisAv1.h"
@@ -498,6 +499,7 @@ struct Session {
     unsigned frameHead = 0, frameTail = 0;
     // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
     bool encFailed = false;
+    vtwire::EncodeGate heldEncodes;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
@@ -2439,9 +2441,44 @@ int encoderCommand(Session *s, uint32_t command) {
     return ioctl(s, IocEncoderCmd, cmd, sizeof cmd, sizeof cmd);
 }
 
-// Every frame still out handed over with an error, in the order given. The lock held, released for each.
+void answerEncode(Client *c, const uint8_t *uuid, uint64_t request, int32_t error) {
+    uint8_t buffer[128];
+    Writer w(buffer, sizeof buffer);
+    w.header(cc("efrm"), FlagReply, uuid, request);
+    w.s32(cc(",err"), error);
+    w.u32(cc(",inf"), 1);
+    sendToGuest(c, w, buffer);
+}
+
+// The efrms held that the encoder now has room behind, answered. The lock held, released for each.
+void releaseEncodes(Session *s) {
+    vtwire::HeldEncode held;
+    while (s->heldEncodes.release(s->frameHead - s->frameTail, held)) {
+        IOLockUnlock(s->lock);
+        answerEncode(s->client, s->uuid, held.request, 0);
+        IOLockLock(s->lock);
+    }
+}
+
+// Every efrm held, answered with `error`; one whose frame has been handed over already, with none. The guest hands over a
+// frame whose efrm fails itself, so such a frame leaves the ring and gets no Eemt. The lock held, released for each.
+void answerHeldEncodes(Session *s, int32_t error) {
+    vtwire::HeldEncode held;
+    for (unsigned n = s->heldEncodes.count(); n && s->heldEncodes.take(held); --n) {
+        Session::Frame *f = error ? findFrame(s, held.frame) : nullptr;
+        if (f) f->frame = INT64_MIN;
+        IOLockUnlock(s->lock);
+        answerEncode(s->client, s->uuid, held.request, f ? error : 0);
+        IOLockLock(s->lock);
+    }
+}
+
+// Every frame out at the call handed over with an error, in the order given; one given meanwhile is not. The lock held,
+// released for each.
 void handBackFrames(Session *s) {
-    while (s->frameTail != s->frameHead) {
+    const unsigned end = s->frameHead;
+    answerHeldEncodes(s, -12911);
+    while (s->frameTail != end) {
         Session::Frame f = s->frames[s->frameTail % 64];
         ++s->frameTail;
         if (f.frame == INT64_MIN) continue;
@@ -2494,11 +2531,26 @@ void encoderWorkerMain(void *argument, wait_result_t) {
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
+            if (!s->stopping) releaseEncodes(s);
             if (s->stopping || s->eventHead != s->eventTail) break;
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
             if (s->stopping || s->eventHead != s->eventTail) break;
-            if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
+            if (s->heldEncodes.releasable(s->frameHead - s->frameTail)) continue;
+            uint64_t until = s->finishWanted ? s->finishDeadline : UINT64_MAX;
+            if (s->heldEncodes.count()) {
+                uint64_t stall;
+                clock_interval_to_absolutetime_interval(vtwire::EncodeStallMs, kMillisecondScale, &stall);
+                stall += s->heldEncodes.since();
+                if (mach_absolute_time() >= stall) {
+                    failed(99, int32_t(s->frameHead - s->frameTail));
+                    s->heldEncodes.stall();
+                    answerHeldEncodes(s, 0);
+                    continue;
+                }
+                if (stall < until) until = stall;
+            }
+            if (until != UINT64_MAX) IOLockSleepDeadline(s->lock, &s->events, until, THREAD_UNINT);
             else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
         }
         if (s->stopping) break;
@@ -2646,8 +2698,10 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return 0;
 }
 
-// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
-int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker. EncodeDeferred: the reply is held
+// (heldEncodes). No wait here: the worker hands each frame over with a request the guest answers through this very call.
+constexpr int EncodeDeferred = 1;
+int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount, uint64_t request) {
     if (!encoderOffered()) return -12903;
     int64_t frame = 0;
     Param pts, duration, uuid, fpr;
@@ -2690,10 +2744,11 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.view = view;
     f.fed = false;
     f.forceKeyFrame = forceKeyFrame;
+    const bool held = s->workerRunning && s->heldEncodes.hold(request, frame, mach_absolute_time(), s->frameHead - s->frameTail);
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
-    return 0;
+    return held ? EncodeDeferred : 0;
 }
 
 // --- Requests from the guest -----------------------------------------------------------------------------------------------
@@ -2728,6 +2783,7 @@ void teardown(Session *s) {
         IOLockWakeup(s->lock, &s->events, false);
         IOLockWakeup(s->lock, &s->replied, false);
         while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
+        answerHeldEncodes(s, -12903);
         IOLockUnlock(s->lock);
         s->stopping = false;
     }
@@ -2757,6 +2813,7 @@ void teardown(Session *s) {
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
     s->finishWanted = s->draining = s->encFailed = false;
+    s->heldEncodes.reset();
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);
         if (s->surfaces) {
@@ -3677,13 +3734,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
     case cc("efrm"): {
-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
-        uint8_t buffer[128];
-        Writer w(buffer, sizeof buffer);
-        w.header(h.type, FlagReply, h.uuid, h.request);
-        w.s32(cc(",err"), error);
-        w.u32(cc(",inf"), 1);
-        sendToGuest(c, w, buffer);
+        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount, h.request) : -12903;
+        if (error != EncodeDeferred) answerEncode(c, h.uuid, h.request, error);
         break;
     }
     case cc("ecfr"):

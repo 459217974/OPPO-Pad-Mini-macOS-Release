@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
@@ -536,7 +537,50 @@ static void testAvcInterlaced() {
     assert(!record({bad}) && !record({bad, sets[0]}) && record({bad, sets[5]}));
 }
 
+// An export gives frames as fast as they are taken: every one is held or answered at once, never more in the encoder than
+// VtHost.cpp's ring of 64 holds, and each held one is answered once, in order.
+static void testEncodeGate() {
+    using namespace vtwire;
+    for (const unsigned threads : {1u, 4u}) {
+        EncodeGate gate;
+        unsigned given = 0, out = 0, answered = 0, waiting = 0, most = 0;
+        for (uint64_t now = 1; out < 700; ++now) {
+            while (given < 700 && waiting < threads) {
+                ++given;
+                most = given - out > most ? given - out : most;
+                if (gate.hold(given, int64_t(given), now, given - out)) ++waiting;
+                else { assert(given - out <= EncodeInFlight); ++answered; }
+            }
+            ++out;   // the encoder hands over one
+            HeldEncode held;
+            while (gate.release(given - out, held)) {
+                assert(held.request > out && int64_t(held.request) == held.frame);
+                --waiting;
+                ++answered;
+            }
+        }
+        assert(answered == 700 && !waiting && !gate.count() && most == EncodeInFlight + threads);
+    }
+    // An encoder that hangs: one wait, then no more held till frames come out again.
+    EncodeGate gate;
+    HeldEncode held;
+    assert(gate.since() == UINT64_MAX && !gate.take(held) && !gate.releasable(0));
+    assert(!gate.hold(1, 1, 5, EncodeInFlight) && gate.hold(2, 2, 6, EncodeInFlight + 1) && gate.hold(3, 3, 7, EncodeInFlight + 2));
+    assert(gate.since() == 6 && !gate.release(EncodeInFlight + 1, held));
+    gate.stall();
+    assert(gate.take(held) && held.request == 2 && gate.take(held) && held.request == 3 && !gate.take(held));
+    for (unsigned n = EncodeInFlight + 3; n <= 64; ++n) assert(!gate.hold(n, n, 8, n));
+    assert(!gate.release(EncodeInFlight, held) && gate.hold(65, 65, 9, EncodeInFlight + 1));
+    // No more than MaxHeldEncodes; reset forgets them and a stall.
+    for (unsigned i = 1; i < MaxHeldEncodes; ++i) assert(gate.hold(65 + i, 0, 9, 40));
+    assert(gate.count() == MaxHeldEncodes && !gate.hold(99, 0, 9, 40));
+    gate.stall();
+    gate.reset();
+    assert(!gate.count() && gate.hold(1, 1, 1, EncodeInFlight + 1));
+}
+
 int main() {
+    testEncodeGate();
     testCbFaultRecord();
     testHardwareConstants();
     testDeviceRoom();
