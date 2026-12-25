@@ -1036,6 +1036,7 @@ struct ChipModel {
     std::map<uint16_t, std::deque<int>> faults;  // next answers to an opcode, 0 = normal
     std::map<uint16_t, uint32_t> answer_ms;      // answer time of an opcode, default 1 ms
     std::map<uint16_t, int> always;              // answer to every such opcode
+    bool one_addr_per_key = false;               // Core 5.4 Vol 4 Part E 7.8.38: a second address for a key gets 0x12
     std::vector<std::vector<uint8_t>> log;
     std::deque<std::pair<uint32_t, std::vector<uint8_t>>> out;
 
@@ -1080,6 +1081,9 @@ struct ChipModel {
             assert(c.size() == 43u);
             if (busy || res) return 0x0cu;
             if (find(p) >= 0) return 0x12u;
+            for (const auto &q : peers) {
+                if (one_addr_per_key && memcmp(q.irk, p + 7, 16u) == 0 && opd_bt_rd16(q.irk) != 0u) return 0x12u;
+            }
             if (peers.size() >= cap) return 0x07u;
             Peer n{};
             n.type = p[0];
@@ -1357,6 +1361,77 @@ void test_rlist_selection() {
     b.add_irk(0x02u);
     b.run(500u);
     assert(b.chip.peers.size() == 1u && b.chip.res && b.sent(0x2027u) == 2u);
+}
+
+// A device that was paired again: a new address, its old key, and the old entry still in the host's list
+void test_rlist_one_key_two_addresses() {
+    constexpr uint8_t kKey = 0x5a;
+    for (bool old_first : { true, false }) {
+        for (bool strict : { true, false }) { // a chip that takes both must end up the same
+            Rig r;
+            r.chip.one_addr_per_key = strict;
+            r.add_irk(old_first ? 0x01u : 0x02u, kKey);
+            r.run(old_first ? 200u : 0u); // loaded before the other arrives, or in one go
+            r.add_irk(old_first ? 0x02u : 0x01u, kKey);
+            r.add_irk(0x03u);
+            r.run(500u);
+            const uint8_t newer = old_first ? 0x02u : 0x01u, older = old_first ? 0x01u : 0x02u;
+            assert(r.has_peer(newer) && !r.has_peer(older) && r.has_peer(0x03u) && r.chip.res);
+            // The one the host waits for wins, whatever its age
+            r.accept_list(older);
+            r.run(500u);
+            assert(r.has_peer(older) && !r.has_peer(newer) && r.has_peer(0x03u) && r.chip.res);
+            // The other follows when it goes
+            r.remove_irk(older);
+            r.run(500u);
+            assert(r.has_peer(newer) && !r.has_peer(older) && r.chip.peers.size() == 2u && r.chip.res);
+            r.expect_released(false);
+            for (const auto &x : r.e.rlist) assert(!x.used || !x.skip);
+        }
+    }
+    // An entry the chip refused gets another try when any other one goes or gets a new key, and only then
+    Rig s;
+    s.chip.faults[0x2027u] = { 0x12 };
+    s.add_irk(0x01u);
+    s.run(200u);
+    s.add_irk(0x02u);
+    s.run(3000u);
+    assert(!s.has_peer(0x01u) && s.has_peer(0x02u) && s.sent(0x2027u) == 2u);
+    s.remove_irk(0x02u);
+    s.run(200u);
+    assert(s.has_peer(0x01u));
+    Rig k;
+    k.chip.faults[0x2027u] = { 0x12 };
+    k.add_irk(0x01u);
+    k.run(200u);
+    k.add_irk(0x02u);
+    k.run(200u);
+    k.add_irk(0x02u, 0x77u);
+    k.run(200u);
+    assert(k.has_peer(0x01u) && k.has_peer(0x02u));
+    // The all-zero key belongs to nobody: both entries are loaded
+    Rig z;
+    z.chip.one_addr_per_key = true;
+    for (uint8_t tag : { uint8_t(1u), uint8_t(2u) }) {
+        std::vector<uint8_t> p = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+        p.insert(p.end(), 16u, 0u);
+        p.push_back(0x01u);
+        p.insert(p.end(), 6u, tag);
+        z.send(p);
+    }
+    z.run(300u);
+    assert(z.chip.peers.size() == 2u && z.chip.res);
+    // With a connection pending the host's own attempt goes on around the exchange
+    Rig b;
+    b.chip.one_addr_per_key = true;
+    b.add_irk(0x01u, kKey);
+    b.run(200u);
+    b.busy_radio();
+    b.add_irk(0x02u, kKey);
+    b.accept_list(0x02u);
+    b.run(1500u);
+    assert(b.has_peer(0x02u) && !b.has_peer(0x01u));
+    b.expect_released(true);
 }
 
 void test_rlist_failures_release_host() {
@@ -1819,6 +1894,7 @@ int main() {
     test_madv_restart_after_peer_connects();
     test_rlist_updates();
     test_rlist_selection();
+    test_rlist_one_key_two_addresses();
     test_rlist_failures_release_host();
     test_paused_radio_state();
     test_host_rand_addr_deferral();

@@ -1387,6 +1387,11 @@ static inline void opd_bt_rlist_touch(OpdBtEngine *e, uint32_t now_ms) {
     e->rlist_dirty_ms = now_ms;
 }
 
+/* An entry left the wanted list: whatever the chip refused because of it may fit now. */
+static inline void opd_bt_rlist_unskip(OpdBtEngine *e) {
+    for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) e->rlist[i].skip = 0u;
+}
+
 static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const uint8_t *p, uint32_t n,
                                            uint32_t now_ms) {
     if (op != 0xfce9u || n < 5u) return;
@@ -1404,7 +1409,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
                 return; /* duplicate no-op */
             }
             memcpy(e->rlist[idx].irk, irk, 16u);
-            e->rlist[idx].skip = 0u;
+            opd_bt_rlist_unskip(e);
             e->rlist[idx].seq = ++e->rlist_seq;
             opd_bt_rlist_touch(e, now_ms);
             return;
@@ -1428,6 +1433,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
                     best_seq = e->rlist[i].seq;
                 }
             }
+            opd_bt_rlist_unskip(e);
         }
         if (free_idx >= 0) {
             e->rlist[free_idx].used = 1u;
@@ -1446,6 +1452,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
         int idx = opd_bt_rlist_find(e, atype, addr);
         if (idx >= 0) {
             memset(&e->rlist[idx], 0, sizeof(e->rlist[idx]));
+            opd_bt_rlist_unskip(e);
             opd_bt_rlist_touch(e, now_ms);
         }
     } else if (sub == 0x04u) {
@@ -1456,7 +1463,20 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
     }
 }
 
-/* Marks the entries the chip should hold: accept-listed peers first, newest first, up to its capacity. */
+/* Can entry i still be chosen? Not if the chip refused it, nor if its key is chosen already: a controller may refuse the
+ * same Peer_IRK for a second identity address (Core 5.4 Vol 4 Part E 7.8.38). That happens when a device was paired again
+ * under a new address and the old entry stayed. The all-zero key stands for "no key" and may repeat. */
+static inline bool opd_bt_rlist_can_take(const OpdBtEngine *e, const uint8_t want[OPD_BT_RLIST_MAX], uint32_t i) {
+    static const uint8_t kNoKey[16] = { 0u };
+    if (!e->rlist[i].used || e->rlist[i].skip || want[i]) return false;
+    if (memcmp(e->rlist[i].irk, kNoKey, 16u) == 0) return true;
+    for (uint32_t j = 0u; j < OPD_BT_RLIST_MAX; ++j) {
+        if (want[j] && memcmp(e->rlist[j].irk, e->rlist[i].irk, 16u) == 0) return false;
+    }
+    return true;
+}
+
+/* Marks the entries the chip should hold: accept-listed peers first, newest first, up to its capacity, each key once. */
 static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t want[OPD_BT_RLIST_MAX]) {
     memset(want, 0, OPD_BT_RLIST_MAX);
     uint8_t cap = e->hw_rlist_cap;
@@ -1469,7 +1489,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
         int best = -1;
         uint32_t best_seq = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-            if (!e->rlist[i].used || e->rlist[i].skip || want[i]) continue;
+            if (!opd_bt_rlist_can_take(e, want, i)) continue;
             if (opd_bt_fal_find(e, e->rlist[i].addr_type, e->rlist[i].addr) < 0) continue;
             if (best < 0 || e->rlist[i].seq > best_seq) {
                 best = (int)i;
@@ -1487,7 +1507,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
             int best = -1;
             uint32_t best_seq = 0u;
             for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-                if (!e->rlist[i].used || e->rlist[i].skip || want[i]) continue;
+                if (!opd_bt_rlist_can_take(e, want, i)) continue;
                 int hi = opd_bt_hw_rlist_find(e, e->rlist[i].addr_type, e->rlist[i].addr);
                 if (hi < 0 || memcmp(e->hw_rlist[hi].irk, e->rlist[i].irk, 16u) != 0) continue;
                 if (best < 0 || e->rlist[i].seq > best_seq) {
@@ -1505,7 +1525,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
         int best = -1;
         uint32_t best_seq = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-            if (!e->rlist[i].used || e->rlist[i].skip || want[i]) continue;
+            if (!opd_bt_rlist_can_take(e, want, i)) continue;
             if (best < 0 || e->rlist[i].seq > best_seq) {
                 best = (int)i;
                 best_seq = e->rlist[i].seq;
@@ -1604,7 +1624,7 @@ static inline void opd_bt_rlist_probed(OpdBtEngine *e, int st, uint8_t size) {
 /* `bt rlist 0|1`. Off: empty the chip list and pass the host's 0x2005 straight through. */
 static inline void opd_bt_rlist_set_enabled(OpdBtEngine *e, bool on, uint32_t now_ms) {
     e->rlist_disabled = on ? 0u : 1u;
-    for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) e->rlist[i].skip = 0u;
+    opd_bt_rlist_unskip(e);
     opd_bt_rlist_touch(e, now_ms);
 }
 
