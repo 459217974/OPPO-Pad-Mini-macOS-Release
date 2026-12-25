@@ -135,6 +135,9 @@ extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 uint64_t opd2515_ui_driver_input_abs(void);
 extern volatile uint32_t native_legacy_swap_accepted_count;
+
+// kern.opd2515.thermal_blind: see blindAction().
+volatile uint32_t opd2515_thermal_blind = 0u;
 }
 
 namespace {
@@ -250,7 +253,8 @@ static void tsensReadAll() {
     }
     tsensSummarize(gTsens.grid, &gTsens.last);
     gTsens.lastReadMs = nowMs();
-    __atomic_store_n(&gTsens.cachedGpuDeciC, gTsens.last.gpuMaxDeciC, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTsens.cachedGpuDeciC, gpuTempDeciC(gTsens.last.gpuMaxDeciC, gTsens.last.overallMaxDeciC,
+                                                          __atomic_load_n(&opd2515_thermal_blind, __ATOMIC_ACQUIRE)), __ATOMIC_RELEASE);
     __atomic_store_n(&gTsens.cachedOverallDeciC, gTsens.last.overallMaxDeciC, __ATOMIC_RELEASE);
 }
 
@@ -550,6 +554,7 @@ struct Stage7GovState {
     DarkBusy               darkBusy[kScmiMaxDomains]; // gov thread only
     ThermalBlind           blind;                     // gov thread only
     uint8_t                blindWas;
+    volatile uint8_t       blindNow;                  // what blindAction() says, for the GPU's governor
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
     GovTicks               ticks;
@@ -560,8 +565,6 @@ static Stage7GovState gGov = {};
 
 // kern.opd2515.dark_busy_boost: 1 = higher clocks for work that goes on with the screen off.
 extern "C" { volatile uint32_t opd2515_dark_busy_boost = 0u; }
-// kern.opd2515.thermal_blind: see blindAction().
-extern "C" { volatile uint32_t opd2515_thermal_blind = 0u; }
 extern "C" { volatile uint32_t opd2515_thermal_blind_seen = 0u; }
 
 // ============================================================================
@@ -1101,6 +1104,7 @@ static void govTickOnce() {
             govHandleEmergencyShutdown(3u, ts.overallMaxDeciC, 0);
             return;
         }
+        __atomic_store_n(&gGov.blindNow, blindNow, __ATOMIC_RELEASE);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             if (blindNow != ThermalBlind::kSees) gGov.tcap[d].capIdx = 0u; // rises again by one step a second
             gGov.tcap[d].step20ms(groupTempDeciC(domTemp[d], ts.overallMaxDeciC), isBase100ms || profileSwitched, ms,
@@ -1187,6 +1191,8 @@ static void govTickOnce() {
                 if (uidx < shellCapIdx[d]) shellCapIdx[d] = uidx;
             }
         }
+    } else {
+        __atomic_store_n(&gGov.blindNow, static_cast<uint8_t>(ThermalBlind::kSees), __ATOMIC_RELEASE);
     }
 
     // 3. Shared UI/Input Activity + CPU Dynamic Governor (7B.2)
@@ -1296,6 +1302,7 @@ static void govThreadMain(void *, wait_result_t) {
         govTickOnce();
     }
     notifyIopmThermal(0u);
+    __atomic_store_n(&gGov.blindNow, static_cast<uint8_t>(ThermalBlind::kSees), __ATOMIC_RELEASE);
     opd2515_quiet_tick(0u, 1, 0); // nobody would end the pollers' grid
     __atomic_store_n(&gGov.running, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[s7] gov thread STOPPED (d0 chg=%u ui=%u, d1 chg=%u boost=%u)\r\n",
@@ -3117,13 +3124,13 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
                                                const uint32_t **outCapTable) {
     const uint8_t prof = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
     const ThermalPolicyParams &pol = thermalPolicyParams(prof);
-    const uint8_t press = pol.gpuDecoupleDie
-        ? __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE)
-        : __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
-    if (outPressure)     *outPressure     = press;
+    const GpuPressure now = gpuPressureNow(pol, __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE),
+                                           __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE),
+                                           __atomic_load_n(&gGov.blindNow, __ATOMIC_ACQUIRE));
+    if (outPressure)     *outPressure     = now.pressure;
     if (outPassiveDeciC) *outPassiveDeciC = pol.gpuPassiveDeciC;
     if (outCoolDeciC)    *outCoolDeciC    = pol.gpuCoolDeciC;
-    if (outCapTable)     *outCapTable     = pol.gpuShellCapMhz;
+    if (outCapTable)     *outCapTable     = now.capMhz;
 }
 
 extern "C" uint32_t opd2515_thermal_get_profile(void) {

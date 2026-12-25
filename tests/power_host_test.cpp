@@ -1503,6 +1503,35 @@ static void testThermalBlind() {
     assert(blindAction(B::kOff, 2u) == B::kOff && blindAction(B::kSlow, 2u) == B::kSlow && blindAction(B::kSees, 2u) == B::kSees);
 }
 
+static void testBlindGpu() {
+    using B = ThermalBlind;
+    static const uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    const int32_t kNone[] = { kTsensInvalidDeciC, 0, -1 };
+    for (const int32_t none : kNone) {
+        assert(gpuTempDeciC(none, 910, 0u) == none);   // the switch is off: the sensors' own answer
+        assert(gpuTempDeciC(none, 910, 1u) == 910 && gpuTempDeciC(none, 910, 2u) == 910);
+    }
+    for (uint32_t mode = 0u; mode <= 2u; ++mode) assert(gpuTempDeciC(700, 910, mode) == 700);
+
+    for (uint8_t prof = 0u; prof <= kThermalProfileLegacy; ++prof) {
+        const ThermalPolicyParams &pol = thermalPolicyParams(prof);
+        const auto oppAfter = [&](uint32_t mode, bool ui) {
+            const GpuPressure now = gpuPressureNow(pol, 0u, 0u, blindAction(B::kSlow, mode));
+            GpuDcvsState g = {};
+            g.init(17u);
+            return gpuDcvsStep(kMhz, g, 16000000ULL, 16000000ULL, true, ui, kTsensInvalidDeciC, true, now.pressure, 1000ULL, 50u,
+                               pol.gpuPassiveDeciC, pol.gpuCoolDeciC, now.capMhz);
+        };
+        assert(oppAfter(0u, true) == 17u);
+        for (uint32_t mode = 1u; mode <= 2u; ++mode) assert(oppAfter(mode, true) == 1u && oppAfter(mode, false) == 1u);
+        for (uint8_t shell = 0u; shell <= 3u; ++shell) {
+            const uint8_t fused = 3u;
+            const GpuPressure sees = gpuPressureNow(pol, shell, fused, B::kSees);
+            assert(sees.capMhz == pol.gpuShellCapMhz && sees.pressure == (pol.gpuDecoupleDie ? shell : fused));
+        }
+    }
+}
+
 static void testGovTicks() {
     // Without the grid: every 8th, the 8th and every 400th tick, however long a tick takes.
     GovTicks g = {};
@@ -1567,6 +1596,7 @@ int main() {
     testScmiReprobe();
     testDarkBusy();
     testThermalBlind();
+    testBlindGpu();
     testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;

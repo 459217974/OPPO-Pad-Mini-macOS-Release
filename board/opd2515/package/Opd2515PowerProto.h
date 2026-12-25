@@ -681,6 +681,22 @@ inline bool groupTempKnown(int32_t group) { return group > 0; }
 // The hottest sensor stands in for a group of cores that has no temperature.
 inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return groupTempKnown(group) ? group : overall; }
 
+// The temperature the GPU's governor goes by. With kern.opd2515.thermal_blind on, the hottest sensor stands in for the
+// GPU's own as well.
+inline int32_t gpuTempDeciC(int32_t gpu, int32_t overall, uint32_t mode) { return mode != 0u ? groupTempDeciC(gpu, overall) : gpu; }
+
+// The GPU's pressure and its clock limit for each pressure. `blind` is what blindAction() says: anything but kSees sends the
+// GPU to its lowest step, 195 MHz, in every profile.
+constexpr uint32_t kBlindGpuMhz[4] = { 195u, 195u, 195u, 195u };
+struct GpuPressure {
+    uint8_t         pressure;
+    const uint32_t *capMhz;
+};
+inline GpuPressure gpuPressureNow(const ThermalPolicyParams &pol, uint8_t shell, uint8_t fused, uint8_t blind) {
+    if (blind != ThermalBlind::kSees) return { 3u, kBlindGpuMhz };
+    return { pol.gpuDecoupleDie ? shell : fused, pol.gpuShellCapMhz };
+}
+
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
     uint32_t ceilFloorIdx;
