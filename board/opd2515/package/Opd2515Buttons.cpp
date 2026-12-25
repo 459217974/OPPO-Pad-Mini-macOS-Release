@@ -874,6 +874,13 @@ extern "C" bool opd2515_buttons_screen_hold_off(void) {
     return false;
 }
 
+// Keeps the panel on or off as it is until opd2515_buttons_screen_unhold(). 1 = on, 0 = off, -1 = nothing held, the driver does not run.
+extern "C" int opd2515_buttons_screen_hold(void) {
+    if (!gScreenLock) return -1;
+    IOLockLock(gScreenLock);
+    return __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u ? 0 : 1;
+}
+
 extern "C" void opd2515_buttons_screen_unhold(void) {
     IOLockUnlock(gScreenLock);
 }

@@ -2497,6 +2497,8 @@ struct GpuRecovery {
     uint32_t faultRetired;               // the retired fence at that time
 };
 GpuRecovery gRec = {};
+opd2515_gpu_recovery::PowerDown gPowerDown = {};  // opd2515_gpu_sleep_begin()
+uint32_t gPowerDownMs = 0u;                       // the last time: how long it took to go off
 
 // Users of GMU, GX or SMMU registers outside the watchdog thread that hold none of the GPU's locks. gpuRecover closes the
 // gate and waits for them before it takes power away: an access without clocks is a bus error.
@@ -4297,9 +4299,26 @@ static void recReleaseHold() {
     settle();
 }
 
-// The part under the locks. Returns false with gRec.step set when the GPU could not be brought back.
+// The GPU is off, and the locks keep everybody else out until the sleep is over.
 __attribute__((noinline))
-static bool recRestartLocked(bool hang, const char *stayOff, uint32_t issued, uint32_t retired) {
+static uint64_t recSleepOff(uint64_t from) {
+    recStep("off for a sleep");
+    gPowerDownMs = static_cast<uint32_t>(recNowMs() - from);
+    gPowerDown.off();
+    for (;;) {
+        assert_wait(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT);
+        if (gPowerDown.mayWake()) break;
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+    (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+    return recNowMs();
+}
+
+// The part under the locks. Returns false with gRec.step set when the GPU could not be brought back. sleep: it stays off
+// until the sleep that asked is over; *t0 is when it went off or, after a sleep, when it began to come back.
+__attribute__((noinline))
+static bool recRestartLocked(bool hang, const char *stayOff, uint32_t issued, uint32_t retired, bool sleep, uint64_t *t0) {
     const bool prevQuiet = gWlogQuiet;
     gWlogQuiet = true;
     recStep("registers");
@@ -4327,6 +4346,7 @@ static bool recRestartLocked(bool hang, const char *stayOff, uint32_t issued, ui
                                    hang && retired == gRec.stall.fence);
     gRec.regs.guiltySpace = gRec.plan.guiltySpace;
     for (uint32_t i = 0; i < kRingWords; ++i) gRec.savedRing[i] = gRingView[i];
+    if (ok && sleep) *t0 = recSleepOff(*t0);
     if (ok) {
         // Below every fence to come, so that BR waits for BV again in what is replayed.
         gFenceView[kBvFenceOff / 4u] = retired;
@@ -4381,10 +4401,11 @@ static void recRestartTablet() {
 }
 
 // The whole restart. `hang`: the ring stands still at gRec.stall.fence; otherwise the GPU has to be idle. `stayOff`: the
-// GPU is only switched off and counts as lost; this says why.
+// GPU is only switched off and counts as lost; this says why. `sleep`: see recRestartLocked(); it counts as a restart for the
+// applications' drivers, not for the limit.
 __attribute__((noinline))
-static void gpuRecover(bool hang, const char *stayOff = nullptr) {
-    const uint64_t t0 = recNowMs();
+static void gpuRecover(bool hang, const char *stayOff = nullptr, bool sleep = false) {
+    uint64_t t0 = recNowMs();
     __atomic_store_n(&gHwClosed, 1u, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&gHwUsers, __ATOMIC_SEQ_CST) != 0u) IOSleep(1);
     IOLockLock(gSubmitLock);
@@ -4397,12 +4418,14 @@ static void gpuRecover(bool hang, const char *stayOff = nullptr) {
         IOSleep(1);
         retired = gFenceView[kFenceOff / 4u];
     }
-    const bool go = hang ? (issued != retired && retired == gRec.stall.fence) : issued == retired;
+    const bool go = hang ? (issued != retired && retired == gRec.stall.fence) : issued == retired && (!sleep || gTook.cx);
     bool ok = true;
     if (go) {
-        gRec.limit.note(t0);
-        gRec.tries = gRec.tries + 1u;
-        ok = recRestartLocked(hang, stayOff, issued, retired);
+        if (!sleep) {
+            gRec.limit.note(t0);
+            gRec.tries = gRec.tries + 1u;
+        }
+        ok = recRestartLocked(hang, stayOff, issued, retired, sleep, &t0);
         gRec.lastMs = static_cast<uint32_t>(recNowMs() - t0);
         if (ok) {
             __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
@@ -4411,6 +4434,8 @@ static void gpuRecover(bool hang, const char *stayOff = nullptr) {
             __atomic_store_n(&gApiUp, false, __ATOMIC_RELEASE);
             __atomic_add_fetch(&gRestartLost, 1u, __ATOMIC_ACQ_REL);
         }
+    } else if (sleep) {
+        gPowerDown.refuse();
     }
 
     IOLockUnlock(gHfiLock);
@@ -4635,6 +4660,10 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (const uint32_t force = __atomic_exchange_n(&gRec.force, 0u, __ATOMIC_ACQ_REL);
                             opd2515_gpu_recovery::forceCounts(force, __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) != 0u)) {
                             gpuRecover(false, force == opd2515_gpu_recovery::kInjectLost ? "test" : nullptr);
+                            continue;
+                        }
+                        if (gPowerDown.wanted()) {
+                            gpuRecover(false, nullptr, true);
                             continue;
                         }
 
@@ -5354,6 +5383,42 @@ int opd2515_gpu_recover_set(uint32_t on) {
     __atomic_store_n(&gRec.on, on, __ATOMIC_RELEASE);
     IOLockUnlock(gSubmitLock);
     return 0;
+}
+
+// The GPU's power goes away before a sleep, once everything submitted is done; the LLCC slices stay active. 0: it is off and
+// stays off until opd2515_gpu_sleep_end(). 1: no GPU runs, there is nothing to switch off. Below 0: the sleep must not
+// happen. -EBUSY: it was not idle, or its power is not ours to take, and it is as it was; after -EIO it is lost until a restart of the tablet.
+int opd2515_gpu_sleep_begin(uint32_t *ms) {
+    using namespace opd2515_gpu_recovery;
+    *ms = 0u;
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) return -EIO;
+    if (!opd2515_gpu_agx_up()) return 1;
+    if (!gRec.journal.jobs || !gRec.savedRing) return -ENOTSUP;
+    int rc = -ETIMEDOUT;
+    gPowerDown.ask();
+    for (uint32_t t = 0u; t < 8000u && rc == -ETIMEDOUT; t += 5u) {
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        IOSleep(5);
+        const uint32_t seen = gPowerDown.seen();
+        if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) rc = -EIO;
+        else if (seen & kPowerIsOff) rc = 0;
+        else if (seen & kPowerRefused) rc = -EBUSY;
+    }
+    if (rc != 0) gPowerDown.back();
+    *ms = gPowerDownMs;
+    return rc;
+}
+
+// Asks for the power again and does not wait: a submission waits for the GPU by itself.
+void opd2515_gpu_sleep_end(void) {
+    gPowerDown.back();
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+}
+
+// Whether it runs again after that: 1 = yes, 0 = its thread is still at it, below 0 = it is lost.
+int opd2515_gpu_sleep_back(void) {
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) return -EIO;
+    return (gPowerDown.seen() & opd2515_gpu_recovery::kPowerIsOff) == 0u && __atomic_load_n(&gHwClosed, __ATOMIC_SEQ_CST) == 0u ? 1 : 0;
 }
 
 // kern.opd2515.gpu_recover_inject, for tests by root. A test hang needs the recovery on: without it the picture stands still.

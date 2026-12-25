@@ -7,6 +7,8 @@
 //   - `lpm sleep`: shows current sleep-hint flag & DDR sleep floor status.
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
+#include "Opd2515DeepSleepProto.h"
+#include "Opd2515SleepGuard.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -53,6 +55,11 @@ uint32_t sm8845_ufs_get_inflight(void);
 int  sm8845_ufs_hibern8(bool enter);
 int  sm8845_ufs_auto_hibern8_hold(bool hold);
 int  opd2515_dpout_is_hw_on(void);
+bool opd2515_dpu_is_cold(void);
+void sm8845_usbcon_psci_reset(void);
+int  opd2515_cmddb_arc_level(const char *name, uint32_t level, uint32_t *addr, uint32_t *idx);
+int  opd2515_rpmh_vote_zero(const uint32_t *addrs, unsigned count);
+int64_t opd2515_scm_plain(uint32_t service, uint32_t command, uint32_t count, uint64_t a, uint64_t b, uint64_t *answer);
 void opd2515_bt_uart_stop(void);
 void opd2515_bt_uart_start(void);
 }
@@ -93,6 +100,19 @@ uint64_t lpmNowMs() {
 // The votes a freeze hands to the RSC.
 static RailVote gRail[kRailSetMax];
 static uint32_t gRailCount = 0u;
+// A deep sleep (Opd2515DeepSleep.cpp). Changed only by the sleep's own thread, and by opd2515_lpm_deep_prepare() before the first one.
+static RailDeep gDeep = {};
+static bool gDeepWait = false;       // the wake votes wait for each other
+static bool gDeepReady = false;      // gDeep has its addresses and levels
+struct DeepFreeze {
+    uint32_t rails;                  // votes that this freeze sent, 0: none
+    bool     waited;                 // the sets in the RSC were written with gDeepWait
+    bool     mmcx;                   // the display's rail was among them
+    bool     stopDog;                // the watchdog stands while the cores do
+    uint32_t doneBefore;             // wake votes that read as completed before the cores stopped
+    uint32_t votes;                  // opd2515_deep::Votes, the highest one of this freeze
+};
+static DeepFreeze gDeepFreeze = {};
 
 __attribute__((noinline))
 uint32_t lpmRd32(volatile uint8_t *base, uint32_t off) {
@@ -214,31 +234,58 @@ bool mapBlock(uint64_t phys, volatile uint8_t **va) {
     return true;
 }
 
-// `lpm wdt on`: the application processors' watchdog resets the tablet when the kernel hangs, awake or in a short
-// freeze. Its counter has 20 bits at 32765 Hz, about 32 s; a longer freeze runs without it.
-constexpr uint64_t kApssWdtPhys = 0x17600000ULL;
-bool gWdtWanted = false;
+constexpr uint64_t kGccPhys = 0x00100000ULL;
+volatile uint8_t *gGcc = nullptr;
+
+bool mapGcc() {
+    if (gGcc) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(kGccPhys, 0x100000);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (map) gGcc = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()); // stays mapped
+    return gGcc != nullptr;
+}
+
+// `lpm wdt on`: the hypervisor's watchdog restarts the tablet when the kernel hangs, awake or in a freeze of up to kWdtFreezeMaxMs; a
+// longer freeze runs without it. A deep sleep holds the same timer. The SoC's own watchdog at 0x17600000 does not take its enable bit.
+namespace dog = opd2515_sleep_dog;
+dog::Turns gTurns = {};             // under gWdtLock
+dog::Nap gNap = {};                 // of the freeze under way
+IOLock *gWdtLock = nullptr;
+struct WdtHold {
+    IOLock *const lock = gWdtLock;
+    WdtHold() { if (lock) IOLockLock(lock); }
+    ~WdtHold() { if (lock) IOLockUnlock(lock); }
+    WdtHold(const WdtHold &) = delete;
+    WdtHold &operator=(const WdtHold &) = delete;
+};
 // `lpm clk <mask>`: clock groups that a freeze stops (GccGroup).
 uint32_t gClkWanted = kGccAll;
 bool gClkUsbHalted = false;
 thread_call_t gWdtCall = nullptr;
-volatile uint8_t *gWdt = nullptr;
 
-void wdtArm(bool on) {
-    if (!on) {
-        if (gWdt) lpmWr32(gWdt, 0x08u, 0u);
-        return;
-    }
-    if (!mapBlock(kApssWdtPhys, &gWdt)) return;
-    lpmWr32(gWdt, 0x10u, 0xfffffu);
-    lpmWr32(gWdt, 0x14u, 0xfffffu);
-    lpmWr32(gWdt, 0x04u, 1u);
-    lpmWr32(gWdt, 0x08u, 3u);
+dog::Answer dogSmc(uint32_t fn, uint64_t a1, uint64_t a2) {
+    register uint64_t x0 __asm__("x0") = fn;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+    return { static_cast<int32_t>(x0), x1, x2 };
 }
 
+struct Watchdog {
+    void start() { (void)dog::arm(dogSmc); }
+    void stop() { (void)dog::stop(dogSmc); }
+    void feed() { (void)dogSmc(dog::kPing, 0u, 0u); }
+    bool runs() { return dog::running(dogSmc); }
+};
+
 void wdtPet(thread_call_param_t, thread_call_param_t) {
-    if (!gWdtWanted || !gWdt) return;
-    lpmWr32(gWdt, 0x04u, 1u);
+    {
+        const WdtHold hold;
+        if (!gTurns.round(Watchdog())) return;
+    }
     uint64_t at = 0;
     clock_interval_to_deadline(4, kSecondScale, &at);
     (void)thread_call_enter_delayed(gWdtCall, at);
@@ -246,9 +293,34 @@ void wdtPet(thread_call_param_t, thread_call_param_t) {
 
 void wdtSet(bool on) {
     if (!gWdtCall) gWdtCall = thread_call_allocate(wdtPet, nullptr);
-    gWdtWanted = on && gWdtCall != nullptr;
-    wdtArm(gWdtWanted);
-    if (gWdtWanted) wdtPet(nullptr, nullptr);
+    on = on && gWdtCall != nullptr;
+    {
+        const WdtHold hold;
+        gTurns.want(Watchdog(), on);
+    }
+    if (on) wdtPet(nullptr, nullptr);
+}
+
+bool wdtWanted() {
+    const WdtHold hold;
+    return gTurns.wanted;
+}
+
+// A freeze takes the timer, and gives it back when the threads run again.
+void wdtTake(uint32_t ms) {
+    const WdtHold hold;
+    gTurns.take(Watchdog(), ms <= kWdtFreezeMaxMs);
+}
+
+void wdtGiveBack() {
+    const WdtHold hold;
+    gTurns.giveBack(Watchdog());
+}
+
+dog::Secure dogScm(uint32_t service, uint32_t command, uint32_t count, uint64_t a, uint64_t b) {
+    dog::Secure s = {};
+    s.x0 = opd2515_scm_plain(service, command, count, a, b, &s.x1);
+    return s;
 }
 
 __attribute__((noinline))
@@ -330,8 +402,9 @@ extern "C" void opd2515_lpm_soc_ms(uint64_t ms[3]) {
 }
 
 extern "C" void opd2515_lpm_rail_system(void) {
-    gRailCount = 0u;
-    for (const RailVote &v : kRailSystemSleep) gRail[gRailCount++] = v;
+    gDeep.on = false;
+    gDeepWait = false;
+    gRailCount = railSystemSet(gRail, gDeep);
 }
 
 int cmdLpm(const char *line) {
@@ -349,7 +422,7 @@ int cmdLpm(const char *line) {
     }
     else if (strcmp(arg, "wdt on") == 0 || strcmp(arg, "wdt off") == 0) {
         wdtSet(arg[5] == 'n');
-        sm8845_usbcon_printf("\r\n[lpm] wdt=%u for freezes up to %u ms\r\n", gWdtWanted ? 1u : 0u, kWdtFreezeMaxMs);
+        sm8845_usbcon_printf("\r\n[lpm] wdt=%u for freezes up to %u ms\r\n", wdtWanted() ? 1u : 0u, kWdtFreezeMaxMs);
     }
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
     else if (strcmp(arg, "vx") == 0)              queueCmd(kCmdVx);
@@ -411,6 +484,7 @@ struct FreezeMdp {
     uint32_t saved;
     bool     want;
     bool     stopped;
+    bool     cold;     // the whole display is off already (kern.opd2515.disp_cold)
     int      rc;
 };
 FreezeMdp gFreezeMdp;
@@ -480,34 +554,59 @@ void wakeSpiEnable(bool on) {
     lpmWr32(gGicd, kGicdIsenabler + 4u * word, bit);
 }
 
-uint32_t railWake(const RailVote &r, unsigned votes) {
-    if (r.wake != kRailWakeStanding) return r.wake;
-    for (unsigned i = 0; i < votes; ++i) {
-        if (gVoteAddr[i] == r.addr) return gVoteVal[i];
-    }
-    return r.sleep;
+struct RscIo {
+    uint32_t rd(uint32_t off) { return lpmRd32(gRsc, off); }
+    void wr(uint32_t off, uint32_t v) { lpmWr32(gRsc, off, v); }
+};
+
+void railOn(uint32_t count) {
+    RscIo io;
+    const unsigned votes = opd2515_rpmh_votes(gVoteAddr, gVoteVal, 96u);
+    gDeepFreeze.waited = gDeepWait;
+    railSetsWrite(io, gRail, count, gDeepWait, [votes](const RailVote &r) { return railWakeVote(r, gVoteAddr, gVoteVal, votes); });
+    gDeepFreeze.rails = count;
 }
 
-void railFlush(bool on) {
-    for (uint32_t t = kTcsSleepFirst; t < kTcsWakeFirst + 2u; ++t) lpmWr32(gRsc, tcsCmdOffset(t, 0u, kTcsCmdEnable), 0u);
-    if (!on) return;
-    const unsigned votes = opd2515_rpmh_votes(gVoteAddr, gVoteVal, 96u);
-    uint32_t enable[2] = {};
-    for (uint32_t i = 0; i < gRailCount; ++i) {
-        const uint32_t set = i / kTcsCmds, c = i % kTcsCmds;
-        enable[set] |= 1u << c;
-        const uint32_t sleep = kTcsSleepFirst + set, wake = kTcsWakeFirst + set;
-        lpmWr32(gRsc, tcsCmdOffset(sleep, c, kTcsCmdMsgid), kTcsMsgWrite);
-        lpmWr32(gRsc, tcsCmdOffset(sleep, c, kTcsCmdAddr), gRail[i].addr);
-        lpmWr32(gRsc, tcsCmdOffset(sleep, c, kTcsCmdData), gRail[i].sleep);
-        lpmWr32(gRsc, tcsCmdOffset(wake, c, kTcsCmdMsgid), kTcsMsgWrite | kTcsMsgResponse);
-        lpmWr32(gRsc, tcsCmdOffset(wake, c, kTcsCmdAddr), gRail[i].addr);
-        lpmWr32(gRsc, tcsCmdOffset(wake, c, kTcsCmdData), railWake(gRail[i], votes));
+void railOff() {
+    RscIo io;
+    railSetsOff(io, gDeepFreeze.waited);
+}
+
+// After the cores stood still in a deep sleep, before anything else is touched: the RSC sends the wake votes while the cores come up, and the buses and rails
+// behind them must stand first. Votes that do not complete are sent once more from here. Without CX and MX nothing can go on.
+__attribute__((noinline))
+void deepVotesBack() {
+    RscIo io;
+    DeepFreeze &f = gDeepFreeze;
+    const uint32_t all = f.rails >= 32u ? ~0u : (1u << f.rails) - 1u;
+    uint32_t sent = 0u, done = 0u, votes = opd2515_deep::kVotesPending;
+    for (uint32_t i = 0; i < 1000u && votes == opd2515_deep::kVotesPending; ++i) {
+        if (i != 0u) IODelay(10);
+        railSetsSeen(io, f.rails, &sent, &done);
+        votes = opd2515_deep::votesState(f.doneBefore, sent, done, all);
     }
-    for (uint32_t s = 0; s < 2u; ++s) {
-        lpmWr32(gRsc, tcsCmdOffset(kTcsSleepFirst + s, 0u, kTcsCmdEnable), enable[s]);
-        lpmWr32(gRsc, tcsCmdOffset(kTcsWakeFirst + s, 0u, kTcsCmdEnable), enable[s]);
+    const bool again = votes == opd2515_deep::kVotesPending || votes == opd2515_deep::kVotesStale;
+    if (votes == opd2515_deep::kVotesPending) votes = opd2515_deep::kVotesRepaired;
+    if (votes > f.votes) f.votes = votes;
+    if (!again) return;
+    const uint32_t addrs[3] = { kRpmhCx, kRpmhMx, kRpmhMmcx }, vals[3] = { gDeep.cx, gDeep.mx, kMmcxWake };
+    if (opd2515_rpmh_vote_held(addrs, vals, f.mmcx ? 3u : 2u) != 0) sm8845_usbcon_psci_reset();
+}
+
+// Before each stop of the cores, and the first thing after it.
+__attribute__((noinline))
+void coresStop(uint64_t cval) {
+    if (gDeep.on && gFreezeWake.railSent) {
+        RscIo io;
+        uint32_t sent = 0u;
+        railSetsSeen(io, gDeepFreeze.rails, &sent, &gDeepFreeze.doneBefore);
     }
+    const uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0"), frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+    gNap.lie(Watchdog(), gTurns.held, gDeepFreeze.stopDog, cval > now ? (cval - now) * 1000u / frq : 0u);
+}
+
+void coresRun() {
+    if (gNap.up(Watchdog(), gTurns.held) && gDeep.on && gFreezeWake.railSent) deepVotesBack();
 }
 
 void wakeSpiClear() {
@@ -524,9 +623,11 @@ void wakeKeyArm() {
 }
 
 void freezeArm(uint64_t cval) {
-    if (!gFreezeWake.want) return;
-    lpmWr32(gRsc, kRscNextWakeLo, static_cast<uint32_t>(cval));
-    lpmWr32(gRsc, kRscNextWakeHi, rscNextWakeHi(cval));
+    if (gFreezeWake.want) {
+        lpmWr32(gRsc, kRscNextWakeLo, static_cast<uint32_t>(cval));
+        lpmWr32(gRsc, kRscNextWakeHi, rscNextWakeHi(cval));
+    }
+    coresStop(cval);
 }
 
 // The distributor is virtual: a delivered interrupt stays pending, whatever GICD_ICPENDR is told, until it is acknowledged
@@ -540,6 +641,7 @@ void irqEnd(uint32_t id) {
 }
 
 int freezeIrq(uint32_t id) {
+    coresRun();
     if (gFreezeWake.net && id == kIntidWifiCe2) {
         irqEnd(id);
         return 0; // ends the sleep
@@ -583,7 +685,6 @@ void freezeUfsBack() {
     if (rc != 0) panic("opd2515-lpm: the UFS link did not leave HIBERN8 after the freeze (rc=%d)", rc);
 }
 
-constexpr uint64_t kGccPhys = 0x00100000ULL;
 struct FreezeClk {
     uint32_t groups;
     uint32_t late;                         // branches that did not report a stop
@@ -592,7 +693,6 @@ struct FreezeClk {
     uint32_t lateVal[4];                             // the first late branches' registers at that time
 };
 FreezeClk gFreezeClk;
-volatile uint8_t *gGcc = nullptr;
 
 bool clkWait(uint32_t offset, bool off) {
     for (uint32_t i = 0; i < 200u; ++i) {
@@ -605,7 +705,7 @@ bool clkWait(uint32_t offset, bool off) {
 __attribute__((noinline))
 void clkStop() {
     FreezeClk &c = gFreezeClk;
-    c.groups = gGcc ? gccGroupsAllowed(gClkWanted, gFreezeWake.ufsRc == 0, gFreezeMdp.stopped, gClkUsbHalted) : 0u;
+    c.groups = gGcc ? gccGroupsAllowed(gClkWanted, gFreezeWake.ufsRc == 0, gFreezeMdp.stopped || gFreezeMdp.cold, gClkUsbHalted) : 0u;
     if (c.groups == 0u) return;
     if ((c.groups & kGccBus) != 0u) opd2515_bt_uart_stop();
     for (uint32_t i = 0; i < kGccGateCount; ++i) {
@@ -674,19 +774,28 @@ void freezeQuiesce() {
         gFreezeWake.ufsRc = sm8845_ufs_hibern8(true);
         if (gFreezeWake.ufsRc != 0 && gFreezeWake.ufsRc != -16) freezeUfsBack();
     }
-    gFreezeWake.railSent = gFreezeWake.rail && railAllowed(gRail, gRailCount, gFreezeWake.ufsRc == 0);
+    // Read here, where no thread can bring the display back any more. mmcx is the last vote.
+    const bool cold = opd2515_dpu_is_cold(), mmcx = gDeep.on && gDeep.mmcx;
+    const uint32_t rails = mmcx && !cold ? gRailCount - 1u : gRailCount;
+    gFreezeWake.railSent = gFreezeWake.rail && railAllowed(gRail, rails, gFreezeWake.ufsRc == 0, mmcx && cold);
     clkStop();
-    if (gFreezeWake.railSent) railFlush(true); // after the memory votes: the wake set restores what stands now
+    if (gFreezeWake.railSent) {
+        gDeepFreeze.mmcx = mmcx && cold;
+        railOn(rails); // after the memory votes: the wake set restores what stands now
+        if (gDeep.on && gDeep.buses) gDeep.kept = true;
+    }
 }
 
 int freezePoll() {
+    coresRun();
     const int level = opd2515_buttons_power_level();
     return static_cast<int>(freezeKeyPoll(gFreezeKey, level >= 0, level == 1));
 }
 
 void freezeActive() {
+    coresRun();
     if (gFreezeWake.net) lpmWr32(gGicd, kGicdIcenabler + 4u * (kIntidWifiCe2 / 32u), 1u << (kIntidWifiCe2 % 32u));
-    if (gFreezeWake.railSent) railFlush(false);
+    if (gFreezeWake.railSent) railOff();
     clkStart();
     if (gFreezeWake.want) {
         lpmWr32(gRsc, kRscNextWakeHi, 0u);
@@ -783,12 +892,7 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         gDispcc = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
     }
     gFreezeClk = {};
-    if (gClkWanted != 0u && !gGcc) {
-        IODeviceMemory *mem = IODeviceMemory::withRange(kGccPhys, 0x100000);
-        IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-        OSSafeReleaseNULL(mem);
-        if (map) gGcc = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-    }
+    if (gClkWanted != 0u) (void)mapGcc();
     gFreezeMdp = {};
     gFreezeMdp.want = stopMdp != 0;
     gFreezeMdp.rc = 1;
@@ -829,11 +933,18 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         sm8845_usbcon_printf("[lpm] no freeze: the external display is still on\r\n");
         return -16;
     }
+    if (opd2515_dpu_is_cold()) {
+        gFreezeMdp.cold = true;
+        gFreezeMdp.want = false;
+    }
     const uint32_t ms = clampFreezeSec(sec) * 1000u;
-    const bool wdt = gWdtWanted && ms <= kWdtFreezeMaxMs;
-    if (gWdtWanted) wdtArm(wdt);
+    const bool stopDog = gDeepFreeze.stopDog;
+    gDeepFreeze = {};
+    gDeepFreeze.stopDog = stopDog;
+    gNap = {};
+    wdtTake(ms);
     const int rc = opd2515_s2idle_enter(ms, gFreezeWake.want ? ms : kFreezePollMs, &kFreezeOps, out);
-    if (gWdtWanted) wdtArm(true);
+    wdtGiveBack();
     opd2515_buttons_screen_unhold();
     opd2515_rpmh_unhold();
     (void)sm8845_ufs_auto_hibern8_hold(false);
@@ -841,12 +952,100 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         sm8845_usbcon_printf("[lpm] key interrupt rc=%d count=%u idle=%u status=0x%x left=%u last=%llu rails=%u ufs=%d\r\n", gFreezeWake.rc,
                              gFreezeWake.irqs, gFreezeWake.idle, gFreezeWake.status,
                              (lpmRd32(gGicd, kGicdIspendr + 4u * (kIntidSpmi0 / 32u)) >> (kIntidSpmi0 % 32u)) & 1u,
-                             (unsigned long long)out[4], gFreezeWake.railSent ? gRailCount : 0u, gFreezeWake.ufsRc);
+                             (unsigned long long)out[4], gFreezeWake.railSent ? gDeepFreeze.rails : 0u, gFreezeWake.ufsRc);
     }
     clkPrint();
     *ddrRc = gFreezeDdr.rc;
     *mdpRc = gFreezeMdp.rc;
     return rc;
+}
+
+// ---- For Opd2515DeepSleep.cpp ----
+
+// 1: the PCIe power state manager has given up its vote for CX, 0: it has not. The two words stay until the tablet restarts.
+__attribute__((noinline))
+static bool pcieSmRelease() {
+    if (!mapGcc() || !pcieSmReachable(lpmRd32(gGcc, kPcie0Domain))) return false;
+    IODeviceMemory *mem = IODeviceMemory::withRange(kPcieSmPhys, 0x2000);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (!map) return false;
+    volatile uint8_t *sm = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    lpmWr32(sm, kPcieSmPwrCtrl, 1u);
+    lpmWr32(sm, kPcieSmPwrMask, 1u);
+    const bool ok = lpmRd32(sm, kPcieSmPwrCtrl) == 1u && lpmRd32(sm, kPcieSmPwrMask) == 1u;
+    map->release();
+    return ok;
+}
+
+// The addresses, and the corner that both rails have while WPSS starts (0x180: cx-uV-uA and mx-uV-uA in live.dts).
+__attribute__((noinline))
+static bool deepResolve() {
+    for (uint32_t i = 0; i < kDeepBuses; ++i) {
+        uint32_t addr = 0u;
+        if (opd2515_cmddb_lookup(kDeepBusNames[i], &addr) != 0 || (addr >> 16) != 5u) return false;
+        gDeep.addr[i] = addr;
+    }
+    uint32_t cx = 0u, mx = 0u, mmcx = 0u;
+    if (opd2515_cmddb_arc_level("cx.lvl", 0x180u, &cx, &gDeep.cx) != 0 || opd2515_cmddb_arc_level("mx.lvl", 0x180u, &mx, &gDeep.mx) != 0 ||
+        opd2515_cmddb_lookup("mmcx.lvl", &mmcx) != 0) return false;
+    return cx == kRpmhCx && mx == kRpmhMx && mmcx == kRpmhMmcx && gDeep.cx != 0u && gDeep.mx != 0u &&
+           opd2515_rpmh_vote_zero(kDeepLeave, sizeof(kDeepLeave) / sizeof(kDeepLeave[0])) == 0;
+}
+
+// What lasts until the tablet restarts, each part once. Returns the ones of `parts` that are done. rails: whether the votes are ready;
+// dump: what a bite of the watchdog finds (opd2515_sleep_dog::DumpOff).
+extern "C" uint32_t opd2515_lpm_deep_prepare(uint32_t parts, bool *rails, uint32_t *dump) {
+    using namespace opd2515_deep;
+    static uint32_t done = 0u, dumpRc = dog::kDumpReadFailed;
+    if (dumpRc != dog::kDumpIsOff) dumpRc = dog::dumpOff(dogScm);
+    if ((parts & ~done & kPcieSm) != 0u && pcieSmRelease()) done |= kPcieSm;
+    if ((parts & ~done & kAopCx) != 0u && opd2515_qmp_send("{class: cx_mol, res: cx, val: off}") == 0) done |= kAopCx;
+    if (!gDeepReady) gDeepReady = deepResolve();
+    *rails = gDeepReady;
+    *dump = dumpRc;
+    return done & parts;
+}
+
+// The votes of the sleep that begins now. mmcx only with the display switched off in order; every freeze checks that again.
+extern "C" bool opd2515_lpm_deep_rails(uint32_t parts) {
+    using namespace opd2515_deep;
+    if (!gDeepReady) return false;
+    gDeep.on = true;
+    gDeep.buses = (parts & kBuses) != 0u;
+    gDeep.nsp2 = (parts & kNsp2) != 0u;
+    gDeep.mmcx = (parts & kMmcx) != 0u && opd2515_dpu_is_cold();
+    gDeepWait = (parts & kWait) != 0u;
+    gRailCount = railSystemSet(gRail, gDeep);
+    return gDeep.mmcx == ((parts & kMmcx) != 0u);
+}
+
+extern "C" bool opd2515_lpm_deep_kept(void) { return gDeep.kept; }
+
+// The watchdog for a deep sleep, from its first step to its last.
+extern "C" bool opd2515_lpm_guard_hold(bool *canStop) {
+    const WdtHold hold;
+    return gTurns.hold(Watchdog(), canStop);
+}
+
+extern "C" void opd2515_lpm_guard_feed(void) {
+    const WdtHold hold;
+    if (gTurns.held) (void)dogSmc(dog::kPing, 0u, 0u);
+}
+
+extern "C" void opd2515_lpm_guard_release(void) {
+    const WdtHold hold;
+    if (gTurns.held) gTurns.release(Watchdog());
+}
+
+// Whether the timer stands during the next freeze.
+extern "C" void opd2515_lpm_guard_stop_next(bool stop) { gDeepFreeze.stopDog = stop; }
+
+// Of the last freeze: votes sent, whether mmcx was among them, and opd2515_deep::Votes.
+extern "C" uint32_t opd2515_lpm_deep_last(bool *mmcx, uint32_t *votes) {
+    *mmcx = gDeepFreeze.mmcx;
+    *votes = gDeepFreeze.votes;
+    return gDeepFreeze.rails;
 }
 
 extern "C" bool opd2515_lpm_clk_wants_usb(void) {
@@ -860,6 +1059,7 @@ extern "C" void opd2515_lpm_clk_usb_halted(bool halted) {
 extern "C" void opd2515_lpm_init(void) {
     if (gLpm.inited) return;
     gLpm.inited   = true;
+    gWdtLock      = IOLockAlloc();
     gLpm.workCall = thread_call_allocate(onWork, nullptr);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);

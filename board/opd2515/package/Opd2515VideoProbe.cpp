@@ -1284,6 +1284,24 @@ void QcomIrisDeviceReleaseInternal(void *handle) {
     IOFreeType(b, QcomIrisBuffer);
 }
 
+// Nobody decodes or encodes and the block has no power.
+extern "C" bool opd2515_video_idle(void) {
+    if (!gV.ready || !gV.lock) return true;
+    IOLockLock(gV.lock);
+    const bool idle = !gV.core.powered;
+    IOLockUnlock(gV.lock);
+    return idle;
+}
+
+// Its rail was off: the next use votes for the rail and sets up the clock controller again.
+extern "C" void opd2515_video_rail_lost(void) {
+    if (!gV.ready || !gV.lock) return;
+    IOLockLock(gV.lock);
+    gV.rpmhVoted = false;
+    gV.ccInited = false;
+    IOLockUnlock(gV.lock);
+}
+
 extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
                                         uint32_t *outDecSessions, uint32_t *outEncSessions,
                                         uint64_t *outFramesOut, uint64_t *outErrors, uint32_t *outCbFsr) {

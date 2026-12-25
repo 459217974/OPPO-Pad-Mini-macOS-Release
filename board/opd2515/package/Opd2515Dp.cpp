@@ -94,6 +94,8 @@ struct DpState {
     volatile uint32_t s2Active;
     volatile uint32_t dpuStreamOn;
     volatile uint32_t audioActive;
+    bool              resting;      // under lock: the display has no power, or is about to lose it
+    uint32_t          rests;        // under lock: how often that began
     uint32_t          prevAudioCfg;
     uint32_t          prevAudioSdp;
     uint32_t          prevAudioSdp2;
@@ -235,6 +237,10 @@ void setStage(const char *s) {
 // ---- Pure Read-Only Gated Census (`dp regs`) ----
 __attribute__((noinline))
 void dumpRegsRo() {
+    if (gDp.resting) {
+        sm8845_usbcon_printf("[dp] regs: the display has no power\r\n");
+        return;
+    }
     if (!ensureWindows()) {
         sm8845_usbcon_printf("[dp] regs: MMIO map failed\r\n");
         return;
@@ -420,10 +426,12 @@ bool dpEdidRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
 bool dpEdidDelayMs(void *ctx, uint32_t ms) {
     // s1RunProbeLocked() runs with gDp.lock held; release it during retry backoff so
     // altmode/HPD/status work is not blocked, then reacquire and verify HPD is still high.
+    const uint32_t rests = gDp.rests;
     IOLockUnlock(gDp.lock);
     IOSleep(ms);
     IOLockLock(gDp.lock);
-    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
+    // A system sleep may have ended everything meanwhile, before the display loses its power.
+    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) && gDp.rests == rests;
     if (!hpdOk) {
         DpEdidReadCtx *c = static_cast<DpEdidReadCtx *>(ctx);
         if (c) c->hpdAborts++;
@@ -1379,6 +1387,8 @@ void reconcileLocked(const char *why) {
     const bool plugged   = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
     const bool rev       = (gDp.panOrient == 2u);
     const bool combo     = (gDp.panMode != 1u);
+    const uint32_t rests = gDp.rests;
+    if (gDp.resting) return;   // opd2515_dp_rest_end() asks again
 
     if (mode <= 0 || asleep || !plugged) {
         // Transient HPD bounce guard during/right after our own link/stream change
@@ -1389,6 +1399,7 @@ void reconcileLocked(const char *why) {
                 IOLockUnlock(gDp.lock);
                 IOSleep(300);
                 IOLockLock(gDp.lock);
+                if (gDp.rests != rests) return;
                 if (gDp.panHpd) {
                     sm8845_usbcon_printf("[dp] transient HPD low debounced\r\n");
                     return;
@@ -1411,7 +1422,7 @@ void reconcileLocked(const char *why) {
 
     // Step 1: Ensure S1 (AUX + DPCD + EDID)
     if (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u || !gDp.edid.valid) {
-        if (!s1RunProbeLocked(rev, combo, why)) return;
+        if (!s1RunProbeLocked(rev, combo, why) || gDp.rests != rests) return;
     }
     if (mode == 1) {
         stopDpuAndWaitLocked("mode=1");
@@ -1493,7 +1504,11 @@ void onDpWork(thread_call_param_t, thread_call_param_t) {
     for (;;) {
         const uint32_t mask = __atomic_exchange_n(&gDp.pendingCmd, 0u, __ATOMIC_ACQ_REL);
         if (mask == 0u) break;
-        if (mask & kDpCmdRegs) dumpRegsRo();
+        if (mask & kDpCmdRegs) {
+            IOLockLock(gDp.lock);
+            dumpRegsRo();
+            IOLockUnlock(gDp.lock);
+        }
         if (mask & kDpCmdSbuRead) {
             uint8_t r00 = 0, r04 = 0, r05 = 0, r06 = 0, r07 = 0;
             const int rc = opd2515_was4783_read_regs(&r00, &r04, &r05, &r06, &r07);
@@ -1691,6 +1706,40 @@ extern "C" void opd2515_dp_set_screen_off(int off) {
                gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) {
         queueDpCmd(kDpCmdReconcile);
     }
+}
+
+// The side channel (AUX) of a connected display stays up with the screen off, and an adapter without a display may leave it up too. With the
+// screen off it ends here as if unplugged, and opd2515_dp_rest_end() finds the display again. With the screen on only an unused port rests.
+extern "C" bool opd2515_dp_rest(void) {
+    if (!gDp.inited || !gDp.lock) return true;
+    const auto idle = [] {
+        return __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u &&
+               __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) == 0u &&
+               !gDp.savedDispAuxClk && !gDp.linkClkOn && !gDp.pixelClkOn;
+    };
+    IOLockLock(gDp.lock);   // always: the worker may be in the middle of finding a display
+    if (!gDp.resting && !idle() && __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u) {
+        stopDpuAndWaitLocked("rest");
+        s2TeardownLocked("rest");
+        s1TeardownLocked("rest");
+        setStage("rest");
+    }
+    if (!gDp.resting && idle()) {
+        gDp.resting = true;
+        gDp.rests++;
+    }
+    const bool rests = gDp.resting;
+    IOLockUnlock(gDp.lock);
+    return rests;
+}
+
+extern "C" void opd2515_dp_rest_end(void) {
+    if (!gDp.inited || !gDp.lock) return;
+    IOLockLock(gDp.lock);
+    const bool ask = gDp.resting && gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd;
+    gDp.resting = false;
+    IOLockUnlock(gDp.lock);
+    if (ask) queueDpCmd(kDpCmdReconcile);   // with the screen off it does nothing, and "screen on" asks once more
 }
 
 extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {

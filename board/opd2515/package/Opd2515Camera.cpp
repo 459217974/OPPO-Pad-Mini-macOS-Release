@@ -2135,6 +2135,15 @@ extern "C" int opd2515_camera_uc_wait_frame(uint64_t last_seq, uint32_t timeout_
     }
 }
 
+// No stream, and the block has no power.
+extern "C" bool opd2515_camera_idle(void) {
+    if (!gC.lock) return true;
+    IOLockLock(gC.lock);
+    const bool idle = !gC.st.active && gC.pwrMask == 0u && !gC.titanGdscOn;
+    IOLockUnlock(gC.lock);
+    return idle;
+}
+
 extern "C" int opd2515_camera_uc_get_stats(uint64_t out[4]) {
     if (!gC.lock || !out) return -1;
     IOLockLock(gC.lock);

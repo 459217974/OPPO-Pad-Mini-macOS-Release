@@ -30,6 +30,7 @@
 #include "Opd2515HwMon.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
+#include "Opd2515DeepSleepProto.h"
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -117,6 +118,11 @@ void opd2515_buttons_set_screen_off(int off, const char *reason);
 void opd2515_buttons_system_sleep(void);
 bool opd2515_buttons_follow_mac_display(bool on);
 void opd2515_wifi_chip_wake(void);
+int  opd2515_deep_begin(bool chargeEnded, bool usbHalted, bool net, bool test, uint32_t sec);
+bool opd2515_deep_running(void);
+uint32_t opd2515_deep_piece(uint32_t sec);
+void opd2515_deep_piece_done(int rc, uint64_t sleptNs);
+void opd2515_deep_wake(int disp);
 int  opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc, int stopMdp, int *mdpRc,
                         uint32_t wake);
 void opd2515_psci_idle_probe(uint32_t *out_ver, int32_t *out_susp_feat, int32_t *out_set_mode, int32_t *out_res);
@@ -2053,9 +2059,14 @@ static int sysSleep(void) {
     opd2515_battery_system_sleep(1);
     uint32_t answered = 0u;
     gSys.onlineSeq = opd2515_battery_online_answers(&answered);
+    const int dispCold = opd2515_deep_begin(chargeEnded, usb, net, gSys.maxSec != 0u || alarm == opd2515_lpm::kAlarmTest, maxSec);
     do {
         int ddrRc = 1, mdpRc = 1;
         uint32_t sec = opd2515_lpm::kFreezeMaxSec;
+        if (dispCold == -4 || dispCold == opd2515_deep::kStayAwake) { // half off: awake again at once, for the rebuild
+            rc = -4;
+            break;
+        }
         if (gSys.wifiRc < 0 && opd2515_lpm::netRetryDue(gSys.wifiRetry, sysGoneSec()) && sysWifiAgain(net, &notifs, &online)) {
             rc = -1;
             break;
@@ -2066,6 +2077,7 @@ static int sysSleep(void) {
             if (maxSec - gone < sec) sec = maxSec - gone;
         }
         if (gSys.wifiRc < 0) sec = opd2515_lpm::netRetryFreezeSec(gSys.wifiRetry, gone, sec);
+        sec = opd2515_deep_piece(sec);
         bzero(out, sizeof(out));
         // SS3 stops the CPU timers that the threads running between two freezes wait on; the freeze sets one that runs on.
         (void)opd2515_psci_idle_set_mode(3u);
@@ -2074,7 +2086,12 @@ static int sysSleep(void) {
         gSys.sleptNs += out[0];
         gSys.retries += out[3];
         gSys.chunks++;
-        if (rc == -1 && out[4] == opd2515_lpm::kIntidIpcc) {
+        opd2515_deep_piece_done(rc, out[0]);
+        if (rc == 0 && opd2515_deep_running()) {
+            // With CX off a message from another processor may not wake the cores. It is handled here at the latest.
+            gSys.remote = sysRemoteEvent(&notifs, &online);
+            if (gSys.remote != opd2515_lpm::kRemoteNone) rc = -1;
+        } else if (rc == -1 && out[4] == opd2515_lpm::kIntidIpcc) {
             gSys.remoteIrqs++;
             gSys.remote = sysRemoteEvent(&notifs, &online);
             if (gSys.remote == opd2515_lpm::kRemoteNone) rc = 0;
@@ -2082,6 +2099,7 @@ static int sysSleep(void) {
             gSys.remote = opd2515_lpm::kRemoteNet;
         }
     } while (rc == 0);
+    opd2515_deep_wake(dispCold);
     opd2515_battery_system_sleep(0);
     (void)opd2515_fastchg_sleep(0);
     opd2515_lpm_clk_usb_halted(false);

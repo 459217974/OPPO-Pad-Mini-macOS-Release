@@ -33,6 +33,8 @@
 
 #include "Opd2515PowerProto.h"
 #include "Opd2515BootGuardProto.h"
+#include "Opd2515LpmProto.h"
+#include "Opd2515DeepSleepProto.h"
 
 extern "C" {
 #include "qcom/QcomGlink.h"
@@ -51,7 +53,6 @@ extern "C" {
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
 #include "Opd2515Lpm.h"
-#include "Opd2515LpmProto.h"
 #include "Opd2515WifiDiagProto.h"
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
@@ -787,10 +788,10 @@ void dropWpssVotes() {
 
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
-ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult res = { -1, 0 };
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, command);
+        uint64_t fn = qcom_scm_fn(service, command);
         uint64_t session = 0;
         unsigned resumes = 0;
         for (;;) {
@@ -815,6 +816,9 @@ ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, ui
         IOSleep(30);
     }
     return res;
+}
+ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+    return callScmSvc(QCOM_SCM_SVC_PIL, command, arginfo, a, b, c);
 }
 
 void cleanToPoc(const void *start, size_t length) {
@@ -4314,6 +4318,19 @@ extern "C" void opd2515_rproc_print_sleep_stats(void) {
     }
 }
 
+// 1 = the audio processor sleeps by its own record (item 606), 0 = it runs, -1 = no record. The record is written while it is read, so
+// only two equal reads count.
+extern "C" int opd2515_rproc_adsp_asleep(void) {
+    const EdgeState &e = gEdges[OPD_EDGE_ADSP];
+    uint32_t at = 0, sz = 0;
+    if (!ensureMapped() || !e.partValid || qcom_smem_find(&gSmem, &e.part, 606u, &at, &sz) != QcomSmemOk || sz < 32u || sz > 256u) return -1;
+    uint32_t w[2][4];
+    for (unsigned k = 0; k < 2u; ++k) for (unsigned i = 0; i < 4u; ++i) w[k][i] = mmioRd32(gSmemW.va, at + 8u + 4u * i);
+    if (memcmp(w[0], w[1], sizeof(w[0])) != 0) return 0;
+    const uint64_t entry = (static_cast<uint64_t>(w[0][1]) << 32) | w[0][0], exit = (static_cast<uint64_t>(w[0][3]) << 32) | w[0][2];
+    return entry == 0u ? -1 : opd2515_deep::sleeps(entry, exit) ? 1 : 0;
+}
+
 extern "C" int opd2515_rpmh_hold(void) {
     if (!gRpmhLock || !ensureMapped()) return -22;
     IOLockLock(gRpmhLock);
@@ -4950,4 +4967,32 @@ extern "C" bool opd2515_audio_system_sleep(int sleep) {
         IOSleep(10);
     }
     return false;
+}
+
+// Whether the cache slice that keeps the ADSP's island memory is configured. Without it, that memory is lost with CX.
+extern "C" bool opd2515_rproc_island_ready(void) { return gIslandState == 1u; }
+
+// A secure call with up to two plain numbers. Thread context.
+extern "C" int64_t opd2515_scm_plain(uint32_t service, uint32_t command, uint32_t count, uint64_t a, uint64_t b, uint64_t *answer) {
+    const ScmResult r = callScmSvc(service, command, qcom_scm_args(count, QCOM_SCM_VAL, QCOM_SCM_VAL, 0), a, b, 0);
+    *answer = r.x1;
+    return r.x0;
+}
+
+// The vote index of a rail for a voltage corner, from the command database.
+extern "C" int opd2515_cmddb_arc_level(const char *name, uint32_t level, uint32_t *addr, uint32_t *idx) {
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!db) return -12;
+    QcomRpmhResource r = {};
+    int rc = readCmdDbCopy(db) ? qcom_cmd_db_find(db, kCmdDbSize, name, &r) : -5;
+    if (rc == QcomRpmhOk) rc = qcom_rpmh_level_index(&r, level, idx);
+    if (rc == QcomRpmhOk) *addr = r.address;
+    IOFreeData(db, kCmdDbSize);
+    return rc;
+}
+
+// Votes 0 for up to four rails.
+extern "C" int opd2515_rpmh_vote_zero(const uint32_t *addrs, unsigned count) {
+    const uint32_t zero[4] = {};
+    return count <= 4u ? rpmhDirectTcs1(addrs, zero, count, "unused rails 0") : -22;
 }
