@@ -552,6 +552,7 @@ struct Stage7GovState {
     CpuGovDomainState      dom[kScmiMaxDomains];
     BgCapState             bgCapSt;     // mutated solely by govTickBgCap on gov thread
     DarkBusy               darkBusy[kScmiMaxDomains]; // gov thread only
+    DiskFloor              disk;                      // gov thread only
     ThermalBlind           blind;                     // gov thread only
     uint8_t                blindWas;
     volatile uint8_t       blindNow;                  // what blindAction() says, for the GPU's governor
@@ -563,6 +564,8 @@ struct Stage7GovState {
 
 static Stage7GovState gGov = {};
 
+// kern.opd2515.cpu_disk: 1 = the CPU stays ready while the storage works, see DiskFloor.
+extern "C" { volatile uint32_t opd2515_cpu_disk = 0u; }
 // kern.opd2515.dark_busy_boost: 1 = higher clocks for work that goes on with the screen off.
 extern "C" { volatile uint32_t opd2515_dark_busy_boost = 0u; }
 extern "C" { volatile uint32_t opd2515_thermal_blind_seen = 0u; }
@@ -1038,6 +1041,17 @@ static uint8_t govTickBlind(int32_t hottestDieDeciC, uint32_t tickMs) {
     return blindAction(level, mode);
 }
 
+// The lowest clock in kHz because the storage works, 0 for none. `lowest`: the clocks have to be at their lowest.
+__attribute__((noinline))
+static uint32_t govTickDisk(uint32_t tickMs, bool lowest) {
+    if (__atomic_load_n(&opd2515_cpu_disk, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u) {
+        gGov.disk = {};
+        return 0u;
+    }
+    const uint32_t khz = gGov.disk.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs);
+    return diskFloorAllowed(lowPowerNow(), __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE), lowest) ? khz : 0u;
+}
+
 // Whole ms since the last tick, rounded.
 static uint32_t tickSpanMs(uint64_t spanAbs) {
     uint64_t ns = 0ULL;
@@ -1206,9 +1220,12 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
-    // A screen that has just gone off or is dark for another reason belongs to neither grid.
+    const bool lowest          = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
+    const uint32_t diskKhz     = govTickDisk(tickMs, lowest);
+    // A screen that has just gone off or is dark for another reason belongs to neither grid. Storage at work keeps the
+    // pollers off it too: its state above needs a look every 12 ms.
     opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1],
-                       (inputActive || fastSwapActive || off != pacedOff) ? 1 : 0, pacedOff ? 1 : 0);
+                       (inputActive || fastSwapActive || off != pacedOff || diskKhz != 0u) ? 1 : 0, pacedOff ? 1 : 0);
 
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
@@ -1223,6 +1240,11 @@ static void govTickOnce() {
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const bool lowPower = lowPowerNow();
+        if (const uint32_t awakeMs = diskAwakeMs(diskKhz, off); awakeMs != 0u) {   // no shorter than what a touch asks for above
+            uint64_t hold = 0ULL;
+            nanoseconds_to_absolutetime(static_cast<uint64_t>(awakeMs) * NSEC_PER_MSEC, &hold);
+            opd2515_psci_idle_set_ui_until(nowAbs + hold);
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = lowPowerCpuCapIdx(gScmi.dom[d].levels, gScmi.dom[d].numLevels, shellCapIdx[d], lowPower);
             if (d == 0u && bgCapPerfKhz > 0u) {
@@ -1244,10 +1266,14 @@ static void govTickOnce() {
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                 thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff, d, sustained);
             const uint32_t prev  = gGov.dom[d].curIdx;
-            const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+            uint32_t next        = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
                                               busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees);
+                                              p, uiActive, lowest);
+            if (diskKhz != 0u) {
+                next = diskFloorIdx(gScmi.dom[d].levels, gScmi.dom[d].numLevels, diskKhz, prev, next, gGov.dom[d].lastLimIdx, domTemp[d]);
+                gGov.dom[d].curIdx = next;
+            }
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);

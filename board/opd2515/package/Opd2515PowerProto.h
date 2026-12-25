@@ -904,6 +904,55 @@ inline uint32_t lowPowerCpuCapIdx(const ScmiPerfLevel *levels, uint32_t count, u
     return idx < capIdx ? idx : capIdx;
 }
 
+// kern.opd2515.cpu_disk: the CPU stays ready while the storage works. Between two requests the CPU waits and looks idle; at a
+// low clock or in the deep idle state C4 every request then takes longer to prepare. The storage driver's count of finished
+// commands shows the work, as Linux raises the clock for tasks that wait for storage. From 250 commands a second on the
+// clock is at least 1.7 GHz, the longer it lasts the higher, up to 1 GHz more; it ends 60 ms after the last ones.
+struct DiskFloor {
+    static constexpr uint32_t kFloorKhz = 1700000u;
+    static constexpr uint32_t kHoldMs   = 60u;
+    uint32_t last;     // the count at the last look
+    uint32_t run;      // looks with work, minus those without
+    uint32_t idleMs;   // since the last look with work
+    bool     seen;
+    bool     on;
+
+    // `ops`: the count, which may turn over; `spanMs`: since the last look. Returns the lowest clock in kHz, 0 for none.
+    uint32_t step(uint32_t ops, uint32_t spanMs) {
+        const uint32_t n = seen ? ops - last : 0u;
+        last = ops;
+        seen = true;
+        if (n >= 3u && n * 4u >= spanMs) {
+            on     = true;
+            idleMs = 0u;
+            if (run < 100u) ++run;
+        } else {
+            if (run != 0u) --run;
+            idleMs = spanMs < kHoldMs ? idleMs + spanMs : kHoldMs;
+            if (idleMs >= kHoldMs) on = false;
+        }
+        if (!on) return 0u;
+        return kFloorKhz + (run < 4u ? 0u : run < 12u ? 500000u : 1000000u);
+    }
+};
+
+// Low Power Mode, a hot die or case and an emergency come first: then the storage's work changes nothing.
+inline bool diskFloorAllowed(bool lowPower, uint8_t pressure, bool lowest) { return !lowPower && pressure < 2u && !lowest; }
+
+// How long from now no core goes deeper than WFI, in ms. It outlasts two of the governor's 12 ms ticks. Not with the screen off.
+inline uint32_t diskAwakeMs(uint32_t floorKhz, bool screenOff) { return floorKhz != 0u && !screenOff ? 30u : 0u; }
+
+// The level a cluster runs at: `next` is what the governor chose, coming from `prev`. The floor stays below every limit of
+// this tick (`limIdx`), and above 80 C it climbs no faster than the governor may.
+inline uint32_t diskFloorIdx(const ScmiPerfLevel *levels, uint32_t count, uint32_t floorKhz, uint32_t prev, uint32_t next,
+                             uint32_t limIdx, int32_t tempDeciC) {
+    if (floorKhz == 0u || count == 0u) return next;
+    uint32_t f = scmiLevelAtMostKhz(levels, count, floorKhz);
+    if (f > limIdx) f = limIdx;
+    if (tempDeciC > kThermalRiseGuardDeciC && f > prev + kThermalRiseMaxStep) f = prev + kThermalRiseMaxStep;
+    return next < f ? f : next;
+}
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;

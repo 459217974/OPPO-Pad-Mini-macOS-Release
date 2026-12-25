@@ -54,6 +54,7 @@ uint32_t opd2515_thermal_get_reported_level(void);
 bool     opd2515_low_power_active(void);
 void     opd2515_low_power_set(bool on);
 extern volatile uint32_t opd2515_dark_busy_boost;
+extern volatile uint32_t opd2515_cpu_disk;
 extern volatile uint32_t opd2515_poll_grid;
 extern volatile uint32_t opd2515_poll_grid_enters;
 extern volatile uint32_t opd2515_thermal_blind;
@@ -218,6 +219,7 @@ static struct sysctl_oid       gOidDarkBusy = {};
 static struct sysctl_oid       gOidPollGrid = {};
 static struct sysctl_oid       gOidPollGridEnters = {};
 static struct sysctl_oid       gOidBlind = {};
+static struct sysctl_oid       gOidCpuDisk = {};
 static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidChargeRescue = {};
 static struct sysctl_oid       gOidFbPerf = {};
@@ -1483,6 +1485,7 @@ static void registerSysctls() {
     regChild(&gOidPollGridEnters, "poll_grid_enters", kRoInt, sysctlSetting, "I", "Times the pollers went to the common grid",
              const_cast<uint32_t *>(&opd2515_poll_grid_enters));
     regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
+    regSetting(&gOidCpuDisk, "cpu_disk", &opd2515_cpu_disk, 1, "While the storage works: CPU at 1.7 GHz or more, and only light idle with the screen on (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
