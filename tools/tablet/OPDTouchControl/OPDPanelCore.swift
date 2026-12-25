@@ -94,6 +94,62 @@ func opdUnlockAccount(reported: String?, vaultPresent: Bool, exists: (String) ->
     return reported
 }
 
+enum OPDAutoLoginState: Equatable, Sendable {
+    case unknown
+    case off
+    case on
+    /// Set up, but with a login password that has been changed since.
+    case oldPassword
+
+    var switchedOn: Bool { self == .on || self == .oldPassword }
+}
+
+/// `status` is an answer of opd-unlockd, nil when it gave none. The build can carry a job that turns automatic login on at
+/// every boot, so what counts is the next boot, not what macOS has stored right now.
+func opdAutoLoginState(status: [String: Any]?) -> OPDAutoLoginState {
+    guard let status, status["ok"] as? Bool == true,
+          let on = (status["autoLoginNextBoot"] as? Bool) ?? (status["autoLoginEnabled"] as? Bool) else { return .unknown }
+    if status["autoLoginOldPassword"] as? Bool == true { return .oldPassword }
+    return on ? .on : .off
+}
+
+/// `touchUnlock`: the PIN and pattern screen has replaced the login window of macOS.
+private func opdBootEntryText(touchUnlock: Bool) -> String {
+    touchUnlock ? "要输入 PIN 或手势，也可以用登录密码" : "要输入登录密码"
+}
+
+func opdAutoLoginTurnOffText(touchUnlock: Bool) -> String {
+    "关闭后，下次开机\(opdBootEntryText(touchUnlock: touchUnlock))。请先确认你记得登录密码。"
+}
+
+func opdAutoLoginText(_ state: OPDAutoLoginState, touchUnlock: Bool) -> String {
+    switch state {
+    case .unknown:
+        return "没有连上后台服务 opd-unlockd，不知道现在是否开启。请安装 OPDUnlock 组件。"
+    case .off:
+        return "开机后\(opdBootEntryText(touchUnlock: touchUnlock))。打开开关会进入「系统设置」，在「自动以此身份登录」里选择账户并输入密码；控制中心不读取也不保存这个密码。"
+    case .on:
+        return "开机不用密码，直接进入桌面，拿到平板的人也一样。锁屏后仍然需要解锁。"
+    case .oldPassword:
+        return "登录密码改过，自动登录里保存的还是旧密码，下次开机仍然\(opdBootEntryText(touchUnlock: touchUnlock))。点下面「触控解锁」里的「同步密码」更新。"
+    }
+}
+
+/// What the user has to enter besides the new login password. The stored PIN and pattern open the old password, so each
+/// has to be entered once more to be stored with the new one. nil when neither is in use.
+func opdPasswordSyncHint(pin: Bool, pattern: Bool) -> String? {
+    switch (pin, pattern) {
+    case (true, true):
+        return "PIN 和手势里存的还是旧密码，都要重新录入一次：输入现在使用的 PIN，再画一遍现在使用的手势。忘记了就点「改 PIN」或「改手势」重新设置。"
+    case (false, true):
+        return "手势里存的还是旧密码，需要重录一次：请画一遍现在使用的手势。忘记了就点「改手势」重新设置。"
+    case (true, false):
+        return "PIN 里存的还是旧密码，需要重新输入一次现在使用的 PIN。忘记了就点「改 PIN」重新设置。"
+    case (false, false):
+        return nil
+    }
+}
+
 func opdPasswordSyncText(autoLogin: Bool, vault: Bool) -> String {
     switch (autoLogin, vault) {
     case (true, true): return "已更新自动登录和触控解锁"
@@ -122,6 +178,9 @@ func opdUnlockReasonText(_ detail: String) -> String? {
     case "rights_unreadable": return "读不到系统登录设置，请稍后再试"
     case "rights_write": return "系统没有接受登录设置的更改"
     case "rights_unchanged": return "系统登录设置没有变化"
+    case "autologin_addon": return "系统没有停用开机时的自动登录任务"
+    case "autologin_user": return "系统没有接受设置的更改"
+    case "autologin_password": return "系统保存的自动登录密码没有删掉"
     case "secrets_left": return "保存的 PIN 和手势没有删掉"
     default: return nil
     }
@@ -141,6 +200,7 @@ func opdUnlockErrorText(error: String?, detail: String?) -> String {
     case "wrong_pattern": return "手势不正确，请画现在使用的手势"
     case "vault_user_mismatch": return "PIN 或手势属于另一个账户，请重新设置"
     case "kcpassword_save_failed": return "无法更新自动登录"
+    case "turn_off_autologin_failed": text = "无法关闭自动登录"
     case "unknown_cmd": return "后台服务 opd-unlockd 版本过旧，请更新 OPDUnlock 组件"
     case "enable_authdb_failed": text = "无法修改系统登录设置"
     case "disable_authdb_failed": text = "无法还原系统登录设置"

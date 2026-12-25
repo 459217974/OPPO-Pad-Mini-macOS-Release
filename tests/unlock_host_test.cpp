@@ -496,6 +496,17 @@ static void testColdBootDevAutoLogin() {
     CHECK(!shouldAllowColdBootAutoLogin(true, true, true, true), "already used this boot blocks lockscreen bypass");
     CHECK(!shouldAllowColdBootAutoLogin(true, true, false, false), "non-SecurityAgentHelper peer rejected");
 
+    // 4. What the next boot does: (userSet, addon, saved, opens)
+    using Next = NextBootAutoLogin;
+    CHECK(nextBootAutoLogin(false, false, true, true) == Next::Off, "no account");
+    CHECK(nextBootAutoLogin(true, false, false, true) == Next::Off, "an account without a saved password");
+    CHECK(nextBootAutoLogin(true, false, true, true) == Next::On, "account and password");
+    CHECK(nextBootAutoLogin(true, false, true, false) == Next::OldPassword, "the login password was changed");
+    CHECK(nextBootAutoLogin(false, true, true, true) == Next::On, "the addon sets the account");
+    CHECK(nextBootAutoLogin(false, true, false, true) == Next::On, "the addon fills in a password that works");
+    CHECK(nextBootAutoLogin(false, true, false, false) == Next::Off, "the addon fills in one that does not");
+    CHECK(nextBootAutoLogin(false, true, true, false) == Next::OldPassword, "the addon keeps the old one");
+
     ++gPassed;
 }
 
@@ -1256,7 +1267,8 @@ static void testServiceCommands() {
         return std::string(r ? r : "");
     };
     for (const char *cmd : {"status", "get_display_state", "sync_display_state", "set_power_prefs", "set_idle_display_enable",
-                            "claim_idle_lock", "sync_login_password", "confirm_control_center", "install_plugin",
+                            "claim_idle_lock", "sync_login_password", "turn_off_autologin", "confirm_control_center",
+                            "install_plugin",
                             "remove_plugin", "disable_authdb"}) {
         CHECK(refusal(cmd, PeerRole::ControlCenter, false).empty(), cmd);
     }
@@ -1265,7 +1277,8 @@ static void testServiceCommands() {
         CHECK(refusal(cmd, PeerRole::ControlCenter, true).empty(), cmd);
     }
     for (const char *cmd : {"sync_display_state", "set_power_prefs", "set_idle_display_enable", "claim_idle_lock",
-                            "sync_login_password", "install_plugin", "remove_plugin", "disable_authdb", "apply_kernel_rot",
+                            "sync_login_password", "turn_off_autologin", "install_plugin", "remove_plugin",
+                            "disable_authdb", "apply_kernel_rot",
                             "touch_acquire", "touch_release", "try_boot_autologin"}) {
         for (const bool plugin : {false, true}) CHECK(refusal(cmd, PeerRole::None, plugin) == "unauthorized", cmd);
     }
@@ -1273,6 +1286,8 @@ static void testServiceCommands() {
         CHECK(refusal("try_boot_autologin", role, true).empty() == (role == PeerRole::SecurityAgentHelper), "login password");
         CHECK(refusal("install_plugin", role, true).empty() == (role == PeerRole::Root || role == PeerRole::ControlCenter),
               "the helper does not install plugins");
+        CHECK(refusal("turn_off_autologin", role, true).empty() == (role == PeerRole::Root || role == PeerRole::ControlCenter),
+              "the helper does not change automatic login");
         CHECK(refusal("no_such_command", role, true) == "unknown_cmd", "unknown command");
     }
     CHECK(refusal("touch_acquire", PeerRole::ControlCenter, true) == "unauthorized", "touch mode of the lock screen");

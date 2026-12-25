@@ -224,7 +224,6 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             if let win = view.window, win.title != section.title {
                 win.title = section.title
             }
-            if section == .update { updateStore.refreshStatus() }
         }
         refreshActiveSection()
     }
@@ -239,6 +238,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             telemetry.refreshSwitchesFromKernel()
             telemetry.refreshRecorderStatus()
             store.unlockStore.refresh()
+        case .update:
+            updateStore.refreshStatus()
         default:
             break
         }

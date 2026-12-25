@@ -87,6 +87,32 @@ struct PanelCoreSwiftTest {
         check(!opdTouchUnlockInstalled(status: nil), "no service")
         check(!opdTouchUnlockInstalled(status: ["ok": true, "pluginInstalled": false]), "service without the plugin")
 
+        check(opdAutoLoginState(status: nil) == .unknown && opdAutoLoginState(status: ["ok": false]) == .unknown, "no answer")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": false, "autoLoginNextBoot": true]) == .on,
+              "off now, but turned on again at the next boot")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": false, "autoLoginNextBoot": false]) == .off, "off")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": true]) == .on, "an older service")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginNextBoot": false, "autoLoginOldPassword": true]) == .oldPassword,
+              "set up with a password that no longer works")
+        check(OPDAutoLoginState.oldPassword.switchedOn && !OPDAutoLoginState.off.switchedOn, "the switch can turn it off")
+        for touchUnlock in [true, false] {
+            check(opdAutoLoginText(.on, touchUnlock: touchUnlock).contains("开机不用密码"), "starts without a password")
+            let old = opdAutoLoginText(.oldPassword, touchUnlock: touchUnlock)
+            check(!old.contains("不用密码") && old.contains("同步密码"), "says how to bring it up to date")
+            for text in [old, opdAutoLoginText(.off, touchUnlock: touchUnlock), opdAutoLoginTurnOffText(touchUnlock: touchUnlock)] {
+                check(text.contains("PIN 或手势") == touchUnlock && text.contains("登录密码"), "names the screen shown at boot")
+            }
+        }
+        check(opdUnlockErrorText(error: "turn_off_autologin_failed", detail: "autologin_addon: x").contains("任务"), "why it stays on")
+
+        check(opdPasswordSyncHint(pin: false, pattern: false) == nil, "only the password is asked for")
+        for pin in [true, false] {
+            let hint = opdPasswordSyncHint(pin: pin, pattern: true) ?? ""
+            check(hint.contains("画一遍现在使用的手势") && hint.contains("改手势"), "the pattern has to be drawn again")
+            check(hint.contains("PIN") == pin, "the PIN is only mentioned when there is one")
+        }
+        check(opdPasswordSyncHint(pin: true, pattern: false)?.contains("手势") == false, "no pattern set")
+
         check(opdPasswordSyncText(autoLogin: true, vault: false) == "已更新自动登录", "no PIN set")
         check(opdPasswordSyncText(autoLogin: false, vault: true).contains("自动登录未打开"), "automatic login is off")
         check(opdPasswordSyncText(autoLogin: false, vault: false).contains("无需更新"), "nothing to update")

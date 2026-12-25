@@ -173,7 +173,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var daemonReachable: Bool = false
     @Published var page: OPDTouchUnlockPage = .notInstalled(canInstall: false)
     @Published var authdbEnabled: Bool = false
-    @Published var autoLoginEnabled: Bool = false
+    @Published var autoLogin: OPDAutoLoginState = .unknown
+    @Published var autoLoginError: String = ""
     @Published var username: String = NSUserName()
     @Published var pinEnabled: Bool = false
     @Published var pinLength: Int = 4
@@ -200,12 +201,13 @@ final class OPDUnlockSettingsStore: ObservableObject {
     private func apply(_ resp: [String: Any]?) {
         guard let resp, (resp["ok"] as? Bool) == true else {
             daemonReachable = false
+            autoLogin = .unknown
             return
         }
         daemonReachable = true
         page = opdTouchUnlockPage(status: resp)
         authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
-        autoLoginEnabled = (resp["autoLoginEnabled"] as? Bool) ?? false
+        autoLogin = opdAutoLoginState(status: resp)
         username = opdUnlockAccount(
             reported: resp["username"] as? String,
             vaultPresent: (resp["vaultPresent"] as? Bool) ?? false,
@@ -301,6 +303,23 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 } else {
                     self.feedbackIsError = true
                     self.feedbackText = "停用失败：\(Self.errorText(resp))"
+                }
+            }
+        }
+    }
+
+    func turnOffAutoLogin() {
+        busy = true
+        autoLoginError = ""
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(["cmd": "turn_off_autologin"], timeout: 15)
+            await MainActor.run {
+                self.busy = false
+                if (resp?["ok"] as? Bool) == true {
+                    self.apply(resp)
+                } else {
+                    self.autoLoginError = "关闭失败：\(Self.errorText(resp))"
+                    self.refresh()
                 }
             }
         }
@@ -954,6 +973,10 @@ struct OPDUnlockControlCard: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
 
+            if editor == .syncPassword, let hint = opdPasswordSyncHint(pin: asksForPin, pattern: asksForPattern) {
+                note(hint)
+            }
+
             // Explicit .labelsHidden() + prompt prevents macOS grouped Form from turning the
             // placeholder title into an unclickable left-side static label and hiding the actual
             // plain NSSecureTextField at the trailing edge.
@@ -1080,7 +1103,9 @@ struct OPDUnlockControlCard: View {
                     OPDMiniPatternRecorder(recordedNodes: $recordedPattern)
                     Spacer()
                 }
-                Text(recordedPattern.count >= 4 ? "已录制 \(recordedPattern.count) 个节点" : "请至少连接 4 个节点")
+                Text(recordedPattern.count >= 4
+                     ? "已录制 \(recordedPattern.count) 个节点"
+                     : (editor == .syncPassword ? "请画一遍现在使用的手势" : "请至少连接 4 个节点"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.white.opacity(0.75))
             }
@@ -1153,6 +1178,12 @@ struct OPDUnlockControlCard: View {
         let pw = macosPassword
         switch editor {
         case .syncPassword:
+            if asksForPin && newPin.isEmpty {
+                localErr = true; localMsg = "请输入现在使用的 PIN"; return
+            }
+            if asksForPattern && recordedPattern.count < 4 {
+                localErr = true; localMsg = "请画一遍现在使用的手势"; return
+            }
             unlockStore.syncPassword(password: pw, pin: asksForPin ? newPin : nil,
                                      pattern: asksForPattern ? recordedPattern : nil) { ok, msg in
                 if ok { focusedField = nil; editor = .none; macosPassword = ""; newPin = ""; recordedPattern = [] }

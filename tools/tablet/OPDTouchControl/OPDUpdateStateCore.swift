@@ -29,9 +29,58 @@ public enum OPDUpdatePhase: Equatable, Sendable {
     }
 }
 
+/// What came back for one request to opd-updaterd.
+public enum OPDUpdateServiceReply: Equatable, Sendable {
+    case answer(Data)
+    /// It took the request but has not answered in time. It works on one request at a time, so it is still on another one.
+    case timedOut
+    /// Nothing takes requests, or the connection ended without an answer.
+    case unreachable
+
+    public var data: Data? {
+        if case .answer(let data) = self { return data }
+        return nil
+    }
+}
+
+/// The root service that writes updates. Without it the page can only look for them.
+public enum OPDUpdateServiceState: Equatable, Sendable {
+    case unknown
+    case running
+    /// It runs, but is working on another request.
+    case busy
+    /// Its files are in place, but it does not answer.
+    case notResponding
+    case notInstalled
+
+    public static func of(_ reply: OPDUpdateServiceReply, filesInstalled: Bool) -> OPDUpdateServiceState {
+        switch reply {
+        case .answer: return .running
+        case .timedOut: return .busy
+        case .unreachable: return filesInstalled ? .notResponding : .notInstalled
+        }
+    }
+
+    public var isMissing: Bool { self == .notResponding || self == .notInstalled }
+
+    /// A write sent to a busy service would start on its own once the other request is done.
+    public var takesWrites: Bool { !isMissing && self != .busy }
+
+    public var text: String {
+        switch self {
+        case .unknown: return "正在连接…"
+        case .running: return "opd-updaterd 在线（免密签名校验）"
+        case .busy: return "opd-updaterd 正在处理其他任务"
+        case .notResponding: return "已安装，没有响应（只能检查更新）"
+        case .notInstalled: return "没有安装（只能检查更新）"
+        }
+    }
+}
+
 public enum OPDUpdateBanner: Equatable, Sendable, Identifiable {
     case autoRollbackDetected(OPDRollbackRecord)
     case daemonNeedsUpgrade(currentVersion: String, targetVersion: String, reachable: Bool)
+    case serviceMissing(installed: Bool)
     case canaryReadyToPromote(release: String, gitSha: String)
     case stagedAwaitingReboot(release: String)
 
@@ -39,6 +88,7 @@ public enum OPDUpdateBanner: Equatable, Sendable, Identifiable {
         switch self {
         case .autoRollbackDetected(let r): return "rollback:\(r.failedRelease):\(r.detectedAt)"
         case .daemonNeedsUpgrade(let cur, let tgt, let r): return "daemon:\(cur):\(tgt):\(r)"
+        case .serviceMissing(let installed): return "service:\(installed)"
         case .canaryReadyToPromote(let rel, _): return "promote:\(rel)"
         case .stagedAwaitingReboot(let rel): return "reboot:\(rel)"
         }
@@ -119,7 +169,23 @@ public enum OPDUpdateUIStateMachine {
     }
 
     public static func progressTitle(stage: String) -> String {
-        stage == "daemon" ? "正在升级后台更新服务" : "正在写入 next 槽位"
+        switch stage {
+        case "daemon": return "正在升级后台更新服务"
+        case "daemon-install": return "正在安装后台更新服务"
+        default: return "正在写入 next 槽位"
+        }
+    }
+
+    /// The error for an operation of the service that ended without an answer.
+    public static func noAnswerText(_ reply: OPDUpdateServiceReply) -> String {
+        reply == .timedOut
+            ? "很久没有收到结果，后台可能还在进行。请先不要重启平板，稍后再回到这一页查看。"
+            : "后台服务 opd-updaterd 未响应，可能没有完成。"
+    }
+
+    public static func rebootPrompt(release: String?) -> (title: String, detail: String) {
+        let next = release.map { "重启后会试用新版本 \($0)；启动不正常时自动回到稳定版。" } ?? ""
+        return ("现在重启平板？", "平板会立刻重启，不会提醒各个应用保存，没有保存的内容会丢失。请先保存。\(next)")
     }
 
     public static func releaseTitle(_ res: OPDCheckResult) -> String {
@@ -181,7 +247,8 @@ public enum OPDUpdateUIStateMachine {
     public static func deriveSnapshot(
         status: OPDUpdaterStatus,
         checkResult: OPDCheckResult?,
-        phase: OPDUpdatePhase
+        phase: OPDUpdatePhase,
+        service: OPDUpdateServiceState = .unknown
     ) -> OPDUpdateUISnapshot {
         var banners: [OPDUpdateBanner] = []
 
@@ -199,6 +266,10 @@ public enum OPDUpdateUIStateMachine {
                 targetVersion: OPDUpdaterConstants.updaterVersion,
                 reachable: status.daemonReachable
             ))
+        }
+
+        if service.isMissing {
+            banners.append(.serviceMissing(installed: service == .notResponding))
         }
 
         // 2. Canary healthy on next slot -> promote/rollback banner (green)

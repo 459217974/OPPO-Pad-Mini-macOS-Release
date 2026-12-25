@@ -53,8 +53,8 @@ struct OPDUpdateView: View {
                         .foregroundStyle(bg.tripped ? .orange : (bg.confirmed ? .green : .secondary))
                 }
                 LabeledContent("后台更新守护") {
-                    Text(updateStore.status.daemonReachable ? "opd-updaterd 在线（免密签名校验）" : "未连接（仅可只读检查）")
-                        .foregroundStyle(updateStore.status.daemonReachable ? .green : .secondary)
+                    Text(updateStore.service.text)
+                        .foregroundStyle(updateStore.service == .running ? .green : .secondary)
                 }
 
                 HStack {
@@ -223,12 +223,12 @@ struct OPDUpdateView: View {
                                 Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy)
-                        } else if case .rebootToTryCanary = snap.primaryAction {
+                            .disabled(updateStore.phase.isBusy || !updateStore.service.takesWrites)
+                        } else if case .rebootToTryCanary(let rel) = snap.primaryAction {
                             Button {
-                                updateStore.rebootNow()
+                                confirmAndReboot(release: rel)
                             } label: {
-                                Label("立即重启试飞新版本", systemImage: "restart.circle.fill")
+                                Label("重启试飞新版本…", systemImage: "restart.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
                         } else if case .upToDate = updateStore.phase {
@@ -244,7 +244,7 @@ struct OPDUpdateView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade)
+                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.service.takesWrites)
                         }
                         Spacer()
                     }
@@ -373,7 +373,29 @@ struct OPDUpdateView: View {
                 }
                 Spacer()
                 Button("一键升级守护进程") {
-                    updateStore.upgradeDaemon()
+                    updateStore.installDaemon()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(updateStore.phase.isBusy)
+            }
+            .padding(4)
+
+        case .serviceMissing(let installed):
+            HStack(spacing: 10) {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(installed ? "后台更新服务没有响应" : "没有安装后台更新服务")
+                        .font(.subheadline.weight(.semibold))
+                    Text("现在只能检查更新，不能写入新版本。\(installed ? "重新安装" : "安装")时 macOS 会要求输入管理员密码。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(installed ? "重新安装" : "安装") {
+                    updateStore.installDaemon()
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
@@ -430,14 +452,27 @@ struct OPDUpdateView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("立即重启") {
-                    updateStore.rebootNow()
+                Button("立即重启…") {
+                    confirmAndReboot(release: rel)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(updateStore.phase.isBusy)
             }
             .padding(4)
         }
+    }
+
+    private func confirmAndReboot(release: String) {
+        let prompt = OPDUpdateUIStateMachine.rebootPrompt(release: release)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = prompt.title
+        alert.informativeText = prompt.detail
+        alert.addButton(withTitle: "重启")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        updateStore.rebootNow()
     }
 
     private func actionBadge(_ action: String) -> String {

@@ -63,6 +63,49 @@ static void testNextBootAutoLoginUser(const std::string &dir) {
     unlink(kc.c_str());
 }
 
+static void testAutoLoginAddonActive(const std::string &dir) {
+    using opd_unlock_sys::isAutoLoginAddonActive;
+    const std::string user = dir + "/addon-user", job = dir + "/job.plist", off = dir + "/disabled.plist";
+    const auto active = [&] { return isAutoLoginAddonActive(user.c_str(), job.c_str(), off.c_str()); };
+    assert(!active()); // no addon
+    { std::ofstream(user) << "anna\n"; }
+    assert(!active());
+    { std::ofstream(job) << "x"; }
+    assert(active()); // launchd has no list of disabled jobs
+    assert(([@{@"com.apple.ftpd": @YES} writeToFile:@(off.c_str()) atomically:YES]) && active());
+    assert(([@{@"org.unixnu.autologin": @NO} writeToFile:@(off.c_str()) atomically:YES]) && active());
+    assert(([@{@"org.unixnu.autologin": @YES} writeToFile:@(off.c_str()) atomically:YES]) && !active());
+    for (const std::string &p : {user, job, off}) unlink(p.c_str());
+}
+
+static void testTurnOffAutoLogin() {
+    std::string steps, failing;
+    bool addon = true;
+    opd_unlock_sys::AutoLoginAccess access;
+    const auto step = [&](const char *name) {
+        steps += name;
+        return failing != name;
+    };
+    access.addonActive = [&] { return addon; };
+    access.disableAddon = [&] { return step("a"); };
+    access.clearUser = [&] { return step("u"); };
+    access.removePassword = [&] { return step("p"); };
+    const auto run = [&](const char *fail, std::string &err) {
+        steps.clear();
+        err.clear();
+        failing = fail;
+        return opd_unlock_sys::turnOffAutoLogin(err, access);
+    };
+    std::string err;
+    assert(run("", err) && steps == "aup");
+    // While the addon is still active it would bring the password it was built with back.
+    assert(!run("a", err) && steps == "a" && err.rfind("autologin_addon:", 0) == 0);
+    assert(!run("u", err) && err.rfind("autologin_user:", 0) == 0);
+    assert(!run("p", err) && err.rfind("autologin_password:", 0) == 0);
+    addon = false;
+    assert(run("", err) && steps == "up");
+}
+
 int main() {
     char dirTmpl[] = "/tmp/opd-unlock-mock-XXXXXX";
     char *td = mkdtemp(dirTmpl);
@@ -124,6 +167,8 @@ int main() {
 
     testReplaceKcPassword(dir);
     testNextBootAutoLoginUser(dir);
+    testAutoLoginAddonActive(dir);
+    testTurnOffAutoLogin();
 
     unsetenv("OPD_UNLOCK_MOCK_HID_PATH");
     unlink(mockPath.c_str());

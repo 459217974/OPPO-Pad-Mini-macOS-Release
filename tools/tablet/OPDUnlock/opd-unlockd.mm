@@ -454,6 +454,13 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += "\"ok\":true";
     resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
     resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
+    if (peer.role == PeerRole::ControlCenter || peer.isRoot) {
+        const NextBootAutoLogin next = checkNextBootAutoLogin();
+        resp += ",\"autoLoginNextBoot\":" + jsonBool(next == NextBootAutoLogin::On);
+        resp += ",\"autoLoginOldPassword\":" + jsonBool(next == NextBootAutoLogin::OldPassword);
+    } else {
+        resp += ",\"autoLoginNextBoot\":" + jsonBool(isAutoLoginOnAtNextBoot());
+    }
     resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
     resp += ",\"vaultPresent\":" + jsonBool(vaultOk);
@@ -915,7 +922,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!verifyMacOSPassword(user, pass)) return finish(errJson("invalid_macos_password"));
 
         std::string autoUser;
-        const bool autoLogin = (getAutoLoginUser(autoUser) || getNextBootAutoLoginUser(autoUser)) && autoUser == user;
+        const bool autoLogin = (getAutoLoginUser(autoUser) ||
+                                (isAutoLoginAddonActive() && getNextBootAutoLoginUser(autoUser))) && autoUser == user;
         VaultEnvelope env;
         // Without the plugin nothing uses a stored PIN, so none is asked for.
         const bool vault = isPluginBundle(kPluginBundle) && loadVault(env) && (env.pinSlot.enabled || env.patternSlot.enabled);
@@ -954,6 +962,14 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] sync_login_password OK autoLogin=%d vault=%d", (int)autoLogin, (int)vault);
         return finish("{\"ok\":true,\"autoLoginUpdated\":" + jsonBool(autoLogin) +
                       ",\"vaultUpdated\":" + jsonBool(vault) + "}");
+    }
+
+    // Turning it on takes the login password, which the user enters in System Settings.
+    if (cmd == "turn_off_autologin") {
+        std::string err;
+        if (!turnOffAutoLogin(err)) return errJson("turn_off_autologin_failed", err);
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] turn_off_autologin OK");
+        return buildStatusJson(peer);
     }
 
     if (cmd == "set_prefs") {

@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
         printf("{\n"
                "  \"authdbEnabled\": %s,\n"
                "  \"autoLoginEnabled\": %s,\n"
+               "  \"autoLoginNextBoot\": %s,\n"
                "  \"devAutoLoginBootArg\": %s,\n"
                "  \"bootAutoLoginDone\": %s,\n"
                "  \"vaultPresent\": %s,\n"
@@ -160,6 +161,7 @@ int main(int argc, char **argv) {
                "}\n",
                isAuthDbEnabled() ? "true" : "false",
                isAutoLoginEnabled() ? "true" : "false",
+               isAutoLoginOnAtNextBoot() ? "true" : "false",
                isDevAutoLoginBootArgEnabled() ? "true" : "false",
                hasBootAutoLoginMarker() ? "true" : "false",
                vaultOk ? "true" : "false",
@@ -397,9 +399,15 @@ int main(int argc, char **argv) {
         if (argc < 3) { usage(); return 2; }
         bool on = (strcmp(argv[2], "on") == 0);
         std::string user = (argc >= 4) ? argv[3] : "macos";
-        if (!setAutoLogin(on, user)) {
-            fprintf(stderr, "FAIL: autologin toggle failed\n");
+        std::string err = "could not turn it on";
+        const bool ok = on ? (access(kAutoLoginAddonJob, F_OK) != 0 || setAutoLoginAddonEnabled(true)) && setAutoLogin(true, user)
+                           : turnOffAutoLogin(err);
+        if (!ok) {
+            fprintf(stderr, "FAIL: autologin toggle failed: %s\n", err.c_str());
             return 1;
+        }
+        if (on && access(kKcPasswordPath, F_OK) != 0) {
+            printf("NOTE: /etc/kcpassword is missing. Turn automatic login on in System Settings to enter the password.\n");
         }
         printf("PASS: autoLogin=%s\n", on ? "on" : "off");
         return 0;
