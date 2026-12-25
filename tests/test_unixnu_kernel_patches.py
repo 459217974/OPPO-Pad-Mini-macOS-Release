@@ -184,11 +184,21 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "#if 0",
                 "ENOENT",
             ],
-            "0046-opd2515-reapply-text-fixup-on-cs-bitmap-hit.patch": [
-                "vm_page_validate_cs_fast",
-                "cs_text_fixup_page",
-                "ml_timebase_user_fixup",
-                "cache_sync_page",
+            "0048-opd2515-osproductversion-cap-proc-filter.patch": [
+                "opd2515_osver_cap.h",
+                "opd2515_osver_cap_resolve",
+                "opd2515_osver_cap_hits",
+                "osver-cap",
+                "26C5035r",
+                "27.2",
+                "__builtin_arm_yield()",
+            ],
+            "0046-opd2515-cs-bitmap-skip-text-fixup-pages.patch": [
+                "cs_text_fixup_page_targeted",
+                "cs_timebase_page_has_fixup",
+                "fixup_skip_bitmap",
+                "CS_BITMAP_CHECK",
+                "CS_BITMAP_SET",
             ],
         }
         for name, needles in required.items():
@@ -313,6 +323,21 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             self.assertNotIn(forbidden, procs, f"vmm-hide must never hide {forbidden!r}")
         for tok in procs:
             self.assertLessEqual(len(tok), 31, f"vmm-hide token exceeds 31-char proc_best_name limit: {tok!r}")
+
+        oc = re.search(r'(?:^|\s)osver-cap=(\S+)', builtin_val)
+        self.assertIsNotNone(oc, f"PE_builtin_boot_args missing osver-cap=...: {builtin_val!r}")
+        osver_cap = oc.group(1)
+        self.assertLessEqual(
+            len(osver_cap), 1023,
+            f"osver-cap value exceeds 0048 1023-byte truncation cap ({len(osver_cap)} bytes)",
+        )
+        cap_procs = set(osver_cap.split(","))
+        for req in ("Skydive", "SkydiveHelper", "SkyComputerUseService", "CUALockScreenGuardian"):
+            self.assertIn(req, cap_procs, f"osver-cap missing required process {req!r}")
+        for forbidden in ("launchd", "WindowServer", "amfid", "watchdogd", "ChatGPT"):
+            self.assertNotIn(forbidden, cap_procs, f"osver-cap must not cap {forbidden!r}")
+        for tok in cap_procs:
+            self.assertLessEqual(len(tok), 31, f"osver-cap token exceeds 31-char proc_best_name limit: {tok!r}")
 
         # 2. board.toml kernel_args stays well under DarwinBoot's 1023-byte CommandLine limit
         #    and carries the appstoreagent cross-container fixup.
@@ -685,6 +710,110 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             "+\t\t\t\t\tif (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {\n+\t\t\t\t\t\tgoto done;\n+\t\t\t\t\t}",
             req_body,
         )
+
+    def test_osproductversion_cap_same_source_host_behavior(self) -> None:
+        """Compile and run the exact opd2515_osver_cap.h from patch 0048 under ASan+UBSan."""
+        import shutil
+        import tempfile
+
+        patch_path = XNU_DIR / "0048-opd2515-osproductversion-cap-proc-filter.patch"
+        patch_text = patch_path.read_text(encoding="utf-8")
+
+        # Extract bsd/kern/opd2515_osver_cap.h verbatim from the unified diff.
+        m = re.search(
+            r"^diff --git a/bsd/kern/opd2515_osver_cap\.h b/bsd/kern/opd2515_osver_cap\.h\n"
+            r"(?:[^\n]*\n)*?@@ [^\n]+ @@\n(.*?)(?=^diff --git |\Z)",
+            patch_text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "0048 patch missing bsd/kern/opd2515_osver_cap.h diff block")
+        assert m is not None
+        header_lines = [
+            line[1:] for line in m.group(1).splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        header_src = "\n".join(header_lines) + "\n"
+        self.assertIn("opd2515_osver_cap_resolve", header_src)
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available for same-source opd2515_osver_cap.h test")
+
+        harness = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "opd2515_osver_cap.h"
+
+int main(void) {
+    const char *list = "Skydive,SkydiveHelper,SkyComputerUseService,CUALockScreenGuardian,Codex+Computer+Use";
+
+    /* Positive cases on macOS 27.3 Beta 1 (26C5035r) */
+    const char *r1 = opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.3");
+    assert(r1 != NULL && strcmp(r1, "27.2") == 0);
+    const char *r2 = opd2515_osver_cap_resolve(list, "SkydiveHelper", "26C5035r", "27.3.0");
+    assert(r2 != NULL && strcmp(r2, "27.2") == 0);
+    const char *r3 = opd2515_osver_cap_resolve(list, "SkyComputerUseService", "26C5035r", "27.3");
+    assert(r3 != NULL && strcmp(r3, "27.2") == 0);
+    const char *r4 = opd2515_osver_cap_resolve(list, "CUALockScreenGuardian", "26C5035r", "27.3");
+    assert(r4 != NULL && strcmp(r4, "27.2") == 0);
+
+    /* '+' space escape matches space in proc_best_name, not literal '+' or '_' */
+    const char *r5 = opd2515_osver_cap_resolve(list, "Codex Computer Use", "26C5035r", "27.3");
+    assert(r5 != NULL && strcmp(r5, "27.2") == 0);
+    assert(opd2515_osver_cap_resolve(list, "Codex_Computer_Use", "26C5035r", "27.3") == NULL);
+
+    /* Non-matching processes and prefix/suffix traps must stay uncapped */
+    assert(opd2515_osver_cap_resolve(list, "launchd", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "WindowServer", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "ChatGPT", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Sky", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive2", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, NULL, "26C5035r", "27.3") == NULL);
+
+    /* Self-disables automatically on any other OS build (e.g. 26C5056a Beta 3 / 26C62 final) */
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C62", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5056a", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26A434", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", NULL, "27.3") == NULL);
+
+    /* Self-disables on any other product version (including "27.30" prefix trap) */
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.2") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.4") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "27.30") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "26.5") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", "") == NULL);
+    assert(opd2515_osver_cap_resolve(list, "Skydive", "26C5035r", NULL) == NULL);
+
+    /* Hot-disable tokens and malformed comma lists */
+    assert(opd2515_osver_cap_resolve("0", "Skydive", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve("none", "Skydive", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve("", "Skydive", "26C5035r", "27.3") == NULL);
+    assert(opd2515_osver_cap_resolve(NULL, "Skydive", "26C5035r", "27.3") == NULL);
+    const char *r6 = opd2515_osver_cap_resolve(",,Skydive,,", "Skydive", "26C5035r", "27.3");
+    assert(r6 != NULL && strcmp(r6, "27.2") == 0);
+    assert(opd2515_osver_cap_resolve(",,,", "Skydive", "26C5035r", "27.3") == NULL);
+
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "opd2515_osver_cap.h").write_text(header_src, encoding="utf-8")
+            c_file = tmp_dir / "test_osver_cap.c"
+            bin_file = tmp_dir / "test_osver_cap"
+            c_file.write_text(harness, encoding="utf-8")
+            compile_cmd = [
+                cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes",
+                "-Wmissing-prototypes", "-Wcast-qual", "-fsanitize=address,undefined",
+                f"-I{tmp_dir}", str(c_file), "-o", str(bin_file),
+            ]
+            c_res = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=30)
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stdout}\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
 
 if __name__ == "__main__":

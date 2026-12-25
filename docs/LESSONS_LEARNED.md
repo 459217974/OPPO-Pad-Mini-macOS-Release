@@ -34,6 +34,10 @@
   1. DPU / xHCI / Camera 等硬件块卸载严格执行两阶段屏障：**先停发新请求/等待 IOKit `stop()`+`free()` 或硬件帧停 + AXI drain，再清 SMMU PTE / 复位寄存器 / 释放共享内存**。
   2. 含阻塞等待的 enter/leave 切换必须加原子 CAS 互斥守卫与 `thread_call_cancel_wait()`；外部 kext 访问敏感 MMIO 前按需调用 `ml_io_increase_timeouts_phys()`。
 
+### L-22：XNU `CHECK_CS_VALIDATION_BITMAP` 会在 `MNT_ROOTFS` 页面换出重换入后绕过 `cs_text_fixup` 与 `ml_timebase_user_fixup` `[已自动化拦截]`
+- **根因**：`MNT_ROOTFS` 签名可执行文件与共享缓存均会分配 `uip->cs_valid_bitmap`；首次验签后若置位 `CS_BITMAP_SET`，内存压力驱逐该干净外部页并再次换入时，`vm_page_validate_cs_fast()` 命中 `CS_BITMAP_CHECK == KERN_SUCCESS` 会直接返回 `TRUE`，完全跳过 `vm_page_validate_cs_mapped_slow_site()` 中的 `cs_text_fixup_page()` 与 `ml_timebase_user_fixup()`，导致 `sharingd`/`rapportd` 等进程静默执行回退后的原始指令。
+- **硬规矩**：任何依赖签名校验后原地修补页面文本的内核机制，均不得对目标页写入 `CS_BITMAP_SET`（含已修补页重验路径），并在 `vm_page_validate_cs_fast()` 拒绝命中（由 `0046-opd2515-cs-bitmap-skip-text-fixup-pages.patch` 与 Gate C `tests/test_cs_bitmap_text_fixup.py` 机械守护）。
+
 ---
 
 ## 二、固件、UEFI、音频与电源硬件红线

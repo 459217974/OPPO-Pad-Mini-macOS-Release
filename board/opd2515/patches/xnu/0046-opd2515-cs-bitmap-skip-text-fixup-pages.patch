@@ -1,0 +1,138 @@
+# OPD2515 root-cause fix for Issue #107: CHECK_CS_VALIDATION_BITMAP silently
+# bypassing cs_text_fixup_page() and ml_timebase_user_fixup() after clean-page
+# eviction on MNT_ROOTFS executables/shared-cache files.
+#
+# Root cause (E2/E3 verified on OPD2515 macOS 27.3 26C5035r):
+#   1. mach_loader.c / kern_descrip.c allocate uip->cs_valid_bitmap on every
+#      signed MNT_ROOTFS vnode (sharingd, rapportd, MenuBarAgent, appstoreagent,
+#      dyld_shared_cache_arm64e.*).
+#   2. On first fault of a fixed-up page (e.g. sharingd+0x11000 for 0x116e8),
+#      vm_page_validate_cs_mapped_slow_site() applies cs_text_fixup_page() /
+#      ml_timebase_user_fixup() and then sets the page's bit via CS_BITMAP_SET.
+#   3. When memory pressure later evicts that clean external page while the
+#      vnode remains alive, the next fault reads original unpatched bytes from
+#      disk and hits vm_page_validate_cs_fast() -> CS_BITMAP_CHECK == KERN_SUCCESS,
+#      which marks vmp_cs_validated = VMP_CS_ALL_TRUE and returns TRUE without
+#      entering vm_page_validate_cs_mapped_slow_site(). Neither cs_text_fixup_page()
+#      nor ml_timebase_user_fixup() runs, so the process executes reverted
+#      unpatched instructions (e.g. sharingd SDHotspotAgent stops CLinkClient;
+#      rapportd loses Continuity Camera fallback).
+#
+# Fix:
+#   - Never record CS_BITMAP_SET for any page covered by a configured
+#     cs_text_fixup entry or carrying a scaled user timebase fixup (evaluated
+#     under the CS_BITMAP_SET gate so revalidation of already-patched pages
+#     cannot leak a bitmap bit either).
+#   - Defense-in-depth: in vm_page_validate_cs_fast(), reject a CS_BITMAP_CHECK
+#     hit if cs_text_fixup_page_targeted() matches the vnode/offset, forcing
+#     slow-path SHA-256 validation + fixup re-application.
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -7178,6 +7178,13 @@ cs_timebase_find_hits(const uint8_t *source, size_t length, size_t hits[CS_TB_MA
+ 	}
+ 	return count;
+ }
++
++bool
++cs_timebase_page_has_fixup(const void *kva)
++{
++	size_t hits[CS_TB_MAX_HITS];
++	return cs_timebase_find_hits((const uint8_t *)kva, PAGE_SIZE, hits) != 0;
++}
+ #endif
+ static void
+ cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const void *data,
+@@ -7321,6 +7328,25 @@ cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *k
+ 	return written;
+ }
+ 
++bool
++cs_text_fixup_page_targeted(struct vnode *vp, memory_object_offset_t page_offset)
++{
++	if (cs_text_fixup_count == 0 || vp == NULLVP || vp->v_name == NULL) {
++		return false;
++	}
++	for (uint32_t i = 0; i < cs_text_fixup_count; i++) {
++		const struct cs_text_fixup *f = &cs_text_fixups[i];
++		if (f->offset < page_offset || (f->offset - page_offset) >= PAGE_SIZE ||
++		    f->length > PAGE_SIZE - (f->offset - page_offset)) {
++			continue;
++		}
++		if (strcmp(vp->v_name, f->name) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ boolean_t
+ cs_validate_range(
+ 	struct vnode    *vp,
+diff --git a/osfmk/vm/vm_protos.h b/osfmk/vm/vm_protos.h
+--- a/osfmk/vm/vm_protos.h
++++ b/osfmk/vm/vm_protos.h
+@@ -286,6 +286,10 @@ extern boolean_t cs_validate_range(struct vnode *vp,
+     vm_size_t size,
+     unsigned *result);
+ extern uint32_t cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva);
++extern bool cs_text_fixup_page_targeted(struct vnode *vp, memory_object_offset_t page_offset);
++#if __arm64__
++extern bool cs_timebase_page_has_fixup(const void *kva);
++#endif
+ 
+ /*
+  * Signatures with 16 KiB hash pages on 4 KiB pages, boot argument cs-lazy=1 (bsd/kern/ubc_subr.c): an original 16 KiB
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9106,7 +9106,12 @@ vm_page_validate_cs_fast(
+ 		object->pager,
+ 		page->vmp_offset + object->paging_offset,
+ 		CS_BITMAP_CHECK);
+-	if (kr == KERN_SUCCESS) {
++	if (kr == KERN_SUCCESS
++#if __arm64__
++	    && !cs_text_fixup_page_targeted(vnode_pager_lookup_vnode(object->pager),
++	        page->vmp_offset + object->paging_offset)
++#endif
++	    ) {
+ 		page->vmp_cs_validated = VMP_CS_ALL_TRUE;
+ 		page->vmp_cs_tainted = VMP_CS_ALL_FALSE;
+ 		vm_cs_bitmap_validated++;
+@@ -9183,22 +9188,32 @@ vm_page_validate_cs_mapped_slow_site(
+ 	}
+ 
+ #if __arm64__
++	void *fixup_kva = (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT);
++	bool fixup_skip_bitmap = false;
+ 	/* Boot-argument fixups of signed text land after validation, through the physical aperture, before any mapping. */
+ 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+-	    cs_text_fixup_page(vnode, mo_offset, (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
++	    cs_text_fixup_page(vnode, mo_offset, fixup_kva) != 0) {
+ 		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		fixup_skip_bitmap = true;
+ 	}
+ 	/* The scaled user timebase read (machine_routines.c ml_timebase_user_fixup), the same way. */
+ 	extern unsigned int ml_timebase_user_fixup(void *page);
+ 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+-	    ml_timebase_user_fixup((void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
++	    ml_timebase_user_fixup(fixup_kva) != 0) {
+ 		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		fixup_skip_bitmap = true;
+ 	}
+ #endif
+ 
+ #if CHECK_CS_VALIDATION_BITMAP
+ 	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
+-	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
++	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE
++#if __arm64__
++	    && !fixup_skip_bitmap &&
++	    !cs_text_fixup_page_targeted(vnode, mo_offset) &&
++	    !cs_timebase_page_has_fixup(fixup_kva)
++#endif
++	    ) {
+ 		vnode_pager_cs_check_validation_bitmap(object->pager,
+ 		    mo_offset,
+ 		    CS_BITMAP_SET);

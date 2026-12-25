@@ -19,15 +19,18 @@ extern "C" {
 // 0035-opd2515-builtin-boot-args.patch and kperf-static-if-builtin-args.patch).
 // Keeps the loader command line well under 1023 bytes while letting Apple ID, FairPlay/Anisette,
 // APNs, IDS/iMessage, Bluetooth, AirDrop, Continuity, and AirPlay daemons read kern.hv_vmm_present
-// as 0 (AMFI/WindowServer keep /defaults/vmm-present = 1). Explicit `vmm-hide=...` on the command
-// line overrides this list.
+// as 0 (AMFI/WindowServer keep /defaults/vmm-present = 1), and capping kern.osproductversion to
+// 27.2 on 26C5035r for OpenAI Skydive / Codex Computer Use so they use AXIsProcessTrusted() rather
+// than the 27.3 Beta 2+ HIServices symbols absent from 26C5035r. Explicit `vmm-hide=...` or
+// `osver-cap=...` on the command line overrides these defaults.
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
     "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter,"
     "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
     "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
-    "iPhone+Mirroring";
+    "iPhone+Mirroring "
+    "osver-cap=Skydive,SkydiveHelper,SkyComputerUseService,CUALockScreenGuardian";
 
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;

@@ -27,6 +27,13 @@ final class OPDUnlockDaemonClient {
         return obj
     }
 
+    /// Keeps locking on the stock lock screen of the desktop session, so that remote desktop clients stay connected.
+    /// Off unless set with `defaults write org.unixnu.OPDTouchControl`; the panel has no switch for it. While it is on,
+    /// a locked session needs the account password from a remote or hardware keyboard.
+    private static var prefersNativeLockScreen: Bool {
+        UserDefaults.standard.bool(forKey: "org.unixnu.opdunlock.preferNativeAquaLockScreen")
+    }
+
     private static let cacheLock = NSLock()
     private static var cachedAuthDBEnabled: Bool?
     /// Latched `true` once per lock cycle so `SACSwitchToLoginWindow()` can NEVER be
@@ -118,7 +125,7 @@ final class OPDUnlockDaemonClient {
             let status = send(["cmd": "status"])
             useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
         }
-        if useSwitch {
+        if useSwitch && !prefersNativeLockScreen {
             guard tryAcquireLockSwitchLatch() else { return }
             OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
             sacSwitchToLoginWindowFn?()
@@ -147,7 +154,7 @@ final class OPDUnlockDaemonClient {
             let status = send(["cmd": "status"])
             enabled = (status?["authdbEnabled"] as? Bool) ?? false
         }
-        guard enabled else { return }
+        guard enabled, !prefersNativeLockScreen else { return }
         guard tryAcquireLockSwitchLatch() else { return }
         OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
         let now = CACurrentMediaTime()

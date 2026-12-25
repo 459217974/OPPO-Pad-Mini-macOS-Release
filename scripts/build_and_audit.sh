@@ -10,6 +10,7 @@
 #   bash scripts/build_and_audit.sh --no-audit           # build + pack without running audit or Gate C fast-fail
 #   bash scripts/build_and_audit.sh --no-fast-gate-c     # skip pre-compile Gate C fast-fail (still runs full audit at [3/3])
 #   bash scripts/build_and_audit.sh --skip-gate-c        # skip Gate C in [3/3] audit (used when Gate C already passed)
+#   bash scripts/build_and_audit.sh --sync-companions    # also rebuild and sign stale releases/companion/ kits first
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
 
@@ -23,6 +24,9 @@ PACK_AND_AUDIT_ONLY=0
 RUN_AUDIT=1
 FAST_GATE_C=1
 SKIP_GATE_C=0
+# Off by default: a kernel build must not replace the tracked, signed archives in releases/companion/ or the trust cache
+# that has to match the camera extension on the tablet. Releases are checked by build_ota_manifest.py.
+SKIP_COMPANION_SYNC="${OPD_SKIP_COMPANION_SYNC:-1}"
 OUTPUT_IMG="out/opd2515-stage6b.img"
 OUTPUT_IMG_EXPLICIT=0
 
@@ -34,9 +38,11 @@ while [[ $# -gt 0 ]]; do
     --no-audit)            RUN_AUDIT=0; FAST_GATE_C=0; shift ;;
     --no-fast-gate-c)      FAST_GATE_C=0; shift ;;
     --skip-gate-c)         SKIP_GATE_C=1; shift ;;
+    --sync-companions)     SKIP_COMPANION_SYNC=0; shift ;;
+    --skip-companion-sync) SKIP_COMPANION_SYNC=1; shift ;;
     --output)              OUTPUT_IMG="$2"; OUTPUT_IMG_EXPLICIT=1; shift 2 ;;
     -h|--help)
-      sed -n '2,12p' "$0"
+      sed -n '2,14p' "$0"
       exit 0
       ;;
     *)
@@ -109,6 +115,13 @@ elif command -v brew >/dev/null 2>&1; then
 fi
 
 T_START=$SECONDS
+
+if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$SKIP_COMPANION_SYNC" -eq 0 && -f "$ROOT/scripts/companion_freshness.py" ]]; then
+  echo "==> [Pre] Checking companion kit freshness (auto-repack if stale on Developer ID host)..."
+  T_COMP=$SECONDS
+  python3 "$ROOT/scripts/companion_freshness.py" sync --if-developer-id --refresh-trust
+  echo "    done in $((SECONDS - T_COMP))s"
+fi
 
 DID_FAST_GATE_C=0
 if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && "$RUN_AUDIT" -eq 1 && "$FAST_GATE_C" -eq 1 && "$SKIP_GATE_C" -eq 0 ]]; then

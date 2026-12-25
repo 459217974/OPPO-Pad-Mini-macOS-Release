@@ -1256,6 +1256,20 @@ def gate_c_host_unit_test(
             )
         )
 
+    cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
+    if run_portable and cs_bitmap_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_cs_bitmap_text_fixup",
+                cs_bitmap_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
+                    ROOT / "board/opd2515/patches/xnu/0046-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
+                    ROOT / "board/opd2515/patches/xnu/series",
+                ],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [
@@ -1315,6 +1329,12 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_companion_freshness", "tests/test_companion_freshness.py", [
+            "scripts/companion_freshness.py",
+            "scripts/package_companions.sh",
+            "scripts/build_and_audit.sh",
+            "scripts/build_ota_manifest.py",
+        ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
@@ -1342,6 +1362,7 @@ def gate_c_host_unit_test(
                 "tests/power_thermal_sim_host_test.cpp",
             ],
         ),
+        ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():

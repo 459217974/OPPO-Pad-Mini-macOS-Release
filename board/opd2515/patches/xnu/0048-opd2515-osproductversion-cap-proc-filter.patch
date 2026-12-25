@@ -1,0 +1,196 @@
+Cap kern.osproductversion to 27.2 per process on macOS 27.3 Beta 1 (26C5035r).
+
+macOS 27.3 Beta 1 (26C5035r) reports ProductVersion "27.3", which causes Swift
+#available(macOS 27.3, *) checks in OpenAI Skydive and Codex Computer Use
+(libxpc _libxpc_initializer -> sysctlbyname("kern.osproductversion")) to enter
+the macOS 27.3 System & App Protection Override branch. That branch resolves
+kAXTrustedCheckOptionTargetBundleIdentifier and kAXTrustedCheckTargetAllApplications
+via dlsym(), both of which are absent from 26C5035r's HIServices in
+dyld_shared_cache_arm64e, permanently failing trust checks even after granting
+Accessibility permission.
+
+When the running build is 26C5035r and osproductversion is 27.3, return "27.2"
+for processes listed in boot-arg osver-cap (comma-separated, '+' escapes space,
+default supplied via PE_builtin_boot_args; osver-cap=0/none disables) so they
+use the standard AXIsProcessTrusted() + privacy-accessibility path available on
+26C5035r. Self-disables automatically on any other OS build (e.g. 26C62 final).
+Exposes read-only kern.opd2515_osver_cap_hits for observability.
+
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 83f1b7c..033dc9f 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2163,6 +2163,39 @@ proc_2025_fall_os_sdk_or_later(struct proc *p)
+ }
+ #endif /* defined(XNU_EXPERIMENTAL_SYSTEM_VERSION_COMPAT) */
+ 
++#include "opd2515_osver_cap.h"
++
++static unsigned int opd2515_osver_cap_hits = 0;
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_osver_cap_hits, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &opd2515_osver_cap_hits, 0,
++    "Number of kern.osproductversion reads capped by osver-cap");
++
++static const char *
++opd2515_osver_cap_active_list(void)
++{
++	static char osver_cap[OPD2515_OSVER_CAP_BUF_SIZE];
++	static int osver_cap_state; /* 0 unread, 1 reading, 2 absent, 3 present */
++	int state = __atomic_load_n(&osver_cap_state, __ATOMIC_ACQUIRE);
++
++	if (state < 2) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(&osver_cap_state, &expected, 1, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			bool has_arg = PE_parse_boot_arg_str("osver-cap", osver_cap, (int)sizeof(osver_cap));
++			osver_cap[sizeof(osver_cap) - 1] = '\0';
++			state = has_arg ? 3 : 2;
++			__atomic_store_n(&osver_cap_state, state, __ATOMIC_RELEASE);
++		} else {
++			while ((state = __atomic_load_n(&osver_cap_state, __ATOMIC_ACQUIRE)) < 2) {
++#if defined(__arm64__)
++				__builtin_arm_yield();
++#endif
++			}
++		}
++	}
++	return state == 3 ? osver_cap : NULL;
++}
++
+ static int
+ sysctl_osproductversion(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+@@ -2188,6 +2221,20 @@ sysctl_osproductversion(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ 	}
+ #endif /* defined(XNU_EXPERIMENTAL_SYSTEM_VERSION_COMPAT) */
+ 
++	if (req != NULL && req->newptr == USER_ADDR_NULL && req->p != NULL) {
++		const char *capped = opd2515_osver_cap_resolve(
++		    opd2515_osver_cap_active_list(),
++		    proc_best_name(req->p),
++		    osversion,
++		    osproductversion);
++		if (capped != NULL) {
++			static char opd2515_osver_cap_value[48] = OPD2515_OSVER_CAP_CAPPED_VERSION;
++			__atomic_fetch_add(&opd2515_osver_cap_hits, 1, __ATOMIC_RELAXED);
++			return sysctl_handle_string(oidp, opd2515_osver_cap_value,
++			    (int)sizeof(opd2515_osver_cap_value), req);
++		}
++	}
++
+ 	return sysctl_handle_string(oidp, arg1, arg2, req);
+ }
+ 
+diff --git a/bsd/kern/opd2515_osver_cap.h b/bsd/kern/opd2515_osver_cap.h
+new file mode 100644
+index 0000000..286c0ae
+--- /dev/null
++++ b/bsd/kern/opd2515_osver_cap.h
+@@ -0,0 +1,107 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef OPD2515_OSVER_CAP_H
++#define OPD2515_OSVER_CAP_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#define OPD2515_OSVER_CAP_TARGET_BUILD   "26C5035r"
++#define OPD2515_OSVER_CAP_SOURCE_VERSION "27.3"
++#define OPD2515_OSVER_CAP_CAPPED_VERSION "27.2"
++#define OPD2515_OSVER_CAP_BUF_SIZE       1024
++
++static inline bool
++opd2515_osver_str_eq(const char *a, const char *b)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (*a != '\0' && *b != '\0') {
++		if (*a != *b) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return *a == '\0' && *b == '\0';
++}
++
++static inline bool
++opd2515_osver_is_27_3(const char *ver)
++{
++	/* Match exact "27.3" or "27.3.*" (e.g. "27.3.0"), never "27.30". */
++	if (ver == NULL) {
++		return false;
++	}
++	return ver[0] == '2' && ver[1] == '7' && ver[2] == '.' && ver[3] == '3' &&
++	       (ver[4] == '\0' || ver[4] == '.');
++}
++
++static inline bool
++opd2515_osver_proc_in_list(const char *list, const char *pname)
++{
++	size_t plen = 0;
++
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || opd2515_osver_str_eq(list, "0") ||
++	    opd2515_osver_str_eq(list, "none")) {
++		return false;
++	}
++	while (pname[plen] != '\0') {
++		plen++;
++	}
++	for (const char *item = list; *item != '\0';) {
++		const char *end = item;
++		size_t len = 0;
++
++		while (*end != '\0' && *end != ',') {
++			end++;
++		}
++		len = (size_t)(end - item);
++		if (len == plen && len > 0) {
++			size_t i = 0;
++
++			for (; i < len; ++i) {
++				if (item[i] != pname[i] && !(item[i] == '+' && pname[i] == ' ')) {
++					break;
++				}
++			}
++			if (i == len) {
++				return true;
++			}
++		}
++		if (*end == '\0') {
++			break;
++		}
++		item = end + 1;
++	}
++	return false;
++}
++
++/*
++ * Return OPD2515_OSVER_CAP_CAPPED_VERSION ("27.2") when a process in `list`
++ * reads kern.osproductversion on macOS 27.3 Beta 1 (26C5035r), which lacks the
++ * kAXTrustedCheckOptionTargetBundleIdentifier / kAXTrustedCheckTargetAllApplications
++ * HIServices symbols added in later 27.3 betas. Automatically self-disables on
++ * any other OS build (e.g. 26C62 final) or product version.
++ */
++static inline const char *
++opd2515_osver_cap_resolve(
++	const char *list,
++	const char *pname,
++	const char *os_build,
++	const char *os_product_version)
++{
++	if (!opd2515_osver_str_eq(os_build, OPD2515_OSVER_CAP_TARGET_BUILD)) {
++		return NULL;
++	}
++	if (!opd2515_osver_is_27_3(os_product_version)) {
++		return NULL;
++	}
++	if (!opd2515_osver_proc_in_list(list, pname)) {
++		return NULL;
++	}
++	return OPD2515_OSVER_CAP_CAPPED_VERSION;
++}
++
++#endif /* OPD2515_OSVER_CAP_H */

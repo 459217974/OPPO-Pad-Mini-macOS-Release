@@ -244,7 +244,8 @@ kernel_args = [
   "vsync-fixed=1",
   "fb-half=2",
   "ca-triple-buffer=1",
-  "ca-free-wakeup=1",
+  # Keep ca-free-wakeup off: AdrenoMetal's nextWakeupTime hook freezes refresh=1/vsync (8.33ms) at boot,
+  # throttling non-120 Hz modes (60->49, 90->74, 144->120 fps); aligned with UniXNU-sheng 80f5551c.
   "ci-mps=0",
   "ethernet=1",
   "offline-key-events=1",
