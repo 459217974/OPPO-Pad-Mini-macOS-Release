@@ -422,9 +422,25 @@ struct GoodixHbpHeader {
     uint8_t            flags;
     uint16_t           frameLen;
     uint16_t           seqTag;
+    uint32_t           frameTag;  // tells one frame from the next; seqTag is only a sum of bytes, which two frames can share
     bool               hasUplink;
     bool               hasReset;
 };
+
+// 14-byte header: the frame number @[4..5] above the sum @[12..13].
+inline uint32_t legacyFrameTag(const uint8_t *hdr) {
+    return static_cast<uint32_t>(hdr[12]) | static_cast<uint32_t>(hdr[13]) << 8u |
+           static_cast<uint32_t>(hdr[4]) << 16u | static_cast<uint32_t>(hdr[5]) << 24u;
+}
+
+// Clearing the first byte acknowledges a frame, and the controller shows no other frame before that. A frame that still
+// stands kFrameStuckMs after its acknowledgement did not get it.
+enum GoodixFrameAge : uint8_t { kFrameNew = 0u, kFrameSeen = 1u, kFrameStuck = 2u };
+static constexpr uint32_t kFrameStuckMs = 20u;
+inline GoodixFrameAge judgeFrame(uint32_t tag, uint32_t lastTag, uint64_t msSinceAck) {
+    if (tag != lastTag) return kFrameNew;
+    return msSinceAck >= kFrameStuckMs ? kFrameStuck : kFrameSeen;
+}
 
 // Parse and validate a 16-byte Goodix GT9966 HBP header against one concrete protocol candidate.
 inline GoodixHbpHeader parseGoodixHbpHeaderAs(
@@ -454,6 +470,7 @@ inline GoodixHbpHeader parseGoodixHbpHeaderAs(
         out.seqTag    = static_cast<uint16_t>(
             static_cast<uint16_t>(hdr[12]) |
             static_cast<uint16_t>(static_cast<uint16_t>(hdr[13]) << 8u));
+        out.frameTag  = legacyFrameTag(hdr);
     } else if (cand == kHbpProtoNew16) {
         if (!goodixChecksum16LeValid(hdr, 16u)) {
             out.status = kHbpHdrBadChecksum;
@@ -469,6 +486,7 @@ inline GoodixHbpHeader parseGoodixHbpHeaderAs(
         out.seqTag    = static_cast<uint16_t>(
             static_cast<uint16_t>(hdr[14]) |
             static_cast<uint16_t>(static_cast<uint16_t>(hdr[15]) << 8u));
+        out.frameTag  = out.seqTag; // the place of a frame number in this header is not known
     } else {
         out.status = kHbpHdrBadChecksum;
         return out;
