@@ -106,6 +106,7 @@ int  opd2515_sensors_lid_closed(void);
 uint32_t opd2515_battery_notifs(void);
 uint32_t opd2515_battery_online_answers(uint32_t *online);
 void opd2515_battery_system_sleep(int on);
+int opd2515_fastchg_sleep(int on);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
 void opd2515_fb_notify_blank_suppressed(void);
@@ -1668,6 +1669,11 @@ extern "C" void opd2515_sleep_alarm_set(uint32_t sec) {
     __atomic_store_n(&gSys.alarm[opd2515_lpm::kAlarmTest], sec ? utcNow() + sec : 0u, __ATOMIC_RELEASE);
 }
 
+// The system runs without its graphics capability: a dark wake, or on its way into a sleep.
+extern "C" bool opd2515_sys_dark(void) {
+    return __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u;
+}
+
 // From the start of a system sleep until its end, including the time threads run before and after the CPUs stop.
 extern "C" bool opd2515_sys_asleep(void) {
     return __atomic_load_n(&gSys.asleep, __ATOMIC_ACQUIRE) != 0u;
@@ -1764,6 +1770,8 @@ static int sysSleep(void) {
     opd2515_buttons_system_sleep();
     __atomic_store_n(&gSys.lidOpened, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
+    // The pumps stop within a second once the threads do, and the charger's input would stay off for the whole sleep.
+    if (opd2515_fastchg_sleep(1) != 0) sm8845_usbcon_printf("[pm] the charging session did not end before the sleep\r\n");
     gSys.batNs = sysBattery(&gSys.bat);
     opd2515_lpm_rail_system();
     uint64_t soc[3];
@@ -1829,6 +1837,7 @@ static int sysSleep(void) {
         }
     } while (rc == 0);
     opd2515_battery_system_sleep(0);
+    (void)opd2515_fastchg_sleep(0);
     opd2515_lpm_clk_usb_halted(false);
     if (usb) opd2515_usb_system_wake();
     if (gSys.wifiRc == 0) opd2515_wifi_chip_wake();

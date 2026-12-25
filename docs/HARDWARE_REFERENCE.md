@@ -48,6 +48,8 @@ sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不
                                                # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
+sudo sysctl -w kern.opd2515.charge_rescue=1    # 快充线程 10 秒没有动静时，由电池驱动停掉快充、恢复普通充电，之后到重启前不再快充
+                                               # （0 默认：只记日志和次数；次数看 kern.opd2515_fastchg_diag 的 guard 行）
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
