@@ -16,6 +16,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -694,6 +695,21 @@ static void frpcStateCb(void *, int up) {
     sm8845_usbcon_printf("[sns] ADSP fastrpcglink-apps-dsp state=%s\r\n", up ? "UP" : "DOWN");
 }
 
+static event_t frpcEvent() {
+    return reinterpret_cast<event_t>(const_cast<uint32_t *>(&gSns->frpcRspSeq));
+}
+
+static void frpcWake() {
+    thread_wakeup(frpcEvent());
+}
+
+struct FrpcWait {
+    uint32_t ms;
+    void arm() const { assert_wait_timeout(frpcEvent(), THREAD_UNINT, ms, NSEC_PER_MSEC); }
+    void cancel() const { (void)clear_wait(current_thread(), THREAD_AWAKENED); }
+    void block() const { (void)thread_block(THREAD_CONTINUE_NULL); }
+};
+
 static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     if (!gSns || len < 12u) return;
     uint64_t ctx = rdLe64(data);
@@ -701,6 +717,7 @@ static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     gSns->frpcRspCtx = ctx;
     gSns->frpcRspRet = ret;
     __atomic_fetch_add(&gSns->frpcRspSeq, 1u, __ATOMIC_ACQ_REL);
+    frpcWake();
 }
 
 // ---- SMMU compute-cb@1 (CB9+, dma-coherent AttrIndx=1, SID 0x1003/0x80 & 0x1043/0x20) ----
@@ -998,7 +1015,8 @@ static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
         }
         if (__atomic_load_n(&gSns->frpcStopReq, __ATOMIC_ACQUIRE)) return INT32_MIN;
         if (!keepWaitingOnStop && (nowMs() - t0) >= waitMs) return INT32_MIN;
-        IOSleep(keepWaitingOnStop ? 5 : 2);
+        // An answer and a stop request both wake this thread; the time only covers what neither of them does.
+        opd2515_rproc::waitForNews(gSns->frpcRspSeq, seq, gSns->frpcStopReq, FrpcWait{ keepWaitingOnStop ? 250u : 2u });
     }
 }
 
@@ -1569,6 +1587,7 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
         launchFrpcAttach();
     } else if (strcmp(sub, "detach") == 0) {
         __atomic_store_n(&gSns->frpcStopReq, 1u, __ATOMIC_RELEASE);
+        frpcWake();
         sm8845_usbcon_printf("[sns] frpc detach requested\r\n");
     } else if (strcmp(sub, "probe") == 0) {
         snsProbeAllSuids();

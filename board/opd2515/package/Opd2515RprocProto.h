@@ -168,6 +168,15 @@ static inline bool isSensorStalled(bool accelActive,
     return age >= threshMs;
 }
 
+// Sleeps until `seq` is no longer `seen` or `stop` is set. The caller looks at both again afterwards. Both are read once more after
+// arm(), so that a wakeup sent just before it is not lost; whoever changes them wakes the event after the change.
+template <class Wait>
+static inline void waitForNews(const volatile uint32_t &seq, uint32_t seen, const volatile uint32_t &stop, Wait &&wait) {
+    wait.arm();
+    if (__atomic_load_n(&seq, __ATOMIC_ACQUIRE) != seen || __atomic_load_n(&stop, __ATOMIC_ACQUIRE) != 0u) wait.cancel();
+    else wait.block();
+}
+
 // ---- Qualcomm GLINK SSR ("glink_ssr") wire protocol ----
 // Standard 48-byte DO_CLEANUP request and 12-byte CLEANUP_DONE reply exchanged with
 // peer DSPs (e.g. ADSP over pt[01]) so peers tear down direct SMEM GLINK partitions

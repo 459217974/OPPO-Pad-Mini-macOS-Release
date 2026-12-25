@@ -417,6 +417,30 @@ static int run_all() {
               strcmp(ssctlEventVerdict(false, 0u, 0u), "no answer") == 0, "an ADSP error is not logged as OK");
     }
 
+    // A thread that waits for a message or a stop request.
+    {
+        volatile uint32_t seq = 7u, stop = 0u;
+        struct Wait {
+            volatile uint32_t *bump;
+            int armed = 0, blocked = 0, cancelled = 0;
+            void arm() { armed++; if (bump) *bump = *bump + 1u; }   // the message comes while the wait is being set up
+            void cancel() { cancelled++; }
+            void block() { blocked++; }
+        };
+        Wait quiet{nullptr};
+        opd2515_rproc::waitForNews(seq, 7u, stop, quiet);
+        check(quiet.armed == 1 && quiet.blocked == 1 && quiet.cancelled == 0, "sleeps while there is nothing new");
+        Wait msg{&seq};
+        opd2515_rproc::waitForNews(seq, 7u, stop, msg);
+        check(msg.armed == 1 && msg.blocked == 0 && msg.cancelled == 1, "a message during the setup is not slept through");
+        Wait halt{&stop};
+        opd2515_rproc::waitForNews(seq, 8u, stop, halt);
+        check(halt.blocked == 0 && halt.cancelled == 1, "a stop request during the setup is not slept through");
+        Wait late{nullptr};
+        opd2515_rproc::waitForNews(seq, 7u, stop, late);
+        check(late.blocked == 0 && late.cancelled == 1, "what came before the wait ends it as well");
+    }
+
     return fails;
 }
 
