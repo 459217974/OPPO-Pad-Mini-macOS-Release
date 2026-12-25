@@ -288,7 +288,7 @@ python3 scripts/android_partition.py image-write ./shngroot-opd2515-26C5035r.img
   --write --confirm-partition unixnu --confirm-bytes <N>
 ```
 
-脚本每次传 256 MiB，检查平板收到的字节数、SHA-256 和 `dd` 的退出状态，清除平板的块设备缓存后回读比较，最后再完整回读一遍。看到「写入完成」才算成功；中断后重新运行同一条命令，已经写好的部分会跳过。Android 的 `/data` 需要 256 MiB 临时空间。
+脚本先完整校验映像并显示它的 macOS 版本，然后每次传 256 MiB，检查平板收到的字节数、SHA-256 和 `dd` 的退出状态，清除平板的块设备缓存后回读比较，最后再完整回读一遍。看到「写入完成」才算成功；中断后重新运行同一条命令，已经写好的部分会跳过。Android 的 `/data` 需要 256 MiB 临时空间。
 
 ---
 

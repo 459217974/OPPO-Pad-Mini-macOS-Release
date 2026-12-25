@@ -324,10 +324,41 @@ class PartitionTests(unittest.TestCase):
                    "--confirm-bytes", (self.blocks + 1) * B)
         self.assertEqual(self.disk.read_bytes(), now)
 
-    def test_window_of_another_seed(self) -> None:
+    def test_window_of_another_seed_or_with_a_damaged_header(self) -> None:
         self.ok("data-backup", "--out", self.backup)
-        self.make_window(self.disk, FIRST, USED, seed=bytes(32))
-        self.stops("另一个种子", "data-restore", self.backup, *self.confirmed())
+        before = self.disk.read_bytes()
+        cases = (("另一个种子", lambda: self.make_window(self.disk, FIRST, [5, 9], seed=bytes(32), tag=3)),
+                 ("另一个种子或大小", lambda: self.make_window(self.disk, FIRST, [5, 9], pages=PAGES - 8, tag=3)),
+                 ("头已损坏", lambda: self.patch_disk(FIRST * B + 20, b"\x01")),
+                 ("不是 SHNGDATA", lambda: self.patch_disk(FIRST * B, os.urandom(2 * B))))
+        for message, change in cases:
+            with self.subTest(message=message):
+                self.disk.write_bytes(before)
+                change()
+                now, self.device.calls = self.disk.read_bytes(), []
+                for args in ([], self.confirmed()):
+                    self.stops(message, "data-restore", self.backup, *args)
+                    status, text = self.run_tool("data-restore", self.backup, *args)
+                    self.assertIn("--replace-other-data", text)
+                    self.assertIn("scratch-data.img", text)
+                text = self.ok("data-restore", self.backup, "--replace-other-data")
+                self.assertIn(f"--confirm-bytes {self.blocks * B} --replace-other-data", text)
+                self.stops("写入需要", "data-restore", self.backup, "--replace-other-data", "--write")
+                self.stops("写入需要", "data-restore", self.backup, "--replace-other-data", "--write", "--confirm-partition", "unixnu",
+                           "--confirm-bytes", self.blocks * B - B)
+                self.assertEqual(self.device.writes(), 0)
+                self.assertEqual(self.disk.read_bytes(), now)
+                self.ok("data-restore", self.backup, "--replace-other-data", *self.confirmed())
+                self.assert_restored(before)
+                self.ok("data-verify", self.backup, "--device")
+
+    def test_replacing_other_data_still_needs_the_same_partition_size(self) -> None:
+        self.ok("data-backup", "--out", self.backup)
+        with self.disk.open("r+b") as f:
+            f.truncate((self.blocks + 1) * B)
+        self.patch_disk(FIRST * B, b"X")
+        self.stops("不能还原", "data-restore", self.backup, "--replace-other-data", "--write", "--confirm-partition", "unixnu",
+                   "--confirm-bytes", (self.blocks + 1) * B)
         self.assertEqual(self.device.writes(), 0)
 
     def test_damaged_backup_is_not_restored(self) -> None:
@@ -345,23 +376,69 @@ class PartitionTests(unittest.TestCase):
         self.stops("缺失", "data-restore", self.backup, *self.confirmed())
         self.assertEqual(self.device.writes(), 0)
 
-    def test_damaged_segment_is_read_again(self) -> None:
+    def files(self) -> dict[str, tuple[bytes, int]]:
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.backup.iterdir()}
+
+    def unfinished(self) -> None:
+        """A backup whose segments are all there, broken off before the comparison with the tablet."""
         self.ok("data-backup", "--out", self.backup)
+        manifest = self.backup / "manifest.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "complete": False}))
+
+    def test_damaged_segment_is_read_again_until_the_backup_is_finished(self) -> None:
+        self.unfinished()
         segment = sorted(self.backup.glob("seg-*"))[0]
-        good = segment.read_bytes()
-        segment.write_bytes(good[:100])
+        segment.write_bytes(segment.read_bytes()[:100])
         self.ok("data-backup", "--out", self.backup)
         self.ok("data-verify", self.backup, "--device")
+        segment.write_bytes(segment.read_bytes()[:100])
+        files = self.files()
+        self.stops("换一个新目录", "data-backup", "--out", self.backup)
+        self.assertEqual(self.files(), files)
+
+    def test_backup_without_its_manifest_is_not_overwritten(self) -> None:
+        self.ok("data-backup", "--out", self.backup)
+        (self.backup / "manifest.json").unlink()
+        files = self.files()
+        self.stops("没有 manifest.json", "data-backup", "--out", self.backup)
+        self.assertEqual(self.files(), files)
 
     def test_macos_ran_between_two_parts_of_a_backup(self) -> None:
         self.ok("data-backup", "--out", self.backup)
         self.upgrade()
         self.stops("期间启动过 macOS", "data-backup", "--out", self.backup)
 
-    def test_page_changed_under_the_same_bitmap(self) -> None:
+    def test_finished_backup_never_changes(self) -> None:
         self.ok("data-backup", "--out", self.backup)
+        files, before = self.files(), self.disk.read_bytes()
+        self.assertIn("与平板一致", self.ok("data-backup", "--out", self.backup))
+        self.assertEqual(self.files(), files)
+        self.patch_disk((DATA + 1200) * B, b"changed")      # a page in use: header and bitmap stay the same
+        for _ in range(2):
+            self.stops("换一个新目录", "data-backup", "--out", self.backup)
+            self.assertEqual(self.files(), files)
+        self.ok("data-restore", self.backup, *self.confirmed())
+        self.assert_restored(before)
+
+    def test_page_changed_since_an_earlier_part_of_the_backup(self) -> None:
+        self.unfinished()
+        files = self.files()
         self.patch_disk((DATA + 1200) * B, b"changed")
-        self.stops("与平板不一致", "data-backup", "--out", self.backup)
+        for _ in range(2):
+            self.stops("换一个新目录", "data-backup", "--out", self.backup)
+            self.assertEqual(self.files(), files)
+
+    def test_page_changed_while_it_was_copied(self) -> None:
+        real = ap.Partition.read
+
+        def read(part, extents, sink):
+            digest = real(part, extents, sink)
+            if any(first <= DATA + 1200 < first + count for first, count in extents):
+                self.patch_disk((DATA + 1200) * B, b"changed")
+            return digest
+
+        with patch.object(ap.Partition, "read", read):
+            self.stops("与平板不一致", "data-backup", "--out", self.backup)
         self.stops("没有完成", "data-restore", self.backup)
         self.ok("data-backup", "--out", self.backup)
         self.ok("data-verify", self.backup, "--device")
@@ -417,15 +494,28 @@ class PartitionTests(unittest.TestCase):
 
     # --- whole images
 
-    def system_image(self, blocks: int, tag: bytes) -> Path:
-        head = b"SHNGROOT".ljust(4064, tag)
-        path = self.tmp / f"root-{tag.hex()}.img"
-        path.write_bytes((head + hashlib.sha256(head).digest() + os.urandom(B)).ljust(blocks * B, tag))
+    def system_image(self, blocks: int, build: str, known: bool = True) -> Path:
+        """Header, one window, its hash table. `known`: the image belongs to a build the scripts list."""
+        window = os.urandom((blocks - 2) * B)
+        table = b"".join(hashlib.sha256(window[at:at + B]).digest() for at in range(0, len(window), B))
+        head = b"SHNGROOT" + struct.pack("<IIQ", 2, 2, blocks * B)
+        for name, at, data, block, flags in ((b"OS", B, window, 512, 1), (b"OS.vroot", (blocks - 1) * B, table, B, 3)):
+            head += struct.pack("<32sQQII32s40s", name, at, len(data), block, flags, hashlib.sha256(data).digest(), b"")
+        head = head.ljust(4064, b"\0")
+        path = self.tmp / f"root-{build}.img"
+        path.write_bytes(head + hashlib.sha256(head).digest() + window + table.ljust(B, b"\0"))
+        if known:
+            change = patch.dict(ap.build_shngroot.WINDOWS, {build: [{
+                "name": "OS", "image_bytes": len(window), "image_sha256": hashlib.sha256(window).hexdigest(),
+                "blocks": blocks - 2, "table_sha256": hashlib.sha256(table).hexdigest()}]})
+            change.start()
+            self.addCleanup(change.stop)
         return path
 
     def test_system_disk(self) -> None:
         window = self.disk.read_bytes()[FIRST * B:]
-        image = self.system_image(FIRST - 4, b"\x01")
+        image = self.system_image(FIRST - 4, "1A1")
+        self.system_image(FIRST - 4, "1A2")
         with patch.object(ap, "SEGMENT_PAGES", 16):
             self.stops("没有写入", "image-write", image, "--partition", "unixnu")
             self.stops("写入需要", "image-write", image, "--partition", "unixnu", "--write")
@@ -435,18 +525,34 @@ class PartitionTests(unittest.TestCase):
             self.device.fail_at, self.device.calls = None, []
             self.assertIn("一致", self.ok("image-write", image, "--partition", "unixnu", *self.confirmed()))
             self.assertLess(self.device.writes(), 4)
-            self.assertIn("一致", self.ok("image-write", image, "--partition", "unixnu"))
+            text = self.ok("image-write", image, "--partition", "unixnu")
+            self.assertIn("一致", text)
+            self.assertIn(f"macOS 1A1，manifest SHA-256 {hashlib.sha256(image.read_bytes()[:B]).hexdigest()}", text)
         now = self.disk.read_bytes()
         self.assertEqual(now[:image.stat().st_size], image.read_bytes())
         self.assertEqual(now[FIRST * B:], window)
 
     def test_images_that_do_not_belong(self) -> None:
-        self.stops("数据区", "image-write", self.system_image(FIRST - 3, b"\x02"), "--partition", "unixnu", *self.confirmed())
-        damaged = self.system_image(10, b"\x03")
+        self.stops("数据区", "image-write", self.system_image(FIRST - 3, "1A2"), "--partition", "unixnu", *self.confirmed())
+        damaged = self.system_image(10, "1A3")
         damaged.write_bytes(damaged.read_bytes()[:100] + b"x" + damaged.read_bytes()[101:])
         self.stops("不是系统盘映像", "image-write", damaged, "--partition", "unixnu", *self.confirmed())
-        self.stops("整分区备份", "image-write", self.system_image(10, b"\x04"), "--partition", "unixnu_esp")
+        self.stops("整分区备份", "image-write", self.system_image(10, "1A4"), "--partition", "unixnu_esp")
+        self.stops("内核不会接受", "image-write", self.system_image(10, "1A5", known=False), "--partition", "unixnu", *self.confirmed())
         self.assertEqual(self.device.writes(), 0)
+
+    def test_damaged_system_disk_image_with_a_good_header(self) -> None:
+        image = self.system_image(20, "1A1")
+        good, now = image.read_bytes(), self.disk.read_bytes()
+        flipped = lambda at: good[:at] + bytes([good[at] ^ 1]) + good[at + 1:]
+        for name, bad in (("copy broke off", good[:4 * B]), ("copy continued", good + bytes(B)),
+                          ("window", flipped(9 * B + 7)), ("hash table", flipped(19 * B + 3))):
+            for args in ([], self.confirmed()):
+                with self.subTest(name=name, write=bool(args)):
+                    image.write_bytes(bad)
+                    self.stops("不完整或已损坏", "image-write", image, "--partition", "unixnu", *args)
+        self.assertEqual(self.device.writes(), 0)
+        self.assertEqual(self.disk.read_bytes(), now)
 
     def test_boot_partition(self) -> None:
         saved = self.tmp / "esp.img"

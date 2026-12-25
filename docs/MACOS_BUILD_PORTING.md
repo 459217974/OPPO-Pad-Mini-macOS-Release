@@ -149,7 +149,7 @@ bash scripts/build_and_audit.sh --build-only
 
 | 脚本 | 作用 |
 | :--- | :--- |
-| `scripts/android_partition.py` | 在原厂 Android 下备份、还原数据区，读写系统盘和启动分区；两端比较 SHA-256，写入后清缓存再回读 |
+| `scripts/android_partition.py` | 在原厂 Android 下备份、还原数据区，读写系统盘和启动分区；写系统盘前完整校验映像并显示版本，两端比较 SHA-256，写入后清缓存再回读 |
 | `scripts/prepare_esp_upgrade.py --os-change` | 生成 `unixnu.toml`：`first-boot` 默认启动 Next 并把首次启动时限放宽到 600 秒，`finish` 把新内核放进两个启动项 |
 
 26C91 没有在平板上启动过。

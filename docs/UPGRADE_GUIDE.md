@@ -404,7 +404,15 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
 
 ### 8.2 编译和备份
 
-1. 按 [MACOS_BUILD_PORTING.md 第五节](MACOS_BUILD_PORTING.md#五编译-26c91) 编译出 27.3.1 的系统盘和启动镜像。确认 `26C5035r` 的系统盘映像还在，回退要用；没有就先用 `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img` 重新生成。
+1. 按 [MACOS_BUILD_PORTING.md 第五节](MACOS_BUILD_PORTING.md#五编译-26c91) 编译出 27.3.1 的系统盘和启动镜像。回退要用 `26C5035r` 的系统盘映像。完整校验新旧两份映像，两次都要显示 `ALL 6 ENTRIES MATCH`：
+   ```bash
+   # 只在没有 26C5035r 映像时运行
+   OPD_OS_BUILD=26C5035r python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img
+   # 校验
+   OPD_OS_BUILD=26C5035r python3 scripts/build_shngroot.py --verify ./shngroot-opd2515-26C5035r.img
+   OPD_OS_BUILD=26C91 python3 scripts/build_shngroot.py --verify ./shngroot-opd2515-26C91.img
+   ```
+   每条命令都要写明 `OPD_OS_BUILD`：终端里执行过 `export OPD_OS_BUILD=26C91` 时，不写就会按 27.3.1 生成和校验。
 2. 在平板的 macOS 里把个人文件另外复制一份到电脑。装了 `OPDUnlock` 锁屏插件的，运行安装包里的 `sudo bash restore_authdb.sh` 恢复系统登录窗口。然后从苹果菜单正常关机，再启动到原厂 Android。备份完成前不要再启动 macOS。
 3. 备份启动分区，并取出当前的 `unixnu.toml`：
    ```bash
@@ -417,7 +425,11 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
    python3 scripts/android_partition.py data-inspect
    python3 scripts/android_partition.py data-backup --out data-backup-26C5035r
    ```
-   看到「备份完成」才能继续。备份里是没有加密的个人数据，请妥善保管。
+   看到「备份完成」才能继续。备份完成后不会再被改动：对同一目录重新运行只与平板比较，不同就停止；要备份新的内容，换一个新目录。备份里是没有加密的个人数据，请妥善保管。
+5. 确认回退用的系统盘映像与平板当前的系统盘相同。这条命令只读取和比较，必须显示「一致」；显示「不同」就停止，不要写入新系统盘：
+   ```bash
+   python3 scripts/android_partition.py image-write ./shngroot-opd2515-26C5035r.img --partition unixnu
+   ```
 
 ### 8.3 写入
 
@@ -454,7 +466,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
    adb shell "su -c 'sh /data/local/tmp/opd_next/install-next.sh'"
    ```
    必须看到 5 个 `OK` 和 `NEXT_SLOT_OK`。
-3. 写入 27.3.1 系统盘。**从这一步开始，旧系统不能启动。** 第一条只比较，并显示分区容量 N：
+3. 写入 27.3.1 系统盘。**从这一步开始，旧系统不能启动。** 第一条只比较，显示「不同」和分区容量 N；两条都会先校验整个映像并显示版本，确认是 `macOS 26C91`：
    ```bash
    python3 scripts/android_partition.py image-write ./shngroot-opd2515-26C91.img --partition unixnu
    python3 scripts/android_partition.py image-write ./shngroot-opd2515-26C91.img --partition unixnu \
@@ -486,7 +498,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
    python3 scripts/android_partition.py image-write esp-backup/before-os-change.img --partition unixnu_esp \
      --write --confirm-partition unixnu_esp --confirm-bytes <unixnu_esp 的容量>
    ```
-3. 恢复系统盘：
+3. 恢复系统盘。脚本先校验整个映像，确认显示的版本是 `macOS 26C5035r`：
    ```bash
    python3 scripts/android_partition.py image-write ./shngroot-opd2515-26C5035r.img --partition unixnu \
      --write --confirm-partition unixnu --confirm-bytes <unixnu 的容量>
@@ -498,4 +510,6 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
      --write --confirm-partition unixnu --confirm-bytes <unixnu 的容量>
    ```
    还原先清空数据区头，最后才写回。中断后重新运行同一条命令；在看到「还原完成」之前不要启动 macOS，更不要用 `--init-data`。
+
+   脚本提示平板的数据区头已损坏、不是 `SHNGDATA`，或属于另一个种子时，默认不写入。确定要用备份覆盖它，就在两条命令后面都加上 `--replace-other-data`。启动分区里的 `scratch-data.img` 也必须是备份时的那一份，第 2 步恢复的就是它。
 5. 三条命令都成功后，启动 Stable。

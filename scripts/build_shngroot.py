@@ -73,42 +73,37 @@ TARGET_PROFILE = {
 # Exact verified-root pins extracted from releases/opd2515-macos-27.3-boot.img
 # (::/EFI/UniXNU/Payloads/kernel.macho.vroot). Every built SHNGROOT v2 image
 # MUST match these pins bit-for-bit or Opd2515RootWindows.cpp will refuse it.
-PINNED_WINDOWS = [
-    {
-        "name": "OS",
-        "component": "OS",
-        "volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
-        "image_bytes": 14493417472,
-        "blocks": 3538432,
-        "image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
-        "table_sha256": "f10b77a0b2f0475c296a66c69ec3c1d26598dbca3e6b09751a0b1cc31af533b0",
-    },
-    {
-        "name": "SystemOS",
-        "component": "Cryptex1,SystemOS",
-        "volume_uuid": "6678E466-2F88-4C56-9408-DC7361BAA0BA",
-        "image_bytes": 2917138432,
-        "blocks": 712192,
-        "image_sha256": "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3",
-        "table_sha256": "48402d8eccea26cd5e226830f97a08fe3c1d8d2265bdd38977c39b761a79d608",
-    },
-    {
-        "name": "App",
-        "component": "Cryptex1,AppOS",
-        "volume_uuid": "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
-        "image_bytes": 54525952,
-        "blocks": 13312,
-        "image_sha256": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
-        "table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
-    },
-]
-
-
-# macOS 27.3.1. The IPSW is read from a local file: no download address is recorded for it.
-if OS_BUILD == "26C91":
-    DEFAULT_IPSW_URL = "UniversalMac_27.3.1_26C91_Restore.ipsw"
-    TARGET_PROFILE.update(version="27.3.1", build="26C91")
-    PINNED_WINDOWS = [
+WINDOWS = {
+    "26C5035r": [
+        {
+            "name": "OS",
+            "component": "OS",
+            "volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
+            "image_bytes": 14493417472,
+            "blocks": 3538432,
+            "image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
+            "table_sha256": "f10b77a0b2f0475c296a66c69ec3c1d26598dbca3e6b09751a0b1cc31af533b0",
+        },
+        {
+            "name": "SystemOS",
+            "component": "Cryptex1,SystemOS",
+            "volume_uuid": "6678E466-2F88-4C56-9408-DC7361BAA0BA",
+            "image_bytes": 2917138432,
+            "blocks": 712192,
+            "image_sha256": "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3",
+            "table_sha256": "48402d8eccea26cd5e226830f97a08fe3c1d8d2265bdd38977c39b761a79d608",
+        },
+        {
+            "name": "App",
+            "component": "Cryptex1,AppOS",
+            "volume_uuid": "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
+            "image_bytes": 54525952,
+            "blocks": 13312,
+            "image_sha256": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
+            "table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
+        },
+    ],
+    "26C91": [
         {
             "name": "OS",
             "component": "OS",
@@ -136,7 +131,15 @@ if OS_BUILD == "26C91":
             "image_sha256": "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326",
             "table_sha256": "bbc798cbad51a084cab873bdc5006693a3b50b1b9fb897250f94a11957df6a12",
         },
-    ]
+    ],
+}
+PINNED_WINDOWS = WINDOWS[OS_BUILD]
+
+
+# macOS 27.3.1. The IPSW is read from a local file: no download address is recorded for it.
+if OS_BUILD == "26C91":
+    DEFAULT_IPSW_URL = "UniversalMac_27.3.1_26C91_Restore.ipsw"
+    TARGET_PROFILE.update(version="27.3.1", build="26C91")
 
 
 class BuildError(RuntimeError):
@@ -740,6 +743,17 @@ def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Pa
         "objects": [{"name": n, "offset": o, "size": s, "sha256": d.hex()} for n, o, s, d in obj_entries],
     }
     return report
+
+
+def build_of(entries: dict) -> str | None:
+    """The build whose pinned windows and hash tables are those of verify_shngroot()'s `entries`."""
+    have = {name: (ent["size"], ent["sha256"]) for name, ent in entries.items()}
+    for build, windows in WINDOWS.items():
+        want = {w["name"]: (w["image_bytes"], w["image_sha256"]) for w in windows}
+        want.update({f"{w['name']}.vroot": (w["blocks"] * 32, w["table_sha256"]) for w in windows})
+        if have == want:
+            return build
+    return None
 
 
 def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:

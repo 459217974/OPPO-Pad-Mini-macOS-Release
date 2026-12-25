@@ -8,11 +8,14 @@ the shell and toybox (dd, sha256sum, blockdev, wc, cat, sync) are used. Partitio
 window) and `unixnu_esp` (boot menu and kernels). No other partition can be named.
 
   data-inspect                    show what the Data window holds
-  data-backup --out DIR           copy the header, the bitmap and the pages in use; run it again to continue
+  data-backup --out DIR           copy the header, the bitmap and the pages in use; run it again to continue.
+                                  A finished backup is only compared with the tablet, never changed
   data-verify DIR [--device]      check a backup's files; --device also compares the tablet with it
-  data-restore DIR                compare only; writes with --write --confirm-partition unixnu --confirm-bytes N
+  data-restore DIR                compare only; writes with --write --confirm-partition unixnu --confirm-bytes N.
+                                  --replace-other-data also accepts a damaged header or another seed on the tablet
   image-read --partition P --out FILE    copy a whole partition (unixnu_esp)
-  image-write FILE --partition P  compare only; writes with --write --confirm-partition P --confirm-bytes N
+  image-write FILE --partition P  compare only; writes with --write --confirm-partition P --confirm-bytes N.
+                                  A system disk image is checked against its own hashes and the known macOS builds first
 
 The Data window (work/UniXNU/drivers/RamBlock/PersistOverlay.h) starts 20 GiB into `unixnu` and ends at least 1 GiB
 before its end, in blocks of 4096 bytes: block 0 is the header, then one bit per page, then the pages. A page whose bit
@@ -40,6 +43,9 @@ import zlib
 from pathlib import Path
 from typing import Callable, Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_shngroot
+
 BLOCK = 4096
 WINDOW_FIRST = (20 << 30) // BLOCK      # Opd2515RootWindows.cpp kRootGuardBlocks
 TAIL_BLOCKS = (1 << 30) // BLOCK        # Opd2515RootWindows.cpp kTailGuardBlocks
@@ -48,6 +54,7 @@ PARTITIONS = ("unixnu", "unixnu_esp")
 SEGMENT_PAGES = 65536                   # 256 MiB: the unit of copying, checking and continuing
 MERGE_GAP = 32
 FORMAT = "opd2515-data-window-1"
+SEED_NOTE = "启动分区里的 scratch-data.img 也必须是备份时的那一份，否则数据卷不能挂载"
 
 # Places on the tablet.
 BY_NAME = "/dev/block/by-name"
@@ -409,8 +416,8 @@ class Backup:
     @staticmethod
     def create(root: Path, partition_bytes: int, header: bytes, bitmap: bytes, gap: int, segment_pages: int) -> "Backup":
         root.mkdir(parents=True, exist_ok=True)
-        if any(root.iterdir()) and not (root / "header.bin").is_file():
-            raise Stop(f"{root} 不是空目录")
+        if any(root.iterdir()) and (not (root / "header.bin").is_file() or any(root.glob("seg-*"))):
+            raise Stop(f"{root} 不是空目录，也不能继续（没有 manifest.json）；换一个新目录")
         write_file(root / "header.bin", header)
         write_file(root / "bitmap.bin", bitmap)
         info = {"format": FORMAT, "partition": "unixnu", "partition_bytes": partition_bytes,
@@ -435,6 +442,9 @@ class Backup:
     def check_files(self) -> None:
         if not self.info["complete"]:
             raise Stop(f"{self.root} 的备份没有完成；用同一条 data-backup 命令继续")
+        self.check_segments()
+
+    def check_segments(self) -> None:
         bad = [self.file(i).name for i in range(len(self.plan)) if not self.good(i)]
         if bad:
             raise Stop(f"{self.root} 有 {len(bad)} 个文件缺失或损坏：{'、'.join(bad[:5])}")
@@ -473,6 +483,21 @@ def data_inspect(args: argparse.Namespace, device: Device) -> None:
     say(f"已使用 {gib(used)}；备份要读 {gib(blocks_of(runs))}，分 {len(runs)} 段")
 
 
+def compare_finished(part: Partition, backup: Backup) -> None:
+    """A finished backup may be the only copy of older data, so nothing in its directory changes."""
+    say(f"{backup.root} 的备份已经完成，只与平板比较，不改动它")
+    try:
+        backup.check_files()
+    except Stop as stop:
+        raise Stop(f"{stop}；没有改动这份备份，换一个新目录重新备份") from stop
+    bad, _ = differing(part, backup)
+    part.clean()
+    if bad:
+        raise Stop(f"{backup.root} 里已完成的备份有 {len(bad)} 份与平板现在的内容不同（期间启动过 macOS）；"
+                   "原备份没有改动，仍可还原。要备份现在的内容，换一个新目录")
+    say("备份完好，与平板一致")
+
+
 def data_backup(args: argparse.Namespace, device: Device) -> None:
     part = Partition(device, "unixnu")
     part.drop_cache()
@@ -481,6 +506,9 @@ def data_backup(args: argparse.Namespace, device: Device) -> None:
         backup = Backup(args.out)
         if (backup.header, backup.bitmap, backup.info["partition_bytes"]) != (header, bitmap, part.bytes):
             raise Stop(f"{args.out} 里的备份与平板现在的数据区不同（期间启动过 macOS）；换一个新目录重新备份")
+        if backup.info["complete"]:
+            compare_finished(part, backup)
+            return
         say("继续已有的备份")
     else:
         backup = Backup.create(args.out, part.bytes, header, bitmap, args.merge_gap, args.segment_pages)
@@ -492,9 +520,6 @@ def data_backup(args: argparse.Namespace, device: Device) -> None:
     if need > free and not args.ignore_free_space:
         raise Stop(f"还差的部分压缩前有 {need / (1 << 30):.1f} GiB，磁盘只剩 {free / (1 << 30):.1f} GiB；"
                    "换到空间够的磁盘，或加 --ignore-free-space 按压缩后能放下来尝试")
-    if missing and backup.info["complete"]:
-        backup.info["complete"] = False
-        backup.save()
 
     def fetch(index: int) -> None:
         with Packed(backup.file(index)) as out:
@@ -508,15 +533,17 @@ def data_backup(args: argparse.Namespace, device: Device) -> None:
     part.drop_cache()
     for index in range(len(backup.plan)):
         if part.sha256(backup.plan[index]) != backup.done[str(index)]:
+            if index not in missing:
+                raise Stop(f"{backup.file(index).name} 是之前取的，与平板现在的内容不同（期间启动过 macOS）；"
+                           f"没有改动它，换一个新目录重新备份")
             del backup.done[str(index)]
-            backup.info["complete"] = False
             backup.save()
             raise Stop(f"{backup.file(index).name} 与平板不一致，已作废；重新运行同一条命令")
     if part.sha256([(WINDOW_FIRST, 1), *backup.bitmap_extent]) != hashlib.sha256(header + bitmap).hexdigest():
         raise Stop("备份期间数据区头或位图有变化；换一个新目录重新备份")
+    backup.check_segments()
     backup.info["complete"] = True
     backup.save()
-    backup.check_files()
     part.clean()
     say(f"备份完成：{args.out}。两端 SHA-256 一致，文件已从磁盘读回校验")
 
@@ -553,9 +580,17 @@ def data_restore(args: argparse.Namespace, device: Device) -> None:
         part.confirm(args)
     part.drop_cache()
     current = part.get(WINDOW_FIRST, 1)
-    fields = parse_header(current)
-    if fields and (fields["pages"], fields["seed"]) != (backup.pages, backup.seed):
-        raise Stop("平板的数据区属于另一个种子或大小，与备份不是同一个数据卷；不能还原")
+    other = ""
+    try:
+        fields = parse_header(current)
+        if fields and (fields["pages"], fields["seed"]) != (backup.pages, backup.seed):
+            other = "平板的数据区属于另一个种子或大小，与备份不是同一个数据卷"
+    except Stop as stop:
+        other = str(stop)
+    if other and not args.replace_other_data:
+        raise Stop(f"{other}。没有写入。确定要用备份覆盖它，就加 --replace-other-data；{SEED_NOTE}")
+    if other:
+        say(f"{other}；按 --replace-other-data 继续。{SEED_NOTE}")
     bad, bitmap_differs = differing(part, backup)
     if not bad and not bitmap_differs and current == backup.header:
         part.clean()
@@ -566,7 +601,8 @@ def data_restore(args: argparse.Namespace, device: Device) -> None:
     if not args.write:
         part.clean()
         say(f"没有写入。还原会覆盖平板数据卷现在的内容，执行时加：\n"
-            f"  --write --confirm-partition unixnu --confirm-bytes {part.bytes}")
+            f"  --write --confirm-partition unixnu --confirm-bytes {part.bytes}"
+            + (" --replace-other-data" if other else ""))
         return
     with tempfile.TemporaryDirectory(prefix="opd-restore-") as tmp:
         data = Path(tmp) / "data"
@@ -622,6 +658,15 @@ def check_image(path: Path, part: Partition) -> int:
             raise Stop(f"{path} 不是系统盘映像（build_shngroot.py 的输出）")
         if size % BLOCK or size // BLOCK + ROOT_MARGIN > WINDOW_FIRST or size > part.bytes:
             raise Stop(f"{path} 有 {size} 字节，会碰到 20 GiB 处的数据区，或不是 {BLOCK} 的整数倍")
+        say(f"校验 {path.name} 的全部内容")
+        try:
+            build = build_shngroot.build_of(build_shngroot.verify_shngroot(path, check_pins=False)["entries"])
+        except build_shngroot.BuildError as exc:
+            raise Stop(f"系统盘映像不完整或已损坏：{exc}") from exc
+        manifest = hashlib.sha256(head).hexdigest()
+        if not build:
+            raise Stop(f"{path} 不是 {' 或 '.join(build_shngroot.WINDOWS)} 的系统盘，内核不会接受；manifest SHA-256 {manifest}")
+        say(f"映像完好：macOS {build}，manifest SHA-256 {manifest}")
     elif head[510:512] != b"\x55\xaa" or head[82:87] != b"FAT32" or size != part.bytes:
         raise Stop(f"{path} 不是 {part.name} 的整分区备份（FAT32，{part.bytes} 字节）")
     return size
@@ -690,6 +735,8 @@ def main(argv: list[str] | None = None, device: Device | None = None) -> int:
     p.set_defaults(run=data_verify)
     p = sub.add_parser("data-restore")
     p.add_argument("dir", type=Path)
+    p.add_argument("--replace-other-data", action="store_true",
+                   help="go on when the tablet's header is damaged or belongs to another Data seed")
     writable(p)
     p.set_defaults(run=data_restore)
     p = sub.add_parser("image-read")
