@@ -1402,6 +1402,73 @@ int main(void) {
         self.assertRegex(joined, r'PM_ERROR\("PM notification timeout \(pid %d, %s\)\\n", pid, name\);\n\s+sm8845_usbcon_printf\([^;]*pid, name\);')
         self.assertRegex(joined, r"getNotificationClientName\(object\)\);\n\s+sm8845_usbcon_printf\([^;]*getNotificationClientName\(object\)\);\n\s+} else {")
 
+    def test_slide_pages_are_read_in_one_request(self) -> None:
+        """Compile the bounds that both pagers put into a fault. vm_object_cluster_size() reads the missing pages next to the
+        fault that lie inside the bounds, so the bounds decide how many requests a 16 KiB page takes."""
+        patch = (XNU_DIR / "0064-opd2515-slide-pages-in-one-read.patch").read_text(encoding="utf-8")
+        self.assertIn('TUNABLE_WRITEABLE(int, opd_slide_run, "opd_slide_run", 0);', patch)
+        self.assertNotIn("opd_slide_run", (BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        blocks = re.findall(r"^ \tlocal_fault = \*fault_info;\n(?:[ +].*\n)*?\+\t}\n", patch, re.M)
+        self.assertEqual(len(blocks), 2)
+        after = ["".join(line[1:] + "\n" for line in block.splitlines()) for block in blocks]
+        self.assertEqual(after[0], after[1])
+        # dyld needs the whole fixup page, the shared cache the parts from the walked one up to the wanted one.
+        self.assertIn("+\t\t\t\t    base_off, base_off + mwli_page_size,\n", patch)
+        self.assertIn("shared_region_pager_peek(pager, walked, walked, slide_page + (vm_object_offset_t)part * PAGE_SIZE,", patch)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define PAGE_SIZE 4096ull
+#define VM_BEHAVIOR_DEFAULT 0
+#define VM_BEHAVIOR_RANDOM 1
+typedef uint64_t vm_object_offset_t;
+typedef uint64_t vm_size_t;
+struct vm_object_fault_info { vm_object_offset_t lo_offset, hi_offset; vm_size_t cluster_size; int behavior, other; };
+static int opd_slide_run;
+static struct vm_object_fault_info bounds(vm_object_offset_t backing_offset, vm_object_offset_t run_start, vm_object_offset_t run_end) {
+    struct vm_object_fault_info given = {0, 1ull << 40, PAGE_SIZE, VM_BEHAVIOR_RANDOM, 7}, *fault_info = &given, local_fault;
+""" + after[0] + r"""
+    assert(local_fault.other == 7);
+    return local_fault;
+}
+static int reads;
+static void peek(unsigned char *in_memory, uint64_t page, uint64_t start, uint64_t end) {
+    struct vm_object_fault_info f = bounds(page * PAGE_SIZE, start * PAGE_SIZE, end * PAGE_SIZE);
+    if (!opd_slide_run) {
+        assert(f.lo_offset == page * PAGE_SIZE && f.hi_offset == f.lo_offset + PAGE_SIZE);
+        assert(f.cluster_size == PAGE_SIZE && f.behavior == VM_BEHAVIOR_RANDOM);
+    } else {
+        assert(f.cluster_size == (end - start) * PAGE_SIZE && f.behavior == VM_BEHAVIOR_DEFAULT);
+    }
+    if (in_memory[page]) return;
+    reads++;
+    in_memory[page] = 1;
+    for (uint64_t p = page; p-- > f.lo_offset / PAGE_SIZE && !in_memory[p]; ) in_memory[p] = 1;
+    for (uint64_t p = page + 1; p < f.hi_offset / PAGE_SIZE && !in_memory[p]; p++) in_memory[p] = 1;
+}
+int main(void) {
+    static const int dyld[2][4] = {{3, 3, 3, 3}, {1, 2, 2, 1}}, cache[2][4] = {{0, 1, 2, 3}, {0, 1, 1, 1}};
+    for (opd_slide_run = 0; opd_slide_run < 2; opd_slide_run++) {
+        for (unsigned part = 0; part < 4; part++) {
+            unsigned char m[12] = {0};
+            m[4 + part] = 1;
+            reads = 0;
+            for (unsigned i = 0; i < 4; i++) if (i != part) peek(m, 4 + i, 4, 8);
+            assert(reads == dyld[opd_slide_run][part]);
+            assert(!memcmp(m, "\0\0\0\0\1\1\1\1\0\0\0\0", 12));
+            memset(m, 0, sizeof(m));
+            m[4 + part] = 1;
+            reads = 0;
+            for (unsigned known = 0; known < part; known++) peek(m, 4 + known, 4 + known, 4 + part);
+            assert(reads == cache[opd_slide_run][part]);
+            for (unsigned i = 0; i < 12; i++) assert(m[i] == (i >= 4 && i <= 4 + part));
+        }
+    }
+    return 0;
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
