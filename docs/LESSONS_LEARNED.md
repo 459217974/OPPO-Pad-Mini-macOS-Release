@@ -66,7 +66,7 @@
 
 ### L-08：WCN7750 RX Block Ack 须由 Host 闭环应答，且须过滤 `REO_EXC` 重复帧并节流空闲 AWDL
 - **根因**：WPSS 将来向 `802.11 ADDBA_REQ` 透传至 Host，若 Host 不完成 `REO_CMD_UPDATE_RX_QUEUE` + `WMI 0x6026` + `ADDBA_RESP`，对端永久退化为无聚合单帧；BA 窗口重复帧进入 `REO_EXC`（`reoErrCode == 11`），直接上送会造成大量 `DUP!`；单 MAC 异频并发下高频空闲 AWDL 帧会拖垮 2.4 GHz `en0`。
-- **硬规矩**：`vdev 0` 与 `vdev 1` 均须维护完整 RX ADDBA/DELBA Host 闭环、`REO_EXC` 丢弃 `reoErrCode == 11`（同时归还 link desc 并补满 `RXDMA_BUF`），并保留单 MAC 空闲 AWDL 节流逻辑（受 Gate C `tests/wifi_host_test.cpp` 保护）。
+- **硬规矩**：`vdev 0` 与 `vdev 1` 均须维护完整 RX ADDBA/DELBA Host 闭环、`REO_EXC` 丢弃 `reoErrCode == 11`（同时归还 link desc 并补满 `RXDMA_BUF`），并保留单 MAC 空闲 AWDL 节流逻辑（受 Gate C `tests/wifi_host_test.cpp` 保护）。`s6 wifi awdl idlemif 1` 会放宽这个节流，默认关闭，见 [HARDWARE_REFERENCE.md](HARDWARE_REFERENCE.md) 第二节第 10 条。
 
 ### L-10：macOS `bluetoothd` HFP/mSBC 要求片上转码（`0x043D`），严禁 `Transparent 0x03` 透传
 - **根因**：macOS 对标准 CVSD/mSBC 假定蓝牙控制器执行片上硬件转码并直接收发 16-bit Linear PCM；直接放行 `0x0428` 或配置 `Transparent 0x03` 会导致 UART 锁死或满幅杂音。
