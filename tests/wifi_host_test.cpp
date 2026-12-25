@@ -2733,6 +2733,19 @@ static void testQuietWatch() {
     assert(c.step(1000u + kLinkProbes * kLinkProbeMs, false, false) == LinkStep::Lost && !c.isProbe(0x7ffdu));
 }
 
+static void testSaQueryProof() {
+    opd2515_wmi::SaQueryProof p;
+    assert(!p.ask(false, true));
+    assert(!p.ask(true, false)); // no protected frames, or another query is running: later
+    assert(p.ask(true, true));
+    assert(!p.ask(true, false) && !p.ask(true, true)); // unanswered: once
+    assert(!p.ask(false, false) && p.ask(true, true)); // switched off and on
+    p.answered = true;
+    assert(!p.ask(false, true) && !p.ask(true, true)); // nothing left to find out
+    p.stop(); // an answer holds for its connection only
+    assert(!p.answered && p.ask(true, true));
+}
+
 static void testGroupKeyRetry() {
     using namespace opd2515_wmi;
     constexpr uint8_t kBoth = kGroupKeyGtk | kGroupKeyIgtk;
@@ -2784,6 +2797,7 @@ static void testGroupKeyRetry() {
 
 int main() {
     testGroupKeyRetry();
+    testSaQueryProof();
     testQuietWatch();
     testStaTraffic();
     testLinkCheck();

@@ -1322,6 +1322,23 @@ struct QuietWatch {
     }
 };
 
+// Whether the AP answered an SA Query on this connection. An AP that never did, or a firmware that keeps the answers, says
+// nothing by its silence, so only an answered connection may be ended for it. Used by the Wi-Fi worker thread only.
+struct SaQueryProof {
+    bool answered = false;
+    bool asked = false;
+
+    void stop() { *this = SaQueryProof{}; }
+    // Whether to ask now: once per connection, and once more each time the automatic reconnection is switched on.
+    // `possible`: connected with protected management frames, and no other query is running.
+    bool ask(bool wanted, bool possible) {
+        if (!wanted) asked = false;
+        if (!wanted || !possible || answered || asked) return false;
+        asked = true;
+        return true;
+    }
+};
+
 constexpr uint8_t  kGroupKeyGtk     = 1u;
 constexpr uint8_t  kGroupKeyIgtk    = 2u;
 constexpr uint32_t kGroupKeyRetries = 3u;
