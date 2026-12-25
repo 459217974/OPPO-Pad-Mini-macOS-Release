@@ -477,7 +477,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (double)scrollScale           { return opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx); }
 - (int32_t)scrollStepPx         { return _cfg.scrollStepPx; }
 - (BOOL)naturalScroll           { return _cfg.naturalScroll; }
-- (BOOL)tapToClick              { return _cfg.enableTapToClick; }
 - (BOOL)twoFingerRightClick     { return _cfg.enableTwoFingerRightClick; }
 - (BOOL)tapDrag                 { return _cfg.enableTapDrag; }
 - (BOOL)inertiaScroll           { return _cfg.enableInertiaScroll; }
@@ -564,7 +563,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)setNaturalScrollValue:(BOOL)v        { _cfg.naturalScroll = v; [self commitConfigChange]; }
-- (void)setTapToClickValue:(BOOL)v           { _cfg.enableTapToClick = v; [self commitConfigChange]; }
 - (void)setTwoFingerRightClickValue:(BOOL)v  { _cfg.enableTwoFingerRightClick = v; [self commitConfigChange]; }
 - (void)setTapDragValue:(BOOL)v              { _cfg.enableTapDrag = v; [self commitConfigChange]; }
 - (void)setInertiaScrollValue:(BOOL)v        { _cfg.enableInertiaScroll = v; [self commitConfigChange]; }
@@ -1391,7 +1389,8 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     next.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrollSpd);
 
     CFStringRef mt = (__bridge CFStringRef)kDomainMultitouch;
-    next.enableTapToClick          = readCFBoolPref(CFSTR("Clicking"), mt, YES);
+    // "Clicking" is neither read nor written. macOS stores 0 there for a trackpad that can be pressed; the panel cannot,
+    // so a tap always clicks, and the stored value stays the user's choice for real trackpads.
     next.enableTwoFingerRightClick = readCFBoolPref(CFSTR("TrackpadRightClick"), mt, YES);
     next.enableTapDrag             = readCFBoolPref(CFSTR("Dragging"), mt, YES);
     next.enableDragLock            = readCFBoolPref(CFSTR("DragLock"), mt, NO);
@@ -1465,8 +1464,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
         CFPreferencesSetValue(key, n, mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
         CFRelease(n);
     };
-    CFPreferencesSetValue(CFSTR("Clicking"), _cfg.enableTapToClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("TrackpadRightClick"), _cfg.enableTwoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("Dragging"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,

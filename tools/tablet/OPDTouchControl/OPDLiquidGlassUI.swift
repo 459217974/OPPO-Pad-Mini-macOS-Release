@@ -31,7 +31,6 @@ final class TouchControlStore: ObservableObject {
     @Published var scrollStepPx: Int32 = 22
 
     @Published var naturalScroll: Bool = true
-    @Published var tapToClick: Bool = true
     @Published var twoFingerRightClick: Bool = true
     @Published var tapDrag: Bool = true
     @Published var inertiaScroll: Bool = true
@@ -148,7 +147,6 @@ final class TouchControlStore: ObservableObject {
         scrollScale = bridge.scrollScale
         scrollStepPx = bridge.scrollStepPx
         naturalScroll = bridge.naturalScroll
-        tapToClick = bridge.tapToClick
         twoFingerRightClick = bridge.twoFingerRightClick
         tapDrag = bridge.tapDrag
         inertiaScroll = bridge.inertiaScroll

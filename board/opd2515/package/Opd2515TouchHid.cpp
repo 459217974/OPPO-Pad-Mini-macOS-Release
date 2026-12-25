@@ -2341,9 +2341,9 @@ void opd2515_touch_hid_print_gesture_status(void) {
         __atomic_load_n(&gCtrlGetCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gCtrlSetCount, __ATOMIC_RELAXED));
     sm8845_usbcon_printf(
-        "[gesture] cfg: gain=%d/%d step=%d edge=%d nat=%d tap=%d rclk=%d drag=%d dlock=%d corner=%u inert=%d 3fdrag=%d lu=%d pinch=%d\r\n",
+        "[gesture] cfg: gain=%d/%d step=%d edge=%d nat=%d rclk=%d drag=%d dlock=%d corner=%u inert=%d 3fdrag=%d lu=%d pinch=%d\r\n",
         c.gainNum, c.gainDen, c.scrollStepPx, c.edgeMarginPx,
-        c.naturalScroll ? 1 : 0, c.enableTapToClick ? 1 : 0,
+        c.naturalScroll ? 1 : 0,
         c.enableTwoFingerRightClick ? 1 : 0, c.enableTapDrag ? 1 : 0,
         c.enableDragLock ? 1 : 0, static_cast<unsigned>(c.cornerSecondaryClick),
         c.enableInertiaScroll ? 1 : 0, c.enableThreeFingerDrag ? 1 : 0,
