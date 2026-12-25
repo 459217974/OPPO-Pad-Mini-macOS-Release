@@ -34,6 +34,7 @@ FILES: dict[str, tuple[str, ...]] = {
     ".github/workflows/private-personal-build.yml": (NAME,),
     "board/opd2515/board.toml": (FIXUP, NAME),
     "board/opd2515/configs/unixnu.local.toml.example": (NAME,),
+    "board/opd2515/configs/text-fixup-places.toml": (FIXUP,),
     "board/opd2515/package/Opd2515Backlight.cpp": (ABI,),
     "board/opd2515/package/Opd2515Ethernet.cpp": (ABI,),
     "board/opd2515/package/Opd2515UsbNet.cpp": (ABI,),

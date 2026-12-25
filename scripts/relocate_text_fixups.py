@@ -16,7 +16,12 @@ Every entry ends in one of these states:
   missing    nothing matches well enough; the closest places are listed as hints, and with them the places between
              the neighbouring entries that hold the same original instructions
 A fourth state, placed, marks an entry whose place a person gave after reading both disassemblies: with
---place NAME+OLD=NEW, or in board/opd2515/configs/text-fixup-places.toml under the target build.
+--place NAME+OLD=NEW, or in board/opd2515/configs/text-fixup-places.toml under the source and target build. The same
+form confirms a branch destination, or what a replaced instruction reaches.
+
+Besides differing instructions, `review` names code that the source build holds more than once (the match may be the
+other copy), an address or branch destination read from such an uncertain place, and a replaced call or address load
+that reaches something else, or cannot be shown to reach the same thing.
 
 A match proves that the code is the same, not that the fixup still has the wanted effect on the device.
 
@@ -55,6 +60,7 @@ RUN = 3               # consecutive position-independent instructions used as a 
 MAX_KEY_HITS = 4000   # a key that occurs more often than this says nothing about the place
 NEAR = 0x1000         # slack around the position the neighbouring entries predict
 XREF_REACH = 0x400000  # bytes searched on each side for another reference to the same address
+PAIR_REACH = 8        # instructions after an adrp in which its low 12 bits are looked for
 FIXUP_MAX_BYTES = 16  # CS_TEXT_FIXUP_BYTES of the kernel's parser
 KERNEL_PAGE = 0x4000
 
@@ -96,6 +102,17 @@ class Fixup:
         if len(f.original) > FIXUP_MAX_BYTES or len(f.original) % 4 or f.offset % 4:
             raise InputError(f"text fixup {text!r} is not 1 to 4 aligned instructions")
         return f
+
+    def confirmable(self) -> set[int]:
+        """The file offsets a person may give a place for: the entry's instructions and where its branches go."""
+        out = set()
+        for data in (self.original, self.replacement):
+            for i, (w,) in enumerate(struct.iter_unpack("<I", data)):
+                at = self.offset + 4 * i
+                out.add(at)
+                if pcrel_kind(w) in ("b", "b14", "b19"):
+                    out.add(pcrel_dest(w, at))       # source and destination share a region, so offsets work as addresses
+        return out
 
     def format(self) -> str:
         return f"{self.name},{self.offset:x},{self.original.hex()},{self.replacement.hex()}"
@@ -361,32 +378,70 @@ class Match:
     runner_up: int = 0
     hints: list[tuple[int, int]] = field(default_factory=list)
     near: list[int] = field(default_factory=list)
+    twins: int = 0                   # other places of the source build that hold the same code
+
+    def doubt(self) -> str:
+        """Why a unique match is not proof of the place; empty when it is."""
+        why = []
+        if self.score[0] < self.score[1]:
+            why.append(f"{self.score[1] - self.score[0]} of {self.score[1]} surrounding instructions differ")
+        if self.twins:
+            why.append(f"the source build holds the same code at {self.twins} other place{'s' * (self.twins > 1)}")
+        return "; ".join(why)
 
 
 class Relocator:
-    def __init__(self, src: Image, dst: Image):
+    def __init__(self, src: Image, dst: Image, confirmed: dict[int, int] | None = None):
+        """`confirmed` maps source offsets to the target offsets a person gave for them."""
         self.src, self.dst = src, dst
+        self.confirmed = confirmed or {}
         self._keys: dict[bytes, list[int] | None] = {}
         self._cache: dict[tuple[int, int], Match] = {}
 
     def _find_key(self, key: bytes) -> list[int] | None:
         """Aligned executable offsets of `key` in the target, or None when it is too common to help."""
-        if key in self._keys:
-            return self._keys[key]
+        if key not in self._keys:
+            self._keys[key] = self._search(self.dst, key)
+        return self._keys[key]
+
+    @staticmethod
+    def _search(image: Image, key: bytes) -> list[int] | None:
         hits: list[int] | None = []
-        for r in self.dst.regions:
-            at, end = self.dst.data.find(key, r.file_start, r.file_start + r.size), r.file_start + r.size
+        for r in image.regions:
+            at, end = image.data.find(key, r.file_start, r.file_start + r.size), r.file_start + r.size
             while at >= 0 and hits is not None:
                 if at % 4 == 0:
                     hits.append(at)
                     if len(hits) > MAX_KEY_HITS:
                         hits = None
                         break
-                at = self.dst.data.find(key, at + 1, end)
+                at = image.data.find(key, at + 1, end)
             if hits is None:
                 break
-        self._keys[key] = hits
         return hits
+
+    def _twins(self, start: int, want: list[tuple[int, bool]], keys: list[int]) -> int:
+        """How many other source offsets hold the code `want` of source offset `start`.
+
+        `keys` are the indexes of the search keys in `want`. Every copy holds all of them, so one search is enough; the
+        key with the fewest target hits is tried first. A window whose keys are all too common counts as copied.
+        """
+        def key(i: int) -> bytes:
+            return struct.pack(f"<{RUN}I", *(w for w, _ in want[i:i + RUN]))
+        for i in sorted(keys, key=lambda i: len(self._find_key(key(i)) or range(MAX_KEY_HITS + 1))):
+            hits = self._search(self.src, key(i))
+            if hits is None:
+                continue
+            count = 0
+            for at in (h - 4 * i for h in hits):
+                r = self.src.region_at(at) if at >= 0 else None
+                if at == start or r is None or at + 4 * len(want) > r.file_start + r.size:
+                    continue
+                words = self.src.words(at, len(want))
+                if all(masked or w == x for (w, masked), x in zip(want, words)) and self.src.context(at, len(want)) == want:
+                    count += 1
+            return count
+        return 1
 
     def locate(self, off: int, count: int) -> Match:
         """The target offset of the `count` instructions at source offset `off`."""
@@ -401,9 +456,8 @@ class Relocator:
         want = self.src.context(off - 4 * before, total)
 
         votes: Counter[int] = Counter()
-        for i in range(total - RUN + 1):
-            if any(masked for _, masked in want[i:i + RUN]):
-                continue
+        keys = [i for i in range(total - RUN + 1) if not any(masked for _, masked in want[i:i + RUN])]
+        for i in keys:
             for hit in self._find_key(struct.pack(f"<{RUN}I", *(w for w, _ in want[i:i + RUN]))) or ():
                 votes[hit - 4 * i] += 1
 
@@ -416,6 +470,8 @@ class Relocator:
             scored.append((sum(a == b for a, b in zip(want, have)), start + 4 * before))
         scored.sort(key=lambda s: (-s[0], s[1]))
         m = self._judge(scored, total)
+        if m.state == "unique":
+            m.twins = self._twins(off - 4 * before, want, keys)
         self._cache[off, count] = m
         return m
 
@@ -470,7 +526,7 @@ class Relocator:
             if kind == "adrp":
                 if pcrel_dest(w, self.src.va(at)) != dest & ~0xFFF:
                     continue
-                pair = adrp_pair(words[i:i + 9])
+                pair = adrp_pair(words[i:i + PAIR_REACH + 1])
                 if pair is None:
                     continue
                 d = (dest & ~0xFFF) + pair[1]
@@ -478,41 +534,110 @@ class Relocator:
                 found.append(at)
         return sorted(found, key=lambda a: abs(a - around))
 
-    def map_address(self, dest: int, around: int, kinds: tuple[str, ...]) -> tuple[int | None, str]:
-        """The target address of source address `dest`, read from relocated references; and the reason when unknown."""
-        seen: Counter[int] = Counter()
-        for at in self._references(dest, around, kinds)[:12]:
+    def map_address(self, dest: int, around: int, kinds: tuple[str, ...], skip: range = range(0)) -> tuple[int | None, str]:
+        """The target address of source address `dest`, read from relocated references outside `skip`.
+
+        The second value is the reason when the address is unknown, or what a person has to check when it was read only
+        from references whose own place is in doubt.
+        """
+        sure: Counter[int] = Counter()
+        weak: dict[int, str] = {}
+        for at in [a for a in self._references(dest, around, kinds) if a not in skip][:12]:
             m = self.locate(at, 1)
-            if m.state != "unique":
+            if m.state != "unique" or pcrel_kind(self.dst.words(m.offset, 1)[0]) not in kinds:
                 continue
-            w = self.dst.words(m.offset, 1)[0]
-            new = pcrel_dest(w, self.dst.va(m.offset))
-            if pcrel_kind(w) == "adrp":
-                r = self.dst.region_at(m.offset)
-                left = min(9, (r.file_start + r.size - m.offset) // 4)
-                pair = adrp_pair(self.dst.words(m.offset, left))
-                if pair is None:
-                    continue
-                new += pair[1]
-            seen[new] += 1
-            if sum(seen.values()) == 3:
+            formed = formed_address(self.dst, m.offset)
+            if formed is None:
+                continue
+            new = formed[0]
+            if m.doubt():
+                weak.setdefault(new, f"address taken from the reference at {at:#x}, where {m.doubt()}")
+                continue
+            sure[new] += 1
+            if sum(sure.values()) == 3:
                 break
+        seen = sure or weak
         if not seen:
             return None, f"no relocatable reference to {dest:#x}"
         if len(seen) > 1:
             return None, f"references to {dest:#x} disagree in the target"
-        return next(iter(seen)), ""
+        new = next(iter(seen))
+        return new, "" if sure else weak[new]
 
-    def map_code(self, dest: int, moved: int) -> tuple[int | None, str]:
-        """The target address of a branch destination inside the same function."""
+    def map_code(self, dest: int, moved: int | None = None) -> tuple[int | None, str]:
+        """The target address of code in this file; `moved` is the distance the entry that branches there has moved."""
         off = self.src.offset(dest)
         if off is None:
             return None, f"branch destination {dest:#x} is outside this file"
+        if off in self.confirmed:
+            return self.dst.va(self.confirmed[off]), ""
         m = self.locate(off, 1)
         if m.state != "unique":
             return None, f"branch destination {off:#x} is {m.state} in the target"
-        note = "" if m.offset - off == moved else f"branch destination moved by {m.offset - off:#x}, the entry by {moved:#x}"
-        return self.dst.va(m.offset), note
+        notes = [f"at the branch destination {off:#x}, {m.doubt()}"] if m.doubt() else []
+        if moved is not None and m.offset - off != moved:
+            notes.append(f"branch destination moved by {m.offset - off:#x}, the entry by {moved:#x}")
+        return self.dst.va(m.offset), "; ".join(notes)
+
+    def same_destination(self, off: int, new: int, skip: range) -> str:
+        """Whether the instructions at source `off` and target `new`, equal but for their distance, reach the same thing.
+
+        Returns what a person has to check; empty when another reference, the code at the destination, an equal
+        constant or a person's own reading confirms it.
+        """
+        old_at, new_at = formed_address(self.src, off), formed_address(self.dst, new)
+        reasons = []
+        if old_at is None or new_at is None:
+            reasons.append("the address the instruction to replace reaches cannot be read")
+        else:
+            kind = pcrel_kind(self.src.words(off, 1)[0])
+            kinds = {"bl": ("bl", "b"), "b": ("bl", "b"), "adr": ("adr",), "literal": ("literal",)}.get(kind, ("adrp",))
+            ways = [lambda: self.map_address(old_at[0], off, kinds, skip)]
+            if kind in ("b", "bl"):
+                ways.append(lambda: self.map_code(old_at[0]))
+            elif (value := loaded_constant(self.src, *old_at)) is not None and value == loaded_constant(self.dst, *new_at):
+                return ""
+            for way in ways:
+                expected, why = way()
+                if expected == new_at[0]:
+                    return ""
+                if expected is not None and not why:
+                    return "the instruction to replace reaches another address than in the source"
+                reasons.append(why)
+        return "" if self.confirmed.get(off) == new else "cannot confirm what the instruction to replace reaches: " + "; ".join(reasons)
+
+
+def formed_address(image: Image, off: int) -> tuple[int, int] | None:
+    """(address, offset of the instruction that completes it) for the instruction at `off`: a branch, adr or literal load,
+    an adrp with its add or load/store, or such an add or load/store."""
+    r = image.region_at(off)
+    word = image.words(off, 1)[0]
+    kind = pcrel_kind(word)
+    if kind is not None and kind != "adrp":
+        return pcrel_dest(word, image.va(off)), off
+    end = r.file_start + r.size
+    starts = [off] if kind == "adrp" else range(off - 4, max(r.file_start, off - 4 * PAIR_REACH) - 4, -4)
+    for at in starts:
+        if at < r.file_start:
+            break
+        w = image.words(at, 1)[0]
+        if pcrel_kind(w) != "adrp" or kind is None and w & 31 != word >> 5 & 31:
+            continue
+        pair = adrp_pair(image.words(at, min(PAIR_REACH + 1, (end - at) // 4)))
+        if pair is None or kind is None and at + 4 * pair[0] != off:
+            return None
+        return pcrel_dest(w, image.va(at)) + pair[1], at + 4 * pair[0]
+    return None
+
+
+def loaded_constant(image: Image, address: int, off: int) -> bytes | None:
+    """The bytes the load at `off` reads from `address`, when they lie in an executable region and so never change."""
+    w = image.words(off, 1)[0]
+    is_load = w >> 22 & 1 or not w >> 26 & 1 and w >> 23 & 1
+    at = image.offset(address)
+    if not is_mem_uimm(w) or not is_load or at is None or image.region_at(at + (1 << mem_scale(w)) - 1) is None:
+        return None
+    return image.data[at:at + (1 << mem_scale(w))]
 
 
 def adrp_pair(words: list[int]) -> tuple[int, int] | None:
@@ -556,8 +681,8 @@ def relocate(rel: Relocator, f: Fixup, place: int | None = None) -> Result:
     res = Result(f, m)
     if m.offset is None:
         return res
-    if m.state != "placed" and m.score[0] < m.score[1]:
-        res.review.append(f"{m.score[1] - m.score[0]} of {m.score[1]} surrounding instructions differ")
+    if m.state != "placed" and m.doubt():
+        res.review.append(m.doubt())
     if m.offset % KERNEL_PAGE + 4 * count > KERNEL_PAGE:
         res.review.append("crosses a 16 KiB page, which the kernel rejects")
 
@@ -567,6 +692,13 @@ def relocate(rel: Relocator, f: Fixup, place: int | None = None) -> Result:
     was, has = rel.src.context(f.offset, count), rel.dst.context(m.offset, count)
     if any(was[i] != has[i] for i in range(count) if repl[i] != old[i]):
         res.review.append("the instructions to replace differ")
+    else:
+        skip = range(f.offset, f.offset + 4 * count)
+        for i in range(count):
+            if repl[i] != old[i] and was[i][1]:
+                why = rel.same_destination(f.offset + 4 * i, m.offset + 4 * i, skip)
+                if why:
+                    res.review.append(f"instruction {i}: {why}")
 
     def block(i: int, why: str) -> None:
         res.review.append(f"instruction {i}: {why}")
@@ -581,7 +713,11 @@ def relocate(rel: Relocator, f: Fixup, place: int | None = None) -> Result:
         kind = pcrel_kind(w)
         pair = adrp_pair(repl[i:]) if kind == "adrp" else None
         if i in completed:
-            out[i] = with_lo12(w, completed[i])
+            try:
+                out[i] = with_lo12(w, completed[i])
+            except ValueError as e:
+                block(i, str(e))
+                continue
         elif w == old[i] and (pair is None or repl[i:i + pair[0] + 1] == old[i:i + pair[0] + 1]):
             out[i] = now[i]              # an instruction the entry keeps is the one the target has
         elif kind is None:
@@ -637,9 +773,9 @@ def add_neighbour_hints(rel: Relocator, results: list[Result]) -> None:
 def relocate_all(fixups: list[Fixup], source, target, places: dict[tuple[str, int], int] | None = None) -> list[Result]:
     """`source` and `target` map a file name to its path; `places` holds the places a person gave."""
     places = places or {}
-    unknown = set(places) - {(f.name, f.offset) for f in fixups}
+    unknown = set(places) - {(f.name, o) for f in fixups for o in f.confirmable()}
     if unknown:
-        raise InputError("a place is given for no entry: " + ", ".join(f"{n}+{o:x}" for n, o in sorted(unknown)))
+        raise InputError("a place is given for no entry and no branch destination: " + ", ".join(f"{n}+{o:x}" for n, o in sorted(unknown)))
     results: dict[int, Result] = {}
     for name in dict.fromkeys(f.name for f in fixups):
         mine = [(i, f) for i, f in enumerate(fixups) if f.name == name]
@@ -647,7 +783,7 @@ def relocate_all(fixups: list[Fixup], source, target, places: dict[tuple[str, in
         first = mine[0][1].offset
         src = Image.load(src_path, slice_of=first)
         arch = next((a for a, o, z in Image.fat_slices(src.data) if o <= first < o + z), None)
-        rel = Relocator(src, Image.load(dst_path, arch=arch))
+        rel = Relocator(src, Image.load(dst_path, arch=arch), {o: new for (n, o), new in places.items() if n == name})
         for i, f in mine:
             results[i] = relocate(rel, f, places.get((f.name, f.offset)))
         add_neighbour_hints(rel, [results[i] for i, _ in mine])
@@ -735,8 +871,9 @@ def draft_profile(text: str, source_build: str, target_build: str) -> str:
             + "\n".join(out) + "\n")
 
 
-def load_places(path: Path, build: str | None, extra: list[str]) -> dict[tuple[str, int], int]:
-    given = dict(tomllib.loads(path.read_text()).get(build, {})) if build and path.is_file() else {}
+def load_places(path: Path, source_build: str, target_build: str | None, extra: list[str]) -> dict[tuple[str, int], int]:
+    """The places confirmed for this pair of builds; those of another source build have offsets of other files."""
+    given = dict(tomllib.loads(path.read_text()).get(source_build, {}).get(target_build, {})) if path.is_file() else {}
     for v in extra:
         key, _, new = v.partition("=")
         given[key] = new
@@ -768,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--source-file", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--target-file", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--place", action="append", default=[], metavar="NAME+OLD=NEW", help="a place a person confirmed; hex offsets")
-    ap.add_argument("--places", type=Path, default=PLACES_TOML, help="confirmed places per target build")
+    ap.add_argument("--places", type=Path, default=PLACES_TOML, help="confirmed places per source and target build")
     ap.add_argument("--target-build", help="defaults to the ProductBuildVersion of the target root")
     ap.add_argument("--report", type=Path, help="write the JSON report here")
     ap.add_argument("--draft-dir", type=Path, help="write board.<build>.toml, and profile.<build>.toml with --os-profile")
@@ -788,7 +925,7 @@ def main(argv: list[str] | None = None) -> int:
         src_files, dst_files = _pairs(args.source_file), _pairs(args.target_file)
         results = relocate_all(fixups, lambda n: find_file(args.source_root, n, src_files),
                                lambda n: find_file(args.target_root, n, dst_files),
-                               load_places(args.places, target_build, args.place))
+                               load_places(args.places, source_build, target_build, args.place))
         rep = report(results, source_build, target_build)
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)

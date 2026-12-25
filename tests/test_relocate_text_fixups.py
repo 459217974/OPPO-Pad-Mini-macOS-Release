@@ -120,6 +120,14 @@ class LocateTests(Case):
         self.assertIsNone(res.new)
         self.assertEqual([o for o, _ in res.match.hints], [TEXT + 400, TEXT + 4 * 360])
 
+    def test_code_the_source_holds_twice_needs_a_person(self) -> None:
+        old = body(1, 200) + body(2, 60) + body(1, 200)
+        new = body(3, 200) + body(2, 60) + body(1, 200)             # the entry's own copy was recompiled, the other was not
+        res = rtf.relocate(self.images(old, new), self.fixup(old, 100, [NOP]))
+        self.assertEqual((res.match.state, res.match.score), ("unique", (97, 97)))
+        self.assertFalse(res.clean)
+        self.assertEqual(res.review, ["the source build holds the same code at 1 other place"])
+
     def test_absent_code_is_missing(self) -> None:
         old = body(1, 200)
         res = rtf.relocate(self.images(old, body(9, 300)), self.fixup(old, 100, [NOP]))
@@ -170,16 +178,17 @@ class LocateTests(Case):
 
 
 class ReencodeTests(Case):
-    """Two functions reach the same targets; the entry in the first is encoded from the second."""
+    """The entry in the first function is encoded from the second; the third reaches what the first does."""
 
     def build(self, shift: int, va: int, moved: int) -> list[int]:
-        words = body(20 + shift, shift) + body(1, 600)
+        words = body(20 + shift, shift) + body(1, 800)
         def pc(i: int) -> int:
             return va + 4 * i
         a, b = shift + 100, shift + 400
-        words[a] = bl(pc(a), va + 0x7000000 + moved)
-        words[a + 1] = adrp(pc(a + 1), va + 0x30000 + moved, 1)
-        words[a + 2] = add(1, 0x10)
+        for i in (a, shift + 600):
+            words[i] = bl(pc(i), va + 0x7000000 + moved)
+            words[i + 1] = adrp(pc(i + 1), va + 0x30000 + moved, 1)
+            words[i + 2] = add(1, 0x10)
         words[b] = bl(pc(b), va + 0x7100000 + moved)
         words[b + 1] = adrp(pc(b + 1), va + 0x50000 + moved, 1)
         words[b + 2] = add(1, (0x20 + moved) & 0xFFF)
@@ -196,6 +205,72 @@ class ReencodeTests(Case):
         self.assertEqual(rtf.pcrel_dest(w[0], at), NEW_VA + 0x7100000 + 0x3458)
         self.assertEqual(rtf.pcrel_dest(w[1], at + 4) + (w[2] >> 10 & 0xFFF), NEW_VA + 0x50000 + 0x3458 + 0x20)
         self.assertEqual(res.new.original, struct.pack("<3I", *new[133:136]))
+
+    def new_call(self, old: list[int], new: list[int]) -> rtf.Result:
+        return rtf.relocate(self.images(old, new), self.fixup(old, 100, [bl(OLD_VA + 400, OLD_VA + 0x7100000)]))
+
+    def test_an_address_from_a_changed_reference_needs_a_person(self) -> None:
+        old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458)
+        new[443:449] = body(8, 6)
+        new[433] = bl(NEW_VA + 4 * 433, NEW_VA + 0x7200000)         # the only reference calls another function now
+        res = self.new_call(old, new)
+        self.assertFalse(res.clean)
+        self.assertRegex(" ".join(res.review), "address taken from the reference at 0x4640, where 6 of 97")
+
+    def test_an_address_from_code_the_source_holds_twice_needs_a_person(self) -> None:
+        old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458)
+        copy = old[340:460]
+        copy[60] = bl(OLD_VA + 4 * 860, OLD_VA + 0x7300000)         # the same code around a call of another function
+        res = self.new_call(old + copy, new)
+        self.assertFalse(res.clean)
+        self.assertRegex(" ".join(res.review), "address taken from the reference .* 1 other place")
+
+    def test_a_reference_that_is_no_longer_a_call_is_skipped(self) -> None:
+        old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458)
+        new[433] = 0x52800009
+        res = self.new_call(old, new)
+        self.assertEqual((res.match.state, res.new), ("unique", None))
+        self.assertRegex(" ".join(res.review), "no relocatable reference")
+
+    def test_a_replaced_call_must_reach_the_same_function(self) -> None:
+        old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458)
+        f = self.fixup(old, 100, [NOP])
+        self.assertTrue(rtf.relocate(self.images(old, new), f).clean)
+        new[133] = bl(NEW_VA + 4 * 133, NEW_VA + 0x7200000)
+        for place in (None, TEXT + 4 * 133):
+            with self.subTest(place=place):
+                res = rtf.relocate(self.images(old, new), f, place)
+                self.assertEqual(res.review, ["instruction 0: the instruction to replace reaches another address than in the source"])
+
+    def test_a_replaced_call_without_another_reference(self) -> None:
+        old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458)
+        res = rtf.relocate(self.images(old, new), self.fixup(old, 400, [NOP]))
+        self.assertRegex(res.review[0], "cannot confirm what the instruction to replace reaches")
+        for dest, clean in ((200, True), (210, False)):             # inside the file, the called code itself decides
+            with self.subTest(dest=dest):
+                old[400], new[433] = bl(OLD_VA + 1600, OLD_VA + 800), bl(NEW_VA + 4 * 433, NEW_VA + 4 * (33 + dest))
+                self.assertEqual(rtf.relocate(self.images(old, new), self.fixup(old, 400, [NOP])).clean, clean)
+
+    def test_a_replaced_load_of_a_constant(self) -> None:
+        old, new = body(1, 400), body(2, 33) + body(1, 400)
+        ldr = 0xFD400000 | 1 << 5                                   # ldr d0, [x1, #0]
+        for words, va, shift in ((old, OLD_VA, 0), (new, NEW_VA, 33)):
+            words[shift + 100] = adrp(va + 4 * (shift + 100), va, 1)
+            words[shift + 101] = rtf.with_lo12(ldr, 8 * ((shift + 301) // 2))
+        words = old[300:302]
+        new[334:336] = words
+        res = rtf.relocate(self.images(old, new), self.fixup(old, 100, [NOP, NOP]))
+        self.assertTrue(res.clean, res.review)
+        new[335] ^= 0x20
+        res = rtf.relocate(self.images(old, new), self.fixup(old, 100, [NOP, NOP]))
+        self.assertEqual(len(res.review), 2)
+
+    def test_an_address_that_does_not_fit_the_access_blocks_the_entry(self) -> None:
+        old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458 + 4)
+        ldr = rtf.with_lo12(0xF9400021, 0x20)                       # ldr x1, [x1, #0x20]
+        res = rtf.relocate(self.images(old, new), self.fixup(old, 101, [adrp(OLD_VA + 404, OLD_VA + 0x50000, 1), ldr]))
+        self.assertIsNone(res.new)
+        self.assertRegex(" ".join(res.review), "not aligned for this access")
 
     def test_a_kept_instruction_comes_from_the_target(self) -> None:
         old, new = self.build(0, OLD_VA, 0), self.build(33, NEW_VA, 0x3458)
@@ -217,6 +292,17 @@ class ReencodeTests(Case):
         w, = struct.unpack("<I", res.new.replacement)
         self.assertEqual(rtf.pcrel_dest(w, NEW_VA + 4 * 110), NEW_VA + 4 * 414)
         self.assertRegex(res.review[0], "branch destination moved by")
+
+    def test_a_branch_to_changed_code_needs_a_person(self) -> None:
+        old = body(1, 600)
+        new = body(2, 10) + old[:410] + body(3, 4) + old[414:]
+        branch = rtf.pcrel_encode(0x14000000, OLD_VA + 400, OLD_VA + 4 * 400)
+        f = self.fixup(old, 100, [branch])
+        rel = self.images(old, new)
+        res = rtf.relocate(rel, f)
+        self.assertEqual(res.review, ["instruction 0: at the branch destination 0x4640, 4 of 97 surrounding instructions differ"])
+        res, = rtf.relocate_all([f], lambda n: rel.src.path, lambda n: rel.dst.path, {("f", TEXT + 1600): TEXT + 1640})
+        self.assertTrue(res.clean, res.review)
 
 
 class FileTests(Case):
@@ -283,18 +369,36 @@ class FileTests(Case):
 
 
 class BoardTests(unittest.TestCase):
+    def check_places(self, board: dict) -> int:
+        """Every place for the build `board` describes belongs to one of its entries; returns how many there are."""
+        fixups = [rtf.Fixup.parse(t) for t in board["payload"]["text_fixups"]]
+        known = {(f.name, o) for f in fixups for o in f.confirmable()}
+        source = board["board"]["os_profile"].rsplit("-", 1)[-1]
+        count = 0
+        for target in tomllib.loads(rtf.PLACES_TOML.read_text()).get(source, {}):
+            places = rtf.load_places(rtf.PLACES_TOML, source, target, [])
+            self.assertLessEqual(set(places), known, f"{source} to {target}: a place for an entry board.toml does not have")
+            count += len(places)
+        return count
+
     def test_board_entries_and_confirmed_places(self) -> None:
         board = tomllib.loads(rtf.BOARD_TOML.read_text())
-        fixups = [rtf.Fixup.parse(t) for t in board["payload"]["text_fixups"]]
-        self.assertEqual([f.format() for f in fixups], board["payload"]["text_fixups"])
-        known = {(f.name, f.offset) for f in fixups}
+        listed = board["payload"]["text_fixups"]
+        self.assertEqual([rtf.Fixup.parse(t).format() for t in listed], listed)
+        self.check_places(board)
+
+    def test_every_place_is_an_instruction_offset(self) -> None:
         text = rtf.PLACES_TOML.read_text()
-        for build in tomllib.loads(text):
-            places = rtf.load_places(rtf.PLACES_TOML, build, [])
-            self.assertTrue(places)
-            self.assertLessEqual(set(places), known, f"{build}: a place for an entry board.toml does not have")
-            self.assertTrue(all(o % 4 == 0 for o in places.values()))
+        for source, targets in tomllib.loads(text).items():
+            for target in targets:
+                places = rtf.load_places(rtf.PLACES_TOML, source, target, [])
+                self.assertTrue(places)
+                self.assertTrue(all(old % 4 == new % 4 == 0 for (_, old), new in places.items()))
         self.assertIsNone(re.search(r"[0-9a-f]{8}\"", text), "offsets only, no instructions")
+
+    def test_places_of_another_source_build_do_not_apply(self) -> None:
+        board = {"board": {"os_profile": "macos-1.0-10A2"}, "payload": {"text_fixups": ["tool,4190,1f2003d5,1f2003d5"]}}
+        self.assertEqual(self.check_places(board), 0)
 
 
 if __name__ == "__main__":
