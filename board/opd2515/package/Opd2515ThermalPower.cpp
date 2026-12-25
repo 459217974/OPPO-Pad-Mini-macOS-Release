@@ -99,6 +99,7 @@ bool opd2515_lpm_clk_wants_usb(void);
 void opd2515_lpm_clk_usb_halted(bool halted);
 void opd2515_sys_sleep_set(int (*sleep)(void));
 bool opd2515_sys_sleep_enabled(void);
+bool opd2515_sys_asleep(void);
 void opd2515_sys_sleep_set_dark(bool dark);
 void opd2515_buttons_note_system_wake(void);
 bool opd2515_audio_system_sleep(int sleep);
@@ -223,7 +224,12 @@ static bool tsensEnsureMapped() {
 
 __attribute__((noinline))
 static void tsensReadAll() {
-    if (!tsensEnsureMapped()) return;
+    if (!tsensEnsureMapped()) {
+        for (uint32_t c = 0; c < kTsensCtrlCount; ++c)
+            for (uint32_t i = 0; i < kTsensMaxSensors; ++i) gTsens.grid[c][i] = kTsensInvalidDeciC;
+        tsensSummarize(gTsens.grid, &gTsens.last);   // no temperature, instead of 0 C
+        return;
+    }
     for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
         volatile uint8_t *base = gTsens.va[c];
         const uint32_t n = kTsensCtrls[c].numSensors;
@@ -261,6 +267,8 @@ constexpr uint64_t kKnownFcDb[kScmiMaxDomains]   = { 0x1998011cULL, 0x1a98011cUL
 
 struct ScmiDomainState {
     bool                discovered;
+    bool                attrRead;
+    bool                levelsWhole;
     ScmiPerfDomainAttr  attr;
     uint32_t            numLevels;
     uint32_t            topSustainedIdx;
@@ -370,21 +378,14 @@ static void scmiProbeDomainLocked(uint32_t d) {
     uint32_t in[2] = { d, 0u };
 
     if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDomAttr, in, 1u, &nw) == 0) {
-        (void)scmiParseDomainAttr(gScmi.outBuf, nw, &ds.attr);
+        ds.attrRead = scmiParseDomainAttr(gScmi.outBuf, nw, &ds.attr);
     }
 
-    ds.numLevels = 0u;
-    uint32_t idx = 0u;
-    for (uint32_t iter = 0; iter < 32u; ++iter) {
+    ds.levelsWhole = scmiReadLevels(gScmi.outBuf, [&](uint32_t first) {
         in[0] = d;
-        in[1] = idx;
-        if (scmiXferLocked(kScmiProtoPerf, kScmiMsgDescLevels, in, 2u, &nw) != 0) break;
-        ScmiDescribeLevelsBatch b = {};
-        if (!scmiParseDescribeLevels(gScmi.outBuf, nw, gScmi.perfVer, ds.attr.indexingMode,
-                                     ds.levels, &ds.numLevels, kScmiMaxLevels, &b)) break;
-        if (b.numReturned == 0u || b.numRemaining == 0u) break;
-        idx += b.numReturned;
-    }
+        in[1] = first;
+        return scmiXferLocked(kScmiProtoPerf, kScmiMsgDescLevels, in, 2u, &nw) == 0 ? nw : 0u;
+    }, gScmi.perfVer, ds.attr.indexingMode, ds.levels, &ds.numLevels, kScmiMaxLevels);
 
     // Identify highest sustained (non-boost) level index
     ds.topSustainedIdx = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
@@ -464,6 +465,26 @@ static bool scmiProbeReadOnly() {
     return ok;
 }
 
+// Forgets a probe that a lost reply left incomplete, so that the next caller probes again. Returns whether it did.
+__attribute__((noinline))
+static bool scmiForgetIncomplete() {
+    if (!gScmi.lock) return true;
+    IOLockLock(gScmi.lock);
+    ScmiDomainParts parts[kScmiMaxDomains];
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+        const ScmiDomainState &ds = gScmi.dom[d];
+        parts[d] = { ds.attrRead, ds.levelsWhole, ds.fcTrusted };
+    }
+    const bool again = scmiNeedsReprobe(gScmi.ok, parts);
+    if (again) {
+        gScmi.ok = false;
+        bzero(gScmi.dom, sizeof(gScmi.dom));
+        gScmi.probed = false;
+    }
+    IOLockUnlock(gScmi.lock);
+    return again;
+}
+
 // FastChannel 32-bit ISV=1 level write (strictly verified pdp0/pdp1 TX addresses only; NEVER touches RX!)
 __attribute__((noinline))
 static bool scmiFastSet(uint32_t d, uint32_t idx) {
@@ -525,12 +546,22 @@ struct Stage7GovState {
     CpuGovConfig           cfg[kScmiMaxDomains];
     CpuGovDomainState      dom[kScmiMaxDomains];
     BgCapState             bgCapSt;     // mutated solely by govTickBgCap on gov thread
+    DarkBusy               darkBusy[kScmiMaxDomains]; // gov thread only
+    ThermalBlind           blind;                     // gov thread only
+    uint8_t                blindWas;
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
-    uint32_t               ticks;
+    GovTicks               ticks;
+    bool                   onGrid;     // the last wait was one of the pollers' grid
 };
 
 static Stage7GovState gGov = {};
+
+// kern.opd2515.dark_busy_boost: 1 = higher clocks for work that goes on with the screen off.
+extern "C" { volatile uint32_t opd2515_dark_busy_boost = 0u; }
+// kern.opd2515.thermal_blind: see blindAction().
+extern "C" { volatile uint32_t opd2515_thermal_blind = 0u; }
+extern "C" { volatile uint32_t opd2515_thermal_blind_seen = 0u; }
 
 // ============================================================================
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
@@ -953,7 +984,8 @@ static void govInitDomains() {
     __atomic_store_n(&gGov.lastOledNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
     gGov.lastIopmWarn      = -1;
     gGov.report            = {};
-    gGov.ticks          = 0u;
+    gGov.ticks          = {};
+    gGov.onGrid         = false;
 
     const unsigned ncpu = ml_get_cpu_count();
     for (unsigned c = 0; c < ncpu && c < 8u; ++c) {
@@ -978,13 +1010,46 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// The battery is asked only when the die says that it is freezing.
+__attribute__((noinline))
+static bool dieUnseenNow(int32_t hottestDieDeciC) {
+    if (hottestDieDeciC > 0) return false;
+    Opd2515BatteryTelemetry bt = {};
+    opd2515_battery_get_telemetry(&bt);
+    return dieUnseen(hottestDieDeciC, bt.valid && bt.tempValid, bt.batCentiC);
+}
+
+// What to do when the die has no temperature, as a ThermalBlind level.
+__attribute__((noinline))
+static uint8_t govTickBlind(int32_t hottestDieDeciC, uint32_t tickMs) {
+    const bool asleep = opd2515_lpm_is_sleeping() || opd2515_sys_asleep();
+    const uint32_t mode = __atomic_load_n(&opd2515_thermal_blind, __ATOMIC_ACQUIRE);
+    const uint8_t level = gGov.blind.step(dieUnseenNow(hottestDieDeciC), asleep, tickMs, mode >= 2u);
+    if (level != gGov.blindWas) {
+        gGov.blindWas = level;
+        __atomic_store_n(&opd2515_thermal_blind_seen, gGov.blind.episodes, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[thermal] die temperature %s (%u ms, #%u, mode %u)\r\n",
+                             level == ThermalBlind::kSees ? "is back" : "MISSING", gGov.blind.ms, gGov.blind.episodes, mode);
+    }
+    return blindAction(level, mode);
+}
+
+// Whole ms since the last tick, rounded.
+static uint32_t tickSpanMs(uint64_t spanAbs) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(spanAbs, &ns);
+    const uint64_t ms = (ns + 500000ULL) / 1000000ULL;
+    return ms < 60000ULL ? static_cast<uint32_t>(ms) : 60000u;
+}
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
     const uint64_t spanAbs = (nowAbs > gGov.lastAbs) ? (nowAbs - gGov.lastAbs) : 1ULL;
+    const uint32_t tickMs = tickSpanMs(spanAbs);
     gGov.lastAbs = nowAbs;
     const uint64_t ms = nowMs();
-    gGov.ticks++;
+    gGov.ticks.step(gGov.onGrid, tickMs);
 
     // 1. Sample per-CPU busy (per-mille) via recount_processor_usage helper: cpu0..5 -> dom0, cpu6..7 -> dom1
     uint32_t busiest[kScmiMaxDomains] = { 0u, 0u };
@@ -1024,23 +1089,30 @@ static void govTickOnce() {
         __atomic_store_n(&gGov.diePressure, 0u, __ATOMIC_RELEASE);
     }
     const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
-    const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
+    const bool isBase100ms = gGov.ticks.base;
     const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
+    uint8_t blindNow = ThermalBlind::kSees;
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
 
     if (thermOn) {
+        blindNow = govTickBlind(ts.overallMaxDeciC, tickMs);
+        if (blindNow == ThermalBlind::kOff) {
+            govHandleEmergencyShutdown(3u, ts.overallMaxDeciC, 0);
+            return;
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-            gGov.tcap[d].step20ms(domTemp[d], isBase100ms || profileSwitched, ms,
+            if (blindNow != ThermalBlind::kSees) gGov.tcap[d].capIdx = 0u; // rises again by one step a second
+            gGov.tcap[d].step20ms(groupTempDeciC(domTemp[d], ts.overallMaxDeciC), isBase100ms || profileSwitched, ms,
                                   pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
         }
         if (isBase100ms || profileSwitched) {
-            const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
+            const uint8_t dp = blindNow != ThermalBlind::kSees ? 3u : diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
             __atomic_store_n(&gGov.diePressure, dp, __ATOMIC_RELEASE);
             // Update 8.8" chassis shell gear every ~5 seconds (400 x 12 ms), on first base tick, or on profile switch.
             // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
             // automatic fallback to battery + 2.0 C proxy after 3 consecutive errors or under legacy profile.
             const bool ntcRef = (__atomic_exchange_n(&gGov.ntcRefreshReq, 0u, __ATOMIC_ACQ_REL) != 0u);
-            if (profileSwitched || ntcRef || gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
+            if (profileSwitched || ntcRef || gGov.ticks.first || gGov.ticks.shell) {
                 Opd2515BatteryTelemetry bt = {};
                 opd2515_battery_get_telemetry(&bt);
                 const bool batOk = bt.valid && bt.tempValid;
@@ -1127,6 +1199,9 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+    // A screen that has just gone off or is dark for another reason belongs to neither grid.
+    opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1],
+                       (inputActive || fastSwapActive || off != pacedOff) ? 1 : 0, pacedOff ? 1 : 0);
 
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
@@ -1156,13 +1231,16 @@ static void govTickOnce() {
             }
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
+            const bool sustained = gGov.darkBusy[d].step(darkBoostAllowed(pacedOff, thermOn, domTemp[d],
+                                                                          __atomic_load_n(&opd2515_dark_busy_boost, __ATOMIC_RELAXED)),
+                                                         busiest[d], tickMs);
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff, d, sustained);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
                                               busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
+                                              p, uiActive, gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees);
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -1202,10 +1280,14 @@ static void govThreadMain(void *, wait_result_t) {
                          gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
     while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
         if (opd2515_lpm_is_sleeping()) {
+            gGov.onGrid = false;
             IOSleep(250u);
         } else {
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
+            const uint32_t gridMs = govMayUseGrid(gTsens.last.overallMaxDeciC, __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE))
+                                        ? opd2515_quiet_delay_ms(1u) : 0u;
+            gGov.onGrid = gridMs != 0u;
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, gridMs != 0u ? gridMs : GovTicks::kTickMs, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
         }
@@ -1213,6 +1295,7 @@ static void govThreadMain(void *, wait_result_t) {
         govTickOnce();
     }
     notifyIopmThermal(0u);
+    opd2515_quiet_tick(0u, 1, 0); // nobody would end the pollers' grid
     __atomic_store_n(&gGov.running, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[s7] gov thread STOPPED (d0 chg=%u ui=%u, d1 chg=%u boost=%u)\r\n",
                          gGov.dom[0].changes, gGov.dom[0].uiFloorTicks,
@@ -1374,6 +1457,7 @@ static void dumpThermalGovStatus() {
         bw, bf, ow, of,
         __atomic_load_n(&gGov.ntcConsecErrs, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gGov.reportedLevel, __ATOMIC_ACQUIRE));
+    sm8845_usbcon_printf("[thermal] blind mode=%u now=%u ms seen=%u\r\n", opd2515_thermal_blind, gGov.blind.ms, gGov.blind.episodes);
 }
 
 __attribute__((noinline))
@@ -3152,9 +3236,52 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
 // Stage 7D.4: Optional Release/Auto boot-arg (`opd-stage7=1|2` or `opd-release=1`).
 // Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
 static uint32_t gStage7BootLevel = 0u;
+// The clock that a core of this cluster runs at, counted with its own instructions.
+__attribute__((noinline))
+static uint32_t bootClockMhz(uint32_t dom) {
+    processor_t p = cpu_to_processor(dom == 1u ? 6 : 1);
+    if (p == OPD_PROCESSOR_NULL) return 0u;
+    thread_bind(p);
+    thread_block(THREAD_CONTINUE_NULL);
+    const uint32_t mhz = measureClockHereMhz(10u);
+    thread_bind(OPD_PROCESSOR_NULL);
+    thread_block(THREAD_CONTINUE_NULL);
+    return mhz;
+}
+
+// Clock scaling and the thermal limits run in one thread, so neither can start without the other.
+__attribute__((noinline))
+static void govStartEarly(uint32_t afterMs) {
+    const uint32_t before[kScmiMaxDomains] = { bootClockMhz(0u), bootClockMhz(1u) };
+    bool ok = __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u;
+    if (!ok) {
+        // With a reply missing, nothing starts here and the start with the rest asks the firmware for everything again.
+        (void)scmiProbeReadOnly();
+        ok = !scmiForgetIncomplete();
+    }
+    if (ok) {
+        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+        ok = ensureGovThreadStarted();
+        if (!ok) {
+            __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.thermGovOn, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    sm8845_usbcon_printf("\r\n[s7] early gov %s at %u ms, clocks before %u/%u MHz\r\n", ok ? "on" : "FAILED", afterMs, before[0],
+                         before[1]);
+}
+
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
-    IOSleep(75000);
+    uint32_t early = 0u;
+    (void)PE_parse_boot_argn("opd-gov-early", &early, sizeof(early));
+    early = govEarlyMs(early);
+    if (early != 0u) {
+        IOSleep(early);
+        govStartEarly(early);
+    }
+    // The rest waits so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
+    IOSleep(kGovStartMs - early);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);

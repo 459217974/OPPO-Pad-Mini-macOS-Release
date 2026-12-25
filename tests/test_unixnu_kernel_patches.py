@@ -1024,6 +1024,65 @@ int main(void) {
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
+    def test_usbcon_poll_grid_same_source_host_behavior(self) -> None:
+        """Run the wait of usbcon_thread() from patch 0070: 4 ms without the grid, common points with it."""
+        import shutil
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available for the same-source usbcon test")
+        patch = (XNU_DIR / "0070-opd2515-usbcon-poll-grid.patch").read_text(encoding="utf-8")
+        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
+        helper = added[added.index("static uint32_t usbcon_grid_ms;"):added.index("\t\tuint32_t grid =")]
+        wait = added[added.index("\t\tuint32_t grid ="):]
+        harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#define os_atomic_load(p, order) (*(p))
+#define os_atomic_store(p, v, order) (*(p) = (v))
+#define NSEC_PER_MSEC 1000000ull
+static uint64_t clock_us = 1000000u;
+static uint64_t now_us(void) { return clock_us; }
+static uint64_t mach_absolute_time(void) { return clock_us; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * 1000u; }
+@HELPER@
+static uint32_t wait_ms(uint32_t n, uint32_t ms) {
+    uint32_t moved = 0;
+@WAIT@
+    clock_us += ms * 1000u + 60u; /* a timer is never early */
+    return ms;
+}
+#define CHECK(c) do { if (!(c)) { printf("FAIL: %s\n", #c); return 1; } } while (0)
+int main(void) {
+    for (int i = 0; i < 2000; i++) CHECK(wait_ms(0, 4) == 4); /* the grid is not set */
+    sm8845_usbcon_set_grid(32);
+    (void)wait_ms(1, 1);
+    uint64_t io = clock_us;
+    while (clock_us - io < 1990000u) CHECK(wait_ms(0, 4) == 4); /* 2 s after the last traffic */
+    (void)wait_ms(0, 4); (void)wait_ms(0, 4); (void)wait_ms(0, 4);
+    for (int i = 0; i < 1000; i++) {
+        uint32_t ms = wait_ms(0, 4);
+        CHECK(ms >= 2 && ms <= 33 && (clock_us / 1000u) % 32u <= 1); /* late by the timers' delay only */
+    }
+    CHECK(wait_ms(0, 250) == 250); /* the pause of system sleep */
+    CHECK(wait_ms(1, 1) == 1 && wait_ms(0, 4) == 4);
+    sm8845_usbcon_set_grid(0);
+    clock_us += 5000000u;
+    CHECK(wait_ms(0, 4) == 4);
+    sm8845_usbcon_set_grid(5000);
+    CHECK(usbcon_grid_ms == 100);
+    return 0;
+}
+'''.replace("@HELPER@", helper).replace("@WAIT@", wait)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "grid.c"
+            exe = Path(tmp) / "grid"
+            src.write_text(harness, encoding="utf-8")
+            res = subprocess.run([cc, "-std=c11", "-Wall", "-Werror", str(src), "-o", str(exe)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stdout)
+
     def test_usbcon_reconnect_backoff_same_source_host_behavior(self) -> None:
         """Run the self-heal block of usbcon_thread() as the patch series leaves it, on a simulated clock.
 

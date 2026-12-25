@@ -50,6 +50,7 @@ uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 bool    opd2515_low_power_active(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -694,6 +695,8 @@ volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
 volatile uint32_t gGpuCapOpp   = 0u;  // the governor's ceiling at its last look: die and shell temperature, bandwidth, low power
 int gGpuDcvsEvt = 0;
+volatile uint32_t gGpuSubmits = 0u;      // command buffers, ever
+volatile uint32_t gGpuTickRelaxed = 0u;  // 1 = the housekeeping thread may be in a long wait of the pollers' grid
 volatile uint32_t gGpuBusyPct  = 0u;
 opd2515_power::GpuDcvsState gDcvs = {};
 uint32_t gDcvsSaved[3] = {};
@@ -4548,6 +4551,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                     uint32_t lastLoggedFsr = 0;
                     uint32_t dcvsWanted = 0;
                     uint32_t ipsPoll = 0;
+                    uint32_t submitsSeen = 0;
                     uint64_t lastWatchAbs = mach_absolute_time();
                     for (;;) {
                         if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) {
@@ -4560,11 +4564,25 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (wantDcvs && !isDcvs) gpuDcvsEnable();
                         else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
 
-                        const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
+                        uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
+                        // Settled at the lowest step with nothing submitted: nothing left to regulate until the next submit.
+                        const uint32_t gridMs = waitMs == 16u && gDcvs.idleMs >= 200ULL ? opd2515_quiet_delay_ms(4u) : 0u;
+                        if (gridMs != 0u) {
+                            waitMs = gridMs;
+                            __atomic_store_n(&gGpuTickRelaxed, 1u, __ATOMIC_SEQ_CST);
+                        }
                         assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+                        if (gridMs != 0u && __atomic_load_n(&gGpuSubmits, __ATOMIC_SEQ_CST) != submitsSeen) {
+                            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+                        }
                         (void)thread_block(THREAD_CONTINUE_NULL);
+                        submitsSeen = __atomic_load_n(&gGpuSubmits, __ATOMIC_ACQUIRE);
+                        if (gridMs != 0u) {
+                            __atomic_store_n(&gGpuTickRelaxed, 0u, __ATOMIC_RELEASE);
+                            gDcvsThermCnt = 6u; // the temperature is looked at in every tick that comes late
+                        }
                         if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) {
                             continue;  // the views stay mapped for late waiters
                         }
@@ -5039,6 +5057,8 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
+    __atomic_fetch_add(&gGpuSubmits, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gGpuTickRelaxed, __ATOMIC_SEQ_CST) != 0u) thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
     // Only wake DCVS immediately if legacy sub-OPP-5 wakeup mode is explicitly requested.
     if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gGpuDcvsWakeLow, __ATOMIC_ACQUIRE) != 0u &&

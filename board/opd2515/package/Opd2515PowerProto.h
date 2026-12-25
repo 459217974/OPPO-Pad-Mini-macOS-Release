@@ -276,6 +276,37 @@ inline bool scmiParseDescribeLevels(const uint32_t *out, uint32_t nwords,
     return true;
 }
 
+// Reads the whole level table. ask(first) requests the levels from number `first` on and returns the words of the reply, 0 for
+// none. False when the firmware announced levels that did not arrive: the table then ends too low.
+template <class Ask>
+inline bool scmiReadLevels(const uint32_t *out, Ask &&ask, uint32_t protoVer, uint8_t indexingMode,
+                           ScmiPerfLevel *levels, uint32_t *count, uint32_t maxLevels) {
+    *count = 0u;
+    uint32_t first = 0u;
+    for (uint32_t iter = 0u; iter < 32u; ++iter) {
+        const uint32_t nw = ask(first);
+        ScmiDescribeLevelsBatch b = {};
+        if (nw == 0u || !scmiParseDescribeLevels(out, nw, protoVer, indexingMode, levels, count, maxLevels, &b)) return false;
+        if (b.numRemaining == 0u) return *count > 0u;
+        if (b.numReturned == 0u) return false;
+        first += b.numReturned;
+    }
+    return false;
+}
+
+// What the governor needs to know about a domain. Without the attributes the boost levels pass for sustained ones.
+struct ScmiDomainParts {
+    bool attr;
+    bool levels;    // the whole table
+    bool channel;   // the FastChannel, at the verified address
+};
+
+// Whether a probe lacks something that a lost reply would explain, so that it is worth another one.
+inline bool scmiNeedsReprobe(bool ok, const ScmiDomainParts (&dom)[2]) {
+    for (const ScmiDomainParts &p : dom) ok = ok && p.attr && p.levels && p.channel;
+    return !ok;
+}
+
 inline uint32_t scmiLookupLevelKhz(const ScmiPerfLevel *levels, uint32_t count, uint32_t level) {
     for (uint32_t i = 0; i < count; ++i) {
         if (levels[i].level == level) return levels[i].khz;
@@ -568,7 +599,7 @@ struct ThermalReport {
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
     uint8_t  batHotReads;
-    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2
+    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2 (govHandleEmergencyShutdown also knows 3=no die temperature)
     int32_t  dieThresholdDeciC;
     int32_t  batThresholdCentiC;
 
@@ -600,6 +631,54 @@ struct ThermalShutdownTracker {
         return latchedReason;
     }
 };
+
+// No sensor of the die gives a temperature. Then neither the clock limits nor the power-off by temperature work, only what
+// the hardware does by itself. Sensors without power or clock do answer: every register reads all zeros or all ones, that is
+// 0.0 or -0.1 C. A chip at work next to a battery of more than 5 C is never that cold.
+constexpr int32_t kBlindBatCentiC = 500;
+inline bool dieUnseen(int32_t hottestDieDeciC, bool batKnown, int32_t batCentiC) {
+    return hottestDieDeciC <= kTsensInvalidDeciC || (hottestDieDeciC <= 0 && batKnown && batCentiC > kBlindBatCentiC);
+}
+
+struct ThermalBlind {
+    enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
+    static constexpr uint32_t kSlowMs   = 1000u;
+    static constexpr uint32_t kOffMs    = 60000u;
+    static constexpr uint32_t kSettleMs = 5000u;
+    uint32_t ms;
+    uint32_t offMs;      // the part of it while the power-off was allowed without a break
+    uint32_t settleMs;
+    uint32_t episodes;   // times without a temperature for kSlowMs, since boot
+
+    // `asleep`: the tablet sleeps, or is about to. Neither that time nor the first kSettleMs after it count, because the sensors
+    // may be off or restarting; the time counted before it stays. `mayOff`: the power-off is allowed. Its time starts
+    // when that is switched on, so that the tablet never goes off at once.
+    uint8_t step(bool unseen, bool asleep, uint32_t spanMs, bool mayOff) {
+        if (asleep || spanMs > 1000u) settleMs = kSettleMs;
+        else settleMs = settleMs > spanMs ? settleMs - spanMs : 0u;
+        if (!unseen) ms = 0u;
+        if (!unseen || !mayOff) offMs = 0u;
+        if (unseen && settleMs == 0u) {
+            const uint32_t add = spanMs < 200u ? spanMs : 200u;
+            const uint32_t was = ms;
+            if (ms < kOffMs) ms += add;
+            if (mayOff && offMs < kOffMs) offMs += add;
+            if (was < kSlowMs && ms >= kSlowMs) ++episodes;
+        }
+        return offMs >= kOffMs ? kOff : ms >= kSlowMs ? kSlow : kSees;
+    }
+};
+
+// What the governor does about it, by kern.opd2515.thermal_blind: 0 = count and report only, 1 = lowest clocks, 2 = lowest
+// clocks and power off after kOffMs in this mode.
+inline uint8_t blindAction(uint8_t level, uint32_t mode) { return level < mode ? level : static_cast<uint8_t>(mode); }
+
+// Whether a group of cores has a temperature that may allow it more than the normal clocks. 0.0 and -0.1 C are what sensors
+// without power or clock say.
+inline bool groupTempKnown(int32_t group) { return group > 0; }
+
+// The hottest sensor stands in for a group of cores that has no temperature.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return groupTempKnown(group) ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -708,14 +787,83 @@ struct CpuGovConfig {
     uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
 };
 
+// `opd-gov-early`: when the CPU governor and the thermal limits start, in ms after the driver. The rest of `opd-stage7`
+// always starts at kGovStartMs. 0 = together with the rest, 1 = at 6 s, when the drivers have settled; other values are ms.
+constexpr uint32_t kGovStartMs = 75000u;
+constexpr uint32_t kGovEarlyMs = 6000u;
+inline uint32_t govEarlyMs(uint32_t arg) {
+    if (arg == 0u || arg >= kGovStartMs) return 0u;
+    return arg < kGovEarlyMs ? kGovEarlyMs : arg;
+}
+
 // A locked display must not boost for compositor swaps. Keep enough headroom
 // for audio, networking and wake, and respect lower thermal ceilings.
+// Work that goes on (`sustained`) may get the clocks that Android's urcc service allows with the screen off, for the
+// cluster of cores 0..5 (domain 0) and that of cores 6 and 7.
+constexpr uint32_t kDarkBusyKhz[2] = { 2016000u, 2476800u };
 inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
-                                 uint32_t ceiling, bool off) {
+                                 uint32_t ceiling, bool off, uint32_t domain = 0u, bool sustained = false) {
     if (!off) return ceiling;
-    const uint32_t cap = scmiLevelAtMostKhz(levels, count, 1200000u);
+    const uint32_t cap = scmiLevelAtMostKhz(levels, count, sustained ? kDarkBusyKhz[domain != 0u] : 1200000u);
     return cap < ceiling ? cap : ceiling;
 }
+
+// Counts the governor's 12 ms ticks. On the pollers' grid (Opd2515LpmProto.h) a tick is longer and counts for as many as fit
+// into it, so what is due every 8 or 400 ticks is not late.
+struct GovTicks {
+    static constexpr uint32_t kTickMs = 12u;
+    uint32_t n;
+    uint32_t restMs;
+    bool     base;    // 8 ticks, 96 ms, have passed
+    bool     first;   // for the first time
+    bool     shell;   // 400 ticks, 4.8 s, have passed; only together with `base`
+
+    void step(bool onGrid, uint32_t spanMs) {
+        uint32_t add = 1u;
+        if (onGrid && spanMs > kTickMs) {
+            restMs += (spanMs < 200u ? spanMs : 200u) - kTickMs;
+            add += restMs / kTickMs;
+            restMs %= kTickMs;
+        }
+        const uint32_t was = n;
+        n += add;
+        base  = n / 8u != was / 8u;
+        first = base && was < 8u;
+        shell = n / 400u != was / 400u;
+    }
+};
+
+// On the grid the governor looks at the temperatures less often, so only a die that is far from every limit allows it.
+constexpr int32_t kGridMaxDieDeciC = 600;
+inline bool govMayUseGrid(int32_t hottestDieDeciC, uint8_t pressure) {
+    return hottestDieDeciC > 0 && hottestDieDeciC < kGridMaxDieDeciC && pressure == 0u;
+}
+
+// Never without the thermal ceiling, and only while that ceiling has a temperature of the group to go by.
+inline bool darkBoostAllowed(bool dark, bool thermalOn, int32_t groupDeciC, uint32_t enabled) {
+    return dark && thermalOn && enabled != 0u && groupTempKnown(groupDeciC);
+}
+
+// Finds a cluster that stays fully busy with the screen off. A load that fills 1.2 GHz shows about half of that at the higher
+// clocks, so the level that keeps the state is below the level that starts it.
+struct DarkBusy {
+    static constexpr uint32_t kStartPm = 900u;
+    static constexpr uint32_t kKeepPm  = 450u;
+    static constexpr uint32_t kHoldMs  = 300u;
+    uint32_t ms;
+    bool     on;
+
+    bool step(bool dark, uint32_t busyPm, uint32_t spanMs) {
+        if (!dark || busyPm < (on ? kKeepPm : kStartPm)) {
+            ms = 0u;
+            on = false;
+        } else if (!on) {
+            ms += spanMs < 50u ? spanMs : 50u;   // a long gap between two ticks is not work
+            on = ms >= kHoldMs;
+        }
+        return on;
+    }
+};
 
 // macOS Low Power Mode: upper clock limits on top of the thermal and user limits; the lowest limit wins.
 //
@@ -769,7 +917,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     bool inBoost = false;
     if (cfg.allowBoost && !smooth && !shutdownLatched && pressure == 0u &&
         lim == cfg.topSustainedIdx && cfg.maxBoostIdx > lim &&
-        busyPm > 820u && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
+        busyPm > 820u && groupTempKnown(domTempDeciC) && domTempDeciC < cfg.boostMaxTempDeciC) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
         inBoost = true;
     }

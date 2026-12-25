@@ -14,6 +14,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include "Opd2515RprocProto.h"
 #include "Opd2515WpssProto.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -2246,7 +2247,25 @@ static uint32_t popcount32(uint32_t v) {
     return c;
 }
 
+// Recordings that may have a graph open at the DSP.
+volatile uint32_t gMicUsers = 0u;
+
+// Ends the graphs that are open, the device first. A close that the DSP does not confirm keeps the sound memory mapped.
+__attribute__((noinline))
+void micCloseGraphs(uint8_t (&pkt)[GPR_MAX_PACKET], uint32_t tok, bool mic, bool cap) {
+    const struct { uint32_t sg; bool open; } kDown[2] = { { AR_SG_MIC, mic }, { AR_SG_CAPTURE, cap } };
+    for (const auto &g : kDown) {
+        if (!g.open) continue;
+        uint32_t st = 0, op = 0;
+        uint32_t n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_STOP, g.sg);
+        (void)opd2515_adsp_send_gpr_sync(pkt, n, "STOP(mic)", &st, &op);
+        n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_CLOSE, g.sg);
+        if (opd2515_adsp_send_gpr_sync(pkt, n, "CLOSE(mic)", &st, &op) != 0) opd2515_adsp_note_unconfirmed();
+    }
+}
+
 void runMicCapture(bool liveContinuous) {
+    const opd2515_rproc::InUse use(gMicUsers); // before the address of the sound memory is read, until the graphs are closed
     __atomic_store_n(&gMicCap.stopReq, 0u, __ATOMIC_RELEASE); // first, so that a stop during the setup counts
     gMicCap.noCodec = false;
     uint32_t amic     = __atomic_load_n(&gMicCap.amicSel,  __ATOMIC_ACQUIRE);
@@ -2369,9 +2388,10 @@ void runMicCapture(bool liveContinuous) {
     uint32_t tok = 800u, st = 0, op = 0;
     const ArFormat fmt = { 48000u, 16u, static_cast<uint16_t>(nch) };
     uint32_t n = ar_open_mic_device(pkt, sizeof(pkt), kMicCapPort, ++tok);
-    bool ok = (opd2515_adsp_send_gpr_sync(pkt, n, "OPEN(mic)", &st, &op) == 0);
+    const bool micOpen = (opd2515_adsp_send_gpr_sync(pkt, n, "OPEN(mic)", &st, &op) == 0);
     n = ar_open_capture_stream(pkt, sizeof(pkt), kMicCapPort, ++tok);
-    ok = ok && (opd2515_adsp_send_gpr_sync(pkt, n, "OPEN(cap)", &st, &op) == 0);
+    const bool capOpen = micOpen && (opd2515_adsp_send_gpr_sync(pkt, n, "OPEN(cap)", &st, &op) == 0);
+    bool ok = capOpen;
 
     if (!skipHwInit && ok) {
         SwrPager pg;
@@ -2610,8 +2630,11 @@ void runMicCapture(bool liveContinuous) {
     ok = ok && (opd2515_adsp_send_gpr_sync(pkt, n, "PREP(cap)", &st, &op) == 0);
     n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_START, AR_SG_CAPTURE);
     ok = ok && (opd2515_adsp_send_gpr_sync(pkt, n, "START(cap)", &st, &op) == 0);
+    // A stop of the sound that began before this recording may have taken the memory away since.
+    ok = ok && opd2515_adsp_get_audio_dma(nullptr, nullptr, &op) == 0 && op == gMicCap.mapHandle;
     if (!ok) {
         sm8845_usbcon_printf("[s6] mic cap FAILED during WCD9378/AudioReach setup\r\n");
+        micCloseGraphs(pkt, tok, micOpen, capOpen);
         (void)micPrmVoteAll(false);
         rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
         return;
@@ -2661,13 +2684,7 @@ void runMicCapture(bool liveContinuous) {
     __atomic_store_n(&gMicCap.active, 0u, __ATOMIC_RELEASE);
     opd2515_adsp_set_read_done_cb(nullptr);
     IOSleep(40);
-    static const uint32_t kDown[2] = { AR_SG_MIC, AR_SG_CAPTURE };
-    for (uint32_t sg : kDown) {
-        n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_STOP, sg);
-        (void)opd2515_adsp_send_gpr_sync(pkt, n, "STOP(mic)", &st, &op);
-        n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_CLOSE, sg);
-        (void)opd2515_adsp_send_gpr_sync(pkt, n, "CLOSE(mic)", &st, &op);
-    }
+    micCloseGraphs(pkt, tok, true, true);
     uint64_t mean = gMicCap.sampleCount ? (gMicCap.absSum / gMicCap.sampleCount) : 0ULL;
     sm8845_usbcon_printf("[s6] WCD9378 mic capture done: periods=%u/%u errs=%u samples=%llu peak=%d (ch0=%d ch1=%d) mean=%llu nonZero=%llu\r\n",
                          gMicCap.donePeriods, gMicCap.askedPeriods, gMicCap.errCount,
@@ -3375,6 +3392,9 @@ extern "C" bool opd2515_mic_system_sleep(void) {
     for (uint32_t ms = 0; ms < 3000u && __atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE); ms += 10u) IOSleep(10);
     return true;
 }
+
+// Whether the DSP may still write microphone blocks.
+extern "C" bool opd2515_mic_uses_dsp(void) { return __atomic_load_n(&gMicUsers, __ATOMIC_SEQ_CST) != 0u; }
 
 extern "C" void opd2515_mic_system_wake(void) {
     (void)launchMicLive();

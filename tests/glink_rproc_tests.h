@@ -417,6 +417,115 @@ static int run_all() {
               strcmp(ssctlEventVerdict(false, 0u, 0u), "no answer") == 0, "an ADSP error is not logged as OK");
     }
 
+    // A thread that waits for a message or a stop request.
+    {
+        volatile uint32_t seq = 7u, stop = 0u;
+        struct Wait {
+            volatile uint32_t *bump;
+            int armed = 0, blocked = 0, cancelled = 0;
+            void arm() { armed++; if (bump) *bump = *bump + 1u; }   // the message comes while the wait is being set up
+            void cancel() { cancelled++; }
+            void block() { blocked++; }
+        };
+        Wait quiet{nullptr};
+        opd2515_rproc::waitForNews(seq, 7u, stop, quiet);
+        check(quiet.armed == 1 && quiet.blocked == 1 && quiet.cancelled == 0, "sleeps while there is nothing new");
+        Wait msg{&seq};
+        opd2515_rproc::waitForNews(seq, 7u, stop, msg);
+        check(msg.armed == 1 && msg.blocked == 0 && msg.cancelled == 1, "a message during the setup is not slept through");
+        Wait halt{&stop};
+        opd2515_rproc::waitForNews(seq, 8u, stop, halt);
+        check(halt.blocked == 0 && halt.cancelled == 1, "a stop request during the setup is not slept through");
+        Wait late{nullptr};
+        opd2515_rproc::waitForNews(seq, 7u, stop, late);
+        check(late.blocked == 0 && late.cancelled == 1, "what came before the wait ends it as well");
+    }
+
+    // The memory of the sound blocks goes only when the DSP has confirmed everything and nobody else uses it.
+    check(opd2515_rproc::maySoundMemoryGo(0u, true, true, false) && opd2515_rproc::maySoundMemoryGo(0u, true, false, false) &&
+          opd2515_rproc::maySoundMemoryGo(0u, false, false, false), "sound memory: all confirmed, or never mapped");
+    check(!opd2515_rproc::maySoundMemoryGo(1u, true, true, false) && !opd2515_rproc::maySoundMemoryGo(1u, true, false, false) &&
+          !opd2515_rproc::maySoundMemoryGo(0u, false, true, false), "sound memory: stays after a lost answer or without a link");
+    check(!opd2515_rproc::maySoundMemoryGo(0u, true, true, true) && !opd2515_rproc::maySoundMemoryGo(0u, true, false, true),
+          "sound memory: stays while the microphone or DisplayPort uses it");
+
+    // A recording counts as a user until its function has returned, whichever way, also while another one runs.
+    {
+        volatile uint32_t users = 0u;
+        const auto mayGo = [&] { return opd2515_rproc::maySoundMemoryGo(0u, true, true, users != 0u); };
+        bool goneWhileClosing = false;
+        const auto record = [&](bool setupFails) {
+            const opd2515_rproc::InUse use(users);
+            if (setupFails) return;
+            bool active = true;
+            active = false;                              // the blocks are no longer taken, the graphs are still open
+            goneWhileClosing = !active && mayGo();
+        };
+        record(false);
+        check(!goneWhileClosing && users == 0u && mayGo(), "sound memory: stays until a recording has closed its graphs");
+        record(true);
+        check(users == 0u && mayGo(), "sound memory: a recording that fails is no longer a user");
+        const opd2515_rproc::InUse live(users);
+        record(false);
+        check(users == 1u && !mayGo(), "sound memory: the end of one recording does not hide another");
+    }
+
+    // Sound that stops.
+    {
+        using opd2515_rproc::SoundWatch;
+        struct Dsp {
+            SoundWatch w = {};
+            uint64_t now = 1000u, done = 0u, stoppedAt = 0u;
+            uint32_t out = 4u, rd = 0u, sent = 0u, stopped = 0u, back = 0u;
+            bool running = true, reads = true, sends = true;
+            void run(uint32_t ms, bool plays) {
+                for (uint32_t t = 0; t < ms; t += 5u) {
+                    now += 5u;
+                    if (plays && t % 10u == 0u) done++;
+                    if (reads) rd = (rd + 72u) % 16384u;
+                    if (sends) sent++;
+                    const SoundWatch::Event e = w.step(now, running, done, out, rd, sent);
+                    if (e == SoundWatch::kStopped) { stopped++; stoppedAt = now; }
+                    if (e == SoundWatch::kBack) back++;
+                }
+            }
+        };
+        Dsp d;
+        d.run(60000u, true);
+        d.out = 0u; d.run(10000u, false);                       // nothing to play
+        d.out = 4u; d.running = false; d.run(10000u, false);    // the graphs rest
+        d.running = true; d.run(1500u, false);                  // late, not dead
+        d.run(1000u, true);
+        d.now += 3600000u; d.run(1900u, false);                 // a system sleep
+        d.run(1000u, true);
+        check(d.stopped == 0u && d.w.stops == 0u, "sound watch: nothing to report in normal use");
+        uint64_t last = d.now;
+        d.reads = d.sends = false;
+        d.run(60000u, false);
+        check(d.stopped == 1u && d.stoppedAt - last >= 1990u && d.stoppedAt - last <= 2010u, "sound watch: noticed after 2 s, told once");
+        check(!d.w.dspReads && !d.w.dspSends, "sound watch: a DSP that neither reads nor sends");
+        d.reads = d.sends = true;
+        d.run(1000u, true);
+        check(d.back == 1u && !d.w.stopped, "sound watch: sound that goes on");
+        d.run(3000u, false);
+        check(d.stopped == 2u && d.w.dspReads && d.w.dspSends, "sound watch: a DSP that lives on without sound");
+        d.running = false; d.run(100u, false);
+        check(!d.w.stopped && d.back == 1u, "sound watch: a stop of the graphs ends it");
+        // A DSP that is gone for good, while the sound is started again and again: each stop asks for its cause, 8 are printed.
+        d = Dsp();
+        uint32_t why = 0u, printed = 0u;
+        bool known = true;
+        for (uint32_t i = 1u; i <= 20u; ++i) {
+            d.running = true; d.run(3000u, false);
+            if (d.stopped == i) { why = SoundWatch::why(false); printed += d.w.tells() ? 1u : 0u; }
+            known = known && d.stopped == i && why == 2u;
+            d.running = false; d.run(100u, false);
+            why = 0u;
+        }
+        check(known && printed == 8u, "sound watch: the cause stays known after the last report");
+        check(SoundWatch::why(true) == 1u, "sound watch: a DSP that answers");
+    }
+
     return fails;
 }
 

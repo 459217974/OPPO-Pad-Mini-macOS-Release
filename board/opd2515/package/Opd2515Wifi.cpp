@@ -35,6 +35,7 @@ extern "C" void opd2515_wifi_chip_wake(void);
 extern "C" int  opd2515_wifi_chip_sleep(void);
 extern "C" int  opd2515_wpss_restart(void);
 extern "C" bool opd2515_sys_asleep(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
@@ -6918,6 +6919,10 @@ void wifiWorkerLoop(void *, wait_result_t) {
             uint64_t idleMs = (gWifi.en0LastDataMs != 0u && nowMs >= gWifi.en0LastDataMs)
                             ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
             sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
+        }
+        if (sleepMs == 8u) {
+            const uint32_t gridMs = opd2515_quiet_delay_ms(1u);
+            if (gridMs != 0u) sleepMs = gridMs;
         }
         IOSleep(sleepMs);
     }

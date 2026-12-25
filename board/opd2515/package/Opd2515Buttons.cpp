@@ -54,6 +54,7 @@ int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *al
 extern "C" void opd2515_penchg_set_screen_on(int on);
 extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" bool opd2515_sys_asleep(void);
 extern "C" uint32_t opd2515_idle_sleep_get_mode(void);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
@@ -561,8 +562,11 @@ void buttonPollThread(void *, wait_result_t) {
             pollMs = 15u; // Fast debounce confirmation once any edge is seen
         } else if (lpmSleep) {
             pollMs = 150u; // B5 LPM sleep benchmark backoff
-        } else if (screenOff) {
-            pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
+        } else {
+            // Responsive enough to catch short ~50-120ms power taps while screen is off
+            if (screenOff) pollMs = 30u;
+            const uint32_t gridMs = stableMask == 0u ? opd2515_quiet_delay_ms(screenOff ? 1u : 2u) : 0u;
+            if (gridMs != 0u) pollMs = gridMs;
         }
         IOSleep(pollMs);
     }

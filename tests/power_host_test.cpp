@@ -1314,6 +1314,185 @@ static void testThermalReport() {
     assert(r.step(0u, ms + 300u) == 2u && r.step(0u, ms + 15299u) == 2u && r.step(0u, ms + 15300u) == 0u);
 }
 
+static void testGovEarly() {
+    // Off without the boot argument, and for a time at which everything starts anyway.
+    assert(govEarlyMs(0u) == 0u && govEarlyMs(kGovStartMs) == 0u && govEarlyMs(0xffffffffu) == 0u);
+    assert(govEarlyMs(1u) == 6000u && govEarlyMs(5999u) == 6000u && govEarlyMs(6000u) == 6000u);
+    assert(govEarlyMs(20000u) == 20000u && kGovStartMs - govEarlyMs(74999u) == 1u);
+}
+
+// The firmware's table of 25 levels, 4 per reply, which is what fits; reply number `lost` never comes.
+struct LevelFirmware {
+    uint32_t out[kScmiMaxPayloadWords];
+    int lost;
+    int asked;
+    uint32_t operator()(uint32_t first) {
+        if (asked++ == lost) return 0u;
+        const uint32_t n = first + 4u < 25u ? 4u : 25u - first;
+        out[0] = 0u;
+        out[1] = n | ((25u - first - n) << 16);
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint32_t *e = &out[2u + i * 5u];
+            e[0] = e[4] = first + i;
+            e[1] = e[2] = 0u;
+            e[3] = 384000u + (first + i) * 100000u;
+        }
+        return 2u + n * 5u;
+    }
+};
+
+static void testScmiReprobe() {
+    ScmiPerfLevel l[kScmiMaxLevels];
+    uint32_t n = 0u;
+    LevelFirmware f = {};
+    f.lost = -1;
+    assert(scmiReadLevels(f.out, f, 0x40000u, 1u, l, &n, kScmiMaxLevels) && n == 25u && l[24].level == 24u && l[24].khz == 2784000u);
+    for (int lost = 0; lost < 7; ++lost) {
+        LevelFirmware g = {};
+        g.lost = lost;
+        n = 99u;
+        assert(!scmiReadLevels(g.out, g, 0x40000u, 1u, l, &n, kScmiMaxLevels) && n == static_cast<uint32_t>(lost) * 4u);
+    }
+    uint32_t stuck[2] = { 0u, 5u << 16 };   // more to come, but none in the reply
+    assert(!scmiReadLevels(stuck, [](uint32_t) { return 2u; }, 0x40000u, 1u, l, &n, kScmiMaxLevels));
+    uint32_t none[2] = { 0u, 0u };
+    assert(!scmiReadLevels(none, [](uint32_t) { return 2u; }, 0x40000u, 1u, l, &n, kScmiMaxLevels));
+
+    // One lost reply, whichever of the seven, asks for another probe.
+    for (uint32_t lost = 0u; lost < 8u; ++lost) {
+        ScmiDomainParts p[2];
+        for (uint32_t d = 0u; d < 2u; ++d) p[d] = { lost != d * 3u, lost != d * 3u + 1u, lost != d * 3u + 2u };
+        assert(scmiNeedsReprobe(lost != 6u, p) == (lost != 7u));
+    }
+}
+
+static void testDarkBusy() {
+    ScmiPerfLevel l[5] = {};
+    l[0].khz = 384000; l[1].khz = 1152000; l[2].khz = 2016000; l[3].khz = 2476800; l[4].khz = 3800000;
+    assert(screenOffCeiling(l, 5, 4, true, 0u, false) == 1u && screenOffCeiling(l, 5, 4, true, 1u, false) == 1u);
+    assert(screenOffCeiling(l, 5, 4, true, 0u, true) == 2u && screenOffCeiling(l, 5, 4, true, 1u, true) == 3u);
+    assert(screenOffCeiling(l, 5, 1, true, 1u, true) == 1u && screenOffCeiling(l, 5, 0, true, 1u, true) == 0u); // hot
+    assert(screenOffCeiling(l, 5, 4, false, 1u, true) == 4u);                                                    // screen on
+
+    DarkBusy b = {};
+    uint32_t t = 0u;
+    while (!b.step(true, 1000u, 12u)) { t += 12u; assert(t < 1000u); }
+    assert(t >= 280u && t <= 300u);
+    assert(b.step(true, 580u, 12u) && b.step(true, 450u, 12u)); // the same work at the higher clock
+    assert(!b.step(true, 440u, 12u) && !b.step(true, 580u, 12u) && b.ms == 0u);
+    for (int i = 0; i < 100; ++i) assert(!b.step(true, i % 20 == 19 ? 100u : 1000u, 12u)); // bursts of 228 ms
+    for (int i = 0; i < 100; ++i) assert(!b.step(false, 1000u, 12u));                      // switch off or screen on
+    for (int i = 0; i < 40; ++i) (void)b.step(true, 1000u, 12u);
+    assert(b.on && !b.step(false, 1000u, 12u));
+
+    // Not without a temperature: no sensor mapped, or sensors without power or clock. The work and all switches are there.
+    const int32_t kNoTemp[] = { kTsensInvalidDeciC, -1, 0 };
+    for (const int32_t none : kNoTemp) {
+        DarkBusy q = {};
+        for (int i = 0; i < 100; ++i) assert(!q.step(darkBoostAllowed(true, true, none, 1u), 1000u, 12u));
+        for (int i = 0; i < 40; ++i) (void)q.step(darkBoostAllowed(true, true, 450, 1u), 1000u, 12u);
+        assert(q.on && !q.step(darkBoostAllowed(true, true, none, 1u), 1000u, 12u));  // lost on the way
+    }
+    assert(!darkBoostAllowed(false, true, 450, 1u) && !darkBoostAllowed(true, false, 450, 1u) && !darkBoostAllowed(true, true, 450, 0u));
+
+    // The same holds for the boost of cores 6 and 7 with the screen on.
+    CpuGovConfig c = {};
+    c.headroomPct = 145u; c.topSustainedIdx = 3u; c.maxBoostIdx = 4u; c.allowBoost = true; c.boostMaxTempDeciC = 750;
+    for (const int32_t none : kNoTemp) {
+        CpuGovDomainState s = {};
+        s.curIdx = 3u;
+        assert(cpuGovStep(l, 5u, c, s, 1000u, none, 3u, 3u, 0u, true, false) == 3u);
+        assert(cpuGovStep(l, 5u, c, s, 1000u, 450, 3u, 3u, 0u, true, false) == 4u);
+        assert(cpuGovStep(l, 5u, c, s, 1000u, none, 3u, 3u, 0u, true, false) == 3u);
+    }
+}
+
+static void testThermalBlind() {
+    using B = ThermalBlind;
+    // Sensors without power or clock: all zeros or all ones in every register.
+    const uint32_t kDead[] = { 0u, 0xffffffffu };
+    for (const uint32_t reg : kDead) {
+        const int32_t t = tsensResolveReads(reg, reg, reg, nullptr);
+        assert(t <= 0 && dieUnseen(t, true, 2500));
+        if (t > kTsensInvalidDeciC) assert(!dieUnseen(t, true, 500) && !dieUnseen(t, false, 2500)); // frost, or nobody knows
+        assert(groupTempDeciC(t, 910) == 910);
+    }
+    assert(dieUnseen(kTsensInvalidDeciC, false, 0) && !dieUnseen(1, true, 6000));
+    assert(groupTempDeciC(700, 910) == 700 && groupTempDeciC(-50, -30) == -30);
+
+    B b = {};
+    uint32_t slowAt = 0u, offAt = 0u;
+    for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
+        const uint8_t s = b.step(true, false, 12u, true);
+        if (s == B::kSlow && slowAt == 0u) slowAt = ms;
+        if (s == B::kOff) offAt = ms;
+    }
+    assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u && b.episodes == 1u);
+    assert(b.step(true, false, 12u, true) == B::kOff && b.step(false, false, 12u, true) == B::kSees && b.ms == 0u);
+
+    // Asleep for hours with dead sensors, then 5 s until they answer: never counted.
+    for (int i = 0; i < 1000; ++i) assert(b.step(true, true, 250u, true) == B::kSees);
+    for (uint32_t ms = 0u; ms < 4900u; ms += 12u) assert(b.step(true, false, 12u, true) == B::kSees);
+    assert(b.ms == 0u && b.step(false, false, 12u, true) == B::kSees && b.episodes == 1u);
+    // A sleep that no tick saw.
+    assert(b.step(true, false, 60000u, true) == B::kSees && b.step(true, false, 12u, true) == B::kSees && b.ms == 0u);
+    // Sensors that stay dead after the wake are found once the time to settle is over.
+    uint32_t at = 0u;
+    while (b.step(true, false, 12u, true) == B::kSees) { at += 12u; assert(at < 7000u); }
+    assert(at >= 5900u && b.episodes == 2u);
+    // A sleep in between neither ends nor advances it.
+    const uint32_t before = b.ms;
+    assert(b.step(true, true, 250u, true) == B::kSlow && b.ms == before);
+
+    // Dead sensors for an hour in mode 0 or 1, then mode 2: a whole minute from there. Leaving mode 2 starts it again.
+    for (uint32_t mode = 0u; mode < 2u; ++mode) {
+        B q = {};
+        for (uint32_t ms = 0u; ms < 3600000u; ms += 12u) assert(q.step(true, false, 12u, false) != B::kOff);
+        assert(q.offMs == 0u && blindAction(q.step(true, false, 12u, false), mode) == mode);
+        for (uint32_t ms = 12u; ms < 59000u; ms += 12u) assert(q.step(true, false, 12u, true) == B::kSlow);
+        assert(q.step(true, false, 12u, false) == B::kSlow);
+        uint32_t left = 0u;
+        while (q.step(true, false, 12u, true) != B::kOff) { left += 12u; assert(left < 61000u); }
+        assert(left >= 59900u && q.episodes == 1u);
+        assert(q.step(false, false, 12u, true) == B::kSees && q.offMs == 0u);
+    }
+
+    assert(blindAction(B::kOff, 0u) == B::kSees && blindAction(B::kSlow, 0u) == B::kSees);
+    assert(blindAction(B::kOff, 1u) == B::kSlow && blindAction(B::kSlow, 1u) == B::kSlow);
+    assert(blindAction(B::kOff, 2u) == B::kOff && blindAction(B::kSlow, 2u) == B::kSlow && blindAction(B::kSees, 2u) == B::kSees);
+}
+
+static void testGovTicks() {
+    // Without the grid: every 8th, the 8th and every 400th tick, however long a tick takes.
+    GovTicks g = {};
+    for (uint32_t i = 1u; i <= 2000u; ++i) {
+        g.step(false, i % 3u == 0u ? 30u : 12u);
+        assert(g.n == i && g.base == (i % 8u == 0u) && g.first == (i == 8u) && (g.base && g.shell) == (i % 400u == 0u));
+    }
+    // On the grid: nothing comes later than one tick after its time.
+    const uint32_t kSpans[] = { 16u, 17u, 30u, 31u };
+    for (const uint32_t span : kSpans) {
+        GovTicks q = {};
+        uint32_t ms = 0u, lastBase = 0u, lastShell = 0u, firsts = 0u, shells = 0u;
+        for (uint32_t i = 0u; i < 5000u; ++i) {
+            ms += span;
+            q.step(true, span);
+            if (q.base) { assert(ms - lastBase <= 96u + span); lastBase = ms; }
+            if (q.first) firsts++;
+            if (q.shell) { assert(q.base && ms - lastShell <= 4800u + span); lastShell = ms; shells++; }
+        }
+        assert(firsts == 1u && shells >= ms / 4800u - 1u && shells <= ms / 4800u + 1u);
+    }
+    // A long pause does not run through hundreds of ticks.
+    GovTicks l = {};
+    l.step(true, 60000u);
+    assert(l.n <= 17u);
+
+    assert(govMayUseGrid(450, 0u) && !govMayUseGrid(600, 0u) && !govMayUseGrid(450, 1u));
+    assert(!govMayUseGrid(kTsensInvalidDeciC, 0u) && !govMayUseGrid(0, 0u));
+    for (uint8_t p = 0u; p <= kThermalProfileLegacy; ++p) assert(thermalPolicyParams(p).dieSoftDeciC > kGridMaxDieDeciC);
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
@@ -1342,6 +1521,11 @@ int main() {
     testLowPowerMode();
     testThermalReport();
     testGpuCapPublished();
+    testGovEarly();
+    testScmiReprobe();
+    testDarkBusy();
+    testThermalBlind();
+    testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

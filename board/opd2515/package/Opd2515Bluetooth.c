@@ -42,6 +42,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
 extern int  opd2515_lpm_is_sleeping(void);
+extern uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern void IODelay(unsigned int microseconds);
 extern void *IOMallocData(vm_size_t size);
 extern void IOFreeData(void *address, vm_size_t size);
@@ -1888,7 +1889,11 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 else if (rfrHeld) waitMs = 2u;
                 else if (gDevOpen && (uint32_t)(now - gLastActivityMs) < 50u) waitMs = 1u;
                 else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine)) waitMs = 10u;
-                else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) waitMs = 15u;
+                else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) {
+                    /* Both directions asleep: the chip starts with a wake byte, and host packets wake this thread. */
+                    const uint32_t gridMs = opd2515_quiet_delay_ms(1u);
+                    waitMs = gridMs != 0u ? gridMs : 15u;
+                }
                 if (opd2515_lpm_is_sleeping() && !rfrHeld && !hostTxPaused && !deferHostCmd &&
                     !opd_bt_lerdy_waiting(&gEngine) && !opd_bt_lesec_waiting(&gEngine)) {
                     waitMs = 100u;

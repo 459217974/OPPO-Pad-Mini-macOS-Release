@@ -53,6 +53,11 @@ int      opd2515_thermal_set_profile(uint32_t p);
 uint32_t opd2515_thermal_get_reported_level(void);
 bool     opd2515_low_power_active(void);
 void     opd2515_low_power_set(bool on);
+extern volatile uint32_t opd2515_dark_busy_boost;
+extern volatile uint32_t opd2515_poll_grid;
+extern volatile uint32_t opd2515_poll_grid_enters;
+extern volatile uint32_t opd2515_thermal_blind;
+extern volatile uint32_t opd2515_thermal_blind_seen;
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -207,6 +212,11 @@ static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidPenHold = {};
 static struct sysctl_oid       gOidPenStatus = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
+static struct sysctl_oid       gOidDarkBusy = {};
+static struct sysctl_oid       gOidPollGrid = {};
+static struct sysctl_oid       gOidPollGridEnters = {};
+static struct sysctl_oid       gOidBlind = {};
+static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidRefreshHz = {};
 static struct sysctl_oid       gOidAutoRefresh = {};
@@ -454,6 +464,9 @@ static void sampleAudio(void *, Opd2515SubsysEntryV1 *e) {
         e->health = OPD_SUBSYS_HEALTH_FAULT;
         snprintf(e->summary, sizeof(e->summary), "ADSP GLINK 异常 · drop=%u · overrun=%llu",
                  glinkDrop, (unsigned long long)overruns);
+    } else if (stalled && opd2515_adsp_sound_why() == 2u) {
+        e->health = OPD_SUBSYS_HEALTH_FAULT;
+        snprintf(e->summary, sizeof(e->summary), "ADSP 无应答 %llus · 重启平板后恢复声音", (unsigned long long)(stallMs / 1000ULL));
     } else if (stalled) {
         e->health = OPD_SUBSYS_HEALTH_WARN;
         snprintf(e->summary, sizeof(e->summary), "ADSP 音频停流 %llus · inflight=%u · overrun=%llu",
@@ -775,6 +788,18 @@ static int sysctlLowPower(struct sysctl_oid *, void *, int, struct sysctl_req *r
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val != 0 && val != 1) return EINVAL;
         opd2515_low_power_set(val == 1);
+    }
+    return err;
+}
+
+// A setting that a driver thread reads by itself: oid_arg1 is the variable, oid_arg2 its highest value.
+static int sysctlSetting(struct sysctl_oid *, void *var, int maxVal, struct sysctl_req *req) {
+    volatile uint32_t *v = static_cast<volatile uint32_t *>(var);
+    int32_t val = static_cast<int32_t>(__atomic_load_n(v, __ATOMIC_ACQUIRE));
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > maxVal) return EINVAL;
+        __atomic_store_n(v, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
     }
     return err;
 }
@@ -1381,8 +1406,10 @@ static void registerSysctls() {
 
     auto regChild = [](struct sysctl_oid *oid, const char *name, int kind,
                        int (*fn)(struct sysctl_oid *, void *, int, struct sysctl_req *),
-                       const char *fmt, const char *descr) {
+                       const char *fmt, const char *descr, void *arg1 = nullptr, int arg2 = 0) {
         memset(oid, 0, sizeof(*oid));
+        oid->oid_arg1    = arg1;
+        oid->oid_arg2    = arg2;
         oid->oid_parent  = &gOpd2515Children;
         oid->oid_number  = OID_AUTO;
         oid->oid_kind    = kind;
@@ -1392,6 +1419,10 @@ static void registerSysctls() {
         oid->oid_descr   = descr;
         oid->oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(oid);
+    };
+    auto regSetting = [&regChild](struct sysctl_oid *oid, const char *name, volatile uint32_t *var, int maxVal, const char *descr) {
+        regChild(oid, name, static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlSetting, "I", descr,
+                 const_cast<uint32_t *>(var), maxVal);
     };
 
     const int kRoOpaque = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
@@ -1431,6 +1462,13 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
+    regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest clocks, 2=and off after a minute, counted from when 2 is set");
+    regChild(&gOidBlindSeen, "thermal_blind_seen", kRoInt, sysctlSetting, "I", "Times the die had no temperature, since boot",
+             const_cast<uint32_t *>(&opd2515_thermal_blind_seen));
+    regSetting(&gOidPollGrid, "poll_grid", &opd2515_poll_grid, 2, "Pollers wake together: 0=off, 1=while the picture is still, 2=and with the screen off");
+    regChild(&gOidPollGridEnters, "poll_grid_enters", kRoInt, sysctlSetting, "I", "Times the pollers went to the common grid",
+             const_cast<uint32_t *>(&opd2515_poll_grid_enters));
+    regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");

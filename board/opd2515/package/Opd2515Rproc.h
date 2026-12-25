@@ -84,6 +84,7 @@ void opd2515_wpss_smp2p_dump(void);
 int  opd2515_qmp_send(const char *msg);
 int  opd2515_adsp_trigger_boot(void);
 int  opd2515_adsp_send_gpr_sync(const uint8_t *pkt, uint32_t len, const char *label, uint32_t *out_status, uint32_t *out_op);
+void opd2515_adsp_note_unconfirmed(void); // the DSP refused to close something: the sound memory stays mapped
 int  opd2515_adsp_send_gpr_raw(const uint8_t *pkt, uint32_t len);
 int  opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_dsp_addr, uint32_t *out_map_handle);
 void opd2515_adsp_set_read_done_cb(void (*cb)(uint64_t addr, uint32_t bytes, uint32_t status));
@@ -92,6 +93,9 @@ void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glink_broken,
                              uint8_t *out_aud_running, uint32_t *out_aud_inflight,
                              uint64_t *out_aud_done, uint64_t *out_aud_last_done_ms,
                              uint64_t *out_aud_overruns, uint32_t *out_glink_dropped);
+
+// 0 = sound comes through, 1 = the DSP answers and only the sound path is dead, 2 = the DSP does not answer
+uint32_t opd2515_adsp_sound_why(void);
 
 // A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) bridge on ADSP AudioReach
 void opd2515_rproc_dp_audio_allow(int allow);

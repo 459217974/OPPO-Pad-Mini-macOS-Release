@@ -534,6 +534,45 @@ static inline uint32_t avgPowerMw(int32_t uahBefore, int32_t uahAfter, int32_t m
     return static_cast<uint32_t>(uah * static_cast<uint64_t>(mv) * 36ULL / (ms * 10ULL));
 }
 
+// ---------------------------------------------------------------------------
+// One wakeup grid for the drivers' pollers while nothing goes on (kern.opd2515.poll_grid)
+// ---------------------------------------------------------------------------
+// Pollers with periods of 4, 5, 8, 12, 15, 16, 20 and 25 ms wake the CPUs at different times, so no cluster ever idles for the
+// 9.1 ms that CL5 needs. On the grid they all sleep until the same points of the absolute time. The touch thread takes no part.
+constexpr uint32_t kGridOnMs     = 16u;    // screen on
+constexpr uint32_t kGridOffMs    = 30u;    // screen off: a tap on the power key lasts 50 to 120 ms
+constexpr uint32_t kGridMinMs    = 2u;     // closer than this, take the next point
+constexpr uint32_t kQuietAfterMs = 1000u;  // after the last input or animation
+constexpr uint32_t kQuietLoadMs  = 300u;   // after the last load
+constexpr uint32_t kQuietAvgPm   = 250u;   // busiest core, averaged over about 16 ticks: single short jobs do not count
+constexpr uint32_t kQuietFullPm  = 900u;   // a core busy for a whole tick is load at once
+constexpr uint32_t kQuietStaleMs = 200u;   // the governor has not looked for this long: no grid
+
+static inline uint32_t gridDelayMs(uint64_t nowMs, uint32_t gridMs) {
+    const uint32_t d = gridMs - static_cast<uint32_t>(nowMs % gridMs);
+    return d < kGridMinMs ? d + gridMs : d;
+}
+
+struct QuietState {
+    uint64_t uiMs;   // last moment with input or animation
+    uint64_t loadMs; // last moment with load
+    uint32_t avgPm;
+    bool     off;
+    bool     init;
+};
+
+// The grid to use from now on, 0 for none. mode: 0 = never, 1 = with the screen on, 2 = with the screen off as well.
+// off: the screen has been off for a while. Turning it on or off counts as input.
+static inline uint32_t quietStep(QuietState &st, uint64_t nowMs, uint32_t mode, uint32_t busiestPm, bool uiBusy, bool off) {
+    st.avgPm = (st.avgPm * 15u + (busiestPm > 1000u ? 1000u : busiestPm) + 8u) / 16u;
+    if (!st.init || uiBusy || off != st.off) st.uiMs = nowMs;
+    if (!st.init || st.avgPm >= kQuietAvgPm || busiestPm >= kQuietFullPm) st.loadMs = nowMs;
+    st.init = true;
+    st.off  = off;
+    if (nowMs - st.uiMs < kQuietAfterMs || nowMs - st.loadMs < kQuietLoadMs) return 0u;
+    return off ? (mode >= 2u ? kGridOffMs : 0u) : (mode >= 1u ? kGridOnMs : 0u);
+}
+
 } // namespace opd2515_lpm
 
 #endif // OPD2515_LPM_PROTO_H
