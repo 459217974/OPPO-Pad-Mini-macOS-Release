@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Real-source Mac host unit tests for the power key's long press and the press that ends system sleep (Opd2515ButtonsProto.h).
+// Real-source Mac host unit tests for the power key's long press and the presses that only light the panel (Opd2515ButtonsProto.h).
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -181,9 +181,11 @@ void testClockBackwards() {
     CHECK(r.run(25u) == 1);
 }
 
-// The poll thread's debounce and the panel: a release turns it off or on, the press that ended system sleep only on.
+// The poll thread's debounce and the panel: a release turns it off or on, a press that ended system sleep
+// or began in the dark only on.
 struct Screen {
     WakePress wake;
+    PressStart start;
     KeyLevel  key = KeyLevel::Up;
     bool      cand = false, stable = false, on = true, woke = false;
     unsigned  count = 0, releases = 0;
@@ -191,11 +193,12 @@ struct Screen {
     void run(unsigned polls) {
         while (polls--) {
             const bool down = key == KeyLevel::Down; // an unreadable key reads as up
+            pressStartStep(start, down, cand, stable, !on);
             if (down == cand) { if (count < 2u) ++count; } else { cand = down; count = 1u; }
             if (woke) { woke = false; wakePressBegin(wake); }
             if (count >= 2u && cand != stable) {
                 stable = cand;
-                if (!stable) { ++releases; on = !on || wake.held; }
+                if (!stable) { ++releases; on = !on || wake.held || start.dark; }
             }
             wakePressStep(wake, key, stable);
         }
@@ -250,6 +253,33 @@ void testWakeWithoutKey() {
     CHECK(s.releases == 1u && !s.on);
 }
 
+// The panel is lit some time after the wake. A press that begins before that and ends after it is meant to light it.
+void testPressBeforePanelLights() {
+    for (unsigned lit : {1u, 2u, 10u, 200u}) { // polls the key is down before the panel lights
+        for (unsigned up : {2u, 3u, 8u}) {     // and up before the press, the wake press being over
+            Screen s;
+            s.on = false;
+            s.woke = true;
+            s.run(up);
+            s.key = KeyLevel::Down;
+            s.run(lit);
+            s.on = true; // the wake, the cover or the charger
+            s.run(8u);
+            s.key = KeyLevel::Unknown; // a stray sample is not a new press
+            s.run(1u);
+            s.key = KeyLevel::Down;
+            s.run(8u);
+            s.key = KeyLevel::Up;
+            s.run(8u);
+            CHECK(s.releases == 1u && s.on);
+            s.press(4u);
+            CHECK(s.releases == 2u && !s.on);
+            s.press(4u);
+            CHECK(s.releases == 3u && s.on);
+        }
+    }
+}
+
 // A wake by the network or an alarm is not noted and leaves the panel dark: the first press lights it, the next does not.
 void testPressAfterDarkWake() {
     Screen s;
@@ -286,6 +316,7 @@ void testWakePressUnreadableKey() {
 int main() {
     testReleaseAfterWake();
     testWakeWithoutKey();
+    testPressBeforePanelLights();
     testPressAfterDarkWake();
     testWakePressUnreadableKey();
     testDuration();
@@ -296,6 +327,6 @@ int main() {
     testDarkPanel();
     testUnreadableKey();
     testClockBackwards();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake)");
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights)");
     return 0;
 }

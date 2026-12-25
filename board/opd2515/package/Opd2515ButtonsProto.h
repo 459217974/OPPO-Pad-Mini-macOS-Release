@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown, and which press ended system sleep. No kernel dependencies; shared by
+// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown, and which presses only light the panel. No kernel dependencies; shared by
 // Opd2515Buttons.cpp and tests/buttons_host_test.cpp.
 #pragma once
 
@@ -76,6 +76,18 @@ inline void wakePressStep(WakePress &s, KeyLevel power, bool pressed) {
     if (!s.held) return;
     s.ups = power != KeyLevel::Up ? 0u : s.ups < kPowerHoldUps ? static_cast<uint8_t>(s.ups + 1u) : s.ups;
     if (s.ups >= kPowerHoldUps && !pressed) s.held = false;
+}
+
+// A press that began on a dark panel is meant to light it: its release leaves the panel on even if a wake, the cover or
+// the charger lit it while the key was down. After a wake the panel stays dark for some 300 ms with the key usable.
+struct PressStart {
+    bool dark = false;
+};
+
+// Call once per poll, before its key transitions are handled. `down`, `wasDown`: the key in this sample and in the one
+// before; `pressed`: the debounced state, which a stray sample during a press does not change.
+inline void pressStartStep(PressStart &s, bool down, bool wasDown, bool pressed, bool screenOff) {
+    if (down && !wasDown && !pressed) s.dark = screenOff;
 }
 
 } // namespace opd2515_buttons
