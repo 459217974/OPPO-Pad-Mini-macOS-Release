@@ -501,6 +501,7 @@ struct WifiCtrlState {
     volatile bool     pendDisconnect = false;
     LinkCheck         linkCheck;
     StaTraffic        staTraffic;
+    GroupKeyRetry     groupKeys;
     QuietWatch        quietWatch;
     LinkCheck         saCheck;             // SA Queries to the AP, see wifiQuietTick()
     uint16_t          saSalt = 0u;         // a query's transaction id is its descriptor id xor this
@@ -3251,6 +3252,7 @@ void wifiApplyPostConnectParams();
 
 bool wifiInstallWpa2Key(uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
                         const uint8_t *key, uint32_t keyLen, const uint8_t *rsc) {
+    gWifi.groupKeys.waiting = false;
     gWifi.gotInstallKeyComp = false;
     gWifi.installKeyStatus = 0xffu;
     uint8_t tkipSwapped[32];
@@ -3274,6 +3276,55 @@ bool wifiInstallWpa2Key(uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
                              keyIdx, keyFlags, gWifi.gotInstallKeyComp ? 1u : 0u, gWifi.installKeyStatus);
     }
     return ok;
+}
+
+// Installs those of the session's group keys that `want` names. Returns the ones that are not installed.
+__attribute__((noinline))
+uint8_t wifiInstallGroupKeys(uint8_t want, uint16_t *failSt) {
+    if (want & kGroupKeyGtk) {
+        const uint32_t gtkLen = gWifi.wpa2.gtkLen ? gWifi.wpa2.gtkLen : 16u;
+        const uint32_t gtkCipher = (gtkLen >= 32u) ? kWmiCipherTkip : kWmiCipherAesCcm;
+        if (!wifiInstallWpa2Key(gWifi.wpa2.gtkKeyIdx, kWmiKeyGroup, gtkCipher, gWifi.wpa2.gtk, gtkLen, gWifi.wpa2.gtkRsc)) {
+            *failSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfdu);
+            return want;
+        }
+        want &= static_cast<uint8_t>(~kGroupKeyGtk);
+    }
+    if (want & kGroupKeyIgtk) {
+        if (!wifiInstallWpa2Key(gWifi.wpa2.igtkKeyIdx, kWmiKeyGroup, kWmiCipherAesCmac,
+                                gWifi.wpa2.igtk, 16u, gWifi.wpa2.igtkIpn)) {
+            *failSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfcu);
+            return want;
+        }
+        want &= static_cast<uint8_t>(~kGroupKeyIgtk);
+    }
+    return want;
+}
+
+// Worker thread: tries again with the group keys that the firmware did not take, then ends the connection.
+__attribute__((noinline))
+void wifiGroupKeyTick(uint64_t nowMs) {
+    GroupKeyRetry &g = gWifi.groupKeys;
+    if (g.missing == 0u || __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) return;
+    if (gWifi.staState != OPD_STA_UP) return g.stop();
+    if (gWifi.gotInstallKeyComp && gWifi.installKeyStatus == 0u) g.lateSuccess();
+    const uint32_t status = gWifi.installKeyStatus;
+    const KeyStep step = g.step(nowMs);
+    if (step == KeyStep::Retry) {
+        const uint8_t want = g.missing;
+        uint16_t st = 0u;
+        const uint8_t left = wifiInstallGroupKeys(want, &st);
+        sm8845_usbcon_printf("[wifi] group key install, retry %u/%u: wanted=%u missing=%u status=%u\r\n", g.tries, kGroupKeyRetries, want, left, st);
+        g.tried(want, left, !gWifi.gotInstallKeyComp, wifiNowMs());
+    } else if (step == KeyStep::Lost) {
+        sm8845_usbcon_printf("[wifi] the firmware does not take the new group key (status=%u): disconnecting\r\n", status);
+        opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_KEY_INSTALL, static_cast<uint16_t>(status),
+                           gWifi.connFreqMhz, gWifi.connAkm,
+                           static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
+                           gWifi.connSsid, gWifi.connSsidLen);
+        __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
+        if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(16); // 802.11 reason: group key handshake timeout
+    }
 }
 
 void wifiApplyEnterpriseMskIfPending() {
@@ -3399,20 +3450,11 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
             keyFailSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfeu);
         }
     }
-    if (keysOk && act.installGtk) {
-        const uint32_t gtkLen = gWifi.wpa2.gtkLen ? gWifi.wpa2.gtkLen : 16u;
-        const uint32_t gtkCipher = (gtkLen >= 32u) ? kWmiCipherTkip : kWmiCipherAesCcm;
-        if (!wifiInstallWpa2Key(gWifi.wpa2.gtkKeyIdx, kWmiKeyGroup, gtkCipher, gWifi.wpa2.gtk, gtkLen, gWifi.wpa2.gtkRsc)) {
-            keysOk = false;
-            keyFailSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfdu);
-        }
-    }
-    if (keysOk && act.installIgtk) {
-        if (!wifiInstallWpa2Key(gWifi.wpa2.igtkKeyIdx, kWmiKeyGroup, kWmiCipherAesCmac,
-                                gWifi.wpa2.igtk, 16u, gWifi.wpa2.igtkIpn)) {
-            keysOk = false;
-            keyFailSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfcu);
-        }
+    const uint8_t groupKeys = static_cast<uint8_t>((act.installGtk ? kGroupKeyGtk : 0u) | (act.installIgtk ? kGroupKeyIgtk : 0u));
+    if (keysOk && groupKeys != 0u) {
+        const uint8_t left = wifiInstallGroupKeys(groupKeys, &keyFailSt);
+        keysOk = left == 0u;
+        if (gWifi.staState == OPD_STA_UP) gWifi.groupKeys.tried(groupKeys, left, !gWifi.gotInstallKeyComp, wifiNowMs());
     }
     if (!keysOk && gWifi.staState == OPD_STA_KEYS) {
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_KEY_INSTALL, keyFailSt,
@@ -5677,6 +5719,7 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 void wifiDoDisconnect() {
     gWifi.linkCheck.stop();
     gWifi.saCheck.stop();
+    gWifi.groupKeys.stop();
     // Send clean 802.11 Deauth (reason 3 = DEAUTH_LEAVING) before teardown so AP clears STA state cleanly
     if (gWifi.vdevUp && gWifi.peerCreated) {
         const bool pmfProt = gWifi.connPmf && gWifi.wpa2.hasPtk;
@@ -6788,6 +6831,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         // 5. Timeouts for active scan or WPA2 handshake + AWDL S1 worker tick
         uint64_t nowMs = wifiNowMs();
         wifiAwdlTickWorker(nowMs);
+        wifiGroupKeyTick(nowMs);
         wifiLinkCheckTick(nowMs);
         wifiQuietTick(nowMs);
         if (gWifi.scanActive && nowMs >= gWifi.scanDeadlineMs) {
@@ -7108,6 +7152,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
     gWifi.linkCheck.stop();
     gWifi.saCheck.stop();
+    gWifi.groupKeys.stop();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;

@@ -1322,6 +1322,48 @@ struct QuietWatch {
     }
 };
 
+constexpr uint8_t  kGroupKeyGtk     = 1u;
+constexpr uint8_t  kGroupKeyIgtk    = 2u;
+constexpr uint32_t kGroupKeyRetries = 3u;
+constexpr uint32_t kGroupKeyRetryMs = 1000u;
+
+enum class KeyStep : uint32_t { None, Retry, Lost };
+
+// Group keys that the AP changed on a running connection and the firmware did not take. Without them the AP's broadcast and
+// multicast frames, ARP and DHCP among them, are lost. Used by the Wi-Fi worker thread only.
+struct GroupKeyRetry {
+    uint8_t  missing = 0u;
+    uint32_t tries = 0u;
+    uint64_t dueMs = 0u;
+    bool     waiting = false; // the firmware has not answered the last request, which was for the lowest of `missing`
+
+    void stop() { *this = GroupKeyRetry{}; }
+    // After an attempt with the keys `asked`, of which `left` are not installed. A new message from the AP does not start
+    // the count again.
+    void tried(uint8_t asked, uint8_t left, bool noAnswer, uint64_t now) {
+        missing = static_cast<uint8_t>((missing & ~asked) | left);
+        if (missing == 0u) return stop();
+        waiting = noAnswer && (left & missing & (~missing + 1u)) != 0u;
+        dueMs = now + kGroupKeyRetryMs;
+    }
+    // The answer came after all. A key that is in use must not be installed again: that resets its replay counter.
+    void lateSuccess() {
+        if (!waiting) return;
+        waiting = false;
+        missing &= static_cast<uint8_t>(missing - 1u);
+        if (missing == 0u) stop();
+    }
+    KeyStep step(uint64_t now) {
+        if (missing == 0u || now < dueMs) return KeyStep::None;
+        if (tries >= kGroupKeyRetries) {
+            stop();
+            return KeyStep::Lost;
+        }
+        tries++;
+        return KeyStep::Retry;
+    }
+};
+
 // Probe request to one AP.
 inline uint32_t buildProbeReqFrame(uint8_t *out, uint32_t cap, const uint8_t sta[6], const uint8_t bssid[6],
                                    const uint8_t *ssid, uint8_t ssidLen, bool is5Ghz, uint16_t seqNum) {

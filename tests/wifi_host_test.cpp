@@ -2733,7 +2733,57 @@ static void testQuietWatch() {
     assert(c.step(1000u + kLinkProbes * kLinkProbeMs, false, false) == LinkStep::Lost && !c.isProbe(0x7ffdu));
 }
 
+static void testGroupKeyRetry() {
+    using namespace opd2515_wmi;
+    constexpr uint8_t kBoth = kGroupKeyGtk | kGroupKeyIgtk;
+    GroupKeyRetry g;
+    assert(g.step(1u) == KeyStep::None);
+    g.tried(kBoth, 0u, false, 1000u);
+    assert(g.missing == 0u && g.step(9000u) == KeyStep::None);
+
+    g.tried(kBoth, kBoth, false, 1000u); // the firmware refuses each time
+    uint64_t now = 1000u;
+    for (uint32_t i = 0u; i < kGroupKeyRetries; ++i) {
+        assert(g.step(now + kGroupKeyRetryMs - 1u) == KeyStep::None);
+        now += kGroupKeyRetryMs;
+        assert(g.step(now) == KeyStep::Retry && g.missing == kBoth);
+        g.lateSuccess(); // nothing is outstanding
+        g.tried(kBoth, kBoth, false, now);
+    }
+    assert(g.step(now + kGroupKeyRetryMs - 1u) == KeyStep::None);
+    assert(g.step(now + kGroupKeyRetryMs) == KeyStep::Lost && g.missing == 0u);
+    assert(g.step(now + 60000u) == KeyStep::None); // once
+
+    g.tried(kBoth, kGroupKeyIgtk, false, 1000u); // only what is missing is asked for again
+    assert(g.step(2000u) == KeyStep::Retry && g.missing == kGroupKeyIgtk);
+    g.tried(kGroupKeyIgtk, 0u, false, 2000u);
+    assert(g.missing == 0u && g.tries == 0u);
+
+    g.tried(kBoth, kBoth, true, 1000u); // the answer for the first of two comes late
+    g.lateSuccess();
+    assert(g.missing == kGroupKeyIgtk && !g.waiting);
+    g.lateSuccess();
+    assert(g.missing == kGroupKeyIgtk && g.step(2000u) == KeyStep::Retry);
+    g.tried(kGroupKeyIgtk, kGroupKeyIgtk, true, 2500u);
+    g.lateSuccess();
+    assert(g.missing == 0u && g.step(9000u) == KeyStep::None);
+
+    g.tried(kGroupKeyGtk, kGroupKeyGtk, false, 1000u); // new messages from the AP while a key is missing
+    assert(g.step(2000u) == KeyStep::Retry);
+    g.tried(kGroupKeyGtk, kGroupKeyGtk, false, 2000u);
+    g.tried(kGroupKeyIgtk, 0u, false, 2100u);
+    assert(g.missing == kGroupKeyGtk && g.tries == 1u && !g.waiting);
+    g.tried(kGroupKeyGtk, kGroupKeyGtk, true, 2200u);
+    assert(g.tries == 1u);
+    g.tried(kGroupKeyIgtk, kGroupKeyIgtk, true, 2300u); // the answer would be for the second key, the first stays missing
+    g.lateSuccess();
+    assert(g.missing == kBoth);
+    g.stop();
+    assert(g.step(9000u) == KeyStep::None);
+}
+
 int main() {
+    testGroupKeyRetry();
     testQuietWatch();
     testStaTraffic();
     testLinkCheck();
