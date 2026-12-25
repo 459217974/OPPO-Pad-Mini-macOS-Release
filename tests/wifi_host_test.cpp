@@ -299,7 +299,8 @@ static void testCeHtcWmiWire() {
         assert(buildWmiGtkOffloadCmd(gtk, 0u, false, keys, replay) == 0x34u);
         assert(opd2515_wmi::rdLe32(gtk + 8u) == 0x02000000u && gtk[0x1du] == 0u);
     }
-    assert(sleepDtim(0u) == 0u && sleepDtim(3u) == 3u && sleepDtim(9u) == 3u);
+    assert(sleepDtim(0u, true) == 0u && sleepDtim(0u, false) == 3u);
+    for (bool net : {false, true}) assert(sleepDtim(1u, net) == 1u && sleepDtim(2u, net) == 2u && sleepDtim(9u, net) == 3u);
     assert(sleepWowFlags(0u, 0u) == 0u && sleepWowFlags(4u, 1u) == 4u && sleepWowFlags(4u, 2u) == 0x64u);
     assert(buildWmiWowEnableCmd(buf, 0u, 0u) == 0x10u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0077000cu && opd2515_wmi::rdLe32(buf + 0x04u) == 1u);

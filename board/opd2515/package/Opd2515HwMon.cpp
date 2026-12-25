@@ -1611,7 +1611,7 @@ static void registerSysctls() {
     regSetting(&gOidDeepParts, "deep_sleep_parts", &opd2515_deep_sleep_parts, 511, "Of a deep sleep: 1=PCIe manager 2=AOP 4=GPU 8=SN1/SN5/IP0 16=nsp2 32=display 64=mmcx (needs 32 and 128) 128=ordered wake votes 256=audio processor asleep");
     regSetting(&gOidDeepGuard, "deep_sleep_guard", &opd2515_deep_sleep_guard, 2, "Watchdog in a deep sleep: 0=none, 1=pieces of 20 s until three have come back with CX off, then stopped while the cores are, 2=always pieces of 20 s");
     regSetting(&gOidDeepNet, "deep_sleep_net", &opd2515_deep_sleep_net, 1, "1=deep sleep also with wake for network access in effect, 0=not then");
-    regSetting(&gOidWifiDtim, "wifi_sleep_dtim", &opd2515_wifi_sleep_dtim, 3, "asleep, Wi-Fi wakes for one DTIM beacon out of this many (1 to 3), 0=as the firmware does it");
+    regSetting(&gOidWifiDtim, "wifi_sleep_dtim", &opd2515_wifi_sleep_dtim, 3, "asleep, Wi-Fi wakes for one DTIM beacon out of this many (1 to 3), 0=3 without network wake, else 1");
     regChild(&gOidDeepStatus, "deep_sleep_status", kRoString, sysctlDeepStatus, "A", "The last system sleeps with deep_sleep on: why not deep, parts, times");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");

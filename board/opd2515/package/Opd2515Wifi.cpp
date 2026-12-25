@@ -41,7 +41,7 @@ extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
 
-// kern.opd2515.wifi_sleep_dtim: in a system sleep the firmware wakes for one DTIM beacon out of this many. 0 leaves it to the firmware.
+// kern.opd2515.wifi_sleep_dtim: in a system sleep the firmware wakes for one DTIM beacon out of this many. 0 chooses, see sleepDtim().
 // Broadcast frames after the skipped ones are lost, unicast ones wait in the access point.
 volatile uint32_t opd2515_wifi_sleep_dtim = 0u;
 
@@ -6720,7 +6720,7 @@ int32_t wifiWowEnter() {
         (void)wmiSendCmd(kWmiCmdHwDataFilter, buf, buildWmiHwDataFilterCmd(buf, 0u, true, kFilterBroadcast));
     }
     wifiWowOffload(true);
-    const uint32_t dtim = sleepDtim(__atomic_load_n(&opd2515_wifi_sleep_dtim, __ATOMIC_ACQUIRE));
+    const uint32_t dtim = sleepDtim(__atomic_load_n(&opd2515_wifi_sleep_dtim, __ATOMIC_ACQUIRE), (gWifiWowCfg & kWowMagic) != 0u);
     if (dtim > 1u || gWifiWowDtim > 1u) {
         const bool ok = wmiSetVdevParam(kVdevParamMaxLiModDtim, kSleepBeaconsMax) && wmiSetVdevParam(kVdevParamModulatedDtim, dtim > 1u ? dtim : 1u);
         gWifiWowDtim = ok ? dtim : 0u;

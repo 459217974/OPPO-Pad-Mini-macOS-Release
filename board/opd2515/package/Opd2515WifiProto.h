@@ -252,7 +252,11 @@ constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP
 // WMI_WOW_ENABLE flags: the whole system sleeps, and the DTIM skipping above is wanted.
 constexpr uint32_t kWowFlagSystemSuspend = 1u << 5, kWowFlagModulatedDtim = 1u << 6;
 constexpr uint32_t kSleepDtimMax = 3u, kSleepBeaconsMax = 6u; // the access point was told 10 beacons, see Opd2515Wpa2.h
-inline uint32_t sleepDtim(uint32_t wanted) { return wanted > kSleepDtimMax ? kSleepDtimMax : wanted; }
+// wanted 0: with network wake in effect the firmware hears every DTIM beacon as before, a lost ARP request would hide the tablet from the one who
+// calls it. Without it nobody is expected to call, and most beacons are skipped.
+inline uint32_t sleepDtim(uint32_t wanted, bool netWake) {
+    return wanted == 0u ? (netWake ? 0u : kSleepDtimMax) : wanted > kSleepDtimMax ? kSleepDtimMax : wanted;
+}
 inline uint32_t sleepWowFlags(uint32_t flags, uint32_t dtim) {
     return dtim > 1u ? flags | kWowFlagSystemSuspend | kWowFlagModulatedDtim : flags;
 }
