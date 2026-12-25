@@ -592,7 +592,7 @@ struct WifiCtrlState {
     uint16_t          awdlChanSeqFreqs[16] = {};
     uint8_t           awdlChanSeqCount = 0u;
     uint8_t           awdlChanSeqIdx = 0u;
-    uint8_t           awdlSvcTlvs[1536] = {};
+    uint8_t           awdlSvcTlvs[1536] = {}; // SHENG_AWDL_MIF_SVC_TLVS_MAX
     uint16_t          awdlSvcTlvsLen = 0u;
     uint8_t           awdlSvcTlvsSnap[1536] = {};
     uint32_t          awdlKickoutCount = 0u;

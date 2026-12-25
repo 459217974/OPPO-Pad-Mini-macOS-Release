@@ -687,7 +687,7 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
             uint32_t rl = 3u + static_cast<uint32_t>(tl);
             if (epos + rl > p.extraTlvsLen) break;
             if (tt != kTlvServiceParams) {
-                if (pos + rl > cap) return 0u;
+                if (pos + rl > cap) break; // the frame goes out with the records that fit
                 memcpy(out + pos, p.extraTlvs + epos, rl);
                 pos += rl;
             }
