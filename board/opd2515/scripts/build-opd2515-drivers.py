@@ -1152,7 +1152,17 @@ nld_patches = [
         '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||\n'
         '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;\n'
         '            } else if(!putNumber(attributes,"MaxHorizontalImageSize",opd2515_disp::kPanelWidthCm) ||\n'
-        '                      !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;',
+        '                      !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;\n'
+        '            // Experiment, boot-arg dpu-vrr=1: QuartzCore then adds a variable-rate variant of every mode above the minimum.\n'
+        '            // It reads the rates as 16.16 fixed point. The panel itself still runs at one of its four fixed rates.\n'
+        '            unsigned vrrArg=0;\n'
+        '            if(!dpout)PE_parse_boot_argn("dpu-vrr",&vrrArg,sizeof(vrrArg));\n'
+        '            if(vrrArg==1) {\n'
+        '                if(!attributes->setObject("SupportsVariableRefreshRate",kOSBooleanTrue) ||\n'
+        '                   !putNumber(attributes,"MinimumVariableRefreshRate",60u<<16) ||\n'
+        '                   !putNumber(attributes,"MaximumVariableRefreshRate",144u<<16))break;\n'
+        '                __atomic_store_n(&opd2515_ui_vrr_en,2u,__ATOMIC_RELEASE);\n'
+        '            }',
     ),
     (
         '        uint32_t widthMm=0,heightMm=0;\n'
@@ -1395,7 +1405,11 @@ nld_patches = [
         '        const uint64_t interval=(1ull<<32)/hz;\n'
         '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
         '        words[0]=interval;words[1]=machTime;\n'
-        '        if(fixed || dpout || (locked==1 && vrr==0u)){words[2]=interval;words[3]=machTime;}',
+        '        if(fixed || dpout || (locked==1 && vrr==0u)){words[2]=interval;words[3]=machTime;}\n'
+        '        else if(vrr==2u) {\n'
+        '            const uint64_t slowest=(1ull<<32)/60;\n'
+        '            words[2]=slowest;words[3]=0;nanoseconds_to_absolutetime(slowest*1000000000ull>>32,&words[3]);\n'
+        '        }',
     ),
     (
         '        native_legacy_vsync_observed(5,hz);',

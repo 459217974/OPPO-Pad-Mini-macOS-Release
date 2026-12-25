@@ -281,7 +281,7 @@ volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
 extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (frames go out at the panel rate, product default); 24..90=experiment-only pacing
-extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range
+extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range, 2=60..hz (boot-arg dpu-vrr=1)
 extern "C" uint32_t opd2515_dpu_get_panel_fps(void);
 extern "C" void opd2515_dpu_refresh_note_frame(uint64_t nowAbs);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
