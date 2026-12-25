@@ -165,7 +165,7 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli, d
             best = m;
         }
     }
-    if (best && bestFit.sizeDiff <= 4.0) {
+    if (best && isWantedDisplaySize(bestFit)) {
         CGDisplayConfigRef cfg = nullptr;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             CGConfigureDisplayWithDisplayMode(cfg, d, best, nullptr);
@@ -355,7 +355,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     DisplayAlignState savedDisplay;
     {
         bool hasDisp = false;
-        uint64_t rot = 0, sc = 2500;
+        uint64_t rot = 0, sc = kDefaultDisplayScaleMilli;
         bool autoRot = true, locked = false, dynVol = true;
         if (json_detail::findJsonBool(statusResp, "displayStatePresent", hasDisp) && hasDisp) {
             (void)json_detail::findJsonU64(statusResp, "displayRotationDeg", rot);

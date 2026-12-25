@@ -1280,6 +1280,12 @@ struct DisplayModeFit {
     double refreshHz = 0.0;
 };
 
+// Whether the mode found is the wanted size, up to rounding. When the wanted scale does not exist, for example after its
+// display override was removed, the current mode stays.
+inline bool isWantedDisplaySize(const DisplayModeFit &fit) {
+    return fit.sizeDiff <= 4.0;
+}
+
 // The mode list holds one entry per refresh rate for each size. Size decides first; among equal sizes the entry nearest to
 // wantHz wins, and the first one when wantHz is unknown.
 inline bool isBetterDisplayMode(const DisplayModeFit &candidate, const DisplayModeFit &best, double wantHz) {

@@ -583,6 +583,8 @@ static void testDisplayOrientationAlignment() {
     CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 120), 120.0), "the wanted refresh rate stays chosen");
     CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 60), 0.0), "the first mode stays when no refresh rate is wanted");
     CHECK(isBetterDisplayMode(fit(600, 60), DisplayModeFit{}, 0.0), "any mode beats no mode");
+    CHECK(isWantedDisplaySize(fit(1, 144)) && !isWantedDisplaySize(fit(420, 144)) && !isWantedDisplaySize(DisplayModeFit{}),
+          "without the 2.5x mode, 2x is not taken for it and the current mode stays");
     CHECK(scaledModeLostRefreshRate(2500u, 144.0, 60.0), "a scaled mode that fell to 60 Hz is set again");
     CHECK(!scaledModeLostRefreshRate(2500u, 144.0, 143.9), "a scaled mode at its refresh rate stays");
     CHECK(!scaledModeLostRefreshRate(2500u, 0.0, 60.0), "an unknown earlier refresh rate changes nothing");

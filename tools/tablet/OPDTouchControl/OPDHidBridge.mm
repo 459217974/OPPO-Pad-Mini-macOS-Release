@@ -87,7 +87,7 @@ static double currentRefreshHz(CGDirectDisplayID d) {
     return hz;
 }
 
-// Sets the HiDPI mode nearest to targetEff. wantHz is the refresh rate from before a rotation, 0 to keep the current one.
+// Sets the HiDPI mode of targetEff, if it exists. wantHz is the refresh rate from before a rotation, 0 to keep the current one.
 static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double wantHz) {
     if (targetEff <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
@@ -122,7 +122,7 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double wan
         fit.refreshHz = CGDisplayModeGetRefreshRate(m);
         if (opd_unlock::isBetterDisplayMode(fit, bestFit, wantHz)) { bestFit = fit; best = m; }
     }
-    if (best) {
+    if (best && opd_unlock::isWantedDisplaySize(bestFit)) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);

@@ -20,7 +20,12 @@ DIR="${ROOT}/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
 DST="${DIR}/DisplayProductID-756e6b6e"
 BACKUP_DIR="${ROOT}/Library/Application Support/org.unixnu.opd-display-override"
 BACKUP="${BACKUP_DIR}/DisplayProductID-756e6b6e.before"
+# A copy of the file this script installed. It tells an older version of the script's file from a file of another program.
+RECORD="${BACKUP_DIR}/DisplayProductID-756e6b6e.installed"
 SCALE_BIN="${SCALE_BIN:-/Users/macos/bin/opd-display-scale}"
+
+# WindowServer runs as another user and has to read the folders.
+umask 022
 
 die() { echo "错误：$*" >&2; exit 1; }
 
@@ -30,32 +35,48 @@ need_root() {
     [ -n "$ROOT" ] || [ "$(id -u)" -eq 0 ] || die "需要管理员权限，请在命令前加 sudo。"
 }
 
-# Writes $1 to $2 through a temporary file in the same folder, so $2 is either the old file or the complete new one.
+same() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
+
+# Removes unfinished copies, also those of a run that lost power, and the folders that are empty,
+# from the innermost to /Library/Displays.
+clean_up() {
+    rm -f "${DIR:?}/.opd-override."* "${BACKUP_DIR:?}/.opd-override."*
+    rmdir "${BACKUP_DIR:?}" 2>/dev/null || true
+    local d="$DIR"
+    while [ "$d" != "${ROOT}/Library" ]; do
+        [ ! -d "$d" ] || rmdir "${d:?}" 2>/dev/null || break
+        d="$(dirname "$d")"
+    done
+}
+
+# Writes $1 to $2 through a temporary file in the same folder, so $2 is either the old file or the complete new one,
+# also after a power loss.
 put_file() {
     local tmp
-    tmp="$(mktemp "$(dirname "$2")/.opd-override.XXXXXX")"
-    if ! { cp "$1" "$tmp" && cmp -s "$1" "$tmp" && chmod 0644 "$tmp" && { [ -n "$ROOT" ] || chown root:wheel "$tmp"; } && mv -f "$tmp" "$2"; }; then
-        rm -f "$tmp"
+    mkdir -p "$(dirname "$2")" || die "无法创建文件夹 $(dirname "$2")。"
+    tmp="$(mktemp "$(dirname "$2")/.opd-override.XXXXXX")" || die "无法写入 $(dirname "$2")。"
+    if ! { cp "$1" "$tmp" && cmp -s "$1" "$tmp" && chmod 0644 "$tmp" && { [ -n "$ROOT" ] || chown root:wheel "$tmp"; } &&
+        sync && mv -f "$tmp" "$2" && sync; }; then
         die "写入 $2 失败，原文件没有改动。"
     fi
 }
 
+# Every step leaves a state that both a new installation and --uninstall accept.
 install_override() {
-    need_root
     [ -f "$SRC" ] || die "找不到显示缩放配置：$SRC"
     plutil -lint -s "$SRC" || die "显示缩放配置格式不对：$SRC"
-    if [ -f "$DST" ] && cmp -s "$SRC" "$DST"; then
+    if same "$SRC" "$DST"; then
+        same "$SRC" "$RECORD" || put_file "$SRC" "$RECORD"
         echo "已经安装过，没有改动。"
         return
     fi
-    mkdir -p "$DIR"
     # A backup that exists holds the file from before the first installation and stays.
-    if [ -f "$DST" ] && [ ! -f "$BACKUP" ]; then
-        mkdir -p "$BACKUP_DIR"
+    if [ -f "$DST" ] && [ ! -f "$BACKUP" ] && ! same "$DST" "$RECORD"; then
         put_file "$DST" "$BACKUP"
         echo "原有的配置已备份到 $BACKUP"
     fi
     put_file "$SRC" "$DST"
+    put_file "$SRC" "$RECORD"
     echo "已安装 2.5× 和 2.625× 显示模式，当前倍率没有改变。"
     echo "重启平板后，在「系统设置 → 显示器」或控制中心的「显示与传感器」里选择倍率。"
 }
@@ -74,36 +95,36 @@ select_2x() {
 }
 
 uninstall_override() {
-    need_root
-    if [ ! -f "$DST" ] && [ ! -f "$BACKUP" ]; then
+    # Without a backup and a record, any other file is not from this script and stays, also with --force.
+    if [ ! -f "$BACKUP" ] && [ ! -f "$RECORD" ] && ! same "$DST" "$SRC"; then
         echo "没有安装，不需要卸载。"
         return
     fi
-    if [ -f "$DST" ] && ! cmp -s "$SRC" "$DST" && [ "$FORCE" -eq 0 ]; then
+    if [ -f "$DST" ] && [ "$FORCE" -eq 0 ] && ! same "$DST" "$SRC" && ! same "$DST" "$RECORD" && ! same "$DST" "$BACKUP"; then
         die "$DST 和本脚本安装的内容不同，没有删除。确认不需要后加 --force 再执行。"
     fi
     select_2x
     if [ -f "$BACKUP" ]; then
-        mkdir -p "$DIR"
-        put_file "$BACKUP" "$DST"
-        rm -f "$BACKUP"
+        same "$BACKUP" "$DST" || put_file "$BACKUP" "$DST"
+        # The backup goes last: with it, a run that stopped here can be repeated.
+        rm -f "${RECORD:?}"
+        rm -f "${BACKUP:?}"
         echo "已恢复安装前的配置。"
     else
-        rm -f "$DST"
+        rm -f "${DST:?}"
+        rm -f "${RECORD:?}"
         echo "已删除 2.5× 和 2.625× 显示模式。"
     fi
-    rmdir "$BACKUP_DIR" 2>/dev/null || true
-    # Only empty folders go, from the innermost to /Library/Displays.
-    local d="$DIR"
-    while [ "$d" != "${ROOT}/Library" ] && rmdir "$d" 2>/dev/null; do d="$(dirname "$d")"; done
     echo "重启平板后生效。"
 }
 
 show_status() {
     if [ ! -f "$DST" ]; then
         echo "未安装"
-    elif cmp -s "$SRC" "$DST"; then
+    elif same "$SRC" "$DST"; then
         echo "已安装"
+    elif same "$RECORD" "$DST"; then
+        echo "已安装，但和本脚本带的配置版本不同。重新执行安装可以更新。"
     else
         echo "已有其他配置：$DST"
     fi
@@ -121,6 +142,12 @@ for arg in "$@"; do
         *) usage >&2; die "不认识的参数：$arg" ;;
     esac
 done
+
+if [ "$ACTION" != status ]; then
+    need_root
+    trap 'exit 130' INT TERM HUP
+    trap clean_up EXIT
+fi
 
 case "$ACTION" in
     install) install_override ;;
