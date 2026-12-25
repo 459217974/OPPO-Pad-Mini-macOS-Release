@@ -219,4 +219,41 @@ agx_bo_tally(AgxBoTally * t, uint64_t bytes, bool imported, bool viewed, bool la
 	}
 }
 
+/*
+ * The sizes of one connection's own buffers, for `gpu agx`: class i counts those of at most 16 KiB << i (the last: all larger
+ * ones), and of them those without a CPU view. A class is a hint, not a source: 128 KiB holds Turnip's shader code blocks and
+ * its command stream chunks, both with a CPU view, 4 MiB the Metal runtime's pool units (docs/HARDWARE_REFERENCE.md).
+ *
+ * Shader private memory is 4 shader processors x 4096 fibers x a power of two of at least 512 B: a power of two of at least
+ * 8 MiB, without a CPU view when it is new. `pvt` counts the buffers like that. It is an estimate: an application's texture
+ * can be like that too, and private memory that Turnip takes from its cache of freed buffers has a CPU view and can be a
+ * quarter larger. `large` counts every buffer of at least 8 MiB, so private memory is never more than that.
+ */
+enum { kAgxBoSizeClasses = 15 };
+struct AgxBoSizes {
+	uint32_t n[kAgxBoSizeClasses], unviewed[kAgxBoSizeClasses];
+	uint32_t pvt, large;
+	uint64_t pvt_bytes, large_bytes;
+};
+
+static inline void
+agx_bo_sizes_add(AgxBoSizes * s, uint64_t bytes, bool viewed)
+{
+	uint32_t i = 0;
+
+	while (i < kAgxBoSizeClasses - 1 && bytes > (16384ull << i)) {
+		i++;
+	}
+	s->n[i]++;
+	s->unviewed[i] += viewed ? 0 : 1;
+	if (bytes >= (8ull << 20)) {
+		s->large++;
+		s->large_bytes += bytes;
+		if (!viewed && (bytes & (bytes - 1)) == 0) {
+			s->pvt++;
+			s->pvt_bytes += bytes;
+		}
+	}
+}
+
 #endif /* OPD2515_AGX_BO_HOLD_H */

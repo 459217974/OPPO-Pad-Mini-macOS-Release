@@ -96,6 +96,34 @@ void testMultiBootCrashLoopAndFallback() {
     assert(!d5.useFallback && !d5.trippedNow && d5.failCount == 0u);
 }
 
+// Every start brings the desktop at 20 s and dies at diesAt (0 = runs on). Returns the starts of macos-next until the boot loader chose the
+// stable slot, or 0 if it never did.
+unsigned startsUntilFallback(uint32_t diesAt) {
+    uint32_t cell = 0u;
+    for (unsigned start = 1u; start <= 10u; ++start) {
+        const BgBootDecision d = bgEvaluateOnBoot(cell, false, 2u);
+        if (d.useFallback) return start - 1u;
+        assert(bgComputeOnLaunch(cell, false, d.useFallback, d.failCount, &cell));
+        BgWatchdogState wd = {};
+        bgWatchdogInit(wd, cell, 120u);
+        for (uint32_t up = 6u; up <= 400u && (diesAt == 0u || up < diesAt); up += 2u) {
+            const BgWatchdogAction a = bgWatchdogStep(wd, up >= 20u, up);
+            assert(a != kBgWdogReboot);
+            if (a != kBgWdogConfirm) continue;
+            uint32_t healthy = 0u;
+            assert(bgComputeConfirmHealthy(cell, &healthy));
+            cell = healthy;
+        }
+    }
+    return 0u;
+}
+
+void testCrashAfterDesktop() {
+    assert(startsUntilFallback(60u) == 2u);    // dies a minute after the start, with the desktop up: max_failures = 2 starts, then stable
+    assert(startsUntilFallback(0u) == 0u);     // a kernel that runs on stays the default
+    assert(startsUntilFallback(300u) == 0u);   // a crash after five minutes is no failed start
+}
+
 void testWatchdogStateMachine() {
     // Timeout clamping
     assert(bgClampTimeout(0u) == 0u);
@@ -130,7 +158,20 @@ void testWatchdogStateMachine() {
     bgWatchdogInit(wdOk, armedCell, 120u);
     assert(bgWatchdogStep(wdOk, true, 20u) == kBgWdogContinue);
     assert(bgWatchdogStep(wdOk, true, 22u) == kBgWdogContinue);
-    assert(bgWatchdogStep(wdOk, true, 24u) == kBgWdogConfirm);
+    // The desktop is there, but the start counts as good only after 180 s: a crash or a forced restart before that has to be counted.
+    assert(!bgConfirmOnLeaving(wdOk));
+    assert(bgWatchdogStep(wdOk, true, 24u) == kBgWdogContinue);
+    assert(wdOk.healthy && !wdOk.confirmed && bgConfirmOnLeaving(wdOk));   // an ordered restart now is a good start
+    assert(bgConfirmOnReset(wdOk));                                        // and so is "reboot gbl" on the serial console
+    // A log-out later than the timeout (WindowServer restarts) must not reboot, and the confirmation waits until it is stable again.
+    assert(bgWatchdogStep(wdOk, false, 130u) == kBgWdogContinue);
+    assert(!bgConfirmOnReset(wdOk));   // black screen, restarted over ssh: no good start
+    assert(bgConfirmOnLeaving(wdOk));  // macOS restarts by itself: WindowServer is always gone by then
+    assert(bgWatchdogStep(wdOk, false, 181u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, true, 183u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, true, 185u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, true, 187u) == kBgWdogConfirm);
+    assert(!bgConfirmOnLeaving(wdOk));
     assert(wdOk.confirmed);
     assert(bgWatchdogStep(wdOk, false, 200u) == kBgWdogDone);
 
@@ -198,8 +239,9 @@ void testHilAutoResetWatchdog() {
 int main() {
     testPackClassifyAndForeignGuard();
     testMultiBootCrashLoopAndFallback();
+    testCrashAfterDesktop();
     testWatchdogStateMachine();
     testHilAutoResetWatchdog();
-    std::printf("PASS: boot_guard_host_test (4/4 suites: cell-guard, crash-loop fallback, WS watchdog, HIL autoreset + ASan/UBSan)\n");
+    std::printf("PASS: boot_guard_host_test (5/5 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, HIL autoreset + ASan/UBSan)\n");
     return 0;
 }

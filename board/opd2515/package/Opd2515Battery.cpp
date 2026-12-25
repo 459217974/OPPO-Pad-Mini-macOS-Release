@@ -30,6 +30,7 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515AuxProto.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515BatteryPack.h"
 
 extern "C" {
 #include "Opd2515FastChg.h"
@@ -187,6 +188,18 @@ static inline void put32(uint8_t *p, uint32_t v) {
 } // namespace
 
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
+// powerd reads the battery per pack and per bank and finds both by class name. This battery is one pack with one bank.
+// Layout after yzddmr6/onepluspad-2pro-macos, drivers/soc/power/PowerSource.cpp (Copyright (c) 2026 yzddMr6 and contributors;
+// parts Copyright (c) 2026 Leo Zhang; BSD-2-Clause-Patent).
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+class AppleSmartBatteryBank : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryBank)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+
 class Opd2515Battery : public IOPMPowerSource {
     OSDeclareDefaultStructors(Opd2515Battery)
 
@@ -952,6 +965,61 @@ struct Opd2515Battery : BatteryPollFixture {
         OSSafeReleaseNULL(sym);
     }
 
+    AppleSmartBatteryPack *pack = nullptr;
+    AppleSmartBatteryBank *bank = nullptr;
+
+    struct IntoDictionary {
+        OSDictionary *d;
+        void operator()(const char *key, int64_t val) const {
+            // 64 bits, or a current drawn from the battery reads as four billion mA.
+            if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(val), 64)) {
+                d->setObject(key, n);
+                n->release();
+            }
+        }
+        void operator()(const char *key, const char *val) const {
+            if (OSString *s = OSString::withCString(val)) {
+                d->setObject(key, s);
+                s->release();
+            }
+        }
+    };
+
+    void publishPack(const opd2515_battery::PackReading &r) {
+        OSDictionary *d = OSDictionary::withCapacity(20);
+        if (!d) return;
+        opd2515_battery::describePack(r, IntoDictionary{d});
+        if (const OSSymbol *k = OSSymbol::withCString("BatteryData")) {
+            setPSProperty(k, d);
+            k->release();
+        }
+        const bool fresh = !pack;
+        if (fresh) {
+            AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
+            AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
+            const bool attached = p && b && p->init() && b->init() &&
+                p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
+                b->setProperty("ID", 0ULL, 32) && p->attach(this);
+            if (attached && b->attach(p)) {
+                pack = p;
+                bank = b;
+            } else {
+                if (attached) p->detach(this); // the registry holds a reference while it is attached
+                OSSafeReleaseNULL(b);
+                OSSafeReleaseNULL(p);
+            }
+        }
+        if (pack) {
+            pack->setProperty("BatteryData", d);
+            bank->setProperty("BatteryData", d);
+            if (fresh) { // only now: powerd reads BatteryData as soon as it sees them
+                pack->registerService();
+                bank->registerService();
+            }
+        }
+        d->release();
+    }
+
     void finishCycle() {
         cycles++;
         lastFinishMs = nowMs();
@@ -1045,6 +1113,13 @@ struct Opd2515Battery : BatteryPollFixture {
                 ak->release();
             }
             adapter->release();
+        }
+
+        constexpr uint32_t kPackProps = 0x3fcu; // kPollList[2]..[9]: a value not read yet must not count as 0 mAh
+        if ((validMask & kPackProps) == kPackProps && vals[6] > 0 && vals[7] >= 0 && vals[8] > 0 && vals[9] > 0 &&
+            opd2515_battery::packTemperatureValid(temp)) {
+            publishPack({pct, mv, ma, temp, vals[6] / 1000, vals[9] / 1000, vals[8] / 1000, vals[7],
+                         opd2515_battery::packFull(has(0) && vals[0] == 4, pct)});
         }
 
         if (!published && validMask != 0) {

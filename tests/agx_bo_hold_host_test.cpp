@@ -222,6 +222,31 @@ static void test_tally()
 	assert(t.later == 32u << 20);       // no pages yet: not in own
 }
 
+static void test_sizes()
+{
+	AgxBoSizes s{};
+	agx_bo_sizes_add(&s, 4096, true);
+	agx_bo_sizes_add(&s, 16384, true);
+	agx_bo_sizes_add(&s, 16385, false);
+	agx_bo_sizes_add(&s, 128u << 10, true);             // Turnip's shader code block or command stream chunk
+	agx_bo_sizes_add(&s, 4u << 20, false);              // a pool unit of the Metal runtime
+	assert(s.n[0] == 2 && s.unviewed[0] == 0);
+	assert(s.n[1] == 1 && s.unviewed[1] == 1);
+	assert(s.n[3] == 1 && s.unviewed[3] == 0);
+	assert(s.n[8] == 1 && s.unviewed[8] == 1);
+	assert(s.pvt == 0 && s.large == 0);
+	agx_bo_sizes_add(&s, 8u << 20, false);              // private memory: 512 B a fiber
+	agx_bo_sizes_add(&s, 16u << 20, true);              // private memory from Turnip's cache, or the application's: large only
+	agx_bo_sizes_add(&s, 10u << 20, false);             // the same, a quarter larger than 8 MiB
+	agx_bo_sizes_add(&s, 256u << 20, false);            // 16 KiB a fiber
+	assert(s.n[9] == 1 && s.n[10] == 2 && s.unviewed[10] == 1);
+	assert(s.n[kAgxBoSizeClasses - 1] == 1);
+	assert(s.pvt == 2 && s.pvt_bytes == (264ull << 20));
+	assert(s.large == 4 && s.large_bytes == (290ull << 20));
+	agx_bo_sizes_add(&s, 1ull << 40, false);            // past the last bound: the last class
+	assert(s.n[kAgxBoSizeClasses - 1] == 2);
+}
+
 static void test_wants_later()
 {
 	assert(!agx_bo_wants_later(~0ull, 0));              // off
@@ -241,7 +266,8 @@ int main()
 	test_intentional_gpu_leak_stays_pinned();
 	test_concurrent_bo_vs_view_drop();
 	test_tally();
+	test_sizes();
 	test_wants_later();
-	std::printf("PASS: agx_bo_hold_host_test (8/8 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race + tally + wants-later ASan+UBSan 100%% OK)\n");
+	std::printf("PASS: agx_bo_hold_host_test (9/9 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race + tally + sizes + wants-later ASan+UBSan 100%% OK)\n");
 	return 0;
 }

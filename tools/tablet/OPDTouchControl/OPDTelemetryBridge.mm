@@ -512,6 +512,9 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (BOOL)readHallEnable { return readSysctlInt("kern.opd2515.hall_enable", 0) != 0; }
 - (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
 - (int32_t)readPowerLongPress { return readSysctlInt("kern.opd2515.power_long_press", -1); }
+- (int32_t)readAutoRefresh { return readSysctlInt("kern.opd2515.auto_refresh", -1); }
+- (int32_t)readWifiAutoRejoin { return readSysctlInt("kern.opd2515.wifi_auto_rejoin", -1); }
+- (int32_t)readGpuRecover { return readSysctlInt("kern.opd2515.gpu_recover", -1); }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
 - (int32_t)readUsbOtgMode { return readSysctlInt("kern.opd2515.usb_otg", -1); }

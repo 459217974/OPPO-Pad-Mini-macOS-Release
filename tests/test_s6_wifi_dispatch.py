@@ -25,14 +25,14 @@ def unreachable(stage6: str, wifi: str) -> list[str]:
 class S6WifiDispatchTest(unittest.TestCase):
     def test_current_sources(self):
         wifi = (PKG / "Opd2515Wifi.cpp").read_text()
-        self.assertIn('strcmp(subcmd, "link sa")', wifi)
+        self.assertIn('strcmp(subcmd, "link gone")', wifi)
         self.assertEqual(unreachable((PKG / "Opd2515Stage6.cpp").read_text(), wifi), [])
 
     def test_finds_a_command_that_is_not_let_through(self):
         stage6 = ('} else if (strcmp(arg, "wifi link") == 0 || strncmp(arg, "wifi ps ", 8) == 0) {\n'
                   '    cmd = kS6WifiDatapath;')
-        wifi = 'strcmp(subcmd, "link") strcmp(subcmd, "link sa") strcmp(subcmd, "ps on") strncmp(subcmd, "scan ", 5)'
-        self.assertEqual(unreachable(stage6, wifi), ["link sa", "scan "])
+        wifi = 'strcmp(subcmd, "link") strcmp(subcmd, "link gone") strcmp(subcmd, "ps on") strncmp(subcmd, "scan ", 5)'
+        self.assertEqual(unreachable(stage6, wifi), ["link gone", "scan "])
 
 
 if __name__ == "__main__":

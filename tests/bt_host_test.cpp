@@ -982,6 +982,41 @@ void test_madv_during_conn_wait() {
     assert(find_op(v, 0x2005u) && find_op(v, 0x200au) && e.hw_rand_addr[0] == 0x77u && e.hw_adv_on == 1u);
 }
 
+// A peer connecting to an advertising slot stops advertising in the controller. bluetoothd then turns
+// its other instances off and enables all of them again; every slot has to go out again after that,
+// also when the only slot is enabled a second time without having been turned off.
+void test_madv_restart_after_peer_connects() {
+    uint8_t incoming[22] = { 0x04, 0x3e, 0x13, 0x01, 0x00, 0x45, 0x00, 0x01 };
+    auto enable = [](OpdBtEngine &e, EmitLog &host, uint8_t inst, uint8_t on, uint32_t t) {
+        uint8_t en[6] = { 0x01, 0x4d, 0xfd, 0x02, inst, on };
+        assert(!opd_bt_process_host_pkt(&e, en, sizeof(en), t, EmitLog::emit, &host));
+    };
+    for (uint8_t slots = 1u; slots <= 2u; ++slots) {
+        EmitLog host;
+        OpdBtEngine e;
+        opd_bt_engine_init(&e);
+        madv_enable(e, host, 1u, 0x11u);
+        if (slots == 2u) madv_enable(e, host, 2u, 0x22u);
+        (void)run_madv(e, host, 1000u);
+        assert(e.hw_adv_on == 1u);
+        opd_bt_process_chip_pkt(&e, incoming, sizeof(incoming), 1100u, EmitLog::emit, &host);
+        if (slots == 2u) enable(e, host, 2u, 0u, 1101u);
+        enable(e, host, 1u, 1u, 1102u);
+        if (slots == 2u) enable(e, host, 2u, 1u, 1103u);
+
+        bool seen11 = false, seen22 = false;
+        for (uint32_t t = 1110u; t < 2500u; t += 100u) {
+            const auto v = run_madv(e, host, t);
+            const auto *data = find_op(v, 0x2008u);
+            if (!data) continue;
+            assert(v.back()[1] == 0x0au && v.back()[4] == 0x01u); // ends with advertising enabled
+            seen11 |= ((*data)[5] == 0x11u);
+            seen22 |= ((*data)[5] == 0x22u);
+        }
+        assert(seen11 && seen22 == (slots == 2u) && e.hw_adv_on == 1u);
+    }
+}
+
 // Controller model for the paused-radio transactions. It enforces the Core 5.4 Vol 4 Part E rules
 // the engine relies on by itself: 0x2005 (7.8.4) and the Resolving List commands (7.8.38..7.8.44,
 // 7.8.77) are refused with 0x0C while advertising, scanning or initiating, a second connection
@@ -1697,9 +1732,77 @@ void test_txn_random_faults() {
     }
 }
 
+// Whatever is asked for in whatever state: after the worker has looked, only what it can do now keeps it awake, and nothing it can do is lost.
+// "Can do" is what the loop in Opd2515Bluetooth.c serves: a start only while the controller is down, everything else only while it is up,
+// and what has to be sent only while the TX guard lets it through.
+void test_requests_never_keep_the_worker_awake_for_nothing() {
+    for (uint32_t bits = 0; bits < 256u; ++bits) {
+        OpdBtWork w = {};
+        w.ctrl_up = bits & 1u; w.boot = bits & 2u; w.stop = bits & 4u; w.scan = bits & 8u; w.sco_flow = (bits & 16u) ? 1 : -1;
+        const uint32_t txLen = (bits & 32u) ? 12u : 0u;
+        const bool txPaused = bits & 64u;
+        w.tx_off = bits & 128u;
+        const OpdBtWork asked = w;
+        opd_bt_work_drop_done(&w);
+        const bool toSend = asked.sco_flow >= 0 || (txLen != 0u && !txPaused);
+        const bool doable = asked.ctrl_up ? (asked.stop || asked.scan || (toSend && !asked.tx_off)) : asked.boot;
+        assert(opd_bt_work_waits(&w, txLen, txPaused) == doable);
+        assert(w.ctrl_up == asked.ctrl_up);
+        if (asked.ctrl_up) assert(w.stop == asked.stop && w.scan == asked.scan && w.sco_flow == asked.sco_flow && w.boot == (asked.boot && asked.stop));
+        else assert(w.boot == asked.boot);
+    }
+}
+
+// bluetoothd reads kern.qbt_power_on while the worker is starting the controller: the read finds it down and asks for a start.
+void test_power_on_read_during_a_start() {
+    OpdBtWork w = {};
+    w.sco_flow = -1;
+    w.boot = true;              // the read
+    w.ctrl_up = true;           // the start that was already running is through
+    opd_bt_work_drop_done(&w);
+    assert(!w.boot && !opd_bt_work_waits(&w, 0u, false));
+}
+
+// `bt down` and a start asked for in the same round: the loop stops the controller, then starts it. The start must not get lost.
+void test_start_asked_for_beside_a_stop() {
+    OpdBtWork w = {};
+    w.sco_flow = -1;
+    w.ctrl_up = w.boot = w.stop = true;
+    opd_bt_work_drop_done(&w);
+    assert(w.boot && w.stop);
+    w.ctrl_up = w.stop = false; // the next round has stopped it
+    opd_bt_work_drop_done(&w);
+    assert(w.boot && opd_bt_work_waits(&w, 0u, false));
+}
+
+// Three failures right after a recovery: the guard trips and does not recover by itself. What is left to send has to wait.
+void test_tripped_guard_lets_the_worker_sleep() {
+    OpdBtTxGuard g;
+    opd_bt_txguard_init(&g);
+    opd_bt_txguard_begin_recovery(&g, 10000u);
+    opd_bt_txguard_end_recovery(&g, true);
+    for (uint32_t i = 1u; i <= OPD_BT_TXGUARD_TRIP_FAILS; ++i) (void)opd_bt_txguard_on_fail(&g, 10000u + i);
+    assert(g.wedged && !g.recover_pending);
+    OpdBtWork w = {};
+    w.ctrl_up = true;
+    w.tx_off = opd_bt_txguard_should_skip_tx(&g);
+    w.sco_flow = 1;
+    opd_bt_work_drop_done(&w);
+    assert(!opd_bt_work_waits(&w, 12u, false));
+    assert(w.sco_flow == 1);
+    opd_bt_txguard_begin_recovery(&g, 20000u);
+    opd_bt_txguard_end_recovery(&g, true);
+    w.tx_off = opd_bt_txguard_should_skip_tx(&g);
+    assert(opd_bt_work_waits(&w, 0u, false)); // now it is sent
+}
+
 } // namespace
 
 int main() {
+    test_power_on_read_during_a_start();
+    test_start_asked_for_beside_a_stop();
+    test_tripped_guard_lets_the_worker_sleep();
+    test_requests_never_keep_the_worker_awake_for_nothing();
     test_rampatch_container_retry();
     test_nvm_patcher();
     test_nvm_iterator();
@@ -1713,6 +1816,7 @@ int main() {
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
     test_madv_during_conn_wait();
+    test_madv_restart_after_peer_connects();
     test_rlist_updates();
     test_rlist_selection();
     test_rlist_failures_release_host();

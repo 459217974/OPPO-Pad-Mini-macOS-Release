@@ -136,6 +136,7 @@ constexpr uint32_t kWmiCmdStaPowersaveMode    = 0x00009001u; // WMI_STA_POWERSAV
 constexpr uint32_t kWmiCmdStaPowersaveParam   = 0x00009002u; // WMI_STA_POWERSAVE_PARAM_CMD (stock seq 1429-1436)
 constexpr uint32_t kWmiCmdStaKeepalive        = 0x0001c005u; // send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4
 constexpr uint32_t kWmiCmdDbglogCfg           = 0x0001d003u; // send_dbglog_cmd_tlv @ 0xeaf64
+constexpr uint32_t kWmiCmdPmfSetSaQuery       = 0x00035001u; // WMI_PMF_OFFLOAD_SET_SA_QUERY_CMDID, FW 0xc04249b4
 constexpr uint32_t kWmiCmdSetCurrentCountry   = 0x0003a001u; // send_set_country_cmd_tlv @ 0xfb314
 constexpr uint32_t kWmiCmdSetInitCountry      = 0x0003a004u; // send_user_country_code_cmd_tlv @ 0xfb5a0
 
@@ -217,6 +218,7 @@ constexpr uint16_t kTlvVdevTsfTstampActionFixed = 0x018au;
 constexpr uint16_t kTlvVdevTsfReportFixed     = 0x018bu;
 constexpr uint16_t kTlvVdevTxRxStreams        = 0x019bu;
 constexpr uint16_t kTlvMgmtTxSendFixed        = 0x01a6u;
+constexpr uint16_t kTlvPmfSetSaQueryFixed     = 0x01b6u;
 constexpr uint16_t kTlvPdevSetHwModeFixed     = 0x0203u;
 constexpr uint16_t kTlvPdevSetAntennaModeFixed= 0x0205u;
 constexpr uint16_t kTlvCoexConfigFixed        = 0x020au;
@@ -1151,6 +1153,22 @@ inline uint32_t buildWmiPdevSetAntennaModeCmd(uint8_t out[0x0c], uint32_t pdevId
     return 0x0cu;
 }
 
+// ---- 20. WMI_PMF_OFFLOAD_SET_SA_QUERY_CMDID (0x35001, FW 0xc04249b4, 16 B) ----
+// While an IGTK is installed the firmware keeps SA Query frames to itself: it answers the AP's queries, drops the AP's answers
+// to a query of the host, and drops an unprotected deauthentication or disassociation frame. After this command such a frame
+// (reasons 6 and 7: the AP does not know this station) makes it query the AP, and report kRoamReasonDeauth when no answer
+// comes. No command takes the setting back: it lasts as long as the vdev.
+constexpr uint32_t kSaQueryRetryMs = 200u;
+constexpr uint32_t kSaQueryRetries = 5u;
+constexpr uint32_t kSaQueryResendMs = 5000u; // after a failed send: with a full ring each try holds the worker thread for 200 ms
+inline uint32_t buildWmiPmfSetSaQueryCmd(uint8_t out[0x10], uint32_t vdevId, uint32_t retryMs, uint32_t retries) {
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPmfSetSaQueryFixed, 0x0cu)); // 0x01b6000c
+    wrLe32(out + 0x04u, vdevId);
+    wrLe32(out + 0x08u, retryMs);
+    wrLe32(out + 0x0cu, retries);
+    return 0x10u;
+}
+
 // ---- WMI_ROAM_EVENTID (0xb001) and the check of a link whose beacons stopped ----
 // Bits 0-3 of the reason word, as the firmware's callers of its roam event builder (wpss 0xc04422cc) pass them. 1 is a
 // better AP, 3 a weak signal, 4 a suitable AP, 6 a failed roam request, 7 the answer to a roam scan command, 8 a BSS
@@ -1280,19 +1298,17 @@ struct StaTraffic {
 constexpr uint32_t kQuietMs     = 10000u;  // no unicast frame for so long, awake and on the AP's channel
 constexpr uint32_t kQuietSent   = 4u;      // unicast frames sent in that time: fewer may be traffic that nobody answers
 constexpr uint32_t kQuietGapMs  = 60000u;  // between two reports of silence
-constexpr uint32_t kRejoinGapMs = 300000u; // between two connections ended because of it: a new one may not help
 
 // Finds a connection that is up but brings nothing: frames go out and no unicast frame comes back. The beacons may go on
-// meanwhile, so the firmware reports nothing. Used by the Wi-Fi worker thread only. The two gaps hold across connections.
+// meanwhile, so the firmware reports nothing. Used by the Wi-Fi worker thread only. The gap holds across connections.
 struct QuietWatch {
     uint32_t from = 0u;    // StaTraffic::sent() at the start of the silence
     uint32_t rx = 0u;
     uint64_t seenMs = 0u;
     uint64_t quietMs = 0u; // of the silence so far, without the time spent scanning
     uint64_t nextMs = 0u;
-    uint64_t rejoinMs = 0u;
 
-    // Whether the AP should be asked now.
+    // Whether to report a silence now.
     bool step(uint64_t now, bool up, bool asleep, bool scanning, const StaTraffic &t) {
         const uint64_t dt = now - seenMs;
         seenMs = now;
@@ -1313,28 +1329,6 @@ struct QuietWatch {
         if (!scanning) quietMs += dt;
         if (scanning || quietMs < kQuietMs || sent < kQuietSent || now < nextMs) return false;
         nextMs = now + kQuietGapMs;
-        return true;
-    }
-    bool mayRejoin(uint64_t now) {
-        if (now < rejoinMs) return false;
-        rejoinMs = now + kRejoinGapMs;
-        return true;
-    }
-};
-
-// Whether the AP answered an SA Query on this connection. An AP that never did, or a firmware that keeps the answers, says
-// nothing by its silence, so only an answered connection may be ended for it. Used by the Wi-Fi worker thread only.
-struct SaQueryProof {
-    bool answered = false;
-    bool asked = false;
-
-    void stop() { *this = SaQueryProof{}; }
-    // Whether to ask now: once per connection, and once more each time the automatic reconnection is switched on.
-    // `possible`: connected with protected management frames, and no other query is running.
-    bool ask(bool wanted, bool possible) {
-        if (!wanted) asked = false;
-        if (!wanted || !possible || answered || asked) return false;
-        asked = true;
         return true;
     }
 };

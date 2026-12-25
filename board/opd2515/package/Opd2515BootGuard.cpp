@@ -7,8 +7,9 @@
 //   - On an armed canary boot (UniXNU.efi set pending=1 for macos-next):
 //       1) Polls live processes every 2s for `WindowServer` (deadlock-free
 //          proc_iterate -> proc_name).
-//       2) Once WindowServer stays alive for 3 consecutive polls (6s), confirms
-//          healthy (clears pending=0, fail_count=0 in sdam@71b8) and exits.
+//       2) Once WindowServer stays alive for 3 consecutive polls (6s) and the system
+//          has been awake for 180s, confirms healthy (clears pending=0, fail_count=0
+//          in sdam@71b8) and exits. An ordered restart or power-off before confirms too.
 //       3) If WindowServer does not stabilize within boot-guard-timeout (default
 //          120s, clamped 30..600s; 0 disables active reboot), triggers clean
 //          sm8845_usbcon_psci_reset() so UniXNU.efi increments fail_count and
@@ -20,6 +21,9 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -32,6 +36,7 @@ extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_psci_reset(void);
+void sm8845_usbcon_register_leaving(void (*fn)(void));
 int  opd2515_sdam71_read_u32(uint8_t off, uint32_t *outVal, uint8_t *outSizeByte, uint8_t *outWrOk);
 int  opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadback);
 
@@ -142,6 +147,7 @@ void refreshSdamSnapshot() {
     }
 }
 
+// One attempt. The callers repeat it: a boot that stays unconfirmed counts as a failed one.
 __attribute__((noinline))
 int doConfirmHealthy(const char *why) {
     refreshSdamSnapshot();
@@ -153,11 +159,6 @@ int doConfirmHealthy(const char *why) {
     }
     uint32_t rb = 0u;
     int rc = opd2515_sdam71_write_u32_bg(newRaw, &rb);
-    // Tried again: a boot that stays unconfirmed counts as a failed one.
-    for (uint32_t i = 0; rc != 0 && i < 5u; ++i) {
-        IOSleep(500);
-        rc = opd2515_sdam71_write_u32_bg(newRaw, &rb);
-    }
     if (rc == 0) {
         gBg.lastRaw = rb;
         gBg.wdog.confirmed = true;
@@ -168,6 +169,16 @@ int doConfirmHealthy(const char *why) {
     } else {
         sm8845_usbcon_printf("\r\n[boot-guard] confirm write FAILED rc=%d (new=0x%08x rb=0x%08x)\r\n",
                              rc, newRaw, rb);
+    }
+    return rc;
+}
+
+// Somebody waits, or the tablet restarts in a moment: an attempt that failed is repeated at once.
+int confirmNow(const char *why) {
+    int rc = doConfirmHealthy(why);
+    for (unsigned turn = 1; turn < 3u && rc != 0; ++turn) {
+        IOSleep(10);
+        rc = doConfirmHealthy(why);
     }
     return rc;
 }
@@ -266,7 +277,7 @@ void bgCmdWorker(void *, wait_result_t) {
         formatStatus(gBgCmdStatusBuf, sizeof(gBgCmdStatusBuf));
         sm8845_usbcon_printf("\r\n[boot-guard] %s\r\n", gBgCmdStatusBuf);
     } else if (req == kCmdConfirm) {
-        (void)doConfirmHealthy("serial");
+        (void)confirmNow("serial");
     } else if (req == kCmdReset) {
         (void)doResetCell();
     } else if (req == kCmdArmNext) {
@@ -325,6 +336,19 @@ void launchBgCmd(uint32_t req, uint32_t arg) {
     }
 }
 
+// Before the serial console or kern.opd2515_reboot_gbl (switch to Android) restarts, in the thread that does it.
+void bgSwitching(void) {
+    if (bgConfirmOnReset(gBg.wdog)) (void)confirmNow("switch");
+}
+
+// Called by IOPMrootDomain in the thread that restarts, before the drivers are stopped.
+IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if ((message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) && bgConfirmOnLeaving(gBg.wdog)) {
+        (void)confirmNow("ordered restart");
+    }
+    return kIOReturnSuccess;
+}
+
 void bgMonitorThread(void *, wait_result_t) {
     if (!gBg.monitorInited) {
         gBg.monitorInited = true;
@@ -356,6 +380,10 @@ void bgMonitorThread(void *, wait_result_t) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] ARMED: slot=%s fails=%u timeout=%us (waiting for WindowServer...)\r\n",
                 slotName(rec.slot), rec.failCount, gBg.wdog.timeoutSec);
+            if (!IOService::getPMRootDomain() || !registerPrioritySleepWakeInterest(bgLeaving, nullptr, nullptr)) {
+                sm8845_usbcon_printf("\r\n[boot-guard] no message about a restart: a restart in the first %us counts as a failed start\r\n",
+                                     kBgSettleUptimeS);
+            }
         }
     }
 
@@ -370,7 +398,11 @@ void bgMonitorThread(void *, wait_result_t) {
 
             const BgWatchdogAction act = bgWatchdogStep(gBg.wdog, pid > 1, up);
             if (act == kBgWdogConfirm) {
-                (void)doConfirmHealthy("WindowServer-alive");
+                // One failed write would count this good start as a failed one, and two of those switch to the stable system.
+                for (unsigned turn = 0; turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
+                    gBg.wdog.confirmed = false;
+                    IOSleep(2000);
+                }
                 wdogDone = true;
             } else if (act == kBgWdogDone) {
                 wdogDone = true;
@@ -406,6 +438,7 @@ void bgMonitorThread(void *, wait_result_t) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET TIMEOUT (%us >= %us) -> PSCI reset!\r\n",
                 up, arDeadline);
+            if (bgConfirmOnReset(gBg.wdog)) (void)confirmNow("autoreset");
             IOSleep(150);
             sm8845_usbcon_psci_reset();
             break;
@@ -500,7 +533,7 @@ extern "C" int opd2515_boot_guard_is_confirmed(void) {
 }
 
 extern "C" int opd2515_boot_guard_ctl(int op) {
-    if (op == 1) return doConfirmHealthy("sysctl");
+    if (op == 1) return confirmNow("sysctl");
     if (op == 2) return doResetCell();
     return -22; // EINVAL
 }
@@ -520,6 +553,7 @@ extern "C" void opd2515_boot_guard_init(void) {
         IOLockUnlock(gBg.lock);
     }
     sm8845_usbcon_register_cmd(opd2515BootGuardUsbconCmd);
+    sm8845_usbcon_register_leaving(bgSwitching);
     thread_t th = nullptr;
     if (kernel_thread_start(bgMonitorThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

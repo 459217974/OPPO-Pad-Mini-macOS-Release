@@ -1,0 +1,43 @@
+The boot guard writes a start down as good after 180 s, or before an ordered restart. The restarts of the serial console and of
+kern.opd2515_reboot_gbl (switch to Android, to GBL) go to PSCI without IOKit messages, so the boot guard is told here.
+
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -1179,6 +1179,16 @@
+ 	u.mon_len = 0;
+ }
+ 
++/* Called before a restart or power-off that was asked for here or by kern.opd2515_reboot_gbl: it ends in PSCI at once, so IOKit tells nobody
++ * (Opd2515BootGuard.cpp). */
++static void (*usbcon_leaving_hook)(void);
++void sm8845_usbcon_register_leaving(void (*fn)(void));
++void
++sm8845_usbcon_register_leaving(void (*fn)(void))
++{
++	usbcon_leaving_hook = fn;
++}
++
+ static void
+ run_monitor_cmd(void)
+ {
+@@ -1187,6 +1197,10 @@
+ 		return;
+ 	}
+ 	u.mon_cmd = 0;
++	/* Not after a panic (busy_wait): that start was no good one. */
++	if (usbcon_leaving_hook && !u.busy_wait && (c == 4 || c == 9 || c == 11 || c == 12 || c == 13)) {
++		usbcon_leaving_hook();
++	}
+ 	if (c == 1) {
+ 		note("\r\n[usbcon] status: %s addr=%u dtr=%u ev=%u rst=%u reconn=%u cfg_in=%lluB out=%lluB pending=%uB dsts=%08x\r\n",
+ 		    u.configured ? "configured" : "unconfigured", u.address, u.line_state & 1,
+@@ -2063,6 +2077,9 @@
+ 			sdam71_probe_ro();
+ 		}
+ 	}
++	if (usbcon_leaving_hook) {
++		usbcon_leaving_hook();
++	}
+ 	uint32_t mapped = (val == 3) ? 4u : (uint32_t)val;
+ 	uint32_t st = os_atomic_load(&u.state, acquire);
+ 	if (st == S_RUN || st == S_HOST) {

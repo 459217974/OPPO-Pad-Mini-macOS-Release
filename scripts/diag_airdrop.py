@@ -66,6 +66,13 @@ def _run(
         return 124, "", f"timeout after {timeout}s"
 
 
+# One `bt vsc` cannot tell a stopped advertiser from a pause: the driver keeps the slots off the air
+# for OPD_BT_ADV_ROTATE_MS after the host sets its address, and waits OPD_BT_TXN_RETRY_MS before it
+# retries. No command is under way in either, so the snapshots are further apart than both.
+BT_SNAPSHOTS = 3
+BT_SNAPSHOT_GAP_SEC = 1.5
+
+
 def collect_serial_snapshot(wait_sec: float = 5.0, no_lease: bool = False) -> tuple[bool, str]:
     """Run all read-only kernel status commands in ONE serial session."""
     cmd = [
@@ -86,10 +93,7 @@ def collect_serial_snapshot(wait_sec: float = 5.0, no_lease: bool = False) -> tu
         "--step",
         "sleep:0.35",
         "--step",
-        "send:bt vsc",
-        "--step",
-        "sleep:0.35",
-        "--step",
+        *["send:bt vsc", "--step", f"sleep:{BT_SNAPSHOT_GAP_SEC}", "--step"] * BT_SNAPSHOTS,
         "send:smmu status",
         "--step",
         "sleep:0.35",
@@ -203,6 +207,32 @@ def _split_sections(text: str) -> dict[str, str]:
     return sections
 
 
+def _bt_snapshots(serial_text: str) -> list[dict[str, int]]:
+    """One dict per `bt vsc`: the ble_madv fields, plus txn_state from the ble_txn line after it.
+
+    Fields are read by name, so a field added by the kernel does no harm."""
+    snaps: list[dict[str, int]] = []
+    for m in re.finditer(r"ble_(madv|txn):([^\r\n]*)", serial_text):
+        fields = {k: int(v, 0) for k, v in re.findall(r"(\w+)=(0x[0-9a-fA-F]+|\d+)", m.group(2))}
+        if m.group(1) == "madv":
+            snaps.append(fields)
+        elif snaps:
+            snaps[-1]["txn_state"] = fields.get("state", 0)
+    return snaps
+
+
+def _bt_stalled(snap: dict[str, int]) -> set[str]:
+    """What bluetoothd has turned on and the chip is not doing, with no command under way."""
+    if any(snap.get(k, 0) for k in ("q", "inflight", "madvP", "hInfl", "txn_state")):
+        return set()
+    stalled = set()
+    if snap.get("enSlots", 0) > 0 and snap.get("hwOn", 1) == 0:
+        stalled.add("advertising slots are enabled but the chip is not advertising")
+    if snap.get("hostScan", 0) > 0 and snap.get("hwScan", 1) == 0:
+        stalled.add("bluetoothd is scanning but the chip is not")
+    return stalled
+
+
 def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, dict[str, Any]]:
     """Parse Layer 1 (Wi-Fi/AWDL/SMMU) and kernel half of Layer 2 (BT) from serial output."""
     wifi_metrics: dict[str, Any] = {}
@@ -210,7 +240,7 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
 
     # en0 status (freq / bw / he / link)
     m_en0 = re.search(
-        r"\[wifi\][^\n]*?freq=(\d+)[^\n]*?(?:bw=(\d+))?[^\n]*?(?:he=(\d+))?",
+        r"\[wifi\][^\n]*?freq=(\d+)(?:\s+bw=(\d+))?(?:\s+he=(\d+))?",
         serial_text,
     )
     if m_en0:
@@ -351,32 +381,24 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
     # Layer 2 (kernel BT portion)
     bt_metrics: dict[str, Any] = {}
     bt_findings: list[str] = []
-    m_madv = re.search(
-        r"ble_madv:\s+enSlots=(\d+)\s+hwOn=(\d+)\s+tx=(\d+)\s+ccOk=(\d+)\s+ccErr=(\d+)",
-        serial_text,
-    )
-    if m_madv:
-        bt_metrics.update(
-            {
-                "madv_enSlots": int(m_madv.group(1)),
-                "madv_hwOn": int(m_madv.group(2)),
-                "madv_tx": int(m_madv.group(3)),
-                "madv_ccOk": int(m_madv.group(4)),
-                "madv_ccErr": int(m_madv.group(5)),
-            }
-        )
+    snaps = _bt_snapshots(serial_text)
+    if snaps:
+        bt_metrics.update({f"madv_{k}": v for k, v in snaps[-1].items()})
+        bt_metrics["madv_snapshots"] = len(snaps)
 
-    hci_errs: list[dict[str, Any]] = []
+    # Every `bt vsc` prints the whole table: keep the latest count of each error
+    err_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for m in re.finditer(
         r"err\[\d+\]\s+op=(0x[0-9a-fA-F]+)\s+st=(0x[0-9a-fA-F]+)\s+cnt=(\d+)",
         serial_text,
     ):
         entry = {"op": m.group(1).lower(), "st": m.group(2).lower(), "cnt": int(m.group(3))}
-        hci_errs.append(entry)
+        err_by_key[(entry["op"], entry["st"])] = entry
+    hci_errs = list(err_by_key.values())
     if hci_errs:
         bt_metrics["hci_errs"] = hci_errs
 
-    l2_status = "GREEN" if (m_madv or hci_errs) else "SKIP"
+    l2_status = "GREEN" if (snaps or hci_errs) else "SKIP"
     for e in hci_errs:
         if e["op"] == "0x200b" and e["st"] == "0x0c" and e["cnt"] > 0:
             l2_status = "RED"
@@ -392,6 +414,17 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
         if l2_status != "RED":
             l2_status = "YELLOW"
         bt_findings.append(f"ble_madv ccErr={bt_metrics['madv_ccErr']}")
+    # Handoff, Universal Control and Sidecar find each other by advertising and scanning at the same
+    # time. A difference between host and chip counts only when every snapshot shows it.
+    stalled = set.intersection(*map(_bt_stalled, snaps)) if snaps else set()
+    if stalled and len(snaps) < 2:
+        if l2_status == "GREEN":
+            l2_status = "SKIP"
+        bt_findings.append(f"Only one bt snapshot, run again to confirm: {'; '.join(sorted(stalled))}")
+    elif stalled:
+        if l2_status != "RED":
+            l2_status = "YELLOW"
+        bt_findings.extend(f"{what} ({len(snaps)} snapshots)" for what in sorted(stalled))
 
     l2 = LayerVerdict(
         layer="L2 BT/BLE Continuity",
@@ -697,7 +730,7 @@ def run_self_test() -> int:
 [awdl] en=1 vdev1(cr=1 st=1 up=1) freq=5745(ch149,bw=80) mac=c2:ef:10:ba:d4:80 tsfCal=1
 [awdl] elect: master=0 top=62:aa:7d:ee:47:a9(m=518 dist=1 off=0us) peers=2
 [awdl] stats: rx_psf=5 rx_mif=37 tx_psf=115 tx_mif=74 tx_data=31 rx_data=4 comp=3990/579 rec=15
-[bt] ble_madv: enSlots=1 hwOn=1 tx=10 ccOk=10 ccErr=0
+[bt] ble_madv: enSlots=1 hwOn=1 q=0 inflight=0x0000 tx=10 ccOk=10 ccErr=0 hwScan=1 hostScan=1 madvP=0 hInfl=0
 [bt] err[00] op=0x2005 st=0x0c cnt=1317
 [bt] err[01] op=0x200b st=0x0c cnt=1
 """
@@ -749,7 +782,7 @@ rapport_same_account=2
 [awdl] en=1 vdev1(cr=1 st=1 up=1) freq=5745(ch149,bw=80) mac=c2:ef:10:ba:d4:80 tsfCal=1
 [awdl] elect: master=0 top=62:aa:7d:ee:47:a9(m=518 dist=1 off=0us) peers=2
 [awdl] stats: rx_psf=10 rx_mif=40 tx_psf=50 tx_mif=40 tx_data=20 rx_data=20 comp=500/2 rec=0
-[bt] ble_madv: enSlots=1 hwOn=1 tx=10 ccOk=10 ccErr=0
+[bt] ble_madv: enSlots=1 hwOn=1 q=0 inflight=0x0000 tx=10 ccOk=10 ccErr=0 hwScan=1 hostScan=1 madvP=0 hInfl=0
 """
     clean_ssh = sample_ssh.replace("bt_le_scan_fail=1", "bt_le_scan_fail=0").replace(
         "bt_scan_settle_wedge=4", "bt_scan_settle_wedge=0"

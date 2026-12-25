@@ -38,6 +38,9 @@ constexpr uint32_t kBgDefaultTimeoutS  = 120u;
 constexpr uint32_t kBgMinTimeoutS      = 30u;
 constexpr uint32_t kBgMaxTimeoutS      = 600u;
 constexpr uint32_t kBgWsStableTicks    = 3u; // 3 consecutive 2s polls = 6s stable WindowServer
+// A start is written down as good only after this long awake, or at an ordered restart before. Otherwise a kernel that crashes or hangs a minute
+// after the desktop came would be started again for ever, and the fallback to the stable slot would never happen.
+constexpr uint32_t kBgSettleUptimeS    = 180u;
 
 // Opt-in HIL unattended auto-reset watchdog (`opd-autoreset=<sec>`, default 0 = OFF).
 // Only injected dynamically into temporary test boot images by `scripts/hil_queue.py`
@@ -229,6 +232,7 @@ enum BgWatchdogAction : uint8_t {
 struct BgWatchdogState {
     bool     armed;        // true only when SDAM cell was valid & pending == 1 at boot
     bool     confirmed;
+    bool     healthy;      // WindowServer was stable once: no reboot by timeout any more
     uint32_t timeoutSec;   // 0 = disabled; otherwise clamped 30..600s
     uint32_t wsStableCnt;  // consecutive polls where WindowServer PID > 1
 };
@@ -245,6 +249,7 @@ static inline void bgWatchdogInit(BgWatchdogState &st, uint32_t rawCell, uint32_
     const bool isPending = bgUnpack(rawCell, &rec) && rec.pending;
     st.armed = isPending;
     st.confirmed = false;
+    st.healthy = false;
     st.timeoutSec = bgClampTimeout(timeoutSec);
     st.wsStableCnt = 0u;
 }
@@ -257,17 +262,31 @@ static inline BgWatchdogAction bgWatchdogStep(BgWatchdogState &st,
     if (wsAlive) {
         st.wsStableCnt++;
         if (st.wsStableCnt >= kBgWsStableTicks) {
-            st.confirmed = true;
-            return st.armed ? kBgWdogConfirm : kBgWdogDone;
+            st.healthy = true;
+            if (!st.armed || uptimeSec >= kBgSettleUptimeS) {
+                st.confirmed = true;
+                return st.armed ? kBgWdogConfirm : kBgWdogDone;
+            }
         }
         return kBgWdogContinue;
     }
 
     st.wsStableCnt = 0u;
-    if (st.armed && st.timeoutSec > 0u && uptimeSec >= st.timeoutSec) {
+    if (st.armed && !st.healthy && st.timeoutSec > 0u && uptimeSec >= st.timeoutSec) {
         return kBgWdogReboot;
     }
     return kBgWdogContinue;
+}
+
+// An ordered restart or power-off before the time is up: the start counts as good if the desktop was there. macOS has ended WindowServer by then.
+static inline bool bgConfirmOnLeaving(const BgWatchdogState &st) {
+    return st.armed && st.healthy && !st.confirmed;
+}
+
+// A restart that goes to PSCI at once, with every program still running. This is also how a tablet with a black screen is restarted (over ssh or
+// the serial console), so the desktop has to be there now, not only once before.
+static inline bool bgConfirmOnReset(const BgWatchdogState &st) {
+    return bgConfirmOnLeaving(st) && st.wsStableCnt >= kBgWsStableTicks;
 }
 
 // Opt-in HIL unattended auto-reset state machine (strictly default OFF at boot).

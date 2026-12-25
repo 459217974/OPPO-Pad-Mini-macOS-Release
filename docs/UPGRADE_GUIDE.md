@@ -275,7 +275,7 @@ bash scripts/boot_macos.sh
 以后每次发布新版本，只需：
 1. 打开 **「OPPO Pad 控制中心 → 系统更新」** 点击 **「检查更新」**（或终端运行 `sudo opd-updater stage-next --release <tag>`）；
 2. 平板会从 GitHub Release 下载几 MB 的 **Ed25519 已验签纯开源源码包**（`opd2515-<tag>-src.tar.gz`），使用 8 核 Oryon 在本机完成增量编译 + 纯 Python `XnuPrelink`，并经租约保护写入 `p17` `macos-next` 槽位后自动回锁只读；
-3. 点击 **「立即重启并试飞 Next 槽位」**（若 2 次未成功进入桌面，`UniXNU.efi` Boot Guard 自动回退 `macos-stable`）；
+3. 点击 **「立即重启并试飞 Next 槽位」**（若 2 次未成功进入桌面，或在开机 180 秒内崩溃、卡死，`UniXNU.efi` Boot Guard 自动回退 `macos-stable`）；
 4. 进桌面体验稳定后，点击 **「晋升至 Stable」**（或 `sudo opd-updater promote-stable`）即可完成双槽同步！
 
 ---

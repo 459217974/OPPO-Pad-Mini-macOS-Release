@@ -19,7 +19,7 @@ The following upstream components and derived works are licensed under
   (`https://github.com/UniXNU/UniXNU`, `https://github.com/UniXNU/UniXNU-sheng`)
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Used in: `releases/efi/UniXNU.efi`, `board/opd2515/package/qcom/*`,
-    `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtParavirt.cpp,VtWire.h}`,
+    `board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtParavirt.cpp,VtRoom.h,VtWire.h}`,
     build/prelink pipeline, and board helpers.
 - **DarwinBoot** (`https://github.com/UniXNU/DarwinBoot`)
   - `Copyright (c) 2026, DarwinBoot contributors. All rights reserved.`
@@ -39,6 +39,10 @@ The following upstream components and derived works are licensed under
 - **UniXNU-iceland** (`https://github.com/mzakamin-hub/UniXNU-iceland`)
   - `Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.`
   - Portions adapted in: `board/opd2515/package/{Opd2515AgxAccelerator.cpp,Opd2515AudioDevice.cpp,Opd2515AudioVolume.h,OriginalUsbXhciABI.h}`.
+- **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
+  - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
+  - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
+  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects).
 - **TianoCore EDK2** (`https://github.com/tianocore/edk2`)
   - `Copyright (c) 2019, TianoCore and contributors. All rights reserved.`
   - Used to build `releases/efi/UniXNU.efi` and `releases/efi/DarwinBoot.efi`.

@@ -1657,13 +1657,17 @@ static struct sysctl_oid gOidQbtFirmware = {
 };
 
 /* ---- Background worker & H4 pump thread ---- */
+static OpdBtWork bt_work_locked(void) {
+    return (OpdBtWork){ .ctrl_up = gCtrlUp, .tx_off = opd_bt_txguard_should_skip_tx(&gTxGuard), .boot = gBootReq, .stop = gStopReq, .scan = gScanReq, .sco_flow = gScoFcReq };
+}
+
 static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     struct timespec ts;
     ts.tv_sec = (long)(ms / 1000u);
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     lck_mtx_lock(gBtLock);
-    if ((gTxLen == 0u || hostTxPaused) && !gBootReq && !gStopReq && !gResetReq && !gNvmDumpReq &&
-        !gScanReq && gScoFcReq < 0 && !gFreshClient && !gTxGuard.recover_pending) {
+    const OpdBtWork w = bt_work_locked();
+    if (!opd_bt_work_waits(&w, gTxLen, hostTxPaused) && !gResetReq && !gNvmDumpReq && !gFreshClient && !gTxGuard.recover_pending) {
         (void)msleep(&gWorkerWake, gBtLock, PZERO, "opd2515-bt-w", &ts);
     }
     lck_mtx_unlock(gBtLock);
@@ -1754,6 +1758,16 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             wakeup((void *)&gCtrlUp);
             lck_mtx_unlock(gBtLock);
         }
+        lck_mtx_lock(gBtLock);
+        const OpdBtWork asked = bt_work_locked();
+        OpdBtWork w = asked;
+        opd_bt_work_drop_done(&w);
+        /* The console command sets these without the lock: write only what was dropped, or a request made just now is lost. */
+        if (asked.boot && !w.boot) gBootReq = false;
+        if (asked.stop && !w.stop) gStopReq = false;
+        if (asked.scan && !w.scan) gScanReq = false;
+        if (asked.sco_flow >= 0 && w.sco_flow < 0) gScoFcReq = -1;
+        lck_mtx_unlock(gBtLock);
         if (gScanReq && gCtrlUp) {
             gScanReq = false;
             run_passive_le_scan();

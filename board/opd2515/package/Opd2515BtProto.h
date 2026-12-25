@@ -442,6 +442,32 @@ static inline void opd_bt_txguard_end_recovery(OpdBtTxGuard *g, bool ok) {
     }
 }
 
+/* ---- What the worker thread has been asked to do ----
+ * It must not sleep while something waits that it can do, and must not stay awake for something it cannot: that costs a whole core. */
+typedef struct {
+    bool ctrl_up;
+    bool tx_off;                        /* the TX guard has tripped: nothing is sent before the next recovery */
+    bool boot, stop, scan;
+    int  sco_flow;                      /* -1 = nothing asked */
+} OpdBtWork;
+
+/* Drops what is the case already or cannot be done now. kern.qbt_power_on read while the controller is being started or recovered
+ * asks for a start as well; when the controller is up, nobody else takes that request back. A start asked for beside a stop is
+ * kept: the worker stops the controller first and then starts it. */
+static inline void opd_bt_work_drop_done(OpdBtWork *w) {
+    if (w->ctrl_up) {
+        w->boot = w->boot && w->stop;
+    } else {
+        w->stop = w->scan = false;
+        w->sco_flow = -1;
+    }
+}
+
+static inline bool opd_bt_work_waits(const OpdBtWork *w, uint32_t tx_len, bool tx_paused) {
+    const bool can_send = w->ctrl_up && !w->tx_off;
+    return (can_send && ((tx_len != 0u && !tx_paused) || w->sco_flow >= 0)) || w->boot || w->stop || w->scan;
+}
+
 /* ---- 3. H4 framing helpers & stream framers ---- */
 static inline uint32_t opd_bt_h4_hdr_len(uint8_t type) {
     switch (type) {

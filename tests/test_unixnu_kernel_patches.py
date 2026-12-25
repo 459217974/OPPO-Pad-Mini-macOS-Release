@@ -212,6 +212,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 'native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0',
                 "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/",
                 "vnop_ioctl_desc",
+                "cnp->cn_nameiop == CREATE && (cnp->cn_flags & WILLBEDIR)",
             ],
             "0055-opd2515-no-scaled-gear-images.patch": [
                 "+#define PEXPERT_NO_2X_IMAGES 1",
@@ -981,6 +982,253 @@ int main(void) {
 '''.replace("BODIES", "\n".join(bodies))
         with tempfile.TemporaryDirectory() as tmp:
             source, binary = Path(tmp) / "simrt.c", Path(tmp) / "simrt"
+            source.write_text(harness, encoding="utf-8")
+            built = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def test_usbcon_reconnect_backoff_same_source_host_behavior(self) -> None:
+        """Run the self-heal block of usbcon_thread() as the patch series leaves it, on a simulated clock.
+
+        Expected values: the first retries keep the 6 s and 8 s of patch 0016. A wall charger never sends a
+        SETUP packet (USB 2.0, 9.3: only a host does), so the retries have to become rare there, but must not end.
+        """
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("No C compiler or git available for the same-source usbcon test")
+
+        source_path = "bsd/dev/sm8845_usbcon.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.parent)
+            # The series creates this file, so it can be put together without the XNU sources.
+            for name in _parse_series(SERIES_FILE):
+                if f"+++ b/{source_path}" not in (XNU_DIR / name).read_text(encoding="utf-8"):
+                    continue
+                res = subprocess.run(
+                    ["git", "apply", f"--include={source_path}", str(XNU_DIR / name)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+            source = (tmp_dir / source_path).read_text(encoding="utf-8")
+
+            thread = source[source.index("\nusbcon_thread(__unused void *arg"):]
+            locals_c = thread[thread.index("{") + 1:thread.index("\twhile (")]
+            block = thread[thread.index("\t\t/* Auto soft-reconnect on sustained disconnect"):
+                           thread.index("\t\tdelay_for_interval(ms, NSEC_PER_MSEC);")]
+            manual = thread[thread.index("sreq == 3u) {") + len("sreq == 3u) {"):]
+            manual = manual[:manual.index("\n\t\t}")]
+            # The branch for S_HOST (system sleep, host mode, a new plug), without its reboot requests.
+            host = thread[thread.index("\t\t\tuncfg_since = 0;"):thread.index("\t\t\tdelay_for_interval(20, NSEC_PER_MSEC);")]
+
+            harness = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define os_atomic_load(p, order) (*(p))
+#define DWC(reg) (reg)
+#define DSTS 0u
+#define S 1000000ull
+static struct { uint32_t configured, setups; } u;
+static uint64_t usbcon_quiet_until, clock_us, at[4096];
+static uint32_t dsts, count, failed;
+static uint64_t now_us(void) { return clock_us; }
+static uint32_t rd(uint32_t reg) { (void)reg; return dsts; }
+static void usbcon_soft_reconnect(const char *why) {
+    (void)why;
+    if (count < 4096u) at[count++] = clock_us;
+    clock_us += 60000u; /* the detach time of the real one */
+}
+static int manual, host;
+static void host_side(void);
+static void run(uint64_t end) {
+    memset(&u, 0, sizeof(u));
+    clock_us = S; dsts = 0; count = 0; manual = 0; host = 0;
+    @LOCALS@
+    for (; clock_us < end; clock_us += 4000u) { /* the thread's idle step */
+        host_side();
+        if (host) {
+            @HOST@
+            continue;
+        }
+        if (manual) { /* sysctl kern.opd2515_usbcon_reconnect=1 */
+            manual = 0;
+            @MANUAL@
+        }
+        @BLOCK@
+    }
+}
+static int scene;
+static void host_side(void) {
+    if (scene == 1) { u.configured = 1; dsts = (uint32_t)((clock_us / 125u) & 0x3fffu) << 3; } /* frames go on */
+    if (scene == 2 && clock_us > 3600 * S) u.setups = 5; /* a host that gives up in the middle */
+    if (scene == 3) { u.configured = 1; dsts = 3u << 18; } /* U3, the frame number stands still */
+    if (scene == 4 && clock_us > 3600 * S && clock_us <= 3600 * S + 4000u) manual = 1;
+    if (scene == 5) host = clock_us > 3600 * S && clock_us <= 3610 * S; /* asleep, then awake without a host */
+}
+#define CHECK(c) do { if (!(c)) { printf("FAIL scene %d: %s (count=%u)\n", scene, #c, count); failed = 1; } } while (0)
+int main(void) {
+    /* 0: one hour on a wall charger. */
+    scene = 0; run(3601 * S);
+    CHECK(count >= 4u && at[0] <= 8 * S);
+    for (uint32_t i = 1; i < count; i++) {
+        uint64_t gap = at[i] - at[i - 1];
+        if (i < 4u) CHECK(gap >= 8 * S && gap < 9 * S);
+        if (i > 1u) CHECK(gap + 100000u >= at[i - 1] - at[i - 2]);
+        if (gap > 65 * S) CHECK(!"no attempt for more than 65 s");
+    }
+    if (count) CHECK(3601 * S - at[count - 1] <= 65 * S);
+    CHECK(count <= 3600u / 60u + 12u);
+    printf("wall charger, 1 h: %u reconnects\n", count);
+
+    /* 1: a configured link in use is left alone. */
+    scene = 1; run(600 * S);
+    CHECK(count == 0u);
+
+    /* 2: after an hour on the charger a host talks once, but never configures: quick attempts again, then rare ones. */
+    scene = 2; run(7201 * S);
+    uint32_t i = 0;
+    while (i < count && at[i] <= 3600 * S) i++;
+    CHECK(i + 3u < count && at[i] <= 3609 * S); /* not after the long pause that was running */
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+    CHECK(count - i <= 3600u / 60u + 12u);
+
+    /* 3: the suspended link keeps its own 8 s and 10 s. */
+    scene = 3; run(100 * S);
+    CHECK(count >= 8u && count <= 10u);
+
+    /* 4: the sysctl after an hour on the charger: at once, and quick attempts after it. */
+    scene = 4; run(3800 * S);
+    for (i = 0; i < count && at[i] <= 3600 * S; i++) { }
+    CHECK(i + 3u < count && at[i] <= 3601 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+
+    /* 5: awake again after an hour on the charger: as after the start. */
+    scene = 5; run(3700 * S);
+    for (i = 0; i < count && at[i] <= 3600 * S; i++) { }
+    CHECK(i + 3u < count && at[i] >= 3616 * S && at[i] <= 3617 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+    return failed;
+}
+'''.replace("@LOCALS@", locals_c).replace("@MANUAL@", manual).replace("@BLOCK@", block).replace("@HOST@", host)
+            c_file = tmp_dir / "usbcon_backoff.c"
+            bin_file = tmp_dir / "usbcon_backoff"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_bindfs_mkdir_of_an_existing_directory(self) -> None:
+        """Compile bind_lookup from patch 0051 and make cryptexd's directories through it, as mkdir1at does."""
+        import shutil
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+        patch_text = (XNU_DIR / "0051-opd2515-simulator-runtime.patch").read_text(encoding="utf-8")
+        hunk = next((h for h in re.split(r"^@@ .*\n", patch_text, flags=re.M) if "\n bind_lookup(" in h), None)
+        self.assertIsNotNone(hunk, "bind_lookup missing from 0051")
+        assert hunk is not None
+        after = "\n".join(line[1:] for line in hunk.splitlines() if line[:1] in ("+", " "))
+        # The hunk ends after the lower lookup; the harness adds the unchanged tail, which wraps the lower vnode.
+        body = after[after.index("static int\nbind_lookup("):]
+        self.assertTrue(body.rstrip().endswith("vnode_put(ldvp);"), "0051 must carry bind_lookup up to its vnode_put(ldvp)")
+
+        harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define EJUSTRETURN (-2)
+#define WILLBEDIR 0x00080000
+#define BINDFSDEBUG(...) do {} while (0)
+enum { LOOKUP, CREATE, DELETE, RENAME };
+struct mount { int unused; };
+struct bind_mount { int unused; };
+struct vnode { const char *name; struct vnode *child; int iocount; };
+struct componentname { uint32_t cn_nameiop, cn_flags; const char *cn_nameptr; int cn_namelen; };
+struct vnop_lookup_args { struct vnode *a_dvp, **a_vpp; struct componentname *a_cnp; void *a_context; };
+uint32_t opd2515_simrt;
+static struct mount mount;
+static struct bind_mount bind_mount;
+static int lower_error, lower_lookups;
+static struct mount *vnode_mount(struct vnode *vp) { (void)vp; return &mount; }
+static struct bind_mount *MOUNTTOBINDMOUNT(struct mount *mp) { (void)mp; return &bind_mount; }
+static struct vnode *BINDVPTOLOWERVP(struct vnode *vp) { return vp; }
+static bool vnode_isvroot(struct vnode *vp) { (void)vp; return true; }
+static struct vnode *vnode_parent(struct vnode *vp) { (void)vp; return NULL; }
+static int vnode_get(struct vnode *vp) { vp->iocount++; return 0; }
+static int vnode_getwithref(struct vnode *vp) { vp->iocount++; return 0; }
+static void vnode_put(struct vnode *vp) { vp->iocount--; }
+/* A writable lower volume: asked for a create, it would prepare one (EJUSTRETURN). */
+static int VNOP_LOOKUP(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp, void *ctx) {
+    (void)ctx;
+    lower_lookups++;
+    if (lower_error) return lower_error;
+    if (dvp->child && !strcmp(dvp->child->name, cnp->cn_nameptr)) { *vpp = dvp->child; dvp->child->iocount++; return 0; }
+    return cnp->cn_nameiop == LOOKUP ? ENOENT : EJUSTRETURN;
+}
+BODY
+    (void)bind_mp;
+    if (error == 0) { *ap->a_vpp = lvp; }
+    return error;
+}
+/* The lookup of a path's last component, then mkdir1at's answer for a vnode that is there. */
+static int lookup(struct vnode *dvp, const char *name, uint32_t op, uint32_t flags) {
+    struct vnode *vp = NULL;
+    struct componentname cn = {op, flags, name, (int)strlen(name)};
+    struct vnop_lookup_args args = {dvp, &vp, &cn, NULL};
+    int error = bind_lookup(&args);
+    assert(cn.cn_nameiop == op && cn.cn_flags == flags);
+    assert((error == 0) == (vp != NULL));
+    if (vp) { vnode_put(vp); error = op == CREATE ? EEXIST : 0; }
+    return error;
+}
+static int mkdir_in(struct vnode *dvp, const char *name) { return lookup(dvp, name, CREATE, WILLBEDIR); }
+int main(void) {
+    struct vnode cryptexes = {"Cryptexes", NULL, 0};
+    struct vnode state = {"com.apple.security.cryptexd", &cryptexes, 0};
+    struct vnode preboot = {"preboot", &state, 0};
+
+    opd2515_simrt = 0;
+    assert(mkdir_in(&preboot, state.name) == EROFS && lower_lookups == 0);
+    assert(lookup(&preboot, state.name, LOOKUP, 0) == 0);
+
+    opd2515_simrt = 1;
+    assert(mkdir_in(&preboot, state.name) == EEXIST);
+    assert(mkdir_in(&state, cryptexes.name) == EEXIST);
+    assert(mkdir_in(&preboot, ".") == EEXIST);
+    assert(mkdir_in(&preboot, "missing") == EROFS);
+    assert(lookup(&preboot, "missing", LOOKUP, 0) == ENOENT);
+    lower_error = EIO;
+    assert(mkdir_in(&preboot, state.name) == EIO);
+    lower_error = 0;
+
+    /* Nothing else that changes the volume gets past the check. */
+    lower_lookups = 0;
+    assert(lookup(&preboot, state.name, CREATE, 0) == EROFS);
+    assert(lookup(&preboot, state.name, DELETE, 0) == EROFS && lookup(&preboot, state.name, DELETE, WILLBEDIR) == EROFS);
+    assert(lookup(&preboot, state.name, RENAME, 0) == EROFS && lookup(&preboot, state.name, RENAME, WILLBEDIR) == EROFS);
+    assert(lower_lookups == 0);
+    assert(preboot.iocount == 0 && state.iocount == 0 && cryptexes.iocount == 0);
+    return 0;
+}
+'''.replace("BODY", body)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, binary = Path(tmp) / "bindfs.c", Path(tmp) / "bindfs"
             source.write_text(harness, encoding="utf-8")
             built = subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
