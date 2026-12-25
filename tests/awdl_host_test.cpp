@@ -986,6 +986,73 @@ void test_shared_channel_wait() {
     assert(st.mayRingNow(kPhaseA, ticks(kT0 + 5000u), 149u, tail) && st.mayRingNow(kPhaseB, ticks(kT0 + 5000u), 149u, tail));
 }
 
+// On a shared channel a device that is away does not hold back the frames for another one, and each gets its own in order.
+void test_shared_channel_devices() {
+    constexpr uint64_t kT0 = 1000000000ULL;
+    const uint8_t idleSeq[16] = { 40, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
+    uint8_t allSeq[16];
+    memset(allSeq, 149, sizeof(allSeq));
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, allSeq, 10u, 64u * 5u, 64u, kT0) && rxSync(st, kPhaseB, idleSeq, 20u, 64u * 5u, 64u, kT0));
+    st.calibrateClock(kT0, 0u, 1000000000ULL);
+    static AwdlDeferList l;
+    const uint32_t tail = AwdlUniTune{}.sameTailTu;
+    uint64_t us = 5000u; // since kT0; both devices are in slot 0, where only A is on 149
+    const auto ready = [&](const uint8_t *dst) { return st.mayRingNow(dst, us * 1000u, 149u, tail); };
+    bool late = true;
+    assert(!ready(kPhaseB) && ready(kPhaseA));
+
+    // Two frames for B wait, and those for A pass them. Without a backlog of its own A does not enter the list at all.
+    const int b0 = l.add(kPhaseB, us / 1000u);
+    const int a0 = l.add(kPhaseA, us / 1000u), b1 = l.add(kPhaseB, us / 1000u), a1 = l.add(kPhaseA, us / 1000u);
+    assert(b0 >= 0 && a0 >= 0 && b1 >= 0 && a1 >= 0 && l.waiting(kPhaseA) && l.waiting(kPhaseB));
+    assert(l.take(us / 1000u, ready, &late) == a0 && !late && l.take(us / 1000u, ready, &late) == a1 && !late);
+    assert(l.take(us / 1000u, ready, &late) == -1 && !l.waiting(kPhaseA) && l.waiting(kPhaseB) && l.count == 2u);
+    // B gets its frames in its next slot on 149, in order.
+    us = 2u * kAwdlSlotUs + 5000u;
+    assert(ready(kPhaseB) && l.take(us / 1000u, ready, &late) == b0 && !late && l.take(us / 1000u, ready, &late) == b1 && !late);
+    assert(l.count == 0u && !l.waiting(kPhaseB));
+
+    // While the interface restarts nobody is ready and all wait; a frame newer than the caller's time is not late.
+    const auto never = [](const uint8_t *) { return false; };
+    l.clear();
+    const int first = l.add(kPhaseA, 1000u), second = l.add(kPhaseA, 1100u);
+    assert(l.take(999u, never, &late) == -1 && l.take(1000u + AwdlDeferList::kWaitMs - 1u, never, &late) == -1);
+    assert(l.take(1000u + AwdlDeferList::kWaitMs, never, &late) == first && late);
+    assert(l.take(1000u + AwdlDeferList::kWaitMs, never, &late) == -1 && l.take(1650u, ready, &late) == second && !late);
+    // The time wraps at 32 bits.
+    assert(l.add(kPhaseA, 0xfffffff0ULL) >= 0 && l.take(0x100000100ULL, never, &late) == -1);
+    assert(l.take(0xfffffff0ULL + AwdlDeferList::kWaitMs, never, &late) >= 0 && late && l.count == 0u);
+
+    // A full list refuses, each buffer is in use once, and a mix of devices comes out in the order of each.
+    static uint32_t tag[AwdlDeferList::kCap];
+    static bool seen[AwdlDeferList::kCap];
+    l.clear();
+    for (uint32_t i = 0u; i < AwdlDeferList::kCap; ++i) {
+        const int buf = l.add(i % 3u ? kPhaseA : kPhaseB, 1u);
+        assert(buf >= 0 && !seen[buf]);
+        seen[buf] = true;
+        tag[buf] = i;
+    }
+    assert(l.add(kPhaseA, 1u) == -1 && l.count == AwdlDeferList::kCap);
+    uint32_t n = 0u, lastA = 0u, lastB = 0u;
+    const auto onlyA = [](const uint8_t *dst) { return memcmp(dst, kPhaseA, 6u) == 0; };
+    for (int buf; (buf = l.take(1u, onlyA, &late)) >= 0; ++n) {
+        assert(tag[buf] % 3u != 0u && tag[buf] > lastA);
+        lastA = tag[buf];
+    }
+    assert(n == 170u && l.count == 86u && !l.waiting(kPhaseA));
+    const int again = l.add(kPhaseA, 2u); // a buffer that became free
+    assert(again >= 0 && tag[again] % 3u != 0u && l.take(2u, onlyA, &late) == again);
+    n = 0u;
+    for (int buf; (buf = l.take(1u, [](const uint8_t *) { return true; }, &late)) >= 0; ++n) {
+        assert(tag[buf] % 3u == 0u && (n == 0u || tag[buf] > lastB));
+        lastB = tag[buf];
+    }
+    assert(n == 86u && l.count == 0u);
+}
+
 void test_unicast_queue() {
     static uint8_t buf[kAwdlUniCap + 1u];
     static AwdlUniQueue q;
@@ -2563,7 +2630,30 @@ void test_restarts() {
     const AwdlRestarts busy{};
     assert(!busy.due(6u, 0u, false, 100000u, 99900u) && !busy.due(23u, 0u, false, 100000u, 99900u));
     assert(busy.due(24u, 0u, false, 100000u, 99900u) && busy.due(6u, 0u, true, 100000u, 99900u));
-    assert(!busy.due(6u, 0u, false, 100000u, 98501u) && busy.due(6u, 0u, false, 100000u, 98500u) && busy.due(6u, 0u, false, 100000u, 0u));
+    assert(!busy.due(6u, 0u, false, 100000u, 99301u) && busy.due(6u, 0u, false, 100000u, 99300u) && busy.due(6u, 0u, false, 100000u, 0u));
+    assert(busy.due(6u, 0u, false, 100000u, 99999u, 0u) && !busy.due(6u, 0u, false, 100000u, 98501u, 1500u));
+    AwdlUniTune tune{};
+    assert(tune.busyMs == AwdlRestarts::kBusyMs && tune.set("busy", 0u) && tune.busyMs == 0u && !tune.set("busy", 5001u));
+    // From 20 s on the firmware refuses everything, right after a frame arrived: a PSF every 250 ms, a MIF every 300 ms and the
+    // data. Whatever the phases of the two, the restart is at most 0.1 s later than without the count for data, and the frames that
+    // wait since then are all still there.
+    for (uint32_t psf = 0u; psf < 250u; psf += 10u) {
+        for (uint32_t mif = 0u; mif < 300u; mif += 10u) {
+            static AwdlUniQueue w;
+            static uint8_t held[16];
+            w = AwdlUniQueue{};
+            for (uint8_t &h : held) assert(w.add(kPhaseA, &h, 1u, 20000u));
+            uint32_t errors = 0u;
+            uint64_t plainAt = 0u, at = 0u;
+            for (uint64_t t = 20001u; at == 0u; ++t) {
+                assert(w.expire(t) == nullptr);
+                errors += (t % 250u == psf ? 1u : 0u) + (t % 300u == mif ? 1u : 0u);
+                if (plainAt == 0u && busy.due(errors, 0u, false, t)) plainAt = t;
+                if (busy.due(errors, 0u, false, t, 20000u)) at = t;
+            }
+            assert(at == (plainAt < 20700u ? 20700u : plainAt) && at < 20000u + kAwdlUniDeadlineMs && at - plainAt <= 100u);
+        }
+    }
     // Only a report of success counts as arrived, not adding a frame, handing it over or a failure.
     static AwdlUniQueue q;
     q = AwdlUniQueue{};
@@ -3498,6 +3588,7 @@ int main() {
     test_shared_80mhz_block();
     test_peer_phase();
     test_shared_channel_wait();
+    test_shared_channel_devices();
     test_unicast_queue();
     test_unicast_queue_lost_report();
     test_unicast_queue_address_change();

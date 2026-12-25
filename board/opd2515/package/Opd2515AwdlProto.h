@@ -1571,12 +1571,85 @@ struct AwdlRecentTx {
     }
 };
 
+// Unicast frames for a shared channel that wait for their device. Each device is judged by itself, so that one that is away does
+// not hold back the frames for another, and the frames for one device keep their order. The caller serializes all calls and has
+// a buffer for each `buf`.
+struct AwdlDeferList {
+    static constexpr uint32_t kCap = 256u;
+    static constexpr uint32_t kWaitMs = 600u; // then a frame goes out without its device being there
+    struct Item {
+        uint32_t ms;
+        uint8_t  dst[6];
+        uint8_t  buf;
+    };
+    Item     items[kCap] = {}; // in the order they came
+    uint64_t used[kCap / 64u] = {}; // buffers
+    uint32_t count = 0u;
+
+    void clear() {
+        memset(used, 0, sizeof(used));
+        count = 0u;
+    }
+
+    bool waiting(const uint8_t dst[6]) const {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (memcmp(items[i].dst, dst, 6u) == 0) return true;
+        }
+        return false;
+    }
+
+    // The buffer for the new frame, or -1 when all are in use.
+    int add(const uint8_t dst[6], uint64_t nowMs) {
+        for (uint32_t w = 0u; w < kCap / 64u; ++w) {
+            if (used[w] == ~0ULL) continue;
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(~used[w]));
+            used[w] |= 1ULL << bit;
+            Item &it = items[count++];
+            it.ms  = static_cast<uint32_t>(nowMs);
+            it.buf = static_cast<uint8_t>(w * 64u + bit);
+            memcpy(it.dst, dst, 6u);
+            return it.buf;
+        }
+        return -1;
+    }
+
+    // Removes the first frame whose device is `ready(dst)`, or that has waited for kWaitMs, and returns its buffer, or -1. The
+    // buffer is free for the next add(). `ready` must not change its answer for a device within one call.
+    template <typename Ready>
+    int take(uint64_t nowMs, Ready ready, bool *late) {
+        uint8_t held[kAwdlMaxPeers]; // the first frame of each device that is not ready; an unknown device always is
+        uint32_t nHeld = 0u;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const Item &it = items[i];
+            uint32_t h = 0u;
+            while (h < nHeld && memcmp(items[held[h]].dst, it.dst, 6u) != 0) ++h;
+            if (h < nHeld) continue;
+            const bool now = ready(it.dst);
+            // Signed: a frame can be newer than the caller's time.
+            if (now || static_cast<int32_t>(static_cast<uint32_t>(nowMs) - it.ms) >= static_cast<int32_t>(kWaitMs)) {
+                const uint8_t buf = it.buf;
+                *late = !now;
+                used[buf / 64u] &= ~(1ULL << (buf % 64u));
+                count--;
+                memmove(&items[i], &items[i + 1u], (count - i) * sizeof(Item));
+                return buf;
+            }
+            if (nHeld == kAwdlMaxPeers) return -1;
+            held[nHeld++] = static_cast<uint8_t>(i);
+        }
+        return -1;
+    }
+};
+
 // When the AWDL interface is restarted after the firmware has refused its management frames, and when a restart that failed is
 // tried again. Without the latter the interface would stay down until the system configures it anew.
 struct AwdlRestarts {
     static constexpr uint32_t kErrors = 6u;         // refused management frames in a row
     static constexpr uint32_t kBusyErrors = 24u;    // the same while data arrives: a restart loses the frames in the air
-    static constexpr uint32_t kBusyMs = 1500u;      // it does while the last frame arrived within a channel sequence, 1049 ms
+    // Data arrives while the last frame did so within this time. It covers the 524 ms a device with half of the slots is away. It
+    // is close to the time in which 6 frames are refused, 0.6 to 0.9 s at the usual rate: when the firmware refuses the data
+    // too, the restart comes at most 0.1 s later and before the frames that wait reach kAwdlUniDeadlineMs.
+    static constexpr uint32_t kBusyMs = 700u;
     static constexpr uint32_t kGapMs = 5000u;       // between two restarts
     static constexpr uint32_t kQuickGapMs = 1000u;  // the same when the last one helped; frames that wait live for 2 s at most
     static constexpr uint32_t kQuickMax = 3u;       // so many in a row, then the long gap again
@@ -1592,9 +1665,10 @@ struct AwdlRestarts {
 
     // `okFrames`: management frames delivered so far. `quickly`: frames that are sent again wait for the interface, so a restart
     // costs little and comes early. `arrivedMs`: when a device last acknowledged a unicast frame; handing one over says nothing.
-    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs, uint64_t arrivedMs = 0u) const {
+    // `busyMs`: for how long that counts, 0 for never.
+    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs, uint64_t arrivedMs = 0u, uint32_t busyMs = kBusyMs) const {
         const bool helped = quickly && quick < kQuickMax && okFrames != okMark;
-        const bool busy = !quickly && arrivedMs != 0u && nowMs < arrivedMs + kBusyMs;
+        const bool busy = !quickly && arrivedMs != 0u && nowMs < arrivedMs + busyMs;
         return errors >= (busy ? kBusyErrors : kErrors) && nowMs >= lastMs + (helped ? kQuickGapMs : kGapMs);
     }
 
@@ -1930,6 +2004,7 @@ struct AwdlUniTune {
 
     uint32_t fast      = kAwdlUniFastFlight;
     uint32_t sameTailTu = kAwdlSameTailTu;
+    uint32_t busyMs    = AwdlRestarts::kBusyMs;
     uint32_t coldTu    = 0u; // not 0: frames for a sparse device go out in the first TUs of its slots only, see isAwake()
 
     // False for an unknown name or a value out of range; nothing changes then.
@@ -1946,6 +2021,7 @@ struct AwdlUniTune {
             { "offamsdu", &AwdlUniTune::offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &AwdlUniTune::offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
             { "offself", &AwdlUniTune::offSelf, 0u, 1u },             { "fast", &AwdlUniTune::fast, 1u, kAwdlUniInFlight },
             { "sametail", &AwdlUniTune::sameTailTu, 0u, 32u },         { "cold", &AwdlUniTune::coldTu, 0u, 64u },
+            { "busy", &AwdlUniTune::busyMs, 0u, 5000u },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
