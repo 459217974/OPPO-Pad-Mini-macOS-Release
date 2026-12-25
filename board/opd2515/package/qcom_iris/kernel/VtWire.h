@@ -5,10 +5,11 @@
 // and reads them (VTParavirtualizationCreateMessageAndByteStream, VTParavirtualizationMessageAppend*/Get*), recorded both ways
 // by a loopback of its own guest and host halves. Big endian throughout.
 //   A message: top-level FigAtoms (32-bit size, FourCC type, body). The first is 'vtpv', 48 bytes: the message type, flags
-//   (1 a guest's request, 4 the host's reply, 2 the host's request, 8 the guest's reply, 0 one way), the guest UUID (16 bytes,
-//   the session), the request ID (8 bytes) and 8 reserved. Each parameter is a 'para' atom: a key FourCC (",cod", ",err"...),
-//   a type FourCC and the value: "=s32" "=u32" "=s64" "=uui" (16 bytes) "=dat" (bytes) "=pls" (a binary property list)
-//   "=fds" (a video format description as a big-endian QuickTime ImageDescription) "=sbf" (a sample buffer, atoms).
+//   (1 a guest's request, 4 the host's reply, 2 the host's request, 8 the guest's reply, 0 one way; 0x10 more of it follows in
+//   another message, VtPieces.h), the guest UUID (16 bytes, the session), the request ID (8 bytes) and 8 reserved. Each
+//   parameter is a 'para' atom: a key FourCC (",cod", ",err"...), a type FourCC and the value: "=s32" "=u32" "=s64" "=uui"
+//   (16 bytes) "=dat" (bytes) "=pls" (a binary property list) "=fds" (a video format description as a big-endian QuickTime
+//   ImageDescription) "=sbf" (a sample buffer, atoms).
 //   A property list is bplist00 (CFPropertyListCreateData, kCFPropertyListBinaryFormat_v1_0).
 #pragma once
 #include <stdint.h>

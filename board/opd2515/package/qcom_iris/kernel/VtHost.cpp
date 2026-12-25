@@ -17,7 +17,8 @@
 //          software decoder instead: refused later, frame by frame, it would not.
 //   dfrm   a frame (,frm its ID, ,sbf the sample buffer): its NAL units, from length-prefixed to Annex B (the parameter sets
 //          before the first), kept for the worker, which puts it in a free OUTPUT buffer with the frame ID as its timestamp;
-//          answered at once, asynchronous (,inf 1).
+//          answered at once, asynchronous (,inf 1). One larger than 2 MiB comes in several messages (VtPieces.h). One that cannot
+//          be decoded is handed over with the error (Demt) before it is answered.
 //   dfin   answered by the worker once the frames given so far are handed over (at most two seconds later): a codec keeps
 //          frames back (the codec holds even a lone IDR), so the decoder is drained (V4L2_DEC_CMD_STOP, until a LAST buffer
 //          or EOS) and started again (V4L2_DEC_CMD_START); dinv tears the V4L2 session down; -dec forgets the instance.
@@ -50,6 +51,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "VtEncode.h"
+#include "VtPieces.h"
 #include "VtRoom.h"
 #include "VtSurface.h"
 #include "IrisMedia.h"
@@ -69,6 +71,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
+volatile uint32_t vt_host_frames_joined;    // given in several messages (VtPieces.h)
 volatile uint32_t vt_host_frames_copied;    // decoded into a buffer of the host's own and copied into the player's by the processor
 volatile uint32_t vt_host_error_stage;
 // kern.opd2515.vt_enc_props, for the encoder sessions made from then on. VideoToolbox sends esta inside VTCompressionSessionCreate,
@@ -224,7 +227,8 @@ constexpr uint32_t DbufPauseMs = 500;
 // vt-max-fps=N selects an explicit delivery limit. Sessions otherwise deliver
 // decoded frames at the stream's rate. Reference pictures remain in the decoder.
 constexpr unsigned FrameTimes = 256;   // frames given to the device and not yet out: OUTPUT + the codec's delay + CAPTURE   // Qualcomm's AVC decoder asks 21 output slots at 720p
-constexpr uint32_t OutputBytes = 2u << 20;
+constexpr uint32_t OutputBytes = 2u << 20;   // asked for at S_FMT; the device answers with its own size, 6.75 MiB for H.264 and HEVC up to 4K
+constexpr int32_t FrameTooLarge = -12911;    // kVTVideoDecoderMalfunctionErr: a frame larger than the device's OUTPUT buffer
 
 // --- IOSurface, through the guest process's own IOSurfaceRootUserClient ----------------------------------------------------
 struct SurfaceView {
@@ -399,6 +403,11 @@ struct Event {
     uint32_t record;   // the number of a CAPTURE buffer's AV1 record (0: none)
 };
 
+struct PieceMemory {
+    static void *allocate(uint32_t bytes) { return IOMallocData(bytes); }
+    static void release(void *memory, uint32_t bytes) { IOFreeData(memory, bytes); }
+};
+
 struct Session {
     Session *next = nullptr;
     Client *client = nullptr;
@@ -419,6 +428,9 @@ struct Session {
     ~Session() {
         if (parameterSets) IOFree(parameterSets, parameterSetsCapacity);
     }
+    // A dfrm coming in several messages (Client::lock). Not teardown's to clear: queueFrame, with the message it holds, starts the
+    // device session again.
+    MessagePieces<PieceMemory> pieces;
     bool parametersSent = false;
 
     unsigned device = ~0u;
@@ -1209,7 +1221,7 @@ void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     memory->release();
 }
 
-void handOverDropped(Session *s, int64_t frame, bool wait = true);
+void handOverDropped(Session *s, int64_t frame, bool wait = true, int32_t error = 0);
 bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
 
@@ -1435,8 +1447,8 @@ bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, i
 }
 
 // A frame handed over as dropped, no pixels (a frame the session skipped: a temporal layer above the kept ones, a frame of a
-// stretch the session fell behind on).
-__attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool wait) {
+// stretch the session fell behind on); with `error`, as failed.
+__attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool wait, int32_t error) {
     ++s->statDropped;
     const bool sync = syncFrame(s, frame);
     uint8_t message[160];
@@ -1444,8 +1456,8 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
     Writer e(message, sizeof message);
     e.header(cc("Demt"), FlagHostRequest, s->uuid, request);
     e.s64(cc(",frm"), frame);
-    e.s32(cc(",err"), 0);
-    e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous (an asynchronous frame's) | kVTDecodeInfo_FrameDropped
+    e.s32(cc(",err"), error);
+    e.u32(cc(",inf"), (sync ? 0 : 1) | (error ? 0 : 2));   // kVTDecodeInfo_Asynchronous (an asynchronous frame's) | kVTDecodeInfo_FrameDropped
     if (sendDemt(s, e, message, request, frame, sync, wait)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
 }
 
@@ -1549,17 +1561,29 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
     const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
+    if (input.size > s->output[index].length) {
+        // Not cut short to fit: a part of a frame is no frame. queueFrame refuses these, so none is expected here.
+        bool given = false;
+        for (unsigned i = 0; i < s->outstandingCount && !given; ++i)
+            if (s->outstanding[i] == input.frame) { s->outstanding[i] = s->outstanding[--s->outstandingCount]; given = true; }
+        if (given && s->pendingFrames) --s->pendingFrames;
+        IOLockUnlock(s->lock);
+        IOFree(input.bytes, input.capacity);
+        failed(106, int32_t(input.size));
+        if (given) handOverDropped(s, input.frame, true, FrameTooLarge);
+        IOLockLock(s->lock);
+        return true;
+    }
     s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs, ++s->givenCount};
     s->output[index].queued = true;
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
-    const uint32_t size = input.size < out.length ? input.size : uint32_t(out.length);
-    memcpy(out.bytes, input.bytes, size);
+    memcpy(out.bytes, input.bytes, input.size);
     IOFree(input.bytes, input.capacity);
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
     b.sec = input.frame;
-    b.plane.bytesused = size;
+    b.plane.bytesused = input.size;
     const int r = queueBuffer(s, b, out);
     IOLockLock(s->lock);
     if (r) {
@@ -3650,7 +3674,7 @@ constexpr int LetGo = 2;
 constexpr unsigned LetGoTries = 3;
 int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool sync) {
     int64_t frame = 0;
-    paramS64(m, n, cc(",frm"), frame);
+    if (!paramS64(m, n, cc(",frm"), frame)) return -12902;   // no frame to hand back
     IOLockLock(s->lock);
     const bool deferred = sync && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
     if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, false};
@@ -3666,7 +3690,14 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
         vt_host_frames_in = vt_host_frames_in + 1;
         error = 0;
     }
-    if (!deferred && !sync && !error) {
+    if (error) {
+        // Never queued: handed over failed, and then the dfrm answered. The answer alone ends nothing: VTDecompressionSession only
+        // logs the error of it and counts the frame as being decoded until a Demt names it
+        // (VTDecompressionSessionWaitForAsynchronousFrames would not return).
+        handOverDropped(s, frame, false, error);
+        return deferred ? Deferred : error;   // a deferred one is answered when the Demt is (sendDemt)
+    }
+    if (!deferred && !sync) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
         const bool held = s->decodeOrder && asyncOut(s) > AsyncInFlight && s->syncReplyCount < MaxSyncReplies;
@@ -3676,9 +3707,7 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
         releaseAsync(s);   // a frame handed over meanwhile
         return Deferred;
     }
-    if (!deferred) return error;
-    if (error) answerFrame(s, frame, error);   // never queued: answered now (nothing if a Demt answered it already)
-    return Deferred;
+    return deferred ? Deferred : 0;
 }
 
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
@@ -3731,6 +3760,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (!bytes) return -12904;
     uint32_t at = 0;
     const uint8_t start[4] = {0, 0, 0, 1};
+    const bool parametersSent = s->parametersSent;
     if (!s->parametersSent && !av1Session(s)) {
         if (s->parameterSetsSize) {
             memcpy(bytes, s->parameterSets, s->parameterSetsSize);
@@ -3809,13 +3839,25 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         failed(6, 0);
         return -12911;
     }
+    const uint64_t room = s->output[0].length;   // the device's OUTPUT buffers, all of one size
+    if (at > room) {
+        // The frames after it cannot start a session again without it, and the parameter sets it had go with the next.
+        clearReplay(s);
+        s->parametersSent = parametersSent;
+        IOLockUnlock(s->lock);
+        IOFree(bytes, capacity);
+        failed(106, int32_t(at));
+        return FrameTooLarge;
+    }
     // Kept for a start again: from a sync sample on, while all fit.
     if (sync) { clearReplay(s); s->replayable = true; }
     if (s->replayable) {
         uint8_t *copy = nullptr;
         const uint8_t *from = av1Session(s) ? sdat.body : bytes + prefix;
         const uint32_t size = av1Session(s) ? sdat.size : at - prefix;
+        // With the parameter sets (and AV1's delimiter) a replay may put before it, it has to fit the device's buffer too.
         if (s->replayCount < MaxReplay && s->replaySize + size <= MaxReplayBytes &&
+            uint64_t(size) + s->parameterSetsSize + QCOM_IRIS_AV1_DELIMITER_BYTES <= room &&
             (copy = static_cast<uint8_t *>(IOMalloc(size)))) {
             memcpy(copy, from, size);
             s->replay[s->replayCount++] = {frame, copy, size, ptsUs, tid};
@@ -4010,6 +4052,15 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     case cc("dcop"): case cc("ecop"): copyProperty(c, h, s, m, n); break;
     case cc("dfrm"): {
+        using Pieces = decltype(Session::pieces);
+        if (!s && (h.flags & FlagPiece)) break;
+        const Pieces::Result taken = s ? s->pieces.take(m, n, h) : Pieces::Result::Whole;
+        if (taken == Pieces::Result::Held) break;
+        if (taken == Pieces::Result::Joined) {
+            m = s->pieces.bytes();
+            n = s->pieces.size();
+            vt_host_frames_joined = vt_host_frames_joined + 1;
+        }
         // ,dfl: kVTDecodeFrame_EnableAsynchronousDecompression the low bit; absent, 0 (synchronous).
         int32_t flags = 0;
         paramS32(m, n, cc(",dfl"), flags);
@@ -4019,7 +4070,15 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             IOLog("vt %u first dfrm ,dfl %d (%s, %s order)\n", s->v4l2, flags, sync ? "sync" : "async",
                   s->decodeOrder ? "decode" : "display");
         }
-        const int error = s ? queueFrameAnswered(s, m, n, h.request, sync) : -12903;
+        int error = -12903;
+        if (taken == Pieces::Result::Failed) {
+            error = s->pieces.error();
+            failed(107, error);
+            handOverDropped(s, s->pieces.frame(), false, error);
+        } else if (s) {
+            error = queueFrameAnswered(s, m, n, h.request, sync);
+        }
+        if (s) s->pieces.clear();
         if (error == Deferred) break;
         uint8_t buffer[128];
         Writer w(buffer, sizeof buffer);
@@ -4049,6 +4108,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     case cc("dinv"):
         if (s) logEnd(s, "dinv");
         if (s) teardown(s);
+        if (s) s->pieces.clear();
         if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
         replyStatus(c, h, 0);
         break;

@@ -9,6 +9,7 @@
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtPieces.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtTransport.h"
@@ -835,7 +836,201 @@ static void testKnownSurfaces() {
     assert(ring.count <= 65);
 }
 
+// The pieces' memory: every block given back with the size it was asked for, and allocations that fail on demand.
+struct PieceHeap {
+    static inline int64_t held = 0;
+    static inline int failAfter = -1;   // the allocations that still succeed; -1: all
+    static void *allocate(uint32_t bytes) {
+        if (!failAfter) return nullptr;
+        if (failAfter > 0) --failAfter;
+        held += bytes;
+        return new uint8_t[bytes];
+    }
+    static void release(void *memory, uint32_t bytes) {
+        held -= bytes;
+        delete[] static_cast<uint8_t *>(memory);
+    }
+};
+using Pieces = vtwire::MessagePieces<PieceHeap>;
+using Message = std::vector<uint8_t>;
+
+static void addPara(Message &m, const char (&key)[5], const char (&type)[5], const uint8_t *value, size_t n) {
+    uint8_t head[16];
+    vtwire::put32(head, uint32_t(16 + n));
+    vtwire::put32(head + 4, vtwire::cc("para"));
+    vtwire::put32(head + 8, vtwire::cc(key));
+    vtwire::put32(head + 12, vtwire::cc(type));
+    m.insert(m.end(), head, head + 16);
+    m.insert(m.end(), value, value + n);
+}
+
+static Message dfrmHeader(uint32_t flags, uint64_t request) {
+    Message m(vtwire::HeaderBytes);
+    vtwire::put32(m.data(), vtwire::HeaderBytes);
+    vtwire::put32(m.data() + 4, vtwire::cc("vtpv"));
+    vtwire::put32(m.data() + 8, vtwire::cc("dfrm"));
+    vtwire::put32(m.data() + 12, flags);
+    vtwire::put64(m.data() + 32, request);
+    return m;
+}
+
+// A frame's dfrm as ParavirtualizedVideoDecoder_DecodeFrameWithOptions sends it: no message over `limit` bytes. `options`: the
+// size of a ,fop before the sample buffer.
+static std::vector<Message> guestFrame(int64_t frame, const Message &sample, uint64_t request, size_t limit = 2u << 20,
+                                       size_t options = 0) {
+    std::vector<Message> sent;
+    Message m = dfrmHeader(1, 0);
+    uint8_t value[8];
+    vtwire::put64(value, uint64_t(frame));
+    addPara(m, ",frm", "=s64", value, 8);
+    vtwire::put32(value, 1);
+    addPara(m, ",dfl", "=u32", value, 4);
+    if (options) addPara(m, ",fop", "=pls", Message(options, 0x55).data(), options);
+    for (size_t at = 0;;) {
+        if (m.size() + 17 <= limit) {
+            const size_t left = sample.size() - at, room = limit - m.size() - 16, n = left < room ? left : room;
+            addPara(m, ",sbf", "=sbf", sample.data() + at, n);
+            at += n;
+        }
+        const bool last = at == sample.size();
+        vtwire::put32(m.data() + 12, last ? 1 : 0x10);
+        if (last) vtwire::put64(m.data() + 32, request);
+        sent.push_back(m);
+        if (last) return sent;
+        m = dfrmHeader(1, 0);
+    }
+}
+
+static Message sampleOf(size_t n, uint8_t seed) {
+    Message sample(n);
+    for (size_t i = 0; i < n; ++i) sample[i] = uint8_t(i * 31 + (i >> 11) + seed);
+    return sample;
+}
+
+// From memory of the message's exact size, gone after the call, as the transport's buffer holds another message by the next.
+static Pieces::Result take(Pieces &pieces, const Message &m) {
+    const Message copy(m);
+    vtwire::Header h;
+    assert(vtwire::header(copy.data(), uint32_t(copy.size()), h));
+    return pieces.take(copy.data(), uint32_t(copy.size()), h);
+}
+
+// Every piece but the last held, and the whole the message the guest would send without a limit.
+static void expectJoined(Pieces &pieces, int64_t frame, const Message &sample, const std::vector<Message> &sent, uint64_t request,
+                         size_t options = 0) {
+    for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(pieces, sent[i]) == Pieces::Result::Held);
+    assert(take(pieces, sent.back()) == Pieces::Result::Joined);
+    const Message whole = guestFrame(frame, sample, request, SIZE_MAX, options)[0];
+    assert(pieces.size() == whole.size() && !memcmp(pieces.bytes(), whole.data(), whole.size()));
+    pieces.clear();
+    assert(PieceHeap::held == 0);
+}
+
+static void testMessagePieces() {
+    using Result = Pieces::Result;
+    constexpr size_t Limit = 2u << 20, First = Limit - 48 - 24 - 20 - 16;   // the sample bytes of a first piece
+    {
+        Pieces pieces;
+        const struct { size_t size, count; } cases[] = {{First, 1}, {First + 1, 2}, {2341131, 2}, {2533512, 2}, {3520278, 2},
+                                                        {First + Limit - 64, 2}, {First + Limit - 63, 3}, {7077888, 4}};
+        for (const auto &c : cases) {
+            const Message sample = sampleOf(c.size, 7);
+            const auto sent = guestFrame(5, sample, 99);
+            assert(sent.size() == c.count);
+            for (const Message &m : sent) assert(m.size() <= Limit);
+            if (c.count == 1) {
+                assert(take(pieces, sent[0]) == Result::Whole && PieceHeap::held == 0);
+                continue;
+            }
+            expectJoined(pieces, 5, sample, sent, 99);
+        }
+        // Parameters that leave the first piece's sample buffer one byte, and none.
+        const Message sample = sampleOf(3000, 9);
+        for (const size_t options : {1024 - 48 - 24 - 20 - 16 - 17, 1024 - 48 - 24 - 20 - 16 - 16})
+            expectJoined(pieces, 6, sample, guestFrame(6, sample, 3, 1024, options), 3, options);
+    }
+    {
+        // Two sessions' pieces in turns.
+        Pieces a, b;
+        const Message one = sampleOf(5000, 1), two = sampleOf(4000, 2);
+        const auto first = guestFrame(1, one, 11, 1024), second = guestFrame(1, two, 12, 1024);
+        for (size_t i = 0; i + 1 < first.size(); ++i) {
+            assert(take(a, first[i]) == Result::Held);
+            if (i + 1 < second.size()) assert(take(b, second[i]) == Result::Held);
+        }
+        assert(take(b, second.back()) == Result::Joined && take(a, first.back()) == Result::Joined);
+        const Message wholeA = guestFrame(1, one, 11, SIZE_MAX)[0], wholeB = guestFrame(1, two, 12, SIZE_MAX)[0];
+        assert(a.size() == wholeA.size() && !memcmp(a.bytes(), wholeA.data(), wholeA.size()));
+        assert(b.size() == wholeB.size() && !memcmp(b.bytes(), wholeB.data(), wholeB.size()));
+    }
+    assert(PieceHeap::held == 0);   // a session gone with a joined message
+    {
+        // A frame the guest gave up sending: the next one, whole or in pieces, takes its place.
+        Pieces pieces;
+        const Message sample = sampleOf(3000, 3);
+        const auto left = guestFrame(1, sample, 1, 1024), next = guestFrame(2, sample, 2, 1024);
+        assert(take(pieces, left[0]) == Result::Held && take(pieces, left[1]) == Result::Held);
+        assert(take(pieces, guestFrame(2, sampleOf(100, 0), 2)[0]) == Result::Whole && PieceHeap::held == 0);
+        assert(take(pieces, left[0]) == Result::Held);
+        expectJoined(pieces, 2, sample, next, 2);
+        // Pieces of one whose first never came: no frame to name.
+        assert(take(pieces, next[1]) == Result::Held && PieceHeap::held == 0);
+        assert(take(pieces, next.back()) == Result::Whole && PieceHeap::held == 0);
+        assert(take(pieces, next[0]) == Result::Held && PieceHeap::held > 0);
+        pieces.clear();                                                                     // dinv
+        assert(PieceHeap::held == 0 && take(pieces, next[1]) == Result::Held && PieceHeap::held == 0);
+        assert(take(pieces, next[0]) == Result::Held && PieceHeap::held > 0);
+    }
+    assert(PieceHeap::held == 0);   // a session gone in the middle of one
+    {
+        // No memory, at the first piece and at each growth: the last piece still says which frame failed, and the next frame is well.
+        Pieces pieces;
+        const Message sample = sampleOf(20000, 4);
+        const auto sent = guestFrame(-8, sample, 21, 1024);
+        for (int allowed = 0; allowed < 4; ++allowed) {
+            PieceHeap::failAfter = allowed;
+            for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(pieces, sent[i]) == Result::Held);
+            assert(PieceHeap::held == 0 && take(pieces, sent.back()) == Result::Failed);
+            assert(pieces.frame() == -8 && pieces.error() == -12904);
+            pieces.clear();
+            PieceHeap::failAfter = -1;
+            expectJoined(pieces, -8, sample, sent, 21);
+        }
+    }
+    {
+        // Over the limit: let go at once, not at the last piece.
+        Pieces pieces;
+        const auto exact = guestFrame(3, Message(vtwire::MaxJoinedBytes - 48 - 24 - 20 - 16, 1), 31);
+        for (size_t i = 0; i + 1 < exact.size(); ++i) assert(take(pieces, exact[i]) == Result::Held);
+        assert(PieceHeap::held <= vtwire::MaxJoinedBytes);
+        assert(take(pieces, exact.back()) == Result::Joined && pieces.size() == vtwire::MaxJoinedBytes);
+        const auto over = guestFrame(4, Message(vtwire::MaxJoinedBytes - 48 - 24 - 20 - 15, 1), 32);
+        for (size_t i = 0; i + 1 < over.size(); ++i) assert(take(pieces, over[i]) == Result::Held);
+        assert(take(pieces, over.back()) == Result::Failed && pieces.frame() == 4 && pieces.error() == -12902 && PieceHeap::held == 0);
+    }
+    {
+        // Malformed: a piece without a sample buffer, one of another type, a first one with something behind its sample buffer.
+        Pieces pieces;
+        const auto sent = guestFrame(9, sampleOf(3000, 5), 41, 1024);
+        Message wrong = dfrmHeader(0x10, 0);
+        addPara(wrong, ",sbf", "=dat", sent[0].data(), 8);
+        for (const Message &bad : {dfrmHeader(0x10, 0), wrong}) {
+            assert(take(pieces, sent[0]) == Result::Held && take(pieces, bad) == Result::Held && PieceHeap::held == 0);
+            assert(take(pieces, sent.back()) == Result::Failed && pieces.frame() == 9 && pieces.error() == -12902);
+        }
+        Message behind = sent[0], cut = sent[0];
+        addPara(behind, ",dfl", "=u32", sent[0].data(), 4);
+        cut.insert(cut.end(), {0, 0, 0});
+        for (const Message &bad : {behind, cut}) {
+            assert(take(pieces, bad) == Result::Held && PieceHeap::held == 0);
+            assert(take(pieces, sent.back()) == Result::Failed && pieces.frame() == 9);
+        }
+    }
+    assert(PieceHeap::held == 0);
+}
+
 int main() {
+    testMessagePieces();
     testMessageSurfaces();
     testKnownSurfaces();
     testHvcC();
