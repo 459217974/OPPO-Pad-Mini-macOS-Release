@@ -1292,6 +1292,26 @@ static void testGovEarly() {
     assert(govEarlyMs(20000u) == 20000u && kGovStartMs - govEarlyMs(74999u) == 1u);
 }
 
+static void testDarkBusy() {
+    ScmiPerfLevel l[5] = {};
+    l[0].khz = 384000; l[1].khz = 1152000; l[2].khz = 2016000; l[3].khz = 2476800; l[4].khz = 3800000;
+    assert(screenOffCeiling(l, 5, 4, true, 0u, false) == 1u && screenOffCeiling(l, 5, 4, true, 1u, false) == 1u);
+    assert(screenOffCeiling(l, 5, 4, true, 0u, true) == 2u && screenOffCeiling(l, 5, 4, true, 1u, true) == 3u);
+    assert(screenOffCeiling(l, 5, 1, true, 1u, true) == 1u && screenOffCeiling(l, 5, 0, true, 1u, true) == 0u); // hot
+    assert(screenOffCeiling(l, 5, 4, false, 1u, true) == 4u);                                                    // screen on
+
+    DarkBusy b = {};
+    uint32_t t = 0u;
+    while (!b.step(true, 1000u, 12u)) { t += 12u; assert(t < 1000u); }
+    assert(t >= 280u && t <= 300u);
+    assert(b.step(true, 580u, 12u) && b.step(true, 450u, 12u)); // the same work at the higher clock
+    assert(!b.step(true, 440u, 12u) && !b.step(true, 580u, 12u) && b.ms == 0u);
+    for (int i = 0; i < 100; ++i) assert(!b.step(true, i % 20 == 19 ? 100u : 1000u, 12u)); // bursts of 228 ms
+    for (int i = 0; i < 100; ++i) assert(!b.step(false, 1000u, 12u));                      // switch off or screen on
+    for (int i = 0; i < 40; ++i) (void)b.step(true, 1000u, 12u);
+    assert(b.on && !b.step(false, 1000u, 12u));
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
@@ -1320,6 +1340,7 @@ int main() {
     testLowPowerMode();
     testThermalReport();
     testGovEarly();
+    testDarkBusy();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

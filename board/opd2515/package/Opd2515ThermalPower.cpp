@@ -524,12 +524,16 @@ struct Stage7GovState {
     CpuGovConfig           cfg[kScmiMaxDomains];
     CpuGovDomainState      dom[kScmiMaxDomains];
     BgCapState             bgCapSt;     // mutated solely by govTickBgCap on gov thread
+    DarkBusy               darkBusy[kScmiMaxDomains]; // gov thread only
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
     uint32_t               ticks;
 };
 
 static Stage7GovState gGov = {};
+
+// kern.opd2515.dark_busy_boost: 1 = higher clocks for work that goes on with the screen off.
+extern "C" { volatile uint32_t opd2515_dark_busy_boost = 0u; }
 
 // ============================================================================
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
@@ -977,10 +981,19 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// Whole ms since the last tick, rounded.
+static uint32_t tickSpanMs(uint64_t spanAbs) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(spanAbs, &ns);
+    const uint64_t ms = (ns + 500000ULL) / 1000000ULL;
+    return ms < 60000ULL ? static_cast<uint32_t>(ms) : 60000u;
+}
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
     const uint64_t spanAbs = (nowAbs > gGov.lastAbs) ? (nowAbs - gGov.lastAbs) : 1ULL;
+    const uint32_t tickMs = tickSpanMs(spanAbs);
     gGov.lastAbs = nowAbs;
     const uint64_t ms = nowMs();
     gGov.ticks++;
@@ -1155,8 +1168,12 @@ static void govTickOnce() {
             }
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
+            // Never without the thermal ceiling, and only once that ceiling has a temperature to go by.
+            const bool sustained = gGov.darkBusy[d].step(pacedOff && thermOn && domTemp[d] > kTsensInvalidDeciC &&
+                                                         __atomic_load_n(&opd2515_dark_busy_boost, __ATOMIC_RELAXED) != 0u,
+                                                         busiest[d], tickMs);
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff, d, sustained);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],

@@ -719,12 +719,36 @@ inline uint32_t govEarlyMs(uint32_t arg) {
 
 // A locked display must not boost for compositor swaps. Keep enough headroom
 // for audio, networking and wake, and respect lower thermal ceilings.
+// Work that goes on (`sustained`) may get the clocks that Android's urcc service allows with the screen off, for the
+// cluster of cores 0..5 (domain 0) and that of cores 6 and 7.
+constexpr uint32_t kDarkBusyKhz[2] = { 2016000u, 2476800u };
 inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
-                                 uint32_t ceiling, bool off) {
+                                 uint32_t ceiling, bool off, uint32_t domain = 0u, bool sustained = false) {
     if (!off) return ceiling;
-    const uint32_t cap = scmiLevelAtMostKhz(levels, count, 1200000u);
+    const uint32_t cap = scmiLevelAtMostKhz(levels, count, sustained ? kDarkBusyKhz[domain != 0u] : 1200000u);
     return cap < ceiling ? cap : ceiling;
 }
+
+// Finds a cluster that stays fully busy with the screen off. A load that fills 1.2 GHz shows about half of that at the higher
+// clocks, so the level that keeps the state is below the level that starts it.
+struct DarkBusy {
+    static constexpr uint32_t kStartPm = 900u;
+    static constexpr uint32_t kKeepPm  = 450u;
+    static constexpr uint32_t kHoldMs  = 300u;
+    uint32_t ms;
+    bool     on;
+
+    bool step(bool dark, uint32_t busyPm, uint32_t spanMs) {
+        if (!dark || busyPm < (on ? kKeepPm : kStartPm)) {
+            ms = 0u;
+            on = false;
+        } else if (!on) {
+            ms += spanMs < 50u ? spanMs : 50u;   // a long gap between two ticks is not work
+            on = ms >= kHoldMs;
+        }
+        return on;
+    }
+};
 
 // macOS Low Power Mode: upper clock limits on top of the thermal and user limits; the lowest limit wins.
 //
