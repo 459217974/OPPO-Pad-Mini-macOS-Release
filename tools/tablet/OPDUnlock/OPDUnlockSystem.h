@@ -556,11 +556,21 @@ inline bool getMainLocalUser(std::string &outUser) {
     return !outUser.empty();
 }
 
+// The kernel registers this sysctl before launchd starts, and only when AppleKeyStore answers the account credential
+// selectors (Opd2515AccountCredential.cpp). The boot arguments cannot tell: the kernel may lack the selectors, and it
+// has its own rules for repeated arguments. A failed read counts as unavailable, which keeps every account able to
+// log in with its password hash.
+inline bool accountCredentialsAvailable() {
+    int value = 0;
+    size_t len = sizeof(value);
+    return sysctlbyname("kern.opd2515_aks_fv", &value, &len, nullptr, 0) == 0 && len == sizeof(value) && value == 1;
+}
+
 // Adds the tag of needsSecureTokenDisabledTag() to the main account, so that its password can be changed in System
-// Settings, and to every account with a SecureToken, so that it can log in without aks-fv=1.
+// Settings, and to every account with a SecureToken, so that it can log in without the credential selectors.
 // Returns false when an account could not be read or changed. `added` counts the changed accounts.
 inline bool ensureLocalPasswordsUsable(int &added) {
-    const std::string bootArgs = readBootArgs();
+    const bool credentialsAvailable = accountCredentialsAvailable();
     std::string mainUser;
     bool ok = getMainLocalUser(mainUser), mainSeen = false;
     @autoreleasepool {
@@ -585,7 +595,7 @@ inline bool ensureLocalPasswordsUsable(int &added) {
             }
             if (isMain) mainSeen = !authorities.empty();
             if (!isMain && !opd_unlock::hasSecureToken(authorities)) continue;
-            if (!opd_unlock::needsSecureTokenDisabledTag(authorities, bootArgs)) continue;
+            if (!opd_unlock::needsSecureTokenDisabledTag(authorities, credentialsAvailable)) continue;
             if (runTask(@"/usr/bin/dscl",
                         @[@".", @"-append", [@"/Users/" stringByAppendingString:name],
                           @"AuthenticationAuthority", @(opd_unlock::kSecureTokenDisabledTag)],

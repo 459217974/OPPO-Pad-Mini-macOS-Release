@@ -13,7 +13,9 @@
 3. 两项都通过，并且调用方给了授权上下文，才向 AppleCredentialManager 写入两条「密码已验证」记录。写入失败时整次校验返回失败。
 4. 查询状态时报告账户是卷的所有者。
 
-不带 `aks-fv=1` 时，这些接口返回「不支持」。
+不带 `aks-fv=1` 时，这些接口返回「不支持」。没有 `acm_fastsim=1`（默认启动参数里有）或读不到芯片编号时也一样。同一个参数写了多次时，内核取最后一个值。
+
+接口可用时，内核提供只读的 `kern.opd2515_aks_fv`，值为 1；不可用时没有这一项。
 
 ## 二、接口
 
@@ -44,7 +46,7 @@
 | 所有者标志（`f` 的第 12 位）、等待时间、`DisabledTags` 的效果 | macOS 27.3 的 `PlistFile.bundle` 反汇编 | 同上 |
 | 密码记录偏移 4 的 8 字节、令牌记录偏移 36 的 16 字节 | 用途没有查明 | 填 0 |
 
-请求与预期不符时返回参数错误。AppleCredentialManager 会检查每类记录的长度，长度不符就拒绝，校验随之失败。没有 `acm_fastsim=1` 时不向它发送请求，因为它会等待不存在的 SEP。
+请求与预期不符时返回参数错误。AppleCredentialManager 会检查每类记录的长度，长度不符就拒绝，校验随之失败。没有 `acm_fastsim=1` 时它会等待不存在的 SEP，所以接口不可用，也不向它发送请求。
 
 ## 四、安全边界
 
@@ -57,8 +59,8 @@
 `;DisabledTags;SecureToken` 和 SEP 凭据不能同时生效。带标记的账户，系统不当作 SecureToken 账户，按密码哈希登录。
 
 - 主账户带着标记，`aks-fv=1` 不影响它，它的「仍要打开」也不会因此通过。
-- 账户取得凭据后，没有标记就只能通过这些接口登录。`opd-unlockd` 启动时会检查所有本地账户：启动参数没有 `aks-fv=1` 时，给有 `;SecureToken;` 而没有标记的账户补上标记。`opendirectoryd` 启动较慢时最多重试 2 分钟。
-- 换回不含这些接口的内核时，也要同时去掉 `aks-fv=1`，否则不会补标记。
+- 账户取得凭据后，没有标记就只能通过这些接口登录。`opd-unlockd` 启动时会检查所有本地账户：读不到 `kern.opd2515_aks_fv=1` 时，给有 `;SecureToken;` 而没有标记的账户补上标记。`opendirectoryd` 启动较慢时最多重试 2 分钟。
+- 换回不含这些接口的内核、AppleKeyStore 没有启动、或 `aks-fv=1` 后面又写了 `aks-fv=0` 时，也会补标记，不受启动参数里残留的 `aks-fv=1` 影响。
 - 再次打开 `aks-fv=1` 不会自动去掉标记。
 
 `opd-unlockd` 没有运行时，用 root 手动补上：
@@ -75,11 +77,11 @@ sudo dscl . -append /Users/fvtest AuthenticationAuthority ';DisabledTags;SecureT
    ```bash
    dscl . -read /Users/<主账户> AuthenticationAuthority
    ```
-2. **新建账户**：加上 `aks-fv=1` 重启，在系统设置里新建管理员 `fvtest`。`sysadminctl -secureTokenStatus fvtest` 应显示 ENABLED。没有取得就停下，保存 `opendirectoryd` 的日志。
+2. **新建账户**：加上 `aks-fv=1` 重启。`sysctl -n kern.opd2515_aks_fv` 应输出 1，否则停下。然后在系统设置里新建管理员 `fvtest`。`sysadminctl -secureTokenStatus fvtest` 应显示 ENABLED。没有取得就停下，保存 `opendirectoryd` 的日志。
 3. **密码**：运行 `dscl . -authonly fvtest`，按提示输入。正确密码通过，错误密码和空密码被拒绝。重启后再做一次。
 4. **弹窗**：登录 `fvtest`，对一个可信的 app 点「仍要打开」。先输错一次，应被拒绝；再输对，应通过。然后在系统设置里改一次密码，旧密码应被拒绝，新密码应通过。
 5. **等待**：对 `fvtest` 连续输错，直到出现等待。等待期间正确密码也应被拒绝，时间到后应通过。同一时间主账户应能正常登录。
-6. **回退演练**：去掉 `aks-fv=1` 重启。`fvtest` 的 `AuthenticationAuthority` 应出现标记，并能用当前密码登录。主账户的标记和登录应不变。
+6. **回退演练**：去掉 `aks-fv=1` 重启。`sysctl kern.opd2515_aks_fv` 应报告没有这一项。`fvtest` 的 `AuthenticationAuthority` 应出现标记，并能用当前密码登录。主账户的标记和登录应不变。
 
 任何一步异常：去掉 `aks-fv=1` 重启，用主账户登录。`fvtest` 没有标记时手动补上。仍不能登录就用备份恢复 `dslocal`。全部结束后删除 `fvtest`。系统可能拒绝删除最后一个 SecureToken 账户，这时保留它并取消管理员权限。
 

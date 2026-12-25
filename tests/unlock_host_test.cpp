@@ -1190,19 +1190,19 @@ static void testLoginPasswordChange() {
 
     const std::string shadow = ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>";
     const std::string kerberos = ";Kerberosv5;;anna@LKDC:SHA1.00;LKDC:SHA1.00";
-    CHECK(needsSecureTokenDisabledTag({shadow, kerberos}, "autologin=1 aks-fv=0"), "plain local account");
-    CHECK(!needsSecureTokenDisabledTag({shadow, kerberos, kSecureTokenDisabledTag}, ""), "tag is not added twice");
-    CHECK(!needsSecureTokenDisabledTag({shadow, ";DisabledTags;Other"}, ""), "other tags are left alone");
-    CHECK(needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, ""), "a SecureToken account logs in without aks-fv");
-    CHECK(needsSecureTokenDisabledTag({";SecureToken;", shadow}, "aks-fv=0"), "in any order");
-    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, "aks-fv=1"), "a SecureToken account with aks-fv=1");
-    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;", kSecureTokenDisabledTag}, ""), "tagged once");
-    CHECK(!needsSecureTokenDisabledTag({";SecureToken;"}, ""), "no password hash to fall back to");
+    CHECK(needsSecureTokenDisabledTag({shadow, kerberos}, false), "plain local account");
+    CHECK(!needsSecureTokenDisabledTag({shadow, kerberos, kSecureTokenDisabledTag}, false), "tag is not added twice");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";DisabledTags;Other"}, false), "other tags are left alone");
+    CHECK(needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, false), "a SecureToken account logs in without credentials");
+    CHECK(needsSecureTokenDisabledTag({";SecureToken;", shadow}, false), "in any order");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, true), "a SecureToken account with credentials");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;", kSecureTokenDisabledTag}, false), "tagged once");
+    CHECK(!needsSecureTokenDisabledTag({";SecureToken;"}, false), "no password hash to fall back to");
     CHECK(hasSecureToken({shadow, ";SecureToken;"}) && !hasSecureToken({shadow, kSecureTokenDisabledTag}) &&
           !hasSecureToken({}), "SecureToken accounts");
-    CHECK(!needsSecureTokenDisabledTag({shadow}, "autologin=1 aks-fv=1"), "SEP credentials are provided");
-    CHECK(!needsSecureTokenDisabledTag({kerberos}, ""), "no ShadowHash");
-    CHECK(!needsSecureTokenDisabledTag({}, ""), "nothing read");
+    CHECK(!needsSecureTokenDisabledTag({shadow}, true), "SEP credentials are provided");
+    CHECK(!needsSecureTokenDisabledTag({kerberos}, false), "no ShadowHash");
+    CHECK(!needsSecureTokenDisabledTag({}, false), "nothing read");
 
     const std::string user = "anna", uuid = "1A841893-00F8-5A5F-8AAC-1CCAC7C0D4F3";
     const uint8_t salt[kSaltLen] = {1}, iv[kIvLen] = {2}, salt2[kSaltLen] = {3}, iv2[kIvLen] = {4};

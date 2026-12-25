@@ -10,6 +10,8 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 
+#include "Opd2515AccountCredential.h"
+
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
@@ -133,6 +135,7 @@ void native_keystore_probe(void) {
     native_keyevents_service = (uintptr_t)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
+    opd2515_fv_publish();
     IOLog("OPD2515-AKS: AppleKeyStore registered (aks=1, lock_state=%u)\n", native_aks_lock_state());
 }
 }

@@ -3,7 +3,8 @@
 // OPPO Pad Mini (OPD2515): password-bound account credentials for AppleKeyStore.
 //
 // aks-fv=1 (off by default) answers the credential selectors (74-78, 84, 85) used by opendirectoryd. A verified login
-// that names an AppleCredentialManager (ACM) context is recorded there, which is what password dialogs look at.
+// that names an AppleCredentialManager (ACM) context is recorded there, which is what password dialogs look at. That
+// needs acm_fastsim=1: without it ACM waits for a Secure Enclave that this device does not have.
 //
 // The device root is derived from the chip id, which is not secret: it ties a verifier to this tablet, and the password
 // is the only secret in it. Passwords are never logged, and every buffer that held one is wiped.
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/kauth.h>
 #include <sys/random.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "Opd2515AccountCredential.h"
@@ -62,6 +64,11 @@ bool copyRoot(void *, uint8_t out[32]) {
     return true;
 }
 
+bool available() {
+    uint8_t id[32];
+    return bootArgument("aks-fv") == 1 && bootArgument("acm_fastsim") == 1 && native_aks_device_id(id, sizeof(id));
+}
+
 bool randomBytes(void *, uint8_t *out, size_t n) {
     read_random(out, static_cast<u_int>(n));
     return true;
@@ -102,9 +109,7 @@ IOReturn addAcmCredential(IOService *acm, const OSSymbol *function, uint8_t *pac
 }
 
 // Reports the password as verified in the caller's ACM context: one record for the passcode, one for the SecureToken.
-// Without acm_fastsim ACM waits for a Secure Enclave that this device does not have, so nothing is sent then.
 IOReturn authorize(const FvReply &reply) {
-    if (bootArgument("acm_fastsim") != 1) return kIOReturnNotReady;
     IOService *acm = copyCredentialManager();
     const OSSymbol *function = OSSymbol::withCString("performCommandV3");
     IOReturn rc = kIOReturnNotReady;
@@ -188,10 +193,26 @@ IOReturn fvCall(uint32_t selector, IOExternalMethodArguments *args, FvWork &work
     return writeReply(args, work.reply.data, work.reply.size);
 }
 
+struct sysctl_oid gOid;
+
 } // namespace
 
+extern "C" void opd2515_fv_publish(void) {
+    if (gOid.oid_name || !available()) return;
+    gOid.oid_parent = &sysctl__kern_children;
+    gOid.oid_number = OID_AUTO;
+    gOid.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gOid.oid_arg2 = 1;  // what sysctl_handle_int returns without oid_arg1
+    gOid.oid_name = "opd2515_aks_fv";
+    gOid.oid_handler = sysctl_handle_int;
+    gOid.oid_fmt = "I";
+    gOid.oid_descr = "OPD2515 account credentials are available";
+    gOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gOid);
+}
+
 extern "C" IOReturn opd2515_fv_external_method(uint32_t selector, IOExternalMethodArguments *args) {
-    if (!isFvSelector(selector) || bootArgument("aks-fv") != 1) return static_cast<IOReturn>(kFvUnsupported);
+    if (!isFvSelector(selector) || !available()) return static_cast<IOReturn>(kFvUnsupported);
     if (!kauth_cred_issuser(kauth_cred_get())) return kIOReturnNotPrivileged;
     FvWork *work = static_cast<FvWork *>(IOMallocData(sizeof(FvWork)));
     if (!work) return kIOReturnNoMemory;
