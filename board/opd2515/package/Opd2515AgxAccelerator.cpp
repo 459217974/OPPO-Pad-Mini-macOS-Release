@@ -1830,7 +1830,8 @@ agx_sizes_row(const AgxBoSizes * s)
 			    s->n[i], s->unviewed[i]);
 		}
 	}
-	sm8845_usbcon_printf("[agx]   K:n/nv%s pvt=%u/%lluK\r\n", row, s->pvt, s->pvt_bytes >> 10);
+	sm8845_usbcon_printf("[agx]   K:n/nv%s pvt=%u/%lluK 8M+=%u/%lluK\r\n", row, s->pvt, s->pvt_bytes >> 10, s->large,
+	    s->large_bytes >> 10);
 }
 
 __attribute__((noinline))
