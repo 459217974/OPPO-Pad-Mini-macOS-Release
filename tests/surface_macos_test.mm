@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // The pixel buffers VtHost.cpp asks the guest for (VtSurface.h), made by the CoreVideo of the Mac this runs on: the surfaces a
 // pool allocates from exactly that property list must be usable as the device's own buffers.
 #include <cassert>
