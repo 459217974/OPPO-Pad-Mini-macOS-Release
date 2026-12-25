@@ -419,7 +419,7 @@ run_set_password() {
 }
 
 plan_lockout() { cat <<TEXT
-对 $TEST_USER 连续输错 10 次，第 10 次后开始 30 秒的等待。确认等待期间正确密码也被拒绝，等待结束后通过。
+对 $TEST_USER 连续输错 10 次，第 10 次后开始 30 秒的等待。确认等待期间正确密码也被拒绝，65 秒后通过。
 TEXT
 }
 run_lockout() {
@@ -427,12 +427,15 @@ run_lockout() {
     ready_for_passwords
     must_pass "$STATE/password" "正确密码" log
     new_secret "$STATE/wrong"
-    for n in 1 2 3 4 5 6 7 8 9 10; do must_fail "$STATE/wrong" "第 $n 次错误密码" log; done
+    for n in 1 2 3 4 5 6 7 8 9; do must_fail "$STATE/wrong" "第 $n 次错误密码" log; done
+    # The delay starts here, and reading the log can take longer than the delay: check the right password first.
+    must_fail "$STATE/wrong" "第 10 次错误密码" nolog
     authenticate "$STATE/password" log
     [ "$AUTH_RC" != 0 ] || stop "正确密码通过了：等待没有生效，或者核对前已经过了 30 秒。"
     [ "$AUTH_LOG" = locked ] || stop "正确密码被拒绝，但日志没有说明在等待（${AUTH_LOG}）。"
     ok "等待期间正确密码被拒绝"
-    sleep 35
+    # If one check counted more than once, the tenth wrong password falls into a second delay, which is 60 seconds.
+    sleep 65
     must_pass "$STATE/password" "等待结束后的正确密码" log
     check_others_unchanged
 }
@@ -548,7 +551,9 @@ main() {
         export PATH
         cd / || exit 1
         [ ! -L "$STATE" ] || stop "$STATE 是符号链接。"
-        mkdir -p "$STATE" && chown root:wheel "$STATE" && chmod 700 "$STATE" || stop "不能准备 ${STATE}。"
+        if [ "$step" != preflight ]; then
+            mkdir -p "$STATE" && chown root:wheel "$STATE" && chmod 700 "$STATE" || stop "不能准备 ${STATE}。"
+        fi
         "run_$function"
         say "== $step 完成"
         return 0

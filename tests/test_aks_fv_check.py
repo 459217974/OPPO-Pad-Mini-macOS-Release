@@ -108,6 +108,45 @@ class Prompts(unittest.TestCase):
         self.assertEqual(self.answer("right\n", pairs=("assword:", self.write("p", "right\n"))).returncode, 7)
 
 
+class Steps(unittest.TestCase):
+    """Steps with every command that touches the system replaced."""
+
+    def test_the_right_password_is_tried_as_soon_as_the_delay_starts(self):
+        # Reading the log takes as long as the delay or longer, so nothing may read it in between.
+        code = """
+            STATE=$1; WRONG=0; WAITED=0
+            ready_for_passwords() { :; }
+            check_others_unchanged() { :; }
+            new_secret() { :; }
+            sleep() { WAITED=$1; }
+            authenticate() {
+                echo "${1##*/} $2"
+                AUTH_RC=1; AUTH_LOG=none
+                if [ "$1" = "$STATE/wrong" ]; then
+                    WRONG=$((WRONG + 1)); [ "$2" != log ] || AUTH_LOG=failed
+                elif [ "$WRONG" = 10 ] && [ "$WAITED" -lt 61 ]; then AUTH_LOG=locked
+                else AUTH_RC=0; AUTH_LOG=success
+                fi
+            }
+            run_lockout"""
+        result = bash(code, "/nonexistent")
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result)
+        calls = [line for line in result.stdout.splitlines() if not line.startswith("  ")]
+        self.assertEqual(calls, ["password log"] + ["wrong log"] * 9 + ["wrong nolog", "password log", "password log"])
+
+    def test_a_wrong_password_that_passes_stops_the_script(self):
+        for rc, log in ((0, "none"), (0, "failed"), (0, "success"), (1, "success")):
+            result = bash(f"authenticate() {{ AUTH_RC={rc}; AUTH_LOG={log}; }}; must_fail file name log; echo went on")
+            self.assertEqual((result.returncode, "went on" in result.stdout), (1, False), (rc, log))
+
+    def test_preflight_leaves_no_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "state"
+            code = 'STATE=$1; id() { echo 0; }; run_preflight() { echo checked; }; main preflight --run'
+            result = bash(code, str(state))
+            self.assertEqual((result.returncode, "checked" in result.stdout, state.exists()), (0, True, False), result)
+
+
 class Source(unittest.TestCase):
     def test_what_the_script_must_not_do(self):
         text = SCRIPT.read_text()

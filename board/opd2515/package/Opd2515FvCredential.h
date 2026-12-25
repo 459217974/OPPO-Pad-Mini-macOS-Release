@@ -2,8 +2,8 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // Password-bound account credentials ("SEP credential" / SecureToken) for opendirectoryd.
 //
-// Requests follow libaks of macOS 27.3 (26C5035r; 26C62 has the same code). Each one is a DER SEQUENCE of OCTET STRINGs whose first element, the
-// parameters, may be empty:
+// Requests follow libaks of macOS 27.3 (26C5035r; 26C62 has the same code). Each one is a DER SEQUENCE of OCTET STRINGs
+// whose first element, the parameters, may be empty:
 //   74 new access token  params password verifier uuid
 //   75 verify            params password verifier token acm
 //   76 new verifier      params password uuid
@@ -312,11 +312,12 @@ struct FvReply {
 constexpr uint32_t kFvStateOwner = 1u << 12;
 
 // DER SET of named values. "kt" is the kind of blob; libaks requires 1 for a token, and a verifier reports the number
-// that selector 78 uses for it. In the flags of a token, 0 means bound. "sfa"/"sb" are the failures and the seconds left to
-// wait for the console login, "sfao"/"sbo" the same for other logins. "mua", the number of failures after which
+// that selector 78 uses for it. In the flags of a token, 0 means bound. "sfa"/"sb" are the failures and the seconds left
+// to wait for the console login, "sfao"/"sbo" the same for other logins. "mua", the number of failures after which
 // opendirectoryd refuses an account for good, is 0: no such limit. libaks takes "kid", "id" and "sr" only as octet
 // strings (the use of "sr" is not identified) and refuses the whole state if one is missing. opendirectoryd reads the
-// state of the token before it checks a password here, so no login passes with a state that libaks refuses.
+// state of the token before it checks a password here: with a state that libaks refuses no password reaches selector 75,
+// a plain login is left to the password hash, and every check that names an ACM context fails.
 __attribute__((noinline)) inline int32_t blobState(const FvOps &ops, const Bytes &blob, FvReply &reply) {
     const bool verifier = isVerifier(blob);
     if (!verifier && !isToken(blob)) return kFvBadArgument;
