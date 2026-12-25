@@ -9,6 +9,7 @@
 
 #include "Opd2515CameraProto.h"
 #include "Opd2515Camera.h"
+#include "Opd2515CameraUse.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -18,6 +19,7 @@
 #include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
+#include <sys/proc.h>
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -26,6 +28,42 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 }
 
 using namespace opd2515_cam;
+
+namespace {
+
+struct TaskRights {
+    task_t task;
+
+    bool isTrue(const char *name) const {
+        OSObject *right = IOUserClient::copyClientEntitlement(task, name);
+        const bool yes = right == kOSBooleanTrue;
+        OSSafeReleaseNULL(right);
+        return yes;
+    }
+    bool lists(const char *name, const char *text) const {
+        OSObject *right = IOUserClient::copyClientEntitlement(task, name);
+        const OSArray *list = OSDynamicCast(OSArray, right);
+        bool yes = false;
+        for (unsigned i = 0u; list && !yes && i < list->getCount(); ++i) {
+            const OSString *entry = OSDynamicCast(OSString, list->getObject(i));
+            yes = entry && entry->isEqualTo(text);
+        }
+        OSSafeReleaseNULL(right);
+        return yes;
+    }
+};
+
+void noteRefused() {
+    static uint32_t refused = 0u;
+    const uint32_t n = __atomic_add_fetch(&refused, 1u, __ATOMIC_RELAXED);
+    if ((n & (n - 1u)) != 0u) return;
+    char name[32] = {};
+    proc_selfname(name, sizeof(name));
+    IOLog("Opd2515Camera: %s[%d] may not open the cameras, only the camera extension may (#%u)\n", name, proc_selfpid(), n);
+    sm8845_usbcon_printf("[cam] %s[%d] refused: only the camera extension may open the driver (#%u)\r\n", name, proc_selfpid(), n);
+}
+
+} // namespace
 
 class Opd2515Camera : public IOService {
     OSDeclareDefaultStructors(Opd2515Camera)
@@ -125,6 +163,10 @@ OSDefineMetaClassAndStructors(Opd2515CameraUserClient, IOUserClient)
 bool Opd2515CameraUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
     streaming_ = 0;
     activeCam_ = 0u;
+    if (!opd2515_cam_use::mayOpen(TaskRights{ owningTask })) {
+        noteRefused();
+        return false;
+    }
     if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
     setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
     return true;
