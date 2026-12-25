@@ -209,7 +209,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             ],
             "0049-opd2515-simulator-runtime.patch": [
                 'TUNABLE(uint32_t, opd2515_simrt, "simrt", 0);',
-                'opd2515_simrt == 1 && strcmp(path, "/usr/libexec/cryptexd") == 0',
+                'native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0',
                 "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/",
                 "vnop_ioctl_desc",
             ],
@@ -863,7 +863,7 @@ int main(void) {
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
     def test_simulator_runtime_same_source_host_behavior(self) -> None:
-        """Compile and run bindfs_ioctl and native_owner_macos_sim_host_libs from patch 0049 with stand-in kernel types."""
+        """Compile and run the bindfs_ioctl, native_owner_macos_sim_host_libs and cryptexd readiness code of patch 0049."""
         import shutil
         import tempfile
 
@@ -878,6 +878,10 @@ int main(void) {
             self.assertIsNotNone(m, f"{name} missing from 0049")
             assert m is not None
             bodies.append(m.group(0))
+        view = re.search(r"^\tstatic const char \*const points\[\].*?^\t\tnative_cryptexd_ready = [^\n]*\n", after, re.M | re.S)
+        self.assertIsNotNone(view, "cryptexd readiness code missing from 0049")
+        assert view is not None
+        bodies.append("static void view(proc_t p, user_addr_t scratch) {\n" + view.group(0) + "\t}\n\t(void)probe;\n}\n")
 
         harness = r'''
 #include <assert.h>
@@ -900,7 +904,13 @@ typedef uint64_t user_addr_t;
 uint32_t opd2515_simrt;
 vnode_t native_bindfs_boot_base, rootvnode;
 static bool is_union;
-static int binds, bind_error;
+static int binds, bind_error, state_error, native_cryptex_os_stage;
+static bool native_cryptexd_ready;
+#define MNT_UNION 0x20
+static int native_gpu_addon_parents(proc_t p, user_addr_t s, const char *path) {
+    (void)p; (void)s;
+    return strstr(path, "cryptexd") ? state_error : 0;
+}
 bool native_union_is_root_top(mount_t mp);
 bool native_union_is_root_top(mount_t mp) { return mp != 0 && is_union; }
 static mount_t vnode_mount(vnode_t vp) { return vp->v_mount; }
@@ -908,6 +918,7 @@ static int vnode_getwithref(vnode_t vp) { vp->iocount++; return 0; }
 static int vnode_put(vnode_t vp) { vp->iocount--; return 0; }
 static int native_cryptex_os_bind(proc_t p, user_addr_t s, const char *from, const char *to, int flags) {
     (void)p; (void)s;
+    if (!strcmp(to, "/System/Volumes/Preboot")) return bind_error;
     assert(!strcmp(from, "/usr/lib/system") && !strcmp(to, "/usr/lib/system") && flags == 0);
     assert(native_bindfs_boot_base == rootvnode->v_mount->mnt_vnodecovered && native_bindfs_boot_base->iocount == 1);
     binds++;
@@ -944,6 +955,19 @@ int main(void) {
     bind_error = EPERM;
     native_owner_macos_sim_host_libs(0, 0);
     assert(binds == 2 && native_bindfs_boot_base == 0 && below.iocount == 0);
+
+    /* cryptexd is let through only with the switch on, its directories made and Preboot mounted. */
+    static const struct { uint32_t simrt; int state, bind; bool ready; } cases[] = {
+        {0, 0, 0, false}, {1, ENOSPC, 0, false}, {1, 0, EPERM, false}, {1, 0, 0, true},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        opd2515_simrt = cases[i].simrt;
+        state_error = cases[i].state;
+        bind_error = cases[i].bind;
+        native_cryptexd_ready = false;
+        view(0, 0);
+        assert(native_cryptexd_ready == cases[i].ready);
+    }
     return 0;
 }
 '''.replace("BODIES", "\n".join(bodies))

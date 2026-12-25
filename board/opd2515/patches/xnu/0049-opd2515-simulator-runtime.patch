@@ -5,7 +5,9 @@ cryptex directories instead of grafted cryptex volumes. Without cryptexd nothing
 makes /private/var/run/com.apple.security.cryptexd/mnt and simdiskimaged cannot
 mount a runtime. With simrt=1:
 
-- cryptexd runs; mobileactivationd stays denied.
+- cryptexd runs once its Preboot directories exist and Preboot is mounted. If that
+  fails it stays denied, so launchd does not restart an aborting daemon without end.
+  mobileactivationd stays denied.
 - com.apple.security.cryptexd/Cryptexes exists in the backing directory of
   /System/Volumes/Preboot, a read-only bindfs. cryptexd aborts when it cannot
   make it.
@@ -17,10 +19,10 @@ mount a runtime. With simrt=1:
 Signature, trust cache and volume seal checks are the same with either value.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 33270d7..1cc2d22 100644
+index 33270d7..8570e52 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7627,6 +7627,17 @@ bad:
+@@ -7627,6 +7627,20 @@ bad:
   */
  static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd");
  static TUNABLE(uint32_t, opd2515_awdl_enabled, "awdl", 0);
@@ -31,37 +33,52 @@ index 33270d7..1cc2d22 100644
 + *    directory simdiskimaged mounts a runtime under.
 + *  - cryptexd aborts when it cannot make com.apple.security.cryptexd/Cryptexes on Preboot or cannot ask Preboot for its grafts.
 + *    Preboot is a read-only bindfs here, so the directories are made in its backing directory (native_owner_macos_cryptex_view) and
-+ *    bindfs answers the question with no grafts (bindfs_ioctl).
++ *    bindfs answers the question with no grafts (bindfs_ioctl). launchd restarts an aborted cryptexd without end and its clients'
++ *    requests stay queued, so it runs only when the directories exist and Preboot is mounted (native_cryptexd_ready); otherwise it
++ *    is denied and its stand-in answers, as with simrt=0.
 + *  - /usr/lib/system is the root volume's (native_owner_macos_sim_host_libs).
 + */
 +TUNABLE(uint32_t, opd2515_simrt, "simrt", 0);
++static bool native_cryptexd_ready = false;
  static bool
  native_exec_denied(struct vnode *vp)
  {
-@@ -7641,6 +7652,10 @@ native_exec_denied(struct vnode *vp)
+@@ -7641,6 +7655,10 @@ native_exec_denied(struct vnode *vp)
  			zfree(ZV_NAMEI, path);
  			return false;
  		}
-+		if (opd2515_simrt == 1 && strcmp(path, "/usr/libexec/cryptexd") == 0) {
++		if (native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0) {
 +			zfree(ZV_NAMEI, path);
 +			return false;
 +		}
  		for (const char *n = native_deny_exec; *n;) {
  			size_t l = 0;
  			while (n[l] && n[l] != ',') {
-@@ -9442,6 +9457,11 @@ native_owner_macos_cryptex_view(proc_t p, user_addr_t scratch)
+@@ -9438,16 +9456,22 @@ native_owner_macos_cryptex_view(proc_t p, user_addr_t scratch)
+ {
+ 	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+ 	vnode_t probe = NULLVP;
+-	int error = 0;
++	int error = 0, state = -1;
  	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
  		error = native_gpu_addon_parents(p, scratch, points[i]);
  	}
 +	if (opd2515_simrt == 1) {
-+		/* Not fatal to the view: without them only cryptexd fails. */
-+		int state = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/");
++		/* Not fatal to the view: without them cryptexd stays denied. */
++		state = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/");
 +		printf("simrt: Preboot state %d\n", state);
 +	}
  	if (!error) {
  		native_cryptex_os_stage = 1;
  		error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/System/Volumes/Preboot", MNT_UNION);
-@@ -9616,6 +9636,32 @@ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+ 	}
+ 	if (!error) {
+ 		native_cryptex_os_stage = 2;
++		native_cryptexd_ready = state == 0;
+ 		error = native_cryptex_os_bind(p, scratch, "/System", "/System/Volumes/Preboot/Cryptexes/OS/System", 0);
+ 	}
+ 	if (!error) {
+@@ -9616,6 +9640,32 @@ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
  	native_owner_addon_sbin_status = status;
  }
  
@@ -94,7 +111,7 @@ index 33270d7..1cc2d22 100644
  /*
   * The system shader cache of the Metal plugin. The render server compiles the system's shader libraries ahead of use and every
   * other process should read the results, but no path is both writable by the render server's sandbox and readable by the other
-@@ -10300,6 +10346,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+@@ -10300,6 +10350,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  #endif
  	if (!error) native_owner_macos_gpu_addon(p, scratch);
  	if (!error) native_owner_macos_addon_sbin(p, scratch);
