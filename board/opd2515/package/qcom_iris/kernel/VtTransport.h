@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU contributors. All rights reserved.
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // One message of the guest's as VtParavirt.cpp takes it: its IOSurface IDs and its record. Portable: tests/video_host_test.cpp.
 #pragma once
