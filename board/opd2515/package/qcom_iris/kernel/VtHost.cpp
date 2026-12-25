@@ -76,6 +76,9 @@ volatile uint32_t vt_host_error_stage;
 // level, frame rate, colours) stay as they were then. 1: it streams from the first frame on, with what the app set. 2: and the frame
 // rate and the colours are told again when they change; the firmware ends a session over a property it does not take.
 volatile uint32_t vt_host_encoder_props;
+// kern.opd2515.vt_size_change. A stream that changes its picture size or bit depth inside it, which VP9 and AV1 do at a key picture
+// without a word of the container's. 0: CAPTURE stays as it was set up and the device waits. 1: it is set up again (changeCapture).
+volatile uint32_t vt_host_size_change;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
@@ -139,8 +142,8 @@ bool av1Offered() {
 enum : uint32_t {
     IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocSParm = 22, IocGCtrl = 27,
     IocSCtrl = 28,
-    IocSubscribeEvent = 90, IocDecoderCmd = 96, IocEnumFramesizes = 74,
-    TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryMmap = 1, MemoryUserPtr = 2,
+    IocSubscribeEvent = 90, IocGSelection = 94, IocDecoderCmd = 96, IocEnumFramesizes = 74,
+    TypeCapture = 1, SelectionCompose = 0x100, TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryMmap = 1, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
     BufFlagLast = 0x00100000, BufFlagError = 0x40,
     CidMinBuffersForCapture = 0x00980927,
@@ -399,6 +402,7 @@ struct Session {
     unsigned device = ~0u;
     uint32_t v4l2 = 0;
     bool open = false, outputStreaming = false, captureStreaming = false, fast = false;
+    bool streamChange = false;   // a SOURCE_CHANGE while CAPTURE streams: the pictures up to the LAST buffer are still the old ones
     Mapped output[OutputBuffers];
     Mapped capture[MaxCaptureBuffers];
     unsigned captureCount = 0;
@@ -1036,7 +1040,23 @@ bool setUpDirect(Session *s) {
 
 // --- The worker: the device's events ---------------------------------------------------------------------------------------
 bool av1Session(const Session *s) { return s->codec == cc("av01"); }
-__attribute__((noinline)) bool setUpCapture(Session *s) {
+// The guest's pixel buffers (Dpba) where the stream's own picture has another size than the one asked for last, or after a `change`
+// inside the stream another bit depth. The rows below the picture and the colours alone are setUpDirect's.
+__attribute__((noinline)) void followStream(Session *s, bool change) {
+    uint32_t selection[16] = {TypeCapture, SelectionCompose};   // struct v4l2_selection; the picture's part of the buffer
+    const int r = ioctl(s, IocGSelection, selection, sizeof selection, sizeof selection);
+    if (r) failed(102, r);
+    const uint32_t width = s->width, height = s->height;
+    bool again = !r && takeStreamSize(selection[5], selection[6], change, s->width, s->height);
+    if (change && s->tenBit != s->captureP010) { s->tenBit = s->captureP010; again = true; }
+    if (!again) return;
+    s->extendBottom = directLayout() && s->captureHeight > s->height ? s->captureHeight - s->height : 0;
+    s->colorChanged = false;
+    IOLog("vt %u size %ux%u->%ux%u\n", s->v4l2, width, height, s->width, s->height);
+    pixelBufferAttributes(s);
+}
+
+__attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
     int r = ioctl(s, IocGFmt, &f, sizeof f, sizeof f);
@@ -1058,6 +1078,7 @@ __attribute__((noinline)) bool setUpCapture(Session *s) {
             s->colorChanged = true;
         }
     }
+    if (vt_host_size_change) followStream(s, change);
     uint32_t control[2] = {CidMinBuffersForCapture, 0};
     unsigned count = ioctl(s, IocGCtrl, control, sizeof control, sizeof control) ? 8 : control[1] + 2;
     const unsigned inFlight = av1Session(s) && qcom_iris_av1_switches[QcomIrisAv1Capture] ? Av1CaptureInFlight : CaptureInFlight;
@@ -1084,6 +1105,38 @@ __attribute__((noinline)) bool setUpCapture(Session *s) {
     IOLog("vt: capture %ux%u stride %u, %u buffers%s\n", s->captureWidth, s->captureHeight, s->captureStride, s->captureCount,
           s->captureP010 ? ", P010" : "");
     return true;
+}
+
+void clearReplay(Session *s);
+// The stream changed its settings inside it and every picture from before is out: CAPTURE stopped, its buffers given back, and set
+// up again for what follows, which starts the device's input again too. The steps are V4L2's for a stateful decoder ("Dynamic
+// Resolution Change": STREAMOFF, REQBUFS 0, the capture setup). VideoToolbox's session stays the same one and gets the new pixel
+// buffer attributes. A device that does not take them loses its session, as after an error: a new one at the next sync sample, not
+// from the frames kept, which hold the change. Its buffers are closeDevice's then: a STREAMOFF that failed gave none back.
+__attribute__((noinline)) void changeCapture(Session *s) {
+    s->streamChange = false;
+    uint32_t type = TypeCaptureMplane;
+    int r = ioctl(s, IocStreamoff, &type, 4, 0);
+    if (r) failed(103, r);
+    uint32_t none[5] = {0, TypeCaptureMplane, MemoryUserPtr, 0, 0};
+    if (!r && (r = ioctl(s, IocReqbufs, none, sizeof none, sizeof none))) failed(104, r);
+    s->captureStreaming = false;
+    if (!r) {
+        if (s->direct) giveSurfacesBack(s);
+        for (Mapped &m : s->capture) unmapBuffer(s, m);
+        s->direct = false;
+        s->captureCount = 0;
+        // The new pool's surfaces may have the old ones' IDs.
+        IOLockLock(s->surfaceLock);
+        s->knownCount = 0;
+        IOLockUnlock(s->surfaceLock);
+        if (setUpCapture(s, true)) return;
+    }
+    failed(105, r);
+    IOLockLock(s->lock);
+    clearReplay(s);
+    s->evict = true;
+    IOLockUnlock(s->lock);
 }
 
 void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
@@ -1842,7 +1895,9 @@ void workerMain(void *argument, wait_result_t) {
         const Event e = s->events[s->eventTail++ % 64];
         IOLockUnlock(s->lock);
         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
-            if (!s->captureStreaming) setUpCapture(s);
+            // While CAPTURE streams the pictures from before still come, into the buffers there are, up to one marked LAST.
+            if (s->captureStreaming) s->streamChange = true;
+            else setUpCapture(s);
             if (av1Session(s)) av1Answered(s, false);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
             IOLockLock(s->lock);
@@ -1870,9 +1925,12 @@ void workerMain(void *argument, wait_result_t) {
                 if (s->pendingFrames) --s->pendingFrames;
                 IOLockUnlock(s->lock);
             }
-            if (e.flags & BufFlagLast) endDrain(s);
+            const bool change = (e.flags & BufFlagLast) && s->streamChange && vt_host_size_change;
+            if ((e.flags & BufFlagLast) && !change) endDrain(s);
             if (handedOver) dropSurface(s->capture[e.index]);
-            if (!s->direct) {
+            if (change) {
+                changeCapture(s);
+            } else if (!s->direct) {
                 requeueCapture(s, e.index);
             } else {
                 // Every slot without a surface (this one, or one an earlier Dbuf failed for) takes one and goes back.
@@ -1882,9 +1940,15 @@ void workerMain(void *argument, wait_result_t) {
                     requeueCapture(s, i);
                 }
             }
+            if (change && av1) av1Answered(s, false);
             if (av1 && answered) av1Answered(s, e.bytesused && !(e.flags & BufFlagError));   // after the surfaces, each of which may take seconds
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
-            endDrain(s);
+            // Inside a change: the LAST flag without a buffer.
+            if (!s->streamChange) endDrain(s);
+            else if (vt_host_size_change) {
+                changeCapture(s);
+                if (av1Session(s)) av1Answered(s, false);
+            }
         } else if (e.kind == MediaEvtError) {
             // The device session is gone (the firmware failed it): let it go as when evicted, a new one at the next sync.
             failed(70, 0);
@@ -2862,7 +2926,7 @@ void closeDevice(Session *s) {
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
     }
-    s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
+    s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
     s->captureCount = 0;
 }
 

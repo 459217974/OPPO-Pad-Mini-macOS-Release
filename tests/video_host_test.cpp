@@ -32,6 +32,19 @@ static void testHardwareConstants() {
 // How many decoder sessions stay open at once. The 4K cases are the numbers of the rule before (2 others: an idle one goes,
 // 3 others: any goes); the upper bounds are those of OPPO's driver for this chip (msm_vidc_alor.c: 16 sessions of 1080p, 4 of
 // 4K, MAX_MBPF 139264) and IrisMedia.cpp's 8 places.
+static void testStreamSize() {
+    using vtwire::takeStreamSize;
+    uint32_t w = 854, h = 480;
+    assert(!takeStreamSize(856, 480, false, w, h) && w == 854 && h == 480);     // the coded size rounded up: the same picture
+    assert(!takeStreamSize(854, 480, false, w, h) && !takeStreamSize(0, 0, true, w, h) && w == 854);
+    assert(takeStreamSize(1920, 1080, true, w, h) && w == 1920 && h == 1080);   // a change inside the stream
+    assert(!takeStreamSize(1920, 1088, false, w, h) && h == 1080);
+    assert(!takeStreamSize(1920, 1080, true, w, h));                            // a change of something else
+    assert(takeStreamSize(1918, 1080, true, w, h) && w == 1918);                // there nothing else says the size
+    w = 1920;
+    assert(takeStreamSize(640, 360, false, w, h) && w == 640 && h == 360);      // started again after a change, from the old description
+}
+
 static void testDeviceRoom() {
     using namespace vtwire;
     const uint64_t hd = pictureBlocks(1920, 1080), uhd = pictureBlocks(3840, 2160), dci = pictureBlocks(4096, 2160);
@@ -751,6 +764,7 @@ int main() {
     testCbFaultRecord();
     testHardwareConstants();
     testDeviceRoom();
+    testStreamSize();
     testRoomVictims();
     testUcRegionAndQueueWrap();
     testParseSysResponse();

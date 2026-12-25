@@ -31,8 +31,8 @@ volatile uint32_t qcom_iris_av1_record_count, qcom_iris_av1_input_errors;
 namespace {
 enum : uint32_t {
     IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocSParm = 22, IocGCtrl = 27,
-    IocSCtrl = 28, IocEnumFramesizes = 74, IocEncoderCmd = 77, IocSubscribeEvent = 90, IocDecoderCmd = 96,
-    TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
+    IocSCtrl = 28, IocEnumFramesizes = 74, IocEncoderCmd = 77, IocSubscribeEvent = 90, IocGSelection = 94, IocDecoderCmd = 96,
+    TypeCapture = 1, SelectionCompose = 0x100, TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
     BufFlagKeyframe = 0x8, BufFlagError = 0x40, BufFlagLast = 0x00100000,
     CidMinBuffersForCapture = 0x00980927,
@@ -91,8 +91,10 @@ struct Media {
     enum qcom_iris_codec codec;
     bool codecSet;
     uint32_t width, height, inSize, outSize, encStride, encScanline;
-    bool inputOn, outputOn, haveInfo, draining, sourceChange, eos;
-    struct qcom_iris_stream_info info;
+    bool inputOn, outputOn, haveInfo, draining, eos;
+    bool outputStopping;         /* STREAMOFF on CAPTURE: what the firmware gives back now is the client's without a DQBUF */
+    struct qcom_iris_stream_info info;   /* the stream's newest settings: after a source change ahead of the pictures still to come out */
+    uint32_t captureBytes;       /* a decoder's CAPTURE buffer, as REQBUFS found it: kept till the next, whatever info says since */
     uint32_t inCount, outCount;
     uint32_t av1Records;   /* made for this session (QCOM_IRIS_AV1_SESSION_RECORDS at most) */
     Slot in[MaxInputs], out[MaxCaptures];
@@ -227,18 +229,26 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
     if (f->index >= m->outCount) return;
     Slot &slot = m->out[f->index];
     slot.queued = false;
+    if (m->outputStopping) return;
     uint32_t flags = 0;
     if (f->error) flags |= BufFlagError;
     if (f->keyframe) flags |= BufFlagKeyframe;
     if (f->last) flags |= BufFlagLast;
     if (f->data_size) iris_media_stats[11] = iris_media_stats[11] + 1;
     if (f->error) iris_media_stats[12] = iris_media_stats[12] + 1;
-    if (f->last && m->draining) {
+    /* The last picture before a change of the stream's settings ends no drain: one asked for meanwhile goes on behind the change. */
+    if (f->drained && m->draining) {
         m->draining = false;
         m->eos = true;
     }
     noteBuffer(m, TypeCaptureMplane, f->index, slot, f->data_size, flags, f->timestamp, recordBuffer(m, QcomIrisAv1RecordOutput, f));
     if (f->last && m->eos) { m->eos = false; noteEvent(m, EvtEvent, EventEos); }
+}
+/* The last flag without a buffer: EOS says it, for a drain and for a change (OPPO's msm_vidc_process_psc_last_flag does so too). */
+void lastPassed(void *, struct qcom_iris_session *is, bool drained) {
+    Media *m = ofIris(is);
+    if (drained) m->draining = false;
+    noteEvent(m, EvtEvent, EventEos);
 }
 void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris_stream_info *info) {
     Media *m = ofIris(is);
@@ -314,6 +324,7 @@ int openIris(Media *m) {
     m->ops.context = m;
     m->ops.send = opSend; m->ops.allocate = opAllocate; m->ops.release = opRelease; m->ops.wait = opWait; m->ops.signal = opSignal;
     m->ops.input_done = inputDone; m->ops.output_done = outputDone; m->ops.settings_change = settingsChange; m->ops.failed = sessionFailed;
+    m->ops.last_passed = lastPassed;
     qcom_iris_session_init(&m->iris, &m->ops, &core->header_id, &core->packet_id, qcom_iris_core_session_id(core), m->encoder, m->codec,
                            core->num_vpp_pipe);
     m->iris.comv_margin_told = qcom_iris_av1_switches[QcomIrisAv1Comv] != 0;
@@ -502,6 +513,7 @@ int requestBuffers(Media *m, uint32_t *request) {   /* struct v4l2_requestbuffer
         if (count && count < m->info.output_min_count) count = m->info.output_min_count;
         if (count > MaxCaptures) count = MaxCaptures;
         m->outCount = count;
+        m->captureBytes = count ? outputBytes(m) : 0;
     }
     request[0] = count;
     return 0;
@@ -512,7 +524,7 @@ int queryBuffer(Media *m, V4l2Buffer *b) {
     if (b->index >= (input ? m->inCount : m->outCount)) return Einval;
     b->memory = MemoryUserPtr;
     b->length = 1;
-    b->plane.length = input ? m->inSize : (m->encoder ? m->outSize : outputBytes(m));
+    b->plane.length = input ? m->inSize : (m->encoder ? m->outSize : m->captureBytes);
     return 0;
 }
 int streamOn(Media *m, uint32_t type) {
@@ -558,12 +570,14 @@ int streamOff(Media *m, uint32_t type) {
     const bool input = type == TypeOutputMplane;
     if (!input && type != TypeCaptureMplane) return Einval;
     bool &on = input ? m->inputOn : m->outputOn;
+    m->outputStopping = !input;
     if (on && m->opened && qcom_iris_session_stop(&m->iris, input)) m->failed = true;
+    m->outputStopping = false;
     on = false;
     Slot *slots = input ? m->in : m->out;
     const unsigned count = input ? m->inCount : m->outCount;
     for (unsigned i = 0; i < count; ++i) slots[i].queued = false;   /* the firmware gave every buffer of the port back */
-    if (!input) m->draining = false;
+    if (!input && !(m->iris.sub_state & QcomIrisSubDrc)) m->draining = false;   /* in a change the drain goes on after it */
     return 0;
 }
 int decoderCommand(Media *m, const uint32_t *cmd) {
@@ -577,6 +591,7 @@ int decoderCommand(Media *m, const uint32_t *cmd) {
     }
     if (cmd[0] == DecCmdStart) {
         if (qcom_iris_decoder_resume(&m->iris)) return Eio;
+        m->draining = false;   /* also one that a change of the stream's settings had left open */
         /* iris_vdec_start_cmd: the output buffers the client holds queued go back to the firmware. */
         for (unsigned i = 0; i < m->outCount; ++i) {
             Slot &slot = m->out[i];
@@ -600,6 +615,19 @@ int encoderCommand(Media *m, const uint32_t *cmd) {
         return 0;
     }
     return Einval;
+}
+/* struct v4l2_selection: type, target, flags, then left, top, width, height. The part of a decoded buffer that is the picture, as
+ * mainline's iris_g_selection gives it: the coded size less the stream's crop. */
+int getSelection(Media *m, uint32_t *selection) {
+    if (m->encoder || !m->haveInfo || selection[0] != TypeCapture || selection[1] != SelectionCompose) return Einval;
+    const struct qcom_iris_stream_info &i = m->info;
+    const bool inside = i.crop_width && i.crop_height && i.crop_width <= i.coded_width && i.crop_height <= i.coded_height &&
+                        i.crop_left <= i.coded_width - i.crop_width && i.crop_top <= i.coded_height - i.crop_height;
+    selection[3] = inside ? i.crop_left : 0;
+    selection[4] = inside ? i.crop_top : 0;
+    selection[5] = inside ? i.crop_width : i.coded_width;
+    selection[6] = inside ? i.crop_height : i.coded_height;
+    return 0;
 }
 int getControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, value */
     if (m->encoder) return Einval;
@@ -724,6 +752,7 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
     case IocStreamon: r = size >= 4 ? streamOn(m, *static_cast<uint32_t *>(payload)) : Einval; break;
     case IocStreamoff: r = size >= 4 ? streamOff(m, *static_cast<uint32_t *>(payload)) : Einval; break;
     case IocSParm: r = size >= 204 ? setStreamParameters(m, static_cast<uint32_t *>(payload)) : Einval; break;
+    case IocGSelection: r = size >= 64 ? getSelection(m, static_cast<uint32_t *>(payload)) : Einval; break;
     case IocGCtrl: r = size >= 8 ? getControl(m, static_cast<uint32_t *>(payload)) : Einval; break;
     case IocSCtrl: r = size >= 8 ? setControl(m, static_cast<uint32_t *>(payload)) : Einval; break;
     case IocEnumFramesizes: r = size >= 44 ? enumFramesizes(device, static_cast<uint32_t *>(payload)) : Einval; break;
@@ -748,7 +777,7 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
     else {
         const bool input = b->type == TypeOutputMplane;
         const unsigned count = input ? m->inCount : b->type == TypeCaptureMplane ? m->outCount : 0;
-        const uint32_t need = input ? m->inSize : (m->encoder ? m->outSize : (m->haveInfo ? outputBytes(m) : 0));
+        const uint32_t need = input ? m->inSize : (m->encoder ? m->outSize : m->captureBytes);
         if (b->index >= count || !need || b->plane.length < need || memory->getLength() < need) r = Einval;
         else {
             Slot &slot = (input ? m->in : m->out)[b->index];
