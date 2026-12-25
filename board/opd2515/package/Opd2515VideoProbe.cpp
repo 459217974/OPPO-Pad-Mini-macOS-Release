@@ -279,11 +279,12 @@ struct VideoPlatform {
     uint32_t bank;
     uint64_t cbOff;
     uint32_t smrIdx[4];
+    CbFaultRecord cbFault; // under lock
     bool     rpmhVoted;
     bool     ccInited;
     bool     ready;
     bool     initSignalled;
-    unsigned irqDepth;
+    struct qcom_iris_irq_line irqLine; // under irqLock
     volatile uint32_t irqPending;
     uint64_t suspendAt;
     uint64_t recoveryAt;
@@ -323,6 +324,29 @@ static int kitWrite64(void *, size_t at, uint64_t val) {
 static int kitBarrier(void *) {
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
+}
+// The caller holds gV.lock. The bank's registers belong to the apps SMMU itself, which has no power domain or clock of
+// its own in the device tree: mapping and unmapping write them the same way while the VPU's power domains are off.
+__attribute__((noinline))
+static void takeCbFaultLocked() {
+    const bool print = takeCbFault(gV.cbFault,
+                                   [](uint32_t off) { return mmioRd32(gV.smmu.va, gV.cbOff + off); },
+                                   [](uint32_t off, uint32_t v) { mmioWr32(gV.smmu.va, gV.cbOff + off, v); }, nowMs());
+    if (print) {
+        sm8845_usbcon_printf("[video] SMMU fault #%u cb=%u FSR=0x%x FAR=0x%llx FSYNR0=0x%x core=%u powered=%u\r\n",
+                             gV.cbFault.count, gV.bank, gV.cbFault.fsr, (unsigned long long)gV.cbFault.far,
+                             gV.cbFault.fsynr0, static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u);
+    }
+}
+
+// For readers that do not hold gV.lock. While someone else holds it, the bank is only read.
+static uint32_t currentCbFsr() {
+    if (!__atomic_load_n(&gV.ready, __ATOMIC_ACQUIRE)) return kCbFsrUnavailable;
+    if (IOLockTryLock(gV.lock)) {
+        takeCbFaultLocked();
+        IOLockUnlock(gV.lock);
+    }
+    return reportedCbFsr(gV.cbFault, mmioRd32(gV.smmu.va, gV.cbOff + kCbFsr), nowMs());
 }
 static void *hostAllocCb(void *, size_t bytes) { return IOMallocData(bytes); }
 static void hostFreeCb(void *, void *p, size_t bytes) { IOFreeData(p, bytes); }
@@ -619,12 +643,12 @@ static int opSetRemoteState(void *, bool resume) {
 // ============================================================================
 static void opEnableIrq(void *) {
     IOSimpleLockLock(gV.irqLock);
-    if (gV.irqDepth && --gV.irqDepth == 0u) (void)armcpu_spi_mask(kVpuIntId, false);
+    if (qcom_iris_irq_enable(&gV.irqLine)) (void)armcpu_spi_mask(kVpuIntId, false);
     IOSimpleLockUnlock(gV.irqLock);
 }
 static void opDisableIrq(void *) {
     IOSimpleLockLock(gV.irqLock);
-    if (gV.irqDepth++ == 0u) (void)armcpu_spi_mask(kVpuIntId, true);
+    if (qcom_iris_irq_disable(&gV.irqLine)) (void)armcpu_spi_mask(kVpuIntId, true);
     IOSimpleLockUnlock(gV.irqLock);
 }
 static bool opWaitInit(void *, unsigned ms) {
@@ -701,18 +725,17 @@ static void irqThread(void *, wait_result_t) {
         }
         clear_wait(current_thread(), THREAD_AWAKENED);
         IOLockLock(gV.lock);
+        takeCbFaultLocked(); // before the firmware's own report of the same failure
         const bool reenable = qcom_iris_core_thread(&gV.core);
+        IOSimpleLockLock(gV.irqLock);
+        if (qcom_iris_irq_thread_done(&gV.irqLine, reenable)) (void)armcpu_spi_mask(kVpuIntId, false);
+        IOSimpleLockUnlock(gV.irqLock);
         native_video_stats[4] = native_video_stats[4] + 1;
         native_video_stats[5] = static_cast<int32_t>(gV.core.state);
         native_video_stats[6] = static_cast<int32_t>(gV.core.last_error);
         native_video_stats[7] = static_cast<int32_t>(gV.core.recoveries);
         if (gV.core.version[0]) strlcpy(native_video_text, gV.core.version, sizeof(native_video_text));
         IOLockUnlock(gV.lock);
-        if (reenable) {
-            IOSimpleLockLock(gV.irqLock);
-            if (gV.irqDepth == 0u) (void)armcpu_spi_mask(kVpuIntId, false);
-            IOSimpleLockUnlock(gV.irqLock);
-        }
     }
 }
 
@@ -723,6 +746,7 @@ static void workThread(void *, wait_result_t) {
         const uint64_t now = nowMs();
         if (gV.recoveryAt && now >= gV.recoveryAt) {
             gV.recoveryAt = 0;
+            takeCbFaultLocked();
             qcom_iris_core_recover(&gV.core);
         }
         if (gV.suspendAt && now >= gV.suspendAt) {
@@ -911,7 +935,7 @@ static bool setupPlatform() {
     native_video_stats[0] = 3;
 
     // Attach SPI 174 (INTID 206) masked until core powers on
-    gV.irqDepth = 1u;
+    gV.irqLine.disabled = 1u;
     if (armcpu_spi_attach(kVpuIntId, false, primaryIrq, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
         native_video_stats[0] = -4;
         return false;
@@ -983,13 +1007,20 @@ static void doVideoOff() {
 
 __attribute__((noinline))
 static void doVideoStatus() {
-    const uint32_t fsr = (gV.ready && gV.smmu.va) ? mmioRd32(gV.smmu.va, gV.cbOff + 0x58u) : 0u;
+    const uint32_t fsr = currentCbFsr();
     sm8845_usbcon_printf(
         "\r\n[video] status: ready=%u stage=%d CB%u(fsr=0x%x) core=%u powered=%u susp=%u irqs=%d "
         "bufs=%d allocFail=%d ver='%s'\r\n",
         gV.ready ? 1u : 0u, native_video_stats[0], gV.bank, fsr,
         static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u, gV.core.suspended ? 1u : 0u,
         native_video_stats[3], native_video_stats[17], native_video_alloc[0], native_video_text);
+    const CbFaultRecord &cf = gV.cbFault;
+    if (cf.count != 0u) {
+        sm8845_usbcon_printf("[video] smmu faults: %u since boot, last %llu ms ago FSR=0x%x FAR=0x%llx FSYNR0=0x%x\r\n",
+                             cf.count, (unsigned long long)(nowMs() - cf.atMs), cf.fsr, (unsigned long long)cf.far, cf.fsynr0);
+    }
+    sm8845_usbcon_printf("[video] firmware: session errors=%u system errors=%u(last=0x%x) reloads=%u\r\n",
+                         gV.core.session_errors, gV.core.system_errors, gV.core.last_error, gV.core.recoveries);
     sm8845_usbcon_printf(
         "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u "
         "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\r\n",
@@ -1139,7 +1170,7 @@ int QcomIrisDeviceSend(const void *message, uint32_t size) { return qcom_iris_co
 bool QcomIrisDeviceWait(struct qcom_iris_session *s, unsigned ms) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    while (!s->responded && s->state != QcomIrisError && mach_absolute_time() < deadline) {
+    while (qcom_iris_core_answer_pending(&gV.core, s) && mach_absolute_time() < deadline) {
         IOLockSleepDeadline(gV.lock, s, deadline, THREAD_UNINT);
     }
     return s->responded;
@@ -1186,8 +1217,11 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
     if (outEncSessions) *outEncSessions = enc;
     if (outFramesOut) *outFramesOut = vt_host_frames_out;
     if (outErrors) *outErrors = vt_host_errors;
-    if (outCbFsr) *outCbFsr = (gV.ready && gV.smmu.va) ? mmioRd32(gV.smmu.va, gV.cbOff + 0x58u) : 0xffffffffu;
+    if (outCbFsr) *outCbFsr = currentCbFsr();
 }
+
+// Faults of the VPU's context bank recorded since boot.
+extern "C" uint32_t opd2515_video_get_cb_faults(void) { return gV.cbFault.count; }
 
 extern "C" void opd2515_video_init(void) {
     sm8845_usbcon_register_cmd(parseVideoCmd);

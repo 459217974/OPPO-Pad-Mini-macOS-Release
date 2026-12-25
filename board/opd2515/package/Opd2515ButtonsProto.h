@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown. No kernel dependencies; shared by
+// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown, and which presses only light the panel. No kernel dependencies; shared by
 // Opd2515Buttons.cpp and tests/buttons_host_test.cpp.
 #pragma once
 
@@ -59,6 +59,35 @@ inline bool powerHoldStep(PowerHold &s, const PowerHoldSample &in) {
     s.armed = false;
     s.timing = false;
     return true;
+}
+
+// The press that ended system sleep: its release leaves the panel on, however long the key was down. It lasts until the
+// key is seen up, so a tap that was over before the first poll does not take the next press with it.
+struct WakePress {
+    uint8_t ups  = 0;     // consecutive samples with the key up
+    bool    held = false;
+};
+
+// System sleep ended with a wake that lights the panel. The key may still be down, or not be down at all.
+inline void wakePressBegin(WakePress &s) { s = WakePress{0u, true}; }
+
+// Call once per poll, after its key transitions were handled. `pressed`: the debounced state still has the key down.
+inline void wakePressStep(WakePress &s, KeyLevel power, bool pressed) {
+    if (!s.held) return;
+    s.ups = power != KeyLevel::Up ? 0u : s.ups < kPowerHoldUps ? static_cast<uint8_t>(s.ups + 1u) : s.ups;
+    if (s.ups >= kPowerHoldUps && !pressed) s.held = false;
+}
+
+// A press that began on a dark panel is meant to light it: its release leaves the panel on even if a wake, the cover or
+// the charger lit it while the key was down. After a wake the panel stays dark for some 300 ms with the key usable.
+struct PressStart {
+    bool dark = false;
+};
+
+// Call once per poll, before its key transitions are handled. `down`, `wasDown`: the key in this sample and in the one
+// before; `pressed`: the debounced state, which a stray sample during a press does not change.
+inline void pressStartStep(PressStart &s, bool down, bool wasDown, bool pressed, bool screenOff) {
+    if (down && !wasDown && !pressed) s.dark = screenOff;
 }
 
 } // namespace opd2515_buttons

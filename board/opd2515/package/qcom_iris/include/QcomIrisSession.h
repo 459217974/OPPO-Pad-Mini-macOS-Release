@@ -139,6 +139,10 @@ struct qcom_iris_session {
     struct qcom_iris_internal internal[QcomIrisInternalMax];
     struct {uint32_t picture_type; bool data_corrupt, overflow, no_output;} frame_info;
     bool responded;                  /* a waited-for response arrived */
+    uint32_t awaited;                /* the command whose response counts: HFI_CMD_STOP or HFI_CMD_CLOSE */
+    bool close_sent, close_refused;
+    bool closed;                     /* the firmware no longer has the session: none of its buffers is in use */
+    unsigned firmware_run;           /* the core's: the firmware run the session was opened in */
     uint32_t last_error;
     uint8_t packet[4096];            /* the session's command buffer (inst_hfi_gen2->packet) */
 };
@@ -148,8 +152,11 @@ void qcom_iris_session_init(struct qcom_iris_session *, const struct qcom_iris_s
                             uint32_t session_id, bool encoder, enum qcom_iris_codec codec, uint32_t num_vpp_pipe);
 /* iris_hfi_gen2_session_open: OPEN, the codec and (decoder) no default header. */
 int qcom_iris_session_open(struct qcom_iris_session *);
-/* iris_hfi_gen2_session_close, waiting for the firmware's answer; then every internal buffer is released. */
+/* iris_hfi_gen2_session_close, waiting for the firmware's answer; then every internal buffer is released. Without a good answer it
+ * fails and keeps them: the firmware may still use them, and the client's buffers, until it is stopped. */
 int qcom_iris_session_close(struct qcom_iris_session *);
+/* Releases the internal buffers of a session whose firmware has been stopped. */
+void qcom_iris_session_discard(struct qcom_iris_session *);
 
 /* Decoder: the coded size from the stream's format description (iris_vdec_s_fmt on the OUTPUT queue). */
 int qcom_iris_decoder_set_format(struct qcom_iris_session *, uint32_t coded_width, uint32_t coded_height);

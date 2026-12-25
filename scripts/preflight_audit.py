@@ -82,6 +82,7 @@ TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -761,12 +762,12 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_iris():
-        label = "iris_session_host_test"
+    def _run_iris(label: str, test_src: Path, extra_srcs: tuple[str, ...] = ()):
         iris_dir = PKG_DIR / "qcom_iris"
         iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
         srcs = [
-            IRIS_SESSION_HOST_TEST_C,
+            test_src,
+            *(iris_dir / "src" / name for name in extra_srcs),
             iris_dir / "src/IrisBuffers.c",
             iris_dir / "src/IrisHfi.c",
             iris_dir / "src/IrisSession.c",
@@ -960,7 +961,10 @@ def gate_c_host_unit_test(
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
-            jobs.append(_run_iris)
+            jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
+        if IRIS_CORE_HOST_TEST_C.is_file():
+            jobs.append(lambda: _run_iris("iris_core_host_test", IRIS_CORE_HOST_TEST_C,
+                                          ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
 

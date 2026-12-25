@@ -97,7 +97,7 @@ enum PwrMode : uint32_t {
 volatile uint32_t gScreenOff = 0;
 volatile uint64_t gScreenOffSinceAbs = 0ULL;
 volatile uint64_t gScreenOnSinceAbs = 0ULL;
-volatile uint64_t gWakeTapUntilAbs = 0ULL; // a power-key release before this belongs to the press that ended system sleep
+volatile uint32_t gSystemWoke = 0; // system sleep ended; the poll thread has not seen it yet
 IOLock *gScreenLock = nullptr;
 volatile uint32_t gLongPress = 0; // `kern.opd2515.power_long_press`
 volatile uint32_t gLongPresses = 0;
@@ -418,7 +418,8 @@ void idleWorker(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
+// onlyLights: the power press ended system sleep or began on a dark panel, so its release does not turn the panel off.
+void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool onlyLights) {
     recordInput();
     const uint32_t pressed  = now & ~prev;
     const uint32_t released = prev & ~now;
@@ -463,8 +464,7 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
             uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
             if (pm == kPwrToggle) {
                 bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
-                const bool wakeTap = mach_absolute_time() < __atomic_exchange_n(&gWakeTapUntilAbs, 0ULL, __ATOMIC_ACQ_REL);
-                applyScreenOffState(!wasOff && !wakeTap, "btn");
+                applyScreenOffState(!wasOff && !onlyLights, "btn");
             } else if (pm == kPwrWake) {
                 if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
                 else opd2515_kbd_send_wake();
@@ -503,6 +503,8 @@ void buttonPollThread(void *, wait_result_t) {
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
     bool comboUsed = false;
     opd2515_buttons::PowerHold hold;
+    opd2515_buttons::WakePress wake;
+    opd2515_buttons::PressStart start;
     sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d)\r\n",
                          gBtn.ponApid, gBtn.volDownApid);
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
@@ -521,17 +523,20 @@ void buttonPollThread(void *, wait_result_t) {
         }
         __atomic_store_n(&gInputBusy, (raw || stableMask || rcP || rcG) ? 1u : 0u, __ATOMIC_RELEASE);
         if (raw != candMask) recordInput();
+        opd2515_buttons::pressStartStep(start, (raw & 1u) != 0u, (candMask & 1u) != 0u, (stableMask & 1u) != 0u,
+                                        __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
         if (raw == candMask) {
             if (candCnt < 2u) candCnt++;
         } else {
             candMask = raw;
             candCnt = 1u;
         }
+        if (__atomic_exchange_n(&gSystemWoke, 0u, __ATOMIC_ACQ_REL) != 0u) opd2515_buttons::wakePressBegin(wake);
         if (candCnt >= 2u && candMask != stableMask) {
             uint32_t prev = stableMask;
             stableMask = candMask;
             gBtn.pressMask = stableMask;
-            handleButtonTransition(prev, stableMask, comboUsed);
+            handleButtonTransition(prev, stableMask, comboUsed, wake.held || start.dark);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
         const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
@@ -546,6 +551,7 @@ void buttonPollThread(void *, wait_result_t) {
             (raw & 6u) != 0u,
             nowNs,
         };
+        opd2515_buttons::wakePressStep(wake, sample.power, (stableMask & 1u) != 0u);
         if (opd2515_buttons::powerHoldStep(hold, sample)) {
             comboUsed = true; // the release does not switch the screen
             requestShutdown();
@@ -660,9 +666,9 @@ void btnCmdWorker(void *, wait_result_t) {
         sm8845_usbcon_printf("[btn] Watch finished.\r\n");
     } else if (mode == kCmdTapPwr) {
         bool combo = false;
-        handleButtonTransition(0u, 1u, combo);
+        handleButtonTransition(0u, 1u, combo, false);
         IOSleep(40);
-        handleButtonTransition(1u, 0u, combo);
+        handleButtonTransition(1u, 0u, combo, false);
     } else if (mode == kCmdRtcRo) {
         // Pure read-only SPMI v8 probe of pmk8550@0/rtc@6100 (PPID 0x061) & sdam@7100 (PPID 0x071)
         volatile uint8_t *cmap = nullptr, *own = nullptr;
@@ -870,9 +876,7 @@ extern "C" void opd2515_buttons_screen_unhold(void) {
 
 // System sleep ended: the power key may still be down.
 extern "C" void opd2515_buttons_note_system_wake(void) {
-    uint64_t until = 0;
-    clock_interval_to_deadline(5, kSecondScale, &until);
-    __atomic_store_n(&gWakeTapUntilAbs, until, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSystemWoke, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" uint32_t opd2515_buttons_get_long_press(void) {
