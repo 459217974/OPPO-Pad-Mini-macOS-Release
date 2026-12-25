@@ -49,6 +49,7 @@ FILES: dict[str, tuple[str, ...]] = {
     "scripts/build_and_audit.sh": (NAME,),
     "scripts/build_shngroot.py": (VALUE, NAME),
     "scripts/deploy_esp_kernel.sh": (NAME,),
+    "scripts/kernel_text_room.py": (NAME,),
     "scripts/ota_local_build.py": (VALUE, NAME),
     "scripts/preflight_audit.py": (NAME,),
     "scripts/prepare_runtime_inputs.py": (VALUE, NAME),
