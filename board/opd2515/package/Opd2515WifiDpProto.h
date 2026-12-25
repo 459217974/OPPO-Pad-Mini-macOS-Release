@@ -438,6 +438,9 @@ struct ReoDestInfo {
     bool     isLinkDesc;
     bool     firstMsdu;
     bool     lastMsdu;
+    bool     mpduRetry;
+    bool     ampdu;
+    uint8_t  tid;
 };
 
 // REO_DEST_RING (8 words / 32B) verified from dp_rx_process_be @ 0x3a94b4, 0x3a9758..0x3a97f4
@@ -450,6 +453,10 @@ inline ReoDestInfo decodeReoDestDesc(const uint32_t desc[8]) {
     info.isLinkDesc = (desc[7] & 1u) != 0u;
     info.pushReason = static_cast<uint8_t>((desc[7] >> 1) & 0x3u);
     info.reoErrCode = static_cast<uint8_t>((desc[7] >> 3) & 0x1fu);
+    // rx_mpdu_desc_info, RX_MPDU_DESC_INFO0_* in ath12k wifi7/hal_desc.h
+    info.mpduRetry  = ((desc[2] >> 9) & 1u) != 0u;
+    info.ampdu      = ((desc[2] >> 10) & 1u) != 0u;
+    info.tid        = static_cast<uint8_t>(desc[2] >> 28);
     return info;
 }
 

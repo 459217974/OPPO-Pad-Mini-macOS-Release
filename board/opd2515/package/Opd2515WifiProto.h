@@ -708,14 +708,71 @@ inline uint32_t offchanOfdmMcsMask(uint32_t mbps) {
     return 0u;
 }
 
+// How a frame of WMI_OFFCHAN_DATA_TX is sent, in one word: an OFDM rate is its number of Mbit/s, 0 is the firmware's choice.
+// HT and VHT put the MCS there and add the format, the number of streams and the bandwidth.
+enum OffchanFormat : uint32_t { kOffchanOfdm = 0u, kOffchanHt = 1u, kOffchanVht = 2u };
+constexpr uint32_t kOffchanTypeData = 1u << 16; // wmi_tx_send_params.frame_type = 1 (data) instead of 0 (management)
+
+inline uint32_t offchanRateFormat(uint32_t rate) { return (rate >> 8) & 3u; }
+
+// The word for an HT (MCS 0 to 7 for each number of streams) or VHT rate; 0 when it does not exist or two antennas cannot
+// send it. VHT has no MCS 9 at 20 MHz with one or two streams.
+inline uint32_t offchanRateCode(OffchanFormat format, uint32_t mcs, uint32_t nss, uint32_t bwMhz) {
+    const uint32_t bw = bwMhz == 20u ? 0u : bwMhz == 40u ? 1u : bwMhz == 80u ? 2u : 3u;
+    if (nss < 1u || nss > 2u || bw > (format == kOffchanVht ? 2u : 1u)) return 0u;
+    if (format == kOffchanHt ? mcs > 7u : format != kOffchanVht || mcs > (bw == 0u ? 8u : 9u)) return 0u;
+    return mcs | (static_cast<uint32_t>(format) << 8) | (nss << 10) | (bw << 12);
+}
+
+// The same rate where the interface only has 20 MHz.
+inline uint32_t offchanRateAt20(uint32_t rate) {
+    if (offchanRateFormat(rate) == kOffchanOfdm) return rate;
+    const uint32_t mcs = rate & 0xffu;
+    return (rate & ~0x30ffu) | (mcs > 8u ? 8u : mcs);
+}
+
+// Mbit/s of the rate with the long guard interval, rounded down.
+inline uint32_t offchanRateMbps(uint32_t rate) {
+    const uint32_t low = rate & 0xffu;
+    if (offchanRateFormat(rate) == kOffchanOfdm) return low ? low : 6u;
+    constexpr uint16_t kTones[4] = { 52u, 108u, 234u, 234u }; // data tones at 20, 40 and 80 MHz
+    constexpr uint8_t  kBits6[10] = { 3u, 6u, 9u, 12u, 18u, 24u, 27u, 30u, 36u, 40u }; // data bits per tone, in sixths
+    const uint32_t bits = kTones[(rate >> 12) & 3u] * kBits6[low < 10u ? low : 9u] * ((rate >> 10) & 3u);
+    return bits / 24u; // sixths, and 4 us per symbol
+}
+
+// The two words of wmi_tx_send_params after its header; false when `rate` leaves the choice to the firmware. The firmware
+// (0xc0397388) takes the lowest bit of each mask: preamble bits 15 to 19 of the second word are OFDM, CCK, HT, VHT, HE, and
+// bandwidth bits 8 to 14 are 5, 10, 20, 40, 80, 160 MHz. Without a chain mask it looks one up, but always the one for a
+// single stream, so two streams name both chains. It does not read frame_type.
+inline bool offchanTxParams(uint32_t rate, uint32_t out[2]) {
+    const uint32_t format = offchanRateFormat(rate);
+    uint32_t mcsMask, nss = 1u, chains = 0u, bwMask = 0u, preamble;
+    if (format == kOffchanOfdm) {
+        mcsMask = offchanOfdmMcsMask(rate & 0xffu);
+        if (!mcsMask) return false;
+        preamble = 1u << 15;
+    } else {
+        nss      = (rate >> 10) & 3u;
+        mcsMask  = 1u << (rate & 0x0fu);
+        chains   = nss > 1u ? 3u : 0u;
+        bwMask   = 4u << ((rate >> 12) & 3u);
+        preamble = format == kOffchanHt ? 1u << 17 : 1u << 18;
+    }
+    out[0] = (mcsMask << 8) | (1u << (19u + nss)) | (7u << 28); // 7 retries; power 0 = default
+    out[1] = chains | (bwMask << 8) | preamble | ((rate & kOffchanTypeData) ? 1u << 20 : 0u);
+    return true;
+}
+
 inline uint32_t buildWmiOffchanDataTxCmd(uint8_t *out, uint32_t cap,
                                          uint32_t vdevId, uint32_t descId, uint32_t chanFreqMhz,
                                          uint64_t frameIova, const uint8_t *frame, uint32_t frameLen,
-                                         uint32_t ofdmMbps = 0u) {
+                                         uint32_t rate = 0u) {
     const uint32_t inlineLen = frameLen < 64u ? frameLen : 64u;
     const uint32_t alignedLen = (inlineLen + 3u) & ~3u;
-    const uint32_t mcsMask = offchanOfdmMcsMask(ofdmMbps);
-    const uint32_t total = 0x28u + alignedLen + (mcsMask ? 0x0cu : 0u);
+    uint32_t params[2] = {};
+    const bool chosen = offchanTxParams(rate, params);
+    const uint32_t total = 0x28u + alignedLen + (chosen ? 0x0cu : 0u);
     if (cap < total) return 0u;
     memset(out, 0, total);
     wrLe32(out + 0x00u, makeTlvHdr(kTlvOffchanDataTxFixed, 0x20u));
@@ -726,14 +783,14 @@ inline uint32_t buildWmiOffchanDataTxCmd(uint8_t *out, uint32_t cap,
     wrLe32(out + 0x14u, static_cast<uint32_t>((frameIova >> 32) & 0x1fu));
     wrLe32(out + 0x18u, frameLen);
     wrLe32(out + 0x1cu, inlineLen);
-    wrLe32(out + 0x20u, mcsMask ? 1u : 0u); // tx_params_valid (0 omits TLV2)
+    wrLe32(out + 0x20u, chosen ? 1u : 0u); // tx_params_valid (0 omits TLV2)
     wrLe32(out + 0x24u, makeTlvHdr(kTlvArrayByte, static_cast<uint16_t>(alignedLen)));
     if (inlineLen > 0u && frame) memcpy(out + 0x28u, frame, inlineLen);
-    if (mcsMask) {
+    if (chosen) {
         uint8_t *tp = out + 0x28u + alignedLen;
         wrLe32(tp, makeTlvHdr(kTlvTxSendParams, 0x08u));
-        wrLe32(tp + 4u, (mcsMask << 8) | (1u << 20) | (7u << 28)); // MCS mask, NSS 1, 7 retries; power 0 = default
-        wrLe32(tp + 8u, 1u << 15);                                 // preamble OFDM; chain and bandwidth default
+        wrLe32(tp + 4u, params[0]);
+        wrLe32(tp + 8u, params[1]);
     }
     return total;
 }

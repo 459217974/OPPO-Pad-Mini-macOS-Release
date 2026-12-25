@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "Opd2515WifiProto.h"
 
 namespace opd2515_awdl {
 
@@ -295,6 +296,12 @@ struct ParsedAwdlAction {
     uint8_t  peerVer = 0u;
     uint8_t  devClass = 0u;
 
+    // 802.11 capabilities: HT (0x07) and VHT, element 191 inside 0x11
+    bool     hasHt = false;
+    bool     hasVht = false;
+    uint16_t htCaps = 0u;
+    uint32_t vhtCaps = 0u;
+
     // Service TLVs present
     bool     hasServiceResp = false;
     bool     hasServiceParams = false;
@@ -399,6 +406,21 @@ inline bool parseAwdlActionBody(const uint8_t *body, uint32_t len,
                 out->hasVersion = true;
                 out->peerVer    = val[0];
                 out->devClass   = val[1];
+            }
+            break;
+
+        case kTlvHtCaps:
+            if (tLen >= 4u) {
+                out->hasHt  = true;
+                out->htCaps = rdLe16(val + 2u);
+            }
+            break;
+
+        case kTlvVhtCaps:
+            for (uint32_t at = 0u; at + 2u <= tLen && at + 2u + val[at + 1u] <= tLen; at += 2u + val[at + 1u]) {
+                if (val[at] != 191u || val[at + 1u] < 12u) continue;
+                out->hasVht  = true;
+                out->vhtCaps = rdLe32(val + at + 2u);
             }
             break;
 
@@ -965,6 +987,10 @@ struct AwdlPeerEntry {
     uint32_t lastPhyTxTime = 0u;
     uint8_t  peerVer = 0u;
     uint8_t  devClass = 0u;
+    bool     hasHt = false;
+    bool     hasVht = false;
+    uint16_t htCaps = 0u;
+    uint32_t vhtCaps = 0u;
     uint64_t hwRetryMs = 0u; // no firmware peer is requested for it before this time
     // Availability-window phase from the device's own frames. A device that follows another master hops at other times.
     bool     hasPhase = false;
@@ -1185,6 +1211,8 @@ struct AwdlEngineState {
         return n;
     }
 
+    const AwdlPeerEntry *findPeer(const uint8_t mac[6]) const { return const_cast<AwdlEngineState *>(this)->findPeer(mac); }
+
     AwdlPeerEntry *findPeer(const uint8_t mac[6]) {
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
             if (peers[i].inUse && memcmp(peers[i].mac, mac, 6u) == 0) return &peers[i];
@@ -1326,6 +1354,14 @@ struct AwdlEngineState {
             // Fallback: use sync params masterAddr with default metric 60
             memcpy(slot->topMaster, pa.masterAddr, 6u);
             if (slot->topMasterMetric == 0u) slot->topMasterMetric = 60u;
+        }
+        if (pa.hasHt) {
+            slot->hasHt  = true;
+            slot->htCaps = pa.htCaps;
+        }
+        if (pa.hasVht) {
+            slot->hasVht  = true;
+            slot->vhtCaps = pa.vhtCaps;
         }
         if (pa.hasVersion) {
             slot->peerVer  = pa.peerVer;
@@ -1514,6 +1550,12 @@ struct AwdlRestarts {
 
     bool retry(uint64_t nowMs) const { return failed && nowMs >= retryAtMs; }
 };
+
+// Refused management frames in a row after one more report. A failed `resend` of an ADDBA response is left out: with it one
+// response could restart the interface.
+inline uint32_t awdlMgmtErrors(uint32_t errors, bool ok, bool resend) {
+    return ok ? 0u : resend ? errors : errors + 1u;
+}
 
 enum AwdlHwPickKind : uint8_t {
     kAwdlHwReject = 0u,
@@ -1775,6 +1817,11 @@ constexpr uint32_t kAwdlRingFrameUs   = 1000u; // time per frame until it is mea
 constexpr uint32_t kAwdlRingFrameMinUs = 300u, kAwdlRingFrameMaxUs = 3000u;
 constexpr uint32_t kAwdlAmsduMinLen   = 1000u; // shorter frames, such as TCP acknowledgments, go alone
 constexpr uint32_t kAwdlAmsduMaxLen   = 3839u; // the smaller of the two 802.11n limits, which every device accepts
+constexpr uint32_t kAwdlAmsduLongLen  = 7935u; // the larger one, for a device that announces it
+constexpr uint32_t kAwdlAmsduFrames   = 5u;    // full frames that fit in the larger one
+constexpr uint32_t kAwdlOfdmMaxLen    = 4095u; // the length field of an OFDM frame has 12 bits; it covers the header and the FCS
+constexpr uint32_t kAwdlHtMaxUs       = 5400u; // an HT or VHT frame takes at most 5484 us, up to 44 us of them the preamble
+constexpr uint32_t kAwdlUniOfdmMbps   = 24u;   // rate of a first try with WMI_OFFCHAN_DATA_TX, unless `txrate` changes it
 
 // What `s6 wifi awdl tune` can change while the driver runs.
 struct AwdlUniTune {
@@ -1794,6 +1841,8 @@ struct AwdlUniTune {
     uint32_t ringOffMs = kAwdlRingOffMs;
     uint32_t queue     = kAwdlRingQueue;
     uint32_t amsdu     = 1u; // frames in one A-MSDU on the ring
+    uint32_t offAmsdu  = 1u; // the same with WMI_OFFCHAN_DATA_TX
+    uint32_t offLen    = kAwdlAmsduMaxLen; // the longest A-MSDU there, kAwdlAmsduMaxLen or kAwdlAmsduLongLen
 
     // False for an unknown name or a value out of range; nothing changes then.
     bool set(const char *name, uint32_t v) {
@@ -1806,10 +1855,11 @@ struct AwdlUniTune {
             { "lead", &leadTu, 0u, 32u },                 { "back", &backTu, 0u, 32u },
             { "ringhold", &ringHoldMs, 0u, 500u },        { "ringoff", &ringOffMs, 10u, kAwdlRingOffMaxMs },
             { "queue", &queue, 8u, 192u },                { "amsdu", &amsdu, 1u, 2u },
+            { "offamsdu", &offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
-            if (v < it.min || v > it.max) return false;
+            if (v < it.min || v > it.max || (it.value == &offLen && v != it.min && v != it.max)) return false;
             *it.value = v;
             return true;
         }
@@ -1964,6 +2014,53 @@ struct AwdlRingStats {
     uint32_t leftover = 0u;  // most frames that were still on the ring then
 };
 
+// Frames that WMI_OFFCHAN_DATA_TX sends in another way than one frame at an OFDM rate: `txrate vht`, `txrate ht`,
+// `txrate type` and `tune offamsdu`. All of them are off unless someone turns them on, and when they do not work the queue
+// returns to kAwdlUniOfdmMbps and single frames until someone changes a setting.
+enum AwdlFastStop : uint8_t {
+    kAwdlFastOn = 0u,
+    kAwdlFastRow,      // nothing arrived over kRow failures in a row, or reports did not come
+    kAwdlFastWindow,   // AwdlUniTune::rateFails of kAwdlUniRateWindow results were failures
+    kAwdlFastFirmware, // the firmware stopped shortly after such a frame
+};
+struct AwdlFastTx {
+    static constexpr uint32_t kRow = 8u;      // several frames that fail together count once: the tablet was away
+    static constexpr uint32_t kSilent = 4u;   // a report that does not come weighs as much as so many failures
+    static constexpr uint32_t kCrashMs = 30000u; // the driver needs seconds to notice a stop
+    uint32_t sent = 0u, ok = 0u, fail = 0u, noReport = 0u; // each for one frame or one A-MSDU
+    uint32_t joined[kAwdlAmsduFrames + 1u] = {};           // A-MSDUs by the number of frames
+    uint32_t noCaps = 0u;                                  // frames that went alone because of what the device announces
+    uint8_t  row = 0u;
+    uint8_t  tries = 0u, fails = 0u; // in the present window
+    AwdlFastStop stop = kAwdlFastOn;
+    bool     tell = false; // the driver has not printed the stop yet
+    uint64_t failMs = 0u;
+    uint64_t sentMs = 0u;
+
+    // The result for a frame handed over at `atMs`. Other than kAwdlFastOn when this way of sending does not work. Frames
+    // that were out when another one failed are not looked at: they fail together when the tablet leaves the channel.
+    AwdlFastStop report(bool good, uint64_t atMs, uint64_t nowMs, uint32_t maxFails, uint32_t weight = 1u) {
+        if (good) {
+            row = 0u;
+        } else {
+            if (failMs != 0u && atMs <= failMs) return kAwdlFastOn;
+            failMs = nowMs;
+            row = static_cast<uint8_t>(row + weight);
+            fails++;
+            if (row >= kRow) return kAwdlFastRow;
+        }
+        if (maxFails != 0u && fails >= maxFails) return kAwdlFastWindow;
+        if (++tries >= kAwdlUniRateWindow) tries = fails = 0u;
+        return kAwdlFastOn;
+    }
+
+    void again() {
+        stop = kAwdlFastOn;
+        tell = false;
+        row = tries = fails = 0u;
+    }
+};
+
 struct AwdlUniStats {
     uint32_t queued = 0u;
     uint32_t delivered = 0u;
@@ -1975,6 +2072,31 @@ struct AwdlUniStats {
     uint32_t noReport = 0u;    // handed to the firmware without a report; not sent again, since it may have arrived
     uint32_t dead = 0u;        // times neither path reached a device, see takeDead()
 };
+
+// Length of an A-MSDU with its 802.11 header after a frame of `len` bytes from encapEthToAwdlRaw80211() is added to `at`
+// bytes, 0 for the first one. All subframes but the last are padded to a multiple of 4.
+inline uint32_t awdlAmsduEnd(uint32_t at, uint32_t len) {
+    const uint32_t body = at > kAwdl80211QosHdr ? (at - kAwdl80211QosHdr + 3u) & ~3u : 0u;
+    return body + 14u + len; // `len` includes the one 802.11 header that stays
+}
+
+// Adds the frame to the A-MSDU in `out`, which has room for it. The first one brings the 802.11 header, and each one DA, SA,
+// length and what follows its own header. Returns the new length.
+inline uint32_t awdlAmsduAdd(uint8_t *out, uint32_t at, const uint8_t *frame, uint32_t len) {
+    if (at == 0u) {
+        memcpy(out, frame, kAwdl80211QosHdr);
+        out[24] |= 0x80u; // QoS control: A-MSDU present
+        at = kAwdl80211QosHdr;
+    }
+    const uint32_t end = awdlAmsduEnd(at, len), body = len - kAwdl80211QosHdr;
+    uint8_t *to = out + end - body - 14u;
+    memset(out + at, 0, static_cast<size_t>(to - (out + at)));
+    memcpy(to, frame + 4u, 12u); // DA, SA
+    to[12] = static_cast<uint8_t>(body >> 8);
+    to[13] = static_cast<uint8_t>(body);
+    memcpy(to + 14u, frame + kAwdl80211QosHdr, body);
+    return end;
+}
 
 struct AwdlUniQueue {
     enum State : uint8_t { kFree = 0u, kQueued, kSending, kSent, kSilent }; // kSilent: sent, overdue report
@@ -1994,6 +2116,8 @@ struct AwdlUniQueue {
         bool     ring = false;   // the last try was on the ring
         bool     grace = false;  // kAwdlUniGraceMs
         bool     rated = false; // the last try went out at the chosen rate
+        bool     fast = false;  // the last try counts for AwdlFastTx
+        bool     mate = false;  // follows another frame in an A-MSDU of WMI_OFFCHAN_DATA_TX and is not counted as in flight
     };
     struct Flow {
         uint8_t  dst[6] = {};
@@ -2016,10 +2140,12 @@ struct AwdlUniQueue {
     uint32_t     count = 0u;
     uint32_t     inFlight = 0u;
     uint32_t     silent = 0u;
+    uint32_t     mates = 0u;
     uint32_t     nextOrder = 0u;
     AwdlUniStats stats = {};
     AwdlUniTune  tune = {};
     AwdlUniMeter meter = {};
+    AwdlFastTx   fastTx = {};
     bool         ringOn = false;   // the ring may be used
     bool         sick = false;     // the firmware refuses management frames; it refuses these frames then too
     uint32_t     ringInFlight = 0u; // part of inFlight
@@ -2079,12 +2205,30 @@ struct AwdlUniQueue {
         return false;
     }
 
-    // Rate of a first try to `dst`: `mbps`, or 0 for the firmware's 6 Mbit/s.
-    uint32_t firstRate(const uint8_t dst[6], uint32_t mbps, uint64_t nowMs) const {
-        for (const Flow &f : flows) {
-            if (memcmp(f.dst, dst, 6u) == 0) return f.rate.slow(nowMs) ? 0u : mbps;
+    // Rate of a first try to `dst`: `rate`, a word of offchanRateCode(), or 0 for the firmware's 6 Mbit/s.
+    uint32_t firstRate(const uint8_t dst[6], uint32_t rate, uint64_t nowMs) const {
+        if (fastTx.stop != kAwdlFastOn && rate > 0xffu) {
+            rate = opd2515_wmi::offchanRateFormat(rate) == opd2515_wmi::kOffchanOfdm ? rate & 0xffu : kAwdlUniOfdmMbps;
         }
-        return mbps;
+        for (const Flow &f : flows) {
+            if (memcmp(f.dst, dst, 6u) == 0) return f.rate.slow(nowMs) ? 0u : rate;
+        }
+        return rate;
+    }
+
+    // Most frames in one A-MSDU of WMI_OFFCHAN_DATA_TX.
+    uint32_t offFrames() const { return fastTx.stop == kAwdlFastOn ? tune.offAmsdu : 1u; }
+
+    // Back to single frames at an OFDM rate.
+    void fastStop(AwdlFastStop why) {
+        if (fastTx.stop != kAwdlFastOn || why == kAwdlFastOn) return;
+        fastTx.stop = why;
+        fastTx.tell = true;
+    }
+
+    // The firmware stopped. A frame it could not handle would stop it again after the restart.
+    void firmwareStopped(uint64_t nowMs) {
+        if (fastTx.sentMs != 0u && nowMs < fastTx.sentMs + AwdlFastTx::kCrashMs) fastStop(kAwdlFastFirmware);
     }
 
     template <typename Ready>
@@ -2108,9 +2252,11 @@ struct AwdlUniQueue {
             if (e.state == kSent && e.ring) {
                 if (nowMs >= e.sentMs + kAwdlRingOverdueMs) ringOverdue(e, nowMs);
             } else if (e.state == kSent && nowMs >= e.sentMs + kAwdlUniSilentMs) {
-                landed(e);
+                if (!e.mate) {
+                    landed(e);
+                    silent++;
+                }
                 e.state = kSilent;
-                silent++;
             }
             if (e.state != kQueued) continue;
             int &h = head[e.flow];
@@ -2162,6 +2308,35 @@ struct AwdlUniQueue {
         return next;
     }
 
+    // Frames to follow the picked frame `idx` in an A-MSDU of WMI_OFFCHAN_DATA_TX: the next ones for the same device, as long
+    // as none is short or was sent before and the A-MSDU has at most `maxLen` bytes. They are picked like `idx`.
+    uint32_t pickMates(int idx, uint32_t maxLen, int out[kAwdlAmsduFrames - 1u]) {
+        const Entry &e = entries[idx];
+        const uint32_t most = offFrames();
+        if (most < 2u || e.ring || !joinable(e) || flows[e.flow].failStreak != 0u) return 0u;
+        uint32_t n = 0u, len = awdlAmsduEnd(0u, e.len);
+        while (n + 1u < most) {
+            int next = -1;
+            for (uint32_t i = 0u; i < kAwdlUniCap; ++i) {
+                if (entries[i].state != kQueued || entries[i].flow != e.flow) continue;
+                if (next < 0 || older(entries[i], entries[next])) next = static_cast<int>(i);
+            }
+            if (next < 0 || !joinable(entries[next])) break;
+            Entry &m = entries[next];
+            len = awdlAmsduEnd(len, m.len);
+            if (len > kAwdl80211QosHdr + maxLen) {
+                if (maxLen == 0u) fastTx.noCaps++;
+                break;
+            }
+            m.ring = false;
+            m.mate = true;
+            mates++;
+            m.state = kSending;
+            out[n++] = next;
+        }
+        return n;
+    }
+
     // The frame was handed to the firmware, `rated` at the chosen rate. Does nothing when the queue was cleared in between.
     void sent(int idx, uint32_t descId, uint64_t nowMs, uint64_t nowUs = 0u, bool rated = false) {
         Entry &e = entries[idx];
@@ -2171,8 +2346,17 @@ struct AwdlUniQueue {
         e.sentMs = nowMs;
         e.sentUs = nowUs;
         e.rated  = rated;
+        e.fast   = false;
         if (e.ring) e.ringSends++;
         else e.sends++;
+    }
+
+    // The frame handed over last, `idx` with `extra` more in an A-MSDU, counts for AwdlFastTx. Follows sent().
+    void sentFast(int idx, uint32_t extra, uint64_t nowMs) {
+        fastTx.sent++;
+        fastTx.sentMs = nowMs;
+        if (extra != 0u) fastTx.joined[extra + 1u]++;
+        if (entries[idx].state == kSent) entries[idx].fast = true;
     }
 
     // The report for the ring frames with `descId`: one frame, or two in an A-MSDU. `aged`: the hardware gave them up because of
@@ -2283,30 +2467,30 @@ struct AwdlUniQueue {
         return entries[idx].state == kSending ? release(entries[idx]) : nullptr;
     }
 
-    // The firmware's report for `descId`: measurement first, since complete() forgets the frame. Returns the buffer to free,
-    // or nullptr when the frame stays or is not known.
-    uint8_t *report(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowMs, uint64_t nowUs, uint64_t tsfUs) {
+    // The firmware's report for `descId`, one frame or all of an A-MSDU: measurement first, since complete() forgets the
+    // frame. Returns the number of buffers to free in `out`; frames that stay or are not known are not among them.
+    uint32_t report(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowMs, uint64_t nowUs, uint64_t tsfUs,
+                    uint8_t *out[kAwdlAmsduFrames]) {
         measure(descId, ok, st, nowUs, tsfUs);
-        return complete(descId, ok, nowMs);
+        uint32_t n = 0u;
+        for (uint32_t k = 0u; k < kAwdlAmsduFrames && find(descId); ++k) {
+            uint8_t *done = complete(descId, ok, nowMs);
+            if (done) out[n++] = done;
+        }
+        return n;
     }
 
     // Enters the firmware's report for `descId` into the measurement.
     void measure(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowUs, uint64_t tsfUs) {
-        for (uint32_t i = 0u; i < kAwdlUniCap; ++i) {
-            const Entry &e = entries[i];
-            if (e.state < kSent || e.descId != descId) continue;
-            meter.report(ok, e.sentUs, nowUs, st.slotOf(flows[e.flow].dst, tsfUs), tsfUs, tune.periodTu,
-                         inFlight > (e.state == kSent ? 1u : 0u));
-            return;
-        }
+        const Entry *e = find(descId);
+        if (!e) return;
+        meter.report(ok, e->sentUs, nowUs, st.slotOf(flows[e->flow].dst, tsfUs), tsfUs, tune.periodTu,
+                     inFlight > (e->state == kSent ? 1u : 0u));
     }
 
-    // Acts on the firmware's report for `descId`; the result is that of report().
+    // Acts on the firmware's report for one frame with `descId`. Returns the buffer to free, or nullptr.
     uint8_t *complete(uint32_t descId, bool ok, uint64_t nowMs) {
-        Entry *e = nullptr;
-        for (uint32_t i = 0u; i < kAwdlUniCap && !e; ++i) {
-            if (entries[i].state >= kSent && entries[i].descId == descId) e = &entries[i];
-        }
+        Entry *e = find(descId);
         return e ? finishTry(*e, ok, nowMs) : nullptr;
     }
 
@@ -2320,6 +2504,10 @@ struct AwdlUniQueue {
             }
             if (e.state >= kSent && nowMs >= e.sentMs + kAwdlUniReportMs) {
                 stats.noReport++;
+                if (e.fast) {
+                    fastTx.noReport++;
+                    fastStop(fastTx.report(false, e.sentMs, nowMs, tune.rateFails, AwdlFastTx::kSilent));
+                }
                 return release(e);
             }
         }
@@ -2328,7 +2516,7 @@ struct AwdlUniQueue {
 
     // Removes one frame whose report cannot come any more because the interface went down. Call until it returns nullptr.
     uint8_t *abandonSent() {
-        for (uint32_t i = 0u; i < kAwdlUniCap && inFlight + silent != 0u; ++i) {
+        for (uint32_t i = 0u; i < kAwdlUniCap && inFlight + silent + mates != 0u; ++i) {
             if (entries[i].state < kSent) continue;
             stats.noReport++;
             return release(entries[i]);
@@ -2360,6 +2548,12 @@ private:
     static bool tooOld(const Entry &e, uint64_t nowMs) {
         return age(e, nowMs) >= kAwdlUniDeadlineMs + (e.grace ? kAwdlUniGraceMs : 0u);
     }
+    Entry *find(uint32_t descId) {
+        for (Entry &e : entries) {
+            if (e.state >= kSent && e.descId == descId) return &e;
+        }
+        return nullptr;
+    }
     static bool joinable(const Entry &e) { return e.len >= kAwdlAmsduMinLen && e.sends == 0u && e.ringSends == 0u; }
 
     void take(Entry &e) {
@@ -2375,7 +2569,12 @@ private:
     // Acts on the result of a try. Returns the buffer to free, or nullptr when the frame goes back to the queue.
     uint8_t *finishTry(Entry &e, bool ok, uint64_t nowMs) {
         Flow &f = flows[e.flow];
-        if (!e.ring && e.rated && f.rate.report(ok, nowMs, tune.rateFails)) stats.slowed++;
+        if (e.fast) {
+            (ok ? fastTx.ok : fastTx.fail)++;
+            fastStop(fastTx.report(ok, e.sentMs, nowMs, tune.rateFails));
+        } else if (!e.ring && e.rated && f.rate.report(ok, nowMs, tune.rateFails)) {
+            stats.slowed++;
+        }
         if (ok) {
             f.failStreak  = 0u;
             f.holdUntilMs = 0u;
@@ -2444,6 +2643,11 @@ private:
     }
 
     void landed(Entry &e) {
+        if (e.mate) {
+            e.mate = false;
+            mates--;
+            return;
+        }
         if (e.state == kSilent) silent--;
         if (e.state != kSending && e.state != kSent) return;
         flows[e.flow].inFlight--;
@@ -2473,26 +2677,38 @@ inline uint32_t awdlUniTailTu(uint32_t ahead, uint32_t mbps, uint32_t marginTu =
     return marginTu + ((ahead + 1u) * frameUs + kAwdlTuUs - 1u) / kAwdlTuUs;
 }
 
+// The same for A-MSDUs of `frames` frames at `rate`, a word of offchanRateCode(). Not less than for single frames at
+// kAwdlUniOfdmMbps: most of the time a frame takes in the firmware does not depend on its rate.
+inline uint32_t awdlUniTailTuFor(uint32_t ahead, uint32_t rate, uint32_t frames, uint32_t marginTu) {
+    const uint32_t mbps = opd2515_wmi::offchanRateMbps(rate);
+    if (rate <= 0xffu && frames < 2u) return awdlUniTailTu(ahead, mbps, marginTu);
+    const uint32_t frameUs = 200u + frames * 12500u / mbps, least = 200u + 12500u / kAwdlUniOfdmMbps;
+    return marginTu + ((ahead + 1u) * (frameUs > least ? frameUs : least) + kAwdlTuUs - 1u) / kAwdlTuUs;
+}
+
+// The longest A-MSDU `peer` takes at `rate`, a word of offchanRateCode(): what it announces for the format, at most `most`,
+// and what fits in one frame: by its length field with an OFDM rate, by its air time with HT and VHT. 0 without an announcement.
+inline uint32_t awdlAmsduLimit(const AwdlPeerEntry *peer, uint32_t rate, uint32_t most) {
+    if (!peer) return 0u;
+    const uint32_t format = opd2515_wmi::offchanRateFormat(rate);
+    const bool ht = peer->hasHt && format != opd2515_wmi::kOffchanVht, vht = peer->hasVht && format != opd2515_wmi::kOffchanHt;
+    if (!ht && !vht) return 0u;
+    // HT capabilities bit 11, and the maximum MPDU length in VHT capabilities bits 0 and 1 (3895, 7991, 11454).
+    const bool isLong = (ht && (peer->htCaps & 0x0800u) != 0u) || (vht && (peer->vhtCaps & 3u) != 0u);
+    uint32_t limit = isLong ? kAwdlAmsduLongLen : kAwdlAmsduMaxLen;
+    if (limit > most) limit = most;
+    const uint32_t frame = format == opd2515_wmi::kOffchanOfdm ? kAwdlOfdmMaxLen : opd2515_wmi::offchanRateMbps(rate) * kAwdlHtMaxUs / 8u;
+    const uint32_t fits = frame - 4u - kAwdl80211QosHdr;
+    return limit > fits ? fits : limit;
+}
+
 // Joins two frames from encapEthToAwdlRaw80211() for the same device into one A-MSDU: the first frame's 802.11 header, and
 // for each frame DA, SA, length and what follows its own 802.11 header. Returns the length, or 0 when it is too long.
 inline uint32_t awdlJoinAmsdu(uint8_t *out, uint32_t cap, const uint8_t *a, uint32_t aLen, const uint8_t *b, uint32_t bLen) {
     if (aLen <= kAwdl80211QosHdr || bLen <= kAwdl80211QosHdr) return 0u;
-    const uint32_t bodyA = aLen - kAwdl80211QosHdr, bodyB = bLen - kAwdl80211QosHdr;
-    const uint32_t subA = (14u + bodyA + 3u) & ~3u; // all but the last start a multiple of 4 after the one before
-    const uint32_t amsdu = subA + 14u + bodyB;
-    if (amsdu > kAwdlAmsduMaxLen || kAwdl80211QosHdr + amsdu > cap) return 0u;
-    memcpy(out, a, kAwdl80211QosHdr);
-    out[24] |= 0x80u; // QoS control: A-MSDU present
-    memset(out + kAwdl80211QosHdr + subA - 4u, 0, 4u);
-    const auto sub = [](uint8_t *to, const uint8_t *f, uint32_t body) {
-        memcpy(to, f + 4u, 12u); // DA, SA
-        to[12] = static_cast<uint8_t>(body >> 8);
-        to[13] = static_cast<uint8_t>(body);
-        memcpy(to + 14u, f + kAwdl80211QosHdr, body);
-    };
-    sub(out + kAwdl80211QosHdr, a, bodyA);
-    sub(out + kAwdl80211QosHdr + subA, b, bodyB);
-    return kAwdl80211QosHdr + amsdu;
+    const uint32_t total = awdlAmsduEnd(awdlAmsduEnd(0u, aLen), bLen);
+    if (total > kAwdl80211QosHdr + kAwdlAmsduMaxLen || total > cap) return 0u;
+    return awdlAmsduAdd(out, awdlAmsduAdd(out, 0u, a, aLen), b, bLen);
 }
 
 // The interface was stopped, which ends every frame handed over. With `resend` the queue takes the reports that still come and
@@ -2511,20 +2727,22 @@ void awdlUniRestarted(AwdlUniQueue &q, bool resend, Io &io) {
     io.unlock();
 }
 
-constexpr uint32_t kAwdlUniScratch = 3200u; // two full frames in an A-MSDU
+constexpr uint32_t kAwdlRingScratch = 3200u; // two full frames in an A-MSDU
+constexpr uint32_t kAwdlUniScratch = kAwdl80211QosHdr + kAwdlAmsduLongLen;
 
 // Sends the queued frames whose device is on `chan` now. `io` is the driver, or a model of it in the host test:
 //   lock(), unlock()                    around every use of the queue; never held during a send
 //   nowMs(), nowUs(), tsfUs()
 //   room()                              whether the firmware can take one more WMI_OFFCHAN_DATA_TX
 //   ringPeer(dst)                       whether the firmware has a usable peer for `dst`; called with the lock held
-//   sendOffchan(frm, len, mbps, &desc)  hands a frame over by WMI_OFFCHAN_DATA_TX; its report comes with `desc`
+//   sendOffchan(frm, len, rate, &desc)  hands a frame over by WMI_OFFCHAN_DATA_TX; its report comes with `desc`
 //   sendRing(frm, len, &desc)           puts a frame on the TCL ring; its report comes with `desc`
 //   free(frm)
 // `offchan` is false when the two channels have become the same since the frames were queued; they then take the ring like
-// all others, without a report. `blind` skips the test for the device's channel. `scratch` holds kAwdlUniScratch bytes.
+// all others, without a report. `blind` skips the test for the device's channel. `scratch` holds kAwdlUniScratch bytes, or as
+// many as the longest frame when nothing is joined. `chosen` is the rate of first tries, a word of offchanRateCode().
 template <typename Io>
-void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint32_t mbps, bool offchan, bool blind,
+void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint32_t chosen, bool offchan, bool blind,
                  uint8_t *scratch, Io &io) {
     const uint64_t startTsf = io.tsfUs();
     io.lock();
@@ -2540,10 +2758,11 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
         io.lock();
         const uint64_t nowMs = io.nowMs();
         bool margin = false, self = false;
-        int mate = -1;
+        int mate = -1, mates[kAwdlAmsduFrames - 1u];
+        uint32_t extra = 0u;
         int idx = q.pick(nowMs, [&](const uint8_t *dst, bool ring) {
             const uint32_t tailTu = ring ? q.ringLeadTu()
-                : offchan ? awdlUniTailTu(q.inFlight, q.firstRate(dst, mbps, nowMs), q.tune.tailTu) : q.tune.tailTu;
+                : offchan ? awdlUniTailTuFor(q.inFlight, q.firstRate(dst, chosen, nowMs), q.offFrames(), q.tune.tailTu) : q.tune.tailTu;
             if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, ring ? q.tune.backTu : q.tune.headTu)) {
                 if (!ring || q.away.clear(tsf, tailTu, q.tune.backTu)) return true;
                 self = true;
@@ -2562,15 +2781,26 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
             len  = q.entries[idx].len;
             // Later tries use the firmware's own choice: the most robust rate, and an internal queue that differs from the one
             // for frames with a given rate, so a cause in either of them does not hit all tries of a frame.
-            rate = !ring && q.entries[idx].sends == 0u ? q.firstRate(q.flows[q.entries[idx].flow].dst, mbps, nowMs) : 0u;
+            const uint8_t *dst = q.flows[q.entries[idx].flow].dst;
+            rate = !ring && q.entries[idx].sends == 0u ? q.firstRate(dst, chosen, nowMs) : 0u;
             if (ring) mate = q.pickMate(idx);
             if (mate >= 0) {
-                const uint32_t both = awdlJoinAmsdu(scratch, kAwdlUniScratch, q.entries[idx].frame, len, q.entries[mate].frame,
+                const uint32_t both = awdlJoinAmsdu(scratch, kAwdlRingScratch, q.entries[idx].frame, len, q.entries[mate].frame,
                                                     q.entries[mate].len);
                 if (both == 0u) q.unpick(mate), mate = -1;
                 else len = both;
             }
-            if (mate < 0) memcpy(scratch, q.entries[idx].frame, len);
+            if (offchan && rate != 0u && q.offFrames() > 1u) {
+                extra = q.pickMates(idx, awdlAmsduLimit(st.findPeer(dst), rate, q.tune.offLen), mates);
+            }
+            if (extra != 0u) {
+                len = awdlAmsduAdd(scratch, 0u, q.entries[idx].frame, len);
+                for (uint32_t k = 0u; k < extra; ++k) {
+                    len = awdlAmsduAdd(scratch, len, q.entries[mates[k]].frame, q.entries[mates[k]].len);
+                }
+            } else if (mate < 0) {
+                memcpy(scratch, q.entries[idx].frame, len);
+            }
         } else {
             why = q.blocked != kAwdlUniAway ? q.blocked : self ? kAwdlUniSelfAway : margin ? kAwdlUniMargin : kAwdlUniAway;
         }
@@ -2584,8 +2814,11 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
         if (!ok) {
             q.unpick(idx);
             if (mate >= 0) q.unpick(mate);
+            for (uint32_t k = 0u; k < extra; ++k) q.unpick(mates[k]);
         } else if (offchan) {
             q.sent(idx, descId, io.nowMs(), io.nowUs(), rate != 0u);
+            for (uint32_t k = 0u; k < extra; ++k) q.sent(mates[k], descId, io.nowMs(), io.nowUs());
+            if (rate > 0xffu || extra != 0u) q.sentFast(idx, extra, io.nowMs());
             if (mate >= 0) q.sent(mate, descId, io.nowMs(), io.nowUs());
             if (ring) q.ringStats.sent++;
             if (mate >= 0) q.ringStats.joined++;
@@ -2600,5 +2833,218 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
     q.meter.waitFor(why, io.nowUs());
     io.unlock();
 }
+
+// ---- 7. Received data frames: how the other device sends ----
+// Everything comes from the frame's own 802.11 header and from the descriptor the hardware delivered it with. Frames the
+// hardware drops as duplicates are not seen here.
+struct AwdlRxMeter {
+    static constexpr uint32_t kBuckets = 8u, kStreams = 8u;
+    uint32_t frames = 0u;   // unicast, one for an A-MSDU
+    uint32_t group = 0u;    // group frames, in none of the others
+    uint32_t retry = 0u;    // retry bit
+    uint32_t pm = 0u;       // power management bit: the sender says that it goes to sleep
+    uint32_t dup = 0u;      // the same sequence number as the frame before
+    uint32_t old = 0u;      // an earlier one
+    uint32_t gaps = 0u;     // times numbers were skipped
+    uint32_t missing = 0u;  // skipped numbers
+    uint32_t described = 0u; // frames whose descriptor is known; the next three are among them
+    uint32_t ampdu = 0u;    // part of an A-MPDU
+    uint32_t retryDiffers = 0u; // descriptor and header disagree about the retry bit; not 0 means the wrong bits are read
+    uint32_t tid[16] = {};
+    uint32_t slotFrames[16] = {}; // by the slot of the sender's channel sequence at the time of handling
+    uint64_t slotBytes[16] = {};
+    uint32_t noSlot = 0u;
+    uint32_t gap[kBuckets] = {}; // time between two frames when they are handled: < 1, 2, 4 .. 64 ms and longer
+    uint64_t lastUs = 0u;
+    struct Stream {
+        uint8_t  mac[6] = {};
+        uint8_t  tid = 0u; // 16 without QoS control
+        bool     used = false;
+        uint16_t seq = 0u;
+        uint64_t lastUs = 0u;
+    };
+    Stream streams[kStreams] = {};
+
+    struct Desc { bool known, retry, ampdu; uint8_t tid; };
+
+    // `raw` is a data frame with at least 26 bytes, `slot` that of AwdlEngineState::slotOf().
+    void note(const uint8_t *raw, uint32_t len, const Desc &d, int slot, uint64_t nowUs) {
+        if ((raw[4] & 1u) != 0u) {
+            group++;
+            return;
+        }
+        const bool again = (raw[1] & 0x08u) != 0u;
+        frames++;
+        if (again) retry++;
+        if ((raw[1] & 0x10u) != 0u) pm++;
+        if (d.known) {
+            described++;
+            if (d.ampdu) ampdu++;
+            if (d.retry != again) retryDiffers++;
+            tid[d.tid & 15u]++;
+        }
+        if (slot >= 0) {
+            slotFrames[slot & 15]++;
+            slotBytes[slot & 15] += len;
+        } else {
+            noSlot++;
+        }
+        if (lastUs != 0u) gap[AwdlUniMeter::bucket(nowUs > lastUs ? nowUs - lastUs : 0u, 1000u)]++;
+        lastUs = nowUs;
+
+        const uint8_t qosTid = (raw[0] & 0x80u) != 0u ? raw[24] & 0x0fu : 16u;
+        const uint16_t seq = static_cast<uint16_t>(rdLe16(raw + 22u) >> 4);
+        Stream *s = nullptr, *oldest = &streams[0];
+        for (Stream &it : streams) {
+            if (it.used && it.tid == qosTid && memcmp(it.mac, raw + 10u, 6u) == 0) s = &it;
+            if (!it.used ? oldest->used : oldest->used && it.lastUs < oldest->lastUs) oldest = &it;
+        }
+        if (!s) {
+            *oldest = Stream{};
+            memcpy(oldest->mac, raw + 10u, 6u);
+            oldest->tid = qosTid;
+            oldest->used = true;
+            oldest->seq = seq;
+            oldest->lastUs = nowUs;
+            return;
+        }
+        const uint32_t step = (seq - s->seq) & 0x0fffu;
+        s->lastUs = nowUs;
+        if (step == 0u) {
+            dup++;
+        } else if (step >= 0x800u) {
+            old++;
+            return;
+        } else if (step > 1u) {
+            gaps++;
+            missing += step - 1u;
+        }
+        s->seq = seq;
+    }
+};
+
+// ---- 8. ADDBA responses that were not acknowledged ----
+// Without the response the other device sends every frame on its own. It is sent again with the token of the request, as long
+// as the reorder queue it promises exists.
+struct AwdlAddbaResponses {
+    static constexpr uint32_t kResends = 3u, kItems = 4u;
+    static constexpr uint32_t kGapMs = 30u;    // before the first resend, then doubled: one absence must not use up all of them
+    static constexpr uint32_t kKeepMs = 1000u; // after this time the other device has given its request up
+    struct Item {
+        bool     used = false;
+        bool     due = false;   // not acknowledged, to be sent again
+        uint8_t  mac[6] = {};
+        uint8_t  token = 0u;
+        uint8_t  tid = 0u;
+        uint8_t  resends = 0u;
+        uint16_t status = 0u;
+        uint16_t window = 0u;
+        uint32_t descId = 0u;
+        uint64_t atMs = 0u;     // of the request
+        uint64_t dueMs = 0u;    // not sent again before
+    };
+    Item items[kItems] = {};
+    uint32_t resentIds[2u * kItems] = {}; // descIds of resends without a report, also of items that are gone; 0 is free
+    uint32_t resentPos = 0u;
+    uint32_t acked = 0u, resent = 0u, given = 0u; // given up: after kResends or kKeepMs
+
+    // The response to a new request went out with `descId`. It replaces the one for an earlier request.
+    void sent(const uint8_t mac[6], uint8_t token, uint8_t tid, uint16_t status, uint16_t window, uint32_t descId, uint64_t nowMs) {
+        forget(mac, tid);
+        Item *it = &items[0];
+        for (Item &i : items) {
+            if (!i.used ? it->used : it->used && i.atMs < it->atMs) it = &i;
+        }
+        *it = Item{};
+        it->used = true;
+        memcpy(it->mac, mac, 6u);
+        it->token = token;
+        it->tid = tid;
+        it->status = status;
+        it->window = window;
+        it->descId = descId;
+        it->atMs = nowMs;
+    }
+
+    // The firmware's report for a management frame; 0 means acknowledged. True when the frame was a resend.
+    bool report(uint32_t descId, uint32_t status, uint64_t nowMs) {
+        bool resend = false;
+        for (uint32_t &id : resentIds) {
+            if (descId == 0u || id != descId) continue;
+            id = 0u;
+            resend = true;
+        }
+        for (Item &i : items) {
+            if (!i.used || i.due || i.descId != descId) continue;
+            if (status == 0u) {
+                acked++;
+                i.used = false;
+            } else if (i.resends >= kResends) {
+                given++;
+                i.used = false;
+            } else {
+                i.due = true;
+                i.dueMs = nowMs + (kGapMs << i.resends);
+            }
+            break;
+        }
+        return resend;
+    }
+
+    // The next response to send again to a device for which `ready(mac)` holds, or nullptr. resentAs() has to follow.
+    // `agreed(mac, tid)`: the reorder queue still has the window of the response. An acceptance without it is dropped: the
+    // other device would send A-MPDUs into a queue with a small window and another start.
+    template <typename Agreed, typename Ready>
+    Item *next(uint64_t nowMs, Agreed agreed, Ready ready) {
+        for (Item &i : items) {
+            if (!i.used) continue;
+            if (nowMs >= i.atMs + kKeepMs) {
+                if (i.due) given++;
+                i.used = false;
+                continue;
+            }
+            if (!i.due) continue;
+            if (i.status == 0u && !agreed(i.mac, i.tid)) {
+                i.used = false;
+                continue;
+            }
+            if (nowMs >= i.dueMs && ready(i.mac)) return &i;
+        }
+        return nullptr;
+    }
+
+    void resentAs(Item &i, uint32_t descId) {
+        i.due = false;
+        i.descId = descId;
+        i.resends++;
+        resent++;
+        resentIds[resentPos++ % (2u * kItems)] = descId;
+    }
+
+    void forget(const uint8_t mac[6], uint8_t tid) {
+        for (Item &i : items) {
+            if (i.used && i.tid == tid && memcmp(i.mac, mac, 6u) == 0) i.used = false;
+        }
+    }
+
+    // The peer of this device is deleted, and its reorder queues with it.
+    void forgetAll(const uint8_t mac[6]) {
+        for (Item &i : items) {
+            if (i.used && memcmp(i.mac, mac, 6u) == 0) i.used = false;
+        }
+    }
+
+    // The interface went down. The counters stay.
+    void forgetAll() {
+        for (Item &i : items) i.used = false;
+    }
+
+    bool any() const {
+        for (const Item &i : items) {
+            if (i.used) return true;
+        }
+        return false;
+    }
+};
 
 } // namespace opd2515_awdl

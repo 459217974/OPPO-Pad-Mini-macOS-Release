@@ -380,6 +380,39 @@ static void testCeHtcWmiWire() {
     assert(n == 0x28u + 32u + 12u && rdLe32(buf + 0x20u) == 1u);
     assert(rdLe32(buf + 0x48u) == 0x02840008u && rdLe32(buf + 0x4cu) == ((7u << 28) | (1u << 20) | (0x100u << 8)));
     assert(rdLe32(buf + 0x50u) == 0x8000u);
+    // The words of wmi_tx_send_params, made with the WMI_TX_SEND_PARAM_*_SET macros of the public wmi_unified.h.
+    {
+        const struct { uint32_t rate, word0, word1, mbps; } kRates[] = {
+            { 24u, 0x70110000u, 0x00008000u, 24u },
+            { 24u | kOffchanTypeData, 0x70110000u, 0x00108000u, 24u },
+            { offchanRateCode(kOffchanVht, 0u, 1u, 20u), 0x70100100u, 0x00040400u, 6u },
+            { offchanRateCode(kOffchanVht, 4u, 1u, 80u), 0x70101000u, 0x00041000u, 175u },
+            { offchanRateCode(kOffchanVht, 9u, 2u, 40u) | kOffchanTypeData, 0x70220000u, 0x00140803u, 360u },
+            { offchanRateCode(kOffchanHt, 7u, 2u, 20u), 0x70208000u, 0x00020403u, 130u },
+        };
+        for (const auto &r : kRates) {
+            uint32_t w[2] = {};
+            assert(offchanTxParams(r.rate, w) && w[0] == r.word0 && w[1] == r.word1 && offchanRateMbps(r.rate) == r.mbps);
+            n = buildWmiOffchanDataTxCmd(buf, sizeof(buf), 1u, 7u, 5745u, 0xb0284000ULL, authFrm, 30u, r.rate);
+            assert(n == 0x28u + 32u + 12u && rdLe32(buf + 0x20u) == 1u && rdLe32(buf + 0x48u) == 0x02840008u);
+            assert(rdLe32(buf + 0x4cu) == r.word0 && rdLe32(buf + 0x50u) == r.word1);
+        }
+        uint32_t w[2] = {};
+        assert(!offchanTxParams(0u, w) && !offchanTxParams(11u, w) && offchanRateMbps(0u) == 6u);
+        // Rates that do not exist, or that two antennas cannot send.
+        assert(!offchanRateCode(kOffchanVht, 9u, 1u, 20u) && !offchanRateCode(kOffchanVht, 10u, 1u, 80u));
+        assert(!offchanRateCode(kOffchanVht, 0u, 0u, 80u) && !offchanRateCode(kOffchanVht, 0u, 3u, 80u));
+        assert(!offchanRateCode(kOffchanVht, 0u, 1u, 160u) && !offchanRateCode(kOffchanVht, 0u, 1u, 0u));
+        assert(!offchanRateCode(kOffchanHt, 8u, 1u, 20u) && !offchanRateCode(kOffchanHt, 0u, 1u, 80u) && !offchanRateCode(kOffchanOfdm, 0u, 1u, 20u));
+        // Without 80 MHz on the interface everything goes out at 20 MHz, where MCS 9 does not exist.
+        assert(offchanRateAt20(offchanRateCode(kOffchanVht, 9u, 2u, 80u) | kOffchanTypeData) ==
+               (offchanRateCode(kOffchanVht, 8u, 2u, 20u) | kOffchanTypeData));
+        assert(offchanRateAt20(offchanRateCode(kOffchanHt, 3u, 1u, 40u)) == offchanRateCode(kOffchanHt, 3u, 1u, 20u) && offchanRateAt20(24u) == 24u);
+        // An A-MSDU only changes the length; 64 bytes of it are in the command.
+        static uint8_t longFrm[7961] = {};
+        n = buildWmiOffchanDataTxCmd(buf, sizeof(buf), 1u, 7u, 5745u, 0xb0284000ULL, longFrm, sizeof(longFrm), 24u);
+        assert(n == 0x28u + 64u + 12u && rdLe32(buf + 0x18u) == 7961u && rdLe32(buf + 0x1cu) == 64u);
+    }
     assert(offchanOfdmMcsMask(6u) == 0x10u && offchanOfdmMcsMask(54u) == 0x800u && offchanOfdmMcsMask(11u) == 0u);
     assert(kWmiEvtMgmtRx == 0x00007001u);
     assert(kWmiEvtMgmtSrngReap == 0x0000700eu);
