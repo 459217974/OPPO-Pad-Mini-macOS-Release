@@ -75,6 +75,29 @@ inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = 
     return lastSeenMs != 0 && nowMs >= lastSeenMs && nowMs - lastSeenMs <= maxAgeMs;
 }
 
+// Interface link quality for ifnet_set_link_quality(). XNU knows only these steps (net/if_private.h) and rounds up to them.
+// 10 (IFNET_LQM_THRESH_ABORT) is missing on purpose: the kernel drops the TCP connections of an interface that reports it.
+constexpr int kLinkQualityOff     = -2;
+constexpr int kLinkQualityUnknown = -1; // what a new interface has
+constexpr int kLinkQualityWeak    = 20;
+constexpr int kLinkQualityPoor    = 50;
+constexpr int kLinkQualityGood    = 100;
+
+inline int linkQualityStep(int rssiDbm) {
+    return rssiDbm >= -75 ? kLinkQualityGood : rssiDbm >= -82 ? kLinkQualityPoor : kLinkQualityWeak;
+}
+
+// `last` is the value reported before. A better step needs 3 dB more, so that a signal on the edge does not post an event at
+// every reading. 0 dBm and above is no reading: a link that is up stays as it is.
+inline int linkQuality(int last, bool up, int rssiDbm) {
+    if (!up) return kLinkQualityOff;
+    if (rssiDbm >= 0) return last > 0 ? last : kLinkQualityGood;
+    const int now = linkQualityStep(rssiDbm);
+    if (last <= 0 || now <= last) return now;
+    const int sure = linkQualityStep(rssiDbm - 3);
+    return sure > last ? sure : last;
+}
+
 inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
 }
