@@ -1,0 +1,129 @@
+# A small request looks for its answer without the queue lock for a short time before it sleeps (kern.opd2515.ufs_spin_us).
+#
+# - 0, the default: nothing changes, a request takes the lock again and again for 10 us and then waits for the interrupt.
+# - 1 to 200: a single read of up to 32 KB watches the completions and UTRLDBR for that many microseconds, a write for at most 30,
+#   and then waits for the interrupt at once. The pieces of a request with several commands in flight never do it.
+# - It stops early while more than two commands are in flight, and at once when a controller reset begins.
+# - The queue is only looked at. What became of the command is decided under the lock as without it, so time limits, resends and
+#   the rules after a cache loss are the same, and every submit still checks the controller.
+#
+# After 0074-opd2515-ufs-wait-without-lock.patch of Songyt1110 (PR #166, commit 7418418), the wait only.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -49,6 +49,8 @@
+ int sm8845_ufs_auto_hibern8_set(uint32_t ms);
+ uint32_t sm8845_ufs_auto_hibern8_get(void);
+ int sm8845_ufs_auto_hibern8_hold(bool hold);
++int sm8845_ufs_spin_set(uint32_t us);
++uint32_t sm8845_ufs_spin_get(void);
+ void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+ int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
+ int sm8845_ufs_esp_set_lease(uint32_t seconds);
+@@ -190,6 +192,14 @@
+ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
++/* kern.opd2515.ufs_spin_us: how long a small request looks for its answer awake and without g_q_lock, 0 = not at all. */
++#define SPIN_MAX_US         200u
++#define SPIN_WRITE_US       30u         /* a write without FUA only goes to the device's cache */
++#define SPIN_BYTES          32768u
++#define SPIN_IN_FLIGHT      2u          /* with more commands in flight the CPU is better given away */
++static uint32_t g_spin_us;
++static uint64_t g_spins;
++static uint64_t g_spin_hits;            /* answered before the time was over */
+ static OpdUfsIoStats g_io_stats;
+ static OpdUfsFailRing g_failures[OPD_UFS_RINGS];
+ static OpdUfsLogLimit g_failure_log[OPD_UFS_RINGS];
+@@ -1206,6 +1216,37 @@
+ }
+ 
+ /*
++ * Looks for the answer of a small read or write without g_q_lock, for up to kern.opd2515.ufs_spin_us from its start. It
++ * changes nothing in the queue: ufs_finish() decides under the lock what became of the command, so an early end is always
++ * safe. A reset ends it at once, since UTRLDBR says nothing about the commands then. False when it did not apply.
++ */
++static __attribute__((noinline)) bool
++ufs_spin(const struct ufs_cmd *c, uint32_t slot, uint64_t t0)
++{
++	const uint32_t bit = 1u << slot;
++	uint32_t us = __atomic_load_n(&g_spin_us, __ATOMIC_RELAXED);
++
++	if (us == 0u || !(c->read || c->write) || c->length > SPIN_BYTES || __atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
++		return false;
++	}
++	if (c->write) {
++		us = MIN(us, SPIN_WRITE_US);
++	}
++	__atomic_fetch_add(&g_spins, 1u, __ATOMIC_RELAXED);
++	while (!__atomic_load_n(&g_q.resetting, __ATOMIC_ACQUIRE) && !g_dead) {
++		if ((__atomic_load_n(&g_q.done_mask, __ATOMIC_ACQUIRE) & bit) != 0u || (rd32(g_hc + REG_UTRLDBR) & bit) == 0u) {
++			__atomic_fetch_add(&g_spin_hits, 1u, __ATOMIC_RELAXED);
++			break;
++		}
++		if (opd_ufs_popcount32(__atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED)) > SPIN_IN_FLIGHT || now_us() - t0 >= us) {
++			break;
++		}
++		__asm__ volatile ("isb" ::: "memory");
++	}
++	return true;
++}
++
++/*
+  * Waits for a command that ufs_submit() sent and gives its slot back. If c->read && dst != NULL, copies read data out of the
+  * slot's bounce buffer before that. `piped`: other commands of the same request were sent after this one, so its answer is
+  * not looked for in a loop that takes the queue lock again and again.
+@@ -1227,6 +1268,7 @@
+ 	    __atomic_exchange_n(&g_inject_timeout, 0u, __ATOMIC_ACQ_REL) != 0u) {
+ 		(void)ufs_recover(__atomic_load_n(&g_q.reset_gen, __ATOMIC_ACQUIRE), OPD_UFS_MAX_SLOTS, t0, "test timeout", false);
+ 	}
++	const bool spun = !piped && ufs_spin(c, slot, t0);     /* afterwards it sleeps at once */
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+@@ -1263,7 +1305,7 @@
+ 			}
+ 			break;
+ 		}
+-		if (g_q.resetting || (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (piped || now_us() - t0 >= 10ULL))) {
++		if (g_q.resetting || (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (piped || spun || now_us() - t0 >= 10ULL))) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -2743,8 +2785,24 @@
+ 	wr32(g_hc + REG_IE, ie);
+ 	dsb_sy();
+ 	return rc;
++}
++
++int
++sm8845_ufs_spin_set(uint32_t us)
++{
++	if (us > SPIN_MAX_US) {
++		return -22;
++	}
++	__atomic_store_n(&g_spin_us, us, __ATOMIC_RELAXED);
++	return 0;
+ }
+ 
++uint32_t
++sm8845_ufs_spin_get(void)
++{
++	return __atomic_load_n(&g_spin_us, __ATOMIC_RELAXED);
++}
++
+ void
+ sm8845_ufs_set_io_boost_hook(void (*fn)(void))
+ {
+@@ -2769,6 +2827,11 @@
+ 		ufs_failure_format(&f, text, sizeof(text));
+ 		sm8845_usbcon_printf("[ufs] last failure: %s\r\n", text);
+ 	}
++	const uint64_t spins = __atomic_load_n(&g_spins, __ATOMIC_RELAXED);
++	if (spins != 0ULL) {
++		sm8845_usbcon_printf("[ufs] spin: %u us, %llu requests, %llu answered in time\r\n", sm8845_ufs_spin_get(), spins,
++		    __atomic_load_n(&g_spin_hits, __ATOMIC_RELAXED));
++	}
+ }
+ 
+ void

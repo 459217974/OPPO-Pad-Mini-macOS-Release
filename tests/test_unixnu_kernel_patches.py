@@ -215,6 +215,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "sm8845_ufs_write_runs",
                 "ufs_read_begin",
             ],
+            "0068-opd2515-ufs-spin-without-lock.patch": [
+                "static uint32_t g_spin_us;",
+                "while (!__atomic_load_n(&g_q.resetting, __ATOMIC_ACQUIRE) && !g_dead)",
+                "const bool spun = !piped && ufs_spin(c, slot, t0);",
+            ],
             "0040-opd2515-necp-standalone-signing-identifier.patch": [
                 "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
                 "kernel_policy->cond_signing_identifier != NULL",
