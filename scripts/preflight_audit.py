@@ -1027,6 +1027,8 @@ def gate_c_host_unit_test(
                 rc = subprocess.call(
                     [sys.executable, "-m", "unittest", str(test_file)],
                     cwd=str(WORKSPACE_ROOT),
+                    # The test vectors belong to the default macOS build.
+                    env={k: v for k, v in os.environ.items() if k != "OPD_OS_BUILD"},
                     stdout=out_f,
                     stderr=err_f,
                     start_new_session=True,
