@@ -210,7 +210,7 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
 
     # en0 status (freq / bw / he / link)
     m_en0 = re.search(
-        r"\[wifi\][^\n]*?freq=(\d+)[^\n]*?(?:bw=(\d+))?[^\n]*?(?:he=(\d+))?",
+        r"\[wifi\][^\n]*?freq=(\d+)(?:\s+bw=(\d+))?(?:\s+he=(\d+))?",
         serial_text,
     )
     if m_en0:
@@ -351,20 +351,11 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
     # Layer 2 (kernel BT portion)
     bt_metrics: dict[str, Any] = {}
     bt_findings: list[str] = []
-    m_madv = re.search(
-        r"ble_madv:\s+enSlots=(\d+)\s+hwOn=(\d+)\s+tx=(\d+)\s+ccOk=(\d+)\s+ccErr=(\d+)",
-        serial_text,
-    )
-    if m_madv:
-        bt_metrics.update(
-            {
-                "madv_enSlots": int(m_madv.group(1)),
-                "madv_hwOn": int(m_madv.group(2)),
-                "madv_tx": int(m_madv.group(3)),
-                "madv_ccOk": int(m_madv.group(4)),
-                "madv_ccErr": int(m_madv.group(5)),
-            }
-        )
+    # `bt vsc` prints one ble_madv line of key=value pairs. Reading them by name keeps working when
+    # the kernel adds a field.
+    m_madv = re.search(r"ble_madv:([^\r\n]*)", serial_text)
+    madv = {k: int(v, 0) for k, v in re.findall(r"(\w+)=(0x[0-9a-fA-F]+|\d+)", m_madv.group(1))} if m_madv else {}
+    bt_metrics.update({f"madv_{k}": v for k, v in madv.items()})
 
     hci_errs: list[dict[str, Any]] = []
     for m in re.finditer(
@@ -392,6 +383,18 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
         if l2_status != "RED":
             l2_status = "YELLOW"
         bt_findings.append(f"ble_madv ccErr={bt_metrics['madv_ccErr']}")
+    # Handoff, Universal Control and Sidecar find each other by advertising and scanning at the same
+    # time. With no command under way, whatever bluetoothd has turned on must be on in the chip too.
+    if not any(madv.get(k, 0) for k in ("q", "inflight", "madvP", "hInfl")):
+        stalled = []
+        if madv.get("enSlots", 0) > 0 and madv.get("hwOn", 1) == 0:
+            stalled.append(f"{madv['enSlots']} advertising slot(s) enabled but the chip is not advertising")
+        if madv.get("hostScan", 0) > 0 and madv.get("hwScan", 1) == 0:
+            stalled.append("bluetoothd is scanning but the chip is not")
+        if stalled:
+            if l2_status != "RED":
+                l2_status = "YELLOW"
+            bt_findings.extend(stalled)
 
     l2 = LayerVerdict(
         layer="L2 BT/BLE Continuity",
@@ -697,7 +700,7 @@ def run_self_test() -> int:
 [awdl] en=1 vdev1(cr=1 st=1 up=1) freq=5745(ch149,bw=80) mac=c2:ef:10:ba:d4:80 tsfCal=1
 [awdl] elect: master=0 top=62:aa:7d:ee:47:a9(m=518 dist=1 off=0us) peers=2
 [awdl] stats: rx_psf=5 rx_mif=37 tx_psf=115 tx_mif=74 tx_data=31 rx_data=4 comp=3990/579 rec=15
-[bt] ble_madv: enSlots=1 hwOn=1 tx=10 ccOk=10 ccErr=0
+[bt] ble_madv: enSlots=1 hwOn=1 q=0 inflight=0x0000 tx=10 ccOk=10 ccErr=0 hwScan=1 hostScan=1 madvP=0 hInfl=0
 [bt] err[00] op=0x2005 st=0x0c cnt=1317
 [bt] err[01] op=0x200b st=0x0c cnt=1
 """
@@ -749,7 +752,7 @@ rapport_same_account=2
 [awdl] en=1 vdev1(cr=1 st=1 up=1) freq=5745(ch149,bw=80) mac=c2:ef:10:ba:d4:80 tsfCal=1
 [awdl] elect: master=0 top=62:aa:7d:ee:47:a9(m=518 dist=1 off=0us) peers=2
 [awdl] stats: rx_psf=10 rx_mif=40 tx_psf=50 tx_mif=40 tx_data=20 rx_data=20 comp=500/2 rec=0
-[bt] ble_madv: enSlots=1 hwOn=1 tx=10 ccOk=10 ccErr=0
+[bt] ble_madv: enSlots=1 hwOn=1 q=0 inflight=0x0000 tx=10 ccOk=10 ccErr=0 hwScan=1 hostScan=1 madvP=0 hInfl=0
 """
     clean_ssh = sample_ssh.replace("bt_le_scan_fail=1", "bt_le_scan_fail=0").replace(
         "bt_scan_settle_wedge=4", "bt_scan_settle_wedge=0"

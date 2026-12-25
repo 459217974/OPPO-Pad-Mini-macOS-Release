@@ -1435,6 +1435,8 @@ def gate_c_host_unit_test(
          ["board/opd2515/package/Opd2515Stage6.cpp", "board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
+        ("test_diag_airdrop", "tests/test_diag_airdrop.py",
+         ["scripts/diag_airdrop.py", "board/opd2515/package/Opd2515Bluetooth.c", "board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_unlock_install", "tests/test_unlock_install.py",
          ["tools/tablet/OPDUnlock/install.sh", "tools/tablet/OPDUnlock/org.unixnu.opd-unlockd.plist",
           "tools/tablet/OPDUnlock/OPDUnlockXpc.h", "tools/tablet/OPDUnlock/OPDPluginSetup.h",
