@@ -1200,7 +1200,7 @@ void smmuContextOff() {
     gCtxCb = gCtxSmr = -1;
 }
 
-// ---- TrustZone SCM (serialized via IOLock, handles INTERRUPTED / WAITQ_RESUME / WAITQ_ACK) ----
+// ---- TrustZone SCM (serialized via IOLock, handles INTERRUPTED / WAITQ_RESUME / WAITQ_ACK / EBUSY) ----
 int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer) {
     if (gScmLock) IOLockLock(gScmLock);
     uint64_t session = 0, f = fn, ai = arginfo, xa = a, xb = b, xc = c, xd = d;
@@ -1210,6 +1210,7 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
     // number of resumes follows the interrupt load, not the health of the call.
     constexpr uint32_t kMaxResumes = 100000u;
     uint32_t resumes = 0;
+    opd2515_gpu_recovery::ScmBusy busy = {};
 
     for (;;) {
         register uint64_t x0 __asm__("x0") = f;
@@ -1253,6 +1254,17 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
             ai = 1;
             xa = x2 & 0xffffffffULL;
             xb = xc = xd = 0;
+            session = 0;
+            continue;
+        }
+        if (busy.again(x0)) {
+            IOSleep(opd2515_gpu_recovery::kScmBusyWaitMs);
+            f = fn;
+            ai = arginfo;
+            xa = a;
+            xb = b;
+            xc = c;
+            xd = d;
             session = 0;
             continue;
         }
@@ -2453,6 +2465,7 @@ struct GpuRecovery {
     volatile uint32_t armed;             // kInjectApp or kInjectServer
     volatile uint32_t holdSeq;           // a test hang waits for this number at kHoldOff
     volatile uint32_t tries, refused, lastMs;
+    uint32_t powerTries;                 // power-ups the last restart needed
     const char *volatile step;           // the step in progress, or the one that failed
     opd2515_gpu_recovery::Journal journal;
     opd2515_gpu_recovery::StallWatch stall;
@@ -3480,8 +3493,12 @@ bool zapLoad() {
 
     uint64_t answer = ~0ULL;
     // QCOM_SCM_PAS_INIT_IMAGE (svc 2 cmd 1, arginfo = 2 | (2<<6): arg0=VAL, arg1=RW_PTR)
-    int32_t r = scmCall((1ULL << 30) | (2ULL << 24) | (2ULL << 8) | 1ULL,
-                        2ULL | (2ULL << 6), kPasGpu, metaPa, 0, 0, &answer);
+    int32_t r = -1;
+    for (uint32_t i = 0; i < opd2515_gpu_recovery::kPasTries && (r != 0 || answer != 0); ++i) {
+        if (i != 0u) IOSleep(opd2515_gpu_recovery::kPasWaitMs);
+        r = scmCall((1ULL << 30) | (2ULL << 24) | (2ULL << 8) | 1ULL,
+                    2ULL | (2ULL << 6), kPasGpu, metaPa, 0, 0, &answer);
+    }
     IOLog("OPD2515-GPU: zap TZ PAS_INIT_IMAGE(13, pa=0x%llx, %u B) ret=%d ans=0x%llx\n",
           (unsigned long long)metaPa, metaSize, r, (unsigned long long)answer);
     if (r != 0 || answer != 0) {
@@ -3779,7 +3796,8 @@ bool coreStart(bool stage5, uint32_t fence) {
     ringPush(0u);
     ringPush(fence);
     if (!ringRun("first fence (CP_MEM_WRITE + CP_EVENT_WRITE7)")) return false;
-    for (int i = 0; i < 100 && gFenceView[kFenceOff / 4u] != fence; ++i) IOSleep(1);
+    // A second try of a restart finds the fence written by the first, so the word counts as well.
+    for (int i = 0; i < 100 && (gFenceView[kTest1Off / 4u] != kTest1Val || gFenceView[kFenceOff / 4u] != fence); ++i) IOSleep(1);
     if (gFenceView[kTest1Off / 4u] != kTest1Val || gFenceView[kFenceOff / 4u] != fence) {
         IOLog("OPD2515-GPU: first fence mismatch: word=0x%x fence=0x%x\n",
               gFenceView[kTest1Off / 4u], gFenceView[kFenceOff / 4u]);
@@ -3883,16 +3901,14 @@ bool coreQuiesce(bool restart) {
         if (!restart) W_G(CP_SQE_CNTL, 0);
     }
     if (restart && !halted) return false;
-    if (__atomic_exchange_n(&gGpuLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
+    (void)opd2515_gpu_recovery::sliceOff(restart, gGpuLlccOn, [] {
         if (gGpu && gmuReadable()) {
             W_G(GBIF_SCACHE_CNTL0, 0u);
             W_G(GBIF_SCACHE_CNTL1, 0u);
         }
         llccDeactivate(opd2515_power::kAlorLlccGpuScid);
-    }
-    if (__atomic_exchange_n(&gGpuHtwLlccOn, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        llccDeactivate(opd2515_power::kAlorLlccGpuHtwScid);
-    }
+    });
+    (void)opd2515_gpu_recovery::sliceOff(restart, gGpuHtwLlccOn, [] { llccDeactivate(opd2515_power::kAlorLlccGpuHtwScid); });
     // NEVER deactivate CPUSS SCID=1 while CPUs are live (matches stock llcc-qcom.ko qcom_llcc_remove).
     gCoreSqeOn = false;
     if (gZapLoaded) {
@@ -4193,6 +4209,26 @@ static bool recPowerOff() {
     return waitBits(gpuccVa(kCxGdsHwCtrl), kGdscPowerOn, 0u, 100000);
 }
 
+// Off again after a try to power up that stopped somewhere. The registers of a GMU whose clocks did not start are not read.
+__attribute__((noinline))
+static bool recPowerOffAgain() {
+    if (gCoreSqeOn) {
+        if (!coreQuiesce(true)) return false;
+    } else {
+        if (gCoreOob && gmuReadable()) W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
+        gCoreOob = false;
+    }
+    if (gmuReadable()) return recPowerOff();
+    recStep("CX off");
+    coreSmmuOff();
+    smmuContextOff();
+    gTook.gmuCfg = 0u;
+    gTook.hubCfg = 0u;
+    powerBack();
+    return waitBits(gpuccVa(kCxGdsHwCtrl), kGdscPowerOn, 0u, 100000);
+}
+
+// AOP keeps the droop detector's setting that it was sent before the first power-up, and gmuUp arms the detector again.
 __attribute__((noinline))
 static bool recPowerOn(uint32_t fence) {
     recStep("CX on");
@@ -4275,7 +4311,9 @@ static bool recRestartLocked(bool hang, uint32_t issued, uint32_t retired) {
         // Below every fence to come, so that BR waits for BV again in what is replayed.
         gFenceView[kBvFenceOff / 4u] = retired;
         recReleaseHold();
-        ok = recPowerOn(gRec.plan.firstFence());
+        const uint32_t first = gRec.plan.firstFence();
+        ok = opd2515_gpu_recovery::powerCycle(gRec.powerTries, [first] { return recPowerOn(first); }, recPowerOffAgain,
+                                              [](uint32_t ms) { IOSleep(ms); });
     }
     if (ok) {
         recStep("replay");
@@ -5234,9 +5272,9 @@ static size_t recFormatGmu(char *buf, size_t cap) {
 __attribute__((noinline))
 void opd2515_gpu_recover_format(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
-    const int n = snprintf(buf, cap, "on=%u dead=%u tries=%u ok=%u failed=%u refused=%u step=\"%s\" ms=%u replayed=%u dropped=%u\n",
+    const int n = snprintf(buf, cap, "on=%u dead=%u tries=%u ok=%u failed=%u refused=%u step=\"%s\" ups=%u ms=%u replayed=%u dropped=%u\n",
                            gRec.on, gRec.dead, gRec.tries, gRestartDone, gRestartLost, gRec.refused,
-                           gRec.step ? gRec.step : "-", gRec.lastMs, gRec.plan.replayed, gRec.plan.dropped);
+                           gRec.step ? gRec.step : "-", gRec.powerTries, gRec.lastMs, gRec.plan.replayed, gRec.plan.dropped);
     if (n < 0 || static_cast<size_t>(n) >= cap) return;
     size_t at = static_cast<size_t>(n);
     at += recFormatRegs(buf + at, cap - at);
