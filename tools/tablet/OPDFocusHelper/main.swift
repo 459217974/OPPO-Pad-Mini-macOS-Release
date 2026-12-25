@@ -7,13 +7,17 @@ import InputMethodKit
 
 @objc(OPDFocusHelperController)
 final class OPDFocusHelperController: IMKInputController {
+    /// InputMethodKit calls the controllers on the main thread.
+    private nonisolated(unsafe) static var tracker = OPDTextSession.Tracker()
+
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        Self.tracker.began(self)
         OPDTextSession.post(.began)
     }
 
     override func deactivateServer(_ sender: Any!) {
-        OPDTextSession.post(.ended)
+        if Self.tracker.ended(self) { OPDTextSession.post(.ended) }
         super.deactivateServer(sender)
     }
 

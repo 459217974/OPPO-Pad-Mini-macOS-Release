@@ -445,7 +445,7 @@ final class OPDFocusMonitor {
                 tEventStart: CACurrentMediaTime(), tAxFetchMs: 0, tEditableMs: 0))
         case .hide:
             // Moving between two fields ends one session and begins the next; the delay bridges them.
-            scheduleAutoHide()
+            scheduleSessionHide(since: CACurrentMediaTime())
         }
     }
 
@@ -1398,6 +1398,23 @@ final class OPDFocusMonitor {
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work) // 160 ms anti-flicker debounce
+    }
+
+    /// Hides the keyboard after the end of a text session. The start of the next one cancels it.
+    private func scheduleSessionHide(since end: CFTimeInterval) {
+        if keyboard?.isVisible == false { return }
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, kbd.isVisible else { return }
+            switch OPDTextSession.hideStep(isTyping: kbd.isTypingRecently, isSecureInput: IsSecureEventInputEnabled(),
+                                           waited: CACurrentMediaTime() - end) {
+            case .hide: kbd.hide(animated: true, manual: false)
+            case .wait: self.scheduleSessionHide(since: end)
+            case .keep: break
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
     }
 
     private func cancelPendingDebounces() {

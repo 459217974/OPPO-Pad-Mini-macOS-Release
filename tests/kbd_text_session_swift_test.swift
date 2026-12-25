@@ -38,6 +38,23 @@ struct TextSessionTest {
         dismissed.isDismissed = true
         check(OPDTextSession.action(for: .began, in: dismissed) == .none, "a dismissed keyboard stays away")
 
+        let first = NSObject(), second = NSObject()
+        var tracker = OPDTextSession.Tracker()
+        tracker.began(first)
+        check(tracker.ended(first), "the end of the only session counts")
+        check(!tracker.ended(first), "once")
+        tracker.began(first)
+        tracker.began(second)
+        check(!tracker.ended(first), "a late end of the previous session does not count")
+        check(tracker.ended(second), "the end of the present one does")
+
+        func step(_ typing: Bool, _ secure: Bool, _ waited: TimeInterval) -> OPDTextSession.HideStep {
+            OPDTextSession.hideStep(isTyping: typing, isSecureInput: secure, waited: waited)
+        }
+        check(step(false, false, 0.16) == .hide, "hides after the delay")
+        check(step(true, false, 0.16) == .wait && step(true, false, 5) == .wait, "waits for the typing to end")
+        check(step(false, true, 0.16) == .wait && step(false, true, 3) == .keep, "secure input that stays on keeps the keyboard")
+
         // The helper bundle and the code that finds it have to agree.
         guard CommandLine.arguments.count > 1,
               let info = NSDictionary(contentsOfFile: CommandLine.arguments[1]) else { fatalError("usage: test Info.plist") }

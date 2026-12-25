@@ -41,6 +41,34 @@ enum OPDTextSession {
         }
     }
 
+    /// Tells which end counts. The sessions of two apps belong to different processes, so the end of the
+    /// old one can arrive after the start of the new one.
+    struct Tracker {
+        private var active: ObjectIdentifier?
+
+        mutating func began(_ controller: AnyObject) {
+            active = ObjectIdentifier(controller)
+        }
+
+        /// False when another session has begun since.
+        mutating func ended(_ controller: AnyObject) -> Bool {
+            guard active == ObjectIdentifier(controller) else { return false }
+            active = nil
+            return true
+        }
+    }
+
+    enum HideStep {
+        case hide, wait, keep
+    }
+
+    /// The end of a session is reported once, so a hide that comes too early is put off, not dropped.
+    /// Secure input can stay on for long, for example in the password field the user went to.
+    static func hideStep(isTyping: Bool, isSecureInput: Bool, waited: TimeInterval) -> HideStep {
+        if isSecureInput { return waited < 2 ? .wait : .keep }
+        return isTyping ? .wait : .hide
+    }
+
     static func post(_ event: Event) {
         DistributedNotificationCenter.default().postNotificationName(
             notification, object: event.rawValue, userInfo: nil, deliverImmediately: true)
