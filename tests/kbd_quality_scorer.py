@@ -61,6 +61,7 @@ def main():
             "swiftc", "-O", "-parse-as-library",
             "-target", "arm64-apple-macos26.0", "-sdk", sdk,
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
+            str(KBD_DIR / "OPDKeyboardHID.swift"),
             str(KBD_DIR / "OPDKeyboardLayout.swift"),
             str(KBD_DIR / "OPDKeySoundEngine.swift"),
             str(KBD_DIR / "OPDTopBarView.swift"),
