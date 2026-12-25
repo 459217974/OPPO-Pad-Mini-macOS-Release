@@ -43,6 +43,7 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "scripts/prepare_esp_upgrade.py",
             "scripts/prepare_runtime_inputs.py",
             "board/opd2515/package/Opd2515TouchGesture.h",
+            "board/opd2515/package/Opd2515TouchProto.h",
             "board/opd2515/package/Opd2515KbdProto.h",
             "board/opd2515/package/Opd2515TelemetryProto.h",
             "board/opd2515/package/Opd2515IdleDisplayProto.h",
@@ -64,6 +65,7 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         (
             "tools/tablet/OPDUnlock",
             "board/opd2515/package/Opd2515TouchGesture.h",
+            "board/opd2515/package/Opd2515TouchProto.h",
             "board/opd2515/package/Opd2515IdleDisplayProto.h",
             "scripts/package_companions.sh",
         ),

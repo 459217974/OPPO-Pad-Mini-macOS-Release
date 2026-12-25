@@ -1242,6 +1242,12 @@ def gate_c_host_unit_test(
             ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
             ROOT / "board/opd2515/configs/unixnu.toml.template",
             ROOT / "releases/efi/unixnu.toml.template",
+            ROOT / "scripts/build_and_audit.sh",
+            ROOT / "board/opd2515/board.toml",
+            ROOT / "board/opd2515/package/KeyStoreProbe.cpp",
+            ROOT / "board/opd2515/package/Opd2515Ethernet.cpp",
+            ROOT / "board/opd2515/package/Opd2515BtService.cpp",
+            ROOT / "board/opd2515/package/Opd2515HwMon.cpp",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
@@ -1334,6 +1340,7 @@ def gate_c_host_unit_test(
             "scripts/package_companions.sh",
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
+            "scripts/prepare_esp_upgrade.py",
         ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
@@ -1370,6 +1377,13 @@ def gate_c_host_unit_test(
             if py_label in ("test_probe_suite", "test_verify_scenario"):
                 wpaths.extend(all_probe_steps)
                 wpaths.extend(all_probe_suites)
+            if py_label == "test_companion_freshness":
+                # The include-coverage check reads the kit sources and the board headers they include.
+                wpaths.extend(PKG_DIR.glob("*.h"))
+                wpaths.extend(
+                    p for p in (ROOT / "tools/tablet").rglob("*")
+                    if p.suffix in (".h", ".c", ".m", ".mm", ".swift")
+                )
             if py_label == "test_sysctl_eagain_audit":
                 wpaths.extend(_sysctl_sources(PKG_DIR))
             jobs.append(lambda l=py_label, tp=tpath, wp=wpaths: _run_workspace_unittest(l, tp, wp))

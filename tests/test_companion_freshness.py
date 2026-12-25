@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,26 @@ with (root / ".trust_log").open("a", encoding="utf-8") as f:
             h = hashlib.sha256(p.read_bytes()).hexdigest()
             lines.append(f"{h}  {archive_rel}\n")
         (self.repo / "releases/SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+
+    def test_kit_specs_cover_included_board_headers(self):
+        """Every board/opd2515/package header a kit's sources include, directly or not, is in its KIT_SPECS entry."""
+        include_re = re.compile(r'^\s*#\s*(?:include|import)\s*[<"]([^">]+)[">]', re.M)
+        pkg = ROOT / "board/opd2515/package"
+        for kit, _, deps in cf.KIT_SPECS:
+            pending = [
+                p for p in cf._iter_source_files(ROOT, deps)
+                if p.suffix in (".h", ".c", ".m", ".mm", ".swift")
+            ]
+            self.assertTrue(pending, f"{kit}: no sources found")
+            headers: set[str] = set()
+            while pending:
+                for inc in include_re.findall(pending.pop().read_text(encoding="utf-8", errors="replace")):
+                    header = pkg / Path(inc).name
+                    if header.is_file() and header.name not in headers:
+                        headers.add(header.name)
+                        pending.append(header)
+            missing = sorted(h for h in headers if f"board/opd2515/package/{h}" not in deps)
+            self.assertEqual(missing, [], f"{kit}: KIT_SPECS misses included board headers")
 
     def test_baseline_all_fresh(self):
         statuses = cf.check_companions(self.repo)

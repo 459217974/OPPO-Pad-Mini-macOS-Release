@@ -246,6 +246,7 @@ kernel_args = [
   "ca-triple-buffer=1",
   # Keep ca-free-wakeup off: AdrenoMetal's nextWakeupTime hook freezes refresh=1/vsync (8.33ms) at boot,
   # throttling non-120 Hz modes (60->49, 90->74, 144->120 fps); aligned with UniXNU-sheng 80f5551c.
+  # The cost is at 120 Hz, where the hook lets an update longer than one frame be followed at once instead of at the next VBL.
   "ci-mps=0",
   "ethernet=1",
   "offline-key-events=1",
