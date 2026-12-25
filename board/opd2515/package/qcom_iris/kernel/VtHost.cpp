@@ -75,10 +75,10 @@ volatile uint32_t vt_host_error_stage;
 // before the app can set a property. 0: the device streams from esta on, and the properties it takes only before that (profile,
 // level, frame rate, colours) stay as they were then. 1: it streams from the first frame on, with what the app set. 2: and the frame
 // rate and the colours are told again when they change; the firmware ends a session over a property it does not take.
-volatile uint32_t vt_host_encoder_props;
+volatile uint32_t vt_host_encoder_props = 1;
 // kern.opd2515.vt_size_change. A stream that changes its picture size or bit depth inside it, which VP9 and AV1 do at a key picture
 // without a word of the container's. 0: CAPTURE stays as it was set up and the device waits. 1: it is set up again (changeCapture).
-volatile uint32_t vt_host_size_change;
+volatile uint32_t vt_host_size_change = 1;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).

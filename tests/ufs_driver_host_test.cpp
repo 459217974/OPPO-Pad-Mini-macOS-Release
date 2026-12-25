@@ -532,12 +532,12 @@ void defaultsNeverReset() {
     start({});
     assert(sm8845_ufs_inject_reset(false) == -45 && sm8845_ufs_inject_reset(true) == -45);
     assert(put(0, 1, true) && put(1, 2, false) && sm8845_ufs_sync() == 0 && get(0) == 1 && onFlash(1) == 2);
-    // Large requests go out one command at a time.
+    // The pieces of a large request go out together, four at a time.
     std::vector<uint8_t> buf(256 * 4096, 0x5a);
     OpdUfsRun r[4];
     for (uint32_t i = 0; i < 4; ++i) r[i] = {kData + 1000 + 64 * i, 64, &buf[i * 64 * 4096]};
     g.peak = 0;
-    assert(sm8845_ufs_write_runs(r, 4, 1) == 0 && sm8845_ufs_read_runs(r, 4) == 0 && g.peak == 1);
+    assert(sm8845_ufs_write_runs(r, 4, 1) == 0 && sm8845_ufs_read_runs(r, 4) == 0 && g.peak == 4);
     hang(0x8a, kData + 5);
     const uint64_t t0 = sim_time_ns();
     assert(!put(5, 3, true));

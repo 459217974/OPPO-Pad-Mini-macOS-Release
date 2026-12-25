@@ -69,7 +69,7 @@ struct WifiNetState {
     uint32_t lastCleanedConnId = 0u;
     uint32_t powerSaveMode = 0u;
     uint64_t linkUpMs = 0u;
-    bool linkQualityOn = false;          // kern.opd2515.wifi_link_quality
+    bool linkQualityOn = true;           // kern.opd2515.wifi_link_quality
     int linkQuality = kLinkQualityUnknown; // what the network stack was told last
     uint32_t loggedGetBits[20] = {}; // tracks first-seen Apple80211 GET types 0..639
     uint32_t loggedSetBits[20] = {}; // tracks first-seen Apple80211 SET types 0..639

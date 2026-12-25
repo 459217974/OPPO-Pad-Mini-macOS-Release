@@ -10,7 +10,7 @@
 |---|---|---|
 | **SoC / 内存窗口** | SM8845P（`soc_id=727`，8-core Oryon），高位 RAM `0x9_8000_0000..0xB_0000_0000` | 低位保留区 `0xD4800000`（8 MiB UEFI UFS/DXE）与 `0xFC800000`（43 MiB `cont_splash_region`）必须留在 `owned_memory_outside_reserved` 中，**禁止**被 VM 回收 |
 | **APPS SMMU** | `apps-smmu@15000000` | **严禁向 `S2CR[0]` 写入 `0x10000`（`TYPE=BYPASS`）**，高通 SMMU 会将其转为 FAULT 导致 SoC 立即复位 |
-| **UFS 4.0 存储** | `CB0` + 高位 DDR 私有 `ownlist` + GIC SPI `265` | **严禁触碰 UEFI 遗留 `0xd48d9000` UTRL 区域**；UTRD 必须置 `DW0 bit 24 (UTP_REQ_DESC_INT_CMD)` 才会触发 `IS.UTRCS` 中断；写盘操作须遵循双系统分区护栏。`ufs-reset=1`（默认 0）：命令 30 秒（SYNC 60 秒）无应答时复位控制器并重发丢失的命令，缓存里可能有未落盘的写入时，Data 停写到重启，ESP 停写到 `esp_rw_lease` 关闭或过期后重新打开（之后要把文件重写一遍）；关闭自动休眠的 1 秒 NOP 超时不触发复位；`ufs-read-pipe` / `ufs-write-pipe`（1–4，默认 1）：一个大请求同时发出的命令数。串口 `ufs inject reset`、`ufs inject timeout` 只在 `ufs-reset=1` 时可用 |
+| **UFS 4.0 存储** | `CB0` + 高位 DDR 私有 `ownlist` + GIC SPI `265` | **严禁触碰 UEFI 遗留 `0xd48d9000` UTRL 区域**；UTRD 必须置 `DW0 bit 24 (UTP_REQ_DESC_INT_CMD)` 才会触发 `IS.UTRCS` 中断；写盘操作须遵循双系统分区护栏。`ufs-reset=1`（默认 0）：命令 30 秒（SYNC 60 秒）无应答时复位控制器并重发丢失的命令，缓存里可能有未落盘的写入时，Data 停写到重启，ESP 停写到 `esp_rw_lease` 关闭或过期后重新打开（之后要把文件重写一遍）；关闭自动休眠的 1 秒 NOP 超时不触发复位；`ufs-read-pipe` / `ufs-write-pipe`（1–4，默认 4）：一个大请求同时发出的命令数。串口 `ufs inject reset`、`ufs inject timeout` 只在 `ufs-reset=1` 时可用 |
 | **DPU13 显示** | `CB3`（`1680×2520 @ 120 Hz`，BOE XN254 OLED） | 零拷贝直出 + `vsync-fixed=1` + OLED DCS `0x28/0x10` ↔ `0x11/0x29` 息屏唤醒；修改或卸载外屏/DPU 路径必须先停帧 + AXI drain 再清 CB3 PTE |
 | **Adreno 829 GPU** | `gen80900` + GMU（`kgsl-smmu@3da0000`） | 17 档 DCVS（`195–1225 MHz`）+ `HFI FEATURE_CTRL(IFPC=9)` + `MINBW` 帧间 GX 断电；固件经 `board/opd2515/configs/gpu-firmware.pins` 校验 |
 | **温控 / 调频 / 休眠** | TSENS-v2（`0x0c229000..f000`，49 路），SCMI `0x13` FC（`dom0 set=0x19980118 get=0x17610120`，`dom1 set=0x1a980118 get=0x17610128`），RPMh `MC0@0x50000`/`SH0@0x50004`，PSCI OSI `C4=0x04`/`CL5=0x1000054`，PMIC-GLINK `op=0x300 prop=5` | **严禁写 SCMI RX `0x17610000` 或 64-bit RMW**（触发 `900e` Crashdump）；**严禁在无完整 ICC 投票时向 `MC0/SH0` 写入低带宽（`<16.5 GB/s`）**（会导致 UFS/APFS 哈希不匹配）；新增深度休眠/激进调频特性首轮验证默认 OFF，先串口热开关验稳 |
@@ -58,7 +58,7 @@ sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时�
 sudo sysctl machdep.opd_slide_run=1            # 16 KiB 链接页缺的部分一次读完（0 逐页读，默认）；启动参数为 opd_slide_run=1
 sudo sysctl -w kern.opd2515.bt_le_reset=1      # 蓝牙芯片拒绝全部旧式低功耗命令时复位蓝牙（0 只计数，默认），10 分钟内最多 3 次；启动参数 bt_le_reset=1
                                                # 计数在串口 bt status 的 leRefused(hits=)；复位时已连接的蓝牙设备会断开一次
-sudo sysctl -w kern.opd2515.wifi_link_quality=1 # 把 en0 的信号档位（好/差/很弱/断开）报给系统（0 不报，默认）；用 ifconfig -v en0 查看
+sudo sysctl -w kern.opd2515.wifi_link_quality=0 # 不把 en0 的信号档位（好/差/很弱/断开）报给系统（默认 1，上报）；用 ifconfig -v en0 查看
 sudo sysctl -w kern.opd2515.usbnet_lazy=1      # USB 网卡 en1 空闲时少查收包：1 秒无流量后 16 ms 一次，没有连接时 100 ms（0 为 4 / 20 ms，默认）
                                                # 停顿后的第一个包最多晚 12 ms；串口 usbnet 显示当前间隔和累计次数
 sudo sysctl -w kern.opd2515.charge_rescue=1    # 快充线程 10 秒没有动静时，由电池驱动停掉快充、恢复普通充电，之后到重启前不再快充
@@ -176,22 +176,22 @@ sudo sysctl -w kern.opd2515.gpu_lazy_mb=1    # 1 MiB 及以上的缓冲推迟分
 - 提交时内存不够，应用会收到设备丢失，而不是创建管线失败。
 - 尚未在真机验证。
 
-### 5. 视频编码采用应用的设置（默认关闭，需要 `sudo`）
+### 5. 视频编码采用应用的设置（默认为 1，需要 `sudo`）
 ```bash
-sudo sysctl -w kern.opd2515.vt_enc_props=1    # 0 关闭；1 收到第一帧才启动编码；2 再加上编码途中更新；重启平板后回到关闭
+sudo sysctl -w kern.opd2515.vt_enc_props=0    # 0 关闭；1 收到第一帧才启动编码；2 再加上编码途中更新；重启平板后回到 1
 ```
 - VideoToolbox 在创建编码会话时就让驱动启动，这时应用还没来得及设置属性。固件只在启动前接受的几项（档次、级别、帧率、颜色）因此一直是默认值，帧率固定按 30 算：60 帧的视频每帧分到两份码率，文件接近要求的两倍大；文件里没有颜色说明，HDR 录像会按普通颜色播放。
 - 设为 1：设备在创建时准备好，收到第一帧才启动，启动前把应用的设置告诉固件。启动失败时应用在第一帧收到错误，而不是在创建时。文件和格式描述会写上应用给的色域、传输函数和矩阵；全范围（`420f`）画面直接编码并标明，不再先转成 `420v`。
 - 设为 2：另外按每帧的时间戳实测帧率，变化超过 1/32 就在编码途中告诉固件，应用没给或给错帧率时码率才准。`RealTime` 会话不会低于应用给出的帧率。途中改颜色也会生效，并从一个关键帧开始。固件遇到不接受的属性会结束整个会话，发送失败时串口 `video status` 的失败阶段为 100（帧率）或 101（颜色）。
-- 只影响之后新建的编码会话。两档都尚未在真机验证，先试 1，正常后再试 2。
+- 只影响之后新建的编码会话。真机上 1 导出的 HEVC 和 H.264 文件带有 bt709 颜色说明，帧数完整；2 尚未在真机验证途中更新。
 
-### 6. 播放中途换分辨率的视频（默认关闭，需要 `sudo`）
+### 6. 播放中途换分辨率的视频（默认打开，需要 `sudo`）
 ```bash
-sudo sysctl -w kern.opd2515.vt_size_change=1    # 0 关闭；1 画面大小或位深变化时重新准备解码缓冲；重启平板后回到关闭
+sudo sysctl -w kern.opd2515.vt_size_change=0    # 0 关闭；1 画面大小或位深变化时重新准备解码缓冲；重启平板后回到 1
 ```
-- VP9 和 AV1 视频可以在关键帧直接换画面大小，文件或网页不会另外通知。关闭时解码器停在换大小的地方：AV1 要等无应答处理重建会话后才从下一个关键帧继续，VP9 不再出画面。
+- VP9 和 AV1 视频可以在关键帧直接换画面大小，文件或网页不会另外通知。关闭时解码器停在换大小的地方：AV1 要等无应答处理重建会话后才从下一个关键帧继续，VP9 不再出画面，Safari 重新打开前也播不了别的 VP9 视频。
 - 设为 1：先把旧大小的画面全部交出，再停下输出、归还旧缓冲、按新大小准备，并让播放器一方建立新的像素缓冲。固件不接受时放掉这个解码会话，从下一个关键帧重新开始，串口 `video status` 的失败阶段为 103（停止输出）、104（归还缓冲）或 105（重新准备）。
-- 开关对正在播放的视频也生效，从下一次换大小开始；已经停在换大小处的视频要重新打开。尚未在真机验证。
+- 开关对正在播放的视频也生效，从下一次换大小开始；已经停在换大小处的视频要重新打开。
 ### 7. 调频与省电开关（默认关闭）
 
 - **启动参数 `opd-gov-early=1`**：CPU 调频和温控在驱动启动后第 6 秒一起开始，不等到第 75 秒；大于 6000 的值按毫秒计。只在 `opd-stage7` 打开时有效，显卡调频、空闲休眠和内存自动档仍在第 75 秒开始。那时固件有任何一条请求没有答全就不启动，第 75 秒从头再问一遍。串口打印启动前两组核心的实际频率：`[s7] early gov on at 6000 ms, clocks before …`。

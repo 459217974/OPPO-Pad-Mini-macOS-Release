@@ -1,4 +1,4 @@
-# Several UFS commands in flight for one large request (boot arguments ufs-read-pipe and ufs-write-pipe, 1 to 4, default 1).
+# Several UFS commands in flight for one large request (boot arguments ufs-read-pipe and ufs-write-pipe, 1 to 4, default 4).
 #
 # - With 1, sm8845_ufs_read_runs() and sm8845_ufs_write_runs() are loops over the single-run functions, one command at a time.
 # - A request sends its next command as soon as fewer than the allowed number are in flight. Each has its own slot, bounce buffer
@@ -160,7 +160,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
   *     to guarantee zero 64-byte cache-line false sharing across adjacent 32B UTRDs.
   *   - Each slot (0..g_qd-1) owns a dedicated 4 KiB UCD page and 256 KiB data buffer.
   *   - Boot-arg guardrails: ufs-qd=1..32 (default 16), ufs-irq=0|1 (default 1).
-+ *   - ufs-read-pipe=1..4, ufs-write-pipe=1..4 (default 1): commands that one large request may have in flight.
++ *   - ufs-read-pipe=1..4, ufs-write-pipe=1..4 (default 4): commands that one large request may have in flight.
   *   - ufs-reset=0|1 (default 0): a controller that stops answering is reset and the commands it lost are sent again.
   */
  #include <kern/clock.h>
@@ -178,8 +178,8 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  static struct ufs_slot_res g_slots[OPD_UFS_MAX_SLOTS];
  static OpdUfsQueueState g_q;
  static uint32_t g_qd = 16u;
-+static uint32_t g_read_pipe = 1u;
-+static uint32_t g_write_pipe = 1u;
++static uint32_t g_read_pipe = 4u;
++static uint32_t g_write_pipe = 4u;
  static volatile uint32_t g_irq_enabled;
  static uint64_t g_irq_count;
  static uint32_t g_dline = 64;
