@@ -32,17 +32,18 @@ final class OPDUpdaterDaemonClient {
 
     static func sendStreaming(
         _ payload: [String: Any],
+        to path: String = sockPath,
         timeoutSec: Int = 300,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
-    ) -> Data? {
+    ) -> OPDUpdateServiceReply {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
               var jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return nil
+            return .unreachable
         }
         jsonStr.append("\n")
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        if fd < 0 { return nil }
+        if fd < 0 { return .unreachable }
         defer { Darwin.close(fd) }
 
         var one: Int32 = 1
@@ -53,9 +54,9 @@ final class OPDUpdaterDaemonClient {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = sockPath.utf8CString
+        let pathBytes = path.utf8CString
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        if pathBytes.count > maxLen { return nil }
+        if pathBytes.count > maxLen { return .unreachable }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
                 for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
@@ -67,7 +68,7 @@ final class OPDUpdaterDaemonClient {
                 Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        if rc != 0 { return nil }
+        if rc != 0 { return .unreachable }
 
         let sendBytes = Array(jsonStr.utf8)
         var off = 0
@@ -75,18 +76,23 @@ final class OPDUpdaterDaemonClient {
             let w = sendBytes.withUnsafeBytes { raw in
                 Darwin.write(fd, raw.baseAddress!.advanced(by: off), sendBytes.count - off)
             }
-            if w <= 0 { return nil }
+            if w <= 0 { return w < 0 && errno == EAGAIN ? .timedOut : .unreachable }
             off += w
         }
 
         var lineBuf = Data()
         var finalLine: Data? = nil
+        var timedOut = false
         var chunk = [UInt8](repeating: 0, count: 4096)
         let decoder = JSONDecoder()
 
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 {
+                timedOut = n < 0 && errno == EAGAIN
+                break
+            }
             lineBuf.append(chunk, count: n)
             while let nl = lineBuf.firstIndex(of: UInt8(ascii: "\n")) {
                 let line = Data(lineBuf[..<nl])
@@ -99,10 +105,11 @@ final class OPDUpdaterDaemonClient {
                 }
             }
         }
-        if finalLine == nil && !lineBuf.isEmpty {
+        if !timedOut && finalLine == nil && !lineBuf.isEmpty {
             finalLine = lineBuf
         }
-        return finalLine
+        if let finalLine { return .answer(finalLine) }
+        return timedOut ? .timedOut : .unreachable
     }
 
     static func runCLI(_ args: [String]) -> Data? {
@@ -137,7 +144,11 @@ final class OPDUpdateStore: ObservableObject {
     @Published var service: OPDUpdateServiceState = .unknown
     @Published var checkResult: OPDCheckResult? = nil
     @Published var localPackagePath: String? = nil
-    @Published var phase: OPDUpdatePhase = .idle
+    @Published var phase: OPDUpdatePhase = .idle {
+        didSet {
+            if oldValue.isBusy && !phase.isBusy { refreshStatus() }
+        }
+    }
     @Published var lastCheckedAt: Date? = nil
     @Published var infoMessage: String? = nil
 
@@ -154,23 +165,39 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
 
+    private var refreshing = false
+    private var refreshAgain = false
+
+    /// While an operation of this page runs, the service is known to work and cannot answer; its end asks again.
     func refreshStatus() {
+        guard !phase.isBusy else { return }
+        if refreshing {
+            refreshAgain = true
+            return
+        }
+        refreshing = true
         Task.detached(priority: .userInitiated) {
-            let answer = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 15)
-            let service = OPDUpdateServiceState.of(answered: answer != nil,
-                                                   filesInstalled: OPDUpdaterDaemonClient.isDaemonInstalled())
-            let data = answer ?? OPDUpdaterDaemonClient.runCLI(["status", "--json"])
+            let reply = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 15)
+            let service = OPDUpdateServiceState.of(reply, filesInstalled: OPDUpdaterDaemonClient.isDaemonInstalled())
+            let data = reply.data ?? OPDUpdaterDaemonClient.runCLI(["status", "--json"])
             var st = data
                 .flatMap { try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: $0) }
                 .flatMap { $0.ok ? $0.data : nil }
             // The command line tool only looks whether the socket exists, and that outlives the service.
-            if answer == nil { st?.daemonReachable = false }
+            if reply.data == nil { st?.daemonReachable = false }
             await MainActor.run { [st] in
                 self.service = service
-                if let st {
+                if service == .busy && self.status.daemonReachable {
+                    // What the service said last is still the best there is.
+                } else if let st {
                     self.status = st
-                } else if answer == nil {
+                } else if reply.data == nil {
                     self.status.daemonReachable = false
+                }
+                self.refreshing = false
+                if self.refreshAgain {
+                    self.refreshAgain = false
+                    self.refreshStatus()
                 }
             }
         }
@@ -183,18 +210,18 @@ final class OPDUpdateStore: ObservableObject {
         infoMessage = nil
         phase = .checking
         let ch = channel.rawValue
-        let daemonUpToDate = status.daemonReachable &&
+        let daemonUpToDate = service != .busy && status.daemonReachable &&
             OPDSemVer.compare(status.updaterVersion, OPDUpdaterConstants.updaterVersion) >= 0
 
         Task.detached(priority: .userInitiated) {
             let data: Data?
             if daemonUpToDate {
-                data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45)
+                data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45).data
                     ?? OPDUpdaterDaemonClient.runCLI(["check", "--channel", ch, "--json"])
             } else {
                 // Outdated daemon (e.g. v1.0.0) cannot parse schema v2 manifests; use bundled v2.0.0 CLI for read-only check.
                 data = OPDUpdaterDaemonClient.runCLI(["check", "--channel", ch, "--json"])
-                    ?? OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45)
+                    ?? OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "channel": ch], timeoutSec: 45).data
             }
             await self.handleCheckResponse(data, online: true)
         }
@@ -208,7 +235,7 @@ final class OPDUpdateStore: ObservableObject {
             return
         }
         infoMessage = nil
-        let upgrade = service == .running
+        let upgrade = !service.isMissing
         let verb = upgrade ? "升级" : "安装"
         phase = .staging(stage: upgrade ? "daemon" : "daemon-install", message: "正在\(verb)后台更新服务 opd-updaterd…", fraction: 0.3, bytesDone: 0, bytesTotal: 0)
         let appPath = Bundle.main.bundlePath
@@ -218,6 +245,13 @@ final class OPDUpdateStore: ObservableObject {
         let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
 
         Task.detached(priority: .userInitiated) {
+            // Installing restarts the service, which would cut off a write to the next slot.
+            if OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 5) == .timedOut {
+                await MainActor.run {
+                    self.phase = .error("后台更新服务正在处理其他任务，现在\(verb)会打断它。请等它完成后再试。")
+                }
+                return
+            }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             proc.arguments = ["-e", appleScript]
@@ -232,7 +266,7 @@ final class OPDUpdateStore: ObservableObject {
                     var answered = false
                     for _ in 0..<10 where !answered {
                         try? await Task.sleep(nanoseconds: 500_000_000)
-                        answered = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 5) != nil
+                        answered = OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], timeoutSec: 5).data != nil
                     }
                     await MainActor.run { [answered] in
                         if answered {
@@ -241,7 +275,6 @@ final class OPDUpdateStore: ObservableObject {
                         } else {
                             self.phase = .error("后台更新服务已\(verb)，但没有响应。请重启平板后再打开这里。")
                         }
-                        self.refreshStatus()
                     }
                 } else {
                     let errStr = String(data: errData, encoding: .utf8) ?? ""
@@ -275,7 +308,7 @@ final class OPDUpdateStore: ObservableObject {
         let path = url.path
 
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "localPath": path], timeoutSec: 90)
+            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "check", "localPath": path], timeoutSec: 90).data
                 ?? OPDUpdaterDaemonClient.runCLI(["check", "--local", path, "--json"])
             await self.handleCheckResponse(data, online: false)
         }
@@ -341,7 +374,7 @@ final class OPDUpdateStore: ObservableObject {
         let isOssOnlyNoKernel = ossOnly || (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
 
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 1200) { ev in
+            let reply = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 1200) { ev in
                 Task { @MainActor in
                     guard case .staging = self.phase else { return }
                     self.phase = .staging(
@@ -353,9 +386,9 @@ final class OPDUpdateStore: ObservableObject {
                     )
                 }
             }
-            guard let data else {
+            guard let data = reply.data else {
                 await MainActor.run {
-                    self.phase = .error("后台服务 opd-updaterd 未响应（写入 p17 需通过 root 守护进程）")
+                    self.phase = .error(OPDUpdateUIStateMachine.noAnswerText(reply))
                 }
                 return
             }
@@ -388,10 +421,10 @@ final class OPDUpdateStore: ObservableObject {
         phase = .promoting
         infoMessage = nil
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "promote-stable"], timeoutSec: 180)
+            let reply = OPDUpdaterDaemonClient.sendStreaming(["cmd": "promote-stable"], timeoutSec: 180)
             await MainActor.run {
-                guard let data else {
-                    self.phase = .error("后台服务 opd-updaterd 未响应")
+                guard let data = reply.data else {
+                    self.phase = .error(OPDUpdateUIStateMachine.noAnswerText(reply))
                     return
                 }
                 if let env = try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: data),
@@ -413,10 +446,10 @@ final class OPDUpdateStore: ObservableObject {
         phase = .rollingBack
         infoMessage = nil
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "rollback"], timeoutSec: 60)
+            let reply = OPDUpdaterDaemonClient.sendStreaming(["cmd": "rollback"], timeoutSec: 60)
             await MainActor.run {
-                guard let data else {
-                    self.phase = .error("后台服务 opd-updaterd 未响应")
+                guard let data = reply.data else {
+                    self.phase = .error(OPDUpdateUIStateMachine.noAnswerText(reply))
                     return
                 }
                 if let env = try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: data),
@@ -436,10 +469,14 @@ final class OPDUpdateStore: ObservableObject {
     func rebootNow() {
         guard !phase.isBusy else { return }
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "reboot"], timeoutSec: 10)
-            let reply = data.flatMap { try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: $0) }
+            let answer = OPDUpdaterDaemonClient.sendStreaming(["cmd": "reboot"], timeoutSec: 10)
+            let reply = answer.data.flatMap { try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: $0) }
             if reply?.ok == true { return }
             await MainActor.run {
+                if answer == .timedOut {
+                    self.infoMessage = "后台更新服务正在处理其他任务，完成后会自动重启。"
+                    return
+                }
                 self.phase = .error("重启失败：\(reply?.detail ?? reply?.error ?? "后台服务 opd-updaterd 未响应")。可从苹果菜单重新启动。")
             }
         }

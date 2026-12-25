@@ -2,6 +2,7 @@
 // Gate C pure Swift unit test for OPDTouchControl "系统更新" UI state machine
 // (`OPDUpdateStateCore.swift` + `OPDUpdaterCore.swift`).
 
+import Darwin
 import Foundation
 
 private func expect(_ cond: @autoclosure () -> Bool, _ msg: String) {
@@ -178,17 +179,58 @@ private func testNothingPublishedYet() {
 }
 
 private func testUpdateServiceInstall() {
-    expect(OPDUpdateServiceState.of(answered: true, filesInstalled: false) == .running, "an answer means that it runs")
-    expect(OPDUpdateServiceState.of(answered: false, filesInstalled: true) == .notResponding, "installed but silent")
-    expect(OPDUpdateServiceState.of(answered: false, filesInstalled: false) == .notInstalled, "not installed")
+    expect(OPDUpdateServiceState.of(.answer(Data()), filesInstalled: false) == .running, "an answer means that it runs")
+    expect(OPDUpdateServiceState.of(.unreachable, filesInstalled: true) == .notResponding, "installed but silent")
+    expect(OPDUpdateServiceState.of(.unreachable, filesInstalled: false) == .notInstalled, "not installed")
+    expect(OPDUpdateServiceState.of(.timedOut, filesInstalled: true) == .busy, "a service at work is not broken")
+    expect(!OPDUpdateServiceState.busy.isMissing && !OPDUpdateServiceState.busy.takesWrites, "no second write meanwhile")
+    expect(OPDUpdateServiceState.running.takesWrites && !OPDUpdateServiceState.notInstalled.takesWrites, "writes need it")
+    expect(OPDUpdateUIStateMachine.noAnswerText(.timedOut).contains("不要重启"), "it can still be writing")
 
     func banners(_ service: OPDUpdateServiceState) -> [OPDUpdateBanner] {
         OPDUpdateUIStateMachine.deriveSnapshot(status: OPDUpdaterStatus(), checkResult: nil, phase: .idle, service: service).banners
     }
     expect(banners(.notInstalled) == [.serviceMissing(installed: false)], "offers to install the service")
     expect(banners(.notResponding) == [.serviceMissing(installed: true)], "offers to install it again")
+    expect(banners(.busy).isEmpty, "a service at work is not to be installed again")
     expect(banners(.running).isEmpty && banners(.unknown).isEmpty, "no offer while it runs or before the first answer")
     expect(OPDUpdateUIStateMachine.progressTitle(stage: "daemon-install").contains("安装"), "installing is not called upgrading")
+}
+
+/// The client against a socket in a temporary directory.
+private func testServiceReplies() {
+    let path = NSTemporaryDirectory() + "opdupd-\(getpid()).sock"
+    unlink(path)
+    defer { unlink(path) }
+    func ask() -> OPDUpdateServiceReply { OPDUpdaterDaemonClient.sendStreaming(["cmd": "status"], to: path, timeoutSec: 1) }
+    expect(ask() == .unreachable, "no socket")
+
+    let server = socket(AF_UNIX, SOCK_STREAM, 0)
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: path.utf8) }
+    let bound = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(server, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    expect(bound == 0 && listen(server, 4) == 0, "test socket")
+    expect(ask() == .timedOut, "takes the request, but is busy")
+    close(accept(server, nil, nil))
+
+    func answer(_ text: String) {
+        Thread.detachNewThread {
+            let fd = accept(server, nil, nil)
+            var buf = [UInt8](repeating: 0, count: 256)
+            _ = read(fd, &buf, buf.count)
+            _ = write(fd, text, text.utf8.count)
+            close(fd)
+        }
+    }
+    answer("{\"ok\":true}\n")
+    expect(ask() == .answer(Data("{\"ok\":true}".utf8)), "answers")
+    answer("")
+    expect(ask() == .unreachable, "stopped before it answered")
+    close(server)
+    expect(ask() == .unreachable, "the socket outlives the service")
 }
 
 private func testRebootPrompt() {
@@ -205,7 +247,8 @@ struct UpdateUIStateSwiftTestMain {
         testLocalDropFilteringAndFormatting()
         testNothingPublishedYet()
         testUpdateServiceInstall()
+        testServiceReplies()
         testRebootPrompt()
-        print("PASS: update_ui_state_swift_test (6/6 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet, service install, reboot prompt 100% GREEN)")
+        print("PASS: update_ui_state_swift_test (7/7 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet, service install, service replies, reboot prompt 100% GREEN)")
     }
 }

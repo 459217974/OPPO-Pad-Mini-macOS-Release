@@ -29,25 +29,48 @@ public enum OPDUpdatePhase: Equatable, Sendable {
     }
 }
 
+/// What came back for one request to opd-updaterd.
+public enum OPDUpdateServiceReply: Equatable, Sendable {
+    case answer(Data)
+    /// It took the request but has not answered in time. It works on one request at a time, so it is still on another one.
+    case timedOut
+    /// Nothing takes requests, or the connection ended without an answer.
+    case unreachable
+
+    public var data: Data? {
+        if case .answer(let data) = self { return data }
+        return nil
+    }
+}
+
 /// The root service that writes updates. Without it the page can only look for them.
 public enum OPDUpdateServiceState: Equatable, Sendable {
     case unknown
     case running
+    /// It runs, but is working on another request.
+    case busy
     /// Its files are in place, but it does not answer.
     case notResponding
     case notInstalled
 
-    public static func of(answered: Bool, filesInstalled: Bool) -> OPDUpdateServiceState {
-        if answered { return .running }
-        return filesInstalled ? .notResponding : .notInstalled
+    public static func of(_ reply: OPDUpdateServiceReply, filesInstalled: Bool) -> OPDUpdateServiceState {
+        switch reply {
+        case .answer: return .running
+        case .timedOut: return .busy
+        case .unreachable: return filesInstalled ? .notResponding : .notInstalled
+        }
     }
 
     public var isMissing: Bool { self == .notResponding || self == .notInstalled }
+
+    /// A write sent to a busy service would start on its own once the other request is done.
+    public var takesWrites: Bool { !isMissing && self != .busy }
 
     public var text: String {
         switch self {
         case .unknown: return "正在连接…"
         case .running: return "opd-updaterd 在线（免密签名校验）"
+        case .busy: return "opd-updaterd 正在处理其他任务"
         case .notResponding: return "已安装，没有响应（只能检查更新）"
         case .notInstalled: return "没有安装（只能检查更新）"
         }
@@ -151,6 +174,13 @@ public enum OPDUpdateUIStateMachine {
         case "daemon-install": return "正在安装后台更新服务"
         default: return "正在写入 next 槽位"
         }
+    }
+
+    /// The error for an operation of the service that ended without an answer.
+    public static func noAnswerText(_ reply: OPDUpdateServiceReply) -> String {
+        reply == .timedOut
+            ? "很久没有收到结果，后台可能还在进行。请先不要重启平板，稍后再回到这一页查看。"
+            : "后台服务 opd-updaterd 未响应，可能没有完成。"
     }
 
     public static func rebootPrompt(release: String?) -> (title: String, detail: String) {

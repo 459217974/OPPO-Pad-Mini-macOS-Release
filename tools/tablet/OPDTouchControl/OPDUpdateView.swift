@@ -223,7 +223,7 @@ struct OPDUpdateView: View {
                                 Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || updateStore.service.isMissing)
+                            .disabled(updateStore.phase.isBusy || !updateStore.service.takesWrites)
                         } else if case .rebootToTryCanary(let rel) = snap.primaryAction {
                             Button {
                                 confirmAndReboot(release: rel)
@@ -244,7 +244,7 @@ struct OPDUpdateView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || updateStore.service.isMissing)
+                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.service.takesWrites)
                         }
                         Spacer()
                     }
