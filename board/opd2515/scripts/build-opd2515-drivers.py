@@ -424,6 +424,8 @@ nld_patches = [
         'extern bool opd2515_dpu_flushed(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
+        'extern uint32_t opd2515_dpu_get_panel_fps(void);\n'
+        'extern uint32_t opd2515_dpu_fps_epoch(void);\n'
         'extern int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);\n'
         'extern void opd2515_dpu_vblank_arm(bool enable);\n'
         'extern bool opd2515_dpu_vblank_teardown(void);\n'
@@ -1150,7 +1152,17 @@ nld_patches = [
         '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||\n'
         '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;\n'
         '            } else if(!putNumber(attributes,"MaxHorizontalImageSize",opd2515_disp::kPanelWidthCm) ||\n'
-        '                      !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;',
+        '                      !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;\n'
+        '            // Experiment, boot-arg dpu-vrr=1: QuartzCore then adds a variable-rate variant of every mode above the minimum.\n'
+        '            // It reads the rates as 16.16 fixed point. The panel itself still runs at one of its four fixed rates.\n'
+        '            unsigned vrrArg=0;\n'
+        '            if(!dpout)PE_parse_boot_argn("dpu-vrr",&vrrArg,sizeof(vrrArg));\n'
+        '            if(vrrArg==1) {\n'
+        '                if(!attributes->setObject("SupportsVariableRefreshRate",kOSBooleanTrue) ||\n'
+        '                   !putNumber(attributes,"MinimumVariableRefreshRate",60u<<16) ||\n'
+        '                   !putNumber(attributes,"MaximumVariableRefreshRate",144u<<16))break;\n'
+        '                __atomic_store_n(&opd2515_ui_vrr_en,2u,__ATOMIC_RELEASE);\n'
+        '            }',
     ),
     (
         '        uint32_t widthMm=0,heightMm=0;\n'
@@ -1198,7 +1210,30 @@ nld_patches = [
         '        if(now>=due)return false;\n'
         '        if(!idlePaceArmed){idlePaceArmed=true;idlePaceTimer->wakeAtTime(due);}\n'
         '        return true;\n'
+        '    }\n'
+        '    // Flushes clear on the panel pulse. Its period is longer than vsyncInterval while automatic refresh keeps the panel\n'
+        '    // below the chosen mode, and its phase is unknown after every switch.\n'
+        '    uint32_t panelEpoch=0;\n'
+        '    uint64_t panelInterval() {\n'
+        '        if(dpout)return vsyncInterval;\n'
+        '        const uint32_t epoch=opd2515_dpu_fps_epoch(),hz=opd2515_dpu_get_panel_fps();\n'
+        '        if(epoch!=panelEpoch){panelEpoch=epoch;vsyncPllAnchor=0;periodEst.spanCount=0;lastConfirmedLatchAbs=0;}\n'
+        '        if(!vsyncInterval || !hz || hz>=vsyncHz)return vsyncInterval;\n'
+        '        uint64_t period=0;nanoseconds_to_absolutetime(1000000000ull/hz,&period);return period;\n'
+        '    }\n'
+        '    // Every pulse of the panel falls on the vsync grid, so its phase can steer the vsync timer.\n'
+        '    bool panelOnVsyncGrid() const {\n'
+        '        const uint32_t hz=dpout?vsyncHz:opd2515_dpu_get_panel_fps();\n'
+        '        return hz && vsyncHz%hz==0;\n'
         '    }',
+    ),
+    (
+        '        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};',
+        '        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,panelInterval(),latchLeadAbs,latchPollAbs};',
+    ),
+    (
+        '        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&',
+        '        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor && panelOnVsyncGrid() &&',
     ),
     (
         '        if(presentNotDue(next))return;',
@@ -1370,7 +1405,11 @@ nld_patches = [
         '        const uint64_t interval=(1ull<<32)/hz;\n'
         '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
         '        words[0]=interval;words[1]=machTime;\n'
-        '        if(fixed || dpout || (locked==1 && vrr==0u)){words[2]=interval;words[3]=machTime;}',
+        '        if(fixed || dpout || (locked==1 && vrr==0u)){words[2]=interval;words[3]=machTime;}\n'
+        '        else if(vrr==2u) {\n'
+        '            const uint64_t slowest=(1ull<<32)/60;\n'
+        '            words[2]=slowest;words[3]=0;nanoseconds_to_absolutetime(slowest*1000000000ull>>32,&words[3]);\n'
+        '        }',
     ),
     (
         '        native_legacy_vsync_observed(5,hz);',
@@ -1986,10 +2025,15 @@ nld_patches = [
         '        }\n'
         '        const auto *spec=opd2515_disp::findModeByTimingId(timingID);\n'
         '        if(colorID!=kDisplayColorID || !spec)return kIOReturnBadArgument;\n'
+        '        const bool change=spec->hz != vsyncHz;\n'
+        '        // On failure the panel, the vsync timer and the published mode all stay at the previous rate.\n'
+        '        if(change && !opd2515_dpu_set_fps(spec->hz)) {\n'
+        '            IOLog("OPD2515-DISP: setDigitalOutMode timingID=%u: the panel did not switch to %u Hz\\n",timingID,spec->hz);\n'
+        '            return kIOReturnIOError;\n'
+        '        }\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
         '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
-        '        if(spec->hz != vsyncHz) {\n'
-        '            (void)opd2515_dpu_set_fps(spec->hz);\n'
+        '        if(change) {\n'
         '            vsyncHz=spec->hz;\n'
         '            nanoseconds_to_absolutetime(1000000000ull/spec->hz,&vsyncInterval);\n'
         '            if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;\n'

@@ -39,6 +39,8 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 ### 2. macOS SSH 内核热控 `sysctl`（无需 `sudo`）
 ```bash
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
+sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
+sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)

@@ -50,6 +50,7 @@ extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 extern void opd2515_speakers_set_display_rotation(uint32_t rot);
 extern int  opd2515_buttons_is_screen_off(void);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
+extern void opd2515_dpu_refresh_activity(void);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
 uint32_t opd2515_idle_sleep_get_mode(void);
@@ -546,6 +547,7 @@ public:
         }
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         opd2515_gov_wake_on_input(now);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
@@ -582,6 +584,7 @@ public:
         uint64_t now = mach_absolute_time(), ns = 0ULL;
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kMouseReportLen)));
     }
@@ -595,6 +598,7 @@ public:
         uint64_t now = mach_absolute_time(), ns = 0ULL;
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)));
     }
@@ -614,6 +618,7 @@ public:
         };
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kKbdReportLen)));
         __atomic_store_n(&opd2515_ui_hid_abs, mach_absolute_time(), __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
     }
 
     void sendKeyReport6(uint8_t mods, const uint8_t keys[opd2515_kbd::kKbdMaxKeys]) {
@@ -626,6 +631,7 @@ public:
         uint64_t now = mach_absolute_time(), ns = 0ULL;
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kKbdReportLen)));
     }
@@ -646,6 +652,7 @@ public:
         uint64_t ns = 0ULL;
         absolutetime_to_nanoseconds(captureAbs ? captureAbs : now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         uint8_t buf[kStylusReportLen];
         memcpy(buf, report, kStylusReportLen);
@@ -1083,6 +1090,7 @@ static IOReturn handleKbdInjectSetReport(IOMemoryDescriptor *report) {
                 __atomic_store_n(&gBeforePingAbs, opd2515_ui_driver_input_abs(), __ATOMIC_RELEASE);
                 __atomic_store_n(&gPingAbs, now, __ATOMIC_RELEASE);
                 __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+                opd2515_dpu_refresh_activity();
                 opd2515_gov_wake_on_input(now);
             }
             return kIOReturnSuccess;
@@ -1799,6 +1807,7 @@ void dispatchTouchSink(void *) {
         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
         __atomic_store_n(&opd2515_ui_touch_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, nowNs / 1000ULL, __ATOMIC_RELEASE);
         opd2515_gov_wake_on_input(now);
         static uint64_t lastTouchPmAbs = 0;
@@ -2592,6 +2601,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
     if (inRange) {
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_touch_abs, now, __ATOMIC_RELEASE);
+        opd2515_dpu_refresh_activity();
         opd2515_gov_wake_on_input(now);
         static uint64_t lastPenPmAbs = 0ULL;
         uint64_t dtNs = 0ULL;

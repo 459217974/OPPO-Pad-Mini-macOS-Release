@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
+#include "../board/opd2515/package/Opd2515RefreshPolicy.h"
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
 #include "idle_display_cases.h"
@@ -501,7 +502,179 @@ static void test_dpu_vblank_irq_state_machine() {
     assert(shouldReleaseWedgedSwap(true, false));
 }
 
+// ---------------------------------------------------------------------------
+// Automatic refresh rate
+// ---------------------------------------------------------------------------
+namespace rr = opd2515_refresh;
+
+static rr::Inputs refreshAt(uint64_t ms, uint64_t inputMs, uint64_t framesMs, uint32_t selected, uint32_t panel) {
+    rr::Inputs in = {};
+    in.nowNs = ms * rr::kMs;
+    in.inputNs = inputMs * rr::kMs;
+    in.framesNs = framesMs * rr::kMs;
+    in.selectedHz = selected;
+    in.panelHz = panel;
+    return in;
+}
+
+static void testRefreshDecisions() {
+    rr::Policy p;
+    assert(p.mode == rr::kModeOff); // off unless the setting is written
+    assert(rr::decide(p, refreshAt(100000, 1, 1, 120, 120)).action == rr::Action::None);
+    assert(rr::decide(p, refreshAt(100000, 1, 1, 120, 120)).wakeNs == 0u); // no timer while off
+
+    p.mode = rr::kModeOn;
+    // Active: wait exactly until one second after the latest input or frame.
+    rr::Decision d = rr::decide(p, refreshAt(5000, 4700, 4900, 120, 120));
+    assert(d.action == rr::Action::None && d.wakeNs == 5900u * rr::kMs);
+    assert(rr::decide(p, refreshAt(5900, 4700, 4900, 120, 120)).action == rr::Action::Drop);
+    for (uint32_t hz : {90u, 120u, 144u}) assert(rr::decide(p, refreshAt(9000, 1, 1, hz, hz)).action == rr::Action::Drop);
+    // 60 Hz chosen by the user leaves nothing to do.
+    d = rr::decide(p, refreshAt(9000, 1, 1, 60, 60));
+    assert(d.action == rr::Action::None && d.wakeNs == 0u);
+
+    // Low and still: no timer at all. Input or moving picture raises at once, to the mode the user chose.
+    d = rr::decide(p, refreshAt(9000, 1, 1, 144, 60));
+    assert(d.action == rr::Action::None && d.wakeNs == 0u);
+    assert(rr::decide(p, refreshAt(9000, 8999, 1, 144, 60)).action == rr::Action::Raise);
+    assert(rr::decide(p, refreshAt(9000, 1, 8999, 144, 60)).action == rr::Action::Raise);
+    assert(rr::decide(p, refreshAt(9000, 9001, 1, 144, 60)).action == rr::Action::Raise); // input during the decision
+
+    // A brightness change delays a drop and never raises.
+    rr::Inputs in = refreshAt(9000, 1, 1, 120, 120);
+    in.holdNs = 8500u * rr::kMs;
+    d = rr::decide(p, in);
+    assert(d.action == rr::Action::None && d.wakeNs == 9500u * rr::kMs);
+    in.panelHz = 60u;
+    assert(rr::decide(p, in).action == rr::Action::None);
+
+    // The screen is going off: send nothing, look again later.
+    in = refreshAt(9000, 1, 1, 120, 120);
+    in.screenOff = true;
+    d = rr::decide(p, in);
+    assert(d.action == rr::Action::None && d.wakeNs == 10000u * rr::kMs);
+
+    // Turning the feature off, or a stop after failures, brings a low panel back without any input.
+    p.mode = rr::kModeOff;
+    assert(rr::decide(p, refreshAt(9000, 1, 1, 120, 60)).action == rr::Action::Raise);
+    p.mode = rr::kModeObserve;
+    assert(rr::decide(p, refreshAt(9000, 1, 1, 120, 60)).action == rr::Action::Raise);
+    assert(rr::decide(p, refreshAt(9000, 1, 1, 120, 120)).action == rr::Action::Drop);
+    p.mode = rr::kModeOn;
+    p.halted = true;
+    assert(rr::decide(p, refreshAt(9000, 1, 1, 120, 60)).action == rr::Action::Raise);
+    assert(rr::decide(p, refreshAt(9000, 1, 1, 120, 120)).action == rr::Action::None);
+    p.halted = false;
+    // A panel at a rate that is neither the low nor the selected one is corrected.
+    assert(rr::decide(p, refreshAt(9000, 1, 1, 144, 120)).action == rr::Action::Raise);
+}
+
+static void testRefreshFailures() {
+    rr::Policy p;
+    p.mode = rr::kModeOn;
+    rr::noteDropFailure(p, 9000u * rr::kMs);
+    rr::Decision d = rr::decide(p, refreshAt(9000, 1, 1, 120, 120));
+    assert(!p.halted && d.action == rr::Action::None && d.wakeNs == 14000u * rr::kMs);
+    rr::noteRaiseFailure(p, 9000u * rr::kMs);
+    d = rr::decide(p, refreshAt(9000, 8999, 1, 120, 60));
+    assert(!p.halted && d.action == rr::Action::None && d.wakeNs == 9100u * rr::kMs);
+    assert(rr::decide(p, refreshAt(9100, 9099, 1, 120, 60)).action == rr::Action::Raise);
+    // The third failure stops drops; the raise is still retried, slowly.
+    rr::noteRaiseFailure(p, 9100u * rr::kMs);
+    assert(p.halted);
+    d = rr::decide(p, refreshAt(9200, 9199, 1, 120, 60));
+    assert(d.action == rr::Action::None && d.wakeNs == 14100u * rr::kMs);
+    assert(rr::decide(p, refreshAt(14100, 1, 1, 120, 60)).action == rr::Action::Raise);
+    assert(!rr::validIdleMs(499u) && rr::validIdleMs(500u) && rr::validIdleMs(10000u) && !rr::validIdleMs(10001u));
+}
+
+static bool cadenceMoves(uint64_t periodUs, uint32_t frames) {
+    rr::FrameCadence c;
+    bool moving = false;
+    for (uint32_t i = 1; i <= frames; ++i) moving = c.note(i * periodUs * 1000u);
+    return moving;
+}
+
+static void testFrameCadence() {
+    assert(cadenceMoves(8333, 13));   // 120 fps, after 100 ms
+    assert(!cadenceMoves(8333, 12));
+    assert(cadenceMoves(41667, 13));  // 24 fps video
+    assert(!cadenceMoves(111000, 600)); // a still desktop with nine updates per second
+    // One long pause starts the count again.
+    rr::FrameCadence c;
+    for (uint64_t i = 1; i <= 20; ++i) (void)c.note(i * 10u * rr::kMs);
+    assert(c.note(210u * rr::kMs));
+    assert(!c.note(400u * rr::kMs));
+}
+
+struct FakeStream {
+    uint64_t t = 0;             // us
+    uint64_t period, transfer;  // us; transfer = 0: never busy
+    uint64_t stallAt = 0, stallUs = 0;
+    uint64_t nowUs() { return t; }
+    bool busy() {
+        t += 1;
+        return t % period < transfer;
+    }
+    void pause(uint32_t us) {
+        t += us;
+        if (stallUs && t >= stallAt) { t += stallUs; stallUs = 0; }
+    }
+};
+
+static void testFrameGap() {
+    // At every rate and starting phase the edge comes at most one poll after the end of the transfer.
+    for (uint32_t hz : {60u, 90u, 120u, 144u}) {
+        for (uint64_t phase = 0; phase < 1000000u / hz; phase += 137u) {
+            FakeStream io{};
+            io.period = 1000000u / hz;
+            io.transfer = 5900u;
+            io.t = phase + io.period;
+            uint32_t waited = 0;
+            assert(rr::waitFrameGap(io, rr::kGapTimeoutUs, &waited) == rr::Gap::Edge);
+            const uint64_t past = io.t % io.period - io.transfer;
+            assert(past <= rr::kGapPollUs + 5u && waited <= io.period + 100u);
+            const uint32_t gap = rr::measureGapUs(io, rr::kGapTimeoutUs);
+            assert(gap && gap <= io.period - io.transfer + rr::kGapPollUs + 5u);
+        }
+    }
+    // Preempted across the end of a transfer: that edge is not used, the next one is.
+    FakeStream io{};
+    io.period = 16667u;
+    io.transfer = 5900u;
+    io.t = 5000u;
+    io.stallAt = 5850u;
+    io.stallUs = 9000u;
+    uint32_t waited = 0;
+    assert(rr::waitFrameGap(io, rr::kGapTimeoutUs, &waited) == rr::Gap::Edge);
+    assert(waited > 16000u && io.t % io.period - io.transfer < 50u);
+
+    FakeStream idle{};
+    idle.period = 16667u;
+    assert(rr::waitFrameGap(idle, rr::kGapTimeoutUs, &waited) == rr::Gap::NeverBusy && waited >= rr::kGapTimeoutUs);
+    FakeStream full{};
+    full.period = full.transfer = 16667u;
+    assert(rr::waitFrameGap(full, rr::kGapTimeoutUs, &waited) == rr::Gap::AlwaysBusy);
+}
+
+static void testMeasuredMode() {
+    for (uint32_t hz : {60u, 90u, 120u, 144u}) {
+        const uint32_t frames = hz / 4u;
+        assert(rr::measuredMode(frames, 250u * rr::kMs) == hz);
+        assert(rr::measuredMode(frames + 1u, 250u * rr::kMs) == hz);
+        assert(rr::measuredMode(frames - 1u, 250u * rr::kMs) == hz);
+    }
+    assert(rr::measuredMode(0u, 250u * rr::kMs) == 0u);
+    assert(rr::measuredMode(75u, 1000u * rr::kMs) == 0u);
+    assert(rr::measuredMode(10u, 0u) == 0u);
+}
+
 int main() {
+    testRefreshDecisions();
+    testRefreshFailures();
+    testFrameCadence();
+    testFrameGap();
+    testMeasuredMode();
     testNativeBrightness();
     testNativeLevel();
     testNativeLevelAcrossWake();
@@ -512,6 +685,6 @@ int main() {
     test_dci_p3_edid_chromaticity();
     test_dpu_vblank_irq_state_machine();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, automatic refresh)\n");
     return 0;
 }

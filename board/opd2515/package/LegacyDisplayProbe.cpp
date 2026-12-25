@@ -280,8 +280,10 @@ volatile uint64_t opd2515_ui_swap_abs;
 volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
-extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (native 120Hz always, product default); 24..90=experiment-only pacing
-extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range
+extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (frames go out at the panel rate, product default); 24..90=experiment-only pacing
+extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range, 2=60..hz (boot-arg dpu-vrr=1)
+extern "C" uint32_t opd2515_dpu_get_panel_fps(void);
+extern "C" void opd2515_dpu_refresh_note_frame(uint64_t nowAbs);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" volatile uint64_t opd2515_ui_hid_abs;
 extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
@@ -290,7 +292,8 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
 
 extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     uint32_t fps = __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_RELAXED);
-    if (fps < 15u || fps >= 120u) return 0u;
+    const uint32_t panelHz = opd2515_dpu_get_panel_fps();
+    if (fps < 15u || fps >= panelHz) return 0u;
     const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
     const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
     auto recent = [&](uint64_t t, uint64_t ms) -> bool {
@@ -303,9 +306,10 @@ extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
     uint32_t dec = 0u, enc = 0u;
     opd2515_video_get_hwmon(nullptr, nullptr, nullptr, &dec, &enc, nullptr, nullptr, nullptr);
     if ((dec > 0u || enc > 0u) && fps < 60u) fps = 60u;
+    if (fps >= panelHz) return 0u;
     const uint32_t periodNs = 1000000000u / fps;
-    // Wake ~4.17 ms (half a 120 Hz TE) before target so DPU latches cleanly on the exact harmonic TE.
-    return (periodNs > 5000000u) ? (periodNs - 4166667u) : 0u;
+    // Wake half a panel frame before the target, so the flip is ready for the frame pulse that falls on it.
+    return periodNs - 500000000u / panelHz;
 }
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 
@@ -321,6 +325,7 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         if (!opd2515_buttons_is_screen_off()) {
             const uint64_t nowAbs = mach_absolute_time();
             __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
+            opd2515_dpu_refresh_note_frame(nowAbs);
             // Only mark fast-swap / suppress PSCI C4 on sustained high-cadence swaps (>= ~55 Hz, e.g. scrolling/120Hz bench),
             // so low-rate background animations (4-30 Hz Electron/cursor) never mask all 8 cores' C4 residency.
             static uint64_t sPrevSwapAbs = 0ULL;
@@ -882,7 +887,7 @@ static int opd2515FbUsbconCmd(const char *line) {
                 __atomic_store_n(&opd2515_fb_idle_fps, v, __ATOMIC_RELEASE);
             }
         }
-        sm8845_usbcon_printf("\r\n[fb] idle_fps=%u (0=off/120Hz, 24..90=non-touch pacing)\r\n",
+        sm8845_usbcon_printf("\r\n[fb] idle_fps=%u (0=off, 24..90=non-touch pacing)\r\n",
                              __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_ACQUIRE));
         return 1;
     }
