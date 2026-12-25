@@ -1,0 +1,51 @@
+Take an idle state away after eight failures in a row, not after eight since the start.
+
+opd2515_psci_idle_wfi() lowers the idle level of all cores for good (until the mode is set again) once a core has
+counted eight failed CPU_SUSPEND calls. Eight unrelated failures over days of uptime are not a broken state, but cost
+power from then on.
+
+Each core counts per state: a success clears only the count of the state that was entered. A state that always fails
+is still taken away when shallower entries succeed in between. After a step down the shallower state has its own
+eight attempts. PSCI_DENIED does not count, as before. opd_psci_fail stays the total since the mode was set and is
+what the console and the telemetry show as `fail`.
+
+The idea is from Songyt1110 (0f8649f).
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 411eeb1..e1a014e 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1355,6 +1355,7 @@ static uint64_t opd_psci_cl5_denied[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_ss3_denied[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_c4_fb[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_fail[OPD_PSCI_CPUS];
++static uint8_t  opd_psci_fail_row[OPD_PSCI_CPUS][4]; /* failures in a row, per state; [0] is unused */
+ static uint64_t opd_psci_ui_skips[OPD_PSCI_CPUS];
+ 
+ static inline uint32_t
+@@ -1436,6 +1437,7 @@ opd2515_psci_idle_set_mode(uint32_t mode)
+ 	}
+ 	for (unsigned i = 0; i < OPD_PSCI_CPUS; ++i) {
+ 		opd_psci_fail[i] = 0;
++		bzero(opd_psci_fail_row[i], sizeof(opd_psci_fail_row[i]));
+ 	}
+ 	__atomic_store_n(&opd_psci_mode, mode, __ATOMIC_RELEASE);
+ 	return 0;
+@@ -1598,13 +1600,16 @@ opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
+ 				__atomic_fetch_and(&opd_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
+ 				const uint64_t dt = mach_absolute_time() - now;
+ 				if (r == 0) {
++					opd_psci_fail_row[cpu][chosen] = 0;
+ 					if (chosen == 3u) { opd_psci_ss3_cnt[cpu]++; opd_psci_ss3_time[cpu] += dt; }
+ 					else if (chosen == 2u) { opd_psci_cl5_cnt[cpu]++; opd_psci_cl5_time[cpu] += dt; }
+ 					else { opd_psci_c4_cnt[cpu]++; opd_psci_c4_time[cpu] += dt; }
+ 					return;
+ 				}
+ 				opd_psci_last_err = r;
+-				if (++opd_psci_fail[cpu] >= 8u) {
++				opd_psci_fail[cpu]++;
++				if (++opd_psci_fail_row[cpu][chosen] >= 8u) {
++					opd_psci_fail_row[cpu][chosen] = 0;
+ 					__atomic_store_n(&opd_psci_mode, chosen > 1u ? (chosen - 1u) : 0u, __ATOMIC_RELEASE);
+ 				}
+ 			}

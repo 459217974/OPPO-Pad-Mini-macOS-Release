@@ -51,3 +51,4 @@
 0057-opd2515-tell-boot-guard-before-restart.patch
 0058-opd2515-options-is-nvram.patch
 0059-opd2515-usbcon-reconnect-backoff.patch
+0060-opd2515-idle-failures-in-a-row.patch

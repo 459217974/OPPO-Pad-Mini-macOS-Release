@@ -54,6 +54,19 @@ def _is_valid_unified_diff(path: Path) -> bool:
     return bool(re.search(r"^---\s+\S+", text, re.M) and re.search(r"^\+\+\+\s+\S+", text, re.M))
 
 
+def _patch_hunks(name: str) -> list[tuple[str, str]]:
+    """The (before, after) text of every hunk of an XNU patch."""
+    hunks: list[tuple[str, str]] = []
+    text = (XNU_DIR / name).read_text(encoding="utf-8")
+    for part in re.split(r"^@@ .*\n", text, flags=re.M)[1:]:
+        lines = re.split(r"^(?:diff --git|--- a/)", part, maxsplit=1, flags=re.M)[0].splitlines()
+        hunks.append((
+            "".join(line[1:] + "\n" for line in lines if line[:1] in (" ", "-")),
+            "".join(line[1:] + "\n" for line in lines if line[:1] in (" ", "+")),
+        ))
+    return hunks
+
+
 class UniXnuKernelPatchTests(unittest.TestCase):
     def test_xnu_series_matches_disk_and_is_ordered(self) -> None:
         self.assertTrue(SERIES_FILE.is_file(), f"Missing {SERIES_FILE}")
@@ -1237,6 +1250,107 @@ int main(void) {
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def _run_c(self, source: str) -> None:
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+        with tempfile.TemporaryDirectory() as tmp:
+            c_file, binary = Path(tmp) / "t.c", Path(tmp) / "t"
+            c_file.write_text(source, encoding="utf-8")
+            built = subprocess.run(
+                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
+                 str(c_file), "-o", str(binary)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def test_idle_state_is_taken_away_after_failures_in_a_row(self) -> None:
+        """Run opd2515_psci_idle_wfi() as patches 0014 and 0060 leave it, with a scripted firmware."""
+        code = _patch_hunks("0014-opd2515-psci-cpu-idle.patch")[-1][1]
+        code = code[code.index("#define OPD_PSCI_CPUS"):]
+        for before, after in _patch_hunks("0060-opd2515-idle-failures-in-a-row.patch"):
+            self.assertEqual(code.count(before), 1, before)
+            code = code.replace(before, after)
+        code, n = re.subn(
+            r"(?ms)^static int32_t\nopd_psci_smc\(.*?^}\n",
+            "static int32_t opd_psci_smc(uint64_t fn, uint64_t arg) { return firmware(fn, arg); }\n", code,
+        )
+        self.assertEqual(n, 1)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <strings.h>
+#define __builtin_arm_rsr64(name) 0ull
+#define __builtin_arm_wfi() do {} while (0)
+static uint64_t ticks = 1000;
+static uint64_t mach_absolute_time(void) { return ticks++; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
+static int32_t c4_answer, cl5_answer;
+static int32_t firmware(uint64_t fn, uint64_t arg) {
+    assert(fn == 0xc4000001u);
+    return arg == 0x01000054u ? cl5_answer : c4_answer;
+}
+""" + code + r"""
+static void enter(unsigned cpu, int32_t answer, unsigned times) {
+    c4_answer = answer;
+    while (times--) opd2515_psci_idle_wfi(cpu, ticks + 100000000ull);
+}
+static uint64_t fails(void) {
+    uint64_t n = 0;
+    opd2515_psci_idle_get_stats(0, 0, 0, 0, 0, 0, 0, 0, &n, 0, 0, 0);
+    return n;
+}
+int main(void) {
+    /* 70 failures, never eight in a row: the state stays. The total is still reported. */
+    assert(opd2515_psci_idle_set_mode(1) == 0);
+    for (int i = 0; i < 10; i++) { enter(0, -2, 7); enter(0, 0, 1); }
+    assert(opd2515_psci_idle_get_mode() == 1 && fails() == 70);
+    /* Two cores do not add up. */
+    enter(1, -2, 7); enter(2, -2, 7);
+    assert(opd2515_psci_idle_get_mode() == 1);
+    enter(1, -2, 1);
+    assert(opd2515_psci_idle_get_mode() == 0);
+    /* Setting the mode starts over. */
+    assert(opd2515_psci_idle_set_mode(1) == 0 && fails() == 0);
+    enter(2, -2, 7);
+    assert(opd2515_psci_idle_get_mode() == 1);
+    enter(2, -2, 1);
+    assert(opd2515_psci_idle_get_mode() == 0);
+
+    /* The cluster state always fails and C4 works in between: the cluster state goes, C4 stays. */
+    assert(opd2515_psci_idle_set_mode(1) == 0);
+    opd_psci_osi_enabled = 1;
+    opd_psci_mode = 2;
+    opd_psci_cl_mask[0] = 0x3f;
+    for (unsigned i = 0; i < 8; i++) opd_psci_next_pop[i] = ~0ull;
+    cl5_answer = -2;
+    for (int i = 0; i < 8; i++) {
+        assert(opd2515_psci_idle_get_mode() == 2);
+        opd_psci_idle_mask = 0;
+        enter(0, 0, 1);
+        opd_psci_idle_mask = 0x3e;
+        enter(0, 0, 1);
+    }
+    assert(opd2515_psci_idle_get_mode() == 1 && fails() == 8);
+    enter(0, -2, 7);
+    assert(opd2515_psci_idle_get_mode() == 1);
+    /* PSCI_DENIED falls back to C4 and is no failure. */
+    assert(opd2515_psci_idle_set_mode(1) == 0);
+    opd_psci_mode = 2;
+    cl5_answer = -3;
+    for (int i = 0; i < 20; i++) { opd_psci_idle_mask = 0x3e; enter(0, 0, 1); }
+    assert(opd2515_psci_idle_get_mode() == 2 && fails() == 0);
+    return 0;
+}
+""")
 
 
 if __name__ == "__main__":
