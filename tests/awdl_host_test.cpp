@@ -962,6 +962,30 @@ void test_peer_phase() {
     assert(tail(0u, 0u) == 6u && tail(5u, 0u) == 17u && tail(5u, 24u) == 8u);
 }
 
+// On a shared channel a frame waits for the device by the device's own times, also when the tablet itself is the master and so
+// has no phase of a master, and none goes out so late that those before it are still in the air when the device leaves.
+void test_shared_channel_wait() {
+    constexpr uint64_t kT0 = 1000000000ULL;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    const auto ticks = [](uint64_t us) { return (us - kT0) * 1000u; };
+    assert(rxSync(st, kPhaseA, kHalfSeq, 10u, 64u * 5u, 64u, kT0) != nullptr); // slot 0 starts at kT0, on 149 from slot 8
+    assert(st.isMaster && !st.hasMasterSyncPhase);
+    const uint64_t on = kT0 + 8u * kAwdlSlotUs, off = kT0 + 16u * kAwdlSlotUs;
+    const uint32_t tail = AwdlUniTune{}.sameTailTu;
+    assert(st.mayRingNow(kPhaseA, 0u, 149u, tail)); // no clock yet: nothing is known
+    st.calibrateClock(kT0, 0u, 1000000000ULL);
+    st.findPeer(kPhaseA)->hasPhase = true;
+    assert(!st.mayRingNow(kPhaseA, ticks(kT0 + 5000u), 149u, tail));
+    assert(st.mayRingNow(kPhaseA, ticks(on + 5000u), 149u, tail));
+    assert(st.mayRingNow(kPhaseA, ticks(on + kAwdlSlotUs - 1000u), 149u, tail)); // the next slot is on 149 too
+    assert(st.mayRingNow(kPhaseA, ticks(off - 9u * kAwdlTuUs), 149u, tail));
+    assert(!st.mayRingNow(kPhaseA, ticks(off - 8u * kAwdlTuUs), 149u, tail) && st.mayRingNow(kPhaseA, ticks(off - 8u * kAwdlTuUs), 149u, 3u));
+    // A device without times of its own is not held back while there is no master either, nor is an unknown one.
+    st.findPeer(kPhaseA)->hasPhase = false;
+    assert(st.mayRingNow(kPhaseA, ticks(kT0 + 5000u), 149u, tail) && st.mayRingNow(kPhaseB, ticks(kT0 + 5000u), 149u, tail));
+}
+
 void test_unicast_queue() {
     static uint8_t buf[kAwdlUniCap + 1u];
     static AwdlUniQueue q;
@@ -3351,6 +3375,7 @@ int main() {
     test_hw_peer_slots();
     test_shared_80mhz_block();
     test_peer_phase();
+    test_shared_channel_wait();
     test_unicast_queue();
     test_unicast_queue_lost_report();
     test_unicast_queue_address_change();

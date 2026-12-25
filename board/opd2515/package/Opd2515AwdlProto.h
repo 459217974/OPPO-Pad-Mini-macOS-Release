@@ -1229,6 +1229,12 @@ struct AwdlEngineState {
         return leftTu + headTu <= slotTu || peer->chanSeq[(slot + 15u) & 0x0fu] == curChan;
     }
 
+    // Whether a frame for `mac` may go on the TCL ring at `cntvct` when both interfaces share a channel. Such a frame is not
+    // sent again, so it waits for the device whenever its times are known, whoever is the master. Without a clock they are not.
+    bool mayRingNow(const uint8_t mac[6], uint64_t cntvct, uint8_t curChan, uint32_t tailTu) const {
+        return !clock.calibrated || isPeerOnChanNow(mac, clock.nowTsfUs(cntvct), curChan, tailTu);
+    }
+
     uint32_t activePeerCount() const {
         uint32_t n = 0u;
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
@@ -1812,6 +1818,7 @@ constexpr uint32_t kAwdlUniReportMs   = 2000u; // a report this late does not co
 constexpr uint32_t kAwdlUniHoldMs     = 20u;   // pause after a first failure; it doubles with each further one
 constexpr uint32_t kAwdlUniHoldMaxMs  = 160u;
 constexpr uint32_t kAwdlUniTailTu     = 3u;    // no frame in the last TUs before the device leaves the channel,
+constexpr uint32_t kAwdlSameTailTu    = 8u;    // the same on a shared channel, where the ring takes any number of frames at once
 constexpr uint32_t kAwdlUniHeadTu     = 2u;    // and none in the first after it arrives; both cover the error of its phase
 constexpr uint32_t kAwdlUniPeriodTu   = 100u;  // the beacon interval both of our interfaces use
 constexpr uint32_t kAwdlUniRateWindow = 64u;    // reports of first tries at the chosen rate that are judged together
@@ -1880,6 +1887,7 @@ struct AwdlUniTune {
     uint32_t offSelf   = 0u; // 1: frames for WMI_OFFCHAN_DATA_TX also wait while the tablet itself is known to be away
 
     uint32_t fast      = kAwdlUniFastFlight;
+    uint32_t sameTailTu = kAwdlSameTailTu;
 
     // False for an unknown name or a value out of range; nothing changes then.
     bool set(const char *name, uint32_t v) {
@@ -1894,6 +1902,7 @@ struct AwdlUniTune {
             { "queue", &AwdlUniTune::queue, 8u, 192u },                { "amsdu", &AwdlUniTune::amsdu, 1u, 2u },
             { "offamsdu", &AwdlUniTune::offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &AwdlUniTune::offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
             { "offself", &AwdlUniTune::offSelf, 0u, 1u },             { "fast", &AwdlUniTune::fast, 1u, kAwdlUniInFlight },
+            { "sametail", &AwdlUniTune::sameTailTu, 0u, 32u },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
@@ -2957,7 +2966,7 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
             const bool planned = offchan && !ring;
             const AwdlUniQueue::Plan p = planned ? q.plan(e, st.findPeer(dst), chosen, nowMs) : AwdlUniQueue::Plan{};
             const uint32_t airUs = planned ? q.airUs(p) : 0u;
-            const uint32_t tailTu = ring ? q.ringLeadTu() : planned ? awdlUniTailTu(airUs, q.tune.tailTu) : q.tune.tailTu;
+            const uint32_t tailTu = ring ? q.ringLeadTu() : planned ? awdlUniTailTu(airUs, q.tune.tailTu) : q.tune.sameTailTu;
             if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, ring ? q.tune.backTu : q.tune.headTu)) {
                 // The ring needs the times of the tablet's own absence to be known; WMI_OFFCHAN_DATA_TX works without them.
                 const bool waits = ring || (planned && !blind && q.away.known && (q.autoOn ? p.fit : q.tune.offSelf != 0u));
