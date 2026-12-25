@@ -423,6 +423,7 @@ nld_patches = [
         'extern bool opd2515_dpu_direct_start(void);\n'
         'extern bool opd2515_dpu_flip(uint32_t iova, uint32_t stride);\n'
         'extern bool opd2515_dpu_flushed(void);\n'
+        'extern bool opd2515_dpu_direct_ok(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
         'extern uint32_t opd2515_dpu_get_panel_fps(void);\n'
@@ -726,8 +727,9 @@ nld_patches = [
         '    void tryStageNext() {',
         '''    void tryStageNext() {
         // All three direct-scanout entry points share this check. A staged
-        // frame would otherwise skip the screen-off pacing in kickOnce().
-        if(!dpout && opd2515_buttons_is_sleep_paced())return;''',
+        // frame would otherwise skip the screen-off pacing and the pause
+        // after a run of display SMMU faults in kickOnce().
+        if(!dpout && (opd2515_buttons_is_sleep_paced() || !opd2515_dpu_direct_ok()))return;''',
     ),
     (
         '    void armLatchTimer(bool initial) {',
@@ -829,7 +831,7 @@ nld_patches = [
     ),
     (
         '        if(directOn && !half && !gpuBypass && !latchRequest) {',
-        '        if(directOn && (dpout || __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE)) && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
+        '        if(directOn && (dpout || (__atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE) && opd2515_dpu_direct_ok())) && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
     ),
     (
         '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);',
@@ -3402,6 +3404,7 @@ sources = [
     KITS / 'Opd2515BatteryPack.h',
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
+    KITS / 'Opd2515DpuFault.h',
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
     *qcom_srcs,

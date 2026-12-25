@@ -81,6 +81,10 @@ void     opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_fps_check_run(void);
 uint32_t opd2515_dpu_fps_check_get(void);
 void     opd2515_dpu_fps_check_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_fault_keep_get(void);
+void     opd2515_dpu_fault_keep_set(bool on);
+bool     opd2515_dpu_fault_inject(uint32_t flips);
+void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
                                       uint32_t *outIn2p95Us, uint32_t *outScanOvl);
@@ -193,6 +197,9 @@ static struct sysctl_oid       gOidAutoRefreshIdleMs = {};
 static struct sysctl_oid       gOidAutoRefreshStatus = {};
 static struct sysctl_oid       gOidFpsCheck = {};
 static struct sysctl_oid       gOidFpsCheckStatus = {};
+static struct sysctl_oid       gOidDpuFaultKeep = {};
+static struct sysctl_oid       gOidDpuFaultInject = {};
+static struct sysctl_oid       gOidDpuFaultStatus = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -930,6 +937,30 @@ static int sysctlFpsCheckStatus(struct sysctl_oid *, void *, int, struct sysctl_
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fps_check_format);
 }
 
+static int sysctlDpuFaultKeep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_dpu_fault_keep_get() ? 1 : 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_dpu_fault_keep_set(val != 0);
+    }
+    return err;
+}
+
+static int sysctlDpuFaultInject(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 100) return EINVAL;
+        if (!opd2515_dpu_fault_inject(static_cast<uint32_t>(val))) return EPERM; // dpu_fault_keep is 0
+    }
+    return err;
+}
+
+static int sysctlDpuFaultStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fault_format);
+}
+
 static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = opd2515_wifi_get_auto_rejoin() ? 1 : 0;
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -1299,6 +1330,9 @@ static void registerSysctls() {
     regChild(&gOidAutoRefreshStatus, "auto_refresh_status", kRoString, sysctlAutoRefreshStatus, "A", "Automatic refresh rate: current rates, switch and failure counts, timings");
     regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");
     regChild(&gOidFpsCheckStatus, "fps_check_status", kRoString, sysctlFpsCheckStatus, "A", "Panel registers read by fps_check");
+    regChild(&gOidDpuFaultKeep, "dpu_fault_keep", kRwIntRoot, sysctlDpuFaultKeep, "I", "1: a display SMMU fault costs one picture; 0: it ends direct scan-out until restart");
+    regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault");
+    regChild(&gOidDpuFaultStatus, "dpu_fault_status", kRoString, sysctlDpuFaultStatus, "A", "Display SMMU faults and direct scan-out state");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
