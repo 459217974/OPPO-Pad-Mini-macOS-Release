@@ -2353,10 +2353,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if effectiveKind == .password {
             imeIPC?.send(.clearComposition)
             handleCandidateSnapshot(.empty)
-            if inputSources.isChineseActive, !inputSources.isSecureEventInputEnabled, !isLockScreenActive,
-               let ascii = inputSources.sources.first(where: { !$0.isChinese }) {
-                _ = inputSources.selectInputSource(id: ascii.id)
-            }
         }
     }
 

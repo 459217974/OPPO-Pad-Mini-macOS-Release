@@ -118,8 +118,7 @@ def main():
     tb_src = (KBD_DIR / "OPDTopBarView.swift").read_text()
     uses_sm = "OPDKeyStrokeStateMachine" in mt_src and "stateMachine.handleTouchDown" in mt_src
     uses_composer = "OPDHidStateComposer" in mt_src and "hidComposer.beginPulse" in mt_src
-    no_flick_bs = "enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)" not in mt_src.split("case .emitDoubleSpacePeriod")[0]
-    serial_replace = "isLast = (i == n - 1)" in mt_src
+    no_flick_bs = "enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)" not in mt_src
     non_activating = "canBecomeKey: Bool { false }" in panel_src and "canBecomeMain: Bool { false }" in panel_src
 
     # RC1 anti-regression: show() must NEVER synchronously call resumeAudio()/AVAudioEngine.start()
@@ -199,13 +198,13 @@ def main():
         },
         "L1_Static_Architecture": {
             "pass": bool(
-                uses_sm and uses_composer and no_flick_bs and serial_replace and non_activating
+                uses_sm and uses_composer and no_flick_bs and non_activating
                 and audio_non_blocking and no_fullwidth_glass and gpu_callout_ok
                 and calayer_keys_ok and gesture_overlay_ok and topbar_cache_ok
             ),
             "note": (
                 f"uses_sm={uses_sm} uses_composer={uses_composer} no_flick_bs={no_flick_bs} "
-                f"serial_replace={serial_replace} non_activating={non_activating} "
+                f"non_activating={non_activating} "
                 f"audio_non_blocking={audio_non_blocking} no_fullwidth_glass={no_fullwidth_glass} "
                 f"gpu_callout_ok={gpu_callout_ok} calayer_keys_ok={calayer_keys_ok} "
                 f"gesture_overlay_ok={gesture_overlay_ok} topbar_cache_ok={topbar_cache_ok}"

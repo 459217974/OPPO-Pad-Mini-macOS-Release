@@ -73,10 +73,8 @@ public enum OPDEngineAction: Equatable, Sendable {
     case holdNextKey(touchID: Int)
     case emitChar(keyID: String, char: String, isFlick: Bool, uppercase: Bool)
     case emitSpace
-    case emitDoubleSpacePeriod // Backspace + ". " (suppressed in Chinese/Terminal/Password)
     case emitBackspace(wordLevel: Bool)
     case emitReturn
-    case requestAutoCapitalize(Bool)
     case requestReturnToLettersLayer
 }
 
@@ -90,7 +88,6 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var flickCommitDyPt: CGFloat = 16.0
     public var flickMaxDurationSec: Double = 0.36
     public var flickMinVerticalRatio: CGFloat = 1.428
-    public var doubleSpacePeriodMaxGapSec: Double = 0.42
     public var backspaceSwipeWordStepPt: CGFloat = 32.0
     /// The switches below, and `enableKeyFlick`, are touch gestures that decide what a key types after
     /// the finger has landed. Keys they apply to are typed on the lift and do not repeat.
@@ -104,8 +101,6 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var slideRetargetDwellSec: Double = 0.20
     public var spaceCursorHoldDelaySec: Double = 0.40
     public var enableRolloverCommit: Bool = true
-    public var enableDoubleSpacePeriod: Bool = true
-    public var enableAutoCapitalize: Bool = true
     public var enableAutoReturnToLetters: Bool = true
     /// Default OFF in production so aggressive bigram shifts never hijack clear taps.
     public var enableDynamicHitBias: Bool = false
@@ -247,26 +242,10 @@ public final class OPDKeyStrokeStateMachine {
     public private(set) var typedBuffer: String = ""
     public private(set) var isOnSymbolsOrNumbersLayer: Bool = false
     public var shiftEngaged: Bool = false
-    public var contextAllowsAutoCap: Bool = true
-    /// Chinese / Terminal / Password guards (prevent double-space period & auto-cap corruption!)
-    public var isChineseActive: Bool = false {
-        didSet {
-            // Auto-capitalization is an English rule; a Shift armed by it must not reach pinyin.
-            if isChineseActive && !oldValue { shiftEngaged = false }
-        }
-    }
-    public var isTerminalOrCode: Bool = false
     public var isPasswordField: Bool = false
-
-    private var lastSpaceCommitTime: Double = -10.0
-    private var lastCommittedWasWordChar: Bool = false
 
     public init(config: OPDEngineConfig = OPDEngineConfig()) {
         self.config = config
-    }
-
-    private var englishErgonomicsAllowed: Bool {
-        !isChineseActive && !isTerminalOrCode && !isPasswordField
     }
 
     public func setLayerIsNonLetters(_ nonLetters: Bool) {
@@ -275,15 +254,12 @@ public final class OPDKeyStrokeStateMachine {
 
     public func clearContext() {
         typedBuffer.removeAll(keepingCapacity: true)
-        lastSpaceCommitTime = -10.0
-        lastCommittedWasWordChar = false
     }
 
     /// Text that reached the field without a key of this state machine.
     public func appendContext(_ text: String) {
         typedBuffer.append(text)
         trimBuffer()
-        lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
     }
 
     public func reset() {
@@ -325,7 +301,7 @@ public final class OPDKeyStrokeStateMachine {
             t.previewingFlick = false
             activeTouches[t.touchID] = t
             let flicked = isFlick(t, at: t.currentPoint, timestamp: timestamp)
-            actions.append(contentsOf: commitKey(t.key, isFlick: flicked, timestamp: timestamp))
+            actions.append(contentsOf: commitKey(t.key, isFlick: flicked))
         }
         return actions
     }
@@ -362,7 +338,6 @@ public final class OPDKeyStrokeStateMachine {
             actions.append(.holdNextKey(touchID: touchID))
             actions.append(.emitBackspace(wordLevel: false))
             if !typedBuffer.isEmpty { typedBuffer.removeLast() }
-            lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
         } else if hit.isShift {
             touch.committed = true
             shiftEngaged = true
@@ -371,7 +346,7 @@ public final class OPDKeyStrokeStateMachine {
         } else if !waitsForLift(hit) {
             touch.committed = true
             actions.append(.holdNextKey(touchID: touchID))
-            actions.append(contentsOf: commitKey(hit, isFlick: false, timestamp: timestamp))
+            actions.append(contentsOf: commitKey(hit, isFlick: false))
         }
         activeTouches[touchID] = touch
         return actions
@@ -421,7 +396,7 @@ public final class OPDKeyStrokeStateMachine {
                 if allowFlickCommitOnMove {
                     t.committedFlick = true
                     t.committed = true
-                    actions.append(contentsOf: commitKey(t.key, isFlick: true, timestamp: timestamp))
+                    actions.append(contentsOf: commitKey(t.key, isFlick: true))
                 }
             } else if canFlick(t, timestamp: timestamp) && dy >= config.flickPreviewDyPt && dy >= abs(dx) * (config.flickMinVerticalRatio * 0.82) {
                 t.previewingFlick = true
@@ -491,7 +466,7 @@ public final class OPDKeyStrokeStateMachine {
                 return []
             }
         }
-        return commitKey(t.key, isFlick: flicked, timestamp: timestamp)
+        return commitKey(t.key, isFlick: flicked)
     }
 
     private func deleteWordFromBuffer() {
@@ -499,32 +474,15 @@ public final class OPDKeyStrokeStateMachine {
         while let last = typedBuffer.last, last != " " && last != "\n" { typedBuffer.removeLast() }
     }
 
-    private func commitKey(_ key: OPDEngineKeyRect, isFlick: Bool, timestamp: Double) -> [OPDEngineAction] {
+    private func commitKey(_ key: OPDEngineKeyRect, isFlick: Bool) -> [OPDEngineAction] {
         var actions: [OPDEngineAction] = []
 
         if key.isSpace {
-            if config.enableDoubleSpacePeriod &&
-               englishErgonomicsAllowed &&
-               lastCommittedWasWordChar &&
-               (timestamp - lastSpaceCommitTime) <= config.doubleSpacePeriodMaxGapSec &&
-               typedBuffer.hasSuffix(" ") {
-                typedBuffer.removeLast()
-                typedBuffer.append(". ")
-                lastSpaceCommitTime = -10.0
-                lastCommittedWasWordChar = false
-                actions.append(.emitDoubleSpacePeriod)
-                if config.enableAutoCapitalize && contextAllowsAutoCap && englishErgonomicsAllowed {
-                    shiftEngaged = true
-                    actions.append(.requestAutoCapitalize(true))
-                }
-            } else {
-                typedBuffer.append(" ")
-                lastSpaceCommitTime = timestamp
-                actions.append(.emitSpace)
-                if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
-                    isOnSymbolsOrNumbersLayer = false
-                    actions.append(.requestReturnToLettersLayer)
-                }
+            typedBuffer.append(" ")
+            actions.append(.emitSpace)
+            if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
+                isOnSymbolsOrNumbersLayer = false
+                actions.append(.requestReturnToLettersLayer)
             }
             trimBuffer()
             return actions
@@ -532,21 +490,13 @@ public final class OPDKeyStrokeStateMachine {
 
         if key.isReturn {
             typedBuffer.append("\n")
-            lastCommittedWasWordChar = false
-            lastSpaceCommitTime = -10.0
             actions.append(.emitReturn)
-            if config.enableAutoCapitalize && contextAllowsAutoCap && englishErgonomicsAllowed {
-                shiftEngaged = true
-                actions.append(.requestAutoCapitalize(true))
-            }
             trimBuffer()
             return actions
         }
 
         if isFlick, let fc = key.flickChar {
             typedBuffer.append(fc)
-            lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
-            lastSpaceCommitTime = -10.0
             actions.append(.emitChar(keyID: key.id, char: fc, isFlick: true, uppercase: false))
             trimBuffer()
             return actions
@@ -555,14 +505,9 @@ public final class OPDKeyStrokeStateMachine {
         let upper = key.isLetter && shiftEngaged
         let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
         typedBuffer.append(emitted)
-        lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
-        lastSpaceCommitTime = -10.0
         actions.append(.emitChar(keyID: key.id, char: emitted, isFlick: false, uppercase: upper))
 
-        if upper {
-            shiftEngaged = false
-            actions.append(.requestAutoCapitalize(false))
-        }
+        if upper { shiftEngaged = false }
         trimBuffer()
         return actions
     }

@@ -81,7 +81,6 @@ func replayOverlapping(_ text: String, keys: [OPDEngineKeyRect], waiting: Bool, 
     let sm = OPDKeyStrokeStateMachine(config: OPDEngineConfig(enableDynamicHitBias: false))
     sm.config.enableSlideRetarget = waiting
     sm.config.enableSpaceCursor = waiting
-    sm.config.enableDoubleSpacePeriod = false
     var emitted = ""
     func collect(_ acts: [OPDEngineAction]) {
         for a in acts {
@@ -330,38 +329,8 @@ func testComposerNeverSticks() {
     }
 }
 
-func testShiftInChinese(_ keys: [OPDEngineKeyRect]) {
-    let sm = OPDKeyStrokeStateMachine()
-    sm.shiftEngaged = true
-    sm.isChineseActive = true
-    let plain = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
-    check(plain == [.emitChar(keyID: "a", char: "a", isFlick: false, uppercase: false)],
-          "English auto-cap must not reach pinyin: \(plain)")
-    sm.shiftEngaged = true
-    let upper = tap(sm, "a", touch: 2, at: 2.0, keys: keys)
-    check(upper.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)),
-          "Shift chosen by the user must reach the letter in Chinese: \(upper)")
-}
-
-func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
+func testPasswordBackspaceAndContext(_ keys: [OPDEngineKeyRect]) {
     let bsPt = centerOf("backspace", in: keys)
-
-    for (label, setup) in [
-        ("Chinese", { (sm: OPDKeyStrokeStateMachine) in sm.isChineseActive = true }),
-        ("Terminal", { (sm: OPDKeyStrokeStateMachine) in sm.isTerminalOrCode = true }),
-        ("Password", { (sm: OPDKeyStrokeStateMachine) in sm.isPasswordField = true }),
-    ] {
-        let sm = OPDKeyStrokeStateMachine()
-        setup(sm)
-        _ = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
-        _ = tap(sm, "space", touch: 2, at: 1.12, keys: keys)
-        let sp2 = tap(sm, "space", touch: 3, at: 1.24, keys: keys)
-        check(!sp2.contains(.emitDoubleSpacePeriod), "\(label): double-space must NOT emit period!")
-        check(sp2 == [.emitSpace], "\(label): second space must emit .emitSpace")
-
-        let rActs = tap(sm, "return", touch: 4, at: 1.40, keys: keys)
-        check(!rActs.contains(.requestAutoCapitalize(true)), "\(label): return must NOT arm auto-cap!")
-    }
 
     // Password field Backspace guard:
     // macOS NSSecureTextField ignores Option+Backspace (deleteWordBackward:), so a left-swipe on
@@ -493,19 +462,23 @@ func testSlideToAnotherLetter(_ keys: [OPDEngineKeyRect]) {
     check(typed([(0, 12, 0.3), (0, 24, 0.6)], flick: true) == ["g"], "a slow downward roll is not a flick")
 }
 
-func testErgonomicsDoubleSpaceAndAutoCap(_ keys: [OPDEngineKeyRect]) {
+/// A space is a space and a letter is lowercase unless Shift was pressed, as on a physical keyboard.
+func testSpaceReturnAndShift(_ keys: [OPDEngineKeyRect]) {
     let sm = OPDKeyStrokeStateMachine()
+    func letter(_ ch: String, upper: Bool = false) -> OPDEngineAction { .emitChar(keyID: "a", char: ch, isFlick: false, uppercase: upper) }
     _ = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
-    check(tap(sm, "space", touch: 2, at: 1.12, keys: keys) == [.emitSpace], "First space")
-    let sp2 = tap(sm, "space", touch: 3, at: 1.28, keys: keys)
-    check(sp2.contains(.emitDoubleSpacePeriod) && sp2.contains(.requestAutoCapitalize(true)), "Double-space period")
+    check(tap(sm, "space", touch: 2, at: 1.12, keys: keys) == [.emitSpace], "first space")
+    check(tap(sm, "space", touch: 3, at: 1.24, keys: keys) == [.emitSpace], "a quick second space is a space too")
+    check(tap(sm, "a", touch: 4, at: 1.50, keys: keys) == [letter("a")], "a letter after two spaces stays lowercase")
+    check(tap(sm, "return", touch: 5, at: 1.70, keys: keys) == [.emitReturn], "return types only return")
+    check(tap(sm, "a", touch: 6, at: 1.90, keys: keys) == [letter("a")], "a letter on a new line stays lowercase")
 
-    let capA = tap(sm, "a", touch: 4, at: 1.50, keys: keys)
-    check(capA.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)), "Auto-cap A")
-    check(capA.contains(.requestAutoCapitalize(false)), "Auto-cap disarm")
+    sm.shiftEngaged = true
+    check(tap(sm, "a", touch: 7, at: 2.1, keys: keys) == [letter("A", upper: true)], "Shift reaches the letter")
+    check(tap(sm, "a", touch: 8, at: 2.3, keys: keys) == [letter("a")], "Shift lasts for one letter")
 
     sm.setLayerIsNonLetters(true)
-    check(tap(sm, "space", touch: 5, at: 2.0, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
+    check(tap(sm, "space", touch: 9, at: 2.5, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
 }
 
 func testFloatingKeyboardQuadrantAvoidance() {
@@ -570,14 +543,13 @@ struct KbdEngineSwiftTestMain {
         testPressOnLanding(keys)
         testHidStateComposer()
         testComposerNeverSticks()
-        testChineseTerminalPasswordGuards(keys)
-        testShiftInChinese(keys)
+        testPasswordBackspaceAndContext(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testSlideToAnotherLetter(keys)
-        testErgonomicsDoubleSpaceAndAutoCap(keys)
+        testSpaceReturnAndShift(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariants()
-        print("PASS: kbd_engine_swift_test (13/13 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + slide to another letter + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (12/12 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + password Backspace + flick/swipe-del/mods + slide to another letter + space, return and Shift + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

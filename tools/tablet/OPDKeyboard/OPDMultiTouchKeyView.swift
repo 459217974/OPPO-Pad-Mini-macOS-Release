@@ -246,7 +246,7 @@ final class OPDMultiTouchKeyView: NSView {
     var inputContextKind: OPDInputContextKind = .normal {
         didSet {
             if oldValue != inputContextKind {
-                syncEngineFlags()
+                stateMachine.isPasswordField = (inputContextKind == .password)
                 rebuildLayout()
             }
         }
@@ -255,7 +255,6 @@ final class OPDMultiTouchKeyView: NSView {
     var isLockScreen: Bool = false {
         didSet {
             if oldValue != isLockScreen {
-                syncEngineFlags()
                 rebuildLayout()
             }
         }
@@ -287,12 +286,6 @@ final class OPDMultiTouchKeyView: NSView {
     var slideToChangeKeyEnabled: Bool = false {
         didSet { stateMachine.config.enableSlideRetarget = slideToChangeKeyEnabled }
     }
-    var enableDoubleSpacePeriod: Bool = true {
-        didSet { stateMachine.config.enableDoubleSpacePeriod = enableDoubleSpacePeriod }
-    }
-    var enableAutoCapitalize: Bool = true {
-        didSet { stateMachine.config.enableAutoCapitalize = enableAutoCapitalize }
-    }
     var keySoundEnabled: Bool = true { didSet { soundEngine.enabled = keySoundEnabled } }
     var currentLayer: OPDKeyboardLayer = .letters {
         didSet {
@@ -305,11 +298,7 @@ final class OPDMultiTouchKeyView: NSView {
     var isChineseActive: Bool = false {
         didSet {
             if oldValue != isChineseActive {
-                syncEngineFlags()
                 if isChineseActive {
-                    // Never carry an English auto-cap one-shot Shift into Chinese pinyin composing
-                    // (otherwise typing 'n' sends Shift+N and bypasses IME composition -> "Nihao").
-                    _ = modifierTracker.consumeOneShots()
                     stateMachine.clearContext()
                     invalidateKeyplaneCache()
                 }
@@ -326,13 +315,6 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
     var debugTouchLogging: Bool = false
-
-    private func syncEngineFlags() {
-        stateMachine.isChineseActive = isChineseActive
-        stateMachine.isTerminalOrCode = (inputContextKind == .terminal)
-        stateMachine.isPasswordField = (inputContextKind == .password)
-        stateMachine.contextAllowsAutoCap = (inputContextKind == .normal || inputContextKind == .messaging)
-    }
 
     // MARK: - Core Engines
 
@@ -491,7 +473,6 @@ final class OPDMultiTouchKeyView: NSView {
         addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
         addGestureRecognizer(pinch)
-        syncEngineFlags()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
@@ -1394,12 +1375,6 @@ final class OPDMultiTouchKeyView: NSView {
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
 
-            case .emitDoubleSpacePeriod:
-                enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)
-                enqueueQuickTap(mods: 0, usage: OPDHidKey.period)
-                type(usage: OPDHidKey.space, sticky: 0, all: 0, takesShiftFinger: false)
-                lastCharCommitTime = now
-
             case .emitBackspace(let wordLevel):
                 type(usage: OPDHidKey.backspace,
                      sticky: modifierTracker.stickyMask() & ~OPDHidMod.shift,
@@ -1410,18 +1385,6 @@ final class OPDMultiTouchKeyView: NSView {
             case .emitReturn:
                 type(usage: OPDHidKey.enter, sticky: modifierTracker.stickyMask(), all: effectiveAllMods())
                 consumeOneShotModifiersAfterKey()
-
-            case .requestAutoCapitalize(let on):
-                let cur = modifierTracker.state(for: OPDHidMod.shift)
-                if on && cur == .off {
-                    modifierTracker.setState(.oneShot, for: OPDHidMod.shift)
-                    invalidateKeyplaneCache()
-                    needsDisplay = true
-                } else if !on && cur == .oneShot {
-                    modifierTracker.setState(.off, for: OPDHidMod.shift)
-                    invalidateKeyplaneCache()
-                    needsDisplay = true
-                }
 
             case .requestReturnToLettersLayer:
                 if currentLayer != .letters {
