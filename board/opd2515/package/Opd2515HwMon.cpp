@@ -1159,7 +1159,7 @@ static void registerSysctls() {
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwIntRoot, sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
-    regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s shuts down (0=off, 1=on)");
+    regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s with the screen on shuts down (0=off, 1=on)");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");

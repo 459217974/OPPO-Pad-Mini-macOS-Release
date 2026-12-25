@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -196,6 +197,45 @@ class DisplayIccExtractorTests(unittest.TestCase):
         blob = icc.build_icc_profile("Spectral Locus OLED", "光谱边界测试", got, icc.D65_XY, 2.2, (1.0, 0.9785, 0.9726))
         self.assertGreater(len(blob), 512)
         self.assertLessEqual(got[0][0] + got[0][1], 1.0 + 1e-6)
+
+
+    def test_pull_qdcm_via_adb_quotes_shell_command_for_adb_shell(self):
+        """Regression: adb shell joins argv with spaces before passing to /system/bin/sh -c,
+        so passing ['adb', 'shell', 'su', '-c', 'for ...; do ...; done'] breaks at ';'."""
+        seen_cmds: list[list[str]] = []
+
+        def fake_check_output(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[1] == "devices":
+                return "List of devices attached\ncc2cd7f9\tdevice\n"
+            if cmd[1:3] == ["shell", "getprop"] and cmd[3] == "ro.product.model":
+                return "OPD2515\n"
+            if cmd[1:3] == ["shell", "getprop"] and cmd[3] == "ro.product.device":
+                return "OP6548L1\n"
+            if cmd[1] == "shell":
+                # Simulate Android adbd joining cmd[2:] with spaces and executing via sh -c
+                joined = " ".join(cmd[2:])
+                self.assertTrue(
+                    joined.startswith("su -c '") and joined.endswith("'"),
+                    f"adb shell su -c payload must be single-quoted to survive sh -c: {joined!r}",
+                )
+                return "/odm/etc/display/qdcm_calib_data_XN254_P_D_2_A0040_dsc_cmd_mode_panel.json\n"
+            if cmd[1] == "exec-out":
+                joined = " ".join(cmd[2:])
+                self.assertTrue(
+                    joined.startswith("su -c '") and joined.endswith("'"),
+                    f"adb exec-out su -c payload must be single-quoted: {joined!r}",
+                )
+                return b'{"Common":{}}'
+            raise AssertionError(f"Unexpected adb invocation: {cmd}")
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(icc.shutil, "which", return_value="/usr/bin/adb"), patch.object(
+                icc.subprocess, "check_output", side_effect=fake_check_output
+            ):
+                local_path = icc._pull_qdcm_via_adb(Path(td))
+            self.assertEqual(local_path.name, "qdcm_calib_data_XN254_P_D_2_A0040_dsc_cmd_mode_panel.json")
+            self.assertEqual(local_path.read_bytes(), b'{"Common":{}}')
 
 
 if __name__ == "__main__":

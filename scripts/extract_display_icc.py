@@ -460,12 +460,15 @@ def _pull_qdcm_via_adb(dest_dir: Path) -> Path:
         "/odm/etc/display/qdcm_calib_data_*.json; do "
         "[ -f \"$f\" ] && echo \"$f\" && break; done"
     )
-    remote = subprocess.check_output([adb, "shell", "su", "-c", find_cmd], text=True, timeout=15).strip().splitlines()
+    remote = subprocess.check_output(
+        [adb, "shell", f"su -c {shlex.quote(find_cmd)}"], text=True, timeout=15
+    ).strip().splitlines()
     if not remote or not remote[0]:
         raise RuntimeError("Could not locate qdcm_calib_data_*.json under /odm/etc/display/ on device")
 
     remote_path = remote[0].strip()
-    raw = subprocess.check_output([adb, "exec-out", f"su -c 'cat {shlex.quote(remote_path)}'"], timeout=15)
+    cat_cmd = f"cat {shlex.quote(remote_path)}"
+    raw = subprocess.check_output([adb, "exec-out", f"su -c {shlex.quote(cat_cmd)}"], timeout=15)
     if not raw:
         raise RuntimeError(f"Empty read from {remote_path}")
     local_path = dest_dir / Path(remote_path).name

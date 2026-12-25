@@ -460,6 +460,36 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 mb = pack_bundle([bytes(h) for h in mut])
                 self.assertNotEqual(self.mod.compute_root_content_sha256_from_bundle(mb), expected_hex)
 
+    def test_extract_addon_macho_cdhashes_covers_reused_boot_shims(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            addon = td_p / "gpu-addon.bin"
+            make_synthetic_addon(
+                addon,
+                [
+                    ("bootshim/apfs_boot_util", 0o755, b"\xcf\xfa\xed\xfe" + b"APFS"),
+                    ("bin/unixnu-absentd", 0o755, b"\xcf\xfa\xed\xfe" + b"ABSD"),
+                    ("bin/unixnu-session-restorer", 0o755, b"\xca\xfe\xba\xbe" + b"SESS"),
+                    ("Library/LaunchDaemons/org.unixnu.autologin.plist", 0o644, b"<plist/>"),
+                    ("Library/Application Support/UniXNU/AutoLogin/install.sh", 0o755, b"#!/bin/sh\n"),
+                ],
+            )
+            fake_map = {
+                b"\xcf\xfa\xed\xfeAPFS": "14fbc14990b434e9bcccd0d3040849fa80e9b592",
+                b"\xcf\xfa\xed\xfeABSD": "f3bdc369ceab5851eca9a317296661e2fc4d2d7d",
+                b"\xca\xfe\xba\xbeSESS": "2f352da1869794e2efdf81ebc9ae0473a807ef77",
+            }
+            with patch.object(self.mod, "_codesign_cdhash", side_effect=lambda p: fake_map[p.read_bytes()]):
+                got = self.mod._extract_addon_macho_cdhashes(addon, td_p)
+            self.assertEqual(
+                got,
+                {
+                    "bootshim/apfs_boot_util": "14fbc14990b434e9bcccd0d3040849fa80e9b592",
+                    "bin/unixnu-absentd": "f3bdc369ceab5851eca9a317296661e2fc4d2d7d",
+                    "bin/unixnu-session-restorer": "2f352da1869794e2efdf81ebc9ae0473a807ef77",
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

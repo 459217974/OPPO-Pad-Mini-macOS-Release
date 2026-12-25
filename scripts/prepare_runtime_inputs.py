@@ -968,6 +968,47 @@ def _codesign_cdhash(path: Path) -> str:
     return m.group(1)
 
 
+_MACHO_MAGICS = (
+    b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
+    b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+)
+
+
+def _extract_addon_macho_cdhashes(addon_path: Path, work_dir: Path) -> dict[str, str]:
+    """Return {entry_path: cdhash} for every Mach-O binary packed in an NGPUADD2 addon.
+
+    Ensures prebuilt shims reused from opd2515-boot-shims.bin (e.g. bootshim/apfs_boot_util,
+    bin/unixnu-absentd, bin/unixnu-session-restorer) are always registered in the owner
+    trustcache so AMFI never SIGKILLs mount-phase-1 at boot.
+    """
+    data = addon_path.read_bytes()
+    if len(data) < 24 or data[:8] != b"NGPUADD2":
+        raise ValueError(f"{addon_path}: invalid NGPUADD2 header")
+    count, reserved, total_bytes = struct.unpack_from("<IIQ", data, 8)
+    if reserved != 0 or total_bytes != len(data) or count == 0 or count > 4096:
+        raise ValueError(f"{addon_path}: malformed NGPUADD2 header")
+    out: dict[str, str] = {}
+    stage = work_dir / "addon-macho-cdhash"
+    stage.mkdir(parents=True, exist_ok=True)
+    at = 24
+    for idx in range(count):
+        plen, _mode, size, packed = struct.unpack_from("<IIQQ", data, at)
+        at += 24
+        name = data[at : at + plen].rstrip(b"\x00").decode("utf-8", errors="replace")
+        at += (plen + 7) & ~7
+        body = zlib.decompress(data[at : at + packed])
+        if len(body) != size:
+            raise ValueError(f"{addon_path}: decompressed size mismatch for {name}")
+        at += (packed + 7) & ~7
+        if len(body) >= 4 and body[:4] in _MACHO_MAGICS:
+            tmp_bin = stage / f"macho_{idx}"
+            tmp_bin.write_bytes(body)
+            out[name] = _codesign_cdhash(tmp_bin)
+    return out
+
+
 def _find_opd_camera_binary(cam_dir: Path) -> Path | None:
     """Locate the OPDCamera.systemextension Mach-O executable inside an extracted OPDCamera-kit."""
     for sysex in sorted(cam_dir.rglob("OPDCamera.systemextension")):
@@ -1185,6 +1226,12 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             sc_bin = plugin_dir / "Shader Cache.app/Contents/MacOS" / sc_name
             if sc_bin.is_file():
                 cdhashes.append(_codesign_cdhash(sc_bin))
+        # Always include every Mach-O inside the final NGPUADD2 payload (covers prebuilt
+        # opd2515-boot-shims.bin binaries such as bootshim/apfs_boot_util, bin/unixnu-absentd,
+        # and bin/unixnu-session-restorer even when boot_shims already exists on disk).
+        addon_macho_hashes = _extract_addon_macho_cdhashes(final_addon_tmp, td_p)
+        for entry_name, entry_hash in addon_macho_hashes.items():
+            cdhashes.append(entry_hash)
 
         # Optionally include OPDCamera.systemextension CDHash from releases/companion/OPDCamera-kit.tar.zst
         cam_tar = ROOT / "releases/companion/OPDCamera-kit.tar.zst"

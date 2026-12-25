@@ -534,11 +534,13 @@ void buttonPollThread(void *, wait_result_t) {
             handleButtonTransition(prev, stableMask, comboUsed);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
+        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
         uint64_t nowNs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
         const opd2515_buttons::PowerHoldSample sample = {
             __atomic_load_n(&gLongPress, __ATOMIC_ACQUIRE) != 0u,
             lpmSleep || opd2515_sys_asleep(),
+            screenOff,
             rcP != 0 ? opd2515_buttons::KeyLevel::Unknown :
                 (raw & 1u) != 0u ? opd2515_buttons::KeyLevel::Down : opd2515_buttons::KeyLevel::Up,
             (raw & 6u) != 0u,
@@ -548,7 +550,6 @@ void buttonPollThread(void *, wait_result_t) {
             comboUsed = true; // the release does not switch the screen
             requestShutdown();
         }
-        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
         uint32_t pollMs = 25u;
         if (candMask != stableMask) {
             pollMs = 15u; // Fast debounce confirmation once any edge is seen

@@ -14,13 +14,15 @@ enum class KeyLevel : uint8_t { Up, Down, Unknown }; // Unknown: the PMIC could 
 struct PowerHoldSample {
     bool     enabled; // `kern.opd2515.power_long_press`
     bool     asleep;  // the system sleeps, is on its way there, or is still waking
+    bool     screenOff; // the panel is off
     KeyLevel power;
     bool     volume;  // a volume key is down
     uint64_t nowNs;
 };
 
-// A press counts only from a key that was seen up while the setting was on and the system awake. The press that ends
-// system sleep is therefore never a long press, however long it lasts.
+// A press counts only from a key that was seen up while the setting was on, the system awake and the panel on. The
+// press that ends system sleep is therefore never a long press, however long it lasts, and neither is one that began
+// on a dark panel, as in a bag or under a cover, even if something lights the panel meanwhile.
 struct PowerHold {
     uint64_t sinceNs = 0;
     uint8_t  ups     = 0;     // consecutive samples with the key up
@@ -32,7 +34,7 @@ constexpr uint8_t kPowerHoldUps = 2u;
 
 // Call once per poll. True exactly once per press: the power key alone has been down for kPowerHoldNs.
 inline bool powerHoldStep(PowerHold &s, const PowerHoldSample &in) {
-    if (!in.enabled || in.asleep) {
+    if (!in.enabled || in.asleep || in.screenOff) {
         s = PowerHold{};
         return false;
     }

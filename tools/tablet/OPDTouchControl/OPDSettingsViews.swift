@@ -517,7 +517,7 @@ struct OPDPowerSystemSettingsView: View {
                 ))
                 .disabled(!telemetry.powerLongPressAvailable)
                 Text(telemetry.powerLongPressAvailable
-                     ? "按满 2.5 秒立即关机，不会询问，未保存的内容会丢失；锁屏和息屏时同样有效。唤醒睡眠的那一次按键不计入。"
+                     ? "按满 2.5 秒立即关机，不会询问，未保存的内容会丢失；锁屏时同样有效。息屏时按住不会关机，唤醒睡眠的那一次按键也不计入。"
                      : "当前内核不支持，请升级至最新镜像。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

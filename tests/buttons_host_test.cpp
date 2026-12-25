@@ -19,7 +19,7 @@ namespace {
 // The poll thread's view of the keys, sampled every stepMs.
 struct Rig {
     PowerHold hold;
-    PowerHoldSample in = { true, false, KeyLevel::Up, false, 1000000000ULL };
+    PowerHoldSample in = { true, false, false, KeyLevel::Up, false, 1000000000ULL };
     uint32_t stepMs = 25u;
 
     // Runs for ms and returns how many shutdowns were asked for.
@@ -119,6 +119,33 @@ void testPressAcrossSleep() {
     CHECK(r.run(10000u) == 0);
 }
 
+void testDarkPanel() {
+    Rig r;
+    CHECK(r.run(200u) == 0);
+    r.in.screenOff = true;
+    CHECK(r.run(200u) == 0);
+    CHECK(r.press(20000u) == 0);
+    // Something else lights the panel while the key is down: that press does not count, the next one does.
+    r.in.power = KeyLevel::Down;
+    CHECK(r.run(5000u) == 0);
+    r.in.screenOff = false;
+    CHECK(r.run(20000u) == 0);
+    r.in.power = KeyLevel::Up;
+    CHECK(r.run(200u) == 0);
+    CHECK(r.press(3000u) == 1);
+    // The panel goes dark, for one sample or for good, before the time is up.
+    for (uint32_t darkMs : { 25u, 5000u }) {
+        r.in.power = KeyLevel::Down;
+        CHECK(r.run(2000u) == 0);
+        r.in.screenOff = true;
+        CHECK(r.run(darkMs) == 0);
+        r.in.screenOff = false;
+        CHECK(r.run(20000u) == 0);
+        r.in.power = KeyLevel::Up;
+        CHECK(r.run(200u) == 0);
+    }
+}
+
 void testUnreadableKey() {
     Rig r;
     CHECK(r.run(200u) == 0);
@@ -162,8 +189,9 @@ int main() {
     testVolumeCombination();
     testPressThatWakes();
     testPressAcrossSleep();
+    testDarkPanel();
     testUnreadableKey();
     testClockBackwards();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, unreadable key)");
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key)");
     return 0;
 }
