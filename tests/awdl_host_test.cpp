@@ -2509,6 +2509,27 @@ void test_restarts() {
     assert(r.retry(ms + AwdlRestarts::kRetryMs));
 }
 
+// A parameter of the interface is sent when it is changed, once, and again for an interface that may have lost it.
+void test_vdev_flag() {
+    AwdlVdevFlag f{};
+    f.created();
+    f.restarted();
+    assert(!f.due());
+    f.want = 1u;
+    assert(f.due());
+    f.told = 1u;
+    assert(!f.due());
+    f.restarted();
+    assert(f.due());
+    f.want = 0u; // turned off before it was sent again
+    assert(f.due());
+    f.told = 0u;
+    f.want = 1u;
+    f.told = 1u;
+    f.created();
+    assert(f.due());
+}
+
 // The TX slots, the reports and the queue together, as the driver uses them.
 struct SlotDriver {
     opd2515_dp::TxSlots<16u> slots = {};
@@ -3414,6 +3435,7 @@ int main() {
     test_ring_queue_limit();
     test_dead_device();
     test_restarts();
+    test_vdev_flag();
     test_ring_driver();
     test_fast_amsdu();
     test_fast_transfer();

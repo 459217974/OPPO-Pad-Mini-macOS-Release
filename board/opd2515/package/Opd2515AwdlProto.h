@@ -1595,6 +1595,18 @@ inline uint32_t awdlMgmtErrors(uint32_t errors, bool ok, bool resend) {
     return ok ? 0u : resend ? errors : errors + 1u;
 }
 
+// A firmware parameter of the AWDL interface that the serial console turns on and off. The command has no answer, so `told` is
+// only what was sent.
+struct AwdlVdevFlag {
+    static constexpr uint8_t kUnknown = 2u;
+    uint8_t want = 0u;
+    uint8_t told = 0u; // a new interface has 0
+
+    void created() { told = 0u; }
+    void restarted() { if (want != 0u || told != 0u) told = kUnknown; } // whether the value outlives a restart is not known
+    bool due() const { return told != want; }
+};
+
 enum AwdlHwPickKind : uint8_t {
     kAwdlHwReject = 0u,
     kAwdlHwHave   = 1u, // the device already holds `slot`

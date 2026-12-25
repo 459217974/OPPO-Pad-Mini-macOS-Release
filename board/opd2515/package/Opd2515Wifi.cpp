@@ -582,6 +582,10 @@ struct WifiCtrlState {
     uint32_t          awdlOffCompOk = 0u;
     uint32_t          awdlOffCompErr = 0u;
     uint32_t          awdlOffTxDropFull = 0u;
+    uint32_t          awdlOffLastErr = 0u;       // status of the last WMI_OFFCHAN_DATA_TX that failed
+    uint32_t          awdlTxWhileDown = 0u;      // frames refused because the interface was down
+    uint32_t          awdlVdevStopTimeouts = 0u; // VDEV_STOP without an answer
+    opd2515_awdl::AwdlVdevFlag awdlNoCabq = {};  // kVdevParamDisableCabq; `want` is the console's, `told` the worker's
     uint32_t          awdlTclCompOk = 0u;
     uint32_t          awdlTclCompErr = 0u;
     uint64_t          awdlTclArrivedMs = 0u; // last unicast frame a device acknowledged on a shared channel; written with txLock held
@@ -2762,7 +2766,10 @@ void wmiProcessOneEvent(bool verboseEvents) {
                 gWifi.awdlOffSlotBusy[slot] = false;
             }
             if (oc.status == 0u) gWifi.awdlOffCompOk++;
-            else gWifi.awdlOffCompErr++;
+            else {
+                gWifi.awdlOffCompErr++;
+                gWifi.awdlOffLastErr = oc.status;
+            }
             if (gWifi.lock) {
                 uint64_t cntvct = 0u;
                 __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
@@ -4921,6 +4928,17 @@ bool wifiAwdlDeleteVdev() {
     return true;
 }
 
+// Worker thread, with the interface up: sends the setting of `s6 wifi awdl nocabq` when the firmware does not have it. Tried
+// again in the next round when the command did not go out.
+__attribute__((noinline))
+void wifiAwdlTellCabq() {
+    auto &f = gWifi.awdlNoCabq;
+    const uint8_t want = f.want;
+    if (!f.due() || !wmiSetVdevParam(kVdevParamDisableCabq, want, 1u)) return;
+    f.told = want;
+    sm8845_usbcon_printf("[awdl] vdev 1 DISABLE_CABQ=%u sent\r\n", want);
+}
+
 // Center frequency for vdev 1, or 0 for 20 MHz. The firmware has stopped with "PCSS watchdog timeout PHY0 IU" with en0 on 5785 MHz
 // and an 80 MHz awdl0 on 5745 MHz, so AWDL uses 20 MHz when the two are on different channels of one 80 MHz block.
 uint32_t wifiAwdlCenterMhz(uint32_t freqMhz) {
@@ -4972,6 +4990,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
                 wmiDrainEvents(8u, false);
                 IOSleep(5);
             }
+            if (!gWifi.gotAwdlVdevStopped) gWifi.awdlVdevStopTimeouts++;
             gWifi.awdlVdevStarted = false;
         }
         if (gWifi.awdlVdevUp) {
@@ -5030,6 +5049,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
         (void)wmiSetVdevParam(kVdevParamTxEncapType, 0u, 1u);
         (void)wmiSetVdevParam(kVdevParamRxDecapType, 0u, 1u);
         (void)wmiSetVdevParam(kVdevParamDropUnencry, 0u, 1u);
+        gWifi.awdlNoCabq.created();
         sm8845_usbcon_printf("[awdl] WMI VDEV 1 (AP/RAW, type=1) created mac=%02x:%02x:%02x:%02x:%02x:%02x\r\n",
                              gWifi.awdlMac[0], gWifi.awdlMac[1], gWifi.awdlMac[2],
                              gWifi.awdlMac[3], gWifi.awdlMac[4], gWifi.awdlMac[5]);
@@ -5109,6 +5129,8 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
     gWifi.awdlVdevUp = true;
     IOSleep(10);
     wmiDrainEvents(8u, false);
+    gWifi.awdlNoCabq.restarted();
+    wifiAwdlTellCabq();
 
     // 4. Calibrate QTimer<->TSF on vdev 1 (0x5012 action=4 -> 0x5005)
     wifiAwdlRequestTsf(1u);
@@ -5154,6 +5176,7 @@ bool wifiAwdlRestartVdev() {
             wmiDrainEvents(8u, false);
             IOSleep(5);
         }
+        if (!gWifi.gotAwdlVdevStopped) gWifi.awdlVdevStopTimeouts++;
         gWifi.awdlVdevStarted = false;
     }
     if (gWifi.awdlVdevUp) {
@@ -5184,6 +5207,8 @@ bool wifiAwdlRestartVdev() {
     gWifi.awdlVdevUp = true;
     IOSleep(10);
     wmiDrainEvents(8u, false);
+    gWifi.awdlNoCabq.restarted();
+    wifiAwdlTellCabq();
     // Directly recreate HW peers for all active AWDL peers so none are orphaned after vdev bounce
     for (uint32_t i = 0; i < opd2515_awdl::kAwdlMaxPeers; ++i) {
         if (gWifi.awdl.peers[i].inUse) {
@@ -5248,6 +5273,7 @@ void wifiAwdlDoStop() {
             wmiDrainEvents(8u, false);
             IOSleep(5);
         }
+        if (!gWifi.gotAwdlVdevStopped) gWifi.awdlVdevStopTimeouts++;
         gWifi.awdlVdevStarted = false;
     }
     if (gWifi.awdlVdevUp) {
@@ -5470,6 +5496,9 @@ void wifiAwdlDumpStatus() {
         gWifi.awdlActionRxOther,
         a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
         a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic);
+    sm8845_usbcon_printf("[awdl] switches: nocabq=%u(sent %u) | stopTimeout=%u offLastErr=%u txWhileDown=%u\r\n",
+                         gWifi.awdlNoCabq.want, gWifi.awdlNoCabq.told, gWifi.awdlVdevStopTimeouts, gWifi.awdlOffLastErr,
+                         __atomic_load_n(&gWifi.awdlTxWhileDown, __ATOMIC_RELAXED));
     const auto &u = gWifi.awdlUni;
     sm8845_usbcon_printf(
         "[awdl] unicast x-chan: queued=%u delivered=%u retry=%u drop(timeout=%u retries=%u full=%u) noReport=%u now(wait=%u air=%u overdue=%u) rate=%u slowed=%u\r\n",
@@ -5614,6 +5643,8 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     if (!gWifi.awdlEnabled || !gWifi.awdlVdevUp) {
         return;
     }
+
+    wifiAwdlTellCabq();
 
     // Refresh nowMs after any synchronous start/stop/MAC-rotation above so unsigned deltas never underflow!
     nowMs = wifiNowMs();
@@ -7418,6 +7449,18 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
 
 static bool parseHexOrDecU32(const char **pp, uint32_t *out);
 
+// `s6 wifi awdl nocabq [0|1]`. False when `a` is another command.
+__attribute__((noinline))
+static bool wifiAwdlSwitchCmd(const char *a) {
+    if (strncmp(a, "nocabq", 6) != 0 || (a[6] != 0 && a[6] != ' ')) return false;
+    const char *p = a + 6;
+    uint32_t v = 0u;
+    if (*p != 0 && parseHexOrDecU32(&p, &v) && v <= 1u && *p == 0) gWifi.awdlNoCabq.want = static_cast<uint8_t>(v);
+    sm8845_usbcon_printf("[awdl] nocabq=%u (1: DISABLE_CABQ, 0x86, for vdev 1)\r\n",
+                         gWifi.awdlNoCabq.want);
+    return true;
+}
+
 // The argument of `s6 wifi awdl txrate`. `now` is the present rate, of which one of the two parts stays.
 __attribute__((noinline))
 static bool wifiParseAwdlTxRate(const char *p, uint32_t now, uint32_t *out) {
@@ -7825,6 +7868,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             wifiAwdlDumpTune();
             return true;
         }
+        if (wifiAwdlSwitchCmd(a)) return true;
         uint32_t op = WifiCtrlState::kAwdlOpNone;
         uint32_t arg0 = 0u, arg1 = 0u;
         if (strcmp(a, "start") == 0 || strncmp(a, "start ", 6) == 0) {
@@ -7858,7 +7902,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
                 return true;
             }
         } else {
-            sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl <start [mhz]|stop|status|peers|mif <n>|reoq <hw> <tid>|caps|txmode|txrate|tune|psf|chan <mhz>|roc <mhz> [ms]>\r\n");
+            sm8845_usbcon_printf("[awdl] usage: s6 wifi awdl <start [mhz]|stop|status|peers|mif <n>|reoq <hw> <tid>|caps|txmode|txrate|tune|nocabq|psf|chan <mhz>|roc <mhz> [ms]>\r\n");
             return true;
         }
         uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
@@ -8388,7 +8432,10 @@ extern "C" void opd2515_wifi_awdl_set_mac(const uint8_t mac[6]) {
 
 extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
     if (!eth || len < 14u || len > 1514u) return -EINVAL;
-    if (!gWifi.awdlVdevUp) return -ENETDOWN;
+    if (!gWifi.awdlVdevUp) {
+        __atomic_fetch_add(&gWifi.awdlTxWhileDown, 1u, __ATOMIC_RELAXED);
+        return -ENETDOWN;
+    }
     uint8_t *raw = static_cast<uint8_t *>(IOMallocData(kAwdlRawBufBytes));
     if (!raw) return -ENOMEM;
     uint32_t rawLen = opd2515_awdl::encapEthToAwdlRaw80211(

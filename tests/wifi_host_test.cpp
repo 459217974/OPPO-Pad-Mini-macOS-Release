@@ -1821,6 +1821,12 @@ static void testWifiDiagAndVrmAgg() {
             assert(awdlSelectDataTxPath(kAwdlTxModeRing, cross, group, waiting) == awdlSelectDataTxPath(0u, cross, group, waiting));
         }
     }
+    // WMI_VDEV_PARAM_DISABLE_CABQ for the AWDL interface
+    {
+        uint8_t cmd[16] = {};
+        assert(buildWmiVdevSetParamCmd(cmd, 1u, kVdevParamDisableCabq, 1u) == 16u);
+        assert(rdLe32(cmd + 4u) == 1u && rdLe32(cmd + 8u) == 0x86u && rdLe32(cmd + 12u) == 1u);
+    }
     // WMI_RESMGR: the firmware's report of the shares of the channel time
     {
         const uint32_t w[9] = { 0x04100004u, 2u, 0x00120018u, 0x04110008u, 5200u, 40u, 0x04110008u, 5745u, 60u };
