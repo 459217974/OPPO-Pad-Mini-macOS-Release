@@ -105,7 +105,7 @@ constexpr uint8_t LastPlain = 0, LastLarger = 1;
 struct QcomIrisBuffer { IOMemoryDescriptor *memory; };
 struct Device {
     std::recursive_mutex lock;
-    bool open = false, outputOn = false, captureOn = false, larger = false, toldSize = false;
+    bool open = false, outputOn = false, captureOn = false, larger = false, toldSize = false, stalled = false;
     uint32_t session = 0;
     struct Slot { IOMemoryDescriptor *memory; const QcomIrisBuffer *map; bool queued; } capture[32] = {};
     struct Frame { uint32_t index; int64_t frame; uint8_t last; };
@@ -143,7 +143,7 @@ static void pump() {
     {
         std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
         Device &d = gDevice;
-        while (d.open && d.outputOn && !d.frames.empty()) {
+        while (d.open && d.outputOn && !d.stalled && !d.frames.empty()) {
             const Device::Frame f = d.frames.front();
             const bool change = f.last == LastLarger && !d.larger;
             if (!d.captureOn || change) {
@@ -301,9 +301,11 @@ struct Player {
     std::map<uint32_t, int32_t> replies;   // by type, the last one's error
     unsigned hold = 3;                     // surfaces on screen, or on their way to it
     int failDbuf = -1;                     // so many Dbufs answered, then one refused; -1: none
+    uint32_t smallest = 0;                 // surfaces below are of a pool that is no more
     bool stop = false;
     uint64_t request = 0;
     int64_t given = 0;
+    Bytes description;
     std::thread thread;
 
     Bytes start(uint32_t type, uint32_t flags, uint64_t id) const {
@@ -314,6 +316,7 @@ struct Player {
         return m;
     }
     void send(const Bytes &m, const uint32_t *surface = nullptr) { vt_host_message(host, m.data(), uint32_t(m.size()), surface, surface ? 1 : 0); }
+    void giveBack(uint32_t id) { if (id >= smallest) pool.push_back(id); }   // the lock held
     void answer(const Bytes &m) {
         Header h;
         assert(header(m.data(), uint32_t(m.size()), h));
@@ -334,7 +337,16 @@ struct Player {
         } else if (h.type == cc("Dfub")) {
             std::lock_guard<std::mutex> guard(lock);
             assert(param(m.data(), uint32_t(m.size()), cc(",uu+"), uuids));
-            for (uint32_t at = 0; at < uuids.size; at += 16) pool.push_back(be32(uuids.value + at));
+            for (uint32_t at = 0; at < uuids.size; at += 16) giveBack(be32(uuids.value + at));
+        } else if (h.type == cc("Dpba")) {
+            // Another picture size: a new pool, of surfaces that large, the old one's gone or going as they come back.
+            std::lock_guard<std::recursive_mutex> device(gDevice.lock);
+            std::lock_guard<std::mutex> guard(lock);
+            if (gDevice.larger) {
+                pool.clear();
+                for (uint32_t i = 0; i < 12; ++i) pool.push_back(Large + i);
+                smallest = Large;
+            }
         } else if (h.type == cc("Demt")) {
             int64_t frame = -1;
             int32_t error = 0, info = 0;
@@ -345,7 +357,7 @@ struct Player {
                 std::lock_guard<std::mutex> guard(lock);
                 assert(back.emplace(frame, Answer{error, (info & 2) != 0}).second);   // each frame once
                 if (param(m.data(), uint32_t(m.size()), cc(",uui"), uuids)) shown.push_back(be32(uuids.value));
-                while (shown.size() > hold) { pool.push_back(shown.front()); shown.pop_front(); }
+                while (shown.size() > hold) { giveBack(shown.front()); shown.pop_front(); }
             }
             wake.notify_all();
             send(start(h.type, FlagGuestReply, h.request));
@@ -395,7 +407,7 @@ struct Player {
         Bytes m = start(cc("+dec"), FlagRequest, ++request);
         addParam(m, ",cod", "=s32", number(cc(codec), 4));
         assert(!ask(m, cc("+dec")));
-        Bytes description(86);
+        description.resize(86);
         put32(description.data() + 4, cc(codec));
         description[32] = Stride >> 8; description[34] = 512 >> 8;
         if (cc(codec) == cc("avc1")) {
@@ -408,7 +420,10 @@ struct Player {
             description.insert(description.end(), a.begin(), a.end());
         }
         put32(description.data(), uint32_t(description.size()));
-        m = start(cc("dsta"), FlagRequest, ++request);
+        begin();
+    }
+    void begin() {
+        Bytes m = start(cc("dsta"), FlagRequest, ++request);
         addParam(m, ",fds", "=fds", description);
         assert(!ask(m, cc("dsta")));
     }
@@ -495,6 +510,39 @@ static void testLostFrame() {
         p->end();
         delete p;
     }
+    // Switched off while the frames are dropped: the next one is decoded, and none is dropped for the old loss once it is on again.
+    for (const Codec codec : {Codec::Vp9, Codec::Av1}) {
+        vt_host_lost_frame = 1;
+        Player *p = open(codec);
+        gFailAllocations = 1;
+        p->give(sampleFor(codec, true));
+        const int64_t dropped = p->give(sampleFor(codec, false));
+        vt_host_lost_frame = 0;
+        const int64_t off = p->give(sampleFor(codec, false));
+        vt_host_lost_frame = 1;
+        const int64_t on = p->give(sampleFor(codec, false));
+        p->settle();
+        assert(p->of(dropped).dropped && decoded(off) && !p->of(off).dropped && decoded(on) && !p->of(on).dropped);
+        assert((p->session()->replayCount != 0) == (codec == Codec::Av1));   // its first frame is a sync sample, as without the switch
+        p->end();
+        delete p;
+    }
+    // Started again by the player: what was lost before is no matter.
+    {
+        vt_host_lost_frame = 1;
+        Player p("av01");
+        p.give(av1(true));
+        p.settle();
+        gFailAllocations = 1;
+        p.give(av1(false));
+        const int64_t dropped = p.give(av1(false));
+        p.settle();
+        p.begin();
+        const int64_t next = p.give(av1(false));
+        p.settle();
+        assert(p.of(dropped).dropped && decoded(next) && !p.of(next).dropped);
+        p.end();
+    }
     // In pieces, the second one without room: the first alone tells that it was a sync sample.
     for (const bool lostKey : {false, true}) {
         vt_host_lost_frame = 1;
@@ -577,9 +625,26 @@ static void testKeep() {
         IOSleep(500);
         assert(vt_host_kept.idleBytes);
         waitIdleGone(700);
+        for (unsigned waited = 0; wiredPages() != 6 * bytesOf(1) / 4096 && waited < 1000; ++waited) IOSleep(1);   // the last one's release
         assert(p.session()->open && gDevice.opens == 1 && wiredPages() == 6 * bytesOf(1) / 4096);
         frames(p, 40);
         assert(vt_host_kept.idleBytes && gDevice.opens == 1);
+        p.end();
+    }
+    // Many frames given at once, which the device takes longer over than a second: no pause, the idle ones stay from picture to picture.
+    {
+        Player p("vp09");
+        p.give(vp9(true));
+        frames(p, 40);
+        { std::lock_guard<std::recursive_mutex> guard(gDevice.lock); gDevice.stalled = true; }
+        for (int i = 0; i < 3; ++i) p.give(vp9(false));
+        waitIdleGone(1300);
+        { std::lock_guard<std::recursive_mutex> guard(gDevice.lock); gDevice.stalled = false; }
+        pump();
+        p.settle();
+        IOSleep(100);
+        assert(vt_host_kept.idleBytes);
+        waitIdleGone(1200);
         p.end();
     }
     // Other memory behind a surface that the player has: never the old one (the device model's check).
@@ -638,19 +703,13 @@ static void testKeep() {
         p.give(vp9(true));
         frames(p, 40);
         gDevice.failStreamoff = refused;
-        {
-            std::lock_guard<std::mutex> guard(p.lock);
-            for (uint32_t i = 0; i < 12; ++i) p.pool.push_front(Large + i);
-        }
+        const uint32_t errors = vt_host_errors;
         p.give(vp9(true, LastLarger));
         frames(p, 30, LastLarger);
-        const uint32_t errors = vt_host_errors;
-        p.settle();
-        assert(vt_host_errors == errors);
         if (refused) {
             assert(!gDevice.failStreamoff && p.of(p.given).dropped);   // up to the next key frame
         } else {
-            assert(!p.of(p.given).dropped && gDevice.opens == 1);
+            assert(!p.of(p.given).dropped && gDevice.opens == 1 && vt_host_errors == errors);
             std::lock_guard<std::recursive_mutex> hold(gMemoryLock);
             for (uint32_t id = 1; id <= 12; ++id) if (gLookedUp.count(id)) expectUnwired(id);
         }

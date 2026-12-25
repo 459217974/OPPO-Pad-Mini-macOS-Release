@@ -1998,7 +1998,8 @@ void workerMain(void *argument, wait_result_t) {
             if (feedInput(s)) continue;
             answerFinish(s);
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
-            const uint64_t keepUntil = s->lastInputAt + millisecondsToAbsolute(IdleCloseMs);
+            // From the last frame given or handed over: many given at once can take the device longer than that.
+            const uint64_t keepUntil = (s->lastOutAt > s->lastInputAt ? s->lastOutAt : s->lastInputAt) + millisecondsToAbsolute(IdleCloseMs);
             if (s->kept.idleBytes() && (!keeping() || mach_absolute_time() >= keepUntil)) {   // paused: what the slots hold stays wired
                 const bool tight = !keeping();
                 IOLockUnlock(s->lock);
@@ -3869,8 +3870,9 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, bool &sync) {
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
+    if (!vt_host_lost_frame) s->lost.clear();   // switched off meanwhile: no frame waits for a sync sample, nor when it is on again
     sync = syncSample(s, sdat.body, sdat.body + sdat.size);
-    if (vt_host_lost_frame && s->lost.drops(sync)) {
+    if (s->lost.drops(sync)) {
         handOverDropped(s, frame, false);
         vt_host_frames_in = vt_host_frames_in + 1;
         return 0;
@@ -4211,8 +4213,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         if (taken == Pieces::Result::Held) {
             int64_t first;
             const uint8_t *data, *end;
-            if (vt_host_lost_frame && paramS64(m, n, cc(",frm"), first))
-                s->pieceSync = frontOfSample(m, n, data, end) && syncSample(s, data, end, true);
+            if (paramS64(m, n, cc(",frm"), first))
+                s->pieceSync = vt_host_lost_frame && frontOfSample(m, n, data, end) && syncSample(s, data, end, true);
             break;
         }
         if (taken == Pieces::Result::Joined) {
