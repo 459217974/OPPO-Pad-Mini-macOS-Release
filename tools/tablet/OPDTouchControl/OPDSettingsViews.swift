@@ -671,7 +671,7 @@ struct OPDPowerSystemSettingsView: View {
             OPDOptionalSwitchSection(
                 telemetry: telemetry,
                 title: "Wi-Fi",
-                label: "无响应时自动重新连接",
+                label: "连接失效时自动重新连接",
                 sw: .wifiAutoRejoin,
                 explanation: "默认关闭。开启后，如果路由器不再认得这台平板（例如路由器重启过），平板会断开并重新连接，网络会中断几秒。只对启用了管理帧保护的网络有效，WPA3 网络都已启用。"
             )
