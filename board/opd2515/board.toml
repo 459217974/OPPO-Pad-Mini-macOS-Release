@@ -369,8 +369,11 @@ opd2515-efi-map = "0000000000000000000000000000000000000000000000000000000000000
 # No Apple PMGR / SEP on SM8845P; required so AMFI does not panic waiting for PMGR.
 vmm-present = 1
 "sleep-disabled" = 1
-# Raise desiredvnodes from xsmall 1024 to 32768 so macOS desktop does not suffer vnode jetsam.
-"kern.maxvnodes" = 32768
+# Size of the kernel's file table; without this it is CONFIG_VNODES (1024) and the desktop runs out of vnodes.
+# When the table is full, opening a file throws out another one with its cached pages. Songyt1110 measured on an
+# OPD2515 that reading 60000 small files again takes 1.3 s with 131072 and 2.3-2.7 s with 32768, for about 20 MB of
+# kernel memory. Apple's kernel uses 263168 from 16 GB on. `sysctl kern.maxvnodes=<n>` changes it until the restart.
+"kern.maxvnodes" = 131072
 
 [package]
 unixnu = "../../work/UniXNU"

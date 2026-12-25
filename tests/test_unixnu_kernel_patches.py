@@ -1469,6 +1469,13 @@ int main(void) {
 }
 """)
 
+    def test_file_table_size(self) -> None:
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]
+        self.assertGreater(size, 60000)  # the files of the measurement that board.toml names fit
+        # Apple's rule in bsd/dev/unix_startup.c, for the 10.31 GiB that macOS has here, is the most the table may take.
+        self.assertLessEqual(size, int(10.31 * 2**30) // 65536 + 1024)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
