@@ -6,6 +6,12 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
+/// "macOS 27.3", or "macOS 27.3.1" for an update.
+let opdMacOSName: String = {
+    let v = ProcessInfo.processInfo.operatingSystemVersion
+    return "macOS \(v.majorVersion).\(v.minorVersion)" + (v.patchVersion > 0 ? ".\(v.patchVersion)" : "")
+}()
+
 // MARK: - Root Container View
 
 @available(macOS 26.0, *)
@@ -834,7 +840,7 @@ private struct OPDDisplayStepView: View {
                                         Text("OPPO Pad")
                                             .font(.system(size: opt.sampleSize, weight: .bold))
                                             .foregroundStyle(Color(white: 0.10))
-                                        Text("macOS 27.3")
+                                        Text(opdMacOSName)
                                             .font(.system(size: max(opt.sampleSize - 2.2, 7.5)))
                                             .foregroundStyle(Color(white: 0.42))
                                     }

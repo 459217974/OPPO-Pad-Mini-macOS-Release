@@ -703,7 +703,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, !launchOPDMark else { return }
                 self.hudController?.show(content: OPDHUDContent(
                     icon: "sparkles",
-                    title: "欢迎使用 macOS 27.3",
+                    title: "欢迎使用 \(opdMacOSName)",
                     subtitle: "OPPO Pad 控制中心已在顶部菜单栏就绪"
                 ))
             }

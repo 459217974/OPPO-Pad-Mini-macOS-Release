@@ -387,6 +387,7 @@ unixnu = "../../work/UniXNU"
 
 # Values that differ for macOS 27.3.1 (26C91), used with `./unixnu <command> --os macos-27.3.1-26C91` (OPD_OS_BUILD=26C91 for the scripts here).
 [os_overrides."macos-27.3.1-26C91".payload]
+title = "OPPO Pad Mini (OPD2515) - macOS 27.3.1 XNU"
 # The entries of [payload] text_fixups in the same order, at their places in 26C91 (scripts/relocate_text_fixups.py and
 # configs/text-fixup-places.toml). What each one does is described there. Not run on the device yet.
 text_fixups = [
