@@ -100,6 +100,7 @@ void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFail
 void     opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
                                  uint32_t *outDecSessions, uint32_t *outEncSessions,
                                  uint64_t *outFramesOut, uint64_t *outErrors, uint32_t *outCbFsr);
+uint32_t opd2515_video_get_cb_faults(void);
 
 void     opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
                                  uint8_t *outSpkActive, uint8_t *outMicActive,
@@ -358,13 +359,21 @@ static void sampleVideo(void *, Opd2515SubsysEntryV1 *e) {
     else if (enc > 0u) { e->health = OPD_SUBSYS_HEALTH_OK; st = "硬编中"; }
     else if (susp || !powered) { e->health = OPD_SUBSYS_HEALTH_SLEEP; st = "休眠空闲"; }
     else { e->health = OPD_SUBSYS_HEALTH_OK; st = "就绪空闲"; }
-    snprintf(e->summary, sizeof(e->summary), "%s · dec=%u enc=%u · frames=%llu",
-             st, dec, enc, (unsigned long long)fOut);
+    // smmuFsr says whether the context bank faults now; faults says that it did since boot
+    const uint32_t faults = opd2515_video_get_cb_faults();
+    if (faults != 0u) {
+        snprintf(e->summary, sizeof(e->summary), "%s · dec=%u enc=%u · frames=%llu · smmu=%u",
+                 st, dec, enc, (unsigned long long)fOut, faults);
+    } else {
+        snprintf(e->summary, sizeof(e->summary), "%s · dec=%u enc=%u · frames=%llu",
+                 st, dec, enc, (unsigned long long)fOut);
+    }
     opd_subsys_add_kv(e, "state", st, "");
     addKvU32(e, "dec", dec, "");
     addKvU32(e, "enc", enc, "");
     addKvU64(e, "frames", fOut, "");
     addKvU64(e, "errors", errs, "");
+    addKvU32(e, "smmu_faults", faults, "");
 }
 
 __attribute__((noinline))

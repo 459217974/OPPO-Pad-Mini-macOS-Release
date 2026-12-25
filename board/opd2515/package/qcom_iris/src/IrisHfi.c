@@ -59,7 +59,7 @@ void qcom_iris_queues_init(const struct qcom_iris_queues *q, volatile uint32_t *
     t->qhdr_size = sizeof(struct qcom_iris_queue_header);
     t->num_q = QcomIrisNumQ;
     t->num_active_q = QcomIrisNumQ;
-    if (sfr) sfr[0] = QCOM_IRIS_SFR_SIZE;
+    if (sfr) {sfr[0] = QCOM_IRIS_SFR_SIZE; sfr[1] = 0;}   /* no text from the firmware's previous run */
     /* Iris4 mmap_buf at +0x2ff000: zeroed 4 KiB page with u32[0] = 1 */
     zero(q->base + QCOM_IRIS_MMAP_OFFSET, 4096u);
     *(volatile uint32_t *)(q->base + QCOM_IRIS_MMAP_OFFSET) = 1u;

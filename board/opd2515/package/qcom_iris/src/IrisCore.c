@@ -5,8 +5,10 @@
 #include <string.h>
 #ifdef KERNEL
 #include <sys/errno.h>
+int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);   /* libkern.h needs the BSD headers */
 #else
 #include <errno.h>
+#include <stdio.h>
 #endif
 
 static void note(struct qcom_iris_core *c, const char *text) {if (c->ops->log) c->ops->log(c->ops->context, text);}
@@ -237,15 +239,49 @@ void qcom_iris_core_remove_session(struct qcom_iris_core *c, struct qcom_iris_se
         if (c->sessions[i] == s) c->sessions[i] = NULL;
 }
 
+/* The firmware's reason for a crash: text after the size word of the SFR buffer, on one line. The firmware may leave it
+ * unterminated and can overwrite the size word, so the buffer's own size and the caller's bound it. */
+static void sfr_text(const struct qcom_iris_core *c, char *to, size_t capacity)
+{
+    const volatile uint8_t *from = c->sfr ? (const volatile uint8_t *)(c->sfr + 1) : NULL;
+    size_t n = 0;
+    while (from && n < capacity - 1 && n < QCOM_IRIS_SFR_SIZE - sizeof *c->sfr) {
+        const uint8_t ch = from[n];
+        if (!ch) break;
+        to[n++] = ch >= 0x20 && ch <= 0x7e ? (char)ch : ' ';
+    }
+    while (n && to[n - 1] == ' ') --n;
+    to[n] = 0;
+}
+
 /* iris_hfi_gen2_handle_system_error: every session fails, recovery runs after the handler's delay */
 static void system_error(struct qcom_iris_core *c, uint32_t type)
 {
+    char reason[128], line[192];
     c->last_error = type;
+    c->system_errors++;
     c->state = QcomIrisCoreError;
-    note(c, "iris: system error");
+    sfr_text(c, reason, sizeof reason);
+    snprintf(line, sizeof line, "iris: system error 0x%08x: %s", type, reason[0] ? reason : "no reason given");
+    note(c, line);
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
         if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], type);
     c->ops->schedule_recovery(c->ops->context, QCOM_IRIS_RECOVERY_MS);
+}
+
+/* One message for a session; an error the firmware reports in it gets a line. */
+static void session_message(struct qcom_iris_core *c, struct qcom_iris_session *s)
+{
+    const bool failed = s->state == QcomIrisError;
+    qcom_iris_session_handle(s, c->message);
+    if (failed || s->state != QcomIrisError) return;
+    const uint64_t now = c->ops->now_ms(c->ops->context);
+    if (c->session_errors++ && now - c->session_error_logged_ms < QCOM_IRIS_SESSION_LOG_MS) return;
+    c->session_error_logged_ms = now;
+    char line[96];
+    snprintf(line, sizeof line, "iris: session %u (%s, codec %u) error 0x%08x, %u since boot", s->session_id,
+             s->encoder ? "encoder" : "decoder", (unsigned)s->codec, s->last_error, c->session_errors);
+    note(c, line);
 }
 
 static void handle(struct qcom_iris_core *c, uint32_t size)
@@ -254,7 +290,7 @@ static void handle(struct qcom_iris_core *c, uint32_t size)
     const struct qcom_iris_hfi_header *h = (const struct qcom_iris_hfi_header *)c->message;
     if (h->session_id) {
         for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
-            if (c->sessions[i] && c->sessions[i]->session_id == h->session_id) {qcom_iris_session_handle(c->sessions[i], c->message); return;}
+            if (c->sessions[i] && c->sessions[i]->session_id == h->session_id) {session_message(c, c->sessions[i]); return;}
         return;   /* iris_get_instance found none */
     }
     struct qcom_iris_system_event e;

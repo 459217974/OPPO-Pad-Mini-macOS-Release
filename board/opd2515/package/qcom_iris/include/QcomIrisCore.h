@@ -21,6 +21,7 @@ extern "C" {
 #define QCOM_IRIS_RESPONSE_TIMEOUT_MS 1000u                  /* HW_RESPONSE_TIMEOUT_VALUE */
 #define QCOM_IRIS_AUTOSUSPEND_MS (QCOM_IRIS_RESPONSE_TIMEOUT_MS + 500u)   /* AUTOSUSPEND_DELAY_VALUE */
 #define QCOM_IRIS_RECOVERY_MS 10u                            /* the system error handler's delay */
+#define QCOM_IRIS_SESSION_LOG_MS 1000u                       /* at most one line about session errors in this time */
 enum {QcomIrisMaxSessions = 16};
 enum qcom_iris_core_state {QcomIrisCoreDeinit = 1, QcomIrisCoreInit, QcomIrisCoreError};
 
@@ -68,6 +69,8 @@ struct qcom_iris_core {
     struct qcom_iris_session *sessions[QcomIrisMaxSessions];
     char version[128];
     uint32_t last_error;              /* the type of the last system error */
+    uint32_t system_errors, session_errors;
+    uint64_t session_error_logged_ms;
     unsigned recoveries;
     uint32_t debug_level;   /* the firmware debug message kinds asked for at init (qcom_iris_system_debug); 0: none */
     uint8_t message[QCOM_IRIS_CORE_PKT_SIZE];

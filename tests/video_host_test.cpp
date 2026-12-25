@@ -340,11 +340,59 @@ static void testVtWireBplistAndEncoderProps() {
     }
 }
 
+// A context bank with write-1-to-clear FSR.
+struct FakeBank {
+    uint32_t fsr = 0x400u, farLo = 0u, farHi = 0u, fsynr0 = 0u;
+    int clears = 0;
+    void fault(uint32_t at) {
+        if (fsr & 2u) { fsr |= 1u << 31; return; } // the first one stays latched
+        fsr |= 2u; farLo = at; farHi = 1u; fsynr0 = 0x11u;
+    }
+    bool take(CbFaultRecord &r, uint64_t now) {
+        return takeCbFault(r, [this](uint32_t off) {
+            // the first fault's address is gone once FSR is clear
+            assert(off == kCbFsr || (fsr & 2u) != 0u);
+            return off == kCbFsr ? fsr : off == kCbFar ? farLo : off == kCbFar + 4u ? farHi : fsynr0;
+        }, [this](uint32_t off, uint32_t v) { assert(off == kCbFsr); fsr &= ~(v & kCbFsrFaultBits); ++clears; }, now);
+    }
+};
+
+static void testCbFaultRecord() {
+    FakeBank b;
+    CbFaultRecord r = {};
+    assert(!b.take(r, 1000u) && b.clears == 0 && r.count == 0u);
+    assert(reportedCbFsr(r, b.fsr, 1000u) == 0x400u);
+
+    b.fault(0x1000u);
+    b.fault(0x2000u);
+    assert(b.take(r, 5u)); // the first record prints, however early
+    assert(r.count == 1u && r.fsr == 0x80000402u && r.far == 0x100001000ULL && r.fsynr0 == 0x11u);
+    assert(b.fsr == 0x400u && b.clears == 1);
+
+    // seen for a while after the clear, then only in the count
+    assert(reportedCbFsr(r, b.fsr, 6u) == 0x80000402u);
+    assert(reportedCbFsr(r, b.fsr, 5u + kCbFaultCurrentMs - 1u) == 0x80000402u);
+    assert(reportedCbFsr(r, b.fsr, 5u + kCbFaultCurrentMs) == 0x400u && r.count == 1u);
+    assert(reportedCbFsr(r, 0x402u, 1000000u) == 0x402u);
+    assert(reportedCbFsr(r, kCbFsrUnavailable, 6u) == kCbFsrUnavailable);
+
+    // the next fault has its own address; the lines are limited, the count is not
+    b.fault(0x3000u);
+    assert(!b.take(r, 5u + kCbFaultPrintMs - 1u) && r.count == 2u && r.far == 0x100003000ULL);
+    b.fault(0x4000u);
+    assert(b.take(r, 5u + kCbFaultPrintMs) && r.count == 3u);
+
+    // a bank that does not answer is left alone
+    b.fsr = kCbFsrUnavailable;
+    assert(!b.take(r, 9000u) && r.count == 3u && b.clears == 3);
+}
+
 int main() {
+    testCbFaultRecord();
     testHardwareConstants();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
-    std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");
+    std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + SMMU fault record + VtWire bplist00 ASan+UBSan 100%% OK)\n");
     return 0;
 }

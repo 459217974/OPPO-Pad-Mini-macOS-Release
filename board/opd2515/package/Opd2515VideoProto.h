@@ -526,6 +526,51 @@ inline void parseSysResponse(const uint8_t *buf, uint32_t len, SysRespSummary &o
     }
 }
 
+// ============================================================================
+// Faults of the VPU's apps-SMMU context bank
+// ============================================================================
+constexpr uint32_t kCbFsr             = 0x58u; // write 1 to clear
+constexpr uint32_t kCbFar             = 0x60u; // 64 bits
+constexpr uint32_t kCbFsynr0          = 0x68u;
+constexpr uint32_t kCbFsrFaultBits    = 0xc00001feu; // the format field [10:9] reads non-zero on a clean bank
+constexpr uint32_t kCbFsrUnavailable  = 0xffffffffu;
+constexpr uint64_t kCbFaultCurrentMs  = 10000u;
+constexpr uint64_t kCbFaultPrintMs    = 1000u;
+
+// The bank latches its first fault until FSR is cleared, so each record is taken together with the clear: count says
+// that faults happened since boot, atMs whether they still do.
+struct CbFaultRecord {
+    uint32_t count;     // records taken; one covers every fault since the record before it
+    uint32_t fsr, fsynr0;
+    uint64_t far, atMs, printedMs;
+};
+
+inline bool cbFsrIsFault(uint32_t fsr) { return fsr != kCbFsrUnavailable && (fsr & kCbFsrFaultBits) != 0u; }
+
+// rd(offset) and wr(offset, value) access the bank. Returns whether to print the record: the first one, then at most
+// one per kCbFaultPrintMs. The caller serializes the calls.
+template <typename Rd, typename Wr>
+bool takeCbFault(CbFaultRecord &r, Rd rd, Wr wr, uint64_t nowMs) {
+    const uint32_t fsr = rd(kCbFsr);
+    if (!cbFsrIsFault(fsr)) return false;
+    r.fsr = fsr;
+    const uint64_t farLo = rd(kCbFar), farHi = rd(kCbFar + 4u);
+    r.far = farHi << 32 | farLo;
+    r.fsynr0 = rd(kCbFsynr0);
+    wr(kCbFsr, fsr); // last: a fault that follows overwrites FAR and FSYNR0
+    r.atMs = nowMs;
+    const bool print = r.count++ == 0u || nowMs - r.printedMs >= kCbFaultPrintMs;
+    if (print) r.printedMs = nowMs;
+    return print;
+}
+
+// The FSR to show for the bank: a cleared fault counts as present for kCbFaultCurrentMs, so that a reader that polls
+// slower than the records are taken sees it.
+inline uint32_t reportedCbFsr(const CbFaultRecord &r, uint32_t liveFsr, uint64_t nowMs) {
+    if (liveFsr == kCbFsrUnavailable || cbFsrIsFault(liveFsr)) return liveFsr;
+    return r.count != 0u && nowMs - r.atMs < kCbFaultCurrentMs ? r.fsr : liveFsr;
+}
+
 } // namespace opd2515_video
 
 #endif // OPD2515_VIDEO_PROTO_H
