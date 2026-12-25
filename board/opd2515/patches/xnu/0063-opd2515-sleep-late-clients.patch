@@ -1,0 +1,38 @@
+Name on the USB console the programs and drivers that let a sleep or wake wait until the time ran out.
+
+IOServicePM knows them when the time is over, but says so only in the system log. For the root domain the two places
+that log a timeout now also write one line to the console: programs with their pid, drivers with their name. Nothing
+is printed when everyone answers.
+
+The idea is from Songyt1110 (a0e7798).
+
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index f1e13ba..183c4bd 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -6221,6 +6221,8 @@ IOService::tellChangeDown( unsigned long stateNum )
+ //
+ //*********************************************************************************
+ 
++extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
++
+ static void
+ logAppTimeouts( OSObject * object, void * arg )
+ {
+@@ -6250,6 +6252,7 @@ logAppTimeouts( OSObject * object, void * arg )
+ 			}
+ 
+ 			PM_ERROR("PM notification timeout (pid %d, %s)\n", pid, name);
++			sm8845_usbcon_printf("\r\n[pm] no answer: pid %d %s\r\n", pid, name);
+ 
+ 			// TODO: record message type if possible
+ 			IOService::getPMRootDomain()->pmStatsRecordApplicationResponse(
+@@ -6280,6 +6283,8 @@ logClientTimeouts( OSObject * object, void * arg )
+ 				PM_ERROR("PM %snotification timeout (%s)\n",
+ 				    isPriorityClient ? "priority " : "",
+ 				    IOService::getPMRootDomain()->getNotificationClientName(object));
++				sm8845_usbcon_printf("\r\n[pm] no answer: %s\r\n",
++				    IOService::getPMRootDomain()->getNotificationClientName(object));
+ 			} else {
+ 				// Non root domain clients
+ 				char id[30];

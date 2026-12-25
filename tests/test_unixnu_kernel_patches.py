@@ -54,6 +54,19 @@ def _is_valid_unified_diff(path: Path) -> bool:
     return bool(re.search(r"^---\s+\S+", text, re.M) and re.search(r"^\+\+\+\s+\S+", text, re.M))
 
 
+def _patch_hunks(name: str) -> list[tuple[str, str]]:
+    """The (before, after) text of every hunk of an XNU patch."""
+    hunks: list[tuple[str, str]] = []
+    text = (XNU_DIR / name).read_text(encoding="utf-8")
+    for part in re.split(r"^@@ .*\n", text, flags=re.M)[1:]:
+        lines = re.split(r"^(?:diff --git|--- a/)", part, maxsplit=1, flags=re.M)[0].splitlines()
+        hunks.append((
+            "".join(line[1:] + "\n" for line in lines if line[:1] in (" ", "-")),
+            "".join(line[1:] + "\n" for line in lines if line[:1] in (" ", "+")),
+        ))
+    return hunks
+
+
 class UniXnuKernelPatchTests(unittest.TestCase):
     def test_xnu_series_matches_disk_and_is_ordered(self) -> None:
         self.assertTrue(SERIES_FILE.is_file(), f"Missing {SERIES_FILE}")
@@ -1237,6 +1250,254 @@ int main(void) {
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def _run_c(self, source: str) -> None:
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+        with tempfile.TemporaryDirectory() as tmp:
+            c_file, binary = Path(tmp) / "t.c", Path(tmp) / "t"
+            c_file.write_text(source, encoding="utf-8")
+            built = subprocess.run(
+                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
+                 str(c_file), "-o", str(binary)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def test_idle_state_is_taken_away_after_failures_in_a_row(self) -> None:
+        """Run opd2515_psci_idle_wfi() as patches 0014 and 0060 leave it, with a scripted firmware."""
+        code = _patch_hunks("0014-opd2515-psci-cpu-idle.patch")[-1][1]
+        code = code[code.index("#define OPD_PSCI_CPUS"):]
+        for before, after in _patch_hunks("0060-opd2515-idle-failures-in-a-row.patch"):
+            self.assertEqual(code.count(before), 1, before)
+            code = code.replace(before, after)
+        code, n = re.subn(
+            r"(?ms)^static int32_t\nopd_psci_smc\(.*?^}\n",
+            "static int32_t opd_psci_smc(uint64_t fn, uint64_t arg) { return firmware(fn, arg); }\n", code,
+        )
+        self.assertEqual(n, 1)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <strings.h>
+#define __builtin_arm_rsr64(name) 0ull
+#define __builtin_arm_wfi() do {} while (0)
+static uint64_t ticks = 1000;
+static uint64_t mach_absolute_time(void) { return ticks++; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
+static int32_t c4_answer, cl5_answer;
+static int32_t firmware(uint64_t fn, uint64_t arg) {
+    assert(fn == 0xc4000001u);
+    return arg == 0x01000054u ? cl5_answer : c4_answer;
+}
+""" + code + r"""
+static void enter(unsigned cpu, int32_t answer, unsigned times) {
+    c4_answer = answer;
+    while (times--) opd2515_psci_idle_wfi(cpu, ticks + 100000000ull);
+}
+static uint64_t fails(void) {
+    uint64_t n = 0;
+    opd2515_psci_idle_get_stats(0, 0, 0, 0, 0, 0, 0, 0, &n, 0, 0, 0);
+    return n;
+}
+int main(void) {
+    /* 70 failures, never eight in a row: the state stays. The total is still reported. */
+    assert(opd2515_psci_idle_set_mode(1) == 0);
+    for (int i = 0; i < 10; i++) { enter(0, -2, 7); enter(0, 0, 1); }
+    assert(opd2515_psci_idle_get_mode() == 1 && fails() == 70);
+    /* Two cores do not add up. */
+    enter(1, -2, 7); enter(2, -2, 7);
+    assert(opd2515_psci_idle_get_mode() == 1);
+    enter(1, -2, 1);
+    assert(opd2515_psci_idle_get_mode() == 0);
+    /* Setting the mode starts over. */
+    assert(opd2515_psci_idle_set_mode(1) == 0 && fails() == 0);
+    enter(2, -2, 7);
+    assert(opd2515_psci_idle_get_mode() == 1);
+    enter(2, -2, 1);
+    assert(opd2515_psci_idle_get_mode() == 0);
+
+    /* The cluster state always fails and C4 works in between: the cluster state goes, C4 stays. */
+    assert(opd2515_psci_idle_set_mode(1) == 0);
+    opd_psci_osi_enabled = 1;
+    opd_psci_mode = 2;
+    opd_psci_cl_mask[0] = 0x3f;
+    for (unsigned i = 0; i < 8; i++) opd_psci_next_pop[i] = ~0ull;
+    cl5_answer = -2;
+    for (int i = 0; i < 8; i++) {
+        assert(opd2515_psci_idle_get_mode() == 2);
+        opd_psci_idle_mask = 0;
+        enter(0, 0, 1);
+        opd_psci_idle_mask = 0x3e;
+        enter(0, 0, 1);
+    }
+    assert(opd2515_psci_idle_get_mode() == 1 && fails() == 8);
+    enter(0, -2, 7);
+    assert(opd2515_psci_idle_get_mode() == 1);
+    /* PSCI_DENIED falls back to C4 and is no failure. */
+    assert(opd2515_psci_idle_set_mode(1) == 0);
+    opd_psci_mode = 2;
+    cl5_answer = -3;
+    for (int i = 0; i < 20; i++) { opd_psci_idle_mask = 0x3e; enter(0, 0, 1); }
+    assert(opd2515_psci_idle_get_mode() == 2 && fails() == 0);
+    return 0;
+}
+""")
+
+    def test_compressor_reserve_after_the_boot_calls(self) -> None:
+        """Run the reserve code before and after patch 0061 with the calls of a boot, then ask when swapping starts."""
+        hunks = _patch_hunks("0061-opd2515-compressor-reserve-2mb.patch")
+        self.assertEqual(len(hunks), 4)
+        # (reserve, first free count that does not start swapping) in 4 KB pages
+        for side, reserve, swap in ((0, 904, 648), (1, 1288, 1032)):
+            condition, limits, add, init = (hunk[side] for hunk in hunks)
+            limits = "".join(re.findall(r"#define COMPRESSOR_FREE_RESERVED_.*\n", limits.split("#else")[1]))
+            condition = condition[condition.index("if (vm_page_free_count"):condition.index("{")]
+            add = add[:add.index("\t} else {\n\t\tif")]
+            init = init[init.index("*/\n", init.index("free_target")) + 3:init.index("\t}\n", init.index("(0);")) + 3]
+            self._run_c(limits + r"""
+#include <assert.h>
+#include <stdbool.h>
+#define VM_PAGE_FREE_RESERVED(n) ((unsigned)(6 * 128UL) + (n))
+static const unsigned int free_reserved_limit = 1700 * 4;
+static const unsigned int processor_count = 8;
+static unsigned int vm_page_free_reserved, vm_page_free_count;
+static void vm_page_free_reserve(int pages) {
+""" + add + r"""}
+static void vm_pageout(void) {
+""" + init + r"""}
+static bool swaps(unsigned int free_pages) {
+    vm_page_free_count = free_pages;
+    """ + condition + r""" return true;
+    return false;
+}
+int main(void) {
+    vm_page_free_reserve(2);                                 /* thread_call_daemon() */
+    for (int i = 0; i < 3; i++) vm_page_free_reserve(1);     /* memorystatus_thread_init() */
+    vm_pageout();
+""" + f"    assert(vm_page_free_reserved == {reserve});\n    assert(swaps({swap} - 1) && !swaps({swap}));\n" + r"""    return 0;
+}
+""")
+        # 128 pages of 16 KB on an Apple Silicon Mac
+        self.assertIn(f"COMPRESSOR_FREE_RESERVED_LIMIT          {128 * 16384 // 4096} ", hunks[1][1])
+
+    def test_work_interval_gives_its_thread_group_back(self) -> None:
+        ((before, after),) = _patch_hunks("0062-opd2515-work-interval-thread-group.patch")
+        self.assertNotIn("thread_group_release", before)
+        body = after[after.index("#if CONFIG_THREAD_GROUPS"):after.index("}\n", after.index("kfree_type("))]
+        self._run_c(r"""
+#include <assert.h>
+#include <stddef.h>
+#define CONFIG_THREAD_GROUPS 1
+struct thread_group { int refs; };
+struct work_interval { struct thread_group *wi_group; };
+static int freed;
+static void thread_group_release(struct thread_group *tg) { assert(!freed); tg->refs--; }
+#define kfree_type(type, p) do { (void)sizeof(type); (void)(p); freed++; } while (0)
+static void dispose(struct work_interval *work_interval) {
+""" + body + r"""}
+int main(void) {
+    struct thread_group tg = {2};
+    struct work_interval with = {&tg}, without = {NULL};
+    dispose(&with);
+    assert(tg.refs == 1 && freed == 1);
+    freed = 0;
+    dispose(&without); /* a group that waits for its workload ID was never made */
+    assert(tg.refs == 1 && freed == 1);
+    return 0;
+}
+""")
+
+    def test_late_power_clients_are_named_on_the_console(self) -> None:
+        hunks = _patch_hunks("0063-opd2515-sleep-late-clients.patch")
+        added = [line for before, after in hunks for line in after.splitlines() if line not in before.splitlines()]
+        self.assertEqual(sum("sm8845_usbcon_printf(\"" in line for line in added), 2)
+        joined = "\n".join(after for _, after in hunks)
+        # Each line follows the kernel's own report of the same timeout; the second one is the root domain branch.
+        self.assertRegex(joined, r'PM_ERROR\("PM notification timeout \(pid %d, %s\)\\n", pid, name\);\n\s+sm8845_usbcon_printf\([^;]*pid, name\);')
+        self.assertRegex(joined, r"getNotificationClientName\(object\)\);\n\s+sm8845_usbcon_printf\([^;]*getNotificationClientName\(object\)\);\n\s+} else {")
+
+    def test_slide_pages_are_read_in_one_request(self) -> None:
+        """Compile the bounds that both pagers put into a fault. vm_object_cluster_size() reads the missing pages next to the
+        fault that lie inside the bounds, so the bounds decide how many requests a 16 KiB page takes."""
+        patch = (XNU_DIR / "0064-opd2515-slide-pages-in-one-read.patch").read_text(encoding="utf-8")
+        self.assertIn('TUNABLE_WRITEABLE(int, opd_slide_run, "opd_slide_run", 0);', patch)
+        self.assertNotIn("opd_slide_run", (BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        blocks = re.findall(r"^ \tlocal_fault = \*fault_info;\n(?:[ +].*\n)*?\+\t}\n", patch, re.M)
+        self.assertEqual(len(blocks), 2)
+        after = ["".join(line[1:] + "\n" for line in block.splitlines()) for block in blocks]
+        self.assertEqual(after[0], after[1])
+        # dyld needs the whole fixup page, the shared cache the parts from the walked one up to the wanted one.
+        self.assertIn("+\t\t\t\t    base_off, base_off + mwli_page_size,\n", patch)
+        self.assertIn("shared_region_pager_peek(pager, walked, walked, slide_page + (vm_object_offset_t)part * PAGE_SIZE,", patch)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define PAGE_SIZE 4096ull
+#define VM_BEHAVIOR_DEFAULT 0
+#define VM_BEHAVIOR_RANDOM 1
+typedef uint64_t vm_object_offset_t;
+typedef uint64_t vm_size_t;
+struct vm_object_fault_info { vm_object_offset_t lo_offset, hi_offset; vm_size_t cluster_size; int behavior, other; };
+static int opd_slide_run;
+static struct vm_object_fault_info bounds(vm_object_offset_t backing_offset, vm_object_offset_t run_start, vm_object_offset_t run_end) {
+    struct vm_object_fault_info given = {0, 1ull << 40, PAGE_SIZE, VM_BEHAVIOR_RANDOM, 7}, *fault_info = &given, local_fault;
+""" + after[0] + r"""
+    assert(local_fault.other == 7);
+    return local_fault;
+}
+static int reads;
+static void peek(unsigned char *in_memory, uint64_t page, uint64_t start, uint64_t end) {
+    struct vm_object_fault_info f = bounds(page * PAGE_SIZE, start * PAGE_SIZE, end * PAGE_SIZE);
+    if (!opd_slide_run) {
+        assert(f.lo_offset == page * PAGE_SIZE && f.hi_offset == f.lo_offset + PAGE_SIZE);
+        assert(f.cluster_size == PAGE_SIZE && f.behavior == VM_BEHAVIOR_RANDOM);
+    } else {
+        assert(f.cluster_size == (end - start) * PAGE_SIZE && f.behavior == VM_BEHAVIOR_DEFAULT);
+    }
+    if (in_memory[page]) return;
+    reads++;
+    in_memory[page] = 1;
+    for (uint64_t p = page; p-- > f.lo_offset / PAGE_SIZE && !in_memory[p]; ) in_memory[p] = 1;
+    for (uint64_t p = page + 1; p < f.hi_offset / PAGE_SIZE && !in_memory[p]; p++) in_memory[p] = 1;
+}
+int main(void) {
+    static const int dyld[2][4] = {{3, 3, 3, 3}, {1, 2, 2, 1}}, cache[2][4] = {{0, 1, 2, 3}, {0, 1, 1, 1}};
+    for (opd_slide_run = 0; opd_slide_run < 2; opd_slide_run++) {
+        for (unsigned part = 0; part < 4; part++) {
+            unsigned char m[12] = {0};
+            m[4 + part] = 1;
+            reads = 0;
+            for (unsigned i = 0; i < 4; i++) if (i != part) peek(m, 4 + i, 4, 8);
+            assert(reads == dyld[opd_slide_run][part]);
+            assert(!memcmp(m, "\0\0\0\0\1\1\1\1\0\0\0\0", 12));
+            memset(m, 0, sizeof(m));
+            m[4 + part] = 1;
+            reads = 0;
+            for (unsigned known = 0; known < part; known++) peek(m, 4 + known, 4 + known, 4 + part);
+            assert(reads == cache[opd_slide_run][part]);
+            for (unsigned i = 0; i < 12; i++) assert(m[i] == (i >= 4 && i <= 4 + part));
+        }
+    }
+    return 0;
+}
+""")
+
+    def test_file_table_size(self) -> None:
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]
+        self.assertGreater(size, 60000)  # the files of the measurement that board.toml names fit
+        # Apple's rule in bsd/dev/unix_startup.c, for the 10.31 GiB that macOS has here, is the most the table may take.
+        self.assertLessEqual(size, int(10.31 * 2**30) // 65536 + 1024)
 
 
 if __name__ == "__main__":

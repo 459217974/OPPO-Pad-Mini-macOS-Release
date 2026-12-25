@@ -51,3 +51,8 @@
 0057-opd2515-tell-boot-guard-before-restart.patch
 0058-opd2515-options-is-nvram.patch
 0059-opd2515-usbcon-reconnect-backoff.patch
+0060-opd2515-idle-failures-in-a-row.patch
+0061-opd2515-compressor-reserve-2mb.patch
+0062-opd2515-work-interval-thread-group.patch
+0063-opd2515-sleep-late-clients.patch
+0064-opd2515-slide-pages-in-one-read.patch

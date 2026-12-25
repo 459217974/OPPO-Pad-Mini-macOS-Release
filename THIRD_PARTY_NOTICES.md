@@ -42,7 +42,8 @@ The following upstream components and derived works are licensed under
 - **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
   - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
   - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
-  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects).
+  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0062-opd2515-work-interval-thread-group.patch`,
+    and the idea of `board/opd2515/patches/xnu/0064-opd2515-slide-pages-in-one-read.patch`.
 - **TianoCore EDK2** (`https://github.com/tianocore/edk2`)
   - `Copyright (c) 2019, TianoCore and contributors. All rights reserved.`
   - Used to build `releases/efi/UniXNU.efi` and `releases/efi/DarwinBoot.efi`.

@@ -1,0 +1,74 @@
+Keep 2 MB of free pages for the memory compressor, as with 16 KB pages.
+
+COMPRESSOR_FREE_RESERVED_LIMIT counts pages: 128 are 2 MB on an Apple Silicon Mac and 512 KB with the 4 KB pages of
+this kernel. The compressor needs free pages to make free pages, so the reserve has to hold the same amount of data.
+It is part of vm_page_free_reserved, which only privileged threads may use up.
+
+vm_page_free_reserve() adds the compressor's part on every call, and wired threads call it before vm_pageout() does. Each
+call therefore adds a step of 128 pages, and vm_pageout() adds the other 384 once. With 8 cores and three jetsam threads
+the reserve is 1288 pages (5 MB), 384 more than with a limit of 128. Adding 512 on every call would make it 2565 (10 MB).
+
+vm_compressor_swapout_conditions_met() starts swapping 256 pages below the reserve: at 1032 free pages (4 MB), where a
+limit of 128 gives 648 (2.5 MB). Twice the new limit below the reserve would be 264 (1 MB), later than with 128.
+
+Without swap, vm_pageout_scan() takes file pages instead of anonymous ones below twice the limit, now 4 MB.
+
+The size is from Songyt1110 (0f8649f).
+
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 94f31d1..943698c 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2918,7 +2918,8 @@ vm_compressor_swapout_conditions_met(void)
+ 		should_swap = true;
+ 		vmcs_stats.external_q_throttled++;
+ 	}
+-	if (vm_page_free_count < (vm_page_free_reserved - (COMPRESSOR_FREE_RESERVED_LIMIT * 2))) {
++	/* Close below the reserve, however large the compressor's part of it is. */
++	if (vm_page_free_count < (vm_page_free_reserved - 256)) {
+ 		should_swap = true;
+ 		vmcs_stats.free_count_below_reserve++;
+ 	}
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index 2f19658..3432040 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -442,8 +442,10 @@ extern void vm_compressor_kdp_teardown(void);
+ 
+ #if !XNU_TARGET_OS_OSX
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
++#define COMPRESSOR_FREE_RESERVED_STEP           28
+ #else /* !XNU_TARGET_OS_OSX */
+-#define COMPRESSOR_FREE_RESERVED_LIMIT          128
++#define COMPRESSOR_FREE_RESERVED_LIMIT          512     /* 2 MB of 4 KB pages */
++#define COMPRESSOR_FREE_RESERVED_STEP           128     /* what each vm_page_free_reserve() adds */
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+ #define COMPRESSOR_SCRATCH_BUF_SIZE vm_compressor_get_encode_scratch_size()
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index d226393..7976f69 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -4413,7 +4413,7 @@ vm_page_free_reserve(
+ 		if ((vm_page_free_reserved + pages + COMPRESSOR_FREE_RESERVED_LIMIT) >= (free_reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT)) {
+ 			vm_page_free_reserved = free_reserved_limit + COMPRESSOR_FREE_RESERVED_LIMIT;
+ 		} else {
+-			vm_page_free_reserved += (pages + COMPRESSOR_FREE_RESERVED_LIMIT);
++			vm_page_free_reserved += (pages + COMPRESSOR_FREE_RESERVED_STEP);
+ 		}
+ 	} else {
+ 		if ((vm_page_free_reserved + pages) >= free_reserved_limit) {
+@@ -5895,8 +5895,11 @@ vm_pageout(void)
+ 	 * calling it with an arg of 0 will not change the reserve
+ 	 * but will re-calculate free_min and free_target
+ 	 */
+-	if (vm_page_free_reserved < VM_PAGE_FREE_RESERVED(processor_count)) {
+-		vm_page_free_reserve((VM_PAGE_FREE_RESERVED(processor_count)) - vm_page_free_reserved);
++	/* This call adds the last step of the compressor's part. The rest of that part is added once, here. */
++	const unsigned int free_reserved = VM_PAGE_FREE_RESERVED(processor_count) +
++	    COMPRESSOR_FREE_RESERVED_LIMIT - COMPRESSOR_FREE_RESERVED_STEP;
++	if (vm_page_free_reserved < free_reserved) {
++		vm_page_free_reserve(free_reserved - vm_page_free_reserved);
+ 	} else {
+ 		vm_page_free_reserve(0);
+ 	}
