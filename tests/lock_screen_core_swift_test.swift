@@ -90,6 +90,8 @@ struct LockScreenCoreSwiftTest {
         testUnlockQueryWaitsForDaemon()
         testHardwareKeyboard()
         testNeverVisibleWithoutRaise()
+        testSessionLockValues()
+        testHandover()
         testPasswordAreaStaysVisible()
         if failures > 0 {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
@@ -428,6 +430,44 @@ struct LockScreenCoreSwiftTest {
         let short = CGRect(x: 0, y: 0, width: 800, height: 400)
         let g = OPDLockScreenPlacement.lifted(CGRect(x: 6, y: 6, width: 788, height: 258), in: short)
         check(short.contains(g), "a short screen keeps every key reachable")
+    }
+
+    private static func testSessionLockValues() {
+        check(OPDSessionLock([0, 0, 0, 0]) == .unavailable && OPDSessionLock([]) == .unavailable, "no lock state")
+        check(OPDSessionLock([1, 0, 0, 1]) == .unlocked && OPDSessionLock([3, 0, 0, 1]) == .locked, "two states")
+        check(OPDSessionLock([2, 300, 300, 1]) == .pending(300) && OPDSessionLock([2, -1]) == .pending(0), "delay")
+        check(OPDSessionLock([4, 0, 0, 1]) == .unavailable && OPDSessionLock([3]) == .unavailable, "unknown values")
+    }
+
+    private static func testHandover() {
+        // A kernel without a lock state, and a session that needs the password: OPDUnlock at once, lit or not.
+        for lock in [OPDSessionLock.unavailable, .locked] {
+            for awake in [false, true] {
+                var h = OPDLockHandover()
+                check(h.step(lock, isDisplayAwake: awake, isPrompting: false, now: 5) == .switchNow, "\(lock) goes over")
+            }
+        }
+        // Back from OPDUnlock and covered again: no second round.
+        check(!OPDLockHandover.staysOnStockLockScreen(returnedAt: nil, now: 0), "no return yet")
+        check(OPDLockHandover.staysOnStockLockScreen(returnedAt: 10, now: 12.9), "just back")
+        check(!OPDLockHandover.staysOnStockLockScreen(returnedAt: 10, now: 13), "a lock of its own")
+        // "Never", then a delay: the cover stays while the display is off, and the next look is when the delay ends.
+        var h = OPDLockHandover()
+        check(h.step(.unlocked, isDisplayAwake: false, isPrompting: true, now: 0) == .waitForDisplay, "never")
+        check(h.step(.pending(300), isDisplayAwake: false, isPrompting: true, now: 100) == .wait(300), "delay")
+        check(h.step(.pending(300), isDisplayAwake: true, isPrompting: false, now: 101) == .wait(1), "screen saver")
+        check(h.step(.pending(0), isDisplayAwake: true, isPrompting: false, now: 102) == .wait(0.1), "never a busy loop")
+        // loginwindow asks although the kernel does not: nobody could type there, so OPDUnlock takes over.
+        for lock in [OPDSessionLock.unlocked, .pending(300)] {
+            var h = OPDLockHandover()
+            check(h.step(lock, isDisplayAwake: true, isPrompting: true, now: 10) == .wait(1), "loginwindow may still let in")
+            check(h.step(lock, isDisplayAwake: true, isPrompting: true, now: 11) == .wait(1), "not yet")
+            check(h.step(lock, isDisplayAwake: true, isPrompting: true, now: 11.5) == .switchNow, "a prompt that stays")
+            var broken = OPDLockHandover()
+            _ = broken.step(lock, isDisplayAwake: true, isPrompting: true, now: 10)
+            _ = broken.step(lock, isDisplayAwake: false, isPrompting: true, now: 11)
+            check(broken.step(lock, isDisplayAwake: true, isPrompting: true, now: 60) == .wait(1), "counts from the last wake")
+        }
     }
 
     private static func testNeverVisibleWithoutRaise() {

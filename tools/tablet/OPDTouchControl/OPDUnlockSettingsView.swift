@@ -4,6 +4,7 @@
 // (zero sudo popups, zero plaintext storage, zero extra menu bar icons, 100% native SF Symbols).
 
 import AppKit
+import Carbon
 import Combine
 import Darwin
 import Foundation
@@ -135,8 +136,7 @@ final class OPDUnlockDaemonClient {
         }
     }
 
-    // Invoked on `com.apple.screenIsLocked` (`.deliverImmediately`), `Ctrl+Cmd+Q`, or
-    // `CGSSessionScreenIsLocked` rising edge:
+    // Invoked on `Ctrl+Cmd+Q` and by OPDLockHandoverController:
     // OPDUnlock lives in the login window session, so a native lock has to switch over to it.
     // Strictly latched ONCE per lock cycle (`tryAcquireLockSwitchLatch`) so we never
     // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
@@ -163,6 +163,103 @@ final class OPDUnlockDaemonClient {
                      now, source, wallMs, wasCached ? 1 : 0))
         fflush(stdout)
         sacSwitchToLoginWindowFn?()
+    }
+}
+
+// MARK: - Handover from the stock lock screen
+
+/// Runs OPDLockHandover while macOS covers the desktop session with its own lock screen and OPDUnlock is on.
+@MainActor
+final class OPDLockHandoverController {
+    /// The notification can arrive before the session dictionary reports the lock.
+    private static let settleTime: TimeInterval = 1
+
+    private var handover = OPDLockHandover()
+    private var source = ""
+    private var startedAt: TimeInterval?
+    private var round = 0
+    private var wakeObserver: NSObjectProtocol?
+    private var returnedAt: TimeInterval?
+    /// The stock lock screen came up right after OPDUnlock let the user in, and serves this lock with the virtual keyboard.
+    private(set) var isStockLockScreenInUse = false
+    var onStockLockScreenInUse: (() -> Void)?
+
+    func begin(source: String) {
+        guard startedAt == nil, !isStockLockScreenInUse,
+              OPDUnlockDaemonClient.getCachedAuthDBEnabled() != false else { return }
+        // returned() looks at this lock.
+        guard !OPDLockHandover.staysOnStockLockScreen(returnedAt: returnedAt, now: ProcessInfo.processInfo.systemUptime)
+        else { return }
+        handover = OPDLockHandover()
+        self.source = source
+        startedAt = ProcessInfo.processInfo.systemUptime
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.look() }
+        }
+        look()
+    }
+
+    /// The session is on the console again.
+    func returned() {
+        end()
+        returnedAt = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.main.asyncAfter(deadline: .now() + OPDLockHandover.returnPeriod) { [weak self, round] in
+            MainActor.assumeIsolated {
+                guard let self, self.round == round, Self.isCovered else { return }
+                self.isStockLockScreenInUse = true
+                self.onStockLockScreenInUse?()
+            }
+        }
+    }
+
+    func end() {
+        isStockLockScreenInUse = false
+        startedAt = nil
+        round += 1
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+    }
+
+    private func look() {
+        guard let startedAt else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - startedAt >= Self.settleTime && !Self.isCovered {
+            end()
+            return
+        }
+        round += 1
+        switch handover.step(Self.sessionLock(), isDisplayAwake: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+                             isPrompting: IsSecureEventInputEnabled(), now: now) {
+        case .switchNow:
+            end()
+            OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
+        case .wait(let seconds):
+            // Wall time goes on while the system sleeps, like the delay in the kernel.
+            DispatchQueue.main.asyncAfter(wallDeadline: .now() + seconds) { [weak self, round] in
+                MainActor.assumeIsolated {
+                    guard let self, self.round == round else { return }
+                    self.look()
+                }
+            }
+        case .waitForDisplay:
+            break
+        }
+    }
+
+    /// This session is on the console, behind the stock lock screen.
+    private static var isCovered: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session[kCGSessionOnConsoleKey as String] as? Bool == true
+            && session["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    private static func sessionLock() -> OPDSessionLock {
+        var values = [Int32](repeating: 0, count: 4)
+        var size = values.count * MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.opd2515_screen_lock_state", &values, &size, nil, 0) == 0 else { return .unavailable }
+        return OPDSessionLock(Array(values.prefix(size / MemoryLayout<Int32>.size)))
     }
 }
 
