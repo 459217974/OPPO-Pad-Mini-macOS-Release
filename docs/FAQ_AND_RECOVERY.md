@@ -22,7 +22,7 @@
 | **主动手写笔与磁吸无线笔充** | ✅ 已完备 | `v0.2.1` 已打通 **OPPO Pencil 3** 原生 Stylus HID（Goodix GT9966 压感/倾斜/手掌防误触 + 150 ms 笔优先 + 16× 亚像素 + 双模式单击镜像）与 **`MT5806@0x2b` 磁吸无线笔充**（100% 停充 / 80% 回充），配套 `OPDPenBridge-kit.tar.zst`（液态玻璃灵动岛 HUD + BLE 电量/双击侧键） |
 | **前后摄像头（13MP + 8MP）与后置手电筒** | ✅ 已完备 | `v0.4.0` 已打通后置 4 档手电筒（`PM8550` SPMI + 五重安全护栏）与前置 8MP（`SC820CS`）/后置 13MP（`SC1320CS`）原生 `CMIOExtension` 30 fps 视频流（QuickTime / Chrome WebRTC 实测通过，配套 `OPDCamera-kit.tar.zst`） |
 | **原生 AirPods 深度弹窗 / 企业级 802.1X Wi-Fi** | 🚧 持续完善 | 通用蓝牙耳机（A2DP AAC + HFP 16 kHz mSBC 通话麦）已完备；WPA2/WPA3-Personal 与 Tier-1「所有人」AirDrop 已完备 |
-| **Xcode iOS Simulator（Cryptex 运行时）** | 🧪 默认关闭，未经实机验证 | 默认不允许 `/usr/libexec/cryptexd` 运行，模拟器运行时无法挂载。启动参数 `simrt=1`（`0049-opd2515-simulator-runtime.patch`）补齐 cryptexd 启动所需的 Preboot 目录和嫁接卷查询，并显示含 `arm64` 的 `/usr/lib/system`；目录建好且 Preboot 已挂上时才允许 cryptexd 运行，否则与默认行为相同；不改变代码签名、受信任缓存与系统卷校验。iOS 27 运行时下载约 8 GB，请先确认 `sudo launchctl print system/com.apple.security.cryptexd` 显示运行中且没有反复重启，再下载；如果它反复崩溃重启，去掉 `simrt=1` 再启动即可恢复 |
+| **Xcode iOS Simulator（Cryptex 运行时）** | 🧪 默认关闭，未经实机验证 | 默认不允许 `/usr/libexec/cryptexd` 运行，模拟器运行时无法挂载。启动参数 `simrt=1`（`0051-opd2515-simulator-runtime.patch`）补齐 cryptexd 启动所需的 Preboot 目录和嫁接卷查询，并显示含 `arm64` 的 `/usr/lib/system`；目录建好且 Preboot 已挂上时才允许 cryptexd 运行，否则与默认行为相同；不改变代码签名、受信任缓存与系统卷校验。iOS 27 运行时下载约 8 GB，请先确认 `sudo launchctl print system/com.apple.security.cryptexd` 显示运行中且没有反复重启，再下载；如果它反复崩溃重启，去掉 `simrt=1` 再启动即可恢复 |
 
 > 注：经实机设备树与拆机核验，OPPO Pad Mini 硬件本体**不配备**振动马达、蜂窝基带、TF 卡槽、指纹传感器或 NFC，因此不在适配范围内。
 

@@ -207,7 +207,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "27.2",
                 "__builtin_arm_yield()",
             ],
-            "0049-opd2515-simulator-runtime.patch": [
+            "0051-opd2515-simulator-runtime.patch": [
                 'TUNABLE(uint32_t, opd2515_simrt, "simrt", 0);',
                 'native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0',
                 "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/",
@@ -870,7 +870,7 @@ int main(void) {
         cc = shutil.which("clang") or shutil.which("cc")
         if not cc:
             self.skipTest("No C compiler available")
-        patch_text = (XNU_DIR / "0049-opd2515-simulator-runtime.patch").read_text(encoding="utf-8")
+        patch_text = (XNU_DIR / "0051-opd2515-simulator-runtime.patch").read_text(encoding="utf-8")
         after = "\n".join(line[1:] for line in patch_text.splitlines() if line[:1] in ("+", " "))
         bodies = []
         for name in ("bindfs_ioctl", "native_owner_macos_sim_host_libs"):
