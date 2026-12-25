@@ -188,4 +188,35 @@ agx_bo_retire_partition_locked(
 	return false;
 }
 
+/* Whether an owned buffer gets its pages at first use instead of at its allocation: `mb` MiB or more, 0 = never. */
+static inline bool
+agx_bo_wants_later(uint64_t bytes, uint32_t mb)
+{
+	return mb != 0 && bytes >= ((uint64_t)mb << 20);
+}
+
+/*
+ * One connection's buffers in bytes, for `gpu agx`. `own` is wired kernel memory held for the client; `viewed` the part of
+ * it with a CPU view, `later` owned buffers without pages yet (not in `own`), `imported` the client's own pages.
+ */
+struct AgxBoTally {
+	uint32_t count;
+	uint64_t own, viewed, largest, later, imported;
+};
+
+static inline void
+agx_bo_tally(AgxBoTally * t, uint64_t bytes, bool imported, bool viewed, bool later)
+{
+	t->count++;
+	if (imported) {
+		t->imported += bytes;
+	} else if (later) {
+		t->later += bytes;
+	} else {
+		t->own += bytes;
+		t->viewed += viewed ? bytes : 0;
+		t->largest = bytes > t->largest ? bytes : t->largest;
+	}
+}
+
 #endif /* OPD2515_AGX_BO_HOLD_H */

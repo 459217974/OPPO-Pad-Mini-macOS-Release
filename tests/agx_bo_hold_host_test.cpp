@@ -207,6 +207,29 @@ static void test_concurrent_bo_vs_view_drop()
 	}
 }
 
+static void test_tally()
+{
+	AgxBoTally t{};
+	agx_bo_tally(&t, 65536, false, true, false);
+	agx_bo_tally(&t, 16u << 20, false, false, false);
+	agx_bo_tally(&t, 32u << 20, false, false, true);
+	agx_bo_tally(&t, 64u << 20, true, false, false);
+	assert(t.count == 4);
+	assert(t.own == (16u << 20) + 65536);
+	assert(t.viewed == 65536);
+	assert(t.largest == 16u << 20);     // an import is the client's own memory
+	assert(t.imported == 64u << 20);
+	assert(t.later == 32u << 20);       // no pages yet: not in own
+}
+
+static void test_wants_later()
+{
+	assert(!agx_bo_wants_later(~0ull, 0));              // off
+	assert(agx_bo_wants_later(1u << 20, 1));
+	assert(!agx_bo_wants_later((1u << 20) - 4096, 1));
+	assert(!agx_bo_wants_later(1ull << 32, 0x7fffffff)); // the threshold does not wrap at 32 bits
+}
+
 } // namespace
 
 int main()
@@ -217,6 +240,8 @@ int main()
 	test_out_of_order_deadlines_earliest_rearm();
 	test_intentional_gpu_leak_stays_pinned();
 	test_concurrent_bo_vs_view_drop();
-	std::printf("PASS: agx_bo_hold_host_test (6/6 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race ASan+UBSan 100%% OK)\n");
+	test_tally();
+	test_wants_later();
+	std::printf("PASS: agx_bo_hold_host_test (8/8 suites: sync-fast + corpse-alias + no-starvation/grace + earliest-rearm + gpu-leak-pin + 4096-thread-race + tally + wants-later ASan+UBSan 100%% OK)\n");
 	return 0;
 }
