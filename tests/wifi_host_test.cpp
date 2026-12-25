@@ -2776,7 +2776,37 @@ static void testGroupKeyRetry() {
     assert(g.step(9000u) == KeyStep::None);
 }
 
+// The steps are the IFNET_LQM_THRESH_* values of XNU's bsd/net/if_private.h; 10 there means "drop the TCP connections"
+static void testLinkQuality() {
+    using namespace opd2515_a80211;
+    for (int last : { -2, -1, 20, 50, 100 }) {
+        assert(linkQuality(last, false, 0) == -2);   // only a link that is down is off
+        assert(linkQuality(last, false, -40) == -2);
+        for (int rssi = -128; rssi <= 127; ++rssi) {
+            const int q = linkQuality(last, true, rssi);
+            assert(q == 20 || q == 50 || q == 100);
+        }
+        // No reading (the state right after system sleep, for example): a link that is up stays as it was
+        assert(linkQuality(last, true, 0) == (last > 0 ? last : 100));
+    }
+    assert(linkQuality(-1, true, -75) == 100 && linkQuality(-1, true, -76) == 50);
+    assert(linkQuality(-2, true, -82) == 50 && linkQuality(-2, true, -83) == 20);
+    // Worse at once, better with 3 dB to spare
+    assert(linkQuality(100, true, -76) == 50 && linkQuality(100, true, -90) == 20);
+    assert(linkQuality(50, true, -75) == 50 && linkQuality(50, true, -73) == 50 && linkQuality(50, true, -72) == 100);
+    assert(linkQuality(20, true, -80) == 20 && linkQuality(20, true, -79) == 50 && linkQuality(20, true, -74) == 50);
+    // A signal that swings by 1 dB on the edge posts one change
+    int q = 100, changes = 0;
+    for (int i = 0; i < 100; ++i) {
+        const int next = linkQuality(q, true, (i & 1) ? -75 : -76);
+        changes += next != q;
+        q = next;
+    }
+    assert(changes == 1 && q == 50);
+}
+
 int main() {
+    testLinkQuality();
     testGroupKeyRetry();
     testPmfSetSaQueryCmd();
     testQuietWatch();

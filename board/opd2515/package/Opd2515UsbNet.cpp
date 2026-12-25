@@ -14,6 +14,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -28,6 +29,7 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>
 #pragma clang diagnostic pop
+#include "Opd2515UsbProto.h"
 
 static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController size must match 26C5035r collection");
@@ -37,6 +39,7 @@ extern "C" int opd2515_lpm_is_sleeping(void);
 extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
+volatile uint32_t opd2515_usbnet_lazy = 0; // kern.opd2515.usbnet_lazy
 int      sm8845_usbnet_active(void);
 int      sm8845_usbnet_tx(const void *buf, uint32_t len);
 uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
@@ -73,16 +76,28 @@ class Opd2515UsbNet : public IOEthernetController {
     uint16_t               fLastTxEth = 0;
     uint16_t               fLastRxEth = 0;
     uint32_t               fLastRxLen = 0;
+    uint64_t               fLooks     = 0;  // rounds of the receive thread
+    uint32_t               fStepMs    = 0;  // its last sleep
 
     static void rxWorkerEntry(void *arg, wait_result_t) {
         static_cast<Opd2515UsbNet *>(arg)->rxLoop();
         thread_terminate(current_thread());
     }
 
+    void rest(opd2515_usb::NetPace &pace, bool there, bool taken) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        fStepMs = opd2515_usb::netStepMs(pace, ns / 1000000ULL, there, fRxDelivered + fTxCalls, taken,
+                                         opd2515_lpm_is_sleeping() != 0, opd2515_usbnet_lazy != 0u);
+        fLooks++;
+        IOSleep(fStepMs);
+    }
+
     void rxLoop() {
+        opd2515_usb::NetPace pace = {};
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
+                rest(pace, false, false);
                 continue;
             }
             uint32_t batch = 0;
@@ -102,7 +117,7 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
-            IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : 4u));
+            rest(pace, true, batch > 0u);
         }
     }
 
@@ -194,6 +209,7 @@ public:
             (unsigned long long)txB, fLastTxEth,
             (unsigned long long)fRxDelivered, (unsigned long long)rxOk, (unsigned long long)rxDrp,
             (unsigned long long)fRxErrs, (unsigned long long)rxB, fLastRxEth, fLastRxLen);
+        sm8845_usbcon_printf("[net] en1 rx thread: lazy=%u step=%u ms looks=%llu\r\n", opd2515_usbnet_lazy, fStepMs, (unsigned long long)fLooks);
     }
 
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }

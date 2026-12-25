@@ -1162,6 +1162,43 @@ static inline uint32_t evaluateOtgVbus(const OtgVbusInput &in) {
     return deny;
 }
 
+// ---- The network card on the cable (en1): how long its receive thread sleeps between two looks into the ring ----
+// The console thread puts at most one frame into the ring in a round and sleeps at least 1 ms after it (sm8845_usbcon.c);
+// the ring has 32 places, so 16 ms fill half of it at the worst.
+enum : uint32_t {
+    kNetTakenMs       = 1u,     // frames came: look again at once
+    kNetBusyMs        = 4u,
+    kNetQuietMs       = 16u,    // lazy: no frame in either direction for kNetBusyForMs
+    kNetNobodyMs      = 20u,    // no cable, no host, or the interface is down
+    kNetNobodyLazyMs  = 100u,
+    kNetSleepMs       = 200u,   // the system sleeps
+    kNetSleepNobodyMs = 250u,
+    kNetBusyForMs     = 1000u,
+};
+
+struct NetPace {
+    bool     there;     // the host has the interface open
+    uint64_t frames;    // frames in and out at the last look
+    uint64_t lastMs;    // when that number changed, or the host came
+};
+
+// `lazy` is kern.opd2515.usbnet_lazy: longer steps while there is no traffic. The first frame after a pause then waits up
+// to 12 ms longer. A frame that goes out ends the pause as well, so its answer does not wait.
+static inline uint32_t netStepMs(NetPace &p, uint64_t nowMs, bool there, uint64_t frames, bool taken, bool sleeping, bool lazy) {
+    if (!there) {
+        p.there = false;
+        return sleeping ? kNetSleepNobodyMs : lazy ? kNetNobodyLazyMs : kNetNobodyMs;
+    }
+    if (!p.there || frames != p.frames) {
+        p.there  = true;
+        p.frames = frames;
+        p.lastMs = nowMs;
+    }
+    if (taken) return kNetTakenMs;
+    if (sleeping) return kNetSleepMs;
+    return lazy && nowMs - p.lastMs >= kNetBusyForMs ? kNetQuietMs : kNetBusyMs;
+}
+
 } // namespace opd2515_usb
 
 #endif // OPD2515_USB_PROTO_H

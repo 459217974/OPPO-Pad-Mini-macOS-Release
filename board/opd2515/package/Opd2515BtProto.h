@@ -442,6 +442,35 @@ static inline void opd_bt_txguard_end_recovery(OpdBtTxGuard *g, bool ok) {
     }
 }
 
+/* ---- UART receiver watch ----
+ * The receive command of the serial engine runs from bring-up on. If it ends, the chip is never heard again: no wake
+ * acknowledge, every HCI command times out. */
+#define OPD_BT_GENI_RX_ACTIVE   (1u << 12)  /* SE_GENI_STATUS.S_GENI_CMD_ACTIVE */
+#define OPD_BT_RX_STOPPED_MS    20u
+
+typedef struct {
+    bool     stopped;
+    uint32_t since_ms;
+    uint32_t restarts;
+} OpdBtRxWatch;
+
+/* True: start the receive command again. It has to be off for a while, and a start gets as long to take effect. */
+static inline bool opd_bt_rx_watch(OpdBtRxWatch *w, uint32_t geni_status, uint32_t now_ms) {
+    if ((geni_status & OPD_BT_GENI_RX_ACTIVE) != 0u) {
+        w->stopped = false;
+        return false;
+    }
+    if (!w->stopped) {
+        w->stopped = true;
+        w->since_ms = now_ms;
+        return false;
+    }
+    if ((uint32_t)(now_ms - w->since_ms) < OPD_BT_RX_STOPPED_MS) return false;
+    w->since_ms = now_ms;
+    w->restarts++;
+    return true;
+}
+
 /* ---- What the worker thread has been asked to do ----
  * It must not sleep while something waits that it can do, and must not stay awake for something it cannot: that costs a whole core. */
 typedef struct {
@@ -770,6 +799,7 @@ typedef struct {
     uint8_t  scan_resume;  /* scanning paused, not resumed yet */
     uint8_t  adv_resume;   /* the host's own advertising paused, not resumed yet */
     uint8_t  adv_on_sent;  /* the 0x200A that resumes it is under way */
+    uint8_t  conn_ended;   /* our 0x200E is through: the chip initiates nothing until the command goes out again */
     uint8_t  rearm;        /* the host's 0x200D/0x2043 was cancelled, not sent again yet */
     uint8_t  addr[6];      /* host 0x2005 parameter */
     uint32_t start_ms;
@@ -868,6 +898,11 @@ typedef struct {
     OpdBtChipErrStat chip_errs[OPD_BT_ERR_SLOTS];
     uint32_t         chip_err_count;
     uint32_t         chip_err_overflow;
+    uint32_t         le_refused;      /* legacy LE commands refused in a row, see opd_bt_le_refused_note() */
+    uint32_t         le_refused_hits; /* how often that reached the limit */
+    uint32_t         le_resets;       /* controller resets because of it, lately */
+    uint32_t         le_reset_ms;
+    uint32_t         le_reset_on;     /* kern.opd2515.bt_le_reset: 0 = only count */
 
     /* BLE Continuity Multi-Adv translator (0xFD48..0xFD4E -> Legacy LE Adv) */
     OpdBtMultiAdvSlot madv[OPD_BT_MULTI_ADV_MAX];
@@ -990,6 +1025,7 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->hw_rlist_stale = 0u;
     e->hw_res_en = 0u;
     e->rlist_errs = 0u;
+    e->le_refused = 0u;
     e->sco_conn_hdl = 0xffffu;
     e->sco_wbs_hint = false;
     e->sco_enh_pending = false;
@@ -1387,6 +1423,11 @@ static inline void opd_bt_rlist_touch(OpdBtEngine *e, uint32_t now_ms) {
     e->rlist_dirty_ms = now_ms;
 }
 
+/* An entry left the wanted list: whatever the chip refused because of it may fit now. */
+static inline void opd_bt_rlist_unskip(OpdBtEngine *e) {
+    for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) e->rlist[i].skip = 0u;
+}
+
 static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const uint8_t *p, uint32_t n,
                                            uint32_t now_ms) {
     if (op != 0xfce9u || n < 5u) return;
@@ -1404,7 +1445,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
                 return; /* duplicate no-op */
             }
             memcpy(e->rlist[idx].irk, irk, 16u);
-            e->rlist[idx].skip = 0u;
+            opd_bt_rlist_unskip(e);
             e->rlist[idx].seq = ++e->rlist_seq;
             opd_bt_rlist_touch(e, now_ms);
             return;
@@ -1428,6 +1469,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
                     best_seq = e->rlist[i].seq;
                 }
             }
+            opd_bt_rlist_unskip(e);
         }
         if (free_idx >= 0) {
             e->rlist[free_idx].used = 1u;
@@ -1446,6 +1488,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
         int idx = opd_bt_rlist_find(e, atype, addr);
         if (idx >= 0) {
             memset(&e->rlist[idx], 0, sizeof(e->rlist[idx]));
+            opd_bt_rlist_unskip(e);
             opd_bt_rlist_touch(e, now_ms);
         }
     } else if (sub == 0x04u) {
@@ -1456,7 +1499,20 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
     }
 }
 
-/* Marks the entries the chip should hold: accept-listed peers first, newest first, up to its capacity. */
+/* Can entry i still be chosen? Not if the chip refused it, nor if its key is chosen already: a controller may refuse the
+ * same Peer_IRK for a second identity address (Core 5.4 Vol 4 Part E 7.8.38). That happens when a device was paired again
+ * under a new address and the old entry stayed. The all-zero key stands for "no key" and may repeat. */
+static inline bool opd_bt_rlist_can_take(const OpdBtEngine *e, const uint8_t want[OPD_BT_RLIST_MAX], uint32_t i) {
+    static const uint8_t kNoKey[16] = { 0u };
+    if (!e->rlist[i].used || e->rlist[i].skip || want[i]) return false;
+    if (memcmp(e->rlist[i].irk, kNoKey, 16u) == 0) return true;
+    for (uint32_t j = 0u; j < OPD_BT_RLIST_MAX; ++j) {
+        if (want[j] && memcmp(e->rlist[j].irk, e->rlist[i].irk, 16u) == 0) return false;
+    }
+    return true;
+}
+
+/* Marks the entries the chip should hold: accept-listed peers first, newest first, up to its capacity, each key once. */
 static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t want[OPD_BT_RLIST_MAX]) {
     memset(want, 0, OPD_BT_RLIST_MAX);
     uint8_t cap = e->hw_rlist_cap;
@@ -1469,7 +1525,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
         int best = -1;
         uint32_t best_seq = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-            if (!e->rlist[i].used || e->rlist[i].skip || want[i]) continue;
+            if (!opd_bt_rlist_can_take(e, want, i)) continue;
             if (opd_bt_fal_find(e, e->rlist[i].addr_type, e->rlist[i].addr) < 0) continue;
             if (best < 0 || e->rlist[i].seq > best_seq) {
                 best = (int)i;
@@ -1487,7 +1543,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
             int best = -1;
             uint32_t best_seq = 0u;
             for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-                if (!e->rlist[i].used || e->rlist[i].skip || want[i]) continue;
+                if (!opd_bt_rlist_can_take(e, want, i)) continue;
                 int hi = opd_bt_hw_rlist_find(e, e->rlist[i].addr_type, e->rlist[i].addr);
                 if (hi < 0 || memcmp(e->hw_rlist[hi].irk, e->rlist[i].irk, 16u) != 0) continue;
                 if (best < 0 || e->rlist[i].seq > best_seq) {
@@ -1505,7 +1561,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
         int best = -1;
         uint32_t best_seq = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-            if (!e->rlist[i].used || e->rlist[i].skip || want[i]) continue;
+            if (!opd_bt_rlist_can_take(e, want, i)) continue;
             if (best < 0 || e->rlist[i].seq > best_seq) {
                 best = (int)i;
                 best_seq = e->rlist[i].seq;
@@ -1604,8 +1660,38 @@ static inline void opd_bt_rlist_probed(OpdBtEngine *e, int st, uint8_t size) {
 /* `bt rlist 0|1`. Off: empty the chip list and pass the host's 0x2005 straight through. */
 static inline void opd_bt_rlist_set_enabled(OpdBtEngine *e, bool on, uint32_t now_ms) {
     e->rlist_disabled = on ? 0u : 1u;
-    for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) e->rlist[i].skip = 0u;
+    opd_bt_rlist_unskip(e);
     opd_bt_rlist_touch(e, now_ms);
+}
+
+/* ---- A controller that refuses every legacy LE command ----
+ * After an extended advertising or scanning command a controller answers the legacy ones with 0x0C until it is reset
+ * (Core 5.4 Vol 4 Part E 3.1.1). macOS uses the legacy ones here: no LE device connects, and bluetoothd repeats 0x200D
+ * without a pause. 0x2007 (Read Advertising Channel TX Power) has no other reason for 0x0C, so one refusal is enough; a
+ * refused 0x200D is normal while another attempt runs, so only a long row without a success counts. */
+#define OPD_BT_LE_REFUSED_LIMIT     64u
+#define OPD_BT_LE_RESETS_MAX        3u
+#define OPD_BT_LE_RESETS_FORGET_MS  600000u
+
+static inline void opd_bt_le_refused_note(OpdBtEngine *e, uint16_t op, uint8_t st) {
+    if (op != 0x2007u && op != 0x200du) return;
+    if (st != 0x0cu) {
+        e->le_refused = 0u;
+    } else if (e->le_refused < OPD_BT_LE_REFUSED_LIMIT) {
+        e->le_refused = (op == 0x2007u) ? OPD_BT_LE_REFUSED_LIMIT : e->le_refused + 1u;
+        if (e->le_refused == OPD_BT_LE_REFUSED_LIMIT) e->le_refused_hits++;
+    }
+}
+
+/* True: reset the controller now. After OPD_BT_LE_RESETS_MAX resets it takes ten minutes without one until the next. */
+static inline bool opd_bt_le_refused_take(OpdBtEngine *e, uint32_t now_ms) {
+    if (e->le_reset_on == 0u || e->le_refused < OPD_BT_LE_REFUSED_LIMIT) return false;
+    if (e->le_resets != 0u && opd_bt_elapsed(now_ms, e->le_reset_ms) >= OPD_BT_LE_RESETS_FORGET_MS) e->le_resets = 0u;
+    if (e->le_resets >= OPD_BT_LE_RESETS_MAX) return false;
+    e->le_refused = 0u;
+    e->le_resets++;
+    e->le_reset_ms = now_ms;
+    return true;
 }
 
 /* ---- Broadcom Multi-Adv (0xFD48..0xFD4E) -> Standard Legacy LE Adv queue helpers ---- */
@@ -1779,10 +1865,16 @@ static inline void opd_bt_intern_result(OpdBtEngine *e, uint16_t op, uint8_t st,
         }
     } else if (op == 0x200du || op == 0x2043u) {
         rl = true;
-        /* 0x0C: the attempt we could not cancel is still running */
-        if (ok || st == 0x0cu) {
+        if (st == 0x0cu && t->conn_ended) {
+            opd_bt_le_refused_note(e, op, st); /* nothing is running: `rearm` stays, it goes out again later */
+        } else if (ok || st == 0x0cu) {
+            /* 0x0C: the attempt we could not cancel is still running */
             e->le_conn_creating = true;
             t->rearm = 0u;
+            t->conn_ended = 0u;
+            if (ok) opd_bt_le_refused_note(e, op, st);
+        } else if (st == OPD_BT_ST_TIMEOUT) {
+            t->conn_ended = 0u; /* the chip may have taken it */
         }
     } else if (op == 0x2027u || op == 0x2028u || op == 0x2029u || op == 0x202du || op == 0x204eu) {
         rl = true;
@@ -1796,6 +1888,30 @@ static inline void opd_bt_intern_result(OpdBtEngine *e, uint16_t op, uint8_t st,
         else e->madv_cc_err++;
     }
     if (!ok) opd_bt_record_chip_err(e, op, st, false);
+}
+
+/* The chip will not take this connection command later either. */
+static inline bool opd_bt_conn_refused_for_good(uint8_t st) {
+    return st == 0x01u || st == 0x11u || st == 0x12u || st == 0x20u || st == 0x30u;
+}
+
+/* The chip's answer to an internal command. If it refuses for good to take the host's connection command back, the host
+ * must hear that its attempt is over, or it waits for ever: LE Enhanced Connection Complete with the chip's error, as the
+ * chip reports it with the event mask set in opd_bt_process_host_pkt(). Everything else is tried again, also while it is
+ * not certain that the cancelled attempt has ended. */
+static inline void opd_bt_intern_answer(OpdBtEngine *e, uint16_t op, uint8_t st, uint32_t now_ms,
+                                        OpdBtEmitFn emit, void *ctx) {
+    const bool conn = (op == 0x200du || op == 0x2043u) && e->txn.rearm != 0u && e->txn.conn_ended != 0u;
+    opd_bt_intern_result(e, op, st, now_ms);
+    if (!conn || !opd_bt_conn_refused_for_good(st)) return;
+    uint8_t ev[34] = { 0x04u, 0x3eu, 0x1fu, 0x0au, st };
+    const uint8_t *c = e->last_le_conn_cmd;
+    /* The peer's address type and address, unless the filter accept list was used */
+    const uint8_t *peer = (op == 0x200du) ? c + 9u : c + 6u;
+    if (e->last_le_conn_len >= 16u && c[(op == 0x200du) ? 8u : 4u] == 0u) memcpy(ev + 8u, peer, 7u);
+    e->txn.rearm = 0u;
+    e->le_conn_creating = false;
+    if (emit) emit(ctx, ev, (uint32_t)sizeof(ev));
 }
 
 /* Is this the answer to an internal command that has already been given up? */
@@ -2049,6 +2165,7 @@ static inline void opd_bt_txn_work_step(OpdBtEngine *e, uint32_t now_ms, OpdBtEm
         const uint8_t cancel[4] = { 0x01u, 0x0eu, 0x20u, 0x00u };
         if (opd_bt_push_chip_cmd(e, cancel, sizeof(cancel))) {
             t->cancel_owed = 1u;
+            t->conn_ended = 0u;
             t->cancel_ms = now_ms;
             t->rearm = (e->last_le_conn_len >= 4u) ? 1u : 0u;
         }
@@ -2354,6 +2471,7 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             e->le_conn_creating = true;
             e->le_conn_cancelling = 0u;
             e->txn.rearm = 0u;
+            e->txn.conn_ended = 0u;
             e->last_le_conn_len = 0u;
             if (n <= OPD_BT_CHIP_Q_PKT_MAX) {
                 memcpy(e->last_le_conn_cmd, p, n);
@@ -2492,6 +2610,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 e->txn.cancel_owed = 0u;
                 /* The host did not cancel anything: keep this from it and send its command again */
                 e->txn.rearm = (ours && e->last_le_conn_len >= 4u) ? 1u : 0u;
+                e->txn.conn_ended = ours ? 1u : 0u;
                 if (ours) return;
             } else if (e->host_adv_on) {
                 /* The connection ends the advertising it came in on: there is nothing to resume */
@@ -2548,7 +2667,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
                 const bool host_addr = (op == 0x2005u && e->txn.addr_sent);
                 e->intern_inflight_op = 0u;
-                opd_bt_intern_result(e, op, st, now_ms);
+                opd_bt_intern_answer(e, op, st, now_ms, emit_to_host, ctx);
                 if (host_addr && !e->txn.addr_pend && emit_to_host) emit_to_host(ctx, p, n);
                 return;
             }
@@ -2563,6 +2682,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 if (st == 0x00u) e->hw_le_scan_on = en;
             }
             if (op == 0x2005u) opd_bt_rand_addr_result(e, st);
+            opd_bt_le_refused_note(e, op, st);
             if (op == 0x200au && st != 0x00u) e->host_adv_on = 0u;
             if (op == 0x0c03u && st == 0u) {
                 opd_bt_engine_clear_links(e);
@@ -2608,7 +2728,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 /* Only the connection commands are finished by a successful Command Status */
                 if (st == 0x00u && op != 0x200du && op != 0x2043u) return;
                 e->intern_inflight_op = 0u;
-                opd_bt_intern_result(e, op, st, now_ms);
+                opd_bt_intern_answer(e, op, st, now_ms, emit_to_host, ctx);
                 return;
             }
             if (opd_bt_take_late(e, op)) return;
@@ -2618,6 +2738,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             if ((op == 0x200du || op == 0x2043u) && st != 0x00u) {
                 e->le_conn_creating = false;
             }
+            opd_bt_le_refused_note(e, op, st);
             if (op == 0x043du && e->sco_enh_pending) {
                 e->sco_enh_pending = false;
                 p[5] = 0x28u;

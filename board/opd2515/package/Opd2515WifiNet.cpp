@@ -69,6 +69,8 @@ struct WifiNetState {
     uint32_t lastCleanedConnId = 0u;
     uint32_t powerSaveMode = 0u;
     uint64_t linkUpMs = 0u;
+    bool linkQualityOn = false;          // kern.opd2515.wifi_link_quality
+    int linkQuality = kLinkQualityUnknown; // what the network stack was told last
     uint32_t loggedGetBits[20] = {}; // tracks first-seen Apple80211 GET types 0..639
     uint32_t loggedSetBits[20] = {}; // tracks first-seen Apple80211 SET types 0..639
     uint32_t ioctlErrLogCnt = 0u;
@@ -146,9 +148,20 @@ void postDriverAvailable(bool avail, bool fromOpen = false) {
     postEvent(kEvDriverAvailable, &gNet.availEvTmp, sizeof(gNet.availEvTmp));
 }
 
+void setQuality(int quality) {
+    ifnet_t ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
+    if (quality != gNet.linkQuality && ifp && ifnet_set_link_quality(ifp, quality) == 0) gNet.linkQuality = quality;
+}
+
+// Follows the link that en0 shows, so a connection kept through system sleep stays as it is. Call with ioctlLock held.
+void postQuality(int rssiDbm) {
+    if (gNet.linkQualityOn) setQuality(linkQuality(gNet.linkQuality, gNet.linkUpMs != 0u, rssiDbm));
+}
+
 void postLink(bool up) {
     gNet.linkUpMs = up ? nowMs() : 0ULL;
     opd2515_ethernet_wifi_link(up);
+    if (!up) postQuality(0);
 }
 
 void postLinkDown(bool involuntary, int reason) {
@@ -358,6 +371,7 @@ void onConnectDone(int result) {
         postEvent(kEvBssidChanged, nullptr, 0u);
         Opd2515WifiStatus st;
         opd2515_wifi_get_status(&st);
+        postQuality(st.rssiDbm);
         LinkEvent ev = {};
         ev.rssi = st.rssiDbm;
         ev.noise = static_cast<uint16_t>(-95);
@@ -1092,6 +1106,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         case kRssi:
         case kNoise: {
             if (type == kRssi && st.state != OPD_STA_UP) { rc = ENOENT; break; }
+            if (type == kRssi) postQuality(st.rssiDbm);
             uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.rssiDbm) : -95);
             w[0] = 1u; w[1] = 1u; w[2] = 0u;
             for (int i = 3; i < 13; ++i) w[i] = v;
@@ -1326,6 +1341,24 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
         gNet.arpLogCnt, gNet.dhcpLogCnt, gNet.icmpLogCnt,
         gNet.dhcpIp[0], gNet.dhcpIp[1], gNet.dhcpIp[2], gNet.dhcpIp[3],
         bsdIp[0], bsdIp[1], bsdIp[2], bsdIp[3], hasBsdIp ? 1u : 0u);
+}
+
+extern "C" int opd2515_wifi_get_link_quality(void) {
+    return gNet.linkQualityOn ? 1 : 0;
+}
+
+extern "C" void opd2515_wifi_set_link_quality(int on) {
+    ensureLocks();
+    IOLockLock(gNet.ioctlLock);
+    gNet.linkQualityOn = on != 0;
+    if (gNet.linkQualityOn) {
+        Opd2515WifiStatus st;
+        opd2515_wifi_get_status(&st);
+        postQuality(st.rssiDbm);
+    } else {
+        setQuality(kLinkQualityUnknown);
+    }
+    IOLockUnlock(gNet.ioctlLock);
 }
 
 extern "C" bool opd2515_wifi_net_is_attached(void) {

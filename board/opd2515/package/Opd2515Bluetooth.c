@@ -362,6 +362,7 @@ static bool se_tx(const uint8_t *b, uint32_t n) {
 static uint8_t  gHeldRx[256];
 static uint32_t gHeldRxLen = 0u, gHeldRxPos = 0u;
 static bool     gRxStopped = false;
+static OpdBtRxWatch gRxWatch;
 
 static inline bool se_rx_ready(void) {
     return gHeldRxPos < gHeldRxLen || (bt_rd32(gSe, 0x804u) & 0x1ffffffu) != 0u;
@@ -396,11 +397,15 @@ void opd2515_bt_uart_stop(void) {
     gRxStopped = true;
 }
 
+static void se_rx_start(void) {
+    bt_wr32(gSe, 0x630u, 1u << 27); /* S_START_READ */
+    bt_wr32(gSe, 0x2acu, 0u);       /* auto RFR */
+}
+
 void opd2515_bt_uart_start(void) {
     if (!gRxStopped) return;
     gRxStopped = false;
-    bt_wr32(gSe, 0x630u, 1u << 27); /* S_START_READ */
-    bt_wr32(gSe, 0x2acu, 0u);       /* auto RFR */
+    se_rx_start();
 }
 
 static void se_drain_ms(uint32_t ms) {
@@ -1733,6 +1738,10 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bt_hw_recover("tx-fuse", false);
             continue;
         }
+        if (gCtrlUp && gHwReady && !gStopReq && opd_bt_le_refused_take(&gEngine, bt_now_ms())) {
+            bt_hw_recover("LE refused", true);
+            continue;
+        }
         if (gStopReq && gCtrlUp) {
             gStopReq = false;
             lck_mtx_lock(gBtLock);
@@ -1782,6 +1791,13 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bool busy = false;
             bool rfrHeld = false;
             uint32_t now = bt_now_ms();
+
+            /* 0. opd2515_bt_uart_stop/start run with this CPU stopped, so the receiver is never seen off because of them. */
+            if (opd_bt_rx_watch(&gRxWatch, bt_rd32(gSe, 0x40u), now)) {
+                bt_wr32(gSe, 0x648u, 0xffffffffu);
+                se_rx_start();
+                if (gRxWatch.restarts <= 8u) sm8845_usbcon_printf("[bt] UART RX was off, restarted (#%u)\r\n", gRxWatch.restarts);
+            }
 
             /* 1. Drain UART RX FIFO -> chip H4 parser -> /dev/cu.BLTH (with HW RFR backpressure!) */
             if (rx_free_space() >= OPD_BT_PKT_MAX) {
@@ -1942,9 +1958,10 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x rxRestarts=%u leRefused=%u(hits=%u resets=%u auto=%u)\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRxWatch.restarts,
+            gEngine.le_refused, gEngine.le_refused_hits, gEngine.le_resets, gEngine.le_reset_on);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,
@@ -2129,6 +2146,9 @@ static int cmd_bt(const char *line) {
     return 1;
 }
 
+int opd2515_bt_get_le_reset(void) { return gEngine.le_reset_on != 0u; }
+void opd2515_bt_set_le_reset(int on) { gEngine.le_reset_on = on ? 1u : 0u; }
+
 void opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
                           uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
                           uint32_t *outHostCmds, uint32_t *outChipEvts,
@@ -2185,6 +2205,9 @@ void opd2515_bt_init(void) {
     if (PE_parse_boot_argn("bt_sco_nvm", &scoNvmArg, sizeof(scoNvmArg))) {
         gScoNvmTag28 = (scoNvmArg != 0u);
     }
+
+    uint32_t leResetArg = 0u;
+    if (PE_parse_boot_argn("bt_le_reset", &leResetArg, sizeof(leResetArg))) gEngine.le_reset_on = (leResetArg == 1u) ? 1u : 0u;
 
     sm8845_usbcon_register_cmd(cmd_bt);
 

@@ -56,6 +56,11 @@ sudo sysctl -w kern.opd2515.dpu_fault_inject=9 # 测试：接下来 9 帧各算�
 sysctl kern.opd2515.dpu_fault_status           # mode（平板屏幕）和 dpout_mode（外接屏）：direct 直接显示 / paused 暂时复制 / off 复制到重启；sctlr 第 8 位为 1 表示出错后继续取数
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
 sudo sysctl machdep.opd_slide_run=1            # 16 KiB 链接页缺的部分一次读完（0 逐页读，默认）；启动参数为 opd_slide_run=1
+sudo sysctl -w kern.opd2515.bt_le_reset=1      # 蓝牙芯片拒绝全部旧式低功耗命令时复位蓝牙（0 只计数，默认），10 分钟内最多 3 次；启动参数 bt_le_reset=1
+                                               # 计数在串口 bt status 的 leRefused(hits=)；复位时已连接的蓝牙设备会断开一次
+sudo sysctl -w kern.opd2515.wifi_link_quality=1 # 把 en0 的信号档位（好/差/很弱/断开）报给系统（0 不报，默认）；用 ifconfig -v en0 查看
+sudo sysctl -w kern.opd2515.usbnet_lazy=1      # USB 网卡 en1 空闲时少查收包：1 秒无流量后 16 ms 一次，没有连接时 100 ms（0 为 4 / 20 ms，默认）
+                                               # 停顿后的第一个包最多晚 12 ms；串口 usbnet 显示当前间隔和累计次数
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)

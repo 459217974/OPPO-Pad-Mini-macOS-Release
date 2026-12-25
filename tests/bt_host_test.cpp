@@ -1036,6 +1036,7 @@ struct ChipModel {
     std::map<uint16_t, std::deque<int>> faults;  // next answers to an opcode, 0 = normal
     std::map<uint16_t, uint32_t> answer_ms;      // answer time of an opcode, default 1 ms
     std::map<uint16_t, int> always;              // answer to every such opcode
+    bool one_addr_per_key = false;               // Core 5.4 Vol 4 Part E 7.8.38: a second address for a key gets 0x12
     std::vector<std::vector<uint8_t>> log;
     std::deque<std::pair<uint32_t, std::vector<uint8_t>>> out;
 
@@ -1080,6 +1081,9 @@ struct ChipModel {
             assert(c.size() == 43u);
             if (busy || res) return 0x0cu;
             if (find(p) >= 0) return 0x12u;
+            for (const auto &q : peers) {
+                if (one_addr_per_key && memcmp(q.irk, p + 7, 16u) == 0 && opd_bt_rd16(q.irk) != 0u) return 0x12u;
+            }
             if (peers.size() >= cap) return 0x07u;
             Peer n{};
             n.type = p[0];
@@ -1357,6 +1361,233 @@ void test_rlist_selection() {
     b.add_irk(0x02u);
     b.run(500u);
     assert(b.chip.peers.size() == 1u && b.chip.res && b.sent(0x2027u) == 2u);
+}
+
+// A device that was paired again: a new address, its old key, and the old entry still in the host's list
+void test_rlist_one_key_two_addresses() {
+    constexpr uint8_t kKey = 0x5a;
+    for (bool old_first : { true, false }) {
+        for (bool strict : { true, false }) { // a chip that takes both must end up the same
+            Rig r;
+            r.chip.one_addr_per_key = strict;
+            r.add_irk(old_first ? 0x01u : 0x02u, kKey);
+            r.run(old_first ? 200u : 0u); // loaded before the other arrives, or in one go
+            r.add_irk(old_first ? 0x02u : 0x01u, kKey);
+            r.add_irk(0x03u);
+            r.run(500u);
+            const uint8_t newer = old_first ? 0x02u : 0x01u, older = old_first ? 0x01u : 0x02u;
+            assert(r.has_peer(newer) && !r.has_peer(older) && r.has_peer(0x03u) && r.chip.res);
+            // The one the host waits for wins, whatever its age
+            r.accept_list(older);
+            r.run(500u);
+            assert(r.has_peer(older) && !r.has_peer(newer) && r.has_peer(0x03u) && r.chip.res);
+            // The other follows when it goes
+            r.remove_irk(older);
+            r.run(500u);
+            assert(r.has_peer(newer) && !r.has_peer(older) && r.chip.peers.size() == 2u && r.chip.res);
+            r.expect_released(false);
+            for (const auto &x : r.e.rlist) assert(!x.used || !x.skip);
+        }
+    }
+    // An entry the chip refused gets another try when any other one goes or gets a new key, and only then
+    Rig s;
+    s.chip.faults[0x2027u] = { 0x12 };
+    s.add_irk(0x01u);
+    s.run(200u);
+    s.add_irk(0x02u);
+    s.run(3000u);
+    assert(!s.has_peer(0x01u) && s.has_peer(0x02u) && s.sent(0x2027u) == 2u);
+    s.remove_irk(0x02u);
+    s.run(200u);
+    assert(s.has_peer(0x01u));
+    Rig k;
+    k.chip.faults[0x2027u] = { 0x12 };
+    k.add_irk(0x01u);
+    k.run(200u);
+    k.add_irk(0x02u);
+    k.run(200u);
+    k.add_irk(0x02u, 0x77u);
+    k.run(200u);
+    assert(k.has_peer(0x01u) && k.has_peer(0x02u));
+    // The all-zero key belongs to nobody: both entries are loaded
+    Rig z;
+    z.chip.one_addr_per_key = true;
+    for (uint8_t tag : { uint8_t(1u), uint8_t(2u) }) {
+        std::vector<uint8_t> p = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+        p.insert(p.end(), 16u, 0u);
+        p.push_back(0x01u);
+        p.insert(p.end(), 6u, tag);
+        z.send(p);
+    }
+    z.run(300u);
+    assert(z.chip.peers.size() == 2u && z.chip.res);
+    // With a connection pending the host's own attempt goes on around the exchange
+    Rig b;
+    b.chip.one_addr_per_key = true;
+    b.add_irk(0x01u, kKey);
+    b.run(200u);
+    b.busy_radio();
+    b.add_irk(0x02u, kKey);
+    b.accept_list(0x02u);
+    b.run(1500u);
+    assert(b.has_peer(0x02u) && !b.has_peer(0x01u));
+    b.expect_released(true);
+}
+
+std::vector<std::vector<uint8_t>> conn_events(const Rig &r) {
+    std::vector<std::vector<uint8_t>> v;
+    for (const auto &p : r.host.pkts) {
+        if (p[1] == 0x3eu && (p[3] == 0x01u || p[3] == 0x0au)) v.push_back(p);
+    }
+    return v;
+}
+
+// The host's connection command was taken back for a list update and the chip does not accept it again
+void test_conn_refused_after_update() {
+    // 1. For good: the host hears it once, nothing is sent any more, and its next attempt works
+    for (int st : { 0x01, 0x11, 0x12, 0x20, 0x30 }) {
+        Rig r;
+        r.busy_radio();
+        r.chip.always[0x2043u] = st;
+        r.add_irk(0x01u);
+        r.run(60000u);
+        const auto ev = conn_events(r);
+        assert(r.sent(0x2043u) == 1u && ev.size() == 1u);
+        // Core 5.4 Vol 4 Part E 7.7.65.10: 31 parameter bytes, subevent 0x0A, status, no handle
+        assert(ev[0].size() == 34u && ev[0][2] == 31u && ev[0][3] == 0x0au && ev[0][4] == st);
+        for (size_t i = 5; i < 34u; ++i) assert(ev[0][i] == 0u); // the accept list was used: no peer
+        assert(!r.e.le_conn_creating && r.e.txn.rearm == 0u && r.has_peer(0x01u));
+        r.chip.always.clear();
+        std::vector<uint8_t> conn(58u, 0u);
+        conn[0] = 0x01; conn[1] = 0x43; conn[2] = 0x20; conn[3] = 54u; conn[4] = 0x01;
+        r.send(conn);
+        r.run(1500u);
+        assert(r.host_count(0x0fu, 0x2043u) == 1u);
+        r.expect_released(true);
+    }
+    // 2. A peer asked for by address is named in the event, in both forms of the command
+    for (bool ext : { false, true }) {
+        Rig r;
+        std::vector<uint8_t> c(ext ? 26u : 29u, 0u);
+        c[0] = 0x01; c[1] = ext ? 0x43 : 0x0d; c[2] = 0x20; c[3] = (uint8_t)(c.size() - 4u);
+        const uint8_t peer[7] = { 0x01, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xc6 };
+        memcpy(c.data() + (ext ? 6u : 9u), peer, 7u);
+        r.send(c);
+        r.run(20u);
+        r.chip.always[ext ? 0x2043u : 0x200du] = 0x12;
+        r.add_irk(0x01u);
+        r.run(3000u);
+        const auto ev = conn_events(r);
+        assert(ev.size() == 1u && memcmp(ev[0].data() + 8u, peer, 7u) == 0);
+    }
+    // 3. For the moment only: it is sent again until the chip takes it, and the host hears nothing
+    for (int st : { 0x0c, 0x07, 0x09, 0x0b, 0x0d, 0x1f, kIgnored }) {
+        Rig r;
+        r.busy_radio();
+        r.chip.faults[0x2043u] = { st, st };
+        r.add_irk(0x01u);
+        r.run(6000u);
+        assert(conn_events(r).empty() && r.sent(0x2043u) == 3u);
+        r.expect_released(true);
+    }
+    // 4. Cancelled by the host while it waits to be sent again: it stays away
+    Rig h;
+    h.busy_radio();
+    h.chip.faults[0x2043u] = { 0x0c };
+    h.add_irk(0x01u);
+    h.run(600u);
+    assert(h.sent(0x2043u) == 1u && h.e.txn.rearm == 1u);
+    h.send({ 0x01, 0x0e, 0x20, 0x00 });
+    h.run(5000u);
+    assert(h.sent(0x2043u) == 1u && !h.chip.init && !h.e.le_conn_creating);
+}
+
+// A controller that refuses all legacy LE commands (Core 5.4 Vol 4 Part E 3.1.1) is reset, but not without end
+void test_legacy_le_refused_reset() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+    auto status = [&](uint16_t op, uint8_t st, uint32_t now) {
+        uint8_t cs[7] = { 0x04, 0x0f, 0x04, st, 0x01, (uint8_t)op, (uint8_t)(op >> 8) };
+        opd_bt_process_chip_pkt(&e, cs, sizeof(cs), now, EmitLog::emit, &host);
+    };
+    auto txpower = [&](uint8_t st, uint32_t now) {
+        uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, 0x07, 0x20, st, 0x00 };
+        opd_bt_process_chip_pkt(&e, cc, sizeof(cc), now, EmitLog::emit, &host);
+    };
+    // Off by default: it counts and never asks for a reset
+    assert(e.le_reset_on == 0u);
+    txpower(0x0c, 50u);
+    assert(!opd_bt_le_refused_take(&e, 50u) && e.le_refused_hits == 1u && e.le_resets == 0u);
+    // Switched on later, it acts on what it has seen; a healthy answer in between takes that back
+    txpower(0x00, 60u);
+    e.le_reset_on = 1u;
+    assert(!opd_bt_le_refused_take(&e, 60u));
+    // Single refusals while another attempt runs
+    for (uint32_t i = 0; i < 500u; ++i) {
+        status(0x200d, 0x0c, 200u + i);
+        status(0x200d, 0x00, 200u + i);
+        assert(!opd_bt_le_refused_take(&e, 200u + i));
+    }
+    assert(e.le_refused_hits == 1u);
+    // The refused TX power read at the start is enough, once
+    txpower(0x0c, 1000u);
+    assert(opd_bt_le_refused_take(&e, 1000u) && !opd_bt_le_refused_take(&e, 1001u));
+    // So is a long row of refused connection attempts; other commands neither count nor end it
+    for (uint32_t i = 0; i < OPD_BT_LE_REFUSED_LIMIT; ++i) {
+        assert(!opd_bt_le_refused_take(&e, 2000u + i));
+        status(0x200d, 0x0c, 2000u + i);
+        status(0x0406, 0x00, 2000u + i);
+    }
+    assert(opd_bt_le_refused_take(&e, 3000u));
+    // Three resets, then only again ten minutes after the last one
+    txpower(0x0c, 4000u);
+    assert(opd_bt_le_refused_take(&e, 4000u));
+    txpower(0x0c, 5000u);
+    assert(!opd_bt_le_refused_take(&e, 5000u) && !opd_bt_le_refused_take(&e, 3999u + OPD_BT_LE_RESETS_FORGET_MS));
+    assert(opd_bt_le_refused_take(&e, 4000u + OPD_BT_LE_RESETS_FORGET_MS) && e.le_resets == 1u);
+    // What the engine keeps across a recovery: the budget, not the row
+    txpower(0x0c, 5000u + OPD_BT_LE_RESETS_FORGET_MS);
+    opd_bt_engine_clear_links(&e);
+    assert(!opd_bt_le_refused_take(&e, 5000u + OPD_BT_LE_RESETS_FORGET_MS) && e.le_resets == 1u && e.le_reset_on == 1u);
+
+    // The driver's own repeats of the host's command count as well
+    Rig r;
+    r.e.le_reset_on = 1u;
+    std::vector<uint8_t> c(29u, 0u);
+    c[0] = 0x01; c[1] = 0x0d; c[2] = 0x20; c[3] = 25u; c[8] = 0x01;
+    r.send(c);
+    r.run(20u);
+    r.chip.always[0x200du] = 0x0c;
+    r.add_irk(0x01u);
+    r.run(20000u);
+    assert(r.e.le_refused > 10u && r.e.le_refused < OPD_BT_LE_REFUSED_LIMIT && !opd_bt_le_refused_take(&r.e, r.t));
+    r.run(60000u);
+    assert(opd_bt_le_refused_take(&r.e, r.t));
+    // An attempt the chip never stopped is refused once, for a good reason: not counted
+    Rig n;
+    n.send(c);
+    n.run(20u);
+    n.chip.faults[0x200eu] = { kIgnored };
+    n.add_irk(0x01u);
+    n.run(1200u);
+    assert(n.sent(0x200du) == 2u && n.e.le_conn_creating && n.e.le_refused == 0u);
+}
+
+// SE_GENI_STATUS bit 12 (S_GENI_CMD_ACTIVE, Linux include/linux/soc/qcom/geni-se.h) is off while nothing is received
+void test_rx_watch() {
+    OpdBtRxWatch w = {};
+    uint32_t t = 0xfffffff0u; // the millisecond counter wraps
+    for (uint32_t i = 0; i < 100u; ++i) assert(!opd_bt_rx_watch(&w, 0x1000u | (i & 1u), t++));
+    // A short gap is no stop
+    for (uint32_t i = 0; i < 10u; ++i) assert(!opd_bt_rx_watch(&w, 0x0001u, t++));
+    assert(!opd_bt_rx_watch(&w, 0x1000u, t++) && w.restarts == 0u);
+    // A stop is mended once, and tried again only after a while if that did not help
+    uint32_t starts = 0u;
+    for (uint32_t i = 0; i < 100u; ++i) starts += opd_bt_rx_watch(&w, 0x0001u, t++) ? 1u : 0u;
+    assert(starts >= 1u && starts <= 100u / OPD_BT_RX_STOPPED_MS && w.restarts == starts);
+    assert(!opd_bt_rx_watch(&w, 0x1000u, t++));
+    assert(!opd_bt_rx_watch(&w, 0x0000u, t++) && w.restarts == starts);
 }
 
 void test_rlist_failures_release_host() {
@@ -1728,6 +1959,16 @@ void test_txn_random_faults() {
         r.chip.faults.clear();
         r.run(20000u);
         assert(r.to_send.empty());
+        // A refusal for good ends the host's attempt. It is told so, and tries again itself.
+        const auto ev = conn_events(r);
+        assert(ev.size() <= 1u);
+        if (!ev.empty()) {
+            assert(busy && (ev[0][4] == 0x01u || ev[0][4] == 0x12u) && !r.e.le_conn_creating && !r.chip.init);
+            std::vector<uint8_t> conn(58u, 0u);
+            conn[0] = 0x01; conn[1] = 0x43; conn[2] = 0x20; conn[3] = 54u; conn[4] = 0x01;
+            r.send(conn);
+            r.run(100u);
+        }
         r.expect_released(busy);
     }
 }
@@ -1819,6 +2060,10 @@ int main() {
     test_madv_restart_after_peer_connects();
     test_rlist_updates();
     test_rlist_selection();
+    test_rlist_one_key_two_addresses();
+    test_conn_refused_after_update();
+    test_legacy_le_refused_reset();
+    test_rx_watch();
     test_rlist_failures_release_host();
     test_paused_radio_state();
     test_host_rand_addr_deferral();
