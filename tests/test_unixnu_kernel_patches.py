@@ -207,6 +207,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "27.2",
                 "__builtin_arm_yield()",
             ],
+            "0051-opd2515-simulator-runtime.patch": [
+                'TUNABLE(uint32_t, opd2515_simrt, "simrt", 0);',
+                'native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0',
+                "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/",
+                "vnop_ioctl_desc",
+            ],
             "0046-opd2515-cs-bitmap-skip-text-fixup-pages.patch": [
                 "cs_text_fixup_page_targeted",
                 "cs_timebase_page_has_fixup",
@@ -855,6 +861,126 @@ int main(void) {
             self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stdout}\n{c_res.stderr}")
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=30)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_simulator_runtime_same_source_host_behavior(self) -> None:
+        """Compile and run the bindfs_ioctl, native_owner_macos_sim_host_libs and cryptexd readiness code of patch 0051."""
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+        patch_text = (XNU_DIR / "0051-opd2515-simulator-runtime.patch").read_text(encoding="utf-8")
+        after = "\n".join(line[1:] for line in patch_text.splitlines() if line[:1] in ("+", " "))
+        bodies = []
+        for name in ("bindfs_ioctl", "native_owner_macos_sim_host_libs"):
+            m = re.search(rf"^static \w+\n{name}\(.*?^}}\n", after, re.M | re.S)
+            self.assertIsNotNone(m, f"{name} missing from 0051")
+            assert m is not None
+            bodies.append(m.group(0))
+        view = re.search(r"^\tstatic const char \*const points\[\].*?^\t\tnative_cryptexd_ready = [^\n]*\n", after, re.M | re.S)
+        self.assertIsNotNone(view, "cryptexd readiness code missing from 0051")
+        assert view is not None
+        bodies.append("static void view(proc_t p, user_addr_t scratch) {\n" + view.group(0) + "\t}\n\t(void)probe;\n}\n")
+
+        harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#undef ENOTSUP
+#define ENOTSUP 45
+#define FSIOC_GET_GRAFT_INFO 0xC0104A66ul
+typedef struct { uint16_t ggi_count, ggi_graft_index; uint8_t ggi_is_in_graft, ggi_padding[3]; uint64_t ggi_buffer; } fsioc_get_graft_info_t;
+struct vnop_ioctl_args { unsigned long a_command; char *a_data; };
+typedef struct vnode *vnode_t;
+typedef struct mount { vnode_t mnt_vnodecovered; } *mount_t;
+struct vnode { mount_t v_mount; int iocount; };
+typedef void *proc_t;
+typedef uint64_t user_addr_t;
+#define NULLVP ((vnode_t)0)
+uint32_t opd2515_simrt;
+vnode_t native_bindfs_boot_base, rootvnode;
+static bool is_union;
+static int binds, bind_error, state_error, native_cryptex_os_stage;
+static bool native_cryptexd_ready;
+#define MNT_UNION 0x20
+static int native_gpu_addon_parents(proc_t p, user_addr_t s, const char *path) {
+    (void)p; (void)s;
+    return strstr(path, "cryptexd") ? state_error : 0;
+}
+bool native_union_is_root_top(mount_t mp);
+bool native_union_is_root_top(mount_t mp) { return mp != 0 && is_union; }
+static mount_t vnode_mount(vnode_t vp) { return vp->v_mount; }
+static int vnode_getwithref(vnode_t vp) { vp->iocount++; return 0; }
+static int vnode_put(vnode_t vp) { vp->iocount--; return 0; }
+static int native_cryptex_os_bind(proc_t p, user_addr_t s, const char *from, const char *to, int flags) {
+    (void)p; (void)s;
+    if (!strcmp(to, "/System/Volumes/Preboot")) return bind_error;
+    assert(!strcmp(from, "/usr/lib/system") && !strcmp(to, "/usr/lib/system") && flags == 0);
+    assert(native_bindfs_boot_base == rootvnode->v_mount->mnt_vnodecovered && native_bindfs_boot_base->iocount == 1);
+    binds++;
+    return bind_error;
+}
+BODIES
+int main(void) {
+    union { fsioc_get_graft_info_t info; char bytes[16]; } u;
+    struct vnop_ioctl_args args = {FSIOC_GET_GRAFT_INFO, u.bytes};
+    memset(&u, 0xff, sizeof(u));
+    assert(bindfs_ioctl(&args) == ENOTSUP && u.info.ggi_count == 0xffff);
+    opd2515_simrt = 1;
+    assert(bindfs_ioctl(&args) == 0 && u.info.ggi_count == 0 && u.info.ggi_graft_index == 0 && u.info.ggi_is_in_graft == 0);
+    args.a_command++;
+    assert(bindfs_ioctl(&args) == ENOTSUP);
+    args.a_command--;
+    args.a_data = 0;
+    assert(bindfs_ioctl(&args) == ENOTSUP);
+
+    struct vnode below = {0, 0};
+    struct mount top = {&below};
+    struct vnode root = {&top, 0};
+    rootvnode = &root;
+    is_union = true;
+    opd2515_simrt = 0;
+    native_owner_macos_sim_host_libs(0, 0);
+    assert(binds == 0);
+    opd2515_simrt = 1;
+    is_union = false;
+    native_owner_macos_sim_host_libs(0, 0);
+    assert(binds == 0);
+    is_union = true;
+    native_owner_macos_sim_host_libs(0, 0);
+    bind_error = EPERM;
+    native_owner_macos_sim_host_libs(0, 0);
+    assert(binds == 2 && native_bindfs_boot_base == 0 && below.iocount == 0);
+
+    /* cryptexd is let through only with the switch on, its directories made and Preboot mounted. */
+    static const struct { uint32_t simrt; int state, bind; bool ready; } cases[] = {
+        {0, 0, 0, false}, {1, ENOSPC, 0, false}, {1, 0, EPERM, false}, {1, 0, 0, true},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        opd2515_simrt = cases[i].simrt;
+        state_error = cases[i].state;
+        bind_error = cases[i].bind;
+        native_cryptexd_ready = false;
+        view(0, 0);
+        assert(native_cryptexd_ready == cases[i].ready);
+    }
+    return 0;
+}
+'''.replace("BODIES", "\n".join(bodies))
+        with tempfile.TemporaryDirectory() as tmp:
+            source, binary = Path(tmp) / "simrt.c", Path(tmp) / "simrt"
+            source.write_text(harness, encoding="utf-8")
+            built = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
 
 
 if __name__ == "__main__":

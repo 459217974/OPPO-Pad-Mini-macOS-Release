@@ -1,0 +1,193 @@
+simrt=1 lets Xcode mount and start an iOS simulator runtime. Off by default.
+
+native_exec_denied() keeps cryptexd from running because this board has plain
+cryptex directories instead of grafted cryptex volumes. Without cryptexd nothing
+makes /private/var/run/com.apple.security.cryptexd/mnt and simdiskimaged cannot
+mount a runtime. With simrt=1:
+
+- cryptexd runs once its Preboot directories exist and Preboot is mounted. If that
+  fails it stays denied, so launchd does not restart an aborting daemon without end.
+  mobileactivationd stays denied.
+- com.apple.security.cryptexd/Cryptexes exists in the backing directory of
+  /System/Volumes/Preboot, a read-only bindfs. cryptexd aborts when it cannot
+  make it.
+- bindfs answers FSIOC_GET_GRAFT_INFO with no grafts. cryptexd aborts when the
+  request fails. Every other request is still ENOTSUP.
+- /usr/lib/system shows the root volume's universal files instead of the SystemOS
+  volume's arm64e ones. A simulator process needs their arm64 slices.
+
+Signature, trust cache and volume seal checks are the same with either value.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 33270d7..8570e52 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7627,6 +7627,20 @@ bad:
+  */
+ static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd");
+ static TUNABLE(uint32_t, opd2515_awdl_enabled, "awdl", 0);
++/*
++ * simrt=1: what Xcode needs to mount and start an iOS simulator runtime. Off by default. No signature, trust cache or volume seal
++ * check is changed by it.
++ *  - cryptexd runs. It serves com.apple.security.cryptex.xpc and makes /private/var/run/com.apple.security.cryptexd/mnt, the parent
++ *    directory simdiskimaged mounts a runtime under.
++ *  - cryptexd aborts when it cannot make com.apple.security.cryptexd/Cryptexes on Preboot or cannot ask Preboot for its grafts.
++ *    Preboot is a read-only bindfs here, so the directories are made in its backing directory (native_owner_macos_cryptex_view) and
++ *    bindfs answers the question with no grafts (bindfs_ioctl). launchd restarts an aborted cryptexd without end and its clients'
++ *    requests stay queued, so it runs only when the directories exist and Preboot is mounted (native_cryptexd_ready); otherwise it
++ *    is denied and its stand-in answers, as with simrt=0.
++ *  - /usr/lib/system is the root volume's (native_owner_macos_sim_host_libs).
++ */
++TUNABLE(uint32_t, opd2515_simrt, "simrt", 0);
++static bool native_cryptexd_ready = false;
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
+@@ -7641,6 +7655,10 @@ native_exec_denied(struct vnode *vp)
+ 			zfree(ZV_NAMEI, path);
+ 			return false;
+ 		}
++		if (native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0) {
++			zfree(ZV_NAMEI, path);
++			return false;
++		}
+ 		for (const char *n = native_deny_exec; *n;) {
+ 			size_t l = 0;
+ 			while (n[l] && n[l] != ',') {
+@@ -9438,16 +9456,22 @@ native_owner_macos_cryptex_view(proc_t p, user_addr_t scratch)
+ {
+ 	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+ 	vnode_t probe = NULLVP;
+-	int error = 0;
++	int error = 0, state = -1;
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+ 		error = native_gpu_addon_parents(p, scratch, points[i]);
+ 	}
++	if (opd2515_simrt == 1) {
++		/* Not fatal to the view: without them cryptexd stays denied. */
++		state = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/");
++		printf("simrt: Preboot state %d\n", state);
++	}
+ 	if (!error) {
+ 		native_cryptex_os_stage = 1;
+ 		error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/System/Volumes/Preboot", MNT_UNION);
+ 	}
+ 	if (!error) {
+ 		native_cryptex_os_stage = 2;
++		native_cryptexd_ready = state == 0;
+ 		error = native_cryptex_os_bind(p, scratch, "/System", "/System/Volumes/Preboot/Cryptexes/OS/System", 0);
+ 	}
+ 	if (!error) {
+@@ -9616,6 +9640,32 @@ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+ 	native_owner_addon_sbin_status = status;
+ }
+ 
++/*
++ * simrt=1: the root volume's /usr/lib/system over the union's. A simulator process loads libsystem_kernel, libsystem_platform and
++ * libsystem_pthread from there and needs their arm64 slices. The root volume holds universal files; the SystemOS volume, the upper
++ * layer of the union, holds arm64e files of the same names, which belong in /System/Cryptexes/OS/usr/lib/system and stay visible
++ * there. The SystemOS directory holds nothing else, so the root volume's covers it whole. Never fatal.
++ */
++static void
++native_owner_macos_sim_host_libs(proc_t p, user_addr_t scratch)
++{
++	extern vnode_t native_bindfs_boot_base;
++	extern bool native_union_is_root_top(mount_t mp);
++	if (opd2515_simrt != 1) {
++		return;
++	}
++	mount_t top = rootvnode != NULLVP ? vnode_mount(rootvnode) : NULL;
++	vnode_t below = native_union_is_root_top(top) ? top->mnt_vnodecovered : NULLVP;
++	int error = below != NULLVP ? vnode_getwithref(below) : ENOENT;
++	if (!error) {
++		native_bindfs_boot_base = below;
++		error = native_cryptex_os_bind(p, scratch, "/usr/lib/system", "/usr/lib/system", 0);
++		native_bindfs_boot_base = NULLVP;
++		vnode_put(below);
++	}
++	printf("simrt: host libraries %d\n", error);
++}
++
+ /*
+  * The system shader cache of the Metal plugin. The render server compiles the system's shader libraries ahead of use and every
+  * other process should read the results, but no path is both writable by the render server's sandbox and readable by the other
+@@ -10300,6 +10350,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ #endif
+ 	if (!error) native_owner_macos_gpu_addon(p, scratch);
+ 	if (!error) native_owner_macos_addon_sbin(p, scratch);
++	if (!error) native_owner_macos_sim_host_libs(p, scratch);
+ 	if (!error) native_owner_macos_boot_shims(p, scratch);
+ 	if (!error) native_gpu_addon_release();
+ done:
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 97a35fa..24bdf0b 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -79,6 +79,9 @@
+ #include "bindfs.h"
+ 
+ volatile int native_bindfs_boot_mount = 0;
++/* Where the boot-time mount's source path starts, or NULLVP for the root: a volume the union at "/" covers has no path of its own.
++ * The caller holds an iocount on it and sets it around its own mount() call only, before any other process runs. */
++vnode_t native_bindfs_boot_base = NULLVP;
+ 
+ static uint64_t
+ bindfs_fnv1a64(const char *prefix, const char *str)
+@@ -212,7 +215,11 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 		goto error;
+ 	}
+ 
+-	error = vnode_lookup(data, 0, &lowerrootvp, ctx);
++	if (native_bindfs_boot_mount && native_bindfs_boot_base != NULLVP && data[0] == '/') {
++		error = vnode_lookupat(data + 1, 0, &lowerrootvp, ctx, native_bindfs_boot_base);
++	} else {
++		error = vnode_lookup(data, 0, &lowerrootvp, ctx);
++	}
+ 	if (error) {
+ 		BINDFSERROR("lookup of %s failed error: %d\n", data, error);
+ 		goto error;
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+index 4ac498b..3ae11e5 100644
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -78,6 +78,7 @@
+ #include <sys/ubc.h>
+ #include <sys/types.h>
+ #include <sys/dirent.h>
++#include <sys/fsctl.h>
+ 
+ #include "bindfs.h"
+ 
+@@ -91,6 +92,24 @@ bindfs_default(__unused struct vnop_generic_args * args)
+ 	return ENOTSUP;
+ }
+ 
++/*
++ * A bindfs has no grafts. With simrt=1 it says so when asked for them, as a volume without any does; cryptexd asks Preboot at its
++ * start and aborts on an error. Every other request is refused.
++ */
++static int
++bindfs_ioctl(struct vnop_ioctl_args * args)
++{
++	extern uint32_t opd2515_simrt;
++	if (opd2515_simrt == 1 && args->a_command == FSIOC_GET_GRAFT_INFO && args->a_data != NULL) {
++		fsioc_get_graft_info_t *info = (fsioc_get_graft_info_t *)(void *)args->a_data;
++		info->ggi_count = 0;
++		info->ggi_graft_index = 0;
++		info->ggi_is_in_graft = 0;
++		return 0;
++	}
++	return ENOTSUP;
++}
++
+ static int
+ bindfs_getattr(struct vnop_getattr_args * args)
+ {
+@@ -672,6 +691,7 @@ static const struct vnodeopv_entry_desc bindfs_vnodeop_entries[] = {
+ 	{.opve_op = &vnop_pagein_desc, .opve_impl = (vop_t)bindfs_pagein},        /* pagein */
+ 	{.opve_op = &vnop_read_desc, .opve_impl = (vop_t)bindfs_read},            /* read */
+ 	{.opve_op = &vnop_listxattr_desc, .opve_impl = (vop_t)bindfs_listxattr},  /* listxattr */
++	{.opve_op = &vnop_ioctl_desc, .opve_impl = (vop_t)bindfs_ioctl},          /* ioctl */
+ 	{.opve_op = NULL, .opve_impl = NULL},
+ };
+ 
