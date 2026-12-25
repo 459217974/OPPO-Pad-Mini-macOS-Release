@@ -32,6 +32,8 @@ bool gStopRaw;                               // a STOP of the picture side to an
 unsigned gGivenBack;
 unsigned gMapped;                            // buffers the VPU can reach
 bool gSilent;                                // the firmware answers no more
+int gPowered;                                // holds on the core's power
+bool gUnpoweredRelease;                      // a mapping taken away without one, which is to be seen
 
 void deliver(uint32_t type, uint32_t port, uint32_t payloadInfo, const void *payload, uint32_t size) {
     alignas(8) uint8_t message[256];
@@ -81,7 +83,7 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
     ++gMapped;
     return 0;
 }
-void QcomIrisDeviceRelease(QcomIrisBuffer *b) { *b = {}; --gMapped; }
+void QcomIrisDeviceRelease(QcomIrisBuffer *b) { *b = {}; --gMapped; if (!gPowered) gUnpoweredRelease = true; }
 int QcomIrisDeviceAllocateInternal(uint32_t, uint64_t *address, void **handle) {
     static uint32_t next = 0x80000000;
     *address = next; *handle = new char; next += 4096;
@@ -115,8 +117,8 @@ bool QcomIrisDeviceWait(qcom_iris_session *s, unsigned) {
 }
 void QcomIrisDeviceSignal(qcom_iris_session *) {}
 extern "C" {
-int qcom_iris_core_get(qcom_iris_core *) { return 0; }
-void qcom_iris_core_put(qcom_iris_core *) {}
+int qcom_iris_core_get(qcom_iris_core *) { ++gPowered; return 0; }
+void qcom_iris_core_put(qcom_iris_core *) { assert(gPowered-- > 0); }
 int qcom_iris_core_init(qcom_iris_core *c) { c->state = QcomIrisCoreInit; return 0; }
 uint32_t qcom_iris_core_session_id(qcom_iris_core *c) { return ++c->next_session_id; }
 int qcom_iris_core_add_session(qcom_iris_core *, qcom_iris_session *s) { gSession = s; return 0; }
@@ -223,10 +225,10 @@ struct Decoder {
         assert(gPictures.size() == 6);
         for (const auto &p : gPictures) assert(p.buffer_size == length);
     }
-    int queue(uint32_t index) {
+    int queue(uint32_t index, const QcomIrisBuffer *map = nullptr) {
         Buffer b = {};
         b.index = index; b.type = StreamonCapture; b.words[13] = 2; b.length = length;
-        return iris_media_qbuf(IrisMediaDecoder, id, &b, memory[index]);
+        return iris_media_qbuf(IrisMediaDecoder, id, &b, memory[index], map);
     }
     void release() {
         uint32_t none = 0;
@@ -389,6 +391,59 @@ void stopWithoutAnswer() {
     gSilent = false;
     assert(!gMapped);
 }
+
+// Mappings of the client's own: no queue makes one beside them or takes one away, at whatever index, and the client's go with the
+// core's power on.
+void lentMappings() {
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    settings(1920, 1080);
+    expectEvent(SourceChange);
+    d.capture(1920, 1088, 1920, 1080);
+    assert(gMapped == 6);
+    IOMemoryDescriptor *const own = new IOMemoryDescriptor(d.length), *const other = new IOMemoryDescriptor(d.length);
+    QcomIrisBuffer *map = nullptr, *second = nullptr, *small = nullptr;
+    assert(!iris_media_map(IrisMediaDecoder, own, d.length, &map) && !iris_media_map(IrisMediaDecoder, other, d.length, &second));
+    assert(map->memory == own && gMapped == 8);
+
+    picture(1);
+    const uint32_t a = expectPicture(1);
+    IOMemoryDescriptor *const slots = d.memory[a];
+    assert(d.queue(a, map));                      // of other memory than the buffer's
+    d.memory[a] = own;
+    assert(!iris_media_map(IrisMediaDecoder, own, 4096, &small) && d.queue(a, small) && gMapped == 9);   // too short
+    iris_media_unmap(small);
+    assert(!d.queue(a, map) && gMapped == 7);     // the queue's own went, the client's two are there
+    assert(gPictures.back().base_address == map->iova && gPictures.back().buffer_size == d.length);
+    picture(2);
+    const uint32_t b = expectPicture(2);
+    IOMemoryDescriptor *const slotsToo = d.memory[b];
+    d.memory[b] = other;
+    assert(!d.queue(b, second) && gMapped == 6);
+    for (int64_t t = 3; t < 7; ++t) { picture(t); assert(!d.queue(expectPicture(t))); }
+    // Both back, and queued each at the other's index; then one without the client's mapping again.
+    picture(7); assert(expectPicture(7) == a);
+    picture(8); assert(expectPicture(8) == b);
+    d.memory[a] = other; d.memory[b] = own;
+    assert(!d.queue(a, second) && !d.queue(b, map) && gMapped == 6 && gPictures.back().base_address == map->iova);
+    for (int64_t t = 9; t < 13; ++t) { picture(t); assert(!d.queue(expectPicture(t))); }
+    picture(13); assert(expectPicture(13) == a);
+    assert(!d.queue(a) && gMapped == 7 && gPictures.back().base_address != second->iova);   // the same memory
+    d.memory[a] = slots;
+    // The queue gone, by REQBUFS: the lent one stays; and what is left goes without the VPU ever being off for it.
+    d.memory[b] = slotsToo;
+    d.release();
+    assert(gMapped == 2);
+    gUnpoweredRelease = false;
+    assert(!gPowered);
+    iris_media_unmap(map);
+    iris_media_unmap(second);
+    iris_media_unmap(nullptr);
+    assert(!gMapped && !gPowered && !gUnpoweredRelease);
+    d.close();
+    delete own;
+    delete other;
+}
 }  // namespace
 
 int main() {
@@ -402,5 +457,6 @@ int main() {
     startAtChange();
     drainIsNoChange();
     stopWithoutAnswer();
+    lentMappings();
     puts("iris_media_host_test: PASS");
 }

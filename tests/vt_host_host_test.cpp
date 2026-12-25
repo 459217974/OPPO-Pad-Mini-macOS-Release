@@ -212,7 +212,7 @@ int iris_media_ioctl(unsigned, uint32_t, uint32_t code, void *payload, uint32_t,
     if (code == IocStreamon) pump();
     return 0;
 }
-int iris_media_qbuf(unsigned, uint32_t, void *buffer, IOMemoryDescriptor *memory) {
+int iris_media_qbuf(unsigned, uint32_t, void *buffer, IOMemoryDescriptor *memory, const QcomIrisBuffer *) {
     {
         std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
         const V4l2Buffer *b = static_cast<const V4l2Buffer *>(buffer);

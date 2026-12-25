@@ -80,6 +80,7 @@ struct Slot {
     uint64_t user;               /* the client's plane address, echoed when the buffer comes back */
     uint32_t length;
     bool mapped, queued;
+    bool lent;                   /* the mapping is the client's (iris_media_map) */
 };
 struct Media {
     bool used, closing, encoder, added, opened, failed, delayEnabled;
@@ -288,7 +289,7 @@ bool opWait(void *, struct qcom_iris_session *is, unsigned ms) { return QcomIris
 void opSignal(void *, struct qcom_iris_session *is) { QcomIrisDeviceSignal(is); }
 
 void unmapSlot(Slot &slot) {
-    if (slot.mapped) QcomIrisDeviceRelease(&slot.map);
+    if (slot.mapped && !slot.lent) QcomIrisDeviceRelease(&slot.map);
     slot = Slot();
 }
 void unmapQueue(Media *m, bool input) {
@@ -766,7 +767,30 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
     return r;
 }
 
-int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemoryDescriptor *memory) {
+int iris_media_map(unsigned device, IOMemoryDescriptor *memory, uint64_t length, QcomIrisBuffer **map) {
+    if (!iris_media_is_up(device) || !memory || !map) return Enodev;
+    QcomIrisBuffer *made = IOMallocType(QcomIrisBuffer);
+    IOLockLock(lock());
+    const int r = QcomIrisDeviceMap(memory, 0, length, made);
+    IOLockUnlock(lock());
+    if (r) { IOFreeType(made, QcomIrisBuffer); return Enomem; }
+    *map = made;
+    return 0;
+}
+void iris_media_unmap(QcomIrisBuffer *map) {
+    if (!map) return;
+    IOLockLock(lock());
+    /* With the VPU powered, as when a queue's mappings go (right after a command): a paused client's VPU is suspended by now, and an
+     * SMMU that did not finish the invalidation would be the end of every later mapping (qcom_iris_mmu_unmap). */
+    struct qcom_iris_core *core = QcomIrisDeviceCore();
+    const bool powered = core && core->state == QcomIrisCoreInit && !qcom_iris_core_get(core);
+    QcomIrisDeviceRelease(map);
+    if (powered) qcom_iris_core_put(core);
+    IOLockUnlock(lock());
+    IOFreeType(map, QcomIrisBuffer);
+}
+
+int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemoryDescriptor *memory, const QcomIrisBuffer *map) {
     if (device >= IrisMediaDevices || !v4l2_buffer || !memory) return Enodev;
     V4l2Buffer *b = static_cast<V4l2Buffer *>(v4l2_buffer);
     IOLockLock(lock());
@@ -779,12 +803,17 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
         const unsigned count = input ? m->inCount : b->type == TypeCaptureMplane ? m->outCount : 0;
         const uint32_t need = input ? m->inSize : (m->encoder ? m->outSize : m->captureBytes);
         if (b->index >= count || !need || b->plane.length < need || memory->getLength() < need) r = Einval;
+        else if (map && (map->memory != memory || map->offset || map->bytes < need)) r = Einval;
         else {
             Slot &slot = (input ? m->in : m->out)[b->index];
             if (slot.queued) r = Ebusy;
             else {
-                if (slot.mapped && slot.memory != memory) unmapSlot(slot);
-                if (!slot.mapped) {
+                if (slot.mapped && (slot.memory != memory || slot.lent || map)) unmapSlot(slot);
+                if (map) {
+                    slot.map = *map;
+                    slot.mapped = slot.lent = true;
+                    slot.memory = memory;
+                } else if (!slot.mapped) {
                     if (QcomIrisDeviceMap(memory, 0, need, &slot.map)) r = Enomem;
                     else {
                         slot.mapped = true;
