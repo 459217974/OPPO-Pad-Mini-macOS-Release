@@ -50,6 +50,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "IrisMedia.h"
+#include "QcomIrisAv1.h"
 #include "QcomIrisColor.h"
 #include <pexpert/pexpert.h>
 
@@ -165,6 +166,7 @@ constexpr unsigned OutputBuffers = 4, MaxCaptureBuffers = 32, MaxInputs = 4096;
 // 6 queued (5 with layers 0-1; none with 4). Direct, each held a 4K P010 pool surface
 // (26.7 MB) of the player's: four sessions' 14 were the aerials' 1.49 GB, killed at its memory limit (11-04 on the reference device).
 constexpr unsigned CaptureInFlight = 6;
+constexpr unsigned Av1CaptureInFlight = 14;   // with the AV1 switch "capture"
 // Synchronous dfrms waiting for their frame (the guest sends the next only once one is answered: one at a time per thread).
 constexpr unsigned MaxSyncReplies = 8;
 // Asynchronous frames given and not handed over before a dfrm's reply waits (Apple's host: at most 3 in flight).
@@ -452,8 +454,8 @@ struct Session {
     uint64_t dbufPauseUntil = 0;   // emitFrame: no Dbuf before this, after one went unanswered
     uint8_t *startMessage = nullptr;
     uint32_t startSize = 0;
-    // The frames given to the device since the last sync sample (Annex B, no parameter sets), while MaxReplay and MaxReplayBytes
-    // hold them all (replayable): a session let go with these behind it starts again from them, at any frame (queueFrame).
+    // The frames given to the device since the last sync sample (Annex B, no parameter sets; AV1 as the player gave it), while
+    // MaxReplay and MaxReplayBytes hold them all (replayable): a session let go with these behind it starts again from them, at any frame (queueFrame).
     struct Saved { int64_t frame; uint8_t *bytes; uint32_t size; int64_t ptsUs; uint8_t tid; } replay[MaxReplay];
     unsigned replayCount = 0;
     uint32_t replaySize = 0;
@@ -1004,6 +1006,7 @@ bool setUpDirect(Session *s) {
 }
 
 // --- The worker: the device's events ---------------------------------------------------------------------------------------
+bool av1Session(const Session *s) { return s->codec == cc("av01"); }
 __attribute__((noinline)) bool setUpCapture(Session *s) {
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
@@ -1028,12 +1031,14 @@ __attribute__((noinline)) bool setUpCapture(Session *s) {
     }
     uint32_t control[2] = {CidMinBuffersForCapture, 0};
     unsigned count = ioctl(s, IocGCtrl, control, sizeof control, sizeof control) ? 8 : control[1] + 2;
+    const unsigned inFlight = av1Session(s) && qcom_iris_av1_switches[QcomIrisAv1Capture] ? Av1CaptureInFlight : CaptureInFlight;
+    if (inFlight > CaptureInFlight && count < inFlight) count = inFlight;
     if (count > MaxCaptureBuffers) count = MaxCaptureBuffers;
     uint32_t request[5] = {count, TypeCaptureMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || !request[0]) { failed(51, r); return false; }
     // Only CaptureInFlight of them used: the rest never queued, never given memory.
-    s->captureCount = request[0] < CaptureInFlight ? request[0] : CaptureInFlight;
+    s->captureCount = request[0] < inFlight ? request[0] : inFlight;
     const bool direct = setUpDirect(s);
     for (unsigned i = 0; i < s->captureCount; ++i) {
         if (!direct && !mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return false;
@@ -1780,7 +1785,7 @@ void cmTimeLittle(const uint8_t *big, uint8_t *little) {
 }
 
 bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
-bool rawBitstreamSession(const Session *s) { return s->codec == cc("av01") || s->codec == cc("vp09"); }
+bool rawBitstreamSession(const Session *s) { return av1Session(s) || s->codec == cc("vp09"); }
 uint32_t v4l2Fourcc(uint32_t codec) {
     if (codec == cc("avc1")) return cc("462H");
     if (codec == cc("vp09")) return cc("09PV");   // 'VP90' LE = 0x30395056
@@ -2901,18 +2906,30 @@ void clearReplay(Session *s) {
     s->replayable = false;
 }
 
+// The bytes of an AV1 sample for the device, at `to`: a temporal unit, with av1C's OBUs if none were sent and it has none.
+uint32_t av1Input(const Session *s, uint8_t *to, const uint8_t *sample, uint32_t size) {
+    return qcom_iris_av1_build(to, sample, size, s->parameterSets, s->parametersSent ? 0 : s->parameterSetsSize,
+                               qcom_iris_av1_switches[QcomIrisAv1Td] != 0);
+}
+
 // The saved frames given to the device again ahead of the next (the lock held, the device session just started again): decoded
 // for the frames after them to refer to, none handed over (not outstanding, emitFrame and feedInput pass them by).
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
         const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
-        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
+        const uint32_t capacity = prefix + saved.size + (av1Session(s) ? QCOM_IRIS_AV1_DELIMITER_BYTES : 0);
+        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
         if (!bytes) return;
-        memcpy(bytes, s->parameterSets, prefix);
-        memcpy(bytes + prefix, saved.bytes, saved.size);
+        uint32_t size = prefix + saved.size;
+        if (av1Session(s)) {
+            size = av1Input(s, bytes, saved.bytes, saved.size);
+        } else {
+            memcpy(bytes, s->parameterSets, prefix);
+            memcpy(bytes + prefix, saved.bytes, saved.size);
+        }
         s->parametersSent = true;
-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, size, capacity, saved.ptsUs, saved.tid};
     }
 }
 
@@ -3059,6 +3076,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
     int order = 1;
     PE_parse_boot_argn("vt-order", &order, sizeof order);
+    if (av1Session(s) && !qcom_iris_av1_switches[QcomIrisAv1Order]) order = 0;
     uint32_t control[2] = {CidDecDisplayDelayEnable, 1};
     s->decodeOrder = order && !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
     control[0] = CidDecDisplayDelay;
@@ -3103,31 +3121,6 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
-// Whether an AV1 sample already contains an OBU_SEQUENCE_HEADER (type 1): per AV1-ISOBMFF, av1C configOBUs must only be
-// prepended when the first sample omits the sequence header (some muxers write a stale/mismatched seq header in av1C).
-bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
-    while (p < end) {
-        const uint8_t hdr = *p++;
-        const uint8_t obuType = (hdr >> 3) & 0x0fu;
-        const bool hasExt = (hdr & 0x04u) != 0u;
-        const bool hasSize = (hdr & 0x02u) != 0u;
-        if (hasExt) { if (p >= end) break; ++p; }
-        if (obuType == 1u) return true;
-        if (!hasSize) break;
-        uint64_t sz = 0;
-        unsigned shift = 0;
-        while (p < end && shift < 56) {
-            const uint8_t byte = *p++;
-            sz |= uint64_t(byte & 0x7fu) << shift;
-            if (!(byte & 0x80u)) break;
-            shift += 7;
-        }
-        if (sz > uint64_t(end - p)) break;
-        p += sz;
-    }
-    return false;
-}
-
 // Whether a sample is a sync sample: HEVC IRAP (16-23), H.264 IDR (5), VP9 KEY_FRAME, or AV1 OBU_SEQUENCE_HEADER.
 bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     if (s->codec == cc("vp09")) {
@@ -3140,7 +3133,7 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     }
     if (s->codec == cc("av01")) {
         if (s->statIn == 0) return true;
-        return av1HasSequenceHeader(p, end);
+        return qcom_iris_av1_has_sequence_header(p, uint32_t(end - p));
     }
     while (uint32_t(end - p) > s->nalLength) {
         uint32_t length = 0;
@@ -3238,9 +3231,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (!bytes) return -12904;
     uint32_t at = 0;
     const uint8_t start[4] = {0, 0, 0, 1};
-    if (!s->parametersSent) {
-        const bool skipAv1Config = (s->codec == cc("av01")) && av1HasSequenceHeader(sdat.body, sdat.body + sdat.size);
-        if (!skipAv1Config && s->parameterSetsSize) {
+    if (!s->parametersSent && !av1Session(s)) {
+        if (s->parameterSetsSize) {
             memcpy(bytes, s->parameterSets, s->parameterSetsSize);
             at = s->parameterSetsSize;
         }
@@ -3250,8 +3242,11 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
-    if (rawBitstreamSession(s)) {
-        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
+    if (av1Session(s)) {
+        at = av1Input(s, bytes, sdat.body, sdat.size);   // within capacity: its 64 spare bytes hold the delimiter
+        s->parametersSent = true;
+    } else if (rawBitstreamSession(s)) {
+        /* VP9 (uncompressed/compressed frame) is passed verbatim without Annex B start codes! */
         if (at + sdat.size <= capacity) {
             memcpy(bytes + at, sdat.body, sdat.size);
             at += sdat.size;
@@ -3312,11 +3307,13 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (sync) { clearReplay(s); s->replayable = true; }
     if (s->replayable) {
         uint8_t *copy = nullptr;
-        if (s->replayCount < MaxReplay && s->replaySize + (at - prefix) <= MaxReplayBytes &&
-            (copy = static_cast<uint8_t *>(IOMalloc(at - prefix)))) {
-            memcpy(copy, bytes + prefix, at - prefix);
-            s->replay[s->replayCount++] = {frame, copy, at - prefix, ptsUs, tid};
-            s->replaySize += at - prefix;
+        const uint8_t *from = av1Session(s) ? sdat.body : bytes + prefix;
+        const uint32_t size = av1Session(s) ? sdat.size : at - prefix;
+        if (s->replayCount < MaxReplay && s->replaySize + size <= MaxReplayBytes &&
+            (copy = static_cast<uint8_t *>(IOMalloc(size)))) {
+            memcpy(copy, from, size);
+            s->replay[s->replayCount++] = {frame, copy, size, ptsUs, tid};
+            s->replaySize += size;
         } else {
             clearReplay(s);
         }
