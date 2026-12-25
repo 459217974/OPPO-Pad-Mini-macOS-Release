@@ -21,7 +21,9 @@ Validates:
 from __future__ import annotations
 
 import os
+import plistlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -566,6 +568,23 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
 
+    def test_display_override_plist_contents(self) -> None:
+        name = "DisplayVendorID-610/DisplayProductID-756e6b6e"
+        data = plistlib.loads((RELEASE_ROOT / "tools/tablet" / name).read_bytes())
+        # SkyLight looks the file up by the hexadecimal vendor and product numbers of the display.
+        self.assertEqual(name, f"DisplayVendorID-{data['DisplayVendorID']:x}/DisplayProductID-{data['DisplayProductID']:x}")
+        # The default stays at the panel's own pixels, 840x1260 points at 2x.
+        self.assertEqual(data["default-resolution"], struct.pack(">III", 840, 1260, 0))
+        # Backing sizes of 672x1008 points (2.5x) and 640x960 points (2.625x), both within the panel.
+        self.assertEqual(data["scale-resolutions"], [struct.pack(">II", 1344, 2016), struct.pack(">II", 1280, 1920)])
+
+    def test_display_scaling_limits_of_the_driver(self) -> None:
+        src = BUILD_DRIVERS_PY.read_text(encoding="utf-8")
+        self.assertIn('putNumber(scaling,"RGBLayer_MaxScale",opd2515_disp::rgbLayerMaxScale(dpout))', src)
+        self.assertIn('putNumber(scaling,"RGBLayer_MinScaleFraction",1)', src)
+        # The product number is part of the display's identity, which saved display settings refer to.
+        self.assertIn('putNumber(product,"ProductID",0x2515)', src)
+
     @unittest.skipUnless(os.environ.get("OPD_DSC_DIR"), "OPD_DSC_DIR: folder with the 26C5035r dyld_shared_cache files")
     def test_shared_cache_text_fixups_match_the_cache(self) -> None:
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
@@ -629,6 +648,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DFDE50), parsed)
+        # QuartzCore AppleDisplay::update_display_limits: `strb w8, [x27, #0x10]` stores 0, so scaled modes are enlarged by the GPU
+        self.assertEqual(
+            parsed[("dyld_shared_cache_arm64e.03", 0x5AF8268)],
+            (struct.pack("<I", 0x39004368), struct.pack("<I", 0x39004368 | 0x1F)),
+        )
         # CoreUI part=9 (Dynamic Island) suppression
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)

@@ -480,7 +480,7 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += ",\"forceNativePassword\":" + jsonBool(dec.forceNativePassword);
     resp += ",\"displayStatePresent\":" + jsonBool(dstPresent);
     resp += ",\"displayRotationDeg\":" + std::to_string(dstPresent ? dst.rotationDeg : 0u);
-    resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : 2500u);
+    resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : kDefaultDisplayScaleMilli);
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"autoRotateLandscapeOnly\":" + jsonBool(dstPresent && dst.autoRotateLandscapeOnly);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
@@ -501,7 +501,7 @@ std::string buildDisplayStateJson() {
     resp += "\"ok\":true";
     resp += ",\"present\":" + jsonBool(present);
     resp += ",\"rotationDeg\":" + std::to_string(present ? dst.rotationDeg : 0u);
-    resp += ",\"scaleMilli\":" + std::to_string(present ? dst.scaleMilli : 2500u);
+    resp += ",\"scaleMilli\":" + std::to_string(present ? dst.scaleMilli : kDefaultDisplayScaleMilli);
     resp += ",\"autoRotateEnable\":" + jsonBool(present ? dst.autoRotateEnable : true);
     resp += ",\"autoRotateLandscapeOnly\":" + jsonBool(present && dst.autoRotateLandscapeOnly);
     resp += ",\"rotationLocked\":" + jsonBool(present ? dst.rotationLocked : false);
