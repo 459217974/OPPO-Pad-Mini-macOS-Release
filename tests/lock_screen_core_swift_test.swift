@@ -457,6 +457,12 @@ struct LockScreenCoreSwiftTest {
         check(h.step(.pending(300), isDisplayAwake: false, isPrompting: true, now: 100) == .wait(300), "delay")
         check(h.step(.pending(300), isDisplayAwake: true, isPrompting: false, now: 101) == .wait(1), "screen saver")
         check(h.step(.pending(0), isDisplayAwake: true, isPrompting: false, now: 102) == .wait(0.1), "never a busy loop")
+        // Another program that holds Secure Event Input is no prompt.
+        let loginwindow = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+        check(OPDLockHandover.isPrompting(secureInput: true, holder: loginwindow), "loginwindow asks")
+        check(OPDLockHandover.isPrompting(secureInput: true, holder: nil), "an unknown holder may be loginwindow")
+        check(!OPDLockHandover.isPrompting(secureInput: false, holder: loginwindow), "no secure input")
+        check(!OPDLockHandover.isPrompting(secureInput: true, holder: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"), "a terminal")
         // loginwindow asks although the kernel does not: nobody could type there, so OPDUnlock takes over.
         for lock in [OPDSessionLock.unlocked, .pending(300)] {
             var h = OPDLockHandover()

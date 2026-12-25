@@ -96,11 +96,20 @@ public struct OPDLockHandover: Sendable {
         return now - returnedAt < returnPeriod
     }
 
+    /// Whether loginwindow takes a password. Any program can hold Secure Event Input, a terminal or a focused password field
+    /// for example, and that is no prompt. `holder` is the path of the program that holds it; an unknown one counts as
+    /// loginwindow, so that a prompt is never missed.
+    public static func isPrompting(secureInput: Bool, holder: String?) -> Bool {
+        secureInput && (holder == nil || holder == loginWindowPath)
+    }
+
+    private static let loginWindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+
     private var promptSince: TimeInterval?
 
     public init() {}
 
-    /// `isPrompting`: loginwindow takes a password (Secure Event Input). The virtual keyboard leaves its password field to
+    /// `isPrompting`: loginwindow takes a password. The virtual keyboard leaves its password field to
     /// OPDUnlock, so a prompt that stays always goes over, whatever the kernel says.
     public mutating func step(_ lock: OPDSessionLock, isDisplayAwake: Bool, isPrompting: Bool, now: TimeInterval) -> Step {
         if isDisplayAwake && isPrompting {

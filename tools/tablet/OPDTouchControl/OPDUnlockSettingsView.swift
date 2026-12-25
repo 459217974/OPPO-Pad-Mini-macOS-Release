@@ -231,7 +231,7 @@ final class OPDLockHandoverController {
         }
         round += 1
         switch handover.step(Self.sessionLock(), isDisplayAwake: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
-                             isPrompting: IsSecureEventInputEnabled(), now: now) {
+                             isPrompting: Self.isPrompting(), now: now) {
         case .switchNow:
             end()
             OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
@@ -246,6 +246,17 @@ final class OPDLockHandoverController {
         case .waitForDisplay:
             break
         }
+    }
+
+    private static func isPrompting() -> Bool {
+        guard IsSecureEventInputEnabled() else { return false }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        var holder: String?
+        if let pid = session?["kCGSSessionSecureInputPID"] as? Int32, pid > 0 {
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            if proc_pidpath(pid, &path, UInt32(path.count)) > 0 { holder = String(cString: path) }
+        }
+        return OPDLockHandover.isPrompting(secureInput: true, holder: holder)
     }
 
     /// This session is on the console, behind the stock lock screen.
