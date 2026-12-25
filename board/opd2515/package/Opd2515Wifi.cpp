@@ -584,6 +584,7 @@ struct WifiCtrlState {
     uint32_t          awdlOffTxDropFull = 0u;
     uint32_t          awdlTclCompOk = 0u;
     uint32_t          awdlTclCompErr = 0u;
+    uint64_t          awdlTclArrivedMs = 0u; // last unicast frame a device acknowledged on a shared channel; written with txLock held
     uint64_t          awdlLastMifTxMs = 0u;
     uint32_t          awdlRawRxLogged = 0u;
     uint32_t          awdlTsfLogCount = 0u;
@@ -3176,6 +3177,11 @@ void dpReapTxCompLocked() {
             if (ci.releaseReason == 0) __atomic_store_n(&gLastTxMs, wifiNowMs(), __ATOMIC_RELAXED);
             const auto done = gWifi.txSlots.release(idx);
             if (done.awdl) {
+                // The buffer keeps the frame until the slot is taken again, which needs txLock. Address 1 is the device.
+                const uint8_t *dst = gWifi.hw.dmaVa + kOffDpTxBufs + static_cast<uint64_t>(idx) * kDpBufStride + 4u;
+                if (done.reportId == 0u && (dst[0] & 1u) == 0u && ci.releaseReason == 0u) {
+                    __atomic_store_n(&gWifi.awdlTclArrivedMs, wifiNowMs(), __ATOMIC_RELAXED);
+                }
                 if (ci.releaseReason == 0u) gWifi.awdlTclCompOk++;
                 else gWifi.awdlTclCompErr++;
             }
@@ -5625,9 +5631,11 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
         nowMs = wifiNowMs();
     }
 
-    // Self-healing watchdog: if WPSS ever discards >= 6 consecutive vdev 1 Mgmt TX frames (e.g., after off-channel
-    // scan completion), cleanly bounce VDEV_DOWN->STOP->START->UP in-place while preserving peers & service TLVs!
-    if (gWifi.awdlRestarts.due(gWifi.awdlMgmtTxConsecErr, gWifi.awdlMgmtTxCompOk, gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs)) {
+    // Self-healing watchdog: if WPSS discards consecutive vdev 1 Mgmt TX frames (e.g., after off-channel scan completion),
+    // cleanly bounce VDEV_DOWN->STOP->START->UP in-place while preserving peers & service TLVs! See AwdlRestarts for how many.
+    const uint64_t tclArrivedMs = __atomic_load_n(&gWifi.awdlTclArrivedMs, __ATOMIC_RELAXED);
+    const uint64_t arrivedMs = gWifi.awdlUni.arrivedMs > tclArrivedMs ? gWifi.awdlUni.arrivedMs : tclArrivedMs;
+    if (gWifi.awdlRestarts.due(gWifi.awdlMgmtTxConsecErr, gWifi.awdlMgmtTxCompOk, gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs, arrivedMs)) {
         uint32_t prevErrs = gWifi.awdlMgmtTxConsecErr;
         bool ok = wifiAwdlRecoverVdev();
         sm8845_usbcon_printf("[awdl] auto-recover vdev1 #%u after %u consec mgmtTx errs -> ok=%u\r\n",

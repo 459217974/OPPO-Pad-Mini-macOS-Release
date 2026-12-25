@@ -2476,6 +2476,25 @@ void test_restarts() {
     assert(r.due(6u, 101u, true, ms + 1000u));
     static_assert(AwdlRestarts::kQuickGapMs < kAwdlUniDeadlineMs + kAwdlUniGraceMs);
 
+    // While data arrives a few refused management frames are no reason to lose what is in the air, many are. With frames that
+    // are sent again (`quickly`) nothing changes, and when data stops to arrive the short count holds again.
+    const AwdlRestarts busy{};
+    assert(!busy.due(6u, 0u, false, 100000u, 99900u) && !busy.due(23u, 0u, false, 100000u, 99900u));
+    assert(busy.due(24u, 0u, false, 100000u, 99900u) && busy.due(6u, 0u, true, 100000u, 99900u));
+    assert(!busy.due(6u, 0u, false, 100000u, 98501u) && busy.due(6u, 0u, false, 100000u, 98500u) && busy.due(6u, 0u, false, 100000u, 0u));
+    // Only a report of success counts as arrived, not adding a frame, handing it over or a failure.
+    static AwdlUniQueue q;
+    q = AwdlUniQueue{};
+    static uint8_t frame[4];
+    const auto all = [](const uint8_t *) { return true; };
+    assert(q.add(kPhaseA, frame, 4u, 10u));
+    int i = q.pick(10u, all);
+    q.sent(i, 1u, 10u);
+    assert(q.complete(1u, false, 20u) == nullptr && q.arrivedMs == 0u);
+    i = q.pick(100u, all);
+    q.sent(i, 2u, 100u);
+    assert(q.arrivedMs == 0u && q.complete(2u, true, 110u) == frame && q.arrivedMs == 110u);
+
     // A failed one is tried again, at longer and longer intervals, until one works.
     uint32_t gap = AwdlRestarts::kRetryMs;
     for (uint32_t k = 0u; k < 12u; ++k) {

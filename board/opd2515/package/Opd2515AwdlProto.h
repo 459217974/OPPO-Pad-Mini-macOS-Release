@@ -1549,6 +1549,8 @@ struct AwdlRecentTx {
 // tried again. Without the latter the interface would stay down until the system configures it anew.
 struct AwdlRestarts {
     static constexpr uint32_t kErrors = 6u;         // refused management frames in a row
+    static constexpr uint32_t kBusyErrors = 24u;    // the same while data arrives: a restart loses the frames in the air
+    static constexpr uint32_t kBusyMs = 1500u;      // it does while the last frame arrived within a channel sequence, 1049 ms
     static constexpr uint32_t kGapMs = 5000u;       // between two restarts
     static constexpr uint32_t kQuickGapMs = 1000u;  // the same when the last one helped; frames that wait live for 2 s at most
     static constexpr uint32_t kQuickMax = 3u;       // so many in a row, then the long gap again
@@ -1562,10 +1564,12 @@ struct AwdlRestarts {
     uint64_t retryAtMs = 0u;
     uint32_t failures = 0u;
 
-    // `okFrames`: management frames delivered so far. `quickly`: frames that are sent again wait for the interface.
-    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs) const {
+    // `okFrames`: management frames delivered so far. `quickly`: frames that are sent again wait for the interface, so a restart
+    // costs little and comes early. `arrivedMs`: when a device last acknowledged a unicast frame; handing one over says nothing.
+    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs, uint64_t arrivedMs = 0u) const {
         const bool helped = quickly && quick < kQuickMax && okFrames != okMark;
-        return errors >= kErrors && nowMs >= lastMs + (helped ? kQuickGapMs : kGapMs);
+        const bool busy = !quickly && arrivedMs != 0u && nowMs < arrivedMs + kBusyMs;
+        return errors >= (busy ? kBusyErrors : kErrors) && nowMs >= lastMs + (helped ? kQuickGapMs : kGapMs);
     }
 
     void done(bool ok, uint32_t okFrames, uint64_t nowMs) {
@@ -2298,6 +2302,7 @@ struct AwdlUniQueue {
     bool         wide = false;     // the interface has 80 MHz, for AwdlAutoRate
     uint32_t     fastInFlight = 0u; // part of inFlight: those that count for AwdlFastTx
     uint32_t     fastFrameUs = kAwdlFastFrameUs; // time the firmware needs for each of them
+    uint64_t     arrivedMs = 0u;   // when a device last acknowledged a frame
     uint64_t     offReportUs = 0u; // last report for WMI_OFFCHAN_DATA_TX
     uint32_t     looked = 0u;      // the entry pick() asks ready() about
     bool         ringOn = false;   // the ring may be used
@@ -2795,6 +2800,7 @@ private:
             f.holdUntilMs = 0u;
             f.offFails    = 0u;
             f.deadGapMs   = 0u;
+            arrivedMs     = nowMs;
             stats.delivered++;
             return release(e);
         }
