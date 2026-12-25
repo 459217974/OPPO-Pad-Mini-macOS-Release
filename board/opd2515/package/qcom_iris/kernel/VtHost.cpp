@@ -3043,6 +3043,9 @@ bool decodableFormat(const ImageDescription &d) {
     if (find(d.extensions, d.extensionsSize, cc("avcC"), record)) {
         if (record.size < 4) return false;
         const uint8_t profile = record.body[1];
+        // IrisSession.c takes progressive streams only and finds out after the session has started (settings_change): the player
+        // then waits for ever. Refused here, VideoToolbox takes its software decoder.
+        if (avcInterlaced(record.body, record.size)) return false;
         return profile == 66 || profile == 77 || profile == 100;   // Baseline, Main, High
     }
     if (find(d.extensions, d.extensionsSize, cc("hvcC"), record)) {
