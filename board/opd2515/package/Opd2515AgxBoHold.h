@@ -219,4 +219,37 @@ agx_bo_tally(AgxBoTally * t, uint64_t bytes, bool imported, bool viewed, bool la
 	}
 }
 
+/*
+ * The sizes of one connection's own buffers, for `gpu agx`: class i counts those of at most 16 KiB << i (the last: all larger
+ * ones), and of them those without a CPU view. Turnip's allocations have fixed sizes, so the classes tell them apart:
+ * 128 KiB shader code, 4 MiB the Metal runtime's pool units (docs/HARDWARE_REFERENCE.md). `pvt` are the buffers that can be
+ * shader private memory: never viewed, and 4 shader processors x 4096 fibers x a power of two of at least 512 B, so a power
+ * of two of at least 8 MiB. An allocation of the application's own can have such a size too.
+ */
+enum { kAgxBoSizeClasses = 15 };
+struct AgxBoSizes {
+	uint32_t n[kAgxBoSizeClasses], unviewed[kAgxBoSizeClasses];
+	uint32_t pvt;
+	uint64_t pvt_bytes;
+};
+
+static inline void
+agx_bo_sizes_add(AgxBoSizes * s, uint64_t bytes, bool viewed)
+{
+	uint32_t i = 0;
+
+	while (i < kAgxBoSizeClasses - 1 && bytes > (16384ull << i)) {
+		i++;
+	}
+	s->n[i]++;
+	if (viewed) {
+		return;
+	}
+	s->unviewed[i]++;
+	if (bytes >= (8ull << 20) && (bytes & (bytes - 1)) == 0) {
+		s->pvt++;
+		s->pvt_bytes += bytes;
+	}
+}
+
 #endif /* OPD2515_AGX_BO_HOLD_H */
