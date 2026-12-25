@@ -335,12 +335,12 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
     errs: list[str] = []
     kbd_dir = ROOT / "tools/tablet/OPDKeyboard"
     panel_p = kbd_dir / "OPDKeyboardPanel.swift"
-    qt_p = kbd_dir / "OPDQuickTypeEngine.swift"
+    snd_p = kbd_dir / "OPDKeySoundEngine.swift"
     mt_p = kbd_dir / "OPDMultiTouchKeyView.swift"
     tb_p = kbd_dir / "OPDTopBarView.swift"
-    if all(p.is_file() for p in (panel_p, qt_p, mt_p, tb_p)):
+    if all(p.is_file() for p in (panel_p, snd_p, mt_p, tb_p)):
         panel_src = panel_p.read_text()
-        qt_src = qt_p.read_text()
+        snd_src = snd_p.read_text()
         mt_src = mt_p.read_text()
         tb_src = tb_p.read_text()
         show_idx = panel_src.find("func show(animated:")
@@ -353,8 +353,8 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         resume_pos = show_body.find("resumeAudio()")
         if order_pos <= 0 or (0 <= resume_pos < order_pos) or "AVAudioEngine" in show_body:
             errs.append(f"{gate_label}: OPDKeyboardPanel.show() must not invoke resumeAudio()/AVAudioEngine before orderFrontRegardless() (RC1)")
-        if "OPDKeySoundAudioCore" not in qt_src or "nextRetryMonotonic" not in qt_src:
-            errs.append(f"{gate_label}: OPDQuickTypeEngine must run AVAudioEngine off @MainActor with retry backoff (RC1)")
+        if "OPDKeySoundAudioCore" not in snd_src or "nextRetryMonotonic" not in snd_src:
+            errs.append(f"{gate_label}: OPDKeySoundEngine must run AVAudioEngine off @MainActor with retry backoff (RC1)")
         if "OPDKeyboardGlassBackdrop" in panel_code or "OPDKeyboardBackdropView" not in panel_code:
             errs.append(f"{gate_label}: OPDKeyboardPanel must use lightweight OPDKeyboardBackdropView instead of full-width .glassEffect (RC2)")
         if "NSShadow(" in panel_code or "calloutPanel.setFrameOrigin" in panel_code:
@@ -362,7 +362,7 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         if "wantsUpdateLayer: Bool { true }" not in mt_code or "setNeedsDisplay(" in mt_code:
             errs.append(f"{gate_label}: OPDMultiTouchKeyView must use CALayer highlights (wantsUpdateLayer=true, zero per-tap setNeedsDisplay) (RC3)")
         if "isGeometryFlipped = true" in mt_code or "cursorHudImageCache" not in mt_code or "syncOverlayLayers()" not in mt_code:
-            errs.append(f"{gate_label}: OPDMultiTouchKeyView gesture overlays must avoid double-flipping quickPathLayer and keep cursorHudImageCache + direct syncOverlayLayers() (K5.4)")
+            errs.append(f"{gate_label}: OPDMultiTouchKeyView gesture overlays must not set isGeometryFlipped and must keep cursorHudImageCache + direct syncOverlayLayers() (K5.4)")
         if "CTLineDraw(" not in tb_src or "symbolCache" not in tb_src or "textMetricsCache" not in tb_src:
             errs.append(f"{gate_label}: OPDTopBarView must cache CoreText metrics/lines and tinted SF Symbols (RC3)")
     tp_p = PKG_DIR / "Opd2515ThermalPower.cpp"
@@ -1128,7 +1128,7 @@ def gate_c_host_unit_test(
         kbd_dir / "OPDKeyboardIPC.swift",
         kbd_dir / "OPDKeyboardHID.swift",
         kbd_dir / "OPDKeyboardLayout.swift",
-        kbd_dir / "OPDQuickTypeEngine.swift",
+        kbd_dir / "OPDKeySoundEngine.swift",
         kbd_dir / "OPDTopBarView.swift",
         kbd_dir / "OPDMultiTouchKeyView.swift",
         ROOT / "tests/kbd_ui_render_test.swift",

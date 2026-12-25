@@ -122,8 +122,8 @@ struct KeyboardHandoverTest {
         let status = OPDKeyboardStatus(
             isVisible: true, frames: [.init(CGRect(x: 6, y: 6, width: 660, height: 336))], isAccessibilityTrusted: false,
             presentationMode: 2, landscapeLayoutStyle: 1, themeMode: 0, showEdgeCapsule: true, autoPopupEnabled: false,
-            doubleTapToShowEnabled: true, silenceOnExternalKeyboard: true, keySoundEnabled: false, quickTypeEnabled: true,
-            quickPathEnabled: false, dynamicHitBiasEnabled: false, keyFlickEnabled: true,
+            doubleTapToShowEnabled: true, silenceOnExternalKeyboard: true, keySoundEnabled: false,
+            dynamicHitBiasEnabled: false, keyFlickEnabled: true,
             longPressVariantsEnabled: false, spaceCursorEnabled: true, slideToChangeKeyEnabled: true, customShortcuts: ["newtab"])
         check(OPDKeyboardStatus.decode(status.encoded()) == status, "status survives the trip")
         let older = status.encoded()?.replacingOccurrences(of: "\"slideToChangeKeyEnabled\":true,", with: "")

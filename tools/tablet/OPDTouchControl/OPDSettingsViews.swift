@@ -171,8 +171,6 @@ struct OPDKeyboardSettingsView: View {
 
             Section("输入与弹出行为") {
                 Toggle("按键敲击音效", isOn: $kbd.keySoundEnabled)
-                Toggle("QuickType 候选预测栏（英文）", isOn: $kbd.quickTypeEnabled)
-                Toggle("QuickPath 滑行输入（实验性）", isOn: $kbd.quickPathEnabled)
                 Toggle("动态相邻热区偏移（实验性）", isOn: $kbd.dynamicHitBiasEnabled)
                 Toggle("按键下滑输入角标符号", isOn: $kbd.keyFlickEnabled)
                 Toggle("长按按键选择变体字符", isOn: $kbd.longPressVariantsEnabled)

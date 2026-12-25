@@ -79,13 +79,12 @@ struct KeyboardMirrorTest {
         let status = OPDKeyboardStatus(
             isVisible: true, frames: [.init(CGRect(x: 0, y: 0, width: 600, height: 300))], isAccessibilityTrusted: true,
             presentationMode: 0, landscapeLayoutStyle: 0, themeMode: 1, showEdgeCapsule: false, autoPopupEnabled: false,
-            doubleTapToShowEnabled: false, silenceOnExternalKeyboard: false, keySoundEnabled: true, quickTypeEnabled: false,
-            quickPathEnabled: true, dynamicHitBiasEnabled: true, keyFlickEnabled: false,
+            doubleTapToShowEnabled: false, silenceOnExternalKeyboard: false, keySoundEnabled: true, dynamicHitBiasEnabled: true, keyFlickEnabled: false,
             longPressVariantsEnabled: true, spaceCursorEnabled: false, slideToChangeKeyEnabled: false, customShortcuts: ["quit", "unknown"])
         kbd.applyMirroredStatus(status)
         check(sent.isEmpty, "reported settings are not sent back: \(sent)")
         check(kbd.presentationMode == .docked && kbd.themeMode == .light && kbd.keySoundEnabled && !kbd.autoPopupEnabled
-              && kbd.quickPathEnabled && !kbd.keyFlickEnabled && kbd.longPressVariantsEnabled && !kbd.spaceCursorEnabled
+              && kbd.dynamicHitBiasEnabled && !kbd.keyFlickEnabled && kbd.longPressVariantsEnabled && !kbd.spaceCursorEnabled
               && !kbd.slideToChangeKeyEnabled, "settings follow the report")
         check(kbd.customShortcuts.map(\.id) == ["reload", "back", "forward"], "unknown shortcut slots are ignored")
         check(kbd.isVisible && visibility == [true] && kbd.isAccessibilityTrusted, "state follows the report")

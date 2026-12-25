@@ -32,13 +32,6 @@ enum OPDLandscapeLayoutStyle: Int, CaseIterable {
     }
 }
 
-enum OPDShortcutBarPage: Int, CaseIterable {
-    case quickType = 0
-    case daily = 1
-    case terminal = 2
-    case functionKeys = 3
-}
-
 struct OPDKeyVariant: Equatable {
     let display: String
     let usage: UInt8
@@ -80,8 +73,6 @@ enum OPDKeyRole: Equatable {
     case layerSwitch(target: OPDKeyboardLayer, label: String)
     case arrow(usage: UInt8, symbol: String)
     case combo(mods: UInt8, usage: UInt8, symbol: String?, label: String)
-    case shortcutPage(OPDShortcutBarPage)
-    case quickTypeCandidate(index: Int, text: String)
     case comboDeck
     case literalText(String)
     case spacer
@@ -219,7 +210,6 @@ enum OPDTopBarAction: Equatable {
     case literal(String)
     case pasteAndGo
     case clearField
-    case quickType(index: Int, text: String)
     case openMoreMenu
     case spacer
 }
@@ -273,8 +263,7 @@ enum OPDKeyboardLayoutBuilder {
                     return bit == OPDHidMod.shift ? spec : nil
                 case .capsLock, .backspace, .enter, .space, .dismiss, .layerSwitch, .arrow, .spacer:
                     return spec
-                case .forwardDelete, .tab, .globe, .imeLanguageToggle, .emoji, .dictation, .combo, .shortcutPage,
-                     .quickTypeCandidate, .comboDeck, .literalText:
+                case .forwardDelete, .tab, .globe, .imeLanguageToggle, .emoji, .dictation, .combo, .comboDeck, .literalText:
                     return nil
                 }
             }
@@ -292,14 +281,11 @@ enum OPDKeyboardLayoutBuilder {
     /// Context-pruned top bar items (rendered independently by OPDTopBarView).
     static func topBarItems(
         context: OPDInputContextKind,
-        isChinese: Bool,
-        quickTypeCandidates: [String],
         compact: Bool,
         highlightUndo: Bool = false
     ) -> [OPDTopBarItem] {
         switch context {
         case .password:
-            // Strictly hide ALL predictions & candidates in password fields!
             return [
                 OPDTopBarItem(id: "pw_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
                 OPDTopBarItem(id: "pw_paste", label: "粘贴", symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 64),
@@ -308,7 +294,6 @@ enum OPDKeyboardLayoutBuilder {
             ]
 
         case .url:
-            // Suppress Chinese/QuickType suggestions in URL bars; surface URL helpers
             var items: [OPDTopBarItem] = [
                 OPDTopBarItem(id: "url_com", label: ".com", action: .literal(".com"), minWidth: 48),
                 OPDTopBarItem(id: "url_sl",  label: "/",    action: .literal("/"),    minWidth: 44),
@@ -335,7 +320,6 @@ enum OPDKeyboardLayoutBuilder {
             return items
 
         case .terminal:
-            // Terminal / code editor strip (zero autocorrect)
             var items: [OPDTopBarItem] = [
                 OPDTopBarItem(id: "tm_esc", label: "Esc", action: .combo(mods: 0, usage: OPDHidKey.escape), minWidth: compact ? 38 : 44),
                 OPDTopBarItem(id: "tm_tab", label: "Tab", action: .combo(mods: 0, usage: OPDHidKey.tab),    minWidth: compact ? 38 : 44),
@@ -374,21 +358,7 @@ enum OPDKeyboardLayoutBuilder {
                 ))
             }
 
-            let showQT = !isChinese && !quickTypeCandidates.isEmpty
-            if showQT {
-                for (idx, cand) in quickTypeCandidates.prefix(3).enumerated() {
-                    let display = (idx == 0 && quickTypeCandidates.count > 1) ? "\"\(cand)\"" : cand
-                    items.append(OPDTopBarItem(
-                        id: "qt_\(idx)",
-                        label: display,
-                        action: .quickType(index: idx, text: cand),
-                        isFlexible: true,
-                        minWidth: 48
-                    ))
-                }
-            } else {
-                items.append(OPDTopBarItem(id: "tb_sp", action: .spacer, isFlexible: true, minWidth: 16))
-            }
+            items.append(OPDTopBarItem(id: "tb_sp", action: .spacer, isFlexible: true, minWidth: 16))
 
             if context == .search && !compact {
                 items.append(OPDTopBarItem(id: "tb_clear", symbol: "xmark.circle", action: .clearField, minWidth: 44))

@@ -189,7 +189,6 @@ func testPressOnLanding(_ keys: [OPDEngineKeyRect]) {
         ("flick", { $0.enableKeyFlick = true }, ["q", ","]),
         ("variants", { $0.enableVariants = true }, ["v"]),
         ("slide", { $0.enableSlideRetarget = true }, ["q", "v"]),
-        ("quickpath", { $0.enableQuickPath = true }, ["q", "v"]),
         ("space cursor", { $0.enableSpaceCursor = true }, ["space"]),
     ]
     let rects = keys.map { k in
@@ -370,7 +369,6 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
     do {
         let pwSm = OPDKeyStrokeStateMachine()
         pwSm.isPasswordField = true
-        pwSm.setExternalContext("secret123")
         let d0 = pwSm.handleTouchDown(touchID: 20, point: bsPt, timestamp: 5.0, keys: keys)
         check(d0 == [.holdNextKey(touchID: 20), .emitBackspace(wordLevel: false)], "Password initial Backspace must be char-level, got \(d0)")
         let swPw = pwSm.handleTouchMove(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.55, keys: keys)
@@ -388,8 +386,8 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
     _ = sm.handleTouchDown(touchID: 9, point: bsPt, timestamp: 0.5, keys: keys)
     _ = sm.handleTouchUp(touchID: 9, point: bsPt, timestamp: 0.54, keys: keys)
     check(sm.typedBuffer == "hel", "Backspace must sync typedBuffer to 'hel', got '\(sm.typedBuffer)'")
-    sm.replaceTrailingContext(deleteCount: 3, replacement: "hello ")
-    check(sm.typedBuffer == "hello ", "replaceTrailingContext mismatch: '\(sm.typedBuffer)'")
+    sm.appendContext(".com")
+    check(sm.typedBuffer == "hel.com", "appendContext mismatch: '\(sm.typedBuffer)'")
     sm.clearContext()
     check(sm.typedBuffer.isEmpty, "clearContext must empty buffer")
 }
@@ -414,7 +412,6 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
 
     // 3. Backspace left-swipe batch word deletion
     let bsPt = centerOf("backspace", in: keys)
-    sm.setExternalContext("hello world ")
     _ = sm.handleTouchDown(touchID: 15, point: bsPt, timestamp: 3.0, keys: keys)
     let sw1 = sm.handleTouchMove(touchID: 15, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 3.08, keys: keys)
     check(sw1 == [.emitBackspace(wordLevel: true)], "Backspace left-swipe must emit word-level delete, got \(sw1)")
@@ -557,7 +554,7 @@ func testWCAGContrastAndThreeTiers() {
     }
 }
 
-func testVariantsAndQuickPath(_ keys: [OPDEngineKeyRect]) {
+func testVariants() {
     let eVars = OPDIPadOSVariants.variants(for: "e")
     check(eVars.contains("é") && eVars.contains("è") && eVars.contains("ê"), "Missing 'e' accents")
     let dotVars = OPDIPadOSVariants.variants(for: ".")
@@ -580,7 +577,7 @@ struct KbdEngineSwiftTestMain {
         testErgonomicsDoubleSpaceAndAutoCap(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
-        testVariantsAndQuickPath(keys)
+        testVariants()
         print("PASS: kbd_engine_swift_test (13/13 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + slide to another letter + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

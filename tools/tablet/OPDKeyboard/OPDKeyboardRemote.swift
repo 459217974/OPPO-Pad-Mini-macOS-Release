@@ -81,8 +81,6 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var doubleTapToShowEnabled: Bool
     var silenceOnExternalKeyboard: Bool
     var keySoundEnabled: Bool
-    var quickTypeEnabled: Bool
-    var quickPathEnabled: Bool
     var dynamicHitBiasEnabled: Bool
     var keyFlickEnabled: Bool
     var longPressVariantsEnabled: Bool

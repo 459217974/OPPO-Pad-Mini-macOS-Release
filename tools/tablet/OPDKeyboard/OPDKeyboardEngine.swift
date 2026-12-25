@@ -17,7 +17,7 @@
 //   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection (never resizes or
 //      moves the active application window)
 //   6. OPDContrastMath & OPDKeyboardPalette: WCAG 2.1 contrast tokens (>= 4.5:1 guaranteed)
-//   7. OPDIPadOSVariants & OPDQuickPathDecoder (kept opt-in, default OFF)
+//   7. OPDIPadOSVariants: accents and symbols a held key can open
 
 import CoreGraphics
 import Foundation
@@ -98,7 +98,6 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var enableSlideRetarget: Bool = false
     public var enableVariants: Bool = false
     public var enableSpaceCursor: Bool = false
-    public var enableQuickPath: Bool = false
     /// A finger moves to another letter only after it is this far outside the letter it is on...
     public var slideRetargetMarginPt: CGFloat = 12.0
     /// ...and has stayed on the other letter this long. A shorter tap always types the key it landed on.
@@ -280,27 +279,11 @@ public final class OPDKeyStrokeStateMachine {
         lastCommittedWasWordChar = false
     }
 
-    public func setExternalContext(_ text: String) {
-        typedBuffer = String(text.suffix(64))
-        if let last = typedBuffer.last {
-            lastCommittedWasWordChar = last.isLetter || last.isNumber
-        } else {
-            lastCommittedWasWordChar = false
-        }
-    }
-
-    public func replaceTrailingContext(deleteCount: Int, replacement: String) {
-        let n = min(max(0, deleteCount), typedBuffer.count)
-        if n > 0 {
-            typedBuffer.removeLast(n)
-        }
-        typedBuffer.append(replacement)
+    /// Text that reached the field without a key of this state machine.
+    public func appendContext(_ text: String) {
+        typedBuffer.append(text)
         trimBuffer()
-        if let last = typedBuffer.last {
-            lastCommittedWasWordChar = last.isLetter || last.isNumber
-        } else {
-            lastCommittedWasWordChar = false
-        }
+        lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
     }
 
     public func reset() {
@@ -326,7 +309,6 @@ public final class OPDKeyStrokeStateMachine {
         return (config.enableKeyFlick && key.flickChar != nil)
             || (config.enableVariants && key.hasVariants)
             || (config.enableSlideRetarget && key.isLetter)
-            || (config.enableQuickPath && key.isLetter && !isChineseActive && !isPasswordField)
     }
 
     /// Types the keys that still wait for their lift, in arrival order. Called before any later key,
@@ -941,132 +923,5 @@ public enum OPDIPadOSVariants {
             return list.map { $0.uppercased() }
         }
         return list
-    }
-}
-
-// MARK: - 8. QuickPath Continuous Swipe-to-Type Spatial Decoder (Opt-in, Default OFF)
-
-public enum OPDQuickPathDecoder {
-    public static let coreLexicon: [String] = [
-        "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for", "not", "on", "with",
-        "he", "as", "you", "do", "at", "this", "but", "his", "by", "from", "they", "we", "say", "her",
-        "she", "or", "an", "will", "my", "one", "all", "would", "there", "their", "what", "so", "up",
-        "out", "if", "about", "who", "get", "which", "go", "me", "when", "make", "can", "like", "time",
-        "no", "just", "him", "know", "take", "people", "into", "year", "your", "good", "some", "could",
-        "them", "see", "other", "than", "then", "now", "look", "only", "come", "its", "over", "think",
-        "also", "back", "after", "use", "two", "how", "our", "work", "first", "well", "way", "even",
-        "new", "want", "because", "any", "these", "give", "day", "most", "us", "hello", "world", "apple",
-        "ipad", "macos", "touch", "keyboard", "quick", "fast", "smooth", "test", "screen", "swipe",
-        "type", "text", "note", "notes", "safari", "mail", "code", "build", "debug", "great", "thanks",
-        "please", "morning", "night", "today", "tomorrow", "where", "here", "right", "left", "down",
-        "open", "close", "window", "search", "find", "copy", "paste", "undo", "redo", "delete", "space",
-        "enter", "return", "shift", "control", "command", "option", "click", "scroll", "zoom", "home"
-    ]
-
-    public static func decode(
-        path: [CGPoint],
-        letterKeys: [OPDEngineKeyRect],
-        extraWords: [String] = [],
-        maxResults: Int = 3
-    ) -> [String] {
-        guard path.count >= 4, !letterKeys.isEmpty else { return [] }
-        var centers: [Character: CGPoint] = [:]
-        for k in letterKeys where k.isLetter {
-            if let ch = k.primaryChar.lowercased().first {
-                centers[ch] = CGPoint(x: k.hitFrame.midX, y: k.hitFrame.midY)
-            }
-        }
-        guard !centers.isEmpty else { return [] }
-
-        var totalLen: CGFloat = 0
-        for i in 1..<path.count {
-            totalLen += hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
-        }
-        guard totalLen >= 45.0 else { return [] }
-
-        let sampled = resample(path: path, count: 24)
-        guard let pStart = sampled.first, let pEnd = sampled.last else { return [] }
-
-        let avgKeyW = letterKeys.first?.hitFrame.width ?? 60.0
-        let maxEndpointDist = avgKeyW * 1.45
-
-        var scored: [(String, CGFloat)] = []
-        var seen = Set<String>()
-        let allWords = extraWords.isEmpty ? coreLexicon : (coreLexicon + extraWords)
-
-        for rawWord in allWords {
-            let word = rawWord.lowercased()
-            guard word.count >= 2, seen.insert(word).inserted else { continue }
-            guard let firstCh = word.first, let lastCh = word.last,
-                  let cStart = centers[firstCh], let cEnd = centers[lastCh] else { continue }
-
-            let dStart = hypot(pStart.x - cStart.x, pStart.y - cStart.y)
-            let dEnd = hypot(pEnd.x - cEnd.x, pEnd.y - cEnd.y)
-            if dStart > maxEndpointDist || dEnd > maxEndpointDist { continue }
-
-            var wordPts: [CGPoint] = []
-            wordPts.reserveCapacity(word.count)
-            var valid = true
-            for ch in word {
-                if let pt = centers[ch] { wordPts.append(pt) } else { valid = false; break }
-            }
-            if !valid { continue }
-
-            var pathIdx = 0
-            var alignSum: CGFloat = dStart * 1.8 + dEnd * 1.8
-            for wi in 1..<(wordPts.count - 1) {
-                let target = wordPts[wi]
-                var bestD: CGFloat = .greatestFiniteMagnitude
-                var bestJ = pathIdx
-                let upper = min(sampled.count - 1, pathIdx + 12)
-                if pathIdx <= upper {
-                    for j in pathIdx...upper {
-                        let d = hypot(sampled[j].x - target.x, sampled[j].y - target.y)
-                        if d < bestD {
-                            bestD = d
-                            bestJ = j
-                        }
-                    }
-                }
-                pathIdx = bestJ
-                alignSum += bestD * 1.4
-            }
-            let wordSampled = resample(path: wordPts, count: 24)
-            var shapeSum: CGFloat = 0
-            for i in 0..<24 {
-                shapeSum += hypot(sampled[i].x - wordSampled[i].x, sampled[i].y - wordSampled[i].y)
-            }
-            let normScore = (alignSum / CGFloat(wordPts.count)) + (shapeSum / 24.0) * 1.2
-            if normScore < avgKeyW * 1.8 {
-                scored.append((word, normScore))
-            }
-        }
-
-        scored.sort { $0.1 < $1.1 }
-        return Array(scored.prefix(maxResults).map { $0.0 })
-    }
-
-    private static func resample(path: [CGPoint], count: Int) -> [CGPoint] {
-        guard path.count >= 2, count >= 2 else { return path }
-        var cum: [CGFloat] = [0]
-        cum.reserveCapacity(path.count)
-        for i in 1..<path.count {
-            let d = hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
-            cum.append(cum.last! + d)
-        }
-        let total = cum.last ?? 0
-        guard total > 0.001 else { return Array(repeating: path[0], count: count) }
-        var out: [CGPoint] = []
-        out.reserveCapacity(count)
-        var seg = 0
-        for k in 0..<count {
-            let targetD = total * CGFloat(k) / CGFloat(count - 1)
-            while seg + 1 < cum.count - 1 && cum[seg + 1] < targetD { seg += 1 }
-            let d0 = cum[seg], d1 = cum[seg + 1]
-            let t = (d1 > d0) ? (targetD - d0) / (d1 - d0) : 0
-            let p0 = path[seg], p1 = path[seg + 1]
-            out.append(CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t))
-        }
-        return out
     }
 }

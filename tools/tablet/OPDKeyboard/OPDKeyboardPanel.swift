@@ -992,8 +992,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyExtSilence  = "KbdSilenceOnExternalKeyboard"
     private static let prefKeyCustomSlots = "KbdCustomShortcuts"
     private static let prefKeySound       = "KbdKeySoundEnabled"
-    private static let prefKeyQuickType   = "KbdQuickTypeEnabled"
-    private static let prefKeyQuickPath   = "KbdQuickPathEnabled"
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
     private static let prefKeyFlick       = "KbdKeyFlickEnabled"
     private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
@@ -1064,22 +1062,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(keySoundEnabled, forKey: Self.prefKeySound)
             settingDidChange(OPDKeyboardRemote.toggleCommand("sound", keySoundEnabled))
             keyView.keySoundEnabled = keySoundEnabled
-        }
-    }
-    @Published var quickTypeEnabled: Bool = true {
-        didSet {
-            UserDefaults.standard.set(quickTypeEnabled, forKey: Self.prefKeyQuickType)
-            settingDidChange(OPDKeyboardRemote.toggleCommand("quicktype", quickTypeEnabled))
-            if !quickTypeEnabled {
-                quickType.clear()
-            }
-        }
-    }
-    @Published var quickPathEnabled: Bool = false {
-        didSet {
-            UserDefaults.standard.set(quickPathEnabled, forKey: Self.prefKeyQuickPath)
-            settingDidChange(OPDKeyboardRemote.toggleCommand("quickpath", quickPathEnabled))
-            keyView.quickPathEnabled = quickPathEnabled
         }
     }
     @Published var dynamicHitBiasEnabled: Bool = false {
@@ -1163,7 +1145,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private let candidateGridView: OPDCandidateGridView
     private let calloutPanel: OPDNonActivatingPanel
     private let calloutOverlay: OPDKeyCalloutOverlayView
-    private let quickType = OPDQuickTypeEngine()
     private let precisionAssist = OPDPrecisionLongPressAssist()
     private var imeIPC: OPDDatagramEndpoint?
     private var lastIMEPongTime: CFTimeInterval = 0
@@ -1274,7 +1255,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.isSplitLayout = (presentationMode == .split)
         keyView.landscapeStyle = landscapeLayoutStyle
         keyView.keySoundEnabled = keySoundEnabled
-        keyView.quickPathEnabled = quickPathEnabled
         keyView.enableDynamicHitBias = dynamicHitBiasEnabled
         keyView.keyFlickEnabled = keyFlickEnabled
         keyView.longPressVariantsEnabled = longPressVariantsEnabled
@@ -1344,16 +1324,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // The previous owner of the keyboard may have ended with a key or a touch zone set.
         bridge?.clearAllKeys()
         bridge?.clearDirectTouchRect()
-        quickType.onCandidatesUpdated = { [weak self] cands in
-            guard let self else { return }
-            self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
-        }
         focusMonitor?.onFocusedElementChanged = { [weak self] ctxKind in
             guard let self else { return }
             self.keyView.clearTypedContext()
             self.keyView.clearOneShotModifiers()
-            self.quickType.clear()
-            self.topBarView.quickTypeCandidates = []
             self.imeIPC?.send(.clearComposition)
             self.handleCandidateSnapshot(.empty)
             self.setCandidateGridExpanded(false)
@@ -1363,17 +1337,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             guard let self else { return }
             self.keyView.isChineseActive = self.inputSources.isChineseActive
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
-            self.topBarView.isChineseActive = self.inputSources.isChineseActive
-            if self.inputSources.isChineseActive {
-                self.quickType.clear()
-            } else {
-                self.handleCandidateSnapshot(.empty)
-            }
+            if !self.inputSources.isChineseActive { self.handleCandidateSnapshot(.empty) }
         }
         inputSources.start()
         keyView.isChineseActive = inputSources.isChineseActive
         keyView.isCapsLockOn = inputSources.isCapsLockOn
-        topBarView.isChineseActive = inputSources.isChineseActive
 
         // Start ultra-low-latency local UNIX-domain IPC for OPDInputMethod (librime)
         let ipc = OPDDatagramEndpoint(
@@ -1496,7 +1464,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         imeIPC = nil
         undoHighlightWork?.cancel()
         undoHighlightWork = nil
-        quickType.clear()
         inputSources.stop()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
@@ -1540,8 +1507,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.doubleTapToShowEnabled, status.doubleTapToShowEnabled)
         update(\.silenceOnExternalKeyboard, status.silenceOnExternalKeyboard)
         update(\.keySoundEnabled, status.keySoundEnabled)
-        update(\.quickTypeEnabled, status.quickTypeEnabled)
-        update(\.quickPathEnabled, status.quickPathEnabled)
         update(\.dynamicHitBiasEnabled, status.dynamicHitBiasEnabled)
         update(\.keyFlickEnabled, status.keyFlickEnabled)
         update(\.longPressVariantsEnabled, status.longPressVariantsEnabled)
@@ -1604,8 +1569,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             doubleTapToShowEnabled: doubleTapToShowEnabled,
             silenceOnExternalKeyboard: silenceOnExternalKeyboard,
             keySoundEnabled: keySoundEnabled,
-            quickTypeEnabled: quickTypeEnabled,
-            quickPathEnabled: quickPathEnabled,
             dynamicHitBiasEnabled: dynamicHitBiasEnabled,
             keyFlickEnabled: keyFlickEnabled,
             longPressVariantsEnabled: longPressVariantsEnabled,
@@ -1640,12 +1603,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySound) != nil {
             keySoundEnabled = ud.bool(forKey: Self.prefKeySound)
-        }
-        if ud.object(forKey: Self.prefKeyQuickType) != nil {
-            quickTypeEnabled = ud.bool(forKey: Self.prefKeyQuickType)
-        }
-        if ud.object(forKey: Self.prefKeyQuickPath) != nil {
-            quickPathEnabled = ud.bool(forKey: Self.prefKeyQuickPath)
         }
         if ud.object(forKey: Self.prefKeyHitBias) != nil {
             dynamicHitBiasEnabled = ud.bool(forKey: Self.prefKeyHitBias)
@@ -1707,10 +1664,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "context:messaging": applyContextKind(.messaging)
         case "sound:on":      keySoundEnabled = true
         case "sound:off":     keySoundEnabled = false
-        case "quicktype:on":  quickTypeEnabled = true
-        case "quicktype:off": quickTypeEnabled = false
-        case "quickpath:on":  quickPathEnabled = true
-        case "quickpath:off": quickPathEnabled = false
         case "hitbias:on":    dynamicHitBiasEnabled = true
         case "hitbias:off":   dynamicHitBiasEnabled = false
         case "flick:on":      keyFlickEnabled = true
@@ -1779,7 +1732,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 "preedit": topBarView.candidateState.preedit,
                 "candidates": topBarView.candidateState.candidates,
                 "rebuilds": keyView.keyplaneRebuildCount,
-                "qp": quickPathEnabled,
                 "hitBias": dynamicHitBiasEnabled,
                 "dark": effectiveDark,
                 "caretWins": caretWins,
@@ -1857,10 +1809,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         case "status":
             let f = panel.frame
-            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
+            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
                                  isVisible ? 1 : 0, AXIsProcessTrusted() ? 1 : 0,
                                  presentationMode.rawValue, keyView.inputContextKind.rawValue,
-                                 quickTypeEnabled ? 1 : 0, quickPathEnabled ? 1 : 0, keySoundEnabled ? 1 : 0,
+                                 keySoundEnabled ? 1 : 0,
                                  didWarmUp ? 1 : 0, effectiveDark ? 1 : 0, showEdgeCapsule ? 1 : 0,
                                  autoPopupEnabled ? 1 : 0, doubleTapToShowEnabled ? 1 : 0,
                                  (bridge?.hasExternalHardwareKeyboard ?? false) ? 1 : 0,
@@ -1952,23 +1904,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 floatingSize: floatSize,
                 visibleScreenFrame: vf
             )
-        }
-
-        // Populate QuickType predictions asynchronously (strictly English normal/search/messaging only)
-        if quickTypeEnabled && !inputSources.isChineseActive &&
-           (ctxKind == .normal || ctxKind == .messaging || ctxKind == .search) {
-            focusMonitor?.readTextBeforeCursorAsync { [weak self] text in
-                guard let self, self.isVisible, !text.isEmpty else { return }
-                self.quickType.updateContext(
-                    text,
-                    isPassword: false,
-                    isChinese: self.inputSources.isChineseActive,
-                    isTerminal: false,
-                    isURL: false
-                )
-            }
-        } else {
-            quickType.clear()
         }
 
         let target = computeTargetFrame()
@@ -2077,11 +2012,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyboardViewDidHideVariants()
         keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
-        quickType.clear()
         setCandidateGridExpanded(false)
         imeIPC?.send(.clearComposition)
         handleCandidateSnapshot(.empty)
-        topBarView.quickTypeCandidates = []
         if !inputSources.isSecureEventInputEnabled {
             applyContextKind(.normal)
         }
@@ -2407,18 +2340,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
     }
 
-    func keyboardViewDidUpdateTypedContext(_ text: String) {
-        guard quickTypeEnabled else { return }
-        let ctx = keyView.inputContextKind
-        quickType.updateContext(
-            text,
-            isPassword: ctx == .password,
-            isChinese: inputSources.isChineseActive,
-            isTerminal: ctx == .terminal,
-            isURL: ctx == .url
-        )
-    }
-
     // MARK: - Context Sync & OPDInputMethod IPC
 
     private func applyContextKind(_ kind: OPDInputContextKind) {
@@ -2427,8 +2348,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
-            quickType.clear()
-            topBarView.quickTypeCandidates = []
             keyView.clearOneShotModifiers()
         }
         if effectiveKind == .password {
@@ -2494,12 +2413,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
                 self?.keyView.sendComboTap(mods: 0, usage: OPDHidKey.backspace)
                 self?.keyView.clearTypedContext()
-                self?.quickType.clear()
             }
-        case .quickType(_, let text):
-            let partialCount = quickType.currentPartialWord.count
-            keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
-            quickType.clear()
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:

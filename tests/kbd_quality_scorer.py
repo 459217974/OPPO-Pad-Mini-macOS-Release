@@ -63,7 +63,7 @@ def main():
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
             str(KBD_DIR / "OPDKeyboardIPC.swift"),
             str(KBD_DIR / "OPDKeyboardLayout.swift"),
-            str(KBD_DIR / "OPDQuickTypeEngine.swift"),
+            str(KBD_DIR / "OPDKeySoundEngine.swift"),
             str(KBD_DIR / "OPDTopBarView.swift"),
             str(KBD_DIR / "OPDMultiTouchKeyView.swift"),
             str(RELEASE_ROOT / "tests/kbd_ui_render_test.swift"),
@@ -114,7 +114,7 @@ def main():
     # 4. Static audits & anti-regression checks (docs/36 K5.2)
     mt_src = (KBD_DIR / "OPDMultiTouchKeyView.swift").read_text()
     panel_src = (KBD_DIR / "OPDKeyboardPanel.swift").read_text()
-    qt_src = (KBD_DIR / "OPDQuickTypeEngine.swift").read_text()
+    snd_src = (KBD_DIR / "OPDKeySoundEngine.swift").read_text()
     tb_src = (KBD_DIR / "OPDTopBarView.swift").read_text()
     uses_sm = "OPDKeyStrokeStateMachine" in mt_src and "stateMachine.handleTouchDown" in mt_src
     uses_composer = "OPDHidStateComposer" in mt_src and "hidComposer.beginPulse" in mt_src
@@ -137,9 +137,9 @@ def main():
         order_pos > 0
         and (resume_pos == -1 or resume_pos > order_pos)
         and "AVAudioEngine" not in show_body
-        and "OPDKeySoundAudioCore" in qt_src
-        and "DispatchQueue(label:" in qt_src
-        and "nextRetryMonotonic" in qt_src
+        and "OPDKeySoundAudioCore" in snd_src
+        and "DispatchQueue(label:" in snd_src
+        and "nextRetryMonotonic" in snd_src
     )
 
     # RC2/RC3 anti-regression: no full-width keyboard .glassEffect, GPU callout layer (no NSShadow / per-tap setFrameOrigin),

@@ -93,12 +93,10 @@ final class OPDTopBarView: NSView {
             }
         }
     }
-    var isChineseActive: Bool = false { didSet { if oldValue != isChineseActive { rebuildItems() } } }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
     var isLockScreen: Bool = false { didSet { if oldValue != isLockScreen { rebuildItems() } } }
     var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
-    var quickTypeCandidates: [String] = [] { didSet { if oldValue != quickTypeCandidates { rebuildItems() } } }
 
     var candidateState: OPDCandidateSnapshot = .empty {
         didSet {
@@ -327,8 +325,6 @@ final class OPDTopBarView: NSView {
     func rebuildItems() {
         let specs = isLockScreen ? OPDKeyboardLayoutBuilder.lockScreenTopBarItems() : OPDKeyboardLayoutBuilder.topBarItems(
             context: contextKind,
-            isChinese: isChineseActive,
-            quickTypeCandidates: quickTypeCandidates,
             compact: isFloating,
             highlightUndo: highlightUndo
         )
@@ -694,10 +690,6 @@ final class OPDTopBarView: NSView {
                 bg = isPressed ? pal.accentKeyPressedBg : pal.accentKeyBg
                 fg = pal.accentFg
                 bgTag = isPressed ? 3 : 2
-            } else if case .quickType = lo.item.action {
-                bg = pal.standardKeyBg
-                fg = pal.primaryFg
-                bgTag = 1
             } else {
                 bg = pal.shortcutKeyBg
                 fg = pal.primaryFg

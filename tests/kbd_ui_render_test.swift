@@ -2,7 +2,7 @@
 // Real AppKit offscreen render, layout geometry, top-bar decoupling, non-blocking audio,
 // CALayer highlight isolation, and IPC round-trip test.
 // Links directly against production OPDKeyboardEngine, OPDKeyboardIPC, OPDKeyboardLayout,
-// OPDQuickTypeEngine, OPDTopBarView, and OPDMultiTouchKeyView!
+// OPDKeySoundEngine, OPDTopBarView, and OPDMultiTouchKeyView!
 
 import AppKit
 import AVFoundation
@@ -100,7 +100,6 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     func keyboardViewDidRequestEmoji() {}
     func keyboardViewDidRequestDictation() {}
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {}
-    func keyboardViewDidUpdateTypedContext(_ text: String) {}
     func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
     func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
     func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) { variantsShown += 1 }
@@ -192,7 +191,6 @@ func runAll() {
     keyView.inputContextKind = .normal
     topBar.isDarkAppearance = true
     topBar.isFloating = false
-    topBar.isChineseActive = true
     topBar.contextKind = .normal
 
     renderSnapshot(
@@ -296,14 +294,15 @@ func runAll() {
     check(audioMainThreadMs < 25.0, String(format: "OPDKeySoundEngine blocked @MainActor for %.2f ms (>= 25.0 ms)!", audioMainThreadMs))
 
     // D5: Context pruning across all contexts
-    let pwItems = OPDKeyboardLayoutBuilder.topBarItems(context: .password, isChinese: false, quickTypeCandidates: ["secret"], compact: false)
-    check(pwItems.allSatisfy { if case .quickType = $0.action { return false }; return true }, "Password field must hide QuickType")
-    let urlItems = OPDKeyboardLayoutBuilder.topBarItems(context: .url, isChinese: true, quickTypeCandidates: ["abc"], compact: false)
+    func topItems(_ context: OPDInputContextKind) -> [OPDTopBarItem] {
+        OPDKeyboardLayoutBuilder.topBarItems(context: context, compact: false)
+    }
+    check(Set(topItems(.password).filter { $0.action != .spacer }.map(\.id)) == ["pw_paste", "pw_clear"], "Password bar must offer only paste and clear")
+    let urlItems = topItems(.url)
     check(urlItems.contains(where: { $0.action == .pasteAndGo }) && urlItems.contains(where: { $0.label == ".com" }), "URL bar missing .com / pasteAndGo")
-    check(urlItems.allSatisfy { if case .quickType = $0.action { return false }; return true }, "URL bar must suppress predictions")
-    let termItems = OPDKeyboardLayoutBuilder.topBarItems(context: .terminal, isChinese: false, quickTypeCandidates: ["ls"], compact: false)
+    let termItems = topItems(.terminal)
     check(termItems.contains(where: { $0.label == "Esc" }) && termItems.contains(where: { $0.label == "⌃C" }) && termItems.contains(where: { $0.label == "~" }), "Terminal bar missing keys")
-    let normItems = OPDKeyboardLayoutBuilder.topBarItems(context: .normal, isChinese: false, quickTypeCandidates: [], compact: false).filter { $0.action != .spacer }
+    let normItems = topItems(.normal).filter { $0.action != .spacer }
     check(normItems.count >= 3 && normItems.count <= 6, "Normal idle top bar count \(normItems.count) outside 3..6")
     check(!normItems.contains(where: { $0.label == "⌃C" }), "Normal bar must NOT show Terminal ⌃C")
 
@@ -347,7 +346,6 @@ func runAll() {
     keyView.inputContextKind = .normal
     topBar.isDarkAppearance = true
     topBar.isFloating = false
-    topBar.isChineseActive = false
     topBar.contextKind = .normal
     topBar.candidateState = .empty
     renderSnapshot(
@@ -365,61 +363,22 @@ func runAll() {
         return NSPoint(x: c.frame.midX, y: c.frame.midY)
     }
 
-    // G1: QuickPath glide trajectory — upright geometry + pixel verification + 0 full draws + 0 keyplane rebuilds
-    keyView.quickPathEnabled = true
+    // G1: with every gesture off, a finger that glides over other letters types the key it landed on and draws nothing
     let qPt = centerOf("q")
     let tPt = centerOf("t")
     let rebuildsBeforeG1 = keyView.keyplaneRebuildCount
     let drawsBeforeG1 = keyView.fullViewDrawCount
-    let qpUpdatesBefore = keyView.quickPathLayerUpdateCount
+    bridge.sentReports.removeAll()
     keyView.injectSyntheticTouchDown(id: 101, point: qPt)
     for step in 1...24 {
         let frac = CGFloat(step) / 24.0
-        let pt = NSPoint(x: qPt.x + (tPt.x - qPt.x) * frac, y: qPt.y + (tPt.y - qPt.y) * frac)
-        keyView.injectSyntheticTouchMove(id: 101, point: pt)
+        keyView.injectSyntheticTouchMove(id: 101, point: NSPoint(x: qPt.x + (tPt.x - qPt.x) * frac, y: qPt.y))
     }
-    check(!keyView.quickPathTrailGeometryFlipped, "G1: quickPathLayer MUST NOT set isGeometryFlipped=true (would double-flip under flipped NSView!)")
-    check(keyView.isQuickPathTrailVisible, "G1: QuickPath trail failed to become visible during 24-pt glide")
-    check(keyView.quickPathLayerUpdateCount > qpUpdatesBefore, "G1: quickPathLayer did not update during glide")
-    let trailBox = keyView.quickPathTrailBoundingBox
-    check(abs(trailBox.midY - qPt.y) < 12.0, "G1: QuickPath path Y mismatch (got \(trailBox.midY), expected ~\(qPt.y))")
-    check(keyView.keyplaneRebuildCount == rebuildsBeforeG1, "G1: QuickPath glide rebuilt static keyplane!")
-    check(keyView.fullViewDrawCount == drawsBeforeG1, "G1: QuickPath glide invoked full-view draw(_:)!")
-
-    // Render mid-glide PNG and pixel-sample to prove blue stroke renders on TOP row (not vertically inverted to bottom row!)
-    guard let qpRep = keyView.bitmapImageRepForCachingDisplay(in: keyView.bounds) else {
-        fatalError("G1: failed to allocate bitmapImageRep")
-    }
-    keyView.cacheDisplay(in: keyView.bounds, to: qpRep)
-    if let qpPng = qpRep.representation(using: .png, properties: [:]) {
-        try! qpPng.write(to: URL(fileURLWithPath: "\(outDir)/quickpath-glide-trail.png"))
-    }
-    let scaleX = CGFloat(qpRep.pixelsWide) / keyView.bounds.width
-    let scaleY = CGFloat(qpRep.pixelsHigh) / keyView.bounds.height
-    var blueHitsExpected = 0
-    var blueHitsInverted = 0
-    for step in 4...20 {
-        let frac = CGFloat(step) / 24.0
-        let lx = qPt.x + (tPt.x - qPt.x) * frac
-        let ly = qPt.y + (tPt.y - qPt.y) * frac
-        let px = min(qpRep.pixelsWide - 1, max(0, Int(round(lx * scaleX))))
-        let pyTop = min(qpRep.pixelsHigh - 1, max(0, Int(round(ly * scaleY))))
-        let pyInv = min(qpRep.pixelsHigh - 1, max(0, Int(round((keyView.bounds.height - ly) * scaleY))))
-        if let col = qpRep.colorAt(x: px, y: pyTop)?.usingColorSpace(.sRGB),
-           col.blueComponent > col.redComponent + 0.12 {
-            blueHitsExpected += 1
-        }
-        if let col = qpRep.colorAt(x: px, y: pyInv)?.usingColorSpace(.sRGB),
-           col.blueComponent > col.redComponent + 0.12 {
-            blueHitsInverted += 1
-        }
-    }
-    check(blueHitsExpected >= 8 && blueHitsInverted == 0,
-          "G1: QuickPath trail pixels inverted or missing! expectedRowHits=\(blueHitsExpected) invertedRowHits=\(blueHitsInverted)")
-
     keyView.injectSyntheticTouchUp(id: 101)
-    check(!keyView.isQuickPathTrailVisible, "G1: QuickPath trail did not hide cleanly on touch-up")
-    keyView.quickPathEnabled = false
+    drainRunLoop(timeout: 0.5) { bridge.isIdle }
+    check(Set(bridge.emittedUsages()) == [0x14], "G1: a glide typed something other than q: \(bridge.emittedUsages())")
+    check(keyView.keyplaneRebuildCount == rebuildsBeforeG1, "G1: glide rebuilt static keyplane!")
+    check(keyView.fullViewDrawCount == drawsBeforeG1, "G1: glide invoked full-view draw(_:)!")
 
     // G2: Spacebar 2D cursor trackpad trajectory + cached HUD + 2nd-finger selection + warm keyplane reuse
     let spPt = centerOf("space")
@@ -566,8 +525,8 @@ func runAll() {
     kbdEP.stop()
     imEP.stop()
 
-    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter cpu symMiss=%d chipMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK [qpHits=%d/0, hudCacheOK], 7 PNGs rendered to %@, IPC round-trip OK)",
-                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, blueHitsExpected, outDir))
+    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter cpu symMiss=%d chipMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK, 6 PNGs rendered to %@, IPC round-trip OK)",
+                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, outDir))
 }
 
 /// US-layout HID usage -> (plain, shifted) characters.

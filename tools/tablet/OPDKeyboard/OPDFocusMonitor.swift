@@ -64,7 +64,6 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
     let tEditMs: Double
     let focusedFrameTopLeft: CGRect
     let inputContextKind: OPDInputContextKind
-    let element: AXUIElement?
 }
 
 @available(macOS 26.0, *)
@@ -81,7 +80,6 @@ final class OPDFocusMonitor {
     // so slow foreground apps (Electron/Safari/etc.) NEVER stall @MainActor / 120 Hz UI rendering!
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.axfocus", qos: .userInteractive)
     private var evalGeneration: UInt64 = 0
-    private var lastFocusedElement: AXUIElement?
     private var lastFocusedPID: pid_t = 0
     private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
@@ -185,37 +183,6 @@ final class OPDFocusMonitor {
         self.keyboard = keyboard
         self.bridge = bridge
         AXUIElementSetMessagingTimeout(systemWideElement, 0.08)
-    }
-
-    /// Asynchronously reads up to 64 characters before the text caret from the currently focused AX element
-    /// (used by Stage 2 QuickType prediction bar without ever blocking @MainActor).
-    func readTextBeforeCursorAsync(completion: @escaping @MainActor (String) -> Void) {
-        guard AXIsProcessTrusted(), let elem = lastFocusedElement else {
-            completion("")
-            return
-        }
-        axQueue.async {
-            AXUIElementSetMessagingTimeout(elem, 0.025)
-            var valRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valRef) == .success,
-                  let fullStr = valRef as? String, !fullStr.isEmpty else {
-                Task { @MainActor in completion("") }
-                return
-            }
-            var caretEnd = fullStr.utf16.count
-            var rangeRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-               let rv = rangeRef, CFGetTypeID(rv) == AXValueGetTypeID() {
-                var cfRange = CFRange(location: 0, length: 0)
-                if AXValueGetValue(rv as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
-                    caretEnd = min(fullStr.utf16.count, cfRange.location)
-                }
-            }
-            let startIdx = max(0, caretEnd - 64)
-            let ns = fullStr as NSString
-            let slice = ns.substring(with: NSRange(location: startIdx, length: max(0, caretEnd - startIdx)))
-            Task { @MainActor in completion(slice) }
-        }
     }
 
     var isTrusted: Bool {
@@ -507,7 +474,7 @@ final class OPDFocusMonitor {
 
         if !prev && nowSecure {
             // Even if the keyboard is already visible (or autoPopup is off), immediately enforce
-            // password context so candidates/predictions are hidden and Shift one-shot is cleared.
+            // password context so candidates are hidden and Shift one-shot is cleared.
             onFocusedElementChanged?(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
@@ -961,7 +928,6 @@ final class OPDFocusMonitor {
                 self.hideWork = nil
                 self.suppressedElementHash = 0
                 self.currentFocusedHash = res.elemHash
-                self.lastFocusedElement = res.element
                 self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
                 self.lastInputContextKind = res.inputContextKind
@@ -1155,7 +1121,6 @@ final class OPDFocusMonitor {
             if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
                 return false
             }
-            lastFocusedElement = res.element
             lastFocusedPID = res.pid
             lastInputContextKind = res.inputContextKind
             if !res.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
@@ -1189,7 +1154,6 @@ final class OPDFocusMonitor {
             triggerImmediateAutoShow(perfContext: ctx)
             return true
         } else {
-            lastFocusedElement = nil
             lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
             lastInputContextKind = .normal
@@ -1247,7 +1211,7 @@ final class OPDFocusMonitor {
     /// for standard AXTextField/AXTextArea instead of 4-6 fallback calls that caused 277ms stalls!).
     private nonisolated static func inspectElementOffMain(_ element: AXUIElement?, pid: pid_t, tAxMs: Double, timeout: Float = 0.025) -> OPDAXInspectionResult {
         guard let element else {
-            return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, inputContextKind: .normal, element: nil)
+            return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, inputContextKind: .normal)
         }
         let tEditStart = CACurrentMediaTime()
         AXUIElementSetMessagingTimeout(element, timeout)
@@ -1341,8 +1305,7 @@ final class OPDFocusMonitor {
             tAxMs: tAxMs,
             tEditMs: tEditMs,
             focusedFrameTopLeft: frameTopLeft,
-            inputContextKind: kind,
-            element: isEditable ? element : nil
+            inputContextKind: kind
         )
     }
 
