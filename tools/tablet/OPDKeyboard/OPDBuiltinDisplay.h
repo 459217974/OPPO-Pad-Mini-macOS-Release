@@ -12,6 +12,27 @@
 
 namespace opd_display {
 
+// Pixel sizes of every mode of the display, the HiDPI ones included.
+inline std::vector<opd2515_orient::DisplayPixelSize> displayModePixelSizes(CGDirectDisplayID display) {
+    std::vector<opd2515_orient::DisplayPixelSize> out;
+    const void *keys[] = { kCGDisplayShowDuplicateLowResolutionModes };
+    const void *values[] = { kCFBooleanTrue };
+    CFDictionaryRef options = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+                                                 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, options);
+    if (options) CFRelease(options);
+    if (!modes) return out;
+    const CFIndex count = CFArrayGetCount(modes);
+    out.reserve(static_cast<size_t>(count));
+    for (CFIndex i = 0; i < count; ++i) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        out.push_back({ static_cast<uint32_t>(CGDisplayModeGetPixelWidth(mode)),
+                        static_cast<uint32_t>(CGDisplayModeGetPixelHeight(mode)) });
+    }
+    CFRelease(modes);
+    return out;
+}
+
 inline std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays() {
     std::vector<opd2515_orient::OnlineDisplayInfo> out;
     CGDirectDisplayID ids[16] = {};
@@ -40,7 +61,9 @@ inline std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays() {
             }
             CGDisplayModeRelease(mode);
         }
-        opd2515_orient::unrotateDisplayDims(curW, curH, info.rotationDeg, &info.nativeWidth, &info.nativeHeight);
+        const auto modes = displayModePixelSizes(d);
+        opd2515_orient::resolveNativeDisplayDims(modes.data(), modes.size(), curW, curH, info.rotationDeg,
+                                                 &info.nativeWidth, &info.nativeHeight);
         out.push_back(info);
     }
     return out;

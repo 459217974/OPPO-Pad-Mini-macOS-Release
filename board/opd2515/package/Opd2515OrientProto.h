@@ -1061,6 +1061,26 @@ static inline bool matchesOpdBuiltinGeometry(uint32_t w, uint32_t h) {
            (w == kOpdBuiltinNativeH && h == kOpdBuiltinNativeW);
 }
 
+struct DisplayPixelSize {
+    uint32_t width;
+    uint32_t height;
+};
+
+// The display's size at rotation 0. `modes` are the pixel sizes of all its modes, `curW` x `curH` that of the active one.
+// The active one is not the panel's size at every scale (2.5x renders 1344x2016), but the panel offers 1680x2520 at each.
+static inline void resolveNativeDisplayDims(const DisplayPixelSize *modes, size_t modeCount,
+                                            uint32_t curW, uint32_t curH, uint32_t rotDeg,
+                                            uint32_t *outNativeW, uint32_t *outNativeH) {
+    for (size_t i = 0u; modes && i < modeCount; ++i) {
+        if (matchesOpdBuiltinGeometry(modes[i].width, modes[i].height)) {
+            curW = modes[i].width;
+            curH = modes[i].height;
+            break;
+        }
+    }
+    unrotateDisplayDims(curW, curH, rotDeg, outNativeW, outNativeH);
+}
+
 // Always select the built-in tablet OLED from CGGetOnlineDisplayList (which includes
 // mirror slaves even when "Optimize for External Display" makes an external monitor Main,
 // and even if macOS reports CGDisplayIsBuiltin==true on a second NativeLegacyDisplay).

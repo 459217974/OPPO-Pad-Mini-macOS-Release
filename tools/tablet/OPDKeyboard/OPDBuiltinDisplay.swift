@@ -12,6 +12,7 @@ func opdResolveBuiltinDisplayID() -> CGDirectDisplayID {
     guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success, count > 0 else {
         return CGMainDisplayID()
     }
+    if count == 1 { return ids[0] }
     let mainID = CGMainDisplayID()
     var descs: [OPDDisplayDescriptor] = []
     descs.reserveCapacity(Int(count))
@@ -26,15 +27,19 @@ func opdResolveBuiltinDisplayID() -> CGDirectDisplayID {
                 curH = mode.pixelHeight
             }
         }
-        let swapped = (rot == 90 || rot == 270)
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        let modes = CGDisplayCopyAllDisplayModes(d, options) as? [CGDisplayMode] ?? []
+        let native = opdNativeDisplaySize(
+            modes: modes.map { ($0.pixelWidth, $0.pixelHeight) }, current: (curW, curH), rotationDeg: rot
+        )
         descs.append(OPDDisplayDescriptor(
             id: d,
             isBuiltin: CGDisplayIsBuiltin(d) != 0,
             isMain: d == mainID,
             isInMirrorSet: CGDisplayIsInMirrorSet(d) != 0,
             rotationDeg: rot,
-            nativeWidth: swapped ? curH : curW,
-            nativeHeight: swapped ? curW : curH,
+            nativeWidth: native.width,
+            nativeHeight: native.height,
             frame: .zero,
             visibleFrame: .zero
         ))

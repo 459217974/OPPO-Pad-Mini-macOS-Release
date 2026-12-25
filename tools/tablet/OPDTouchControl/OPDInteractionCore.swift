@@ -681,13 +681,26 @@ public struct OPDDisplayDescriptor: Equatable, Sendable {
     }
 }
 
+private func opdIsPanelSize(_ width: Int, _ height: Int) -> Bool {
+    (width == 1680 && height == 2520) || (width == 2520 && height == 1680)
+}
+
+/// The display's size at rotation 0. `modes` are the pixel sizes of all its modes, `current` that of the active one. The
+/// active one is not the panel's size at every scale (2.5x renders 1344x2016), but the panel offers 1680x2520 at each.
+public func opdNativeDisplaySize(
+    modes: [(width: Int, height: Int)],
+    current: (width: Int, height: Int),
+    rotationDeg: Int
+) -> (width: Int, height: Int) {
+    let size = modes.first(where: { opdIsPanelSize($0.width, $0.height) }) ?? current
+    let rot = opdNormalizeRotationDeg(rotationDeg)
+    return rot == 90 || rot == 270 ? (size.height, size.width) : size
+}
+
 /// Selects the built-in OPD2515 tablet display even when an external USB-C DP/HDMI monitor
 /// becomes the macOS Main Display (`Origin=(0,0)`) or Mirror Master.
 public func opdSelectBuiltinDisplay(_ displays: [OPDDisplayDescriptor]) -> OPDDisplayDescriptor? {
-    let matchesOpdPanel: (OPDDisplayDescriptor) -> Bool = {
-        ($0.nativeWidth == 1680 && $0.nativeHeight == 2520) ||
-        ($0.nativeWidth == 2520 && $0.nativeHeight == 1680)
-    }
+    let matchesOpdPanel: (OPDDisplayDescriptor) -> Bool = { opdIsPanelSize($0.nativeWidth, $0.nativeHeight) }
     if let exact = displays.first(where: { $0.isBuiltin && matchesOpdPanel($0) }) {
         return exact
     }
@@ -726,4 +739,71 @@ public struct OPDScreenLayout: Equatable, Sendable {
         let own = overlap(builtin)
         return own > 0 && own >= most
     }
+}
+
+/// One window of the front application, in AppKit coordinates.
+public struct OPDWindowRecord: Equatable, Sendable {
+    public let number: UInt32
+    /// Empty without the screen recording permission.
+    public let name: String
+    public let layer: Int
+    public let frame: CGRect
+
+    public init(number: UInt32, name: String, layer: Int, frame: CGRect) {
+        self.number = number
+        self.name = name
+        self.layer = layer
+        self.frame = frame
+    }
+}
+
+/// The front application's windows and the screens just before a rotation.
+public struct OPDWindowSnapshot: Equatable, Sendable {
+    public let screens: OPDScreenLayout
+    public let windows: [OPDWindowRecord]
+
+    public init(screens: OPDScreenLayout, windows: [OPDWindowRecord]) {
+        self.screens = screens
+        self.windows = windows
+    }
+}
+
+/// A window frame with the screens it was measured on.
+public struct OPDWindowPlace: Equatable, Sendable {
+    public let frame: CGRect
+    public let screens: OPDScreenLayout
+
+    public init(frame: CGRect, screens: OPDScreenLayout) {
+        self.frame = frame
+        self.screens = screens
+    }
+
+    public var isOnBuiltin: Bool { screens.isOnBuiltin(frame) }
+}
+
+/// Where a window was before the rotation, or `live` if the snapshot does not have it.
+///
+/// The window number identifies it. Without a number, only windows on the same side (tablet or external display) as the
+/// live one are candidates, so a window on one screen never gets the place of a window on the other: the one with the
+/// same title, else the largest ordinary one, which skips small browser bubbles.
+public func opdWindowPlaceBeforeRotation(
+    number: UInt32?,
+    title: String,
+    live: OPDWindowPlace,
+    snapshot: OPDWindowSnapshot?
+) -> OPDWindowPlace {
+    guard let snapshot else { return live }
+    func place(_ window: OPDWindowRecord) -> OPDWindowPlace {
+        OPDWindowPlace(frame: window.frame, screens: snapshot.screens)
+    }
+    if let number {
+        return snapshot.windows.first { $0.number == number }.map(place) ?? live
+    }
+    let candidates = snapshot.windows.filter {
+        $0.layer == 0 && $0.frame.width >= 100 && $0.frame.height >= 80 && place($0).isOnBuiltin == live.isOnBuiltin
+    }
+    if !title.isEmpty, let named = candidates.first(where: { $0.name == title }) {
+        return place(named)
+    }
+    return candidates.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }.map(place) ?? live
 }

@@ -59,18 +59,12 @@ final class OPDRotationWindowAdapter {
 
     var localMainWindowProvider: (() -> NSWindow?)?
 
-    private struct WindowSnapshot: Sendable {
-        let name: String
-        let frameAppKit: CGRect
-    }
-
     private struct PreRotationSnapshot: Sendable {
         let timestamp: CFTimeInterval
         let deg: Int
         let visibleFrame: CGRect
-        let screens: OPDScreenLayout
         let frontPid: pid_t
-        let windows: [WindowSnapshot]
+        let windows: OPDWindowSnapshot
     }
 
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.winadapt", qos: .userInteractive)
@@ -165,7 +159,7 @@ final class OPDRotationWindowAdapter {
         let vf = scr.visibleFrame
         let maxY = Self.quartzPrimaryMaxY()
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        var wins: [WindowSnapshot] = []
+        var wins: [OPDWindowRecord] = []
         if frontPid > 0 {
             wins = Self.snapshotWindowsForPid(frontPid, primaryScreenMaxY: maxY)
         }
@@ -173,9 +167,8 @@ final class OPDRotationWindowAdapter {
             timestamp: CACurrentMediaTime(),
             deg: deg,
             visibleFrame: vf,
-            screens: Self.screenLayout(builtin: scr),
             frontPid: frontPid,
-            windows: wins
+            windows: OPDWindowSnapshot(screens: Self.screenLayout(builtin: scr), windows: wins)
         )
         if pendingOldDeg == nil {
             pendingOldDeg = deg
@@ -286,17 +279,14 @@ final class OPDRotationWindowAdapter {
                   win.styleMask.contains(.resizable) else {
                 return
             }
-            let baseFrame: CGRect
-            let baseScreens: OPDScreenLayout
-            if let snapshot, snapshot.frontPid == pid,
-               let matched = Self.matchSnapshotFrame(title: win.title, snapshots: snapshot.windows) {
-                baseFrame = matched
-                baseScreens = snapshot.screens
-            } else {
-                baseFrame = win.frame
-                baseScreens = screens
-            }
-            guard baseScreens.isOnBuiltin(baseFrame) else { return }
+            let base = opdWindowPlaceBeforeRotation(
+                number: win.windowNumber > 0 ? CGWindowID(win.windowNumber) : nil,
+                title: win.title,
+                live: OPDWindowPlace(frame: win.frame, screens: screens),
+                snapshot: snapshot?.frontPid == pid ? snapshot?.windows : nil
+            )
+            guard base.isOnBuiltin else { return }
+            let baseFrame = base.frame
             guard let target = opdComputeAdaptedWindowFrame(
                 current: baseFrame,
                 oldVisible: oldVisible,
@@ -339,7 +329,7 @@ final class OPDRotationWindowAdapter {
         }
 
         guard AXIsProcessTrusted() else { return }
-        let ownSnapshot = snapshot?.frontPid == pid ? snapshot : nil
+        let ownSnapshot = snapshot?.frontPid == pid ? snapshot?.windows : nil
 
         let seenSecondary = seenSecondary
         axQueue.async {
@@ -361,6 +351,7 @@ final class OPDRotationWindowAdapter {
                     visibleFrame: newVisible,
                     screens: screens,
                     primaryMaxY: primaryMaxY,
+                    snapshot: ownSnapshot,
                     trigger: "rotation",
                     isRecheck: false,
                     seen: seenSecondary
@@ -501,6 +492,7 @@ final class OPDRotationWindowAdapter {
                 visibleFrame: vf,
                 screens: screens,
                 primaryMaxY: primaryMaxY,
+                snapshot: nil,
                 trigger: trigger,
                 isRecheck: isRecheck,
                 seen: seenSecondary
@@ -512,7 +504,8 @@ final class OPDRotationWindowAdapter {
         }
     }
 
-    /// Returns whether the app has a sheet or dialog, adjusted or not.
+    /// Returns whether the app has a sheet or dialog, adjusted or not. `snapshot` holds the app's windows from before the
+    /// rotation that caused this call.
     @discardableResult
     private nonisolated static func fitOverflowingSecondaryWindowOffMain(
         pid: pid_t,
@@ -520,6 +513,7 @@ final class OPDRotationWindowAdapter {
         visibleFrame: CGRect,
         screens: OPDScreenLayout,
         primaryMaxY: CGFloat,
+        snapshot: OPDWindowSnapshot?,
         trigger: String,
         isRecheck: Bool,
         seen: OPDSeenWindows<AXUIElement>
@@ -533,7 +527,13 @@ final class OPDRotationWindowAdapter {
             return false
         }
         let secAppKit = opdQuartzToAppKitRect(target.secondaryQuartz, primaryScreenMaxY: primaryMaxY)
-        guard screens.isOnBuiltin(secAppKit) else { return true }
+        let place = opdWindowPlaceBeforeRotation(
+            number: snapshot == nil ? nil : windowNumber(target.secondary),
+            title: "",
+            live: OPDWindowPlace(frame: secAppKit, screens: screens),
+            snapshot: snapshot
+        )
+        guard place.isOnBuiltin else { return true }
         // A panel too wide for the screen starts at its left edge. After that its position is the user's.
         let alignLeft = seen.isNew(target.secondary, app: pid)
         let parentAppKit = target.parentQuartz.map { opdQuartzToAppKitRect($0, primaryScreenMaxY: primaryMaxY) }
@@ -749,7 +749,7 @@ final class OPDRotationWindowAdapter {
         newVisible: CGRect,
         screens: OPDScreenLayout,
         primaryMaxY: CGFloat,
-        snapshot: PreRotationSnapshot?
+        snapshot: OPDWindowSnapshot?
     ) {
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
@@ -759,16 +759,14 @@ final class OPDRotationWindowAdapter {
         }
 
         let liveAppKit = opdQuartzToAppKitRect(liveQuartz, primaryScreenMaxY: primaryMaxY)
-        let baseFrame: CGRect
-        let baseScreens: OPDScreenLayout
-        if let snapshot, let matched = matchSnapshotFrame(title: title, snapshots: snapshot.windows) {
-            baseFrame = matched
-            baseScreens = snapshot.screens
-        } else {
-            baseFrame = liveAppKit
-            baseScreens = screens
-        }
-        guard baseScreens.isOnBuiltin(baseFrame) else { return }
+        let base = opdWindowPlaceBeforeRotation(
+            number: snapshot == nil ? nil : windowNumber(winElem),
+            title: title,
+            live: OPDWindowPlace(frame: liveAppKit, screens: screens),
+            snapshot: snapshot
+        )
+        guard base.isOnBuiltin else { return }
+        let baseFrame = base.frame
 
         guard let targetAppKit = opdComputeAdaptedWindowFrame(
             current: baseFrame,
@@ -872,32 +870,35 @@ final class OPDRotationWindowAdapter {
         return nil
     }
 
-    private nonisolated static func matchSnapshotFrame(title: String, snapshots: [WindowSnapshot]) -> CGRect? {
-        guard !snapshots.isEmpty else { return nil }
-        if !title.isEmpty, let exact = snapshots.first(where: { $0.name == title }) {
-            return exact.frameAppKit
-        }
-        // Fallback to the largest standard-layer window (skips tiny browser bubbles like "Restore pages?").
-        return snapshots.max(by: { ($0.frameAppKit.width * $0.frameAppKit.height) < ($1.frameAppKit.width * $1.frameAppKit.height) })?.frameAppKit
+    /// The number CGWindowList gives the window. HIServices has no public call for it; nil without the symbol or an answer.
+    private nonisolated static func windowNumber(_ el: AXUIElement) -> CGWindowID? {
+        guard let getWindow = axGetWindow else { return nil }
+        var number: CGWindowID = 0
+        return getWindow(el, &number) == .success && number != 0 ? number : nil
     }
 
-    private static func snapshotWindowsForPid(_ pid: pid_t, primaryScreenMaxY: CGFloat) -> [WindowSnapshot] {
+    private typealias AXGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private nonisolated static let axGetWindow: AXGetWindowFn? = {
+        let anyImage = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+        return dlsym(anyImage, "_AXUIElementGetWindow").map { unsafeBitCast($0, to: AXGetWindowFn.self) }
+    }()
+
+    private static func snapshotWindowsForPid(_ pid: pid_t, primaryScreenMaxY: CGFloat) -> [OPDWindowRecord] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
-        var out: [WindowSnapshot] = []
-        for entry in info {
-            guard let owner = entry[kCGWindowOwnerPID as String] as? NSNumber,
-                  owner.int32Value == pid else { continue }
-            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard layer == 0 else { continue }
-            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let qRect = CGRect(dictionaryRepresentation: boundsDict),
-                  qRect.width >= 100, qRect.height >= 80 else { continue }
-            let name = (entry[kCGWindowName as String] as? String) ?? ""
-            out.append(WindowSnapshot(name: name, frameAppKit: opdQuartzToAppKitRect(qRect, primaryScreenMaxY: primaryScreenMaxY)))
+        return info.compactMap { entry in
+            guard let owner = entry[kCGWindowOwnerPID as String] as? NSNumber, owner.int32Value == pid,
+                  let number = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let qRect = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
+            return OPDWindowRecord(
+                number: number,
+                name: (entry[kCGWindowName as String] as? String) ?? "",
+                layer: (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0,
+                frame: opdQuartzToAppKitRect(qRect, primaryScreenMaxY: primaryScreenMaxY)
+            )
         }
-        return out
     }
 
     private static func quartzPrimaryMaxY() -> CGFloat {

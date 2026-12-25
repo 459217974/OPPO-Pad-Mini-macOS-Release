@@ -60,12 +60,13 @@ struct InteractionCoreSwiftTest {
         testSecondaryRecheckGate()
         testSeenWindows()
         testMultiDisplayOrientationAndWindowScoping()
+        testWindowPlaceBeforeRotation()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (14/14 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck + seen windows + multi-display 100% GREEN)")
+        print("PASS: interaction_core_swift_test (16/16 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + secondary-sheet fit + min-size correction + ping gate + wide panel + sheet lookup + recheck + seen windows + multi-display + window place 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -616,5 +617,83 @@ struct InteractionCoreSwiftTest {
         let top = CGRect(x: 100, y: 700, width: 400, height: 300)
         check(OPDScreenLayout(builtin: CGRect(x: 0, y: 0, width: 1008, height: 672), others: []).isOnBuiltin(top),
               "every window is on the only display")
+
+        // 4. At 2.5x the active mode renders 1344x2016 pixels; the panel is known by its other modes
+        func display(_ id: UInt32, main: Bool, rotation: Int, native: (width: Int, height: Int)) -> OPDDisplayDescriptor {
+            OPDDisplayDescriptor(
+                id: id, isBuiltin: true, isMain: main, isInMirrorSet: false, rotationDeg: rotation,
+                nativeWidth: native.width, nativeHeight: native.height, frame: .zero, visibleFrame: .zero
+            )
+        }
+        let external = opdNativeDisplaySize(modes: [(1920, 1080), (1280, 720)], current: (1920, 1080), rotationDeg: 0)
+        let portrait = opdNativeDisplaySize(modes: [(1344, 2016), (1680, 2520)], current: (1344, 2016), rotationDeg: 0)
+        let landscape = opdNativeDisplaySize(modes: [(2016, 1344), (2520, 1680)], current: (2016, 1344), rotationDeg: 270)
+        check(external == (1920, 1080), "external keeps its active size")
+        check(portrait == (1680, 2520) && landscape == (1680, 2520), "2.5x panel reports its own size")
+        for (rotation, native) in [(0, portrait), (270, landscape)] {
+            let both = [display(2, main: true, rotation: 0, native: external),
+                        display(1, main: false, rotation: rotation, native: native)]
+            check(opdSelectBuiltinDisplay(both)?.id == 1, "2.5x panel selected over an external flagged builtin")
+        }
+    }
+
+    /// The tablet at 2.5x left of an external display; turning it to portrait moves the external one from x=1008 to 672.
+    private static func testWindowPlaceBeforeRotation() {
+        let external = CGSize(width: 1920, height: 1080)
+        let before = OPDScreenLayout(builtin: CGRect(x: 0, y: 0, width: 1008, height: 672),
+                                     others: [CGRect(origin: CGPoint(x: 1008, y: 0), size: external)])
+        let after = OPDScreenLayout(builtin: CGRect(x: 0, y: 0, width: 672, height: 1008),
+                                    others: [CGRect(origin: CGPoint(x: 672, y: 0), size: external)])
+        func window(_ number: UInt32, _ frame: CGRect, name: String = "", layer: Int = 0) -> OPDWindowRecord {
+            OPDWindowRecord(number: number, name: name, layer: layer, frame: frame)
+        }
+
+        // 1. One app with a window on each screen; the larger one is not the focused one. No titles.
+        let bigOnTablet = CGRect(x: 0, y: 0, width: 1000, height: 640)
+        let smallOnExternal = CGRect(x: 1200, y: 100, width: 600, height: 400)
+        let smallNow = OPDWindowPlace(frame: smallOnExternal.offsetBy(dx: -336, dy: 0), screens: after)
+        let snapA = OPDWindowSnapshot(screens: before, windows: [window(10, bigOnTablet), window(11, smallOnExternal)])
+        for number in [11, nil] as [UInt32?] {
+            let place = opdWindowPlaceBeforeRotation(number: number, title: "Page", live: smallNow, snapshot: snapA)
+            check(place.frame == smallOnExternal && !place.isOnBuiltin, "focused window on the external display stays there")
+        }
+
+        let smallOnTablet = CGRect(x: 40, y: 40, width: 500, height: 400)
+        let bigOnExternal = CGRect(x: 1100, y: 0, width: 1700, height: 1000)
+        let snapB = OPDWindowSnapshot(screens: before, windows: [window(20, bigOnExternal), window(21, smallOnTablet)])
+        for number in [21, nil] as [UInt32?] {
+            let place = opdWindowPlaceBeforeRotation(
+                number: number, title: "Page", live: OPDWindowPlace(frame: smallOnTablet, screens: after), snapshot: snapB
+            )
+            check(place.frame == smallOnTablet && place.isOnBuiltin, "focused window on the tablet is adapted")
+        }
+
+        // 2. The number wins over size and title; a window the snapshot lacks keeps its live place
+        let live = OPDWindowPlace(frame: CGRect(x: 10, y: 10, width: 300, height: 300), screens: after)
+        let snapC = OPDWindowSnapshot(screens: before, windows: [
+            window(30, bigOnTablet, name: "Page"), window(31, smallOnTablet, name: "Page"),
+        ])
+        check(opdWindowPlaceBeforeRotation(number: 31, title: "Page", live: live, snapshot: snapC).frame == smallOnTablet,
+              "same title, matched by number")
+        check(opdWindowPlaceBeforeRotation(number: 99, title: "Page", live: live, snapshot: snapC) == live,
+              "a new window is not given another window's place")
+        check(opdWindowPlaceBeforeRotation(number: 31, title: "Page", live: live, snapshot: nil) == live, "no snapshot")
+
+        // 3. Without a number: title first, then the largest ordinary window
+        let snapD = OPDWindowSnapshot(screens: before, windows: [
+            window(40, bigOnTablet, layer: 25), window(41, smallOnTablet), window(42, live.frame, name: "Page"),
+        ])
+        check(opdWindowPlaceBeforeRotation(number: nil, title: "Page", live: live, snapshot: snapD).frame == live.frame,
+              "matched by title")
+        check(opdWindowPlaceBeforeRotation(number: nil, title: "", live: live, snapshot: snapD).frame == smallOnTablet,
+              "largest ordinary window")
+
+        // 4. A dialog that was on the tablet is mostly over the external display's new area. Modal panels are on layer 8.
+        let dialog = CGRect(x: 400, y: 100, width: 600, height: 300)
+        let dialogNow = OPDWindowPlace(frame: dialog, screens: after)
+        let snapE = OPDWindowSnapshot(screens: before, windows: [window(50, bigOnTablet), window(51, dialog, layer: 8)])
+        check(!dialogNow.isOnBuiltin, "the new layout alone puts the dialog on the external display")
+        check(opdWindowPlaceBeforeRotation(number: 51, title: "", live: dialogNow, snapshot: snapE).isOnBuiltin,
+              "the dialog belongs to the tablet")
     }
 }

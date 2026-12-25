@@ -456,6 +456,26 @@ static void testMultiDisplayOrientationSync() {
         CHECK(healBoth.shouldApply && healBoth.targetDeg == 0u,
               "heals external display even if macOS flagged it isBuiltin=true");
 
+        // At 2.5x the active mode renders 1344x2016 pixels. The panel is still known by its other modes, also when the
+        // external main display is flagged builtin and listed first.
+        const DisplayPixelSize panelModes[] = {
+            { 2016u, 1344u }, { 2520u, 1680u }, { 3360u, 2240u }, { 1008u, 672u },
+        };
+        const DisplayPixelSize dellModes[] = { { 1920u, 1080u }, { 1600u, 900u }, { 1280u, 720u } };
+        OnlineDisplayInfo scaled[2] = {
+            { 2u, true, true,  false, 0u, 0u,   0u, 0u },
+            { 1u, true, false, false, 0u, 270u, 0u, 0u },
+        };
+        resolveNativeDisplayDims(dellModes, 3u, 1920u, 1080u, 0u, &scaled[0].nativeWidth, &scaled[0].nativeHeight);
+        resolveNativeDisplayDims(panelModes, 4u, 2016u, 1344u, 270u, &scaled[1].nativeWidth, &scaled[1].nativeHeight);
+        CHECK(scaled[0].nativeWidth == 1920u && scaled[0].nativeHeight == 1080u, "external keeps its active size");
+        CHECK(scaled[1].nativeWidth == 1680u && scaled[1].nativeHeight == 2520u, "2.5x panel reports its own size");
+        CHECK(selectBuiltinDisplayId(scaled, 2u, 2u) == 1u, "2.5x panel selected over an external flagged builtin");
+
+        uint32_t bareW = 0u, bareH = 0u;
+        resolveNativeDisplayDims(nullptr, 0u, 2016u, 1344u, 90u, &bareW, &bareH);
+        CHECK(bareW == 1344u && bareH == 2016u, "without a mode list the active size is used");
+
         // Standalone single built-in display
         const OnlineDisplayInfo standalone[1] = {
             { 1u, true, true, false, 0u, 270u, 1680u, 2520u },
