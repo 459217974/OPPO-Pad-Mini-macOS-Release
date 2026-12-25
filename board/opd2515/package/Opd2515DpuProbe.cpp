@@ -31,6 +31,7 @@
 #include "Opd2515DisplayProto.h"
 #include "Opd2515DpuFault.h"
 #include "Opd2515DispGate.h"
+#include "Opd2515DispColdProto.h"
 #include "Opd2515RefreshPolicy.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
@@ -45,6 +46,7 @@ extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" int opd2515_dispcold_save(void);      // Opd2515DispCold.cpp
 extern "C" int opd2515_dispcold_restore(void);
+extern "C" void opd2515_dispcold_no_picture(void);
 extern "C" int opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
 extern "C" void opd2515_dispcold_format(char *buf, uint32_t cap);
 
@@ -95,6 +97,7 @@ int      opd2515_dpu_power_back(void);
 bool     opd2515_dpu_is_cold(void);
 uint32_t opd2515_dpu_frames(uint32_t ms);
 uint32_t opd2515_dpu_cold_fault(void);
+uint32_t opd2515_dpu_wake_miss(void);
 }
 
 static int powerBackLocked(void);   // both further down
@@ -341,6 +344,8 @@ static IOSimpleLock *gVblankSpinLock = nullptr;
 static OpdPanelResult gPanelResult = {0, 0, 0, 0, 0, false, false, "none", 0};
 static bool gPanelAsleep = false; // guarded by gDsiLock
 static bool gWakeOwed = false;    // guarded by gDsiLock: the panel should be on, but the display had no power for its wake
+static bool gRebuilt = false;     // guarded by gDsiLock: the display was built up again, and the panel has not woken since
+static volatile uint32_t gWakeMiss = 0u;   // opd2515_dispcold::Miss of the panel's first wake after that
 static uint32_t gColdFaults = 0u; // guarded by gDsiLock: faults of the display's bank counted when the display last came back
 static volatile uint32_t gCold = 0u;   // the display is off in order, nothing of it needs its rail
 static opd2515_disp::DsiCmdBatch gFpsBatch;
@@ -1361,6 +1366,32 @@ void recordDcs(bool sent, uint32_t bit, const char *stage) {
     else gPanelResult.lastFailure = stage;
 }
 
+// Offsets as in Opd2515DispColdProto.h. For a panel that has just woken, under gDsiLock.
+struct PictureIo {
+    volatile uint8_t *mdss, *dsi;
+    uint32_t rd(uint32_t off) { return off >= opd2515_dispcold::kDsi ? mmioRd32(dsi, off - opd2515_dispcold::kDsi) : mmioRd32(mdss, off); }
+    void wr(uint32_t off, uint32_t v) {
+        if (off >= opd2515_dispcold::kDsi) mmioWr32(dsi, off - opd2515_dispcold::kDsi, v);
+        else mmioWr32(mdss, off, v);
+    }
+    void sleepMs(uint32_t ms) { IOSleep(ms); }
+};
+static_assert(opd2515_dispcold::kFlushPicture == kFlushMask && opd2515_dispcold::kDsiFrameDone == kDsiIrqMdpDone &&
+              opd2515_dispcold::kDsiIntrStatus == kDsiIrqStatus && opd2515_dispcold::kPhys + opd2515_dispcold::kDsi == kDsi0Phys);
+
+// The first wake after a rebuild: do pictures arrive? True when they do not.
+__attribute__((noinline))
+bool wakeMissesLocked(volatile uint8_t *dsi, bool answered) {
+    using namespace opd2515_dispcold;
+    if (!gRebuilt) return false;
+    gRebuilt = false;
+    PictureIo io{gDir.mdss, dsi};
+    const Miss miss = !answered || !io.mdss ? kNoAnswer : pictureMiss(io, 100u);
+    __atomic_store_n(&gWakeMiss, miss, __ATOMIC_RELEASE);
+    if (miss != kNoMiss) sm8845_usbcon_printf("\r\n[dpu] panel woke after a rebuild: %s\r\n", kMissNames[miss]);
+    return miss != kNoMiss;
+}
+
 bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     if (gDsiLock) IOLockLock(gDsiLock);
     gWakeOwed = false;
@@ -1456,9 +1487,11 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         ? opd_idle::panelSleepComplete(gPanelResult.dcsMask, gPanelResult.enterMask, active)
         : gPanelResult.dcsMask == 7u && active == 0;
     if (complete && cleanCycle) gPanelResult.lastFailure = "none";
+    const bool dark = !sleepIn && wakeMissesLocked(dsi, complete);
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (dark) opd2515_dispcold_no_picture();
     if (!sleepIn) kickRefresh();
     return complete;
 }
@@ -1997,7 +2030,10 @@ static void noteFault(void) {
 // flips, so the fault that the last direct picture may still cause is cleared here.
 static bool directOk(opd2515_dpufault::State &s) {
     if (!faultKeep() || __atomic_load_n(&s.mode, __ATOMIC_ACQUIRE) == opd2515_dpufault::kDirect) return true;
-    noteFault();
+    {
+        const MdssUse use;
+        if (use.ok) noteFault();
+    }
     IOLockLock(gCb3Lock);
     const bool ok = opd2515_dpufault::mayShow(s, faultMs());
     IOLockUnlock(gCb3Lock);
@@ -2055,10 +2091,15 @@ void opd2515_dpu_fault_format(char *buf, uint32_t cap) {
 // While the display has no power the picture is only remembered.
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     if (!gDir.live) return false;
-    const bool keep = faultKeep();
-    if (keep) noteFault();  // the picture goes on; a run of faults shows in opd2515_dpu_direct_ok
-    uint32_t fsr = keep ? 0u : mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
-    if (fsr & kFsrFault) {
+    const uint32_t useStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
+    uint32_t fsr = 0u;
+    const auto faulted = [&fsr] {
+        const bool keep = faultKeep();
+        if (keep) noteFault();  // the picture goes on; a run of faults shows in opd2515_dpu_direct_ok
+        fsr = keep ? 0u : mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+        return (fsr & kFsrFault) != 0u;
+    };
+    if (gPicture.flip(gMdss, iova, useStride, faulted, showPicture) == opd2515_dispgate::kFaulted) {
         gDir.faultCount++;
         sm8845_usbcon_printf(
             "\r\n[dpu] DIRECT FAULT on flip #%u: CB%u FSR=0x%08x FAR=0x%08x%08x -> rolling back to CPU copy\r\n",
@@ -2067,8 +2108,6 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
         opd2515_dpu_direct_undo();
         return false;
     }
-    const uint32_t useStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
-    (void)gPicture.flip(gMdss, iova, useStride, showPicture);
     gDir.flipCount++;
     gDir.lastIova = iova;
     gDir.lastStride = useStride;
@@ -2200,6 +2239,10 @@ void opd2515_dpu_set_panel_sleep(int sleep) {
 
 // ---- The display without power (Opd2515DispCold.cpp) ----
 
+static void bankBack(void);
+static void reopenLocked(void);
+static void builtLocked(void);
+
 // Switches it off, only while the panel sleeps and its lanes rest. 0 = off, opd2515_dpu_power_back() is owed. -1..-3: as the store answered,
 // the display is on; -3 also: the panel does not rest. -4: half off, nobody may touch it, power_back is owed. -5: an external display is on.
 // -6: somebody was still inside.
@@ -2225,7 +2268,11 @@ int opd2515_dpu_power_save(void) {
         if (!opd2515_dispgate::isEmpty(gMdss)) rc = -6;
         else rc = opd2515_dpout_is_hw_on() ? -5 : opd2515_dispcold_save();   // a stream could start until the gate was shut
         __atomic_store_n(&gCold, rc == 0 ? 1u : 0u, __ATOMIC_RELEASE);
-        if (rc != 0 && rc != -4) opd2515_dispgate::open(gMdss);
+        if (rc == -3) {   // off for a moment and built up again
+            bankBack();
+            builtLocked();
+        }
+        if (rc != 0 && rc != -4) reopenLocked();
     }
     IOLockUnlock(gDsiLock);
     if (rc != 0 && rc != -4) opd2515_dp_rest_end();
@@ -2262,6 +2309,20 @@ static void bankBack(void) {
     if (n || fsr) sm8845_usbcon_printf("\r\n[dpu] display bank: %u words written again, FSR=0x%08x cleared\r\n", n, fsr);
 }
 
+// A picture and a change of the mappings that came in while the gate was shut were kept out.
+static void reopenLocked(void) {
+    opd2515_dispgate::reopen(gMdss, [] { cbTlbAll(); }, [] {
+        if (gDir.live) gPicture.again(showPicture);   // the newest one, not the stored one
+        else if (gDir.mdss) (void)pipesToPanel(false);
+    });
+}
+
+static void builtLocked(void) {
+    gColdFaults = gPanelFaults.seen + gDir.faultCount;
+    gRebuilt = true;
+    __atomic_store_n(&gWakeMiss, 0u, __ATOMIC_RELEASE);
+}
+
 // Everything as before opd2515_dpu_power_save(), with the lanes at rest; the panel's wake goes on from there as always. Under gDsiLock.
 static int powerBackLocked(void) {
     if (!opd2515_dispgate::isClosed(gMdss)) return 0;
@@ -2273,11 +2334,8 @@ static int powerBackLocked(void) {
         rc = opd2515_dispcold_restore();
     }
     if (rc < 0) return rc;
-    gColdFaults = gPanelFaults.seen + gDir.faultCount;
-    opd2515_dispgate::open(gMdss);
-    cbTlbAll();
-    if (gDir.live) gPicture.again(showPicture);   // the newest one, not the stored one
-    else if (gDir.mdss) (void)pipesToPanel(false);
+    builtLocked();
+    reopenLocked();
     opd2515_dp_rest_end();
     return rc;
 }
@@ -2293,6 +2351,9 @@ int opd2515_dpu_power_back(void) {
     if (wake) (void)runDsiPanelSleep(false, 0);
     return rc;
 }
+
+// opd2515_dispcold::Miss of the panel's first wake after the last rebuild; 0 also before that wake.
+uint32_t opd2515_dpu_wake_miss(void) { return __atomic_load_n(&gWakeMiss, __ATOMIC_ACQUIRE); }
 
 // Pulses of the panel counted by the display in this time; 0 without a picture.
 uint32_t opd2515_dpu_frames(uint32_t ms) {

@@ -29,6 +29,7 @@ bool opd2515_sys_asleep(void);
 int  opd2515_dpu_power_save(void);
 int  opd2515_dpu_power_back(void);
 void opd2515_dpu_set_panel_sleep(int sleep);
+uint32_t opd2515_dpu_wake_miss(void);
 uint32_t opd2515_dpu_frames(uint32_t ms);
 uint32_t opd2515_dpu_cold_fault(void);
 
@@ -40,6 +41,7 @@ int  opd2515_dispcold_save(void);
 int  opd2515_dispcold_restore(void);
 int  opd2515_dispcold_sleep(int deep);
 void opd2515_dispcold_wake(int slept);
+void opd2515_dispcold_no_picture(void);
 int  opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
 void opd2515_dispcold_format(char *buf, uint32_t cap);
 
@@ -84,7 +86,7 @@ struct {
     Verdict verdict;
 } gTest = {0u, 0u, 0u, 0u, 0, {}, kNotRun};
 volatile uint32_t gSleepRc = 1u;   // of the last system sleep; 1 = switch off
-volatile uint32_t gLost;           // the display did not come back after a system sleep
+volatile uint32_t gLost;           // the display or its picture did not come back after a system sleep
 
 volatile uint8_t *mapFor(uint64_t phys, uint32_t size) {
     IODeviceMemory *mem = IODeviceMemory::withRange(phys, size);
@@ -136,6 +138,7 @@ bool testCycle() {
         }
         if (c.litBefore && c.back >= 0) {
             opd2515_dpu_set_panel_sleep(0);
+            c.miss = opd2515_dpu_wake_miss();
             c.frames = opd2515_dpu_frames(200u);
         }
         c.fault = opd2515_dpu_cold_fault();
@@ -150,8 +153,8 @@ void testThread(void *, wait_result_t) {
     for (; gTest.done < gTest.cycles; IOSleep(500)) {
         const bool ok = testCycle();
         const Cycle &c = gTest.last;
-        sm8845_usbcon_printf("\r\n[dpu] cold test %u/%u: %s (save=%d back=%d off=%u us on=%u us frames=%u fsr=0x%x)\r\n", gTest.done + 1u, gTest.cycles,
-                             kVerdicts[gTest.verdict], c.save, c.back, gOffUs, gOnUs, c.frames, c.fault);
+        sm8845_usbcon_printf("\r\n[dpu] cold test %u/%u: %s (save=%d back=%d off=%u us on=%u us frames=%u fsr=0x%x miss=%s)\r\n", gTest.done + 1u, gTest.cycles,
+                             kVerdicts[gTest.verdict], c.save, c.back, gOffUs, gOnUs, c.frames, c.fault, kMissNames[c.miss % kMisses]);
         if (!ok) break;
         gTest.done++;
     }
@@ -159,21 +162,40 @@ void testThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+// One more try, with the panel's state held. True: the panel shows a picture, or it is off and its next wake looks at it again.
+__attribute__((noinline))
+bool againOnce() {
+    const int hold = opd2515_buttons_screen_hold();
+    const bool dark = opd2515_dpu_wake_miss() != kNoMiss;   // the display is on and the panel gets no picture: off and on once more
+    if (dark) {
+        if (hold == 1) opd2515_dpu_set_panel_sleep(1);
+        (void)opd2515_dpu_power_save();
+    }
+    const int back = opd2515_dpu_power_back();
+    if (dark && hold == 1) opd2515_dpu_set_panel_sleep(0);
+    if (hold >= 0) opd2515_buttons_screen_unhold();
+    return back >= 0 && opd2515_dpu_wake_miss() == kNoMiss;
+}
+
 // A tablet that runs without a picture: an orderly restart ends the applications and writes the files, as "Restart" does.
 void lostThread(void *, wait_result_t) {
     for (uint32_t i = 0; i < 3u; ++i) {
         do IOSleep(5000); while (opd2515_sys_asleep());
-        if (opd2515_dpu_power_back() >= 0) {
+        if (againOnce()) {
             __atomic_store_n(&gLost, 0u, __ATOMIC_RELEASE);
             thread_terminate(current_thread());
         }
     }
     sm8845_usbcon_printf("\r\n[dpu] the display did not come back after the sleep, restarting the tablet\r\n");
-    IOLog("OPD2515-DPU: no display after the sleep (%s: %s), restarting\n", gCold.step, gCold.failed);
+    IOLog("OPD2515-DPU: no display after the sleep (%s: %s; %s), restarting\n", gCold.step, gCold.failed, kMissNames[opd2515_dpu_wake_miss() % kMisses]);
     static char why[] = "display lost";
     const int rc = reboot_kernel(0, why);   // comes back only when a shutdown is already under way
     sm8845_usbcon_printf("\r\n[dpu] restart rc=%d\r\n", rc);
     thread_terminate(current_thread());
+}
+
+void startLost() {
+    if (__atomic_exchange_n(&gLost, 1u, __ATOMIC_ACQ_REL) == 0u && !startThread(lostThread)) __atomic_store_n(&gLost, 0u, __ATOMIC_RELEASE);
 }
 
 }  // namespace
@@ -218,8 +240,12 @@ extern "C" int opd2515_dispcold_sleep(int deep) {
 }
 
 extern "C" void opd2515_dispcold_wake(int slept) {
-    if (!owesRebuild(slept) || opd2515_dpu_power_back() >= 0) return;
-    if (__atomic_exchange_n(&gLost, 1u, __ATOMIC_ACQ_REL) == 0u && !startThread(lostThread)) __atomic_store_n(&gLost, 0u, __ATOMIC_RELEASE);
+    if (owesRebuild(slept) && opd2515_dpu_power_back() < 0) startLost();
+}
+
+// The panel woke after a rebuild and gets no picture. A test only reports it.
+extern "C" void opd2515_dispcold_no_picture(void) {
+    if (__atomic_load_n(&gTest.busy, __ATOMIC_ACQUIRE) == 0u) startLost();
 }
 
 // 0 = started, -1 = values out of range, -2 = a test runs or the system sleeps.
@@ -246,6 +272,6 @@ extern "C" __attribute__((noinline)) void opd2515_dispcold_format(char *buf, uin
                            c.first[0], c.first[1], c.first[2], c.first[3]);
     if (m < 0 || static_cast<uint32_t>(n + m) >= cap) return;
     const Cycle &t = gTest.last;
-    (void)snprintf(buf + n + m, cap - static_cast<uint32_t>(n + m), " test=%s %u/%u \"%s\" save=%d back=%d frames=%u fsr=0x%x", gTest.busy ? "running" : "idle",
-                   gTest.done, gTest.cycles, kVerdicts[gTest.verdict], t.save, t.back, t.frames, t.fault);
+    (void)snprintf(buf + n + m, cap - static_cast<uint32_t>(n + m), " test=%s %u/%u \"%s\" save=%d back=%d frames=%u fsr=0x%x miss=\"%s\"", gTest.busy ? "running" : "idle",
+                   gTest.done, gTest.cycles, kVerdicts[gTest.verdict], t.save, t.back, t.frames, t.fault, kMissNames[opd2515_dpu_wake_miss() % kMisses]);
 }

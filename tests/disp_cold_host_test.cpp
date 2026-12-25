@@ -52,7 +52,7 @@ static void flipsAgainstPower() {
     std::thread flips([&] {
         for (uint32_t n = 1; !stop; ++n) {
             newest = n;
-            if (pic.flip(g, n, 6720u, show)) ++shown; else ++kept;
+            if (pic.flip(g, n, 6720u, [&] { if (!power) ++hangs; return false; }, show) == kShown) ++shown; else ++kept;
         }
     });
     for (int round = 0; round < 3000; ++round) {
@@ -77,12 +77,13 @@ static void pictureNotLost() {
     Picture pic = {};
     uint32_t pipe = 0u;
     const auto show = [&](uint32_t iova, uint32_t) { pipe = iova; };
+    const auto fine = [] { return false; };
     pic.again(show);
     CHECK(pipe == 0u);                                  // nothing was ever shown
-    CHECK(pic.flip(g, 0x80000000u, 6720u, show) && pipe == 0x80000000u);
+    CHECK(pic.flip(g, 0x80000000u, 6720u, fine, show) == kShown && pipe == 0x80000000u);
     close(g);
-    CHECK(!pic.flip(g, 0x82000000u, 6720u, show) && pipe == 0x80000000u);
-    CHECK(!pic.flip(g, 0x84000000u, 8192u, show));
+    CHECK(pic.flip(g, 0x82000000u, 6720u, fine, show) == kKept && pipe == 0x80000000u);
+    CHECK(pic.flip(g, 0x84000000u, 8192u, fine, show) == kKept);
     open(g);
     pic.again(show);
     CHECK(pipe == 0x84000000u);
@@ -93,11 +94,47 @@ static void pictureNotLost() {
         order.push_back(iova);
         if (!once) {
             once = true;
-            CHECK(pic.flip(g, 0x86000000u, 6720u, show));
+            CHECK(pic.flip(g, 0x86000000u, 6720u, fine, show) == kShown);
         }
         pipe = iova;                                    // the older one lands last
     });
     CHECK(order.size() == 2u && pipe == 0x86000000u);
+}
+
+// A fault that the switching leaves behind is no picture's fault: nobody asks while the gate is shut.
+static void faultOfTheSwitching() {
+    Gate g = {};
+    Picture pic = {};
+    uint32_t pipe = 0u, asked = 0u;
+    bool fault = false;
+    const auto show = [&](uint32_t iova, uint32_t) { pipe = iova; };
+    const auto faulted = [&] { ++asked; return fault; };
+    CHECK(pic.flip(g, 0x80000000u, 6720u, faulted, show) == kShown && asked == 1u);
+    close(g);
+    fault = true;
+    CHECK(pic.flip(g, 0x82000000u, 6720u, faulted, show) == kKept && asked == 1u);
+    fault = false;                                      // the rebuild clears it before it opens the gate
+    reopen(g, [] {}, [&] { pic.again(show); });
+    CHECK(pipe == 0x82000000u);
+    fault = true;                                       // a picture's own: not shown, and not the one to come back to
+    CHECK(pic.flip(g, 0x84000000u, 6720u, faulted, show) == kFaulted && asked == 2u && pipe == 0x82000000u);
+    pic.again(show);
+    CHECK(pipe == 0x82000000u && isEmpty(g));
+}
+
+// Switching off was refused after the gate was shut: what macOS handed over meanwhile is shown, with the mappings as they are now.
+static void refusedKeepsThePicture() {
+    Gate g = {};
+    Picture pic = {};
+    uint32_t pipe = 0u, order = 0u;
+    const auto show = [&](uint32_t iova, uint32_t) { CHECK(!isClosed(g)); pipe = iova; order = order * 10u + 2u; };
+    const auto fine = [] { return false; };
+    CHECK(pic.flip(g, 0x80000000u, 6720u, fine, show) == kShown);
+    close(g);
+    CHECK(pic.flip(g, 0x82000000u, 6720u, fine, show) == kKept);
+    order = 0u;
+    reopen(g, [&] { CHECK(!isClosed(g)); order = order * 10u + 1u; }, [&] { pic.again(show); });
+    CHECK(pipe == 0x82000000u && order == 12u);
 }
 }  // namespace gate
 
@@ -133,6 +170,7 @@ struct Machine {
     uint32_t noLock = 0u;        // the PHY's PLL does not lock
     uint32_t stuck = 0u;         // this clock does not stop
     uint32_t noGdsc = 0u;        // the domains do not come up
+    uint32_t stuckRcg = 0u;      // this clock source never finishes a switch
 
     static bool mdss(uint32_t o) { return o < kCc; }
     bool domain(uint32_t g) { return (reg[kCc + g] & 1u) == 0u; }
@@ -182,6 +220,7 @@ struct Machine {
         static const uint32_t rcg[] = {kRcgMdp, kRcgAhb, kRcgEsc0, kRcgVsync, kRcgByte0, kRcgPclk0, kRcgOsc, kRcgEsync0};
         for (uint32_t cmd : rcg) {
             if (o < kCc || c != cmd) continue;
+            if (c == stuckRcg) { reg[o] = v | (reg[o] & 1u); return; }
             if ((v & 1u) && !parent(cmd, reg[o + 4u])) { ++badSwitch; reg[o] = v; return; }   // stays pending
             reg[o] = v & ~1u;
             return;
@@ -300,6 +339,42 @@ static void doesNotComeBack() {
     r.same();
 }
 
+// A source whose switch hangs reads the wanted configuration all the same. No attempt may take that for done.
+static void sourceDoesNotSwitch() {
+    for (const bool rail : {false, true}) for (uint32_t cmd : {kRcgByte0, kRcgPclk0, kRcgMdp, kRcgAhb}) {
+        Rig r;
+        CHECK(r.cold.save() == 0);
+        if (rail) r.m.lose(true);
+        r.m.stuckRcg = cmd;
+        for (int i = 0; i < 4; ++i) CHECK(r.cold.restore() == -1 && r.cold.pending == 1u && (r.m.reg[kCc + cmd] & 1u) != 0u);
+        r.m.stuckRcg = 0u;
+        CHECK(r.cold.restore() == 1 && r.cold.pending == 0u);
+        r.same();
+    }
+}
+
+// The link after the panel woke: the picture is taken after `take` ms, a transfer ends every `every` ms, 0: never.
+struct Link {
+    uint32_t take, every, now, intr, others;
+    uint32_t rd(uint32_t o) {
+        if (o == kCtl0 + 0x018u) return now >= take ? 0u : 0x3u;
+        CHECK(o == kDsiIntr);
+        return intr;
+    }
+    void wr(uint32_t o, uint32_t v) {
+        CHECK(o == kDsiIntr && (v & 0x01110101u) == 0x100u && (v & 0x02220202u) == (others & 0x02220202u));   // only its own status, the masks stay
+        intr &= ~(v & 0x01110101u);
+    }
+    void sleepMs(uint32_t ms) { while (ms-- != 0u) if (++now, every != 0u && now % every == 0u) intr |= 0x100u; }
+};
+static void pictures() {
+    const uint32_t masks = 0x02020202u;
+    for (uint32_t every : {1u, 7u, 17u, 34u}) { Link l = {5u, every, 0u, masks | 0x100u, masks}; CHECK(pictureMiss(l, 100u) == kNoMiss); }
+    { Link l = {0u, 0u, 0u, masks | 0x100u, masks}; CHECK(pictureMiss(l, 100u) == kNotSent); }   // an old "ended" does not count
+    { Link l = {1000u, 7u, 0u, masks, masks}; CHECK(pictureMiss(l, 100u) == kNotTaken); }
+    CHECK(sizeof(kMissNames) / sizeof(kMissNames[0]) == kMisses);
+}
+
 static void compareFinds() {
     Rig r;
     CHECK(r.cold.save() == 0 && r.cold.restore() == 1);
@@ -309,20 +384,24 @@ static void compareFinds() {
 }
 
 static void verdicts() {
-    CHECK(judge({0, 1, 1u, 24u, 0u}) == kPassed);
-    CHECK(judge({0, 1, 0u, 0u, 0u}) == kPassed);             // the panel stays off, no frames to count
-    CHECK(judge({0, 1, 1u, 0u, 0u}) == kNoFrames);
-    CHECK(judge({0, 1, 1u, 24u, 2u}) == kFault);
-    CHECK(judge({0, -1, 1u, 0u, 0u}) == kNotBack);
-    CHECK(judge({-4, 1, 1u, 24u, 0u}) == kPutBack && judge({-4, -1, 1u, 0u, 0u}) == kHalfOff && judge({-3, 0, 1u, 24u, 0u}) == kPutBack);
-    for (int rc : {-1, -2, -5, -6, -8}) CHECK(judge({rc, 0, 1u, 24u, 0u}) == kRefused && !owesRebuild(rc));
+    CHECK(judge({0, 1, 1u, 24u, 0u, 0u}) == kPassed);
+    CHECK(judge({0, 1, 0u, 0u, 0u, 0u}) == kPassed);             // the panel stays off, no frames to count
+    for (uint32_t miss = 1u; miss < kMisses; ++miss) CHECK(judge({0, 1, 1u, 24u, 0u, miss}) == kNoPicture);   // the pulse alone proves nothing
+    CHECK(judge({0, 1, 0u, 0u, 0u, kNoAnswer}) == kPassed);
+    CHECK(judge({0, 1, 1u, 0u, 0u, 0u}) == kNoFrames);
+    CHECK(judge({0, 1, 1u, 24u, 2u, 0u}) == kFault);
+    CHECK(judge({0, -1, 1u, 0u, 0u, 0u}) == kNotBack);
+    CHECK(judge({-4, 1, 1u, 24u, 0u, 0u}) == kPutBack && judge({-4, -1, 1u, 0u, 0u, 0u}) == kHalfOff && judge({-3, 0, 1u, 24u, 0u, 0u}) == kPutBack);
+    for (int rc : {-1, -2, -5, -6, -8}) CHECK(judge({rc, 0, 1u, 24u, 0u, 0u}) == kRefused && !owesRebuild(rc));
     CHECK(owesRebuild(0) && !owesRebuild(1));
-    CHECK(sizeof(kVerdicts) / sizeof(kVerdicts[0]) == kFault + 1u);
+    CHECK(sizeof(kVerdicts) / sizeof(kVerdicts[0]) == kNoPicture + 1u);
 }
 
 int main() {
     gate::oneAfterTheOther();
     gate::pictureNotLost();
+    gate::faultOfTheSwitching();
+    gate::refusedKeepsThePicture();
     gate::flipsAgainstPower();
     tables();
     offAndOn(false);
@@ -330,6 +409,8 @@ int main() {
     refused();
     clockDoesNotStop();
     doesNotComeBack();
+    sourceDoesNotSwitch();
+    pictures();
     compareFinds();
     verdicts();
     std::printf("disp_cold_host_test: all passed\n");

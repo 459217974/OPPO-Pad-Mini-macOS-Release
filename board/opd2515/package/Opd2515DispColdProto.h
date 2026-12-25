@@ -142,7 +142,8 @@ template <class Io> struct Cold {
     }
     bool rcgBack(uint32_t cmd, bool mnd) {
         const uint32_t c = kCc + cmd;
-        if (io.rd(c + 4u) == was(c + 4u) && (!mnd || (io.rd(c + 8u) == was(c + 8u) && io.rd(c + 0xcu) == was(c + 0xcu) && io.rd(c + 0x10u) == was(c + 0x10u)))) return true;
+        // While bit 0 is set the source still runs from its old parent, whatever the configuration reads.
+        if (!(io.rd(c) & 1u) && io.rd(c + 4u) == was(c + 4u) && (!mnd || (io.rd(c + 8u) == was(c + 8u) && io.rd(c + 0xcu) == was(c + 0xcu) && io.rd(c + 0x10u) == was(c + 0x10u)))) return true;
         if (mnd) for (uint32_t k = 8u; k <= 0x10u; k += 4u) back(c + k);
         back(c + 4u);
         io.wr(c, io.rd(c) | 1u);
@@ -365,21 +366,42 @@ template <class Io> struct Cold {
     }
 };
 
+// ---- whether a picture reaches the panel ----
+// The frame counter follows the panel's own pulse and says nothing about the link. A flush that was taken and a transfer that ended do: a link
+// that breaks off in the middle of a picture never reports the end. For a panel that is awake; `ms` is the limit of each of the two.
+enum Miss : uint32_t { kNoMiss = 0u, kNoAnswer, kNotTaken, kNotSent, kMisses };   // kNoAnswer: a command of the panel's wake did not go out
+constexpr const char *kMissNames[kMisses] = {"none", "a command did not reach the panel", "the picture was not taken", "no picture was sent"};
+constexpr uint32_t kFlushPicture = 0x3u, kDsiIntrStatus = 0x01110101u, kDsiFrameDone = 1u << 8;   // the last stays set until 1 is written
+template <class Io> Miss pictureMiss(Io &io, uint32_t ms) {
+    for (uint32_t t = 0; (io.rd(kCtl0 + 0x018u) & kFlushPicture) != 0u; ++t) {
+        if (t >= ms) return kNotTaken;
+        io.sleepMs(1);
+    }
+    io.wr(kDsiIntr, (io.rd(kDsiIntr) & ~kDsiIntrStatus) | kDsiFrameDone);
+    for (uint32_t t = 0; (io.rd(kDsiIntr) & kDsiFrameDone) == 0u; ++t) {
+        if (t >= ms) return kNotSent;
+        io.sleepMs(1);
+    }
+    return kNoMiss;
+}
+
 // ---- the test: panel off, display off and on again, panel on, without a system sleep ----
 struct Cycle {
     int save, back;        // results of save() and restore()
     uint32_t litBefore;    // the panel was on, so it goes on again
     uint32_t frames;       // counted at the panel's pulse after that
     uint32_t fault;        // SMMU fault status of the display's bank
+    uint32_t miss;         // Miss, looked at when the panel woke
 };
-enum Verdict : uint32_t { kPassed = 0, kNotRun, kRefused, kPutBack, kHalfOff, kNotBack, kNoFrames, kFault };
-constexpr const char *kVerdicts[] = {"passed", "not run", "refused", "refused half way, put back", "half off", "did not come back", "no frames", "SMMU fault"};
+enum Verdict : uint32_t { kPassed = 0, kNotRun, kRefused, kPutBack, kHalfOff, kNotBack, kNoFrames, kFault, kNoPicture };
+constexpr const char *kVerdicts[] = {"passed", "not run", "refused", "refused half way, put back", "half off", "did not come back", "no frames", "SMMU fault", "no picture on the panel"};
 constexpr Verdict judge(const Cycle &c) {
     if (c.save == -4) return c.back == 1 ? kPutBack : kHalfOff;
     if (c.save == -3) return kPutBack;
     if (c.save != 0) return kRefused;
     if (c.back != 1) return kNotBack;
     if (c.fault != 0u) return kFault;
+    if (c.litBefore && c.miss != kNoMiss) return kNoPicture;
     return c.litBefore && c.frames == 0u ? kNoFrames : kPassed;
 }
 constexpr uint32_t kMaxCycles = 100u, kMinHoldMs = 1u, kMaxHoldMs = 10000u;

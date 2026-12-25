@@ -31,15 +31,22 @@ struct Use {
 
 // The newest picture of the panel. macOS keeps handing over pictures while the display has no power; they are remembered here and the
 // rebuild shows the last one. show() programs one picture into the pipes. No lock: the flip runs on macOS's display thread.
+enum Flip : uint32_t { kShown, kKept, kFaulted };   // kKept: no power, only remembered. kFaulted: neither
 struct Picture {
     volatile uint64_t last;   // stride << 32 | address; 0: none yet
 
-    // A flip: remembered first, so that a rebuild running at the same time cannot end with an older one. False: no power, only remembered.
-    template <class Show> bool flip(Gate &g, uint32_t iova, uint32_t stride, Show show) {
+    // A flip. faulted() tells whether an earlier picture caused a translation fault. It is only asked with the gate open: switching the
+    // power can leave a fault of its own, which the rebuild clears before it opens the gate.
+    // Remembered before it is shown, so that a rebuild running at the same time cannot end with an older one.
+    template <class Faulted, class Show> Flip flip(Gate &g, uint32_t iova, uint32_t stride, Faulted faulted, Show show) {
+        {
+            const Use use(g);
+            if (use.ok && faulted()) return kFaulted;
+        }
         __atomic_store_n(&last, static_cast<uint64_t>(stride) << 32 | iova, __ATOMIC_SEQ_CST);
         const Use use(g);
         if (use.ok) show(iova, stride);
-        return use.ok;
+        return use.ok ? kShown : kKept;
     }
 
     // The rebuild, once the gate is open: until no newer picture came in between.
@@ -50,5 +57,12 @@ struct Picture {
         }
     }
 };
+
+// Every way out of a shut gate, also when the power never went: what was kept out meanwhile is made up for. flushTlb: mappings that changed.
+template <class Flush, class Show> void reopen(Gate &g, Flush flushTlb, Show showNewest) {
+    open(g);
+    flushTlb();
+    showNewest();
+}
 
 }  // namespace opd2515_dispgate
