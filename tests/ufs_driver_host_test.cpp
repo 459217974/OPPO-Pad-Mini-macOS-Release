@@ -8,6 +8,7 @@
 #undef NDEBUG
 #include "ufs_sim_kernel.h"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>

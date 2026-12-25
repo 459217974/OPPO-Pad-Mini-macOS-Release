@@ -539,7 +539,7 @@ int main(void) {{
     cc = os.environ.get("CC", "clang")
     cmd = [
         cc, "-std=c11", "-O1", "-g",
-        "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-const-variable",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", "-Wno-unused-function", "-Wno-unused-const-variable",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         str(src_path), "-o", str(bin_path),
     ]

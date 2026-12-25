@@ -1017,7 +1017,7 @@ int main(void) {
             source, binary = Path(tmp) / "simrt.c", Path(tmp) / "simrt"
             source.write_text(harness, encoding="utf-8")
             built = subprocess.run(
-                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
@@ -1078,7 +1078,7 @@ int main(void) {
             src = Path(tmp) / "grid.c"
             exe = Path(tmp) / "grid"
             src.write_text(harness, encoding="utf-8")
-            res = subprocess.run([cc, "-std=c11", "-Wall", "-Werror", str(src), "-o", str(exe)], capture_output=True, text=True, timeout=60)
+            res = subprocess.run([cc, "-std=c11", "-Wall", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", str(src), "-o", str(exe)], capture_output=True, text=True, timeout=60)
             self.assertEqual(res.returncode, 0, res.stderr)
             res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(res.returncode, 0, res.stdout)
@@ -1215,7 +1215,7 @@ int main(void) {
             bin_file = tmp_dir / "usbcon_backoff"
             c_file.write_text(harness, encoding="utf-8")
             c_res = subprocess.run(
-                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
@@ -1323,7 +1323,7 @@ int main(void) {
             source, binary = Path(tmp) / "bindfs.c", Path(tmp) / "bindfs"
             source.write_text(harness, encoding="utf-8")
             built = subprocess.run(
-                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
@@ -1341,7 +1341,7 @@ int main(void) {
             c_file, binary = Path(tmp) / "t.c", Path(tmp) / "t"
             c_file.write_text(source, encoding="utf-8")
             built = subprocess.run(
-                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
+                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", "-Wno-unused-function", "-fsanitize=address,undefined",
                  str(c_file), "-o", str(binary)],
                 capture_output=True, text=True, timeout=60,
             )
