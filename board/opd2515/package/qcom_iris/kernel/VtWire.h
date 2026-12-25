@@ -708,6 +708,66 @@ private:
     bool good = true;
 };
 
+// What an hvcC says of an HEVC sequence parameter set (the NAL unit, its two header bytes included): 7.3.2.2.1 up to the bit depths.
+struct HevcFormat {
+    uint8_t general[12] = {};   // profile space, tier and profile; compatibility flags; constraint flags; level
+    uint8_t layers = 1, nested = 0, chroma = 1, lumaDepth = 8, chromaDepth = 8;
+};
+inline bool hevcFormat(const uint8_t *sps, uint32_t size, HevcFormat &f) {
+    if (size < 15 || (sps[0] >> 1 & 0x3f) != 33) return false;
+    NalBits b(sps + 2, size - 2);
+    b.bits(4);   // sps_video_parameter_set_id
+    const uint32_t below = b.bits(3);   // sps_max_sub_layers_minus1
+    f.layers = uint8_t(below + 1);
+    f.nested = uint8_t(b.bit());
+    for (uint8_t &v : f.general) v = uint8_t(b.bits(8));
+    uint32_t present = 0;   // profile_tier_level's sub_layer_profile_present_flag and _level_present_flag, two bits a layer
+    if (below) present = b.bits(16);
+    for (uint32_t i = 0; i < below; ++i) {
+        if (present >> (15 - 2 * i) & 1) { b.bits(32); b.bits(32); b.bits(24); }
+        if (present >> (14 - 2 * i) & 1) b.bits(8);
+    }
+    b.ue();   // sps_seq_parameter_set_id
+    const uint32_t format = b.ue();   // chroma_format_idc
+    if (format == 3) b.bit();   // separate_colour_plane_flag
+    b.ue(); b.ue();   // the size
+    if (b.bit()) { b.ue(); b.ue(); b.ue(); b.ue(); }   // conformance_window_flag
+    const uint32_t luma = b.ue(), chroma = b.ue();
+    if (!b.ok() || format > 3 || luma > 8 || chroma > 8) return false;
+    f.chroma = uint8_t(format);
+    f.lumaDepth = uint8_t(8 + luma);
+    f.chromaDepth = uint8_t(8 + chroma);
+    return true;
+}
+
+// The hvcC (ISO/IEC 14496-15, 8.3.3.1) of one VPS, SPS and PPS (NAL units without start codes), 4-byte NAL lengths; 0 when it does not
+// fit or the SPS cannot be read. The general fields are the SPS's without its emulation prevention bytes, which nearly every SPS has
+// among them (the constraint flags are mostly zeros) and which would shift the flags and the level after them.
+inline uint32_t hevcConfigurationRecord(const uint8_t *vps, uint32_t vpsSize, const uint8_t *sps, uint32_t spsSize, const uint8_t *pps, uint32_t ppsSize,
+                                        uint8_t *out, uint32_t capacity) {
+    HevcFormat f;
+    if (!vpsSize || !ppsSize || uint64_t(23) + 15 + vpsSize + spsSize + ppsSize > capacity || !hevcFormat(sps, spsSize, f)) return 0;
+    uint32_t at = 0;
+    out[at++] = 1;
+    memcpy(out + at, f.general, 12); at += 12;
+    out[at++] = 0xf0; out[at++] = 0x00;   // min_spatial_segmentation_idc 0
+    out[at++] = 0xfc;                     // parallelismType 0
+    out[at++] = uint8_t(0xfc | f.chroma);
+    out[at++] = uint8_t(0xf8 | (f.lumaDepth - 8));
+    out[at++] = uint8_t(0xf8 | (f.chromaDepth - 8));
+    out[at++] = 0; out[at++] = 0;         // avgFrameRate 0
+    out[at++] = uint8_t(f.layers << 3 | f.nested << 2 | 3);   // constantFrameRate 0
+    out[at++] = 3;
+    const struct { uint8_t type; const uint8_t *nal; uint32_t size; } arrays[3] = {{32, vps, vpsSize}, {33, sps, spsSize}, {34, pps, ppsSize}};
+    for (const auto &a : arrays) {
+        out[at++] = uint8_t(0x80 | a.type);
+        out[at++] = 0; out[at++] = 1;
+        out[at++] = uint8_t(a.size >> 8); out[at++] = uint8_t(a.size);
+        memcpy(out + at, a.nal, a.size); at += a.size;
+    }
+    return at;
+}
+
 // Whether an H.264 sequence parameter set (the NAL unit, its header byte included) says that every picture is a whole frame
 // (frame_mbs_only_flag, 7.3.2.1.1): false for one that allows fields or MBAFF, `known` false for one that cannot be read.
 inline bool avcFrameMbsOnly(const uint8_t *sps, uint32_t size, bool &known) {

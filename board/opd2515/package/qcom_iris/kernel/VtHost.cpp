@@ -2003,29 +2003,7 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) 
         memcpy(out + at, s->pps, s->ppsSize); at += s->ppsSize;
         return at;
     }
-    // hvcC: the general profile, tier, level and their flags straight from the SPS's profile_tier_level (bytes 3-14 after the
-    // two-byte NAL header and the byte of IDs), 4:2:0 8-bit, 4-byte NAL lengths, then the VPS, SPS and PPS arrays.
-    if (s->spsSize < 15 || !s->vpsSize || !s->ppsSize || 23 + 15 + s->vpsSize + s->spsSize + s->ppsSize > capacity) return 0;
-    uint32_t at = 0;
-    out[at++] = 1;
-    memcpy(out + at, s->sps + 3, 12); at += 12;   // profile space/tier/idc, compatibility flags, constraint flags, level
-    out[at++] = 0xf0; out[at++] = 0x00;            // min_spatial_segmentation_idc 0
-    out[at++] = 0xfc;                              // parallelismType 0
-    out[at++] = 0xfd;                              // chroma_format_idc 1
-    out[at++] = 0xf8;                              // bit_depth_luma 8
-    out[at++] = 0xf8;                              // bit_depth_chroma 8
-    out[at++] = 0; out[at++] = 0;                  // avgFrameRate 0
-    out[at++] = 0x0f;                              // constantFrameRate 0, numTemporalLayers 1, temporalIdNested 1, length 4
-    out[at++] = 3;
-    const struct { uint8_t type; const uint8_t *nal; uint32_t size; } arrays[3] = {
-        {32, s->vps, s->vpsSize}, {33, s->sps, s->spsSize}, {34, s->pps, s->ppsSize}};
-    for (const auto &a : arrays) {
-        out[at++] = uint8_t(0x80 | a.type);
-        out[at++] = 0; out[at++] = 1;
-        out[at++] = uint8_t(a.size >> 8); out[at++] = uint8_t(a.size);
-        memcpy(out + at, a.nal, a.size); at += a.size;
-    }
-    return at;
+    return hevcConfigurationRecord(s->vps, s->vpsSize, s->sps, s->spsSize, s->pps, s->ppsSize, out, capacity);
 }
 
 // The colours a coded stream's format description names besides its parameter sets: `colour`, a CidSignalColor.

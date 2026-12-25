@@ -431,6 +431,66 @@ static void testVtWireBplistAndEncoderProps() {
     }
 }
 
+static std::vector<uint8_t> hex(const char *h) {
+    std::vector<uint8_t> out;
+    for (; *h; h += 2) {
+        unsigned v = 0;
+        assert(std::sscanf(h, "%2x", &v) == 1);
+        out.push_back(uint8_t(v));
+    }
+    return out;
+}
+
+// The hvcC made of an encoder's parameter sets, against the one ffmpeg 9.1 writes into an mp4 for the same stream of x265's: Main 10
+// (HDR10, 1920x1080p60), Main, and Main 10 in the high tier with three temporal layers. ffmpeg leaves array_completeness 0, because
+// x265 repeats the sets in the stream, and adds an array for the SEI: both apart from what is compared.
+static void testHvcC() {
+    using namespace vtwire;
+    const struct { const char *record; uint8_t profile, depth, level; } cases[] = {
+        {"0102200000009000000000007bf000fcfdfafa00000f04a00001001840010c01ffff02200000030090000003000003007b959809a10001002f"
+         "42010102200000030090000003000003007ba003c08010e4d96566924caf016a12201208000003000800000301e040a2000100074401c172b46240"
+         "27000200094e01900403e8019080001e4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180", 2, 10, 123},
+        {"0101600000009000000000007bf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003007b959809a10001002d"
+         "42010101600000030090000003000003007ba003c08010e596566924caf016a020202080000003008000001e04a2000100074401c172b46240", 1, 8, 123},
+        {"01222000000090000000000096f000fcfdfafa00001b03a00001001e40010c04ffff22200000030090000003000003009600009594aca5650240"
+         "a1000100314201042220000003009000000300000300960000a00280802d13659594aca565924caf016808000003000800000300f040"
+         "a2000100074401c172b46240", 0x22, 10, 150},
+    };
+    for (const auto &c : cases) {
+        const std::vector<uint8_t> want = hex(c.record);
+        std::vector<uint8_t> nal[3];
+        size_t at = 23;
+        for (auto &n : nal) {
+            const size_t size = size_t(want[at + 3]) << 8 | want[at + 4];
+            n.assign(want.begin() + long(at + 5), want.begin() + long(at + 5 + size));
+            at += 5 + size;
+        }
+        uint8_t got[512];
+        const uint32_t size = hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()),
+                                                      nal[2].data(), uint32_t(nal[2].size()), got, sizeof got);
+        assert(size == at);
+        assert(got[1] == c.profile && got[12] == c.level && (got[17] & 7) + 8 == c.depth && (got[18] & 7) + 8 == c.depth);
+        for (size_t i = 0, array = 23; i < at; ++i) {
+            if (i == 22) { assert(got[i] == 3); continue; }   // VPS, SPS and PPS
+            if (i == array) {
+                assert(got[i] == (want[i] | 0x80));
+                array += 5 + (size_t(want[i + 3]) << 8 | want[i + 4]);
+            } else assert(got[i] == want[i]);
+        }
+        assert(!hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()), nal[2].data(),
+                                        uint32_t(nal[2].size()), got, size - 1));
+        for (size_t n = 0; n < 30; ++n) {   // cut off: no read outside, no record
+            const std::vector<uint8_t> part(nal[1].begin(), nal[1].begin() + long(n));
+            HevcFormat f;
+            assert(!hevcFormat(part.data(), uint32_t(n), f) || n > 20);
+        }
+    }
+    // A chroma format that is one only in its low byte: 257, Exp-Golomb 00000000100000010, after sps_seq_parameter_set_id 0.
+    std::vector<uint8_t> odd = {0x42, 1, 1, 1, 0x60, 0, 0, 1, 0, 1, 0, 1, 0, 1, 93, 0x80, 0x40, 0x9f, 0xff, 0xff};
+    HevcFormat f;
+    assert(!hevcFormat(odd.data(), uint32_t(odd.size()), f));
+}
+
 // The frame rate an encoder's rate control is told. The times are CMTimes as CoreMedia defines them (value / timescale seconds);
 // the rates expected are the clips' own.
 static void testEncoderFrameRate() {
@@ -685,6 +745,7 @@ static void testSurfaceAttributes() {
 }
 
 int main() {
+    testHvcC();
     testSurfaceAttributes();
     testEncodeGate();
     testCbFaultRecord();
