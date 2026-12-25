@@ -1839,6 +1839,8 @@ struct AudioPipeState {
 AudioPipeState gAud;
 // Requests that the DSP never answered, and closes and unmaps that it refused, since boot.
 volatile uint32_t gArUnconfirmed = 0u;
+opd2515_rproc::SoundWatch gSound = {}; // rproc thread only
+volatile uint32_t gSoundWhy = 0u;      // while the sound has stopped: 1 = the DSP answers, only the sound path is dead, 2 = no answer
 void arUnconfirmed() { __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL); }
 
 // A6.2 Independent DisplayPort Audio (DISPLAY_PORT-RX-0) state on ADSP AudioReach
@@ -2529,11 +2531,8 @@ uint32_t gWpssStops = 0u;
 uint64_t gWpssStopTime = 0ULL; // mach_continuous_time: a resume follows a system sleep, and that time counts too
 
 __attribute__((noinline))
-void reportAudioResumeFailure() {
+void printAdspLink() {
     const EdgeState &e = gEdges[OPD_EDGE_ADSP];
-    sm8845_usbcon_printf("[rproc] ERROR: audio resume FAILED, the ADSP refused or missed a request and the speakers may stay silent (sent=%llu done=%llu errs=%llu)\r\n",
-                         (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
-                         (unsigned long long)gAud.writeErrs);
     if (gWpssStops) {
         uint64_t agoNs = 0ULL;
         absolutetime_to_nanoseconds(mach_continuous_time() - gWpssStopTime, &agoNs);
@@ -2547,6 +2546,14 @@ void reportAudioResumeFailure() {
     sm8845_usbcon_printf("[rproc]   ADSP glink tx(h=%u t=%u) rx(h=%u t=%u) txMsg=%u rxMsg=%u broken=%u\r\n",
                          index(e.glink.tx.head), index(e.glink.tx.tail), index(e.glink.rx.head), index(e.glink.rx.tail),
                          e.glink.tx_messages, e.glink.rx_messages, e.glink.broken);
+}
+
+__attribute__((noinline))
+void reportAudioResumeFailure() {
+    sm8845_usbcon_printf("[rproc] ERROR: audio resume FAILED, the ADSP refused or missed a request and the speakers may stay silent (sent=%llu done=%llu errs=%llu)\r\n",
+                         (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
+                         (unsigned long long)gAud.writeErrs);
+    printAdspLink();
 }
 
 void runAudioResume() {
@@ -2676,6 +2683,7 @@ void runAudioStatus() {
         (unsigned long long)__atomic_load_n(&gAud.sinkFrames, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED),
         wr - rd, __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE));
+    sm8845_usbcon_printf("[rproc] audio: stops=%u why=%u unconfirmed=%u\r\n", gSound.stops, gSoundWhy, gArUnconfirmed);
 }
 
 // ---- A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) Graph Lifecycle on ADSP (no PRM clocks!) ----
@@ -3260,6 +3268,64 @@ void runGprProbe() {
     waitUntil(1500, [] { return gSpfProbe.answers > 0; });
     sm8845_usbcon_printf("[rproc] AudioReach SPF summary: up=%u state=%u ans=%u err=%u status=0x%x\r\n",
                          gGprUp ? 1u : 0u, gSpfProbe.state, gSpfProbe.answers, gSpfProbe.errors, gSpfProbe.last_status);
+}
+
+// ---- Why the sound stopped (rules in Opd2515RprocProto.h). Records only, repairs nothing. ----
+constexpr uint32_t kSoundReports = 8u;        // since boot; later ones are only counted
+
+// One question to the DSP's audio manager, which it answers whatever the graphs do.
+__attribute__((noinline))
+bool soundDspAnswers() {
+    if (!gGprChan || !gGprUp) return false;
+    uint8_t pkt[GPR_HEADER_BYTES];
+    gpr_spf_init(&gSpfProbe, 0x2001u, 1u);
+    const uint32_t n = gpr_spf_next(&gSpfProbe, pkt);
+    if (!n) return false;
+    bool ok = opd2515_glink_send(gGprChan, pkt, n) == 0;
+    if (ok) {
+        pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
+        ok = waitUntil(1000, [] { return gSpfProbe.answers + gSpfProbe.errors > 0u; });
+    }
+    if (!ok) (void)gpr_spf_timeout(&gSpfProbe);
+    return ok;
+}
+
+__attribute__((noinline))
+void soundStopped() {
+    if (gSound.stops > kSoundReports) return;
+    const uint32_t out = gAud.inFlight;
+    const bool answers = soundDspAnswers();
+    const uint32_t fsr = opd2515_adsp_get_cb7_fsr();
+    __atomic_store_n(&gSoundWhy, answers ? 1u : 2u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("\r\n[rproc] SOUND STOPPED #%u: %u blocks out, sent=%llu done=%llu errs=%llu; DSP %s, reads=%u sends=%u, smmu fsr=0x%x\r\n",
+                         gSound.stops, out, (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
+                         (unsigned long long)gAud.writeErrs, answers ? "answers" : "does NOT answer", gSound.dspReads ? 1u : 0u,
+                         gSound.dspSends ? 1u : 0u, fsr);
+    printAdspLink();
+    IOLog("opd2515 sound: stopped #%u, out %u, dsp answers %u reads %u sends %u, fsr 0x%x\n", gSound.stops, out, answers ? 1u : 0u,
+          gSound.dspReads ? 1u : 0u, gSound.dspSends ? 1u : 0u, fsr);
+}
+
+// Worker thread only.
+__attribute__((noinline))
+void soundWatchTick() {
+    using opd2515_rproc::SoundWatch;
+    const QcomGlink &g = gEdges[OPD_EDGE_ADSP].glink;
+    const bool running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u && gAud.playStarted;
+    const uint32_t read = (running && g.tx.tail) ? mmioRd32(reinterpret_cast<volatile uint8_t *>(g.tx.tail), 0u) : 0u;
+    const SoundWatch::Event ev = gSound.step(rprocNowMs(), running, gAud.writesDone, gAud.inFlight, read, g.rx_messages);
+    if (ev == SoundWatch::kStopped) {
+        soundStopped();
+    } else if (!gSound.stopped && gSoundWhy != 0u) {
+        __atomic_store_n(&gSoundWhy, 0u, __ATOMIC_RELEASE);
+        if (ev == SoundWatch::kBack) sm8845_usbcon_printf("[rproc] sound goes on\r\n");
+    }
+}
+
+__attribute__((noinline))
+void audioTick() {
+    if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) audioPumpTick();
+    soundWatchTick();
 }
 
 // ---- Strictly Read-Only TFA98xx / I2C20 / MI2S1 Survey + Safe Interactive I2C20 Tool (`rproc tfa ...`) ----
@@ -3894,9 +3960,7 @@ void rprocThread(void *, wait_result_t) {
         default: break;
         }
 
-        if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
-            audioPumpTick();
-        }
+        audioTick();
         dpAudioTick();
 
         bool hasQueuedCmd = false;
@@ -3915,9 +3979,7 @@ void rprocThread(void *, wait_result_t) {
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
-        if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
-            audioPumpTick();
-        }
+        audioTick();
         dpAudioTick();
     }
 }
@@ -4807,6 +4869,8 @@ extern "C" void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glin
     if (out_aud_overruns)    *out_aud_overruns    = __atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED);
     if (out_glink_dropped)   *out_glink_dropped   = adsp.glink.dropped;
 }
+
+extern "C" uint32_t opd2515_adsp_sound_why(void) { return __atomic_load_n(&gSoundWhy, __ATOMIC_ACQUIRE); }
 
 extern "C" void opd2515_rproc_dp_audio_allow(int allow) {
     if (allow) {

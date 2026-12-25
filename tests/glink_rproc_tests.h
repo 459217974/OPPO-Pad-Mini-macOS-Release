@@ -449,6 +449,49 @@ static int run_all() {
     check(!opd2515_rproc::maySoundMemoryGo(0u, true, true, true) && !opd2515_rproc::maySoundMemoryGo(0u, true, false, true),
           "sound memory: stays while the microphone or DisplayPort uses it");
 
+    // Sound that stops.
+    {
+        using opd2515_rproc::SoundWatch;
+        struct Dsp {
+            SoundWatch w = {};
+            uint64_t now = 1000u, done = 0u, stoppedAt = 0u;
+            uint32_t out = 4u, rd = 0u, sent = 0u, stopped = 0u, back = 0u;
+            bool running = true, reads = true, sends = true;
+            void run(uint32_t ms, bool plays) {
+                for (uint32_t t = 0; t < ms; t += 5u) {
+                    now += 5u;
+                    if (plays && t % 10u == 0u) done++;
+                    if (reads) rd = (rd + 72u) % 16384u;
+                    if (sends) sent++;
+                    const SoundWatch::Event e = w.step(now, running, done, out, rd, sent);
+                    if (e == SoundWatch::kStopped) { stopped++; stoppedAt = now; }
+                    if (e == SoundWatch::kBack) back++;
+                }
+            }
+        };
+        Dsp d;
+        d.run(60000u, true);
+        d.out = 0u; d.run(10000u, false);                       // nothing to play
+        d.out = 4u; d.running = false; d.run(10000u, false);    // the graphs rest
+        d.running = true; d.run(1500u, false);                  // late, not dead
+        d.run(1000u, true);
+        d.now += 3600000u; d.run(1900u, false);                 // a system sleep
+        d.run(1000u, true);
+        check(d.stopped == 0u && d.w.stops == 0u, "sound watch: nothing to report in normal use");
+        uint64_t last = d.now;
+        d.reads = d.sends = false;
+        d.run(60000u, false);
+        check(d.stopped == 1u && d.stoppedAt - last >= 1990u && d.stoppedAt - last <= 2010u, "sound watch: noticed after 2 s, told once");
+        check(!d.w.dspReads && !d.w.dspSends, "sound watch: a DSP that neither reads nor sends");
+        d.reads = d.sends = true;
+        d.run(1000u, true);
+        check(d.back == 1u && !d.w.stopped, "sound watch: sound that goes on");
+        d.run(3000u, false);
+        check(d.stopped == 2u && d.w.dspReads && d.w.dspSends, "sound watch: a DSP that lives on without sound");
+        d.running = false; d.run(100u, false);
+        check(!d.w.stopped && d.back == 1u, "sound watch: a stop of the graphs ends it");
+    }
+
     return fails;
 }
 

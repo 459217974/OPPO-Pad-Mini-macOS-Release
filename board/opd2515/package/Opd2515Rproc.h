@@ -94,6 +94,9 @@ void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glink_broken,
                              uint64_t *out_aud_done, uint64_t *out_aud_last_done_ms,
                              uint64_t *out_aud_overruns, uint32_t *out_glink_dropped);
 
+// 0 = sound comes through, 1 = the DSP answers and only the sound path is dead, 2 = the DSP does not answer
+uint32_t opd2515_adsp_sound_why(void);
+
 // A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) bridge on ADSP AudioReach
 void opd2515_rproc_dp_audio_allow(int allow);
 void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *out_sent, uint64_t *out_done, uint64_t *out_errs);

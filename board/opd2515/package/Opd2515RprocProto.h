@@ -168,6 +168,49 @@ static inline bool isSensorStalled(bool accelActive,
     return age >= threshMs;
 }
 
+// Sound goes to the ADSP in blocks of 10 ms, four at a time, silence included, and each one comes back when it has been played.
+// When blocks are out and none comes back for two seconds, the sound has stopped for good.
+struct SoundWatch {
+    static constexpr uint32_t kQuietMs = 2000u;
+    static constexpr uint32_t kGapMs   = 500u;   // nobody looked for longer than this (system sleep, a long command): not counted
+    enum Event : uint8_t { kNone = 0u, kStopped = 1u, kBack = 2u };
+
+    uint64_t lastMs;
+    uint64_t done;
+    uint32_t quietMs;
+    uint32_t readThen, sentThen;
+    uint32_t stops;
+    bool     stopped;
+    bool     dspReads, dspSends;   // in the second half of the quiet time, when `stopped` was set
+
+    // running: the graphs play. doneNow: blocks that came back, ever. out: blocks at the DSP. dspRead: where the DSP reads in our
+    // message queue. dspSent: messages from the DSP, for all services.
+    Event step(uint64_t nowMs, bool running, uint64_t doneNow, uint32_t out, uint32_t dspRead, uint32_t dspSent) {
+        const uint64_t past = nowMs > lastMs ? nowMs - lastMs : 0u;
+        const uint32_t gap = (lastMs == 0u || past > kGapMs) ? 0u : static_cast<uint32_t>(past);
+        lastMs = nowMs;
+        const bool back = stopped && doneNow != done;
+        if (doneNow != done || !running || out == 0u) {
+            if (doneNow != done || !running) stopped = false;
+            done = doneNow;
+            quietMs = 0u;
+            return back ? kBack : kNone;
+        }
+        if (stopped) return kNone;
+        if (quietMs < kQuietMs / 2u) {
+            readThen = dspRead;
+            sentThen = dspSent;
+        }
+        quietMs += gap;
+        if (quietMs < kQuietMs) return kNone;
+        dspReads = dspRead != readThen;
+        dspSends = dspSent != sentThen;
+        stopped = true;
+        ++stops;
+        return kStopped;
+    }
+};
+
 // The memory of the sound blocks may be taken away from the DSP only when it has confirmed the end of everything that uses it.
 // A DSP that touches it later faults, and that brings the whole SoC down (L-19). No answer, or a no, counts as "still in use".
 static inline bool maySoundMemoryGo(uint32_t unconfirmed, bool linkUp, bool mapped, bool othersUseIt) {

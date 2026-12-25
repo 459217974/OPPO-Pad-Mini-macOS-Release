@@ -427,6 +427,9 @@ static void sampleAudio(void *, Opd2515SubsysEntryV1 *e) {
         e->health = OPD_SUBSYS_HEALTH_FAULT;
         snprintf(e->summary, sizeof(e->summary), "ADSP GLINK 异常 · drop=%u · overrun=%llu",
                  glinkDrop, (unsigned long long)overruns);
+    } else if (stalled && opd2515_adsp_sound_why() == 2u) {
+        e->health = OPD_SUBSYS_HEALTH_FAULT;
+        snprintf(e->summary, sizeof(e->summary), "ADSP 无应答 %llus · 重启平板后恢复声音", (unsigned long long)(stallMs / 1000ULL));
     } else if (stalled) {
         e->health = OPD_SUBSYS_HEALTH_WARN;
         snprintf(e->summary, sizeof(e->summary), "ADSP 音频停流 %llus · inflight=%u · overrun=%llu",
