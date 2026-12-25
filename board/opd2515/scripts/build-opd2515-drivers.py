@@ -2298,7 +2298,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 
 # 3. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe)
 keystore_probe = KITS / 'KeyStoreProbe.cpp'
-compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o')
+compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o', ('-I', str(KITS)))
 # Build a private copy of AppleKeyStoreState 309cf58, as for NativeLegacyDisplay.
 # Drop this backport once the OPD2515 pin includes UniXNU/AppleKeyStoreState#4.
 keyevents_original = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
@@ -2318,6 +2318,9 @@ config_case = """        case 31: // aks_get_configuration
             break;
         case opd2515_grace::kSelSetConfiguration: // aks_set_configuration
         case opd2515_grace::kSelGraceTake: case opd2515_grace::kSelGraceAnswer: case opd2515_grace::kSelGraceRestore:
+        case opd2515_grace::kSelGraceTakeAny:
+        case opd2515_grace::kSelLock: case opd2515_grace::kSelLockNow: // aks_lock_device
+        case opd2515_grace::kSelUnlock: case opd2515_grace::kSelUnlockBag: // aks_unlock_device, aks_unlock_bag
             rc = opd2515_grace_external_method(selector, args);
             break;
 """
@@ -2330,6 +2333,20 @@ fv_case = '        ' + ' '.join(f'case {n}:' for n in fv_selectors) + """
             rc = opd2515_fv_external_method(selector, args);
             break;
 """
+# 8, 9, 12 and 32 go to Opd2515KeyStoreGrace, and 7, 17 and 35 ask it whether the session is locked.
+lock_backports = (
+    ('case 5: case 9: case 12: case 13:', 'case 5: case 13:'),
+    ('args->scalarOutput[0] = kUnlockedSinceBoot;',
+     'args->scalarOutput[0] = kUnlockedSinceBoot | (opd2515_lock_reported(args) ? 1 : 0);'),
+    ('native_aks_encode_state(der, sizeof der, native_aks_lock_state())',
+     'native_aks_encode_state(der, sizeof der, opd2515_lock_reported(args) ? 1 : native_aks_lock_state())'),
+    ('{"ss", kStateFlags}', '{"ss", kStateFlags | (lockState == 1 ? 1u : 0u)}'),
+)
+require(all(keyevents_text.count(old) == 1 for old, _ in lock_backports)
+        and not re.search(r'case (8|32):', keyevents_text),
+        'AppleKeyStoreState dispatch changed: recheck the OPD2515 lock state backport')
+for old, new in lock_backports:
+    keyevents_text = keyevents_text.replace(old, new)
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + fv_case + state_labels)
@@ -3497,6 +3514,7 @@ sources = [
     KITS / 'Opd2515KeyStoreGrace.h',
     KITS / 'Opd2515KeyStoreGraceProto.h',
     KITS / 'Opd2515KeyStoreGraceService.h',
+    KITS / 'Opd2515KeyStoreLock.h',
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
     KITS / 'Opd2515BatteryPack.h',

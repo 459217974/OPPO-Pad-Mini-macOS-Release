@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // "Require password after display is turned off": opd-unlockd checks the password for the kernel and keeps the value.
+// It also checks the password that unlocks a locked session; nothing is stored for that.
 // Opd2515KeyStoreGrace.h describes the kernel side. Everything here but start() also runs in the host tests.
 //
 // screen_lock_delay (0600 root:wheel) has a header line and one line "uid UUID seconds" per account. The UUID keeps a
@@ -94,18 +95,20 @@ struct Ops {
     std::function<bool(uint32_t uid, uint32_t seconds)> restore;
 };
 
-enum class Outcome { changed, wrongPassword, unchecked, notSaved, tooLate };
+enum class Outcome { changed, unlocked, wrongPassword, unchecked, notSaved, tooLate };
 
 // The value is on disk before the kernel uses it. If the kernel does not take the answer, the file goes back to what the
 // kernel has.
 inline Outcome handle(const opd2515_grace::GraceRequest &r, const Ops &ops) {
     using namespace opd2515_grace;
-    const Check check = r.passwordLength == 0 || r.passwordLength > kGraceMaxPassword || r.uid == 0
+    const bool known = r.kind == kGraceChange || r.kind == kGraceUnlock;
+    const Check check = !known || r.passwordLength == 0 || r.passwordLength > kGraceMaxPassword || r.uid == 0
                             ? Check::unknown : ops.check(r.uid, r.password, r.passwordLength);
     if (check != Check::right) {
         (void)ops.answer(r.id, check == Check::wrong ? kGraceWrong : kGraceUnverified);
         return check == Check::wrong ? Outcome::wrongPassword : Outcome::unchecked;
     }
+    if (r.kind == kGraceUnlock) return ops.answer(r.id, kGraceVerified) == 0 ? Outcome::unlocked : Outcome::tooLate;
     const std::string uuid = ops.uuid(r.uid);
     const Entries before = ops.load();
     if (!isUuid(uuid) || !ops.save(with(before, {r.uid, uuid, r.seconds}))) {
@@ -115,6 +118,12 @@ inline Outcome handle(const opd2515_grace::GraceRequest &r, const Ops &ops) {
     if (ops.answer(r.id, kGraceVerified) == 0) return Outcome::changed;
     (void)ops.save(before);
     return Outcome::tooLate;
+}
+
+// A kernel without locked sessions does not know the selector for all requests, and still hands out changes.
+inline uint32_t nextTakeSelector(uint32_t selector, int32_t error, int32_t unsupported) {
+    using namespace opd2515_grace;
+    return selector == kSelGraceTakeAny && error == unsupported ? kSelGraceTake : 0;
 }
 
 inline size_t restoreAll(const Ops &ops) {

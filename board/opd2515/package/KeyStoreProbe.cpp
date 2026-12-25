@@ -11,6 +11,7 @@
 #include <mach/kmod.h>
 
 #include "Opd2515AccountCredential.h"
+#include "Opd2515KeyStoreGraceService.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
@@ -136,6 +137,7 @@ void native_keystore_probe(void) {
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
     opd2515_fv_publish();
+    opd2515_lock_publish();
     IOLog("OPD2515-AKS: AppleKeyStore registered (aks=1, lock_state=%u)\n", native_aks_lock_state());
 }
 }

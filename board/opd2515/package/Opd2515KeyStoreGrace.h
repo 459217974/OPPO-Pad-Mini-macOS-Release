@@ -14,6 +14,7 @@
 
 #include "Opd2515FvCredential.h"
 #include "Opd2515KeyStoreGraceProto.h"
+#include "Opd2515KeyStoreLock.h"
 
 namespace opd2515_grace {
 
@@ -100,61 +101,72 @@ struct GraceTable {
     }
 };
 
-// One change at a time on its way to opd-unlockd and back. The caller serializes all calls.
+// One change or unlock at a time on its way to opd-unlockd and back. The caller serializes all calls.
+// `now` is in seconds.
 struct GraceBoard {
     enum State : uint32_t { kIdle, kPosted, kTaken, kDone };
     State state;
     int32_t result;       // valid in kDone
     uint64_t lastId;
     GraceRequest request;
+    uint64_t lockId;      // LockTable::lockId when an unlock was posted
     GraceTable table;
-    opd2515_sec::FvLimiter limiter;
+    LockTable lock;
+    opd2515_sec::FvLimiter limiter;        // changes
+    opd2515_sec::FvLimiter unlockLimiter;  // unlocks; wrong passwords in System Settings do not get in their way
 
     static void account(uint32_t uid, uint8_t out[16]) {
         __builtin_memset(out, 0, 16);
         opd2515_sec::storeLe32(out, uid);
     }
 
-    int32_t allowed(uint32_t uid, uint64_t now) {
-        uint8_t key[16];
-        account(uid, key);
-        return limiter.remaining(key, now) ? kNotReady : kOk;
-    }
+    opd2515_sec::FvLimiter &limiterFor(uint32_t kind) { return kind == kGraceUnlock ? unlockLimiter : limiter; }
 
     // The board must be idle.
-    int32_t post(uint32_t uid, uint32_t seconds, const Bytes &password, uint64_t now) {
+    int32_t post(uint32_t kind, uint32_t uid, uint32_t seconds, const Bytes &password, uint64_t now) {
         if (state != kIdle || !uid || seconds > kGraceNever) return kBadArgument;
         if (!opd2515_sec::isPassword(password) || password.size > kGraceMaxPassword) return kDenied;
-        if (const int32_t rc = allowed(uid, now)) return rc;
+        uint8_t key[16];
+        account(uid, key);
+        if (limiterFor(kind).remaining(key, now)) return kNotReady;
         request.id = ++lastId;
         request.uid = uid;
         request.seconds = seconds;
         request.passwordLength = static_cast<uint32_t>(password.size);
+        request.kind = kind;
         __builtin_memcpy(request.password, password.data, password.size);
+        lockId = lock.lockId(uid);
         state = kPosted;
         return kOk;
     }
+    int32_t post(uint32_t uid, uint32_t seconds, const Bytes &password, uint64_t now) {
+        return post(kGraceChange, uid, seconds, password, now);
+    }
+    int32_t postUnlock(uint32_t uid, const Bytes &password, uint64_t now) {
+        return post(kGraceUnlock, uid, 0, password, now);
+    }
 
-    bool take(GraceRequest &out) {
-        if (state != kPosted) return false;
+    bool take(GraceRequest &out, bool unlocksToo = false) {
+        if (state != kPosted || (request.kind == kGraceUnlock && !unlocksToo)) return false;
         out = request;
         opd2515_sec::wipe(request.password, sizeof(request.password));
         state = kTaken;
         return true;
     }
 
-    // The value changes here and nowhere else, except for restore.
+    // The value changes here and nowhere else, except for restore. A locked session is unlocked here and nowhere else.
     int32_t answer(uint64_t id, uint32_t verdict, uint64_t now) {
         if (state != kTaken || id != request.id) return kNotFound;
         uint8_t key[16];
         account(request.uid, key);
         switch (verdict) {
         case kGraceVerified:
-            limiter.succeeded(key);
-            result = table.set(request.uid, request.seconds) ? kOk : kNoSpace;
+            limiterFor(request.kind).succeeded(key);
+            if (request.kind == kGraceUnlock) result = lock.verified(request.uid, lockId) ? kOk : kNotReady;
+            else result = table.set(request.uid, request.seconds) ? kOk : kNoSpace;
             break;
         case kGraceWrong:
-            limiter.failed(key, now);
+            limiterFor(request.kind).failed(key, now);
             result = kDenied;
             break;
         default: result = kNotReady; break;
@@ -163,13 +175,13 @@ struct GraceBoard {
         return result == kNoSpace ? kNoSpace : kOk;
     }
 
-    // Ends the change, answered or not. An answer that comes later finds nothing. A password that was handed out but not
+    // Ends the request, answered or not. An answer that comes later finds nothing. A password that was handed out but not
     // answered counts as wrong, so that a caller cannot avoid the delays by giving up before the answer.
     int32_t finish(int32_t unanswered, uint64_t now) {
         if (state == kTaken) {
             uint8_t key[16];
             account(request.uid, key);
-            limiter.failed(key, now);
+            limiterFor(request.kind).failed(key, now);
         }
         const int32_t rc = state == kDone ? result : unanswered == kOk ? kNotReady : unanswered;
         opd2515_sec::wipe(&request, sizeof(request));

@@ -71,6 +71,7 @@ Check checkPassword(uint32_t uid, const uint8_t *password, size_t length) {
 const char *text(Outcome o) {
     switch (o) {
     case Outcome::changed: return "changed";
+    case Outcome::unlocked: return "unlocked";
     case Outcome::wrongPassword: return "wrong password";
     case Outcome::unchecked: return "password not checked";
     case Outcome::notSaved: return "not saved";
@@ -118,21 +119,27 @@ void restoreStored(io_connect_t connect) {
 void serve(io_connect_t connect) {
     const Ops ops = makeOps(connect);
     GraceRequest request;
+    uint32_t selector = kSelGraceTakeAny;
     for (;;) {
-        const kern_return_t rc = call(connect, kSelGraceTake, reinterpret_cast<uint64_t>(&request), sizeof(request));
+        const kern_return_t rc = call(connect, selector, reinterpret_cast<uint64_t>(&request), sizeof(request));
         if (rc == kIOReturnAborted) continue;
         if (rc != kIOReturnSuccess) {
+            if (const uint32_t next = nextTakeSelector(selector, rc, kIOReturnUnsupported)) {
+                selector = next;
+                continue;
+            }
             os_log_error(OS_LOG_DEFAULT, "[screen-lock] the kernel does not offer this, rc=0x%x", rc);
             return;
         }
         const uint32_t uid = request.uid, seconds = request.seconds;
+        const char *what = request.kind == kGraceUnlock ? "unlock" : "delay";
         Outcome outcome;
         {
             std::lock_guard<std::mutex> lock(gMutex);
             outcome = handle(request, ops);
         }
         opd_unlock::secureZero(&request, sizeof(request));
-        os_log(OS_LOG_DEFAULT, "[screen-lock] uid %u, %u s: %{public}s", uid, seconds, text(outcome));
+        os_log(OS_LOG_DEFAULT, "[screen-lock] %{public}s, uid %u, %u s: %{public}s", what, uid, seconds, text(outcome));
     }
 }
 

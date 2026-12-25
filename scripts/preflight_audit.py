@@ -64,6 +64,7 @@ KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 FV_CREDENTIAL_HOST_TEST_CPP = ROOT / "tests/fv_credential_host_test.cpp"
 KEYSTORE_GRACE_HOST_TEST_CPP = ROOT / "tests/keystore_grace_host_test.cpp"
+KEYSTORE_LOCK_HOST_TEST_CPP = ROOT / "tests/keystore_lock_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
@@ -731,6 +732,7 @@ def gate_c_host_unit_test(
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
         ("fv_credential_host_test", FV_CREDENTIAL_HOST_TEST_CPP),
         ("keystore_grace_host_test", KEYSTORE_GRACE_HOST_TEST_CPP),
+        ("keystore_lock_host_test", KEYSTORE_LOCK_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
@@ -1074,7 +1076,8 @@ def gate_c_host_unit_test(
     jobs = []
     if run_portable:
         for label, src_path in cpp_suites:
-            jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
+            shims = ("-I", str(ROOT / "tests/host_shims_aks")) if src_path == KEYSTORE_LOCK_HOST_TEST_CPP else ()
+            jobs.append(lambda l=label, p=src_path, f=shims: _run_cpp(l, p, f))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
