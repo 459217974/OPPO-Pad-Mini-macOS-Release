@@ -1,0 +1,78 @@
+Add opd_ssbs=1: start user threads with PSTATE.SSBS set (default: off).
+
+The BCM2837 board config does not define HAS_ARM_FEAT_SSBS2, so PSR64_USER64_DEFAULT leaves SSBS clear and no user
+thread may let a load speculatively bypass an older store. Loops that store and then load pay for it. Apple's own
+configs with HAS_ARM_FEAT_SSBS2 and Linux arm64 (spectre_v4_enable_task_mitigation() in proton-pack.c, unless the task
+asks for the mitigation) start user tasks with SSBS=1.
+
+What it costs: with SSBS=1 a load may speculatively return the value from before an older store to the same address
+(Spectre v4, CVE-2018-3639). Code that isolates untrusted code inside its own process (JavaScript engines, other JITs)
+loses that hardware protection. The boundary between user space and the kernel does not change: SCTLR_EL1.DSSBS stays
+0, so every exception enters EL1 with SSBS=0. HAS_ARM_FEAT_SSBS2 is not used because it also sets SSBS for EL1. When
+ID_AA64PFR1_EL1.SSBS is 2 or more, EL0 can write the bit itself (MSR SSBS), so the argument only selects the initial
+value.
+
+The bit is set only when the CPU reports FEAT_SSBS. machdep.opd_ssbs shows the setting and lets root change it for
+threads that start later. Signal delivery, sigreturn and thread_set_state keep the thread's bit, because
+thread_state64_to_saved_state() takes only NZCV from the caller. Measure with tools/tablet/opd-membench.c.
+
+The idea comes from sqlsec/Snapdragon-Hackintosh (0032-x1e-user-ssbs-default.patch) and yzddmr6/onepluspad-2pro-macos.
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 97e59c9..7d56840 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -457,6 +457,10 @@ SYSCTL_PROC(_machdep, OID_AUTO, ptrauth_enabled,
+     0, 0,
+     machdep_ptrauth_enabled, "I", "");
+ 
++/* Read when a thread starts: a change applies to new threads only. */
++extern int opd_ssbs;
++SYSCTL_INT(_machdep, OID_AUTO, opd_ssbs, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ssbs, 0, "");
++
+ static const char _ctrr_type[] =
+ #if defined(KERNEL_CTRR_VERSION)
+     "ctrrv" STRINGIFY(KERNEL_CTRR_VERSION);
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+index c615764..bb8b4d8 100644
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -2063,6 +2063,20 @@ machine_thread_reset_pc(thread_t thread, mach_vm_address_t pc)
+ 	set_user_saved_state_pc(get_user_regs(thread), (register_t)pc);
+ }
+ 
++/*
++ * opd_ssbs=1: threads start at EL0 with PSTATE.SSBS set, so their loads may speculatively bypass older stores
++ * (no Spectre v4 mitigation in user space). EL1 is unaffected: SCTLR_EL1.DSSBS stays 0. Every other path to a user
++ * CPSR (signals, sigreturn, thread_set_state) keeps the bit the thread has.
++ */
++TUNABLE_WRITEABLE(int, opd_ssbs, "opd_ssbs", 0);
++extern int gARM_FEAT_SSBS;
++
++static inline uint32_t
++user64_initial_cpsr(void)
++{
++	return PSR64_USER64_DEFAULT | ((opd_ssbs == 1 && gARM_FEAT_SSBS) ? PSR64_SSBS_64 : 0);
++}
++
+ /*
+  * Routine: machine_thread_state_initialize
+  *
+@@ -2087,7 +2101,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = user64_initial_cpsr();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2750,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, user64_initial_cpsr());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);

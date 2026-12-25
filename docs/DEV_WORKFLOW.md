@@ -186,6 +186,25 @@ EOF
   > capture/.macos_re_cache/display_rot.txt 2>&1
 ```
 
+### 5.3 CPU 内存访问的两个实验参数
+
+两个参数都默认关闭，写在 `unixnu.toml` 的内核启动参数里，分开启用、分开测量。测量工具是 `tools/tablet/opd-membench.c`，在 Mac 上用 `clang -O2 -arch arm64 -o opd-membench opd-membench.c` 编译后复制到平板，不需要管理员权限。
+
+**`opd_ssbs=1`：用户线程启动时允许推测性存储旁路（PSTATE.SSBS=1）**
+
+- 收益：先写后读密集的代码（直方图、压缩、解释器）不必等前面的写入算出地址。
+- 代价：应用失去对 Spectre v4（CVE-2018-3639）的硬件防护，受影响的主要是在同一进程内隔离不可信代码的程序，例如浏览器的 JavaScript 引擎。内核仍以 SSBS=0 运行。Linux arm64 默认也允许。
+- 测量（几秒）：`opd-membench ssbs`。处理器允许用户态改写这一位时，程序在同一进程里对比 0 和 1，关着参数也能先看收益。
+- 不重启切换：`sudo sysctl machdep.opd_ssbs=1`，只影响之后启动的线程。
+
+**`opd_ish=1`：普通内存和页表遍历改为 Inner Shareable**
+
+- 收益：在其他 Oryon 机型上，随机访存和核间往返延迟更低；SM8845P 需要实测。
+- 风险：属性错误不会报错，只会读到旧数据。启用前先备份，第一次启用后先做读写校验再正常使用。
+- 只认加载器传入的命令行里完整的 `opd_ish=1`，内核内置的默认参数不生效。`sysctl machdep.opd_sh` 读到 3 表示已启用，2 表示未启用。
+- 测量（30 秒内）：开、关各启动一次，分别运行 `opd-membench mem`，对比 1、8、256 MiB 随机访存和核间往返。
+- 校验（1 分钟内）：`opd-membench verify ~/`，写入并读回 512 MiB，同时检查核间传递的数据，结果必须是 `PASS`。再用 Wi-Fi 和 USB 各传一个 1 GiB 文件，比对两端的 `shasum -a 256`。任何一项不一致就去掉参数重启。
+
 ---
 
 ## 6. 工具链与外部依赖矩阵（按任务按需安装）
