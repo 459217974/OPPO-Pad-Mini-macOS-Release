@@ -27,6 +27,13 @@ Examples:
   python3 scripts/prepare_esp_upgrade.py releases/opd2515-macos-27.3-boot.img \\
       --slot stable --promote-stable --existing-toml esp-backup/unixnu.toml.next \\
       --out esp-stage/stable
+
+  # The new kernel belongs to another macOS version, whose system disk replaces the current one (docs/UPGRADE_GUIDE.md):
+  python3 scripts/prepare_esp_upgrade.py <boot image> --slot next --os-change first-boot --os-label "27.3.1 (build)" \\
+      --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
+  # ... and once it has proved itself:
+  python3 scripts/prepare_esp_upgrade.py <boot image> --slot stable --promote-stable --os-change finish \\
+      --os-label "27.3.1 (build)" --existing-toml esp-backup/unixnu.toml.next --out esp-stage/stable
 """
 from __future__ import annotations
 
@@ -342,6 +349,120 @@ def ensure_boot_guard(
     return res, res != toml_text
 
 
+# DarwinBoot refuses a command line of 1023 bytes or more (docs/LESSONS_LEARNED.md L-18).
+MAX_ARGS = 1000
+FIRST_BOOT_ARG = "boot-guard-timeout=600"
+
+
+def arg_key(token: str) -> str:
+    return token.split("=", 1)[0]
+
+
+def merge_args(existing: str, image: str, drop: list[str], from_image: list[str], extra: str | None) -> tuple[str, list[str]]:
+    """The tablet's arguments in their order, then those only the image has. Returns them and a line per difference."""
+    old, new = existing.split(), image.split()
+    known = {arg_key(t) for t in old + new}
+    for key in [*drop, *from_image]:
+        if key not in known:
+            raise ValueError(f"no boot argument is named {key!r}")
+    new_by_key = {arg_key(t): t for t in new}
+    out: list[str] = []
+    notes: list[str] = []
+    for token in old:
+        key = arg_key(token)
+        if key in drop:
+            notes.append(f"dropped:           {token}")
+        elif extra and key == arg_key(extra):
+            if token != extra:
+                notes.append(f"replaced:          {token}")
+        elif key in new_by_key and new_by_key[key] != token:
+            use_image = key in from_image
+            notes.append(f"{'from the image:    ' if use_image else 'kept:              '}{new_by_key[key] if use_image else token}"
+                         f" (the {'tablet' if use_image else 'image'} has {token if use_image else new_by_key[key]})")
+            out.append(new_by_key[key] if use_image else token)
+        else:
+            if key not in new_by_key:
+                notes.append(f"kept:              {token} (not in the image)")
+            out.append(token)
+    have = {arg_key(t) for t in old}
+    for token in new:
+        if arg_key(token) not in have and arg_key(token) not in drop and not (extra and arg_key(token) == arg_key(extra)):
+            notes.append(f"added:             {token} (only in the image)")
+            out.append(token)
+    if extra:
+        notes.append(f"added:             {extra}")
+        out.append(extra)
+    return " ".join(out), notes
+
+
+def check_args(args: str) -> None:
+    if len(args.encode("utf-8")) > MAX_ARGS:
+        raise ValueError(f"the boot arguments are {len(args.encode('utf-8'))} bytes long, more than {MAX_ARGS}; "
+                         "leave some out with --drop-arg KEY")
+    if not re.fullmatch(r'[ !#-\[\]-~]*', args):
+        raise ValueError("the boot arguments contain a quote, a backslash or a character outside ASCII")
+
+
+def set_toml_string(text: str, table: str, key: str, value: str, entry_id: str | None = None) -> str:
+    """Sets `key = "value"` in `[table]`, or in the `[[entry]]` whose id is entry_id. The key must be there already."""
+    lines = text.splitlines(keepends=True)
+    header = "[[entry]]" if entry_id else f"[{table}]"
+    starts = [i for i, line in enumerate(lines) if line.strip().startswith("[")] + [len(lines)]
+    for first, end in zip(starts, starts[1:]):
+        if lines[first].split("#")[0].strip() != header:
+            continue
+        body = range(first + 1, end)
+        if entry_id and not any(re.match(rf'^\s*id\s*=\s*"{re.escape(entry_id)}"', lines[i]) for i in body):
+            continue
+        for i in body:
+            m = re.match(rf'^(\s*{re.escape(key)}\s*=\s*)"[^"]*"(.*)$', lines[i], re.S)
+            if m:
+                lines[i] = f'{m.group(1)}"{value}"{m.group(2)}'
+                return "".join(lines)
+    raise ValueError(f"unixnu.toml has no `{key} = \"...\"` in {entry_id or header}")
+
+
+def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> tuple[str, list[str]]:
+    """unixnu.toml for a kernel of another macOS version, and what changed. Only one system disk fits on the tablet, so the
+    other slot's kernel does not start with it: the first start selects Next, `finish` puts the same kernel in both."""
+    import tomllib
+    config = tomllib.loads(existing_text)
+    entries = {e.get("id"): e for e in config.get("entry", [])}
+    boot = config.get("boot", {})
+    for slot in ("macos-stable", "macos-next"):
+        if "args" not in entries.get(slot, {}):
+            raise ValueError(f"unixnu.toml has no entry {slot} with args")
+    if not re.fullmatch(r"[A-Za-z0-9 .()_-]{1,40}", args.os_label or ""):
+        raise ValueError("--os-change needs --os-label, such as \"27.3.1 (build)\"")
+    first = args.os_change == "first-boot"
+    source = boot.get("default") if first else "macos-next"
+    if source not in ("macos-stable", "macos-next"):
+        raise ValueError(f"the default entry is {source!r}, neither macos-stable nor macos-next")
+    drop = list(args.drop_arg) + ([] if first else [k for k in [arg_key(FIRST_BOOT_ARG)] if k not in args.drop_arg
+                                                    and k in map(arg_key, entries[source]["args"].split())])
+    merged, notes = merge_args(entries[source]["args"], image_args, drop, args.image_arg, FIRST_BOOT_ARG if first else None)
+    check_args(merged)
+    default = "macos-next" if first else "macos-stable"
+    changes = {("boot", "default"): default}
+    for slot, name in (("macos-next", "Next"),) if first else (("macos-next", "Next"), ("macos-stable", "Stable")):
+        changes[slot, "args"] = merged
+        changes[slot, "title"] = f"OPPO Pad Mini (OPD2515) - macOS {args.os_label} ({name})"
+    text = existing_text
+    for (where, key), value in changes.items():
+        text = set_toml_string(text, where, key, value, None if where == "boot" else where)
+    want = tomllib.loads(existing_text)
+    for (where, key), value in changes.items():
+        (want["boot"] if where == "boot" else next(e for e in want["entry"] if e.get("id") == where))[key] = value
+    if tomllib.loads(text) != want:
+        raise ValueError("unixnu.toml could not be changed without changing other settings")
+    report = [f"default: {boot.get('default')} -> {default}", f"boot arguments of {source}, compared with the image's:",
+              *(f"  {note}" for note in notes or ["(identical)"]), f"length: {len(merged)} of at most {MAX_ARGS}"]
+    if first and boot.get("fallback") == "macos-stable":
+        report.append("macos-stable does not start with the new system disk. After "
+                      f"{boot.get('max_failures', 0)} failed starts the menu selects it: choose Next by hand or go back to Android.")
+    return text, report
+
+
 def format_args_diff(old_args: str, new_args: str) -> str:
     old_toks = old_args.split()
     new_toks = new_args.split()
@@ -390,12 +511,31 @@ def main() -> int:
         action="store_true",
         help="Optional: ensure `[boot]` has `fallback = \"macos-stable\"` and `max_failures = 2` in patched --existing-toml",
     )
+    ap.add_argument(
+        "--os-change",
+        choices=("first-boot", "finish"),
+        help="The image belongs to another macOS version. first-boot (--slot next): select Next by default and give its first start "
+             f"600 s ({FIRST_BOOT_ARG}). finish (--slot stable): the same kernel in both slots, Stable by default, normal time limit. "
+             "Both keep the tablet's boot arguments and list the differences",
+    )
+    ap.add_argument("--os-label", help='With --os-change: the version shown in the boot menu, such as "27.3.1 (build)"')
+    ap.add_argument("--drop-arg", action="append", default=[], metavar="KEY", help="With --os-change: leave this boot argument out")
+    ap.add_argument("--image-arg", action="append", default=[], metavar="KEY",
+                    help="With --os-change: use the image's value of this boot argument instead of the tablet's")
     ap.add_argument("--out", type=Path, required=True, help="Local host output directory (never a block device)")
     args = ap.parse_args()
 
     if args.slot == "stable" and not args.promote_stable:
         print("ERROR: refusing to stage `stable` slot without --promote-stable.", file=sys.stderr)
         print("  Recommended: stage and verify `--slot next` first, then re-run with `--slot stable --promote-stable`.", file=sys.stderr)
+        return 2
+
+    if args.os_change:
+        if args.existing_toml is None or args.slot != ("next" if args.os_change == "first-boot" else "stable"):
+            print("ERROR: --os-change first-boot goes with --slot next, finish with --slot stable; both need --existing-toml.", file=sys.stderr)
+            return 2
+    elif args.drop_arg or args.image_arg or args.os_label:
+        print("ERROR: --os-label, --drop-arg and --image-arg need --os-change.", file=sys.stderr)
         return 2
 
     if not args.boot_img.is_file():
@@ -405,6 +545,7 @@ def main() -> int:
 
     payloads_out = args.out / "Payloads"
     payloads_out.mkdir(parents=True, exist_ok=True)
+    (args.out / "unixnu.toml").unlink(missing_ok=True)      # none is left when a check below fails
 
     with tempfile.TemporaryDirectory(prefix="opd2515-esp-stage-") as td:
         td_path = Path(td)
@@ -447,7 +588,16 @@ def main() -> int:
             return 1
         existing_text = args.existing_toml.read_bytes().decode("utf-8")
         entry_id = f"macos-{args.slot}"
-        patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
+        if args.os_change:
+            try:
+                patched_text, report = change_os(existing_text, new_args, args)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            old_args = None
+        else:
+            patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
+            report = [f"Updated ONLY `id = \"{entry_id}\"`"]
         if args.set_ui_scale is not None:
             if args.set_ui_scale < 1 or args.set_ui_scale > 12:
                 print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
@@ -461,7 +611,9 @@ def main() -> int:
             print(f"  Applied `[boot]` Boot Guard (`fallback = \"macos-stable\"`, `max_failures = 2`, {'updated' if bg_changed else 'already set'})")
         out_toml = args.out / "unixnu.toml"
         out_toml.write_bytes(patched_text.encode("utf-8"))
-        print(f"  Updated ONLY `id = \"{entry_id}\"` -> {out_toml}")
+        for line in report:
+            print(f"  {line}")
+        print(f"  Written: {out_toml}")
         if old_args is not None:
             print(f"  Boot-args diff for `{entry_id}`:")
             print(format_args_diff(old_args, new_args))
