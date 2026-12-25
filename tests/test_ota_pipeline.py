@@ -537,6 +537,13 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
             self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/Payloads/scratch-data.img"), scratch_img)
             self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
             self.assertEqual((old_app / "Contents/version.txt").read_text(), "v0.4.1-oss")
+
+            # A tagless checkout at the release SHA must not re-offer the same EFI and companion.
+            env["OPD_OTA_MOCK_BUILD_INFO"] = "release=unknown git=beef0401 abi=v1 boot=esp vroot=any esp_found=1"
+            rc, res = self._run_updater(["check", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["data"]["diffPlan"]["downloadBytes"], 0)
+            self.assertFalse(res["data"]["updateAvailable"])
         finally:
             srv.shutdown()
             srv.server_close()

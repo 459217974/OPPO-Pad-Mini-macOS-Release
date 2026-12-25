@@ -773,6 +773,64 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             ):
                 self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
 
+    def test_build_identity_without_release_tags(self) -> None:
+        import ast
+        import hashlib
+        import tempfile
+        from unittest import mock
+
+        # Importing the whole driver builder would start a macOS kernel build.
+        # Compile just the production identity function against real Git checkouts.
+        tree = ast.parse(BUILD_DRIVERS_PY.read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_detect_opd_build_identity")
+        ns = dict(os=os, subprocess=subprocess, hashlib=hashlib, Path=Path)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(BUILD_DRIVERS_PY), "exec"), ns)
+        detect = ns[fn.name]
+
+        def git(repo: Path, *args: str) -> str:
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"HOME": tmp, "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}, clear=True
+        ):
+            tagged, shallow = Path(tmp) / "source", Path(tmp) / "shallow"
+            package = Path("board/opd2515/package")
+            (tagged / package).mkdir(parents=True)
+            (tagged / package / "driver.cpp").write_text("original")
+            git(tagged, "init", "-q")
+            git(tagged, "add", "board")
+            git(tagged, "config", "user.name", "Test")
+            git(tagged, "config", "user.email", "test@example.invalid")
+            git(tagged, "commit", "-qm", "fixture")
+            git(tagged, "tag", "v0.5.2")
+            git(tagged, "clone", "-q", "--depth=1", "--no-tags", tagged.as_uri(), str(shallow))
+            sha = git(shallow, "rev-parse", "--short=8", "HEAD")
+            script = Path("board/opd2515/scripts") / BUILD_DRIVERS_PY.name
+            ns["__file__"] = str(shallow / script)
+            ns["KITS"] = tagged / package
+            self.assertEqual(detect(), (sha, "v0.5.2", f"{sha}-clean", False))
+
+            # A tagless personal build must not claim v0.5.0 (issue #139).
+            ns["KITS"] = shallow / package
+            with self.subTest(case="no tags"):
+                self.assertEqual(detect(), (sha, "unknown", f"{sha}-clean", False))
+
+            # A second checkout must not supply a tag or hide dirty board sources.
+            git(tagged, "commit", "--allow-empty", "-qm", "unrelated version")
+            git(tagged, "tag", "v0.6.0")
+            ns["__file__"] = str(tagged / script)
+            (shallow / package / "driver.cpp").write_text("edited")
+            with self.subTest(case="separate script checkout"):
+                actual_sha, release, build_id, dirty = detect()
+                self.assertEqual((actual_sha, release, dirty), (sha, "unknown", True))
+                self.assertRegex(build_id, rf"^{sha}-[0-9a-f]{{8}}$")
+
+            os.environ.update(OPD_BUILD_SHA="abcd1234", OPD_BUILD_RELEASE="v0.5.3")
+            self.assertEqual(detect()[:2], ("abcd1234", "v0.5.3"))
+            os.environ["OPD_BUILD_ID"] = "ota-test"
+            self.assertEqual(detect(), ("abcd1234", "v0.5.3", "ota-test", False))
+
     def test_build_identity_wiring_and_parser(self) -> None:
         # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh
         drv_py = BUILD_DRIVERS_PY.read_text(encoding="utf-8")

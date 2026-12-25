@@ -272,6 +272,27 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.companions = companions
         self.sourceBuild = sourceBuild
     }
+
+    func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
+        if build.release != "unknown" {
+            return OPDSemVer.compare(release, build.release) > 0 ||
+                (!gitSha.isEmpty && !build.git.hasPrefix(gitSha))
+        }
+
+        // "unknown" has no version ordering. A signed release may still differ
+        // by source revision or by an independently repackaged component.
+        let target = gitSha.isEmpty || gitSha == "unknown" ? (sourceBuild?.commit ?? "") : gitSha
+        if !target.isEmpty && target != "unknown" && !build.git.hasPrefix(target) && !target.hasPrefix(build.git) {
+            return true
+        }
+        // The planner always downloads source. Neither that nor a required
+        // re-download of an identical companion proves a change.
+        return diff.items.contains { item in
+            guard item.action == "download" else { return false }
+            return item.kind == "component" ||
+                (item.kind == "companion" && installedCompanionHashes[item.id]?.lowercased() != item.sha256)
+        }
+    }
 }
 
 public struct OPDBuildInfo: Codable, Equatable, Sendable {

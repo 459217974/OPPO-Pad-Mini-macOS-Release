@@ -150,6 +150,43 @@ private func testDifferentialPlanner() {
     expect(plan.downloadBytes == 45_000_000, "only changed kernel + changed app should download (got \(plan.downloadBytes))")
     expect(plan.reusedBytes == 114_000_000, "unchanged vroot + gpuaddon + trustcache + unchanged app should be reused (got \(plan.reusedBytes))")
     expect(plan.skippedCount == 4, "4 unchanged items skipped")
+
+    // A tagless checkout (issue #139) may have the same SHA as a release
+    // with a newly packaged companion. Never order "unknown" as version text.
+    let local = OPDBuildInfo(release: "unknown", git: "64989a4e")
+    var target = OPDOtaManifest(otaMode: "oss_only", release: "0.5.2", gitSha: local.git,
+                                companions: [manifest.companions[0]])
+    let upToDate = ["OPDTouchControl": "new_tc_app_sha"]
+    func offered(_ apps: [String: String], build: OPDBuildInfo = local) -> Bool {
+        let diff = OPDDiffPlanner.plan(manifest: target, installedEspHashes: [:], installedCompanionHashes: apps)
+        return target.hasUpdate(for: build, diff: diff, installedCompanionHashes: apps)
+    }
+    for tag in ["0.5.2", "v0.5.2"] {
+        target.release = tag
+        for sha in [local.git, "", "unknown"] {
+            target.gitSha = sha
+            expect(offered(installedApps), "changed companion hidden for \(tag) git=\(sha)")
+            expect(!offered(upToDate), "identical companion offered for \(tag) git=\(sha)")
+        }
+    }
+    target.gitSha = local.git
+    expect(offered(upToDate, build: OPDBuildInfo(release: "v0.5.1", git: local.git)), "known newer version")
+    expect(!offered(installedApps, build: OPDBuildInfo(release: "v0.5.3", git: local.git)), "known older version")
+    target.otaMode = "source_build"
+    target.sourceBuild = OPDOtaSourceBuild(commit: "64989a4ea8e8cab63a01ccf6b0073077da7ee955",
+        sourceTarballAsset: "src.tar.gz", sourceTarballSha256: "src", sourceTarballSize: 42)
+    expect(!offered(upToDate), "the planner always downloads source, even for the same commit")
+    target.gitSha = ""
+    expect(!offered(upToDate), "full source commit matches the local short SHA")
+    target.sourceBuild?.commit = "8b534e70b544a03a980ab93ef0a2e378766ced30"
+    expect(offered(upToDate), "different source commit with no short SHA")
+    target.gitSha = "8b534e70"
+    expect(offered(upToDate), "different git SHA")
+    target.gitSha = local.git
+    target.otaMode = "oss_only"
+    target.sourceBuild = nil
+    target.components = [manifest.components[0]]
+    expect(offered(upToDate), "missing ESP component")
 }
 
 private func testDualSlotUnixnuTomlPatcher() {
