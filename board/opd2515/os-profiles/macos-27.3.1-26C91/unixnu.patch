@@ -1,0 +1,540 @@
+diff --git a/components.toml b/components.toml
+index 5d9b8f8..2f11189 100644
+--- a/components.toml
++++ b/components.toml
+@@ -108,7 +108,7 @@ repository = "https://github.com/UniXNU/AdrenoMetal.git"
+ revision = "bfb49d4e7230e03898a51dea0d51c2ba79e69645"
+ path = "drivers/AdrenoMetal"
+ hardware = ["Turnip Darwin backend", "kernel GPU user-client ABI"]
+-os_abi = ["ipados-17.7.11-21H461", "macos-27.3-26C5035r"]
++os_abi = ["ipados-17.7.11-21H461", "macos-27.3-26C5035r", "macos-27.3.1-26C91"]
+ board_dependencies = ["display integration", "shader cache"]
+ verified_devices = ["sheng"]
+ dependencies = ["Adreno740", "AdrenoPM4"]
+@@ -129,7 +129,7 @@ repository = "https://github.com/UniXNU/ShengUfs.git"
+ revision = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
+ path = "drivers/ShengUfs"
+ hardware = ["SM8550 UFS controller"]
+-os_abi = ["ipados-17.7.11-21H461", "macos-27.3-26C5035r"]
++os_abi = ["ipados-17.7.11-21H461", "macos-27.3-26C5035r", "macos-27.3.1-26C91"]
+ board_dependencies = ["sheng userdata layout", "SM8550 clocks and SMMU"]
+ verified_devices = ["sheng"]
+ dependencies = ["VirtioMmioBlock", "VerifiedRoot"]
+@@ -258,7 +258,7 @@ repository = "https://github.com/UniXNU/AppleKeyStoreState.git"
+ revision = "309cf58559f4671cc8541c9375440801a698c671"
+ path = "drivers/AppleKeyStoreState"
+ hardware = ["AppleKeyStore ABI"]
+-os_abi = ["ipados-17.7.11-21H461", "ipados-27.0.1-24A446", "macos-27.3-26C5035r"]
++os_abi = ["ipados-17.7.11-21H461", "ipados-27.0.1-24A446", "macos-27.3-26C5035r", "macos-27.3.1-26C91"]
+ board_dependencies = ["platform state callbacks"]
+ verified_devices = []
+ dependencies = []
+@@ -502,7 +502,7 @@ repository = "https://github.com/UniXNU/QcaBluetooth.git"
+ revision = "a47409377c4f150fa8a92e5c6199a1c9bb376e2b"
+ path = "drivers/QcaBluetooth"
+ hardware = ["Qualcomm WCN7850 UART controller", "Qualcomm GENI UART"]
+-os_abi = ["ipados-27.0.1-24A446", "macos-27.3-26C5035r"]
++os_abi = ["ipados-27.0.1-24A446", "macos-27.3-26C5035r", "macos-27.3.1-26C91"]
+ board_dependencies = ["WCN power, clocks, pins and IRQs", "mapped DMA addresses", "firmware files"]
+ verified_devices = ["sheng"]
+ dependencies = []
+diff --git a/patches/xnu-12377/darwin26-launch-constraint-kpi.patch b/patches/xnu-12377/darwin26-launch-constraint-kpi.patch
+new file mode 100644
+index 0000000..8a3a84c
+--- /dev/null
++++ b/patches/xnu-12377/darwin26-launch-constraint-kpi.patch
+@@ -0,0 +1,125 @@
++diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
++index c627b1c..ba1beaf 100644
++--- a/bsd/kern/kern_cs.c
+++++ b/bsd/kern/kern_cs.c
++@@ -1987,3 +1987,21 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
++ {
++ 	return lcd->launch_type;
++ }
+++
+++bool
+++launch_constraint_data_get_is_exec(launch_constraint_data_t lcd)
+++{
+++	return lcd->is_exec;
+++}
+++
+++bool
+++launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd)
+++{
+++	return lcd->caller_is_platform_binary;
+++}
+++
+++bool
+++launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd)
+++{
+++	return lcd->caller_is_xpc_launcher;
+++}
++diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
++index b6df4e0..f8cb56a 100644
++--- a/bsd/kern/kern_exec.c
+++++ b/bsd/kern/kern_exec.c
++@@ -2998,6 +2998,17 @@ exec_activate_image(struct image_params *imgp)
++ 		p = current_proc();
++ 	}
++ 
+++	/*
+++	 * Snapshot the initiating image before exec switches tasks. For spawn,
+++	 * the vfs context may already refer to the child.
+++	 */
+++	proc_t caller = current_proc();
+++	imgp->ip_caller_is_platform_binary = csproc_get_platform_binary(caller) != 0;
+++	const char *caller_id = imgp->ip_caller_is_platform_binary ? csproc_get_identity(caller) : NULL;
+++	imgp->ip_caller_is_xpc_launcher = caller_id != NULL &&
+++	    (strcmp(caller_id, "com.apple.xpc.proxy") == 0 ||
+++	    (proc_getpid(caller) == 1 && strcmp(caller_id, "com.apple.xpc.launchd") == 0));
+++
++ 	error = execargs_alloc(imgp);
++ 	if (error) {
++ 		goto bad_notrans;
++diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
++index 4c40502..77a13f7 100644
++--- a/bsd/sys/codesign.h
+++++ b/bsd/sys/codesign.h
++@@ -78,6 +78,7 @@ __END_DECLS
++ #include <mach/machine.h>
++ #include <mach/vm_types.h>
++ 
+++#include <stdbool.h>
++ #include <sys/cdefs.h>
++ #include <sys/_types/_off_t.h>
++ 
++@@ -104,6 +105,9 @@ int     cs_entitlements_dictionary_copy(struct proc *, void **);
++ int     cs_restricted(struct proc *);
++ uint8_t *__counted_by_or_null(CS_CDHASH_LEN) cs_get_cdhash(struct proc *);
++ cs_launch_type_t launch_constraint_data_get_launch_type(launch_constraint_data_t lcd);
+++bool launch_constraint_data_get_is_exec(launch_constraint_data_t lcd);
+++bool launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd);
+++bool launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd);
++ 
++ struct cs_blob * csproc_get_blob(struct proc *);
++ struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
++diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
++index c5028e4..d3f6049 100644
++--- a/bsd/sys/imgact.h
+++++ b/bsd/sys/imgact.h
++@@ -133,6 +133,8 @@ struct image_params {
++ 	uint64_t ip_dyld_fsobjid;
++ 	uint64_t ip_inherited_jop_pid;
++ 	unsigned int    ip_flags2;              /* extended image flags */
+++	uint8_t         ip_caller_is_platform_binary;
+++	uint8_t         ip_caller_is_xpc_launcher;
++ };
++ 
++ /*
++diff --git a/config/Private.exports b/config/Private.exports
++index 28e7500..ebd80c8 100644
++--- a/config/Private.exports
+++++ b/config/Private.exports
++@@ -1463,6 +1463,9 @@ _SecureDTRestartPropertyIteration
++ __ZN9os_detail19GetOSValueObjectKTVEv
++ _gIOTrackingLeakScanCallback
++ _launch_constraint_data_get_launch_type
+++_launch_constraint_data_get_is_exec
+++_launch_constraint_data_get_caller_is_platform_binary
+++_launch_constraint_data_get_caller_is_xpc_launcher
++ 
++ __ZNK8OSNumber10floatValueEv
++ __ZN8OSNumber9withFloatEf
++diff --git a/osfmk/kern/cs_blobs.h b/osfmk/kern/cs_blobs.h
++index 9d36c1a..35b8363 100644
++--- a/osfmk/kern/cs_blobs.h
+++++ b/osfmk/kern/cs_blobs.h
++@@ -311,6 +311,9 @@ __enum_decl(cs_launch_type_t, uint8_t, {
++ 
++ struct launch_constraint_data {
++ 	cs_launch_type_t launch_type;
+++	uint8_t is_exec;
+++	uint8_t caller_is_platform_binary;
+++	uint8_t caller_is_xpc_launcher;
++ };
++ typedef struct launch_constraint_data* launch_constraint_data_t;
++ 
++diff --git a/security/mac_process.c b/security/mac_process.c
++index aef8c07..be483ad 100644
++--- a/security/mac_process.c
+++++ b/security/mac_process.c
++@@ -954,6 +954,9 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
++ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
++ 		struct launch_constraint_data lcd;
++ 		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
+++		lcd.is_exec = (imgp->ip_flags & IMGPF_EXEC) != 0;
+++		lcd.caller_is_platform_binary = imgp->ip_caller_is_platform_binary;
+++		lcd.caller_is_xpc_launcher = imgp->ip_caller_is_xpc_launcher;
++ 
++ 		/* Check to see if psa_launch_type was initalized */
++ 		if (psa != (struct _posix_spawnattr*)NULL) {
+diff --git a/profiles/os/macos-27.3.1-26C91/configs/macos.config b/profiles/os/macos-27.3.1-26C91/configs/macos.config
+new file mode 100644
+index 0000000..565525d
+--- /dev/null
++++ b/profiles/os/macos-27.3.1-26C91/configs/macos.config
+@@ -0,0 +1,3 @@
++CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
++CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
++CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"
+diff --git a/profiles/os/macos-27.3.1-26C91/patches/xnu/series b/profiles/os/macos-27.3.1-26C91/patches/xnu/series
+new file mode 100644
+index 0000000..dff4c0d
+--- /dev/null
++++ b/profiles/os/macos-27.3.1-26C91/patches/xnu/series
+@@ -0,0 +1,73 @@
++# OS patch paths for xnu-12377.121.6, one per line in application order.
++# No Darwin 26 XNU source is published yet; 26C91 runs on xnu-12377 with the Darwin 26 system
++# calls and KPIs, the macOS machine options and the macOS kernel state added. The macOS patches are those of 26C5035r.
++arch:../../../patches/xnu-12377/zzz-boot-progress.patch
++arch:../../../patches/xnu-12377/darwin26-syscalls.patch
++arch:../../../patches/xnu-12377/darwin26-kpi.patch
++arch:../../../patches/xnu-12377/darwin26-launch-constraint-kpi.patch
++arch:../../../patches/xnu-12377/darwin26-shared-region.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-machine-config.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-disable-ios-cs-enforcement.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-perf-strip-dev-overhead.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-target-kernel.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-darwin26-kpi.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-owner-data-firmlinks.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-shared-region-size.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-verbose-text-console.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-user-address-space.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-union-one-volume.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-union-shutdown.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-kqworkloop-limits.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-exec-log.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-apfs-boot-shim.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-read-only-system-volume.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-rw-held-report.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-end-rename-swap.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-service-port-derive-check.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-gpu-bundles.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-owner-root-authenticated-open.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-hardware-volume.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-droidvm-k27-parity.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-app-cryptex.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-vm-volume.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-addon-sbin.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/window-memory-excluded-ranges.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-macos-memorystatus-policy.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-work-interval-counters.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-timebase-trap-count.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/vfs-union-readdir-report.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/vfs-union-below-walk.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/vmwait-vnode-pager-peek-name.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/kperf-timebase-scale-no-division.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/kperf-static-if-builtin-args.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/cshash-native4k-stats.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/payload-boot-memory-report.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/payload-addon-release.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/cshash-native4k-parallel.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/gpubundle-system-extensions-view.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/timebase-user-scaled-read.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/cshash-native4k-lazy.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/gpucache-system-shader-cache-view.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/payload-radix-root-at-startup.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/cssha-digest-time.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/gpupool-device-pager-close.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/memwired-kc-segment-release.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/memwired-booter-size-accounting.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/memwired-cs-lazy-page-chunks.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/platform-error-name-address.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/window-outside-memory-adoption.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/contig-search-report.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/kmem-alloc-failure-report.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-4k-zone-va-budget.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-swapin-io-priority.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/cshash-signed-text-revalidation.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/cshash-compressed-text-revalidation.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-addon-applications.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-vmm-present-proc-filter.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-corebrightness-physical-blcontrol.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/host-vm-stats-count-ratelimit.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-macos-pageout-balance.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/switch-dyld-shared-region-lazy-cow.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/switch-memorystatus-clean-warn.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/xnuconfig-macos-idle-compressor.patch
++../../../macos-27.3-26C5035r/patches/xnu-12377/macos-locationd-state-deadlock.patch
+diff --git a/profiles/os/macos-27.3.1-26C91/profile.toml b/profiles/os/macos-27.3.1-26C91/profile.toml
+new file mode 100644
+index 0000000..8977269
+--- /dev/null
++++ b/profiles/os/macos-27.3.1-26C91/profile.toml
+@@ -0,0 +1,224 @@
++["os"]
++"name" = "macos-27.3.1-26C91"
++"arch" = "arm64e"
++"darwin" = "25.5.0"
++# No Darwin 26 XNU source is published yet. 26C91 runs on the xnu-12377 kernel with the Darwin 26
++# system calls, the macOS KPIs and the macOS build target added (patches/xnu/series); move to the
++# Darwin 26 tag when Apple publishes it. Apple's own kernel of this release is xnu-13432.61.2.
++"xnu_version" = "12377.121.6"
++"xnu_revision" = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
++# 12377 carries iokit/DriverKit; EXTERNAL_HEADERS/TrustCache comes from the last tag that ships it.
++"driverkit_tag" = "xnu-12377.121.6"
++"trustcache_tag" = "xnu-8796.101.5"
++# The kernel serves macOS userspace: XNU_TARGET_OS_OSX (the padded kext vtables and aligned containers of
++# the macOS kexts) on the same iOS-platform kernel, memory layout and link address as iPadOS; the macOS
++# machine options come from patches/xnu-12377/macos-machine-config.patch.
++"target" = "macosx"
++# The deployment version of that iOS-platform kernel.
++"ios_version" = "27.0"
++"abi" = []
++
++
++["ipsw"]
++# No "url": the kernelcache is taken from out/ipsw/26C91 or --kernelcache, and the disk images from a local IPSW.
++"product" = "Mac17,11"
++"version" = "27.3.1"
++"build" = "26C91"
++"device_class" = "k114cap"
++"chip_id" = 24656
++"board_id" = 4
++"fetch" = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
++
++
++["kernel"]
++
++["kernel"."prelink"]
++"tool" = "kits/XnuPrelink/emit_prelink.py"
++"kernel" = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
++# kernelcache.release.mac17j decompressed. mac17j keeps full symbol tables on the kernel and every kext,
++# so the prelink map is built from names; the fileset stays at its linked addresses, there is no slide.
++"kernelcache_sha256" = "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
++# The fileset roots of the macOS startup closure (BaseSystem is not part of it; the installed system
++# volume carries everything), with the USB device and host stacks. USB host mode reaches AppleOnboardSerial
++# and AppleSMC only through a metaclass in an OSDynamicCast, and they bring RTBuddy, AppleA7IOP and more:
++# left out, that cast finds nothing.
++# com.apple.driver.driverkit.serial and com.apple.UVCService are the kernel halves of system dexts (their personalities'
++# CFBundleIdentifierKernel). There is no System KC to load a missing one from, so IOUserResources' match with
++# IOUserDockChannelSerial stayed deferred and IOKit never went quiet (sheng run31).
++# com.apple.filesystems.lifs is the kernel half of FSKit (IOClass com_apple_filesystems_lifs, KPI dependencies only). fskitd opens
++# its user client at start and exits with status 1 when the service is absent; a request queued for its Mach service then makes
++# launchd start it again every 10 s.
++# com.apple.driver.AppleCredentialManager provides ACMContextCreate and user-client credential contexts needed by macOS GUI
++# authentication (coreauthd/coreautha, System Settings). Without SEP hardware, boards pass acm_fastsim=1 to select Apple's
++# built-in software command dispatcher and exclude AppleSEPManager/IOSlaveProcessor. This does not provide SEP keys or hardware
++# authentication.
++# com.apple.driver.FairPlayIOKit provides com_apple_driver_FairPlayIOKit / FairPlayIOKitUserClient (KPI dependencies only) for adid,
++# fairplayd and fairplaydeviceidentityd during Anisette provisioning and local FairPlay state wrapping.
++# com.apple.driver.AppleTopCaseDriverV2 is a codeless kext whose IOKitPersonalities bind built-in FIFO/MTP HID trackpads
++# to AppleMultitouchDevice / AppleMultitouchTrackpadHIDEventDriver. XnuPrelink prunes its personalities targeting unprelinked
++# kexts (such as AppleActuatorDriver and AppleUSBTopCaseDriver) so IOKit matching never stalls on absent bundles.
++# com.apple.driver.usb.cdc.ncm, com.apple.driver.usb.cdc.ecm, com.apple.driver.usb.AppleUSBHostiOSDevice, and
++# com.apple.macos.driver.AppleUSBEthernetHost add zero-conflict USB-C networking (NCM/ECM), native iPhone USB tethering,
++# and wired iOS/iPadOS host transport (usbmuxd for wired Continuity Camera / Sidecar).
++"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleCredentialManager", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.filesystems.hfs.kext", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.security.quarantine", "com.apple.AppleSystemPolicy", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOTimeSyncFamily", "com.apple.plugin.IOgPTPPlugin", "com.apple.driver.AppleDiskImages2", "com.apple.driver.DiskImages", "com.apple.driver.DiskImages.FileBackingStore", "com.apple.driver.DiskImages.KernelBacked", "com.apple.driver.DiskImages.RAMBackingStore", "com.apple.driver.DiskImages.ReadWriteDiskImage", "com.apple.driver.DiskImages.UDIFDiskImage", "com.apple.driver.AppleMultitouchDriver", "com.apple.iokit.IONetworkingFamily", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.driver.AppleUSBAudio", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "com.apple.iokit.IOBluetoothFamily", "com.apple.iokit.IO80211Family", "com.apple.iokit.EndpointSecurity", "com.apple.driver.AppleHIDKeyboard", "com.apple.driver.AppleTopCaseHIDEventDriver", "com.apple.driver.AppleInputDeviceSupport", "com.apple.iokit.IOGraphicsFamily", "com.apple.driver.driverkit.serial", "com.apple.UVCService", "com.apple.driver.AppleFDEKeyStore", "com.apple.filesystems.lifs", "com.apple.driver.FairPlayIOKit", "com.apple.driver.AppleTopCaseDriverV2", "com.apple.driver.usb.cdc.ncm", "com.apple.driver.usb.cdc.ecm", "com.apple.driver.usb.AppleUSBHostiOSDevice", "com.apple.macos.driver.AppleUSBEthernetHost", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC", "!com.apple.driver.AppleSEPManager", "!com.apple.driver.IOSlaveProcessor"]
++# _amfi_register_mac_policy: calls _initializeAppleMobileFileIntegrity and returns 0. AMFI __start does not
++# register the policy; the kernel patch calls this routine early.
++"early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe00098497a8"
++
++
++["adt"]
++
++["adt"."root"]
++
++["adt"."root"."string"]
++"model" = "Mac17,11"
++"target-type" = "K114c"
++"target-sub-type" = "K114cAP"
++"compatible" = "K114cAP"
++"manufacturer" = "Apple Inc."
++"secure-root-prefix" = "md"
++
++
++["adt"."chosen"]
++
++["adt"."chosen"."string"]
++"osenvironment" = "main"
++"crypto-hash-method" = "sha2-384"
++"cryptex1-certificate-format" = "x509"
++# The boot volume, as iBoot names it: kern.bootuuid and kern.apfsprebootuuid read these (kern_sysctl.c), and launchd, logd,
++# tzlinkd and dyld ask for them to find /System/Volumes/Preboot/<uuid>. The booted System volume here is the OS image
++# (os_volume_uuid below) in no volume group, so both carry its UUID, as efiboot sets both to one UUID on Intel Macs.
++"boot-uuid" = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
++"apfs-preboot-uuid" = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
++
++
++["adt"."chosen"."u32"]
++# A Mac reads these two and chip-id over lockdown and looks them up in MobileDevice's device map. No match leaves the device class unknown,
++# which it reports as "a software update is required". The chip-id is the board's [payload.adt] chip_id.
++"board-id" = 4
++"security-domain" = 1
++"certificate-production-status" = 0
++"effective-production-status-ap" = 0
++"certificate-security-mode" = 1
++"effective-security-mode-sep" = 1
++"amfi-only-platform-code" = 1
++
++
++# The local boot policy csr_bootstrap reads (kern_csr.c): lp-sip0 keeps every SIP protection on, lp-sip1 adds
++# CSR_ALLOW_UNAUTHENTICATED_ROOT, as `csrutil authenticated-root disable` does. The system volume carries no Apple seal
++# manifest here; the owner-signed root policies verify every block of it instead.
++["adt"."chosen"."asmb"."u64"]
++"lp-sip0" = 0
++
++["adt"."chosen"."asmb"."u32"]
++"lp-sip1" = 1
++
++
++["adt"."product"]
++
++["adt"."product"."string"]
++# The product identity of Mac17,11, from Apple's DeviceTree.k114cap.
++"product-name" = "MacBook Pro (14-inch PROLED XDR Display)"
++"product-description" = "MacBook Pro (14-inch PROLED XDR Display)"
++"fdr-product-type" = "Mac17,11"
++"sub-product-type" = "Mac17,11"
++"unique-model" = "K114cAP"
++"partition-style" = "macOS"
++"compatible-device-fallback" = "Mac17,7"
++"compatible-app-variant" = "MacFamily20,1"
++"app-macho-architecture" = "arm64"
++"artwork-device-idiom" = "mac"
++"artwork-display-gamut" = "Rec2020"
++"ideal-screen-colorspace" = "P3A"
++"artwork-dynamic-displaymode" = "0"
++"framebuffer-identifier" = "0"
++"chrome-identifier" = "0"
++"graphics-featureset-class" = "APPLE10"
++"graphics-featureset-fallbacks" = "APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
++"mobiledevice-min-ver" = "1857"
++
++
++["adt"."product"."u32"]
++"udid-version" = 2
++"artwork-scale-factor" = 2
++"artwork-device-subtype" = 1986
++"allow-32bit-apps" = 1
++"oled-display" = 1
++"has-round-cornered-mac-display" = 1
++"partially-occluded-display" = 1
++"supports-burnin-mitigation" = 1
++"display-mirroring" = 1
++"sandman-support" = 1
++"lockdown-certtype" = 1
++"has-virtualization" = 1
++"upgradeable-memory" = 0
++"single-stage-boot" = 1
++"dual-iboot-support" = 1
++"atomic-firmware-update-support" = 1
++"ptp-large-files" = 1
++
++
++# Apple sources of the macOS 26.5 release that pairs with xnu-12377.121.6.
++# Public source interfaces; these pins do not qualify the stripped iPadOS family ABI.
++[[source]]
++name = "IOStorageFamily"
++kind = "refer"
++git = "https://github.com/apple-oss-distributions/IOStorageFamily.git"
++ref = "IOStorageFamily-337.100.1"
++commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
++
++[[source]]
++name = "IOHIDFamily"
++kind = "refer"
++git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
++ref = "IOHIDFamily-2238.120.5"
++commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
++
++[[source]]
++name = "libplatform"
++kind = "refer"
++git = "https://github.com/apple-oss-distributions/libplatform.git"
++ref = "libplatform-375.120.2"
++commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
++
++[[source]]
++name = "libdispatch"
++kind = "refer"
++git = "https://github.com/apple-oss-distributions/libdispatch.git"
++ref = "libdispatch-1542.100.32"
++commit = "701f4d1a24ae9c6863901bbbb22624b7d1b87321"
++
++[[source]]
++name = "AvailabilityVersions"
++kind = "refer"
++git = "https://github.com/apple-oss-distributions/AvailabilityVersions.git"
++ref = "AvailabilityVersions-157.2"
++commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
++
++[[source]]
++name = "libpthread"
++kind = "refer"
++git = "https://github.com/apple-oss-distributions/libpthread.git"
++ref = "libpthread-539.100.4"
++commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
++
++
++[userdata]
++# Disk images of this OS, in window order; the device sets the partition geometry.
++# The macOS system is one APFS container: the OS window is the whole System volume
++# (Sealed: No, no snapshot), SystemOS carries the cryptex and App the application cryptex.
++windows = [{ name = "OS", component = "OS" }, { name = "SystemOS", component = "Cryptex1,SystemOS", optional = true }, { name = "App", component = "Cryptex1,AppOS", optional = true }]
++
++
++[root]
++# The OS and Cryptex1,SystemOS disk images: APFS volume UUIDs and image digests the root policies sign.
++os_volume_uuid = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
++os_image_sha256 = "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02"
++systemos_volume_uuid = "5D539B86-239C-47DB-AF3B-814AC7D54482"
++systemos_image_sha256 = "fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc"
++app_volume_uuid = "8954AB8F-1EC7-4520-B41C-D1739B3E5597"
++app_image_sha256 = "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326"
++
++
++[payload.adt]
++root_match_volume_uuid = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
+diff --git a/scripts/build-adreno740-accelerator.py b/scripts/build-adreno740-accelerator.py
+index 8ce0e6b..9e28177 100644
+--- a/scripts/build-adreno740-accelerator.py
++++ b/scripts/build-adreno740-accelerator.py
+@@ -41,7 +41,8 @@ FILESET = ARCH == 'arm64e' and IOS_VERSION.split('.')[0] == '27'
+ BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
+ if os.environ.get('UNIXNU_XNU_TARGET') != 'macosx':
+     BUILD = '24A446'
+-BASE = 'IOAccelerator' if BUILD == '26C5035r' else 'IOAcceleratorES'
++MACOS_BUILDS = ('26C5035r', '26C91')
++BASE = 'IOAccelerator' if BUILD in MACOS_BUILDS else 'IOAcceleratorES'
+ plan_path = ROOT / (f'build/gpu-analysis/ioaccelerator-base-abi-{BUILD}.json' if FILESET else 'build/gpu-analysis/ioaccelerator-base-abi.json')
+ # The audit of the original base class needs the hardware-observed parent evidence of the audited kernel; its recorded result
+ # ships with the scripts and seeds a fresh tree.
+@@ -53,7 +54,7 @@ if not plan_path.exists():
+     print(run(['python3', ROOT / 'scripts/audit-target-accelerator-base.py'], text=True), end='')
+ plan = json.loads(plan_path.read_text())
+ # IOService has 168 vtable entries in the iOS-target kernel and 272 in the macOS-target one (padded kext vtables).
+-SERVICE_ENTRIES = 272 if BUILD == '26C5035r' else 168
++SERVICE_ENTRIES = 272 if BUILD in MACOS_BUILDS else 168
+ if plan['operational_overrides'] or plan['instance_bytes'] != 136 or plan['virtual_entries'] != SERVICE_ENTRIES:
+     sys.exit(f'The audited original base is not the expected 136-byte, {SERVICE_ENTRIES}-entry class without operational overrides')
+ 
+diff --git a/scripts/data/ioaccelerator-base-abi-26C91.json b/scripts/data/ioaccelerator-base-abi-26C91.json
+new file mode 100644
+index 0000000..30af593
+--- /dev/null
++++ b/scripts/data/ioaccelerator-base-abi-26C91.json
+@@ -0,0 +1,22 @@
++{
++  "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87",
++  "collection_slide": "0x1f000000000",
++  "base_class": "IOAccelerator",
++  "metaclass": "0xfffffe000cc2ebb8",
++  "instance_bytes": 136,
++  "virtual_entries": 272,
++  "operational_overrides": [],
++  "metadata_overrides": [
++    0,
++    1,
++    7
++  ],
++  "libkern_entries": [
++    16
++  ],
++  "protected_compatible_constructor_aliases": [
++    "0xfffffe000aaf0920"
++  ],
++  "nondeleting_destructor": "0xfffffe000aaf0990",
++  "evidence": "IOGraphicsFamily IOAccelerator of 0c825660283362c6: vtable 0xfffffe00085cd508, 272 entries with IOService's diversities. Slots 0, 1 (destructors) and 7 (getMetaClass) are its own; slot 16 is OSMetaClassBase::Dispatch(IORPC), which every kext-built class holds where the kernel's IOService vtable holds a reserved stub. Its MetaClass constructor passes size 0x88. Addresses from the collection's symbol table."
++}

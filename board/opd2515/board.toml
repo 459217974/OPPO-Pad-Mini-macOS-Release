@@ -383,3 +383,51 @@ unixnu = "../../work/UniXNU"
 
 [package.defconfig]
 "macos-27.3-26C5035r" = "opd2515_macos_defconfig"
+"macos-27.3.1-26C91" = "opd2515_macos_defconfig"
+
+# Values that differ for macOS 27.3.1 (26C91), used with `./unixnu <command> --os macos-27.3.1-26C91` (OPD_OS_BUILD=26C91 for the scripts here).
+[os_overrides."macos-27.3.1-26C91".payload]
+# The entries of [payload] text_fixups in the same order, at their places in 26C91 (scripts/relocate_text_fixups.py and
+# configs/text-fixup-places.toml). What each one does is described there. Not run on the device yet.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5e8a68c,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5ea73b0,c332082a,e303162a",
+  "appstoreagent,6d7388,412a009021801f91,c12a009021003591",
+  "dyld_shared_cache_arm64e.03,7069390,3f270071,3f230071",
+  "dyld_shared_cache_arm64e.03,70698b8,400900b4,4a000014",
+  "dyld_shared_cache_arm64e.01,2470604,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,2470614,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,2470678,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,2470688,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,24706ec,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,24706fc,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,2470760,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,2470770,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,2470880,e00313aa2efeff9720010034603640fd,60ca40fd0820601e2d010054610a546d",
+  "dyld_shared_cache_arm64e.01,2470890,613e40fd681f00f002d140fd2108621e,2020621e01d06c1e02306e1e21cc621e",
+  "dyld_shared_cache_arm64e.01,24708a0,0004421f,0008611e",
+  "dyld_shared_cache_arm64e.01,24c61e4,9f060071ac02005434050035e81b40f9,e81b40f9081540f90001c03d0088614e",
+  "dyld_shared_cache_arm64e.01,24c61f4,081540f90005406de00313aa010080d2,0105c03d0225c03d21d4e04e42d4e04e",
+  "dyld_shared_cache_arm64e.01,24c6204,d3e25e95e81b40f9081540f90911168b,23f8e04e44f8e04e63d8707e84d8707e",
+  "dyld_shared_cache_arm64e.01,24c6214,2005406de802639e2138681ee00313aa,6508641ea528651ea5c0611ea318631e",
+  "dyld_shared_cache_arm64e.01,24c6224,010080d27ae25e95e81b40f9081540f9,a418641e051ca04e061ca04e2510c34f",
+  "dyld_shared_cache_arm64e.01,24c6234,0005406d4b0000149f0a007141060054,4610c44fe51b00ad0840601e0104185e",
+  "dyld_shared_cache_arm64e.01,24c6244,e81b40f9081540f90005406de00313aa,2940601ee00313aa010080d2c0e25e95",
+  "dyld_shared_cache_arm64e.01,24c6254,010080d2bee25e95e81b40f9081540f9,e007406de00313aa010080d26ce25e95",
+  "dyld_shared_cache_arm64e.01,24c6264,0911168b2005406de00313aa010080d2,0041601e2141601ee20f416d40000014",
+  "dyld_shared_cache_arm64e.01,24c65f8,60010037,20010037",
+  "MenuBarAgent,442a64,0290761e,02f0771e",
+  "MenuBarAgent,454890,0090661e,00f0671e",
+  "MenuBarAgent,455080,0090661e,00f0671e",
+  "MenuBarAgent,455650,0090761e,00f0771e",
+  "MenuBarAgent,455eb8,0190661e,01f0671e",
+  "MenuBarAgent,455ee0,0290761e,02f0771e",
+  "dyld_shared_cache_arm64e.03,264d350,0090661e,00f0671e",
+  "dyld_shared_cache_arm64e.07,64963d0,60010036,1f2003d5",
+  "sharingd,116e8,8b000054,1f2003d5",
+  "rapportd,cfe04,740500b5,2b000014",
+  "rapportd,dbed4,c0110054,1f2003d5",
+  "dyld_shared_cache_arm64e.40,77cffe0,25008052,05008052",
+  "dyld_shared_cache_arm64e.40,77d0078,25008052,05008052",
+  "dyld_shared_cache_arm64e.17,19f3cac,e00314aa70688995a8c246b91fc90071,e00314aa1f2003d5a8c246b91fc90071",
+]
