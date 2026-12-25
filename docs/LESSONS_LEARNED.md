@@ -9,6 +9,7 @@
 ### L-04：严禁向内核 `.o` 静态嵌入中大型固件或配置表（防 `XnuPrelink` `__DATA_CONST` 段重叠）
 - **根因**：`XnuPrelink` 重建内核 fileset 时，原生 `__DATA_CONST` 紧邻 Apple 保留段，虚拟地址间隙极窄；向驱动目标文件静态嵌入超过十余 KB 的只读二进制 blob 极易触发 `ValueError: Native __DATA_CONST overlaps a retained segment`。
 - **硬规矩**：严禁在内核驱动 `.o` 中静态嵌入 >16 KB 的固件、传感器注册表或配置包；统一通过 `Opd2515VfsFw` 从持久化分区运行时加载，并在 `board/opd2515/configs/*.pins` 中记录 SHA-256 与字节数校验。
+- **`__TEXT` 同样有上限**：常量和字符串必须放进 `__PRELINK_TEXT` 里最大的一块空位（0x1db750 字节），日志格式字符串又只能留在 `__TEXT`。`scripts/build_and_audit.sh` 在剩余不足 32 KB 时打印字节数，放不下时列出占用最大的目标文件（`scripts/kernel_text_room.py`）；新增大表前先看这个余量。
 
 ### L-09：XNU 线程上下文关中断自旋锁禁调 `lck_spin_lock_nopreempt`，且 IRQ DMA 描述符须校验中断位
 - **根因**：`lck_spin_lock_nopreempt()` 要求 `get_preemption_level() != 0`，仅执行 `ml_set_interrupts_enabled(FALSE)` 不增加抢占计数，会直接触发 XNU 断言 panic；UFSHCI 4.0 等硬件要求每个 UTRD 显式置位 `DW0 bit 24 (UTP_REQ_DESC_INT_CMD)` 才触发 GIC SPI 完成中断。

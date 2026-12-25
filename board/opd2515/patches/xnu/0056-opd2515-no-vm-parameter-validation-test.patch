@@ -1,0 +1,29 @@
+Leave the VM parameter validation self-test out of the kernel.
+
+The test runs only when XNU's tests/vm/vm_parameter_validation program writes
+debug.test.vm_parameter_validation_kern_v2. Its strings take about 28 KB of
+native __TEXT, which has to fit one free run of the collection's __PRELINK_TEXT.
+Nothing else refers to these two files.
+
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -256,7 +256,6 @@
+ osfmk/tests/bitmap_test.c		optional config_xnupost
+ osfmk/tests/test_thread_call.c          optional config_xnupost
+ osfmk/tests/vfp_state_test.c		optional config_xnupost
+-osfmk/tests/vm_parameter_validation_kern.c	optional development
+ osfmk/tests/bcopy_test.c	    optional development
+ ./mach/telemetry_notification_user.c optional config_telemetry
+ osfmk/bank/bank.c			standard
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -545,7 +545,6 @@
+ bsd/tests/readonly_proc_tests_sysctl.c      optional config_xnupost
+ bsd/tests/tree_tests_sysctl.c      optional config_xnupost bound-checks
+ bsd/tests/sau_tests_sysctl.c      optional config_xnupost bound-checks
+-bsd/tests/vm_parameter_validation_kern_bsd.c	optional development
+ 
+ 
+ bsd/net/skywalk_stubs.c				standard bound-checks

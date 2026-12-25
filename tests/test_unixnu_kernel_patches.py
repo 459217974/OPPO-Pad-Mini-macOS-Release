@@ -213,6 +213,14 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/",
                 "vnop_ioctl_desc",
             ],
+            "0055-opd2515-no-scaled-gear-images.patch": [
+                "+#define PEXPERT_NO_2X_IMAGES 1",
+                "+#define PEXPERT_NO_3X_IMAGES 1",
+            ],
+            "0056-opd2515-no-vm-parameter-validation-test.patch": [
+                "-osfmk/tests/vm_parameter_validation_kern.c",
+                "-bsd/tests/vm_parameter_validation_kern_bsd.c",
+            ],
             "0046-opd2515-cs-bitmap-skip-text-fixup-pages.patch": [
                 "cs_text_fixup_page_targeted",
                 "cs_timebase_page_has_fixup",

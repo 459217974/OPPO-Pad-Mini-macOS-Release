@@ -46,3 +46,5 @@
 0049-opd2515-user-ssbs.patch
 0050-opd2515-inner-shareable.patch
 0051-opd2515-simulator-runtime.patch
+0055-opd2515-no-scaled-gear-images.patch
+0056-opd2515-no-vm-parameter-validation-test.patch

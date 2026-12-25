@@ -1,0 +1,59 @@
+Leave the 2x and 3x boot gear images out of the kernel.
+
+Native __TEXT has to fit one free run of the collection's __PRELINK_TEXT, and
+these two tables take 79872 bytes of it. The boot screen draws the progress
+meter: vc_progress_withmeter is 3 unless the "meter" boot argument clears bit 0,
+and vc_progress_set() then returns before it starts vc_progress_task(), the only
+reader of the gear images. With the meter off, vc_progress_task() draws nothing
+for a scale without data. PEXPERT_NO_3X_IMAGES is XNU's own switch;
+PEXPERT_NO_2X_IMAGES does the same for the 2x table.
+
+diff --git a/pexpert/pexpert/GearImage.h b/pexpert/pexpert/GearImage.h
+--- a/pexpert/pexpert/GearImage.h
++++ b/pexpert/pexpert/GearImage.h
+@@ -3465,6 +3465,7 @@
+ };
+ #endif /* !PEXPERT_NO_3X_IMAGES */
+ 
++#if !PEXPERT_NO_2X_IMAGES
+ const unsigned char gGearPict2x[4 * kGearFrames * kGearWidth * kGearHeight] = {
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+@@ -5003,6 +5004,7 @@
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+ };
++#endif /* !PEXPERT_NO_2X_IMAGES */
+ 
+ const unsigned char gGearPict[kGearFrames * kGearWidth * kGearHeight] = {
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+diff --git a/pexpert/pexpert/pe_images.h b/pexpert/pexpert/pe_images.h
+--- a/pexpert/pexpert/pe_images.h
++++ b/pexpert/pexpert/pe_images.h
+@@ -27,6 +27,14 @@
+  */
+ 
+ #include <console/video_console.h>
++/*
++ * OPD2515: boot draws the progress meter (vc_progress_withmeter), which has its
++ * own images. vc_progress_task(), the only reader of the gear images, draws
++ * nothing for a scale without data. The 1x image stays because
++ * vc_progress_initialize() returns early without it.
++ */
++#define PEXPERT_NO_2X_IMAGES 1
++#define PEXPERT_NO_3X_IMAGES 1
+ #include <pexpert/GearImage.h>
+ 
+ struct boot_progress_element {
+@@ -41,7 +49,11 @@
+ static const unsigned char * default_noroot_data;
+ 
+ static const unsigned char * default_progress_data1x = gGearPict;
++#if !PEXPERT_NO_2X_IMAGES
+ static const unsigned char * default_progress_data2x = gGearPict2x;
++#else
++static const unsigned char * default_progress_data2x = NULL;
++#endif
+ #if !PEXPERT_NO_3X_IMAGES
+ static const unsigned char * default_progress_data3x = gGearPict3x;
+ #else

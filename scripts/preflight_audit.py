@@ -1429,6 +1429,7 @@ def gate_c_host_unit_test(
             "scripts/prepare_esp_upgrade.py",
         ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_kernel_text_room", "tests/test_kernel_text_room.py", ["scripts/kernel_text_room.py", "scripts/build_and_audit.sh"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_s6_wifi_dispatch", "tests/test_s6_wifi_dispatch.py",
          ["board/opd2515/package/Opd2515Stage6.cpp", "board/opd2515/package/Opd2515Wifi.cpp"]),
