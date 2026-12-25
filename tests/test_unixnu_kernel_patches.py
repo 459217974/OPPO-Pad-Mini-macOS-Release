@@ -292,6 +292,14 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         for idx, anchor in enumerate(anchors):
             self.assertIn(anchor, rb, f"NativeRamBlock.cpp missing build-opd2515-drivers.py anchor #{idx}")
             rb = rb.replace(anchor, "/*PATCHED*/", 1)
+        for anchor in (
+            'volatile uint32_t native_data_write_back = 0;\n',
+            '  struct StoreOps {\n    bool cached = false;\n',
+            '    bool sync() { return native_ufs_store_sync(); }\n  };\n',
+            '      if (!ok) {\n        __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
+            '    if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
+        ):
+            self.assertIn(anchor, rb, "NativeRamBlock.cpp missing a write-latch anchor of build-opd2515-drivers.py")
         self.assertNotIn("IOMallocZero(4096)", rb, "Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp")
 
     def test_xnuprelink_unit_tests_pass(self) -> None:

@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host test of the way NativeRamBlock stops its writes after a failed store command. tests/test_ram_block_latch.py cuts the
+// members under test out of NativeRamBlock.cpp, after the replacements of build-opd2515-drivers.py, into the two .inc files.
+#undef NDEBUG
+#include <cassert>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "DirectDisk.h"
+#include "Opd2515RamLatch.h"
+
+typedef int IOReturn;
+enum { kIOReturnSuccess = 0, kIOReturnIOError = 5 };
+enum { kIODirectionIn = 1, kIODirectionOut = 2 };
+struct IOLock {};
+struct IORWLock {};
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+static void IORWLockRead(IORWLock *) {}
+static void IORWLockWrite(IORWLock *) {}
+static void IORWLockUnlock(IORWLock *) {}
+static uint64_t gClock = 0;
+static uint64_t mach_absolute_time() { return ++gClock; }
+static bool PE_parse_boot_argn(const char *, void *, unsigned long) { return false; }
+
+struct IOMemoryDescriptor {
+  int direction;
+  std::vector<uint8_t> data;
+  int getDirection() const { return direction; }
+  uint64_t readBytes(uint64_t at, void *p, uint64_t n) { memcpy(p, &data[at], n); return n; }
+  uint64_t writeBytes(uint64_t at, const void *p, uint64_t n) { memcpy(&data[at], p, n); return n; }
+};
+
+// The store window, with one injected failure per kind of command.
+static std::vector<uint8_t> gMedium;
+static bool gFailRead, gFailWrite, gFailSync;
+static unsigned gWrites, gSyncs;
+static std::vector<std::string> gLog;
+
+extern "C" {
+static uint64_t native_data_persist_loaded, native_data_persist_writes, native_data_persist_syncs, native_data_persist_errors,
+    native_data_persist_present, native_data_flushes, native_data_flush_ticks, native_data_flush_blocks, native_data_timer_flushes;
+static uint32_t native_data_persist_state, native_data_write_latched;
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+
+static int native_ufs_store_read(uint64_t b, uint32_t n, void *d) {
+  if (gFailRead) return 0;
+  memcpy(d, &gMedium[b * 4096], (size_t) n * 4096);
+  return 1;
+}
+int native_ufs_store_readv(const NativeUfsStoreRun *r, uint32_t count) {
+  for (uint32_t k = 0; k < count; ++k) if (!native_ufs_store_read(r[k].rel, r[k].blocks, r[k].dst)) return 0;
+  return 1;
+}
+static int native_ufs_store_write(uint64_t b, uint32_t n, const void *s) {
+  ++gWrites;
+  if (gFailWrite) return 0;
+  memcpy(&gMedium[b * 4096], s, (size_t) n * 4096);
+  return 1;
+}
+static int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { return native_ufs_store_write(b, n, s); }
+static int native_ufs_store_sync(void) { ++gSyncs; return gFailSync ? 0 : 1; }
+static int sm8845_ufs_failure_text(uint64_t since, char *buf, size_t len) {
+  assert(since != 0 && since <= gClock);
+  snprintf(buf, len, "test reason");
+  return 1;
+}
+__attribute__((format(printf, 1, 2))) static void sm8845_usbcon_printf(const char *fmt, ...) {
+  char line[384];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  gLog.push_back(line);
+}
+}
+
+class NativeRamBlock {
+ public:
+  static constexpr uint32_t kStagePages = 64;
+  static constexpr unsigned kReadExtra = 3;
+  static constexpr uint64_t kPages = 256;
+  RamSparseDisk sparse = {};
+  SeedDisk big = {};
+  bool isBig = false;
+  persist::Overlay overlay;
+  IOLock lock;
+  IORWLock rwLock;
+  IOLock *bitLock = &lock, *flushMutex = &lock;
+  IORWLock *flushRw = &rwLock;
+  bool directFailed = false, writeBack = true, unflushed = false;
+  std::vector<uint8_t *> pages;
+  std::vector<uint8_t> bits, dirty, stage;
+
+  uint8_t *takeStage() { return stage.data(); }
+  uint8_t *tryTakeStage() { return nullptr; }
+  void giveStage(uint8_t *) {}
+  void takeRange(uint64_t, uint64_t) {}
+  void giveRange(uint64_t, uint64_t) {}
+  void armFlush() {}
+
+#include "ram_block_members.inc"
+
+  IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
+
+  NativeRamBlock()
+      : pages(kPages, nullptr), bits(persist::bitmapBlocks(kPages) * persist::kBlock), dirty(persist::bitmapBlocks(kPages)),
+        stage(kStagePages * 4096) {
+    sparse.bytes = kPages * 4096;
+    sparse.pages = pages.data();
+    gMedium.assign(persist::windowBlocks(kPages) * 4096, 0);
+    gFailRead = gFailWrite = gFailSync = false;
+    gWrites = gSyncs = 0;
+    gLog.clear();
+    native_data_write_latched = 0;
+    native_data_persist_errors = 0;
+    overlay.dirty = dirty.data();
+    StoreOps store;
+    store.cached = true;
+    uint8_t digest[32] = {1};
+    assert(overlay.open(store, kPages, digest, false, bits.data(), true) == persist::Open::Fresh);
+    gWrites = gSyncs = 0;
+  }
+
+  IOReturn io(int direction, uint64_t offset, uint64_t bytes, uint8_t fill, std::vector<uint8_t> *out = nullptr) {
+    IOMemoryDescriptor b = {direction, std::vector<uint8_t>(bytes, fill)};
+    uint64_t done = 0, waited = 0;
+    const IOReturn rc = directReadWrite(&b, offset, bytes, &done, &waited);
+    if (out) *out = b.data;
+    return rc;
+  }
+  IOReturn write(uint64_t offset, uint64_t bytes, uint8_t fill) { return io(kIODirectionOut, offset, bytes, fill); }
+  void expectRead(uint64_t offset, uint64_t bytes, uint8_t want) {
+    std::vector<uint8_t> got;
+    assert(io(kIODirectionIn, offset, bytes, 0xee, &got) == kIOReturnSuccess);
+    for (uint8_t v : got) assert(v == want);
+  }
+};
+
+#include "ram_block_direct.inc"
+
+// After the first failure: one line, no store command for later writes and flushes, reads as before.
+static void expectStopped(NativeRamBlock &d, const char *entry) {
+  assert(d.directFailed && native_data_write_latched == 1);
+  assert(gLog.size() == 1);
+  assert(gLog[0].find(entry) != std::string::npos);
+  assert(gLog[0].find("ufs=\"test reason\"") != std::string::npos);
+  gFailRead = gFailWrite = gFailSync = false;
+  const unsigned writes = gWrites, syncs = gSyncs;
+  for (int i = 0; i < 3; ++i) {
+    assert(d.write(4096 * 20, 8192, 0x55) == kIOReturnIOError);
+    assert(d.write(4096 * 20 + 512, 512, 0x55) == kIOReturnIOError);
+    assert(!d.flushStore(false) && !d.flushStore(true));
+  }
+  assert(gWrites == writes && gSyncs == syncs && gLog.size() == 1);
+  d.expectRead(0, 4096 * 4, 0x11);
+  assert(native_data_persist_errors == 1);
+}
+
+int main() {
+  {
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess && d.flushStore(false));
+    assert(gLog.empty() && !d.directFailed && native_data_write_latched == 0);
+    gFailWrite = true;
+    assert(d.write(4096 * 8, 4096 * 2, 0x22) == kIOReturnIOError);
+    char want[64];
+    snprintf(want, sizeof(want), "by=write blk=%llu cnt=2", (unsigned long long) persist::pageBlock(d.overlay.pages, 8));
+    expectStopped(d, want);
+  }
+  {
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess);
+    gFailSync = true;
+    assert(!d.flushStore(false));
+    expectStopped(d, "by=flush blk=0 cnt=0");
+  }
+  {
+    // The bitmap write inside a flush: the entry stays "flush", the block names the bitmap.
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess);
+    gFailWrite = true;
+    assert(!d.flushStore(true));
+    expectStopped(d, "by=flush blk=1 cnt=1");
+  }
+  {
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess);
+    gFailRead = true;
+    assert(d.write(4096 + 512, 512, 0x33) == kIOReturnIOError);
+    char want[64];
+    snprintf(want, sizeof(want), "by=rmw-read blk=%llu cnt=1", (unsigned long long) persist::pageBlock(d.overlay.pages, 1));
+    expectStopped(d, want);
+  }
+  {
+    // A failed read of the disk itself does not stop the writes.
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess);
+    gFailRead = true;
+    assert(d.io(kIODirectionIn, 0, 4096, 0) == kIOReturnIOError);
+    gFailRead = false;
+    assert(!d.directFailed && native_data_write_latched == 0 && gLog.empty());
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess && d.flushStore(false));
+  }
+  puts("PASS: ram_block_latch_host_test (write, SYNC, bitmap and old-page read failures: one line, later writes refused, reads work)");
+  return 0;
+}

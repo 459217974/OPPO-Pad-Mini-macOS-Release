@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../board/opd2515/package/Opd2515RamLatch.h"
 #include "../board/opd2515/package/Opd2515UfsQueue.h"
 
 namespace {
@@ -436,6 +437,20 @@ void testStatisticsAndLogLimit() {
     assert(!opd_ufs_log_allow(&l, 2001 + OPD_UFS_LOG_GAP_US, &dropped));
 }
 
+void testWriteLatch() {
+    bool latched = false;
+    assert(opd2515_write_latch(&latched) && latched);
+    assert(!opd2515_write_latch(&latched) && !opd2515_write_latch(&latched) && latched);
+
+    Opd2515StoreFault f;
+    assert(f.note(true, Opd2515StoreFault::kRead, 1, 1) && f.op == Opd2515StoreFault::kNone);
+    assert(!f.note(false, Opd2515StoreFault::kRead, 42, 1));
+    assert(!f.note(false, Opd2515StoreFault::kWrite, 43, 2)); // the first failure stays
+    assert(f.block == 42 && f.count == 1 && strcmp(f.entry(false), "rmw-read") == 0 && strcmp(f.entry(true), "flush") == 0);
+    Opd2515StoreFault w;
+    assert(!w.note(false, Opd2515StoreFault::kWrite, 7, 64) && strcmp(w.entry(false), "write") == 0);
+}
+
 } // namespace
 
 int main() {
@@ -447,6 +462,7 @@ int main() {
     testInjectedBusyCannotFail();
     testSlotOutOfServiceEndsTheWait();
     testStatisticsAndLogLimit();
-    std::printf("PASS: ufs_queue_host_test (8/8 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost slots, statistics + ASan/UBSan)\n");
+    testWriteLatch();
+    std::printf("PASS: ufs_queue_host_test (9/9 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost slots, statistics, write latch + ASan/UBSan)\n");
     return 0;
 }
