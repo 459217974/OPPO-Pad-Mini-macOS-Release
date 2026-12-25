@@ -122,9 +122,83 @@ void testHeat() {
     assert(chargeHeatStep(h, 0u, kThermalProfileBalanced, 1000, 500) == 0u);
 }
 
+// A plain charger that holds its voltage up to holdMa, read every 500 ms, for so many rounds.
+struct Plug {
+    PlainBoost p = { 0, false, 0u, kPlainTop, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint64_t now = 100000u;
+    int32_t holdMa = 3000, most = 0;
+    bool mayRaise = true;
+    void rounds(unsigned n) {
+        for (unsigned i = 0u; i < n; ++i, now += 500u) {
+            const int32_t mv = p.haveMa <= holdMa ? 4900 : 4300;
+            const int32_t want = plainStep(p, mayRaise, mv, now - 20u, 3900, now);
+            assert(want <= p.haveMa + 400);                            // never two steps at once
+            plainSaid(p, want, now + 30u);
+            if (want > most) most = want;
+        }
+    }
+};
+void testPlain() {
+    Plug a;
+    assert(plainRead(a.p, 500000, a.now));
+    a.rounds(40u);
+    assert(a.p.haveMa == 2000 && a.most == 2000 && plainRaised(a.p));
+    a.now += kPlainFellMs;
+    assert(!plainWatches(a.p, a.now));
+    // Weak ones: the step below what they cannot hold, and no second try.
+    const int32_t steps[] = { 500, 900, 1200, 1500, 1750 };
+    for (unsigned i = 0u; i < 5u; ++i) {
+        Plug b;
+        b.holdMa = steps[i] + 10;
+        assert(plainRead(b.p, -1, b.now));
+        b.rounds(200u);
+        assert(b.p.haveMa == steps[i] && b.p.top == i);
+        assert(b.most == (i < 4u ? steps[i + 1u] : 2000));
+    }
+    // One low reading, and an old one, mean nothing.
+    Plug c;
+    assert(plainRead(c.p, 2000000, c.now) && c.p.step == kPlainTop);
+    c.now += 1000u;
+    assert(plainStep(c.p, true, 4300, c.now - 10u, 3900, c.now) == 2000);
+    assert(plainStep(c.p, true, 4300, c.now - 10u, 3900, c.now + 500u) == 2000);
+    assert(plainStep(c.p, true, 4900, c.now + 900u, 3900, c.now + 1000u) == 2000);
+    assert(plainStep(c.p, true, 4300, c.now + 1900u, 3900, c.now + 2000u) == 2000);
+    assert(plainStep(c.p, true, 4300, c.now + 2400u, 3900, c.now + 2500u) == 1750);
+    // Nothing is raised when it must not be; the input that is off is left alone.
+    Plug d;
+    d.mayRaise = false;
+    assert(plainRead(d.p, 500000, d.now));
+    d.rounds(40u);
+    assert(d.p.haveMa == 500);
+    assert(!plainRead(d.p, 0, d.now) && !d.p.on);
+    // It falls down: soon after a step up, or only for a moment, one step less. Later and for longer: nothing. For 10 s: another charger.
+    struct { uint32_t after, away; uint8_t top; } falls[] = {
+        { 5000u, 5000u, 4u }, { 60000u, 1000u, 4u }, { 60000u, 5000u, 5u }, { 5000u, 10000u, 5u } };
+    for (const auto &f : falls) {
+        Plug e;
+        assert(plainRead(e.p, 500000, e.now));
+        while (e.p.haveMa != 2000) e.rounds(1u);
+        e.now = e.p.raisedAt + f.after;
+        plainGone(e.p, e.now);
+        plainGone(e.p, e.now + 400u);
+        plainBack(e.p, e.now + f.away);
+        assert(e.p.top == f.top && !e.p.on);
+        e.now += f.away;
+        assert(plainRead(e.p, 500000, e.now));
+        e.rounds(100u);
+        assert(e.p.haveMa == kPlainMa[f.top]);
+    }
+    // The limit is found lower right after a step up: VBUS was away and nobody saw it.
+    Plug g;
+    assert(plainRead(g.p, 500000, g.now));
+    while (g.p.haveMa != 1500) g.rounds(1u);
+    assert(plainRead(g.p, 500000, g.now + 2000u) && g.p.top == 2u && g.p.haveMa == 500);
+}
+
 } // namespace
 
 int main() {
+    testPlain();
     testHeat();
     testInputOff();
     testRelease();

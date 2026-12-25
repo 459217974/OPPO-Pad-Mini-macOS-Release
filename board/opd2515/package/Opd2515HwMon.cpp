@@ -1478,6 +1478,7 @@ static void registerSysctls() {
     regChild(&gOidChargeRescue, "charge_rescue", kRwIntRoot, sysctlChargeRescue, "I", "Ordinary charging returns when the charging thread hangs for 10 s (0=only log it)");
     regChild(&gOidChargeSwitch[kOpdChargeGuards], "charge_guards", kRwIntRoot, sysctlChargeSwitch<kOpdChargeGuards>, "I", "Charging: pumps and input are looked at after every command, stricter limits (0=off, 1=on)");
     regChild(&gOidChargeSwitch[kOpdBadCableHold], "bad_cable_hold", kRwIntRoot, sysctlChargeSwitch<kOpdBadCableHold>, "I", "No SuperVOOC after the adapter has called the cable bad, until its power goes away (0=try again, 1=on)");
+    regChild(&gOidChargeSwitch[kOpdPlainBoost], "plain_charger_boost", kRwIntRoot, sysctlChargeSwitch<kOpdPlainBoost>, "I", "Up to 2 A from a plain 5 V wall charger, in steps; never from a computer (0=firmware's 0.5 A, 1=on)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "Panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");

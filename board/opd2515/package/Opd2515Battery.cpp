@@ -1367,6 +1367,8 @@ public:
         out->centiC = watchCentiC;
         out->oemCentiC = oemTempCentiC;
         out->hidden = tempWatch.hidden;
+        out->vbusMv = vals[11] / 1000;
+        out->vbusAgeMs = age(11u);
     }
 
     void setFastPoll(uint32_t on) {

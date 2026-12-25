@@ -74,6 +74,97 @@ static inline uint8_t chargeHeatStep(ChargeHeat &h, uint8_t pressure, uint8_t pr
     return own > pressure ? own : pressure;
 }
 
+// ---- A plain 5 V wall charger ----
+// The firmware takes 0.5 A from it until somebody says more. The stock driver asks for 10 W, 2 A at 5 V, in steps, and goes one step back when
+// VBUS gives way. Only for a charger that the firmware calls type 2 (D+ and D- joined, no data) in this very round: a computer's port never
+// gets more than kPlainMa[0] from here.
+constexpr uint16_t kPlainMa[] = { 500u, 900u, 1200u, 1500u, 1750u, 2000u };
+constexpr uint8_t  kPlainTop = sizeof(kPlainMa) / sizeof(kPlainMa[0]) - 1u;
+constexpr uint8_t  kPlainLow = 2u;             // so many low readings in a row: a step back
+constexpr uint8_t  kPlainMute = 3u;            // so many rounds without the type: back to the first step
+constexpr uint32_t kPlainSettleMs = 200u;      // VBUS counts so long after a limit was confirmed
+constexpr uint32_t kPlainFellMs = 15000u;      // VBUS gone so soon after a step up: because of it
+constexpr uint32_t kPlainBlinkMs = 3000u;      // gone for less than this: the charger, not a hand
+constexpr uint32_t kPlainForgetMs = 10000u;    // gone for longer: another charger
+constexpr uint32_t kPlainLookMs = 10000u;      // so often is the limit read back
+struct PlainBoost {
+    int32_t  haveMa;     // the limit this code has had confirmed or has read while it was at work; 0 = none
+    bool     on;         // at work, haveMa is what the firmware has
+    uint8_t  step, top;  // top: this charger holds no more
+    uint8_t  low, mute;
+    uint64_t raisedAt, saidAt, seenAt, goneAt, lookedAt;
+};
+
+static inline void plainFell(PlainBoost &p) { p.top = p.step != 0u ? static_cast<uint8_t>(p.step - 1u) : 0u; }
+
+// The limit was read: at the beginning, after a session or a sleep, and every kPlainLookMs. False: the input is off, nothing is to be done.
+static inline bool plainRead(PlainBoost &p, int32_t ua, uint64_t now) {
+    p.lookedAt = now;
+    if (ua == 0) { p.on = false; return false; }
+    const int32_t ma = ua < 0 ? kPlainMa[0] : ua / 1000;
+    if (p.on && ma == p.haveMa) return true;
+    // Less than was confirmed: VBUS was away for a moment that nobody saw.
+    if (p.on && ma < p.haveMa && p.raisedAt != 0u && now - p.raisedAt < kPlainFellMs) plainFell(p);
+    p.haveMa = ma;
+    p.step = 0u;
+    while (p.step < p.top && kPlainMa[p.step + 1u] <= ma) p.step++;
+    p.low = 0u;
+    p.raisedAt = 0u;
+    p.saidAt = now;
+    p.on = true;
+    return true;
+}
+
+// One round with a plain charger. vbusAt: when VBUS was read. The answer is the limit it shall have, in mA.
+static inline int32_t plainStep(PlainBoost &p, bool mayRaise, int32_t vbusMv, uint64_t vbusAt, int32_t vbatMv, uint64_t now) {
+    if (p.haveMa != kPlainMa[p.step] || vbusAt <= p.seenAt || vbusAt <= p.saidAt + kPlainSettleMs) return kPlainMa[p.step];
+    p.seenAt = vbusAt;
+    if (vbusMv < (vbatMv > 4100 ? 4550 : 4500)) {
+        if (++p.low >= kPlainLow && p.step != 0u) {
+            plainFell(p);
+            p.step = p.top;
+            p.low = 0u;
+            p.raisedAt = 0u;
+        }
+    } else {
+        p.low = 0u;
+        if (mayRaise && p.step < p.top) {
+            p.step++;
+            p.raisedAt = now;
+        }
+    }
+    return kPlainMa[p.step];
+}
+
+static inline void plainSaid(PlainBoost &p, int32_t ma, uint64_t now) {
+    p.haveMa = ma;
+    p.saidAt = now;
+}
+
+static inline void plainGone(PlainBoost &p, uint64_t now) {
+    if (p.goneAt == 0u) p.goneAt = now;
+}
+
+// There is power again.
+static inline void plainBack(PlainBoost &p, uint64_t now) {
+    if (p.goneAt == 0u) return;
+    const uint64_t away = now - p.goneAt;
+    if (away >= kPlainForgetMs) p.top = kPlainTop;
+    else if (p.step != 0u && (away < kPlainBlinkMs || (p.raisedAt != 0u && p.goneAt - p.raisedAt < kPlainFellMs))) plainFell(p);
+    p.goneAt = 0u;
+    p.step = 0u;
+    p.raisedAt = 0u;
+    p.on = false;
+}
+
+// VBUS is read every 500 ms while something may change.
+static inline bool plainWatches(const PlainBoost &p, uint64_t now) {
+    return p.on && (p.step < p.top || p.low != 0u || (p.raisedAt != 0u && now - p.raisedAt < kPlainFellMs));
+}
+
+// What is left to be undone: a limit above the first step.
+static inline bool plainRaised(const PlainBoost &p) { return p.haveMa > kPlainMa[0]; }
+
 } // namespace opd2515_charge
 
 #endif // OPD2515_CHARGE_RULES_H

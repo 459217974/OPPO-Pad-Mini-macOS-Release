@@ -60,6 +60,10 @@ struct World {
     uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
     uint32_t sessions = 0u, asked9 = 0u, falls = 0u, toPump = 0u;   // toPump: D+/D- put at the pump
     bool     sessionWas = false;
+    int32_t  holdMa = 5000;                 // a plain charger: above this VBUS gives way, or
+    bool     collapses = false;             // it switches off for 2 s
+    bool     usbPort = false;               // a computer without PD: type 1
+    int32_t  mostMa = 0;                    // the largest limit it had
     bool     weak = false;                  // the adapter gives 0.6 A, whatever it was asked for
     bool     drags = false;                 // it does not follow a lower current
     uint32_t ppsMv = 0u;
@@ -327,6 +331,8 @@ static void tell(uint32_t prop, int32_t val) {                    // a SET on it
     if (prop == W.lose && W.loseTimes != 0u) { W.loseTimes--; return; }
     if (static_cast<int32_t>(prop) != W.refuse) {
         W.fw[prop] = val;
+        if (prop == kPropIclOrSusp && W.kind == kPlain && val / 1000 > W.mostMa) W.mostMa = val / 1000;
+        if (prop == kPropIclOrSusp && W.kind == kPlain && W.collapses && val / 1000 > W.holdMa && W.vbus) { W.awayAt = now() + 300u; W.backAt = now() + 2300u; }
         if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + W.slowMs; }
         if (prop == kPropPpsVoltMv) W.ppsMv = static_cast<uint32_t>(val);
         if (prop == kPropPpsCurrMa && W.kind == kPdPps && W.vbus) { W.mvNext = W.ppsMv; W.mvAt = now() + 50u; }
@@ -384,6 +390,8 @@ extern "C" void opd2515_battery_get_sample(opd2515_watch::BatterySample *out) {
     w.vbatMv = W.vbatMv;
     w.ibatMa = D.ibatMa;
     w.centiC = w.oemCentiC = D.centiC;
+    w.vbusMv = D.vbusMv;
+    w.vbusAgeMs = w.ageMs[0];
 }
 extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *t) {
     *t = {};
@@ -414,6 +422,7 @@ static void driverRound() {                                     // onRefresh and
         if (W.mute != 0u) W.mute--;
         if (D.onlineKnown) D.online = W.vbus;
         D.vbusMv = W.vbus ? static_cast<int32_t>(W.mv) : 0;
+        if (W.vbus && W.kind == kPlain && W.fw[kPropIclOrSusp] / 1000 > W.holdMa) D.vbusMv = 4300;
     }
     if (const uint32_t what = opd2515_fastchg_watch()) {
         D.back = {};
@@ -450,7 +459,7 @@ static void firmware() {
         W.getAt = 0u;
         const bool pd = W.kind == kPdFixed || W.kind == kPdPps;
         D.getProp = W.getProp;
-        D.getVal = W.getProp == kPropChgType ? (!W.vbus ? 0 : pd ? 6 : W.kind == kMac ? 17 : 2) : W.getProp < 128u ? W.fw[W.getProp] : 0;
+        D.getVal = W.getProp == kPropChgType ? (!W.vbus ? 0 : pd ? 6 : W.kind == kMac ? 17 : W.usbPort ? 1 : 2) : W.getProp < 128u ? W.fw[W.getProp] : 0;
         D.getSeq++;
     }
     if (W.pdoAt != 0u && now() >= W.pdoAt) { W.pdoAt = 0u; D.pdoSeq++; }
@@ -463,6 +472,7 @@ static void charger() {
         W.falls++;
         W.mv = 5000u;
         W.mvNext = 0u;
+        if (W.kind == kPlain) W.fw[kPropIclOrSusp] = 500000;               // forgotten with VBUS
         D.next = now() + 20u;                                              // the firmware tells of it
     }
     if (W.backAt != 0u && now() >= W.backAt) {
@@ -1175,6 +1185,93 @@ static void testBadCable() {
     }
 }
 
+// A plain 5 V charger, with the switch on.
+static void beginPlain(uint32_t on = 1u) {
+    begin(kPlain);
+    W.fw[kPropIclOrSusp] = 500000;
+    opd2515_fastchg_switch_set(kOpdPlainBoost, on);
+}
+static int32_t limitMa() { return W.fw[kPropIclOrSusp] < 0 ? 500 : W.fw[kPropIclOrSusp] / 1000; }
+static void testPlainCharger() {
+    int32_t ma = 0;
+    // Off: the firmware's own.
+    beginPlain(0u);
+    run(300);
+    assert(W.mostMa <= 0);
+    // On: 2 A, and 0.5 A again when the thread ends.
+    beginPlain();
+    at(120000u, [&] { ma = limitMa(); assert(D.fast == 0u); });
+    run(300);
+    assert(ma == 2000 && W.mostMa == 2000 && limitMa() == 500 && W.bothOn == 0u);
+    // The switch goes off meanwhile.
+    beginPlain();
+    at(120000u, [] { opd2515_fastchg_switch_set(kOpdPlainBoost, 0u); });
+    at(122000u, [&] { ma = limitMa(); });
+    run(300);
+    assert(W.mostMa == 2000 && ma == 500);
+    // It holds 1.6 A: VBUS gives way, or it switches off, once.
+    for (unsigned how = 0u; how < 2u; ++how) {
+        beginPlain();
+        W.holdMa = 1600;
+        W.collapses = how == 1u;
+        at(600000u, [&] { ma = limitMa(); });
+        run(601);
+        assert(ma == 1500 && W.mostMa == 1750 && W.falls <= 1u);
+    }
+    // An answer gets lost, or every one to a limit: at the end nothing is left above 0.5 A, as far as the firmware listens.
+    beginPlain();
+    at(100000u, [] { W.lose = kPropIclOrSusp; W.loseTimes = 2u; opd2515_fastchg_switch_set(kOpdPlainBoost, 0u); });
+    run(120);
+    assert(limitMa() == 500);
+    // Pulled, and a computer comes 2 s later: it is never asked for more than 0.5 A, nor for more than it offers.
+    for (unsigned mac = 0u; mac < 2u; ++mac) {
+        beginPlain();
+        size_t from = 0u;
+        at(60000u, [] { assert(limitMa() == 2000); W.in = W.vbus = false; W.fw[kPropIclOrSusp] = 500000; D.next = now() + 20u; });
+        at(62000u, [&] { W.in = W.vbus = true; if (mac != 0u) W.kind = kMac; else W.usbPort = true; D.next = now() + 20u; from = W.said.size(); });
+        run(200);
+        for (size_t i = from; i < W.said.size(); ++i) assert(W.said[i].prop != kPropIclOrSusp || W.said[i].val <= (mac != 0u ? 3000000 : 500000));
+        // The type changes without VBUS going away.
+        beginPlain();
+        at(60000u, [&] { W.usbPort = true; from = W.said.size(); });
+        at(62000u, [&] { ma = limitMa(); });
+        run(200);
+        assert(ma == 500);
+        for (size_t i = from; i < W.said.size(); ++i) assert(W.said[i].prop != kPropIclOrSusp || W.said[i].val <= 500000);
+    }
+    // A sleep: nothing is raised in a dark wake, and the limit is looked at again after it.
+    beginPlain();
+    at(8000u, [] { gDark = true; });
+    at(60000u, [&] { ma = limitMa(); });
+    at(60001u, [] { gDark = false; W.fw[kPropIclOrSusp] = 500000; });
+    int32_t later = 0;
+    at(120000u, [&] { later = limitMa(); });
+    run(130);
+    assert(ma < 2000 && later == 2000);
+    // batt suspend: nobody writes a limit.
+    beginPlain();
+    size_t from = 0u, to = 0u;
+    at(60000u, [&] { D.susp = 1u; W.fw[kPropIclOrSusp] = 0; });
+    at(61000u, [&] { from = W.said.size(); });
+    at(90000u, [&] { to = W.said.size(); D.susp = 0u; W.fw[kPropIclOrSusp] = -1; });
+    at(120000u, [&] { later = limitMa(); });
+    run(130);
+    for (size_t i = from; i < to; ++i) assert(W.said[i].prop != kPropIclOrSusp);
+    assert(later == 2000);
+    // A PD charger and an OPPO one are charged as without the switch.
+    const Adapter other[] = { kVooc, kPdPps, kPdFixed };
+    for (const Adapter kind : other) {
+        size_t said[2] = {};
+        for (uint32_t on = 0u; on < 2u; ++on) {
+            begin(kind);
+            opd2515_fastchg_switch_set(kOpdPlainBoost, on);
+            run(120);
+            said[on] = W.said.size();
+        }
+        assert(said[0] == said[1]);
+    }
+}
+
 static void testEverything() {
     testCharges();
     testComputer();
@@ -1204,6 +1301,7 @@ int main(int argc, char **) {
     testOddCommand();
     testHeat();
     testBadCable();
+    testPlainCharger();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

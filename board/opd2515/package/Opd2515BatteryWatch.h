@@ -96,6 +96,8 @@ struct BatterySample {
     int32_t  centiC;           // the hotter sensor, with the larger part of the pumps' step added back
     int32_t  oemCentiC;        // property 67 as read
     int32_t  hidden;
+    int32_t  vbusMv;
+    uint32_t vbusAgeMs;        // judge() does not look at it
 };
 
 enum Fault : uint8_t { kFine = 0, kNoChannel, kOldSoc, kOldVolt, kOldCurr, kOldTemp, kOddSoc, kOddVolt, kOddTemp };

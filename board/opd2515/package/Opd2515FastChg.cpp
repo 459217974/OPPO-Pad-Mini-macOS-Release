@@ -331,6 +331,8 @@ struct FastChgState {
     SvoocFsm fsm = {};
     CgclState cgcl = {};
     opd2515_charge::ChargeHeat heat = {};
+    opd2515_charge::PlainBoost plain = { 0, false, 0u, opd2515_charge::kPlainTop, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    bool plainPoll = false;    // the battery driver reads fast for the plain charger
     SvoocCurveState curve = {};
     SvoocThermalGate gate = {};
     PumpLook masterLook = {}, slaveLook = {};
@@ -1942,6 +1944,90 @@ void settleDebts(bool computer) {
     if (gFc.inputOwed) giveInput();
 }
 
+void plainPoll(bool on) {
+    if (gFc.plainPoll == on) return;
+    gFc.plainPoll = on;
+    opd2515_battery_set_fast_poll(on ? 1u : 0u);
+}
+
+// Back to 0.5 A, if more was given: another port, the switch is off, nothing is plugged in. Asked for in every round until it is confirmed. An
+// input that somebody has switched off is left alone.
+__attribute__((noinline))
+void plainLower(const char *why) {
+    gFc.plain.on = false;
+    plainPoll(false);
+    if (!opd2515_charge::plainRaised(gFc.plain) || inputSuspended()) return;
+    int32_t res = -1;
+    const int rc = sendSoccpSetSync(kPropIclOrSusp, opd2515_charge::kPlainMa[0] * 1000, &res, nullptr);
+    traceAppendLine("plain icl: %d -> %umA: %s rc=%d res=%d", gFc.plain.haveMa, opd2515_charge::kPlainMa[0], why, rc, res);
+    if (rc == 0 && res == 0) {
+        opd2515_charge::plainSaid(gFc.plain, opd2515_charge::kPlainMa[0], nowMs());
+        gFc.hostIclWait = 0u;
+    }
+}
+
+// Every round with power. ok7, p7, ctype: what the firmware calls the charger right now.
+__attribute__((noinline))
+void plainRound(bool ok7, int32_t p7, uint32_t ctype, bool limPaused, const Opd2515BatteryTelemetry &t) {
+    using namespace opd2515_charge;
+    PlainBoost &p = gFc.plain;
+    if (!switchOn(kOpdPlainBoost)) {
+        plainLower("switched off");
+        return;
+    }
+    const uint64_t now = nowMs();
+    plainBack(p, now);
+    if (ok7 && isPdChargerType(ctype)) {        // it gets its own limit
+        if (p.on || p.haveMa != 0) gFc.lastAppliedIclUa = -1;
+        p.on = false;
+        p.haveMa = 0;
+        plainPoll(false);
+        return;
+    }
+    if (!ok7) {
+        if (p.mute < kPlainMute && ++p.mute == kPlainMute) plainLower("no answer");
+        return;
+    }
+    p.mute = 0u;
+    if (p7 != 2 || ctype != 2u) {
+        plainLower("not a plain charger");
+        return;
+    }
+    if (t.chgSusp != 0u || gFc.inputOwed || armedNow() == 0u) {   // off, or a sleep: the limit is read again after that
+        p.on = false;
+        plainPoll(false);
+        return;
+    }
+    if (!p.on || now - p.lookedAt >= kPlainLookMs) {
+        int32_t ua = 0;
+        if (!fetchSoccpPropRo(kPropIclOrSusp, &ua) || !plainRead(p, ua, now)) return;
+    }
+    const opd2515_watch::BatterySample &s = look();
+    const uint64_t vbusAt = s.vbusAgeMs < now ? now - s.vbusAgeMs : 0u;
+    const int32_t was = p.haveMa, want = plainStep(p, !limPaused, s.vbusMv, vbusAt, t.vbatMv, now);
+    plainPoll(plainWatches(p, now));
+    if (want == was) return;
+    int32_t res = -1;
+    const int rc = sendSoccpSetSync(kPropIclOrSusp, want * 1000, &res, nullptr);
+    if (rc == 0 && res == 0) {
+        plainSaid(p, want, nowMs());
+    } else {
+        p.on = false;                                        // read it again
+        if (want > was && rc == 0) plainFell(p);             // refused
+        if (want > was && rc != 0) p.haveMa = want;          // without an answer it may hold, and has to be undone later
+    }
+    traceAppendLine("plain icl: %d -> %dmA rc=%d res=%d (vbus=%dmV ibat=%dmA)", was, want, rc, res, s.vbusMv, t.ibatMa);
+}
+
+// A session has the input now, and what it does to VBUS says nothing about the charger.
+void plainPause() {
+    opd2515_charge::plainBack(gFc.plain, nowMs());
+    gFc.plain.on = false;
+    gFc.plain.step = 0u;
+    gFc.plain.raisedAt = 0u;
+    plainPoll(false);
+}
+
 // SuperVOOC is not tried again on a cable that the adapter has called bad.
 bool cableOk() { return !gFc.cableBad || !switchOn(kOpdBadCableHold); }
 
@@ -1965,6 +2051,9 @@ void svoocWorkerRun() {
     gFc.buckChargingEnabled = false;
     gFc.plugged = false;
     gFc.cableBad = false;
+    gFc.plain.top = opd2515_charge::kPlainTop;
+    gFc.plain.step = 0u;
+    gFc.plain.goneAt = 0u;
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u && !revoked()) {
         alive();
         const uint32_t arm = __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE);
@@ -1994,6 +2083,7 @@ void svoocWorkerRun() {
             if (wallOk) inputAtStart(ctype, t);
             if (ok7 && ctype != 0u && ctype != kChgTypePdSdp) dropPdHostLimits(!wallOk);
             if (ok7 && ctype != 0u) buckLimitsPort(gFc.buck, ctype);
+            if (!wallOk || isPdChargerType(ctype)) plainRound(ok7, p7, ctype, limPaused, t);
 
             if (wallOk && isPdChargerType(ctype)) {
                 const bool ok121 = fetchSoccpPropRo(kPropPdSvooc, &p121);
@@ -2044,6 +2134,7 @@ void svoocWorkerRun() {
                 if (wallOk && gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries && cableOk() && mayBegin()) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true);
                     if (rej == kSafeOk) {
+                        plainPause();
                         runSvoocSession(static_cast<uint8_t>(arm));
                         pauseAfterSession();
                         continue;
@@ -2060,10 +2151,15 @@ void svoocWorkerRun() {
                     }
                     gFc.buckChargingEnabled = true;
                 }
+                if (wallOk) plainRound(ok7, p7, ctype, limPaused, t);
             }
+        } else if (t.up && plugged(t)) {
+            plainLower("the port is in use");
         } else if (t.up && t.onlineValid != 0u && !t.usbOnline) { // an answer, not the lack of one
             routeAtStart(false);
             if (gFc.inputOwed) giveInput();
+            opd2515_charge::plainGone(gFc.plain, nowMs());
+            plainLower("unplugged");
             resetPerPlugState();
         }
         IOSleep(500);
@@ -2072,6 +2168,8 @@ void svoocWorkerRun() {
         safeTeardownSession("worker-exit");
     }
     dropPdHostLimits(true);
+    plainLower("the thread ends");
+    for (int i = 0; i < 2 && opd2515_charge::plainRaised(gFc.plain); ++i) plainLower("the thread ends");
     if (buckLimitsRelease(gFc.buck)) (void)opd2515_battery_soccp_set(kPropFcc, gFc.buck.wantFccUa);
     // Nobody is there any more to change what was agreed with the charger, at 5 V either.
     bool raised = __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u ||
@@ -2240,9 +2338,10 @@ void buildDiagBuf() {
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
 
-    diagAppend(&pos, "guard: rest=%u start=%u/%u owed=%u silent<=%ums hangs=%u revoked=%u rescue=%u guards=%u cableBad=%u\n",
+    diagAppend(&pos, "guard: rest=%u start=%u/%u owed=%u silent<=%ums hangs=%u revoked=%u rescue=%u guards=%u cableBad=%u plain=%d/%umA\n",
                gFc.rest.times, gFc.startChecks ? 1u : 0u, gFc.routeDue ? 1u : 0u, gFc.inputOwed ? 1u : 0u,
-               gFc.quiet.most, gFc.hangs, gFc.revoked, gFc.rescue, guards() ? 1u : 0u, gFc.cableBad ? 1u : 0u);
+               gFc.quiet.most, gFc.hangs, gFc.revoked, gFc.rescue, guards() ? 1u : 0u, gFc.cableBad ? 1u : 0u,
+               gFc.plain.haveMa, opd2515_charge::kPlainMa[gFc.plain.top]);
 
     struct PropSpec { uint32_t id; const char *name; };
     static constexpr PropSpec kProps[] = {

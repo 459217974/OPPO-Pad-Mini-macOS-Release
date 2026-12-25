@@ -69,6 +69,9 @@ sudo sysctl -w kern.opd2515.charge_guards=0    # 关掉充电的核对（1 默�
                                                # 快充限温取默认档和当前性能档中更严的一个；电池读数的年龄把睡眠时间算进去
 sudo sysctl -w kern.opd2515.bad_cable_hold=1   # 充电头报过「线材不良」后，到它断电（拔下）为止不再试 SuperVOOC，改用 PPS / 固定 PD / 普通充电
                                                # （0 默认：几秒后再试）；报过没有看 kern.opd2515_fastchg_diag 的 cableBad
+sudo sysctl -w kern.opd2515.plain_charger_boost=1   # 普通 5 V 充电头（固件报类型 2）的输入电流从 0.5 A 逐级加到 2 A：0.5/0.9/1.2/1.5/1.75/2 A，
+                                               # VBUS 连续两次低于 4.5 V（电池高于 4.1 V 时 4.55 V）就退一级；电脑口不经过这里（0 默认：固件的 0.5 A）；
+                                               # 需要快充线程在工作（kern.opd2515_fastchg 不为 0）；现值和这个充电头的上限看 kern.opd2515_fastchg_diag 的 plain
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)

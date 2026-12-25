@@ -38,6 +38,7 @@ void opd2515_fastchg_rescue_set(uint32_t on);
 enum OpdChargeSwitch {
     kOpdChargeGuards = 0,   // charge_guards, 1 unless somebody writes 0: what the driver has told the pumps and the firmware counts once it is seen
     kOpdBadCableHold,       // bad_cable_hold, 0: after an adapter has called the cable bad, no SuperVOOC until its power goes away
+    kOpdPlainBoost,         // plain_charger_boost, 0: up to 2 A from a plain 5 V wall charger
     kOpdChargeSwitches
 };
 uint32_t opd2515_fastchg_switch_get(uint32_t which);
