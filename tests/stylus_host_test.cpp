@@ -163,31 +163,11 @@ static void testCentroidTiltAndFilter() {
     assert(rd16(rep + 2) == s.x && rd16(rep + 4) == s.y && rd16(rep + 6) == 4000);
     assert(static_cast<int8_t>(rep[8]) == s.tiltX && static_cast<int8_t>(rep[9]) == s.tiltY);
 
-    // Lift hysteresis: a gap in the pen signal shorter than kStylusLiftNs does not end the stroke
-    constexpr uint64_t kFrameNs = 4166667ULL; // 240 Hz
+    // The smoother starts at the first position
     StylusFilter flt{};
     StylusSample out{};
-    StylusSample empty{};
-    uint64_t t = 1000000000ULL;
-    assert(!filterStylusSample(flt, empty, t, out)); // no pen yet
-    assert(filterStylusSample(flt, s, t, out) && out.inRange && out.x == s.x);
-    for (uint64_t gap = kFrameNs; gap < kStylusLiftNs; gap += kFrameNs) assert(!filterStylusSample(flt, empty, t + gap, out));
-    t += kStylusLiftNs;
-    assert(filterStylusSample(flt, s, t, out) && out.inRange && out.tipDown); // same stroke goes on
-
-    // The time counts from the last frame with the pen, and the lift keeps the last (x, y)
-    assert(!filterStylusSample(flt, empty, t + kFrameNs, out));
-    assert(!filterStylusSample(flt, empty, t + 2u * kFrameNs, out));
-    assert(!filterStylusSample(flt, empty, t + kStylusLiftNs - 1u, out));
-    assert(filterStylusSample(flt, empty, t + kStylusLiftNs, out));
-    assert(!out.inRange && !out.tipDown && out.x == s.x && out.y == s.y);
-    assert(!filterStylusSample(flt, empty, t + 2u * kStylusLiftNs, out)); // stays idle
-
-    // One late frame without the pen is not a lift by itself
-    assert(filterStylusSample(flt, s, t, out));
-    assert(!filterStylusSample(flt, empty, t + kStylusLiftNs + 1u, out));
-    assert(!filterStylusSample(flt, empty, t + kStylusLiftNs + kFrameNs, out));
-    assert(filterStylusSample(flt, empty, t + kStylusLiftNs + 2u * kFrameNs, out) && !out.inRange);
+    smoothStylusSample(flt, s, out);
+    assert(out.inRange && out.x == s.x && out.y == s.y);
 
     // Hover (pressure=0 -> inRange=1, tipDown=0)
     decodeStylusSample(pf, 0, scratch, s);
@@ -217,11 +197,355 @@ static void testBlePressureScaling() {
     assert(opdPenScalePressure(65535, false) == 16383);
 }
 
+// ---- when a line begins and ends ----
+// The lift rule for pen_hold=0, written down on its own: tip and range follow every frame with a position; without one the
+// pen is gone after three frames and 20 ms, without frames after 40 ms.
+struct PlainRule {
+    bool active = false;
+    uint32_t misses = 0, seen = 0;
+    uint8_t flags = 0;
+    bool frame(bool position, uint32_t press, uint32_t now) {
+        if (position) {
+            active = true; misses = 0; seen = now;
+            flags = static_cast<uint8_t>(kFlagInRange | (press >= kTipPressDeadzone ? kFlagTipSwitch : 0u));
+            return true;
+        }
+        if (!active) return false;
+        if (++misses < 3u || now < seen + 20u) return false;
+        active = false; misses = 0; flags = 0;
+        return true;
+    }
+    bool quiet(uint32_t now) {
+        if (!active || now < seen + 40u) return false;
+        active = false; misses = 0; flags = 0;
+        return true;
+    }
+};
+
+// Frames and pressures come at their own times; the driver looks at the controller every millisecond.
+struct Pen {
+    StylusContact c;
+    PenPressure p;
+    uint32_t now = 1000, frameMs = 8, pressMs = 8, x = 5000;
+    uint32_t nextFrame = 1000, nextPress = 1000;
+    bool position = true, frames = true;
+    uint32_t press = 6000;
+    uint32_t ups = 0, downs = 0, leaves = 0, upAt = 0, leftAt = 0, upX = 0, lastContactX = 0;
+    bool tip = false, near = false;
+
+    explicit Pen(bool hold = true) { c.hold.on = hold; }
+
+    void took(bool any, const StylusSample &o) {
+        if (!any) return;
+        if (o.tipDown && !tip) ++downs;
+        if (!o.tipDown && tip) { ++ups; upAt = now; upX = o.x; }
+        if (!o.inRange && near) { ++leaves; leftAt = now; }
+        if (o.tipDown) { lastContactX = o.x; assert(o.pressure >= kTipPressDeadzone); }
+        else assert(o.pressure == 0);
+        tip = o.tipDown;
+        near = o.inRange;
+    }
+    StylusSample sample() {
+        StylusSample raw{};
+        raw.loss = kLossWeak;
+        if (!position) return raw;
+        raw = StylusSample{};
+        raw.valid = raw.inRange = true;
+        x = 5000u + (x + 10u) % 15000u;
+        raw.x = static_cast<uint16_t>(x);
+        raw.y = 9000;
+        return raw;
+    }
+    void run(uint32_t ms) {
+        for (const uint32_t stop = now + ms; now != stop; ++now) {
+            if (pressMs != 0u && now >= nextPress) { p.came(press, now); nextPress = now + pressMs; }
+            StylusSample o{};
+            if (frames && now >= nextFrame) {
+                took(c.frame(sample(), p, now, o), o);
+                nextFrame = now + frameMs;
+            } else {
+                took(c.quiet(p, now, o), o);
+            }
+        }
+    }
+};
+
+// Off, which is how it starts: every report is what the plain rule says, whatever the pen does.
+static void testHoldOffIsThePlainRule() {
+    assert(!PenHold{}.on);
+    uint32_t seed = 12345u;
+    auto rnd = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 16) % n; };
+    uint32_t reports = 0, lifts = 0;
+    for (uint32_t trial = 0; trial < 200; ++trial) {
+        Pen pen(false);
+        PlainRule rule;
+        uint8_t was = 0;
+        for (uint32_t step = 0; step < 600; ++step) {
+            pen.now += 1u + (rnd(60) == 0u ? 30u + rnd(120) : rnd(6));      // now and then the driver is busy
+            if (rnd(3) == 0u) pen.p.came(rnd(3) == 0u ? rnd(6) : rnd(16384), pen.now);
+            pen.position = rnd(10) < 7u;
+            StylusSample o{};
+            bool want, got;
+            if (rnd(10) < 4u) {
+                want = rule.frame(pen.position, pen.p.value, pen.now);
+                got = pen.c.frame(pen.sample(), pen.p, pen.now, o);
+            } else {
+                want = rule.quiet(pen.now);
+                got = pen.c.quiet(pen.p, pen.now, o);
+            }
+            assert(got == want);
+            if (!got) continue;
+            uint8_t rep[kStylusReportLen] = {};
+            encodeStylusReport(o, rep);
+            assert(rep[1] == rule.flags);
+            assert(rd16(rep + 6) == ((rule.flags & kFlagTipSwitch) ? pen.p.value : 0u));
+            assert(o.x >= 5000u && o.x < 20100u);                           // a lift keeps the last place
+            ++reports;
+            if ((was & kFlagTipSwitch) && !(rep[1] & kFlagTipSwitch)) ++lifts;
+            was = rep[1];
+        }
+        uint32_t ended = 0;
+        for (uint32_t k = 0; k < kLossKinds; ++k) ended += pen.c.n.ups[k];
+        assert(ended + (pen.c.down ? 1u : 0u) == pen.c.n.downs);            // each line is counted under one reason
+    }
+    assert(reports > 10000u && lifts > 1000u);
+
+    // At 240 Hz a gap shorter than 20 ms does not end the line, and one late frame is no lift by itself.
+    Pen pen(false);
+    pen.frameMs = 4;
+    pen.run(100);
+    pen.position = false; pen.run(12);
+    pen.position = true;  pen.run(100);
+    assert(pen.ups == 0 && pen.downs == 1 && pen.c.n.bridged[kLossWeak] == 1);
+    const uint32_t seen = pen.c.seenMs;
+    pen.position = false; pen.run(100);
+    assert(pen.leaves == 1 && pen.leftAt - seen == 20u);
+    StylusSample o{};
+    Pen late(false);
+    late.run(100);
+    late.position = false;
+    late.p.came(6000, late.now + 21u);
+    assert(!late.c.frame(late.sample(), late.p, late.now + 21u, o));
+
+    // The reasons are counted here too: one lost pressure value cuts the line.
+    Pen cut(false);
+    cut.run(200);
+    cut.press = 0;    cut.run(8);
+    cut.press = 6000; cut.run(100);
+    assert(cut.downs == 2 && cut.c.n.ups[kLossPressure] == 1 && cut.c.n.cuts[kLossPressure] == 1);
+}
+
+// A lost position is measured in time, whatever the frame rate.
+static void testLostPositionIsTime() {
+    for (uint32_t frameMs : {4u, 8u}) {
+        Pen pen;
+        pen.frameMs = frameMs;
+        pen.press = 0;
+        pen.run(200);
+        assert(pen.near && !pen.tip);
+        const uint32_t seen = pen.c.seenMs;
+        pen.position = false;
+        pen.run(100);
+        assert(pen.leaves == 1 && pen.leftAt - seen == 25u);
+        assert(pen.c.n.ups[kLossWeak] == 0);     // hovering: no line ended
+    }
+    Pen pen;                                    // no frames at all
+    pen.press = 0;
+    pen.run(200);
+    const uint32_t seen = pen.c.seenMs;
+    pen.frames = false;
+    pen.run(100);
+    assert(pen.leaves == 1 && pen.leftAt - seen == 40u);
+}
+
+// The pen itself says that its tip is pressed: a gap in the position does not end the line, up to 60 ms.
+static void testPressedPenKeepsItsLine() {
+    Pen pen;
+    pen.run(200);
+    assert(pen.downs == 1 && pen.tip);
+    pen.position = false;                       // six frames: 56 ms from the last position to the next
+    pen.run(44);
+    pen.position = true;
+    pen.run(100);
+    assert(pen.ups == 0 && pen.downs == 1 && pen.c.n.bridged[kLossWeak] == 1 && pen.c.n.cuts[kLossWeak] == 0);
+    assert(pen.c.n.bridgeMaxMs == 56u);
+
+    pen.position = false;                       // longer: it ends, and counts as a cut, for the pressure never went away
+    pen.run(90);
+    pen.position = true;
+    pen.run(100);
+    assert(pen.ups == 1 && pen.downs == 2 && pen.c.n.ups[kLossWeak] == 1 && pen.c.n.cuts[kLossWeak] == 1);
+
+    Pen old;                                    // the last word from the pen is old: 25 ms
+    old.run(200);
+    old.pressMs = 0;
+    old.run(60);
+    const uint32_t seen = old.c.seenMs;
+    old.position = false;
+    old.run(60);
+    assert(old.ups == 1 && old.upAt - seen == 25u);
+}
+
+static void testShortDipOfPressure() {
+    Pen soft;
+    soft.press = 600;
+    soft.run(200);
+    soft.press = 0;
+    soft.run(24);                               // three values
+    soft.press = 560;
+    soft.run(100);
+    assert(soft.ups == 0 && soft.downs == 1 && soft.c.n.bridged[kLossPressure] == 1);
+    assert(soft.p.dips[1] == 1 && soft.p.dips[0] == 0 && soft.p.dipMaxMs == 24u);
+
+    Pen firm;
+    firm.press = 9000;
+    firm.run(200);
+    firm.press = 0;
+    firm.run(8);                                // one value
+    firm.press = 9100;
+    firm.run(100);
+    assert(firm.ups == 0 && firm.downs == 1 && firm.c.n.bridged[kLossPressure] == 1 && firm.p.dips[0] == 1);
+
+    firm.press = 0;                             // three values: the line ends; back after 24 ms, which no hand can do
+    firm.run(24);
+    firm.press = 9000;
+    firm.run(100);
+    assert(firm.ups == 1 && firm.downs == 2 && firm.c.n.cuts[kLossPressure] == 1);
+}
+
+// A real lift: how late it is reported, and where.
+static void testRealLift() {
+    Pen firm;
+    firm.press = 9000;
+    firm.run(200);
+    firm.press = 0;                             // the pen goes on hovering and moving
+    firm.run(200);
+    assert(firm.ups == 1 && firm.upAt - firm.p.lowMs == 12u);
+    assert(firm.upX == firm.lastContactX);      // no tail
+    assert(firm.near && firm.c.n.cuts[kLossPressure] == 0 && firm.leaves == 0);
+
+    Pen fast;                                   // light at the end, but falling fast
+    fast.press = 8000; fast.run(200);
+    fast.press = 3600; fast.run(8);
+    fast.press = 480;  fast.run(8);
+    fast.press = 0;    fast.run(100);
+    assert(fast.ups == 1 && fast.upAt - fast.p.lowMs == 12u);
+
+    Pen soft;
+    soft.press = 600;
+    soft.run(200);
+    soft.press = 0;
+    soft.run(200);
+    assert(soft.ups == 1 && soft.upAt - soft.p.lowMs == 25u && soft.upX == soft.lastContactX);
+
+    Pen gone;                                   // the position goes together with the pressure
+    gone.run(200);
+    gone.press = 0;
+    gone.position = false;
+    gone.run(100);
+    assert(gone.ups == 1 && gone.upAt - gone.p.lowMs == 12u && gone.leaves == 1);
+
+    Pen dots;                                   // two dots, 70 ms apart, stay two dots
+    dots.run(100);
+    dots.press = 0;    dots.run(70);
+    dots.press = 6000; dots.run(100);
+    assert(dots.downs == 2 && dots.ups == 1 && dots.c.n.cuts[kLossPressure] == 0);
+
+    Pen race;                                   // the pressure is stamped by another thread, possibly after the frame was
+    race.press = 9000;
+    race.run(200);
+    StylusSample o{};
+    race.p.came(0, race.now + 1);
+    assert(!race.c.frame(race.sample(), race.p, race.now, o) && race.c.down);
+
+    Pen off;                                    // turned off while a gap is waited out: the next frame ends the line
+    off.run(200);
+    off.p.came(0, off.now);
+    assert(!off.c.frame(off.sample(), off.p, off.now, o) && off.c.waiting);
+    off.c.hold.on = false;
+    assert(off.c.frame(off.sample(), off.p, off.now + 1, o) && o.inRange && !o.tipDown && !off.c.waiting);
+}
+
+// A command to the controller can keep the driver busy for 100 ms. Nothing was lost in that time: a frame is waiting afterwards.
+static void testBusyDriver() {
+    Pen pen;
+    pen.run(200);
+    pen.now += 100;
+    pen.p.came(pen.press, pen.now);
+    pen.run(100);
+    assert(pen.ups == 0 && pen.downs == 1 && pen.c.n.stalls == 1 && pen.c.n.stallMaxMs >= 100u);
+    pen.p.came(0, pen.now + 20);                // but a pen lifted meanwhile is lifted at the next look
+    pen.press = 0;
+    pen.now += 100;
+    const uint32_t back = pen.now;
+    pen.run(100);
+    assert(pen.ups == 1 && pen.upAt == back);
+}
+
+static void testControllerRestartEndsLine() {
+    for (bool hold : {false, true}) {
+        Pen pen(hold);
+        pen.run(200);
+        StylusSample o{};
+        assert(pen.c.end(kLossReset, pen.now, o) && !o.inRange && !o.tipDown && o.pressure == 0 && o.x == pen.lastContactX);
+        assert(pen.c.n.ups[kLossReset] == 1 && !pen.c.near && !pen.c.down);
+        assert(!pen.c.end(kLossReset, pen.now, o));
+    }
+}
+
+// Every reason has a counter of its own, from the frame to the line that ended.
+static void testReasons() {
+    std::vector<uint8_t> f(848, 0);
+    const size_t info = 14 + 320 + 320 + 160;
+    int32_t scratch[48] = {};
+    ParsedFrame pf{};
+    StylusSample s{};
+    auto decode = [&](uint8_t mask) {
+        finalizeHeader(f, mask, 7);
+        assert(parseType05Frame(f.data(), f.size(), pf));
+        decodeStylusSample(pf, 4000, scratch, s);
+        return s.loss;
+    };
+    f[info + 0x06] = 1;
+    assert(decode(0x78) == kLossWeak && !s.inRange);            // the controller sees a tip, there is no signal
+    wr16s(&f[14 + 10 * 4], 27); wr16s(&f[14 + (32 + 20) * 4], 400);
+    assert(decode(0x78) == kLossWeak && s.tipPeakX == 27);
+    wr16s(&f[14 + 10 * 4], 400);
+    assert(decode(0x78) == kLossNone && s.inRange);
+    f[info + 0x0a] = 1;
+    assert(decode(0x78) == kLossState && !s.inRange);
+    f[info + 0x0a] = 0; f[info + 0x06] = 0; f[info + 0x07] = 0;
+    assert(decode(0x78) == kLossNoTip && !s.inRange);
+
+    for (uint8_t why : {kLossWeak, kLossNoTip, kLossState, kLossBadFrame}) {
+        Pen pen;
+        pen.run(200);
+        StylusSample raw{}, o{};
+        raw.loss = why;
+        pen.p.came(6000, pen.now);
+        assert(!pen.c.frame(raw, pen.p, pen.now, o));
+        assert(pen.c.n.frames[why] == 1 && pen.c.misses == 1 && pen.c.lostWhy == why);
+        pen.frames = false;
+        pen.run(100);
+        assert(pen.ups == 1 && pen.c.n.ups[why] == 1);
+        for (uint32_t k = 0; k < kLossKinds; ++k) assert(k == why || pen.c.n.ups[k] == 0);
+    }
+    for (uint32_t k = 1; k < kLossKinds; ++k) assert(std::strcmp(penLossName(k), "?") != 0);
+}
+
 int main() {
     testBlePressureScaling();
     testIsqrt();
     testFrameLayoutsMatchLiveCaptures();
     testCentroidTiltAndFilter();
-    std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + HID ID 8 ASan+UBSan 100%% OK)\n");
+    testHoldOffIsThePlainRule();
+    testLostPositionIsTime();
+    testPressedPenKeepsItsLine();
+    testShortDipOfPressure();
+    testRealLift();
+    testBusyDriver();
+    testControllerRestartEndsLine();
+    testReasons();
+    std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + contact holds + HID ID 8 ASan+UBSan 100%% OK)\n");
     return 0;
 }

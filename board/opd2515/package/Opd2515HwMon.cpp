@@ -102,6 +102,9 @@ uint32_t opd2515_sleep_alarm_get(void);
 void     opd2515_sleep_alarm_set(uint32_t sec);
 uint32_t opd2515_buttons_get_long_press(void);
 void     opd2515_buttons_set_long_press(uint32_t on);
+int      opd2515_touch_pen_get_hold(void);
+int      opd2515_touch_pen_set_hold(int on);
+void     opd2515_touch_pen_format(char *buf, uint32_t size);
 
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
@@ -182,6 +185,8 @@ static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidMacDisplay = {};
 static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
+static struct sysctl_oid       gOidPenHold = {};
+static struct sysctl_oid       gOidPenStatus = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidRefreshHz = {};
@@ -871,6 +876,18 @@ static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, 
     return err;
 }
 
+static int sysctlPenHold(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_touch_pen_get_hold();
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return opd2515_touch_pen_set_hold(val) == 0 ? 0 : ENXIO;
+}
+
+static int sysctlPenStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_touch_pen_format);
+}
+
 static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wifi_format_diag);
 }
@@ -1271,6 +1288,8 @@ static void registerSysctls() {
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwIntRoot, sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
     regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s with the screen on shuts down (0=off, 1=on)");
+    regChild(&gOidPenHold,     "pen_hold",     kRwIntRoot, sysctlPenHold,    "I", "Short gaps in the pen signal do not end a line, lifts are 12-25 ms later (0/1)");
+    regChild(&gOidPenStatus,   "pen_status",   kRoString, sysctlPenStatus,   "A", "Pen lines that ended or were bridged, by reason");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
