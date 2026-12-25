@@ -1233,6 +1233,154 @@ struct LinkCheck {
     }
 };
 
+// What the station interface sent and received. A beacon shows only that the AP is on; a unicast frame shows that it still
+// serves this station.
+struct StaTraffic {
+    uint32_t txUcast = 0u;    // written by the thread that sends, with the send lock held; the rest by the worker thread
+    uint32_t rxUcast = 0u;
+    uint32_t txAtRx = 0u;     // txUcast when the last unicast frame came
+    uint64_t rxMs = 0u;       // when it came; 0: none on this connection
+    uint32_t disconnects = 0u; // deauthentication and disassociation frames from the AP since boot, and the last reason
+    uint32_t disconnectReason = 0u;
+    uint32_t roams = 0u;      // the firmware's roam events since boot, and the last reason
+    uint32_t roamReason = 0u;
+
+    uint32_t sent() const { return __atomic_load_n(&txUcast, __ATOMIC_RELAXED); }
+    uint32_t received() const { return __atomic_load_n(&rxUcast, __ATOMIC_RELAXED); }
+    uint32_t sentSinceRx() const { return sent() - __atomic_load_n(&txAtRx, __ATOMIC_RELAXED); }
+    // Milliseconds since the last unicast frame, or -1.
+    int64_t rxAge(uint64_t now) const {
+        const uint64_t at = __atomic_load_n(&rxMs, __ATOMIC_RELAXED);
+        return at == 0u ? -1 : now > at ? static_cast<int64_t>(now - at) : 0;
+    }
+
+    void linkUp() {
+        __atomic_store_n(&txAtRx, sent(), __ATOMIC_RELAXED);
+        __atomic_store_n(&rxMs, uint64_t{0}, __ATOMIC_RELAXED);
+    }
+    void noteTx(const uint8_t *eth) {
+        if ((eth[0] & 1u) == 0u) __atomic_fetch_add(&txUcast, 1u, __ATOMIC_RELAXED);
+    }
+    void noteRx(const uint8_t *eth, uint64_t now) {
+        if (eth[0] & 1u) return;
+        __atomic_store_n(&txAtRx, sent(), __ATOMIC_RELAXED);
+        __atomic_store_n(&rxMs, now, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rxUcast, 1u, __ATOMIC_RELAXED);
+    }
+    void noteDisconnect(uint32_t reason) {
+        disconnects++;
+        disconnectReason = reason;
+    }
+    void noteRoam(uint32_t reason) {
+        roams++;
+        roamReason = reason;
+    }
+};
+
+constexpr uint32_t kQuietMs     = 10000u;  // no unicast frame for so long, awake and on the AP's channel
+constexpr uint32_t kQuietSent   = 4u;      // unicast frames sent in that time: fewer may be traffic that nobody answers
+constexpr uint32_t kQuietGapMs  = 60000u;  // between two reports of silence
+constexpr uint32_t kRejoinGapMs = 300000u; // between two connections ended because of it: a new one may not help
+
+// Finds a connection that is up but brings nothing: frames go out and no unicast frame comes back. The beacons may go on
+// meanwhile, so the firmware reports nothing. Used by the Wi-Fi worker thread only. The two gaps hold across connections.
+struct QuietWatch {
+    uint32_t from = 0u;    // StaTraffic::sent() at the start of the silence
+    uint32_t rx = 0u;
+    uint64_t seenMs = 0u;
+    uint64_t quietMs = 0u; // of the silence so far, without the time spent scanning
+    uint64_t nextMs = 0u;
+    uint64_t rejoinMs = 0u;
+
+    // Whether the AP should be asked now.
+    bool step(uint64_t now, bool up, bool asleep, bool scanning, const StaTraffic &t) {
+        const uint64_t dt = now - seenMs;
+        seenMs = now;
+        const uint32_t got = t.received();
+        if (got != rx) {
+            rx = got;
+            quietMs = 0u;
+            from = t.sent() - t.sentSinceRx();
+        }
+        if (!up || asleep || dt > kLinkGapMs) {
+            quietMs = 0u;
+            from = t.sent();
+            return false;
+        }
+        // The silence begins with the first frame that could have been answered, not with the last one received.
+        const uint32_t sent = t.sent() - from;
+        if (sent == 0u) return false;
+        if (!scanning) quietMs += dt;
+        if (scanning || quietMs < kQuietMs || sent < kQuietSent || now < nextMs) return false;
+        nextMs = now + kQuietGapMs;
+        return true;
+    }
+    bool mayRejoin(uint64_t now) {
+        if (now < rejoinMs) return false;
+        rejoinMs = now + kRejoinGapMs;
+        return true;
+    }
+};
+
+// Whether the AP answered an SA Query on this connection. An AP that never did, or a firmware that keeps the answers, says
+// nothing by its silence, so only an answered connection may be ended for it. Used by the Wi-Fi worker thread only.
+struct SaQueryProof {
+    bool answered = false;
+    bool asked = false;
+
+    void stop() { *this = SaQueryProof{}; }
+    // Whether to ask now: once per connection, and once more each time the automatic reconnection is switched on.
+    // `possible`: connected with protected management frames, and no other query is running.
+    bool ask(bool wanted, bool possible) {
+        if (!wanted) asked = false;
+        if (!wanted || !possible || answered || asked) return false;
+        asked = true;
+        return true;
+    }
+};
+
+constexpr uint8_t  kGroupKeyGtk     = 1u;
+constexpr uint8_t  kGroupKeyIgtk    = 2u;
+constexpr uint32_t kGroupKeyRetries = 3u;
+constexpr uint32_t kGroupKeyRetryMs = 1000u;
+
+enum class KeyStep : uint32_t { None, Retry, Lost };
+
+// Group keys that the AP changed on a running connection and the firmware did not take. Without them the AP's broadcast and
+// multicast frames, ARP and DHCP among them, are lost. Used by the Wi-Fi worker thread only.
+struct GroupKeyRetry {
+    uint8_t  missing = 0u;
+    uint32_t tries = 0u;
+    uint64_t dueMs = 0u;
+    bool     waiting = false; // the firmware has not answered the last request, which was for the lowest of `missing`
+
+    void stop() { *this = GroupKeyRetry{}; }
+    // After an attempt with the keys `asked`, of which `left` are not installed. A new message from the AP does not start
+    // the count again.
+    void tried(uint8_t asked, uint8_t left, bool noAnswer, uint64_t now) {
+        missing = static_cast<uint8_t>((missing & ~asked) | left);
+        if (missing == 0u) return stop();
+        waiting = noAnswer && (left & missing & (~missing + 1u)) != 0u;
+        dueMs = now + kGroupKeyRetryMs;
+    }
+    // The answer came after all. A key that is in use must not be installed again: that resets its replay counter.
+    void lateSuccess() {
+        if (!waiting) return;
+        waiting = false;
+        missing &= static_cast<uint8_t>(missing - 1u);
+        if (missing == 0u) stop();
+    }
+    KeyStep step(uint64_t now) {
+        if (missing == 0u || now < dueMs) return KeyStep::None;
+        if (tries >= kGroupKeyRetries) {
+            stop();
+            return KeyStep::Lost;
+        }
+        tries++;
+        return KeyStep::Retry;
+    }
+};
+
 // Probe request to one AP.
 inline uint32_t buildProbeReqFrame(uint8_t *out, uint32_t cap, const uint8_t sta[6], const uint8_t bssid[6],
                                    const uint8_t *ssid, uint8_t ssidLen, bool is5Ghz, uint16_t seqNum) {

@@ -771,6 +771,13 @@ struct TxSlots {
         held = 0u;
     }
 
+    // Station frames whose completion has not come back.
+    uint32_t staBusy() const {
+        uint32_t n = 0u;
+        for (uint32_t s = 0u; s < N; ++s) n += busy[s] && !awdl[s] ? 1u : 0u;
+        return n;
+    }
+
     uint32_t awdlBusy() const {
         uint32_t n = 0u;
         for (uint32_t s = 0u; s < N; ++s) n += busy[s] && awdl[s] ? 1u : 0u;
