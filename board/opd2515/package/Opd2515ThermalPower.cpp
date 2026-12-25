@@ -98,6 +98,7 @@ bool opd2515_lpm_clk_wants_usb(void);
 void opd2515_lpm_clk_usb_halted(bool halted);
 void opd2515_sys_sleep_set(int (*sleep)(void));
 bool opd2515_sys_sleep_enabled(void);
+bool opd2515_sys_asleep(void);
 void opd2515_sys_sleep_set_dark(bool dark);
 void opd2515_buttons_note_system_wake(void);
 bool opd2515_audio_system_sleep(int sleep);
@@ -222,7 +223,12 @@ static bool tsensEnsureMapped() {
 
 __attribute__((noinline))
 static void tsensReadAll() {
-    if (!tsensEnsureMapped()) return;
+    if (!tsensEnsureMapped()) {
+        for (uint32_t c = 0; c < kTsensCtrlCount; ++c)
+            for (uint32_t i = 0; i < kTsensMaxSensors; ++i) gTsens.grid[c][i] = kTsensInvalidDeciC;
+        tsensSummarize(gTsens.grid, &gTsens.last);   // no temperature, instead of 0 C
+        return;
+    }
     for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
         volatile uint8_t *base = gTsens.va[c];
         const uint32_t n = kTsensCtrls[c].numSensors;
@@ -525,6 +531,8 @@ struct Stage7GovState {
     CpuGovDomainState      dom[kScmiMaxDomains];
     BgCapState             bgCapSt;     // mutated solely by govTickBgCap on gov thread
     DarkBusy               darkBusy[kScmiMaxDomains]; // gov thread only
+    ThermalBlind           blind;                     // gov thread only
+    uint8_t                blindWas;
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
     uint32_t               ticks;
@@ -534,6 +542,9 @@ static Stage7GovState gGov = {};
 
 // kern.opd2515.dark_busy_boost: 1 = higher clocks for work that goes on with the screen off.
 extern "C" { volatile uint32_t opd2515_dark_busy_boost = 0u; }
+// kern.opd2515.thermal_blind: see blindAction().
+extern "C" { volatile uint32_t opd2515_thermal_blind = 0u; }
+extern "C" { volatile uint32_t opd2515_thermal_blind_seen = 0u; }
 
 // ============================================================================
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
@@ -981,6 +992,30 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// The battery is asked only when the die says that it is freezing.
+__attribute__((noinline))
+static bool dieUnseenNow(int32_t hottestDieDeciC) {
+    if (hottestDieDeciC > 0) return false;
+    Opd2515BatteryTelemetry bt = {};
+    opd2515_battery_get_telemetry(&bt);
+    return dieUnseen(hottestDieDeciC, bt.valid && bt.tempValid, bt.batCentiC);
+}
+
+// What to do when the die has no temperature, as a ThermalBlind level.
+__attribute__((noinline))
+static uint8_t govTickBlind(int32_t hottestDieDeciC, uint32_t tickMs) {
+    const bool asleep = opd2515_lpm_is_sleeping() || opd2515_sys_asleep();
+    const uint8_t level = gGov.blind.step(dieUnseenNow(hottestDieDeciC), asleep, tickMs);
+    const uint32_t mode = __atomic_load_n(&opd2515_thermal_blind, __ATOMIC_ACQUIRE);
+    if (level != gGov.blindWas) {
+        gGov.blindWas = level;
+        __atomic_store_n(&opd2515_thermal_blind_seen, gGov.blind.episodes, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[thermal] die temperature %s (%u ms, #%u, mode %u)\r\n",
+                             level == ThermalBlind::kSees ? "is back" : "MISSING", gGov.blind.ms, gGov.blind.episodes, mode);
+    }
+    return blindAction(level, mode);
+}
+
 // Whole ms since the last tick, rounded.
 static uint32_t tickSpanMs(uint64_t spanAbs) {
     uint64_t ns = 0ULL;
@@ -1038,15 +1073,22 @@ static void govTickOnce() {
     const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
     const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
     const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
+    uint8_t blindNow = ThermalBlind::kSees;
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
 
     if (thermOn) {
+        blindNow = govTickBlind(ts.overallMaxDeciC, tickMs);
+        if (blindNow == ThermalBlind::kOff) {
+            govHandleEmergencyShutdown(3u, ts.overallMaxDeciC, 0);
+            return;
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-            gGov.tcap[d].step20ms(domTemp[d], isBase100ms || profileSwitched, ms,
+            if (blindNow != ThermalBlind::kSees) gGov.tcap[d].capIdx = 0u; // rises again by one step a second
+            gGov.tcap[d].step20ms(groupTempDeciC(domTemp[d], ts.overallMaxDeciC), isBase100ms || profileSwitched, ms,
                                   pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
         }
         if (isBase100ms || profileSwitched) {
-            const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
+            const uint8_t dp = blindNow != ThermalBlind::kSees ? 3u : diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
             __atomic_store_n(&gGov.diePressure, dp, __ATOMIC_RELEASE);
             // Update 8.8" chassis shell gear every ~5 seconds (400 x 12 ms), on first base tick, or on profile switch.
             // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
@@ -1178,7 +1220,7 @@ static void govTickOnce() {
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
                                               busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
+                                              p, uiActive, gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees);
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -1390,6 +1432,7 @@ static void dumpThermalGovStatus() {
         bw, bf, ow, of,
         __atomic_load_n(&gGov.ntcConsecErrs, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gGov.reportedLevel, __ATOMIC_ACQUIRE));
+    sm8845_usbcon_printf("[thermal] blind mode=%u now=%u ms seen=%u\r\n", opd2515_thermal_blind, gGov.blind.ms, gGov.blind.episodes);
 }
 
 __attribute__((noinline))

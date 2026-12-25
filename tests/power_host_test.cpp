@@ -1312,6 +1312,48 @@ static void testDarkBusy() {
     assert(b.on && !b.step(false, 1000u, 12u));
 }
 
+static void testThermalBlind() {
+    using B = ThermalBlind;
+    // Sensors without power or clock: all zeros or all ones in every register.
+    const uint32_t kDead[] = { 0u, 0xffffffffu };
+    for (const uint32_t reg : kDead) {
+        const int32_t t = tsensResolveReads(reg, reg, reg, nullptr);
+        assert(t <= 0 && dieUnseen(t, true, 2500));
+        if (t > kTsensInvalidDeciC) assert(!dieUnseen(t, true, 500) && !dieUnseen(t, false, 2500)); // frost, or nobody knows
+        assert(groupTempDeciC(t, 910) == 910);
+    }
+    assert(dieUnseen(kTsensInvalidDeciC, false, 0) && !dieUnseen(1, true, 6000));
+    assert(groupTempDeciC(700, 910) == 700 && groupTempDeciC(-50, -30) == -30);
+
+    B b = {};
+    uint32_t slowAt = 0u, offAt = 0u;
+    for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
+        const uint8_t s = b.step(true, false, 12u);
+        if (s == B::kSlow && slowAt == 0u) slowAt = ms;
+        if (s == B::kOff) offAt = ms;
+    }
+    assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u && b.episodes == 1u);
+    assert(b.step(true, false, 12u) == B::kOff && b.step(false, false, 12u) == B::kSees && b.ms == 0u);
+
+    // Asleep for hours with dead sensors, then 5 s until they answer: never counted.
+    for (int i = 0; i < 1000; ++i) assert(b.step(true, true, 250u) == B::kSees);
+    for (uint32_t ms = 0u; ms < 4900u; ms += 12u) assert(b.step(true, false, 12u) == B::kSees);
+    assert(b.ms == 0u && b.step(false, false, 12u) == B::kSees && b.episodes == 1u);
+    // A sleep that no tick saw.
+    assert(b.step(true, false, 60000u) == B::kSees && b.step(true, false, 12u) == B::kSees && b.ms == 0u);
+    // Sensors that stay dead after the wake are found once the time to settle is over.
+    uint32_t at = 0u;
+    while (b.step(true, false, 12u) == B::kSees) { at += 12u; assert(at < 7000u); }
+    assert(at >= 5900u && b.episodes == 2u);
+    // A sleep in between neither ends nor advances it.
+    const uint32_t before = b.ms;
+    assert(b.step(true, true, 250u) == B::kSlow && b.ms == before);
+
+    assert(blindAction(B::kOff, 0u) == B::kSees && blindAction(B::kSlow, 0u) == B::kSees);
+    assert(blindAction(B::kOff, 1u) == B::kSlow && blindAction(B::kSlow, 1u) == B::kSlow);
+    assert(blindAction(B::kOff, 2u) == B::kOff && blindAction(B::kSlow, 2u) == B::kSlow && blindAction(B::kSees, 2u) == B::kSees);
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
@@ -1341,6 +1383,7 @@ int main() {
     testThermalReport();
     testGovEarly();
     testDarkBusy();
+    testThermalBlind();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

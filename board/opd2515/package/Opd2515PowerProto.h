@@ -568,7 +568,7 @@ struct ThermalReport {
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
     uint8_t  batHotReads;
-    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2
+    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2 (govHandleEmergencyShutdown also knows 3=no die temperature)
     int32_t  dieThresholdDeciC;
     int32_t  batThresholdCentiC;
 
@@ -600,6 +600,46 @@ struct ThermalShutdownTracker {
         return latchedReason;
     }
 };
+
+// No sensor of the die gives a temperature. Then neither the clock limits nor the power-off by temperature work, only what
+// the hardware does by itself. Sensors without power or clock do answer: every register reads all zeros or all ones, that is
+// 0.0 or -0.1 C. A chip at work next to a battery of more than 5 C is never that cold.
+constexpr int32_t kBlindBatCentiC = 500;
+inline bool dieUnseen(int32_t hottestDieDeciC, bool batKnown, int32_t batCentiC) {
+    return hottestDieDeciC <= kTsensInvalidDeciC || (hottestDieDeciC <= 0 && batKnown && batCentiC > kBlindBatCentiC);
+}
+
+struct ThermalBlind {
+    enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
+    static constexpr uint32_t kSlowMs   = 1000u;
+    static constexpr uint32_t kOffMs    = 60000u;
+    static constexpr uint32_t kSettleMs = 5000u;
+    uint32_t ms;
+    uint32_t settleMs;
+    uint32_t episodes;   // times without a temperature for kSlowMs, since boot
+
+    // `asleep`: the tablet sleeps, or is about to. Neither that time nor the first kSettleMs after it count, because the sensors
+    // may be off or restarting; the time counted before it stays.
+    uint8_t step(bool unseen, bool asleep, uint32_t spanMs) {
+        if (asleep || spanMs > 1000u) settleMs = kSettleMs;
+        else settleMs = settleMs > spanMs ? settleMs - spanMs : 0u;
+        if (!unseen) {
+            ms = 0u;
+        } else if (settleMs == 0u && ms < kOffMs) {
+            const uint32_t was = ms;
+            ms += spanMs < 200u ? spanMs : 200u;
+            if (was < kSlowMs && ms >= kSlowMs) ++episodes;
+        }
+        return ms >= kOffMs ? kOff : ms >= kSlowMs ? kSlow : kSees;
+    }
+};
+
+// What the governor does about it, by kern.opd2515.thermal_blind: 0 = count and report only, 1 = lowest clocks, 2 = lowest
+// clocks and power off after kOffMs.
+inline uint8_t blindAction(uint8_t level, uint32_t mode) { return level < mode ? level : static_cast<uint8_t>(mode); }
+
+// The hottest sensor stands in for a group of cores whose own do not answer, or say nothing above zero.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;

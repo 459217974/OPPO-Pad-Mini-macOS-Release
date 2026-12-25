@@ -54,6 +54,8 @@ uint32_t opd2515_thermal_get_reported_level(void);
 bool     opd2515_low_power_active(void);
 void     opd2515_low_power_set(bool on);
 extern volatile uint32_t opd2515_dark_busy_boost;
+extern volatile uint32_t opd2515_thermal_blind;
+extern volatile uint32_t opd2515_thermal_blind_seen;
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -185,6 +187,8 @@ static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
 static struct sysctl_oid       gOidDarkBusy = {};
+static struct sysctl_oid       gOidBlind = {};
+static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidRefreshHz = {};
 static struct sysctl_oid       gOidAutoRefresh = {};
@@ -1302,6 +1306,9 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
+    regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest clocks, 2=and off after a minute");
+    regChild(&gOidBlindSeen, "thermal_blind_seen", kRoInt, sysctlSetting, "I", "Times the die had no temperature, since boot",
+             const_cast<uint32_t *>(&opd2515_thermal_blind_seen));
     regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
