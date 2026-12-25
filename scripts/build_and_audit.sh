@@ -136,12 +136,15 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
   echo "==> [1/3] Building kernel & payload (UNIXNU_DEVICE=$ROOT/board/opd2515)..."
   T1=$SECONDS
   python3 "$ROOT/scripts/prepare_runtime_inputs.py" keep-login-password
-  (
-    cd "$ROOT/work/UniXNU"
-    unset SDKROOT
-    UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel
-    UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload
-  )
+  KERNEL_START="$(date +%s)"
+  KERNEL_STATUS=0
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel) || KERNEL_STATUS=$?
+  if [[ "$KERNEL_STATUS" -ne 0 ]]; then
+    python3 "$ROOT/scripts/kernel_text_room.py" --failed-since "$KERNEL_START" || true
+    exit "$KERNEL_STATUS"
+  fi
+  python3 "$ROOT/scripts/kernel_text_room.py" || true
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload)
   echo "    done in $((SECONDS - T1))s"
 fi
 
