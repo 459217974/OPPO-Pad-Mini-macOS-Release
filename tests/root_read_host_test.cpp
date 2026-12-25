@@ -437,13 +437,52 @@ void changesUnderLoad() {
     assert(b.status == kIOReturnNotPrivileged && b.bytes == 0 && opd2515_root_window_integrity_failures == 1);
 }
 
+// No memory for the threads at boot: the large pieces work without them, and the threads can be had later.
+void noThreads() {
+    gBootArg = 2;
+    gRefuse = 1;
+    rootReadBoot();
+    gRefuse = 0;
+    assert(gRootMax == 1024 * 1024 && gRootRead == 1 && !gRootWorkers && gThreads == 0 && gAllocated == 0);
+    Opd2515RootWindow *w = makeWindow(false);
+    Request a, b;
+    a.start(w, 0, 2048);
+    assert(a.done == 1 && a.good() && gTogether == Calls{256});
+    gRefuse = 1;
+    assert(opd2515_root_read_set(2) == -16 && gRootRead == 1);
+    gRefuse = 0;
+    assert(opd2515_root_read_set(2) == 0 && gThreads == 4);
+    b.start(w, 0, 2048);
+    assert(b.good() && b.on != std::this_thread::get_id());
+}
+
+// The threads still finish what they were given when they are turned off.
+void offWithRequestsWaiting() {
+    gBootArg = 2;
+    rootReadBoot();
+    Opd2515RootWindow *w = makeWindow(false);
+    gStall = 1;
+    std::vector<Request> many(4 + 20);
+    for (int i = 0; i < 4; ++i) many[size_t(i)].start(w, 0, 2048);
+    while (gWaiting != 4) usleep(100);
+    for (size_t i = 4; i < many.size(); ++i) many[i].start(w, i * 512, 2048);
+    assert(opd2515_root_read_set(0) == 0);
+    forgetCalls();
+    gStall = 0;
+    for (Request &x : many) assert(x.good() && x.on != std::this_thread::get_id());
+    assert(gTogether.empty() && gSingle == Calls(20 * 4, 64)); // in the pieces of the new setting
+    Request own;
+    own.start(w, 0, 2048);
+    assert(own.done == 1 && own.good() && w->poolInUseMask == 0);
+}
+
 }  // namespace
 
 #include <sys/wait.h>
 
 int main() {
     makeDisk();
-    void (*const scenarios[])() = {off, bigPieces, threads, failures, changesUnderLoad};
+    void (*const scenarios[])() = {off, bigPieces, threads, failures, changesUnderLoad, noThreads, offWithRequestsWaiting};
     unsigned ran = 0;
     for (auto *fn : scenarios) {
         fflush(nullptr);
@@ -461,6 +500,6 @@ int main() {
         }
         ++ran;
     }
-    std::printf("PASS: root_read_host_test (%u scenarios: off, 1 MB pieces, threads, failures, changes under load)\n", ran);
+    std::printf("PASS: root_read_host_test (%u scenarios: off, 1 MB pieces, threads, failures, changes under load, no memory for threads, off with requests waiting)\n", ran);
     return 0;
 }
