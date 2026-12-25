@@ -997,6 +997,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
     private static let prefKeySpaceCursor = "KbdSpaceCursorEnabled"
     private static let prefKeySlideKey    = "KbdSlideToChangeKeyEnabled"
+    private static let prefKeyTextSession = "KbdTextSessionSignalEnabled"
     private static let prefKeyBackspaceSwipe = "KbdBackspaceSwipeEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
@@ -1042,6 +1043,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(autoPopupEnabled, forKey: Self.prefKeyAutoPopup)
             settingDidChange(OPDKeyboardRemote.toggleCommand("autopopup", autoPopupEnabled))
             onAutoPopupSettingChanged?(autoPopupEnabled)
+        }
+    }
+    /// Auto popup through OPDFocusHelper while Accessibility is not granted.
+    /// Default OFF: it adds an input source to the system.
+    @Published var textSessionSignalEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(textSessionSignalEnabled, forKey: Self.prefKeyTextSession)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("textsession", textSessionSignalEnabled))
+            if oldValue != textSessionSignalEnabled { focusMonitor?.refreshTextSessionSignal() }
         }
     }
     @Published var doubleTapToShowEnabled: Bool = true {
@@ -1460,6 +1470,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.spaceCursorEnabled, status.spaceCursorEnabled)
         update(\.slideToChangeKeyEnabled, status.slideToChangeKeyEnabled)
         update(\.backspaceSwipeEnabled, status.backspaceSwipeEnabled)
+        update(\.textSessionSignalEnabled, status.textSessionSignalEnabled)
         update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
         objectWillChange.send()
         setMirroredVisibility(status.isVisible)
@@ -1523,6 +1534,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             spaceCursorEnabled: spaceCursorEnabled,
             slideToChangeKeyEnabled: slideToChangeKeyEnabled,
             backspaceSwipeEnabled: backspaceSwipeEnabled,
+            textSessionSignalEnabled: textSessionSignalEnabled,
             customShortcuts: customShortcuts.map(\.id)
         )
     }
@@ -1567,6 +1579,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySlideKey) != nil {
             slideToChangeKeyEnabled = ud.bool(forKey: Self.prefKeySlideKey)
+        }
+        if ud.object(forKey: Self.prefKeyTextSession) != nil {
+            textSessionSignalEnabled = ud.bool(forKey: Self.prefKeyTextSession)
         }
         if ud.object(forKey: Self.prefKeyBackspaceSwipe) != nil {
             backspaceSwipeEnabled = ud.bool(forKey: Self.prefKeyBackspaceSwipe)
@@ -1647,6 +1662,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "capsule:off": showEdgeCapsule = false
         case "autopopup:on":  autoPopupEnabled = true
         case "autopopup:off": autoPopupEnabled = false
+        case "textsession:on":  textSessionSignalEnabled = true
+        case "textsession:off": textSessionSignalEnabled = false
         case "doubletap:on":  doubleTapToShowEnabled = true
         case "doubletap:off": doubleTapToShowEnabled = false
         case "extsilence:on":  silenceOnExternalKeyboard = true

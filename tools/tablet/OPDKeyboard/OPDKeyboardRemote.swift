@@ -88,6 +88,7 @@ struct OPDKeyboardStatus: Codable, Equatable {
     /// The optional settings are missing in the reports of a keyboard that does not have them.
     var slideToChangeKeyEnabled: Bool?
     var backspaceSwipeEnabled: Bool?
+    var textSessionSignalEnabled: Bool?
     var customShortcuts: [String]
 
     func encoded() -> String? {

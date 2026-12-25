@@ -181,12 +181,12 @@ struct OPDKeyboardSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("屏幕边缘呼出胶囊", isOn: $kbd.showEdgeCapsule)
-                Toggle("输入框自动弹出（设备控制权限）", isOn: $kbd.autoPopupEnabled)
+                Toggle("输入框自动弹出", isOn: $kbd.autoPopupEnabled)
                 Toggle("双击已聚焦输入框呼出键盘", isOn: $kbd.doubleTapToShowEnabled)
                 Toggle("外接物理键盘时自动静默", isOn: $kbd.silenceOnExternalKeyboard)
 
                 HStack {
-                    Label(trusted ? "设备控制已授权 · 自动弹出就绪" : "自动弹出需开启「设备控制和数据访问」",
+                    Label(trusted ? "设备控制已授权，点输入框会自动弹出" : "未授权设备控制，键盘可手动呼出",
                           systemImage: trusted ? "checkmark.shield.fill" : "exclamationmark.shield")
                         .foregroundStyle(trusted ? .green : .orange)
                     Spacer()
@@ -196,6 +196,15 @@ struct OPDKeyboardSettingsView: View {
                             store.openAccessibilitySettings()
                         }
                     }
+                }
+                if !trusted {
+                    Toggle("不授权也自动弹出（实验性）", isOn: $kbd.textSessionSignalEnabled)
+                        .disabled(!OPDFocusHelperControl.isInstalled && !kbd.textSessionSignalEnabled)
+                    Text(OPDFocusHelperControl.isInstalled
+                         ? "由一个后台输入组件报告输入框何时开始和结束输入，不读取文字，也不改变当前输入法。部分应用可能不弹出；弹出不可靠时，请改用上面的授权。"
+                         : "需要的后台输入组件没有安装，它随独立键盘的安装包一起安装。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 

@@ -2,8 +2,9 @@
 // Layer 1 iPadOS-style Auto-Popup / Auto-Dismiss Focus Monitor powered by
 // event-driven AXObserver + NSWorkspace + early mouseDown/mouseUp monitors (ZERO polling!).
 //
-// Graceful Layer 0 degradation: if AXIsProcessTrusted() == false, stays completely
-// idle (0% CPU, 0 permission popups) while Layer 0 manual keyboard stays 100% functional.
+// Without Accessibility it asks for nothing and the keyboard can still be shown by hand. Password
+// prompts are found through Secure Event Input, and OPDFocusHelper reports text sessions when the
+// user has switched it on.
 
 import AppKit
 @preconcurrency import ApplicationServices
@@ -98,6 +99,8 @@ final class OPDFocusMonitor {
     private var secureCheckWorks: [DispatchWorkItem] = []
     private var secureWatchTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var textSessionObserver: NSObjectProtocol?
+    private var textSessionDismissed: Bool = false
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
     private var localMouseDownMonitor: Any?
@@ -356,6 +359,8 @@ final class OPDFocusMonitor {
 
         wasSecureInputActive = IsSecureEventInputEnabled()
         startSecureInputWatcher()
+        // At start only a wish for the helper is applied: its switch leaves it off by itself.
+        if keyboard?.textSessionSignalEnabled == true { refreshTextSessionSignal() }
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
@@ -387,6 +392,10 @@ final class OPDFocusMonitor {
             NSEvent.removeMonitor(m)
             directTouchMonitor = nil
         }
+        if let o = textSessionObserver {
+            DistributedNotificationCenter.default().removeObserver(o)
+            textSessionObserver = nil
+        }
         bridge?.onTouchScreenEdge = nil
         bridge?.onExtraTouchDown = nil
         doubleTapDetector.reset()
@@ -395,8 +404,49 @@ final class OPDFocusMonitor {
 
     func noteManualDismiss() {
         suppressedElementHash = currentFocusedHash
+        textSessionDismissed = true
         openedBySecureInput = false
         cancelPendingDebounces()
+    }
+
+    /// Turns the helper and the listener for its reports on or off with the setting.
+    func refreshTextSessionSignal() {
+        guard isStarted, !OPDKeyboardRemote.isLoginWindowUser(geteuid()) else { return }
+        let dnc = DistributedNotificationCenter.default()
+        let wanted = keyboard?.textSessionSignalEnabled ?? false
+        OPDFocusHelperControl.setActive(wanted)
+        if wanted, textSessionObserver == nil {
+            textSessionObserver = dnc.addObserver(forName: OPDTextSession.notification, object: nil, queue: .main) { [weak self] note in
+                guard let event = (note.object as? String).flatMap(OPDTextSession.Event.init(rawValue:)) else { return }
+                Task { @MainActor [weak self] in self?.handleTextSession(event) }
+            }
+        } else if !wanted, let o = textSessionObserver {
+            dnc.removeObserver(o)
+            textSessionObserver = nil
+        }
+    }
+
+    private func handleTextSession(_ event: OPDTextSession.Event) {
+        guard let kbd = keyboard else { return }
+        let state = OPDTextSession.State(
+            autoPopup: kbd.autoPopupEnabled,
+            signalEnabled: kbd.textSessionSignalEnabled,
+            accessibilityTrusted: AXIsProcessTrusted(),
+            isLockScreen: kbd.isLockScreenActive || isSessionScreenLocked(),
+            isSilenced: kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false),
+            isDismissed: textSessionDismissed
+        )
+        switch OPDTextSession.action(for: event, in: state) {
+        case .none:
+            break
+        case .show:
+            triggerImmediateAutoShow(perfContext: OPDFocusPerfContext(
+                trigger: "text_session", pid: 0, role: "", tTapDown: lastTapDownTime,
+                tEventStart: CACurrentMediaTime(), tAxFetchMs: 0, tEditableMs: 0))
+        case .hide:
+            // Moving between two fields ends one session and begins the next; the delay bridges them.
+            scheduleAutoHide()
+        }
     }
 
     /// Event-driven burst (+120ms / +350ms / +750ms) for instant response after user tap or app switch.
@@ -630,6 +680,7 @@ final class OPDFocusMonitor {
         }
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
+        textSessionDismissed = false
         if suppressedElementHash != 0 {
             suppressedElementHash = 0
         }

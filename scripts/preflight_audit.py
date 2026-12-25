@@ -835,8 +835,15 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
-        key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
+    def _run_swift(
+        label: str,
+        srcs: list[Path],
+        frameworks: list[str] | None = None,
+        pass_tmpdir: bool = False,
+        data: list[Path] | None = None,
+    ):
+        data = data or []
+        key = _compute_cache_key(label, [*srcs, *data], ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
@@ -853,7 +860,7 @@ def gate_c_host_unit_test(
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
-            run_cmd = [str(exe)]
+            run_cmd = [str(exe), *(str(p) for p in data)]
             if pass_tmpdir:
                 out_dir = Path(td) / "out"
                 out_dir.mkdir()
@@ -983,6 +990,15 @@ def gate_c_host_unit_test(
                 "kbd_input_source_swift_test",
                 [swift_source, swift_source_test],
                 frameworks=["Foundation"],
+            )
+        )
+
+    swift_session = [kbd_dir / "OPDTextSession.swift", ROOT / "tests/kbd_text_session_swift_test.swift"]
+    helper_plist = ROOT / "tools/tablet/OPDFocusHelper/Info.plist"
+    if run_macos and all(s.is_file() for s in [*swift_session, helper_plist]):
+        jobs.append(
+            lambda: _run_swift(
+                "kbd_text_session_swift_test", swift_session, frameworks=["Foundation"], data=[helper_plist]
             )
         )
 

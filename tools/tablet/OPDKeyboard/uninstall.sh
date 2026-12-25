@@ -11,5 +11,5 @@ UID_ON_SCREEN="$(stat -f %u /dev/console)"
 if [ "$UID_ON_SCREEN" -ge 500 ]; then
   launchctl bootout "gui/$UID_ON_SCREEN/$LABEL" 2>/dev/null || true
 fi
-rm -rf "/Library/Application Support/org.unixnu.OPDKeyboard"
-echo "Removed OPDKeyboard."
+rm -rf "/Library/Application Support/org.unixnu.OPDKeyboard" "/Library/Input Methods/OPDFocusHelper.app"
+echo "Removed OPDKeyboard. A focus helper that was switched on runs until the next login."
