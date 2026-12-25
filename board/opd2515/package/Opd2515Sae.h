@@ -744,11 +744,13 @@ inline bool saeInit(SaeSession *s, const uint8_t staMac[6], const uint8_t bssid[
 
 // Build 802.11 SAE Commit Authentication frame (seq=1)
 inline uint32_t saeBuildCommitFrame(const SaeSession *s, uint8_t *out, uint32_t cap, uint16_t seqNum) {
+    if (!s || !out || !s->committed) return 0u;
     const uint32_t tokLen = s->antiClogLen;
+    if (tokLen > sizeof(s->antiClogToken)) return 0u;
     // 24B MAC hdr + 6B Auth hdr + 2B group + 32B scalar + 64B element + tokLen (+3B H2E IE)
-    const uint32_t extraH2e = (s && s->useH2e && tokLen > 0u) ? 3u : 0u;
+    const uint32_t extraH2e = (s->useH2e && tokLen > 0u) ? 3u : 0u;
     const uint32_t total = 32u + tokLen + extraH2e + 96u;
-    if (!s || !s->committed || cap < total) return 0u;
+    if (cap < total) return 0u;
     memset(out, 0, total);
     out[0] = 0xb0u; // Management / Authentication
     memcpy(out + 4u, s->bssid, 6u);

@@ -1174,9 +1174,24 @@ static void testWpa3SaePmfAndHe160() {
 
         // 4b. Commit exchange (STA sends commit with token -> AP sends commit -> both derive identical PMK/PMKID)
         uint8_t staCommit[256], apCommit[256];
+        assert(saeBuildCommitFrame(nullptr, staCommit, sizeof(staCommit), 2u) == 0u);
+        assert(saeBuildCommitFrame(&sta, nullptr, sizeof(staCommit), 2u) == 0u);
+        if (useH2e) {
+            assert(saeBuildCommitFrame(&sta, staCommit, 138u, 2u) == 0u); // cap == 138 must be rejected for 139B H2E frame
+        }
         uint32_t staCommitLen = saeBuildCommitFrame(&sta, staCommit, sizeof(staCommit), 2u);
         uint32_t apCommitLen  = saeBuildCommitFrame(&ap,  apCommit,  sizeof(apCommit),  2u);
-        assert(staCommitLen > 128u && apCommitLen == 128u);
+        assert(apCommitLen == 128u);
+        if (useH2e) {
+            // IEEE 802.11-2020 §12.4.7.4: H2E Anti-Clogging Container IE (255, len=9, ext=93, tok[0..7]) follows Scalar+Element
+            assert(staCommitLen == 139u);
+            assert(staCommit[128] == 255u && staCommit[129] == 9u && staCommit[130] == 93u);
+            for (int i = 0; i < 8; ++i) assert(staCommit[131 + i] == uint8_t(0xc0 + i));
+        } else {
+            // H&P places raw Anti-Clogging Token immediately after group at offset 32..39
+            assert(staCommitLen == 136u);
+            for (int i = 0; i < 8; ++i) assert(staCommit[32 + i] == uint8_t(0xc0 + i));
+        }
 
         // Strip STA's anti-clog token for simulated AP parsing (AP checks & strips token before commit parse)
         uint8_t staCommitClean[256];
