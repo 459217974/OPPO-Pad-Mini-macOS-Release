@@ -212,6 +212,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 'native_cryptexd_ready && strcmp(path, "/usr/libexec/cryptexd") == 0',
                 "/private/var/ngpu/preboot/com.apple.security.cryptexd/Cryptexes/",
                 "vnop_ioctl_desc",
+                "cnp->cn_nameiop == CREATE && (cnp->cn_flags & WILLBEDIR)",
             ],
             "0055-opd2515-no-scaled-gear-images.patch": [
                 "+#define PEXPERT_NO_2X_IMAGES 1",
@@ -1128,6 +1129,114 @@ int main(void) {
             self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
+    def test_bindfs_mkdir_of_an_existing_directory(self) -> None:
+        """Compile bind_lookup from patch 0051 and make cryptexd's directories through it, as mkdir1at does."""
+        import shutil
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("No C compiler available")
+        patch_text = (XNU_DIR / "0051-opd2515-simulator-runtime.patch").read_text(encoding="utf-8")
+        hunk = next((h for h in re.split(r"^@@ .*\n", patch_text, flags=re.M) if "\n bind_lookup(" in h), None)
+        self.assertIsNotNone(hunk, "bind_lookup missing from 0051")
+        assert hunk is not None
+        after = "\n".join(line[1:] for line in hunk.splitlines() if line[:1] in ("+", " "))
+        # The hunk ends after the lower lookup; the harness adds the unchanged tail, which wraps the lower vnode.
+        body = after[after.index("static int\nbind_lookup("):]
+        self.assertTrue(body.rstrip().endswith("vnode_put(ldvp);"), "0051 must carry bind_lookup up to its vnode_put(ldvp)")
+
+        harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define EJUSTRETURN (-2)
+#define WILLBEDIR 0x00080000
+#define BINDFSDEBUG(...) do {} while (0)
+enum { LOOKUP, CREATE, DELETE, RENAME };
+struct mount { int unused; };
+struct bind_mount { int unused; };
+struct vnode { const char *name; struct vnode *child; int iocount; };
+struct componentname { uint32_t cn_nameiop, cn_flags; const char *cn_nameptr; int cn_namelen; };
+struct vnop_lookup_args { struct vnode *a_dvp, **a_vpp; struct componentname *a_cnp; void *a_context; };
+uint32_t opd2515_simrt;
+static struct mount mount;
+static struct bind_mount bind_mount;
+static int lower_error, lower_lookups;
+static struct mount *vnode_mount(struct vnode *vp) { (void)vp; return &mount; }
+static struct bind_mount *MOUNTTOBINDMOUNT(struct mount *mp) { (void)mp; return &bind_mount; }
+static struct vnode *BINDVPTOLOWERVP(struct vnode *vp) { return vp; }
+static bool vnode_isvroot(struct vnode *vp) { (void)vp; return true; }
+static struct vnode *vnode_parent(struct vnode *vp) { (void)vp; return NULL; }
+static int vnode_get(struct vnode *vp) { vp->iocount++; return 0; }
+static int vnode_getwithref(struct vnode *vp) { vp->iocount++; return 0; }
+static void vnode_put(struct vnode *vp) { vp->iocount--; }
+/* A writable lower volume: asked for a create, it would prepare one (EJUSTRETURN). */
+static int VNOP_LOOKUP(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp, void *ctx) {
+    (void)ctx;
+    lower_lookups++;
+    if (lower_error) return lower_error;
+    if (dvp->child && !strcmp(dvp->child->name, cnp->cn_nameptr)) { *vpp = dvp->child; dvp->child->iocount++; return 0; }
+    return cnp->cn_nameiop == LOOKUP ? ENOENT : EJUSTRETURN;
+}
+BODY
+    (void)bind_mp;
+    if (error == 0) { *ap->a_vpp = lvp; }
+    return error;
+}
+/* The lookup of a path's last component, then mkdir1at's answer for a vnode that is there. */
+static int lookup(struct vnode *dvp, const char *name, uint32_t op, uint32_t flags) {
+    struct vnode *vp = NULL;
+    struct componentname cn = {op, flags, name, (int)strlen(name)};
+    struct vnop_lookup_args args = {dvp, &vp, &cn, NULL};
+    int error = bind_lookup(&args);
+    assert(cn.cn_nameiop == op && cn.cn_flags == flags);
+    assert((error == 0) == (vp != NULL));
+    if (vp) { vnode_put(vp); error = op == CREATE ? EEXIST : 0; }
+    return error;
+}
+static int mkdir_in(struct vnode *dvp, const char *name) { return lookup(dvp, name, CREATE, WILLBEDIR); }
+int main(void) {
+    struct vnode cryptexes = {"Cryptexes", NULL, 0};
+    struct vnode state = {"com.apple.security.cryptexd", &cryptexes, 0};
+    struct vnode preboot = {"preboot", &state, 0};
+
+    opd2515_simrt = 0;
+    assert(mkdir_in(&preboot, state.name) == EROFS && lower_lookups == 0);
+    assert(lookup(&preboot, state.name, LOOKUP, 0) == 0);
+
+    opd2515_simrt = 1;
+    assert(mkdir_in(&preboot, state.name) == EEXIST);
+    assert(mkdir_in(&state, cryptexes.name) == EEXIST);
+    assert(mkdir_in(&preboot, ".") == EEXIST);
+    assert(mkdir_in(&preboot, "missing") == EROFS);
+    assert(lookup(&preboot, "missing", LOOKUP, 0) == ENOENT);
+    lower_error = EIO;
+    assert(mkdir_in(&preboot, state.name) == EIO);
+    lower_error = 0;
+
+    /* Nothing else that changes the volume gets past the check. */
+    lower_lookups = 0;
+    assert(lookup(&preboot, state.name, CREATE, 0) == EROFS);
+    assert(lookup(&preboot, state.name, DELETE, 0) == EROFS && lookup(&preboot, state.name, DELETE, WILLBEDIR) == EROFS);
+    assert(lookup(&preboot, state.name, RENAME, 0) == EROFS && lookup(&preboot, state.name, RENAME, WILLBEDIR) == EROFS);
+    assert(lower_lookups == 0);
+    assert(preboot.iocount == 0 && state.iocount == 0 && cryptexes.iocount == 0);
+    return 0;
+}
+'''.replace("BODY", body)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, binary = Path(tmp) / "bindfs.c", Path(tmp) / "bindfs"
+            source.write_text(harness, encoding="utf-8")
+            built = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
 
 
 if __name__ == "__main__":
