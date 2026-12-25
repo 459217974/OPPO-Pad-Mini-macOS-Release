@@ -68,6 +68,9 @@ bool     opd2515_dpu_auto_refresh_set(uint32_t mode);
 uint32_t opd2515_dpu_auto_refresh_get_idle_ms(void);
 bool     opd2515_dpu_auto_refresh_set_idle_ms(uint32_t ms);
 void     opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_fps_check_run(void);
+uint32_t opd2515_dpu_fps_check_get(void);
+void     opd2515_dpu_fps_check_format(char *buf, uint32_t cap);
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 int      opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);
@@ -836,6 +839,7 @@ struct RefreshStats {
 static opd2515_refresh::Policy gRefresh;             // guarded by gDsiLock
 static RefreshStats gRefreshStats;                   // written under gDsiLock
 static bool gMergeOff  = false;                      // guarded by gDsiLock: one trigger failed, send command by command
+static bool gMergeBad  = false;                      // guarded by gDsiLock: the register check found a difference
 static bool gMergeLast = false;                      // guarded by gDsiLock: the latest batch went out by one trigger
 static thread_call_t gRefreshCall = nullptr;
 static volatile uint32_t gRefreshMode = opd2515_refresh::kModeOff; // copy of gRefresh.mode for the frame path
@@ -948,7 +952,8 @@ void startRefreshVerifyLocked() {
     gRefreshVerify.atNs = nowNs() + opd2515_refresh::kVerifySettleNs;
 }
 
-// The frame counter follows the panel's own pulse, so it shows whether the panel took the switch.
+// The frame counter follows the panel's own pulse, so it shows whether the panel took command 0x2F, which selects the rate.
+// It says nothing about the commands behind it; runFpsCheckLocked reads those registers back.
 void stepRefreshVerifyLocked() {
     using namespace opd2515_refresh;
     if (!gRefreshVerify.stage || nowNs() < gRefreshVerify.atNs) return;
@@ -1132,6 +1137,105 @@ void runDsiUlpsTest() {
         sm8845_usbcon_printf("[dpu] ulps test: DSI0 map failed\r\n");
     }
     if (gDsiLock) IOLockUnlock(gDsiLock);
+}
+
+// Reads one byte of a panel register. Caller holds gDsiLock. The commands stay within one gap between frames, because the
+// offset set by 0x6F belongs to the next command and a frame transfer sends commands of its own. Page 0xff: no page and no offset.
+__attribute__((noinline))
+bool readPanelRegLocked(volatile uint8_t *dsi, volatile uint8_t *pkt, const opd2515_disp::PanelRegSpot &spot, uint8_t *out, uint32_t *raw) {
+    const bool paged = spot.page != 0xffu;
+    const uint8_t page[6] = {0xf0u, 0x55u, 0xaau, 0x52u, 0x08u, spot.page};
+    const uint8_t offset[2] = {0x6fu, spot.offset}, offset0[2] = {0x6fu, 0u};
+    opd2515_disp::DsiDmaPkt p;
+    const uint32_t one = 0x80370001u;             // SET_MAXIMUM_RETURN_PACKET_SIZE = 1
+    const uint32_t read = 0xa0060000u | spot.reg; // DCS read, LAST and bus turnaround
+    for (uint32_t attempt = 0; attempt < 6u; ++attempt) {
+        FrameShot shot;
+        shot.wait = shot.must = true;
+        const auto send = [&](const uint32_t *words, uint32_t n) {
+            const bool ok = dsi0SendDma(dsi, pkt, words, n, n * 4u, "FPS_CHECK", true, &shot);
+            shot.wait = false;
+            return ok;
+        };
+        const auto sendPkt = [&](uint8_t dt, const uint8_t *bytes, uint8_t len) {
+            return opd2515_disp::encodeDsiDmaPacket(dt, bytes, len, &p) && send(p.words, p.nWords);
+        };
+        bool ok = send(&one, 1u);
+        if (!ok && !shot.fired) continue; // no gap seen
+        if (paged) ok = ok && sendPkt(0x39u, page, sizeof(page)) && sendPkt(0x15u, offset, sizeof(offset));
+        mmioWr32(dsi, kDsiRdbkCtl, 1u); // clear the previous answer
+        mmioWr32(dsi, kDsiRdbkCtl, 0u);
+        ok = ok && send(&read, 1u);
+        if (!ok) return false;
+        const bool clean = !shot.watch.late && !shot.watch.unsure;
+        bool answered = false;
+        for (uint32_t i = 0; i < 25u && !answered; ++i) {
+            IODelay(20);
+            answered = ((mmioRd32(dsi, kDsiRdbkCtl) >> 16) & 0xffu) != 0u; // received bytes
+        }
+        *raw = answered ? mmioRd32(dsi, kDsiRdbk0) : 0u;
+        // A read that the panel ignored leaves the offset set for the next command.
+        if (paged && !sendPkt(0x15u, offset0, sizeof(offset0))) return false;
+        if (clean) return answered && opd2515_disp::decodeDcsRead1(*raw, out);
+    }
+    return false;
+}
+
+static struct {
+    opd2515_disp::FpsCheck result;
+    uint32_t step, raw; // batches sent and read back; the latest answer
+    uint8_t power;
+    opd2515_disp::FpsSpotValues split[2], merged[2];
+} gFpsCheck; // written under gDsiLock
+
+// Switches between 60 and 144 Hz command by command and then by one trigger, reads the registers after each switch and
+// compares. Ends at the rate it started from. Caller holds gDsiLock and the panel is awake.
+__attribute__((noinline))
+void runFpsCheckLocked(volatile uint8_t *dsi, volatile uint8_t *pkt) {
+    using namespace opd2515_disp;
+    static constexpr uint32_t kHz[2] = {60u, 144u};
+    gFpsCheck = {};
+    // The vendor driver polls this register too: without its answer nothing is switched.
+    const PanelRegSpot power = {0xffu, 0u, 0x0au};
+    if (!readPanelRegLocked(dsi, pkt, power, &gFpsCheck.power, &gFpsCheck.raw) || gFpsCheck.power != 0x9cu) {
+        gFpsCheck.result = FpsCheck::Unreadable;
+        return;
+    }
+    const uint32_t panel = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    const RefreshStats stats = gRefreshStats; // the counters describe normal switches only
+    const bool offBefore = gMergeOff;
+    bool mergeFailed = false;
+    FpsCheck result = FpsCheck::NotRun;
+    if (panel == kHz[0]) {
+        // Start from the other rate, so that every batch below changes all three registers.
+        gMergeOff = true;
+        if (sendFpsBatchLocked(kHz[1], FpsSend::AtGap) != FpsSent::Ok) result = FpsCheck::Failed;
+    }
+    for (uint32_t i = 0; i < 4u && result == FpsCheck::NotRun; ++i) {
+        const bool merge = i >= 2u;
+        gMergeOff = !merge;
+        if (sendFpsBatchLocked(kHz[i & 1u], FpsSend::AtGap) != FpsSent::Ok || gMergeLast != merge) {
+            mergeFailed = merge;
+            result = FpsCheck::Failed;
+            break;
+        }
+        FpsSpotValues &out = merge ? gFpsCheck.merged[i & 1u] : gFpsCheck.split[i & 1u];
+        for (uint32_t s = 0; s < kNumFpsSpots && result == FpsCheck::NotRun; ++s) {
+            if (!readPanelRegLocked(dsi, pkt, kFpsSpots[s], &out.v[s], &gFpsCheck.raw)) result = FpsCheck::Unreadable;
+        }
+        if (result == FpsCheck::NotRun) gFpsCheck.step = i + 1u;
+    }
+    if (result == FpsCheck::NotRun) result = judgeFpsCheck(gFpsCheck.split, gFpsCheck.merged);
+    gMergeOff = true;
+    if (sendFpsBatchLocked(panel, FpsSend::AtGap) != FpsSent::Ok && sendFpsBatchLocked(panel, FpsSend::AtGap) != FpsSent::Ok) {
+        result = FpsCheck::Failed;
+    }
+    gRefreshStats = stats;
+    if (result == FpsCheck::Mismatch) gMergeBad = true;
+    else if (result == FpsCheck::Match) gMergeBad = false;
+    if (result == FpsCheck::Mismatch || mergeFailed) gRefreshStats.mergeFails++;
+    gMergeOff = offBefore || gMergeBad || mergeFailed;
+    gFpsCheck.result = result;
 }
 
 void runDsiDcsRead() {
@@ -1934,7 +2038,7 @@ bool opd2515_dpu_auto_refresh_set(uint32_t mode) {
     gRefresh.mode = mode;
     gRefresh.failures = 0u;
     gRefresh.halted = false;
-    gMergeOff = false;
+    gMergeOff = gMergeBad;
     gRefresh.dropNotBeforeNs = 0u;
     gRefresh.raiseNotBeforeNs = 0u;
     __atomic_store_n(&gRefreshMode, mode, __ATOMIC_RELEASE);
@@ -1973,6 +2077,39 @@ void opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap) {
     if (m < 0 || static_cast<uint32_t>(n + m) >= cap) return;
     (void)snprintf(buf + n + m, cap - static_cast<uint32_t>(n + m), " merged=%u split=%u merge_fail=%u merge=%u late_seen=%u trig=0x%x",
                    st.merged, st.split, st.mergeFails, gMergeOff ? 0u : 1u, st.lateSeen, st.trigCtl);
+}
+
+bool opd2515_dpu_fps_check_run(void) {
+    if (!gDsiLock || !gDir.live || opd2515_buttons_is_screen_off()) return false;
+    IOLockLock(gDsiLock);
+    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
+    IOMemoryMap *dsiMap = gPanelAsleep ? nullptr : mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    IOMemoryMap *pktMap = dsiMap ? mapMmio(kDsiPktPhys, 0x1000u, &pkt) : nullptr;
+    const bool run = pktMap != nullptr;
+    if (run) {
+        gRefreshVerify.stage = 0u;
+        runFpsCheckLocked(dsi, pkt);
+        startRefreshVerifyLocked();
+        pktMap->release();
+    }
+    if (dsiMap) dsiMap->release();
+    IOLockUnlock(gDsiLock);
+    if (run) kickRefresh();
+    return run;
+}
+
+uint32_t opd2515_dpu_fps_check_get(void) { return static_cast<uint32_t>(gFpsCheck.result); }
+
+__attribute__((noinline))
+void opd2515_dpu_fps_check_format(char *buf, uint32_t cap) {
+    static const char *const kNames[] = { "not_run", "match", "mismatch", "unreadable", "failed" };
+    const auto &c = gFpsCheck;
+    const auto word = [](const opd2515_disp::FpsSpotValues &s) {
+        return (static_cast<uint32_t>(s.v[0]) << 16) | (static_cast<uint32_t>(s.v[1]) << 8) | s.v[2];
+    };
+    (void)snprintf(buf, cap, "result=%s step=%u/4 power=0x%02x raw=0x%08x split60=%06x split144=%06x merged60=%06x merged144=%06x",
+                   kNames[static_cast<uint32_t>(c.result) % 5u], c.step, c.power, c.raw,
+                   word(c.split[0]), word(c.split[1]), word(c.merged[0]), word(c.merged[1]));
 }
 
 void opd2515_dpu_probe_init(void) {

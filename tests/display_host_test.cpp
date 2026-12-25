@@ -105,6 +105,79 @@ static void testMergedBatch() {
     assert(!mergeDsiBatch(b, &m));
 }
 
+// A panel that keeps register bytes by page and offset, as 0xF0 and 0x6F select them.
+struct FakePanel {
+    uint8_t reg[2][256][64] = {}; // pages 0 and 8
+    uint8_t page = 0, offset = 0;
+
+    void take(const DsiDmaPkt &pkt) {
+        const uint32_t h = pkt.words[0];
+        uint8_t p[28];
+        uint32_t n = 2u;
+        if (((h >> 16) & 0xffu) == 0x39u) {
+            n = h & 0xffffu;
+            for (uint32_t i = 0; i < n; ++i) p[i] = static_cast<uint8_t>(pkt.words[1u + i / 4u] >> ((i % 4u) * 8u));
+        } else {
+            p[0] = static_cast<uint8_t>(h);
+            p[1] = static_cast<uint8_t>(h >> 8);
+        }
+        if (p[0] == 0x6fu) { offset = p[1]; return; }
+        if (p[0] == 0xf0u) page = p[5] == 8u ? 1u : 0u;
+        else for (uint32_t i = 1; i < n; ++i) reg[page][p[0]][offset + i - 1u] = p[i];
+        offset = 0;
+    }
+    // Takes the packets whose bit is set.
+    void switchTo(uint32_t hz, uint32_t taken) {
+        DsiCmdBatch b = {};
+        assert(buildFpsSwitchBatch(hz, &b));
+        for (uint32_t c = 0; c < b.count; ++c) if (taken & (1u << c)) take(b.cmds[c]);
+    }
+    FpsSpotValues read() const {
+        FpsSpotValues out = {};
+        for (uint32_t i = 0; i < kNumFpsSpots; ++i) {
+            const PanelRegSpot &s = kFpsSpots[i];
+            out.v[i] = reg[s.page == 8u ? 1u : 0u][s.reg][s.offset];
+        }
+        return out;
+    }
+};
+
+static FpsCheck checkFps(uint32_t takenOfMerged) {
+    static constexpr uint32_t kAll = (1u << kFpsSwitchMaxCmds) - 1u;
+    FakePanel panel;
+    FpsSpotValues split[2], merged[2];
+    panel.switchTo(144u, kAll);
+    panel.switchTo(60u, kAll);
+    split[0] = panel.read();
+    panel.switchTo(144u, kAll);
+    split[1] = panel.read();
+    panel.switchTo(60u, takenOfMerged);
+    merged[0] = panel.read();
+    panel.switchTo(144u, takenOfMerged);
+    merged[1] = panel.read();
+    return judgeFpsCheck(split, merged);
+}
+
+static void testFpsCheck() {
+    static constexpr uint32_t kAll = (1u << kFpsSwitchMaxCmds) - 1u;
+    assert(checkFps(kAll) == FpsCheck::Match);
+    // Only the first packets arrive, down to 0x2F alone, which gives the right frame rate.
+    for (uint32_t n = 0; n < kFpsSwitchMaxCmds; ++n) assert(checkFps((1u << n) - 1u) == FpsCheck::Mismatch);
+    // Any single packet behind 0x2F is missing.
+    for (uint32_t c = 1; c < kFpsSwitchMaxCmds; ++c) assert(checkFps(kAll & ~(1u << c)) == FpsCheck::Mismatch);
+    // Registers that read the same at both rates show nothing, but a difference in another one still counts.
+    const FpsSpotValues same[2] = {{{0, 0, 0}}, {{0, 0, 0}}};
+    assert(judgeFpsCheck(same, same) == FpsCheck::Unreadable);
+    const FpsSpotValues part[2] = {{{0x5f, 0, 0}}, {{0x4b, 0, 0}}}, stuck[2] = {{{0x4b, 0, 0}}, {{0x4b, 0, 0}}};
+    assert(judgeFpsCheck(part, part) == FpsCheck::Unreadable);
+    assert(judgeFpsCheck(part, stuck) == FpsCheck::Mismatch);
+
+    uint8_t v = 0;
+    assert(decodeDcsRead1(0x219c0000u, &v) && v == 0x9cu);
+    assert(!decodeDcsRead1(0x02000000u, &v)); // error report
+    assert(!decodeDcsRead1(0u, &v) && !decodeDcsRead1(0x219c0000u, nullptr));
+}
+
 static void testScreenOffPacing() {
     assert(screenOffDelayUs(false, 100, 101) == 0);
     assert(screenOffDelayUs(true, 0, 101) == 0);
@@ -780,6 +853,7 @@ int main() {
     testFireAtGap();
     testFrameWatch();
     testMergedBatch();
+    testFpsCheck();
     testMeasuredMode();
     testNativeBrightness();
     testNativeLevel();

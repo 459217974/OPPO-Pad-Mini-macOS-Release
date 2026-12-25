@@ -75,6 +75,9 @@ bool     opd2515_dpu_auto_refresh_set(uint32_t mode);
 uint32_t opd2515_dpu_auto_refresh_get_idle_ms(void);
 bool     opd2515_dpu_auto_refresh_set_idle_ms(uint32_t ms);
 void     opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_fps_check_run(void);
+uint32_t opd2515_dpu_fps_check_get(void);
+void     opd2515_dpu_fps_check_format(char *buf, uint32_t cap);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
                                       uint32_t *outIn2p95Us, uint32_t *outScanOvl);
@@ -183,6 +186,8 @@ static struct sysctl_oid       gOidRefreshHz = {};
 static struct sysctl_oid       gOidAutoRefresh = {};
 static struct sysctl_oid       gOidAutoRefreshIdleMs = {};
 static struct sysctl_oid       gOidAutoRefreshStatus = {};
+static struct sysctl_oid       gOidFpsCheck = {};
+static struct sysctl_oid       gOidFpsCheckStatus = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -904,6 +909,20 @@ static int sysctlAutoRefreshStatus(struct sysctl_oid *, void *, int, struct sysc
     return sysctlDiagString(req, gHwMonLock, 512u, opd2515_dpu_auto_refresh_format);
 }
 
+static int sysctlFpsCheck(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_dpu_fps_check_get());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 1) return EINVAL;
+        if (!opd2515_dpu_fps_check_run()) return EBUSY; // the panel shows no picture
+    }
+    return err;
+}
+
+static int sysctlFpsCheckStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fps_check_format);
+}
+
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1246,6 +1265,8 @@ static void registerSysctls() {
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "Panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");
     regChild(&gOidAutoRefreshIdleMs, "auto_refresh_idle_ms", kRwIntRoot, sysctlAutoRefreshIdleMs, "I", "Time without input or moving picture before 60 Hz (500..10000)");
     regChild(&gOidAutoRefreshStatus, "auto_refresh_status", kRoString, sysctlAutoRefreshStatus, "A", "Automatic refresh rate: current rates, switch and failure counts, timings");
+    regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");
+    regChild(&gOidFpsCheckStatus, "fps_check_status", kRoString, sysctlFpsCheckStatus, "A", "Panel registers read by fps_check");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");

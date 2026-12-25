@@ -256,6 +256,43 @@ inline bool mergeDsiBatch(const DsiCmdBatch &batch, DsiMergedBatch *out) {
     return true;
 }
 
+// The frame rate follows 0x2F, the first packet of the batch, so a right rate says nothing about the packets behind it.
+// These are the last bytes that the three other register writes leave in the panel; each differs between 60 and 144 Hz.
+struct PanelRegSpot { uint8_t page, offset, reg; };
+constexpr uint32_t kNumFpsSpots = 3u;
+static constexpr PanelRegSpot kFpsSpots[kNumFpsSpots] = {
+    { 0x00u, 0x41u, 0xbeu },
+    { 0x08u, 0x1fu, 0xb7u },
+    { 0x08u, 0x2du, 0xb7u },
+};
+
+struct FpsSpotValues { uint8_t v[kNumFpsSpots]; };
+
+enum class FpsCheck : uint8_t {
+    NotRun,
+    Match,      // one trigger leaves the same register values as one trigger per command
+    Mismatch,
+    Unreadable, // the panel gives no answer, or the same one at both rates: nothing is shown
+    Failed,     // a batch could not be sent
+};
+
+// Index 0 is 60 Hz and 1 is 144 Hz. Every batch must have been sent while the panel ran at the other rate.
+inline FpsCheck judgeFpsCheck(const FpsSpotValues (&split)[2], const FpsSpotValues (&merged)[2]) {
+    bool readable = true;
+    for (uint32_t i = 0; i < kNumFpsSpots; ++i) {
+        if (split[0].v[i] == split[1].v[i]) { readable = false; continue; }
+        if (split[0].v[i] != merged[0].v[i] || split[1].v[i] != merged[1].v[i]) return FpsCheck::Mismatch;
+    }
+    return readable ? FpsCheck::Match : FpsCheck::Unreadable;
+}
+
+// The answer to a one-byte DCS read: type 0x21, value, 0, ECC. The controller puts the first byte into the top bits.
+inline bool decodeDcsRead1(uint32_t rdbk0, uint8_t *out) {
+    if (!out || (rdbk0 >> 24) != 0x21u) return false;
+    *out = static_cast<uint8_t>(rdbk0 >> 16);
+    return true;
+}
+
 // ============================================================================
 // 4. DSI PHY v7.2 (3nm) & DSI0 ULPS (verified from msm_drm.ko dsi_phy_hw_v7_2_*)
 // ============================================================================

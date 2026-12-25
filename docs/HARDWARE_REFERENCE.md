@@ -42,6 +42,10 @@ sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
                                                # merged/split：一次触发发完全部命令 / 逐条发送的次数；merge=0：合并发送失败过，改为逐条
                                                # overrun：命令发完前下一帧已开始；late_seen：发现得晚，无法判断先后
+                                               # verify_fail=0、merge_fail=0 只说明选帧率的第 1 条命令（0x2F）生效，其余 8 条用 fps_check 核对
+sudo sysctl -w kern.opd2515.fps_check=1        # 亮屏时运行，约半秒：60/144 Hz 各切两次，读回面板寄存器，比较合并发送与逐条发送，最后回到当前档
+sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不一致，已改为逐条发送；unreadable：读不到或读值不随档位变，不能下结论
+                                               # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
