@@ -246,6 +246,8 @@ enum : uint32_t {
 	kAGXParamsManifestSeed = 16,    /* Query flag: a manifest's cpu_tag skips a range already cleaned at that tag */
 	kAGXParamsStatusPage = 32,      /* Query flag: the 'STAT' page (IOConnectMapMemory64, read-only) */
 	kAGXParamsManifestFlex = 64,    /* Query flag: method 21 */
+	kAGXParamsSurfaceLockWaits = 1u << 24, /* Query flag: IOSurfaceLock waits for the GPU's last write (Opd2515AgxSurface.h). A client
+	                                  that sees it need not finish its writes itself before it reports them scheduled */
 	kAGXStatType = 0x53544154,      /* 'STAT' */
 	kAGXManifestHas = 1, kAGXManifestComplete = 2, kAGXManifestCpuTags = 4, kAGXManifestKnown = 0xff07,
 	kAGXManifestBytes = 4080,       /* method 19's record, and method 21's largest */
@@ -2708,6 +2710,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		}
 		if ((kfp_ & 1) != 0 && gpu_ == &agx_a840 && agx_stat_page() != NULL) {
 			p.flags |= kAGXParamsStatusPage;
+		}
+		/* only together with manifests: they say what a submission writes */
+		if (agx_cpulock != 0 && (p.flags & kAGXParamsManifestFlex) != 0) {
+			p.flags |= kAGXParamsSurfaceLockWaits;
 		}
 
 		memcpy(out, &p, sizeof(p));
