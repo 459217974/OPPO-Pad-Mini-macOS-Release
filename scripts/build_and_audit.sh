@@ -13,9 +13,6 @@
 #   bash scripts/build_and_audit.sh --sync-companions    # also rebuild and sign stale releases/companion/ kits first
 #   bash scripts/build_and_audit.sh --output out/foo.img
 set -euo pipefail
-# The kernel reads its build date from the version string and starts the clock there when the RTC has no time. It only
-# understands the C locale format.
-export LC_ALL=C
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
