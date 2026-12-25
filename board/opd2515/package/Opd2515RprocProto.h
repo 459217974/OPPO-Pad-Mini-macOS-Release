@@ -217,6 +217,15 @@ static inline bool maySoundMemoryGo(uint32_t unconfirmed, bool linkUp, bool mapp
     return unconfirmed == 0u && !othersUseIt && (linkUp || !mapped);
 }
 
+// Counts the users of something for as long as each one lives, whichever way its function returns.
+struct InUse {
+    volatile uint32_t &users;
+    explicit InUse(volatile uint32_t &n) : users(n) { __atomic_fetch_add(&users, 1u, __ATOMIC_SEQ_CST); }
+    ~InUse() { __atomic_fetch_sub(&users, 1u, __ATOMIC_SEQ_CST); }
+    InUse(const InUse &) = delete;
+    InUse &operator=(const InUse &) = delete;
+};
+
 // Sleeps until `seq` is no longer `seen` or `stop` is set. The caller looks at both again afterwards. Both are read once more after
 // arm(), so that a wakeup sent just before it is not lost; whoever changes them wakes the event after the change.
 template <class Wait>

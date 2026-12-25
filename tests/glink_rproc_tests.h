@@ -449,6 +449,27 @@ static int run_all() {
     check(!opd2515_rproc::maySoundMemoryGo(0u, true, true, true) && !opd2515_rproc::maySoundMemoryGo(0u, true, false, true),
           "sound memory: stays while the microphone or DisplayPort uses it");
 
+    // A recording counts as a user until its function has returned, whichever way, also while another one runs.
+    {
+        volatile uint32_t users = 0u;
+        const auto mayGo = [&] { return opd2515_rproc::maySoundMemoryGo(0u, true, true, users != 0u); };
+        bool goneWhileClosing = false;
+        const auto record = [&](bool setupFails) {
+            const opd2515_rproc::InUse use(users);
+            if (setupFails) return;
+            bool active = true;
+            active = false;                              // the blocks are no longer taken, the graphs are still open
+            goneWhileClosing = !active && mayGo();
+        };
+        record(false);
+        check(!goneWhileClosing && users == 0u && mayGo(), "sound memory: stays until a recording has closed its graphs");
+        record(true);
+        check(users == 0u && mayGo(), "sound memory: a recording that fails is no longer a user");
+        const opd2515_rproc::InUse live(users);
+        record(false);
+        check(users == 1u && !mayGo(), "sound memory: the end of one recording does not hide another");
+    }
+
     // Sound that stops.
     {
         using opd2515_rproc::SoundWatch;
