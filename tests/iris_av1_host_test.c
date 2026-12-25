@@ -100,6 +100,17 @@ static void test_unanswered(void) {
     assert(qcom_iris_av1_judge(&w, QCOM_IRIS_AV1_WAIT_STARVED_MS) == QcomIrisAv1Drop);
     w.stalls = 1;
     assert(qcom_iris_av1_judge(&w, QCOM_IRIS_AV1_WAIT_STARVED_MS) == QcomIrisAv1Restart);
+    /* picture buffers missing, all or some: tried first, whatever the verdict without them, and never before the time */
+    for (unsigned i = 0; i < 8; ++i) {
+        w = (struct qcom_iris_av1_wait){.outstanding = 3, .untaken = i & 1, .starved = i & 2, .stalls = i >> 2, .missing = 2};
+        const uint32_t limit = i & 2 ? QCOM_IRIS_AV1_WAIT_STARVED_MS : QCOM_IRIS_AV1_WAIT_MS;
+        assert(qcom_iris_av1_judge(&w, limit - 1) == QcomIrisAv1Waiting && qcom_iris_av1_judge(&w, limit) == QcomIrisAv1Refill);
+        w.missing = 0;
+        const enum qcom_iris_av1_verdict verdict = qcom_iris_av1_judge(&w, limit);
+        assert(verdict == (w.stalls || (w.untaken && !w.starved) ? QcomIrisAv1Restart : QcomIrisAv1Drop));
+    }
+    w = (struct qcom_iris_av1_wait){.outstanding = 3, .finishing = true, .missing = 2};
+    assert(qcom_iris_av1_judge(&w, UINT64_MAX) == QcomIrisAv1Waiting);
 
     assert(qcom_iris_av1_superseded(4, 5) && !qcom_iris_av1_superseded(5, 5) && !qcom_iris_av1_superseded(6, 5));
     assert(qcom_iris_av1_superseded(UINT32_MAX, 1) && !qcom_iris_av1_superseded(1, UINT32_MAX));

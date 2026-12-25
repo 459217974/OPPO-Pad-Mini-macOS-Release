@@ -1635,12 +1635,13 @@ void av1Answered(Session *s, bool picture) {
     IOLockUnlock(s->lock);
 }
 
-// The slots without a surface given one, as after a capture event, which a device without any buffer never sends. Whether one was.
+// The slots the device does not hold given back to it, as after a capture event, which a stalled device never sends; in direct mode
+// with a new surface each, up to the first the pool has none for. Whether one was.
 __attribute__((noinline)) bool av1Refill(Session *s) {
     bool any = false;
     for (unsigned i = 0; i < s->captureCount; ++i) {
         if (s->capture[i].queued) continue;
-        if (!s->capture[i].memory && (!s->direct || !takeSurface(s, i))) break;
+        if (s->direct && !s->capture[i].memory && !takeSurface(s, i)) break;
         requeueCapture(s, i);
         any = any || s->capture[i].queued;
     }
@@ -1658,22 +1659,28 @@ __attribute__((noinline)) bool av1Unanswered(Session *s, AbsoluteTime &deadline)
     w.finishing = s->finishWanted;
     w.draining = s->draining;
     w.stalls = s->av1Stalls;
-    w.starved = s->captureStreaming;
-    for (unsigned i = 0; i < s->captureCount; ++i) if (s->capture[i].queued) w.starved = false;
+    if (s->captureStreaming)
+        for (unsigned i = 0; i < s->captureCount; ++i) if (!s->capture[i].queued) ++w.missing;
+    w.starved = s->captureStreaming && w.missing == s->captureCount;
     uint64_t ms, limit;
     nanoseconds_to_absolutetime(1000000, &ms);
     nanoseconds_to_absolutetime(uint64_t(qcom_iris_av1_wait_limit(&w)) * 1000000, &limit);
     const uint64_t quiet = mach_absolute_time() - s->av1QuietSince;
-    const enum qcom_iris_av1_verdict verdict = qcom_iris_av1_judge(&w, quiet >= limit ? qcom_iris_av1_wait_limit(&w) : quiet / ms);
+    const uint64_t quietMs = quiet >= limit ? qcom_iris_av1_wait_limit(&w) : quiet / ms;
+    enum qcom_iris_av1_verdict verdict = qcom_iris_av1_judge(&w, quietMs);
     if (verdict == QcomIrisAv1Waiting) {
         if (!w.finishing && s->av1QuietSince + limit < deadline) deadline = s->av1QuietSince + limit;
         return false;
     }
-    if (w.starved) {
+    if (verdict == QcomIrisAv1Refill) {
         IOLockUnlock(s->lock);
         const bool any = av1Refill(s);
         IOLockLock(s->lock);
-        if (any) { s->av1QuietSince = mach_absolute_time(); return true; }
+        if (any) s->av1QuietSince = mach_absolute_time();
+        // Asking the guest for a surface may take seconds: what came meanwhile (a picture, a finish request, the end) first.
+        if (any || s->stopping || s->evict || s->finishWanted || s->eventHead != s->eventTail) return true;
+        w.missing = 0;
+        verdict = qcom_iris_av1_judge(&w, quietMs);
     }
     ++s->av1Stalls;
     s->av1Pictures = 0;

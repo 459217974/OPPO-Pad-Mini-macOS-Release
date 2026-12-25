@@ -116,6 +116,7 @@ static inline uint32_t qcom_iris_av1_build(uint8_t *to, const uint8_t *sample, u
 #define QCOM_IRIS_AV1_WAIT_STARVED_MS 5000u
 enum qcom_iris_av1_verdict {
     QcomIrisAv1Waiting,   /* nothing to do yet */
+    QcomIrisAv1Refill,    /* try the picture buffers the device lacks first; none to be had, judge again with `missing` 0 */
     QcomIrisAv1Drop,      /* hand the waiting frames back as dropped, the device session goes on */
     QcomIrisAv1Restart    /* also let the device session go, a new one from the next sequence header */
 };
@@ -125,7 +126,9 @@ struct qcom_iris_av1_wait {
     bool finishing;         /* the player's finish request is open: it has a deadline of its own */
     bool draining;          /* the device takes no frame until its drain ends */
     bool starved;           /* the device streams pictures and holds no buffer for one */
-    unsigned stalls;        /* verdicts since the device last gave pictures steadily */
+    unsigned missing;       /* picture buffers it lacks, untried: a few left may be too few to decode with, and only its answers
+                             * have them refilled otherwise */
+    unsigned stalls;        /* Drop and Restart verdicts since the device last gave pictures steadily */
 };
 static inline uint32_t qcom_iris_av1_wait_limit(const struct qcom_iris_av1_wait *w)
 {
@@ -135,6 +138,7 @@ static inline uint32_t qcom_iris_av1_wait_limit(const struct qcom_iris_av1_wait 
 static inline enum qcom_iris_av1_verdict qcom_iris_av1_judge(const struct qcom_iris_av1_wait *w, uint64_t quietMs)
 {
     if (!w->outstanding || w->finishing || quietMs < qcom_iris_av1_wait_limit(w)) return QcomIrisAv1Waiting;
+    if (w->missing) return QcomIrisAv1Refill;
     if (w->stalls) return QcomIrisAv1Restart;
     /* Without a picture buffer the device is not at fault, and what it still takes in later frames refer to. */
     return !w->starved && (w->untaken || w->draining) ? QcomIrisAv1Restart : QcomIrisAv1Drop;
