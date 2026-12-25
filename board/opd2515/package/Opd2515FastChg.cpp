@@ -304,6 +304,7 @@ struct FastChgState {
     bool pdProbedThisPlug = false;
     bool buckChargingEnabled = false;
     bool inputOwed = false;    // the input was given back and the firmware has not confirmed it
+    bool plugged = false;      // see plugged()
     bool pdUnsure = false;     // a fixed PD voltage was asked for and nobody has answered: it counts, and is asked for again
     bool startChecks = true;   // what a kernel that died in a session may have left behind, see inputAtStart() and routeAtStart()
     bool routeDue = true;
@@ -708,6 +709,12 @@ bool sc8547StartVoocphy(BbI2cBus &bus) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocIntMask, 0x05u);
     // Enable VOOCPHY & trigger handshake pulse
     return bus.writeReg8(kI2cAddrSc8547, kScRegVoocCtrl, 0x81u) == 0;
+}
+
+// One unanswered question is not an unplug: what the firmware said last counts until it says something else.
+bool plugged(const Opd2515BatteryTelemetry &t) {
+    if (t.onlineValid != 0u) gFc.plugged = t.usbOnline != 0u;
+    return gFc.plugged;
 }
 
 const opd2515_watch::BatterySample &look() {
@@ -1517,7 +1524,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
 
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
-        if (!t.up || !t.usbOnline) { exitReason = "unplugged"; break; }
+        if (!t.up || !plugged(t)) { exitReason = "unplugged"; break; }
         if (!batteryFit("in a session")) { exitReason = "battery-data"; break; }
         if (inputSuspended()) { exitReason = "input-suspended"; break; }
         traceBatTemp();
@@ -1670,17 +1677,20 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTem
     buckLimitsWant(gFc.buck, plan.fccUa, plan.fvMv);
     writeBuckLimits(tempUse);
     const uint32_t curPdMv = __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE);
-    const uint32_t wantPdOvr = (plan.fixedPdMv > 5000u) ? plan.fixedPdMv : 0u;
-    if (wantPdOvr > curPdMv && armedNow() == 0u) return; // nothing is raised on the way into a sleep or in a dark wake
+    uint32_t wantPdOvr = (plan.fixedPdMv > 5000u) ? plan.fixedPdMv : 0u;
+    // Nothing is raised on the way into a sleep or in a dark wake. The input gets its limit all the same: the firmware's own is 500 mA.
+    const bool mayRaise = armedNow() != 0u;
+    if (!mayRaise && wantPdOvr > curPdMv) wantPdOvr = curPdMv;
     if (wantPdOvr == 0u && curPdMv != 0u) {
         (void)dropPdVoltage("the plan");
-    } else if (wantPdOvr != curPdMv || (wantPdOvr != 0u && gFc.pdUnsure)) {
+    } else if (wantPdOvr != curPdMv || (mayRaise && wantPdOvr != 0u && gFc.pdUnsure)) {
         int32_t sres = -1;
         // It counts before the answer is here: the charger may be up already, and the way down must not be forgotten.
         __atomic_store_n(&gFc.pdOverrideMv, wantPdOvr, __ATOMIC_RELEASE);
         const int rc = sendSoccpSetSync(kPropFixedPdMv, static_cast<int32_t>(wantPdOvr), &sres, nullptr);
         gFc.pdUnsure = rc != 0;
         if (rc == 0 && sres != 0) __atomic_store_n(&gFc.pdOverrideMv, curPdMv, __ATOMIC_RELEASE);
+        else if (wantPdOvr != curPdMv) gFc.lastAppliedIclUa = -1; // the limit is written after the voltage
         traceAppendLine("PD fixed: %umV rc=%d res=%d (vbus=%dmV ibus=%dmA ibat=%dmA)",
                         wantPdOvr, rc, sres, t.vbusMv, t.ibusMa, t.ibatMa);
     }
@@ -1838,6 +1848,7 @@ void svoocWorkerRun() {
     gFc.hostIclWait = 0u;
     gFc.lastAppliedIclUa = -1;
     gFc.buckChargingEnabled = false;
+    gFc.plugged = false;
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u && !revoked()) {
         alive();
         const uint32_t arm = __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE);
@@ -1845,7 +1856,7 @@ void svoocWorkerRun() {
 
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
-        if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
+        if (t.up && plugged(t) && !isFastChgBlockedByUsbOrDp()) {
             int32_t effTemp = t.batCentiC;
             const bool tOk = readEffectiveBatTemp(&effTemp);
             const bool screenOn = (opd2515_buttons_is_screen_off() == 0);
@@ -1898,7 +1909,7 @@ void svoocWorkerRun() {
                     runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel);
                     // After PPS exits (handoff/temp/limit/fault), immediately apply Fixed PD buck
                     opd2515_battery_get_telemetry(&t);
-                    if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
+                    if (t.up && plugged(t) && !isFastChgBlockedByUsbOrDp()) {
                         const bool tOk2 = readEffectiveBatTemp(&effTemp);
                         applyFixedPdBuck(t, tOk2, effTemp, opd2515_buttons_is_screen_off() == 0,
                                          opd2515_battery_get_chg_limit_paused() != 0u,
@@ -1934,9 +1945,8 @@ void svoocWorkerRun() {
                     gFc.buckChargingEnabled = true;
                 }
             }
-        } else if (t.up && !t.usbOnline) {
-            // Before the first round of questions has ended "no charger" only means that nobody has asked yet.
-            if (look().ageMs[opd2515_watch::kOemTemp] != opd2515_watch::kNever) routeAtStart(false);
+        } else if (t.up && t.onlineValid != 0u && !t.usbOnline) { // an answer, not the lack of one
+            routeAtStart(false);
             if (gFc.inputOwed) giveInput();
             resetPerPlugState();
         }

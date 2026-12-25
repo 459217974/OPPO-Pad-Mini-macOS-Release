@@ -1301,7 +1301,10 @@ public:
             out->tempValid = 1u;
             out->batCentiC = vals[5];
         }
-        if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
+        if (has(10)) {
+            out->onlineValid = 1u;
+            out->usbOnline = (vals[10] != 0) ? 1u : 0u;
+        }
         if (has(11)) out->vbusMv    = vals[11] / 1000;
         if (has(12)) out->ibusMa    = vals[12] / 1000;
         if (has(6))  out->chargeUah = vals[6];

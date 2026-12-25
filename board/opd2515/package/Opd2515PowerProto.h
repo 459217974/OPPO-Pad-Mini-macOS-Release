@@ -17,10 +17,11 @@ struct Opd2515BatteryTelemetry {
     uint8_t  valid;
     uint8_t  socPct;       // 0..100
     uint8_t  dischg;       // 1 if battery is actively discharging (raw Ibat > 0 -> ibatMa < 0)
-    uint8_t  usbOnline;    // 1 if USB VBUS present
+    uint8_t  usbOnline;    // 1 if USB VBUS present; 0 also when the firmware has not answered, see onlineValid
     uint8_t  chgSusp;      // 1 if INPUT_SUSPEND active (Stage 7D)
     uint8_t  tempValid;    // 1 if kPropTemp reading is valid (avoids treating 0 as 0.00 C)
     uint8_t  usbType;      // raw USB PSY type (op=0x32 prop=6: 1=SDP, 2=DCP, 3=CDP, 6..8=PD)
+    uint8_t  onlineValid;  // 1 if usbOnline is an answer: only then does 0 mean that nothing is plugged in
     int32_t  vbatMv;       // mV (e.g. 4003)
     int32_t  ibatMa;       // signed macOS convention: <0 discharging, >0 charging
     int32_t  powerMw;      // discharge power in mW (0 when charging / not discharging)

@@ -67,6 +67,9 @@ struct World {
     uint32_t soc = 40u;
     bool     tempOddUnderPumps = false;
 
+    // "Is a charger there?" stays without an answer: in so many rounds from now on, and in every so many-th one
+    uint32_t mute = 0u, muteEvery = 0u, rounds = 0u;
+
     // The firmware
     struct Msg { uint32_t prop; int32_t val; uint64_t at; };
     std::vector<Msg> answers;
@@ -111,7 +114,7 @@ static void at(uint64_t ms, std::function<void()> f) { W.plans.push_back({ now()
 struct Driver {
     uint64_t next = 0u;
     bool     dead = false;                                             // it reads nothing any more, but still sends
-    bool     online = false, tempOk = true;
+    bool     online = false, onlineKnown = false, tempOk = true;
     int32_t  vbusMv = 0, centiC = 3000, ibatMa = 0;
     uint64_t readAt = 0u;
     uint32_t fast = 0u, pumps = 0u, susp = 0u, limit = 0u;
@@ -360,7 +363,8 @@ extern "C" void opd2515_battery_get_sample(opd2515_watch::BatterySample *out) {
 extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *t) {
     *t = {};
     t->up = t->valid = t->tempValid = 1u;
-    t->usbOnline = D.online ? 1u : 0u;
+    t->onlineValid = D.onlineKnown ? 1u : 0u;
+    t->usbOnline = D.onlineKnown && D.online ? 1u : 0u;
     t->socPct = static_cast<uint8_t>(W.soc);
     t->vbatMv = W.vbatMv;
     t->ibatMa = D.ibatMa;
@@ -380,7 +384,10 @@ static void driverRound() {                                     // onRefresh and
         D.centiC = W.centiC;
         D.tempOk = !(W.tempOddUnderPumps && D.pumps != 0u);
         D.ibatMa = pumpedMa() != 0u ? static_cast<int32_t>(2u * pumpedMa()) : (W.vbus && W.fw[kPropIclOrSusp] != 0) ? 1500 : -500;
-        D.online = W.vbus;
+        W.rounds++;
+        D.onlineKnown = W.mute == 0u && (W.muteEvery == 0u || W.rounds % W.muteEvery != 0u);
+        if (W.mute != 0u) W.mute--;
+        if (D.onlineKnown) D.online = W.vbus;
         D.vbusMv = W.vbus ? static_cast<int32_t>(W.mv) : 0;
     }
     if (const uint32_t what = opd2515_fastchg_watch()) {
@@ -633,6 +640,49 @@ static void testFaultsAreCounted() {
     assert(logHas("pps-not-switching") && W.fw[kPropIclOrSusp] == -1);
 }
 
+// The firmware leaves the question for the charger unanswered now and then. That is no unplug: faults stay counted, a voltage that has to come
+// down is not forgotten, a session goes on. An answer that nothing is there is one.
+static void testUnanswered() {
+    begin(kPdPps);
+    W.tempOddUnderPumps = true;
+    W.muteEvery = 4u;
+    run(3600);
+    same("PPS sessions with an odd temperature and lost answers, in an hour", W.sessions, opd2515_watch::kRestTimes);
+    begin(kPdPps);
+    W.tempOddUnderPumps = true;
+    at(1000000u, [] { W.in = W.vbus = false; W.mv = 5000u; });
+    at(1010000u, [] { W.in = W.vbus = true; });
+    run(3600);
+    same("and once more after a real unplug", W.sessions, 2u * opd2515_watch::kRestTimes);
+
+    // 9 V and too hot for it. The way down gets lost twice; the question in between, or all of them from there on.
+    const uint32_t mutes[] = { 1u, 1000u };
+    for (const uint32_t n : mutes) {
+        begin(kPdFixed);
+        uint32_t down = 0u;
+        at(30000u, [] { assert(W.mv == 9000u); W.centiC = 4600; W.lose = kPropFixedPdMv; W.loseTimes = 2u; D.next = now(); });
+        at(30600u, [&] { assert(W.loseTimes == 1u); W.mute = n; D.next = now(); });
+        at(40000u, [&] { down = W.mv; });
+        run(60);
+        same("back to 5 V, lost answers", down, 5000u);
+    }
+
+    begin(kPdPps);
+    uint32_t ma = 0u;
+    at(30000u, [] { assert(pumpOn(kMaster)); W.mute = 1u; });
+    at(60000u, [&] { ma = pumpedMa(); });
+    run(90);
+    same("PPS sessions with one lost answer", W.sessions, 1u);
+    assert(ma >= 2000u && !logHas("teardown: unplugged"));
+    // Never an answer at all: nobody knows that a charger is there, nor that none is.
+    begin(kPdPps);
+    W.mute = 1000u;
+    W.r[kSwitch][kWasRegSwSelect] = 0xe0u;
+    run(60);
+    same("told without knowing", static_cast<uint32_t>(W.said.size()), 0u);
+    same("the switch without knowing", W.r[kSwitch][kWasRegSwSelect], 0xe0u);
+}
+
 // The firmware does what it is told at once, but its answer takes longer than the thread waits. What was asked for counts all the same: the
 // voltage has to come down again when something gets hot.
 static void testLateAnswers() {
@@ -744,6 +794,25 @@ static void testSleep() {
     gDark = true;
     run(60);
     same("9 V in a dark wake", W.asked9, 0u);
+    // But the input gets its limit, and 9 V come with the user's wake, before the limit for them.
+    begin(kPdFixed);
+    gDark = true;
+    W.fw[kPropIclOrSusp] = 500000;
+    int32_t icl = 0;
+    uint32_t nines = 1u, mv = 0u;
+    size_t from = 0u;
+    at(20000u, [&] { icl = W.fw[kPropIclOrSusp]; nines = W.asked9; from = W.said.size(); gDark = false; });
+    at(30000u, [&] { mv = W.mv; });
+    run(40);
+    same("the input's limit in a dark wake", static_cast<uint32_t>(icl), 2000000u);
+    same("9 V before the user's wake", nines, 0u);
+    same("9 V after it", mv, 9000u);
+    size_t up = 0u, lim = 0u;
+    for (size_t i = from; i < W.said.size(); ++i) {
+        if (W.said[i].prop == kPropFixedPdMv && W.said[i].val == 9000 && up == 0u) up = i + 1u;
+        if (W.said[i].prop == kPropIclOrSusp && W.said[i].val == 2000000 && lim == 0u) lim = i + 1u;
+    }
+    assert(up != 0u && up < lim);
 }
 
 // Somebody switches the charger's input off: the session ends, and the input stays off until he switches it on again.
@@ -930,6 +999,7 @@ int main(int argc, char **) {
     testCharges();
     testComputer();
     testFaultsAreCounted();
+    testUnanswered();
     testLateAnswers();
     testPumpsAreOver();
     testOffIsOff();
