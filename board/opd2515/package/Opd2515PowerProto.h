@@ -216,6 +216,55 @@ inline uint32_t scmiReplyWordCount(uint32_t shmemLenBytes) {
     return (words > kScmiMaxPayloadWords) ? kScmiMaxPayloadWords : words;
 }
 
+// ---- The processor's hardware thermal limit ----
+// Each CPU cluster has a limiter in hardware below the governor. The CPU control processor answers for its threshold over a
+// transmit channel of its own (device tree: cpucp-sram, qcom,cpucp), in the vendor protocol of the stock kernel's
+// qti_dynamic_hw_trip.c: algorithm "dyntj", parameter 1.
+constexpr uint64_t kCpucpShmemPhys  = 0x1d838000ULL;
+constexpr uint64_t kCpucpTxPhys     = 0x18830000ULL;
+constexpr uint8_t  kScmiProtoVendor = 0x80u;
+constexpr uint8_t  kScmiVendorSet   = 0x10u;
+constexpr uint8_t  kScmiVendorGet   = 0x11u;
+// The firmware starts with 105 C, the stock device tree sets 95 C (cpu-hw-trip-0 and -1). No other value is ever written.
+constexpr uint32_t kWallMilliC      = 95000u;
+constexpr uint32_t kWallMinMilliC   = 80000u; // an answer below is not believed
+constexpr uint32_t kWallTries       = 60u;
+constexpr uint32_t kWallAgainMs     = 5000u;
+
+// The question for one cluster. Returns its words, 0 for a cluster that does not exist.
+inline uint32_t wallAskMsg(uint32_t (&out)[6], uint32_t cluster) {
+    if (cluster >= kScmiMaxDomains) return 0u;
+    out[0] = 0u;
+    out[1] = 0x746e7964u; // "dynt"
+    out[2] = 0x6au;       // "j"
+    out[3] = 1u;
+    out[4] = cluster;
+    out[5] = 0u;
+    return 5u;
+}
+
+// The same with the value to set. Returns its words.
+inline uint32_t wallSetMsg(uint32_t (&out)[6], uint32_t cluster) {
+    if (wallAskMsg(out, cluster) == 0u) return 0u;
+    out[5] = kWallMilliC;
+    return 6u;
+}
+
+// Only a cluster that has just answered with a higher threshold is written to; the driver never raises one.
+inline bool wallTooHigh(uint32_t milliC) { return milliC > kWallMilliC; }
+
+// After a round: do both clusters report the value or a stricter one? The firmware refuses it while its own limiter for a
+// long load is active.
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t (&milliC)[kScmiMaxDomains], uint32_t tries) {
+    bool all = true;
+    for (const uint32_t v : milliC) all = all && v >= kWallMinMilliC && !wallTooHigh(v);
+    return all ? kWallDone : tries < kWallTries ? kWallAgain : kWallGiveUp;
+}
+
+// One result for a transfer: 0 fine, -1 and below the firmware's own status, -100 and below no whole answer.
+inline int32_t wallRc(int rc, uint32_t answered) { return rc < 0 && answered == 0u ? rc - 100 : rc; }
+
 struct ScmiPerfDomainAttr {
     uint8_t  indexingMode;   // bit 25 of attributes
     uint32_t sustainedKhz;
@@ -681,6 +730,22 @@ inline bool groupTempKnown(int32_t group) { return group > 0; }
 // The hottest sensor stands in for a group of cores that has no temperature.
 inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return groupTempKnown(group) ? group : overall; }
 
+// The temperature the GPU's governor goes by. With kern.opd2515.thermal_blind on, the hottest sensor stands in for the
+// GPU's own as well.
+inline int32_t gpuTempDeciC(int32_t gpu, int32_t overall, uint32_t mode) { return mode != 0u ? groupTempDeciC(gpu, overall) : gpu; }
+
+// The GPU's pressure and its clock limit for each pressure. `blind` is what blindAction() says: anything but kSees sends the
+// GPU to its lowest step, 195 MHz, in every profile.
+constexpr uint32_t kBlindGpuMhz[4] = { 195u, 195u, 195u, 195u };
+struct GpuPressure {
+    uint8_t         pressure;
+    const uint32_t *capMhz;
+};
+inline GpuPressure gpuPressureNow(const ThermalPolicyParams &pol, uint8_t shell, uint8_t fused, uint8_t blind) {
+    if (blind != ThermalBlind::kSees) return { 3u, kBlindGpuMhz };
+    return { pol.gpuDecoupleDie ? shell : fused, pol.gpuShellCapMhz };
+}
+
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
     uint32_t ceilFloorIdx;
@@ -887,6 +952,60 @@ inline uint32_t lowPowerCpuCapIdx(const ScmiPerfLevel *levels, uint32_t count, u
     const uint32_t idx = scmiLevelAtMostKhz(levels, count, kLowPowerCpuCapKhz);
     return idx < capIdx ? idx : capIdx;
 }
+
+// kern.opd2515.cpu_disk: the CPU stays ready while the storage works. Between two requests the CPU waits and looks idle; at a
+// low clock or in the deep idle state C4 every request then takes longer to prepare. The storage driver's count of finished
+// commands shows the work, as Linux raises the clock for tasks that wait for storage. From 250 commands a second on the
+// clock is at least 1.7 GHz, the longer it lasts the higher, up to 1 GHz more; it ends 60 ms after the last ones.
+struct DiskFloor {
+    static constexpr uint32_t kFloorKhz = 1700000u;
+    static constexpr uint32_t kHoldMs   = 60u;
+    uint32_t last;     // the count at the last look
+    uint32_t run;      // looks with work, minus those without
+    uint32_t idleMs;   // since the last look with work
+    bool     seen;
+    bool     on;
+
+    // `ops`: the count, which may turn over; `spanMs`: since the last look. Returns the lowest clock in kHz, 0 for none.
+    uint32_t step(uint32_t ops, uint32_t spanMs) {
+        const uint32_t n = seen ? ops - last : 0u;
+        last = ops;
+        seen = true;
+        if (n >= 3u && n * 4u >= spanMs) {
+            on     = true;
+            idleMs = 0u;
+            if (run < 100u) ++run;
+        } else {
+            if (run != 0u) --run;
+            idleMs = spanMs < kHoldMs ? idleMs + spanMs : kHoldMs;
+            if (idleMs >= kHoldMs) on = false;
+        }
+        if (!on) return 0u;
+        return kFloorKhz + (run < 4u ? 0u : run < 12u ? 500000u : 1000000u);
+    }
+};
+
+// Low Power Mode, a hot die or case and an emergency come first: then the storage's work changes nothing.
+inline bool diskFloorAllowed(bool lowPower, uint8_t pressure, bool lowest) { return !lowPower && pressure < 2u && !lowest; }
+
+// How long from now no core goes deeper than WFI, in ms. It outlasts two of the governor's 12 ms ticks. Not with the screen off.
+inline uint32_t diskAwakeMs(uint32_t floorKhz, bool screenOff) { return floorKhz != 0u && !screenOff ? 30u : 0u; }
+
+// The level a cluster runs at: `next` is what the governor chose, coming from `prev`. The floor stays below every limit of
+// this tick (`limIdx`), and above 80 C it climbs no faster than the governor may.
+inline uint32_t diskFloorIdx(const ScmiPerfLevel *levels, uint32_t count, uint32_t floorKhz, uint32_t prev, uint32_t next,
+                             uint32_t limIdx, int32_t tempDeciC) {
+    if (floorKhz == 0u || count == 0u) return next;
+    uint32_t f = scmiLevelAtMostKhz(levels, count, floorKhz);
+    if (f > limIdx) f = limIdx;
+    if (tempDeciC > kThermalRiseGuardDeciC && f > prev + kThermalRiseMaxStep) f = prev + kThermalRiseMaxStep;
+    return next < f ? f : next;
+}
+
+// kern.opd2515.ddr_auto and `ddr auto on|off`. The start of the clock scaling, 75 s after boot, turns the memory's governor
+// on unless somebody has turned it off before.
+enum DdrAutoChoice : uint32_t { kDdrAutoUnset = 0u, kDdrAutoOff = 1u, kDdrAutoOn = 2u };
+inline bool ddrAutoAtStart(uint32_t choice) { return choice != kDdrAutoOff; }
 
 struct CpuGovDomainState {
     uint32_t curIdx;

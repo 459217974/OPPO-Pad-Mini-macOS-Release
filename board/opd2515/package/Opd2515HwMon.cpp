@@ -55,6 +55,11 @@ uint32_t opd2515_thermal_get_reported_level(void);
 bool     opd2515_low_power_active(void);
 void     opd2515_low_power_set(bool on);
 extern volatile uint32_t opd2515_dark_busy_boost;
+extern volatile uint32_t opd2515_cpu_disk;
+uint32_t opd2515_cpu_wall_get(void);
+int      opd2515_cpu_wall_set(uint32_t mode);
+void     opd2515_cpu_wall_format(char *buf, uint32_t cap);
+extern volatile uint32_t opd2515_sleep_charge_retry;
 extern volatile uint32_t opd2515_poll_grid;
 extern volatile uint32_t opd2515_poll_grid_enters;
 extern volatile uint32_t opd2515_thermal_blind;
@@ -221,6 +226,10 @@ static struct sysctl_oid       gOidDarkBusy = {};
 static struct sysctl_oid       gOidPollGrid = {};
 static struct sysctl_oid       gOidPollGridEnters = {};
 static struct sysctl_oid       gOidBlind = {};
+static struct sysctl_oid       gOidCpuDisk = {};
+static struct sysctl_oid       gOidChargeRetry = {};
+static struct sysctl_oid       gOidCpuWall = {};
+static struct sysctl_oid       gOidCpuWallStatus = {};
 static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidChargeRescue = {};
 static struct sysctl_oid       gOidChargeSwitch[kOpdChargeSwitches] = {};
@@ -877,6 +886,15 @@ static int sysctlMacDisplay(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlCpuWall(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_cpu_wall_get());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || opd2515_cpu_wall_set(static_cast<uint32_t>(val)) != 0) return EINVAL;
+    }
+    return err;
+}
+
 static int sysctlSleepAlarm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_sleep_alarm_get());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -955,6 +973,10 @@ static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, 
     const int err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
     IOFreeData(buf, cap);
     return err;
+}
+
+static int sysctlCpuWallStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 192u, opd2515_cpu_wall_format);
 }
 
 static int sysctlPenHold(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1499,13 +1521,17 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
-    regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest clocks, 2=and off after a minute, counted from when 2 is set");
+    regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest CPU and GPU clocks, 2=and off after a minute, counted from when 2 is set");
     regChild(&gOidBlindSeen, "thermal_blind_seen", kRoInt, sysctlSetting, "I", "Times the die had no temperature, since boot",
              const_cast<uint32_t *>(&opd2515_thermal_blind_seen));
     regSetting(&gOidPollGrid, "poll_grid", &opd2515_poll_grid, 2, "Pollers wake together: 0=off, 1=while the picture is still, 2=and with the screen off");
     regChild(&gOidPollGridEnters, "poll_grid_enters", kRoInt, sysctlSetting, "I", "Times the pollers went to the common grid",
              const_cast<uint32_t *>(&opd2515_poll_grid_enters));
     regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
+    regChild(&gOidCpuWall, "cpu_wall", kRwIntRoot, sysctlCpuWall, "I", "Hardware thermal limit of the CPU: 0=leave it alone, 1=ask for it once, 2=set 95 C as Android does and read it back");
+    regChild(&gOidCpuWallStatus, "cpu_wall_status", kRoString, sysctlCpuWallStatus, "A", "The last answers about the CPU's hardware thermal limit");
+    regSetting(&gOidChargeRetry, "sleep_charge_retry", &opd2515_sleep_charge_retry, 2, "Charging session that does not end before a sleep: 0=sleep on, 1=screen-off wake after a minute to try again, 2=test, every sleep");
+    regSetting(&gOidCpuDisk, "cpu_disk", &opd2515_cpu_disk, 1, "While the storage works: CPU at 1.7 GHz or more, and only light idle with the screen on (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
@@ -1530,7 +1556,7 @@ static void registerSysctls() {
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
-    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
+    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU, 5=switch it off as lost: the tablet restarts");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
     regChild(&gOidGpuShare,    "gpu_share",    kRwIntRoot, sysctlGpuShare, "I", "Unfinished GPU jobs a program may have while the window server draws (0=any, 1..7, 8=by their length)");
     regChild(&gOidGpuFrameFence, "gpu_frame_fence", kRwIntRoot, sysctlGpuFrameFence, "I", "1: a frame waits only for the GPU jobs queued when it was handed over");

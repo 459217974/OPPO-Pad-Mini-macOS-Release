@@ -257,11 +257,32 @@ enum WakeAlarm : uint32_t {
     kAlarmMaintenance = 1u, // the system wakes with the screen off and goes back to sleep by itself
     kAlarmService     = 2u,
     kAlarmTest        = 3u, // `kern.opd2515.sleep_alarm`
-    kAlarmCount       = 4u,
-    kAlarmNone        = kAlarmCount,
+    kAlarmNone        = 4u, // no alarm; its place in the list stays empty
+    kAlarmCharge      = 5u, // the charging session did not end before the sleep, see ChargeRetry
+    kAlarmCount       = 6u,
 };
-static inline bool alarmIsDark(uint32_t kind) { return kind != kAlarmUser && kind < kAlarmCount; }
+static inline bool alarmIsDark(uint32_t kind) { return kind != kAlarmUser && kind != kAlarmNone && kind < kAlarmCount; }
 static inline bool wakeIsDark(uint32_t alarm, uint32_t remote) { return alarmIsDark(alarm) || remote == kRemoteNet; }
+
+// kern.opd2515.sleep_charge_retry: a charging session that does not end before a sleep leaves the charger's input off until
+// the wake. Such a sleep is short: a wake with the screen off lets the charger start over and the next sleep asks again. The
+// wait doubles from one failure to the next, up to an hour.
+constexpr uint32_t kChargeRetryFirstSec = 60u;
+constexpr uint32_t kChargeRetryMaxSec   = 3600u;
+struct ChargeRetry {
+    uint32_t fails; // in a row
+
+    // Before a sleep. `ended`: the session has ended. `wasDark`: the last sleep ended with the screen off. `lit`: the
+    // screen was on since, also when somebody turned it on in that wake; the count then starts again. Returns the seconds
+    // until the wake, 0 for none.
+    uint32_t step(bool ended, bool wasDark, bool lit) {
+        if (ended) { fails = 0u; return 0u; }
+        if (!wasDark || lit) fails = 0u;
+        const uint32_t sec = fails < 6u ? kChargeRetryFirstSec << fails : kChargeRetryMaxSec;
+        if (fails < 6u) ++fails;
+        return sec < kChargeRetryMaxSec ? sec : kChargeRetryMaxSec;
+    }
+};
 
 // The UTC time of an IOPMCalendarStruct, in seconds since 1970; 0 when it is not a date.
 static inline uint64_t calendarToUtc(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t min, uint32_t sec) {

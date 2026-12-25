@@ -1526,6 +1526,104 @@ static void testThermalBlind() {
     assert(blindAction(B::kOff, 2u) == B::kOff && blindAction(B::kSlow, 2u) == B::kSlow && blindAction(B::kSees, 2u) == B::kSees);
 }
 
+static void testBlindGpu() {
+    using B = ThermalBlind;
+    static const uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    const int32_t kNone[] = { kTsensInvalidDeciC, 0, -1 };
+    for (const int32_t none : kNone) {
+        assert(gpuTempDeciC(none, 910, 0u) == none);   // the switch is off: the sensors' own answer
+        assert(gpuTempDeciC(none, 910, 1u) == 910 && gpuTempDeciC(none, 910, 2u) == 910);
+    }
+    for (uint32_t mode = 0u; mode <= 2u; ++mode) assert(gpuTempDeciC(700, 910, mode) == 700);
+
+    for (uint8_t prof = 0u; prof <= kThermalProfileLegacy; ++prof) {
+        const ThermalPolicyParams &pol = thermalPolicyParams(prof);
+        const auto oppAfter = [&](uint32_t mode, bool ui) {
+            const GpuPressure now = gpuPressureNow(pol, 0u, 0u, blindAction(B::kSlow, mode));
+            GpuDcvsState g = {};
+            g.init(17u);
+            return gpuDcvsStep(kMhz, g, 16000000ULL, 16000000ULL, true, ui, kTsensInvalidDeciC, true, now.pressure, 1000ULL, 50u,
+                               pol.gpuPassiveDeciC, pol.gpuCoolDeciC, now.capMhz);
+        };
+        assert(oppAfter(0u, true) == 17u);
+        for (uint32_t mode = 1u; mode <= 2u; ++mode) assert(oppAfter(mode, true) == 1u && oppAfter(mode, false) == 1u);
+        for (uint8_t shell = 0u; shell <= 3u; ++shell) {
+            const uint8_t fused = 3u;
+            const GpuPressure sees = gpuPressureNow(pol, shell, fused, B::kSees);
+            assert(sees.capMhz == pol.gpuShellCapMhz && sees.pressure == (pol.gpuDecoupleDie ? shell : fused));
+        }
+    }
+}
+
+static void testDiskFloor() {
+    DiskFloor f = {};
+    uint32_t c = 5000000u;
+    assert(f.step(c, 12u) == 0u);                                             // what was before the first look says nothing
+    for (unsigned i = 0u; i < 50u; ++i) assert(f.step(c += 2u, 12u) == 0u);   // 170 a second
+    assert(f.step(c += 3u, 12u) == 1700000u);
+    uint32_t top = 0u;
+    for (unsigned i = 0u; i < 40u; ++i) { const uint32_t khz = f.step(c += 15u, 12u); assert(khz >= top); top = khz; }
+    assert(top == 2700000u);
+    for (unsigned i = 0u; i < 4u; ++i) assert(f.step(c, 12u) == 2700000u);    // a gap of less than 60 ms
+    assert(f.step(c, 12u) == 0u);
+    // Looks far apart: 20 commands in 200 ms are few, 60 are not, and one long look without any ends it.
+    DiskFloor slow = {};
+    (void)slow.step(0u, 200u);
+    assert(slow.step(20u, 200u) == 0u && slow.step(80u, 200u) == 1700000u && slow.step(80u, 200u) == 0u);
+    DiskFloor over = {};
+    (void)over.step(0xfffffffeu, 12u);
+    assert(over.step(4u, 12u) == 1700000u);
+
+    assert(diskFloorAllowed(false, 0u, false) && diskFloorAllowed(false, 1u, false));
+    assert(!diskFloorAllowed(true, 0u, false) && !diskFloorAllowed(false, 2u, false) && !diskFloorAllowed(false, 0u, true));
+    assert(diskAwakeMs(1700000u, false) >= 2u * GovTicks::kTickMs && diskAwakeMs(0u, false) == 0u && diskAwakeMs(1700000u, true) == 0u);
+
+    ScmiPerfLevel l[7] = {};
+    const uint32_t kKhz[7] = { 384000u, 900000u, 1200000u, 1651200u, 2208000u, 2688000u, 3436800u };
+    for (uint32_t i = 0u; i < 7u; ++i) l[i].khz = kKhz[i];
+    assert(diskFloorIdx(l, 7u, 0u, 0u, 0u, 6u, 400) == 0u);
+    assert(diskFloorIdx(l, 7u, 1700000u, 0u, 0u, 6u, 400) == 3u && diskFloorIdx(l, 7u, 2700000u, 0u, 0u, 6u, 400) == 5u);
+    assert(diskFloorIdx(l, 7u, 1700000u, 6u, 6u, 6u, 400) == 6u);    // never slows the CPU down
+    assert(diskFloorIdx(l, 7u, 2700000u, 5u, 1u, 1u, 400) == 1u);    // a limit of this tick wins
+    assert(diskFloorIdx(l, 7u, 2700000u, 0u, 0u, 6u, 810) == kThermalRiseMaxStep);
+    assert(diskFloorIdx(l, 0u, 2700000u, 0u, 0u, 0u, 400) == 0u);
+
+    // Together with the governor: an idle CPU stays at the floor from tick to tick, and falls once the storage rests.
+    CpuGovConfig cfg = {};
+    cfg.headroomPct = 145u; cfg.topSustainedIdx = 6u; cfg.maxBoostIdx = 6u;
+    CpuGovDomainState st = {};
+    const auto tick = [&](uint32_t khz, uint32_t shellCap) {
+        const uint32_t prev = st.curIdx;
+        uint32_t next = cpuGovStep(l, 7u, cfg, st, 100u, 450, 6u, shellCap, 0u, false, false);
+        if (khz != 0u) st.curIdx = next = diskFloorIdx(l, 7u, khz, prev, next, st.lastLimIdx, 450);
+        return next;
+    };
+    assert(tick(0u, 6u) == 0u);
+    for (uint32_t i = 0u; i < 30u; ++i) assert(tick(1700000u, 6u) == 3u);
+    assert(tick(2700000u, 2u) == 2u);
+    for (uint32_t i = 0u; i < 30u; ++i) (void)tick(0u, 6u);
+    assert(st.curIdx == 0u);
+}
+
+static void testCpuWall() {
+    uint32_t m[6] = {};
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        assert(wallAskMsg(m, c) == 5u && m[0] == 0u && m[3] == 1u && m[4] == c);
+        assert(memcmp(&m[1], "dyntj\0\0", 8u) == 0);
+    }
+    assert(wallAskMsg(m, 2u) == 0u && wallSetMsg(m, 2u) == 0u);
+    assert(wallSetMsg(m, 1u) == 6u && memcmp(&m[1], "dyntj\0\0", 8u) == 0 && m[4] == 1u && m[5] == 95000u);
+    // Written only over a higher answer: not without one, and never upwards.
+    assert(wallTooHigh(105000u) && !wallTooHigh(95000u) && !wallTooHigh(90000u) && !wallTooHigh(0u));
+    const uint32_t both[2] = { 95000u, 95000u }, strict[2] = { 90000u, 95000u }, one[2] = { 95000u, 105000u },
+                   none[2] = { 0u, 0u }, odd[2] = { 95u, 95000u };
+    assert(wallNext(both, 1u) == kWallDone && wallNext(both, kWallTries) == kWallDone && wallNext(strict, 1u) == kWallDone);
+    assert(wallNext(one, 1u) == kWallAgain && wallNext(none, kWallTries - 1u) == kWallAgain && wallNext(odd, 1u) == kWallAgain);
+    assert(wallNext(one, kWallTries) == kWallGiveUp && wallNext(none, kWallTries) == kWallGiveUp);
+    // The firmware's own status and a missing answer stay apart although both start at -1.
+    assert(wallRc(0, 2u) == 0 && wallRc(-3, 1u) == -3 && wallRc(-3, 0u) == -103);
+}
+
 static void testGovTicks() {
     // Without the grid: every 8th, the 8th and every 400th tick, however long a tick takes.
     GovTicks g = {};
@@ -1591,6 +1689,10 @@ int main() {
     testScmiReprobe();
     testDarkBusy();
     testThermalBlind();
+    testBlindGpu();
+    testDiskFloor();
+    testCpuWall();
+    assert(ddrAutoAtStart(kDdrAutoUnset) && ddrAutoAtStart(kDdrAutoOn) && !ddrAutoAtStart(kDdrAutoOff));
     testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
