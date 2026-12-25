@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-command incremental build + bootimg pack + 4-gate mechanical preflight audit
-# for OPPO Pad Mini (OPD2515) macOS 27.3 bring-up.
+# for OPPO Pad Mini (OPD2515) macOS 27.3 bring-up. OPD_OS_BUILD=26C91 builds for macOS 27.3.1.
 #
 # Usage:
 #   bash scripts/build_and_audit.sh                      # Gate C fast-fail + kernel + payload + pack + 4-gate audit
@@ -95,7 +95,21 @@ if [[ -z "${OPD_BUILD_LOCK_WRAPPED:-}" && "${OPD_BUILD_LOCK_BYPASS:-0}" != "1" &
   fi
 fi
 
-OUT_BASE="$ROOT/work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos"
+case "${OPD_OS_BUILD:-26C5035r}" in
+  26C5035r) OS_PROFILE=macos-27.3-26C5035r ;;
+  26C91)    OS_PROFILE=macos-27.3.1-26C91 ;;
+  *) echo "OPD_OS_BUILD=$OPD_OS_BUILD: supported builds are 26C5035r and 26C91" >&2; exit 2 ;;
+esac
+# The trust cache and the root policies belong to one macOS build, and the payload takes them from the paths in this file.
+if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 && -f "$ROOT/work/UniXNU/unixnu.local.toml" ]] &&
+   grep -E '^ *(owner_trust_cache|gpu_addon|data_ramdisk) *=' "$ROOT/work/UniXNU/unixnu.local.toml" |
+     grep -E '/macos-27[^/]*/' | grep -qvF "/$OS_PROFILE/"; then
+  echo "ERROR: work/UniXNU/unixnu.local.toml names inputs of another macOS build than $OS_PROFILE." >&2
+  echo "  Run: OPD_OS_BUILD=${OPD_OS_BUILD:-26C5035r} python3 scripts/prepare_runtime_inputs.py switch-os" >&2
+  exit 2
+fi
+
+OUT_BASE="$ROOT/work/UniXNU/out/opd2515/$OS_PROFILE/opd2515_macos"
 UNIXNU_EFI="$OUT_BASE/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
 PAYLOAD_IMG="$OUT_BASE/payload/payload.img"
 DARWINBOOT_EFI="$OUT_BASE/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
@@ -138,13 +152,13 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
   python3 "$ROOT/scripts/prepare_runtime_inputs.py" keep-login-password
   KERNEL_START="$(date +%s)"
   KERNEL_STATUS=0
-  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel) || KERNEL_STATUS=$?
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel --os "$OS_PROFILE") || KERNEL_STATUS=$?
   if [[ "$KERNEL_STATUS" -ne 0 ]]; then
     python3 "$ROOT/scripts/kernel_text_room.py" --failed-since "$KERNEL_START" || true
     exit "$KERNEL_STATUS"
   fi
   python3 "$ROOT/scripts/kernel_text_room.py" || true
-  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload)
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload --os "$OS_PROFILE")
   echo "    done in $((SECONDS - T1))s"
 fi
 

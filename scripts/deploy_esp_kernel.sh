@@ -12,11 +12,16 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PAYLOAD_DIR="${REPO_ROOT}/work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/payload"
+case "${OPD_OS_BUILD:-26C5035r}" in
+  26C5035r) OS_PROFILE=macos-27.3-26C5035r ;;
+  26C91)    OS_PROFILE=macos-27.3.1-26C91 ;;
+  *) echo "OPD_OS_BUILD=$OPD_OS_BUILD: supported builds are 26C5035r and 26C91" >&2; exit 2 ;;
+esac
+PAYLOAD_DIR="${REPO_ROOT}/work/UniXNU/out/opd2515/${OS_PROFILE}/opd2515_macos/payload"
 PAYLOAD_IMG="${PAYLOAD_DIR}/payload.img"
 PAYLOAD_JSON="${PAYLOAD_DIR}/payload.json"
-UNIXNU_EFI="${REPO_ROOT}/work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
-DARWINBOOT_EFI="${REPO_ROOT}/work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+UNIXNU_EFI="${REPO_ROOT}/work/UniXNU/out/opd2515/${OS_PROFILE}/opd2515_macos/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
+DARWINBOOT_EFI="${REPO_ROOT}/work/UniXNU/out/opd2515/${OS_PROFILE}/opd2515_macos/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
 TOML_TEMPLATE="${REPO_ROOT}/board/opd2515/configs/unixnu.toml.template"
 
 SLOT="next"

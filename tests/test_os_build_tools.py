@@ -9,6 +9,7 @@ import json
 import struct
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -88,6 +89,18 @@ class PinTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = pins.main(["--check"])
         self.assertEqual(rc, 0, out.getvalue())
+
+    def test_a_missing_file_or_pin_of_the_other_build_is_found(self) -> None:
+        self.assertEqual(pins.other_builds(), ["26C91"])
+        self.assertEqual(pins.other_build_problems("26C91"), [])
+        self.assertIn("BUILDS has no 10A1", pins.other_build_problems("10A1")[0])
+
+    def test_both_builds_patch_the_same_places(self) -> None:
+        board = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())
+        old = [f.split(",") for f in board["payload"]["text_fixups"]]
+        new = [f.split(",") for f in board["os_overrides"]["macos-27.3.1-26C91"]["payload"]["text_fixups"]]
+        self.assertEqual([(f[0], len(f[2]), len(f[3])) for f in old], [(f[0], len(f[2]), len(f[3])) for f in new])
+        self.assertEqual(len({(f[0], f[1]) for f in new}), len(new))
 
     def test_comments_do_not_count_as_uses(self) -> None:
         for rel, text in (("a.cpp", "int a; // 10A1\n/* x\n 10A1 */\n"), ("a.py", "x = 1  # 10A1\n# 10A1\n"), ("a.patch", "+# 10A1\n")):

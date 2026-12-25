@@ -265,6 +265,16 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), data, str(path))
                 self.assertEqual(set(runtime.iterdir()), set(previous) - {toml})
 
+    def test_switch_os_puts_the_owner_module_after_the_apple_ones(self) -> None:
+        mod = load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            make_synthetic_trust_bundle(tmp / "a.bundle", [[b"\x01" * 20], [b"\x02" * 20], [b"\x03" * 20], [b"\x04" * 20]])
+            modules = mod._trust_modules(tmp / "a.bundle")
+            self.assertEqual(len(modules), 4)
+            for value, module in enumerate(modules, 1):
+                self.assertIn(bytes([value]) * 20, module)
+
     def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cam_dir = Path(td)

@@ -50,6 +50,11 @@ MIB = 1 << 20
 BLOCK_4K = 4096
 CHUNK = 8 * MIB
 
+# The macOS build to work with. Another supported one is chosen with OPD_OS_BUILD.
+OS_BUILD = os.environ.get("OPD_OS_BUILD") or "26C5035r"
+if OS_BUILD not in ("26C5035r", "26C91"):
+    raise SystemExit(f"OPD_OS_BUILD={OS_BUILD}: supported builds are 26C5035r and 26C91")
+
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"
@@ -97,6 +102,41 @@ PINNED_WINDOWS = [
         "table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
     },
 ]
+
+
+# macOS 27.3.1. The IPSW is read from a local file: no download address is recorded for it.
+if OS_BUILD == "26C91":
+    DEFAULT_IPSW_URL = "UniversalMac_27.3.1_26C91_Restore.ipsw"
+    TARGET_PROFILE.update(version="27.3.1", build="26C91")
+    PINNED_WINDOWS = [
+        {
+            "name": "OS",
+            "component": "OS",
+            "volume_uuid": "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A",
+            "image_bytes": 14392754176,
+            "blocks": 3513856,
+            "image_sha256": "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02",
+            "table_sha256": "29fa0df669a063a30395ae6cb8e8dc5505251c159276c394e0e4db1f2ae6c4b8",
+        },
+        {
+            "name": "SystemOS",
+            "component": "Cryptex1,SystemOS",
+            "volume_uuid": "5D539B86-239C-47DB-AF3B-814AC7D54482",
+            "image_bytes": 2923429888,
+            "blocks": 713728,
+            "image_sha256": "fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc",
+            "table_sha256": "8655ce8153ceabd7cdc1a85b73f4666d9f70d5e13e8dda356e0dedae64ae2e84",
+        },
+        {
+            "name": "App",
+            "component": "Cryptex1,AppOS",
+            "volume_uuid": "8954AB8F-1EC7-4520-B41C-D1739B3E5597",
+            "image_bytes": 52428800,
+            "blocks": 12800,
+            "image_sha256": "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326",
+            "table_sha256": "bbc798cbad51a084cab873bdc5006693a3b50b1b9fb897250f94a11957df6a12",
+        },
+    ]
 
 
 class BuildError(RuntimeError):
@@ -781,9 +821,9 @@ def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:
                 if wname not in entries or vname not in entries:
                     raise BuildError(f"{img_path}: missing pinned entry {wname} or {vname}")
                 if entries[wname]["size"] != w["image_bytes"] or entries[wname]["sha256"] != w["image_sha256"]:
-                    raise BuildError(f"{img_path}: {wname} does not match OPD2515 26C5035r pin!")
+                    raise BuildError(f"{img_path}: {wname} does not match OPD2515 {OS_BUILD} pin!")
                 if entries[vname]["size"] != w["blocks"] * 32 or entries[vname]["sha256"] != w["table_sha256"]:
-                    raise BuildError(f"{img_path}: {vname} does not match OPD2515 26C5035r pin!")
+                    raise BuildError(f"{img_path}: {vname} does not match OPD2515 {OS_BUILD} pin!")
             log("ALL 6 ENTRIES MATCH OPD2515 kernel.macho.vroot PINS 100%!")
 
     return {"version": ver, "count": count, "image_bytes": total_bytes, "entries": entries}
@@ -815,13 +855,13 @@ def run_self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Build & verify the 16.395 GiB SHNGROOT v2 macOS 27.3 (26C5035r) root image for OPD2515"
+        description="Build & verify the 16.395 GiB SHNGROOT v2 macOS 27.3 (26C5035r) root image for OPD2515 (OPD_OS_BUILD=26C91: 27.3.1)"
     )
     ap.add_argument("--ipsw", default=DEFAULT_IPSW_URL,
-                    help="Local path or HTTPS URL to UniversalMac_27.3_26C5035r_Restore.ipsw (default: Apple CDN)")
-    ap.add_argument("--out", type=Path, default=Path("shngroot-opd2515-26C5035r.img"),
-                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-26C5035r.img)")
-    ap.add_argument("--cache-dir", type=Path, default=Path(".shngroot-cache/26C5035r"),
+                    help="Local path or HTTPS URL to the Restore IPSW (default: Apple CDN)")
+    ap.add_argument("--out", type=Path, default=Path(f"shngroot-opd2515-{OS_BUILD}.img"),
+                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-<build>.img)")
+    ap.add_argument("--cache-dir", type=Path, default=Path(f".shngroot-cache/{OS_BUILD}"),
                     help="Cache directory for extracted DMG members")
     ap.add_argument("--jobs", type=int, default=16, help="Parallel HTTP range workers for remote IPSW (1..32, default: 16)")
     ap.add_argument("--check-only", action="store_true", help="Verify host tools & IPSW manifest without downloading/building")

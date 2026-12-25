@@ -10,6 +10,7 @@
 #   bash scripts/setup_build.sh                 # clone/pin UniXNU fork & init submodules
 #   bash scripts/setup_build.sh --with-gbl      # also clone/pin GuangYiDing/gbl_root_canoe fork
 #   bash scripts/setup_build.sh --no-submodules # skip `git submodule update --init`
+#   OPD_OS_BUILD=26C91 bash scripts/setup_build.sh  # also add the macOS 27.3.1 profile (board/opd2515/os-profiles)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,14 +36,20 @@ while [[ $# -gt 0 ]]; do
     --work-dir)      WORK_DIR="$2"; shift 2 ;;
     --with-gbl)      WITH_GBL=1; shift ;;
     --no-submodules) INIT_SUBMODULES=0; shift ;;
-    -h|--help)       sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help)       sed -n '2,13p' "$0"; exit 0 ;;
     *)               echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
+case "${OPD_OS_BUILD:-26C5035r}" in
+  26C5035r) OS_PROFILE=macos-27.3-26C5035r ;;
+  26C91)    OS_PROFILE=macos-27.3.1-26C91 ;;
+  *) echo "OPD_OS_BUILD=$OPD_OS_BUILD: supported builds are 26C5035r and 26C91" >&2; exit 2 ;;
+esac
+
 UNIXNU_DIR="$WORK_DIR/UniXNU"
 GBL_DIR="$WORK_DIR/gbl_root_canoe"
-RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime"
+RUNTIME_DIR="$UNIXNU_DIR/out/opd2515/$OS_PROFILE/opd2515_macos/runtime"
 
 mkdir -p "$WORK_DIR" "$ROOT/inputs" "$ROOT/out"
 
@@ -66,6 +73,13 @@ if [[ "$INIT_SUBMODULES" -eq 1 ]]; then
   git -C "$UNIXNU_DIR" submodule update --init --recursive
 else
   echo "==> [2/3] Skipping submodule update (--no-submodules)"
+fi
+
+if [[ "$OS_PROFILE" != macos-27.3-26C5035r && ! -d "$UNIXNU_DIR/profiles/os/$OS_PROFILE" ]]; then
+  echo "  Adding the $OS_PROFILE profile..."
+  PROFILE_PATCHES="$ROOT/board/opd2515/os-profiles/$OS_PROFILE"
+  git -C "$UNIXNU_DIR/kits/XnuPrelink" apply "$PROFILE_PATCHES/xnuprelink.patch"
+  git -C "$UNIXNU_DIR" apply "$PROFILE_PATCHES/unixnu.patch"
 fi
 
 if [[ "$WITH_GBL" -eq 1 ]]; then
@@ -125,7 +139,7 @@ Setup complete! Next steps (see docs/BUILD_FROM_SOURCE.md for full details):
   2. Configure defconfig and fetch pinned upstream sources (XNU, EDK2, corecrypto, etc.):
        (cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig && ./unixnu fetch)
   3. Stage runtime payloads (gpu-addon, owner-trust-gpu, data-306g.dbr) into:
-       work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/
+       work/UniXNU/out/opd2515/<OS profile>/opd2515_macos/runtime/
   4. Build, pack, and audit the memory-only boot image:
        bash scripts/build_and_audit.sh
 EOF
