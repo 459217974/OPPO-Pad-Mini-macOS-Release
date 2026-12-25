@@ -149,6 +149,8 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var chargeLimitPct: Int = 80
     @Published var kernelSwitchNotes: [OPDKernelSwitch: String] = [:]
     @Published var hallEnable: Bool = false
+    /// Switches that not every kernel has. One without an entry is not shown.
+    @Published var optionalSwitches: [OPDKernelSwitch: Bool] = [:]
     // Written and kept across restarts by opd-unlockd (power_prefs.json)
     @Published var powerLongPressAvailable: Bool = false
     @Published var powerLongPress: Bool = false
@@ -292,6 +294,12 @@ final class OPDTelemetryStore: ObservableObject {
             chargeLimitOn = false
         }
         hallEnable = bridge.readHallEnable()
+        let optional: [OPDKernelSwitch: Bool] = [
+            .autoRefresh: opdKernelSwitchState(bridge.readAutoRefresh()),
+            .wifiAutoRejoin: opdKernelSwitchState(bridge.readWifiAutoRejoin()),
+            .gpuRecover: opdKernelSwitchState(bridge.readGpuRecover())
+        ].compactMapValues { $0 }
+        if optionalSwitches != optional { optionalSwitches = optional }
         refreshPowerLongPressFromKernel()
         refreshUsbStatusFromKernel()
         refreshTorchStatusFromKernel()
@@ -402,12 +410,18 @@ final class OPDTelemetryStore: ObservableObject {
         storeKernelSwitch(.hallCover, value: on) { $0.setHallEnable(on) }
     }
 
+    func setOptionalSwitch(_ sw: OPDKernelSwitch, _ on: Bool) {
+        optionalSwitches[sw] = on
+        storeKernelSwitch(sw, value: on)
+    }
+
     /// Hands the value to opd-unlockd, which writes the kernel and keeps it across restarts. Without a service that can
-    /// store it, `directWrite` sets the kernel until the next restart. The switch then shows what the kernel reports.
+    /// store it, `directWrite` sets the kernel until the next restart, except for switches that only root can write. The
+    /// switch then shows what the kernel reports.
     private func storeKernelSwitch(
         _ sw: OPDKernelSwitch,
         value: Any,
-        directWrite: @escaping (OPDTelemetryBridge) -> Bool
+        directWrite: @escaping (OPDTelemetryBridge) -> Bool = { _ in false }
     ) {
         kernelSwitchNotes[sw] = nil
         nonisolated(unsafe) let bridge = self.bridge
@@ -415,7 +429,7 @@ final class OPDTelemetryStore: ObservableObject {
         kernelSwitchQueue.async { [weak self] in
             let resp = OPDUnlockDaemonClient.send(request)
             let note: String?
-            switch opdPlanKernelSwitch(ok: (resp?["ok"] as? Bool) == true, error: resp?["error"] as? String) {
+            switch opdPlanKernelSwitch(ok: (resp?["ok"] as? Bool) == true, error: resp?["error"] as? String, rootOnly: sw.rootOnly) {
             case .saved:
                 note = nil
             case .writeUntilRestart(let hint):

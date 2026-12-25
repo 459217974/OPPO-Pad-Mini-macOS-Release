@@ -267,6 +267,31 @@ private struct OPDKernelSwitchNote: View {
     }
 }
 
+/// A section for one switch that is off by default. It is left out when the running kernel does not have the switch.
+@available(macOS 26.0, *)
+private struct OPDOptionalSwitchSection: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    let title: String
+    let label: String
+    let sw: OPDKernelSwitch
+    let explanation: String
+
+    var body: some View {
+        if let on = telemetry.optionalSwitches[sw] {
+            Section(title) {
+                Toggle(label, isOn: Binding(
+                    get: { on },
+                    set: { telemetry.setOptionalSwitch(sw, $0) }
+                ))
+                Text(explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                OPDKernelSwitchNote(telemetry: telemetry, switches: [sw])
+            }
+        }
+    }
+}
+
 // MARK: - 3. Display & Sensors
 
 extension Notification.Name {
@@ -415,6 +440,14 @@ struct OPDDisplaySensorsSettingsView: View {
                 ))
                 OPDKernelSwitchNote(telemetry: telemetry, switches: [.autoBrightness, .hallCover])
             }
+
+            OPDOptionalSwitchSection(
+                telemetry: telemetry,
+                title: "刷新率",
+                label: "自动降低刷新率",
+                sw: .autoRefresh,
+                explanation: "默认关闭。开启后，画面静止时降到 60 Hz 省电：静止约 1 秒后降低，触摸、按键或播放动画时恢复到「系统设置」里选的刷新率。「系统设置」里显示的刷新率不会变。"
+            )
 
             OPDIdleDisplaySection()
         }
@@ -628,6 +661,22 @@ struct OPDPowerSystemSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            OPDOptionalSwitchSection(
+                telemetry: telemetry,
+                title: "Wi-Fi",
+                label: "无响应时自动重新连接",
+                sw: .wifiAutoRejoin,
+                explanation: "默认关闭。开启后，如果显示已连接但收不到数据，并且路由器不再回应，会断开并重新连接，网络会中断几秒，两次之间至少间隔 5 分钟。只对启用了管理帧保护的网络有效，WPA3 网络都已启用。"
+            )
+
+            OPDOptionalSwitchSection(
+                telemetry: telemetry,
+                title: "显卡",
+                label: "卡死后自动恢复（试验功能）",
+                sw: .gpuRecover,
+                explanation: "默认关闭，尚未充分验证。开启后，显卡卡住约 10 秒会自动重启，画面短暂停住后继续，造成卡死的应用可能显示异常或退出。10 分钟内最多恢复 3 次。恢复失败时画面会一直停住，需要强制重启平板，未保存的内容会丢失。"
+            )
 
             Section("菜单栏状态指示") {
                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)

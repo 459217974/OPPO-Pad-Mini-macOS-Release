@@ -16,6 +16,7 @@ private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
 struct PanelCoreSwiftTest {
     static func main() {
         testKernelSwitchPlan()
+        testRootOnlySwitch()
         testChargeLimitPct()
         testOrientationHUD()
         testUnlock()
@@ -42,6 +43,21 @@ struct PanelCoreSwiftTest {
             }
             check(msg.hasPrefix("设置失败"), "failure text")
         }
+    }
+
+    static func testRootOnlySwitch() {
+        check(opdPlanKernelSwitch(ok: true, error: nil, rootOnly: true) == .saved, "stored by the service")
+        for err in [nil, "unknown_cmd", "bad_request", "power_prefs_save_failed", "kernel_unsupported", "unauthorized", "x"] as [String?] {
+            guard case .failed(let msg) = opdPlanKernelSwitch(ok: false, error: err, rootOnly: true) else {
+                check(false, "\(err ?? "no answer"): the control center cannot write the kernel itself")
+                continue
+            }
+            check(msg.hasPrefix("设置失败"), "failure text")
+        }
+        check(OPDKernelSwitch.allCases.filter(\.rootOnly) == [.autoRefresh, .wifiAutoRejoin, .gpuRecover], "root-only switches")
+        check(opdKernelSwitchState(-1) == nil, "not in this kernel")
+        check(opdKernelSwitchState(0) == false && opdKernelSwitchState(1) == true, "off and on")
+        check(opdKernelSwitchState(2) == false, "measuring does not lower the rate")
     }
 
     static func testChargeLimitPct() {

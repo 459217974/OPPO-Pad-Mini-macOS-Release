@@ -11,6 +11,17 @@ enum OPDKernelSwitch: String, CaseIterable, Sendable {
     case autoBrightness
     case chargeLimit
     case hallCover
+    case autoRefresh
+    case wifiAutoRejoin
+    case gpuRecover
+
+    /// The kernel takes these from root only, so without opd-unlockd the control center cannot change them at all.
+    var rootOnly: Bool {
+        switch self {
+        case .autoBrightness, .chargeLimit, .hallCover: return false
+        case .autoRefresh, .wifiAutoRejoin, .gpuRecover: return true
+        }
+    }
 }
 
 enum OPDKernelSwitchPlan: Equatable, Sendable {
@@ -22,8 +33,16 @@ enum OPDKernelSwitchPlan: Equatable, Sendable {
 }
 
 /// `error` is nil when `ok` is true or when the service gave no answer at all.
-func opdPlanKernelSwitch(ok: Bool, error: String?) -> OPDKernelSwitchPlan {
+func opdPlanKernelSwitch(ok: Bool, error: String?, rootOnly: Bool = false) -> OPDKernelSwitchPlan {
     if ok { return .saved }
+    if rootOnly {
+        switch error {
+        case nil: return .failed("设置失败：后台服务 opd-unlockd 未响应，请安装 OPDUnlock 组件。")
+        case "unknown_cmd", "bad_request": return .failed("设置失败：后台服务 opd-unlockd 版本过旧，请更新 OPDUnlock 组件。")
+        case "power_prefs_save_failed": return .failed("设置失败：设置文件写入失败，已恢复原来的设置。")
+        default: break
+        }
+    }
     switch error {
     case nil:
         return .writeUntilRestart(hint: "已生效，但重启后不会保留：后台服务 opd-unlockd 未响应，请安装 OPDUnlock 组件。")
@@ -46,6 +65,12 @@ let opdChargeLimitRange = 60...95
 /// the limit is on.
 func opdChargeLimitPct(shown: Int, kernelOn: Bool, kernelPct: Int) -> Int {
     kernelOn && opdChargeLimitRange.contains(kernelPct) ? kernelPct : shown
+}
+
+/// Whether a 0/1 switch is on, nil when the running kernel does not have it (-1). The automatic refresh rate also has 2,
+/// which only measures and so counts as off.
+func opdKernelSwitchState(_ value: Int32) -> Bool? {
+    value < 0 ? nil : value == 1
 }
 
 // MARK: - Orientation HUD

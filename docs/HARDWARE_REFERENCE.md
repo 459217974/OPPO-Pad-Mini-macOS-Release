@@ -50,7 +50,7 @@ sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默�
 
 ### 3. 显卡卡死后自动恢复（默认关闭，需要 `sudo`）
 ```bash
-sudo sysctl -w kern.opd2515.gpu_recover=1         # 打开；重启平板后回到关闭
+sudo sysctl -w kern.opd2515.gpu_recover=1         # 打开；重启平板后回到关闭。在控制中心「电源与系统」里打开则重启后保留
 sysctl kern.opd2515.gpu_recover_status            # 恢复次数、停在哪一步、最近一次卡死时的寄存器；串口为 gpu recover
 sudo sysctl -w kern.opd2515.gpu_recover_inject=4  # 测试：显卡空闲时断电重启一次
 sudo sysctl -w kern.opd2515.gpu_recover_inject=1  # 测试：驱动自己的命令卡死；2 = 下一个应用的命令，3 = 窗口服务的命令
