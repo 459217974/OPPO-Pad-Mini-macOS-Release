@@ -13,7 +13,8 @@ private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
     }
 }
 
-/// Windows with a field at a fixed distance from their top left corner, as in a real app.
+/// Windows with a field at a fixed distance from their top left corner, or at the bottom edge when the
+/// window is not tall enough for that.
 private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     var frames: [String: CGRect] = [:]
     var fields: [String: CGRect] = [:]
@@ -21,6 +22,14 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     var canResize = true
     var minHeight: CGFloat = 0
     var writes = 0
+    /// Reads and writes that still time out.
+    var busyReads = 0
+    var busyWrites = 0
+    /// What a write that timed out still changes.
+    var lateWrite: (CGRect, CGRect) -> CGRect = { old, _ in old }
+    /// Frames that an animated window passes through, one per pause.
+    var steps: [CGRect] = []
+    var animates = false
 
     func ref(_ name: String) -> OPDWindowRef { OPDWindowRef(object: name as CFString) }
     private func name(_ ref: OPDWindowRef) -> String { ref.object as! CFString as String }
@@ -33,17 +42,37 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
 
     func fieldFrame(_ name: String) -> CGRect {
         let w = frames[name]!, f = fields[name]!
-        return CGRect(x: w.minX + f.minX, y: w.maxY - f.minY - f.height, width: f.width, height: f.height)
+        return CGRect(x: w.minX + f.minX, y: max(w.minY, w.maxY - f.minY - f.height), width: f.width, height: f.height)
     }
 
     func focusedField() -> OPDFocusedField? {
         focus.map { OPDFocusedField(window: ref($0), frame: fieldFrame($0), canResizeWindow: canResize) }
     }
 
-    func frame(of window: OPDWindowRef) -> CGRect? { frames[name(window)] }
+    func read(_ window: OPDWindowRef) -> OPDWindowReading {
+        if busyReads > 0 {
+            busyReads -= 1
+            return .busy
+        }
+        return frames[name(window)].map { .frame($0) } ?? .gone
+    }
 
-    func setFrame(_ frame: CGRect, of window: OPDWindowRef) {
+    func pause() {
+        if !steps.isEmpty { frames[focus!] = steps.removeFirst() }
+    }
+
+    func setFrame(_ frame: CGRect, of window: OPDWindowRef) -> Bool {
         writes += 1
+        if busyWrites > 0 {
+            busyWrites -= 1
+            frames[name(window)] = lateWrite(frames[name(window)]!, frame)
+            return false
+        }
+        if animates {
+            let old = frames[name(window)]!
+            steps = [old, old.offsetBy(dx: 0, dy: (frame.minY - old.minY) / 2), frame]
+            return true
+        }
         var next = frame
         if next.height < minHeight {
             // AppKit keeps the top edge when it enforces a minimum height.
@@ -51,12 +80,29 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
             next.size.height = minHeight
         }
         frames[name(window)] = next
+        return true
     }
 }
 
 private let screen = CGRect(x: 0, y: 0, width: 1000, height: 700)
 private let visible = CGRect(x: 0, y: 0, width: 1000, height: 675)
+private let landscape = OPDScreenArea(id: 1, frame: screen, visible: visible)
+private let portrait = OPDScreenArea(id: 1, frame: CGRect(x: 0, y: 0, width: 700, height: 1000),
+                                     visible: CGRect(x: 0, y: 0, width: 700, height: 975))
 private let keyboard = CGRect(x: 10, y: 6, width: 980, height: 244) // top edge at 250
+
+private extension OPDWindowAvoidance {
+    func pass(_ moved: [Moved], _ keyboard: CGRect?, on area: OPDScreenArea = landscape) -> Outcome {
+        update(moved, keyboard: keyboard, screen: area, screens: [area])
+    }
+
+    /// For apps that always answer and at most one window out of its place.
+    func update(_ moved: Moved?, keyboard: CGRect?) -> Moved? {
+        let out = pass(moved.map { [$0] } ?? [], keyboard)
+        check(!out.isUnfinished && out.moved.count <= 1, "one finished pass: \(out)")
+        return out.moved.first
+    }
+}
 
 @main
 struct WindowAvoidanceTest {
@@ -66,7 +112,10 @@ struct WindowAvoidanceTest {
         testShrinkAndRestore()
         testTwoWindows()
         testUserKeepsControl()
-        testScreenChange()
+        testRotation()
+        testScreens()
+        testBusyApp()
+        testAnimatedApp()
         if failures > 0 { exit(1) }
         print("PASS: kbd_window_avoidance_swift_test")
     }
@@ -100,43 +149,43 @@ struct WindowAvoidanceTest {
         w.focus = "notes"
         let a = OPDWindowAvoidance(system: w)
 
-        var moved = a.update(nil, keyboard: keyboard, visible: visible, screen: screen)
+        var moved = a.update(nil, keyboard: keyboard)
         check(moved?.original == start && w.fieldFrame("notes").minY == 258, "field above the keyboard: \(w.fieldFrame("notes"))")
         let writes = w.writes
-        moved = a.update(moved, keyboard: keyboard, visible: visible, screen: screen)
+        moved = a.update(moved, keyboard: keyboard)
         check(w.writes == writes && moved?.original == start, "a second pass changes nothing")
 
         // Another field further down in the same window: the first place is still the one to return to.
         w.fields["notes"] = CGRect(x: 10, y: 270, width: 300, height: 20)
-        moved = a.update(moved, keyboard: keyboard, visible: visible, screen: screen)
+        moved = a.update(moved, keyboard: keyboard)
         check(w.fieldFrame("notes").minY == 258 && moved?.original == start, "next field of the same window")
 
         // Focus on something that is not a field leaves the window alone while the keyboard is up.
         w.focus = nil
-        moved = a.update(moved, keyboard: keyboard, visible: visible, screen: screen)
+        moved = a.update(moved, keyboard: keyboard)
         check(moved != nil && w.frames["notes"] != start, "no field: the window stays")
 
-        moved = a.update(moved, keyboard: nil, visible: visible, screen: screen)
+        moved = a.update(moved, keyboard: nil)
         check(moved == nil && w.frames["notes"] == start, "the window goes back with the keyboard")
     }
 
     static func testShrinkAndRestore() {
         let w = FakeWindows()
-        w.add("safari", visible, field: CGRect(x: 10, y: 380, width: 300, height: 30))
+        w.add("safari", visible, field: CGRect(x: 10, y: 600, width: 300, height: 30))
         w.focus = "safari"
         let a = OPDWindowAvoidance(system: w)
-        let moved = a.update(nil, keyboard: keyboard, visible: visible, screen: screen)
-        check(w.frames["safari"] == CGRect(x: 0, y: 258, width: 1000, height: 417) || w.fieldFrame("safari").minY >= 258,
+        let moved = a.update(nil, keyboard: keyboard)
+        check(w.frames["safari"] == CGRect(x: 0, y: 258, width: 1000, height: 417),
               "a full window: \(w.frames["safari"]!)")
-        _ = a.update(moved, keyboard: nil, visible: visible, screen: screen)
+        _ = a.update(moved, keyboard: nil)
         check(w.frames["safari"] == visible, "full size again")
 
         // An app that accepts only part of the change is put back too.
         w.fields["safari"] = CGRect(x: 10, y: 600, width: 300, height: 30)
         w.minHeight = 500
-        let partly = a.update(nil, keyboard: keyboard, visible: visible, screen: screen)
-        check(partly?.applied == CGRect(x: 0, y: 175, width: 1000, height: 500), "the accepted frame is remembered: \(String(describing: partly))")
-        _ = a.update(partly, keyboard: nil, visible: visible, screen: screen)
+        let partly = a.update(nil, keyboard: keyboard)
+        check(partly?.places == [CGRect(x: 0, y: 175, width: 1000, height: 500)], "the accepted frame is remembered: \(String(describing: partly))")
+        _ = a.update(partly, keyboard: nil)
         check(w.frames["safari"] == visible, "full size again after a partial change")
     }
 
@@ -147,11 +196,11 @@ struct WindowAvoidanceTest {
         w.add("second", second, field: CGRect(x: 10, y: 250, width: 300, height: 30))
         let a = OPDWindowAvoidance(system: w)
         w.focus = "first"
-        var moved = a.update(nil, keyboard: keyboard, visible: visible, screen: screen)
+        var moved = a.update(nil, keyboard: keyboard)
         w.focus = "second"
-        moved = a.update(moved, keyboard: keyboard, visible: visible, screen: screen)
+        moved = a.update(moved, keyboard: keyboard)
         check(w.frames["first"] == first && moved?.original == second, "the window that loses the focus goes back first")
-        moved = a.update(moved, keyboard: nil, visible: visible, screen: screen)
+        moved = a.update(moved, keyboard: nil)
         check(w.frames["second"] == second, "then the other one")
     }
 
@@ -160,31 +209,160 @@ struct WindowAvoidanceTest {
         w.add("notes", CGRect(x: 100, y: 50, width: 400, height: 300), field: CGRect(x: 10, y: 250, width: 300, height: 30))
         w.focus = "notes"
         let a = OPDWindowAvoidance(system: w)
-        let moved = a.update(nil, keyboard: keyboard, visible: visible, screen: screen)
+        let moved = a.update(nil, keyboard: keyboard)
         let chosen = CGRect(x: 300, y: 350, width: 400, height: 300)
         w.frames["notes"] = chosen
-        _ = a.update(moved, keyboard: nil, visible: visible, screen: screen)
+        _ = a.update(moved, keyboard: nil)
         check(w.frames["notes"] == chosen, "a window the user moved stays there")
 
         w.frames["notes"] = CGRect(x: 300, y: 60, width: 400, height: 300)
-        let again = a.update(moved, keyboard: keyboard, visible: visible, screen: screen)
+        let again = a.update(moved, keyboard: keyboard)
         check(again?.original == CGRect(x: 300, y: 60, width: 400, height: 300), "and is the place to return to from then on")
 
         w.frames["notes"] = nil
-        check(a.update(again, keyboard: nil, visible: visible, screen: screen) == nil, "a closed window is forgotten")
+        check(a.update(again, keyboard: nil) == nil, "a closed window is forgotten")
     }
 
-    static func testScreenChange() {
+    static func testRotation() {
         let w = FakeWindows()
-        w.add("notes", CGRect(x: 100, y: 50, width: 400, height: 300), field: CGRect(x: 10, y: 250, width: 300, height: 30))
+        let a = OPDWindowAvoidance(system: w)
+        let low = CGRect(x: 10, y: 600, width: 300, height: 30)
+        w.focus = "safari"
+
+        // A full window, squeezed, turned by OPDRotationWindowAdapter, then the keyboard goes away.
+        w.add("safari", visible, field: low)
+        var out = a.pass([], keyboard)
+        let squeezed = w.frames["safari"]!
+        check(squeezed.height < visible.height, "squeezed before the rotation")
+        w.frames["safari"] = opdComputeAdaptedWindowFrame(current: squeezed, oldVisible: visible, newVisible: portrait.visible)
+        out = a.pass(out.moved, nil, on: portrait)
+        check(w.frames["safari"] == portrait.visible && out.moved.isEmpty, "full in the new orientation: \(w.frames["safari"]!)")
+
+        // The same with a pass while the keyboard is still up, and turned back again.
+        w.frames["safari"] = visible
+        out = a.pass([], keyboard)
+        w.frames["safari"] = CGRect(x: 0, y: 400, width: 700, height: 417)
+        w.focus = nil
+        out = a.pass(out.moved, keyboard, on: portrait)
+        check(out.moved.count == 1 && w.frames["safari"]?.height == 417, "stays while the keyboard is up")
+        out = a.pass(out.moved, keyboard)
+        out = a.pass(out.moved, nil)
+        check(w.frames["safari"] == visible, "the exact place in the first orientation")
+
+        // Moved by the user after the rotation.
+        w.focus = "safari"
+        out = a.pass([], keyboard)
+        w.focus = nil
+        out = a.pass(out.moved, keyboard, on: portrait)
+        let chosen = CGRect(x: 50, y: 500, width: 500, height: 300)
+        w.frames["safari"] = chosen
+        _ = a.pass(out.moved, nil, on: portrait)
+        check(w.frames["safari"] == chosen, "the user's place in the new orientation")
+
+        // A window of fixed size, or with the resizing switched off, keeps its size and stays on the screen.
+        for resizes in [true, false] {
+            let start = CGRect(x: 500, y: 20, width: 400, height: 300)
+            w.add("notes", start, field: CGRect(x: 10, y: 250, width: 300, height: 30))
+            w.focus = "notes"
+            w.canResize = !resizes
+            let b = OPDWindowAvoidance(system: w, resizesOnRotation: resizes)
+            out = b.pass([], keyboard)
+            _ = b.pass(out.moved, nil, on: portrait)
+            check(w.frames["notes"] == CGRect(x: 300, y: 320, width: 400, height: 300), "size kept: \(w.frames["notes"]!)")
+        }
+    }
+
+    static func testScreens() {
+        let w = FakeWindows()
+        let start = CGRect(x: 100, y: 50, width: 400, height: 300)
+        w.add("notes", start, field: CGRect(x: 10, y: 250, width: 300, height: 30))
         w.focus = "notes"
         let a = OPDWindowAvoidance(system: w)
-        let moved = a.update(nil, keyboard: keyboard, visible: visible, screen: screen)
-        let after = w.frames["notes"]
-        _ = a.update(moved, keyboard: nil, visible: visible, screen: CGRect(x: 0, y: 0, width: 700, height: 1000))
-        check(w.frames["notes"] == after, "a frame from another orientation is not restored")
+        let external = OPDScreenArea(id: 2, frame: CGRect(x: 1000, y: 0, width: 1920, height: 1080),
+                                     visible: CGRect(x: 1000, y: 0, width: 1920, height: 1055))
+        let moved = a.pass([], keyboard).moved
+        let raised = w.frames["notes"]
+        check(a.pass(moved, nil, on: external).moved.isEmpty && w.frames["notes"] == raised, "its display is gone: left where macOS put it")
+        _ = a.update(moved, keyboard: nil, screen: external, screens: [external, landscape])
+        check(w.frames["notes"] == start, "back on its own display")
 
         w.frames["notes"] = CGRect(x: 100, y: -650, width: 400, height: 300)
-        check(a.update(nil, keyboard: keyboard, visible: visible, screen: screen) == nil, "a window on another display is left alone")
+        check(a.update(nil, keyboard: keyboard) == nil, "a window on another display is left alone")
+    }
+
+    static func testBusyApp() {
+        let w = FakeWindows()
+        let start = CGRect(x: 100, y: 50, width: 400, height: 300)
+        func reset() {
+            w.add("notes", start, field: CGRect(x: 10, y: 250, width: 300, height: 30))
+            w.focus = "notes"
+        }
+        let a = OPDWindowAvoidance(system: w)
+
+        reset()
+        var out = a.pass([], keyboard)
+        w.busyReads = 1
+        out = a.pass(out.moved, nil)
+        check(out.isUnfinished && out.moved.count == 1 && w.frames["notes"] != start, "no answer: the place is remembered")
+        out = a.pass(out.moved, nil)
+        check(!out.isUnfinished && out.moved.isEmpty && w.frames["notes"] == start, "back with the next pass")
+
+        // A write that timed out: not done, half done and done.
+        let results: [(CGRect, CGRect) -> CGRect] = [
+            { old, _ in old },
+            { old, new in CGRect(x: new.minX, y: new.maxY - old.height, width: old.width, height: old.height) },
+            { _, new in new },
+        ]
+        for (i, result) in results.enumerated() {
+            for window in [start, visible] {
+                w.add("notes", window, field: CGRect(x: 10, y: window == start ? 250 : 600, width: 300, height: 30))
+                w.lateWrite = result
+                w.busyWrites = 1
+                out = a.pass([], keyboard)
+                check(out.isUnfinished && out.moved.first?.original == window, "unconfirmed move \(i)")
+                out = a.pass(out.moved, keyboard)
+                check(!out.isUnfinished && w.fieldFrame("notes").minY >= 258, "moved after all \(i)")
+                w.busyWrites = 1
+                out = a.pass(out.moved, nil)
+                check(out.isUnfinished && out.moved.count == 1, "unconfirmed return \(i)")
+                out = a.pass(out.moved, nil)
+                check(!out.isUnfinished && w.frames["notes"] == window, "returned after all \(i): \(w.frames["notes"]!)")
+            }
+        }
+
+        // The window that loses the focus does not answer: both are remembered.
+        reset()
+        let second = CGRect(x: 520, y: 30, width: 400, height: 300)
+        w.add("second", second, field: CGRect(x: 10, y: 250, width: 300, height: 30))
+        out = a.pass([], keyboard)
+        w.focus = "second"
+        w.busyReads = 1
+        out = a.pass(out.moved, keyboard)
+        check(out.isUnfinished && out.moved.count == 2, "two windows out of their places")
+        out = a.pass(out.moved, keyboard)
+        check(w.frames["notes"] == start && out.moved.count == 1, "the first goes back")
+        out = a.pass(out.moved, nil)
+        check(w.frames["second"] == second && out.moved.isEmpty, "then the second")
+
+        // Turned while the app does not answer.
+        reset()
+        out = a.pass([], keyboard)
+        w.busyReads = 1
+        out = a.pass(out.moved, keyboard, on: portrait)
+        check(out.isUnfinished && out.moved.count == 1 && out.moved.first?.original == start, "the first place survives")
+    }
+
+    static func testAnimatedApp() {
+        let w = FakeWindows()
+        let start = CGRect(x: 100, y: 50, width: 400, height: 300)
+        w.add("chat", start, field: CGRect(x: 10, y: 250, width: 300, height: 30))
+        w.focus = "chat"
+        w.animates = true
+        let a = OPDWindowAvoidance(system: w)
+        let moved = a.update(nil, keyboard: keyboard)
+        check(moved?.places == [w.frames["chat"]!] && w.fieldFrame("chat").minY == 258, "remembers the end of the animation")
+        w.animates = false
+        _ = a.update(moved, keyboard: nil)
+        check(w.frames["chat"] == start, "goes back after an animated move")
     }
 }

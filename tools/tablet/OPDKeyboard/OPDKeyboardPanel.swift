@@ -1356,6 +1356,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.floatingOrigin = nil
+                self.windowAvoider.screenChanged()
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
                 }

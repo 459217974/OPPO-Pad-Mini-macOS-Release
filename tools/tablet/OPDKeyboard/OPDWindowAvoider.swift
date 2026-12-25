@@ -20,23 +20,61 @@ struct OPDFocusedField: Sendable {
     let canResizeWindow: Bool
 }
 
+enum OPDWindowReading: Equatable, Sendable {
+    case frame(CGRect)
+    /// The window is closed or its app has ended.
+    case gone
+    /// The app did not answer in time.
+    case busy
+}
+
 protocol OPDWindowSystem: Sendable {
     /// The text field that has the keyboard focus, or nil when it is not in a window that can be moved.
     func focusedField() -> OPDFocusedField?
-    func frame(of window: OPDWindowRef) -> CGRect?
-    func setFrame(_ frame: CGRect, of window: OPDWindowRef)
+    func read(_ window: OPDWindowRef) -> OPDWindowReading
+    /// False when the app did not confirm the change. It may still carry it out later.
+    func setFrame(_ frame: CGRect, of window: OPDWindowRef) -> Bool
+    /// Leaves an app that animates its windows time for the next step.
+    func pause()
+}
+
+struct OPDScreenArea: Equatable, Sendable {
+    let id: UInt32
+    let frame: CGRect
+    let visible: CGRect
 }
 
 struct OPDWindowAvoidance: Sendable {
-    /// A window that stands where this code put it.
-    struct Moved: Equatable, Sendable {
+    /// A window that this code took from its place.
+    struct Moved: Sendable {
         let window: OPDWindowRef
         let original: CGRect
-        let applied: CGRect
-        let screen: CGRect
+        /// The screen as it was when the window stood at `original`.
+        let originalScreen: OPDScreenArea
+        let canResize: Bool
+        /// Where the window can stand without the user having moved it: more than one frame while the
+        /// app has not confirmed a change.
+        var places: [CGRect]
+        /// The screen frame that `places` belong to.
+        var screenFrame: CGRect
+
+        /// An unconfirmed change can be half done, so the corner and the size are compared on their own.
+        func stands(at frame: CGRect) -> Bool {
+            places.contains { abs($0.minX - frame.minX) < 2 && abs($0.maxY - frame.maxY) < 2 }
+                && places.contains { abs($0.width - frame.width) < 2 && abs($0.height - frame.height) < 2 }
+        }
+    }
+
+    struct Outcome: Sendable {
+        /// The windows that are out of their places.
+        var moved: [Moved] = []
+        /// An app did not answer; another pass is needed.
+        var isUnfinished = false
     }
 
     let system: any OPDWindowSystem
+    /// Whether windows get a new size when the display is turned.
+    var resizesOnRotation = true
     static let margin: CGFloat = 8
     /// A window squeezed below this shows too little to be useful.
     static let minHeight: CGFloat = 200
@@ -58,35 +96,122 @@ struct OPDWindowAvoidance: Sendable {
         return room > 0 ? window.offsetBy(dx: 0, dy: room) : nil
     }
 
-    /// One pass: `keyboard` is nil when the keyboard is away or does not cover windows. Returns the
-    /// window that is out of its place afterwards.
-    func update(_ moved: Moved?, keyboard: CGRect?, visible: CGRect, screen: CGRect) -> Moved? {
-        // After a rotation or a new scale, macOS has placed the windows itself.
-        var moved = moved?.screen == screen ? moved : nil
+    /// One pass: `keyboard` is nil when the keyboard is away or does not cover windows, `screen` is the
+    /// one it is on.
+    func update(_ moved: [Moved], keyboard: CGRect?, screen: OPDScreenArea, screens: [OPDScreenArea]) -> Outcome {
+        var out = Outcome()
+        let known = moved.compactMap { follow($0, screens, &out) }
         guard let keyboard else {
-            if let moved { restore(moved) }
-            return nil
+            for record in known { putBack(record, screens, &out) }
+            return out
         }
-        guard let field = system.focusedField(), field.frame.intersects(screen),
-              let current = system.frame(of: field.window) else { return moved }
-        if let other = moved, other.window != field.window {
-            restore(other)
-            moved = nil
+        guard let field = system.focusedField(), field.frame.intersects(screen.frame) else {
+            out.moved += known
+            return out
+        }
+        for record in known where record.window != field.window { putBack(record, screens, &out) }
+        // Its app did not answer above, so the place to return to must not be taken from a new reading.
+        if out.moved.contains(where: { $0.window == field.window }) { return out }
+        var own = known.first { $0.window == field.window }
+        let current: CGRect
+        switch system.read(field.window) {
+        case .gone:
+            return out
+        case .busy:
+            if let own { out.moved.append(own) }
+            out.isUnfinished = true
+            return out
+        case .frame(let frame):
+            current = frame
         }
         // The user has moved or resized the window: it belongs where it is now.
-        if let own = moved, !Self.matches(own.applied, current) { moved = nil }
-        guard let target = Self.plan(window: current, field: field.frame, keyboard: keyboard, visible: visible,
-                                     canResize: field.canResizeWindow) else { return moved }
-        system.setFrame(target, of: field.window)
+        if own?.stands(at: current) == false { own = nil }
+        guard let target = Self.plan(window: current, field: field.frame, keyboard: keyboard, visible: screen.visible,
+                                     canResize: field.canResizeWindow) else {
+            if let own { out.moved.append(own) }
+            return out
+        }
+        let isConfirmed = system.setFrame(target, of: field.window)
         // An app may accept only part of the change.
-        let applied = system.frame(of: field.window) ?? target
-        if Self.matches(applied, current) { return moved }
-        return Moved(window: field.window, original: moved?.original ?? current, applied: applied, screen: screen)
+        let settled = isConfirmed ? settledFrame(of: field.window, from: current, to: target) : nil
+        var record = own ?? Moved(window: field.window, original: current, originalScreen: screen,
+                                  canResize: field.canResizeWindow, places: [], screenFrame: screen.frame)
+        record.places = settled.map { [$0] } ?? [current, target]
+        out.moved.append(record)
+        if !isConfirmed { out.isUnfinished = true }
+        return out
     }
 
-    private func restore(_ moved: Moved) {
-        guard let current = system.frame(of: moved.window), Self.matches(current, moved.applied) else { return }
-        system.setFrame(moved.original, of: moved.window)
+    /// After a rotation or a new scale, macOS and OPDRotationWindowAdapter have placed the windows. Where
+    /// they stand then is not the user's choice. Nil when the window needs no more care, or `out` has it.
+    private func follow(_ record: Moved, _ screens: [OPDScreenArea], _ out: inout Outcome) -> Moved? {
+        // macOS moves the windows of a removed display to another one.
+        guard let screen = screens.first(where: { $0.id == record.originalScreen.id }) else { return nil }
+        guard record.screenFrame != screen.frame else { return record }
+        switch system.read(record.window) {
+        case .gone:
+            return nil
+        case .busy:
+            out.moved.append(record)
+            out.isUnfinished = true
+            return nil
+        case .frame(let frame):
+            var next = record
+            next.places = [frame]
+            next.screenFrame = screen.frame
+            return next
+        }
+    }
+
+    private func putBack(_ record: Moved, _ screens: [OPDScreenArea], _ out: inout Outcome) {
+        guard let screen = screens.first(where: { $0.id == record.originalScreen.id }) else { return }
+        var record = record
+        switch system.read(record.window) {
+        case .gone:
+            return
+        case .busy:
+            break
+        case .frame(let current):
+            let home = home(of: record, on: screen)
+            guard record.stands(at: current), !Self.matches(current, home) else { return }
+            if system.setFrame(home, of: record.window) { return }
+            if !record.places.contains(home) { record.places.append(home) }
+        }
+        out.moved.append(record)
+        out.isUnfinished = true
+    }
+
+    /// The original place, carried over to the present size and orientation of the screen.
+    private func home(of record: Moved, on screen: OPDScreenArea) -> CGRect {
+        let original = record.original, old = record.originalScreen
+        if old.frame == screen.frame { return original }
+        let isTurned = (old.frame.width > old.frame.height) != (screen.frame.width > screen.frame.height)
+        // The same rule as OPDRotationWindowAdapter, applied to the size the user knows.
+        if isTurned, record.canResize, resizesOnRotation,
+           let adapted = opdComputeAdaptedWindowFrame(current: original, oldVisible: old.visible, newVisible: screen.visible) {
+            return adapted
+        }
+        let area = screen.visible
+        let size = record.canResize
+            ? CGSize(width: min(original.width, area.width), height: min(original.height, area.height)) : original.size
+        let x = area.minX + original.minX - old.visible.minX
+        let top = area.maxY - (old.visible.maxY - original.maxY)
+        // The title bar stays reachable when the window is larger than the screen.
+        return CGRect(x: max(area.minX, min(x, area.maxX - size.width)),
+                      y: min(area.maxY - size.height, max(area.minY, top - size.height)),
+                      width: size.width, height: size.height)
+    }
+
+    /// The frame once it no longer changes: some apps animate a move or carry it out late.
+    private func settledFrame(of window: OPDWindowRef, from start: CGRect, to target: CGRect) -> CGRect? {
+        var last: CGRect?
+        for _ in 0..<8 {
+            guard case .frame(let frame) = system.read(window) else { return nil }
+            if Self.matches(frame, target) || (frame == last && !Self.matches(frame, start)) { return frame }
+            last = frame
+            system.pause()
+        }
+        return nil
     }
 
     private static func matches(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -117,23 +242,54 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
                                canResizeWindow: Self.isSettable(window, kAXSizeAttribute))
     }
 
-    func frame(of window: OPDWindowRef) -> CGRect? {
-        Self.frame(window.object as! AXUIElement, primaryScreenMaxY)
-    }
-
-    func setFrame(_ frame: CGRect, of window: OPDWindowRef) {
+    func read(_ window: OPDWindowRef) -> OPDWindowReading {
         let element = window.object as! AXUIElement
         AXUIElementSetMessagingTimeout(element, Self.timeout)
-        let quartz = opdQuartzToAppKitRect(frame, primaryScreenMaxY: primaryScreenMaxY)
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        for (attribute, type) in [(kAXPositionAttribute, AXValueType.cgPoint), (kAXSizeAttribute, .cgSize)] {
+            var ref: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
+            if error == .cannotComplete || error == .failure { return Self.hasEnded(element) ? .gone : .busy }
+            guard error == .success, let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return .gone }
+            let isRead = type == .cgPoint ? AXValueGetValue(ref as! AXValue, type, &origin) : AXValueGetValue(ref as! AXValue, type, &size)
+            guard isRead else { return .gone }
+        }
+        return .frame(opdQuartzToAppKitRect(CGRect(origin: origin, size: size), primaryScreenMaxY: primaryScreenMaxY))
+    }
+
+    func setFrame(_ frame: CGRect, of window: OPDWindowRef) -> Bool {
+        let element = window.object as! AXUIElement
+        guard case .frame(let current) = read(window) else { return false }
+        // With AXEnhancedUserInterface on, Electron and Chrome animate or drop changes made by programs.
+        let enhanced = "AXEnhancedUserInterface"
+        var app: AXUIElement?
+        var pid: pid_t = 0
+        if AXUIElementGetPid(element, &pid) == .success {
+            let candidate = AXUIElementCreateApplication(pid)
+            if Self.value(candidate, enhanced) as? Bool == true {
+                app = candidate
+                AXUIElementSetAttributeValue(candidate, enhanced as CFString, kCFBooleanFalse)
+            }
+        }
+        defer {
+            if let app { AXUIElementSetAttributeValue(app, enhanced as CFString, kCFBooleanTrue) }
+        }
+        let quartz = opdAppKitToQuartzRect(frame, primaryScreenMaxY: primaryScreenMaxY)
         var origin = quartz.origin
         var size = quartz.size
-        let resizes = Self.frame(element, primaryScreenMaxY).map { abs($0.width - size.width) >= 1 || abs($0.height - size.height) >= 1 } ?? false
-        if let value = AXValueCreate(.cgPoint, &origin) {
-            AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
-        }
-        if resizes, let value = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
-        }
+        if let value = AXValueCreate(.cgPoint, &origin),
+           AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .cannotComplete { return false }
+        if abs(current.width - size.width) >= 1 || abs(current.height - size.height) >= 1, let value = AXValueCreate(.cgSize, &size),
+           AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .cannotComplete { return false }
+        return true
+    }
+
+    func pause() { usleep(50_000) }
+
+    private static func hasEnded(_ element: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success && kill(pid, 0) != 0 && errno == ESRCH
     }
 
     /// A focused list or page must not move its window.
@@ -176,7 +332,7 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
 final class OPDWindowAvoider {
     /// Used on `queue` only.
     private final class Record: @unchecked Sendable {
-        var moved: OPDWindowAvoidance.Moved?
+        var moved: [OPDWindowAvoidance.Moved] = []
     }
 
     private let queue = DispatchQueue(label: "org.unixnu.opdkbd.windows", qos: .userInitiated)
@@ -188,11 +344,20 @@ final class OPDWindowAvoider {
     private var isRequested = false
     private var retry: DispatchWorkItem?
     private var deadline: TimeInterval = 0
+    private var attemptsLeft = 0
+    private var settledAt: TimeInterval = 0
+    private var displayID: UInt32?
 
     private static let retryDelay: TimeInterval = 0.1
     /// The touch screen reports a lift before the app has received it.
     private static let liftDelivery: TimeInterval = 0.08
     private static let patience: TimeInterval = 5
+    /// For an app that does not answer. A window that is still out of its place after the last attempt
+    /// gets the next chance when the keyboard comes or goes.
+    private static let attempts = 20
+    private static let attemptDelay: TimeInterval = 0.5
+    /// OPDRotationWindowAdapter waits 0.22 s after the last screen change and then fits the front window.
+    private static let screenSettling: TimeInterval = 0.7
 
     /// The part of the screen the keyboard covers, or nil when windows can have their places back.
     func keyboardChanged(_ frame: CGRect?) {
@@ -203,6 +368,12 @@ final class OPDWindowAvoider {
 
     func focusChanged() {
         if keyboardFrame != nil { request() }
+    }
+
+    /// The display was turned or has a new scale.
+    func screenChanged() {
+        settledAt = ProcessInfo.processInfo.systemUptime + Self.screenSettling
+        if keyboardFrame != nil || isRequested || isWorking { request() }
     }
 
     func noteTouchScreenEdge(isDown: Bool) {
@@ -218,13 +389,31 @@ final class OPDWindowAvoider {
         isRequested = false
         guard isUnfinished else { return }
         keyboardFrame = nil
-        if let pass = makePass() { queue.sync(execute: pass) }
+        guard let pass = makePass() else { return }
+        attemptsLeft = Self.attempts
+        if queue.sync(execute: pass) { tryAgain() }
     }
 
     private func request() {
         isRequested = true
+        attemptsLeft = Self.attempts
         deadline = ProcessInfo.processInfo.systemUptime + Self.patience
         step()
+    }
+
+    private func tryAgain() {
+        guard attemptsLeft > 0 else { return }
+        attemptsLeft -= 1
+        isRequested = true
+        deadline = ProcessInfo.processInfo.systemUptime + Self.patience
+        step(after: Self.attemptDelay)
+    }
+
+    private func step(after delay: TimeInterval) {
+        retry?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.step() }
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func step() {
@@ -232,11 +421,13 @@ final class OPDWindowAvoider {
         retry = nil
         guard isRequested, !isWorking else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        if now < settledAt {
+            step(after: settledAt - now)
+            return
+        }
         if fingerDown || now - lastLift < Self.liftDelivery || NSEvent.pressedMouseButtons != 0 {
             if now < deadline {
-                let work = DispatchWorkItem { [weak self] in self?.step() }
-                retry = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.retryDelay, execute: work)
+                step(after: Self.retryDelay)
                 return
             }
             // A window is not left out of its place for a lift that never comes.
@@ -249,26 +440,39 @@ final class OPDWindowAvoider {
         guard let pass = makePass() else { return }
         isWorking = true
         queue.async { [weak self] in
-            pass()
+            let isUnfinished = pass()
             Task { @MainActor [weak self] in
-                self?.isWorking = false
-                self?.step()
+                guard let self else { return }
+                self.isWorking = false
+                // A request made during the pass runs at once and brings its own attempts.
+                if isUnfinished, !self.isRequested { self.tryAgain() } else { self.step() }
             }
         }
     }
 
-    private func makePass() -> (@Sendable () -> Void)? {
+    /// The pass returns true when an app did not answer.
+    private func makePass() -> (@Sendable () -> Bool)? {
         // The focus is in one of this app's own windows, which it does not move.
         if keyboardFrame != nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { return nil }
         guard AXIsProcessTrusted(), let primary = NSScreen.screens.first else { return nil }
         let keyboard = keyboardFrame
-        let screen = keyboard.flatMap { frame in NSScreen.screens.first { $0.frame.intersects(frame) } } ?? NSScreen.main ?? primary
-        let screenFrame = screen.frame
-        let visible = screen.visibleFrame
-        let avoidance = OPDWindowAvoidance(system: OPDAccessibilityWindows(primaryScreenMaxY: primary.frame.maxY))
+        let screens = NSScreen.screens.map(Self.area)
+        if let keyboard { displayID = screens.first { $0.frame.intersects(keyboard) }?.id }
+        guard let screen = screens.first(where: { $0.id == displayID }) ?? screens.first else { return nil }
+        let control = UserDefaults.standard.persistentDomain(forName: "org.unixnu.OPDTouchControl")
+        let avoidance = OPDWindowAvoidance(
+            system: OPDAccessibilityWindows(primaryScreenMaxY: primary.frame.maxY),
+            resizesOnRotation: control?["AutoResizeWindowOnRotation"] as? Bool ?? true)
         let record = record
         return {
-            record.moved = avoidance.update(record.moved, keyboard: keyboard, visible: visible, screen: screenFrame)
+            let outcome = avoidance.update(record.moved, keyboard: keyboard, screen: screen, screens: screens)
+            record.moved = outcome.moved
+            return outcome.isUnfinished
         }
+    }
+
+    private static func area(_ screen: NSScreen) -> OPDScreenArea {
+        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        return OPDScreenArea(id: id?.uint32Value ?? 0, frame: screen.frame, visible: screen.visibleFrame)
     }
 }
