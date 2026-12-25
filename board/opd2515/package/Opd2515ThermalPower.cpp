@@ -1808,6 +1808,10 @@ static void freezePrint(const FreezeRun &r) {
         (unsigned long long)(r.cl5Den[1] - r.cl5Den[0]), (unsigned long long)(r.ss3Den[1] - r.ss3Den[0]));
 }
 
+// kern.opd2515.sleep_charge_retry: 1 = a short sleep when the charging session does not end, see opd2515_lpm::ChargeRetry.
+// 2 is for tests: every sleep counts as one whose session did not end.
+extern "C" { volatile uint32_t opd2515_sleep_charge_retry = 0u; }
+
 // macOS system sleep (`pm sys on`): IOCPUSleepKernel() calls sysSleep() after the drivers went down.
 struct SysSleep {
     uint32_t maxSec; // 0: until the power key
@@ -1830,6 +1834,7 @@ struct SysSleep {
     uint64_t alarm[opd2515_lpm::kAlarmCount]; // UTC seconds, 0: not set
     uint32_t wake;                            // the WakeAlarm that ended the last sleep, or kAlarmNone
     uint32_t darkWakes;
+    opd2515_lpm::ChargeRetry chargeRetry;
     uint32_t remote;      // why a message from another processor ended the last sleep
     uint32_t remoteIrqs;  // messages that arrived during the last sleep
     uint32_t onlineSeq;   // answers about the charger already seen
@@ -1999,7 +2004,11 @@ static int sysSleep(void) {
     __atomic_store_n(&gSys.lidOpened, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
     // The pumps stop within a second once the threads do, and the charger's input would stay off for the whole sleep.
-    if (opd2515_fastchg_sleep(1) != 0) sm8845_usbcon_printf("[pm] the charging session did not end before the sleep\r\n");
+    const uint32_t retryMode = __atomic_load_n(&opd2515_sleep_charge_retry, __ATOMIC_ACQUIRE);
+    const bool chargeEnded = opd2515_fastchg_sleep(1) == 0;
+    if (!chargeEnded) sm8845_usbcon_printf("[pm] the charging session did not end before the sleep\r\n");
+    const uint32_t retrySec = gSys.chargeRetry.step(retryMode == 0u || (chargeEnded && retryMode == 1u),
+                                                    opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote));
     wallSleep(true);
     gSys.batNs = sysBattery(&gSys.bat);
     opd2515_lpm_rail_system();
@@ -2024,6 +2033,10 @@ static int sysSleep(void) {
     gSys.retries = 0u;
     uint64_t alarms[opd2515_lpm::kAlarmCount];
     for (uint32_t i = 0; i < opd2515_lpm::kAlarmCount; ++i) alarms[i] = __atomic_exchange_n(&gSys.alarm[i], 0u, __ATOMIC_ACQ_REL);
+    if (retrySec != 0u) {
+        alarms[opd2515_lpm::kAlarmCharge] = utcNow() + retrySec;
+        sm8845_usbcon_printf("[pm] awake for the charger in %u s\r\n", retrySec);
+    }
     uint32_t maxSec = gSys.maxSec, alarmSec = 0u;
     uint32_t alarm = opd2515_lpm::nextAlarm(alarms, utcNow(), &alarmSec);
     if (alarm != opd2515_lpm::kAlarmNone && (maxSec == 0u || alarmSec < maxSec)) maxSec = alarmSec;

@@ -296,6 +296,17 @@ static void testAlarms() {
     uint32_t sec = 0u;
     const uint64_t none[kAlarmCount] = {};
     CHECK(nextAlarm(none, 1000u, &sec) == kAlarmNone);
+    ChargeRetry retry = {};
+    CHECK(retry.step(true, false) == 0u);
+    const uint32_t kWaits[] = { 60u, 120u, 240u, 480u, 960u, 1920u, 3600u, 3600u, 3600u };
+    for (const uint32_t w : kWaits) CHECK(retry.step(false, true) == w);
+    CHECK(retry.step(true, true) == 0u && retry.step(false, true) == 60u && retry.step(false, true) == 120u);
+    CHECK(retry.step(false, false) == 60u); // the screen was on in between
+    uint64_t charge[kAlarmCount] = { 5000u };
+    charge[kAlarmCharge] = 1060u;
+    CHECK(nextAlarm(charge, 1000u, &sec) == kAlarmCharge && sec == 60u && wakeIsDark(kAlarmCharge, kRemoteNone));
+    charge[kAlarmUser] = 1030u; // the user's own alarm comes first and lights the screen
+    CHECK(nextAlarm(charge, 1000u, &sec) == kAlarmUser && sec == 30u);
     const uint64_t two[kAlarmCount] = { 5000u, 1500u, 0u, 0u };
     CHECK(nextAlarm(two, 1000u, &sec) == kAlarmMaintenance && sec == 500u);
     CHECK(nextAlarm(two, 1520u, &sec) == kAlarmMaintenance && sec == kFreezeMinSec); // rang on the way into sleep
