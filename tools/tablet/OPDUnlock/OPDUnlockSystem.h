@@ -203,18 +203,17 @@ inline bool savePowerPrefs(const opd_unlock::PowerPrefs &p) {
     return writeTextFileAtomic(kPowerPrefsPath, opd_unlock::serializePowerPrefsJson(p), 0600);
 }
 
-// Writes the given fields and reads each one back: charge_limit accepts a write without keeping it while the battery
-// driver is not up yet. Returns the fields that did not take.
+// Writes the given fields and returns those the kernel does not have afterwards. Only the value read back counts:
+// charge_limit accepts a write without keeping it while the battery driver is not up yet, and auto_refresh refuses even
+// "off" while the display driver is not up, although it is off then.
 inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields) {
     uint32_t failed = 0u;
     auto put = [&](uint32_t bit, const char *name, int32_t want) {
         if (!(fields & bit)) return;
         int32_t got = -1;
         size_t len = sizeof(got);
-        if (sysctlbyname(name, nullptr, nullptr, &want, sizeof(want)) != 0 ||
-            sysctlbyname(name, &got, &len, nullptr, 0) != 0 || got != want) {
-            failed |= bit;
-        }
+        (void)sysctlbyname(name, nullptr, nullptr, &want, sizeof(want));
+        if (sysctlbyname(name, &got, &len, nullptr, 0) != 0 || got != want) failed |= bit;
     };
     put(opd_unlock::kPowerPrefLongPress, kPowerLongPressSysctl, p.longPressShutdown ? 1 : 0);
     put(opd_unlock::kPowerPrefAutoBrightness, kAutoBrightnessSysctl, p.autoBrightness);

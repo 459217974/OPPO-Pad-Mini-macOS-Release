@@ -1464,6 +1464,19 @@ inline bool parsePowerPrefsJson(const std::string &json, PowerPrefs &out) {
     return mergePowerPrefsJson(json, out) != 0u;
 }
 
+// The stored root-only switches as a JSON object, for the status reply: a driver that is not up leaves the kernel at off
+// although the switch is stored as on, and the control center shows that.
+inline std::string savedSwitchesJson(const PowerPrefs &p) {
+    std::string s;
+    auto put = [&](const char *key, int v) {
+        if (v >= 0) s += (s.empty() ? "\"" : ",\"") + std::string(key) + "\":" + (v ? "true" : "false");
+    };
+    put("autoRefresh", p.autoRefresh);
+    put("wifiAutoRejoin", p.wifiAutoRejoin);
+    put("gpuRecover", p.gpuRecover);
+    return "{" + s + "}";
+}
+
 // Fields with a stored value, i.e. what opd-unlockd writes to the kernel when it starts.
 inline uint32_t powerPrefsStoredFields(const PowerPrefs &p) {
     return kPowerPrefLongPress | (p.autoBrightness >= 0 ? kPowerPrefAutoBrightness : 0u) |

@@ -58,6 +58,17 @@ struct PanelCoreSwiftTest {
         check(opdKernelSwitchState(-1) == nil, "not in this kernel")
         check(opdKernelSwitchState(0) == false && opdKernelSwitchState(1) == true, "off and on")
         check(opdKernelSwitchState(2) == false, "measuring does not lower the rate")
+
+        let reply = #"{"ok":true,"savedSwitches":{"gpuRecover":true,"autoRefresh":false,"later":true}}"#
+        let status = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
+        check(opdSavedSwitches(status) == [.gpuRecover: true, .autoRefresh: false], "stored switches by name")
+        check(opdSavedSwitches(["ok": true]).isEmpty && opdSavedSwitches(nil).isEmpty, "service without the field, no service")
+        let waiting = opdShownSwitch(kernelOn: false, savedOn: true)
+        check(waiting.on && waiting.note != nil, "stored but not in effect: shown as on, can be turned off")
+        for (kernelOn, savedOn) in [(false, nil), (false, false), (true, nil), (true, false), (true, true)] as [(Bool, Bool?)] {
+            let shown = opdShownSwitch(kernelOn: kernelOn, savedOn: savedOn)
+            check(shown.on == kernelOn && shown.note == nil, "otherwise the kernel's value")
+        }
     }
 
     static func testChargeLimitPct() {

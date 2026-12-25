@@ -277,15 +277,21 @@ private struct OPDOptionalSwitchSection: View {
     let explanation: String
 
     var body: some View {
-        if let on = telemetry.optionalSwitches[sw] {
+        if let kernelOn = telemetry.optionalSwitches[sw] {
+            let shown = opdShownSwitch(kernelOn: kernelOn, savedOn: telemetry.savedSwitches[sw])
             Section(title) {
                 Toggle(label, isOn: Binding(
-                    get: { on },
+                    get: { shown.on },
                     set: { telemetry.setOptionalSwitch(sw, $0) }
                 ))
                 Text(explanation)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let note = shown.note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 OPDKernelSwitchNote(telemetry: telemetry, switches: [sw])
             }
         }

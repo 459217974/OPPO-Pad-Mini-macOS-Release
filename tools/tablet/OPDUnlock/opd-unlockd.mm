@@ -449,6 +449,8 @@ std::string buildStatusJson(const PeerInfo &peer) {
     LockoutDecision dec = evaluateLockout(lst, static_cast<int64_t>(std::time(nullptr)));
     DisplayAlignState dst;
     bool dstPresent = loadDisplayState(dst);
+    PowerPrefs prefs;
+    (void)loadPowerPrefs(prefs);
 
     std::string resp = "{";
     resp += "\"ok\":true";
@@ -484,6 +486,7 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
     resp += idleDisplayFields();
+    resp += ",\"savedSwitches\":" + savedSwitchesJson(prefs);
     resp += ",\"pluginInstalled\":" + jsonBool(isPluginBundle(kPluginBundle));
     resp += ",\"pluginAvailable\":" + jsonBool(isPluginBundle(kPackagedPlugin));
     resp += std::string(",\"controlCenterTrust\":\"") + controlCenterTrust(peer) + "\"";

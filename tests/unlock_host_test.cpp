@@ -1201,6 +1201,13 @@ static void testPowerPrefs() {
         PowerPrefs same = cur;
         CHECK(mergePowerPrefsJson(std::string("{\"") + key + "\":2}", same, &bad) == 0u && bad == bit, "only on and off are accepted");
     }
+    CHECK(savedSwitchesJson(cur) == "{}", "none of the three is stored");
+    PowerPrefs sw = cur;
+    sw.gpuRecover = 1;
+    CHECK(savedSwitchesJson(sw) == "{\"gpuRecover\":true}", "one stored switch");
+    sw.autoRefresh = 0;
+    sw.wifiAutoRejoin = 1;
+    CHECK(savedSwitchesJson(sw) == "{\"autoRefresh\":false,\"wifiAutoRejoin\":true,\"gpuRecover\":true}", "all three stored");
     CHECK(mergePowerPrefsJson("{\"chargeLimit\":0}", cur) == kPowerPrefChargeLimit && cur.chargeLimit == 0, "0 turns the limit off");
     ++gPassed;
 }

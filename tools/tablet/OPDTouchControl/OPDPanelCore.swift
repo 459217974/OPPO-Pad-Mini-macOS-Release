@@ -73,6 +73,22 @@ func opdKernelSwitchState(_ value: Int32) -> Bool? {
     value < 0 ? nil : value == 1
 }
 
+/// The switches in the "savedSwitches" of opd-unlockd's status reply. Empty without a service that reports them.
+func opdSavedSwitches(_ status: [String: Any]?) -> [OPDKernelSwitch: Bool] {
+    var out: [OPDKernelSwitch: Bool] = [:]
+    for (key, value) in status?["savedSwitches"] as? [String: Any] ?? [:] {
+        if let sw = OPDKernelSwitch(rawValue: key), let on = value as? Bool { out[sw] = on }
+    }
+    return out
+}
+
+/// How a switch is shown. One that is stored as on but off in the kernel is shown as on, so that it can be turned off
+/// before the next start of opd-unlockd applies it again.
+func opdShownSwitch(kernelOn: Bool, savedOn: Bool?) -> (on: Bool, note: String?) {
+    guard !kernelOn, savedOn == true else { return (kernelOn, nil) }
+    return (true, "已保存为开启，但当前没有生效，可能是驱动未就绪。下次开机驱动就绪后会自动开启；不需要的话请在这里关闭。")
+}
+
 // MARK: - Orientation HUD
 
 func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) -> String {

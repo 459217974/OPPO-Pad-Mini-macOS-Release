@@ -151,6 +151,8 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var hallEnable: Bool = false
     /// Switches that not every kernel has. One without an entry is not shown.
     @Published var optionalSwitches: [OPDKernelSwitch: Bool] = [:]
+    /// What opd-unlockd has stored for them; it can differ from the kernel while a driver is not up.
+    @Published var savedSwitches: [OPDKernelSwitch: Bool] = [:]
     // Written and kept across restarts by opd-unlockd (power_prefs.json)
     @Published var powerLongPressAvailable: Bool = false
     @Published var powerLongPress: Bool = false
@@ -300,9 +302,20 @@ final class OPDTelemetryStore: ObservableObject {
             .gpuRecover: opdKernelSwitchState(bridge.readGpuRecover())
         ].compactMapValues { $0 }
         if optionalSwitches != optional { optionalSwitches = optional }
+        if !optional.isEmpty { refreshSavedSwitches() }
         refreshPowerLongPressFromKernel()
         refreshUsbStatusFromKernel()
         refreshTorchStatusFromKernel()
+    }
+
+    private func refreshSavedSwitches() {
+        kernelSwitchQueue.async { [weak self] in
+            let saved = opdSavedSwitches(OPDUnlockDaemonClient.send(["cmd": "status"]))
+            Task { @MainActor [weak self] in
+                guard let self, self.savedSwitches != saved else { return }
+                self.savedSwitches = saved
+            }
+        }
     }
 
     func refreshTorchStatusFromKernel() {
@@ -412,6 +425,7 @@ final class OPDTelemetryStore: ObservableObject {
 
     func setOptionalSwitch(_ sw: OPDKernelSwitch, _ on: Bool) {
         optionalSwitches[sw] = on
+        savedSwitches[sw] = nil // read again once the service has answered
         storeKernelSwitch(sw, value: on)
     }
 
