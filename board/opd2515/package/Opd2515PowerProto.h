@@ -646,27 +646,31 @@ struct ThermalBlind {
     static constexpr uint32_t kOffMs    = 60000u;
     static constexpr uint32_t kSettleMs = 5000u;
     uint32_t ms;
+    uint32_t offMs;      // the part of it while the power-off was allowed without a break
     uint32_t settleMs;
     uint32_t episodes;   // times without a temperature for kSlowMs, since boot
 
     // `asleep`: the tablet sleeps, or is about to. Neither that time nor the first kSettleMs after it count, because the sensors
-    // may be off or restarting; the time counted before it stays.
-    uint8_t step(bool unseen, bool asleep, uint32_t spanMs) {
+    // may be off or restarting; the time counted before it stays. `mayOff`: the power-off is allowed. Its time starts
+    // when that is switched on, so that the tablet never goes off at once.
+    uint8_t step(bool unseen, bool asleep, uint32_t spanMs, bool mayOff) {
         if (asleep || spanMs > 1000u) settleMs = kSettleMs;
         else settleMs = settleMs > spanMs ? settleMs - spanMs : 0u;
-        if (!unseen) {
-            ms = 0u;
-        } else if (settleMs == 0u && ms < kOffMs) {
+        if (!unseen) ms = 0u;
+        if (!unseen || !mayOff) offMs = 0u;
+        if (unseen && settleMs == 0u) {
+            const uint32_t add = spanMs < 200u ? spanMs : 200u;
             const uint32_t was = ms;
-            ms += spanMs < 200u ? spanMs : 200u;
+            if (ms < kOffMs) ms += add;
+            if (mayOff && offMs < kOffMs) offMs += add;
             if (was < kSlowMs && ms >= kSlowMs) ++episodes;
         }
-        return ms >= kOffMs ? kOff : ms >= kSlowMs ? kSlow : kSees;
+        return offMs >= kOffMs ? kOff : ms >= kSlowMs ? kSlow : kSees;
     }
 };
 
 // What the governor does about it, by kern.opd2515.thermal_blind: 0 = count and report only, 1 = lowest clocks, 2 = lowest
-// clocks and power off after kOffMs.
+// clocks and power off after kOffMs in this mode.
 inline uint8_t blindAction(uint8_t level, uint32_t mode) { return level < mode ? level : static_cast<uint8_t>(mode); }
 
 // Whether a group of cores has a temperature that may allow it more than the normal clocks. 0.0 and -0.1 C are what sensors

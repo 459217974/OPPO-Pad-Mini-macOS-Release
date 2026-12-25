@@ -1394,26 +1394,39 @@ static void testThermalBlind() {
     B b = {};
     uint32_t slowAt = 0u, offAt = 0u;
     for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
-        const uint8_t s = b.step(true, false, 12u);
+        const uint8_t s = b.step(true, false, 12u, true);
         if (s == B::kSlow && slowAt == 0u) slowAt = ms;
         if (s == B::kOff) offAt = ms;
     }
     assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u && b.episodes == 1u);
-    assert(b.step(true, false, 12u) == B::kOff && b.step(false, false, 12u) == B::kSees && b.ms == 0u);
+    assert(b.step(true, false, 12u, true) == B::kOff && b.step(false, false, 12u, true) == B::kSees && b.ms == 0u);
 
     // Asleep for hours with dead sensors, then 5 s until they answer: never counted.
-    for (int i = 0; i < 1000; ++i) assert(b.step(true, true, 250u) == B::kSees);
-    for (uint32_t ms = 0u; ms < 4900u; ms += 12u) assert(b.step(true, false, 12u) == B::kSees);
-    assert(b.ms == 0u && b.step(false, false, 12u) == B::kSees && b.episodes == 1u);
+    for (int i = 0; i < 1000; ++i) assert(b.step(true, true, 250u, true) == B::kSees);
+    for (uint32_t ms = 0u; ms < 4900u; ms += 12u) assert(b.step(true, false, 12u, true) == B::kSees);
+    assert(b.ms == 0u && b.step(false, false, 12u, true) == B::kSees && b.episodes == 1u);
     // A sleep that no tick saw.
-    assert(b.step(true, false, 60000u) == B::kSees && b.step(true, false, 12u) == B::kSees && b.ms == 0u);
+    assert(b.step(true, false, 60000u, true) == B::kSees && b.step(true, false, 12u, true) == B::kSees && b.ms == 0u);
     // Sensors that stay dead after the wake are found once the time to settle is over.
     uint32_t at = 0u;
-    while (b.step(true, false, 12u) == B::kSees) { at += 12u; assert(at < 7000u); }
+    while (b.step(true, false, 12u, true) == B::kSees) { at += 12u; assert(at < 7000u); }
     assert(at >= 5900u && b.episodes == 2u);
     // A sleep in between neither ends nor advances it.
     const uint32_t before = b.ms;
-    assert(b.step(true, true, 250u) == B::kSlow && b.ms == before);
+    assert(b.step(true, true, 250u, true) == B::kSlow && b.ms == before);
+
+    // Dead sensors for an hour in mode 0 or 1, then mode 2: a whole minute from there. Leaving mode 2 starts it again.
+    for (uint32_t mode = 0u; mode < 2u; ++mode) {
+        B q = {};
+        for (uint32_t ms = 0u; ms < 3600000u; ms += 12u) assert(q.step(true, false, 12u, false) != B::kOff);
+        assert(q.offMs == 0u && blindAction(q.step(true, false, 12u, false), mode) == mode);
+        for (uint32_t ms = 12u; ms < 59000u; ms += 12u) assert(q.step(true, false, 12u, true) == B::kSlow);
+        assert(q.step(true, false, 12u, false) == B::kSlow);
+        uint32_t left = 0u;
+        while (q.step(true, false, 12u, true) != B::kOff) { left += 12u; assert(left < 61000u); }
+        assert(left >= 59900u && q.episodes == 1u);
+        assert(q.step(false, false, 12u, true) == B::kSees && q.offMs == 0u);
+    }
 
     assert(blindAction(B::kOff, 0u) == B::kSees && blindAction(B::kSlow, 0u) == B::kSees);
     assert(blindAction(B::kOff, 1u) == B::kSlow && blindAction(B::kSlow, 1u) == B::kSlow);

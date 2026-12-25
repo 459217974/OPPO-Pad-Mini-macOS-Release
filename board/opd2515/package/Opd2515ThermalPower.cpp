@@ -1022,8 +1022,8 @@ static bool dieUnseenNow(int32_t hottestDieDeciC) {
 __attribute__((noinline))
 static uint8_t govTickBlind(int32_t hottestDieDeciC, uint32_t tickMs) {
     const bool asleep = opd2515_lpm_is_sleeping() || opd2515_sys_asleep();
-    const uint8_t level = gGov.blind.step(dieUnseenNow(hottestDieDeciC), asleep, tickMs);
     const uint32_t mode = __atomic_load_n(&opd2515_thermal_blind, __ATOMIC_ACQUIRE);
+    const uint8_t level = gGov.blind.step(dieUnseenNow(hottestDieDeciC), asleep, tickMs, mode >= 2u);
     if (level != gGov.blindWas) {
         gGov.blindWas = level;
         __atomic_store_n(&opd2515_thermal_blind_seen, gGov.blind.episodes, __ATOMIC_RELEASE);
