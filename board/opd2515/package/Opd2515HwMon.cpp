@@ -37,6 +37,7 @@ extern "C" {
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
+#include "Opd2515UfsQueue.h"
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -112,6 +113,9 @@ extern volatile uint64_t opd2515_ufs_iokit_reads;
 extern volatile uint64_t opd2515_ufs_iokit_bytes;
 extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
+void     sm8845_ufs_get_io_stats(OpdUfsIoStats *out);
+extern volatile uint32_t native_data_write_latched;
+extern volatile uint64_t native_data_persist_errors;
 int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
 int      sm8845_ufs_auto_hibern8_set(uint32_t ms);
@@ -459,22 +463,38 @@ static void sampleSensors(void *, Opd2515SubsysEntryV1 *e) {
 
 __attribute__((noinline))
 static void sampleUfs(void *, Opd2515SubsysEntryV1 *e) {
-    uint64_t rOps = __atomic_load_n(&opd2515_ufs_iokit_reads, __ATOMIC_RELAXED);
     uint64_t rBytes = __atomic_load_n(&opd2515_ufs_iokit_bytes, __ATOMIC_RELAXED);
     uint32_t rErr = __atomic_load_n(&opd2515_ufs_iokit_read_errors, __ATOMIC_RELAXED);
     uint64_t wOps = 0, wBlks = 0, syncs = 0;
     sm8845_ufs_store_stats(&wOps, &wBlks, &syncs);
-    uint64_t rMiB = rBytes / (1024ULL * 1024ULL);
-    uint64_t wMiB = (wBlks * 4096ULL) / (1024ULL * 1024ULL);
-    e->health = rErr ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK;
-    snprintf(e->summary, sizeof(e->summary), "UFS 4.0 QD=16 · R %llu / W %llu MiB · err=%u",
-             (unsigned long long)rMiB, (unsigned long long)wMiB, rErr);
-    addKvU64(e, "read_mib", rMiB, "MiB");
-    addKvU64(e, "write_mib", wMiB, "MiB");
-    addKvU64(e, "read_ops", rOps, "");
-    addKvU64(e, "write_ops", wOps, "");
-    addKvU64(e, "syncs", syncs, "");
-    addKvU32(e, "err", rErr, "");
+    OpdUfsIoStats io = {};
+    sm8845_ufs_get_io_stats(&io);
+    const uint32_t latched = __atomic_load_n(&native_data_write_latched, __ATOMIC_ACQUIRE);
+    const uint64_t pErr = __atomic_load_n(&native_data_persist_errors, __ATOMIC_RELAXED);
+    const unsigned long long rMiB = rBytes / (1024ULL * 1024ULL);
+    const unsigned long long wMiB = (wBlks * 4096ULL) / (1024ULL * 1024ULL);
+    e->health = opd_ufs_health(latched, io.dead, static_cast<uint64_t>(rErr) + pErr + io.failures + io.timeouts);
+    if (latched) {
+        snprintf(e->summary, sizeof(e->summary), "数据写入已停止，请重启");
+    } else if (io.dead) {
+        snprintf(e->summary, sizeof(e->summary), "UFS 控制器已停用，请重启");
+    } else {
+        snprintf(e->summary, sizeof(e->summary), "UFS 4.0 QD=16 · R %llu / W %llu MiB · err=%u", rMiB, wMiB, rErr);
+    }
+    // Pairs, since an entry has OPD_SUBSYS_MAX_KV values: writes (W) and SYNCs (S), or both numbers in the order of the key.
+    char buf[OPD_SUBSYS_KV_VAL_LEN];
+    snprintf(buf, sizeof(buf), "R%llu/W%llu", rMiB, wMiB);
+    opd_subsys_add_kv(e, "data", buf, "MiB");
+    snprintf(buf, sizeof(buf), "W%llu/S%llu", (unsigned long long)wOps, (unsigned long long)syncs);
+    opd_subsys_add_kv(e, "ops", buf, "");
+    snprintf(buf, sizeof(buf), "W%u/S%u", io.write_max_us / 1000u, io.sync_max_us / 1000u);
+    opd_subsys_add_kv(e, "max", buf, "ms");
+    snprintf(buf, sizeof(buf), "W%u/S%u", io.write_slow, io.sync_slow);
+    opd_subsys_add_kv(e, "over_1s", buf, "");
+    snprintf(buf, sizeof(buf), "%u/%u", io.retries, io.timeouts);
+    opd_subsys_add_kv(e, "retry/timeout", buf, "");
+    snprintf(buf, sizeof(buf), "%u/%llu", latched, (unsigned long long)pErr);
+    opd_subsys_add_kv(e, "latch/errors", buf, "");
 }
 
 __attribute__((noinline))

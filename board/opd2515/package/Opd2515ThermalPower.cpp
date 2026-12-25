@@ -65,6 +65,9 @@ void opd2515_spmi_dump_thermal_ntc_live(void);
 int  opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC, int32_t *outOledDeciC, uint8_t *outValidMask);
 void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
+int  sm8845_ufs_inject_busy(uint32_t count);
+extern volatile uint32_t native_data_write_latched;
+extern volatile uint64_t native_data_persist_errors;
 uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
@@ -2647,10 +2650,25 @@ static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "batt prop70") == 0)        { opd2515_battery_probe_out_susp_ro(); return 1; }
     if (strcmp(line, "ufs diag") == 0 || strcmp(line, "ufs status") == 0) {
         sm8845_ufs_dump_diag();
+        sm8845_usbcon_printf("[ufs] data disk: latched=%u persist_errors=%llu\r\n",
+                             __atomic_load_n(&native_data_write_latched, __ATOMIC_ACQUIRE),
+                             (unsigned long long)__atomic_load_n(&native_data_persist_errors, __ATOMIC_RELAXED));
         return 1;
     }
     if (strcmp(line, "ufs bench") == 0) {
         dispatchStage7(kCmdUfsBench);
+        return 1;
+    }
+    // Test only: the next 1 or 2 Data writes or SYNCs meet a BUSY device and are then sent again. 0 cancels.
+    if (strcmp(line, "ufs inject busy 0") == 0 || strcmp(line, "ufs inject busy 1") == 0 ||
+        strcmp(line, "ufs inject busy 2") == 0) {
+        const uint32_t n = static_cast<uint32_t>(line[16] - '0');
+        const int rc = sm8845_ufs_inject_busy(n);
+        sm8845_usbcon_printf("\r\n[ufs] inject busy %u: %s\r\n", n, rc == 0 ? "armed" : "refused, the Data window is not writable");
+        return 1;
+    }
+    if (strcmp(line, "ufs") == 0 || strncmp(line, "ufs ", 4) == 0) {
+        sm8845_usbcon_printf("\r\n[ufs] usage: ufs <diag|status|bench|inject busy 0..2>\r\n");
         return 1;
     }
     if (strcmp(line, "isa") == 0 || strcmp(line, "isa status") == 0) {

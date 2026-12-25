@@ -297,6 +297,12 @@ static inline void opd_subsys_add_kv(Opd2515SubsysEntryV1 *e,
     opd_str_copy_z(kv->unit, sizeof(kv->unit), unit ? unit : "");
 }
 
+// Storage: a fault once the Data disk refuses all writes or the driver gave the controller up, a warning after any other error.
+static inline uint8_t opd_ufs_health(uint32_t writesLatched, uint32_t controllerDead, uint64_t errors) {
+    if (writesLatched != 0u || controllerDead != 0u) return OPD_SUBSYS_HEALTH_FAULT;
+    return errors != 0u ? OPD_SUBSYS_HEALTH_WARN : OPD_SUBSYS_HEALTH_OK;
+}
+
 static inline int opd_tsens_is_valid(int32_t deciC) {
     return (deciC > OPD_TSENS_INVALID_DECI_C) && (deciC >= -400) && (deciC <= 1600);
 }
