@@ -85,6 +85,16 @@ class OsChangeTests(unittest.TestCase):
         self.first(toml.replace('default = "macos-stable"', 'default = "macos-next"'))
         self.assertIn("other=1", self.entries()[2]["args"])
 
+    def test_data_reset_is_refused(self) -> None:
+        self.assertEqual(self.first()[0], 0)
+        for toml, image in ((OLD.replace("mine=1", "data-reset=1"), IMAGE), (OLD, IMAGE + " data-reset=2")):
+            status, text = self.first(toml, image=image)
+            self.assertEqual(status, 1)
+            self.assertIn("data-reset", text)
+            self.assertFalse((self.out / "unixnu.toml").exists())
+        self.assertEqual(self.first(OLD.replace("mine=1", "data-reset=1"), "--drop-arg", "data-reset")[0], 0)
+        self.assertNotIn("data-reset", self.entries()[2]["args"])
+
     def test_length_limit(self) -> None:
         fill = 1000 - len("cpus=8 -v vsync=60  new=1 boot-guard-timeout=600")
         self.assertEqual(self.first(OLD.replace("mine=1", "m" * fill))[0], 0)

@@ -9,7 +9,8 @@ What it does:
      `.trustcache`, `.gpuaddon`) from an uncompressed `opd2515-macos-27.3-boot.img`
      (Android Boot Image Header v0), renaming them to `kernel-<slot>.macho*`.
   2. Extracts the exact `args = "..."` kernel command line embedded in the new
-     boot image's `unixnu.toml` and writes `kernel-args.txt`.
+     boot image's `unixnu.toml` and writes `kernel-args.txt`. Refuses first-install
+     Data reset arguments before staging any output.
   3. Generates `Payloads/SHA256SUMS.txt` so you can verify integrity on the tablet
      immediately after copying to `/EFI/UniXNU/Payloads/`.
   4. If `--existing-toml` is provided, writes an updated `unixnu.toml` that modifies
@@ -155,7 +156,17 @@ def extract_from_fat32(
     )
 
 
+def refuse_data_reset(args: str) -> None:
+    """RamBlock discards persistent Data for 1 or 2. XNU also accepts bare keys and other integer spellings, so only an
+    explicit 0 passes."""
+    for token in args.split():
+        if token.partition("=")[0] == "data-reset" and token != "data-reset=0":
+            raise ValueError(f"Refusing {token} during upgrade: it can erase SHNGDATA. "
+                             "Use boot arguments without data-reset.")
+
+
 def parse_xnu_args(toml_text: str) -> str:
+    """Read the embedded command line for ESP staging and OTA payload extraction."""
     in_entry = False
     is_xnu = False
     for line in toml_text.splitlines():
@@ -172,7 +183,13 @@ def parse_xnu_args(toml_text: str) -> str:
         elif in_entry and is_xnu:
             m = re.match(r'^args\s*=\s*"(.*)"\s*$', s)
             if m:
-                return m.group(1)
+                args = m.group(1)
+                # UniXNU payload.py emits plain tokens. Its TOML reader decodes
+                # escapes before boot, so do not validate a different token stream.
+                if any(c in args for c in ('\\', '"', '\0')):
+                    raise ValueError("Expected plain, unescaped XNU boot arguments for upgrade")
+                refuse_data_reset(args)
+                return args
     raise ValueError("Could not find `args = \"...\"` for a `type = \"xnu\"` entry in unixnu.toml")
 
 
@@ -396,6 +413,7 @@ def merge_args(existing: str, image: str, drop: list[str], from_image: list[str]
 
 
 def check_args(args: str) -> None:
+    refuse_data_reset(args)
     if len(args.encode("utf-8")) > MAX_ARGS:
         raise ValueError(f"the boot arguments are {len(args.encode('utf-8'))} bytes long, more than {MAX_ARGS}; "
                          "leave some out with --drop-arg KEY")
@@ -548,8 +566,6 @@ def main() -> int:
         print("  Tip: run `bash scripts/boot_macos.sh --decompress-only` first.", file=sys.stderr)
         return 1
 
-    payloads_out = args.out / "Payloads"
-    payloads_out.mkdir(parents=True, exist_ok=True)
     (args.out / "unixnu.toml").unlink(missing_ok=True)      # none is left when a check below fails
 
     with tempfile.TemporaryDirectory(prefix="opd2515-esp-stage-") as td:
@@ -562,7 +578,14 @@ def main() -> int:
         raw_dir.mkdir()
         print("[2/3] Reading kernel payload bundle and embedded unixnu.toml...")
         embedded_toml = extract_from_fat32(ramdisk_path, raw_dir)
-        new_args = parse_xnu_args(embedded_toml)
+        try:
+            new_args = parse_xnu_args(embedded_toml)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        payloads_out = args.out / "Payloads"
+        payloads_out.mkdir(parents=True, exist_ok=True)
 
         sum_lines = [f"# OPD2515 ESP slot `{args.slot}` payload SHA-256 (source: {args.boot_img.name})"]
         total_bytes = 0
