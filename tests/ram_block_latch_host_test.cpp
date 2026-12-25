@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -18,11 +19,19 @@ enum { kIOReturnSuccess = 0, kIOReturnIOError = 5 };
 enum { kIODirectionIn = 1, kIODirectionOut = 2 };
 struct IOLock {};
 struct IORWLock {};
-static void IOLockLock(IOLock *) {}
-static void IOLockUnlock(IOLock *) {}
-static void IORWLockRead(IORWLock *) {}
-static void IORWLockWrite(IORWLock *) {}
-static void IORWLockUnlock(IORWLock *) {}
+// Run once by the next lock call of that kind: what another thread did while this one waited, or sees once it may run.
+static std::function<void()> gOnRange, gOnFlushRead, gOnLock, gOnUnlock;
+static void runOnce(std::function<void()> &hook) {
+  std::function<void()> h;
+  h.swap(hook);
+  if (h) h();
+}
+static void IOLockLock(IOLock *) { runOnce(gOnLock); }
+static void IOLockUnlock(IOLock *) { runOnce(gOnUnlock); }
+static int gRwHeld;
+static void IORWLockRead(IORWLock *) { runOnce(gOnFlushRead); ++gRwHeld; }
+static void IORWLockWrite(IORWLock *) { ++gRwHeld; }
+static void IORWLockUnlock(IORWLock *) { --gRwHeld; }
 static uint64_t gClock = 0;
 static uint64_t mach_absolute_time() { return ++gClock; }
 static bool PE_parse_boot_argn(const char *, void *, unsigned long) { return false; }
@@ -96,11 +105,13 @@ class NativeRamBlock {
   std::vector<uint8_t *> pages;
   std::vector<uint8_t> bits, dirty, stage;
 
-  uint8_t *takeStage() { return stage.data(); }
+  int stagesHeld = 0, rangesHeld = 0;
+
+  uint8_t *takeStage() { ++stagesHeld; return stage.data(); }
   uint8_t *tryTakeStage() { return nullptr; }
-  void giveStage(uint8_t *) {}
-  void takeRange(uint64_t, uint64_t) {}
-  void giveRange(uint64_t, uint64_t) {}
+  void giveStage(uint8_t *) { --stagesHeld; }
+  void takeRange(uint64_t, uint64_t) { runOnce(gOnRange); ++rangesHeld; }
+  void giveRange(uint64_t, uint64_t) { --rangesHeld; }
   void armFlush() {}
 
 #include "ram_block_members.inc"
@@ -131,6 +142,7 @@ class NativeRamBlock {
     uint64_t done = 0, waited = 0;
     const IOReturn rc = directReadWrite(&b, offset, bytes, &done, &waited);
     if (out) *out = b.data;
+    assert(stagesHeld == 0 && rangesHeld == 0 && gRwHeld == 0);
     return rc;
   }
   IOReturn write(uint64_t offset, uint64_t bytes, uint8_t fill) { return io(kIODirectionOut, offset, bytes, fill); }
@@ -206,6 +218,36 @@ int main() {
     assert(!d.directFailed && native_data_write_latched == 0 && gLog.empty());
     assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess && d.flushStore(false));
   }
-  puts("PASS: ram_block_latch_host_test (write, SYNC, bitmap and old-page read failures: one line, later writes refused, reads work)");
+  for (std::function<void()> *wait : {&gOnRange, &gOnFlushRead}) {
+    // The writes stop while this one waits for its pages or for a flush: it sends nothing, so it cannot be overwritten by the
+    // command that timed out, and it is not reported as done.
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess);
+    const unsigned writes = gWrites;
+    *wait = [&d] { d.directFailed = true; };
+    assert(d.write(0, 4096 * 4, 0x22) == kIOReturnIOError);
+    assert(gWrites == writes && native_data_persist_errors == 0);
+    d.expectRead(0, 4096 * 4, 0x11);
+  }
+  {
+    // Write through: the bitmap block, shared by writes to different pages, is not sent either once the writes stopped.
+    NativeRamBlock d;
+    d.writeBack = false;
+    d.overlay.dirty = nullptr;
+    gOnLock = [&d] { d.directFailed = true; };
+    assert(d.write(0, 4096, 0x11) == kIOReturnIOError && gWrites == 1);
+  }
+  {
+    // A failed bitmap write stops the writes before the next one can get the bitmap lock.
+    NativeRamBlock d;
+    d.writeBack = false;
+    d.overlay.dirty = nullptr;
+    gOnLock = [] { gFailWrite = true; };
+    bool stopped = false;
+    gOnUnlock = [&] { stopped = d.directFailed; };
+    assert(d.write(0, 4096, 0x11) == kIOReturnIOError && gWrites == 2);
+    assert(stopped && gLog.size() == 1 && gLog[0].find("by=write blk=1 cnt=1") != std::string::npos);
+  }
+  puts("PASS: ram_block_latch_host_test (write, SYNC, bitmap and old-page read failures: one line, later writes refused, reads work; a write that waited meanwhile is refused)");
   return 0;
 }

@@ -3133,6 +3133,23 @@ ram_block_patches = [
      '        latchWrites(true, store, t0);\n'),
     ('    if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
      '    if (write) latchWrites(false, store, t0);\n'),
+    # A timed-out write may still run in the device, so a write that waited for its pages must not be sent after it.
+    ('  *waited += mach_absolute_time() - t0;\n',
+     '  *waited += mach_absolute_time() - t0;\n'
+     '  // The writes may have stopped while this one waited. The failed write stops them before it gives its pages back.\n'
+     '  if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) {\n'
+     '    IORWLockUnlock(flushRw);\n'
+     '    giveRange(first, last);\n'
+     '    giveStage(buf);\n'
+     '    return kIOReturnIOError;\n'
+     '  }\n'),
+    # The same for a bitmap block, which writes to different pages share (write through sends it from commitRun).
+    ('      IOLockLock(disk->bitLock);\n'
+     '      const bool ok = disk->overlay.commitRun(store, index, count);\n',
+     '      IOLockLock(disk->bitLock);\n'
+     '      const uint64_t t0 = mach_absolute_time();\n'
+     '      const bool ok = !__atomic_load_n(&disk->directFailed, __ATOMIC_ACQUIRE) && disk->overlay.commitRun(store, index, count);\n'
+     '      if (!ok) disk->latchWrites(false, store, t0);\n'),
 ]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:

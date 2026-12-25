@@ -39,7 +39,7 @@ def cut(text: str, start: str, end: str, keep_end: bool) -> str:
 class RamBlockLatchTests(unittest.TestCase):
     def test_every_entry_uses_the_logged_latch(self) -> None:
         new = "\n".join(b for _, b in ram_block_patches())
-        self.assertEqual(new.count("latchWrites("), 3)  # its definition, the flush and the write path
+        self.assertEqual(new.count("latchWrites("), 4)  # its definition, the flush, the write and the bitmap path
         self.assertNotIn("__atomic_store_n(&directFailed", new)
 
     def test_write_latch_on_the_patched_source(self) -> None:
