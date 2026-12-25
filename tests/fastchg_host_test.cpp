@@ -419,15 +419,105 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(computeBuckThermalLimit(500, true, true).fccUa == 3300000);
     auto b5 = computeBuckThermalLimit(5300, true, true);
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
+}
 
-    // CP-on NTC step-drop filter (live Boot finding: 38.0 -> 30.0 C on CHG_EN=1, 30.0 -> 37.0 C on CHG_EN=0)
-    SvoocTempFilter tf = {};
-    assert(svoocFilterTemp(tf, 3800, false) == 3800 && tf.offset == 0);
-    assert(svoocFilterTemp(tf, 3000, true)  == 3800 && tf.offset == 800); // latches -8 C shift
-    assert(svoocFilterTemp(tf, 3100, true)  == 3900 && tf.offset == 800); // tracks +1 C real warming
-    assert(svoocFilterTemp(tf, 3200, true)  == 4000 && tf.offset == 800); // tracks +2 C real warming
-    assert(svoocFilterTemp(tf, 3700, true)  == 4000 && tf.offset == 300); // partial snap-back reduces offset
-    assert(svoocFilterTemp(tf, 3700, false) == 3700 && tf.offset == 0);   // CP off resets offset
+// Register 0x06 bit 2 = the converter switches (oplus_sc8547.h:126, oplus_hal_sc8547d.c:3342). A read that fails leaves the buffer as it was.
+static void testPumpStopped(void) {
+    const uint8_t runs = 0x04u, stands = 0x00u;
+    PumpLook p = {};
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, true, stands) && pumpStopped(p, true, true, stands));
+    // One look at a pump that has just paused, then the bus fails: the old answer must not count again.
+    p = {};
+    assert(!pumpStopped(p, true, true, stands));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, stands));
+    assert(!pumpStopped(p, true, true, runs) && p.still == 0u && p.unread == 0u);
+    // Failed looks do not hide one that has stopped.
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, false, stands) && !pumpStopped(p, true, true, stands) &&
+           !pumpStopped(p, true, false, stands) && pumpStopped(p, true, true, stands));
+    // It ran when it answered last and does not answer any more.
+    p = {};
+    assert(!pumpStopped(p, true, true, runs));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, runs));
+    assert(pumpStopped(p, true, false, runs));
+    // Before it runs nothing is counted.
+    p = {};
+    for (int i = 0; i < 20; ++i) assert(!pumpStopped(p, false, (i & 1) != 0, stands));
+    assert(p.still == 0u && p.unread == 0u);
+}
+
+static void testUnderCurrent(void) {
+    assert(ucpReg05(kScDtIbusOcpMaster, false) == 0xafu && ucpReg05(0xafu, true) == kScDtIbusOcpMaster);
+    assert(ucpReg08(0xe5u, false) == 0x05u && ucpReg08(0x05u, true) == 0xe5u);
+    assert(!ucpDue(false, 600u) && ucpDue(false, 601u) && !ucpDue(true, 3000u));
+}
+
+static void testDirectOver(void) {
+    assert(kPpsMaxIbatMa == 0x2c88);                   // "oplus,pps_ibat_over_third" of the live device tree
+    // An adapter that keeps 4 A although told 2.
+    DirectOver o = {};
+    unsigned n = 0u;
+    while (directOverStep(o, 4000u, 2000u, 7000, kPpsMaxIbatMa, 250u) == kOverNone) assert(++n < 100u);
+    assert(n == 31u);                                  // the 32nd quarter of a second
+    // The current comes down after a lower target: no reason to end.
+    o = {};
+    for (unsigned i = 0u; i < 400u; ++i) assert(directOverStep(o, i < 20u ? 4800u - i * 200u : 1100u, 1000u, 2000, kPpsMaxIbatMa, 250u) == kOverNone);
+    // Battery current: eight seconds in a row, one good look in between starts anew.
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 4000u, 4000u, kPpsMaxIbatMa + 1, kPpsMaxIbatMa, 1000u) == kOverNone);
+    assert(directOverStep(o, 4000u, 4000u, kPpsMaxIbatMa + 1, kPpsMaxIbatMa, 1000u) == kOverBattery);
+    o = {};
+    for (n = 0u; n < 100u; ++n) assert(directOverStep(o, 4000u, 4000u, n % 8u == 7u ? 11400 : 11500, kPpsMaxIbatMa, 1000u) == kOverNone);
+    // It empties while it should charge; without a target the input current does not matter.
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 9000u, 0u, -3100, kSvoocMaxIbatMa, 5000u) == kOverNone);
+    assert(directOverStep(o, 9000u, 0u, -3100, kSvoocMaxIbatMa, 5000u) == kOverBattery && o.busMs == 0u);
+}
+
+// Four settings under way at once, answered in another order: each answer reaches only who has asked.
+static void testSetAnswers(void) {
+    const uint32_t order[] = { kPropFvMv, kPropIclOrSusp, kPropCpWorkStart, kPropFixedPdMv };
+    for (const uint32_t waiting : order) {
+        unsigned hits = 0u;
+        for (const uint32_t prop : order) if (setAnswerFor(waiting, prop, true)) { hits++; assert(prop == waiting); }
+        assert(hits == 1u);
+    }
+    assert(!setAnswerFor(kNoSetProp, kPropFixedPdMv, false) && !setAnswerFor(kNoSetProp, 0u, false));
+    assert(setAnswerFor(kPropFixedPdMv, 0u, false) && !setAnswerFor(kPropFixedPdMv, 0u, true));
+    assert(isComputerPort(true, kChgTypePdSdp) && isComputerPort(true, 1u) && isComputerPort(true, 3u));
+    assert(!isComputerPort(false, kChgTypePdSdp) && !isComputerPort(true, 0u) && !isComputerPort(true, 2u) && !isComputerPort(true, 6u));
+}
+
+static void testQuiet(void) {
+    Quiet q = {};
+    uint64_t now = 100000u;
+    uint32_t beat = 7u;
+    assert(!quietTooLong(q, true, beat, now));
+    for (int i = 0; i < 18; ++i) assert(!quietTooLong(q, true, beat, now += 500u));   // 9 s
+    assert(!quietTooLong(q, true, ++beat, now += 500u) && q.most == 9000u);
+    for (int i = 0; i < 19; ++i) assert(!quietTooLong(q, true, beat, now += 500u));
+    assert(quietTooLong(q, true, beat, now += 500u));
+    // Without anything held nobody is watched, and a clock that jumps is no silence.
+    q = {};
+    for (int i = 0; i < 100; ++i) assert(!quietTooLong(q, false, beat, now += 1000u));
+    assert(!quietTooLong(q, true, beat, now += 1000u) && !quietTooLong(q, true, beat, now += 3600000u) && q.ms == kQuietLookMs);
+}
+
+static void testHandBack(void) {
+    HandBack h = {};
+    assert(handBackStep(h, 9000, 1u, 5000u) == kHandBackNone);
+    // Nothing raised: the input comes back in the next look, whatever the voltage says.
+    h.due = true;
+    assert(handBackStep(h, 9000, 4000u, 5000u) == kHandBackTell && handBackStep(h, 9000, 4000u, 5500u) == kHandBackInput);
+    assert(handBackStep(h, 0, 0u, 6000u) == kHandBackInput && h.due && handBackStep(h, 0, 0u, 6500u) == kHandBackInput && !h.due);
+    // Raised: only a reading from after the request counts.
+    h.due = h.raised = true;
+    assert(handBackStep(h, 5000, 4900u, 5000u) == kHandBackTell && handBackStep(h, 5000, 4900u, 5500u) == kHandBackWait);
+    assert(handBackStep(h, 9000, 5900u, 6000u) == kHandBackWait && handBackStep(h, 5010, 6400u, 6500u) == kHandBackInput);
+    h = {};
+    // It never comes down: the input returns all the same.
+    h.due = h.raised = true;
+    assert(handBackStep(h, 9000, 0u, 5000u) == kHandBackTell && handBackStep(h, 9000, 6900u, 6999u) == kHandBackWait &&
+           handBackStep(h, 9000, 6900u, 7000u) == kHandBackInput);
 }
 
 static void testUsbPdAndPpsPolicy(void) {
@@ -751,6 +841,12 @@ static void testWorkerHandover() {
 int main(void) {
     testPdHostIcl();
     testBuckLimits();
+    testPumpStopped();
+    testUnderCurrent();
+    testDirectOver();
+    testSetAnswers();
+    testQuiet();
+    testHandBack();
     testHostIclDrop();
     testWorkerHandover();
     testSoccpFramingAndPdo();

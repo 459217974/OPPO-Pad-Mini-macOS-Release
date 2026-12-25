@@ -7,6 +7,11 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+namespace opd2515_watch { struct BatterySample; }
+extern "C" void opd2515_battery_get_sample(opd2515_watch::BatterySample *out);
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -18,6 +23,16 @@ int opd2515_fastchg_handle_s6_cmd(const char *arg);
 
 // Synchronous emergency restore called on reboot/shutdown/panic.
 void opd2515_fastchg_emergency_restore(void);
+
+// 1: the system goes to sleep. Ends a charging session, waits for that up to 5 s, and none begins any more. 0 when all is at rest, -1 when not.
+// 0: the sleep is over. In a dark wake none begins either.
+int opd2515_fastchg_sleep(int on);
+
+// Called by the battery driver's loop. Not 0: the charging thread hangs with the charger's input off, and from now on it does nothing any more;
+// 2: it had also asked a PD charger for more than 5 V. Always 0 unless kern.opd2515.charge_rescue is 1.
+uint32_t opd2515_fastchg_watch(void);
+uint32_t opd2515_fastchg_rescue_get(void);
+void opd2515_fastchg_rescue_set(uint32_t on);
 
 // The battery driver lowered or restored the voltage limit, or ended charging (stop: 1 full, 2 over-voltage). Goes to the log.
 void opd2515_fastchg_log_charge_end(uint32_t stop, int32_t loweredMv, int32_t fvMv, int32_t vbatMv, int32_t ibatMa,
@@ -33,6 +48,8 @@ int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1);
 // Bridge hooks exposed by Opd2515Battery.cpp (SOCCP PMIC_RTR_SOCCP_APPS).
 int  opd2515_battery_soccp_get_ro(uint32_t prop);
 int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);
+// The next answer to a setting of `prop` counts in outSetSeq below, no other one. Returns that count as it is now.
+uint32_t opd2515_battery_expect_set(uint32_t prop);
 int  opd2515_battery_req_pdo_ro(void);
 int  opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes);
 void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
@@ -45,6 +62,9 @@ int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
 uint32_t opd2515_battery_get_chg_limit_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
+// While on, everything a session goes by is read every 500 ms instead of every 5 s.
+void opd2515_battery_set_fast_poll(uint32_t on);
+void opd2515_battery_set_pumps(uint32_t on);
 
 #ifdef __cplusplus
 }

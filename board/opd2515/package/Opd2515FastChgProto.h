@@ -111,6 +111,11 @@ static inline bool isConfirmedWallCharger(bool prop7Valid, uint32_t chgType) {
     return !isUsbDataHostType(chgType) && chgType <= 14u;
 }
 
+// A computer for sure: it is asked for nothing that a wall charger is asked for.
+static inline bool isComputerPort(bool prop7Valid, uint32_t chgType) {
+    return prop7Valid && chgType != 0u && isUsbDataHostType(chgType);
+}
+
 static inline bool isValidFixedPdMv(uint32_t mv) {
     return mv == 5000u || mv == 9000u || mv == 12000u;
 }
@@ -156,6 +161,14 @@ static inline void buildSoccpPropSetPkt(uint8_t out[24], uint32_t prop, int32_t 
     putLe32(out + 12, 0u); // battery_id
     putLe32(out + 16, prop);
     putLe32(out + 20, static_cast<uint32_t>(val));
+}
+
+// The answer to a setting names its property (battery_charger_resp_msg, oplus_hal_adsp.c:3095). The settings of the battery driver and
+// of the charging thread cross, so the thread names the one it waits for. A short answer (prop 0) names nothing: it is the thread's
+// unless the battery driver waits for one of its own.
+constexpr uint32_t kNoSetProp = 0xffffffffu;
+static inline bool setAnswerFor(uint32_t waiting, uint32_t prop, bool driverWaits) {
+    return waiting != kNoSetProp && (prop != 0u ? prop == waiting : !driverWaits);
 }
 
 static inline void buildPpsReadBufReqPkt(uint8_t out[16]) {
@@ -334,6 +347,26 @@ static inline uint32_t decodeSc8547Faults(uint8_t r06, uint8_t r09, uint8_t r0d,
     if (r0f & 0x10u) f |= kScFaultVbusOvp;
     if (r0f & 0x08u) f |= kScFaultIbusOcp;
     return f;
+}
+
+// Under-current protection of the master pump: it stops by itself when the current ends, so that the battery does not push it back into
+// the cable. Off only while a session starts, on again above 600 mA with the longest start time, 81.92 s (oplus_ap_voocphy.c:1809-1811,
+// oplus_chg_ufcs.c:4511 and 4528-4531; bits: oplus_hal_sc8547d.c:3287-3322).
+constexpr uint32_t kUcpFromMa = 600u;
+static inline bool ucpDue(bool on, uint32_t ibusMa) { return !on && ibusMa > kUcpFromMa; }
+static inline uint8_t ucpReg05(uint8_t r05, bool on) { return static_cast<uint8_t>(on ? r05 & 0x7fu : r05 | 0x80u); }
+static inline uint8_t ucpReg08(uint8_t r08, bool on) { return static_cast<uint8_t>((r08 & 0x1fu) | (on ? 0xe0u : 0u)); }
+
+// Has the pump stopped by itself? Bit 2 of register 0x06: it switches. Three looks that say no. A look that failed says neither yes nor
+// no; after five of those in a row, a second and more, the pump has stopped as well: its watchdog is fed by the same reads.
+struct PumpLook { uint8_t still, unread; };
+constexpr uint8_t kPumpStillLooks = 3u, kPumpUnreadLooks = 5u;
+static inline bool pumpStopped(PumpLook &p, bool running, bool read, uint8_t r06) {
+    if (!running) { p = {}; return false; }
+    if (!read) return ++p.unread >= kPumpUnreadLooks;
+    p.unread = 0u;
+    p.still = ((r06 >> 2) & 1u) != 0u ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(p.still + 1u);
+    return p.still >= kPumpStillLooks;
 }
 
 // Returns WDT code (0..5) for REG 0x09 bits[2:0], or -1 if > 30000 ms.
@@ -880,39 +913,6 @@ constexpr uint32_t kSafeMinVbatMv            = 3200u;
 constexpr uint32_t kSafeMaxVbatMv            = 4560u;
 constexpr uint32_t kSafeMaxSocPct            = 90u;
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
-
-// Compensates for the live-observed SOCCP BATTMGR NTC step drop (38.0 -> 30.0 C, -8 C) while
-// external SC8547D charge pumps are actively switching. A real 8152 mAh cell cannot cool by
-// >= 3.0 C in a single poll while charging; track raw + latched offset and reset when CP stops
-// or raw jumps back up.
-struct SvoocTempFilter {
-    int32_t lastRaw;
-    int32_t offset;
-    bool    hasLast;
-};
-
-static inline int32_t svoocFilterTemp(SvoocTempFilter &f, int32_t rawCentiC, bool cpActive) {
-    if (!cpActive) {
-        f.offset = 0;
-        f.lastRaw = rawCentiC;
-        f.hasLast = true;
-        return rawCentiC;
-    }
-    if (!f.hasLast) {
-        f.lastRaw = rawCentiC;
-        f.offset = 0;
-        f.hasLast = true;
-        return rawCentiC;
-    }
-    const int32_t delta = rawCentiC - f.lastRaw;
-    if (delta <= -300) {
-        f.offset += -delta;
-    } else if (delta >= 300 && f.offset > 0) {
-        f.offset = (delta >= f.offset) ? 0 : (f.offset - delta);
-    }
-    f.lastRaw = rawCentiC;
-    return rawCentiC + f.offset;
-}
 
 enum SafetyReject : uint8_t {
     kSafeOk = 0,
@@ -1529,6 +1529,77 @@ static inline void ppsRegStep(uint32_t curReqMv, uint32_t totalIbusMa, uint32_t 
 
     if (outNewReqMv) *outNewReqMv = nextMv;
     if (outNewReqMa) *outNewReqMa = nextMa;
+}
+
+// ---- Too much current ----
+// The PPS regulator takes an answer for granted; an adapter that does not follow keeps its current. The limits for the battery current are
+// the stock ones: "oplus,pps_ibat_over_third" 11400 mA, and 13600 mA for the maker's own charger, looked at once
+// a second, eight times in a row (oplus_chg_ufcs.c:4521, 4547-4560). A battery that is emptied by 3 A while it should charge: the same (4565).
+constexpr int32_t  kPpsMaxIbatMa       = 11400;
+constexpr int32_t  kSvoocMaxIbatMa     = 13600;
+constexpr int32_t  kDirectMinIbatMa    = -3000;
+constexpr uint32_t kDirectOverMs       = 8000u;
+constexpr uint32_t kDirectOverMarginMa = 500u;
+
+struct DirectOver { uint32_t busMs, battMs; };
+enum DirectOverWhat : uint8_t { kOverNone = 0, kOverBus, kOverBattery };
+
+// targetMa 0: the adapter sets the input current, only the battery's is looked at.
+static inline DirectOverWhat directOverStep(DirectOver &o, uint32_t ibusMa, uint32_t targetMa, int32_t ibatMa, int32_t maxIbatMa, uint32_t dtMs) {
+    if (dtMs > 1000u) dtMs = 1000u;       // one look counts for a second at most
+    o.busMs  = targetMa != 0u && ibusMa > targetMa + kDirectOverMarginMa ? o.busMs + dtMs : 0u;
+    o.battMs = ibatMa > maxIbatMa || ibatMa < kDirectMinIbatMa ? o.battMs + dtMs : 0u;
+    return o.battMs >= kDirectOverMs ? kOverBattery : o.busMs >= kDirectOverMs ? kOverBus : kOverNone;
+}
+
+// ---- Does the charging thread still live? ----
+// It takes the charger's input away for a session and gives it back. The battery driver's loop counts how long the thread has shown no sign
+// of life meanwhile. A look counts two seconds at most: a clock that has jumped over a sleep is no silence.
+constexpr uint32_t kQuietMs = 10000u, kQuietLookMs = 2000u;
+struct Quiet {
+    uint64_t lookAt;
+    uint32_t beat, ms;
+    uint32_t most;         // the longest silence so far
+    bool     on;
+};
+// watch: only now it matters. True after ten seconds, and again after every further ten.
+static inline bool quietTooLong(Quiet &q, bool watch, uint32_t beat, uint64_t now) {
+    const uint64_t gap = now - q.lookAt;
+    const bool begins = watch && !q.on;
+    q.lookAt = now;
+    q.on = watch;
+    if (!watch || begins || beat != q.beat) {
+        q.beat = beat;
+        q.ms = 0u;
+        return false;
+    }
+    q.ms += gap < kQuietLookMs ? static_cast<uint32_t>(gap) : kQuietLookMs;
+    if (q.ms > q.most) q.most = q.ms;
+    if (q.ms < kQuietMs) return false;
+    q.ms = 0u;
+    return true;
+}
+
+// The charger of a thread that hangs, put in order by the battery driver: the firmware hears that the pumps are over (their own watchdog has
+// stopped them), a raised PD voltage goes back to 5 V, and the input returns last, once VBUS is seen below 6 V or after two seconds.
+constexpr int32_t  kHandBackLowMv  = 6000;
+constexpr uint32_t kHandBackWaitMs = 2000u;
+struct HandBack {
+    bool     due;
+    bool     raised;       // the thread has asked for more than 5 V
+    uint8_t  inputs;       // the input is given back in three looks in a row: a message can be lost
+    uint64_t toldAt;       // 0 = not yet
+};
+enum HandBackStep : uint8_t { kHandBackNone = 0, kHandBackTell, kHandBackWait, kHandBackInput };
+static inline HandBackStep handBackStep(HandBack &h, int32_t vbusMv, uint64_t vbusAt, uint64_t now) {
+    if (!h.due) return kHandBackNone;
+    if (h.toldAt == 0u) {
+        h.toldAt = now != 0u ? now : 1u;
+        return kHandBackTell;
+    }
+    if (h.inputs == 0u && h.raised && now - h.toldAt < kHandBackWaitMs && !(vbusAt > h.toldAt && vbusMv < kHandBackLowMv)) return kHandBackWait;
+    if (++h.inputs >= 3u) h = {};
+    return kHandBackInput;
 }
 
 } // namespace opd2515_fastchg

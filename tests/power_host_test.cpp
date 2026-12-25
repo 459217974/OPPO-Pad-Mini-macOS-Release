@@ -1078,6 +1078,47 @@ static void testPoll() {
     assert(!b.scanning && !b.req.ms && b.cursor == 14);
 }
 
+// While a session goes by the battery's values, only those are asked for, all of them in every tenth round, and none of that in a sleep.
+static void testPollFast() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    const auto round = [&] {                 // which values a round asks for; each question runs into its timeout
+        uint32_t asked = 0u;
+        for (unsigned i = 0u; b.inFlight && i < 20u; ++i) {
+            asked |= 1u << b.cursor;
+            b.clockMs += b.req.ms;
+            b.handleTimeout();
+        }
+        assert(b.cursor == kPollCount && !b.inFlight);
+        return asked;
+    };
+    assert(round() == kPollAll);
+    b.beginCycle();
+    assert(round() == kPollAll);
+    b.fastPoll = 1u;
+    for (unsigned i = 1u; i <= 20u; ++i) {
+        b.beginCycle();
+        assert(round() == (i % kFastFullEvery == 0u ? kPollAll : kPollFast));
+    }
+    b.beginCycle();
+    b.asleep = 1u;                           // in the middle of a short round
+    assert(round() == ((1u << 2) | (1u << kPollOnline)));
+    b.beginCycle();
+    assert(round() == (1u << kPollOnline));
+    b.asleep = 0u;
+    b.fastPoll = 0u;
+    b.beginCycle();
+    assert(round() == kPollAll);
+    // The channel goes down: no value counts as read any more.
+    for (uint64_t &at : b.seenMs) at = 5u;
+    b.oemTempValid = 1u;
+    b.watchTempOk = true;
+    b.setChannelUp(false);
+    for (const uint64_t at : b.seenMs) assert(at == 0u);
+    assert(b.oemTempValid == 0u && !b.watchTempOk);
+}
+
 // While the system sleeps a notification causes one question ("is a charger connected"), whatever goes wrong with it.
 static void testPollAsleep() {
     Opd2515Battery b{};
@@ -1495,6 +1536,7 @@ static void testGovTicks() {
 
 int main() {
     battery_test::testPoll();
+    battery_test::testPollFast();
     battery_test::testPollAsleep();
     battery_test::testPollAsleepBattery();
     ScmiPerfLevel opp[4] = {};
