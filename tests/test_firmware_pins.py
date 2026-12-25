@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import io
 import re
 import shutil
@@ -83,6 +84,9 @@ class FirmwarePinsTests(unittest.TestCase):
         # Once the daemon has both files locally, prefer the colocated helper.
         daemon_helper = daemon_dir / helper.name
         shutil.copyfile(helper, daemon_helper)
+        # PathFinder cached the directory while it was empty. A copy within the same mtime tick
+        # does not invalidate that cache, so the new file would not be found.
+        importlib.invalidate_caches()
         with patch.object(sys, "path", []):
             ota_local_build._add_firmware_pins_search_path(daemon_dir, app_ota_dir)
             spec = PathFinder.find_spec("firmware_pins")
