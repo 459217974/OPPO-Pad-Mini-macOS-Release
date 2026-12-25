@@ -1160,6 +1160,7 @@ inline uint32_t buildWmiPdevSetAntennaModeCmd(uint8_t out[0x0c], uint32_t pdevId
 // comes. No command takes the setting back: it lasts as long as the vdev.
 constexpr uint32_t kSaQueryRetryMs = 200u;
 constexpr uint32_t kSaQueryRetries = 5u;
+constexpr uint32_t kSaQueryResendMs = 5000u; // after a failed send: with a full ring each try holds the worker thread for 200 ms
 inline uint32_t buildWmiPmfSetSaQueryCmd(uint8_t out[0x10], uint32_t vdevId, uint32_t retryMs, uint32_t retries) {
     wrLe32(out + 0x00u, makeTlvHdr(kTlvPmfSetSaQueryFixed, 0x0cu)); // 0x01b6000c
     wrLe32(out + 0x04u, vdevId);

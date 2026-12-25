@@ -504,7 +504,8 @@ struct WifiCtrlState {
     GroupKeyRetry     groupKeys;
     QuietWatch        quietWatch;
     volatile bool     saQueryOn = false;   // `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see wifiQuietTick()
-    bool              saQuerySent = false; // it was told so on this connection
+    bool              saQuerySent = false; // the command for it went out on this connection
+    uint64_t          saQueryNextMs = 0u;  // not sent again before this, after a send that failed
     uint32_t          quietCount = 0u;     // silences found
     uint32_t          saQueryLost = 0u;    // connections ended because the AP did not answer the firmware
     volatile uint32_t pendLinkTest = 0u;  // `s6 wifi link`: 1 = ask the AP, 2 = ask an address that no AP has
@@ -6725,12 +6726,13 @@ void wifiQuietTick(uint64_t nowMs) {
                              static_cast<uint32_t>(gWifi.quietWatch.quietMs), t.sent() - gWifi.quietWatch.from, wifiStaTxPending(),
                              static_cast<int>(gWifi.connRssiDbm), gWifi.awdlEnabled ? 1u : 0u, gWifi.quietCount);
     }
-    if (!up || asleep || gWifi.saQuerySent || !gWifi.connPmf || !gWifi.wpa2.hasIgtk ||
+    if (!up || asleep || gWifi.saQuerySent || nowMs < gWifi.saQueryNextMs || !gWifi.connPmf || !gWifi.wpa2.hasIgtk ||
         !__atomic_load_n(&gWifi.saQueryOn, __ATOMIC_ACQUIRE)) return;
-    gWifi.saQuerySent = true;
     uint8_t buf[0x10];
     const uint32_t len = buildWmiPmfSetSaQueryCmd(buf, 0u, kSaQueryRetryMs, kSaQueryRetries);
-    sm8845_usbcon_printf("[wifi] SA Query by the firmware -> %u\r\n", wmiSendCmd(kWmiCmdPmfSetSaQuery, buf, len) ? 1u : 0u);
+    gWifi.saQuerySent = wmiSendCmd(kWmiCmdPmfSetSaQuery, buf, len);
+    gWifi.saQueryNextMs = gWifi.saQuerySent ? 0u : nowMs + kSaQueryResendMs;
+    sm8845_usbcon_printf("[wifi] SA Query by the firmware -> %u\r\n", gWifi.saQuerySent ? 1u : 0u);
 }
 
 void wifiWorkerLoop(void *, wait_result_t) {
