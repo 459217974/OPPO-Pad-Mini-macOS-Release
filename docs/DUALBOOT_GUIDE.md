@@ -4,7 +4,7 @@
 - **平时按电源键直接启动默认系统**（自动记住你上次选择的 Android 或 macOS）；
 - **0 按键一键切回 Android（`0x3e`）**：即便将 `macOS 27.3` 设为 BDS 默认启动项，在 macOS 桌面点 `OPDTouchControl`「重启到原厂 Android」或执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口 `reboot android`，也能 0 按键一次性直启原厂 Android（不改写默认项，下次重启仍自动回 macOS）；
 - **开机按住「音量上键」1 秒**弹出 SuperFb 引导菜单，自由切换 **`macOS 27.3`** 与 **`Normal Boot`（原厂 Android）**；
-- **内置双内核保底槽位（`Stable` + `Next / Canary`）与双槽 Boot Guard 自动回退**：UniXNU 竖屏菜单内置 `[ui] scale = 4` 一屏完整显示全部选项；启用 `[boot] fallback = "macos-stable"` + `max_failures = 2` 后，`next` 槽位若在 `WindowServer` 就绪前连续启动失败，会自动回退 `Stable` 槽位，永不失联（已部署双系统的用户升级请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
+- **内置双内核保底槽位（`Stable` + `Next / Canary`）与双槽 Boot Guard 自动回退**：UniXNU 竖屏菜单内置 `[ui] scale = 4` 一屏完整显示全部选项；启用 `[boot] fallback = "macos-stable"` + `max_failures = 2` 后，`next` 槽位若在 `WindowServer` 就绪前、或开机 180 秒内连续启动失败，会自动回退 `Stable` 槽位，永不失联（已部署双系统的用户升级请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
 - **零破坏原厂系统**：全程 **0 字节改写** `boot_a`、`abl_*`、`xbl_*`、`sde88`（`efisp`）与 Android `userdata`！
 
 ---
@@ -133,7 +133,7 @@ macOS 27.3:UniXNU.efi
   - **0 按键一键直进 GBL Fastboot（`0x3d`）**：点击 `OPDTouchControl` **「GBL Fastboot」**（或 `sysctl -w kern.opd2515_reboot_gbl=1` / 串口 `reboot gbl`），写入 `0x3d`（`0x7a`）约 7 秒免按键直进 `FASTBOOT MODE`。
 - **双槽 Boot Guard 失败自动回退 `stable`**：
   - `unixnu.toml` `[boot]` 支持 `fallback = "macos-stable"` 与 `max_failures = 2`（已默认写入 `unixnu.toml.template`）；
-  - 当将 `default = "macos-next"` 作为金丝雀槽位试飞时，`UniXNU.efi` 会通过 PMK8550 `sdam@7100@0xb8..0xbb`（带魔数 `0x47` + 校验和 + 异物字节拒写保护）标记 `pending=1`；macOS 内核内置 `WindowServer` 稳定启动看门狗（默认超时 `120 s`，可通过启动参数 `boot-guard-timeout=<30..600>` 调整或 `0` 关闭主动复位），确认 `WindowServer` 稳定运行后自动清零 `pending`；若连续失败达 `max_failures` 次，`UniXNU.efi` 会自动切换默认启动项回 `macos-stable` 并在菜单页脚提示；
+  - 当将 `default = "macos-next"` 作为金丝雀槽位试飞时，`UniXNU.efi` 会通过 PMK8550 `sdam@7100@0xb8..0xbb`（带魔数 `0x47` + 校验和 + 异物字节拒写保护）标记 `pending=1`；macOS 内核内置 `WindowServer` 稳定启动看门狗（默认超时 `120 s`，可通过启动参数 `boot-guard-timeout=<30..600>` 调整或 `0` 关闭主动复位），确认 `WindowServer` 稳定运行、并且开机满 180 秒（不含睡眠时间）后自动清零 `pending`（满 180 秒之前正常重启、关机，或在桌面正常时用 `reboot_gbl` / 串口命令重启、切换系统，也算启动成功；此期间内核崩溃、卡死或黑屏后被强制重启则算失败）；若连续失败达 `max_failures` 次，`UniXNU.efi` 会自动切换默认启动项回 `macos-stable` 并在菜单页脚提示；
   - 日常可通过 `sysctl kern.opd2515.boot_guard` 或串口 `bootguard status` 查看当前状态（RAMDisk 联机 `fastboot boot` 启动会自动旁路，不干扰开发调试）。
 - **联机开发不冲突**：已内置 RAMDisk 优先补丁——连接电脑执行 `fastboot boot` 时，会自动优先启动内存镜像，不影响磁盘上的 `p17 unixnu_esp`。
 

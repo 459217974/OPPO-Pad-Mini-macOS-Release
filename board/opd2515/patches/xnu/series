@@ -48,3 +48,4 @@
 0051-opd2515-simulator-runtime.patch
 0055-opd2515-no-scaled-gear-images.patch
 0056-opd2515-no-vm-parameter-validation-test.patch
+0057-opd2515-tell-boot-guard-before-restart.patch
