@@ -87,6 +87,14 @@ struct PanelCoreSwiftTest {
         check(!opdTouchUnlockInstalled(status: nil), "no service")
         check(!opdTouchUnlockInstalled(status: ["ok": true, "pluginInstalled": false]), "service without the plugin")
 
+        check(opdPasswordSyncHint(pin: false, pattern: false) == nil, "only the password is asked for")
+        for pin in [true, false] {
+            let hint = opdPasswordSyncHint(pin: pin, pattern: true) ?? ""
+            check(hint.contains("画一遍现在使用的手势") && hint.contains("改手势"), "the pattern has to be drawn again")
+            check(hint.contains("PIN") == pin, "the PIN is only mentioned when there is one")
+        }
+        check(opdPasswordSyncHint(pin: true, pattern: false)?.contains("手势") == false, "no pattern set")
+
         check(opdPasswordSyncText(autoLogin: true, vault: false) == "已更新自动登录", "no PIN set")
         check(opdPasswordSyncText(autoLogin: false, vault: true).contains("自动登录未打开"), "automatic login is off")
         check(opdPasswordSyncText(autoLogin: false, vault: false).contains("无需更新"), "nothing to update")

@@ -94,6 +94,21 @@ func opdUnlockAccount(reported: String?, vaultPresent: Bool, exists: (String) ->
     return reported
 }
 
+/// What the user has to enter besides the new login password. The stored PIN and pattern open the old password, so each
+/// has to be entered once more to be stored with the new one. nil when neither is in use.
+func opdPasswordSyncHint(pin: Bool, pattern: Bool) -> String? {
+    switch (pin, pattern) {
+    case (true, true):
+        return "PIN 和手势里存的还是旧密码，都要重新录入一次：输入现在使用的 PIN，再画一遍现在使用的手势。忘记了就点「改 PIN」或「改手势」重新设置。"
+    case (false, true):
+        return "手势里存的还是旧密码，需要重录一次：请画一遍现在使用的手势。忘记了就点「改手势」重新设置。"
+    case (true, false):
+        return "PIN 里存的还是旧密码，需要重新输入一次现在使用的 PIN。忘记了就点「改 PIN」重新设置。"
+    case (false, false):
+        return nil
+    }
+}
+
 func opdPasswordSyncText(autoLogin: Bool, vault: Bool) -> String {
     switch (autoLogin, vault) {
     case (true, true): return "已更新自动登录和触控解锁"
