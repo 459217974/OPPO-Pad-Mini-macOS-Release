@@ -271,6 +271,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t asleep = 0, onlineSeq = 0;
     uint32_t validMask = 0;
     uint64_t seenMs[kPollCount + 1u] = {}; // when each value was last read since the channel came up, 0 = never; the last one: property 67
+    uint64_t readAt[kPollCount + 1u] = {}; // the same by the clock that runs on in sleep: how old a value is
     volatile uint32_t oemTempValid = 0;
     bool watchTempOk = false;
     volatile uint32_t fastPoll = 0;
@@ -656,6 +657,7 @@ struct Opd2515Battery : BatteryPollFixture {
             opd2515_aux::chargeSwitchChannelDown(chgSw);
             opd2515_charge::inputForgotten(input);
             publishInput();
+            memset(readAt, 0, sizeof(readAt));
             memset(seenMs, 0, sizeof(seenMs)); // what was read before says nothing about a firmware that has started again
             __atomic_store_n(&oemTempValid, 0u, __ATOMIC_RELEASE);
             watchTempOk = false;
@@ -955,6 +957,7 @@ struct Opd2515Battery : BatteryPollFixture {
                 __atomic_store_n(&oemTempCentiC, val, __ATOMIC_RELEASE);
                 __atomic_store_n(&oemTempValid, val > -2000 && val < 8000 ? 1u : 0u, __ATOMIC_RELEASE);
                 seenMs[kPollCount] = nowMs();
+                readAt[kPollCount] = sleepClockMs();
                 watchTemp();
             }
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
@@ -1039,6 +1042,7 @@ struct Opd2515Battery : BatteryPollFixture {
             vals[cursor] = val;
             validMask |= (1u << cursor);
             seenMs[cursor] = nowMs();
+            readAt[cursor] = sleepClockMs();
             if (cursor == 5u) watchTemp();
         } else {
             rxErr++;
@@ -1346,11 +1350,9 @@ public:
     // For the charging thread: how old each value is, and the temperature with the pumps' step added back.
     void getSample(opd2515_watch::BatterySample *out) const {
         using namespace opd2515_watch;
-        const uint64_t now = nowMs();
-        const auto age = [&](unsigned i) -> uint32_t {
-            const uint64_t at = seenMs[i];
-            return at == 0u ? kNever : now <= at ? 0u : now - at < kNever ? static_cast<uint32_t>(now - at) : kNever - 1u;
-        };
+        const bool real = guards();   // a value read before a sleep is as old as the sleep was long
+        const uint64_t now = real ? sleepClockMs() : nowMs();
+        const auto age = [&](unsigned i) { return sampleAge(real ? readAt[i] : seenMs[i], now); };
         *out = {};
         out->up = wasUp;
         out->tempOk = watchTempOk;

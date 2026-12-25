@@ -66,7 +66,7 @@ sudo sysctl -w kern.opd2515.charge_rescue=1    # 快充线程 10 秒没有动静
 sudo sysctl -w kern.opd2515.charge_guards=0    # 关掉充电的核对（1 默认）。打开时：充电泵停机后读回确认，没确认就留着泵自己的 1 秒看门狗并等它停泵；
                                                # 固件确认输入已关才启动泵，5 秒没确认就结束这次快充；batt suspend 恢复时，-1 得到确认才算恢复，否则每 1–2 秒重发；
                                                # SuperVOOC 里主泵的故障标志不论在哪一步读到都结束快充，200 ms 收不到充电头的帧就停泵，不存在的命令不回答；
-                                               # 快充限温取默认档和当前性能档中更严的一个
+                                               # 快充限温取默认档和当前性能档中更严的一个；电池读数的年龄把睡眠时间算进去
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
