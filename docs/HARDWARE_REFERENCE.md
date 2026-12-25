@@ -48,6 +48,8 @@ sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不
                                                # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
+sudo sysctl -w kern.opd2515.bt_le_reset=1      # 蓝牙芯片拒绝全部旧式低功耗命令时复位蓝牙（0 只计数，默认），10 分钟内最多 3 次；启动参数 bt_le_reset=1
+                                               # 计数在串口 bt status 的 leRefused(hits=)；复位时已连接的蓝牙设备会断开一次
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
