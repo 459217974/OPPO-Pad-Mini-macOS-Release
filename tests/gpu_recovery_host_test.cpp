@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 using namespace opd2515_gpu_recovery;
@@ -399,6 +400,57 @@ static void testGiveUp() {
     CHECK(kInjectLost < kInjectCount && !injectHere(kInjectLost, true) && !injectHere(kInjectLost, false));
 }
 
+static void testPowerDown() {
+    PowerDown p = {};
+    CHECK(!p.wanted());
+    p.ask();
+    CHECK(p.wanted() && !(p.seen() & kPowerIsOff));
+    p.off();
+    CHECK((p.seen() & kPowerIsOff) && !p.mayWake() && (p.seen() & kPowerIsOff));
+    p.back();
+    p.ask();                                                    // the next sleep, before the thread looked
+    CHECK(!p.mayWake() && (p.seen() & kPowerIsOff));            // it is off for that one
+    p.back();
+    CHECK(p.mayWake() && p.seen() == 0u);
+    p.ask();
+    p.refuse();
+    CHECK(!p.wanted() && !(p.seen() & kPowerIsOff));            // one answer to one question
+    p.ask();
+    CHECK(p.wanted());                                          // and a new one may be asked
+    p.back();
+    CHECK(!p.wanted());                                         // given up before the thread looked
+    p.ask();
+    p.back();                                                   // given up while it was going off
+    p.off();
+    CHECK(p.mayWake() && p.seen() == 0u);
+
+    // Two threads: while a sleep has a GPU that is off, it never gets power.
+    PowerDown q = {};
+    uint32_t powered = 1u, stop = 0u, naps = 0u;
+    std::thread gpu([&] {
+        while (__atomic_load_n(&stop, __ATOMIC_SEQ_CST) == 0u) {
+            if (!q.wanted()) { std::this_thread::yield(); continue; }
+            __atomic_store_n(&powered, 0u, __ATOMIC_SEQ_CST);
+            q.off();
+            while (!q.mayWake()) std::this_thread::yield();
+            __atomic_store_n(&powered, 1u, __ATOMIC_SEQ_CST);
+        }
+    });
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        q.ask();
+        const uint32_t patience = i % 7u == 0u ? 1u : 1000000u;     // some give up at once
+        for (uint32_t t = 0u; t < patience && !(q.seen() & kPowerIsOff); ++t) std::this_thread::yield();
+        if (q.seen() & kPowerIsOff) {
+            ++naps;
+            for (uint32_t k = 0u; k < 20u; ++k) CHECK(__atomic_load_n(&powered, __ATOMIC_SEQ_CST) == 0u);
+        }
+        q.back();
+    }
+    __atomic_store_n(&stop, 1u, __ATOMIC_SEQ_CST);
+    gpu.join();
+    CHECK(naps > 10000u && q.wanted() == false);
+}
+
 int main() {
     testGiveUp();
     testStall();
@@ -420,6 +472,7 @@ int main() {
     testSlices();
     testScmBusy();
     testPowerCycle();
+    testPowerDown();
     std::puts("gpu_recovery_host_test: OK");
     return 0;
 }

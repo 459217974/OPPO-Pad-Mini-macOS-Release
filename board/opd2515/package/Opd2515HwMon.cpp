@@ -63,6 +63,10 @@ extern volatile uint32_t opd2515_sleep_charge_retry;
 extern volatile uint32_t opd2515_disp_cold;
 int      opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
 void     opd2515_dispcold_format(char *buf, uint32_t cap);
+extern volatile uint32_t opd2515_deep_sleep_parts, opd2515_deep_sleep_guard, opd2515_deep_sleep_net;
+int      opd2515_deep_sleep_get(void);
+int      opd2515_deep_sleep_set(uint32_t on);
+void     opd2515_deep_format(char *buf, uint32_t cap);
 extern volatile uint32_t opd2515_poll_grid;
 extern volatile uint32_t opd2515_poll_grid_enters;
 extern volatile uint32_t opd2515_thermal_blind;
@@ -255,6 +259,7 @@ static struct sysctl_oid       gOidDpuFaultKeep = {};
 static struct sysctl_oid       gOidDpuFaultInject = {};
 static struct sysctl_oid       gOidDpuFaultStatus = {};
 static struct sysctl_oid       gOidDispCold = {}, gOidDispColdTest = {}, gOidDispColdStatus = {};
+static struct sysctl_oid       gOidDeep = {}, gOidDeepParts = {}, gOidDeepGuard = {}, gOidDeepNet = {}, gOidDeepStatus = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -1122,6 +1127,18 @@ static int sysctlDispColdStatus(struct sysctl_oid *, void *, int, struct sysctl_
     return sysctlDiagString(req, gHwMonLock, 640u, opd2515_dispcold_format);
 }
 
+static int sysctlDeepSleep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_deep_sleep_get();
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return opd2515_deep_sleep_set(static_cast<uint32_t>(val)) == 0 ? 0 : ENOMEM;
+}
+
+static int sysctlDeepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 3072u, opd2515_deep_format);
+}
+
 static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = opd2515_wifi_get_auto_rejoin() ? 1 : 0;
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -1589,6 +1606,11 @@ static void registerSysctls() {
     regSetting(&gOidDispCold, "disp_cold", &opd2515_disp_cold, 1, "System sleep: 1=the display controller is switched off and built up again after it, 0=it keeps its power");
     regChild(&gOidDispColdTest, "disp_cold_test", kRwIntRoot, sysctlDispColdTest, "I", "Write 1..100: so many times panel off, display off for 1 s and on, panel on; no system sleep");
     regChild(&gOidDispColdStatus, "disp_cold_status", kRoString, sysctlDispColdStatus, "A", "The display without power: switch, counts, last step and error, last test");
+    regChild(&gOidDeep, "deep_sleep", kRwIntRoot, sysctlDeepSleep, "I", "System sleep: 1=the core rail and the crystal go off when nothing needs them, 0=they stay on");
+    regSetting(&gOidDeepParts, "deep_sleep_parts", &opd2515_deep_sleep_parts, 511, "Of a deep sleep: 1=PCIe manager 2=AOP 4=GPU 8=SN1/SN5/IP0 16=nsp2 32=display 64=mmcx (needs 32 and 128) 128=ordered wake votes 256=audio processor asleep");
+    regSetting(&gOidDeepGuard, "deep_sleep_guard", &opd2515_deep_sleep_guard, 2, "Watchdog in a deep sleep: 0=none, 1=pieces of 20 s for the first three, then stopped while the cores are, 2=always pieces of 20 s");
+    regSetting(&gOidDeepNet, "deep_sleep_net", &opd2515_deep_sleep_net, 1, "1=deep sleep also with wake for network access in effect, 0=not then");
+    regChild(&gOidDeepStatus, "deep_sleep_status", kRoString, sysctlDeepStatus, "A", "The last system sleeps with deep_sleep on: why not deep, parts, times");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");

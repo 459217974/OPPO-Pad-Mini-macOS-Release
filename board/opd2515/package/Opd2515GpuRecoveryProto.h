@@ -289,4 +289,33 @@ inline bool injectHere(uint32_t armed, bool exempt) {
     return armed == (exempt ? kInjectServer : kInjectApp);
 }
 
+// The GPU without power during a sleep. The sleep asks, the GPU's thread does it, and both see one word, so that "off" and
+// "bring it back" cannot cross: a sleep that reads kPowerIsOff after it asked has a GPU that stays off until it calls back().
+constexpr uint32_t kPowerAsked   = 1u;
+constexpr uint32_t kPowerIsOff   = 2u;
+constexpr uint32_t kPowerRefused = 4u;  // the GPU did not become idle; nothing was touched
+struct PowerDown {
+    uint32_t word;
+
+    // The sleep's side.
+    void ask() {
+        __atomic_fetch_and(&word, ~kPowerRefused, __ATOMIC_SEQ_CST);
+        __atomic_fetch_or(&word, kPowerAsked, __ATOMIC_SEQ_CST);
+    }
+    void back() { __atomic_fetch_and(&word, ~kPowerAsked, __ATOMIC_SEQ_CST); }
+    uint32_t seen() const { return __atomic_load_n(&word, __ATOMIC_SEQ_CST); }
+
+    // The GPU thread's side. off() once the power is gone, then mayWake() until it is true, and only then power again.
+    bool wanted() const { return (seen() & (kPowerAsked | kPowerRefused)) == kPowerAsked; }
+    void refuse() { __atomic_fetch_or(&word, kPowerRefused, __ATOMIC_SEQ_CST); }
+    void off() { __atomic_fetch_or(&word, kPowerIsOff, __ATOMIC_SEQ_CST); }
+    bool mayWake() {
+        uint32_t w = seen();
+        while ((w & kPowerAsked) == 0u) {
+            if (__atomic_compare_exchange_n(&word, &w, w & ~kPowerIsOff, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return true;
+        }
+        return false;
+    }
+};
+
 }  // namespace opd2515_gpu_recovery

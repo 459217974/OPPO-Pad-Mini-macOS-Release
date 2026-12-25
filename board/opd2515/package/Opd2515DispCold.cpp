@@ -6,7 +6,7 @@
 //   kern.opd2515.disp_cold_status, `dpu cold`   where it stands
 //
 // Whether the lanes rest, nobody is inside and no external display is on is Opd2515DpuProbe.cpp's part (opd2515_dpu_power_save).
-// The power rail (MMCX) keeps its level here; opd2515_dpu_is_cold() tells whether nothing of the display needs it.
+// The power rail (MMCX) is not touched here; opd2515_dpu_is_cold() tells Opd2515Lpm.cpp whether nothing of the display needs it.
 //
 // Every load and store is a plain ldr/str (the hypervisor emulates part of this window and accepts no other form).
 #include <IOKit/IODeviceMemory.h>
@@ -38,7 +38,7 @@ void opd2515_buttons_screen_unhold(void);
 
 int  opd2515_dispcold_save(void);
 int  opd2515_dispcold_restore(void);
-int  opd2515_dispcold_sleep(void);
+int  opd2515_dispcold_sleep(int deep);
 void opd2515_dispcold_wake(int slept);
 int  opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
 void opd2515_dispcold_format(char *buf, uint32_t cap);
@@ -203,11 +203,11 @@ extern "C" int opd2515_dispcold_restore(void) {
     return rc;
 }
 
-// Before the cores stop, the panel already asleep. 1 = the switch is off, 0 = the display is off, negative: it is on as always, except
+// Before the cores stop, the panel already asleep. deep: a deep sleep asks for it, whatever the switch says. 1 = the switch is off, 0 = the display is off, negative: it is on as always, except
 // -4: half off, the cores must not stop.
-extern "C" int opd2515_dispcold_sleep(void) {
+extern "C" int opd2515_dispcold_sleep(int deep) {
     int rc = 1;
-    if (__atomic_load_n(&opd2515_disp_cold, __ATOMIC_ACQUIRE) != 0u) {
+    if (deep != 0 || __atomic_load_n(&opd2515_disp_cold, __ATOMIC_ACQUIRE) != 0u) {
         const int hold = opd2515_buttons_screen_hold();   // also waits for a test under way
         rc = hold == 0 ? opd2515_dpu_power_save() : -7;
         if (hold >= 0) opd2515_buttons_screen_unhold();

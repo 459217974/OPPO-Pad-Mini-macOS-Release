@@ -189,10 +189,12 @@ static inline uint32_t rscNextWakeHi(uint64_t cval) {
 constexpr uint32_t kTcsBase            = 0xd00u;
 constexpr uint32_t kTcsStride          = 672u;
 constexpr uint32_t kTcsCmdStride       = 24u;
+constexpr uint32_t kTcsWaitForCmpl     = 0x20u; // one bit per command: it completes before the next one starts
 constexpr uint32_t kTcsCmdEnable       = 0x2cu;
 constexpr uint32_t kTcsCmdMsgid        = 0x34u;
 constexpr uint32_t kTcsCmdAddr         = 0x38u;
 constexpr uint32_t kTcsCmdData         = 0x3cu;
+constexpr uint32_t kTcsCmdStatus       = 0x40u; // bit 0 issued, 8 sent, 16 completed
 constexpr uint32_t kTcsSleepFirst      = 3u;
 constexpr uint32_t kTcsWakeFirst       = 5u;
 constexpr uint32_t kTcsCmds            = 16u;
@@ -201,6 +203,10 @@ constexpr uint32_t kTcsMsgResponse     = 1u << 8;
 constexpr uint32_t kRailSetMax         = 2u * kTcsCmds;
 
 constexpr uint32_t kRailWakeStanding   = 0xffffffffu;
+constexpr uint32_t kRailWakeOrLow      = 0xfffffffeu; // a bus: the standing vote if it asks for anything, else kBusLow
+constexpr uint32_t kBusNone            = 0x40000000u; // commit
+constexpr uint32_t kBusValid           = 1u << 29;
+constexpr uint32_t kBusLow             = 0x60004001u; // commit, valid, one unit of average and of peak bandwidth
 
 struct RailVote {
     uint32_t addr;
@@ -515,7 +521,18 @@ constexpr uint32_t kGccBranches[] = {
 };
 constexpr uint32_t kGccBranchCount = sizeof(kGccBranches) / sizeof(kGccBranches[0]);
 
-// Without the memory votes the SoC can drop its rails: only with the storage link asleep, and never the display's rail.
+// The PCIe power state manager (region pcie_sm of pcie@1c00000 in live.dts) keeps a vote for CX until its power control is overridden.
+// pci-msm-drv.ko writes 1 to both words when it loads, with or without a PCIe device: pcie_sm_regs=0x1D07000,0x1040,0x1048,0x3000,0x1.
+// The region is only reachable while PCIe0 has power (its domain's control register in GCC, gcc-alor.ko).
+constexpr uint64_t kPcieSmPhys      = 0x01d07000ULL;
+constexpr uint32_t kPcieSmPwrCtrl   = 0x1040u;
+constexpr uint32_t kPcieSmPwrMask   = 0x1048u;
+constexpr uint32_t kPcie0Domain     = 0x6b004u;
+constexpr bool pcieSmReachable(uint32_t domain) {
+    return domain != ~0u && (domain >> 31) != 0u && (domain & (0xfffu << 12)) == (0x22fu << 12); // powered, and its wait times: 2, 2, 15
+}
+
+// Without the memory votes the SoC can drop its rails: only with the storage link asleep.
 constexpr uint32_t kRpmhMmcx           = 0x30080u;
 
 // What system sleep gives up: the bus votes the boot chain left standing, the crystal, and the rails nothing here uses.
@@ -536,9 +553,65 @@ constexpr RailVote kRailSystemSleep[] = {
     { 0x50068u, 0x40000000u, 0x60000001u }, { 0x50034u, 0x40000000u, 0u },
     { 0x5002cu, 0x40000000u, 0u }, { 0x5004cu, 0x40000000u, 0u },
 };
-static inline bool railAllowed(const RailVote *v, uint32_t n, bool ufsAsleep) {
+
+// ---- The votes of a deep sleep, in which CX goes off (Opd2515DeepSleep.cpp) ----
+// SN1, SN5 and IP0: addresses from the command database, by name. The clock buffers are not touched: C1A_E0 (rfclka1) is the reference
+// clock of the Bluetooth and Wi-Fi chip.
+constexpr const char *kDeepBusNames[] = { "SN1", "SN5", "IP0" };
+constexpr uint32_t kDeepBuses = sizeof(kDeepBusNames) / sizeof(kDeepBusNames[0]);
+constexpr uint32_t kRpmhCx = 0x30000u, kRpmhMx = 0x30010u, kRpmhNsp2 = 0x300c0u;
+constexpr uint32_t kMmcxWake = 8u;     // level index voted on the way back, before anything of the display gets a clock
+// mss, nsp and gmxc: no user in this system, and their votes are 0 awake as well. Voted 0 once, they need no place in the sleep sets,
+// which hold kRailSetMax votes.
+constexpr uint32_t kDeepLeave[] = { 0x30060u, 0x30090u, 0x300d0u };
+
+struct RailDeep {
+    bool on;                       // this sleep is a deep one
+    bool buses, nsp2, mmcx;        // what it withdraws
+    // RPMh keeps the last vote of every address and nothing can read back what stood before. A wake set that carried the buses leaves
+    // votes that hold up self-refresh and the crystal, so every later sleep withdraws them again, until the tablet restarts.
+    bool kept;
+    uint32_t addr[kDeepBuses];
+    uint32_t cx, mx;               // level indexes voted on the way back
+};
+
+inline uint32_t railDeepWake(const RailVote &v, const RailDeep &d) {
+    if (v.addr == kRpmhCx) return d.cx;
+    if (v.addr == kRpmhMx) return d.mx;
+    if ((v.addr >> 16) != 5u || v.addr == 0x50000u || v.addr == 0x50004u) return v.wake; // MC0 and SH0 have an owner that restores them
+    return v.wake == kRailWakeStanding || v.wake == 0u ? kRailWakeOrLow : v.wake;
+}
+
+// The set of one system sleep. out holds kRailSetMax votes. mmcx is the last one, so that a freeze can leave it out.
+inline uint32_t railSystemSet(RailVote *out, const RailDeep &d) {
+    uint32_t n = 0u;
+    for (const RailVote &v : kRailSystemSleep) {
+        bool leave = false;
+        for (uint32_t a : kDeepLeave) leave = leave || ((d.on || d.kept) && a == v.addr);
+        if (leave) continue;
+        out[n] = v;
+        if (d.on) out[n].wake = railDeepWake(v, d);
+        ++n;
+    }
+    for (uint32_t i = 0; i < kDeepBuses && ((d.on && d.buses) || d.kept); ++i) out[n++] = { d.addr[i], kBusNone, kRailWakeOrLow };
+    if (d.on && d.nsp2) out[n++] = { kRpmhNsp2, 0u, 0u };
+    if (d.on && d.mmcx) out[n++] = { kRpmhMmcx, 0u, kMmcxWake };
+    return n;
+}
+
+// The vote that the wake set sends; addrs and vals are the standing votes.
+inline uint32_t railWakeVote(const RailVote &r, const uint32_t *addrs, const uint32_t *vals, unsigned votes) {
+    if (r.wake != kRailWakeStanding && r.wake != kRailWakeOrLow) return r.wake;
+    for (unsigned i = 0; i < votes; ++i) {
+        if (addrs[i] == r.addr && (r.wake == kRailWakeStanding || (vals[i] & kBusValid) != 0u)) return vals[i];
+    }
+    return r.wake == kRailWakeOrLow ? kBusLow : r.sleep;
+}
+
+// displayCold: the display was switched off in order and is still off. In any other case its rail stays out of the sleep votes.
+static inline bool railAllowed(const RailVote *v, uint32_t n, bool ufsAsleep, bool displayCold) {
     for (uint32_t i = 0; i < n; ++i) {
-        if (v[i].addr == kRpmhMmcx) return false;
+        if (v[i].addr == kRpmhMmcx && (!displayCold || v[i].wake == 0u)) return false;
         if (!ufsAsleep && (n > 1u || v[i].addr == 0x50000u || v[i].addr == 0x50004u || (v[i].addr >> 16) == 3u)) return false;
     }
     return true;
@@ -546,6 +619,49 @@ static inline bool railAllowed(const RailVote *v, uint32_t n, bool ufsAsleep) {
 
 static inline uint32_t tcsCmdOffset(uint32_t tcs, uint32_t cmd, uint32_t reg) {
     return kTcsBase + kTcsStride * tcs + kTcsCmdStride * cmd + reg;
+}
+
+// Io: uint32_t rd(offset), void wr(offset, value), from the start of the RSC.
+// waited: the sets were written with `wait`; its register goes back to 0 as well.
+template <class Io>
+inline void railSetsOff(Io &io, bool waited) {
+    for (uint32_t t = kTcsSleepFirst; t < kTcsWakeFirst + 2u; ++t) io.wr(tcsCmdOffset(t, 0u, kTcsCmdEnable), 0u);
+    for (uint32_t t = kTcsSleepFirst; waited && t < kTcsWakeFirst + 2u; ++t) io.wr(tcsCmdOffset(t, 0u, kTcsWaitForCmpl), 0u);
+}
+
+// Writes n votes into the sleep and wake sets; wakeOf(vote) is what the wake set sends. With `wait`, a wake command completes
+// before the next one starts. The enables come last, so that no half-written set is ever sent.
+template <class Io, class WakeOf>
+inline void railSetsWrite(Io &io, const RailVote *v, uint32_t n, bool wait, WakeOf wakeOf) {
+    railSetsOff(io, wait);
+    uint32_t enable[2] = {};
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t set = i / kTcsCmds, c = i % kTcsCmds;
+        enable[set] |= 1u << c;
+        const uint32_t sleep = kTcsSleepFirst + set, wake = kTcsWakeFirst + set;
+        io.wr(tcsCmdOffset(sleep, c, kTcsCmdMsgid), kTcsMsgWrite);
+        io.wr(tcsCmdOffset(sleep, c, kTcsCmdAddr), v[i].addr);
+        io.wr(tcsCmdOffset(sleep, c, kTcsCmdData), v[i].sleep);
+        io.wr(tcsCmdOffset(wake, c, kTcsCmdMsgid), kTcsMsgWrite | kTcsMsgResponse);
+        io.wr(tcsCmdOffset(wake, c, kTcsCmdAddr), v[i].addr);
+        io.wr(tcsCmdOffset(wake, c, kTcsCmdData), wakeOf(v[i]));
+    }
+    for (uint32_t s = 0; wait && s < 2u; ++s) io.wr(tcsCmdOffset(kTcsWakeFirst + s, 0u, kTcsWaitForCmpl), enable[s]);
+    for (uint32_t s = 0; s < 2u; ++s) {
+        io.wr(tcsCmdOffset(kTcsSleepFirst + s, 0u, kTcsCmdEnable), enable[s]);
+        io.wr(tcsCmdOffset(kTcsWakeFirst + s, 0u, kTcsCmdEnable), enable[s]);
+    }
+}
+
+// One bit per vote: the sleep commands that were sent, the wake commands that completed.
+template <class Io>
+inline void railSetsSeen(Io &io, uint32_t n, uint32_t *sleepSent, uint32_t *wakeDone) {
+    *sleepSent = *wakeDone = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t set = i / kTcsCmds, c = i % kTcsCmds;
+        *sleepSent |= ((io.rd(tcsCmdOffset(kTcsSleepFirst + set, c, kTcsCmdStatus)) >> 8) & 1u) << i;
+        *wakeDone |= ((io.rd(tcsCmdOffset(kTcsWakeFirst + set, c, kTcsCmdStatus)) >> 16) & 1u) << i;
+    }
 }
 
 // Average battery power from the fuel gauge's remaining charge: uAh * mV * 3.6 / ms = mW. 0 when charging.
