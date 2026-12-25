@@ -5175,7 +5175,7 @@ void wifiAwdlDumpFast() {
         sm8845_usbcon_printf("[awdl] offchan tx: %s mcs %u nss %u bw %u (%u Mbit/s)%s", format == kOffchanHt ? "ht" : "vht", rate & 0xffu,
                              (rate >> 10) & 3u, 20u << ((rate >> 12) & 3u), offchanRateMbps(rate), gWifi.awdlVht80 ? "" : " as bw 20");
     }
-    sm8845_usbcon_printf(" type=%u offamsdu=%u offlen=%u\r\n", (rate & kOffchanTypeData) ? 1u : 0u, t.offAmsdu, t.offLen);
+    sm8845_usbcon_printf(" type=%u offamsdu=%u offlen=%u offself=%u\r\n", (rate & kOffchanTypeData) ? 1u : 0u, t.offAmsdu, t.offLen, t.offSelf);
     sm8845_usbcon_printf("[awdl] fast tx: stopped=%u sent=%u ok=%u fail=%u noReport=%u row=%u joined(2=%u 3=%u 4=%u 5=%u) noCaps=%u\r\n",
                          f.stop, f.sent, f.ok, f.fail, f.noReport, f.row, f.joined[2], f.joined[3], f.joined[4], f.joined[5], f.noCaps);
 }
@@ -7523,7 +7523,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
                                      "head <0-32 TU>|period <10-2000 TU>|slow <0-64 failures>|default|clear]\r\n");
                 sm8845_usbcon_printf("[awdl]        for txmode 3: tune [ring <1-24>|ringtotal <1-24>|lead <0-32 TU>|back <0-32 TU>|ringhold <0-500 ms>|"
                                      "ringoff <10-64000 ms>|queue <8-192>|amsdu <1-2>]\r\n");
-                sm8845_usbcon_printf("[awdl]        for 0x7009: tune [offamsdu <1-5>|offlen <3839|7935>]\r\n");
+                sm8845_usbcon_printf("[awdl]        for 0x7009: tune [offamsdu <1-5>|offlen <3839|7935>|offself <0|1>]\r\n");
             }
             wifiAwdlDumpTune();
             return true;
