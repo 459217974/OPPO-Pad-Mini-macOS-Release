@@ -57,7 +57,7 @@ sysctl kern.opd2515.dpu_fault_status           # mode（平板屏幕）和 dpout
 sudo sysctl -w kern.opd2515.disp_cold_test=1   # 测试，不睡眠：熄屏，显示控制器断电 1 秒再重建，亮屏；写 n 做 n 遍（最多 100），第一次失败就停。先退出视频，拔掉外接屏
                                                # 串口 dpu cold test [次数] [断电毫秒]；测试期间电源键等它做完。重建不了时屏幕保持黑，每 5 秒重试，共 6 次，不会自动重启
                                                # 结论为 passed 要求面板接受全部唤醒命令、新画面被取走、一帧完整传完；帧计数跟随面板自己的脉冲，单靠它不能说明有画面
-sysctl kern.opd2515.disp_cold_status           # 停在哪一步、出错原因、断电和重建耗时（微秒）、最近一次测试结论；串口 dpu cold。diff 末位不为 0：有配置没有恢复
+sysctl kern.opd2515.disp_cold_status           # 停在哪一步、出错原因、断电和重建耗时（微秒）、最近一次测试结论；串口 dpu cold。diff 是重建后和断电前读数不同的寄存器个数（时钟、PHY、DSI、DPU），状态类寄存器本来就会变；逐个列在串口日志的 dpu cold 行里
 sudo sysctl -w kern.opd2515.disp_cold=1        # 每次系统睡眠都让显示控制器断电，醒来重建（0 不断电，默认）；详见第 9 节
 sudo sysctl -w kern.opd2515.deep_sleep=1       # 系统睡眠时让芯片核心供电（CX）和主晶振断电（0 关闭，默认）；各项条件和看门狗见第 9 节
 sysctl kern.opd2515.deep_sleep_status          # 最近 8 次睡眠：没有深睡的原因、完成了哪些条件、cxsd/aosd 毫秒数

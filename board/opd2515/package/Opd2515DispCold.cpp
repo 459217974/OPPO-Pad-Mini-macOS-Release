@@ -219,7 +219,11 @@ extern "C" int opd2515_dispcold_restore(void) {
     const uint64_t t0 = mach_absolute_time();
     const int rc = gCold.restore();
     if (rc != 0) gOnUs = usSince(t0);
-    if (rc > 0) ++gRebuilds;
+    if (rc > 0) {
+        ++gRebuilds;
+        for (uint32_t i = 0; i < gCold.changes; ++i)
+            sm8845_usbcon_printf("[dpu] cold 0x%05x: %08x -> %08x\r\n", gCold.changed[i].off, gCold.changed[i].was, gCold.changed[i].now);
+    }
     if (rc < 0) ++gFails;
     IOLockUnlock(gLock);
     return rc;

@@ -85,6 +85,8 @@ template <class Io> struct Cold {
     uint32_t pending;          // switched off in order: every register behind the domains is out of reach
     const char *step, *failed;
     uint32_t diff[4], first[4];   // after a rebuild, words that read otherwise than before: clocks, PHY, DSI host, DPU; and the first of each
+    struct Changed { uint32_t off, was, now; } changed[32] = {};
+    uint32_t changes = 0u;        // how many of them are filled in
 
     // The stored word of an offset, 0 when it is in no block.
     uint32_t was(uint32_t off) const {
@@ -329,11 +331,15 @@ template <class Io> struct Cold {
     // Status words differ by themselves, so this is for reading, not for a verdict.
     void compare() {
         const uint32_t *s = snap;
+        changes = 0u;
         for (uint32_t g = 0; g < 4u; ++g) diff[g] = first[g] = 0u;
         for (const Block &b : kBlocks) {
             const uint32_t g = b.kind == kCc_ ? 0u : b.kind == kPhy_ || b.kind == kPll_ ? 1u : b.kind == kDsi_ ? 2u : 3u;
             for (uint32_t i = 0; i < b.words; ++i) {
-                if (skip(b.kind, 4u * i) || io.rd(b.off + 4u * i) == s[i]) continue;
+                if (skip(b.kind, 4u * i)) continue;
+                const uint32_t now = io.rd(b.off + 4u * i);
+                if (now == s[i]) continue;
+                if (changes < sizeof(changed) / sizeof(changed[0])) changed[changes++] = {b.off + 4u * i, s[i], now};
                 if (diff[g]++ == 0u) first[g] = b.off + 4u * i;
             }
             s += b.words;
