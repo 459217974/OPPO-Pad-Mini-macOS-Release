@@ -1355,6 +1355,8 @@ def gate_c_host_unit_test(
         ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_s6_wifi_dispatch", "tests/test_s6_wifi_dispatch.py",
+         ["board/opd2515/package/Opd2515Stage6.cpp", "board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
         ("test_unlock_install", "tests/test_unlock_install.py",
