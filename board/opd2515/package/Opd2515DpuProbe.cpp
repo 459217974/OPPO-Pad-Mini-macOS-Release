@@ -29,6 +29,7 @@
 #include <string.h>
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
+#include "Opd2515DpuFault.h"
 #include "Opd2515RefreshPolicy.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
@@ -56,7 +57,12 @@ bool     opd2515_dpu_direct_start(void);
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 bool     opd2515_dpu_flip(uint32_t iova, uint32_t stride);
 bool     opd2515_dpu_flushed(void);
+bool     opd2515_dpu_direct_ok(void);
 void     opd2515_dpu_direct_undo(void);
+bool     opd2515_dpu_fault_keep_get(void);
+void     opd2515_dpu_fault_keep_set(bool on);
+bool     opd2515_dpu_fault_inject(uint32_t flips, bool external);
+void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -107,8 +113,8 @@ constexpr uint32_t kRecStride    = 0x5cu;
 constexpr uint32_t kIntf1Frame   = 0x18f0acu;
 
 constexpr uint32_t kDisplaySid   = 0x800u;
-constexpr uint32_t kFsrFault     = 0x1feu | (1u << 30) | (1u << 31);
-constexpr uint32_t kSctlrOn      = (1u << 12) | (1u << 5) | (1u << 2) | (1u << 1) | (1u << 0); // ASIDPNE|CFRE|AFE|TRE|M
+constexpr uint32_t kFsrFault     = opd2515_dpufault::kFsrFaults;
+constexpr uint32_t kSctlrOn      = opd2515_dpufault::kSctlrOn;
 constexpr uint32_t kTcr32Bit     = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u;     // EPD1, IS WB, 4KB, T0SZ=32
 constexpr uint32_t kTcrLpae      = (1u << 31) | (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8);
 constexpr uint32_t kTcr2_40Bit   = 2u | (7u << 15);
@@ -252,7 +258,8 @@ void cbTlbAll() {
     }
 }
 
-void pipesToPanel(bool waitFlush) {
+// True once the pipes have left the picture they showed.
+bool pipesToPanel(bool waitFlush) {
     for (uint32_t p = 0; p < 2u; ++p) {
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, static_cast<uint32_t>(kSplashPhys));
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, kPanelStride);
@@ -260,10 +267,11 @@ void pipesToPanel(bool waitFlush) {
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
     if (waitFlush) {
         for (uint32_t i = 0; i < 60u; ++i) {
-            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u) break;
+            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u) return true;
             IODelay(500);
         }
     }
+    return false;
 }
 
 void restoreBank() {
@@ -298,6 +306,10 @@ static volatile uint32_t gSavedAutoref = 0x80000001u;
 static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
 static IOLock *gCb3Lock = nullptr;
+static volatile uint32_t gFaultKeep = 0u;  // kern.opd2515.dpu_fault_keep; 0: the first fault ends direct scan-out until the next restart
+static volatile uint32_t gFaultTest = 0u;  // so many flips see a fault that is none
+static bool gFaultTestExternal = false;    // ... of the external display
+static opd2515_dpufault::State gPanelFaults = {}, gDpoFaults = {};  // written under gCb3Lock
 static IOSimpleLock *gVblankSpinLock = nullptr;
 // Under gDsiLock. DMA completion is controller feedback, not a panel ACK.
 // Preserve the attempted entry mask even if recovery immediately exits ULPS.
@@ -1541,7 +1553,7 @@ int opd2515DpuUsbconCmd(const char *line) {
         sm8845_usbcon_printf(
             "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
-            gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl, fsr);
+            gDir.flipCount, gDir.faultCount + gPanelFaults.seen, gDir.lastIova, gDir.lastStride, fl, fsr);
         return 1;
     }
     if (strcmp(arg, "direct off") == 0) {
@@ -1855,9 +1867,111 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
     return kSlotBase + slot * kSlotBytes;
 }
 
+// ---- SMMU faults while dpu_fault_keep is 1 (Opd2515DpuFault.h) ----
+static uint32_t faultMs(void) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return static_cast<uint32_t>(ns / 1000000ULL);
+}
+
+struct DisplayBank {
+    uint32_t rd(uint32_t off) { return mmioRd32(gDir.smmu, gDir.cbOff + off); }
+    void wr(uint32_t off, uint32_t v) { mmioWr32(gDir.smmu, gDir.cbOff + off, v); }
+};
+
+static bool faultKeep(void) { return gCb3Lock && __atomic_load_n(&gFaultKeep, __ATOMIC_ACQUIRE) != 0u; }
+
+// Before each flip of either display: both fetch through the same bank, the address says whose fault it was. Thread context.
+__attribute__((noinline))
+static void noteFault(void) {
+    using namespace opd2515_dpufault;
+    DisplayBank bank;
+    if (__atomic_load_n(&gFaultTest, __ATOMIC_ACQUIRE) == 0u && (bank.rd(kFsr) & kFsrFaults) == 0u) return;
+    IOLockLock(gCb3Lock);
+    Fault f = take(bank);
+    const bool pretended = f.fsr == 0u && gFaultTest != 0u;
+    if (pretended) {
+        __atomic_store_n(&gFaultTest, gFaultTest - 1u, __ATOMIC_RELEASE);
+        f = {1u << 1, gFaultTestExternal ? kDpoDirBase : gDir.lastIova};
+    }
+    const bool external = within(f, kDpoDirBase, kDpoIova + 2ULL * kDpoHalfBytes);
+    State &s = external ? gDpoFaults : gPanelFaults;
+    const bool ended = f.fsr != 0u && note(s, faultMs());
+    const uint32_t seen = s.seen, mode = s.mode;
+    IOLockUnlock(gCb3Lock);
+    if (f.fsr == 0u) return;  // the other display's flip took it
+    if (tell(seen))
+        sm8845_usbcon_printf("\r\n[dpu] SMMU fault #%u (%s%s): FSR=0x%08x at 0x%llx, cleared\r\n", seen, external ? "dpout" : "panel",
+                             pretended ? ", test" : "", f.fsr, static_cast<unsigned long long>(f.address));
+    if (ended)
+        sm8845_usbcon_printf("\r\n[dpu] run of SMMU faults: %s to CPU copy, %s\r\n", external ? "dpout" : "panel",
+                             mode != kOff ? "for 5 s" : external ? "until replug" : "until restart");
+}
+
+// Asked by NativeLegacyDisplay before each picture. false = copy it into the framebuffer that is always mapped. While copies are shown nothing
+// flips, so the fault that the last direct picture may still cause is cleared here.
+static bool directOk(opd2515_dpufault::State &s) {
+    if (!faultKeep() || __atomic_load_n(&s.mode, __ATOMIC_ACQUIRE) == opd2515_dpufault::kDirect) return true;
+    noteFault();
+    IOLockLock(gCb3Lock);
+    const bool ok = opd2515_dpufault::mayShow(s, faultMs());
+    IOLockUnlock(gCb3Lock);
+    return ok;
+}
+
+bool opd2515_dpu_direct_ok(void) { return directOk(gPanelFaults); }
+bool opd2515_dpout_direct_ok(void) { return directOk(gDpoFaults); }
+
+// The external display starts to show the desktop: what an earlier one did does not count.
+static void dpoForgetFaults(void) {
+    if (!gCb3Lock) return;
+    IOLockLock(gCb3Lock);
+    gDpoFaults = {opd2515_dpufault::kDirect, gDpoFaults.seen, gDpoFaults.pauses, 0u, 0u, 0u, 0u};
+    IOLockUnlock(gCb3Lock);
+}
+
+bool opd2515_dpu_fault_keep_get(void) { return __atomic_load_n(&gFaultKeep, __ATOMIC_ACQUIRE) != 0u; }
+
+// Every write forgets the pauses and the spent tries. The counts stay.
+void opd2515_dpu_fault_keep_set(bool on) {
+    using namespace opd2515_dpufault;
+    if (!gCb3Lock) return;
+    IOLockLock(gCb3Lock);
+    __atomic_store_n(&gFaultTest, 0u, __ATOMIC_RELEASE);
+    gPanelFaults = {kDirect, gPanelFaults.seen, gPanelFaults.pauses, 0u, 0u, 0u, 0u};
+    gDpoFaults = {kDirect, gDpoFaults.seen, gDpoFaults.pauses, 0u, 0u, 0u, 0u};
+    __atomic_store_n(&gFaultKeep, on ? 1u : 0u, __ATOMIC_RELEASE);
+    DisplayBank bank;
+    if (gDir.live && (bank.rd(kSctlr) & kSctlrM) != 0u) bank.wr(kSctlr, sctlrOn(on));
+    IOLockUnlock(gCb3Lock);
+}
+
+// Lets the next flips, of either display, count a fault of this one each although there is none. No register is written for it.
+bool opd2515_dpu_fault_inject(uint32_t flips, bool external) {
+    if (flips != 0u && (!faultKeep() || (external && !opd2515_dpout_is_hw_on()))) return false;
+    if (!gCb3Lock) return true;
+    IOLockLock(gCb3Lock);
+    gFaultTestExternal = external;
+    __atomic_store_n(&gFaultTest, flips, __ATOMIC_RELEASE);
+    IOLockUnlock(gCb3Lock);
+    return true;
+}
+
+void opd2515_dpu_fault_format(char *buf, uint32_t cap) {
+    static const char *const kModes[] = {"direct", "paused", "off"};
+    const auto &p = gPanelFaults;
+    const bool bank = gDir.smmu && gDir.cbOff;
+    (void)snprintf(buf, cap, "keep=%u live=%u mode=%s faults=%u pauses=%u tries=%u/%u ended=%u dpout_mode=%s dpout_faults=%u dpout_ended=%u test=%u sctlr=0x%x fsr=0x%x",
+                   opd2515_dpu_fault_keep_get() ? 1u : 0u, gDir.live ? 1u : 0u, kModes[p.mode % 3u], p.seen, p.pauses, p.tries,
+                   opd2515_dpufault::kTries, gDir.faultCount, kModes[gDpoFaults.mode % 3u], gDpoFaults.seen, gDpoFaults.pauses, gFaultTest,
+                   bank ? mmioRd32(gDir.smmu, gDir.cbOff) : 0u, bank ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u);
+}
+
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     if (!gDir.live) return false;
-    uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+    const bool keep = faultKeep();
+    if (keep) noteFault();  // the picture goes on; a run of faults shows in opd2515_dpu_direct_ok
+    uint32_t fsr = keep ? 0u : mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
     if (fsr & kFsrFault) {
         gDir.faultCount++;
         sm8845_usbcon_printf(
@@ -1898,8 +2012,12 @@ void opd2515_dpu_direct_undo(void) {
     if (!gDir.live) return;
     gDir.live = false;
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
-    if (gDir.mdss) pipesToPanel(true);
-    if (gDir.smmu && gDir.cbOff) restoreBank();
+    const bool left = gDir.mdss && pipesToPanel(true);
+    if (!gDir.smmu || !gDir.cbOff) return;
+    // Without translation the scan-out addresses are the firmware's memory, so it goes off only after the pipes have left them. Left on it does no
+    // harm; a fault outstanding is cleared so that the boot loader's framebuffer can be fetched.
+    if (left) restoreBank();
+    else mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, mmioRd32(gDir.smmu, gDir.cbOff + 0x58u));
 }
 
 int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx) {
@@ -1930,7 +2048,7 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     out->intfFrame = gDir.mdss ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
     out->cb3Fsr    = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     out->flips     = gDir.flipCount;
-    out->faults    = gDir.faultCount;
+    out->faults    = gDir.faultCount + gPanelFaults.seen;
 }
 
 // The light sensor leaves the level alone for 30 s after the user sets it, and while macOS dims the screen.
@@ -2473,6 +2591,7 @@ bool dpoActivateDesktopLocked(bool startPipe) {
     }
     const bool ok = startPipe ? dpoStartPipeLocked(1u, count) : dpoFlipHalfLocked(1u, count);
     if (!ok) return false;
+    dpoForgetFaults();
     gDpo.dispPlug(gDpo.dispCtx, 1);
     gDpo.plugged = true;
     sm8845_usbcon_printf("[dpout] macOS second display hot-plug 1\r\n");
@@ -2588,7 +2707,7 @@ void dpoPrintStatus(void) {
         "[dpout] direct: flips=%u faults=%u lastIova=0x%08x stride=%u dst=%ux%u@(%u,%u)\r\n",
         __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE), hw, gDpo.plugged ? 1u : 0u,
         gDpo.activeHalf, gDpo.seq, fr, ln, fl, gDpo.underCnt, fsr, gDpo.dispPrep ? 1u : 0u,
-        gDpo.directFlips, gDpo.directFaults, gDpo.lastIova, gDpo.lastStride,
+        gDpo.directFlips, gDpo.directFaults + gDpoFaults.seen, gDpo.lastIova, gDpo.lastStride,
         gDpo.lastDstW, gDpo.lastDstH, gDpo.lastDstX, gDpo.lastDstY);
 }
 
@@ -2629,12 +2748,14 @@ bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
                         uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH) {
     if (!gDpo.inited || !gDir.live || !gDir.mdss) return false;
     if (stride == 0u || stride > 0xffffu || srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u) return false;
+    const bool keep = faultKeep();
+    if (keep) noteFault();  // the picture goes on; a run of faults shows in opd2515_dpout_direct_ok
     if (gDpo.flipLock) IOLockLock(gDpo.flipLock);
     if (__atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
         if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
         return false;
     }
-    const uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
+    const uint32_t fsr = (!keep && gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     if (fsr & kFsrFault) {
         gDpo.directFaults++;
         const uint32_t farHi = mmioRd32(gDir.smmu, gDir.cbOff + 0x64u);

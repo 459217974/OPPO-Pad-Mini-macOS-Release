@@ -72,6 +72,7 @@ bool     opd2515_dpout_flip(uint32_t iova, uint32_t stride,
                             uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
                             uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH);
 bool     opd2515_dpout_flushed(void);
+bool     opd2515_dpout_direct_ok(void); // false: copy the picture (a run of SMMU faults)
 uint32_t opd2515_dpout_boot_iova(void);
 
 #ifdef __cplusplus

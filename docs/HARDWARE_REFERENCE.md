@@ -47,6 +47,13 @@ sudo sysctl -w kern.opd2515.fps_check=1        # 亮屏时运行，约半秒：6
 sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不一致，已改为逐条发送；unreadable：读不到或读值不随档位变，不能下结论
                                                # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
+sudo sysctl -w kern.opd2515.dpu_fault_keep=1   # 屏幕读内存出错（SMMU fault）时只丢那一帧，继续直接显示；0（默认）：出错一次就改为 CPU 复制，直到重启
+                                               # 2 秒内超过 8 次：改为 CPU 复制 5 秒再试；连续试 3 次仍这样就复制到重启。重新写 1 会清零
+                                               # 外接屏单独计数，规则相同，重新插拔也会清零
+                                               # 要在出错之前打开；已经退回复制（live=0）时打开不会恢复直接显示
+sudo sysctl -w kern.opd2515.dpu_fault_inject=9 # 测试：接下来 9 帧各算一次平板屏幕出错，不碰硬件；先打开 dpu_fault_keep
+                                               # 负数算在外接屏上，例如 -9，外接屏要已亮
+sysctl kern.opd2515.dpu_fault_status           # mode（平板屏幕）和 dpout_mode（外接屏）：direct 直接显示 / paused 暂时复制 / off 复制到重启；sctlr 第 8 位为 1 表示出错后继续取数
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
 sudo sysctl machdep.opd_slide_run=1            # 16 KiB 链接页缺的部分一次读完（0 逐页读，默认）；启动参数为 opd_slide_run=1
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
@@ -70,7 +77,44 @@ sudo sysctl -w kern.opd2515.gpu_recover_inject=0  # 放行测试造成的卡死�
 - **限频**：10 分钟内最多重启 3 次，之后的卡死不处理；重新写入 `gpu_recover=1` 会清零计数。
 - **显卡没有启动或已停用时**：只能写 0，写 1 返回 `ENXIO`。控制中心里保存过「开」时仍显示为开，注明没有生效，可以关闭。
 - **不会硬断电的情况**：显卡总线不确认停止，或显卡核心、CX 电源域没有真正断电。这时显卡停用到下次开机，未完成命令用到的内存不归还，状态里 `dead=1`，`step` 是停下的步骤。
+- **重新上电没成功**：先确认显卡已断电，再试，共 3 次（间隔 20 毫秒、500 毫秒），状态里 `ups` 是用掉的次数。不能确认断电就不再试。TrustZone 回答忙（`-12`）时同一个调用最多重试约 1 秒。
+- **重启时不关显卡的两个 LLCC 缓存分区**（SCID 9、11）：系统运行中关掉它们，约 1 秒后音频处理器会一直卡死；分区保持打开，重新上电时原样使用。
 - **尚未在真机验证**：同一次开机内第二次上电（包括 TrustZone 重新认证 zap 着色器）。首次测试请连着串口，保存好文件，先用 `gpu_recover_inject=4`。
+
+### 3.1 选择哪些程序用 NativeMetal（默认全部用 AdrenoMetal，需要 `sudo`）
+先把 `NMAdrenoMetal.bundle` 装进 `/Library/GPUBundles`，并让它的 CDHash 进入信任缓存；没装时，名单里的程序找不到 Metal 设备。
+```bash
+sudo sysctl -w kern.opd2515.nm_list=OPDMark            # 只有这些程序用，逗号分隔，写完整进程名（最多 32 个字符）
+sudo sysctl -w kern.opd2515.nm_list=/                  # 全部程序
+sudo sysctl -w kern.opd2515.nm_list=/,-WindowServer    # 全部，除了窗口服务
+sudo sysctl -w kern.opd2515.nm_list=off                # 谁都不用
+sudo sysctl -w kern.opd2515.nm_list=boot               # 交回给启动参数，开机时就是这个值
+sysctl kern.opd2515.nm_status                          # 生效的名单、来源、自动退回是否打开、计数、是否已退回
+```
+只影响之后启动的程序，已经打开的程序继续用原来的驱动。重启平板后回到 `boot`。
+
+名单按这个顺序决定，第一个成立的生效：
+
+| 顺序 | 条件 | 谁用 NativeMetal | 自动退回 |
+|---|---|---|---|
+| 1 | `nm_list` 不是 `boot` | `nm_list` 写的程序，不看启动参数 | 开；启动参数 `agx-nmfb=0` 关闭 |
+| 2 | 启动参数 `agx-nmone=0` | `agx-nmv2=` 写的程序，写法与上面相同 | 关；`agx-nmfb=1` 打开 |
+| 3 | 都没有（`agx-nmone` 默认为 1，此时不读 `agx-nmv2`） | 没有，全部用 AdrenoMetal | 不适用 |
+
+**自动退回**：窗口服务用 NativeMetal 启动后没有出过画面就结束，或活了不到 1 分钟，记一次；连续两次后，之后启动的程序全部用 AdrenoMetal，直到重启平板或重新写入 `nm_list`。活过 1 分钟且出过画面则清零。结束是在下一个窗口服务启动时发现的，所以 1 分钟内连续两次注销也会算进去。窗口服务结束会带走整个登录会话，没保存的内容会丢。
+
+### 3.2 后台大计算时给窗口服务让位（两个开关都默认关闭，需要 `sudo`）
+显卡只有一条队列，先交先做，做到一半不能打断。一个程序一次交很多长任务时，桌面的下一帧要排在它们后面。
+```bash
+sudo sysctl -w kern.opd2515.gpu_share=8          # 其他程序没做完的任务到上限时，先等自己最早的那个做完再交新的
+                                                 # 8：按任务长短定，1.5 毫秒以上 1 个，更短 4 个，不知道长短 2 个；1~7：固定个数；0：不限
+sudo sysctl -w kern.opd2515.gpu_frame_fence=1    # 一帧只等交出时已在队列里的任务和窗口服务自己的任务，不等别的程序后来交的
+sysctl kern.opd2515.gpu_share_status             # held：让位次数；job_us：最近一次让位的程序每个任务多久；shorter：少等了任务的帧数
+```
+- `gpu_share` 只在窗口服务 0.1 秒内画过东西、显卡已跑到当前允许的最高档附近时让位，每次最多等 0.2 秒。计算会变慢。
+- 用 NativeMetal 的程序自己会等显卡，`gpu_share` 不再让它等；这次提交已经等过前一个任务的也不再等。
+- `gpu_frame_fence` 如果等错任务，画面会撕裂或出现没画完的内容，看到就写回 0。
+- 单个任务本身很长（例如 30 毫秒）时，两个开关都不能让桌面插到它前面。
 
 ### 4. 每个应用占用的显存
 ```bash

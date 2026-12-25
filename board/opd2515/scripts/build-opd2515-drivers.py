@@ -423,6 +423,7 @@ nld_patches = [
         'extern bool opd2515_dpu_direct_start(void);\n'
         'extern bool opd2515_dpu_flip(uint32_t iova, uint32_t stride);\n'
         'extern bool opd2515_dpu_flushed(void);\n'
+        'extern bool opd2515_dpu_direct_ok(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
         'extern uint32_t opd2515_dpu_get_panel_fps(void);\n'
@@ -433,6 +434,8 @@ nld_patches = [
         'extern uint64_t opd2515_dpu_vblank_last_abs(void);\n'
         'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
+        'extern uint32_t opd2515_gpu_frame_seen(void);\n'
+        'extern uint32_t opd2515_gpu_frame_target(uint32_t now, uint32_t seen);\n'
         '}',
     ),
     (
@@ -526,6 +529,8 @@ nld_patches = [
         dpoCopyFrames=dpoCopyFrames+1;
         return true;
     }
+    // false after a run of display SMMU faults: directToBoot() and the copy show the picture. directOn stays, so direct scan-out can come back.
+    bool directOk() const {return dpout?opd2515_dpout_direct_ok():opd2515_dpu_direct_ok();}
     __attribute__((noinline)) void flipDpOut(uint32_t iova,uint32_t stride,const uint32_t sr[4],const uint32_t dr[4]) {
         shownStride=stride;
         if(!opd2515_dpout_flip(iova,stride,sr[0],sr[1],sr[2],sr[3],dr[0],dr[1],dr[2],dr[3])){directOn=false;}
@@ -726,8 +731,9 @@ nld_patches = [
         '    void tryStageNext() {',
         '''    void tryStageNext() {
         // All three direct-scanout entry points share this check. A staged
-        // frame would otherwise skip the screen-off pacing in kickOnce().
-        if(!dpout && opd2515_buttons_is_sleep_paced())return;''',
+        // frame would otherwise skip the screen-off pacing and the pause
+        // after a run of display SMMU faults in kickOnce().
+        if((!dpout && opd2515_buttons_is_sleep_paced()) || !directOk())return;''',
     ),
     (
         '    void armLatchTimer(bool initial) {',
@@ -829,7 +835,7 @@ nld_patches = [
     ),
     (
         '        if(directOn && !half && !gpuBypass && !latchRequest) {',
-        '        if(directOn && (dpout || __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE)) && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
+        '        if(directOn && (dpout || __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE)) && directOk() && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
     ),
     (
         '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);',
@@ -2105,6 +2111,29 @@ nld_patches = [
         '    IOLockUnlock(lock);\n'
         '}\n'
         'IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}',
+    ),
+    # kern.opd2515.gpu_frame_fence: the last GPU job at the time a frame was handed over (0 while it is off).
+    (
+        '    uint64_t validatedAtMach[8];',
+        '    uint32_t validatedSeen[8];   // no initializer, as for validatedAt\n'
+        '    uint32_t validatedSeenOf(const OriginalLegacySwapRequest *request) const {\n'
+        '        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedSeen[i];\n'
+        '        return 0;\n'
+        '    }\n'
+        '    uint64_t validatedAtMach[8];',
+    ),
+    (
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;',
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        const uint32_t seen=opd2515_gpu_frame_seen();\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;validatedSeen[i]=seen;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;validatedSeen[0]=seen;',
+    ),
+    (
+        '            fenceTarget=submitted;fenceCaptured=true;',
+        '            fenceTarget=opd2515_gpu_frame_target(submitted,validatedSeenOf(request));fenceCaptured=true;',
     ),
 ]
 nld_patched = nld_orig
@@ -3402,6 +3431,7 @@ sources = [
     KITS / 'Opd2515BatteryPack.h',
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
+    KITS / 'Opd2515DpuFault.h',
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
     *qcom_srcs,
@@ -3442,6 +3472,8 @@ sources = [
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
     KITS / 'Opd2515GpuRecoveryProto.h',
+    KITS / 'Opd2515GpuShare.h',
+    KITS / 'Opd2515AgxRoute.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
     KITS / 'Opd2515Rproc.h',

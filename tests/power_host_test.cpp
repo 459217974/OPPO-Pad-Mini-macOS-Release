@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../board/opd2515/package/Opd2515GpuShare.h"
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 
 using namespace opd2515_power;
@@ -1265,6 +1266,34 @@ static void testLowPowerMode() {
     assert(gpuTick(99u, true, 0u) == 7u && gpuTick(99u, false, 0u) == 17u);
 }
 
+// gpu_share asks whether the GPU runs as fast as it may. Under full load that is so whatever holds the clock down: the shell, the die, the
+// external cap (bandwidth, Low Power Mode), or several at once.
+static void testGpuCapPublished() {
+    static constexpr uint32_t kMhz[18] = {
+        0u, 195u, 301u, 403u, 500u, 589u, 646u, 714u, 732u, 795u, 826u, 891u, 925u, 975u, 1025u, 1075u, 1150u, 1225u
+    };
+    const uint32_t *shell = thermalPolicyParams(kThermalProfileBalanced).gpuShellCapMhz;
+    struct Case { uint8_t pressure; int32_t deciC; uint32_t external, cap; const uint32_t *table; };
+    const Case cases[] = {
+        {0u, 500, 0u, 17u, shell}, {1u, 500, 17u, 10u, shell}, {2u, 500, 17u, 6u, shell}, {3u, 500, 17u, 3u, shell},
+        {1u, 500, 17u, 9u, nullptr}, {1u, 500, 7u, 7u, shell}, {0u, 500, 12u, 12u, shell}, {1u, 1150, 17u, 1u, shell},
+    };
+    for (const Case &c : cases) {
+        GpuDcvsState st = {};
+        st.init(1u);
+        assert(st.capOpp == 17u);
+        uint64_t ms = 1000u;
+        uint32_t opp = 0u;
+        for (uint32_t i = 0u; i < 20u; ++i, ms += 16u)
+            opp = gpuDcvsStep(kMhz, st, 16000000ULL, 16000000ULL, true, false, c.deciC, true, c.pressure, ms, 50u, 1050, 1000, c.table, c.external);
+        assert(st.capOpp == c.cap && opp == c.cap && opd2515_gpu_share::fullSpeed(opp, st.capOpp));
+        // Idle: the step falls and the ceiling stays, so nobody is held.
+        for (uint32_t i = 0u; i < 20u; ++i, ms += 16u)
+            opp = gpuDcvsStep(kMhz, st, 0ULL, 16000000ULL, false, false, 500, false, c.pressure, ms, 50u, 1050, 1000, c.table, c.external);
+        assert(opp == 1u && st.capOpp == c.cap && (c.cap <= 2u || !opd2515_gpu_share::fullSpeed(opp, st.capOpp)));
+    }
+}
+
 static void testThermalReport() {
     ThermalReport r = {};
     uint64_t ms = 1000u;
@@ -1312,6 +1341,7 @@ int main() {
     testWave4BBgCapPolicy();
     testLowPowerMode();
     testThermalReport();
+    testGpuCapPublished();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

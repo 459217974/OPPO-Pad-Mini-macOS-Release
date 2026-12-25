@@ -198,6 +198,55 @@ uint32_t replay(const Plan &p, Journal &journal, const volatile uint32_t *saved,
     return space;
 }
 
+// A restart leaves the GPU's cache slices active: once they are switched off with the system running, the audio processor
+// hangs for good about a second later. The activation finds them active and leaves them as they are.
+// `off()` deactivates one slice. Returns whether it ran.
+template <class Off>
+bool sliceOff(bool restart, volatile uint32_t &on, Off off) {
+    if (restart || __atomic_exchange_n(&on, 0u, __ATOMIC_ACQ_REL) == 0u) return false;
+    off();
+    return true;
+}
+
+// TrustZone answers QCOM_SCM_V2_EBUSY while it works for another processor. The call is made again from the start then,
+// for about a second.
+constexpr int32_t  kScmBusy        = -12;
+constexpr uint32_t kScmBusyTries   = 40u;
+constexpr uint32_t kScmBusyWaitMs  = 25u;
+
+struct ScmBusy {
+    uint32_t used;
+
+    bool again(uint64_t x0) {
+        if (static_cast<int32_t>(static_cast<uint32_t>(x0)) != kScmBusy || used >= kScmBusyTries) return false;
+        ++used;
+        return true;
+    }
+};
+
+constexpr uint32_t kPasTries  = 3u;   // PAS_INIT_IMAGE of the zap shader
+constexpr uint32_t kPasWaitMs = 50u;
+
+// How often a restart tries to power the GPU up, and how long it stays off before a further try. The last pause lets the
+// supplies fall.
+constexpr uint32_t kPowerTries = 3u;
+constexpr uint32_t kPowerWaitMs[kPowerTries] = {0u, 20u, 500u};
+
+// `on()` brings the GPU up, `off()` takes its power away again and is true only when it is seen to be off. A GPU that may
+// still be on is not tried again.
+template <class On, class Off, class Wait>
+bool powerCycle(uint32_t &used, On on, Off off, Wait wait) {
+    for (used = 0u; used < kPowerTries;) {
+        if (used != 0u) {
+            if (!off()) return false;
+            wait(kPowerWaitMs[used]);
+        }
+        ++used;
+        if (on()) return true;
+    }
+    return false;
+}
+
 // kern.opd2515.gpu_recover_inject
 enum Inject : uint32_t {
     kInjectRelease = 0u,  // lets a hang made by 1..3 go on without a restart

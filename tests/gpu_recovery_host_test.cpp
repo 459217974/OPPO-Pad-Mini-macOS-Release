@@ -337,6 +337,44 @@ void testInject() {
 
 }  // namespace
 
+void testSlices() {
+    volatile uint32_t on = 1u;
+    int offs = 0;
+    const auto off = [&] { ++offs; };
+    CHECK(!sliceOff(true, on, off) && on == 1u && offs == 0);  // a restart leaves an active slice alone
+    CHECK(sliceOff(false, on, off) && on == 0u && offs == 1);
+    CHECK(!sliceOff(false, on, off) && offs == 1);
+}
+
+void testScmBusy() {
+    ScmBusy b{};
+    CHECK(!b.again(0u) && !b.again(1u) && !b.again(static_cast<uint64_t>(-1)) && b.used == 0u);
+    CHECK(b.again(0xfffffff4u));  // a 32-bit answer
+    for (uint32_t i = 1u; i < kScmBusyTries; ++i) CHECK(b.again(static_cast<uint64_t>(-12LL)));
+    CHECK(!b.again(static_cast<uint64_t>(-12LL)));  // a secure world that stays busy ends the call
+    CHECK(kScmBusyTries * kScmBusyWaitMs >= 600u);  // Linux qcom_scm waits 20 times 30 ms
+}
+
+void testPowerCycle() {
+    uint32_t used = 0u;
+    int ons = 0, offs = 0;
+    std::vector<uint32_t> waits;
+    const auto wait = [&](uint32_t ms) { waits.push_back(ms); };
+    CHECK(powerCycle(used, [&] { ++ons; return true; }, [&] { ++offs; return true; }, wait));
+    CHECK(used == 1u && ons == 1 && offs == 0 && waits.empty());
+    ons = 0;
+    CHECK(powerCycle(used, [&] { return ++ons == 3; }, [&] { ++offs; return true; }, wait));
+    CHECK(used == 3u && ons == 3 && offs == 2 && (waits == std::vector<uint32_t>{20u, 500u}));
+    ons = offs = 0;
+    CHECK(!powerCycle(used, [&] { ++ons; return false; }, [&] { ++offs; return true; }, wait));
+    CHECK(used == kPowerTries && ons == 3 && offs == 2);
+    // Not seen off: no further try, and no wait before giving up.
+    ons = 0;
+    waits.clear();
+    CHECK(!powerCycle(used, [&] { ++ons; return false; }, [] { return false; }, wait));
+    CHECK(used == 1u && ons == 1 && waits.empty());
+}
+
 int main() {
     testStall();
     testLimit();
@@ -354,6 +392,9 @@ int main() {
     testWrap();
     testRandom();
     testInject();
+    testSlices();
+    testScmBusy();
+    testPowerCycle();
     std::puts("gpu_recovery_host_test: OK");
     return 0;
 }

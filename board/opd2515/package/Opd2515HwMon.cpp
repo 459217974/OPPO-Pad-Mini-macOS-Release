@@ -63,10 +63,18 @@ void     opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64
 void     opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
 uint32_t opd2515_gpu_recover_get(void);
 int      opd2515_gpu_recover_set(uint32_t on);
+uint32_t opd2515_gpu_share_get(void);
+bool     opd2515_gpu_share_set(uint32_t jobs);
+bool     opd2515_gpu_frame_fence_get(void);
+void     opd2515_gpu_frame_fence_set(bool on);
+void     opd2515_gpu_share_format(char *buf, size_t cap);
 int      opd2515_gpu_recover_inject(uint32_t what);
 void     opd2515_gpu_recover_format(char *buf, size_t cap);
 uint32_t opd2515_agx_lazy_mb(void);
 void     opd2515_agx_set_lazy_mb(uint32_t mb);
+int      opd2515_agx_nm_set(const char *names);
+void     opd2515_agx_nm_get(char *buf, size_t cap);
+void     opd2515_agx_nm_status(char *buf, size_t cap);
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -78,6 +86,10 @@ void     opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_fps_check_run(void);
 uint32_t opd2515_dpu_fps_check_get(void);
 void     opd2515_dpu_fps_check_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_fault_keep_get(void);
+void     opd2515_dpu_fault_keep_set(bool on);
+bool     opd2515_dpu_fault_inject(uint32_t flips, bool external);
+void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
                                       uint32_t *outIn2p95Us, uint32_t *outScanOvl);
@@ -195,6 +207,9 @@ static struct sysctl_oid       gOidAutoRefreshIdleMs = {};
 static struct sysctl_oid       gOidAutoRefreshStatus = {};
 static struct sysctl_oid       gOidFpsCheck = {};
 static struct sysctl_oid       gOidFpsCheckStatus = {};
+static struct sysctl_oid       gOidDpuFaultKeep = {};
+static struct sysctl_oid       gOidDpuFaultInject = {};
+static struct sysctl_oid       gOidDpuFaultStatus = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -220,6 +235,10 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {};
+static struct sysctl_oid       gOidGpuShare = {};
+static struct sysctl_oid       gOidGpuFrameFence = {};
+static struct sysctl_oid       gOidGpuShareStatus = {};
+static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -943,6 +962,31 @@ static int sysctlFpsCheckStatus(struct sysctl_oid *, void *, int, struct sysctl_
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fps_check_format);
 }
 
+static int sysctlDpuFaultKeep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_dpu_fault_keep_get() ? 1 : 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_dpu_fault_keep_set(val != 0);
+    }
+    return err;
+}
+
+static int sysctlDpuFaultInject(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < -100 || val > 100) return EINVAL;
+        // dpu_fault_keep is 0, or no external display is on
+        if (!opd2515_dpu_fault_inject(static_cast<uint32_t>(val < 0 ? -val : val), val < 0)) return EPERM;
+    }
+    return err;
+}
+
+static int sysctlDpuFaultStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fault_format);
+}
+
 static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = opd2515_wifi_get_auto_rejoin() ? 1 : 0;
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -1210,6 +1254,41 @@ static int sysctlGpuLazy(struct sysctl_oid *, void *, int, struct sysctl_req *re
     return 0;
 }
 
+static int sysctlGpuShare(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(opd2515_gpu_share_get());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    return val >= 0 && opd2515_gpu_share_set(static_cast<uint32_t>(val)) ? 0 : EINVAL;
+}
+
+static int sysctlGpuFrameFence(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_gpu_frame_fence_get() ? 1 : 0;
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    opd2515_gpu_frame_fence_set(val != 0);
+    return 0;
+}
+
+static int sysctlGpuShareStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 192u, opd2515_gpu_share_format);
+}
+
+static int sysctlNmList(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kCap = 160u;
+    auto *names = static_cast<char *>(IOMallocZeroData(kCap));
+    if (!names) return ENOMEM;
+    opd2515_agx_nm_get(names, kCap);
+    int err = sysctl_handle_string(nullptr, names, static_cast<int>(kCap), req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && opd2515_agx_nm_set(names) != 0) err = EINVAL;
+    IOFreeData(names, kCap);
+    return err;
+}
+
+static int sysctlNmStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 384u, opd2515_agx_nm_status);
+}
+
 static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
@@ -1275,6 +1354,7 @@ static void registerSysctls() {
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
+    const int kRwStringRoot = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
     regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
     regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
@@ -1298,6 +1378,9 @@ static void registerSysctls() {
     regChild(&gOidAutoRefreshStatus, "auto_refresh_status", kRoString, sysctlAutoRefreshStatus, "A", "Automatic refresh rate: current rates, switch and failure counts, timings");
     regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");
     regChild(&gOidFpsCheckStatus, "fps_check_status", kRoString, sysctlFpsCheckStatus, "A", "Panel registers read by fps_check");
+    regChild(&gOidDpuFaultKeep, "dpu_fault_keep", kRwIntRoot, sysctlDpuFaultKeep, "I", "1: a display SMMU fault costs one picture; 0: it ends direct scan-out until restart");
+    regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault of the panel, -1..-100 of the external display");
+    regChild(&gOidDpuFaultStatus, "dpu_fault_status", kRoString, sysctlDpuFaultStatus, "A", "Display SMMU faults and direct scan-out state");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
@@ -1324,6 +1407,11 @@ static void registerSysctls() {
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
     regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
+    regChild(&gOidGpuShare,    "gpu_share",    kRwIntRoot, sysctlGpuShare, "I", "Unfinished GPU jobs a program may have while the window server draws (0=any, 1..7, 8=by their length)");
+    regChild(&gOidGpuFrameFence, "gpu_frame_fence", kRwIntRoot, sysctlGpuFrameFence, "I", "1: a frame waits only for the GPU jobs queued when it was handed over");
+    regChild(&gOidGpuShareStatus, "gpu_share_status", kRoString, sysctlGpuShareStatus, "A", "GPU submissions held and frames that waited for less");
+    regChild(&gOidNmList,      "nm_list",      kRwStringRoot, sysctlNmList, "A", "Processes that get NativeMetal when they start: NAME,NAME | / | /,-NAME | off | boot=the boot arguments decide");
+    regChild(&gOidNmStatus,    "nm_status",    kRoString, sysctlNmStatus, "A", "NativeMetal list in effect and the fallback's strikes");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }

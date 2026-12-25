@@ -73,13 +73,14 @@
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxRoute.h"
+#include "Opd2515GpuShare.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
 extern "C" void proc_selfname(char * buf, int size);
 extern "C" int proc_selfpid(void);
-static uint32_t native_gop_swaps_accepted(void) { return 0; }
-extern "C" void agx_nm_left(int pid);
+extern "C" volatile uint32_t native_legacy_swap_accepted_count;
 static volatile int native_gpu_nm_kind = 0;
 static uint32_t hakios_icequiet(uint32_t family) { (void)family; return 0; }
 extern "C" void opd2515_agx_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp");
@@ -386,6 +387,10 @@ void ml_phys_write_word(vm_offset_t paddr, unsigned int data);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
 void opd2515_gpu_agx_stat(void * line);
+uint32_t opd2515_gpu_share_get(void);                                  /* the compositor's share of the queue (Opd2515GpuShare.h) */
+bool opd2515_gpu_share_now(uint64_t now_ns);
+void opd2515_gpu_share_drew(uint32_t fence, uint64_t now_ns);
+void opd2515_gpu_share_held(uint64_t length_ns);
 uint32_t opd2515_gpu_close_wait_ms(void);
 void opd2515_gpu_space_exempt(uint32_t space);
 uint32_t opd2515_gpu_space_faults(uint32_t space);
@@ -1420,6 +1425,9 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn backBo(AGXBo * bo);
 	uint32_t reserved_;             /* buffers with `later` and an iova: what the next submission has to back */
 	int pid_;                       /* gains1 (P6): the opening process, for the memory telemetry's per-client row */
+	opd2515_gpu_share::Share share_;        /* its latest jobs, under lock_ */
+	bool compositor_;
+	IOReturn giveWay(void);
 	/* render1: one fence wait of the client's (outside lock_: atomics) */
 	void noteWait(uint64_t abs)
 	{
@@ -1467,6 +1475,8 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 	bzero(name_, sizeof(name_));
 	proc_selfname(name_, sizeof(name_));
 	pid_ = proc_selfpid();
+	compositor_ = agx_is_render_server(name_, sizeof(name_));
+	bzero(&share_, sizeof(share_));
 	refused_ = 0;
 	task_ = owningTask;
 	lock_ = IOLockAlloc();
@@ -2473,6 +2483,43 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 }
 
 /*
+ * Waits until this client has fewer unfinished jobs than kern.opd2515.gpu_share allows it (Opd2515GpuShare.h). lock_ is held on the way in and
+ * out, and given up while waiting, as for a submission's wait_fence.
+ */
+IOReturn
+AGXDeviceUserClient::giveWay(void)
+{
+	uint64_t began = 0, now = 0;
+	bool held = false;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &began);
+	for (now = began; now - began < opd2515_gpu_share::kHoldNs && opd2515_gpu_share_now(now);) {
+		uint32_t oldest = 0;
+		const uint32_t n = opd2515_gpu_share::unfinished(share_, [this](uint32_t f) { return gpu_->done(f); }, oldest);
+
+		if (n < opd2515_gpu_share::most(opd2515_gpu_share_get(), share_.lengthNs) || oldest == 0) {
+			break;
+		}
+		if (!held) {
+			held = true;
+			opd2515_gpu_share_held(share_.lengthNs);
+		}
+		IOLockUnlock(lock_);
+		const int k = gpu_->wait(oldest, (uint32_t)((opd2515_gpu_share::kHoldNs - (now - began)) / 1000000) + 1);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		IOLockLock(lock_);
+		if (closed_ || stopped_) {
+			return kIOReturnNotReady;
+		}
+		if (k != 0) {
+			break;          /* a very long job, or the GPU is being restarted: the submission goes on */
+		}
+		opd2515_gpu_share::ended(share_, oldest, now);
+	}
+	return kIOReturnSuccess;
+}
+
+/*
  * The methods over the GPU half (in and out are exact records, checked). Answers as Adreno740's NativeAdrenoUserClient
  * (a8fa18f .cpp:203-784) and as Turnip's darwin backend reads them (UniXNU 9248bdac patches/mesa/turnip-darwin-kmd.patch).
  */
@@ -3155,6 +3202,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXSubmitView * s = view;
 		uint32_t fence = 0;
 		int k;
+		bool waited = false;
 
 		if (s == NULL) {
 			/* method 5's record (KFP: methods 19 and 21 come with their view, AGXDeviceUserClient::manifest) */
@@ -3184,6 +3232,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				uint32_t ms = s->wait_timeout_ns == 0 ? 0 : s->wait_timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 				    (uint32_t)((s->wait_timeout_ns + 999999) / 1000000);
 
+				waited = true;
 				IOLockUnlock(lock_);
 				{
 					const uint64_t began = mach_absolute_time();
@@ -3201,6 +3250,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					break;
 				}
 			}
+		}
+		/* before ib_ and dw_ are filled: they are the connection's, and lock_ is given up while waiting */
+		if (opd2515_gpu_share::applies(opd2515_gpu_share_get(), compositor_, view != NULL, waited) &&
+		    (r = giveWay()) != kIOReturnSuccess) {
+			break;
 		}
 		for (uint32_t i = 0; i < s->buffer_count && r == kIOReturnSuccess; i++) {
 			const AGXAbiSubmitBuffer * b = &s->buffers[i];
@@ -3360,6 +3414,15 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		last_ = fence;
+		if (gpu_ == &agx_a840) {
+			uint64_t now = 0;
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+			opd2515_gpu_share::give(share_, fence, now);
+			if (compositor_) {
+				opd2515_gpu_share_drew(fence, now);
+			}
+		}
 		if (impinval_ && invN_ != 0) {
 			/* KINV: its completion walks the list (the ring full: the oldest goes, a later fence's walk covers it) */
 			if (ipN_ == kInvPend) {
@@ -3716,203 +3779,202 @@ agx_mark(uint32_t value)
 	IOLockUnlock(agx_marks_lock);
 }
 
-/* is name one of list's comma-separated names (compared whole) */
+/*
+ * Who is told NativeMetal's names, and the way back (Opd2515AgxRoute.h). The state is shared by the processes that read the
+ * accelerator's properties and by sysctl, under agx_nm_lock.
+ *
+ * Nothing calls the driver when a process ends. A window server that asks shows that the one before it is gone.
+ */
+static struct agx_nmfb agx_nmfb_live;
+static struct agx_nm_list agx_nm_now;
+static IOLock * agx_nm_lock;
+
+static uint32_t agx_nm_one(void);
+
 static bool
-agx_list_has(const char * list, const char * name)
+agx_nm_enter(void)
 {
-	size_t n = strnlen(name, 64);
+	if (agx_nm_lock == NULL) {
+		IOLock * lock = IOLockAlloc();
 
-	for (const char * at = list; n != 0 && *at != '\0';) {
-		const char * end = at;
-
-		while (*end != '\0' && *end != ',') {
-			end++;
+		if (lock != NULL && !OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&agx_nm_lock)) {
+			IOLockFree(lock);
 		}
-		if ((size_t)(end - at) == n && strncmp(at, name, n) == 0) {
-			return true;
-		}
-		at = *end == ',' ? end + 1 : end;
 	}
-	return false;
+	if (agx_nm_lock == NULL) {
+		return false;
+	}
+	IOLockLock(agx_nm_lock);
+	return true;
 }
 
-/*
- * NMR (b) (5 Dec), agx-nmfb (built in =1; agx-nmfb=0 on a line: strikes are counted and logged, nothing is turned off):
- * the way back to AdrenoMetal when the render server cannot start on NativeMetal. Run wsnm1 is the case: WindowServer
- * aborted 14 times ("Metal failed to build render pipeline", 0.7 s apart) until the watchdog's panic at 514 s; an
- * installed system would do that at every boot.
- * Sheng's way first: UniXNU-sheng has one plug-in and no way back to another; what it has is the shape, the kernel sees
- * the failure, counts it and keeps the older path (package/LegacyDisplayProbe.cpp:293-295 at 2ba1857,
- * native_legacy_gpu_fallback_observed; BSD-2-Clause-Patent, the method only). Ours:
- *   told    the render server is given NativeMetal's names (agx_note_read / serializeProperties): its pid and the
- *           display's accepted swaps are kept
- *   strike  that process ends (bsd/kern/kern_exit.c exit_with_reason -> agx_nm_left) and the display accepted no swap
- *           since it was told; an end after a swap clears the count (a later crash is another fault, not this one)
- *   off     the second strike in a row: agx_nmv2() answers false for every process until the next boot, so the next
- *           WindowServer launchd starts reads the registry's names, AdrenoMetal's. Nothing is stored: each boot tries
- *           NativeMetal again.
- * Two strikes take about 2 s in wsnm1's pattern; the watchdog waits 120 s. 20 bytes of __bss (the strong kernel's __DATA
- * had 6871 bytes of slack at db6b4ece).
- */
-struct agx_nmfb {
-	volatile SInt32 pid;    /* the render server that was told NativeMetal's names; 0: none */
-	uint32_t swaps;         /* the display's accepted swaps then */
-	uint32_t strikes;       /* ends before a swap, in a row */
-	uint32_t off;           /* 1: agx-nmv2 is off for this boot */
-	uint32_t said;          /* the "armed" line is out */
-};
-enum { kAGXNmfbNone = 0, kAGXNmfbCleared, kAGXNmfbStrike, kAGXNmfbOff };
+static uint64_t
+agx_nm_ms(void)
+{
+	uint64_t ns = 0;
 
-static struct agx_nmfb agx_nmfb_live;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
 
-static uint32_t agx_nm_one(void);     /* NMP2, below */
-
-/*
- * KERN (7 Dec, owner: NativeMetal is THE route, no silent way back). With agx-nmone on (built in: the default) the
- * fallback is never armed: a render server that dies on NativeMetal before its first swap is logged loudly (each
- * strike, "agx: NM-ONLY: ... no fallback"), the routing stays NativeMetal and AdrenoMetal stays installed but unused.
- * agx-nmone=0 (the off word) restores the code before it, agx-nmfb=1 from the built-in list arming the fallback again.
- */
+/* agx_nm_lock is held */
 static bool
 agx_nmfb_armed(void)
 {
-	uint32_t v = 0;         /* (default 0 here; built in =1) */
+	uint32_t v = 0;
+	int nmfb = PE_parse_boot_argn("agx-nmfb", &v, sizeof(v)) ? (v != 0) : -1;
 
-	return agx_nm_one() == 0 && PE_parse_boot_argn("agx-nmfb", &v, sizeof(v)) && v != 0;
-}
-
-static void
-agx_nmfb_told(struct agx_nmfb * s, int pid, uint32_t swaps)
-{
-	if (pid != 0 && s->pid != pid) {
-		s->swaps = swaps;
-		s->pid = pid;
-	}
-}
-
-static int
-agx_nmfb_left(struct agx_nmfb * s, int pid, uint32_t swaps, bool armed)
-{
-	if (pid == 0 || s->pid != pid) {
-		return kAGXNmfbNone;
-	}
-	s->pid = 0;
-	if (swaps != s->swaps) {
-		s->strikes = 0;
-		return kAGXNmfbCleared;
-	}
-	s->strikes++;
-	if (armed && s->strikes >= 2 && s->off == 0) {
-		s->off = 1;
-		return kAGXNmfbOff;
-	}
-	return kAGXNmfbStrike;
+	return agx_nm_way_back(&agx_nm_now, agx_nm_one(), nmfb);
 }
 
 /* the same steps on a counter of its own (the kernel client's self-test calls it: QEMU has no render server that swaps) */
 static bool
 agx_nmfb_selftest(void)
 {
+	const uint64_t live = kAGXNmfbLiveMs;
 	struct agx_nmfb t = {}, u = {};
 	bool ok;
 
-	agx_nmfb_told(&t, 100, 5);
-	ok = agx_nmfb_left(&t, 99, 5, true) == kAGXNmfbNone && agx_nmfb_left(&t, 100, 5, true) == kAGXNmfbStrike && t.off == 0;
-	agx_nmfb_told(&t, 101, 5);
-	ok = ok && agx_nmfb_left(&t, 101, 6, true) == kAGXNmfbCleared && t.strikes == 0;
-	agx_nmfb_told(&t, 102, 6);
-	ok = ok && agx_nmfb_left(&t, 102, 6, true) == kAGXNmfbStrike && agx_nmfb_left(&t, 102, 6, true) == kAGXNmfbNone;
-	agx_nmfb_told(&t, 103, 6);
-	ok = ok && agx_nmfb_left(&t, 103, 6, true) == kAGXNmfbOff && t.off == 1 && t.strikes == 2;
-	agx_nmfb_told(&u, 104, 0);
-	ok = ok && agx_nmfb_left(&u, 104, 0, false) == kAGXNmfbStrike;
-	agx_nmfb_told(&u, 105, 0);
-	ok = ok && agx_nmfb_left(&u, 105, 0, false) == kAGXNmfbStrike && u.off == 0 && u.strikes == 2;
+	agx_nmfb_told(&t, 100, 5, 0);
+	ok = agx_nmfb_left(&t, 99, 5, 1, true) == kAGXNmfbNone && agx_nmfb_left(&t, 100, 5, 1, true) == kAGXNmfbStrike && t.off == 0;
+	agx_nmfb_told(&t, 101, 5, 0);
+	ok = ok && agx_nmfb_left(&t, 101, 6, live, true) == kAGXNmfbCleared && t.strikes == 0;
+	agx_nmfb_told(&t, 102, 6, 0);
+	ok = ok && agx_nmfb_left(&t, 102, 6, live, true) == kAGXNmfbStrike && agx_nmfb_left(&t, 102, 6, live, true) == kAGXNmfbNone;
+	agx_nmfb_told(&t, 103, 6, 0);
+	ok = ok && agx_nmfb_left(&t, 103, 7, live - 1, true) == kAGXNmfbOff && t.off == 1 && t.strikes == 2;
+	agx_nmfb_told(&u, 104, 0, 0);
+	ok = ok && agx_nmfb_left(&u, 104, 0, 1, false) == kAGXNmfbStrike;
+	agx_nmfb_told(&u, 105, 0, 0);
+	ok = ok && agx_nmfb_left(&u, 105, 0, 1, false) == kAGXNmfbStrike && u.off == 0 && u.strikes == 2;
 	return ok;
 }
 
-/* the render server is being told NativeMetal's names */
+/* the window server asks: the one before it has ended */
+static void
+agx_nm_server_asks(void)
+{
+	struct agx_nmfb * s = &agx_nmfb_live;
+	int pid = proc_selfpid(), was, what = kAGXNmfbNone;
+	uint32_t strikes = 0;
+
+	if (!agx_nm_enter()) {
+		return;
+	}
+	was = s->pid;
+	if (was != 0 && was != pid) {
+		what = agx_nmfb_left(s, was, native_legacy_swap_accepted_count, agx_nm_ms(), agx_nmfb_armed());
+		strikes = s->strikes;
+	}
+	IOLockUnlock(agx_nm_lock);
+	if (what == kAGXNmfbCleared) {
+		IOLog("agx: nm: %s[%d] ended after a working minute: no strike\n", kRenderServer, was);
+	} else if (what != kAGXNmfbNone) {
+		IOLog("agx: nm strike %u: %s[%d] ended early on NativeMetal%s\n", strikes, kRenderServer, was,
+		    what == kAGXNmfbOff ? "; every process that starts now gets AdrenoMetal" : "");
+	}
+}
+
+/* the window server is being told NativeMetal's names */
 static void
 agx_nm_told(void)
 {
 	struct agx_nmfb * s = &agx_nmfb_live;
+	bool armed, say;
 
-	agx_nmfb_told(s, proc_selfpid(), native_gop_swaps_accepted());
-	if (s->said == 0) {
-		s->said = 1;
-		if (agx_nm_one() != 0) {
-			IOLog("agx: NM-ONLY (agx-nmone=1): %s is on NativeMetal with no fallback; ends before its first swap are "
-			    "logged, the route stays (agx-nmone=0 brings the AdrenoMetal fallback back)\n", kRenderServer);
-		} else {
-			IOLog("agx: nm fallback %s: 2 ends of %s before its first swap %s\n", agx_nmfb_armed() ? "armed (agx-nmfb=1)" :
-			    "not armed (agx-nmfb=0)", kRenderServer, agx_nmfb_armed() ? "turn agx-nmv2 off for this boot" :
-			    "are counted, agx-nmv2 stays");
-		}
+	if (!agx_nm_enter()) {
+		return;
+	}
+	agx_nmfb_told(s, proc_selfpid(), native_legacy_swap_accepted_count, agx_nm_ms());
+	armed = agx_nmfb_armed();
+	say = s->said == 0;
+	s->said = 1;
+	IOLockUnlock(agx_nm_lock);
+	if (say) {
+		IOLog("agx: nm fallback %s: 2 early ends of %s in a row %s\n", armed ? "armed" : "not armed", kRenderServer,
+		    armed ? "turn NativeMetal off" : "are counted, NativeMetal stays");
 	}
 }
 
-void
-agx_nm_left(int pid)
-{
-	struct agx_nmfb * s = &agx_nmfb_live;
-	bool armed;
+/* sysctl kern.opd2515.nm_list: who is on NativeMetal from now on; a process that has its device keeps it */
+extern "C" int opd2515_agx_nm_set(const char * names);
+extern "C" void opd2515_agx_nm_get(char * buf, size_t cap);
+extern "C" void opd2515_agx_nm_status(char * buf, size_t cap);
 
-	if (s->pid == 0 || s->pid != pid) {
+extern "C" int
+opd2515_agx_nm_set(const char * names)
+{
+	bool ok;
+
+	if (!agx_nm_enter()) {
+		return -1;
+	}
+	ok = agx_nm_list_set(&agx_nm_now, names);
+	if (ok) {
+		agx_nmfb_live.strikes = 0;
+		agx_nmfb_live.off = 0;
+		agx_nmfb_live.said = 0;
+	}
+	IOLockUnlock(agx_nm_lock);
+	return ok ? 0 : -1;
+}
+
+/* as it is written: "boot", "off" or the names */
+extern "C" void
+opd2515_agx_nm_get(char * buf, size_t cap)
+{
+	if (cap == 0 || !agx_nm_enter()) {
 		return;
 	}
-	armed = agx_nmfb_armed();
-	switch (agx_nmfb_left(s, pid, native_gop_swaps_accepted(), armed)) {
-	case kAGXNmfbCleared:
-		IOLog("agx: nm: %s[%d] left after its swaps: no strike\n", kRenderServer, pid);
-		break;
-	case kAGXNmfbStrike:
-		if (agx_nm_one() != 0) {
-			/* KERN: loud, every time (no silence, no switch): NativeMetal failed the render server */
-			IOLog("agx: NM-ONLY FAILURE %u: %s[%d] left before its first swap on NativeMetal; no fallback (agx-nmone=1), "
-			    "the route stays NativeMetal\n", s->strikes, kRenderServer, pid);
-			break;
-		}
-		IOLog("agx: nm strike %u%s: %s[%d] left before its first swap\n", s->strikes, armed ? " of 2" : " (not armed)",
-		    kRenderServer, pid);
-		break;
-	case kAGXNmfbOff:
-		IOLog("agx: nm strike %u of 2: %s[%d] left before its first swap\n", s->strikes, kRenderServer, pid);
-		IOLog(agx_nm_one() == 0 ? "agx: nm fallback: agx-nmv2 is off for this boot, every process reads AdrenoMetal's names\n" :
-		    native_gpu_nm_kind == 2 ? "agx: nm fallback: this image's one plug-in is NativeMetal: the way back is the "
-		    "AdrenoMetal image\n" : "agx: nm fallback: agx-nmone routing is off for this boot, every process reads the "
-		    "registry's names (AdrenoMetal)\n");
-		break;
-	default:
-		break;
+	strlcpy(buf, !agx_nm_now.set ? "boot" : agx_nm_now.names[0] == '\0' ? "off" : agx_nm_now.names, cap);
+	IOLockUnlock(agx_nm_lock);
+}
+
+extern "C" void
+opd2515_agx_nm_status(char * buf, size_t cap)
+{
+	char boot[192];
+	const char * list;
+
+	if (!agx_nm_enter()) {
+		return;
 	}
+	list = agx_nm_active_list(&agx_nm_now, agx_nm_one(), PE_parse_boot_arg_str("agx-nmv2", boot, sizeof(boot)) ? boot : NULL);
+	snprintf(buf, cap, "from=%s list=\"%s\" fallback=%s strikes=%u off=%u server=%d\n", agx_nm_now.set ? "sysctl" : "boot",
+	    list != NULL ? list : "", agx_nmfb_armed() ? "on" : "off", agx_nmfb_live.strikes, agx_nmfb_live.off, agx_nmfb_live.pid);
+	IOLockUnlock(agx_nm_lock);
 }
 
 /*
- * NMPREP P4 (NMPLAN M5), boot-arg agx-nmv2=<proc>[,<proc>...] (absent: nothing changes): the processes named (proc_selfname,
- * compared whole, as iceagx_clients) are told MetalPluginName NMAdrenoMetal and MetalPluginClassName NMAdrenoMetalDevice,
- * NativeMetal's renamed bundle and class (runs/nmprep/nm0b 2afc9f0; NMPORT B1, B3), installed beside our AdrenoMetal plug-in,
- * which every other process keeps (the registry's values). Both ways user space reads properties are answered: by key
- * (IORegistryEntryCreateCFProperty / SearchCFProperty -> copyProperty, the three overloads below: how WindowServer reads
- * MetalPluginName here, the "reads MetalPluginName" line, and how iPadOS Metal reads both keys, UniXNU 2026-11-25
- * scripts/audit-target-metal-discovery.py:197-200) and the whole table (IORegistryEntryCreateCFProperties ->
- * serializeProperties, below). They also pass iceagx_clients. Read at each use, up to 191 bytes (no static: __DATA is full).
+ * The processes of the list that counts (proc_selfname, compared whole, as iceagx_clients) are told MetalPluginName
+ * NMAdrenoMetal and MetalPluginClassName NMAdrenoMetalDevice, NativeMetal's renamed bundle and class, installed beside our
+ * AdrenoMetal plug-in, which every other process keeps (the registry's values). Both ways user space reads properties are
+ * answered: by key (IORegistryEntryCreateCFProperty / SearchCFProperty -> copyProperty, the three overloads below) and the
+ * whole table (IORegistryEntryCreateCFProperties -> serializeProperties, below). They also pass iceagx_clients.
  *
- * NMR (a) (5 Dec), NMALL (6 Dec), agx-nmv2=/ : every process. Sheng's way first: UniXNU-sheng has no list at all, its
- * accelerator carries one MetalPluginName for every process (package/GpuPowerProbe.cpp:1405-1409 at 2ba1857,
- * BSD-2-Clause-Patent; the method only). Here the list that is exactly "/" names everyone; a list of names is compared
- * whole as before. "/" is the one byte no process name can hold (the name is a path's last component), so it stands for
- * no real process, and the kit builder passes it: UniXNU's payload.py check_args takes [A-Za-z0-9_.,/-:=] in a value
- * and refused NMR (a)'s first spelling "*" before any boot, so "*" is gone (a name like any other now: it matches
- * nobody). Still off unless the line has the word: nothing is built in. 10 bytes on the line, not the 21 of
- * agx-nmv2=WindowServer.
+ * Which list counts, the first that applies:
+ *   1. sysctl kern.opd2515.nm_list, unless it says "boot" (the value after a start). It replaces the boot arguments.
+ *   2. with agx-nmone=0 on the line, agx-nmv2=<list>.
+ *   3. neither: agx_nm_route's own rule, AdrenoMetal for everyone.
+ * "/" is the one byte no process name can hold (the name is a path's last component) and names everyone; a kit builder's
+ * check of the line accepts it, unlike "*". 1: NativeMetal, 0: AdrenoMetal, -1: no list counts.
  */
-__attribute__((noinline)) static bool
-agx_nmv2(const char * name)
+__attribute__((noinline)) static int
+agx_nm_by_list(const char * name)
 {
-	char list[192];
+	char boot[192];
+	const char * list;
+	int route = -1;
 
-	return agx_nmfb_live.off == 0 && name[0] != '\0' && PE_parse_boot_arg_str("agx-nmv2", list, sizeof(list)) &&
-	       ((list[0] == '/' && list[1] == '\0') || agx_list_has(list, name));      /* (off: NMR (b), above) */
+	if (!agx_nm_enter()) {
+		return 0;
+	}
+	list = agx_nm_active_list(&agx_nm_now, agx_nm_one(), PE_parse_boot_arg_str("agx-nmv2", boot, sizeof(boot)) ? boot : "");
+	if (list != NULL) {
+		route = agx_nmfb_live.off == 0 && agx_nm_listed(list, name) ? 1 : 0;
+	}
+	IOLockUnlock(agx_nm_lock);
+	return route;
 }
 
 /*
@@ -3921,9 +3983,9 @@ agx_nmv2(const char * name)
  * MetalPluginName for all (package/GpuPowerProbe.cpp:1405-1409 at 2ba1857, BSD-2-Clause-Patent, the method only), and
  * UniXNU / huanmeng choose NativeMetal or m2v when the image is built (gpu_backend), the other image being the way back.
  * The image here is this boot's addon (native_gpu_nm_kind, kern_exec.c): kind 1 (NMAdrenoMetal.bundle): every process is
- * told NativeMetal's names until agx-nmfb turns them off; kind 2 (NativeMetal under NativeAdrenoMetal): the registry's
+ * told NativeMetal's names until the way back turns them off; kind 2 (NativeMetal under NativeAdrenoMetal): the registry's
  * names ARE NativeMetal's, nothing is overridden; kind 0 / -1 (an AdrenoMetal image): the registry's, as before. With the
- * word on agx-nmv2 is not read (the addon replaces it); agx-nmone=0 is the code before it: agx_nmv2(), the list or "/".
+ * word on agx-nmv2 is not read (the addon replaces it). A list set by sysctl counts whatever the word says.
  * 0: the registry's names (AdrenoMetal), 1: NMAdrenoMetal's, 2: the registry's, which are NativeMetal's.
  */
 static uint32_t
@@ -3938,8 +4000,10 @@ agx_nm_one(void)
 static int
 agx_nm_route(const char * name)
 {
-	if (agx_nm_one() == 0) {
-		return agx_nmv2(name) ? 1 : 0;
+	int route = agx_nm_by_list(name);
+
+	if (route >= 0) {
+		return route;
 	}
 	if (native_gpu_nm_kind == 2) {
 		return 2;
@@ -3973,8 +4037,8 @@ agx_nm_count(int route, const char * name, const char * key)
  * draws on the CPU. The only tablet login whose Dock, menu bar and widgets drew (runs/w3-power-ds/20261115-170130, 8 spaces)
  * had 11 clients refused that way; with 32 spaces every client got a device and iconservicesagent aborted under Core Image.
  * macos-uke gives only WindowServer a device unless uke-metal-clients= names more (gpu/plugin/0001-macos-windowserver.patch).
- * The kernel's own clients (the self-tests) are never refused. Read once, at the first open. The agx-nmv2 processes are
- * listed too (NMPREP P4: no need to name them twice on the line).
+ * The kernel's own clients (the self-tests) are never refused. Read once, at the first open. NativeMetal's processes are
+ * listed too.
  */
 static bool
 agx_client_listed(const char * name)
@@ -3985,7 +4049,7 @@ agx_client_listed(const char * name)
 	if (state < 0) {
 		state = PE_parse_boot_arg_str("iceagx_clients", list, sizeof(list)) && list[0] != '\0' ? 1 : 0;
 	}
-	return state == 0 || agx_list_has(list, name) || agx_nm_route(name) != 0;     /* (agx-nmone=0: agx_nmv2) */
+	return state == 0 || agx_list_has(list, name) || agx_nm_route(name) != 0;
 }
 
 /* type 0x4147 with iceagx_client=1: the ABI v2 client (its GPU space when the GPU serves); every other open refused, named */
@@ -4053,7 +4117,7 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 }
 
 /*
- * who looks for the plug-in: Metal's discovery reads MetalPluginName in every process that asks for a device. For an agx-nmv2
+ * who looks for the plug-in: Metal's discovery reads MetalPluginName in every process that asks for a device. For a NativeMetal
  * process (above) the answer to MetalPluginName / MetalPluginClassName is NativeMetal's (returned, retained), and the line
  * says so for both keys; NULL: the registry's value.
  */
@@ -4061,7 +4125,7 @@ static OSObject *
 agx_note_read(const char * key)
 {
 	char name[33] = {};
-	bool plugin, routed;
+	bool plugin, routed, server;
 	const char * nm;
 	int route;
 
@@ -4074,9 +4138,13 @@ agx_note_read(const char * key)
 	}
 	nm = plugin ? "NMAdrenoMetal" : "NMAdrenoMetalDevice";
 	proc_selfname(name, sizeof(name));
-	route = agx_nm_route(name);     /* NMP2: agx-nmone=0: agx_nmv2(name) as before */
+	server = agx_is_render_server(name, sizeof(name));
+	if (server) {
+		agx_nm_server_asks();
+	}
+	route = agx_nm_route(name);
 	routed = route == 1;
-	if (route != 0 && agx_is_render_server(name, sizeof(name))) {
+	if (route != 0 && server) {
 		agx_nm_told();
 	}
 	agx_nm_count(route, name, key);
@@ -4084,7 +4152,7 @@ agx_note_read(const char * key)
 	if ((route != 0 || plugin) && OSIncrementAtomic(&agx_reads) < 24) {
 		IOLog("agx: %s reads %s%s%s%s%s\n", name, key, route != 0 ? ": " : "", routed ? nm : route == 2 ? (plugin ?
 		    kAGXPluginName : kAGXPluginClassName) : "", route == 2 ? " (NativeMetal)" : "",
-		    agx_is_render_server(name, sizeof(name)) ? " [render server]" : "");
+		    server ? " [render server]" : "");
 	}
 	return routed ? const_cast<OSSymbol *>(OSSymbol::withCStringNoCopy(nm)) : NULL;
 }
@@ -4113,26 +4181,27 @@ AGXAccelerator::copyProperty(const char * key) const
 	return nm != NULL ? nm : IOService::copyProperty(key);
 }
 
-/* the whole table (IORegistryEntryCreateCFProperties): an agx-nmv2 process gets a copy with NativeMetal's two names */
+/* the whole table (IORegistryEntryCreateCFProperties): a NativeMetal process gets a copy with NativeMetal's two names */
 bool
 AGXAccelerator::serializeProperties(OSSerialize * s) const
 {
 	char name[33] = {};
 	OSDictionary * table;
-	bool ok;
+	bool ok, server;
 	int route;
 
 	proc_selfname(name, sizeof(name));
-	route = agx_nm_route(name);     /* NMP2: agx-nmone=0: agx_nmv2(name) as before */
+	server = agx_is_render_server(name, sizeof(name));
+	if (server) {
+		agx_nm_server_asks();
+	}
+	route = agx_nm_route(name);
 	agx_nm_count(route, name, "all properties");
-	if (route == 2 && agx_is_render_server(name, sizeof(name))) {
+	if (route != 0 && server) {
 		agx_nm_told();
 	}
 	if (route != 1 || (table = dictionaryWithProperties()) == NULL) {
 		return IOService::serializeProperties(s);
-	}
-	if (agx_is_render_server(name, sizeof(name))) {
-		agx_nm_told();
 	}
 	ok = agx_set(table, "MetalPluginName", "NMAdrenoMetal") && agx_set(table, "MetalPluginClassName", "NMAdrenoMetalDevice") &&
 	    table->serialize(s);
@@ -4868,10 +4937,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	}
 	step = "nm fallback";
 	AGX_EXPECT("nm fallback", agx_nmfb_selftest() ? kIOReturnSuccess : kIOReturnInternalError, kIOReturnSuccess);
-	IOLog("agx: selftest nm fallback PASS: 1 end keeps NativeMetal, a swap clears, 2 ends turn it off, not armed never\n");
-	/* KERN: NM-only (agx-nmone on, the default) never arms the fallback; agx-nmone=0 leaves agx-nmfb in charge */
-	AGX_EXPECT("nm only", agx_nm_one() != 0 && agx_nmfb_armed() ? kIOReturnInternalError : kIOReturnSuccess, kIOReturnSuccess);
-	IOLog("agx: selftest nm only PASS: agx-nmone=%u, fallback %s\n", agx_nm_one(), agx_nmfb_armed() ? "armed" : "not armed");
+	IOLog("agx: selftest nm fallback PASS: 1 end keeps NativeMetal, a working minute clears, 2 ends turn it off, not armed never\n");
 	IOLog("agx: selftest PASS %u (%s%s): open %#x, probe, Query (ABI %u, %u/%u bits, HostImport, max %llu MiB), DeviceInfo "
 	    "(chip %#x, GMEM %u MiB at %#llx, va %#llx+%#llx), 3 BOs + 1 import (%s) mapped, BO pages write-combined (default "
 	    "once freed), IB of 5 CP_MEM_WRITEs: fence %llu in %llu us, 8/8 words; queue %llu fence %llu, timestamps "
