@@ -2550,6 +2550,17 @@ __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
     IOFree(buffer, 512);
 }
 
+bool makeRoom(Session *self, bool force = false);
+
+// The device session of `s`. All places taken (makeRoom's count is no reservation, and an encoder does not ask it): with
+// `force` the least recently fed decoder session goes and the open is tried once more.
+int openDevice(Session *s, bool force) {
+    constexpr int Ebusy = 16;   // iris_media_open: no free place
+    int r = iris_media_open(s->device, &s->v4l2);
+    if (r == Ebusy && force && makeRoom(s, true)) r = iris_media_open(s->device, &s->v4l2);
+    return r;
+}
+
 // esta: the encoder's iris media session, both queues streaming.
 int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (!encoderOffered()) return -12906;
@@ -2567,7 +2578,7 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->frameHead = s->frameTail = 0;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
-    int r = iris_media_open(s->device, &s->v4l2);
+    int r = openDevice(s, true);
     if (r) { failed(90, r); return -12911; }
     s->open = true;
     registerSession(s);
@@ -3150,10 +3161,10 @@ void resumeSession(Session *s) {
 }
 
 // Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
-// theirs go, and waited for -- briefly, and by looking in gTable only: the session may be another process's, gone at any time
+// theirs go (never an encoder), and waited for -- briefly, and by looking in gTable only: the session may be another process's, gone at any time
 // outside gTableLock. Its worker lets go at its next turn and waits on nothing of this thread's. `force`: the device refused
 // `self`, the least recently fed other session goes whatever the counts. Whether any went.
-bool makeRoom(Session *self, bool force = false) {
+bool makeRoom(Session *self, bool force) {
     bool any = false;
     uint64_t idleTicks;
     nanoseconds_to_absolutetime(uint64_t(EvictIdleMs) * 1000000, &idleTicks);
@@ -3167,6 +3178,8 @@ bool makeRoom(Session *self, bool force = false) {
             if (!s || s == self || !s->open || !s->workerRunning || s->evict) continue;
             ++open;
             blocks += pictureBlocks(s->width, s->height);
+            // An encoder takes a place and memory, but cannot start again at a sync sample: it is never the one to go.
+            if (s->encoder) continue;
             if (!oldest || s->lastInputAt < oldest->lastInputAt) oldest = s;
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
@@ -3235,7 +3248,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     s->device = decoderDevice();
     if (s->device == ~0u) return -12906;
     makeRoom(s);
-    int r = iris_media_open(s->device, &s->v4l2);
+    int r = openDevice(s, fresh);
     if (r) { failed(1, r); return -12911; }
     s->open = true;
     // A session that does not start lets its device session go at once (VideoToolbox decodes in software then; held, it was a
