@@ -1697,9 +1697,77 @@ void test_txn_random_faults() {
     }
 }
 
+// Whatever is asked for in whatever state: after the worker has looked, only what it can do now keeps it awake, and nothing it can do is lost.
+// "Can do" is what the loop in Opd2515Bluetooth.c serves: a start only while the controller is down, everything else only while it is up,
+// and what has to be sent only while the TX guard lets it through.
+void test_requests_never_keep_the_worker_awake_for_nothing() {
+    for (uint32_t bits = 0; bits < 256u; ++bits) {
+        OpdBtWork w = {};
+        w.ctrl_up = bits & 1u; w.boot = bits & 2u; w.stop = bits & 4u; w.scan = bits & 8u; w.sco_flow = (bits & 16u) ? 1 : -1;
+        const uint32_t txLen = (bits & 32u) ? 12u : 0u;
+        const bool txPaused = bits & 64u;
+        w.tx_off = bits & 128u;
+        const OpdBtWork asked = w;
+        opd_bt_work_drop_done(&w);
+        const bool toSend = asked.sco_flow >= 0 || (txLen != 0u && !txPaused);
+        const bool doable = asked.ctrl_up ? (asked.stop || asked.scan || (toSend && !asked.tx_off)) : asked.boot;
+        assert(opd_bt_work_waits(&w, txLen, txPaused) == doable);
+        assert(w.ctrl_up == asked.ctrl_up);
+        if (asked.ctrl_up) assert(w.stop == asked.stop && w.scan == asked.scan && w.sco_flow == asked.sco_flow && w.boot == (asked.boot && asked.stop));
+        else assert(w.boot == asked.boot);
+    }
+}
+
+// bluetoothd reads kern.qbt_power_on while the worker is starting the controller: the read finds it down and asks for a start.
+void test_power_on_read_during_a_start() {
+    OpdBtWork w = {};
+    w.sco_flow = -1;
+    w.boot = true;              // the read
+    w.ctrl_up = true;           // the start that was already running is through
+    opd_bt_work_drop_done(&w);
+    assert(!w.boot && !opd_bt_work_waits(&w, 0u, false));
+}
+
+// `bt down` and a start asked for in the same round: the loop stops the controller, then starts it. The start must not get lost.
+void test_start_asked_for_beside_a_stop() {
+    OpdBtWork w = {};
+    w.sco_flow = -1;
+    w.ctrl_up = w.boot = w.stop = true;
+    opd_bt_work_drop_done(&w);
+    assert(w.boot && w.stop);
+    w.ctrl_up = w.stop = false; // the next round has stopped it
+    opd_bt_work_drop_done(&w);
+    assert(w.boot && opd_bt_work_waits(&w, 0u, false));
+}
+
+// Three failures right after a recovery: the guard trips and does not recover by itself. What is left to send has to wait.
+void test_tripped_guard_lets_the_worker_sleep() {
+    OpdBtTxGuard g;
+    opd_bt_txguard_init(&g);
+    opd_bt_txguard_begin_recovery(&g, 10000u);
+    opd_bt_txguard_end_recovery(&g, true);
+    for (uint32_t i = 1u; i <= OPD_BT_TXGUARD_TRIP_FAILS; ++i) (void)opd_bt_txguard_on_fail(&g, 10000u + i);
+    assert(g.wedged && !g.recover_pending);
+    OpdBtWork w = {};
+    w.ctrl_up = true;
+    w.tx_off = opd_bt_txguard_should_skip_tx(&g);
+    w.sco_flow = 1;
+    opd_bt_work_drop_done(&w);
+    assert(!opd_bt_work_waits(&w, 12u, false));
+    assert(w.sco_flow == 1);
+    opd_bt_txguard_begin_recovery(&g, 20000u);
+    opd_bt_txguard_end_recovery(&g, true);
+    w.tx_off = opd_bt_txguard_should_skip_tx(&g);
+    assert(opd_bt_work_waits(&w, 0u, false)); // now it is sent
+}
+
 } // namespace
 
 int main() {
+    test_power_on_read_during_a_start();
+    test_start_asked_for_beside_a_stop();
+    test_tripped_guard_lets_the_worker_sleep();
+    test_requests_never_keep_the_worker_awake_for_nothing();
     test_rampatch_container_retry();
     test_nvm_patcher();
     test_nvm_iterator();
