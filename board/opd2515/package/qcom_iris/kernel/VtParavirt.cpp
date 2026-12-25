@@ -38,6 +38,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include "VtTransport.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
@@ -54,25 +55,11 @@ namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
 constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
 constexpr uint32_t QueueBytes = 4 * 1024 * 1024;  // host->guest ring (large enough for 4K/2520x1680 IDR Eemt bursts)
-constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
-constexpr uint32_t MaxSurfaces = 5;
-constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
-
-uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
-uint64_t big64(const uint8_t *p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
+constexpr unsigned CaptureEntries = 32, CaptureBytes = 8192;
+using namespace vttransport;
 }
 
 extern "C" {
-// One message from the guest: who sent it, its header, its IOSurfaces and its first payload bytes (after the header).
-struct vt_paravirt_record {
-    uint32_t seq, pid, length, surface_count;
-    uint32_t type, flags;
-    uint64_t request;
-    uint8_t uuid[16];
-    uint32_t surfaces[MaxSurfaces];
-    uint32_t reserved;
-    uint8_t payload[64];
-};
 // For the boot log: 1 the class registered, 2 the service published; selector calls by selector; opens; refused messages.
 volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_paravirt_uuids;
 volatile uint32_t vt_paravirt_selectors[8];
@@ -80,7 +67,7 @@ volatile uint32_t vt_paravirt_selectors[8];
 // 3 the send buffer, 4 its mapping, 5 too large); clients closed.
 volatile uint32_t vt_paravirt_notify_calls, vt_paravirt_notify_type, vt_paravirt_notify_result, vt_paravirt_buffer_fail;
 volatile uint32_t vt_paravirt_closes;
-struct vt_paravirt_record vt_paravirt_log[LogEntries];
+Record vt_paravirt_log[LogEntries];   // the last messages, of every process
 volatile uint64_t vt_paravirt_capture_pa;
 int vt_paravirt_attach(void);
 }
@@ -228,8 +215,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     return kIOReturnSuccess;
 }
 
-// Selector 3: a message of `length` bytes in the send buffer, with the IDs of the IOSurfaces that go with it. Recorded; the
-// host's side is not there yet, so nothing answers it.
+// Selector 3: a message of `length` bytes in the send buffer, with the IDs of the IOSurfaces that go with it. Recorded, then
+// the host's side's (VtHost.cpp).
 IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
                                                                uint64_t *status) {
     if (!send || length < HeaderBytes || length > capacity) {
@@ -237,24 +224,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         return kIOReturnBadArgument;
     }
     const uint8_t *bytes = static_cast<const uint8_t *>(send->getBytesNoCopy());
-    const uint32_t seq = vt_paravirt_messages;
-    vt_paravirt_record &r = vt_paravirt_log[seq % LogEntries];
-    r.seq = seq;
-    r.pid = uint32_t(proc_selfpid());
-    r.length = uint32_t(length);
-    r.type = big32(bytes + 8);
-    r.flags = big32(bytes + 12);
-    memcpy(r.uuid, bytes + 16, sizeof r.uuid);
-    r.request = big64(bytes + 32);
-    r.surface_count = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
-    memset(r.payload, 0, sizeof r.payload);
-    memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+    const Surfaces sent = takeMessage(vt_paravirt_log, &vt_paravirt_messages, uint32_t(proc_selfpid()), bytes, uint32_t(length),
+                                      surfaces, count);
     captureMessage(bytes, uint32_t(length), 0);
-    vt_paravirt_messages = seq + 1;
-    uint32_t ids[MaxSurfaces];
-    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
-    if (host) vt_host_message(host, bytes, uint32_t(length), ids, r.surface_count);
+    if (host) vt_host_message(host, bytes, uint32_t(length), sent.id, sent.count);
     *status = 0;
     return kIOReturnSuccess;
 }

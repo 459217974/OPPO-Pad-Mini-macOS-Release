@@ -4,12 +4,14 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <thread>
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtTransport.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -771,7 +773,71 @@ static void testSurfaceAttributes() {
     assert(integer(copied, nullptr, "BytesPerRowAlignment") == 128 && integer(copied, nullptr, "ExtendedPixelsBottom") == -1);
 }
 
+// A decoder's and an encoder's messages at once, from two processes: each is handled with its own surfaces.
+static void testMessageSurfaces() {
+    using namespace vttransport;
+    const uint64_t ids[7] = {40, 41, 0, 42, 43, 44, 45}, full[7] = {1, 2, 3, 4, 5, 6, 7};
+    assert(messageSurfaces(ids, 0).count == 0 && messageSurfaces(ids, 1).count == 1 && messageSurfaces(ids, 7).count == 2);
+    assert(messageSurfaces(full, 7).count == MaxSurfaces && messageSurfaces(full, 7).id[4] == 5);
+
+    static Record log[LogEntries];
+    static volatile uint32_t messages;
+    uint8_t message[HeaderBytes + 3] = {};
+    message[11] = 7;
+    message[HeaderBytes + 2] = 9;
+    messages = 33;
+    takeMessage(log, &messages, 12, message, sizeof message, ids, 2);
+    assert(messages == 34 && log[1].seq == 33 && log[1].pid == 12 && log[1].type == 7 && log[1].surface_count == 2);
+    assert(log[1].surfaces[1] == 41 && log[1].payload[2] == 9 && !log[1].payload[3]);
+
+    messages = 0;
+    constexpr uint32_t Rounds = 200000;
+    uint32_t wrong[2] = {};
+    const auto send = [&](unsigned side) {
+        uint8_t own[HeaderBytes] = {};
+        for (uint32_t i = 0; i < Rounds; ++i) {
+            const uint64_t given[2] = {1 + side * Rounds + i, 0};
+            const Surfaces taken = takeMessage(log, &messages, side, own, sizeof own, given, 2);
+            if (taken.count != 1 || taken.id[0] != given[0]) ++wrong[side];
+        }
+    };
+    std::thread decoder(send, 0), encoder(send, 1);
+    decoder.join();
+    encoder.join();
+    assert(!wrong[0] && !wrong[1] && messages == 2 * Rounds);
+}
+
+// The surfaces a session keeps looked up: found again past any number of others, let go oldest first, never one in use.
+static void testKnownSurfaces() {
+    struct View { uint64_t base; };
+    using Known = vtwire::KnownSurfaces<View>;
+    const auto none = [](uint32_t) { return false; };
+    Known known;
+    assert(!known.find(1) && !known.victim(none));
+    for (uint32_t id = 1; id <= Known::Keep; ++id) {
+        assert(!known.victim(none) && known.add(id, {id * 100ull}));
+    }
+    assert(known.find(1)->base == 100);                                   // used again: 2 is the oldest
+    assert(known.victim(none) == 2);
+    assert(known.victim([](uint32_t id) { return id == 2; }) == 3);
+    known.remove(2);
+    assert(!known.find(2) && known.count == Known::Keep - 1 && known.find(48)->base == 4800 && known.find(47)->base == 4700);
+    assert(known.add(2, {777}) && known.find(2)->base == 777);            // the ID another surface's now
+    assert(known.victim(none) == 3);
+
+    // An encoder's full ring, every frame a surface of its own: one always goes.
+    Known ring;
+    for (uint32_t id = 1; id <= 1000; ++id) {
+        const uint32_t old = ring.victim([&](uint32_t other) { return other + 64 >= id; });
+        if (old) ring.remove(old);
+        assert(ring.add(id, {id}) && ring.find(id > 64 ? id - 64 : 1));
+    }
+    assert(ring.count <= 65);
+}
+
 int main() {
+    testMessageSurfaces();
+    testKnownSurfaces();
     testHvcC();
     testSurfaceAttributes();
     testEncodeGate();
