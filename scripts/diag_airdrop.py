@@ -66,6 +66,13 @@ def _run(
         return 124, "", f"timeout after {timeout}s"
 
 
+# One `bt vsc` cannot tell a stopped advertiser from a pause: the driver keeps the slots off the air
+# for OPD_BT_ADV_ROTATE_MS after the host sets its address, and waits OPD_BT_TXN_RETRY_MS before it
+# retries. No command is under way in either, so the snapshots are further apart than both.
+BT_SNAPSHOTS = 3
+BT_SNAPSHOT_GAP_SEC = 1.5
+
+
 def collect_serial_snapshot(wait_sec: float = 5.0, no_lease: bool = False) -> tuple[bool, str]:
     """Run all read-only kernel status commands in ONE serial session."""
     cmd = [
@@ -86,10 +93,7 @@ def collect_serial_snapshot(wait_sec: float = 5.0, no_lease: bool = False) -> tu
         "--step",
         "sleep:0.35",
         "--step",
-        "send:bt vsc",
-        "--step",
-        "sleep:0.35",
-        "--step",
+        *["send:bt vsc", "--step", f"sleep:{BT_SNAPSHOT_GAP_SEC}", "--step"] * BT_SNAPSHOTS,
         "send:smmu status",
         "--step",
         "sleep:0.35",
@@ -201,6 +205,32 @@ def _split_sections(text: str) -> dict[str, str]:
             buf.append(line)
     sections[cur] = "\n".join(buf)
     return sections
+
+
+def _bt_snapshots(serial_text: str) -> list[dict[str, int]]:
+    """One dict per `bt vsc`: the ble_madv fields, plus txn_state from the ble_txn line after it.
+
+    Fields are read by name, so a field added by the kernel does no harm."""
+    snaps: list[dict[str, int]] = []
+    for m in re.finditer(r"ble_(madv|txn):([^\r\n]*)", serial_text):
+        fields = {k: int(v, 0) for k, v in re.findall(r"(\w+)=(0x[0-9a-fA-F]+|\d+)", m.group(2))}
+        if m.group(1) == "madv":
+            snaps.append(fields)
+        elif snaps:
+            snaps[-1]["txn_state"] = fields.get("state", 0)
+    return snaps
+
+
+def _bt_stalled(snap: dict[str, int]) -> set[str]:
+    """What bluetoothd has turned on and the chip is not doing, with no command under way."""
+    if any(snap.get(k, 0) for k in ("q", "inflight", "madvP", "hInfl", "txn_state")):
+        return set()
+    stalled = set()
+    if snap.get("enSlots", 0) > 0 and snap.get("hwOn", 1) == 0:
+        stalled.add("advertising slots are enabled but the chip is not advertising")
+    if snap.get("hostScan", 0) > 0 and snap.get("hwScan", 1) == 0:
+        stalled.add("bluetoothd is scanning but the chip is not")
+    return stalled
 
 
 def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, dict[str, Any]]:
@@ -351,23 +381,24 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
     # Layer 2 (kernel BT portion)
     bt_metrics: dict[str, Any] = {}
     bt_findings: list[str] = []
-    # `bt vsc` prints one ble_madv line of key=value pairs. Reading them by name keeps working when
-    # the kernel adds a field.
-    m_madv = re.search(r"ble_madv:([^\r\n]*)", serial_text)
-    madv = {k: int(v, 0) for k, v in re.findall(r"(\w+)=(0x[0-9a-fA-F]+|\d+)", m_madv.group(1))} if m_madv else {}
-    bt_metrics.update({f"madv_{k}": v for k, v in madv.items()})
+    snaps = _bt_snapshots(serial_text)
+    if snaps:
+        bt_metrics.update({f"madv_{k}": v for k, v in snaps[-1].items()})
+        bt_metrics["madv_snapshots"] = len(snaps)
 
-    hci_errs: list[dict[str, Any]] = []
+    # Every `bt vsc` prints the whole table: keep the latest count of each error
+    err_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for m in re.finditer(
         r"err\[\d+\]\s+op=(0x[0-9a-fA-F]+)\s+st=(0x[0-9a-fA-F]+)\s+cnt=(\d+)",
         serial_text,
     ):
         entry = {"op": m.group(1).lower(), "st": m.group(2).lower(), "cnt": int(m.group(3))}
-        hci_errs.append(entry)
+        err_by_key[(entry["op"], entry["st"])] = entry
+    hci_errs = list(err_by_key.values())
     if hci_errs:
         bt_metrics["hci_errs"] = hci_errs
 
-    l2_status = "GREEN" if (m_madv or hci_errs) else "SKIP"
+    l2_status = "GREEN" if (snaps or hci_errs) else "SKIP"
     for e in hci_errs:
         if e["op"] == "0x200b" and e["st"] == "0x0c" and e["cnt"] > 0:
             l2_status = "RED"
@@ -384,17 +415,16 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
             l2_status = "YELLOW"
         bt_findings.append(f"ble_madv ccErr={bt_metrics['madv_ccErr']}")
     # Handoff, Universal Control and Sidecar find each other by advertising and scanning at the same
-    # time. With no command under way, whatever bluetoothd has turned on must be on in the chip too.
-    if not any(madv.get(k, 0) for k in ("q", "inflight", "madvP", "hInfl")):
-        stalled = []
-        if madv.get("enSlots", 0) > 0 and madv.get("hwOn", 1) == 0:
-            stalled.append(f"{madv['enSlots']} advertising slot(s) enabled but the chip is not advertising")
-        if madv.get("hostScan", 0) > 0 and madv.get("hwScan", 1) == 0:
-            stalled.append("bluetoothd is scanning but the chip is not")
-        if stalled:
-            if l2_status != "RED":
-                l2_status = "YELLOW"
-            bt_findings.extend(stalled)
+    # time. A difference between host and chip counts only when every snapshot shows it.
+    stalled = set.intersection(*map(_bt_stalled, snaps)) if snaps else set()
+    if stalled and len(snaps) < 2:
+        if l2_status == "GREEN":
+            l2_status = "SKIP"
+        bt_findings.append(f"Only one bt snapshot, run again to confirm: {'; '.join(sorted(stalled))}")
+    elif stalled:
+        if l2_status != "RED":
+            l2_status = "YELLOW"
+        bt_findings.extend(f"{what} ({len(snaps)} snapshots)" for what in sorted(stalled))
 
     l2 = LayerVerdict(
         layer="L2 BT/BLE Continuity",

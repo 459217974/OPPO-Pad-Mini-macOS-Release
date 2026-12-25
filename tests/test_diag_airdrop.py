@@ -13,6 +13,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -33,8 +34,18 @@ def render(source: str, start: str, **fields: int) -> str:
     return re.sub(r"%0?\d*(?:ll)?[duxs]", "0", line) + "\r\n"
 
 
-def madv(**fields: int) -> da.LayerVerdict:
-    return da.parse_serial_layers(render("Opd2515Bluetooth.c", "[bt] ble_madv: ", **fields))[1]
+def snapshot(state: int = 0, **fields: int) -> str:
+    """The advertising and transaction lines of one `bt vsc`."""
+    return render("Opd2515Bluetooth.c", "[bt] ble_madv: ", **fields) + render("Opd2515Bluetooth.c", "[bt] ble_txn: ", state=state)
+
+
+def l2_of(*snapshots: str) -> da.LayerVerdict:
+    return da.parse_serial_layers("".join(snapshots))[1]
+
+
+def madv(state: int = 0, **fields: int) -> da.LayerVerdict:
+    """The verdict when every snapshot looks the same."""
+    return l2_of(*[snapshot(state, **fields)] * da.BT_SNAPSHOTS)
 
 
 class DiagAirdropTests(unittest.TestCase):
@@ -53,8 +64,46 @@ class DiagAirdropTests(unittest.TestCase):
         # A command under way explains the difference
         self.assertEqual(madv(enSlots=1, hwOn=0, q=2).status, "GREEN")
         self.assertEqual(madv(enSlots=1, hwOn=1, hostScan=1, hwScan=0, madvP=1).status, "GREEN")
+        self.assertEqual(madv(enSlots=1, hwOn=0, state=1).status, "GREEN")
         # Bluetooth on, nothing to advertise
         self.assertEqual(madv(enSlots=0, hwOn=0).status, "GREEN")
+
+    def test_a_pause_in_one_snapshot_is_not_a_stall(self) -> None:
+        on = snapshot(enSlots=1, hwOn=1, hostScan=1, hwScan=1)
+        adv_off = snapshot(enSlots=1, hwOn=0, hostScan=1, hwScan=1)
+        scan_off = snapshot(enSlots=1, hwOn=1, hostScan=1, hwScan=0)
+        for snaps in ((adv_off, on, on), (on, on, adv_off), (adv_off, on, adv_off), (adv_off, scan_off, on),
+                      (adv_off, scan_off)):
+            l2 = l2_of(*snaps)
+            self.assertEqual((l2.status, l2.findings), ("GREEN", []))
+        l2 = l2_of(adv_off, adv_off, adv_off)
+        self.assertEqual(l2.status, "YELLOW")
+        self.assertEqual(len(l2.findings), 1)
+        # A session cut short after the first snapshot proves neither
+        self.assertEqual(l2_of(adv_off).status, "SKIP")
+        self.assertEqual(l2_of(on).status, "GREEN")
+
+    def test_snapshots_are_further_apart_than_the_driver_pauses(self) -> None:
+        header = (PACKAGE / "Opd2515BtProto.h").read_text(encoding="utf-8")
+        for name in ("OPD_BT_ADV_ROTATE_MS", "OPD_BT_TXN_RETRY_MS"):
+            pause = re.search(rf"#define {name}\s+(\d+)u", header)
+            assert pause, name
+            self.assertGreater(da.BT_SNAPSHOT_GAP_SEC * 1000, int(pause.group(1)), name)
+        with mock.patch.object(da, "_run", return_value=(0, "[bt] up=1", "")) as run:
+            self.assertTrue(da.collect_serial_snapshot()[0])
+        cmd = run.call_args.args[0]
+        steps = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--step"]
+        self.assertEqual(cmd.count("--step"), sum(step.startswith(("send:", "sleep:")) for step in steps))
+        sent = [i for i, step in enumerate(steps) if step == "send:bt vsc"]
+        self.assertEqual(len(sent), da.BT_SNAPSHOTS)
+        for i in sent:
+            self.assertEqual(steps[i + 1], f"sleep:{da.BT_SNAPSHOT_GAP_SEC}")
+        self.assertIn("send:smmu status", steps)
+
+    def test_repeated_error_table_is_counted_once(self) -> None:
+        l2 = l2_of(*(snapshot(enSlots=1, hwOn=1) + f"[bt]   err[00] op=0x2005 st=0x0c cnt={n} softFix=0\r\n" for n in (4, 5, 6)))
+        self.assertEqual(l2.metrics["hci_errs"], [{"op": "0x2005", "st": "0x0c", "cnt": 6}])
+        self.assertEqual((l2.status, len(l2.findings)), ("RED", 1))
 
     def test_wifi_and_awdl_status_lines(self) -> None:
         text = (
