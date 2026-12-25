@@ -1734,6 +1734,20 @@ bool evictNow(Session *s) {
     return mach_absolute_time() >= s->evictDrainUntil;
 }
 
+// The dfin of a session whose frames are all handed over, if one waits (the lock held, and released while it is answered).
+__attribute__((noinline)) void finishLetGo(Session *s) {
+    while (s->finishWanted) {
+        Header h;
+        h.type = cc("dfin");
+        memcpy(h.uuid, s->uuid, 16);
+        h.request = s->finishRequest;
+        s->finishWanted = false;
+        IOLockUnlock(s->lock);
+        replyStatus(s->client, h, 0);
+        IOLockLock(s->lock);
+    }
+}
+
 void workerMain(void *argument, wait_result_t) {
     Session *s = static_cast<Session *>(argument);
     bool idle = false;
@@ -1780,6 +1794,10 @@ void workerMain(void *argument, wait_result_t) {
             // Let go: what still waits and what is inside the codec handed over (dropped), the device session closed. The next
             // frame that is a sync sample starts a new one (queueFrame); those before it are dropped.
             const bool evicted = !idle;
+            // First, in the lock's hold the letting go was decided in: a frame given from here on is not queued (queueFrame), and
+            // every one queued before is handed over below.
+            s->idleClosed = true;
+            s->resync = true;
             discardInputs(s, nullptr, 0);
             if (s->outstandingCount) {
                 IOLockUnlock(s->lock);
@@ -1787,22 +1805,16 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockLock(s->lock);
             }
             s->pendingFrames = 0;
-            s->idleClosed = true;
-            s->resync = true;
             s->evict = false;
             s->evictDrainUntil = 0;
+            s->draining = false;
             // A dfin still waiting: every frame is handed over now.
-            const bool finish = s->finishWanted;
-            Header h;
-            h.type = cc("dfin");
-            memcpy(h.uuid, s->uuid, 16);
-            h.request = s->finishRequest;
-            s->finishWanted = s->draining = false;
+            finishLetGo(s);
             IOLockUnlock(s->lock);
-            if (finish) replyStatus(s->client, h, 0);
             if (evicted) logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
+            finishLetGo(s);   // one that came meanwhile: no worker answers it later
             break;
         }
         if (s->stopping) break;
@@ -3327,6 +3339,10 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n);
 // A dfrm: a synchronous one, in decode order, answered after its frame's Demt (answerFrame: Deferred); otherwise answered by the
 // caller with what queueFrame says, at once.
 constexpr int Deferred = 1;
+// queueFrame's when the worker let the device session go while the frame was being copied: given again, it starts a new one or is
+// dropped, as any frame after that.
+constexpr int LetGo = 2;
+constexpr unsigned LetGoTries = 3;
 int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool sync) {
     int64_t frame = 0;
     paramS64(m, n, cc(",frm"), frame);
@@ -3334,7 +3350,17 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     const bool deferred = sync && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
     if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, false};
     IOLockUnlock(s->lock);
-    const int error = queueFrame(s, m, n);
+    int error = queueFrame(s, m, n);
+    for (unsigned tries = 1; error == LetGo && tries < LetGoTries; ++tries) error = queueFrame(s, m, n);
+    if (error == LetGo) {
+        // Dropped, and with it the frames kept to start again from, which it is missing from.
+        IOLockLock(s->lock);
+        clearReplay(s);
+        IOLockUnlock(s->lock);
+        handOverDropped(s, frame, false);
+        vt_host_frames_in = vt_host_frames_in + 1;
+        error = 0;
+    }
     if (!deferred && !sync && !error) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
@@ -3386,15 +3412,15 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             }
             if (!sync) {
                 IOLockLock(s->lock);
-                replayInputs(s);
+                if (!s->resync) replayInputs(s);
                 IOLockUnlock(s->lock);
             }
             IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
                   sync ? 0 : s->replayCount);
         }
-        s->resync = false;
+        // resync is off again since startSession; the new worker may have set it once more by now.
     }
-    if (!s->outputStreaming) return -12902;
+    if (!s->outputStreaming) return s->resync ? LetGo : -12902;
     const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return -12904;
@@ -3437,6 +3463,12 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         }
     }
     IOLockLock(s->lock);
+    if (s->resync || !s->workerRunning) {
+        // Queued now, no worker would hand it over and VideoToolbox would wait for it for ever.
+        IOLockUnlock(s->lock);
+        IOFree(bytes, capacity);
+        return LetGo;
+    }
     const int64_t ptsUs = presentationUs(sbuf);
     if (ptsUs >= 0 && s->lastInputUs != INT64_MIN) {
         const int64_t step = ptsUs > s->lastInputUs ? ptsUs - s->lastInputUs : s->lastInputUs - ptsUs;
@@ -3749,19 +3781,23 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         sendToGuest(c, w, buffer);
         break;
     }
-    case cc("dfin"):
-        if (s && s->workerRunning) {
+    case cc("dfin"): {
+        bool taken = false;   // by the worker, which looks for one a last time in the lock's hold it ends in
+        if (s) {
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
+            taken = s->workerRunning;
+            if (taken) {
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
-        } else {
-            replyStatus(c, h, 0);
         }
+        if (taken) IOLockWakeup(s->lock, &s->events, false);
+        else replyStatus(c, h, 0);
         break;
+    }
     case cc("dinv"):
         if (s) logEnd(s, "dinv");
         if (s) teardown(s);
