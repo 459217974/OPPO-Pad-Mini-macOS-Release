@@ -7,6 +7,7 @@ wait:\[touch\] (ready|started|probe|HID)::30
 exec:touch status::mode=(touch|trackpad)::10
 exec?:touch perf::\[touch\]::10
 exec?:touch hbp::\[touch\] hbp::10
+exec?:touch blips::\[touch\] blips::10
 exec:touch gesture::\[gesture\] cfg:.*::10
 exec:sys snap::\[sys\] snap:.*smmu_err=0::10
 @on-fail

@@ -78,6 +78,7 @@ volatile int32_t  opd2515_touch_w[10] = {};
 volatile uint8_t  opd2515_touch_ew[10] = {};
 volatile uint8_t  opd2515_touch_eh[10] = {};
 volatile uint32_t opd2515_touch_cancel_mask = 0u;
+volatile uint32_t opd2515_touch_user_input = 0u; // 1 = a contact of this frame counts as user activity
 volatile uint32_t opd2515_touch_rotation = 0u;
 volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
@@ -1013,6 +1014,38 @@ static const char *modeName(uint32_t m) {
     return "touch";
 }
 
+// `touch blips`: contacts reported for at most 4 frames and landings dropped as noise, oldest first. `t` is Unix time,
+// to match them with the WindowServer log. An entry written during the print can show mixed values.
+__attribute__((noinline))
+static void printTouchBlips() {
+    if (!gSession) {
+        sm8845_usbcon_printf("\r\n[touch] blips not ready\r\n");
+        return;
+    }
+    static const char *const kKind[] = { "?", "short", "edgetap", "weak", "isolated", "nearedge", "edgeonly", "bezel1" };
+    const auto &hbp = gSession->hbp;
+    uint64_t upNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &upNs);
+    const uint32_t nowMs = static_cast<uint32_t>(upNs / 1000000ULL);
+    clock_sec_t sec = 0;
+    clock_usec_t usec = 0;
+    clock_get_calendar_microtime(&sec, &usec);
+    const uint64_t wallMs = static_cast<uint64_t>(sec) * 1000ULL + usec / 1000u;
+    const uint32_t end = __atomic_load_n(&hbp.blipCount, __ATOMIC_ACQUIRE);
+    const uint32_t n = end < opd2515_touch::kHbpBlipCap ? end : opd2515_touch::kHbpBlipCap;
+    sm8845_usbcon_printf("\r\n[touch] blips: reported=%u dropped=%u shown=%u\r\n",
+                         hbp.stats.blipsReported, hbp.stats.blipsDropped, n);
+    for (uint32_t i = end - n; i != end; ++i) {
+        const opd2515_touch::HbpBlip b = hbp.blips[i % opd2515_touch::kHbpBlipCap];
+        const uint32_t ageMs = nowMs - b.downMs;
+        const uint64_t at = wallMs - ageMs;
+        sm8845_usbcon_printf("  t=%llu.%03u ago=%us rc=(%u,%u) pk=%d area=%u sum=%d across=%d fr=%u rep=%u %s\r\n",
+                             static_cast<unsigned long long>(at / 1000ULL), static_cast<uint32_t>(at % 1000ULL),
+                             ageMs / 1000u, b.row, b.col, b.peak, b.area, b.sumW, b.across, b.frames, b.reported,
+                             b.kind < sizeof(kKind) / sizeof(kKind[0]) ? kKind[b.kind] : "?");
+    }
+}
+
 static int opd2515TouchUsbconCmd(const char *line) {
     if (strncmp(line, "touch", 5) != 0) return 0;
     if (line[5] != '\0' && line[5] != ' ' && line[5] != '\t') return 0;
@@ -1049,6 +1082,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "  touch cmr <0|1|2>            - common-mode rejection (default 2=row+col)\r\n"
             "  touch sign <0|1|-1>          - -1=base-raw (default), 1=raw-base, 0=auto\r\n"
             "  touch layout <0|1>           - 0=32x48 (r->X,c->Y), 1=48x32 (c->X,r->Y)\r\n"
+            "  touch hbp | blips            - tracker state, last short or dropped contacts\r\n"
             "  touch smooth <0..7>          - EMA smoothing weight / 8 (default 2)\r\n"
             "  touch swap/flipx/flipy <0|1> - live axis transform\r\n"
             "  touch raw <0-2> | hid <0|1>  - logging & HID enable\r\n"
@@ -1151,6 +1185,10 @@ static int opd2515TouchUsbconCmd(const char *line) {
                                  sl.major01Mm / 10u, sl.major01Mm % 10u,
                                  sl.areaTaxels, sl.lastPeak, sl.ageFrames);
         }
+        return 1;
+    }
+    if (strcmp(arg, "blips") == 0) {
+        printTouchBlips();
         return 1;
     }
     if (strncmp(arg, "record", 6) == 0 && (arg[6] == '\0' || arg[6] == ' ' || arg[6] == '\t')) {
@@ -2763,6 +2801,7 @@ void touchBringupThread(void *, wait_result_t) {
             opd2515_touch_capture_abs = captureAbs;
             opd2515_touch_count = valid;
             opd2515_touch_cancel_mask = cancelMask;
+            opd2515_touch_user_input = s->hbpOut.userInput ? 1u : 0u;
             for (uint32_t i = 0; i < valid; ++i) {
                 opd2515_touch_id[i] = s->hbpOut.ids[i];
                 opd2515_touch_x[i]  = s->hbpOut.xs[i];

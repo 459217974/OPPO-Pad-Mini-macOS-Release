@@ -67,6 +67,7 @@ extern volatile int32_t  opd2515_touch_w[10];
 extern volatile uint8_t  opd2515_touch_ew[10];
 extern volatile uint8_t  opd2515_touch_eh[10];
 extern volatile uint32_t opd2515_touch_cancel_mask;
+extern volatile uint32_t opd2515_touch_user_input;
 extern volatile uint32_t opd2515_touch_rotation;
 extern volatile uint64_t opd2515_touch_capture_abs;
 void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
@@ -1755,6 +1756,7 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
 void dispatchTouchSink(void *) {
     uint32_t count = 0;
     uint32_t cancelMask = 0u;
+    uint32_t userInput = 0u;
     uint64_t captureAbs = 0ULL;
     int32_t xs[kMaxContacts] = {}, ys[kMaxContacts] = {}, ids[kMaxContacts] = {}, ws[kMaxContacts] = {};
     uint8_t ew[kMaxContacts] = {}, eh[kMaxContacts] = {};
@@ -1764,6 +1766,7 @@ void dispatchTouchSink(void *) {
         uint32_t n = __atomic_load_n(&opd2515_touch_count, __ATOMIC_RELAXED);
         captureAbs = opd2515_touch_capture_abs;
         cancelMask = __atomic_load_n(&opd2515_touch_cancel_mask, __ATOMIC_RELAXED);
+        userInput = __atomic_load_n(&opd2515_touch_user_input, __ATOMIC_RELAXED);
         if (n > kMaxContacts) n = kMaxContacts;
         for (uint32_t i = 0; i < n; ++i) {
             xs[i]  = opd2515_touch_x[i];
@@ -1810,7 +1813,10 @@ void dispatchTouchSink(void *) {
         opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, nowNs / 1000ULL, __ATOMIC_RELEASE);
         opd2515_gov_wake_on_input(now);
+        // The boosts above answer the first frame. Power management hears of a contact only once it has lasted or is
+        // clearly a finger: one call keeps macOS "in use" for minutes. A tap gets there while it is still down.
         static uint64_t lastTouchPmAbs = 0;
+        if (userInput == 0u) return;
         if (!lastTouchPmAbs || (now > lastTouchPmAbs && (absolutetime_to_nanoseconds(now - lastTouchPmAbs, &dtNs), dtNs >= 2000000000ULL))) {
             lastTouchPmAbs = now;
             reportPmUserActivity();

@@ -1171,6 +1171,168 @@ static void assertEdgeHoldRules() {
     delete p;
 }
 
+// Edge noise and short real touches at 120 Hz. Noise on the outermost line must stay silent for up to 4 frames; a finger
+// must report on the frame it did without the noise rules, or one later where its signal is moderate.
+struct TapResult {
+    uint32_t downs, clicks, cancels;
+    int      firstFrame;      // first frame with a report, -1 for none before the lift
+    int      firstInputFrame; // first frame that counts as user activity, -1 for none
+};
+
+constexpr uint32_t kFrameMs = 8u;
+
+struct TapRunner {
+    NewPipeline *p;
+    Rng          rng;
+    uint32_t     t = 30000u;
+
+    template <typename Draw>
+    TapResult run(int frames, Draw draw) {
+        TapResult r = { p->obs.downs, p->obs.completedClicks, p->obs.cancelledTouches, -1, -1 };
+        int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+        for (int f = 0; f < frames + 3; ++f, t += kFrameMs) {
+            SimMatrix sm; sm.clear();
+            if (f < frames) draw(sm, f);
+            sm.addNoise(rng, 12, 12, 10);
+            const uint32_t n = p->step(sm, t, ox, oy, oid);
+            if (n > 0u && f < frames && r.firstFrame < 0) r.firstFrame = f;
+            if (p->lastOut.userInput && r.firstInputFrame < 0) r.firstInputFrame = f;
+        }
+        assert(p->obs.activeNow == 0u);
+        r.downs = p->obs.downs - r.downs;
+        r.clicks = p->obs.completedClicks - r.clicks;
+        r.cancels = p->obs.cancelledTouches - r.cancels;
+        return r;
+    }
+};
+
+static void assertGhostTouchRules() {
+    auto *p = new NewPipeline();
+    TapRunner run = { p, {} };
+    uint32_t noiseRuns = 0u, tapRuns = 0u, lateTaps = 0u, bandTaps = 0u, bandClicks = 0u;
+
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        // Noise on one edge line: a spike, or a row shift that the last column does not follow, which the CMR turns into
+        // a peak on that column over three rows.
+        for (int frames = 1; frames <= 4; ++frames) {
+            for (int peak : { 150, 175, 250 }) {
+                for (uint32_t row : { 3u, 12u, 27u }) {
+                    p->init(rot);
+                    const uint32_t before = p->hbp.stats.blipsDropped;
+                    for (uint32_t col : { 0u, kCols - 1u }) {
+                        const TapResult r = run.run(frames, [&](SimMatrix &sm, int) { sm.delta[row * kCols + col] += peak; });
+                        assert(r.downs == 0u && r.firstInputFrame < 0);
+                    }
+                    const TapResult s = run.run(frames, [&](SimMatrix &sm, int) {
+                        for (uint32_t k = row - 1u; k <= row + 1u; ++k) {
+                            for (uint32_t c = 0; c + 1u < kCols; ++c) sm.delta[k * kCols + c] -= peak;
+                        }
+                    });
+                    assert(s.downs == 0u && s.firstInputFrame < 0);
+                    noiseRuns += 3u;
+                    // Every one of them left a record that names its place.
+                    assert(p->hbp.stats.blipsDropped >= before + 3u && p->hbp.stats.blipsReported == 0u);
+                    const HbpBlip &e = p->hbp.blips[(p->hbp.blipCount - 1u) % kHbpBlipCap];
+                    assert(e.kind != kBlipShort && e.kind != kBlipEdgeTap && e.reported == 0u);
+                    assert(e.col == kCols - 1u && e.row + 1u >= row && e.row <= row + 1u);
+                    assert(e.peak >= 120 && e.sumW >= e.peak && e.area >= 1u && e.frames >= 1u && e.frames <= frames);
+                }
+            }
+        }
+        // Edge noise that hops along the line within the tracking distance is no drag along the bezel.
+        p->init(rot);
+        assert(run.run(3, [&](SimMatrix &sm, int f) { sm.delta[static_cast<uint32_t>(12 + f * 3) * kCols + 47u] += 170; })
+                   .downs == 0u);
+
+        // A single strong taxel without neighbours inside the panel needs a second frame.
+        p->init(rot);
+        assert(run.run(1, [&](SimMatrix &sm, int) { sm.delta[15u * kCols + 20u] += 260; }).downs == 0u);
+
+        // Quick taps of 24 to 40 ms away from the edges.
+        for (int frames = 3; frames <= 5; ++frames) {
+            for (double peak : { 150.0, 200.0, 300.0 }) {
+                for (double off : { 0.0, 13.0, 27.0 }) { // px off the taxel centre; 27 is the gap of four taxels
+                    if (peak < 200.0 && off > 0.0) continue; // stays below the detection threshold there
+                    p->init(rot);
+                    const TapResult r = run.run(frames, [&](SimMatrix &sm, int) {
+                        sm.addBlobPx(54.16 * 15.0 + off, 53.6 * 23.0 + off, peak, 9.0, 9.0);
+                    });
+                    assert(r.downs == 1u && r.clicks == 1u && r.cancels == 0u);
+                    assert(r.firstFrame >= 0 && r.firstFrame <= (peak >= 300.0 ? 0 : 1));
+                    if (peak >= 300.0) assert(r.firstInputFrame == 1);
+                    tapRuns++;
+                    if (r.firstFrame > 0) lateTaps++;
+                }
+            }
+        }
+        // Real fingers at every edge of the matrix, their centre up to the last pixel of the glass, for 32 ms. Outside the
+        // bezel guard band a strong one reports at once and a moderate one a frame later. Inside it the tap is replayed
+        // after the lift; there the shape rule of the band drops a few that noise makes look long.
+        for (int inset = 0; inset <= 54; inset += 6) {
+            const double in = inset;
+            const double at[4][2] = { { in, 1260.0 }, { 1679.0 - in, 1260.0 }, { 840.0, in }, { 840.0, 2519.0 - in } };
+            for (int e = 0; e < 4; ++e) {
+                const bool band = (e < 2) == ((rot & 1u) == 0u);
+                const double x = at[e][0], y = at[e][1];
+                p->init(rot);
+                const TapResult r = run.run(4, [&](SimMatrix &sm, int) { sm.addBlobPx(x, y, 320.0, 9.0, 9.0); });
+                assert(r.downs == r.clicks && r.downs <= 1u && r.cancels == 0u);
+                if (band) {
+                    bandTaps++;
+                    bandClicks += r.clicks;
+                    continue;
+                }
+                assert(r.downs == 1u && r.firstFrame == 0);
+                tapRuns++;
+                if (inset != 0 && inset != 54) continue; // a moderate peak shows only near a taxel centre
+                p->init(rot);
+                const TapResult w = run.run(4, [&](SimMatrix &sm, int) { sm.addBlobPx(x, y, 170.0, 9.0, 9.0); });
+                assert(w.downs == 1u && w.clicks == 1u && w.cancels == 0u && w.firstFrame >= 0 && w.firstFrame <= 1);
+                tapRuns++;
+                if (w.firstFrame > 0) lateTaps++;
+            }
+        }
+    }
+    assert(bandClicks * 100u >= bandTaps * 95u);
+
+    // A touch that hardly reaches onto the glass reports once it lasts.
+    p->init(0u);
+    const TapResult off = run.run(12, [&](SimMatrix &sm, int) { sm.addBlobRC(14.0, 47.9, 420.0, 0.72, 0.72); });
+    assert(off.downs == 1u && off.firstFrame == static_cast<int>(kHbpEdgeOnlyFrames) - 1);
+
+    // Fast typing with two thumbs: 24 ms presses, 16 ms apart, a resting finger elsewhere. No key is lost or late.
+    p->init(1u);
+    for (int k = 0; k < 40; ++k) {
+        const double x = 1200.0 + (k % 3) * 130.0, y = (k & 1) ? 700.0 : 1800.0;
+        SimMatrix sm;
+        int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+        for (int f = 0; f < 5; ++f, run.t += kFrameMs) {
+            sm.clear();
+            sm.addBlobPx(500.0, 1260.0, 240.0, 9.0, 9.0);
+            if (f < 3) sm.addBlobPx(x, y, 270.0, 8.5, 8.5);
+            sm.addNoise(run.rng, 12, 12, 8);
+            assert(p->step(sm, run.t, ox, oy, oid) == (f < 3 ? 2u : 1u));
+        }
+        assert(p->obs.downs == static_cast<uint32_t>(k) + 2u && p->obs.cancelledTouches == 0u);
+    }
+
+    // The log keeps the last 16 entries, and a recalibration does not clear it.
+    assert(p->hbp.blipCount == 40u && p->hbp.stats.blipsReported == 40u);
+    for (const HbpBlip &e : p->hbp.blips) assert(e.kind == kBlipShort && e.frames == 3u && e.reported == 3u);
+    resetHbpTracks(p->hbp);
+    assert(p->hbp.blipCount == 40u && p->hbp.blips[0].kind == kBlipShort);
+
+    // A weak contact of up to 4 frames is no user activity; a longer one is.
+    for (int frames = 2; frames <= 7; ++frames) {
+        p->init(0u);
+        const TapResult r = run.run(frames, [&](SimMatrix &sm, int) { sm.addBlobPx(812.4, 1232.8, 152.0, 8.0, 8.0); });
+        assert(r.downs == 1u && r.firstInputFrame == (frames > 4 ? 4 : -1));
+    }
+    printf("PASS: ghost touch rules (%u edge noise runs silent, %u real taps, %u of them one frame late, %u/%u bezel taps replayed)\n",
+           noiseRuns, tapRuns, lateTaps, bandClicks, bandTaps);
+    delete p;
+}
+
 static void assertStrictProductionGates(const BenchMetrics &m) {
     assert(m.close2fRecallPct == 100);
     assert(m.minSeparableMm <= 11.0);
@@ -1226,6 +1388,7 @@ int main(int argc, char **argv) {
 
     assertStrictProductionGates(newM);
     assertEdgeHoldRules();
+    assertGhostTouchRules();
     printf("PASS: touch_eval_bench (16/16 physics & A/B suites: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
            computeScore(newM), newM.minSeparableMm, newM.multi5fRecallPct,
            newM.palmSpuriousClicks, newM.palmCancelCount, newM.grip4RotPassPct,
