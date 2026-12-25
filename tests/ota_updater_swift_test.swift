@@ -180,6 +180,24 @@ private func testDualSlotUnixnuTomlPatcher() {
     args = "cpus=8 next-old=1"
     """
 
+    // RamBlock 9e5962d NativeRamBlock.cpp:269-272 resets Data for 1 and 2.
+    // XNU pexpert/gen/bootargs.c also accepts bare keys and other radices.
+    for arg in [
+        "data-reset=1", "data-reset=2", "data-reset", "data-reset=01",
+        "data-reset=0x2", "data-reset=0b1", "data-reset=0 data-reset=1",
+        "data-reset=1 data-reset=0", "data\\u002dreset=1", "-v\\tdata-reset=2",
+        "bad\"quote", "bad\nline", "bad\rline", "bad\0arg",
+    ] {
+        let args = "-v\t\(arg) debug=0"
+        expect((try? OPDUnixnuToml.patchForStageNext(orig, nextArgs: args)) == nil,
+               "stage-next must refuse unsafe boot arguments")
+        expect((try? OPDUnixnuToml.patchForPromoteStable(orig, stableArgs: args)) == nil,
+               "promotion must refuse unsafe boot arguments")
+    }
+    let safe = "-v  data-reset=0 my-data-reset=1 data-reset-log=2 other=data-reset=1"
+    let allowed = try! OPDUnixnuToml.patchForStageNext(orig, nextArgs: safe)
+    expect(OPDUnixnuToml.parse(allowed).entryArgs["macos-next"] == safe, "preserve safe boot arguments")
+
     let staged = try! OPDUnixnuToml.patchForStageNext(orig, nextArgs: "cpus=8 next-new=2")
     let ps = OPDUnixnuToml.parse(staged)
     expect(ps.defaultEntry == "macos-next", "stage-next sets default=macos-next")

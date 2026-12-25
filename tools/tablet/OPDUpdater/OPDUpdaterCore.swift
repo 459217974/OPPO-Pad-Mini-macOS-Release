@@ -1197,9 +1197,13 @@ public enum OPDUnixnuTomlError: Error, LocalizedError, Equatable {
     case missingBootSection
     case missingEntry(String)
     case missingArgsLine(String)
+    case nonPlainBootArgs
+    case dataReset
 
     public var errorDescription: String? {
         switch self {
+        case .nonPlainBootArgs: return "Expected plain, unescaped XNU boot arguments for upgrade"
+        case .dataReset: return "Refusing data-reset during upgrade: it can erase SHNGDATA. Use a non-install image."
         case .missingBootSection: return "unixnu.toml missing [boot] section"
         case .missingEntry(let id): return "unixnu.toml missing [[entry]] with id = \"\(id)\""
         case .missingArgsLine(let id): return "unixnu.toml entry \"\(id)\" missing args = \"...\""
@@ -1217,6 +1221,18 @@ public struct OPDParsedUnixnuToml: Equatable, Sendable {
 }
 
 public enum OPDUnixnuToml {
+    static func validateUpgradeArgs(_ args: String) throws {
+        // UniXNU emits plain tokens but decodes TOML escapes before boot.
+        let invalid = CharacterSet(charactersIn: "\"\\\0").union(.newlines)
+        guard args.rangeOfCharacter(from: invalid) == nil else { throw OPDUnixnuTomlError.nonPlainBootArgs }
+        // RamBlock discards Data for 1 and 2. XNU accepts bare keys and alternate radices.
+        for token in args.components(separatedBy: .whitespaces) where token != "data-reset=0" {
+            if token == "data-reset" || token.hasPrefix("data-reset=") {
+                throw OPDUnixnuTomlError.dataReset
+            }
+        }
+    }
+
     private static func unquote(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.count >= 2 && s.hasPrefix("\"") && s.hasSuffix("\"") {
@@ -1292,6 +1308,7 @@ public enum OPDUnixnuToml {
         maxFailures: Int = 2,
         bootGuardPlatform: String = "qcom-sm8845"
     ) throws -> String {
+        if let newArgs { try validateUpgradeArgs(newArgs) }
         let eol = existing.contains("\r\n") ? "\r\n" : "\n"
         let rawLines = existing.components(separatedBy: eol)
         var out: [String] = []

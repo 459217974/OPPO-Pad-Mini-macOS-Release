@@ -1397,6 +1397,9 @@ public final class OPDUpdaterEngine {
 
         let hasKernelPayload = effectiveComponents.contains(where: { $0.espRelpath.contains("kernel-next.macho") })
 
+        // Check the final arguments after local build overrides, before taking a writable ESP lease.
+        if hasKernelPayload { try OPDUnixnuToml.validateUpgradeArgs(effectiveKernelArgs) }
+
         // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
         if !effectiveComponents.isEmpty {
             onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入更新组件…", fraction: 0.65))
@@ -1816,6 +1819,7 @@ public final class OPDUpdaterEngine {
                 throw OPDUnixnuTomlError.missingArgsLine("macos-next")
             }
 
+            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
             let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
             var copied: [(URL, String)] = []
             for suf in suffixes {
@@ -1829,7 +1833,6 @@ public final class OPDUpdaterEngine {
                 copied.append((dst, srcSha))
             }
 
-            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
             let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
             try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
             if FileManager.default.fileExists(atPath: tomlURL.path) {
