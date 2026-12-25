@@ -1040,6 +1040,7 @@ struct AGXBo {
 	bool snooped;                   /* KFP: an import whose GPU PTEs are write-back (BoMap's `cached`): never cleaned */
 	bool kinv;                      /* KFP: the range below was invalidated at its tag, not only cleaned */
 	uint8_t clean;                  /* KFIX: a mapped import's lines before each submission: 0 none, 1 clean, 2 clean+invalidate */
+	bool later;                     /* gpu_lazy_mb: no pages yet: `memory` is NULL and `iova` only reserved (backBo) */
 	bool ilisted;                   /* KINV: in the connection's list of imports invalidated after the GPU's completion */
 	/* KFP: the manifest tag its lines were last cleaned at (0: none) and the 4 KiB pages [klo, khi) that covered */
 	uint32_t klo, khi;
@@ -1415,6 +1416,9 @@ class AGXDeviceUserClient : public IOUserClient
 	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc = false);
 	void dropViews(IOMemoryDescriptor * memory);
 	uint64_t maxBytes(void);
+	IOBufferMemoryDescriptor * ownedPages(uint64_t bytes, bool cc);
+	IOReturn backBo(AGXBo * bo);
+	uint32_t reserved_;             /* buffers with `later` and an iova: what the next submission has to back */
 	int pid_;                       /* gains1 (P6): the opening process, for the memory telemetry's per-client row */
 	/* render1: one fence wait of the client's (outside lock_: atomics) */
 	void noteWait(uint64_t abs)
@@ -1711,6 +1715,104 @@ opd2515_agx_get_rt_nc(void)
 	return __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE);
 }
 
+/*
+ * kern.opd2515.gpu_lazy_mb (0 at boot: off): an owned buffer of this many MiB or more gets its pages at its first BoCpuMap
+ * or before the connection's next submission, not at BoAlloc. Turnip allocates the shaders' private memory (tens of MiB,
+ * never mapped by the CPU) when a pipeline is made, so a process that only makes pipelines does not pay for it. Read at each
+ * BoAlloc; a buffer keeps what it was given. Only for the default kind of owned buffer (iceagx_wc=1, iceagx_kva=0).
+ */
+static uint32_t gAgxLazyMb;
+
+extern "C" uint32_t opd2515_agx_lazy_mb(void);
+extern "C" void opd2515_agx_set_lazy_mb(uint32_t mb);
+extern "C" uint32_t
+opd2515_agx_lazy_mb(void)
+{
+	return __atomic_load_n(&gAgxLazyMb, __ATOMIC_ACQUIRE);
+}
+extern "C" void
+opd2515_agx_set_lazy_mb(uint32_t mb)
+{
+	__atomic_store_n(&gAgxLazyMb, mb, __ATOMIC_RELEASE);
+}
+
+/* the default owned buffer's pages: wired, zeroed, pushed to memory and write-combined (cc: left write-back) */
+IOBufferMemoryDescriptor *
+AGXDeviceUserClient::ownedPages(uint64_t bytes, bool cc)
+{
+	const uint64_t span = round_page_64(bytes);
+	IOBufferMemoryDescriptor * md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
+	    kIOMapDefaultCache, (vm_size_t)span, PAGE_SIZE);
+
+	if (md != NULL && md->prepare() != kIOReturnSuccess) {
+		OSSafeReleaseNULL(md);
+	}
+	if (md == NULL || !agx_zero_and_push_phys(md, span, !cc)) {
+		IOLog("agx: %s: mBoAlloc(nokva) FAILED bytes=%llu (count=%u cap=%u)\n", name_, bytes, count_, cap_);
+		if (md != NULL) {
+			md->complete();
+			md->release();
+		}
+		return NULL;
+	}
+	if (!cc) {
+		(void)agx_bo_attr(md, span, VM_WIMG_WCOMB, false);
+	} else if (OSIncrementAtomic((volatile SInt32 *)&agx_cc_counts[0]) == 0) {
+		IOLog("agx: %s: the first IO-coherent owned buffer (%llu bytes): pages write-back, CPU view copyback, GPU PTEs "
+		    "write-back inner-shareable, no write-combine walk (iceagx_cc=2, the probe passed)\n", name_, bytes);
+	}
+	return md;
+}
+
+/*
+ * The pages of a buffer made without them, and its PTEs if BoMap reserved an address (lock_ held). On failure the buffer
+ * stays as it was: a failed map has taken its own PTEs back (gpuAgxMapAttr), and pages without a view may be released here.
+ */
+IOReturn
+AGXDeviceUserClient::backBo(AGXBo * bo)
+{
+	IOBufferMemoryDescriptor * md = ownedPages(bo->bytes, bo->cc);
+	IOReturn r = kIOReturnSuccess;
+
+	if (md == NULL) {
+		return kIOReturnNoMemory;
+	}
+	if (bo->iova != 0) {
+		const uint32_t pages = (uint32_t)(bo->bytes / 4096);
+		uint64_t * pa = IONewData(uint64_t, pages);
+		uint32_t n = 0;
+
+		while (pa != NULL && n < pages) {
+			IOByteCount got = 0;
+			const uint64_t at = md->getPhysicalSegment(4096ull * n, &got, kIOMemoryMapperNone);
+
+			if (at == 0 || got < 4096) {
+				break;
+			}
+			for (uint64_t off = 0; off + 4096 <= got && n < pages; off += 4096) {
+				pa[n++] = at + off;     /* (the map refuses what is not a page below 36 bits) */
+			}
+		}
+		if (pa == NULL) {
+			r = kIOReturnNoMemory;
+		} else if (n != pages || (bo->cc ? opd2515_gpu_agx_map_cc(space_, bo->iova, pa, pages, bo->read_only, true) :
+		    gpu_->map(space_, bo->iova, pa, pages, bo->read_only)) != 0) {
+			r = gpu_->up() ? kIOReturnNoResources : kIOReturnNotReady;
+		}
+		if (pa != NULL) {
+			IODeleteData(pa, uint64_t, pages);
+		}
+		if (r != kIOReturnSuccess) {
+			(void)releaseBo(md, NULL, NULL, bo->bytes, true, bo->cc);
+			return r;
+		}
+		reserved_--;
+	}
+	bo->memory = md;
+	bo->later = false;
+	return kIOReturnSuccess;
+}
+
 __attribute__((noinline))
 void
 AGXDeviceUserClient::usbconDump(void)
@@ -1759,7 +1861,7 @@ AGXDeviceUserClient::usbconDump(void)
 			const AGXBo * b = &c->bos_[i];
 
 			if (b->handle != 0) {
-				agx_bo_tally(&mem, b->bytes, b->imported, b->view != NULL);
+				agx_bo_tally(&mem, b->bytes, b->imported, b->view != NULL, b->later);
 			}
 		}
 		uint64_t lookNs = 0, lookMaxNs = 0, waitNs = 0, cleanNs = 0, cleanMaxNs = 0;
@@ -1771,8 +1873,8 @@ AGXDeviceUserClient::usbconDump(void)
 		IOLockUnlock(c->lock_);
 		ownAll += mem.own;
 		/* every client, also one that never submitted: its buffers are wired all the same */
-		sm8845_usbcon_printf("[agx] %s(%d): bo=%u own=%lluK view=%lluK big=%lluK imp=%lluK\r\n", c->name_, c->pid_,
-		    mem.count, mem.own >> 10, mem.viewed >> 10, mem.largest >> 10, mem.imported >> 10);
+		sm8845_usbcon_printf("[agx] %s(%d): bo=%u own=%lluK view=%lluK big=%lluK later=%lluK imp=%lluK\r\n", c->name_, c->pid_,
+		    mem.count, mem.own >> 10, mem.viewed >> 10, mem.largest >> 10, mem.later >> 10, mem.imported >> 10);
 		if (subs == 0 && waits == 0) {
 			continue;
 		}
@@ -2128,7 +2230,7 @@ AGXDeviceUserClient::unmapAll(bool wait)
 		invRetire(false);       /* KINV: the writable imports' lines after the last completion, before the unmap (A740 :448-455) */
 	}
 	for (uint32_t i = 0; idle && i < cap_; i++) {
-		if (bos_[i].handle != 0 && bos_[i].iova != 0) {
+		if (bos_[i].handle != 0 && bos_[i].iova != 0 && !bos_[i].later) {
 			if (gpu_->unmap(space_, bos_[i].iova, bos_[i].bytes) != 0 && opd2515_gpu_tlbkeep()) {
 				/*
 				 * PUD-G2 (pudding fc83e188), icegpu_tlbkeep=1: the TLB did not say it had forgotten them: the
@@ -2465,6 +2567,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXAbiBoAlloc * a = (const AGXAbiBoAlloc *)in;
 		IOBufferMemoryDescriptor * md;
 		const bool cc = (agx_cc_now() & 1) != 0;        /* CHX (G2): IO-coherent: the pages stay write-back */
+		bool later = false;
 
 		if (a->bytes == 0 || (a->bytes & 4095) || a->bytes > maxBytes() || a->align_log2 < 12 || a->align_log2 > 24 ||
 		    a->contiguous > 1) {
@@ -2498,27 +2601,10 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			agx_push((const void *)passing->getVirtualAddress(), (size_t)round_page_64(a->bytes));
 			passing->release();
 		} else if (!agx_bo_use_kva()) {
-			const uint64_t span = round_page_64(a->bytes);
-
-			md = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-			    kIOMapDefaultCache, (vm_size_t)span, PAGE_SIZE);
-			if (md != NULL && md->prepare() != kIOReturnSuccess) {
-				OSSafeReleaseNULL(md);
-			}
-			if (md == NULL || !agx_zero_and_push_phys(md, span, !cc)) {
-				IOLog("agx: %s: mBoAlloc(nokva) FAILED bytes=%llu (count=%u cap=%u)\n",
-				    name_, a->bytes, count_, cap_);
-				if (md != NULL) {
-					md->complete();
-					md->release();
-				}
+			later = agx_bo_wants_later(a->bytes, __atomic_load_n(&gAgxLazyMb, __ATOMIC_ACQUIRE));
+			md = later ? NULL : ownedPages(a->bytes, cc);
+			if (md == NULL && !later) {
 				return kIOReturnNoMemory;
-			}
-			if (!cc) {
-				(void)agx_bo_attr(md, span, VM_WIMG_WCOMB, false);
-			} else if (OSIncrementAtomic((volatile SInt32 *)&agx_cc_counts[0]) == 0) {
-				IOLog("agx: %s: the first IO-coherent owned buffer (%llu bytes): pages write-back, CPU view copyback, GPU PTEs "
-				    "write-back inner-shareable, no write-combine walk (iceagx_cc=2, the probe passed)\n", name_, a->bytes);
 			}
 		} else {
 			md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryMapperNone,
@@ -2552,6 +2638,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->handle = next_++;
 			bo->bytes = a->bytes;
 			bo->memory = md;
+			bo->later = later;
 			bo->cc = cc && agx_wc_explicit();
 			count_++;
 			made_++;
@@ -2559,7 +2646,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		}
 		IOLockUnlock(lock_);
 		if (bo == NULL) {
-			(void)releaseBo(md, NULL, NULL, a->bytes, true, cc && agx_wc_explicit());
+			if (md != NULL) {
+				(void)releaseBo(md, NULL, NULL, a->bytes, true, cc && agx_wc_explicit());
+			}
 			return closed_ || stopped_ ? kIOReturnNotReady : kIOReturnNoMemory;
 		}
 		return kIOReturnSuccess;
@@ -2783,6 +2872,14 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if (r != kIOReturnSuccess) {
 			break;
 		}
+		if (bo->later) {
+			/* the address is the client's from here on; backBo writes the PTEs with the pages */
+			bo->iova = m->iova;
+			bo->read_only = !(m->permissions & 2);
+			reserved_++;
+			((AGXAbiU64 *)out)->value = m->iova;
+			break;
+		}
 		pages = (uint32_t)(bo->bytes / 4096);
 		pa = IONewData(uint64_t, pages);
 		if (pa == NULL) {
@@ -2953,7 +3050,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 
 				invNote(pages, mach_absolute_time() - began, 0);
 			}
-			if (bo->iova != 0 && !stopped_ && gpu_->unmap(space_, bo->iova, bo->bytes) != 0) {
+			if (bo->later && bo->iova != 0) {
+				reserved_--;            /* (no PTE was written: nothing to unmap) */
+			} else if (bo->iova != 0 && !stopped_ && gpu_->unmap(space_, bo->iova, bo->bytes) != 0) {
 				if (gpu_->up() && opd2515_gpu_tlbkeep()) {
 					/*
 					 * PUD-G2 (pudding fc83e188), icegpu_tlbkeep=1: its PTEs are gone but the TLB did not say it had
@@ -2987,6 +3086,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			r = kIOReturnUnsupported;       /* (an import is the caller's own mapping: NativeAdrenoUserClient.cpp:700-701) */
 		} else if (bo->leases == 0xffffffffu) {
 			r = kIOReturnNoResources;
+		} else if (bo->later && backBo(bo) != kIOReturnSuccess) {
+			r = kIOReturnNoMemory;
 		} else {
 			if (bo->view == NULL && agx_wc_explicit()) {
 				bo->view = AGXBoView::make(bo->memory, round_page_64(bo->bytes), bo->cc, !bo->imported, &bo->hold);
@@ -3084,6 +3185,12 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			} else {
 				ib_[i] = b->iova;
 				dw_[i] = (uint32_t)(b->bytes / 4);
+			}
+		}
+		/* a submission does not say which buffers it reaches by address, so all reserved ones get their pages first */
+		for (uint32_t i = 0; i < cap_ && reserved_ != 0 && r == kIOReturnSuccess; i++) {
+			if (bos_[i].later && bos_[i].iova != 0) {
+				r = backBo(&bos_[i]);
 			}
 		}
 		if (r != kIOReturnSuccess) {

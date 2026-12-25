@@ -66,10 +66,20 @@ sudo sysctl -w kern.opd2515.gpu_recover_inject=0  # 放行测试造成的卡死�
 ### 4. 每个应用占用的显存
 ```bash
 python3 scripts/usb_console.py --send 'gpu agx'
-# [agx] TextInputSwitch(812): bo=207 own=323584K view=25600K big=131072K imp=0K
+# [agx] TextInputSwitch(812): bo=207 own=323584K view=25600K big=131072K later=0K imp=0K
 # [agx] END clients=22 busy=0 own=6889472K
 ```
-上面的数字只是格式示例。每个连接一行，没有提交过命令的也列出：`bo` 是缓冲个数；`own` 是内核替它分配并锁住的物理内存（`footprint` 和 `vmmap` 里看不到）；`view` 是其中 CPU 映射过的部分；`big` 是 `own` 里最大的一块；`imp` 是应用自己的内存（IOSurface 等），不算在 `own` 里。末行 `own` 是合计，`busy` 是当时被占用、没有统计到的连接数。
+上面的数字只是格式示例。每个连接一行，没有提交过命令的也列出：`bo` 是缓冲个数；`own` 是内核替它分配并锁住的物理内存（`footprint` 和 `vmmap` 里看不到）；`view` 是其中 CPU 映射过的部分；`big` 是 `own` 里最大的一块；`later` 是还没分配物理内存的缓冲（见下），不算在 `own` 里；`imp` 是应用自己的内存（IOSurface 等），不算在 `own` 里。末行 `own` 是合计，`busy` 是当时被占用、没有统计到的连接数。
+
+**大块显存推迟到第一次使用时分配（默认关闭，需要 `sudo`）**
+```bash
+sudo sysctl -w kern.opd2515.gpu_lazy_mb=1    # 1 MiB 及以上的缓冲推迟分配；0 关闭；重启平板后回到关闭
+```
+- 只影响之后新建的缓冲，已经打开的应用要重新打开。
+- 推迟的缓冲在 CPU 第一次映射它，或这个连接下一次提交命令之前分配。提交时不知道显卡会用到哪些缓冲，所以会把已经有显卡地址的一次分配齐：从不提交命令的进程能省下这部分内存，提交过命令的应用占用不变，第一次提交会慢一些。
+- 开关关闭时，`subs` 行没有出现的连接（没提交过命令）的 `own - view` 大致就是能省下的上限。
+- 提交时内存不够，应用会收到设备丢失，而不是创建管线失败。
+- 尚未在真机验证。
 
 ---
 
