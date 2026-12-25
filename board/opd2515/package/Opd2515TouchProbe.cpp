@@ -1014,6 +1014,14 @@ static const char *modeName(uint32_t m) {
     return "touch";
 }
 
+// Clock of the blip log. It runs on during system sleep, as the calendar does, so an entry from before a sleep still
+// converts to the right Unix time.
+static uint32_t continuousMs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return static_cast<uint32_t>(ns / 1000000ULL);
+}
+
 // `touch blips`: contacts reported for at most 4 frames and landings dropped as noise, oldest first. `t` is Unix time,
 // to match them with the WindowServer log. An entry written during the print can show mixed values.
 __attribute__((noinline))
@@ -1022,11 +1030,9 @@ static void printTouchBlips() {
         sm8845_usbcon_printf("\r\n[touch] blips not ready\r\n");
         return;
     }
-    static const char *const kKind[] = { "?", "short", "edgetap", "weak", "isolated", "nearedge", "edgeonly", "bezel1" };
+    static const char *const kKind[] = { "?", "short", "edgetap", "weak", "isolated", "nearedge", "edgeonly", "bezel1", "lineshift" };
     const auto &hbp = gSession->hbp;
-    uint64_t upNs = 0ULL;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &upNs);
-    const uint32_t nowMs = static_cast<uint32_t>(upNs / 1000000ULL);
+    const uint32_t nowMs = continuousMs();
     clock_sec_t sec = 0;
     clock_usec_t usec = 0;
     clock_get_calendar_microtime(&sec, &usec);
@@ -1853,6 +1859,7 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
 
 __attribute__((noinline))
 static void runHbpProcessStep(GoodixSession *s, uint32_t rows, uint32_t cols, uint32_t nowMs) {
+    s->hbp.clockMs = continuousMs();
     opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut);
 }
 
@@ -2756,7 +2763,7 @@ void touchBringupThread(void *, wait_result_t) {
 
         // Convert s->delta[] to positive touch strength in place
         if (effSign < 0) {
-            for (uint32_t i = 0; i < kN; ++i) s->delta[i] = -s->delta[i];
+            opd2515_touch::hbpNegateDelta(s->hbp, s->delta, kN);
         }
 
         const int32_t thresh = gThresh;

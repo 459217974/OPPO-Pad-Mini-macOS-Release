@@ -28,8 +28,8 @@ constexpr uint32_t kHbpMaxTaxels     = 32u * 48u; // 1536
 constexpr uint32_t kHbpMaxPeaks      = 12u;
 constexpr uint32_t kHbpInternalSlots = 10u; // tracks fingers + palms + edge grips simultaneously
 constexpr uint32_t kHbpPalmHistCap   = 8u;
-constexpr uint32_t kHbpEdgeOnlyFrames = 5u; // frames that a patch confined to the outermost line needs to count as a touch
-constexpr uint32_t kHbpInputFrames   = 5u;  // frames after which any reported contact counts as user activity
+constexpr uint32_t kHbpEdgeOnlyFrames = 5u; // frames that a patch at an edge which looks like noise needs to count as a touch
+constexpr uint32_t kHbpInputFrames   = 5u;  // frames after which a reported contact counts as user activity
 constexpr uint32_t kHbpBlipMaxFrames = 4u;  // reported contacts up to this many frames are kept in the blip log
 constexpr uint32_t kHbpBlipCap       = 16u;
 constexpr int32_t  kHbpPitch01Mm     = 38;  // 3.8 mm physical taxel pitch in 0.1 mm (0.01 cm)
@@ -59,12 +59,13 @@ enum HbpBlipKind : uint8_t {
     kBlipWeak     = 3, // dropped: low peak, gone before its second frame
     kBlipIsolated = 4, // dropped: high peak without neighbours, gone before its second frame
     kBlipNearEdge = 5, // dropped: moderate peak on the two outer lines, gone before its second frame
-    kBlipEdgeOnly = 6, // dropped: confined to the outermost line, gone before frame kHbpEdgeOnlyFrames
+    kBlipEdgeOnly = 6, // dropped: no spread away from the edge; gone before frame kHbpEdgeOnlyFrames, or in the bezel band
     kBlipBezelOne = 7, // dropped: one-frame touch in the bezel guard band, no tap replayed
+    kBlipLineShift = 8, // dropped like kBlipEdgeOnly: most of the peak at the edge is the shift that the CMR took off its line
 };
 
 struct HbpBlip {
-    uint32_t downMs;
+    uint32_t downMs;    // HbpEngineState::clockMs at touch-down
     int32_t  sumW;      // the values of the strongest frame
     int32_t  peak;
     int32_t  across;    // see HbpBlob::across
@@ -151,7 +152,9 @@ struct HbpBlob {
     int32_t  px;            // physical screen X (0..1679)
     int32_t  py;            // physical screen Y (0..2519)
     int32_t  density;       // sumW / areaTaxels
-    int32_t  across;        // on the outermost line: strongest taxel beside the peak one line inward; else 0
+    int32_t  across;        // on the two outer lines: strongest taxel beside the peak one line inward; else 0
+    int32_t  along;         // on the two outer lines: stronger neighbour of the peak on its own line; else 0
+    int32_t  lineShift;     // part of the peak that comes from the CMR (> 0: it raised the taxel)
     uint8_t  zone;          // HbpEdgeZone of the peak
     int32_t  major01Mm;     // 2nd-moment major axis diameter in 0.1 mm (0.01 cm)
     int32_t  minor01Mm;     // 2nd-moment minor axis diameter in 0.1 mm (0.01 cm)
@@ -173,6 +176,11 @@ struct HbpTrackSlot {
     uint16_t        ageFrames;
     bool            confirmed;     // the landing has proved to be a touch
     bool            strongInside;  // had a clear strong frame away from the edges
+    uint8_t         clearFrames;   // consecutive frames up to now that do not look like edge noise (saturates)
+    bool            spread;        // had two such frames in a row
+    bool            landAtEdge;    // landed on the two outer lines and reports from touch-down: landX/landY go out first
+    int32_t         landX;         // panel px of the first frame
+    int32_t         landY;
     uint8_t         doubt;         // HbpBlipKind that applies if the contact ends unconfirmed
     uint8_t         reportFrames;  // frames reported so far (saturates)
     HbpBlip         best;          // strongest frame so far
@@ -246,6 +254,8 @@ struct HbpEngineState {
     uint8_t        label[kHbpMaxTaxels];
     uint8_t        localHyst[kHbpMaxTaxels];
     int32_t        tmpLine[kHbpMaxCols]; // scratch for exact median CMR (off kernel stack)
+    int32_t        rowShift[kHbpMaxRows]; // what the CMR took off each row and column, with the sign of the touch signal
+    int32_t        colShift[kHbpMaxCols];
     int16_t        peakR[kHbpMaxPeaks];
     int16_t        peakC[kHbpMaxPeaks];
     int32_t        peakV[kHbpMaxPeaks];
@@ -286,6 +296,8 @@ struct HbpEngineState {
     uint32_t       palmHistCursor;
     HbpBlip        blips[kHbpBlipCap];   // ring; survives resetHbpTracks()
     uint32_t       blipCount;            // entries ever written
+    uint32_t       clockMs;              // set by the caller before each frame; only the blip log uses it, so it can be a
+                                         // clock that runs on during system sleep
     // Deferred mid-edge quick-tap replay pulse (emits 1-frame Down on lift, then clean Up next frame)
     bool           deferredTapActive;
     uint8_t        deferredTapFramesLeft;
@@ -377,6 +389,8 @@ inline int32_t hbpMedianInPlace(int32_t *buf, uint32_t n) {
 // on the same line or a large resting palm NEVER bias the OLED background offset estimate.
 inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows, uint32_t cols) {
     const uint32_t cmr = st.cfg.cmrMode;
+    memset(st.rowShift, 0, sizeof(st.rowShift));
+    memset(st.colShift, 0, sizeof(st.colShift));
     if (cmr == 0u || !delta || rows == 0u || cols == 0u) return;
     if (rows > kHbpMaxRows || cols > kHbpMaxCols) return;
     const uint32_t n = rows * cols;
@@ -390,6 +404,7 @@ inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows,
             for (uint32_t c = 0; c < cols; ++c) st.tmpLine[c] = rp[c];
             int32_t med = hbpMedianInPlace(st.tmpLine, cols);
             for (uint32_t c = 0; c < cols; ++c) rp[c] -= med;
+            st.rowShift[r] = med;
         }
     }
     if (cmr >= 2u) {
@@ -397,6 +412,7 @@ inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows,
             for (uint32_t r = 0; r < rows; ++r) st.tmpLine[r] = delta[r * cols + c];
             int32_t med = hbpMedianInPlace(st.tmpLine, rows);
             for (uint32_t r = 0; r < rows; ++r) delta[r * cols + c] -= med;
+            st.colShift[c] = med;
         }
     }
 
@@ -449,6 +465,13 @@ inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows,
     }
 }
 
+// Turns raw deltas whose touches are negative into positive touch strength, together with the recorded line shifts.
+inline void hbpNegateDelta(HbpEngineState &st, int32_t *delta, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) delta[i] = -delta[i];
+    for (int32_t &v : st.rowShift) v = -v;
+    for (int32_t &v : st.colShift) v = -v;
+}
+
 // Strongest of the three taxels nearest to (r, c) on the row (`byRow`) or column that lies `step` away.
 inline int32_t hbpLineSupport(const int32_t *posDelta, int32_t rows, int32_t cols, int32_t r, int32_t c,
                               bool byRow, int32_t step) {
@@ -463,25 +486,34 @@ inline int32_t hbpLineSupport(const int32_t *posDelta, int32_t rows, int32_t col
     return best;
 }
 
-// Classifies the peak by its distance from the matrix edges and, on the outermost line, measures how far the blob spreads
-// inward. A fingertip on the glass covers the next line too; edge noise stays on one line. In a corner both axes count.
+// Classifies the peak by its distance from the matrix edges and, on the two outer lines, measures how far the blob spreads
+// inward and along the edge. A fingertip on the glass covers the next line too; edge noise stays on one line. In a corner
+// both axes count.
 inline void hbpEdgeSpread(const int32_t *posDelta, uint32_t rows, uint32_t cols, HbpBlob &b) {
     const int32_t nr = static_cast<int32_t>(rows), nc = static_cast<int32_t>(cols);
     b.zone = kZoneInside;
     b.across = 0;
+    b.along = 0;
     for (int axis = 0; axis < 2; ++axis) {
         const bool byRow = axis == 0;
         const int32_t pos = byRow ? b.peakR : b.peakC;
         const int32_t last = (byRow ? nr : nc) - 1;
         const int32_t dist = pos < last - pos ? pos : last - pos;
         if (dist > 1) continue;
-        if (dist == 1) {
-            if (b.zone == kZoneInside) b.zone = kZoneNearEdge;
-            continue;
+        const uint8_t zone = dist == 0 ? kZoneOutermost : kZoneNearEdge;
+        if (zone < b.zone) continue;
+        const int32_t across = hbpLineSupport(posDelta, nr, nc, b.peakR, b.peakC, byRow, pos <= 1 ? 1 : -1);
+        int32_t along = 0;
+        for (int32_t k = -1; k <= 1; k += 2) {
+            const int32_t rr = byRow ? b.peakR : b.peakR + k;
+            const int32_t cc = byRow ? b.peakC + k : b.peakC;
+            if (rr < 0 || rr >= nr || cc < 0 || cc >= nc) continue;
+            const int32_t v = posDelta[rr * nc + cc];
+            if (v > along) along = v;
         }
-        const int32_t across = hbpLineSupport(posDelta, nr, nc, b.peakR, b.peakC, byRow, pos == 0 ? 1 : -1);
-        if (b.zone != kZoneOutermost || across < b.across) b.across = across;
-        b.zone = kZoneOutermost;
+        if (zone > b.zone || across < b.across) b.across = across;
+        if (zone > b.zone || along < b.along) b.along = along;
+        b.zone = zone;
     }
 }
 
@@ -489,13 +521,21 @@ inline void hbpEdgeSpread(const int32_t *posDelta, uint32_t rows, uint32_t cols,
 // A clear touch needs one frame, so it reports without delay.
 //   - A fingertip centred on the glass spreads about a third of its peak onto the next line. A patch that does not is
 //     noise, a faint touch on the last millimetre, or a finger mostly off the glass. The latter two report once they last.
+//   - On the second line a small fingertip between both lines hardly reaches the third, so there the patch counts as
+//     noise only if it does not spread along the edge either.
+//   - A line whose taxels shift together, except for the last ones, leaves a peak on those. It can cover several lines
+//     and look like a finger, but most of it is the shift that the CMR removed.
 //   - A moderate peak on the two outer lines waits for one more frame even when several taxels are lit, because row
 //     noise lights several taxels of the edge line at once.
 //   - A strong single taxel without neighbours is narrower than any fingertip and waits for one more frame.
 inline uint32_t hbpLandingFrames(const HbpConfig &cfg, const HbpBlob &b, uint8_t &doubt) {
     const int32_t sub = cfg.thresh / (cfg.subThreshDiv > 0 ? cfg.subThreshDiv : 3);
     const int32_t spread = b.peakVal / 8 > sub ? b.peakVal / 8 : sub;
-    if (b.zone == kZoneOutermost && b.across < spread) {
+    if (b.zone != kZoneInside && b.lineShift * 2 >= b.peakVal) {
+        doubt = kBlipLineShift;
+        return kHbpEdgeOnlyFrames;
+    }
+    if (b.zone != kZoneInside && b.across < spread && (b.zone == kZoneOutermost || b.along < spread)) {
         doubt = kBlipEdgeOnly;
         return kHbpEdgeOnlyFrames;
     }
@@ -515,16 +555,16 @@ inline uint32_t hbpLandingFrames(const HbpConfig &cfg, const HbpBlob &b, uint8_t
     return 2u;
 }
 
-// Long enough, or clearly a finger from its first frames. Edge contacts must last, whatever their peak.
+// Long enough, or clearly a finger from its first frames. Edge contacts must last, whatever their peak, and one that
+// still looks like edge noise does not count at all, even when it lasted long enough to be reported.
 inline bool hbpIsUserInput(const HbpTrackSlot &sl) {
-    return sl.ageFrames >= kHbpInputFrames || (sl.strongInside && sl.ageFrames >= 2u);
+    return (sl.spread && sl.ageFrames >= kHbpInputFrames) || (sl.strongInside && sl.ageFrames >= 2u);
 }
 
 inline void hbpLogBlip(HbpEngineState &st, const HbpTrackSlot &sl, uint8_t kind, uint32_t reported) {
     if (kind == kBlipNone) return;
     HbpBlip &e = st.blips[st.blipCount % kHbpBlipCap];
     e = sl.best;
-    e.downMs = sl.downMs;
     e.frames = static_cast<uint8_t>(sl.ageFrames > 255u ? 255u : sl.ageFrames);
     e.reported = static_cast<uint8_t>(reported);
     e.kind = kind;
@@ -781,6 +821,7 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
         b.spanC = static_cast<uint8_t>((st.maxC[p] - st.minC[p]) + 1);
         b.density = b.sumW / static_cast<int32_t>(b.areaTaxels);
         hbpEdgeSpread(posDelta, rows, cols, b);
+        b.lineShift = -(st.rowShift[b.peakR] + st.colShift[b.peakC]);
 
         const int64_t sw = st.accW[p];
         const int64_t mrQ8 = (st.accR[p] * 256LL) / sw;
@@ -1026,7 +1067,8 @@ inline void processHbpFrame(
     //    If a compact mid-edge EdgeGuard contact lifted quickly with tiny travel (<= edgeTapMaxMs),
     //    queue a deferred 1-frame Tap pulse (Apple Edge Hold / Tentative semantics) so intentional
     //    taps on bezel-adjacent UI (e.g. keyboard Q/P/A/L, scrollbars) succeed while grips drop!
-    //    The replay happens after the lift, so asking for a confirmed touch of two frames costs no latency.
+    //    The replay happens after the lift, so asking for two frames in a row that do not look like edge noise costs no latency.
+    //    However long noise on the edge lasts, it never becomes a tap here.
     for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
         if (st.slots[s].active && st.slotToBlob[s] < 0) {
             const HbpTrackSlot &sl = st.slots[s];
@@ -1041,6 +1083,8 @@ inline void processHbpFrame(
                 blip = sl.doubt;
             } else if (quickBezelTap && sl.ageFrames < 2u) {
                 blip = kBlipBezelOne;
+            } else if (quickBezelTap && !sl.spread) {
+                blip = kBlipEdgeOnly;
             } else if (quickBezelTap) {
                 blip = kBlipEdgeTap;
                 blipReported = 1u;
@@ -1110,6 +1154,10 @@ inline void processHbpFrame(
             sl.downLogX = lx;
             sl.downLogY = ly;
             sl.downMs = nowMs;
+            sl.best.downMs = st.clockMs;
+            sl.landAtEdge = bl.zone != kZoneInside;
+            sl.landX = bl.px;
+            sl.landY = bl.py;
             resetOneEuroSlot(sl.oneEuro);
             sl.lastPeak = bl.peakVal;
             sl.smoothX = bl.px;
@@ -1163,9 +1211,13 @@ inline void processHbpFrame(
         // Landing check. It runs in every role, so a contact in the bezel guard band is judged by the same rules.
         uint8_t doubt = kBlipNone;
         const uint32_t needFrames = hbpLandingFrames(st.cfg, bl, doubt);
+        // Frames that look like edge noise do not count towards the shorter waits.
+        if (needFrames >= kHbpEdgeOnlyFrames) sl.clearFrames = 0u;
+        else if (sl.clearFrames < 0xffu) sl.clearFrames++;
+        if (sl.clearFrames >= 2u) sl.spread = true;
         if (!sl.confirmed) {
             sl.doubt = doubt;
-            sl.confirmed = sl.ageFrames >= needFrames;
+            sl.confirmed = sl.clearFrames >= needFrames || sl.ageFrames >= kHbpEdgeOnlyFrames;
         }
         if (needFrames == 1u && bl.zone == kZoneInside && bl.peakVal >= (st.cfg.thresh * 3) / 2) sl.strongInside = true;
         if (bl.peakVal > sl.best.peak) {
@@ -1234,7 +1286,8 @@ inline void processHbpFrame(
                 // fingertip can look long and a gripping thumb round. The frames of the tap window vote instead.
                 if (sl.edgeKey && tapWindow) sl.edgeKeyVotes += isCompactTip ? 1 : -1;
                 if (sl.role == kRoleEdgeGuard) {
-                    if (inward >= st.cfg.edgeUnlockPx || edgeDrag) {
+                    // Edge noise that hops from line to line or along the edge is no movement.
+                    if (sl.clearFrames > 0u && (inward >= st.cfg.edgeUnlockPx || edgeDrag)) {
                         sl.role = kRoleFinger;
                         sl.edgeKey = false;
                         st.stats.edgeGuardPromotes++;
@@ -1252,6 +1305,8 @@ inline void processHbpFrame(
                 }
             }
         }
+
+        if (sl.role == kRoleEdgeGuard) sl.landAtEdge = false;
 
         // Handle retroactive single-contact cancellation!
         if (sl.role != kRoleFinger) {
@@ -1280,8 +1335,11 @@ inline void processHbpFrame(
         if (sl.hidSlot < 0 || out.count >= kMaxContacts) continue;
 
         uint32_t oi = out.count++;
-        out.xs[oi] = sl.smoothX;
-        out.ys[oi] = sl.smoothY;
+        // A finger that enters from beyond the edge can be well inside by the time it is confirmed. It goes down where it
+        // landed, because the edge gestures look at the first point only.
+        const bool atLanding = sl.landAtEdge && sl.reportFrames == 0u && sl.ageFrames <= kHbpEdgeOnlyFrames;
+        out.xs[oi] = atLanding ? sl.landX : sl.smoothX;
+        out.ys[oi] = atLanding ? sl.landY : sl.smoothY;
         out.ids[oi] = sl.hidSlot;
         out.strengths[oi] = sl.lastPeak;
         out.widths01Mm[oi] = sl.minor01Mm;

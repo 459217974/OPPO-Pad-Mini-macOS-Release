@@ -359,8 +359,10 @@ struct NewPipeline {
 
     uint32_t step(const SimMatrix &sim, uint32_t nowMs,
                   int32_t outX[5], int32_t outY[5], int32_t outId[5]) {
-        memcpy(delta, sim.delta, sizeof(delta));
+        // The panel delivers touches as negative deltas, so take the path of the driver with `sign` -1.
+        for (uint32_t i = 0; i < kN; ++i) delta[i] = -sim.delta[i];
         hbpApplyMaskedCmr(hbp, delta, kRows, kCols);
+        hbpNegateDelta(hbp, delta, kN);
         processHbpFrame(hbp, delta, kRows, kCols, nowMs, lastOut);
 
         uint8_t rep[kTouchReportLen] = {};
@@ -1171,7 +1173,8 @@ static void assertEdgeHoldRules() {
     delete p;
 }
 
-// Edge noise and short real touches at 120 Hz. Noise on the outermost line must stay silent for up to 4 frames; a finger
+// Edge noise and short real touches at 120 Hz. Noise on the two outer lines must stay silent for up to 4 frames, and in
+// the bezel guard band however long it lasts; a finger
 // must report on the frame it did without the noise rules, or one later where its signal is moderate.
 struct TapResult {
     uint32_t downs, clicks, cancels;
@@ -1205,6 +1208,138 @@ struct TapRunner {
         return r;
     }
 };
+
+// Noise that covers the second line too, changes its line, or lasts.
+static uint32_t assertEdgeNoiseVariants(TapRunner &run) {
+    NewPipeline *p = run.p;
+    uint32_t runs = 0u;
+    const auto silent = [&](int frames, auto draw) {
+        const TapResult r = run.run(frames, draw);
+        assert(r.downs == 0u && r.firstInputFrame < 0);
+        runs++;
+    };
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        for (int frames = 1; frames <= 4; ++frames) {
+            for (uint32_t row : { 3u, 12u, 27u }) {
+                p->init(rot);
+                for (int peak : { 150, 200, 260 }) {
+                    // One taxel on the second line, at either end.
+                    for (uint32_t col : { 1u, kCols - 2u }) {
+                        silent(frames, [&](SimMatrix &sm, int) { sm.delta[row * kCols + col] += peak; });
+                    }
+                    // The two outer lines together, one row high.
+                    silent(frames, [&](SimMatrix &sm, int) {
+                        sm.delta[row * kCols + kCols - 2u] += peak;
+                        sm.delta[row * kCols + kCols - 1u] += (peak * 3) / 4;
+                    });
+                    // Three rows shift; the last one or two columns do not follow.
+                    for (uint32_t still = 1u; still <= 2u; ++still) {
+                        silent(frames, [&](SimMatrix &sm, int) {
+                            for (uint32_t k = row - 1u; k <= row + 1u; ++k) {
+                                for (uint32_t c = 0; c + still < kCols; ++c) sm.delta[k * kCols + c] -= peak;
+                            }
+                        });
+                        const HbpBlip &e = p->hbp.blips[(p->hbp.blipCount - 1u) % kHbpBlipCap];
+                        assert(e.kind == kBlipLineShift && e.col >= kCols - 2u);
+                    }
+                    // From the last column to the one before it and back.
+                    for (uint32_t first : { 0u, 1u }) {
+                        silent(frames, [&](SimMatrix &sm, int f) {
+                            sm.delta[row * kCols + kCols - 1u - ((static_cast<uint32_t>(f) + first) & 1u)] += peak;
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // The bezel guard band in landscape, away from the corners.
+    for (uint8_t rot : { 1u, 3u }) {
+        for (int frames = 5; frames <= 40; ++frames) {
+            for (uint32_t row : { 4u, 12u, 26u }) {
+                p->init(rot);
+                const uint32_t before = p->hbp.stats.blipsDropped;
+                silent(frames, [&](SimMatrix &sm, int) { sm.delta[row * kCols + kCols - 1u] += 150; });
+                if (frames <= 27) {
+                    const HbpBlip &e = p->hbp.blips[(p->hbp.blipCount - 1u) % kHbpBlipCap];
+                    assert(p->hbp.stats.blipsDropped == before + 1u && e.kind == kBlipEdgeOnly && e.frames == frames);
+                }
+                silent(frames, [&](SimMatrix &sm, int) {
+                    for (uint32_t k = row - 1u; k <= row + 1u; ++k) sm.delta[k * kCols + kCols - 1u] += 190;
+                });
+                silent(frames, [&](SimMatrix &sm, int) {
+                    for (uint32_t k = row - 1u; k <= row + 1u; ++k) {
+                        for (uint32_t c = 0; c + 2u < kCols; ++c) sm.delta[k * kCols + c] -= 200;
+                    }
+                });
+                silent(frames, [&](SimMatrix &sm, int f) { sm.delta[(row + (f & 2)) * kCols + kCols - 1u - (f & 1)] += 170; });
+            }
+        }
+    }
+    // Outside the band a patch on the edge line reports once it lasts, because a finger mostly off the glass looks the
+    // same. It is no user activity.
+    p->init(0u);
+    const TapResult r = run.run(30, [&](SimMatrix &sm, int) { sm.delta[3u * kCols + kCols - 1u] += 150; });
+    assert(r.downs == 1u && r.firstFrame == static_cast<int>(kHbpEdgeOnlyFrames) - 1 && r.firstInputFrame < 0);
+    return runs;
+}
+
+// Fast swipes that enter from beyond each logical edge. The first report has to lie where the finger landed, so that the
+// gesture layer sees a start at the edge.
+static uint32_t assertEdgeSwipeStarts(TapRunner &run) {
+    NewPipeline *p = run.p;
+    auto *g = new TouchGestureEngine();
+    uint32_t swipes = 0u;
+    for (uint8_t rot = 0u; rot < 4u; ++rot) {
+        int32_t maxX = 0, maxY = 0;
+        logicalBoundsForRotation(rot, maxX, maxY);
+        for (int side = 0; side < 4; ++side) { // bottom, top, left, right
+            for (double speed : { 40.0, 55.0, 70.0, 85.0 }) {
+                for (double diam : { 7.5, 8.0, 9.0 }) {
+                    for (int k = 0; k < 6; ++k) {
+                        p->init(rot);
+                        initGestureEngine(*g);
+                        g->cfg.displayRotation = rot;
+                        const int32_t lane = (side < 2 ? maxX : maxY) / 2 + k * 9;
+                        int32_t ox[5] = {}, oy[5] = {}, oid[5] = {};
+                        int32_t firstEdge = -1;
+                        uint8_t zone = 0u;
+                        uint32_t keys = 0u;
+                        for (int f = 0; f < 16; ++f, run.t += kFrameMs) {
+                            const int32_t in = static_cast<int32_t>(speed * f) - 30 + k * 5; // starts off the glass
+                            const int32_t lx = side < 2 ? lane : side == 2 ? in : maxX - in;
+                            const int32_t ly = side >= 2 ? lane : side == 1 ? in : maxY - in;
+                            // The simulator takes a centre off the glass; the inverse mapping is linear, so extend it.
+                            int32_t ax = 0, ay = 0, bx = 0, by = 0;
+                            logicalToPhysPx(side < 2 ? lx : maxX / 2, side < 2 ? maxY / 2 : ly, rot, ax, ay);
+                            logicalToPhysPx((side < 2 ? lx : maxX / 2) + (side < 2 ? 0 : 1),
+                                            (side < 2 ? maxY / 2 : ly) + (side < 2 ? 1 : 0), rot, bx, by);
+                            const int32_t d = side < 2 ? ly - maxY / 2 : lx - maxX / 2;
+                            SimMatrix sm; sm.clear();
+                            if (f < 13) sm.addBlobPx(ax + (bx - ax) * d, ay + (by - ay) * d, 320.0, diam, diam);
+                            sm.addNoise(run.rng, 12, 12, 10);
+                            const uint32_t n = p->step(sm, run.t, ox, oy, oid);
+                            const GestureOutput go = processGestureFrame(*g, kModeTouch, n, ox, oy, oid, run.t);
+                            if (go.keyAction != 0u) keys++;
+                            if (n == 0u || firstEdge >= 0) continue;
+                            int32_t rx = 0, ry = 0;
+                            physToLogicalPx(ox[0], oy[0], rot, rx, ry);
+                            firstEdge = side == 0 ? maxY - ry : side == 1 ? ry : side == 2 ? rx : maxX - rx;
+                            zone = g->directEdgeZone;
+                        }
+                        assert(p->obs.downs == 1u && p->obs.cancelledTouches == 0u && p->obs.activeNow == 0u);
+                        // From the left and right the bezel guard holds the contact until it has moved inward.
+                        if (side < 2) {
+                            assert(firstEdge >= 0 && firstEdge <= 48 && zone == (side == 0 ? 1u : 3u) && keys == 1u);
+                        }
+                        swipes++;
+                    }
+                }
+            }
+        }
+    }
+    delete g;
+    return swipes;
+}
 
 static void assertGhostTouchRules() {
     auto *p = new NewPipeline();
@@ -1328,6 +1463,16 @@ static void assertGhostTouchRules() {
         const TapResult r = run.run(frames, [&](SimMatrix &sm, int) { sm.addBlobPx(812.4, 1232.8, 152.0, 8.0, 8.0); });
         assert(r.downs == 1u && r.firstInputFrame == (frames > 4 ? 4 : -1));
     }
+    // Entries carry the clock that the caller sets, not the frame time.
+    p->init(0u);
+    p->hbp.clockMs = 5000000u;
+    run.run(1, [&](SimMatrix &sm, int) { sm.delta[3u * kCols + 47u] += 150; });
+    assert(p->hbp.blipCount == 1u && p->hbp.blips[0].downMs == 5000000u);
+
+    const uint32_t variants = assertEdgeNoiseVariants(run);
+    const uint32_t swipes = assertEdgeSwipeStarts(run);
+    printf("PASS: edge noise variants (%u runs silent), edge swipe starts (%u swipes)\n", variants, swipes);
+
     printf("PASS: ghost touch rules (%u edge noise runs silent, %u real taps, %u of them one frame late, %u/%u bezel taps replayed)\n",
            noiseRuns, tapRuns, lateTaps, bandClicks, bandTaps);
     delete p;
