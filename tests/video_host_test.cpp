@@ -63,6 +63,57 @@ static void testDeviceRoom() {
     assert(deviceRoom(0, 0, pictureBlocks(7680, 4320)) == DeviceRoom::Enough);
 }
 
+// makeRoom's loop: the sessions that go, in turn, until none is asked to.
+static std::vector<unsigned> sessionsLetGo(std::vector<vtwire::RoomSession> sessions, uint64_t ownBlocks, vtwire::Refusal refusal) {
+    std::vector<unsigned> gone;
+    std::vector<bool> open(sessions.size(), true);
+    for (;;) {
+        vtwire::RoomSurvey<const vtwire::RoomSession> others;
+        for (size_t i = 0; i < sessions.size(); ++i) if (open[i]) others.add(&sessions[i], sessions[i]);
+        const vtwire::RoomSession *victim = others.victim(ownBlocks, refusal, !gone.empty());
+        if (!victim) return gone;
+        const unsigned index = unsigned(victim - sessions.data());
+        assert(open[index]);
+        open[index] = false;
+        gone.push_back(index);
+    }
+}
+
+static void testRoomVictims() {
+    using namespace vtwire;
+    using Gone = std::vector<unsigned>;
+    const uint64_t hd = pictureBlocks(1920, 1080), uhd = pictureBlocks(3840, 2160);
+    // All 8 places taken by an encoder (never fed, so the oldest by its time) and 7 decoders that could go, three of them idle.
+    std::vector<RoomSession> full = {{hd, 0, true, true, true, false}};
+    for (unsigned i = 1; i < 8; ++i) full.push_back({hd, 100u + i, false, i <= 3, true, false});
+    // A second encoder needs one place: one decoder goes, whatever the counts say of the seven left.
+    assert((sessionsLetGo(full, hd, Refusal::Place) == Gone{1}));
+    // Also when it still has frames to hand over.
+    full[1].drainable = false;
+    assert((sessionsLetGo(full, hd, Refusal::Place) == Gone{1}));
+    full[1].drainable = true;
+    // A stream the device would not start: the counts go on after the first.
+    assert((sessionsLetGo(full, hd, Refusal::Start) == Gone{1, 2, 3}));
+    // By the counts alone: one to get below the most, then the idle ones down to where it is not tight any more.
+    assert((sessionsLetGo(full, hd, Refusal::None) == Gone{1, 2, 3}));
+    // Eight encoders: none can go.
+    for (RoomSession &s : full) s.encoder = true;
+    for (const Refusal refusal : {Refusal::None, Refusal::Place, Refusal::Start}) assert(sessionsLetGo(full, hd, refusal).empty());
+
+    // Tight: of the idle ones a finished one first, then the least recently fed; none when none is idle.
+    std::vector<RoomSession> two = {{uhd, 5, false, true, true, false}, {uhd, 9, false, true, true, true}};
+    assert((sessionsLetGo(two, uhd, Refusal::None) == Gone{1}));
+    two[1].finished = false;
+    assert((sessionsLetGo(two, uhd, Refusal::None) == Gone{0}));
+    two[0].drainable = false;
+    assert((sessionsLetGo(two, uhd, Refusal::None) == Gone{1}));
+    two[1].idle = false;
+    assert(sessionsLetGo(two, uhd, Refusal::None).empty());
+    // No room: idle or not, but not one with frames to hand over.
+    std::vector<RoomSession> three = {{uhd, 1, false, true, false, false}, {uhd, 7, false, false, true, false}, {uhd, 6, false, false, true, false}};
+    assert((sessionsLetGo(three, uhd, Refusal::None) == Gone{2}));
+}
+
 static void testUcRegionAndQueueWrap() {
     std::vector<uint8_t> uc(kHfiUcRegionBytes, 0x5au);
     initUcRegion(uc.data(), kVpuIovaBase);
@@ -489,6 +540,7 @@ int main() {
     testCbFaultRecord();
     testHardwareConstants();
     testDeviceRoom();
+    testRoomVictims();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();

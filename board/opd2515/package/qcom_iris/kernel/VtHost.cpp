@@ -2550,14 +2550,17 @@ __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
     IOFree(buffer, 512);
 }
 
-bool makeRoom(Session *self, bool force = false);
+bool makeRoom(Session *self, Refusal refusal = Refusal::None);
 
 // The device session of `s`. All places taken (makeRoom's count is no reservation, and an encoder does not ask it): with
-// `force` the least recently fed decoder session goes and the open is tried once more.
+// `force` one decoder session goes, the least recently fed, and the open is tried again -- for up to OpenRetryMs, as a session
+// leaves gTable, which makeRoom looks at, a little before its place is free (closeDevice).
 int openDevice(Session *s, bool force) {
     constexpr int Ebusy = 16;   // iris_media_open: no free place
+    constexpr unsigned OpenRetryMs = 100;
     int r = iris_media_open(s->device, &s->v4l2);
-    if (r == Ebusy && force && makeRoom(s, true)) r = iris_media_open(s->device, &s->v4l2);
+    if (r != Ebusy || !force || !makeRoom(s, Refusal::Place)) return r;
+    for (unsigned waited = 0; (r = iris_media_open(s->device, &s->v4l2)) == Ebusy && waited < OpenRetryMs; waited += 2) IOSleep(2);
     return r;
 }
 
@@ -3162,47 +3165,32 @@ void resumeSession(Session *s) {
 
 // Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
 // theirs go (never an encoder), and waited for -- briefly, and by looking in gTable only: the session may be another process's, gone at any time
-// outside gTableLock. Its worker lets go at its next turn and waits on nothing of this thread's. `force`: the device refused
-// `self`, the least recently fed other session goes whatever the counts. Whether any went.
-bool makeRoom(Session *self, bool force) {
+// outside gTableLock. Its worker lets go at its next turn and waits on nothing of this thread's. `refusal`: the device refused
+// `self`, the least recently fed other session goes whatever the counts, and only that one for a place. Whether any went.
+bool makeRoom(Session *self, Refusal refusal) {
     bool any = false;
     uint64_t idleTicks;
     nanoseconds_to_absolutetime(uint64_t(EvictIdleMs) * 1000000, &idleTicks);
     for (;;) {
         const uint64_t now = mach_absolute_time();
         IOLockLock(gTableLock);
-        unsigned open = 0;
-        uint64_t blocks = 0;
-        Session *oldest = nullptr, *oldestIdle = nullptr, *oldestDone = nullptr;
+        RoomSurvey<Session> others;
         for (Session *s : gTable) {
             if (!s || s == self || !s->open || !s->workerRunning || s->evict) continue;
-            ++open;
-            blocks += pictureBlocks(s->width, s->height);
-            // An encoder takes a place and memory, but cannot start again at a sync sample: it is never the one to go.
-            if (s->encoder) continue;
-            if (!oldest || s->lastInputAt < oldest->lastInputAt) oldest = s;
-            const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
-            if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
-            // Of those idle for EvictIdleMs with every frame fed and at most EvictFrames to come out (drained before it goes),
-            // one whose stream finished (dfin) first, then the least recently fed. Not one with more: the player reads a clip in
-            // at once and shows it over seconds -- the clip on screen, cut (11-04: its frames failed, the player killed).
-            if (now - s->lastInputAt >= idleTicks && drainable &&
-                (!oldestIdle || (s->finished && !oldestIdle->finished) ||
-                 (s->finished == oldestIdle->finished && s->lastInputAt < oldestIdle->lastInputAt)))
-                oldestIdle = s;
+            others.add(s, {pictureBlocks(s->width, s->height), s->lastInputAt, s->encoder, now - s->lastInputAt >= idleTicks,
+                           s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail, s->finished});
         }
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
         // after reading it in, and a clip on screen whose frames all came back without pixels killed it (11-04 on the reference device, v3:
         // dropped or failed alike). With no room at all, the least recently fed of those, idle or not (it starts again).
-        const DeviceRoom room = deviceRoom(open, blocks, pictureBlocks(self->width, self->height));
-        Session *victim = force && !any ? oldest : room == DeviceRoom::None ? oldestDone : room == DeviceRoom::Tight ? oldestIdle : nullptr;
+        Session *victim = others.victim(pictureBlocks(self->width, self->height), refusal, any);
         if (victim) {
             IOLockLock(victim->lock);
             victim->evict = true;
             IOLockUnlock(victim->lock);
             IOLockWakeup(victim->lock, &victim->events, false);
             IOLockWakeup(victim->lock, &victim->replied, false);
-            IOLog("vt %u let go (%u open, last %llu ms)\n", victim->v4l2, open,
+            IOLog("vt %u let go (%u open, last %llu ms)\n", victim->v4l2, others.open,
                   (now - victim->lastInputAt) * EvictIdleMs / idleTicks);
         }
         IOLockUnlock(gTableLock);
@@ -3293,7 +3281,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (r) {
         failed(5, r);
         refuse(0);
-        if (fresh && makeRoom(s, true)) return startSession(s, m, n, false);
+        if (fresh && makeRoom(s, Refusal::Start)) return startSession(s, m, n, false);
         return -12911;
     }
     s->outputStreaming = true;

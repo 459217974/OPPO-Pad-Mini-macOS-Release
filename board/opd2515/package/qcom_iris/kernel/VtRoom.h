@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
-// How many decoder sessions the device keeps at once (VtHost.cpp makeRoom).
+// How many decoder sessions the device keeps at once, and which goes for a new one (VtHost.cpp makeRoom).
 #pragma once
 #include <stdint.h>
 
@@ -25,5 +25,53 @@ constexpr DeviceRoom deviceRoom(unsigned others, uint64_t otherBlocks, uint64_t 
     if (others >= kTightSessions || (others >= 2 && blocks > 2 * kBlocks4k)) return DeviceRoom::Tight;
     return DeviceRoom::Enough;
 }
+
+// What the device refused the new session: nothing; a place (iris_media_open, all 8 taken), which one session gives; or the
+// start of its stream, for want of what the pictures take together, so the counts hold for the rest once one has gone.
+enum class Refusal : uint8_t { None, Place, Start };
+
+// An open session as makeRoom sees it. idle: given nothing for EvictIdleMs. drainable: every frame fed, at most EvictFrames to
+// come out (drained before it goes). finished: its stream ended (dfin).
+struct RoomSession {
+    uint64_t blocks, lastInputAt;
+    bool encoder, idle, drainable, finished;
+};
+
+// The other open sessions, added one by one; victim() is the one to go next, null for none.
+template <typename Handle> struct RoomSurvey {
+    unsigned open = 0;
+    uint64_t blocks = 0;
+    Handle *oldest = nullptr, *oldestIdle = nullptr, *oldestDone = nullptr;
+
+    constexpr void add(Handle *handle, const RoomSession &s) {
+        ++open;
+        blocks += s.blocks;
+        // An encoder takes a place and memory, but cannot start again at a sync sample: it is never the one to go.
+        if (s.encoder) return;
+        if (!oldest || s.lastInputAt < oldestAt) { oldest = handle; oldestAt = s.lastInputAt; }
+        if (!s.drainable) return;
+        if (!oldestDone || s.lastInputAt < doneAt) { oldestDone = handle; doneAt = s.lastInputAt; }
+        // Of the idle ones, one whose stream finished first, then the least recently fed. Not one with more to come out: the
+        // player reads a clip in at once and shows it over seconds -- the clip on screen, cut (11-04: its frames failed, the
+        // player killed).
+        if (s.idle && (!oldestIdle || (s.finished && !idleFinished) || (s.finished == idleFinished && s.lastInputAt < idleAt))) {
+            oldestIdle = handle;
+            idleAt = s.lastInputAt;
+            idleFinished = s.finished;
+        }
+    }
+
+    // `gone`: one has gone for this new session already.
+    constexpr Handle *victim(uint64_t ownBlocks, Refusal refusal, bool gone) const {
+        if (refusal != Refusal::None && !gone) return oldest;
+        if (refusal == Refusal::Place) return nullptr;
+        const DeviceRoom room = deviceRoom(open, blocks, ownBlocks);
+        return room == DeviceRoom::None ? oldestDone : room == DeviceRoom::Tight ? oldestIdle : nullptr;
+    }
+
+private:
+    uint64_t oldestAt = 0, doneAt = 0, idleAt = 0;
+    bool idleFinished = false;
+};
 
 }  // namespace vtwire
