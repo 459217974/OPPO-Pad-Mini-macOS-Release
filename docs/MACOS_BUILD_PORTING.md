@@ -120,7 +120,7 @@ python3 scripts/generate_driver_abi.py \
 
 默认编译 `26C5035r`。环境变量 `OPD_OS_BUILD=26C91` 让下列脚本改用 27.3.1 的配置、固定值和输出目录 `out/opd2515/macos-27.3.1-26C91/`：`setup_build.sh`、`build_shngroot.py`、`prepare_runtime_inputs.py`、`build_and_audit.sh`、`deploy_esp_kernel.sh`、`kernel_text_room.py`、`preflight_audit.py`。
 
-UniXNU 里的 27.3.1 配置由 ``board/opd2515/os-profiles/macos-27.3.1-26C91/` 的两个补丁提供，`setup_build.sh` 会套用。仓库没有记录 27.3.1 安装包的下载地址，要用本地文件。
+UniXNU 里的 27.3.1 配置由 `board/opd2515/os-profiles/macos-27.3.1-26C91/` 的两个补丁提供，`setup_build.sh` 会套用。仓库没有记录 27.3.1 安装包的下载地址，要用本地文件。
 
 ```bash
 export OPD_OS_BUILD=26C91 UNIXNU_IPSW=<UniversalMac_27.3.1_26C91_Restore.ipsw>
@@ -135,4 +135,21 @@ bash scripts/build_and_audit.sh --build-only
 
 系统盘、内核、`.vroot`、信任包必须是同一个版本：内核只接受与 `.vroot` 相符的系统盘，`p16 unixnu` 上只能放一份系统盘。
 
-平板上的 OPDUpdater 和 `ota_local_build.py` 只支持 `26C5035r`。
+平板上的 OPDUpdater 和 `ota_local_build.py` 只支持 `26C5035r`，换成 27.3.1 后不要用它们更新内核。
+
+## 六、装到平板
+
+换 macOS 版本要同时换系统盘和内核，与同一版本内更新内核不同：
+
+- 写入 27.3.1 系统盘后，Stable 里的 26C5035r 内核不能启动，Boot Guard 切换到 Stable 也不能恢复系统。
+- 反过来，只写回 26C5035r 系统盘，Next 里的 27.3.1 内核也不能启动。
+- 27.3.1 启动过以后，数据卷可能已经被新系统改动，旧系统能否继续使用没有验证。
+
+所以升级前要备份启动分区和数据区，回退时启动分区、系统盘、数据区三样必须全部恢复，再启动 macOS。步骤和命令见 [UPGRADE_GUIDE.md 第八节](UPGRADE_GUIDE.md#八换-macos-版本的升级)，用到两个脚本：
+
+| 脚本 | 作用 |
+| :--- | :--- |
+| `scripts/android_partition.py` | 在原厂 Android 下备份、还原数据区，读写系统盘和启动分区；两端比较 SHA-256，写入后清缓存再回读 |
+| `scripts/prepare_esp_upgrade.py --os-change` | 生成 `unixnu.toml`：`first-boot` 默认启动 Next 并把首次启动时限放宽到 600 秒，`finish` 把新内核放进两个启动项 |
+
+26C91 没有在平板上启动过。

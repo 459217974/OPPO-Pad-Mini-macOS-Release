@@ -131,6 +131,7 @@
 1. **严禁使用 `--init-data`**（会清空 `SHNGDATA`）。先 `git fetch origin && git reset --hard origin/main` 对齐最新主分支。
 2. 按 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md) 选择三条路线之一：Mac 宿主机 `import-from-esp` 3 分钟极速重编 + `prepare_esp_upgrade.py --slot next` 双槽试跑；或平板本机 `sudo opd-updater init-builder` 免电脑双槽 OTA；或仅更新 `releases/companion/` 开源随行套件。写入/升格槽位前须征得用户明确确认。
 3. 升级后运行 `~/bin/opd-hw-check --doctor` 确认 `HEALTHY`。
+4. 换成另一个 macOS 版本（系统盘也要换，例如 `26C5035r` → `26C91`）时，Stable 不能用来退回，必须按 [docs/UPGRADE_GUIDE.md 第八节](docs/UPGRADE_GUIDE.md#八换-macos-版本的升级) 先备份启动分区和数据区；回退要把启动分区、系统盘、数据区全部恢复。
 
 ### 模式 D：AI 一键采集现场并上报 GitHub Issue（100% 只读）
 
