@@ -501,6 +501,18 @@ struct WifiCtrlState {
     volatile bool     pendDisconnect = false;
     LinkCheck         linkCheck;
     StaTraffic        staTraffic;
+    QuietWatch        quietWatch;
+    LinkCheck         saCheck;             // SA Queries to the AP, see wifiQuietTick()
+    uint16_t          saSalt = 0u;         // a query's transaction id is its descriptor id xor this
+    uint32_t          saRx = 0u;           // staTraffic.received() when the queries began
+    bool              saTest = false;      // from `s6 wifi link sa`
+    volatile bool     pendSaTest = false;
+    volatile bool     quietRejoin = false; // `s6 wifi link auto on`: end a connection whose AP does not answer them
+    uint32_t          quietCount = 0u;     // silences found, then how the AP answered and what followed
+    uint32_t          saAnswered = 0u;
+    uint32_t          saUnanswered = 0u;
+    uint32_t          saAcked = 0u;        // queries that the AP acknowledged
+    uint32_t          quietRejoins = 0u;
     volatile uint32_t pendLinkTest = 0u;  // `s6 wifi link`: 1 = ask the AP, 2 = ask an address that no AP has
     bool              linkTestGone = false;
     volatile bool     dbglogEnabled = true;
@@ -1515,12 +1527,22 @@ void wifiHandleBlockAckAction(const uint8_t *frm, uint32_t frmAvail) {
     }
 }
 
-// Handle incoming IEEE 802.11w SA Query Request (Category 8 Action 0) on vdev 0
+// Handle incoming IEEE 802.11w SA Query frames (Category 8) on vdev 0
 __attribute__((noinline))
 void wifiHandleSaQueryAction(const uint8_t *frm, uint32_t frmAvail) {
     if (gWifi.staState < OPD_STA_ASSOC || !frm) return;
     if (memcmp(frm + 4u, gWifi.macAddr, 6u) != 0 || memcmp(frm + 10u, gWifi.connBssid, 6u) != 0) return;
     uint8_t transId[2] = {};
+    if (opd2515_wpa2::parseSaQueryFrame(frm, frmAvail, opd2515_wpa2::kSaQueryResponse, transId)) {
+        // Only the AP that holds the pairwise key could read the transaction id.
+        if (gWifi.saCheck.isProbe(rdLe16(transId) ^ gWifi.saSalt)) {
+            gWifi.saCheck.stop();
+            gWifi.saAnswered++;
+            sm8845_usbcon_printf("[wifi] SA Query: the AP answers (unicast frames sent since the last received: %u)\r\n",
+                                 gWifi.staTraffic.sentSinceRx());
+        }
+        return;
+    }
     if (!opd2515_wpa2::parseSaQueryReqFrame(frm, frmAvail, transId)) return;
     gWifi.rxSaQueryCount++;
     const bool pmfProt = gWifi.connPmf && gWifi.wpa2.hasPtk;
@@ -1825,7 +1847,9 @@ void wifiLinkHeard(const char *by, bool toProbe = false) {
 }
 
 void wifiLinkTxDone(uint32_t descId, uint32_t status) {
-    if (status == 0u && gWifi.linkCheck.isProbe(descId)) wifiLinkHeard("acknowledged", true);
+    if (status != 0u) return;
+    if (gWifi.linkCheck.isProbe(descId)) wifiLinkHeard("acknowledged", true);
+    if (gWifi.saCheck.isProbe(descId)) gWifi.saAcked++; // any AP on this address does that, also for a station it does not know
 }
 
 void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
@@ -5652,6 +5676,7 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 
 void wifiDoDisconnect() {
     gWifi.linkCheck.stop();
+    gWifi.saCheck.stop();
     // Send clean 802.11 Deauth (reason 3 = DEAUTH_LEAVING) before teardown so AP clears STA state cleanly
     if (gWifi.vdevUp && gWifi.peerCreated) {
         const bool pmfProt = gWifi.connPmf && gWifi.wpa2.hasPtk;
@@ -6547,6 +6572,72 @@ void wifiLinkCheckTick(uint64_t nowMs) {
     }
 }
 
+// Station frames that the hardware has not reported as finished.
+__attribute__((noinline))
+uint32_t wifiStaTxPending() {
+    wifiEnsureLocks();
+    IOLockLock(gWifi.txLock);
+    const uint32_t n = gWifi.txSlots.staBusy();
+    IOLockUnlock(gWifi.txLock);
+    return n;
+}
+
+// Worker thread, after wifiLinkCheckTick(): when frames go out and nothing comes back, asks the AP for an answer that it gives
+// only to a station it still serves. A probe request would not do: the AP answers one from anybody. Without management frame
+// protection there is no such question, and the silence is only logged. The connection ends only with `quietRejoin`.
+__attribute__((noinline))
+void wifiQuietTick(uint64_t nowMs) {
+    LinkCheck &c = gWifi.saCheck;
+    const StaTraffic &t = gWifi.staTraffic;
+    if (__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) return;
+    const bool up = gWifi.staState == OPD_STA_UP;
+    const bool asleep = opd2515_sys_asleep() || opd2515_lpm_is_sleeping() != 0;
+    const bool test = __atomic_exchange_n(&gWifi.pendSaTest, false, __ATOMIC_ACQ_REL);
+    const bool quiet = gWifi.quietWatch.step(nowMs, up, asleep, gWifi.scanActive, t);
+    if (!up) {
+        if (test) sm8845_usbcon_printf("[wifi] SA Query: not connected\r\n");
+        return c.stop();
+    }
+    if (quiet) {
+        gWifi.quietCount++;
+        sm8845_usbcon_printf("[wifi] en0 quiet: no unicast frame for %u ms while %u were sent, tx unfinished=%u rssi=%d awdl=%u (#%u)\r\n",
+                             static_cast<uint32_t>(gWifi.quietWatch.quietMs), t.sent() - gWifi.quietWatch.from, wifiStaTxPending(),
+                             static_cast<int>(gWifi.connRssiDbm), gWifi.awdlEnabled ? 1u : 0u, gWifi.quietCount);
+    }
+    if ((quiet || test) && !c.active) {
+        if (gWifi.connPmf && gWifi.wpa2.hasPtk) {
+            gWifi.saTest = !quiet;
+            gWifi.saSalt = static_cast<uint16_t>(mach_absolute_time());
+            gWifi.saRx = t.received();
+            c.start(nowMs);
+        } else {
+            sm8845_usbcon_printf("[wifi] SA Query: not possible, the network does not protect management frames\r\n");
+        }
+    }
+    if (c.active && !gWifi.saTest && t.received() != gWifi.saRx) {
+        sm8845_usbcon_printf("[wifi] en0 quiet: over, a unicast frame came\r\n");
+        return c.stop();
+    }
+    const LinkStep step = c.step(nowMs, asleep, gWifi.scanActive);
+    if (step == LinkStep::Probe) {
+        const uint32_t descId = gWifi.mgmtDescSeq & 0x7fffu;
+        uint8_t transId[2];
+        wrLe16(transId, static_cast<uint16_t>(descId ^ gWifi.saSalt));
+        const uint32_t len = opd2515_wpa2::buildSaQueryFrame(gWifi.mgmtFrameBuf, sizeof(gWifi.mgmtFrameBuf), opd2515_wpa2::kSaQueryRequest,
+                                                            gWifi.connBssid, gWifi.macAddr, gWifi.connBssid, gWifi.mgmtSeqNum++, transId, true);
+        if (len && wifiSendMgmtFrame(gWifi.mgmtFrameBuf, len, 0u)) c.sent(descId);
+    } else if (step == LinkStep::Lost) {
+        gWifi.saUnanswered++;
+        const bool rejoin = !gWifi.saTest && __atomic_load_n(&gWifi.quietRejoin, __ATOMIC_ACQUIRE) && gWifi.quietWatch.mayRejoin(nowMs);
+        sm8845_usbcon_printf("[wifi] SA Query: the AP does not answer %u (acknowledged since boot: %u): %s\r\n", kLinkProbes, gWifi.saAcked,
+                             rejoin ? "disconnecting" : "keeping the connection");
+        if (!rejoin) return;
+        gWifi.quietRejoins++;
+        __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
+        if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(static_cast<int>(kRoamReasonBeaconMiss));
+    }
+}
+
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
     sm8845_usbcon_printf("[wifi] worker thread started: bringing up WCN7750 SNOC + DP + en0...\r\n");
@@ -6698,6 +6789,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         uint64_t nowMs = wifiNowMs();
         wifiAwdlTickWorker(nowMs);
         wifiLinkCheckTick(nowMs);
+        wifiQuietTick(nowMs);
         if (gWifi.scanActive && nowMs >= gWifi.scanDeadlineMs) {
             opd_wifi_fault_note(WF_TIMEOUT, gWifi.activeRequestSeq, gWifi.activeScanId);
             wifiStopActiveScan(200u);
@@ -7015,6 +7107,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
     gWifi.linkCheck.stop();
+    gWifi.saCheck.stop();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
@@ -7098,16 +7191,6 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.staState = OPD_STA_OFF;
 }
 
-// Station frames that the hardware has not reported as finished.
-__attribute__((noinline))
-static uint32_t wifiStaTxPending() {
-    wifiEnsureLocks();
-    IOLockLock(gWifi.txLock);
-    const uint32_t n = gWifi.txSlots.staBusy();
-    IOLockUnlock(gWifi.txLock);
-    return n;
-}
-
 extern "C" __attribute__((noinline))
 void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
     if (!buf || bufCap < 16u) return;
@@ -7154,11 +7237,12 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
     if (off < 0 || static_cast<uint32_t>(off) >= bufCap) return;
 
     // rx: ms since the last unicast frame, -1 for none; tx: unicast frames sent since; pend: not reported as finished.
-    // dis, roam: how many since boot, and the last reason.
+    // dis, roam: how many since boot, and the last reason. quiet, since boot: silences found, AP answered or did not, reconnections.
     const StaTraffic &t = gWifi.staTraffic;
-    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u",
+    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u quiet=%u/%u/%u/%u",
                             static_cast<long long>(t.rxAge(wifiNowMs())), t.sentSinceRx(), wifiStaTxPending(),
-                            t.disconnects, t.disconnectReason, t.roams, t.roamReason);
+                            t.disconnects, t.disconnectReason, t.roams, t.roamReason,
+                            gWifi.quietCount, gWifi.saAnswered, gWifi.saUnanswered, gWifi.quietRejoins);
     if (tn < 0 || static_cast<uint32_t>(tn) >= bufCap - static_cast<uint32_t>(off)) return;
     off += tn;
 
@@ -7693,6 +7777,17 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         sm8845_usbcon_printf("[wifi] link check requested\r\n");
         return true;
     }
+    if (strcmp(subcmd, "link sa") == 0) { // only reports whether the AP answers
+        __atomic_store_n(&gWifi.pendSaTest, true, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("[wifi] SA Query requested\r\n");
+        return true;
+    }
+    if (strcmp(subcmd, "link auto on") == 0 || strcmp(subcmd, "link auto off") == 0) {
+        const bool on = subcmd[11] == 'n';
+        __atomic_store_n(&gWifi.quietRejoin, on, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("[wifi] reconnect when frames go out, none come back and the AP answers no SA Query: %s\r\n", on ? "on" : "off");
+        return true;
+    }
     if (strcmp(subcmd, "diag off") == 0) {
         __atomic_store_n(&gWifi.diagAutoDisable, false, __ATOMIC_RELEASE);
         __atomic_store_n(&gWifi.pendDbglogOff, false, __ATOMIC_RELEASE);
@@ -7728,6 +7823,9 @@ static void wifiPrintStaTraffic() {
                          "disconnect frames=%u (last reason %u) roam events=%u (last reason %u)\r\n",
                          static_cast<long long>(t.rxAge(wifiNowMs())), t.sentSinceRx(), wifiStaTxPending(), t.received(), t.sent(),
                          t.disconnects, t.disconnectReason, t.roams, t.roamReason);
+    sm8845_usbcon_printf("[wifi] en0 quiet=%u | SA Query: answered=%u unanswered=%u frames acknowledged=%u | auto reconnect %s, done %u times\r\n",
+                         gWifi.quietCount, gWifi.saAnswered, gWifi.saUnanswered, gWifi.saAcked,
+                         __atomic_load_n(&gWifi.quietRejoin, __ATOMIC_ACQUIRE) ? "on" : "off", gWifi.quietRejoins);
 }
 
 extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {

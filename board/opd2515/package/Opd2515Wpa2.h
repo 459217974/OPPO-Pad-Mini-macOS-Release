@@ -894,19 +894,26 @@ inline DelbaInfo parseDelbaFrame(const uint8_t *frm, uint32_t len) {
     return d;
 }
 
-// IEEE 802.11w SA Query (Category 8: Action 0 = Request, Action 1 = Response)
-inline bool parseSaQueryReqFrame(const uint8_t *frm, uint32_t len, uint8_t transIdOut[2]) {
+// IEEE 802.11w SA Query (Category 8)
+constexpr uint8_t kSaQueryRequest  = 0u;
+constexpr uint8_t kSaQueryResponse = 1u;
+
+inline bool parseSaQueryFrame(const uint8_t *frm, uint32_t len, uint8_t action, uint8_t transIdOut[2]) {
     if (!frm || len < 28u || (frm[0] & 0xfcu) != 0xd0u) return false;
     const uint32_t off = (frm[1] & 0x40u) ? 32u : 24u;
     if (len < off + 4u) return false;
-    if (frm[off] != 0x08u || frm[off + 1u] != 0x00u) return false;
+    if (frm[off] != 0x08u || frm[off + 1u] != action) return false;
     if (transIdOut) { transIdOut[0] = frm[off + 2u]; transIdOut[1] = frm[off + 3u]; }
     return true;
 }
 
-inline uint32_t buildSaQueryRespFrame(uint8_t *out, uint32_t cap,
-                                      const uint8_t da[6], const uint8_t sa[6], const uint8_t bssid[6],
-                                      uint16_t seqNum, const uint8_t transId[2], bool pmfProtected = true) {
+inline bool parseSaQueryReqFrame(const uint8_t *frm, uint32_t len, uint8_t transIdOut[2]) {
+    return parseSaQueryFrame(frm, len, kSaQueryRequest, transIdOut);
+}
+
+inline uint32_t buildSaQueryFrame(uint8_t *out, uint32_t cap, uint8_t action,
+                                  const uint8_t da[6], const uint8_t sa[6], const uint8_t bssid[6],
+                                  uint16_t seqNum, const uint8_t transId[2], bool pmfProtected) {
     const uint32_t total = pmfProtected ? 44u : 28u;
     if (!out || cap < total || !da || !sa || !bssid || !transId) return 0u;
     memset(out, 0, total);
@@ -918,10 +925,16 @@ inline uint32_t buildSaQueryRespFrame(uint8_t *out, uint32_t cap,
     wrLe16(out + 22u, static_cast<uint16_t>((seqNum & 0x0fffu) << 4));
     const uint32_t off = pmfProtected ? 32u : 24u;
     out[off + 0u] = 0x08u; // Category: SA Query
-    out[off + 1u] = 0x01u; // Action: SA Query Response
+    out[off + 1u] = action;
     out[off + 2u] = transId[0];
     out[off + 3u] = transId[1];
     return total;
+}
+
+inline uint32_t buildSaQueryRespFrame(uint8_t *out, uint32_t cap,
+                                      const uint8_t da[6], const uint8_t sa[6], const uint8_t bssid[6],
+                                      uint16_t seqNum, const uint8_t transId[2], bool pmfProtected = true) {
+    return buildSaQueryFrame(out, cap, kSaQueryResponse, da, sa, bssid, seqNum, transId, pmfProtected);
 }
 
 inline bool parseAssocRespFrame(const uint8_t *frm, uint32_t len, uint16_t *outStatus, uint16_t *outAid) {

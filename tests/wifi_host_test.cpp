@@ -1335,6 +1335,17 @@ static void testWpa3SaePmfAndHe160() {
     assert(buildSaQueryRespFrame(saqResp, sizeof(saqResp), apMac, staMac, apMac, 11u, saqTid, true) == 44u);
     assert(saqResp[1] == 0x40u && saqResp[32] == 0x08u && saqResp[33] == 0x01u && saqResp[34] == 0xab && saqResp[35] == 0xcd);
 
+    // The request that asks the AP, and the answer to it.
+    uint8_t saqAsk[48] = {};
+    assert(buildSaQueryFrame(saqAsk, sizeof(saqAsk), kSaQueryRequest, apMac, staMac, apMac, 12u, saqTid, true) == 44u);
+    assert(saqAsk[0] == 0xd0u && saqAsk[1] == 0x40u && !memcmp(saqAsk + 4u, apMac, 6u) && !memcmp(saqAsk + 10u, staMac, 6u));
+    assert(saqAsk[32] == 0x08u && saqAsk[33] == 0x00u && saqAsk[34] == 0xab && saqAsk[35] == 0xcd);
+    assert(buildSaQueryFrame(saqAsk, 43u, kSaQueryRequest, apMac, staMac, apMac, 12u, saqTid, true) == 0u);
+    uint8_t saqGot[2] = {};
+    assert(parseSaQueryFrame(saqResp, 44u, kSaQueryResponse, saqGot) && saqGot[0] == 0xab && saqGot[1] == 0xcd);
+    assert(!parseSaQueryFrame(saqReq, sizeof(saqReq), kSaQueryResponse, saqGot) && !parseSaQueryReqFrame(saqResp, 44u, saqGot));
+    assert(!parseSaQueryFrame(saqResp, 35u, kSaQueryResponse, saqGot)); // cut off inside the transaction id
+
     uint8_t protDeauth[48] = {};
     assert(buildDeauthFrame(protDeauth, sizeof(protDeauth), staMac, apMac, 3u, 12u, true) == 42u);
     assert(protDeauth[1] == 0x40u && opd2515_wpa2::rdLe16(protDeauth + 32u) == 3u);
@@ -2631,7 +2642,99 @@ static void testStaTraffic() {
     assert(s.staBusy() == 1u);
 }
 
+static void testQuietWatch() {
+    using namespace opd2515_wmi;
+    const uint8_t ucast[14] = {2, 1, 2, 3, 4, 5};
+    constexpr uint64_t kNever = ~0ull;
+    // The worker's loop, 10 ms a turn; a unicast frame goes out every `txMs`, up to `maxTx` of them.
+    struct Net {
+        StaTraffic t;
+        QuietWatch w;
+        uint64_t now = 1000u;
+        bool up = true, asleep = false, scanning = false;
+        Net() { w.seenMs = now; }
+    };
+    auto run = [&](Net &n, uint64_t forMs, uint32_t txMs, uint32_t maxTx = UINT32_MAX) {
+        const uint64_t end = n.now + forMs;
+        for (; n.now < end; n.now += 10u) {
+            if (txMs && n.now % txMs == 0u && maxTx) {
+                n.t.noteTx(ucast);
+                maxTx--;
+            }
+            if (n.w.step(n.now, n.up, n.asleep, n.scanning, n.t)) return n.now;
+        }
+        return kNever;
+    };
+    Net n;
+    assert(run(n, 60000u, 0u) == kNever); // idle
+    uint64_t at = run(n, 60000u, 1000u);
+    assert(at >= 61000u + kQuietMs - 20u && at <= 61000u + kQuietMs); // the idle minute before does not count
+    n.now += 10u;
+    uint64_t again = run(n, 200000u, 1000u); // still silent
+    assert(again == at + kQuietGapMs);
+
+    n = Net{};
+    assert(run(n, 120000u, 1000u, kQuietSent - 1u) == kNever); // too few
+    n = Net{};
+    for (uint32_t i = 0u; i < 20u; ++i) { // an answer now and then
+        assert(run(n, 9000u, 1000u) == kNever);
+        n.t.noteRx(ucast, n.now);
+    }
+    n = Net{};
+    run(n, 100u, 0u);
+    for (uint32_t i = 0u; i < 50u; ++i) n.t.noteTx(ucast); // a burst waits for its answers as long as a single frame
+    at = run(n, 60000u, 0u);
+    assert(at >= 1100u + kQuietMs - 20u && at <= 1100u + kQuietMs);
+
+    n = Net{};
+    assert(run(n, 8000u, 500u) == kNever);
+    n.asleep = true; // starts over at the wake
+    assert(run(n, 60000u, 500u) == kNever);
+    n.asleep = false;
+    assert(run(n, 9900u, 500u) == kNever);
+    n = Net{};
+    assert(run(n, 8000u, 500u) == kNever);
+    n.now += kLinkGapMs + 20u; // so does a thread that did not run
+    assert(run(n, 9900u, 500u) == kNever);
+    n = Net{};
+    assert(run(n, 8000u, 500u) == kNever);
+    n.scanning = true; // only delays
+    assert(run(n, 60000u, 500u) == kNever);
+    n.scanning = false;
+    at = run(n, 60000u, 500u);
+    assert(at >= 71000u - 20u && at <= 71020u);
+
+    n = Net{};
+    assert(run(n, 8000u, 500u) == kNever);
+    n.up = false;
+    run(n, 100u, 500u);
+    n.up = true;
+    n.t.linkUp();
+    at = run(n, 60000u, 500u); // a new connection
+    assert(at >= 9100u + kQuietMs - 20u && at <= 9500u + kQuietMs);
+    n.up = false; // the gap between two reports holds across connections
+    run(n, 100u, 0u);
+    n.up = true;
+    n.t.linkUp();
+    assert(run(n, 200000u, 500u) == at + kQuietGapMs);
+
+    assert(n.w.mayRejoin(500u) && !n.w.mayRejoin(500u + kRejoinGapMs - 1u) && n.w.mayRejoin(500u + kRejoinGapMs));
+    assert(!n.w.mayRejoin(501u + kRejoinGapMs));
+
+    // Unanswered queries end the check as unanswered probes do; an answer belongs to one of the ids sent.
+    LinkCheck c;
+    const uint32_t salt = 0xbeefu;
+    c.start(1000u);
+    for (uint32_t i = 0u; i < kLinkProbes; ++i) {
+        assert(c.step(1000u + i * kLinkProbeMs, false, false) == LinkStep::Probe);
+        c.sent((0x7ffdu + i) & 0x7fffu);
+    }
+    assert(c.isProbe((0x7ffdu ^ salt) ^ salt) && c.isProbe((1u ^ salt) ^ salt) && !c.isProbe(9u) && !c.isProbe(0x7ffdu ^ salt));
+    assert(c.step(1000u + kLinkProbes * kLinkProbeMs, false, false) == LinkStep::Lost && !c.isProbe(0x7ffdu));
+}
+
 int main() {
+    testQuietWatch();
     testStaTraffic();
     testLinkCheck();
     testJoinBssSelection();

@@ -1277,6 +1277,51 @@ struct StaTraffic {
     }
 };
 
+constexpr uint32_t kQuietMs     = 10000u;  // no unicast frame for so long, awake and on the AP's channel
+constexpr uint32_t kQuietSent   = 4u;      // unicast frames sent in that time: fewer may be traffic that nobody answers
+constexpr uint32_t kQuietGapMs  = 60000u;  // between two reports of silence
+constexpr uint32_t kRejoinGapMs = 300000u; // between two connections ended because of it: a new one may not help
+
+// Finds a connection that is up but brings nothing: frames go out and no unicast frame comes back. The beacons may go on
+// meanwhile, so the firmware reports nothing. Used by the Wi-Fi worker thread only. The two gaps hold across connections.
+struct QuietWatch {
+    uint32_t from = 0u;    // StaTraffic::sent() at the start of the silence
+    uint32_t rx = 0u;
+    uint64_t seenMs = 0u;
+    uint64_t quietMs = 0u; // of the silence so far, without the time spent scanning
+    uint64_t nextMs = 0u;
+    uint64_t rejoinMs = 0u;
+
+    // Whether the AP should be asked now.
+    bool step(uint64_t now, bool up, bool asleep, bool scanning, const StaTraffic &t) {
+        const uint64_t dt = now - seenMs;
+        seenMs = now;
+        const uint32_t got = t.received();
+        if (got != rx) {
+            rx = got;
+            quietMs = 0u;
+            from = t.sent() - t.sentSinceRx();
+        }
+        if (!up || asleep || dt > kLinkGapMs) {
+            quietMs = 0u;
+            from = t.sent();
+            return false;
+        }
+        // The silence begins with the first frame that could have been answered, not with the last one received.
+        const uint32_t sent = t.sent() - from;
+        if (sent == 0u) return false;
+        if (!scanning) quietMs += dt;
+        if (scanning || quietMs < kQuietMs || sent < kQuietSent || now < nextMs) return false;
+        nextMs = now + kQuietGapMs;
+        return true;
+    }
+    bool mayRejoin(uint64_t now) {
+        if (now < rejoinMs) return false;
+        rejoinMs = now + kRejoinGapMs;
+        return true;
+    }
+};
+
 // Probe request to one AP.
 inline uint32_t buildProbeReqFrame(uint8_t *out, uint32_t cap, const uint8_t sta[6], const uint8_t bssid[6],
                                    const uint8_t *ssid, uint8_t ssidLen, bool is5Ghz, uint16_t seqNum) {
