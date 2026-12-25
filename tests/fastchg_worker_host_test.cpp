@@ -1158,6 +1158,23 @@ static void testHeat() {
     }
 }
 
+// The adapter calls the cable bad every time it charges. With the switch on it is asked once per supply of power.
+static void testBadCable() {
+    for (uint32_t hold = 0u; hold < 2u; ++hold) {
+        begin(kVooc);
+        opd2515_fastchg_switch_set(kOpdBadCableHold, hold);
+        for (uint32_t ms = 10000u; ms < 400000u; ms += 1000u) at(ms, [] { if (pumpOn(kMaster)) W.odd = 9u; });
+        uint32_t first = 0u, second = 0u;
+        int32_t icl = 0;
+        at(200000u, [&] { first = W.sessions; icl = W.fw[kPropIclOrSusp]; W.in = W.vbus = false; D.next = now(); });
+        at(210000u, [] { W.in = W.vbus = true; D.next = now(); });
+        at(400000u, [&] { second = W.sessions - first; });
+        run(401);
+        assert(hold == 0u ? first > 5u && second > 5u : first == 1u && second == 1u);
+        assert((hold == 0u || icl == -1) && W.bothOn == 0u);
+    }
+}
+
 static void testEverything() {
     testCharges();
     testComputer();
@@ -1186,6 +1203,7 @@ int main(int argc, char **) {
     testSilence();
     testOddCommand();
     testHeat();
+    testBadCable();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

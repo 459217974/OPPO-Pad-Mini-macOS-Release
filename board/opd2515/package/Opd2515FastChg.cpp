@@ -317,6 +317,7 @@ struct FastChgState {
     bool statRead = false;     // statBuf is from the last look
     uint8_t noHsStreak = 0u;
     uint8_t ppsFailStreak = 0u;
+    bool cableBad = false;     // the adapter has said so in this supply of power
     uint32_t ppsReqMv = 0u;
     uint32_t ppsReqMa = 0u;
     int32_t lastAppliedIclUa = -1;
@@ -1311,6 +1312,7 @@ void runSvoocSession(uint8_t initLevel) {
                         traceAppendLine("FSM abort rx=%02x c=%02x loc=%04x far=%04x",
                                         rx, step.cmdHandled, gFc.fsm.codeIdLocal, gFc.fsm.codeIdFar);
                         exitReason = "fsm-abort";
+                        if (step.cmdHandled == 0x09u) gFc.cableBad = true;
                         break;
                     }
                     const bool shiftedRx = ((rx >> 5) != 4u && (rx >> 5) != 5u && (rx >> 5) != 3u);
@@ -1865,6 +1867,7 @@ void dropPdHostLimits(bool lower) {
 
 __attribute__((noinline))
 void resetPerPlugState() {
+    gFc.cableBad = false;
     gFc.hostIclWait = 0u;
     buckLimitsUnplug(gFc.buck);
     gFc.lastAppliedIclUa = -1;
@@ -1939,6 +1942,9 @@ void settleDebts(bool computer) {
     if (gFc.inputOwed) giveInput();
 }
 
+// SuperVOOC is not tried again on a cable that the adapter has called bad.
+bool cableOk() { return !gFc.cableBad || !switchOn(kOpdBadCableHold); }
+
 bool mayBegin() { return armedNow() != 0u && !inputSuspended() && opd2515_watch::restOver(gFc.rest, nowMs()); }
 
 void pauseAfterSession() {
@@ -1958,6 +1964,7 @@ void svoocWorkerRun() {
     gFc.lastAppliedIclUa = -1;
     gFc.buckChargingEnabled = false;
     gFc.plugged = false;
+    gFc.cableBad = false;
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u && !revoked()) {
         alive();
         const uint32_t arm = __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE);
@@ -2004,7 +2011,7 @@ void svoocWorkerRun() {
                 }
 
                 // 1) OPPO PD+SuperVOOC combo charger: try SuperVOOC first
-                if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && mayBegin() &&
+                if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && cableOk() && mayBegin() &&
                     gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     runSvoocSession(static_cast<uint8_t>(arm));
                     pauseAfterSession();
@@ -2034,7 +2041,7 @@ void svoocWorkerRun() {
                 // Non-PD path: SuperVOOC on DCP/wall chargers + buck thermal cap
                 applyBuckThermalCap(tOk, effTemp, screenOn, false);
                 if (ok7 && ctype == kChgTypePdSdp) applyPdHostLimits();
-                if (wallOk && gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries && mayBegin()) {
+                if (wallOk && gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries && cableOk() && mayBegin()) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true);
                     if (rej == kSafeOk) {
                         runSvoocSession(static_cast<uint8_t>(arm));
@@ -2233,9 +2240,9 @@ void buildDiagBuf() {
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
 
-    diagAppend(&pos, "guard: rest=%u start=%u/%u owed=%u silent<=%ums hangs=%u revoked=%u rescue=%u guards=%u\n",
+    diagAppend(&pos, "guard: rest=%u start=%u/%u owed=%u silent<=%ums hangs=%u revoked=%u rescue=%u guards=%u cableBad=%u\n",
                gFc.rest.times, gFc.startChecks ? 1u : 0u, gFc.routeDue ? 1u : 0u, gFc.inputOwed ? 1u : 0u,
-               gFc.quiet.most, gFc.hangs, gFc.revoked, gFc.rescue, guards() ? 1u : 0u);
+               gFc.quiet.most, gFc.hangs, gFc.revoked, gFc.rescue, guards() ? 1u : 0u, gFc.cableBad ? 1u : 0u);
 
     struct PropSpec { uint32_t id; const char *name; };
     static constexpr PropSpec kProps[] = {

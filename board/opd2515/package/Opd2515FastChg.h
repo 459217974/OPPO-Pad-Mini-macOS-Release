@@ -37,6 +37,7 @@ void opd2515_fastchg_rescue_set(uint32_t on);
 // The switches of the charging code under kern.opd2515, 0 or 1 each.
 enum OpdChargeSwitch {
     kOpdChargeGuards = 0,   // charge_guards, 1 unless somebody writes 0: what the driver has told the pumps and the firmware counts once it is seen
+    kOpdBadCableHold,       // bad_cable_hold, 0: after an adapter has called the cable bad, no SuperVOOC until its power goes away
     kOpdChargeSwitches
 };
 uint32_t opd2515_fastchg_switch_get(uint32_t which);
