@@ -1190,6 +1190,23 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         assert(h.hasUplink && !h.hasReset);
         assert(h.seqTag == rdLe16(leg + 12u));
 
+        // Two frames can share the sum: here a pen frame one number later and one byte shorter. They are two frames.
+        uint8_t one[16] = {}, two[16] = {};
+        one[0] = 0x80u; one[1] = 0x05u; one[2] = 0x78u; one[4] = 0x2au; one[6] = 0x50u; one[7] = 0x03u;
+        memcpy(two, one, sizeof(two));
+        two[4] = 0x2bu; two[6] = 0x4fu;
+        fillGoodixChecksum16Le(one, 14u);
+        fillGoodixChecksum16Le(two, 14u);
+        const GoodixHbpHeader h1 = parseGoodixHbpHeader(one, proto, 4096u);
+        const GoodixHbpHeader h2 = parseGoodixHbpHeader(two, proto, 4096u);
+        assert(h1.status == kHbpHdrOk && h2.status == kHbpHdrOk && h1.seqTag == h2.seqTag);
+        assert(h1.frameTag == legacyFrameTag(one) && h1.frameTag != h2.frameTag);
+        assert(judgeFrame(h2.frameTag, h1.frameTag, 0u) == kFrameNew && judgeFrame(h2.frameTag, h1.frameTag, 500u) == kFrameNew);
+        // The same frame is acknowledged again only when it has stood long enough; none is known after a controller reset.
+        assert(judgeFrame(h1.frameTag, h1.frameTag, kFrameStuckMs - 1u) == kFrameSeen);
+        assert(judgeFrame(h1.frameTag, h1.frameTag, kFrameStuckMs) == kFrameStuck);
+        assert(judgeFrame(h1.frameTag, ~0u, 500u) == kFrameNew);
+
         // Corrupt checksum rejected cleanly
         leg[4] ^= 0x04u;
         h = parseGoodixHbpHeader(leg, proto, 4096u);
@@ -1265,6 +1282,7 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         h = parseGoodixHbpHeader(n16, proto, 4096u);
         assert(h.status == kHbpHdrOk && proto == kHbpProtoNew16 && h.proto == kHbpProtoNew16);
         assert(h.frameLen == 2048u && !h.hasReset && h.seqTag == rdLe16(n16 + 14u));
+        assert(h.frameTag == h.seqTag); // no known frame number: a lost acknowledgement is still repeated
 
         // Reset flag on 16B protocol (hdr[7] & 0x01)
         n16[3] = 0u; n16[4] = 0u; n16[7] = 0x01u;

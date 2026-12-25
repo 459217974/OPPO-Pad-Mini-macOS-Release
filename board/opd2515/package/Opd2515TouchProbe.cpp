@@ -29,6 +29,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/errno.h>
 
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchHbp.h"
@@ -684,7 +685,8 @@ struct GoodixSession {
     uint8_t  claimed[kMaxTaxels] = {};
     bool     baseReady = false;
     uint32_t baseCount = 0;
-    uint16_t lastFrameSeq = 0xffffu;
+    uint32_t lastFrameTag = ~0u;
+    uint64_t frameAckAbs = 0;
     int32_t  smoothX[5] = {};
     int32_t  smoothY[5] = {};
     opd2515_touch::TouchOneEuroSlot oneEuro[5] = {};
@@ -732,17 +734,19 @@ static volatile uint32_t gPenUplinkCnt   = 0;
 static volatile uint32_t gPenLastType    = 0;
 static volatile uint32_t gPenLastLen     = 0;
 static volatile uint32_t gPenLastFlags   = 0;
-static volatile uint32_t gPenUplinkSeq   = 0;
-static volatile uint32_t gPenUplinkLen   = 0;
-static uint8_t           gPenUplinkBuf[32] = {};
-static volatile uint32_t gPenPressure    = 0;
+// Shared by the touch thread, which sees the frames, and the sysctls of the pen bridge, which bring the pressure and wait for messages.
+struct PenLink {
+    IOLock *lock = nullptr;
+    opd2515_stylus::StylusContact contact;
+    opd2515_stylus::PenPressure   pressure;
+    opd2515_stylus::PenUplinkRing uplink;
+};
+static PenLink          *gPen            = nullptr;
 struct PenCmdSlot { uint8_t len; uint8_t data[16]; };
 static PenCmdSlot        gPenCmdQ[8]     = {};
 static volatile uint32_t gPenCmdHead     = 0;
 static volatile uint32_t gPenCmdTail     = 0;
 static int32_t           gStylusAmpScratch[48] = {};
-static opd2515_stylus::StylusFilter gStylusFilter{};
-static volatile uint64_t gStylusLastAbs  = 0;
 static volatile uint32_t gStylusValidCnt = 0;
 static volatile uint32_t gStylusEmitCnt  = 0;
 static volatile uint32_t gStylusLastX    = 0;
@@ -807,6 +811,7 @@ static volatile uint32_t gSpiActiveKhz   = 4800u;
 static volatile uint32_t gSpiActiveDfs   = 0u;
 static volatile uint32_t gLastSpiUs      = 0u;
 static volatile uint32_t gHdrPollMisses  = 0u;
+static volatile uint32_t gFrameReacks    = 0u; // frames that still stood kFrameStuckMs after their acknowledgement
 static volatile int32_t  gLastRawX       = -1;
 static volatile int32_t  gLastRawY       = -1;
 static volatile int32_t  gLastPxX        = -1;
@@ -875,6 +880,33 @@ static unsigned parseIntList(const char *p, int32_t *out, unsigned maxN) {
         if (*p == ',') ++p;
     }
     return n;
+}
+
+// Line k of the pen report: 0 is the summary, then one for each opd2515_stylus::PenLoss. Empty when there is nothing to say.
+__attribute__((noinline))
+static void formatPenLine(PenLink *pen, uint32_t k, char *buf, size_t size) {
+    using namespace opd2515_stylus;
+    buf[0] = '\0';
+    IOLockLock(pen->lock);
+    const PenCounts &n = pen->contact.n;
+    const PenHold &h = pen->contact.hold;
+    const PenPressure &p = pen->pressure;
+    if (k == kLossNone) {
+        snprintf(buf, size, "penhold=%u(%u/%u/%u/%u/%u) lines=%u bridge_max=%ums dips=firm:%u/light:%u/max:%ums press_gap=%ums stalls=%u/max:%ums uplink=%u/same:%u/bad:%u",
+                 h.on ? 1u : 0u, h.lightMs, h.firmMs, h.lostMs, h.pressedMs, h.quietMs, n.downs, n.bridgeMaxMs,
+                 p.dips[0], p.dips[1], p.dipMaxMs, p.gapMaxMs, n.stalls, n.stallMaxMs,
+                 pen->uplink.seq, pen->uplink.same, pen->uplink.bad);
+    } else if ((n.frames[k] | n.bridged[k] | n.ups[k]) != 0u) {
+        snprintf(buf, size, "%s: frames=%u bridged=%u ended=%u cut=%u", penLossName(k), n.frames[k], n.bridged[k], n.ups[k], n.cuts[k]);
+    }
+    IOLockUnlock(pen->lock);
+}
+
+__attribute__((noinline))
+static void printPenLine(PenLink *pen, uint32_t k) {
+    char buf[256];
+    formatPenLine(pen, k, buf, sizeof(buf));
+    if (buf[0] != '\0') sm8845_usbcon_printf("[touch] pen %s\r\n", buf);
 }
 
 static uint32_t gMultiStageN = 0u;
@@ -1267,10 +1299,10 @@ static int opd2515TouchUsbconCmd(const char *line) {
         uint32_t mode = opd2515_touch_hid_get_mode();
         const char *mname = (mode == 4u) ? "trackpad" : (mode == 1u ? "touch" : (mode == 2u ? "mouse" : "both"));
         sm8845_usbcon_printf(
-            "\r\n[touch] perf: dt_p50=%u dt_p95=%u dt_p99=%u hz=%u.%u target_us=%u spi_khz=%u/%u(dfs=%u) spi_us=%u hdrPoll=%u hdrErr=(csum:%u len:%u) icRst=%u(wdt:%u) kbdWakeP50=%u kbdWakeP95=%u kbdWakeCnt=%u palm=%u(en=%u) spiErr=%u mode=%s\r\n",
+            "\r\n[touch] perf: dt_p50=%u dt_p95=%u dt_p99=%u hz=%u.%u target_us=%u spi_khz=%u/%u(dfs=%u) spi_us=%u hdrPoll=%u hdrErr=(csum:%u len:%u) reack=%u icRst=%u(wdt:%u) kbdWakeP50=%u kbdWakeP95=%u kbdWakeCnt=%u palm=%u(en=%u) spiErr=%u mode=%s\r\n",
             p50, p95, p99, hz10 / 10u, hz10 % 10u, gTargetPeriodUs,
             gSpiActiveKhz, gSpiTargetMaxHz / 1000u, gSpiActiveDfs, gLastSpiUs, gHdrPollMisses,
-            gHdrCsumErr, gHdrLenErr, gIcResetCnt, gIcWdtResetCnt,
+            gHdrCsumErr, gHdrLenErr, gFrameReacks, gIcResetCnt, gIcWdtResetCnt,
             kp50, kp95, kcnt, gPalmRejects, gPalmRejectEnable, gTouchSpiErr, mname);
         return 1;
     }
@@ -1609,12 +1641,35 @@ static int opd2515TouchUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "penstat") == 0) {
-        sm8845_usbcon_printf("\r\n[touch] penstat frames=%u valid=%u emit=%u comp=%u inR=%u tip=%u xy=(%u,%u) tilt=(%d,%d) press=%u uplink=%u ul_seq=%u ul_len=%u last=t:0x%02x/f:0x%02x/l:%u trace=%u pclk=%u ppalm=%u\r\n",
+        PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+        sm8845_usbcon_printf("\r\n[touch] penstat frames=%u valid=%u emit=%u comp=%u inR=%u tip=%u xy=(%u,%u) tilt=(%d,%d) press=%u uplink=%u last=t:0x%02x/f:0x%02x/l:%u trace=%u pclk=%u ppalm=%u\r\n",
                              gPenFrameCnt, gStylusValidCnt, gStylusEmitCnt, gPenCompCnt, gStylusLastInR, gStylusLastTip,
-                             gStylusLastX, gStylusLastY, gStylusLastTx, gStylusLastTy, gPenPressure,
-                             gPenUplinkCnt, gPenUplinkSeq, gPenUplinkLen,
+                             gStylusLastX, gStylusLastY, gStylusLastTx, gStylusLastTy, pen ? pen->pressure.value : 0u,
+                             gPenUplinkCnt,
                              gPenLastType, gPenLastFlags, gPenLastLen, gPenTrace,
                              opd2515_touch_hid_get_pen_click(), opd2515_touch_hid_get_pen_palm());
+        for (uint32_t k = 0u; pen && k < opd2515_stylus::kLossKinds; ++k) printPenLine(pen, k);
+        return 1;
+    }
+    // penhold 0|1, or the five times in ms (light, firm, lost, pressed, quiet), which also turn it on.
+    if (strncmp(arg, "penhold", 7) == 0 && (arg[7] == '\0' || arg[7] == ' ' || arg[7] == '\t')) {
+        PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+        int32_t v[5] = {};
+        const unsigned n = parseIntList(arg + 7, v, 5u);
+        if (!pen || (n != 0u && n != 1u && n != 5u)) {
+            sm8845_usbcon_printf("\r\n[touch] usage: touch penhold [0|1|<light> <firm> <lost> <pressed> <quiet>]\r\n");
+            return 1;
+        }
+        if (n != 0u) {
+            IOLockLock(pen->lock);
+            opd2515_stylus::PenHold &h = pen->contact.hold;
+            uint16_t *const to[5] = {&h.lightMs, &h.firmMs, &h.lostMs, &h.pressedMs, &h.quietMs};
+            for (unsigned i = 0; n == 5u && i < n; ++i) *to[i] = static_cast<uint16_t>(v[i] < 0 ? 0 : v[i] > 250 ? 250 : v[i]);
+            h.on = n == 5u || v[0] != 0;
+            IOLockUnlock(pen->lock);
+        }
+        sm8845_usbcon_printf("\r\n");
+        printPenLine(pen, 0u);
         return 1;
     }
     if (strncmp(arg, "penclick", 8) == 0 && (arg[8] == '\0' || arg[8] == ' ' || arg[8] == '\t')) {
@@ -1763,6 +1818,93 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
 
 bool goodixChecksumValid(const uint8_t *buf, size_t len);
 
+uint32_t absToMs(uint64_t at) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(at, &ns);
+    return static_cast<uint32_t>(ns / 1000000ULL);
+}
+
+// A message for the pen goes to whoever waits in opd2515_touch_pen_uplink_wait(). Its number, 0: not taken.
+uint32_t postPenUplink(const uint8_t *d, uint32_t len) {
+    PenLink *const pen = gPen;
+    IOLockLock(pen->lock);
+    const bool taken = pen->uplink.put(d, len, absToMs(mach_absolute_time()));
+    const uint32_t seq = pen->uplink.seq;
+    if (taken) IOLockWakeup(pen->lock, &pen->uplink, false);
+    IOLockUnlock(pen->lock);
+    return taken ? seq : 0u;
+}
+
+// `o` is what `touch penstat` shows; `send` passes it on to macOS. `raw` is there when a frame caused the report.
+__attribute__((noinline))
+void reportPen(const opd2515_stylus::StylusSample &o, const opd2515_stylus::StylusSample *raw, uint64_t atAbs, bool send) {
+    uint8_t fl = 0u;
+    if (o.inRange) {
+        fl |= opd2515_stylus::kFlagInRange;
+        if (o.tipDown) fl |= opd2515_stylus::kFlagTipSwitch;
+        if (o.buttons & 1u) fl |= opd2515_stylus::kFlagBarrelSwitch;
+    }
+    gStylusLastInR = o.inRange ? 1u : 0u;
+    gStylusLastTip = o.tipDown ? 1u : 0u;
+    gStylusLastX = o.x; gStylusLastY = o.y;
+    gStylusLastTx = o.tiltX; gStylusLastTy = o.tiltY;
+    if (!send) return;
+    const uint32_t ec = gStylusEmitCnt + 1u;
+    gStylusEmitCnt = ec;
+    opd2515_touch_hid_stylus(fl, o.x, o.y, o.pressure, o.tiltX, o.tiltY, atAbs);
+    if (raw && (ec <= 6u || (ec % 300u) == 0u || !o.inRange)) {
+        sm8845_usbcon_printf("[touch-pen] S #%u r=%u t=%u xy=(%u,%u) p=%u tilt=(%d,%d) pk=(%d,%d)\r\n",
+                             ec, o.inRange ? 1u : 0u, o.tipDown ? 1u : 0u,
+                             o.x, o.y, o.pressure, o.tiltX, o.tiltY, raw->tipPeakX, raw->tipPeakY);
+    }
+}
+
+__attribute__((noinline))
+void penFrame(const uint8_t *fbuf, size_t len, uint64_t captureAbs) {
+    PenLink *const pen = gPen;
+    opd2515_stylus::ParsedFrame pf{};
+    opd2515_stylus::StylusSample raw{}, out{};
+    if (opd2515_stylus::parseType05Frame(fbuf, len, pf)) {
+        if (pf.compLen > 0u) gPenCompCnt = gPenCompCnt + 1u;
+        if (pf.uplink) {
+            gPenUplinkCnt = gPenUplinkCnt + 1u;
+            (void)postPenUplink(pf.uplink, pf.uplinkLen);
+        }
+        opd2515_stylus::decodeStylusSample(pf, 0u, gStylusAmpScratch, raw); // the contact adds the pressure
+        if (raw.valid) gStylusValidCnt = gStylusValidCnt + 1u;
+    } else {
+        raw.loss = opd2515_stylus::kLossBadFrame;
+    }
+    IOLockLock(pen->lock);
+    const bool say = pen->contact.frame(raw, pen->pressure, absToMs(captureAbs), out);
+    IOLockUnlock(pen->lock);
+    if (say) reportPen(out, &raw, captureAbs, true);
+}
+
+// Every round of the touch thread while the pen is near: has a gap lasted too long?
+__attribute__((noinline))
+void penQuiet() {
+    PenLink *const pen = gPen;
+    if (!pen->contact.near) return;     // only this thread changes it
+    const uint64_t nowAbs = mach_absolute_time();
+    opd2515_stylus::StylusSample out{};
+    IOLockLock(pen->lock);
+    const bool say = pen->contact.quiet(pen->pressure, absToMs(nowAbs), out);
+    IOLockUnlock(pen->lock);
+    if (say) reportPen(out, nullptr, nowAbs, true);
+}
+
+// A restarted controller has no pen. The lift goes out even in the middle of a line.
+__attribute__((noinline))
+void penReset(uint64_t resetAbs) {
+    PenLink *const pen = gPen;
+    opd2515_stylus::StylusSample out{};
+    IOLockLock(pen->lock);
+    const bool say = pen->contact.end(opd2515_stylus::kLossReset, absToMs(resetAbs), out);
+    IOLockUnlock(pen->lock);
+    if (say) reportPen(out, nullptr, resetAbs, gHidEnable && native_legacy_retirement_calls > 0);
+}
+
 __attribute__((noinline))
 static void extractPenUplink(const uint8_t *fbuf, size_t readLen) {
     if (readLen <= GoodixSession::kFrameReadLen + 4u) return;
@@ -1772,15 +1914,15 @@ static void extractPenUplink(const uint8_t *fbuf, size_t readLen) {
         const uint8_t t = fbuf[off + 1u];
         if (t < 0x05u || t > 0x07u) continue;
         if (!goodixChecksumValid(fbuf + off + 1u, len)) continue;
-        memcpy(gPenUplinkBuf, fbuf + off + 1u, len);
-        __atomic_store_n(&gPenUplinkLen, len, __ATOMIC_RELEASE);
-        const uint32_t seq = __atomic_add_fetch(&gPenUplinkSeq, 1u, __ATOMIC_ACQ_REL);
+        const uint8_t *const d = fbuf + off + 1u;
+        const uint32_t seq = postPenUplink(d, len);
+        if (seq == 0u) return;
         char hex[96];
         static const char kH[] = "0123456789abcdef";
         size_t pos = 0u;
         for (uint8_t i = 0u; i < len && pos + 3u < sizeof(hex); ++i) {
-            hex[pos++] = kH[gPenUplinkBuf[i] >> 4];
-            hex[pos++] = kH[gPenUplinkBuf[i] & 0x0fu];
+            hex[pos++] = kH[d[i] >> 4];
+            hex[pos++] = kH[d[i] & 0x0fu];
             hex[pos++] = ' ';
         }
         hex[pos] = '\0';
@@ -1962,24 +2104,15 @@ static bool handleGoodixResetFlag(GoodixSession *s, bool keepFrame) {
           gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt);
     if (ri.needsRecovery) {
         const uint64_t resetAbs = mach_absolute_time();
-        const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
-        const uint16_t lastPenX = static_cast<uint16_t>(gStylusLastX);
-        const uint16_t lastPenY = static_cast<uint16_t>(gStylusLastY);
         s->baseReady = false;
         s->baseCount = 0u;
         s->downStreak = 0u;
-        s->lastFrameSeq = 0xffffu;
+        s->lastFrameTag = ~0u;
         s->hbpProto = opd2515_touch::kHbpProtoAuto;
         gHbpProtoVer = 0u;
         memset(s->baseFp, 0, sizeof(s->baseFp));
         opd2515_touch::resetHbpTracks(s->hbp);
-        gStylusFilter.reset();
-        gStylusLastInR = 0u;
-        gStylusLastTip = 0u;
-        if (hadStylus && gHidEnable && native_legacy_retirement_calls > 0) {
-            gStylusEmitCnt = gStylusEmitCnt + 1u;
-            opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, resetAbs);
-        }
+        penReset(resetAbs);
         // Cancel any active HID touch slots immediately so an IC/WDT reset never leaves a stuck finger.
         opd2515_touch_seq = opd2515_touch_seq + 1u;
         __asm__ volatile("dmb ish" ::: "memory");
@@ -2013,6 +2146,23 @@ static void countBadHbpHeader(const opd2515_touch::GoodixHbpHeader &h, opd2515_t
           hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]);
 }
 
+uint64_t msSince(uint64_t thenAbs) {
+    const uint64_t now = mach_absolute_time();
+    uint64_t ns = 0ULL;
+    if (now > thenAbs) absolutetime_to_nanoseconds(now - thenAbs, &ns);
+    return ns / 1000000ULL;
+}
+
+__attribute__((noinline))
+static void ackStuckFrame(GoodixSession *s, uint32_t tag) {
+    uint8_t zero = 0u;
+    (void)goodixSpiWrite(*s, s->frameDataAddr, &zero, 1u);
+    s->frameAckAbs = mach_absolute_time();
+    const uint32_t n = gFrameReacks + 1u;
+    gFrameReacks = n;
+    if (n <= 5u || (n & 0xffu) == 0u) IOLog("OPD2515-TOUCH: frame %08x still stands, acknowledged again (#%u)\n", tag, n);
+}
+
 void touchBringupThread(void *, wait_result_t) {
     // Wait until display is published AND first frame has been presented (or 8s post-display
     // fallback) so early OS/SystemOS/App/Data APFS mounts & GPU bring-up NEVER race IOKit/OSKext!
@@ -2029,6 +2179,9 @@ void touchBringupThread(void *, wait_result_t) {
     GoodixSession *s = new GoodixSession();
     if (!s) return;
     opd2515_touch::initHbpEngine(s->hbp);
+    PenLink *const pen = new PenLink();
+    if (!pen || !(pen->lock = IOLockAlloc())) return;
+    __atomic_store_n(&gPen, pen, __ATOMIC_RELEASE);
     gSession = s;
 
     uint32_t vddiAddr = findCmdDbAddr("L4B_E0");
@@ -2437,23 +2590,7 @@ void touchBringupThread(void *, wait_result_t) {
             }
         }
 
-        // 40 ms lift timeout if stylus leaves proximity and GT9966 stops emitting type=0x05 frames
-        if (gStylusFilter.active) {
-            uint64_t nowAbs = mach_absolute_time();
-            uint64_t lastAbs = gStylusLastAbs;
-            if (nowAbs > lastAbs) {
-                uint64_t dtNs = 0ULL;
-                absolutetime_to_nanoseconds(nowAbs - lastAbs, &dtNs);
-                if (dtNs >= 40000000ULL) {
-                    const uint16_t lx = static_cast<uint16_t>(gStylusLastX);
-                    const uint16_t ly = static_cast<uint16_t>(gStylusLastY);
-                    gStylusFilter.reset();
-                    gStylusLastInR = 0; gStylusLastTip = 0;
-                    gStylusEmitCnt = gStylusEmitCnt + 1u;
-                    opd2515_touch_hid_stylus(0u, lx, ly, 0u, 0, 0, nowAbs);
-                }
-            }
-        }
+        penQuiet();
 
         // Short 16-byte header poll (~20 us @ 9.6-10 MHz, matching stock HBP framing)
         // avoids wasting 1.3-2.6 ms reading the full 3092 B matrix when no new frame is ready!
@@ -2463,7 +2600,7 @@ void touchBringupThread(void *, wait_result_t) {
             IOSleep(4);
             continue;
         }
-        uint16_t peekSeq = le16(hdrPeek + 12);
+        uint32_t peekTag = opd2515_touch::legacyFrameTag(hdrPeek);
         uint16_t peekFlen = le16(hdrPeek + 6);
         bool isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
         const bool strict = gCsumStrict != 0u;
@@ -2502,12 +2639,15 @@ void touchBringupThread(void *, wait_result_t) {
             }
             if (use != opd2515_touch::kHbpUseRaw) {
                 gHbpProtoVer = static_cast<uint32_t>(ph.proto);
-                peekSeq = ph.seqTag;
+                peekTag = ph.frameTag;
                 peekFlen = ph.frameLen;
                 isPenOrUplink = (ph.frameType == 0x05u) || ph.hasUplink;
             }
         }
-        if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
+        const opd2515_touch::GoodixFrameAge age =
+            opd2515_touch::judgeFrame(peekTag, s->lastFrameTag, msSince(s->frameAckAbs));
+        if (age == opd2515_touch::kFrameStuck) ackStuckFrame(s, peekTag);
+        if (hdrPeek[0] != 0x80u || age != opd2515_touch::kFrameNew) {
             gHdrPollMisses = gHdrPollMisses + 1;
             uint64_t retryAbs = 0ULL;
             nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
@@ -2558,7 +2698,7 @@ void touchBringupThread(void *, wait_result_t) {
             gLastSpiUs = static_cast<uint32_t>(spiNs / 1000ULL);
         }
         const uint8_t *fbuf = s->frameRx + prefix;
-        uint16_t seq = le16(fbuf + 12);
+        uint32_t tag = opd2515_touch::legacyFrameTag(fbuf);
         {
             const opd2515_touch::GoodixHbpHeader fh = opd2515_touch::parseGoodixHbpHeader(
                 fbuf, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
@@ -2576,12 +2716,12 @@ void touchBringupThread(void *, wait_result_t) {
                 }
                 if (!keepFrame) continue;
             }
-            if (use != opd2515_touch::kHbpUseRaw) seq = fh.seqTag;
+            if (use != opd2515_touch::kHbpUseRaw) tag = fh.frameTag;
         }
-        if (fbuf[0] != 0x80u || seq == s->lastFrameSeq) {
+        if (fbuf[0] != 0x80u || tag == s->lastFrameTag) {
             continue;
         }
-        s->lastFrameSeq = seq;
+        s->lastFrameTag = tag;
         gHbpFrames = gHbpFrames + 1;
         if (s->lastFrameAbs != 0ULL && captureAbs > s->lastFrameAbs) {
             uint64_t dtNs = 0ULL;
@@ -2596,6 +2736,7 @@ void touchBringupThread(void *, wait_result_t) {
         // Ack frame flag byte immediately so GT9966 starts capturing the next capacitive frame
         uint8_t zero = 0;
         goodixSpiWrite(*s, s->frameDataAddr, &zero, 1);
+        s->frameAckAbs = mach_absolute_time();
 
         if (fbuf[1] == 0x05u) {
             gPenFrameCnt = gPenFrameCnt + 1u;
@@ -2606,46 +2747,7 @@ void touchBringupThread(void *, wait_result_t) {
                 __atomic_fetch_sub(&gPenTrace, 1u, __ATOMIC_ACQ_REL);
                 dumpPenFrameHex(fbuf, reqReadLen);
             }
-            opd2515_stylus::ParsedFrame pf{};
-            if (opd2515_stylus::parseType05Frame(fbuf, reqReadLen, pf)) {
-                if (pf.compLen > 0u) gPenCompCnt = gPenCompCnt + 1u;
-                if (pf.uplink && pf.uplinkLen >= 4u && pf.uplinkLen <= 32u) {
-                    memcpy(gPenUplinkBuf, pf.uplink, pf.uplinkLen);
-                    gPenUplinkLen = pf.uplinkLen;
-                    gPenUplinkCnt = gPenUplinkCnt + 1u;
-                    __atomic_add_fetch(&gPenUplinkSeq, 1u, __ATOMIC_RELEASE);
-                }
-                const uint16_t bp = static_cast<uint16_t>(__atomic_load_n(&gPenPressure, __ATOMIC_ACQUIRE) & 0xffffu);
-                opd2515_stylus::StylusSample raw{}, filt{};
-                opd2515_stylus::decodeStylusSample(pf, bp, gStylusAmpScratch, raw);
-                if (raw.valid) {
-                    gStylusValidCnt = gStylusValidCnt + 1u;
-                    gStylusLastAbs = captureAbs;
-                }
-                uint64_t capNs = 0ULL;
-                absolutetime_to_nanoseconds(captureAbs, &capNs);
-                if (opd2515_stylus::filterStylusSample(gStylusFilter, raw, capNs, filt)) {
-                    uint8_t fl = 0u;
-                    if (filt.inRange) {
-                        fl |= opd2515_stylus::kFlagInRange;
-                        if (filt.tipDown) fl |= opd2515_stylus::kFlagTipSwitch;
-                        if (filt.buttons & 1u) fl |= opd2515_stylus::kFlagBarrelSwitch;
-                    }
-                    gStylusLastInR = filt.inRange ? 1u : 0u;
-                    gStylusLastTip = filt.tipDown ? 1u : 0u;
-                    gStylusLastX = filt.x; gStylusLastY = filt.y;
-                    gStylusLastTx = filt.tiltX; gStylusLastTy = filt.tiltY;
-                    uint32_t ec = gStylusEmitCnt + 1u;
-                    gStylusEmitCnt = ec;
-                    opd2515_touch_hid_stylus(fl, filt.x, filt.y, filt.pressure, filt.tiltX, filt.tiltY, captureAbs);
-                    if (ec <= 6u || (ec % 300u) == 0u || !filt.inRange) {
-                        sm8845_usbcon_printf("[touch-pen] S #%u r=%u t=%u xy=(%u,%u) p=%u tilt=(%d,%d) pk=(%d,%d)\r\n",
-                                             ec, filt.inRange ? 1u : 0u, filt.tipDown ? 1u : 0u,
-                                             filt.x, filt.y, filt.pressure, filt.tiltX, filt.tiltY,
-                                             raw.tipPeakX, raw.tipPeakY);
-                    }
-                }
-            }
+            penFrame(fbuf, reqReadLen, captureAbs);
             if (gHidEnable && native_legacy_retirement_calls > 0) {
                 opd2515_touch_hid_tick();
             }
@@ -2685,7 +2787,7 @@ void touchBringupThread(void *, wait_result_t) {
                 s->baseReady = true;
                 gPeakEverPos = 0; gPeakEverNeg = 0; gHbpAutoSign = 0;
                 IOLog("OPD2515-TOUCH: HBP 32x48 baseline ready (t0=%d t768=%d seq=%u)\n",
-                      s->baseFp[0] >> 4, s->baseFp[768] >> 4, seq);
+                      s->baseFp[0] >> 4, s->baseFp[768] >> 4, tag & 0xffffu);
             }
             IOSleep(8);
             continue;
@@ -2740,7 +2842,7 @@ void touchBringupThread(void *, wait_result_t) {
 
         if (__atomic_exchange_n(&gHeatmapReq, 0u, __ATOMIC_ACQ_REL) != 0) {
             sm8845_usbcon_printf("\r\n[touch] heatmap seq=%u layout=%ux%u effSign=%d maxPos=%d@(%u,%u) maxNeg=%d@(%u,%u)\r\n",
-                                 seq, rows, cols, effSign,
+                                 tag & 0xffffu, rows, cols, effSign,
                                  maxPos, posIdx / cols, posIdx % cols,
                                  maxNeg, negIdx / cols, negIdx % cols);
             // Print top 5 taxels by active signal (reuse heap s->claimed for zero stack usage)
@@ -2876,11 +2978,40 @@ extern "C" void opd2515_touch_get_hwmon(uint8_t *outReady, uint32_t *outMode,
 }
 
 extern "C" uint32_t opd2515_touch_get_pen_uplink(uint8_t out[32], uint32_t *outLen) {
-    const uint32_t seq = __atomic_load_n(&gPenUplinkSeq, __ATOMIC_ACQUIRE);
-    const uint32_t len = __atomic_load_n(&gPenUplinkLen, __ATOMIC_ACQUIRE);
-    if (out && len > 0u && len <= 32u) memcpy(out, gPenUplinkBuf, len);
-    if (outLen) *outLen = (len <= 32u) ? len : 0u;
-    return seq;
+    opd2515_stylus::PenUplinkRing::Msg m{};
+    if (PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE)) {
+        IOLockLock(pen->lock);
+        (void)pen->uplink.newest(m);
+        IOLockUnlock(pen->lock);
+    }
+    if (out) memcpy(out, m.data, m.len);
+    if (outLen) *outLen = m.len;
+    return m.seq;
+}
+
+// Waits for the message after `seen` (~0: the next one to come), up to timeoutMs (0: no limit). With nothing new *outLen is 0.
+extern "C" int opd2515_touch_pen_uplink_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *seq, uint32_t *ageMs,
+                                             uint8_t out[32], uint32_t *outLen) {
+    PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+    if (!pen) return ENXIO;
+    int err = 0;
+    AbsoluteTime deadline = 0;
+    if (timeoutMs != 0u) clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &deadline);
+    opd2515_stylus::PenUplinkRing::Msg m{};
+    IOLockLock(pen->lock);
+    seen = pen->uplink.from(seen);
+    while (!pen->uplink.next(seen, m)) {
+        const int rc = timeoutMs != 0u ? IOLockSleepDeadline(pen->lock, &pen->uplink, deadline, THREAD_ABORTSAFE)
+                                       : IOLockSleep(pen->lock, &pen->uplink, THREAD_ABORTSAFE);
+        if (rc == THREAD_TIMED_OUT) break;
+        if (rc != THREAD_AWAKENED) { err = EINTR; break; }
+    }
+    IOLockUnlock(pen->lock);
+    *seq = m.len != 0u ? m.seq : seen;
+    *ageMs = m.len != 0u ? opd2515_stylus::penAge(absToMs(mach_absolute_time()), m.ms) : 0u;
+    *outLen = m.len;
+    memcpy(out, m.data, sizeof(m.data));
+    return err;
 }
 
 extern "C" int opd2515_touch_pen_set_enable(int on) {
@@ -2901,7 +3032,39 @@ extern "C" int opd2515_touch_pen_send_cmd(const uint8_t *bytes, uint32_t len) {
 }
 
 extern "C" void opd2515_touch_pen_set_pressure(uint32_t press) {
-    __atomic_store_n(&gPenPressure, press, __ATOMIC_RELEASE);
+    PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+    if (!pen) return;
+    IOLockLock(pen->lock);
+    pen->pressure.came(press, absToMs(mach_absolute_time()));
+    IOLockUnlock(pen->lock);
+}
+
+// kern.opd2515.pen_hold
+extern "C" int opd2515_touch_pen_get_hold(void) {
+    PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+    return pen && pen->contact.hold.on ? 1 : 0;
+}
+
+extern "C" int opd2515_touch_pen_set_hold(int on) {
+    PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+    if (!pen) return -1;
+    IOLockLock(pen->lock);
+    pen->contact.hold.on = on != 0;
+    IOLockUnlock(pen->lock);
+    return 0;
+}
+
+// kern.opd2515.pen_status
+extern "C" void opd2515_touch_pen_format(char *buf, uint32_t size) {
+    PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+    size_t at = 0u;
+    for (uint32_t k = 0u; pen && k < opd2515_stylus::kLossKinds && at + 2u < size; ++k) {
+        if (at != 0u) buf[at++] = '\n';
+        formatPenLine(pen, k, buf + at, size - at);
+        const size_t len = strlen(buf + at);
+        if (len == 0u && at != 0u) buf[--at] = '\0';
+        at += len;
+    }
 }
 
 extern "C" void opd2515_touch_probe(void) {
