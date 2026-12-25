@@ -1288,6 +1288,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    os_build_test = ROOT / "tests/test_os_build_tools.py"
+    if run_portable and os_build_test.is_file():
+        # The inventory reads every tracked text file, so the result is keyed by all sources that can name a build.
+        os_build_watched = [ROOT / "scripts/check_kext_symbols.py"]
+        for top in (".github", "board", "scripts", "tests", "tools"):
+            os_build_watched.extend(sorted(
+                p for p in (ROOT / top).rglob("*")
+                if p.suffix in {".c", ".cpp", ".h", ".json", ".m", ".mm", ".patch", ".py", ".sh", ".swift", ".toml", ".yml", ".example"}
+                and p.is_file() and ".cache" not in p.parts))
+        jobs.append(lambda: _run_workspace_unittest("test_os_build_tools", os_build_test, os_build_watched))
+
     cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
     if run_portable and cs_bitmap_test.is_file():
         jobs.append(
