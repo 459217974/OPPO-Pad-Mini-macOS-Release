@@ -86,15 +86,17 @@ struct Misses {
 // The commands of the wake set after the cores run again. Masks over the commands; doneBefore was read before the cores stopped. When that
 // is not 0 the words still tell of an earlier sleep and prove nothing: the votes for the rails are then sent once more, as after a
 // pending set. The highest value of a sleep is the one that is kept.
-enum Votes : uint32_t { kVotesNotSent = 0u, kVotesStale, kVotesDone, kVotesPending, kVotesRepaired, kVotesStates };
+// This SoC reports neither a sleep nor a wake command: the words read 0 after a sleep with CX off as well. The votes for the rails are then sent
+// from here, and their answer shows that the rails stand.
+enum Votes : uint32_t { kVotesNotSent = 0u, kVotesAnswered, kVotesStale, kVotesDone, kVotesPending, kVotesRepaired, kVotesStates };
 constexpr Votes votesState(uint32_t doneBefore, uint32_t sleepSent, uint32_t wakeDone, uint32_t all) {
     return (sleepSent & all) == 0u ? kVotesNotSent : (doneBefore & all) != 0u ? kVotesStale : (wakeDone & all) == all ? kVotesDone : kVotesPending;
 }
-constexpr const char *kVotesNames[kVotesStates] = { "not sent", "stale, sent again", "done", "pending", "repeated" };
+constexpr const char *kVotesNames[kVotesStates] = { "not sent", "not reported, answered directly", "stale, sent again", "done", "pending", "repeated" };
 inline const char *votesName(uint32_t v) { return v < kVotesStates ? kVotesNames[v] : "?"; }
 
-// Whether a sleep shows that this tablet comes back from the deepest state: CX was off, and the rails came back by themselves.
-constexpr bool proven(uint32_t pieces, uint32_t votes, uint64_t cxsdMs) { return pieces != 0u && votes == kVotesDone && cxsdMs != 0u; }
+// Whether a sleep shows that this tablet comes back from the deepest state: CX was off, and the rails answered.
+constexpr bool proven(uint32_t pieces, uint32_t votes, uint64_t cxsdMs) { return pieces != 0u && (votes == kVotesDone || votes == kVotesAnswered) && cxsdMs != 0u; }
 
 // The audio processor's own sleep record: the times of its last entry and exit.
 constexpr bool sleeps(uint64_t entry, uint64_t exit) { return entry > exit; }

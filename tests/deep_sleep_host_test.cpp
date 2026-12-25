@@ -194,7 +194,7 @@ static void testDecisions() {
     // words of the sleep before prove nothing, whatever they read now
     for (uint32_t before = 1u; before < 8u; ++before) for (uint32_t done = 0; done < 8u; ++done) CHECK(votesState(before, 7u, done, 7u) == kVotesStale);
     CHECK(votesState(8u, 7u, 7u, 7u) == kVotesDone && votesState(7u, 0u, 7u, 7u) == kVotesNotSent);
-    for (uint32_t v = 0; v < kVotesStates; ++v) CHECK(std::strlen(votesName(v)) > 1u && proven(1u, v, 5u) == (v == kVotesDone));
+    for (uint32_t v = 0; v < kVotesStates; ++v) CHECK(std::strlen(votesName(v)) > 1u && proven(1u, v, 5u) == (v == kVotesDone || v == kVotesAnswered));
     CHECK(!proven(0u, kVotesDone, 5u) && !proven(1u, kVotesDone, 0u));
     CHECK(sleeps(5u, 4u) && !sleeps(4u, 5u) && !sleeps(4u, 4u));
 }
@@ -270,6 +270,9 @@ static void testProven() {
         t.wakeVotes = kVotesDone;
         for (int i = 0; i < 4; ++i) CHECK(sleepFor(300u).longest == (i < 3 ? 20u : 300u));
     }
+    reset();
+    t.wakeVotes = kVotesAnswered;                       // what this SoC gives
+    for (int i = 0; i < 4; ++i) CHECK(sleepFor(300u).longest == (i < 3 ? 20u : 300u) && last().votes == kVotesAnswered);
 }
 
 // The GPU went off and a later step failed: it is up again before the cores stop, or they do not stop.

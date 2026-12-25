@@ -573,7 +573,8 @@ void railOff() {
 }
 
 // After the cores stood still in a deep sleep, before anything else is touched: the RSC sends the wake votes while the cores come up, and the buses and rails
-// behind them must stand first. Votes that do not complete are sent once more from here. Without CX and MX nothing can go on.
+// behind them must stand first. Votes that do not complete, or of which nothing is reported, are sent once more from here and answered. Without CX and MX
+// nothing can go on.
 __attribute__((noinline))
 void deepVotesBack() {
     RscIo io;
@@ -585,8 +586,9 @@ void deepVotesBack() {
         railSetsSeen(io, f.rails, &sent, &done);
         votes = opd2515_deep::votesState(f.doneBefore, sent, done, all);
     }
-    const bool again = votes == opd2515_deep::kVotesPending || votes == opd2515_deep::kVotesStale;
+    const bool again = votes != opd2515_deep::kVotesDone;
     if (votes == opd2515_deep::kVotesPending) votes = opd2515_deep::kVotesRepaired;
+    if (votes == opd2515_deep::kVotesNotSent) votes = opd2515_deep::kVotesAnswered;
     if (votes > f.votes) f.votes = votes;
     if (!again) return;
     const uint32_t addrs[3] = { kRpmhCx, kRpmhMx, kRpmhMmcx }, vals[3] = { gDeep.cx, gDeep.mx, kMmcxWake };
