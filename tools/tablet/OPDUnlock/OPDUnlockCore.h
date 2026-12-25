@@ -1185,6 +1185,19 @@ inline bool shouldAllowColdBootAutoLogin(bool bootArgEnabled,
     return bootArgEnabled && autoLoginEnabled && !markerPresent && isSecurityAgentHelper;
 }
 
+// Whether the next boot goes to the desktop without a password.
+enum class NextBootAutoLogin { Off, On, OldPassword };
+
+// `userSet`: macOS has an account to log in; `addon`: the UniXNU AutoLogin job sets one at every boot. `saved`:
+// /etc/kcpassword exists; without it the job fills in the password from the build and macOS alone does not log in.
+// `opens`: the password that will be used is still the login password. Only a saved one can be brought up to date by
+// syncing; without one the boot simply ends at the login window.
+inline NextBootAutoLogin nextBootAutoLogin(bool userSet, bool addon, bool saved, bool opens) {
+    if (!addon && !(userSet && saved)) return NextBootAutoLogin::Off;
+    if (opens) return NextBootAutoLogin::On;
+    return saved ? NextBootAutoLogin::OldPassword : NextBootAutoLogin::Off;
+}
+
 // -----------------------------------------------------------------------------
 // Cross-Session / Cross-Reboot Display Orientation Alignment State
 // -----------------------------------------------------------------------------

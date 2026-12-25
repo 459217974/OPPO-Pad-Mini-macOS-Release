@@ -98,6 +98,10 @@ enum OPDAutoLoginState: Equatable, Sendable {
     case unknown
     case off
     case on
+    /// Set up, but with a login password that has been changed since.
+    case oldPassword
+
+    var switchedOn: Bool { self == .on || self == .oldPassword }
 }
 
 /// `status` is an answer of opd-unlockd, nil when it gave none. The build can carry a job that turns automatic login on at
@@ -105,17 +109,29 @@ enum OPDAutoLoginState: Equatable, Sendable {
 func opdAutoLoginState(status: [String: Any]?) -> OPDAutoLoginState {
     guard let status, status["ok"] as? Bool == true,
           let on = (status["autoLoginNextBoot"] as? Bool) ?? (status["autoLoginEnabled"] as? Bool) else { return .unknown }
+    if status["autoLoginOldPassword"] as? Bool == true { return .oldPassword }
     return on ? .on : .off
 }
 
-func opdAutoLoginText(_ state: OPDAutoLoginState) -> String {
+/// `touchUnlock`: the PIN and pattern screen has replaced the login window of macOS.
+private func opdBootEntryText(touchUnlock: Bool) -> String {
+    touchUnlock ? "要输入 PIN 或手势，也可以用登录密码" : "要输入登录密码"
+}
+
+func opdAutoLoginTurnOffText(touchUnlock: Bool) -> String {
+    "关闭后，下次开机\(opdBootEntryText(touchUnlock: touchUnlock))。请先确认你记得登录密码。"
+}
+
+func opdAutoLoginText(_ state: OPDAutoLoginState, touchUnlock: Bool) -> String {
     switch state {
     case .unknown:
         return "没有连上后台服务 opd-unlockd，不知道现在是否开启。请安装 OPDUnlock 组件。"
     case .off:
-        return "开机后要输入登录密码。打开开关会进入「系统设置」，在「自动以此身份登录」里选择账户并输入密码；控制中心不读取也不保存这个密码。"
+        return "开机后\(opdBootEntryText(touchUnlock: touchUnlock))。打开开关会进入「系统设置」，在「自动以此身份登录」里选择账户并输入密码；控制中心不读取也不保存这个密码。"
     case .on:
         return "开机不用密码，直接进入桌面，拿到平板的人也一样。锁屏后仍然需要解锁。"
+    case .oldPassword:
+        return "登录密码改过，自动登录里保存的还是旧密码，下次开机仍然\(opdBootEntryText(touchUnlock: touchUnlock))。点下面「触控解锁」里的「同步密码」更新。"
     }
 }
 

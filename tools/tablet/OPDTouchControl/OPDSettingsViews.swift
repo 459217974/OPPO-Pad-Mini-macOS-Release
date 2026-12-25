@@ -466,7 +466,7 @@ private struct OPDAutoLoginRow: View {
 
     var body: some View {
         Toggle("开机自动登录", isOn: Binding(
-            get: { unlockStore.autoLogin == .on },
+            get: { unlockStore.autoLogin.switchedOn },
             set: { wantOn in
                 if wantOn {
                     openSystemSettings()
@@ -483,10 +483,10 @@ private struct OPDAutoLoginRow: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("下次开机要输入登录密码。请先确认你记得这个密码。")
+            Text(opdAutoLoginTurnOffText(touchUnlock: unlockStore.authdbEnabled))
         }
 
-        Text(opdAutoLoginText(unlockStore.autoLogin))
+        Text(opdAutoLoginText(unlockStore.autoLogin, touchUnlock: unlockStore.authdbEnabled))
             .font(.caption)
             .foregroundStyle(.secondary)
         if openedSettings && unlockStore.autoLogin == .off {

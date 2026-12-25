@@ -454,7 +454,13 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += "\"ok\":true";
     resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
     resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
-    resp += ",\"autoLoginNextBoot\":" + jsonBool(isAutoLoginOnAtNextBoot());
+    if (peer.role == PeerRole::ControlCenter || peer.isRoot) {
+        const NextBootAutoLogin next = checkNextBootAutoLogin();
+        resp += ",\"autoLoginNextBoot\":" + jsonBool(next == NextBootAutoLogin::On);
+        resp += ",\"autoLoginOldPassword\":" + jsonBool(next == NextBootAutoLogin::OldPassword);
+    } else {
+        resp += ",\"autoLoginNextBoot\":" + jsonBool(isAutoLoginOnAtNextBoot());
+    }
     resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
     resp += ",\"vaultPresent\":" + jsonBool(vaultOk);

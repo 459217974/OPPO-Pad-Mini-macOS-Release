@@ -92,7 +92,17 @@ struct PanelCoreSwiftTest {
               "off now, but turned on again at the next boot")
         check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": false, "autoLoginNextBoot": false]) == .off, "off")
         check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": true]) == .on, "an older service")
-        check(opdAutoLoginText(.on).contains("不用密码"), "says that the tablet starts without a password")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginNextBoot": false, "autoLoginOldPassword": true]) == .oldPassword,
+              "set up with a password that no longer works")
+        check(OPDAutoLoginState.oldPassword.switchedOn && !OPDAutoLoginState.off.switchedOn, "the switch can turn it off")
+        for touchUnlock in [true, false] {
+            check(opdAutoLoginText(.on, touchUnlock: touchUnlock).contains("开机不用密码"), "starts without a password")
+            let old = opdAutoLoginText(.oldPassword, touchUnlock: touchUnlock)
+            check(!old.contains("不用密码") && old.contains("同步密码"), "says how to bring it up to date")
+            for text in [old, opdAutoLoginText(.off, touchUnlock: touchUnlock), opdAutoLoginTurnOffText(touchUnlock: touchUnlock)] {
+                check(text.contains("PIN 或手势") == touchUnlock && text.contains("登录密码"), "names the screen shown at boot")
+            }
+        }
         check(opdUnlockErrorText(error: "turn_off_autologin_failed", detail: "autologin_addon: x").contains("任务"), "why it stays on")
 
         check(opdPasswordSyncHint(pin: false, pattern: false) == nil, "only the password is asked for")

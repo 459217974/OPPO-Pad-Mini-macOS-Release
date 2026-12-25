@@ -496,6 +496,17 @@ static void testColdBootDevAutoLogin() {
     CHECK(!shouldAllowColdBootAutoLogin(true, true, true, true), "already used this boot blocks lockscreen bypass");
     CHECK(!shouldAllowColdBootAutoLogin(true, true, false, false), "non-SecurityAgentHelper peer rejected");
 
+    // 4. What the next boot does: (userSet, addon, saved, opens)
+    using Next = NextBootAutoLogin;
+    CHECK(nextBootAutoLogin(false, false, true, true) == Next::Off, "no account");
+    CHECK(nextBootAutoLogin(true, false, false, true) == Next::Off, "an account without a saved password");
+    CHECK(nextBootAutoLogin(true, false, true, true) == Next::On, "account and password");
+    CHECK(nextBootAutoLogin(true, false, true, false) == Next::OldPassword, "the login password was changed");
+    CHECK(nextBootAutoLogin(false, true, true, true) == Next::On, "the addon sets the account");
+    CHECK(nextBootAutoLogin(false, true, false, true) == Next::On, "the addon fills in a password that works");
+    CHECK(nextBootAutoLogin(false, true, false, false) == Next::Off, "the addon fills in one that does not");
+    CHECK(nextBootAutoLogin(false, true, true, false) == Next::OldPassword, "the addon keeps the old one");
+
     ++gPassed;
 }
 

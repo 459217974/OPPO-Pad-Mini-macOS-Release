@@ -27,6 +27,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <map>
+#include <mutex>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -56,6 +57,7 @@ static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlo
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
 static constexpr const char *kAutoLoginAddonUser  = "/Library/Application Support/UniXNU/AutoLogin/user";
+static constexpr const char *kAutoLoginAddonPassword = "/Library/Application Support/UniXNU/AutoLogin/kcpassword";
 static constexpr const char *kAutoLoginAddonJob   = "/Library/LaunchDaemons/org.unixnu.autologin.plist";
 static constexpr const char *kDisabledJobsPath    = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
@@ -494,9 +496,9 @@ inline bool markBootAutoLoginDone() {
     return true;
 }
 
-inline bool readKcPasswordFile(std::string &outPass) {
+inline bool readKcPasswordFile(std::string &outPass, const char *path = kKcPasswordPath) {
     outPass.clear();
-    int fd = open(kKcPasswordPath, O_RDONLY);
+    int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
     uint8_t buf[opd_unlock::kKcPasswordMaxFile] = {};
     ssize_t n = read(fd, buf, sizeof(buf));
@@ -871,7 +873,51 @@ inline bool isAutoLoginAddonActive(const char *userPath = kAutoLoginAddonUser,
     }
 }
 
-inline bool isAutoLoginOnAtNextBoot() { return isAutoLoginEnabled() || isAutoLoginAddonActive(); }
+// Without a look at the password itself, which takes root.
+inline bool isAutoLoginOnAtNextBoot() {
+    return opd_unlock::nextBootAutoLogin(isAutoLoginEnabled(), isAutoLoginAddonActive(),
+                                         access(kKcPasswordPath, F_OK) == 0, true) == opd_unlock::NextBootAutoLogin::On;
+}
+
+// A password change touches the account's record and a sync replaces /etc/kcpassword, so the password is only tried again
+// when one of these files has changed: every try is slow, and a wrong one counts as a failed login. Needs root.
+inline bool automaticLoginPasswordOpens(const std::string &user, const char *path) {
+    static std::mutex lock;
+    static std::string checked;
+    static bool opens = false;
+    const std::string record = "/var/db/dslocal/nodes/Default/users/" + user + ".plist";
+    const auto stamp = [&] {
+        std::string s = user;
+        for (const char *p : {path, record.c_str()}) {
+            struct stat st = {};
+            if (stat(p, &st) != 0) return std::string(); // nothing to notice a change by
+            s += "|" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_mtimespec.tv_sec) + ":" +
+                 std::to_string(st.st_mtimespec.tv_nsec);
+        }
+        return s;
+    };
+    std::lock_guard<std::mutex> guard(lock);
+    if (!checked.empty() && checked == stamp()) return opens;
+    std::string password;
+    opens = readKcPasswordFile(password, path) && verifyMacOSPassword(user, password);
+    opd_unlock::secureZeroString(password);
+    checked = stamp(); // a failed try is itself written to the record
+    return opens;
+}
+
+inline opd_unlock::NextBootAutoLogin checkNextBootAutoLogin() {
+    const bool addon = isAutoLoginAddonActive(), saved = access(kKcPasswordPath, F_OK) == 0;
+    std::string user;
+    const bool userSet = getAutoLoginUser(user);
+    if (addon) {
+        std::string text;
+        if (readTextFile(kAutoLoginAddonUser, text)) user = text.substr(0, text.find_first_of("\r\n"));
+    }
+    if (opd_unlock::nextBootAutoLogin(userSet, addon, saved, true) == opd_unlock::NextBootAutoLogin::Off)
+        return opd_unlock::NextBootAutoLogin::Off;
+    return opd_unlock::nextBootAutoLogin(userSet, addon, saved,
+                                         automaticLoginPasswordOpens(user, saved ? kKcPasswordPath : kAutoLoginAddonPassword));
+}
 
 inline bool setAutoLoginAddonEnabled(bool on) {
     if (!runTask(@"/bin/launchctl", @[on ? @"enable" : @"disable", @"system/org.unixnu.autologin"], nil, nil)) return false;
