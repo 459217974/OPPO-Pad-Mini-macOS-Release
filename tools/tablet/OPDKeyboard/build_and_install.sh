@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Builds and signs OPDKeyboard.app and stages it with its LaunchAgent and install scripts.
+# Builds and signs OPDKeyboard.app and OPDFocusHelper.app and stages them with the LaunchAgent and
+# the install scripts.
 # Usage: build_and_install.sh [output directory]. Copy the output to the tablet and run
 # `sudo ./install.sh` there.
 set -euo pipefail
@@ -9,6 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 OUT_DIR="${1:-$REPO_ROOT/out/OPDKeyboard}"
 APP="$OUT_DIR/OPDKeyboard.app"
+HELPER_DIR="$SCRIPT_DIR/../OPDFocusHelper"
+HELPER="$OUT_DIR/OPDFocusHelper.app"
 unset SDKROOT
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -16,15 +19,15 @@ fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 TARGET="arm64-apple-macos26.0"
 
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+rm -rf "$APP" "$HELPER"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HELPER/Contents/MacOS"
 
-echo "==> [1/3] Compiling the HID device..."
+echo "==> [1/4] Compiling the HID device..."
 clang++ -target "$TARGET" -isysroot "$SDK" -std=c++17 -fobjc-arc -O2 -Wall -Wextra \
   -I"$REPO_ROOT/board/opd2515/package" \
   -c "$SCRIPT_DIR/OPDKeyboardHIDDevice.mm" -o "$OUT_DIR/OPDKeyboardHIDDevice.o"
 
-echo "==> [2/3] Compiling the keyboard app..."
+echo "==> [2/4] Compiling the keyboard app..."
 # WindowServer refuses connections before login unless the executable has a __CGPreLoginApp,__cgpreloginapp section.
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   -import-objc-header "$SCRIPT_DIR/OPDKeyboardHIDDevice.h" \
@@ -76,7 +79,14 @@ PLIST
 cp "$REPO_ROOT/tools/tablet/OPDTouchControl/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$SCRIPT_DIR/org.unixnu.opd-keyboard.plist" "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" "$OUT_DIR/"
 
-echo "==> [3/3] Signing..."
+echo "==> [3/4] Compiling the focus helper..."
+swiftc -target "$TARGET" -sdk "$SDK" -O \
+  "$HELPER_DIR/main.swift" "$SCRIPT_DIR/OPDTextSession.swift" \
+  -framework Cocoa -framework InputMethodKit \
+  -o "$HELPER/Contents/MacOS/OPDFocusHelper"
+cp "$HELPER_DIR/Info.plist" "$HELPER/Contents/Info.plist"
+
+echo "==> [4/4] Signing..."
 # A stable identity keeps the Accessibility grant across rebuilds. OPD_CODESIGN_ID overrides the
 # choice; "-" means ad-hoc.
 SIGN_ID="${OPD_CODESIGN_ID:-}"
@@ -84,7 +94,9 @@ for kind in "Developer ID Application:" "Apple Development:"; do
   [ -n "$SIGN_ID" ] && break
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v kind="$kind" 'index($0, kind) { print $2; exit }')"
 done
-codesign --force --sign "${SIGN_ID:--}" "$APP"
-codesign --verify --strict "$APP"
+for bundle in "$HELPER" "$APP"; do
+  codesign --force --sign "${SIGN_ID:--}" "$bundle"
+  codesign --verify --strict "$bundle"
+done
 
-echo "PASS: Built $APP ($(du -sh "$APP" | awk '{print $1}'))"
+echo "PASS: Built $HELPER and $APP ($(du -sh "$APP" | awk '{print $1}'))"

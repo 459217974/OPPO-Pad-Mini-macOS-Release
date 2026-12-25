@@ -81,7 +81,6 @@ func replayOverlapping(_ text: String, keys: [OPDEngineKeyRect], waiting: Bool, 
     let sm = OPDKeyStrokeStateMachine(config: OPDEngineConfig(enableDynamicHitBias: false))
     sm.config.enableSlideRetarget = waiting
     sm.config.enableSpaceCursor = waiting
-    sm.config.enableDoubleSpacePeriod = false
     var emitted = ""
     func collect(_ acts: [OPDEngineAction]) {
         for a in acts {
@@ -189,7 +188,6 @@ func testPressOnLanding(_ keys: [OPDEngineKeyRect]) {
         ("flick", { $0.enableKeyFlick = true }, ["q", ","]),
         ("variants", { $0.enableVariants = true }, ["v"]),
         ("slide", { $0.enableSlideRetarget = true }, ["q", "v"]),
-        ("quickpath", { $0.enableQuickPath = true }, ["q", "v"]),
         ("space cursor", { $0.enableSpaceCursor = true }, ["space"]),
     ]
     let rects = keys.map { k in
@@ -331,38 +329,8 @@ func testComposerNeverSticks() {
     }
 }
 
-func testShiftInChinese(_ keys: [OPDEngineKeyRect]) {
-    let sm = OPDKeyStrokeStateMachine()
-    sm.shiftEngaged = true
-    sm.isChineseActive = true
-    let plain = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
-    check(plain == [.emitChar(keyID: "a", char: "a", isFlick: false, uppercase: false)],
-          "English auto-cap must not reach pinyin: \(plain)")
-    sm.shiftEngaged = true
-    let upper = tap(sm, "a", touch: 2, at: 2.0, keys: keys)
-    check(upper.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)),
-          "Shift chosen by the user must reach the letter in Chinese: \(upper)")
-}
-
-func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
+func testPasswordBackspaceAndContext(_ keys: [OPDEngineKeyRect]) {
     let bsPt = centerOf("backspace", in: keys)
-
-    for (label, setup) in [
-        ("Chinese", { (sm: OPDKeyStrokeStateMachine) in sm.isChineseActive = true }),
-        ("Terminal", { (sm: OPDKeyStrokeStateMachine) in sm.isTerminalOrCode = true }),
-        ("Password", { (sm: OPDKeyStrokeStateMachine) in sm.isPasswordField = true }),
-    ] {
-        let sm = OPDKeyStrokeStateMachine()
-        setup(sm)
-        _ = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
-        _ = tap(sm, "space", touch: 2, at: 1.12, keys: keys)
-        let sp2 = tap(sm, "space", touch: 3, at: 1.24, keys: keys)
-        check(!sp2.contains(.emitDoubleSpacePeriod), "\(label): double-space must NOT emit period!")
-        check(sp2 == [.emitSpace], "\(label): second space must emit .emitSpace")
-
-        let rActs = tap(sm, "return", touch: 4, at: 1.40, keys: keys)
-        check(!rActs.contains(.requestAutoCapitalize(true)), "\(label): return must NOT arm auto-cap!")
-    }
 
     // Password field Backspace guard:
     // macOS NSSecureTextField ignores Option+Backspace (deleteWordBackward:), so a left-swipe on
@@ -370,7 +338,7 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
     do {
         let pwSm = OPDKeyStrokeStateMachine()
         pwSm.isPasswordField = true
-        pwSm.setExternalContext("secret123")
+        pwSm.config.enableBackspaceSwipe = true
         let d0 = pwSm.handleTouchDown(touchID: 20, point: bsPt, timestamp: 5.0, keys: keys)
         check(d0 == [.holdNextKey(touchID: 20), .emitBackspace(wordLevel: false)], "Password initial Backspace must be char-level, got \(d0)")
         let swPw = pwSm.handleTouchMove(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.55, keys: keys)
@@ -388,8 +356,8 @@ func testChineseTerminalPasswordGuards(_ keys: [OPDEngineKeyRect]) {
     _ = sm.handleTouchDown(touchID: 9, point: bsPt, timestamp: 0.5, keys: keys)
     _ = sm.handleTouchUp(touchID: 9, point: bsPt, timestamp: 0.54, keys: keys)
     check(sm.typedBuffer == "hel", "Backspace must sync typedBuffer to 'hel', got '\(sm.typedBuffer)'")
-    sm.replaceTrailingContext(deleteCount: 3, replacement: "hello ")
-    check(sm.typedBuffer == "hello ", "replaceTrailingContext mismatch: '\(sm.typedBuffer)'")
+    sm.appendContext(".com")
+    check(sm.typedBuffer == "hel.com", "appendContext mismatch: '\(sm.typedBuffer)'")
     sm.clearContext()
     check(sm.typedBuffer.isEmpty, "clearContext must empty buffer")
 }
@@ -412,9 +380,14 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     let cancelActs = sm.handleTouchUp(touchID: 12, point: CGPoint(x: qPt.x, y: qPt.y - 110), timestamp: 2.1, keys: keys)
     check(cancelActs.isEmpty, "Slide-off cancel must emit nothing, got \(cancelActs)")
 
-    // 3. Backspace left-swipe batch word deletion
+    // 3. Backspace left-swipe: off by default, one word per step when on
     let bsPt = centerOf("backspace", in: keys)
-    sm.setExternalContext("hello world ")
+    check(sm.handleTouchDown(touchID: 14, point: bsPt, timestamp: 2.5, keys: keys) == [.holdNextKey(touchID: 14), .emitBackspace(wordLevel: false)],
+          "Backspace deletes on landing")
+    check(sm.handleTouchMove(touchID: 14, point: CGPoint(x: bsPt.x - 70, y: bsPt.y), timestamp: 2.6, keys: keys).isEmpty,
+          "a swipe from Backspace deletes nothing more by default")
+    check(sm.handleTouchUp(touchID: 14, point: CGPoint(x: bsPt.x - 70, y: bsPt.y), timestamp: 2.7, keys: keys).isEmpty, "nor on the lift")
+    sm.config.enableBackspaceSwipe = true
     _ = sm.handleTouchDown(touchID: 15, point: bsPt, timestamp: 3.0, keys: keys)
     let sw1 = sm.handleTouchMove(touchID: 15, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 3.08, keys: keys)
     check(sw1 == [.emitBackspace(wordLevel: true)], "Backspace left-swipe must emit word-level delete, got \(sw1)")
@@ -496,19 +469,23 @@ func testSlideToAnotherLetter(_ keys: [OPDEngineKeyRect]) {
     check(typed([(0, 12, 0.3), (0, 24, 0.6)], flick: true) == ["g"], "a slow downward roll is not a flick")
 }
 
-func testErgonomicsDoubleSpaceAndAutoCap(_ keys: [OPDEngineKeyRect]) {
+/// A space is a space and a letter is lowercase unless Shift was pressed, as on a physical keyboard.
+func testSpaceReturnAndShift(_ keys: [OPDEngineKeyRect]) {
     let sm = OPDKeyStrokeStateMachine()
+    func letter(_ ch: String, upper: Bool = false) -> OPDEngineAction { .emitChar(keyID: "a", char: ch, isFlick: false, uppercase: upper) }
     _ = tap(sm, "a", touch: 1, at: 1.0, keys: keys)
-    check(tap(sm, "space", touch: 2, at: 1.12, keys: keys) == [.emitSpace], "First space")
-    let sp2 = tap(sm, "space", touch: 3, at: 1.28, keys: keys)
-    check(sp2.contains(.emitDoubleSpacePeriod) && sp2.contains(.requestAutoCapitalize(true)), "Double-space period")
+    check(tap(sm, "space", touch: 2, at: 1.12, keys: keys) == [.emitSpace], "first space")
+    check(tap(sm, "space", touch: 3, at: 1.24, keys: keys) == [.emitSpace], "a quick second space is a space too")
+    check(tap(sm, "a", touch: 4, at: 1.50, keys: keys) == [letter("a")], "a letter after two spaces stays lowercase")
+    check(tap(sm, "return", touch: 5, at: 1.70, keys: keys) == [.emitReturn], "return types only return")
+    check(tap(sm, "a", touch: 6, at: 1.90, keys: keys) == [letter("a")], "a letter on a new line stays lowercase")
 
-    let capA = tap(sm, "a", touch: 4, at: 1.50, keys: keys)
-    check(capA.contains(.emitChar(keyID: "a", char: "A", isFlick: false, uppercase: true)), "Auto-cap A")
-    check(capA.contains(.requestAutoCapitalize(false)), "Auto-cap disarm")
+    sm.shiftEngaged = true
+    check(tap(sm, "a", touch: 7, at: 2.1, keys: keys) == [letter("A", upper: true)], "Shift reaches the letter")
+    check(tap(sm, "a", touch: 8, at: 2.3, keys: keys) == [letter("a")], "Shift lasts for one letter")
 
     sm.setLayerIsNonLetters(true)
-    check(tap(sm, "space", touch: 5, at: 2.0, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
+    check(tap(sm, "space", touch: 9, at: 2.5, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
 }
 
 func testFloatingKeyboardQuadrantAvoidance() {
@@ -557,7 +534,7 @@ func testWCAGContrastAndThreeTiers() {
     }
 }
 
-func testVariantsAndQuickPath(_ keys: [OPDEngineKeyRect]) {
+func testVariants() {
     let eVars = OPDIPadOSVariants.variants(for: "e")
     check(eVars.contains("é") && eVars.contains("è") && eVars.contains("ê"), "Missing 'e' accents")
     let dotVars = OPDIPadOSVariants.variants(for: ".")
@@ -573,14 +550,13 @@ struct KbdEngineSwiftTestMain {
         testPressOnLanding(keys)
         testHidStateComposer()
         testComposerNeverSticks()
-        testChineseTerminalPasswordGuards(keys)
-        testShiftInChinese(keys)
+        testPasswordBackspaceAndContext(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testSlideToAnotherLetter(keys)
-        testErgonomicsDoubleSpaceAndAutoCap(keys)
+        testSpaceReturnAndShift(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
-        testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (13/13 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + ZH/term/pw guards + Shift in ZH + flick/swipe-del/mods + slide to another letter + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        testVariants()
+        print("PASS: kbd_engine_swift_test (12/12 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + password Backspace + flick/swipe-del/mods + slide to another letter + space, return and Shift + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }

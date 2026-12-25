@@ -769,7 +769,6 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }
-            kbd.notifyExternalKeyboardChanged(connected)
             self.updateKeyboardStatusItem()
             if connected && kbd.isRunning && kbd.silenceOnExternalKeyboard && kbd.isVisible {
                 kbd.hide(animated: true, manual: false)

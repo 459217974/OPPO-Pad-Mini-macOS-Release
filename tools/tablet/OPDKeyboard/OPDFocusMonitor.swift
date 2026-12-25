@@ -2,8 +2,9 @@
 // Layer 1 iPadOS-style Auto-Popup / Auto-Dismiss Focus Monitor powered by
 // event-driven AXObserver + NSWorkspace + early mouseDown/mouseUp monitors (ZERO polling!).
 //
-// Graceful Layer 0 degradation: if AXIsProcessTrusted() == false, stays completely
-// idle (0% CPU, 0 permission popups) while Layer 0 manual keyboard stays 100% functional.
+// Without Accessibility it asks for nothing and the keyboard can still be shown by hand. Password
+// prompts are found through Secure Event Input, and OPDFocusHelper reports text sessions when the
+// user has switched it on.
 
 import AppKit
 @preconcurrency import ApplicationServices
@@ -64,7 +65,6 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
     let tEditMs: Double
     let focusedFrameTopLeft: CGRect
     let inputContextKind: OPDInputContextKind
-    let element: AXUIElement?
 }
 
 @available(macOS 26.0, *)
@@ -81,7 +81,6 @@ final class OPDFocusMonitor {
     // so slow foreground apps (Electron/Safari/etc.) NEVER stall @MainActor / 120 Hz UI rendering!
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.axfocus", qos: .userInteractive)
     private var evalGeneration: UInt64 = 0
-    private var lastFocusedElement: AXUIElement?
     private var lastFocusedPID: pid_t = 0
     private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
@@ -100,6 +99,8 @@ final class OPDFocusMonitor {
     private var secureCheckWorks: [DispatchWorkItem] = []
     private var secureWatchTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var textSessionObserver: NSObjectProtocol?
+    private var textSessionDismissed: Bool = false
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
     private var localMouseDownMonitor: Any?
@@ -185,37 +186,6 @@ final class OPDFocusMonitor {
         self.keyboard = keyboard
         self.bridge = bridge
         AXUIElementSetMessagingTimeout(systemWideElement, 0.08)
-    }
-
-    /// Asynchronously reads up to 64 characters before the text caret from the currently focused AX element
-    /// (used by Stage 2 QuickType prediction bar without ever blocking @MainActor).
-    func readTextBeforeCursorAsync(completion: @escaping @MainActor (String) -> Void) {
-        guard AXIsProcessTrusted(), let elem = lastFocusedElement else {
-            completion("")
-            return
-        }
-        axQueue.async {
-            AXUIElementSetMessagingTimeout(elem, 0.025)
-            var valRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valRef) == .success,
-                  let fullStr = valRef as? String, !fullStr.isEmpty else {
-                Task { @MainActor in completion("") }
-                return
-            }
-            var caretEnd = fullStr.utf16.count
-            var rangeRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-               let rv = rangeRef, CFGetTypeID(rv) == AXValueGetTypeID() {
-                var cfRange = CFRange(location: 0, length: 0)
-                if AXValueGetValue(rv as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
-                    caretEnd = min(fullStr.utf16.count, cfRange.location)
-                }
-            }
-            let startIdx = max(0, caretEnd - 64)
-            let ns = fullStr as NSString
-            let slice = ns.substring(with: NSRange(location: startIdx, length: max(0, caretEnd - startIdx)))
-            Task { @MainActor in completion(slice) }
-        }
     }
 
     var isTrusted: Bool {
@@ -389,6 +359,8 @@ final class OPDFocusMonitor {
 
         wasSecureInputActive = IsSecureEventInputEnabled()
         startSecureInputWatcher()
+        // At start only a wish for the helper is applied: its switch leaves it off by itself.
+        if keyboard?.textSessionSignalEnabled == true { refreshTextSessionSignal() }
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
@@ -420,6 +392,10 @@ final class OPDFocusMonitor {
             NSEvent.removeMonitor(m)
             directTouchMonitor = nil
         }
+        if let o = textSessionObserver {
+            DistributedNotificationCenter.default().removeObserver(o)
+            textSessionObserver = nil
+        }
         bridge?.onTouchScreenEdge = nil
         bridge?.onExtraTouchDown = nil
         doubleTapDetector.reset()
@@ -428,8 +404,49 @@ final class OPDFocusMonitor {
 
     func noteManualDismiss() {
         suppressedElementHash = currentFocusedHash
+        textSessionDismissed = true
         openedBySecureInput = false
         cancelPendingDebounces()
+    }
+
+    /// Turns the helper and the listener for its reports on or off with the setting.
+    func refreshTextSessionSignal() {
+        guard isStarted, !OPDKeyboardRemote.isLoginWindowUser(geteuid()) else { return }
+        let dnc = DistributedNotificationCenter.default()
+        let wanted = keyboard?.textSessionSignalEnabled ?? false
+        OPDFocusHelperControl.setActive(wanted)
+        if wanted, textSessionObserver == nil {
+            textSessionObserver = dnc.addObserver(forName: OPDTextSession.notification, object: nil, queue: .main) { [weak self] note in
+                guard let event = (note.object as? String).flatMap(OPDTextSession.Event.init(rawValue:)) else { return }
+                Task { @MainActor [weak self] in self?.handleTextSession(event) }
+            }
+        } else if !wanted, let o = textSessionObserver {
+            dnc.removeObserver(o)
+            textSessionObserver = nil
+        }
+    }
+
+    private func handleTextSession(_ event: OPDTextSession.Event) {
+        guard let kbd = keyboard else { return }
+        let state = OPDTextSession.State(
+            autoPopup: kbd.autoPopupEnabled,
+            signalEnabled: kbd.textSessionSignalEnabled,
+            accessibilityTrusted: AXIsProcessTrusted(),
+            isLockScreen: kbd.isLockScreenActive || isSessionScreenLocked(),
+            isSilenced: kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false),
+            isDismissed: textSessionDismissed
+        )
+        switch OPDTextSession.action(for: event, in: state) {
+        case .none:
+            break
+        case .show:
+            triggerImmediateAutoShow(perfContext: OPDFocusPerfContext(
+                trigger: "text_session", pid: 0, role: "", tTapDown: lastTapDownTime,
+                tEventStart: CACurrentMediaTime(), tAxFetchMs: 0, tEditableMs: 0))
+        case .hide:
+            // Moving between two fields ends one session and begins the next; the delay bridges them.
+            scheduleSessionHide(since: CACurrentMediaTime())
+        }
     }
 
     /// Event-driven burst (+120ms / +350ms / +750ms) for instant response after user tap or app switch.
@@ -507,7 +524,7 @@ final class OPDFocusMonitor {
 
         if !prev && nowSecure {
             // Even if the keyboard is already visible (or autoPopup is off), immediately enforce
-            // password context so candidates/predictions are hidden and Shift one-shot is cleared.
+            // password context so that Shift one-shot is cleared.
             onFocusedElementChanged?(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
@@ -663,6 +680,7 @@ final class OPDFocusMonitor {
         }
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
+        textSessionDismissed = false
         if suppressedElementHash != 0 {
             suppressedElementHash = 0
         }
@@ -690,12 +708,6 @@ final class OPDFocusMonitor {
             // shifts (and lazy AXManualAccessibility activation) that finalize after mouseDown.
             scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.32, 0.52])
             return
-        }
-
-        // If the user taps outside the keyboard while composing (e.g. blank area inside TextEdit
-        // where the focused AXTextArea hash does not change), immediately clear active composition.
-        if !isLocal && kbd.isVisible && kbd.isComposing {
-            kbd.clearCompositionOnExternalTap()
         }
 
         guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
@@ -961,7 +973,6 @@ final class OPDFocusMonitor {
                 self.hideWork = nil
                 self.suppressedElementHash = 0
                 self.currentFocusedHash = res.elemHash
-                self.lastFocusedElement = res.element
                 self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
                 self.lastInputContextKind = res.inputContextKind
@@ -1155,7 +1166,6 @@ final class OPDFocusMonitor {
             if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
                 return false
             }
-            lastFocusedElement = res.element
             lastFocusedPID = res.pid
             lastInputContextKind = res.inputContextKind
             if !res.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
@@ -1189,7 +1199,6 @@ final class OPDFocusMonitor {
             triggerImmediateAutoShow(perfContext: ctx)
             return true
         } else {
-            lastFocusedElement = nil
             lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
             lastInputContextKind = .normal
@@ -1247,7 +1256,7 @@ final class OPDFocusMonitor {
     /// for standard AXTextField/AXTextArea instead of 4-6 fallback calls that caused 277ms stalls!).
     private nonisolated static func inspectElementOffMain(_ element: AXUIElement?, pid: pid_t, tAxMs: Double, timeout: Float = 0.025) -> OPDAXInspectionResult {
         guard let element else {
-            return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, inputContextKind: .normal, element: nil)
+            return OPDAXInspectionResult(editable: false, role: "", pid: pid, elemHash: 0, tAxMs: tAxMs, tEditMs: 0, focusedFrameTopLeft: .zero, inputContextKind: .normal)
         }
         let tEditStart = CACurrentMediaTime()
         AXUIElementSetMessagingTimeout(element, timeout)
@@ -1341,8 +1350,7 @@ final class OPDFocusMonitor {
             tAxMs: tAxMs,
             tEditMs: tEditMs,
             focusedFrameTopLeft: frameTopLeft,
-            inputContextKind: kind,
-            element: isEditable ? element : nil
+            inputContextKind: kind
         )
     }
 
@@ -1390,6 +1398,23 @@ final class OPDFocusMonitor {
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work) // 160 ms anti-flicker debounce
+    }
+
+    /// Hides the keyboard after the end of a text session. The start of the next one cancels it.
+    private func scheduleSessionHide(since end: CFTimeInterval) {
+        if keyboard?.isVisible == false { return }
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, kbd.isVisible else { return }
+            switch OPDTextSession.hideStep(isTyping: kbd.isTypingRecently, isSecureInput: IsSecureEventInputEnabled(),
+                                           waited: CACurrentMediaTime() - end) {
+            case .hide: kbd.hide(animated: true, manual: false)
+            case .wait: self.scheduleSessionHide(since: end)
+            case .keep: break
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
     }
 
     private func cancelPendingDebounces() {

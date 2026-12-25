@@ -14,10 +14,9 @@
 //   3. OPDModifierChordTracker: 3-state modifiers (One-Shot / Double-Tap Lock / Physical Chord)
 //      + Chord Slide (hold Cmd/Opt/Ctrl and slide to target key, lift to emit combo)
 //   4. OPDHidStateComposer: merges the keys under the fingers with short pulses into HID reports
-//   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection (never resizes or
-//      moves the active application window)
+//   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection
 //   6. OPDContrastMath & OPDKeyboardPalette: WCAG 2.1 contrast tokens (>= 4.5:1 guaranteed)
-//   7. OPDIPadOSVariants & OPDQuickPathDecoder (kept opt-in, default OFF)
+//   7. OPDIPadOSVariants: accents and symbols a held key can open
 
 import CoreGraphics
 import Foundation
@@ -73,10 +72,8 @@ public enum OPDEngineAction: Equatable, Sendable {
     case holdNextKey(touchID: Int)
     case emitChar(keyID: String, char: String, isFlick: Bool, uppercase: Bool)
     case emitSpace
-    case emitDoubleSpacePeriod // Backspace + ". " (suppressed in Chinese/Terminal/Password)
     case emitBackspace(wordLevel: Bool)
     case emitReturn
-    case requestAutoCapitalize(Bool)
     case requestReturnToLettersLayer
 }
 
@@ -90,7 +87,8 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var flickCommitDyPt: CGFloat = 16.0
     public var flickMaxDurationSec: Double = 0.36
     public var flickMinVerticalRatio: CGFloat = 1.428
-    public var doubleSpacePeriodMaxGapSec: Double = 0.42
+    /// Default OFF: a finger that drifts while it holds Backspace would take whole words.
+    public var enableBackspaceSwipe: Bool = false
     public var backspaceSwipeWordStepPt: CGFloat = 32.0
     /// The switches below, and `enableKeyFlick`, are touch gestures that decide what a key types after
     /// the finger has landed. Keys they apply to are typed on the lift and do not repeat.
@@ -98,15 +96,12 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var enableSlideRetarget: Bool = false
     public var enableVariants: Bool = false
     public var enableSpaceCursor: Bool = false
-    public var enableQuickPath: Bool = false
     /// A finger moves to another letter only after it is this far outside the letter it is on...
     public var slideRetargetMarginPt: CGFloat = 12.0
     /// ...and has stayed on the other letter this long. A shorter tap always types the key it landed on.
     public var slideRetargetDwellSec: Double = 0.20
     public var spaceCursorHoldDelaySec: Double = 0.40
     public var enableRolloverCommit: Bool = true
-    public var enableDoubleSpacePeriod: Bool = true
-    public var enableAutoCapitalize: Bool = true
     public var enableAutoReturnToLetters: Bool = true
     /// Default OFF in production so aggressive bigram shifts never hijack clear taps.
     public var enableDynamicHitBias: Bool = false
@@ -248,26 +243,10 @@ public final class OPDKeyStrokeStateMachine {
     public private(set) var typedBuffer: String = ""
     public private(set) var isOnSymbolsOrNumbersLayer: Bool = false
     public var shiftEngaged: Bool = false
-    public var contextAllowsAutoCap: Bool = true
-    /// Chinese / Terminal / Password guards (prevent double-space period & auto-cap corruption!)
-    public var isChineseActive: Bool = false {
-        didSet {
-            // Auto-capitalization is an English rule; a Shift armed by it must not reach pinyin.
-            if isChineseActive && !oldValue { shiftEngaged = false }
-        }
-    }
-    public var isTerminalOrCode: Bool = false
     public var isPasswordField: Bool = false
-
-    private var lastSpaceCommitTime: Double = -10.0
-    private var lastCommittedWasWordChar: Bool = false
 
     public init(config: OPDEngineConfig = OPDEngineConfig()) {
         self.config = config
-    }
-
-    private var englishErgonomicsAllowed: Bool {
-        !isChineseActive && !isTerminalOrCode && !isPasswordField
     }
 
     public func setLayerIsNonLetters(_ nonLetters: Bool) {
@@ -276,31 +255,12 @@ public final class OPDKeyStrokeStateMachine {
 
     public func clearContext() {
         typedBuffer.removeAll(keepingCapacity: true)
-        lastSpaceCommitTime = -10.0
-        lastCommittedWasWordChar = false
     }
 
-    public func setExternalContext(_ text: String) {
-        typedBuffer = String(text.suffix(64))
-        if let last = typedBuffer.last {
-            lastCommittedWasWordChar = last.isLetter || last.isNumber
-        } else {
-            lastCommittedWasWordChar = false
-        }
-    }
-
-    public func replaceTrailingContext(deleteCount: Int, replacement: String) {
-        let n = min(max(0, deleteCount), typedBuffer.count)
-        if n > 0 {
-            typedBuffer.removeLast(n)
-        }
-        typedBuffer.append(replacement)
+    /// Text that reached the field without a key of this state machine.
+    public func appendContext(_ text: String) {
+        typedBuffer.append(text)
         trimBuffer()
-        if let last = typedBuffer.last {
-            lastCommittedWasWordChar = last.isLetter || last.isNumber
-        } else {
-            lastCommittedWasWordChar = false
-        }
     }
 
     public func reset() {
@@ -326,7 +286,6 @@ public final class OPDKeyStrokeStateMachine {
         return (config.enableKeyFlick && key.flickChar != nil)
             || (config.enableVariants && key.hasVariants)
             || (config.enableSlideRetarget && key.isLetter)
-            || (config.enableQuickPath && key.isLetter && !isChineseActive && !isPasswordField)
     }
 
     /// Types the keys that still wait for their lift, in arrival order. Called before any later key,
@@ -343,7 +302,7 @@ public final class OPDKeyStrokeStateMachine {
             t.previewingFlick = false
             activeTouches[t.touchID] = t
             let flicked = isFlick(t, at: t.currentPoint, timestamp: timestamp)
-            actions.append(contentsOf: commitKey(t.key, isFlick: flicked, timestamp: timestamp))
+            actions.append(contentsOf: commitKey(t.key, isFlick: flicked))
         }
         return actions
     }
@@ -380,7 +339,6 @@ public final class OPDKeyStrokeStateMachine {
             actions.append(.holdNextKey(touchID: touchID))
             actions.append(.emitBackspace(wordLevel: false))
             if !typedBuffer.isEmpty { typedBuffer.removeLast() }
-            lastCommittedWasWordChar = typedBuffer.last.map { $0.isLetter || $0.isNumber } ?? false
         } else if hit.isShift {
             touch.committed = true
             shiftEngaged = true
@@ -389,7 +347,7 @@ public final class OPDKeyStrokeStateMachine {
         } else if !waitsForLift(hit) {
             touch.committed = true
             actions.append(.holdNextKey(touchID: touchID))
-            actions.append(contentsOf: commitKey(hit, isFlick: false, timestamp: timestamp))
+            actions.append(contentsOf: commitKey(hit, isFlick: false))
         }
         activeTouches[touchID] = touch
         return actions
@@ -414,7 +372,7 @@ public final class OPDKeyStrokeStateMachine {
             // Measured as net travel: a finger resting on the key trembles by a point or so, and those
             // steps must not add up to a swipe.
             t.swipeDeleteAnchorX = max(t.swipeDeleteAnchorX, point.x)
-            if abs(point.y - t.downPoint.y) < 36.0 {
+            if config.enableBackspaceSwipe && abs(point.y - t.downPoint.y) < 36.0 {
                 while t.swipeDeleteAnchorX - point.x >= config.backspaceSwipeWordStepPt {
                     t.swipeDeleteAnchorX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true
@@ -439,7 +397,7 @@ public final class OPDKeyStrokeStateMachine {
                 if allowFlickCommitOnMove {
                     t.committedFlick = true
                     t.committed = true
-                    actions.append(contentsOf: commitKey(t.key, isFlick: true, timestamp: timestamp))
+                    actions.append(contentsOf: commitKey(t.key, isFlick: true))
                 }
             } else if canFlick(t, timestamp: timestamp) && dy >= config.flickPreviewDyPt && dy >= abs(dx) * (config.flickMinVerticalRatio * 0.82) {
                 t.previewingFlick = true
@@ -509,7 +467,7 @@ public final class OPDKeyStrokeStateMachine {
                 return []
             }
         }
-        return commitKey(t.key, isFlick: flicked, timestamp: timestamp)
+        return commitKey(t.key, isFlick: flicked)
     }
 
     private func deleteWordFromBuffer() {
@@ -517,32 +475,15 @@ public final class OPDKeyStrokeStateMachine {
         while let last = typedBuffer.last, last != " " && last != "\n" { typedBuffer.removeLast() }
     }
 
-    private func commitKey(_ key: OPDEngineKeyRect, isFlick: Bool, timestamp: Double) -> [OPDEngineAction] {
+    private func commitKey(_ key: OPDEngineKeyRect, isFlick: Bool) -> [OPDEngineAction] {
         var actions: [OPDEngineAction] = []
 
         if key.isSpace {
-            if config.enableDoubleSpacePeriod &&
-               englishErgonomicsAllowed &&
-               lastCommittedWasWordChar &&
-               (timestamp - lastSpaceCommitTime) <= config.doubleSpacePeriodMaxGapSec &&
-               typedBuffer.hasSuffix(" ") {
-                typedBuffer.removeLast()
-                typedBuffer.append(". ")
-                lastSpaceCommitTime = -10.0
-                lastCommittedWasWordChar = false
-                actions.append(.emitDoubleSpacePeriod)
-                if config.enableAutoCapitalize && contextAllowsAutoCap && englishErgonomicsAllowed {
-                    shiftEngaged = true
-                    actions.append(.requestAutoCapitalize(true))
-                }
-            } else {
-                typedBuffer.append(" ")
-                lastSpaceCommitTime = timestamp
-                actions.append(.emitSpace)
-                if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
-                    isOnSymbolsOrNumbersLayer = false
-                    actions.append(.requestReturnToLettersLayer)
-                }
+            typedBuffer.append(" ")
+            actions.append(.emitSpace)
+            if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
+                isOnSymbolsOrNumbersLayer = false
+                actions.append(.requestReturnToLettersLayer)
             }
             trimBuffer()
             return actions
@@ -550,21 +491,13 @@ public final class OPDKeyStrokeStateMachine {
 
         if key.isReturn {
             typedBuffer.append("\n")
-            lastCommittedWasWordChar = false
-            lastSpaceCommitTime = -10.0
             actions.append(.emitReturn)
-            if config.enableAutoCapitalize && contextAllowsAutoCap && englishErgonomicsAllowed {
-                shiftEngaged = true
-                actions.append(.requestAutoCapitalize(true))
-            }
             trimBuffer()
             return actions
         }
 
         if isFlick, let fc = key.flickChar {
             typedBuffer.append(fc)
-            lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
-            lastSpaceCommitTime = -10.0
             actions.append(.emitChar(keyID: key.id, char: fc, isFlick: true, uppercase: false))
             trimBuffer()
             return actions
@@ -573,14 +506,9 @@ public final class OPDKeyStrokeStateMachine {
         let upper = key.isLetter && shiftEngaged
         let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
         typedBuffer.append(emitted)
-        lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
-        lastSpaceCommitTime = -10.0
         actions.append(.emitChar(keyID: key.id, char: emitted, isFlick: false, uppercase: upper))
 
-        if upper {
-            shiftEngaged = false
-            actions.append(.requestAutoCapitalize(false))
-        }
+        if upper { shiftEngaged = false }
         trimBuffer()
         return actions
     }
@@ -771,7 +699,6 @@ public struct OPDModifierTracker: Sendable {
 public enum OPDViewportAvoidancePlanner {
     /// Floating keyboard: pick the quadrant (preferring bottom-right, bottom-left, top-right, top-left)
     /// that minimizes overlap with `focusedFrame` expanded by `margin`.
-    /// Never moves or resizes the active application window.
     public static func planFloatingOrigin(
         focusedFrame: CGRect,
         floatingSize: CGSize,
@@ -941,132 +868,5 @@ public enum OPDIPadOSVariants {
             return list.map { $0.uppercased() }
         }
         return list
-    }
-}
-
-// MARK: - 8. QuickPath Continuous Swipe-to-Type Spatial Decoder (Opt-in, Default OFF)
-
-public enum OPDQuickPathDecoder {
-    public static let coreLexicon: [String] = [
-        "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for", "not", "on", "with",
-        "he", "as", "you", "do", "at", "this", "but", "his", "by", "from", "they", "we", "say", "her",
-        "she", "or", "an", "will", "my", "one", "all", "would", "there", "their", "what", "so", "up",
-        "out", "if", "about", "who", "get", "which", "go", "me", "when", "make", "can", "like", "time",
-        "no", "just", "him", "know", "take", "people", "into", "year", "your", "good", "some", "could",
-        "them", "see", "other", "than", "then", "now", "look", "only", "come", "its", "over", "think",
-        "also", "back", "after", "use", "two", "how", "our", "work", "first", "well", "way", "even",
-        "new", "want", "because", "any", "these", "give", "day", "most", "us", "hello", "world", "apple",
-        "ipad", "macos", "touch", "keyboard", "quick", "fast", "smooth", "test", "screen", "swipe",
-        "type", "text", "note", "notes", "safari", "mail", "code", "build", "debug", "great", "thanks",
-        "please", "morning", "night", "today", "tomorrow", "where", "here", "right", "left", "down",
-        "open", "close", "window", "search", "find", "copy", "paste", "undo", "redo", "delete", "space",
-        "enter", "return", "shift", "control", "command", "option", "click", "scroll", "zoom", "home"
-    ]
-
-    public static func decode(
-        path: [CGPoint],
-        letterKeys: [OPDEngineKeyRect],
-        extraWords: [String] = [],
-        maxResults: Int = 3
-    ) -> [String] {
-        guard path.count >= 4, !letterKeys.isEmpty else { return [] }
-        var centers: [Character: CGPoint] = [:]
-        for k in letterKeys where k.isLetter {
-            if let ch = k.primaryChar.lowercased().first {
-                centers[ch] = CGPoint(x: k.hitFrame.midX, y: k.hitFrame.midY)
-            }
-        }
-        guard !centers.isEmpty else { return [] }
-
-        var totalLen: CGFloat = 0
-        for i in 1..<path.count {
-            totalLen += hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
-        }
-        guard totalLen >= 45.0 else { return [] }
-
-        let sampled = resample(path: path, count: 24)
-        guard let pStart = sampled.first, let pEnd = sampled.last else { return [] }
-
-        let avgKeyW = letterKeys.first?.hitFrame.width ?? 60.0
-        let maxEndpointDist = avgKeyW * 1.45
-
-        var scored: [(String, CGFloat)] = []
-        var seen = Set<String>()
-        let allWords = extraWords.isEmpty ? coreLexicon : (coreLexicon + extraWords)
-
-        for rawWord in allWords {
-            let word = rawWord.lowercased()
-            guard word.count >= 2, seen.insert(word).inserted else { continue }
-            guard let firstCh = word.first, let lastCh = word.last,
-                  let cStart = centers[firstCh], let cEnd = centers[lastCh] else { continue }
-
-            let dStart = hypot(pStart.x - cStart.x, pStart.y - cStart.y)
-            let dEnd = hypot(pEnd.x - cEnd.x, pEnd.y - cEnd.y)
-            if dStart > maxEndpointDist || dEnd > maxEndpointDist { continue }
-
-            var wordPts: [CGPoint] = []
-            wordPts.reserveCapacity(word.count)
-            var valid = true
-            for ch in word {
-                if let pt = centers[ch] { wordPts.append(pt) } else { valid = false; break }
-            }
-            if !valid { continue }
-
-            var pathIdx = 0
-            var alignSum: CGFloat = dStart * 1.8 + dEnd * 1.8
-            for wi in 1..<(wordPts.count - 1) {
-                let target = wordPts[wi]
-                var bestD: CGFloat = .greatestFiniteMagnitude
-                var bestJ = pathIdx
-                let upper = min(sampled.count - 1, pathIdx + 12)
-                if pathIdx <= upper {
-                    for j in pathIdx...upper {
-                        let d = hypot(sampled[j].x - target.x, sampled[j].y - target.y)
-                        if d < bestD {
-                            bestD = d
-                            bestJ = j
-                        }
-                    }
-                }
-                pathIdx = bestJ
-                alignSum += bestD * 1.4
-            }
-            let wordSampled = resample(path: wordPts, count: 24)
-            var shapeSum: CGFloat = 0
-            for i in 0..<24 {
-                shapeSum += hypot(sampled[i].x - wordSampled[i].x, sampled[i].y - wordSampled[i].y)
-            }
-            let normScore = (alignSum / CGFloat(wordPts.count)) + (shapeSum / 24.0) * 1.2
-            if normScore < avgKeyW * 1.8 {
-                scored.append((word, normScore))
-            }
-        }
-
-        scored.sort { $0.1 < $1.1 }
-        return Array(scored.prefix(maxResults).map { $0.0 })
-    }
-
-    private static func resample(path: [CGPoint], count: Int) -> [CGPoint] {
-        guard path.count >= 2, count >= 2 else { return path }
-        var cum: [CGFloat] = [0]
-        cum.reserveCapacity(path.count)
-        for i in 1..<path.count {
-            let d = hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
-            cum.append(cum.last! + d)
-        }
-        let total = cum.last ?? 0
-        guard total > 0.001 else { return Array(repeating: path[0], count: count) }
-        var out: [CGPoint] = []
-        out.reserveCapacity(count)
-        var seg = 0
-        for k in 0..<count {
-            let targetD = total * CGFloat(k) / CGFloat(count - 1)
-            while seg + 1 < cum.count - 1 && cum[seg + 1] < targetD { seg += 1 }
-            let d0 = cum[seg], d1 = cum[seg + 1]
-            let t = (d1 > d0) ? (targetD - d0) / (d1 - d0) : 0
-            let p0 = path[seg], p1 = path[seg + 1]
-            out.append(CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t))
-        }
-        return out
     }
 }

@@ -175,23 +175,26 @@ struct OPDKeyboardSettingsView: View {
 
             Section("输入与弹出行为") {
                 Toggle("按键敲击音效", isOn: $kbd.keySoundEnabled)
-                Toggle("QuickType 候选预测栏（英文）", isOn: $kbd.quickTypeEnabled)
-                Toggle("QuickPath 滑行输入（实验性）", isOn: $kbd.quickPathEnabled)
                 Toggle("动态相邻热区偏移（实验性）", isOn: $kbd.dynamicHitBiasEnabled)
                 Toggle("按键下滑输入角标符号", isOn: $kbd.keyFlickEnabled)
                 Toggle("长按按键选择变体字符", isOn: $kbd.longPressVariantsEnabled)
                 Toggle("按住空格滑动移动光标", isOn: $kbd.spaceCursorEnabled)
                 Toggle("滑到另一个字母上停住时换键", isOn: $kbd.slideToChangeKeyEnabled)
-                Text("按键在手指按下时输入，按住时按「系统设置」里的速度重复。打开上面任一触屏操作后，它涉及的键改为抬手时输入，按住不重复。")
+                Toggle("从删除键向左滑，一次删一个词", isOn: $kbd.backspaceSwipeEnabled)
+                Text("按键在手指按下时输入，按住时按「系统设置」里的速度重复。打开下滑符号、长按变体、空格移动光标或滑动换键后，它涉及的键改为抬手时输入，按住不重复。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("屏幕边缘呼出胶囊", isOn: $kbd.showEdgeCapsule)
-                Toggle("输入框自动弹出（设备控制权限）", isOn: $kbd.autoPopupEnabled)
+                Toggle("输入框自动弹出", isOn: $kbd.autoPopupEnabled)
                 Toggle("双击已聚焦输入框呼出键盘", isOn: $kbd.doubleTapToShowEnabled)
+                Toggle("键盘挡住输入框时移开窗口（需授权设备控制）", isOn: $kbd.windowAvoidanceEnabled)
+                Text("停靠和分离键盘会挡住屏幕底部。窗口向上移到输入框露出来为止，移不开时临时缩短，收起键盘后恢复原样。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("外接物理键盘时自动静默", isOn: $kbd.silenceOnExternalKeyboard)
 
                 HStack {
-                    Label(trusted ? "设备控制已授权 · 自动弹出就绪" : "自动弹出需开启「设备控制和数据访问」",
+                    Label(trusted ? "设备控制已授权，点输入框会自动弹出" : "未授权设备控制，键盘可手动呼出",
                           systemImage: trusted ? "checkmark.shield.fill" : "exclamationmark.shield")
                         .foregroundStyle(trusted ? .green : .orange)
                     Spacer()
@@ -201,6 +204,15 @@ struct OPDKeyboardSettingsView: View {
                             store.openAccessibilitySettings()
                         }
                     }
+                }
+                if !trusted {
+                    Toggle("不授权也自动弹出（实验性）", isOn: $kbd.textSessionSignalEnabled)
+                        .disabled(!OPDFocusHelperControl.isInstalled && !kbd.textSessionSignalEnabled)
+                    Text(OPDFocusHelperControl.isInstalled
+                         ? "由一个后台输入组件报告输入框何时开始和结束输入，不读取文字，也不改变当前输入法。部分应用可能不弹出；弹出不可靠时，请改用上面的授权。"
+                         : "需要的后台输入组件没有安装，它随独立键盘的安装包一起安装。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 

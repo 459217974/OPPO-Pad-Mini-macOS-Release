@@ -122,14 +122,20 @@ struct KeyboardHandoverTest {
         let status = OPDKeyboardStatus(
             isVisible: true, frames: [.init(CGRect(x: 6, y: 6, width: 660, height: 336))], isAccessibilityTrusted: false,
             presentationMode: 2, landscapeLayoutStyle: 1, themeMode: 0, showEdgeCapsule: true, autoPopupEnabled: false,
-            doubleTapToShowEnabled: true, silenceOnExternalKeyboard: true, keySoundEnabled: false, quickTypeEnabled: true,
-            quickPathEnabled: false, dynamicHitBiasEnabled: false, keyFlickEnabled: true,
+            doubleTapToShowEnabled: true, silenceOnExternalKeyboard: true, keySoundEnabled: false,
+            dynamicHitBiasEnabled: false, keyFlickEnabled: true,
             longPressVariantsEnabled: false, spaceCursorEnabled: true, slideToChangeKeyEnabled: true, customShortcuts: ["newtab"])
         check(OPDKeyboardStatus.decode(status.encoded()) == status, "status survives the trip")
         let older = status.encoded()?.replacingOccurrences(of: "\"slideToChangeKeyEnabled\":true,", with: "")
             .replacingOccurrences(of: ",\"slideToChangeKeyEnabled\":true", with: "")
         check(older != status.encoded() && OPDKeyboardStatus.decode(older)?.slideToChangeKeyEnabled == .some(nil),
               "a report without the slide setting is still read")
+        check(status.encoded()?.contains("\"quickTypeEnabled\":false") == true
+              && status.encoded()?.contains("\"quickPathEnabled\":false") == true,
+              "an OPDTouchControl that requires these two fields can read the report")
+        let without = status.encoded()?.replacingOccurrences(of: "\"quickTypeEnabled\":false,", with: "")
+            .replacingOccurrences(of: ",\"quickTypeEnabled\":false", with: "")
+        check(without != status.encoded() && OPDKeyboardStatus.decode(without) != nil, "a report without them is still read")
         check(OPDKeyboardStatus.decode(nil) == nil && OPDKeyboardStatus.decode("{\"isVisible\":true}") == nil, "bad status is dropped")
     }
 

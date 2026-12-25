@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Independent Dynamic Morphing Top Bar & Expanded Candidate Grid for OPD2515 Virtual Keyboard.
+// Shortcut bar above the keys of the OPD2515 virtual keyboard: 3-6 frequent items chosen for the focused
+// field (normal text, URL, email, search, terminal, password).
 //
-// Strictly decoupled from OPDMultiTouchKeyView's static Retina keyplane bitmap cache:
-// candidate updates redraw ONLY this 44 pt strip (0 keyplane rebuilds!).
-//
-// Modes:
-//   1. Composing Mode (Chinese IME / Rime active):
-//        [ preedit pill (tap to commit raw) ] | [ horizontally scrollable candidates, min >= 44pt ] | [ chevron.down ]
-//   2. Context-Pruned Idle/Typing Mode:
-//        3-6 high-frequency items tailored to Normal / URL / Email / Search / Terminal / Password.
+// It is separate from the static Retina keyplane bitmap of OPDMultiTouchKeyView, so redrawing it never
+// rebuilds the keys.
 
 import AppKit
 import CoreText
@@ -17,16 +12,11 @@ import QuartzCore
 @MainActor
 protocol OPDTopBarDelegate: AnyObject {
     func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect)
-    func topBarDidSelectCandidate(index: Int, generation: UInt64)
-    func topBarDidTapPreeditRaw()
-    func topBarDidToggleCandidateGrid()
-    func topBarDidRequestMoreCandidates()
 }
 
 @MainActor
 private final class OPDTopBarDirectTouchGR: NSGestureRecognizer {
     var onDown: ((NSPoint) -> Void)?
-    var onMove: ((NSPoint) -> Void)?
     var onUp: ((NSPoint, Bool) -> Void)?
 
     override init(target: Any?, action: Selector?) {
@@ -41,12 +31,6 @@ private final class OPDTopBarDirectTouchGR: NSGestureRecognizer {
         guard let v = view, let t = event.touches(matching: .began, in: v).first else { return }
         onDown?(t.location(in: v))
         if state == .possible { state = .began }
-    }
-
-    override func touchesMoved(with event: NSEvent) {
-        guard let v = view, let t = event.touches(matching: .moved, in: v).first else { return }
-        onMove?(t.location(in: v))
-        if state == .began || state == .changed { state = .changed }
     }
 
     override func touchesEnded(with event: NSEvent) {
@@ -75,8 +59,6 @@ final class OPDTopBarView: NSView {
                 symbolCache.removeAll(keepingCapacity: true)
                 ctLineCache.removeAll(keepingCapacity: true)
                 chipImageCache.removeAll(keepingCapacity: true)
-                lastExpandKey = ""
-                lastPreeditKey = ""
                 needsDisplay = true
             }
         }
@@ -86,65 +68,18 @@ final class OPDTopBarView: NSView {
             if oldValue != isFloating {
                 ctLineCache.removeAll(keepingCapacity: true)
                 chipImageCache.removeAll(keepingCapacity: true)
-                lastExpandKey = ""
-                lastPreeditKey = ""
                 rebuildItems()
-                layoutComposingStrip()
             }
         }
     }
-    var isChineseActive: Bool = false { didSet { if oldValue != isChineseActive { rebuildItems() } } }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
     var isLockScreen: Bool = false { didSet { if oldValue != isLockScreen { rebuildItems() } } }
-    var isGridExpanded: Bool = false { didSet { if oldValue != isGridExpanded { needsDisplay = true } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
-    var quickTypeCandidates: [String] = [] { didSet { if oldValue != quickTypeCandidates { rebuildItems() } } }
-
-    var candidateState: OPDCandidateSnapshot = .empty {
-        didSet {
-            guard oldValue != candidateState else { return }
-            let visualChanged =
-                oldValue.isComposing != candidateState.isComposing ||
-                oldValue.preedit != candidateState.preedit ||
-                oldValue.candidates != candidateState.candidates ||
-                oldValue.highlightedIndex != candidateState.highlightedIndex ||
-                oldValue.page != candidateState.page ||
-                oldValue.isLastPage != candidateState.isLastPage
-            guard visualChanged else { return }
-            let changedList = oldValue.candidates != candidateState.candidates || oldValue.isComposing != candidateState.isComposing
-            if changedList {
-                lastCandidateRefreshTime = CACurrentMediaTime()
-            }
-            if !candidateState.isComposing || candidateState.page == 0 {
-                scrollOffsetX = 0
-            }
-            let layoutChanged =
-                oldValue.isComposing != candidateState.isComposing ||
-                oldValue.preedit != candidateState.preedit ||
-                oldValue.candidates != candidateState.candidates ||
-                oldValue.page != candidateState.page
-            if layoutChanged {
-                layoutComposingStrip()
-            }
-            if window != nil && !isHidden {
-                syncSublayers()
-            } else {
-                needsDisplay = true
-            }
-        }
-    }
 
     // Read-only telemetry for Gate C performance & cache regression assertions
     private(set) var symbolCacheMissCount: Int = 0
-    private(set) var textMeasureMissCount: Int = 0
-    private(set) var layoutComposingCount: Int = 0
     private(set) var drawCount: Int = 0
 
-    private struct TextMetrics {
-        let width: CGFloat
-        let ascent: CGFloat
-        let descent: CGFloat
-    }
     private struct CachedCTLine {
         let line: CTLine
         let width: CGFloat
@@ -155,22 +90,10 @@ final class OPDTopBarView: NSView {
         let item: OPDTopBarItem
         let frame: NSRect
     }
-    private struct LaidOutCandidate {
-        let index: Int
-        let text: String
-        let frame: NSRect // in unscrolled content coords inside candidateClipRect
-    }
 
     private var laidOutItems: [LaidOutItem] = []
-    private var preeditRect: NSRect = .zero
-    private var expandRect: NSRect = .zero
-    private var candidateClipRect: NSRect = .zero
-    private var laidOutCandidates: [LaidOutCandidate] = []
-    private var candidateContentWidth: CGFloat = 0
-    private var scrollOffsetX: CGFloat = 0
 
-    // Bounded caches: eliminate repeated CoreText measurement, chip rasterization & SF Symbol tinting
-    private var textMetricsCache: [String: TextMetrics] = [:]
+    // Bounded caches: eliminate repeated CoreText layout, chip rasterization & SF Symbol tinting
     private var ctLineCache: [String: CachedCTLine] = [:]
     private var symbolCache: [String: NSImage] = [:]
     private var chipImageCache: [String: CGImage] = [:]
@@ -195,34 +118,6 @@ final class OPDTopBarView: NSView {
         l.actions = noImplicitActions
         return l
     }()
-    private let preeditLayer: CALayer = {
-        let l = CALayer()
-        l.actions = noImplicitActions
-        l.contentsGravity = .resize
-        l.isHidden = true
-        return l
-    }()
-    private let expandLayer: CALayer = {
-        let l = CALayer()
-        l.actions = noImplicitActions
-        l.contentsGravity = .resize
-        l.isHidden = true
-        return l
-    }()
-    private let candidateClipLayer: CALayer = {
-        let l = CALayer()
-        l.actions = noImplicitActions
-        l.masksToBounds = true
-        l.isHidden = true
-        return l
-    }()
-    private let candidateChipLayers: [CALayer] = (0..<20).map { _ in
-        let l = CALayer()
-        l.actions = noImplicitActions
-        l.contentsGravity = .resize
-        l.isHidden = true
-        return l
-    }
     private let contextItemLayers: [CALayer] = (0..<12).map { _ in
         let l = CALayer()
         l.actions = noImplicitActions
@@ -230,22 +125,13 @@ final class OPDTopBarView: NSView {
         l.isHidden = true
         return l
     }
-    private var activeCandLayerCount: Int = 0
     private var activeItemLayerCount: Int = 0
-    private var lastExpandKey: String = ""
-    private var lastPreeditKey: String = ""
 
     private func ensureSublayersAttached() {
         guard let root = layer else { return }
         if dividerLayer.superlayer !== root {
             root.actions = Self.noImplicitActions
             root.addSublayer(dividerLayer)
-            root.addSublayer(preeditLayer)
-            root.addSublayer(candidateClipLayer)
-            for cl in candidateChipLayers {
-                candidateClipLayer.addSublayer(cl)
-            }
-            root.addSublayer(expandLayer)
             for il in contextItemLayers {
                 root.addSublayer(il)
             }
@@ -253,12 +139,6 @@ final class OPDTopBarView: NSView {
     }
 
     // Cached fonts (zero per-frame NSFont allocation)
-    private static let fontPreeditDocked   = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-    private static let fontPreeditFloating = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
-    private static let fontCandRegDocked   = NSFont.systemFont(ofSize: 17.5, weight: .regular)
-    private static let fontCandRegFloating = NSFont.systemFont(ofSize: 15.5, weight: .regular)
-    private static let fontCandBoldDocked  = NSFont.systemFont(ofSize: 17.5, weight: .semibold)
-    private static let fontCandBoldFloat   = NSFont.systemFont(ofSize: 15.5, weight: .semibold)
     private static let fontItemDocked      = NSFont.systemFont(ofSize: 13.0, weight: .medium)
     private static let fontItemFloating    = NSFont.systemFont(ofSize: 12.0, weight: .medium)
 
@@ -266,25 +146,8 @@ final class OPDTopBarView: NSView {
         laidOutItems.map { ($0.item.id, $0.item.label, $0.frame) }
     }
 
-    func debugCandidateSnapshots() -> [(index: Int, text: String, frame: NSRect)] {
-        laidOutCandidates.map { c in
-            let r = NSRect(x: candidateClipRect.minX + c.frame.minX - scrollOffsetX,
-                           y: c.frame.minY,
-                           width: c.frame.width,
-                           height: c.frame.height)
-            return (c.index, c.text, r)
-        }
-    }
-
     private var pressedID: String?
-    private var pressedCandidateIdx: Int?
-    private var pressedPreedit: Bool = false
-    private var pressedExpand: Bool = false
-    private var isDraggingCandidates: Bool = false
-    private var dragStartPt: NSPoint = .zero
-    private var dragLastX: CGFloat = 0
     private var lastDirectTouchTime: CFTimeInterval = 0
-    private var lastCandidateRefreshTime: CFTimeInterval = 0
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -305,10 +168,6 @@ final class OPDTopBarView: NSView {
             self?.lastDirectTouchTime = CACurrentMediaTime()
             self?.handlePointerDown(at: pt)
         }
-        gr.onMove = { [weak self] pt in
-            self?.lastDirectTouchTime = CACurrentMediaTime()
-            self?.handlePointerMove(to: pt)
-        }
         gr.onUp = { [weak self] pt, cancelled in
             self?.lastDirectTouchTime = CACurrentMediaTime()
             self?.handlePointerUp(at: pt, cancelled: cancelled)
@@ -321,14 +180,11 @@ final class OPDTopBarView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildItems()
-        layoutComposingStrip()
     }
 
     func rebuildItems() {
         let specs = isLockScreen ? OPDKeyboardLayoutBuilder.lockScreenTopBarItems() : OPDKeyboardLayoutBuilder.topBarItems(
             context: contextKind,
-            isChinese: isChineseActive,
-            quickTypeCandidates: quickTypeCandidates,
             compact: isFloating,
             highlightUndo: highlightUndo
         )
@@ -356,65 +212,11 @@ final class OPDTopBarView: NSView {
         needsDisplay = true
     }
 
-    private func layoutComposingStrip() {
-        layoutComposingCount &+= 1
-        guard candidateState.isComposing, bounds.width > 40 else {
-            preeditRect = .zero
-            expandRect = .zero
-            candidateClipRect = .zero
-            laidOutCandidates.removeAll(keepingCapacity: true)
-            candidateContentWidth = 0
-            return
-        }
-        let padX: CGFloat = isFloating ? 7 : 10
-        let gap: CGFloat = 6
-        let h = max(26, bounds.height - 6)
-        let y = round((bounds.height - h) * 0.5)
-
-        // Left: preedit anchor pill (uses cached CoreText metrics, shared with draw)
-        let preFont = isFloating ? Self.fontPreeditFloating : Self.fontPreeditDocked
-        let preTag = isFloating ? "pf" : "pd"
-        let preText = candidateState.preedit.isEmpty ? "…" : candidateState.preedit
-        let preTextW = cachedTextMetrics(preText, font: preFont, fontTag: preTag).width
-        let maxPreW = min(bounds.width * 0.30, isFloating ? 96 : 168)
-        let preW = round(min(max(preTextW + 18, 44), maxPreW))
-        preeditRect = NSRect(x: padX, y: y, width: preW, height: h)
-
-        // Right: expand chevron button (min 44 pt)
-        let expW: CGFloat = 44
-        expandRect = NSRect(x: bounds.width - padX - expW, y: y, width: expW, height: h)
-
-        // Center: scrollable candidate strip
-        let clipX = preeditRect.maxX + gap
-        let clipW = max(44, expandRect.minX - gap - clipX)
-        candidateClipRect = NSRect(x: clipX, y: y, width: clipW, height: h)
-
-        let candFont = isFloating ? Self.fontCandRegFloating : Self.fontCandRegDocked
-        let candTag = isFloating ? "crf" : "crd"
-        let minChipW: CGFloat = 44.0 // HI spec: even single-char candidates have >= 44 pt tap width!
-        laidOutCandidates.removeAll(keepingCapacity: true)
-        var cx: CGFloat = 0
-        for (idx, word) in candidateState.candidates.enumerated() {
-            let tw = cachedTextMetrics(word, font: candFont, fontTag: candTag).width
-            let cw = round(max(minChipW, tw + 20))
-            laidOutCandidates.append(LaidOutCandidate(index: idx, text: word, frame: NSRect(x: cx, y: 0, width: cw, height: h)))
-            cx += cw + 4
-        }
-        candidateContentWidth = max(0, cx - 4)
-        let maxScroll = max(0, candidateContentWidth - candidateClipRect.width)
-        scrollOffsetX = min(max(scrollOffsetX, 0), maxScroll)
-    }
-
     // MARK: - Pointer Handling (Direct Touch + Mouse Fallback)
 
     override func mouseDown(with event: NSEvent) {
         if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
         handlePointerDown(at: convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
-        handlePointerMove(to: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -423,90 +225,21 @@ final class OPDTopBarView: NSView {
     }
 
     private func handlePointerDown(at pt: NSPoint) {
-        dragStartPt = pt
-        dragLastX = pt.x
-        isDraggingCandidates = false
-        let oldID = pressedID
-        let oldCand = pressedCandidateIdx
-        let oldPre = pressedPreedit
-        let oldExp = pressedExpand
-        pressedID = nil
-        pressedCandidateIdx = nil
-        pressedPreedit = false
-        pressedExpand = false
-
-        if candidateState.isComposing {
-            if preeditRect.contains(pt) {
-                pressedPreedit = true
-            } else if expandRect.contains(pt) {
-                pressedExpand = true
-            } else if candidateClipRect.contains(pt) {
-                let localX = pt.x - candidateClipRect.minX + scrollOffsetX
-                if let hit = laidOutCandidates.first(where: { localX >= $0.frame.minX && localX <= $0.frame.maxX }) {
-                    pressedCandidateIdx = hit.index
-                }
-            }
-        } else {
-            if let hit = laidOutItems.first(where: { $0.frame.contains(pt) }) {
-                pressedID = hit.item.id
-            }
-        }
-        if pressedID != oldID || pressedCandidateIdx != oldCand || pressedPreedit != oldPre || pressedExpand != oldExp {
-            needsDisplay = true
-        }
-    }
-
-    private func handlePointerMove(to pt: NSPoint) {
-        guard candidateState.isComposing, candidateClipRect.insetBy(dx: 0, dy: -8).contains(dragStartPt) else { return }
-        let dx = pt.x - dragLastX
-        dragLastX = pt.x
-        if !isDraggingCandidates && abs(pt.x - dragStartPt.x) > 8.0 {
-            isDraggingCandidates = true
-            pressedCandidateIdx = nil
-        }
-        if isDraggingCandidates {
-            let maxScroll = max(0, candidateContentWidth - candidateClipRect.width)
-            scrollOffsetX = min(max(scrollOffsetX - dx, 0), maxScroll)
-            if scrollOffsetX >= maxScroll - 24 && !candidateState.isLastPage {
-                delegate?.topBarDidRequestMoreCandidates()
-            }
+        let hit = laidOutItems.first(where: { $0.frame.contains(pt) })?.item.id
+        if pressedID != hit {
+            pressedID = hit
             needsDisplay = true
         }
     }
 
     private func handlePointerUp(at pt: NSPoint, cancelled: Bool) {
-        let hadPressed = (pressedID != nil || pressedCandidateIdx != nil || pressedPreedit || pressedExpand)
-        defer {
-            pressedID = nil
-            pressedCandidateIdx = nil
-            pressedPreedit = false
-            pressedExpand = false
-            isDraggingCandidates = false
-            if hadPressed {
-                needsDisplay = true
-            }
-        }
-        guard !cancelled else { return }
-
-        if candidateState.isComposing {
-            if pressedPreedit && preeditRect.contains(pt) {
-                delegate?.topBarDidTapPreeditRaw()
-                return
-            }
-            if pressedExpand && expandRect.contains(pt) {
-                delegate?.topBarDidToggleCandidateGrid()
-                return
-            }
-            if !isDraggingCandidates, let idx = pressedCandidateIdx, candidateClipRect.contains(pt) {
-                // Brief 70 ms accidental-tap guard right after candidate list refreshed while finger wasn't down
-                let sinceRefresh = CACurrentMediaTime() - lastCandidateRefreshTime
-                guard sinceRefresh >= 0.070 || idx == 0 else { return }
-                delegate?.topBarDidSelectCandidate(index: idx, generation: candidateState.generation)
-            }
-        } else if let pid = pressedID, let hit = laidOutItems.first(where: { $0.item.id == pid && $0.frame.insetBy(dx: -4, dy: -4).contains(pt) }) {
-            let screenRect = window.map { $0.convertToScreen(convert(hit.frame, to: nil)) } ?? hit.frame
-            delegate?.topBarDidTriggerAction(hit.item.action, anchorRectInScreen: screenRect)
-        }
+        guard let pid = pressedID else { return }
+        pressedID = nil
+        needsDisplay = true
+        guard !cancelled,
+              let hit = laidOutItems.first(where: { $0.item.id == pid && $0.frame.insetBy(dx: -4, dy: -4).contains(pt) }) else { return }
+        let screenRect = window.map { $0.convertToScreen(convert(hit.frame, to: nil)) } ?? hit.frame
+        delegate?.topBarDidTriggerAction(hit.item.action, anchorRectInScreen: screenRect)
     }
 
     // MARK: - Pure Sublayer Rendering (Per-Chip Native BGRA8 Cache, Zero 1 MB Full-Bar Upload!)
@@ -530,152 +263,7 @@ final class OPDTopBarView: NSView {
         dividerLayer.frame = CGRect(x: 10, y: bounds.height - 1.0, width: max(0, bounds.width - 20), height: 0.75)
         dividerLayer.backgroundColor = isDarkAppearance ? CGColor(gray: 1.0, alpha: 0.12) : CGColor(gray: 0.0, alpha: 0.08)
 
-        if candidateState.isComposing {
-            hideAllContextItemLayers()
-            syncComposingSublayers(pal: pal, scale: scale)
-        } else {
-            hideComposingSublayers()
-            syncContextItemSublayers(pal: pal, scale: scale)
-        }
-    }
-
-    private func hideComposingSublayers() {
-        if !preeditLayer.isHidden { preeditLayer.isHidden = true }
-        if !expandLayer.isHidden { expandLayer.isHidden = true }
-        if !candidateClipLayer.isHidden { candidateClipLayer.isHidden = true }
-        if activeCandLayerCount > 0 {
-            for i in 0..<activeCandLayerCount {
-                candidateChipLayers[i].isHidden = true
-            }
-            activeCandLayerCount = 0
-        }
-    }
-
-    private func hideAllContextItemLayers() {
-        if activeItemLayerCount > 0 {
-            for i in 0..<activeItemLayerCount {
-                contextItemLayers[i].isHidden = true
-            }
-            activeItemLayerCount = 0
-        }
-    }
-
-    private func syncComposingSublayers(pal: OPDKeyboardPalette, scale: CGFloat) {
-        let scaleTag = Int((scale * 10).rounded())
-
-        // 1. Preedit pill (tiny ~70x38 pt native BGRA8 chip, cached by key)
-        if preeditRect.width > 1 && preeditRect.height > 1 {
-            let preBg = pressedPreedit ? pal.accentKeyBg : pal.functionKeyBg
-            let preFg = pressedPreedit ? pal.accentFg : pal.primaryFg
-            let preFont = isFloating ? Self.fontPreeditFloating : Self.fontPreeditDocked
-            let preTag = isFloating ? "pf" : "pd"
-            let preKey = "pre|\(candidateState.preedit)|\(pressedPreedit ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(preeditRect.width))x\(Int(preeditRect.height))@\(scaleTag)"
-            preeditLayer.frame = preeditRect
-            preeditLayer.contentsScale = scale
-            if preKey != lastPreeditKey || preeditLayer.contents == nil {
-                lastPreeditKey = preKey
-                preeditLayer.contents = cachedTextChipImage(
-                    cacheKey: preKey,
-                    size: preeditRect.size,
-                    bg: preBg,
-                    text: candidateState.preedit,
-                    insetX: 6,
-                    font: preFont,
-                    fontTag: preTag,
-                    fg: preFg,
-                    truncate: true,
-                    scale: scale
-                )
-            }
-            if preeditLayer.isHidden { preeditLayer.isHidden = false }
-        } else if !preeditLayer.isHidden {
-            preeditLayer.isHidden = true
-        }
-
-        // 2. Scrollable visible candidate chips (only visible chips, each ~50x38 pt cached by word+state!)
-        candidateClipLayer.frame = candidateClipRect
-        if candidateClipLayer.isHidden { candidateClipLayer.isHidden = false }
-
-        let candFont = isFloating ? Self.fontCandRegFloating : Self.fontCandRegDocked
-        let candTag = isFloating ? "crf" : "crd"
-        let boldFont = isFloating ? Self.fontCandBoldFloat : Self.fontCandBoldDocked
-        let boldTag = isFloating ? "cbf" : "cbd"
-        let topHighlightAlpha: CGFloat = isDarkAppearance ? 0.65 : 0.90
-        let topHighlightBg = OPDRGBA(
-            pal.standardKeyBg.r,
-            pal.standardKeyBg.g,
-            pal.standardKeyBg.b,
-            pal.standardKeyBg.a * topHighlightAlpha
-        )
-
-        var slot = 0
-        for c in laidOutCandidates {
-            let localX = c.frame.minX - scrollOffsetX
-            if localX + c.frame.width < 0 || localX > candidateClipRect.width { continue }
-            guard slot < candidateChipLayers.count else { break }
-
-            let isSel = (c.index == pressedCandidateIdx)
-            let isTop = (c.index == candidateState.highlightedIndex)
-            let stateTag = isSel ? 2 : (isTop ? 1 : 0)
-            let chipKey = "c|\(c.text)|\(stateTag)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(c.frame.width))x\(Int(c.frame.height))@\(scaleTag)"
-            let bg: OPDRGBA? = isSel ? pal.accentKeyBg : (isTop ? topHighlightBg : nil)
-            let fg: OPDRGBA = isSel ? pal.accentFg : pal.primaryFg
-            let img = cachedTextChipImage(
-                cacheKey: chipKey,
-                size: c.frame.size,
-                bg: bg,
-                text: c.text,
-                insetX: 0,
-                font: isTop ? boldFont : candFont,
-                fontTag: isTop ? boldTag : candTag,
-                fg: fg,
-                truncate: false,
-                scale: scale
-            )
-
-            let cl = candidateChipLayers[slot]
-            cl.frame = CGRect(x: localX, y: 0, width: c.frame.width, height: c.frame.height)
-            cl.contentsScale = scale
-            if (cl.contents as AnyObject?) !== (img as AnyObject?) {
-                cl.contents = img
-            }
-            if cl.isHidden { cl.isHidden = false }
-            slot += 1
-        }
-        if slot < activeCandLayerCount {
-            for i in slot..<activeCandLayerCount {
-                candidateChipLayers[i].isHidden = true
-            }
-        }
-        activeCandLayerCount = slot
-
-        // 3. Expand chevron button (44x38 pt, cached once — 0 re-uploads during typing!)
-        if expandRect.width > 1 && expandRect.height > 1 {
-            let expBg = (pressedExpand || isGridExpanded) ? pal.accentKeyBg : pal.functionKeyBg
-            let expFg = (pressedExpand || isGridExpanded) ? pal.accentFg : pal.primaryFg
-            let sym = isGridExpanded ? "chevron.up" : "chevron.down"
-            let expKey = "exp|\(sym)|\(pressedExpand ? 1 : 0)|\(isGridExpanded ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isFloating ? 1 : 0)|\(Int(expandRect.width))x\(Int(expandRect.height))@\(scaleTag)"
-            expandLayer.frame = expandRect
-            expandLayer.contentsScale = scale
-            if expKey != lastExpandKey || expandLayer.contents == nil {
-                lastExpandKey = expKey
-                expandLayer.contents = cachedSymbolChipImage(
-                    cacheKey: expKey,
-                    size: expandRect.size,
-                    bg: expBg,
-                    symbol: sym,
-                    symSize: 13.5,
-                    label: nil,
-                    font: Self.fontItemDocked,
-                    fontTag: "id",
-                    fg: expFg,
-                    scale: scale
-                )
-            }
-            if expandLayer.isHidden { expandLayer.isHidden = false }
-        } else if !expandLayer.isHidden {
-            expandLayer.isHidden = true
-        }
+        syncContextItemSublayers(pal: pal, scale: scale)
     }
 
     private func syncContextItemSublayers(pal: OPDKeyboardPalette, scale: CGFloat) {
@@ -694,10 +282,6 @@ final class OPDTopBarView: NSView {
                 bg = isPressed ? pal.accentKeyPressedBg : pal.accentKeyBg
                 fg = pal.accentFg
                 bgTag = isPressed ? 3 : 2
-            } else if case .quickType = lo.item.action {
-                bg = pal.standardKeyBg
-                fg = pal.primaryFg
-                bgTag = 1
             } else {
                 bg = pal.shortcutKeyBg
                 fg = pal.primaryFg
@@ -848,24 +432,6 @@ final class OPDTopBarView: NSView {
         "\(Int((c.r * 255).rounded())),\(Int((c.g * 255).rounded())),\(Int((c.b * 255).rounded())),\(Int((c.a * 255).rounded()))"
     }
 
-    private func cachedTextMetrics(_ text: String, font: NSFont, fontTag: String) -> TextMetrics {
-        let key = "\(fontTag)|\(text)"
-        if let hit = textMetricsCache[key] { return hit }
-        textMeasureMissCount &+= 1
-        let attr = NSAttributedString(string: text, attributes: [.font: font])
-        let line = CTLineCreateWithAttributedString(attr)
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-        let m = TextMetrics(width: width, ascent: ascent, descent: descent)
-        if textMetricsCache.count >= 512 {
-            textMetricsCache.removeAll(keepingCapacity: true)
-        }
-        textMetricsCache[key] = m
-        return m
-    }
-
     private func cachedCTLine(_ text: String, font: NSFont, fontTag: String, color: OPDRGBA) -> CachedCTLine {
         let key = "\(fontTag)|\(colorKey(color))|\(text)"
         if let hit = ctLineCache[key] { return hit }
@@ -880,12 +446,6 @@ final class OPDTopBarView: NSView {
             ctLineCache.removeAll(keepingCapacity: true)
         }
         ctLineCache[key] = cl
-        // Also populate width cache so subsequent layout passes hit without re-measuring
-        let mKey = "\(fontTag)|\(text)"
-        if textMetricsCache[mKey] == nil {
-            if textMetricsCache.count >= 512 { textMetricsCache.removeAll(keepingCapacity: true) }
-            textMetricsCache[mKey] = TextMetrics(width: width, ascent: ascent, descent: descent)
-        }
         return cl
     }
 
@@ -953,182 +513,5 @@ final class OPDTopBarView: NSView {
 
     private func cgColor(_ c: OPDRGBA) -> CGColor {
         CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
-    }
-}
-
-// MARK: - Expanded Multi-Line Candidate Grid Overlay (replaces keyplane when chevron tapped)
-
-@MainActor
-final class OPDCandidateGridView: NSView {
-    weak var delegate: OPDTopBarDelegate?
-    var isDarkAppearance: Bool = true { didSet { needsDisplay = true } }
-    var isFloating: Bool = false { didSet { rebuildGrid() } }
-    var candidateState: OPDCandidateSnapshot = .empty {
-        didSet {
-            if oldValue.page != candidateState.page && candidateState.page == 0 {
-                scrollOffsetY = 0
-            }
-            rebuildGrid()
-        }
-    }
-
-    private struct GridCell {
-        let index: Int
-        let text: String
-        let frame: NSRect
-    }
-    private var cells: [GridCell] = []
-    private var contentHeight: CGFloat = 0
-    private var scrollOffsetY: CGFloat = 0
-    private var pressedIdx: Int?
-    private var isDragging: Bool = false
-    private var dragStartPt: NSPoint = .zero
-    private var dragLastY: CGFloat = 0
-    private var lastDirectTouchTime: CFTimeInterval = 0
-
-    override var isFlipped: Bool { true }
-    override var isOpaque: Bool { false }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override var acceptsFirstResponder: Bool { false }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.clear.cgColor
-        allowedTouchTypes = [.direct]
-
-        let gr = OPDTopBarDirectTouchGR()
-        gr.onDown = { [weak self] pt in
-            self?.lastDirectTouchTime = CACurrentMediaTime()
-            self?.handleDown(pt)
-        }
-        gr.onMove = { [weak self] pt in
-            self?.lastDirectTouchTime = CACurrentMediaTime()
-            self?.handleMove(pt)
-        }
-        gr.onUp = { [weak self] pt, c in
-            self?.lastDirectTouchTime = CACurrentMediaTime()
-            self?.handleUp(pt, cancelled: c)
-        }
-        addGestureRecognizer(gr)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        rebuildGrid()
-    }
-
-    private func rebuildGrid() {
-        cells.removeAll(keepingCapacity: true)
-        guard bounds.width > 40 else { return }
-        let pad: CGFloat = 10
-        let gap: CGFloat = 6
-        let rowH: CGFloat = isFloating ? 40 : 46
-        let cols = max(4, Int(floor((bounds.width - pad * 2 + gap) / (isFloating ? 62 : 76))))
-        let cellW = floor((bounds.width - pad * 2 - gap * CGFloat(cols - 1)) / CGFloat(cols))
-
-        var x = pad
-        var y = pad
-        var col = 0
-        for (idx, word) in candidateState.candidates.enumerated() {
-            let span = word.count >= 4 ? min(cols, 2) : 1
-            if col + span > cols {
-                col = 0
-                x = pad
-                y += rowH + gap
-            }
-            let w = cellW * CGFloat(span) + gap * CGFloat(span - 1)
-            cells.append(GridCell(index: idx, text: word, frame: NSRect(x: x, y: y, width: w, height: rowH)))
-            col += span
-            x += w + gap
-        }
-        contentHeight = cells.isEmpty ? 0 : (y + rowH + pad)
-        scrollOffsetY = min(max(scrollOffsetY, 0), max(0, contentHeight - bounds.height))
-        needsDisplay = true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
-        handleDown(convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
-        handleMove(convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
-        handleUp(convert(event.locationInWindow, from: nil), cancelled: false)
-    }
-
-    private func handleDown(_ pt: NSPoint) {
-        dragStartPt = pt
-        dragLastY = pt.y
-        isDragging = false
-        let cp = NSPoint(x: pt.x, y: pt.y + scrollOffsetY)
-        pressedIdx = cells.first(where: { $0.frame.contains(cp) })?.index
-        needsDisplay = true
-    }
-
-    private func handleMove(_ pt: NSPoint) {
-        let dy = pt.y - dragLastY
-        dragLastY = pt.y
-        if !isDragging && abs(pt.y - dragStartPt.y) > 8.0 {
-            isDragging = true
-            pressedIdx = nil
-        }
-        if isDragging {
-            let maxS = max(0, contentHeight - bounds.height)
-            scrollOffsetY = min(max(scrollOffsetY - dy, 0), maxS)
-            if scrollOffsetY >= maxS - 20 && !candidateState.isLastPage {
-                delegate?.topBarDidRequestMoreCandidates()
-            }
-            needsDisplay = true
-        }
-    }
-
-    private func handleUp(_ pt: NSPoint, cancelled: Bool) {
-        defer {
-            pressedIdx = nil
-            isDragging = false
-            needsDisplay = true
-        }
-        guard !cancelled, !isDragging, let idx = pressedIdx else { return }
-        let cp = NSPoint(x: pt.x, y: pt.y + scrollOffsetY)
-        if cells.first(where: { $0.index == idx && $0.frame.contains(cp) }) != nil {
-            delegate?.topBarDidSelectCandidate(index: idx, generation: candidateState.generation)
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isFloating)
-        ctx.saveGState()
-        ctx.clip(to: bounds)
-        let font = NSFont.systemFont(ofSize: isFloating ? 16 : 18.5, weight: .regular)
-        let p = NSMutableParagraphStyle()
-        p.alignment = .center
-        p.lineBreakMode = .byTruncatingTail
-        for c in cells {
-            let r = c.frame.offsetBy(dx: 0, dy: -scrollOffsetY)
-            if r.maxY < 0 || r.minY > bounds.height { continue }
-            let isSel = (c.index == pressedIdx)
-            let bg = isSel ? pal.accentKeyBg : pal.standardKeyBg
-            let fg = isSel ? pal.accentFg : pal.primaryFg
-            NSColor(srgbRed: bg.r, green: bg.g, blue: bg.b, alpha: bg.a).setFill()
-            NSBezierPath(roundedRect: r, xRadius: 9, yRadius: 9).fill()
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: NSColor(srgbRed: fg.r, green: fg.g, blue: fg.b, alpha: fg.a),
-                .paragraphStyle: p,
-            ]
-            let sz = (c.text as NSString).size(withAttributes: attrs)
-            let dr = NSRect(x: r.minX + 4, y: round(r.midY - sz.height * 0.5), width: r.width - 8, height: ceil(sz.height))
-            (c.text as NSString).draw(in: dr, withAttributes: attrs)
-        }
-        ctx.restoreGState()
     }
 }

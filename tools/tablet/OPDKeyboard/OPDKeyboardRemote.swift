@@ -81,15 +81,20 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var doubleTapToShowEnabled: Bool
     var silenceOnExternalKeyboard: Bool
     var keySoundEnabled: Bool
-    var quickTypeEnabled: Bool
-    var quickPathEnabled: Bool
     var dynamicHitBiasEnabled: Bool
     var keyFlickEnabled: Bool
     var longPressVariantsEnabled: Bool
     var spaceCursorEnabled: Bool
-    /// Missing in the reports of a keyboard that has no such setting.
+    /// The optional settings are missing in the reports of a keyboard that does not have them.
     var slideToChangeKeyEnabled: Bool?
+    var backspaceSwipeEnabled: Bool?
+    var textSessionSignalEnabled: Bool?
+    var windowAvoidanceEnabled: Bool?
     var customShortcuts: [String]
+    /// This keyboard has neither feature. An OPDTouchControl that has the two switches rejects a report
+    /// without them, and the two apps are installed separately.
+    var quickTypeEnabled: Bool? = false
+    var quickPathEnabled: Bool? = false
 
     func encoded() -> String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }

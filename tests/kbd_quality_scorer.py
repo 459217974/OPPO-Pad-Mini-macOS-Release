@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Offline L1 Host-Side Virtual Keyboard Verification Suite (PASS / FAIL).
-Runs real-source Swift engine tests, real AppKit offscreen render/layout/IPC tests,
+Runs real-source Swift engine tests, real AppKit offscreen render/layout tests,
 real librime + rime-ice (雾凇拼音) tests, and static/packaging audits.
 
 NOTE: Strictly offline L1 only — does NOT emit subjective 0-10 scores (per AGENTS.md).
@@ -54,16 +54,16 @@ def main():
         else:
             eng_out = (r_comp.stdout + r_comp.stderr).strip()
 
-        # 2. Real AppKit Offscreen Render + Layout + TopBar + IPC Test (D5, D6, D8 render, D9 IPC)
+        # 2. Real AppKit Offscreen Render + Layout + TopBar Test (D5, D6, D8 render)
         sdk = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], check=True).stdout.strip()
         ui_bin = td / "kbd_ui_render_test"
         r_ucomp = run([
             "swiftc", "-O", "-parse-as-library",
             "-target", "arm64-apple-macos26.0", "-sdk", sdk,
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
-            str(KBD_DIR / "OPDKeyboardIPC.swift"),
+            str(KBD_DIR / "OPDKeyboardHID.swift"),
             str(KBD_DIR / "OPDKeyboardLayout.swift"),
-            str(KBD_DIR / "OPDQuickTypeEngine.swift"),
+            str(KBD_DIR / "OPDKeySoundEngine.swift"),
             str(KBD_DIR / "OPDTopBarView.swift"),
             str(KBD_DIR / "OPDMultiTouchKeyView.swift"),
             str(RELEASE_ROOT / "tests/kbd_ui_render_test.swift"),
@@ -114,12 +114,11 @@ def main():
     # 4. Static audits & anti-regression checks (docs/36 K5.2)
     mt_src = (KBD_DIR / "OPDMultiTouchKeyView.swift").read_text()
     panel_src = (KBD_DIR / "OPDKeyboardPanel.swift").read_text()
-    qt_src = (KBD_DIR / "OPDQuickTypeEngine.swift").read_text()
+    snd_src = (KBD_DIR / "OPDKeySoundEngine.swift").read_text()
     tb_src = (KBD_DIR / "OPDTopBarView.swift").read_text()
     uses_sm = "OPDKeyStrokeStateMachine" in mt_src and "stateMachine.handleTouchDown" in mt_src
     uses_composer = "OPDHidStateComposer" in mt_src and "hidComposer.beginPulse" in mt_src
-    no_flick_bs = "enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)" not in mt_src.split("case .emitDoubleSpacePeriod")[0]
-    serial_replace = "isLast = (i == n - 1)" in mt_src
+    no_flick_bs = "enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace)" not in mt_src
     non_activating = "canBecomeKey: Bool { false }" in panel_src and "canBecomeMain: Bool { false }" in panel_src
 
     # RC1 anti-regression: show() must NEVER synchronously call resumeAudio()/AVAudioEngine.start()
@@ -137,9 +136,9 @@ def main():
         order_pos > 0
         and (resume_pos == -1 or resume_pos > order_pos)
         and "AVAudioEngine" not in show_body
-        and "OPDKeySoundAudioCore" in qt_src
-        and "DispatchQueue(label:" in qt_src
-        and "nextRetryMonotonic" in qt_src
+        and "OPDKeySoundAudioCore" in snd_src
+        and "DispatchQueue(label:" in snd_src
+        and "nextRetryMonotonic" in snd_src
     )
 
     # RC2/RC3 anti-regression: no full-width keyboard .glassEffect, GPU callout layer (no NSShadow / per-tap setFrameOrigin),
@@ -163,7 +162,7 @@ def main():
     topbar_cache_ok = (
         "CTLineDraw(" in tb_src
         and "symbolCache" in tb_src
-        and "textMetricsCache" in tb_src
+        and "ctLineCache" in tb_src
     )
 
     # Check OPDInputMethod.app has ZERO /opt/homebrew or /usr/local links
@@ -188,7 +187,7 @@ def main():
             "pass": bool(eng_ok),
             "note": "Swift engine tests (rollover, HID composer, ZH guards, gestures, avoidance)" if eng_ok else eng_out,
         },
-        "L1_UI_Render_Layout_IPC": {
+        "L1_UI_Render_Layout": {
             "pass": bool(ui_ok),
             "note": ui_out,
         },
@@ -199,13 +198,13 @@ def main():
         },
         "L1_Static_Architecture": {
             "pass": bool(
-                uses_sm and uses_composer and no_flick_bs and serial_replace and non_activating
+                uses_sm and uses_composer and no_flick_bs and non_activating
                 and audio_non_blocking and no_fullwidth_glass and gpu_callout_ok
                 and calayer_keys_ok and gesture_overlay_ok and topbar_cache_ok
             ),
             "note": (
                 f"uses_sm={uses_sm} uses_composer={uses_composer} no_flick_bs={no_flick_bs} "
-                f"serial_replace={serial_replace} non_activating={non_activating} "
+                f"non_activating={non_activating} "
                 f"audio_non_blocking={audio_non_blocking} no_fullwidth_glass={no_fullwidth_glass} "
                 f"gpu_callout_ok={gpu_callout_ok} calayer_keys_ok={calayer_keys_ok} "
                 f"gesture_overlay_ok={gesture_overlay_ok} topbar_cache_ok={topbar_cache_ok}"

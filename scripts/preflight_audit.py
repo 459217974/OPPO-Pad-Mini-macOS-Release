@@ -336,12 +336,12 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
     errs: list[str] = []
     kbd_dir = ROOT / "tools/tablet/OPDKeyboard"
     panel_p = kbd_dir / "OPDKeyboardPanel.swift"
-    qt_p = kbd_dir / "OPDQuickTypeEngine.swift"
+    snd_p = kbd_dir / "OPDKeySoundEngine.swift"
     mt_p = kbd_dir / "OPDMultiTouchKeyView.swift"
     tb_p = kbd_dir / "OPDTopBarView.swift"
-    if all(p.is_file() for p in (panel_p, qt_p, mt_p, tb_p)):
+    if all(p.is_file() for p in (panel_p, snd_p, mt_p, tb_p)):
         panel_src = panel_p.read_text()
-        qt_src = qt_p.read_text()
+        snd_src = snd_p.read_text()
         mt_src = mt_p.read_text()
         tb_src = tb_p.read_text()
         show_idx = panel_src.find("func show(animated:")
@@ -354,8 +354,8 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         resume_pos = show_body.find("resumeAudio()")
         if order_pos <= 0 or (0 <= resume_pos < order_pos) or "AVAudioEngine" in show_body:
             errs.append(f"{gate_label}: OPDKeyboardPanel.show() must not invoke resumeAudio()/AVAudioEngine before orderFrontRegardless() (RC1)")
-        if "OPDKeySoundAudioCore" not in qt_src or "nextRetryMonotonic" not in qt_src:
-            errs.append(f"{gate_label}: OPDQuickTypeEngine must run AVAudioEngine off @MainActor with retry backoff (RC1)")
+        if "OPDKeySoundAudioCore" not in snd_src or "nextRetryMonotonic" not in snd_src:
+            errs.append(f"{gate_label}: OPDKeySoundEngine must run AVAudioEngine off @MainActor with retry backoff (RC1)")
         if "OPDKeyboardGlassBackdrop" in panel_code or "OPDKeyboardBackdropView" not in panel_code:
             errs.append(f"{gate_label}: OPDKeyboardPanel must use lightweight OPDKeyboardBackdropView instead of full-width .glassEffect (RC2)")
         if "NSShadow(" in panel_code or "calloutPanel.setFrameOrigin" in panel_code:
@@ -363,9 +363,9 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
         if "wantsUpdateLayer: Bool { true }" not in mt_code or "setNeedsDisplay(" in mt_code:
             errs.append(f"{gate_label}: OPDMultiTouchKeyView must use CALayer highlights (wantsUpdateLayer=true, zero per-tap setNeedsDisplay) (RC3)")
         if "isGeometryFlipped = true" in mt_code or "cursorHudImageCache" not in mt_code or "syncOverlayLayers()" not in mt_code:
-            errs.append(f"{gate_label}: OPDMultiTouchKeyView gesture overlays must avoid double-flipping quickPathLayer and keep cursorHudImageCache + direct syncOverlayLayers() (K5.4)")
-        if "CTLineDraw(" not in tb_src or "symbolCache" not in tb_src or "textMetricsCache" not in tb_src:
-            errs.append(f"{gate_label}: OPDTopBarView must cache CoreText metrics/lines and tinted SF Symbols (RC3)")
+            errs.append(f"{gate_label}: OPDMultiTouchKeyView gesture overlays must not set isGeometryFlipped and must keep cursorHudImageCache + direct syncOverlayLayers() (K5.4)")
+        if "CTLineDraw(" not in tb_src or "symbolCache" not in tb_src or "ctLineCache" not in tb_src:
+            errs.append(f"{gate_label}: OPDTopBarView must cache CoreText lines and tinted SF Symbols (RC3)")
     tp_p = PKG_DIR / "Opd2515ThermalPower.cpp"
     if tp_p.is_file():
         tp_src = tp_p.read_text()
@@ -836,8 +836,15 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
-        key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
+    def _run_swift(
+        label: str,
+        srcs: list[Path],
+        frameworks: list[str] | None = None,
+        pass_tmpdir: bool = False,
+        data: list[Path] | None = None,
+    ):
+        data = data or []
+        key = _compute_cache_key(label, [*srcs, *data], ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
@@ -854,7 +861,7 @@ def gate_c_host_unit_test(
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
-            run_cmd = [str(exe)]
+            run_cmd = [str(exe), *(str(p) for p in data)]
             if pass_tmpdir:
                 out_dir = Path(td) / "out"
                 out_dir.mkdir()
@@ -987,6 +994,27 @@ def gate_c_host_unit_test(
                 "kbd_input_source_swift_test",
                 [swift_source, swift_source_test],
                 frameworks=["Foundation"],
+            )
+        )
+
+    swift_session = [kbd_dir / "OPDTextSession.swift", ROOT / "tests/kbd_text_session_swift_test.swift"]
+    helper_plist = ROOT / "tools/tablet/OPDFocusHelper/Info.plist"
+    if run_macos and all(s.is_file() for s in [*swift_session, helper_plist]):
+        jobs.append(
+            lambda: _run_swift(
+                "kbd_text_session_swift_test", swift_session, frameworks=["Foundation"], data=[helper_plist]
+            )
+        )
+
+    swift_windows = [
+        kbd_dir / "OPDWindowAvoider.swift",
+        ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift",
+        ROOT / "tests/kbd_window_avoidance_swift_test.swift",
+    ]
+    if run_macos and all(s.is_file() for s in swift_windows):
+        jobs.append(
+            lambda: _run_swift(
+                "kbd_window_avoidance_swift_test", swift_windows, frameworks=["AppKit", "ApplicationServices"]
             )
         )
 
@@ -1130,10 +1158,9 @@ def gate_c_host_unit_test(
 
     swift_ui_srcs = [
         kbd_dir / "OPDKeyboardEngine.swift",
-        kbd_dir / "OPDKeyboardIPC.swift",
         kbd_dir / "OPDKeyboardHID.swift",
         kbd_dir / "OPDKeyboardLayout.swift",
-        kbd_dir / "OPDQuickTypeEngine.swift",
+        kbd_dir / "OPDKeySoundEngine.swift",
         kbd_dir / "OPDTopBarView.swift",
         kbd_dir / "OPDMultiTouchKeyView.swift",
         ROOT / "tests/kbd_ui_render_test.swift",

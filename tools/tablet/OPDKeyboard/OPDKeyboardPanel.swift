@@ -992,13 +992,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyExtSilence  = "KbdSilenceOnExternalKeyboard"
     private static let prefKeyCustomSlots = "KbdCustomShortcuts"
     private static let prefKeySound       = "KbdKeySoundEnabled"
-    private static let prefKeyQuickType   = "KbdQuickTypeEnabled"
-    private static let prefKeyQuickPath   = "KbdQuickPathEnabled"
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
     private static let prefKeyFlick       = "KbdKeyFlickEnabled"
     private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
     private static let prefKeySpaceCursor = "KbdSpaceCursorEnabled"
     private static let prefKeySlideKey    = "KbdSlideToChangeKeyEnabled"
+    private static let prefKeyWindowAvoidance = "KbdWindowAvoidanceEnabled"
+    private static let prefKeyTextSession = "KbdTextSessionSignalEnabled"
+    private static let prefKeyBackspaceSwipe = "KbdBackspaceSwipeEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     @Published private(set) var isVisible: Bool = false
@@ -1011,11 +1012,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             keyView.isCompactFloating = floating
             keyView.isSplitLayout = (presentationMode == .split)
             topBarView.isFloating = floating
-            candidateGridView.isFloating = floating
             updateBackdrop()
             if isRunning && isVisible {
                 relayoutPanel(animated: true)
-                sendIMEKeyboardState()
             }
         }
     }
@@ -1047,6 +1046,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             onAutoPopupSettingChanged?(autoPopupEnabled)
         }
     }
+    /// Moves the window that is being typed in when the docked or split keyboard covers its field.
+    @Published var windowAvoidanceEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(windowAvoidanceEnabled, forKey: Self.prefKeyWindowAvoidance)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("avoidwindow", windowAvoidanceEnabled))
+            updateWindowAvoidance()
+        }
+    }
+    private let windowAvoider = OPDWindowAvoider()
+    /// Auto popup through OPDFocusHelper while Accessibility is not granted.
+    /// Default OFF: it adds an input source to the system.
+    @Published var textSessionSignalEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(textSessionSignalEnabled, forKey: Self.prefKeyTextSession)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("textsession", textSessionSignalEnabled))
+            if oldValue != textSessionSignalEnabled { focusMonitor?.refreshTextSessionSignal() }
+        }
+    }
     @Published var doubleTapToShowEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(doubleTapToShowEnabled, forKey: Self.prefKeyDoubleTap)
@@ -1064,22 +1081,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(keySoundEnabled, forKey: Self.prefKeySound)
             settingDidChange(OPDKeyboardRemote.toggleCommand("sound", keySoundEnabled))
             keyView.keySoundEnabled = keySoundEnabled
-        }
-    }
-    @Published var quickTypeEnabled: Bool = true {
-        didSet {
-            UserDefaults.standard.set(quickTypeEnabled, forKey: Self.prefKeyQuickType)
-            settingDidChange(OPDKeyboardRemote.toggleCommand("quicktype", quickTypeEnabled))
-            if !quickTypeEnabled {
-                quickType.clear()
-            }
-        }
-    }
-    @Published var quickPathEnabled: Bool = false {
-        didSet {
-            UserDefaults.standard.set(quickPathEnabled, forKey: Self.prefKeyQuickPath)
-            settingDidChange(OPDKeyboardRemote.toggleCommand("quickpath", quickPathEnabled))
-            keyView.quickPathEnabled = quickPathEnabled
         }
     }
     @Published var dynamicHitBiasEnabled: Bool = false {
@@ -1115,6 +1116,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(slideToChangeKeyEnabled, forKey: Self.prefKeySlideKey)
             settingDidChange(OPDKeyboardRemote.toggleCommand("slidekey", slideToChangeKeyEnabled))
             keyView.slideToChangeKeyEnabled = slideToChangeKeyEnabled
+        }
+    }
+    @Published var backspaceSwipeEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(backspaceSwipeEnabled, forKey: Self.prefKeyBackspaceSwipe)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("backspaceswipe", backspaceSwipeEnabled))
+            keyView.backspaceSwipeEnabled = backspaceSwipeEnabled
         }
     }
     @Published var precisionLongPressRightClick: Bool = true {
@@ -1160,14 +1168,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private let backdropView: OPDKeyboardBackdropView
     private let topBarView: OPDTopBarView
     private let keyView: OPDMultiTouchKeyView
-    private let candidateGridView: OPDCandidateGridView
     private let calloutPanel: OPDNonActivatingPanel
     private let calloutOverlay: OPDKeyCalloutOverlayView
-    private let quickType = OPDQuickTypeEngine()
     private let precisionAssist = OPDPrecisionLongPressAssist()
-    private var imeIPC: OPDDatagramEndpoint?
-    private var lastIMEPongTime: CFTimeInterval = 0
-    private var isCandidateGridExpanded: Bool = false
     private var undoHighlightWork: DispatchWorkItem?
     private var popoverPanel: OPDNonActivatingPanel?
     private var popoverGlobalMonitor: Any?
@@ -1190,17 +1193,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var dncObservers: [NSObjectProtocol] = []
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
-    var isComposing: Bool { topBarView.candidateState.isComposing }
-
-    /// Clears active Rime composition & candidate bar when the user taps outside the keyboard
-    /// panel (e.g. blank area inside TextEdit) without changing the focused AXTextArea.
-    func clearCompositionOnExternalTap() {
-        guard topBarView.candidateState.isComposing || !topBarView.candidateState.candidates.isEmpty else { return }
-        imeIPC?.send(.clearComposition)
-        handleCandidateSnapshot(.empty)
-        setCandidateGridExpanded(false)
-    }
-
     private static var keyboardBaseLevel: NSWindow.Level {
         // Match macOS Accessibility Keyboard level (1500) so the keyboard & fallback edge
         // capsule ALWAYS float cleanly above SecurityAgent password sheets and Spotlight.
@@ -1231,8 +1223,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         topBarView = OPDTopBarView(frame: .zero)
         keyView = OPDMultiTouchKeyView(frame: initRect)
-        candidateGridView = OPDCandidateGridView(frame: .zero)
-        candidateGridView.isHidden = true
 
         let container = NSView(frame: initRect)
         container.wantsLayer = true
@@ -1243,7 +1233,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         container.addSubview(backdropView)
         container.addSubview(topBarView)
         container.addSubview(keyView)
-        container.addSubview(candidateGridView)
         panel.contentView = container
 
         // Pre-warmed fixed-frame Key Callout overlay panel (ignoresMouseEvents, 0 backing store on root,
@@ -1274,16 +1263,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.isSplitLayout = (presentationMode == .split)
         keyView.landscapeStyle = landscapeLayoutStyle
         keyView.keySoundEnabled = keySoundEnabled
-        keyView.quickPathEnabled = quickPathEnabled
         keyView.enableDynamicHitBias = dynamicHitBiasEnabled
         keyView.keyFlickEnabled = keyFlickEnabled
         keyView.longPressVariantsEnabled = longPressVariantsEnabled
         keyView.spaceCursorEnabled = spaceCursorEnabled
         keyView.slideToChangeKeyEnabled = slideToChangeKeyEnabled
+        keyView.backspaceSwipeEnabled = backspaceSwipeEnabled
         topBarView.delegate = self
         topBarView.isFloating = floating
-        candidateGridView.delegate = self
-        candidateGridView.isFloating = floating
         layoutContainerSubviews(in: container.bounds.size)
         applyEffectiveAppearance(force: true)
     }
@@ -1303,7 +1290,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         backdropView.frame = NSRect(origin: .zero, size: size)
         topBarView.frame = NSRect(x: inset, y: inset + kvH, width: innerW, height: tbH)
         keyView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
-        candidateGridView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
     }
 
     private func syncCalloutPanelFrame(for panelFrame: NSRect) {
@@ -1344,68 +1330,21 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // The previous owner of the keyboard may have ended with a key or a touch zone set.
         bridge?.clearAllKeys()
         bridge?.clearDirectTouchRect()
-        quickType.onCandidatesUpdated = { [weak self] cands in
-            guard let self else { return }
-            self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
-        }
         focusMonitor?.onFocusedElementChanged = { [weak self] ctxKind in
             guard let self else { return }
             self.keyView.clearTypedContext()
             self.keyView.clearOneShotModifiers()
-            self.quickType.clear()
-            self.topBarView.quickTypeCandidates = []
-            self.imeIPC?.send(.clearComposition)
-            self.handleCandidateSnapshot(.empty)
-            self.setCandidateGridExpanded(false)
             self.applyContextKind(ctxKind)
+            self.windowAvoider.focusChanged()
         }
         inputSources.onChange = { [weak self] in
             guard let self else { return }
             self.keyView.isChineseActive = self.inputSources.isChineseActive
             self.keyView.isCapsLockOn = self.inputSources.isCapsLockOn
-            self.topBarView.isChineseActive = self.inputSources.isChineseActive
-            if self.inputSources.isChineseActive {
-                self.quickType.clear()
-            } else {
-                self.handleCandidateSnapshot(.empty)
-            }
         }
         inputSources.start()
         keyView.isChineseActive = inputSources.isChineseActive
         keyView.isCapsLockOn = inputSources.isCapsLockOn
-        topBarView.isChineseActive = inputSources.isChineseActive
-
-        // Start ultra-low-latency local UNIX-domain IPC for OPDInputMethod (librime)
-        let ipc = OPDDatagramEndpoint(
-            localPath: OPDKeyboardIPCPaths.keyboardSocketPath(),
-            peerPath: OPDKeyboardIPCPaths.inputMethodSocketPath(),
-            queueLabel: "org.unixnu.opdkbd.imeipc"
-        )
-        ipc.onMessage = { [weak self] msg in
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                switch msg {
-                case .candidateUpdate(let snap):
-                    self.handleCandidateSnapshot(snap)
-                case .imePong:
-                    self.lastIMEPongTime = CACurrentMediaTime()
-                    opdKbdPerfLog("[kbd-ime] pong received")
-                    self.sendIMEKeyboardState()
-                case .toggleVirtualKeyboard:
-                    if self.bridge?.hasExternalHardwareKeyboard == true {
-                        opdKbdPerfLog("[kbd-ime] toggleVirtualKeyboard ignored: external keyboard connected")
-                        self.sendIMEKeyboardState()
-                        return
-                    }
-                    self.toggle()
-                default:
-                    break
-                }
-            }
-        }
-        ipc.start()
-        imeIPC = ipc
-        sendIMEKeyboardState()
 
         // Screen rotation / HiDPI scale change listener
         let nc = NotificationCenter.default
@@ -1417,6 +1356,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.floatingOrigin = nil
+                self.windowAvoider.screenChanged()
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
                 }
@@ -1490,13 +1430,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func stop() {
         guard isRunning else { return }
+        windowAvoider.stop()
         hide(animated: false, manual: false)
-        imeIPC?.send(.keyboardState(visible: false, isDocked: false))
-        imeIPC?.stop()
-        imeIPC = nil
         undoHighlightWork?.cancel()
         undoHighlightWork = nil
-        quickType.clear()
         inputSources.stop()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
@@ -1540,13 +1477,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.doubleTapToShowEnabled, status.doubleTapToShowEnabled)
         update(\.silenceOnExternalKeyboard, status.silenceOnExternalKeyboard)
         update(\.keySoundEnabled, status.keySoundEnabled)
-        update(\.quickTypeEnabled, status.quickTypeEnabled)
-        update(\.quickPathEnabled, status.quickPathEnabled)
         update(\.dynamicHitBiasEnabled, status.dynamicHitBiasEnabled)
         update(\.keyFlickEnabled, status.keyFlickEnabled)
         update(\.longPressVariantsEnabled, status.longPressVariantsEnabled)
         update(\.spaceCursorEnabled, status.spaceCursorEnabled)
         update(\.slideToChangeKeyEnabled, status.slideToChangeKeyEnabled)
+        update(\.backspaceSwipeEnabled, status.backspaceSwipeEnabled)
+        update(\.textSessionSignalEnabled, status.textSessionSignalEnabled)
+        update(\.windowAvoidanceEnabled, status.windowAvoidanceEnabled)
         update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
         objectWillChange.send()
         setMirroredVisibility(status.isVisible)
@@ -1604,13 +1542,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             doubleTapToShowEnabled: doubleTapToShowEnabled,
             silenceOnExternalKeyboard: silenceOnExternalKeyboard,
             keySoundEnabled: keySoundEnabled,
-            quickTypeEnabled: quickTypeEnabled,
-            quickPathEnabled: quickPathEnabled,
             dynamicHitBiasEnabled: dynamicHitBiasEnabled,
             keyFlickEnabled: keyFlickEnabled,
             longPressVariantsEnabled: longPressVariantsEnabled,
             spaceCursorEnabled: spaceCursorEnabled,
             slideToChangeKeyEnabled: slideToChangeKeyEnabled,
+            backspaceSwipeEnabled: backspaceSwipeEnabled,
+            textSessionSignalEnabled: textSessionSignalEnabled,
+            windowAvoidanceEnabled: windowAvoidanceEnabled,
             customShortcuts: customShortcuts.map(\.id)
         )
     }
@@ -1641,12 +1580,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if ud.object(forKey: Self.prefKeySound) != nil {
             keySoundEnabled = ud.bool(forKey: Self.prefKeySound)
         }
-        if ud.object(forKey: Self.prefKeyQuickType) != nil {
-            quickTypeEnabled = ud.bool(forKey: Self.prefKeyQuickType)
-        }
-        if ud.object(forKey: Self.prefKeyQuickPath) != nil {
-            quickPathEnabled = ud.bool(forKey: Self.prefKeyQuickPath)
-        }
         if ud.object(forKey: Self.prefKeyHitBias) != nil {
             dynamicHitBiasEnabled = ud.bool(forKey: Self.prefKeyHitBias)
         }
@@ -1661,6 +1594,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySlideKey) != nil {
             slideToChangeKeyEnabled = ud.bool(forKey: Self.prefKeySlideKey)
+        }
+        if ud.object(forKey: Self.prefKeyWindowAvoidance) != nil {
+            windowAvoidanceEnabled = ud.bool(forKey: Self.prefKeyWindowAvoidance)
+        }
+        if ud.object(forKey: Self.prefKeyTextSession) != nil {
+            textSessionSignalEnabled = ud.bool(forKey: Self.prefKeyTextSession)
+        }
+        if ud.object(forKey: Self.prefKeyBackspaceSwipe) != nil {
+            backspaceSwipeEnabled = ud.bool(forKey: Self.prefKeyBackspaceSwipe)
         }
         if ud.object(forKey: Self.prefKeyLongPress) != nil {
             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
@@ -1707,10 +1649,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "context:messaging": applyContextKind(.messaging)
         case "sound:on":      keySoundEnabled = true
         case "sound:off":     keySoundEnabled = false
-        case "quicktype:on":  quickTypeEnabled = true
-        case "quicktype:off": quickTypeEnabled = false
-        case "quickpath:on":  quickPathEnabled = true
-        case "quickpath:off": quickPathEnabled = false
         case "hitbias:on":    dynamicHitBiasEnabled = true
         case "hitbias:off":   dynamicHitBiasEnabled = false
         case "flick:on":      keyFlickEnabled = true
@@ -1721,6 +1659,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "spacecursor:off": spaceCursorEnabled = false
         case "slidekey:on":   slideToChangeKeyEnabled = true
         case "slidekey:off":  slideToChangeKeyEnabled = false
+        case "backspaceswipe:on":  backspaceSwipeEnabled = true
+        case "backspaceswipe:off": backspaceSwipeEnabled = false
         case "layer:letters": keyView.currentLayer = .letters
         case "layer:numbers": keyView.currentLayer = .numbers
         case "layer:symbols": keyView.currentLayer = .symbols
@@ -1740,6 +1680,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "capsule:off": showEdgeCapsule = false
         case "autopopup:on":  autoPopupEnabled = true
         case "autopopup:off": autoPopupEnabled = false
+        case "avoidwindow:on":  windowAvoidanceEnabled = true
+        case "avoidwindow:off": windowAvoidanceEnabled = false
+        case "textsession:on":  textSessionSignalEnabled = true
+        case "textsession:off": textSessionSignalEnabled = false
         case "doubletap:on":  doubleTapToShowEnabled = true
         case "doubletap:off": doubleTapToShowEnabled = false
         case "extsilence:on":  silenceOnExternalKeyboard = true
@@ -1752,8 +1696,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             keyView.debugTouchLogging = false
             panel.debugEventLogging = false
             focusMonitor?.debugLogging = false
-        case "ime:ping":
-            imeIPC?.send(.imePing)
         case "dump":
             let f = panel.frame
             let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -1775,20 +1717,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 "isChinese": inputSources.isChineseActive,
                 "sourceID": inputSources.currentSourceID,
                 "sourceName": inputSources.currentSourceName,
-                "isComposing": topBarView.candidateState.isComposing,
-                "preedit": topBarView.candidateState.preedit,
-                "candidates": topBarView.candidateState.candidates,
                 "rebuilds": keyView.keyplaneRebuildCount,
-                "qp": quickPathEnabled,
                 "hitBias": dynamicHitBiasEnabled,
                 "dark": effectiveDark,
                 "caretWins": caretWins,
-                "pongAgeSec": lastIMEPongTime > 0 ? round((CACurrentMediaTime() - lastIMEPongTime) * 1000) / 1000 : -1,
                 "frame": ["x": f.origin.x, "y": f.origin.y, "w": f.width, "h": f.height],
                 "grabberH": keyView.grabberRect.height,
                 "cursorMode": keyView.cursorTrackpadActive,
                 "undoHighlight": topBarView.highlightUndo,
-                "gridExpanded": topBarView.isGridExpanded,
                 "topBarCount": topBarView.debugItemSnapshots().count,
                 "topBarLabels": topBarView.debugItemSnapshots().map { $0.label.isEmpty ? $0.id : $0.label },
                 "keyCount": keyView.cells.count,
@@ -1831,13 +1767,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
                 keysArr.append(d)
             }
-            var candsArr: [[String: Any]] = []
-            for c in topBarView.debugCandidateSnapshots() {
-                var d = toTopLeft(c.frame, in: topBarView)
-                d["idx"] = c.index
-                d["text"] = c.text
-                candsArr.append(d)
-            }
             var itemsArr: [[String: Any]] = []
             for it in topBarView.debugItemSnapshots() {
                 var d = toTopLeft(it.frame, in: topBarView)
@@ -1848,7 +1777,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             let payload: [String: Any] = [
                 "screen": ["w": scrW, "h": scrH],
                 "keys": keysArr,
-                "candidates": candsArr,
                 "topBarItems": itemsArr,
                 "grabber": keyView.grabberRect.isEmpty ? [:] : toTopLeft(keyView.grabberRect, in: keyView),
             ]
@@ -1857,10 +1785,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         case "status":
             let f = panel.frame
-            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
+            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
                                  isVisible ? 1 : 0, AXIsProcessTrusted() ? 1 : 0,
                                  presentationMode.rawValue, keyView.inputContextKind.rawValue,
-                                 quickTypeEnabled ? 1 : 0, quickPathEnabled ? 1 : 0, keySoundEnabled ? 1 : 0,
+                                 keySoundEnabled ? 1 : 0,
                                  didWarmUp ? 1 : 0, effectiveDark ? 1 : 0, showEdgeCapsule ? 1 : 0,
                                  autoPopupEnabled ? 1 : 0, doubleTapToShowEnabled ? 1 : 0,
                                  (bridge?.hasExternalHardwareKeyboard ?? false) ? 1 : 0,
@@ -1933,7 +1861,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
         let ctxKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : rawCtx
         applyContextKind(ctxKind)
-        setCandidateGridExpanded(false)
 
         // Update orientation flag before computing frame
         let scr = NSScreen.main ?? NSScreen.screens.first
@@ -1943,8 +1870,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         let ff = perfContext?.focusedFrameInScreen ?? focusMonitor?.lastFocusedFrameInScreen ?? .zero
 
-        // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
-        // without moving or resizing the active application window.
+        // The floating keyboard goes where it leaves the field free. The other modes stay at the bottom
+        // edge, and the window gives way instead (updateWindowAvoidance).
         if presentationMode == .floating && !ff.isEmpty {
             let floatSize = NSSize(width: min(352, vf.width - 16), height: 258)
             floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
@@ -1952,23 +1879,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 floatingSize: floatSize,
                 visibleScreenFrame: vf
             )
-        }
-
-        // Populate QuickType predictions asynchronously (strictly English normal/search/messaging only)
-        if quickTypeEnabled && !inputSources.isChineseActive &&
-           (ctxKind == .normal || ctxKind == .messaging || ctxKind == .search) {
-            focusMonitor?.readTextBeforeCursorAsync { [weak self] text in
-                guard let self, self.isVisible, !text.isEmpty else { return }
-                self.quickType.updateContext(
-                    text,
-                    isPassword: false,
-                    isChinese: self.inputSources.isChineseActive,
-                    isTerminal: false,
-                    isURL: false
-                )
-            }
-        } else {
-            quickType.clear()
         }
 
         let target = computeTargetFrame()
@@ -1981,7 +1891,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         if !isVisible {
             isVisible = true
-            sendIMEKeyboardState()
             updateEdgeCapsuleAppearance()
             onVisibilityChanged?(true)
             // Push 2D direct-touch rect to kernel immediately before animation finishes
@@ -2064,6 +1973,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 syncDirectTouchRectToKernel(panelFrame: target, force: true)
             }
         }
+        updateWindowAvoidance()
+    }
+
+    private func updateWindowAvoidance() {
+        let covers = isRunning && isVisible && windowAvoidanceEnabled && presentationMode != .floating
+            && !isLockScreenActive && !OPDKeyboardRemote.isLoginWindowUser(geteuid())
+        windowAvoider.keyboardChanged(covers ? panel.frame : nil)
     }
 
     func hide(animated: Bool = true, manual: Bool = false) {
@@ -2077,11 +1993,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyboardViewDidHideVariants()
         keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
-        quickType.clear()
-        setCandidateGridExpanded(false)
-        imeIPC?.send(.clearComposition)
-        handleCandidateSnapshot(.empty)
-        topBarView.quickTypeCandidates = []
         if !inputSources.isSecureEventInputEnabled {
             applyContextKind(.normal)
         }
@@ -2099,8 +2010,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // A transparent panel would still take the taps meant for the window below it.
         panel.ignoresMouseEvents = true
         keyView.suspendAudio()
-        sendIMEKeyboardState()
         updateEdgeCapsuleAppearance()
+        updateWindowAvoidance()
         onVisibilityChanged?(false)
         if manual { onManualDismiss?() }
 
@@ -2141,6 +2052,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func noteTouchScreenEdge(isDown: Bool) {
         guard isRunning else { return }
         keyView.noteTouchScreenEdge(isDown: isDown)
+        windowAvoider.noteTouchScreenEdge(isDown: isDown)
     }
 
     /// True if screenPoint falls inside our keyboard panel or active popover/capsule (for AX focus filtering).
@@ -2214,6 +2126,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         syncCalloutPanelFrame(for: target)
         syncDirectTouchRectToKernel(panelFrame: target, force: true)
+        updateWindowAvoidance()
     }
 
     func syncDirectTouchRectToKernel(panelFrame: NSRect, force: Bool) {
@@ -2269,7 +2182,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         calloutOverlay.setDark(effectiveDark)
         keyView.isDarkAppearance = effectiveDark
         topBarView.isDarkAppearance = effectiveDark
-        candidateGridView.isDarkAppearance = effectiveDark
         updateBackdrop()
         updateEdgeCapsuleAppearance()
     }
@@ -2407,19 +2319,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
     }
 
-    func keyboardViewDidUpdateTypedContext(_ text: String) {
-        guard quickTypeEnabled else { return }
-        let ctx = keyView.inputContextKind
-        quickType.updateContext(
-            text,
-            isPassword: ctx == .password,
-            isChinese: inputSources.isChineseActive,
-            isTerminal: ctx == .terminal,
-            isURL: ctx == .url
-        )
-    }
-
-    // MARK: - Context Sync & OPDInputMethod IPC
+    // MARK: - Context Sync
 
     private func applyContextKind(_ kind: OPDInputContextKind) {
         let effectiveKind: OPDInputContextKind =
@@ -2427,50 +2327,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
-            quickType.clear()
-            topBarView.quickTypeCandidates = []
             keyView.clearOneShotModifiers()
         }
-        if effectiveKind == .password {
-            imeIPC?.send(.clearComposition)
-            handleCandidateSnapshot(.empty)
-            if inputSources.isChineseActive, !inputSources.isSecureEventInputEnabled, !isLockScreenActive,
-               let ascii = inputSources.sources.first(where: { !$0.isChinese }) {
-                _ = inputSources.selectInputSource(id: ascii.id)
-            }
-        }
-    }
-
-    func notifyExternalKeyboardChanged(_ connected: Bool) {
-        imeIPC?.send(.externalKeyboardState(connected: connected))
-    }
-
-    private func sendIMEKeyboardState() {
-        imeIPC?.send(.keyboardState(visible: isVisible, isDocked: presentationMode != .floating))
-        imeIPC?.send(.externalKeyboardState(connected: bridge?.hasExternalHardwareKeyboard ?? false))
-    }
-
-    private func handleCandidateSnapshot(_ snap: OPDCandidateSnapshot) {
-        let suppressed = (keyView.inputContextKind == .password) || inputSources.isSecureEventInputEnabled
-        let effective = suppressed ? .empty : snap
-        // Update ONLY topBarView (and candidateGridView only when expanded) — 0 keyplane bitmap rebuilds!
-        topBarView.candidateState = effective
-        if isCandidateGridExpanded {
-            candidateGridView.candidateState = effective
-        }
-        if !effective.isComposing && isCandidateGridExpanded {
-            setCandidateGridExpanded(false)
-        }
-    }
-
-    private func setCandidateGridExpanded(_ expanded: Bool) {
-        isCandidateGridExpanded = expanded
-        topBarView.isGridExpanded = expanded
-        if expanded {
-            candidateGridView.candidateState = topBarView.candidateState
-        }
-        candidateGridView.isHidden = !expanded
-        keyView.isHidden = expanded
     }
 
     // MARK: - OPDTopBarDelegate
@@ -2494,38 +2352,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
                 self?.keyView.sendComboTap(mods: 0, usage: OPDHidKey.backspace)
                 self?.keyView.clearTypedContext()
-                self?.quickType.clear()
             }
-        case .quickType(_, let text):
-            let partialCount = quickType.currentPartialWord.count
-            keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
-            quickType.clear()
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:
             break
         }
-    }
-
-    func topBarDidSelectCandidate(index: Int, generation: UInt64) {
-        imeIPC?.send(.selectCandidate(index: index, generation: generation))
-        if isCandidateGridExpanded {
-            setCandidateGridExpanded(false)
-        }
-    }
-
-    func topBarDidTapPreeditRaw() {
-        imeIPC?.send(.commitRaw)
-        setCandidateGridExpanded(false)
-    }
-
-    func topBarDidToggleCandidateGrid() {
-        guard topBarView.candidateState.isComposing else { return }
-        setCandidateGridExpanded(!isCandidateGridExpanded)
-    }
-
-    func topBarDidRequestMoreCandidates() {
-        imeIPC?.send(.pageChange(delta: 1))
     }
 
     func keyboardViewDidTypeUnicodeText(_ text: String) {

@@ -217,6 +217,7 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 - 键盘 app 运行时，控制中心只保留设置页，不显示自己的键盘。
 - 回退：执行 `sudo "/Library/Application Support/org.unixnu.OPDKeyboard/uninstall.sh"`，控制中心随即恢复自带键盘。
 - 自动弹出需要在「系统设置 → 隐私与安全性 → 辅助功能」里给 `OPDKeyboard` 授权；控制中心的授权不适用于它。
+- 不授权时可以在控制中心的键盘设置里打开「不授权也自动弹出（实验性）」。它启用随包安装在 `/Library/Input Methods` 的 `OPDFocusHelper.app`，这是一个不显示在输入法菜单里的后台输入组件，只报告输入框何时开始和结束输入。默认关闭。
 
 
 ---

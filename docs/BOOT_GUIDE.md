@@ -112,7 +112,7 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 ```
 
 - 首次打开后，在菜单栏右上角会出现**手势图标**，点击即可弹出 1:1 清透 Liquid Glass 控制中心。
-- 如需「点击输入框自动弹出虚拟键盘」，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 `OPDTouchControl`。
+- 如需「点击输入框自动弹出虚拟键盘」，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 `OPDTouchControl`（安装了独立键盘时勾选 `OPPO Pad 键盘`）。不授权时键盘可以从控制中心、屏幕边缘胶囊或五指轻点手动呼出。
 - 可在 **系统设置 → 通用 → 登录项** 中将 `OPDTouchControl` 设为开机自启。
 
 ### 2. 安装 `OPDUnlock`（后台服务，可选 PIN & 九宫格手势锁屏）
