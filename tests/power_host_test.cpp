@@ -1588,7 +1588,15 @@ static void testCpuWall() {
         assert(wallAskMsg(m, c) == 5u && m[0] == 0u && m[3] == 1u && m[4] == c);
         assert(memcmp(&m[1], "dyntj\0\0", 8u) == 0);
     }
-    assert(wallAskMsg(m, 2u) == 0u);
+    assert(wallAskMsg(m, 2u) == 0u && wallSetMsg(m, 2u) == 0u);
+    assert(wallSetMsg(m, 1u) == 6u && memcmp(&m[1], "dyntj\0\0", 8u) == 0 && m[4] == 1u && m[5] == 95000u);
+    // Written only over a higher answer: not without one, and never upwards.
+    assert(wallTooHigh(105000u) && !wallTooHigh(95000u) && !wallTooHigh(90000u) && !wallTooHigh(0u));
+    const uint32_t both[2] = { 95000u, 95000u }, strict[2] = { 90000u, 95000u }, one[2] = { 95000u, 105000u },
+                   none[2] = { 0u, 0u }, odd[2] = { 95u, 95000u };
+    assert(wallNext(both, 1u) == kWallDone && wallNext(both, kWallTries) == kWallDone && wallNext(strict, 1u) == kWallDone);
+    assert(wallNext(one, 1u) == kWallAgain && wallNext(none, kWallTries - 1u) == kWallAgain && wallNext(odd, 1u) == kWallAgain);
+    assert(wallNext(one, kWallTries) == kWallGiveUp && wallNext(none, kWallTries) == kWallGiveUp);
     // The firmware's own status and a missing answer stay apart although both start at -1.
     assert(wallRc(0, 2u) == 0 && wallRc(-3, 1u) == -3 && wallRc(-3, 0u) == -103);
 }

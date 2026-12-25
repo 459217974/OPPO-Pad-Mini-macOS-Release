@@ -381,7 +381,9 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
     return scmiXferOn(gScmi.shmemVa + kPdpShmemTxOff, gScmi.pdp0Va, protoId, msgId, in, nin, outWords);
 }
 
-// The processor's hardware thermal limit, see wallAskMsg(). kern.opd2515.cpu_wall: 0 = leave it alone, 1 = ask once.
+// The processor's hardware thermal limit, see wallAskMsg(). kern.opd2515.cpu_wall: 0 = leave it alone, 1 = ask once,
+// 2 = set 95 C, read it back and try again until both clusters report it. The firmware keeps the value until a restart or
+// a sleep that takes its power.
 struct CpuWall {
     IOMemoryMap      *map[2];
     volatile uint8_t *shmem;
@@ -390,43 +392,96 @@ struct CpuWall {
     volatile uint32_t mode;
     volatile uint32_t asked;                      // rounds since boot
     volatile uint32_t milliC[kScmiMaxDomains];    // the last answer, 0: none
-    volatile int32_t  rc[kScmiMaxDomains];        // see wallRc()
+    volatile int32_t  rc[kScmiMaxDomains];        // see wallRc(); of the write if that failed
+    volatile uint32_t tries;
+    volatile uint32_t asleep;                     // no new round until the wake
+    volatile uint8_t  next;                       // WallNext of the last round of mode 2
 };
 static CpuWall gWall = {};
 
-// Asks for both clusters. A cluster without an answer takes 60 ms at most.
+static int wallXfer(uint8_t msgId, const uint32_t *in, uint32_t nin, uint32_t *answered) {
+    *answered = 0u;
+    if (!gWall.shmem || !gWall.bell) return -1;
+    return scmiXferOn(gWall.shmem, gWall.bell, kScmiProtoVendor, msgId, in, nin, answered);
+}
+
+// Asks for both clusters; `set`: writes 95 C to one whose threshold is higher and asks it again. A message without an answer
+// takes 60 ms at most.
 __attribute__((noinline))
-static void wallAsk() {
+static void wallRound(bool set) {
     if (!gScmi.lock) return;
     IOLockLock(gScmi.lock);
     if (!gWall.shmem) gWall.map[0] = mapDevicePage(kCpucpShmemPhys, &gWall.shmem);
     if (!gWall.bell)  gWall.map[1] = mapDevicePage(kCpucpTxPhys, &gWall.bell);
-    const bool mapped = gWall.shmem && gWall.bell;
     for (uint32_t c = 0u; c < kScmiMaxDomains; ++c) {
         uint32_t in[6], nw = 0u;
-        const int rc = !mapped ? -1 : scmiXferOn(gWall.shmem, gWall.bell, kScmiProtoVendor, kScmiVendorGet, in, wallAskMsg(in, c), &nw);
-        gWall.milliC[c] = rc == 0 && nw >= 2u ? gScmi.outBuf[1] : 0u;
-        gWall.rc[c]     = wallRc(rc, nw);
+        const auto ask = [&]() -> uint32_t {
+            const int rc = wallXfer(kScmiVendorGet, in, wallAskMsg(in, c), &nw);
+            gWall.rc[c] = wallRc(rc, nw);
+            return rc == 0 && nw >= 2u ? gScmi.outBuf[1] : 0u;
+        };
+        uint32_t milliC = ask();
+        if (set && wallTooHigh(milliC)) {
+            const int rc = wallXfer(kScmiVendorSet, in, wallSetMsg(in, c), &nw);
+            const int32_t wrote = wallRc(rc, nw);
+            milliC = ask();
+            if (wrote != 0) gWall.rc[c] = wrote;
+        }
+        gWall.milliC[c] = milliC;
     }
     __atomic_add_fetch(&gWall.asked, 1u, __ATOMIC_RELEASE);
     IOLockUnlock(gScmi.lock);
 }
 
+static void wallAfter(uint32_t ms) {
+    uint64_t at = 0u;
+    clock_interval_to_deadline(ms, kMillisecondScale, &at);
+    (void)thread_call_enter_delayed(gWall.call, at);
+}
+
 static void wallRun(thread_call_param_t, thread_call_param_t) {
-    if (__atomic_load_n(&gWall.mode, __ATOMIC_ACQUIRE) != 0u) wallAsk();
+    const uint32_t mode = __atomic_load_n(&gWall.mode, __ATOMIC_ACQUIRE);
+    if (mode == 0u || __atomic_load_n(&gWall.asleep, __ATOMIC_ACQUIRE) != 0u) return;
+    wallRound(mode == 2u);
+    if (mode != 2u) return;
+    const uint32_t milliC[kScmiMaxDomains] = { gWall.milliC[0], gWall.milliC[1] };
+    const WallNext next = wallNext(milliC, __atomic_add_fetch(&gWall.tries, 1u, __ATOMIC_ACQ_REL));
+    __atomic_store_n(&gWall.next, static_cast<uint8_t>(next), __ATOMIC_RELEASE);
+    if (next == kWallGiveUp) IOLog("opd2515 thermal: CPU limiter NOT SET, %u/%u mC\n", milliC[0], milliC[1]);
+    if (next == kWallAgain) wallAfter(kWallAgainMs);
+}
+
+// A sleep can take the control processor's power and with it the value.
+static void wallSleep(bool asleep) {
+    __atomic_store_n(&gWall.asleep, asleep ? 1u : 0u, __ATOMIC_RELEASE);
+    const uint32_t mode = __atomic_load_n(&gWall.mode, __ATOMIC_ACQUIRE);
+    if (!gWall.call || mode == 0u) return;
+    if (asleep) {
+        (void)thread_call_cancel_wait(gWall.call);
+    } else if (mode == 2u) {
+        __atomic_store_n(&gWall.tries, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWall.next, static_cast<uint8_t>(kWallAgain), __ATOMIC_RELEASE);
+        wallAfter(kWallAgainMs);
+    }
 }
 
 extern "C" uint32_t opd2515_cpu_wall_get(void) { return __atomic_load_n(&gWall.mode, __ATOMIC_ACQUIRE); }
 
 extern "C" int opd2515_cpu_wall_set(uint32_t mode) {
-    if (!gWall.call || mode > 1u) return -1;
+    if (!gWall.call || mode > 2u) return -1;
+    __atomic_store_n(&gWall.tries, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWall.next, static_cast<uint8_t>(kWallAgain), __ATOMIC_RELEASE);
     __atomic_store_n(&gWall.mode, mode, __ATOMIC_RELEASE);
     if (mode != 0u) (void)thread_call_enter(gWall.call);
     return 0;
 }
 
 extern "C" void opd2515_cpu_wall_format(char *buf, uint32_t cap) {
-    snprintf(buf, cap, "asked=%u c0=%u mC rc=%d c1=%u mC rc=%d", __atomic_load_n(&gWall.asked, __ATOMIC_ACQUIRE),
+    static const char *const kNext[] = { "set", "trying", "NOT SET" };
+    const uint32_t next = __atomic_load_n(&gWall.next, __ATOMIC_ACQUIRE);
+    snprintf(buf, cap, "%s tries=%u asked=%u c0=%u mC rc=%d c1=%u mC rc=%d",
+             opd2515_cpu_wall_get() != 2u ? "ask only" : kNext[next <= kWallGiveUp ? next : kWallAgain],
+             __atomic_load_n(&gWall.tries, __ATOMIC_ACQUIRE), __atomic_load_n(&gWall.asked, __ATOMIC_ACQUIRE),
              gWall.milliC[0], gWall.rc[0], gWall.milliC[1], gWall.rc[1]);
 }
 
@@ -1945,6 +2000,7 @@ static int sysSleep(void) {
     __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
     // The pumps stop within a second once the threads do, and the charger's input would stay off for the whole sleep.
     if (opd2515_fastchg_sleep(1) != 0) sm8845_usbcon_printf("[pm] the charging session did not end before the sleep\r\n");
+    wallSleep(true);
     gSys.batNs = sysBattery(&gSys.bat);
     opd2515_lpm_rail_system();
     uint64_t soc[3];
@@ -2033,6 +2089,7 @@ static int sysSleep(void) {
                                    gSys.remote == opd2515_lpm::kRemoteCharger ? "charger" :
                                    gSys.remote == opd2515_lpm::kRemoteNet ? "WiFi.MagicPacket" : "PowerButton");
     }
+    wallSleep(false);
     __atomic_store_n(&gSys.asleep, 0u, __ATOMIC_RELEASE);
     const int lid = opd2515_sensors_lid_closed();
     if (lid >= 0) (void)opd2515_pm_lid(lid == 1);
@@ -2630,7 +2687,7 @@ static void stage7Worker(void *, wait_result_t) {
         sm8845_ufs_run_bench();
         break;
     case kCmdWall:
-        wallAsk();
+        wallRound(false);
         sm8845_usbcon_printf("\r\n[wall] c0=%u mC rc=%d c1=%u mC rc=%d\r\n", gWall.milliC[0], gWall.rc[0], gWall.milliC[1], gWall.rc[1]);
         break;
     case kCmdUfsReset: {

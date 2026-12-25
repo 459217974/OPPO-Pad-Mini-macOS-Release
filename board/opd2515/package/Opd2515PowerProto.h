@@ -223,7 +223,13 @@ inline uint32_t scmiReplyWordCount(uint32_t shmemLenBytes) {
 constexpr uint64_t kCpucpShmemPhys  = 0x1d838000ULL;
 constexpr uint64_t kCpucpTxPhys     = 0x18830000ULL;
 constexpr uint8_t  kScmiProtoVendor = 0x80u;
+constexpr uint8_t  kScmiVendorSet   = 0x10u;
 constexpr uint8_t  kScmiVendorGet   = 0x11u;
+// The firmware starts with 105 C, the stock device tree sets 95 C (cpu-hw-trip-0 and -1). No other value is ever written.
+constexpr uint32_t kWallMilliC      = 95000u;
+constexpr uint32_t kWallMinMilliC   = 80000u; // an answer below is not believed
+constexpr uint32_t kWallTries       = 60u;
+constexpr uint32_t kWallAgainMs     = 5000u;
 
 // The question for one cluster. Returns its words, 0 for a cluster that does not exist.
 inline uint32_t wallAskMsg(uint32_t (&out)[6], uint32_t cluster) {
@@ -235,6 +241,25 @@ inline uint32_t wallAskMsg(uint32_t (&out)[6], uint32_t cluster) {
     out[4] = cluster;
     out[5] = 0u;
     return 5u;
+}
+
+// The same with the value to set. Returns its words.
+inline uint32_t wallSetMsg(uint32_t (&out)[6], uint32_t cluster) {
+    if (wallAskMsg(out, cluster) == 0u) return 0u;
+    out[5] = kWallMilliC;
+    return 6u;
+}
+
+// Only a cluster that has just answered with a higher threshold is written to; the driver never raises one.
+inline bool wallTooHigh(uint32_t milliC) { return milliC > kWallMilliC; }
+
+// After a round: do both clusters report the value or a stricter one? The firmware refuses it while its own limiter for a
+// long load is active.
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t (&milliC)[kScmiMaxDomains], uint32_t tries) {
+    bool all = true;
+    for (const uint32_t v : milliC) all = all && v >= kWallMinMilliC && !wallTooHigh(v);
+    return all ? kWallDone : tries < kWallTries ? kWallAgain : kWallGiveUp;
 }
 
 // One result for a transfer: 0 fine, -1 and below the firmware's own status, -100 and below no whole answer.

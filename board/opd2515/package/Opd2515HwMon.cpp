@@ -1503,7 +1503,7 @@ static void registerSysctls() {
     regChild(&gOidPollGridEnters, "poll_grid_enters", kRoInt, sysctlSetting, "I", "Times the pollers went to the common grid",
              const_cast<uint32_t *>(&opd2515_poll_grid_enters));
     regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
-    regChild(&gOidCpuWall, "cpu_wall", kRwIntRoot, sysctlCpuWall, "I", "Hardware thermal limit of the CPU: 0=leave it alone, 1=ask for it once");
+    regChild(&gOidCpuWall, "cpu_wall", kRwIntRoot, sysctlCpuWall, "I", "Hardware thermal limit of the CPU: 0=leave it alone, 1=ask for it once, 2=set 95 C as Android does and read it back");
     regChild(&gOidCpuWallStatus, "cpu_wall_status", kRoString, sysctlCpuWallStatus, "A", "The last answers about the CPU's hardware thermal limit");
     regSetting(&gOidCpuDisk, "cpu_disk", &opd2515_cpu_disk, 1, "While the storage works: CPU at 1.7 GHz or more, and only light idle with the screen on (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
