@@ -2606,6 +2606,20 @@ void test_fast_amsdu() {
     assert(awdlAmsduLimit(&p, vht, 7935u) == 7935u && awdlAmsduLimit(&p, vht, 3839u) == 3839u);
     p.hasHt = false;
     assert(awdlAmsduLimit(&p, ht, 7935u) == 0u);
+    // An HT or VHT frame takes at most 5484 us: at 6.5 Mbit/s two full frames fit, at 13 Mbit/s five.
+    p.hasHt = true;
+    uint32_t ends[6] = {};
+    for (uint32_t n = 1u; n <= 5u; ++n) ends[n] = awdlAmsduEnd(ends[n - 1u], 1500u + 8u + kAwdl80211QosHdr);
+    for (const auto format : { opd2515_wmi::kOffchanHt, opd2515_wmi::kOffchanVht }) {
+        const uint32_t slow = awdlAmsduLimit(&p, opd2515_wmi::offchanRateCode(format, 0u, 1u, 20u), 7935u) + kAwdl80211QosHdr;
+        assert(ends[2] <= slow && ends[3] > slow && 44u + (slow + 4u) * 80u / 65u + 4u <= 5484u);
+        assert(awdlAmsduLimit(&p, opd2515_wmi::offchanRateCode(format, 0u, 1u, 20u), 3839u) == 3839u);
+        for (const uint32_t fast : { opd2515_wmi::offchanRateCode(format, 1u, 1u, 20u), opd2515_wmi::offchanRateCode(format, 0u, 2u, 20u),
+                                     opd2515_wmi::offchanRateCode(format, 0u, 1u, 40u) }) {
+            assert(awdlAmsduLimit(&p, fast, 7935u) == 7935u && ends[5] <= 7935u + kAwdl80211QosHdr);
+        }
+    }
+    p.hasHt = false;
 
     // The capabilities come from the device's own frames: 0x07, and element 191 in 0x11, here behind another element.
     uint8_t body[16u + 3u + 8u + 3u + 5u + 14u] = { 0x7fu, 0x00u, 0x17u, 0xf2u, 0x08u, 0x10u, 0x03u, 0x00u };
@@ -2872,43 +2886,84 @@ void test_rx_meter() {
 void test_addba_resend() {
     AwdlAddbaResponses a{};
     const auto here = [](const uint8_t *) { return true; };
+    const auto agreed = [](const uint8_t *, uint8_t) { return true; };
     a.sent(kPhaseA, 7u, 0u, 0u, 64u, 0x8001u, 100u);
-    a.report(0x8002u, 3u); // another frame
-    assert(a.any() && a.next(101u, here) == nullptr);
-    uint32_t desc = 0x8001u;
+    assert(!a.report(0x8002u, 3u, 100u)); // another frame
+    assert(a.any() && a.next(101u, agreed, here) == nullptr);
+    // Four failures of one response count once towards a restart, and the resends keep their distance.
+    uint32_t desc = 0x8001u, errors = 0u;
+    uint64_t ms = 110u;
     for (uint32_t k = 1u; k <= 3u; ++k) {
-        a.report(desc, 3u);
-        assert(a.next(110u, [](const uint8_t *) { return false; }) == nullptr); // the device is on another channel
-        auto *i = a.next(110u, here);
+        const bool resend = a.report(desc, 3u, ms);
+        assert(resend == (k > 1u));
+        errors = awdlMgmtErrors(errors, false, resend);
+        const uint64_t gap = 30u << (k - 1u);
+        assert(a.next(ms + gap - 1u, agreed, here) == nullptr);
+        ms += gap;
+        assert(a.next(ms, agreed, [](const uint8_t *) { return false; }) == nullptr); // the device is on another channel
+        auto *i = a.next(ms, agreed, here);
         assert(i && i->token == 7u && i->tid == 0u && i->window == 64u && i->status == 0u && memcmp(i->mac, kPhaseA, 6u) == 0);
         a.resentAs(*i, desc = 0x8010u + k);
-        assert(i->resends == k && a.next(111u, here) == nullptr);
-        a.report(0x8001u + (k == 1u ? 0u : 0x100u), 3u); // an old report means nothing
-        assert(a.next(111u, here) == nullptr);
+        assert(i->resends == k && a.next(ms + 500u, agreed, here) == nullptr);
+        assert(!a.report(0x8001u + (k == 1u ? 0u : 0x100u), 3u, ms)); // an old report means nothing
+        assert(a.next(ms + 500u, agreed, here) == nullptr);
     }
-    a.report(desc, 3u);
-    assert(!a.any() && a.given == 1u && a.resent == 3u && a.next(112u, here) == nullptr);
+    assert(a.report(desc, 3u, ms) && !a.report(desc, 3u, ms));
+    errors = awdlMgmtErrors(errors, false, true);
+    assert(errors == 1u && awdlMgmtErrors(errors, false, false) == 2u && awdlMgmtErrors(5u, true, true) == 0u);
+    assert(!a.any() && a.given == 1u && a.resent == 3u && a.next(ms + 1u, agreed, here) == nullptr);
     // Acknowledged, replaced by a new request, withdrawn, too old.
     a.sent(kPhaseA, 8u, 0u, 0u, 64u, 0x8020u, 200u);
-    a.report(0x8020u, 0u);
+    (void)a.report(0x8020u, 0u, 200u);
     assert(!a.any() && a.acked == 1u);
     a.sent(kPhaseA, 9u, 0u, 0u, 64u, 0x8021u, 300u);
     a.sent(kPhaseA, 10u, 0u, 37u, 64u, 0x8022u, 310u);
-    a.report(0x8021u, 3u);
-    assert(a.next(311u, here) == nullptr);
-    a.report(0x8022u, 1u);
-    assert(a.next(311u, here) != nullptr && a.next(311u, here)->token == 10u && a.next(311u, here)->status == 37u);
+    (void)a.report(0x8021u, 3u, 311u);
+    assert(a.next(341u, agreed, here) == nullptr);
+    (void)a.report(0x8022u, 1u, 311u);
+    assert(a.next(341u, agreed, here) != nullptr && a.next(341u, agreed, here)->token == 10u && a.next(341u, agreed, here)->status == 37u);
     a.forget(kPhaseA, 0u);
     assert(!a.any());
     a.sent(kPhaseB, 11u, 5u, 0u, 64u, 0x8023u, 400u);
-    a.report(0x8023u, 3u);
-    assert(a.next(1399u, here) != nullptr && a.next(1400u, here) == nullptr && !a.any() && a.given == 2u);
+    (void)a.report(0x8023u, 3u, 400u);
+    assert(a.next(1399u, agreed, here) != nullptr && a.next(1400u, agreed, here) == nullptr && !a.any() && a.given == 2u);
     // A fifth request takes the place of the oldest.
     for (uint32_t k = 0u; k < 5u; ++k) a.sent(kPhaseA, static_cast<uint8_t>(k), static_cast<uint8_t>(k), 0u, 64u, 0x8030u + k, 2000u + k);
-    a.report(0x8030u, 3u);
-    assert(a.next(2010u, here) == nullptr);
-    a.report(0x8034u, 3u);
-    assert(a.next(2010u, here) != nullptr);
+    (void)a.report(0x8030u, 3u, 2010u);
+    assert(a.next(2040u, agreed, here) == nullptr);
+    (void)a.report(0x8034u, 3u, 2010u);
+    assert(a.next(2040u, agreed, here) != nullptr);
+
+    // The peer is deleted and built again, with queues for single frames: no acceptance from before goes out.
+    AwdlAddbaResponses b{};
+    b.sent(kPhaseA, 1u, 0u, 0u, 64u, 0x8040u, 100u);
+    b.sent(kPhaseA, 2u, 5u, 0u, 64u, 0x8041u, 100u);
+    b.sent(kPhaseB, 3u, 0u, 0u, 64u, 0x8042u, 100u);
+    (void)b.report(0x8040u, 1u, 100u);
+    (void)b.report(0x8042u, 1u, 100u);
+    b.forgetAll(kPhaseA);
+    (void)b.report(0x8041u, 1u, 110u); // the deletion ends the frame that still waited
+    auto *left = b.next(200u, agreed, here);
+    assert(left && left->token == 3u);
+    // A resend whose item is gone is still not counted when its report comes.
+    b.resentAs(*left, 0x8043u);
+    b.forgetAll();
+    assert(!b.any() && b.resent == 1u && b.report(0x8043u, 1u, 210u) && b.next(400u, agreed, here) == nullptr);
+    // Without the agreement an acceptance is dropped at once, a refusal goes out.
+    const auto none = [](const uint8_t *, uint8_t) { return false; };
+    b.sent(kPhaseA, 4u, 0u, 0u, 64u, 0x8044u, 500u);
+    b.sent(kPhaseA, 5u, 1u, 37u, 64u, 0x8045u, 500u);
+    (void)b.report(0x8044u, 1u, 500u);
+    (void)b.report(0x8045u, 1u, 500u);
+    left = b.next(530u, none, here);
+    assert(left && left->token == 5u);
+    left->used = false;
+    assert(!b.any());
+    // Only the queue of that TID counts.
+    b.sent(kPhaseA, 6u, 3u, 0u, 64u, 0x8046u, 600u);
+    (void)b.report(0x8046u, 1u, 600u);
+    left = b.next(630u, [](const uint8_t *mac, uint8_t tid) { return tid == 3u && memcmp(mac, kPhaseA, 6u) == 0; }, here);
+    assert(left && left->token == 6u);
 }
 
 } // namespace

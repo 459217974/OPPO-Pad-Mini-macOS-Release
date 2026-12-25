@@ -1551,6 +1551,12 @@ struct AwdlRestarts {
     bool retry(uint64_t nowMs) const { return failed && nowMs >= retryAtMs; }
 };
 
+// Refused management frames in a row after one more report. A failed `resend` of an ADDBA response is left out: with it one
+// response could restart the interface.
+inline uint32_t awdlMgmtErrors(uint32_t errors, bool ok, bool resend) {
+    return ok ? 0u : resend ? errors : errors + 1u;
+}
+
 enum AwdlHwPickKind : uint8_t {
     kAwdlHwReject = 0u,
     kAwdlHwHave   = 1u, // the device already holds `slot`
@@ -1814,6 +1820,7 @@ constexpr uint32_t kAwdlAmsduMaxLen   = 3839u; // the smaller of the two 802.11n
 constexpr uint32_t kAwdlAmsduLongLen  = 7935u; // the larger one, for a device that announces it
 constexpr uint32_t kAwdlAmsduFrames   = 5u;    // full frames that fit in the larger one
 constexpr uint32_t kAwdlOfdmMaxLen    = 4095u; // the length field of an OFDM frame has 12 bits; it covers the header and the FCS
+constexpr uint32_t kAwdlHtMaxUs       = 5400u; // an HT or VHT frame takes at most 5484 us, up to 44 us of them the preamble
 constexpr uint32_t kAwdlUniOfdmMbps   = 24u;   // rate of a first try with WMI_OFFCHAN_DATA_TX, unless `txrate` changes it
 
 // What `s6 wifi awdl tune` can change while the driver runs.
@@ -2680,7 +2687,7 @@ inline uint32_t awdlUniTailTuFor(uint32_t ahead, uint32_t rate, uint32_t frames,
 }
 
 // The longest A-MSDU `peer` takes at `rate`, a word of offchanRateCode(): what it announces for the format, at most `most`,
-// and with an OFDM rate what fits in such a frame. 0 without an announcement.
+// and what fits in one frame: by its length field with an OFDM rate, by its air time with HT and VHT. 0 without an announcement.
 inline uint32_t awdlAmsduLimit(const AwdlPeerEntry *peer, uint32_t rate, uint32_t most) {
     if (!peer) return 0u;
     const uint32_t format = opd2515_wmi::offchanRateFormat(rate);
@@ -2690,8 +2697,9 @@ inline uint32_t awdlAmsduLimit(const AwdlPeerEntry *peer, uint32_t rate, uint32_
     const bool isLong = (ht && (peer->htCaps & 0x0800u) != 0u) || (vht && (peer->vhtCaps & 3u) != 0u);
     uint32_t limit = isLong ? kAwdlAmsduLongLen : kAwdlAmsduMaxLen;
     if (limit > most) limit = most;
-    const uint32_t ofdm = kAwdlOfdmMaxLen - 4u - kAwdl80211QosHdr;
-    return format == opd2515_wmi::kOffchanOfdm && limit > ofdm ? ofdm : limit;
+    const uint32_t frame = format == opd2515_wmi::kOffchanOfdm ? kAwdlOfdmMaxLen : opd2515_wmi::offchanRateMbps(rate) * kAwdlHtMaxUs / 8u;
+    const uint32_t fits = frame - 4u - kAwdl80211QosHdr;
+    return limit > fits ? fits : limit;
 }
 
 // Joins two frames from encapEthToAwdlRaw80211() for the same device into one A-MSDU: the first frame's 802.11 header, and
@@ -2916,9 +2924,11 @@ struct AwdlRxMeter {
 };
 
 // ---- 8. ADDBA responses that were not acknowledged ----
-// Without the response the other device sends every frame on its own. It is sent again with the token of the request.
+// Without the response the other device sends every frame on its own. It is sent again with the token of the request, as long
+// as the reorder queue it promises exists.
 struct AwdlAddbaResponses {
     static constexpr uint32_t kResends = 3u, kItems = 4u;
+    static constexpr uint32_t kGapMs = 30u;    // before the first resend, then doubled: one absence must not use up all of them
     static constexpr uint32_t kKeepMs = 1000u; // after this time the other device has given its request up
     struct Item {
         bool     used = false;
@@ -2931,8 +2941,11 @@ struct AwdlAddbaResponses {
         uint16_t window = 0u;
         uint32_t descId = 0u;
         uint64_t atMs = 0u;     // of the request
+        uint64_t dueMs = 0u;    // not sent again before
     };
     Item items[kItems] = {};
+    uint32_t resentIds[2u * kItems] = {}; // descIds of resends without a report, also of items that are gone; 0 is free
+    uint32_t resentPos = 0u;
     uint32_t acked = 0u, resent = 0u, given = 0u; // given up: after kResends or kKeepMs
 
     // The response to a new request went out with `descId`. It replaces the one for an earlier request.
@@ -2953,8 +2966,14 @@ struct AwdlAddbaResponses {
         it->atMs = nowMs;
     }
 
-    // The firmware's report for a management frame; 0 means acknowledged.
-    void report(uint32_t descId, uint32_t status) {
+    // The firmware's report for a management frame; 0 means acknowledged. True when the frame was a resend.
+    bool report(uint32_t descId, uint32_t status, uint64_t nowMs) {
+        bool resend = false;
+        for (uint32_t &id : resentIds) {
+            if (descId == 0u || id != descId) continue;
+            id = 0u;
+            resend = true;
+        }
         for (Item &i : items) {
             if (!i.used || i.due || i.descId != descId) continue;
             if (status == 0u) {
@@ -2965,14 +2984,18 @@ struct AwdlAddbaResponses {
                 i.used = false;
             } else {
                 i.due = true;
+                i.dueMs = nowMs + (kGapMs << i.resends);
             }
-            return;
+            break;
         }
+        return resend;
     }
 
     // The next response to send again to a device for which `ready(mac)` holds, or nullptr. resentAs() has to follow.
-    template <typename Ready>
-    Item *next(uint64_t nowMs, Ready ready) {
+    // `agreed(mac, tid)`: the reorder queue still has the window of the response. An acceptance without it is dropped: the
+    // other device would send A-MPDUs into a queue with a small window and another start.
+    template <typename Agreed, typename Ready>
+    Item *next(uint64_t nowMs, Agreed agreed, Ready ready) {
         for (Item &i : items) {
             if (!i.used) continue;
             if (nowMs >= i.atMs + kKeepMs) {
@@ -2980,7 +3003,12 @@ struct AwdlAddbaResponses {
                 i.used = false;
                 continue;
             }
-            if (i.due && ready(i.mac)) return &i;
+            if (!i.due) continue;
+            if (i.status == 0u && !agreed(i.mac, i.tid)) {
+                i.used = false;
+                continue;
+            }
+            if (nowMs >= i.dueMs && ready(i.mac)) return &i;
         }
         return nullptr;
     }
@@ -2990,12 +3018,25 @@ struct AwdlAddbaResponses {
         i.descId = descId;
         i.resends++;
         resent++;
+        resentIds[resentPos++ % (2u * kItems)] = descId;
     }
 
     void forget(const uint8_t mac[6], uint8_t tid) {
         for (Item &i : items) {
             if (i.used && i.tid == tid && memcmp(i.mac, mac, 6u) == 0) i.used = false;
         }
+    }
+
+    // The peer of this device is deleted, and its reorder queues with it.
+    void forgetAll(const uint8_t mac[6]) {
+        for (Item &i : items) {
+            if (i.used && memcmp(i.mac, mac, 6u) == 0) i.used = false;
+        }
+    }
+
+    // The interface went down. The counters stay.
+    void forgetAll() {
+        for (Item &i : items) i.used = false;
     }
 
     bool any() const {

@@ -2638,13 +2638,12 @@ void wmiProcessOneEvent(bool verboseEvents) {
         uint32_t st     = (tlvLen >= 0x0cu) ? rdLe32(tlvs + 0x08u) : 0u;
         if (tlvLen >= 0x0cu) opd_wifi_fault_note(WF_MGMT, descId, st);
         if (descId & 0x8000u) {
-            gWifi.awdlAddba.report(descId, st);
+            const bool resend = gWifi.awdlAddba.report(descId, st, wifiNowMs());
+            gWifi.awdlMgmtTxConsecErr = opd2515_awdl::awdlMgmtErrors(gWifi.awdlMgmtTxConsecErr, st == 0u, resend);
             if (st == 0u) {
                 gWifi.awdlMgmtTxCompOk++;
-                gWifi.awdlMgmtTxConsecErr = 0u;
             } else {
                 gWifi.awdlMgmtTxCompErr++;
-                gWifi.awdlMgmtTxConsecErr++;
             }
         } else if (tlvLen >= 0x0cu) {
             wifiLinkTxDone(descId, st);
@@ -2681,13 +2680,12 @@ void wmiProcessOneEvent(bool verboseEvents) {
             uint32_t st     = rdLe32(statArr + i * 4u);
             opd_wifi_fault_note(WF_MGMT, descId, st);
             if (descId & 0x8000u) {
-                gWifi.awdlAddba.report(descId, st);
+                const bool resend = gWifi.awdlAddba.report(descId, st, wifiNowMs());
+                gWifi.awdlMgmtTxConsecErr = opd2515_awdl::awdlMgmtErrors(gWifi.awdlMgmtTxConsecErr, st == 0u, resend);
                 if (st == 0u) {
                     gWifi.awdlMgmtTxCompOk++;
-                    gWifi.awdlMgmtTxConsecErr = 0u;
                 } else {
                     gWifi.awdlMgmtTxCompErr++;
-                    gWifi.awdlMgmtTxConsecErr++;
                     if (gWifi.awdlMgmtTxCompErr <= 16u) {
                         sm8845_usbcon_printf("[wifi] WMI MGMT_TX_BUNDLE_COMP desc=0x%x status=%u\r\n", descId, st);
                     }
@@ -4263,6 +4261,7 @@ bool wifiDeleteAwdlHwPeer(uint32_t slot) {
     h.state = opd2515_awdl::kAwdlHwStuck;
     gWifi.awdlHwDeleting = slot;
     const bool sent = wmiSendCmd(kWmiCmdPeerDelete, dbuf, sizeof(dbuf));
+    if (sent) gWifi.awdlAddba.forgetAll(h.mac);
     for (uint32_t ms = 0; sent && ms < 200u && !gWifi.gotAwdlPeerDeleteResp; ms += 5u) {
         wmiDrainEvents(8u, false);
         IOSleep(5);
@@ -4722,7 +4721,11 @@ void wifiAwdlAddbaResend(uint64_t nowMs) {
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
     const uint64_t tsf = gWifi.awdl.clock.nowTsfUs(cntvct);
     const uint8_t chan = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
-    auto *r = gWifi.awdlAddba.next(nowMs, [&](const uint8_t *mac) { return gWifi.awdl.isPeerOnChanNow(mac, tsf, chan); });
+    const auto agreed = [](const uint8_t *mac, uint8_t tid) {
+        const auto *h = opd2515_awdl::awdlHwFindLive(gWifi.awdlHwPeers, kAwdlHwMaxPeers, mac);
+        return h && ((h->baTids >> (tid & 15u)) & 1u) != 0u;
+    };
+    auto *r = gWifi.awdlAddba.next(nowMs, agreed, [&](const uint8_t *mac) { return gWifi.awdl.isPeerOnChanNow(mac, tsf, chan); });
     if (!r) return;
     uint8_t resp[56];
     const uint32_t len = opd2515_wpa2::buildAddbaRespFrame(resp, sizeof(resp), r->mac, gWifi.awdlMac, opd2515_awdl::kAwdlBssid,
@@ -4733,7 +4736,7 @@ void wifiAwdlAddbaResend(uint64_t nowMs) {
     gWifi.awdlAddba.resentAs(*r, desc);
     const uint32_t nth = r->resends;
     const bool ok = len > 0u && wifiSendMgmtFrameOnVdev(1u, resp, len, gWifi.awdlFreqMhz, true);
-    if (!ok) gWifi.awdlAddba.report(desc, 1u);
+    if (!ok) (void)gWifi.awdlAddba.report(desc, 1u, nowMs);
     if (gWifi.awdlAddba.resent <= 32u) {
         sm8845_usbcon_printf("[awdl] ADDBA response again: tid=%u tok=%u status=%u #%u ok=%u\r\n", tid, token, status, nth, ok ? 1u : 0u);
     }
@@ -4858,6 +4861,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
             (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
             gWifi.awdlVdevUp = false;
         }
+        gWifi.awdlAddba.forgetAll();
         if (gWifi.lock) {
             // awdlVdevUp is false, so no frame is added until the interface is up with the new address.
             IOLockLock(gWifi.lock);
@@ -5035,6 +5039,7 @@ bool wifiAwdlRestartVdev() {
         (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
         gWifi.awdlVdevUp = false;
     }
+    gWifi.awdlAddba.forgetAll();
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
     wifiAwdlUniRestarted();
     uint32_t cfreq1 = gWifi.awdlVht80 ? wifiAwdlCenterMhz(freqMhz) : 0u;
@@ -5124,6 +5129,7 @@ void wifiAwdlDoStop() {
         (void)wmiSendCmd(kWmiCmdVdevDown, dbuf, sizeof(dbuf));
         gWifi.awdlVdevUp = false;
     }
+    gWifi.awdlAddba.forgetAll();
     (void)wifiAwdlDeleteVdev();
     sm8845_usbcon_printf("[awdl] STOPPED (rxPsf=%u rxMif=%u txPsf=%u compOk=%u compErr=%u)\r\n",
                          gWifi.awdl.rxPsfTotal, gWifi.awdl.rxMifTotal, gWifi.awdl.txPsfTotal,
