@@ -43,3 +43,4 @@
 0046-opd2515-cs-bitmap-skip-text-fixup-pages.patch
 0047-opd2515-ufs-write-faults.patch
 0048-opd2515-osproductversion-cap-proc-filter.patch
+0049-opd2515-user-ssbs.patch

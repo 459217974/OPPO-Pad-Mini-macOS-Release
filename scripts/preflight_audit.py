@@ -1321,6 +1321,20 @@ def gate_c_host_unit_test(
             )
         )
 
+    memory_args_test = ROOT / "tests/test_xnu_memory_boot_args.py"
+    if run_portable and memory_args_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_xnu_memory_boot_args",
+                memory_args_test,
+                [
+                    *sorted((ROOT / "board/opd2515/patches/xnu").glob("00[45]*.patch")),
+                    ROOT / "board/opd2515/board.toml",
+                    ROOT / "board/opd2515/configs/unixnu.toml.template",
+                ],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [
