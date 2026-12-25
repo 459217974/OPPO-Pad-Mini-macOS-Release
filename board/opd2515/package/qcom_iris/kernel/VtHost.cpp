@@ -260,7 +260,10 @@ IOUserClient *openSurfaceClient(task_t task) {
 }
 
 // IOSurface.framework's selectors (IOSurfaceRootUserClient, macOS/iPadOS 27).
-enum : uint32_t { SurfaceLock = 2, SurfaceUnlock = 3, SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23 };
+enum : uint32_t {
+    SurfaceRelease = 1, SurfaceLock = 2, SurfaceUnlock = 3, SurfaceLookup = 4, SurfaceIsTiled = 0x17, SurfaceLookupFromPort = 0x22,
+    SurfaceCreatePort = 0x23, SurfaceInvalidate = 0x38,
+};
 
 IOReturn surfaceMethod(IOUserClient *client, uint32_t selector, const uint64_t *input, uint32_t inputCount, uint64_t *output,
                        uint32_t outputCount, void *structure, uint32_t structureSize,
@@ -283,10 +286,25 @@ IOReturn surfaceMethod(IOUserClient *client, uint32_t selector, const uint64_t *
                       : client->callExternalMethod(selector, &arguments);
 }
 
-// The IOSurfaceRootUserClient the process `pid` opened itself (IOSurface.framework's), retained: the one that holds the surfaces
-// the process was given by another (a frame to encode comes from the app, through XPC), which IOSurfaceRoot lets a client look
-// up only when the client knows the surface already, it is global, or the client's task made it.
-IOUserClient *processSurfaceClient(int pid) {
+// Whether `client` holds the surface: SurfaceIsTiled answers kIOReturnBadArgument for an ID the client's own table does not have, as
+// SurfaceCreatePort does, and a restricted client may call it too. It makes nothing in the client's task.
+bool knowsSurface(IOUserClient *client, uint32_t id) {
+    const uint64_t input = id;
+    uint64_t tiled = 0;
+    return surfaceMethod(client, SurfaceIsTiled, &input, 1, &tiled, 1, nullptr, 0) == kIOReturnSuccess;
+}
+
+// Who holds a surface: the clients the process opened, how many of them know it, and the other processes' that do.
+struct SurfaceHolders {
+    unsigned clients = 0, knowing = 0, elsewhere = 0;
+    char other[32] = "";   // the first of those: "pid N, name"
+};
+
+// The IOSurfaceRootUserClient the process `pid` opened itself (IOSurface.framework opens one, once) that holds surface `id`,
+// retained: the one with the surfaces the process was given by another (a frame to encode comes from the app, through XPC), which
+// IOSurfaceRoot lets a client look up only when the client knows the surface already, it is global, or the client's task made it.
+// Clients the kernel opened (openSurfaceClient) have no creator.
+__attribute__((noinline)) IOUserClient *surfaceHolder(int pid, uint32_t id, SurfaceHolders &seen) {
     IOService *root = surfaceRoot();
     OSIterator *clients = root ? root->getClientIterator() : nullptr;
     if (!clients) return nullptr;
@@ -296,10 +314,14 @@ IOUserClient *processSurfaceClient(int pid) {
     while (OSObject *object = clients->getNextObject()) {
         IOUserClient *client = OSDynamicCast(IOUserClient, object);
         OSString *creator = client ? OSDynamicCast(OSString, client->getProperty(kIOUserClientCreatorKey)) : nullptr;
-        if (creator && !strncmp(creator->getCStringNoCopy(), prefix, strlen(prefix))) {
-            found = client;
-            found->retain();
-            break;
+        if (!creator) continue;
+        const bool own = !strncmp(creator->getCStringNoCopy(), prefix, strlen(prefix));
+        const bool knows = knowsSurface(client, id);
+        if (own) {
+            ++seen.clients;
+            if (knows && !seen.knowing++) { found = client; found->retain(); }
+        } else if (knows && !seen.elsewhere++) {
+            strlcpy(seen.other, creator->getCStringNoCopy(), sizeof seen.other);
         }
     }
     clients->release();
@@ -320,7 +342,7 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             status = surfaceMethod(client, SurfaceLookupFromPort, &port, 1, nullptr, 0, result, LockResultBytes);
             mach_port_deallocate(get_task_ipcspace(current_task()), mach_port_name_t(port));
         } else {
-            failed(42, status);
+            failed(46, status);
         }
     } else {
         const uint64_t input = id;
@@ -492,11 +514,10 @@ struct Session {
 
     // The session's IOSurfaceRootUserClient (opened at its first pixel buffer) and the surfaces it looked up, by ID.
     IOUserClient *surfaces = nullptr;
-    IOUserClient *holder = nullptr;   // the process's own client (an encoder's frames are the app's)
+    IOUserClient *holder = nullptr;   // the process's own client that held the last of those (an encoder's frames are the app's)
     IOLock *surfaceLock = nullptr;
     uint8_t *lockResultBuf = nullptr;
-    struct { uint32_t id; SurfaceView view; } known[48];
-    unsigned knownCount = 0;
+    KnownSurfaces<SurfaceView> known;
 
     // An encoder's frames (efrm), in the order given: the frame ID, its pixel buffer's UUID, its times, its IOSurface; fed once
     // copied into an OUTPUT buffer, forgotten once handed over (Eemt).
@@ -863,7 +884,7 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
     const bool replied = s->replied;
     s->awaitedRequest = 0;
     IOLockUnlock(s->lock);
-    if (!replied) failed(30, int32_t(request));
+    if (!replied && !s->stopping) failed(30, int32_t(request));
     return replied;
 }
 
@@ -914,7 +935,12 @@ __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
     Writer w(message, sizeof message);
     w.header(cc("Dbuf"), FlagHostRequest, s->uuid, request);
     w.s64(cc(",frm"), 0);   // the guest answers from the pool whatever the frame (VTDecoderSessionCreatePixelBufferWithOptions)
-    if (!hostRequest(s, w, message, request) || s->replyError || !s->replyHasSurface) { failed(80, s->replyError); return false; }
+    // At the session's end the slot stays without one: -1 no answer, 0 an answer without a surface that can be used (45 before it).
+    if (!hostRequest(s, w, message, request)) {
+        if (!s->stopping) failed(80, -1);
+        return false;
+    }
+    if (s->replyError || !s->replyHasSurface) { failed(80, s->replyError); return false; }
     const SurfaceView view = s->replySurface;
     uint8_t uuid[16];
     memcpy(uuid, s->replyUuid, 16);
@@ -1125,10 +1151,6 @@ __attribute__((noinline)) void changeCapture(Session *s) {
         for (Mapped &m : s->capture) unmapBuffer(s, m);
         s->direct = false;
         s->captureCount = 0;
-        // The new pool's surfaces may have the old ones' IDs.
-        IOLockLock(s->surfaceLock);
-        s->knownCount = 0;
-        IOLockUnlock(s->surfaceLock);
         if (setUpCapture(s, true)) return;
     }
     failed(105, r);
@@ -1935,7 +1957,10 @@ void workerMain(void *argument, wait_result_t) {
                 // Every slot without a surface (this one, or one an earlier Dbuf failed for) takes one and goes back.
                 for (unsigned i = 0; i < s->captureCount; ++i) {
                     if (s->capture[i].queued) continue;
-                    if (!s->capture[i].memory && !takeSurface(s, i)) { failed(82, int32_t(i)); continue; }
+                    if (!s->capture[i].memory && !takeSurface(s, i)) {
+                        if (!s->stopping) failed(82, int32_t(i));
+                        continue;
+                    }
                     requeueCapture(s, i);
                 }
             }
@@ -2846,6 +2871,51 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return 0;
 }
 
+// The surface `id` that came with a message of the guest's (on whose thread this is, surfaceLock held). `made`: the process may have
+// made it itself, which the session's client can look up by ID; one another process made goes through the process's own client.
+__attribute__((noinline)) bool sessionSurface(Session *s, uint32_t id, bool made, SurfaceView &view) {
+    if (const SurfaceView *known = s->known.find(id)) { view = *known; return true; }
+    if (!s->surfaces && !(s->surfaces = openSurfaceClient(s->client->task))) return false;
+    const uint32_t old = s->known.victim([&](uint32_t other) {
+        bool used = false;
+        for (unsigned i = 0; i < s->captureCount && !used; ++i) used = s->capture[i].surfaceId == other;
+        IOLockLock(s->lock);
+        for (unsigned i = s->frameTail; i != s->frameHead && !used; ++i) {
+            const Session::Frame &f = s->frames[i % 64];
+            used = f.frame != INT64_MIN && f.view.id == other;
+        }
+        IOLockUnlock(s->lock);
+        return used;
+    });
+    if (old) {
+        // Out of the client's table, then its hold and its mapping, as IOSurfaceClientRelease does.
+        const uint64_t input = old;
+        IOReturn r = surfaceMethod(s->surfaces, SurfaceInvalidate, &input, 1, nullptr, 0, nullptr, 0);
+        if (!r) r = surfaceMethod(s->surfaces, SurfaceRelease, &input, 1, nullptr, 0, nullptr, 0);
+        if (r) failed(43, r);
+        s->known.remove(old);
+    }
+    bool found = made && !s->holder && lookupSurface(s->surfaces, id, view);
+    if (!found) {
+        SurfaceHolders seen;
+        if (!s->holder || !knowsSurface(s->holder, id)) {
+            OSSafeReleaseNULL(s->holder);
+            s->holder = surfaceHolder(s->client->pid, id, seen);
+        }
+        if (s->holder) {
+            found = lookupSurface(s->surfaces, id, view, s->holder);
+        } else {
+            static uint32_t told;
+            if (told++ < 16)
+                IOLog("vt %u surface %u not pid %d's: clients %u knowing %u, elsewhere %u (%s), known %u\n", s->v4l2, id,
+                      s->client->pid, seen.clients, seen.knowing, seen.elsewhere, seen.other, s->known.count);
+            failed(42, int32_t(id));
+        }
+    }
+    if (found && !s->known.add(id, view)) failed(44, int32_t(id));
+    return found;
+}
+
 // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker. EncodeDeferred: the reply is held
 // (heldEncodes). No wait here: the worker hands each frame over with a request the guest answers through this very call.
 constexpr int EncodeDeferred = 1;
@@ -2853,6 +2923,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     if (!encoderOffered()) return -12903;
     int64_t frame = 0;
     Param pts, duration, uuid, fpr;
+    if (!surfaceCount) failed(47, 0);
     if (!(s->outputStreaming || s->encWaiting) || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     bool forceKeyFrame = false;
@@ -2868,16 +2939,8 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
         }
     }
     SurfaceView view;
-    bool surface = false;
     IOLockLock(s->surfaceLock);
-    for (unsigned i = 0; i < s->knownCount && !surface; ++i)
-        if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
-    if (!surface) {
-        if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
-        if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
-        surface = s->surfaces && s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
-        if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
-    }
+    const bool surface = sessionSurface(s, surfaces[0], false, view);
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
     if (s->encWaiting) {
@@ -2978,7 +3041,7 @@ void teardown(Session *s) {
             IOFree(s->lockResultBuf, LockResultBytes);
             s->lockResultBuf = nullptr;
         }
-        s->knownCount = 0;
+        s->known.count = 0;
         IOLockUnlock(s->surfaceLock);
     }
     OSSafeReleaseNULL(s->holder);
@@ -3838,21 +3901,10 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         bool surface = false;
         if (h.type == cc("Dbuf") && !error && surfaceCount && param(m, n, cc(",uui"), uuid) && uuid.size >= 16) {
             IOLockLock(s->surfaceLock);
-            for (unsigned i = 0; i < s->knownCount && !surface; ++i)
-                if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
-            if (!surface) {
-                if (!s->surfaces) s->surfaces = openSurfaceClient(c->task);
-                surface = s->surfaces && !s->holder && lookupSurface(s->surfaces, surfaces[0], view);
-                // A pool another process made (WebKit's: the task may not look it up by ID, kIOReturnNotPermitted): through the
-                // process's own client, as an efrm's frame.
-                if (!surface && s->surfaces) {
-                    if (!s->holder) s->holder = processSurfaceClient(c->pid);
-                    surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
-                }
-                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
-            }
+            // Made by the process, or (WebKit's pool: the task may not look it up by ID, kIOReturnNotPermitted) by another.
+            surface = sessionSurface(s, surfaces[0], true, view);
             IOLockUnlock(s->surfaceLock);
-            if (!surface) failed(42, int32_t(surfaces[0]));
+            if (!surface) failed(45, int32_t(surfaces[0]));
         }
         IOLockLock(s->lock);
         if (s->awaitedRequest == h.request) {

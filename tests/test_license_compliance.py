@@ -48,6 +48,27 @@ class LicenseComplianceTests(unittest.TestCase):
         ):
             self.assertIn(required, notices, f"Missing required notice in THIRD_PARTY_NOTICES.md: {required}")
 
+    def test_videotoolbox_transport_files_are_attributed_to_unixnu(self):
+        kernel = ROOT / "board/opd2515/package/qcom_iris/kernel"
+        files = sorted(p.name for p in kernel.glob("Vt*"))
+        self.assertTrue(files)
+        notice = next(
+            line for line in (ROOT / "NOTICE").read_text(encoding="utf-8").splitlines()
+            if line.startswith("| `board/opd2515/package/qcom_iris/kernel/VtHost.cpp`")
+        )
+        self.assertEqual(sorted(re.findall(r"`(?:[^`]*/)?(Vt[^`/]+)`", notice)), files)
+        for path in ("THIRD_PARTY_NOTICES.md", "releases/THIRD_PARTY_NOTICES.md"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            listed = re.search(r"qcom_iris/kernel/\{([^}]*)\}", text)
+            self.assertIsNotNone(listed, path)
+            self.assertEqual(sorted(listed.group(1).split(",")), files, path)
+        # The message record and its big-endian readers are UniXNU's.
+        for name in ("VtParavirt.cpp", "VtTransport.h"):
+            self.assertIn(
+                "Copyright (c) 2026, UniXNU contributors. All rights reserved.",
+                (kernel / name).read_text(encoding="utf-8"), name,
+            )
+
     def test_licenses_directory_complete(self):
         licenses_dir = ROOT / "LICENSES"
         for name in (

@@ -61,4 +61,39 @@ constexpr bool deviceLayout(const SurfaceLayout &s, uint32_t stride, uint32_t ro
            s.offset[0] + length <= s.size && !((s.base + s.offset[0]) & (SurfacePage - 1)) && !(length & (SurfacePage - 1));
 }
 
+// The surfaces a session looked up, by ID. The session's IOSurfaceRootUserClient holds each until it is told to let go: the ID is no
+// other surface's as long, the view (a mapping of that client's) stays, and a second lookup of the same ID there fails. So an entry
+// leaves only with the client's hold on it: from Keep entries on, the one unused longest, unless a frame still needs it (at most
+// 64 waiting encoder frames or 32 CAPTURE slots do, so below Room one always goes).
+template <class View> struct KnownSurfaces {
+    static constexpr unsigned Keep = 48, Room = 80;
+    struct Entry { uint32_t id; uint64_t used; View view; };
+    Entry entries[Room];
+    unsigned count = 0;
+    uint64_t clock = 0;
+
+    const View *find(uint32_t id) {
+        for (unsigned i = 0; i < count; ++i)
+            if (entries[i].id == id) { entries[i].used = ++clock; return &entries[i].view; }
+        return nullptr;
+    }
+    // The ID to let go before one more is looked up; 0: none.
+    template <class InUse> uint32_t victim(InUse inUse) const {
+        if (count < Keep) return 0;
+        const Entry *oldest = nullptr;
+        for (unsigned i = 0; i < count; ++i)
+            if ((!oldest || entries[i].used < oldest->used) && !inUse(entries[i].id)) oldest = &entries[i];
+        return oldest ? oldest->id : 0;
+    }
+    void remove(uint32_t id) {
+        for (unsigned i = 0; i < count; ++i)
+            if (entries[i].id == id) { entries[i] = entries[--count]; return; }
+    }
+    bool add(uint32_t id, const View &view) {
+        if (count == Room) return false;
+        entries[count++] = {id, ++clock, view};
+        return true;
+    }
+};
+
 }  // namespace vtwire
