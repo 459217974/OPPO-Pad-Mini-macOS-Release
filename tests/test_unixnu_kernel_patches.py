@@ -30,6 +30,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 RELEASE_ROOT = Path(__file__).resolve().parents[1]
 BOARD_DIR = RELEASE_ROOT / "board" / "opd2515"
@@ -520,6 +521,54 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         bg_patched2, bg_changed2 = peu.ensure_boot_guard(bg_patched)
         self.assertFalse(bg_changed2)
         self.assertEqual(bg_patched2, bg_patched)
+
+    def test_esp_upgrade_rejects_data_reset_args(self) -> None:
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        # RamBlock 9e5962d NativeRamBlock.cpp:269-272 discards the Data overlay for
+        # 1 and 2. XNU pexpert/gen/bootargs.c also accepts bare keys and other radices.
+        entry = '[[entry]]\ntype = "xnu"\nargs = "{}"\n'
+        for arg in (
+            "data-reset=1", "data-reset=2", "data-reset", "data-reset=01",
+            "data-reset=0x2", "data-reset=0b1", "data-reset=1 data-reset=0",
+            "data-reset=0 data-reset=2", r"data\u002dreset=1", r"-v\tdata-reset=2",
+        ):
+            with self.subTest(arg=arg), self.assertRaises(ValueError):
+                peu.parse_xnu_args(entry.format(f"-v\t{arg} debug=0"))
+
+        # Only the selected XNU args are staged. An install menu can have its
+        # own confirmation arguments, and unrelated keys/values must survive.
+        safe = "-v  data-reset=0 my-data-reset=1 data-reset-log=2 other=data-reset=1"
+        menu = entry.format(safe) + '[[entry]]\nid = "install"\nconfirm_args = ["data-reset=1"]\n'
+        self.assertEqual(peu.parse_xnu_args(menu), safe)
+
+    def test_esp_upgrade_refuses_reset_before_staging(self) -> None:
+        import io
+        import tempfile
+
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        def extract(_image: Path, dest: Path) -> str:
+            for name in peu.PAYLOAD_FILES:
+                (dest / name).write_bytes(b"payload")
+            return '[[entry]]\ntype = "xnu"\nargs = "-v data-reset=1"\n'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image, out = Path(tmp) / "once.img", Path(tmp) / "stage"
+            image.touch()
+            argv = ["prepare_esp_upgrade.py", str(image), "--out", str(out)]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(sys, "stderr", io.StringIO()) as err,
+                mock.patch.object(peu, "extract_ramdisk_bytes", return_value=b""),
+                mock.patch.object(peu, "extract_from_fat32", extract),
+            ):
+                self.assertNotEqual(peu.main(), 0)
+            self.assertIn("data-reset", err.getvalue())
+            self.assertFalse(out.exists())
 
     def test_esp_ui_scale_with_inline_comment(self) -> None:
         sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
