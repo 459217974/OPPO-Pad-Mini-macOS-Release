@@ -272,11 +272,12 @@ constexpr uint32_t kChargeRetryMaxSec   = 3600u;
 struct ChargeRetry {
     uint32_t fails; // in a row
 
-    // Before a sleep. `ended`: the session has ended. `wasDark`: the last sleep ended with the screen off; somebody who used
-    // the tablet since starts the count again. Returns the seconds until the wake, 0 for none.
-    uint32_t step(bool ended, bool wasDark) {
+    // Before a sleep. `ended`: the session has ended. `wasDark`: the last sleep ended with the screen off. `lit`: the
+    // screen was on since, also when somebody turned it on in that wake; the count then starts again. Returns the seconds
+    // until the wake, 0 for none.
+    uint32_t step(bool ended, bool wasDark, bool lit) {
         if (ended) { fails = 0u; return 0u; }
-        if (!wasDark) fails = 0u;
+        if (!wasDark || lit) fails = 0u;
         const uint32_t sec = fails < 6u ? kChargeRetryFirstSec << fails : kChargeRetryMaxSec;
         if (fails < 6u) ++fails;
         return sec < kChargeRetryMaxSec ? sec : kChargeRetryMaxSec;

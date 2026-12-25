@@ -297,11 +297,13 @@ static void testAlarms() {
     const uint64_t none[kAlarmCount] = {};
     CHECK(nextAlarm(none, 1000u, &sec) == kAlarmNone);
     ChargeRetry retry = {};
-    CHECK(retry.step(true, false) == 0u);
+    CHECK(retry.step(true, false, false) == 0u);
     const uint32_t kWaits[] = { 60u, 120u, 240u, 480u, 960u, 1920u, 3600u, 3600u, 3600u };
-    for (const uint32_t w : kWaits) CHECK(retry.step(false, true) == w);
-    CHECK(retry.step(true, true) == 0u && retry.step(false, true) == 60u && retry.step(false, true) == 120u);
-    CHECK(retry.step(false, false) == 60u); // the screen was on in between
+    for (const uint32_t w : kWaits) CHECK(retry.step(false, true, false) == w);
+    CHECK(retry.step(true, true, false) == 0u && retry.step(false, true, false) == 60u && retry.step(false, true, false) == 120u);
+    CHECK(retry.step(false, false, false) == 60u); // the screen was on in between
+    CHECK(retry.step(false, true, false) == 120u);
+    CHECK(retry.step(false, true, true) == 60u);   // turned on in a wake that began with the screen off
     uint64_t charge[kAlarmCount] = { 5000u };
     charge[kAlarmCharge] = 1060u;
     CHECK(nextAlarm(charge, 1000u, &sec) == kAlarmCharge && sec == 60u && wakeIsDark(kAlarmCharge, kRemoteNone));

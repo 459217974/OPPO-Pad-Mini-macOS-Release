@@ -1836,6 +1836,7 @@ struct SysSleep {
     uint32_t wake;                            // the WakeAlarm that ended the last sleep, or kAlarmNone
     uint32_t darkWakes;
     opd2515_lpm::ChargeRetry chargeRetry;
+    uint32_t lit;         // the system had its graphics capability since the last sleep
     uint32_t remote;      // why a message from another processor ended the last sleep
     uint32_t remoteIrqs;  // messages that arrived during the last sleep
     uint32_t onlineSeq;   // answers about the charger already seen
@@ -1853,6 +1854,7 @@ static IOReturn sysCapability(void *, void *, UInt32 type, IOService *, void *ar
     }
     const auto *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
     __atomic_store_n(&gSys.noGraphics, (p->toCapabilities & kIOPMSystemCapabilityGraphics) ? 0u : 1u, __ATOMIC_RELEASE);
+    if (p->toCapabilities & kIOPMSystemCapabilityGraphics) __atomic_store_n(&gSys.lit, 1u, __ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
 
@@ -2009,7 +2011,8 @@ static int sysSleep(void) {
     const bool chargeEnded = opd2515_fastchg_sleep(1) == 0;
     if (!chargeEnded) sm8845_usbcon_printf("[pm] the charging session did not end before the sleep\r\n");
     const uint32_t retrySec = gSys.chargeRetry.step(retryMode == 0u || (chargeEnded && retryMode == 1u),
-                                                    opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote));
+                                                    opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote),
+                                                    __atomic_exchange_n(&gSys.lit, 0u, __ATOMIC_ACQ_REL) != 0u);
     wallSleep(true);
     gSys.batNs = sysBattery(&gSys.bat);
     opd2515_lpm_rail_system();
