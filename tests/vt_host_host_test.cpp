@@ -2,7 +2,7 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // Host test of a decoder session of the VideoToolbox host: the whole of VtHost.cpp, its worker thread too, between a player process and
 // a decoder device that are models. The models hold what would take the player or the device down: a surface let go while a page of
-// it is wired, a page unwired while the device has the buffer, a picture written where the player does not look.
+// it is wired, a page unwired or a mapping gone while the device has the buffer, a picture written where the player does not look.
 #undef NDEBUG
 #include <atomic>
 #include <cassert>
@@ -20,8 +20,10 @@ struct OpdTask { int unused; };
 static OpdTask gPlayer;
 task_t kernel_task = nullptr;
 int gFailAllocations = 0;
+unsigned int memorystatus_vm_pressure_level = 0;
 int proc_selfpid(void) { return 1; }
 ipc_space_t get_task_ipcspace(task_t) { return nullptr; }
+vm_map_t get_task_map(task_t task) { return task; }
 kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return 0; }
 
 // --- The player's surfaces: 512 x 512 NV12, and from Large on 512 x 1024. `memory` is what is behind the address of each. ---
@@ -31,6 +33,7 @@ static std::recursive_mutex gMemoryLock;
 static uint32_t gMemory[Surfaces];
 static std::set<uint32_t> gLookedUp;          // by the host's client: there for the host at its address
 static std::map<uint64_t, int> gWired, gDeviceHas;
+static uint32_t gScattered = Surfaces;       // from this one on several entries of the map show a surface
 static uint32_t rowsOf(uint32_t id) { return id >= Large ? 1024 : 512; }
 static uint64_t bytesOf(uint32_t id) { return uint64_t(Stride) * rowsOf(id) * 3 / 2; }
 
@@ -51,6 +54,17 @@ void guestFlushed(uint64_t, uint64_t) {}
 static size_t wiredPages() { std::lock_guard<std::recursive_mutex> hold(gMemoryLock); return gWired.size(); }
 static void expectUnwired(uint32_t id) {
     for (uint64_t at = 0; at < bytesOf(id); at += 4096) assert(!gWired.count(guestPage(&gPlayer, SurfaceBase + id * SurfaceSpan + at)));
+}
+// One entry of the map for each surface, behind the start of a VM object of its own.
+kern_return_t vm_map_region_recurse_64(vm_map_t, uint64_t *address, uint64_t *size, natural_t *, vm_region_submap_info_64_t info,
+                                       mach_msg_type_number_t *) {
+    std::lock_guard<std::recursive_mutex> hold(gMemoryLock);
+    const uint32_t id = uint32_t((*address - SurfaceBase) / SurfaceSpan);
+    *address = SurfaceBase + id * SurfaceSpan;
+    *size = id >= gScattered ? 16384 : SurfaceSpan;
+    vm_region_submap_short_info_data_64_t out = {4096, gMemory[id], 0};
+    memcpy(info, &out, sizeof out);
+    return 0;
 }
 
 class SurfaceClient : public IOUserClient2022 {
@@ -88,14 +102,17 @@ IOUserClient *openTestSurfaceClient(task_t) { return new SurfaceClient; }
 // --- The device: a picture for every frame, as soon as it has a CAPTURE buffer. ---
 // A sample's last byte: LastPlain, or LastLarger for the first of a stream that goes on at 512 x 1024.
 constexpr uint8_t LastPlain = 0, LastLarger = 1;
+struct QcomIrisBuffer { IOMemoryDescriptor *memory; };
 struct Device {
     std::recursive_mutex lock;
     bool open = false, outputOn = false, captureOn = false, larger = false, toldSize = false;
     uint32_t session = 0;
-    struct Slot { IOMemoryDescriptor *memory; bool queued; } capture[32] = {};
+    struct Slot { IOMemoryDescriptor *memory; const QcomIrisBuffer *map; bool queued; } capture[32] = {};
     struct Frame { uint32_t index; int64_t frame; uint8_t last; };
     std::deque<Frame> frames;
     std::vector<int64_t> decoded;
+    unsigned maps = 0, unmaps = 0, lent = 0, opens = 0;
+    int failMaps = 0, failStreamoff = 0;
 } gDevice;
 static void (*gSink)(void *, const uint8_t *, uint32_t);
 static uint32_t captureRows() { return gDevice.larger ? 1024 : 512; }
@@ -168,6 +185,7 @@ int iris_media_open(unsigned, uint32_t *session) {
     assert(!gDevice.open);
     gDevice.open = true;
     gDevice.larger = gDevice.toldSize = false;
+    ++gDevice.opens;
     *session = ++gDevice.session;
     return 0;
 }
@@ -202,6 +220,7 @@ int iris_media_ioctl(unsigned, uint32_t, uint32_t code, void *payload, uint32_t,
             if (words[0] == TypeOutputMplane) d.outputOn = true;
             else { d.captureOn = true; d.toldSize = false; }
         } else if (code == IocStreamoff && words[0] == TypeCaptureMplane) {
+            if (d.failStreamoff) { --d.failStreamoff; return 5; }
             for (Device::Slot &slot : d.capture) hold(slot, false);
             d.captureOn = false;
             if (d.toldSize) d.larger = true;
@@ -212,7 +231,7 @@ int iris_media_ioctl(unsigned, uint32_t, uint32_t code, void *payload, uint32_t,
     if (code == IocStreamon) pump();
     return 0;
 }
-int iris_media_qbuf(unsigned, uint32_t, void *buffer, IOMemoryDescriptor *memory, const QcomIrisBuffer *) {
+int iris_media_qbuf(unsigned, uint32_t, void *buffer, IOMemoryDescriptor *memory, const QcomIrisBuffer *map) {
     {
         std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
         const V4l2Buffer *b = static_cast<const V4l2Buffer *>(buffer);
@@ -221,13 +240,30 @@ int iris_media_qbuf(unsigned, uint32_t, void *buffer, IOMemoryDescriptor *memory
             gDevice.frames.push_back({b->index, b->sec, bytes[b->plane.bytesused - 1]});
         } else {
             Device::Slot &slot = gDevice.capture[b->index];
-            assert(!slot.queued && memory->wired());
-            slot = {memory, false};
+            assert(!slot.queued && memory->wired() && (!map || map->memory == memory));
+            slot = {memory, map, false};
             hold(slot, true);
+            if (map) ++gDevice.lent;
         }
     }
     pump();
     return 0;
+}
+int iris_media_map(unsigned, IOMemoryDescriptor *memory, uint64_t length, QcomIrisBuffer **map) {
+    std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
+    assert(memory->wired() && memory->getLength() >= length);
+    if (gDevice.failMaps) { --gDevice.failMaps; return 12; }
+    ++gDevice.maps;
+    *map = new QcomIrisBuffer{memory};
+    return 0;
+}
+void iris_media_unmap(QcomIrisBuffer *map) {
+    if (!map) return;
+    std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
+    assert(map->memory->wired());
+    for (const Device::Slot &slot : gDevice.capture) assert(!slot.queued || slot.map != map);
+    ++gDevice.unmaps;
+    delete map;
 }
 extern "C" {
 volatile uint32_t qcom_iris_av1_switches[QcomIrisAv1Switches] = QCOM_IRIS_AV1_DEFAULTS;
@@ -264,6 +300,7 @@ struct Player {
     std::deque<uint32_t> pool, shown;
     std::map<uint32_t, int32_t> replies;   // by type, the last one's error
     unsigned hold = 3;                     // surfaces on screen, or on their way to it
+    int failDbuf = -1;                     // so many Dbufs answered, then one refused; -1: none
     bool stop = false;
     uint64_t request = 0;
     int64_t given = 0;
@@ -285,7 +322,8 @@ struct Player {
             uint32_t id = 0;
             {
                 std::lock_guard<std::mutex> guard(lock);
-                if (!pool.empty()) { id = pool.front(); pool.pop_front(); }
+                if (failDbuf && !pool.empty()) { id = pool.front(); pool.pop_front(); }
+                if (failDbuf >= 0) --failDbuf;
             }
             Bytes r = start(h.type, FlagGuestReply, h.request);
             addParam(r, ",err", "=s32", number(id ? 0 : uint32_t(-1), 4));
@@ -348,8 +386,10 @@ struct Player {
     }
     explicit Player(const char (&codec)[5], uint32_t surfaces = 12, uint32_t first = 1) {
         gDevice.decoded.clear();
+        gDevice.maps = gDevice.unmaps = gDevice.lent = gDevice.opens = 0;
         for (uint32_t i = 0; i < Surfaces; ++i) gMemory[i] = i + 1;
         for (uint32_t i = 0; i < surfaces; ++i) pool.push_back(first + i);
+        vt_host_kept = KeepCounts();
         host = vt_host_client_open(this, take, &gPlayer, 1);
         thread = std::thread([this] { run(); });
         Bytes m = start(cc("+dec"), FlagRequest, ++request);
@@ -393,7 +433,7 @@ struct Player {
     Session *session() { return static_cast<Client *>(host)->sessions; }
     void end() {
         ask(start(cc("dinv"), FlagRequest, ++request), cc("dinv"));
-        assert(!session()->open && !wiredPages());
+        assert(!session()->open && !wiredPages() && !vt_host_kept.idleBytes && gDevice.maps == gDevice.unmaps);
         vt_host_client_close(host);
         { std::lock_guard<std::mutex> guard(lock); stop = true; }
         wake.notify_all();
@@ -482,7 +522,161 @@ static void testLostFrame() {
     vt_host_lost_frame = 0;
 }
 
+// --- The pool surfaces kept ready (kern.opd2515.vt_keep) ---
+static void frames(Player &p, int n, uint8_t last = LastPlain) {
+    for (int i = 0; i < n; ++i) p.give(vp9(false, last));
+    p.settle();
+}
+static void waitIdleGone(unsigned ms) {
+    for (unsigned waited = 0; vt_host_kept.idleBytes && waited < ms; waited += 5) IOSleep(5);
+    assert(!vt_host_kept.idleBytes);
+}
+static void testKeep() {
+    // Off: nothing of the table's; on: made ready once each, and every picture where the player looks (the device model's check).
+    for (const uint32_t on : {0u, 1u}) {
+        vt_host_keep = on;
+        Player p("vp09");
+        p.give(vp9(true));
+        frames(p, 300);
+        for (int64_t f = 1; f <= p.given; ++f) assert(!p.of(f).error && !p.of(f).dropped);
+        if (on) assert(gDevice.maps == 12 && vt_host_kept.misses == 12 && vt_host_kept.hits > 280 && gDevice.lent > 300);
+        else assert(!gDevice.maps && !gDevice.lent && !vt_host_kept.hits && !vt_host_kept.misses);
+        p.end();
+    }
+    // Switched while it runs, and memory short: the idle ones go with the next picture, or without one within a second.
+    {
+        vt_host_keep = 0;
+        Player p("vp09");
+        p.give(vp9(true));
+        for (int round = 0; round < 6; ++round) {
+            vt_host_keep = 1;
+            frames(p, 40);
+            assert(vt_host_kept.idleBytes);
+            if (round & 1) memorystatus_vm_pressure_level = 1; else vt_host_keep = 0;
+            const uint32_t hits = vt_host_kept.hits;
+            if (round < 4) {
+                frames(p, 20);
+                IOSleep(5);   // the worker's last take
+                assert(!vt_host_kept.idleBytes && vt_host_kept.hits <= hits + 1);
+            } else {
+                waitIdleGone(1200);
+            }
+            assert(vt_host_kept.tight);
+            memorystatus_vm_pressure_level = 0;
+        }
+        assert(gDevice.opens == 1);
+        p.end();
+    }
+    // Paused: the idle ones go after a second, what the slots have stays, and it goes on.
+    {
+        vt_host_keep = 1;
+        Player p("vp09");
+        p.give(vp9(true));
+        frames(p, 40);
+        assert(vt_host_kept.idleBytes);
+        IOSleep(500);
+        assert(vt_host_kept.idleBytes);
+        waitIdleGone(700);
+        assert(p.session()->open && gDevice.opens == 1 && wiredPages() == 6 * bytesOf(1) / 4096);
+        frames(p, 40);
+        assert(vt_host_kept.idleBytes && gDevice.opens == 1);
+        p.end();
+    }
+    // Other memory behind a surface that the player has: never the old one (the device model's check).
+    {
+        Player p("vp09");
+        p.give(vp9(true));
+        for (uint32_t i = 0; i < 60; ++i) {
+            frames(p, 3);
+            std::lock_guard<std::mutex> guard(p.lock);
+            std::lock_guard<std::recursive_mutex> hold(gMemoryLock);
+            gMemory[p.shown.back()] = 1000 + i;
+        }
+        frames(p, 12);
+        assert(vt_host_kept.changed > 20 && vt_host_kept.hits > 60);
+        p.end();
+    }
+    // More surfaces than the host knows at once: a kept one's reference goes after its memory (the surface client's check).
+    {
+        Player p("vp09", 90);
+        p.give(vp9(true));
+        frames(p, 400);
+        assert(gLookedUp.size() <= 50 && vt_host_kept.expired + vt_host_kept.evicted > 300);
+        for (int64_t f = 1; f <= p.given; ++f) assert(!p.of(f).error && !p.of(f).dropped);
+        p.end();
+    }
+    // One kept that does not come again, and after it only surfaces that cannot be: the table has no need of its place.
+    {
+        gScattered = 10;
+        Player p("vp09", 90, 9);
+        p.give(vp9(true));
+        frames(p, 80);
+        assert(vt_host_kept.scattered > 70 && !vt_host_kept.evicted && vt_host_kept.expired == 1);
+        p.end();
+        gScattered = Surfaces;
+    }
+    // The device out of addresses: the idle ones go for it, and if that is not enough the picture's surface is made ready for it alone.
+    {
+        Player p("vp09");
+        p.give(vp9(true));
+        frames(p, 4);
+        gDevice.failMaps = 1;
+        frames(p, 20);
+        gDevice.failMaps = 100;
+        { std::lock_guard<std::mutex> guard(p.lock); for (const uint32_t id : p.pool) gMemory[id] += 500; }
+        frames(p, 40);
+        assert(vt_host_kept.refused);
+        gDevice.failMaps = 0;
+        frames(p, 40);
+        for (int64_t f = 1; f <= p.given; ++f) assert(!p.of(f).error && !p.of(f).dropped);
+        p.end();
+    }
+    // Another picture size inside the stream: none of the old pool's is left once the new CAPTURE queue is there. A device that does
+    // not stop: every one stays wired and mapped until the device session is closed.
+    for (const int refused : {0, 1}) {
+        Player p("vp09");
+        p.give(vp9(true));
+        frames(p, 40);
+        gDevice.failStreamoff = refused;
+        {
+            std::lock_guard<std::mutex> guard(p.lock);
+            for (uint32_t i = 0; i < 12; ++i) p.pool.push_front(Large + i);
+        }
+        p.give(vp9(true, LastLarger));
+        frames(p, 30, LastLarger);
+        const uint32_t errors = vt_host_errors;
+        p.settle();
+        assert(vt_host_errors == errors);
+        if (refused) {
+            assert(!gDevice.failStreamoff && p.of(p.given).dropped);   // up to the next key frame
+        } else {
+            assert(!p.of(p.given).dropped && gDevice.opens == 1);
+            std::lock_guard<std::recursive_mutex> hold(gMemoryLock);
+            for (uint32_t id = 1; id <= 12; ++id) if (gLookedUp.count(id)) expectUnwired(id);
+        }
+        p.end();
+    }
+    // The pool gives out before every slot has one: a session that copies, and nothing kept.
+    {
+        Player p("vp09");
+        p.failDbuf = 3;
+        p.give(vp9(true));
+        p.settle();
+        assert(!p.session()->direct && !vt_host_kept.idleBytes && gDevice.maps == 3 && gDevice.unmaps == 3 && !gDevice.lent);
+        p.end();
+    }
+    // Ended at any moment.
+    for (int n = 0; n < 40; ++n) {
+        Player p("vp09");
+        p.give(vp9(true));
+        for (int i = 0; i < n; ++i) p.give(vp9(false));
+        p.end();
+    }
+    vt_host_keep = 0;
+}
+
 int main() {
     testLostFrame();
+    testKeep();
     puts("vt_host_host_test: PASS");
 }

@@ -83,6 +83,7 @@ void     opd2515_agx_nm_status(char *buf, size_t cap);
 extern volatile uint32_t vt_host_encoder_props;
 extern volatile uint32_t vt_host_size_change;
 extern volatile uint32_t vt_host_lost_frame;
+extern volatile uint32_t vt_host_keep;
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -261,7 +262,7 @@ static struct sysctl_oid       gOidGpuShare = {};
 static struct sysctl_oid       gOidGpuFrameFence = {};
 static struct sysctl_oid       gOidGpuShareStatus = {};
 static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
-static struct sysctl_oid       gOidVtEncProps = {}, gOidVtSizeChange = {}, gOidVtLostFrame = {};
+static struct sysctl_oid       gOidVtEncProps = {}, gOidVtSizeChange = {}, gOidVtLostFrame = {}, gOidVtKeep = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -1384,6 +1385,15 @@ static int sysctlVtLostFrame(struct sysctl_oid *, void *, int, struct sysctl_req
     return 0;
 }
 
+static int sysctlVtKeep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(vt_host_keep);
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    vt_host_keep = static_cast<uint32_t>(val);
+    return 0;
+}
+
 static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
@@ -1527,6 +1537,7 @@ static void registerSysctls() {
     regChild(&gOidVtEncProps,  "vt_enc_props", kRwIntRoot, sysctlVtEncProps, "I", "Video encoder: 1=start at the first frame, with the app's settings, 2=and tell changes while encoding (0=off)");
     regChild(&gOidVtSizeChange,"vt_size_change", kRwIntRoot, sysctlVtSizeChange, "I", "Video decoder: follow a stream that changes its size inside it (0=off)");
     regChild(&gOidVtLostFrame, "vt_lost_frame", kRwIntRoot, sysctlVtLostFrame, "I", "Video decoder: 1=a frame that did not get to the device ends what later frames may refer to (0=off)");
+    regChild(&gOidVtKeep,      "vt_keep", kRwIntRoot, sysctlVtKeep, "I", "Video decoder: 1=the player's picture buffers stay wired and mapped between pictures, while memory is not short (0=off)");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }
