@@ -286,6 +286,10 @@ final class OPDMultiTouchKeyView: NSView {
     var slideToChangeKeyEnabled: Bool = false {
         didSet { stateMachine.config.enableSlideRetarget = slideToChangeKeyEnabled }
     }
+    /// Sliding left from Backspace deletes a word at a time.
+    var backspaceSwipeEnabled: Bool = false {
+        didSet { stateMachine.config.enableBackspaceSwipe = backspaceSwipeEnabled }
+    }
     var keySoundEnabled: Bool = true { didSet { soundEngine.enabled = keySoundEnabled } }
     var currentLayer: OPDKeyboardLayer = .letters {
         didSet {

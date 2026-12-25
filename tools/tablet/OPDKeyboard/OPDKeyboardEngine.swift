@@ -88,6 +88,8 @@ public struct OPDEngineConfig: Equatable, Sendable {
     public var flickCommitDyPt: CGFloat = 16.0
     public var flickMaxDurationSec: Double = 0.36
     public var flickMinVerticalRatio: CGFloat = 1.428
+    /// Default OFF: a finger that drifts while it holds Backspace would take whole words.
+    public var enableBackspaceSwipe: Bool = false
     public var backspaceSwipeWordStepPt: CGFloat = 32.0
     /// The switches below, and `enableKeyFlick`, are touch gestures that decide what a key types after
     /// the finger has landed. Keys they apply to are typed on the lift and do not repeat.
@@ -371,7 +373,7 @@ public final class OPDKeyStrokeStateMachine {
             // Measured as net travel: a finger resting on the key trembles by a point or so, and those
             // steps must not add up to a swipe.
             t.swipeDeleteAnchorX = max(t.swipeDeleteAnchorX, point.x)
-            if abs(point.y - t.downPoint.y) < 36.0 {
+            if config.enableBackspaceSwipe && abs(point.y - t.downPoint.y) < 36.0 {
                 while t.swipeDeleteAnchorX - point.x >= config.backspaceSwipeWordStepPt {
                     t.swipeDeleteAnchorX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true

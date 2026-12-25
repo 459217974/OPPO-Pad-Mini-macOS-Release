@@ -338,6 +338,7 @@ func testPasswordBackspaceAndContext(_ keys: [OPDEngineKeyRect]) {
     do {
         let pwSm = OPDKeyStrokeStateMachine()
         pwSm.isPasswordField = true
+        pwSm.config.enableBackspaceSwipe = true
         let d0 = pwSm.handleTouchDown(touchID: 20, point: bsPt, timestamp: 5.0, keys: keys)
         check(d0 == [.holdNextKey(touchID: 20), .emitBackspace(wordLevel: false)], "Password initial Backspace must be char-level, got \(d0)")
         let swPw = pwSm.handleTouchMove(touchID: 20, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 6.55, keys: keys)
@@ -379,8 +380,14 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     let cancelActs = sm.handleTouchUp(touchID: 12, point: CGPoint(x: qPt.x, y: qPt.y - 110), timestamp: 2.1, keys: keys)
     check(cancelActs.isEmpty, "Slide-off cancel must emit nothing, got \(cancelActs)")
 
-    // 3. Backspace left-swipe batch word deletion
+    // 3. Backspace left-swipe: off by default, one word per step when on
     let bsPt = centerOf("backspace", in: keys)
+    check(sm.handleTouchDown(touchID: 14, point: bsPt, timestamp: 2.5, keys: keys) == [.holdNextKey(touchID: 14), .emitBackspace(wordLevel: false)],
+          "Backspace deletes on landing")
+    check(sm.handleTouchMove(touchID: 14, point: CGPoint(x: bsPt.x - 70, y: bsPt.y), timestamp: 2.6, keys: keys).isEmpty,
+          "a swipe from Backspace deletes nothing more by default")
+    check(sm.handleTouchUp(touchID: 14, point: CGPoint(x: bsPt.x - 70, y: bsPt.y), timestamp: 2.7, keys: keys).isEmpty, "nor on the lift")
+    sm.config.enableBackspaceSwipe = true
     _ = sm.handleTouchDown(touchID: 15, point: bsPt, timestamp: 3.0, keys: keys)
     let sw1 = sm.handleTouchMove(touchID: 15, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 3.08, keys: keys)
     check(sw1 == [.emitBackspace(wordLevel: true)], "Backspace left-swipe must emit word-level delete, got \(sw1)")

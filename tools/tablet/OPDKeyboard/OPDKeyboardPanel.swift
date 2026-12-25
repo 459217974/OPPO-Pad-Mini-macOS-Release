@@ -997,6 +997,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
     private static let prefKeySpaceCursor = "KbdSpaceCursorEnabled"
     private static let prefKeySlideKey    = "KbdSlideToChangeKeyEnabled"
+    private static let prefKeyBackspaceSwipe = "KbdBackspaceSwipeEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
 
     @Published private(set) var isVisible: Bool = false
@@ -1095,6 +1096,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(slideToChangeKeyEnabled, forKey: Self.prefKeySlideKey)
             settingDidChange(OPDKeyboardRemote.toggleCommand("slidekey", slideToChangeKeyEnabled))
             keyView.slideToChangeKeyEnabled = slideToChangeKeyEnabled
+        }
+    }
+    @Published var backspaceSwipeEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(backspaceSwipeEnabled, forKey: Self.prefKeyBackspaceSwipe)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("backspaceswipe", backspaceSwipeEnabled))
+            keyView.backspaceSwipeEnabled = backspaceSwipeEnabled
         }
     }
     @Published var precisionLongPressRightClick: Bool = true {
@@ -1240,6 +1248,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.longPressVariantsEnabled = longPressVariantsEnabled
         keyView.spaceCursorEnabled = spaceCursorEnabled
         keyView.slideToChangeKeyEnabled = slideToChangeKeyEnabled
+        keyView.backspaceSwipeEnabled = backspaceSwipeEnabled
         topBarView.delegate = self
         topBarView.isFloating = floating
         layoutContainerSubviews(in: container.bounds.size)
@@ -1450,6 +1459,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.longPressVariantsEnabled, status.longPressVariantsEnabled)
         update(\.spaceCursorEnabled, status.spaceCursorEnabled)
         update(\.slideToChangeKeyEnabled, status.slideToChangeKeyEnabled)
+        update(\.backspaceSwipeEnabled, status.backspaceSwipeEnabled)
         update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
         objectWillChange.send()
         setMirroredVisibility(status.isVisible)
@@ -1512,6 +1522,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             longPressVariantsEnabled: longPressVariantsEnabled,
             spaceCursorEnabled: spaceCursorEnabled,
             slideToChangeKeyEnabled: slideToChangeKeyEnabled,
+            backspaceSwipeEnabled: backspaceSwipeEnabled,
             customShortcuts: customShortcuts.map(\.id)
         )
     }
@@ -1556,6 +1567,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySlideKey) != nil {
             slideToChangeKeyEnabled = ud.bool(forKey: Self.prefKeySlideKey)
+        }
+        if ud.object(forKey: Self.prefKeyBackspaceSwipe) != nil {
+            backspaceSwipeEnabled = ud.bool(forKey: Self.prefKeyBackspaceSwipe)
         }
         if ud.object(forKey: Self.prefKeyLongPress) != nil {
             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
@@ -1612,6 +1626,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "spacecursor:off": spaceCursorEnabled = false
         case "slidekey:on":   slideToChangeKeyEnabled = true
         case "slidekey:off":  slideToChangeKeyEnabled = false
+        case "backspaceswipe:on":  backspaceSwipeEnabled = true
+        case "backspaceswipe:off": backspaceSwipeEnabled = false
         case "layer:letters": keyView.currentLayer = .letters
         case "layer:numbers": keyView.currentLayer = .numbers
         case "layer:symbols": keyView.currentLayer = .symbols

@@ -414,6 +414,12 @@ func runAll() {
     keyView.injectSyntheticTouchMove(id: 401, point: NSPoint(x: bsPt.x - 18.0, y: bsPt.y))
     keyView.injectSyntheticTouchMove(id: 401, point: NSPoint(x: bsPt.x - 42.0, y: bsPt.y))
     keyView.injectSyntheticTouchUp(id: 401)
+    check(mockDelegate.bulkDeleteCount == bulkBefore, "G4: Backspace swipe must be off by default")
+    keyView.backspaceSwipeEnabled = true
+    keyView.injectSyntheticTouchDown(id: 402, point: bsPt)
+    keyView.injectSyntheticTouchMove(id: 402, point: NSPoint(x: bsPt.x - 42.0, y: bsPt.y))
+    keyView.injectSyntheticTouchUp(id: 402)
+    keyView.backspaceSwipeEnabled = false
     check(mockDelegate.bulkDeleteCount > bulkBefore, "G4: Backspace left-swipe did not trigger bulk delete")
     check(keyView.keyplaneRebuildCount == rebuildsBeforeG4, "G4: Backspace swipe rebuilt keyplane!")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G4: Backspace swipe invoked full-view draw(_:)!")
@@ -691,12 +697,14 @@ func runHeldKeySuite() {
     check(mock.bulkDeleteCount == bulkBefore, "a resting finger must not count as a swipe")
 
     // A swipe lets go of the key before it deletes words.
+    keyView.backspaceSwipeEnabled = true
     keyView.injectSyntheticTouchDown(id: 42, point: bs)
     keyView.injectSyntheticTouchMove(id: 42, point: NSPoint(x: bs.x - 36, y: bs.y))
     wait(0.05)
     check(bridge.isIdle, "a swiping finger holds no key")
     keyView.injectSyntheticTouchUp(id: 42)
     wait(0.05)
+    keyView.backspaceSwipeEnabled = false
     let swiped = presses()
     check(swiped == ["0:\(OPDHidKey.backspace)", "\(OPDHidMod.opt):\(OPDHidKey.backspace)"], "swipe on Backspace: \(swiped)")
     print("PASS: kbd held keys (down with the finger, up with the finger, renewed for the driver)")

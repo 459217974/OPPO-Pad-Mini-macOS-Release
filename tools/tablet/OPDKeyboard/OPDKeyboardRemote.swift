@@ -85,8 +85,9 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var keyFlickEnabled: Bool
     var longPressVariantsEnabled: Bool
     var spaceCursorEnabled: Bool
-    /// Missing in the reports of a keyboard that has no such setting.
+    /// The optional settings are missing in the reports of a keyboard that does not have them.
     var slideToChangeKeyEnabled: Bool?
+    var backspaceSwipeEnabled: Bool?
     var customShortcuts: [String]
 
     func encoded() -> String? {
