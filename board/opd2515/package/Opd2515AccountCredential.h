@@ -8,3 +8,5 @@
 // AppleKeyStore has started. opd-unlockd takes a missing sysctl as "not answered" and falls back to password hashes.
 extern "C" void opd2515_fv_publish(void);
 extern "C" IOReturn opd2515_fv_external_method(uint32_t selector, IOExternalMethodArguments *args);
+// Copies the password that a dialog has put into an ACM context. It has not been checked. The caller wipes `out`.
+extern "C" IOReturn opd2515_acm_copy_password(const uint8_t handle[16], uint8_t *out, size_t capacity, size_t *length);

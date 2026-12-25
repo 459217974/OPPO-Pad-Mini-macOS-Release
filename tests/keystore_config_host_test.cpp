@@ -65,7 +65,7 @@ struct Request {
     uint32_t structureOutputDescriptorSize = 0;
 
     explicit Request(Descriptor &d) : structureOutputDescriptor(&d), structureOutputDescriptorSize(capacity) {}
-    int32_t query() { return opd2515_aks::getConfiguration(*this, errors); }
+    int32_t query(uint32_t seconds = 0) { return opd2515_aks::getConfiguration(*this, errors, seconds); }
 };
 
 #if XNU_TARGET_OS_OSX
@@ -124,6 +124,33 @@ static void testDecoder() {
 
 static void checkOutput(const uint8_t *data, uint32_t size) {
     assert(size == n && validConfig(data, size) && std::memcmp(data, expected, n) == 0);
+}
+
+static void testSeconds() {
+    const struct { uint32_t seconds; std::array<uint8_t, 4> value; uint8_t length; } cases[] = {
+        {5, {5}, 1}, {127, {0x7f}, 1}, {128, {0, 0x80}, 2}, {300, {0x01, 0x2c}, 2}, {14400, {0x38, 0x40}, 2},
+        {0x8000, {0, 0x80, 0}, 3}, {0x800000, {0, 0x80, 0, 0}, 4}, {0x7fffffff, {0x7f, 0xff, 0xff, 0xff}, 4},
+    };
+    for (const auto &c : cases) {
+        std::array<uint8_t, 24> want{}, got;
+        std::memcpy(want.data(), expected, 19);
+        want[1] = uint8_t(0x11 + c.length);
+        want[12] = uint8_t(6 + c.length);
+        want[18] = c.length;
+        std::memcpy(want.data() + 19, c.value.data(), c.length);
+        got.fill(guard);
+        want[19u + c.length] = guard;
+        Descriptor unused;
+        Request r(unused);
+        r.structureOutputDescriptor = nullptr;
+        r.structureOutput = got.data();
+        r.structureOutputSize = 18u + c.length;
+        assert(r.query(c.seconds) == errors.noSpace);
+        r.structureOutputSize = 24;
+        assert(r.query(c.seconds) == 0 && r.structureOutputSize == 19u + c.length);
+        assert(std::memcmp(want.data(), got.data(), 20u + c.length) == 0);
+        assert(r.query(0x80000000u) == errors.badArgument);
+    }
 }
 
 static void testOutputs(uint64_t handle, uint32_t size) {
@@ -219,6 +246,7 @@ int main() {
     d.check(1, 1, n);
     checkOutput(d.bytes.data() + 1, original.structureOutputDescriptorSize);
     testDecoder();
+    testSeconds();
     testRejections();
     testFailures();
     for (uint64_t handle : std::array<uint64_t, 3>{device, 0xfffffffdULL, 0x12345678fffffffdULL}) {

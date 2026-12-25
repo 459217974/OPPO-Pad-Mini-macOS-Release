@@ -65,6 +65,7 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "companion/OPDUnlock-kit.tar.zst",
         (
             "tools/tablet/OPDUnlock",
+            "board/opd2515/package/Opd2515KeyStoreGraceProto.h",
             "tools/tablet/OPDKeyboard/OPDBuiltinDisplay.h",
             "board/opd2515/package/Opd2515OrientProto.h",
             "board/opd2515/package/Opd2515TouchGesture.h",

@@ -57,6 +57,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$REPO_ROOT/board/opd2515/package" -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/opd-unlockd.mm" "$SCRIPT_DIR/OPDIdleDisplayMonitor.mm" "$SCRIPT_DIR/OPDPowerStateRelay.mm" \
+  "$SCRIPT_DIR/OPDScreenLockDelay.mm" \
   -framework Foundation -framework OpenDirectory -framework Security -framework IOKit \
   -framework CoreFoundation -framework ApplicationServices -framework SystemConfiguration -framework ServiceManagement -lbsm \
   -o "$OUT_DIR/opd-unlockd"

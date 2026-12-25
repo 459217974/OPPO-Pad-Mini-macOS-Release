@@ -63,6 +63,7 @@ UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 FV_CREDENTIAL_HOST_TEST_CPP = ROOT / "tests/fv_credential_host_test.cpp"
+KEYSTORE_GRACE_HOST_TEST_CPP = ROOT / "tests/keystore_grace_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
@@ -729,6 +730,7 @@ def gate_c_host_unit_test(
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
         ("fv_credential_host_test", FV_CREDENTIAL_HOST_TEST_CPP),
+        ("keystore_grace_host_test", KEYSTORE_GRACE_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
@@ -1330,7 +1332,8 @@ def gate_c_host_unit_test(
             jobs.append(lambda src=unlock_mm: _run_unlock_mm(src.stem, src))
     service_mm, monitor_mm = ROOT / "tests/unlock_service_host_test.mm", UNLOCK_DIR / "OPDIdleDisplayMonitor.mm"
     if run_macos and service_mm.is_file() and monitor_mm.is_file():
-        jobs.append(lambda: _run_unlock_mm(service_mm.stem, service_mm, (monitor_mm, UNLOCK_DIR / "OPDPowerStateRelay.mm")))
+        jobs.append(lambda: _run_unlock_mm(service_mm.stem, service_mm, (monitor_mm, UNLOCK_DIR / "OPDPowerStateRelay.mm",
+                                                                              UNLOCK_DIR / "OPDScreenLockDelay.mm")))
 
     pen_bridge_m = ROOT / "tests/pen_bridge_host_test.m"
     if run_macos and pen_bridge_m.is_file():

@@ -4,7 +4,7 @@
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 """Build OPD2515 Stage 3 core drivers against the macOS 27.3 (26C5035r) arm64e ABI:
   1. GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe)
-  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential)
+  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential + Opd2515KeyStoreGrace)
   3. SoftwareAES (NativeAES + SoftwareAesProbe)
   4. VerifiedRoot + RootPolicies + RootWindows + RamBlock + RO UFS 4.0 Block Storage
      (pinned IOStorageFamily with TARGET_OS_OSX=1)
@@ -2305,11 +2305,16 @@ require(state_cases.count(state_check) == 1 and keyevents_text.count(state_check
         'AppleKeyStoreState query changed: recheck the OPD2515 system keychain backport')
 state_labels = '        case kSelDeviceState:\n        case kSelExtendedDeviceState: {'
 require(keyevents_text.count(state_labels) == 1 and keyevents_text.count('case kSelDeviceState:') == 1
-        and keyevents_text.count('case kSelExtendedDeviceState:') == 1 and 'case 31:' not in keyevents_text,
-        'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 31 backport')
+        and keyevents_text.count('case kSelExtendedDeviceState:') == 1
+        and not re.search(r'case 3[01]:|= 3[01][,;]', keyevents_text),
+        'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 30 and 31 backport')
 config_case = """        case 31: // aks_get_configuration
             rc = opd2515_aks::getConfiguration(*args, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError});
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError}, opd2515_grace_seconds());
+            break;
+        case opd2515_grace::kSelSetConfiguration: // aks_set_configuration
+        case opd2515_grace::kSelGraceTake: case opd2515_grace::kSelGraceAnswer: case opd2515_grace::kSelGraceRestore:
+            rc = opd2515_grace_external_method(selector, args);
             break;
 """
 # The account credential selectors go to Opd2515AccountCredential (aks-fv, off by default).
@@ -2325,7 +2330,8 @@ keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + fv_case + state_labels)
 write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n#include "Opd2515KeyStoreConfig.h"\n'
-                 '#include "Opd2515AccountCredential.h"\n' + keyevents_text)
+                 '#include "Opd2515AccountCredential.h"\n#include "Opd2515KeyStoreGrace.h"\n'
+                 '#include "Opd2515KeyStoreGraceService.h"\n' + keyevents_text)
 compile_cpp(keyevents_src, BOARD_OUT / 'NativeKeyStoreEvents.o', ('-I', str(KITS)))
 keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2532,6 +2538,7 @@ crash_dump_src = KITS / 'Opd2515CrashDump.cpp'
 dpu_probe_src = KITS / 'Opd2515DpuProbe.cpp'
 hw_survey_src = KITS / 'Opd2515HwSurvey.cpp'
 account_credential_src = KITS / 'Opd2515AccountCredential.cpp'
+keystore_grace_src = KITS / 'Opd2515KeyStoreGrace.cpp'
 buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
@@ -2561,6 +2568,8 @@ board_tasks = [
     (compile_cpp, dpu_probe_src, BOARD_OUT / 'Opd2515DpuProbe.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, hw_survey_src, BOARD_OUT / 'Opd2515HwSurvey.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, account_credential_src, BOARD_OUT / 'Opd2515AccountCredential.o',
+     ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, keystore_grace_src, BOARD_OUT / 'Opd2515KeyStoreGrace.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, buttons_src, BOARD_OUT / 'Opd2515Buttons.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3356,6 +3365,7 @@ objects = [
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
     BOARD_OUT / 'Opd2515AccountCredential.o',
+    BOARD_OUT / 'Opd2515KeyStoreGrace.o',
     BOARD_OUT / 'Opd2515Buttons.o',
     BOARD_OUT / 'Opd2515Rtc.o',
     BOARD_OUT / 'Opd2515FastChg.o',
@@ -3479,6 +3489,10 @@ sources = [
     KITS / 'Opd2515AcmCredential.h',
     KITS / 'Opd2515FvCredential.h',
     KITS / 'Opd2515SecureCrypto.h',
+    keystore_grace_src,
+    KITS / 'Opd2515KeyStoreGrace.h',
+    KITS / 'Opd2515KeyStoreGraceProto.h',
+    KITS / 'Opd2515KeyStoreGraceService.h',
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
     KITS / 'Opd2515BatteryPack.h',
