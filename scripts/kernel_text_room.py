@@ -20,7 +20,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_BASE = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos"
-LINKED = "tree/build/xnu/ios-obj/mach.development.bcm2837.unstripped"
+LINKED = "tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
 WARN_BELOW = 32 * 1024
 PAGE = 0x1000  # XnuPrelink maps __TEXT in whole 4 KiB pages when 16 KiB pages do not fit
 TOP = 12

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -105,6 +106,23 @@ class KernelTextRoomTests(unittest.TestCase):
             self.assertIn(f"{0x12345 - 0x11000} too many", lines[0])
             # Code and the string that both objects use belong to neither.
             self.assertEqual([line.split() for line in lines[2:]], [["309", "big.o"], ["10", "lib.a(small.o)"]])
+
+    def test_command_line_reads_the_build_output_tree(self):
+        log, linked = self.failed_build(
+            "ValueError: No room for 0x13000 bytes in __PRELINK_TEXT: the largest free run is 0x11750 bytes")
+        out = self.path / "out"
+        for source, target in ((log, "logs/prelink.log"),
+                               (linked, "tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped")):
+            (out / target).parent.mkdir(parents=True)
+            source.rename(out / target)
+        (out / "kernel").mkdir()
+        (out / "kernel/kernel.macho").write_bytes(fileset(0x11000 - 100))
+        for arguments, expected in ((["--failed-since", "0"], "309  big.o"), ([], "100 bytes left")):
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", ["kernel_text_room.py", "--out-base", str(out), *arguments]), \
+                    redirect_stdout(output):
+                self.assertEqual(room.main(), 0)
+            self.assertIn(expected, output.getvalue())
 
     def test_other_failures_and_old_logs_print_nothing(self):
         log, linked = self.failed_build("ValueError: No room for 0x13000 bytes in __DATA: the largest free run is 0x10 bytes")
