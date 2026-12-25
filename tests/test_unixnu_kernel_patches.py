@@ -13,7 +13,7 @@ Validates:
   4. board.toml retains required safety settings (gpu_backend stays m2v/Turnip;
      no accidental sleep-disabled/rosv regression).
   5. When work/UniXNU is checked out locally:
-     - NativeRamBlock.cpp preserves all 7 RamPagePool inline-patch anchors used
+     - NativeRamBlock.cpp preserves all inline-patch anchors used
        by build-opd2515-drivers.py (and leaves zero unpatched IOMallocZero(4096)).
      - XnuPrelink Python unit tests (test_*.py) pass.
      - setup_build.sh passes `bash -n`.
@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -168,6 +169,15 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "sm8845_ufs_esp_write_blocks",
                 "OPD_UFS_ESP_MAX_LEASE_S",
             ],
+            "0047-opd2515-ufs-write-faults.patch": [
+                "opd_ufs_retry_next",
+                "opd_ufs_q_can_alloc",
+                "OPD_UFS_WRITE_TIMEOUT_US",
+                "OPD_UFS_SYNC_TIMEOUT_US",
+                "sm8845_ufs_failure_text",
+                "sm8845_ufs_get_io_stats",
+                "sm8845_ufs_inject_busy",
+            ],
             "0040-opd2515-necp-standalone-signing-identifier.patch": [
                 "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
                 "kernel_policy->cond_signing_identifier != NULL",
@@ -201,6 +211,23 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertNotIn("#define HAS_CLUSTER", amp_patch, "0033 must never define HAS_CLUSTER on SM8845")
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
         self.assertIn('"armcpu-edge=1"', board_toml, "board.toml must pass armcpu-edge=1 for sched_edge_cpu_init_completed")
+
+    def test_ufs_queue_header_matches_the_kernel_copy(self) -> None:
+        # The kernel gets the queue header from the patches, the host tests and the drivers from the package.
+        name = "bsd/dev/opd2515_ufs_queue.h"
+        with tempfile.TemporaryDirectory() as td:
+            for entry in _parse_series(SERIES_FILE):
+                text = (XNU_DIR / entry).read_text(encoding="utf-8")
+                m = re.search(
+                    rf"^--- (?:a/{re.escape(name)}|/dev/null)\n\+\+\+ b/{re.escape(name)}\n(?:[@+ \\-].*\n|\n)*?(?=^diff |^--- |\Z)",
+                    text, re.M,
+                )
+                if m is None:
+                    continue
+                res = subprocess.run(["patch", "-p1", "-s", "-d", td], input=m.group(0), capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"{entry}: {res.stdout}{res.stderr}")
+            built = (Path(td) / name).read_text(encoding="utf-8")
+        self.assertEqual(built, (BOARD_DIR / "package" / "Opd2515UfsQueue.h").read_text(encoding="utf-8"))
 
     def test_upstream_p0_patches_do_not_overlap_each_other(self) -> None:
         touched: dict[str, list[str]] = {}

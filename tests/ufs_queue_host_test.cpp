@@ -319,6 +319,123 @@ void testQd1FallbackAndDescriptors() {
     assert(opd_ufs_utrd_dw7(64u) == (((1024u / 4u) << 16) | 64u));
 }
 
+OpdUfsResult answer(uint8_t ocs, uint8_t response, uint8_t scsi, uint8_t trans = OPD_UFS_UPIU_RESPONSE) {
+    uint8_t resp[64] = {};
+    resp[0] = trans;
+    resp[6] = response;
+    resp[7] = scsi;
+    OpdUfsResult r = {};
+    r.us = 77u;
+    opd_ufs_classify(ocs, resp, &r);
+    assert(r.us == 77u);
+    return r;
+}
+
+void testAnswersAndRetry() {
+    assert(answer(0, 0, 0).end == OPD_UFS_END_OK);
+    assert(answer(5, 0, 8).end == OPD_UFS_END_OCS && answer(5, 0, 8).scsi == 0); // the UPIU is not valid then
+    assert(answer(0, 1, 0).end == OPD_UFS_END_STATUS);
+
+    // CHECK CONDITION with fixed-format sense: UNIT ATTENTION, power on or reset
+    uint8_t resp[64] = {};
+    resp[0] = OPD_UFS_UPIU_RESPONSE;
+    resp[7] = OPD_UFS_SCSI_CHECK;
+    resp[33] = 18;
+    resp[34] = 0x70;
+    resp[36] = 0x06;
+    resp[46] = 0x29;
+    resp[47] = 0x01;
+    OpdUfsResult ua = {};
+    opd_ufs_classify(0, resp, &ua);
+    assert(ua.end == OPD_UFS_END_STATUS && ua.sense_key == 6 && ua.asc == 0x29 && ua.ascq == 1);
+    resp[33] = 0; // no sense data
+    opd_ufs_classify(0, resp, &ua);
+    assert(ua.end == OPD_UFS_END_STATUS && ua.sense_key == 0 && ua.asc == 0);
+
+    // Only BUSY and TASK SET FULL are sent again: 5 times, 10..200 ms, growing
+    const uint8_t again[] = {OPD_UFS_SCSI_BUSY, OPD_UFS_SCSI_TSF};
+    for (uint8_t scsi : again) {
+        const OpdUfsResult busy = answer(0, 0, scsi);
+        uint32_t used = 0, last = 0, n = 0;
+        while (uint32_t ms = opd_ufs_retry_next(&used, &busy, false)) {
+            assert(ms >= 10 && ms <= 200 && ms > last);
+            last = ms;
+            n++;
+        }
+        assert(n == 5 && used == OPD_UFS_RETRY_MAX && last == 200);
+    }
+    for (unsigned scsi = 0; scsi < 256; ++scsi) {
+        const OpdUfsResult r = answer(0, 0, (uint8_t)scsi);
+        assert(opd_ufs_is_busy(&r) == (scsi == 0x08 || scsi == 0x28));
+    }
+    uint32_t used = 0;
+    OpdUfsResult r = answer(5, 0, 8);
+    assert(opd_ufs_retry_next(&used, &r, false) == 0);
+    r = answer(0, 1, 8); // target failure
+    assert(opd_ufs_retry_next(&used, &r, false) == 0);
+    r = answer(0, 0, 8, 0x3f); // not a Response UPIU
+    assert(opd_ufs_retry_next(&used, &r, false) == 0);
+    r = answer(0, 0, 8);
+    r.end = OPD_UFS_END_TIMEOUT; // a timed-out command may still run
+    assert(opd_ufs_retry_next(&used, &r, false) == 0 && used == 0);
+}
+
+void testInjectedBusyCannotFail() {
+    static_assert(OPD_UFS_INJECT_MAX < OPD_UFS_RETRY_MAX, "a test must stay below the retry limit");
+    OpdUfsIoStats st = {};
+    OpdUfsResult r = {};
+    assert(!opd_ufs_inject_take(&st, &r)); // off by default
+    assert(!opd_ufs_inject_set(&st, 3) && !opd_ufs_inject_set(&st, 0xffffffffu) && st.inject_pending == 0);
+    assert(opd_ufs_inject_set(&st, 2));
+
+    // Two test answers, then a device that is really busy 5 times: the command still succeeds.
+    uint32_t used = 0, sent = 0, tries = 0;
+    for (;;) {
+        const bool injected = opd_ufs_inject_take(&st, &r);
+        if (!injected) r = answer(0, 0, ++sent <= 5 ? 8 : 0);
+        tries++;
+        if (r.end == OPD_UFS_END_OK) break;
+        assert(opd_ufs_retry_next(&used, &r, injected) != 0);
+    }
+    assert(sent == 6 && tries == 8 && used == 5);
+    assert(st.inject_pending == 0 && st.injected == 2 && !opd_ufs_inject_take(&st, &r)); // back to off
+    assert(opd_ufs_inject_set(&st, 1) && opd_ufs_inject_set(&st, 0) && !opd_ufs_inject_take(&st, &r));
+}
+
+void testSlotOutOfServiceEndsTheWait() {
+    OpdUfsQueueState q = {};
+    opd_ufs_q_init(&q, 2);
+    uint32_t s = 99;
+    assert(opd_ufs_q_alloc_slot(&q, &s) && s == 0);
+    assert(opd_ufs_q_can_alloc(&q, true)); // in use: worth waiting for
+    assert(opd_ufs_q_mark_inflight(&q, 0));
+    opd_ufs_q_mark_timeout(&q, 0);
+    opd_ufs_q_free_slot(&q, 0);
+    assert(!opd_ufs_q_can_alloc(&q, true) && opd_ufs_q_can_alloc(&q, false));
+    assert(opd_ufs_q_alloc_slot(&q, &s) && s == 1);
+    assert(opd_ufs_q_can_alloc(&q, false));
+    opd_ufs_q_mark_timeout(&q, 1);
+    opd_ufs_q_free_slot(&q, 1);
+    assert(!opd_ufs_q_can_alloc(&q, false));
+}
+
+void testStatisticsAndLogLimit() {
+    OpdUfsIoStats st = {};
+    opd_ufs_stat_time(&st, OPD_UFS_OP_WRITE, 1000000u); // exactly 1 s is not over 1 s
+    opd_ufs_stat_time(&st, OPD_UFS_OP_WRITE, 2500000u);
+    opd_ufs_stat_time(&st, OPD_UFS_OP_WRITE, 10u);
+    opd_ufs_stat_time(&st, OPD_UFS_OP_SYNC, 6000000u);
+    opd_ufs_stat_time(&st, OPD_UFS_OP_READ, 9000000u);
+    assert(st.write_max_us == 2500000u && st.write_slow == 1 && st.sync_max_us == 6000000u && st.sync_slow == 1);
+
+    OpdUfsLogLimit l = {};
+    uint32_t dropped = 99;
+    for (uint32_t i = 0; i < OPD_UFS_LOG_BURST; ++i) assert(opd_ufs_log_allow(&l, 1000 + i, &dropped) && dropped == 0);
+    for (uint32_t i = 0; i < 50; ++i) assert(!opd_ufs_log_allow(&l, 2000 + i, &dropped));
+    assert(opd_ufs_log_allow(&l, 2000 + OPD_UFS_LOG_GAP_US, &dropped) && dropped == 50);
+    assert(!opd_ufs_log_allow(&l, 2001 + OPD_UFS_LOG_GAP_US, &dropped));
+}
+
 } // namespace
 
 int main() {
@@ -326,6 +443,10 @@ int main() {
     testEspWriteWindowSecurity();
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
-    std::printf("PASS: ufs_queue_host_test (4/4 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    testAnswersAndRetry();
+    testInjectedBusyCannotFail();
+    testSlotOutOfServiceEndsTheWait();
+    testStatisticsAndLogLimit();
+    std::printf("PASS: ufs_queue_host_test (8/8 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost slots, statistics + ASan/UBSan)\n");
     return 0;
 }
