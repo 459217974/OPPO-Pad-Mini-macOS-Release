@@ -1172,7 +1172,7 @@ int QcomIrisDeviceSend(const void *message, uint32_t size) { return qcom_iris_co
 bool QcomIrisDeviceWait(struct qcom_iris_session *s, unsigned ms) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    while (!s->responded && s->state != QcomIrisError && mach_absolute_time() < deadline) {
+    while (qcom_iris_core_answer_pending(&gV.core, s) && mach_absolute_time() < deadline) {
         IOLockSleepDeadline(gV.lock, s, deadline, THREAD_UNINT);
     }
     return s->responded;

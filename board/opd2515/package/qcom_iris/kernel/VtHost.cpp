@@ -2492,11 +2492,12 @@ void closeDevice(Session *s) {
         if (s->outputStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
         type = TypeCaptureMplane;
         if (s->captureStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
+        unregisterSession(s);
+        iris_media_close(s->device, s->v4l2);
+        // The device is done with every buffer only now: a STREAMOFF that failed gave none back.
         for (Mapped &m : s->output) unmapBuffer(s, m);
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
-        unregisterSession(s);
-        iris_media_close(s->device, s->v4l2);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
     s->captureCount = 0;

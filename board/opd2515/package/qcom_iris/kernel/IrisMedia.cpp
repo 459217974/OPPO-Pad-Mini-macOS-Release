@@ -77,7 +77,7 @@ struct Slot {
     bool mapped, queued;
 };
 struct Media {
-    bool used, encoder, added, opened, failed, delayEnabled;
+    bool used, closing, encoder, added, opened, failed, delayEnabled;
     uint32_t device;
     uint32_t delay;
     uint32_t id;
@@ -106,8 +106,9 @@ void (*gSink[IrisMediaDevices])(void *, const uint8_t *, uint32_t);
 void *gSinkContext[IrisMediaDevices];
 
 IOLock *lock() { return QcomIrisDeviceLock(); }
+/* Not one that is being closed: the wait for the firmware's answer drops the lock. */
 Media *find(uint32_t id) {
-    for (Media &m : gTable) if (m.used && m.id == id) return &m;
+    for (Media &m : gTable) if (m.used && !m.closing && m.id == id) return &m;
     return nullptr;
 }
 Media *ofIris(struct qcom_iris_session *is) {
@@ -266,15 +267,15 @@ int openIris(Media *m) {
     }
     return 0;
 }
+/* After it the client's buffers may be unmapped: the firmware is done with them. */
 void closeIris(Media *m) {
     struct qcom_iris_core *core = QcomIrisDeviceCore();
     if (m->opened) {
         if (m->iris.state == QcomIrisStreaming || m->iris.state == QcomIrisOutputStreaming) qcom_iris_session_stop(&m->iris, false);
         if (m->iris.state == QcomIrisStreaming || m->iris.state == QcomIrisInputStreaming) qcom_iris_session_stop(&m->iris, true);
-        qcom_iris_session_close(&m->iris);
         m->opened = false;
     }
-    if (m->added && core) { qcom_iris_core_remove_session(core, &m->iris); m->added = false; }
+    if (m->added && core) { qcom_iris_core_close_session(core, &m->iris); m->added = false; }
 }
 
 /* The firmware's bit depth word: luma << 16 | chroma. */
@@ -620,6 +621,7 @@ int iris_media_close(unsigned device, uint32_t session) {
     IOLockLock(lock());
     Media *m = find(session);
     if (m && m->device == device) {
+        m->closing = true;
         closeIris(m);
         unmapQueue(m, true);
         unmapQueue(m, false);

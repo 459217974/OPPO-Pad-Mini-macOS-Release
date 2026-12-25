@@ -126,8 +126,9 @@ void qcom_iris_core_deinit(struct qcom_iris_core *c)
         c->ops->unload_firmware(c->ops->context);
         if (!resumed) power_off(c);
         c->state = QcomIrisCoreDeinit;
+        c->firmware_run++;
     }
-    c->usage--;
+    if (!resumed) c->usage--;
     c->suspended = false;
 }
 
@@ -229,7 +230,7 @@ uint32_t qcom_iris_core_session_id(struct qcom_iris_core *c)
 int qcom_iris_core_add_session(struct qcom_iris_core *c, struct qcom_iris_session *s)
 {
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
-        if (!c->sessions[i]) {c->sessions[i] = s; return 0;}
+        if (!c->sessions[i]) {c->sessions[i] = s; s->firmware_run = c->firmware_run; return 0;}
     return -EBUSY;   /* iris_check_session_supported: max_session_count */
 }
 
@@ -237,6 +238,30 @@ void qcom_iris_core_remove_session(struct qcom_iris_core *c, struct qcom_iris_se
 {
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
         if (c->sessions[i] == s) c->sessions[i] = NULL;
+}
+
+bool qcom_iris_core_answer_pending(const struct qcom_iris_core *c, const struct qcom_iris_session *s)
+{
+    return !s->responded && c->state == QcomIrisCoreInit && s->firmware_run == c->firmware_run &&
+           (s->state != QcomIrisError || s->awaited == HFI_CMD_CLOSE);
+}
+
+int qcom_iris_core_close_session(struct qcom_iris_core *c, struct qcom_iris_session *s)
+{
+    int ret = s->firmware_run == c->firmware_run ? qcom_iris_session_close(s) : -EIO;
+    qcom_iris_core_remove_session(c, s);
+    if (!ret) return 0;
+    if (s->firmware_run == c->firmware_run) {
+        /* A firmware in its error state counts as well: its hardware runs until it is powered off. */
+        char line[96];
+        snprintf(line, sizeof line, "iris: session %u not closed (%d), stopping the firmware", s->session_id, ret);
+        note(c, line);
+        qcom_iris_core_deinit(c);
+        for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
+            if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], QCOM_IRIS_ERROR_STOPPED);
+    }
+    qcom_iris_session_discard(s);
+    return ret;
 }
 
 /* The firmware's reason for a crash: text after the size word of the SFR buffer, on one line. The firmware may leave it
@@ -333,6 +358,7 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
 
 void qcom_iris_core_recover(struct qcom_iris_core *c)
 {
+    if (c->state != QcomIrisCoreError) return;
     c->recoveries++;
     qcom_iris_core_deinit(c);
     qcom_iris_core_init(c);

@@ -72,6 +72,7 @@ struct qcom_iris_core {
     uint32_t system_errors, session_errors;
     uint64_t session_error_logged_ms;
     unsigned recoveries;
+    unsigned firmware_run;            /* counts the times the firmware was stopped and its hardware powered off */
     uint32_t debug_level;   /* the firmware debug message kinds asked for at init (qcom_iris_system_debug); 0: none */
     uint8_t message[QCOM_IRIS_CORE_PKT_SIZE];
     uint8_t command[512];
@@ -94,9 +95,18 @@ int qcom_iris_core_send(struct qcom_iris_core *, const void *message, uint32_t s
 uint32_t qcom_iris_core_session_id(struct qcom_iris_core *);
 int qcom_iris_core_add_session(struct qcom_iris_core *, struct qcom_iris_session *);
 void qcom_iris_core_remove_session(struct qcom_iris_core *, struct qcom_iris_session *);
+/* The last_error of sessions that ended because the driver stopped the firmware (outside the firmware's own error ranges). */
+#define QCOM_IRIS_ERROR_STOPPED 0x0600ffffu
+/* Closes and removes a session. When it returns, the firmware no longer uses any buffer of the session, internal or the client's:
+ * it said so, or it is stopped and powered off. A firmware that does not answer is stopped here, which ends the other sessions too;
+ * the next qcom_iris_core_init starts it again. Returns the reason when the firmware did not close the session itself. */
+int qcom_iris_core_close_session(struct qcom_iris_core *, struct qcom_iris_session *);
+/* Whether a session's wait goes on: no answer yet, and the firmware that got the command still runs. The answer to CLOSE is worth
+ * waiting for after a session error as well; the answer to STOP is not, as CLOSE follows. */
+bool qcom_iris_core_answer_pending(const struct qcom_iris_core *, const struct qcom_iris_session *);
 /* iris_hfi_isr_handler after the line was disabled: true when the caller enables the line again. */
 bool qcom_iris_core_thread(struct qcom_iris_core *);
-/* iris_sys_error_handler: deinit, then init again. */
+/* iris_sys_error_handler: deinit, then init again. Does nothing when the failed firmware has been stopped meanwhile. */
 void qcom_iris_core_recover(struct qcom_iris_core *);
 #ifdef __cplusplus
 }
