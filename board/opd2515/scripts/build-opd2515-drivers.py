@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -3201,6 +3202,19 @@ for old, new in ram_block_patches:
     ram_block_patched = ram_block_patched.replace(old, new, 1)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
 assert '__atomic_store_n(&directFailed' not in ram_block_patched, 'NativeRamBlock.cpp stops its writes without logging it'
+# Native __TEXT has to fit one free run of the collection's __PRELINK_TEXT, so every reader of a missing page shares one zero
+# page. The headers next to the generated source are found before those of drivers/RamBlock.
+def share_zero_page(name, text, count):
+    text, found = re.subn(r'static const uint8_t zero\[4096\] ?= ?\{\};', 'const uint8_t *const zero = ramZeroPage;', text)
+    assert found == count, f'{name}: {found} zero pages, {count} expected'
+    return text
+ram_block_patched = share_zero_page('NativeRamBlock.cpp', ram_block_patched, 2)
+for ram_header in ('SparseDisk.h', 'SeedDisk.h', 'DirectDisk.h'):
+    ram_text = share_zero_page(ram_header, (ROOT / 'drivers/RamBlock' / ram_header).read_text(), 1)
+    if ram_header == 'SparseDisk.h':
+        assert ram_text.count('#pragma once\n') == 1
+        ram_text = ram_text.replace('#pragma once\n', '#pragma once\n#include <stdint.h>\nstatic const uint8_t ramZeroPage[4096] = {};\n')
+    write_if_changed(STOR_OUT / ram_header, ram_text)
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
 compile_cpp(ram_block_src, STOR_OUT / 'NativeRamBlock.o',
