@@ -1450,7 +1450,8 @@ void wifiHandleHttRxAddba(const HttRxAddbaInfo &a) {
 }
 
 // Held around every change of the peer table and the clock in gWifi.awdl. Only the worker thread changes them, so it reads them
-// without the lock; opd2515_wifi_awdl_tx_eth() runs on the network's threads and reads them with it. Nothing that takes gWifi.lock
+// without the lock; opd2515_wifi_awdl_tx_eth() runs on the network's threads and reads them with it. AwdlPeerEntry::lastUnicastMs
+// is only used by the worker and needs no lock. Nothing that takes gWifi.lock
 // itself may be called inside.
 struct AwdlStateGuard {
     IOLock *held = gWifi.lock;
@@ -3575,7 +3576,10 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
                 }
                 if (ethLen >= 14u && memcmp(eth + 6u, gWifi.awdlMac, 6u) != 0) {
                     gWifi.awdl.rxDataTotal++;
-                    if ((eth[0] & 1u) == 0u) wifiNoteAwdlHwPeer(eth + 6u, 0u, 0u);
+                    if ((eth[0] & 1u) == 0u) {
+                        wifiNoteAwdlHwPeer(eth + 6u, 0u, 0u);
+                        gWifi.awdl.noteUnicast(eth + 6u, wifiNowMs());
+                    }
                     if (gWifi.awdlEvents && gWifi.awdlEvents->on_rx_eth) {
                         gWifi.awdlEvents->on_rx_eth(eth, ethLen);
                         delivered++;
@@ -5436,7 +5440,7 @@ void wifiAwdlDumpTune() {
                          t.rateFails, opd2515_awdl::kAwdlUniRateWindow);
     sm8845_usbcon_printf("[awdl] ring tune: ring=%u ringtotal=%u lead=%u back=%u TU ringhold=%u ringoff=%u ms queue=%u amsdu=%u\r\n",
                          t.ring, t.ringTotal, t.leadTu, t.backTu, t.ringHoldMs, t.ringOffMs, t.queue, t.amsdu);
-    sm8845_usbcon_printf("[awdl] tune: sametail=%u TU\r\n", t.sameTailTu);
+    sm8845_usbcon_printf("[awdl] tune: sametail=%u cold=%u TU\r\n", t.sameTailTu, t.coldTu);
     wifiAwdlDumpFast();
 }
 
@@ -7866,7 +7870,8 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
                 sm8845_usbcon_printf("[awdl]        for txmode 3: tune [ring <1-24>|ringtotal <1-24>|lead <0-32 TU>|back <0-32 TU>|ringhold <0-500 ms>|"
                                      "ringoff <10-64000 ms>|queue <8-192>|amsdu <1-2>]\r\n");
                 sm8845_usbcon_printf("[awdl]        for 0x7009: tune [offamsdu <1-5>|offlen <3839|7935>|offself <0|1>], which end txrate auto, and tune fast <1-8> for it\r\n");
-                sm8845_usbcon_printf("[awdl]        for a shared channel: tune sametail <0-32 TU>\r\n");
+                sm8845_usbcon_printf("[awdl]        for a shared channel: tune sametail <0-32 TU>; for devices with at most %u slots on it: tune cold <0-64 TU>, 0=off\r\n",
+                                     opd2515_awdl::AwdlEngineState::kSparseSlots);
             }
             wifiAwdlDumpTune();
             return true;

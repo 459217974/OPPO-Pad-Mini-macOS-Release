@@ -1168,6 +1168,8 @@ void test_phase_after_tsf_jump() {
 
 // The driver's side of awdlUniPump(): a firmware that sends one frame at a time, in order. `awayMs` of every 200 ms the
 // tablet is on the station's channel.
+void knowAway(AwdlUniQueue &q, uint32_t from, uint32_t len);
+
 struct FakeRadio {
     const AwdlEngineState *st = nullptr;
     const uint8_t *dst = nullptr;
@@ -1178,6 +1180,7 @@ struct FakeRadio {
     bool     locked = false;
     bool     roomy = true;
     bool     sendOk = true;
+    uint32_t listenTu = 64u; // the device hears only the first TUs of a slot
     uint32_t lossOf4 = 0u; // of 4 frames at a chosen rate, how many are not heard
     uint32_t desc = 0u, sends = 0u, ring = 0u, freed = 0u, lastRate = 99u;
     uint8_t  lastByte = 0u;
@@ -1195,6 +1198,9 @@ struct FakeRadio {
     bool ringPeer(const uint8_t *) { return false; }
     bool sendRing(const uint8_t *f, uint32_t, uint32_t *) { assert(!locked); ++ring; lastByte = f[0]; return sendOk; }
     bool hears(uint64_t t) const {
+        uint8_t slot = 0u;
+        uint32_t left = 0u;
+        if (listenTu < 64u && st->peerSlotNow(*st->findPeer(dst), 1000000000ULL + t, &slot, &left) && 64u - left >= listenTu) return false;
         return st->isPeerOnChanNow(dst, 1000000000ULL + t, 149u, 0u) && (t / 1000u) % 200u >= awayMs;
     }
     bool sendOffchan(const uint8_t *f, uint32_t, uint32_t mbps, uint32_t *descId) {
@@ -1604,6 +1610,82 @@ void test_unicast_mac_schedules() {
             }
         }
     }
+}
+
+// A device without a transfer is on the channel in 2 of 16 slots, and may listen only at the beginning of each. `tune cold` puts
+// the frames there; without it they are lost although the device is known to be on the channel.
+void test_cold_device() {
+    static const uint8_t kSeq[16] = { 40, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
+    static uint8_t frame[4];
+    static uint8_t scratch[1600];
+    static AwdlUniQueue q;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kSeq, 500u, 64u * 5u, 64u, 1000000000ULL) != nullptr);
+    assert(rxSync(st, kPhaseB, kHalfSeq, 400u, 64u * 5u, 64u, 1000000000ULL) != nullptr);
+    assert(st.isSparse(kPhaseA, 149u) && !st.isSparse(kPhaseA, 44u) && !st.isSparse(kPhaseB, 149u) && !st.isSparse(kPhaseSelf, 149u));
+    AwdlUniTune t{};
+    assert(t.coldTu == 0u && t.set("cold", 24u) && t.coldTu == 24u && !t.set("cold", 65u));
+
+    // `burst` frames each second for 40 s; the number that does not arrive and that of failed tries.
+    struct Result { uint32_t lost, fails; };
+    const auto run = [&](uint32_t coldTu, uint32_t listenTu, uint32_t awayMs, uint32_t burst) {
+        q = AwdlUniQueue{};
+        q.tune.coldTu = coldTu;
+        q.autoOn = true;
+        FakeRadio r{};
+        r.st = &st; r.dst = kPhaseA; r.listenTu = listenTu; r.awayMs = awayMs;
+        uint32_t fails = 0u;
+        for (uint32_t ms = 0u; ms < 43000u; ++ms) {
+            r.us = ms * 1000ULL;
+            while (q.expire(ms)) ++r.freed;
+            const uint32_t before = q.stats.retries + q.stats.dropRetries;
+            r.report(q);
+            fails += q.stats.retries + q.stats.dropRetries - before;
+            for (uint32_t k = 0u; k < burst && ms < 40000u && ms % 1000u == 0u; ++k) (void)q.add(kPhaseA, frame, 4u, ms);
+            awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+        }
+        assert(q.count == 0u && r.freed == q.stats.queued && (coldTu == 0u || r.lastRate == 0u)); // 6 Mbit/s from the first try on
+        return Result{ burst * 40u - q.stats.delivered, fails };
+    };
+    for (uint32_t awayMs : { 0u, 30u }) { // also with the tablet itself away for 30 of 200 ms
+        const Result off = run(0u, 24u, awayMs, 12u), on = run(24u, 24u, awayMs, 12u);
+        assert(off.lost > 0u && on.lost == 0u && on.fails < off.fails);
+    }
+    // A device that listens for the whole of each slot loses nothing without it, and the shorter window is too little for a burst.
+    // So it is off by default.
+    assert(run(0u, 64u, 0u, 24u).lost == 0u && run(24u, 64u, 0u, 24u).lost > 0u);
+
+    // Slot 2 begins at 2 * 65536 us. The window ends early enough for the frame, and does not hold for a device that just sent.
+    const uint64_t on = 1000000000ULL + 2u * kAwdlSlotUs;
+    assert(st.isAwake(kPhaseA, on + 22u * 1024u, 500u, 24u, 2u) && !st.isAwake(kPhaseA, on + 23u * 1024u, 500u, 24u, 2u));
+    st.noteUnicast(kPhaseA, 490u);
+    assert(st.isAwake(kPhaseA, on + 40u * 1024u, 509u, 24u, 2u) && !st.isAwake(kPhaseA, on + 40u * 1024u, 510u, 24u, 2u));
+    // Even then nothing goes out while it is on another channel.
+    q = AwdlUniQueue{};
+    q.tune.coldTu = 24u;
+    FakeRadio r{};
+    r.st = &st; r.dst = kPhaseA;
+    assert(q.add(kPhaseA, frame, 4u, 490u) && q.add(kPhaseB, frame, 4u, 490u));
+    r.us = 5u * kAwdlSlotUs;
+    st.noteUnicast(kPhaseA, r.us / 1000u);
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == 0u);
+    r.us = 10u * kAwdlSlotUs + 40u * 1024u; // both on the channel; only B is not sparse
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == 1u && r.lastRate == 24u && q.waiting(kPhaseA));
+
+    // While the tablet itself is known to be away the frame waits, whatever its length.
+    q = AwdlUniQueue{};
+    q.tune.coldTu = 24u;
+    r = FakeRadio{};
+    r.st = &st; r.dst = kPhaseA;
+    r.us = 10u * kAwdlSlotUs + 5u * 1024u;
+    knowAway(q, AwdlSelfAway::phase(r.tsfUs()) - 3u, 34u);
+    assert(q.add(kPhaseA, frame, 4u, r.us / 1000u));
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == 0u);
+    while (q.takeAny()) {}
 }
 
 // The time the tablet spends on the station's channel, learned from what it receives.
@@ -3425,6 +3507,7 @@ int main() {
     test_unicast_rate_fallback();
     test_unicast_meter();
     test_unicast_mac_schedules();
+    test_cold_device();
     test_self_away();
     test_ring_pump();
     test_ring_resend();
