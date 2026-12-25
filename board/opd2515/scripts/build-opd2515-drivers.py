@@ -434,6 +434,8 @@ nld_patches = [
         'extern uint64_t opd2515_dpu_vblank_last_abs(void);\n'
         'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
+        'extern uint32_t opd2515_gpu_frame_seen(void);\n'
+        'extern uint32_t opd2515_gpu_frame_target(uint32_t now, uint32_t seen);\n'
         '}',
     ),
     (
@@ -2108,6 +2110,29 @@ nld_patches = [
         '}\n'
         'IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}',
     ),
+    # kern.opd2515.gpu_frame_fence: the last GPU job at the time a frame was handed over (0 while it is off).
+    (
+        '    uint64_t validatedAtMach[8];',
+        '    uint32_t validatedSeen[8];   // no initializer, as for validatedAt\n'
+        '    uint32_t validatedSeenOf(const OriginalLegacySwapRequest *request) const {\n'
+        '        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedSeen[i];\n'
+        '        return 0;\n'
+        '    }\n'
+        '    uint64_t validatedAtMach[8];',
+    ),
+    (
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;',
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        const uint32_t seen=opd2515_gpu_frame_seen();\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;validatedSeen[i]=seen;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;validatedSeen[0]=seen;',
+    ),
+    (
+        '            fenceTarget=submitted;fenceCaptured=true;',
+        '            fenceTarget=opd2515_gpu_frame_target(submitted,validatedSeenOf(request));fenceCaptured=true;',
+    ),
 ]
 nld_patched = nld_orig
 for old, new in nld_patches:
@@ -3445,6 +3470,7 @@ sources = [
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
     KITS / 'Opd2515GpuRecoveryProto.h',
+    KITS / 'Opd2515GpuShare.h',
     KITS / 'Opd2515AgxRoute.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',

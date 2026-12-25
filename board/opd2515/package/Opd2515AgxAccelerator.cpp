@@ -74,6 +74,7 @@
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
 #include "Opd2515AgxRoute.h"
+#include "Opd2515GpuShare.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -386,6 +387,10 @@ void ml_phys_write_word(vm_offset_t paddr, unsigned int data);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
 void opd2515_gpu_agx_stat(void * line);
+uint32_t opd2515_gpu_share_get(void);                                  /* the compositor's share of the queue (Opd2515GpuShare.h) */
+bool opd2515_gpu_share_now(uint64_t now_ns);
+void opd2515_gpu_share_drew(uint32_t fence, uint64_t now_ns);
+void opd2515_gpu_share_held(uint64_t length_ns);
 uint32_t opd2515_gpu_close_wait_ms(void);
 void opd2515_gpu_space_exempt(uint32_t space);
 uint32_t opd2515_gpu_space_faults(uint32_t space);
@@ -1420,6 +1425,9 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn backBo(AGXBo * bo);
 	uint32_t reserved_;             /* buffers with `later` and an iova: what the next submission has to back */
 	int pid_;                       /* gains1 (P6): the opening process, for the memory telemetry's per-client row */
+	opd2515_gpu_share::Share share_;        /* its latest jobs, under lock_ */
+	bool compositor_;
+	IOReturn giveWay(void);
 	/* render1: one fence wait of the client's (outside lock_: atomics) */
 	void noteWait(uint64_t abs)
 	{
@@ -1467,6 +1475,8 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 	bzero(name_, sizeof(name_));
 	proc_selfname(name_, sizeof(name_));
 	pid_ = proc_selfpid();
+	compositor_ = agx_is_render_server(name_, sizeof(name_));
+	bzero(&share_, sizeof(share_));
 	refused_ = 0;
 	task_ = owningTask;
 	lock_ = IOLockAlloc();
@@ -2473,6 +2483,43 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
 }
 
 /*
+ * Waits until this client has fewer unfinished jobs than kern.opd2515.gpu_share allows it (Opd2515GpuShare.h). lock_ is held on the way in and
+ * out, and given up while waiting, as for a submission's wait_fence.
+ */
+IOReturn
+AGXDeviceUserClient::giveWay(void)
+{
+	uint64_t began = 0, now = 0;
+	bool held = false;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &began);
+	for (now = began; now - began < opd2515_gpu_share::kHoldNs && opd2515_gpu_share_now(now);) {
+		uint32_t oldest = 0;
+		const uint32_t n = opd2515_gpu_share::unfinished(share_, [this](uint32_t f) { return gpu_->done(f); }, oldest);
+
+		if (n < opd2515_gpu_share::most(opd2515_gpu_share_get(), share_.lengthNs) || oldest == 0) {
+			break;
+		}
+		if (!held) {
+			held = true;
+			opd2515_gpu_share_held(share_.lengthNs);
+		}
+		IOLockUnlock(lock_);
+		const int k = gpu_->wait(oldest, (uint32_t)((opd2515_gpu_share::kHoldNs - (now - began)) / 1000000) + 1);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		IOLockLock(lock_);
+		if (closed_ || stopped_) {
+			return kIOReturnNotReady;
+		}
+		if (k != 0) {
+			break;          /* a very long job, or the GPU is being restarted: the submission goes on */
+		}
+		opd2515_gpu_share::ended(share_, oldest, now);
+	}
+	return kIOReturnSuccess;
+}
+
+/*
  * The methods over the GPU half (in and out are exact records, checked). Answers as Adreno740's NativeAdrenoUserClient
  * (a8fa18f .cpp:203-784) and as Turnip's darwin backend reads them (UniXNU 9248bdac patches/mesa/turnip-darwin-kmd.patch).
  */
@@ -3155,6 +3202,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXSubmitView * s = view;
 		uint32_t fence = 0;
 		int k;
+		bool waited = false;
 
 		if (s == NULL) {
 			/* method 5's record (KFP: methods 19 and 21 come with their view, AGXDeviceUserClient::manifest) */
@@ -3184,6 +3232,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				uint32_t ms = s->wait_timeout_ns == 0 ? 0 : s->wait_timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 				    (uint32_t)((s->wait_timeout_ns + 999999) / 1000000);
 
+				waited = true;
 				IOLockUnlock(lock_);
 				{
 					const uint64_t began = mach_absolute_time();
@@ -3201,6 +3250,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					break;
 				}
 			}
+		}
+		/* before ib_ and dw_ are filled: they are the connection's, and lock_ is given up while waiting */
+		if (opd2515_gpu_share::applies(opd2515_gpu_share_get(), compositor_, view != NULL, waited) &&
+		    (r = giveWay()) != kIOReturnSuccess) {
+			break;
 		}
 		for (uint32_t i = 0; i < s->buffer_count && r == kIOReturnSuccess; i++) {
 			const AGXAbiSubmitBuffer * b = &s->buffers[i];
@@ -3360,6 +3414,15 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		last_ = fence;
+		if (gpu_ == &agx_a840) {
+			uint64_t now = 0;
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+			opd2515_gpu_share::give(share_, fence, now);
+			if (compositor_) {
+				opd2515_gpu_share_drew(fence, now);
+			}
+		}
 		if (impinval_ && invN_ != 0) {
 			/* KINV: its completion walks the list (the ring full: the oldest goes, a later fence's walk covers it) */
 			if (ipN_ == kInvPend) {

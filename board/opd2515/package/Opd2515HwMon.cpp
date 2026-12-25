@@ -63,6 +63,11 @@ void     opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64
 void     opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out);
 uint32_t opd2515_gpu_recover_get(void);
 int      opd2515_gpu_recover_set(uint32_t on);
+uint32_t opd2515_gpu_share_get(void);
+bool     opd2515_gpu_share_set(uint32_t jobs);
+bool     opd2515_gpu_frame_fence_get(void);
+void     opd2515_gpu_frame_fence_set(bool on);
+void     opd2515_gpu_share_format(char *buf, size_t cap);
 int      opd2515_gpu_recover_inject(uint32_t what);
 void     opd2515_gpu_recover_format(char *buf, size_t cap);
 uint32_t opd2515_agx_lazy_mb(void);
@@ -225,6 +230,9 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {};
+static struct sysctl_oid       gOidGpuShare = {};
+static struct sysctl_oid       gOidGpuFrameFence = {};
+static struct sysctl_oid       gOidGpuShareStatus = {};
 static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
@@ -1228,6 +1236,26 @@ static int sysctlGpuLazy(struct sysctl_oid *, void *, int, struct sysctl_req *re
     return 0;
 }
 
+static int sysctlGpuShare(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(opd2515_gpu_share_get());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    return val >= 0 && opd2515_gpu_share_set(static_cast<uint32_t>(val)) ? 0 : EINVAL;
+}
+
+static int sysctlGpuFrameFence(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = opd2515_gpu_frame_fence_get() ? 1 : 0;
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    opd2515_gpu_frame_fence_set(val != 0);
+    return 0;
+}
+
+static int sysctlGpuShareStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 192u, opd2515_gpu_share_format);
+}
+
 static int sysctlNmList(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     constexpr size_t kCap = 160u;
     auto *names = static_cast<char *>(IOMallocZeroData(kCap));
@@ -1359,6 +1387,9 @@ static void registerSysctls() {
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
     regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
+    regChild(&gOidGpuShare,    "gpu_share",    kRwIntRoot, sysctlGpuShare, "I", "Unfinished GPU jobs a program may have while the window server draws (0=any, 1..7, 8=by their length)");
+    regChild(&gOidGpuFrameFence, "gpu_frame_fence", kRwIntRoot, sysctlGpuFrameFence, "I", "1: a frame waits only for the GPU jobs queued when it was handed over");
+    regChild(&gOidGpuShareStatus, "gpu_share_status", kRoString, sysctlGpuShareStatus, "A", "GPU submissions held and frames that waited for less");
     regChild(&gOidNmList,      "nm_list",      kRwStringRoot, sysctlNmList, "A", "Processes that get NativeMetal when they start: NAME,NAME | / | /,-NAME | off | boot=the boot arguments decide");
     regChild(&gOidNmStatus,    "nm_status",    kRoString, sysctlNmStatus, "A", "NativeMetal list in effect and the fallback's strikes");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");

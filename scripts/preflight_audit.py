@@ -79,6 +79,7 @@ CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 AGX_ROUTE_HOST_TEST_CPP = ROOT / "tests/agx_route_host_test.cpp"
+GPU_SHARE_HOST_TEST_CPP = ROOT / "tests/gpu_share_host_test.cpp"
 GPU_RECOVERY_HOST_TEST_CPP = ROOT / "tests/gpu_recovery_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
@@ -738,6 +739,7 @@ def gate_c_host_unit_test(
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("agx_route_host_test", AGX_ROUTE_HOST_TEST_CPP),
+        ("gpu_share_host_test", GPU_SHARE_HOST_TEST_CPP),
         ("gpu_recovery_host_test", GPU_RECOVERY_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),

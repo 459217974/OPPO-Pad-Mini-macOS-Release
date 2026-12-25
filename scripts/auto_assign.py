@@ -60,12 +60,13 @@ SLEEP_PERF_GPU_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^board/opd2515/package/Opd2515Agx(Accelerator\.cpp|BoHold\.h|Route\.h)$"),
     re.compile(r"^board/opd2515/package/Opd2515GpuProbe\.cpp$"),
     re.compile(r"^board/opd2515/package/Opd2515Gen8Regs\.h$"),
-    re.compile(r"^board/opd2515/package/Opd2515GpuRecoveryProto\.h$"),
+    re.compile(r"^board/opd2515/package/Opd2515Gpu(RecoveryProto|Share)\.h$"),
     re.compile(r"^board/opd2515/configs/gpu-firmware\.pins$"),
     re.compile(r"^board/opd2515/configs/NativeAdrenoMetal\.primelist$"),
     re.compile(r"^board/opd2515/patches/xnu/0029-upstream-macos-gpu-bundles-sandbox-map\.patch$"),
     re.compile(r"^tests/agx_bo_hold_host_test\.cpp$"),
     re.compile(r"^tests/agx_route_host_test\.cpp$"),
+    re.compile(r"^tests/gpu_share_host_test\.cpp$"),
     re.compile(r"^tests/gpu_recovery_host_test\.cpp$"),
 )
 

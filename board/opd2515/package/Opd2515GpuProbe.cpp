@@ -24,6 +24,7 @@
 
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515GpuRecoveryProto.h"
+#include "Opd2515GpuShare.h"
 #include "Opd2515PowerProto.h"
 
 using namespace opd2515_gen8;
@@ -73,6 +74,16 @@ void     opd2515_gpu_agx_stat(void *line);
 uint32_t opd2515_gpu_close_wait_ms(void);
 void     opd2515_gpu_space_exempt(uint32_t space);
 uint32_t opd2515_gpu_space_faults(uint32_t space);
+uint32_t opd2515_gpu_share_get(void);
+bool     opd2515_gpu_share_set(uint32_t jobs);
+bool     opd2515_gpu_frame_fence_get(void);
+void     opd2515_gpu_frame_fence_set(bool on);
+void     opd2515_gpu_share_format(char *buf, size_t cap);
+bool     opd2515_gpu_share_now(uint64_t now_ns);
+void     opd2515_gpu_share_drew(uint32_t fence, uint64_t now_ns);
+void     opd2515_gpu_share_held(uint64_t length_ns);
+uint32_t opd2515_gpu_frame_seen(void);
+uint32_t opd2515_gpu_frame_target(uint32_t now, uint32_t seen);
 uint32_t opd2515_gpu_recover_get(void);
 int      opd2515_gpu_recover_set(uint32_t on);
 int      opd2515_gpu_recover_inject(uint32_t what);
@@ -681,6 +692,7 @@ IOLock *gHfiLock = nullptr;
 bool gHfiQuiet = false;
 volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
+volatile uint32_t gGpuCapOpp   = 0u;  // the governor's ceiling at its last look: temperature, bandwidth, low power
 int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
 opd2515_power::GpuDcvsState gDcvs = {};
@@ -1948,6 +1960,7 @@ void gpuDcvsTick() {
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
         nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, capOpp);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuCapOpp, capOpp < gDcvs.thermalCapOpp ? capOpp : gDcvs.thermalCapOpp, __ATOMIC_RELEASE);
 
     const bool wantMinBw = (nextOpp == prevOpp) &&
         (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u) &&
@@ -5128,6 +5141,60 @@ void opd2515_gpu_agx_status(uint32_t *lost, uint32_t *back, uint32_t *issued, ui
     if (back) *back = __atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE);
     if (issued) *issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
     if (retired) *retired = (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && fv) ? fv[kFenceOff / 4u] : 0u;
+}
+
+// ---- The compositor's share of the queue (Opd2515GpuShare.h) ----
+static volatile uint32_t gShare = 0u, gFrameFence = 0u;                       // the two switches
+static volatile uint32_t gShareHeld = 0u, gShareUs = 0u, gFrameShort = 0u;    // submissions held, length of the last held client's jobs, frames that waited for less
+static volatile uint32_t gDrewFence = 0u;                                     // the compositor's last job
+static volatile uint64_t gDrewNs = 0u, gFullNs = 0u;
+
+uint32_t opd2515_gpu_share_get(void) { return __atomic_load_n(&gShare, __ATOMIC_RELAXED); }
+
+bool opd2515_gpu_share_set(uint32_t jobs) {
+    if (jobs > opd2515_gpu_share::kAuto) return false;
+    __atomic_store_n(&gShare, jobs, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool opd2515_gpu_frame_fence_get(void) { return __atomic_load_n(&gFrameFence, __ATOMIC_RELAXED) != 0u; }
+void opd2515_gpu_frame_fence_set(bool on) { __atomic_store_n(&gFrameFence, on ? 1u : 0u, __ATOMIC_RELEASE); }
+
+// Is there something to give way to: the compositor draws, and the GPU is, or was within the last 200 ms, as fast as it may be.
+bool opd2515_gpu_share_now(uint64_t now_ns) {
+    if (!opd2515_gpu_share::draws(__atomic_load_n(&gDrewNs, __ATOMIC_ACQUIRE), now_ns)) return false;
+    if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) == 0u ||
+        opd2515_gpu_share::fullSpeed(__atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE), __atomic_load_n(&gGpuCapOpp, __ATOMIC_ACQUIRE))) {
+        __atomic_store_n(&gFullNs, now_ns, __ATOMIC_RELAXED);
+        return true;
+    }
+    const uint64_t full = __atomic_load_n(&gFullNs, __ATOMIC_RELAXED);
+    return full != 0u && now_ns - full < 200000000ULL;
+}
+
+void opd2515_gpu_share_drew(uint32_t fence, uint64_t now_ns) {
+    __atomic_store_n(&gDrewFence, fence, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDrewNs, now_ns, __ATOMIC_RELEASE);
+}
+
+void opd2515_gpu_share_held(uint64_t length_ns) {
+    __atomic_fetch_add(&gShareHeld, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gShareUs, static_cast<uint32_t>(length_ns / 1000u), __ATOMIC_RELAXED);
+}
+
+// Asked by NativeLegacyDisplay when the compositor hands over a frame, and when it begins to wait for the frame's jobs.
+uint32_t opd2515_gpu_frame_seen(void) { return opd2515_gpu_frame_fence_get() ? __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE) : 0u; }
+
+uint32_t opd2515_gpu_frame_target(uint32_t now, uint32_t seen) {
+    if (!opd2515_gpu_frame_fence_get()) return now;
+    const uint32_t f = opd2515_gpu_share::frameFence(now, seen, __atomic_load_n(&gDrewFence, __ATOMIC_ACQUIRE));
+    if (f != now) __atomic_fetch_add(&gFrameShort, 1u, __ATOMIC_RELAXED);
+    return f;
+}
+
+void opd2515_gpu_share_format(char *buf, size_t cap) {
+    (void)snprintf(buf, cap, "share=%u held=%u job_us=%u frame_fence=%u shorter=%u opp=%u/%u", opd2515_gpu_share_get(), gShareHeld, gShareUs,
+                   opd2515_gpu_frame_fence_get() ? 1u : 0u, gFrameShort, gCurGpuOpp, gGpuCapOpp);
 }
 
 void opd2515_gpu_agx_stat(void *line) {
