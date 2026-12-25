@@ -868,7 +868,8 @@ void test_peer_phase() {
     assert(st.isPeerOnChanNow(kPhaseB, kT0 + 5000u, 149u));
 
     // 6 Mbit/s needs a longer margin than 24 Mbit/s, and the margin grows with the frames that go out first.
-    assert(awdlUniTailTu(0u, 0u) == 6u && awdlUniTailTu(5u, 0u) == 17u && awdlUniTailTu(5u, 24u) == 8u);
+    const auto tail = [](uint32_t ahead, uint32_t mbps) { return awdlUniTailTu((ahead + 1u) * awdlUniFrameUs(mbps, 1u), kAwdlUniTailTu); };
+    assert(tail(0u, 0u) == 6u && tail(5u, 0u) == 17u && tail(5u, 24u) == 8u);
 }
 
 void test_unicast_queue() {
@@ -2589,6 +2590,7 @@ void peerCaps(AwdlEngineState &st, bool ht, uint16_t htCaps, bool vht, uint32_t 
     AwdlPeerEntry *p = st.findPeer(kPhaseA);
     assert(p != nullptr);
     p->hasHt = ht; p->htCaps = htCaps; p->hasVht = vht; p->vhtCaps = vhtCaps;
+    p->htStreams = p->vhtStreams = 2u;
 }
 
 void test_fast_amsdu() {
@@ -2741,14 +2743,24 @@ void test_fast_amsdu() {
     q.resendSent();
     while (q.takeAny()) {}
 
-    // The last hand-over before the device leaves is not later than with single frames at 24 Mbit/s.
-    assert(awdlUniTailTuFor(5u, 24u, 1u, 3u) == awdlUniTailTu(5u, 24u, 3u) && awdlUniTailTuFor(5u, 0u, 1u, 3u) == awdlUniTailTu(5u, 0u, 3u));
-    assert(awdlUniTailTuFor(5u, vht, 1u, 3u) == awdlUniTailTu(5u, 24u, 3u) && awdlUniTailTuFor(5u, ht, 5u, 3u) > awdlUniTailTu(5u, 24u, 3u));
+    // A frame is not taken for quicker than a single one at 24 Mbit/s, and at a fast rate not for quicker than measured.
+    assert(awdlUniFrameUs(vht, 1u) == awdlUniFrameUs(24u, 1u) && awdlUniFrameUs(ht, 5u) > awdlUniFrameUs(24u, 1u));
+    q = AwdlUniQueue{};
+    const AwdlUniQueue::Plan slowPlan = { 24u, 1u, 3839u, false, false }, fastPlan = { vht, 5u, 7935u, true, true };
+    assert(q.airUs(slowPlan) == awdlUniFrameUs(24u, 1u) && q.airUs(fastPlan) == kAwdlFastFrameUs);
+    q.inFlight = 3u; q.fastInFlight = 2u;
+    assert(q.airUs(slowPlan) == 2u * kAwdlFastFrameUs + 2u * awdlUniFrameUs(24u, 1u));
+    assert(q.airUs(fastPlan) == 3u * kAwdlFastFrameUs + awdlUniFrameUs(24u, 1u));
+    q.fastFrameUs = 4000u;
+    assert(q.airUs(fastPlan) == 3u * 4000u + awdlUniFrameUs(24u, 1u));
+    q = AwdlUniQueue{};
 }
 
 // 1500 frames; returns the time until the last one arrived. Nothing is lost, repeated or, without failures, out of order.
+struct FastResult { uint32_t fails, level, fastSends; };
 uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t failEvery, bool works, bool mute = false,
-                      uint32_t awayTu = 0u, bool waitsForSelf = false) {
+                      uint32_t awayTu = 0u, bool waitsForSelf = false, uint32_t flow = kAwdlUniFlowFlight, bool automatic = false,
+                      FastResult *result = nullptr) {
     constexpr uint32_t kFrames = 1500u, kLen = 1486u;
     static uint8_t buf[kFrames][kLen], scratch[kAwdlUniScratch];
     static AwdlUniQueue q;
@@ -2763,6 +2775,9 @@ uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t 
     r = FastRadio{};
     r.st = &st; r.awayMs = awayMs; r.failEvery = failEvery; r.fastWorks = works; r.mute = mute; r.awayTu = awayTu;
     q.tune.offSelf = waitsForSelf ? 1u : 0u;
+    q.tune.flow = q.tune.total = flow;
+    q.autoOn = automatic;
+    q.wide = true;
     if (awayTu != 0u) knowAway(q, 0u, awayTu);
     uint32_t next = 0u, t = 0u;
     for (; t < 60000u && (next < kFrames || q.count != 0u); ++t) {
@@ -2780,10 +2795,12 @@ uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t 
         }
         awdlUniPump(q, st, 149u, rate, true, false, scratch, r);
     }
-    assert(r.freed == kFrames && q.inFlight == 0u && q.mates == 0u && q.silent == 0u);
+    assert(r.freed == kFrames && q.inFlight == 0u && q.mates == 0u && q.silent == 0u && q.fastInFlight == 0u);
+    if (result) *result = { q.fastTx.fail, q.flows[0].fit.level, r.fastSends };
     for (uint32_t k = 0u; k < kFrames; ++k) assert(r.got[k] == 1u);
     if (awayMs == 0u && awayTu == 0u && failEvery == 0u && works) assert(r.orderErrs == 0u);
-    assert((q.fastTx.stop == kAwdlFastOn) == (works && !mute) && q.fastTx.tell == (!works || mute));
+    const bool stops = mute || (!works && !automatic); // by itself it only lowers the rate for that device
+    assert((q.fastTx.stop == kAwdlFastOn) == !stops && q.fastTx.tell == stops);
     if (q.fastTx.stop != kAwdlFastOn) {
         // Single frames at the default rate from then on.
         assert(q.firstRate(kPhaseA, rate, 100000u) == (rate > 0xffu ? kAwdlUniOfdmMbps : rate) && q.offFrames() == 1u);
@@ -2839,6 +2856,138 @@ void test_fast_transfer() {
     assert(q.firstRate(kPhaseA, 24u | opd2515_wmi::kOffchanTypeData, 0u) == 24u && q.firstRate(kPhaseA, vht, 0u) == 24u && q.firstRate(kPhaseA, 48u, 0u) == 48u);
     q.fastTx.again();
     assert(q.firstRate(kPhaseA, vht, 0u) == vht && !q.fastTx.tell);
+}
+
+void test_auto_rate() {
+    using opd2515_wmi::offchanRateCode;
+    const auto vht = [](uint32_t mcs, uint32_t nss, uint32_t bw) { return offchanRateCode(opd2515_wmi::kOffchanVht, mcs, nss, bw); };
+    const auto ht = [](uint32_t mcs, uint32_t nss, uint32_t bw) { return offchanRateCode(opd2515_wmi::kOffchanHt, mcs, nss, bw); };
+    // The format, bandwidth and streams follow the announcement; without one nothing changes.
+    AwdlPeerEntry p{};
+    AwdlAutoRate a{};
+    assert(a.rate(nullptr, true, 1u) == 0u && a.rate(&p, true, 1u) == 0u);
+    p.hasHt = true; p.htCaps = 0x012cu; p.htStreams = 1u;
+    assert(a.rate(&p, true, 1u) == ht(4u, 1u, 20u));
+    p.htCaps = 0x886fu;
+    assert(a.rate(&p, true, 1u) == ht(4u, 1u, 40u) && a.rate(&p, false, 1u) == ht(4u, 1u, 20u));
+    p.htStreams = 0u;
+    assert(a.rate(&p, true, 1u) == 0u);
+    p.hasVht = true; p.vhtCaps = 0x13b1f876u; p.vhtStreams = 2u;
+    assert(a.rate(&p, true, 1u) == vht(4u, 1u, 80u) && a.rate(&p, false, 1u) == vht(4u, 1u, 20u));
+    // Good windows raise it, to two streams only with a device that takes them.
+    uint64_t ms = 10u;
+    const auto feed = [&](uint32_t n, bool ok) { for (uint32_t k = 0u; k < n; ++k, ms += 5u) a.report(ok, ms, ms + 3u, &p); };
+    feed(32u, true);
+    assert(a.level == 3u && a.rate(&p, true, ms) == vht(7u, 1u, 80u));
+    p.vhtStreams = 1u; feed(80u, true);
+    assert(a.level == 3u);
+    p.vhtStreams = 2u; feed(33u, true);
+    assert(a.level == 4u && a.rate(&p, true, ms) == vht(7u, 2u, 80u) && a.ups == 2u);
+    // Failures at one time are one; four at different times in a row lower it, and it does not come back at once.
+    ms += 5u;
+    for (uint32_t k = 0u; k < 8u; ++k) a.report(false, ms, ms + 1u + k, &p);
+    assert(a.level == 4u && a.fails == 1u);
+    ms += 20u; feed(3u, false);
+    assert(a.level == 3u && a.downs == 1u && a.waitMs == AwdlAutoRate::kWaitMs);
+    const uint64_t before = ms;
+    while (a.level == 3u) feed(1u, true);
+    assert(ms - before >= AwdlAutoRate::kWaitMs - 20u && ms - before < AwdlAutoRate::kWaitMs + 400u && a.level == 4u);
+    // One failure in eight is what the absences alone can do: it holds. Nothing arriving ends at single frames, with longer and longer tries.
+    for (uint32_t k = 0u; k < 640u; ++k) feed(1u, k % 8u != 0u);
+    assert(a.level == 4u && a.downs == 1u);
+    feed(200u, false);
+    assert(a.level == 0u && a.rate(&p, true, ms) == 0u && a.waitMs > AwdlAutoRate::kWaitMs);
+    const uint64_t retry = a.upAtMs;
+    assert(a.rate(&p, true, retry - 1u) == 0u && a.rate(&p, true, retry) == vht(2u, 1u, 80u) && a.level == 1u);
+    for (uint32_t k = 0u; k < 12u; ++k) { ms = a.upAtMs + 1u; (void)a.rate(&p, true, ms); feed(5u, false); }
+    assert(a.level == 0u && a.waitMs == AwdlAutoRate::kWaitMaxMs);
+
+    // The streams in the frames of a device: an octet per HT stream and two more behind, two bits per VHT stream.
+    uint8_t body[16u + 12u + 17u] = { 0x7fu, 0x00u, 0x17u, 0xf2u, 0x08u, 0x10u, 0x03u, 0x00u };
+    const uint8_t kTlvs[29] = { 0x07u, 9u, 0u, 0u, 0u, 0x6fu, 0x88u, 0x17u, 0xffu, 0xffu, 0u, 0u,
+                                0x11u, 14u, 0u, 191u, 12u, 0x76u, 0xf8u, 0xb1u, 0x13u, 0xfau, 0xffu, 0u, 0u, 0xfau, 0xffu, 0u, 0u };
+    memcpy(body + 16, kTlvs, sizeof(kTlvs));
+    ParsedAwdlAction pa{};
+    assert(parseAwdlActionBody(body, sizeof(body), kPhaseA, kAwdlBssid, &pa) && pa.htStreams == 2u && pa.vhtStreams == 2u);
+    body[16u + 9u] = 0u; body[16u + 21u] = 0xfeu;
+    assert(parseAwdlActionBody(body, sizeof(body), kPhaseA, kAwdlBssid, &pa) && pa.htStreams == 1u && pa.vhtStreams == 1u);
+    body[16u + 8u] = 0u; body[16u + 21u] = 0xffu;
+    assert(parseAwdlActionBody(body, sizeof(body), kPhaseA, kAwdlBssid, &pa) && pa.htStreams == 0u && pa.vhtStreams == 0u);
+}
+
+void test_auto_transfer() {
+    const uint32_t rate = opd2515_wmi::offchanRateCode(opd2515_wmi::kOffchanVht, 7u, 1u, 80u);
+    // The tail covers what waits in the firmware, so more frames in the air do not fail when the tablet leaves.
+    FastResult two{}, eight{}, own{};
+    const uint32_t few = fastTransfer(5u, rate, 0u, 0u, true, false, 31u, true, 2u, false, &two);
+    const uint32_t many = fastTransfer(5u, rate, 0u, 0u, true, false, 31u, true, 8u, false, &eight);
+    assert(two.fails <= 2u && eight.fails <= 2u && many < few * 11u / 10u);
+    // By itself it is as fast as the best setting by hand, and several times faster than the single frames.
+    const uint32_t single = fastTransfer(1u, 24u, 0u, 0u, true, false, 31u);
+    const uint32_t automatic = fastTransfer(1u, 24u, 0u, 0u, true, false, 31u, false, 6u, true, &own);
+    assert(automatic * 3u < single && automatic < few * 11u / 10u && own.fails <= 2u && own.level >= 3u);
+    // Single losses are borne. When nothing arrives, or reports do not come, the transfer goes on with single frames.
+    (void)fastTransfer(1u, 24u, 0u, 9u, true, false, 0u, false, 6u, true);
+    const uint32_t plain = fastTransfer(1u, 24u, 0u, 0u, true);
+    const uint32_t broken = fastTransfer(1u, 24u, 0u, 0u, false, false, 0u, false, 6u, true, &own);
+    assert(own.level <= 1u && own.fastSends < 60u && broken < plain * 3u / 2u);
+    (void)fastTransfer(1u, 24u, 0u, 0u, true, true, 0u, false, 6u, true);
+
+    static uint8_t raw[12][1600], scratch[kAwdlUniScratch];
+    static AwdlUniQueue q;
+    static FastRadio r;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kOnSeq, 500u, 64u * 5u, 64u, kRingT0) != nullptr);
+    uint32_t len = 0u;
+    const auto run = [&](uint32_t bytes) {
+        q = AwdlUniQueue{};
+        q.autoOn = q.wide = true;
+        r = FastRadio{};
+        r.st = &st; r.us = 1000u;
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            uint8_t eth[1514] = {};
+            memcpy(eth, kPhaseA, 6u); memcpy(eth + 6u, kPhaseSelf, 6u); eth[12] = 0x86u; eth[13] = 0xddu;
+            eth[15] = static_cast<uint8_t>(k);
+            len = encapEthToAwdlRaw80211(eth, bytes, kAwdlBssid, 0u, 0u, raw[k], sizeof(raw[k]));
+            assert(q.add(kPhaseA, raw[k], static_cast<uint16_t>(len), 0u));
+        }
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    };
+    // Without an announcement, and for short frames to any device: single frames at 24 Mbit/s, six at a time.
+    run(1514u);
+    assert(r.sends == kAwdlUniFlowFlight && r.fastSends == 0u && r.air[0].rate == 24u && r.air[0].n == 1u);
+    peerCaps(st, true, 0x886fu, true, 0x13b1f876u);
+    run(86u);
+    assert(r.sends == kAwdlUniFlowFlight && r.fastSends == 0u && r.air[0].rate == 24u && r.air[0].n == 1u);
+    // Full frames: A-MSDUs of five, and not more than three of them, as `tune fast` has it.
+    run(1514u);
+    assert(r.sends == 3u && r.air[0].n == 5u && r.air[1].n == 5u && r.air[2].n == 2u && q.fastInFlight == 3u);
+    for (uint32_t k = 0u; k < 12u; ++k) assert(q.entries[k].state >= AwdlUniQueue::kSent);
+    // After a firmware stop everything goes as without it.
+    q.firmwareStopped(1u);
+    assert(q.fastTx.stop == kAwdlFastFirmware);
+    while (q.takeAny()) {}
+    assert(q.fastInFlight == 0u);
+    for (uint32_t k = 0u; k < 12u; ++k) assert(q.add(kPhaseA, raw[k], static_cast<uint16_t>(len), 0u));
+    r.airN = r.sends = r.fastSends = 0u;
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == kAwdlUniFlowFlight && r.fastSends == 0u && r.air[0].rate == 24u);
+
+    // Close to the tablet's absence a short frame still goes out where a full one waits, but neither goes out inside.
+    const auto sendsAt = [&](uint32_t bytes, uint32_t tu) {
+        run(bytes);
+        while (q.takeAny()) {}
+        q.inFlight = q.fastInFlight = 0u;
+        knowAway(q, tu, 31u);
+        r.airN = r.sends = 0u;
+        assert(q.add(kPhaseA, raw[0], static_cast<uint16_t>(len), 0u));
+        awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+        return r.sends;
+    };
+    const uint32_t at = static_cast<uint32_t>(kRingT0 / kAwdlTuUs % 100u);
+    assert(sendsAt(86u, (at + 3u) % 100u) == 1u && sendsAt(1514u, (at + 3u) % 100u) == 0u);
+    assert(sendsAt(86u, (at + 95u) % 100u) == 0u && sendsAt(1514u, (at + 95u) % 100u) == 0u && q.blocked == kAwdlUniAway);
 }
 
 void test_rx_meter() {
@@ -3011,6 +3160,8 @@ int main() {
     test_ring_driver();
     test_fast_amsdu();
     test_fast_transfer();
+    test_auto_rate();
+    test_auto_transfer();
     test_rx_meter();
     test_addba_resend();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");

@@ -301,6 +301,8 @@ struct ParsedAwdlAction {
     bool     hasVht = false;
     uint16_t htCaps = 0u;
     uint32_t vhtCaps = 0u;
+    uint8_t  htStreams = 0u;  // streams at which it takes MCS 0 to 7; 0: not even one
+    uint8_t  vhtStreams = 0u;
 
     // Service TLVs present
     bool     hasServiceResp = false;
@@ -413,6 +415,8 @@ inline bool parseAwdlActionBody(const uint8_t *body, uint32_t len,
             if (tLen >= 4u) {
                 out->hasHt  = true;
                 out->htCaps = rdLe16(val + 2u);
+                // One octet of the RX MCS set per stream from offset 5, and two octets after the last one.
+                out->htStreams = tLen < 6u || val[5] != 0xffu ? 0u : tLen >= 9u && val[6] == 0xffu ? 2u : 1u;
             }
             break;
 
@@ -421,6 +425,9 @@ inline bool parseAwdlActionBody(const uint8_t *body, uint32_t len,
                 if (val[at] != 191u || val[at + 1u] < 12u) continue;
                 out->hasVht  = true;
                 out->vhtCaps = rdLe32(val + at + 2u);
+                // Two bits per stream in the RX MCS map; 3 means that it does not take that many.
+                const uint32_t map = rdLe16(val + at + 6u);
+                out->vhtStreams = (map & 3u) == 3u ? 0u : (map & 0x0cu) == 0x0cu ? 1u : 2u;
             }
             break;
 
@@ -991,6 +998,8 @@ struct AwdlPeerEntry {
     bool     hasVht = false;
     uint16_t htCaps = 0u;
     uint32_t vhtCaps = 0u;
+    uint8_t  htStreams = 0u;  // streams at which it takes MCS 0 to 7; 0: not even one
+    uint8_t  vhtStreams = 0u;
     uint64_t hwRetryMs = 0u; // no firmware peer is requested for it before this time
     // Availability-window phase from the device's own frames. A device that follows another master hops at other times.
     bool     hasPhase = false;
@@ -1358,10 +1367,12 @@ struct AwdlEngineState {
         if (pa.hasHt) {
             slot->hasHt  = true;
             slot->htCaps = pa.htCaps;
+            slot->htStreams = pa.htStreams;
         }
         if (pa.hasVht) {
             slot->hasVht  = true;
             slot->vhtCaps = pa.vhtCaps;
+            slot->vhtStreams = pa.vhtStreams;
         }
         if (pa.hasVersion) {
             slot->peerVer  = pa.peerVer;
@@ -1823,6 +1834,12 @@ constexpr uint32_t kAwdlOfdmMaxLen    = 4095u; // the length field of an OFDM fr
 constexpr uint32_t kAwdlHtMaxUs       = 5400u; // an HT or VHT frame takes at most 5484 us, up to 44 us of them the preamble
 constexpr uint32_t kAwdlUniOfdmMbps   = 24u;   // rate of a first try with WMI_OFFCHAN_DATA_TX, unless `txrate` changes it
 
+constexpr uint32_t kAwdlUniFastFlight = 3u;    // A-MSDUs in the air when the rate is chosen by itself. The firmware sends one after the
+                                               // other; more of them only wait there, and are lost when the tablet leaves
+constexpr uint32_t kAwdlFastFrameUs   = 2000u; // time per frame at an HT or VHT rate until it is measured; nearly all of it is spent
+                                               // in the firmware, whatever the rate and length
+constexpr uint32_t kAwdlFastFrameMaxUs = 6000u; // a longer time is an absence and not a measurement
+
 // What `s6 wifi awdl tune` can change while the driver runs.
 struct AwdlUniTune {
     uint32_t flow      = kAwdlUniFlowFlight;
@@ -1845,24 +1862,26 @@ struct AwdlUniTune {
     uint32_t offLen    = kAwdlAmsduMaxLen; // the longest A-MSDU there, kAwdlAmsduMaxLen or kAwdlAmsduLongLen
     uint32_t offSelf   = 0u; // 1: frames for WMI_OFFCHAN_DATA_TX also wait while the tablet itself is known to be away
 
+    uint32_t fast      = kAwdlUniFastFlight;
+
     // False for an unknown name or a value out of range; nothing changes then.
     bool set(const char *name, uint32_t v) {
-        const struct { const char *name; uint32_t *value; uint32_t min, max; } kItems[] = {
-            { "flow", &flow, 1u, kAwdlUniMaxUnreported }, { "total", &total, 1u, kAwdlUniMaxUnreported },
-            { "hold", &holdMs, 0u, 500u },                { "holdmax", &holdMaxMs, 0u, 500u },
-            { "tail", &tailTu, 0u, 32u },                 { "head", &headTu, 0u, 32u },
-            { "period", &periodTu, 10u, 2000u },          { "slow", &rateFails, 0u, kAwdlUniRateWindow },
-            { "ring", &ring, 1u, kAwdlUniMaxUnreported }, { "ringtotal", &ringTotal, 1u, kAwdlUniMaxUnreported },
-            { "lead", &leadTu, 0u, 32u },                 { "back", &backTu, 0u, 32u },
-            { "ringhold", &ringHoldMs, 0u, 500u },        { "ringoff", &ringOffMs, 10u, kAwdlRingOffMaxMs },
-            { "queue", &queue, 8u, 192u },                { "amsdu", &amsdu, 1u, 2u },
-            { "offamsdu", &offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
-            { "offself", &offSelf, 0u, 1u },
+        static constexpr struct { const char *name; uint32_t AwdlUniTune::*value; uint32_t min, max; } kItems[] = {
+            { "flow", &AwdlUniTune::flow, 1u, kAwdlUniMaxUnreported }, { "total", &AwdlUniTune::total, 1u, kAwdlUniMaxUnreported },
+            { "hold", &AwdlUniTune::holdMs, 0u, 500u },                { "holdmax", &AwdlUniTune::holdMaxMs, 0u, 500u },
+            { "tail", &AwdlUniTune::tailTu, 0u, 32u },                 { "head", &AwdlUniTune::headTu, 0u, 32u },
+            { "period", &AwdlUniTune::periodTu, 10u, 2000u },          { "slow", &AwdlUniTune::rateFails, 0u, kAwdlUniRateWindow },
+            { "ring", &AwdlUniTune::ring, 1u, kAwdlUniMaxUnreported }, { "ringtotal", &AwdlUniTune::ringTotal, 1u, kAwdlUniMaxUnreported },
+            { "lead", &AwdlUniTune::leadTu, 0u, 32u },                 { "back", &AwdlUniTune::backTu, 0u, 32u },
+            { "ringhold", &AwdlUniTune::ringHoldMs, 0u, 500u },        { "ringoff", &AwdlUniTune::ringOffMs, 10u, kAwdlRingOffMaxMs },
+            { "queue", &AwdlUniTune::queue, 8u, 192u },                { "amsdu", &AwdlUniTune::amsdu, 1u, 2u },
+            { "offamsdu", &AwdlUniTune::offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &AwdlUniTune::offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
+            { "offself", &AwdlUniTune::offSelf, 0u, 1u },             { "fast", &AwdlUniTune::fast, 1u, kAwdlUniInFlight },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
-            if (v < it.min || v > it.max || (it.value == &offLen && v != it.min && v != it.max)) return false;
-            *it.value = v;
+            if (v < it.min || v > it.max || (it.value == &AwdlUniTune::offLen && v != it.min && v != it.max)) return false;
+            this->*it.value = v;
             return true;
         }
         return false;
@@ -2017,8 +2036,9 @@ struct AwdlRingStats {
 };
 
 // Frames that WMI_OFFCHAN_DATA_TX sends in another way than one frame at an OFDM rate: `txrate vht`, `txrate ht`,
-// `txrate type` and `tune offamsdu`. All of them are off unless someone turns them on, and when they do not work the queue
-// returns to kAwdlUniOfdmMbps and single frames until someone changes a setting.
+// `txrate type`, `tune offamsdu` and AwdlAutoRate. When this does not work the queue returns to kAwdlUniOfdmMbps and single
+// frames until someone changes a setting. With AwdlAutoRate only missing reports and a firmware stop have that effect;
+// failures lower the rate of the one device.
 enum AwdlFastStop : uint8_t {
     kAwdlFastOn = 0u,
     kAwdlFastRow,      // nothing arrived over kRow failures in a row, or reports did not come
@@ -2063,6 +2083,87 @@ struct AwdlFastTx {
     }
 };
 
+// The rate for full frames to one device, from what it announces and how many arrive. Level 0 is a single frame at
+// kAwdlUniOfdmMbps, as for a device without an announcement. The others are A-MSDUs with VHT, or HT without it. MCS 8 and 9
+// are not used: a frame takes about as long in the firmware at MCS 7, and they need a better signal.
+struct AwdlAutoRate {
+    static constexpr uint32_t kTop = 4u, kStart = 2u;
+    static constexpr uint32_t kWindow = 32u;   // results judged together
+    static constexpr uint32_t kUpFails = 1u;   // at most so many of them failed: one level up
+    static constexpr uint32_t kDownFails = 8u; // so many, or
+    static constexpr uint32_t kDownRow = 4u;   // so many in a row: one level down
+    static constexpr uint32_t kWaitMs = 4000u, kWaitMaxMs = 64000u; // before the next step up; doubles with each step down
+    static constexpr uint32_t kSettled = 8u;   // good windows after which that time is short again
+
+    uint8_t  level = kStart;
+    uint8_t  tries = 0u, fails = 0u, row = 0u, good = 0u;
+    uint32_t waitMs = 0u;
+    uint32_t ups = 0u, downs = 0u;
+    uint64_t failMs = 0u, changedMs = 0u, upAtMs = 0u;
+
+    // The word of offchanRateCode() for full frames to `peer` now, or 0 for level 0. `wide`: the interface has 80 MHz.
+    uint32_t rate(const AwdlPeerEntry *peer, bool wide, uint64_t nowMs) {
+        const uint32_t streams = most(peer);
+        if (streams == 0u) return 0u;
+        if (level == 0u) {
+            if (nowMs < upAtMs) return 0u;
+            step(1u, nowMs);
+        }
+        constexpr uint8_t kMcs[kTop + 1u] = { 0u, 2u, 4u, 7u, 7u };
+        const bool vht = peer->hasVht && peer->vhtStreams != 0u;
+        const uint32_t bw = !wide ? 20u : vht ? 80u : (peer->htCaps & 2u) != 0u ? 40u : 20u;
+        return opd2515_wmi::offchanRateCode(vht ? opd2515_wmi::kOffchanVht : opd2515_wmi::kOffchanHt, kMcs[level],
+                                            level == kTop && streams > 1u ? 2u : 1u, bw);
+    }
+
+    // The result for a frame handed over at `atMs`. Frames that were out when another one failed count as one failure: they
+    // fail together when one side leaves the channel, at any rate.
+    void report(bool ok, uint64_t atMs, uint64_t nowMs, const AwdlPeerEntry *peer) {
+        if (level == 0u || (changedMs != 0u && atMs <= changedMs)) return;
+        if (ok) {
+            row = 0u;
+        } else {
+            if (failMs != 0u && atMs <= failMs) return;
+            failMs = nowMs;
+            row++;
+            fails++;
+        }
+        tries++;
+        if (row >= kDownRow || fails >= kDownFails) {
+            waitMs = waitMs == 0u ? kWaitMs : waitMs * 2u < kWaitMaxMs ? waitMs * 2u : kWaitMaxMs;
+            upAtMs = nowMs + waitMs;
+            good = 0u;
+            downs++;
+            step(level - 1u, nowMs);
+            return;
+        }
+        if (tries < kWindow) return;
+        const bool fine = fails <= kUpFails;
+        tries = fails = 0u;
+        if (!fine) {
+            good = 0u;
+            return;
+        }
+        if (good < kSettled && ++good == kSettled) waitMs = 0u;
+        if (level < (most(peer) > 1u ? kTop : kTop - 1u) && nowMs >= upAtMs) {
+            ups++;
+            step(level + 1u, nowMs);
+        }
+    }
+
+private:
+    static uint32_t most(const AwdlPeerEntry *peer) {
+        if (!peer) return 0u;
+        return peer->hasVht && peer->vhtStreams != 0u ? peer->vhtStreams : peer->hasHt ? peer->htStreams : 0u;
+    }
+
+    void step(uint32_t to, uint64_t nowMs) {
+        level = static_cast<uint8_t>(to);
+        changedMs = nowMs;
+        tries = fails = row = 0u;
+    }
+};
+
 struct AwdlUniStats {
     uint32_t queued = 0u;
     uint32_t delivered = 0u;
@@ -2100,6 +2201,17 @@ inline uint32_t awdlAmsduAdd(uint8_t *out, uint32_t at, const uint8_t *frame, ui
     return end;
 }
 
+// Time the firmware needs at least for `frames` frames in an A-MSDU at `rate`, a word of offchanRateCode(). Not less than for a
+// single frame at kAwdlUniOfdmMbps: most of the time does not depend on the rate.
+inline uint32_t awdlUniFrameUs(uint32_t rate, uint32_t frames) {
+    const uint32_t us = 200u + frames * 12500u / opd2515_wmi::offchanRateMbps(rate), least = 200u + 12500u / kAwdlUniOfdmMbps;
+    return (rate <= 0xffu && frames < 2u) || us > least ? us : least;
+}
+
+// TUs before a device leaves in which no further frame is handed over: the firmware needs `airUs` for all it has then, and
+// `marginTu` remain for the error of the phase.
+inline uint32_t awdlUniTailTu(uint32_t airUs, uint32_t marginTu) { return marginTu + (airUs + kAwdlTuUs - 1u) / kAwdlTuUs; }
+
 struct AwdlUniQueue {
     enum State : uint8_t { kFree = 0u, kQueued, kSending, kSent, kSilent }; // kSilent: sent, overdue report
     struct Entry {
@@ -2119,6 +2231,7 @@ struct AwdlUniQueue {
         bool     grace = false;  // kAwdlUniGraceMs
         bool     rated = false; // the last try went out at the chosen rate
         bool     fast = false;  // the last try counts for AwdlFastTx
+        bool     fastAir = false; // part of fastInFlight
         bool     mate = false;  // follows another frame in an A-MSDU of WMI_OFFCHAN_DATA_TX and is not counted as in flight
     };
     struct Flow {
@@ -2129,6 +2242,7 @@ struct AwdlUniQueue {
         uint64_t failMs = 0u;
         uint64_t holdUntilMs = 0u;
         AwdlUniRate rate = {};
+        AwdlAutoRate fit = {};
         AwdlRingHealth health = {};
         bool     ring = false; // path of the frames in flight
         bool     ringPeer = false; // the ring could reach the device when pick() last looked
@@ -2148,6 +2262,12 @@ struct AwdlUniQueue {
     AwdlUniTune  tune = {};
     AwdlUniMeter meter = {};
     AwdlFastTx   fastTx = {};
+    bool         autoOn = false;   // AwdlAutoRate chooses for full frames; `tune off*` does not count then
+    bool         wide = false;     // the interface has 80 MHz, for AwdlAutoRate
+    uint32_t     fastInFlight = 0u; // part of inFlight: those that count for AwdlFastTx
+    uint32_t     fastFrameUs = kAwdlFastFrameUs; // time the firmware needs for each of them
+    uint64_t     offReportUs = 0u; // last report for WMI_OFFCHAN_DATA_TX
+    uint32_t     looked = 0u;      // the entry pick() asks ready() about
     bool         ringOn = false;   // the ring may be used
     bool         sick = false;     // the firmware refuses management frames; it refuses these frames then too
     uint32_t     ringInFlight = 0u; // part of inFlight
@@ -2221,6 +2341,33 @@ struct AwdlUniQueue {
     // Most frames in one A-MSDU of WMI_OFFCHAN_DATA_TX.
     uint32_t offFrames() const { return fastTx.stop == kAwdlFastOn ? tune.offAmsdu : 1u; }
 
+    // How a frame goes out with WMI_OFFCHAN_DATA_TX.
+    struct Plan {
+        uint32_t rate;   // a word of offchanRateCode(), 0 for the firmware's choice
+        uint32_t frames; // most frames in the A-MSDU
+        uint32_t maxLen; // and its length
+        bool     fast;   // AwdlAutoRate chose it
+        bool     fit;    // the device gets full frames that way at the moment, this one or others
+    };
+
+    // The plan for the first try of `e` to `peer`. Short frames, such as TCP acknowledgments, stay at the `chosen` rate.
+    Plan plan(const Entry &e, const AwdlPeerEntry *peer, uint32_t chosen, uint64_t nowMs) {
+        Flow &f = flows[e.flow];
+        const uint32_t rate = firstRate(f.dst, chosen, nowMs);
+        if (!autoOn) return { rate, offFrames(), tune.offLen, false, false };
+        const uint32_t best = fastTx.stop == kAwdlFastOn && rate != 0u ? f.fit.rate(peer, wide, nowMs) : 0u;
+        if (best == 0u || !joinable(e)) return { rate, 1u, kAwdlAmsduMaxLen, false, best != 0u };
+        return { best, kAwdlAmsduFrames, kAwdlAmsduLongLen, true, true };
+    }
+
+    // Time until the firmware has sent what it already has, and one more frame as in `p`.
+    uint32_t airUs(const Plan &p) const {
+        const bool fast = p.rate > 0xffu || p.frames > 1u;
+        const uint32_t oneUs = awdlUniFrameUs(p.rate <= 0xffu ? p.rate : kAwdlUniOfdmMbps, 1u);
+        const uint32_t planUs = awdlUniFrameUs(p.rate, p.frames), fastUs = fast && planUs > fastFrameUs ? planUs : fastFrameUs;
+        return fastInFlight * fastUs + (inFlight - fastInFlight) * oneUs + (fast ? fastUs : oneUs);
+    }
+
     // Back to single frames at an OFDM rate.
     void fastStop(AwdlFastStop why) {
         if (fastTx.stop != kAwdlFastOn || why == kAwdlFastOn) return;
@@ -2278,8 +2425,9 @@ struct AwdlUniQueue {
             else if (nowMs < f.holdUntilMs) why = kAwdlUniHeld;
             else if (f.inFlight != 0u && f.ring != ring) why = kAwdlUniSwitch;
             else if (f.inFlight >= (single ? 1u : ring ? tune.ring : tune.flow)) why = single ? kAwdlUniProbe : kAwdlUniFlowFull;
+            else if (autoOn && !ring && fastInFlight >= tune.fast && joinable(e)) why = kAwdlUniFlowFull;
             else if (best >= 0 && older(entries[best], e)) continue;
-            else if (ready(f.dst, ring)) {
+            else if (looked = static_cast<uint32_t>(head[i]), ready(f.dst, ring)) {
                 best = head[i];
                 e.ring = ring;
                 continue;
@@ -2311,10 +2459,10 @@ struct AwdlUniQueue {
     }
 
     // Frames to follow the picked frame `idx` in an A-MSDU of WMI_OFFCHAN_DATA_TX: the next ones for the same device, as long
-    // as none is short or was sent before and the A-MSDU has at most `maxLen` bytes. They are picked like `idx`.
-    uint32_t pickMates(int idx, uint32_t maxLen, int out[kAwdlAmsduFrames - 1u]) {
+    // as none is short or was sent before and the A-MSDU has at most `most` frames and `maxLen` bytes. They are picked like
+    // `idx`.
+    uint32_t pickMates(int idx, uint32_t most, uint32_t maxLen, int out[kAwdlAmsduFrames - 1u]) {
         const Entry &e = entries[idx];
-        const uint32_t most = offFrames();
         if (most < 2u || e.ring || !joinable(e) || flows[e.flow].failStreak != 0u) return 0u;
         uint32_t n = 0u, len = awdlAmsduEnd(0u, e.len);
         while (n + 1u < most) {
@@ -2358,7 +2506,9 @@ struct AwdlUniQueue {
         fastTx.sent++;
         fastTx.sentMs = nowMs;
         if (extra != 0u) fastTx.joined[extra + 1u]++;
-        if (entries[idx].state == kSent) entries[idx].fast = true;
+        if (entries[idx].state != kSent) return;
+        entries[idx].fast = entries[idx].fastAir = true;
+        fastInFlight++;
     }
 
     // The report for the ring frames with `descId`: one frame, or two in an A-MSDU. `aged`: the hardware gave them up because of
@@ -2474,6 +2624,10 @@ struct AwdlUniQueue {
     uint32_t report(uint32_t descId, bool ok, const AwdlEngineState &st, uint64_t nowMs, uint64_t nowUs, uint64_t tsfUs,
                     uint8_t *out[kAwdlAmsduFrames]) {
         measure(descId, ok, st, nowUs, tsfUs);
+        if (const Entry *e = findFast(descId); autoOn && e) {
+            Flow &f = flows[e->flow];
+            f.fit.report(ok, e->sentMs, nowMs, st.findPeer(f.dst));
+        }
         uint32_t n = 0u;
         for (uint32_t k = 0u; k < kAwdlAmsduFrames && find(descId); ++k) {
             uint8_t *done = complete(descId, ok, nowMs);
@@ -2488,6 +2642,12 @@ struct AwdlUniQueue {
         if (!e) return;
         meter.report(ok, e->sentUs, nowUs, st.slotOf(flows[e->flow].dst, tsfUs), tsfUs, tune.periodTu,
                      inFlight > (e->state == kSent ? 1u : 0u));
+        // The firmware began with this frame when it had it and was done with the one before.
+        const uint64_t fromUs = e->sentUs > offReportUs ? e->sentUs : offReportUs;
+        offReportUs = nowUs;
+        if (!ok || !findFast(descId) || nowUs < fromUs) return; // a failure includes the firmware's own tries
+        const uint32_t us = nowUs - fromUs < kAwdlFastFrameMaxUs ? static_cast<uint32_t>(nowUs - fromUs) : kAwdlFastFrameMaxUs;
+        fastFrameUs = (fastFrameUs * 15u + us + 8u) / 16u;
     }
 
     // Acts on the firmware's report for one frame with `descId`. Returns the buffer to free, or nullptr.
@@ -2556,6 +2716,13 @@ private:
         }
         return nullptr;
     }
+    // The frame that stands for a frame or an A-MSDU that counts for AwdlFastTx.
+    const Entry *findFast(uint32_t descId) const {
+        for (const Entry &e : entries) {
+            if (e.state >= kSent && e.fast && e.descId == descId) return &e;
+        }
+        return nullptr;
+    }
     static bool joinable(const Entry &e) { return e.len >= kAwdlAmsduMinLen && e.sends == 0u && e.ringSends == 0u; }
 
     void take(Entry &e) {
@@ -2573,7 +2740,8 @@ private:
         Flow &f = flows[e.flow];
         if (e.fast) {
             (ok ? fastTx.ok : fastTx.fail)++;
-            fastStop(fastTx.report(ok, e.sentMs, nowMs, tune.rateFails));
+            if (!autoOn) fastStop(fastTx.report(ok, e.sentMs, nowMs, tune.rateFails));
+            else if (ok) fastTx.row = fastTx.tries = fastTx.fails = 0u; // only missing reports count, see expire()
         } else if (!e.ring && e.rated && f.rate.report(ok, nowMs, tune.rateFails)) {
             stats.slowed++;
         }
@@ -2654,6 +2822,8 @@ private:
         if (e.state != kSending && e.state != kSent) return;
         flows[e.flow].inFlight--;
         inFlight--;
+        if (e.fastAir) fastInFlight--;
+        e.fastAir = false;
         if (e.ring) ringInFlight--;
     }
 
@@ -2671,22 +2841,6 @@ private:
         return frame;
     }
 };
-
-// TUs before a device leaves in which no further frame is handed over: `ahead` frames are already waiting in the firmware,
-// each takes the air time of a full frame at `mbps`, and `marginTu` remain for the error of the phase.
-inline uint32_t awdlUniTailTu(uint32_t ahead, uint32_t mbps, uint32_t marginTu = kAwdlUniTailTu) {
-    const uint32_t frameUs = 200u + 12500u / (mbps ? mbps : 6u);
-    return marginTu + ((ahead + 1u) * frameUs + kAwdlTuUs - 1u) / kAwdlTuUs;
-}
-
-// The same for A-MSDUs of `frames` frames at `rate`, a word of offchanRateCode(). Not less than for single frames at
-// kAwdlUniOfdmMbps: most of the time a frame takes in the firmware does not depend on its rate.
-inline uint32_t awdlUniTailTuFor(uint32_t ahead, uint32_t rate, uint32_t frames, uint32_t marginTu) {
-    const uint32_t mbps = opd2515_wmi::offchanRateMbps(rate);
-    if (rate <= 0xffu && frames < 2u) return awdlUniTailTu(ahead, mbps, marginTu);
-    const uint32_t frameUs = 200u + frames * 12500u / mbps, least = 200u + 12500u / kAwdlUniOfdmMbps;
-    return marginTu + ((ahead + 1u) * (frameUs > least ? frameUs : least) + kAwdlTuUs - 1u) / kAwdlTuUs;
-}
 
 // The longest A-MSDU `peer` takes at `rate`, a word of offchanRateCode(): what it announces for the format, at most `most`,
 // and what fits in one frame: by its length field with an OFDM rate, by its air time with HT and VHT. 0 without an announcement.
@@ -2763,12 +2917,17 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
         int mate = -1, mates[kAwdlAmsduFrames - 1u];
         uint32_t extra = 0u;
         int idx = q.pick(nowMs, [&](const uint8_t *dst, bool ring) {
-            const uint32_t tailTu = ring ? q.ringLeadTu()
-                : offchan ? awdlUniTailTuFor(q.inFlight, q.firstRate(dst, chosen, nowMs), q.offFrames(), q.tune.tailTu) : q.tune.tailTu;
+            const AwdlUniQueue::Entry &e = q.entries[q.looked];
+            const bool planned = offchan && !ring;
+            const AwdlUniQueue::Plan p = planned ? q.plan(e, st.findPeer(dst), chosen, nowMs) : AwdlUniQueue::Plan{};
+            const uint32_t airUs = planned ? q.airUs(p) : 0u;
+            const uint32_t tailTu = ring ? q.ringLeadTu() : planned ? awdlUniTailTu(airUs, q.tune.tailTu) : q.tune.tailTu;
             if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, ring ? q.tune.backTu : q.tune.headTu)) {
                 // The ring needs the times of the tablet's own absence to be known; WMI_OFFCHAN_DATA_TX works without them.
-                const bool waits = ring || (offchan && !blind && q.tune.offSelf != 0u && q.away.known);
+                const bool waits = ring || (planned && !blind && q.away.known && (q.autoOn ? p.fit : q.tune.offSelf != 0u));
                 if (!waits || q.away.clear(tsf, tailTu, q.tune.backTu)) return true;
+                // A short frame costs little when it is lost at the edge of the absence, so it only waits inside.
+                if (q.autoOn && planned && e.len < kAwdlAmsduMinLen && q.away.clear(tsf, awdlUniTailTu(airUs, 0u), 0u)) return true;
                 self = true;
                 return false;
             }
@@ -2786,7 +2945,9 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
             // Later tries use the firmware's own choice: the most robust rate, and an internal queue that differs from the one
             // for frames with a given rate, so a cause in either of them does not hit all tries of a frame.
             const uint8_t *dst = q.flows[q.entries[idx].flow].dst;
-            rate = !ring && q.entries[idx].sends == 0u ? q.firstRate(dst, chosen, nowMs) : 0u;
+            const AwdlPeerEntry *peer = st.findPeer(dst);
+            const AwdlUniQueue::Plan p = q.plan(q.entries[idx], peer, chosen, nowMs);
+            rate = !ring && q.entries[idx].sends == 0u ? p.rate : 0u;
             if (ring) mate = q.pickMate(idx);
             if (mate >= 0) {
                 const uint32_t both = awdlJoinAmsdu(scratch, kAwdlRingScratch, q.entries[idx].frame, len, q.entries[mate].frame,
@@ -2794,8 +2955,8 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
                 if (both == 0u) q.unpick(mate), mate = -1;
                 else len = both;
             }
-            if (offchan && rate != 0u && q.offFrames() > 1u) {
-                extra = q.pickMates(idx, awdlAmsduLimit(st.findPeer(dst), rate, q.tune.offLen), mates);
+            if (offchan && rate != 0u && p.frames > 1u) {
+                extra = q.pickMates(idx, p.frames, awdlAmsduLimit(peer, rate, p.maxLen), mates);
             }
             if (extra != 0u) {
                 len = awdlAmsduAdd(scratch, 0u, q.entries[idx].frame, len);
