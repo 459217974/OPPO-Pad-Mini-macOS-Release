@@ -69,6 +69,11 @@ volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_ho
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_error_stage;
+// kern.opd2515.vt_enc_props, for the encoder sessions made from then on. VideoToolbox sends esta inside VTCompressionSessionCreate,
+// before the app can set a property. 0: the device streams from esta on, and the properties it takes only before that (profile,
+// level, frame rate, colours) stay as they were then. 1: it streams from the first frame on, with what the app set. 2: and the frame
+// rate and the colours are told again when they change; the firmware ends a session over a property it does not take.
+volatile uint32_t vt_host_encoder_props;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
@@ -130,7 +135,7 @@ bool av1Offered() {
 
 // --- V4L2 over iris media (64-bit Linux layouts) ----------------------------------------------------------------------------
 enum : uint32_t {
-    IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocGCtrl = 27,
+    IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocSParm = 22, IocGCtrl = 27,
     IocSCtrl = 28,
     IocSubscribeEvent = 90, IocDecoderCmd = 96, IocEnumFramesizes = 74,
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryMmap = 1, MemoryUserPtr = 2,
@@ -509,7 +514,12 @@ struct Session {
     uint32_t encPeakBitrate = 0;     // bits/s (VBVMaxBitRate; 0 = unset)
     uint32_t encDataRateBps = 0;     // bits/s derived from DataRateLimits
     uint32_t encBitrateMode = 0;     // 0 = VBR, 1 = CBR
-    uint32_t encFps = 30;            // ExpectedFrameRate
+    uint32_t encProps = 0;           // vt_host_encoder_props at esta
+    bool encWaiting = false;         // set up at esta, to stream from the first frame on (streamEncoder)
+    uint32_t encFps = 30;            // ExpectedFrameRate, whole
+    uint32_t encExpectedRate = 0;    // ExpectedFrameRate, 16.16 (0 = unset)
+    uint32_t encToldRate = 0;        // the rate the firmware has, 16.16 (applyEncoderFrameRate)
+    FrameRateMeter encMeter;         // the rate of the frames given (the worker's, encProps 2 only)
     uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
     uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
     uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
@@ -1883,8 +1893,8 @@ void workerMain(void *argument, wait_result_t) {
 
 // --- The encoder ----------------------------------------------------------------------------------------------------------
 // The exchange VideoToolbox's ParavirtualizedVideoEncoder has with a host (recorded by replaying a guest's messages through
-// macOS's host session): +enc, eset/emul, esta (,vdi the size; the host sends Epba, the pixel buffers it
-// takes), esup, epfr, efrm (,frm ,pts ,dur ,uui and the frame's IOSurface; answered at once, asynchronous), then for each coded
+// macOS's host session): +enc, esta (,vdi the size; the host sends Epba, the pixel buffers it takes), both inside
+// VTCompressionSessionCreate, with the options given to it as eset before; then esup, eset/emul (the app's properties), epfr, efrm (,frm ,pts ,dur ,uui and the frame's IOSurface; answered at once, asynchronous), then for each coded
 // frame Efds when the stream's parameter sets are new (,cod ,wdt ,hgt ,ext with the avcC/hvcC: the guest makes the description
 // and answers with it) and Eemt (,frm ,err ,efl ,uui and ,sbf the sample buffer: atoms sbuf{opts stia sdat nsmp ssiz fdsc{mdia
 // vdim codc extn{dict}} sary{aray{dict}}}, little endian inside, keys as strings or indices; a message to the guest is at most
@@ -2206,8 +2216,8 @@ void applyEncoderGop(Session *s) {
     if (!s || !s->open) return;
     uint32_t interval = s->encGopFrames;
     if (s->encGopDurationMs) {
-        const uint64_t fps = s->encFps ? s->encFps : 30u;
-        const uint64_t fromDur = (uint64_t(s->encGopDurationMs) * fps + 500ull) / 1000ull;
+        const uint64_t rate = s->encProps > 1 && s->encToldRate ? s->encToldRate : encoderFrameRate(s->encExpectedRate, 0, false);
+        const uint64_t fromDur = (((uint64_t(s->encGopDurationMs) * rate) >> 16) + 500ull) / 1000ull;
         const uint32_t durFrames = fromDur ? (fromDur > 0x7fffffffu ? 0x7fffffffu : uint32_t(fromDur)) : 1u;
         if (!interval || durFrames < interval) interval = durFrames;
     }
@@ -2215,6 +2225,22 @@ void applyEncoderGop(Session *s) {
         const uint32_t gop = interval > 1 ? interval - 1 : 0;
         (void)setEncControl(s, CidGopSize, gop);
     }
+}
+
+// The pictures a second the firmware shares the bit rate out over: told too few, it gives every picture too many bits. Before the
+// start the app's ExpectedFrameRate; with encProps 2 the worker calls it for every frame, with the rate of the frames themselves.
+void applyEncoderFrameRate(Session *s) {
+    if (!s->open) return;
+    const uint32_t rate = encoderFrameRate(s->encExpectedRate, s->encMeter.q16, s->encRealTime);
+    if (!frameRateMoved(s->encToldRate, rate)) return;
+    uint32_t parm[51] = {TypeCaptureMplane, 0, 0, 1u << 16, rate};   // struct v4l2_streamparm: one picture lasts 65536 / rate
+    if (const int r = ioctl(s, IocSParm, parm, sizeof parm, sizeof parm)) {
+        failed(100, r);
+        s->encProps = 1;
+        return;
+    }
+    s->encToldRate = rate;
+    if (s->encGopDurationMs) applyEncoderGop(s);
 }
 
 void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
@@ -2250,9 +2276,11 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
         }
     } else if (!strcmp(key, "ExpectedFrameRate")) {
         int64_t v = 0;
-        if (bp.readInt64(valIdx, v) && v > 0) {
-            if (v > 240) v = 240;
-            s->encFps = uint32_t(v);
+        if (bp.readScaledNumber(valIdx, 65536, v) && v > 0) {
+            if (v > 240 << 16) v = 240 << 16;
+            if (v < 1 << 16) v = 1 << 16;
+            s->encExpectedRate = uint32_t(v);
+            s->encFps = uint32_t(v + 32768) >> 16;
             applyEncoderGop(s);
         }
     } else if (!strcmp(key, "MaxKeyFrameInterval")) {
@@ -2326,7 +2354,13 @@ bool feedFrame(Session *s) {
     s->output[index].queued = true;
     const SurfaceView view = f->view;
     const int64_t frame = f->frame;
+    int64_t us = 0;
+    const bool timed = s->encProps > 1 && cmTimeUs(f->pts, us);
     IOLockUnlock(s->lock);
+    if (timed) {
+        s->encMeter.add(us);
+        applyEncoderFrameRate(s);
+    }
     Mapped &out = s->output[index];
     const uint32_t w = s->width, h = s->height;
     const uint32_t stride = s->encStride ? s->encStride : ((w + 127u) & ~127u);
@@ -2616,7 +2650,34 @@ int openDevice(Session *s, bool force) {
     return r;
 }
 
-// esta: the encoder's iris media session, both queues streaming.
+// What the device takes before it streams, as eset/emul left it.
+void applyEncoderStart(Session *s) {
+    applyEncoderProfileLevel(s);
+    (void)setEncControl(s, CidBFrames, 0);
+    (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
+    applyEncoderBitrate(s);
+    applyEncoderFrameRate(s);
+    applyEncoderGop(s);
+}
+
+// Both queues streaming and the worker running.
+int streamEncoder(Session *s) {
+    uint32_t type = TypeOutputMplane;
+    int r = ioctl(s, IocStreamon, &type, 4, 0);
+    if (r) { failed(95, r); return -12911; }
+    s->outputStreaming = true;
+    type = TypeCaptureMplane;
+    r = ioctl(s, IocStreamon, &type, 4, 0);
+    if (r) { failed(96, r); return -12911; }
+    s->captureStreaming = true;
+    s->stopping = false;
+    s->workerRunning = true;
+    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
+    thread_deallocate(s->worker);
+    return 0;
+}
+
+// esta: the encoder's iris media session, both queues set up; streaming, unless that waits for the first frame.
 int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (!encoderOffered()) return -12906;
     Param size;
@@ -2631,6 +2692,9 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->spsSize = s->ppsSize = s->vpsSize = 0;
     s->describedToGuest = false;
     s->frameHead = s->frameTail = 0;
+    s->encProps = vt_host_encoder_props;
+    s->encToldRate = 0;
+    s->encMeter = {};
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
     int r = openDevice(s, true);
@@ -2660,12 +2724,7 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
     if (f.planes[0].bytesperline >= width) s->encStride = f.planes[0].bytesperline;
-    // Apply profile/level/entropy, rate control, GOP & B-frame controls configured via eset/emul before STREAMON.
-    applyEncoderProfileLevel(s);
-    (void)setEncControl(s, CidBFrames, 0);
-    (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
-    applyEncoderBitrate(s);
-    applyEncoderGop(s);
+    applyEncoderStart(s);
     uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }
@@ -2679,18 +2738,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
         if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return -12904;
         requeueCapture(s, i);
     }
-    uint32_t type = TypeOutputMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(95, r); return -12911; }
-    s->outputStreaming = true;
-    type = TypeCaptureMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(96, r); return -12911; }
-    s->captureStreaming = true;
-    s->stopping = false;
-    s->workerRunning = true;
-    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
-    thread_deallocate(s->worker);
+    s->encWaiting = s->encProps != 0;
+    if (!s->encWaiting && (r = streamEncoder(s))) return r;
     encoderPixelBufferAttributes(s);
     trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u prof=%s", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
           s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames,
@@ -2705,7 +2754,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     if (!encoderOffered()) return -12903;
     int64_t frame = 0;
     Param pts, duration, uuid, fpr;
-    if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
+    if (!(s->outputStreaming || s->encWaiting) || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     bool forceKeyFrame = false;
     if (param(m, n, cc(",fpr"), fpr)) {
@@ -2732,6 +2781,11 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
+    if (s->encWaiting) {
+        s->encWaiting = false;
+        applyEncoderStart(s);
+        if (const int r = streamEncoder(s)) { s->encFailed = true; return r; }
+    }
     IOLockLock(s->lock);
     if (s->encFailed) { IOLockUnlock(s->lock); return -12911; }
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
@@ -2812,7 +2866,7 @@ void teardown(Session *s) {
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
-    s->finishWanted = s->draining = s->encFailed = false;
+    s->finishWanted = s->draining = s->encFailed = s->encWaiting = false;
     s->heldEncodes.reset();
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);

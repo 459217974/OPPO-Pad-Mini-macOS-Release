@@ -67,6 +67,7 @@ int      opd2515_gpu_recover_inject(uint32_t what);
 void     opd2515_gpu_recover_format(char *buf, size_t cap);
 uint32_t opd2515_agx_lazy_mb(void);
 void     opd2515_agx_set_lazy_mb(uint32_t mb);
+extern volatile uint32_t vt_host_encoder_props;
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -214,7 +215,7 @@ static struct sysctl_oid       gOidTorchMa = {};
 static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
-static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {};
+static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {}, gOidVtEncProps = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -1193,6 +1194,15 @@ static int sysctlGpuLazy(struct sysctl_oid *, void *, int, struct sysctl_req *re
     return 0;
 }
 
+static int sysctlVtEncProps(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(vt_host_encoder_props);
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    vt_host_encoder_props = static_cast<uint32_t>(val);
+    return 0;
+}
+
 static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
@@ -1305,6 +1315,7 @@ static void registerSysctls() {
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
     regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
+    regChild(&gOidVtEncProps,  "vt_enc_props", kRwIntRoot, sysctlVtEncProps, "I", "Video encoder: 1=start at the first frame, with the app's settings, 2=and tell changes while encoding (0=off)");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }
