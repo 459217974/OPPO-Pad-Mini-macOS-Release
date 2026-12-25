@@ -1,0 +1,1063 @@
+# UFS controller reset (boot argument ufs-reset=1, default 0): a controller that stops answering is reset and works again.
+#
+# - Without ufs-reset=1 nothing changes: no slot is kept back, no link attribute is read and no command is sent again.
+# - A command without an answer after 30 s (SYNC: 60 s), or a link or request list that is gone when a command is sent, resets
+#   the controller: off and on, link start, the power mode and the vendor registers of the boot firmware, own request list,
+#   fDeviceInit, START STOP UNIT if the device is not active, TEST UNIT READY on each LUN in use. At most 5 tries.
+#   The commands of the reset use a slot of their own and pass opd_ufs_reset_permitted(): they change no data.
+# - A stall still counts (opd_ufs_q_count_stall). The 4th one, or a reset without success, gives the controller up.
+# - The UNIT ATTENTION of LUN 0 goes through ufs_note_cache_loss() before any other command is sent. If the cache may have held
+#   Data or ESP writes, every later write and SYNC of that window fails until a restart; reads go on.
+# - A read or SYNC that the reset took away is sent again, at most 5 times. A write only when the device reported its own reset:
+#   without that, the device may still run the first one after newer data. It then fails with the reason reset-open.
+# - During a reset sm8845_ufs_get_inflight() is not 0, so the memory clock stays up and the sleep path waits. An auto-hibernate
+#   setting made meanwhile takes effect at its end.
+# - sm8845_ufs_inject_reset() is a test aid that needs ufs-reset=1. It does not count as a stall.
+#
+# Sequence after RootRecover.h of lenzhang/UniXNU-xiaomipad8pro and UfsReset.h of yzddmr6/onepluspad-2pro-macos
+# (BSD-2-Clause-Patent), by way of 0066-opd2515-ufs-host-reset.patch and 0074-opd2515-ufs-after-errors.patch of Songyt1110.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -34,6 +34,8 @@
+ #define OPD_UFS_DEAD_STALLS      4u                         /* stalls with a timeout before the controller is given up */
+ #define OPD_UFS_SLOW_US          1000000u                   /* a command slower than this is counted */
+ #define OPD_UFS_RETRY_MAX        5u                         /* repeats after BUSY / TASK SET FULL */
++#define OPD_UFS_RESEND_MAX       5u                         /* repeats after a controller reset */
++#define OPD_UFS_RESET_TRIES      5u                         /* attempts within one controller reset */
+ #define OPD_UFS_INJECT_MAX       2u                         /* test BUSY answers per request, below OPD_UFS_RETRY_MAX */
+ #define OPD_UFS_LOG_BURST        8u
+ #define OPD_UFS_LOG_GAP_US       10000000ULL
+@@ -41,6 +43,7 @@
+ #define OPD_UFS_UPIU_RESPONSE    0x21u
+ #define OPD_UFS_SCSI_SYNC10      0x35u
+ #define OPD_UFS_SENSE_UA         0x06u                      /* UNIT ATTENTION */
++#define OPD_UFS_ASC_RESET        0x29u                      /* POWER ON, RESET, OR BUS DEVICE RESET OCCURRED */
+ #define OPD_UFS_SCSI_CHECK       0x02u
+ #define OPD_UFS_SCSI_BUSY        0x08u
+ #define OPD_UFS_SCSI_TSF         0x28u                      /* TASK SET FULL */
+@@ -61,7 +64,9 @@
+     OPD_UFS_END_NO_SLOT,    /* every slot the command may use is out of service after a timeout */
+     OPD_UFS_END_TIMEOUT,
+     OPD_UFS_END_OCS,        /* controller error */
+-    OPD_UFS_END_STATUS      /* UPIU response or SCSI status */
++    OPD_UFS_END_STATUS,     /* UPIU response or SCSI status */
++    OPD_UFS_END_RESET,      /* a controller reset came first, and the device reported that it was reset too: the command is gone */
++    OPD_UFS_END_RESET_OPEN  /* the same without that report: the device may still run the command */
+ };
+ 
+ typedef struct {
+@@ -90,6 +95,8 @@
+     uint32_t timeouts;      /* filled in by the reader of the statistics, like dead */
+     uint32_t dead;
+     uint32_t cache_lost;
++    uint32_t resets;        /* controller resets, failed ones included */
++    uint32_t resets_failed;
+ } OpdUfsIoStats;
+ 
+ /* A read, write or SYNC that failed for good. */
+@@ -146,6 +153,10 @@
+     uint64_t total_timeouts;
+     uint64_t last_stall_us;
+     uint32_t total_stalls;
++    uint32_t lost_mask;         /* done because of a controller reset, without an answer */
++    uint32_t gone_mask;         /* those of lost_mask that the device has dropped as well */
++    uint32_t reset_gen;         /* counts the controller resets */
++    bool     resetting;         /* nothing is sent, and UTRLDBR says nothing about the commands */
+ } OpdUfsQueueState;
+ 
+ static inline uint32_t opd_ufs_be32(const uint8_t *p) {
+@@ -359,6 +370,31 @@
+                dir == 0u && u[1] == 0u && u[2] == 0u && opd_ufs_be32(u + 12) == 0u;
+     case 0x9eu: /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
+         return (u[17] & 0x1fu) == 0x10u;
++    default:
++        return false;
++    }
++}
++
++// The commands a controller reset sends on its own slot while the queue is closed. None of them moves data.
++static inline bool opd_ufs_reset_permitted(const uint8_t u[32], uint32_t dw0) {
++    unsigned i;
++    if (!u || dw0 != opd_ufs_utrd_dw0(false, false) || u[1] != 0u) {
++        return false;
++    }
++    switch (u[0]) {
++    case 0x00u: /* NOP OUT */
++        for (i = 1u; i < 32u; i++) {
++            if (u[i] != 0u) return false;
++        }
++        return true;
++    case 0x16u: /* QUERY: SET FLAG and READ FLAG fDeviceInit, READ ATTRIBUTE bCurrentPowerMode */
++        return u[2] == 0u && ((u[5] == 0x81u && u[12] == 0x06u && u[13] == 0x01u) ||
++                              (u[5] == 0x01u && u[12] == 0x05u && u[13] == 0x01u) ||
++                              (u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u));
++    case 0x01u: /* TEST UNIT READY on LUN 0..5, START STOP UNIT (Active) on the device W-LUN */
++        if (opd_ufs_be32(u + 12) != 0u) return false;
++        if (u[2] == OPD_UFS_WLUN_DEVICE) return u[16] == 0x1bu && (u[17] & 1u) == 0u && u[20] == 0x10u;
++        return u[2] <= 5u && u[16] == 0x00u;
+     default:
+         return false;
+     }
+@@ -391,6 +427,10 @@
+     st->total_timeouts = 0u;
+     st->last_stall_us = 0u;
+     st->total_stalls = 0u;
++    st->lost_mask = 0u;
++    st->gone_mask = 0u;
++    st->reset_gen = 0u;
++    st->resetting = false;
+ }
+ 
+ static inline uint32_t opd_ufs_q_valid_mask(const OpdUfsQueueState *st) {
+@@ -444,7 +484,7 @@
+ static inline uint32_t opd_ufs_q_reap_hw_dbr(OpdUfsQueueState *st, uint32_t hw_dbr, bool from_irq) {
+     uint32_t completed;
+     uint32_t n;
+-    if (!st) return 0u;
++    if (!st || st->resetting) return 0u;
+     completed = st->in_flight_mask & ~hw_dbr;
+     if (completed == 0u) return 0u;
+     st->in_flight_mask &= ~completed;
+@@ -481,9 +521,33 @@
+     st->alloc_mask &= ~bit;
+     st->in_flight_mask &= ~bit;
+     st->done_mask &= ~bit;
++    st->lost_mask &= ~bit;
++    st->gone_mask &= ~bit;
+     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
+ }
+ 
++// Ends a controller reset that began by setting `resetting`. Returns the commands it took away; their owners find them done.
++// `ok`: the controller was stopped and works again, so it has forgotten the timed-out commands too and their slots return to
++// service. `device_reset`: the device reported a reset of its own.
++static inline uint32_t opd_ufs_q_reset_end(OpdUfsQueueState *st, bool ok, bool device_reset) {
++    const uint32_t lost = st->in_flight_mask;
++    st->in_flight_mask = 0u;
++    st->cur_inflight = 0u;
++    st->done_mask |= lost;
++    st->lost_mask |= lost;
++    if (device_reset) st->gone_mask |= lost;
++    if (ok) st->err_mask = 0u;
++    st->reset_gen++;
++    st->resetting = false;
++    return lost;
++}
++
++// How a done command ended when a reset took it away, or OPD_UFS_END_OK when the device answered it.
++static inline uint8_t opd_ufs_q_lost(const OpdUfsQueueState *st, uint32_t slot) {
++    if (((st->lost_mask >> slot) & 1u) == 0u) return OPD_UFS_END_OK;
++    return ((st->gone_mask >> slot) & 1u) != 0u ? OPD_UFS_END_RESET : OPD_UFS_END_RESET_OPEN;
++}
++
+ // Whether waiting for a slot can end. A timed-out slot stays out of service, so waiting for that slot alone, or with every
+ // slot timed out, would never end.
+ static inline bool opd_ufs_q_can_alloc(const OpdUfsQueueState *st, bool slot0_only) {
+@@ -524,6 +588,8 @@
+     case OPD_UFS_END_NO_SLOT:   return "no-slot";
+     case OPD_UFS_END_TIMEOUT:   return "timeout";
+     case OPD_UFS_END_OCS:       return "ocs";
++    case OPD_UFS_END_RESET:     return "reset";
++    case OPD_UFS_END_RESET_OPEN: return "reset-open";
+     default:                    return "status";
+     }
+ }
+@@ -572,6 +638,21 @@
+     return opcode == OPD_UFS_SCSI_SYNC10 && r->end >= OPD_UFS_END_TIMEOUT && !opd_ufs_is_busy(r);
+ }
+ 
++// The device says that it was reset, so it has dropped every command it was given before.
++static inline bool opd_ufs_is_reset_ua(const OpdUfsResult *r) {
++    return r->end == OPD_UFS_END_STATUS && r->sense_key == OPD_UFS_SENSE_UA && r->asc == OPD_UFS_ASC_RESET;
++}
++
++// Whether a command that a controller reset took away is sent again. A read or SYNC may run twice. A write may not while the
++// device can still hold the first one: that one could land later, over newer data. Whether cached writes were lost is a
++// separate question (opd_ufs_loses_cache). `used` counts the repeats of this command.
++static inline bool opd_ufs_resend(uint32_t *used, uint8_t op, const OpdUfsResult *r) {
++    if (r->end != OPD_UFS_END_RESET && (r->end != OPD_UFS_END_RESET_OPEN || op == OPD_UFS_OP_WRITE)) return false;
++    if (*used >= OPD_UFS_RESEND_MAX) return false;
++    (*used)++;
++    return true;
++}
++
+ static inline uint32_t opd_ufs_fail_ring(const OpdUfsFailure *f) {
+     if (f->op != OPD_UFS_OP_READ) return OPD_UFS_RING_WRITE;
+     return f->tries != 0u ? OPD_UFS_RING_READ : OPD_UFS_RING_READ_UNSENT;
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -14,6 +14,7 @@
+  *     to guarantee zero 64-byte cache-line false sharing across adjacent 32B UTRDs.
+  *   - Each slot (0..g_qd-1) owns a dedicated 4 KiB UCD page and 256 KiB data buffer.
+  *   - Boot-arg guardrails: ufs-qd=1..32 (default 16), ufs-irq=0|1 (default 1).
++ *   - ufs-reset=0|1 (default 0): a controller that stops answering is reset and the commands it lost are sent again.
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+@@ -56,6 +57,7 @@
+ void sm8845_ufs_get_io_stats(OpdUfsIoStats *out);
+ int sm8845_ufs_failure_text(uint64_t since, char *buf, size_t len);
+ int sm8845_ufs_inject_busy(uint32_t count);
++int sm8845_ufs_inject_reset(bool timeout);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -114,13 +116,16 @@
+ struct ufs_cmd {
+ 	uint8_t upiu[32];
+ 	uint32_t length;
+-	bool read;
+-	bool write;
+-	bool nop;
+-	bool query;
++	bool read : 1;
++	bool write : 1;
++	bool nop : 1;
++	bool query : 1;
++	uint8_t cached;                 /* CACHED_*: whose writes in the device's cache this write or SYNC goes with */
+ 	OpdUfsResult *res;              /* optional: how the command ended */
+ };
+ 
++enum { CACHED_NONE = 0, CACHED_DATA, CACHED_ESP };
++
+ #define UFS_FAILURE_TEXT    176u
+ 
+ struct ufs_slot_res {
+@@ -191,6 +196,18 @@
+ static uint32_t g_data_cached;
+ static uint32_t g_data_synced;
+ static uint32_t g_cache_lost;
++/* The same for the ESP. */
++static uint32_t g_esp_cached;
++static uint32_t g_esp_synced;
++static uint32_t g_esp_cache_lost;
++/* Controller reset. g_q.resetting is set and cleared under g_q_lock; g_reset_mtx lets one reset run at a time. */
++static LCK_MTX_DECLARE(g_reset_mtx, &ufs_grp);
++static uint32_t g_reset_slot;                   /* the UTRD that only a reset uses; 0: resets are off */
++static vm_offset_t g_reset_ucd;
++static uint32_t g_resets;
++static uint32_t g_resets_failed;
++static uint32_t g_inject_timeout;
++static uint32_t g_ahit;                         /* the wanted REG_AHIT, under g_q_lock */
+ static void (*g_ufs_io_boost_hook)(void);
+ 
+ static inline uint32_t
+@@ -480,10 +497,12 @@
+ 	}
+ 	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	lck_spin_lock(&g_q_lock);
+-	wr32(g_hc + REG_UTRIACR, 0u);
+-	wr32(g_hc + REG_IS, IS_UTRCS);
+-	wr32(g_hc + REG_IE, on ? IS_UTRCS : 0u);
+-	dsb_sy();
++	if (!g_q.resetting) {           /* the end of a reset sets these itself */
++		wr32(g_hc + REG_UTRIACR, 0u);
++		wr32(g_hc + REG_IS, IS_UTRCS);
++		wr32(g_hc + REG_IE, on ? IS_UTRCS : 0u);
++		dsb_sy();
++	}
+ 	__atomic_store_n(&g_irq_enabled, on ? 1u : 0u, __ATOMIC_RELEASE);
+ 	lck_spin_unlock(&g_q_lock);
+ 	(void)ml_set_interrupts_enabled(intr);
+@@ -548,12 +567,483 @@
+ static void
+ ufs_note_cache_loss(const struct ufs_cmd *c, const OpdUfsResult *r)
+ {
+-	if (opd_ufs_loses_cache(c->upiu[2], c->upiu[16], r) &&
+-	    __atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_data_synced, __ATOMIC_ACQUIRE)) {
++	if (!opd_ufs_loses_cache(c->upiu[2], c->upiu[16], r)) {
++		return;
++	}
++	if (__atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_data_synced, __ATOMIC_ACQUIRE)) {
+ 		__atomic_store_n(&g_cache_lost, 1u, __ATOMIC_RELEASE);
++	}
++	if (__atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_esp_synced, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&g_esp_cache_lost, 1u, __ATOMIC_RELEASE);
++	}
++}
++
++static bool
++ufs_cache_refuses(const struct ufs_cmd *c)
++{
++	return (c->cached == CACHED_DATA && __atomic_load_n(&g_cache_lost, __ATOMIC_ACQUIRE) != 0u) ||
++	    (c->cached == CACHED_ESP && __atomic_load_n(&g_esp_cache_lost, __ATOMIC_ACQUIRE) != 0u);
++}
++
++/* A reset needs its own slot and the state of the link at boot; before g_ready nothing that is worth one was sent. */
++static bool
++ufs_can_reset(void)
++{
++	return g_reset_slot != 0u && __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) != 0u;
++}
++
++static void
++ufs_wait_reset(void)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	while (g_q.resetting) {
++		assert_wait_timeout(&g_q.reset_gen, THREAD_UNINT, 50, NSEC_PER_MSEC);
++		lck_spin_unlock(&g_q_lock);
++		(void)ml_set_interrupts_enabled(intr);
++		thread_block(THREAD_CONTINUE_NULL);
++		intr = ml_set_interrupts_enabled(FALSE);
++		lck_spin_lock(&g_q_lock);
++	}
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++}
++
++/* A reset puts the wanted value back at its end, whichever was asked for meanwhile. */
++static void
++ufs_ahit_set(uint32_t v)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	g_ahit = v;
++	if (!g_q.resetting) {
++		wr32(g_hc + REG_AHIT, v);
++		dsb_sy();
++		(void)rd32(g_hc + REG_AHIT);
++	}
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++}
++
++static void
++ufs_wake_slots(uint32_t mask)
++{
++	for (; mask != 0u; mask &= mask - 1u) {
++		thread_wakeup(&g_slots[__builtin_ctz(mask)].wait_ev);
++	}
++}
++
++/*
++ * Controller reset, after Linux ufshcd_reset_and_restore: the controller is switched off and on, the link started and put back
++ * into the power mode the boot firmware had set, and the device initialised. The memory chip's reset line is not used, and the
++ * QMP PHY keeps what the boot firmware programmed. The vendor registers and link attributes that a controller reset clears
++ * come back from a snapshot taken at boot. Sequence after RootRecover.h of lenzhang/UniXNU-xiaomipad8pro and UfsReset.h of
++ * yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent), by way of Songyt1110's 0066-opd2515-ufs-host-reset.patch.
++ */
++#define UIC_DME_SET         0x02u
++#define UIC_DME_PEER_GET    0x03u
++#define UIC_DME_PEER_SET    0x04u
++#define UIC_LINK_STARTUP    0x16u
++#define PA_TX_GEAR          0x1568u
++#define PA_RX_GEAR          0x1583u
++#define PA_TX_ADAPT         0x15d4u
++#define PA_PWR_MODE         0x1571u
++#define COUNT(a)            ((uint32_t)(sizeof(a) / sizeof((a)[0])))
++
++static const uint16_t g_vendor_reg[] = { 0xc0, 0xc4, 0xd0, 0xd8, 0xdc, 0xe0, 0xf8, 0xfc, 0x284c };
++/* When it is set: 0 before the link start, 1 after it, 2 with the power mode, 3 in a step of its own. */
++static const struct { uint16_t id; uint8_t phase; } g_link_attr[] = {
++	{ 0xd002, 0 }, { 0x9007, 0 }, { 0x155e, 0 }, { 0xa00b, 0 }, { 0x9004, 0 },
++	{ 0x15a8, 1 }, { 0x15a7, 1 },
++	{ PA_TX_GEAR, 2 }, { PA_RX_GEAR, 2 }, { 0x1560, 2 }, { 0x1580, 2 }, { 0x1569, 2 }, { 0x1584, 2 }, { 0x156a, 2 },
++	{ 0x15b0, 2 }, { 0x15b1, 2 }, { 0x15b2, 2 }, { 0x15b3, 2 }, { 0x15b4, 2 }, { 0x15b5, 2 },
++	{ 0xd041, 2 }, { 0xd042, 2 }, { 0xd043, 2 }, { PA_PWR_MODE, 3 },
++};
++static const uint16_t g_peer_attr[] = { 0x15a8, 0x15a7 };
++
++static struct {
++	uint32_t vendor[COUNT(g_vendor_reg)];
++	uint32_t attr[COUNT(g_link_attr)], attr_ok;
++	uint32_t peer[COUNT(g_peer_attr)], peer_ok;
++	uint32_t tx_gear, rx_gear, mode;
++} g_link;
++
++static __attribute__((noinline)) bool
++reg_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t ms)
++{
++	const uint64_t t0 = now_us();
++	for (;;) {
++		const uint64_t dt = now_us() - t0;
++		if ((rd32(g_hc + off) & mask) == want) {
++			return true;
++		}
++		if (dt > (uint64_t)ms * 1000ULL) {
++			return false;
++		}
++		if (dt > 100ULL) {
++			delay_for_interval(20, NSEC_PER_USEC);
++		}
++	}
++}
++
++/* One UIC command. `follow`: the interrupt status bit that ends a power mode change. */
++static __attribute__((noinline)) bool
++uic(uint32_t command, uint32_t arg1, uint32_t arg3, uint32_t *value, uint32_t follow)
++{
++	if (!reg_wait(REG_HCS, HCS_UCRDY, HCS_UCRDY, 500u)) {
++		return false;
++	}
++	wr32(g_hc + REG_IS, IS_UCCS | follow);
++	wr32(g_hc + REG_UCMDARG1, arg1);
++	wr32(g_hc + REG_UCMDARG2, 0u);
++	wr32(g_hc + REG_UCMDARG3, arg3);
++	dsb_sy();
++	wr32(g_hc + REG_UICCMD, command);
++	bool ok = reg_wait(REG_IS, IS_UCCS, IS_UCCS, 500u) && (rd32(g_hc + REG_UCMDARG2) & 0xffu) == 0u;
++	if (ok && value != NULL) {
++		*value = rd32(g_hc + REG_UCMDARG3);
++	}
++	if (ok && follow != 0u) {       /* HCS.UPMCRS: 1 is PWR_LOCAL, the change was made */
++		ok = reg_wait(REG_IS, follow, follow, 500u) && ((rd32(g_hc + REG_HCS) >> 8) & 7u) == 1u;
++	}
++	wr32(g_hc + REG_IS, IS_UCCS | follow);
++	return ok;
++}
++
++/* At boot, with nothing in flight. False without the values that a reset cannot do without. */
++static __attribute__((noinline)) bool
++ufs_link_snapshot(void)
++{
++	bzero(&g_link, sizeof(g_link));
++	for (uint32_t i = 0u; i < COUNT(g_vendor_reg); ++i) {
++		g_link.vendor[i] = rd32(g_hc + g_vendor_reg[i]);
++	}
++	for (uint32_t i = 0u; i < COUNT(g_link_attr); ++i) {
++		const uint16_t id = g_link_attr[i].id;
++		if (!uic(UIC_DME_GET, (uint32_t)id << 16, 0u, &g_link.attr[i], 0u)) {
++			continue;
++		}
++		g_link.attr_ok |= 1u << i;
++		if (id == PA_TX_GEAR) g_link.tx_gear = g_link.attr[i];
++		if (id == PA_RX_GEAR) g_link.rx_gear = g_link.attr[i];
++		if (id == PA_PWR_MODE) g_link.mode = g_link.attr[i];
++	}
++	for (uint32_t i = 0u; i < COUNT(g_peer_attr); ++i) {
++		if (uic(UIC_DME_PEER_GET, (uint32_t)g_peer_attr[i] << 16, 0u, &g_link.peer[i], 0u)) {
++			g_link.peer_ok |= 1u << i;
++		}
++	}
++	ufs_log("link: attributes %#x of %#x, peer %#x, gear %u/%u, mode %#x\n", g_link.attr_ok, (1u << COUNT(g_link_attr)) - 1u,
++	    g_link.peer_ok, g_link.tx_gear, g_link.rx_gear, g_link.mode);
++	return g_link.mode != 0u && g_link.tx_gear != 0u && g_link.rx_gear != 0u;
++}
++
++static __attribute__((noinline)) bool
++link_attrs_set(uint8_t phase)
++{
++	for (uint32_t i = 0u; i < COUNT(g_link_attr); ++i) {
++		if (g_link_attr[i].phase == phase && ((g_link.attr_ok >> i) & 1u) != 0u &&
++		    !uic(UIC_DME_SET, (uint32_t)g_link_attr[i].id << 16, g_link.attr[i], NULL, 0u)) {
++			ufs_log("reset: attribute %#x refused\n", g_link_attr[i].id);
++			return false;
++		}
++	}
++	return true;
++}
++
++/* A command of the reset, polled on its own slot. <0: no answer; else `r` and, unless NULL, `value` say what the device answered. */
++static __attribute__((noinline)) int
++reset_cmd(const struct ufs_cmd *c, uint32_t timeout_ms, OpdUfsResult *r, uint32_t *value)
++{
++	const uint32_t bit = 1u << g_reset_slot;
++	const vm_offset_t utrd = g_utrd_io + (vm_offset_t)g_reset_slot * 32u;
++	uint8_t *u = (uint8_t *)(g_reset_ucd + UCD_CMD);
++	const uint8_t *resp = (const uint8_t *)(g_reset_ucd + UCD_RESP);
++
++	bzero(u, 32);
++	bzero((void *)(g_reset_ucd + UCD_RESP), 64);
++	memcpy(u, c->upiu, 32);
++	if (!c->nop) {
++		u[3] = (uint8_t)g_reset_slot;
++	}
++	wr32(utrd + 0u, opd_ufs_utrd_dw0(false, false));
++	wr32(utrd + 4u, 0u);
++	wr32(utrd + 8u, 0x0fu);
++	wr32(utrd + 12u, 0u);
++	wr32(utrd + 28u, opd_ufs_utrd_dw7(0u));
++	if (!opd_ufs_reset_permitted(u, rd32(utrd + 0u))) {
++		return -9;
++	}
++	cache_sync(g_reset_ucd, PAGE_SIZE);
++	wr32(g_hc + REG_UTRLDBR, bit);
++	dsb_sy();
++	if (!reg_wait(REG_UTRLDBR, bit, 0u, timeout_ms)) {
++		wr32(g_hc + REG_UTRLCLR, ~bit);
++		return reg_wait(REG_UTRLDBR, bit, 0u, 100u) ? -1 : -2;
++	}
++	cache_sync(g_reset_ucd, PAGE_SIZE);
++	const uint8_t ocs = (uint8_t)rd32(utrd + 8u);
++	opd_ufs_classify(ocs, resp, r);
++	if (c->nop || c->query) {
++		r->end = ocs == 0u && resp[0] == (c->nop ? 0x20u : 0x36u) && resp[6] == 0u ? OPD_UFS_END_OK : OPD_UFS_END_STATUS;
++	}
++	if (value != NULL) {
++		*value = be32(resp + 20);
++	}
++	return ocs == 0u ? 0 : -3;
++}
++
++/* `op`: 3 reads an attribute, 5 reads a flag, 6 sets one. */
++static __attribute__((noinline)) bool
++reset_query(uint8_t op, uint8_t idn, uint32_t *value)
++{
++	struct ufs_cmd c;
++	OpdUfsResult r;
++
++	make_query_read_attr(&c, idn);
++	c.upiu[5] = op == 6u ? 0x81 : 0x01;
++	c.upiu[12] = op;
++	return reset_cmd(&c, 1500u, &r, value) == 0 && r.end == OPD_UFS_END_OK;
++}
++
++/*
++ * TEST UNIT READY until the unit is ready. Its UNIT ATTENTION about the reset would else go to the next command of that LUN.
++ * On LUN 0 it goes through the same check as any other answer (ufs_note_cache_loss), and *device_reset is set when it says
++ * that the device was reset.
++ */
++static bool
++reset_unit_ready(uint8_t lun, bool *device_reset)
++{
++	static const uint8_t tur[6] = { 0x00 };
++	struct ufs_cmd c;
++	OpdUfsResult r;
++
++	for (uint32_t i = 0u; i < 20u; ++i) {
++		make_cmd(&c, lun, tur, 6, 0);
++		if (reset_cmd(&c, 1000u, &r, NULL) != 0) {
++			return false;
++		}
++		if (r.end == OPD_UFS_END_OK) {
++			return true;
++		}
++		if (lun == 0u) {
++			ufs_note_cache_loss(&c, &r);
++			*device_reset = *device_reset || opd_ufs_is_reset_ua(&r);
++		}
++		if (r.sense_key != OPD_UFS_SENSE_UA) {
++			delay_for_interval(20, NSEC_PER_MSEC);
++		}
++	}
++	return false;
++}
++
++/* NULL: the link is up. */
++static __attribute__((noinline)) const char *
++reset_link(void)
++{
++	uint32_t tx = 0u, rx = 0u;
++
++	wr32(g_hc + REG_IE, 0u);
++	wr32(g_hc + REG_AHIT, 0u);
++	wr32(g_hc + REG_UTRLRSR, 0u);
++	wr32(g_hc + REG_HCE, 0u);
++	if (!reg_wait(REG_HCE, 1u, 0u, 20u)) {
++		return "does not stop";
++	}
++	wr32(g_hc + REG_HCE, 1u);
++	delay_for_interval(100, NSEC_PER_USEC);
++	if (!reg_wait(REG_HCE, 1u, 1u, 1000u) || !reg_wait(REG_HCS, HCS_UCRDY, HCS_UCRDY, 1000u)) {
++		return "does not start";
++	}
++	for (uint32_t i = 0u; i < COUNT(g_vendor_reg); ++i) {
++		if (rd32(g_hc + g_vendor_reg[i]) != g_link.vendor[i]) {
++			wr32(g_hc + g_vendor_reg[i], g_link.vendor[i]);
++		}
++	}
++	dsb_sy();
++	if (!link_attrs_set(0u)) {
++		return "attributes before the link";
++	}
++	bool up = false;
++	for (uint32_t i = 0u; i < 3u && !up; ++i) {
++		up = uic(UIC_LINK_STARTUP, 0u, 0u, NULL, 0u);
++	}
++	if (!up || (rd32(g_hc + REG_HCS) & HCS_DP) == 0u) {
++		return "no link";
++	}
++	if (!link_attrs_set(1u)) {
++		return "attributes after the link";
++	}
++	for (uint32_t i = 0u; i < COUNT(g_peer_attr); ++i) {
++		if (((g_link.peer_ok >> i) & 1u) != 0u &&
++		    !uic(UIC_DME_PEER_SET, (uint32_t)g_peer_attr[i] << 16, g_link.peer[i], NULL, 0u)) {
++			return "peer attributes";
++		}
++	}
++	/* PA_TxHsAdaptType: initial adapt from gear 4 on, none below. */
++	if (!link_attrs_set(2u) || !uic(UIC_DME_SET, PA_TX_ADAPT << 16, g_link.tx_gear >= 4u ? 1u : 3u, NULL, 0u) ||
++	    !uic(UIC_DME_SET, PA_PWR_MODE << 16, g_link.mode, NULL, IS_UPMS)) {
++		return "power mode";
++	}
++	if (!uic(UIC_DME_GET, PA_TX_GEAR << 16, 0u, &tx, 0u) || !uic(UIC_DME_GET, PA_RX_GEAR << 16, 0u, &rx, 0u) ||
++	    tx != g_link.tx_gear || rx != g_link.rx_gear) {
++		return "gears";
++	}
++	return NULL;
++}
++
++/* NULL: the device answers and every LUN in use is ready. */
++static __attribute__((noinline)) const char *
++reset_device(bool *device_reset)
++{
++	struct ufs_cmd c;
++	OpdUfsResult r;
++	uint32_t v = 0u;
++
++	wr32(g_hc + REG_UTRIACR, 0u);
++	wr32(g_hc + REG_UTRLBA, (uint32_t)g_own_pa);
++	wr32(g_hc + REG_UTRLBAU, (uint32_t)(g_own_pa >> 32));
++	wr32(g_hc + REG_IS, 0xffffffffu);
++	dsb_sy();
++	wr32(g_hc + REG_UTRLRSR, 1u);
++	if (!reg_wait(REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY, 50u)) {
++		return "request list";
++	}
++	int rc = -1;
++	make_nop(&c);
++	for (uint32_t i = 0u; i < 10u && rc == -1; ++i) {
++		rc = reset_cmd(&c, 50u, &r, NULL);
++	}
++	if (rc != 0 || r.end != OPD_UFS_END_OK) {
++		return "no NOP IN";
++	}
++	if (!reset_query(6u, 1u, &v)) {
++		return "fDeviceInit refused";
++	}
++	const uint64_t t0 = now_us();
++	for (;;) {
++		const bool late = now_us() - t0 > 1500000ULL;
++		if (!reset_query(5u, 1u, &v)) {
++			return "fDeviceInit unreadable";
++		}
++		if ((v & 0xffu) == 0u) {
++			break;
++		}
++		if (late) {
++			return "fDeviceInit stays set";
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	for (uint32_t i = 0u;; ++i) {           /* a UNIT ATTENTION may answer the first START STOP UNIT */
++		static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
++		if (!reset_query(3u, 2u, &v)) {
++			return "power mode unreadable";
++		}
++		if ((v & 0xffu) == 0x11u) {
++			break;
++		}
++		make_cmd(&c, WLUN_UFS_DEVICE, ssu, 6, 0);
++		if (i == 3u || reset_cmd(&c, 2000u, &r, NULL) != 0) {
++			return "not active";
++		}
++	}
++	if (!reset_unit_ready(0, device_reset)) {
++		return "LUN 0 not ready";
++	}
++	for (uint8_t lun = 1; lun <= 5; ++lun) {
++		if (g_lun_blocks[lun] != 0u && !reset_unit_ready(lun, NULL)) {
++			return "LUN not ready";
++		}
++	}
++	return NULL;
++}
++
++/*
++ * Resets the controller. Thread context, no spin lock held; the caller may hold ufs_mtx and slots. `gen`: g_q.reset_gen when the
++ * trouble was seen, so that everyone who met the same trouble causes one reset. `slot`: the command without an answer, else
++ * OPD_UFS_MAX_SLOTS. `count`: this is a stall, and the last one that is allowed gives the controller up (opd_ufs_q_count_stall).
++ * True when the queue is open again; every command that was in flight is then done, and lost unless the device had answered it.
++ *
++ * The queue stays closed until the end: no new command, no look at UTRLDBR, no timeout. A UNIT ATTENTION of LUN 0 has been
++ * judged by then. The buffers of the lost commands belong to the driver, and after a failed reset no slot is ever used again, so
++ * a controller that could not be stopped cannot write into anybody's memory.
++ */
++static __attribute__((noinline)) bool
++ufs_recover(uint32_t gen, uint32_t slot, uint64_t sent_us, const char *why, bool count)
++{
++	const char *err = "not tried";
++	bool device_reset = false;
++	uint32_t tries = 0u;
++
++	lck_mtx_lock(&g_reset_mtx);
++	if (g_q.reset_gen != gen || g_dead) {
++		const bool ok = !g_dead;
++		lck_mtx_unlock(&g_reset_mtx);
++		return ok;
++	}
++	const uint64_t t0 = now_us();
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	const uint32_t reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++	const bool answered = opd_ufs_q_is_done(&g_q, slot);
++	if (!answered && count) {
++		if (opd_ufs_q_count_stall(&g_q, sent_us, t0)) {
++			g_dead = true;
++		} else if (slot < OPD_UFS_MAX_SLOTS) {
++			g_q.total_timeouts++;
++		}
++	}
++	const bool go = !answered && !g_dead;
++	if (go) {
++		__atomic_store_n(&g_q.resetting, true, __ATOMIC_SEQ_CST);
++	}
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	ufs_wake_slots(reaped);
++	if (!go) {
++		lck_mtx_unlock(&g_reset_mtx);
++		return answered;
++	}
++
++	ufs_log("RESET (%s): IS=%#x HCS=%#x DBR=%#x\n", why, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_UTRLDBR));
++	while (err != NULL && tries < OPD_UFS_RESET_TRIES) {
++		tries++;
++		err = reset_link();
++		if (err == NULL) {
++			err = reset_device(&device_reset);
++		}
++		if (err != NULL) {
++			ufs_log("reset try %u: %s (IS=%#x HCS=%#x HCE=%#x)\n", tries, err, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS),
++			    rd32(g_hc + REG_HCE));
++		}
++	}
++
++	intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	if (err == NULL) {
++		wr32(g_hc + REG_AHIT, g_ahit);
++		wr32(g_hc + REG_IS, IS_UTRCS);
++		wr32(g_hc + REG_IE, __atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u ? IS_UTRCS : 0u);
++	} else {
++		wr32(g_hc + REG_IE, 0u);
++		g_dead = true;
++		g_resets_failed++;
+ 	}
++	dsb_sy();
++	g_resets++;
++	const uint32_t lost = opd_ufs_q_reset_end(&g_q, err == NULL, device_reset);
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	ufs_wake_slots(lost);
++	thread_wakeup(&g_q.reset_gen);
++	thread_wakeup(&g_q);
++	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u tries, %llu ms, lost %#x, device reset=%u, cache_lost=%u esp=%u\r\n",
++	    why, err == NULL ? "ok" : err, tries, (now_us() - t0) / 1000ULL, lost, device_reset ? 1u : 0u, g_cache_lost, g_esp_cache_lost);
++	lck_mtx_unlock(&g_reset_mtx);
++	return err == NULL;
+ }
+ 
++
+ /* Waits until every answer the device has given so far was looked at. Thread context, no spin lock held. */
+ static void
+ ufs_wait_answers(void)
+@@ -594,9 +1084,20 @@
+ 		r->end = OPD_UFS_END_DEAD;
+ 		return "controller marked dead after earlier timeout";
+ 	}
+-	if (!(rd32(g_hc + REG_UTRLRSR) & 1u) || !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY)) {
+-		r->end = OPD_UFS_END_NOT_READY;
+-		return "UTRL not ready";
++	for (;;) {
++		const bool can_reset = ufs_can_reset();
++		if (can_reset) {
++			ufs_wait_reset();
++		}
++		const uint32_t gen = __atomic_load_n(&g_q.reset_gen, __ATOMIC_ACQUIRE);
++		const uint32_t want = HCS_UTRLRDY | (can_reset ? HCS_DP : 0u);
++		if ((rd32(g_hc + REG_UTRLRSR) & 1u) && (rd32(g_hc + REG_HCS) & want) == want) {
++			break;
++		}
++		if (!can_reset || !ufs_recover(gen, OPD_UFS_MAX_SLOTS, now_us(), "link or list gone", true)) {
++			r->end = g_dead ? OPD_UFS_END_DEAD : OPD_UFS_END_NOT_READY;
++			return "UTRL not ready";
++		}
+ 	}
+ 	if (!ufs_acquire_slot(&slot, c->nop)) {
+ 		r->end = g_dead ? OPD_UFS_END_DEAD : OPD_UFS_END_NO_SLOT;
+@@ -644,6 +1145,7 @@
+ 	wr32(utrd + 28u, opd_ufs_utrd_dw7(prdt));
+ 	dsb_sy();
+ 
++again:
+ 	memcpy(check, (const void *)(ucd + UCD_CMD), 32);
+ 	pol = current_policy();
+ 	if (!opd_ufs_permitted(check, rd32(utrd + 0u), slot, &pol)) {
+@@ -658,6 +1160,20 @@
+ 	{
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
++		if (g_q.resetting) {            /* a lease can end meanwhile, so the checks are made again */
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			ufs_wait_reset();
++			goto again;
++		}
++		/* A reset decides about both before it opens the queue again. */
++		if (g_dead || ufs_cache_refuses(c)) {
++			r->end = g_dead ? OPD_UFS_END_DEAD : OPD_UFS_END_CACHE_LOST;
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			ufs_release_slot(slot, false, 0ULL);
++			return "stopped before it was sent";
++		}
+ 		(void)opd_ufs_q_mark_inflight(&g_q, slot);
+ 		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
+ 			wr32(g_hc + REG_IS, IS_UTRCS);
+@@ -671,12 +1187,18 @@
+ 	/* Wait for completion: IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	t0 = now_us();
+ 	bool done = false;
++	uint8_t lost = OPD_UFS_END_OK;
++	if (__atomic_load_n(&g_inject_timeout, __ATOMIC_RELAXED) != 0u && ufs_can_reset() &&
++	    __atomic_exchange_n(&g_inject_timeout, 0u, __ATOMIC_ACQ_REL) != 0u) {
++		(void)ufs_recover(__atomic_load_n(&g_q.reset_gen, __ATOMIC_ACQUIRE), OPD_UFS_MAX_SLOTS, t0, "test timeout", false);
++	}
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+ 		uint32_t reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
+ 		done = opd_ufs_q_is_done(&g_q, slot);
+ 		if (done) {
++			lost = opd_ufs_q_lost(&g_q, slot);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+ 			/* Wake any other concurrent slots we happened to reap */
+@@ -688,12 +1210,20 @@
+ 			}
+ 			break;
+ 		}
+-		if (now_us() - t0 > timeout_us) {
++		if (!g_q.resetting && now_us() - t0 > timeout_us) {
++			const uint32_t gen = g_q.reset_gen;
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
++			ufs_wake_slots(reaped);
++			ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
++			    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
++			    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
++			if (ufs_can_reset() && ufs_recover(gen, slot, t0, "no answer", true)) {
++				continue;       /* done now: answered at the last moment, or taken away by the reset */
++			}
+ 			break;
+ 		}
+-		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
++		if (g_q.resetting || (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL))) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -721,13 +1251,15 @@
+ 
+ 	if (!done) {
+ 		r->end = OPD_UFS_END_TIMEOUT;
+-		ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
+-		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
+-		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
+ 		ufs_note_cache_loss(c, r);
+ 		ufs_release_slot(slot, true, t0);
+ 		return "slot completion timeout";
+ 	}
++	if (lost != OPD_UFS_END_OK) {   /* the caller decides whether it is sent again (opd_ufs_resend) */
++		r->end = lost;
++		ufs_release_slot(slot, false, 0ULL);
++		return "lost to a controller reset";
++	}
+ 
+ 	if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u && (rd32(g_hc + REG_IS) & IS_UTRCS)) {
+ 		wr32(g_hc + REG_IS, IS_UTRCS);
+@@ -844,7 +1376,8 @@
+ }
+ 
+ /*
+- * Runs a read, write or SYNC, sending it again while the device answers BUSY or TASK SET FULL (opd_ufs_retry_next).
++ * Runs a read, write or SYNC, sending it again while the device answers BUSY or TASK SET FULL (opd_ufs_retry_next), or
++ * after a controller reset took it away (opd_ufs_resend).
+  * Thread context without a spin lock, like the wait for any command: the pause sleeps. No slot is held during the pause, but
+  * the caller stays inside this call, so the locks it holds over the request (NativeRamBlock's page range and flush lock)
+  * still keep other writes to the same pages out and a SYNC in its place. `data` marks a write or SYNC of the Data window,
+@@ -854,11 +1387,14 @@
+ ufs_run_io(struct ufs_cmd *c, uint8_t op, bool data, uint64_t lba, uint32_t blocks, void *dst, const void *src, uint64_t timeout_us)
+ {
+ 	OpdUfsFailure f;
+-	uint32_t used = 0u;
++	uint32_t used = 0u, resent = 0u;
+ 	const uint64_t t0 = now_us();
+ 
+ 	bzero(&f, sizeof(f));
+ 	c->res = &f.res;
++	if (op != OPD_UFS_OP_READ) {
++		c->cached = data ? CACHED_DATA : CACHED_ESP;
++	}
+ 	for (;;) {
+ 		const char *err = "test BUSY, not sent";
+ 		const bool injected = data && opd_ufs_inject_take(&g_io_stats, &f.res);
+@@ -870,8 +1406,15 @@
+ 		if (err == NULL) {
+ 			return NULL;
+ 		}
++		if (opd_ufs_resend(&resent, op, &f.res)) {
++			__atomic_fetch_add(&g_io_stats.retries, 1u, __ATOMIC_RELAXED);
++			continue;
++		}
+ 		const uint32_t pause_ms = opd_ufs_retry_next(&used, &f.res, injected);
+ 		if (pause_ms == 0u) {
++			if (f.res.end >= OPD_UFS_END_RESET) {
++				ufs_note_cache_loss(c, &f.res);
++			}
+ 			f.op = op;
+ 			f.lba = lba;
+ 			f.blocks = blocks;
+@@ -954,6 +1497,21 @@
+ 		wr32(utrd + 24u, opd_ufs_utrd_dw6());
+ 		wr32(utrd + 28u, opd_ufs_utrd_dw7(0u));
+ 	}
++	uint32_t reset_on = 0u;
++	(void)PE_parse_boot_argn("ufs-reset", &reset_on, sizeof(reset_on));
++	uint32_t reset_slot = 0u;
++	if (reset_on == 1u && hw_nutrs > g_qd && g_qd < OPD_UFS_MAX_SLOTS && kmem_alloc_contig(kernel_map, &g_reset_ucd, PAGE_SIZE,
++	    0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		const uint64_t pa = kvtophys(g_reset_ucd);
++		const vm_offset_t utrd = g_utrd_io + (vm_offset_t)g_qd * 32u;
++		if (pa != 0ULL && (pa & 0x7fULL) == 0ULL) {
++			cache_sync(g_reset_ucd, PAGE_SIZE);
++			wr32(utrd + 16u, (uint32_t)pa);
++			wr32(utrd + 20u, (uint32_t)(pa >> 32));
++			wr32(utrd + 24u, opd_ufs_utrd_dw6());
++			reset_slot = g_qd;
++		}
++	}
+ 	dsb_sy();
+ 	opd_ufs_q_init(&g_q, g_qd);
+ 
+@@ -976,7 +1534,14 @@
+ 	ufs_log("ownlist: utrd=%#llx qd=%u(ucd0=%#llx, %uKiB/slot) rsr=%#x hcs=%#x\n",
+ 	    g_own_pa, g_qd, g_slots[0].ucd_pa, BUF_SIZE >> 10,
+ 	    rd32(g_hc + REG_UTRLRSR), rd32(g_hc + REG_HCS));
+-	return (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u && (rd32(g_hc + REG_HCS) & HCS_UTRLRDY) != 0u;
++	if ((rd32(g_hc + REG_UTRLRSR) & 1u) == 0u || (rd32(g_hc + REG_HCS) & HCS_UTRLRDY) == 0u) {
++		return false;
++	}
++	if (reset_on == 1u) {
++		g_reset_slot = (reset_slot != 0u && ufs_link_snapshot()) ? reset_slot : 0u;
++		ufs_log("controller reset %s\n", g_reset_slot != 0u ? "on" : "not possible");
++	}
++	return true;
+ }
+ 
+ static const char *
+@@ -1548,6 +2113,9 @@
+ 		put_be32(cdb + 6, (uint32_t)(abs_lba + done));
+ 		put_be32(cdb + 10, chunk);
+ 		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
++		if (!fua) {
++			__atomic_fetch_add(&g_esp_cached, 1u, __ATOMIC_ACQ_REL);
++		}
+ 		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, false, abs_lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
+ 		    OPD_UFS_WRITE_TIMEOUT_US) != NULL) {
+ 			return -1;
+@@ -1573,8 +2141,14 @@
+ 	bzero(cdb, sizeof(cdb));
+ 	cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
+ 	make_cmd(&c, 0, cdb, 10, 0);
++	const uint32_t cached = __atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE);
+ 	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, false, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US);
+ 	if (err == NULL) {
++		ufs_wait_answers();
++		if (__atomic_load_n(&g_esp_cache_lost, __ATOMIC_ACQUIRE) != 0u) {
++			return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
++		}
++		__atomic_store_n(&g_esp_synced, cached, __ATOMIC_RELEASE);
+ 		__atomic_fetch_add(&g_esp_sync_ops, 1u, __ATOMIC_RELAXED);
+ 		__atomic_fetch_add(&g_sync_ops, 1u, __ATOMIC_RELAXED);
+ 	}
+@@ -1692,6 +2266,8 @@
+ 	out->timeouts = (uint32_t)__atomic_load_n(&g_q.total_timeouts, __ATOMIC_RELAXED);
+ 	out->dead = g_dead ? 1u : 0u;
+ 	out->cache_lost = __atomic_load_n(&g_cache_lost, __ATOMIC_RELAXED);
++	out->resets = __atomic_load_n(&g_resets, __ATOMIC_RELAXED);
++	out->resets_failed = __atomic_load_n(&g_resets_failed, __ATOMIC_RELAXED);
+ }
+ 
+ /* Describes the newest failure of the calling thread since `since` (mach_absolute_time). 0: there is none. */
+@@ -1721,6 +2297,26 @@
+ 	return opd_ufs_inject_set(&g_io_stats, count) ? 0 : -22;
+ }
+ 
++/*
++ * Test only, with ufs-reset=1: resets the controller with whatever is in flight or, with `timeout`, lets the next command
++ * take the way of one that got no answer. Neither counts as a stall. The device's cache may be lost: see opd_ufs_loses_cache.
++ */
++int
++sm8845_ufs_inject_reset(bool timeout)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead) {
++		return -19;
++	}
++	if (!ufs_can_reset()) {
++		return -45;
++	}
++	if (timeout) {
++		__atomic_store_n(&g_inject_timeout, 1u, __ATOMIC_RELEASE);
++		return 0;
++	}
++	return ufs_recover(__atomic_load_n(&g_q.reset_gen, __ATOMIC_ACQUIRE), OPD_UFS_MAX_SLOTS, now_us(), "test", false) ? 0 : -5;
++}
++
+ uint64_t
+ sm8845_ufs_get_io_ops(void)
+ {
+@@ -1732,7 +2328,7 @@
+ sm8845_ufs_get_inflight(void)
+ {
+ 	return __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED) |
+-	    __atomic_load_n(&g_ufs_read_active, __ATOMIC_SEQ_CST);
++	    __atomic_load_n(&g_ufs_read_active, __ATOMIC_SEQ_CST) | (__atomic_load_n(&g_q.resetting, __ATOMIC_SEQ_CST) ? 1u : 0u);
+ }
+ 
+ /*
+@@ -1760,14 +2356,11 @@
+ 		if (res.end == OPD_UFS_END_DEAD || res.end == OPD_UFS_END_NO_SLOT || res.end == OPD_UFS_END_TIMEOUT) {
+ 			return -5;
+ 		}
+-		wr32(g_hc + REG_AHIT, 0);
+-		dsb_sy();
+-		(void)rd32(g_hc + REG_AHIT);
++		ufs_ahit_set(0u);
+ 		if (err == NULL && now_us() - t0 < ms * 1000ULL) {
+ 			return 0;
+ 		}
+-		wr32(g_hc + REG_AHIT, AHIT_SCALE_1MS | ms);
+-		dsb_sy();
++		ufs_ahit_set(AHIT_SCALE_1MS | ms);
+ 	}
+ 	return -60;
+ }
+@@ -1798,8 +2391,7 @@
+ 		if (rc == 0) {
+ 			g_ah8_ms = ms;
+ 			if (ms != 0) {
+-				wr32(g_hc + REG_AHIT, AHIT_SCALE_1MS | ms);
+-				dsb_sy();
++				ufs_ahit_set(AHIT_SCALE_1MS | ms);
+ 			}
+ 		}
+ 	}
+@@ -1824,8 +2416,7 @@
+ 		if (hold) {
+ 			rc = ah8_disarm(g_ah8_ms);
+ 		} else {
+-			wr32(g_hc + REG_AHIT, AHIT_SCALE_1MS | g_ah8_ms);
+-			dsb_sy();
++			ufs_ahit_set(AHIT_SCALE_1MS | g_ah8_ms);
+ 		}
+ 		if (rc == 0) {
+ 			g_ah8_held = hold;
+@@ -1908,10 +2499,11 @@
+ 	sm8845_ufs_get_io_stats(&st);
+ 	sm8845_usbcon_printf(
+ 	    "[ufs] io: max wr=%u ms sync=%u ms over1s wr=%u sync=%u retries=%u timeouts=%u failures=%u dead=%u cache_lost=%u "
+-	    "stalls=%u lost_slots=%#x test_busy=%u done=%u\r\n",
++	    "stalls=%u lost_slots=%#x test_busy=%u done=%u resets=%u failed=%u (%s)\r\n",
+ 	    st.write_max_us / 1000u, st.sync_max_us / 1000u, st.write_slow, st.sync_slow, st.retries, st.timeouts, st.failures,
+ 	    st.dead, st.cache_lost, __atomic_load_n(&g_q.total_stalls, __ATOMIC_RELAXED),
+-	    __atomic_load_n(&g_q.err_mask, __ATOMIC_RELAXED), st.inject_pending, st.injected);
++	    __atomic_load_n(&g_q.err_mask, __ATOMIC_RELAXED), st.inject_pending, st.injected, st.resets, st.resets_failed,
++	    g_reset_slot != 0u ? "on" : "off");
+ 	if (ufs_failure_find(THREAD_NULL, 0ULL, &f)) {
+ 		ufs_failure_format(&f, text, sizeof(text));
+ 		sm8845_usbcon_printf("[ufs] last failure: %s\r\n", text);

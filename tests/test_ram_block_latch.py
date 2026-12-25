@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host test of the write latch of NativeRamBlock, on the source the kernel is built from.
 
-Applies the ram_block_patches of build-opd2515-drivers.py to work/UniXNU/drivers/RamBlock/NativeRamBlock.cpp, cuts out the
-direct-mode members and runs them in tests/ram_block_latch_host_test.cpp against a store that can fail. Without a checkout
+Applies the ram_block_patches and direct_disk_patches of build-opd2515-drivers.py to NativeRamBlock.cpp and DirectDisk.h of
+work/UniXNU/drivers/RamBlock, cuts out the direct-mode members and runs them in tests/ram_block_latch_host_test.cpp against a store that can fail. Without a checkout
 of work/UniXNU only the replacement list itself is checked. OPD2515_RAMBLOCK_DIR names another RamBlock directory.
 """
 from __future__ import annotations
@@ -23,11 +23,11 @@ PACKAGE = ROOT / "board/opd2515/package"
 RAMBLOCK = Path(os.environ.get("OPD2515_RAMBLOCK_DIR", ROOT / "work/UniXNU/drivers/RamBlock"))
 
 
-def ram_block_patches() -> list[tuple[str, str]]:
+def ram_block_patches(name: str = "ram_block_patches") -> list[tuple[str, str]]:
     for node in ast.parse(BUILD_DRIVERS_PY.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "ram_block_patches":
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name:
             return ast.literal_eval(node.value)
-    raise AssertionError("build-opd2515-drivers.py has no ram_block_patches")
+    raise AssertionError(f"build-opd2515-drivers.py has no {name}")
 
 
 def cut(text: str, start: str, end: str, keep_end: bool) -> str:
@@ -55,6 +55,11 @@ class RamBlockLatchTests(unittest.TestCase):
         self.assertIsNotNone(cxx, "no C++ compiler")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            header = (RAMBLOCK / "DirectDisk.h").read_text(encoding="utf-8")
+            for old, new in ram_block_patches("direct_disk_patches"):
+                self.assertEqual(header.count(old), 1, f"anchor not unique: {old[:60]!r}")
+                header = header.replace(old, new, 1)
+            (tmp / "DirectDisk.h").write_text(header, encoding="utf-8")
             (tmp / "ram_block_members.inc").write_text(
                 cut(text, "  struct StoreOps {", "  static void flushTimer(", False)
                 + cut(text, "  struct BitCommit {", "\n  };\n", True),

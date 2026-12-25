@@ -1314,6 +1314,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    ufs_driver_test = ROOT / "tests/test_ufs_driver.py"
+    if run_portable and ufs_driver_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ufs_driver",
+                ufs_driver_test,
+                [ROOT / "tests/ufs_driver_host_test.cpp", ROOT / "tests/ufs_sim_kernel.h", PKG_DIR / "Opd2515UfsQueue.h",
+                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*ufs*.patch"))],
+            )
+        )
+
     relocate_test = ROOT / "tests/test_relocate_text_fixups.py"
     if run_portable and relocate_test.is_file():
         jobs.append(

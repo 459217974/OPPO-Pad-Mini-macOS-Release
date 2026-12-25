@@ -72,6 +72,22 @@ static int native_ufs_store_write(uint64_t b, uint32_t n, const void *s) {
   return 1;
 }
 static int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { return native_ufs_store_write(b, n, s); }
+// Several runs of one request. gFailRun: this one fails, with the ones around it written.
+static unsigned gPipe = 1, gWritevs;
+static int gFailRun = -1;
+static bool gLastCached;
+static std::vector<uint32_t> gRunBlocks;
+static unsigned native_ufs_store_write_pipe(void) { return gPipe; }
+static int native_ufs_store_writev(const NativeUfsStoreRun *r, uint32_t count, int cached) {
+  ++gWritevs;
+  gLastCached = cached != 0;
+  gRunBlocks.clear();
+  for (uint32_t k = 0; k < count; ++k) {
+    gRunBlocks.push_back(r[k].blocks);
+    if ((int) k != gFailRun) memcpy(&gMedium[r[k].rel * 4096], r[k].dst, (size_t) r[k].blocks * 4096);
+  }
+  return gFailRun < 0 ? 1 : 0;
+}
 static int native_ufs_store_sync(void) { ++gSyncs; return gFailSync ? 0 : 1; }
 static int sm8845_ufs_failure_text(uint64_t since, char *buf, size_t len) {
   assert(since != 0 && since <= gClock);
@@ -103,12 +119,19 @@ class NativeRamBlock {
   IORWLock *flushRw = &rwLock;
   bool directFailed = false, writeBack = true, unflushed = false;
   std::vector<uint8_t *> pages;
-  std::vector<uint8_t> bits, dirty, stage;
+  std::vector<uint8_t> bits, dirty, stage, more[kReadExtra];
+  unsigned moreFree = 0;    // extra buffers that nobody else holds
 
   int stagesHeld = 0, rangesHeld = 0;
 
   uint8_t *takeStage() { ++stagesHeld; return stage.data(); }
-  uint8_t *tryTakeStage() { return nullptr; }
+  uint8_t *tryTakeStage() {
+    if (!moreFree) return nullptr;
+    ++stagesHeld;
+    std::vector<uint8_t> &m = more[--moreFree];
+    m.assign(kStagePages * 4096, 0);
+    return m.data();
+  }
   void giveStage(uint8_t *) { --stagesHeld; }
   void takeRange(uint64_t, uint64_t) { runOnce(gOnRange); ++rangesHeld; }
   void giveRange(uint64_t, uint64_t) { --rangesHeld; }
@@ -126,6 +149,9 @@ class NativeRamBlock {
     gMedium.assign(persist::windowBlocks(kPages) * 4096, 0);
     gFailRead = gFailWrite = gFailSync = false;
     gWrites = gSyncs = 0;
+    gPipe = 1;
+    gWritevs = 0;
+    gFailRun = -1;
     gLog.clear();
     native_data_write_latched = 0;
     native_data_persist_errors = 0;
@@ -248,6 +274,52 @@ int main() {
     assert(d.write(0, 4096, 0x11) == kIOReturnIOError && gWrites == 2);
     assert(stopped && gLog.size() == 1 && gLog[0].find("by=write blk=1 cnt=1") != std::string::npos);
   }
-  puts("PASS: ram_block_latch_host_test (write, SYNC, bitmap and old-page read failures: one line, later writes refused, reads work; a write that waited meanwhile is refused)");
+  const auto patterned = [](uint64_t at, uint64_t bytes) {
+    IOMemoryDescriptor b = {kIODirectionOut, std::vector<uint8_t>(bytes)};
+    for (uint64_t i = 0; i < bytes; ++i) b.data[i] = (uint8_t) ((at + i) / 512 * 7 + 1);
+    return b;
+  };
+  {
+    // One command at a time: a write borrows no buffer and never takes the new path.
+    NativeRamBlock d;
+    d.moreFree = 3;
+    assert(d.write(0, 4096 * 200, 0x11) == kIOReturnSuccess && gWrites == 4 && gWritevs == 0 && d.moreFree == 3);
+  }
+  for (bool writeBack : {true, false}) for (unsigned free = 0; free <= 3; ++free) for (uint64_t skip : {0, 512}) {
+    // Several: the same bytes on the disk, whatever buffers are free and with partial pages at both ends.
+    NativeRamBlock d;
+    d.writeBack = writeBack;
+    if (!writeBack) d.overlay.dirty = nullptr;
+    gPipe = 4;
+    d.moreFree = free;
+    const uint64_t bytes = 4096 * 200 + 1024 - skip;
+    IOMemoryDescriptor b = patterned(4096 * 3 + skip, bytes);
+    uint64_t done = 0, waited = 0;
+    assert(d.directReadWrite(&b, 4096 * 3 + skip, bytes, &done, &waited) == kIOReturnSuccess && done == bytes);
+    assert(d.stagesHeld == 0 && gLog.empty() && (free == 0) == (gWritevs == 0) && (free == 0 || gLastCached == writeBack));
+    if (free == 3) assert(gWritevs == 1 && gRunBlocks.size() == 4 && gRunBlocks[0] == 64 && gRunBlocks[3] == (skip ? 7u : 8u));
+    std::vector<uint8_t> got;
+    assert(d.io(kIODirectionIn, 4096 * 3 + skip, bytes, 0, &got) == kIOReturnSuccess && got == b.data);
+    d.expectRead(0, 4096 * 3, 0);
+    d.expectRead(4096 * 204, 4096 * 20, 0);
+    for (uint64_t p = 0; p < NativeRamBlock::kPages; ++p) assert(d.overlay.has(p) == (p >= 3 && p < 204));
+  }
+  for (int fail = 0; fail < 4; ++fail) {
+    // One of them fails: no page of the request is marked as present, and the writes stop as after any other failure.
+    NativeRamBlock d;
+    assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess);
+    gPipe = 4;
+    d.moreFree = 3;
+    gFailRun = fail;
+    assert(d.write(4096 * 10, 4096 * 200, 0x22) == kIOReturnIOError && d.stagesHeld == 0);
+    for (uint64_t p = 10; p < 210; ++p) assert(!d.overlay.has(p));
+    gFailRun = -1;
+    char want[64];
+    snprintf(want, sizeof(want), "by=write blk=%llu cnt=200", (unsigned long long) persist::pageBlock(d.overlay.pages, 10));
+    expectStopped(d, want);
+    d.expectRead(4096 * 10, 4096 * 200, 0);
+    assert(gWritevs == 1);
+  }
+  puts("PASS: ram_block_latch_host_test (write, several writes at once, SYNC, bitmap and old-page read failures: one line, later writes refused, reads work; a write that waited meanwhile is refused)");
   return 0;
 }
