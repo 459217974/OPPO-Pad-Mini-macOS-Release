@@ -21,6 +21,7 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <mach/mach_time.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -795,7 +796,92 @@ static int adcReadChannelLocked(uint16_t channelSpec, uint16_t *outRaw, int32_t 
     return 0;
 }
 
+// The GPIOs of two thermistors at the USB socket: read only, and only if they belong to this processor. Under the converter's lock.
+struct PlugPin { int32_t apid; volatile uint8_t *obsVa; };
+static PlugPin gPlugPin[opd2515_power::kPlugNtcCount];
+static bool gPlugPinProbed = false;
+
+__attribute__((noinline))
+static void plugPinProbeLocked() {
+    using namespace opd2515_power;
+    if (gPlugPinProbed) return;
+    volatile uint8_t *core = nullptr, *cmap = nullptr, *own = nullptr;
+    IOMemoryMap *mCore = mapMmio(kSpmiCorePhys,  0x1000u, &core, true);
+    IOMemoryMap *mMap  = mapMmio(kSpmiMapPhys,   0x8000u, &cmap, true);
+    IOMemoryMap *mOwn  = mapMmio(kSpmiOwnerPhys, 0x8000u, &own,  true);
+    for (PlugPin &p : gPlugPin) p.apid = -1;
+    if (mCore && mMap && mOwn) {
+        gPlugPinProbed = true;
+        const bool v8 = ((mmioRd32(core, 0x0000u) >> 28) & 0xfu) >= 8u;
+        uint32_t maxApids = mmioRd32(core, 0x0004u) & (v8 ? 0x1fffu : 0x7ffu);
+        if (maxApids == 0u || maxApids > 4096u) maxApids = 2048u;
+        for (uint32_t apid = 0u; apid < maxApids; ++apid) {
+            const uint32_t m = mmioRd32(cmap, apid * 4u);
+            if (m == 0u || m == 0xffffffffu) continue;
+            const uint32_t ppid = v8 ? (m & 0xfffu) : ((m >> 8) & 0xfffu);
+            for (unsigned i = 0u; i < kPlugNtcCount; ++i) {
+                if (kPlugNtcs[i].pinPpid == 0u || kPlugNtcs[i].pinPpid != ppid || gPlugPin[i].apid >= 0 || !plugPinOurs(mmioRd32(own, apid * 4u))) continue;
+                gPlugPin[i].apid = static_cast<int32_t>(apid);
+                (void)mapMmio(kSpmiObsPhys + static_cast<uint64_t>(apid) * kObsStrideV8, 0x20u, &gPlugPin[i].obsVa, false);   // stays mapped; the question is written
+            }
+        }
+    }
+    OSSafeReleaseNULL(mCore);
+    OSSafeReleaseNULL(mMap);
+    OSSafeReleaseNULL(mOwn);
+}
+
+__attribute__((noinline))
+static int plugLineLocked(unsigned i, char *out, uint32_t size) {
+    using namespace opd2515_power;
+    const PlugNtc &n = kPlugNtcs[i];
+    if (n.pinPpid != 0u) {
+        const PlugPin &p = gPlugPin[i];
+        if (!gPlugPinProbed) return snprintf(out, size, "%s: owner of the pin not known\n", n.name);
+        if (p.apid < 0) return snprintf(out, size, "%s: the pin is not ours, not read\n", n.name);
+        uint32_t pull = 0u, en = 0u;
+        if (!p.obsVa || obsRead(p.obsVa, kPinRegPull, 1u, &pull) != 0 || obsRead(p.obsVa, kPinRegEn, 1u, &en) != 0) {
+            return snprintf(out, size, "%s: the pin cannot be read\n", n.name);
+        }
+        if (!plugPinMeasures(static_cast<uint8_t>(pull), static_cast<uint8_t>(en))) {
+            return snprintf(out, size, "%s: the pin is not set for measuring (pull 0x%02x en 0x%02x)\n", n.name, pull & 0xffu, en & 0xffu);
+        }
+    }
+    uint16_t raw = 0u;
+    int32_t deci = 0;
+    const int rc = adcReadChannelLocked(n.ch, &raw, &deci);
+    if (rc != 0) return snprintf(out, size, "%s: error %d (raw 0x%04x)\n", n.name, rc, raw);
+    const int32_t abs = deci < 0 ? -deci : deci;
+    return snprintf(out, size, "%s: %s%d.%d C (raw 0x%04x)\n", n.name, deci < 0 ? "-" : "", abs / 10, abs % 10, raw);
+}
+
 } // namespace
+
+// kern.opd2515.plug_temp: the USB socket's contacts, the USB board's connector, the battery's. For display: nothing acts on it. Measured when
+// somebody asks, every two seconds at most. The caller lets one in at a time.
+extern "C" void opd2515_spmi_format_plug(char *out, uint32_t size) {
+    static char text[320];
+    static uint64_t at;
+    uint64_t ns = 0u;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    if (at == 0u || ns - at >= 2000000000ULL) {
+        uint32_t pos = 0u;
+        for (unsigned i = 0u; i < opd2515_power::kPlugNtcCount; ++i) {
+            int n = 0;
+            if (adcTryLock()) {              // one at a time: the thermal control waits for the same converter
+                plugPinProbeLocked();
+                n = plugLineLocked(i, text + pos, static_cast<uint32_t>(sizeof(text)) - pos);
+                adcUnlock();
+            } else {
+                n = snprintf(text + pos, sizeof(text) - pos, "%s: converter busy\n", opd2515_power::kPlugNtcs[i].name);
+            }
+            if (n > 0) pos += static_cast<uint32_t>(n);
+            if (pos >= sizeof(text)) pos = sizeof(text) - 1u;
+        }
+        at = ns;
+    }
+    snprintf(out, size, "%s", text);
+}
 
 extern "C" int opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC,
                                                 int32_t *outOledDeciC,

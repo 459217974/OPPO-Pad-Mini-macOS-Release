@@ -1558,6 +1558,25 @@ constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (ol
 constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
 constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
 
+constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6: the left contact of the USB socket (usb_temp_adc_l)
+constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA AMUX6_THM_100K_PU, a pin of its own: the right contact (usb_temp_adc_r)
+constexpr uint16_t kAdc5ChBattCon     = 0x149u; // PM8550  GPIO 2: the battery's connector (batt_con_therm_adc)
+
+// The thermistors at and near the USB socket, for display (kern.opd2515.plug_temp). Two come in over a GPIO of their PMIC, which has an owner
+// in the SPMI arbiter's table. A pin that does not belong to this processor (EE 0) is neither measured nor are its registers read; one that does
+// is only read. The stock system has both without a pull and with the output off: otherwise the voltage is not the thermistor's.
+struct PlugNtc { const char *name; uint16_t ch, pinPpid; };   // pinPpid 0: no GPIO
+constexpr PlugNtc kPlugNtcs[] = {
+    { "left",      kAdc5ChPlugL,     0x78du },
+    { "right",     kAdc5ChPlugR,     0u },
+    { "usb-board", kAdc5ChSysTherm8, 0u },
+    { "battery",   kAdc5ChBattCon,   0x189u },
+};
+constexpr unsigned kPlugNtcCount = sizeof(kPlugNtcs) / sizeof(kPlugNtcs[0]);
+constexpr uint8_t kPinRegPull = 0x42u, kPinRegEn = 0x46u;
+inline bool plugPinOurs(uint32_t owner) { return (owner & 7u) == 0u; }
+inline bool plugPinMeasures(uint8_t pull, uint8_t en) { return (pull & 7u) == 5u && (en & 0x80u) == 0u; }
+
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).
 inline bool isAllowedAdc5Sdam0WriteOff(uint8_t off) {

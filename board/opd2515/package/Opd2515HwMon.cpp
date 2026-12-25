@@ -173,6 +173,7 @@ const char *opd2515_root_policies_get_content_sha256(void);
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
                                uint32_t *outReadOk, uint32_t *outReadMiss);
 
+void     opd2515_spmi_format_plug(char *out, uint32_t size);
 uint32_t opd2515_fastchg_rescue_get(void);
 void     opd2515_fastchg_rescue_set(uint32_t on);
 void     opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive,
@@ -214,6 +215,7 @@ static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidPenHold = {};
 static struct sysctl_oid       gOidPenStatus = {};
+static struct sysctl_oid       gOidPlugTemp = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
 static struct sysctl_oid       gOidDarkBusy = {};
 static struct sysctl_oid       gOidPollGrid = {};
@@ -967,6 +969,10 @@ static int sysctlPenStatus(struct sysctl_oid *, void *, int, struct sysctl_req *
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_touch_pen_format);
 }
 
+static int sysctlPlugTemp(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 512u, opd2515_spmi_format_plug);
+}
+
 static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wifi_format_diag);
 }
@@ -1479,6 +1485,7 @@ static void registerSysctls() {
     regChild(&gOidChargeSwitch[kOpdChargeGuards], "charge_guards", kRwIntRoot, sysctlChargeSwitch<kOpdChargeGuards>, "I", "Charging: pumps and input are looked at after every command, stricter limits (0=off, 1=on)");
     regChild(&gOidChargeSwitch[kOpdBadCableHold], "bad_cable_hold", kRwIntRoot, sysctlChargeSwitch<kOpdBadCableHold>, "I", "No SuperVOOC after the adapter has called the cable bad, until its power goes away (0=try again, 1=on)");
     regChild(&gOidChargeSwitch[kOpdPlainBoost], "plain_charger_boost", kRwIntRoot, sysctlChargeSwitch<kOpdPlainBoost>, "I", "Up to 2 A from a plain 5 V wall charger, in steps; never from a computer (0=firmware's 0.5 A, 1=on)");
+    regChild(&gOidPlugTemp,    "plug_temp",    kRoString, sysctlPlugTemp,    "A", "Temperature of the USB socket's contacts, the USB board's and the battery's connector; nothing acts on it");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "Panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");

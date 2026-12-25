@@ -719,6 +719,20 @@ static void testWave3AThermalNtcRoDecoders() {
     assert(decodePmicTempAlarmStage(0xffu) == 3u);
 }
 
+// The USB socket's thermistors: channel numbers and pins from the stock device tree (usb_temp_adc_l/r, usb_con_therm_adc, batt_con_therm_adc),
+// peripheral ids as in Linux' pinctrl-spmi-gpio.c: PMIC number, then 0x88 for GPIO 1 and one more for every further pin.
+static void testPlugNtc() {
+    assert(kPlugNtcCount == 4u);
+    assert(kPlugNtcs[0].ch == 0x74bu && kPlugNtcs[0].pinPpid == ((7u << 8) | (0x88u + 5u)));
+    assert(kPlugNtcs[1].ch == 0x749u && kPlugNtcs[1].pinPpid == 0u);
+    assert(kPlugNtcs[2].ch == 0x747u && kPlugNtcs[2].pinPpid == 0u);
+    assert(kPlugNtcs[3].ch == 0x149u && kPlugNtcs[3].pinPpid == ((1u << 8) | (0x88u + 1u)));
+    for (uint32_t ee = 0u; ee < 8u; ++ee) assert(plugPinOurs(0x1230u << 4 | ee) == (ee == 0u));
+    assert(plugPinMeasures(0x05u, 0x00u) && plugPinMeasures(0x05u, 0x03u));
+    assert(!plugPinMeasures(0x05u, 0x80u));                       // output on
+    for (uint8_t pull = 0u; pull < 5u; ++pull) assert(!plugPinMeasures(pull, 0x00u));
+}
+
 static void testWave3BAdc5Gen3Ntc() {
     // 1. Strict adc-sdam0 write offset whitelist (NEVER allows header 0x40..0x44 or TM regs)
     assert(isAllowedAdc5Sdam0WriteOff(0x4bu));
@@ -1565,6 +1579,7 @@ int main() {
     testWave1ThermalProfiles();
     testWave1CpuOnlyDdrAuto();
     testWave3AThermalNtcRoDecoders();
+    testPlugNtc();
     testWave3BAdc5Gen3Ntc();
     testWave3BAlorLlccEncoding();
     testWave3BGen8BwDcvs();

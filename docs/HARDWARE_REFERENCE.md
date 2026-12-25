@@ -72,6 +72,8 @@ sudo sysctl -w kern.opd2515.bad_cable_hold=1   # 充电头报过「线材不良�
 sudo sysctl -w kern.opd2515.plain_charger_boost=1   # 普通 5 V 充电头（固件报类型 2）的输入电流从 0.5 A 逐级加到 2 A：0.5/0.9/1.2/1.5/1.75/2 A，
                                                # VBUS 连续两次低于 4.5 V（电池高于 4.1 V 时 4.55 V）就退一级；电脑口不经过这里（0 默认：固件的 0.5 A）；
                                                # 需要快充线程在工作（kern.opd2515_fastchg 不为 0）；现值和这个充电头的上限看 kern.opd2515_fastchg_diag 的 plain
+sysctl kern.opd2515.plug_temp                  # 插头温度，只显示、不接任何动作：USB 口左右触点、USB 小板连接器、电池连接器；有人读才测，最多 2 秒一次。
+                                               # 左触点和电池连接器经过 PMIC 的 GPIO（PM7550BA GPIO 6、PM8550 GPIO 2）：不归本处理器的不读不写，显示 not ours
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
 sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
