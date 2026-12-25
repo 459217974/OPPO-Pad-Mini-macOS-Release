@@ -190,7 +190,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "opd_ufs_is_reset_ua",
                 "ufs_note_cache_loss(&c, &r);",
                 "ufs_cache_refuses",
-                "g_esp_cache_lost",
+                "g_esp_losses_old",
+                "timeout_us >= OPD_UFS_READ_TIMEOUT_US && ufs_can_reset()",
                 "sm8845_ufs_inject_reset",
             ],
             "0067-opd2515-ufs-parallel-commands.patch": [

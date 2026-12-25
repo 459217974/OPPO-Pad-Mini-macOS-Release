@@ -137,6 +137,7 @@ struct Sim {
     std::map<uint32_t, uint32_t> attr, peer;
     std::deque<Cmd> queue;
     std::vector<Cmd> hung;
+    std::vector<uint32_t> heldNops; // slots of the NOPs that came during a pause
     uint32_t peak = 0;
     // device
     std::map<uint64_t, Block> flash, cache;
@@ -151,6 +152,7 @@ struct Sim {
     // behaviour
     std::function<Act(const Cmd &)> act;
     bool deviceResets = true, dropsCache = true;
+    bool paused = false; // the device takes commands and answers none
     int linkFails = 0, hceSticks = 0, initSticks = 0;
     bool shuffle = false;
     std::mt19937 rng{12345};
@@ -287,6 +289,7 @@ void bell(uint32_t slot) {
         assert(opd_ufs_reset_permitted(u, opd_ufs_utrd_dw0(false, false)));
         g.resetOps.push_back(u[0] == 0x16 ? uint8_t(0x80 | u[12]) : u[0] == 0 ? 0xff : u[16]);
     }
+    if (u[0] == 0x00 && g.paused) return g.heldNops.push_back(slot);
     if (u[0] == 0x00) return answer(slot, 0, 0x20, 0);
     if (u[0] == 0x16) {
         uint8_t *r = ucd(slot) + OPD_UFS_UCD_RESP_OFF;
@@ -352,6 +355,7 @@ void setHce(uint32_t v) {
         }
         g.hce = 0;
         g.queue.clear();
+        g.heldNops.clear();
         g.dbr = g.rsr = g.ie = g.is = g.ahit = 0;
         g.hcs = 0;
         g.reg[0xd8] = g.reg[0x284c] = 0;
@@ -366,11 +370,11 @@ void setHce(uint32_t v) {
 void deviceThread() {
     std::unique_lock<std::mutex> l(g.m);
     for (;;) {
-        g.cv.wait(l, [] { return !g.queue.empty(); });
+        g.cv.wait(l, [] { return !g.queue.empty() && !g.paused; });
         l.unlock();
         std::this_thread::sleep_for(std::chrono::microseconds(30));
         l.lock();
-        if (g.queue.empty()) continue;
+        if (g.queue.empty() || g.paused) continue;
         const size_t at = g.shuffle ? g.rng() % g.queue.size() : 0;
         Cmd c = std::move(g.queue[at]);
         g.queue.erase(g.queue.begin() + long(at));
@@ -475,6 +479,16 @@ void hang(uint8_t op, uint64_t lba, int times = 1) {
 void unhang() {
     setAct(nullptr);
     fast(-1);
+}
+
+// The device stops answering for a while, as it does when it cleans up, and then goes on where it was.
+void pauseDevice(bool on) {
+    std::lock_guard<std::mutex> l(g.m);
+    g.paused = on;
+    if (on) return;
+    for (uint32_t slot : g.heldNops) answer(slot, 0, 0x20, 0);
+    g.heldNops.clear();
+    g.cv.notify_all();
 }
 
 OpdUfsIoStats stats() {
@@ -648,17 +662,84 @@ void testTimeout() {
     assert(stats().resets == 10 && stats().dead == 0);
 }
 
+// The NOP that turns auto-hibernate off ends after 1 s. A device that pauses for longer keeps its cache and what it was sent.
+void nopMeetsAPause(uint32_t reset) {
+    start({{"ufs-reset", reset}});
+    assert(sm8845_ufs_auto_hibern8_set(10) == 0);
+    const uint32_t ahit = g.ahit;
+    assert(put(1, 2, false));
+    pauseDevice(true);
+    fast(1);
+    const uint64_t t0 = sim_time_ns();
+    std::thread writer([] { assert(put(2, 3, false)); });
+    assert(sm8845_ufs_auto_hibern8_hold(true) == -5 && g.ahit == ahit); // no hibernation this time, the timer stays on
+    assert(sim_time_ns() - t0 < 5000000000ull);
+    while (sim_time_ns() - t0 < 5000000000ull) usleep(100);
+    pauseDevice(false);
+    writer.join();
+    fast(-1);
+    assert(stats().resets == 0 && g.hceOff == 0 && stats().timeouts == 1 && stats().cache_lost == 0 && stats().dead == 0);
+    assert(put(3, 4, false) && sm8845_ufs_sync() == 0 && onFlash(1) == 2 && onFlash(2) == 3 && onFlash(3) == 4);
+    assert(sm8845_ufs_auto_hibern8_hold(true) == -5); // slot 0 is out of service
+    if (reset == 0) return;
+    // A write that waited its 30 s still resets the controller, and that brings slot 0 back.
+    hang(0x8a, kData + 5);
+    assert(put(5, 6, true));
+    unhang();
+    assert(stats().resets == 1 && onFlash(5) == 6 && sm8845_ufs_auto_hibern8_hold(true) == 0 && g.ahit == 0);
+}
+
+bool espPut(uint64_t rel, uint8_t v) {
+    Block b(4096, v);
+    return sm8845_ufs_esp_write_blocks(rel, 1, b.data(), 0) == 0;
+}
+int espOnFlash(uint64_t rel) {
+    std::lock_guard<std::mutex> l(g.m);
+    const auto f = g.flash.find(kEsp + rel);
+    return f == g.flash.end() ? 0 : f->second[0];
+}
+void failOneSync() {
+    auto left = std::make_shared<int>(1);
+    setAct([=](const Cmd &c) { return c.op == 0x35 && (*left)-- > 0 ? Act::Ocs : Act::Run; });
+}
+
 void espCacheLoss() {
     start({{"ufs-reset", 1}});
     assert(sm8845_ufs_esp_set_lease(180) == 0);
-    Block b(4096, 0x33);
-    assert(sm8845_ufs_esp_write_blocks(100, 1, b.data(), 0) == 0 && sm8845_ufs_esp_sync() == 0);
-    assert(sm8845_ufs_inject_reset(false) == 0);
-    assert(sm8845_ufs_esp_write_blocks(101, 1, b.data(), 0) == 0);
-    assert(sm8845_ufs_inject_reset(false) == 0);
-    assert(sm8845_ufs_esp_sync() != 0 && sm8845_ufs_esp_write_blocks(102, 1, b.data(), 0) != 0);
+    assert(espPut(100, 0x33) && sm8845_ufs_esp_sync() == 0 && sm8845_ufs_inject_reset(false) == 0);
+    assert(espPut(101, 0x33) && sm8845_ufs_inject_reset(false) == 0);
+    assert(sm8845_ufs_esp_sync() != 0 && !espPut(102, 0x33));
     // Data had nothing in the cache.
     assert(stats().cache_lost == 0 && put(0, 1, false) && sm8845_ufs_sync() == 0);
+    // A longer lease is still the same one. After a new one the files can be written again.
+    assert(sm8845_ufs_esp_set_lease(180) == 0 && !espPut(101, 0x33) && sm8845_ufs_esp_sync() != 0);
+    assert(sm8845_ufs_esp_set_lease(0) == 0 && sm8845_ufs_esp_set_lease(2) == 0);
+    assert(espPut(101, 0x34) && espPut(102, 0x35) && sm8845_ufs_esp_sync() == 0 && espOnFlash(101) == 0x34 && espOnFlash(102) == 0x35);
+    // The same when the old lease ran out, and the next loss is seen again.
+    assert(espPut(103, 0x36) && sm8845_ufs_inject_reset(false) == 0 && !espPut(103, 0x36));
+    fast(1);
+    usleep(20000);
+    fast(-1);
+    assert(sm8845_ufs_esp_set_lease(180) == 0 && espPut(103, 0x37) && sm8845_ufs_esp_sync() == 0 && espOnFlash(103) == 0x37);
+    assert(espPut(104, 0x38) && sm8845_ufs_inject_reset(false) == 0 && sm8845_ufs_esp_sync() != 0);
+}
+
+// Without ufs-reset=1 an ESP write or SYNC that fails is reported, and the ones after it are sent.
+void espFailureByDefault() {
+    start({});
+    assert(sm8845_ufs_esp_set_lease(180) == 0 && espPut(100, 0x33));
+    failOneSync();
+    assert(sm8845_ufs_esp_sync() != 0);
+    assert(espPut(100, 0x34) && sm8845_ufs_esp_sync() == 0 && espOnFlash(100) == 0x34);
+    assert(espPut(101, 0x35));
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        g.cache.clear();
+        g.ua[0] = 0x29;
+    }
+    assert(sm8845_ufs_esp_sync() != 0);
+    assert(espPut(101, 0x36) && sm8845_ufs_esp_sync() == 0 && espOnFlash(101) == 0x36);
+    assert(put(0, 1, false) && sm8845_ufs_sync() == 0 && stats().cache_lost == 0);
 }
 
 // Reads and writes of many threads with resets in between. With FUA nothing may be lost and nothing may fail. Every thread gets
@@ -767,17 +848,31 @@ struct Big {
     bool read() { return sm8845_ufs_read_runs(r, 4) == 0; }
 };
 
+// Runs a request against a device that answers only once `n` commands are in flight. More than `n` never are.
+bool withInFlight(uint32_t n, const std::function<bool()> &request) {
+    g.peak = 0;
+    pauseDevice(true);
+    bool ok = false;
+    std::thread t([&] { ok = request(); });
+    for (uint32_t now = 0; now < n; usleep(100)) {
+        std::lock_guard<std::mutex> l(g.m);
+        now = opd_ufs_popcount32(g.dbr);
+    }
+    usleep(2000);
+    pauseDevice(false);
+    t.join();
+    return ok && g.peak == n;
+}
+
 void pipedRequests() {
     start({{"ufs-read-pipe", 4}, {"ufs-write-pipe", 3}});
     static std::atomic<unsigned> boosts;
     sm8845_ufs_set_io_boost_hook([] { ++boosts; });
     g.shuffle = true;
     Big a(1), got(200);
-    g.peak = 0;
-    assert(a.write(true) && g.peak >= 2 && g.peak <= 3);
-    g.peak = 0;
+    assert(withInFlight(3, [&] { return a.write(true); }));
     const unsigned before = boosts;
-    assert(got.read() && got.buf == a.buf && g.peak >= 2 && g.peak <= 4 && boosts == before + 1);
+    assert(withInFlight(4, [&] { return got.read(); }) && got.buf == a.buf && boosts == before + 1);
     assert(sm8845_ufs_get_inflight() == 0);
     // A single run longer than one command, with a short last piece
     std::vector<uint8_t> one(150 * 4096, 0x61), back(one.size());
@@ -916,7 +1011,10 @@ const Scenario kScenarios[] = {
     {"reset never works", resetNeverWorks},
     {"fourth stall gives up", fourthStallGivesUp},
     {"test timeout", testTimeout},
+    {"NOP meets a pause", [] { nopMeetsAPause(1); }},
+    {"NOP meets a pause, no resets", [] { nopMeetsAPause(0); }},
     {"ESP cache loss", espCacheLoss},
+    {"ESP failure by default", espFailureByDefault},
     {"many resets", [] { manyResets(1, 16); }},
     {"many resets, piped", [] { manyResets(4, 16); }},
     {"many resets, piped, few slots", [] { manyResets(4, 5); }},

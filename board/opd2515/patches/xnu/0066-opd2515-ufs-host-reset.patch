@@ -1,13 +1,16 @@
 # UFS controller reset (boot argument ufs-reset=1, default 0): a controller that stops answering is reset and works again.
 #
-# - Without ufs-reset=1 nothing changes: no slot is kept back, no link attribute is read and no command is sent again.
+# - Without ufs-reset=1 nothing changes: no slot is kept back, no link attribute is read, no command is sent again
+#   because of a reset, and a lost ESP write or SYNC fails without stopping the later ones.
 # - A command without an answer after 30 s (SYNC: 60 s), or a link or request list that is gone when a command is sent, resets
 #   the controller: off and on, link start, the power mode and the vendor registers of the boot firmware, own request list,
 #   fDeviceInit, START STOP UNIT if the device is not active, TEST UNIT READY on each LUN in use. At most 5 tries.
+#   The 1 s NOP of auto-hibernate only fails: a device that pauses is not stuck, and a reset would cost its cache.
 #   The commands of the reset use a slot of their own and pass opd_ufs_reset_permitted(): they change no data.
 # - A stall still counts (opd_ufs_q_count_stall). The 4th one, or a reset without success, gives the controller up.
 # - The UNIT ATTENTION of LUN 0 goes through ufs_note_cache_loss() before any other command is sent. If the cache may have held
-#   Data or ESP writes, every later write and SYNC of that window fails until a restart; reads go on.
+#   Data writes, every later write and SYNC of Data fails until a restart. For ESP writes this lasts until a new lease is opened
+#   after the old one was closed or ran out, so that the boot files can be written again. Reads go on.
 # - A read or SYNC that the reset took away is sent again, at most 5 times. A write only when the device reported its own reset:
 #   without that, the device may still run the first one after newer data. It then fails with the reason reset-open.
 # - During a reset sm8845_ufs_get_inflight() is not 0, so the memory clock stays up and the sleep path waits. An auto-hibernate
@@ -224,14 +227,19 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  #define UFS_FAILURE_TEXT    176u
  
  struct ufs_slot_res {
-@@ -191,6 +196,18 @@
+@@ -191,6 +196,23 @@
  static uint32_t g_data_cached;
  static uint32_t g_data_synced;
  static uint32_t g_cache_lost;
 +/* The same for the ESP. */
 +static uint32_t g_esp_cached;
 +static uint32_t g_esp_synced;
-+static uint32_t g_esp_cache_lost;
++/*
++ * Losses of ESP writes, counted with ufs-reset=1 only. While g_esp_losses differs from g_esp_losses_old, ESP writes and SYNCs
++ * fail. Opening a new lease makes them equal: the ESP holds the boot files, so it must be possible to write them again.
++ */
++static uint32_t g_esp_losses;
++static uint32_t g_esp_losses_old;
 +/* Controller reset. g_q.resetting is set and cleared under g_q_lock; g_reset_mtx lets one reset run at a time. */
 +static LCK_MTX_DECLARE(g_reset_mtx, &ufs_grp);
 +static uint32_t g_reset_slot;                   /* the UTRD that only a reset uses; 0: resets are off */
@@ -243,7 +251,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  static void (*g_ufs_io_boost_hook)(void);
  
  static inline uint32_t
-@@ -480,10 +497,12 @@
+@@ -480,10 +502,12 @@
  	}
  	boolean_t intr = ml_set_interrupts_enabled(FALSE);
  	lck_spin_lock(&g_q_lock);
@@ -260,7 +268,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	__atomic_store_n(&g_irq_enabled, on ? 1u : 0u, __ATOMIC_RELEASE);
  	lck_spin_unlock(&g_q_lock);
  	(void)ml_set_interrupts_enabled(intr);
-@@ -548,12 +567,483 @@
+@@ -548,12 +572,486 @@
  static void
  ufs_note_cache_loss(const struct ufs_cmd *c, const OpdUfsResult *r)
  {
@@ -272,8 +280,9 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +	if (__atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_data_synced, __ATOMIC_ACQUIRE)) {
  		__atomic_store_n(&g_cache_lost, 1u, __ATOMIC_RELEASE);
 +	}
-+	if (__atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_esp_synced, __ATOMIC_ACQUIRE)) {
-+		__atomic_store_n(&g_esp_cache_lost, 1u, __ATOMIC_RELEASE);
++	if (g_reset_slot != 0u &&
++	    __atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_esp_synced, __ATOMIC_ACQUIRE)) {
++		__atomic_fetch_add(&g_esp_losses, 1u, __ATOMIC_ACQ_REL);
 +	}
 +}
 +
@@ -281,7 +290,8 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +ufs_cache_refuses(const struct ufs_cmd *c)
 +{
 +	return (c->cached == CACHED_DATA && __atomic_load_n(&g_cache_lost, __ATOMIC_ACQUIRE) != 0u) ||
-+	    (c->cached == CACHED_ESP && __atomic_load_n(&g_esp_cache_lost, __ATOMIC_ACQUIRE) != 0u);
++	    (c->cached == CACHED_ESP &&
++	    __atomic_load_n(&g_esp_losses, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_esp_losses_old, __ATOMIC_ACQUIRE));
 +}
 +
 +/* A reset needs its own slot and the state of the link at boot; before g_ready nothing that is worth one was sent. */
@@ -401,14 +411,14 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +	bool ok = reg_wait(REG_IS, IS_UCCS, IS_UCCS, 500u) && (rd32(g_hc + REG_UCMDARG2) & 0xffu) == 0u;
 +	if (ok && value != NULL) {
 +		*value = rd32(g_hc + REG_UCMDARG3);
-+	}
+ 	}
 +	if (ok && follow != 0u) {       /* HCS.UPMCRS: 1 is PWR_LOCAL, the change was made */
 +		ok = reg_wait(REG_IS, follow, follow, 500u) && ((rd32(g_hc + REG_HCS) >> 8) & 7u) == 1u;
 +	}
 +	wr32(g_hc + REG_IS, IS_UCCS | follow);
 +	return ok;
-+}
-+
+ }
+ 
 +/* At boot, with nothing in flight. False without the values that a reset cannot do without. */
 +static __attribute__((noinline)) bool
 +ufs_link_snapshot(void)
@@ -727,7 +737,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +		wr32(g_hc + REG_IE, 0u);
 +		g_dead = true;
 +		g_resets_failed++;
- 	}
++	}
 +	dsb_sy();
 +	g_resets++;
 +	const uint32_t lost = opd_ufs_q_reset_end(&g_q, err == NULL, device_reset);
@@ -737,16 +747,17 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +	thread_wakeup(&g_q.reset_gen);
 +	thread_wakeup(&g_q);
 +	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u tries, %llu ms, lost %#x, device reset=%u, cache_lost=%u esp=%u\r\n",
-+	    why, err == NULL ? "ok" : err, tries, (now_us() - t0) / 1000ULL, lost, device_reset ? 1u : 0u, g_cache_lost, g_esp_cache_lost);
++	    why, err == NULL ? "ok" : err, tries, (now_us() - t0) / 1000ULL, lost, device_reset ? 1u : 0u, g_cache_lost,
++	    g_esp_losses != g_esp_losses_old ? 1u : 0u);
 +	lck_mtx_unlock(&g_reset_mtx);
 +	return err == NULL;
- }
- 
++}
++
 +
  /* Waits until every answer the device has given so far was looked at. Thread context, no spin lock held. */
  static void
  ufs_wait_answers(void)
-@@ -594,9 +1084,20 @@
+@@ -594,9 +1092,20 @@
  		r->end = OPD_UFS_END_DEAD;
  		return "controller marked dead after earlier timeout";
  	}
@@ -770,7 +781,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	}
  	if (!ufs_acquire_slot(&slot, c->nop)) {
  		r->end = g_dead ? OPD_UFS_END_DEAD : OPD_UFS_END_NO_SLOT;
-@@ -644,6 +1145,7 @@
+@@ -644,6 +1153,7 @@
  	wr32(utrd + 28u, opd_ufs_utrd_dw7(prdt));
  	dsb_sy();
  
@@ -778,7 +789,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	memcpy(check, (const void *)(ucd + UCD_CMD), 32);
  	pol = current_policy();
  	if (!opd_ufs_permitted(check, rd32(utrd + 0u), slot, &pol)) {
-@@ -658,6 +1160,20 @@
+@@ -658,6 +1168,20 @@
  	{
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
@@ -799,7 +810,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		(void)opd_ufs_q_mark_inflight(&g_q, slot);
  		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
  			wr32(g_hc + REG_IS, IS_UTRCS);
-@@ -671,12 +1187,18 @@
+@@ -671,12 +1195,18 @@
  	/* Wait for completion: IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
  	t0 = now_us();
  	bool done = false;
@@ -818,7 +829,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			lck_spin_unlock(&g_q_lock);
  			(void)ml_set_interrupts_enabled(intr);
  			/* Wake any other concurrent slots we happened to reap */
-@@ -688,12 +1210,20 @@
+@@ -688,12 +1218,21 @@
  			}
  			break;
  		}
@@ -831,7 +842,8 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +			ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
 +			    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
 +			    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
-+			if (ufs_can_reset() && ufs_recover(gen, slot, t0, "no answer", true)) {
++			/* A NOP waits for 1 s only, and a device that pauses for longer is not stuck: a reset would cost its cache. */
++			if (timeout_us >= OPD_UFS_READ_TIMEOUT_US && ufs_can_reset() && ufs_recover(gen, slot, t0, "no answer", true)) {
 +				continue;       /* done now: answered at the last moment, or taken away by the reset */
 +			}
  			break;
@@ -841,7 +853,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
  			lck_spin_unlock(&g_q_lock);
  			(void)ml_set_interrupts_enabled(intr);
-@@ -721,13 +1251,15 @@
+@@ -721,13 +1260,15 @@
  
  	if (!done) {
  		r->end = OPD_UFS_END_TIMEOUT;
@@ -860,7 +872,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  
  	if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u && (rd32(g_hc + REG_IS) & IS_UTRCS)) {
  		wr32(g_hc + REG_IS, IS_UTRCS);
-@@ -844,7 +1376,8 @@
+@@ -844,7 +1385,8 @@
  }
  
  /*
@@ -870,7 +882,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
   * Thread context without a spin lock, like the wait for any command: the pause sleeps. No slot is held during the pause, but
   * the caller stays inside this call, so the locks it holds over the request (NativeRamBlock's page range and flush lock)
   * still keep other writes to the same pages out and a SYNC in its place. `data` marks a write or SYNC of the Data window,
-@@ -854,11 +1387,14 @@
+@@ -854,11 +1396,14 @@
  ufs_run_io(struct ufs_cmd *c, uint8_t op, bool data, uint64_t lba, uint32_t blocks, void *dst, const void *src, uint64_t timeout_us)
  {
  	OpdUfsFailure f;
@@ -886,7 +898,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	for (;;) {
  		const char *err = "test BUSY, not sent";
  		const bool injected = data && opd_ufs_inject_take(&g_io_stats, &f.res);
-@@ -870,8 +1406,15 @@
+@@ -870,8 +1415,15 @@
  		if (err == NULL) {
  			return NULL;
  		}
@@ -902,7 +914,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			f.op = op;
  			f.lba = lba;
  			f.blocks = blocks;
-@@ -954,6 +1497,21 @@
+@@ -954,6 +1506,21 @@
  		wr32(utrd + 24u, opd_ufs_utrd_dw6());
  		wr32(utrd + 28u, opd_ufs_utrd_dw7(0u));
  	}
@@ -924,7 +936,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	dsb_sy();
  	opd_ufs_q_init(&g_q, g_qd);
  
-@@ -976,7 +1534,14 @@
+@@ -976,7 +1543,14 @@
  	ufs_log("ownlist: utrd=%#llx qd=%u(ucd0=%#llx, %uKiB/slot) rsr=%#x hcs=%#x\n",
  	    g_own_pa, g_qd, g_slots[0].ucd_pa, BUF_SIZE >> 10,
  	    rd32(g_hc + REG_UTRLRSR), rd32(g_hc + REG_HCS));
@@ -940,7 +952,17 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  }
  
  static const char *
-@@ -1548,6 +2113,9 @@
+@@ -1503,6 +2077,9 @@
+ 		g_esp_win_rw = false;
+ 		g_esp_lease_deadline_us = 0ULL;
+ 	} else {
++		if (!g_esp_win_rw || now_us() >= g_esp_lease_deadline_us) {     /* not when a lease is extended */
++			__atomic_store_n(&g_esp_losses_old, __atomic_load_n(&g_esp_losses, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++		}
+ 		g_esp_lease_deadline_us = now_us() + (uint64_t)seconds * 1000000ULL;
+ 		g_esp_win_rw = true;
+ 	}
+@@ -1548,6 +2125,9 @@
  		put_be32(cdb + 6, (uint32_t)(abs_lba + done));
  		put_be32(cdb + 10, chunk);
  		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
@@ -950,22 +972,25 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, false, abs_lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
  		    OPD_UFS_WRITE_TIMEOUT_US) != NULL) {
  			return -1;
-@@ -1573,8 +2141,14 @@
+@@ -1573,8 +2153,17 @@
  	bzero(cdb, sizeof(cdb));
  	cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
  	make_cmd(&c, 0, cdb, 10, 0);
 +	const uint32_t cached = __atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE);
++	const uint32_t losses = __atomic_load_n(&g_esp_losses_old, __ATOMIC_ACQUIRE);  /* a new lease may begin meanwhile */
  	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, false, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US);
  	if (err == NULL) {
-+		ufs_wait_answers();
-+		if (__atomic_load_n(&g_esp_cache_lost, __ATOMIC_ACQUIRE) != 0u) {
-+			return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
++		if (g_reset_slot != 0u) {
++			ufs_wait_answers();
++			if (__atomic_load_n(&g_esp_losses, __ATOMIC_ACQUIRE) != losses) {
++				return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
++			}
 +		}
 +		__atomic_store_n(&g_esp_synced, cached, __ATOMIC_RELEASE);
  		__atomic_fetch_add(&g_esp_sync_ops, 1u, __ATOMIC_RELAXED);
  		__atomic_fetch_add(&g_sync_ops, 1u, __ATOMIC_RELAXED);
  	}
-@@ -1692,6 +2266,8 @@
+@@ -1692,6 +2281,8 @@
  	out->timeouts = (uint32_t)__atomic_load_n(&g_q.total_timeouts, __ATOMIC_RELAXED);
  	out->dead = g_dead ? 1u : 0u;
  	out->cache_lost = __atomic_load_n(&g_cache_lost, __ATOMIC_RELAXED);
@@ -974,7 +999,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  }
  
  /* Describes the newest failure of the calling thread since `since` (mach_absolute_time). 0: there is none. */
-@@ -1721,6 +2297,26 @@
+@@ -1721,6 +2312,26 @@
  	return opd_ufs_inject_set(&g_io_stats, count) ? 0 : -22;
  }
  
@@ -1001,7 +1026,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  uint64_t
  sm8845_ufs_get_io_ops(void)
  {
-@@ -1732,7 +2328,7 @@
+@@ -1732,7 +2343,7 @@
  sm8845_ufs_get_inflight(void)
  {
  	return __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED) |
@@ -1010,7 +1035,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  }
  
  /*
-@@ -1760,14 +2356,11 @@
+@@ -1760,14 +2371,11 @@
  		if (res.end == OPD_UFS_END_DEAD || res.end == OPD_UFS_END_NO_SLOT || res.end == OPD_UFS_END_TIMEOUT) {
  			return -5;
  		}
@@ -1027,7 +1052,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	}
  	return -60;
  }
-@@ -1798,8 +2391,7 @@
+@@ -1798,8 +2406,7 @@
  		if (rc == 0) {
  			g_ah8_ms = ms;
  			if (ms != 0) {
@@ -1037,7 +1062,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			}
  		}
  	}
-@@ -1824,8 +2416,7 @@
+@@ -1824,8 +2431,7 @@
  		if (hold) {
  			rc = ah8_disarm(g_ah8_ms);
  		} else {
@@ -1047,7 +1072,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		}
  		if (rc == 0) {
  			g_ah8_held = hold;
-@@ -1908,10 +2499,11 @@
+@@ -1908,10 +2514,11 @@
  	sm8845_ufs_get_io_stats(&st);
  	sm8845_usbcon_printf(
  	    "[ufs] io: max wr=%u ms sync=%u ms over1s wr=%u sync=%u retries=%u timeouts=%u failures=%u dead=%u cache_lost=%u "

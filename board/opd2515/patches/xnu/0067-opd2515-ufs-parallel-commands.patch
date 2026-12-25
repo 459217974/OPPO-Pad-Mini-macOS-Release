@@ -183,7 +183,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  static volatile uint32_t g_irq_enabled;
  static uint64_t g_irq_count;
  static uint32_t g_dline = 64;
-@@ -508,9 +514,9 @@
+@@ -513,9 +519,9 @@
  	(void)ml_set_interrupts_enabled(intr);
  }
  
@@ -195,7 +195,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  {
  	for (;;) {
  		if (g_dead) {
-@@ -538,6 +544,11 @@
+@@ -543,6 +549,11 @@
  			(void)ml_set_interrupts_enabled(intr);
  			return true;
  		}
@@ -207,7 +207,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		assert_wait_timeout(&g_q, THREAD_UNINT, 50, NSEC_PER_MSEC);
  		lck_spin_unlock(&g_q_lock);
  		(void)ml_set_interrupts_enabled(intr);
-@@ -1064,20 +1075,17 @@
+@@ -1072,20 +1083,17 @@
  }
  
  /*
@@ -233,7 +233,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  
  	bzero(r, sizeof(*r));
  	if (g_dead) {
-@@ -1099,7 +1107,7 @@
+@@ -1107,7 +1115,7 @@
  			return "UTRL not ready";
  		}
  	}
@@ -242,7 +242,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		r->end = g_dead ? OPD_UFS_END_DEAD : OPD_UFS_END_NO_SLOT;
  		return "slot acquire failed (dead or out of service)";
  	}
-@@ -1184,8 +1192,27 @@
+@@ -1192,8 +1200,27 @@
  		(void)ml_set_interrupts_enabled(intr);
  	}
  
@@ -271,7 +271,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	bool done = false;
  	uint8_t lost = OPD_UFS_END_OK;
  	if (__atomic_load_n(&g_inject_timeout, __ATOMIC_RELAXED) != 0u && ufs_can_reset() &&
-@@ -1195,8 +1222,12 @@
+@@ -1203,8 +1230,12 @@
  	for (;;) {
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
@@ -285,7 +285,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		if (done) {
  			lost = opd_ufs_q_lost(&g_q, slot);
  			lck_spin_unlock(&g_q_lock);
-@@ -1223,7 +1254,7 @@
+@@ -1232,7 +1263,7 @@
  			}
  			break;
  		}
@@ -294,7 +294,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
  			lck_spin_unlock(&g_q_lock);
  			(void)ml_set_interrupts_enabled(intr);
-@@ -1300,15 +1331,34 @@
+@@ -1309,15 +1340,34 @@
  	return NULL;
  }
  
@@ -334,7 +334,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		const char *err = run_cmd_slot_inner(c, dst, src, resp, timeout_us);
  		__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
  		return err;
-@@ -1381,10 +1431,11 @@
+@@ -1390,10 +1440,11 @@
   * Thread context without a spin lock, like the wait for any command: the pause sleeps. No slot is held during the pause, but
   * the caller stays inside this call, so the locks it holds over the request (NativeRamBlock's page range and flush lock)
   * still keep other writes to the same pages out and a SYNC in its place. `data` marks a write or SYNC of the Data window,
@@ -348,7 +348,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  {
  	OpdUfsFailure f;
  	uint32_t used = 0u, resent = 0u;
-@@ -1395,6 +1446,18 @@
+@@ -1404,6 +1455,18 @@
  	if (op != OPD_UFS_OP_READ) {
  		c->cached = data ? CACHED_DATA : CACHED_ESP;
  	}
@@ -367,7 +367,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	for (;;) {
  		const char *err = "test BUSY, not sent";
  		const bool injected = data && opd_ufs_inject_take(&g_io_stats, &f.res);
-@@ -1428,8 +1491,132 @@
+@@ -1437,8 +1500,132 @@
  			    opd_ufs_op_name(op), lba, blocks, pause_ms);
  		}
  		delay_for_interval(pause_ms, NSEC_PER_MSEC);
@@ -500,7 +500,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  
  static bool
  setup_own_list(uint32_t hw_nutrs)
-@@ -1559,7 +1746,7 @@
+@@ -1568,7 +1755,7 @@
  	put_be32(cdb + 6, (uint32_t)lba);
  	put_be32(cdb + 10, blocks);
  	make_cmd(&c, lun, cdb, 16, blocks * BLOCK_SIZE);
@@ -509,7 +509,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  }
  
  static void
-@@ -1727,6 +1914,11 @@
+@@ -1736,6 +1923,11 @@
  	}
  
  	lck_mtx_lock(&ufs_mtx);
@@ -521,7 +521,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  
  	try_hiber_exit();
  	{
-@@ -1886,7 +2078,61 @@
+@@ -1895,7 +2087,61 @@
  	return 0;
  }
  
@@ -583,7 +583,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  sm8845_ufs_gpt_verify(void)
  {
  	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_gpt_recorded || !g_unixnu_found) {
-@@ -1987,7 +2233,7 @@
+@@ -1996,7 +2242,7 @@
  			__atomic_fetch_add(&g_data_cached, 1u, __ATOMIC_ACQ_REL);
  		}
  		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, true, lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
@@ -592,7 +592,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			return -1;
  		}
  		__atomic_fetch_add(&g_write_ops, 1u, __ATOMIC_RELAXED);
-@@ -2012,7 +2258,7 @@
+@@ -2021,7 +2267,7 @@
  		return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
  	}
  	const uint32_t cached = __atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE);
@@ -601,7 +601,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	if (err == NULL) {
  		/* A read may have got the only notice of a loss just before this SYNC. */
  		ufs_wait_answers();
-@@ -2117,7 +2363,7 @@
+@@ -2129,7 +2375,7 @@
  			__atomic_fetch_add(&g_esp_cached, 1u, __ATOMIC_ACQ_REL);
  		}
  		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, false, abs_lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
@@ -610,16 +610,16 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			return -1;
  		}
  		__atomic_fetch_add(&g_esp_write_ops, 1u, __ATOMIC_RELAXED);
-@@ -2142,7 +2388,7 @@
- 	cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
+@@ -2155,7 +2401,7 @@
  	make_cmd(&c, 0, cdb, 10, 0);
  	const uint32_t cached = __atomic_load_n(&g_esp_cached, __ATOMIC_ACQUIRE);
+ 	const uint32_t losses = __atomic_load_n(&g_esp_losses_old, __ATOMIC_ACQUIRE);  /* a new lease may begin meanwhile */
 -	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, false, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US);
 +	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, false, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US, OPD_UFS_TRY_FIRST);
  	if (err == NULL) {
- 		ufs_wait_answers();
- 		if (__atomic_load_n(&g_esp_cache_lost, __ATOMIC_ACQUIRE) != 0u) {
-@@ -2499,11 +2745,11 @@
+ 		if (g_reset_slot != 0u) {
+ 			ufs_wait_answers();
+@@ -2514,11 +2760,11 @@
  	sm8845_ufs_get_io_stats(&st);
  	sm8845_usbcon_printf(
  	    "[ufs] io: max wr=%u ms sync=%u ms over1s wr=%u sync=%u retries=%u timeouts=%u failures=%u dead=%u cache_lost=%u "
