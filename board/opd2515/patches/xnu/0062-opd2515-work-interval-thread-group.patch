@@ -1,0 +1,23 @@
+work_interval: release the interval's thread group at disposal (yzddmr6/onepluspad-2pro-macos)
+
+wi_group holds a reference: every way to set it creates or retains the group. work_interval_deallocate() frees the
+interval without giving it back, so each work interval of its own group leaves a thread group behind.
+
+Taken from Songyt1110 (443c671), who took it from yzddmr6/onepluspad-2pro-macos.
+
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index d91869d..fb33dfd 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -349,6 +349,11 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif /* CONFIG_THREAD_GROUPS */
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 

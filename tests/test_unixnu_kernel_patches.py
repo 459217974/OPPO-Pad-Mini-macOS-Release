@@ -1366,6 +1366,33 @@ int main(void) {
         # vm_pageout() makes the reserve at least 6 * 128 + 8 cores plus the limit. Swapping must not start later than with 128 pages.
         self.assertGreaterEqual(776 + limit - int(margin.group(1)), 776 + 128 - 2 * 128)
 
+    def test_work_interval_gives_its_thread_group_back(self) -> None:
+        ((before, after),) = _patch_hunks("0062-opd2515-work-interval-thread-group.patch")
+        self.assertNotIn("thread_group_release", before)
+        body = after[after.index("#if CONFIG_THREAD_GROUPS"):after.index("}\n", after.index("kfree_type("))]
+        self._run_c(r"""
+#include <assert.h>
+#include <stddef.h>
+#define CONFIG_THREAD_GROUPS 1
+struct thread_group { int refs; };
+struct work_interval { struct thread_group *wi_group; };
+static int freed;
+static void thread_group_release(struct thread_group *tg) { assert(!freed); tg->refs--; }
+#define kfree_type(type, p) do { (void)sizeof(type); (void)(p); freed++; } while (0)
+static void dispose(struct work_interval *work_interval) {
+""" + body + r"""}
+int main(void) {
+    struct thread_group tg = {2};
+    struct work_interval with = {&tg}, without = {NULL};
+    dispose(&with);
+    assert(tg.refs == 1 && freed == 1);
+    freed = 0;
+    dispose(&without); /* a group that waits for its workload ID was never made */
+    assert(tg.refs == 1 && freed == 1);
+    return 0;
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
