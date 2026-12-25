@@ -2595,7 +2595,44 @@ static void testLinkCheck() {
     assert(buildProbeReqFrame(f, 39u, sta, ap, reinterpret_cast<const uint8_t *>("Halo"), 4u, true, 3u) == 0u);
 }
 
+static void testStaTraffic() {
+    opd2515_wmi::StaTraffic t;
+    const uint8_t ucast[14] = {2, 1, 2, 3, 4, 5}, mcast[14] = {1, 0, 0x5e}, bcast[14] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    assert(t.rxAge(5000u) == -1 && t.sentSinceRx() == 0u);
+    t.noteTx(ucast);
+    t.noteTx(ucast);
+    t.noteTx(mcast);
+    t.noteTx(bcast);
+    assert(t.sent() == 2u && t.sentSinceRx() == 2u);
+    t.noteRx(bcast, 1000u); // the AP sends these to everyone
+    t.noteRx(mcast, 1000u);
+    assert(t.rxAge(5000u) == -1 && t.received() == 0u && t.sentSinceRx() == 2u);
+    t.noteRx(ucast, 1000u);
+    assert(t.rxAge(5000u) == 4000 && t.rxAge(900u) == 0 && t.received() == 1u && t.sentSinceRx() == 0u);
+    t.noteTx(ucast);
+    assert(t.sentSinceRx() == 1u);
+    t.noteDisconnect(7u);
+    t.noteRoam(2u);
+    t.noteRoam(1u);
+    t.linkUp(); // a new connection has received nothing; the counts since boot stay
+    assert(t.rxAge(5000u) == -1 && t.sentSinceRx() == 0u && t.sent() == 3u);
+    assert(t.disconnects == 1u && t.disconnectReason == 7u && t.roams == 2u && t.roamReason == 1u);
+    t.txUcast = UINT32_MAX;
+    t.noteRx(ucast, 6000u);
+    t.noteTx(ucast);
+    assert(t.sent() == 0u && t.sentSinceRx() == 1u);
+
+    opd2515_dp::TxSlots<8> s;
+    s.take(s.find(), false);
+    s.take(s.find(true), true, true);
+    s.take(s.find(), false);
+    assert(s.staBusy() == 2u && s.awdlBusy() == 2u);
+    s.release(0u);
+    assert(s.staBusy() == 1u);
+}
+
 int main() {
+    testStaTraffic();
     testLinkCheck();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();

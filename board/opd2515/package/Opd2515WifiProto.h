@@ -1233,6 +1233,50 @@ struct LinkCheck {
     }
 };
 
+// What the station interface sent and received. A beacon shows only that the AP is on; a unicast frame shows that it still
+// serves this station.
+struct StaTraffic {
+    uint32_t txUcast = 0u;    // written by the thread that sends, with the send lock held; the rest by the worker thread
+    uint32_t rxUcast = 0u;
+    uint32_t txAtRx = 0u;     // txUcast when the last unicast frame came
+    uint64_t rxMs = 0u;       // when it came; 0: none on this connection
+    uint32_t disconnects = 0u; // deauthentication and disassociation frames from the AP since boot, and the last reason
+    uint32_t disconnectReason = 0u;
+    uint32_t roams = 0u;      // the firmware's roam events since boot, and the last reason
+    uint32_t roamReason = 0u;
+
+    uint32_t sent() const { return __atomic_load_n(&txUcast, __ATOMIC_RELAXED); }
+    uint32_t received() const { return __atomic_load_n(&rxUcast, __ATOMIC_RELAXED); }
+    uint32_t sentSinceRx() const { return sent() - __atomic_load_n(&txAtRx, __ATOMIC_RELAXED); }
+    // Milliseconds since the last unicast frame, or -1.
+    int64_t rxAge(uint64_t now) const {
+        const uint64_t at = __atomic_load_n(&rxMs, __ATOMIC_RELAXED);
+        return at == 0u ? -1 : now > at ? static_cast<int64_t>(now - at) : 0;
+    }
+
+    void linkUp() {
+        __atomic_store_n(&txAtRx, sent(), __ATOMIC_RELAXED);
+        __atomic_store_n(&rxMs, uint64_t{0}, __ATOMIC_RELAXED);
+    }
+    void noteTx(const uint8_t *eth) {
+        if ((eth[0] & 1u) == 0u) __atomic_fetch_add(&txUcast, 1u, __ATOMIC_RELAXED);
+    }
+    void noteRx(const uint8_t *eth, uint64_t now) {
+        if (eth[0] & 1u) return;
+        __atomic_store_n(&txAtRx, sent(), __ATOMIC_RELAXED);
+        __atomic_store_n(&rxMs, now, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rxUcast, 1u, __ATOMIC_RELAXED);
+    }
+    void noteDisconnect(uint32_t reason) {
+        disconnects++;
+        disconnectReason = reason;
+    }
+    void noteRoam(uint32_t reason) {
+        roams++;
+        roamReason = reason;
+    }
+};
+
 // Probe request to one AP.
 inline uint32_t buildProbeReqFrame(uint8_t *out, uint32_t cap, const uint8_t sta[6], const uint8_t bssid[6],
                                    const uint8_t *ssid, uint8_t ssidLen, bool is5Ghz, uint16_t seqNum) {

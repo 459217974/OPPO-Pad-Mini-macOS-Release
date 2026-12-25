@@ -500,6 +500,7 @@ struct WifiCtrlState {
     PendingConnectReq pendConn = {};
     volatile bool     pendDisconnect = false;
     LinkCheck         linkCheck;
+    StaTraffic        staTraffic;
     volatile uint32_t pendLinkTest = 0u;  // `s6 wifi link`: 1 = ask the AP, 2 = ask an address that no AP has
     bool              linkTestGone = false;
     volatile bool     dbglogEnabled = true;
@@ -1932,6 +1933,7 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
         const uint32_t rOff = (frm[1] & 0x40u) ? 32u : 24u;
         if (daMatch && memcmp(frm + 16u, gWifi.connBssid, 6u) == 0 && frmAvail >= rOff + 2u) {
             uint16_t reason = rdLe16(frm + rOff);
+            gWifi.staTraffic.noteDisconnect(reason);
             sm8845_usbcon_printf("[wifi] MGMT RX %s from AP reason=%u (state=%u)\r\n",
                                  subtype == 0xc0u ? "Deauth" : "Disassoc", reason, gWifi.staState);
             if (gWifi.staState == OPD_STA_UP) {
@@ -2580,6 +2582,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         uint32_t reason = (tlvLen >= 0x0cu) ? rdLe32(tlvs + 0x08u) : 0u;
         sm8845_usbcon_printf("[wifi] WMI ROAM_EVENT (0xb001) vdev=%u reason=%u state=%u\r\n",
                              vdevId, reason, gWifi.staState);
+        if (vdevId == 0u) gWifi.staTraffic.noteRoam(reason);
         if (gWifi.staState == OPD_STA_UP && vdevId == 0u && roamMayBeLinkLoss(reason)) gWifi.linkCheck.start(wifiNowMs());
     } else if (evtId == kWmiEvtVdevStartResp) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
@@ -3211,7 +3214,10 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
     gWifi.dpTcl0.hp = nextHp;
     srngWriteDoorbell(gWifi.dpTcl0, gWifi.dpTcl0.hp);
     gWifi.dpTxOk++;
-    if (!isEapol) gWifi.en0LastDataMs = wifiNowMs();
+    if (!isEapol) {
+        gWifi.en0LastDataMs = wifiNowMs();
+        gWifi.staTraffic.noteTx(frame);
+    }
     if (isEapol) gWifi.eapolTxCount++;
     IOLockUnlock(gWifi.txLock);
     return 0;
@@ -3489,6 +3495,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
     if (tlv.msduDone && !tlv.hasErr && tlv.msduLen >= 14u && (tlv.ethOffset + tlv.msduLen) <= kDpBufStride) {
         const uint8_t *eth = buf + tlv.ethOffset;
         uint32_t ethLen = tlv.msduLen;
+        if (memcmp(eth + 6u, gWifi.macAddr, 6u) != 0) gWifi.staTraffic.noteRx(eth, wifiNowMs());
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) == 0) {
             // Drop AP-echoed self-broadcast/multicast frames (standard IEEE 802.11 STA filter)
         } else if (opd2515_wpa2::isEapSupplicantFrame(eth, ethLen) && gWifi.connEnterprise) {
@@ -3743,6 +3750,7 @@ bool wifiSetStaKeepalive(uint32_t intervalSec) {
 
 __attribute__((noinline))
 void wifiApplyPostConnectParams() {
+    gWifi.staTraffic.linkUp();
     uint8_t wmmBuf[124];
     uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);
     bool wmmOk = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
@@ -7090,6 +7098,16 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.staState = OPD_STA_OFF;
 }
 
+// Station frames that the hardware has not reported as finished.
+__attribute__((noinline))
+static uint32_t wifiStaTxPending() {
+    wifiEnsureLocks();
+    IOLockLock(gWifi.txLock);
+    const uint32_t n = gWifi.txSlots.staBusy();
+    IOLockUnlock(gWifi.txLock);
+    return n;
+}
+
 extern "C" __attribute__((noinline))
 void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
     if (!buf || bufCap < 16u) return;
@@ -7134,6 +7152,15 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
         gWifi.vdevStopTimeoutCnt, gWifi.peerDelTimeoutCnt, gWifi.scanStopSentCnt,
         gWifi.mgmtOffChanBleed);
     if (off < 0 || static_cast<uint32_t>(off) >= bufCap) return;
+
+    // rx: ms since the last unicast frame, -1 for none; tx: unicast frames sent since; pend: not reported as finished.
+    // dis, roam: how many since boot, and the last reason.
+    const StaTraffic &t = gWifi.staTraffic;
+    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u",
+                            static_cast<long long>(t.rxAge(wifiNowMs())), t.sentSinceRx(), wifiStaTxPending(),
+                            t.disconnects, t.disconnectReason, t.roams, t.roamReason);
+    if (tn < 0 || static_cast<uint32_t>(tn) >= bufCap - static_cast<uint32_t>(off)) return;
+    off += tn;
 
     uint32_t total = gWifi.diagRing.nextSeq;
     uint32_t show = total < 4u ? total : 4u;
@@ -7694,6 +7721,15 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
     return false;
 }
 
+__attribute__((noinline))
+static void wifiPrintStaTraffic() {
+    const StaTraffic &t = gWifi.staTraffic;
+    sm8845_usbcon_printf("[wifi] en0 unicast: last rx %lld ms ago (-1: none since link up), sent since=%u, tx unfinished=%u, total rx=%u tx=%u | "
+                         "disconnect frames=%u (last reason %u) roam events=%u (last reason %u)\r\n",
+                         static_cast<long long>(t.rxAge(wifiNowMs())), t.sentSinceRx(), wifiStaTxPending(), t.received(), t.sent(),
+                         t.disconnects, t.disconnectReason, t.roams, t.roamReason);
+}
+
 extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (!subcmd || !subcmd[0]) return;
     sm8845_usbcon_printf("\r\n[wifi] cmd: '%s'\r\n", subcmd);
@@ -7716,8 +7752,9 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              static_cast<uint32_t>(gWifi.dpTxComp) - gWifi.txRelHist[0],
                              (unsigned long long)gWifi.dpRxOk, gWifi.eapolRxCount, gWifi.eapolTxCount,
                              gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject);
+        wifiPrintStaTraffic();
         wifiDumpEventStats();
-        static char sDiagBuf[512];
+        static char sDiagBuf[768];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));
         sm8845_usbcon_printf("[wifi] diag: %s\r\n", sDiagBuf);
         return;
