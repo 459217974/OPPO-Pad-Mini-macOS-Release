@@ -224,11 +224,11 @@ struct OPDUpdateView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(updateStore.phase.isBusy || updateStore.service.isMissing)
-                        } else if case .rebootToTryCanary = snap.primaryAction {
+                        } else if case .rebootToTryCanary(let rel) = snap.primaryAction {
                             Button {
-                                updateStore.rebootNow()
+                                confirmAndReboot(release: rel)
                             } label: {
-                                Label("立即重启试飞新版本", systemImage: "restart.circle.fill")
+                                Label("重启试飞新版本…", systemImage: "restart.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
                         } else if case .upToDate = updateStore.phase {
@@ -452,14 +452,27 @@ struct OPDUpdateView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("立即重启") {
-                    updateStore.rebootNow()
+                Button("立即重启…") {
+                    confirmAndReboot(release: rel)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(updateStore.phase.isBusy)
             }
             .padding(4)
         }
+    }
+
+    private func confirmAndReboot(release: String) {
+        let prompt = OPDUpdateUIStateMachine.rebootPrompt(release: release)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = prompt.title
+        alert.informativeText = prompt.detail
+        alert.addButton(withTitle: "重启")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        updateStore.rebootNow()
     }
 
     private func actionBadge(_ action: String) -> String {

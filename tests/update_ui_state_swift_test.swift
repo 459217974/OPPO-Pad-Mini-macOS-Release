@@ -191,6 +191,12 @@ private func testUpdateServiceInstall() {
     expect(OPDUpdateUIStateMachine.progressTitle(stage: "daemon-install").contains("安装"), "installing is not called upgrading")
 }
 
+private func testRebootPrompt() {
+    let prompt = OPDUpdateUIStateMachine.rebootPrompt(release: "v0.5.3")
+    expect(prompt.title.hasSuffix("？") && prompt.detail.contains("没有保存的内容会丢失"), "asks and warns about unsaved work")
+    expect(prompt.detail.contains("v0.5.3"), "names the version that starts next")
+}
+
 @main
 struct UpdateUIStateSwiftTestMain {
     static func main() {
@@ -199,6 +205,7 @@ struct UpdateUIStateSwiftTestMain {
         testLocalDropFilteringAndFormatting()
         testNothingPublishedYet()
         testUpdateServiceInstall()
-        print("PASS: update_ui_state_swift_test (5/5 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet, service install 100% GREEN)")
+        testRebootPrompt()
+        print("PASS: update_ui_state_swift_test (6/6 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet, service install, reboot prompt 100% GREEN)")
     }
 }

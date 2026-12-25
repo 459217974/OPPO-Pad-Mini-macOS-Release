@@ -153,6 +153,11 @@ public enum OPDUpdateUIStateMachine {
         }
     }
 
+    public static func rebootPrompt(release: String?) -> (title: String, detail: String) {
+        let next = release.map { "重启后会试用新版本 \($0)；启动不正常时自动回到稳定版。" } ?? ""
+        return ("现在重启平板？", "平板会立刻重启，不会提醒各个应用保存，没有保存的内容会丢失。请先保存。\(next)")
+    }
+
     public static func releaseTitle(_ res: OPDCheckResult) -> String {
         if res.source != "github_releases" { return "本地离线包：\(res.manifest.release)" }
         return res.updateAvailable ? "发现版本：\(res.manifest.release)" : "最新发布：\(res.manifest.release)"
