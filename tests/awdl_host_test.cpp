@@ -3010,6 +3010,7 @@ void test_rx_meter() {
     note(5u, 0u, 0u, 10, 104800u);      // the late one did not move the count
     note(900u, 0u, 5u, 10, 104900u);    // another TID counts on its own
     assert(m.frames == 8u && m.retry == 3u && m.pm == 1u && m.dup == 1u && m.old == 1u && m.gaps == 1u && m.missing == 3u);
+    assert(m.headTid[0] == 7u && m.headTid[5] == 1u && m.headAmpdu[0] == 2u && m.tidDiffers == 1u);
     assert(m.described == 3u && m.ampdu == 2u && m.retryDiffers == 1u && m.tid[0] == 2u && m.tid[6] == 1u);
     assert(m.slotFrames[2] == 2u && m.slotFrames[10] == 5u && m.slotBytes[2] == 3092u && m.noSlot == 1u);
     assert(m.gap[0] == 5u && m.gap[2] == 1u && m.gap[7] == 1u);
@@ -3038,6 +3039,54 @@ void test_rx_meter() {
     d[2] = 0x200u;
     ri = opd2515_dp::decodeReoDestDesc(d);
     assert(!ri.ampdu && ri.mpduRetry && ri.tid == 0u);
+}
+
+void test_rx_format() {
+    // Second word of the pair at 0x28 and first of the one behind it: 11ac, MCS 7, 80 MHz, two streams.
+    uint8_t buf[128] = {};
+    wrLe32(buf + 0x30u, 0x03000000u | 2u << 18 | 7u << 14 | 1u << 12 | 3u << 8 | 0x55u);
+    const auto t = opd2515_dp::decodeRxPktTlvs(buf);
+    assert(t.phy == 3u && t.mcs == 7u && t.bw == 2u && t.nss == 2u);
+    uint32_t d[8] = {};
+    d[2] = 0x20000000u | 0x400u;
+    opd2515_dp::RxFormatMeter m{};
+    m.note(t, opd2515_dp::decodeReoDestDesc(d));
+    d[2] = 0u;
+    m.note(opd2515_dp::RxPktTlvInfo{}, opd2515_dp::decodeReoDestDesc(d));
+    assert(m.frames == 2u && m.ampdu == 1u && m.tid[2] == 1u && m.tid[0] == 1u && m.tidAmpdu[2] == 1u && m.tidAmpdu[0] == 0u);
+    assert(m.phy[3] == 1u && m.phy[0] == 1u && m.mcs[7] == 1u && m.bw[2] == 1u && m.nss[2] == 1u && m.nss[0] == 1u);
+}
+
+void test_mif_store() {
+    static AwdlMifStore s;
+    static uint8_t body[1400];
+    uint8_t *t = body + kAwdlAfHdrLen;
+    t[0] = 0x07u; t[1] = 2u; t[3] = 0xaau; t[4] = 0xbbu; // two bytes
+    t[5] = 0x15u;                                         // empty
+    t[8] = 0x11u; t[9] = 40u; t[11] = 191u;               // in two lines
+    struct { uint32_t type, len, at, n; uint8_t first; } got[64];
+    uint32_t lines = 0u, bytes = 0u;
+    const auto line = [&](uint32_t type, uint32_t len, uint32_t at, const uint8_t *b, uint32_t n) {
+        assert(lines < 64u && n <= AwdlMifStore::kLine);
+        got[lines++] = { type, len, at, n, n ? b[0] : uint8_t{0} };
+        bytes += n;
+    };
+    s.keep(3u, kPhaseA, body, kAwdlAfHdrLen + 51u);
+    assert(!s.take(2u, kPhaseA, 1u) && !s.take(3u, kPhaseB, 1u) && !s.take(kAwdlMaxPeers, kPhaseA, 1u));
+    const auto *m = s.take(3u, kPhaseA, 1u);
+    assert(m && !s.take(3u, kPhaseA, AwdlMifStore::kGapMs));
+    AwdlMifStore::each(*m, line);
+    assert(lines == 4u && got[0].type == 7u && got[0].n == 2u && got[0].first == 0xaau && got[1].type == 0x15u && got[1].n == 0u);
+    assert(got[2].n == 32u && got[2].first == 191u && got[3].at == 32u && got[3].n == 8u && got[3].len == 40u);
+    // A length beyond the end, and a frame longer than the store, are cut.
+    t[9] = 0xffu; t[10] = 0xffu;
+    lines = bytes = 0u;
+    s.keep(3u, kPhaseA, body, sizeof(body));
+    AwdlMifStore::each(s.mifs[3], line);
+    assert(s.mifs[3].len == sizeof(body) && bytes == 2u + AwdlMifStore::kBytes - kAwdlAfHdrLen - 11u);
+    uint32_t n = 1u;
+    for (uint64_t ms = 1000u; s.take(3u, kPhaseA, ms); ms += 1000u) ++n;
+    assert(n == AwdlMifStore::kMaxDumps);
 }
 
 void test_addba_resend() {
@@ -3163,6 +3212,8 @@ int main() {
     test_auto_rate();
     test_auto_transfer();
     test_rx_meter();
+    test_rx_format();
+    test_mif_store();
     test_addba_resend();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;

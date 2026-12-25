@@ -531,6 +531,10 @@ struct RxPktTlvInfo {
     bool     msduDone;
     bool     decryptedOk;
     bool     hasErr;
+    uint8_t  phy;        // 0 = 11a, 1 = 11b, 2 = 11n, 3 = 11ac, 4 = 11ax, 6 = 11be
+    uint8_t  mcs;
+    uint8_t  bw;         // 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz
+    uint8_t  nss;        // spatial streams
 };
 
 // rx_pkt_tlvs (120B at RX DMA buffer start) verified from hal_rx_*_be @ 0x4331e4..0x433f84
@@ -543,6 +547,7 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     uint32_t w10 = rd32(rxBuf + 0x10u);
     uint32_t w28 = rd32(rxBuf + 0x28u);
     uint32_t w2c = rd32(rxBuf + 0x2cu);
+    uint32_t w30 = rd32(rxBuf + 0x30u);
     uint32_t w38 = rd32(rxBuf + 0x38u);
     uint32_t w3c = rd32(rxBuf + 0x3cu);
 
@@ -555,8 +560,35 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     t.decryptedOk = (w3c & 0x00001c00u) == 0u;
     // Check mpdu_len_err(27), mic_err(28), decrypt_err(29), fcs_err(31)
     t.hasErr      = (w38 & 0xb8000000u) != 0u;
+    // RX_MSDU_END_INFO12_* in ath12k wifi7/hal_rx_desc.h. Bit k of kHalRxMsduEndWmaskBe selects the 8 bytes k-1 of
+    // rx_msdu_end, so info12 follows info10 (0x28) and info11 (0x2c).
+    t.phy         = static_cast<uint8_t>((w30 >> 8) & 0xfu);
+    t.mcs         = static_cast<uint8_t>((w30 >> 14) & 0xfu);
+    t.bw          = static_cast<uint8_t>((w30 >> 18) & 0x7u);
+    t.nss         = static_cast<uint8_t>(__builtin_popcount((w30 >> 24) & 0x7fu));
     return t;
 }
+
+// How unicast frames of one interface arrived, by the descriptors alone. en0 and awdl0 have one each: the access point of en0
+// sends A-MPDUs, so its counts show whether the A-MPDU and TID fields are read right.
+struct RxFormatMeter {
+    uint32_t frames = 0u, ampdu = 0u;
+    uint32_t tid[16] = {}, tidAmpdu[16] = {};
+    uint32_t phy[8] = {}, mcs[16] = {}, bw[4] = {}, nss[3] = {}; // nss: 0 is any other number than one or two
+
+    void note(const RxPktTlvInfo &t, const ReoDestInfo &d) {
+        frames++;
+        tid[d.tid & 15u]++;
+        if (d.ampdu) {
+            ampdu++;
+            tidAmpdu[d.tid & 15u]++;
+        }
+        phy[t.phy & 7u]++;
+        mcs[t.mcs & 15u]++;
+        bw[t.bw & 3u]++;
+        nss[t.nss <= 2u ? t.nss : 0u]++;
+    }
+};
 
 // WBM Idle Link scatter entry (8B, hal_set_link_desc_addr_be @ 0x421b8c)
 inline void encodeWbmLinkDescEntry(uint32_t desc[2], uint64_t linkDescIova, uint32_t cookie) {

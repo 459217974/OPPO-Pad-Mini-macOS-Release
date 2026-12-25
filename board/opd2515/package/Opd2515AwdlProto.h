@@ -3015,7 +3015,10 @@ struct AwdlRxMeter {
     uint32_t described = 0u; // frames whose descriptor is known; the next three are among them
     uint32_t ampdu = 0u;    // part of an A-MPDU
     uint32_t retryDiffers = 0u; // descriptor and header disagree about the retry bit; not 0 means the wrong bits are read
-    uint32_t tid[16] = {};
+    uint32_t tid[16] = {};      // by the descriptor
+    uint32_t headTid[17] = {};  // by the QoS control field of the header; 16: none
+    uint32_t headAmpdu[17] = {}; // of those the ones in an A-MPDU
+    uint32_t tidDiffers = 0u;   // descriptor and header disagree about the TID
     uint32_t slotFrames[16] = {}; // by the slot of the sender's channel sequence at the time of handling
     uint64_t slotBytes[16] = {};
     uint32_t noSlot = 0u;
@@ -3042,7 +3045,11 @@ struct AwdlRxMeter {
         frames++;
         if (again) retry++;
         if ((raw[1] & 0x10u) != 0u) pm++;
+        const uint8_t qosTid = (raw[0] & 0x80u) != 0u ? raw[24] & 0x0fu : 16u;
+        headTid[qosTid]++;
         if (d.known) {
+            if (d.ampdu) headAmpdu[qosTid]++;
+            if (qosTid < 16u && qosTid != (d.tid & 15u)) tidDiffers++;
             described++;
             if (d.ampdu) ampdu++;
             if (d.retry != again) retryDiffers++;
@@ -3057,7 +3064,6 @@ struct AwdlRxMeter {
         if (lastUs != 0u) gap[AwdlUniMeter::bucket(nowUs > lastUs ? nowUs - lastUs : 0u, 1000u)]++;
         lastUs = nowUs;
 
-        const uint8_t qosTid = (raw[0] & 0x80u) != 0u ? raw[24] & 0x0fu : 16u;
         const uint16_t seq = static_cast<uint16_t>(rdLe16(raw + 22u) >> 4);
         Stream *s = nullptr, *oldest = &streams[0];
         for (Stream &it : streams) {
@@ -3085,6 +3091,56 @@ struct AwdlRxMeter {
             missing += step - 1u;
         }
         s->seq = seq;
+    }
+};
+
+// The last MIF of each device in the peer table as it arrived, for `s6 wifi awdl mif`.
+struct AwdlMifStore {
+    static constexpr uint32_t kBytes = 1024u, kMaxDumps = 40u, kLine = 32u;
+    static constexpr uint32_t kGapMs = 500u;
+    struct Mif {
+        uint8_t  mac[6] = {};
+        uint16_t len = 0u;  // as it arrived; more than kBytes are cut
+        uint8_t  body[kBytes] = {};
+    };
+    Mif      mifs[kAwdlMaxPeers] = {};
+    uint32_t dumps = 0u;
+    uint64_t dumpMs = 0u;
+
+    void keep(uint32_t i, const uint8_t mac[6], const uint8_t *body, uint32_t len) {
+        if (i >= kAwdlMaxPeers) return;
+        Mif &m = mifs[i];
+        memcpy(m.mac, mac, 6u);
+        m.len = static_cast<uint16_t>(len < 0xffffu ? len : 0xffffu);
+        memcpy(m.body, body, len < kBytes ? len : kBytes);
+    }
+
+    // The MIF to print of device `i`, whose address is `mac`, or nullptr: none there, too many printed, or too soon.
+    const Mif *take(uint32_t i, const uint8_t mac[6], uint64_t nowMs) {
+        if (i >= kAwdlMaxPeers || mifs[i].len == 0u || memcmp(mifs[i].mac, mac, 6u) != 0) return nullptr;
+        if (dumps >= kMaxDumps || (dumps != 0u && nowMs < dumpMs + kGapMs)) return nullptr;
+        dumps++;
+        dumpMs = nowMs;
+        return &mifs[i];
+    }
+
+    // Calls line(type, length, at, bytes, count) for every TLV in pieces of at most kLine bytes, once for an empty one. A TLV
+    // that is longer than what is there is cut.
+    template <typename Line>
+    static void each(const Mif &m, Line line) {
+        const uint32_t end = m.len < kBytes ? m.len : kBytes;
+        for (uint32_t pos = kAwdlAfHdrLen; pos + 3u <= end;) {
+            const uint32_t len = rdLe16(m.body + pos + 1u), type = m.body[pos];
+            pos += 3u;
+            const uint32_t have = len < end - pos ? len : end - pos;
+            uint32_t at = 0u;
+            do {
+                const uint32_t n = have - at < kLine ? have - at : kLine;
+                line(type, len, at, m.body + pos + at, n);
+                at += n;
+            } while (at < have);
+            pos += have;
+        }
     }
 };
 
