@@ -1285,6 +1285,13 @@ static void testThermalReport() {
     assert(r.step(0u, ms + 300u) == 2u && r.step(0u, ms + 15299u) == 2u && r.step(0u, ms + 15300u) == 0u);
 }
 
+static void testGovEarly() {
+    // Off without the boot argument, and for a time at which everything starts anyway.
+    assert(govEarlyMs(0u) == 0u && govEarlyMs(kGovStartMs) == 0u && govEarlyMs(0xffffffffu) == 0u);
+    assert(govEarlyMs(1u) == 6000u && govEarlyMs(5999u) == 6000u && govEarlyMs(6000u) == 6000u);
+    assert(govEarlyMs(20000u) == 20000u && kGovStartMs - govEarlyMs(74999u) == 1u);
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
@@ -1312,6 +1319,7 @@ int main() {
     testWave4BBgCapPolicy();
     testLowPowerMode();
     testThermalReport();
+    testGovEarly();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

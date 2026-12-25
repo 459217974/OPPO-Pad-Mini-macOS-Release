@@ -3140,9 +3140,50 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
 // Stage 7D.4: Optional Release/Auto boot-arg (`opd-stage7=1|2` or `opd-release=1`).
 // Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
 static uint32_t gStage7BootLevel = 0u;
+// The clock that a core of this cluster runs at, counted with its own instructions.
+__attribute__((noinline))
+static uint32_t bootClockMhz(uint32_t dom) {
+    processor_t p = cpu_to_processor(dom == 1u ? 6 : 1);
+    if (p == OPD_PROCESSOR_NULL) return 0u;
+    thread_bind(p);
+    thread_block(THREAD_CONTINUE_NULL);
+    const uint32_t mhz = measureClockHereMhz(10u);
+    thread_bind(OPD_PROCESSOR_NULL);
+    thread_block(THREAD_CONTINUE_NULL);
+    return mhz;
+}
+
+// Clock scaling and the thermal limits run in one thread, so neither can start without the other.
+__attribute__((noinline))
+static void govStartEarly(uint32_t afterMs) {
+    const uint32_t before[kScmiMaxDomains] = { bootClockMhz(0u), bootClockMhz(1u) };
+    __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+    const bool ok = ensureGovThreadStarted();
+    if (!ok) {
+        // The start with the rest asks the firmware again.
+        __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.thermGovOn, 0u, __ATOMIC_RELEASE);
+        if (gScmi.lock) {
+            IOLockLock(gScmi.lock);
+            if (!gScmi.ok) gScmi.probed = false;
+            IOLockUnlock(gScmi.lock);
+        }
+    }
+    sm8845_usbcon_printf("\r\n[s7] early gov %s at %u ms, clocks before %u/%u MHz\r\n", ok ? "on" : "FAILED", afterMs, before[0],
+                         before[1]);
+}
+
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
-    IOSleep(75000);
+    uint32_t early = 0u;
+    (void)PE_parse_boot_argn("opd-gov-early", &early, sizeof(early));
+    early = govEarlyMs(early);
+    if (early != 0u) {
+        IOSleep(early);
+        govStartEarly(early);
+    }
+    // The rest waits so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
+    IOSleep(kGovStartMs - early);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);

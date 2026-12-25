@@ -708,6 +708,15 @@ struct CpuGovConfig {
     uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
 };
 
+// `opd-gov-early`: when the CPU governor and the thermal limits start, in ms after the driver. The rest of `opd-stage7`
+// always starts at kGovStartMs. 0 = together with the rest, 1 = at 6 s, when the drivers have settled; other values are ms.
+constexpr uint32_t kGovStartMs = 75000u;
+constexpr uint32_t kGovEarlyMs = 6000u;
+inline uint32_t govEarlyMs(uint32_t arg) {
+    if (arg == 0u || arg >= kGovStartMs) return 0u;
+    return arg < kGovEarlyMs ? kGovEarlyMs : arg;
+}
+
 // A locked display must not boost for compositor swaps. Keep enough headroom
 // for audio, networking and wake, and respect lower thermal ceilings.
 inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
