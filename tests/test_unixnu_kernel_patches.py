@@ -1393,6 +1393,15 @@ int main(void) {
 }
 """)
 
+    def test_late_power_clients_are_named_on_the_console(self) -> None:
+        hunks = _patch_hunks("0063-opd2515-sleep-late-clients.patch")
+        added = [line for before, after in hunks for line in after.splitlines() if line not in before.splitlines()]
+        self.assertEqual(sum("sm8845_usbcon_printf(\"" in line for line in added), 2)
+        joined = "\n".join(after for _, after in hunks)
+        # Each line follows the kernel's own report of the same timeout; the second one is the root domain branch.
+        self.assertRegex(joined, r'PM_ERROR\("PM notification timeout \(pid %d, %s\)\\n", pid, name\);\n\s+sm8845_usbcon_printf\([^;]*pid, name\);')
+        self.assertRegex(joined, r"getNotificationClientName\(object\)\);\n\s+sm8845_usbcon_printf\([^;]*getNotificationClientName\(object\)\);\n\s+} else {")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

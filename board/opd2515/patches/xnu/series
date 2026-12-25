@@ -54,3 +54,4 @@
 0060-opd2515-idle-failures-in-a-row.patch
 0061-opd2515-compressor-reserve-2mb.patch
 0062-opd2515-work-interval-thread-group.patch
+0063-opd2515-sleep-late-clients.patch
