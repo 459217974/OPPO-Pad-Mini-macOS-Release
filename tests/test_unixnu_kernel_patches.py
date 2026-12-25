@@ -1352,6 +1352,20 @@ int main(void) {
 }
 """)
 
+    def test_compressor_reserve_in_bytes(self) -> None:
+        hunks = _patch_hunks("0061-opd2515-compressor-reserve-2mb.patch")
+        joined = "".join(after for _, after in hunks)
+        m = re.search(r"#else.*\n#define COMPRESSOR_FREE_RESERVED_LIMIT\s+(\d+)", joined)
+        self.assertIsNotNone(m)
+        assert m is not None
+        limit = int(m.group(1))
+        self.assertEqual(limit * 4096, 128 * 16384)  # an Apple Silicon Mac: 128 pages of 16 KB
+        margin = re.search(r"vm_page_free_count < \(vm_page_free_reserved - (\d+)\)", joined)
+        self.assertIsNotNone(margin)
+        assert margin is not None
+        # vm_pageout() makes the reserve at least 6 * 128 + 8 cores plus the limit. Swapping must not start later than with 128 pages.
+        self.assertGreaterEqual(776 + limit - int(margin.group(1)), 776 + 128 - 2 * 128)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
