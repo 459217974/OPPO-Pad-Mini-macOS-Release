@@ -457,22 +457,62 @@ enum OPDDisplayScale {
 
 // MARK: - 4. Power & System
 
+/// macOS keeps the login password for this, so turning it on happens in System Settings, where the user enters it.
 @available(macOS 26.0, *)
 private struct OPDAutoLoginRow: View {
     @ObservedObject var unlockStore: OPDUnlockSettingsStore
-
-    private var state: String {
-        if !unlockStore.daemonReachable { return "后台服务未连接" }
-        return unlockStore.autoLoginEnabled ? "已开启" : "未开启"
-    }
+    @State private var asksToTurnOff = false
+    @State private var openedSettings = false
 
     var body: some View {
-        HStack {
-            Text("冷开机自动登录（opd-unlockd）")
-            Spacer()
-            Text(state)
-                .foregroundStyle(unlockStore.daemonReachable && unlockStore.autoLoginEnabled ? .green : .secondary)
+        Toggle("开机自动登录", isOn: Binding(
+            get: { unlockStore.autoLogin == .on },
+            set: { wantOn in
+                if wantOn {
+                    openSystemSettings()
+                } else {
+                    asksToTurnOff = true
+                }
+            }
+        ))
+        .disabled(unlockStore.autoLogin == .unknown || unlockStore.busy)
+        .confirmationDialog("关闭开机自动登录？", isPresented: $asksToTurnOff) {
+            Button("关闭") {
+                openedSettings = false
+                unlockStore.turnOffAutoLogin()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("下次开机要输入登录密码。请先确认你记得这个密码。")
         }
+
+        Text(opdAutoLoginText(unlockStore.autoLogin))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        if openedSettings && unlockStore.autoLogin == .off {
+            HStack {
+                Text("在「系统设置」里设置好以后回到这里，开关会变成打开。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("打开用户与群组设置…") { openSystemSettings() }
+            }
+        }
+        if !unlockStore.autoLoginError.isEmpty {
+            Text(unlockStore.autoLoginError)
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+    }
+
+    private func openSystemSettings() {
+        unlockStore.autoLoginError = ""
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension"),
+              NSWorkspace.shared.open(url) else {
+            unlockStore.autoLoginError = "没能打开系统设置，请手动打开「系统设置」里的「用户与群组」。"
+            return
+        }
+        openedSettings = true
     }
 }
 
@@ -620,11 +660,8 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
-            Section("触控解锁与冷启自动登录") {
+            Section("触控解锁与自动登录") {
                 OPDAutoLoginRow(unlockStore: store.unlockStore)
-                Text("自动登录可以在「系统设置 → 用户与群组」里修改。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
                 OPDUnlockControlCard(
                     unlockStore: store.unlockStore,

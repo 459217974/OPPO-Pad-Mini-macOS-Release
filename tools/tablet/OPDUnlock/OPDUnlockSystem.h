@@ -56,6 +56,8 @@ static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlo
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
 static constexpr const char *kAutoLoginAddonUser  = "/Library/Application Support/UniXNU/AutoLogin/user";
+static constexpr const char *kAutoLoginAddonJob   = "/Library/LaunchDaemons/org.unixnu.autologin.plist";
+static constexpr const char *kDisabledJobsPath    = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle";
 // The copy that came with opd-unlockd. macOS does not look here, so an optional plugin that is not wanted stays inert.
 static constexpr const char *kPackagedPlugin      = "/Library/Application Support/org.unixnu.OPDUnlock/plugin/OPDUnlockPlugin.bundle";
@@ -853,6 +855,53 @@ inline bool restoreLoginRights(std::string &err, const RightsAccess &access = {}
 inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
     if (!restoreLoginRights(errMsg)) return false;
     if (reenableAutoLogin) setAutoLogin(true, "macos");
+    return true;
+}
+
+// The UniXNU AutoLogin addon is a launchd job that the kernel puts on the Data volume at every boot. Unless it is disabled
+// in launchd it sets autoLoginUser and fills in a missing /etc/kcpassword, so automatic login is on at the next boot
+// whatever is stored now.
+inline bool isAutoLoginAddonActive(const char *userPath = kAutoLoginAddonUser,
+                                   const char *jobPath = kAutoLoginAddonJob,
+                                   const char *disabledPath = kDisabledJobsPath) {
+    if (access(userPath, F_OK) != 0 || access(jobPath, F_OK) != 0) return false;
+    @autoreleasepool {
+        id off = [NSDictionary dictionaryWithContentsOfFile:@(disabledPath)][@"org.unixnu.autologin"];
+        return !([off isKindOfClass:[NSNumber class]] && [off boolValue]);
+    }
+}
+
+inline bool isAutoLoginOnAtNextBoot() { return isAutoLoginEnabled() || isAutoLoginAddonActive(); }
+
+inline bool setAutoLoginAddonEnabled(bool on) {
+    if (!runTask(@"/bin/launchctl", @[on ? @"enable" : @"disable", @"system/org.unixnu.autologin"], nil, nil)) return false;
+    // launchd writes its list of disabled jobs on its own.
+    for (int i = 0; i < 20 && access(kAutoLoginAddonJob, F_OK) == 0 && isAutoLoginAddonActive() != on; ++i) usleep(50000);
+    return true;
+}
+
+struct AutoLoginAccess {
+    std::function<bool()> addonActive    = [] { return isAutoLoginAddonActive(); };
+    std::function<bool()> disableAddon   = [] { return setAutoLoginAddonEnabled(false); };
+    std::function<bool()> clearUser      = [] { return setAutoLogin(false); };
+    std::function<bool()> removePassword = [] { return unlink(kKcPasswordPath) == 0 || errno == ENOENT; };
+};
+
+// Turns automatic login off for good, like System Settings does, and keeps the addon from turning it on again. The addon
+// goes first: a missing password file is what it fills in.
+inline bool turnOffAutoLogin(std::string &err, const AutoLoginAccess &access = {}) {
+    if (access.addonActive() && !access.disableAddon()) {
+        err = "autologin_addon: launchctl disable org.unixnu.autologin failed";
+        return false;
+    }
+    if (!access.clearUser()) {
+        err = "autologin_user: autoLoginUser is still set";
+        return false;
+    }
+    if (!access.removePassword()) {
+        err = "autologin_password: /etc/kcpassword could not be removed";
+        return false;
+    }
     return true;
 }
 

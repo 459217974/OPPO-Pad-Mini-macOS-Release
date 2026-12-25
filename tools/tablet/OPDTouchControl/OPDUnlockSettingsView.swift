@@ -173,7 +173,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var daemonReachable: Bool = false
     @Published var page: OPDTouchUnlockPage = .notInstalled(canInstall: false)
     @Published var authdbEnabled: Bool = false
-    @Published var autoLoginEnabled: Bool = false
+    @Published var autoLogin: OPDAutoLoginState = .unknown
+    @Published var autoLoginError: String = ""
     @Published var username: String = NSUserName()
     @Published var pinEnabled: Bool = false
     @Published var pinLength: Int = 4
@@ -200,12 +201,13 @@ final class OPDUnlockSettingsStore: ObservableObject {
     private func apply(_ resp: [String: Any]?) {
         guard let resp, (resp["ok"] as? Bool) == true else {
             daemonReachable = false
+            autoLogin = .unknown
             return
         }
         daemonReachable = true
         page = opdTouchUnlockPage(status: resp)
         authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
-        autoLoginEnabled = (resp["autoLoginEnabled"] as? Bool) ?? false
+        autoLogin = opdAutoLoginState(status: resp)
         username = opdUnlockAccount(
             reported: resp["username"] as? String,
             vaultPresent: (resp["vaultPresent"] as? Bool) ?? false,
@@ -301,6 +303,23 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 } else {
                     self.feedbackIsError = true
                     self.feedbackText = "停用失败：\(Self.errorText(resp))"
+                }
+            }
+        }
+    }
+
+    func turnOffAutoLogin() {
+        busy = true
+        autoLoginError = ""
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(["cmd": "turn_off_autologin"], timeout: 15)
+            await MainActor.run {
+                self.busy = false
+                if (resp?["ok"] as? Bool) == true {
+                    self.apply(resp)
+                } else {
+                    self.autoLoginError = "关闭失败：\(Self.errorText(resp))"
+                    self.refresh()
                 }
             }
         }

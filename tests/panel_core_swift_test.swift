@@ -87,6 +87,14 @@ struct PanelCoreSwiftTest {
         check(!opdTouchUnlockInstalled(status: nil), "no service")
         check(!opdTouchUnlockInstalled(status: ["ok": true, "pluginInstalled": false]), "service without the plugin")
 
+        check(opdAutoLoginState(status: nil) == .unknown && opdAutoLoginState(status: ["ok": false]) == .unknown, "no answer")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": false, "autoLoginNextBoot": true]) == .on,
+              "off now, but turned on again at the next boot")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": false, "autoLoginNextBoot": false]) == .off, "off")
+        check(opdAutoLoginState(status: ["ok": true, "autoLoginEnabled": true]) == .on, "an older service")
+        check(opdAutoLoginText(.on).contains("不用密码"), "says that the tablet starts without a password")
+        check(opdUnlockErrorText(error: "turn_off_autologin_failed", detail: "autologin_addon: x").contains("任务"), "why it stays on")
+
         check(opdPasswordSyncHint(pin: false, pattern: false) == nil, "only the password is asked for")
         for pin in [true, false] {
             let hint = opdPasswordSyncHint(pin: pin, pattern: true) ?? ""

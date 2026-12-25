@@ -94,6 +94,31 @@ func opdUnlockAccount(reported: String?, vaultPresent: Bool, exists: (String) ->
     return reported
 }
 
+enum OPDAutoLoginState: Equatable, Sendable {
+    case unknown
+    case off
+    case on
+}
+
+/// `status` is an answer of opd-unlockd, nil when it gave none. The build can carry a job that turns automatic login on at
+/// every boot, so what counts is the next boot, not what macOS has stored right now.
+func opdAutoLoginState(status: [String: Any]?) -> OPDAutoLoginState {
+    guard let status, status["ok"] as? Bool == true,
+          let on = (status["autoLoginNextBoot"] as? Bool) ?? (status["autoLoginEnabled"] as? Bool) else { return .unknown }
+    return on ? .on : .off
+}
+
+func opdAutoLoginText(_ state: OPDAutoLoginState) -> String {
+    switch state {
+    case .unknown:
+        return "没有连上后台服务 opd-unlockd，不知道现在是否开启。请安装 OPDUnlock 组件。"
+    case .off:
+        return "开机后要输入登录密码。打开开关会进入「系统设置」，在「自动以此身份登录」里选择账户并输入密码；控制中心不读取也不保存这个密码。"
+    case .on:
+        return "开机不用密码，直接进入桌面，拿到平板的人也一样。锁屏后仍然需要解锁。"
+    }
+}
+
 /// What the user has to enter besides the new login password. The stored PIN and pattern open the old password, so each
 /// has to be entered once more to be stored with the new one. nil when neither is in use.
 func opdPasswordSyncHint(pin: Bool, pattern: Bool) -> String? {
@@ -137,6 +162,9 @@ func opdUnlockReasonText(_ detail: String) -> String? {
     case "rights_unreadable": return "读不到系统登录设置，请稍后再试"
     case "rights_write": return "系统没有接受登录设置的更改"
     case "rights_unchanged": return "系统登录设置没有变化"
+    case "autologin_addon": return "系统没有停用开机时的自动登录任务"
+    case "autologin_user": return "系统没有接受设置的更改"
+    case "autologin_password": return "系统保存的自动登录密码没有删掉"
     case "secrets_left": return "保存的 PIN 和手势没有删掉"
     default: return nil
     }
@@ -156,6 +184,7 @@ func opdUnlockErrorText(error: String?, detail: String?) -> String {
     case "wrong_pattern": return "手势不正确，请画现在使用的手势"
     case "vault_user_mismatch": return "PIN 或手势属于另一个账户，请重新设置"
     case "kcpassword_save_failed": return "无法更新自动登录"
+    case "turn_off_autologin_failed": text = "无法关闭自动登录"
     case "unknown_cmd": return "后台服务 opd-unlockd 版本过旧，请更新 OPDUnlock 组件"
     case "enable_authdb_failed": text = "无法修改系统登录设置"
     case "disable_authdb_failed": text = "无法还原系统登录设置"
