@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Real-source Mac host unit tests for the power key's long press (Opd2515ButtonsProto.h).
+// Real-source Mac host unit tests for the power key's long press and the press that ends system sleep (Opd2515ButtonsProto.h).
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -181,9 +181,113 @@ void testClockBackwards() {
     CHECK(r.run(25u) == 1);
 }
 
+// The poll thread's debounce and the panel: a release turns it off or on, the press that ended system sleep only on.
+struct Screen {
+    WakePress wake;
+    KeyLevel  key = KeyLevel::Up;
+    bool      cand = false, stable = false, on = true, woke = false;
+    unsigned  count = 0, releases = 0;
+
+    void run(unsigned polls) {
+        while (polls--) {
+            const bool down = key == KeyLevel::Down; // an unreadable key reads as up
+            if (down == cand) { if (count < 2u) ++count; } else { cand = down; count = 1u; }
+            if (woke) { woke = false; wakePressBegin(wake); }
+            if (count >= 2u && cand != stable) {
+                stable = cand;
+                if (!stable) { ++releases; on = !on || wake.held; }
+            }
+            wakePressStep(wake, key, stable);
+        }
+    }
+    void press(unsigned polls) { key = KeyLevel::Down; run(polls); key = KeyLevel::Up; run(8u); }
+};
+
+void testReleaseAfterWake() {
+    for (unsigned polls : {2u, 8u, 199u, 201u, 4000u}) { // 50 ms to 100 s
+        Screen s;
+        s.key = KeyLevel::Down; // down before the first poll
+        s.woke = true;
+        s.run(polls);
+        s.key = KeyLevel::Up;
+        s.run(8u);
+        CHECK(s.releases == 1u && s.on);
+        s.press(4u); // the next presses are ordinary
+        CHECK(s.releases == 2u && !s.on);
+        s.press(4u);
+        CHECK(s.releases == 3u && s.on);
+    }
+    { // debounced as down since before the sleep
+        Screen s;
+        s.key = KeyLevel::Down;
+        s.run(8u);
+        s.woke = true;
+        s.run(400u);
+        s.key = KeyLevel::Up;
+        s.run(8u);
+        CHECK(s.releases == 1u && s.on);
+    }
+    { // the wake is noted in the poll that sees the release
+        Screen s;
+        s.key = KeyLevel::Down;
+        s.run(8u);
+        s.key = KeyLevel::Up;
+        s.run(1u);
+        s.woke = true;
+        s.run(8u);
+        CHECK(s.releases == 1u && s.on);
+        s.press(4u);
+        CHECK(!s.on);
+    }
+}
+
+// Released before the first poll, or a wake by the cover or the charger: the next press is an ordinary one.
+void testWakeWithoutKey() {
+    Screen s;
+    s.woke = true;
+    s.run(3u);
+    s.press(4u);
+    CHECK(s.releases == 1u && !s.on);
+}
+
+// A wake by the network or an alarm is not noted and leaves the panel dark: the first press lights it, the next does not.
+void testPressAfterDarkWake() {
+    Screen s;
+    s.on = false;
+    s.run(8u);
+    s.press(4u);
+    CHECK(s.on);
+    s.press(4u);
+    CHECK(!s.on);
+}
+
+void testWakePressUnreadableKey() {
+    Screen s;
+    s.key = KeyLevel::Down;
+    s.woke = true;
+    s.run(8u);
+    s.key = KeyLevel::Unknown;
+    s.run(8u);
+    s.key = KeyLevel::Down;
+    s.run(8u);
+    s.key = KeyLevel::Up; // one stray sample
+    s.run(1u);
+    s.key = KeyLevel::Down;
+    s.run(8u);
+    s.key = KeyLevel::Up;
+    s.run(8u);
+    CHECK(s.on);
+    s.press(4u);
+    CHECK(!s.on);
+}
+
 } // namespace
 
 int main() {
+    testReleaseAfterWake();
+    testWakeWithoutKey();
+    testPressAfterDarkWake();
+    testWakePressUnreadableKey();
     testDuration();
     testDisabled();
     testVolumeCombination();
@@ -192,6 +296,6 @@ int main() {
     testDarkPanel();
     testUnreadableKey();
     testClockBackwards();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key)");
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake)");
     return 0;
 }
