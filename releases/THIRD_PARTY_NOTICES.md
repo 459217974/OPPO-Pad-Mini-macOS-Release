@@ -43,8 +43,8 @@ The following upstream components and derived works are licensed under
   - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
   - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
   - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0062-opd2515-work-interval-thread-group.patch`,
+    `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `UfsReset.h`),
     and the idea of `board/opd2515/patches/xnu/0064-opd2515-slide-pages-in-one-read.patch`.
-  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `UfsReset.h`).
 - **UniXNU-xiaomipad8pro** (`https://github.com/lenzhang/UniXNU-xiaomipad8pro`)
   - `Copyright (c) 2026 Leo Zhang.`
   - Portions adapted in: `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `RootRecover.h`).

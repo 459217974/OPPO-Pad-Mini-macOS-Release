@@ -260,7 +260,7 @@ static struct sysctl_oid       gOidGpuShare = {};
 static struct sysctl_oid       gOidGpuFrameFence = {};
 static struct sysctl_oid       gOidGpuShareStatus = {};
 static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
-static struct sysctl_oid       gOidGpuRecover = {}, gOidGpuInject = {}, gOidGpuRecStatus = {}, gOidGpuLazy = {}, gOidVtEncProps = {}, gOidVtSizeChange = {};
+static struct sysctl_oid       gOidVtEncProps = {}, gOidVtSizeChange = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 

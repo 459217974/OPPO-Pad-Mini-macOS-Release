@@ -79,6 +79,7 @@ class Opd2515UsbNet : public IOEthernetController {
     uint32_t               fLastRxLen = 0;
     uint64_t               fLooks     = 0;  // rounds of the receive thread
     uint32_t               fStepMs    = 0;  // its last sleep
+    uint32_t               fEmpty     = 0;  // its rounds in a row without a frame, up to 250
 
     static void rxWorkerEntry(void *arg, wait_result_t) {
         static_cast<Opd2515UsbNet *>(arg)->rxLoop();
@@ -88,8 +89,16 @@ class Opd2515UsbNet : public IOEthernetController {
     void rest(opd2515_usb::NetPace &pace, bool there, bool taken) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-        fStepMs = opd2515_usb::netStepMs(pace, ns / 1000000ULL, there, fRxDelivered + fTxCalls, taken,
-                                         opd2515_lpm_is_sleeping() != 0, opd2515_usbnet_lazy != 0u);
+        const bool sleeping = opd2515_lpm_is_sleeping() != 0;
+        const bool lazy = opd2515_usbnet_lazy != 0u;
+        fStepMs = opd2515_usb::netStepMs(pace, ns / 1000000ULL, there, fRxDelivered + fTxCalls, taken, sleeping, lazy);
+        fEmpty = taken ? 0u : fEmpty < 250u ? fEmpty + 1u : fEmpty;
+        // On a still picture the look falls on the grid of the other pollers. A running transfer is never slowed down,
+        // and the longer step of an absent link stays.
+        if (!sleeping && (there ? fEmpty >= 250u : !lazy)) {
+            const uint32_t gridMs = opd2515_quiet_delay_ms(there ? 1u : 2u);
+            if (gridMs != 0u) fStepMs = gridMs;
+        }
         fLooks++;
         IOSleep(fStepMs);
     }
@@ -99,11 +108,6 @@ class Opd2515UsbNet : public IOEthernetController {
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
                 rest(pace, false, false);
-        uint32_t empty = 0u; // rounds in a row without a frame: a running transfer is never slowed down
-        while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-            if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                const uint32_t gridMs = opd2515_quiet_delay_ms(2u);
-                IOSleep(opd2515_lpm_is_sleeping() ? 250u : gridMs != 0u ? gridMs : 20u);
                 continue;
             }
             uint32_t batch = 0;
@@ -124,9 +128,6 @@ class Opd2515UsbNet : public IOEthernetController {
                 batch++;
             }
             rest(pace, true, batch > 0u);
-            empty = batch != 0u ? 0u : empty < 250u ? empty + 1u : empty;
-            const uint32_t gridMs = empty >= 250u ? opd2515_quiet_delay_ms(1u) : 0u;
-            IOSleep(batch > 0 ? 1u : opd2515_lpm_is_sleeping() ? 200u : gridMs != 0u ? gridMs : 4u);
         }
     }
 
