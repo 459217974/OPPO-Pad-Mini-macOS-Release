@@ -2525,6 +2525,7 @@ void test_ring_driver() {
 struct FastRadio {
     const AwdlEngineState *st = nullptr;
     uint32_t awayMs = 0u;       // of every 100 ms
+    uint32_t awayTu = 0u;       // the first of every 100 TU, which is how long the absence of a real tablet repeats
     bool     fastWorks = true, sendOk = true, mute = false, locked = false;
     uint32_t failEvery = 0u;    // every n-th fast frame is lost
     uint64_t us = 0u, freeAt = 0u;
@@ -2558,7 +2559,7 @@ struct FastRadio {
         fastSends += fast ? 1u : 0u;
         const uint64_t start = freeAt > us ? freeAt : us;
         freeAt = start + 2200u;
-        a.ok = (freeAt / 1000u) % 100u >= awayMs && (!fast || (fastWorks && !(failEvery != 0u && fastSends % failEvery == 0u)));
+        a.ok = (freeAt / 1000u) % 100u >= awayMs && (kRingT0 + freeAt) / kAwdlTuUs % 100u >= awayTu && (!fast || (fastWorks && !(failEvery != 0u && fastSends % failEvery == 0u)));
         if (!a.ok) freeAt += 8000u;
         a.endUs = freeAt;
         if (len > maxLen) maxLen = len;
@@ -2643,6 +2644,7 @@ void test_fast_amsdu() {
     AwdlUniTune tune{};
     assert(tune.offAmsdu == 1u && tune.offLen == 3839u && tune.set("offamsdu", 5u) && tune.offAmsdu == 5u && !tune.set("offamsdu", 6u));
     assert(tune.set("offlen", 7935u) && tune.offLen == 7935u && !tune.set("offlen", 5000u) && tune.offLen == 7935u && tune.set("offlen", 3839u));
+    assert(tune.offSelf == 0u && !tune.set("offself", 2u) && tune.set("offself", 1u) && tune.offSelf == 1u && tune.set("offself", 0u));
 
     static uint8_t raw[12][1600], scratch[kAwdlUniScratch + 8u];
     static AwdlUniQueue q;
@@ -2745,7 +2747,8 @@ void test_fast_amsdu() {
 }
 
 // 1500 frames; returns the time until the last one arrived. Nothing is lost, repeated or, without failures, out of order.
-uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t failEvery, bool works, bool mute = false) {
+uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t failEvery, bool works, bool mute = false,
+                      uint32_t awayTu = 0u, bool waitsForSelf = false) {
     constexpr uint32_t kFrames = 1500u, kLen = 1486u;
     static uint8_t buf[kFrames][kLen], scratch[kAwdlUniScratch];
     static AwdlUniQueue q;
@@ -2758,7 +2761,9 @@ uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t 
     q.tune.offAmsdu = frames;
     q.tune.offLen = kAwdlAmsduLongLen;
     r = FastRadio{};
-    r.st = &st; r.awayMs = awayMs; r.failEvery = failEvery; r.fastWorks = works; r.mute = mute;
+    r.st = &st; r.awayMs = awayMs; r.failEvery = failEvery; r.fastWorks = works; r.mute = mute; r.awayTu = awayTu;
+    q.tune.offSelf = waitsForSelf ? 1u : 0u;
+    if (awayTu != 0u) knowAway(q, 0u, awayTu);
     uint32_t next = 0u, t = 0u;
     for (; t < 60000u && (next < kFrames || q.count != 0u); ++t) {
         r.us = t * 1000ULL;
@@ -2777,7 +2782,7 @@ uint32_t fastTransfer(uint32_t frames, uint32_t rate, uint32_t awayMs, uint32_t 
     }
     assert(r.freed == kFrames && q.inFlight == 0u && q.mates == 0u && q.silent == 0u);
     for (uint32_t k = 0u; k < kFrames; ++k) assert(r.got[k] == 1u);
-    if (awayMs == 0u && failEvery == 0u && works) assert(r.orderErrs == 0u);
+    if (awayMs == 0u && awayTu == 0u && failEvery == 0u && works) assert(r.orderErrs == 0u);
     assert((q.fastTx.stop == kAwdlFastOn) == (works && !mute) && q.fastTx.tell == (!works || mute));
     if (q.fastTx.stop != kAwdlFastOn) {
         // Single frames at the default rate from then on.
@@ -2798,6 +2803,9 @@ void test_fast_transfer() {
     (void)fastTransfer(5u, vht, 0u, 9u, true);
     const uint32_t broken = fastTransfer(5u, vht, 0u, 0u, false), brokenRate = fastTransfer(1u, vht, 35u, 0u, false);
     assert(broken < single * 3u / 2u && brokenRate < single * 4u);
+    // With the times of the absence known frames wait for its end instead of being sent again as single ones.
+    const uint32_t sends = fastTransfer(5u, vht, 0u, 0u, true, false, 31u), waits = fastTransfer(5u, vht, 0u, 0u, true, false, 31u, true);
+    assert(waits < sends * 3u / 4u);
     // Reports that never come end it too; the frames did arrive and are not sent again.
     (void)fastTransfer(2u, vht, 0u, 0u, true, true);
 

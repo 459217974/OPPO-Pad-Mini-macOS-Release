@@ -1843,6 +1843,7 @@ struct AwdlUniTune {
     uint32_t amsdu     = 1u; // frames in one A-MSDU on the ring
     uint32_t offAmsdu  = 1u; // the same with WMI_OFFCHAN_DATA_TX
     uint32_t offLen    = kAwdlAmsduMaxLen; // the longest A-MSDU there, kAwdlAmsduMaxLen or kAwdlAmsduLongLen
+    uint32_t offSelf   = 0u; // 1: frames for WMI_OFFCHAN_DATA_TX also wait while the tablet itself is known to be away
 
     // False for an unknown name or a value out of range; nothing changes then.
     bool set(const char *name, uint32_t v) {
@@ -1856,6 +1857,7 @@ struct AwdlUniTune {
             { "ringhold", &ringHoldMs, 0u, 500u },        { "ringoff", &ringOffMs, 10u, kAwdlRingOffMaxMs },
             { "queue", &queue, 8u, 192u },                { "amsdu", &amsdu, 1u, 2u },
             { "offamsdu", &offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
+            { "offself", &offSelf, 0u, 1u },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
@@ -2764,7 +2766,9 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
             const uint32_t tailTu = ring ? q.ringLeadTu()
                 : offchan ? awdlUniTailTuFor(q.inFlight, q.firstRate(dst, chosen, nowMs), q.offFrames(), q.tune.tailTu) : q.tune.tailTu;
             if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, ring ? q.tune.backTu : q.tune.headTu)) {
-                if (!ring || q.away.clear(tsf, tailTu, q.tune.backTu)) return true;
+                // The ring needs the times of the tablet's own absence to be known; WMI_OFFCHAN_DATA_TX works without them.
+                const bool waits = ring || (offchan && !blind && q.tune.offSelf != 0u && q.away.known);
+                if (!waits || q.away.clear(tsf, tailTu, q.tune.backTu)) return true;
                 self = true;
                 return false;
             }
