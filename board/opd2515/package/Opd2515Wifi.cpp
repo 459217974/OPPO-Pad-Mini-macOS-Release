@@ -7565,8 +7565,8 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             const auto value = [&](const char *name) {
                 const size_t n = strlen(name);
                 if (strncmp(p, name, n) != 0) return false;
-                p += n;
-                return parseHexOrDecU32(&p, &v) && *p == 0;
+                const char *number = p + n; // `p` stays: only an empty argument is a query
+                return parseHexOrDecU32(&number, &v) && *number == 0;
             };
             bool ok = true;
             if (strcmp(p, "default") == 0) c = {};
