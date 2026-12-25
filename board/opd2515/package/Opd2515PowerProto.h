@@ -846,6 +846,7 @@ struct GpuDcvsState {
     uint32_t idleOpp;         // 1 (195 MHz)
     uint32_t uiFloorOpp;      // 5 (589 MHz)
     uint32_t thermalCapOpp;   // 1..maxOpp
+    uint32_t capOpp;          // the highest step the last look allowed: thermalCapOpp, the external cap and the pressure cap together
     uint8_t  downStreak;
     uint8_t  holdTicks;
     uint8_t  lastBusyPct;
@@ -860,6 +861,7 @@ struct GpuDcvsState {
         idleOpp         = 1u;
         uiFloorOpp      = (uiFloor <= maxO) ? uiFloor : maxO;
         thermalCapOpp   = maxO;
+        capOpp          = maxO;
         downStreak      = 0u;
         holdTicks       = 0u;
         lastBusyPct     = 0u;
@@ -960,8 +962,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
             st.lastThermRiseMs = nowMs;
         }
     }
-    if (want > st.thermalCapOpp) want = st.thermalCapOpp;
-    if (externalCapOpp >= 1u && externalCapOpp < want) want = externalCapOpp;
+    uint32_t cap = st.thermalCapOpp;
+    if (externalCapOpp >= 1u && externalCapOpp < cap) cap = externalCapOpp;
 
     // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz)
     if (pressure >= 1u) {
@@ -974,9 +976,11 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
             for (uint32_t k = 1u; k <= st.maxOpp; ++k) {
                 if (oppMhz[k] <= capMhz) pcap = k;
             }
-            if (want > pcap) want = pcap;
+            if (cap > pcap) cap = pcap;
         }
     }
+    st.capOpp = cap;
+    if (want > cap) want = cap;
 
     if (want != st.curOpp) {
         st.holdTicks  = (want > st.curOpp) ? 1u : 0u;

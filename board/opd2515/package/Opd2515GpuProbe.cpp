@@ -692,7 +692,7 @@ IOLock *gHfiLock = nullptr;
 bool gHfiQuiet = false;
 volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
-volatile uint32_t gGpuCapOpp   = 0u;  // the governor's ceiling at its last look: temperature, bandwidth, low power
+volatile uint32_t gGpuCapOpp   = 0u;  // the governor's ceiling at its last look: die and shell temperature, bandwidth, low power
 int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
 opd2515_power::GpuDcvsState gDcvs = {};
@@ -1960,7 +1960,7 @@ void gpuDcvsTick() {
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
         nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, capOpp);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGpuCapOpp, capOpp < gDcvs.thermalCapOpp ? capOpp : gDcvs.thermalCapOpp, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuCapOpp, gDcvs.capOpp, __ATOMIC_RELEASE);
 
     const bool wantMinBw = (nextOpp == prevOpp) &&
         (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u) &&
