@@ -77,7 +77,7 @@
 1. 在「系统设置 → 用户与群组」修改密码。
 2. 打开控制中心的「触控解锁」，点「同步密码」并输入新密码。没有安装 PIN 和手势锁屏时也可以使用；设置过 PIN 或手势时，还要输入现在使用的 PIN 或画出手势。这一步会更新自动登录和触控解锁，不会打开已经关闭的自动登录。
 
-`opd-unlockd` 启动时会给自动登录的账户（没有打开自动登录时是平板上的第一个账户）加上 `;DisabledTags;SecureToken`，否则 macOS 会因为没有 SEP 而取消改密。带这个标记的账户得不到 SecureToken，也就不能用于 FileVault。已有 SecureToken 的账户和启动参数带 `aks-fv=1` 时不会添加。
+`opd-unlockd` 启动时会给自动登录的账户（没有打开自动登录时是平板上的第一个账户）加上 `;DisabledTags;SecureToken`，否则 macOS 会因为没有 SEP 而取消改密。带这个标记的账户得不到 SecureToken，也就不能用于 FileVault。内核提供账户凭据（`aks-fv=1`）时不会添加。内核不提供时，有 SecureToken 的账户也会加上，否则无法登录，见 [账户凭据](ACCOUNT_CREDENTIALS.md)。
 
 重启后仍会用回构建时的密码，说明 ESP 上的 `.gpuaddon` 还是旧的：用 `bash scripts/build_and_audit.sh` 重新构建并更新 ESP。
 

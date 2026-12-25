@@ -560,29 +560,57 @@ inline bool getMainLocalUser(std::string &outUser) {
     return !outUser.empty();
 }
 
-// Lets the main account change its password in System Settings, see needsSecureTokenDisabledTag().
-// Returns false when the account could not be read or changed.
-inline bool ensureLocalPasswordChangeable(bool &added) {
-    added = false;
-    std::string user;
-    if (!getMainLocalUser(user)) return false;
-    if (user.find('/') != std::string::npos) return false;
+// The kernel registers this sysctl before launchd starts, and only when AppleKeyStore answers the account credential
+// selectors (Opd2515AccountCredential.cpp). The boot arguments cannot tell: the kernel may lack the selectors, and it
+// has its own rules for repeated arguments. A failed read counts as unavailable, which keeps every account able to
+// log in with its password hash.
+inline bool accountCredentialsAvailable() {
+    int value = 0;
+    size_t len = sizeof(value);
+    return sysctlbyname("kern.opd2515_aks_fv", &value, &len, nullptr, 0) == 0 && len == sizeof(value) && value == 1;
+}
+
+// Adds the tag of needsSecureTokenDisabledTag() to the main account, so that its password can be changed in System
+// Settings, and to every account with a SecureToken, so that it can log in without the credential selectors.
+// Returns false when an account could not be read or changed. `added` counts the changed accounts.
+inline bool ensureLocalPasswordsUsable(int &added) {
+    const bool credentialsAvailable = accountCredentialsAvailable();
+    std::string mainUser;
+    bool ok = getMainLocalUser(mainUser), mainSeen = false;
     @autoreleasepool {
         ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession] type:kODNodeTypeLocalNodes error:nil];
-        ODRecord *rec = [node recordWithRecordType:kODRecordTypeUsers name:@(user.c_str()) attributes:nil error:nil];
-        NSArray *values = [rec valuesForAttribute:kODAttributeTypeAuthenticationAuthority error:nil];
-        if (!values) return false;
-        std::vector<std::string> authorities;
-        for (id v in values) {
-            if ([v isKindOfClass:[NSString class]]) authorities.push_back([v UTF8String]);
-        }
-        if (!opd_unlock::needsSecureTokenDisabledTag(authorities, readBootArgs())) return true;
-        added = runTask(@"/usr/bin/dscl",
-                        @[@".", @"-append", [@"/Users/" stringByAppendingString:@(user.c_str())],
+        ODQuery *query = node ? [ODQuery queryWithNode:node
+                                       forRecordTypes:kODRecordTypeUsers
+                                            attribute:nil
+                                            matchType:kODMatchAny
+                                          queryValues:nil
+                                     returnAttributes:kODAttributeTypeAuthenticationAuthority
+                                       maximumResults:0
+                                                error:nil] : nil;
+        NSArray *records = [query resultsAllowingPartial:NO error:nil];
+        if (!records) return false;
+        for (ODRecord *rec in records) {
+            NSString *name = rec.recordName;
+            if (!name.length || [name containsString:@"/"]) continue;
+            const bool isMain = ok && mainUser == name.UTF8String;
+            std::vector<std::string> authorities;
+            for (id v in [rec valuesForAttribute:kODAttributeTypeAuthenticationAuthority error:nil]) {
+                if ([v isKindOfClass:[NSString class]]) authorities.push_back([v UTF8String]);
+            }
+            if (isMain) mainSeen = !authorities.empty();
+            if (!isMain && !opd_unlock::hasSecureToken(authorities)) continue;
+            if (!opd_unlock::needsSecureTokenDisabledTag(authorities, credentialsAvailable)) continue;
+            if (runTask(@"/usr/bin/dscl",
+                        @[@".", @"-append", [@"/Users/" stringByAppendingString:name],
                           @"AuthenticationAuthority", @(opd_unlock::kSecureTokenDisabledTag)],
-                        nil, nil);
-        return added;
+                        nil, nil)) {
+                ++added;
+            } else {
+                ok = false;
+            }
+        }
     }
+    return ok && mainSeen;
 }
 
 inline bool setAutoLogin(bool enable, const std::string &username = "macos") {

@@ -4,7 +4,7 @@
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 """Build OPD2515 Stage 3 core drivers against the macOS 27.3 (26C5035r) arm64e ABI:
   1. GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe)
-  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe)
+  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential)
   3. SoftwareAES (NativeAES + SoftwareAesProbe)
   4. VerifiedRoot + RootPolicies + RootWindows + RamBlock + RO UFS 4.0 Block Storage
      (pinned IOStorageFamily with TARGET_OS_OSX=1)
@@ -2283,10 +2283,20 @@ config_case = """        case 31: // aks_get_configuration
                 kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError});
             break;
 """
+# The account credential selectors go to Opd2515AccountCredential (aks-fv, off by default).
+fv_selectors = (74, 75, 76, 77, 78, 84, 85)
+require(not any(f'case {n}:' in keyevents_text or f'= {n},' in keyevents_text or f'= {n};' in keyevents_text
+                for n in fv_selectors),
+        'AppleKeyStoreState dispatch changed: recheck the OPD2515 account credential hook')
+fv_case = '        ' + ' '.join(f'case {n}:' for n in fv_selectors) + """
+            rc = opd2515_fv_external_method(selector, args);
+            break;
+"""
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
-keyevents_text = keyevents_text.replace(state_labels, config_case + state_labels)
-write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n#include "Opd2515KeyStoreConfig.h"\n' + keyevents_text)
+keyevents_text = keyevents_text.replace(state_labels, config_case + fv_case + state_labels)
+write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n#include "Opd2515KeyStoreConfig.h"\n'
+                 '#include "Opd2515AccountCredential.h"\n' + keyevents_text)
 compile_cpp(keyevents_src, BOARD_OUT / 'NativeKeyStoreEvents.o', ('-I', str(KITS)))
 keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2492,6 +2502,7 @@ agx_accel_src = KITS / 'Opd2515AgxAccelerator.cpp'
 crash_dump_src = KITS / 'Opd2515CrashDump.cpp'
 dpu_probe_src = KITS / 'Opd2515DpuProbe.cpp'
 hw_survey_src = KITS / 'Opd2515HwSurvey.cpp'
+account_credential_src = KITS / 'Opd2515AccountCredential.cpp'
 buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
@@ -2520,6 +2531,8 @@ board_tasks = [
     (compile_cpp, crash_dump_src, BOARD_OUT / 'Opd2515CrashDump.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, dpu_probe_src, BOARD_OUT / 'Opd2515DpuProbe.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, hw_survey_src, BOARD_OUT / 'Opd2515HwSurvey.o', ('-mgeneral-regs-only',), True),
+    (compile_cpp, account_credential_src, BOARD_OUT / 'Opd2515AccountCredential.o',
+     ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, buttons_src, BOARD_OUT / 'Opd2515Buttons.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, fastchg_src, BOARD_OUT / 'Opd2515FastChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3260,6 +3273,7 @@ objects = [
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
+    BOARD_OUT / 'Opd2515AccountCredential.o',
     BOARD_OUT / 'Opd2515Buttons.o',
     BOARD_OUT / 'Opd2515Rtc.o',
     BOARD_OUT / 'Opd2515FastChg.o',
@@ -3378,6 +3392,11 @@ sources = [
     crash_dump_src,
     dpu_probe_src,
     hw_survey_src,
+    account_credential_src,
+    KITS / 'Opd2515AccountCredential.h',
+    KITS / 'Opd2515AcmCredential.h',
+    KITS / 'Opd2515FvCredential.h',
+    KITS / 'Opd2515SecureCrypto.h',
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
     KITS / 'Opd2515IdleDisplay.h',
