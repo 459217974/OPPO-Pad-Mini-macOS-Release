@@ -34,6 +34,14 @@ uint32_t opd2515_fastchg_watch(void);
 uint32_t opd2515_fastchg_rescue_get(void);
 void opd2515_fastchg_rescue_set(uint32_t on);
 
+// The switches of the charging code under kern.opd2515, 0 or 1 each.
+enum OpdChargeSwitch {
+    kOpdChargeGuards = 0,   // charge_guards, 1 unless somebody writes 0: what the driver has told the pumps and the firmware counts once it is seen
+    kOpdChargeSwitches
+};
+uint32_t opd2515_fastchg_switch_get(uint32_t which);
+void opd2515_fastchg_switch_set(uint32_t which, uint32_t on);
+
 // The battery driver lowered or restored the voltage limit, or ended charging (stop: 1 full, 2 over-voltage). Goes to the log.
 void opd2515_fastchg_log_charge_end(uint32_t stop, int32_t loweredMv, int32_t fvMv, int32_t vbatMv, int32_t ibatMa,
                                     int32_t inputMa, int32_t inputLimitMa, int32_t centiC, uint32_t socPct, uint32_t asleep);

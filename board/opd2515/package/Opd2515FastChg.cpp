@@ -289,6 +289,7 @@ struct FastChgState {
     volatile uint32_t asleep = 0u;        // from just before the CPUs stop until they run again: no session
     volatile uint32_t revoked = 0u;       // the thread was found hanging: it does nothing any more until a restart
     volatile uint32_t rescue = 0u;        // kern.opd2515.charge_rescue
+    volatile uint32_t sw[kOpdChargeSwitches] = { 1u };   // OpdChargeSwitch
     volatile uint32_t inputHeld = 0u;     // a session has the charger's input off
     volatile uint32_t beat = 0u;          // the thread's signs of life, see alive()
     Quiet quiet = {};                     // the battery driver's loop only
@@ -417,6 +418,9 @@ void alive() {
     if (current_thread() == gFc.worker) (void)__atomic_add_fetch(&gFc.beat, 1u, __ATOMIC_RELEASE);
 }
 bool revoked() { return __atomic_load_n(&gFc.revoked, __ATOMIC_SEQ_CST) != 0u; }
+
+bool switchOn(OpdChargeSwitch which) { return __atomic_load_n(&gFc.sw[which], __ATOMIC_ACQUIRE) != 0u; }
+bool guards() { return switchOn(kOpdChargeGuards); }
 
 // What a session may have. 0 also while the system sleeps, in a dark wake, and once the charger was taken away from this thread.
 uint32_t armedNow() {
@@ -653,9 +657,27 @@ void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
     }
 }
 
+// Stops a pump. True once its enable bit is read back as 0. False: it may go on, and nobody touches it any more: every read of this register
+// feeds its watchdog, which is on in every session and stops it a second after the last one.
+constexpr int kPumpStopTries = 3;
 __attribute__((noinline))
-void sc8547ResetVoocphy(BbI2cBus &bus, uint8_t devId, bool isSlave) {
-    (void)bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, false));
+bool pumpStop(BbI2cBus &bus, uint8_t devId, bool isSlave) {
+    uint8_t r07 = 0xffu;
+    int rc = -1;
+    for (int i = 0; i < kPumpStopTries; ++i) {
+        (void)bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, false));
+        if (!guards()) return true;
+        rc = bus.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &r07);
+        if (rc == 0 && (r07 & 0x80u) == 0u) return true;
+    }
+    traceAppendLine("%s PUMP NOT CONFIRMED as off (rc=%d 07=%02x), left to its watchdog", isSlave ? "SLAVE" : "MASTER", rc, r07);
+    return false;
+}
+
+// False: pumpStop() was not confirmed, and the pump keeps its watchdog and all its limits.
+__attribute__((noinline))
+bool sc8547ResetVoocphy(BbI2cBus &bus, uint8_t devId, bool isSlave) {
+    if (!pumpStop(bus, devId, isSlave)) return false;
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVbatOvp, kScDtVbatOvp);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVacOvp, 0x01u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVbusOvp, kScDtVbusOvp);
@@ -670,6 +692,7 @@ void sc8547ResetVoocphy(BbI2cBus &bus, uint8_t devId, bool isSlave) {
         (void)bus.writeReg16Pair(kI2cAddrSc8547, kScRegVoocPreHi, 0x00u, 0x00u);
     }
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegIntMask, 0x02u);
+    return true;
 }
 
 __attribute__((noinline))
@@ -824,7 +847,7 @@ bool pumpStart(BbI2cBus &bus, uint8_t devId, bool isSlave) {
     opd2515_battery_set_pumps(1u);
     const bool ok = bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, true)) == 0;
     if (!revoked()) return ok;
-    (void)bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, sc8547ChgCtrlVal(devId, isSlave, false));
+    (void)pumpStop(bus, devId, isSlave);
     return false;
 }
 
@@ -890,28 +913,45 @@ void applyBuckThermalCap(bool tempValid, int32_t batCentiC, bool screenOn, bool 
     buckLimitsUnknown(gFc.buck);
 }
 
+// The slave pump goes off in the middle of a session. False: nobody knows whether it did, and the session has to end.
+__attribute__((noinline))
+bool slaveStop(BbI2cBus &sb) {
+    gFc.slaveCpOn = !pumpStop(sb, gFc.slaveId, true);
+    if (!gFc.slaveCpOn) return true;
+    opd2515_watch::restAfterFault(gFc.rest, nowMs());
+    return false;
+}
+
+// A pump that may still run stops by itself a second after the last read; until then the charger's input stays off.
+__attribute__((noinline))
+void pumpWatchdogWait() {
+    traceAppendLine("waiting for the pumps' watchdog");
+    for (int i = 0; i < 6; ++i) {
+        IOSleep(200);
+        alive();
+    }
+}
+
 __attribute__((noinline))
 void safeTeardownSession(const char *reason) {
     alive();
     traceAppendLine("teardown: %s (mOn=%u sOn=%u sw=%u buck=%u)",
                     reason, gFc.masterCpOn ? 1u : 0u, gFc.slaveCpOn ? 1u : 0u,
                     gFc.wasSwitched ? 1u : 0u, gFc.buckSuspended ? 1u : 0u);
+    const bool ran = gFc.masterCpOn || gFc.slaveCpOn || gFc.cpWorkNotified;
+    bool off = false;
     {
         BbI2cBus sb;
-        if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) {
-            sc8547ResetVoocphy(sb, gFc.slaveId, true);
-        }
+        off = sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u) && sc8547ResetVoocphy(sb, gFc.slaveId, true);
         sb.end();
-        gFc.slaveCpOn = false;
     }
     {
         BbI2cBus mb;
-        if (mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u)) {
-            sc8547ResetVoocphy(mb, gFc.masterId, false);
-        }
+        off = mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u) && sc8547ResetVoocphy(mb, gFc.masterId, false) && off;
         mb.end();
-        gFc.masterCpOn = false;
     }
+    if (ran && !off && guards()) pumpWatchdogWait();
+    gFc.slaveCpOn = gFc.masterCpOn = false;
     opd2515_battery_set_pumps(0u);
     if (gFc.wasSwitched) {
         (void)was4783SetFastChg(false);
@@ -1041,13 +1081,12 @@ const char *svoocSlowTick(BbI2cBus &mb, SvoocRun &run, uint32_t dtMs) {
             return "taper-stuck";
         }
         BbI2cBus sb;
+        bool slaveOk = true;
         if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 1250u)) {
             const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
             if (gFc.slaveCpOn && (sf != 0u || pumpStopped(gFc.slaveLook, true, gFc.statRead, gFc.statBuf[0]))) {
                 traceAppendLine("SLAVE FAULT=0x%x -> disable slave", sf);
-                (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                                   sc8547ChgCtrlVal(gFc.slaveId, true, false));
-                gFc.slaveCpOn = false;
+                slaveOk = slaveStop(sb);
             } else {
                 const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
                 const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
@@ -1059,14 +1098,13 @@ const char *svoocSlowTick(BbI2cBus &mb, SvoocRun &run, uint32_t dtMs) {
                         traceAppendLine("SLAVE CP ON (totIb=%umA)", totIb);
                     }
                 } else if (!wantSlave && gFc.slaveCpOn) {
-                    (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                                       sc8547ChgCtrlVal(gFc.slaveId, true, false));
-                    gFc.slaveCpOn = false;
+                    slaveOk = slaveStop(sb);
                     traceAppendLine("SLAVE CP OFF (totIb=%umA)", totIb);
                 }
             }
         }
         sb.end();
+        if (!slaveOk) return "slave-not-stopped";
         const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
         opd2515_battery_set_fastchg_info(1u, gFc.masterAdc.vbusMv, totIb);
     }
@@ -1329,16 +1367,16 @@ bool ppsInitMasterAndSlave(BbI2cBus &mb) {
     return true;
 }
 
+// False: the slave pump was told to stop and nobody knows whether it did.
 __attribute__((noinline))
-void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
+bool ppsUpdateSlaveCp(uint32_t masterIbusMa) {
     BbI2cBus sb;
+    bool ok = true;
     if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) {
         const uint32_t sf = readCpStatusAndAdc(sb, gFc.slaveAdc, gFc.slaveCpOn);
         if (gFc.slaveCpOn && (sf != 0u || pumpStopped(gFc.slaveLook, true, gFc.statRead, gFc.statBuf[0]))) {
             traceAppendLine("PPS SLAVE FAULT=0x%x -> disable slave", sf);
-            (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                               sc8547ChgCtrlVal(gFc.slaveId, true, false));
-            gFc.slaveCpOn = false;
+            ok = slaveStop(sb);
         } else {
             const uint32_t totIb = masterIbusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
             const bool wantSlave = evalSlaveCpHyst(gFc.dualCp, totIb, 1400u, 1100u, 3u);
@@ -1350,14 +1388,13 @@ void ppsUpdateSlaveCp(uint32_t masterIbusMa) {
                     traceAppendLine("PPS SLAVE CP ON (totIb=%umA)", totIb);
                 }
             } else if (!wantSlave && gFc.slaveCpOn) {
-                (void)sb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
-                                   sc8547ChgCtrlVal(gFc.slaveId, true, false));
-                gFc.slaveCpOn = false;
+                ok = slaveStop(sb);
                 traceAppendLine("PPS SLAVE CP OFF (totIb=%umA)", totIb);
             }
         }
     }
     sb.end();
+    return ok;
 }
 
 __attribute__((noinline))
@@ -1516,7 +1553,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
             break;
         }
 
-        ppsUpdateSlaveCp(gFc.masterAdc.ibusMa);
+        if (!ppsUpdateSlaveCp(gFc.masterAdc.ibusMa)) { exitReason = "pps-slave-not-stopped"; break; }
         const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
         if (totIb >= 800u) everCharged = true;
         if (ucpDue(gFc.ucpOn, totIb)) setUcp(mb, true);
@@ -2124,9 +2161,9 @@ void buildDiagBuf() {
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
 
-    diagAppend(&pos, "guard: rest=%u start=%u/%u owed=%u silent<=%ums hangs=%u revoked=%u rescue=%u\n",
+    diagAppend(&pos, "guard: rest=%u start=%u/%u owed=%u silent<=%ums hangs=%u revoked=%u rescue=%u guards=%u\n",
                gFc.rest.times, gFc.startChecks ? 1u : 0u, gFc.routeDue ? 1u : 0u, gFc.inputOwed ? 1u : 0u,
-               gFc.quiet.most, gFc.hangs, gFc.revoked, gFc.rescue);
+               gFc.quiet.most, gFc.hangs, gFc.revoked, gFc.rescue, guards() ? 1u : 0u);
 
     struct PropSpec { uint32_t id; const char *name; };
     static constexpr PropSpec kProps[] = {
@@ -2504,6 +2541,14 @@ extern "C" uint32_t opd2515_fastchg_watch(void) {
 }
 extern "C" uint32_t opd2515_fastchg_rescue_get(void) { return __atomic_load_n(&gFc.rescue, __ATOMIC_ACQUIRE); }
 extern "C" void opd2515_fastchg_rescue_set(uint32_t on) { __atomic_store_n(&gFc.rescue, on, __ATOMIC_RELEASE); }
+
+extern "C" uint32_t opd2515_fastchg_switch_get(uint32_t which) {
+    return which < kOpdChargeSwitches ? __atomic_load_n(&gFc.sw[which], __ATOMIC_ACQUIRE) : 0u;
+}
+extern "C" void opd2515_fastchg_switch_set(uint32_t which, uint32_t on) {
+    if (which >= kOpdChargeSwitches) return;
+    __atomic_store_n(&gFc.sw[which], on != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 extern "C" void opd2515_fastchg_emergency_restore(void) {
     // Panic/reset-safe (lockless): stop worker, disable both CPs FIRST, then drop PD->5V,

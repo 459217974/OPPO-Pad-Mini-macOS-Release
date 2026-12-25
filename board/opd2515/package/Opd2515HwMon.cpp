@@ -34,6 +34,7 @@ extern "C" {
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
+#include "Opd2515FastChg.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
@@ -220,6 +221,7 @@ static struct sysctl_oid       gOidPollGridEnters = {};
 static struct sysctl_oid       gOidBlind = {};
 static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidChargeRescue = {};
+static struct sysctl_oid       gOidChargeSwitch[kOpdChargeSwitches] = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidRefreshHz = {};
 static struct sysctl_oid       gOidAutoRefresh = {};
@@ -903,6 +905,17 @@ static int sysctlChargeRescue(struct sysctl_oid *, void *, int, struct sysctl_re
     return err;
 }
 
+template <uint32_t Which>
+static int sysctlChargeSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_fastchg_switch_get(Which));
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_fastchg_switch_set(Which, static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
 static int sysctlUfsAh8(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(sm8845_ufs_auto_hibern8_get());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1463,6 +1476,7 @@ static void registerSysctls() {
     regChild(&gOidPenStatus,   "pen_status",   kRoString, sysctlPenStatus,   "A", "Pen lines that ended or were bridged, by reason");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
     regChild(&gOidChargeRescue, "charge_rescue", kRwIntRoot, sysctlChargeRescue, "I", "Ordinary charging returns when the charging thread hangs for 10 s (0=only log it)");
+    regChild(&gOidChargeSwitch[kOpdChargeGuards], "charge_guards", kRwIntRoot, sysctlChargeSwitch<kOpdChargeGuards>, "I", "Charging: pumps and input are looked at after every command, stricter limits (0=off, 1=on)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "Panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");

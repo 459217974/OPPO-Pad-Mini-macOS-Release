@@ -59,6 +59,7 @@ struct World {
     uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
     uint32_t sessions = 0u, asked9 = 0u, falls = 0u, toPump = 0u;   // toPump: D+/D- put at the pump
     bool     sessionWas = false;
+    bool     weak = false;                  // the adapter gives 0.6 A, whatever it was asked for
     bool     drags = false;                 // it does not follow a lower current
     uint32_t ppsMv = 0u;
 
@@ -88,6 +89,8 @@ struct World {
     uint32_t enables = 0u, watchdogs = 0u;
     uint32_t enableMs = 0u;                 // so long did the pumps run
     bool     deaf = false;                  // the pumps' status can no longer be read
+    bool     stuck[2] = {};                 // this pump does not listen when it is told to stop; its own watchdog still works
+    uint32_t bothOn = 0u;                   // the input was given back while a pump ran
 
     // The SuperVOOC adapter
     uint32_t step = 0u, frames = 0u;
@@ -129,6 +132,7 @@ static uint32_t pumpedMa() {                 // out of the adapter
     if (!pumpOn(kMaster) || !W.vbus) return 0u;
     if (W.kind == kVooc) return 2500u;
     if (W.drags) return 6500u;
+    if (W.weak) return 600u;
     const uint32_t half = 2u * static_cast<uint32_t>(W.vbatMv);
     return W.mv > half ? (W.mv - half) * 10u : 0u;      // 100 mOhm
 }
@@ -283,6 +287,7 @@ struct BbI2cBus {
         if (chip == kSlave && pumpOn(kMaster) && !pumpOn(kSlave)) mayHang(kSlaveSetup);
         uint8_t *r = W.r[chip];
         if (chip != kSwitch && reg == kScRegChgCtrl) {
+            if ((val & 0x80u) == 0u && pumpOn(chip) && W.stuck[chip]) return 0;
             if ((val & 0x80u) != 0u) mayHang(kBeforePump);
             if ((val & 0x40u) != 0u) val = 0u;                                       // reset
             if ((val & 0x80u) != 0u && !pumpOn(chip)) { W.enables++; W.fedAt[chip] = now(); }
@@ -298,6 +303,7 @@ struct BbI2cBus {
 // ---- What the battery driver offers ----
 static void tell(uint32_t prop, int32_t val) {                    // a SET on its way to the firmware
     W.said.push_back({ prop, val, now(), W.vbus ? W.mv : 0u });
+    if (prop == kPropIclOrSusp && val != 0 && (pumpOn(kMaster) || pumpOn(kSlave))) W.bothOn++;
     if (gSay) printf("    %8.3f   firmware <- %u = %d (VBUS %u mV)\n", static_cast<double>(now()) / 1000.0, prop, val, W.vbus ? W.mv : 0u);
     if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
     if (prop == W.lose && W.loseTimes != 0u) { W.loseTimes--; return; }
@@ -509,6 +515,7 @@ static void tick() {
 }
 
 // ---- The tests ----
+static uint32_t gGuards = 1u;
 static void begin(Adapter kind) {
     pass(1000000u);
     W = World{};
@@ -521,6 +528,7 @@ static void begin(Adapter kind) {
     W.r[kSwitch][kWasRegSwSelect] = kWasSelUsb;
     W.fw[kPropIclOrSusp] = -1;
     opd2515_fastchg_init();
+    opd2515_fastchg_switch_set(kOpdChargeGuards, gGuards);
 }
 // The thread runs so long. The end is the ordinary one: fast charging is switched off.
 static uint32_t gSilence = 0u;                                          // the longest one of a healthy thread with the input off
@@ -993,9 +1001,40 @@ static void testHangs() {
     same("not taken away", gFc.revoked, 0u);
     same("and then it goes on", W.sessions, 2u);
 }
-int main(int argc, char **) {
-    gSay = argc > 1;
-    setvbuf(stdout, nullptr, _IONBF, 0u);
+
+// A pump goes on although it was told to stop. Its watchdog is the only thing left: nobody may switch that off or feed it, and the charger's
+// input comes back only when it has done its work.
+static void testDeafPump() {
+    const Adapter both[] = { kVooc, kPdPps };
+    for (const Adapter kind : both) for (unsigned chip = kMaster; chip <= kSlave; ++chip) {
+        begin(kind);
+        at(20000u, [&] { assert(pumpOn(chip)); W.stuck[chip] = true; D.limit = 1u; });
+        run(40);
+        same("pumps on after a session", pumpOn(kMaster) || pumpOn(kSlave) ? 1u : 0u, 0u);
+        same("stopped by the watchdog", W.watchdogs, 1u);
+        same("input and pump at once", W.bothOn, 0u);
+        assert(W.fw[kPropIclOrSusp] == -1 && logHas("NOT CONFIRMED as off"));
+    }
+    // The slave pump alone has to stop, because little current flows: the session does not go on with it.
+    begin(kPdPps);
+    uint32_t on = 1u;
+    at(20000u, [] { assert(pumpOn(kSlave)); W.stuck[kSlave] = true; });
+    at(60000u, [] { W.weak = true; });
+    at(75000u, [&] { on = pumpOn(kSlave) ? 1u : 0u; });
+    run(76);
+    same("a slave pump that does not stop", on, 0u);
+    same("input and slave pump at once", W.bothOn, 0u);
+    assert(logHas("teardown: pps-slave-not-stopped"));
+    // Without the guard nothing is read back, and the watchdog is switched off while the pump runs.
+    begin(kVooc);
+    opd2515_fastchg_switch_set(kOpdChargeGuards, 0u);
+    at(20000u, [] { W.stuck[kMaster] = true; D.limit = 1u; });
+    run(40);
+    same("without the guard: input and pump at once", W.bothOn != 0u ? 1u : 0u, 1u);
+    W.stuck[kMaster] = false;
+}
+
+static void testEverything() {
     testCharges();
     testComputer();
     testFaultsAreCounted();
@@ -1010,6 +1049,14 @@ int main(int argc, char **) {
     testAfterADeadKernel();
     assert(gSilence < 1500u);
     testHangs();
+}
+
+int main(int argc, char **) {
+    gSay = argc > 1;
+    setvbuf(stdout, nullptr, _IONBF, 0u);
+    for (gGuards = 0u; gGuards < 2u; ++gGuards) testEverything();
+    gGuards = 1u;
+    testDeafPump();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
