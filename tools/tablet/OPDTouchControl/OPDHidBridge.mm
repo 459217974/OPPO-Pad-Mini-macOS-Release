@@ -512,16 +512,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)setSmartZoomValue:(BOOL)v                 { _cfg.enableSmartZoom = v; [self commitConfigChange]; }
 - (void)setFourFingerSingleTapToggleValue:(BOOL)v { _cfg.fourFingerSingleTapToggle = v; [self commitConfigChange]; }
 
-- (void)resetDefaults {
-    const opd2515_touch::GestureConfig prev = _cfg;
-    _cfg = opd2515_touch::defaultGestureConfig();
-    _cfg.displayRotation = prev.displayRotation;
-    _cfg.imuValid = prev.imuValid;
-    _cfg.imuOrient = prev.imuOrient;
-    _rotationAnimation = YES;
-    _autoRotateLandscapeOnly = NO;
+- (void)resetTouchDefaults {
+    _cfg = opd_panel::touchDefaultsKeepingDisplay(_cfg, opd2515_touch::defaultGestureConfig());
     [self commitConfigChange];
-    [self syncDisplayStateToUnlockDaemon];
 }
 
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for tools/tablet/OPDTouchControl/OPDPanelPolicy.h.
 
+#include "../board/opd2515/package/Opd2515TouchGesture.h"
 #include "../tools/tablet/OPDTouchControl/OPDPanelPolicy.h"
 
 #include <cstdio>
@@ -154,7 +155,28 @@ static void testSamplingPause() {
     CHECK(!p.paused(), "unlocked");
 }
 
+static void testTouchDefaults() {
+    const opd2515_touch::GestureConfig defaults = opd2515_touch::defaultGestureConfig();
+    opd2515_touch::GestureConfig c = defaults;
+    c.gainNum = 30;
+    c.naturalScroll = false;
+    c.enableThreeFingerDrag = true;
+    c.enableEdgeFilter = false;
+    c.displayRotation = 1u;
+    c.autoRotateEnable = false;
+    c.rotationLocked = true;
+    c.dynamicVolumeKeys = false;
+    c.imuOrient = 3u;
+    c.imuValid = true;
+    const opd2515_touch::GestureConfig out = touchDefaultsKeepingDisplay(c, defaults);
+    CHECK(out.gainNum == defaults.gainNum && out.naturalScroll && !out.enableThreeFingerDrag && out.enableEdgeFilter,
+          "the settings of the touch page are back to default");
+    CHECK(!out.autoRotateEnable && out.rotationLocked && !out.dynamicVolumeKeys, "rotation and volume keys are kept");
+    CHECK(out.displayRotation == 1u && out.imuOrient == 3u && out.imuValid, "the orientation in use is kept");
+}
+
 int main() {
+    testTouchDefaults();
     testSamplingPause();
     testGestureGate();
     testImuRotation();

@@ -101,7 +101,8 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 - (void)setShowDesktopPinchValue:(BOOL)v;
 - (void)setSmartZoomValue:(BOOL)v;
 - (void)setFourFingerSingleTapToggleValue:(BOOL)v;
-- (void)resetDefaults;
+// Speeds, gestures and palm rejection only. The touch mode, rotation and the volume keys keep their values.
+- (void)resetTouchDefaults;
 
 // Phase R2/R3: 4-way Auto-Rotation controls (SLSSetDisplayRotation + Report ID 6 sync)
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser;

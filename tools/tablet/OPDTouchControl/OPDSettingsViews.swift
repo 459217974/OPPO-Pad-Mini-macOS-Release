@@ -111,10 +111,14 @@ struct OPDTouchSettingsView: View {
                         store.openNativeTrackpadSettings()
                     }
                     Spacer()
-                    Button("恢复默认设置", role: .destructive) {
-                        store.bridge.resetDefaults()
+                    Button("恢复触控默认设置", role: .destructive) {
+                        store.bridge.resetTouchDefaults()
+                        kbd.precisionLongPressRightClick = true
                     }
                 }
+                Text("只重置本页的速度、手势和防误触开关。触控模式、屏幕旋转和音量键方向保持不变。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

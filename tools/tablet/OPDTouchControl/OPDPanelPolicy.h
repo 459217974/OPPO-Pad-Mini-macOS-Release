@@ -85,6 +85,21 @@ struct RotationQueue {
     }
 };
 
+// The touch page resets what it shows: speeds, gestures and palm rejection. Rotation and the volume keys live in the same
+// driver configuration but on the display page, so they keep their values.
+template <typename Config>
+inline Config touchDefaultsKeepingDisplay(const Config &current, const Config &defaults) {
+    Config out = defaults;
+    out.displayRotation = current.displayRotation;
+    out.autoRotateEnable = current.autoRotateEnable;
+    out.rotationLocked = current.rotationLocked;
+    out.directTouchKernelRotate = current.directTouchKernelRotate;
+    out.dynamicVolumeKeys = current.dynamicVolumeKeys;
+    out.imuOrient = current.imuOrient;
+    out.imuValid = current.imuValid;
+    return out;
+}
+
 // Reasons to stop background sampling. They overlap: the screen also sleeps and wakes while another session, such as
 // the lock screen, is in front.
 struct SamplingPause {
