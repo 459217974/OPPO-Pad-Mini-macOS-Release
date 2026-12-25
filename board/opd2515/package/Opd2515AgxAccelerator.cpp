@@ -1813,6 +1813,27 @@ AGXDeviceUserClient::backBo(AGXBo * bo)
 	return kIOReturnSuccess;
 }
 
+/* the second row of a client in `gpu agx`: "KiB, at most:buffers/those without a CPU view" of each size class in use */
+__attribute__((noinline))
+static void
+agx_sizes_row(const AgxBoSizes * s)
+{
+	char row[288];
+	size_t at = 0;
+
+	row[0] = 0;
+	for (uint32_t i = 0; i < kAgxBoSizeClasses && at < sizeof(row); i++) {
+		if (s->n[i] != 0) {
+			const bool last = i == kAgxBoSizeClasses - 1;
+
+			at += (size_t)snprintf(row + at, sizeof(row) - at, " %s%u:%u/%u", last ? ">" : "", 16u << (last ? i - 1 : i),
+			    s->n[i], s->unviewed[i]);
+		}
+	}
+	sm8845_usbcon_printf("[agx]   K:n/nv%s pvt=%u/%lluK 8M+=%u/%lluK\r\n", row, s->pvt, s->pvt_bytes >> 10, s->large,
+	    s->large_bytes >> 10);
+}
+
 __attribute__((noinline))
 void
 AGXDeviceUserClient::usbconDump(void)
@@ -1856,12 +1877,17 @@ AGXDeviceUserClient::usbconDump(void)
 		const uint32_t csubs = c->cleanSubs_;
 		const uint32_t invw = c->invWalks_;
 		const uint64_t mckb = c->mCleanKb_;
+		const uint32_t made = c->made_;
 		AgxBoTally mem = {};
+		AgxBoSizes sizes = {};
 		for (uint32_t i = 0; i < c->cap_; i++) {
 			const AGXBo * b = &c->bos_[i];
 
 			if (b->handle != 0) {
 				agx_bo_tally(&mem, b->bytes, b->imported, b->view != NULL, b->later);
+				if (!b->imported && !b->later) {
+					agx_bo_sizes_add(&sizes, b->bytes, b->view != NULL);
+				}
 			}
 		}
 		uint64_t lookNs = 0, lookMaxNs = 0, waitNs = 0, cleanNs = 0, cleanMaxNs = 0;
@@ -1873,8 +1899,9 @@ AGXDeviceUserClient::usbconDump(void)
 		IOLockUnlock(c->lock_);
 		ownAll += mem.own;
 		/* every client, also one that never submitted: its buffers are wired all the same */
-		sm8845_usbcon_printf("[agx] %s(%d): bo=%u own=%lluK view=%lluK big=%lluK later=%lluK imp=%lluK\r\n", c->name_, c->pid_,
-		    mem.count, mem.own >> 10, mem.viewed >> 10, mem.largest >> 10, mem.later >> 10, mem.imported >> 10);
+		sm8845_usbcon_printf("[agx] %s(%d): bo=%u own=%lluK view=%lluK big=%lluK later=%lluK imp=%lluK made=%u\r\n", c->name_,
+		    c->pid_, mem.count, mem.own >> 10, mem.viewed >> 10, mem.largest >> 10, mem.later >> 10, mem.imported >> 10, made);
+		agx_sizes_row(&sizes);
 		if (subs == 0 && waits == 0) {
 			continue;
 		}
