@@ -2543,6 +2543,7 @@ penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
+disp_cold_src = KITS / 'Opd2515DispCold.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
@@ -2573,6 +2574,7 @@ board_tasks = [
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, dp_src, BOARD_OUT / 'Opd2515Dp.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3367,6 +3369,7 @@ objects = [
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Dp.o',
     BOARD_OUT / 'Opd2515Lpm.o',
+    BOARD_OUT / 'Opd2515DispCold.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
@@ -3489,6 +3492,9 @@ sources = [
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515DpuFault.h',
+    KITS / 'Opd2515DispGate.h',
+    KITS / 'Opd2515DispColdProto.h',
+    disp_cold_src,
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
     *qcom_srcs,

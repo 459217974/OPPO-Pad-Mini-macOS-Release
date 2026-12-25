@@ -117,6 +117,8 @@ void opd2515_buttons_set_screen_off(int off, const char *reason);
 void opd2515_buttons_system_sleep(void);
 bool opd2515_buttons_follow_mac_display(bool on);
 void opd2515_wifi_chip_wake(void);
+int  opd2515_dispcold_sleep(void);
+void opd2515_dispcold_wake(int slept);
 int  opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t ddr[2][3], int *ddrRc, int stopMdp, int *mdpRc,
                         uint32_t wake);
 void opd2515_psci_idle_probe(uint32_t *out_ver, int32_t *out_susp_feat, int32_t *out_set_mode, int32_t *out_res);
@@ -2053,9 +2055,14 @@ static int sysSleep(void) {
     opd2515_battery_system_sleep(1);
     uint32_t answered = 0u;
     gSys.onlineSeq = opd2515_battery_online_answers(&answered);
+    const int dispCold = opd2515_dispcold_sleep();
     do {
         int ddrRc = 1, mdpRc = 1;
         uint32_t sec = opd2515_lpm::kFreezeMaxSec;
+        if (dispCold == -4) { // the display is half off: awake again at once, for its rebuild
+            rc = -4;
+            break;
+        }
         if (gSys.wifiRc < 0 && opd2515_lpm::netRetryDue(gSys.wifiRetry, sysGoneSec()) && sysWifiAgain(net, &notifs, &online)) {
             rc = -1;
             break;
@@ -2082,6 +2089,7 @@ static int sysSleep(void) {
             gSys.remote = opd2515_lpm::kRemoteNet;
         }
     } while (rc == 0);
+    opd2515_dispcold_wake(dispCold);
     opd2515_battery_system_sleep(0);
     (void)opd2515_fastchg_sleep(0);
     opd2515_lpm_clk_usb_halted(false);

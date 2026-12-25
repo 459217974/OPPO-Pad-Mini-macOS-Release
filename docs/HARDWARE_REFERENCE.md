@@ -54,6 +54,10 @@ sudo sysctl -w kern.opd2515.dpu_fault_keep=1   # 屏幕读内存出错（SMMU fa
 sudo sysctl -w kern.opd2515.dpu_fault_inject=9 # 测试：接下来 9 帧各算一次平板屏幕出错，不碰硬件；先打开 dpu_fault_keep
                                                # 负数算在外接屏上，例如 -9，外接屏要已亮
 sysctl kern.opd2515.dpu_fault_status           # mode（平板屏幕）和 dpout_mode（外接屏）：direct 直接显示 / paused 暂时复制 / off 复制到重启；sctlr 第 8 位为 1 表示出错后继续取数
+sudo sysctl -w kern.opd2515.disp_cold_test=1   # 测试，不睡眠：熄屏，显示控制器断电 1 秒再重建，亮屏；写 n 做 n 遍（最多 100），第一次失败就停。先退出视频，拔掉外接屏
+                                               # 串口 dpu cold test [次数] [断电毫秒]；测试期间电源键等它做完。重建不了时屏幕保持黑，每 5 秒重试，共 6 次，不会自动重启
+sysctl kern.opd2515.disp_cold_status           # 停在哪一步、出错原因、断电和重建耗时（微秒）、最近一次测试结论；串口 dpu cold。diff 末位不为 0：有配置没有恢复
+sudo sysctl -w kern.opd2515.disp_cold=1        # 每次系统睡眠都让显示控制器断电，醒来重建（0 不断电，默认）；详见第 9 节
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
 sudo sysctl machdep.opd_slide_run=1            # 16 KiB 链接页缺的部分一次读完（0 逐页读，默认）；启动参数为 opd_slide_run=1
 sudo sysctl -w kern.opd2515.bt_le_reset=1      # 蓝牙芯片拒绝全部旧式低功耗命令时复位蓝牙（0 只计数，默认），10 分钟内最多 3 次；启动参数 bt_le_reset=1
@@ -232,6 +236,7 @@ sudo sysctl -w kern.opd2515.vt_keep=1    # 0 关闭；1 播放器的画面缓冲
 - **`sudo sysctl -w kern.opd2515.cpu_disk=1`**：读写存储时处理器待命。每秒完成 250 条以上存储命令时，两组核心不低于 1.7 GHz，持续时逐步加到 2.7 GHz，最后一条之后 60 毫秒结束；亮屏时这段时间核心只进浅空闲（WFI），不进 C4。温控、息屏、后台限频和用户设的上限仍然优先，低电量模式、压力 2 以上或读不到芯片温度时完全不起作用。读写期间 `poll_grid` 的节拍会退出，两个开关的功耗要分开测。默认 0。
 - **`sudo sysctl -w kern.opd2515.cpu_wall=1`**：向固件查询一次两组核心的硬件限频温度（调频线程之外的一层硬件保护），只读，不改值。结果用 `sysctl kern.opd2515.cpu_wall_status` 看，单位是千分之一摄氏度；`rc=0` 表示有回答，`-1` 到 `-99` 是固件自己的错误码，`-101` 以下是没有完整的应答。串口 `s6 wall` 做同样的查询。写 `2` 时，对回答高于 95 °C 的那组核心写入 95 °C（和安卓相同，不会写别的值，也不会调高），写后读回；没有成功就每 5 秒再试，最多 60 次，每次系统睡眠醒来 5 秒后重新核对。状态开头是 `set`、`trying` 或 `NOT SET`。改回 `0` 只是不再重试，固件里的值留到重启。默认 0，不查询也不写。
 - **`sudo sysctl -w kern.opd2515.sleep_charge_retry=1`**：系统睡眠前快充 5 秒内没有停下时，这次只睡约 60 秒，然后不亮屏醒来，让充电重新开始，再睡时重新等它停。连续失败时间隔依次加倍，最长 1 小时；快充正常停下或中间亮屏用过就重新从 60 秒算。更早的闹钟仍然优先。没有这一步时，充电输入会在整段睡眠里关着。写 `2` 供测试，每次睡眠都按没有停下处理。默认 0。
+- **`sudo sysctl -w kern.opd2515.disp_cold=1`**：系统睡眠时显示控制器、DSI 和它们的时钟、PLL 全部停下，电源域断电；醒来先按睡前保存的寄存器重建，再唤醒面板。面板没有熄灭、五条通道没有进入 ULPS 或外接屏还在用时不断电，照常睡眠。重建失败时每 5 秒重试，共 3 次，仍然不行就有序重启。显示供电（MMCX）的档位不变，因此这个开关本身不会让芯片进入更深的睡眠。显示颜色处理模块（DSPP）不保存，重建后是直通状态。默认 0，尚未在真机验证；先用 `disp_cold_test` 单独验证。
 - **`sysctl -w kern.opd2515.ddr_auto=0`**：关闭内存自动档。开机第 75 秒驱动会自动打开它；在那之前写过 `0`（或串口 `ddr auto off`）就保持关闭，直到写 `1` 或重启。
 - **`sudo sysctl -w kern.opd2515.poll_grid=1`**：画面静止、没有输入 1 秒且负载低时，Wi-Fi、蓝牙、USB、按键、手写笔充电、GPU、音频和调频线程都在同一个 16 ms 节拍上醒来，处理器才有整段空闲时间。写 `2` 时熄屏后也这样，节拍 30 ms。默认 0。触摸线程不参与；一有输入、动画或负载就恢复各自的周期。芯片到 60 °C 或正在限温时，调频线程仍每 12 ms 检查温度。`sysctl kern.opd2515.poll_grid_enters` 是进入次数。
 

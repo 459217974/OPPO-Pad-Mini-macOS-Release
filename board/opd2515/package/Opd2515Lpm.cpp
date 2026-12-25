@@ -411,6 +411,7 @@ struct FreezeMdp {
     uint32_t saved;
     bool     want;
     bool     stopped;
+    bool     cold;     // the whole display is off already (kern.opd2515.disp_cold)
     int      rc;
 };
 FreezeMdp gFreezeMdp;
@@ -605,7 +606,7 @@ bool clkWait(uint32_t offset, bool off) {
 __attribute__((noinline))
 void clkStop() {
     FreezeClk &c = gFreezeClk;
-    c.groups = gGcc ? gccGroupsAllowed(gClkWanted, gFreezeWake.ufsRc == 0, gFreezeMdp.stopped, gClkUsbHalted) : 0u;
+    c.groups = gGcc ? gccGroupsAllowed(gClkWanted, gFreezeWake.ufsRc == 0, gFreezeMdp.stopped || gFreezeMdp.cold, gClkUsbHalted) : 0u;
     if (c.groups == 0u) return;
     if ((c.groups & kGccBus) != 0u) opd2515_bt_uart_stop();
     for (uint32_t i = 0; i < kGccGateCount; ++i) {
@@ -759,6 +760,7 @@ extern "C" bool opd2515_lpm_net_drain(void) {
 
 extern "C" bool opd2515_buttons_screen_hold_off(void);
 extern "C" void opd2515_buttons_screen_unhold(void);
+extern "C" bool opd2515_dpu_is_cold(void);
 
 // Returns -15 while the panel is on and -16 while an external display is on. ddr: { LLCC, DDR } x { address, low vote, high vote }, or null to leave the votes
 // alone. ddrRc: 1 not asked for, 0 lowered, <0 not lowered.
@@ -828,6 +830,10 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
         (void)sm8845_ufs_auto_hibern8_hold(false);
         sm8845_usbcon_printf("[lpm] no freeze: the external display is still on\r\n");
         return -16;
+    }
+    if (opd2515_dpu_is_cold()) {
+        gFreezeMdp.cold = true;
+        gFreezeMdp.want = false;
     }
     const uint32_t ms = clampFreezeSec(sec) * 1000u;
     const bool wdt = gWdtWanted && ms <= kWdtFreezeMaxMs;

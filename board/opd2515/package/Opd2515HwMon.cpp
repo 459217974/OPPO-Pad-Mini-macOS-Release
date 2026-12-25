@@ -60,6 +60,9 @@ uint32_t opd2515_cpu_wall_get(void);
 int      opd2515_cpu_wall_set(uint32_t mode);
 void     opd2515_cpu_wall_format(char *buf, uint32_t cap);
 extern volatile uint32_t opd2515_sleep_charge_retry;
+extern volatile uint32_t opd2515_disp_cold;
+int      opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
+void     opd2515_dispcold_format(char *buf, uint32_t cap);
 extern volatile uint32_t opd2515_poll_grid;
 extern volatile uint32_t opd2515_poll_grid_enters;
 extern volatile uint32_t opd2515_thermal_blind;
@@ -251,6 +254,7 @@ static struct sysctl_oid       gOidFpsCheckStatus = {};
 static struct sysctl_oid       gOidDpuFaultKeep = {};
 static struct sysctl_oid       gOidDpuFaultInject = {};
 static struct sysctl_oid       gOidDpuFaultStatus = {};
+static struct sysctl_oid       gOidDispCold = {}, gOidDispColdTest = {}, gOidDispColdStatus = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -1106,6 +1110,18 @@ static int sysctlDpuFaultStatus(struct sysctl_oid *, void *, int, struct sysctl_
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fault_format);
 }
 
+static int sysctlDispColdTest(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    const int rc = val > 0 ? opd2515_dispcold_test(static_cast<uint32_t>(val), 1000u) : -1;
+    return rc == 0 ? 0 : rc == -1 ? EINVAL : EBUSY;
+}
+
+static int sysctlDispColdStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 640u, opd2515_dispcold_format);
+}
+
 static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = opd2515_wifi_get_auto_rejoin() ? 1 : 0;
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -1570,6 +1586,9 @@ static void registerSysctls() {
     regChild(&gOidDpuFaultKeep, "dpu_fault_keep", kRwIntRoot, sysctlDpuFaultKeep, "I", "1: a display SMMU fault costs one picture; 0: it ends direct scan-out until restart");
     regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault of the panel, -1..-100 of the external display");
     regChild(&gOidDpuFaultStatus, "dpu_fault_status", kRoString, sysctlDpuFaultStatus, "A", "Display SMMU faults and direct scan-out state");
+    regSetting(&gOidDispCold, "disp_cold", &opd2515_disp_cold, 1, "System sleep: 1=the display controller is switched off and built up again after it, 0=it keeps its power");
+    regChild(&gOidDispColdTest, "disp_cold_test", kRwIntRoot, sysctlDispColdTest, "I", "Write 1..100: so many times panel off, display off for 1 s and on, panel on; no system sleep");
+    regChild(&gOidDispColdStatus, "disp_cold_status", kRoString, sysctlDispColdStatus, "A", "The display without power: switch, counts, last step and error, last test");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
