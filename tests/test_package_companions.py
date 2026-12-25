@@ -37,8 +37,8 @@ class CompanionPackagingTests(unittest.TestCase):
                    'mkdir -p "$1/OPDTouchControl.app"\nprintf "fresh app" > "$1/OPDTouchControl.app/fixture"\n')
         self.write("tools/tablet/OPDUnlock/build_and_install.sh",
                    'if [[ "${FAIL_UNLOCK:-}" == 1 ]]; then exit 9; fi\n'
-                   'mkdir -p "$1/OPDUnlockPlugin.bundle"\ntouch "$1/opd-unlockd" "$1/opd-unlock-ctl"\n')
-        for name in ("org.unixnu.opd-unlockd.plist", "restore_authdb.sh", "install.sh"):
+                   'mkdir -p "$1/OPDUnlockPlugin.bundle"\ntouch "$1/opd-unlockd" "$1/opd-unlock-ctl" "$1/opd-exit"\n')
+        for name in ("org.unixnu.opd-unlockd.plist", "org.unixnu.opd-exit.plist", "restore_authdb.sh", "install.sh"):
             self.write(f"tools/tablet/OPDUnlock/{name}", "fixture\n")
         for name in FILES:
             self.write(f"releases/{name}", f"previous {name}\n")
@@ -91,7 +91,7 @@ class CompanionPackagingTests(unittest.TestCase):
         with tarfile.open(self.releases / TOUCH) as tf:
             self.assertIn("OPDTouchControl.app/fixture", tf.getnames())
         with tarfile.open(self.releases / UNLOCK) as tf:
-            self.assertTrue({"install.sh", "OPDUnlockPlugin.bundle"} <= set(tf.getnames()))
+            self.assertTrue({"install.sh", "OPDUnlockPlugin.bundle", "opd-exit", "org.unixnu.opd-exit.plist"} <= set(tf.getnames()))
         checksums = {
             line[66:]: line[:64] for line in after["SHA256SUMS.txt"].decode().splitlines()
             if not line.startswith("#")

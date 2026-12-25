@@ -4,19 +4,24 @@
 #
 #   sudo bash install.sh              the background service opd-unlockd, which every tablet needs
 #   sudo bash install.sh --with-pin   also the PIN and pattern lock screen
+#   sudo bash install.sh --with-fast-exit     also opd-exit, which makes shutdown and restart shorter
+#   sudo bash install.sh --remove-fast-exit   only remove opd-exit
 #
 # Without --with-pin the lock screen plugin is only kept next to the service, where macOS does not load it; the control
 # center can install and remove it at any time. A plugin that is already installed is updated in either case, and whether
-# the PIN lock screen is on stays as it is.
+# the PIN lock screen is on stays as it is. An installed opd-exit is updated too.
 
 set -euo pipefail
 
 WITH_PIN=0
+FAST_EXIT=0
 PLUGIN_FAILED=0
 for arg in "$@"; do
   case "$arg" in
     --with-pin) WITH_PIN=1 ;;
-    -h|--help) sed -n '3,11p' "$0"; exit 0 ;;
+    --with-fast-exit) FAST_EXIT=1 ;;
+    --remove-fast-exit) FAST_EXIT=-1 ;;
+    -h|--help) sed -n '3,13p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -35,8 +40,20 @@ LIVE_PLUGIN="$ROOT/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"
 DAEMON_PLIST="$ROOT/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist"
 CTL="$ROOT/usr/local/bin/opd-unlock-ctl"
 SERVICE="system/org.unixnu.opd-unlockd"
+EXIT_PLIST="$ROOT/Library/LaunchDaemons/org.unixnu.opd-exit.plist"
+EXIT_SERVICE="system/org.unixnu.opd-exit"
+START=0
+if [ -z "$ROOT" ] || [ -n "${OPD_INSTALL_START:-}" ]; then START=1; fi
 
-for item in opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh \
+if [ "$FAST_EXIT" -eq -1 ]; then
+  [ "$START" -eq 0 ] || launchctl bootout "$EXIT_SERVICE" 2>/dev/null || true
+  rm -f "$EXIT_PLIST" "$BASE/opd-exit"
+  echo "PASS: opd-exit removed"
+  exit 0
+fi
+[ ! -e "$EXIT_PLIST" ] || FAST_EXIT=1
+
+for item in opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh opd-exit org.unixnu.opd-exit.plist \
             OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin; do
   [ -f "$KIT/$item" ] || { echo "FAIL: $item is missing from $KIT" >&2; exit 1; }
 done
@@ -75,21 +92,36 @@ fi
 # A self-built service has to be told which control center it can trust. The control center offers this too.
 "$CTL" confirm-control-center || echo "NOTE: confirm the control center later in its touch unlock settings"
 
-if [ -z "$ROOT" ] || [ -n "${OPD_INSTALL_START:-}" ]; then
-  launchctl enable "$SERVICE" 2>/dev/null || true
-  # Only loading the job again makes launchd read its plist, which names the Mach service the control center talks to.
-  # launchd refuses to load it until the old process has ended.
-  launchctl bootout "$SERVICE" 2>/dev/null || true
-  started=0
+# Only loading a job again makes launchd read its plist and start the new program. launchd refuses to load it until the
+# old process has ended.
+load_job() {
+  launchctl enable "$1" 2>/dev/null || true
+  launchctl bootout "$1" 2>/dev/null || true
   for _ in $(seq 40); do
-    if launchctl bootstrap system "$DAEMON_PLIST" 2>/dev/null; then started=1; break; fi
+    if launchctl bootstrap system "$2" 2>/dev/null; then return 0; fi
     sleep 0.5
   done
-  [ "$started" -eq 1 ] || { echo "FAIL: launchd did not load opd-unlockd; it starts at the next boot" >&2; exit 1; }
+  return 1
+}
+
+EXIT_FAILED=0
+if [ "$FAST_EXIT" -eq 1 ]; then
+  put opd-exit "$BASE/opd-exit" 0700
+  put org.unixnu.opd-exit.plist "$EXIT_PLIST" 0644
+  [ "$START" -eq 0 ] || load_job "$EXIT_SERVICE" "$EXIT_PLIST" || EXIT_FAILED=1
+fi
+
+if [ "$START" -eq 1 ]; then
+  # The plist names the Mach service the control center talks to.
+  load_job "$SERVICE" "$DAEMON_PLIST" ||
+    { echo "FAIL: launchd did not load opd-unlockd; it starts at the next boot" >&2; exit 1; }
   sleep 0.6
   pgrep -x opd-unlockd >/dev/null || { echo "FAIL: opd-unlockd did not start" >&2; exit 1; }
 fi
 
+if [ "$EXIT_FAILED" -eq 1 ]; then
+  echo "NOTE: launchd did not load opd-exit; it starts at the next boot" >&2
+fi
 if [ "$PLUGIN_FAILED" -eq 1 ]; then
   echo "FAIL: opd-unlockd installed, but the PIN and pattern lock screen was not installed or updated" >&2
   exit 1

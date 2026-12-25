@@ -117,17 +117,22 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 
 ### 2. 安装 `OPDUnlock`（后台服务，可选 PIN & 九宫格手势锁屏）
 
-`OPDUnlock` 分两部分：
+`OPDUnlock` 分三部分：
 
 - **后台服务 `opd-unlockd`（必装）**：保存屏幕方向和缩放、长按电源键关机、自动亮度、充电上限、合盖、自动降低刷新率、Wi-Fi 自动重连、显卡卡死恢复等偏好，负责空闲息屏和 `audiomxd` 空转保护，并让登录密码可以修改和同步。
 - **PIN & 九宫格手势锁屏（可选，默认不装）**：不安装或不启用时使用系统锁屏，由 `OPDTouchControl` 提供虚拟键盘，可以直接输入登录密码。
+- **关机收尾 `opd-exit`（可选，默认不装）**：关机和重启时，有两个系统驱动扩展和两个 U 盘文件系统助手不响应退出信号，launchd 要等到超时才强制结束，并写一份 `shutdown_stall` 报告。`opd-exit` 等桌面退出后立即结束这四个进程。U 盘以可写方式挂载、正在卸载、检查或格式化时，或者查不到状态时，不动文件系统助手。每次关机在 `/var/log/opd-exit.log` 记一行。
 
 ```bash
-# 组件包包含 opd-unlockd、opd-unlock-ctl、OPDUnlockPlugin.bundle、install.sh 与紧急恢复脚本 restore_authdb.sh
+# 组件包包含 opd-unlockd、opd-unlock-ctl、opd-exit、OPDUnlockPlugin.bundle、install.sh 与紧急恢复脚本 restore_authdb.sh
 mkdir -p /tmp/opdunlock && zstd -d releases/companion/OPDUnlock-kit.tar.zst -c | tar -xf - -C /tmp/opdunlock
 # 把 /tmp/opdunlock 复制到平板后，在平板上执行（加 --with-pin 同时安装 PIN 和手势锁屏）：
 sudo bash /tmp/opdunlock/install.sh
+# 加 --with-fast-exit 同时安装关机收尾；之后更新时会一起更新。只移除它：
+sudo bash /tmp/opdunlock/install.sh --remove-fast-exit
 ```
+
+查看关机收尾会处理哪些进程（只读）：`sudo "/Library/Application Support/org.unixnu.OPDUnlock/opd-exit" --check`。
 
 要使用 PIN 或手势，打开 `OPDTouchControl` → **触控解锁**，点「安装」，再设置 PIN 码或 3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐藏连线模式。同一页可以移除：先恢复系统登录窗口，再删除插件和保存的 PIN、手势。
 

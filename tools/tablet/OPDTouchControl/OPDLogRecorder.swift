@@ -534,6 +534,7 @@ final class OPDLogRecorder {
             ("/tmp/opd-keyboard-\(getuid()).log", "opd-keyboard.log"),
             ("/tmp/opd-keyboard-0.log", "opd-keyboard-login.log"),
             ("/var/log/opd-unlockd.err", "opd-unlockd.err"),
+            ("/var/log/opd-exit.log", "opd-exit.log"),
             ("/tmp/opd-pen-bridge.log", "opd-pen-bridge.log"),
             ("/tmp/opd-pen-bridge-stdout.log", "opd-pen-bridge-stdout.log")
         ]

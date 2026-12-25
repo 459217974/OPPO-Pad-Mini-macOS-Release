@@ -1,11 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build, sign & optionally deploy OPDUnlock (OPDUnlockPlugin.bundle + opd-unlockd + opd-unlock-ctl).
+# Build, sign & optionally deploy OPDUnlock (OPDUnlockPlugin.bundle + opd-unlockd + opd-unlock-ctl + opd-exit).
 #
 # Usage:
-#   bash tools/tablet/OPDUnlock/build_and_install.sh [--deploy [--with-pin]] [out_dir]
+#   bash tools/tablet/OPDUnlock/build_and_install.sh [--deploy [--with-pin] [--with-fast-exit]] [out_dir]
 #
-# --deploy runs install.sh on the tablet, which installs the PIN and pattern lock screen only with --with-pin.
+# --deploy runs install.sh on the tablet, which installs the PIN and pattern lock screen only with --with-pin and
+# opd-exit only with --with-fast-exit.
 
 set -euo pipefail
 
@@ -13,12 +14,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 DEPLOY=0
 WITH_PIN=""
+WITH_EXIT=""
 OUT_DIR=""
 
 for arg in "$@"; do
   case "$arg" in
     --deploy) DEPLOY=1 ;;
     --with-pin) WITH_PIN="--with-pin" ;;
+    --with-fast-exit) WITH_EXIT="--with-fast-exit" ;;
     *) OUT_DIR="$arg" ;;
   esac
 done
@@ -42,7 +45,7 @@ mkdir -p "$OUT_DIR"
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 
-echo "==> [1/4] Compiling opd-unlock-ctl & opd-unlockd..."
+echo "==> [1/4] Compiling opd-unlock-ctl, opd-unlockd & opd-exit..."
 clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$REPO_ROOT/board/opd2515/package" -I"$SCRIPT_DIR" \
@@ -57,6 +60,10 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -framework Foundation -framework OpenDirectory -framework Security -framework IOKit \
   -framework CoreFoundation -framework ApplicationServices -framework SystemConfiguration -framework ServiceManagement -lbsm \
   -o "$OUT_DIR/opd-unlockd"
+
+clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
+  -std=c++17 -O2 -Wall -Wextra -Werror \
+  "$SCRIPT_DIR/opd-exit.cpp" -o "$OUT_DIR/opd-exit"
 
 echo "==> [2/4] Compiling OPDUnlockPlugin (ObjC++ mechanism + Liquid Glass PIN/Pattern SwiftUI)..."
 clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
@@ -121,16 +128,17 @@ echo "    Signing identity: $SIGN_ID"
 
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlock-ctl"
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlockd"
+codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-exit"
 codesign --force --sign "$SIGN_ID" "$BUNDLE"
 
-echo "PASS: Built OPDUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), opd-unlockd, opd-unlock-ctl"
+echo "PASS: Built OPDUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), opd-unlockd, opd-unlock-ctl, opd-exit"
 
 if [ "$DEPLOY" -eq 1 ]; then
   echo "==> Deploying OPDUnlock suite to tablet over USB-C en1 SSH..."
-  python3 - "$REPO_ROOT" "$OUT_DIR" "$SCRIPT_DIR" "$WITH_PIN" <<'PY'
+  python3 - "$REPO_ROOT" "$OUT_DIR" "$SCRIPT_DIR" "$WITH_PIN $WITH_EXIT" <<'PY'
 import io, subprocess, sys, tarfile
 from pathlib import Path
-repo_root, out_dir, script_dir, with_pin = sys.argv[1:5]
+repo_root, out_dir, script_dir, options = sys.argv[1:5]
 sys.path.insert(0, str(Path(repo_root) / "scripts"))
 import ui_harness
 
@@ -145,12 +153,14 @@ try:
         tf.add(f"{out_dir}/OPDUnlockPlugin.bundle", arcname="OPDUnlockPlugin.bundle")
         tf.add(f"{out_dir}/opd-unlockd", arcname="opd-unlockd")
         tf.add(f"{out_dir}/opd-unlock-ctl", arcname="opd-unlock-ctl")
+        tf.add(f"{out_dir}/opd-exit", arcname="opd-exit")
         tf.add(f"{script_dir}/org.unixnu.opd-unlockd.plist", arcname="org.unixnu.opd-unlockd.plist")
+        tf.add(f"{script_dir}/org.unixnu.opd-exit.plist", arcname="org.unixnu.opd-exit.plist")
         tf.add(f"{script_dir}/restore_authdb.sh", arcname="restore_authdb.sh")
         tf.add(f"{script_dir}/install.sh", arcname="install.sh")
     stage = "/tmp/opd_unlock_stage"
     cmd = (f"rm -rf {stage} && mkdir -p {stage} && tar -xf - -C {stage} && "
-           f"echo macos | sudo -S bash {stage}/install.sh {with_pin}; rc=$?; rm -rf {stage}; exit $rc")
+           f"echo macos | sudo -S bash {stage}/install.sh {options}; rc=$?; rm -rf {stage}; exit $rc")
     p = subprocess.run(ssh.base_args() + [cmd], input=buf.getvalue(), capture_output=True, timeout=30)
     sys.stdout.write(p.stdout.decode(errors="replace"))
     if p.stderr:

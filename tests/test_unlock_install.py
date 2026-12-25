@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""install.sh of OPDUnlock: the background service is always installed, the PIN lock screen only on request."""
+"""install.sh of OPDUnlock: the background service is always installed, the PIN lock screen and
+opd-exit only on request."""
 from __future__ import annotations
 
 import os
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "tools/tablet/OPDUnlock"
 BASE = "Library/Application Support/org.unixnu.OPDUnlock"
 LIVE = "Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"
+EXIT_PLIST = "Library/LaunchDaemons/org.unixnu.opd-exit.plist"
 BINARY = "Contents/MacOS/OPDUnlockPlugin"
 
 # Stands in for opd-unlock-ctl: logs the command, and puts the packaged plugin in place for install-plugin.
@@ -34,13 +36,13 @@ exit 0
 # Stands in for launchctl: like launchd, it reads the plist only in bootstrap and refuses a job that is still loaded.
 LAUNCHCTL = """#!/bin/bash
 root="$OPD_INSTALL_ROOT"
-echo "$1" >> "$root/launchctl.log"
+echo "$*" >> "$root/launchctl.log"
 case "$1" in
   bootout) echo 2 > "$root/ending" ;;
   bootstrap)
     left="$(cat "$root/ending" 2>/dev/null || echo 0)"
     [ "$left" -gt 0 ] && { echo $((left - 1)) > "$root/ending"; exit 37; }
-    cp "$3" "$root/loaded.plist" ;;
+    cp "$3" "$root/loaded-$(basename "$3")" ;;
 esac
 exit 0
 """
@@ -54,8 +56,9 @@ class UnlockInstallTests(unittest.TestCase):
         self.root.mkdir()
         self.write(self.kit / "OPDUnlockPlugin.bundle" / BINARY, "new plugin")
         self.write(self.kit / "opd-unlockd", "new service")
+        self.write(self.kit / "opd-exit", "new exit")
         self.write(self.kit / "opd-unlock-ctl", CTL)
-        for name in ("install.sh", "restore_authdb.sh", "org.unixnu.opd-unlockd.plist"):
+        for name in ("install.sh", "restore_authdb.sh", "org.unixnu.opd-unlockd.plist", "org.unixnu.opd-exit.plist"):
             self.write(self.kit / name, (SRC / name).read_text(encoding="utf-8"))
 
     @staticmethod
@@ -111,19 +114,48 @@ class UnlockInstallTests(unittest.TestCase):
         self.assertNotEqual(self.install().returncode, 0)
         self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_an_update_makes_launchd_read_the_new_plist(self):
+    def install_and_start(self, *args):
         for name, text in (("launchctl", LAUNCHCTL), ("pgrep", "#!/bin/bash\nexit 0\n")):
             self.write(self.kit / "bin" / name, text)
             (self.kit / "bin" / name).chmod(0o755)
-        self.write(self.root / "loaded.plist", "old")
         path = f"{self.kit / 'bin'}:{os.environ['PATH']}"
-        result = self.install(OPD_INSTALL_START="1", PATH=path)
+        result = self.install(*args, OPD_INSTALL_START="1", PATH=path)
         self.assertEqual(result.returncode, 0, result.stderr)
-        with (self.root / "loaded.plist").open("rb") as f:
+
+    def test_an_update_makes_launchd_read_the_new_plist(self):
+        self.write(self.root / "loaded-org.unixnu.opd-unlockd.plist", "old")
+        self.install_and_start()
+        self.assertNotIn("opd-exit", self.text("launchctl.log"))
+        with (self.root / "loaded-org.unixnu.opd-unlockd.plist").open("rb") as f:
             loaded = plistlib.load(f)
         header = (SRC / "OPDUnlockXpc.h").read_text(encoding="utf-8")
         service = re.search(r'kMachService = "([^"]+)"', header).group(1)
         self.assertEqual(loaded["MachServices"], {service: True})
+
+    def test_opd_exit_is_not_installed_by_default(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.assertFalse((self.root / EXIT_PLIST).exists())
+        self.assertFalse((self.root / BASE / "opd-exit").exists())
+
+    def test_opd_exit_is_installed_updated_and_removed(self):
+        self.install_and_start("--with-fast-exit")
+        with (self.root / "loaded-org.unixnu.opd-exit.plist").open("rb") as f:
+            program = plistlib.load(f)["ProgramArguments"]
+        self.assertEqual(program, [f"/{BASE}/opd-exit"])
+        self.assertEqual(self.text(f"{BASE}/opd-exit"), "new exit")
+
+        self.write(self.kit / "opd-exit", "newer exit")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.text(f"{BASE}/opd-exit"), "newer exit")
+
+        (self.root / "launchctl.log").unlink()
+        self.install_and_start("--remove-fast-exit")
+        self.assertEqual(self.text("launchctl.log").split(), ["bootout", "system/org.unixnu.opd-exit"])
+        self.assertFalse((self.root / EXIT_PLIST).exists())
+        self.assertFalse((self.root / BASE / "opd-exit").exists())
+        self.assertEqual(self.text(f"{BASE}/opd-unlockd"), "new service")
+
+        self.assertEqual(self.install("--remove-fast-exit").returncode, 0)  # nothing left to remove
 
     def test_every_reason_has_a_text_in_the_control_center(self):
         code = "".join((SRC / n).read_text(encoding="utf-8") for n in ("OPDPluginSetup.h", "OPDUnlockSystem.h"))

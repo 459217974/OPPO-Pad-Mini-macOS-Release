@@ -190,7 +190,7 @@ bash tools/tablet/OPDTouchControl/build_and_install.sh
 # 2. OPDCamera（原生前后双摄 CMIOExtension）
 bash tools/tablet/OPDCamera/build_and_install.sh
 
-# 3. OPDUnlock（后台服务 + 可选的 PIN & 九宫格锁屏插件；默认仅构建，--deploy 推送并安装服务，再加 --with-pin 安装插件）
+# 3. OPDUnlock（后台服务 + 可选的 PIN & 九宫格锁屏插件；默认仅构建，--deploy 推送并安装服务，再加 --with-pin 安装插件、--with-fast-exit 安装关机收尾 opd-exit）
 bash tools/tablet/OPDUnlock/build_and_install.sh
 
 # 4. OPDPenBridge（OPPO Pencil 3 桥接）

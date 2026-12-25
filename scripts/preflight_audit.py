@@ -55,6 +55,7 @@ TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 KBD_HID_CORE_HOST_TEST_CPP = ROOT / "tests/kbd_hid_core_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
+EXIT_HOST_TEST_CPP = ROOT / "tests/exit_host_test.cpp"
 PANEL_POLICY_HOST_TEST_CPP = ROOT / "tests/panel_policy_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
@@ -712,6 +713,7 @@ def gate_c_host_unit_test(
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("kbd_hid_core_host_test", KBD_HID_CORE_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("exit_host_test", EXIT_HOST_TEST_CPP),
         ("panel_policy_host_test", PANEL_POLICY_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
@@ -1441,6 +1443,7 @@ def gate_c_host_unit_test(
          ["scripts/diag_airdrop.py", "board/opd2515/package/Opd2515Bluetooth.c", "board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_unlock_install", "tests/test_unlock_install.py",
          ["tools/tablet/OPDUnlock/install.sh", "tools/tablet/OPDUnlock/org.unixnu.opd-unlockd.plist",
+          "tools/tablet/OPDUnlock/org.unixnu.opd-exit.plist",
           "tools/tablet/OPDUnlock/OPDUnlockXpc.h", "tools/tablet/OPDUnlock/OPDPluginSetup.h",
           "tools/tablet/OPDUnlock/OPDUnlockSystem.h", "tools/tablet/OPDTouchControl/OPDPanelCore.swift"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),

@@ -110,20 +110,22 @@ CAM_INSTALL
     | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDCamera-kit.tar.zst"
 fi
 
-# 3. OPDUnlock-kit (opd-unlockd + opd-unlock-ctl + plist + install.sh + restore_authdb.sh, and OPDUnlockPlugin.bundle,
-#    which install.sh only puts in use on request)
+# 3. OPDUnlock-kit (opd-unlockd + opd-unlock-ctl + plist + install.sh + restore_authdb.sh, and OPDUnlockPlugin.bundle
+#    and opd-exit + plist, which install.sh only puts in use on request)
 if want_kit "unlock"; then
   echo "==> [3/5] Building & packaging OPDUnlock-kit.tar.zst..."
   UL_OUT="$STAGE_ROOT/OPDUnlock"
   mkdir -p "$UL_OUT"
   bash "$REPO_ROOT/tools/tablet/OPDUnlock/build_and_install.sh" "$UL_OUT"
   cp -a "$REPO_ROOT/tools/tablet/OPDUnlock/org.unixnu.opd-unlockd.plist" "$UL_OUT/"
+  cp -a "$REPO_ROOT/tools/tablet/OPDUnlock/org.unixnu.opd-exit.plist" "$UL_OUT/"
   cp -a "$REPO_ROOT/tools/tablet/OPDUnlock/restore_authdb.sh" "$UL_OUT/"
-  chmod 0644 "$UL_OUT/org.unixnu.opd-unlockd.plist"
+  chmod 0644 "$UL_OUT/org.unixnu.opd-unlockd.plist" "$UL_OUT/org.unixnu.opd-exit.plist"
   cp -a "$REPO_ROOT/tools/tablet/OPDUnlock/install.sh" "$UL_OUT/"
   chmod 0755 "$UL_OUT/restore_authdb.sh" "$UL_OUT/install.sh"
   tar -C "$UL_OUT" -cf - \
-    OPDUnlockPlugin.bundle opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh install.sh \
+    OPDUnlockPlugin.bundle opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist \
+    opd-exit org.unixnu.opd-exit.plist restore_authdb.sh install.sh \
     | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDUnlock-kit.tar.zst"
 fi
 
