@@ -51,6 +51,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "VtEncode.h"
+#include "VtLost.h"
 #include "VtPieces.h"
 #include "VtReplies.h"
 #include "VtRoom.h"
@@ -83,6 +84,10 @@ volatile uint32_t vt_host_encoder_props = 1;
 // kern.opd2515.vt_size_change. A stream that changes its picture size or bit depth inside it, which VP9 and AV1 do at a key picture
 // without a word of the container's. 0: CAPTURE stays as it was set up and the device waits. 1: it is set up again (changeCapture).
 volatile uint32_t vt_host_size_change = 1;
+// kern.opd2515.vt_lost_frame. After a frame that did not get to the device (no memory, a piece missing, too many waiting) 1: the frames
+// kept to start a session again from go, that one being missing among them, and where no frame after it can be decoded right
+// (LostFrame) they are dropped up to the next sync sample. 0: only a frame too large for the device lets the kept ones go.
+volatile uint32_t vt_host_lost_frame = 0;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
@@ -486,6 +491,10 @@ struct Session {
     bool evict = false, resync = false;
     uint64_t evictDrainUntil = 0;   // evicted with frames inside the codec: drained first, till then (evictNow)
     bool idleDrained = false;   // drained for having been given nothing for IdleDrainMs, since the last frame given
+    // Under Client::lock, as the dfrms are; teardown clears `lost`, a new device session starting at a sync sample or with the frames
+    // kept. pieceSync: the frame coming in pieces is a sync sample, as far as its first piece tells.
+    LostFrame lost;
+    bool pieceSync = false;
     // Decode order (the device's display delay 0, set at startSession): a frame out for every one given, as soon as it is
     // decoded -- what Apple's host does. Only then is a synchronous dfrm answered after its frame's Demt (replies); in
     // display order the device keeps frames back till later ones come, and a player waiting on each would wait for ever.
@@ -3011,6 +3020,7 @@ void teardown(Session *s) {
     s->decodeOrder = false;
     s->sentDemtCount = 0;
     s->idleClosed = s->finished = s->evict = s->resync = false;
+    s->lost.clear();
     s->evictDrainUntil = 0;
     s->idleDrained = false;
     s->statIn = s->statOut = s->statDropped = 0;
@@ -3611,7 +3621,8 @@ int64_t presentationUs(const Atom &sbuf) {
 }
 
 // Whether a sample is a sync sample: HEVC IRAP (16-23), H.264 IDR (5), VP9 KEY_FRAME, or AV1 OBU_SEQUENCE_HEADER.
-bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
+// `cut`: only its front is there (syncNalUnits).
+bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end, bool cut = false) {
     if (s->codec == cc("vp09")) {
         if (end <= p) return false;
         const uint8_t b0 = p[0];
@@ -3621,28 +3632,14 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
         return !showExisting && !interFrame;
     }
     if (s->codec == cc("av01")) {
-        if (s->statIn == 0) return true;
+        if (s->statIn == 0 && !s->lost.waiting()) return true;
         return qcom_iris_av1_has_sequence_header(p, uint32_t(end - p));
     }
-    while (uint32_t(end - p) > s->nalLength) {
-        uint32_t length = 0;
-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-        p += s->nalLength;
-        if (!length || length > uint32_t(end - p)) return false;
-        if (hevcSession(s)) {
-            const unsigned type = (p[0] >> 1) & 0x3f;
-            if (type < 32) return type >= 16 && type <= 23;
-        } else {
-            const unsigned type = p[0] & 0x1f;
-            if (type >= 1 && type <= 5) return type == 5;
-        }
-        p += length;
-    }
-    return false;
+    return syncNalUnits(p, end, s->nalLength, hevcSession(s), cut);
 }
 
 // dfrm: the frame's NAL units as Annex B, kept for the worker (selector 3 never waits for an OUTPUT buffer).
-int queueFrame(Session *s, const uint8_t *m, uint32_t n);
+int queueFrame(Session *s, const uint8_t *m, uint32_t n, bool &sync);   // sync: whether the frame is a sync sample
 
 // Not to be answered by the caller: held (FrameReplies).
 constexpr int Deferred = 1;
@@ -3654,9 +3651,13 @@ constexpr unsigned LetGoTries = 3;
 // A frame never queued: handed over failed, and then the dfrm answered (what the caller is to answer it with, or Deferred: a
 // synchronous one waits for the Demt's answer, in either order). The answer alone ends nothing: VTDecompressionSession only logs
 // the error of it and counts the frame as being decoded until a Demt names it (VTDecompressionSessionWaitForAsynchronousFrames
-// would not return).
-int answerFailed(Session *s, int64_t frame, uint64_t request, bool sync, int32_t error) {
+// would not return). `key`: the frame is a sync sample. The device never sees it: see vt_host_lost_frame.
+int answerFailed(Session *s, int64_t frame, uint64_t request, bool sync, bool key, int32_t error) {
     IOLockLock(s->lock);
+    if (vt_host_lost_frame) {
+        clearReplay(s);
+        if (s->outputStreaming) s->lost.refused(rawBitstreamSession(s), key);
+    }
     const bool deferred = sync && s->replies.holdFailed(frame, request);
     IOLockUnlock(s->lock);
     handOverDropped(s, frame, false, error);
@@ -3671,8 +3672,9 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     IOLockLock(s->lock);
     const bool deferred = sync && s->decodeOrder && s->replies.hold(frame, request, false);
     IOLockUnlock(s->lock);
-    int error = queueFrame(s, m, n);
-    for (unsigned tries = 1; error == LetGo && tries < LetGoTries; ++tries) error = queueFrame(s, m, n);
+    bool key = false;
+    int error = queueFrame(s, m, n, key);
+    for (unsigned tries = 1; error == LetGo && tries < LetGoTries; ++tries) error = queueFrame(s, m, n, key);
     if (error == LetGo) {
         // Dropped, and with it the frames kept to start again from, which it is missing from.
         IOLockLock(s->lock);
@@ -3682,7 +3684,7 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
         vt_host_frames_in = vt_host_frames_in + 1;
         error = 0;
     }
-    if (error) return answerFailed(s, frame, request, sync, error);
+    if (error) return answerFailed(s, frame, request, sync, key, error);
     if (!deferred && !sync) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
@@ -3704,7 +3706,7 @@ uint32_t pieceRoom(const Client *c, const Session *s) {
     return roomForPieces(others);
 }
 
-int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+int queueFrame(Session *s, const uint8_t *m, uint32_t n, bool &sync) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
     s->finished = false;
@@ -3716,7 +3718,12 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
-    const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    if (vt_host_lost_frame && s->lost.drops(sync)) {
+        handOverDropped(s, frame, false);
+        vt_host_frames_in = vt_host_frames_in + 1;
+        return 0;
+    }
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -3861,6 +3868,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         }
     }
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
+    s->lost.queued(sync);
     ++s->pendingFrames;
     ++s->statIn;
     if (!s->outstandingCount) s->av1QuietSince = mach_absolute_time();
@@ -4049,7 +4057,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         using Pieces = decltype(Session::pieces);
         if (!s && (h.flags & FlagPiece)) break;
         const Pieces::Result taken = s ? s->pieces.take(m, n, h, [&] { return pieceRoom(c, s); }) : Pieces::Result::Whole;
-        if (taken == Pieces::Result::Held) break;
+        if (taken == Pieces::Result::Held) {
+            int64_t first;
+            const uint8_t *data, *end;
+            if (vt_host_lost_frame && paramS64(m, n, cc(",frm"), first))
+                s->pieceSync = frontOfSample(m, n, data, end) && syncSample(s, data, end, true);
+            break;
+        }
         if (taken == Pieces::Result::Joined) {
             m = s->pieces.bytes();
             n = s->pieces.size();
@@ -4069,7 +4083,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         if (taken == Pieces::Result::Failed) {
             error = s->pieces.error();
             failed(107, error);
-            error = answerFailed(s, s->pieces.frame(), h.request, sync, error);
+            error = answerFailed(s, s->pieces.frame(), h.request, sync, s->pieceSync, error);
         } else if (s) {
             error = queueFrameAnswered(s, m, n, h.request, sync);
         }

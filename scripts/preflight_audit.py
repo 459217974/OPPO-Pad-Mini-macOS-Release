@@ -90,6 +90,7 @@ FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
+VT_HOST_HOST_TEST_CPP = ROOT / "tests/vt_host_host_test.cpp"
 IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_AV1_HOST_TEST_C = ROOT / "tests/iris_av1_host_test.c"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
@@ -857,6 +858,32 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_vt_host():
+        label = "vt_host_host_test"
+        iris_dir = PKG_DIR / "qcom_iris"
+        inc_dirs = [ROOT / "tests/host_shims_vt", iris_dir / "kernel", iris_dir / "include"]
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O1", "-fsanitize=address,undefined"]
+        cxx = _host_cc(cxx=True)
+        deps = _collect_local_includes([VT_HOST_HOST_TEST_CPP, *sorted(inc_dirs[0].rglob("*.h"))], inc_dirs)
+        key = _compute_cache_key(label, deps, [cxx, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
+            c = subprocess.run([cxx, *flags, *incs, str(VT_HOST_HOST_TEST_CPP), "-lpthread", "-o", str(exe)], capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_fw_replay():
         label = "fw_loader_replay_host_test"
         srcs = [
@@ -1050,6 +1077,8 @@ def gate_c_host_unit_test(
             jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
         if IRIS_MEDIA_HOST_TEST_CPP.is_file():
             jobs.append(_run_iris_media)
+        if VT_HOST_HOST_TEST_CPP.is_file():
+            jobs.append(_run_vt_host)
         if IRIS_CORE_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_core_host_test", IRIS_CORE_HOST_TEST_C,
                                           ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))

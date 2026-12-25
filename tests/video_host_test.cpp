@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "../board/opd2515/package/qcom_iris/kernel/VtLost.h"
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtPieces.h"
@@ -1105,6 +1106,59 @@ static void testFrameReplies() {
     }
 }
 
+static void testLostFrames() {
+    using namespace vtwire;
+    // selfContained (VP9, AV1), a sync sample lost: whether a frame that is none is dropped after it.
+    for (const bool selfContained : {false, true})
+        for (const bool sync : {false, true}) {
+            LostFrame lost;
+            assert(!lost.waiting() && !lost.drops(false));
+            lost.refused(selfContained, sync);
+            assert(lost.drops(false) == (selfContained || sync) && !lost.drops(true));
+            lost.queued(false);
+            lost.refused(false, false);   // another one lost ends nothing
+            assert(lost.waiting() == (selfContained || sync));
+            lost.queued(true);
+            assert(!lost.waiting() && !lost.drops(false));
+            lost.refused(true, true);
+            lost.clear();
+            assert(!lost.waiting());
+        }
+    struct { Message sample; uint32_t lengthBytes; bool hevc, cut, sync; } const cases[] = {
+        {{0, 0, 0, 2, 0x65, 1}, 4, false, false, true},
+        {{0, 0, 0, 2, 0x41, 1}, 4, false, false, false},
+        {{0, 0, 0, 2, 0x09, 1, 0, 0, 0, 2, 0x06, 5, 0, 0, 0, 2, 0x65, 1}, 4, false, false, true},   // behind a delimiter and an SEI
+        {{0, 2, 0x67, 1, 0, 2, 0x41, 1}, 2, false, false, false},
+        {{0, 0, 0, 3, 0x26, 1, 1}, 4, true, false, true},                                          // HEVC IDR_W_RADL (19)
+        {{0, 0, 0, 3, 0x2a, 1, 1}, 4, true, false, true},                                          // CRA (21)
+        {{0, 0, 0, 3, 0x02, 1, 1}, 4, true, false, false},
+        {{0, 0, 0, 3, 0x40, 1, 1, 0, 0, 0, 3, 0x26, 1, 1}, 4, true, false, true},                  // behind a VPS (32)
+        {{0, 1, 0, 0, 0x65, 1}, 4, false, true, true},                                             // cut in its slice
+        {{0, 1, 0, 0, 0x65, 1}, 4, false, false, false},
+        {{0, 1, 0, 0, 0x41, 1}, 4, false, true, false},
+        {{0, 1, 0, 0, 0x06, 1}, 4, false, true, false},                                            // before its slice: cannot tell
+        {{0, 0, 0, 0, 0x65}, 4, false, true, false},
+        {{0, 0, 0, 2}, 4, false, true, false},
+        {{}, 4, false, true, false},
+    };
+    for (const auto &c : cases)
+        assert(syncNalUnits(c.sample.data(), c.sample.data() + c.sample.size(), c.lengthBytes, c.hevc, c.cut) == c.sync);
+    // The front of the sample in a first piece: the atoms name the length of the whole.
+    Message m = dfrmHeader(1, 0), sbuf;
+    const uint8_t sizes[] = {0, 1, 0, 0, 's', 'b', 'u', 'f', 0, 0, 0, 12, 's', 't', 'i', 'a', 1, 2, 3, 4, 0, 0, 0xf0, 0, 's', 'd', 'a', 't', 9, 8, 7};
+    sbuf.assign(sizes, sizes + sizeof sizes);
+    addPara(m, ",sbf", "=sbf", sbuf.data(), sbuf.size());
+    const uint8_t *data = nullptr, *end = nullptr;
+    assert(frontOfSample(m.data(), uint32_t(m.size()), data, end) && end - data == 3 && data[0] == 9 && end == m.data() + m.size());
+    // Cut anywhere before the sample's bytes: none found, and no read outside.
+    for (size_t n = 0; n < sizeof sizes - 3; ++n) {
+        Message part = dfrmHeader(1, 0);
+        addPara(part, ",sbf", "=sbf", sbuf.data(), n);
+        part.shrink_to_fit();
+        assert(!frontOfSample(part.data(), uint32_t(part.size()), data, end));
+    }
+}
+
 int main() {
     testMessagePieces();
     testFrameReplies();
@@ -1120,6 +1174,7 @@ int main() {
     testChangeAtLast();
     testRoomVictims();
     testUcRegionAndQueueWrap();
+    testLostFrames();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
     testEncoderFrameRate();
