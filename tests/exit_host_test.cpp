@@ -127,6 +127,27 @@ void testRoundsAreLimited() {
 }
 
 #ifdef __APPLE__
+// Runs in a child process with only /dev/null open. Returns 0, or the number of the check that failed.
+int checkOpenDisk() {
+    const int null = open("/dev/null", O_RDWR);
+    if (null < 0) return 1;
+    for (int fd = 0; fd < 3; ++fd)
+        if (dup2(null, fd) != fd) return 1;
+    for (int fd = 3; fd < getdtablesize(); ++fd) close(fd);
+
+    if (openDisk(getpid()) != Volume::none) return 2;
+    const int device = open("/dev/zero", O_RDWR); // stands in for a disk
+    if (device < 0 || openDisk(getpid()) != Volume::writable) return 3;
+    close(device);
+    const int readOnly = open("/dev/zero", O_RDONLY);
+    if (readOnly < 0 || openDisk(getpid()) != Volume::none) return 4;
+    close(readOnly);
+
+    // The answer reaches the parent; a USB stick in the computer running the test makes it writable for every program.
+    MacSystem sys;
+    return sys.volume(getpid()) == mountedVolumes() ? 0 : 5;
+}
+
 void testMacSystem(const char *self) {
     MacSystem sys;
     std::vector<Process> running;
@@ -135,17 +156,16 @@ void testMacSystem(const char *self) {
     assert(!own.empty() && own.substr(own.rfind('/')) == std::string(self).substr(std::string(self).rfind('/')));
     assert(sys.path(999999999).empty());
 
-    assert(openDisk(getpid()) == Volume::none);
-    const int device = open("/dev/zero", O_RDWR); // stands in for a disk
-    assert(device >= 0 && openDisk(getpid()) == Volume::writable);
-    close(device);
-    const int readOnly = open("/dev/zero", O_RDONLY);
-    assert(readOnly >= 0 && openDisk(getpid()) == Volume::none);
-    close(readOnly);
+    // Whatever starts the test may hand it a terminal, which is a writable device too: ask about a child without one.
+    fflush(nullptr);
+    const pid_t child = fork();
+    if (child == 0) _exit(checkOpenDisk());
+    int status = 0;
+    assert(child > 0 && waitpid(child, &status, 0) == child);
+    if (status != 0) fprintf(stderr, "checkOpenDisk: wait status 0x%x, exit code %d\n", status, WEXITSTATUS(status));
+    assert(status == 0);
     assert(openDisk(999999999) == Volume::unknown);
 
-    // The answer reaches the parent; a USB stick in the computer running the test makes it writable for every program.
-    assert(sys.volume(getpid()) == mountedVolumes());
     assert(answerWithin(200, [] { usleep(30 * 1000 * 1000); return Volume::none; }) == Volume::unknown);
 }
 #endif
