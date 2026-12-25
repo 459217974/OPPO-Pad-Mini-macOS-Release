@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Real-source Mac host unit tests (ASan+UBSan) for Opd2515StylusProto.h.
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +9,28 @@
 
 #include "Opd2515StylusProto.h"
 #include "../tools/tablet/OPDPenBridge/PenPressure.h"
+#include <sys/types.h>
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+// The kernel's side of kern.opd2515_pen_uplink, for PenUplink.h.
+static int gUplinkErrno = 0;
+static size_t gUplinkLen = 44;
+static uint32_t gUplinkAnswerLen = 4;
+static int fakeUplinkSysctl(const char *name, void *out, size_t *outLen, void *in, size_t inLen) {
+    assert(std::strcmp(name, "kern.opd2515_pen_uplink") == 0 && inLen == 8 && *outLen == 44);
+    if (gUplinkErrno != 0) { errno = gUplinkErrno; return -1; }
+    uint32_t ask[2], head[3];
+    std::memcpy(ask, in, sizeof(ask));
+    head[0] = ask[0] + 1u; head[1] = ask[1]; head[2] = gUplinkAnswerLen;
+    std::memcpy(out, head, sizeof(head));
+    *outLen = gUplinkLen;
+    return 0;
+}
+#define sysctlbyname fakeUplinkSysctl
+#include "../tools/tablet/OPDPenBridge/PenUplink.h"
+#undef sysctlbyname
+#endif
 
 using namespace opd2515_stylus;
 
@@ -533,6 +556,45 @@ static void testReasons() {
     for (uint32_t k = 1; k < kLossKinds; ++k) assert(std::strcmp(penLossName(k), "?") != 0);
 }
 
+// Messages from the controller to the pen: each one, in order, also when several come between two readings.
+static void testUplinkRing() {
+    PenUplinkRing r;
+    PenUplinkRing::Msg m;
+    assert(!r.next(0, m) && !r.newest(m) && r.from(~0u) == 0);
+    for (uint8_t i = 1; i <= 3; ++i) { const uint8_t d[4] = {6, i, 0, 0}; assert(r.put(d, 4, 100u + i)); }
+    uint32_t seen = 0;
+    for (uint8_t i = 1; i <= 3; ++i) {
+        assert(r.next(seen, m) && m.seq == i && m.len == 4 && m.data[1] == i && m.ms == 100u + i);
+        seen = m.seq;
+    }
+    assert(!r.next(seen, m));
+    assert(r.newest(m) && m.seq == 3);
+    for (uint8_t i = 4; i <= 20; ++i) { const uint8_t d[4] = {6, i, 0, 0}; r.put(d, 4, 100u + i); }
+    assert(r.next(seen, m) && m.seq == 13 && m.data[1] == 13);  // eight are kept
+    assert(r.from(~0u) == 20 && r.from(5) == 5 && !r.next(r.from(~0u), m));
+
+    const uint8_t again[4] = {7, 1, 2, 3}, other[4] = {7, 1, 2, 4};
+    for (uint32_t ms = 1000; ms < 1200; ms += 8) r.put(again, 4, ms);   // the same in every frame: once each 100 ms
+    assert(r.seq == 22 && r.same == 23);
+    assert(r.put(other, 4, 1200) && r.put(again, 4, 1201) && r.seq == 24);  // back to the first one: not a repetition
+
+    const uint8_t big[40] = {};
+    assert(!r.put(big, 33, 0) && !r.put(big, 3, 0) && !r.put(big, 0, 0) && !r.put(nullptr, 4, 0));
+    assert(r.seq == 24 && r.bad == 4);
+}
+
+static void testUplinkWaitOfTheBridge() {
+#ifdef __APPLE__
+    opd_pen_uplink m = {};
+    assert(opd_pen_uplink_wait(6, 250, &m) == 0 && m.seq == 7 && m.age_ms == 250 && m.len == 4);
+    gUplinkAnswerLen = 33;
+    assert(opd_pen_uplink_wait(6, 0, &m) == EPERM);     // not an answer to this question
+    gUplinkAnswerLen = 4; gUplinkLen = 30;
+    assert(opd_pen_uplink_wait(6, 0, &m) == EPERM);
+    for (int e : {EPERM, ENOENT, EINTR, ENXIO}) { gUplinkErrno = e; assert(opd_pen_uplink_wait(6, 0, &m) == e); }
+#endif
+}
+
 int main() {
     testBlePressureScaling();
     testIsqrt();
@@ -546,6 +608,8 @@ int main() {
     testBusyDriver();
     testControllerRestartEndsLine();
     testReasons();
-    std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + contact holds + HID ID 8 ASan+UBSan 100%% OK)\n");
+    testUplinkRing();
+    testUplinkWaitOfTheBridge();
+    std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + contact holds + uplink ring + HID ID 8 ASan+UBSan 100%% OK)\n");
     return 0;
 }
