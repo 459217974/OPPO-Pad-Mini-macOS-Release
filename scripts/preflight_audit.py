@@ -1277,6 +1277,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    relocate_test = ROOT / "tests/test_relocate_text_fixups.py"
+    if run_portable and relocate_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_relocate_text_fixups",
+                relocate_test,
+                [ROOT / "scripts/relocate_text_fixups.py", ROOT / "board/opd2515/board.toml",
+                 ROOT / "board/opd2515/configs/text-fixup-places.toml"],
+            )
+        )
+
     cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
     if run_portable and cs_bitmap_test.is_file():
         jobs.append(

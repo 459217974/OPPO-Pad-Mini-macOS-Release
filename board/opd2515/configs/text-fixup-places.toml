@@ -1,0 +1,19 @@
+# Places of board.toml text fixups in other macOS builds that scripts/relocate_text_fixups.py cannot confirm alone.
+# [<target build>], then "<file>+<offset in board.toml>" = "<offset in the target build>", both hex. Offsets only, no
+# instructions. Each place was read in the disassembly of both builds; none of them has run on the device yet.
+
+["26C62"]
+# The function was recompiled: a different stack layout, and the loop walks its items through type metadata. It holds three
+# `fmov d0, #20.0`, as the old one does, in the same roles: the start of the running x position before the loop (this one,
+# saved to [x29, #-0x130]), the gap added after each item (454e10), and the margin of the next function (455080).
+"MenuBarAgent+447874" = "454890"
+# Only the end of the preceding function was recompiled. The entry's own function is the same: the constant is saved to
+# [x29, #-0x90] and followed by the same reads of the item array.
+"MenuBarAgent+44802c" = "455080"
+# One instruction ahead of the entry reads an instance variable at a different offset (0x26a, 0x282). The status flag test,
+# the entry and its branch destination are the same.
+"rapportd+cf2ec" = "cfe04"
+# The load after the removed call reads a global through a page register set up in an earlier branch, so its low 12 bits
+# moved with the data (the adrp + add three instructions later forms the same address). The entry keeps that instruction
+# as the target has it; the call that is removed is the same.
+"dyld_shared_cache_arm64e.17+162dcac" = "19f3cac"
