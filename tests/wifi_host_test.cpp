@@ -806,6 +806,63 @@ static void testWpa2And80211Loopback() {
     assert(sess.gtkKeyIdx == 1u && memcmp(sess.gtk, gtkPlain + 8, 16) == 0);
 }
 
+// A key message of an access point, by IEEE 802.11-2020 12.7.2: `data` (a multiple of 8 bytes) goes out wrapped; without `ptk` no check sum
+static std::vector<uint8_t> keyMessage(const uint8_t *to, const uint8_t *from, uint16_t info, uint8_t replay, const uint8_t *nonce,
+                                       const std::vector<uint8_t> &data, const uint8_t *ptk) {
+    const size_t n = data.empty() ? 0 : data.size() + 8;
+    std::vector<uint8_t> f(113 + n, 0);
+    memcpy(&f[0], to, 6); memcpy(&f[6], from, 6);
+    f[12] = 0x88; f[13] = 0x8e; f[14] = 2; f[15] = 3; f[16] = uint8_t((95 + n) >> 8); f[17] = uint8_t(95 + n);
+    f[18] = 2; f[19] = uint8_t(info >> 8); f[20] = uint8_t(info); f[22] = 16; f[30] = replay;
+    if (nonce) memcpy(&f[31], nonce, 32);
+    f[111] = uint8_t(n >> 8); f[112] = uint8_t(n);
+    if (n) assert(aesKeyWrap(ptk + 16, data.data(), data.size(), &f[113]));
+    if (ptk) {
+        uint8_t mic[20];
+        hmacSha1(ptk, 16, &f[14], f.size() - 14, nullptr, 0, mic);
+        memcpy(&f[14 + 81], mic, 16);
+    }
+    return f;
+}
+
+// Somebody else in the network sends a message 1 to the connected station. The next group key must arrive all the same.
+static void testEapolSource() {
+    const uint8_t sta[6] = {0x02,0x25,0x15,0x77,0x50,0x01}, ap[6] = {0xaa,0xbb,0xcc,0xdd,0xee,0xff}, other[6] = {0x0a,1,2,3,4,5}, none[6] = {};
+    uint8_t pmk[32], anonce[32], foreignNonce[32], snonce[32], ptk[48], reply[256], scratch[512];
+    memset(pmk, 0x3c, 32); memset(anonce, 0xa1, 32); memset(foreignNonce, 0x77, 32); memset(snonce, 0x5a, 32);
+    deriveWpa2Ptk(pmk, ap, sta, anonce, snonce, ptk);
+    const auto gtk = [](uint8_t index, uint8_t fill) {
+        std::vector<uint8_t> d = { 0xdd, 22, 0x00, 0x0f, 0xac, 0x01, index, 0x00 };
+        d.insert(d.end(), 16, fill);
+        return d;
+    };
+    Wpa2Session s;
+    wpa2InitSession(&s, sta, ap, pmk, snonce);
+    EapolSource from = {};
+    from.joins();
+    const auto arrives = [&](const std::vector<uint8_t> &f) {   // as dpProcessRxCookie does it
+        return from.takes(&f[6], ap) ? wpa2ProcessEapol(&s, f.data(), uint32_t(f.size()), reply, sizeof(reply), scratch) : EapolAction{};
+    };
+    assert(arrives(keyMessage(sta, ap, 0x008a, 1, anonce, {}, nullptr)).sendReply);
+    const EapolAction third = arrives(keyMessage(sta, ap, 0x13ca, 2, anonce, gtk(1, 0x21), ptk));
+    assert(third.installPtk && third.installGtk && third.completed);
+    // Proof that the message is dangerous: the engine by itself answers it and forgets the session key
+    Wpa2Session copy = s;
+    const auto bad = keyMessage(sta, other, 0x008a, 9, foreignNonce, {}, nullptr);
+    assert(wpa2ProcessEapol(&copy, bad.data(), uint32_t(bad.size()), reply, sizeof(reply), scratch).sendReply && memcmp(copy.ptk, ptk, 48) != 0);
+    const EapolAction foreign = arrives(bad);
+    assert(!foreign.sendReply && from.foreign == 1 && memcmp(s.ptk, ptk, 48) == 0);
+    const EapolAction group = arrives(keyMessage(sta, ap, 0x1382, 3, nullptr, gtk(2, 0x43), ptk));
+    assert(!group.micFailed && group.installGtk && !group.installPtk && group.sendReply && s.gtkKeyIdx == 2 && s.gtk[0] == 0x43);
+    // An authenticator that does not use the BSSID is good until the BSSID speaks, and again in the next association
+    from.joins();
+    assert(from.takes(other, ap) && from.takes(other, ap) && from.takes(ap, ap) && !from.takes(other, ap) && from.takes(ap, ap) && from.foreign == 2);
+    from.joins();
+    assert(from.takes(other, ap) && from.foreign == 2);
+    // Without an access point nobody may speak
+    assert(!from.takes(other, none) && !from.takes(none, none) && from.foreign == 4);
+}
+
 static void testApple80211Abi() {
     // _Apple80211Associate2 (26C5035r): absolute wire offsets, independent of the C++ layouts.
     const uint8_t bssid[] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
@@ -2935,6 +2992,7 @@ int main() {
     testCeHtcWmiWire();
     testDpAndHttCodecs();
     testWpa2And80211Loopback();
+    testEapolSource();
     testApple80211Abi();
     testHttAddbaAndReoCmd();
     testWpa3Interop();
