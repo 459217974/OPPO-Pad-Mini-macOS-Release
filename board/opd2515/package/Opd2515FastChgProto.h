@@ -584,6 +584,7 @@ struct SvoocFsm {
     uint8_t  overCurrStreak;   // consecutive slow ticks where actual/sent > target
     uint8_t  lastCmdHandled;   // previous adapter cmd (for TX_FAIL retry on cmd 0x03)
     uint8_t  errCount;
+    bool     badUnanswered;    // set by the caller: a command that does not exist gets no answer
     uint8_t  replyHead;        // [0x163]: starts 0x1 (SVOOC), falls back 0x6 (VOOC30) -> 0x5 (VOOC20)
     uint8_t  headRetry;        // [0xa1]: starts 3; keeps replyHead across 3 head=5 frames before fallback
     bool     triedVooc30;      // [0x208]: 0 -> try VOOC30 next, 1 -> fall back to VOOC20
@@ -633,6 +634,9 @@ static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) 
         }
     }
 }
+
+// Frames come every 44..48 ms. After this long without one while the pumps run the stock driver stops them (VOOC_COMMU_EVENT_TIME).
+constexpr uint64_t kSvoocSilenceMs = 200u;
 
 // Called when SC8547D VOOC_FLAG reports TX_FAIL (0x08). Mirrors oplus_voocphy_interrupt_handler
 // (0x1fcae8..0x1fcb9c): re-arm 0x7f if the failed TX was our cmd 0x03 reply.
@@ -859,6 +863,8 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
         s.errCount++;
         if (s.errCount >= 3u) out.abortSession = true;
         payload7 = 0x00u;
+        // No answer: the chip then sends the last voltage by itself. 0x00 would say "3.4 V", from which the adapter concludes that the cable is bad.
+        doSend = !s.badUnanswered;
     }
 
     // Mutually exclusive step decrement before sending (oplus_voocphy_send_mesg_to_adapter @ 0x200b18)

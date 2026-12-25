@@ -1038,6 +1038,14 @@ uint32_t readCpStatusAndAdc(BbI2cBus &bus, Sc8547Adc &outAdc, bool readAdc) {
     return faults;
 }
 
+// Reading the flags clears them, so whoever reads them in a SuperVOOC session looks here. True: the session ends.
+__attribute__((noinline))
+bool masterFault(uint32_t faults) {
+    if (faults == 0u || !gFc.masterCpOn || !guards()) return false;
+    traceAppendLine("MASTER FAULT=0x%x", faults);
+    return true;
+}
+
 struct SvoocRun { uint8_t sessionCap, thermalCap; };
 
 // Every 400 ms of a SuperVOOC session: the pumps, the battery, the limits. Not null: why the session ends.
@@ -1045,7 +1053,7 @@ __attribute__((noinline))
 const char *svoocSlowTick(BbI2cBus &mb, SvoocRun &run, uint32_t dtMs) {
     uint8_t &sessionCap = run.sessionCap, &thermalCap = run.thermalCap;
     // Feed master WDT even between heartbeats
-    (void)readCpStatusAndAdc(mb, gFc.masterAdc, gFc.masterCpOn);
+    if (masterFault(readCpStatusAndAdc(mb, gFc.masterAdc, gFc.masterCpOn))) return "master-fault";
     if (pumpStopped(gFc.masterLook, gFc.masterCpOn, gFc.statRead, gFc.statBuf[0])) {
         traceAppendLine("MASTER STOPPED 06=%02x read=%u", gFc.statBuf[0], gFc.statRead ? 1u : 0u);
         return "pump-stopped";
@@ -1168,6 +1176,7 @@ void runSvoocSession(uint8_t initLevel) {
     if (thermalCap < effInit) effInit = thermalCap;
     uint8_t lastEffTarget = effInit;
     svoocFsmInit(gFc.fsm, effInit);
+    gFc.fsm.badUnanswered = guards();
     gFc.dualCp = {};
     gFc.masterAdc = {};
     gFc.slaveAdc = {};
@@ -1216,6 +1225,7 @@ void runSvoocSession(uint8_t initLevel) {
         }
         svoocFsmSetTargetCurr(gFc.fsm, effTarget);
 
+        const uint64_t lookMs = nowMs();       // a frame that has come by now is seen below, however late this thread is
         // Poll GPIO61 active-low IRQ or VOOC_FLAG
         bool justAnsweredRx = false;
         const bool irqLow = ((mmioRd32(wIrq.va, 0x04u) & 1u) == 0u);
@@ -1320,7 +1330,7 @@ void runSvoocSession(uint8_t initLevel) {
                         }
                     }
                 } else {
-                    (void)readCpStatusAndAdc(mb, gFc.masterAdc, false);
+                    if (masterFault(readCpStatusAndAdc(mb, gFc.masterAdc, false))) { exitReason = "master-fault"; break; }
                 }
             }
         }
@@ -1329,6 +1339,7 @@ void runSvoocSession(uint8_t initLevel) {
         const uint64_t idleMs = tNow - lastRxMs;
         if (!gFc.fsm.firstFrameOk && idleMs > 2500ULL) { exitReason = "no-handshake"; break; }
         if (gFc.fsm.firstFrameOk && idleMs > 3000ULL) { exitReason = "rx-timeout"; break; }
+        if (gFc.masterCpOn && guards() && lookMs > lastRxMs + kSvoocSilenceMs) { exitReason = "silence"; break; }
 
         // Phase-lock slow-path I2C (slave CP reads/toggles) right after answering an RX frame
         // so it lands in the ~40 ms quiet window between heartbeats instead of colliding with

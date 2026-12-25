@@ -89,6 +89,10 @@ struct World {
     uint64_t fedAt[2] = {};
     uint32_t enables = 0u, watchdogs = 0u;
     uint32_t enableMs = 0u;                 // so long did the pumps run
+    bool     quiet = false;                 // the adapter says nothing any more
+    uint8_t  odd = 0xffu;                   // its next question is this command
+    uint32_t answered = 0u;                 // answers written to the pump's sender
+    uint8_t  flag0f = 0u;                   // fault bits of register 0x0f, gone once they are read
     bool     deaf = false;                  // the pumps' status can no longer be read
     bool     stuck[2] = {};                 // this pump does not listen when it is told to stop; its own watchdog still works
     uint32_t bothOn = 0u;                   // the input was given back while a pump ran
@@ -266,6 +270,7 @@ struct BbI2cBus {
         if (reg == kScRegDeviceId) return kScId8547D;
         if (reg == kScRegConvStat) return pumpOn(chip) ? 0x04u : 0x00u;
         if (reg == kScRegCtrl2Wdt) return r[reg];
+        if (reg == 0x0fu && chip == kMaster) { const uint8_t v = W.flag0f; W.flag0f = 0u; return v; }
         if (reg >= kScRegAdcIbusHi && reg < kScRegAdcIbusHi + 10u) {
             const uint32_t ma = pumpedMa() / (pumpOn(kSlave) ? 2u : 1u);
             const uint32_t raw[5] = { (chip == kMaster || pumpOn(kSlave)) ? ma * 1000u / 1875u : 0u, (W.vbus ? W.mv : 0u) * 100u / 375u, (W.vbus ? W.mv : 0u) / 5u,
@@ -297,6 +302,7 @@ struct BbI2cBus {
         }
         if (chip == kMaster && reg == kScRegVoocCtrl && val == 0x81u) { W.step = 0u; W.frameAt = now() + 60u; }
         if (chip == kSwitch && reg == kWasRegSwSelect && (val & 0x80u) != 0u && (r[reg] & 0x80u) == 0u) W.toPump++;
+        if (chip == kMaster && reg == kScRegVoocTxHi) W.answered++;
         r[reg] = val;
         return 0;
     }
@@ -483,6 +489,7 @@ static void pumps() {
 // The questions of an OPPO adapter up to charging, then one for the battery's voltage every 46 ms.
 static uint8_t voocQuestion() {
     const auto frame = [](unsigned m) { return static_cast<uint8_t>((4u << 5) | ((m & 15u) << 1)); };
+    if (W.odd != 0xffu) { const uint8_t m = W.odd; W.odd = 0xffu; return frame(m); }
     const uint32_t s = W.step++;
     if (s == 0u) return frame(4u);
     if (s == 1u) return frame(12u);
@@ -499,7 +506,7 @@ static uint8_t voocQuestion() {
 }
 static void vooc() {
     uint8_t *r = W.r[kMaster];
-    if (W.kind != kVooc || !W.vbus || r[kScRegVoocCtrl] != 0x81u || (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u || now() < W.frameAt) return;
+    if (W.kind != kVooc || W.quiet || !W.vbus || r[kScRegVoocCtrl] != 0x81u || (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u || now() < W.frameAt) return;
     W.frameAt = now() + 46u;
     W.frames++;
     r[kScRegVoocRxData] = voocQuestion();
@@ -1066,6 +1073,65 @@ static void testInputStaysOn() {
     same("without the guard: a pump next to the input", W.bothOn != 0u ? 1u : 0u, 1u);
 }
 
+// A fault of the master pump is told once, to whoever reads it first. True: the pump is off 0.6 s after a fault at this moment.
+static bool faultStops(uint32_t guard, uint32_t ms) {
+    begin(kVooc);
+    opd2515_fastchg_switch_set(kOpdChargeGuards, guard);
+    bool on = true;
+    at(20000u + ms, [] { assert(pumpOn(kMaster)); W.flag0f = 0x40u; });   // the battery's voltage is too high
+    at(20600u + ms, [&] { on = pumpOn(kMaster); });
+    run(21);
+    assert(on || W.bothOn == 0u);
+    return !on;
+}
+static void testFaultSeenOnce() {
+    uint32_t missed = 0u;
+    for (uint32_t ms = 0u; ms < 460u; ++ms) {
+        if (faultStops(0u, ms)) continue;
+        missed++;                                                      // the look between two frames has taken it
+        same("a pump with a fault", faultStops(1u, ms) ? 0u : 1u, 0u);
+        assert(logHas("MASTER FAULT") && logHas("teardown: master-fault"));
+    }
+    assert(missed != 0u);
+    for (uint32_t ms = 0u; ms < 460u; ms += 20u) same("a pump with a fault", faultStops(1u, ms) ? 0u : 1u, 0u);
+}
+
+// The adapter falls silent: 200 ms later the pumps stop. A thread that comes late has not heard silence.
+static void testSilence() {
+    begin(kVooc);
+    uint32_t on = 1u, before = 0u;
+    at(20000u, [] { assert(pumpOn(kMaster)); W.quiet = true; });
+    at(20150u, [&] { before = pumpOn(kMaster) ? 1u : 0u; });
+    at(20300u, [&] { on = pumpOn(kMaster) || pumpOn(kSlave) ? 1u : 0u; });
+    run(22);
+    same("150 ms of silence at most", before, 1u);
+    same("pumps after 300 ms of silence", on, 0u);
+    assert(logHas("teardown: silence") && W.fw[kPropIclOrSusp] == -1);
+    for (uint32_t ms = 150u; ms < 900u; ms += 50u) {
+        begin(kVooc);
+        W.hangAt = now() + 20000u;
+        W.hangMs = ms;
+        run(40);
+        same("sessions with a late thread", W.sessions, 1u);
+        assert(W.hungAt != 0u && !logHas("silence"));
+    }
+}
+
+// A command that does not exist gets no answer, as long as the pumps run. It is not the end either.
+static void testOddCommand() {
+    const uint8_t odd[] = { 0x0u, 0xeu, 0xfu };
+    for (uint32_t guard = 0u; guard < 2u; ++guard) for (const uint8_t cmd : odd) {
+        begin(kVooc);
+        opd2515_fastchg_switch_set(kOpdChargeGuards, guard);
+        uint32_t frames = 0u, answers = 0u;
+        at(20000u, [&] { frames = W.frames; answers = W.answered; W.odd = cmd; });
+        at(21000u, [&] { frames = W.frames - frames; answers = W.answered - answers; });
+        run(30);
+        same("frames without an answer", frames - answers, guard);
+        same("sessions with an odd command", W.sessions, 1u);
+    }
+}
+
 static void testEverything() {
     testCharges();
     testComputer();
@@ -1090,6 +1156,9 @@ int main(int argc, char **) {
     gGuards = 1u;
     testDeafPump();
     testInputStaysOn();
+    testFaultSeenOnce();
+    testSilence();
+    testOddCommand();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
