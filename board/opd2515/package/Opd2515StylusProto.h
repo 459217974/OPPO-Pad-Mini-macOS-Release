@@ -419,7 +419,7 @@ static inline void smoothStylusSample(StylusFilter &st, const StylusSample &raw,
 // on the glass. Waiting is measured in milliseconds, because neither side has a fixed rate.
 //
 // Without `on` a frame without pressure ends the line at once, a lost position ends it after kPenLostFrames frames and
-// kPenLostMs, and missing frames end it after kPenQuietMs.
+// kPenLostMs, and missing frames end it after kPenQuietMs. A damaged frame says nothing about the pen: it counts as missing.
 //
 // With `on` a gap is waited out and nothing is reported meanwhile: the tip stays where it was, so a line that really ends
 // has no tail and one that goes on is joined. Every real lift is later by the wait, and dots that follow each other faster
@@ -510,8 +510,8 @@ struct StylusContact {
     StylusSample last;              // as reported
     bool     near    = false;       // the pen is in range, as far as macOS knows
     bool     down    = false;       // its tip is down, as far as macOS knows
-    uint8_t  misses  = 0;           // frames without a position since the last one with it, up to kPenLostFrames ...
-    uint8_t  lostWhy = kLossNone;   // ... and why the first of them had none
+    uint8_t  misses  = 0;           // frames without a position since the last one with it, up to kPenLostFrames
+    uint8_t  lostWhy = kLossNone;   // why the first frame since the last position had none, damaged ones included
     bool     waiting = false;       // the pressure is gone and the hold runs
     uint8_t  upWhy   = kLossNone;
     uint32_t upMs    = 0;
@@ -526,16 +526,18 @@ struct StylusContact {
             if (!near) return false;
             const uint8_t why = raw.loss != kLossNone ? raw.loss : static_cast<uint8_t>(kLossNoTip);
             ++n.frames[why];
-            if (misses == 0u) lostWhy = why;
+            if (lostWhy == kLossNone) lostWhy = why;
+            if (!hold.on && why == kLossBadFrame) return false;     // quiet() ends the line
             if (misses < kPenLostFrames) ++misses;
             if (hold.on) return gap(p, nowMs, out);
             if (misses < kPenLostFrames || penAge(nowMs, seenMs) < kPenLostMs) return false;
-            leave(lostWhy, nowMs, out);
+            leave(gapWhy(), nowMs, out);
             return true;
         }
         const uint32_t away = lostMs(nowMs);
-        if (down && (misses != 0u || away > kPenGapMs)) bridge(misses != 0u ? lostWhy : static_cast<uint8_t>(kLossQuiet), away);
+        if (down && (lostWhy != kLossNone || away > kPenGapMs)) bridge(gapWhy(), away);
         misses = 0u;
+        lostWhy = kLossNone;
         seenMs = nowMs;
         busyMs = 0u;
         near = true;
@@ -569,7 +571,7 @@ struct StylusContact {
         if (!near) return false;
         if (hold.on) return gap(p, nowMs, out);
         if (penAge(nowMs, seenMs) < kPenQuietMs) return false;
-        leave(misses != 0u ? lostWhy : static_cast<uint8_t>(kLossQuiet), nowMs, out);
+        leave(gapWhy(), nowMs, out);
         return true;
     }
 
@@ -581,6 +583,7 @@ struct StylusContact {
     }
 
 private:
+    uint8_t gapWhy() const { return lostWhy != kLossNone ? lostWhy : static_cast<uint8_t>(kLossQuiet); }
     void look(uint32_t nowMs) {
         const uint32_t since = penAge(nowMs, lookMs);
         if (near && since > kPenLookMs) {
@@ -608,7 +611,7 @@ private:
         const bool onGlass = down && p.pressed() && penAge(nowMs, p.atMs) <= kPenFreshMs;
         const uint32_t limit = onGlass ? hold.pressedMs : misses != 0u ? hold.lostMs : hold.quietMs;
         if (lostMs(nowMs) < limit) return false;
-        leave(misses != 0u ? lostWhy : static_cast<uint8_t>(kLossQuiet), nowMs, out);
+        leave(gapWhy(), nowMs, out);
         return true;
     }
     void bridge(uint8_t why, uint32_t ms) {
@@ -635,6 +638,7 @@ private:
         lift(why, nowMs, out);
         near = false;
         misses = 0u;
+        lostWhy = kLossNone;
         flt.reset();
         last.inRange = false;
         last.buttons = 0u;

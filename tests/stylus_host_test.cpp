@@ -222,12 +222,13 @@ static void testBlePressureScaling() {
 
 // ---- when a line begins and ends ----
 // The lift rule for pen_hold=0, written down on its own: tip and range follow every frame with a position; without one the
-// pen is gone after three frames and 20 ms, without frames after 40 ms.
+// pen is gone after three frames and 20 ms, without frames after 40 ms. A damaged frame changes nothing.
 struct PlainRule {
     bool active = false;
     uint32_t misses = 0, seen = 0;
     uint8_t flags = 0;
-    bool frame(bool position, uint32_t press, uint32_t now) {
+    bool frame(bool position, bool damaged, uint32_t press, uint32_t now) {
+        if (damaged) return false;
         if (position) {
             active = true; misses = 0; seen = now;
             flags = static_cast<uint8_t>(kFlagInRange | (press >= kTipPressDeadzone ? kFlagTipSwitch : 0u));
@@ -251,7 +252,7 @@ struct Pen {
     PenPressure p;
     uint32_t now = 1000, frameMs = 8, pressMs = 8, x = 5000;
     uint32_t nextFrame = 1000, nextPress = 1000;
-    bool position = true, frames = true;
+    bool position = true, frames = true, damaged = false;
     uint32_t press = 6000;
     uint32_t ups = 0, downs = 0, leaves = 0, upAt = 0, leftAt = 0, upX = 0, lastContactX = 0;
     bool tip = false, near = false;
@@ -270,8 +271,8 @@ struct Pen {
     }
     StylusSample sample() {
         StylusSample raw{};
-        raw.loss = kLossWeak;
-        if (!position) return raw;
+        raw.loss = damaged ? kLossBadFrame : kLossWeak;
+        if (damaged || !position) return raw;
         raw = StylusSample{};
         raw.valid = raw.inRange = true;
         x = 5000u + (x + 10u) % 15000u;
@@ -307,10 +308,11 @@ static void testHoldOffIsThePlainRule() {
             pen.now += 1u + (rnd(60) == 0u ? 30u + rnd(120) : rnd(6));      // now and then the driver is busy
             if (rnd(3) == 0u) pen.p.came(rnd(3) == 0u ? rnd(6) : rnd(16384), pen.now);
             pen.position = rnd(10) < 7u;
+            pen.damaged = rnd(4) == 0u;
             StylusSample o{};
             bool want, got;
             if (rnd(10) < 4u) {
-                want = rule.frame(pen.position, pen.p.value, pen.now);
+                want = rule.frame(pen.position, pen.damaged, pen.p.value, pen.now);
                 got = pen.c.frame(pen.sample(), pen.p, pen.now, o);
             } else {
                 want = rule.quiet(pen.now);
@@ -349,6 +351,37 @@ static void testHoldOffIsThePlainRule() {
     late.position = false;
     late.p.came(6000, late.now + 21u);
     assert(!late.c.frame(late.sample(), late.p, late.now + 21u, o));
+
+    // Damaged frames do not end a line, alone or together with frames without a position. The next position goes on with it.
+    for (uint32_t weak = 0; weak < 3; ++weak) {
+        Pen bad(false);
+        bad.p.came(6000, 1000);
+        bad.took(bad.c.frame(bad.sample(), bad.p, bad.now, o), o);
+        assert(bad.tip);
+        for (uint32_t k = 0; k < 3; ++k) {
+            bad.now += 8;
+            bad.damaged = k >= weak;
+            bad.position = false;
+            assert(!bad.c.frame(bad.sample(), bad.p, bad.now, o) && !bad.c.quiet(bad.p, bad.now, o));
+        }
+        bad.now += 8;                           // 32 ms after the last position
+        bad.damaged = false;
+        bad.position = true;
+        bad.took(bad.c.frame(bad.sample(), bad.p, bad.now, o), o);
+        const uint8_t why = weak != 0u ? kLossWeak : kLossBadFrame;
+        assert(bad.tip && bad.downs == 1 && bad.ups == 0 && bad.c.n.downs == 1);
+        assert(bad.c.n.frames[kLossBadFrame] == 3u - weak && bad.c.n.bridged[why] == 1 && bad.c.n.ups[why] == 0);
+    }
+    // Nothing but damaged frames: the first look after 40 ms that finds none ends the line, and the reason says so.
+    // The next gap has a reason of its own.
+    Pen broken(false);
+    broken.run(100);
+    const uint32_t whole = broken.c.seenMs;
+    broken.damaged = true;  broken.run(100);
+    assert(broken.ups == 1 && broken.upAt - whole == 41u && broken.leaves == 1 && broken.c.n.ups[kLossBadFrame] == 1);
+    broken.damaged = false; broken.run(100);
+    broken.frames = false;  broken.run(100);
+    assert(broken.ups == 2 && broken.c.n.ups[kLossBadFrame] == 1 && broken.c.n.ups[kLossQuiet] == 1);
 
     // The reasons are counted here too: one lost pressure value cuts the line.
     Pen cut(false);
