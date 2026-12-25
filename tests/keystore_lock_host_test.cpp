@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C: locked login sessions. The state table, the board, the selectors with their callers, waiting and sysctls
-// (Opd2515KeyStoreGrace.cpp over tests/host_shims_aks), and opd-unlockd's answers.
+// (Opd2515KeyStoreGrace.cpp over tests/host_shims_aks), opd-unlockd's answers, and the call counts.
 #include "host_shims_aks/AksHostKernel.h"
 
 #include <cassert>
@@ -10,6 +10,7 @@
 
 #include "../board/opd2515/package/Opd2515KeyStoreGrace.cpp"
 #include "OPDScreenLockDelay.h"
+#include "Opd2515KeyStoreCalls.h"
 
 using opd_host::caller;
 using opd_host::clockMs;
@@ -332,6 +333,25 @@ static void testDaemonProtocol() {
     assert(handle(r, o) == Outcome::changed && saves == 1);
 }
 
+static void testCalls() {
+    using namespace opd2515_aks;
+    static CallCounts c{};
+    std::vector<char> out(kCallText, 'x');
+    assert(formatCalls(c, out.data(), out.size(), std::snprintf) == 0 && !out[0]);
+    c.add(9, 0);
+    c.add(9, static_cast<int32_t>(0xe00002e2));
+    c.add(9, 0);
+    c.add(0x4f504401, 0);
+    c.add(0x4f504404, 0);
+    c.add(176, 1);
+    c.add(UINT32_MAX, 2);
+    formatCalls(c, out.data(), out.size(), std::snprintf);
+    assert(std::string(out.data()) == "9 3 1 0xe00002e2\nopd1 1 0 0x0\nopd4 1 0 0x0\nother 2 2 0x2\n");
+    for (CallCounts::Slot &s : c.slots) s = {UINT32_MAX, UINT32_MAX, -1};
+    const size_t n = formatCalls(c, out.data(), out.size(), std::snprintf);
+    assert(n < out.size() && !out[n] && std::string(out.data(), n).find("\nother 4294967295 ") != std::string::npos);
+}
+
 int main() {
     testTable();
     testKinds();
@@ -339,5 +359,6 @@ int main() {
     testSelectors();
     testBootArgument();
     testDaemonProtocol();
-    std::puts("PASS: keystore_lock_host_test (delays, callers, checks by opd-unlockd, old and missing opd-unlockd, switch)");
+    testCalls();
+    std::puts("PASS: keystore_lock_host_test (delays, callers, checks by opd-unlockd, old and missing opd-unlockd, switch, counts)");
 }

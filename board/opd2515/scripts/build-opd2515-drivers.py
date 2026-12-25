@@ -3515,6 +3515,7 @@ sources = [
     KITS / 'Opd2515KeyStoreGraceProto.h',
     KITS / 'Opd2515KeyStoreGraceService.h',
     KITS / 'Opd2515KeyStoreLock.h',
+    KITS / 'Opd2515KeyStoreCalls.h',
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
     KITS / 'Opd2515BatteryPack.h',
