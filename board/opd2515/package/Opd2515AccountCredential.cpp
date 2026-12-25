@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+// OPPO Pad Mini (OPD2515): password-bound account credentials for AppleKeyStore.
+//
+// aks-fv=1 (off by default) answers the credential selectors (74-78, 84, 85) used by opendirectoryd. A verified login
+// that names an AppleCredentialManager (ACM) context is recorded there, which is what password dialogs look at.
+//
+// The device root is derived from the chip id, which is not secret: it ties a verifier to this tablet, and the password
+// is the only secret in it. Passwords are never logged, and every buffer that held one is wiped.
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+#include <sys/kauth.h>
+#include <sys/random.h>
+#include <sys/systm.h>
+
+#include "Opd2515AccountCredential.h"
+#include "Opd2515FvCredential.h"
+
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
+
+using namespace opd2515_sec;
+
+namespace {
+
+IOLock *gLock;  // one password check at a time; guards gLimiter
+FvLimiter gLimiter;
+
+unsigned bootArgument(const char *name) {
+    unsigned value = 0;
+    return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : 0;
+}
+
+bool lockCredentials() {
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *fresh = IOLockAlloc();
+        if (!fresh) return false;
+        if (__atomic_compare_exchange_n(&gLock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lock = fresh;
+        } else {
+            IOLockFree(fresh);
+        }
+    }
+    IOLockLock(lock);
+    return true;
+}
+
+bool copyRoot(void *, uint8_t out[32]) {
+    uint8_t id[32];
+    const size_t n = native_aks_device_id(id, sizeof(id));
+    if (!n) return false;
+    HmacSha256 mac(id, n);
+    mac.update("OPD2515 chip id root v1", 23);
+    mac.final(out);
+    return true;
+}
+
+bool randomBytes(void *, uint8_t *out, size_t n) {
+    read_random(out, static_cast<u_int>(n));
+    return true;
+}
+
+uint64_t seconds(void *) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns / NSEC_PER_SEC;
+}
+
+constexpr FvOps kFv = {nullptr, copyRoot, randomBytes, seconds, &gLimiter};
+
+// ---- AppleCredentialManager ----
+
+IOService *copyCredentialManager() {
+    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
+    if (!matching) return nullptr;
+    OSIterator *found = IOService::getMatchingServices(matching);
+    matching->release();
+    if (!found) return nullptr;
+    IOService *service = OSDynamicCast(IOService, found->getNextObject());
+    if (service) service->retain();
+    found->release();
+    return service;
+}
+
+IOReturn addAcmCredential(IOService *acm, const OSSymbol *function, uint8_t *packet, size_t n) {
+    IOMemoryDescriptor *in = IOMemoryDescriptor::withAddress(packet, n, kIODirectionOut);
+    if (!in) return kIOReturnNoMemory;
+    AcmCommandContext context = {};
+    context.session = kAcmKernelSession;
+    context.command = kAcmAddCredential;
+    uint32_t outSize = 0;
+    const IOReturn rc = acm->callPlatformFunction(function, true, in, nullptr, &outSize, &context);
+    in->release();
+    return rc;
+}
+
+// Reports the password as verified in the caller's ACM context: one record for the passcode, one for the SecureToken.
+// Without acm_fastsim ACM waits for a Secure Enclave that this device does not have, so nothing is sent then.
+IOReturn authorize(const FvReply &reply) {
+    if (bootArgument("acm_fastsim") != 1) return kIOReturnNotReady;
+    IOService *acm = copyCredentialManager();
+    const OSSymbol *function = OSSymbol::withCString("performCommandV3");
+    IOReturn rc = kIOReturnNotReady;
+    if (acm && function) {
+        uint8_t packet[kAcmSecureTokenPacket];
+        acmPasscodePacket(reply.acmHandle, packet);
+        rc = addAcmCredential(acm, function, packet, kAcmPasscodePacket);
+        if (rc == kIOReturnSuccess) {
+            acmSecureTokenPacket(reply.acmHandle, reply.user, reply.token, packet);
+            rc = addAcmCredential(acm, function, packet, kAcmSecureTokenPacket);
+        }
+        wipe(packet, sizeof(packet));
+    }
+    if (rc != kIOReturnSuccess) IOLog("OPD2515-FV: ACM did not take the credential, rc=0x%x\n", rc);
+    OSSafeReleaseNULL(function);
+    OSSafeReleaseNULL(acm);
+    return rc;
+}
+
+// ---- AppleKeyStore user client ----
+
+IOReturn writeReply(IOExternalMethodArguments *args, const void *data, size_t n) {
+    if (IOMemoryDescriptor *memory = args->structureOutputDescriptor) {
+        if (n > memory->getLength()) return kIOReturnNoSpace;
+        IOReturn rc = memory->prepare();
+        if (rc != kIOReturnSuccess) return rc;
+        const IOByteCount written = memory->writeBytes(0, data, n);
+        rc = memory->complete();
+        if (written != n) return kIOReturnVMError;
+        args->structureOutputDescriptorSize = static_cast<uint32_t>(n);
+        return rc;
+    }
+    if (!args->structureOutput || n > args->structureOutputSize) return kIOReturnNoSpace;
+    memcpy(args->structureOutput, data, n);
+    args->structureOutputSize = static_cast<uint32_t>(n);
+    return kIOReturnSuccess;
+}
+
+struct FvWork {
+    uint8_t request[kFvMaxRequest];
+    FvReply reply;
+};
+
+// Number of scalars; the last two are the address and length of the request, except for 78 and 85.
+uint32_t fvScalarCount(uint32_t selector) {
+    switch (selector) {
+    case kFvNewToken: case kFvRewrapVerifier: return 2;
+    case kFvVerify: case kFvNewVerifier: return 3;
+    case kFvProtection: return 4;
+    case kFvBlobSize: return 1;
+    default: return 0;
+    }
+}
+
+IOReturn fvCall(uint32_t selector, IOExternalMethodArguments *args, FvWork &work) {
+    const uint32_t scalars = fvScalarCount(selector);
+    if (args->scalarInputCount != scalars || (scalars && !args->scalarInput)) return kIOReturnBadArgument;
+    size_t n;
+    if (selector == kFvBlobSize || selector == kFvBlobState) {
+        n = args->structureInputSize;
+        if ((n && !args->structureInput) || n > sizeof(work.request)) return kIOReturnBadArgument;
+        if (n) memcpy(work.request, args->structureInput, n);
+    } else {
+        const uint64_t address = args->scalarInput[scalars - 2], length = args->scalarInput[scalars - 1];
+        if (!address || !length || length > sizeof(work.request)) return kIOReturnBadArgument;
+        n = static_cast<size_t>(length);
+        if (copyin(static_cast<user_addr_t>(address), work.request, n)) return kIOReturnVMError;
+    }
+    if (!lockCredentials()) return kIOReturnNoMemory;
+    IOReturn rc = handleFv(kFv, selector, scalars ? args->scalarInput[0] : 0, {work.request, n}, work.reply);
+    IOLockUnlock(gLock);
+    if (rc == kIOReturnSuccess && work.reply.authorize) rc = authorize(work.reply);
+    if (rc != kIOReturnSuccess) return rc;
+    if (work.reply.hasScalar) {
+        if (!args->scalarOutput || args->scalarOutputCount < 1) return kIOReturnBadArgument;
+        args->scalarOutput[0] = work.reply.scalar;
+        args->scalarOutputCount = 1;
+        return kIOReturnSuccess;
+    }
+    args->scalarOutputCount = 0;
+    return writeReply(args, work.reply.data, work.reply.size);
+}
+
+} // namespace
+
+extern "C" IOReturn opd2515_fv_external_method(uint32_t selector, IOExternalMethodArguments *args) {
+    if (!isFvSelector(selector) || bootArgument("aks-fv") != 1) return static_cast<IOReturn>(kFvUnsupported);
+    if (!kauth_cred_issuser(kauth_cred_get())) return kIOReturnNotPrivileged;
+    FvWork *work = static_cast<FvWork *>(IOMallocData(sizeof(FvWork)));
+    if (!work) return kIOReturnNoMemory;
+    bzero(work, sizeof(*work));
+    const IOReturn rc = fvCall(selector, args, *work);
+    wipe(work, sizeof(*work));
+    IOFreeData(work, sizeof(*work));
+    return rc;
+}

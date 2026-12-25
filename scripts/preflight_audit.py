@@ -61,6 +61,7 @@ AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
+FV_CREDENTIAL_HOST_TEST_CPP = ROOT / "tests/fv_credential_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
@@ -714,6 +715,7 @@ def gate_c_host_unit_test(
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
+        ("fv_credential_host_test", FV_CREDENTIAL_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
