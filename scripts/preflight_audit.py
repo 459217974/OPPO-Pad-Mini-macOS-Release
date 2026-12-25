@@ -1414,6 +1414,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    root_read_test = ROOT / "tests/test_root_read.py"
+    if run_portable and root_read_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_root_read",
+                root_read_test,
+                [ROOT / "tests/root_read_host_test.cpp", PKG_DIR / "Opd2515RootWindows.cpp", PKG_DIR / "VrootTableCache.h",
+                 *sorted((ROOT / "tests/host_shims").rglob("*.h"))],
+            )
+        )
+
     relocate_test = ROOT / "tests/test_relocate_text_fixups.py"
     if run_portable and relocate_test.is_file():
         jobs.append(

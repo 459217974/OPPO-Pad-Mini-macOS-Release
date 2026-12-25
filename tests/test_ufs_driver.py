@@ -26,6 +26,7 @@ ASM = (
     ('__asm__ volatile ("dsb sy" ::: "memory");', "__sync_synchronize();"),
     ('__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");', "(void)p;"),
     ('__asm__ volatile ("yield" ::: "memory");', "sched_yield();"),
+    ('__asm__ volatile ("isb" ::: "memory");', "sched_yield();"),
     ('__builtin_arm_rsr64("CTR_EL0")', "0x40000ull"),
 )
 

@@ -44,6 +44,8 @@ void sm8845_ufs_get_io_stats(OpdUfsIoStats *out);
 int sm8845_ufs_failure_text(uint64_t since, char *buf, size_t len);
 int sm8845_ufs_inject_busy(uint32_t count);
 int sm8845_ufs_inject_reset(bool timeout);
+int sm8845_ufs_spin_set(uint32_t us);
+uint32_t sm8845_ufs_spin_get(void);
 int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
 int sm8845_ufs_read_blocks_lun(uint32_t lun, uint64_t lba, uint32_t count, void *dst);
@@ -68,6 +70,7 @@ std::map<std::string, uint32_t> gArgs;
 std::string gLog;
 std::mutex gLogM;
 bool gVerbose = false;
+uint32_t gSpinUs = 0; // kern.opd2515.ufs_spin_us of the running scenario
 
 std::mutex gTimeM;
 uint64_t gTimeNs = 1000000000ull;
@@ -97,6 +100,7 @@ std::condition_variable gWaitCv;
 std::list<Waiter *> gWaiters;
 thread_local Waiter tWaiter;
 thread_local int tSpin = 0;
+thread_local uint64_t tFrozen = 0; // this thread sees no time go by
 thread_local char tSelf;
 
 void logLine(const char *fmt, va_list ap) {
@@ -459,6 +463,7 @@ void start(std::map<std::string, uint32_t> args) {
     std::thread(irqThread).detach();
     sm8845_ufs_init();
     assert(sm8845_ufs_wait_ready(20000, nullptr, nullptr) == 0);
+    assert(sm8845_ufs_spin_get() == 0 && sm8845_ufs_spin_set(gSpinUs) == 0);
     sm8845_ufs_enable_irq(1);
     assert(sm8845_ufs_set_data_window(kData, kDataBlocks, 1) == 0);
 }
@@ -1001,6 +1006,91 @@ void fewSlots() {
     expectIdle();
 }
 
+// ---- Scenarios: waiting awake without the queue lock ---------------------------------------------------------------------
+
+struct Spins { unsigned us = 0, tried = 0, hits = 0; };
+Spins spins() {
+    {
+        std::lock_guard<std::mutex> l(gLogM);
+        gLog.clear();
+    }
+    sm8845_ufs_dump_diag();
+    std::lock_guard<std::mutex> l(gLogM);
+    Spins s;
+    const size_t at = gLog.find("[ufs] spin:");
+    if (at != std::string::npos) assert(sscanf(gLog.c_str() + at, "[ufs] spin: %u us, %u requests, %u answered", &s.us, &s.tried, &s.hits) == 3);
+    return s;
+}
+unsigned inFlight() {
+    std::lock_guard<std::mutex> l(g.m);
+    return opd_ufs_popcount32(g.dbr);
+}
+// A read on a thread for which no time goes by: a spin of it ends for another reason than its time limit, or never.
+std::thread frozenRead(uint64_t rel, int want) {
+    return std::thread([=] {
+        tFrozen = sim_time_ns();
+        assert(get(rel) == want);
+    });
+}
+
+void spinSettings() {
+    start({});
+    assert(put(0, 1, false) && get(0) == 1 && spins().tried == 0);
+    assert(sm8845_ufs_spin_set(201) == -22 && sm8845_ufs_spin_get() == 0);
+    assert(sm8845_ufs_spin_set(200) == 0 && sm8845_ufs_spin_get() == 200);
+    assert(put(1, 2, false) && put(2, 3, true) && get(1) == 2 && spins().tried == 3 && spins().us == 200);
+    // More than 32 KB, a SYNC and the pieces of a large request do not spin.
+    assert(put(10, 4, false, 9) && sm8845_ufs_sync() == 0 && onFlash(18) == 4 && spins().tried == 3);
+    std::vector<uint8_t> buf(65 * 4096);
+    OpdUfsRun r = {kData, 65, buf.data()};
+    assert(sm8845_ufs_read_runs(&r, 1) == 0 && buf[4096] == 2 && spins().tried == 3);
+    assert(put(10, 5, false, 8) && spins().tried == 4);
+    assert(sm8845_ufs_spin_set(0) == 0 && get(0) == 1 && spins().tried == 4);
+}
+
+void spinSeesTheAnswer() {
+    start({});
+    assert(put(0, 1, true) && sm8845_ufs_spin_set(200) == 0);
+    for (int i = 0; i < 20; ++i) frozenRead(0, 1).join(); // no end by time, so each one was seen
+    const Spins s = spins();
+    assert(s.tried == 20 && s.hits == 20);
+}
+
+void spinEndsAndSleeps() {
+    start({});
+    assert(put(0, 1, true) && sm8845_ufs_spin_set(200) == 0);
+    pauseDevice(true);
+    std::thread t([] { assert(get(0) == 1); });
+    usleep(100000);
+    pauseDevice(false);
+    t.join();
+    assert(spins().tried == 1 && spins().hits == 0 && stats().failures == 0);
+    // Three in flight: the first two stop too.
+    pauseDevice(true);
+    std::vector<std::thread> r;
+    for (int i = 0; i < 3; ++i) r.push_back(frozenRead(0, 1));
+    while (inFlight() != 3) usleep(100);
+    usleep(100000);
+    pauseDevice(false);
+    for (std::thread &x : r) x.join();
+    assert(spins().hits == 0 && stats().failures == 0);
+}
+
+void spinEndsWithAReset() {
+    start({{"ufs-reset", 1}});
+    assert(put(0, 1, true) && sm8845_ufs_spin_set(200) == 0);
+    hang(0x88, kData);
+    std::thread t = frozenRead(0, 1); // it spins until the reset takes its command, and is then sent again
+    while (inFlight() == 0) usleep(100);
+    usleep(1000);
+    g.hceSticks = 1; // the doorbell stays set for a while after the reset began
+    assert(sm8845_ufs_inject_reset(false) == 0);
+    t.join();
+    unhang();
+    assert(spins().tried == 2 && spins().hits == 1); // the first one ended without an answer
+    assert(stats().resets == 1 && stats().failures == 0 && stats().cache_lost == 0 && put(0, 2, true) && onFlash(0) == 2);
+}
+
 struct Scenario { const char *name; void (*fn)(); };
 const Scenario kScenarios[] = {
     {"defaults", defaultsNeverReset},
@@ -1027,6 +1117,10 @@ const Scenario kScenarios[] = {
     {"piece times out with reset", pieceTimesOutWithReset},
     {"piece gets a UNIT ATTENTION", pieceGetsAUnitAttention},
     {"few slots", fewSlots},
+    {"spin settings", spinSettings},
+    {"spin sees the answer", spinSeesTheAnswer},
+    {"spin ends and sleeps", spinEndsAndSleeps},
+    {"spin ends with a reset", spinEndsWithAReset},
 };
 
 } // namespace
@@ -1038,7 +1132,7 @@ void sim_mtx_lock(pthread_mutex_t *m) { assert(tSpin == 0); pthread_mutex_lock(m
 void sim_mtx_unlock(pthread_mutex_t *m) { pthread_mutex_unlock(m); }
 void sim_spin_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); ++tSpin; }
 void sim_spin_unlock(pthread_mutex_t *m) { --tSpin; pthread_mutex_unlock(m); }
-uint64_t sim_time_ns(void) { std::lock_guard<std::mutex> l(gTimeM); return timeLocked(); }
+uint64_t sim_time_ns(void) { if (tFrozen != 0) return tFrozen; std::lock_guard<std::mutex> l(gTimeM); return timeLocked(); }
 void sim_assert_wait(const void *ev, uint64_t ns) {
     const uint64_t until = sim_time_ns() + ns;
     std::lock_guard<std::mutex> l(gWaitM);
@@ -1147,22 +1241,27 @@ void sim_wr32(sim_vm_offset_t a, uint32_t v) {
 int main(int argc, char **argv) {
     gVerbose = getenv("UFS_SIM_VERBOSE") != nullptr;
     unsigned ran = 0;
-    for (const Scenario &s : kScenarios) {
-        if (argc > 1 && strcmp(argv[1], s.name) != 0) continue;
-        fflush(nullptr);
-        const pid_t child = fork(); // the driver keeps its state in static variables
-        if (child == 0) {
-            alarm(60);
-            s.fn();
-            _exit(0);
+    // All of them once more with small requests that wait awake: the outcome must not depend on how an answer is found.
+    for (const uint32_t us : {0u, 200u}) {
+        for (const Scenario &s : kScenarios) {
+            if (argc > 1 && strcmp(argv[1], s.name) != 0) continue;
+            if (us != 0 && strncmp(s.name, "spin", 4) == 0) continue; // they set it themselves
+            fflush(nullptr);
+            const pid_t child = fork(); // the driver keeps its state in static variables
+            if (child == 0) {
+                alarm(60);
+                gSpinUs = us;
+                s.fn();
+                _exit(0);
+            }
+            int status = 0;
+            assert(child > 0 && waitpid(child, &status, 0) == child);
+            if (status != 0) {
+                fprintf(stderr, "FAIL: ufs_driver_host_test: %s, spin %u us (status %#x)\n", s.name, us, unsigned(status));
+                return 1;
+            }
+            ++ran;
         }
-        int status = 0;
-        assert(child > 0 && waitpid(child, &status, 0) == child);
-        if (status != 0) {
-            fprintf(stderr, "FAIL: ufs_driver_host_test: %s (status %#x)\n", s.name, unsigned(status));
-            return 1;
-        }
-        ++ran;
     }
     assert(ran != 0);
     std::printf("PASS: ufs_driver_host_test (%u scenarios of the driver against a simulated controller)\n", ran);

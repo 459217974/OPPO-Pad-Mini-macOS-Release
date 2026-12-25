@@ -2,12 +2,17 @@
 // OPPO Pad Mini (OPD2515): Owner-verified read-only APFS root windows over SM8845P UFS 4.0 LUN 0.
 //
 // Safety invariant:
-// - Reads exclusively through strictly read-only sm8845_ufs_read_blocks() (SCSI READ(16) only, wr=0).
+// - Reads exclusively through strictly read-only sm8845_ufs_read_blocks() and sm8845_ufs_read_runs() (SCSI READ(16) only, wr=0).
 // - Locates the dedicated `unixnu` GPT partition on LUN 0 (never touches Android userdata by default).
 // - Supports both standard UniXNU SHNGROOT v2 at partition block 0 and iceland-style inner-GPT
 //   (os-a / systemos-a / app-a / vroot-a) layouts.
 // - Verifies every 4 KiB block against the owner-signed VerifiedRoot policy (with bounded LRU
 //   .vroot hash table page cache, defaulting to 16 MiB) before handing data to APFS.
+//
+// kern.opd2515.root_read: 0 (default) = a request is read in pieces of 256 KiB by the thread that asks; 1 = in pieces of up to
+// 1 MiB, each as several UFS commands in flight together; 2 = and requests of 64 KiB or more go to threads of their own, so the
+// next one is read while the last one is checked. macOS asks the windows for more than 256 KiB at once, and they have buffers
+// for that, only with the boot argument root-read=1 or 2, which is also the first value of the sysctl.
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
@@ -28,6 +33,8 @@
 #include <vm/vm_map.h>
 #include <vm/vm_kern_xnu.h>
 #include <mach/mach_vm.h>
+#include <mach/thread_policy.h>
+#include <kern/thread.h>
 #include "verified_root.h"
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
@@ -53,6 +60,10 @@ volatile uint32_t opd2515_root_window_integrity_failures = 0;
 volatile uint32_t opd2515_root_window_read_failures = 0;
 volatile uint64_t opd2515_root_window_verified_blocks = 0;
 volatile uint64_t opd2515_root_window_requests = 0;
+
+uint32_t opd2515_root_read_get(void);
+int opd2515_root_read_set(uint32_t level);
+void opd2515_root_read_format(char *buf, uint32_t cap);
 }
 
 namespace {
@@ -188,10 +199,14 @@ __attribute__((visibility("hidden"))) unsigned native_ufs_store_gpt_check(void) 
 }
 }
 
+class Opd2515RootWindow;
+
 namespace {
 
 constexpr uint64_t kBlock = 4096;
 constexpr uint32_t kChunk = 256 * 1024;  // 64 x 4 KiB blocks per UFS READ(16)
+constexpr uint32_t kBigChunk = 1024 * 1024;  // with the boot argument root-read: four commands of 256 KiB
+constexpr uint32_t kHandOver = 64 * 1024;  // smaller requests cost more to hand to a thread than that gives
 constexpr size_t kDigestBytes = 48;
 
 uint32_t crc32Le(const uint8_t *p, size_t n)
@@ -261,7 +276,8 @@ static uint64_t rootNowMs()
     return ns / 1000000ULL;
 }
 
-IOReturn ufsReadPartition(const UfsPartitionSource &src, uint64_t offset, uint64_t bytes, void *dst)
+// `together`: with several commands in flight
+IOReturn ufsReadPartition(const UfsPartitionSource &src, uint64_t offset, uint64_t bytes, void *dst, bool together = false)
 {
     if (!bytes || (offset & (kBlock - 1)) || (bytes & (kBlock - 1))) return kIOReturnBadArgument;
     if (offset > src.partBytes || bytes > src.partBytes - offset) return kIOReturnBadArgument;
@@ -269,6 +285,11 @@ IOReturn ufsReadPartition(const UfsPartitionSource &src, uint64_t offset, uint64
     uint64_t lba = src.partFirstLba + offset / kBlock;
     uint64_t blocksLeft = bytes / kBlock;
     auto *out = static_cast<uint8_t *>(dst);
+
+    if (together) {
+        const OpdUfsRun run = {lba, static_cast<uint32_t>(blocksLeft), dst};
+        return sm8845_ufs_read_runs(&run, 1) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+    }
 
     IOReturn status = kIOReturnSuccess;
     while (blocksLeft > 0) {
@@ -340,6 +361,51 @@ struct VrootWindowOps {
     }
 };
 
+uint32_t gRootRead = 0;          // kern.opd2515.root_read
+uint32_t gRootMax = kChunk;      // largest request the windows take; set before the first of them exists
+uint64_t gRootTogether = 0;      // pieces read with several commands in flight
+uint64_t gRootHanded = 0;        // requests done by the threads
+
+// A request that a thread of its own finishes. The window, its memory and the completion stay valid until then: the storage
+// driver above holds them, and a published window is never taken away.
+struct RootJob {
+    Opd2515RootWindow *window;
+    IOMemoryDescriptor *buffer;
+    uint64_t sector, count;
+    IOStorageCompletion done;
+};
+
+// The threads for the requests of all windows, made when root_read is 2 for the first time. They stay, asleep, after that.
+struct RootWorkers {
+    static constexpr unsigned kThreads = 4, kJobs = 32;
+    IOLock *lock;
+    unsigned threads, first, count;
+    RootJob jobs[kJobs];
+
+    // False when no place is free: the caller does the request itself.
+    bool give(const RootJob &job) {
+        IOLockLock(lock);
+        const bool ok = count < kJobs;
+        if (ok) {
+            jobs[(first + count++) % kJobs] = job;
+            IOLockWakeup(lock, &count, true);
+        }
+        IOLockUnlock(lock);
+        return ok;
+    }
+    void take(RootJob *job) {
+        IOLockLock(lock);
+        while (count == 0) IOLockSleep(lock, &count, THREAD_UNINT);
+        *job = jobs[first];
+        first = (first + 1) % kJobs;
+        --count;
+        IOLockUnlock(lock);
+    }
+};
+
+RootWorkers *gRootWorkers = nullptr;
+uint32_t gRootWorkersBegun = 0;
+
 }  // namespace
 
 class Opd2515RootWindow : public IOBlockStorageDevice {
@@ -363,10 +429,13 @@ class Opd2515RootWindow : public IOBlockStorageDevice {
 
     static constexpr unsigned kReadPool = 8;
     unsigned char *snapshotPool[kReadPool] = {};
+    uint32_t pieceBytes = 0;  // of each of them, and one block more
     uint32_t poolInUseMask = 0;
     IOLock *lock = nullptr;
     uint32_t traceReads = 0;
 
+    bool allocPool(uint32_t bytes);
+    void freePool();
     unsigned acquireBuf(unsigned char **outBuf);
     void releaseBuf(unsigned slot);
     IOReturn readVerified(uint64_t sector, uint32_t bytes, unsigned char *buf);
@@ -375,6 +444,7 @@ class Opd2515RootWindow : public IOBlockStorageDevice {
     void cachedTableUndo();
 
 public:
+    void serve(const RootJob &job);
     bool configure(const UfsPartitionSource *source, const char *name, uint64_t at, uint64_t bytes,
                    const uint8_t imageSha[32], uint64_t tableOffset, uint64_t tableBytes);
     bool authenticatesVolume(const char *uuid, uint8_t *manifestDigest = nullptr) const;
@@ -611,17 +681,14 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
         dev->release();
     }
 
-    setProperty(kIOMaximumByteCountReadKey, static_cast<uint64_t>(kChunk), 64);
+    if (!allocPool(gRootMax) && (gRootMax == kChunk || !allocPool(kChunk))) return false;
+    setProperty(kIOMaximumByteCountReadKey, static_cast<uint64_t>(pieceBytes), 64);
     setProperty(kIOMaximumByteCountWriteKey, static_cast<uint64_t>(0), 64);
-    setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(kChunk / 512), 64);
+    setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(pieceBytes / 512), 64);
     setProperty(kIOMaximumBlockCountWriteKey, static_cast<uint64_t>(0), 64);
 
     lock = IOLockAlloc();
     if (!lock) return false;
-    for (unsigned i = 0; i < kReadPool; ++i) {
-        snapshotPool[i] = static_cast<unsigned char *>(IOMalloc(kChunk + kBlock));
-        if (!snapshotPool[i]) return false;
-    }
     poolInUseMask = 0;
     return true;
 }
@@ -692,6 +759,26 @@ bool Opd2515RootWindow::authenticatesVolume(const char *uuid, uint8_t *manifestD
     return true;
 }
 
+bool Opd2515RootWindow::allocPool(uint32_t bytes)
+{
+    pieceBytes = bytes;
+    for (unsigned i = 0; i < kReadPool; ++i) {
+        snapshotPool[i] = static_cast<unsigned char *>(IOMalloc(bytes + kBlock));
+        if (!snapshotPool[i]) {
+            freePool();
+            return false;
+        }
+    }
+    return true;
+}
+
+void Opd2515RootWindow::freePool()
+{
+    for (unsigned i = 0; i < kReadPool; ++i) {
+        if (snapshotPool[i]) { IOFree(snapshotPool[i], pieceBytes + kBlock); snapshotPool[i] = nullptr; }
+    }
+}
+
 unsigned Opd2515RootWindow::acquireBuf(unsigned char **outBuf)
 {
     IOLockLock(lock);
@@ -716,7 +803,7 @@ void Opd2515RootWindow::releaseBuf(unsigned slot)
 
 IOReturn Opd2515RootWindow::readVerified(uint64_t sector, uint32_t bytes, unsigned char *buf)
 {
-    if (!bytes || bytes > kChunk || (bytes & 511) || sector >= capacity || bytes / 512 > capacity - sector)
+    if (!bytes || bytes > pieceBytes || (bytes & 511) || sector >= capacity || bytes / 512 > capacity - sector)
         return kIOReturnBadArgument;
     if (!verified.hashes && !shared) return kIOReturnNotReady;
 
@@ -725,7 +812,9 @@ IOReturn Opd2515RootWindow::readVerified(uint64_t sector, uint32_t bytes, unsign
     const uint64_t alignedEnd = (end + kBlock - 1) & ~(kBlock - 1);
     const uint32_t span = static_cast<uint32_t>(alignedEnd - alignedBegin);
 
-    IOReturn status = ufsReadPartition(*src, offset + alignedBegin, span, buf);
+    const bool together = span > kChunk && opd2515_root_read_get() != 0;
+    if (together) __atomic_fetch_add(&gRootTogether, 1, __ATOMIC_RELAXED);
+    IOReturn status = ufsReadPartition(*src, offset + alignedBegin, span, buf, together);
     if (status != kIOReturnSuccess) {
         __atomic_fetch_add(&opd2515_root_window_read_failures, 1, __ATOMIC_RELAXED);
         return status;
@@ -755,6 +844,21 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
         count > capacity - block || buffer->getLength() < count * 512) return kIOReturnBadArgument;
     if (buffer->getDirection() != kIODirectionIn) return kIOReturnNotWritable;
 
+    const RootJob job = {this, buffer, block, count, *completion};
+    if (count >= kHandOver / 512 && opd2515_root_read_get() == 2 &&
+        __atomic_load_n(&gRootWorkers, __ATOMIC_ACQUIRE)->give(job)) {
+        __atomic_fetch_add(&gRootHanded, 1, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+    serve(job);
+    return kIOReturnSuccess;
+}
+
+void Opd2515RootWindow::serve(const RootJob &job)
+{
+    IOMemoryDescriptor *const buffer = job.buffer;
+    const uint64_t block = job.sector, count = job.count;
+    const uint32_t piece = opd2515_root_read_get() != 0 ? pieceBytes : kChunk;
     uint64_t actual = 0;
     IOReturn result = kIOReturnNotReady;
     const uint32_t seq = __atomic_add_fetch(&traceReads, 1u, __ATOMIC_RELAXED);
@@ -763,7 +867,7 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
     const unsigned slot = acquireBuf(&buf);
     while (src && actual < count * 512) {
         const uint32_t bytes = static_cast<uint32_t>(
-            (count * 512 - actual > kChunk) ? kChunk : (count * 512 - actual));
+            (count * 512 - actual > piece) ? piece : (count * 512 - actual));
         result = readVerified(block + actual / 512, bytes, buf);
         if (result != kIOReturnSuccess) break;
         if (buffer->writeBytes(actual, buf, bytes) != bytes) {
@@ -778,8 +882,77 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
               seq, label, (unsigned long long)block, (unsigned long long)count,
               result, (unsigned long long)actual);
     }
-    completion->action(completion->target, completion->parameter, result, actual);
-    return kIOReturnSuccess;
+    job.done.action(job.done.target, job.done.parameter, result, actual);
+}
+
+static void rootWorker(void *self, wait_result_t)
+{
+    auto *workers = static_cast<RootWorkers *>(self);
+    for (;;) {
+        RootJob job;
+        workers->take(&job);
+        job.window->serve(job);
+    }
+}
+
+// False without memory for them, or while another caller makes them.
+static bool rootWorkersStart()
+{
+    if (__atomic_load_n(&gRootWorkers, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_exchange_n(&gRootWorkersBegun, 1u, __ATOMIC_ACQ_REL) != 0) return false;
+    auto *workers = static_cast<RootWorkers *>(IOMallocZero(sizeof(RootWorkers)));
+    if (workers && (workers->lock = IOLockAlloc())) {
+        for (unsigned i = 0; i < RootWorkers::kThreads; ++i) {
+            thread_t thread = THREAD_NULL;
+            if (kernel_thread_start(rootWorker, workers, &thread) != KERN_SUCCESS) break;
+            // The priority of an application in front (47) instead of a kernel thread's (81): checking hashes must not hold up drawing.
+            thread_precedence_policy_data_t policy = {47 - 81};
+            (void)thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                                    THREAD_PRECEDENCE_POLICY_COUNT);
+            thread_deallocate(thread);
+            ++workers->threads;
+        }
+        if (workers->threads) {
+            __atomic_store_n(&gRootWorkers, workers, __ATOMIC_RELEASE);
+            return true;
+        }
+        IOLockFree(workers->lock);
+    }
+    if (workers) IOFree(workers, sizeof(RootWorkers));
+    __atomic_store_n(&gRootWorkersBegun, 0u, __ATOMIC_RELEASE);
+    return false;
+}
+
+extern "C" uint32_t opd2515_root_read_get(void) { return __atomic_load_n(&gRootRead, __ATOMIC_ACQUIRE); }
+
+extern "C" int opd2515_root_read_set(uint32_t level)
+{
+    if (level > 2) return -22;
+    if (level == 2 && !rootWorkersStart()) return -16;
+    __atomic_store_n(&gRootRead, level, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" void opd2515_root_read_format(char *buf, uint32_t cap)
+{
+    const RootWorkers *workers = __atomic_load_n(&gRootWorkers, __ATOMIC_ACQUIRE);
+    snprintf(buf, cap, "level=%u max_kb=%u threads=%u requests=%llu handed=%llu together=%llu verified=%llu integrity_failures=%u read_failures=%u",
+             opd2515_root_read_get(), gRootMax >> 10, workers ? workers->threads : 0u,
+             (unsigned long long)__atomic_load_n(&opd2515_root_window_requests, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&gRootHanded, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&gRootTogether, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&opd2515_root_window_verified_blocks, __ATOMIC_RELAXED),
+             __atomic_load_n(&opd2515_root_window_integrity_failures, __ATOMIC_RELAXED),
+             __atomic_load_n(&opd2515_root_window_read_failures, __ATOMIC_RELAXED));
+}
+
+// The boot argument root-read, before the first window is made
+static void rootReadBoot()
+{
+    uint32_t level = 0;
+    if (!PE_parse_boot_argn("root-read", &level, sizeof(level)) || level == 0 || level > 2) return;
+    gRootMax = kBigChunk;
+    if (opd2515_root_read_set(level) != 0) (void)opd2515_root_read_set(1);
 }
 
 void Opd2515RootWindow::free()
@@ -788,9 +961,7 @@ void Opd2515RootWindow::free()
         VrootWindowOps ops = {shared, src};
         vrootTableDrop(shared->cache, ops, table);
     }
-    for (unsigned i = 0; i < kReadPool; ++i) {
-        if (snapshotPool[i]) { IOFree(snapshotPool[i], kChunk + kBlock); snapshotPool[i] = nullptr; }
-    }
+    freePool();
     if (lock) { IOLockFree(lock); lock = nullptr; }
     if (tableHashStorage) { kmem_free(kernel_map, tableHashStorage, tableHashBytes); tableHashStorage = 0; }
     if (tableIndexStorage) { kmem_free(kernel_map, tableIndexStorage, tableIndexBytes); tableIndexStorage = 0; }
@@ -1093,6 +1264,7 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
         uint32_t cacheMiB = 0; // Default wired full .vroot tables (136 MiB / 10.32 GiB RAM); override with vroot-cache-mb=16
         PE_parse_boot_argn("vroot-cache-mb", &cacheMiB, sizeof(cacheMiB));
         if (cacheMiB > 0) vrootSharedInit(cacheMiB);
+        rootReadBoot();
 
         IOLog("OPD2515-RootWindows: %s SHNGROOT v%u with %u entries\n",
               innerGpt ? "inner-GPT" : "direct", le32(manifest + 8), count);

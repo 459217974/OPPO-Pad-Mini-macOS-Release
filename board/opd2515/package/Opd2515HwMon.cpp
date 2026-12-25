@@ -171,7 +171,12 @@ int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
 int      sm8845_ufs_auto_hibern8_set(uint32_t ms);
 uint32_t sm8845_ufs_auto_hibern8_get(void);
+int      sm8845_ufs_spin_set(uint32_t us);
+uint32_t sm8845_ufs_spin_get(void);
 void     opd2515_esp_notify_rw_changed(void);
+uint32_t opd2515_root_read_get(void);
+int      opd2515_root_read_set(uint32_t level);
+void     opd2515_root_read_format(char *buf, uint32_t cap);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
 
@@ -222,6 +227,7 @@ static struct sysctl_oid       gOidPenHold = {};
 static struct sysctl_oid       gOidPenStatus = {};
 static struct sysctl_oid       gOidPlugTemp = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
+static struct sysctl_oid       gOidUfsSpin = {}, gOidRootRead = {}, gOidRootReadStatus = {};
 static struct sysctl_oid       gOidDarkBusy = {};
 static struct sysctl_oid       gOidPollGrid = {};
 static struct sysctl_oid       gOidPollGridEnters = {};
@@ -947,12 +953,31 @@ static int sysctlUfsAh8(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return err;
 }
 
+static int sysctlUfsSpin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(sm8845_ufs_spin_get());
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || sm8845_ufs_spin_set(static_cast<uint32_t>(val)) != 0) return EINVAL;
+    }
+    return err;
+}
+
 static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_fb_perf_get_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val < 0 || val > 2) return EINVAL;
         opd2515_fb_perf_set_mode(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static int sysctlRootRead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_root_read_get());
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        const int rc = val < 0 ? -22 : opd2515_root_read_set(static_cast<uint32_t>(val));
+        if (rc != 0) return rc == -22 ? EINVAL : EBUSY;
     }
     return err;
 }
@@ -1044,6 +1069,10 @@ static int sysctlFpsCheck(struct sysctl_oid *, void *, int, struct sysctl_req *r
         if (!opd2515_dpu_fps_check_run()) return EBUSY; // the panel shows no picture
     }
     return err;
+}
+
+static int sysctlRootReadStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_root_read_format);
 }
 
 static int sysctlFpsCheckStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1503,6 +1532,9 @@ static void registerSysctls() {
     regChild(&gOidPenHold,     "pen_hold",     kRwIntRoot, sysctlPenHold,    "I", "Short gaps in the pen signal do not end a line, lifts are 12-25 ms later (0/1)");
     regChild(&gOidPenStatus,   "pen_status",   kRoString, sysctlPenStatus,   "A", "Pen lines that ended or were bridged, by reason");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
+    regChild(&gOidUfsSpin, "ufs_spin_us", kRwIntRoot, sysctlUfsSpin, "I", "Storage requests of up to 32 KB wait awake for this many us before they sleep (0=off, 1..200; writes at most 30)");
+    regChild(&gOidRootRead, "root_read", kRwIntRoot, sysctlRootRead, "I", "System volume: 0=pieces of 256 KB, 1=up to 1 MB (needs boot argument root-read), 2=and large requests on threads of their own");
+    regChild(&gOidRootReadStatus, "root_read_status", kRoString, sysctlRootReadStatus, "A", "System volume reads: setting, requests, and blocks that failed the check");
     regChild(&gOidChargeRescue, "charge_rescue", kRwIntRoot, sysctlChargeRescue, "I", "Ordinary charging returns when the charging thread hangs for 10 s (0=only log it)");
     regChild(&gOidChargeSwitch[kOpdChargeGuards], "charge_guards", kRwIntRoot, sysctlChargeSwitch<kOpdChargeGuards>, "I", "Charging: pumps and input are looked at after every command, stricter limits (0=off, 1=on)");
     regChild(&gOidChargeSwitch[kOpdBadCableHold], "bad_cable_hold", kRwIntRoot, sysctlChargeSwitch<kOpdBadCableHold>, "I", "No SuperVOOC after the adapter has called the cable bad, until its power goes away (0=try again, 1=on)");
