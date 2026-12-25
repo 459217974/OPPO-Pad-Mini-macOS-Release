@@ -119,7 +119,7 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 
 `OPDUnlock` 分两部分：
 
-- **后台服务 `opd-unlockd`（必装）**：保存屏幕方向和缩放、长按电源键关机、自动亮度、充电上限、合盖等电源偏好，负责空闲息屏和 `audiomxd` 空转保护，并让登录密码可以修改和同步。
+- **后台服务 `opd-unlockd`（必装）**：保存屏幕方向和缩放、长按电源键关机、自动亮度、充电上限、合盖、自动降低刷新率、Wi-Fi 自动重连、显卡卡死恢复等偏好，负责空闲息屏和 `audiomxd` 空转保护，并让登录密码可以修改和同步。
 - **PIN & 九宫格手势锁屏（可选，默认不装）**：不安装或不启用时使用系统锁屏，由 `OPDTouchControl` 提供虚拟键盘，可以直接输入登录密码。
 
 ```bash

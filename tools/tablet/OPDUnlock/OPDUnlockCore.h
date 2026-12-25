@@ -1395,6 +1395,9 @@ struct PowerPrefs {
     int  autoBrightness = kPowerPrefUnset; // kern.opd2515.als_enable: 0/1
     int  chargeLimit = kPowerPrefUnset;    // kern.opd2515.charge_limit: 0 = off, 60..95 percent
     int  hallCover = kPowerPrefUnset;      // kern.opd2515.hall_enable: 0/1
+    int  autoRefresh = kPowerPrefUnset;    // kern.opd2515.auto_refresh: 0/1
+    int  wifiAutoRejoin = kPowerPrefUnset; // kern.opd2515.wifi_auto_rejoin: 0/1
+    int  gpuRecover = kPowerPrefUnset;     // kern.opd2515.gpu_recover: 0/1
 };
 
 enum PowerPrefField : uint32_t {
@@ -1402,6 +1405,9 @@ enum PowerPrefField : uint32_t {
     kPowerPrefAutoBrightness = 1u << 1,
     kPowerPrefChargeLimit    = 1u << 2,
     kPowerPrefHallCover      = 1u << 3,
+    kPowerPrefAutoRefresh    = 1u << 4,
+    kPowerPrefWifiAutoRejoin = 1u << 5,
+    kPowerPrefGpuRecover     = 1u << 6,
 };
 
 inline bool powerPrefChargeLimitValid(uint64_t v) {
@@ -1423,6 +1429,9 @@ inline uint32_t mergePowerPrefsJson(const std::string &json, PowerPrefs &io, uin
     readBool("longPressShutdown", kPowerPrefLongPress, [&](bool v) { io.longPressShutdown = v; });
     readBool("autoBrightness", kPowerPrefAutoBrightness, [&](bool v) { io.autoBrightness = v ? 1 : 0; });
     readBool("hallCover", kPowerPrefHallCover, [&](bool v) { io.hallCover = v ? 1 : 0; });
+    readBool("autoRefresh", kPowerPrefAutoRefresh, [&](bool v) { io.autoRefresh = v ? 1 : 0; });
+    readBool("wifiAutoRejoin", kPowerPrefWifiAutoRejoin, [&](bool v) { io.wifiAutoRejoin = v ? 1 : 0; });
+    readBool("gpuRecover", kPowerPrefGpuRecover, [&](bool v) { io.gpuRecover = v ? 1 : 0; });
     if (has("chargeLimit")) {
         uint64_t v = 0u;
         if (json_detail::findJsonU64(json, "chargeLimit", v) && powerPrefChargeLimitValid(v)) {
@@ -1438,9 +1447,15 @@ inline uint32_t mergePowerPrefsJson(const std::string &json, PowerPrefs &io, uin
 
 inline std::string serializePowerPrefsJson(const PowerPrefs &p) {
     std::string s = std::string("{\n  \"version\": 1,\n  \"longPressShutdown\": ") + (p.longPressShutdown ? "true" : "false");
-    if (p.autoBrightness >= 0) s += std::string(",\n  \"autoBrightness\": ") + (p.autoBrightness ? "true" : "false");
-    if (p.chargeLimit >= 0)    s += ",\n  \"chargeLimit\": " + std::to_string(p.chargeLimit);
-    if (p.hallCover >= 0)      s += std::string(",\n  \"hallCover\": ") + (p.hallCover ? "true" : "false");
+    auto putBool = [&](const char *key, int v) {
+        if (v >= 0) s += ",\n  \"" + std::string(key) + "\": " + (v ? "true" : "false");
+    };
+    putBool("autoBrightness", p.autoBrightness);
+    if (p.chargeLimit >= 0) s += ",\n  \"chargeLimit\": " + std::to_string(p.chargeLimit);
+    putBool("hallCover", p.hallCover);
+    putBool("autoRefresh", p.autoRefresh);
+    putBool("wifiAutoRejoin", p.wifiAutoRejoin);
+    putBool("gpuRecover", p.gpuRecover);
     return s + "\n}\n";
 }
 
@@ -1452,7 +1467,9 @@ inline bool parsePowerPrefsJson(const std::string &json, PowerPrefs &out) {
 // Fields with a stored value, i.e. what opd-unlockd writes to the kernel when it starts.
 inline uint32_t powerPrefsStoredFields(const PowerPrefs &p) {
     return kPowerPrefLongPress | (p.autoBrightness >= 0 ? kPowerPrefAutoBrightness : 0u) |
-           (p.chargeLimit >= 0 ? kPowerPrefChargeLimit : 0u) | (p.hallCover >= 0 ? kPowerPrefHallCover : 0u);
+           (p.chargeLimit >= 0 ? kPowerPrefChargeLimit : 0u) | (p.hallCover >= 0 ? kPowerPrefHallCover : 0u) |
+           (p.autoRefresh >= 0 ? kPowerPrefAutoRefresh : 0u) | (p.wifiAutoRejoin >= 0 ? kPowerPrefWifiAutoRejoin : 0u) |
+           (p.gpuRecover >= 0 ? kPowerPrefGpuRecover : 0u);
 }
 
 // -----------------------------------------------------------------------------

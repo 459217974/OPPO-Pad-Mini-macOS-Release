@@ -17,6 +17,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "OPDAudioSpinGuard.h"
@@ -1178,6 +1179,27 @@ static void testPowerPrefs() {
         PowerPrefs same = cur;
         CHECK(mergePowerPrefsJson(req, same, &bad) == 0u && bad != 0u && same.chargeLimit == 85 && same.autoBrightness == 0,
               "unusable value is rejected and changes nothing");
+    }
+    // The three switches that only root can write.
+    const std::pair<const char *, uint32_t> rootOnly[] = {{"autoRefresh", kPowerPrefAutoRefresh},
+                                                          {"wifiAutoRejoin", kPowerPrefWifiAutoRejoin},
+                                                          {"gpuRecover", kPowerPrefGpuRecover}};
+    for (const auto &[key, bit] : rootOnly) {
+        CHECK(serializePowerPrefsJson(cur).find(key) == std::string::npos, "never set: left out of the file");
+        for (bool on : {true, false}) {
+            PowerPrefs one = cur, kept;
+            const std::string req = std::string("{\"") + key + "\":" + (on ? "true}" : "false}");
+            CHECK(mergePowerPrefsJson(req, one, &bad) == bit && bad == 0u, "request for one switch");
+            CHECK(parsePowerPrefsJson(serializePowerPrefsJson(one), kept) &&
+                      powerPrefsStoredFields(kept) == (powerPrefsStoredFields(cur) | bit) && kept.chargeLimit == 85,
+                  "kept across a restart, off included, next to the other switches");
+            CHECK(kept.autoRefresh == (bit == kPowerPrefAutoRefresh ? int(on) : kPowerPrefUnset) &&
+                      kept.wifiAutoRejoin == (bit == kPowerPrefWifiAutoRejoin ? int(on) : kPowerPrefUnset) &&
+                      kept.gpuRecover == (bit == kPowerPrefGpuRecover ? int(on) : kPowerPrefUnset),
+                  "stored under its own name");
+        }
+        PowerPrefs same = cur;
+        CHECK(mergePowerPrefsJson(std::string("{\"") + key + "\":2}", same, &bad) == 0u && bad == bit, "only on and off are accepted");
     }
     CHECK(mergePowerPrefsJson("{\"chargeLimit\":0}", cur) == kPowerPrefChargeLimit && cur.chargeLimit == 0, "0 turns the limit off");
     ++gPassed;
