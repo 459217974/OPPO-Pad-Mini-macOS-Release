@@ -5415,6 +5415,12 @@ void opd2515_gpu_sleep_end(void) {
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
+// Whether it runs again after that: 1 = yes, 0 = its thread is still at it, below 0 = it is lost.
+int opd2515_gpu_sleep_back(void) {
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) return -EIO;
+    return (gPowerDown.seen() & opd2515_gpu_recovery::kPowerIsOff) == 0u && __atomic_load_n(&gHwClosed, __ATOMIC_SEQ_CST) == 0u ? 1 : 0;
+}
+
 // kern.opd2515.gpu_recover_inject, for tests by root. A test hang needs the recovery on: without it the picture stands still.
 int opd2515_gpu_recover_inject(uint32_t what) {
     using namespace opd2515_gpu_recovery;

@@ -30,13 +30,13 @@ constexpr uint32_t usableParts(uint32_t asked) {
 
 enum Why : uint32_t {
     kDeep = 0u, kNoGiveUp, kNoIsland, kNoCharge, kNoUsb, kNoVideo, kNoCamera, kNoNet, kNoShort, kNoGuard, kNoPrepare, kNoAdsp, kNoGpu, kGpuLost,
-    kNoDisplay, kHalfOff, kNoRails, kWhys,
+    kNoDisplay, kHalfOff, kNoRails, kNoDump, kWhys,
 };
 constexpr const char *kWhyNames[kWhys] = {
     "deep", "given up until deep_sleep is written again", "the audio processor's memory has no cache slice", "the charging session did not end",
     "the USB controller runs", "video is in use", "the camera is in use", "the network may wake it", "too short", "no watchdog",
     "a part could not be prepared", "the audio processor is awake", "the GPU is busy", "the GPU did not answer", "the display stays on",
-    "the display is half off", "the votes were refused",
+    "the display is half off", "the votes were refused", "the memory dump is on, a watchdog would not restart the tablet",
 };
 inline const char *whyName(uint32_t w) { return w < kWhys ? kWhyNames[w] : "?"; }
 
@@ -57,7 +57,7 @@ constexpr Why decide(const Ask &a) {
 // hang in the deepest state lasts until the power key is held down.
 enum Guard : uint32_t { kGuardNone = 0u, kGuardAuto = 1u, kGuardAlways = 2u, kGuards = 3u };
 constexpr uint32_t kPieceSec = 20u;     // with the timer running
-constexpr uint32_t kProvenSleeps = 3u;  // kGuardAuto: so many deep sleeps of this boot in pieces first
+constexpr uint32_t kProvenSleeps = 3u;  // kGuardAuto: so many deep sleeps of this boot in pieces first, see proven()
 struct Piece {
     uint32_t sec;
     bool stop;                          // the timer stands during this piece
@@ -69,24 +69,32 @@ constexpr Piece piece(uint32_t sec, uint32_t guard, uint32_t done, bool canStop)
     return { kPieceSec, false };
 }
 
-// Deep sleeps that carried out everything and in which CX still stayed on. Each costs a rebuild of the display and the GPU for nothing.
+// Deep sleeps that carried out everything they were asked for and in which CX still stayed on. Each costs a rebuild of the display and the GPU for nothing.
 constexpr uint32_t kGiveUpAfter = 3u;
 constexpr uint64_t kCountsFromMs = 15000u;
 struct Misses {
     uint32_t count;
     bool givenUp;
-    void note(uint32_t done, uint64_t sleptMs, uint64_t cxsdMs) {
+    // adspKnown: the audio processor left a sleep record. Without one, kAdsp cannot be told and does not count as left out.
+    void note(uint32_t asked, uint32_t done, bool adspKnown, uint64_t sleptMs, uint64_t cxsdMs) {
+        if (!adspKnown) asked &= ~uint32_t(kAdsp);
         if (cxsdMs != 0u) count = 0u;
-        else if (done == kAllParts && sleptMs >= kCountsFromMs && ++count >= kGiveUpAfter) givenUp = true;
+        else if ((asked & ~done) == 0u && sleptMs >= kCountsFromMs && ++count >= kGiveUpAfter) givenUp = true;
     }
 };
 
-// The commands of the wake set after the cores run again. issued and completed: masks over all commands of both sets.
-enum Votes : uint32_t { kVotesNotSent = 0u, kVotesDone = 1u, kVotesPending = 2u, kVotesRepaired = 3u };
-constexpr Votes votesState(uint32_t sleepSent, uint32_t wakeDone, uint32_t all) {
-    return (sleepSent & all) == 0u ? kVotesNotSent : (wakeDone & all) == all ? kVotesDone : kVotesPending;
+// The commands of the wake set after the cores run again. Masks over the commands; doneBefore was read before the cores stopped. When that
+// is not 0 the words still tell of an earlier sleep and prove nothing: the votes for the rails are then sent once more, as after a
+// pending set. The highest value of a sleep is the one that is kept.
+enum Votes : uint32_t { kVotesNotSent = 0u, kVotesStale, kVotesDone, kVotesPending, kVotesRepaired, kVotesStates };
+constexpr Votes votesState(uint32_t doneBefore, uint32_t sleepSent, uint32_t wakeDone, uint32_t all) {
+    return (sleepSent & all) == 0u ? kVotesNotSent : (doneBefore & all) != 0u ? kVotesStale : (wakeDone & all) == all ? kVotesDone : kVotesPending;
 }
-constexpr const char *kVotesNames[4] = { "not sent", "done", "pending", "repeated" };
+constexpr const char *kVotesNames[kVotesStates] = { "not sent", "stale, sent again", "done", "pending", "repeated" };
+inline const char *votesName(uint32_t v) { return v < kVotesStates ? kVotesNames[v] : "?"; }
+
+// Whether a sleep shows that this tablet comes back from the deepest state: CX was off, and the rails came back by themselves.
+constexpr bool proven(uint32_t pieces, uint32_t votes, uint64_t cxsdMs) { return pieces != 0u && votes == kVotesDone && cxsdMs != 0u; }
 
 // The audio processor's own sleep record: the times of its last entry and exit.
 constexpr bool sleeps(uint64_t entry, uint64_t exit) { return entry > exit; }

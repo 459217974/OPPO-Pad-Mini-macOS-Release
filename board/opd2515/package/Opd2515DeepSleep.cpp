@@ -28,6 +28,7 @@ int  opd2515_dispcold_sleep(int deep);
 void opd2515_dispcold_wake(int slept);
 int  opd2515_gpu_sleep_begin(uint32_t *ms);
 void opd2515_gpu_sleep_end(void);
+int  opd2515_gpu_sleep_back(void);
 bool opd2515_video_idle(void);
 void opd2515_video_rail_lost(void);
 bool opd2515_camera_idle(void);
@@ -67,7 +68,7 @@ struct Record {
     int32_t  adsp, gpu, disp;       // 1 = not asked for
     uint32_t gpuMs, dispMs, backMs; // off, off, on
     uint32_t pieces, unguarded;     // freezes, and those with the timer stopped
-    uint32_t rails, votes;          // of the last freeze
+    uint32_t rails, votes;          // sent in the last freeze; Votes, the highest one
     uint64_t sleptMs, soc[3];       // aosd, cxsd, ddr
 };
 constexpr uint32_t kRecords = 8u;
@@ -77,7 +78,7 @@ IOLock *gLock;                      // around the rest, except in the sleep's ow
 struct {
     Record log[kRecords];
     uint32_t sleeps;                // records so far
-    uint32_t deep;                  // deep sleeps that ended
+    uint32_t deep;                  // deep sleeps that were proven()
     Misses misses;
     uint32_t prepared, dump;
     bool rails;                     // the votes are ready
@@ -148,6 +149,20 @@ void gpuBack() {
     g.gpuOff = false;
 }
 
+// The same before the cores stop after all: half way up the GPU must not lose CX, and nobody would serve its firmware. False: it is lost.
+constexpr uint32_t kGpuBackMs = 8000u;
+__attribute__((noinline))
+bool gpuBackFirst() {
+    if (!g.gpuOff) return true;
+    gpuBack();
+    int rc = opd2515_gpu_sleep_back();
+    for (uint32_t ms = 0u; rc == 0 && ms < kGpuBackMs; ms += 5u) {
+        IOSleep(5);
+        rc = opd2515_gpu_sleep_back();
+    }
+    return rc > 0;
+}
+
 }  // namespace
 
 extern "C" int opd2515_deep_sleep_get(void) { return static_cast<int>(load(&gOn)); }
@@ -167,7 +182,8 @@ extern "C" int opd2515_deep_sleep_set(uint32_t on) {
 }
 
 // In place of opd2515_dispcold_sleep(), and with its answers; the caller hands the answer to opd2515_deep_wake(). sec: until the next
-// alarm, 0 for none. kStayAwake as well: the GPU did not answer, the cores must not stop.
+// alarm, 0 for none. kStayAwake as well: the GPU did not answer, the cores must not stop;
+// with the display off -4 says the same.
 extern "C" int opd2515_deep_begin(bool chargeEnded, bool usbHalted, bool net, bool test, uint32_t sec) {
     if (load(&gOn) == 0u) return opd2515_dispcold_sleep(0);
     IOLockLock(gLock);
@@ -187,19 +203,21 @@ extern "C" int opd2515_deep_begin(bool chargeEnded, bool usbHalted, bool net, bo
     if (why == kDeep) {
         prepare(parts);
         g.now.done = g.prepared;
-        why = !g.rails || (g.prepared ^ (parts & kStickyParts)) != 0u ? kNoPrepare : descend(parts);
+        why = !g.rails || (g.prepared ^ (parts & kStickyParts)) != 0u ? kNoPrepare :
+              load(&opd2515_deep_sleep_guard) != kGuardNone && g.dump != opd2515_sleep_dog::kDumpIsOff ? kNoDump : descend(parts);
     }
     g.now.why = why;
     g.running = why == kDeep;
     if (g.running) return g.now.disp;
     sm8845_usbcon_printf("[pm] no deep sleep: %s\r\n", whyName(why));
     opd2515_lpm_rail_system();
-    gpuBack();
+    opd2515_lpm_guard_feed();
+    if (!gpuBackFirst()) g.now.why = why = kGpuLost;
     if (g.guarded) opd2515_lpm_guard_release();
     g.guarded = false;
     if (why == kGpuLost) {
         g.misses.givenUp = true;
-        return kStayAwake;
+        return g.now.disp == 0 || g.now.disp == -4 ? -4 : kStayAwake;
     }
     if (why == kHalfOff || g.now.disp == 0) return g.now.disp;
     return (parts & kDisplay) != 0u && why == kNoDisplay ? g.now.disp : opd2515_dispcold_sleep(0);
@@ -217,10 +235,13 @@ extern "C" uint32_t opd2515_deep_piece(uint32_t sec) {
     return p.sec;
 }
 
+// rc: 0 the time was over, -1 an interrupt, above 0 the power key. Below -1 the cores did not stop and nothing was sent.
 extern "C" void opd2515_deep_piece_done(int rc, uint64_t sleptNs) {
-    if (!g.running || (rc != 0 && rc != -1)) return;
+    if (!g.running || rc < -1) return;
     bool mmcx = false;
-    g.now.rails = opd2515_lpm_deep_last(&mmcx, &g.now.votes);
+    uint32_t votes = kVotesNotSent;
+    g.now.rails = opd2515_lpm_deep_last(&mmcx, &votes);
+    if (votes > g.now.votes) g.now.votes = votes;
     g.mmcx = g.mmcx || mmcx;
     if (mmcx) g.now.done |= kMmcx;
     g.sleptNs += sleptNs;
@@ -247,8 +268,8 @@ extern "C" void opd2515_deep_wake(int disp) {
     IOLockLock(gLock);
     if (g.running) {
         opd2515_lpm_rail_system();
-        ++g.deep;
-        g.misses.note(r.done, r.sleptMs, r.soc[1]);
+        if (proven(r.pieces, r.votes, r.soc[1])) ++g.deep;
+        g.misses.note(r.asked, r.done, r.adsp >= 0, r.sleptMs, r.soc[1]);
     }
     g.log[g.sleeps++ % kRecords] = r;
     g.running = g.guarded = g.open = false;
@@ -261,7 +282,7 @@ static int formatRecord(char *buf, uint32_t cap, uint32_t at) {
     return snprintf(buf, cap, "\n#%u %s: parts=0x%x/0x%x adsp=%d gpu=%d/%ums disp=%d/%ums/%ums slept=%llums aosd=%llums cxsd=%llums ddr=%llums"
                     " pieces=%u unguarded=%u rails=%u votes=%s", at + 1u, whyName(r.why), r.done, r.asked, r.adsp, r.gpu, r.gpuMs, r.disp, r.dispMs,
                     r.backMs, (unsigned long long)r.sleptMs, (unsigned long long)r.soc[0], (unsigned long long)r.soc[1],
-                    (unsigned long long)r.soc[2], r.pieces, r.unguarded, r.rails, kVotesNames[r.votes & 3u]);
+                    (unsigned long long)r.soc[2], r.pieces, r.unguarded, r.rails, votesName(r.votes));
 }
 
 extern "C" void opd2515_deep_format(char *buf, uint32_t cap) {
@@ -270,7 +291,7 @@ extern "C" void opd2515_deep_format(char *buf, uint32_t cap) {
         return;
     }
     IOLockLock(gLock);
-    int n = snprintf(buf, cap, "on=%u deep=%u misses=%u given_up=%u prepared=0x%x votes_ready=%u buses_kept=%u dump=%s", load(&gOn), g.deep, g.misses.count,
+    int n = snprintf(buf, cap, "on=%u proven=%u misses=%u given_up=%u prepared=0x%x votes_ready=%u buses_kept=%u dump=%s", load(&gOn), g.deep, g.misses.count,
                      g.misses.givenUp ? 1u : 0u, g.prepared, g.rails ? 1u : 0u, opd2515_lpm_deep_kept() ? 1u : 0u,
                      opd2515_sleep_dog::dumpOffName(g.dump));
     for (uint32_t k = g.sleeps > kRecords ? g.sleeps - kRecords : 0u; k < g.sleeps && n >= 0 && static_cast<uint32_t>(n) < cap; ++k) {

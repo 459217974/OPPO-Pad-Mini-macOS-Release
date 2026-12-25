@@ -1608,7 +1608,7 @@ static void registerSysctls() {
     regChild(&gOidDispColdStatus, "disp_cold_status", kRoString, sysctlDispColdStatus, "A", "The display without power: switch, counts, last step and error, last test");
     regChild(&gOidDeep, "deep_sleep", kRwIntRoot, sysctlDeepSleep, "I", "System sleep: 1=the core rail and the crystal go off when nothing needs them, 0=they stay on");
     regSetting(&gOidDeepParts, "deep_sleep_parts", &opd2515_deep_sleep_parts, 511, "Of a deep sleep: 1=PCIe manager 2=AOP 4=GPU 8=SN1/SN5/IP0 16=nsp2 32=display 64=mmcx (needs 32 and 128) 128=ordered wake votes 256=audio processor asleep");
-    regSetting(&gOidDeepGuard, "deep_sleep_guard", &opd2515_deep_sleep_guard, 2, "Watchdog in a deep sleep: 0=none, 1=pieces of 20 s for the first three, then stopped while the cores are, 2=always pieces of 20 s");
+    regSetting(&gOidDeepGuard, "deep_sleep_guard", &opd2515_deep_sleep_guard, 2, "Watchdog in a deep sleep: 0=none, 1=pieces of 20 s until three have come back with CX off, then stopped while the cores are, 2=always pieces of 20 s");
     regSetting(&gOidDeepNet, "deep_sleep_net", &opd2515_deep_sleep_net, 1, "1=deep sleep also with wake for network access in effect, 0=not then");
     regChild(&gOidDeepStatus, "deep_sleep_status", kRoString, sysctlDeepStatus, "A", "The last system sleeps with deep_sleep on: why not deep, parts, times");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");

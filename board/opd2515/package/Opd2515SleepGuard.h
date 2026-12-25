@@ -111,6 +111,41 @@ struct Turns {
     }
 };
 
+// ---- The cores stop and run again ----
+// One freeze can stop the cores more than once: an interrupt that ends nothing, or a held power key that is looked at every 50 ms. lie() is the
+// last thing before each stop, up() the first thing after it, before any register of the board: a load behind a rail that has not come back
+// never ends, and then only a running timer helps.
+constexpr uint64_t kFedMs = 20000u;     // a stop up to this long fits between two meals
+struct Nap {
+    bool down;         // the cores were told to stop and up() has not been called since
+    bool stopped;      // the timer stands
+
+    template <typename Dog>
+    void lie(Dog &&dog, bool held, bool mayStop, uint64_t ms) {
+        down = true;
+        if (!held) return;
+        if (mayStop && ms > kFedMs) {
+            dog.stop();
+            stopped = true;
+        } else if (stopped) {
+            dog.start();
+            stopped = false;
+        } else {
+            dog.feed();
+        }
+    }
+    // True once after each lie().
+    template <typename Dog>
+    bool up(Dog &&dog, bool held) {
+        if (!down) return false;
+        down = false;
+        if (held && stopped) dog.start();
+        else if (held) dog.feed();
+        stopped = false;
+        return true;
+    }
+};
+
 // ---- The memory dump ----
 // Two switches, both behind the secure world: the download mode in a register of the TCSR block (qcom,dload-mode =
 // <&tcsr 0x19000>), and SDI, the boot code that keeps the memory after a watchdog's reset. Linux:

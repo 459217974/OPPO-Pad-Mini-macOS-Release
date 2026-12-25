@@ -31,10 +31,15 @@ struct Tablet {
     // what goes wrong
     int gpuRc = 0, dispRc = 0, adsp = 1;
     bool island = true, video = true, camera = true, dogRuns = true, dogStops = true, pcie = true, aop = true, votes = true, displayComesBack = false;
+    int freezeRc = 0;                        // of the first freeze, see opd2515_s2idle.c and opd2515_lpm_freeze()
+    uint32_t dump = 0, wakeVotes = kVotesDone;
+    uint64_t gpuNeeds = 0;                   // ms from "power again" to a GPU that runs, ~0: never
+    bool cxStays = false;
+    bool votesRefused = false;
     // state
     bool gpuOn = true, displayOn = true, dogHeld = false, dogOn = false, stopNext = false, videoLost = false;
     uint32_t dispSwitch = 0, sticky = 0;
-    uint64_t dogFed = 0, cx = 0;
+    uint64_t dogFed = 0, cx = 0, gpuUpAt = 0;
     opd2515_lpm::RailDeep deep = { false, false, false, false, false, { 0x50014u, 0x50024u, 0x5003cu }, 9u, 10u };
     opd2515_lpm::RailVote rail[opd2515_lpm::kRailSetMax];
     uint32_t rails = 0, lastRails = 0;
@@ -54,7 +59,8 @@ int opd2515_dispcold_sleep(int deep) {
 }
 void opd2515_dispcold_wake(int rc) { if (rc == 0 || rc == -4) { t.log += 'd'; t.displayOn = true; } }
 int opd2515_gpu_sleep_begin(uint32_t *ms) { *ms = 80u; t.log += 'G'; if (t.gpuRc == 0) t.gpuOn = false; return t.gpuRc; }
-void opd2515_gpu_sleep_end(void) { t.log += 'g'; t.gpuOn = true; }
+void opd2515_gpu_sleep_end(void) { t.log += 'g'; t.gpuOn = true; t.gpuUpAt = t.gpuNeeds == ~0ull ? ~0ull : gTick + t.gpuNeeds; }
+int opd2515_gpu_sleep_back(void) { return t.gpuOn && gTick >= t.gpuUpAt ? 1 : 0; }
 bool opd2515_video_idle(void) { return t.video; }
 void opd2515_video_rail_lost(void) { t.videoLost = true; }
 bool opd2515_camera_idle(void) { return t.camera; }
@@ -66,10 +72,11 @@ uint32_t opd2515_lpm_deep_prepare(uint32_t parts, bool *rails, uint32_t *dump) {
     if ((parts & kPcieSm) && t.pcie) t.sticky |= kPcieSm;
     if ((parts & kAopCx) && t.aop) t.sticky |= kAopCx;
     *rails = t.votes;
-    *dump = 0u;
+    *dump = t.dump;
     return t.sticky & parts;
 }
 bool opd2515_lpm_deep_rails(uint32_t parts) {
+    if (t.votesRefused) return false;
     t.deep.on = true;
     t.deep.buses = (parts & kBuses) != 0u;
     t.deep.nsp2 = (parts & kNsp2) != 0u;
@@ -78,7 +85,7 @@ bool opd2515_lpm_deep_rails(uint32_t parts) {
     return t.deep.mmcx == ((parts & kMmcx) != 0u);
 }
 bool opd2515_lpm_deep_kept(void) { return t.deep.kept; }
-uint32_t opd2515_lpm_deep_last(bool *mmcx, uint32_t *votes) { *mmcx = t.lastMmcx; *votes = kVotesDone; return t.lastRails; }
+uint32_t opd2515_lpm_deep_last(bool *mmcx, uint32_t *votes) { *mmcx = t.lastMmcx; *votes = t.wakeVotes; return t.lastRails; }
 bool opd2515_lpm_guard_hold(bool *canStop) { *canStop = t.dogStops; t.dogHeld = t.dogOn = t.dogRuns; t.dogFed = gTick; return t.dogRuns; }
 void opd2515_lpm_guard_feed(void) { if (t.dogHeld) t.dogFed = gTick; }
 void opd2515_lpm_guard_release(void) { t.dogHeld = t.dogOn = false; }
@@ -87,6 +94,10 @@ void opd2515_lpm_guard_stop_next(bool stop) { t.stopNext = stop; }
 
 // Opd2515Lpm.cpp's freeze. The watchdog must not bite in it.
 static int freeze(uint32_t sec) {
+    const int rc = t.freezeRc;
+    t.freezeRc = 0;
+    if (rc < -1) return rc;                   // the cores did not stop
+    CHECK(!t.gpuOn || gTick >= t.gpuUpAt);    // never half way up
     if (t.displayComesBack) t.displayOn = true;
     const bool mmcx = t.deep.on && t.deep.mmcx, cold = !t.displayOn;
     const uint32_t n = mmcx && !cold ? t.rails - 1u : t.rails;
@@ -99,9 +110,9 @@ static int freeze(uint32_t sec) {
     if (t.dogHeld && !t.stopNext) CHECK(sec * 1000u < opd2515_sleep_dog::kBiteMs);
     if (t.dogHeld && t.stopNext) CHECK(t.dogStops);
     gTick += sec * 1000u;
-    if (t.deep.on && t.deep.buses && t.lastMmcx) t.cx += sec * 900u;
+    if (t.deep.on && t.deep.buses && t.lastMmcx && !t.cxStays) t.cx += sec * 900u;
     t.dogFed = gTick;
-    return 0;
+    return rc;
 }
 
 struct Slept { int disp; uint32_t pieces, longest; bool deep; };
@@ -117,10 +128,12 @@ static Slept sleepFor(uint32_t sec, bool charge = true, bool usb = true, bool ne
             uint32_t p = sec - gone < 300u ? sec - gone : 300u;
             p = opd2515_deep_piece(p);
             CHECK(p != 0u && p <= sec - gone);
-            opd2515_deep_piece_done(freeze(p), p * 1000000000ull);
+            const int rc = freeze(p);
+            opd2515_deep_piece_done(rc, rc < -1 ? 0u : p * 1000000000ull);
             gone += p;
             ++s.pieces;
             if (p > s.longest) s.longest = p;
+            if (rc != 0) break;
         }
     }
     opd2515_deep_wake(s.disp);
@@ -165,12 +178,24 @@ static void testDecisions() {
         CHECK(guard != kGuardNone || (p.sec == sec && !p.stop));
     }
     Misses m = {};
-    m.note(kAllParts, 60000u, 0u); m.note(kAllParts, 60000u, 0u); m.note(kAllParts, 60000u, 50000u); CHECK(m.count == 0u && !m.givenUp);
-    m.note(kAllParts & ~uint32_t(kAopCx), 60000u, 0u); m.note(kAllParts, 14999u, 0u); CHECK(m.count == 0u);   // these say nothing
-    for (int i = 0; i < 3; ++i) { CHECK(!m.givenUp); m.note(kAllParts, 15000u, 0u); }
+    constexpr uint32_t all = kAllParts;
+    m.note(all, all, true, 60000u, 0u); m.note(all, all, true, 60000u, 0u); m.note(all, all, true, 60000u, 50000u); CHECK(m.count == 0u && !m.givenUp);
+    m.note(all, all & ~uint32_t(kAopCx), true, 60000u, 0u); m.note(all, all, true, 14999u, 0u); CHECK(m.count == 0u);   // these say nothing
+    m.note(all, all & ~uint32_t(kAdsp), true, 60000u, 0u); CHECK(m.count == 0u);
+    for (int i = 0; i < 3; ++i) { CHECK(!m.givenUp); m.note(all, all, true, 15000u, 0u); }
     CHECK(m.givenUp);
-    CHECK(votesState(0u, 0u, 7u) == kVotesNotSent && votesState(7u, 3u, 7u) == kVotesPending && votesState(7u, 7u, 7u) == kVotesDone);
-    CHECK(votesState(1u, 0u, 7u) == kVotesPending && votesState(8u, 0u, 7u) == kVotesNotSent);
+    for (const uint32_t asked : {all & ~uint32_t(kAdsp), uint32_t(kGpu | kBuses), all}) {   // a part left out on purpose, or no sleep record
+        m = {};
+        for (int i = 0; i < 3; ++i) { CHECK(!m.givenUp); m.note(asked, asked & ~uint32_t(kAdsp), false, 60000u, 0u); }
+        CHECK(m.givenUp);
+    }
+    CHECK(votesState(0u, 0u, 0u, 7u) == kVotesNotSent && votesState(0u, 7u, 3u, 7u) == kVotesPending && votesState(0u, 7u, 7u, 7u) == kVotesDone);
+    CHECK(votesState(0u, 1u, 0u, 7u) == kVotesPending && votesState(0u, 8u, 0u, 7u) == kVotesNotSent);
+    // words of the sleep before prove nothing, whatever they read now
+    for (uint32_t before = 1u; before < 8u; ++before) for (uint32_t done = 0; done < 8u; ++done) CHECK(votesState(before, 7u, done, 7u) == kVotesStale);
+    CHECK(votesState(8u, 7u, 7u, 7u) == kVotesDone && votesState(7u, 0u, 7u, 7u) == kVotesNotSent);
+    for (uint32_t v = 0; v < kVotesStates; ++v) CHECK(std::strlen(votesName(v)) > 1u && proven(1u, v, 5u) == (v == kVotesDone));
+    CHECK(!proven(0u, kVotesDone, 5u) && !proven(1u, kVotesDone, 0u));
     CHECK(sleeps(5u, 4u) && !sleeps(4u, 5u) && !sleeps(4u, 4u));
 }
 
@@ -211,6 +236,80 @@ static void testGuard() {
     reset(kAllParts, kGuardNone); CHECK(sleepFor(300u).longest == 300u && last().unguarded == 0u);
     reset(); t.dogStops = false; for (int i = 0; i < 5; ++i) CHECK(sleepFor(300u).longest == 20u);
     reset(); t.dogRuns = false; CHECK(!sleepFor(300u).deep && last().why == kNoGuard && t.log.empty() && !t.everMmcx);
+}
+
+// The first piece ends early: the power key, an interrupt, or no stop at all.
+static void testEndsEarly() {
+    for (const int rc : {1, -1}) {
+        reset();
+        t.freezeRc = rc;
+        const Slept s = sleepFor(300u);
+        CHECK(s.deep && s.pieces == 1u && t.everMmcx && t.videoLost && last().pieces == 1u && last().sleptMs == 20000u && last().rails == 30u);
+        CHECK(last().done == kAllParts && last().votes == kVotesDone && g.deep == 1u);
+    }
+    for (const int rc : {-2, -15}) {
+        reset();
+        (void)sleepFor(20u);
+        t.freezeRc = rc;
+        CHECK(sleepFor(300u).deep && !t.everMmcx && !t.videoLost && last().pieces == 0u && last().rails == 0u && last().votes == kVotesNotSent && g.deep == 1u);
+    }
+}
+
+// The timer is only stopped after sleeps that came back from the deepest state.
+static void testProven() {
+    reset();
+    for (int i = 0; i < 6; ++i) { t.freezeRc = -15; (void)sleepFor(300u); CHECK(g.deep == 0u && last().unguarded == 0u); }
+    CHECK(sleepFor(300u).longest == 20u);
+    reset(kAllParts & ~uint32_t(kAopCx));
+    t.cxStays = true;
+    for (int i = 0; i < 2; ++i) CHECK(sleepFor(300u).longest == 20u && g.deep == 0u);
+    for (const uint32_t v : {uint32_t(kVotesNotSent), uint32_t(kVotesStale), uint32_t(kVotesRepaired)}) {
+        reset();
+        t.wakeVotes = v;
+        for (int i = 0; i < 6; ++i) CHECK(sleepFor(300u).longest == 20u && g.deep == 0u && last().votes == v);
+        t.wakeVotes = kVotesDone;
+        for (int i = 0; i < 4; ++i) CHECK(sleepFor(300u).longest == (i < 3 ? 20u : 300u));
+    }
+}
+
+// The GPU went off and a later step failed: it is up again before the cores stop, or they do not stop.
+static void testGpuComesBackFirst() {
+    for (int f = 0; f < 6; ++f) for (const uint64_t needs : {0ull, 300ull, 7000ull, ~0ull}) {
+        reset();
+        t.gpuNeeds = needs;
+        if (f == 0) t.dispRc = -3;
+        if (f == 1) t.dispRc = -5;
+        if (f == 2) t.dispRc = -6;
+        if (f == 3) t.dispRc = -4;
+        if (f == 4) t.votes = false;
+        if (f == 5) t.video = false;
+        const uint32_t parts = f == 4 ? uint32_t(kGpu) : uint32_t(kAllParts);
+        opd2515_deep_sleep_parts = parts;
+        const Slept s = sleepFor(60u);
+        const bool went = t.log.find('G') != std::string::npos, lost = went && needs == ~0ull;
+        CHECK(!s.deep && !t.everMmcx && g.misses.givenUp == lost && went == (f < 4));
+        CHECK(s.disp == (f == 3 ? -4 : lost ? kStayAwake : t.dispRc == 0 ? 1 : t.dispRc) && s.pieces == (lost || f == 3 ? 0u : 1u));
+        if (lost) CHECK(last().why == kGpuLost);
+    }
+    // The display is off already and the votes are refused.
+    for (const uint64_t needs : {300ull, ~0ull}) {
+        reset();
+        t.gpuNeeds = needs;
+        t.votesRefused = true;
+        const Slept s = sleepFor(60u);
+        CHECK(!s.deep && t.log == "GDgd" && t.displayOn && s.disp == (needs == ~0ull ? -4 : 0) && s.pieces == (needs == ~0ull ? 0u : 1u));
+    }
+}
+
+static void testDump() {
+    for (uint32_t guard = 0; guard < kGuards; ++guard) {
+        reset(kAllParts, guard);
+        t.dump = opd2515_sleep_dog::kDumpSdiFailed;
+        CHECK(sleepFor(60u).deep == (guard == kGuardNone));
+        if (guard != kGuardNone) CHECK(last().why == kNoDump && t.log.empty() && !t.dogOn);
+        t.dump = 0u;
+        CHECK(sleepFor(60u).deep);
+    }
 }
 
 // Every set of parts, with every step failing: mmcx is only withdrawn with the display off, and everything comes back.
@@ -275,6 +374,10 @@ int main() {
     testOffIsAsWithoutIt();
     testDeep();
     testGuard();
+    testEndsEarly();
+    testProven();
+    testGpuComesBackFirst();
+    testDump();
     testPartsAndFailures();
     testGivesUp();
     if (gFail) { std::fprintf(stderr, "deep_sleep_host_test: %d failure(s)\n", gFail); return 1; }

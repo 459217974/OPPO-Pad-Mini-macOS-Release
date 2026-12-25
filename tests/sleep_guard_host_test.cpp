@@ -152,11 +152,34 @@ static void testDeepSleepHoldsIt() {
     { Turns w = {}; Timer t; t.stuck = true; Dog d{t}; bool canStop = true; CHECK(w.hold(d, &canStop) && !canStop && t.on); }
 }
 
+// One freeze that stops the cores for `ms` at a time. The board's registers are only touched between up() and the next lie().
+static void testNap() {
+    for (const bool stops : {false, true}) {
+        Timer t; Dog d{t}; Nap n = {};
+        d.start(); t.tick(10u);
+        CHECK(!n.up(d, true) && t.left == 22u);                                  // asked before the first stop: nothing slept
+        n.lie(d, true, stops, 300000u); CHECK(t.on == !stops && n.stopped == stops && (stops || t.left == 32u));
+        t.tick(stops ? 300u : 20u);
+        CHECK(n.up(d, true) && t.on && t.left == 32u && !t.bit && !n.stopped);   // it runs before anything else is touched
+        CHECK(!n.up(d, true));                                                   // once
+        for (int i = 0; i < 60; ++i) {                                           // a held key: short stops, the timer runs on
+            n.lie(d, true, stops, 50u); CHECK(t.on && t.left == 32u); t.tick(1u); CHECK(n.up(d, true) && t.on);
+        }
+        n.lie(d, true, stops, 300000u); n.lie(d, true, stops, 1000u); CHECK(t.on && !n.stopped && t.left == 32u);   // refused, then a short one
+        n.lie(d, true, stops, kFedMs); CHECK(t.on);
+        t.tick(40u); CHECK(t.bit);                                               // a hang in it ends in a restart
+    }
+    { Timer t; Dog d{t}; Nap n = {}; n.lie(d, false, true, 300000u); CHECK(!t.on && n.up(d, false) && !t.on && !n.up(d, false)); }   // not ours: left alone
+    { Timer t; Dog d{t}; Nap n = {}; d.start(); t.tick(5u); n.lie(d, false, true, 300000u); (void)n.up(d, false); CHECK(t.on && t.left == 27u); }
+    CHECK(kFedMs + 5000u < kBiteMs);
+}
+
 int main() {
     testDumpOff();
     testArmAndStop();
     testTurns();
     testDeepSleepHoldsIt();
+    testNap();
     if (gFail) { std::fprintf(stderr, "sleep_guard_host_test: %d failure(s)\n", gFail); return 1; }
     std::printf("sleep_guard_host_test: ALL PASSED\n");
     return 0;

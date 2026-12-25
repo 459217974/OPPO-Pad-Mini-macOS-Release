@@ -109,7 +109,8 @@ struct DeepFreeze {
     bool     waited;                 // the sets in the RSC were written with gDeepWait
     bool     mmcx;                   // the display's rail was among them
     bool     stopDog;                // the watchdog stands while the cores do
-    uint32_t votes;                  // opd2515_deep::Votes
+    uint32_t doneBefore;             // wake votes that read as completed before the cores stopped
+    uint32_t votes;                  // opd2515_deep::Votes, the highest one of this freeze
 };
 static DeepFreeze gDeepFreeze = {};
 
@@ -249,6 +250,7 @@ bool mapGcc() {
 // longer freeze runs without it. A deep sleep holds the same timer. The SoC's own watchdog at 0x17600000 does not take its enable bit.
 namespace dog = opd2515_sleep_dog;
 dog::Turns gTurns = {};             // under gWdtLock
+dog::Nap gNap = {};                 // of the freeze under way
 IOLock *gWdtLock = nullptr;
 struct WdtHold {
     IOLock *const lock = gWdtLock;
@@ -570,23 +572,41 @@ void railOff() {
     railSetsOff(io, gDeepFreeze.waited);
 }
 
-// After a deep sleep, before anything else is touched: the RSC sends the wake votes while the cores come up, and the buses and rails
+// After the cores stood still in a deep sleep, before anything else is touched: the RSC sends the wake votes while the cores come up, and the buses and rails
 // behind them must stand first. Votes that do not complete are sent once more from here. Without CX and MX nothing can go on.
 __attribute__((noinline))
 void deepVotesBack() {
     RscIo io;
     DeepFreeze &f = gDeepFreeze;
     const uint32_t all = f.rails >= 32u ? ~0u : (1u << f.rails) - 1u;
-    uint32_t sent = 0u, done = 0u;
-    for (uint32_t i = 0; i < 1000u; ++i) {
+    uint32_t sent = 0u, done = 0u, votes = opd2515_deep::kVotesPending;
+    for (uint32_t i = 0; i < 1000u && votes == opd2515_deep::kVotesPending; ++i) {
+        if (i != 0u) IODelay(10);
         railSetsSeen(io, f.rails, &sent, &done);
-        f.votes = opd2515_deep::votesState(sent, done, all);
-        if (f.votes != opd2515_deep::kVotesPending) return;
-        IODelay(10);
+        votes = opd2515_deep::votesState(f.doneBefore, sent, done, all);
     }
+    const bool again = votes == opd2515_deep::kVotesPending || votes == opd2515_deep::kVotesStale;
+    if (votes == opd2515_deep::kVotesPending) votes = opd2515_deep::kVotesRepaired;
+    if (votes > f.votes) f.votes = votes;
+    if (!again) return;
     const uint32_t addrs[3] = { kRpmhCx, kRpmhMx, kRpmhMmcx }, vals[3] = { gDeep.cx, gDeep.mx, kMmcxWake };
     if (opd2515_rpmh_vote_held(addrs, vals, f.mmcx ? 3u : 2u) != 0) sm8845_usbcon_psci_reset();
-    f.votes = opd2515_deep::kVotesRepaired;
+}
+
+// Before each stop of the cores, and the first thing after it.
+__attribute__((noinline))
+void coresStop(uint64_t cval) {
+    if (gDeep.on && gFreezeWake.railSent) {
+        RscIo io;
+        uint32_t sent = 0u;
+        railSetsSeen(io, gDeepFreeze.rails, &sent, &gDeepFreeze.doneBefore);
+    }
+    const uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0"), frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+    gNap.lie(Watchdog(), gTurns.held, gDeepFreeze.stopDog, cval > now ? (cval - now) * 1000u / frq : 0u);
+}
+
+void coresRun() {
+    if (gNap.up(Watchdog(), gTurns.held) && gDeep.on && gFreezeWake.railSent) deepVotesBack();
 }
 
 void wakeSpiClear() {
@@ -603,9 +623,11 @@ void wakeKeyArm() {
 }
 
 void freezeArm(uint64_t cval) {
-    if (!gFreezeWake.want) return;
-    lpmWr32(gRsc, kRscNextWakeLo, static_cast<uint32_t>(cval));
-    lpmWr32(gRsc, kRscNextWakeHi, rscNextWakeHi(cval));
+    if (gFreezeWake.want) {
+        lpmWr32(gRsc, kRscNextWakeLo, static_cast<uint32_t>(cval));
+        lpmWr32(gRsc, kRscNextWakeHi, rscNextWakeHi(cval));
+    }
+    coresStop(cval);
 }
 
 // The distributor is virtual: a delivered interrupt stays pending, whatever GICD_ICPENDR is told, until it is acknowledged
@@ -619,6 +641,7 @@ void irqEnd(uint32_t id) {
 }
 
 int freezeIrq(uint32_t id) {
+    coresRun();
     if (gFreezeWake.net && id == kIntidWifiCe2) {
         irqEnd(id);
         return 0; // ends the sleep
@@ -761,20 +784,16 @@ void freezeQuiesce() {
         railOn(rails); // after the memory votes: the wake set restores what stands now
         if (gDeep.on && gDeep.buses) gDeep.kept = true;
     }
-    if (gTurns.held) {
-        if (gDeepFreeze.stopDog) (void)dog::stop(dogSmc);
-        else (void)dogSmc(dog::kPing, 0u, 0u);
-    }
 }
 
 int freezePoll() {
+    coresRun();
     const int level = opd2515_buttons_power_level();
     return static_cast<int>(freezeKeyPoll(gFreezeKey, level >= 0, level == 1));
 }
 
 void freezeActive() {
-    if (gTurns.held) (void)dog::arm(dogSmc);
-    if (gDeep.on && gFreezeWake.railSent) deepVotesBack();
+    coresRun();
     if (gFreezeWake.net) lpmWr32(gGicd, kGicdIcenabler + 4u * (kIntidWifiCe2 / 32u), 1u << (kIntidWifiCe2 % 32u));
     if (gFreezeWake.railSent) railOff();
     clkStart();
@@ -922,6 +941,7 @@ extern "C" int opd2515_lpm_freeze(uint32_t sec, uint64_t out[6], const uint32_t 
     const bool stopDog = gDeepFreeze.stopDog;
     gDeepFreeze = {};
     gDeepFreeze.stopDog = stopDog;
+    gNap = {};
     wdtTake(ms);
     const int rc = opd2515_s2idle_enter(ms, gFreezeWake.want ? ms : kFreezePollMs, &kFreezeOps, out);
     wdtGiveBack();
