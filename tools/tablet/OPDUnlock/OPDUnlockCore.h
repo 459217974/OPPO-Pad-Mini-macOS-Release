@@ -1164,17 +1164,26 @@ inline bool bootArgsHasFlag(const std::string &bootArgs, const char *key, const 
 
 // Without the tag opendirectoryd creates a SEP credential on every password change, which AppleKeyStore does not support
 // here, and then cancels the change. The tag also keeps the account from ever getting a SecureToken, so it is not added
-// when aks-fv=1 provides these credentials, nor to an account that has a token or any DisabledTags entry.
+// when aks-fv=1 provides these credentials, nor to an account that has any DisabledTags entry.
+// An account that has a SecureToken can only log in through these credentials. With the tag opendirectoryd no longer
+// takes it for a SecureToken account and checks its password hash, so it needs the tag as soon as aks-fv is off.
 static constexpr const char *kSecureTokenDisabledTag = ";DisabledTags;SecureToken";
 
 inline bool needsSecureTokenDisabledTag(const std::vector<std::string> &authorities, const std::string &bootArgs) {
     if (bootArgsHasFlag(bootArgs, "aks-fv", "1")) return false;
     bool shadowHash = false;
     for (const std::string &a : authorities) {
-        if (a.rfind(";SecureToken;", 0) == 0 || a.rfind(";DisabledTags;", 0) == 0) return false;
+        if (a.rfind(";DisabledTags;", 0) == 0) return false;
         if (a.rfind(";ShadowHash;", 0) == 0) shadowHash = true;
     }
     return shadowHash;
+}
+
+inline bool hasSecureToken(const std::vector<std::string> &authorities) {
+    for (const std::string &a : authorities) {
+        if (a.rfind(";SecureToken;", 0) == 0) return true;
+    }
+    return false;
 }
 
 // Pure policy gate for cold-boot dev auto-login (all 4 guards must hold).

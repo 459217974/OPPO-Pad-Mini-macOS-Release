@@ -1193,7 +1193,13 @@ static void testLoginPasswordChange() {
     CHECK(needsSecureTokenDisabledTag({shadow, kerberos}, "autologin=1 aks-fv=0"), "plain local account");
     CHECK(!needsSecureTokenDisabledTag({shadow, kerberos, kSecureTokenDisabledTag}, ""), "tag is not added twice");
     CHECK(!needsSecureTokenDisabledTag({shadow, ";DisabledTags;Other"}, ""), "other tags are left alone");
-    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, ""), "account with a SecureToken");
+    CHECK(needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, ""), "a SecureToken account logs in without aks-fv");
+    CHECK(needsSecureTokenDisabledTag({";SecureToken;", shadow}, "aks-fv=0"), "in any order");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;"}, "aks-fv=1"), "a SecureToken account with aks-fv=1");
+    CHECK(!needsSecureTokenDisabledTag({shadow, ";SecureToken;", kSecureTokenDisabledTag}, ""), "tagged once");
+    CHECK(!needsSecureTokenDisabledTag({";SecureToken;"}, ""), "no password hash to fall back to");
+    CHECK(hasSecureToken({shadow, ";SecureToken;"}) && !hasSecureToken({shadow, kSecureTokenDisabledTag}) &&
+          !hasSecureToken({}), "SecureToken accounts");
     CHECK(!needsSecureTokenDisabledTag({shadow}, "autologin=1 aks-fv=1"), "SEP credentials are provided");
     CHECK(!needsSecureTokenDisabledTag({kerberos}, ""), "no ShadowHash");
     CHECK(!needsSecureTokenDisabledTag({}, ""), "nothing read");
