@@ -103,11 +103,17 @@ timeout = 3
 #    replace `orr w3, w22, w8, lsl #12` with `mov w3, w22` so CADeviceIsVirtualized=1 does not set
 #    copy_surface flag bit 12 (0x1000), which otherwise forces HW-only M2Scaler (absent) and disables
 #    MetalContext::copy_surface GPU fallback, causing Display Mirroring to freeze.
-# 3. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
+# 3. QuartzCore AppleDisplay::update_display_limits (26C5035r dyld_shared_cache_arm64e.03 +0x5af8268):
+#    `strb w8, [x27, #0x10]` -> `strb wzr, [x27, #0x10]`. The byte says that the display hardware can scale layers and is
+#    derived from IOMFBScalingLimits, where the panel's RGBLayer_MaxScale=2 only allows the 2.5x and 2.625x modes.
+#    Kept at 0, IOMFBDisplay::use_assembly_surface makes the GPU enlarge a scaled frame to 1680x2520, and layer
+#    detaching and mirroring never hand the driver a scaled rectangle. At 2x the byte is not used for the frame.
+# 4. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
 #    so Mac App Store recognizes installed apps across separate System/Data APFS containers.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "dyld_shared_cache_arm64e.03,5af8268,68430039,7f430039",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
   # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):
   # Suppress part=9 (Dynamic Island) on Eraserhead_1986 so only the 4 continuous rounded corners

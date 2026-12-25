@@ -5,7 +5,7 @@
 #
 # Usage:
 #   opd-smallscreen-tune.sh status
-#   opd-smallscreen-tune.sh apply [--scale 2.5] [--stage-manager]
+#   opd-smallscreen-tune.sh apply [--scale 2.0|2.5|2.625] [--stage-manager]
 #   opd-smallscreen-tune.sh reset
 
 set -euo pipefail
@@ -24,7 +24,7 @@ show_status() {
 }
 
 apply_profile() {
-    local target_scale="2.5"
+    local target_scale="2.0"
     local stage_mgr=0
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -35,7 +35,7 @@ apply_profile() {
     done
 
     echo "==> Applying OPD2515 8.8\" touch-friendly profile (scale=${target_scale}x)..."
-    # 1. Native built-in HiDPI 2.50x sweet spot (672x1008 pt portrait / 1008x672 pt landscape @ 120Hz)
+    # 1. HiDPI scale. 2.5 and 2.625 need install-opd-display-override.sh
     if [ -x "$SCALE_BIN" ]; then
         "$SCALE_BIN" "$target_scale" --persist || true
     fi

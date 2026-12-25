@@ -688,4 +688,11 @@ inline bool shouldReleaseWedgedSwap(bool retirementEnabled, bool retired) {
     return retirementEnabled && !retired;
 }
 
+// IOMFBScalingLimits RGBLayer_MaxScale. Above 1, SkyLight accepts modes drawn smaller than the display; the panel takes
+// 1344x2016 (2.5x) and 1280x1920 (2.625x), a factor of at most 1.3125. No limit goes below 1 the other way
+// (RGBLayer_MinScaleFraction), so a mode never needs a surface larger than the panel. External displays have no such modes.
+inline constexpr uint32_t rgbLayerMaxScale(bool externalDisplay) {
+    return externalDisplay ? 1u : 2u;
+}
+
 } // namespace opd2515_disp

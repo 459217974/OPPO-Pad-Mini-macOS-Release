@@ -49,7 +49,7 @@ hdiutil detach out/relocate/os && hdiutil detach out/relocate/systemos
 
 ### 26C62 的结果
 
-40 条全部有结果：36 条完全匹配，4 条的位置经反汇编对照后确认。没有在平板上测试。
+下表的 40 条全部有结果：36 条完全匹配，4 条的位置经反汇编对照后确认。没有在平板上测试。`dyld_shared_cache_arm64e.03` 的 `5af8268`（QuartzCore，显示缩放）不在表里，它在 26C62 中的位置还没有查。
 
 | 文件 | 条数 | 偏移变化 |
 | :--- | :--- | :--- |

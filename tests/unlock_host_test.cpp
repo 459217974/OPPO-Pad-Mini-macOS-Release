@@ -576,6 +576,20 @@ static void testDisplayOrientationAlignment() {
     CHECK(shouldReconcileDesktopOnResume(saved, 0),
           "autoRotate=false desktop must reconcile 0deg -> 180deg after reboot");
 
+    // The mode for a scale: nearest size first, then the refresh rate in use
+    auto fit = [](double sizeDiff, double hz) { DisplayModeFit f; f.sizeDiff = sizeDiff; f.refreshHz = hz; return f; };
+    CHECK(isBetterDisplayMode(fit(0, 60), fit(4, 144), 144.0), "a nearer size beats a nearer refresh rate");
+    CHECK(isBetterDisplayMode(fit(0, 120), fit(0, 144), 120.0), "the same size at the wanted refresh rate wins");
+    CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 120), 120.0), "the wanted refresh rate stays chosen");
+    CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 60), 0.0), "the first mode stays when no refresh rate is wanted");
+    CHECK(isBetterDisplayMode(fit(600, 60), DisplayModeFit{}, 0.0), "any mode beats no mode");
+    CHECK(isWantedDisplaySize(fit(1, 144)) && !isWantedDisplaySize(fit(420, 144)) && !isWantedDisplaySize(DisplayModeFit{}),
+          "without the 2.5x mode, 2x is not taken for it and the current mode stays");
+    CHECK(scaledModeLostRefreshRate(2500u, 144.0, 60.0), "a scaled mode that fell to 60 Hz is set again");
+    CHECK(!scaledModeLostRefreshRate(2500u, 144.0, 143.9), "a scaled mode at its refresh rate stays");
+    CHECK(!scaledModeLostRefreshRate(2500u, 0.0, 60.0), "an unknown earlier refresh rate changes nothing");
+    CHECK(!scaledModeLostRefreshRate(2000u, 144.0, 60.0), "2x is left to the window server");
+
     // 5. JSON persistence round-trip & malformed input resilience
     std::string js = serializeDisplayStateJson(saved);
     DisplayAlignState parsed;
@@ -591,6 +605,8 @@ static void testDisplayOrientationAlignment() {
           "landscape only preserved");
     CHECK(parseDisplayStateJson("{\"rotationDeg\":90,\"autoRotateEnable\":true}", parsed) &&
           !parsed.autoRotateLandscapeOnly, "a file without the field reads as off");
+    CHECK(parsed.scaleMilli == kDefaultDisplayScaleMilli && DisplayAlignState{}.scaleMilli == 2000u,
+          "a file without a scale reads as 2x");
 
     DisplayAlignState bad;
     CHECK(!parseDisplayStateJson("", bad) && !bad.hasSaved, "empty display json rejected");
