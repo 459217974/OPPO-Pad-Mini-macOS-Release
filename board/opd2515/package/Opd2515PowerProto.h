@@ -1002,6 +1002,11 @@ inline uint32_t diskFloorIdx(const ScmiPerfLevel *levels, uint32_t count, uint32
     return next < f ? f : next;
 }
 
+// kern.opd2515.ddr_auto and `ddr auto on|off`. The start of the clock scaling, 75 s after boot, turns the memory's governor
+// on unless somebody has turned it off before.
+enum DdrAutoChoice : uint32_t { kDdrAutoUnset = 0u, kDdrAutoOff = 1u, kDdrAutoOn = 2u };
+inline bool ddrAutoAtStart(uint32_t choice) { return choice != kDdrAutoOff; }
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;

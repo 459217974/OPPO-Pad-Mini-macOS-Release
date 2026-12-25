@@ -1668,6 +1668,7 @@ int main() {
     testBlindGpu();
     testDiskFloor();
     testCpuWall();
+    assert(ddrAutoAtStart(kDdrAutoUnset) && ddrAutoAtStart(kDdrAutoOn) && !ddrAutoAtStart(kDdrAutoOff));
     testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;

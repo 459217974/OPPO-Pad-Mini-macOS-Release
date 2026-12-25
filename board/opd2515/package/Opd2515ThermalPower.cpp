@@ -702,10 +702,11 @@ struct DdrBcmState {
     uint64_t          lastUfsOps;          // mutated solely by govTickDdrAuto
     volatile int      state;      // -1=unvoted, 0=low(4.8G), 1=high(16.5G); mutated solely by govTickOnce
     DdrAutoState      autoSt;     // mutated solely by govTickOnce
+    volatile uint32_t autoChoice; // DdrAutoChoice
 };
 
 static DdrBcmState gDdr = {
-    nullptr, 0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, -1, { -1, 0u, 0u }
+    nullptr, 0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, -1, { -1, 0u, 0u }, kDdrAutoUnset
 };
 
 static void ufsPreReadDdrBoost(void);
@@ -2759,6 +2760,7 @@ static void stage7Worker(void *, wait_result_t) {
             dumpDdrStatus();
             break;
         }
+        __atomic_store_n(&gDdr.autoChoice, static_cast<uint32_t>(kDdrAutoOn), __ATOMIC_SEQ_CST);
         __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
         (void)ensureGovThreadStarted();
@@ -2767,7 +2769,8 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     }
     case kCmdDdrAutoOff:
-        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDdr.autoChoice, static_cast<uint32_t>(kDdrAutoOff), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u) {
             IOSleep(20); // allow govTickOnce() to cleanly release 16.5G -> 4.8G race-free
@@ -3311,7 +3314,8 @@ extern "C" uint32_t opd2515_ddr_get_auto(void) {
 extern "C" int opd2515_ddr_set_auto(uint32_t on) {
     if (on > 1u) return -1;
     if (on == 0u) {
-        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDdr.autoChoice, static_cast<uint32_t>(kDdrAutoOff), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u) {
             if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
@@ -3332,6 +3336,7 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
         return 0;
     }
     if (!ddrEnsureProbed()) return -2;
+    __atomic_store_n(&gDdr.autoChoice, static_cast<uint32_t>(kDdrAutoOn), __ATOMIC_SEQ_CST);
     __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
     (void)ensureGovThreadStarted();
@@ -3467,8 +3472,12 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
         // Wave 1 T1.2 + Wave 2 T2.1: enable CPU-only decoupled DDR auto + ACV BIT(2) perfmode
         if (ddrEnsureProbed()) {
             __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);
-            __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+            if (ddrAutoAtStart(__atomic_load_n(&gDdr.autoChoice, __ATOMIC_SEQ_CST))) {
+                __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_SEQ_CST);
+                // Turned off between the look and the store: the choice is stored before autoOn, so it shows here.
+                if (!ddrAutoAtStart(__atomic_load_n(&gDdr.autoChoice, __ATOMIC_SEQ_CST))) (void)opd2515_ddr_set_auto(0u);
+            }
         }
     }
     thread_terminate(current_thread());
