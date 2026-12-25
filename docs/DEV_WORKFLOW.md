@@ -233,3 +233,4 @@ EOF
 | | `diag_airdrop.py`、`hw_monitor.py` | AirDrop/AWDL/BLE 五层体检、宿主机实时硬件遥测 Web 面板 |
 | **本地逆向与动态 Diff** | `ko_decompile_cache.py`、`ko_disasm_cache.py`、`fw_cache.py` | 针对本地 gitignored `capture/` 的 `.ko` 反编译/反汇编与固件 ELF/`Data.msc` 持久化缓存 |
 | | `capture_android_runtime.sh`、`trace_android_live.sh`、`diff_runtime_trace.py`、`scripts/ebpf/` | 原厂 Android 只读快照、无侵入 eBPF 轨迹采集与 macOS 启动日志自动三表 Diff |
+| **换 macOS 版本** | `relocate_text_fixups.py`、`check_kext_symbols.py`、`os_build_pins.py` | 离线重新定位 `text_fixups`、列出内核缺少的符号、清点与版本绑定的内容，用法见 [MACOS_BUILD_PORTING.md](MACOS_BUILD_PORTING.md) |
