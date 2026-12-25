@@ -61,6 +61,7 @@ FILES: dict[str, tuple[str, ...]] = {
     "tests/test_unixnu_kernel_patches.py": (TEST,),
     "tests/wifi_host_test.cpp": (TEST,),
     "tools/tablet/OPDUpdater/OPDUpdaterCore.swift": (VALUE,),
+    "tools/tablet/aks-fv-check.sh": (RULE,),
 }
 
 # Build-specific parts of the UniXNU checkout, which is a separate repository.

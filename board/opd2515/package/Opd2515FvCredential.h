@@ -2,8 +2,8 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // Password-bound account credentials ("SEP credential" / SecureToken) for opendirectoryd.
 //
-// Requests follow libaks of macOS 27.3. Each one is a DER SEQUENCE of OCTET STRINGs whose first element, the
-// parameters, may be empty:
+// Requests follow libaks of macOS 27.3 (26C5035r; 26C62 has the same code). Each one is a DER SEQUENCE of OCTET STRINGs
+// whose first element, the parameters, may be empty:
 //   74 new access token  params password verifier uuid
 //   75 verify            params password verifier token acm
 //   76 new verifier      params password uuid
@@ -32,6 +32,29 @@ constexpr uint64_t kFvBindToken = 3, kFvOwnersExist = 17, kFvSizeToken = 1, kFvS
 constexpr bool isFvSelector(uint32_t selector) {
     return (selector >= kFvNewToken && selector <= kFvBlobSize) || selector == kFvProtection ||
            selector == kFvBlobState;
+}
+
+// Scalar inputs of libaks. For the selectors that pass the request by address:
+//   74, 77  address length
+//   75      address length options
+//   76      options address length
+//   84      operation argument address length
+// 78 has one scalar, the kind of blob, and 85 has none; both send the request as structure input.
+constexpr uint32_t fvScalarCount(uint32_t selector) {
+    switch (selector) {
+    case kFvNewToken: case kFvRewrapVerifier: return 2;
+    case kFvVerify: case kFvNewVerifier: return 3;
+    case kFvProtection: return 4;
+    case kFvBlobSize: return 1;
+    default: return 0;
+    }
+}
+constexpr bool fvRequestByAddress(uint32_t selector) {
+    return isFvSelector(selector) && selector != kFvBlobSize && selector != kFvBlobState;
+}
+// Index of the address; the length follows it.
+constexpr uint32_t fvAddressScalar(uint32_t selector) {
+    return selector == kFvProtection ? 2 : selector == kFvNewVerifier ? 1 : 0;
 }
 
 // IOReturn values, spelled out so that this file also builds on a host.
@@ -288,9 +311,13 @@ struct FvReply {
 // State flag of a verifier: the account is an owner of the volume. opendirectoryd tests bit 12.
 constexpr uint32_t kFvStateOwner = 1u << 12;
 
-// DER SET of named values. In the flags of a token, 0 means bound. "sfa"/"sb" are the failures and the seconds left to
-// wait for the console login, "sfao"/"sbo" the same for other logins. "mua", the number of failures after which
-// opendirectoryd refuses an account for good, is 0: no such limit.
+// DER SET of named values. "kt" is the kind of blob; libaks requires 1 for a token, and a verifier reports the number
+// that selector 78 uses for it. In the flags of a token, 0 means bound. "sfa"/"sb" are the failures and the seconds left
+// to wait for the console login, "sfao"/"sbo" the same for other logins. "mua", the number of failures after which
+// opendirectoryd refuses an account for good, is 0: no such limit. libaks takes "kid", "id" and "sr" only as octet
+// strings (the use of "sr" is not identified) and refuses the whole state if one is missing. opendirectoryd reads the
+// state of the token before it checks a password here: with a state that libaks refuses no password reaches selector 75,
+// a plain login is left to the password hash, and every check that names an ACM context fails.
 __attribute__((noinline)) inline int32_t blobState(const FvOps &ops, const Bytes &blob, FvReply &reply) {
     const bool verifier = isVerifier(blob);
     if (!verifier && !isToken(blob)) return kFvBadArgument;
@@ -299,7 +326,7 @@ __attribute__((noinline)) inline int32_t blobState(const FvOps &ops, const Bytes
     reply.data[0] = 0x31;
     reply.data[1] = 0x81;
     reply.size = 3;
-    reply.number("kt", 0);
+    reply.number("kt", verifier ? kFvSizeVerifier : kFvSizeToken);
     deriveKey(root, "OPD2515 key id v1", digest);
     wipe(root, sizeof(root));
     reply.add("kid", digest, 16, 0x04);
@@ -315,7 +342,8 @@ __attribute__((noinline)) inline int32_t blobState(const FvOps &ops, const Bytes
     const uint32_t wait = verifier ? ops.limiter->remaining(account, ops.seconds(ops.context)) : 0;
     reply.number("f", verifier ? kFvStateOwner : 0);
     reply.number("kv", 1);
-    reply.number("sr", 0);
+    constexpr uint8_t sr[8] = {};
+    reply.add("sr", sr, sizeof(sr), 0x04);
     reply.number("sfa", failures);
     reply.number("sfao", failures);
     reply.number("mua", 0);

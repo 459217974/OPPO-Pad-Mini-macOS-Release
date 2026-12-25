@@ -111,8 +111,8 @@ static std::map<std::string, uint32_t> state(Device &d, const Buffer &blob) {
         assert(readDer(body, 0x30, entry) && readDer(entry, 0x0c, name));
         const std::string key(name.data, name.data + name.size);
         assert(!values.count(key));
-        if (key == "kid" || key == "id") {
-            assert(readDer(entry, 0x04, value) && value.size == 16);
+        if (key == "kid" || key == "id" || key == "sr") {  // libaks refuses the state if one is not an octet string
+            assert(readDer(entry, 0x04, value) && value.size == (key == "sr" ? 8u : 16u));
             values[key] = 0;
         } else {
             assert(readDer(entry, 0x02, value) && value.size >= 1 && value.size <= 2 && !(value.data[0] & 0x80));
@@ -314,12 +314,35 @@ static void testState() {
     assert(verifier.size() == 14 && token.size() == 14);
     assert(verifier.at("f") == 1u << 12);  // an owner of the volume
     assert(token.at("f") == 0);            // bit 27 would mean unbound
+    assert(token.at("kt") == 1 && verifier.at("kt") == 2);  // libaks refuses a token of any other kind
     assert(call(d, kFvBlobState, request({{}, kUuid})) == kFvBadArgument);
     assert(call(d, kFvBlobState, request({{}, {}})) == kFvBadArgument);
     FvReply size;
     assert(handleFv(d.ops(), kFvBlobSize, kFvSizeVerifier, {}, size) == kFvOk && size.scalar == kVerifierBytes);
     assert(handleFv(d.ops(), kFvBlobSize, kFvSizeToken, {}, size) == kFvOk && size.scalar == kTokenBytes);
     assert(handleFv(d.ops(), kFvBlobSize, 0, {}, size) == kFvUnsupported);
+}
+
+// The scalars as libaks of 26C5035r stores them before the call.
+static void testScalars() {
+    const uint64_t address = 0x16f000000, length = 0x130, options = 2;
+    const struct {
+        uint32_t selector;
+        std::vector<uint64_t> scalars;
+    } calls[] = {
+        {kFvNewToken, {address, length}},
+        {kFvVerify, {address, length, options}},
+        {kFvNewVerifier, {options, address, length}},
+        {kFvRewrapVerifier, {address, length}},
+        {kFvProtection, {kFvBindToken, 0, address, length}},
+    };
+    for (const auto &c : calls) {
+        assert(fvRequestByAddress(c.selector) && fvScalarCount(c.selector) == c.scalars.size());
+        const uint32_t at = fvAddressScalar(c.selector);
+        assert(at + 1 < c.scalars.size() && c.scalars[at] == address && c.scalars[at + 1] == length);
+    }
+    assert(!fvRequestByAddress(kFvBlobSize) && fvScalarCount(kFvBlobSize) == 1);
+    assert(!fvRequestByAddress(kFvBlobState) && fvScalarCount(kFvBlobState) == 0);
 }
 
 static void testMalformedRequests() {
@@ -370,7 +393,8 @@ int main() {
     testAuthorization();
     testLimiter();
     testState();
+    testScalars();
     testMalformedRequests();
     testMalformedLogin();
-    std::puts("PASS: fv_credential_host_test (crypto vectors, passwords, token, ACM packets, delays, state)");
+    std::puts("PASS: fv_credential_host_test (crypto vectors, passwords, token, ACM packets, delays, state, scalars)");
 }

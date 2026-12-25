@@ -1601,6 +1601,7 @@ def gate_c_host_unit_test(
           "tools/tablet/OPDUnlock/org.unixnu.opd-exit.plist",
           "tools/tablet/OPDUnlock/OPDUnlockXpc.h", "tools/tablet/OPDUnlock/OPDPluginSetup.h",
           "tools/tablet/OPDUnlock/OPDUnlockSystem.h", "tools/tablet/OPDTouchControl/OPDPanelCore.swift"]),
+        ("test_aks_fv_check", "tests/test_aks_fv_check.py", ["tools/tablet/aks-fv-check.sh"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
         ("test_sweep_power_matrix", "tests/test_sweep_power_matrix.py", ["scripts/sweep_power_matrix.py"]),
         ("test_vm_sandbox", "tests/test_vm_sandbox.py", ["scripts/vm_sandbox.py"]),

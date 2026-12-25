@@ -1,6 +1,6 @@
 # 账户凭据（`aks-fv`）
 
-> 状态：默认关闭。主机测试和单文件编译通过，没有在平板上运行过。只用新建的测试账户验证。
+> 状态：默认关闭。主机测试和单文件编译通过，macOS 自带的 `libaks` 在 Mac 上能与协议代码互通（内核入口用模拟代码代替）。没有在平板上运行过，只用新建的测试账户验证。
 
 ## 一、解决什么问题
 
@@ -31,6 +31,10 @@
 | 84 | 操作 3 绑定令牌；操作 17 查询设备是否支持所有权 | 密码、校验值、令牌 |
 | 85 | 查询状态 | 校验值或令牌 |
 
+编号 74、75、76、77、84 用标量传请求的地址和长度，位置不同：74 和 77 是「地址、长度」，75 是「地址、长度、选项」，76 是「选项、地址、长度」，84 是「操作、参数、地址、长度」。78 和 85 的请求在结构输入里。
+
+85 的回答是 DER `SET`。`libaks` 要求 `kid`、`id`、`sr` 是 `OCTET STRING`，令牌的 `kt` 等于 1，否则不接受这份状态。`opendirectoryd` 校验密码前先读令牌的状态。
+
 - 只有 root 进程能调用。空密码、含 NUL 的密码、超过 1024 字节的密码、格式或长度不符的请求一律拒绝。
 - 密码不写日志，用过的缓冲区会清零。
 - 每个账户前 9 次输错没有等待。第 10 次起依次等待 30 秒、1 分钟、5 分钟，之后每次 15 分钟。等待期间不校验任何密码，输对也会被拒绝。计数只在内存里，密码正确或重启后清零，不会永久锁定账户。
@@ -42,9 +46,10 @@
 | 内容 | 依据 | 结论 |
 |---|---|---|
 | 授权上下文的命令包（88 和 112 字节）、标志位、UUID 顺序 | 26C5035r 内核集合里的 AppleCredentialManager 反汇编，与平板同一版本 | 一致 |
-| 请求格式、状态字段名 | macOS 27.3（26C62）的 `libaks` 反汇编 | 平板是 26C5035r，需要实测 |
-| 所有者标志（`f` 的第 12 位）、等待时间、`DisabledTags` 的效果 | macOS 27.3 的 `PlistFile.bundle` 反汇编 | 同上 |
-| 密码记录偏移 4 的 8 字节、令牌记录偏移 36 的 16 字节 | 用途没有查明 | 填 0 |
+| 请求格式、标量顺序、状态字段名和类型 | `libaks` 反汇编，26C5035r 与 26C62 的代码相同；Mac 上的 `libaks` 与 `handleFv` 互通测试 | 一致 |
+| 所有者标志（`f` 的第 12 位）、等待时间、`DisabledTags` 的效果 | `PlistFile.bundle` 反汇编，26C5035r 与 26C62 的代码相同 | 一致，效果需要实测 |
+| 数据卷能否保存登录记录 | 没有静态依据 | 需要实测 |
+| 密码记录偏移 4 的 8 字节、令牌记录偏移 36 的 16 字节、状态字段 `sr` | 用途没有查明 | 填 0 |
 
 请求与预期不符时返回参数错误。AppleCredentialManager 会检查每类记录的长度，长度不符就拒绝，校验随之失败。没有 `acm_fastsim=1` 时它会等待不存在的 SEP，所以接口不可用，也不向它发送请求。
 
@@ -54,14 +59,32 @@
 - 凭据不含磁盘密钥，不能用于 FileVault。
 - 令牌那条记录会同时进入 AppleCredentialManager 的全局集合，这是它自己的行为。
 
-## 五、账户标记与回退
+## 五、登录怎样判断密码
+
+账户同时有 SEP 凭据和密码哈希时，`opendirectoryd` 按下面的规则判断：
+
+| 情况 | 结果 |
+|---|---|
+| 校验附带授权上下文（弹窗） | 只看 SEP 凭据 |
+| 普通登录，两边结论相同 | 按这个结论 |
+| 普通登录，凭据正在等待 | 拒绝，正确密码也一样 |
+| 普通登录，两边结论不同或凭据不可用 | 按密码哈希 |
+
+- 普通登录通过不能说明凭据可用。要看 `opendirectoryd` 的日志：`Successful SecureToken authentication for <账户 UUID>`、`Failed SecureToken authentication for …`、`Verifier state for … account temporarily locked`。
+- 登录记录（校验值）存在数据卷上，访问令牌是另一个文件，都不在 `dslocal` 里。`diskutil apfs listCryptoUsers /System/Volumes/Data` 可以列出登录记录。恢复 `dslocal` 不会恢复或删除它们。
+- 改密中途断电后，两边可能对应不同的密码。普通登录按密码哈希，弹窗按登录记录。
+- 自动登录的账户带有标记，只核对密码哈希，不经过这些接口。
+
+## 六、账户标记与回退
 
 `;DisabledTags;SecureToken` 和 SEP 凭据不能同时生效。带标记的账户，系统不当作 SecureToken 账户，按密码哈希登录。
 
 - 主账户带着标记，`aks-fv=1` 不影响它，它的「仍要打开」也不会因此通过。
-- 账户取得凭据后，没有标记就只能通过这些接口登录。`opd-unlockd` 启动时会检查所有本地账户：读不到 `kern.opd2515_aks_fv=1` 时，给有 `;SecureToken;` 而没有标记的账户补上标记。`opendirectoryd` 启动较慢时最多重试 2 分钟。
+- 卷上没有任何登录记录时，没有标记的管理员在设置密码或下次登录（包括自动登录）时就会取得第一个凭据。所以打开 `aks-fv=1` 之前要确认主账户有标记。
+- 内核不提供这些接口时，取得过凭据而没有标记的账户仍能用密码哈希普通登录，但改密和弹窗会失败。`opd-unlockd` 启动时会检查所有本地账户：读不到 `kern.opd2515_aks_fv=1` 时，给有 `;SecureToken;` 而没有标记的账户补上标记。`opendirectoryd` 启动较慢时最多重试 2 分钟。
 - 换回不含这些接口的内核、AppleKeyStore 没有启动、或 `aks-fv=1` 后面又写了 `aks-fv=0` 时，也会补标记，不受启动参数里残留的 `aks-fv=1` 影响。
-- 再次打开 `aks-fv=1` 不会自动去掉标记。
+- 再次打开 `aks-fv=1` 不会自动去掉标记。登录记录还在，去掉标记后凭据重新生效。
+- 带标记的账户可以删除，但它的登录记录会留在数据卷上，以后别的账户就不能自动取得第一个凭据。先去掉标记再删除。
 
 `opd-unlockd` 没有运行时，用 root 手动补上：
 
@@ -69,20 +92,26 @@
 sudo dscl . -append /Users/fvtest AuthenticationAuthority ';DisabledTags;SecureToken'
 ```
 
-## 六、真机验证（只用新建的测试账户 `fvtest`）
+## 七、真机验证（只用新建的测试账户 `fvtest`）
 
-准备：先更新 `opd-unlockd`，再换内核。备份 `/private/var/db/dslocal`、`/Library/Keychains` 和主账户的钥匙串。确认 SSH 和串口都能取得 root。
+用 `tools/tablet/aks-fv-check.sh`。每次运行一步，不加 `--run` 只打印这一步将要做的事。检查不符合就停下，不做后面的事。它不改启动参数、自动登录和 `/etc/kcpassword`，也不重启平板。
 
-1. **关闭状态**：不加 `aks-fv`。运行下面的命令，确认主账户有 `;DisabledTags;SecureToken`。没有就停下，否则主账户登录时可能取得凭据。
+`fvtest` 的密码随机生成，保存在只有 root 能读的 `/private/var/root/opd-aks-fv-check`，不打印。
+
+准备：先更新 `opd-unlockd`，再换内核。脚本会确认安装的 `opd-unlockd` 认识 `kern.opd2515_aks_fv`，并且正在运行的就是这个文件。确认 SSH 和串口都能取得 root。
+
+1. **关闭状态**：不加 `aks-fv`。
    ```bash
-   dscl . -read /Users/<主账户> AuthenticationAuthority
+   sudo bash aks-fv-check.sh preflight --run
+   sudo bash aks-fv-check.sh backup --run
    ```
-2. **新建账户**：加上 `aks-fv=1` 重启。`sysctl -n kern.opd2515_aks_fv` 应输出 1，否则停下。然后在系统设置里新建管理员 `fvtest`。`sysadminctl -secureTokenStatus fvtest` 应显示 ENABLED。没有取得就停下，保存 `opendirectoryd` 的日志。
-3. **密码**：运行 `dscl . -authonly fvtest`，按提示输入。正确密码通过，错误密码和空密码被拒绝。重启后再做一次。
-4. **弹窗**：登录 `fvtest`，对一个可信的 app 点「仍要打开」。先输错一次，应被拒绝；再输对，应通过。然后在系统设置里改一次密码，旧密码应被拒绝，新密码应通过。
-5. **等待**：对 `fvtest` 连续输错，直到出现等待。等待期间正确密码也应被拒绝，时间到后应通过。同一时间主账户应能正常登录。
-6. **回退演练**：去掉 `aks-fv=1` 重启。`sysctl kern.opd2515_aks_fv` 应报告没有这一项。`fvtest` 的 `AuthenticationAuthority` 应出现标记，并能用当前密码登录。主账户的标记和登录应不变。
+2. **新建账户**：加上 `aks-fv=1` 重启，运行 `create`。它新建管理员 `fvtest`，确认取得凭据，并核对正确、错误和空密码。
+3. **改密和等待**：运行 `change-password`，再运行 `lockout`。`lockout` 等待期间，主账户应能正常解锁。
+4. **重启**：重启后运行 `after-reboot`。
+5. **弹窗**：在终端里运行 `set-password`，给 `fvtest` 设置一个你知道的密码。登录 `fvtest`，对一个可信的 app 点「仍要打开」。先输错一次，应被拒绝；再输对，应通过。
+6. **回退演练**：去掉 `aks-fv=1` 重启，运行 `rollback-check`。确认主账户的自动登录和手动登录不变。
+7. **收尾**：加上 `aks-fv=1` 重启，运行 `untag`。`fvtest` 是唯一有凭据的账户时，`delete` 会拒绝删除它；运行 `demote` 取消管理员权限，保留账户。另一个账户取得凭据之后再运行 `delete`。
 
-任何一步异常：去掉 `aks-fv=1` 重启，用主账户登录。`fvtest` 没有标记时手动补上。仍不能登录就用备份恢复 `dslocal`。全部结束后删除 `fvtest`。系统可能拒绝删除最后一个 SecureToken 账户，这时保留它并取消管理员权限。
+任何一步异常：去掉 `aks-fv=1` 重启，用主账户登录。`fvtest` 没有标记时手动补上。仍不能登录就用 `/private/var/root/opd-aks-fv-check/backup-<时间>` 恢复 `dslocal`。备份含有密码哈希和钥匙串，不要复制到别处，用完删除。
 
 主账户在第 6 步通过、并且单独确认之前不要去掉标记。
