@@ -1533,7 +1533,7 @@ static void registerSysctls() {
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
-    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
+    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU, 5=switch it off as lost: the tablet restarts");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
     regChild(&gOidGpuShare,    "gpu_share",    kRwIntRoot, sysctlGpuShare, "I", "Unfinished GPU jobs a program may have while the window server draws (0=any, 1..7, 8=by their length)");
     regChild(&gOidGpuFrameFence, "gpu_frame_fence", kRwIntRoot, sysctlGpuFrameFence, "I", "1: a frame waits only for the GPU jobs queued when it was handed over");

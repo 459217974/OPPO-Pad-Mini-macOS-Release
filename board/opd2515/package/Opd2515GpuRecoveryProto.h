@@ -10,7 +10,7 @@ namespace opd2515_gpu_recovery {
 
 constexpr uint32_t kKernelSpace   = 0xffffffffu;  // a ring entry of the driver itself, not of an application
 constexpr uint64_t kStallMs       = 10000ULL;     // no retired fence for this long is a hang
-constexpr uint32_t kMaxRestarts   = 3u;           // restarts tried within kWindowMs; a further hang is left alone
+constexpr uint32_t kMaxRestarts   = 3u;           // restarts tried within kWindowMs; a further hang ends in giveUp
 constexpr uint64_t kWindowMs      = 600000ULL;
 constexpr uint32_t kSpaceMaxHangs = 2u;           // an application that hung the GPU this often may not submit any more
 
@@ -52,6 +52,24 @@ struct RestartLimit {
     }
     void reset() { used = 0u; }
 };
+
+// What the watchdog does about a hang. Without the recovery it only reports. Once the restarts are used up, the GPU is
+// switched off and stays off, and the tablet restarts.
+enum class OnHang : uint8_t { report, restart, giveUp };
+inline OnHang onHang(bool on, bool allowed) { return !on ? OnHang::report : allowed ? OnHang::restart : OnHang::giveUp; }
+
+// Without the GPU there is no picture and nobody can save or shut down by hand. An orderly restart ends the applications and
+// writes the files, as "Restart" does. First every thread that waits for a fence has to leave the driver: a process with
+// such a thread cannot end. `waiting()` counts them, `wait(ms)` sleeps. Returns whether all left in time.
+constexpr uint32_t kLeaveMs = 5000u, kLeaveStepMs = 20u;
+template <class Waiting, class Wait>
+bool allLeft(Waiting waiting, Wait wait) {
+    for (uint32_t ms = 0u; ms < kLeaveMs; ms += kLeaveStepMs) {
+        if (waiting() == 0u) return true;
+        wait(kLeaveStepMs);
+    }
+    return waiting() == 0u;
+}
 
 // Kept in each GPU address space. The window server is exempt from the ban and from the fault count: a driver that sees
 // its own fault count change may give up its device, and without the window server there is no picture at all.
@@ -254,7 +272,8 @@ enum Inject : uint32_t {
     kInjectApp     = 2u,  // the same in the next submission of an application
     kInjectServer  = 3u,  // the same in the next submission of the window server
     kInjectRestart = 4u,  // a restart of an idle GPU, without a hang
-    kInjectCount   = 5u,
+    kInjectLost    = 5u,  // the same, but the GPU stays off as after a failed restart: the tablet restarts
+    kInjectCount   = 6u,
 };
 
 inline bool injectHere(uint32_t armed, bool exempt) {

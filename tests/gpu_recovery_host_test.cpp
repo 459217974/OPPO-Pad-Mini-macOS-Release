@@ -375,7 +375,28 @@ void testPowerCycle() {
     CHECK(used == 1u && ons == 1 && waits.empty());
 }
 
+static void testGiveUp() {
+    // Off, the default: a hang is only reported, whatever the count says.
+    CHECK(onHang(false, true) == OnHang::report && onHang(false, false) == OnHang::report);
+    RestartLimit limit = {};
+    for (uint32_t i = 0u; i < kMaxRestarts; ++i) {
+        CHECK(onHang(true, limit.allow(1000u * i)) == OnHang::restart);
+        limit.note(1000u * i);
+    }
+    CHECK(onHang(true, limit.allow(5000u)) == OnHang::giveUp);
+    CHECK(onHang(true, limit.allow(kWindowMs)) == OnHang::restart);
+
+    uint32_t slept = 0u, waiting = 3u;
+    const auto sleep = [&](uint32_t ms) { slept += ms; if (waiting != 0u) --waiting; };
+    CHECK(allLeft([&] { return waiting; }, sleep) && slept == 3u * kLeaveStepMs);
+    slept = 0u;
+    CHECK(allLeft([] { return 0u; }, sleep) && slept == 0u);
+    CHECK(!allLeft([] { return 1u; }, sleep) && slept == kLeaveMs);   // one that never leaves does not hold up the restart
+    CHECK(kInjectLost < kInjectCount && !injectHere(kInjectLost, true) && !injectHere(kInjectLost, false));
+}
+
 int main() {
+    testGiveUp();
     testStall();
     testLimit();
     testHealth();
