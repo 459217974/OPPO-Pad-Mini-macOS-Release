@@ -1,0 +1,25 @@
+# OPD2515: keep /options the live NVRAM object.
+# IODTPlatformExpert::createNubs() makes an IOPlatformDevice from every top level node that the
+# platform does not exclude, and ArmDTPlatform::excludeList() is empty. For /options that replaces
+# the IODTNVRAM in the device tree plane: nvram(8) reads still work, writes return
+# kIOReturnUnsupported, and Installer Progress cannot store the phases of the login progress bar.
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..ba89b38 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1665,6 +1665,15 @@ IODTPlatformExpert::createNubs( IOService * parent, OSIterator * iter )
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+ 
++			/*
++			 * OPD2515: /options is the live IODTNVRAM already (createNVRAM). ArmDTPlatform excludes no top
++			 * level node, and a nub made from this one takes its place in the device tree plane. An
++			 * IOPlatformDevice refuses setProperties, so every write to IODeviceTree:/options failed.
++			 */
++			if (OSDynamicCast(IODTNVRAM, next) != NULL) {
++				continue;
++			}
++
+ 			if (NULL == (nub = createNub( next ))) {
+ 				continue;
+ 			}
