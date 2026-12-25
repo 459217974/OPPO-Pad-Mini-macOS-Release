@@ -1025,6 +1025,8 @@ int main(void) {
                            thread.index("\t\tdelay_for_interval(ms, NSEC_PER_MSEC);")]
             manual = thread[thread.index("sreq == 3u) {") + len("sreq == 3u) {"):]
             manual = manual[:manual.index("\n\t\t}")]
+            # The branch for S_HOST (system sleep, host mode, a new plug), without its reboot requests.
+            host = thread[thread.index("\t\t\tuncfg_since = 0;"):thread.index("\t\t\tdelay_for_interval(20, NSEC_PER_MSEC);")]
 
             harness = r'''
 #include <stdint.h>
@@ -1044,14 +1046,18 @@ static void usbcon_soft_reconnect(const char *why) {
     if (count < 4096u) at[count++] = clock_us;
     clock_us += 60000u; /* the detach time of the real one */
 }
-static int manual;
+static int manual, host;
 static void host_side(void);
 static void run(uint64_t end) {
     memset(&u, 0, sizeof(u));
-    clock_us = S; dsts = 0; count = 0; manual = 0;
+    clock_us = S; dsts = 0; count = 0; manual = 0; host = 0;
     @LOCALS@
     for (; clock_us < end; clock_us += 4000u) { /* the thread's idle step */
         host_side();
+        if (host) {
+            @HOST@
+            continue;
+        }
         if (manual) { /* sysctl kern.opd2515_usbcon_reconnect=1 */
             manual = 0;
             @MANUAL@
@@ -1065,6 +1071,7 @@ static void host_side(void) {
     if (scene == 2 && clock_us > 3600 * S) u.setups = 5; /* a host that gives up in the middle */
     if (scene == 3) { u.configured = 1; dsts = 3u << 18; } /* U3, the frame number stands still */
     if (scene == 4 && clock_us > 3600 * S && clock_us <= 3600 * S + 4000u) manual = 1;
+    if (scene == 5) host = clock_us > 3600 * S && clock_us <= 3610 * S; /* asleep, then awake without a host */
 }
 #define CHECK(c) do { if (!(c)) { printf("FAIL scene %d: %s (count=%u)\n", scene, #c, count); failed = 1; } } while (0)
 int main(void) {
@@ -1089,7 +1096,7 @@ int main(void) {
     scene = 2; run(7201 * S);
     uint32_t i = 0;
     while (i < count && at[i] <= 3600 * S) i++;
-    CHECK(i + 3u < count && at[i] <= 3665 * S);
+    CHECK(i + 3u < count && at[i] <= 3609 * S); /* not after the long pause that was running */
     if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
     CHECK(count - i <= 3600u / 60u + 12u);
 
@@ -1102,9 +1109,15 @@ int main(void) {
     for (i = 0; i < count && at[i] <= 3600 * S; i++) { }
     CHECK(i + 3u < count && at[i] <= 3601 * S);
     if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
+
+    /* 5: awake again after an hour on the charger: as after the start. */
+    scene = 5; run(3700 * S);
+    for (i = 0; i < count && at[i] <= 3600 * S; i++) { }
+    CHECK(i + 3u < count && at[i] >= 3616 * S && at[i] <= 3617 * S);
+    if (i + 3u < count) CHECK(at[i + 3u] - at[i] < 27 * S);
     return failed;
 }
-'''.replace("@LOCALS@", locals_c).replace("@MANUAL@", manual).replace("@BLOCK@", block)
+'''.replace("@LOCALS@", locals_c).replace("@MANUAL@", manual).replace("@BLOCK@", block).replace("@HOST@", host)
             c_file = tmp_dir / "usbcon_backoff.c"
             bin_file = tmp_dir / "usbcon_backoff"
             c_file.write_text(harness, encoding="utf-8")
