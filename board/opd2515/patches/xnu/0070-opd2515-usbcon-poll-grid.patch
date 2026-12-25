@@ -1,0 +1,54 @@
+usbcon: sleep on the pollers' common grid while nothing goes on.
+
+usbcon_thread() polls every 4 ms, with or without a cable, and wakes a CPU 250 times a second.
+The board drivers set the grid with sm8845_usbcon_set_grid() while kern.opd2515.poll_grid is on and
+the picture is still, and clear it when something happens. Any USB event or console traffic gives
+2 s of the normal polling. The 250 ms pause during system sleep stays as it is.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2129,6 +2129,29 @@
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     0, 0, sysctl_opd2515_usbcon_reconnect, "I",
+     "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
++
++/*
++ * kern.opd2515.poll_grid: the grid in ms that the board drivers sleep on while nothing goes on, 0 without it.
++ * After 2 s without USB traffic this thread sleeps on it too, instead of waking the CPUs every 4 ms on its own.
++ */
++static uint32_t usbcon_grid_ms;
++static uint64_t usbcon_last_io_us; /* usbcon_thread only */
++
++void sm8845_usbcon_set_grid(uint32_t grid_ms);
++void
++sm8845_usbcon_set_grid(uint32_t grid_ms)
++{
++	os_atomic_store(&usbcon_grid_ms, grid_ms > 100u ? 100u : grid_ms, release);
++}
++
++static uint32_t
++usbcon_grid_delay_ms(uint32_t grid)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	uint32_t d = grid - (uint32_t)((ns / NSEC_PER_MSEC) % grid);
++	return d < 2u ? d + grid : d;
++}
+ 
+ static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -2213,6 +2236,13 @@
+ 			}
+ 		}
+ 
++		uint32_t grid = os_atomic_load(&usbcon_grid_ms, acquire);
++		if (n || moved) {
++			usbcon_last_io_us = now_us();
++		} else if (ms == 4u && grid != 0 && now_us() - usbcon_last_io_us >= 2000000ULL) {
++			ms = usbcon_grid_delay_ms(grid);
++		}
++
+ 		/* Auto soft-reconnect on sustained disconnect or host U3 suspend (disabled during sleep quiet). */
+ 		if (os_atomic_load(&usbcon_quiet_until, acquire) != 0) {
+ 			uncfg_since = 0;

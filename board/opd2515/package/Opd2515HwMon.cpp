@@ -54,6 +54,8 @@ uint32_t opd2515_thermal_get_reported_level(void);
 bool     opd2515_low_power_active(void);
 void     opd2515_low_power_set(bool on);
 extern volatile uint32_t opd2515_dark_busy_boost;
+extern volatile uint32_t opd2515_poll_grid;
+extern volatile uint32_t opd2515_poll_grid_enters;
 extern volatile uint32_t opd2515_thermal_blind;
 extern volatile uint32_t opd2515_thermal_blind_seen;
 uint32_t opd2515_ddr_get_auto(void);
@@ -187,6 +189,8 @@ static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
 static struct sysctl_oid       gOidDarkBusy = {};
+static struct sysctl_oid       gOidPollGrid = {};
+static struct sysctl_oid       gOidPollGridEnters = {};
 static struct sysctl_oid       gOidBlind = {};
 static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidFbPerf = {};
@@ -1312,6 +1316,9 @@ static void registerSysctls() {
     regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest clocks, 2=and off after a minute");
     regChild(&gOidBlindSeen, "thermal_blind_seen", kRoInt, sysctlSetting, "I", "Times the die had no temperature, since boot",
              const_cast<uint32_t *>(&opd2515_thermal_blind_seen));
+    regSetting(&gOidPollGrid, "poll_grid", &opd2515_poll_grid, 2, "Pollers wake together: 0=off, 1=while the picture is still, 2=and with the screen off");
+    regChild(&gOidPollGridEnters, "poll_grid_enters", kRoInt, sysctlSetting, "I", "Times the pollers went to the common grid",
+             const_cast<uint32_t *>(&opd2515_poll_grid_enters));
     regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");

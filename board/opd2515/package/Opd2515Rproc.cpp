@@ -65,6 +65,7 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_thermal_power_init(void);
 bool opd2515_mic_uses_dsp(void);
+uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 void opd2515_boot_guard_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 bool opd2515_llcc_lock(void);
@@ -3322,6 +3323,12 @@ void soundWatchTick() {
     }
 }
 
+// With all four blocks out, 40 ms of sound, the ADSP's interrupt announces the next thing to do. The time only covers a lost one.
+uint32_t audioWaitMs() {
+    const uint32_t gridMs = gAud.playStarted && gAud.inFlight >= kAudioInFlight ? opd2515_quiet_delay_ms(1u) : 0u;
+    return gridMs == 0u ? 5u : gridMs < 20u ? gridMs : 20u;
+}
+
 __attribute__((noinline))
 void audioTick() {
     if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) audioPumpTick();
@@ -3973,8 +3980,10 @@ void rprocThread(void *, wait_result_t) {
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
         const bool dpFast = (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 2u) ||
                             (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
+        const bool audRun = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
         uint32_t waitMs = hasQueuedCmd ? 0u
-                        : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
+                        : dpFast ? 5u
+                        : (audRun ? audioWaitMs()
                         : (pending ? 200u : 5000u));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;

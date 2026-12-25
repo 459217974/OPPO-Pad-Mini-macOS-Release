@@ -303,7 +303,46 @@ static void testAlarms() {
     CHECK(!alarmIsDark(kAlarmUser) && alarmIsDark(kAlarmService) && !alarmIsDark(kAlarmNone));
 }
 
+static void testGrid() {
+    // Pollers that start at different times and with different multiples meet on the same points.
+    for (uint64_t t = 12345u; t < 12345u + 600u; ++t) {
+        for (uint32_t mult = 1u; mult <= 4u; ++mult) {
+            const uint32_t grids[2] = { kGridOnMs * mult, kGridOffMs * mult };
+            for (const uint32_t grid : grids) {
+                const uint32_t d = gridDelayMs(t, grid);
+                CHECK(d >= kGridMinMs && d <= grid + 1u && (t + d) % grid == 0u);
+            }
+        }
+    }
+    CHECK(gridDelayMs(15u, 16u) == 17u && gridDelayMs(16u, 16u) == 16u); // 1 ms before a point: never spin
+    CHECK(kGridOnMs * 1000u > kResCl5Us && kGridOffMs * 1000u > 3u * kResCl5Us);
+
+    QuietState st = {};
+    CHECK(quietStep(st, 5000u, 1u, 0u, false, false) == 0u);              // starts as "something is going on"
+    CHECK(quietStep(st, 5990u, 1u, 50u, false, false) == 0u);
+    CHECK(quietStep(st, 6000u, 1u, 50u, false, false) == kGridOnMs);
+    CHECK(quietStep(st, 6010u, 0u, 50u, false, false) == 0u);             // the switch
+    CHECK(quietStep(st, 6016u, 1u, 800u, false, false) == kGridOnMs);     // one short job does not end it
+    CHECK(quietStep(st, 6032u, 1u, 950u, false, false) == 0u);            // a core busy for a whole tick does
+    uint64_t t = 6032u;
+    unsigned n = 0u;
+    do { t += 12u; ++n; } while (quietStep(st, t, 1u, 50u, false, false) == 0u && n < 1000u);
+    CHECK(t - 6032u >= kQuietLoadMs && t - 6032u < kQuietLoadMs + 200u);
+    CHECK(quietStep(st, t + 12u, 1u, 50u, true, false) == 0u);            // input: at once, back after a second
+    CHECK(quietStep(st, t + 900u, 1u, 50u, false, false) == 0u && quietStep(st, t + 1012u, 1u, 50u, false, false) == kGridOnMs);
+    t += 1024u;
+    CHECK(quietStep(st, t, 2u, 50u, false, true) == 0u);                  // the screen goes off
+    CHECK(quietStep(st, t + 1000u, 1u, 50u, false, true) == 0u && quietStep(st, t + 1000u, 2u, 50u, false, true) == kGridOffMs);
+    CHECK(quietStep(st, t + 1012u, 2u, 50u, false, false) == 0u);         // and on again
+    n = 0u;
+    t += 5000u;
+    (void)quietStep(st, t, 1u, 0u, false, false);
+    while (quietStep(st, t += 12u, 1u, 600u, false, false) != 0u && n < 1000u) ++n;
+    CHECK(n > 0u && n < 16u);                                             // lasting load below a full core ends it too
+}
+
 int main() {
+    testGrid();
     testFreeze();
     testBlank();
     testMacSignals();
@@ -312,6 +351,6 @@ int main() {
     testAlarms();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (8/8 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (9/9 suites)\n");
     return 0;
 }

@@ -34,6 +34,7 @@
 #include "Opd2515PenChgProto.h"
 
 extern "C" {
+uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 #include "Opd2515PenChg.h"
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -629,7 +630,8 @@ void penChgWorker(void *, wait_result_t) {
         }
 
         IOLockUnlock(gCtx.lock);
-        IOSleep(gCtx.st.attached ? 5u : 20u);
+        const uint32_t gridMs = gCtx.st.attached ? 0u : opd2515_quiet_delay_ms(2u); // the falling edge is latched in hardware
+        IOSleep(gridMs != 0u ? gridMs : gCtx.st.attached ? 5u : 20u);
         IOLockLock(gCtx.lock);
     }
 

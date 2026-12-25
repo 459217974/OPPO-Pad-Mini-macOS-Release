@@ -18,6 +18,7 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+void sm8845_usbcon_set_grid(uint32_t grid_ms);
 uint32_t opd2515_psci_idle_get_mode(void);
 void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *cl5_cnt, uint64_t *ss3_cnt,
                                  uint64_t *wfi_ns, uint64_t *c4_ns, uint64_t *cl5_ns, uint64_t *ss3_ns,
@@ -76,9 +77,18 @@ struct LpmState {
     thread_call_t     workCall;
     volatile uint32_t pending;
     volatile uint32_t sleeping;
+    QuietState        quiet;        // governor thread only
+    volatile uint32_t gridMs;
+    volatile uint32_t gridAtMs;     // when gridMs was decided
 };
 
 static LpmState gLpm = {};
+
+uint64_t lpmNowMs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
 
 // The votes a freeze hands to the RSC.
 static RailVote gRail[kRailSetMax];
@@ -853,6 +863,27 @@ extern "C" void opd2515_lpm_init(void) {
     gLpm.workCall = thread_call_allocate(onWork, nullptr);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
+}
+
+// kern.opd2515.poll_grid: 0 = off, 1 = with a still picture, 2 = with the screen off as well.
+extern "C" { volatile uint32_t opd2515_poll_grid = 0u, opd2515_poll_grid_enters = 0u; }
+
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult) {
+    const uint32_t grid = __atomic_load_n(&gLpm.gridMs, __ATOMIC_ACQUIRE);
+    if (grid == 0u) return 0u;
+    const uint64_t now = lpmNowMs();
+    if (static_cast<uint32_t>(now) - __atomic_load_n(&gLpm.gridAtMs, __ATOMIC_ACQUIRE) > kQuietStaleMs) return 0u;
+    return gridDelayMs(now, grid * mult);
+}
+
+extern "C" void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off) {
+    const uint64_t now = lpmNowMs();
+    const uint32_t grid = quietStep(gLpm.quiet, now, __atomic_load_n(&opd2515_poll_grid, __ATOMIC_ACQUIRE), busiestPm, uiBusy != 0,
+                                    off != 0);
+    __atomic_store_n(&gLpm.gridAtMs, static_cast<uint32_t>(now), __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gLpm.gridMs, grid, __ATOMIC_ACQ_REL) == grid) return;
+    if (grid != 0u) __atomic_fetch_add(&opd2515_poll_grid_enters, 1u, __ATOMIC_RELAXED);
+    sm8845_usbcon_set_grid(grid * 2u);
 }
 
 extern "C" void opd2515_lpm_set_sleeping(int sleeping) {

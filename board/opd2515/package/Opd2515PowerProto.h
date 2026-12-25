@@ -769,6 +769,37 @@ inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
     return cap < ceiling ? cap : ceiling;
 }
 
+// Counts the governor's 12 ms ticks. On the pollers' grid (Opd2515LpmProto.h) a tick is longer and counts for as many as fit
+// into it, so what is due every 8 or 400 ticks is not late.
+struct GovTicks {
+    static constexpr uint32_t kTickMs = 12u;
+    uint32_t n;
+    uint32_t restMs;
+    bool     base;    // 8 ticks, 96 ms, have passed
+    bool     first;   // for the first time
+    bool     shell;   // 400 ticks, 4.8 s, have passed; only together with `base`
+
+    void step(bool onGrid, uint32_t spanMs) {
+        uint32_t add = 1u;
+        if (onGrid && spanMs > kTickMs) {
+            restMs += (spanMs < 200u ? spanMs : 200u) - kTickMs;
+            add += restMs / kTickMs;
+            restMs %= kTickMs;
+        }
+        const uint32_t was = n;
+        n += add;
+        base  = n / 8u != was / 8u;
+        first = base && was < 8u;
+        shell = n / 400u != was / 400u;
+    }
+};
+
+// On the grid the governor looks at the temperatures less often, so only a die that is far from every limit allows it.
+constexpr int32_t kGridMaxDieDeciC = 600;
+inline bool govMayUseGrid(int32_t hottestDieDeciC, uint8_t pressure) {
+    return hottestDieDeciC > 0 && hottestDieDeciC < kGridMaxDieDeciC && pressure == 0u;
+}
+
 // Finds a cluster that stays fully busy with the screen off. A load that fills 1.2 GHz shows about half of that at the higher
 // clocks, so the level that keeps the state is below the level that starts it.
 struct DarkBusy {

@@ -535,7 +535,8 @@ struct Stage7GovState {
     uint8_t                blindWas;
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
-    uint32_t               ticks;
+    GovTicks               ticks;
+    bool                   onGrid;     // the last wait was one of the pollers' grid
 };
 
 static Stage7GovState gGov = {};
@@ -967,7 +968,8 @@ static void govInitDomains() {
     __atomic_store_n(&gGov.lastOledNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
     gGov.lastIopmWarn      = -1;
     gGov.report            = {};
-    gGov.ticks          = 0u;
+    gGov.ticks          = {};
+    gGov.onGrid         = false;
 
     const unsigned ncpu = ml_get_cpu_count();
     for (unsigned c = 0; c < ncpu && c < 8u; ++c) {
@@ -1031,7 +1033,7 @@ static void govTickOnce() {
     const uint32_t tickMs = tickSpanMs(spanAbs);
     gGov.lastAbs = nowAbs;
     const uint64_t ms = nowMs();
-    gGov.ticks++;
+    gGov.ticks.step(gGov.onGrid, tickMs);
 
     // 1. Sample per-CPU busy (per-mille) via recount_processor_usage helper: cpu0..5 -> dom0, cpu6..7 -> dom1
     uint32_t busiest[kScmiMaxDomains] = { 0u, 0u };
@@ -1071,7 +1073,7 @@ static void govTickOnce() {
         __atomic_store_n(&gGov.diePressure, 0u, __ATOMIC_RELEASE);
     }
     const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
-    const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
+    const bool isBase100ms = gGov.ticks.base;
     const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
     uint8_t blindNow = ThermalBlind::kSees;
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
@@ -1094,7 +1096,7 @@ static void govTickOnce() {
             // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
             // automatic fallback to battery + 2.0 C proxy after 3 consecutive errors or under legacy profile.
             const bool ntcRef = (__atomic_exchange_n(&gGov.ntcRefreshReq, 0u, __ATOMIC_ACQ_REL) != 0u);
-            if (profileSwitched || ntcRef || gGov.ticks == 8u || (gGov.ticks % 400u) == 0u) {
+            if (profileSwitched || ntcRef || gGov.ticks.first || gGov.ticks.shell) {
                 Opd2515BatteryTelemetry bt = {};
                 opd2515_battery_get_telemetry(&bt);
                 const bool batOk = bt.valid && bt.tempValid;
@@ -1181,6 +1183,9 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+    // A screen that has just gone off or is dark for another reason belongs to neither grid.
+    opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1],
+                       (inputActive || fastSwapActive || off != pacedOff) ? 1 : 0, pacedOff ? 1 : 0);
 
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
@@ -1260,10 +1265,14 @@ static void govThreadMain(void *, wait_result_t) {
                          gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
     while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
         if (opd2515_lpm_is_sleeping()) {
+            gGov.onGrid = false;
             IOSleep(250u);
         } else {
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
+            const uint32_t gridMs = govMayUseGrid(gTsens.last.overallMaxDeciC, __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE))
+                                        ? opd2515_quiet_delay_ms(1u) : 0u;
+            gGov.onGrid = gridMs != 0u;
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, gridMs != 0u ? gridMs : GovTicks::kTickMs, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
         }
@@ -1271,6 +1280,7 @@ static void govThreadMain(void *, wait_result_t) {
         govTickOnce();
     }
     notifyIopmThermal(0u);
+    opd2515_quiet_tick(0u, 1, 0); // nobody would end the pollers' grid
     __atomic_store_n(&gGov.running, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[s7] gov thread STOPPED (d0 chg=%u ui=%u, d1 chg=%u boost=%u)\r\n",
                          gGov.dom[0].changes, gGov.dom[0].uiFloorTicks,

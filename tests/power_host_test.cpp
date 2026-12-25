@@ -1354,6 +1354,37 @@ static void testThermalBlind() {
     assert(blindAction(B::kOff, 2u) == B::kOff && blindAction(B::kSlow, 2u) == B::kSlow && blindAction(B::kSees, 2u) == B::kSees);
 }
 
+static void testGovTicks() {
+    // Without the grid: every 8th, the 8th and every 400th tick, however long a tick takes.
+    GovTicks g = {};
+    for (uint32_t i = 1u; i <= 2000u; ++i) {
+        g.step(false, i % 3u == 0u ? 30u : 12u);
+        assert(g.n == i && g.base == (i % 8u == 0u) && g.first == (i == 8u) && (g.base && g.shell) == (i % 400u == 0u));
+    }
+    // On the grid: nothing comes later than one tick after its time.
+    const uint32_t kSpans[] = { 16u, 17u, 30u, 31u };
+    for (const uint32_t span : kSpans) {
+        GovTicks q = {};
+        uint32_t ms = 0u, lastBase = 0u, lastShell = 0u, firsts = 0u, shells = 0u;
+        for (uint32_t i = 0u; i < 5000u; ++i) {
+            ms += span;
+            q.step(true, span);
+            if (q.base) { assert(ms - lastBase <= 96u + span); lastBase = ms; }
+            if (q.first) firsts++;
+            if (q.shell) { assert(q.base && ms - lastShell <= 4800u + span); lastShell = ms; shells++; }
+        }
+        assert(firsts == 1u && shells >= ms / 4800u - 1u && shells <= ms / 4800u + 1u);
+    }
+    // A long pause does not run through hundreds of ticks.
+    GovTicks l = {};
+    l.step(true, 60000u);
+    assert(l.n <= 17u);
+
+    assert(govMayUseGrid(450, 0u) && !govMayUseGrid(600, 0u) && !govMayUseGrid(450, 1u));
+    assert(!govMayUseGrid(kTsensInvalidDeciC, 0u) && !govMayUseGrid(0, 0u));
+    for (uint8_t p = 0u; p <= kThermalProfileLegacy; ++p) assert(thermalPolicyParams(p).dieSoftDeciC > kGridMaxDieDeciC);
+}
+
 int main() {
     battery_test::testPoll();
     battery_test::testPollAsleep();
@@ -1384,6 +1415,7 @@ int main() {
     testGovEarly();
     testDarkBusy();
     testThermalBlind();
+    testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;
 }

@@ -16,6 +16,11 @@ void opd2515_lpm_init(void);
 void opd2515_lpm_set_sleeping(int sleeping);
 int  opd2515_lpm_is_sleeping(void);
 
+// The common wakeup grid of the pollers. Returns 0 when it is not in effect, else the time to the next `mult`-th point.
+uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+// Governor thread only: decides whether the grid is in effect until the next tick.
+void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off);
+
 // Extended PSCI idle counters exported by 0014-opd2515-psci-cpu-idle.patch (ABI-additive).
 void opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied,
                                uint64_t *c4_fallback, uint32_t *idle_mask,
