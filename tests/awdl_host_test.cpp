@@ -591,8 +591,9 @@ void test_continuity_service_allowlist_and_priority() {
     auto allowed = [](const char *s) -> int {
         return sheng_awdl_svc_allowed(reinterpret_cast<const uint8_t *>(s), std::strlen(s) + 1u);
     };
-    // Tier 1 core AirDrop / AirPlay / Rapport pairing services
+    // Tier 1 core AirDrop (incl. AirDropNW _asquic._udp) / AirPlay / Rapport pairing services
     assert(prio("_airdrop._tcp.local") == 1 && allowed("_airdrop._tcp.local") == 1);
+    assert(prio("_asquic._udp.local") == 1 && allowed("_asquic._udp.local") == 1);
     assert(prio("_airplay._tcp.local") == 1 && allowed("_airplay._tcp.local") == 1);
     assert(prio("_raop._tcp.local") == 1 && allowed("_raop._tcp.local") == 1);
     assert(prio("_appsvcprepair._tcp.local") == 1);
@@ -603,17 +604,19 @@ void test_continuity_service_allowlist_and_priority() {
     assert(prio("_remotepairing._tcp.local") == 2 && allowed("_remotepairing._tcp.local") == 1);
     assert(prio("_sidecar._tcp.local") == 2 && allowed("_sidecar._tcp.local") == 1);
     assert(prio("_continuity._tcp.local") == 2 && allowed("_continuity._tcp.local") == 1);
-    // Non-Continuity LAN noise stays blocked on AWDL MIF frames
+    // Non-Continuity LAN noise (and generic _quic) stays blocked on AWDL MIF frames
+    assert(prio("_quic._udp.local") == 0 && allowed("_quic._udp.local") == 0);
     assert(prio("_http._tcp.local") == 0 && allowed("_http._tcp.local") == 0);
     assert(prio("_smb._tcp.local") == 0 && allowed("_smb._tcp.local") == 0);
     assert(prio("_printer._tcp.local") == 0 && allowed("_printer._tcp.local") == 0);
 
-    // Verify Tier 1 (_airdrop) is emitted ahead of Tier 2 (_companion-link) even when Tier 2 is queued first
+    // Verify Tier 1 (_airdrop & D2D-coded _asquic._udp PTR/SRV/TXT) is emitted ahead of Tier 2
+    // (_companion-link) even when Tier 2 is queued first, with valid AWDL air compression & <= 1536B budget.
     struct sheng_awdl_ioctl_state st = {};
-    auto push_raw_ptr = [&](const char *name_wire, size_t nlen, const char *val_wire, size_t vlen) {
+    auto push_raw_rr = [&](uint8_t rr, const char *name_wire, size_t nlen, const uint8_t *val_wire, size_t vlen) {
         // Exact IOCTL 120 0x02 TLV wire format parsed by sheng_awdl_svc_parse:
-        // [type=0x02][tlv_len u16le][kl=nlen+2 u16le][name[nlen]][rr=PTR][0x01][vl u16le][frag=0 u16le][val[vl]]
-        uint8_t rec[160] = {};
+        // [type=0x02][tlv_len u16le][kl=nlen+2 u16le][name[nlen]][rr][0x01][vl u16le][frag=0 u16le][val[vl]]
+        uint8_t rec[192] = {};
         const size_t kl = nlen + 2u;
         const size_t body = 2u + kl + 4u + vlen;
         assert(3u + body <= sizeof(rec));
@@ -623,7 +626,7 @@ void test_continuity_service_allowlist_and_priority() {
         rec[3] = static_cast<uint8_t>(kl & 0xffu);
         rec[4] = static_cast<uint8_t>(kl >> 8);
         std::memcpy(rec + 5u, name_wire, nlen);
-        rec[5u + nlen] = SHENG_AWDL_RR_PTR;
+        rec[5u + nlen] = rr;
         rec[6u + nlen] = 0x01u;
         rec[7u + nlen] = static_cast<uint8_t>(vlen & 0xffu);
         rec[8u + nlen] = static_cast<uint8_t>(vlen >> 8);
@@ -632,15 +635,28 @@ void test_continuity_service_allowlist_and_priority() {
         std::memcpy(rec + 11u + nlen, val_wire, vlen);
         sheng_awdl_service_tlvs_apply(&st, rec, 3u + body, 0);
     };
+    auto push_raw_ptr = [&](const char *name_wire, size_t nlen, const char *val_wire, size_t vlen) {
+        push_raw_rr(SHENG_AWDL_RR_PTR, name_wire, nlen, reinterpret_cast<const uint8_t *>(val_wire), vlen);
+    };
     const char kCompName[] = "\x0f_companion-link\x04_tcp\x05local\x00";
     const char kCompVal[]  = "\x03opd\x0f_companion-link\x04_tcp\x05local\x00";
     const char kDropName[] = "\x08_airdrop\x04_tcp\x05local\x00";
     const char kDropVal[]  = "\x03opd\x08_airdrop\x04_tcp\x05local\x00";
     const char kHttpName[] = "\x05_http\x04_tcp\x05local\x00";
     const char kHttpVal[]  = "\x03opd\x05_http\x04_tcp\x05local\x00";
+    // Real D2D-compressed _asquic._udp.local (0xc0 0x1c = _udp.local, 0xc0 0x11 = local)
+    const char kAsquicPtrName[] = "\x07_asquic\xc0\x1c\x00";
+    const char kAsquicPtrVal[]  = "\x04" "100d\x07_asquic\xc0\x1c\x00";
+    const char kAsquicInstName[] = "\x04" "100d\x07_asquic\xc0\x1c\x00";
+    // SRV rdata: priority=0, weight=0, port=59767 (0xe977 BE), target=\x03opd\xc0\x11\x00
+    const uint8_t kAsquicSrvVal[] = { 0x00u, 0x00u, 0x00u, 0x00u, 0xe9u, 0x77u, 0x03u, 'o', 'p', 'd', 0xc0u, 0x11u, 0x00u };
+    const uint8_t kAsquicTxtVal[] = { 0x00u };
     push_raw_ptr(kCompName, sizeof(kCompName) - 1u, kCompVal, sizeof(kCompVal) - 1u);
     push_raw_ptr(kHttpName, sizeof(kHttpName) - 1u, kHttpVal, sizeof(kHttpVal) - 1u);
     push_raw_ptr(kDropName, sizeof(kDropName) - 1u, kDropVal, sizeof(kDropVal) - 1u);
+    push_raw_ptr(kAsquicPtrName, sizeof(kAsquicPtrName) - 1u, kAsquicPtrVal, sizeof(kAsquicPtrVal) - 1u);
+    push_raw_rr(SHENG_AWDL_RR_SRV, kAsquicInstName, sizeof(kAsquicInstName) - 1u, kAsquicSrvVal, sizeof(kAsquicSrvVal));
+    push_raw_rr(SHENG_AWDL_RR_TXT, kAsquicInstName, sizeof(kAsquicInstName) - 1u, kAsquicTxtVal, sizeof(kAsquicTxtVal));
 
     struct Capture {
         uint8_t buf[sizeof(st.service_tlvs_scratch)];
@@ -657,22 +673,96 @@ void test_continuity_service_allowlist_and_priority() {
         return 0;
     };
     sheng_awdl_push_service_tlvs(&st, &ops);
-    assert(cap.len > 0u);
+    assert(cap.len > 0u && cap.len <= 1536u);
+    // Verify emitted buffer ends on an exact whole-TLV boundary
+    size_t walk = 0u;
+    while (walk + 3u <= cap.len) {
+        uint16_t tl = static_cast<uint16_t>(cap.buf[walk + 1u] | (static_cast<uint16_t>(cap.buf[walk + 2u]) << 8));
+        assert(walk + 3u + tl <= cap.len);
+        walk += 3u + tl;
+    }
+    assert(walk == cap.len);
     auto find_bytes = [&](const uint8_t *needle, size_t nlen) -> size_t {
         for (size_t i = 0u; i + nlen <= cap.len; ++i) {
             if (std::memcmp(cap.buf + i, needle, nlen) == 0) return i;
         }
         return static_cast<size_t>(-1);
     };
-    // _airdrop._tcp.local compresses via kShengAwdlAirLabels to 0xc0 0x07
+    // _airdrop._tcp.local -> 0xc0 0x07; _asquic._udp.local -> \x07_asquic\xc0\x0b; SRV target -> \x03opd\xc0\x0c
     const uint8_t kAirdropCompressed[2] = { 0xc0u, 0x07u };
-    const size_t pos_drop = find_bytes(kAirdropCompressed, 2u);
-    const size_t pos_comp = find_bytes(reinterpret_cast<const uint8_t *>("companion-link"), 14u);
-    const size_t pos_http = find_bytes(reinterpret_cast<const uint8_t *>("_http"), 5u);
+    const uint8_t kAsquicCompressed[]   = { 0x07u, '_', 'a', 's', 'q', 'u', 'i', 'c', 0xc0u, 0x0bu };
+    const uint8_t kAsquicSrvTarget[]    = { 0xe9u, 0x77u, 0x03u, 'o', 'p', 'd', 0xc0u, 0x0cu };
+    const size_t pos_drop   = find_bytes(kAirdropCompressed, 2u);
+    const size_t pos_asquic = find_bytes(kAsquicCompressed, sizeof(kAsquicCompressed));
+    const size_t pos_srv    = find_bytes(kAsquicSrvTarget, sizeof(kAsquicSrvTarget));
+    const size_t pos_comp   = find_bytes(reinterpret_cast<const uint8_t *>("companion-link"), 14u);
+    const size_t pos_http   = find_bytes(reinterpret_cast<const uint8_t *>("_http"), 5u);
     assert(pos_drop != static_cast<size_t>(-1));
+    assert(pos_asquic != static_cast<size_t>(-1));
+    assert(pos_srv != static_cast<size_t>(-1));
     assert(pos_comp != static_cast<size_t>(-1));
     assert(pos_http == static_cast<size_t>(-1));
-    assert(pos_drop < pos_comp); // Tier 1 AirDrop strictly precedes Tier 2 companion-link
+    assert(pos_drop < pos_comp);   // Tier 1 AirDrop strictly precedes Tier 2 companion-link
+    assert(pos_asquic < pos_comp); // Tier 1 AirDropNW _asquic strictly precedes Tier 2 companion-link
+}
+
+// More service records than a MIF has room for: the list ends with a whole record inside the driver's buffer, and the frame
+// goes out with those that fit.
+void test_service_tlvs_too_long() {
+    static struct sheng_awdl_ioctl_state st;
+    st = {};
+    for (uint8_t k = 0u; k < 24u; ++k) {
+        uint8_t rec[128] = {};
+        uint8_t *p = rec + 5u;
+        const char *const labels[4] = { "_airdrop", "_tcp", "local", nullptr };
+        for (uint32_t i = 0u; labels[i]; ++i) {
+            const uint8_t n = static_cast<uint8_t>(std::strlen(labels[i]));
+            *p++ = n;
+            std::memcpy(p, labels[i], n);
+            p += n;
+        }
+        *p++ = 0u;
+        const size_t kl = static_cast<size_t>(p - (rec + 5u)) + 2u;
+        *p++ = SHENG_AWDL_RR_PTR;
+        *p++ = 1u;
+        constexpr uint8_t kVal = 62u; // one label and its end
+        *p++ = kVal; *p++ = 0u; *p++ = 0u; *p++ = 0u;
+        *p++ = kVal - 2u;
+        std::memset(p, 'a' + k, kVal - 2u);
+        p += kVal - 1u;
+        const size_t len = static_cast<size_t>(p - rec);
+        rec[0] = 0x02u;
+        rec[1] = static_cast<uint8_t>(len - 3u);
+        rec[3] = static_cast<uint8_t>(kl);
+        sheng_awdl_service_tlvs_apply(&st, rec, len, 0);
+    }
+    struct Capture { uint8_t buf[sizeof(st.service_tlvs_scratch)]; size_t len; } cap = {};
+    struct sheng_awdl_ops ops = {};
+    ops.ctx = &cap;
+    ops.set_service_tlvs = [](void *c, const uint8_t *d, size_t n) -> int {
+        auto *out = static_cast<Capture *>(c);
+        std::memcpy(out->buf, d, n);
+        out->len = n;
+        return 0;
+    };
+    sheng_awdl_push_service_tlvs(&st, &ops);
+    assert(cap.len > 1400u && cap.len <= 1536u);
+
+    AwdlBuildActionParams p{};
+    const uint8_t mac[6] = { 0x12, 0, 0, 0, 0, 1 };
+    p.srcMac = mac;
+    p.extraTlvs = cap.buf;
+    p.extraTlvsLen = static_cast<uint32_t>(cap.len);
+    static uint8_t frm[2048];
+    const uint32_t all = buildAwdlActionFrame80211(frm, sizeof(frm), p);
+    const uint32_t some = buildAwdlActionFrame80211(frm, 1200u, p);
+    assert(all > 1536u && some > 1000u && some <= 1200u);
+    for (const uint32_t len : { all, some }) {
+        const uint32_t built = buildAwdlActionFrame80211(frm, len == all ? sizeof(frm) : 1200u, p);
+        uint32_t pos = kAwdl80211MgmtHdr + kAwdlAfHdrLen;
+        while (pos + 3u <= built) pos += 3u + rdLe16(frm + pos + 1u);
+        assert(built == len && pos == built);
+    }
 }
 
 void test_hw_peer_slots() {
@@ -872,6 +962,97 @@ void test_peer_phase() {
     assert(tail(0u, 0u) == 6u && tail(5u, 0u) == 17u && tail(5u, 24u) == 8u);
 }
 
+// On a shared channel a frame waits for the device by the device's own times, also when the tablet itself is the master and so
+// has no phase of a master, and none goes out so late that those before it are still in the air when the device leaves.
+void test_shared_channel_wait() {
+    constexpr uint64_t kT0 = 1000000000ULL;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    const auto ticks = [](uint64_t us) { return (us - kT0) * 1000u; };
+    assert(rxSync(st, kPhaseA, kHalfSeq, 10u, 64u * 5u, 64u, kT0) != nullptr); // slot 0 starts at kT0, on 149 from slot 8
+    assert(st.isMaster && !st.hasMasterSyncPhase);
+    const uint64_t on = kT0 + 8u * kAwdlSlotUs, off = kT0 + 16u * kAwdlSlotUs;
+    const uint32_t tail = AwdlUniTune{}.sameTailTu;
+    assert(st.mayRingNow(kPhaseA, 0u, 149u, tail)); // no clock yet: nothing is known
+    st.calibrateClock(kT0, 0u, 1000000000ULL);
+    st.findPeer(kPhaseA)->hasPhase = true;
+    assert(!st.mayRingNow(kPhaseA, ticks(kT0 + 5000u), 149u, tail));
+    assert(st.mayRingNow(kPhaseA, ticks(on + 5000u), 149u, tail));
+    assert(st.mayRingNow(kPhaseA, ticks(on + kAwdlSlotUs - 1000u), 149u, tail)); // the next slot is on 149 too
+    assert(st.mayRingNow(kPhaseA, ticks(off - 9u * kAwdlTuUs), 149u, tail));
+    assert(!st.mayRingNow(kPhaseA, ticks(off - 8u * kAwdlTuUs), 149u, tail) && st.mayRingNow(kPhaseA, ticks(off - 8u * kAwdlTuUs), 149u, 3u));
+    // A device without times of its own is not held back while there is no master either, nor is an unknown one.
+    st.findPeer(kPhaseA)->hasPhase = false;
+    assert(st.mayRingNow(kPhaseA, ticks(kT0 + 5000u), 149u, tail) && st.mayRingNow(kPhaseB, ticks(kT0 + 5000u), 149u, tail));
+}
+
+// On a shared channel a device that is away does not hold back the frames for another one, and each gets its own in order.
+void test_shared_channel_devices() {
+    constexpr uint64_t kT0 = 1000000000ULL;
+    const uint8_t idleSeq[16] = { 40, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
+    uint8_t allSeq[16];
+    memset(allSeq, 149, sizeof(allSeq));
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, allSeq, 10u, 64u * 5u, 64u, kT0) && rxSync(st, kPhaseB, idleSeq, 20u, 64u * 5u, 64u, kT0));
+    st.calibrateClock(kT0, 0u, 1000000000ULL);
+    static AwdlDeferList l;
+    const uint32_t tail = AwdlUniTune{}.sameTailTu;
+    uint64_t us = 5000u; // since kT0; both devices are in slot 0, where only A is on 149
+    const auto ready = [&](const uint8_t *dst) { return st.mayRingNow(dst, us * 1000u, 149u, tail); };
+    bool late = true;
+    assert(!ready(kPhaseB) && ready(kPhaseA));
+
+    // Two frames for B wait, and those for A pass them. Without a backlog of its own A does not enter the list at all.
+    const int b0 = l.add(kPhaseB, us / 1000u);
+    const int a0 = l.add(kPhaseA, us / 1000u), b1 = l.add(kPhaseB, us / 1000u), a1 = l.add(kPhaseA, us / 1000u);
+    assert(b0 >= 0 && a0 >= 0 && b1 >= 0 && a1 >= 0 && l.waiting(kPhaseA) && l.waiting(kPhaseB));
+    assert(l.take(us / 1000u, ready, &late) == a0 && !late && l.take(us / 1000u, ready, &late) == a1 && !late);
+    assert(l.take(us / 1000u, ready, &late) == -1 && !l.waiting(kPhaseA) && l.waiting(kPhaseB) && l.count == 2u);
+    // B gets its frames in its next slot on 149, in order.
+    us = 2u * kAwdlSlotUs + 5000u;
+    assert(ready(kPhaseB) && l.take(us / 1000u, ready, &late) == b0 && !late && l.take(us / 1000u, ready, &late) == b1 && !late);
+    assert(l.count == 0u && !l.waiting(kPhaseB));
+
+    // While the interface restarts nobody is ready and all wait; a frame newer than the caller's time is not late.
+    const auto never = [](const uint8_t *) { return false; };
+    l.clear();
+    const int first = l.add(kPhaseA, 1000u), second = l.add(kPhaseA, 1100u);
+    assert(l.take(999u, never, &late) == -1 && l.take(1000u + AwdlDeferList::kWaitMs - 1u, never, &late) == -1);
+    assert(l.take(1000u + AwdlDeferList::kWaitMs, never, &late) == first && late);
+    assert(l.take(1000u + AwdlDeferList::kWaitMs, never, &late) == -1 && l.take(1650u, ready, &late) == second && !late);
+    // The time wraps at 32 bits.
+    assert(l.add(kPhaseA, 0xfffffff0ULL) >= 0 && l.take(0x100000100ULL, never, &late) == -1);
+    assert(l.take(0xfffffff0ULL + AwdlDeferList::kWaitMs, never, &late) >= 0 && late && l.count == 0u);
+
+    // A full list refuses, each buffer is in use once, and a mix of devices comes out in the order of each.
+    static uint32_t tag[AwdlDeferList::kCap];
+    static bool seen[AwdlDeferList::kCap];
+    l.clear();
+    for (uint32_t i = 0u; i < AwdlDeferList::kCap; ++i) {
+        const int buf = l.add(i % 3u ? kPhaseA : kPhaseB, 1u);
+        assert(buf >= 0 && !seen[buf]);
+        seen[buf] = true;
+        tag[buf] = i;
+    }
+    assert(l.add(kPhaseA, 1u) == -1 && l.count == AwdlDeferList::kCap);
+    uint32_t n = 0u, lastA = 0u, lastB = 0u;
+    const auto onlyA = [](const uint8_t *dst) { return memcmp(dst, kPhaseA, 6u) == 0; };
+    for (int buf; (buf = l.take(1u, onlyA, &late)) >= 0; ++n) {
+        assert(tag[buf] % 3u != 0u && tag[buf] > lastA);
+        lastA = tag[buf];
+    }
+    assert(n == 170u && l.count == 86u && !l.waiting(kPhaseA));
+    const int again = l.add(kPhaseA, 2u); // a buffer that became free
+    assert(again >= 0 && tag[again] % 3u != 0u && l.take(2u, onlyA, &late) == again);
+    n = 0u;
+    for (int buf; (buf = l.take(1u, [](const uint8_t *) { return true; }, &late)) >= 0; ++n) {
+        assert(tag[buf] % 3u == 0u && (n == 0u || tag[buf] > lastB));
+        lastB = tag[buf];
+    }
+    assert(n == 86u && l.count == 0u);
+}
+
 void test_unicast_queue() {
     static uint8_t buf[kAwdlUniCap + 1u];
     static AwdlUniQueue q;
@@ -1054,6 +1235,8 @@ void test_phase_after_tsf_jump() {
 
 // The driver's side of awdlUniPump(): a firmware that sends one frame at a time, in order. `awayMs` of every 200 ms the
 // tablet is on the station's channel.
+void knowAway(AwdlUniQueue &q, uint32_t from, uint32_t len);
+
 struct FakeRadio {
     const AwdlEngineState *st = nullptr;
     const uint8_t *dst = nullptr;
@@ -1064,6 +1247,7 @@ struct FakeRadio {
     bool     locked = false;
     bool     roomy = true;
     bool     sendOk = true;
+    uint32_t listenTu = 64u; // the device hears only the first TUs of a slot
     uint32_t lossOf4 = 0u; // of 4 frames at a chosen rate, how many are not heard
     uint32_t desc = 0u, sends = 0u, ring = 0u, freed = 0u, lastRate = 99u;
     uint8_t  lastByte = 0u;
@@ -1081,6 +1265,9 @@ struct FakeRadio {
     bool ringPeer(const uint8_t *) { return false; }
     bool sendRing(const uint8_t *f, uint32_t, uint32_t *) { assert(!locked); ++ring; lastByte = f[0]; return sendOk; }
     bool hears(uint64_t t) const {
+        uint8_t slot = 0u;
+        uint32_t left = 0u;
+        if (listenTu < 64u && st->peerSlotNow(*st->findPeer(dst), 1000000000ULL + t, &slot, &left) && 64u - left >= listenTu) return false;
         return st->isPeerOnChanNow(dst, 1000000000ULL + t, 149u, 0u) && (t / 1000u) % 200u >= awayMs;
     }
     bool sendOffchan(const uint8_t *f, uint32_t, uint32_t mbps, uint32_t *descId) {
@@ -1490,6 +1677,82 @@ void test_unicast_mac_schedules() {
             }
         }
     }
+}
+
+// A device without a transfer is on the channel in 2 of 16 slots, and may listen only at the beginning of each. `tune cold` puts
+// the frames there; without it they are lost although the device is known to be on the channel.
+void test_cold_device() {
+    static const uint8_t kSeq[16] = { 40, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
+    static uint8_t frame[4];
+    static uint8_t scratch[1600];
+    static AwdlUniQueue q;
+    AwdlEngineState st{};
+    st.init(kPhaseSelf, "CN", 60u);
+    assert(rxSync(st, kPhaseA, kSeq, 500u, 64u * 5u, 64u, 1000000000ULL) != nullptr);
+    assert(rxSync(st, kPhaseB, kHalfSeq, 400u, 64u * 5u, 64u, 1000000000ULL) != nullptr);
+    assert(st.isSparse(kPhaseA, 149u) && !st.isSparse(kPhaseA, 44u) && !st.isSparse(kPhaseB, 149u) && !st.isSparse(kPhaseSelf, 149u));
+    AwdlUniTune t{};
+    assert(t.coldTu == 0u && t.set("cold", 24u) && t.coldTu == 24u && !t.set("cold", 65u));
+
+    // `burst` frames each second for 40 s; the number that does not arrive and that of failed tries.
+    struct Result { uint32_t lost, fails; };
+    const auto run = [&](uint32_t coldTu, uint32_t listenTu, uint32_t awayMs, uint32_t burst) {
+        q = AwdlUniQueue{};
+        q.tune.coldTu = coldTu;
+        q.autoOn = true;
+        FakeRadio r{};
+        r.st = &st; r.dst = kPhaseA; r.listenTu = listenTu; r.awayMs = awayMs;
+        uint32_t fails = 0u;
+        for (uint32_t ms = 0u; ms < 43000u; ++ms) {
+            r.us = ms * 1000ULL;
+            while (q.expire(ms)) ++r.freed;
+            const uint32_t before = q.stats.retries + q.stats.dropRetries;
+            r.report(q);
+            fails += q.stats.retries + q.stats.dropRetries - before;
+            for (uint32_t k = 0u; k < burst && ms < 40000u && ms % 1000u == 0u; ++k) (void)q.add(kPhaseA, frame, 4u, ms);
+            awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+        }
+        assert(q.count == 0u && r.freed == q.stats.queued && (coldTu == 0u || r.lastRate == 0u)); // 6 Mbit/s from the first try on
+        return Result{ burst * 40u - q.stats.delivered, fails };
+    };
+    for (uint32_t awayMs : { 0u, 30u }) { // also with the tablet itself away for 30 of 200 ms
+        const Result off = run(0u, 24u, awayMs, 12u), on = run(24u, 24u, awayMs, 12u);
+        assert(off.lost > 0u && on.lost == 0u && on.fails < off.fails);
+    }
+    // A device that listens for the whole of each slot loses nothing without it, and the shorter window is too little for a burst.
+    // So it is off by default.
+    assert(run(0u, 64u, 0u, 24u).lost == 0u && run(24u, 64u, 0u, 24u).lost > 0u);
+
+    // Slot 2 begins at 2 * 65536 us. The window ends early enough for the frame, and does not hold for a device that just sent.
+    const uint64_t on = 1000000000ULL + 2u * kAwdlSlotUs;
+    assert(st.isAwake(kPhaseA, on + 22u * 1024u, 500u, 24u, 2u) && !st.isAwake(kPhaseA, on + 23u * 1024u, 500u, 24u, 2u));
+    st.noteUnicast(kPhaseA, 490u);
+    assert(st.isAwake(kPhaseA, on + 40u * 1024u, 509u, 24u, 2u) && !st.isAwake(kPhaseA, on + 40u * 1024u, 510u, 24u, 2u));
+    // Even then nothing goes out while it is on another channel.
+    q = AwdlUniQueue{};
+    q.tune.coldTu = 24u;
+    FakeRadio r{};
+    r.st = &st; r.dst = kPhaseA;
+    assert(q.add(kPhaseA, frame, 4u, 490u) && q.add(kPhaseB, frame, 4u, 490u));
+    r.us = 5u * kAwdlSlotUs;
+    st.noteUnicast(kPhaseA, r.us / 1000u);
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == 0u);
+    r.us = 10u * kAwdlSlotUs + 40u * 1024u; // both on the channel; only B is not sparse
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == 1u && r.lastRate == 24u && q.waiting(kPhaseA));
+
+    // While the tablet itself is known to be away the frame waits, whatever its length.
+    q = AwdlUniQueue{};
+    q.tune.coldTu = 24u;
+    r = FakeRadio{};
+    r.st = &st; r.dst = kPhaseA;
+    r.us = 10u * kAwdlSlotUs + 5u * 1024u;
+    knowAway(q, AwdlSelfAway::phase(r.tsfUs()) - 3u, 34u);
+    assert(q.add(kPhaseA, frame, 4u, r.us / 1000u));
+    awdlUniPump(q, st, 149u, 24u, true, false, scratch, r);
+    assert(r.sends == 0u);
+    while (q.takeAny()) {}
 }
 
 // The time the tablet spends on the station's channel, learned from what it receives.
@@ -2362,6 +2625,48 @@ void test_restarts() {
     assert(r.due(6u, 101u, true, ms + 1000u));
     static_assert(AwdlRestarts::kQuickGapMs < kAwdlUniDeadlineMs + kAwdlUniGraceMs);
 
+    // While data arrives a few refused management frames are no reason to lose what is in the air, many are. With frames that
+    // are sent again (`quickly`) nothing changes, and when data stops to arrive the short count holds again.
+    const AwdlRestarts busy{};
+    assert(!busy.due(6u, 0u, false, 100000u, 99900u) && !busy.due(23u, 0u, false, 100000u, 99900u));
+    assert(busy.due(24u, 0u, false, 100000u, 99900u) && busy.due(6u, 0u, true, 100000u, 99900u));
+    assert(!busy.due(6u, 0u, false, 100000u, 99301u) && busy.due(6u, 0u, false, 100000u, 99300u) && busy.due(6u, 0u, false, 100000u, 0u));
+    assert(busy.due(6u, 0u, false, 100000u, 99999u, 0u) && !busy.due(6u, 0u, false, 100000u, 98501u, 1500u));
+    AwdlUniTune tune{};
+    assert(tune.busyMs == AwdlRestarts::kBusyMs && tune.set("busy", 0u) && tune.busyMs == 0u && !tune.set("busy", 5001u));
+    // From 20 s on the firmware refuses everything, right after a frame arrived: a PSF every 250 ms, a MIF every 300 ms and the
+    // data. Whatever the phases of the two, the restart is at most 0.1 s later than without the count for data, and the frames that
+    // wait since then are all still there.
+    for (uint32_t psf = 0u; psf < 250u; psf += 10u) {
+        for (uint32_t mif = 0u; mif < 300u; mif += 10u) {
+            static AwdlUniQueue w;
+            static uint8_t held[16];
+            w = AwdlUniQueue{};
+            for (uint8_t &h : held) assert(w.add(kPhaseA, &h, 1u, 20000u));
+            uint32_t errors = 0u;
+            uint64_t plainAt = 0u, at = 0u;
+            for (uint64_t t = 20001u; at == 0u; ++t) {
+                assert(w.expire(t) == nullptr);
+                errors += (t % 250u == psf ? 1u : 0u) + (t % 300u == mif ? 1u : 0u);
+                if (plainAt == 0u && busy.due(errors, 0u, false, t)) plainAt = t;
+                if (busy.due(errors, 0u, false, t, 20000u)) at = t;
+            }
+            assert(at == (plainAt < 20700u ? 20700u : plainAt) && at < 20000u + kAwdlUniDeadlineMs && at - plainAt <= 100u);
+        }
+    }
+    // Only a report of success counts as arrived, not adding a frame, handing it over or a failure.
+    static AwdlUniQueue q;
+    q = AwdlUniQueue{};
+    static uint8_t frame[4];
+    const auto all = [](const uint8_t *) { return true; };
+    assert(q.add(kPhaseA, frame, 4u, 10u));
+    int i = q.pick(10u, all);
+    q.sent(i, 1u, 10u);
+    assert(q.complete(1u, false, 20u) == nullptr && q.arrivedMs == 0u);
+    i = q.pick(100u, all);
+    q.sent(i, 2u, 100u);
+    assert(q.arrivedMs == 0u && q.complete(2u, true, 110u) == frame && q.arrivedMs == 110u);
+
     // A failed one is tried again, at longer and longer intervals, until one works.
     uint32_t gap = AwdlRestarts::kRetryMs;
     for (uint32_t k = 0u; k < 12u; ++k) {
@@ -2374,6 +2679,27 @@ void test_restarts() {
     assert(!r.retry(ms + 1000000u) && r.failures == 12u);
     r.done(false, 100u, ms);
     assert(r.retry(ms + AwdlRestarts::kRetryMs));
+}
+
+// A parameter of the interface is sent when it is changed, once, and again for an interface that may have lost it.
+void test_vdev_flag() {
+    AwdlVdevFlag f{};
+    f.created();
+    f.restarted();
+    assert(!f.due());
+    f.want = 1u;
+    assert(f.due());
+    f.told = 1u;
+    assert(!f.due());
+    f.restarted();
+    assert(f.due());
+    f.want = 0u; // turned off before it was sent again
+    assert(f.due());
+    f.told = 0u;
+    f.want = 1u;
+    f.told = 1u;
+    f.created();
+    assert(f.due());
 }
 
 // The TX slots, the reports and the queue together, as the driver uses them.
@@ -3257,9 +3583,12 @@ int main() {
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
+    test_service_tlvs_too_long();
     test_hw_peer_slots();
     test_shared_80mhz_block();
     test_peer_phase();
+    test_shared_channel_wait();
+    test_shared_channel_devices();
     test_unicast_queue();
     test_unicast_queue_lost_report();
     test_unicast_queue_address_change();
@@ -3269,6 +3598,7 @@ int main() {
     test_unicast_rate_fallback();
     test_unicast_meter();
     test_unicast_mac_schedules();
+    test_cold_device();
     test_self_away();
     test_ring_pump();
     test_ring_resend();
@@ -3279,6 +3609,7 @@ int main() {
     test_ring_queue_limit();
     test_dead_device();
     test_restarts();
+    test_vdev_flag();
     test_ring_driver();
     test_fast_amsdu();
     test_fast_transfer();

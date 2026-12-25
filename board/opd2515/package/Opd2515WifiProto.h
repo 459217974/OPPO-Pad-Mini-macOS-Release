@@ -246,6 +246,7 @@ constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
+constexpr uint32_t kVdevParamDisableCabq      = 0x86u; // WMI_VDEV_PARAM_DISABLE_CABQ: an AP vdev holds no group frames for sleeping stations
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
 
 // WMI_WOW_ENABLE flags: the whole system sleeps, and the DTIM skipping above is wanted.
@@ -1850,6 +1851,21 @@ inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool gro
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && group) return AwdlTxPath::kNow;
     return awdlSelectDataTxOffchan(txMode, crossChan) ? AwdlTxPath::kNow : AwdlTxPath::kRing;
+}
+
+// Whether a MIF goes out `sinceMs` after the last one.
+//   answer:  a device was just heard on the AWDL channel, so it listens now
+//   entered: the master has just come to the AWDL channel
+//   idle:    no AWDL data for 3 s; with the two interfaces on different channels MIFs are then rare, since the firmware refuses
+//            management frames when there are many. `idleAnswers` lets answers and entries through at a lower rate then too.
+//   busy:    en0 has traffic
+inline bool awdlShouldSendMif(bool crossChan, bool idle, bool busy, bool idleAnswers, bool answer, bool entered, uint64_t sinceMs) {
+    if (crossChan && idle) {
+        if (sinceMs >= (busy ? 1000u : 500u)) return true;
+        return idleAnswers && ((answer && sinceMs >= (busy ? 500u : 250u)) || (entered && sinceMs >= (busy ? 750u : 450u)));
+    }
+    return sinceMs >= (crossChan ? 300u : 220u) || (answer && sinceMs >= (crossChan ? 250u : 120u)) ||
+           (entered && sinceMs >= (crossChan ? 250u : 80u));
 }
 
 } // namespace opd2515_wmi
