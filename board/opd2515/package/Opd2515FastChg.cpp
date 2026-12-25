@@ -1950,14 +1950,19 @@ void plainPoll(bool on) {
     opd2515_battery_set_fast_poll(on ? 1u : 0u);
 }
 
-// Back to 0.5 A, if more was given: another port, the switch is off, nothing is plugged in. Asked for in every round until it is confirmed. An
-// input that somebody has switched off is left alone.
+// Back to 0.5 A, if more was given: another port, the switch is off, nothing is plugged in. Asked for in every round until it is confirmed or
+// the firmware is found to have no more by itself, as after an unplug. An input that somebody has switched off is left alone.
 __attribute__((noinline))
 void plainLower(const char *why) {
     gFc.plain.on = false;
     plainPoll(false);
     if (!opd2515_charge::plainRaised(gFc.plain) || inputSuspended()) return;
-    int32_t res = -1;
+    int32_t ua = 0, res = -1;
+    if (fetchSoccpPropRo(kPropIclOrSusp, &ua) && ua > 0 && ua <= opd2515_charge::kPlainMa[0] * 1000) {
+        opd2515_charge::plainSaid(gFc.plain, opd2515_charge::kPlainMa[0], nowMs());
+        gFc.hostIclWait = 0u;
+        return;
+    }
     const int rc = sendSoccpSetSync(kPropIclOrSusp, opd2515_charge::kPlainMa[0] * 1000, &res, nullptr);
     traceAppendLine("plain icl: %d -> %umA: %s rc=%d res=%d", gFc.plain.haveMa, opd2515_charge::kPlainMa[0], why, rc, res);
     if (rc == 0 && res == 0) {
@@ -2003,9 +2008,10 @@ void plainRound(bool ok7, int32_t p7, uint32_t ctype, bool limPaused, const Opd2
         if (!fetchSoccpPropRo(kPropIclOrSusp, &ua) || !plainRead(p, ua, now)) return;
     }
     const opd2515_watch::BatterySample &s = look();
-    const uint64_t vbusAt = s.vbusAgeMs < now ? now - s.vbusAgeMs : 0u;
+    const uint64_t seen = nowMs();                           // the question above may have taken 250 ms
+    const uint64_t vbusAt = s.vbusAgeMs < seen ? seen - s.vbusAgeMs : 0u;
     const int32_t was = p.haveMa, want = plainStep(p, !limPaused, s.vbusMv, vbusAt, t.vbatMv, now);
-    plainPoll(plainWatches(p, now));
+    plainPoll(plainWatches(p, !limPaused, now));
     if (want == was) return;
     int32_t res = -1;
     const int rc = sendSoccpSetSync(kPropIclOrSusp, want * 1000, &res, nullptr);

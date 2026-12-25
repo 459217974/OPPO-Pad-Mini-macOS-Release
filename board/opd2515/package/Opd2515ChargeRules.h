@@ -88,6 +88,7 @@ constexpr uint8_t  kPlainTop = sizeof(kPlainMa) / sizeof(kPlainMa[0]) - 1u;
 constexpr uint8_t  kPlainLow = 2u;             // so many low readings in a row: a step back
 constexpr uint8_t  kPlainMute = 3u;            // so many rounds without the type: back to the first step
 constexpr uint32_t kPlainSettleMs = 200u;      // VBUS counts so long after a limit was confirmed
+constexpr uint32_t kPlainSameMs = 100u;        // two times of reading closer than this are one reading: they come from two clocks
 constexpr uint32_t kPlainFellMs = 15000u;      // VBUS gone so soon after a step up: because of it
 constexpr uint32_t kPlainBlinkMs = 3000u;      // gone for less than this: the charger, not a hand
 constexpr uint32_t kPlainForgetMs = 10000u;    // gone for longer: another charger
@@ -122,7 +123,7 @@ static inline bool plainRead(PlainBoost &p, int32_t ua, uint64_t now) {
 
 // One round with a plain charger. vbusAt: when VBUS was read. The answer is the limit it shall have, in mA.
 static inline int32_t plainStep(PlainBoost &p, bool mayRaise, int32_t vbusMv, uint64_t vbusAt, int32_t vbatMv, uint64_t now) {
-    if (p.haveMa != kPlainMa[p.step] || vbusAt <= p.seenAt || vbusAt <= p.saidAt + kPlainSettleMs) return kPlainMa[p.step];
+    if (p.haveMa != kPlainMa[p.step] || vbusAt < p.seenAt + kPlainSameMs || vbusAt <= p.saidAt + kPlainSettleMs) return kPlainMa[p.step];
     p.seenAt = vbusAt;
     if (vbusMv < (vbatMv > 4100 ? 4550 : 4500)) {
         if (++p.low >= kPlainLow && p.step != 0u) {
@@ -162,9 +163,9 @@ static inline void plainBack(PlainBoost &p, uint64_t now) {
     p.on = false;
 }
 
-// VBUS is read every 500 ms while something may change.
-static inline bool plainWatches(const PlainBoost &p, uint64_t now) {
-    return p.on && (p.step < p.top || p.low != 0u || (p.raisedAt != 0u && now - p.raisedAt < kPlainFellMs));
+// VBUS is read every 500 ms while something may change. Not for hours because charging is paused and no step up is allowed.
+static inline bool plainWatches(const PlainBoost &p, bool mayRaise, uint64_t now) {
+    return p.on && ((mayRaise && p.step < p.top) || (p.low != 0u && p.step != 0u) || (p.raisedAt != 0u && now - p.raisedAt < kPlainFellMs));
 }
 
 // What is left to be undone: a limit above the first step.

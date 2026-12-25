@@ -150,7 +150,7 @@ void testPlain() {
     a.rounds(40u);
     assert(a.p.haveMa == 2000 && a.most == 2000 && plainRaised(a.p));
     a.now += kPlainFellMs;
-    assert(!plainWatches(a.p, a.now));
+    assert(!plainWatches(a.p, true, a.now));
     // Weak ones: the step below what they cannot hold, and no second try.
     const int32_t steps[] = { 500, 900, 1200, 1500, 1750 };
     for (unsigned i = 0u; i < 5u; ++i) {
@@ -167,6 +167,7 @@ void testPlain() {
     c.now += 1000u;
     assert(plainStep(c.p, true, 4300, c.now - 10u, 3900, c.now) == 2000);
     assert(plainStep(c.p, true, 4300, c.now - 10u, 3900, c.now + 500u) == 2000);
+    assert(plainStep(c.p, true, 4300, c.now - 8u, 3900, c.now + 500u) == 2000);      // the same one, by a clock 2 ms off
     assert(plainStep(c.p, true, 4900, c.now + 900u, 3900, c.now + 1000u) == 2000);
     assert(plainStep(c.p, true, 4300, c.now + 1900u, 3900, c.now + 2000u) == 2000);
     assert(plainStep(c.p, true, 4300, c.now + 2400u, 3900, c.now + 2500u) == 1750);
@@ -176,6 +177,7 @@ void testPlain() {
     assert(plainRead(d.p, 500000, d.now));
     d.rounds(40u);
     assert(d.p.haveMa == 500);
+    assert(!plainWatches(d.p, false, d.now) && plainWatches(d.p, true, d.now));
     assert(!plainRead(d.p, 0, d.now) && !d.p.on);
     // It falls down: soon after a step up, or only for a moment, one step less. Later and for longer: nothing. For 10 s: another charger.
     struct { uint32_t after, away; uint8_t top; } falls[] = {

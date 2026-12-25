@@ -1209,6 +1209,20 @@ static void testPlainCharger() {
     at(122000u, [&] { ma = limitMa(); });
     run(300);
     assert(W.mostMa == 2000 && ma == 500);
+    // The charge limit pauses charging: no step up, and no fast questions for as long as that lasts.
+    beginPlain();
+    D.limit = 1u;
+    uint32_t fast = 1u;
+    at(120000u, [&] { ma = limitMa(); fast = D.fast; });
+    run(130);
+    assert(ma == 500 && fast == 0u);
+    // Unplugged, and the firmware takes no limit without a charger: it has gone back by itself, so nothing is asked for again and again.
+    beginPlain();
+    size_t gone = 0u, still = 0u;
+    at(60000u, [&] { assert(limitMa() == 2000); W.in = W.vbus = false; W.fw[kPropIclOrSusp] = 500000; W.refuse = kPropIclOrSusp; D.next = now() + 20u; gone = W.said.size(); });
+    at(100000u, [&] { still = W.said.size(); });
+    run(101);
+    for (size_t i = gone; i < still; ++i) assert(W.said[i].prop != kPropIclOrSusp);
     // It holds 1.6 A: VBUS gives way, or it switches off, once.
     for (unsigned how = 0u; how < 2u; ++how) {
         beginPlain();
