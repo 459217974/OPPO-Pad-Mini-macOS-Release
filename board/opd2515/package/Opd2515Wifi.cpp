@@ -6713,14 +6713,11 @@ void wifiLinkCheckTick(uint64_t nowMs) {
     }
 }
 
-// Station frames that the hardware has not reported as finished.
+// Station frames that the hardware has not reported as finished. For diagnostics only and read without txLock: that lock is held
+// for as long as the Wi-Fi chip sleeps, and wifi_diag is formatted under the lock of all the other diagnostics.
 __attribute__((noinline))
 uint32_t wifiStaTxPending() {
-    wifiEnsureLocks();
-    IOLockLock(gWifi.txLock);
-    const uint32_t n = gWifi.txSlots.staBusy();
-    IOLockUnlock(gWifi.txLock);
-    return n;
+    return gWifi.txSlots.staBusy();
 }
 
 // Worker thread, after wifiLinkCheckTick(): when frames go out and nothing comes back, asks the AP for an answer that it gives
