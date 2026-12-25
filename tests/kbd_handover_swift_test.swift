@@ -130,6 +130,12 @@ struct KeyboardHandoverTest {
             .replacingOccurrences(of: ",\"slideToChangeKeyEnabled\":true", with: "")
         check(older != status.encoded() && OPDKeyboardStatus.decode(older)?.slideToChangeKeyEnabled == .some(nil),
               "a report without the slide setting is still read")
+        check(status.encoded()?.contains("\"quickTypeEnabled\":false") == true
+              && status.encoded()?.contains("\"quickPathEnabled\":false") == true,
+              "an OPDTouchControl that requires these two fields can read the report")
+        let without = status.encoded()?.replacingOccurrences(of: "\"quickTypeEnabled\":false,", with: "")
+            .replacingOccurrences(of: ",\"quickTypeEnabled\":false", with: "")
+        check(without != status.encoded() && OPDKeyboardStatus.decode(without) != nil, "a report without them is still read")
         check(OPDKeyboardStatus.decode(nil) == nil && OPDKeyboardStatus.decode("{\"isVisible\":true}") == nil, "bad status is dropped")
     }
 

@@ -91,6 +91,10 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var textSessionSignalEnabled: Bool?
     var windowAvoidanceEnabled: Bool?
     var customShortcuts: [String]
+    /// This keyboard has neither feature. An OPDTouchControl that has the two switches rejects a report
+    /// without them, and the two apps are installed separately.
+    var quickTypeEnabled: Bool? = false
+    var quickPathEnabled: Bool? = false
 
     func encoded() -> String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
