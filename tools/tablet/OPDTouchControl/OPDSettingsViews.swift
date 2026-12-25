@@ -183,6 +183,10 @@ struct OPDKeyboardSettingsView: View {
                 Toggle("屏幕边缘呼出胶囊", isOn: $kbd.showEdgeCapsule)
                 Toggle("输入框自动弹出", isOn: $kbd.autoPopupEnabled)
                 Toggle("双击已聚焦输入框呼出键盘", isOn: $kbd.doubleTapToShowEnabled)
+                Toggle("键盘挡住输入框时移开窗口（需授权设备控制）", isOn: $kbd.windowAvoidanceEnabled)
+                Text("停靠和分离键盘会挡住屏幕底部。窗口向上移到输入框露出来为止，移不开时临时缩短，收起键盘后恢复原样。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("外接物理键盘时自动静默", isOn: $kbd.silenceOnExternalKeyboard)
 
                 HStack {

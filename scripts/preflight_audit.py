@@ -1002,6 +1002,18 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_windows = [
+        kbd_dir / "OPDWindowAvoider.swift",
+        ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift",
+        ROOT / "tests/kbd_window_avoidance_swift_test.swift",
+    ]
+    if run_macos and all(s.is_file() for s in swift_windows):
+        jobs.append(
+            lambda: _run_swift(
+                "kbd_window_avoidance_swift_test", swift_windows, frameworks=["AppKit", "ApplicationServices"]
+            )
+        )
+
     swift_handover = [
         kbd_dir / "OPDKeyboardLease.swift",
         kbd_dir / "OPDKeyboardRemote.swift",

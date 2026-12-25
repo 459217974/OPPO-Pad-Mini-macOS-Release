@@ -79,6 +79,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$KBD_DIR/OPDFocusMonitor.swift" \
   "$KBD_DIR/OPDFocusHelperControl.swift" \
   "$KBD_DIR/OPDTextSession.swift" \
+  "$KBD_DIR/OPDWindowAvoider.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingCore.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingEnvironmentProbe.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingAnimations.swift" \

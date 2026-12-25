@@ -89,6 +89,7 @@ struct OPDKeyboardStatus: Codable, Equatable {
     var slideToChangeKeyEnabled: Bool?
     var backspaceSwipeEnabled: Bool?
     var textSessionSignalEnabled: Bool?
+    var windowAvoidanceEnabled: Bool?
     var customShortcuts: [String]
 
     func encoded() -> String? {

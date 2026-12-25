@@ -997,6 +997,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyVariants    = "KbdLongPressVariantsEnabled"
     private static let prefKeySpaceCursor = "KbdSpaceCursorEnabled"
     private static let prefKeySlideKey    = "KbdSlideToChangeKeyEnabled"
+    private static let prefKeyWindowAvoidance = "KbdWindowAvoidanceEnabled"
     private static let prefKeyTextSession = "KbdTextSessionSignalEnabled"
     private static let prefKeyBackspaceSwipe = "KbdBackspaceSwipeEnabled"
     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
@@ -1045,6 +1046,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             onAutoPopupSettingChanged?(autoPopupEnabled)
         }
     }
+    /// Moves the window that is being typed in when the docked or split keyboard covers its field.
+    @Published var windowAvoidanceEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(windowAvoidanceEnabled, forKey: Self.prefKeyWindowAvoidance)
+            settingDidChange(OPDKeyboardRemote.toggleCommand("avoidwindow", windowAvoidanceEnabled))
+            updateWindowAvoidance()
+        }
+    }
+    private let windowAvoider = OPDWindowAvoider()
     /// Auto popup through OPDFocusHelper while Accessibility is not granted.
     /// Default OFF: it adds an input source to the system.
     @Published var textSessionSignalEnabled: Bool = false {
@@ -1325,6 +1335,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.keyView.clearTypedContext()
             self.keyView.clearOneShotModifiers()
             self.applyContextKind(ctxKind)
+            self.windowAvoider.focusChanged()
         }
         inputSources.onChange = { [weak self] in
             guard let self else { return }
@@ -1418,6 +1429,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     func stop() {
         guard isRunning else { return }
+        windowAvoider.stop()
         hide(animated: false, manual: false)
         undoHighlightWork?.cancel()
         undoHighlightWork = nil
@@ -1471,6 +1483,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         update(\.slideToChangeKeyEnabled, status.slideToChangeKeyEnabled)
         update(\.backspaceSwipeEnabled, status.backspaceSwipeEnabled)
         update(\.textSessionSignalEnabled, status.textSessionSignalEnabled)
+        update(\.windowAvoidanceEnabled, status.windowAvoidanceEnabled)
         update(\.customShortcuts, Self.shortcuts(withIDs: status.customShortcuts))
         objectWillChange.send()
         setMirroredVisibility(status.isVisible)
@@ -1535,6 +1548,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             slideToChangeKeyEnabled: slideToChangeKeyEnabled,
             backspaceSwipeEnabled: backspaceSwipeEnabled,
             textSessionSignalEnabled: textSessionSignalEnabled,
+            windowAvoidanceEnabled: windowAvoidanceEnabled,
             customShortcuts: customShortcuts.map(\.id)
         )
     }
@@ -1579,6 +1593,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySlideKey) != nil {
             slideToChangeKeyEnabled = ud.bool(forKey: Self.prefKeySlideKey)
+        }
+        if ud.object(forKey: Self.prefKeyWindowAvoidance) != nil {
+            windowAvoidanceEnabled = ud.bool(forKey: Self.prefKeyWindowAvoidance)
         }
         if ud.object(forKey: Self.prefKeyTextSession) != nil {
             textSessionSignalEnabled = ud.bool(forKey: Self.prefKeyTextSession)
@@ -1662,6 +1679,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case "capsule:off": showEdgeCapsule = false
         case "autopopup:on":  autoPopupEnabled = true
         case "autopopup:off": autoPopupEnabled = false
+        case "avoidwindow:on":  windowAvoidanceEnabled = true
+        case "avoidwindow:off": windowAvoidanceEnabled = false
         case "textsession:on":  textSessionSignalEnabled = true
         case "textsession:off": textSessionSignalEnabled = false
         case "doubletap:on":  doubleTapToShowEnabled = true
@@ -1850,8 +1869,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         let ff = perfContext?.focusedFrameInScreen ?? focusMonitor?.lastFocusedFrameInScreen ?? .zero
 
-        // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
-        // without moving or resizing the active application window.
+        // The floating keyboard goes where it leaves the field free. The other modes stay at the bottom
+        // edge, and the window gives way instead (updateWindowAvoidance).
         if presentationMode == .floating && !ff.isEmpty {
             let floatSize = NSSize(width: min(352, vf.width - 16), height: 258)
             floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
@@ -1953,6 +1972,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 syncDirectTouchRectToKernel(panelFrame: target, force: true)
             }
         }
+        updateWindowAvoidance()
+    }
+
+    private func updateWindowAvoidance() {
+        let covers = isRunning && isVisible && windowAvoidanceEnabled && presentationMode != .floating
+            && !isLockScreenActive && !OPDKeyboardRemote.isLoginWindowUser(geteuid())
+        windowAvoider.keyboardChanged(covers ? panel.frame : nil)
     }
 
     func hide(animated: Bool = true, manual: Bool = false) {
@@ -1984,6 +2010,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         panel.ignoresMouseEvents = true
         keyView.suspendAudio()
         updateEdgeCapsuleAppearance()
+        updateWindowAvoidance()
         onVisibilityChanged?(false)
         if manual { onManualDismiss?() }
 
@@ -2024,6 +2051,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func noteTouchScreenEdge(isDown: Bool) {
         guard isRunning else { return }
         keyView.noteTouchScreenEdge(isDown: isDown)
+        windowAvoider.noteTouchScreenEdge(isDown: isDown)
     }
 
     /// True if screenPoint falls inside our keyboard panel or active popover/capsule (for AX focus filtering).
@@ -2097,6 +2125,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         syncCalloutPanelFrame(for: target)
         syncDirectTouchRectToKernel(panelFrame: target, force: true)
+        updateWindowAvoidance()
     }
 
     func syncDirectTouchRectToKernel(panelFrame: NSRect, force: Bool) {

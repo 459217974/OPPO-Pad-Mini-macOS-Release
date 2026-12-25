@@ -14,8 +14,7 @@
 //   3. OPDModifierChordTracker: 3-state modifiers (One-Shot / Double-Tap Lock / Physical Chord)
 //      + Chord Slide (hold Cmd/Opt/Ctrl and slide to target key, lift to emit combo)
 //   4. OPDHidStateComposer: merges the keys under the fingers with short pulses into HID reports
-//   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection (never resizes or
-//      moves the active application window)
+//   5. OPDViewportAvoidancePlanner: floating keyboard quadrant selection
 //   6. OPDContrastMath & OPDKeyboardPalette: WCAG 2.1 contrast tokens (>= 4.5:1 guaranteed)
 //   7. OPDIPadOSVariants: accents and symbols a held key can open
 
@@ -700,7 +699,6 @@ public struct OPDModifierTracker: Sendable {
 public enum OPDViewportAvoidancePlanner {
     /// Floating keyboard: pick the quadrant (preferring bottom-right, bottom-left, top-right, top-left)
     /// that minimizes overlap with `focusedFrame` expanded by `margin`.
-    /// Never moves or resizes the active application window.
     public static func planFloatingOrigin(
         focusedFrame: CGRect,
         floatingSize: CGSize,

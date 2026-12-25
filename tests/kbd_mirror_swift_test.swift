@@ -73,9 +73,10 @@ struct KeyboardMirrorTest {
         kbd.slideToChangeKeyEnabled = true
         kbd.backspaceSwipeEnabled = true
         kbd.textSessionSignalEnabled = true
+        kbd.windowAvoidanceEnabled = false
         kbd.customShortcuts = [OPDCustomShortcut.presets[3], OPDCustomShortcut.presets[4], OPDCustomShortcut.presets[5]]
         check(sent == ["sound:off", "split", "landscape:pro", "theme:auto", "theme:dark", "capsule:on",
-                       "flick:on", "variants:on", "spacecursor:on", "slidekey:on", "backspaceswipe:on", "textsession:on",
+                       "flick:on", "variants:on", "spacecursor:on", "slidekey:on", "backspaceswipe:on", "textsession:on", "avoidwindow:off",
                        "shortcuts:reload,back,forward"],
               "settings go out as commands: \(sent)")
 
@@ -84,14 +85,14 @@ struct KeyboardMirrorTest {
             isVisible: true, frames: [.init(CGRect(x: 0, y: 0, width: 600, height: 300))], isAccessibilityTrusted: true,
             presentationMode: 0, landscapeLayoutStyle: 0, themeMode: 1, showEdgeCapsule: false, autoPopupEnabled: false,
             doubleTapToShowEnabled: false, silenceOnExternalKeyboard: false, keySoundEnabled: true, dynamicHitBiasEnabled: true, keyFlickEnabled: false,
-            longPressVariantsEnabled: true, spaceCursorEnabled: false, slideToChangeKeyEnabled: false, backspaceSwipeEnabled: false, textSessionSignalEnabled: false,
+            longPressVariantsEnabled: true, spaceCursorEnabled: false, slideToChangeKeyEnabled: false, backspaceSwipeEnabled: false, textSessionSignalEnabled: false, windowAvoidanceEnabled: true,
             customShortcuts: ["quit", "unknown"])
         kbd.applyMirroredStatus(status)
         check(sent.isEmpty, "reported settings are not sent back: \(sent)")
         check(kbd.presentationMode == .docked && kbd.themeMode == .light && kbd.keySoundEnabled && !kbd.autoPopupEnabled
               && kbd.dynamicHitBiasEnabled && !kbd.keyFlickEnabled && kbd.longPressVariantsEnabled && !kbd.spaceCursorEnabled
               && !kbd.slideToChangeKeyEnabled && !kbd.backspaceSwipeEnabled
-              && !kbd.textSessionSignalEnabled, "settings follow the report")
+              && !kbd.textSessionSignalEnabled && kbd.windowAvoidanceEnabled, "settings follow the report")
         check(kbd.customShortcuts.map(\.id) == ["reload", "back", "forward"], "unknown shortcut slots are ignored")
         check(kbd.isVisible && visibility == [true] && kbd.isAccessibilityTrusted, "state follows the report")
         check(kbd.containsScreenPoint(NSPoint(x: 10, y: 10)) && !kbd.containsScreenPoint(NSPoint(x: 10, y: 400)), "reported frames")
