@@ -40,6 +40,8 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 ```bash
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
+                                               # merged/split：一次触发发完全部命令 / 逐条发送的次数；merge=0：合并发送失败过，改为逐条
+                                               # overrun：命令发完前下一帧已开始；late_seen：发现得晚，无法判断先后
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)

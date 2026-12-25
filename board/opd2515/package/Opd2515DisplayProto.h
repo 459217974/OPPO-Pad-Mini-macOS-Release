@@ -138,6 +138,18 @@ struct DsiCmdBatch {
     uint32_t  count;
 };
 
+// Several packets in one buffer, sent by one trigger. msm_drm.ko (dsi_message_tx) packs them the same way: every packet is
+// padded with 0xff to four bytes and only the final one carries the LAST bit. It ends a buffer that would exceed 240 bytes.
+constexpr uint32_t kDsiPktLast        = 1u << 31;
+constexpr uint32_t kDsiPktLong        = 1u << 30;
+constexpr uint32_t kDsiMergedMaxBytes = 240u;
+
+struct DsiMergedBatch {
+    uint32_t words[kDsiMergedMaxBytes / 4u];
+    uint32_t nWords;
+    uint32_t byteLen;
+};
+
 // Encode a single DSI 6G CMD_DMA packet (DT 0x05/0x15 short or 0x39 long, flags=LAST)
 inline bool encodeDsiDmaPacket(uint8_t dt, const uint8_t *payload, uint8_t len, DsiDmaPkt *out) {
     if (!out || !payload || len == 0u) return false;
@@ -223,6 +235,25 @@ inline bool buildFpsSwitchBatch(uint32_t hz, DsiCmdBatch *batch) {
            push(0x39u, b7_10, 17u) &&
            push(0x15u, cmd7_off, sizeof(cmd7_off)) &&
            push(0x39u, b7_20, 15u);
+}
+
+inline bool mergeDsiBatch(const DsiCmdBatch &batch, DsiMergedBatch *out) {
+    if (!out || batch.count == 0u || batch.count > kFpsSwitchMaxCmds) return false;
+    memset(out, 0, sizeof(*out));
+    for (uint32_t c = 0; c < batch.count; ++c) {
+        const DsiDmaPkt &pkt = batch.cmds[c];
+        if (pkt.nWords == 0u || pkt.nWords > kDsiMaxPktWords || out->nWords + pkt.nWords > kDsiMergedMaxBytes / 4u) return false;
+        uint32_t *w = &out->words[out->nWords];
+        memcpy(w, pkt.words, pkt.nWords * 4u);
+        if (c + 1u < batch.count) w[0] &= ~kDsiPktLast;
+        else w[0] |= kDsiPktLast;
+        // The word count in the header bounds the payload; the controller adds ECC and CRC.
+        const uint32_t used = (w[0] & kDsiPktLong) ? (w[0] & 0xffffu) % 4u : 0u;
+        if (used) w[pkt.nWords - 1u] |= 0xffffffffu << (used * 8u);
+        out->nWords += pkt.nWords;
+    }
+    out->byteLen = out->nWords * 4u;
+    return true;
 }
 
 // ============================================================================

@@ -61,6 +61,50 @@ static void test_fps_modes_and_batches() {
     assert(!buildFpsSwitchBatch(48u, &bad));
 }
 
+// Reads the packets back out of the merged buffer the way the controller does: header, word count, four-byte steps.
+static void testMergedBatch() {
+    for (uint32_t hz : {60u, 90u, 120u, 144u}) {
+        DsiCmdBatch b = {};
+        DsiMergedBatch m = {};
+        assert(buildFpsSwitchBatch(hz, &b) && mergeDsiBatch(b, &m));
+        // Five short packets, then 6, 6, 17 and 15 payload bytes, each with a header and rounded up to four bytes.
+        assert(m.byteLen == 5u * 4u + 12u + 12u + 24u + 20u && m.nWords * 4u == m.byteLen);
+        uint8_t bytes[kDsiMergedMaxBytes];
+        for (uint32_t i = 0; i < m.byteLen; ++i) bytes[i] = static_cast<uint8_t>(m.words[i / 4u] >> ((i % 4u) * 8u));
+        uint32_t at = 0;
+        for (uint32_t c = 0; c < b.count; ++c) {
+            assert(at % 4u == 0u && at + 4u <= m.byteLen);
+            const uint8_t type = bytes[at + 2u], flags = bytes[at + 3u];
+            assert(((flags & 0x80u) != 0u) == (c + 1u == b.count)); // LAST on the final packet only
+            assert(((flags & 0x40u) != 0u) == (type == 0x39u) && (flags & 0x3fu) == 0u);
+            if (type == 0x15u) {
+                assert(((b.cmds[c].words[0] ^ m.words[at / 4u]) & 0x00ffffffu) == 0u);
+                at += 4u;
+                continue;
+            }
+            const uint32_t count = bytes[at] | (static_cast<uint32_t>(bytes[at + 1u]) << 8);
+            const uint32_t padded = (count + 3u) & ~3u;
+            for (uint32_t i = 0; i < padded; ++i) {
+                const uint8_t want = static_cast<uint8_t>(b.cmds[c].words[1u + i / 4u] >> ((i % 4u) * 8u));
+                assert(bytes[at + 4u + i] == (i < count ? want : 0xffu));
+            }
+            at += 4u + padded;
+        }
+        assert(at == m.byteLen);
+    }
+    DsiCmdBatch b = {};
+    DsiMergedBatch m = {};
+    assert(!mergeDsiBatch(b, &m)); // empty
+    assert(buildFpsSwitchBatch(60u, &b) && !mergeDsiBatch(b, nullptr));
+    b.count = kFpsSwitchMaxCmds + 1u;
+    assert(!mergeDsiBatch(b, &m));
+    // Above 240 bytes the packets do not fit into one trigger.
+    b.count = kFpsSwitchMaxCmds;
+    const uint8_t payload[28] = {0x51u};
+    for (auto &c : b.cmds) assert(encodeDsiDmaPacket(0x39u, payload, sizeof(payload), &c));
+    assert(!mergeDsiBatch(b, &m));
+}
+
 static void testScreenOffPacing() {
     assert(screenOffDelayUs(false, 100, 101) == 0);
     assert(screenOffDelayUs(true, 0, 101) == 0);
@@ -657,6 +701,65 @@ static void testFrameGap() {
     assert(rr::waitFrameGap(full, rr::kGapTimeoutUs, &waited) == rr::Gap::AlwaysBusy);
 }
 
+struct FakeShot : FakeStream {
+    bool locked = false;
+    uint32_t fires = 0, lockStalls = 0;
+    uint64_t firedAt = 0;
+    void lock() {
+        if (lockStalls) { --lockStalls; t += 9000u; } // preempted just before interrupts go off
+        locked = true;
+    }
+    void unlock() { locked = false; }
+    void fire() { assert(locked); ++fires; firedAt = t; }
+};
+
+static void testFireAtGap() {
+    for (uint32_t hz : {60u, 90u, 120u, 144u}) {
+        for (uint32_t stalls : {0u, 1u}) {
+            for (uint64_t phase = 0; phase < 1000000u / hz; phase += 137u) {
+                FakeShot io{};
+                io.period = 1000000u / hz;
+                io.transfer = 5900u;
+                io.t = phase + io.period;
+                io.lockStalls = stalls;
+                uint32_t waited = 0;
+                assert(rr::fireAtGap(io, rr::kGapTimeoutUs, &waited) == rr::Gap::Edge);
+                const uint64_t past = io.firedAt % io.period;
+                assert(io.fires == 1u && !io.locked && past >= io.transfer && past - io.transfer <= rr::kGapPollUs + 10u);
+            }
+        }
+    }
+    uint32_t waited = 0;
+    FakeShot idle{};
+    idle.period = 16667u;
+    assert(rr::fireAtGap(idle, rr::kGapTimeoutUs, &waited) == rr::Gap::NeverBusy && idle.fires == 0u);
+    // Preempted at every edge: the wait ends and nothing is triggered.
+    FakeShot stalled{};
+    stalled.period = 16667u;
+    stalled.transfer = 5900u;
+    stalled.t = 16667u;
+    stalled.lockStalls = 1000u;
+    assert(rr::fireAtGap(stalled, rr::kGapTimeoutUs, &waited) == rr::Gap::Missed && stalled.fires == 0u && !stalled.locked);
+}
+
+static void testFrameWatch() {
+    rr::FrameWatch inTime;
+    inTime.sample(false, false);
+    inTime.sample(true, false);
+    assert(!inTime.late && !inTime.unsure);
+    // A whole frame passed between two commands: the stream is idle at the end, the finished frame still counts.
+    rr::FrameWatch between;
+    between.sample(true, false);
+    between.sample(false, true);
+    between.sample(true, true);
+    assert(between.late);
+    // Not looking for a whole frame does not prove that the command was late.
+    rr::FrameWatch blind;
+    blind.sample(false, false);
+    blind.sample(true, true);
+    assert(!blind.late && blind.unsure);
+}
+
 static void testMeasuredMode() {
     for (uint32_t hz : {60u, 90u, 120u, 144u}) {
         const uint32_t frames = hz / 4u;
@@ -674,6 +777,9 @@ int main() {
     testRefreshFailures();
     testFrameCadence();
     testFrameGap();
+    testFireAtGap();
+    testFrameWatch();
+    testMergedBatch();
     testMeasuredMode();
     testNativeBrightness();
     testNativeLevel();

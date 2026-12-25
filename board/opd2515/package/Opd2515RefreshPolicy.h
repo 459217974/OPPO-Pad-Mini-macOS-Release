@@ -120,7 +120,7 @@ enum class Gap : uint8_t { Edge, NeverBusy, AlwaysBusy, Missed };
 
 // Io: uint64_t nowUs(); bool busy(); void pause(uint32_t us).
 template <class Io>
-inline Gap waitFrameGap(Io &io, uint32_t timeoutUs, uint32_t *waitedUs) {
+inline Gap waitFrameGap(Io &io, uint32_t timeoutUs, uint32_t *waitedUs, uint64_t *lastBusyUs = nullptr) {
     const uint64_t start = io.nowUs();
     uint64_t busyAt = 0;
     bool prevBusy = false, sawBusy = false, sawIdle = false;
@@ -132,6 +132,7 @@ inline Gap waitFrameGap(Io &io, uint32_t timeoutUs, uint32_t *waitedUs) {
         if (busy) {
             sawBusy = prevBusy = true;
             busyAt = before;
+            if (lastBusyUs) *lastBusyUs = before;
         } else {
             sawIdle = true;
             // A long pause between the two samples (the thread was preempted) hides when the transfer ended.
@@ -142,6 +143,41 @@ inline Gap waitFrameGap(Io &io, uint32_t timeoutUs, uint32_t *waitedUs) {
         io.pause(kGapPollUs);
     }
 }
+
+// Triggers a prepared transfer at the end of a frame transfer. The wait can be preempted; the last look at the stream and the
+// trigger cannot, and they contain no loop. Any result but Edge means that nothing was triggered.
+// Io adds: void lock(); void fire(); void unlock().
+template <class Io>
+inline Gap fireAtGap(Io &io, uint32_t timeoutUs, uint32_t *waitedUs) {
+    const uint64_t start = io.nowUs();
+    for (;;) {
+        const uint32_t spent = static_cast<uint32_t>(io.nowUs() - start);
+        if (spent >= timeoutUs) return Gap::Missed;
+        uint32_t waited = 0u;
+        uint64_t busyAt = 0u;
+        const Gap gap = waitFrameGap(io, timeoutUs - spent, &waited, &busyAt);
+        if (waitedUs) *waitedUs = spent + waited;
+        if (gap != Gap::Edge) return spent ? Gap::Missed : gap;
+        io.lock();
+        const bool fresh = !io.busy() && io.nowUs() - busyAt <= kGapStaleUs;
+        if (fresh) io.fire();
+        io.unlock();
+        if (fresh) return Gap::Edge;
+    }
+}
+
+// Whether the commands were finished before the next frame transfer started. Sampled while they are sent, because the stream is
+// idle again when a thread that lost the processor for a whole frame looks only at the end.
+struct FrameWatch {
+    bool late = false;   // a command was still to be finished after the next frame transfer had started
+    bool unsure = false; // the frame transfer and the completion both happened between two samples
+
+    void sample(bool finished, bool frameStarted) {
+        if (!frameStarted) return;
+        if (finished) unsure = true;
+        else late = true;
+    }
+};
 
 // Called right after an edge: the time until the next transfer starts, or 0 when none starts before the timeout.
 template <class Io>

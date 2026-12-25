@@ -148,6 +148,8 @@ constexpr uint32_t kDsiFifo      = 0x00cu;
 constexpr uint32_t kDsiCmdDmaCtl = 0x03cu;
 constexpr uint32_t kDsiDmaBase   = 0x048u;
 constexpr uint32_t kDsiDmaLen    = 0x04cu;
+constexpr uint32_t kDsiDmaFifo   = 0x050u;
+constexpr uint32_t kDsiDmaFifoFetch = 0x00110000u; // no FIFO watermarks: msm_drm.ko sets both bits before each fetch from memory
 constexpr uint32_t kDsiAckErr    = 0x068u;
 constexpr uint32_t kDsiRdbk0     = 0x06cu;
 constexpr uint32_t kDsiTrigCtl   = 0x084u;
@@ -155,6 +157,7 @@ constexpr uint32_t kDsiTrigDma   = 0x090u;
 constexpr uint32_t kDsiIntrCtl   = 0x110u;
 constexpr uint32_t kDsiRdbkCtl   = 0x1d4u;
 constexpr uint32_t kDsiIrqDmaDone = 1u << 0;
+constexpr uint32_t kDsiIrqMdpDone = 1u << 8; // a frame transfer finished; stays set until 1 is written
 constexpr uint32_t kDsiIrqStatus  = 0x01110101u;
 
 constexpr uint32_t kMaskPipes   = 1u << 0;
@@ -298,6 +301,7 @@ static IOSimpleLock *gVblankSpinLock = nullptr;
 static OpdPanelResult gPanelResult = {0, 0, 0, 0, 0, false, false, "none", 0};
 static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
+static opd2515_disp::DsiMergedBatch gFpsMerged;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
 
@@ -574,8 +578,43 @@ void dumpDisplaySmmu() {
     map->release();
 }
 
+uint64_t absToNs(uint64_t abs) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns;
+}
+uint64_t nowNs() { return absToNs(mach_absolute_time()); }
+
+struct DsiStreamIo {
+    volatile uint8_t *dsi;
+    boolean_t irq = FALSE;
+    uint64_t firedAbs = 0;
+    uint64_t nowUs() { return nowNs() / 1000ULL; }
+    bool busy() { return (mmioRd32(dsi, kDsiStatus0) & (1u << 2)) != 0u; } // CMD_MODE_MDP_BUSY
+    void pause(uint32_t us) { IODelay(us); }
+    void lock() { irq = ml_set_interrupts_enabled(FALSE); }
+    void unlock() { (void)ml_set_interrupts_enabled(irq); }
+    void fire() {
+        const uint32_t intr = mmioRd32(dsi, kDsiIntrCtl);
+        mmioWr32(dsi, kDsiIntrCtl, (intr & ~kDsiIrqStatus) | kDsiIrqDmaDone | kDsiIrqMdpDone);
+        firedAbs = mach_absolute_time();
+        mmioWr32(dsi, kDsiTrigDma, 1u);
+    }
+};
+
+// How a transfer relates to the frames, for the refresh rate commands.
+struct FrameShot {
+    bool wait = false; // trigger at the end of a frame transfer
+    bool must = false; // trigger nothing when no end is seen
+    bool fired = false;
+    opd2515_refresh::Gap gap = opd2515_refresh::Gap::Edge;
+    uint32_t waitUs = 0;
+    uint64_t firedUs = 0, doneUs = 0; // the first trigger, the last completion
+    opd2515_refresh::FrameWatch watch;
+};
+
 // On-demand DSI0 6G v2.10 DMA packet helper (uses identity-mapped 0xff2ff000 page at end of splash_region).
-bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t *words, uint32_t nWords, uint32_t byteLen, const char *label, bool quiet = false) {
+bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t *words, uint32_t nWords, uint32_t byteLen, const char *label, bool quiet = false, FrameShot *shot = nullptr) {
     uint32_t ctrl = mmioRd32(dsi, kDsiCtrl);
     if ((ctrl & 0x05u) != 0x05u) {
         sm8845_usbcon_printf("[dpu] dsi %s: refused (CTRL=0x%08x not CMD enabled)\r\n", label, ctrl);
@@ -593,6 +632,8 @@ bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t 
 
     uint32_t savedDmaCtl  = mmioRd32(dsi, kDsiCmdDmaCtl);
     uint32_t savedTrigCtl = mmioRd32(dsi, kDsiTrigCtl);
+    const bool merged = nWords > opd2515_disp::kDsiMaxPktWords;
+    const uint32_t savedFifo = merged ? mmioRd32(dsi, kDsiDmaFifo) : 0u;
 
     for (uint32_t i = 0; i < nWords; ++i) {
         mmioWr32(pktVa, i * 4u, words[i]);
@@ -607,15 +648,43 @@ bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t 
     mmioWr32(dsi, kDsiIntrCtl, (intr0 & ~kDsiIrqStatus) | kDsiIrqDmaDone);
     mmioWr32(dsi, kDsiDmaBase, static_cast<uint32_t>(kDsiPktPhys));
     mmioWr32(dsi, kDsiDmaLen, byteLen);
+    if (merged) mmioWr32(dsi, kDsiDmaFifo, savedFifo | kDsiDmaFifoFetch);
 
-    uint64_t t0 = mach_absolute_time();
-    mmioWr32(dsi, kDsiTrigDma, 1u);
+    DsiStreamIo io{dsi};
+    const auto restore = [&] {
+        mmioWr32(dsi, kDsiCmdDmaCtl, savedDmaCtl);
+        mmioWr32(dsi, kDsiTrigCtl, savedTrigCtl);
+        if (merged) mmioWr32(dsi, kDsiDmaFifo, savedFifo);
+    };
+    const bool atGap = shot && shot->wait;
+    if (atGap) {
+        shot->gap = opd2515_refresh::fireAtGap(io, opd2515_refresh::kGapTimeoutUs, &shot->waitUs);
+        if (shot->gap != opd2515_refresh::Gap::Edge && shot->must) {
+            restore();
+            return false;
+        }
+    } else if (shot) {
+        shot->watch.sample(false, io.busy() || (mmioRd32(dsi, kDsiIntrCtl) & kDsiIrqMdpDone) != 0u);
+    }
+    if (atGap && shot->gap != opd2515_refresh::Gap::Edge) io.fire();
+    const uint64_t t0 = atGap ? io.firedAbs : mach_absolute_time();
+    if (!atGap) mmioWr32(dsi, kDsiTrigDma, 1u);
+    if (shot && !shot->fired) {
+        shot->fired = true;
+        shot->firedUs = absToNs(t0) / 1000ULL;
+    }
 
     bool ok = false;
     uint64_t ns = 0;
     for (;;) {
+        const bool busy = shot && io.busy(); // read first: busy here and not done below means that the frame came first
         uint32_t intr = mmioRd32(dsi, kDsiIntrCtl);
         absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        if (shot) {
+            const bool done = (intr & kDsiIrqDmaDone) != 0u;
+            shot->watch.sample(done, busy || (intr & kDsiIrqMdpDone) != 0u || (done && io.busy()));
+            shot->doneUs = io.nowUs();
+        }
         if (intr & kDsiIrqDmaDone) {
             mmioWr32(dsi, kDsiIntrCtl, (intr & ~kDsiIrqStatus) | kDsiIrqDmaDone);
             ok = true;
@@ -629,8 +698,7 @@ bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t 
         IODelay(20);
     }
 
-    mmioWr32(dsi, kDsiCmdDmaCtl, savedDmaCtl);
-    mmioWr32(dsi, kDsiTrigCtl, savedTrigCtl);
+    restore();
     if (ok && !quiet) {
         sm8845_usbcon_printf("[dpu] dsi %s: DMA OK in %llu us (stat=0x%08x ack=0x%08x)\r\n",
                              label, static_cast<unsigned long long>(ns / 1000ULL),
@@ -754,7 +822,11 @@ struct RefreshStats {
     uint32_t drops, raises, observed;
     uint32_t dropFails, raiseFails, verifyFails, dmaFails;
     uint32_t noGap;     // no end of a frame transfer was seen: a drop is skipped, any other switch is sent anyway
-    uint32_t overruns;  // the next frame transfer had started when the last command finished
+    uint32_t overruns;  // the next frame transfer had started before the last command finished
+    uint32_t lateSeen;  // the end of the last command was noticed after that start, and may have been before it
+    uint32_t merged, split; // batches sent by one trigger, and by one trigger per command
+    uint32_t mergeFails;    // one trigger failed, or the panel did not take the rate from it
+    uint32_t trigCtl;       // bit 12 set: the controller holds a command back until the frame transfer has ended
     uint32_t waitUs, batchUs, maxBatchUs;
     uint32_t gapUs, minGapUs;
     uint32_t raiseUs, maxRaiseUs; // from the input or frame to the last command
@@ -763,26 +835,14 @@ struct RefreshStats {
 
 static opd2515_refresh::Policy gRefresh;             // guarded by gDsiLock
 static RefreshStats gRefreshStats;                   // written under gDsiLock
+static bool gMergeOff  = false;                      // guarded by gDsiLock: one trigger failed, send command by command
+static bool gMergeLast = false;                      // guarded by gDsiLock: the latest batch went out by one trigger
 static thread_call_t gRefreshCall = nullptr;
 static volatile uint32_t gRefreshMode = opd2515_refresh::kModeOff; // copy of gRefresh.mode for the frame path
 static volatile uint32_t gRefreshLow  = 0u;          // the panel is below the selected rate: activity must raise it
 static volatile uint64_t gRefreshFramesNs = 0u;
 static volatile uint64_t gRefreshHoldNs   = 0u;
 static struct { uint32_t stage, frame; uint64_t atNs, startNs; } gRefreshVerify; // guarded by gDsiLock
-
-uint64_t absToNs(uint64_t abs) {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(abs, &ns);
-    return ns;
-}
-uint64_t nowNs() { return absToNs(mach_absolute_time()); }
-
-struct DsiStreamIo {
-    volatile uint8_t *dsi;
-    uint64_t nowUs() { return nowNs() / 1000ULL; }
-    bool busy() { return (mmioRd32(dsi, kDsiStatus0) & (1u << 2)) != 0u; } // CMD_MODE_MDP_BUSY
-    void pause(uint32_t us) { IODelay(us); }
-};
 
 enum class FpsSend : uint8_t {
     AtGap,     // wait for the end of a frame transfer; send even when none is seen
@@ -797,6 +857,7 @@ void setPanelHzLocked(uint32_t hz) {
 
 // Caller holds gDsiLock. gFpsCur changes only when the whole batch was sent. DMA completion is no answer from the panel;
 // automatic refresh reads the rate back from the frame counter afterwards.
+// While the panel shows a picture the batch goes out by one trigger; command by command is the fallback.
 enum class FpsSent : uint8_t { Ok, Failed, NoGap };
 __attribute__((noinline))
 FpsSent sendFpsBatchLocked(uint32_t hz, FpsSend how) {
@@ -806,29 +867,57 @@ FpsSent sendFpsBatchLocked(uint32_t hz, FpsSend how) {
     IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
     FpsSent result = FpsSent::Failed;
     if (dsiMap && pktMap && opd2515_disp::buildFpsSwitchBatch(hz, &gFpsBatch)) {
-        DsiStreamIo io{dsi};
-        Gap gap = Gap::Edge;
-        if (how != FpsSend::Now) {
-            gap = waitFrameGap(io, kGapTimeoutUs, &gRefreshStats.waitUs);
-            gRefreshStats.lastGap = static_cast<uint32_t>(gap);
-            if (gap != Gap::Edge) gRefreshStats.noGap++;
+        FrameShot shot;
+        shot.wait = how != FpsSend::Now;
+        shot.must = how == FpsSend::OnlyAtGap;
+        const auto noGap = [&] { return shot.must && !shot.fired && shot.gap != Gap::Edge; };
+        gRefreshStats.trigCtl = mmioRd32(dsi, kDsiTrigCtl);
+        const bool merge = shot.wait && !gMergeOff && opd2515_disp::mergeDsiBatch(gFpsBatch, &gFpsMerged);
+        bool ok = false, partial = false;
+        if (merge) {
+            ok = dsi0SendDma(dsi, pkt, gFpsMerged.words, gFpsMerged.nWords, gFpsMerged.byteLen, "FPS_DCS", true, &shot);
+            if (!ok && shot.fired) {
+                gRefreshStats.mergeFails++;
+                gMergeOff = true;
+                partial = true;
+                shot.fired = false;
+                shot.watch = FrameWatch{};
+            }
         }
-        if (gap != Gap::Edge && how == FpsSend::OnlyAtGap) {
-            result = FpsSent::NoGap;
-        } else {
-            const uint64_t t0 = io.nowUs();
-            bool ok = true;
+        gMergeLast = merge && ok;
+        if (!ok && !noGap()) {
+            ok = true;
             for (uint32_t i = 0; ok && i < gFpsBatch.count; ++i) {
                 const auto &c = gFpsBatch.cmds[i];
-                ok = dsi0SendDma(dsi, pkt, c.words, c.nWords, c.byteLen, "FPS_DCS", true);
+                ok = dsi0SendDma(dsi, pkt, c.words, c.nWords, c.byteLen, "FPS_DCS", true, &shot);
+                shot.wait = false;
             }
-            const uint32_t us = static_cast<uint32_t>(io.nowUs() - t0);
-            gRefreshStats.batchUs = us;
-            if (us > gRefreshStats.maxBatchUs) gRefreshStats.maxBatchUs = us;
-            if (how != FpsSend::Now && gap == Gap::Edge && io.busy()) gRefreshStats.overruns++;
+        }
+        if (how != FpsSend::Now) {
+            gRefreshStats.waitUs = shot.waitUs;
+            gRefreshStats.lastGap = static_cast<uint32_t>(shot.gap);
+            if (shot.gap != Gap::Edge) gRefreshStats.noGap++;
+        }
+        if (noGap() && !partial) {
+            result = FpsSent::NoGap;
+        } else {
+            if (shot.fired) {
+                const uint32_t us = static_cast<uint32_t>(shot.doneUs - shot.firedUs);
+                gRefreshStats.batchUs = us;
+                if (us > gRefreshStats.maxBatchUs) gRefreshStats.maxBatchUs = us;
+                if (how != FpsSend::Now && shot.gap == Gap::Edge) {
+                    if (shot.watch.late) gRefreshStats.overruns++;
+                    else if (shot.watch.unsure) gRefreshStats.lateSeen++;
+                }
+            }
             __atomic_fetch_add(&gFpsEpoch, 1u, __ATOMIC_ACQ_REL);
-            if (ok) setPanelHzLocked(hz);
-            else gRefreshStats.dmaFails++;
+            if (ok) {
+                if (gMergeLast) gRefreshStats.merged++;
+                else gRefreshStats.split++;
+                setPanelHzLocked(hz);
+            } else {
+                gRefreshStats.dmaFails++;
+            }
             result = ok ? FpsSent::Ok : FpsSent::Failed;
         }
     }
@@ -878,6 +967,10 @@ void stepRefreshVerifyLocked() {
         return;
     }
     gRefreshStats.verifyFails++;
+    if (gMergeLast && !gMergeOff) {
+        gRefreshStats.mergeFails++;
+        gMergeOff = true;
+    }
     sm8845_usbcon_printf("[dpu] auto refresh: panel runs at %u Hz instead of %u Hz\r\n", seen, panel);
     if (panel < __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE)) noteDropFailure(gRefresh, now);
     else noteRaiseFailure(gRefresh, now);
@@ -996,6 +1089,7 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
             __atomic_store_n(&gFpsSelected, before, __ATOMIC_RELEASE);
             (void)sendFpsBatchLocked(before, FpsSend::AtGap);
         }
+        startRefreshVerifyLocked();
     }
     setPanelHzLocked(__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE));
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -1840,6 +1934,7 @@ bool opd2515_dpu_auto_refresh_set(uint32_t mode) {
     gRefresh.mode = mode;
     gRefresh.failures = 0u;
     gRefresh.halted = false;
+    gMergeOff = false;
     gRefresh.dropNotBeforeNs = 0u;
     gRefresh.raiseNotBeforeNs = 0u;
     __atomic_store_n(&gRefreshMode, mode, __ATOMIC_RELEASE);
@@ -1871,10 +1966,13 @@ void opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap) {
                      gRefresh.mode, gRefresh.halted ? 1u : 0u, opd2515_dpu_get_fps(), opd2515_dpu_get_panel_fps(),
                      st.drops, st.raises, st.dropFails, st.raiseFails, st.verifyFails, st.dmaFails);
     if (n < 0 || static_cast<uint32_t>(n) >= cap) return;
-    (void)snprintf(buf + n, cap - static_cast<uint32_t>(n),
+    const int m = snprintf(buf + n, cap - static_cast<uint32_t>(n),
                    " no_gap=%u overrun=%u observed=%u last_gap=%s gap_us=%u min_gap_us=%u batch_us=%u/%u raise_us=%u/%u",
                    st.noGap, st.overruns, st.observed, kGapNames[st.lastGap & 3u], st.gapUs, st.minGapUs,
                    st.batchUs, st.maxBatchUs, st.raiseUs, st.maxRaiseUs);
+    if (m < 0 || static_cast<uint32_t>(n + m) >= cap) return;
+    (void)snprintf(buf + n + m, cap - static_cast<uint32_t>(n + m), " merged=%u split=%u merge_fail=%u merge=%u late_seen=%u trig=0x%x",
+                   st.merged, st.split, st.mergeFails, gMergeOff ? 0u : 1u, st.lateSeen, st.trigCtl);
 }
 
 void opd2515_dpu_probe_init(void) {
