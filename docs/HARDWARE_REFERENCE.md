@@ -45,6 +45,21 @@ sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回�
 sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默认项
 ```
 
+### 3. 显卡卡死后自动恢复（默认关闭，需要 `sudo`）
+```bash
+sudo sysctl -w kern.opd2515.gpu_recover=1         # 打开；重启平板后回到关闭
+sysctl kern.opd2515.gpu_recover_status            # 恢复次数、停在哪一步、最近一次卡死时的寄存器；串口为 gpu recover
+sudo sysctl -w kern.opd2515.gpu_recover_inject=4  # 测试：显卡空闲时断电重启一次
+sudo sysctl -w kern.opd2515.gpu_recover_inject=1  # 测试：驱动自己的命令卡死；2 = 下一个应用的命令，3 = 窗口服务的命令
+sudo sysctl -w kern.opd2515.gpu_recover_inject=0  # 放行测试造成的卡死，不重启显卡
+```
+
+- **做什么**：命令环 10 秒没有进展时，停止提交，断电重启显卡，丢掉卡死的命令和同一应用排在后面的命令，其余应用的命令按原顺序重新执行。
+- **卡死的应用**：第一次收到出错计数，第二次起不能再提交，由应用自己的驱动报告设备丢失。窗口服务例外：只丢掉画面，不禁止提交。
+- **限频**：10 分钟内最多重启 3 次，之后的卡死不处理；重新写入 `gpu_recover=1` 会清零计数。
+- **不会硬断电的情况**：显卡总线不确认停止，或显卡核心、CX 电源域没有真正断电。这时显卡停用到下次开机，状态里 `dead=1`，`step` 是停下的步骤。
+- **尚未在真机验证**：同一次开机内第二次上电（包括 TrustZone 重新认证 zap 着色器）。首次测试请连着串口，保存好文件，先用 `gpu_recover_inject=4`。
+
 ---
 
 ## 三、本地 `capture/` 目录布局约定（gitignored，严禁入仓）
