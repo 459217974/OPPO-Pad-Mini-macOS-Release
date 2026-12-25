@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -23,6 +24,42 @@ static void testHardwareConstants() {
     assert(kAlorProtectRegions[1].cpId == 5u && kAlorProtectRegions[1].start == 0x25800000u && kAlorProtectRegions[1].size == 0xda400000u);
     assert(kAlorPresetRegs[0].offset == 0xb0088u && kAlorPresetRegs[0].value == 0u);
     assert(kAlorPresetRegs[7].offset == 0xa013cu && kAlorPresetRegs[7].value == 0x99u);
+}
+
+// How many decoder sessions stay open at once. The 4K cases are the numbers of the rule before (2 others: an idle one goes,
+// 3 others: any goes); the upper bounds are those of OPPO's driver for this chip (msm_vidc_alor.c: 16 sessions of 1080p, 4 of
+// 4K, MAX_MBPF 139264) and IrisMedia.cpp's 8 places.
+static void testDeviceRoom() {
+    using namespace vtwire;
+    const uint64_t hd = pictureBlocks(1920, 1080), uhd = pictureBlocks(3840, 2160), dci = pictureBlocks(4096, 2160);
+    assert(hd == 120u * 68u && uhd == 240u * 135u && dci == 256u * 135u);
+    for (const uint64_t k4 : {uhd, dci}) {
+        assert(deviceRoom(0, 0, k4) == DeviceRoom::Enough);
+        assert(deviceRoom(1, k4, k4) == DeviceRoom::Enough);
+        assert(deviceRoom(2, 2 * k4, k4) == DeviceRoom::Tight);
+        assert(deviceRoom(3, 3 * k4, k4) == DeviceRoom::None);
+    }
+    // Four 1080p videos at once: nobody has to go. The 8 places of IrisMedia.cpp less one for an encoder are the end.
+    for (unsigned others = 0; others <= 4; ++others) assert(deviceRoom(others, others * hd, hd) == DeviceRoom::Enough);
+    assert(deviceRoom(5, 5 * hd, hd) == DeviceRoom::Tight);
+    assert(deviceRoom(6, 6 * hd, hd) == DeviceRoom::Tight);
+    assert(deviceRoom(7, 7 * hd, hd) == DeviceRoom::None);
+    // Never stricter than counting alone (two others: tight, three: none), whatever the sizes.
+    const uint64_t sizes[] = {25, hd, uhd, pictureBlocks(3840, 2400), dci, pictureBlocks(4096, 2304), pictureBlocks(5120, 2880),
+                              pictureBlocks(7680, 4320)};
+    for (const uint64_t other : sizes)
+        for (const uint64_t own : sizes)
+            for (unsigned others = 0; others <= 3; ++others)
+                assert(deviceRoom(others, others * other, own) <= (others >= 3 ? DeviceRoom::None : others >= 2 ? DeviceRoom::Tight
+                                                                                                                : DeviceRoom::Enough));
+    // Whatever stays open fits the device.
+    for (const uint64_t size : {uint64_t(25), hd, uhd, dci}) {
+        unsigned others = 0;
+        while (deviceRoom(others, others * size, size) != DeviceRoom::None) ++others;
+        assert(others >= 1 && others < 8 && others * size <= 139264u);
+    }
+    // One session alone always starts, whatever its size.
+    assert(deviceRoom(0, 0, pictureBlocks(7680, 4320)) == DeviceRoom::Enough);
 }
 
 static void testUcRegionAndQueueWrap() {
@@ -390,6 +427,7 @@ static void testCbFaultRecord() {
 int main() {
     testCbFaultRecord();
     testHardwareConstants();
+    testDeviceRoom();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
