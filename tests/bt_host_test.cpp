@@ -982,6 +982,41 @@ void test_madv_during_conn_wait() {
     assert(find_op(v, 0x2005u) && find_op(v, 0x200au) && e.hw_rand_addr[0] == 0x77u && e.hw_adv_on == 1u);
 }
 
+// A peer connecting to an advertising slot stops advertising in the controller. bluetoothd then turns
+// its other instances off and enables all of them again; every slot has to go out again after that,
+// also when the only slot is enabled a second time without having been turned off.
+void test_madv_restart_after_peer_connects() {
+    uint8_t incoming[22] = { 0x04, 0x3e, 0x13, 0x01, 0x00, 0x45, 0x00, 0x01 };
+    auto enable = [](OpdBtEngine &e, EmitLog &host, uint8_t inst, uint8_t on, uint32_t t) {
+        uint8_t en[6] = { 0x01, 0x4d, 0xfd, 0x02, inst, on };
+        assert(!opd_bt_process_host_pkt(&e, en, sizeof(en), t, EmitLog::emit, &host));
+    };
+    for (uint8_t slots = 1u; slots <= 2u; ++slots) {
+        EmitLog host;
+        OpdBtEngine e;
+        opd_bt_engine_init(&e);
+        madv_enable(e, host, 1u, 0x11u);
+        if (slots == 2u) madv_enable(e, host, 2u, 0x22u);
+        (void)run_madv(e, host, 1000u);
+        assert(e.hw_adv_on == 1u);
+        opd_bt_process_chip_pkt(&e, incoming, sizeof(incoming), 1100u, EmitLog::emit, &host);
+        if (slots == 2u) enable(e, host, 2u, 0u, 1101u);
+        enable(e, host, 1u, 1u, 1102u);
+        if (slots == 2u) enable(e, host, 2u, 1u, 1103u);
+
+        bool seen11 = false, seen22 = false;
+        for (uint32_t t = 1110u; t < 2500u; t += 100u) {
+            const auto v = run_madv(e, host, t);
+            const auto *data = find_op(v, 0x2008u);
+            if (!data) continue;
+            assert(v.back()[1] == 0x0au && v.back()[4] == 0x01u); // ends with advertising enabled
+            seen11 |= ((*data)[5] == 0x11u);
+            seen22 |= ((*data)[5] == 0x22u);
+        }
+        assert(seen11 && seen22 == (slots == 2u) && e.hw_adv_on == 1u);
+    }
+}
+
 // Controller model for the paused-radio transactions. It enforces the Core 5.4 Vol 4 Part E rules
 // the engine relies on by itself: 0x2005 (7.8.4) and the Resolving List commands (7.8.38..7.8.44,
 // 7.8.77) are refused with 0x0C while advertising, scanning or initiating, a second connection
@@ -1713,6 +1748,7 @@ int main() {
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
     test_madv_during_conn_wait();
+    test_madv_restart_after_peer_connects();
     test_rlist_updates();
     test_rlist_selection();
     test_rlist_failures_release_host();
