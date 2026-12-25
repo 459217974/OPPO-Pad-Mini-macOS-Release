@@ -3,8 +3,9 @@
 // What an SMMU fault of the display costs while kern.opd2515.dpu_fault_keep is 1: the picture it hit, not direct scan-out until the next restart.
 //
 // The display fetches through its own bank of the apps SMMU. A fault is counted and cleared, and the pictures go on. Only a run of faults
-// (a table or a surface that is really wrong) sends the pictures to the CPU copy into the boot loader's framebuffer, for a pause; after a few such
-// pauses in a row it stays there. The translation stays on and no table is changed: that framebuffer is mapped at its own address.
+// (a table or a surface that is really wrong) sends that display's pictures to the CPU copy, for a pause; after a few such pauses in a row it
+// stays there: the panel until the next restart, the external display until it is started again. The translation stays on and no table is
+// changed: the framebuffer that takes the copies, the boot loader's for the panel and one in RAM for the external display, is always mapped.
 //
 // The rule and the HUPCF bit are those of the OnePlus Pad 2 Pro port (yzddmr6, commit 1169f7094, BSD-2-Clause-Patent) and of Linux
 // (arm_smmu_context_fault; qcom_adreno_smmu_write_sctlr). The limit on tries is specific to this port.

@@ -88,7 +88,7 @@ uint32_t opd2515_dpu_fps_check_get(void);
 void     opd2515_dpu_fps_check_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_fault_keep_get(void);
 void     opd2515_dpu_fault_keep_set(bool on);
-bool     opd2515_dpu_fault_inject(uint32_t flips);
+bool     opd2515_dpu_fault_inject(uint32_t flips, bool external);
 void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
@@ -959,8 +959,9 @@ static int sysctlDpuFaultInject(struct sysctl_oid *, void *, int, struct sysctl_
     int32_t val = 0;
     const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        if (val < 0 || val > 100) return EINVAL;
-        if (!opd2515_dpu_fault_inject(static_cast<uint32_t>(val))) return EPERM; // dpu_fault_keep is 0
+        if (val < -100 || val > 100) return EINVAL;
+        // dpu_fault_keep is 0, or no external display is on
+        if (!opd2515_dpu_fault_inject(static_cast<uint32_t>(val < 0 ? -val : val), val < 0)) return EPERM;
     }
     return err;
 }
@@ -1359,7 +1360,7 @@ static void registerSysctls() {
     regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");
     regChild(&gOidFpsCheckStatus, "fps_check_status", kRoString, sysctlFpsCheckStatus, "A", "Panel registers read by fps_check");
     regChild(&gOidDpuFaultKeep, "dpu_fault_keep", kRwIntRoot, sysctlDpuFaultKeep, "I", "1: a display SMMU fault costs one picture; 0: it ends direct scan-out until restart");
-    regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault");
+    regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault of the panel, -1..-100 of the external display");
     regChild(&gOidDpuFaultStatus, "dpu_fault_status", kRoString, sysctlDpuFaultStatus, "A", "Display SMMU faults and direct scan-out state");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");

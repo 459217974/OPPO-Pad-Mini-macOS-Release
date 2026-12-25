@@ -1318,6 +1318,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    dpout_fault_test = ROOT / "tests/test_dpout_fault.py"
+    if run_portable and dpout_fault_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_dpout_fault",
+                dpout_fault_test,
+                [ROOT / "tests/dpout_fault_host_test.cpp", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 PKG_DIR / "Opd2515DpuFault.h", PKG_DIR / "Opd2515DpuProbe.cpp"],
+            )
+        )
+
     relocate_test = ROOT / "tests/test_relocate_text_fixups.py"
     if run_portable and relocate_test.is_file():
         jobs.append(

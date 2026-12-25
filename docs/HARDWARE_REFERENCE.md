@@ -49,9 +49,11 @@ sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭，默认；1 静止时降到 60 Hz）
 sudo sysctl -w kern.opd2515.dpu_fault_keep=1   # 屏幕读内存出错（SMMU fault）时只丢那一帧，继续直接显示；0（默认）：出错一次就改为 CPU 复制，直到重启
                                                # 2 秒内超过 8 次：改为 CPU 复制 5 秒再试；连续试 3 次仍这样就复制到重启。重新写 1 会清零
+                                               # 外接屏单独计数，规则相同，重新插拔也会清零
                                                # 要在出错之前打开；已经退回复制（live=0）时打开不会恢复直接显示
-sudo sysctl -w kern.opd2515.dpu_fault_inject=9 # 测试：接下来 9 帧各算一次出错，不碰硬件；先打开 dpu_fault_keep
-sysctl kern.opd2515.dpu_fault_status           # mode：direct 直接显示 / paused 暂时复制 / off 复制到重启；sctlr 第 8 位为 1 表示出错后继续取数
+sudo sysctl -w kern.opd2515.dpu_fault_inject=9 # 测试：接下来 9 帧各算一次平板屏幕出错，不碰硬件；先打开 dpu_fault_keep
+                                               # 负数算在外接屏上，例如 -9，外接屏要已亮
+sysctl kern.opd2515.dpu_fault_status           # mode（平板屏幕）和 dpout_mode（外接屏）：direct 直接显示 / paused 暂时复制 / off 复制到重启；sctlr 第 8 位为 1 表示出错后继续取数
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=1 # 路由器不再认得平板时断开并重新连接 Wi-Fi（0 关闭，默认）；串口为 s6 wifi link auto on|off
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)

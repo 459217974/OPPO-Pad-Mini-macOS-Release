@@ -529,6 +529,8 @@ nld_patches = [
         dpoCopyFrames=dpoCopyFrames+1;
         return true;
     }
+    // false after a run of display SMMU faults: directToBoot() and the copy show the picture. directOn stays, so direct scan-out can come back.
+    bool directOk() const {return dpout?opd2515_dpout_direct_ok():opd2515_dpu_direct_ok();}
     __attribute__((noinline)) void flipDpOut(uint32_t iova,uint32_t stride,const uint32_t sr[4],const uint32_t dr[4]) {
         shownStride=stride;
         if(!opd2515_dpout_flip(iova,stride,sr[0],sr[1],sr[2],sr[3],dr[0],dr[1],dr[2],dr[3])){directOn=false;}
@@ -731,7 +733,7 @@ nld_patches = [
         // All three direct-scanout entry points share this check. A staged
         // frame would otherwise skip the screen-off pacing and the pause
         // after a run of display SMMU faults in kickOnce().
-        if(!dpout && (opd2515_buttons_is_sleep_paced() || !opd2515_dpu_direct_ok()))return;''',
+        if((!dpout && opd2515_buttons_is_sleep_paced()) || !directOk())return;''',
     ),
     (
         '    void armLatchTimer(bool initial) {',
@@ -833,7 +835,7 @@ nld_patches = [
     ),
     (
         '        if(directOn && !half && !gpuBypass && !latchRequest) {',
-        '        if(directOn && (dpout || (__atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE) && opd2515_dpu_direct_ok())) && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
+        '        if(directOn && (dpout || __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE)) && directOk() && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
     ),
     (
         '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);',
