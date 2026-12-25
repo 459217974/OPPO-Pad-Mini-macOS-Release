@@ -216,6 +216,30 @@ inline uint32_t scmiReplyWordCount(uint32_t shmemLenBytes) {
     return (words > kScmiMaxPayloadWords) ? kScmiMaxPayloadWords : words;
 }
 
+// ---- The processor's hardware thermal limit ----
+// Each CPU cluster has a limiter in hardware below the governor. The CPU control processor answers for its threshold over a
+// transmit channel of its own (device tree: cpucp-sram, qcom,cpucp), in the vendor protocol of the stock kernel's
+// qti_dynamic_hw_trip.c: algorithm "dyntj", parameter 1.
+constexpr uint64_t kCpucpShmemPhys  = 0x1d838000ULL;
+constexpr uint64_t kCpucpTxPhys     = 0x18830000ULL;
+constexpr uint8_t  kScmiProtoVendor = 0x80u;
+constexpr uint8_t  kScmiVendorGet   = 0x11u;
+
+// The question for one cluster. Returns its words, 0 for a cluster that does not exist.
+inline uint32_t wallAskMsg(uint32_t (&out)[6], uint32_t cluster) {
+    if (cluster >= kScmiMaxDomains) return 0u;
+    out[0] = 0u;
+    out[1] = 0x746e7964u; // "dynt"
+    out[2] = 0x6au;       // "j"
+    out[3] = 1u;
+    out[4] = cluster;
+    out[5] = 0u;
+    return 5u;
+}
+
+// One result for a transfer: 0 fine, -1 and below the firmware's own status, -100 and below no whole answer.
+inline int32_t wallRc(int rc, uint32_t answered) { return rc < 0 && answered == 0u ? rc - 100 : rc; }
+
 struct ScmiPerfDomainAttr {
     uint8_t  indexingMode;   // bit 25 of attributes
     uint32_t sustainedKhz;

@@ -1582,6 +1582,17 @@ static void testDiskFloor() {
     assert(st.curIdx == 0u);
 }
 
+static void testCpuWall() {
+    uint32_t m[6] = {};
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        assert(wallAskMsg(m, c) == 5u && m[0] == 0u && m[3] == 1u && m[4] == c);
+        assert(memcmp(&m[1], "dyntj\0\0", 8u) == 0);
+    }
+    assert(wallAskMsg(m, 2u) == 0u);
+    // The firmware's own status and a missing answer stay apart although both start at -1.
+    assert(wallRc(0, 2u) == 0 && wallRc(-3, 1u) == -3 && wallRc(-3, 0u) == -103);
+}
+
 static void testGovTicks() {
     // Without the grid: every 8th, the 8th and every 400th tick, however long a tick takes.
     GovTicks g = {};
@@ -1648,6 +1659,7 @@ int main() {
     testThermalBlind();
     testBlindGpu();
     testDiskFloor();
+    testCpuWall();
     testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;

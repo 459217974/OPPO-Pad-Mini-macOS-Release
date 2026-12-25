@@ -320,11 +320,10 @@ static bool scmiEnsureMapped() {
 }
 
 __attribute__((noinline))
-static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
-                          const uint32_t *in, uint32_t nin,
-                          uint32_t *outWords) {
-    if (!scmiEnsureMapped() || nin > kScmiMaxPayloadWords) return -1;
-    volatile uint8_t *sh = gScmi.shmemVa + kPdpShmemTxOff;
+static int scmiXferOn(volatile uint8_t *sh, volatile uint8_t *bell, uint8_t protoId, uint8_t msgId,
+                      const uint32_t *in, uint32_t nin,
+                      uint32_t *outWords) {
+    if (nin > kScmiMaxPayloadWords) return -1;
 
     uint32_t st = 0;
     for (uint32_t t = 0; t < 2000u; ++t) {
@@ -347,7 +346,7 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
         mmioWr32(sh, 0x1cu + i * 4u, in[i]);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    mmioWr32(gScmi.pdp0Va, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
+    mmioWr32(bell, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
     __asm__ volatile("dsb sy" ::: "memory");
 
     bool done = false;
@@ -373,6 +372,62 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
     if (outWords) *outWords = nw;
     if (nw == 0u) return -5;
     return static_cast<int32_t>(gScmi.outBuf[0]);
+}
+
+static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
+                          const uint32_t *in, uint32_t nin,
+                          uint32_t *outWords) {
+    if (!scmiEnsureMapped()) return -1;
+    return scmiXferOn(gScmi.shmemVa + kPdpShmemTxOff, gScmi.pdp0Va, protoId, msgId, in, nin, outWords);
+}
+
+// The processor's hardware thermal limit, see wallAskMsg(). kern.opd2515.cpu_wall: 0 = leave it alone, 1 = ask once.
+struct CpuWall {
+    IOMemoryMap      *map[2];
+    volatile uint8_t *shmem;
+    volatile uint8_t *bell;
+    thread_call_t     call;
+    volatile uint32_t mode;
+    volatile uint32_t asked;                      // rounds since boot
+    volatile uint32_t milliC[kScmiMaxDomains];    // the last answer, 0: none
+    volatile int32_t  rc[kScmiMaxDomains];        // see wallRc()
+};
+static CpuWall gWall = {};
+
+// Asks for both clusters. A cluster without an answer takes 60 ms at most.
+__attribute__((noinline))
+static void wallAsk() {
+    if (!gScmi.lock) return;
+    IOLockLock(gScmi.lock);
+    if (!gWall.shmem) gWall.map[0] = mapDevicePage(kCpucpShmemPhys, &gWall.shmem);
+    if (!gWall.bell)  gWall.map[1] = mapDevicePage(kCpucpTxPhys, &gWall.bell);
+    const bool mapped = gWall.shmem && gWall.bell;
+    for (uint32_t c = 0u; c < kScmiMaxDomains; ++c) {
+        uint32_t in[6], nw = 0u;
+        const int rc = !mapped ? -1 : scmiXferOn(gWall.shmem, gWall.bell, kScmiProtoVendor, kScmiVendorGet, in, wallAskMsg(in, c), &nw);
+        gWall.milliC[c] = rc == 0 && nw >= 2u ? gScmi.outBuf[1] : 0u;
+        gWall.rc[c]     = wallRc(rc, nw);
+    }
+    __atomic_add_fetch(&gWall.asked, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(gScmi.lock);
+}
+
+static void wallRun(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gWall.mode, __ATOMIC_ACQUIRE) != 0u) wallAsk();
+}
+
+extern "C" uint32_t opd2515_cpu_wall_get(void) { return __atomic_load_n(&gWall.mode, __ATOMIC_ACQUIRE); }
+
+extern "C" int opd2515_cpu_wall_set(uint32_t mode) {
+    if (!gWall.call || mode > 1u) return -1;
+    __atomic_store_n(&gWall.mode, mode, __ATOMIC_RELEASE);
+    if (mode != 0u) (void)thread_call_enter(gWall.call);
+    return 0;
+}
+
+extern "C" void opd2515_cpu_wall_format(char *buf, uint32_t cap) {
+    snprintf(buf, cap, "asked=%u c0=%u mC rc=%d c1=%u mC rc=%d", __atomic_load_n(&gWall.asked, __ATOMIC_ACQUIRE),
+             gWall.milliC[0], gWall.rc[0], gWall.milliC[1], gWall.rc[1]);
 }
 
 __attribute__((noinline))
@@ -2432,6 +2487,7 @@ enum Stage7Cmd : uint32_t {
     kCmdSysId          = 37,
     kCmdPmSysNow       = 38,
     kCmdUfsReset       = 39,
+    kCmdWall           = 40,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -2572,6 +2628,10 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     case kCmdUfsBench:
         sm8845_ufs_run_bench();
+        break;
+    case kCmdWall:
+        wallAsk();
+        sm8845_usbcon_printf("\r\n[wall] c0=%u mC rc=%d c1=%u mC rc=%d\r\n", gWall.milliC[0], gWall.rc[0], gWall.milliC[1], gWall.rc[1]);
         break;
     case kCmdUfsReset: {
         const int rc = sm8845_ufs_inject_reset(a0 != 0u);
@@ -3268,6 +3328,7 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         dispatchStage7(kCmdBattSuspend, sec ? sec : 35u);
         return 1;
     }
+    if (strcmp(arg, "wall") == 0) { dispatchStage7(kCmdWall); return 1; }
     if (strcmp(arg, "pm chg_resume") == 0) {
         dispatchStage7(kCmdBattResume);
         return 1;
@@ -3348,6 +3409,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     if (sInit) return;
     sInit = true;
     gScmi.lock = IOLockAlloc();
+    gWall.call = thread_call_allocate(wallRun, nullptr);
     gDdr.voteLock = IOLockAlloc();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.ntcShellOn = 1u; // Wave 3B T3.1: prefer physical board/OLED NTCs by default (never clobbered by govInitDomains)
