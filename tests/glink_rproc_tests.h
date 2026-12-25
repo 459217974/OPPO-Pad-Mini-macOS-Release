@@ -511,6 +511,19 @@ static int run_all() {
         check(d.stopped == 2u && d.w.dspReads && d.w.dspSends, "sound watch: a DSP that lives on without sound");
         d.running = false; d.run(100u, false);
         check(!d.w.stopped && d.back == 1u, "sound watch: a stop of the graphs ends it");
+        // A DSP that is gone for good, while the sound is started again and again: each stop asks for its cause, 8 are printed.
+        d = Dsp();
+        uint32_t why = 0u, printed = 0u;
+        bool known = true;
+        for (uint32_t i = 1u; i <= 20u; ++i) {
+            d.running = true; d.run(3000u, false);
+            if (d.stopped == i) { why = SoundWatch::why(false); printed += d.w.tells() ? 1u : 0u; }
+            known = known && d.stopped == i && why == 2u;
+            d.running = false; d.run(100u, false);
+            why = 0u;
+        }
+        check(known && printed == 8u, "sound watch: the cause stays known after the last report");
+        check(SoundWatch::why(true) == 1u, "sound watch: a DSP that answers");
     }
 
     return fails;

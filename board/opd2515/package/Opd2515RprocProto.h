@@ -172,6 +172,7 @@ static inline bool isSensorStalled(bool accelActive,
 // When blocks are out and none comes back for two seconds, the sound has stopped for good.
 struct SoundWatch {
     static constexpr uint32_t kQuietMs = 2000u;
+    static constexpr uint32_t kReports = 8u;     // printed since boot; the cause of later stops is still looked for
     static constexpr uint32_t kGapMs   = 500u;   // nobody looked for longer than this (system sleep, a long command): not counted
     enum Event : uint8_t { kNone = 0u, kStopped = 1u, kBack = 2u };
 
@@ -209,6 +210,11 @@ struct SoundWatch {
         ++stops;
         return kStopped;
     }
+
+    // Whether the stop that was just noticed is printed.
+    bool tells() const { return stops <= kReports; }
+    // 1 = only the sound path is dead, 2 = the DSP does not answer; never 0, which means that the sound goes on.
+    static uint32_t why(bool dspAnswers) { return dspAnswers ? 1u : 2u; }
 };
 
 // The memory of the sound blocks may be taken away from the DSP only when it has confirmed the end of everything that uses it.

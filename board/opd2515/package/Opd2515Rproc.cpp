@@ -3272,7 +3272,6 @@ void runGprProbe() {
 }
 
 // ---- Why the sound stopped (rules in Opd2515RprocProto.h). Records only, repairs nothing. ----
-constexpr uint32_t kSoundReports = 8u;        // since boot; later ones are only counted
 
 // One question to the DSP's audio manager, which it answers whatever the graphs do.
 __attribute__((noinline))
@@ -3293,11 +3292,12 @@ bool soundDspAnswers() {
 
 __attribute__((noinline))
 void soundStopped() {
-    if (gSound.stops > kSoundReports) return;
+    using opd2515_rproc::SoundWatch;
     const uint32_t out = gAud.inFlight;
     const bool answers = soundDspAnswers();
     const uint32_t fsr = opd2515_adsp_get_cb7_fsr();
-    __atomic_store_n(&gSoundWhy, answers ? 1u : 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSoundWhy, SoundWatch::why(answers), __ATOMIC_RELEASE);
+    if (!gSound.tells()) return;
     sm8845_usbcon_printf("\r\n[rproc] SOUND STOPPED #%u: %u blocks out, sent=%llu done=%llu errs=%llu; DSP %s, reads=%u sends=%u, smmu fsr=0x%x\r\n",
                          gSound.stops, out, (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
                          (unsigned long long)gAud.writeErrs, answers ? "answers" : "does NOT answer", gSound.dspReads ? 1u : 0u,
