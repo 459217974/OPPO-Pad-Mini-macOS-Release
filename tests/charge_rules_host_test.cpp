@@ -120,6 +120,12 @@ void testHeat() {
     assert(chargeHeatStep(h, 0u, kThermalProfilePerf, kTsensInvalidDeciC, kTsensInvalidDeciC) == 0u);
     assert(chargeHeatStep(h, 3u, kThermalProfilePerf, kTsensInvalidDeciC, kTsensInvalidDeciC) == 3u);
     assert(chargeHeatStep(h, 0u, kThermalProfileBalanced, 1000, 500) == 0u);
+    // One of the two missing for a moment: its step stays. Both missing, the thermal control is off: nothing stays.
+    h = {};
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, 1000, 300) == 2u);
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, kTsensInvalidDeciC, 300) == 2u);
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, kTsensInvalidDeciC, kTsensInvalidDeciC) == 0u);
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, 400, 300) == 0u);
 }
 
 // A plain charger that holds its voltage up to holdMa, read every 500 ms, for so many rounds.

@@ -58,13 +58,18 @@ static inline void inputRelease(InputAsk &a, bool confirm) {
 
 // ---- How warm the tablet is for charging, 0..3 ----
 // A profile that lets the processor run hotter does not let the charger do the same: the limits of the balanced profile hold as well, whichever
-// says more. In the balanced profile this is the governor's own pressure.
+// says more. In the balanced profile this is the governor's own pressure. Without either temperature, as with the thermal control off, the
+// governor's word counts alone and no step is kept.
 struct ChargeHeat {
     int32_t gear = -1;    // of the case, by the balanced limits; -1 = none
     uint8_t die = 0u;
 };
 static inline uint8_t chargeHeatStep(ChargeHeat &h, uint8_t pressure, uint8_t profile, int32_t dieDeciC, int32_t caseDeciC) {
     using namespace opd2515_power;
+    if (dieDeciC <= kTsensInvalidDeciC && caseDeciC <= kTsensInvalidDeciC) {
+        h = {};
+        return pressure;
+    }
     const ThermalPolicyParams &pol = thermalPolicyParams(kThermalProfileBalanced);
     h.die = diePressureStepProfile(dieDeciC, h.die, pol);
     if (caseDeciC > kTsensInvalidDeciC) h.gear = shellGearStep(h.gear, caseDeciC + pol.shellOffsetDeciC);
