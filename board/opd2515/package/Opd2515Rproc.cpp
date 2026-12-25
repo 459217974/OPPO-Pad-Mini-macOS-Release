@@ -64,6 +64,7 @@ bool     opd2515_adsp_ssctl_answer(uint16_t txn, uint16_t *result, uint16_t *err
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_thermal_power_init(void);
+bool opd2515_mic_uses_dsp(void);
 void opd2515_boot_guard_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 bool opd2515_llcc_lock(void);
@@ -1836,6 +1837,9 @@ struct AudioPipeState {
     volatile uint64_t sinkOverruns = 0;
 };
 AudioPipeState gAud;
+// Requests that the DSP never answered, and closes and unmaps that it refused, since boot.
+volatile uint32_t gArUnconfirmed = 0u;
+void arUnconfirmed() { __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL); }
 
 // A6.2 Independent DisplayPort Audio (DISPLAY_PORT-RX-0) state on ADSP AudioReach
 struct DpAudioPipeState {
@@ -2030,7 +2034,10 @@ bool sendArSync(const uint8_t *pkt, uint32_t n, const char *label, ArAnswer *out
     sm8845_usbcon_printf("[rproc] AR %s: %s (op=0x%x resOp=0x%x st=0x%x h=0x%x)\r\n",
                          label, ok ? "OK" : "TIMEOUT",
                          gArLastAns.opcode, gArLastAns.result_opcode, gArLastAns.status, gArLastAns.handle);
-    if (!ok) return false;
+    if (!ok) {
+        arUnconfirmed();
+        return false;
+    }
     if (gArLastAns.opcode == AR_OP_MEM_MAP_DONE) return gArLastAns.handle != 0u;
     return gArLastAns.status == 0u;
 }
@@ -2425,6 +2432,12 @@ uint32_t restartWaitMs() {
     return opdRestartWaitMs(gWpssStarting, __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u, [] { audioPumpTick(); });
 }
 
+// The microphone and the DisplayPort sound use blocks of the same mapping.
+bool soundMemoryFree() {
+    return opd2515_rproc::maySoundMemoryGo(__atomic_load_n(&gArUnconfirmed, __ATOMIC_ACQUIRE), gGprChan && gGprUp, gAud.mapHandle != 0u,
+                                           opd2515_mic_uses_dsp() || gDpAud.beOpen || gDpAud.feOpen);
+}
+
 void runAudioStop() {
     sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
     __atomic_store_n(&gAud.running, 0u, __ATOMIC_RELEASE);
@@ -2433,7 +2446,7 @@ void runAudioStop() {
     IOSleep(30);
     serviceEdgeGlink(gEdges[OPD_EDGE_ADSP]);
 
-    uint8_t pkt[GPR_MAX_PACKET];
+    static uint8_t pkt[GPR_MAX_PACKET]; // rproc thread only
     if (gGprChan && gGprUp) {
         if (gAud.playStarted) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_PLAY);
@@ -2442,7 +2455,7 @@ void runAudioStop() {
         }
         if (gAud.playOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(play)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(play)")) arUnconfirmed();
             gAud.playOpen = false;
         }
         if (gAud.spkStarted) {
@@ -2452,13 +2465,13 @@ void runAudioStop() {
         }
         if (gAud.spkOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(spk)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(spk)")) arUnconfirmed();
             gAud.spkOpen = false;
         }
-        if (gAud.mapHandle) {
+        if (gAud.mapHandle && soundMemoryFree()) {
             uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
-            (void)sendArSync(pkt, n, "MEM_UNMAP");
-            gAud.mapHandle = 0;
+            if (sendArSync(pkt, n, "MEM_UNMAP")) gAud.mapHandle = 0;
+            else arUnconfirmed();
         }
         if (gAud.prmClkOn) {
             uint32_t n = ar_prm_clock(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, 0x102u, 0u);
@@ -2467,7 +2480,9 @@ void runAudioStop() {
         }
     }
     audioPinsSet(false);
-    audioSmmuDown();
+    // Memory that stays mapped is what the next start goes on with.
+    if (soundMemoryFree()) audioSmmuDown();
+    else sm8845_usbcon_printf("[rproc] audio stop: memory stays mapped (unconfirmed=%u link=%u)\r\n", gArUnconfirmed, gGprUp ? 1u : 0u);
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.inFlight = 0;
     sm8845_usbcon_printf("[rproc] AudioReach playback STOPPED (sent=%llu done=%llu errs=%llu)\r\n",
@@ -2588,8 +2603,8 @@ bool runAudioStart() {
     if (!sendArSync(pkt, n, "PRM_CLK_SEC_MI2S_IBIT(1.536MHz)")) goto fail;
     gAud.prmClkOn = true;
 
-    // 2. Map 64 KiB DMA buffer at DSP IOVA (0x1_20000000)
-    {
+    // 2. Map 64 KiB DMA buffer at DSP IOVA (0x1_20000000), unless a stop had to leave it mapped
+    if (!gAud.mapHandle) {
         ArAnswer mapAns = {};
         n = ar_map(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
         if (!sendArSync(pkt, n, "MEM_MAP(64KiB@0x1_20000000)", &mapAns) || !mapAns.handle) goto fail;
@@ -2680,7 +2695,7 @@ void dpAudioCloseGraphs(const char *why) {
         }
         if (gDpAud.feOpen) {
             uint32_t n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_DP_FE);
-            (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(fe)");
+            if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(fe)")) arUnconfirmed();
             gDpAud.feOpen = false;
         }
         if (gDpAud.beStarted) {
@@ -2690,7 +2705,7 @@ void dpAudioCloseGraphs(const char *why) {
         }
         if (gDpAud.beOpen) {
             uint32_t n = ar_graph_command(gDpAud.pkt, sizeof(gDpAud.pkt), kDpAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_DP_BE);
-            (void)sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(be)");
+            if (!sendArSync(gDpAud.pkt, n, "DP_GRAPH_CLOSE(be)")) arUnconfirmed();
             gDpAud.beOpen = false;
         }
     }
@@ -4749,9 +4764,12 @@ extern "C" int opd2515_adsp_send_gpr_sync(const uint8_t *pkt, uint32_t len, cons
         }
         IOSleep(10);
     }
+    arUnconfirmed();
     sm8845_usbcon_printf("[s6] ADSP %s: TIMEOUT\r\n", label ? label : "gpr");
     return -60;
 }
+
+extern "C" void opd2515_adsp_note_unconfirmed(void) { arUnconfirmed(); }
 
 extern "C" int opd2515_adsp_send_gpr_raw(const uint8_t *pkt, uint32_t len) {
     if (!gGprChan || !gGprUp || !pkt || !len) return -19;

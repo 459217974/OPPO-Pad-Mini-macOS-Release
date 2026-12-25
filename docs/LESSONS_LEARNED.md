@@ -53,6 +53,7 @@
 
 ### L-19：严禁在 `coreaudiod` 持有活跃音频流时直接执行 `rproc audio stop`
 - **根因**：`rproc audio stop` 直接卸载 SMMU CB7 页表与 `SMR/S2CR`，若用户态仍持有活跃音频流会引发 ADSP DMA 冲突进入 Qualcomm Crashdump（`05c6:900e`）。
+- **驱动的保护**：音频处理器没有确认全部请求，或麦克风、DisplayPort 声音还在用这块内存时，`audio stop` 不拆页表，日志为 `memory stays mapped`，下次启动接着用。这不代替下面的规矩。
 - **硬规矩**：功耗/分轨消融前必须先确认 `pmset -g assertions` 无活跃 `Speaker` 音频客户端；功放侧仅可独立执行 `rproc tfa down`。
 
 ---

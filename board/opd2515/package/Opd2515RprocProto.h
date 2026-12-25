@@ -168,6 +168,12 @@ static inline bool isSensorStalled(bool accelActive,
     return age >= threshMs;
 }
 
+// The memory of the sound blocks may be taken away from the DSP only when it has confirmed the end of everything that uses it.
+// A DSP that touches it later faults, and that brings the whole SoC down (L-19). No answer, or a no, counts as "still in use".
+static inline bool maySoundMemoryGo(uint32_t unconfirmed, bool linkUp, bool mapped, bool othersUseIt) {
+    return unconfirmed == 0u && !othersUseIt && (linkUp || !mapped);
+}
+
 // Sleeps until `seq` is no longer `seen` or `stop` is set. The caller looks at both again afterwards. Both are read once more after
 // arm(), so that a wakeup sent just before it is not lost; whoever changes them wakes the event after the change.
 template <class Wait>

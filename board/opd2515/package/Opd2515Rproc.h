@@ -84,6 +84,7 @@ void opd2515_wpss_smp2p_dump(void);
 int  opd2515_qmp_send(const char *msg);
 int  opd2515_adsp_trigger_boot(void);
 int  opd2515_adsp_send_gpr_sync(const uint8_t *pkt, uint32_t len, const char *label, uint32_t *out_status, uint32_t *out_op);
+void opd2515_adsp_note_unconfirmed(void); // the DSP refused to close something: the sound memory stays mapped
 int  opd2515_adsp_send_gpr_raw(const uint8_t *pkt, uint32_t len);
 int  opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_dsp_addr, uint32_t *out_map_handle);
 void opd2515_adsp_set_read_done_cb(void (*cb)(uint64_t addr, uint32_t bytes, uint32_t status));

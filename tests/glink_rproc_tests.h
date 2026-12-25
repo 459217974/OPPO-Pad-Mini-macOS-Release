@@ -441,6 +441,14 @@ static int run_all() {
         check(late.blocked == 0 && late.cancelled == 1, "what came before the wait ends it as well");
     }
 
+    // The memory of the sound blocks goes only when the DSP has confirmed everything and nobody else uses it.
+    check(opd2515_rproc::maySoundMemoryGo(0u, true, true, false) && opd2515_rproc::maySoundMemoryGo(0u, true, false, false) &&
+          opd2515_rproc::maySoundMemoryGo(0u, false, false, false), "sound memory: all confirmed, or never mapped");
+    check(!opd2515_rproc::maySoundMemoryGo(1u, true, true, false) && !opd2515_rproc::maySoundMemoryGo(1u, true, false, false) &&
+          !opd2515_rproc::maySoundMemoryGo(0u, false, true, false), "sound memory: stays after a lost answer or without a link");
+    check(!opd2515_rproc::maySoundMemoryGo(0u, true, true, true) && !opd2515_rproc::maySoundMemoryGo(0u, true, false, true),
+          "sound memory: stays while the microphone or DisplayPort uses it");
+
     return fails;
 }
 

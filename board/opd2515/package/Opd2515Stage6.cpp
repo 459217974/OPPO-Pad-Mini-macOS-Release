@@ -2666,7 +2666,7 @@ void runMicCapture(bool liveContinuous) {
         n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_STOP, sg);
         (void)opd2515_adsp_send_gpr_sync(pkt, n, "STOP(mic)", &st, &op);
         n = ar_graph_command(pkt, sizeof(pkt), kMicCapPort, ++tok, AR_OP_GRAPH_CLOSE, sg);
-        (void)opd2515_adsp_send_gpr_sync(pkt, n, "CLOSE(mic)", &st, &op);
+        if (opd2515_adsp_send_gpr_sync(pkt, n, "CLOSE(mic)", &st, &op) != 0) opd2515_adsp_note_unconfirmed();
     }
     uint64_t mean = gMicCap.sampleCount ? (gMicCap.absSum / gMicCap.sampleCount) : 0ULL;
     sm8845_usbcon_printf("[s6] WCD9378 mic capture done: periods=%u/%u errs=%u samples=%llu peak=%d (ch0=%d ch1=%d) mean=%llu nonZero=%llu\r\n",
@@ -3374,6 +3374,11 @@ extern "C" bool opd2515_mic_system_sleep(void) {
     __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
     for (uint32_t ms = 0; ms < 3000u && __atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE); ms += 10u) IOSleep(10);
     return true;
+}
+
+// Whether the DSP may still write microphone blocks: the live worker ends after its graphs are closed.
+extern "C" bool opd2515_mic_uses_dsp(void) {
+    return __atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE) != 0u || __atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE) != 0u;
 }
 
 extern "C" void opd2515_mic_system_wake(void) {
