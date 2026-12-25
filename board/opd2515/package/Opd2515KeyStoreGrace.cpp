@@ -77,7 +77,7 @@ IOReturn change(uint32_t uid, uint32_t value, const Bytes &password) {
         const uint64_t takeBy = deadlineAfter(kTakeSeconds), answerBy = deadlineAfter(kAnswerSeconds);
         while (gBoard.state != GraceBoard::kDone &&
                waitChange(gBoard.state == GraceBoard::kPosted ? takeBy : answerBy, rc)) {}
-        rc = gBoard.finish(rc);
+        rc = gBoard.finish(rc, seconds());
         changed();
     }
     IOLockUnlock(gLock);

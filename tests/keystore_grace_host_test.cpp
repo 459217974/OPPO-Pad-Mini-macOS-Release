@@ -98,21 +98,21 @@ static void testBoard() {
     assert(!b.take(again));
     assert(b.answer(r.id + 1, kGraceVerified, 0) == kNotFound && b.table.get(501) == 0);
     assert(b.answer(r.id, kGraceVerified, 0) == kOk && b.answer(r.id, kGraceVerified, 0) == kNotFound);
-    assert(b.finish(kNotReady) == kOk && b.table.get(501) == 60 && b.table.get(502) == 0 && b.table.get(0) == 0);
+    assert(b.finish(kNotReady, 0) == kOk && b.table.get(501) == 60 && b.table.get(502) == 0 && b.table.get(0) == 0);
     assert(wiped(reinterpret_cast<uint8_t *>(&b.request), sizeof(b.request)));
 
     // Without a verdict of "verified" nothing changes, and it is never reported as success.
     for (const uint32_t verdict : {uint32_t(kGraceWrong), uint32_t(kGraceUnverified), 0u, 4u, UINT32_MAX}) {
         assert(b.post(501, 5, view(pw), 0) == kOk && b.take(r) && b.answer(r.id, verdict, 0) == kOk);
-        assert(b.finish(kOk) == (verdict == kGraceWrong ? kDenied : kNotReady) && b.table.get(501) == 60);
+        assert(b.finish(kOk, 0) == (verdict == kGraceWrong ? kDenied : kNotReady) && b.table.get(501) == 60);
     }
     // The caller gave up, before and after the change was taken.
-    assert(b.post(501, 5, view(pw), 0) == kOk && b.finish(kNotReady) == kNotReady && !b.take(r));
-    assert(b.post(501, 5, view(pw), 0) == kOk && b.take(r) && b.finish(kOk) == kNotReady);
+    assert(b.post(501, 5, view(pw), 0) == kOk && b.finish(kNotReady, 0) == kNotReady && !b.take(r));
+    assert(b.post(501, 5, view(pw), 0) == kOk && b.take(r) && b.finish(kOk, 0) == kNotReady);
     assert(b.answer(r.id, kGraceVerified, 0) == kNotFound && b.table.get(501) == 60);
     const uint64_t old = r.id;
     assert(b.post(502, 7, view(pw), 0) == kOk && b.take(r) && b.answer(old, kGraceVerified, 0) == kNotFound);
-    assert(b.answer(r.id, kGraceVerified, 0) == kOk && b.finish(kOk) == kOk && b.table.get(502) == 7);
+    assert(b.answer(r.id, kGraceVerified, 0) == kOk && b.finish(kOk, 0) == kOk && b.table.get(502) == 7);
 }
 
 static void testLimiter() {
@@ -121,12 +121,26 @@ static void testLimiter() {
     const std::string pw = "guess";
     for (unsigned i = 0; i < opd2515_sec::kFvFreeFailures; ++i) {
         assert(b.post(501, 5, view(pw), 100) == kOk && b.take(r) && b.answer(r.id, kGraceWrong, 100) == kOk);
-        assert(b.finish(kOk) == kDenied);
+        assert(b.finish(kOk, 100) == kDenied);
     }
     assert(b.post(501, 5, view(pw), 129) == kNotReady && b.state == GraceBoard::kIdle);
-    assert(b.post(502, 5, view(pw), 129) == kOk && b.finish(kNotReady) == kNotReady);  // others are not affected
+    assert(b.post(502, 5, view(pw), 129) == kOk && b.finish(kNotReady, 0) == kNotReady);  // others are not affected
     assert(b.post(501, 5, view(pw), 130) == kOk && b.take(r) && b.answer(r.id, kGraceVerified, 130) == kOk);
-    assert(b.finish(kOk) == kOk && b.post(501, 5, view(pw), 130) == kOk);
+    assert(b.finish(kOk, 0) == kOk && b.post(501, 5, view(pw), 130) == kOk);
+}
+
+// Giving up before the answer is not a way around the delays.
+static void testGivingUp() {
+    static GraceBoard b{};
+    GraceRequest r{};
+    const std::string pw = "guess";
+    // Nobody saw these passwords, so they do not count.
+    for (unsigned i = 0; i < 20; ++i) assert(b.post(501, 5, view(pw), 100) == kOk && b.finish(kNotReady, 100) == kNotReady);
+    for (unsigned i = 0; i < opd2515_sec::kFvFreeFailures; ++i) {
+        assert(b.post(501, 5, view(pw), 100) == kOk && b.take(r) && b.finish(kNotReady, 100) == kNotReady);
+        assert(b.answer(r.id, kGraceVerified, 100) == kNotFound && b.table.get(501) == 0);
+    }
+    assert(b.post(501, 5, view(pw), 129) == kNotReady && b.post(501, 5, view(pw), 130) == kOk);
 }
 
 static void testTable() {
@@ -179,7 +193,7 @@ static void testTogether() {
     ops.load = [&] { Entries e; parse(disk, e); return e; };
     ops.save = [&](const Entries &e) { if (diskFull) return false; disk = serialize(e); return true; };
     ops.answer = [&](uint64_t id, uint32_t a) {
-        if (callerGone) (void)b.finish(kNotReady);
+        if (callerGone) (void)b.finish(kNotReady, 0);
         return b.answer(id, a, 0);
     };
     ops.restore = [&](uint32_t uid, uint32_t s) { return b.table.set(uid, s); };
@@ -187,7 +201,7 @@ static void testTogether() {
         GraceRequest r{};
         assert(b.post(uid, s, view(pw), 0) == kOk && b.take(r));
         assert(handle(r, ops) == want);
-        return callerGone ? kNotReady : b.finish(kOk);
+        return callerGone ? kNotReady : b.finish(kOk, 0);
     };
     assert(change(501, 300, "pw501", Outcome::changed) == kOk && b.table.get(501) == 300);
     const std::string good = disk;
@@ -215,6 +229,7 @@ int main() {
     testParse();
     testBoard();
     testLimiter();
+    testGivingUp();
     testTable();
     testAcmPacket();
     testFile();

@@ -5,8 +5,11 @@
 // aks_set_configuration is selector 30: scalars keybag handle, address and length of a DER SET of
 // SEQUENCE { UTF8String key, value }. System Settings and sysadminctl send "gp" (INTEGER, seconds; 0 at once,
 // 0x7fffffff never) and one of "p" (the password) and "acmh" (the 16 byte handle of an AppleCredentialManager context
-// that holds the password). On a Mac the Secure Enclave checks the password against the keybag of the calling user. Here
-// opd-unlockd checks it with OpenDirectory, and the value changes only after it has said that the password is right.
+// that holds the password). On a Mac the kernel hands the request to the Secure Enclave. Here opd-unlockd checks the
+// password with OpenDirectory, and the value changes only after it has said that the password is right.
+//
+// A Mac also tells the Secure Enclave whether the caller has com.apple.keystore.config.set. loginwindow has it and sends no
+// password. Here no caller is excused from the password.
 #pragma once
 
 #include "Opd2515FvCredential.h"
@@ -160,8 +163,14 @@ struct GraceBoard {
         return result == kNoSpace ? kNoSpace : kOk;
     }
 
-    // Ends the change, answered or not. An answer that comes later finds nothing.
-    int32_t finish(int32_t unanswered) {
+    // Ends the change, answered or not. An answer that comes later finds nothing. A password that was handed out but not
+    // answered counts as wrong, so that a caller cannot avoid the delays by giving up before the answer.
+    int32_t finish(int32_t unanswered, uint64_t now) {
+        if (state == kTaken) {
+            uint8_t key[16];
+            account(request.uid, key);
+            limiter.failed(key, now);
+        }
         const int32_t rc = state == kDone ? result : unanswered == kOk ? kNotReady : unanswered;
         opd2515_sec::wipe(&request, sizeof(request));
         state = kIdle;
