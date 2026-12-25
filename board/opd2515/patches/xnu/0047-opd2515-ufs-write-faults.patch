@@ -1,9 +1,13 @@
 # UFS writes that take long or meet a busy device, and what the driver tells about a failure.
 #
-# - A WRITE may take 30 s and a SYNCHRONIZE CACHE 60 s. After that the slot stays out of service and the request fails: the
+# - A READ or WRITE may take 30 s and a SYNCHRONIZE CACHE 60 s. After that the slot stays out of service and the request fails: the
 #   command is neither sent again nor removed from the doorbell, since the device may still run it.
+#   Commands that wait through the same stall count as one; after 4 stalls, or without a slot left, the controller is given up.
+# - A command succeeds only with a Response UPIU from the device.
 # - SCSI BUSY and TASK SET FULL are answered by sending the command again, at most 5 times with 10 to 200 ms between them.
 #   CHECK CONDITION (UNIT ATTENTION included), OCS errors and timeouts fail the request at once.
+# - A UNIT ATTENTION, a deferred error or a failed SYNC on LUN 0 can mean that cached Data writes were lost, whichever command
+#   got the answer. If the cache may hold Data then, every later Data write and SYNC fails (reason cache-lost).
 # - A failed read, write or SYNC is logged to dmesg and the USB console with its OCS, response, SCSI status, sense and time.
 #   sm8845_ufs_failure_text() returns the same text to NativeRamBlock, which stops all writes after such a failure.
 # - A command that can never get a slot (a NOP while slot 0 is out of service) fails at once.
@@ -21,31 +25,19 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  
  #define UFSHC_PHYS          0x01d84000UL
  #define UFSHC_SIZE          0x3000UL
-@@ -115,8 +118,23 @@
+@@ -115,8 +118,11 @@
  	bool write;
  	bool nop;
  	bool query;
 +	OpdUfsResult *res;              /* optional: how the command ended */
  };
  
-+/* A read, write or SYNC that failed for good. */
-+struct ufs_failure {
-+	thread_t thread;                /* compared only, never dereferenced */
-+	uint64_t when;                  /* mach_absolute_time */
-+	uint64_t lba;
-+	uint32_t blocks;
-+	uint32_t total_ms;              /* all tries and the pauses between them */
-+	uint32_t tries;
-+	uint8_t  op;
-+	OpdUfsResult res;
-+};
-+#define UFS_FAILURES        8u
 +#define UFS_FAILURE_TEXT    176u
 +
  struct ufs_slot_res {
  	vm_offset_t ucd_va;
  	uint64_t    ucd_pa;
-@@ -128,6 +146,7 @@
+@@ -128,6 +134,7 @@
  static LCK_MTX_DECLARE(ufs_mtx, &ufs_grp);      /* protects admin/window/probe only */
  static LCK_SPIN_DECLARE(g_q_lock, &ufs_grp);    /* IRQ-safe spinlock for slot queue + DBR */
  static LCK_SPIN_DECLARE(g_esp_lock, &ufs_grp);  /* protects ESP RW lease state */
@@ -53,18 +45,26 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  
  static vm_offset_t g_hc;
  static vm_offset_t g_own_va;        /* 4 KiB UTRD backing page (cleaned once, never touched after!) */
-@@ -172,6 +191,10 @@
+@@ -172,6 +179,18 @@
  static uint64_t g_read_ops;
  static uint64_t g_read_blocks;
  static volatile uint32_t g_ufs_read_active;
 +static OpdUfsIoStats g_io_stats;
-+static struct ufs_failure g_failures[UFS_FAILURES];
-+static uint32_t g_failure_count;
-+static OpdUfsLogLimit g_failure_log;
++static OpdUfsFailRing g_failures[OPD_UFS_RINGS];
++static OpdUfsLogLimit g_failure_log[OPD_UFS_RINGS];
++/*
++ * Data writes without FUA stay in the device's cache until a SYNC. g_data_cached counts them as they are sent, g_data_synced
++ * is that count at the start of the last good SYNC, so they differ while the cache may hold Data. NativeRamBlock keeps its
++ * writes out during a SYNC. g_cache_lost: an answer said that such writes may be gone (opd_ufs_loses_cache); every later Data
++ * write and SYNC fails, whichever command got that answer.
++ */
++static uint32_t g_data_cached;
++static uint32_t g_data_synced;
++static uint32_t g_cache_lost;
  static void (*g_ufs_io_boost_hook)(void);
  
  static inline uint32_t
-@@ -470,6 +493,7 @@
+@@ -470,6 +489,7 @@
  	(void)ml_set_interrupts_enabled(intr);
  }
  
@@ -72,7 +72,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  static bool
  ufs_acquire_slot(uint32_t *out_slot, bool force_slot0)
  {
-@@ -479,6 +503,11 @@
+@@ -479,6 +499,11 @@
  		}
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
@@ -84,7 +84,61 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		if (force_slot0) {
  			if (((g_q.alloc_mask | g_q.err_mask) & 1u) == 0u) {
  				g_q.alloc_mask |= 1u;
-@@ -531,15 +560,21 @@
+@@ -501,14 +526,15 @@
+ 	}
+ }
+ 
++/* `sent_us`: when the command of a timed-out slot was sent. */
+ static void
+-ufs_release_slot(uint32_t slot, bool timed_out)
++ufs_release_slot(uint32_t slot, bool timed_out, uint64_t sent_us)
+ {
+ 	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	lck_spin_lock(&g_q_lock);
+ 	if (timed_out) {
+ 		opd_ufs_q_mark_timeout(&g_q, slot);
+-		if (g_q.total_timeouts >= 4u) {
++		if (opd_ufs_q_count_stall(&g_q, sent_us, now_us())) {
+ 			g_dead = true;
+ 		}
+ 	}
+@@ -518,6 +544,35 @@
+ 	thread_wakeup_one(&g_q);
+ }
+ 
++/* Before the slot is given back, so a SYNC that waits in ufs_wait_answers() sees it. */
++static void
++ufs_note_cache_loss(const struct ufs_cmd *c, const OpdUfsResult *r)
++{
++	if (opd_ufs_loses_cache(c->upiu[2], c->upiu[16], r) &&
++	    __atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_data_synced, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&g_cache_lost, 1u, __ATOMIC_RELEASE);
++	}
++}
++
++/* Waits until every answer the device has given so far was looked at. Thread context, no spin lock held. */
++static void
++ufs_wait_answers(void)
++{
++	uint32_t pending = UINT32_MAX;
++
++	for (;;) {
++		boolean_t intr = ml_set_interrupts_enabled(FALSE);
++		lck_spin_lock(&g_q_lock);
++		pending &= opd_ufs_q_answered(&g_q, rd32(g_hc + REG_UTRLDBR));
++		lck_spin_unlock(&g_q_lock);
++		(void)ml_set_interrupts_enabled(intr);
++		if (pending == 0u) {
++			return;
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++}
++
+ /*
+  * Execute a UFS command on any free slot (or slot 0 if c->nop).
+  * If c->read && dst != NULL, copies read data out of the slot's bounce buffer before releasing.
+@@ -531,15 +586,21 @@
  	uint8_t check[32];
  	uint64_t t0;
  	OpdUfsPolicy pol;
@@ -107,23 +161,27 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	}
  
  	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
-@@ -550,6 +585,7 @@
+@@ -549,7 +610,8 @@
+ 	if (c->read || c->write) {
  		prdt = (c->length + PAGE_SIZE - 1u) / PAGE_SIZE;
  		if (c->length == 0u || c->length > BUF_SIZE || prdt > PRDT_MAX) {
- 			ufs_release_slot(slot, false);
+-			ufs_release_slot(slot, false);
++			ufs_release_slot(slot, false, 0ULL);
 +			r->end = OPD_UFS_END_REFUSED;
  			return "transfer length exceeds buffer";
  		}
  		if (c->write && src != NULL) {
-@@ -586,6 +622,7 @@
+@@ -585,7 +647,8 @@
+ 	memcpy(check, (const void *)(ucd + UCD_CMD), 32);
  	pol = current_policy();
  	if (!opd_ufs_permitted(check, rd32(utrd + 0u), slot, &pol)) {
- 		ufs_release_slot(slot, false);
+-		ufs_release_slot(slot, false);
++		ufs_release_slot(slot, false, 0ULL);
 +		r->end = OPD_UFS_END_REFUSED;
  		return "REFUSED by read-only whitelist";
  	}
  
-@@ -654,7 +691,10 @@
+@@ -654,11 +717,15 @@
  		}
  	}
  
@@ -134,49 +192,66 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
  		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
  		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
-@@ -682,6 +722,7 @@
+-		ufs_release_slot(slot, true);
++		ufs_note_cache_loss(c, r);
++		ufs_release_slot(slot, true, t0);
+ 		return "slot completion timeout";
+ 	}
  
- 	ufs_release_slot(slot, false);
+@@ -680,25 +747,22 @@
+ 		}
+ 	}
  
+-	ufs_release_slot(slot, false);
 +	opd_ufs_classify((uint8_t)ocs, local_resp, r);
++	if (!c->nop && !c->query) {
++		ufs_note_cache_loss(c, r);
++	}
++	ufs_release_slot(slot, false, 0ULL);
+ 
  	if (ocs != 0u) {
  		ufs_log("slot%u error: OCS=%#x\n", slot, ocs);
  		return "controller OCS error";
-@@ -698,7 +739,7 @@
- 		}
- 		return NULL;
  	}
+-	if (c->nop) {
+-		if (local_resp[0] != 0x20 || local_resp[6] != 0) {
+-			return "NOP IN error";
+-		}
+-		return NULL;
++	if (c->nop || c->query) {
++		const bool ok = local_resp[0] == (c->nop ? 0x20 : 0x36) && local_resp[6] == 0;
++		r->end = ok ? OPD_UFS_END_OK : OPD_UFS_END_STATUS;
++		return ok ? NULL : (c->nop ? "NOP IN error" : "QUERY RESP error");
+ 	}
+-	if (c->query) {
+-		if (local_resp[0] != 0x36 || local_resp[6] != 0) {
+-			return "QUERY RESP error";
+-		}
+-		return NULL;
+-	}
 -	if (local_resp[6] != 0 || local_resp[7] != 0) {
 +	if (r->end != OPD_UFS_END_OK) {
  		return "device response/SCSI status error";
  	}
  	return NULL;
-@@ -720,7 +761,120 @@
+@@ -720,7 +784,111 @@
  	return run_cmd_slot_inner(c, dst, src, resp, timeout_us);
  }
  
 +static void
-+ufs_failure_format(const struct ufs_failure *f, char *buf, size_t len)
++ufs_failure_format(const OpdUfsFailure *f, char *buf, size_t len)
 +{
 +	snprintf(buf, len, "%s lba=%llu cnt=%u reason=%s ocs=%#x resp=%#x scsi=%#x sk/asc/ascq=%x/%x/%x ms=%u tries=%u total=%u ms",
 +	    opd_ufs_op_name(f->op), f->lba, f->blocks, opd_ufs_end_name(f->res.end), f->res.ocs, f->res.response, f->res.scsi,
 +	    f->res.sense_key, f->res.asc, f->res.ascq, f->res.us / 1000u, f->tries, f->total_ms);
 +}
 +
-+/* The newest failure, or with `thread` the newest one of that thread since `since`. */
  static bool
-+ufs_failure_find(thread_t thread, uint64_t since, struct ufs_failure *out)
++ufs_failure_find(thread_t thread, uint64_t since, OpdUfsFailure *out)
 +{
-+	bool found = false;
 +	boolean_t intr = ml_set_interrupts_enabled(FALSE);
 +	lck_spin_lock(&g_fail_lock);
-+	for (uint32_t i = 1u; i <= UFS_FAILURES && i <= g_failure_count && !found; i++) {
-+		const struct ufs_failure *f = &g_failures[(g_failure_count - i) % UFS_FAILURES];
-+		if (thread == THREAD_NULL || (f->thread == thread && f->when >= since)) {
-+			*out = *f;
-+			found = true;
-+		}
-+	}
++	const bool found = opd_ufs_fail_find(g_failures, thread, since, out);
 +	lck_spin_unlock(&g_fail_lock);
 +	(void)ml_set_interrupts_enabled(intr);
 +	return found;
@@ -184,19 +259,18 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +
 +/* Records a failure and logs it to dmesg and to the USB console, whose ring stays readable after the desktop took the screen. */
 +static __attribute__((noinline)) void
-+ufs_failure_report(struct ufs_failure *f)
++ufs_failure_report(OpdUfsFailure *f)
 +{
 +	char text[UFS_FAILURE_TEXT];
 +	uint32_t suppressed = 0u;
 +
-+	f->thread = current_thread();
++	f->owner = current_thread();
 +	f->when = mach_absolute_time();
 +	const uint64_t now = now_us();
 +	boolean_t intr = ml_set_interrupts_enabled(FALSE);
 +	lck_spin_lock(&g_fail_lock);
-+	g_failures[g_failure_count % UFS_FAILURES] = *f;
-+	g_failure_count++;
-+	const bool print = opd_ufs_log_allow(&g_failure_log, now, &suppressed);
++	opd_ufs_fail_add(g_failures, f);
++	const bool print = opd_ufs_log_allow(&g_failure_log[opd_ufs_fail_ring(f)], now, &suppressed);
 +	lck_spin_unlock(&g_fail_lock);
 +	(void)ml_set_interrupts_enabled(intr);
 +	__atomic_fetch_add(&g_io_stats.failures, 1u, __ATOMIC_RELAXED);
@@ -207,18 +281,18 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +	}
 +}
 +
-+/* A request that ends here, before any command. */
++/* A request that the driver ends itself, before any command or, with OPD_UFS_END_CACHE_LOST, after a SYNC. */
 +static int
-+ufs_not_sent(uint8_t op, uint64_t lba, uint32_t blocks)
++ufs_not_sent(uint8_t op, uint64_t lba, uint32_t blocks, uint8_t end)
 +{
-+	struct ufs_failure f;
++	OpdUfsFailure f;
 +
 +	bzero(&f, sizeof(f));
 +	f.op = op;
 +	f.lba = lba;
 +	f.blocks = blocks;
 +	f.res.end = g_dead ? OPD_UFS_END_DEAD :
-+	    (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u ? OPD_UFS_END_NOT_READY : OPD_UFS_END_REFUSED);
++	    (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u ? OPD_UFS_END_NOT_READY : end);
 +	ufs_failure_report(&f);
 +	return -1;
 +}
@@ -233,7 +307,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +static const char *
 +ufs_run_io(struct ufs_cmd *c, uint8_t op, bool data, uint64_t lba, uint32_t blocks, void *dst, const void *src, uint64_t timeout_us)
 +{
-+	struct ufs_failure f;
++	OpdUfsFailure f;
 +	uint32_t used = 0u;
 +	const uint64_t t0 = now_us();
 +
@@ -272,7 +346,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  setup_own_list(uint32_t hw_nutrs)
  {
  	uint64_t t0;
-@@ -815,7 +969,6 @@
+@@ -815,7 +983,6 @@
  read_blocks_lun_into(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
  {
  	uint8_t cdb[16];
@@ -280,38 +354,38 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	struct ufs_cmd c;
  
  	if (lun >= 6u || blocks == 0u || blocks > BUF_BLOCKS) {
-@@ -827,7 +980,7 @@
+@@ -827,7 +994,7 @@
  	put_be32(cdb + 6, (uint32_t)lba);
  	put_be32(cdb + 10, blocks);
  	make_cmd(&c, lun, cdb, 16, blocks * BLOCK_SIZE);
 -	return run_cmd_slot(&c, dst, NULL, resp, 2000000ULL);
-+	return ufs_run_io(&c, OPD_UFS_OP_READ, false, lba, blocks, dst, NULL, 2000000ULL);
++	return ufs_run_io(&c, OPD_UFS_OP_READ, false, lba, blocks, dst, NULL, OPD_UFS_READ_TIMEOUT_US);
  }
  
  static void
-@@ -1135,10 +1288,10 @@
+@@ -1135,10 +1302,10 @@
  	uint32_t done = 0u;
  
  	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !dst || count == 0u) {
 -		return -1;
-+		return ufs_not_sent(OPD_UFS_OP_READ, lba, count);
++		return ufs_not_sent(OPD_UFS_OP_READ, lba, count, OPD_UFS_END_REFUSED);
  	}
  	if (lba >= g_lun0_blocks || count > g_lun0_blocks - lba) {
 -		return -1;
-+		return ufs_not_sent(OPD_UFS_OP_READ, lba, count);
++		return ufs_not_sent(OPD_UFS_OP_READ, lba, count, OPD_UFS_END_REFUSED);
  	}
  	/* Lock-free across concurrent callers: each chunk acquires an independent hardware slot! */
  	while (done < count) {
-@@ -1232,15 +1385,14 @@
+@@ -1232,15 +1399,14 @@
  	uint32_t done = 0u;
  	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_data_win_set || !g_data_win_rw ||
  	    !src || count == 0u) {
 -		return -1;
-+		return ufs_not_sent(OPD_UFS_OP_WRITE, lba, count);
++		return ufs_not_sent(OPD_UFS_OP_WRITE, lba, count, OPD_UFS_END_REFUSED);
  	}
  	if (lba < g_data_win_first || lba >= g_data_win_last || count > g_data_win_last - lba) {
 -		return -1;
-+		return ufs_not_sent(OPD_UFS_OP_WRITE, lba, count);
++		return ufs_not_sent(OPD_UFS_OP_WRITE, lba, count, OPD_UFS_END_REFUSED);
  	}
  	while (done < count) {
  		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
@@ -320,24 +394,30 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		struct ufs_cmd c;
  		bzero(cdb, sizeof(cdb));
  		cdb[0] = 0x8a; /* WRITE(16) */
-@@ -1249,9 +1401,8 @@
+@@ -1249,9 +1415,14 @@
  		put_be32(cdb + 6, (uint32_t)(lba + done));
  		put_be32(cdb + 10, chunk);
  		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
 -		const char *err = run_cmd_slot(&c, NULL, in + (size_t)done * BLOCK_SIZE, resp, 5000000ULL);
 -		if (err != NULL) {
 -			ufs_log("WRITE(16) failed lba=%llu cnt=%u fua=%d: %s\n", lba + done, chunk, fua, err);
++		if (__atomic_load_n(&g_cache_lost, __ATOMIC_ACQUIRE) != 0u) {
++			return ufs_not_sent(OPD_UFS_OP_WRITE, lba + done, chunk, OPD_UFS_END_CACHE_LOST);
++		}
++		if (!fua) {
++			__atomic_fetch_add(&g_data_cached, 1u, __ATOMIC_ACQ_REL);
++		}
 +		if (ufs_run_io(&c, OPD_UFS_OP_WRITE, true, lba + done, chunk, NULL, in + (size_t)done * BLOCK_SIZE,
 +		    OPD_UFS_WRITE_TIMEOUT_US) != NULL) {
  			return -1;
  		}
  		__atomic_fetch_add(&g_write_ops, 1u, __ATOMIC_RELAXED);
-@@ -1265,19 +1416,16 @@
+@@ -1265,19 +1436,26 @@
  sm8845_ufs_sync(void)
  {
  	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_data_win_set || !g_data_win_rw) {
 -		return -1;
-+		return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u);
++		return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_REFUSED);
  	}
  	uint8_t cdb[10];
 -	uint8_t resp[64];
@@ -346,15 +426,25 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
  	make_cmd(&c, 0, cdb, 10, 0);
 -	const char *err = run_cmd_slot(&c, NULL, NULL, resp, 5000000ULL);
++	if (__atomic_load_n(&g_cache_lost, __ATOMIC_ACQUIRE) != 0u) {
++		return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
++	}
++	const uint32_t cached = __atomic_load_n(&g_data_cached, __ATOMIC_ACQUIRE);
 +	const char *err = ufs_run_io(&c, OPD_UFS_OP_SYNC, true, 0ULL, 0u, NULL, NULL, OPD_UFS_SYNC_TIMEOUT_US);
  	if (err == NULL) {
++		/* A read may have got the only notice of a loss just before this SYNC. */
++		ufs_wait_answers();
++		if (__atomic_load_n(&g_cache_lost, __ATOMIC_ACQUIRE) != 0u) {
++			return ufs_not_sent(OPD_UFS_OP_SYNC, 0ULL, 0u, OPD_UFS_END_CACHE_LOST);
++		}
++		__atomic_store_n(&g_data_synced, cached, __ATOMIC_RELEASE);
  		__atomic_fetch_add(&g_sync_ops, 1u, __ATOMIC_RELAXED);
 -	} else {
 -		ufs_log("SYNC(10) failed: %s\n", err);
  	}
  	return err == NULL ? 0 : -1;
  }
-@@ -1362,7 +1510,6 @@
+@@ -1362,7 +1540,6 @@
  		}
  		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
  		uint8_t cdb[16];
@@ -362,7 +452,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		struct ufs_cmd c;
  		bzero(cdb, sizeof(cdb));
  		cdb[0] = 0x8a; /* WRITE(16) */
-@@ -1371,9 +1518,8 @@
+@@ -1371,9 +1548,8 @@
  		put_be32(cdb + 6, (uint32_t)(abs_lba + done));
  		put_be32(cdb + 10, chunk);
  		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
@@ -374,7 +464,7 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			return -1;
  		}
  		__atomic_fetch_add(&g_esp_write_ops, 1u, __ATOMIC_RELAXED);
-@@ -1393,17 +1539,14 @@
+@@ -1393,17 +1569,14 @@
  		return -1;
  	}
  	uint8_t cdb[10];
@@ -393,10 +483,12 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	}
  	return err == NULL ? 0 : -1;
  }
-@@ -1505,6 +1648,48 @@
+@@ -1503,6 +1676,49 @@
+ 	if (writes) *writes = __atomic_load_n(&g_write_ops, __ATOMIC_RELAXED);
+ 	if (blocks) *blocks = __atomic_load_n(&g_write_blocks, __ATOMIC_RELAXED);
  	if (syncs)  *syncs  = __atomic_load_n(&g_sync_ops, __ATOMIC_RELAXED);
- }
- 
++}
++
 +void
 +sm8845_ufs_get_io_stats(OpdUfsIoStats *out)
 +{
@@ -410,13 +502,14 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +	out->inject_pending = __atomic_load_n(&g_io_stats.inject_pending, __ATOMIC_RELAXED);
 +	out->timeouts = (uint32_t)__atomic_load_n(&g_q.total_timeouts, __ATOMIC_RELAXED);
 +	out->dead = g_dead ? 1u : 0u;
++	out->cache_lost = __atomic_load_n(&g_cache_lost, __ATOMIC_RELAXED);
 +}
 +
 +/* Describes the newest failure of the calling thread since `since` (mach_absolute_time). 0: there is none. */
 +int
 +sm8845_ufs_failure_text(uint64_t since, char *buf, size_t len)
 +{
-+	struct ufs_failure f;
++	OpdUfsFailure f;
 +
 +	if (!ufs_failure_find(current_thread(), since, &f)) {
 +		strlcpy(buf, "none", len);
@@ -437,12 +530,10 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +		return -19;
 +	}
 +	return opd_ufs_inject_set(&g_io_stats, count) ? 0 : -22;
-+}
-+
+ }
+ 
  uint64_t
- sm8845_ufs_get_io_ops(void)
- {
-@@ -1526,17 +1711,24 @@
+@@ -1526,17 +1742,24 @@
  static uint32_t g_ah8_ms;
  static bool g_ah8_held;
  
@@ -470,32 +561,33 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		wr32(g_hc + REG_AHIT, 0);
  		dsb_sy();
  		(void)rd32(g_hc + REG_AHIT);
-@@ -1674,6 +1866,24 @@
- sm8845_ufs_set_io_boost_hook(void (*fn)(void))
- {
+@@ -1676,6 +1899,25 @@
  	__atomic_store_n(&g_ufs_io_boost_hook, fn, __ATOMIC_RELEASE);
-+}
-+
+ }
+ 
 +static __attribute__((noinline)) void
 +ufs_dump_io_stats(void)
 +{
 +	OpdUfsIoStats st;
-+	struct ufs_failure f;
++	OpdUfsFailure f;
 +	char text[UFS_FAILURE_TEXT];
 +	sm8845_ufs_get_io_stats(&st);
 +	sm8845_usbcon_printf(
-+	    "[ufs] io: max wr=%u ms sync=%u ms over1s wr=%u sync=%u retries=%u timeouts=%u failures=%u dead=%u lost_slots=%#x "
-+	    "test_busy=%u done=%u\r\n",
++	    "[ufs] io: max wr=%u ms sync=%u ms over1s wr=%u sync=%u retries=%u timeouts=%u failures=%u dead=%u cache_lost=%u "
++	    "stalls=%u lost_slots=%#x test_busy=%u done=%u\r\n",
 +	    st.write_max_us / 1000u, st.sync_max_us / 1000u, st.write_slow, st.sync_slow, st.retries, st.timeouts, st.failures,
-+	    st.dead, __atomic_load_n(&g_q.err_mask, __ATOMIC_RELAXED), st.inject_pending, st.injected);
++	    st.dead, st.cache_lost, __atomic_load_n(&g_q.total_stalls, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_q.err_mask, __ATOMIC_RELAXED), st.inject_pending, st.injected);
 +	if (ufs_failure_find(THREAD_NULL, 0ULL, &f)) {
 +		ufs_failure_format(&f, text, sizeof(text));
 +		sm8845_usbcon_printf("[ufs] last failure: %s\r\n", text);
 +	}
- }
- 
++}
++
  void
-@@ -1706,6 +1916,7 @@
+ sm8845_ufs_dump_diag(void)
+ {
+@@ -1706,6 +1948,7 @@
  	    g_esp_win_set ? 1 : 0, esp_rw ? 1 : 0, esp_rem,
  	    __atomic_load_n(&g_esp_write_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_esp_write_blocks, __ATOMIC_RELAXED),
  	    __atomic_load_n(&g_esp_sync_ops, __ATOMIC_RELAXED));
@@ -506,41 +598,47 @@ diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 --- a/bsd/dev/opd2515_ufs_queue.h
 +++ b/bsd/dev/opd2515_ufs_queue.h
-@@ -28,6 +28,67 @@
+@@ -28,8 +28,97 @@
  #define OPD_UFS_ESP_MIN_BLOCKS  65536u                      /* 256 MiB / 4 KiB */
  #define OPD_UFS_ESP_MAX_BLOCKS  262144u                     /* 1 GiB / 4 KiB */
  #define OPD_UFS_ESP_MAX_LEASE_S 180u                        /* max RW lease duration (seconds) */
++#define OPD_UFS_READ_TIMEOUT_US  30000000ULL                /* a device that pauses may hold reads up as long as writes */
 +#define OPD_UFS_WRITE_TIMEOUT_US 30000000ULL
 +#define OPD_UFS_SYNC_TIMEOUT_US  60000000ULL
++#define OPD_UFS_DEAD_STALLS      4u                         /* stalls with a timeout before the controller is given up */
 +#define OPD_UFS_SLOW_US          1000000u                   /* a command slower than this is counted */
 +#define OPD_UFS_RETRY_MAX        5u                         /* repeats after BUSY / TASK SET FULL */
 +#define OPD_UFS_INJECT_MAX       2u                         /* test BUSY answers per request, below OPD_UFS_RETRY_MAX */
 +#define OPD_UFS_LOG_BURST        8u
 +#define OPD_UFS_LOG_GAP_US       10000000ULL
++#define OPD_UFS_FAILURES         32u                        /* records per ring, above the 16 requests NativeRamBlock runs at once */
 +#define OPD_UFS_UPIU_RESPONSE    0x21u
++#define OPD_UFS_SCSI_SYNC10      0x35u
++#define OPD_UFS_SENSE_UA         0x06u                      /* UNIT ATTENTION */
 +#define OPD_UFS_SCSI_CHECK       0x02u
 +#define OPD_UFS_SCSI_BUSY        0x08u
 +#define OPD_UFS_SCSI_TSF         0x28u                      /* TASK SET FULL */
-+
+ 
 +enum {
 +    OPD_UFS_OP_READ = 0,
 +    OPD_UFS_OP_WRITE,
 +    OPD_UFS_OP_SYNC
 +};
 +
-+/* How a command ended. Up to OPD_UFS_END_NO_SLOT nothing was sent to the device. */
++/* How a command ended. Up to OPD_UFS_END_NO_SLOT the device has not run it. */
 +enum {
 +    OPD_UFS_END_OK = 0,
 +    OPD_UFS_END_DEAD,       /* the driver stopped using the controller */
 +    OPD_UFS_END_NOT_READY,
 +    OPD_UFS_END_REFUSED,    /* by the whitelist or a window check */
++    OPD_UFS_END_CACHE_LOST, /* the device may have dropped cached Data writes; also ends a SYNC that the device reported good */
 +    OPD_UFS_END_NO_SLOT,    /* every slot the command may use is out of service after a timeout */
 +    OPD_UFS_END_TIMEOUT,
 +    OPD_UFS_END_OCS,        /* controller error */
 +    OPD_UFS_END_STATUS      /* UPIU response or SCSI status */
 +};
 +
-+typedef struct {
+ typedef struct {
 +    uint8_t  end;           /* OPD_UFS_END_* */
 +    uint8_t  ocs;
 +    uint8_t  trans;         /* transaction type of the answer */
@@ -549,6 +647,7 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +    uint8_t  sense_key;
 +    uint8_t  asc;
 +    uint8_t  ascq;
++    uint8_t  deferred;      /* the sense data is about an earlier command */
 +    uint32_t us;            /* doorbell to completion */
 +} OpdUfsResult;
 +
@@ -564,17 +663,58 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +    uint32_t inject_pending;
 +    uint32_t timeouts;      /* filled in by the reader of the statistics, like dead */
 +    uint32_t dead;
++    uint32_t cache_lost;
 +} OpdUfsIoStats;
++
++/* A read, write or SYNC that failed for good. */
++typedef struct {
++    const void *owner;      /* the thread; compared only, never dereferenced */
++    uint64_t when;          /* mach_absolute_time */
++    uint64_t lba;
++    uint32_t blocks;
++    uint32_t total_ms;      /* all tries and the pauses between them */
++    uint32_t tries;         /* 0: refused before any command */
++    uint8_t  op;            /* OPD_UFS_OP_* */
++    OpdUfsResult res;
++} OpdUfsFailure;
++
++typedef struct {
++    OpdUfsFailure e[OPD_UFS_FAILURES];
++    uint32_t count;
++} OpdUfsFailRing;
++
++/* Writes and SYNCs, reads the device failed, and reads that were never sent do not push each other out. */
++enum { OPD_UFS_RING_WRITE = 0, OPD_UFS_RING_READ, OPD_UFS_RING_READ_UNSENT, OPD_UFS_RINGS };
 +
 +typedef struct {
 +    uint32_t burst;
 +    uint32_t suppressed;
 +    uint64_t last_us;
 +} OpdUfsLogLimit;
- 
- typedef struct {
++
++typedef struct {
      bool     data_win_set;
-@@ -389,8 +450,128 @@
+     bool     data_win_rw;
+     bool     esp_win_set;
+@@ -55,6 +144,8 @@
+     uint64_t total_irq_reaps;
+     uint64_t total_poll_reaps;
+     uint64_t total_timeouts;
++    uint64_t last_stall_us;
++    uint32_t total_stalls;
+ } OpdUfsQueueState;
+ 
+ static inline uint32_t opd_ufs_be32(const uint8_t *p) {
+@@ -298,6 +389,8 @@
+     st->total_irq_reaps = 0u;
+     st->total_poll_reaps = 0u;
+     st->total_timeouts = 0u;
++    st->last_stall_us = 0u;
++    st->total_stalls = 0u;
+ }
+ 
+ static inline uint32_t opd_ufs_q_valid_mask(const OpdUfsQueueState *st) {
+@@ -389,8 +482,189 @@
      st->in_flight_mask &= ~bit;
      st->done_mask &= ~bit;
      st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
@@ -588,8 +728,24 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +    usable = opd_ufs_q_valid_mask(st) & ~st->err_mask;
 +    if (slot0_only) usable &= 1u;
 +    return usable != 0u;
- }
- 
++}
++
++// Counts the stall behind a timed-out command. Commands that were already waiting when the last counted one timed out met the
++// same stall and are not counted again. True when the controller has to be given up: after OPD_UFS_DEAD_STALLS stalls, or
++// with no slot left.
++static inline bool opd_ufs_q_count_stall(OpdUfsQueueState *st, uint64_t sent_us, uint64_t now_us) {
++    if (st->total_stalls == 0u || sent_us > st->last_stall_us) {
++        st->total_stalls++;
++        st->last_stall_us = now_us;
++    }
++    return st->total_stalls >= OPD_UFS_DEAD_STALLS || !opd_ufs_q_can_alloc(st, false);
++}
++
++// Slots whose command the device has finished but whose owner has not read the answer yet.
++static inline uint32_t opd_ufs_q_answered(const OpdUfsQueueState *st, uint32_t hw_dbr) {
++    return st->alloc_mask & (st->done_mask | (st->in_flight_mask & ~hw_dbr));
++}
++
 +static inline const char *opd_ufs_op_name(uint8_t op) {
 +    return op == OPD_UFS_OP_WRITE ? "write" : (op == OPD_UFS_OP_SYNC ? "sync" : "read");
 +}
@@ -600,6 +756,7 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +    case OPD_UFS_END_DEAD:      return "dead";
 +    case OPD_UFS_END_NOT_READY: return "not-ready";
 +    case OPD_UFS_END_REFUSED:   return "refused";
++    case OPD_UFS_END_CACHE_LOST: return "cache-lost";
 +    case OPD_UFS_END_NO_SLOT:   return "no-slot";
 +    case OPD_UFS_END_TIMEOUT:   return "timeout";
 +    case OPD_UFS_END_OCS:       return "ocs";
@@ -608,12 +765,13 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +}
 +
 +// Sorts a completed SCSI command from its OCS and Response UPIU. The time in `r` is left alone. The UPIU says nothing when
-+// the controller reports an error. Sense data (fixed format) starts at byte 34, after its length.
++// the controller reports an error. Without a Response UPIU nothing confirms the command, so it failed. Sense data (fixed
++// format) starts at byte 34, after its length.
 +static inline void opd_ufs_classify(uint8_t ocs, const uint8_t resp[64], OpdUfsResult *r) {
 +    r->end = OPD_UFS_END_OK;
 +    r->ocs = ocs;
 +    r->trans = r->response = r->scsi = 0u;
-+    r->sense_key = r->asc = r->ascq = 0u;
++    r->sense_key = r->asc = r->ascq = r->deferred = 0u;
 +    if (ocs != 0u) {
 +        r->end = OPD_UFS_END_OCS;
 +        return;
@@ -621,23 +779,66 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +    r->trans = resp[0];
 +    r->response = resp[6];
 +    r->scsi = resp[7];
-+    if (r->response == 0u && r->scsi == 0u) {
++    if (r->trans == OPD_UFS_UPIU_RESPONSE && r->response == 0u && r->scsi == 0u) {
 +        return;
 +    }
 +    r->end = OPD_UFS_END_STATUS;
-+    if (r->scsi == OPD_UFS_SCSI_CHECK && (((uint32_t)resp[32] << 8) | resp[33]) >= 14u &&
++    if (r->trans == OPD_UFS_UPIU_RESPONSE && r->scsi == OPD_UFS_SCSI_CHECK && (((uint32_t)resp[32] << 8) | resp[33]) >= 14u &&
 +        (resp[34] & 0x7eu) == 0x70u) {
 +        r->sense_key = resp[36] & 0x0fu;
 +        r->asc = resp[46];
 +        r->ascq = resp[47];
++        r->deferred = resp[34] & 1u;
 +    }
-+}
-+
+ }
+ 
 +// The device did not take the command, so sending it again cannot repeat or reorder anything. Every other failure is final:
 +// a UNIT ATTENTION may mean that a reset dropped cached writes, and a timed-out command may still run in the device.
 +static inline bool opd_ufs_is_busy(const OpdUfsResult *r) {
 +    return r->end == OPD_UFS_END_STATUS && r->trans == OPD_UFS_UPIU_RESPONSE && r->response == 0u &&
 +           (r->scsi == OPD_UFS_SCSI_BUSY || r->scsi == OPD_UFS_SCSI_TSF);
++}
++
++// Whether this answer means that writes the device had already accepted may be gone. Data, the system volume and the ESP share
++// the cache of LUN 0. A UNIT ATTENTION (such as a reset) or a deferred error goes to whichever command comes next, once. A
++// SYNC that the device took and failed leaves the cache in doubt for every writer.
++static inline bool opd_ufs_loses_cache(uint8_t lun, uint8_t opcode, const OpdUfsResult *r) {
++    if (lun != 0u) return false;
++    if (r->end == OPD_UFS_END_STATUS && (r->sense_key == OPD_UFS_SENSE_UA || r->deferred != 0u)) return true;
++    return opcode == OPD_UFS_SCSI_SYNC10 && r->end >= OPD_UFS_END_TIMEOUT && !opd_ufs_is_busy(r);
++}
++
++static inline uint32_t opd_ufs_fail_ring(const OpdUfsFailure *f) {
++    if (f->op != OPD_UFS_OP_READ) return OPD_UFS_RING_WRITE;
++    return f->tries != 0u ? OPD_UFS_RING_READ : OPD_UFS_RING_READ_UNSENT;
++}
++
++// The caller serializes the calls for these two.
++static inline void opd_ufs_fail_add(OpdUfsFailRing rings[OPD_UFS_RINGS], const OpdUfsFailure *f) {
++    OpdUfsFailRing *q = &rings[opd_ufs_fail_ring(f)];
++    q->e[q->count % OPD_UFS_FAILURES] = *f;
++    q->count++;
++}
++
++// The newest failure, or with `owner` the newest one of that thread since `since`. Without `owner`, a read that was never
++// sent counts only when there is nothing else.
++static inline bool opd_ufs_fail_find(const OpdUfsFailRing rings[OPD_UFS_RINGS], const void *owner, uint64_t since,
++                                     OpdUfsFailure *out) {
++    const OpdUfsFailure *best = 0;
++    uint32_t k, i;
++    for (k = 0u; k < OPD_UFS_RINGS; ++k) {
++        const OpdUfsFailRing *q = &rings[k];
++        if (owner == 0 && k == OPD_UFS_RING_READ_UNSENT && best != 0) break;
++        for (i = 1u; i <= OPD_UFS_FAILURES && i <= q->count; ++i) {
++            const OpdUfsFailure *f = &q->e[(q->count - i) % OPD_UFS_FAILURES];
++            if (owner != 0 && (f->owner != owner || f->when < since)) continue;
++            if (best == 0 || f->when > best->when) best = f;
++            break;
++        }
++    }
++    if (best == 0) return false;
++    *out = *best;
++    return true;
 +}
 +
 +// The pause in ms before the command is sent again, or 0 when `r` is final. `used` counts the repeats of this command.
@@ -659,7 +860,7 @@ diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
 +// Takes one pending test answer and fills it in as a BUSY from the device.
 +static inline bool opd_ufs_inject_take(OpdUfsIoStats *st, OpdUfsResult *r) {
 +    static const OpdUfsResult kBusy = {
-+        OPD_UFS_END_STATUS, 0u, OPD_UFS_UPIU_RESPONSE, 0u, OPD_UFS_SCSI_BUSY, 0u, 0u, 0u, 0u
++        OPD_UFS_END_STATUS, 0u, OPD_UFS_UPIU_RESPONSE, 0u, OPD_UFS_SCSI_BUSY, 0u, 0u, 0u, 0u, 0u
 +    };
 +    uint32_t v = __atomic_load_n(&st->inject_pending, __ATOMIC_ACQUIRE);
 +    while (v != 0u) {

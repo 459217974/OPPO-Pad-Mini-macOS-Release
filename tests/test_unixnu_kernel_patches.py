@@ -172,8 +172,12 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             "0047-opd2515-ufs-write-faults.patch": [
                 "opd_ufs_retry_next",
                 "opd_ufs_q_can_alloc",
+                "OPD_UFS_READ_TIMEOUT_US",
                 "OPD_UFS_WRITE_TIMEOUT_US",
                 "OPD_UFS_SYNC_TIMEOUT_US",
+                "opd_ufs_q_count_stall",
+                "ufs_note_cache_loss",
+                "ufs_wait_answers",
                 "sm8845_ufs_failure_text",
                 "sm8845_ufs_get_io_stats",
                 "sm8845_ufs_inject_busy",
@@ -298,6 +302,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             '    bool sync() { return native_ufs_store_sync(); }\n  };\n',
             '      if (!ok) {\n        __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
             '    if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n',
+            '  *waited += mach_absolute_time() - t0;\n',
+            '      IOLockLock(disk->bitLock);\n      const bool ok = disk->overlay.commitRun(store, index, count);\n',
         ):
             self.assertIn(anchor, rb, "NativeRamBlock.cpp missing a write-latch anchor of build-opd2515-drivers.py")
         self.assertNotIn("IOMallocZero(4096)", rb, "Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp")

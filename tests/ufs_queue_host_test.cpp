@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "../board/opd2515/package/Opd2515RamLatch.h"
 #include "../board/opd2515/package/Opd2515UfsQueue.h"
@@ -336,6 +337,8 @@ void testAnswersAndRetry() {
     assert(answer(0, 0, 0).end == OPD_UFS_END_OK);
     assert(answer(5, 0, 8).end == OPD_UFS_END_OCS && answer(5, 0, 8).scsi == 0); // the UPIU is not valid then
     assert(answer(0, 1, 0).end == OPD_UFS_END_STATUS);
+    // Nothing from the device: the cleared response area, or another kind of UPIU
+    assert(answer(0, 0, 0, 0).end == OPD_UFS_END_STATUS && answer(0, 0, 0, 0x20).end == OPD_UFS_END_STATUS);
 
     // CHECK CONDITION with fixed-format sense: UNIT ATTENTION, power on or reset
     uint8_t resp[64] = {};
@@ -403,6 +406,101 @@ void testInjectedBusyCannotFail() {
     assert(opd_ufs_inject_set(&st, 1) && opd_ufs_inject_set(&st, 0) && !opd_ufs_inject_take(&st, &r));
 }
 
+OpdUfsResult sense(uint8_t code, uint8_t key) {
+    uint8_t resp[64] = {};
+    resp[0] = OPD_UFS_UPIU_RESPONSE;
+    resp[7] = OPD_UFS_SCSI_CHECK;
+    resp[33] = 18;
+    resp[34] = code;
+    resp[36] = key;
+    OpdUfsResult r = {};
+    opd_ufs_classify(0, resp, &r);
+    return r;
+}
+
+void testLostCachedWrites() {
+    const uint8_t kRead = 0x88, kWrite = 0x8a;
+    const OpdUfsResult ua = sense(0x70, 6), late = sense(0x71, 3), medium = sense(0x70, 3), busy = answer(0, 0, 8);
+    assert(late.deferred == 1 && medium.deferred == 0);
+    for (uint8_t op : {kRead, kWrite, (uint8_t)OPD_UFS_SCSI_SYNC10}) {
+        assert(opd_ufs_loses_cache(0, op, &ua) && opd_ufs_loses_cache(0, op, &late));
+        assert(!opd_ufs_loses_cache(4, op, &ua)); // another LUN
+        const OpdUfsResult ok = answer(0, 0, 0);
+        assert(!opd_ufs_loses_cache(0, op, &ok) && !opd_ufs_loses_cache(0, op, &busy));
+        assert(opd_ufs_loses_cache(0, op, &medium) == (op == OPD_UFS_SCSI_SYNC10));
+    }
+    OpdUfsResult r = answer(5, 0, 0);
+    assert(opd_ufs_loses_cache(0, OPD_UFS_SCSI_SYNC10, &r) && !opd_ufs_loses_cache(0, kRead, &r));
+    r.end = OPD_UFS_END_TIMEOUT;
+    assert(opd_ufs_loses_cache(0, OPD_UFS_SCSI_SYNC10, &r) && !opd_ufs_loses_cache(0, kRead, &r));
+    r.end = OPD_UFS_END_REFUSED; // never sent
+    assert(!opd_ufs_loses_cache(0, OPD_UFS_SCSI_SYNC10, &r));
+
+    // A read that the device answered before the SYNC keeps its slot until its answer was looked at.
+    OpdUfsQueueState q = {};
+    opd_ufs_q_init(&q, 4);
+    uint32_t a = 0, b = 0, c = 0;
+    assert(opd_ufs_q_alloc_slot(&q, &a) && opd_ufs_q_alloc_slot(&q, &b) && opd_ufs_q_alloc_slot(&q, &c));
+    assert(opd_ufs_q_mark_inflight(&q, a) && opd_ufs_q_mark_inflight(&q, b)); // c is not sent yet
+    assert(opd_ufs_q_answered(&q, 3u) == 0u && opd_ufs_q_answered(&q, 2u) == 1u);
+    (void)opd_ufs_q_reap_hw_dbr(&q, 2u, true);
+    assert(opd_ufs_q_answered(&q, 2u) == 1u);
+    opd_ufs_q_free_slot(&q, a);
+    assert(opd_ufs_q_answered(&q, 2u) == 0u);
+}
+
+void testStallsAndTimeouts() {
+    static_assert(OPD_UFS_READ_TIMEOUT_US >= OPD_UFS_WRITE_TIMEOUT_US, "a write reads the old page first");
+    static_assert(OPD_UFS_SYNC_TIMEOUT_US >= OPD_UFS_WRITE_TIMEOUT_US, "a SYNC writes out the cache");
+    OpdUfsQueueState q = {};
+    opd_ufs_q_init(&q, 32);
+    // Eight commands caught by one stall count once.
+    for (uint32_t s = 0; s < 8; ++s) {
+        opd_ufs_q_mark_timeout(&q, s);
+        assert(!opd_ufs_q_count_stall(&q, 1000u + s, 31000u + s));
+    }
+    assert(q.total_stalls == 1 && q.total_timeouts == 8);
+    // Commands sent after that time out in new stalls; the fourth one ends it.
+    for (uint32_t n = 2; n <= OPD_UFS_DEAD_STALLS; ++n) {
+        opd_ufs_q_mark_timeout(&q, 6u + n);
+        assert(opd_ufs_q_count_stall(&q, 40000u * n, 40000u * n + 30000u) == (n == OPD_UFS_DEAD_STALLS));
+    }
+    // One stall that takes every slot ends it too.
+    opd_ufs_q_init(&q, 2);
+    assert(q.total_stalls == 0 && q.last_stall_us == 0);
+    opd_ufs_q_mark_timeout(&q, 0);
+    assert(!opd_ufs_q_count_stall(&q, 1, 100));
+    opd_ufs_q_mark_timeout(&q, 1);
+    assert(opd_ufs_q_count_stall(&q, 2, 101));
+}
+
+void testFailureRecordsSurviveOtherFailures() {
+    static OpdUfsFailRing rings[OPD_UFS_RINGS];
+    int me = 0, other = 0;
+    OpdUfsFailure f = {}, got = {};
+    assert(!opd_ufs_fail_find(rings, nullptr, 0, &got) && !opd_ufs_fail_find(rings, &me, 0, &got));
+    uint64_t now = 100;
+    auto add = [&](const void *owner, uint8_t op, uint32_t tries, uint64_t lba) {
+        f.owner = owner;
+        f.op = op;
+        f.tries = tries;
+        f.lba = lba;
+        f.when = ++now;
+        opd_ufs_fail_add(rings, &f);
+    };
+    add(&me, OPD_UFS_OP_WRITE, 1, 77);
+    for (int i = 0; i < 200; ++i) add(&other, OPD_UFS_OP_READ, i & 1, 5);
+    assert(opd_ufs_fail_find(rings, &me, 101, &got) && got.lba == 77 && got.op == OPD_UFS_OP_WRITE);
+    assert(!opd_ufs_fail_find(rings, &me, 102, &got)); // older than the request
+    // The old page of a partial write, then reads refused after the controller was given up
+    add(&me, OPD_UFS_OP_READ, 1, 78);
+    for (int i = 0; i < 200; ++i) add(&other, OPD_UFS_OP_READ, 0, 6);
+    assert(opd_ufs_fail_find(rings, &me, 101, &got) && got.lba == 78);
+    assert(opd_ufs_fail_find(rings, nullptr, 0, &got) && got.lba == 78); // what the device failed, not what followed
+    add(&me, OPD_UFS_OP_SYNC, 0, 79);
+    assert(opd_ufs_fail_find(rings, &me, 101, &got) && got.lba == 79);
+}
+
 void testSlotOutOfServiceEndsTheWait() {
     OpdUfsQueueState q = {};
     opd_ufs_q_init(&q, 2);
@@ -460,9 +558,12 @@ int main() {
     testQd1FallbackAndDescriptors();
     testAnswersAndRetry();
     testInjectedBusyCannotFail();
+    testLostCachedWrites();
+    testStallsAndTimeouts();
+    testFailureRecordsSurviveOtherFailures();
     testSlotOutOfServiceEndsTheWait();
     testStatisticsAndLogLimit();
     testWriteLatch();
-    std::printf("PASS: ufs_queue_host_test (9/9 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost slots, statistics, write latch + ASan/UBSan)\n");
+    std::printf("PASS: ufs_queue_host_test (12/12 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost cached writes, stalls, failure records, lost slots, statistics, write latch + ASan/UBSan)\n");
     return 0;
 }
