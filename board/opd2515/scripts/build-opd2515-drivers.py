@@ -424,6 +424,8 @@ nld_patches = [
         'extern bool opd2515_dpu_flushed(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
+        'extern uint32_t opd2515_dpu_get_panel_fps(void);\n'
+        'extern uint32_t opd2515_dpu_fps_epoch(void);\n'
         'extern int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);\n'
         'extern void opd2515_dpu_vblank_arm(bool enable);\n'
         'extern bool opd2515_dpu_vblank_teardown(void);\n'
@@ -1198,7 +1200,30 @@ nld_patches = [
         '        if(now>=due)return false;\n'
         '        if(!idlePaceArmed){idlePaceArmed=true;idlePaceTimer->wakeAtTime(due);}\n'
         '        return true;\n'
+        '    }\n'
+        '    // Flushes clear on the panel pulse. Its period is longer than vsyncInterval while automatic refresh keeps the panel\n'
+        '    // below the chosen mode, and its phase is unknown after every switch.\n'
+        '    uint32_t panelEpoch=0;\n'
+        '    uint64_t panelInterval() {\n'
+        '        if(dpout)return vsyncInterval;\n'
+        '        const uint32_t epoch=opd2515_dpu_fps_epoch(),hz=opd2515_dpu_get_panel_fps();\n'
+        '        if(epoch!=panelEpoch){panelEpoch=epoch;vsyncPllAnchor=0;periodEst.spanCount=0;lastConfirmedLatchAbs=0;}\n'
+        '        if(!vsyncInterval || !hz || hz>=vsyncHz)return vsyncInterval;\n'
+        '        uint64_t period=0;nanoseconds_to_absolutetime(1000000000ull/hz,&period);return period;\n'
+        '    }\n'
+        '    // Every pulse of the panel falls on the vsync grid, so its phase can steer the vsync timer.\n'
+        '    bool panelOnVsyncGrid() const {\n'
+        '        const uint32_t hz=dpout?vsyncHz:opd2515_dpu_get_panel_fps();\n'
+        '        return hz && vsyncHz%hz==0;\n'
         '    }',
+    ),
+    (
+        '        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};',
+        '        const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,panelInterval(),latchLeadAbs,latchPollAbs};',
+    ),
+    (
+        '        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&',
+        '        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor && panelOnVsyncGrid() &&',
     ),
     (
         '        if(presentNotDue(next))return;',

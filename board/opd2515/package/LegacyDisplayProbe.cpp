@@ -282,6 +282,7 @@ extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 veri
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
 extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (native 120Hz always, product default); 24..90=experiment-only pacing
 extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range
+extern "C" void opd2515_dpu_refresh_note_frame(uint64_t nowAbs);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" volatile uint64_t opd2515_ui_hid_abs;
 extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
@@ -321,6 +322,7 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         if (!opd2515_buttons_is_screen_off()) {
             const uint64_t nowAbs = mach_absolute_time();
             __atomic_store_n(&opd2515_ui_swap_abs, nowAbs, __ATOMIC_RELEASE);
+            opd2515_dpu_refresh_note_frame(nowAbs);
             // Only mark fast-swap / suppress PSCI C4 on sustained high-cadence swaps (>= ~55 Hz, e.g. scrolling/120Hz bench),
             // so low-rate background animations (4-30 Hz Electron/cursor) never mask all 8 cores' C4 residency.
             static uint64_t sPrevSwapAbs = 0ULL;

@@ -23,11 +23,13 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
+#include "Opd2515RefreshPolicy.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
 #include "Opd2515Dp.h"
@@ -57,6 +59,17 @@ bool     opd2515_dpu_flushed(void);
 void     opd2515_dpu_direct_undo(void);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
+uint32_t opd2515_dpu_get_panel_fps(void);
+uint32_t opd2515_dpu_fps_epoch(void);
+void     opd2515_dpu_refresh_activity(void);
+void     opd2515_dpu_refresh_note_frame(uint64_t nowAbs);
+uint32_t opd2515_dpu_auto_refresh_get(void);
+bool     opd2515_dpu_auto_refresh_set(uint32_t mode);
+uint32_t opd2515_dpu_auto_refresh_get_idle_ms(void);
+bool     opd2515_dpu_auto_refresh_set_idle_ms(uint32_t ms);
+void     opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap);
+extern volatile uint64_t opd2515_ui_touch_abs;
+extern volatile uint64_t opd2515_ui_hid_abs;
 int      opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void     opd2515_dpu_vblank_arm(bool enable);
 bool     opd2515_dpu_vblank_teardown(void);
@@ -268,7 +281,9 @@ static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
 static volatile uint64_t gManualUntil = 0;
 static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gFpsTarget = 120u;
-static volatile uint32_t gFpsCur    = 120u;
+static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
+static volatile uint32_t gFpsCur    = 120u;   // what the panel runs at; lower than selected only through automatic refresh
+static volatile uint32_t gFpsEpoch  = 0u;     // counts command batches: the phase of the frame pulse changes with each
 static volatile uint32_t gUlpsEnable = 1u;
 static volatile uint32_t gUlpsActive = 0u;
 static volatile uint32_t gUlpsEnterCnt = 0u;
@@ -735,34 +750,256 @@ bool dsi0ExitUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
     return ok;
 }
 
+struct RefreshStats {
+    uint32_t drops, raises, observed;
+    uint32_t dropFails, raiseFails, verifyFails, dmaFails;
+    uint32_t noGap;     // no end of a frame transfer was seen: a drop is skipped, any other switch is sent anyway
+    uint32_t overruns;  // the next frame transfer had started when the last command finished
+    uint32_t waitUs, batchUs, maxBatchUs;
+    uint32_t gapUs, minGapUs;
+    uint32_t raiseUs, maxRaiseUs; // from the input or frame to the last command
+    uint32_t lastGap;   // opd2515_refresh::Gap
+};
+
+static opd2515_refresh::Policy gRefresh;             // guarded by gDsiLock
+static RefreshStats gRefreshStats;                   // written under gDsiLock
+static thread_call_t gRefreshCall = nullptr;
+static volatile uint32_t gRefreshMode = opd2515_refresh::kModeOff; // copy of gRefresh.mode for the frame path
+static volatile uint32_t gRefreshLow  = 0u;          // the panel is below the selected rate: activity must raise it
+static volatile uint64_t gRefreshFramesNs = 0u;
+static volatile uint64_t gRefreshHoldNs   = 0u;
+static struct { uint32_t stage, frame; uint64_t atNs, startNs; } gRefreshVerify; // guarded by gDsiLock
+
+uint64_t absToNs(uint64_t abs) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns;
+}
+uint64_t nowNs() { return absToNs(mach_absolute_time()); }
+
+struct DsiStreamIo {
+    volatile uint8_t *dsi;
+    uint64_t nowUs() { return nowNs() / 1000ULL; }
+    bool busy() { return (mmioRd32(dsi, kDsiStatus0) & (1u << 2)) != 0u; } // CMD_MODE_MDP_BUSY
+    void pause(uint32_t us) { IODelay(us); }
+};
+
+enum class FpsSend : uint8_t {
+    AtGap,     // wait for the end of a frame transfer; send even when none is seen
+    OnlyAtGap, // the same, but send nothing when none is seen
+    Now,       // the panel shows no picture
+};
+
+void setPanelHzLocked(uint32_t hz) {
+    __atomic_store_n(&gFpsCur, hz, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRefreshLow, hz != __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE) ? 1u : 0u, __ATOMIC_SEQ_CST);
+}
+
+// Caller holds gDsiLock. gFpsCur changes only when the whole batch was sent. DMA completion is no answer from the panel;
+// automatic refresh reads the rate back from the frame counter afterwards.
+enum class FpsSent : uint8_t { Ok, Failed, NoGap };
+__attribute__((noinline))
+FpsSent sendFpsBatchLocked(uint32_t hz, FpsSend how) {
+    using namespace opd2515_refresh;
+    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
+    IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
+    FpsSent result = FpsSent::Failed;
+    if (dsiMap && pktMap && opd2515_disp::buildFpsSwitchBatch(hz, &gFpsBatch)) {
+        DsiStreamIo io{dsi};
+        Gap gap = Gap::Edge;
+        if (how != FpsSend::Now) {
+            gap = waitFrameGap(io, kGapTimeoutUs, &gRefreshStats.waitUs);
+            gRefreshStats.lastGap = static_cast<uint32_t>(gap);
+            if (gap != Gap::Edge) gRefreshStats.noGap++;
+        }
+        if (gap != Gap::Edge && how == FpsSend::OnlyAtGap) {
+            result = FpsSent::NoGap;
+        } else {
+            const uint64_t t0 = io.nowUs();
+            bool ok = true;
+            for (uint32_t i = 0; ok && i < gFpsBatch.count; ++i) {
+                const auto &c = gFpsBatch.cmds[i];
+                ok = dsi0SendDma(dsi, pkt, c.words, c.nWords, c.byteLen, "FPS_DCS", true);
+            }
+            const uint32_t us = static_cast<uint32_t>(io.nowUs() - t0);
+            gRefreshStats.batchUs = us;
+            if (us > gRefreshStats.maxBatchUs) gRefreshStats.maxBatchUs = us;
+            if (how != FpsSend::Now && gap == Gap::Edge && io.busy()) gRefreshStats.overruns++;
+            __atomic_fetch_add(&gFpsEpoch, 1u, __ATOMIC_ACQ_REL);
+            if (ok) setPanelHzLocked(hz);
+            else gRefreshStats.dmaFails++;
+            result = ok ? FpsSent::Ok : FpsSent::Failed;
+        }
+    }
+    if (pktMap) pktMap->release();
+    if (dsiMap) dsiMap->release();
+    return result;
+}
+
+void kickRefresh() {
+    if (gRefreshCall) (void)thread_call_enter(gRefreshCall);
+}
+
+opd2515_refresh::Inputs refreshInputs() {
+    opd2515_refresh::Inputs in = {};
+    in.inputNs = absToNs(opd2515_refresh::latest(__atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE),
+                                                 __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE)));
+    in.framesNs   = __atomic_load_n(&gRefreshFramesNs, __ATOMIC_ACQUIRE);
+    in.holdNs     = __atomic_load_n(&gRefreshHoldNs, __ATOMIC_ACQUIRE);
+    in.selectedHz = __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE);
+    in.panelHz    = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    in.screenOff  = opd2515_buttons_is_screen_off() != 0 || !gDir.live; // without direct scanout the frame counter is not mapped
+    in.nowNs      = nowNs();
+    return in;
+}
+
+void startRefreshVerifyLocked() {
+    gRefreshVerify.stage = 1u;
+    gRefreshVerify.atNs = nowNs() + opd2515_refresh::kVerifySettleNs;
+}
+
+// The frame counter follows the panel's own pulse, so it shows whether the panel took the switch.
+void stepRefreshVerifyLocked() {
+    using namespace opd2515_refresh;
+    if (!gRefreshVerify.stage || nowNs() < gRefreshVerify.atNs) return;
+    if (!gDir.live || !gDir.mdss) { gRefreshVerify.stage = 0u; return; }
+    const uint32_t frame = mmioRd32(gDir.mdss, kIntf1Frame);
+    const uint64_t now = nowNs();
+    if (gRefreshVerify.stage == 1u) {
+        gRefreshVerify = {2u, frame, now + kVerifyWindowNs, now};
+        return;
+    }
+    gRefreshVerify.stage = 0u;
+    const uint32_t panel = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    const uint32_t seen = measuredMode(frame - gRefreshVerify.frame, now - gRefreshVerify.startNs);
+    if (seen == panel) {
+        gRefresh.failures = 0u;
+        return;
+    }
+    gRefreshStats.verifyFails++;
+    sm8845_usbcon_printf("[dpu] auto refresh: panel runs at %u Hz instead of %u Hz\r\n", seen, panel);
+    if (panel < __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE)) noteDropFailure(gRefresh, now);
+    else noteRaiseFailure(gRefresh, now);
+    // An unknown rate counts as the low one, so the selected rate is sent again, until the failures have stopped the feature.
+    setPanelHzLocked(seen ? seen : (gRefresh.halted && panel != kLowHz ? panel : kLowHz));
+}
+
+__attribute__((noinline))
+void dropRefreshLocked() {
+    using namespace opd2515_refresh;
+    if (gRefresh.mode == kModeObserve) {
+        volatile uint8_t *dsi = nullptr;
+        if (IOMemoryMap *map = mapMmio(kDsi0Phys, kDsi0Size, &dsi)) {
+            DsiStreamIo io{dsi};
+            const Gap gap = waitFrameGap(io, kGapTimeoutUs, &gRefreshStats.waitUs);
+            gRefreshStats.lastGap = static_cast<uint32_t>(gap);
+            if (gap == Gap::Edge) {
+                const uint32_t us = measureGapUs(io, kGapTimeoutUs);
+                gRefreshStats.gapUs = us;
+                if (us && (!gRefreshStats.minGapUs || us < gRefreshStats.minGapUs)) gRefreshStats.minGapUs = us;
+            } else {
+                gRefreshStats.noGap++;
+            }
+            map->release();
+        }
+        gRefreshStats.observed++;
+        gRefresh.dropNotBeforeNs = nowNs() + kDropRetryNs;
+        return;
+    }
+    const FpsSent sent = sendFpsBatchLocked(kLowHz, FpsSend::OnlyAtGap);
+    if (sent == FpsSent::Ok) {
+        gRefreshStats.drops++;
+        startRefreshVerifyLocked();
+        return;
+    }
+    gRefreshStats.dropFails++;
+    noteDropFailure(gRefresh, nowNs());
+    // Part of the batch may have reached the panel: treat it as switched, so the selected rate is sent again.
+    if (sent == FpsSent::Failed) setPanelHzLocked(kLowHz);
+}
+
+__attribute__((noinline))
+void raiseRefreshLocked(const opd2515_refresh::Inputs &in) {
+    using namespace opd2515_refresh;
+    if (sendFpsBatchLocked(in.selectedHz, FpsSend::AtGap) != FpsSent::Ok) {
+        gRefreshStats.raiseFails++;
+        noteRaiseFailure(gRefresh, nowNs());
+        return;
+    }
+    gRefreshStats.raises++;
+    const uint64_t event = latest(in.inputNs, in.framesNs), now = nowNs();
+    if (within(event, now, gRefresh.idleNs) && now > event) {
+        const uint32_t us = static_cast<uint32_t>((now - event) / 1000ULL);
+        gRefreshStats.raiseUs = us;
+        if (us > gRefreshStats.maxRaiseUs) gRefreshStats.maxRaiseUs = us;
+    }
+    startRefreshVerifyLocked();
+}
+
+void refreshWork(thread_call_param_t, thread_call_param_t) {
+    using namespace opd2515_refresh;
+    if (!gDsiLock) return;
+    uint64_t wakeNs = 0;
+    IOLockLock(gDsiLock);
+    // While the panel sleeps nothing is sent; its wake sets the selected rate before the picture appears and calls back here.
+    const bool awake = !gPanelAsleep;
+    if (!awake) {
+        gRefreshVerify.stage = 0u;
+    } else {
+        stepRefreshVerifyLocked();
+        const Inputs in = refreshInputs();
+        Decision d = decide(gRefresh, in);
+        if (d.action == Action::Drop) dropRefreshLocked();
+        else if (d.action == Action::Raise) raiseRefreshLocked(in);
+        // Input that arrived before gRefreshLow was set could not call back; it is seen here.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        d = decide(gRefresh, refreshInputs());
+        wakeNs = d.action == Action::None ? d.wakeNs : nowNs();
+        if (gRefreshVerify.stage && (!wakeNs || gRefreshVerify.atNs < wakeNs)) wakeNs = gRefreshVerify.atNs;
+    }
+    IOLockUnlock(gDsiLock);
+    if (wakeNs) {
+        uint64_t abs = 0;
+        nanoseconds_to_absolutetime(wakeNs, &abs);
+        (void)thread_call_enter_delayed(gRefreshCall, abs);
+    }
+    // Arming the timer replaces an immediate call that activity made meanwhile.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (awake && __atomic_load_n(&gRefreshLow, __ATOMIC_ACQUIRE)) {
+        const Inputs in = refreshInputs();
+        if (within(latest(in.inputNs, in.framesNs), in.nowNs, 20u * kMs) && in.nowNs >= gRefresh.raiseNotBeforeNs) kickRefresh();
+    }
+}
+
 bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
     if (!opd2515_disp::findModeByHz(hz)) {
         sm8845_usbcon_printf("[dpu] fps: unsupported %u Hz (valid: 60 90 120 144)\r\n", hz);
         return false;
     }
     if (gDsiLock) IOLockLock(gDsiLock);
+    const uint32_t before = __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gFpsSelected, hz, __ATOMIC_RELEASE);
+    gRefreshVerify.stage = 0u;
     if (gPanelAsleep) {
+        // Waking the panel sends the selected rate.
+        setPanelHzLocked(__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE));
         if (gDsiLock) IOLockUnlock(gDsiLock);
-        return false;
+        sm8845_usbcon_printf("[dpu] fps=%u Hz at the next panel wake\r\n", hz);
+        return true;
     }
-    bool ok = false;
-    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
-    IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
-    IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
-    if (dsiMap && pktMap && opd2515_disp::buildFpsSwitchBatch(hz, &gFpsBatch)) {
-        ok = true;
-        for (uint32_t i = 0; i < gFpsBatch.count; ++i) {
-            const auto &c = gFpsBatch.cmds[i];
-            if (!dsi0SendDma(dsi, pkt, c.words, c.nWords, c.byteLen, "FPS_DCS", true)) {
-                ok = false;
-                break;
-            }
+    bool ok = true;
+    if (__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) != hz || measureIntf) {
+        ok = sendFpsBatchLocked(hz, FpsSend::AtGap) == FpsSent::Ok;
+        if (!ok) {
+            // Part of the batch may have reached the panel: put the rate that macOS still uses back.
+            __atomic_store_n(&gFpsSelected, before, __ATOMIC_RELEASE);
+            (void)sendFpsBatchLocked(before, FpsSend::AtGap);
         }
     }
-    if (pktMap) pktMap->release();
-    if (dsiMap) dsiMap->release();
-    if (ok) __atomic_store_n(&gFpsCur, hz, __ATOMIC_RELEASE);
+    setPanelHzLocked(__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE));
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    kickRefresh();
 
     if (ok && measureIntf) {
         volatile uint8_t *mdss = gDir.mdss;
@@ -931,6 +1168,10 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         uint32_t dOn[1]  = { 0x80050029u }; // DCS Display On (0x29)
         recordDcs(dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)"), 1u, "sleepOut");
         IOSleep(120);
+        // The picture is still off, so a panel that went to sleep at 60 Hz, or whose mode changed meanwhile, switches unseen.
+        // On failure the automatic refresh worker sends the rate again.
+        if (__atomic_load_n(&gRefreshLow, __ATOMIC_ACQUIRE))
+            (void)sendFpsBatchLocked(__atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE), FpsSend::Now);
         recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
         int32_t pct = opd2515_backlight_wake(__atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED));
@@ -961,6 +1202,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (!sleepIn) kickRefresh();
     return complete;
 }
 
@@ -1056,6 +1298,15 @@ bool parseU32DecOrHex(const char *s, uint32_t &out) {
     return true;
 }
 
+__attribute__((noinline))
+void printRefreshStatus() {
+    char text[320];
+    opd2515_dpu_auto_refresh_format(text, sizeof(text));
+    sm8845_usbcon_printf("\r\n[dpu] auto refresh: ");
+    sm8845_usbcon_printf("%s", text);
+    sm8845_usbcon_printf("\r\n");
+}
+
 int opd2515DpuUsbconCmd(const char *line) {
     if (strncmp(line, "dpu", 3) != 0 || (line[3] != '\0' && line[3] != ' ')) return 0;
     const char *arg = line + 3;
@@ -1075,6 +1326,7 @@ int opd2515DpuUsbconCmd(const char *line) {
         sm8845_usbcon_printf(
             "  dpu hbm <3516..4094> - set BOE XN254 HBM brightness (0xdbe..0xffe)\r\n"
             "  dpu fps [60|90|120|144] - query or switch BOE XN254 hardware refresh rate\r\n"
+            "  dpu autofps [off|on|observe] - 60 Hz while the picture is still; status\r\n"
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
             "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n");
         return 1;
@@ -1123,8 +1375,18 @@ int opd2515DpuUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "fps") == 0) {
-        sm8845_usbcon_printf("\r\n[dpu] fps=%u Hz (valid: 60 90 120 144)\r\n",
-                             __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE));
+        sm8845_usbcon_printf("\r\n[dpu] fps=%u Hz selected=%u Hz (valid: 60 90 120 144)\r\n",
+                             __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(arg, "autofps", 7) == 0 && (arg[7] == '\0' || arg[7] == ' ')) {
+        const char *v = arg + 7;
+        while (*v == ' ') ++v;
+        if (strcmp(v, "off") == 0) (void)opd2515_dpu_auto_refresh_set(opd2515_refresh::kModeOff);
+        else if (strcmp(v, "on") == 0) (void)opd2515_dpu_auto_refresh_set(opd2515_refresh::kModeOn);
+        else if (strcmp(v, "observe") == 0) (void)opd2515_dpu_auto_refresh_set(opd2515_refresh::kModeObserve);
+        printRefreshStatus();
         return 1;
     }
     if (strncmp(arg, "fps ", 4) == 0) {
@@ -1482,6 +1744,7 @@ static void applyBacklight(int requested) {
     const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
     __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
     __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
+    __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
 }
 
@@ -1533,15 +1796,85 @@ void opd2515_dpu_set_panel_sleep(int sleep) {
     runDsiPanelSleep(sleep != 0, 0); // LPM stress test, outside the button state machine
 }
 
+// Sets the rate macOS uses. True when the panel runs at it, or will after its wake; false leaves the previous rate in place.
 bool opd2515_dpu_set_fps(uint32_t hz) {
     if (!opd2515_disp::findModeByHz(hz)) return false;
-    if (__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) == hz) return true;
+    if (__atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE) == hz) return true;
     return runDsiFpsSwitch(hz, false);
 }
 
+// The rate of the macOS display mode. The panel can be below it, see opd2515_dpu_get_panel_fps().
 uint32_t opd2515_dpu_get_fps(void) {
+    uint32_t hz = __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE);
+    return hz ? hz : 120u;
+}
+
+uint32_t opd2515_dpu_get_panel_fps(void) {
     uint32_t hz = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
     return hz ? hz : 120u;
+}
+
+uint32_t opd2515_dpu_fps_epoch(void) { return __atomic_load_n(&gFpsEpoch, __ATOMIC_ACQUIRE); }
+
+// Input has stored its time before this call. Pairs with the fence in refreshWork().
+void opd2515_dpu_refresh_activity(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gRefreshLow, __ATOMIC_ACQUIRE)) kickRefresh();
+}
+
+// Called on the display's work loop for each accepted frame of the built-in panel.
+void opd2515_dpu_refresh_note_frame(uint64_t nowAbs) {
+    static opd2515_refresh::FrameCadence cadence;
+    if (!__atomic_load_n(&gRefreshMode, __ATOMIC_ACQUIRE)) return;
+    const uint64_t now = absToNs(nowAbs);
+    if (!cadence.note(now)) return;
+    __atomic_store_n(&gRefreshFramesNs, now, __ATOMIC_RELEASE);
+    opd2515_dpu_refresh_activity();
+}
+
+uint32_t opd2515_dpu_auto_refresh_get(void) { return __atomic_load_n(&gRefreshMode, __ATOMIC_ACQUIRE); }
+
+bool opd2515_dpu_auto_refresh_set(uint32_t mode) {
+    if (mode > opd2515_refresh::kModeObserve || !gDsiLock || !gRefreshCall) return false;
+    IOLockLock(gDsiLock);
+    gRefresh.mode = mode;
+    gRefresh.failures = 0u;
+    gRefresh.halted = false;
+    gRefresh.dropNotBeforeNs = 0u;
+    gRefresh.raiseNotBeforeNs = 0u;
+    __atomic_store_n(&gRefreshMode, mode, __ATOMIC_RELEASE);
+    IOLockUnlock(gDsiLock);
+    kickRefresh();
+    return true;
+}
+
+uint32_t opd2515_dpu_auto_refresh_get_idle_ms(void) {
+    return static_cast<uint32_t>(gRefresh.idleNs / opd2515_refresh::kMs);
+}
+
+bool opd2515_dpu_auto_refresh_set_idle_ms(uint32_t ms) {
+    if (!opd2515_refresh::validIdleMs(ms) || !gDsiLock) return false;
+    IOLockLock(gDsiLock);
+    gRefresh.idleNs = ms * opd2515_refresh::kMs;
+    IOLockUnlock(gDsiLock);
+    kickRefresh();
+    return true;
+}
+
+// Read without gDsiLock: a panel transition holds it for hundreds of milliseconds.
+__attribute__((noinline))
+void opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap) {
+    static const char *const kGapNames[] = { "edge", "never_busy", "always_busy", "missed" };
+    const RefreshStats &st = gRefreshStats;
+    int n = snprintf(buf, cap, "mode=%u halted=%u selected=%u panel=%u drops=%u raises=%u drop_fail=%u raise_fail=%u "
+                     "verify_fail=%u dma_fail=%u",
+                     gRefresh.mode, gRefresh.halted ? 1u : 0u, opd2515_dpu_get_fps(), opd2515_dpu_get_panel_fps(),
+                     st.drops, st.raises, st.dropFails, st.raiseFails, st.verifyFails, st.dmaFails);
+    if (n < 0 || static_cast<uint32_t>(n) >= cap) return;
+    (void)snprintf(buf + n, cap - static_cast<uint32_t>(n),
+                   " no_gap=%u overrun=%u observed=%u last_gap=%s gap_us=%u min_gap_us=%u batch_us=%u/%u raise_us=%u/%u",
+                   st.noGap, st.overruns, st.observed, kGapNames[st.lastGap & 3u], st.gapUs, st.minGapUs,
+                   st.batchUs, st.maxBatchUs, st.raiseUs, st.maxRaiseUs);
 }
 
 void opd2515_dpu_probe_init(void) {
@@ -1550,7 +1883,12 @@ void opd2515_dpu_probe_init(void) {
     if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
+        __atomic_store_n(&gFpsSelected, bootHz, __ATOMIC_RELEASE);
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);
+    }
+    if (!gRefreshCall) {
+        gRefreshCall = thread_call_allocate_with_options(refreshWork, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+                                                         THREAD_CALL_OPTIONS_ONCE);
     }
     sm8845_usbcon_register_cmd(opd2515DpuUsbconCmd);
     sm8845_usbcon_register_reset_hook(opd2515_dpu_direct_undo);
