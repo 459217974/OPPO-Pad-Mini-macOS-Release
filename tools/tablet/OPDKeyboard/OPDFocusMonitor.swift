@@ -474,7 +474,7 @@ final class OPDFocusMonitor {
 
         if !prev && nowSecure {
             // Even if the keyboard is already visible (or autoPopup is off), immediately enforce
-            // password context so candidates are hidden and Shift one-shot is cleared.
+            // password context so that Shift one-shot is cleared.
             onFocusedElementChanged?(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
@@ -657,12 +657,6 @@ final class OPDFocusMonitor {
             // shifts (and lazy AXManualAccessibility activation) that finalize after mouseDown.
             scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.32, 0.52])
             return
-        }
-
-        // If the user taps outside the keyboard while composing (e.g. blank area inside TextEdit
-        // where the focused AXTextArea hash does not change), immediately clear active composition.
-        if !isLocal && kbd.isVisible && kbd.isComposing {
-            kbd.clearCompositionOnExternalTap()
         }
 
         guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }

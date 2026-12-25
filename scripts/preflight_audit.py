@@ -363,8 +363,8 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
             errs.append(f"{gate_label}: OPDMultiTouchKeyView must use CALayer highlights (wantsUpdateLayer=true, zero per-tap setNeedsDisplay) (RC3)")
         if "isGeometryFlipped = true" in mt_code or "cursorHudImageCache" not in mt_code or "syncOverlayLayers()" not in mt_code:
             errs.append(f"{gate_label}: OPDMultiTouchKeyView gesture overlays must not set isGeometryFlipped and must keep cursorHudImageCache + direct syncOverlayLayers() (K5.4)")
-        if "CTLineDraw(" not in tb_src or "symbolCache" not in tb_src or "textMetricsCache" not in tb_src:
-            errs.append(f"{gate_label}: OPDTopBarView must cache CoreText metrics/lines and tinted SF Symbols (RC3)")
+        if "CTLineDraw(" not in tb_src or "symbolCache" not in tb_src or "ctLineCache" not in tb_src:
+            errs.append(f"{gate_label}: OPDTopBarView must cache CoreText lines and tinted SF Symbols (RC3)")
     tp_p = PKG_DIR / "Opd2515ThermalPower.cpp"
     if tp_p.is_file():
         tp_src = tp_p.read_text()
@@ -1125,7 +1125,6 @@ def gate_c_host_unit_test(
 
     swift_ui_srcs = [
         kbd_dir / "OPDKeyboardEngine.swift",
-        kbd_dir / "OPDKeyboardIPC.swift",
         kbd_dir / "OPDKeyboardHID.swift",
         kbd_dir / "OPDKeyboardLayout.swift",
         kbd_dir / "OPDKeySoundEngine.swift",

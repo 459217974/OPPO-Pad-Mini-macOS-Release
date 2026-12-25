@@ -104,7 +104,6 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         }
         hid.onExternalKeyboardChanged = { [weak self] connected in
             guard let kbd = self?.keyboard else { return }
-            kbd.notifyExternalKeyboardChanged(connected)
             if connected && kbd.silenceOnExternalKeyboard && kbd.isVisible {
                 kbd.hide(animated: true, manual: false)
             }

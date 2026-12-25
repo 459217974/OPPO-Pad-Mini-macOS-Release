@@ -11,7 +11,7 @@
 //   - Modifier 3-state (One-Shot / Double-Tap Lock / Physical Chord) + Chord Slide (e.g. Cmd -> C)
 //     + subtle corner shortcut hints on C/V/X/Z/A/S when Cmd is engaged
 //   - Backspace left-swipe batch word delete (notifies Undo highlight)
-//   - Top bar is strictly external (OPDTopBarView); candidate updates cause 0 keyplane rebuilds!
+//   - Top bar is strictly external (OPDTopBarView)
 //   - WCAG 2.1 >= 4.5:1 palette via OPDKeyboardPalette (3 clear visual weight tiers)
 //   - 100% native SF Symbols — ZERO Emoji characters
 
@@ -84,7 +84,7 @@ final class OPDMultiTouchKeyView: NSView {
     weak var bridge: (any OPDKeyboardHID)?
 
     // Telemetry counters for automated Gate C tests:
-    //   - keyplaneRebuildCount: candidate updates & keypresses MUST cause 0 keyplane rebuilds!
+    //   - keyplaneRebuildCount: keypresses MUST cause 0 keyplane rebuilds!
     //   - fullViewDrawCount: wantsUpdateLayer=true -> 0 full-view NSView draw(_:) backing-store uploads!
     //   - highlightLayerUpdateCount: lightweight CALayer press highlight updates
     private(set) var keyplaneRebuildCount: Int = 0

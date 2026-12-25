@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Real AppKit offscreen render, layout geometry, top-bar decoupling, non-blocking audio,
-// CALayer highlight isolation, and IPC round-trip test.
-// Links directly against production OPDKeyboardEngine, OPDKeyboardIPC, OPDKeyboardLayout,
+// Real AppKit offscreen render, layout geometry, top-bar decoupling, non-blocking audio
+// and CALayer highlight isolation test.
+// Links directly against production OPDKeyboardEngine, OPDKeyboardLayout,
 // OPDKeySoundEngine, OPDTopBarView, and OPDMultiTouchKeyView!
 
 import AppKit
@@ -211,75 +211,44 @@ func runAll() {
     let aCell = keyView.cells.first(where: { $0.spec.id == "a" })!
     check(aCell.frame.width >= 50.0, "Portrait letter 'a' width \(aCell.frame.width) < 50 pt")
 
-    // D5: Candidate bar updates MUST cause 0 keyplane rebuilds!
+    // D5: Top bar changes MUST cause 0 keyplane rebuilds!
     let rebuildsBefore = keyView.keyplaneRebuildCount
-    let snap = OPDCandidateSnapshot(
-        isComposing: true, isAsciiMode: false, preedit: "ni hao", caretIndex: 6,
-        candidates: ["你好", "的", "了", "拟好", "泥嚎", "你号", "尼豪", "霓虹"],
-        highlightedIndex: 0, page: 0, isLastPage: false, generation: 1
-    )
-    topBar.candidateState = snap
+    topBar.highlightUndo = true
     renderSnapshot(
         topBar: topBar, keyView: keyView,
         size: NSSize(width: 668, height: 336),
         isDark: true, isFloating: false,
         backdropColor: .black,
-        outPath: "\(outDir)/portrait-dark-composing.png"
+        outPath: "\(outDir)/portrait-dark-undo.png"
     )
-    let rebuildsAfterCand = keyView.keyplaneRebuildCount
-    check(rebuildsAfterCand == rebuildsBefore, "Candidate update rebuilt keyplane! \(rebuildsBefore) -> \(rebuildsAfterCand)")
+    topBar.highlightUndo = false
+    check(keyView.keyplaneRebuildCount == rebuildsBefore, "Top bar update rebuilt keyplane! \(rebuildsBefore) -> \(keyView.keyplaneRebuildCount)")
 
-    // K5.1: 50-iteration Chinese candidate snapshot + redraw stress benchmark (RC3 anti-regression)
-    let stressWords: [(String, [String])] = [
-        ("n", ["你", "那", "能", "年", "女", "呢", "内", "南"]),
-        ("ni", ["你", "拟", "泥", "尼", "逆", "腻", "匿", "妮"]),
-        ("ni h", ["你好", "你和", "你很", "你会", "你话", "你喝", "你画", "你回"]),
-        ("ni ha", ["你好", "你哈", "你喊", "你害", "你海", "你汉", "你航", "你汗"]),
-        ("ni hao", ["你好", "拟好", "泥嚎", "你号", "尼豪", "霓虹", "你好呀", "你好吗"]),
-    ]
-    // Warm all 5 stress snapshots so CoreText CJK fallback tables & chip/symbol caches are primed
-    // for steady-state measurement (avoids cold font-cache variance on headless CI VMs).
-    for (idx, entry) in stressWords.enumerated() {
-        topBar.candidateState = OPDCandidateSnapshot(
-            isComposing: true, isAsciiMode: false, preedit: entry.0, caretIndex: entry.0.count,
-            candidates: entry.1, highlightedIndex: 0, page: 0, isLastPage: false, generation: UInt64(10 + idx)
-        )
+    // K5.1: 50 redraws of a top bar that switches between fields (RC3 anti-regression)
+    let barKinds: [OPDInputContextKind] = [.normal, .url, .email, .search, .terminal, .password]
+    // Warm every kind so that CoreText and the chip and symbol caches are primed for the steady state.
+    for kind in barKinds {
+        topBar.contextKind = kind
         topBar.syncLayerNow()
     }
-
     let symMissBefore = topBar.symbolCacheMissCount
     let chipMissBefore = topBar.chipCacheMissCount
-    let rebuildsBeforeStress = keyView.keyplaneRebuildCount
     // Use per-thread CPU time (CLOCK_THREAD_CPUTIME_ID) so parallel Gate C compilation on shared
     // 3-vCPU CI VMs cannot cause false wall-clock preemption failures while still catching any real CPU regression.
     let tCpuStartNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
     for i in 0..<50 {
-        let entry = stressWords[i % stressWords.count]
-        topBar.candidateState = OPDCandidateSnapshot(
-            isComposing: true, isAsciiMode: false, preedit: entry.0, caretIndex: entry.0.count,
-            candidates: entry.1, highlightedIndex: 0, page: 0, isLastPage: false, generation: UInt64(100 + i)
-        )
+        topBar.contextKind = barKinds[i % barKinds.count]
         topBar.syncLayerNow()
     }
     let avgTopBarMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- tCpuStartNs) / (1_000_000.0 * 50.0)
+    topBar.contextKind = .normal
     let symMissDelta = topBar.symbolCacheMissCount - symMissBefore
     let chipMissDelta = topBar.chipCacheMissCount - chipMissBefore
-    check(keyView.keyplaneRebuildCount == rebuildsBeforeStress, "50x candidate stress rebuilt keyplane!")
+    check(keyView.keyplaneRebuildCount == rebuildsBefore, "50x top bar stress rebuilt keyplane!")
     check(keyView.fullViewDrawCount == 0, "OPDMultiTouchKeyView must NOT invoke full-view draw(_:): got \(keyView.fullViewDrawCount)")
-    check(symMissDelta == 0, "OPDTopBarView rebuilt SF Symbol during 50x candidate redraws (misses=\(symMissDelta))")
+    check(symMissDelta == 0, "OPDTopBarView rebuilt SF Symbol during 50x redraws (misses=\(symMissDelta))")
     check(chipMissDelta == 0, "OPDTopBarView missed chipImageCache during 50x steady-state redraws (misses=\(chipMissDelta))")
     check(avgTopBarMs < 2.5, String(format: "OPDTopBarView 50x avg CPU layout+draw too slow: %.3f ms >= 2.5 ms", avgTopBarMs))
-
-    // Unchanged visual snapshot (generation bump only) MUST skip layoutComposingStrip
-    let layoutBeforeNoop = topBar.layoutComposingCount
-    let lastSnap = topBar.candidateState
-    topBar.candidateState = OPDCandidateSnapshot(
-        isComposing: lastSnap.isComposing, isAsciiMode: lastSnap.isAsciiMode,
-        preedit: lastSnap.preedit, caretIndex: lastSnap.caretIndex,
-        candidates: lastSnap.candidates, highlightedIndex: lastSnap.highlightedIndex,
-        page: lastSnap.page, isLastPage: lastSnap.isLastPage, generation: lastSnap.generation + 1
-    )
-    check(topBar.layoutComposingCount == layoutBeforeNoop, "No-op candidate snapshot needlessly triggered layoutComposingStrip")
 
     // K5.1: Verify real OPDKeySoundEngine resume()/play()/suspend() never block @MainActor (RC1 anti-regression)
     // Measure per-thread CPU time (CLOCK_THREAD_CPUTIME_ID) so shared CI VM preemption cannot flake the check.
@@ -307,7 +276,6 @@ func runAll() {
     check(!normItems.contains(where: { $0.label == "⌃C" }), "Normal bar must NOT show Terminal ⌃C")
 
     // D6: Landscape Comfort vs Pro (Light appearance)
-    topBar.candidateState = .empty
     keyView.isPortrait = false
     keyView.landscapeStyle = .comfort
     keyView.isDarkAppearance = false
@@ -347,7 +315,6 @@ func runAll() {
     topBar.isDarkAppearance = true
     topBar.isFloating = false
     topBar.contextKind = .normal
-    topBar.candidateState = .empty
     renderSnapshot(
         topBar: topBar, keyView: keyView,
         size: NSSize(width: 980, height: 260),
@@ -486,47 +453,8 @@ func runAll() {
     check(keyView.keyplaneRebuildCount == rebuildsBeforeG6, "G6: 2-finger rollover rebuilt keyplane!")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G6: 2-finger rollover invoked full-view draw(_:)!")
 
-    // D9: IPC round-trip test
-    let kbdSock = "/tmp/opd-test-kbd-\(getpid()).sock"
-    let imSock  = "/tmp/opd-test-im-\(getpid()).sock"
-    let kbdEP = OPDDatagramEndpoint(localPath: kbdSock, peerPath: imSock, queueLabel: "t.kbd")
-    let imEP  = OPDDatagramEndpoint(localPath: imSock, peerPath: kbdSock, queueLabel: "t.im")
-    let sem = DispatchSemaphore(value: 0)
-    var gotPong = false
-    var gotSnap: OPDCandidateSnapshot?
-    var gotToggle = false
-    var gotExtKbd: Bool?
-    imEP.onMessage = { msg in
-        switch msg {
-        case .imePing: imEP.send(.imePong)
-        case .externalKeyboardState(let c): gotExtKbd = c; sem.signal()
-        default: break
-        }
-    }
-    kbdEP.onMessage = { msg in
-        switch msg {
-        case .imePong: gotPong = true; sem.signal()
-        case .candidateUpdate(let s): gotSnap = s; sem.signal()
-        case .toggleVirtualKeyboard: gotToggle = true; sem.signal()
-        default: break
-        }
-    }
-    check(kbdEP.start() && imEP.start(), "IPC endpoints failed to bind")
-    kbdEP.send(.imePing)
-    check(sem.wait(timeout: .now() + 3.0) == .success && gotPong, "IPC ping/pong failed")
-    imEP.send(.candidateUpdate(snap))
-    check(sem.wait(timeout: .now() + 3.0) == .success && gotSnap == snap, "IPC candidateUpdate mismatch")
-    kbdEP.send(.externalKeyboardState(connected: true))
-    check(sem.wait(timeout: .now() + 3.0) == .success && gotExtKbd == true, "IPC externalKeyboardState(true) mismatch")
-    kbdEP.send(.externalKeyboardState(connected: false))
-    check(sem.wait(timeout: .now() + 3.0) == .success && gotExtKbd == false, "IPC externalKeyboardState(false) mismatch")
-    imEP.send(.toggleVirtualKeyboard)
-    check(sem.wait(timeout: .now() + 3.0) == .success && gotToggle, "IPC toggleVirtualKeyboard failed")
-    kbdEP.stop()
-    imEP.stop()
-
-    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, candRebuilds=%d->%d, topBar50x=%.3fms/iter cpu symMiss=%d chipMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK, 6 PNGs rendered to %@, IPC round-trip OK)",
-                 spaceRatio * 100.0, aCell.frame.width, rebuildsBefore, rebuildsAfterCand, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, outDir))
+    print(String(format: "PASS: kbd_ui_render_test (portrait space=%.1f%%, a=%.1fpt, topBar50x=%.3fms/iter cpu symMiss=%d chipMiss=%d, fullDraw=%d, audioMain=%.3fms, gestures=G1..G6 OK, 6 PNGs rendered to %@)",
+                 spaceRatio * 100.0, aCell.frame.width, avgTopBarMs, symMissDelta, chipMissDelta, keyView.fullViewDrawCount, audioMainThreadMs, outDir))
 }
 
 /// US-layout HID usage -> (plain, shifted) characters.

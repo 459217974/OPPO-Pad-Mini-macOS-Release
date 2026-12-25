@@ -68,7 +68,6 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$KBD_DIR/OPDInputSourcePolicy.swift" \
   "$KBD_DIR/OPDInputSourceManager.swift" \
   "$KBD_DIR/OPDKeyboardEngine.swift" \
-  "$KBD_DIR/OPDKeyboardIPC.swift" \
   "$KBD_DIR/OPDKeySoundEngine.swift" \
   "$KBD_DIR/OPDKeyboardLayout.swift" \
   "$KBD_DIR/OPDTopBarView.swift" \

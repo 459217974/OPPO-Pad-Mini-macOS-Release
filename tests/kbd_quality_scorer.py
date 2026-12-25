@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Offline L1 Host-Side Virtual Keyboard Verification Suite (PASS / FAIL).
-Runs real-source Swift engine tests, real AppKit offscreen render/layout/IPC tests,
+Runs real-source Swift engine tests, real AppKit offscreen render/layout tests,
 real librime + rime-ice (雾凇拼音) tests, and static/packaging audits.
 
 NOTE: Strictly offline L1 only — does NOT emit subjective 0-10 scores (per AGENTS.md).
@@ -54,14 +54,13 @@ def main():
         else:
             eng_out = (r_comp.stdout + r_comp.stderr).strip()
 
-        # 2. Real AppKit Offscreen Render + Layout + TopBar + IPC Test (D5, D6, D8 render, D9 IPC)
+        # 2. Real AppKit Offscreen Render + Layout + TopBar Test (D5, D6, D8 render)
         sdk = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], check=True).stdout.strip()
         ui_bin = td / "kbd_ui_render_test"
         r_ucomp = run([
             "swiftc", "-O", "-parse-as-library",
             "-target", "arm64-apple-macos26.0", "-sdk", sdk,
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
-            str(KBD_DIR / "OPDKeyboardIPC.swift"),
             str(KBD_DIR / "OPDKeyboardLayout.swift"),
             str(KBD_DIR / "OPDKeySoundEngine.swift"),
             str(KBD_DIR / "OPDTopBarView.swift"),
@@ -162,7 +161,7 @@ def main():
     topbar_cache_ok = (
         "CTLineDraw(" in tb_src
         and "symbolCache" in tb_src
-        and "textMetricsCache" in tb_src
+        and "ctLineCache" in tb_src
     )
 
     # Check OPDInputMethod.app has ZERO /opt/homebrew or /usr/local links
@@ -187,7 +186,7 @@ def main():
             "pass": bool(eng_ok),
             "note": "Swift engine tests (rollover, HID composer, ZH guards, gestures, avoidance)" if eng_ok else eng_out,
         },
-        "L1_UI_Render_Layout_IPC": {
+        "L1_UI_Render_Layout": {
             "pass": bool(ui_ok),
             "note": ui_out,
         },
