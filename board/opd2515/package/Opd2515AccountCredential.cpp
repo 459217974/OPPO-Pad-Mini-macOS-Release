@@ -171,27 +171,17 @@ struct FvWork {
     FvReply reply;
 };
 
-// Number of scalars; the last two are the address and length of the request, except for 78 and 85.
-uint32_t fvScalarCount(uint32_t selector) {
-    switch (selector) {
-    case kFvNewToken: case kFvRewrapVerifier: return 2;
-    case kFvVerify: case kFvNewVerifier: return 3;
-    case kFvProtection: return 4;
-    case kFvBlobSize: return 1;
-    default: return 0;
-    }
-}
-
 IOReturn fvCall(uint32_t selector, IOExternalMethodArguments *args, FvWork &work) {
     const uint32_t scalars = fvScalarCount(selector);
     if (args->scalarInputCount != scalars || (scalars && !args->scalarInput)) return kIOReturnBadArgument;
     size_t n;
-    if (selector == kFvBlobSize || selector == kFvBlobState) {
+    if (!fvRequestByAddress(selector)) {
         n = args->structureInputSize;
         if ((n && !args->structureInput) || n > sizeof(work.request)) return kIOReturnBadArgument;
         if (n) memcpy(work.request, args->structureInput, n);
     } else {
-        const uint64_t address = args->scalarInput[scalars - 2], length = args->scalarInput[scalars - 1];
+        const uint32_t at = fvAddressScalar(selector);
+        const uint64_t address = args->scalarInput[at], length = args->scalarInput[at + 1];
         if (!address || !length || length > sizeof(work.request)) return kIOReturnBadArgument;
         n = static_cast<size_t>(length);
         if (copyin(static_cast<user_addr_t>(address), work.request, n)) return kIOReturnVMError;

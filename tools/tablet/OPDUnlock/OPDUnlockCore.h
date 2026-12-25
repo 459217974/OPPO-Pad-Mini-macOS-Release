@@ -1166,8 +1166,9 @@ inline bool bootArgsHasFlag(const std::string &bootArgs, const char *key, const 
 // Without the tag opendirectoryd creates a SEP credential on every password change, which AppleKeyStore does not support
 // here, and then cancels the change. The tag also keeps the account from ever getting a SecureToken, so it is not added
 // when the kernel provides these credentials, nor to an account that has any DisabledTags entry.
-// An account that has a SecureToken can only log in through these credentials. With the tag opendirectoryd no longer
-// takes it for a SecureToken account and checks its password hash, so it needs the tag when the kernel does not provide them.
+// Without them an account that has a SecureToken still logs in with its password hash, but opendirectoryd cannot change
+// its password and refuses every check that names an ACM context. With the tag it only looks at the hash, so such an
+// account gets the tag when the kernel does not provide the credentials.
 static constexpr const char *kSecureTokenDisabledTag = ";DisabledTags;SecureToken";
 
 inline bool needsSecureTokenDisabledTag(const std::vector<std::string> &authorities, bool credentialsAvailable) {

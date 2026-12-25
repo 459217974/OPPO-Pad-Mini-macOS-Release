@@ -28,7 +28,6 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 @property (nonatomic, readonly) int32_t scrollStepPx;
 
 @property (nonatomic, readonly) BOOL naturalScroll;
-@property (nonatomic, readonly) BOOL tapToClick;
 @property (nonatomic, readonly) BOOL twoFingerRightClick;
 @property (nonatomic, readonly) BOOL tapDrag;
 @property (nonatomic, readonly) BOOL inertiaScroll;
@@ -83,7 +82,6 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 - (void)setTrackingScaleValue:(double)scaling;
 - (void)setScrollScaleValue:(double)scrolling;
 - (void)setNaturalScrollValue:(BOOL)v;
-- (void)setTapToClickValue:(BOOL)v;
 - (void)setTwoFingerRightClickValue:(BOOL)v;
 - (void)setTapDragValue:(BOOL)v;
 - (void)setInertiaScrollValue:(BOOL)v;

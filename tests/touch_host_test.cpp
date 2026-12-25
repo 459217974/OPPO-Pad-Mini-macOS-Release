@@ -321,7 +321,6 @@ static void testEdgePalmRejectionAndBottomDockSwipe() {
 static void testTouchControlPacketAndMacosScaleMapping() {
     GestureConfig cfg = defaultGestureConfig();
     cfg.naturalScroll = false;
-    cfg.enableTapToClick = false;
     cfg.enableTwoFingerRightClick = true;
     cfg.enableTapDrag = false;
     cfg.enableInertiaScroll = false;
@@ -343,7 +342,7 @@ static void testTouchControlPacketAndMacosScaleMapping() {
     assert(dec.mode == kModeTrackpad);
     assert(dec.modeSeq == 0x12345678u);
     assert(dec.cfg.naturalScroll == false);
-    assert(dec.cfg.enableTapToClick == false);
+    assert((pkt[3] & kCtrlFlagTapToClick) != 0u);
     assert(dec.cfg.enableTwoFingerRightClick == true);
     assert(dec.cfg.enableTapDrag == false);
     assert(dec.cfg.enableInertiaScroll == false);
@@ -398,18 +397,19 @@ static void testTouchControlPacketAndMacosScaleMapping() {
 static void testDynamicTrackpadConfigToggles() {
     TouchGestureEngine g;
     initGestureEngine(g);
-    g.cfg.enableTapToClick = false;
     g.cfg.enableTwoFingerRightClick = false;
     g.cfg.enableInertiaScroll = false;
     g.cfg.naturalScroll = false;
     g.cfg.enableThreeFingerVert = false;
     g.cfg.enableThreeFingerHoriz = true;
 
-    // 1. Tap-to-click disabled -> 1-finger tap emits no left click
+    // 1. 1-finger tap still emits a left click with these toggles off
     int32_t x = 700, y = 1100, id = 0;
     processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, 100);
     GestureOutput o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 150);
-    assert(o.buttons == 0 && g.stats.taps == 0);
+    assert(o.buttons == 0x01u && g.stats.taps == 1);
+    o = processGestureTick(g, 180);
+    assert(o.emitTrackpad && o.buttons == 0);
 
     // 2. Two-finger right-click disabled -> 2-finger tap emits no right click
     int32_t xs2[2] = { 600, 740 }, ys2[2] = { 1000, 1000 }, ids2[2] = { 0, 1 };
@@ -451,6 +451,41 @@ static void testDynamicTrackpadConfigToggles() {
         if (o.keyAction != kGestKeyNone) fired = o.keyAction;
     }
     assert(fired == kGestKeySpaceRight);
+}
+
+// A control report cannot take the left click away, whatever its settings bits say (all clear includes a sender that
+// passes on macOS's Clicking = 0). A corner set to secondary click keeps the left click everywhere else.
+static void testTapAlwaysLeftClicks() {
+    const uint8_t versions[] = { 1u, kTouchCtrlVersion };
+    const uint8_t rests[] = { 0x00u, 0xffu };
+    for (uint8_t version : versions) {
+        for (uint32_t flags = 0; flags <= 0xffu; ++flags) {
+            for (uint8_t rest : rests) {
+                for (uint8_t corner = 0; corner <= 2u; ++corner) {
+                    uint8_t pkt[kTouchCtrlReportLen] = {};
+                    encodeTouchControlReport(kModeTrackpad, 1u, defaultGestureConfig(),
+                                             kCtrlApplyMode | kCtrlApplyConfig, pkt);
+                    pkt[1] = version;
+                    pkt[3] = static_cast<uint8_t>(flags);
+                    pkt[4] = rest;
+                    pkt[12] = static_cast<uint8_t>((rest & ~kCtrlFlagExtCornerMask) | (corner << kCtrlFlagExtCornerShift));
+                    pkt[15] = computeCtrlChecksum(pkt);
+                    TouchControlDecoded dec = {};
+                    assert(decodeTouchControlReport(pkt, defaultGestureConfig(), dec));
+
+                    TouchGestureEngine g;
+                    initGestureEngine(g);
+                    g.cfg = dec.cfg;
+                    int32_t x = 700, y = 1100, id = 0;
+                    processGestureFrame(g, dec.mode, 1, &x, &y, &id, 100);
+                    GestureOutput o = processGestureFrame(g, dec.mode, 0, nullptr, nullptr, nullptr, 150);
+                    assert(o.emitTrackpad && o.buttons == 0x01u && g.stats.taps == 1);
+                    o = processGestureTick(g, 180);
+                    assert(o.emitTrackpad && o.buttons == 0);
+                }
+            }
+        }
+    }
 }
 
 // Suite 11: Items 1-4 (3-finger drag + 4f swipe auto-delegation, 3-finger tap Look Up,
@@ -1414,6 +1449,7 @@ int main() {
     testEdgePalmRejectionAndBottomDockSwipe();
     testTouchControlPacketAndMacosScaleMapping();
     testDynamicTrackpadConfigToggles();
+    testTapAlwaysLeftClicks();
     testItems1To4ThreeFingerDragLookupPinchDragLock();
     testItems5To11AndV2ControlPacket();
     testFourWayRotationGesturesAndControlV2();
