@@ -1,0 +1,96 @@
+# 换 macOS 版本：重新定位系统补丁与检查内核符号
+
+`board/opd2515/board.toml` 里的 `text_fixups` 按文件偏移修改苹果签名文件中的指令，偏移只对 `os_profile` 指定的版本有效。换版本之前，用下面三个脚本在 Mac 上离线检查。它们只读系统文件，不连接平板，也不修改现有配置。
+
+## 一、重新定位系统补丁
+
+需要两套系统文件：当前版本 `26C5035r` 的 OS 与 SystemOS 镜像（`scripts/build_shngroot.py` 会把解密后的镜像留在 `.shngroot-cache/26C5035r/`），以及目标版本的系统文件。Mac 本身正在运行目标版本时，目标目录直接写 `/`。
+
+```bash
+# 1. 只读挂载当前版本的两个镜像（文件名以 .shngroot-cache 里的为准）
+mkdir -p out/relocate/os out/relocate/systemos
+hdiutil attach -readonly -nobrowse -mountpoint out/relocate/os .shngroot-cache/26C5035r/<OS>.dmg
+hdiutil attach -readonly -nobrowse -mountpoint out/relocate/systemos .shngroot-cache/26C5035r/<SystemOS>.dmg
+
+# 2. 重新定位，并生成新版本的配置草稿
+python3 scripts/relocate_text_fixups.py \
+  --source-root out/relocate/os --source-root out/relocate/systemos --target-root / \
+  --report out/relocate/report.json --draft-dir out/relocate \
+  --os-profile work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml
+
+# 3. 卸载
+hdiutil detach out/relocate/os && hdiutil detach out/relocate/systemos
+```
+
+每条补丁的结果是以下四种之一：
+
+| 结果 | 含义 | 处理 |
+| :--- | :--- | :--- |
+| `unique` | 只有一处匹配 | 没有 `review` 时直接采用；有 `review` 时先对照两版反汇编 |
+| `ambiguous` | 多处匹配程度相同 | 人工选择 |
+| `missing` | 没有足够相似的位置 | 从 `near neighbours` 列出的位置开始查，它们含相同的原指令，并且位于前后补丁之间 |
+| `placed` | 位置由人工确认 | 写在 `board/opd2515/configs/text-fixup-places.toml`，只写偏移和理由 |
+
+`review` 会指出以下情况，每一种都要对照反汇编：
+
+- 周围有指令不同，或当前版本里有另一处相同的代码（匹配到的可能是那一处）。
+- 新写入的调用或地址，是从上述不确定的位置推算出来的；跳转目的地附近的代码有改动。
+- 被替换的调用或取地址指令，在目标版本里指向别处，或者无法确认指向同一处。
+
+对照后确认没有问题的，把位置写进 `text-fixup-places.toml` 的 `["<当前版本>"."<目标版本>"]` 段。除了补丁本身的偏移，也可以写跳转目的地，或补丁内某条指令的偏移。
+
+采用草稿作为新的 `board.toml` 后，工具按新的 `os_profile` 选择对应的段。旧版本的段不再使用，可以删除。
+
+补丁里的 `bl`、`adrp`、`b`、`tbz` 等指令保存的是距离，脚本会按新地址重新编码。找不到目标地址时不会输出这条补丁。
+
+草稿含有与 `board.toml` 相同格式的短指令，只写到 `--draft-dir`，不要提交。报告只有偏移、匹配分数和 SHA-256。`profile.<版本>.toml` 草稿把必须重新测量的值都写成 `TODO-<版本>`。
+
+匹配成功只说明代码相同，不说明补丁在平板上仍有预期效果。
+
+### 26C62 的结果
+
+40 条全部有结果：36 条完全匹配，4 条的位置经反汇编对照后确认。没有在平板上测试。
+
+| 文件 | 条数 | 偏移变化 |
+| :--- | :--- | :--- |
+| `dyld_shared_cache_arm64e.01`（圆角、菜单栏高度） | 11 | `+0x426c` |
+| `dyld_shared_cache_arm64e.01`（光标限制） | 10 | `+0x5b00` |
+| `dyld_shared_cache_arm64e.03`（QuartzCore） | 2 | `+0xa9558`、`+0xa9560` |
+| `dyld_shared_cache_arm64e.03`（CoreUI、AppKit） | 3 | `+0x9c104`（两条）、`+0xe0d4` |
+| `dyld_shared_cache_arm64e.07`、`.17`、`.40` | 4 | `+0x1cc3d8`、`+0x3c6000`（人工确认）、`+0xac0000`（两条） |
+| `MenuBarAgent` | 6 | `+0xc654` 到 `+0xd054`，其中 `447874` 和 `44802c` 为人工确认 |
+| `rapportd` | 2 | `+0xb18`，其中 `cf2ec` 为人工确认 |
+| `appstoreagent`、`sharingd` | 2 | `+0x4000`、不变 |
+
+有 7 条的字节也随地址改变，不能只换偏移：`appstoreagent`、菜单栏高度的 `246c624`、光标限制的 `24c0704`、`24c0724`、`24c0744`、`24c0754`，以及 `.17` 的 `162dcac`。
+
+## 二、检查内核符号
+
+```bash
+python3 scripts/check_kext_symbols.py \
+  --kernel <mach.development.bcm2837.unstripped> \
+  --profile work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml \
+  --current work/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed \
+  --target <目标版本的 kernelcache.release.mac17j>
+```
+
+脚本列出目标版本的苹果驱动需要、而我们的内核没有定义的函数。没有 `mac17j` 的文件时，可以先用 Mac 自己的 `/System/Volumes/Preboot/*/restore/kernelcache.release.*` 检查：通用驱动引用的符号名与机型无关。最终结论以 `mac17j` 为准，驱动接口描述也必须从 `mac17j` 重新生成，因为地址不能通用。
+
+26C62 比当前版本多出 3 个缺失的函数，都由 `AppleMobileFileIntegrity` 使用：`launch_constraint_data_get_is_exec`、`launch_constraint_data_get_caller_is_platform_binary`、`launch_constraint_data_get_caller_is_xpc_launcher`。UniXNU 主线的 `patches/xnu-12377/darwin26-launch-constraint-kpi.patch` 提供这 3 个函数。
+
+这个补丁与我们启用的 `zzyc-owner-skip-launch-constraints.patch` 都修改 `security/mac_process.c` 的 `mac_proc_check_launch_constraints()`，但改的是不同的行：
+
+- 两个补丁按任意顺序都能套用，改到的 3 个 C 文件单独编译通过。
+- 启动参数 `no-lc=1` 让这个函数在开头直接返回，新增的三个字段不会被读取。这时补丁的作用只是提供链接所需的符号。
+- 去掉 `no-lc=1` 后，AMFI 会读取这三个字段，需要在平板上重新验证系统服务能否启动。
+
+当前版本的内核不需要这个补丁。新建目标版本的 OS 配置时，把它加在 `darwin26-kpi.patch` 之后。
+
+## 三、其他与版本绑定的内容
+
+```bash
+python3 scripts/os_build_pins.py           # 按处理方式列出文件和行号
+python3 scripts/os_build_pins.py --check   # 有未登记的使用，或重复的固定值不一致时报错
+```
+
+Gate C 会运行 `--check`。在新文件里使用版本号时，要在脚本的 `FILES` 中登记处理方式；只在注释里提到版本号不用登记。
