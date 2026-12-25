@@ -136,15 +136,23 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
   echo "==> [1/3] Building kernel & payload (UNIXNU_DEVICE=$ROOT/board/opd2515)..."
   T1=$SECONDS
   python3 "$ROOT/scripts/prepare_runtime_inputs.py" keep-login-password
+  # XNU's newvers.pl stamps `date` into version[], and ArmDTPlatform parses only the C-locale form.
+  # make never refreshes version.c for a locale change, so drop a stamp left by a localized build.
+  C_STAMP='Darwin Kernel Version|OSTYPE " Kernel Version'
+  C_DATE=': (Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ 0-9][0-9] [0-9:]{8} [^ ]+ [0-9]{4};'
+  for v in "$OUT_BASE"/tree/build/xnu/ios-obj/*/version.c; do
+    [[ -f "$v" ]] || continue
+    grep -Eq "($C_STAMP) [0-9.]+$C_DATE" "$v" || rm -f "$v"
+  done
   KERNEL_START="$(date +%s)"
   KERNEL_STATUS=0
-  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel) || KERNEL_STATUS=$?
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && LC_ALL=C UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel) || KERNEL_STATUS=$?
   if [[ "$KERNEL_STATUS" -ne 0 ]]; then
     python3 "$ROOT/scripts/kernel_text_room.py" --failed-since "$KERNEL_START" || true
     exit "$KERNEL_STATUS"
   fi
   python3 "$ROOT/scripts/kernel_text_room.py" || true
-  (cd "$ROOT/work/UniXNU" && unset SDKROOT && UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload)
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && LC_ALL=C UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload)
   echo "    done in $((SECONDS - T1))s"
 fi
 

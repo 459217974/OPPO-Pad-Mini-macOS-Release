@@ -99,12 +99,13 @@ struct RtcState {
     uint32_t          lastRtcSec;
     uint32_t          lastCell;
     uint64_t          lastWallSec;
+    uint32_t          wallSource[4];
 };
 
 static RtcState gRtc = {
     0u, false, false, -1, -1, 0u, 0u,
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    0u, 0u, 0u, 0u, 0u, 0u, 0ULL
+    0u, 0u, 0u, 0u, 0u, 0u, 0ULL, { 0u, 0u, 0u, 0u }
 };
 
 static inline void rtcLock() {
@@ -233,32 +234,36 @@ int readRtcSecStableLocked(uint32_t *outSec, uint8_t *outCtrl) {
     return -6;
 }
 
+constexpr uint64_t kBuildDateFloor = rtcParseCompileDateFloor(__DATE__);
+
+// Always succeeds: without a usable hardware time the calendar starts at the build date, never at 1970.
+// ArmDTPlatform still prefers its own version[] floor when that one is later.
 int rtcClockRead(uint64_t *seconds) {
     if (!seconds) return -1;
     rtcLock();
-    if (!ensureProbedLocked()) {
-        gRtc.readMiss++;
-        rtcUnlock();
-        return -1;
-    }
     uint32_t rtcSec = 0u, cell = 0u;
-    int rc1 = readRtcSecStableLocked(&rtcSec, nullptr);
-    int rc2 = obsRead(gRtc.sdamObsVa, kSdamRtcOffCell, 4u, &cell);
-    if (rc1 == 0 && rc2 == 0) {
+    bool hwReadOk = false;
+    if (ensureProbedLocked()) {
+        const int rc1 = readRtcSecStableLocked(&rtcSec, nullptr);
+        const int rc2 = obsRead(gRtc.sdamObsVa, kSdamRtcOffCell, 4u, &cell);
+        hwReadOk = (rc1 == 0 && rc2 == 0);
+    }
+    if (hwReadOk) {
         gRtc.lastRtcSec = rtcSec;
         gRtc.lastCell = cell;
-        uint64_t wall = 0ULL;
-        if (rtcComputeWallSeconds(rtcSec, cell, &wall)) {
-            gRtc.lastWallSec = wall;
-            gRtc.readOk++;
-            *seconds = wall;
-            rtcUnlock();
-            return 0;
-        }
     }
-    gRtc.readMiss++;
+    uint64_t wall = 0ULL;
+    const RtcWallSource src = rtcResolveWallSeconds(hwReadOk, rtcSec, cell, kBuildDateFloor, wall);
+    gRtc.wallSource[src]++;
+    if (src == kRtcWallHardware) {
+        gRtc.lastWallSec = wall;
+        gRtc.readOk++;
+    } else {
+        gRtc.readMiss++; // lastWallSec stays untouched, so hwmon keeps reporting "not synced"
+    }
+    *seconds = wall;
     rtcUnlock();
-    return -1;
+    return 0;
 }
 
 int rtcSyncInternal(uint64_t targetUnix, uint32_t *outNewCell, uint32_t *outReadback) {
@@ -343,16 +348,21 @@ extern "C" void opd2515_rtc_dump(void) {
     const uint32_t sdamOwn = gRtc.sdamOwner;
     const uint32_t wrOk = gRtc.sdamWrOk ? 1u : 0u;
     const uint32_t rOk = gRtc.readOk, rMiss = gRtc.readMiss, sOk = gRtc.setOk, sRef = gRtc.setRefused;
+    const uint32_t fRead = gRtc.wallSource[kRtcWallFloorReadFail];
+    const uint32_t fCell = gRtc.wallSource[kRtcWallFloorBadCell];
+    const uint32_t fStale = gRtc.wallSource[kRtcWallFloorStale];
     rtcUnlock();
 
     static const char *const kStNames[] = { "empty", "valid", "foreign" };
     sm8845_usbcon_printf(
         "\r\n[rtc] pmk8550 rtc(0x061)=APID%d ctrl=0x%02x sec=%u(rc=%d) | sdam(0x071)=APID%d own=0x%x wr=%u cell@bc=0x%08x(%s,rc=%d)\r\n"
-        "[rtc] wall=%llu(%s) stats: read(ok=%u miss=%u) set(ok=%u ref=%u)\r\n",
+        "[rtc] wall=%llu(%s) stats: read(ok=%u miss=%u) set(ok=%u ref=%u)\r\n"
+        "[rtc] floor=%llu used: read_fail=%u bad_cell=%u stale=%u\r\n",
         rtcApid, ctrl, rtcSec, rcRtc,
         sdamApid, sdamOwn, wrOk, cell, kStNames[st <= kRtcCellForeign ? st : 2], rcCell,
         (unsigned long long)wall, wallOk ? "VALID" : "UNSET",
-        rOk, rMiss, sOk, sRef);
+        rOk, rMiss, sOk, sRef,
+        (unsigned long long)kBuildDateFloor, fRead, fCell, fStale);
 }
 
 extern "C" void opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,

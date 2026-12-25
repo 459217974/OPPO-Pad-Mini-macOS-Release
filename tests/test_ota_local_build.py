@@ -313,6 +313,37 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         assert second is not None
         self.assertEqual(first["trusted_key_sha256"], second["trusted_key_sha256"])
 
+    def test_kernel_build_uses_c_locale_and_drops_localized_stamp(self) -> None:
+        objs = self.unixnu / olb.RUNTIME_REL.parent / "tree/build/xnu/ios-obj"
+        localized_zh = objs / "A/version.c"
+        localized_gb = objs / "B/version.c"
+        posix = objs / "C/version.c"
+        for path, date in (
+            (localized_zh, "2026年12月25日 星期五 21时23分50秒 CST"),
+            (localized_gb, "Sat 26 Dec 2026 00:15:00 GMT"),
+            (posix, "Fri Dec 25 21:23:50 CST 2026"),
+        ):
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                f'const char version[] = OSTYPE " Kernel Version 25.5.0: {date}; user:obj";\n',
+                encoding="utf-8",
+            )
+        locales = {}
+        original = self.fake_run
+
+        def spy(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd[:1] == ["./unixnu"]:
+                locales[cmd[1]] = kwargs["env"].get("LC_ALL")
+                if cmd[1] == "kernel":
+                    self.assertFalse(localized_zh.exists())
+                    self.assertFalse(localized_gb.exists())
+                    self.assertTrue(posix.exists())
+            return original(cmd, *args, **kwargs)
+
+        with patch.dict(os.environ, {"LC_ALL": "zh_CN.UTF-8"}), patch.object(self, "fake_run", spy):
+            self.build()
+        self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": "C"})
+
 
 class KernelcacheSelectionTests(unittest.TestCase):
     """Synthetic UniversalMac IPSW with the device order reported in issue #78."""
