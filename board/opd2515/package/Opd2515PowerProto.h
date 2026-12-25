@@ -669,8 +669,12 @@ struct ThermalBlind {
 // clocks and power off after kOffMs.
 inline uint8_t blindAction(uint8_t level, uint32_t mode) { return level < mode ? level : static_cast<uint8_t>(mode); }
 
-// The hottest sensor stands in for a group of cores whose own do not answer, or say nothing above zero.
-inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
+// Whether a group of cores has a temperature that may allow it more than the normal clocks. 0.0 and -0.1 C are what sensors
+// without power or clock say.
+inline bool groupTempKnown(int32_t group) { return group > 0; }
+
+// The hottest sensor stands in for a group of cores that has no temperature.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return groupTempKnown(group) ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -831,6 +835,11 @@ inline bool govMayUseGrid(int32_t hottestDieDeciC, uint8_t pressure) {
     return hottestDieDeciC > 0 && hottestDieDeciC < kGridMaxDieDeciC && pressure == 0u;
 }
 
+// Never without the thermal ceiling, and only while that ceiling has a temperature of the group to go by.
+inline bool darkBoostAllowed(bool dark, bool thermalOn, int32_t groupDeciC, uint32_t enabled) {
+    return dark && thermalOn && enabled != 0u && groupTempKnown(groupDeciC);
+}
+
 // Finds a cluster that stays fully busy with the screen off. A load that fills 1.2 GHz shows about half of that at the higher
 // clocks, so the level that keeps the state is below the level that starts it.
 struct DarkBusy {
@@ -904,7 +913,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     bool inBoost = false;
     if (cfg.allowBoost && !smooth && !shutdownLatched && pressure == 0u &&
         lim == cfg.topSustainedIdx && cfg.maxBoostIdx > lim &&
-        busyPm > 820u && domTempDeciC > kTsensInvalidDeciC && domTempDeciC < cfg.boostMaxTempDeciC) {
+        busyPm > 820u && groupTempKnown(domTempDeciC) && domTempDeciC < cfg.boostMaxTempDeciC) {
         lim = (cfg.maxBoostIdx <= maxIdx) ? cfg.maxBoostIdx : maxIdx;
         inBoost = true;
     }

@@ -1230,9 +1230,8 @@ static void govTickOnce() {
             }
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
-            // Never without the thermal ceiling, and only once that ceiling has a temperature to go by.
-            const bool sustained = gGov.darkBusy[d].step(pacedOff && thermOn && domTemp[d] > kTsensInvalidDeciC &&
-                                                         __atomic_load_n(&opd2515_dark_busy_boost, __ATOMIC_RELAXED) != 0u,
+            const bool sustained = gGov.darkBusy[d].step(darkBoostAllowed(pacedOff, thermOn, domTemp[d],
+                                                                          __atomic_load_n(&opd2515_dark_busy_boost, __ATOMIC_RELAXED)),
                                                          busiest[d], tickMs);
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                 thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff, d, sustained);

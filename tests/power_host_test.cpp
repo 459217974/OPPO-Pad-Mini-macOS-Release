@@ -1355,6 +1355,27 @@ static void testDarkBusy() {
     for (int i = 0; i < 100; ++i) assert(!b.step(false, 1000u, 12u));                      // switch off or screen on
     for (int i = 0; i < 40; ++i) (void)b.step(true, 1000u, 12u);
     assert(b.on && !b.step(false, 1000u, 12u));
+
+    // Not without a temperature: no sensor mapped, or sensors without power or clock. The work and all switches are there.
+    const int32_t kNoTemp[] = { kTsensInvalidDeciC, -1, 0 };
+    for (const int32_t none : kNoTemp) {
+        DarkBusy q = {};
+        for (int i = 0; i < 100; ++i) assert(!q.step(darkBoostAllowed(true, true, none, 1u), 1000u, 12u));
+        for (int i = 0; i < 40; ++i) (void)q.step(darkBoostAllowed(true, true, 450, 1u), 1000u, 12u);
+        assert(q.on && !q.step(darkBoostAllowed(true, true, none, 1u), 1000u, 12u));  // lost on the way
+    }
+    assert(!darkBoostAllowed(false, true, 450, 1u) && !darkBoostAllowed(true, false, 450, 1u) && !darkBoostAllowed(true, true, 450, 0u));
+
+    // The same holds for the boost of cores 6 and 7 with the screen on.
+    CpuGovConfig c = {};
+    c.headroomPct = 145u; c.topSustainedIdx = 3u; c.maxBoostIdx = 4u; c.allowBoost = true; c.boostMaxTempDeciC = 750;
+    for (const int32_t none : kNoTemp) {
+        CpuGovDomainState s = {};
+        s.curIdx = 3u;
+        assert(cpuGovStep(l, 5u, c, s, 1000u, none, 3u, 3u, 0u, true, false) == 3u);
+        assert(cpuGovStep(l, 5u, c, s, 1000u, 450, 3u, 3u, 0u, true, false) == 4u);
+        assert(cpuGovStep(l, 5u, c, s, 1000u, none, 3u, 3u, 0u, true, false) == 3u);
+    }
 }
 
 static void testThermalBlind() {
