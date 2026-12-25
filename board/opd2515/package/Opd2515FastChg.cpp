@@ -45,6 +45,7 @@ void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 int  opd2515_buttons_is_screen_off(void);
 uint8_t opd2515_thermal_get_pressure(void);
+uint8_t opd2515_thermal_get_heat(int32_t *dieDeciC, int32_t *caseDeciC, uint8_t *profile);
 bool opd2515_sys_dark(void);
 }
 #endif
@@ -328,6 +329,7 @@ struct FastChgState {
     DualCpState dualCp = {};
     SvoocFsm fsm = {};
     CgclState cgcl = {};
+    opd2515_charge::ChargeHeat heat = {};
     SvoocCurveState curve = {};
     SvoocThermalGate gate = {};
     PumpLook masterLook = {}, slaveLook = {};
@@ -423,6 +425,15 @@ bool revoked() { return __atomic_load_n(&gFc.revoked, __ATOMIC_SEQ_CST) != 0u; }
 
 bool switchOn(OpdChargeSwitch which) { return __atomic_load_n(&gFc.sw[which], __ATOMIC_ACQUIRE) != 0u; }
 bool guards() { return switchOn(kOpdChargeGuards); }
+
+// The thermal pressure a session goes by.
+__attribute__((noinline))
+uint8_t chargePressure() {
+    int32_t dieDeciC = 0, caseDeciC = 0;
+    uint8_t profile = 0u;
+    const uint8_t now = opd2515_thermal_get_heat(&dieDeciC, &caseDeciC, &profile);
+    return guards() ? opd2515_charge::chargeHeatStep(gFc.heat, now, profile, dieDeciC, caseDeciC) : now;
+}
 
 // What a session may have. 0 also while the system sleeps, in a dark wake, and once the charger was taken away from this thread.
 uint32_t armedNow() {
@@ -1100,7 +1111,7 @@ const char *svoocSlowTick(BbI2cBus &mb, SvoocRun &run, uint32_t dtMs) {
     {
         const int32_t shellDeci = estimateShellDeciC(effTemp);
         const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
-        const uint8_t press = opd2515_thermal_get_pressure();
+        const uint8_t press = chargePressure();
         const uint8_t newPressCap = thermalPressureMaxLevel(press);
         const uint8_t newTherm = (newCgcl < newPressCap) ? newCgcl : newPressCap;
         if (newTherm != thermalCap) {
@@ -1170,7 +1181,7 @@ void runSvoocSession(uint8_t initLevel) {
     gFc.lastLoggedP12 = -9999;
     gFc.lastLoggedP67 = -9999;
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
-    const uint8_t initPressCap = thermalPressureMaxLevel(opd2515_thermal_get_pressure());
+    const uint8_t initPressCap = thermalPressureMaxLevel(chargePressure());
     thermalCap = (initCgcl < initPressCap) ? initCgcl : initPressCap;
     uint8_t effInit = (initLevel < sessionCap) ? initLevel : sessionCap;
     if (thermalCap < effInit) effInit = thermalCap;
@@ -1470,7 +1481,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     gFc.lastLoggedP12 = -9999;
     gFc.lastLoggedP67 = -9999;
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
-    const uint8_t initPressCap = thermalPressureMaxLevel(opd2515_thermal_get_pressure());
+    const uint8_t initPressCap = thermalPressureMaxLevel(chargePressure());
     uint8_t thermalCap = (initCgcl < initPressCap) ? initCgcl : initPressCap;
     const uint32_t pdoMaxMa = (sel.ppsMaxMa < kPpsHardMaxMa) ? sel.ppsMaxMa : kPpsHardMaxMa;
     uint32_t targetMa = static_cast<uint32_t>(initLevel) * 100u;
@@ -1670,7 +1681,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
         }
         const int32_t shellDeci = estimateShellDeciC(effTemp);
         const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
-        const uint8_t press = opd2515_thermal_get_pressure();
+        const uint8_t press = chargePressure();
         const uint8_t newPressCap = thermalPressureMaxLevel(press);
         const uint8_t newTherm = (newCgcl < newPressCap) ? newCgcl : newPressCap;
         if (newTherm != thermalCap) {

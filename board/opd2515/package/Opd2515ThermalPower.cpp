@@ -3097,6 +3097,15 @@ extern "C" uint8_t opd2515_thermal_get_pressure(void) {
     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
 }
 
+// The pressure as above and what it is made of, for the charging limits. kTsensInvalidDeciC: not known, or the thermal control is off.
+extern "C" uint8_t opd2515_thermal_get_heat(int32_t *dieDeciC, int32_t *caseDeciC, uint8_t *profile) {
+    const bool on = __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u;
+    *dieDeciC = on ? __atomic_load_n(&gTsens.last.overallMaxDeciC, __ATOMIC_RELAXED) : kTsensInvalidDeciC;
+    *caseDeciC = on ? gGov.lastShellDeciC : kTsensInvalidDeciC;
+    *profile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+}
+
 extern "C" uint32_t opd2515_thermal_get_reported_level(void) {
     return __atomic_load_n(&gGov.reportedLevel, __ATOMIC_ACQUIRE);
 }

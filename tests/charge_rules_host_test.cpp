@@ -90,9 +90,42 @@ void testRelease() {
     assert(!a.held && !a.leaving);
 }
 
+// Every step of the die and of the case, in each profile, up and down.
+void testHeat() {
+    using namespace opd2515_power;
+    for (uint8_t profile = 0u; profile < 3u; ++profile) {
+        const ThermalPolicyParams &own = thermalPolicyParams(profile), &bal = thermalPolicyParams(kThermalProfileBalanced);
+        ChargeHeat h = {};
+        uint8_t ownDie = 0u, balDie = 0u;
+        int32_t ownGear = -1, balGear = -1;
+        for (int32_t t = 0; t <= 2 * 900; ++t) {
+            const int32_t up = t <= 900 ? t : 1800 - t;                // 0..90 K and back
+            const int32_t die = 250 + up, shell = 200 + up / 2;
+            ownDie = diePressureStepProfile(die, ownDie, own);
+            balDie = diePressureStepProfile(die, balDie, bal);
+            ownGear = shellGearStep(ownGear, shell + own.shellOffsetDeciC);
+            balGear = shellGearStep(balGear, shell + bal.shellOffsetDeciC);
+            const uint8_t oc = shellGearPressure(ownGear), bc = shellGearPressure(balGear);
+            const uint8_t mine = ownDie > oc ? ownDie : oc, theirs = balDie > bc ? balDie : bc;
+            assert(chargeHeatStep(h, mine, profile, die, shell) == (mine > theirs ? mine : theirs));
+        }
+    }
+    ChargeHeat h = {};
+    // The performance profile at 42 C and at 90 C in the chip: 0 by its own limits, 1 for charging.
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, 500, 420) == 1u);
+    h = {};
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, 900, 300) == 1u);
+    // Nothing known: the governor's word, also when it is blind and says 3. And the balanced profile is the governor's own.
+    h = {};
+    assert(chargeHeatStep(h, 0u, kThermalProfilePerf, kTsensInvalidDeciC, kTsensInvalidDeciC) == 0u);
+    assert(chargeHeatStep(h, 3u, kThermalProfilePerf, kTsensInvalidDeciC, kTsensInvalidDeciC) == 3u);
+    assert(chargeHeatStep(h, 0u, kThermalProfileBalanced, 1000, 500) == 0u);
+}
+
 } // namespace
 
 int main() {
+    testHeat();
     testInputOff();
     testRelease();
     printf("charge_rules_host_test: ALL PASSED\n");

@@ -236,7 +236,15 @@ static void sm8845_usbcon_printf(const char *fmt, ...) {
 }
 static void sm8845_usbcon_register_reset_hook(void (*)(void)) {}
 static int opd2515_buttons_is_screen_off() { return 0; }
-static uint8_t opd2515_thermal_get_pressure() { return 0u; }
+static uint8_t gPressure = 0u, gProfile = 0u;
+static int32_t gDieDeciC = 500, gCaseDeciC = 300;
+static uint8_t opd2515_thermal_get_pressure() { return gPressure; }
+extern "C" uint8_t opd2515_thermal_get_heat(int32_t *die, int32_t *shell, uint8_t *profile) {
+    *die = gDieDeciC;
+    *shell = gCaseDeciC;
+    *profile = gProfile;
+    return gPressure;
+}
 static bool gDark = false;
 static bool opd2515_sys_dark() { return gDark; }
 extern "C" int opd2515_usb_is_host_active(void) { return 0; }
@@ -1132,6 +1140,24 @@ static void testOddCommand() {
     }
 }
 
+// The performance profile allows 43 C at the case where the balanced one allows 41 C. Charging goes by the stricter one.
+static void testHeat() {
+    const Adapter both[] = { kVooc, kPdPps };
+    for (const Adapter kind : both) for (uint32_t guard = 0u; guard < 2u; ++guard) for (uint8_t profile = 0u; profile < 2u; ++profile) {
+        begin(kind);
+        opd2515_fastchg_switch_set(kOpdChargeGuards, guard);
+        gProfile = profile;
+        uint32_t cap = 0u;
+        at(20000u, [] { gCaseDeciC = 420; });                          // the governor's own pressure stays 0
+        at(25000u, [] { assert(gFc.sessionActive != 0u); });
+        run(26);
+        cap = logHas(kind == kVooc ? "p=1 shell" : "PPS THERM cap") ? 1u : 0u;
+        same("charging limited by the balanced profile", cap, guard != 0u && profile == 1u ? 1u : 0u);
+        gProfile = 0u;
+        gCaseDeciC = 300;
+    }
+}
+
 static void testEverything() {
     testCharges();
     testComputer();
@@ -1159,6 +1185,7 @@ int main(int argc, char **) {
     testFaultSeenOnce();
     testSilence();
     testOddCommand();
+    testHeat();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
