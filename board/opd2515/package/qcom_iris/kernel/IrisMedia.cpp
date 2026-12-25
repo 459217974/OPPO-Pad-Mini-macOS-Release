@@ -11,6 +11,7 @@
 #include <string.h>
 #include "QcomIrisDevice.h"
 #include "IrisMedia.h"
+#include "QcomIrisAv1.h"
 extern "C" {
 #include "QcomIrisBuffers.h"
 #include "QcomIrisColor.h"
@@ -23,6 +24,9 @@ extern "C" {
  * returned with the error flag, [13] the last ioctl that failed (code << 16 | errno). */
 extern "C" { extern volatile uint32_t iris_media_stats[14]; }
 volatile uint32_t iris_media_stats[14];
+volatile uint32_t qcom_iris_av1_switches[QcomIrisAv1Switches] = QCOM_IRIS_AV1_DEFAULTS;
+struct qcom_iris_av1_record qcom_iris_av1_records[QCOM_IRIS_AV1_RECORDS];
+volatile uint32_t qcom_iris_av1_record_count, qcom_iris_av1_input_errors;
 
 namespace {
 enum : uint32_t {
@@ -89,6 +93,7 @@ struct Media {
     bool inputOn, outputOn, haveInfo, draining, sourceChange, eos;
     struct qcom_iris_stream_info info;
     uint32_t inCount, outCount;
+    uint32_t av1Records;   /* made for this session (QCOM_IRIS_AV1_SESSION_RECORDS at most) */
     Slot in[MaxInputs], out[MaxCaptures];
 };
 struct Note {   /* what the event thread hands to the sink */
@@ -140,12 +145,15 @@ void noteEvent(Media *m, uint32_t kind, uint32_t event) {
     n.device = m->device; n.kind = kind; n.session = m->id; n.event = event;
     note(n);
 }
-void noteBuffer(Media *m, uint32_t type, uint32_t index, const Slot &slot, uint32_t bytesused, uint32_t flags, uint64_t timestamp) {
+/* `record`: the AV1 record of the buffer (0: none), which the client adds what it did with it to. */
+void noteBuffer(Media *m, uint32_t type, uint32_t index, const Slot &slot, uint32_t bytesused, uint32_t flags, uint64_t timestamp,
+                uint32_t record = 0) {
     Note n = {};
     n.device = m->device; n.kind = EvtDqbuf; n.session = m->id;
     V4l2Buffer &b = n.buffer;
     b.index = index; b.type = type; b.flags = flags; b.memory = MemoryUserPtr; b.length = 1;
     b.sec = int64_t(timestamp);
+    b.sequence = record;
     b.plane.bytesused = bytesused; b.plane.length = slot.length; b.plane.m = slot.user;
     note(n);
 }
@@ -176,12 +184,41 @@ void eventThread(void *, wait_result_t) {
     }
 }
 
+/* ---- the AV1 record (the lock held) ---- */
+struct qcom_iris_av1_record *newRecord(Media *m, uint8_t kind) {
+    if (m->encoder || m->codec != QcomIrisCodecAv1 || m->av1Records >= QCOM_IRIS_AV1_SESSION_RECORDS) return nullptr;
+    ++m->av1Records;
+    struct qcom_iris_av1_record *r = &qcom_iris_av1_records[qcom_iris_av1_record_count % QCOM_IRIS_AV1_RECORDS];
+    *r = {};
+    r->kind = kind;
+    r->session = m->id;
+    qcom_iris_av1_record_count = qcom_iris_av1_record_count + 1;
+    return r;
+}
+/* The record's number, 0 for none. */
+uint32_t recordBuffer(Media *m, uint8_t kind, const struct qcom_iris_frame *f) {
+    struct qcom_iris_av1_record *r = newRecord(m, kind);
+    if (!r) return 0;
+    r->error = f->error;
+    r->no_output = f->no_output;
+    r->corrupt = f->data_corrupt;
+    r->overflow = f->overflow;
+    r->index = f->index;
+    r->bytes = f->data_size;
+    r->flags = f->hfi_flags;
+    r->picture_type = f->picture_type;
+    r->timestamp = f->timestamp;
+    return qcom_iris_av1_record_count;
+}
+
 /* ---- the firmware's callbacks (the lock held, the interrupt thread) ---- */
 void inputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_frame *f) {
     Media *m = ofIris(is);
     if (f->index >= m->inCount) return;
     Slot &slot = m->in[f->index];
     slot.queued = false;
+    if (f->error && m->codec == QcomIrisCodecAv1 && !m->encoder) qcom_iris_av1_input_errors = qcom_iris_av1_input_errors + 1;
+    (void)recordBuffer(m, QcomIrisAv1RecordInput, f);
     noteBuffer(m, TypeOutputMplane, f->index, slot, 0, f->error ? uint32_t(BufFlagError) : 0, f->timestamp);
 }
 void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_frame *f) {
@@ -199,7 +236,7 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
         m->draining = false;
         m->eos = true;
     }
-    noteBuffer(m, TypeCaptureMplane, f->index, slot, f->data_size, flags, f->timestamp);
+    noteBuffer(m, TypeCaptureMplane, f->index, slot, f->data_size, flags, f->timestamp, recordBuffer(m, QcomIrisAv1RecordOutput, f));
     if (f->last && m->eos) { m->eos = false; noteEvent(m, EvtEvent, EventEos); }
 }
 void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris_stream_info *info) {
@@ -208,6 +245,13 @@ void settingsChange(void *, struct qcom_iris_session *is, const struct qcom_iris
     iris_media_stats[2] = iris_media_stats[2] + 1;
     iris_media_stats[7] = info->bit_depth;
     iris_media_stats[8] = info->coded_width << 16 | (info->coded_height & 0xffff);
+    if (struct qcom_iris_av1_record *r = newRecord(m, QcomIrisAv1RecordFormat)) {
+        r->error = !info->supported;
+        r->index = m->outputOn;   /* 1: a change while pictures stream */
+        r->bytes = iris_media_stats[8];
+        r->flags = info->bit_depth;
+        r->picture_type = info->fw_min_count << 16 | (info->output_min_count & 0xffff);
+    }
     if (!info->supported) {
         iris_media_stats[3] = iris_media_stats[3] + 1;   /* not 8 or 10 bits progressive: the client decodes this stream another way */
         m->failed = true;
@@ -242,6 +286,20 @@ void unmapQueue(Media *m, bool input) {
     for (unsigned i = 0; i < count; ++i) unmapSlot(slots[i]);
 }
 
+/* The firmware's messages with "fwlog" on: the kinds that name why a frame was refused (high, error, fatal: 4, 8, 16), added to
+ * those log-video asks for. Off again, errors alone. Sent when it differs from what this run of the firmware was told last; a
+ * firmware never told keeps its own default. */
+void av1FirmwareLog(struct qcom_iris_core *core) {
+    static uint32_t told;
+    static unsigned toldRun;
+    if (told && toldRun != core->firmware_run) told = 0;
+    const uint32_t kinds = qcom_iris_av1_switches[QcomIrisAv1FwLog] ? core->debug_level | 4 | 8 | 16
+                                                                   : told ? (core->debug_level ? core->debug_level : 8 | 16) : 0;
+    if (kinds == told || qcom_iris_core_debug(core, kinds)) return;
+    told = kinds;
+    toldRun = core->firmware_run;
+}
+
 /* iris_open: the core initialized (powered for it, then left to autosuspend), then the session opened for the codec. */
 int openIris(Media *m) {
     struct qcom_iris_core *core = QcomIrisDeviceCore();
@@ -249,6 +307,7 @@ int openIris(Media *m) {
     int r = qcom_iris_core_get(core);
     if (r) return Eio;
     if (core->state != QcomIrisCoreInit) r = qcom_iris_core_init(core);
+    if (!r && !m->encoder && m->codec == QcomIrisCodecAv1) av1FirmwareLog(core);
     qcom_iris_core_put(core);
     if (r) return Eio;
     m->ops.context = m;
@@ -256,6 +315,7 @@ int openIris(Media *m) {
     m->ops.input_done = inputDone; m->ops.output_done = outputDone; m->ops.settings_change = settingsChange; m->ops.failed = sessionFailed;
     qcom_iris_session_init(&m->iris, &m->ops, &core->header_id, &core->packet_id, qcom_iris_core_session_id(core), m->encoder, m->codec,
                            core->num_vpp_pipe);
+    m->iris.comv_margin_told = qcom_iris_av1_switches[QcomIrisAv1Comv] != 0;
     if (qcom_iris_core_add_session(core, &m->iris)) return Ebusy;
     m->added = true;
     if (qcom_iris_session_open(&m->iris)) return Eio;

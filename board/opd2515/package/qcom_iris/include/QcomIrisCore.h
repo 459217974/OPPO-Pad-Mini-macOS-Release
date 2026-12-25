@@ -91,6 +91,8 @@ void qcom_iris_core_put(struct qcom_iris_core *);
 void qcom_iris_core_autosuspend(struct qcom_iris_core *);
 /* iris_hfi_queue_cmd_write (the session's send). */
 int qcom_iris_core_send(struct qcom_iris_core *, const void *message, uint32_t size);
+/* The firmware debug message kinds (qcom_iris_system_debug) of the firmware that runs now; the caller holds a get. */
+int qcom_iris_core_debug(struct qcom_iris_core *, uint32_t level);
 /* Session registry: a session id unique among the open ones, assigned before qcom_iris_session_init uses it. */
 uint32_t qcom_iris_core_session_id(struct qcom_iris_core *);
 int qcom_iris_core_add_session(struct qcom_iris_core *, struct qcom_iris_session *);

@@ -483,7 +483,9 @@ static int queue_buffer(struct qcom_iris_session *s, uint32_t type, uint32_t ind
     b.timestamp = timestamp;
     if (type == QcomIrisBufComv && !release) {
         /* iris_hfi_gen2_set_num_comv */
-        const uint32_t comv = s->fw_min_count ? s->fw_min_count : s->output_min_count;
+        uint32_t comv = s->fw_min_count ? s->fw_min_count : s->output_min_count;
+        /* iris_vpu3x_4x_dec_comv_size allocates three more up to 4K for AV1 */
+        if (s->comv_margin_told && s->codec == QcomIrisCodecAv1 && (uint64_t)s->src_width * s->src_height <= UINT64_C(4096) * 2176) comv += 3;
         const int r = property_u32(s, HFI_PROP_COMV_BUFFER_COUNT, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, comv);
         if (r) return r;
     }
@@ -1076,6 +1078,9 @@ static void frame_flags(const struct qcom_iris_session *s, uint32_t hfi_flags, s
     const bool hidden_ref_ok = !s->encoder && (s->codec == QcomIrisCodecAv1 || s->codec == QcomIrisCodecVp9) &&
                                (noshow || s->frame_info.no_output) && !s->frame_info.data_corrupt && !s->frame_info.overflow;
     f->picture_type = s->frame_info.picture_type;
+    f->no_output = s->frame_info.no_output;
+    f->data_corrupt = s->frame_info.data_corrupt;
+    f->overflow = s->frame_info.overflow;
     f->error = (!hidden_ref_ok && noshow) || s->frame_info.data_corrupt || s->frame_info.overflow;
     f->keyframe = !noshow && (s->frame_info.picture_type & keyframe);
     f->last = (hfi_flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)) != 0;
@@ -1164,6 +1169,7 @@ static void settings_change(struct qcom_iris_session *s)
     info.output_width = s->dst_width; info.output_height = s->dst_height;
     info.output_size = qcom_iris_buffer_size(&q, QcomIrisBufOutput);
     info.output_min_count = s->output_min_count;
+    info.fw_min_count = s->fw_min_count;
     info.bit_depth = p->bit_depth; info.color_info = p->color_info; info.profile = p->profile; info.level = p->level;
     info.supported = supported;   /* 8-bit as NV12, 10-bit as P010 */
     if (!supported) fail(s, HFI_ERROR_STREAM_UNSUPPORTED);

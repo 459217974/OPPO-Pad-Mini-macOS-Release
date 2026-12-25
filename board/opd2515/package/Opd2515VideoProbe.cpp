@@ -21,6 +21,7 @@
 
 #include "Opd2515Rproc.h"
 #include "Opd2515VideoProto.h"
+#include "QcomIrisAv1.h"
 #include "QcomIrisDevice.h"
 extern "C" {
 #include "ArmSmmu4KLive.h"
@@ -685,6 +686,11 @@ static bool hasSubstr(const char *hay, const char *needle) {
     return false;
 }
 
+// With "video av1 fwlog 1": the firmware's first lines about AV1 since "video av1 clear".
+static constexpr uint32_t kAv1FwLines = 32u;
+static char gAv1FwText[kAv1FwLines][120];
+static volatile uint32_t gAv1FwLines;
+
 static void opLog(void *, const char *text) {
     if (!text) return;
     if (hasSubstr(text, "VFW_E") || hasSubstr(text, "iris:")) {
@@ -695,6 +701,10 @@ static void opLog(void *, const char *text) {
     } else {
         uint32_t idx = __atomic_fetch_add(&native_video_fw_lines, 1u, __ATOMIC_RELAXED);
         strlcpy(native_video_fw_text[idx & 3u], text, sizeof(native_video_fw_text[0]));
+    }
+    if (qcom_iris_av1_switches[QcomIrisAv1FwLog] != 0u && gAv1FwLines < kAv1FwLines && qcom_iris_av1_fw_text(text)) {
+        strlcpy(gAv1FwText[gAv1FwLines], text, sizeof(gAv1FwText[0]));
+        gAv1FwLines = gAv1FwLines + 1u;
     }
 }
 
@@ -957,7 +967,7 @@ static bool setupPlatform() {
 }
 
 // ============================================================================
-// Console Commands (`video ro|boot|off|status|vt on|vt status`)
+// Console Commands (`video ro|boot|off|status|vt on|vt status|av1 [...]`)
 // ============================================================================
 __attribute__((noinline))
 static void doVideoRo() {
@@ -1051,7 +1061,56 @@ static void doVideoVtOn() {
                          rc, vt_paravirt_stage);
 }
 
-enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5 };
+// "video av1": the switches, the counters, then what the firmware returned for each session's first buffers.
+__attribute__((noinline))
+static void doVideoAv1() {
+    sm8845_usbcon_printf("\r\n[video] av1:");
+    for (unsigned i = 0; i < QcomIrisAv1Switches; ++i)
+        sm8845_usbcon_printf(" %s=%u", qcom_iris_av1_switch_name(i), qcom_iris_av1_switches[i]);
+    sm8845_usbcon_printf("\r\n[video] av1: input errors=%u dropped: behind a picture=%u timed out=%u, sessions let go=%u, records=%u\r\n",
+                         qcom_iris_av1_input_errors, qcom_iris_av1_superseded_frames, qcom_iris_av1_timed_out_frames,
+                         qcom_iris_av1_restarts, qcom_iris_av1_record_count);
+    static const char *const kMatch[] = {"", " match", " NOMATCH", " oldest"};
+    const uint32_t end = qcom_iris_av1_record_count;
+    for (uint32_t n = end > QCOM_IRIS_AV1_RECORDS ? end - QCOM_IRIS_AV1_RECORDS : 0u; n < end; ++n) {
+        const struct qcom_iris_av1_record r = qcom_iris_av1_records[n % QCOM_IRIS_AV1_RECORDS];
+        if (r.kind == QcomIrisAv1RecordFormat) {
+            sm8845_usbcon_printf("[video] av1 s%u format %ux%u depth=0x%x min buffers fw=%u client=%u%s%s\r\n", r.session, r.bytes >> 16,
+                                 r.bytes & 0xffffu, r.flags, r.picture_type >> 16, r.picture_type & 0xffffu,
+                                 r.index ? " WHILE STREAMING" : "", r.error ? " UNSUPPORTED" : "");
+            continue;
+        }
+        if (r.kind == QcomIrisAv1RecordNone) continue;
+        sm8845_usbcon_printf("[video] av1 s%u %s%u bytes=%u flags=0x%x pic=0x%x ts=%lld%s%s%s%s%s\r\n", r.session,
+                             r.kind == QcomIrisAv1RecordInput ? "in" : "out", r.index, r.bytes, r.flags, r.picture_type,
+                             static_cast<long long>(r.timestamp), r.no_output ? " NO_OUTPUT" : "", r.corrupt ? " CORRUPT" : "",
+                             r.overflow ? " OVERFLOW" : "", r.error ? " error" : "", kMatch[r.match & 3u]);
+    }
+    const uint32_t lines = gAv1FwLines;
+    for (uint32_t i = 0; i < lines && i < kAv1FwLines; ++i) sm8845_usbcon_printf("[video] av1 fw: %s\r\n", gAv1FwText[i]);
+}
+
+// "video av1 <switch> 0|1", "video av1 clear"
+static void setVideoAv1(const char *text) {
+    uint32_t value = 0u;
+    const int at = qcom_iris_av1_parse_switch(text, &value);
+    if (at >= 0) {
+        qcom_iris_av1_switches[at] = value;
+        sm8845_usbcon_printf("\r\n[video] av1 %s=%u, from the next session\r\n", qcom_iris_av1_switch_name(static_cast<unsigned>(at)), value);
+    } else if (strcmp(text, "clear") == 0) {
+        qcom_iris_av1_record_count = 0u;
+        qcom_iris_av1_input_errors = 0u;
+        qcom_iris_av1_superseded_frames = 0u;
+        qcom_iris_av1_timed_out_frames = 0u;
+        qcom_iris_av1_restarts = 0u;
+        gAv1FwLines = 0u;
+        sm8845_usbcon_printf("\r\n[video] av1 record cleared\r\n");
+    } else {
+        sm8845_usbcon_printf("\r\n[video] av1 [clear | td|order|wait|match|capture|comv|fwlog 0|1]\r\n");
+    }
+}
+
+enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5, kCmdAv1 = 6 };
 static volatile uint32_t gPending = kCmdNone;
 static volatile uint32_t gBusy    = 0u;
 
@@ -1063,6 +1122,7 @@ static void videoWorker(void *, wait_result_t) {
     case kCmdOff:    doVideoOff();    break;
     case kCmdStatus: doVideoStatus(); break;
     case kCmdVtOn:   doVideoVtOn();   break;
+    case kCmdAv1:    doVideoAv1();    break;
     default: break;
     }
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
@@ -1088,6 +1148,8 @@ static int parseVideoCmd(const char *line) {
         dispatchVideo(kCmdStatus); return 1;
     }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
+    if (strcmp(line, "video av1") == 0)       { dispatchVideo(kCmdAv1);    return 1; }
+    if (strncmp(line, "video av1 ", 10) == 0) { setVideoAv1(line + 10);    return 1; }
     return 0;
 }
 
@@ -1229,5 +1291,5 @@ extern "C" void opd2515_video_init(void) {
     if (kernel_thread_start(videoBootInitThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     }
-    IOLog("OPD2515-VIDEO: Iris4 QcomIris + VideoToolbox paravirt registered (cmds: video ro|boot|off|status|vt on)\n");
+    IOLog("OPD2515-VIDEO: Iris4 QcomIris + VideoToolbox paravirt registered (cmds: video ro|boot|off|status|vt on|av1)\n");
 }

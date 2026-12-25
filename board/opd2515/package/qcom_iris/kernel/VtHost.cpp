@@ -50,6 +50,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "IrisMedia.h"
+#include "QcomIrisAv1.h"
 #include "QcomIrisColor.h"
 #include <pexpert/pexpert.h>
 
@@ -71,6 +72,7 @@ volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
+volatile uint32_t qcom_iris_av1_superseded_frames, qcom_iris_av1_timed_out_frames, qcom_iris_av1_restarts;
 }
 
 namespace {
@@ -165,6 +167,7 @@ constexpr unsigned OutputBuffers = 4, MaxCaptureBuffers = 32, MaxInputs = 4096;
 // 6 queued (5 with layers 0-1; none with 4). Direct, each held a 4K P010 pool surface
 // (26.7 MB) of the player's: four sessions' 14 were the aerials' 1.49 GB, killed at its memory limit (11-04 on the reference device).
 constexpr unsigned CaptureInFlight = 6;
+constexpr unsigned Av1CaptureInFlight = 14;   // with the AV1 switch "capture"
 // Synchronous dfrms waiting for their frame (the guest sends the next only once one is answered: one at a time per thread).
 constexpr unsigned MaxSyncReplies = 8;
 // Asynchronous frames given and not handed over before a dfrm's reply waits (Apple's host: at most 3 in flight).
@@ -358,6 +361,7 @@ struct Mapped {
 struct Event {
     uint32_t kind, type, index, bytesused, flags;
     int64_t sec;
+    uint32_t record;   // the number of a CAPTURE buffer's AV1 record (0: none)
 };
 
 struct Session {
@@ -409,8 +413,14 @@ struct Session {
     // few seconds, and each kept a 4K hardware decoder and its buffers on the host (500 MB apiece) until the host ran out of memory.
     struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; } inputs[MaxInputs];
     // The presentation times (microseconds, -1 unknown) of the frames given to the device, by frame % FrameTimes; and that of the
-    // last frame handed over with pixels (INT64_MIN: none yet).
-    struct FrameTime { int64_t frame = -1, ptsUs = -1; } frameTimes[FrameTimes];
+    // last frame handed over with pixels (INT64_MIN: none yet). `sequence`: the how-manyth given.
+    struct FrameTime { int64_t frame = -1, ptsUs = -1; uint32_t sequence = 0; } frameTimes[FrameTimes];
+    uint32_t givenCount = 0;
+    // AV1's frames without an answer (av1Unanswered): when a picture last came or, with none waiting before it, a frame was
+    // given; the verdicts since pictures last came steadily, kept when the device session is started again (resumeSession); the
+    // pictures since the last verdict.
+    uint64_t av1QuietSince = 0;
+    unsigned av1Stalls = 0, av1Pictures = 0;
     int64_t lastShownUs = INT64_MIN;
     uint32_t deliveryLimitFps = 0;
     unsigned inputHead = 0, inputTail = 0;
@@ -452,8 +462,8 @@ struct Session {
     uint64_t dbufPauseUntil = 0;   // emitFrame: no Dbuf before this, after one went unanswered
     uint8_t *startMessage = nullptr;
     uint32_t startSize = 0;
-    // The frames given to the device since the last sync sample (Annex B, no parameter sets), while MaxReplay and MaxReplayBytes
-    // hold them all (replayable): a session let go with these behind it starts again from them, at any frame (queueFrame).
+    // The frames given to the device since the last sync sample (Annex B, no parameter sets; AV1 as the player gave it), while
+    // MaxReplay and MaxReplayBytes hold them all (replayable): a session let go with these behind it starts again from them, at any frame (queueFrame).
     struct Saved { int64_t frame; uint8_t *bytes; uint32_t size; int64_t ptsUs; uint8_t tid; } replay[MaxReplay];
     unsigned replayCount = 0;
     uint32_t replaySize = 0;
@@ -553,12 +563,13 @@ void mediaSink(void *context, const uint8_t *event, uint32_t size) {
     uint32_t kind, session;
     memcpy(&kind, event, 4);
     memcpy(&session, event + 4, 4);
-    Event e = {kind, 0, 0, 0, 0, 0};
+    Event e = {kind, 0, 0, 0, 0, 0, 0};
     if (kind == MediaEvtDqbuf && size >= 8 + sizeof(V4l2Buffer)) {
         V4l2Buffer b;
         memcpy(&b, event + 8, 88);
         memcpy(&b.plane, event + 8 + 88, sizeof b.plane);
         e.type = b.type; e.index = b.index; e.bytesused = b.plane.bytesused; e.flags = b.flags; e.sec = b.sec;
+        e.record = b.sequence;
     } else if (kind == MediaEvtEvent && size >= 12) {
         memcpy(&e.type, event + 8, 4);
     }
@@ -1004,6 +1015,7 @@ bool setUpDirect(Session *s) {
 }
 
 // --- The worker: the device's events ---------------------------------------------------------------------------------------
+bool av1Session(const Session *s) { return s->codec == cc("av01"); }
 __attribute__((noinline)) bool setUpCapture(Session *s) {
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
@@ -1028,12 +1040,14 @@ __attribute__((noinline)) bool setUpCapture(Session *s) {
     }
     uint32_t control[2] = {CidMinBuffersForCapture, 0};
     unsigned count = ioctl(s, IocGCtrl, control, sizeof control, sizeof control) ? 8 : control[1] + 2;
+    const unsigned inFlight = av1Session(s) && qcom_iris_av1_switches[QcomIrisAv1Capture] ? Av1CaptureInFlight : CaptureInFlight;
+    if (inFlight > CaptureInFlight && count < inFlight) count = inFlight;
     if (count > MaxCaptureBuffers) count = MaxCaptureBuffers;
     uint32_t request[5] = {count, TypeCaptureMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || !request[0]) { failed(51, r); return false; }
     // Only CaptureInFlight of them used: the rest never queued, never given memory.
-    s->captureCount = request[0] < CaptureInFlight ? request[0] : CaptureInFlight;
+    s->captureCount = request[0] < inFlight ? request[0] : inFlight;
     const bool direct = setUpDirect(s);
     for (unsigned i = 0; i < s->captureCount; ++i) {
         if (!direct && !mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return false;
@@ -1440,7 +1454,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
     const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
-    s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs};
+    s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs, ++s->givenCount};
     s->output[index].queued = true;
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
@@ -1541,6 +1555,151 @@ bool sessionQuiet(const Session *s) {
 
 void closeDevice(Session *s);
 void forgetStartMessage(Session *s);
+void clearReplay(Session *s);
+
+// --- AV1's frames without an answer (QcomIrisAv1.h) ---
+// The device's sequence number of `frame` (the lock held); false for one it was not given, or given FrameTimes frames ago.
+bool av1Sequence(const Session *s, int64_t frame, uint32_t &sequence) {
+    const Session::FrameTime &t = s->frameTimes[uint64_t(frame) % FrameTimes];
+    sequence = t.sequence;
+    return t.frame == frame && t.sequence;
+}
+
+// The `count` waiting frames VideoToolbox gave first, handed over as dropped.
+__attribute__((noinline)) void av1DropFirst(Session *s, unsigned count) {
+    for (; count; --count) {
+        IOLockLock(s->lock);
+        if (!s->outstandingCount) { IOLockUnlock(s->lock); return; }
+        unsigned at = 0;
+        for (unsigned i = 1; i < s->outstandingCount; ++i) if (s->outstanding[i] < s->outstanding[at]) at = i;
+        const int64_t frame = s->outstanding[at];
+        s->outstanding[at] = s->outstanding[--s->outstandingCount];
+        if (s->pendingFrames) --s->pendingFrames;
+        IOLockUnlock(s->lock);
+        handOverDropped(s, frame);
+    }
+}
+
+// The waiting frames given to the device before the `sequence`-th, handed over as dropped; how many.
+__attribute__((noinline)) unsigned av1DropBefore(Session *s, uint32_t sequence) {
+    for (unsigned n = 0;; ++n) {
+        IOLockLock(s->lock);
+        unsigned at = 0;
+        for (uint32_t given; at < s->outstandingCount; ++at)
+            if (av1Sequence(s, s->outstanding[at], given) && qcom_iris_av1_superseded(given, sequence)) break;
+        if (at == s->outstandingCount) { IOLockUnlock(s->lock); return n; }
+        const int64_t frame = s->outstanding[at];
+        s->outstanding[at] = s->outstanding[--s->outstandingCount];
+        if (s->pendingFrames) --s->pendingFrames;
+        IOLockUnlock(s->lock);
+        handOverDropped(s, frame);
+    }
+}
+
+// A picture for `frame` came: the waiting frames given before it never will.
+void av1Supersede(Session *s, int64_t frame) {
+    IOLockLock(s->lock);
+    uint32_t sequence = 0;
+    const bool known = av1Sequence(s, frame, sequence);
+    IOLockUnlock(s->lock);
+    if (known) qcom_iris_av1_superseded_frames = qcom_iris_av1_superseded_frames + av1DropBefore(s, sequence);
+}
+
+// The frame a CAPTURE buffer with a picture or an error is for: the one its timestamp names, or with the switch "match" the one
+// given longest ago of those waiting. Noted in the buffer's record.
+__attribute__((noinline)) int64_t av1Match(Session *s, const Event &e) {
+    int64_t frame = e.sec;
+    uint8_t match = isOutstanding(s, frame) ? QcomIrisAv1Matched : QcomIrisAv1Unmatched;
+    if (match == QcomIrisAv1Unmatched && e.bytesused && qcom_iris_av1_switches[QcomIrisAv1Match]) {
+        uint32_t oldest = 0, sequence;
+        IOLockLock(s->lock);
+        for (unsigned i = 0; i < s->outstandingCount; ++i) {
+            if (!av1Sequence(s, s->outstanding[i], sequence)) continue;
+            if (match == QcomIrisAv1MatchedOldest && !qcom_iris_av1_superseded(sequence, oldest)) continue;
+            match = QcomIrisAv1MatchedOldest;
+            oldest = sequence;
+            frame = s->outstanding[i];
+        }
+        IOLockUnlock(s->lock);
+    }
+    if (e.record && qcom_iris_av1_record_count - e.record < QCOM_IRIS_AV1_RECORDS)
+        qcom_iris_av1_records[(e.record - 1) % QCOM_IRIS_AV1_RECORDS].match = match;
+    return frame;
+}
+
+// The device answered a frame (`picture`: with one), or can from now on: the time without an answer starts again.
+void av1Answered(Session *s, bool picture) {
+    IOLockLock(s->lock);
+    s->av1QuietSince = mach_absolute_time();
+    if (picture && ++s->av1Pictures >= 8) s->av1Stalls = 0;   // fewer also come from a session that then stalls
+    IOLockUnlock(s->lock);
+}
+
+// The slots the device does not hold given back to it, as after a capture event, which a stalled device never sends; in direct mode
+// with a new surface each, up to the first the pool has none for. Whether one was.
+__attribute__((noinline)) bool av1Refill(Session *s) {
+    bool any = false;
+    for (unsigned i = 0; i < s->captureCount; ++i) {
+        if (s->capture[i].queued) continue;
+        if (s->direct && !s->capture[i].memory && !takeSurface(s, i)) break;
+        requeueCapture(s, i);
+        any = any || s->capture[i].queued;
+    }
+    return any;
+}
+
+// Frames the device leaves without an answer handed over as dropped (the lock held, and released meanwhile): the player waits for
+// each, in VTDecompressionSessionWaitForAsynchronousFrames with a lock its other sessions need. Whether anything changed; if not,
+// `deadline` is brought forward to the next look.
+__attribute__((noinline)) bool av1Unanswered(Session *s, AbsoluteTime &deadline) {
+    if (!av1Session(s) || !qcom_iris_av1_switches[QcomIrisAv1Wait] || !s->outstandingCount || s->evict) return false;
+    struct qcom_iris_av1_wait w = {};
+    w.outstanding = s->outstandingCount;
+    w.untaken = s->inputHead - s->inputTail;
+    w.finishing = s->finishWanted;
+    w.draining = s->draining;
+    w.stalls = s->av1Stalls;
+    if (s->captureStreaming)
+        for (unsigned i = 0; i < s->captureCount; ++i) if (!s->capture[i].queued) ++w.missing;
+    w.starved = s->captureStreaming && w.missing == s->captureCount;
+    uint64_t ms, limit;
+    nanoseconds_to_absolutetime(1000000, &ms);
+    nanoseconds_to_absolutetime(uint64_t(qcom_iris_av1_wait_limit(&w)) * 1000000, &limit);
+    const uint64_t quiet = mach_absolute_time() - s->av1QuietSince;
+    const uint64_t quietMs = quiet >= limit ? qcom_iris_av1_wait_limit(&w) : quiet / ms;
+    enum qcom_iris_av1_verdict verdict = qcom_iris_av1_judge(&w, quietMs);
+    if (verdict == QcomIrisAv1Waiting) {
+        if (!w.finishing && s->av1QuietSince + limit < deadline) deadline = s->av1QuietSince + limit;
+        return false;
+    }
+    if (verdict == QcomIrisAv1Refill) {
+        IOLockUnlock(s->lock);
+        const bool any = av1Refill(s);
+        IOLockLock(s->lock);
+        if (any) s->av1QuietSince = mach_absolute_time();
+        // Asking the guest for a surface may take seconds: what came meanwhile (a picture, a finish request, the end) first.
+        if (any || s->stopping || s->evict || s->finishWanted || s->eventHead != s->eventTail) return true;
+        w.missing = 0;
+        verdict = qcom_iris_av1_judge(&w, quietMs);
+    }
+    ++s->av1Stalls;
+    s->av1Pictures = 0;
+    qcom_iris_av1_timed_out_frames = qcom_iris_av1_timed_out_frames + w.outstanding;
+    if (verdict == QcomIrisAv1Restart) {
+        // As when evicted, but not started again from the frames kept: the same ones would stall it the same way.
+        qcom_iris_av1_restarts = qcom_iris_av1_restarts + 1;
+        clearReplay(s);
+        s->evict = true;
+    } else {
+        s->av1QuietSince = mach_absolute_time();
+    }
+    IOLockUnlock(s->lock);
+    IOLog("vt %u av1: %u frames without an answer (%u not taken%s%s), %s\n", s->v4l2, w.outstanding, w.untaken,
+          w.draining ? ", draining" : "", w.starved ? ", no buffer" : "", verdict == QcomIrisAv1Restart ? "session let go" : "dropped");
+    if (verdict == QcomIrisAv1Drop) av1DropFirst(s, w.outstanding);   // those given meanwhile have their own time
+    IOLockLock(s->lock);
+    return true;
+}
 
 // The life log's line for a session's end (dinv, -dec, let go): what was still VideoToolbox's then.
 void logEnd(Session *s, const char *why) {
@@ -1573,6 +1732,20 @@ bool evictNow(Session *s) {
         }
     }
     return mach_absolute_time() >= s->evictDrainUntil;
+}
+
+// The dfin of a session whose frames are all handed over, if one waits (the lock held, and released while it is answered).
+__attribute__((noinline)) void finishLetGo(Session *s) {
+    while (s->finishWanted) {
+        Header h;
+        h.type = cc("dfin");
+        memcpy(h.uuid, s->uuid, 16);
+        h.request = s->finishRequest;
+        s->finishWanted = false;
+        IOLockUnlock(s->lock);
+        replyStatus(s->client, h, 0);
+        IOLockLock(s->lock);
+    }
 }
 
 void workerMain(void *argument, wait_result_t) {
@@ -1614,12 +1787,17 @@ void workerMain(void *argument, wait_result_t) {
             }
             if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
+            if (av1Unanswered(s, deadline)) continue;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
         }
         if (idle || (s->evict && !s->stopping && evictNow(s))) {
             // Let go: what still waits and what is inside the codec handed over (dropped), the device session closed. The next
             // frame that is a sync sample starts a new one (queueFrame); those before it are dropped.
             const bool evicted = !idle;
+            // First, in the lock's hold the letting go was decided in: a frame given from here on is not queued (queueFrame), and
+            // every one queued before is handed over below.
+            s->idleClosed = true;
+            s->resync = true;
             discardInputs(s, nullptr, 0);
             if (s->outstandingCount) {
                 IOLockUnlock(s->lock);
@@ -1627,22 +1805,16 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockLock(s->lock);
             }
             s->pendingFrames = 0;
-            s->idleClosed = true;
-            s->resync = true;
             s->evict = false;
             s->evictDrainUntil = 0;
+            s->draining = false;
             // A dfin still waiting: every frame is handed over now.
-            const bool finish = s->finishWanted;
-            Header h;
-            h.type = cc("dfin");
-            memcpy(h.uuid, s->uuid, 16);
-            h.request = s->finishRequest;
-            s->finishWanted = s->draining = false;
+            finishLetGo(s);
             IOLockUnlock(s->lock);
-            if (finish) replyStatus(s->client, h, 0);
             if (evicted) logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
+            finishLetGo(s);   // one that came meanwhile: no worker answers it later
             break;
         }
         if (s->stopping) break;
@@ -1650,23 +1822,29 @@ void workerMain(void *argument, wait_result_t) {
         IOLockUnlock(s->lock);
         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
             if (!s->captureStreaming) setUpCapture(s);
+            if (av1Session(s)) av1Answered(s, false);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
             IOLockLock(s->lock);
             s->output[e.index].queued = false;
             IOLockUnlock(s->lock);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
-            bool handedOver = false;
-            if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
-                handedOver = emitFrame(s, e.index, e.sec, e.bytesused);
-                forgetFrame(s, e.sec);
+            bool handedOver = false, answered = false;
+            const bool av1 = av1Session(s);
+            const int64_t frame = av1 ? av1Match(s, e) : e.sec;
+            if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, frame)) {
+                if (av1 && qcom_iris_av1_switches[QcomIrisAv1Wait]) av1Supersede(s, frame);
+                handedOver = emitFrame(s, e.index, frame, e.bytesused);
+                forgetFrame(s, frame);
+                answered = true;
                 IOLockLock(s->lock);
                 if (s->pendingFrames) --s->pendingFrames;
                 IOLockUnlock(s->lock);
-            } else if ((e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
+            } else if ((e.flags & BufFlagError) && isOutstanding(s, frame)) {
                 // The device could not decode it (after a drain: the references it let go): dropped, now.
-                forgetFrame(s, e.sec);
-                handOverDropped(s, e.sec);
+                forgetFrame(s, frame);
+                handOverDropped(s, frame);
+                answered = true;
                 IOLockLock(s->lock);
                 if (s->pendingFrames) --s->pendingFrames;
                 IOLockUnlock(s->lock);
@@ -1683,6 +1861,7 @@ void workerMain(void *argument, wait_result_t) {
                     requeueCapture(s, i);
                 }
             }
+            if (av1 && answered) av1Answered(s, e.bytesused && !(e.flags & BufFlagError));   // after the surfaces, each of which may take seconds
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endDrain(s);
         } else if (e.kind == MediaEvtError) {
@@ -1780,7 +1959,7 @@ void cmTimeLittle(const uint8_t *big, uint8_t *little) {
 }
 
 bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
-bool rawBitstreamSession(const Session *s) { return s->codec == cc("av01") || s->codec == cc("vp09"); }
+bool rawBitstreamSession(const Session *s) { return av1Session(s) || s->codec == cc("vp09"); }
 uint32_t v4l2Fourcc(uint32_t codec) {
     if (codec == cc("avc1")) return cc("462H");
     if (codec == cc("vp09")) return cc("09PV");   // 'VP90' LE = 0x30395056
@@ -2545,6 +2724,8 @@ void teardown(Session *s) {
     s->idleDrained = false;
     s->statIn = s->statOut = s->statDropped = 0;
     s->lastOutAt = 0;
+    s->givenCount = s->av1Stalls = s->av1Pictures = 0;
+    s->av1QuietSince = 0;
     s->shed = 0;
     s->shedAfter = 0;
     while (s->inputTail != s->inputHead) {
@@ -2901,18 +3082,30 @@ void clearReplay(Session *s) {
     s->replayable = false;
 }
 
+// The bytes of an AV1 sample for the device, at `to`: a temporal unit, with av1C's OBUs if none were sent and it has none.
+uint32_t av1Input(const Session *s, uint8_t *to, const uint8_t *sample, uint32_t size) {
+    return qcom_iris_av1_build(to, sample, size, s->parameterSets, s->parametersSent ? 0 : s->parameterSetsSize,
+                               qcom_iris_av1_switches[QcomIrisAv1Td] != 0);
+}
+
 // The saved frames given to the device again ahead of the next (the lock held, the device session just started again): decoded
 // for the frames after them to refer to, none handed over (not outstanding, emitFrame and feedInput pass them by).
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
         const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
-        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
+        const uint32_t capacity = prefix + saved.size + (av1Session(s) ? QCOM_IRIS_AV1_DELIMITER_BYTES : 0);
+        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
         if (!bytes) return;
-        memcpy(bytes, s->parameterSets, prefix);
-        memcpy(bytes + prefix, saved.bytes, saved.size);
+        uint32_t size = prefix + saved.size;
+        if (av1Session(s)) {
+            size = av1Input(s, bytes, saved.bytes, saved.size);
+        } else {
+            memcpy(bytes, s->parameterSets, prefix);
+            memcpy(bytes + prefix, saved.bytes, saved.size);
+        }
         s->parametersSent = true;
-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, size, capacity, saved.ptsUs, saved.tid};
     }
 }
 
@@ -2940,8 +3133,13 @@ void resumeSession(Session *s) {
     // The same stream: the layers kept stay as they were (frames above them were never given, and nothing can refer to them).
     const int64_t minStepUs = s->minStepUs, lastInputUs = s->lastInputUs;
     const unsigned steps = s->steps;
+    // And an AV1 stream that stalled the device is let go at the first stall again, till pictures come steadily.
+    const unsigned av1Stalls = s->av1Stalls;
     const int error = startSession(s, s->startMessage, s->startSize, false);
     if (error) failed(90, error);
+    IOLockLock(s->lock);   // the new worker reads it
+    s->av1Stalls = av1Stalls;
+    IOLockUnlock(s->lock);
     s->minStepUs = minStepUs;
     s->lastInputUs = lastInputUs;
     s->steps = steps;
@@ -3059,6 +3257,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
     int order = 1;
     PE_parse_boot_argn("vt-order", &order, sizeof order);
+    if (av1Session(s) && !qcom_iris_av1_switches[QcomIrisAv1Order]) order = 0;
     uint32_t control[2] = {CidDecDisplayDelayEnable, 1};
     s->decodeOrder = order && !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
     control[0] = CidDecDisplayDelay;
@@ -3103,31 +3302,6 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
-// Whether an AV1 sample already contains an OBU_SEQUENCE_HEADER (type 1): per AV1-ISOBMFF, av1C configOBUs must only be
-// prepended when the first sample omits the sequence header (some muxers write a stale/mismatched seq header in av1C).
-bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
-    while (p < end) {
-        const uint8_t hdr = *p++;
-        const uint8_t obuType = (hdr >> 3) & 0x0fu;
-        const bool hasExt = (hdr & 0x04u) != 0u;
-        const bool hasSize = (hdr & 0x02u) != 0u;
-        if (hasExt) { if (p >= end) break; ++p; }
-        if (obuType == 1u) return true;
-        if (!hasSize) break;
-        uint64_t sz = 0;
-        unsigned shift = 0;
-        while (p < end && shift < 56) {
-            const uint8_t byte = *p++;
-            sz |= uint64_t(byte & 0x7fu) << shift;
-            if (!(byte & 0x80u)) break;
-            shift += 7;
-        }
-        if (sz > uint64_t(end - p)) break;
-        p += sz;
-    }
-    return false;
-}
-
 // Whether a sample is a sync sample: HEVC IRAP (16-23), H.264 IDR (5), VP9 KEY_FRAME, or AV1 OBU_SEQUENCE_HEADER.
 bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     if (s->codec == cc("vp09")) {
@@ -3140,7 +3314,7 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     }
     if (s->codec == cc("av01")) {
         if (s->statIn == 0) return true;
-        return av1HasSequenceHeader(p, end);
+        return qcom_iris_av1_has_sequence_header(p, uint32_t(end - p));
     }
     while (uint32_t(end - p) > s->nalLength) {
         uint32_t length = 0;
@@ -3165,6 +3339,10 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n);
 // A dfrm: a synchronous one, in decode order, answered after its frame's Demt (answerFrame: Deferred); otherwise answered by the
 // caller with what queueFrame says, at once.
 constexpr int Deferred = 1;
+// queueFrame's when the worker let the device session go while the frame was being copied: given again, it starts a new one or is
+// dropped, as any frame after that.
+constexpr int LetGo = 2;
+constexpr unsigned LetGoTries = 3;
 int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool sync) {
     int64_t frame = 0;
     paramS64(m, n, cc(",frm"), frame);
@@ -3172,7 +3350,17 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     const bool deferred = sync && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
     if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, false};
     IOLockUnlock(s->lock);
-    const int error = queueFrame(s, m, n);
+    int error = queueFrame(s, m, n);
+    for (unsigned tries = 1; error == LetGo && tries < LetGoTries; ++tries) error = queueFrame(s, m, n);
+    if (error == LetGo) {
+        // Dropped, and with it the frames kept to start again from, which it is missing from.
+        IOLockLock(s->lock);
+        clearReplay(s);
+        IOLockUnlock(s->lock);
+        handOverDropped(s, frame, false);
+        vt_host_frames_in = vt_host_frames_in + 1;
+        error = 0;
+    }
     if (!deferred && !sync && !error) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
@@ -3224,23 +3412,22 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             }
             if (!sync) {
                 IOLockLock(s->lock);
-                replayInputs(s);
+                if (!s->resync) replayInputs(s);
                 IOLockUnlock(s->lock);
             }
             IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
                   sync ? 0 : s->replayCount);
         }
-        s->resync = false;
+        // resync is off again since startSession; the new worker may have set it once more by now.
     }
-    if (!s->outputStreaming) return -12902;
+    if (!s->outputStreaming) return s->resync ? LetGo : -12902;
     const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return -12904;
     uint32_t at = 0;
     const uint8_t start[4] = {0, 0, 0, 1};
-    if (!s->parametersSent) {
-        const bool skipAv1Config = (s->codec == cc("av01")) && av1HasSequenceHeader(sdat.body, sdat.body + sdat.size);
-        if (!skipAv1Config && s->parameterSetsSize) {
+    if (!s->parametersSent && !av1Session(s)) {
+        if (s->parameterSetsSize) {
             memcpy(bytes, s->parameterSets, s->parameterSetsSize);
             at = s->parameterSetsSize;
         }
@@ -3250,8 +3437,11 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
-    if (rawBitstreamSession(s)) {
-        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
+    if (av1Session(s)) {
+        at = av1Input(s, bytes, sdat.body, sdat.size);   // within capacity: its 64 spare bytes hold the delimiter
+        s->parametersSent = true;
+    } else if (rawBitstreamSession(s)) {
+        /* VP9 (uncompressed/compressed frame) is passed verbatim without Annex B start codes! */
         if (at + sdat.size <= capacity) {
             memcpy(bytes + at, sdat.body, sdat.size);
             at += sdat.size;
@@ -3273,6 +3463,12 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         }
     }
     IOLockLock(s->lock);
+    if (s->resync || !s->workerRunning) {
+        // Queued now, no worker would hand it over and VideoToolbox would wait for it for ever.
+        IOLockUnlock(s->lock);
+        IOFree(bytes, capacity);
+        return LetGo;
+    }
     const int64_t ptsUs = presentationUs(sbuf);
     if (ptsUs >= 0 && s->lastInputUs != INT64_MIN) {
         const int64_t step = ptsUs > s->lastInputUs ? ptsUs - s->lastInputUs : s->lastInputUs - ptsUs;
@@ -3312,11 +3508,13 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     if (sync) { clearReplay(s); s->replayable = true; }
     if (s->replayable) {
         uint8_t *copy = nullptr;
-        if (s->replayCount < MaxReplay && s->replaySize + (at - prefix) <= MaxReplayBytes &&
-            (copy = static_cast<uint8_t *>(IOMalloc(at - prefix)))) {
-            memcpy(copy, bytes + prefix, at - prefix);
-            s->replay[s->replayCount++] = {frame, copy, at - prefix, ptsUs, tid};
-            s->replaySize += at - prefix;
+        const uint8_t *from = av1Session(s) ? sdat.body : bytes + prefix;
+        const uint32_t size = av1Session(s) ? sdat.size : at - prefix;
+        if (s->replayCount < MaxReplay && s->replaySize + size <= MaxReplayBytes &&
+            (copy = static_cast<uint8_t *>(IOMalloc(size)))) {
+            memcpy(copy, from, size);
+            s->replay[s->replayCount++] = {frame, copy, size, ptsUs, tid};
+            s->replaySize += size;
         } else {
             clearReplay(s);
         }
@@ -3324,6 +3522,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
     ++s->pendingFrames;
     ++s->statIn;
+    if (!s->outstandingCount) s->av1QuietSince = mach_absolute_time();
     if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
@@ -3582,19 +3781,23 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         sendToGuest(c, w, buffer);
         break;
     }
-    case cc("dfin"):
-        if (s && s->workerRunning) {
+    case cc("dfin"): {
+        bool taken = false;   // by the worker, which looks for one a last time in the lock's hold it ends in
+        if (s) {
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
+            taken = s->workerRunning;
+            if (taken) {
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
-        } else {
-            replyStatus(c, h, 0);
         }
+        if (taken) IOLockWakeup(s->lock, &s->events, false);
+        else replyStatus(c, h, 0);
         break;
+    }
     case cc("dinv"):
         if (s) logEnd(s, "dinv");
         if (s) teardown(s);
