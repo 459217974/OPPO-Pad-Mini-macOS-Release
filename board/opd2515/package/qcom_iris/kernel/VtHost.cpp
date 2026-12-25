@@ -51,6 +51,7 @@
 #include "VtWire.h"
 #include "VtEncode.h"
 #include "VtRoom.h"
+#include "VtSurface.h"
 #include "IrisMedia.h"
 #include "QcomIrisAv1.h"
 #include "QcomIrisColor.h"
@@ -68,6 +69,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
+volatile uint32_t vt_host_frames_copied;    // decoded into a buffer of the host's own and copied into the player's by the processor
 volatile uint32_t vt_host_error_stage;
 // kern.opd2515.vt_enc_props, for the encoder sessions made from then on. VideoToolbox sends esta inside VTCompressionSessionCreate,
 // before the app can set a property. 0: the device streams from esta on, and the properties it takes only before that (profile,
@@ -877,14 +879,13 @@ int directMode() {
 bool directAllowed() { return directMode() == 1; }
 bool directLayout() { return directMode() != 0; }
 
-// Whether a pool surface lies as the device's CAPTURE layout does: one plane of `length` bytes from the luma's first byte, the
-// chroma at captureStride rows times captureHeight after it, both planes captureStride a row, page aligned.
+// Whether a pool surface of the stream's format lies as the device's CAPTURE layout does.
 bool surfaceFits(const Session *s, const SurfaceView &v, uint64_t length) {
     const bool format = s->captureP010 ? v.format == cc("x420") || v.format == cc("xf20")
                                        : v.format == 875704438 || v.format == 875704422;   // 420v, 420f
-    return format && v.planes == 2 && v.plane[0].bytesPerRow == s->captureStride && v.plane[1].bytesPerRow == s->captureStride &&
-           v.plane[1].offset == v.plane[0].offset + uint64_t(s->captureStride) * s->captureHeight &&
-           v.plane[0].offset + length <= v.size && !((v.base + v.plane[0].offset) & 4095) && !(length & 4095);
+    return format && v.planes == 2 &&
+           deviceLayout({v.base, v.size, {v.plane[0].offset, v.plane[1].offset}, {v.plane[0].bytesPerRow, v.plane[1].bytesPerRow}},
+                        s->captureStride, s->captureHeight, length);
 }
 
 // Dfub: the guest's pending pixel buffers `uuids` (taken with Dbuf, never handed over) back to its pool.
@@ -1199,6 +1200,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         // before it is read.
         if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
         copyFrame(s, buffer, surface);
+        vt_host_frames_copied = vt_host_frames_copied + 1;
         bumpSurfaceSeed(s, surface.id);
     }
     // Demt: the frame, decoded into that pixel buffer.
@@ -3228,31 +3230,8 @@ void pixelBufferAttributes(Session *s) {
     const struct qcom_iris_apple_color ac = qcom_iris_v4l2_to_apple_color(
         s->colorSpace, s->colorYcbcr, s->colorXfer, s->colorQuant);
     // '420v'/'420f' for 8-bit, 'x420'/'xf20' for 10-bit (HDR/full-range).
-    const int format = p->integer(int64_t(qcom_iris_apple_pixel_format(s->tenBit, ac.full_range)));
-    int surfKeys[3] = {}, surfVals[3] = {};
-    unsigned surfCount = 0;
-    if (ac.ycbcr_matrix) {
-        surfKeys[surfCount] = p->string("IOSurfaceYCbCrMatrix");
-        surfVals[surfCount] = p->string(ac.ycbcr_matrix);
-        surfCount++;
-    }
-    if (ac.color_primaries) {
-        surfKeys[surfCount] = p->string("IOSurfaceColorPrimaries");
-        surfVals[surfCount] = p->string(ac.color_primaries);
-        surfCount++;
-    }
-    if (ac.transfer_function) {
-        surfKeys[surfCount] = p->string("IOSurfaceTransferFunction");
-        surfVals[surfCount] = p->string(ac.transfer_function);
-        surfCount++;
-    }
-    const int surfProps = p->dict(surfCount ? surfKeys : nullptr, surfCount ? surfVals : nullptr, surfCount);
-    const int keys[7] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
-                         p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
-    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),
-                           p->integer(directLayout() ? 4096 : 256),
-                           surfProps, p->integer(s->extendBottom)};
-    const int attributes = p->dict(keys, values, s->extendBottom ? 7 : 6);
+    const int attributes = surfaceAttributes(*p, {s->width, s->height, s->extendBottom, qcom_iris_apple_pixel_format(s->tenBit, ac.full_range),
+                                                  s->tenBit, directLayout(), ac.ycbcr_matrix, ac.color_primaries, ac.transfer_function});
     Writer w(buffer, kDpbaCap);
     w.header(cc("Dpba"), 0, s->uuid, 0);
     w.plist(cc(",pba"), *p, attributes);

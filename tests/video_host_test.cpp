@@ -9,6 +9,7 @@
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -639,7 +640,52 @@ static void testEncodeGate() {
     assert(!gate.count() && gate.hold(1, 1, 1, EncodeInFlight + 1));
 }
 
+// The pixel buffers the guest is asked for must hold the device's whole buffer, or every picture is copied. The numbers for 854x480
+// are CoreVideo's of macOS 27.3 (tests/surface_macos_test.mm asks it for every size).
+static void testSurfaceAttributes() {
+    using namespace vtwire;
+    assert(pictureAllocation(854, 480, false) == 647168u);
+    assert(pictureAllocation(1920, 1080, false) == 1920u * 1088u * 3u / 2u);   // whole pages as it is
+    assert(pictureAllocation(3840, 2160, true) == 7680u * 2176u * 3u / 2u);
+    assert(pictureAllocation(854, 480, true) == ((1792u * 480u * 3u / 2u + 4095u) & ~4095u));
+    // The luma a page into the surface: what CoreVideo allocates by itself, and what it is asked for.
+    const SurfaceLayout own = {0x100000000, 651008, {4096, 4096 + 896 * 480}, {896, 896}};
+    assert(!deviceLayout(own, 896, 480, 647168));
+    SurfaceLayout asked = own;
+    asked.size = 647168 + SurfacePage;
+    assert(deviceLayout(asked, 896, 480, 647168) && !deviceLayout(asked, 896, 512, 647168) && !deviceLayout(asked, 1024, 480, 647168));
+    asked.base += 2048;
+    assert(!deviceLayout(asked, 896, 480, 647168));
+
+    const auto written = [](const SurfaceWish &wish) {
+        Plist *p = new Plist();
+        std::vector<uint8_t> out(1024);   // VtHost.cpp's message, which the header shares
+        out.resize(p->write(surfaceAttributes(*p, wish), out.data(), uint32_t(out.size()) - 128));
+        delete p;
+        assert(out.size() > 8 && !memcmp(out.data(), "bplist00", 8));
+        return out;
+    };
+    const auto integer = [](const std::vector<uint8_t> &plist, const char *dict, const char *name) {
+        BplistView view;
+        assert(view.init(plist.data(), uint32_t(plist.size())));
+        uint64_t in = view.top;
+        int64_t value = -1;
+        if (dict) view.forEachDict(view.top, [&](const char *key, uint64_t at) { if (!strcmp(key, dict)) in = at; });
+        view.forEachDict(in, [&](const char *key, uint64_t at) { if (!strcmp(key, name)) assert(view.readInt64(at, value)); });
+        return value;
+    };
+    // The longest one fits its message.
+    const auto direct = written({854, 470, 10, cc("xf20"), true, true, "SMPTE_240M_1995", "ITU_R_709_2", "SMPTE_ST_2084_PQ"});
+    assert(integer(direct, "IOSurfaceProperties", "IOSurfaceAllocSize") == int64_t(pictureAllocation(854, 480, true) + SurfacePage));
+    assert(integer(direct, nullptr, "BytesPerRowAlignment") == 256 && integer(direct, nullptr, "PlaneAlignment") == 4096);
+    assert(integer(direct, nullptr, "ExtendedPixelsBottom") == 10 && integer(direct, nullptr, "Height") == 470);
+    const auto copied = written({854, 480, 0, cc("420v"), false, false, nullptr, nullptr, nullptr});
+    assert(integer(copied, "IOSurfaceProperties", "IOSurfaceAllocSize") == -1 && integer(copied, nullptr, "PlaneAlignment") == 256);
+    assert(integer(copied, nullptr, "BytesPerRowAlignment") == 128 && integer(copied, nullptr, "ExtendedPixelsBottom") == -1);
+}
+
 int main() {
+    testSurfaceAttributes();
     testEncodeGate();
     testCbFaultRecord();
     testHardwareConstants();

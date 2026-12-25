@@ -19,7 +19,7 @@ The following upstream components and derived works are licensed under
   (`https://github.com/UniXNU/UniXNU`, `https://github.com/UniXNU/UniXNU-sheng`)
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Used in: `releases/efi/UniXNU.efi`, `board/opd2515/package/qcom/*`,
-    `board/opd2515/package/qcom_iris/kernel/{VtEncode.h,VtHost.cpp,VtParavirt.cpp,VtRoom.h,VtWire.h}`,
+    `board/opd2515/package/qcom_iris/kernel/{VtEncode.h,VtHost.cpp,VtParavirt.cpp,VtRoom.h,VtSurface.h,VtWire.h}`,
     build/prelink pipeline, and board helpers.
 - **DarwinBoot** (`https://github.com/UniXNU/DarwinBoot`)
   - `Copyright (c) 2026, DarwinBoot contributors. All rights reserved.`

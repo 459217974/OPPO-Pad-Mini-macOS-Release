@@ -922,6 +922,29 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_surface():
+        label = "surface_macos_test"
+        surface_test = ROOT / "tests/surface_macos_test.mm"
+        cmd = ["clang++", "-std=c++17", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2", str(surface_test),
+               "-framework", "Foundation", "-framework", "CoreVideo", "-framework", "IOSurface"]
+        key = _compute_cache_key(label, _collect_local_includes([surface_test], [surface_test.parent]), cmd)
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run([*cmd, "-o", str(exe)], capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_golden():
         label = "ipados27_golden"
         golden_verifier = ROOT / "scripts/extract_ipados27_golden.py"
@@ -1184,6 +1207,8 @@ def gate_c_host_unit_test(
             )
         )
 
+    if run_macos:
+        jobs.append(_run_surface)
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 
