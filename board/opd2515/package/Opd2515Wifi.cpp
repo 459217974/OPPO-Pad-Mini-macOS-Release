@@ -41,6 +41,10 @@ extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
 
+// kern.opd2515.wifi_sleep_dtim: in a system sleep the firmware wakes for one DTIM beacon out of this many. 0 leaves it to the firmware.
+// Broadcast frames after the skipped ones are lost, unicast ones wait in the access point.
+volatile uint32_t opd2515_wifi_sleep_dtim = 0u;
+
 namespace {
 
 using namespace opd2515_wmi;
@@ -844,6 +848,7 @@ constexpr uint32_t kWowIdlePs     = 32u; // idle power save while suspended
 constexpr uint32_t kWowMagic      = 64u; // a magic packet wakes the host
 uint32_t          gWifiWowCfg   = kWowBlockTx | kWowWakeEvents | kWowDataFilter | kWowIdlePs;
 uint32_t          gWifiWowFlags = 0u;   // flags word of WMI_WOW_ENABLE
+uint32_t          gWifiWowDtim  = 0u;   // the last opd2515_wifi_sleep_dtim sent to the firmware
 uint32_t          gWifiWowTries = 0u;   // requests sent by the last wifiWowEnter()
 
 __attribute__((noinline))
@@ -6588,7 +6593,7 @@ void wifiWowReport(int32_t rc, uint32_t ms, uint32_t diag0, uint32_t ce70) {
 __attribute__((noinline))
 int32_t wifiWowAsk(const WowLimits &l, uint64_t startMs) {
     uint8_t buf[0x10u];
-    const uint32_t len = buildWmiWowEnableCmd(buf, (gWifiWowCfg & kWowNoPause) ? 1u : 0u, gWifiWowFlags);
+    const uint32_t len = buildWmiWowEnableCmd(buf, (gWifiWowCfg & kWowNoPause) ? 1u : 0u, sleepWowFlags(gWifiWowFlags, gWifiWowDtim));
     // A log that is on already, by `s6 wifi diag on`, stays as it is.
     const bool logOn = __atomic_load_n(&gWifi.dbglogEnabled, __ATOMIC_ACQUIRE);
     for (;;) {
@@ -6624,6 +6629,11 @@ int32_t wifiWowEnter() {
         (void)wmiSendCmd(kWmiCmdHwDataFilter, buf, buildWmiHwDataFilterCmd(buf, 0u, true, kFilterBroadcast));
     }
     wifiWowOffload(true);
+    const uint32_t dtim = sleepDtim(__atomic_load_n(&opd2515_wifi_sleep_dtim, __ATOMIC_ACQUIRE));
+    if (dtim > 1u || gWifiWowDtim > 1u) {
+        const bool ok = wmiSetVdevParam(kVdevParamMaxLiModDtim, kSleepBeaconsMax) && wmiSetVdevParam(kVdevParamModulatedDtim, dtim > 1u ? dtim : 1u);
+        gWifiWowDtim = ok ? dtim : 0u;
+    }
     // Without WMI_PDEV_PARAM_IDLE_PS_CONFIG the firmware accepts the suspend but WPSS never enters its sleep state.
     if (gWifiWowCfg & kWowIdlePs) {
         (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, kWmiPdevParamIdlePs, 1u));

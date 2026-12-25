@@ -240,11 +240,21 @@ constexpr uint32_t kVdevParamRtsThres         = 0x01u;
 constexpr uint32_t kVdevParamFragThres        = 0x02u;
 constexpr uint32_t kVdevParamListenInterval   = 0x04u; // beacons between two wake-ups in power save
 constexpr uint32_t kVdevParamEnableRtsCts     = 0x2cu;
+constexpr uint32_t kVdevParamModulatedDtim    = 0x7au; // suspended: one wake-up out of this many DTIM beacons
+constexpr uint32_t kVdevParamMaxLiModDtim     = 0x7bu; // the most beacons between two such wake-ups
 constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
+
+// WMI_WOW_ENABLE flags: the whole system sleeps, and the DTIM skipping above is wanted.
+constexpr uint32_t kWowFlagSystemSuspend = 1u << 5, kWowFlagModulatedDtim = 1u << 6;
+constexpr uint32_t kSleepDtimMax = 3u, kSleepBeaconsMax = 6u; // the access point was told 10 beacons, see Opd2515Wpa2.h
+inline uint32_t sleepDtim(uint32_t wanted) { return wanted > kSleepDtimMax ? kSleepDtimMax : wanted; }
+inline uint32_t sleepWowFlags(uint32_t flags, uint32_t dtim) {
+    return dtim > 1u ? flags | kWowFlagSystemSuspend | kWowFlagModulatedDtim : flags;
+}
 constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
 // QCA WCN7750 WMI authentication enum, verified against a public
 // qca_cld3_wcn7750.ko cm_crypto_authmode_to_wmi_authmode disassembly and the
