@@ -31,7 +31,8 @@ from kernel_target import ARCH, TRIPLE, check_object
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
 # What differs between the supported builds and is not in the *-<build>.json descriptions: the kernelcache they were read from
-# and the addresses of AppleARMBacklight (scripts/generate_driver_abi.py prints both).
+# and the addresses of AppleARMBacklight (scripts/generate_driver_abi.py prints both), and the IOSurface members the GPU driver calls
+# (SURF_IMPORTS, below).
 BUILDS = {
     '26C5035r': ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9', {
         '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb11440,

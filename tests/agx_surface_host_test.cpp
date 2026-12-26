@@ -53,11 +53,12 @@ struct Cache final : Object {
     Surface *const surface;
     void *const accelerator;
     const unsigned id;          // 0 is the CPU: a lock does not wait for a "device" with its own number
-    void (*func)(void *, Cache *, unsigned, unsigned long long, unsigned long long) = nullptr;
+    using Func = void (*)(void *, Cache *, unsigned, unsigned long long, unsigned long long);
+    std::atomic<Func> func{nullptr};
     Cache(Surface *s, void *a, unsigned i) : surface(s), accelerator(a), id(i) {}
     void retain() override { ++refs; }
     void release() override;
-    void call(unsigned op, unsigned long long arg = 0) { if (func) func(accelerator, this, op, arg, 0); }
+    void call(unsigned op, unsigned long long arg = 0) { if (const Func f = func) f(accelerator, this, op, arg, 0); }
 };
 
 struct Surface final : Object {
@@ -179,7 +180,9 @@ void entry(void *accelerator, Cache *cache, unsigned op, unsigned long long a, u
 struct Os {
     Gpu &gpu;
     std::mutex tableLock;
-    std::thread::id tableOwner{};
+    std::atomic<std::thread::id> tableOwner{};
+    std::atomic<bool> switchOn{true};                       // agx-cpulock, `gpu cpulock on|off`
+    bool noCache = false;                                   // deviceCacheForAccelerator gives none
     bool threaded = false;
     std::atomic<uint32_t> waits{0}, setCurrents{0};
     std::atomic<uint64_t> clock{0};
@@ -188,6 +191,7 @@ struct Os {
     uint64_t signalled = 0;
     explicit Os(Gpu &g) : gpu(g) {}
 
+    bool on() { return switchOn; }
     bool done(uint32_t f) { return gpu.done(f); }
     int wait(uint32_t f, uint32_t ms) {
         ++waits;
@@ -203,6 +207,7 @@ struct Os {
     uint64_t now() { return clock; }
     void *cacheFor(void *surface) {
         Surface *const s = static_cast<Surface *>(surface);
+        if (noCache) return nullptr;
         s->lock.lock();
         Cache *found = nullptr;
         for (Cache *c : s->caches) if (c->accelerator == &gAccelerator) found = c;
@@ -527,8 +532,60 @@ void anEventIsSignalledAfterTheWrite() {
     const uint32_t f = r.draw(s, slot, kAccessReadWrite);
     SignalRequest q{0, 77, nullptr, -1};
     s.current.load()->call(9, reinterpret_cast<uintptr_t>(&q));
-    CHECK(s.pixels == f && r.os.signalled == 77 && q.result == 0);
+    CHECK(s.pixels == f && r.os.signalled == 77 && q.result == 0 && gStats.early == 0);
+    // The GPU does not finish within the limit: the event is signalled all the same, and counted.
+    const uint32_t g = r.draw(s, slot, kAccessReadWrite);
+    r.gpu.hung = true;
+    r.os.limit = 50;
+    SignalRequest late{0, 78, nullptr, -1};
+    s.current.load()->call(9, reinterpret_cast<uintptr_t>(&late));
+    CHECK(s.pixels != g && r.os.signalled == 78 && late.result == 0 && gStats.late == 1 && gStats.early == 1);
+    CHECK(s.cpuLock(false) && gStats.late == 2 && gStats.early == 1);     // a lock that runs out is late, not early
+    r.gpu.hung = false;
+    while (r.gpu.step()) {}
     detach(r.os, gTable, slot);
+}
+
+// agx-cpulock and `gpu cpulock on|off`. Off: no flag for a new client, no name taken, nothing noted, nobody waits.
+void theSwitch() {
+    CHECK(bootSwitch(false, 0) == 1 && bootSwitch(false, 5) == 1 && bootSwitch(true, 1) == 1 && bootSwitch(true, 2) == 1);
+    CHECK(bootSwitch(true, 0) == 0);
+    CHECK(offersLockWaits(true, true, true));
+    CHECK(!offersLockWaits(false, true, true) && !offersLockWaits(true, false, true) && !offersLockWaits(true, true, false));
+    {   // named while off: refused, the surface's reference given back, no cache made
+        Rig r;
+        Surface s;
+        r.os.switchOn = false;
+        CHECK(r.import(s) == -1 && gStats.off == 1 && gStats.named == 0 && s.refs == 1 && s.caches.empty() && gTable.used == 0);
+    }
+    {   // no cache from IOSurface: refused for that reason
+        Rig r;
+        Surface s;
+        r.os.noCache = true;
+        CHECK(r.import(s) == -1 && gStats.nocache == 1 && gStats.off == 0 && s.refs == 1 && gTable.used == 0);
+    }
+    Rig r;
+    Surface s;
+    const int slot = r.import(s);
+    const uint32_t f = r.draw(s, slot, kAccessReadWrite);
+    Cache *const ours = s.current;
+    r.os.switchOn = false;                                  // switched off with a drawing in flight: the lock returns at once
+    CHECK(ours != nullptr && s.cpuLock(false) && s.pixels != f && r.os.waits == 0 && gStats.asked == 0);
+    SignalRequest q{0, 5, nullptr, -1};
+    ours->call(9, reinterpret_cast<uintptr_t>(&q));
+    CHECK(r.os.signalled == 5 && q.result == 0 && r.os.waits == 0 && gStats.early == 0);
+    while (r.gpu.step()) {}
+    const unsigned marks = r.os.setCurrents;
+    CHECK(s.current == nullptr);                            // the lock took our cache off
+    const uint32_t g = r.draw(s, slot, kAccessReadWrite);   // drawn while off: not noted, not made the current one
+    CHECK(r.os.setCurrents == marks && s.current == nullptr);
+    r.os.switchOn = true;
+    CHECK(s.cpuLock(false) && s.pixels != g && r.os.waits == 0);    // nothing noted while off: nothing to wait for
+    while (r.gpu.step()) {}
+    const uint32_t h = r.draw(s, slot, kAccessReadWrite);   // on again: waited for as before
+    CHECK(s.cpuLock(false) && s.pixels == h && r.os.waits == 1);
+    detach(r.os, gTable, slot);
+    CHECK(s.refs == 1 && gTable.used == 0);
 }
 
 void fencesWrapAndComeOutOfOrder() {
@@ -633,6 +690,7 @@ int main() {
     theImportIsTheSurfaces();
     twoProgramsOneSurface();
     anEventIsSignalledAfterTheWrite();
+    theSwitch();
     fencesWrapAndComeOutOfOrder();
     theTableAgainstAMap();
     threads();

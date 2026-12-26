@@ -31,6 +31,16 @@
  * reads back a job which takes longer gets its lock after 250 ms with the picture not finished, as it always did before the driver had
  * caches (`late` counts them). Who wants the end of a long job waits for the command buffer; that wait has no such limit.
  *
+ * What a client is promised, and where that ends. Query's flag 1<<24 tells a client it may leave its waits to IOSurfaceLock. It is
+ * offered only while the switch is on (below) and the table of watched surfaces exists. A name the driver cannot take (no such surface
+ * for the client, an import that is not the surface's memory from its first page, no cache from IOSurface, no room, switch off) still
+ * answers SetMetadata with success: a client that does not know this name stores it and goes on, as the NativeMetal clients do, and none
+ * of them reads back whether it was taken. Such a surface is not waited for; `refused` counts these names, by reason. On the tablet a
+ * test with the flag on is valid only with refused=0.
+ *
+ * Signalling a shared event (operation 9) is the same wait: the event is signalled when the GPU has finished, or when the limit runs
+ * out with the picture not finished (`early`).
+ *
  * Learnt from the OnePlus Pad 2 Pro port, github.com/yzddmr6/onepluspad-2pro-macos, commits 0bc4e3660 and 14e60b833 (MIT): the
  * device cache as the place for this, the control function's operations and their meaning, the trap with a cache that is not
  * listed, and testing against a model of IOSurface.kext. The code is our own; theirs orders all work by surface, ours has one fence.
@@ -78,6 +88,15 @@ template <class At> bool isItsMemory(const Span &import, uint64_t surfaceBytes, 
     if (begin - head != import.first || import.bytes - 1u > ((head + surfaceBytes - 1u) | (kPageBytes - 1u))) return false;
     return import.bytes == kPageBytes || at(import.bytes - kPageBytes - head) == import.last;
 }
+
+// ---- on and off ----
+// The boot argument agx-cpulock sets the switch at the start (absent or not 0: on; 0: off); `gpu cpulock on|off` on the USB console
+// later. Off: Query no longer offers the flag, a name is not taken, a submission notes nothing and a lock waits for nobody. A program
+// that already has the flag keeps it, as a client asks Query once, when it opens the device, and nothing takes the answer back: such a
+// program goes on leaving its waits to IOSurfaceLock, and may read a picture that is not finished, until it opens the device again.
+constexpr uint32_t bootSwitch(bool given, uint32_t value) { return given && value == 0u ? 0u : 1u; }
+// The flag only where a name can be taken: switch on, the table made, and manifests that say what a submission writes.
+constexpr bool offersLockWaits(bool on, bool tableMade, bool manifests) { return on && tableMade && manifests; }
 
 // ---- how long a CPU lock waits, in ms ----
 constexpr uint32_t waitLimitMs(bool compositor) { return compositor ? 50u : 250u; }
@@ -193,7 +212,7 @@ inline bool lastWrite(const Table &t, const void *cache, uint32_t *fence) {
 }
 
 // ---- the driver's side, over the few things it needs from the system ----
-// Os: done(fence), wait(fence, ms) -> 0 or not, limitMs(), now(); cacheFor(surface) -> retained and listed, or null;
+// Os: on(), done(fence), wait(fence, ms) -> 0 or not, limitMs(), now(); cacheFor(surface) -> retained and listed, or null;
 // setControl(cache); current(surface); setCurrent(cache); markValid(cache); signal(event, value); release(object); lockTable(),
 // unlockTable().
 enum : uint32_t { kCacheWait = 2u, kCacheRelease = 3u, kCacheSignal = 9u };
@@ -203,19 +222,23 @@ struct SignalRequest {              // the argument of operation 9 (IOSurfaceDev
     int32_t result;
 };
 struct Stats {
-    uint32_t named, refused;        // surfaces with a cache; names that led to none
-    uint32_t other;                 // of these: the import is not that surface's memory
+    uint32_t named, refused;        // surfaces with a cache; names that led to none, for any reason (no room: Table::full)
+    uint32_t off, unseen, other;    // of these: switch off; no such surface for the client; not that surface's memory from its first page
+    uint32_t nocache;               // of these: IOSurface gave no cache
     uint32_t marks;                 // times a cache was made the current one
     uint32_t asked, waited, late;   // waits asked for; the GPU was not done yet; it was not done in time either
+    uint32_t early;                 // of the late: operation 9 signalled its event with the picture not finished
     uint64_t waitedAbs, longestAbs;
 };
 
+// True: the limit ran out with the GPU not done.
 template <class Os>
-void waitForWriter(Os &os, const Table &t, Stats &s, const void *cache) {
+bool waitForWriter(Os &os, const Table &t, Stats &s, const void *cache) {
     uint32_t fence = 0;
+    if (!os.on()) return false;
     __atomic_add_fetch(&s.asked, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!lastWrite(t, cache, &fence) || os.done(fence)) return;
+    if (!lastWrite(t, cache, &fence) || os.done(fence)) return false;
     const uint64_t began = os.now();
     const bool ok = os.wait(fence, os.limitMs()) == 0;
     const uint64_t took = os.now() - began;
@@ -223,19 +246,21 @@ void waitForWriter(Os &os, const Table &t, Stats &s, const void *cache) {
     if (!ok) __atomic_add_fetch(&s.late, 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s.waitedAbs, took, __ATOMIC_RELAXED);
     if (took > __atomic_load_n(&s.longestAbs, __ATOMIC_RELAXED)) __atomic_store_n(&s.longestAbs, took, __ATOMIC_RELAXED);
+    return !ok;
 }
 
 // The cache's control function. 2, 3 and 9 come without the surface's lock. Everything else is not for us; 4 (the cache goes) and 5
-// come with it, and must do nothing. A wait that ran out counts as over: the lock returns, as it always did, and is counted.
+// come with it, and must do nothing. A wait that ran out counts as over: the lock returns, as it always did, and the event is signalled
+// all the same; both are counted.
 template <class Os>
 void control(Os &os, const Table &t, Stats &s, void *cache, uint32_t operation, uint64_t argument) {
     if (operation == kCacheWait) {
-        waitForWriter(os, t, s, cache);
+        (void)waitForWriter(os, t, s, cache);
     } else if (operation == kCacheRelease) {
         os.release(cache);
     } else if (operation == kCacheSignal) {
         SignalRequest *const r = reinterpret_cast<SignalRequest *>(static_cast<uintptr_t>(argument));
-        waitForWriter(os, t, s, cache);
+        if (waitForWriter(os, t, s, cache)) __atomic_add_fetch(&s.early, 1u, __ATOMIC_RELAXED);
         os.signal(r->event, r->value);
         r->result = 0;
     }
@@ -255,11 +280,18 @@ void detach(Os &os, Table &t, int slot) {
 }
 
 // A surface the client named; takes over the caller's reference to it. Without any lock of the driver: IOSurface takes its own.
+// -1: not taken (the caller counts it as refused; the reason is counted here, no room in the table).
 template <class Os>
 int attach(Os &os, Table &t, Stats &s, void *surface) {
     bool fresh = false;
+    if (!os.on()) {
+        __atomic_add_fetch(&s.off, 1u, __ATOMIC_RELAXED);
+        os.release(surface);
+        return -1;
+    }
     void *const cache = os.cacheFor(surface);
     if (cache == nullptr) {
+        __atomic_add_fetch(&s.nocache, 1u, __ATOMIC_RELAXED);
         os.release(surface);
         return -1;
     }
@@ -282,6 +314,7 @@ int attach(Os &os, Table &t, Stats &s, void *surface) {
 // time it is made volatile. It takes the surface's lock for a moment and leaves its seed alone.
 template <class Os>
 void wrote(Os &os, Table &t, Stats &s, int slot, uint32_t fence) {
+    if (!os.on()) return;
     noteWrite(t, slot, fence);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (os.current(t.entries[slot].surface) != t.entries[slot].cache) {
