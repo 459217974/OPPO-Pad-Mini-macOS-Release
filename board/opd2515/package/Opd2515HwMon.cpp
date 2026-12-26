@@ -1672,7 +1672,7 @@ static void registerSysctls() {
     regChild(&gOidWifiLinkQuality, "wifi_link_quality", kRwIntRoot, sysctlWifiLinkQuality, "I", "Report en0's link quality to macOS (0/1)");
     regChild(&gOidBtLeReset,   "bt_le_reset",  kRwIntRoot, sysctlBtLeReset,   "I", "Reset a Bluetooth chip that refuses all legacy LE commands (0/1)");
     regChild(&gOidUsbNetLazy,  "usbnet_lazy",  kRwIntRoot, sysctlUsbNetLazy,  "I", "en1 looks for frames less often without traffic (0/1)");
-    regChild(&gOidUsbNetDepth, "usbnet_depth", kRwIntRoot, sysctlUsbNetDepth, "I", "USB-C network: frames per transfer on each bulk endpoint (1=one per round, up to 32)");
+    regChild(&gOidUsbNetDepth, "usbnet_depth", kRwIntRoot, sysctlUsbNetDepth, "I", "USB-C network: frames per transfer on each bulk endpoint (32 by default, 1=one per round)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

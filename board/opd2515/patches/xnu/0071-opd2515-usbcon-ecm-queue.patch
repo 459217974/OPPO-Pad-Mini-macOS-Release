@@ -14,8 +14,10 @@ the receive ring, so a slow reader makes the host wait instead of losing frames.
 row that time out or end early set the depth back to 1. An OUT transfer ended at a switch or after
 an early end still gives up the frames the core retired while End Transfer ran.
 
-The default is 1: the endpoints work as before, from the same TRBs and buffers, and the send ring
-uses 32 places. The rings have 128 places; the receive ring uses all of them at every depth.
+The default is 32 (on the tablet 22 MB/s to the host and 29 MB/s from it, 300 MB each way with
+no timeout or early end). Depth 1, also where the DMA area of the queue could not be allocated,
+works as before: the same TRBs and buffers, and the send ring uses 32 places. The rings have 128
+places; the receive ring uses all of them at every depth.
 
 diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 --- a/bsd/dev/sm8845_usbcon.c
@@ -43,7 +45,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  static uint64_t ecm_rx_ok, ecm_rx_drop, ecm_rx_bytes;
  
 +/*
-+ * Queue of the CDC-ECM bulk endpoints, kern.opd2515.usbnet_depth (1 = off, the default).
++ * Queue of the CDC-ECM bulk endpoints, kern.opd2515.usbnet_depth (ECMQ_MAX by default; 1 = off).
 + * With depth N > 1 one Start Transfer posts up to N frames on bulk IN and up to N receive buffers
 + * on bulk OUT. Every frame has a TRB of its own without CHN, so it still ends in a short packet or
 + * a ZLP (CDC ECM 1.2, 3.3.1); a frame of a multiple of 512 B gets a 0-byte TRB after it. The last
@@ -74,7 +76,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 +	const char *why;
 +	uint64_t in_lists, out_lists, in_frames_sent, out_frames;
 +	uint64_t early, timeouts, bad_len, rx_full, start_fail;
-+} ecmq = { .depth = 1u };
++} ecmq = { .depth = ECMQ_MAX };
 +
  #define EARLY_RING_BYTES (64u * 1024u)
  #define RUN_RING_BYTES   (512u * 1024u)
@@ -105,16 +107,16 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 +static void bulk_complete(uint32_t phys);
 +
 +static uint32_t
-+ecm_tx_places(void)
-+{
-+	return os_atomic_load(&ecmq.depth, relaxed) > 1u ? ECM_RING_SLOTS : ECM_RING_ONE;
-+}
-+
-+static uint32_t
 +ecmq_depth_now(void)
 +{
 +	uint32_t d = os_atomic_load(&ecmq.depth, relaxed);
 +	return (ecmq.va != NULL && d > 1u) ? (d > ECMQ_MAX ? ECMQ_MAX : d) : 1u;
++}
++
++static uint32_t
++ecm_tx_places(void)
++{
++	return ecmq_depth_now() > 1u ? ECM_RING_SLOTS : ECM_RING_ONE;
 +}
 +
 +static void

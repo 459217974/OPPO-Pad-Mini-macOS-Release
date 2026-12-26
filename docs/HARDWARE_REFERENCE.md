@@ -70,7 +70,7 @@ sudo sysctl -w kern.opd2515.bt_le_reset=1      # 蓝牙芯片拒绝全部旧式�
 sudo sysctl -w kern.opd2515.wifi_link_quality=0 # 不把 en0 的信号档位（好/差/很弱/断开）报给系统（默认 1，上报）；用 ifconfig -v en0 查看
 sudo sysctl -w kern.opd2515.usbnet_lazy=1      # USB 网卡 en1 空闲时少查收包：1 秒无流量后 16 ms 一次，没有连接时 100 ms（0 为 4 / 20 ms，默认）
                                                # 停顿后的第一个包最多晚 12 ms；串口 usbnet 显示当前间隔和累计次数
-sudo sysctl -w kern.opd2515.usbnet_depth=32    # USB 网卡 en1 每次传输在每个方向最多挂 32 帧（1 为每轮一帧，默认，约 1 MB/s）；2..32 立即生效，同一次开机可来回切
+sudo sysctl -w kern.opd2515.usbnet_depth=1     # USB 网卡 en1 每次传输在每个方向最多挂几帧：默认 32（实测约 22 MB/s 到电脑、29 MB/s 到平板），1 为每轮一帧（约 1 MB/s）；1..32 立即生效，同一次开机可来回切
                                                # 收包缓冲只按接收环的空位挂，满了主机等待，不丢帧；连续 3 个列表超时或提前结束时自动回到 1
                                                # 串口 usbnet 显示深度、列表数、提前结束、超时和回退原因；串口 usbnet depth N 等同这个 sysctl
 sudo sysctl -w kern.opd2515.charge_rescue=1    # 快充线程 10 秒没有动静时，由电池驱动停掉快充、恢复普通充电，之后到重启前不再快充

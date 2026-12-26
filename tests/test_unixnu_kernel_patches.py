@@ -1396,6 +1396,11 @@ int main(void) {
                 )
                 self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
             src = (tmp_dir / source_path).read_text(encoding="utf-8")
+            # The queue is on from boot at its largest depth; ecmq_depth_now() still answers 1 without its DMA area,
+            # and the send ring's size follows that answer.
+            self.assertIn("} ecmq = { .depth = ECMQ_MAX };", src)
+            self.assertIn("return ecmq_depth_now() > 1u ? ECM_RING_SLOTS : ECM_RING_ONE;", src)
+            self.assertLess(src.index("\necmq_depth_now(void)"), src.index("\necm_tx_places(void)"))
 
             parts = [
                 cut(src, "#define ECM_RING_SLOTS", "\n#define EARLY_RING_BYTES"),
