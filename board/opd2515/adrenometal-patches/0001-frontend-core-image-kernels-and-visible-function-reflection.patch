@@ -1,0 +1,1297 @@
+From 48ffaffb119bbfcc5db2c0c19ba161ba1d9e22a3 Mon Sep 17 00:00:00 2001
+From: 459217974 <15320524+459217974@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:27:31 +0800
+Subject: [PATCH] fix(frontend): compile Core Image kernel sources and reflect
+ visible functions
+
+Core Image compiles CIKL and Metal kernel sources with additionalCompilerArguments
+"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__". The source
+compile now passes them after the preprocessor macros; without the macro the runtime
+header Core Image prepends includes CIKernelMetalLib.h, the compile fails and
++[CIKernel kernelsWithString:] answers an empty array (Photo Booth aborts in
+-[PBEffectFishEye init]). The front end's arguments are built in
+CompilerArguments.h (compilerarguments::frontend), which the host test calls.
+
+NBFunction answers the private arguments and returnType for a visible function from
+the metallib's reflection list (FunctionReflection.h), as Apple's Metal does for the
+same bytes; Core Image reads each argument's type, name and dataTypeDescription
+(dataType, typeName) and the return type's dataType, and with no arguments
+CIKernelReflection::consolidate writes through a null pointer. Each argument answers
+its binding type (texture 2, sampler 3, value 18, pointer 28, struct 29), a texture's
+access, and a type object of Metal's class for its kind: MTLTextureReferenceType with
+the texture type, component and depth; MTLPointerType with the pointee's type, size,
+alignment and struct; MTLStructType with its members' struct, array and pointer
+types; no type for a sampler. The objects are made with the argument.
+
+The reflection classes move to ReflectionObjects.h unchanged but for the type name,
+the plain MTLType subclass (NBDataType, which answers a selector it lacks with 0, as
+NBObject does) and an argument's bufferStructType made with the argument.
+
+tools/test-function-reflection.mm (macOS host): Core Image's flags, its CIKL source
+failing without them and compiling with them through the system compiler and the
+frontend's arguments, the objects of 18 visible functions (scalar, vector, matrix,
+struct, array, pointer, reference, texture and sampler parameters) compared with
+Apple's Metal's objects, a struct whose pointers lead back to it, and truncated or
+altered metallibs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CompilerArguments.h               |  65 ++++++
+ FunctionReflection.h              | 329 ++++++++++++++++++++++++++++++
+ NativeBridgeMetalFrontend.mm      | 192 +++--------------
+ README.md                         |  21 ++
+ ReflectionObjects.h               | 228 +++++++++++++++++++++
+ tools/test-function-reflection.mm | 322 +++++++++++++++++++++++++++++
+ 6 files changed, 993 insertions(+), 164 deletions(-)
+ create mode 100644 CompilerArguments.h
+ create mode 100644 FunctionReflection.h
+ create mode 100644 ReflectionObjects.h
+ create mode 100644 tools/test-function-reflection.mm
+
+diff --git a/CompilerArguments.h b/CompilerArguments.h
+new file mode 100644
+index 0000000..d1f2e0e
+--- /dev/null
++++ b/CompilerArguments.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: MIT
++// The front end's arguments of a source compile for a set of MTLCompileOptions, with their private additionalCompilerArguments: compiler
++// flags written as on a command line, which Apple's Metal adds to the front end's arguments.
++//
++// Core Image sets "-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__" for every CIKL and Metal kernel source it compiles
++// (+[CIKernel kernelsWithString:...], macOS 27.3). The runtime header Core Image puts before the kernels includes CIKernelMetalLib.h unless
++// __BUILDING_RUNTIME_COMPILE_HEADER__ is defined, and no system ships that header as a file: without the flags the compile fails with
++// "'CIKernelMetalLib.h' file not found" and kernelsWithString: answers an empty array (Photo Booth aborts on its first effect).
++#pragma once
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
++
++namespace compilerarguments {
++// The flags, or nil for options without any (or an object that does not answer the selector).
++static NSString *additional(MTLCompileOptions *options) {
++ const SEL selector=sel_registerName("additionalCompilerArguments");
++ if(!options || ![options respondsToSelector:selector])return nil;
++ id value=((id (*)(id,SEL))objc_msgSend)(options,selector);
++ return [value isKindOfClass:[NSString class]] && [(NSString *)value length]?(NSString *)value:nil;
++}
++// One argument as the compiler's command line takes it: quoted where it has a space, a tab or a quote.
++static NSString *argument(NSString *text) {
++ if([text rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@" \t\"\\'"]].location==NSNotFound)return text;
++ NSString *escaped=[[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
++ return [NSString stringWithFormat:@"\"%@\"",escaped];
++}
++// The front end's arguments for a set of compile options, as Metal passes them: the language version, math mode and FP32 functions,
++// invariance, size optimization, the preprocessor macros and additionalCompilerArguments, then the module cache directory.
++static NSString *frontend(MTLCompileOptions *options,NSString *moduleCache) {
++ NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
++ const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
++ const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
++ [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
++ const SEL modeSelector=sel_registerName("mathMode"),functionsSelector=sel_registerName("mathFloatingPointFunctions");
++ NSString *modeName=nil,*functionsName=nil;
++ if([options respondsToSelector:modeSelector] && [options respondsToSelector:functionsSelector]) {
++  switch(((NSInteger (*)(id,SEL))objc_msgSend)(options,modeSelector)) {
++   case MTLMathModeSafe:modeName=@"safe";break;
++   case MTLMathModeRelaxed:modeName=@"relaxed";break;
++   case MTLMathModeFast:modeName=@"fast";break;
++  }
++  switch(((NSInteger (*)(id,SEL))objc_msgSend)(options,functionsSelector)) {
++   case MTLMathFloatingPointFunctionsFast:functionsName=@"fast";break;
++   case MTLMathFloatingPointFunctionsPrecise:functionsName=@"precise";break;
++  }
++ }
++ if(modeName && functionsName) {
++  [arguments addObject:[@"-fmetal-math-mode=" stringByAppendingString:modeName]];
++  [arguments addObject:[@"-fmetal-math-fp32-functions=" stringByAppendingString:functionsName]];
++ } else {
++  const BOOL fast=options?((BOOL (*)(id,SEL))objc_msgSend)(options,sel_registerName("fastMathEnabled")):YES;
++  [arguments addObject:fast?@"-ffast-math":@"-fno-fast-math"];
++ }
++ if(options.preserveInvariance)[arguments addObject:@"-fpreserve-invariance"];
++ if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
++ [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
++  [arguments addObject:argument([NSString stringWithFormat:@"-D%@=%@",name,value])];
++ }];
++ if(NSString *extra=additional(options))[arguments addObject:extra];
++ [arguments addObject:argument([@"-fmodules-cache-path=" stringByAppendingString:moduleCache])];
++ return [arguments componentsJoinedByString:@" "];
++}
++}  // namespace compilerarguments
+diff --git a/FunctionReflection.h b/FunctionReflection.h
+new file mode 100644
+index 0000000..eb2aa93
+--- /dev/null
++++ b/FunctionReflection.h
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: MIT
++// The parameters and the return type of a visible ([[stitchable]]) function, read from its metallib, as Apple's Metal answers them through
++// the private MTLFunction `arguments` and `returnType`.
++//
++// Core Image reads them for every kernel of a library it compiles from CIKL or Metal source (+[CIKernel kernelsWithString:...]): for each
++// argument its `type`, `name` and `dataTypeDescription` (`dataType`, and `typeName` for a struct), and `returnType.dataType`. With no
++// arguments CIKernelReflection::consolidate writes through a null pointer.
++//
++// Where the metallib keeps them (macOS 27's MTLCompiler, its source compile and the files built by `metal`):
++//   - the function list entry NAMEd as the function has TYPE 4 (visible) and RFLT, a u64 offset into the reflection list;
++//   - the header extension after the function list (tags, up to ENDT) has RLST: u64 offset and u64 size of the reflection list;
++//   - at RLST + RFLT: a u32 entry size, then RBUF, a u32 length and the bytes: zero padding, then a FlatBuffers buffer with file
++//     identifier "AIRR";
++//   - the buffer's root table, field 1: a vector of nodes; a node is a table, field 0 a u32 kind and field 1 its payload table. Nodes name
++//     each other by their index in that vector.
++// Node kinds (the low 16 bits; the high bits are 0x0008 for every node but the function):
++//   0x0004 function: payload field 0 its name, field 1 the signature: field 0 the return type's node (0: void), field 1 a vector of
++//          parameter nodes
++//   0x0002 parameter: field 0 the type's node, field 1 the name
++//   0x1002-0x100e, 0x1010 scalar: bool, char, uchar, short, ushort, int, uint, long, ulong, half (0x100d), float (0x100e), bfloat (0x1010)
++//   0x1011 vector, 0x1012 packed vector: field 3 the element's node, field 4 the count
++//   0x1013 matrix: field 3 the element's node, field 4 the columns, field 5 the rows
++//   0x1015 pointer, 0x1016 reference: field 0 the size, field 1 the alignment, field 3 the pointee's node
++//   0x1018 array: field 0 the size, field 1 the alignment, field 3 the element's node, field 4 the count
++//   0x2000 metal::array
++//   0x2002-0x2011 texture (1d, 1d_array, 2d, 2d_array, 3d, cube, cube_array, 2d_ms, 2d_ms_array, buffer, then depth2d, depth2d_array,
++//          depthcube, depthcube_array, depth2d_ms, depth2d_ms_array): field 3 the element's node, field 4 a u8 access (1 read, 2 write,
++//          3 read_write, 4 sample)
++//   0x2012 sampler
++//   0x101c struct: field 0 the size, field 1 the alignment, field 3 the name, field 4 a vector of member nodes
++//   0x101b struct member: field 0 the offset, field 2 the type's node, field 3 the name
++// Vectors, matrices, structs and arrays carry their size and alignment in fields 0 and 1; a scalar carries neither.
++// Apple's Metal answers the same values for the same metallib (macOS 27.3, Apple M5; tools/test-function-reflection.mm compares the two),
++// except in three places where its answer does not describe the type and this one does: an array's element type when the element is a
++// vector (Apple's Metal answers 137), an array's stride (it answers the alignment) and the size and alignment of a pointer's pointee
++// that is itself a pointer (it answers 4 and 4).
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace functionreflection {
++// MTLDataType values, and the private ones Apple's Metal answers for a stitchable function.
++constexpr uint64_t kNone=0,kStruct=1,kArray=2,kFloat=3,kHalf=16,kInt=29,kUInt=33,kShort=37,kUShort=41,kChar=45,kUChar=49,kBool=53,
++                   kTexture=58,kSampler=59,kPointer=60,kVoid=61,kLong=81,kULong=85,kBFloat=121;
++constexpr uint64_t kFloat2x2=7,kHalf2x2=20;
++// The argument `type` (MTLBindingType's private values) of a texture, a sampler, a parameter passed by value, through a pointer or
++// reference, or as a struct.
++constexpr uint64_t kBindingTexture=2,kBindingSampler=3,kBindingValue=18,kBindingPointer=28,kBindingStruct=29;
++// MTLBindingAccess.
++constexpr uint64_t kReadOnly=0,kReadWrite=1,kWriteOnly=2;
++
++struct Type;
++struct Member {
++ std::string name;
++ uint64_t offset=0;
++ std::shared_ptr<Type> type;
++};
++struct Type {
++ uint64_t dataType=kNone;
++ std::string typeName;            // a struct's name where Apple's Metal answers it: a parameter's, its pointee's and the return's, empty
++                                  // for any type reached through a struct member
++ std::vector<Member> members;     // a struct's
++ uint64_t size=0,alignment=0;     // in memory: a pointer's pointee answers them
++ std::shared_ptr<Type> element;   // a pointer's pointee, an array's element, a texture's component (nullptr where its node is unread)
++ uint64_t length=0;               // an array's element count
++ uint64_t textureType=0;          // a texture's MTLTextureType
++ uint64_t access=kReadOnly;       // a texture's
++ bool depth=false;                // a depth texture
++};
++struct Argument {
++ std::string name;
++ uint64_t bindingType=kBindingValue;
++ uint64_t access=kReadOnly;       // a texture's access, read-only for any other parameter
++ Type type;                       // unused for a sampler, which Apple's Metal answers with no type
++};
++struct Function {
++ Type returnType;
++ std::vector<Argument> arguments;
++};
++
++namespace detail {
++constexpr unsigned kTypesPerParameter=4096;
++// Pointees read below a parameter: a struct whose pointers lead back to it describes itself again at each level (Apple's Metal does not
++// stop, and overflows its stack).
++constexpr unsigned kPointeeLevels=4;
++struct Bytes {
++ const uint8_t *p;size_t n;
++ bool has(size_t at,size_t size) const {return at<=n && size<=n-at;}
++ uint16_t u16(size_t at) const {uint16_t v;memcpy(&v,p+at,2);return v;}
++ uint32_t u32(size_t at) const {uint32_t v;memcpy(&v,p+at,4);return v;}
++ uint64_t u64(size_t at) const {uint64_t v;memcpy(&v,p+at,8);return v;}
++};
++// A FlatBuffers table (at 0: none): the field's position, 0 for a field the table leaves out (or one out of bounds).
++struct Table {
++ const Bytes *b;size_t at;
++ size_t field(unsigned k) const {
++  if(!at || !b->has(at,4))return 0;
++  int32_t back;memcpy(&back,b->p+at,4);
++  const int64_t vtable=(int64_t)at-back;
++  if(vtable<0 || !b->has((size_t)vtable,4))return 0;
++  const uint16_t size=b->u16((size_t)vtable);
++  if(4+2*(size_t)k+2>size || !b->has((size_t)vtable,size))return 0;
++  const uint16_t offset=b->u16((size_t)vtable+4+2*k);
++  return offset && b->has(at+offset,4)?at+offset:0;
++ }
++ uint32_t u32(unsigned k) const {const size_t f=field(k);return f?b->u32(f):0;}
++ uint8_t u8(unsigned k) const {const size_t f=field(k);return f?b->p[f]:0;}
++ // The object a reference field points at (0: none).
++ size_t ref(unsigned k) const {
++  const size_t f=field(k);if(!f)return 0;
++  const size_t to=f+b->u32(f);
++  return b->has(to,4)?to:0;
++ }
++ Table table(unsigned k) const {return {b,ref(k)};}
++ bool string(unsigned k,std::string &out) const {
++  const size_t s=ref(k);if(!s)return false;
++  const uint32_t n=b->u32(s);if(!b->has(s+4,n))return false;
++  out.assign((const char *)b->p+s+4,n);return true;
++ }
++ // A vector of u32: its count and where the first element is.
++ bool words(unsigned k,uint32_t &count,size_t &first) const {
++  const size_t v=ref(k);if(!v)return false;
++  count=b->u32(v);first=v+4;
++  return b->has(first,4*(size_t)count);
++ }
++};
++struct Graph {
++ Bytes b;
++ std::vector<std::pair<uint32_t,Table>> nodes;   // kind, payload
++ mutable unsigned budget=0;                       // types still to read for this parameter (or the return type): nodes may
++                                                  // share members
++ bool kind(uint32_t node,uint32_t &k,Table &payload) const {
++  if(node>=nodes.size())return false;
++  k=nodes[node].first&0xffff;payload=nodes[node].second;return true;
++ }
++ static uint64_t scalar(uint32_t k) {
++  switch(k) {
++   case 0x1002:return kBool;case 0x1003:return kChar;case 0x1004:return kUChar;case 0x1005:return kShort;case 0x1006:return kUShort;
++   case 0x1007:return kInt;case 0x1008:return kUInt;case 0x1009:return kLong;case 0x100a:return kULong;case 0x100d:return kHalf;
++   case 0x100e:return kFloat;case 0x1010:return kBFloat;
++   default:return kNone;
++  }
++ }
++ static uint64_t scalarSize(uint32_t k) {
++  switch(k) {
++   case 0x1002:case 0x1003:case 0x1004:return 1;
++   case 0x1005:case 0x1006:case 0x100d:case 0x1010:return 2;
++   case 0x1009:case 0x100a:return 8;
++   default:return 4;
++  }
++ }
++ static bool texture(uint32_t k) {return k>=0x2002 && k<=0x2011;}
++ // MTLTextureType of each texture kind, 0x2002 on.
++ static uint64_t textureType(uint32_t k) {
++  static const uint8_t types[16]={0,1,2,3,7,5,6,4,8,9,2,3,5,6,4,8};
++  return texture(k)?types[k-0x2002]:0;
++ }
++ static uint64_t access(uint8_t code) {return code==2?kWriteOnly:code==3?kReadWrite:kReadOnly;}
++ // The type at a node, as Apple's Metal describes it; kNone for a kind not listed above. `named`: the type is not reached through a
++ // struct member, so a struct keeps its name. `pointees`: how many pointers lead to it.
++ bool type(uint32_t node,Type &out,unsigned depth,bool named,unsigned pointees=0) const {
++  uint32_t k;Table p{&b,0};
++  if(depth>16 || !budget || !kind(node,k,p))return false;
++  budget--;
++  out=Type();
++  out.size=p.u32(0);out.alignment=p.u32(1);
++  if(const uint64_t s=scalar(k)){out.dataType=s;out.size=out.alignment=scalarSize(k);return true;}
++  if(texture(k)) {
++   out.dataType=kTexture;out.textureType=textureType(k);out.depth=k>=0x200c;out.access=access(p.u8(4));
++   uint32_t ek;Table ep{&b,0};
++   if(kind(p.u32(3),ek,ep) && scalar(ek)){out.element=std::make_shared<Type>();out.element->dataType=scalar(ek);}
++   return true;
++  }
++  switch(k) {
++   case 0x1011:case 0x1012: {
++    uint32_t ek;Table ep{&b,0};
++    const uint32_t count=p.u32(4);
++    if(!kind(p.u32(3),ek,ep))return false;
++    const uint64_t element=scalar(ek);
++    if(element && count>=2 && count<=4)out.dataType=element+count-1;
++    return true;
++   }
++   case 0x1013: {
++    uint32_t ek;Table ep{&b,0};
++    const uint32_t columns=p.u32(4),rows=p.u32(5);
++    if(!kind(p.u32(3),ek,ep))return false;
++    const uint64_t base=ek==0x100e?kFloat2x2:ek==0x100d?kHalf2x2:0;
++    if(base && columns>=2 && columns<=4 && rows>=2 && rows<=4)out.dataType=base+(columns-2)*3+(rows-2);
++    return true;
++   }
++   case 0x1015:case 0x1016: {
++    // A pointer kPointeeLevels deep, or one whose pointee does not read, answers no element.
++    out.dataType=kPointer;
++    if(pointees>=kPointeeLevels)return true;
++    auto pointee=std::make_shared<Type>();
++    if(type(p.u32(3),*pointee,depth+1,named,pointees+1))out.element=std::move(pointee);
++    return true;
++   }
++   case 0x1018: {
++    out.dataType=kArray;out.length=p.u32(4);
++    out.element=std::make_shared<Type>();
++    return type(p.u32(3),*out.element,depth+1,named,pointees);
++   }
++   case 0x2000:out=Type();return true;   // metal::array: Apple's Metal answers neither a type nor a size
++   case 0x2012:out.dataType=kSampler;return true;
++   case 0x101c: {
++    out.dataType=kStruct;
++    if(named)p.string(3,out.typeName);
++    uint32_t count=0;size_t first=0;
++    if(!p.words(4,count,first))return true;
++    for(uint32_t i=0;i<count;i++) {
++     uint32_t mk;Table mp{&b,0};
++     if(!kind(b.u32(first+4*(size_t)i),mk,mp) || mk!=0x101b)return false;
++     Member m;m.type=std::make_shared<Type>();
++     mp.string(3,m.name);m.offset=mp.u32(0);
++     if(!type(mp.u32(2),*m.type,depth+1,false,pointees))return false;
++     out.members.push_back(std::move(m));
++    }
++    return true;
++   }
++   default:return true;
++  }
++ }
++};
++}  // namespace detail
++
++// The reflection buffer (the FlatBuffers bytes) of the visible function `name` in a metallib (MTLB) file; false when it has none.
++static bool reflectionBuffer(const uint8_t *file,size_t length,const char *name,const uint8_t *&buffer,size_t &size) {
++ using detail::Bytes;
++ const Bytes b{file,length};
++ if(!file || !name || length<88 || memcmp(file,"MTLB",4))return false;
++ const uint64_t listAt=b.u64(24);
++ if(!b.has(listAt,4))return false;
++ const uint32_t count=b.u32(listAt);
++ size_t at=listAt+4;
++ bool found=false,visible=false;uint64_t reflection=0;bool hasReflection=false;
++ for(uint32_t i=0;i<count;i++) {
++  if(!b.has(at,4))return false;
++  const uint32_t entry=b.u32(at);
++  if(entry<8 || !b.has(at,entry))return false;
++  const size_t end=at+entry;
++  std::string entryName;int type=-1;uint64_t rflt=0;bool hasRflt=false;
++  for(size_t t=at+4;t+4<=end && memcmp(file+t,"ENDT",4);) {
++   if(t+6>end)return false;
++   const uint16_t n=b.u16(t+4);const size_t v=t+6;
++   if(n>end-v)return false;
++   if(!memcmp(file+t,"NAME",4))entryName.assign((const char *)file+v,strnlen((const char *)file+v,n));
++   else if(!memcmp(file+t,"TYPE",4) && n>=1)type=file[v];
++   else if(!memcmp(file+t,"RFLT",4) && n>=8){rflt=b.u64(v);hasRflt=true;}
++   t=v+n;
++  }
++  if(!found && entryName==name){found=true;visible=type==4;reflection=rflt;hasReflection=hasRflt;}
++  at=end;
++ }
++ if(!found || !visible || !hasReflection)return false;
++ // The header extension: tags with u16 lengths up to ENDT.
++ uint64_t listOffset=0,listSize=0;bool hasList=false;
++ for(unsigned tags=0;tags<64 && b.has(at,6) && memcmp(file+at,"ENDT",4);tags++) {
++  const uint16_t n=b.u16(at+4);const size_t v=at+6;
++  if(!b.has(v,n))return false;
++  if(!memcmp(file+at,"RLST",4) && n>=16){listOffset=b.u64(v);listSize=b.u64(v+8);hasList=true;}
++  at=v+n;
++ }
++ if(!hasList || !b.has(listOffset,listSize) || reflection>listSize || listSize-reflection<12)return false;
++ const size_t entryAt=listOffset+reflection,listEnd=listOffset+listSize;
++ const uint32_t entry=b.u32(entryAt);
++ if(entry<12 || entry>listEnd-entryAt || memcmp(file+entryAt+4,"RBUF",4))return false;
++ const uint32_t bytes=b.u32(entryAt+8);
++ const size_t data=entryAt+12;
++ if(bytes>entryAt+entry-data)return false;
++ for(size_t pad=0;pad<16 && pad+8<=bytes;pad++) {
++  if(!memcmp(file+data+pad+4,"AIRR",4) && b.u32(data+pad)) {buffer=file+data+pad;size=bytes-pad;return true;}
++  if(file[data+pad])return false;
++ }
++ return false;
++}
++
++// The visible function `name`'s parameters and return type; false when the metallib has no reflection for it. Not inlined: its frame
++// stays out of the caller's.
++__attribute__((noinline)) static bool read(const uint8_t *file,size_t length,const char *name,Function &out) {
++ const uint8_t *buffer=nullptr;size_t size=0;
++ if(!reflectionBuffer(file,length,name,buffer,size))return false;
++ detail::Graph g{{buffer,size},{}};
++ if(size<8)return false;
++ const detail::Table root{&g.b,g.b.u32(0)};
++ if(!g.b.has(root.at,4))return false;
++ uint32_t count=0;size_t first=0;
++ if(!root.words(1,count,first) || count>65536)return false;
++ for(uint32_t i=0;i<count;i++) {
++  const size_t at=first+4*(size_t)i;
++  const detail::Table node{&g.b,at+g.b.u32(at)};
++  if(!g.b.has(node.at,4))return false;
++  g.nodes.push_back({node.u32(0),node.table(1)});
++ }
++ // The function's node: kind 4 with its name.
++ detail::Table function{&g.b,0};
++ for(const auto &n:g.nodes) {
++  std::string nodeName;
++  if(n.first==4 && n.second.at && n.second.string(0,nodeName) && nodeName==name){function=n.second;break;}
++ }
++ if(!function.at)return false;
++ const detail::Table signature=function.table(1);
++ if(!signature.at)return false;
++ out=Function();
++ if(const uint32_t returned=signature.u32(0)) {
++  g.budget=detail::kTypesPerParameter;
++  if(!g.type(returned,out.returnType,0,true))return false;
++ } else out.returnType.dataType=kVoid;
++ uint32_t parameters=0;size_t at=0;
++ if(signature.words(1,parameters,at))for(uint32_t i=0;i<parameters;i++) {
++  uint32_t k;detail::Table p{&g.b,0};
++  if(!g.kind(g.b.u32(at+4*(size_t)i),k,p) || k!=0x0002)return false;
++  Argument a;
++  p.string(1,a.name);
++  const uint32_t typeNode=p.u32(0);uint32_t tk;detail::Table tp{&g.b,0};
++  g.budget=detail::kTypesPerParameter;
++  if(!g.kind(typeNode,tk,tp) || !g.type(typeNode,a.type,0,true))return false;
++  a.bindingType=tk==0x101c?kBindingStruct:tk==0x1015 || tk==0x1016?kBindingPointer:detail::Graph::texture(tk)?kBindingTexture:
++                tk==0x2012?kBindingSampler:kBindingValue;
++  if(a.bindingType==kBindingTexture)a.access=a.type.access;
++  out.arguments.push_back(std::move(a));
++ }
++ return true;
++}
++}  // namespace functionreflection
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 57292e4..27a4f31 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -67,6 +67,9 @@
+ #include "NativeBridgeMetalFrontend.h"
+ #include "NativeGpuTrace.h"
+ #include "NativeGpuLatency.h"
++#include "CompilerArguments.h"
++#include "FunctionReflection.h"
++#include "ReflectionObjects.h"
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+@@ -1176,52 +1179,16 @@ void finish(NSData *lib,NSString *warn,NSString *fail) {
+  memcpy(request.data()+16,text.bytes,text.length);memcpy(request.data()+16+sourceBytes,options,optionBytes);
+  return codeGenRequest(13,request,warnings,failure);
+ }
+-// The front end's arguments for a set of compile options, as Metal passes them: the language version, math mode and FP32 functions,
+-// invariance, size optimization and the preprocessor macros; module caches in this process's temporary directory, which a sandboxed
+-// client may write.
+-static NSString *compileArgument(NSString *text) {
+- if([text rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@" \t\"\\'"]].location==NSNotFound)return text;
+- NSString *escaped=[[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+- return [NSString stringWithFormat:@"\"%@\"",escaped];
+-}
++// The front end's arguments for a set of compile options (CompilerArguments.h), with module caches in this process's temporary directory,
++// which a sandboxed client may write.
+ static NSString *compileArguments(MTLCompileOptions *options) {
+- NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
+- const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
+- const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
+- [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
+- const SEL modeSelector=sel_registerName("mathMode"),functionsSelector=sel_registerName("mathFloatingPointFunctions");
+- NSString *modeName=nil,*functionsName=nil;
+- if([options respondsToSelector:modeSelector] && [options respondsToSelector:functionsSelector]) {
+-  switch(((NSInteger (*)(id,SEL))objc_msgSend)(options,modeSelector)) {
+-   case MTLMathModeSafe:modeName=@"safe";break;
+-   case MTLMathModeRelaxed:modeName=@"relaxed";break;
+-   case MTLMathModeFast:modeName=@"fast";break;
+-  }
+-  switch(((NSInteger (*)(id,SEL))objc_msgSend)(options,functionsSelector)) {
+-   case MTLMathFloatingPointFunctionsFast:functionsName=@"fast";break;
+-   case MTLMathFloatingPointFunctionsPrecise:functionsName=@"precise";break;
+-  }
+- }
+- if(modeName && functionsName) {
+-  [arguments addObject:[@"-fmetal-math-mode=" stringByAppendingString:modeName]];
+-  [arguments addObject:[@"-fmetal-math-fp32-functions=" stringByAppendingString:functionsName]];
+- } else {
+-  const BOOL fast=options?((BOOL (*)(id,SEL))objc_msgSend)(options,sel_registerName("fastMathEnabled")):YES;
+-  [arguments addObject:fast?@"-ffast-math":@"-fno-fast-math"];
+- }
+- if(options.preserveInvariance)[arguments addObject:@"-fpreserve-invariance"];
+- if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
+- [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
+-  [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
+- }];
+  static NSString *cachedModCache=nil;
+  static dispatch_once_t modCacheOnce;
+  dispatch_once(&modCacheOnce,^{
+   const std::string modDir=sandboxpack::findModuleCacheDir();
+   cachedModCache=!modDir.empty()?@(modDir.c_str()):[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"];
+  });
+- [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:cachedModCache])];
+- return [arguments componentsJoinedByString:@" "];
++ return compilerarguments::frontend(options,cachedModCache);
+ }
+ static NSError *nbError(NSString *why) {
+  return [NSError errorWithDomain:@"org.blu-sharky.native-metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:why?:@"refused"}];
+@@ -2213,6 +2180,9 @@ @interface NBFunction : NBObject
+ @property(nonatomic,strong) NBLibrary *library;      // where it came from (stitching reads its bitcode), and the values it was
+ @property(nonatomic,strong) NSData *bitCodeHashData;
+ @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
++@property(nonatomic) BOOL reflectionRead;                   // the next two are read (FunctionReflection.h), once
++@property(nonatomic,strong) NSArray *reflectedArguments;
++@property(nonatomic,strong) MTLType *reflectedReturnType;
+ @end
+ @interface NBFunctionConstant : NSObject
+ @property(nonatomic,copy) NSString *name;
+@@ -6087,126 +6057,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
+ }
+ 
+ // ---- pipeline reflection ----
+-// The `reflection:` of a pipeline's creation, from the runtime's JSON (nmb_*_pipeline_reflection): subclasses of Metal's own reflection
+-// classes (MTLArgument, which also answers MTLBinding's selectors, MTLStructType, MTLStructMember, MTLArrayType, MTLPointerType,
+-// MTLTextureReferenceType and the pipeline reflections), so a caller's class checks pass and a getter not answered here is the base
+-// class's. GFXBench's NGL engine (Aztec Ruins) reads every uniform's offset and every texture's index from it: without it, it binds
+-// nothing and every draw reads zeros.
+-@class NBStructType,NBArrayType,NBPointerType,NBTextureReferenceType;
+-static NSUInteger reflectionValue(NSDictionary *json,NSString *key) {return [json[key] unsignedIntegerValue];}
+-static NBStructType *reflectionStruct(NSDictionary *json);
+-static NBArrayType *reflectionArray(NSDictionary *json);
+-static NBPointerType *reflectionPointer(NSDictionary *json);
+-static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
+-@interface NBTextureReferenceType : MTLTextureReferenceType
+-@property(nonatomic,strong) NSDictionary *json;
+-@end
+-@implementation NBTextureReferenceType
+-- (MTLDataType)dataType {return MTLDataTypeTexture;}
+-- (MTLDataType)textureDataType {return (MTLDataType)reflectionValue(_json,@"dataType");}
+-- (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json,@"textureType");}
+-- (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
+-- (BOOL)isDepthTexture {return [_json[@"depth"] boolValue];}
+-@end
+-@interface NBPointerType : MTLPointerType
+-@property(nonatomic,strong) NSDictionary *json;
+-@end
+-@implementation NBPointerType
+-- (MTLDataType)dataType {return MTLDataTypePointer;}
+-- (MTLDataType)elementType {return (MTLDataType)reflectionValue(_json,@"elementType");}
+-- (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
+-- (NSUInteger)alignment {return reflectionValue(_json,@"alignment");}
+-- (NSUInteger)dataSize {return reflectionValue(_json,@"size");}
+-- (BOOL)elementIsArgumentBuffer {return [_json[@"argumentBuffer"] boolValue];}
+-- (MTLStructType *)elementStructType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
+-- (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
+-@end
+-@interface NBArrayType : MTLArrayType
+-@property(nonatomic,strong) NSDictionary *json;
+-@end
+-@implementation NBArrayType
+-- (MTLDataType)dataType {return MTLDataTypeArray;}
+-- (MTLDataType)elementType {return (MTLDataType)reflectionValue(_json,@"elementType");}
+-- (NSUInteger)arrayLength {return reflectionValue(_json,@"length");}
+-- (NSUInteger)stride {return reflectionValue(_json,@"stride");}
+-- (NSUInteger)argumentIndexStride {return reflectionValue(_json,@"argumentIndexStride");}
+-- (MTLStructType *)elementStructType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
+-- (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
+-- (MTLPointerType *)elementPointerType {return (MTLPointerType *)reflectionPointer(_json[@"pointer"]);}
+-- (MTLTextureReferenceType *)elementTextureReferenceType {return (MTLTextureReferenceType *)reflectionTexture(_json[@"texture"]);}
+-@end
+-@interface NBStructMember : MTLStructMember
+-@property(nonatomic,strong) NSDictionary *json;
+-@end
+-@implementation NBStructMember
+-- (NSString *)name {return _json[@"name"];}
+-- (NSUInteger)offset {return reflectionValue(_json,@"offset");}
+-- (MTLDataType)dataType {return (MTLDataType)reflectionValue(_json,@"dataType");}
+-- (NSUInteger)argumentIndex {return reflectionValue(_json,@"argumentIndex");}
+-- (MTLStructType *)structType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
+-- (MTLArrayType *)arrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
+-- (MTLPointerType *)pointerType {return (MTLPointerType *)reflectionPointer(_json[@"pointer"]);}
+-- (MTLTextureReferenceType *)textureReferenceType {return (MTLTextureReferenceType *)reflectionTexture(_json[@"texture"]);}
+-@end
+-@interface NBStructType : MTLStructType
+-@property(nonatomic,strong) NSArray *memberList;
+-@end
+-@implementation NBStructType
+-- (MTLDataType)dataType {return MTLDataTypeStruct;}
+-- (NSArray<MTLStructMember *> *)members {return _memberList;}
+-- (MTLStructMember *)memberByName:(NSString *)name {
+- for(NBStructMember *member in _memberList)if([member.name isEqualToString:name])return member;
+- return nil;
+-}
+-@end
+-static NBStructType *reflectionStruct(NSDictionary *json) {
+- if(![json isKindOfClass:[NSDictionary class]])return nil;
+- NSMutableArray *members=[NSMutableArray array];
+- for(NSDictionary *m in json[@"members"]){NBStructMember *member=[NBStructMember new];member.json=m;[members addObject:member];}
+- NBStructType *type=[NBStructType new];type.memberList=members;return type;
+-}
+-static NBArrayType *reflectionArray(NSDictionary *json) {
+- if(![json isKindOfClass:[NSDictionary class]])return nil;
+- NBArrayType *type=[NBArrayType new];type.json=json;return type;
+-}
+-static NBPointerType *reflectionPointer(NSDictionary *json) {
+- if(![json isKindOfClass:[NSDictionary class]])return nil;
+- NBPointerType *type=[NBPointerType new];type.json=json;return type;
+-}
+-static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
+- if(![json isKindOfClass:[NSDictionary class]])return nil;
+- NBTextureReferenceType *type=[NBTextureReferenceType new];type.json=json;return type;
+-}
+-// One argument: MTLArgument's getters, and MTLBinding's (with MTLBufferBinding's, MTLTextureBinding's and MTLThreadgroupBinding's),
+-// whose `type` values are MTLArgumentType's.
+-@interface NBArgument : MTLArgument
+-@property(nonatomic,strong) NSDictionary *json;
+-@property(nonatomic,strong) NBStructType *madeStruct;   // made once: callers walk its members by identity
+-@end
+-@implementation NBArgument
+-- (NSString *)name {return _json[@"name"];}
+-- (MTLArgumentType)type {return (MTLArgumentType)reflectionValue(_json,@"type");}
+-- (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
+-- (NSUInteger)index {return reflectionValue(_json,@"index");}
+-- (BOOL)isActive {return [_json[@"used"] boolValue];}
+-- (BOOL)isUsed {return self.isActive;}
+-- (BOOL)isArgument {return [_json[@"argument"] boolValue];}
+-- (NSUInteger)bufferAlignment {return reflectionValue(_json[@"buffer"],@"alignment");}
+-- (NSUInteger)bufferDataSize {return reflectionValue(_json[@"buffer"],@"size");}
+-- (MTLDataType)bufferDataType {return (MTLDataType)reflectionValue(_json[@"buffer"],@"dataType");}
+-- (MTLStructType *)bufferStructType {
+- if(!_madeStruct)_madeStruct=reflectionStruct(_json[@"buffer"][@"struct"]);
+- return _madeStruct;
+-}
+-- (MTLPointerType *)bufferPointerType {return (MTLPointerType *)reflectionPointer(_json[@"buffer"][@"pointer"]);}
+-- (NSUInteger)threadgroupMemoryAlignment {return reflectionValue(_json[@"threadgroup"],@"alignment");}
+-- (NSUInteger)threadgroupMemoryDataSize {return reflectionValue(_json[@"threadgroup"],@"size");}
+-- (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json[@"texture"],@"textureType");}
+-- (MTLDataType)textureDataType {return (MTLDataType)reflectionValue(_json[@"texture"],@"dataType");}
+-- (BOOL)isDepthTexture {return [_json[@"texture"][@"depth"] boolValue];}
+-- (NSUInteger)arrayLength {return _json[@"texture"]?reflectionValue(_json[@"texture"],@"arrayLength"):1;}
+-- (NSString *)description {return [NSString stringWithFormat:@"<NBArgument %@ type %lu index %lu>",self.name,(unsigned long)self.type,(unsigned long)self.index];}
+-@end
++// The reflection objects (MTLArgument, MTLStructType and the other type subclasses) are in ReflectionObjects.h.
+ @interface NBRenderPipelineReflection : MTLRenderPipelineReflection
+ @property(nonatomic,strong) NSArray *vertexList,*fragmentList;
+ @end
+@@ -6227,6 +6078,24 @@ @implementation NBComputePipelineReflection
+ - (NSArray *)arguments {return _argumentList;}
+ - (NSArray *)bindings {return _argumentList;}
+ @end
++// _MTLFunctionInternal's arguments and returnType for a visible function, as Apple's Metal answers them for the same metallib
++// (ReflectionObjects.h); nil for any other function or a library without its reflection.
++@implementation NBFunction (VisibleReflection)
++- (void)nb_readReflection {
++ @synchronized(self) {
++  if(self.reflectionRead)return;
++  self.reflectionRead=YES;
++  NBLibrary *library=self.library;const char *wanted=(self.sourceName?:self.name).UTF8String;
++  functionreflection::Function reflected;
++  if(!library.bytes || !wanted || !functionreflection::read(library.bytes,library.length,wanted,reflected))return;
++  NSArray *arguments=nil;MTLType *returnType=nil;
++  reflectionobjects::function(reflected,&arguments,&returnType);
++  self.reflectedArguments=arguments;self.reflectedReturnType=returnType;
++ }
++}
++- (NSArray *)arguments {[self nb_readReflection];return self.reflectedArguments;}
++- (MTLType *)returnType {[self nb_readReflection];return self.reflectedReturnType;}
++@end
+ // The runtime's JSON as objects (nil, with the reason logged, for a refusal).
+ static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what) {
+  if(!reflection){NBLOG(@"native-metal: %s reflection refused: %@",what,lastError());return nil;}
+@@ -6237,11 +6106,6 @@ - (NSArray *)bindings {return _argumentList;}
+  if(![json isKindOfClass:[NSDictionary class]]){NBLOG(@"native-metal: %s reflection is not JSON",what);return nil;}
+  return json;
+ }
+-static NSArray *reflectionArguments(NSArray *bindings) {
+- NSMutableArray *arguments=[NSMutableArray array];
+- for(NSDictionary *b in bindings)if([b isKindOfClass:[NSDictionary class]]){NBArgument *argument=[NBArgument new];argument.json=b;[arguments addObject:argument];}
+- return arguments;
+-}
+ // Metal answers a reflection where the options ask for argument or buffer type information.
+ static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo);}
+ static id renderReflection(const NmbRenderPipelineDescriptor *p) {
+diff --git a/README.md b/README.md
+index 668bb7e..500db9c 100644
+--- a/README.md
++++ b/README.md
+@@ -74,3 +74,24 @@ dispatch. Indirect command buffers, acceleration structures, and pipeline/functi
+ table slots remain zero-initialized stubs. Run `bridge/argument_encoder_host.mm`
+ against the pinned `reflection/argument_buffers.ll` fixture and `cargo test --lib
+ argument_layout_tests` for the host checks.
++
++## Core Image kernels from source
++
++A source compile passes `MTLCompileOptions`' private `additionalCompilerArguments`
++to the compiler after the preprocessor macros (`CompilerArguments.h`). Core Image
++sets `-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__` for every
++CIKL and Metal kernel source; without the macro its runtime header includes
++`CIKernelMetalLib.h`, which no system ships as a file.
++
++A visible (`[[stitchable]]`) function answers the private `arguments` and
++`returnType` from its metallib's reflection list (`FunctionReflection.h`), with
++Metal's reflection classes (`ReflectionObjects.h`): each parameter's name,
++binding type, access and type, with the struct name Core Image reads to tell a
++`coreimage::Sampler` or `coreimage::Destination` argument, a pointer's pointee, a
++texture's type and component, and a struct's members down through their arrays
++and pointers. A sampler answers no type. Other functions answer nil. On macOS,
++`tools/test-function-reflection.mm` compiles Core Image's own kernel source and a
++fixture of scalar, vector, matrix, struct, array, pointer, texture and sampler
++parameters with the system compiler and the frontend's compile arguments, and
++compares the objects of every visible function with Apple's Metal's for the same
++metallib.
+diff --git a/ReflectionObjects.h b/ReflectionObjects.h
+new file mode 100644
+index 0000000..bbb8033
+--- /dev/null
++++ b/ReflectionObjects.h
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: MIT
++// Metal's reflection objects, made from the runtime's JSON or from a visible function's metallib reflection (FunctionReflection.h).
++//
++// The `reflection:` of a pipeline's creation, from the runtime's JSON (nmb_*_pipeline_reflection): subclasses of Metal's own reflection
++// classes (MTLArgument, which also answers MTLBinding's selectors, MTLStructType, MTLStructMember, MTLArrayType, MTLPointerType,
++// MTLTextureReferenceType and the pipeline reflections), so a caller's class checks pass and a getter not answered here is the base
++// class's. GFXBench's NGL engine (Aztec Ruins) reads every uniform's offset and every texture's index from it: without it, it binds
++// nothing and every draw reads zeros.
++#pragma once
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include "FunctionReflection.h"
++
++@class NBStructType,NBArrayType,NBPointerType,NBTextureReferenceType;
++static NSUInteger reflectionValue(NSDictionary *json,NSString *key) {return [json[key] unsignedIntegerValue];}
++static NBStructType *reflectionStruct(NSDictionary *json);
++static NBArrayType *reflectionArray(NSDictionary *json);
++static NBPointerType *reflectionPointer(NSDictionary *json);
++static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
++@interface NBTextureReferenceType : MTLTextureReferenceType
++@property(nonatomic,strong) NSDictionary *json;
++@end
++@implementation NBTextureReferenceType
++- (MTLDataType)dataType {return MTLDataTypeTexture;}
++- (MTLDataType)textureDataType {return (MTLDataType)reflectionValue(_json,@"dataType");}
++- (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json,@"textureType");}
++- (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
++- (BOOL)isDepthTexture {return [_json[@"depth"] boolValue];}
++@end
++@interface NBPointerType : MTLPointerType
++@property(nonatomic,strong) NSDictionary *json;
++@end
++@implementation NBPointerType
++- (MTLDataType)dataType {return MTLDataTypePointer;}
++- (MTLDataType)elementType {return (MTLDataType)reflectionValue(_json,@"elementType");}
++- (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
++- (NSUInteger)alignment {return reflectionValue(_json,@"alignment");}
++- (NSUInteger)dataSize {return reflectionValue(_json,@"size");}
++- (BOOL)elementIsArgumentBuffer {return [_json[@"argumentBuffer"] boolValue];}
++- (MTLStructType *)elementStructType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
++- (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
++@end
++@interface NBArrayType : MTLArrayType
++@property(nonatomic,strong) NSDictionary *json;
++@end
++@implementation NBArrayType
++- (MTLDataType)dataType {return MTLDataTypeArray;}
++- (MTLDataType)elementType {return (MTLDataType)reflectionValue(_json,@"elementType");}
++- (NSUInteger)arrayLength {return reflectionValue(_json,@"length");}
++- (NSUInteger)stride {return reflectionValue(_json,@"stride");}
++- (NSUInteger)argumentIndexStride {return reflectionValue(_json,@"argumentIndexStride");}
++- (MTLStructType *)elementStructType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
++- (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
++- (MTLPointerType *)elementPointerType {return (MTLPointerType *)reflectionPointer(_json[@"pointer"]);}
++- (MTLTextureReferenceType *)elementTextureReferenceType {return (MTLTextureReferenceType *)reflectionTexture(_json[@"texture"]);}
++@end
++@interface NBStructMember : MTLStructMember
++@property(nonatomic,strong) NSDictionary *json;
++@end
++@implementation NBStructMember
++- (NSString *)name {return _json[@"name"];}
++- (NSUInteger)offset {return reflectionValue(_json,@"offset");}
++- (MTLDataType)dataType {return (MTLDataType)reflectionValue(_json,@"dataType");}
++- (NSUInteger)argumentIndex {return reflectionValue(_json,@"argumentIndex");}
++- (MTLStructType *)structType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
++- (MTLArrayType *)arrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
++- (MTLPointerType *)pointerType {return (MTLPointerType *)reflectionPointer(_json[@"pointer"]);}
++- (MTLTextureReferenceType *)textureReferenceType {return (MTLTextureReferenceType *)reflectionTexture(_json[@"texture"]);}
++@end
++@interface NBStructType : MTLStructType
++@property(nonatomic,strong) NSArray *memberList;
++@property(nonatomic,copy) NSString *structTypeName;   // the struct's name (a function argument's, FunctionReflection.h), or nil
++@end
++@implementation NBStructType
++- (MTLDataType)dataType {return MTLDataTypeStruct;}
++// MTLStructTypeInternal's typeName: Core Image tells a kernel's coreimage::Sampler and coreimage::Destination arguments by it.
++- (NSString *)typeName {return _structTypeName;}
++- (NSArray<MTLStructMember *> *)members {return _memberList;}
++- (MTLStructMember *)memberByName:(NSString *)name {
++ for(NBStructMember *member in _memberList)if([member.name isEqualToString:name])return member;
++ return nil;
++}
++@end
++static NBStructType *reflectionStruct(NSDictionary *json) {
++ if(![json isKindOfClass:[NSDictionary class]])return nil;
++ NSMutableArray *members=[NSMutableArray array];
++ for(NSDictionary *m in json[@"members"]){NBStructMember *member=[NBStructMember new];member.json=m;[members addObject:member];}
++ NBStructType *type=[NBStructType new];type.memberList=members;
++ if([json[@"typeName"] isKindOfClass:[NSString class]])type.structTypeName=json[@"typeName"];
++ return type;
++}
++// Any other type: MTLTypeInternal answers only its dataType. A selector this class lacks (a caller that takes it for another type's
++// class) is answered nil or 0, as NBObject answers one, instead of the NSInvalidArgumentException; respondsToSelector: still answers NO.
++@interface NBDataType : MTLType
++@property(nonatomic) MTLDataType value;
++@end
++@implementation NBDataType
++- (MTLDataType)dataType {return _value;}
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
++ NSMethodSignature *signature=[super methodSignatureForSelector:selector];
++ return signature?signature:[NSMethodSignature signatureWithObjCTypes:"@@:"];
++}
++- (void)forwardInvocation:(NSInvocation *)invocation {
++ const NSUInteger length=invocation.methodSignature.methodReturnLength;
++ alignas(16) unsigned char zero[64]={};
++ if(length && length<=sizeof zero)[invocation setReturnValue:zero];
++}
++@end
++static NBArrayType *reflectionArray(NSDictionary *json) {
++ if(![json isKindOfClass:[NSDictionary class]])return nil;
++ NBArrayType *type=[NBArrayType new];type.json=json;return type;
++}
++static NBPointerType *reflectionPointer(NSDictionary *json) {
++ if(![json isKindOfClass:[NSDictionary class]])return nil;
++ NBPointerType *type=[NBPointerType new];type.json=json;return type;
++}
++static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
++ if(![json isKindOfClass:[NSDictionary class]])return nil;
++ NBTextureReferenceType *type=[NBTextureReferenceType new];type.json=json;return type;
++}
++// One argument: MTLArgument's getters, and MTLBinding's (with MTLBufferBinding's, MTLTextureBinding's and MTLThreadgroupBinding's),
++// whose `type` values are MTLArgumentType's.
++@interface NBArgument : MTLArgument
++@property(nonatomic,strong) NSDictionary *json;
++@property(nonatomic,strong) NBStructType *madeStruct;   // made with the argument: callers walk its members by identity
++@property(nonatomic,strong) MTLType *madeType;          // dataTypeDescription, made with the argument
++@end
++@implementation NBArgument
++// MTLBindingInternal's dataTypeDescription: the type of a function's parameter (NBFunction's arguments), nil for a pipeline's binding.
++- (MTLType *)dataTypeDescription {return _madeType;}
++- (NSString *)name {return _json[@"name"];}
++- (MTLArgumentType)type {return (MTLArgumentType)reflectionValue(_json,@"type");}
++- (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
++- (NSUInteger)index {return reflectionValue(_json,@"index");}
++- (BOOL)isActive {return [_json[@"used"] boolValue];}
++- (BOOL)isUsed {return self.isActive;}
++- (BOOL)isArgument {return [_json[@"argument"] boolValue];}
++- (NSUInteger)bufferAlignment {return reflectionValue(_json[@"buffer"],@"alignment");}
++- (NSUInteger)bufferDataSize {return reflectionValue(_json[@"buffer"],@"size");}
++- (MTLDataType)bufferDataType {return (MTLDataType)reflectionValue(_json[@"buffer"],@"dataType");}
++- (MTLStructType *)bufferStructType {return _madeStruct;}
++- (MTLPointerType *)bufferPointerType {return (MTLPointerType *)reflectionPointer(_json[@"buffer"][@"pointer"]);}
++- (NSUInteger)threadgroupMemoryAlignment {return reflectionValue(_json[@"threadgroup"],@"alignment");}
++- (NSUInteger)threadgroupMemoryDataSize {return reflectionValue(_json[@"threadgroup"],@"size");}
++- (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json[@"texture"],@"textureType");}
++- (MTLDataType)textureDataType {return (MTLDataType)reflectionValue(_json[@"texture"],@"dataType");}
++- (BOOL)isDepthTexture {return [_json[@"texture"][@"depth"] boolValue];}
++- (NSUInteger)arrayLength {return _json[@"texture"]?reflectionValue(_json[@"texture"],@"arrayLength"):1;}
++- (NSString *)description {return [NSString stringWithFormat:@"<NBArgument %@ type %lu index %lu>",self.name,(unsigned long)self.type,(unsigned long)self.index];}
++@end
++
++// A pipeline's arguments, from the runtime's JSON bindings.
++static NSArray *reflectionArguments(NSArray *bindings) {
++ NSMutableArray *arguments=[NSMutableArray array];
++ for(NSDictionary *b in bindings)if([b isKindOfClass:[NSDictionary class]]) {
++  NBArgument *argument=[NBArgument new];argument.json=b;argument.madeStruct=reflectionStruct(b[@"buffer"][@"struct"]);
++  [arguments addObject:argument];
++ }
++ return arguments;
++}
++
++namespace reflectionobjects {
++using functionreflection::Type;
++static NSDictionary *structJSON(const Type &type);
++// A pointer's, an array's or a member's type below it under the key its reflection class reads (struct, array, pointer, texture).
++static void putType(NSMutableDictionary *json,const Type *type);
++static NSDictionary *pointerJSON(const Type &type) {
++ const Type *pointee=type.element.get();
++ NSMutableDictionary *json=[NSMutableDictionary dictionaryWithDictionary:@{@"elementType":@(pointee?pointee->dataType:0),
++  @"access":@(functionreflection::kReadOnly),@"alignment":@(pointee?pointee->alignment:0),@"size":@(pointee?pointee->size:0)}];
++ if(pointee && (pointee->dataType==MTLDataTypeStruct || pointee->dataType==MTLDataTypeArray))putType(json,pointee);
++ return json;
++}
++static NSDictionary *arrayJSON(const Type &type) {
++ const Type *element=type.element.get();
++ NSMutableDictionary *json=[NSMutableDictionary dictionaryWithDictionary:@{@"elementType":@(element?element->dataType:0),
++  @"length":@(type.length),@"stride":@(type.length?type.size/type.length:0)}];
++ if(element)putType(json,element);
++ return json;
++}
++static NSDictionary *textureJSON(const Type &type) {
++ return @{@"dataType":@(type.element?type.element->dataType:0),@"textureType":@(type.textureType),@"access":@(type.access),@"depth":@(type.depth)};
++}
++static void putType(NSMutableDictionary *json,const Type *type) {
++ switch(type->dataType) {
++  case MTLDataTypeStruct:json[@"struct"]=structJSON(*type);break;
++  case MTLDataTypeArray:json[@"array"]=arrayJSON(*type);break;
++  case MTLDataTypePointer:json[@"pointer"]=pointerJSON(*type);break;
++  case MTLDataTypeTexture:json[@"texture"]=textureJSON(*type);break;
++  default:break;
++ }
++}
++static NSDictionary *structJSON(const Type &type) {
++ NSMutableArray *members=[NSMutableArray array];
++ for(const functionreflection::Member &m:type.members) {
++  NSMutableDictionary *member=[NSMutableDictionary dictionaryWithDictionary:@{@"name":@(m.name.c_str())?:@"",@"offset":@(m.offset),
++   @"dataType":@(m.type?m.type->dataType:0)}];
++  if(m.type)putType(member,m.type.get());
++  [members addObject:member];
++ }
++ NSMutableDictionary *json=[NSMutableDictionary dictionaryWithObject:members forKey:@"members"];
++ if(!type.typeName.empty())json[@"typeName"]=@(type.typeName.c_str())?:@"";
++ return json;
++}
++// A type's object: the reflection class of its kind, MTLTypeInternal's answer (NBDataType) for any other.
++static MTLType *type(const Type &type) {
++ switch(type.dataType) {
++  case MTLDataTypeStruct:return reflectionStruct(structJSON(type));
++  case MTLDataTypeArray:return reflectionArray(arrayJSON(type));
++  case MTLDataTypePointer:return reflectionPointer(pointerJSON(type));
++  case MTLDataTypeTexture:return reflectionTexture(textureJSON(type));
++  default:{NBDataType *plain=[NBDataType new];plain.value=(MTLDataType)type.dataType;return plain;}
++ }
++}
++// _MTLFunctionInternal's arguments and returnType for a visible function, as Apple's Metal answers them: every index 0, not used, the
++// access of a texture (read-only for any other parameter), and no type for a sampler.
++__attribute__((noinline)) static void function(const functionreflection::Function &reflected,NSArray **arguments,MTLType **returnType) {
++ NSMutableArray *list=[NSMutableArray array];
++ for(const functionreflection::Argument &a:reflected.arguments) {
++  NBArgument *argument=[NBArgument new];
++  argument.json=@{@"name":@(a.name.c_str())?:@"",@"type":@(a.bindingType),@"index":@0,@"access":@(a.access),@"used":@NO};
++  if(a.bindingType!=functionreflection::kBindingSampler)argument.madeType=type(a.type);
++  [list addObject:argument];
++ }
++ *arguments=list;
++ *returnType=type(reflected.returnType);
++}
++}  // namespace reflectionobjects
+diff --git a/tools/test-function-reflection.mm b/tools/test-function-reflection.mm
+new file mode 100644
+index 0000000..c994b00
+--- /dev/null
++++ b/tools/test-function-reflection.mm
+@@ -0,0 +1,322 @@
++// SPDX-License-Identifier: MIT
++// macOS host test of CompilerArguments.h, FunctionReflection.h and ReflectionObjects.h against Apple's Metal on this Mac. Run from the
++// repository root with:
++// xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations -fsanitize=address,undefined -framework Foundation -framework Metal -framework CoreImage tools/test-function-reflection.mm -o function_reflection_test && ./function_reflection_test
++//
++// 1. Core Image compiles CIKL kernels with additionalCompilerArguments: the options it hands the system device carry the flags.
++// 2. The source Core Image hands over, sent to the system's MTLCompiler with the frontend's arguments for those options
++//    (compilerarguments::frontend, request 13 as the frontend sends a source compile), fails without the flags ("'CIKernelMetalLib.h' file
++//    not found"; the compiler prints "1 error generated." for it) and compiles with them.
++// 3. For every visible function of the metallibs compiled so (Core Image's kernels, and a Metal source with scalar, vector, matrix, struct,
++//    array, pointer, reference, texture and sampler parameters), the frontend's objects (reflectionobjects::function over
++//    FunctionReflection.h) answer what Apple's Metal answers for the same metallib bytes (newLibraryWithData: on the system device): each
++//    argument's name, type, access, index and use, the class of its dataTypeDescription and that class's values, down through struct
++//    members, pointees and textures. Where FunctionReflection.h answers differently by design (its header lists where), the test checks
++//    the values it answers.
++// 4. A function that is not visible, an unknown name and every truncation of a metallib give no reflection, without reading out of bounds;
++//    a struct whose pointers lead back to it is read, its pointees kPointeeLevels deep (Apple's Metal overflows its stack on it).
++// 5. The objects: a type the frontend has no class for answers a selector of another type's class with 0, an argument answers the same
++//    dataTypeDescription and bufferStructType object every time.
++#include "../CompilerArguments.h"
++#include "../FunctionReflection.h"
++#include "../ReflectionObjects.h"
++#import <CoreImage/CoreImage.h>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <dlfcn.h>
++#include <string>
++#include <vector>
++
++// Keep checks and their side effects when compiled with NDEBUG.
++#define CHECK(condition) do { \
++    if (!(condition)) { \
++        std::fprintf(stderr, "Check failed on line %d: %s\n", __LINE__, #condition); \
++        std::abort(); \
++    } \
++} while (0)
++
++typedef void (^CodeGenReply)(int32_t, const void *, size_t, const char *);
++
++// The system's MTLCompiler source compile, request 13 as NativeBridgeMetalFrontend.mm builds it: two u64 lengths, the source NUL-padded to
++// a multiple of 4 bytes, the arguments NUL-terminated. The reply's metallib follows its header and warnings.
++static NSData *compileSource(NSString *source, NSString *arguments, std::string &failure) {
++    static void *service;
++    static void (*build)(void *, void *, uint32_t, const void *, size_t, CodeGenReply);
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        void *library = dlopen("/System/Library/PrivateFrameworks/MTLCompiler.framework/MTLCompiler", RTLD_NOW);
++        auto create = library ? (void *(*)(const char *))dlsym(library, "MTLCodeGenServiceCreate") : nullptr;
++        build = library ? (void (*)(void *, void *, uint32_t, const void *, size_t, CodeGenReply))dlsym(library, "MTLCodeGenServiceBuildRequest") : nullptr;
++        service = create ? create("function-reflection-test") : nullptr;
++    });
++    CHECK(service && build);
++    NSData *text = [source dataUsingEncoding:NSUTF8StringEncoding];
++    const char *options = arguments.UTF8String;
++    const uint64_t sourceBytes = (text.length + 1 + 3) & ~uint64_t(3), optionBytes = strlen(options) + 1;
++    std::vector<uint8_t> request(16 + sourceBytes + optionBytes, 0);
++    memcpy(request.data(), &sourceBytes, 8);
++    memcpy(request.data() + 8, &optionBytes, 8);
++    memcpy(request.data() + 16, text.bytes, text.length);
++    memcpy(request.data() + 16 + sourceBytes, options, optionBytes);
++    __block NSData *metallib = nil;
++    __block std::string message;
++    build(service, nullptr, 13, request.data(), request.size(), ^(int32_t status, const void *reply, size_t length, const char *why) {
++        uint32_t header = 0, warnings = 0;
++        if (reply && length >= 16) { memcpy(&header, (const uint8_t *)reply + 8, 4); memcpy(&warnings, (const uint8_t *)reply + 12, 4); }
++        if (status || !reply || length < 16 || (uint64_t)header + warnings > length) { message = why ? why : "failed"; return; }
++        metallib = [NSData dataWithBytes:(const uint8_t *)reply + header + warnings length:length - header - warnings];
++    });
++    failure = message;
++    return metallib;
++}
++
++// The class of a reflection type and the values it answers, Apple's Metal's objects and the frontend's described alike. An array answers
++// its length only: Apple's Metal answers no element type a vector's array has (137) and the alignment for the stride. A pointer to a
++// pointer answers no size and alignment: Apple's Metal answers 4 and 4.
++static std::string describe(id type);
++static std::string number(NSUInteger value) { return std::to_string((unsigned long)value); }
++static std::string describeMember(MTLStructMember *m) {
++    std::string s = std::string(m.name.UTF8String) + "@" + number(m.offset) + "=" + number(m.dataType);
++    if (id sub = m.structType) s += describe(sub);
++    if (id sub = m.arrayType) s += describe(sub);
++    if (id sub = m.pointerType) s += describe(sub);
++    if (id sub = m.textureReferenceType) s += describe(sub);
++    return s;
++}
++static std::string describe(id type) {
++    if (!type) return "nil";
++    if ([type isKindOfClass:[MTLStructType class]]) {
++        NSString *name = [type respondsToSelector:sel_registerName("typeName")] ? [type valueForKey:@"typeName"] : nil;
++        std::string s = "S" + std::string(name.UTF8String ?: "") + "{";
++        for (MTLStructMember *m in [(MTLStructType *)type members]) s += describeMember(m) + ";";
++        return s + "}";
++    }
++    if ([type isKindOfClass:[MTLPointerType class]]) {
++        MTLPointerType *p = type;
++        std::string s = "P" + number(p.elementType) + "/a" + number(p.access);
++        if (p.elementType != MTLDataTypePointer) s += "/" + number(p.alignment) + "/" + number(p.dataSize);
++        if (p.elementType == MTLDataTypeStruct) s += describe(p.elementStructType);
++        return s;
++    }
++    if ([type isKindOfClass:[MTLArrayType class]]) return "A" + number([(MTLArrayType *)type arrayLength]);
++    if ([type isKindOfClass:[MTLTextureReferenceType class]]) {
++        MTLTextureReferenceType *t = type;
++        return "X" + number(t.textureDataType) + "/" + number(t.textureType) + "/a" + number(t.access) + (t.isDepthTexture ? "/depth" : "");
++    }
++    return "T" + number([(MTLType *)type dataType]);
++}
++static std::string describe(NSArray *arguments, id returnType) {
++    std::string s = describe(returnType);
++    for (MTLArgument *a in arguments)
++        s += std::string(" ") + a.name.UTF8String + "/" + number(a.type) + "/a" + number([(id<MTLBinding>)a access]) + "/i" + number(a.index) +
++             (a.isActive ? "/used/" : "/") + describe([(id)a valueForKey:@"dataTypeDescription"]);
++    return s;
++}
++
++// Every visible function of the metallib: the frontend's objects against Apple's Metal's for the same bytes. Returns how many.
++static unsigned compareWithApple(id<MTLDevice> device, NSData *metallib) {
++    dispatch_data_t data = dispatch_data_create(metallib.bytes, metallib.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++    NSError *error = nil;
++    id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
++    CHECK(library);
++    unsigned compared = 0;
++    for (NSString *name in library.functionNames) {
++        id<MTLFunction> function = [library newFunctionWithName:name];
++        CHECK(function);
++        functionreflection::Function reflected;
++        const bool read = functionreflection::read((const uint8_t *)metallib.bytes, metallib.length, name.UTF8String, reflected);
++        if (function.functionType != MTLFunctionTypeVisible) { CHECK(!read); continue; }
++        CHECK(read);
++        NSArray *arguments = nil;
++        MTLType *returnType = nil;
++        reflectionobjects::function(reflected, &arguments, &returnType);
++        const std::string apple = describe([(id)function valueForKey:@"arguments"], [(id)function valueForKey:@"returnType"]);
++        const std::string mine = describe(arguments, returnType);
++        if (apple != mine) std::fprintf(stderr, "%s\n  Apple: %s\n  ours:  %s\n", name.UTF8String, apple.c_str(), mine.c_str());
++        CHECK(apple == mine);
++        compared++;
++    }
++    return compared;
++}
++static functionreflection::Function reflect(NSData *metallib, const char *name) {
++    functionreflection::Function f;
++    CHECK(functionreflection::read((const uint8_t *)metallib.bytes, metallib.length, name, f));
++    return f;
++}
++
++static NSString *capturedSource;
++static MTLCompileOptions *capturedOptions;
++
++int main() {
++    @autoreleasepool {
++        // CompilerArguments.h on its own.
++        MTLCompileOptions *plain = [MTLCompileOptions new];
++        CHECK(compilerarguments::additional(nil) == nil);
++        CHECK(compilerarguments::additional(plain) == nil);
++        [plain setValue:@"-w -DX=1" forKey:@"additionalCompilerArguments"];
++        CHECK([compilerarguments::additional(plain) isEqualToString:@"-w -DX=1"]);
++        [plain setValue:@"" forKey:@"additionalCompilerArguments"];
++        CHECK(compilerarguments::additional(plain) == nil);
++        CHECK(compilerarguments::additional((MTLCompileOptions *)[NSObject new]) == nil);
++        NSString *cache = [NSTemporaryDirectory() stringByAppendingPathComponent:@"function-reflection-test"];
++        [plain setValue:@"-w -DY=\"a b\"" forKey:@"additionalCompilerArguments"];
++        plain.preprocessorMacros = @{@"M": @"two words"};
++        NSString *line = compilerarguments::frontend(plain, cache);
++        CHECK([line hasPrefix:@"--driver-mode=metal -x metal -std=metal"]);
++        CHECK([line containsString:@" \"-DM=two words\" -w -DY=\"a b\" -fmodules-cache-path="]);
++        CHECK([compilerarguments::frontend(nil, cache) hasPrefix:@"--driver-mode=metal -x metal -std=metal3.1 -ffast-math -fmodules-cache-path="]);
++
++        // 1. What Core Image hands the device for CIKL kernels: a sampler, a table sampler, a color, scalars, vectors, matrices and a
++        // __sample, over four kernels in one source.
++        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++        CHECK(device);
++        Class deviceClass = object_getClass(device);
++        SEL selector = @selector(newLibraryWithSource:options:error:);
++        Method method = class_getInstanceMethod(deviceClass, selector);
++        CHECK(method);
++        IMP original = method_getImplementation(method);
++        method_setImplementation(method, imp_implementationWithBlock(^id(id me, NSString *source, MTLCompileOptions *options, NSError **error) {
++            capturedSource = source;
++            capturedOptions = [options copy];
++            return ((id (*)(id, SEL, NSString *, MTLCompileOptions *, NSError **))original)(me, selector, source, options, error);
++        }));
++        NSString *cikl =
++            @"kernel vec4 fishEye(sampler image, vec2 center, float factor) { vec2 v = destCoord() - center; float d = length(v);"
++             " d = (0.6 * d) / (1.0 - ((d * d) / (factor * factor))); return sample(image, samplerTransform(image, center + d * normalize(v))); }\n"
++             "kernel vec4 kA(sampler s, __table sampler t, __color c, float f, vec2 v2, vec3 v3, vec4 v4) { vec4 p = sample(s, samplerCoord(s));"
++             " vec4 q = sample(t, vec2(p.r, 0.5)); return p * q * c * f + vec4(v2, v3.x, v4.y); }\n"
++             "kernel vec4 kB(__sample s, float a) { return s * a; }\n"
++             "kernel vec4 kM(sampler s, mat2 m2, mat3 m3, mat4 m4) { vec2 d = m2 * destCoord(); vec3 e = m3 * vec3(d, 1.0);"
++             " return m4 * sample(s, samplerTransform(s, e.xy)); }\n";
++        NSArray *kernels = [CIKernel kernelsWithString:cikl];
++        CHECK(kernels.count == 4);
++        CHECK(capturedSource.length && capturedOptions);
++        NSString *flags = compilerarguments::additional(capturedOptions);
++        CHECK([flags containsString:@"-D__BUILDING_RUNTIME_COMPILE_HEADER__"]);
++        method_setImplementation(method, original);
++
++        // 2. Red without the flags, green with them.
++        std::string failure;
++        MTLCompileOptions *withoutFlags = [capturedOptions copy];
++        [withoutFlags setValue:@"" forKey:@"additionalCompilerArguments"];
++        CHECK(![compilerarguments::frontend(withoutFlags, cache) containsString:flags]);
++        CHECK([compilerarguments::frontend(capturedOptions, cache) containsString:flags]);
++        CHECK(!compileSource(capturedSource, compilerarguments::frontend(withoutFlags, cache), failure));
++        CHECK(failure.find("CIKernelMetalLib.h") != std::string::npos);
++        NSData *ci = compileSource(capturedSource, compilerarguments::frontend(capturedOptions, cache), failure);
++        CHECK(ci);
++
++        // 3. Core Image's kernels, then the Metal fixture.
++        CHECK(compareWithApple(device, ci) == 4);
++        NSString *fixture =
++            @"#include <metal_stdlib>\nusing namespace metal;\n"
++             "struct S1 { float a; int2 b; };\nstruct S2 { S1 x; float4 y; };\n"
++             "struct Inner { half2 h; packed_float3 p; };\n"
++             "struct Outer { Inner i[2]; float4x4 m; bool b; device float *ptr; array<float,3> a; constant S1 *sp; device int (*ap)[4]; };\n"
++             "struct M { float4 v[3]; bool q; device bool *bp; device S1 *sp; char c[5]; device float * device *pp; };\n"
++             "[[stitchable]] float t_scalars(float a, half b, int c, uint d, short e, ushort f, char g, uchar h, bool i, long j, ulong k, bfloat l) { return a+float(b)+c+d+e+f+g+h+i+float(j+k)+float(l); }\n"
++             "[[stitchable]] half4 t_vf(float2 a, float3 b, float4 c, half2 d, half3 e, half4 f, bfloat2 g, bfloat4 h) { return half4(c)+f+half(a.x)+half(b.y)+d.x+e.y+half(float(g.x))+half(float(h.w)); }\n"
++             "[[stitchable]] int4 t_vi(int2 a, int3 b, int4 c, uint2 d, uint3 e, uint4 f, long2 g, ulong4 h) { return c+int4(f)+a.x+b.y+int(d.x)+int(e.y)+int(g.x+h.y); }\n"
++             "[[stitchable]] bool4 t_vs(short2 a, short3 b, short4 c, ushort2 d, ushort4 f, char2 g, char4 h, uchar3 k, bool2 m, bool4 o) { return bool4(c.x+f.y+a.x+b.y+d.x+g.x+h.y+k.x+m.x+o.z); }\n"
++             "[[stitchable]] float t_mat(float2x2 a, float3x3 b, float4x4 c, half2x2 d, float2x3 e, float4x3 f, half3x2 g) { return a[0][0]+b[1][1]+c[2][2]+float(d[0][1])+e[1][2]+f[3][1]+float(g[0][0]); }\n"
++             "[[stitchable]] float t_struct(S1 a, S2 b, Outer o) { return a.a+b.x.a+b.y.w+o.i[1].p.x+o.m[0][0]+o.a[2]; }\n"
++             "[[stitchable]] float t_pointer(device float *p, constant float4 *q, thread float &r, array<float,4> s, float t[2], device const float *cp,"
++             " device S1 *sp, threadgroup float *tg, device float4x4 *mp, device Outer *op, constant float *cf) { return p[0]+q[0].x+r+s[1]+t[0]+cp[0]+sp->a+tg[0]+mp[0][0][0]+op->m[0][0]+cf[0]; }\n"
++             "[[stitchable]] float t_pointer2(device bool *a, device half *b, device long *c, device packed_float3 *d, device float * device *e, device M *f,"
++             " device array<float,3> *g, device char2 *h, device uchar *i, S1 u[3], array<S1,2> v, float2 w[2][3], M m) { return 0; }\n"
++             "[[stitchable]] float4 t_tex(texture2d<float> t, sampler s, float2 uv, texture2d<half, access::read_write> w, texture3d<int> t3, depth2d<float> d,"
++             " texturecube<uint> c, texture2d_array<float> ta, texture1d<float, access::write> t1, texture2d_ms<float> ms, texture_buffer<float> tb) {"
++             " return t.sample(s, uv)+float4(w.read(uint2(0)))+float4(t3.read(uint3(0)))+d.sample(s,uv)+float4(c.sample(s,float3(uv,1)))+ta.sample(s,uv,0)+ms.read(uint2(0),0)+tb.read(0u); }\n"
++             "[[stitchable]] float t_tex2(texture1d_array<float> a, texturecube_array<float> b, texture2d_ms_array<float> c, depth2d_array<float> d,"
++             " depthcube<float> e, depthcube_array<float> f, depth2d_ms<float> g, depth2d_ms_array<float> h, texture2d<short> i, texture2d<ushort> j,"
++             " texture2d<float, access::read> k) { return 0; }\n"
++             "[[stitchable]] packed_float3 t_packed(packed_half4 a) { return packed_float3(float(a.x)); }\n"
++             "[[stitchable]] S1 t_returns_struct(float a) { S1 s; s.a = a; s.b = int2(1); return s; }\n"
++             "[[stitchable]] float2x2 t_returns_matrix(float a) { return float2x2(a); }\n"
++             "[[stitchable]] void t_returns_void(float a) { }\n"
++             "kernel void t_compute(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] += 1.0; }\n";
++        NSData *types = compileSource(fixture, compilerarguments::frontend([MTLCompileOptions new], cache), failure);
++        if (!types) std::fprintf(stderr, "%s\n", failure.c_str());
++        CHECK(types);
++        CHECK(compareWithApple(device, types) == 14);
++        // Where Apple's Metal answers otherwise: an array of vectors and an array of structs answer the element's type and size, a pointer
++        // to a pointer the pointer's size and alignment.
++        {
++            NSArray *arguments = nil;
++            MTLType *returnType = nil;
++            reflectionobjects::function(reflect(types, "t_pointer2"), &arguments, &returnType);
++            MTLStructType *m = (MTLStructType *)[(id)arguments[12] valueForKey:@"dataTypeDescription"];
++            MTLArrayType *v = [m memberByName:@"v"].arrayType;
++            CHECK(v.elementType == MTLDataTypeFloat4 && v.arrayLength == 3 && v.stride == 16);
++            CHECK([m memberByName:@"c"].arrayType.elementType == MTLDataTypeChar && [m memberByName:@"c"].arrayType.stride == 1);
++            MTLPointerType *pp = (MTLPointerType *)[(id)arguments[4] valueForKey:@"dataTypeDescription"];
++            CHECK(pp.elementType == MTLDataTypePointer && pp.alignment == 8 && pp.dataSize == 8);
++            reflectionobjects::function(reflect(types, "t_struct"), &arguments, &returnType);
++            MTLStructType *outer = (MTLStructType *)[(id)arguments[2] valueForKey:@"dataTypeDescription"];
++            MTLArrayType *inner = [outer memberByName:@"i"].arrayType;
++            CHECK(inner.elementType == MTLDataTypeStruct && inner.stride == 16 && [inner.elementStructType memberByName:@"p"].offset == 4);
++        }
++
++        // 4. No reflection: a kernel function, an unknown name, a file that is not a metallib, and every truncation of one.
++        functionreflection::Function f;
++        const uint8_t *bytes = (const uint8_t *)types.bytes;
++        CHECK(!functionreflection::read(bytes, types.length, "t_compute", f));
++        CHECK(!functionreflection::read(bytes, types.length, "absent", f));
++        CHECK(!functionreflection::read(nullptr, 0, "t_vf", f));
++        CHECK(functionreflection::read(bytes, types.length, "t_vf", f));
++        const uint8_t *buffer = nullptr;
++        size_t size = 0;
++        CHECK(functionreflection::reflectionBuffer(bytes, types.length, "t_struct", buffer, size));
++        const size_t reflectionAt = buffer - bytes;
++        // Each length up to 512 bytes and through t_struct's reflection entry, every 61st elsewhere, each in an allocation of its own size.
++        for (size_t length = 0; length < types.length; length++) {
++            if (length >= 512 && length % 61 && (length + 64 < reflectionAt || length > reflectionAt + size)) continue;
++            std::vector<uint8_t> cut(bytes, bytes + length);
++            functionreflection::Function g;
++            CHECK(!functionreflection::read(cut.data(), cut.size(), "t_struct", g) || length >= reflectionAt + size);
++        }
++        // Every byte of t_struct's reflection buffer changed in turn: an answer or none, within bounds.
++        std::vector<uint8_t> copy(bytes, bytes + types.length);
++        const size_t at = reflectionAt;
++        for (size_t i = 0; i < size; i++) {
++            const uint8_t was = copy[at + i];
++            for (uint8_t v : {uint8_t(was ^ 0xff), uint8_t(0), uint8_t(0x7f)}) {
++                copy[at + i] = v;
++                functionreflection::Function g;
++                (void)functionreflection::read(copy.data(), copy.size(), "t_struct", g);
++            }
++            copy[at + i] = was;
++        }
++        // A struct whose three pointers lead back to it: read at once, the pointees kPointeeLevels deep.
++        NSData *cyclic = compileSource(@"#include <metal_stdlib>\nusing namespace metal;\n"
++                                        "struct N { float v; device N *a; device N *b; device N *c; };\n"
++                                        "[[stitchable]] float t_cycle(device N *n, float x) { return n->a->b->c->v + x; }\n",
++                                        compilerarguments::frontend(nil, cache), failure);
++        CHECK(cyclic);
++        const auto began = std::chrono::steady_clock::now();
++        const functionreflection::Function cycle = reflect(cyclic, "t_cycle");
++        CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(2));
++        CHECK(cycle.arguments.size() == 2 && cycle.arguments[0].type.element && cycle.arguments[0].type.element->dataType == functionreflection::kStruct);
++        CHECK(cycle.arguments[1].type.dataType == functionreflection::kFloat);
++
++        // 5. The objects.
++        {
++            NSArray *arguments = nil;
++            MTLType *returnType = nil;
++            reflectionobjects::function(reflect(types, "t_tex"), &arguments, &returnType);
++            MTLType *plainType = [(id)arguments[2] valueForKey:@"dataTypeDescription"];
++            CHECK(plainType.dataType == MTLDataTypeFloat2 && ![plainType respondsToSelector:@selector(textureType)]);
++            CHECK([(MTLTextureReferenceType *)plainType textureType] == 0 && [(MTLPointerType *)plainType elementStructType] == nil);
++            CHECK([(id)arguments[1] valueForKey:@"dataTypeDescription"] == nil);
++            MTLArgument *texture = arguments[0];
++            CHECK([(id)texture valueForKey:@"dataTypeDescription"] == [(id)texture valueForKey:@"dataTypeDescription"]);
++            NSArray *bindings = reflectionArguments(@[@{@"name": @"u", @"type": @0, @"buffer": @{@"dataType": @1, @"struct": @{@"members": @[@{@"name": @"x", @"offset": @0, @"dataType": @3}]}}}]);
++            MTLArgument *buffer = bindings[0];
++            CHECK(buffer.bufferStructType && buffer.bufferStructType == buffer.bufferStructType && [(id)buffer valueForKey:@"dataTypeDescription"] == nil);
++            CHECK([buffer.bufferStructType memberByName:@"x"].dataType == MTLDataTypeFloat);
++        }
++        std::printf("PASS: Core Image's flags, the CIKL compile red without them and green with them, 18 functions answered as Apple's Metal answers\n");
++    }
++    return 0;
++}
+
+base-commit: c8365c7d4d4b9b5997d5bd6f7b8fae1e28ee3129
+-- 
+2.54.0 (Apple Git-157)
+

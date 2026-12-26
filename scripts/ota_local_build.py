@@ -25,6 +25,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -35,13 +36,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+HELPER_MODULES = ("firmware_pins.py", "adrenometal_patches.py")
+
+
 def _add_firmware_pins_search_path(script_dir: Path, app_ota_dir: Path) -> None:
     sys.path.insert(0, str(script_dir))
-    # A v2.0.0 daemon initially copies ota_local_build.py without the new helper.
-    # During that transition, load the copy already included in the upgraded app.
-    if not (script_dir / "firmware_pins.py").is_file() and (
-        app_ota_dir / "firmware_pins.py"
-    ).is_file():
+    # An older daemon copies ota_local_build.py without the helpers it did not know.
+    # During that transition, load the copies already included in the upgraded app.
+    if any(not (script_dir / name).is_file() and (app_ota_dir / name).is_file() for name in HELPER_MODULES):
         sys.path.insert(1, str(app_ota_dir))
 
 
@@ -50,6 +52,7 @@ _add_firmware_pins_search_path(
     Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
 )
 from firmware_pins import fingerprint_file, matches_pin, read_pins
+import adrenometal_patches
 
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
@@ -723,6 +726,173 @@ _C_LOCALE_STAMP = re.compile(
 )
 
 
+# Patch directories under board/opd2515 and the checkouts under work/UniXNU they go into, as in scripts/setup_build.sh.
+SOURCE_PATCHES = (
+    ("unixnu-patches", "UniXNU", Path(".")),
+    ("adrenometal-patches", "AdrenoMetal", adrenometal_patches.SUBMODULE),
+)
+# workspace/<this>/<patch directory> holds a copy of every patch this builder put into that working tree and has not taken
+# out, so the next build can take out exactly those after this source tree is gone; patches HEAD already contains are not
+# recorded. The copy is written as <patch>.pending before the patch is applied and renamed to <patch> once it is, so an
+# interrupted build leaves a pending copy, and whether that patch reached the tree is decided when it is taken out. The
+# directory exists once a checkout is recorded; a checkout without one was patched by setup_build.sh outside init_builder.
+APPLIED_PATCHES_REL = Path("applied-patches")
+PENDING_SUFFIX = ".pending"
+
+
+def _same_patches(first: list[Path], second: list[Path]) -> bool:
+    return ([p.name for p in first] == [p.name for p in second]
+            and all(a.read_bytes() == b.read_bytes() for a, b in zip(first, second)))
+
+
+def _recorded(record: Path) -> list[Path]:
+    """The record's patches in the order they were applied, a pending one included."""
+    if not record.is_dir():
+        return []
+    return sorted(p for p in record.iterdir() if p.name.endswith((".patch", ".patch" + PENDING_SUFFIX)))
+
+
+def _git_out(checkout: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, check=False)
+
+
+def _restore_commands(checkout: Path, paths: set[str]) -> list[str]:
+    """Shell commands that put `paths` of `checkout` back to HEAD: tracked files checked out, the others removed."""
+    tracked = sorted(p for p in paths if _git_out(checkout, "cat-file", "-e", f"HEAD:{p}").returncode == 0)
+    others = sorted(paths - set(tracked))
+    commands = []
+    if tracked:
+        commands.append(shlex.join(["git", "-C", str(checkout), "checkout", "HEAD", "--", *tracked]))
+    if others:
+        commands.append(shlex.join(["rm", "-f", "--", *(str(checkout / p) for p in others)]))
+    return commands
+
+
+RECOVERY_HEADER = ("To recover, run these commands as the user that runs the build (root for the updater), then start the "
+                   "OTA again:")
+
+
+def _with_recovery(message: str, commands: list[str]) -> str:
+    return (f"{message}\n{RECOVERY_HEADER}\n" + "\n".join(f"  {c}" for c in commands))
+
+
+def _take_out_recorded(checkout: Path, record: Path, label: str) -> None:
+    """Take the recorded patches out of `checkout`, last first, dropping each copy as its patch leaves the tree, so the
+    record always lists what the tree still carries. A recorded patch whose paths match HEAD, or that HEAD contains, is
+    not in the tree and is only dropped; so is a pending one that is not applied."""
+    entries = _recorded(record)
+    for index in range(len(entries) - 1, -1, -1):
+        entry = entries[index]
+        changed = adrenometal_patches.changed_paths(checkout)
+        if not adrenometal_patches.touched_paths(entry) & changed or adrenometal_patches.in_head(checkout, entry):
+            entry.unlink()
+            continue
+        if adrenometal_patches.is_applied(checkout, entry):
+            adrenometal_patches.revert_patch(checkout, entry, label)
+            entry.unlink()
+            continue
+        if entry.name.endswith(PENDING_SUFFIX):
+            entry.unlink()
+            continue
+        remaining = entries[:index + 1]
+        paths = set().union(*(adrenometal_patches.touched_paths(p) for p in remaining)) & changed
+        raise adrenometal_patches.PatchStateError(_with_recovery(
+            f"{label} patch {entry.name.removesuffix(PENDING_SUFFIX)} cannot be taken out of {checkout}: the files it "
+            f"changed were changed again ({', '.join(sorted(paths))}).",
+            _restore_commands(checkout, paths) + [shlex.join(["rm", "-rf", "--", str(record)])]))
+
+
+def _paths_in_the_way(checkout: Path, dest: str) -> set[str]:
+    """Changes in the working tree of `checkout` that stop git from checking out `dest`: modified or deleted files that
+    differ between HEAD and `dest`, and untracked files `dest` tracks. Without `dest` at hand, every change counts."""
+    entries = adrenometal_patches.status_entries(
+        checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"])
+    if not entries:
+        return set()
+    if _git_out(checkout, "rev-parse", "--verify", "--quiet", f"{dest}^{{commit}}").returncode:
+        return {path for path, _tracked in entries}
+    differing = set(filter(None, _git_out(checkout, "diff", "--name-only", "-z", "HEAD", dest).stdout.split("\0")))
+    at_dest = set(filter(None, _git_out(checkout, "ls-tree", "-r", "-z", "--name-only", dest).stdout.split("\0")))
+    return {path for path, tracked in entries if path in (differing if tracked else at_dest)}
+
+
+def take_out_source_patches(unixnu_dir: Path, board: Path, workspace: Path, unixnu_commit: str = "") -> None:
+    """Before git moves a checkout to another commit (UniXNU to `unixnu_commit`, drivers/AdrenoMetal to the gitlink there),
+    or when the source brings other patches than the recorded ones, take the recorded patches out, so that neither
+    `git checkout` nor `submodule update` meets files a patch changed or created. A checkout without a record loses the
+    source's own patches that are in its working tree. A checkout that is to move and still has changes in the way stops
+    the build, before anything is checked out, with the commands that put those files back."""
+    target = ""
+    blocked: list[str] = []
+    recovery: list[str] = []
+    if unixnu_commit and (unixnu_dir / ".git").exists():
+        target = _git_out(unixnu_dir, "rev-parse", "--verify", f"{unixnu_commit}^{{commit}}").stdout.strip()
+    for name, label, rel in SOURCE_PATCHES:
+        checkout = unixnu_dir / rel
+        record = workspace / APPLIED_PATCHES_REL / name
+        if not (checkout / ".git").exists():
+            shutil.rmtree(record, ignore_errors=True)
+            continue
+        dest = ""
+        if target:
+            dest = target if rel == Path(".") else _git_out(unixnu_dir, "rev-parse", f"{target}:{rel}").stdout.strip()
+            if dest == _git_out(checkout, "rev-parse", "HEAD").stdout.strip():
+                dest = ""
+        current = [p for p in adrenometal_patches.patches(board / name)
+                   if not adrenometal_patches.in_head(checkout, p)]
+        if record.is_dir():
+            if dest or not _same_patches(_recorded(record), current):
+                _take_out_recorded(checkout, record, label)
+        elif dest:
+            for patch in reversed(current):
+                if adrenometal_patches.in_working_tree(checkout, patch):
+                    adrenometal_patches.revert_patch(checkout, patch, label)
+        in_the_way = _paths_in_the_way(checkout, dest) if dest else set()
+        if in_the_way:
+            blocked.append(f"{checkout} cannot move to {dest[:12]}: its working tree has changes that no recorded patch "
+                           f"accounts for ({', '.join(sorted(in_the_way))}).")
+            recovery += _restore_commands(checkout, in_the_way)
+    if blocked:
+        raise adrenometal_patches.PatchStateError(_with_recovery("\n".join(blocked), recovery))
+
+
+def record_applied_patches(unixnu_dir: Path, board: Path, workspace: Path) -> None:
+    """Record the patches of `board` that setup_build.sh left in the working trees on top of HEAD."""
+    for name, _label, rel in SOURCE_PATCHES:
+        checkout = unixnu_dir / rel
+        if not (checkout / ".git").exists():
+            continue
+        record = workspace / APPLIED_PATCHES_REL / name
+        record.mkdir(parents=True, exist_ok=True)
+        for patch in adrenometal_patches.patches(board / name):
+            if adrenometal_patches.in_working_tree(checkout, patch):
+                shutil.copyfile(patch, record / patch.name)
+
+
+def apply_source_patches(unixnu_dir: Path, board: Path, workspace: Path) -> None:
+    """Apply board/opd2515/unixnu-patches and adrenometal-patches of the source being built, as setup_build.sh does: a
+    patch already present is left as it is, one that does not apply raises PatchStateError. Each patch is recorded
+    before it is applied (see APPLIED_PATCHES_REL); one that HEAD contains is not recorded."""
+    for name, label, rel in SOURCE_PATCHES:
+        checkout = unixnu_dir / rel
+        if not (checkout / ".git").exists():
+            continue
+        record = workspace / APPLIED_PATCHES_REL / name
+        record.mkdir(parents=True, exist_ok=True)
+        for patch in adrenometal_patches.patches(board / name):
+            pending = record / (patch.name + PENDING_SUFFIX)
+            shutil.copyfile(patch, pending)
+            try:
+                outcome = adrenometal_patches.apply_patch(checkout, patch, label)
+            except adrenometal_patches.PatchStateError:
+                pending.unlink()
+                raise
+            if outcome == "committed":
+                pending.unlink()
+            else:
+                os.replace(pending, record / patch.name)
+
+
 def drop_localized_version_stamp(unixnu_dir: Path) -> None:
     """make never refreshes version.c for a locale change; ArmDTPlatform parses only the C-locale date."""
     for path in (unixnu_dir / RUNTIME_REL.parent / "tree/build/xnu/ios-obj").glob("*/version.c"):
@@ -789,12 +959,14 @@ def build_from_source_tarball(
             raise RuntimeError("Device Tree Compiler (dtc) not found")
 
         unixnu_dir = workspace / "work" / "UniXNU"
+        board_dir = src_root / "board" / "opd2515"
         if unixnu_commit and (unixnu_dir / ".git").exists():
             cur_head = subprocess.run(
                 ["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
                 capture_output=True, text=True, check=False,
             ).stdout.strip()
-            if not cur_head.startswith(unixnu_commit):
+            moving = not cur_head.startswith(unixnu_commit)
+            if moving:
                 emit_progress(progress, "local_build", f"同步 UniXNU 工作区至 {unixnu_commit[:8]}…", 0.34)
                 has_local = subprocess.run(
                     ["git", "-C", str(unixnu_dir), "rev-parse", "--verify", f"{unixnu_commit}^{{commit}}"],
@@ -802,10 +974,16 @@ def build_from_source_tarball(
                 ).returncode == 0
                 if not has_local:
                     subprocess.run(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], check=True)
+            take_out_source_patches(unixnu_dir, board_dir, workspace, unixnu_commit)
+            if moving:
                 subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True)
             # HEAD moves before the submodules do, so a matching HEAD does not prove that an interrupted sync finished.
             # The build uses the pinned sources: a submodule checked out at another commit is moved back as well.
             subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
+        else:
+            take_out_source_patches(unixnu_dir, board_dir, workspace)
+        emit_progress(progress, "local_build", "打上源码自带的 UniXNU 与 AdrenoMetal 补丁…", 0.35)
+        apply_source_patches(unixnu_dir, board_dir, workspace)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
@@ -917,6 +1095,7 @@ def init_builder(
     if not skip_clone and not (workspace / "work" / "UniXNU" / "unixnu").is_file():
         if repo_dir and (repo_dir / "scripts" / "setup_build.sh").is_file():
             subprocess.run(["bash", str(repo_dir / "scripts" / "setup_build.sh"), "--work-dir", str(workspace / "work")], check=True)
+            record_applied_patches(workspace / "work" / "UniXNU", repo_dir / "board" / "opd2515", workspace)
         else:
             subprocess.run(
                 ["git", "clone", "--branch", "opd2515", "--recurse-submodules",
@@ -1058,16 +1237,20 @@ def main() -> int:
         return 0 if res["ready"] else 1
 
     if args.cmd == "build":
-        res = build_from_source_tarball(
-            source_tarball=args.source_tarball,
-            camera_kit=args.camera_kit,
-            workspace=args.workspace,
-            out_dir=args.out_dir,
-            unixnu_commit=args.unixnu_commit,
-            release=args.release,
-            git_sha=args.git_sha,
-            progress=args.progress_ndjson,
-        )
+        try:
+            res = build_from_source_tarball(
+                source_tarball=args.source_tarball,
+                camera_kit=args.camera_kit,
+                workspace=args.workspace,
+                out_dir=args.out_dir,
+                unixnu_commit=args.unixnu_commit,
+                release=args.release,
+                git_sha=args.git_sha,
+                progress=args.progress_ndjson,
+            )
+        except adrenometal_patches.PatchStateError as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
         if args.json or not args.progress_ndjson:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0

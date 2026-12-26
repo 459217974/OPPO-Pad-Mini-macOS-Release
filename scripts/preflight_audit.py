@@ -1270,7 +1270,7 @@ def gate_c_host_unit_test(
                 ota_manifest_test,
                 [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prepare_esp_upgrade.py",
                  ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
-                 ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"],
+                 ROOT / "scripts/adrenometal_patches.py", ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"],
             )
         )
 
@@ -1280,7 +1280,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ota_local_build",
                 ota_local_test,
-                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py",
+                 ROOT / "scripts/adrenometal_patches.py"],
             )
         )
 
@@ -1292,6 +1293,7 @@ def gate_c_host_unit_test(
             ROOT / "scripts/firmware_pins.py",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "scripts/prepare_runtime_inputs.py",
+            ROOT / "scripts/adrenometal_patches.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
             ROOT / "tools/tablet/OPDUpdater/main.swift",
@@ -1615,7 +1617,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_runtime_inputs_helper",
                 rt_test,
-                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
+                 ROOT / "scripts/adrenometal_patches.py"],
             )
         )
 
@@ -1626,7 +1629,7 @@ def gate_c_host_unit_test(
                 "test_firmware_pins", firmware_test,
                 [ROOT / "scripts/firmware_pins.py", ROOT / "scripts/ota_local_build.py",
                  ROOT / "scripts/collect_logs.py", ROOT / "scripts/prepare_runtime_inputs.py",
-                 ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+                 ROOT / "scripts/adrenometal_patches.py", ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
                  GPU_FW_PINS, WIFI_BDF_PINS, VIDEO_FW_PINS],
             )
         )
@@ -1673,6 +1676,11 @@ def gate_c_host_unit_test(
             "scripts/deploy_esp_kernel.sh",
             "scripts/keep_unixnu_android.py",
             "board/opd2515/configs/unixnu.toml.template",
+        ]),
+        ("test_adrenometal_patches", "tests/test_adrenometal_patches.py", [
+            "scripts/adrenometal_patches.py",
+            "scripts/setup_build.sh",
+            *(str(p.relative_to(ROOT)) for p in sorted((ROOT / "board/opd2515/adrenometal-patches").glob("*.patch"))),
         ]),
         ("test_esp_os_change", "tests/test_esp_os_change.py",
          ["scripts/prepare_esp_upgrade.py", "board/opd2515/configs/unixnu.toml.template"]),
