@@ -451,9 +451,10 @@ struct Opd2515Battery : BatteryPollFixture {
         int32_t raw = 0;
         watchTempOk = opd2515_watch::tempHotter(seenMs[5] != 0u, vals[5], seenMs[kPollCount] != 0u, oemTempCentiC, &raw) &&
                       opd2515_watch::tempWatchStep(tempWatch, raw, __atomic_load_n(&pumpsOn, __ATOMIC_ACQUIRE) != 0u, nowMs(), &watchCentiC);
+        // How old a reading is counts the time asleep: readAt and sleepClockMs() run on while the system sleeps
         int32_t hot = 0;
         const opd2515_watch::HotStep step =
-            opd2515_watch::hotOffRead(hotOff, vals[5], seenMs[5], oemTempCentiC, seenMs[kPollCount], nowMs(), &hot);
+            opd2515_watch::hotOffRead(hotOff, vals[5], readAt[5], oemTempCentiC, readAt[kPollCount], sleepClockMs(), &hot);
         const uint32_t near = step != opd2515_watch::kHotFine ? 1u : 0u;
         if (__atomic_exchange_n(&hotPoll, near, __ATOMIC_ACQ_REL) != near && near != 0u) {
             sm8845_usbcon_printf("\r\n[bat] hot: %d (0.01C), read every 500 ms\r\n", hot);

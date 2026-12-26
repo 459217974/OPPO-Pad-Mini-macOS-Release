@@ -82,5 +82,13 @@ class KernelDefaults(unittest.TestCase):
         self.assertNotIn("sendSoccpSetSync(kPropIclOrSusp, plan.iclUa", fixed)
 
 
+    def test_hot_power_off_ages_readings_by_the_sleep_clock(self) -> None:
+        # The system wakes for a few hundred ms per notice while asleep: a reading's age for the 70 C power-off counts the
+        # time asleep, or one old hot reading would count again at every wake.
+        battery = source("Opd2515Battery.cpp")
+        self.assertRegex(battery, r"hotOffRead\(hotOff, vals\[5\], readAt\[5\], oemTempCentiC, readAt\[kPollCount\], sleepClockMs\(\), &hot\)")
+        self.assertRegex(battery, r"mach_continuous_time")
+
+
 if __name__ == "__main__":
     unittest.main()

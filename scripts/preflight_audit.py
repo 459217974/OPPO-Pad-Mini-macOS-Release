@@ -1592,6 +1592,7 @@ def gate_c_host_unit_test(
                     PKG_DIR / "Opd2515FastChgProto.h",
                     PKG_DIR / "Opd2515FastChg.cpp",
                     PKG_DIR / "qcom_iris/kernel/VtHost.cpp",
+                    PKG_DIR / "Opd2515Battery.cpp",
                 ],
             )
         )

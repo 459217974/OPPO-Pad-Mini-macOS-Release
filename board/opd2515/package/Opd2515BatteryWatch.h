@@ -165,7 +165,7 @@ static inline HotStep hotOffStep(HotOff &h, bool known, int32_t centiC, uint64_t
     return h.reads >= kHotReads && now - h.firstMs >= kHotMs ? kHotPowerOff : kHotNear;
 }
 
-// seenMs: when the property was last read, 0 = never.
+// seenMs: when the property was last read, 0 = never, by a clock that runs on while the system sleeps (as now).
 static inline bool tempFresh(uint64_t seenMs, uint64_t now) { return seenMs != 0u && now >= seenMs && now - seenMs <= kHotAgeMs; }
 
 // A new reading of property 12 or 67: the hotter of the two that are fresh enough, then hotOffStep(). *hot is that temperature.
