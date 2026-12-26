@@ -244,7 +244,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 
 - **纯开源 EFI + 随行套件模式（`oss_only`）**：
   ```bash
-  python3 scripts/build_ota_manifest.py --mode oss-only --release <tag> \
+  python3 scripts/build_ota_manifest.py --mode oss-only \
     --unixnu-efi releases/efi/UniXNU.efi \
     --darwinboot-efi releases/efi/DarwinBoot.efi \
     --companion releases/companion/OPDTouchControl.app.tar.zst \
@@ -257,16 +257,18 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
   ```
 - **零电脑平板本机源码编译双槽模式（`source_build`）**：
   ```bash
-  python3 scripts/build_ota_manifest.py --mode source-build --release <tag> \
+  python3 scripts/build_ota_manifest.py --mode source-build \
     --unixnu-efi releases/efi/UniXNU.efi \
     --darwinboot-efi releases/efi/DarwinBoot.efi \
     --key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
+  版本号写在 `board/opd2515/RELEASE`（现在是 `v0.5.3-own.1`）。不带 `--release` 时清单用这个版本；内核的 `kern.opd2515.build_info` 也报这个版本；设置了环境变量 `OPD_BUILD_RELEASE`（平板本机编译用清单的版本设置它）时报该变量，文件不存在时报最近的版本标签。`--release` 与文件不同时会警告，更新器按两者是否相等判断新内核是否已启动，所以要发的版本先改文件再提交。
+
   源码模式默认从同一提交读取控制中心、手写笔、相机、解锁和硬件检查工具。发布步骤：
 
   1. 运行 `bash scripts/package_companions.sh`，用更新器认可的开发者团队（`OPDUpdaterCore.swift` 的 `expectedTeamID`）签名重新打包五份套件，然后提交 `releases/`。套件过期、缺文件或由别的团队签名时，`build_ota_manifest.py` 拒绝生成清单；控制中心和解锁服务必须一起发布。
-  2. 给该提交打版本标签，标签与 `--release` 相同，并且高于平板上的版本。
+  2. 给该提交打版本标签，标签与 `board/opd2515/RELEASE` 相同，并且高于平板上的版本。
   3. 运行上面的命令，把输出目录里的全部文件上传到这个标签的 GitHub Release。
 
   平板上的更新器低于 2.1.0 时不能安装这种版本，要先装新的控制中心，再运行 `sudo opd-updater install-daemon`。可选套件只更新已安装的项目：解锁服务总是更新，锁屏插件和 `opd-exit` 只在平板上装过时才更新。

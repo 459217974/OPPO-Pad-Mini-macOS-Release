@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -456,9 +457,13 @@ std::string buildStatusJson(const PeerInfo &peer) {
     PowerPrefs prefs;
     (void)loadPowerPrefs(prefs);
 
+    const bool authdb = isAuthDbEnabled();
+
     std::string resp = "{";
     resp += "\"ok\":true";
-    resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
+    resp += ",\"authdbEnabled\":" + jsonBool(authdb);
+    resp += ",\"autoLoginBlocked\":" +
+            jsonBool(autoLoginBlockedByUnlock(authdb, vaultOk && env.pinSlot.enabled, vaultOk && env.patternSlot.enabled));
     resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
     if (peer.role == PeerRole::ControlCenter || peer.isRoot) {
         const NextBootAutoLogin next = checkNextBootAutoLogin();
@@ -519,6 +524,20 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     if (!detail.empty()) r += ",\"detail\":\"" + json_detail::escape(detail) + "\"";
     r += "}";
     return r;
+}
+
+// Caller holds gStateMutex. While the PIN or pattern screen is in use, automatic login and the addon that turns it on at
+// every boot stay off, so a cold boot always ends at that screen.
+void keepAutoLoginOffLocked(const char *when) {
+    bool changed = false;
+    std::string err;
+    const bool ok = keepAutoLoginOffWhileBlocked(changed, err);
+    if (!ok) {
+        os_log_error(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s: automatic login stays on with the PIN screen: %{public}s",
+                     when, err.c_str());
+    } else if (changed) {
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s: automatic login turned off, the PIN screen is in use", when);
+    }
 }
 
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
@@ -656,9 +675,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         const bool bootArgOn = isDevAutoLoginBootArgEnabled();
         const bool autoLoginOn = isAutoLoginEnabled();
         const bool markerDone = hasBootAutoLoginMarker();
-        if (!shouldAllowColdBootAutoLogin(bootArgOn, autoLoginOn, markerDone, peer.isSecurityAgentHelper)) {
+        // Only the plugin's mechanism, run by SecurityAgentHelper, asks for this, so the PIN screen counts as in use
+        // without reading the login rights.
+        const bool blocked = isAutoLoginBlockedByUnlock(peer.isSecurityAgentHelper);
+        if (!shouldAllowColdBootAutoLogin(bootArgOn, autoLoginOn, markerDone, peer.isSecurityAgentHelper, blocked)) {
             const char *why = !bootArgOn ? "boot_arg_disabled"
                             : !autoLoginOn ? "autologin_disabled"
+                            : blocked ? "unlock_screen_in_use"
                             : "already_used_this_boot";
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] try_boot_autologin skipped: %{public}s", why);
             return errJson(why);
@@ -916,6 +939,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s saved for user=%{public}s", cmd.c_str(), user.c_str());
+        keepAutoLoginOffLocked(cmd.c_str());
         return buildStatusJson(peer);
     }
 
@@ -1026,6 +1050,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         const SetupLock setup(err);
         if (!setup || !enableAuthDb(err)) return errJson("enable_authdb_failed", err);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] enable_authdb OK");
+        keepAutoLoginOffLocked(cmd.c_str());
         return buildStatusJson(peer);
     }
 
@@ -1170,6 +1195,41 @@ void restorePasswordChange() {
     }
 }
 
+// System Settings can turn automatic login on at any time: it writes autoLoginUser to /Library/Preferences and the
+// password to /etc/kcpassword. Each change there is checked a second later. The check also runs at startup and once more a
+// minute later, when authd answers for certain.
+dispatch_queue_t gAutoLoginQueue;
+dispatch_source_t gAutoLoginWatch[2];
+std::atomic<bool> gAutoLoginCheckQueued{false};
+
+void checkAutoLoginSoon(int64_t delayNs) {
+    if (gAutoLoginCheckQueued.exchange(true)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), gAutoLoginQueue, ^{
+        gAutoLoginCheckQueued = false;
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        keepAutoLoginOffLocked("watch");
+    });
+}
+
+void watchAutoLogin() {
+    gAutoLoginQueue = dispatch_queue_create("org.unixnu.opd-unlockd.autologin", DISPATCH_QUEUE_SERIAL);
+    const char *dirs[] = {"/Library/Preferences", "/private/etc"};
+    for (size_t i = 0; i < 2; ++i) {
+        const int fd = open(dirs[i], O_EVTONLY | O_CLOEXEC);
+        if (fd < 0) {
+            os_log_error(OS_LOG_DEFAULT, "[opd-unlockd] cannot watch %{public}s for automatic login: %{public}s", dirs[i],
+                         strerror(errno));
+            continue;
+        }
+        gAutoLoginWatch[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE, gAutoLoginQueue);
+        dispatch_source_set_event_handler(gAutoLoginWatch[i], ^{ checkAutoLoginSoon(NSEC_PER_SEC); });
+        dispatch_source_set_cancel_handler(gAutoLoginWatch[i], ^{ close(fd); });
+        dispatch_resume(gAutoLoginWatch[i]);
+    }
+    checkAutoLoginSoon(0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), gAutoLoginQueue, ^{ checkAutoLoginSoon(0); });
+}
+
 } // namespace
 
 int main() {
@@ -1230,6 +1290,7 @@ int main() {
     opd_power_state::start();
     opd_screen_lock::start();
     opd_session_agents::start();
+    watchAutoLogin();
     serveXpc(xpc_connection_create_mach_service(kMachService, nullptr, XPC_CONNECTION_MACH_SERVICE_LISTENER),
              [](std::string &request, const audit_token_t &sender) { return handleRequest(request, messagePeer(sender)); },
              ^(const char *why) {

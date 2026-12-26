@@ -306,6 +306,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 
     // 0. Dev cold-boot auto-login fast path: active ONLY when boot-arg autologin=1 AND
     //    macOS native autoLoginUser + /etc/kcpassword are enabled, and strictly once per cold boot.
+    //    opd-unlockd refuses it while a PIN or pattern is stored, so a cold boot then shows the PIN/Pattern UI.
     //    Subsequent power-button locks (SACSwitchToLoginWindow) / logouts still show PIN/Pattern UI.
     {
         // Fast UFS 4.0 QD=16 cold boots can launch SecurityAgentHelper ~0.5-1.5s before launchd finishes

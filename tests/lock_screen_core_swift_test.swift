@@ -199,7 +199,7 @@ struct LockScreenCoreSwiftTest {
     /// are above the button.
     private static func testTouchesFromTheTablet() {
         for (x, y, onField) in [
-            (741.0, 69.0, false), (736, 64, false), (737, 77, false), (728, 140, false), (772, 219, false),
+            (741.0, 69.0, false), (736, 64, false), (737, 77, false), (728, 140, false), (772, 219, false), (717, 70, false),
             (618, 76, true), (622, 72, true), (625, 74, true),
         ] {
             var p = OPDLockScreenKeyboardPolicy()

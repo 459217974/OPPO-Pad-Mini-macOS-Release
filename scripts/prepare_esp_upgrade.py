@@ -16,7 +16,10 @@ What it does:
   4. If `--existing-toml` is provided, writes an updated `unixnu.toml` that modifies
      ONLY the targeted slot entry (`macos-next` by default; `macos-stable` requires
      `--promote-stable`), leaving the other slot and all other entries untouched,
-     and prints a token-level diff of kernel boot-args.
+     and prints a token-level diff of kernel boot-args. The new image's arguments
+     replace the release's; arguments added by hand to the entry that starts now
+     (`[boot] default`, else the targeted one) are kept after them, see
+     `merge_boot_args()`.
 
 Examples:
   # Stage v0.3.2 into the `next` canary slot (leaves `stable` untouched):
@@ -49,6 +52,85 @@ PAYLOAD_FILES = (
     "kernel.macho.trustcache",
     "kernel.macho.gpuaddon",
 )
+
+
+# Keys of boot arguments that earlier releases set and board/opd2515/board.toml no longer has: armcpu-diagnostics
+# (v0.2.5) and ca-free-wakeup (up to v0.5.2). They count as the release's, so an upgrade removes them. vmm-hide, which
+# v0.2.5 also set, is not one of them: an explicit vmm-hide=... is how a user replaces the built-in list
+# (board/opd2515/package/KeyStoreProbe.cpp). Equal to OPDUnixnuToml.retiredBootArgKeys in
+# tools/tablet/OPDUpdater/OPDUpdaterCore.swift (tests/test_prepare_esp_upgrade.py checks both).
+RETIRED_BOOT_ARG_KEYS = frozenset({"armcpu-diagnostics", "ca-free-wakeup"})
+# DarwinBoot keeps the command line in 1024 bytes with its terminating zero (AGENTS.md: below 1020 B).
+MAX_BOOT_ARGS_BYTES = 1019
+
+
+def boot_arg_key(token: str) -> str:
+    """`key=value` and `-flag` tokens are told apart by what comes before `=`."""
+    return token.split("=", 1)[0]
+
+
+def merge_boot_args(current: str, release: str, managed_keys: frozenset[str] = frozenset()) -> str:
+    """The release's boot arguments, followed by the ones the user added to `current`, in their order.
+
+    A token of `current` is the user's when its key is neither in `release`, nor in `managed_keys`, nor in
+    RETIRED_BOOT_ARG_KEYS. `data-reset` is never carried over.
+    """
+    ours = set(managed_keys) | RETIRED_BOOT_ARG_KEYS | {"data-reset"} | {boot_arg_key(t) for t in release.split()}
+    user = [t for t in current.split() if boot_arg_key(t) not in ours]
+    if not user:
+        return release
+    merged = " ".join([release, *user])
+    if any(c in merged for c in ('\\', '"', '\0')):
+        raise ValueError("Expected plain, unescaped XNU boot arguments in the existing unixnu.toml")
+    size = len(merged.encode("utf-8"))
+    if size > MAX_BOOT_ARGS_BYTES:
+        raise ValueError(
+            f"Boot arguments with the ones added by hand take {size} bytes, DarwinBoot takes fewer than "
+            f"{MAX_BOOT_ARGS_BYTES + 1}. Remove some of your own from unixnu.toml."
+        )
+    return merged
+
+
+def entry_args(toml_text: str, entry_id: str) -> str | None:
+    """`args` of the `[[entry]]` with `id = "<entry_id>"`, None when there is none."""
+    in_entry = matched = False
+    for line in toml_text.splitlines():
+        s = line.strip()
+        if s == "[[entry]]":
+            in_entry, matched = True, False
+            continue
+        if s.startswith("["):
+            in_entry = matched = False
+            continue
+        if in_entry and re.match(rf'^id\s*=\s*"{re.escape(entry_id)}"\s*$', s):
+            matched = True
+        elif in_entry and matched:
+            m = re.match(r'^args\s*=\s*"(.*)"\s*$', s)
+            if m:
+                return m.group(1)
+    return None
+
+
+def default_entry(toml_text: str) -> str | None:
+    in_boot = False
+    for line in toml_text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_boot = re.fullmatch(r"\[boot\](?:\s*#.*)?", s) is not None
+            continue
+        m = re.match(r'^default\s*=\s*"(.*)"', s) if in_boot else None
+        if m:
+            return m.group(1)
+    return None
+
+
+def slot_args(existing_text: str, entry_id: str, release: str) -> str:
+    """The arguments for `entry_id`: the release's, with what the user added to the entry that starts now."""
+    start = default_entry(existing_text)
+    current = (entry_args(existing_text, start) if start else None)
+    if current is None:
+        current = entry_args(existing_text, entry_id) or ""
+    return merge_boot_args(current, release)
 
 
 def sha256_file(path: Path) -> str:
@@ -466,7 +548,12 @@ def main() -> int:
             return 1
         existing_text = args.existing_toml.read_bytes().decode("utf-8")
         entry_id = f"macos-{args.slot}"
-        patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
+        try:
+            slot_new_args = slot_args(existing_text, entry_id, new_args)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        patched_text, old_args = patch_slot_toml(existing_text, entry_id, slot_new_args)
         if args.set_ui_scale is not None:
             if args.set_ui_scale < 1 or args.set_ui_scale > 12:
                 print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
@@ -483,7 +570,10 @@ def main() -> int:
         print(f"  Updated ONLY `id = \"{entry_id}\"` -> {out_toml}")
         if old_args is not None:
             print(f"  Boot-args diff for `{entry_id}`:")
-            print(format_args_diff(old_args, new_args))
+            print(format_args_diff(old_args, slot_new_args))
+        kept = slot_new_args[len(new_args):].split()
+        if kept:
+            print("  Kept (added by hand): " + " ".join(kept))
     elif tmpl_path.is_file():
         tmpl = tmpl_path.read_text(encoding="utf-8")
         out_toml = args.out / "unixnu.toml.template-filled"

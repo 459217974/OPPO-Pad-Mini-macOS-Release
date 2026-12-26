@@ -1547,6 +1547,12 @@ public final class OPDUpdaterEngine {
                     let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                     let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
                     let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                    // The release's arguments replace ours; the ones the user added stay. Worked out before anything is
+                    // written, so arguments that do not fit stop the update here.
+                    let nextArgs = hasKernelPayload
+                        ? try OPDUnixnuToml.stageNextArgs(existingToml, release: effectiveKernelArgs,
+                                                          managedKeys: Set(state.managedBootArgKeys ?? []))
+                        : effectiveKernelArgs
                     removeUnfinishedCopies(in: uniDir)
 
                     // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
@@ -1610,7 +1616,7 @@ public final class OPDUpdaterEngine {
                     if hasKernelPayload {
                         if !nextTouched { try OPDSystemProbe.saveState(state) }
                         sync()
-                        let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                        let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: nextArgs)
                         try writeBootConfig(patchedToml, to: tomlURL)
                         nextSelected = true
                     }
@@ -1628,6 +1634,13 @@ public final class OPDUpdaterEngine {
         }
         if let previousPending { try? FileManager.default.removeItem(atPath: previousPending.pendingDir) }
         state = OPDSystemProbe.loadState()
+        if nextSelected {
+            var keys = Set(state.managedBootArgKeys ?? [])
+            for token in effectiveKernelArgs.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
+                keys.insert(String(OPDUnixnuToml.bootArgKey(token)))
+            }
+            state.managedBootArgKeys = keys.sorted()
+        }
         // After failed starts Boot Guard keeps starting the stable slot, whatever the default is, until its record is cleared.
         if nextSelected && curSt.bootGuard.tripped {
             let rc = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)

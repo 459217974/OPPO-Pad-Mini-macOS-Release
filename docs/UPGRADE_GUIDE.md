@@ -52,7 +52,7 @@
 | `DarwinBoot.efi`（脱线双系统） | **无需改动** | **无需改动** | **必须更新** | `releases/efi/DarwinBoot.efi`（`60,928 B`，SHA-256 `5f0c2ef9…`）自动生成并持久化每机独立硬件身份 `IDENTITY.BIN` |
 | **内核组件（`kernel.macho` + `.adt`）** | **必须更新** | **必须更新** | **必须更新** | 启用 DP 双屏、DP/USB-C 音频、有源 PD 扩展坞、`text_fixups=64` 与 DP 热拔稳定性修复 |
 | **`.gpuaddon` + `.trustcache`** | **与 `v0.4.0` 完全兼容（可直接复用！）** | **推荐重建**（获 `AdrenoMetal` 照片/视频修复与 `OPDCamera` 信任） | **必须重建** | `v0.4.0` 用户的 `p17` 已内置最新 `AdrenoMetal@d7451d4` 与 `OPDCamera` CDHash，用 `import-from-esp` 3 秒复用即可！`v0.3.2` 及更早用户如需「照片」与双摄修复，请按 `BUILD_FROM_SOURCE.md` 重建 `.gpuaddon` 与 `.trustcache` |
-| **`unixnu.toml` 启动参数 `args`** | **无需改动**（或由 `prepare_esp_upgrade.py` 自动同步） | **按需更新**（补 `[ui] scale = 4` / Boot Guard） | **必须更新** | `prepare_esp_upgrade.py --existing-toml` 自动仅改目标槽位并打印 diff |
+| **`unixnu.toml` 启动参数 `args`** | **无需改动**（或由 `prepare_esp_upgrade.py` 自动同步） | **按需更新**（补 `[ui] scale = 4` / Boot Guard） | **必须更新** | `prepare_esp_upgrade.py --existing-toml` 自动仅改目标槽位并打印 diff；手动加的启动参数保留在新参数后面，项目自己的参数换成新版的 |
 | **`OPDTouchControl.app`** | **强烈推荐更新** | **强烈推荐更新** | **强烈推荐更新** | **新版（内置 K1–K5 虚拟键盘提速修复 + `opd-updater v2.0` 合规双槽 OTA）**，沿用同一签名保留 TCC 授权 |
 | `OPDCamera-kit.tar.zst` | 已装则无需改动 | **推荐安装** | **推荐安装** | 需搭配含 `OPDCamera` CDHash 的 `v0.4.0+` `.trustcache` |
 | `opd-colorspace` | 已装则无需改动 | 已装则无需改动 | **强烈建议安装** | `bash tools/tablet/install-opd-colorspace.sh --deploy --host ...`，显著降低 120 Hz 发热 |
@@ -274,7 +274,7 @@ bash scripts/boot_macos.sh
 
 以后每次发布新版本，只需：
 1. 打开 **「OPPO Pad 控制中心 → 系统更新」** 点击 **「检查更新」**（或终端运行 `sudo opd-updater stage-next --release <tag>`）；
-2. 平板会从 GitHub Release 下载几 MB 的 **Ed25519 已验签纯开源源码包**（`opd2515-<tag>-src.tar.gz`），使用 8 核 Oryon 在本机完成增量编译 + 纯 Python `XnuPrelink`，并经租约保护写入 `p17` `macos-next` 槽位后自动回锁只读；
+2. 平板会从 GitHub Release 下载几 MB 的 **Ed25519 已验签纯开源源码包**（`opd2515-<tag>-src.tar.gz`），使用 8 核 Oryon 在本机完成增量编译 + 纯 Python `XnuPrelink`，并经租约保护写入 `p17` `macos-next` 槽位后自动回锁只读。Next 的启动参数换成新版的，你在当前启动项里手动加的参数（比如 `aks-lock=0`）接在后面保留；新版去掉的项目参数会删掉。加上之后超过 1019 字节时更新会停下并提示删掉一些自己加的参数；
 3. 点击 **「立即重启并试飞 Next 槽位」**（若 2 次未成功进入桌面，或在开机 180 秒内崩溃、卡死，`UniXNU.efi` Boot Guard 自动回退 `macos-stable`）；
 4. 进桌面体验稳定后，点击 **「晋升至 Stable」**（或 `sudo opd-updater promote-stable`）即可完成双槽同步！
 

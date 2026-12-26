@@ -282,6 +282,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var page: OPDTouchUnlockPage = .notInstalled(canInstall: false)
     @Published var authdbEnabled: Bool = false
     @Published var autoLogin: OPDAutoLoginState = .unknown
+    /// The PIN or pattern screen is in use, so opd-unlockd keeps automatic login off.
+    @Published var autoLoginBlocked: Bool = false
     @Published var autoLoginError: String = ""
     @Published var username: String = NSUserName()
     @Published var pinEnabled: Bool = false
@@ -310,12 +312,14 @@ final class OPDUnlockSettingsStore: ObservableObject {
         guard let resp, (resp["ok"] as? Bool) == true else {
             daemonReachable = false
             autoLogin = .unknown
+            autoLoginBlocked = false
             return
         }
         daemonReachable = true
         page = opdTouchUnlockPage(status: resp)
         authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
         autoLogin = opdAutoLoginState(status: resp)
+        autoLoginBlocked = opdAutoLoginBlocked(status: resp)
         username = opdUnlockAccount(
             reported: resp["username"] as? String,
             vaultPresent: (resp["vaultPresent"] as? Bool) ?? false,

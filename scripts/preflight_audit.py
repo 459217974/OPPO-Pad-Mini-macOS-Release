@@ -1498,6 +1498,18 @@ def gate_c_host_unit_test(
             )
         )
 
+    esp_upgrade_test = ROOT / "tests/test_prepare_esp_upgrade.py"
+    if run_portable and esp_upgrade_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_prepare_esp_upgrade",
+                esp_upgrade_test,
+                [ROOT / "scripts/prepare_esp_upgrade.py", ROOT / "scripts/build_ota_manifest.py",
+                 ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift", ROOT / "board/opd2515/board.toml",
+                 ROOT / "board/opd2515/RELEASE"],
+            )
+        )
+
     relocate_test = ROOT / "tests/test_relocate_text_fixups.py"
     if run_portable and relocate_test.is_file():
         jobs.append(

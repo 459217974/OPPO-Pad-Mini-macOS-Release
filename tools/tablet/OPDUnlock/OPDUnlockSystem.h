@@ -1036,6 +1036,30 @@ inline bool turnOffAutoLogin(std::string &err, const AutoLoginAccess &access = {
     return true;
 }
 
+// opd_unlock::autoLoginBlockedByUnlock() for the stored PIN and pattern and the login rights in use. `pluginInUse` is
+// true when the plugin's mechanism is the caller: the login rights then use it whatever `security authorizationdb read`
+// answers, which can fail while authd is still starting.
+inline bool isAutoLoginBlockedByUnlock(bool pluginInUse = false) {
+    opd_unlock::VaultEnvelope env;
+    const bool vault = loadVault(env);
+    if (!vault || (!env.pinSlot.enabled && !env.patternSlot.enabled)) return false;
+    return opd_unlock::autoLoginBlockedByUnlock(pluginInUse || isAuthDbEnabled(), env.pinSlot.enabled,
+                                                env.patternSlot.enabled);
+}
+
+// Anything that would log in at the next boot: the account, the saved password or the addon that sets both.
+inline bool hasAutoLoginLeft() {
+    return isAutoLoginEnabled() || isAutoLoginAddonActive() || access(kKcPasswordPath, F_OK) == 0;
+}
+
+// Turns automatic login off while the PIN or pattern screen is in use. `changed` tells whether it was on.
+inline bool keepAutoLoginOffWhileBlocked(bool &changed, std::string &err) {
+    changed = false;
+    if (!hasAutoLoginLeft() || !isAutoLoginBlockedByUnlock()) return true;
+    changed = true;
+    return turnOffAutoLogin(err);
+}
+
 // -----------------------------------------------------------------------------
 // Writing to the disk
 // -----------------------------------------------------------------------------

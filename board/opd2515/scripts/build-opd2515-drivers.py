@@ -2647,6 +2647,12 @@ def _detect_opd_build_identity():
 
     sha_val = env_sha
     rel_val = env_rel
+    # board/opd2515/RELEASE names the version of this tree; a release tag is only used without it.
+    if not rel_val:
+        try:
+            rel_val = (KITS.resolve().parent / 'RELEASE').read_text(encoding='utf-8').strip()
+        except OSError:
+            pass
     # A shallow checkout can have a valid HEAD but no reachable release tag.
     # Keep the SHA, tag and dirty state tied to the same source checkout.
     repo_used = next((repo for repo in candidates if (repo / '.git').exists()), None)

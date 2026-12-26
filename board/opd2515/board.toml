@@ -290,7 +290,8 @@ kernel_args = [
   "vt-paravirt=1",
   # Dev fastboot-boot cold-boot auto-login gate (paired with tablet `opd-unlock-ctl autologin on|off`
   # and native /etc/kcpassword; strictly once per cold boot so power-button lockscreen still triggers).
-  # Set to autologin=0 (or remove) to force cold-boot PIN/Pattern lockscreen.
+  # opd-unlockd refuses it while the PIN/Pattern lockscreen is in use, so a cold boot then always ends there.
+  # Set to autologin=0 (or remove) to turn the gate off.
   "autologin=1",
 ]
 

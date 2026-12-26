@@ -242,6 +242,14 @@ def parse_companion_spec(spec: str) -> tuple[str, str, str, Path]:
     return parts[0], parts[1], parts[2], Path(parts[3])
 
 
+def read_tree_release(repo_root: Path) -> str:
+    """The version of this tree from board/opd2515/RELEASE, empty when the file is missing."""
+    try:
+        return (repo_root / "board" / "opd2515" / "RELEASE").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def default_key_path(repo_root: Path) -> Path:
     env = os.environ.get("OPD_OTA_SIGNING_KEY", "").strip()
     if env:
@@ -618,7 +626,8 @@ def main() -> int:
              "or local-offline-bootimg (private local offline .opdpkg testing only; never publish).",
     )
     ap.add_argument("--boot-img", type=Path, default=None, help="Input local boot.img (required ONLY for --mode local-offline-bootimg)")
-    ap.add_argument("--release", required=True, help="Release version tag (e.g. v0.4.1)")
+    ap.add_argument("--release", default=None,
+                    help="Release version tag (default: board/opd2515/RELEASE, the version kernels built from this tree report)")
     ap.add_argument("--channel", choices=("stable", "prerelease"), default="stable")
     ap.add_argument("--git-sha", default="", help="Short git SHA (defaults to HEAD)")
     ap.add_argument("--abi-epoch", type=int, default=1)
@@ -652,6 +661,16 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True, help="Output directory for OTA assets")
     ap.add_argument("--pack-opdpkg", action="store_true", help="Emit private local offline opd2515-<release>.opdpkg archive (local-offline-bootimg only)")
     args = ap.parse_args()
+
+    tree_release = read_tree_release(repo_root)
+    if args.release is None:
+        if not tree_release:
+            print("ERROR: no --release and no board/opd2515/RELEASE", file=sys.stderr)
+            return 2
+        args.release = tree_release
+    elif tree_release and args.release != tree_release:
+        print(f"WARNING: --release {args.release} differs from board/opd2515/RELEASE ({tree_release}); "
+              "kernels built from this tree report the latter", file=sys.stderr)
 
     mode = args.mode
     if mode is None:

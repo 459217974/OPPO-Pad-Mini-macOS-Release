@@ -175,7 +175,17 @@ static void testTouchDefaults() {
     CHECK(out.displayRotation == 1u && out.imuOrient == 3u && out.imuValid, "the orientation in use is kept");
 }
 
+// Apple 102341: "Dragging" is an option of real trackpads, which can also be pressed to drag. macOS stores 0 there by
+// default; the panel has no button, so a value the control center never stored means on.
+static void testTapDragDefault() {
+    CHECK(opd_panel::trackpadTapDrag(false, false), "nothing stored in the control center: double-tap-and-drag is on");
+    CHECK(opd_panel::trackpadTapDrag(true, true), "switched on in the control center");
+    CHECK(!opd_panel::trackpadTapDrag(true, false), "switched off in the control center");
+    CHECK(opd2515_touch::defaultGestureConfig().enableTapDrag, "the driver starts with double-tap-and-drag on");
+}
+
 int main() {
+    testTapDragDefault();
     testTouchDefaults();
     testSamplingPause();
     testGestureGate();
