@@ -2295,13 +2295,9 @@ struct BatteryTimeEstimator {
             avgMa  = 0;
         }
 
-        if (ext && full) {
-            hasAvg = false;
-            avgMa  = 0;
-            return { 0, kBatteryTimeUnknown, 0, warn };
-        }
-
-        if (ext && !charging) {
+        // On a charger and not charging (full, held at a limit, or paused): AppleSmartBattery on a MacBook
+        // reports 65535 in all three; powerd still shows "charged" from FullyCharged.
+        if (ext && (full || !charging)) {
             hasAvg = false;
             avgMa  = 0;
             return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
