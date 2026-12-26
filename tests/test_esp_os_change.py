@@ -158,10 +158,11 @@ class OsChangeTests(unittest.TestCase):
         self.assertEqual(self.first("version = 1\n")[0], 1)
 
     def test_without_os_change_only_the_slot_changes(self) -> None:
+        # The slot takes the image's arguments and keeps the ones added by hand (mine=1).
         status, text = self.run_tool(OLD, "--slot", "next")
         self.assertEqual(status, 0, text)
         config, stable, new = self.entries()
-        self.assertEqual((config["boot"]["default"], stable["args"], new["args"]), ("macos-stable", TABLET, IMAGE))
+        self.assertEqual((config["boot"]["default"], stable["args"], new["args"]), ("macos-stable", TABLET, IMAGE + " mine=1"))
 
 
 if __name__ == "__main__":

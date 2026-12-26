@@ -766,9 +766,9 @@ def main() -> int:
         if old_args is not None:
             print(f"  Boot-args diff for `{entry_id}`:")
             print(format_args_diff(old_args, slot_new_args))
-        kept = slot_new_args[len(new_args):].split()
-        if kept:
-            print("  Kept (added by hand): " + " ".join(kept))
+            kept = slot_new_args[len(new_args):].split()
+            if kept:
+                print("  Kept (added by hand): " + " ".join(kept))
     elif tmpl_path.is_file():
         tmpl = tmpl_path.read_text(encoding="utf-8")
         out_toml = args.out / "unixnu.toml.template-filled"
