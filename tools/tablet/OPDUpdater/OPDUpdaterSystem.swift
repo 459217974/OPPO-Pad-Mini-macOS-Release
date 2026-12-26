@@ -7,6 +7,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import IOKit
+import IOKit.pwr_mgt
 import Security
 
 public enum OPDUpdaterSysError: Error, LocalizedError {
@@ -99,6 +100,30 @@ enum OPDPowerLossTest {
         guard env["OPD_OTA_MOCK_ESP_DIR"] != nil, let limit = env["OPD_OTA_TEST_POWER_LOSS_AFTER"].flatMap(Int.init) else { return }
         writes += 1
         if writes == limit { _exit(86) }
+    }
+}
+
+// MARK: - Sleep
+
+/// Holds off idle system sleep while an update is staged, built or installed, as softwareupdated does for a macOS update:
+/// a sleep would stop the work halfway. The display still goes off as set in System Settings, and closing the cover or the
+/// Sleep command still puts the system to sleep.
+public enum OPDSleepGuard {
+    public static let assertionType = "PreventUserIdleSystemSleep" // kIOPMAssertPreventUserIdleSystemSleep
+
+    public static func hold(_ reason: String) -> IOPMAssertionID? {
+        var id = IOPMAssertionID(0)
+        let rc = IOPMAssertionCreateWithName(assertionType as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                             reason as CFString, &id)
+        if rc != kIOReturnSuccess {
+            fputs("[opd-updater] IOPMAssertionCreateWithName failed: \(rc)\n", stderr)
+            return nil
+        }
+        return id
+    }
+
+    public static func release(_ id: IOPMAssertionID?) {
+        if let id { IOPMAssertionRelease(id) }
     }
 }
 
@@ -1036,6 +1061,8 @@ public enum OPDLocalBuilderBridge {
         guard let script = builderScriptPath() else {
             throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found")
         }
+        let awake = OPDSleepGuard.hold("OPD update: setting up the on-tablet builder")
+        defer { OPDSleepGuard.release(awake) }
         var args = [script, "init", "--workspace", workspace ?? workspaceURL.path, "--json"]
         if let repoDir, !repoDir.isEmpty { args += ["--repo-dir", repoDir] }
         if let fwDir, !fwDir.isEmpty { args += ["--fw-dir", fwDir] }
@@ -1395,6 +1422,8 @@ public final class OPDUpdaterEngine {
         ossOnly: Bool = false,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) throws -> OPDUpdaterStatus {
+        let awake = OPDSleepGuard.hold("OPD update: staging the next slot")
+        defer { OPDSleepGuard.release(awake) }
         onProgress?(OPDProgressEvent(stage: "check", message: "校验签名与破坏性门禁…", fraction: 0.05))
 
         let localPkg: OPDLocalPackage? = (localPath != nil && !localPath!.isEmpty) ? try OPDLocalPackage.load(from: localPath!) : nil
@@ -1775,6 +1804,8 @@ public final class OPDUpdaterEngine {
     }
 
     public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false) throws -> [String: String] {
+        let awake = OPDSleepGuard.hold("OPD update: installing companion apps")
+        defer { OPDSleepGuard.release(awake) }
         let fm = FileManager.default
         let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
         let scratch = fm.temporaryDirectory.appendingPathComponent("opd-kits-\(UUID().uuidString)")

@@ -96,9 +96,14 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
 
-    # The kcpassword block and the sleep line of UniXNU scripts/make-macos-autologin-addon.py
+    # The lines of UniXNU scripts/make-macos-autologin-addon.py that the AutoLogin changes touch, in their order
     AUTOLOGIN_SH = (
+        b"base='/Library/Application Support/UniXNU/AutoLogin'\n"
+        b'user=$(/bin/cat "$base/user")\n'
+        b'/usr/bin/id "$user" >/dev/null\n'
         b"/usr/bin/pmset -a displaysleep 0 sleep 0 || /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
+        b'/usr/bin/sudo -H -u "$user" /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0 || '
+        b"/usr/bin/logger -t UniXNUAutoLogin 'Screensaver preference failed'\n"
         b"changed=0\n"
         b'if ! /usr/bin/cmp -s "$base/kcpassword" /private/etc/kcpassword; then\n'
         b'    /usr/bin/install -o root -g wheel -m 600 "$base/kcpassword" /private/etc/kcpassword\n'
@@ -121,10 +126,12 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                                          (awake, 0o644, self.DESKTOP_AWAKE)])
             addon.chmod(0o600)
             cmd = [sys.executable, str(SCRIPT), "--unixnu", str(root / "UniXNU"), "patch-autologin"]
-            subprocess.run(cmd, check=True, capture_output=True)
+            run = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            self.assertNotIn("WARNING", run.stderr)
             patched = addon.read_bytes()
-            script = (self.mod.SLEEP_DEFAULTS_ONCE + b"changed=0\n" + self.mod.KCPASSWORD_FILL_IN +
-                      self.AUTOLOGIN_SH.split(b"\n", 3)[3])
+            lines = self.AUTOLOGIN_SH.splitlines(keepends=True)
+            script = b"".join([lines[0], self.mod.SLEEP_DEFAULTS_ONCE, *lines[1:3], lines[5], self.mod.KCPASSWORD_FILL_IN,
+                               *lines[7:]])
             job = plistlib.loads(self.DESKTOP_AWAKE) | {"Disabled": True}
             make_synthetic_addon(root / "want.bin", [*others[:2], (base + "install.sh", 0o700, script), others[2],
                                                      (awake, 0o644, plistlib.dumps(job))])
@@ -135,44 +142,84 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             subprocess.run(cmd, check=True, capture_output=True)
             self.assertEqual(addon.read_bytes(), patched)
 
-            # Run the blocks the way they run at boot, on files in a temporary directory.
+            # Run the script the way it runs at boot, on files in a temporary directory, for the account it was built
+            # for and for an account name that does not exist: there the script stops at the account check.
             (root / "kcpassword").write_bytes(b"build-time")
             etc = root / "etc-kcpassword"
             pmset = root / "pmset"
-            pmset.write_text('#!/bin/sh\nif [ "$1" = -g ]; then cat "$base/custom"; else echo "$*" >> "$base/set"; fi\n')
+            pmset.write_text('#!/bin/sh\nif [ "$1" = -g ]; then cat "$tbase/custom"; exit; fi\n'
+                             '[ ! -e "$tbase/fail" ] || exit 1\necho "$*" >> "$tbase/set"\n')
             pmset.chmod(0o755)
             sh = (script.replace(b"/private/etc/kcpassword", b'"$etc"').replace(b"-o root -g wheel ", b"")
-                  .replace(b"/usr/bin/pmset", str(pmset).encode()))
+                  .replace(b"/usr/bin/pmset", str(pmset).encode()).replace(b"/usr/bin/logger", b":")
+                  .replace(b"'/Library/Application Support/UniXNU/AutoLogin'", b'"$tbase"')).decode()
+            env = {"tbase": str(root), "etc": str(etc), "PATH": "/usr/bin:/bin"}
             never = " displaysleep         0\n sleep                0\n"
             chosen = " displaysleep         5\n sleep                1\n"
-            for before, custom, sets in ((None, f"Battery Power:\n{never}AC Power:\n{never}", 2),
-                                         (b"changed by the user", f"Battery Power:\n{never}AC Power:\n{never}", 2),
-                                         (None, f"Battery Power:\n{chosen}AC Power:\n{never}", 0)):
-                for name in ("set", "sleep-defaults", "etc-kcpassword"):
+            defaults = ["-b displaysleep 2 sleep 1", "-c displaysleep 10 sleep 1"]
+            me = subprocess.run(["/usr/bin/id", "-un"], check=True, capture_output=True, text=True).stdout
+            for user, before, custom, sets in ((me, None, f"Battery Power:\n{never}AC Power:\n{never}", 2),
+                                               (me, b"changed by the user", f"Battery Power:\n{never}AC Power:\n{never}", 2),
+                                               (me, None, f"Battery Power:\n{chosen}AC Power:\n{never}", 0),
+                                               ("no-such-account-opd\n", None, f"Battery Power:\n{never}AC Power:\n{never}", 2)):
+                for name in ("set", "sleep-defaults", "etc-kcpassword", "fail"):
                     (root / name).unlink(missing_ok=True)
+                (root / "user").write_text(user)
                 if before is not None:
                     etc.write_bytes(before)
                 (root / "custom").write_text(custom)
                 for _ in range(2):  # the second boot changes nothing
-                    subprocess.run(["/bin/sh", "-eu", "-c", sh.decode()], check=True,
-                                   env={"base": str(root), "etc": str(etc), "PATH": "/usr/bin:/bin"})
-                self.assertEqual(etc.read_bytes(), before or b"build-time")
+                    boot = subprocess.run(["/bin/sh", "-eu", "-c", sh], env=env, capture_output=True)
+                    self.assertEqual(boot.returncode != 0, user != me)
+                self.assertEqual(etc.read_bytes() if etc.exists() else None,
+                                 before or (b"build-time" if user == me else None))
                 written = (root / "set").read_text().splitlines() if (root / "set").exists() else []
-                self.assertEqual(written, ["-b displaysleep 2 sleep 1", "-c displaysleep 10 sleep 1"][:sets])
+                self.assertEqual(written, defaults[:sets])
                 self.assertTrue((root / "sleep-defaults").exists())
 
+            # pmset fails: no marker, and the next boot sets the defaults.
+            for name in ("set", "sleep-defaults"):
+                (root / name).unlink(missing_ok=True)
+            (root / "user").write_text(me)
+            (root / "custom").write_text(f"Battery Power:\n{never}AC Power:\n{never}")
+            (root / "fail").touch()
+            subprocess.run(["/bin/sh", "-eu", "-c", sh], env=env, check=True, capture_output=True)
+            self.assertFalse((root / "sleep-defaults").exists() or (root / "set").exists())
+            (root / "custom").write_text("")  # pmset reads nothing: nothing is set, nothing is marked
+            (root / "fail").unlink()
+            subprocess.run(["/bin/sh", "-eu", "-c", sh], env=env, check=True, capture_output=True)
+            self.assertFalse((root / "sleep-defaults").exists() or (root / "set").exists())
+            (root / "custom").write_text(f"Battery Power:\n{never}AC Power:\n{never}")
+            subprocess.run(["/bin/sh", "-eu", "-c", sh], env=env, check=True, capture_output=True)
+            self.assertEqual((root / "set").read_text().splitlines(), defaults)
+            self.assertTrue((root / "sleep-defaults").exists())
+
             make_synthetic_addon(addon, others)
-            self.assertFalse(self.mod.patch_autologin(addon))
+            self.assertEqual(self.mod.patch_autologin(addon), (False, []))
             out = root / "out.bin"
             make_synthetic_addon(addon, [(awake, 0o644, self.DESKTOP_AWAKE)])
             original = addon.read_bytes()
-            self.assertTrue(self.mod.patch_autologin(addon, out))
+            self.assertEqual(self.mod.patch_autologin(addon, out), (True, []))
             self.assertEqual(addon.read_bytes(), original)
-            self.assertFalse(self.mod.patch_autologin(out, root / "again.bin"))
+            self.assertEqual(self.mod.patch_autologin(out, root / "again.bin"), (False, []))
             self.assertFalse((root / "again.bin").exists())
-            make_synthetic_addon(addon, [(base + "install.sh", 0o700, b"#!/bin/sh\n")])
-            with self.assertRaisesRegex(ValueError, "unknown way"):
-                self.mod.patch_autologin(addon)
+
+            # An install.sh of an unknown form stays as it is, and desktop-awake is still disabled.
+            make_synthetic_addon(addon, [(base + "install.sh", 0o700, b"#!/bin/sh\n"), (awake, 0o644, self.DESKTOP_AWAKE)])
+            changed, problems = self.mod.patch_autologin(addon, out)
+            self.assertTrue(changed)
+            self.assertEqual(len(problems), 2)
+            self.assertRegex(problems[0], "kcpassword in an unknown way")
+            self.assertRegex(problems[1], "sleep times in an unknown way")
+            make_synthetic_addon(root / "want.bin", [(base + "install.sh", 0o700, b"#!/bin/sh\n"),
+                                                     (awake, 0o644, plistlib.dumps(job))])
+            self.assertEqual(out.read_bytes(), (root / "want.bin").read_bytes())
+            run = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            self.assertEqual(run.stderr.count("WARNING"), 2)
+            make_synthetic_addon(addon, [(awake, 0o644, b"not a plist")])
+            changed, problems = self.mod.patch_autologin(addon)
+            self.assertFalse(changed)
+            self.assertRegex(problems[0], "not a property list")
 
     def test_gpu_build_names_the_tools_that_the_build_account_lacks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.object(shutil, "which", return_value=None):

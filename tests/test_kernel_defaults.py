@@ -110,7 +110,20 @@ class KernelDefaults(unittest.TestCase):
         self.assertIn("__atomic_compare_exchange_n(&gIdle.chosen, &none, 1u", default)
         self.assertIn("idleSetMode(opd2515_lpm::kIdleDefault)", default)
         write = thermal[thermal.index('extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {'):]
-        self.assertRegex(write, r"^[^}]*__atomic_store_n\(&gIdle\.chosen, 1u, __ATOMIC_RELEASE\);\n    return idleSetMode\(mode\);")
+        # An invalid value is refused before it marks the mode as chosen.
+        self.assertRegex(write, r"^[^}]*\{\n    if \(mode >= opd2515_lpm::kIdleModes\) return false;\n"
+                                r"    __atomic_store_n\(&gIdle\.chosen, 1u, __ATOMIC_RELEASE\);\n    return idleSetMode\(mode\);")
+
+    def test_a_blank_turns_the_panel_off_only_with_macos_display_off(self) -> None:
+        # Input of a USB or Bluetooth keyboard or mouse does not reach the touch driver, so its quiet time says nothing
+        # about whether somebody uses the tablet. Only the Sleep command's blank turns the panel off without macOS's report.
+        proto = source("Opd2515LpmProto.h")
+        turns = proto[proto.index("inline bool idleBlankTurnsOff("):]
+        turns = turns[:turns.index("\n}\n")]
+        self.assertNotIn("sinceInputMs", turns)
+        self.assertIn("return noGraphics && sinceOnMs >= kSleepOffOnMs;", turns)
+        thermal = source("Opd2515ThermalPower.cpp")
+        self.assertNotIn('opd2515_buttons_set_screen_off(1, "idle")', thermal)
 
 if __name__ == "__main__":
     unittest.main()

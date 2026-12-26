@@ -974,5 +974,35 @@ class KernelcacheSelectionTests(unittest.TestCase):
                            target_entry="Firmware/kernelcache.release.mac17j")
 
 
+
+class SleepDuringLongStepsTests(unittest.TestCase):
+    """A build, a builder setup and the kernelcache download hold off idle system sleep until the process ends, and so does
+    opd-updater while it stages, sets up the builder or installs companions; a readiness check does not."""
+
+    def test_long_steps_hold_off_idle_sleep(self) -> None:
+        for cmd, held in ((["check"], False), (["fetch-kernelcache", "--out", "/nonexistent/kc"], True),
+                          (["init"], True), (["build", "--source-tarball", "x", "--out-dir", "y"], True)):
+            with (patch.object(sys, "argv", ["ota_local_build.py", *cmd]),
+                  patch.object(olb.subprocess, "Popen") as popen,
+                  patch.object(olb, "check_builder", return_value={"ready": True, "workspace": "w", "detail": ""}),
+                  patch.object(olb, "fetch_apple_kernelcache", return_value={}),
+                  patch.object(olb, "init_builder", return_value={"ready": True}),
+                  patch.object(olb, "build_from_source_tarball", return_value={}),
+                  contextlib.redirect_stdout(io.StringIO())):
+                olb.main()
+            calls = [c.args[0] for c in popen.call_args_list]
+            self.assertEqual(calls, [["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())]] if held else [], cmd[0])
+
+    def test_updater_holds_an_assertion_for_its_long_steps(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift").read_text()
+        self.assertIn('assertionType = "PreventUserIdleSystemSleep"', source)
+        for start in ("public static func stageNext(", "public static func installCompanions(",
+                      "public static func initBuilder("):
+            body = source[source.index(start):]
+            body = body[:body.index("\n    }\n")]
+            self.assertRegex(body, r"let awake = OPDSleepGuard\.hold\(\"[^\"]+\"\)\n\s+defer \{ OPDSleepGuard\.release\(awake\) \}",
+                             start)
+
+
 if __name__ == "__main__":
     unittest.main()

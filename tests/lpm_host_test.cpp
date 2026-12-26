@@ -140,12 +140,15 @@ static void testBlank() {
     // The black frame about 10 ms after the panel lit up.
     CHECK(is(decide(40u, [](In &i) { i.sinceOnMs = 999u; i.power.offMs = 60000u; }), kBlankWake, kWhyJustLit));
     CHECK(is(decide(40u, [](In &i) { i.sinceOnMs = 1000u; i.power.offMs = 60000u; }), kBlankOff, kWhyPower));
-    // Mode 0 and a panel that is off never wait; the quiet time and the Sleep command need no signal.
+    // Mode 0 and a panel that is off never wait; the Sleep command needs no signal.
     CHECK(is(decide(0u, [](In &i) { i.mode = kIdleAwake; i.power.offMs = 60000u; }), kBlankWake, kWhyMode));
     CHECK(is(decide(0u, [](In &i) { i.mode = kIdleModes; i.sinceInputMs = 60000u; }), kBlankWake, kWhyMode));
     CHECK(is(decide(0u, [](In &i) { i.screenOff = true; i.sinceInputMs = 60000u; }), kBlankWake, kWhyPanelOff));
-    CHECK(is(decide(0u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 30000u; }), kBlankOff, kWhyIdle));
-    CHECK(decide(0u, [](In &i) { i.sinceInputMs = 29999u; }).action == kBlankWait);
+    // Typing on a USB or Bluetooth keyboard leaves the touch driver quiet for minutes. A blank without macOS's display-off
+    // keeps the panel on, and display sleep, which comes with one, turns it off.
+    CHECK(decide(0u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; }).action == kBlankWait);
+    CHECK(is(decide(40u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; }), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(40u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; i.display.offMs = 60000u; }), kBlankOff, kWhyDisplay));
     CHECK(is(decide(0u, [](In &i) { i.noGraphics = true; i.sinceInputMs = 0u; i.sinceOnMs = 1000u; }), kBlankOff, kWhySleep));
     CHECK(decide(0u, [](In &i) { i.noGraphics = true; i.sinceInputMs = 0u; i.sinceOnMs = 999u; }).action == kBlankWait);
     // Every reason has a name of its own in `pm sys status`.
@@ -159,7 +162,6 @@ static void testBlank() {
 static void testMacSignals() {
     MacSignals s = {};
     CHECK(s.displayState == -1 && macRelights(s, false, false));
-    CHECK(!macOwnsIdleOff(s, false)); // no signal: the driver asks for the lock
     macPowerNote(s, true, 100u);
     macPowerNote(s, false, 200u);
     CHECK(s.power.onAt == 100u && s.power.offAt == 200u && s.power.ons == 1u && s.power.offs == 1u);
@@ -172,16 +174,12 @@ static void testMacSignals() {
     CHECK(s.display.offAt == 400u && s.display.offs == 1u && s.displayState == 0);
     CHECK(s.power.onAt == 100u && s.power.offAt == 200u && s.power.ons == 1u && s.power.offs == 1u);
 
-    CHECK(macOwnsIdleOff(s, false) && !macOwnsIdleOff(s, true));
-
     // Both said off, so both have to say on, in either order.
     CHECK(!macRelights(s, false, false));
     macPowerNote(s, true, 500u); // WindowServer changes sessions behind the lock
     CHECK(!macRelights(s, false, false));
-    CHECK(macOwnsIdleOff(s, false)); // one of them is enough
     macDisplayNote(s, true, 510u);
     CHECK(macRelights(s, false, false));
-    CHECK(!macOwnsIdleOff(s, false));
     CHECK(!macRelights(s, true, false) && !macRelights(s, false, true));
     macDisplayNote(s, false, 600u);
     macPowerNote(s, false, 610u);
@@ -244,14 +242,12 @@ static void testFreeze() {
     CHECK(!railAllowed(mem, 2u, false, false) && railAllowed(mem, 2u, true, false) && !railAllowed(mem, 1u, false, false));
     const uint32_t sysN = sizeof(kRailSystemSleep) / sizeof(kRailSystemSleep[0]);
     CHECK(sysN <= kRailSetMax && railAllowed(kRailSystemSleep, sysN, true, false) && !railAllowed(kRailSystemSleep, sysN, false, false));
-    CHECK(idleBlankTurnsOff(kIdleScreen, false, false, 60000u, 60000u) && idleBlankTurnsOff(kIdleSystem, false, false, 30000u, 30000u));
-    CHECK(!idleBlankTurnsOff(kIdleAwake, false, false, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, false, 60000u, 60000u));
-    CHECK(!idleBlankTurnsOff(kIdleSystem, true, false, 60000u, 60000u));
-    CHECK(!idleBlankTurnsOff(kIdleSystem, false, false, 2000u, 60000u) && !idleBlankTurnsOff(kIdleSystem, false, false, 60000u, 2000u));
+    // A blank with the graphics capability on never turns the panel off by itself, however long the panel has been on.
+    CHECK(!idleBlankTurnsOff(kIdleScreen, false, false, 600000u) && !idleBlankTurnsOff(kIdleSystem, false, false, 600000u));
     // The Sleep command right after a touch: the blank that follows the loss of the graphics capability turns the panel off.
-    CHECK(idleBlankTurnsOff(kIdleSystem, false, true, 0u, 60000u) && idleBlankTurnsOff(kIdleScreen, false, true, 200u, 1000u));
-    CHECK(!idleBlankTurnsOff(kIdleSystem, false, true, 60000u, 999u) && !idleBlankTurnsOff(kIdleSystem, true, true, 0u, 60000u));
-    CHECK(!idleBlankTurnsOff(kIdleAwake, false, true, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, true, 0u, 60000u));
+    CHECK(idleBlankTurnsOff(kIdleSystem, false, true, 60000u) && idleBlankTurnsOff(kIdleScreen, false, true, 1000u));
+    CHECK(!idleBlankTurnsOff(kIdleSystem, false, true, 999u) && !idleBlankTurnsOff(kIdleSystem, true, true, 60000u));
+    CHECK(!idleBlankTurnsOff(kIdleAwake, false, true, 60000u) && !idleBlankTurnsOff(kIdleModes, false, true, 60000u));
     CHECK(railAllowed(&bus, 1u, false, false) && !railAllowed(&mmcx, 1u, true, false));
     // The display's rail: only with the display switched off, and never without a way back.
     const RailVote off = { kRpmhMmcx, 0u, kMmcxWake }, low = { kRpmhMmcx, 1u, kMmcxWake };

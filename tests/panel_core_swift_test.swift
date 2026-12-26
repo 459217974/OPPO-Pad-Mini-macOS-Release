@@ -98,8 +98,6 @@ struct PanelCoreSwiftTest {
               "says why and which switch to turn off")
     }
 
-    /// The profiles of IOPMCopyActivePMPreferences as `pmset -g custom` lists them: "Battery Power" and "AC Power" with
-    /// "Display Sleep Timer" in minutes, 0 for never.
     static func testChargeChime() {
         check(opdShouldChime(wasAC: 0, isAC: 1, onScreen: true), "plugged in, this session on the screen")
         check(!opdShouldChime(wasAC: 0, isAC: 1, onScreen: false), "the other session plays it")

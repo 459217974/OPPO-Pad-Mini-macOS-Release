@@ -303,53 +303,74 @@ def validate_gpu_addon(path: Path) -> dict:
 
 # The kernel writes the addon's Library/ files to the Data volume at every boot, before launchd starts, and
 # org.unixnu.autologin then runs install.sh. Both jobs come from UniXNU scripts/make-macos-autologin-addon.py, which sets
-# up unattended lab tablets.
-# patch_autologin() makes three changes, so that the tablet behaves like a Mac that logs in by itself:
+# up unattended lab tablets. install.sh runs with `set -eu` and stops where it checks that the account it was built for
+# exists; the lines after that set up automatic login and remote login for that account.
+# patch_autologin() makes these changes, so that the tablet behaves like a Mac that logs in by itself:
 #   - Its kcpassword holds the build-time password, so it may only fill in a missing /etc/kcpassword: replacing the file
 #     would undo a password the user changed.
 #   - install.sh sets display and system sleep to never at every boot. It sets macOS's own defaults instead, once, and
-#     only where display sleep is still never for every power source; after that the times of System Settings stand.
+#     only where display sleep is still never for every power source; after that the times of System Settings stand. This
+#     runs before the account check, so it does not depend on the account name.
+#   - install.sh sets the screen saver of that account to never at every boot. That line is removed.
 #   - org.unixnu.desktop-awake runs `caffeinate -d -i -s` for as long as the system is up, which holds off display and
 #     system sleep. Its job is written disabled; the plist stays, so an addon without this change enables it again.
+# Each change is made where its part of the addon has the expected form and reported where it does not; the other
+# changes are made either way.
 AUTOLOGIN_INSTALLER = b"Library/Application Support/UniXNU/AutoLogin/install.sh"
 DESKTOP_AWAKE_JOB = b"Library/LaunchDaemons/org.unixnu.desktop-awake.plist"
+AUTOLOGIN_BASE = b"base='/Library/Application Support/UniXNU/AutoLogin'\n"
 KCPASSWORD_REPLACE = b'if ! /usr/bin/cmp -s "$base/kcpassword" /private/etc/kcpassword; then\n'
 KCPASSWORD_FILL_IN = b"if [ ! -e /private/etc/kcpassword ]; then\n"
 SLEEP_NEVER = b"/usr/bin/pmset -a displaysleep 0 sleep 0 || /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
+SCREENSAVER_NEVER = (b'/usr/bin/sudo -H -u "$user" /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0'
+                     b" || /usr/bin/logger -t UniXNUAutoLogin 'Screensaver preference failed'\n")
 # A Mac's defaults: display sleep after 2 minutes on battery and 10 on the adapter, system sleep 1 minute after that.
+# The marker is written once the times are known to be set, so a pmset that fails is tried again at the next boot.
 SLEEP_DEFAULTS_ONCE = (
-    b'if [ ! -e "$base/sleep-defaults" ]; then\n'
-    b"    if ! /usr/bin/pmset -g custom | /usr/bin/awk '$1 == \"displaysleep\" && $2 != 0 { set = 1 } END { exit !set }'; then\n"
-    b"        /usr/bin/pmset -b displaysleep 2 sleep 1 && /usr/bin/pmset -c displaysleep 10 sleep 1 ||\n"
-    b"            /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
+    b'if [ ! -e "$base/sleep-defaults" ] && custom=$(/usr/bin/pmset -g custom) && [ -n "$custom" ]; then\n'
+    b"    if printf '%s\\n' \"$custom\" | /usr/bin/awk '$1 == \"displaysleep\" && $2 != 0 { set = 1 } END { exit !set }' ||\n"
+    b"        { /usr/bin/pmset -b displaysleep 2 sleep 1 && /usr/bin/pmset -c displaysleep 10 sleep 1; }; then\n"
+    b'        /usr/bin/touch "$base/sleep-defaults" || :\n'
+    b"    else\n"
+    b"        /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
     b"    fi\n"
-    b'    /usr/bin/touch "$base/sleep-defaults" || :\n'
     b"fi\n"
 )
 
 
-def _autologin_installer(script: bytes) -> bytes:
+def _autologin_installer(script: bytes) -> tuple[bytes, list[str]]:
+    problems = []
     if KCPASSWORD_FILL_IN not in script:
-        if script.count(KCPASSWORD_REPLACE) != 1:
-            raise ValueError("AutoLogin/install.sh handles /etc/kcpassword in an unknown way")
-        script = script.replace(KCPASSWORD_REPLACE, KCPASSWORD_FILL_IN)
+        if script.count(KCPASSWORD_REPLACE) == 1:
+            script = script.replace(KCPASSWORD_REPLACE, KCPASSWORD_FILL_IN)
+        else:
+            problems.append("AutoLogin/install.sh handles /etc/kcpassword in an unknown way; "
+                            "it may replace a login password changed on the tablet")
     if SLEEP_DEFAULTS_ONCE not in script:
-        if script.count(SLEEP_NEVER) != 1:
-            raise ValueError("AutoLogin/install.sh sets the sleep times in an unknown way")
-        script = script.replace(SLEEP_NEVER, SLEEP_DEFAULTS_ONCE)
-    return script
+        if script.count(SLEEP_NEVER) == 1 and script.count(AUTOLOGIN_BASE) == 1:
+            script = script.replace(SLEEP_NEVER, b"").replace(AUTOLOGIN_BASE, AUTOLOGIN_BASE + SLEEP_DEFAULTS_ONCE)
+        else:
+            problems.append("AutoLogin/install.sh sets the sleep times in an unknown way; it may set them to never at boot")
+    if script.count(SCREENSAVER_NEVER) <= 1:
+        script = script.replace(SCREENSAVER_NEVER, b"")
+    else:
+        problems.append("AutoLogin/install.sh sets the screen saver in an unknown way; it may set it to never at boot")
+    return script, problems
 
 
-def _disabled_job(data: bytes) -> bytes:
-    job = plistlib.loads(data)
+def _disabled_job(data: bytes) -> tuple[bytes, list[str]]:
+    try:
+        job = plistlib.loads(data)
+    except Exception:  # plistlib raises several types for damaged input
+        return data, ["org.unixnu.desktop-awake.plist is not a property list; it may keep the display and the system awake"]
     if job.get("Disabled") is True:
-        return data
+        return data, []
     job["Disabled"] = True
-    return plistlib.dumps(job)
+    return plistlib.dumps(job), []
 
 
-def patch_autologin(path: Path, out: Path | None = None) -> bool:
-    """Apply the AutoLogin changes above to a GPU addon. Returns True if it was changed.
+def patch_autologin(path: Path, out: Path | None = None) -> tuple[bool, list[str]]:
+    """Apply the AutoLogin changes above to a GPU addon. Returns whether it changed, and what could not be changed.
 
     The result replaces `path`, or goes to `out`, which is written only when something changed. All other entries are
     copied without being unpacked. An addon without AutoLogin is left alone.
@@ -359,7 +380,7 @@ def patch_autologin(path: Path, out: Path | None = None) -> bool:
     if len(data) < 24 or data[:8] != b"NGPUADD2":
         raise ValueError(f"{path}: invalid magic (expected NGPUADD2)")
     edits = {AUTOLOGIN_INSTALLER + b"\0": _autologin_installer, DESKTOP_AWAKE_JOB + b"\0": _disabled_job}
-    parts, at, copied, changed = [data[:24]], 24, 24, False
+    parts, at, copied, problems = [data[:24]], 24, 24, []
     for _ in range(struct.unpack_from("<I", data, 8)[0]):
         entry = at
         plen, mode, _size, packed = struct.unpack_from("<IIQQ", data, at)
@@ -369,18 +390,16 @@ def patch_autologin(path: Path, out: Path | None = None) -> bool:
         if not edit:
             continue
         old = zlib.decompress(data[body_at : body_at + packed])
-        try:
-            new = edit(old)
-        except ValueError as err:
-            raise ValueError(f"{path}: {err}") from None
+        new, found = edit(old)
+        problems += [f"{path}: {problem}" for problem in found]
         if new == old:
             continue
         body = zlib.compress(new, 9)
         parts += [data[copied:entry], struct.pack("<IIQQ", plen, mode, len(new), len(body)), data[entry + 24 : body_at],
                   body, bytes(-len(body) % 8)]
-        copied, changed = at, True
-    if not changed:
-        return False
+        copied = at
+    if len(parts) == 1:
+        return False, problems
     parts.append(data[copied:])
     result = b"".join(parts)
     result = result[:16] + struct.pack("<Q", len(result)) + result[24:]
@@ -394,7 +413,7 @@ def patch_autologin(path: Path, out: Path | None = None) -> bool:
     except BaseException:
         os.unlink(tmp)
         raise
-    return True
+    return True, problems
 
 
 def validate_trust_bundle(path: Path) -> dict:
@@ -1245,11 +1264,11 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
             raise RuntimeError("Packed GPU revision mismatch")
     # The AutoLogin changes of a build, made on a copy: the imported addon stays as it is.
     patched = destination / ("autologin-" + addon.name)
-    try:
-        if patch_autologin(addon, patched):
-            addon = patched
-    except ValueError as err:
-        print(f"WARNING: {err}; AutoLogin may replace a changed login password or the sleep times at boot", file=sys.stderr)
+    changed, problems = patch_autologin(addon, patched)
+    for problem in problems:
+        print(f"WARNING: {problem}", file=sys.stderr)
+    if changed:
+        addon = patched
     # AMFI ends a boot helper whose hash is not in the trust cache, so every program of the final addon is registered.
     hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
     if hashes:
@@ -1478,7 +1497,9 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             ],
             input=user_pw + "\n", text=True, check=True,
         )
-        patch_autologin(final_addon_tmp)
+        problems = patch_autologin(final_addon_tmp)[1]
+        if problems:
+            raise ValueError("\n".join(problems))
 
         # 5. Fetch Apple 26C5035r IPSW trustcaches & append owner CDHashes
         print(f"==> [5/5] Fetching official Apple {OS_BUILD} IPSW trustcaches & building owner trust bundle...")
@@ -1580,11 +1601,11 @@ def cmd_patch_autologin(args: argparse.Namespace) -> int:
     addon = unixnu_dir / (rel or RUNTIME_REL / "opd2515-gpu-addon.bin")
     if not addon.is_file():
         return 0  # the payload build reports a missing addon
-    try:
-        if patch_autologin(addon):
-            print(f"{addon.name}: AutoLogin keeps a changed login password and the sleep times of System Settings")
-    except ValueError as err:
-        print(f"WARNING: {err}; AutoLogin may replace a changed login password or the sleep times at boot", file=sys.stderr)
+    changed, problems = patch_autologin(addon)
+    for problem in problems:
+        print(f"WARNING: {problem}", file=sys.stderr)
+    if changed:
+        print(f"{addon.name}: AutoLogin keeps a changed login password and the sleep times of System Settings")
     return 0
 
 

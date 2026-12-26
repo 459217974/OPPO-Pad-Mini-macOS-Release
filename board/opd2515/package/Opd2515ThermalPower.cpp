@@ -2347,16 +2347,11 @@ static void idleAskedOff(thread_call_param_t, thread_call_param_t) {
     idleRelight(nullptr, nullptr); // macOS may have turned its display on while the panel went off
 }
 
+// The blank on the way into sleep; the sleep code decides when the panel goes on.
 static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
     if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
-    IOSleep(opd2515_lpm::kBlankOffWaitMs); // a signal can come shortly after the blank
-    if (opd2515_lpm::macOwnsIdleOff(gIdle.mac, __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) != 0u)) {
-        __atomic_store_n(&gIdle.asked, 1u, __ATOMIC_SEQ_CST);
-        idleAskedOff(nullptr, nullptr);
-        return;
-    }
     gIdle.offs++;
-    opd2515_buttons_set_screen_off(1, "idle");
+    opd2515_buttons_set_screen_off(1, "sleep");
 }
 
 static bool idleCall(thread_call_t &call, thread_call_func_t func) {
@@ -2379,7 +2374,9 @@ static bool idleSetMode(uint32_t mode) {
     return true;
 }
 
+// A write of the sysctl. One with a valid value keeps the default from replacing it.
 extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {
+    if (mode >= opd2515_lpm::kIdleModes) return false;
     __atomic_store_n(&gIdle.chosen, 1u, __ATOMIC_RELEASE);
     return idleSetMode(mode);
 }

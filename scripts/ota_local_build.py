@@ -92,6 +92,20 @@ def emit_progress(enabled: bool, stage: str, message: str, fraction: float) -> N
     sys.stdout.flush()
 
 
+def keep_awake() -> None:
+    """Hold off idle system sleep until this process exits, as softwareupdated does for a macOS update: a sleep would stop
+    the work halfway. `caffeinate -i -w` holds a PreventUserIdleSystemSleep assertion until the given process ends; the
+    display still goes off as set in System Settings."""
+    caffeinate = Path("/usr/bin/caffeinate")
+    if not caffeinate.exists():
+        return
+    try:
+        subprocess.Popen([str(caffeinate), "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        print(f"WARNING: caffeinate: {error}; the system may sleep during this step", file=sys.stderr)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1307,6 +1321,8 @@ def main() -> int:
     p_bld.add_argument("--json", action="store_true")
 
     args = ap.parse_args()
+    if args.cmd in ("fetch-kernelcache", "init", "build"):
+        keep_awake()
 
     if args.cmd == "check":
         res = check_builder(args.workspace, args.pins_dir)

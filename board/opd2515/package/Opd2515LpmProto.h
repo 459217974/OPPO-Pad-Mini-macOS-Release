@@ -316,18 +316,17 @@ static inline uint32_t nextAlarm(const uint64_t utc[kAlarmCount], uint64_t now, 
     return kind;
 }
 
-constexpr uint32_t kIdleOffQuietMs = 30000u; // without input and with the panel on
-
 constexpr uint32_t kSleepOffOnMs   = 1000u;  // the panel has been on for this long before a sleep turns it off
 
-// macOS blanks the display when its display-sleep timer ran out, but also while it switches between the desktop and
-// the login window. The timer's shortest setting is one minute, so only a blank after a quiet time counts.
-// `noGraphics`: the system gave up its graphics capability on the way into sleep. The Sleep command is given by touch
-// or key, so that blank counts without a quiet time; waking the display for it would cancel the sleep.
-inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, bool noGraphics, uint64_t sinceInputMs, uint64_t sinceOnMs) {
+// A blank alone does not turn the panel off: macOS also blanks the display while it switches between the desktop and the
+// login window, and the touch driver does not see input from a USB or Bluetooth keyboard or mouse. Display sleep, "turn
+// display off" and a lock come with macOS's report that its display is off (blankDecide), and its report that the display
+// is on lights the panel again.
+// `noGraphics`: the system gave up its graphics capability on the way into sleep. That blank turns the panel off without
+// a report; waking the display for it would cancel the sleep.
+inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, bool noGraphics, uint64_t sinceOnMs) {
     if (mode == kIdleAwake || mode >= kIdleModes || screenOff) return false;
-    if (noGraphics) return sinceOnMs >= kSleepOffOnMs;
-    return sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
+    return noGraphics && sinceOnMs >= kSleepOffOnMs;
 }
 
 // macOS tells its programs that it is going to sleep (kIOMessageSystemWillSleep) long before the drivers go down, and
@@ -339,8 +338,9 @@ constexpr uint64_t kOnItsWayMs = 60000u;
 constexpr bool sleepOnItsWay(uint64_t sinceMs) { return sinceMs < kOnItsWayMs; }
 constexpr bool blankWakesScreen(bool wanted, bool screenOff, uint64_t sinceMs) { return wanted && !screenOff && !sleepOnItsWay(sinceMs); }
 
-// "Turn display off" (hot corner, pmset displaysleepnow) also blanks right after input. Two parts of macOS say so, and
-// neither does when the picture switches between the login window and the desktop:
+// macOS turns its display off for display sleep and for "Turn display off" (hot corner, pmset displaysleepnow), which can
+// come right after input. Two parts of macOS say so, and neither does when the picture switches between the login window
+// and the desktop:
 //   - WindowServer asks the built-in display for power state 0, within a few milliseconds of the blank.
 //   - powerd publishes the display state, which opd-unlockd writes to kern.opd2515.mac_display, some 20 ms before it.
 // Either is enough. A request can come before the blank by more than that: the blank queues behind the previous frame,
@@ -357,22 +357,21 @@ enum BlankAction : uint32_t {
 };
 
 enum BlankWhy : uint32_t {
-    kWhyIdle     = 0u, // no input for kIdleOffQuietMs
-    kWhySleep    = 1u, // the system is on its way into sleep
-    kWhyPower    = 2u, // WindowServer asked for power state 0
-    kWhyDisplay  = 3u, // powerd reported the display off
-    kWhyBoth     = 4u,
-    kWhyMode     = 5u, // idle_sleep is 0
-    kWhyPanelOff = 6u,
-    kWhyJustLit  = 7u, // the panel has been on for less than kSleepOffOnMs
-    kWhyOnAgain  = 8u, // macOS turned the display on after the blank
-    kWhyNoSignal = 9u, // neither part of macOS reported off near the blank
-    kWhyTooSoon  = 10u, // an off came near the blank, but without an on before it or too close to one
-    kWhyCount    = 11u,
+    kWhySleep    = 0u, // the system is on its way into sleep
+    kWhyPower    = 1u, // WindowServer asked for power state 0
+    kWhyDisplay  = 2u, // powerd reported the display off
+    kWhyBoth     = 3u,
+    kWhyMode     = 4u, // idle_sleep is 0
+    kWhyPanelOff = 5u,
+    kWhyJustLit  = 6u, // the panel has been on for less than kSleepOffOnMs
+    kWhyOnAgain  = 7u, // macOS turned the display on after the blank
+    kWhyNoSignal = 8u, // neither part of macOS reported off near the blank
+    kWhyTooSoon  = 9u, // an off came near the blank, but without an on before it or too close to one
+    kWhyCount    = 10u,
 };
 
 inline const char *blankWhyName(uint32_t why) {
-    constexpr const char *kNames[kWhyCount] = { "idle", "system-sleep", "windowserver", "powerd", "windowserver+powerd",
+    constexpr const char *kNames[kWhyCount] = { "system-sleep", "windowserver", "powerd", "windowserver+powerd",
         "idle_sleep=0", "panel-already-off", "panel-just-lit", "macos-on-again", "no-off-signal", "off-too-close-to-on" };
     return why < kWhyCount ? kNames[why] : "?";
 }
@@ -390,7 +389,7 @@ struct BlankInput {
     uint32_t  mode;
     bool      screenOff;
     bool      noGraphics;
-    uint64_t  sinceInputMs; // at the blank
+    uint64_t  sinceInputMs; // at the blank, since the touch driver's latest input; for `pm sys status` only
     uint64_t  sinceOnMs;    // at the blank
     uint64_t  nowMs;
     uint64_t  blankMs;
@@ -414,8 +413,7 @@ inline bool offCounts(const MacSignal &s, uint64_t lastOnMs, uint64_t blankMs) {
 }
 
 inline BlankDecision blankDecide(const BlankInput &in) {
-    if (idleBlankTurnsOff(in.mode, in.screenOff, in.noGraphics, in.sinceInputMs, in.sinceOnMs))
-        return { kBlankOff, in.noGraphics ? kWhySleep : kWhyIdle };
+    if (idleBlankTurnsOff(in.mode, in.screenOff, in.noGraphics, in.sinceOnMs)) return { kBlankOff, kWhySleep };
     if (in.mode == kIdleAwake || in.mode >= kIdleModes) return { kBlankWake, kWhyMode };
     if (in.screenOff) return { kBlankWake, kWhyPanelOff };
     if (in.nowMs < in.blankMs + kBlankOffWaitMs) return { kBlankWait, kWhyNoSignal };
@@ -459,13 +457,6 @@ inline void macDisplayNote(MacSignals &s, bool on, uint64_t at) {
 
 inline bool macSignalIsOff(const MacSignalLog &s) {
     return __atomic_load_n(&s.offAt, __ATOMIC_SEQ_CST) > __atomic_load_n(&s.onAt, __ATOMIC_SEQ_CST);
-}
-
-// Whether macOS handles a blank after a quiet time by itself: it reported its display off, so it locks as set in System
-// Settings and also reports when the display goes on. Without a report the driver has to ask for the lock. On the way into
-// sleep (`noGraphics`) the sleep code decides when the panel goes on.
-inline bool macOwnsIdleOff(const MacSignals &s, bool noGraphics) {
-    return !noGraphics && (macSignalIsOff(s.power) || macSignalIsOff(s.display));
 }
 
 // Whether a panel that went off for a signal goes on again. Neither signal may still say off: WindowServer may light the
