@@ -291,6 +291,20 @@ struct BplistView {
     }
 
     template <typename Fn>
+    bool forEachArray(uint64_t idx, Fn &&fn) const {
+        uint64_t off = 0, count = 0, at = 0;
+        if (!objectOffset(idx, off) || (p[off] & 0xf0u) != 0xa0u) return false;
+        if (!readCount(off, count, at)) return false;
+        if (count > 256 || count * refSize > bodyEnd - at) return false;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t eref = 0;
+            if (!readBe(at + i * refSize, refSize, eref)) return false;
+            fn(uint32_t(i), eref);
+        }
+        return true;
+    }
+
+    template <typename Fn>
     bool forEachDict(uint64_t idx, Fn &&fn) const {
         uint64_t off = 0, count = 0, at = 0;
         if (!objectOffset(idx, off) || (p[off] & 0xf0u) != 0xd0u) return false;
@@ -637,6 +651,296 @@ __attribute__((noinline)) inline int buildProfileLevelArray(Plist &p, bool hevc)
     return p.array(items, count);
 }
 
+// VideoProcessing VCPRateControlSessionCreate hardcodes Apple AVE encoder IDs
+// (with or without "paravirtualized:" prefix) as the only accepted hardware encoders
+// for kVTVideoEncoderSpecification_EnableLowLatencyRateControl, and
+// VTVPParavirtualized{H264,HEVC}VideoEncoder_CreateInstance requests those same IDs.
+inline constexpr const char *kAvcEncoderId = "com.apple.videotoolbox.videoencoder.ave.avc";
+inline constexpr const char *kHevcEncoderId = "com.apple.videotoolbox.videoencoder.ave.hevc";
+
+// VCPRealtimeEncoder.bundle isVirtualizableInterface() checks IODeviceTree:/arm-io
+// "compatible" prefix (14 bytes: "arm-io,vmapple"). Must remain exactly 14 chars + NUL
+// so it NEVER matches AppleVirtualPlatform.kext's IONameMatch ("arm-io,vmapple1").
+inline constexpr char kArmIoVmappleCompat[15] = "arm-io,vmapple";
+
+// Standard 1024-byte AVCC/HVCC Filler Data NAL (H.264 NAL=12, HEVC FD_NUT=38) appended after the
+// last VCL NAL so macOS VCPRealtimeEncoder (h264.rtvc / hevc.rtvc) has trailing CMBlockBuffer
+// headroom for its in-place extension trailer and avoids kCMBlockBufferBadOffsetParameterErr (-12703).
+inline constexpr uint32_t kFillerNalPayloadBytes = 1024u;
+inline constexpr uint32_t kFillerNalTotalBytes = 4u + kFillerNalPayloadBytes;
+
+inline uint32_t appendFillerNal(uint8_t *buf, uint32_t size, uint32_t capacity, bool hevc) {
+    if (!buf || size == 0u || capacity < size || capacity - size < kFillerNalTotalBytes) return size;
+    uint8_t *f = buf + size;
+    put32(f, kFillerNalPayloadBytes);
+    if (hevc) {
+        f[4] = 0x4cu;  // HEVC NAL type 38 (FD_NUT), non-VCL
+        f[5] = 0x01u;  // nuh_layer_id=0, nuh_temporal_id_plus1=1
+        memset(f + 6, 0xff, kFillerNalPayloadBytes - 3u);
+        f[4 + kFillerNalPayloadBytes - 1u] = 0x80u;  // rbsp_trailing_bits
+    } else {
+        f[4] = 0x0cu;  // H.264 NAL type 12 (Filler Data), non-VCL
+        memset(f + 5, 0xff, kFillerNalPayloadBytes - 2u);
+        f[4 + kFillerNalPayloadBytes - 1u] = 0x80u;  // rbsp_trailing_bits
+    }
+    return size + kFillerNalTotalBytes;
+}
+
+// Atoms written as FigAtomWriter does: 32-bit big-endian size, type, body.
+class AtomOut {
+public:
+    AtomOut(uint8_t *buffer, uint32_t capacity) : out(buffer), cap(capacity) {}
+    uint32_t begin(uint32_t type) { const uint32_t at = len; uint8_t h[8] = {}; put32(h + 4, type); bytes(h, 8); return at; }
+    void end(uint32_t at) { if (good) put32(out + at, len - at); }
+    void leaf(uint32_t type, const void *data, uint32_t n) { const uint32_t at = begin(type); bytes(data, n); end(at); }
+    void bytes(const void *data, uint32_t n) {
+        if (!good || n > cap - len) { good = false; return; }
+        if (n) memcpy(out + len, data, n);
+        len += n;
+    }
+    bool ok() const { return good; }
+    uint32_t size() const { return len; }
+private:
+    uint8_t *out;
+    uint32_t cap, len = 0;
+    bool good = true;
+};
+
+// A property list of one object (a bool, a signed 64-bit integer, an ASCII string or data), as sbuf atom leaves carry them.
+inline uint32_t tinyPlist(uint8_t *out, uint32_t capacity, char kind, const void *data, uint32_t n) {
+    uint32_t at = 0;
+    auto put = [&](const void *src, uint32_t count) {
+        if (count && at <= capacity && count <= capacity - at) memcpy(out + at, src, count);
+        at += count;
+    };
+    auto byte = [&](uint8_t b) { put(&b, 1); };
+    put("bplist00", 8);
+    if (kind == 'b') {
+        byte(n ? 0x09 : 0x08);
+    } else if (kind == 'i') {
+        int64_t v = 0;
+        if (data && n == sizeof(v)) memcpy(&v, data, sizeof(v));
+        byte(0x13);
+        uint8_t raw[8];
+        put64(raw, uint64_t(v));
+        put(raw, 8);
+    } else {
+        const uint8_t high = kind == 's' ? 0x50 : 0x40;
+        if (n < 15) byte(uint8_t(high | n));
+        else if (n < 256) { byte(uint8_t(high | 0x0f)); byte(0x10); byte(uint8_t(n)); }
+        else { byte(uint8_t(high | 0x0f)); byte(0x11); byte(uint8_t(n >> 8)); byte(uint8_t(n)); }
+        put(data, n);
+    }
+    const uint32_t table = at;
+    byte(8);   // the one object's offset
+    uint8_t trailer[32] = {};
+    trailer[6] = 1;
+    trailer[7] = 1;
+    put64(trailer + 8, 1);
+    put64(trailer + 24, table);
+    put(trailer, 32);
+    return at <= capacity ? at : 0;
+}
+
+inline void smallPlistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n) {
+    uint8_t buffer[96];
+    const uint32_t size = tinyPlist(buffer, sizeof(buffer), kind, data, n);
+    if (size) a.leaf(type, buffer, size);
+    else a.leaf(type, nullptr, 0);
+}
+inline void stringKey(AtomOut &a, const char *key) { smallPlistLeaf(a, cc("strk"), 's', key, uint32_t(strlen(key))); }
+inline void intLeaf(AtomOut &a, int64_t v) { smallPlistLeaf(a, cc("nmbv"), 'i', &v, sizeof(v)); }
+
+// Virtual AVE DPB state mirrored for VCPRealtimeEncoder (h264.rtvc / hevc.rtvc) when
+// EnableLowLatencyRateControl=true runs VCP_H264 / VCP_HEVC on arm-io,vmapple with
+// "DPB allocation in AVE" (DPBRequirements + AttachDPB + SetDPB -> DecodedPictureBuffer).
+struct DpbEntry {
+    int32_t frameNumber = 0;
+    int32_t frameNumberFromIdr = 0;
+    int32_t referenceType = 0;       // 0 = current/non-ref, 1 = short-term, 2 = long-term
+    int64_t ptsValue = 0;
+    int32_t ptsTimescale = 0;
+};
+
+struct DpbState {
+    // VCPRealtimeEncoder GetDPB validates NumberOfReferenceFrames < 17 (H.264) and <= 15 (HEVC),
+    // and reads indices [0 .. NumberOfReferenceFrames] inclusive (count = NumberOfReferenceFrames + 1).
+    static constexpr uint32_t MaxEntries = 16;
+    uint32_t maxEntries = 4;
+    int32_t nextFrameNumber = 1;     // FrameNumber 0 is no frame: SetDPB entries carrying it are dropped
+    int32_t frameNumberFromIdr = 0;
+    int32_t longTermFromIdr = 0;
+    int32_t howManyShortTermFromIdr = 0;
+    uint32_t count = 0;
+    DpbEntry entries[MaxEntries] = {};
+
+    int32_t numberOfReferenceFrames() const { return count > 0 ? int32_t(count - 1) : 0; }
+};
+
+__attribute__((noinline)) inline bool parseDpbDict(const BplistView &bp, uint64_t dictIdx, DpbState &out) {
+    out.frameNumberFromIdr = 0;
+    out.longTermFromIdr = 0;
+    out.howManyShortTermFromIdr = 0;
+    out.count = 0;
+    bool sawAny = false;
+    int64_t numRefs = -1;
+    if (!bp.forEachDict(dictIdx, [&](const char *k, uint64_t v) {
+            int64_t iv = 0;
+            if (!strcmp(k, "FrameNumberFromIDR") && bp.readInt64(v, iv)) {
+                out.frameNumberFromIdr = int32_t(iv);
+                sawAny = true;
+            } else if (!strcmp(k, "LongTermFrameNumberFromIDR") && bp.readInt64(v, iv)) {
+                out.longTermFromIdr = int32_t(iv);
+                sawAny = true;
+            } else if (!strcmp(k, "HowManyShortTermFromIDR") && bp.readInt64(v, iv)) {
+                out.howManyShortTermFromIdr = int32_t(iv);
+                sawAny = true;
+            } else if (!strcmp(k, "NumberOfReferenceFrames") && bp.readInt64(v, iv)) {
+                numRefs = iv;
+                sawAny = true;
+            } else if (!strcmp(k, "DPBReferenceFrames")) {
+                sawAny = true;
+                bp.forEachArray(v, [&](uint32_t, uint64_t itemIdx) {
+                    if (out.count >= DpbState::MaxEntries) return;
+                    DpbEntry e = {};
+                    e.referenceType = 0;
+                    bool ok = bp.forEachDict(itemIdx, [&](const char *ek, uint64_t ev) {
+                        int64_t eiv = 0;
+                        if (!strcmp(ek, "FrameNumber") && bp.readInt64(ev, eiv)) e.frameNumber = int32_t(eiv);
+                        else if (!strcmp(ek, "FrameNumberFromIDR") && bp.readInt64(ev, eiv)) e.frameNumberFromIdr = int32_t(eiv);
+                        else if (!strcmp(ek, "ReferenceType") && bp.readInt64(ev, eiv)) e.referenceType = int32_t(eiv);
+                        else if (!strcmp(ek, "PresentationTimestamp") && bp.readInt64(ev, eiv)) e.ptsValue = eiv;
+                        else if (!strcmp(ek, "PTSTimescale") && bp.readInt64(ev, eiv)) e.ptsTimescale = int32_t(eiv);
+                    });
+                    if (ok && e.frameNumber > 0 && (e.referenceType == 1 || e.referenceType == 2))
+                        out.entries[out.count++] = e;
+                });
+            }
+        })) {
+        return false;
+    }
+    if (numRefs >= 0 && uint64_t(numRefs + 1) < out.count) out.count = uint32_t(numRefs + 1);
+    return sawAny;
+}
+
+inline void advanceDpb(DpbState &st, const DpbState *incomingSetDpb, bool isKey, bool nonRef,
+                       int64_t ptsValue, int32_t ptsTimescale) {
+    uint32_t limit = st.maxEntries;
+    if (limit < 1) limit = 1;
+    if (limit > DpbState::MaxEntries) limit = DpbState::MaxEntries;
+    if (st.nextFrameNumber < 1) st.nextFrameNumber = 1;   // a zeroed state (startEncoder memsets it)
+
+    if (isKey) {
+        const int32_t fn = st.nextFrameNumber++;
+        st.frameNumberFromIdr = 0;
+        st.longTermFromIdr = 0;
+        st.howManyShortTermFromIdr = 0;
+        st.count = 1;
+        st.entries[0] = {fn, 0, 0, ptsValue, ptsTimescale};
+        return;
+    }
+
+    if (incomingSetDpb) {
+        st.count = 0;
+        for (uint32_t i = 0; i < incomingSetDpb->count && st.count < DpbState::MaxEntries; ++i) {
+            const DpbEntry &e = incomingSetDpb->entries[i];
+            if (e.frameNumber <= 0 || (e.referenceType != 1 && e.referenceType != 2)) continue;
+            if (e.frameNumber >= st.nextFrameNumber) st.nextFrameNumber = e.frameNumber + 1;
+            st.entries[st.count++] = e;
+        }
+        st.frameNumberFromIdr = incomingSetDpb->frameNumberFromIdr + 1;
+        st.longTermFromIdr = incomingSetDpb->longTermFromIdr;
+        st.howManyShortTermFromIdr = incomingSetDpb->howManyShortTermFromIdr + (nonRef ? 0 : 1);
+        const int32_t fn = st.nextFrameNumber++;
+        while (st.count >= limit) {
+            uint32_t evict = 0;
+            for (uint32_t i = 0; i < st.count; ++i) {
+                if (st.entries[i].referenceType != 2) { evict = i; break; }
+            }
+            for (uint32_t i = evict + 1; i < st.count; ++i) st.entries[i - 1] = st.entries[i];
+            --st.count;
+        }
+        st.entries[st.count++] = {fn, st.frameNumberFromIdr, nonRef ? 0 : 1, ptsValue, ptsTimescale};
+        return;
+    }
+
+    // Default VCPRealtimeEncoder DPB layout when no explicit SetDPB was sent:
+    // single current-frame descriptor (NumberOfReferenceFrames = 0), matching Apple AVE / macOS 27.3.
+    const int32_t fn = st.nextFrameNumber++;
+    ++st.frameNumberFromIdr;
+    st.longTermFromIdr = 0;
+    st.howManyShortTermFromIdr = st.frameNumberFromIdr;
+    st.count = 1;
+    st.entries[0] = {fn, st.frameNumberFromIdr, 0, ptsValue, ptsTimescale};
+}
+
+// Writes kVTSampleAttachment_GetDPB ("DecodedPictureBuffer") into the Eemt sample attachments dict
+// for VCPRealtimeEncoder (h264.rtvc / hevc.rtvc) running in "DPB allocation in AVE" mode.
+__attribute__((noinline)) inline void appendDpbAttachment(AtomOut &a, const DpbState &dpb,
+                                                          uint32_t width, uint32_t height) {
+    auto addInt = [&](const char *k, int64_t v) {
+        const uint32_t kv = a.begin(cc("keyv"));
+        stringKey(a, k);
+        intLeaf(a, v);
+        a.end(kv);
+    };
+    const uint32_t topKv = a.begin(cc("keyv"));
+    stringKey(a, "DecodedPictureBuffer");
+    const uint32_t dpbDict = a.begin(cc("dict"));
+    addInt("FrameNumberFromIDR", dpb.frameNumberFromIdr);
+    addInt("LongTermFrameNumberFromIDR", dpb.longTermFromIdr);
+    addInt("HowManyShortTermFromIDR", dpb.howManyShortTermFromIdr);
+    addInt("NumberOfReferenceFrames", dpb.numberOfReferenceFrames());
+
+    const uint32_t refsKv = a.begin(cc("keyv"));
+    stringKey(a, "DPBReferenceFrames");
+    const uint32_t refsArr = a.begin(cc("aray"));
+    for (uint32_t i = 0; i < dpb.count; ++i) {
+        const DpbEntry &e = dpb.entries[i];
+        const uint32_t item = a.begin(cc("dict"));
+        addInt("FrameNumber", e.frameNumber);
+        addInt("FrameNumberFromIDR", e.frameNumberFromIdr);
+        addInt("ReferenceType", e.referenceType);
+        addInt("PresentationTimestamp", e.ptsValue);
+        addInt("PTSTimescale", e.ptsTimescale);
+
+        const uint32_t swrcKv = a.begin(cc("keyv"));
+        stringKey(a, "SWRCMetaData");
+        const uint32_t swrcDict = a.begin(cc("dict"));
+        addInt("Acknowledged", 0);
+        addInt("Reserved", 0);
+        addInt("CadenceIndex", 0);
+        addInt("CadenceAnchor", 0);
+        addInt("RefFrameNum", 0);
+        a.end(swrcDict);
+        a.end(swrcKv);
+
+        const uint32_t origKv = a.begin(cc("keyv"));
+        stringKey(a, "OriginalBuffer");
+        const uint32_t origDict = a.begin(cc("dict"));
+        addInt("Width", int64_t(width));
+        addInt("Height", int64_t(height));
+        addInt("IOSurfaceID", 0);
+        a.end(origDict);
+        a.end(origKv);
+
+        const uint32_t rvraKv = a.begin(cc("keyv"));
+        stringKey(a, "RVRABuffer");
+        const uint32_t rvraDict = a.begin(cc("dict"));
+        addInt("Width", 0);
+        addInt("Height", 0);
+        addInt("IOSurfaceID", 0);
+        a.end(rvraDict);
+        a.end(rvraKv);
+
+        a.end(item);
+    }
+    a.end(refsArr);
+    a.end(refsKv);
+    a.end(dpbDict);
+    a.end(topKv);
+}
+
 // Builds the VideoToolbox `esup` supported-properties dictionary for H.264 or HEVC hardware encode.
 __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, bool hevc) {
     const int kPropType = p.string("PropertyType");
@@ -650,10 +954,12 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     const int twoKeys[2] = {kPropType, kRwStatus};
     const int roBoolVals[2] = {vBool, vReadOnly};
     const int rwBoolVals[2] = {vBool, vReadWrite};
+    const int roNumVals[2] = {vNum, vReadOnly};
     const int rwNumVals[2] = {vNum, vReadWrite};
     const int rwEnumVals[2] = {vEnum, vReadWrite};
     const int roBool = p.dict(twoKeys, roBoolVals, 2);
     const int rwBool = p.dict(twoKeys, rwBoolVals, 2);
+    const int roNum = p.dict(twoKeys, roNumVals, 2);
     const int rwNum = p.dict(twoKeys, rwNumVals, 2);
     const int rwEnum = p.dict(twoKeys, rwEnumVals, 2);
     const int rwOnlyKeys[1] = {kRwStatus};
@@ -664,10 +970,12 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     const int profVals[3] = {vEnum, vReadWrite, profList};
     const int profDict = p.dict(profKeys, profVals, 3);
 
-    int names[26];
-    int values[26];
+    constexpr uint32_t kMaxProperties = 40;   // 35 listed below
+    int names[kMaxProperties];
+    int values[kMaxProperties];
     uint32_t n = 0;
     auto add = [&](const char *name, int desc) {
+        if (n >= kMaxProperties) return;
         names[n] = p.string(name);
         values[n] = desc;
         ++n;
@@ -682,12 +990,21 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     add("MaxKeyFrameInterval", rwNum);
     add("MaxKeyFrameIntervalDuration", rwNum);
     add("AllowFrameReordering", rwBool);
+    add("AllowTemporalCompression", rwBool);
     add("AllowOpenGOP", rwBool);
     add("RealTime", rwBool);
+    add("EnableLowLatencyRateControl", rwBool);
     add("Quality", rwNum);
     add("ConstantQualityFactor", rwNum);
+    add("MinAllowedFrameQP", rwNum);
+    add("MaxAllowedFrameQP", rwNum);
     add("PrioritizeEncodingSpeedOverQuality", rwBool);
     add("MaxFrameDelayCount", rwNum);
+    add("FieldCount", rwNum);
+    add("OutputBitDepth", rwNum);
+    add("Priority", rwNum);
+    add("MaxEncoderPixelRate", roNum);
+    add("NumberOfCores", roNum);
     add("SpatialAdaptiveQPLevel", rwNum);
     add("SuggestedLookAheadFrameCount", rwNum);
     add("HDRMetadataInsertionMode", rwOnly);
@@ -696,6 +1013,7 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     add("YCbCrMatrix", rwEnum);
     add("CleanAperture", rwOnly);
     add("PixelAspectRatio", rwOnly);
+    add("DPBRequirements", rwOnly);
     if (!hevc) add("H264EntropyMode", rwEnum);
     return p.dict(names, values, n);
 }

@@ -615,6 +615,8 @@ struct Session {
         bool fed;
         bool forceKeyFrame;
         uint32_t colour;   // encToldColour when it was fed
+        bool attachDpb;
+        bool nonRefFrame;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
     // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
@@ -647,9 +649,19 @@ struct Session {
     int8_t encEntropyMode = -1;      // -1 = default (CABAC), 0 = CAVLC, 1 = CABAC
     bool encProfileSet = false;
     bool encRealTime = false;
+    bool encLowLatency = false;
     bool encAllowReordering = false;
+    bool encAllowTemporal = true;    // AllowTemporalCompression (false => all-intra, gop=0)
     bool encAllowOpenGop = false;
     bool encPrioritizeSpeed = false;
+    uint32_t encMinQp = 0;           // MinAllowedFrameQP (1..51; 0 = unset)
+    uint32_t encMaxQp = 0;           // MaxAllowedFrameQP (1..51; 0 = unset)
+    uint32_t encPriority = 0;
+    int32_t encQualityMilli = -1;    // Quality (0..1000; -1 = unset)
+    bool encDpbEnabled = false;      // true once DPBRequirements or AttachDPB/SetDPB seen (VCPRealtimeEncoder RTVC)
+    bool encHasPendingSetDpb = false;
+    vtwire::DpbState encDpb = {};
+    vtwire::DpbState encPendingSetDpb = {};
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
     uint64_t nextHostRequest = 100;
@@ -2159,51 +2171,6 @@ void teardown(Session *s);
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
 constexpr uint32_t MaxGuestMessage = 16384;
 
-// Atoms written as FigAtomWriter does: 32-bit big-endian size, type, body.
-class AtomOut {
-public:
-    AtomOut(uint8_t *buffer, uint32_t capacity) : out(buffer), cap(capacity) {}
-    uint32_t begin(uint32_t type) { const uint32_t at = len; uint8_t h[8] = {}; put32(h + 4, type); bytes(h, 8); return at; }
-    void end(uint32_t at) { if (good) put32(out + at, len - at); }
-    void leaf(uint32_t type, const void *data, uint32_t n) { const uint32_t at = begin(type); bytes(data, n); end(at); }
-    void bytes(const void *data, uint32_t n) {
-        if (!good || len + n > cap) { good = false; return; }
-        memcpy(out + len, data, n);
-        len += n;
-    }
-    bool ok() const { return good; }
-    uint32_t size() const { return len; }
-private:
-    uint8_t *out;
-    uint32_t cap, len = 0;
-    bool good = true;
-};
-
-// A property list of one object (a bool, an ASCII string or data), as the atom leaves carry them.
-uint32_t tinyPlist(uint8_t *out, uint32_t capacity, char kind, const void *data, uint32_t n) {
-    uint32_t at = 0;
-    auto put = [&](const void *src, uint32_t count) { if (at + count <= capacity) memcpy(out + at, src, count); at += count; };
-    auto byte = [&](uint8_t b) { put(&b, 1); };
-    put("bplist00", 8);
-    if (kind == 'b') byte(n ? 0x09 : 0x08);
-    else {
-        const uint8_t high = kind == 's' ? 0x50 : 0x40;
-        if (n < 15) byte(uint8_t(high | n));
-        else if (n < 256) { byte(uint8_t(high | 0x0f)); byte(0x10); byte(uint8_t(n)); }
-        else { byte(uint8_t(high | 0x0f)); byte(0x11); byte(uint8_t(n >> 8)); byte(uint8_t(n)); }
-        put(data, n);
-    }
-    const uint32_t table = at;
-    byte(8);   // the one object's offset
-    uint8_t trailer[32] = {};
-    trailer[6] = 1;
-    trailer[7] = 1;
-    put64(trailer + 8, 1);
-    put64(trailer + 24, table);
-    put(trailer, 32);
-    return at <= capacity ? at : 0;
-}
-
 __attribute__((noinline)) void plistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n) {
     uint8_t *buffer = static_cast<uint8_t *>(IOMalloc(512));
     if (!buffer) { a.leaf(type, nullptr, 0); return; }
@@ -2212,7 +2179,6 @@ __attribute__((noinline)) void plistLeaf(AtomOut &a, uint32_t type, char kind, c
     else a.leaf(type, nullptr, 0);
     IOFree(buffer, 512);
 }
-void stringKey(AtomOut &a, const char *key) { plistLeaf(a, cc("strk"), 's', key, uint32_t(strlen(key))); }
 
 // A CMTime of a 'para' (value, timescale, flags, epoch; big endian) as CMTime's own memory (little endian).
 void cmTimeLittle(const uint8_t *big, uint8_t *little) {
@@ -2304,7 +2270,20 @@ void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
-    const uint32_t capacity = size + 4096;
+    // DPBRequirements, AttachDPB or SetDPB mark VCPRealtimeEncoder's inner session: only it reads a DecodedPictureBuffer
+    // attachment.
+    const bool dpbSession = f.attachDpb || s->encDpbEnabled;
+    uint32_t dpbEntries = 0;
+    if (data && dpbSession) {
+        IOLockLock(s->lock);
+        const vtwire::DpbState *incoming = s->encHasPendingSetDpb ? &s->encPendingSetDpb : nullptr;
+        vtwire::advanceDpb(s->encDpb, incoming, key, f.nonRefFrame,
+                           int64_t(be64(f.pts)), int32_t(be32(f.pts + 8)));
+        s->encHasPendingSetDpb = false;
+        dpbEntries = s->encDpb.count;
+        IOLockUnlock(s->lock);
+    }
+    const uint32_t capacity = size + 4096u + dpbEntries * 3072u;
     uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
     uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
     if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
@@ -2317,7 +2296,8 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         cmTimeLittle(f.duration, duration);
         a.leaf(cc("opts"), pts, 24);
         memcpy(timing, duration, 24);
-        memcpy(timing + 24, pts, 24);   // decode time: invalid (no reordering)
+        memcpy(timing + 24, pts, 24);
+        memcpy(timing + 48, pts, 24);   // DTS == PTS (no B-frames / no reordering)
         a.leaf(cc("stia"), timing, 72);
         a.leaf(cc("sdat"), data, size);
         const uint32_t one = 1;
@@ -2355,6 +2335,7 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const uint32_t attachments = a.begin(cc("dict"));
         if (!key) dictionaryLeaf(a, "NotSync", cc("bulv"), 'b', nullptr, 1);
         dictionaryLeaf(a, "DependsOnOthers", cc("bulv"), 'b', nullptr, key ? 0 : 1);
+        if (dpbSession) appendDpbAttachment(a, s->encDpb, s->width, s->height);
         a.end(attachments);
         a.end(array);
         a.end(sary);
@@ -2458,8 +2439,16 @@ void applyEncoderProfileLevel(Session *s) {
     if (!hevc && s->encEntropyMode >= 0) (void)setEncControl(s, CidH264Entropy, uint32_t(s->encEntropyMode));
 }
 
+// The GOP the device opens with (IrisSession.c, QcomIrisCapGopSize): what a session with no key frame interval of its own
+// runs at, also after AllowTemporalCompression comes back on from all-intra.
+constexpr uint32_t DeviceDefaultGop = 2 * 30 - 1;
+
 void applyEncoderGop(Session *s) {
     if (!s || !s->open) return;
+    if (!s->encAllowTemporal) {
+        (void)setEncControl(s, CidGopSize, 0);
+        return;
+    }
     uint32_t interval = s->encGopFrames;
     if (s->encGopDurationMs) {
         const uint64_t rate = s->encProps > 1 && s->encToldRate ? s->encToldRate : encoderFrameRate(s->encExpectedRate, 0, false);
@@ -2467,10 +2456,8 @@ void applyEncoderGop(Session *s) {
         const uint32_t durFrames = fromDur ? (fromDur > 0x7fffffffu ? 0x7fffffffu : uint32_t(fromDur)) : 1u;
         if (!interval || durFrames < interval) interval = durFrames;
     }
-    if (interval) {
-        const uint32_t gop = interval > 1 ? interval - 1 : 0;
-        (void)setEncControl(s, CidGopSize, gop);
-    }
+    const uint32_t gop = !interval ? DeviceDefaultGop : interval > 1 ? interval - 1 : 0;
+    (void)setEncControl(s, CidGopSize, gop);
 }
 
 // The pictures a second the firmware shares the bit rate out over: told too few, it gives every picture too many bits. Before the
@@ -2591,6 +2578,12 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     } else if (!strcmp(key, "AllowFrameReordering")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encAllowReordering = b;
+    } else if (!strcmp(key, "AllowTemporalCompression")) {
+        bool b = true;
+        if (bp.readBool(valIdx, b)) {
+            s->encAllowTemporal = b;
+            applyEncoderGop(s);
+        }
     } else if (!strcmp(key, "AllowOpenGOP")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encAllowOpenGop = b;
@@ -2600,6 +2593,43 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     } else if (!strcmp(key, "RealTime")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encRealTime = b;
+    } else if (!strcmp(key, "EnableLowLatencyRateControl")) {
+        bool b = false;
+        if (bp.readBool(valIdx, b)) s->encLowLatency = b;
+    } else if (!strcmp(key, "Priority")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v >= 0) {
+            if (v > 100) v = 100;
+            s->encPriority = uint32_t(v);
+        }
+    } else if (!strcmp(key, "MinAllowedFrameQP")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v >= 0) {
+            if (v > 51) v = 51;
+            s->encMinQp = uint32_t(v);
+        }
+    } else if (!strcmp(key, "MaxAllowedFrameQP")) {
+        int64_t v = 0;
+        if (bp.readInt64(valIdx, v) && v >= 0) {
+            if (v > 51) v = 51;
+            s->encMaxQp = uint32_t(v);
+        }
+    } else if (!strcmp(key, "Quality")) {
+        int64_t q = 0;
+        if (bp.readScaledNumber(valIdx, 1000, q)) {
+            if (q < 0) q = 0;
+            if (q > 1000) q = 1000;
+            s->encQualityMilli = int32_t(q);
+        }
+    } else if (!strcmp(key, "DPBRequirements")) {
+        s->encDpbEnabled = true;
+        bp.forEachDict(valIdx, [&](const char *dk, uint64_t dv) {
+            int64_t nf = 0;
+            if (!strcmp(dk, "NumberOfFrames") && bp.readInt64(dv, nf) && nf > 0) {
+                if (nf > int64_t(vtwire::DpbState::MaxEntries)) nf = int64_t(vtwire::DpbState::MaxEntries);
+                s->encDpb.maxEntries = uint32_t(nf);
+            }
+        });
     }
 }
 
@@ -2694,7 +2724,8 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         s->capture[index].buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
     }
     const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
-    uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));
+    const uint32_t avccCap = bytesused + 64u + vtwire::kFillerNalTotalBytes;
+    uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(avccCap));
     if (!avcc) return;
     uint32_t avccSize = 0;
     bool picture = false, key = flags & BufFlagKeyframe;
@@ -2727,6 +2758,7 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         if (hevc ? (type == 35) : (type == 9)) continue;   // access unit delimiters
         const bool vcl = hevc ? type < 32 : (type >= 1 && type <= 5);
         if (vcl) { picture = true; if (hevc ? (type >= 16 && type <= 21) : type == 5) key = true; }
+        if (avccSize + 4u + n > avccCap - vtwire::kFillerNalTotalBytes) break;
         const uint8_t length[4] = {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
         memcpy(avcc + avccSize, length, 4);
         memcpy(avcc + avccSize + 4, nal, n);
@@ -2741,10 +2773,13 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
             s->describedToGuest = describeToGuest(s, f->colour);
             s->describedColour = f->colour;
         }
+        // VCPRealtimeEncoder extends the coded frame in place; the filler NAL is the room it writes into. Other sessions get
+        // the frame as coded.
+        if (avccSize > 0u && (f->attachDpb || s->encDpbEnabled)) avccSize = vtwire::appendFillerNal(avcc, avccSize, avccCap, hevc);
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
     }
-    IOFree(avcc, bytesused + 64);
+    IOFree(avcc, avccCap);
 }
 
 int encoderCommand(Session *s, uint32_t command) {
@@ -2975,6 +3010,10 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->encToldRate = 0;
     s->encMeter = {};
     s->encToldColour = s->encRefusedColour = s->describedColour = 0;
+    s->encHasPendingSetDpb = false;
+    const uint32_t savedMaxDpb = s->encDpb.maxEntries;
+    memset(&s->encDpb, 0, sizeof(s->encDpb));
+    s->encDpb.maxEntries = savedMaxDpb ? savedMaxDpb : 4u;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
     int r = openDevice(s, true);
@@ -3086,6 +3125,9 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     if (!(s->outputStreaming || s->encWaiting) || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     bool forceKeyFrame = false;
+    bool attachDpb = false;
+    bool nonRefFrame = false;
+    bool hasSetDpb = false;
     if (param(m, n, cc(",fpr"), fpr)) {
         BplistView bp;
         if (bp.init(fpr.value, fpr.size)) {
@@ -3093,10 +3135,34 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
                 if (!strcmp(key, "EncoderForceKeyframe") || !strcmp(key, "ForceKeyFrame")) {
                     bool b = false;
                     if (bp.readBool(valIdx, b) && b) forceKeyFrame = true;
+                } else if (!strcmp(key, "UserFrameType")) {
+                    int64_t uft = -1;
+                    if (bp.readInt64(valIdx, uft) && (uft == 0 || uft == 3)) forceKeyFrame = true;
+                } else if (!strcmp(key, "AttachDPB")) {
+                    bool b = false;
+                    if (bp.readBool(valIdx, b) && b) attachDpb = true;
+                } else if (!strcmp(key, "RequestNonReferenceFrame")) {
+                    bool b = false;
+                    if (bp.readBool(valIdx, b) && b) nonRefFrame = true;
+                } else if (!strcmp(key, "SetDPB")) {
+                    // parseDpbDict writes the pending state as it goes: one it refuses leaves nothing pending.
+                    IOLockLock(s->lock);
+                    s->encHasPendingSetDpb = vtwire::parseDpbDict(bp, valIdx, s->encPendingSetDpb);
+                    if (s->encHasPendingSetDpb) {
+                        s->encDpbEnabled = true;
+                        hasSetDpb = true;
+                    }
+                    IOLockUnlock(s->lock);
                 }
             });
         }
     }
+    if (attachDpb) {
+        IOLockLock(s->lock);
+        s->encDpbEnabled = true;
+        IOLockUnlock(s->lock);
+    }
+    (void)hasSetDpb;
     SurfaceView view;
     IOLockLock(s->surfaceLock);
     const bool surface = sessionSurface(s, surfaces[0], false, view);
@@ -3120,6 +3186,8 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.fed = false;
     f.colour = 0;
     f.forceKeyFrame = forceKeyFrame;
+    f.attachDpb = attachDpb;
+    f.nonRefFrame = nonRefFrame;
     const bool held = s->workerRunning && s->heldEncodes.hold(request, frame, mach_absolute_time(), s->frameHead - s->frameTail);
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
@@ -3262,9 +3330,18 @@ __attribute__((noinline)) void copyProperty(Client *c, const Header &h, const Se
             else if (!strcmp(name, "MaxKeyFrameInterval")) top = p->integer(s ? s->encGopFrames : 0u);
             else if (!strcmp(name, "MaxKeyFrameIntervalDuration")) top = p->integer(s ? s->encGopDurationMs / 1000u : 0u);
             else if (!strcmp(name, "AllowFrameReordering")) top = p->boolean(s ? s->encAllowReordering : false);
+            else if (!strcmp(name, "AllowTemporalCompression")) top = p->boolean(s ? s->encAllowTemporal : true);
             else if (!strcmp(name, "AllowOpenGOP")) top = p->boolean(s ? s->encAllowOpenGop : false);
             else if (!strcmp(name, "PrioritizeEncodingSpeedOverQuality")) top = p->boolean(s ? s->encPrioritizeSpeed : false);
+            else if (!strcmp(name, "MinAllowedFrameQP")) top = p->integer(s && s->encMinQp ? s->encMinQp : 1u);
+            else if (!strcmp(name, "MaxAllowedFrameQP")) top = p->integer(s && s->encMaxQp ? s->encMaxQp : 51u);
             else if (!strcmp(name, "MaxFrameDelayCount")) top = p->integer(0);
+            else if (!strcmp(name, "FieldCount")) top = p->integer(1);
+            else if (!strcmp(name, "OutputBitDepth")) top = p->integer(8);
+            else if (!strcmp(name, "Priority")) top = p->integer(s ? s->encPriority : 0u);
+            else if (!strcmp(name, "MaxEncoderPixelRate")) top = p->integer(500000000);
+            else if (!strcmp(name, "NumberOfCores")) top = p->integer(1);
+            else if (!strcmp(name, "EnableLowLatencyRateControl")) top = p->boolean(s ? s->encLowLatency : false);
             else if (!strcmp(name, "RealTime")) top = p->boolean(s ? s->encRealTime : false);
             else if (s && s->encProps && (!strcmp(name, "ColorPrimaries") || !strcmp(name, "TransferFunction") || !strcmp(name, "YCbCrMatrix"))) {
                 const char *colour = colourName(encoderColour(s, false), name[0] == 'C' ? QcomColorPrimaries : name[0] == 'T' ? QcomColorTransfer : QcomColorMatrix);
@@ -3424,17 +3501,18 @@ void encoderList(Client *c, const Header &h) {
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
     if (p && buffer) {
         static const struct { uint32_t type; const char *name, *id, *description; } codecs[2] = {
-            {cc("avc1"), "H.264", "com.unixnu.videoencoder.iris.avc", "UniXNU Video Encoder - AVC (iris)"},
-            {cc("hvc1"), "HEVC", "com.unixnu.videoencoder.iris.hevc", "UniXNU Video Encoder - HEVC (iris)"},
+            {cc("avc1"), "H.264", kAvcEncoderId, "UniXNU Video Encoder - AVC (iris)"},
+            {cc("hvc1"), "HEVC", kHevcEncoderId, "UniXNU Video Encoder - HEVC (iris)"},
         };
         const bool encOk = encoderOffered() && encoderDevice() != ~0u;
         int entries[2] = {};
         for (int i = 0; encOk && i < 2; ++i) {
-            const int keys[5] = {p->string("VTCodecType"), p->string("VTCodecName"), p->string("CMClassImplementationName"),
-                                 p->string("VTRating"), p->string("CMClassImplementationID")};
-            const int values[5] = {p->integer(codecs[i].type), p->string(codecs[i].name), p->string(codecs[i].description),
-                                   p->integer(400), p->string(codecs[i].id)};
-            entries[i] = p->dict(keys, values, 5);
+            const int profs = buildProfileLevelArray(*p, i == 1);
+            const int keys[6] = {p->string("VTCodecType"), p->string("VTCodecName"), p->string("CMClassImplementationName"),
+                                 p->string("VTRating"), p->string("CMClassImplementationID"), p->string("VTSupportedProfileArray")};
+            const int values[6] = {p->integer(codecs[i].type), p->string(codecs[i].name), p->string(codecs[i].description),
+                                   p->integer(400), p->string(codecs[i].id), profs};
+            entries[i] = p->dict(keys, values, 6);
         }
         const int list = p->array(entries, encOk ? 2 : 0);
         Writer w(buffer, 4096);
@@ -4081,6 +4159,27 @@ void vt_host_client_close(void *host) {
     delete c;
 }
 
+__attribute__((noinline)) void replyEncoderAvailable(Client *c, const Header &h, const Session *s) {
+    Plist *p = new Plist();
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(512));
+    if (p && buffer) {
+        const int keys[4] = {p->string("AverageBitRate"), p->string("ExpectedFrameRate"),
+                             p->string("MaxKeyFrameInterval"), p->string("MaxKeyFrameIntervalDuration")};
+        const int vals[4] = {p->integer(effectiveEncoderBitrate(s)), p->integer(s ? s->encFps : 30u),
+                             p->integer(s ? s->encGopFrames : 0u), p->integer(s ? s->encGopDurationMs / 1000u : 0u)};
+        const int pro = p->dict(keys, vals, 4);
+        Writer w(buffer, 512);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",pro"), *p, pro);
+        sendToGuest(c, w, buffer);
+    } else {
+        replyStatus(c, h, -12904);
+    }
+    delete p;
+    if (buffer) IOFree(buffer, 512);
+}
+
 // One message from the guest, on the guest's thread, with the IDs of the IOSurfaces that came with it.
 int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     Client *c = static_cast<Client *>(host);
@@ -4157,6 +4256,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     }
     case cc("epfr"):
         replyStatus(c, h, 0);
+        break;
+    case cc("esav"):
+        replyEncoderAvailable(c, h, s);
         break;
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
     case cc("efrm"): {

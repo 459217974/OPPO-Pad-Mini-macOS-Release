@@ -43,6 +43,7 @@ void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count)
 void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+void opd2515_audio_set_mic_block(uint32_t samples);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -90,9 +91,9 @@ AudioSinkFn volatile gAudioSink = nullptr;
 AudioSinkFn volatile gDpAudioSink = nullptr;
 
 // Lock-free SPSC ring feeding captured WCD9378 mono 16-bit samples into built-in "Mic" IOAudio2Device
-int16_t  gMicPcmRing[kMicRingCap];
-volatile uint32_t gMicWr = 0, gMicRd = 0;
-volatile uint64_t gMicPushed = 0, gMicPopped = 0, gMicPeriods = 0;
+iceaud::MicRing<kMicRingCap> gMicRing;
+volatile uint32_t gMicBlock = 0;   // mono samples one capture read pushes (Stage6 sets it as the capture starts)
+volatile uint64_t gMicPeriods = 0;
 
 volatile int      gStage      = 0;
 volatile uint32_t gClients    = 0;
@@ -465,6 +466,11 @@ IOReturn Opd2515AudioDevice::startIO() {
     if (!running) {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
+        if (isInput) {
+            // Discard the backlog captured while idle (up to 341 ms) so the first HAL read gets fresh audio, keeping one
+            // capture read plus one period: the reads arrive 40 ms (dual mic) or 80 ms (single mic) apart.
+            (void)gMicRing.flushForStart(iceaud::micStartKeep(__atomic_load_n(&gMicBlock, __ATOMIC_ACQUIRE), kPeriodFrames));
+        }
         EngineStatus *s = status();
         startTime = mach_absolute_time();
         s->sampleTime = 0;
@@ -540,16 +546,7 @@ void Opd2515AudioDevice::run() {
 
         int16_t *at = buffer + static_cast<uint32_t>(done % kRingFrames) * channels();
         if (isInput) {
-            uint32_t wr = __atomic_load_n(&gMicWr, __ATOMIC_ACQUIRE);
-            uint32_t rd = __atomic_load_n(&gMicRd, __ATOMIC_RELAXED);
-            uint32_t avail = wr - rd;
-            uint32_t take = avail < kPeriodFrames ? avail : kPeriodFrames;
-            for (uint32_t i = 0; i < take; ++i) {
-                at[i] = gMicPcmRing[(rd + i) & (kMicRingCap - 1u)];
-            }
-            if (take < kPeriodFrames) bzero(at + take, (kPeriodFrames - take) * sizeof(int16_t));
-            __atomic_store_n(&gMicRd, rd + take, __ATOMIC_RELEASE);
-            gMicPopped = gMicPopped + take;
+            (void)gMicRing.pop(at, kPeriodFrames);
             gMicPeriods = gMicPeriods + 1u;
         } else if (isDp) {
             iceaud::apply(at, kPeriodFrames, slew, volWant, done);
@@ -746,7 +743,7 @@ int cmdAudio(const char *line) {
         return 0;
     }
     sm8845_usbcon_printf("\r\n[audio] stage=%d clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu sel=%llu(bad=%llu) maps=%llu vol=%u/64 mute=%u\r\n"
-                         "[audio] mic: published=%u periods=%llu pushed=%llu popped=%llu\r\n"
+                         "[audio] mic: published=%u periods=%llu pushed=%llu popped=%llu dropped=%llu flushed=%llu avail=%u nz=%llu peak=%u\r\n"
                          "[audio] dp:  published=%u plug=%u clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu name='%s'\r\n",
                          gStage, gClients, gRunning,
                          static_cast<unsigned long long>(gStarts), static_cast<unsigned long long>(gPeriods),
@@ -757,8 +754,13 @@ int cmdAudio(const char *line) {
                          (gSpeakerDev && gSpeakerDev->volMute) ? 1u : 0u,
                          gMicDev ? 1u : 0u,
                          static_cast<unsigned long long>(gMicPeriods),
-                         static_cast<unsigned long long>(gMicPushed),
-                         static_cast<unsigned long long>(gMicPopped),
+                         static_cast<unsigned long long>(__atomic_load_n(&gMicRing.pushed, __ATOMIC_RELAXED)),
+                         static_cast<unsigned long long>(__atomic_load_n(&gMicRing.popped, __ATOMIC_RELAXED)),
+                         static_cast<unsigned long long>(__atomic_load_n(&gMicRing.dropped, __ATOMIC_RELAXED)),
+                         static_cast<unsigned long long>(__atomic_load_n(&gMicRing.flushed, __ATOMIC_RELAXED)),
+                         gMicRing.available(),
+                         static_cast<unsigned long long>(__atomic_load_n(&gMicRing.nonZero, __ATOMIC_RELAXED)),
+                         __atomic_load_n(&gMicRing.peak, __ATOMIC_RELAXED),
                          gDpDev ? 1u : 0u,
                          __atomic_load_n(&gDpHasPlug, __ATOMIC_ACQUIRE),
                          gDpClients, __atomic_load_n(&gDpRunning, __ATOMIC_ACQUIRE),
@@ -948,16 +950,11 @@ extern "C" int opd2515_audio_dp_is_running(void) {
 }
 
 extern "C" void opd2515_audio_push_mic(const int16_t *samples, uint32_t count) {
-    if (!samples || !count) return;
-    uint32_t wr = __atomic_load_n(&gMicWr, __ATOMIC_RELAXED);
-    uint32_t rd = __atomic_load_n(&gMicRd, __ATOMIC_ACQUIRE);
-    uint32_t space = kMicRingCap - (wr - rd);
-    uint32_t n = count < space ? count : space;
-    for (uint32_t i = 0; i < n; ++i) {
-        gMicPcmRing[(wr + i) & (kMicRingCap - 1u)] = samples[i];
-    }
-    __atomic_store_n(&gMicWr, wr + n, __ATOMIC_RELEASE);
-    gMicPushed = gMicPushed + n;
+    (void)gMicRing.push(samples, count);
+}
+
+extern "C" void opd2515_audio_set_mic_block(uint32_t samples) {
+    __atomic_store_n(&gMicBlock, samples, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,

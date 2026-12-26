@@ -93,6 +93,7 @@ GPU_SHARE_HOST_TEST_CPP = ROOT / "tests/gpu_share_host_test.cpp"
 GPU_RECOVERY_HOST_TEST_CPP = ROOT / "tests/gpu_recovery_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
+AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
@@ -766,6 +767,7 @@ def gate_c_host_unit_test(
         ("gpu_recovery_host_test", GPU_RECOVERY_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
+        ("audio_host_test", AUDIO_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
     ]
 
@@ -1678,6 +1680,11 @@ def gate_c_host_unit_test(
             ["scripts/nightly_thermal_battery.py", "scripts/calibrate_thermal_model.py", "scripts/sweep_power_matrix.py"],
         ),
         ("test_verify_scenario", "tests/test_verify_scenario.py", ["scripts/verify_scenario.py", "scripts/probe_suite.py"]),
+        (
+            "test_verify_macos_apis",
+            "tests/test_verify_macos_apis.py",
+            ["scripts/verify_macos_apis.py", "tools/tablet/verify_macos_apis.mm"],
+        ),
         (
             "test_audit_oppo_dts_specs",
             "tests/test_audit_oppo_dts_specs.py",

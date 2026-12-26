@@ -41,6 +41,7 @@ int  opd2515_fw_read_slot_file(const char *part_base, const char *path,
                                char *out_part_used, size_t out_part_cap);
 void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+void opd2515_audio_set_mic_block(uint32_t samples);
 uint64_t kvtophys(vm_offset_t addr);
 
 // Weak hidden empty defaults overridden by SHA-pinned Opd2515WifiBdf.o when inputs/wifi-bdf/ is present.
@@ -2278,6 +2279,7 @@ void runMicCapture(bool liveContinuous) {
     uint32_t nch = popcount32(chMask);
     if (nch < 1u || nch > 2u) nch = (amic == 0u) ? 2u : 1u;
     __atomic_store_n(&gMicCap.numCh, nch, __ATOMIC_RELEASE);
+    opd2515_audio_set_mic_block(kMicCapBytes / 2u / nch);   // one read, downmixed to mono (micCapReadDoneCb)
 
     sm8845_usbcon_printf("\r\n[s6] === Stage-6b WCD9378 Stock-Truth Mic Capture (amic=%u[%s] intf=%u/%u mask=0x%x ch=%u flags=0x%x %s) ===\r\n",
                          amic, amic == 0u ? "DUAL:AMIC4+AMIC1" : "MONO",
