@@ -1194,6 +1194,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var workspaceObservers: [NSObjectProtocol] = []
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
+    /// The layout the keys have now.
+    var contextKind: OPDInputContextKind { keyView.inputContextKind }
     private static var keyboardBaseLevel: NSWindow.Level {
         // The level of the macOS Accessibility Keyboard (1500), which orders the keyboard windows inside
         // their space (OPDKeyboardSpace).
@@ -2071,6 +2073,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             field: focusMonitor?.lastFocusedFrameInScreen,
             owner: focusMonitor?.lastFocusOwner,
             in: screen.frame)
+    }
+
+    /// The keyboard is up and lifted above its docked or floating place, clear of the field of a system prompt.
+    var isLiftedClearOfPrompt: Bool {
+        isRunning && isVisible && panel.frame.minY > computeDesktopFrame().minY + 0.5
     }
 
     /// Moves a keyboard that is up to its place for the focus now: lifted above the password field of the lock

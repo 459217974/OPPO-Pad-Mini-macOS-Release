@@ -211,9 +211,30 @@ enum OPDKeyboardFocusAction: Equatable, Sendable {
     case keep
 }
 
-/// A choice made by hand, showing the keyboard or putting it away, that lasts until the focused element of the whole
-/// system changes. The element is the one the first look after the choice reports, so that a look begun before it or
-/// a focus last seen long ago does not end it at once.
+/// Who asked for a keyboard that comes up.
+enum OPDShowRequest: Equatable, Sendable {
+    /// The user, by hand: five fingers, the edge capsule, the menu.
+    case hand
+    /// The user, with a double tap on an input.
+    case doubleTap
+    /// A look at the focus.
+    case focus
+
+    /// A keyboard the user asked for stays until the focused element changes or it is put away by hand (OPDFocusPin).
+    var pinsFocus: Bool { self != .focus }
+}
+
+/// What a hide that waited out its debounce does (OPDKeyboardFocusPolicy.autoHideStep).
+enum OPDAutoHideStep: Equatable, Sendable {
+    case hide
+    case keep
+    /// Look at the focus again once the typing has been quiet for OPDKeyboardFocusPolicy.typingQuiet.
+    case lookAgain
+}
+
+/// A choice made by the user, showing the keyboard (by hand or with a double tap) or putting it away by hand, that lasts
+/// until the focused element of the whole system changes. The element is the one the first look after the choice
+/// reports, so that a look begun before it or a focus last seen long ago does not end it at once.
 struct OPDFocusPin: Equatable, Sendable {
     private(set) var isActive = false
     private var element: UInt?
@@ -241,6 +262,31 @@ struct OPDFocusPin: Equatable, Sendable {
 }
 
 enum OPDKeyboardFocusPolicy {
+    /// How long after the last key the keyboard counts as being typed on: the 0.45 s of
+    /// OPDMultiTouchKeyView.isTypingRecently, which is built without this file.
+    static let typingQuiet: CFTimeInterval = 0.45
+
+    /// Seconds after Secure Event Input goes off at which the focus is looked at again, each look able to hide the
+    /// keyboard: the system-wide focus can still name loginwindow's password field, or fail, at the moment it goes off.
+    static let secureOffLooks: [CFTimeInterval] = [0.3, 1.0]
+
+    /// What a hide that waited out its debounce does. A keyboard the user asked for stays. One typed on in the last
+    /// `typingQuiet` seconds stays too, and the focus is looked at once more when that time is over, unless this hide
+    /// came from that second look (`mayLookAgain` false).
+    static func autoHideStep(isTyping: Bool, isPinned: Bool, mayLookAgain: Bool) -> OPDAutoHideStep {
+        if isPinned { return .keep }
+        if isTyping { return mayLookAgain ? .lookAgain : .keep }
+        return .hide
+    }
+
+    /// A look of the polling while Secure Event Input is on never hides the keyboard. When nothing takes text it still
+    /// gives a keyboard that is up with the password layout, or lifted clear of a prompt's field, the plain layout at
+    /// its docked or floating place.
+    static func dropsPromptLayout(_ verdict: OPDFocusVerdict, isPoll: Bool, isVisible: Bool,
+                                  layout: OPDInputContextKind, isLifted: Bool) -> Bool {
+        isPoll && isVisible && verdict == .notFocused && (layout == .password || isLifted)
+    }
+
     /// `secure` counts only when the system-wide focus cannot be asked at all.
     static func verdict(_ focus: OPDSystemFocus, secure: OPDSecureInputHolder) -> OPDFocusVerdict {
         switch focus {
@@ -263,7 +309,7 @@ enum OPDKeyboardFocusPolicy {
     }
 
     /// `mayHide` is false for looks taken while the focus may still be moving, such as the moment a finger lands, for
-    /// the polling while Secure Event Input is on, and while a keyboard shown by hand stays.
+    /// the polling while Secure Event Input is on, and while a keyboard the user asked for stays (OPDFocusPin).
     /// `isSuppressed`: the user put the keyboard away and has not moved the focus since.
     static func action(
         for verdict: OPDFocusVerdict,
@@ -282,6 +328,22 @@ enum OPDKeyboardFocusPolicy {
         case .unknown:
             return .keep
         }
+    }
+}
+
+/// Drops a line of the polling that repeats the last one the polling logged. A line of any other look is always logged
+/// and lets the next line of the polling through.
+struct OPDPollLog: Equatable, Sendable {
+    private var last = ""
+
+    mutating func shouldLog(_ line: String, isPoll: Bool) -> Bool {
+        guard isPoll else {
+            last = ""
+            return true
+        }
+        guard line != last else { return false }
+        last = line
+        return true
     }
 }
 

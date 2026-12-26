@@ -57,14 +57,21 @@ private let desktopButton = element(.app, "AXButton", id: 21)
 private let desktopField = element(.app, "AXTextField", editable: true, kind: .url, frame: CGRect(x: 10, y: 600, width: 500, height: 30), id: 22)
 private let electronArea = element(.app, "AXTextArea", editable: true, frame: .zero, id: 23)
 
-/// What applyFocus in OPDFocusMonitor does with one look: the choices made by hand hold until the element changes, and
-/// a keyboard shown by hand is never hidden while it holds.
+/// What applyFocus in OPDFocusMonitor does with one look: the choices made by the user hold until the element changes,
+/// and a keyboard the user asked for is never hidden while it holds.
 private struct Monitor {
     var manualShow = OPDFocusPin()
     var manualDismissal = OPDFocusPin()
     var autoPopup = true
     var silenced = false
     var typing = false
+
+    /// The keyboard came up (noteShown): one the user asked for, by hand or with a double tap, is pinned.
+    mutating func shown(by request: OPDShowRequest) {
+        guard request.pinsFocus else { return }
+        manualShow.begin()
+        manualDismissal.end()
+    }
 
     /// `mayHide`: the look was started by an event that may hide (a tap, a lift, a focus notification, Secure Event Input
     /// going off); false for the polling and the moment a finger lands.
@@ -101,13 +108,17 @@ struct KeyboardFocusCoreTest {
         testManualDismissal()
         testUserChoices()
         testLift()
+        testDoubleTap()
+        testAfterSecureInputOff()
+        testPollDropsPromptLayout()
+        testPollLog()
         testPlacement()
         testDefaultPromptArea()
         if failures > 0 {
             print("FAIL: kbd_focus_core_swift_test (\(failures) failures)")
             exit(1)
         }
-        print("PASS: kbd_focus_core_swift_test (measured lock, stale hold, failed query, no Accessibility, login window, desktop, layout, manual show and hide, placement)")
+        print("PASS: kbd_focus_core_swift_test (measured lock, stale hold, failed query, no Accessibility, login window, desktop, layout, manual show and hide, double tap, Secure Event Input off, polling, placement)")
     }
 
     static func testOwners() {
@@ -319,6 +330,84 @@ struct KeyboardFocusCoreTest {
     static func testLift() {
         check(OPDKeyboardFocusPolicy.liftMayHide(moved: false), "a tap may hide")
         check(!OPDKeyboardFocusPolicy.liftMayHide(moved: true), "a drag, a scroll, or more fingers")
+    }
+
+    /// A double tap shows the keyboard as if by hand: it is there for an input that the system-wide focus does not report
+    /// (found by hit-testing the tap), and the look of the lift, which sees the web area around it, does not take it back.
+    static func testDoubleTap() {
+        check(OPDShowRequest.hand.pinsFocus && OPDShowRequest.doubleTap.pinsFocus && !OPDShowRequest.focus.pinsFocus,
+              "the user's requests pin, the focus's do not")
+        let webArea = element(.app, "AXWebArea", id: 70)
+        var m = Monitor()
+        m.shown(by: .doubleTap)
+        check(m.look(webArea) == .keep, "the lift: the web area is recorded, the keyboard stays")
+        check(m.look(webArea) == .keep, "another tap in the same web area")
+        check(m.look(desktopField) == .show(.url), "the focus moves to a field")
+        check(m.look(element(.app, "AXButton", id: 71)) == .hide, "then to a button: hidden as usual")
+        // A double tap also ends a dismissal by hand.
+        var d = Monitor()
+        d.manualDismissal.begin()
+        _ = d.look(desktopField)
+        d.shown(by: .doubleTap)
+        check(!d.manualDismissal.isActive && d.look(webArea) == .keep, "a double tap after a dismissal by hand")
+        // Without the pin the lift would take it back.
+        var f = Monitor()
+        f.shown(by: .focus)
+        check(f.look(webArea) == .hide, "a keyboard shown by the focus goes with it")
+    }
+
+    /// After the unlock the system-wide focus can still name loginwindow's field, or fail, when Secure Event Input goes
+    /// off; the looks that follow it may hide. A hide given up because of typing looks once more after the typing.
+    static func testAfterSecureInputOff() {
+        let looks = OPDKeyboardFocusPolicy.secureOffLooks
+        check(looks == [0.3, 1.0], "looks again at 0.3 s and 1 s")
+        check(looks.last! > OPDKeyboardFocusPolicy.typingQuiet, "the last one comes after the typing of the password went quiet")
+        // Typing the password and its return key ends less than typingQuiet before Secure Event Input goes off.
+        var m = Monitor()
+        m.typing = true
+        check(m.look(lockPassword) == .show(.password), "off: the field still named, the keyboard stays")
+        check(m.look(.unknown) == .keep, "0.3 s: the query fails")
+        m.typing = false
+        check(m.look(desktopButton) == .hide, "1 s: the desktop's button, hidden")
+        var n = Monitor()
+        n.typing = true
+        check(n.look(settingsApp) == .keep, "off within the typing: kept")
+        n.typing = false
+        check(n.look(settingsApp) == .hide, "a later look of the same focus hides")
+
+        let step = OPDKeyboardFocusPolicy.autoHideStep
+        check(step(false, false, true) == .hide && step(false, false, false) == .hide, "no typing: hidden")
+        check(step(true, false, true) == .lookAgain, "typed during the debounce: looks again after the typing")
+        check(step(true, false, false) == .keep, "the second look gives up for good")
+        check(step(false, true, true) == .keep && step(true, true, true) == .keep, "a keyboard the user asked for stays")
+        check(OPDKeyboardFocusPolicy.typingQuiet == 0.45, "typing counts for 0.45 s")
+    }
+
+    /// The polling never hides; with nothing taking text it gives a keyboard left with the password layout or lifted
+    /// above a prompt's field the plain layout at its place (loginwindow still holding Secure Event Input after the
+    /// unlock).
+    static func testPollDropsPromptLayout() {
+        check(act(desktopButton, lockHolder, mayHide: false) == .keep, "polled: not hidden")
+        let drops = OPDKeyboardFocusPolicy.dropsPromptLayout
+        let none = OPDKeyboardFocusPolicy.verdict(desktopButton, secure: lockHolder)
+        check(drops(none, true, true, .password, false), "password layout")
+        check(drops(none, true, true, .normal, true), "lifted above the field")
+        check(drops(none, true, true, .password, true), "both")
+        check(!drops(none, true, true, .normal, false) && !drops(none, true, true, .url, false), "plain and docked: nothing to do")
+        check(!drops(none, false, true, .password, true), "other looks hide or keep as they decide")
+        check(!drops(none, true, false, .password, false), "the keyboard is down")
+        check(!drops(.focused(.password), true, true, .password, true), "a field takes text")
+        check(!drops(.unknown, true, true, .password, true), "a failed look changes nothing")
+    }
+
+    /// The polling logs a line only when it differs from the last one; any other look logs and lets the next one through.
+    static func testPollLog() {
+        var log = OPDPollLog()
+        check(log.shouldLog("a", isPoll: true) && !log.shouldLog("a", isPoll: true), "a repeated line of the polling")
+        check(log.shouldLog("b", isPoll: true), "a changed line")
+        check(log.shouldLog("b", isPoll: false) && log.shouldLog("b", isPoll: false), "other looks always log")
+        check(log.shouldLog("b", isPoll: true), "the polling logs again after another look")
+        check(!log.shouldLog("b", isPoll: true), "and then drops the repeat")
     }
 
     static func testPlacement() {

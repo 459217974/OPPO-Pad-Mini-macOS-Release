@@ -7,6 +7,8 @@
 // (OPDKeyboardFocusCore.swift). Taps, lifts of a finger, focus notifications of the app in front, switches
 // of the front app and changes of Secure Event Input only start a look. While Secure Event Input is on,
 // global mouse events stop, so the focus is looked at every 0.5 s; those looks never hide the keyboard.
+// A double tap on an input shows the keyboard as if by hand. To find an input that the system-wide focus
+// does not report it alone also asks the app in front and hit-tests the point of the tap.
 //
 // Without Accessibility it asks for nothing and the keyboard can still be shown by hand. Password
 // prompts of macOS are then found through the holder of Secure Event Input, and OPDFocusHelper reports
@@ -61,14 +63,14 @@ final class OPDFocusMonitor {
     // so slow foreground apps (Electron/Safari/etc.) NEVER stall @MainActor / 120 Hz UI rendering!
     private let axQueue = DispatchQueue(label: "org.unixnu.opdtouch.axfocus", qos: .userInteractive)
     private var evalGeneration: UInt64 = 0
-    private var lastFocusedPID: pid_t = 0
     private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     /// The kind of process of the focused input (nil when nothing takes text): the window of a password prompt of macOS
     /// does not make room for the keyboard (OPDFocusPlacement).
     private(set) var lastFocusOwner: OPDInputOwner?
-    /// A keyboard shown by hand: no look hides it until the focused element changes or it is put away by hand.
+    /// A keyboard shown by hand or with a double tap: no look hides it until the focused element changes or it is put
+    /// away by hand.
     private var manualShow = OPDFocusPin()
     /// A keyboard put away by hand: no look shows it until the focused element changes or the user taps the input.
     private var manualDismissal = OPDFocusPin()
@@ -80,6 +82,8 @@ final class OPDFocusMonitor {
     private var doubleTapUpWork: DispatchWorkItem?
     private var doubleTapBurstWorks: [DispatchWorkItem] = []
     private var secureCheckWorks: [DispatchWorkItem] = []
+    private var secureOffWorks: [DispatchWorkItem] = []
+    private var typingRetryWork: DispatchWorkItem?
     private var secureWatchTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var textSessionObserver: NSObjectProtocol?
@@ -106,8 +110,8 @@ final class OPDFocusMonitor {
     // The monitor runs from the press to its lift only.
     private var pressMoved = false
     private var pressMoveMonitor: Any?
-    // The last decision logged by the polling while Secure Event Input is on, so that an unchanged one is not repeated.
-    private var lastPollLog = ""
+    // The polling while Secure Event Input is on logs a decision only when it differs from the last line logged.
+    private var pollLog = OPDPollLog()
     private var isStarted: Bool = false
 
     // Who held Secure Event Input when it was last read: each change starts a look at the focus.
@@ -227,6 +231,7 @@ final class OPDFocusMonitor {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.cancelPendingDebounces()
+                self?.cancelSecureOffLooks()
                 self?.manualShow.end()
                 self?.keyboard?.hide(animated: false, manual: false)
             }
@@ -392,6 +397,7 @@ final class OPDFocusMonitor {
         isStarted = false
         stopSecureInputWatcher()
         cancelPendingDebounces()
+        cancelSecureOffLooks()
         detachObserver()
         let wsnc = NSWorkspace.shared.notificationCenter
         for o in workspaceObservers { wsnc.removeObserver(o) }
@@ -468,13 +474,22 @@ final class OPDFocusMonitor {
     /// The keyboard was shown by hand: it ends a manual dismissal, and no look at the focus puts it away until the
     /// focused element changes. A look right after the show gives it the layout and place of the focus.
     func noteManualShow() {
+        noteShown(by: .hand)
+        DispatchQueue.main.async { [weak self] in
+            self?.lookAtFocus(trigger: "manual_show", allowHide: false, relayout: true)
+        }
+    }
+
+    /// The keyboard came up. One the user asked for, by hand or with a double tap, ends a manual dismissal, and no look
+    /// at the focus puts it away until the focused element changes.
+    private func noteShown(by request: OPDShowRequest) {
+        guard request.pinsFocus else { return }
         manualShow.begin()
         endManualDismiss()
         hideWork?.cancel()
         hideWork = nil
-        DispatchQueue.main.async { [weak self] in
-            self?.lookAtFocus(trigger: "manual_show", allowHide: false, relayout: true)
-        }
+        typingRetryWork?.cancel()
+        typingRetryWork = nil
     }
 
     /// The keyboard was put away by hand: no look shows it again until the focused element changes or the user taps
@@ -596,7 +611,8 @@ final class OPDFocusMonitor {
 
     /// Secure Event Input goes on when a password field takes the focus (any app, SecurityAgent, the lock screen, the
     /// login window) and off when it loses it. Each change, and each change of its holder, starts a look at the focus.
-    /// Only the look after it goes off may hide the keyboard. Returns true when it started a look.
+    /// Only the looks after it goes off may hide the keyboard: the one at once and those of
+    /// OPDKeyboardFocusPolicy.secureOffLooks. Returns true when it started a look.
     @discardableResult
     private func observeSecureInput(trigger: String) -> Bool {
         let holder = Self.currentSecureHolder()
@@ -604,10 +620,29 @@ final class OPDFocusMonitor {
         guard holder != prev else { return false }
         lastSecureHolder = holder
         opdKbdPerfLog("[kbd-focus] Secure Event Input \(prev.logDescription) -> \(holder.logDescription) trigger=\(trigger)")
+        cancelSecureOffLooks()
         if holder.isOn { cancelSecureChecks() }
         let edge = !holder.isOn ? "_off" : prev.isOn ? "_holder" : ""
         lookAtFocus(trigger: trigger + edge, allowHide: !holder.isOn)
+        if !holder.isOn { scheduleSecureOffLooks() }
         return true
+    }
+
+    /// The looks after Secure Event Input went off, at the delays of OPDKeyboardFocusPolicy.secureOffLooks: the system-wide
+    /// focus may still name the password field, or fail, at the moment it goes off, and with it off nothing polls.
+    private func scheduleSecureOffLooks() {
+        for delay in OPDKeyboardFocusPolicy.secureOffLooks {
+            let work = DispatchWorkItem { [weak self] in
+                self?.lookAtFocus(trigger: String(format: "secure_off_%.1fs", delay), allowHide: true)
+            }
+            secureOffWorks.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func cancelSecureOffLooks() {
+        for w in secureOffWorks { w.cancel() }
+        secureOffWorks.removeAll()
     }
 
     func refreshSettingAndTrust() {
@@ -805,10 +840,6 @@ final class OPDFocusMonitor {
         }
         pendingDoubleTapUpCheck = false
         cancelDoubleTapBurst()
-        hideWork?.cancel()
-        hideWork = nil
-        manualDismissal.end()
-        lastFocusedPID = ProcessInfo.processInfo.processIdentifier
         lastFocusedFrameInScreen = rectOnScreen
         lastInputContextKind = .normal
         lastFocusOwner = .app
@@ -826,8 +857,13 @@ final class OPDFocusMonitor {
         )
         lastAutoShowTime = now
         kbd.show(animated: true, perfContext: ctx)
+        noteShown(by: .doubleTap)
     }
 
+    /// A double tap on an input shows the keyboard as if by hand (noteShown): the lift of the finger and later looks do
+    /// not put it away until the system-wide focused element changes. Only this path asks the app in front when the
+    /// system-wide query fails and hit-tests the point of the tap: a double tap is how the user brings the keyboard up
+    /// for an input that the system-wide focus does not report. Every other look goes by the system-wide focus alone.
     private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
         guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
@@ -855,6 +891,7 @@ final class OPDFocusMonitor {
             )
             lastAutoShowTime = now
             kbd.show(animated: true, perfContext: ctx)
+            noteShown(by: .doubleTap)
             lookAtFocus(trigger: ctx.trigger, allowHide: false, relayout: true)
             return
         }
@@ -898,6 +935,7 @@ final class OPDFocusMonitor {
                     targetElem = el
                 }
             } else if fallbackPid != 0 && (allowSelfPid || fallbackPid != selfPid) {
+                // For the double tap only: the system-wide query failed, the app in front is asked.
                 let appElem = AXUIElementCreateApplication(fallbackPid)
                 AXUIElementSetMessagingTimeout(appElem, axTimeout)
                 var f2: CFTypeRef?
@@ -921,10 +959,10 @@ final class OPDFocusMonitor {
                 return opdPointMatchesFocusedInput(clickPoint: clickLoc, focusedFrame: focusedAppKit, tolerance: 40.0)
             }()
 
-            // Fallback: when switching focus between fields or apps (e.g. WebKit/Electron/Notes/
-            // System Settings), kAXFocusedUIElementAttribute can lag behind or still report the
-            // PREVIOUS field. Hit-test the exact element under the user's finger (walking up to
-            // 10 parent elements to step out of deeply nested DOM/SwiftUI leaves).
+            // For the double tap only: when focus switches between fields or apps (WebKit, Electron, Notes,
+            // System Settings), kAXFocusedUIElementAttribute can lag behind or still report the previous
+            // field. The element under the finger is hit-tested, walking up to 10 parents to step out of
+            // deeply nested DOM and SwiftUI leaves.
             if (!res.editable || !focusedMatchesPoint) && primaryMaxY > 0 {
                 let qx = Float(clickLoc.x)
                 let qy = Float(primaryMaxY - clickLoc.y)
@@ -1011,11 +1049,7 @@ final class OPDFocusMonitor {
 
                 self.pendingDoubleTapUpCheck = false
                 self.cancelDoubleTapBurst()
-                self.hideWork?.cancel()
-                self.hideWork = nil
-                self.manualDismissal.end()
                 self.currentFocusedHash = res.elemHash
-                self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
                 self.lastInputContextKind = res.inputContextKind
                 self.lastFocusOwner = res.owner
@@ -1033,6 +1067,7 @@ final class OPDFocusMonitor {
                 )
                 self.lastAutoShowTime = CACurrentMediaTime()
                 kbd.show(animated: true, perfContext: ctx)
+                self.noteShown(by: .doubleTap)
             }
         }
     }
@@ -1075,12 +1110,17 @@ final class OPDFocusMonitor {
     /// - `relayout`: a keyboard that is up takes the layout and place of this look even if the element is unchanged.
     /// - `isPoll`: a look of the polling. It does not cancel a look in flight, and it is dropped when another look begins
     ///   before it ends.
+    /// - `looksAgainAfterTyping`: a hide of this look that is given up because the user typed during its debounce looks at
+    ///   the focus once more after the typing (scheduleAutoHide); false for that second look.
     private func lookAtFocus(trigger: String, allowHide: Bool, followupIfMiss: Bool = false, clickLoc: NSPoint? = nil,
-                             relayout: Bool = false, isPoll: Bool = false) {
+                             relayout: Bool = false, isPoll: Bool = false, looksAgainAfterTyping: Bool = true) {
         guard isStarted else { return }
         let tStart = CACurrentMediaTime()
         guard AXIsProcessTrusted() else {
-            if !isPoll { applyFocus(.unavailable, inspection: nil, trigger: trigger, tStart: tStart, allowHide: allowHide, relayout: relayout) }
+            if !isPoll {
+                applyFocus(.unavailable, inspection: nil, trigger: trigger, tStart: tStart, allowHide: allowHide, relayout: relayout,
+                           looksAgainAfterTyping: looksAgainAfterTyping)
+            }
             return
         }
         let selfPid = ProcessInfo.processInfo.processIdentifier
@@ -1088,7 +1128,10 @@ final class OPDFocusMonitor {
         // system-wide focus is not asked, and Secure Event Input stands in for it, so that a prompt that opens over
         // them still gets the keyboard.
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid || clickLoc.map({ ownWindowContaining($0) != nil }) == true {
-            if !isPoll { applyFocus(.unavailable, inspection: nil, trigger: trigger, tStart: tStart, allowHide: false, relayout: relayout) }
+            if !isPoll {
+                applyFocus(.unavailable, inspection: nil, trigger: trigger, tStart: tStart, allowHide: false, relayout: relayout,
+                           looksAgainAfterTyping: looksAgainAfterTyping)
+            }
             return
         }
         if !isPoll { evalGeneration &+= 1 }
@@ -1129,7 +1172,8 @@ final class OPDFocusMonitor {
             Task { @MainActor [weak self] in
                 guard let self, self.evalGeneration == gen else { return }
                 let takesText = self.applyFocus(result, inspection: found, trigger: trigger, tStart: tStart, allowHide: allowHide,
-                                                relayout: relayout, note: detail)
+                                                relayout: relayout, isPoll: isPoll, looksAgainAfterTyping: looksAgainAfterTyping,
+                                                note: detail)
                 if followupIfMiss && !takesText && self.keyboard?.isVisible == false {
                     self.scheduleShortFollowupCheck()
                 }
@@ -1147,6 +1191,8 @@ final class OPDFocusMonitor {
         tStart: CFTimeInterval,
         allowHide: Bool,
         relayout: Bool = false,
+        isPoll: Bool = false,
+        looksAgainAfterTyping: Bool = true,
         note: String = ""
     ) -> Bool {
         guard let kbd = keyboard else { return false }
@@ -1155,7 +1201,7 @@ final class OPDFocusMonitor {
         let verdict = OPDKeyboardFocusPolicy.verdict(focus, secure: secure)
         var element: OPDFocusElement?
         if case .element(let found) = focus { element = found }
-        // A keyboard shown or put away by hand stays so until the focused element changes.
+        // A keyboard shown by hand or with a double tap, or put away by hand, stays so until the focused element changes.
         var held = manualShow.isActive
         var suppressed = manualDismissal.isActive
         if let element {
@@ -1169,12 +1215,11 @@ final class OPDFocusMonitor {
             for: verdict, autoPopup: kbd.autoPopupEnabled, isSilenced: isSilenced, isSuppressed: suppressed,
             isTyping: kbd.isTypingRecently, mayHide: mayHide)
         logDecision(trigger: trigger, focus: focus, note: note, secure: secure, verdict: verdict, held: held,
-                    suppressed: suppressed, mayHide: mayHide, action: action)
+                    suppressed: suppressed, mayHide: mayHide, action: action, isPoll: isPoll)
 
         switch verdict {
         case .focused(let kind):
             let identity = element?.identity ?? 0
-            lastFocusedPID = inspection?.pid ?? 0
             lastFocusOwner = element.map { $0.owner ?? .app } ?? secure.owner
             lastInputContextKind = kind
             lastFocusedFrameInScreen = element.flatMap { $0.hasArea ? $0.frame : nil } ?? .zero
@@ -1201,16 +1246,17 @@ final class OPDFocusMonitor {
             }
             return true
         case .notFocused:
-            lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
             lastInputContextKind = .normal
             lastFocusOwner = nil
-            if action == .hide || relayout && kbd.isVisible {
+            let dropsPrompt = OPDKeyboardFocusPolicy.dropsPromptLayout(
+                verdict, isPoll: isPoll, isVisible: kbd.isVisible, layout: kbd.contextKind, isLifted: kbd.isLiftedClearOfPrompt)
+            if action == .hide || relayout && kbd.isVisible || dropsPrompt {
                 currentFocusedHash = 0
                 openedBySecureInput = false
                 onFocusedElementChanged?(.normal)
             }
-            if action == .hide { scheduleAutoHide() }
+            if action == .hide { scheduleAutoHide(looksAgainAfterTyping: looksAgainAfterTyping) }
             return false
         case .unknown:
             // Without Accessibility, the end of Secure Event Input closes a keyboard that it opened.
@@ -1223,9 +1269,10 @@ final class OPDFocusMonitor {
     }
 
     /// One line per look at the focus: its trigger, what the system-wide query found, who holds Secure Event Input and
-    /// the decision. The polling logs a line only when it differs from the last one it logged.
+    /// the decision. The polling logs a line only when it differs from the last line logged (OPDPollLog).
     private func logDecision(trigger: String, focus: OPDSystemFocus, note: String, secure: OPDSecureInputHolder,
-                             verdict: OPDFocusVerdict, held: Bool, suppressed: Bool, mayHide: Bool, action: OPDKeyboardFocusAction) {
+                             verdict: OPDFocusVerdict, held: Bool, suppressed: Bool, mayHide: Bool, action: OPDKeyboardFocusAction,
+                             isPoll: Bool) {
         let holder: String
         if let pid = secure.pid {
             holder = "\(Self.processPath(pid).map { ($0 as NSString).lastPathComponent } ?? "?")(\(pid))"
@@ -1234,10 +1281,7 @@ final class OPDFocusMonitor {
         }
         let detail = "sw=\(focus.logDescription)\(note) holder=\(holder) verdict=\(verdict) manualShow=\(held ? 1 : 0) "
             + "dismissed=\(suppressed ? 1 : 0) mayHide=\(mayHide ? 1 : 0) action=\(action)"
-        if trigger == "secure_poll" {
-            guard detail != lastPollLog else { return }
-            lastPollLog = detail
-        }
+        guard pollLog.shouldLog(detail, isPoll: isPoll) else { return }
         opdKbdPerfLog("[kbd-focus] decide trigger=\(trigger) \(detail)")
     }
 
@@ -1415,8 +1459,10 @@ final class OPDFocusMonitor {
         kbd.show(animated: true, perfContext: perfContext)
     }
 
-    /// Hides the keyboard after a 160 ms debounce, unless the user typed or showed it by hand in the meantime.
-    private func scheduleAutoHide() {
+    /// Hides the keyboard after a 160 ms debounce, unless the user showed it by hand in the meantime. When the user typed
+    /// in the meantime it looks at the focus once more after the typing (scheduleTypingRetry), unless
+    /// `looksAgainAfterTyping` is false.
+    private func scheduleAutoHide(looksAgainAfterTyping: Bool = true) {
         mouseDownCheckWork?.cancel()
         mouseDownCheckWork = nil
         tapFollowupWork?.cancel()
@@ -1425,12 +1471,32 @@ final class OPDFocusMonitor {
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
-            if kbd.isTypingRecently || self.manualShow.isActive { return }
-            opdKbdPerfLog("[kbd-focus] autoHide firing activePID=\(self.activePID) lastFocusedPID=\(self.lastFocusedPID)")
+            switch OPDKeyboardFocusPolicy.autoHideStep(isTyping: kbd.isTypingRecently, isPinned: self.manualShow.isActive,
+                                                       mayLookAgain: looksAgainAfterTyping) {
+            case .keep: return
+            case .lookAgain:
+                self.scheduleTypingRetry()
+                return
+            case .hide: break
+            }
+            opdKbdPerfLog("[kbd-focus] autoHide firing activePID=\(self.activePID)")
             kbd.hide(animated: true, manual: false)
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work) // 160 ms anti-flicker debounce
+    }
+
+    /// A hide given up because the user typed: the focus is looked at once more when the typing has been quiet for
+    /// OPDKeyboardFocusPolicy.typingQuiet, and that look may hide the keyboard.
+    private func scheduleTypingRetry() {
+        typingRetryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.typingRetryWork = nil
+            self.lookAtFocus(trigger: "typing_quiet", allowHide: true, looksAgainAfterTyping: false)
+        }
+        typingRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + OPDKeyboardFocusPolicy.typingQuiet + 0.05, execute: work)
     }
 
     /// Hides the keyboard after the end of a text session. The start of the next one cancels it, and a keyboard shown
@@ -1458,6 +1524,8 @@ final class OPDFocusMonitor {
         mouseDownCheckWork = nil
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
+        typingRetryWork?.cancel()
+        typingRetryWork = nil
         cancelDoubleTapBurst()
         pendingDoubleTapUpCheck = false
         cancelSecureChecks()
