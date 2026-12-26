@@ -71,10 +71,14 @@ class PrelinkRootTests(unittest.TestCase):
     PROFILE = "profiles/os/macos-27.3.1-26C91/profile.toml"
     # The kernel file systems behind mount_smbfs, automountd, mount_tmpfs and ISO/UDF disk images, FSKit's kernel half
     # (lifs), and USB serial and USB Ethernet adapters. All of them are in Apple's 26C91 mac17j collection.
+    # IOSerialFamily and usb.cdc would come in as dependencies anyway, but XnuPrelink keeps the IOKit personalities of
+    # roots only: IOSerialBSDClient makes the /dev nodes of a serial port, AppleUSBCDCCompositeDevice configures a
+    # device whose bDeviceClass is 2.
     WANTED = {
         "com.apple.filesystems.lifs", "com.apple.filesystems.smbfs", "com.apple.filesystems.autofs",
         "com.apple.filesystems.tmpfs", "com.apple.driver.AppleBSDKextStarterTMPFS", "com.apple.filesystems.cd9660",
         "com.apple.filesystems.udf", "com.apple.driver.usb.serial", "com.apple.driver.usb.cdc.acm",
+        "com.apple.iokit.IOSerialFamily", "com.apple.driver.usb.cdc",
         "com.apple.driver.usb.ethernet.asix", "com.apple.driver.usb.realtek8153patcher",
     }
     # Not in any 26C91 kernel collection: FAT, exFAT and NTFS mount through FSKit. A root that the collection lacks
