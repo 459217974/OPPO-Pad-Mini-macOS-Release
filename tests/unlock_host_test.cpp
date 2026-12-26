@@ -1387,12 +1387,17 @@ static void testServiceCommands() {
               "the helper does not change automatic login");
         CHECK(refusal("disable_authdb", role, true).empty() == (role == PeerRole::Root || role == PeerRole::ControlCenter),
               "the helper does not take the PIN lock screen away");
-        CHECK(mayDisableAuthDb(role, true) == (role == PeerRole::Root || role == PeerRole::ControlCenter),
+        CHECK(mayTakeLockScreenAway(role, true) == (role == PeerRole::Root || role == PeerRole::ControlCenter),
               "taking the PIN lock screen away: root or the control centre");
-        CHECK(mayDisableAuthDb(role, false) == (role == PeerRole::Root), "the control centre needs the password for it");
+        CHECK(mayTakeLockScreenAway(role, false) == (role == PeerRole::Root), "the control centre needs the password for it");
         CHECK(refusal("no_such_command", role, true) == "unknown_cmd", "unknown command");
     }
     CHECK(refusal("touch_acquire", PeerRole::ControlCenter, true) == "unauthorized", "touch mode of the lock screen");
+    // Removing the plugin switches the PIN lock screen off first: it wants the password as disable_authdb does.
+    for (const ServiceCommand &c : kServiceCommands) {
+        const std::string name = c.name;
+        CHECK(takesLockScreenAway(name) == (name == "disable_authdb" || name == "remove_plugin"), c.name);
+    }
     ++gPassed;
 }
 

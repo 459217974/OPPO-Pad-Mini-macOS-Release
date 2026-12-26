@@ -540,6 +540,15 @@ void keepAutoLoginOffLocked(const char *when) {
     }
 }
 
+// The request carries the user's name and the macOS password of that user.
+bool carriesMacOSPassword(const std::string &req) {
+    std::string user, pass;
+    const bool ok = json_detail::findJsonString(req, "username", user) && json_detail::findJsonString(req, "password", pass) &&
+                    verifyMacOSPassword(user, pass);
+    secureZeroString(pass);
+    return ok;
+}
+
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     std::string cmd;
     if (!json_detail::findJsonString(req, "cmd", cmd)) {
@@ -549,6 +558,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s refused: %{public}s (pid=%d uid=%u xpc=%d path=%{public}s)",
                cmd.c_str(), refusal, peer.pid, peer.uid, (int)peer.namedByMessage, peer.path.c_str());
         return errJson(refusal, cmd);
+    }
+    if (takesLockScreenAway(cmd) && !mayTakeLockScreenAway(peer.role, peer.isRoot || carriesMacOSPassword(req))) {
+        return errJson("invalid_macos_password");
     }
 
     if (cmd == "claim_idle_lock") {
@@ -1055,15 +1067,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "disable_authdb") {
-        bool passwordOk = false;
-        if (!peer.isRoot) {
-            std::string user, pass;
-            passwordOk = json_detail::findJsonString(req, "username", user) &&
-                         json_detail::findJsonString(req, "password", pass) &&
-                         verifyMacOSPassword(user, pass);
-            secureZeroString(pass);
-        }
-        if (!mayDisableAuthDb(peer.role, passwordOk)) return errJson("invalid_macos_password");
         bool reAuto = false;
         (void)json_detail::findJsonBool(req, "reenableAutoLogin", reAuto);
         std::string err;

@@ -361,12 +361,17 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
-    func setInstalled(_ install: Bool, completion: @escaping () -> Void) {
+    /// Removing switches the PIN lock screen off first: the service wants the macOS password for it.
+    func setInstalled(_ install: Bool, password: String? = nil, completion: @escaping (Bool, String) -> Void) {
+        var req: [String: Any] = ["cmd": install ? "install_plugin" : "remove_plugin"]
+        if let password {
+            req["username"] = username
+            req["password"] = password
+        }
         busy = true
         feedbackText = ""
         Task.detached(priority: .userInitiated) {
-            let resp = OPDUnlockDaemonClient.send(["cmd": install ? "install_plugin" : "remove_plugin"],
-                                                  timeout: kUnlockSetupTimeout)
+            let resp = OPDUnlockDaemonClient.send(req, timeout: kUnlockSetupTimeout)
             await MainActor.run {
                 self.busy = false
                 let ok = (resp?["ok"] as? Bool) == true
@@ -379,7 +384,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     // A failed removal can already have turned the PIN lock screen off.
                     self.refresh()
                 }
-                completion()
+                completion(ok, self.feedbackText)
             }
         }
     }
@@ -718,6 +723,7 @@ enum OPDUnlockEditorMode {
     case pattern
     case enableAuth
     case disableAuth
+    case removePlugin
     case syncPassword
     case confirmControlCenter
 }
@@ -740,7 +746,6 @@ struct OPDUnlockControlCard: View {
     @State private var recordedPattern: [Int] = []
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
-    @State private var asksToRemove = false
     @FocusState private var focusedField: FocusField?
 
     /// opd-unlockd keeps these choices next to the PIN or pattern, so there has to be one.
@@ -1058,34 +1063,18 @@ struct OPDUnlockControlCard: View {
             }
             syncPasswordPill
         }
-        if asksToRemove {
-            removeDrawer
-        } else {
+        if editor != .removePlugin {
             actionPill(icon: "trash", label: "移除触控解锁") {
-                editor = .none
-                asksToRemove = true
+                editor = .removePlugin
+                macosPassword = ""
+                localMsg = ""
             }
             .disabled(unlockStore.busy)
         }
     }
 
     private func setInstalled(_ install: Bool) {
-        unlockStore.setInstalled(install) { asksToRemove = false }
-    }
-
-    private var removeDrawer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            note("会先恢复系统锁屏，再删除 PIN / 手势锁屏和已保存的 PIN、手势。登录密码不变。")
-            HStack(spacing: 6) {
-                actionPill(icon: "xmark", label: "取消") { asksToRemove = false }
-                actionPill(icon: "trash", label: unlockStore.busy ? "请稍候" : "移除") {
-                    setInstalled(false)
-                }
-                .disabled(unlockStore.busy)
-            }
-        }
-        .padding(10)
-        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        unlockStore.setInstalled(install) { _, _ in }
     }
 
     @ViewBuilder
@@ -1097,6 +1086,9 @@ struct OPDUnlockControlCard: View {
 
             if editor == .syncPassword, let hint = opdPasswordSyncHint(pin: asksForPin, pattern: asksForPattern) {
                 note(hint)
+            }
+            if editor == .removePlugin {
+                note("会先恢复系统锁屏，再删除 PIN / 手势锁屏和已保存的 PIN、手势。登录密码不变。")
             }
 
             // Explicit .labelsHidden() + prompt prevents macOS grouped Form from turning the
@@ -1277,6 +1269,7 @@ struct OPDUnlockControlCard: View {
         case .pattern:      return "录制 3×3 九宫格解锁手势"
         case .enableAuth:   return "校验系统密码以启用触控锁屏"
         case .disableAuth:  return "校验系统密码以停用触控锁屏"
+        case .removePlugin: return "校验系统密码以移除触控锁屏"
         case .syncPassword: return "在系统设置改过登录密码后，更新自动登录和触控解锁"
         case .confirmControlCenter: return "输入当前账户的登录密码，确认这个控制中心"
         case .none:         return ""
@@ -1288,6 +1281,7 @@ struct OPDUnlockControlCard: View {
         case .pin, .pattern: return "保存"
         case .enableAuth: return "启用"
         case .disableAuth: return "停用"
+        case .removePlugin: return "移除"
         case .syncPassword: return "同步"
         case .confirmControlCenter, .none: return "确认"
         }
@@ -1337,6 +1331,11 @@ struct OPDUnlockControlCard: View {
             }
         case .disableAuth:
             unlockStore.disableUnlock(password: pw) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
+                else { localErr = true; localMsg = msg }
+            }
+        case .removePlugin:
+            unlockStore.setInstalled(false, password: pw) { ok, msg in
                 if ok { focusedField = nil; editor = .none; macosPassword = "" }
                 else { localErr = true; localMsg = msg }
             }
