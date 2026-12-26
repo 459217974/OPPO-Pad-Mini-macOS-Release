@@ -2,9 +2,9 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // OPPO Pad Mini (OPD2515): password-bound account credentials for AppleKeyStore.
 //
-// aks-fv=1 (off by default) answers the credential selectors (74-78, 84, 85) used by opendirectoryd. A verified login
-// that names an AppleCredentialManager (ACM) context is recorded there, which is what password dialogs look at. That
-// needs acm_fastsim=1: without it ACM waits for a Secure Enclave that this device does not have.
+// Answers the credential selectors (74-78, 84, 85) used by opendirectoryd, unless the boot argument aks-fv=0 turns them
+// off. A verified login that names an AppleCredentialManager (ACM) context is recorded there, which is what password
+// dialogs look at. That needs acm_fastsim=1: without it ACM waits for a Secure Enclave that this device does not have.
 //
 // The device root is derived from the chip id, which is not secret: it ties a verifier to this tablet, and the password
 // is the only secret in it. Passwords are never logged, and every buffer that held one is wiped.
@@ -65,8 +65,10 @@ bool copyRoot(void *, uint8_t out[32]) {
 }
 
 bool available() {
+    unsigned fv = 0;
+    const bool given = PE_parse_boot_argn("aks-fv", &fv, sizeof(fv));
     uint8_t id[32];
-    return bootArgument("aks-fv") == 1 && bootArgument("acm_fastsim") == 1 && native_aks_device_id(id, sizeof(id));
+    return fvEnabled(given, fv, bootArgument("acm_fastsim")) && native_aks_device_id(id, sizeof(id));
 }
 
 bool randomBytes(void *, uint8_t *out, size_t n) {

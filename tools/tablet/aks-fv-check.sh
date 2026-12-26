@@ -15,7 +15,9 @@ umask 077
 
 TEST_USER=fvtest
 STATE=/private/var/root/opd-aks-fv-check
-WANT_BUILD=26C5035r
+# Interfaces checked against 26C5035r. 26C91 has the same opendirectoryd, PlistFile.bundle and sysadminctl as 26C62, and
+# the same AppleKeyStore framework code; 26C62 has the same libaks code as 26C5035r.
+WANT_BUILDS="26C5035r 26C91"
 DATA=/System/Volumes/Data
 UNLOCKD="/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd"
 UNLOCKD_LABEL=org.unixnu.opd-unlockd
@@ -161,14 +163,14 @@ check_others_unchanged() {
     local now
     now=$(others_snapshot)
     [ "$now" = "$(cat "$STATE/others")" ] ||
-        stop "其他账户的 AuthenticationAuthority 或自动登录账户与备份时不同。备份之后自己改过账户的话，重新运行 backup；否则去掉 aks-fv=1 重启。"
+        stop "其他账户的 AuthenticationAuthority 或自动登录账户与备份时不同。备份之后自己改过账户的话，重新运行 backup；否则加上 aks-fv=0 重启。"
     ok "其他账户的登录方式和自动登录账户与备份时相同"
 }
 
 check_system() {
     local build args data value
     build=$(sw_vers -buildVersion)
-    [ "$build" = "$WANT_BUILD" ] || stop "系统是 ${build}，接口按 $WANT_BUILD 核对过。"
+    case " $WANT_BUILDS " in *" $build "*) ;; *) stop "系统是 ${build}，接口只按 $WANT_BUILDS 核对过。" ;; esac
     args=$(sysctl -n kern.bootargs)
     is_one "$(boot_arg aks "$args")" || stop "启动参数没有 aks=1。"
     is_one "$(boot_arg acm_fastsim "$args")" || stop "启动参数没有 acm_fastsim=1。"
@@ -201,7 +203,7 @@ check_others_tagged() {
     for user in $(other_users); do
         text=$(authority "$user")
         [ -n "$text" ] || stop "读不到账户 $user 的 AuthenticationAuthority。"
-        could_gain_credential "$text" && stop "账户 $user 没有 ${TAG}，aks-fv=1 时它登录就可能取得凭据。"
+        could_gain_credential "$text" && stop "账户 $user 没有 ${TAG}，内核提供凭据时它登录就可能取得凭据。"
         count=$((count + 1))
     done
     [ "$count" -gt 0 ] || stop "没有找到主账户。"
@@ -211,7 +213,7 @@ check_others_tagged() {
 common() { check_system; check_unlockd; check_others_tagged; }
 
 need_backup()   { [ -f "$STATE/backup.ok" ] || stop "还没有备份，先运行 backup。"; check_others_unchanged; }
-need_provided() { provided || stop "kern.opd2515_aks_fv 不是 1。加上 aks-fv=1 重启后再来。"; ok "内核提供账户凭据"; }
+need_provided() { provided || stop "kern.opd2515_aks_fv 不是 1。去掉启动参数里的 aks-fv=0 重启后再来。"; ok "内核提供账户凭据"; }
 need_test_user() {
     local mark
     user_exists "$TEST_USER" || stop "没有账户 ${TEST_USER}，先运行 create。"
@@ -257,7 +259,7 @@ must_pass() {
 must_fail() {
     authenticate "$1" "$3"
     [ "$AUTH_RC" != 0 ] && [ "$AUTH_LOG" != success ] ||
-        stop "严重：$2 通过了（dscl 返回 ${AUTH_RC}，日志 ${AUTH_LOG}）。去掉 aks-fv=1 重启，不要继续使用。"
+        stop "严重：$2 通过了（dscl 返回 ${AUTH_RC}，日志 ${AUTH_LOG}）。加上 aks-fv=0 重启，不要继续使用。"
     [ "$3" != log ] || [ "$AUTH_LOG" != none ] || stop "$2 被拒绝，但日志里没有凭据校验的记录，不能确认凭据参与了核对。"
     ok "$2 被拒绝"
 }
@@ -318,7 +320,7 @@ run_preflight() {
     common
     read_volume_records
     say "  数据卷上的登录记录：$VOLUME_COUNT 条"
-    if provided; then say "  内核提供账户凭据。"; else say "  内核不提供账户凭据（没有 aks-fv=1，或内核不含这些接口）。"; fi
+    if provided; then say "  内核提供账户凭据。"; else say "  内核不提供账户凭据（启动参数有 aks-fv=0，或内核不含这些接口）。"; fi
 }
 
 plan_backup() { cat <<TEXT
@@ -446,14 +448,14 @@ plan_after_reboot() { echo "确认新建账户之后重启过，再做一次 ver
 run_after_reboot() { ready_for_passwords; need_reboot; check_passwords log; check_others_unchanged; }
 
 plan_rollback_check() { cat <<TEXT
-先去掉 aks-fv=1 重启。确认内核不提供凭据，opd-unlockd 在约 2 分钟内给 $TEST_USER 加上了 ${TAG}，
+先加上 aks-fv=0 重启。确认内核不提供凭据，opd-unlockd 在约 2 分钟内给 $TEST_USER 加上了 ${TAG}，
 它能用当前密码登录、错误密码被拒绝，其余账户不变。
 TEXT
 }
 run_rollback_check() {
     local n
     common; need_backup; need_test_user; need_reboot
-    provided && stop "内核仍然提供凭据。去掉 aks-fv=1 重启后再来。"
+    provided && stop "内核仍然提供凭据。加上 aks-fv=0 重启后再来。"
     ok "内核不提供账户凭据"
     for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
         has_tag "$(authority "$TEST_USER")" && break
@@ -467,7 +469,7 @@ run_rollback_check() {
 }
 
 plan_untag() { cat <<TEXT
-回退演练后重新加上 aks-fv=1 重启，再运行这一步：只去掉 $TEST_USER 的 ${TAG}，确认它的凭据重新生效。
+回退演练后去掉 aks-fv=0 重启，再运行这一步：只去掉 $TEST_USER 的 ${TAG}，确认它的凭据重新生效。
 TEXT
 }
 run_untag() {
@@ -514,7 +516,7 @@ run_delete() {
     verdict=$(delete_verdict "$(credential_state "$(authority "$TEST_USER")")" "$record" "$kernel" "$others")
     case $verdict in
         ok) ;;
-        kernel) stop "$TEST_USER 有凭据，而内核不提供这些接口。加上 aks-fv=1 重启后再来。" ;;
+        kernel) stop "$TEST_USER 有凭据，而内核不提供这些接口。去掉 aks-fv=0 重启后再来。" ;;
         tagged) stop "$TEST_USER 的凭据没有生效，但数据卷上可能有它的登录记录。带有标记时先运行 untag。" ;;
         last)   stop "$TEST_USER 是最后一个安全凭据账户，不能删除。保留它，可以运行 demote。" ;;
         *)      stop "不能判断能否删除。" ;;

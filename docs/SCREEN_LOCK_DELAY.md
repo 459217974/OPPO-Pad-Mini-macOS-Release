@@ -1,6 +1,6 @@
 # 锁屏与「显示器关闭后需要密码」
 
-> 状态：主机测试和单文件编译通过，没有在平板上运行过。需要新内核和新的 `opd-unlockd`；使用 PIN 或手势锁屏时还需要新的控制中心。不需要 `aks-fv=1`。
+> 状态：主机测试和单文件编译通过，没有在平板上运行过。需要新内核和新的 `opd-unlockd`；使用 PIN 或手势锁屏时还需要新的控制中心。与账户凭据（`aks-fv`）无关。
 
 系统设置和 `sysadminctl -screenLock` 用 AppleKeyStore 的 30 号接口保存这个时间，用 31 号接口读取。控制中心用 MobileKeyBag 的 `MKBDeviceGetGracePeriod` 读取（与 `sysadminctl -screenLock status` 相同，返回 `GracePeriod` 秒数，2147483647 是永不），决定电源键等关闭屏幕时要不要锁定。锁屏时 `loginwindow` 用 8 号和 32 号接口锁定，唤醒时用 9 号接口判断要不要密码。
 
