@@ -123,7 +123,99 @@ COMPANION_KITS = {
 }
 
 
+# Members of each kit and the code identifier of the signed ones, as OPDUpdaterEngine.kitFiles installs them.
+KIT_MEMBERS: dict[str, dict[str, str]] = {
+    "OPDTouchControl": {
+        "OPDTouchControl.app": "org.unixnu.OPDTouchControl",
+        "OPDTouchControl.app/Contents/Helpers/opd-updater": "opd-updater",
+    },
+    "OPDPenBridge": {"OPDPenBridge.app": "org.unixnu.opd-pen-bridge", "org.unixnu.opd-pen-bridge.plist": ""},
+    "OPDCamera": {"OPDCamera.systemextension": "org.unixnu.opd-camera", "org.unixnu.opd-camera.user.plist": ""},
+    "OPDUnlock": {
+        "OPDUnlockPlugin.bundle": "org.unixnu.OPDUnlockPlugin",
+        "opd-unlockd": "opd-unlockd",
+        "opd-unlock-ctl": "opd-unlock-ctl",
+        "opd-exit": "opd-exit",
+        "org.unixnu.opd-unlockd.plist": "",
+        "org.unixnu.opd-exit.plist": "",
+        "restore_authdb.sh": "",
+    },
+    "opd-hw-check": {"opd-hw-check": "opd-hw-check"},
+}
+EXPECTED_TEAM_ID = "MH8YJ23A45"
+
+
 CompanionSpec = tuple[str, str, str, Path]
+
+
+def verify_companion_kit(cid: str, tar_bytes: bytes, team_id: str) -> None:
+    """Refuse a kit that is incomplete or not signed by `team_id`: the updater on the tablet would reject it as well."""
+    with tempfile.TemporaryDirectory(prefix="opd-kit-check-") as td:
+        subprocess.run(["tar", "-xf", "-", "-C", td], input=tar_bytes, check=True)
+        for member, identifier in KIT_MEMBERS[cid].items():
+            path = Path(td) / member
+            if not path.exists() or path.is_symlink():
+                raise ValueError(f"Companion kit {cid} lacks {member}: run scripts/package_companions.sh")
+            if not identifier:
+                continue
+            requirement = (f'=identifier "{identifier}" and anchor apple generic and '
+                           f'certificate leaf[subject.OU] = "{team_id}"')
+            result = subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", "-R", requirement, str(path)],
+                capture_output=True, text=True, check=False,
+            )
+            if result.returncode != 0:
+                raise ValueError(f"Companion kit {cid}: {member} is not signed by team {team_id}. "
+                                 f"Run scripts/package_companions.sh with that team's certificate. {result.stderr.strip()}")
+
+
+def pack_companions(
+    companions: list[CompanionSpec], out_dir: Path, release: str, team_id: str, *,
+    repo_root: Path | None = None, commit: str | None = None,
+) -> list[dict[str, object]]:
+    """Write the companion assets. With `commit`, the standard kits come from that commit instead of the working tree."""
+    kits = {cid for cid, _, _, src in companions if cid in COMPANION_KITS and src.name == COMPANION_KITS[cid][0]}
+    if len(kits & {"OPDTouchControl", "OPDUnlock"}) == 1:
+        raise ValueError("OPDTouchControl and OPDUnlock talk to each other and must be released together")
+    entries: list[dict[str, object]] = []
+    for cid, bundle_id, install_path, src_arc in companions:
+        dst = out_dir / f"{cid}-{release}.tar.gz"
+        if cid in kits:
+            if commit:
+                assert repo_root is not None
+                packed = _read_commit_file(repo_root, commit, f"releases/companion/{src_arc.name}")
+                if not packed:
+                    raise ValueError(f"Missing committed companion: {src_arc.name}")
+            else:
+                packed = src_arc.read_bytes()
+            # The stock macOS tar may depend on an external zstd outside launchd's PATH.
+            raw = subprocess.check_output(["zstd", "-dc"], input=packed)
+            verify_companion_kit(cid, raw, team_id)
+            dst.write_bytes(gzip.compress(raw, mtime=0))
+        elif src_arc.is_dir():
+            with tarfile.open(dst, "w:gz") as tf:
+                tf.add(src_arc, arcname=src_arc.name)
+        elif src_arc.resolve() != dst.resolve():
+            shutil.copy2(src_arc, dst)
+        entries.append({
+            "id": cid,
+            "bundle_id": bundle_id,
+            "install_path": install_path,
+            "asset_name": dst.name,
+            "size": dst.stat().st_size,
+            "sha256": sha256_file(dst),
+            "team_id": team_id,
+        })
+    return entries
+
+
+def updater_version_for(companions: list[dict[str, object]], minimum: str, *, source_build: bool = False) -> str:
+    """Updaters before 2.1.0 install the first bundle of a kit only."""
+    if source_build or any(c["id"] in COMPANION_KITS and c["id"] != "OPDTouchControl" for c in companions):
+        version = tuple(int(x) for x in minimum.lstrip("v").split(".") if x)
+        if version < (2, 1, 0):
+            return "2.1.0"
+    return minimum
 
 
 def release_companions(repo: Path, specs: list[CompanionSpec]) -> list[CompanionSpec]:
@@ -286,7 +378,7 @@ def build_compliant_ota_release(
     companions: list[tuple[str, str, str, Path]],
     signing_key_path: Path,
     kernel_args: str = "",
-    team_id: str = "MH8YJ23A45",
+    team_id: str = EXPECTED_TEAM_ID,
 ) -> tuple[Path, Path, str]:
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -324,35 +416,9 @@ def build_compliant_ota_release(
 
     if source_commit:
         companions = release_companions(repo_root, companions)
-    companion_entries: list[dict[str, object]] = []
-    for cid, bundle_id, install_path, src_arc in companions:
-        is_kit = cid in COMPANION_KITS and src_arc.name == COMPANION_KITS[cid][0]
-        asset_name = f"{cid}-{release}.tar.gz"
-        dst = out_dir / asset_name
-        if src_arc.is_dir() and not is_kit:
-            with tarfile.open(dst, "w:gz") as tf:
-                tf.add(src_arc, arcname=src_arc.name)
-        elif is_kit:
-            # The stock macOS tar may depend on an external zstd outside launchd's PATH.
-            if source_commit:
-                packed = _read_commit_file(repo_root, source_commit, f"releases/companion/{src_arc.name}")
-                if not packed:
-                    raise ValueError(f"Missing committed companion: {src_arc.name}")
-            else:
-                packed = src_arc.read_bytes()
-            raw = subprocess.check_output(["zstd", "-dc"], input=packed)
-            dst.write_bytes(gzip.compress(raw, mtime=0))
-        elif src_arc.resolve() != dst.resolve():
-            shutil.copy2(src_arc, dst)
-        companion_entries.append({
-            "id": cid,
-            "bundle_id": bundle_id,
-            "install_path": install_path,
-            "asset_name": asset_name,
-            "size": dst.stat().st_size,
-            "sha256": sha256_file(dst),
-            "team_id": team_id,
-        })
+    companion_entries = pack_companions(
+        companions, out_dir, release, team_id, repo_root=repo_root, commit=source_commit,
+    )
 
     source_build_obj = None
     if mode == "source-build":
@@ -375,10 +441,7 @@ def build_compliant_ota_release(
             ],
         }
 
-    if mode == "source-build" or any(c["id"] in COMPANION_KITS and c["id"] != "OPDTouchControl" for c in companion_entries):
-        version = tuple(int(x) for x in min_updater_version.lstrip("v").split(".") if x)
-        if version < (2, 1, 0):
-            min_updater_version = "2.1.0"
+    min_updater_version = updater_version_for(companion_entries, min_updater_version, source_build=mode == "source-build")
     manifest: dict[str, object] = {
         "schema_version": 2,
         "ota_mode": "source_build" if mode == "source-build" else "oss_only",
@@ -430,7 +493,7 @@ def build_ota_release(
     companions: list[tuple[str, str, str, Path]],
     signing_key_path: Path,
     pack_opdpkg: bool,
-    team_id: str = "MH8YJ23A45",
+    team_id: str = EXPECTED_TEAM_ID,
 ) -> tuple[Path, Path, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)
@@ -490,25 +553,9 @@ def build_ota_release(
                 "required": False,
             })
 
-        companion_entries = []
-        for cid, bundle_id, install_path, src_arc in companions:
-            asset_name = f"{cid}-{release}.tar.gz"
-            dst = out_dir / asset_name
-            if src_arc.is_dir():
-                with tarfile.open(dst, "w:gz") as tf:
-                    tf.add(src_arc, arcname=src_arc.name)
-            else:
-                shutil.copy2(src_arc, dst)
-            created_assets.append(dst)
-            companion_entries.append({
-                "id": cid,
-                "bundle_id": bundle_id,
-                "install_path": install_path,
-                "asset_name": asset_name,
-                "size": dst.stat().st_size,
-                "sha256": sha256_file(dst),
-                "team_id": team_id,
-            })
+        companion_entries = pack_companions(companions, out_dir, release, team_id)
+        created_assets.extend(out_dir / str(entry["asset_name"]) for entry in companion_entries)
+        min_updater_version = updater_version_for(companion_entries, min_updater_version)
 
         effective_root_content_sha256 = required_root_content_sha256
         if effective_root_content_sha256 is None:
@@ -631,7 +678,8 @@ def main() -> int:
             (repo_root / "releases" / archive_rel).resolve(): kit
             for kit, archive_rel, _ in comp_fresh.KIT_SPECS
         }
-        for _, _, _, src_arc in comp_specs:
+        effective_specs = release_companions(repo_root, comp_specs) if mode == "source-build" else comp_specs
+        for _, _, _, src_arc in effective_specs:
             resolved_arc = src_arc.resolve()
             if resolved_arc in archive_to_kit:
                 referenced_kits.add(archive_to_kit[resolved_arc])

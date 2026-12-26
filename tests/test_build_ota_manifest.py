@@ -4,6 +4,7 @@
 """Host-only tests for compliant source-build OTA release snapshots."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -38,16 +39,27 @@ class SourceArchiveTests(unittest.TestCase):
         self.write("board/opd2515/board.toml", "committed board\n")
         self.write("scripts/deleted.py", "# committed script\n")
         self.write("releases/efi/LICENSE", "committed EFI license\n")
-        for name in ("OPDTouchControl.app", "OPDCamera-kit", "OPDUnlock-kit", "OPDPenBridge-kit", "opd-hw-check"):
-            kit = f"releases/companion/{name}.tar.zst"
-            target = self.repo / kit
-            target.parent.mkdir(exist_ok=True)
-            target.write_bytes((ROOT / kit).read_bytes())
+        (self.repo / "releases/companion").mkdir()
+        for cid, (name, _, _) in bom.COMPANION_KITS.items():
+            (self.repo / "releases/companion" / name).write_bytes(self.kit(bom.KIT_MEMBERS[cid]))
         self.write("releases/excluded.txt", "excluded\n")
         self.write("assets/screenshots/excluded.txt", "excluded\n")
         self.git("add", ".")
         self.git("commit", "-qm", "Synthetic source tree")
         self.revision = self.git("rev-parse", "HEAD").strip()
+
+    @staticmethod
+    def kit(members) -> bytes:
+        """A kit with these members; nothing in it is signed."""
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w") as tf:
+            for member in members:
+                item = tarfile.TarInfo(member)
+                if Path(member).suffix in (".app", ".bundle", ".systemextension"):
+                    item.type = tarfile.DIRTYPE
+                    item.mode = 0o755
+                tf.addfile(item)
+        return subprocess.check_output(["zstd", "-c"], input=raw.getvalue())
 
     def git(self, *args: str) -> str:
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
@@ -90,7 +102,8 @@ class SourceArchiveTests(unittest.TestCase):
         key.write_bytes(b"t" * 32)
         self.write("releases/companion/OPDUnlock-kit.tar.zst", "dirty")
         out = self.root / "release"
-        with patch.object(bom, "ed25519_sign_and_pubkey", return_value=(b"s" * 64, b"p" * 32)) as sign:
+        with (patch.object(bom, "verify_companion_kit") as verify,
+              patch.object(bom, "ed25519_sign_and_pubkey", return_value=(b"s" * 64, b"p" * 32)) as sign):
             manifest_path, _, _ = bom.build_compliant_ota_release(
                 mode="source-build", repo_root=self.repo, out_dir=out,
                 release="v1.2.3", channel="stable", git_sha=self.revision[:8],
@@ -103,6 +116,8 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual({item["id"] for item in manifest["companions"]},
                          {"OPDTouchControl", "OPDCamera", "OPDUnlock", "OPDPenBridge", "opd-hw-check"})
         self.assertEqual(manifest["min_updater_version"], "2.1.0")
+        self.assertEqual({(call.args[0], call.args[2]) for call in verify.call_args_list},
+                         {(cid, "MH8YJ23A45") for cid in bom.COMPANION_KITS})
         for item in manifest["companions"]:
             kit = out / item["asset_name"]
             self.assertEqual(bom.sha256_file(kit), item["sha256"])
@@ -120,6 +135,41 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(source["source_tarball_size"], archive.stat().st_size)
         self.assertEqual(source["source_tarball_sha256"], bom.sha256_file(archive))
         self.assertEqual(sign.call_args.args[0], manifest_path.read_bytes())
+
+    def test_team_is_the_one_the_updater_accepts(self) -> None:
+        core = (ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift").read_text(encoding="utf-8")
+        self.assertIn(f'expectedTeamID = "{bom.EXPECTED_TEAM_ID}"', core)
+
+    def test_control_center_and_unlock_service_are_released_together(self) -> None:
+        kits = {spec[0]: spec for spec in bom.release_companions(self.repo, [])}
+        with patch.object(bom, "verify_companion_kit"):
+            for alone in ("OPDTouchControl", "OPDUnlock"):
+                with self.assertRaisesRegex(ValueError, "released together"):
+                    bom.pack_companions([kits[alone]], self.root, "v1", "MH8YJ23A45")
+            both = bom.pack_companions([kits["OPDTouchControl"], kits["OPDUnlock"]], self.root, "v1", "MH8YJ23A45")
+        self.assertEqual(bom.updater_version_for(both, "1.0.0"), "2.1.0")
+        self.assertEqual(bom.updater_version_for(both, "2.2.0"), "2.2.0")
+        self.assertEqual(bom.updater_version_for(both[:1], "1.0.0"), "1.0.0")
+
+    def test_incomplete_and_foreign_kits_are_refused(self) -> None:
+        def raw(members) -> bytes:
+            return subprocess.check_output(["zstd", "-dc"], input=self.kit(members))
+
+        members = list(bom.KIT_MEMBERS["OPDUnlock"])
+        members.remove("opd-exit")
+        with patch.object(bom.subprocess, "run", side_effect=self.run_without_codesign):
+            bom.verify_companion_kit("OPDUnlock", raw(bom.KIT_MEMBERS["OPDUnlock"]), "MH8YJ23A45")
+            with self.assertRaisesRegex(ValueError, "lacks opd-exit"):
+                bom.verify_companion_kit("OPDUnlock", raw(members), "MH8YJ23A45")
+        if sys.platform == "darwin":
+            with self.assertRaisesRegex(ValueError, "not signed by team MH8YJ23A45"):
+                bom.verify_companion_kit("opd-hw-check", raw(["opd-hw-check"]), "MH8YJ23A45")
+
+    @staticmethod
+    def run_without_codesign(cmd, *args, _run=subprocess.run, **kwargs):
+        if cmd[0] == "codesign":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return _run(cmd, *args, **kwargs)
 
     def test_relative_output_uses_caller_directory(self) -> None:
         caller = self.root / "caller"
