@@ -45,15 +45,19 @@
 
 输入登录密码时，`loginwindow` 先用 OpenDirectory 核对。通过后它依次解锁登录钥匙串、把密码交给 9 号接口，等两者都返回才撤掉锁屏，但不看 9 号接口的结果。输入 PIN 或手势时，`opd-unlockd` 核对 PIN 并交出登录密码，系统登录流程核对密码后切换回桌面，同样不看 9 号接口的结果。
 
-9 号接口在内核里核对密码，做法与 OpenDirectory 相同：找到 `/private/var/db/dslocal/nodes/Default/users` 下 `uid` 是这个账户的记录，取 `ShadowHashData` 里 `SALTED-SHA512-PBKDF2` 的盐和轮数，算 PBKDF2-HMAC-SHA512，128 字节全部相同才算正确，正确才把内核里的状态改成未锁定。不需要 `opd-unlockd`。
+9 号接口在内核里核对密码，做法与 OpenDirectory 相同：取 `ShadowHashData` 里 `SALTED-SHA512-PBKDF2` 的盐和轮数，算 PBKDF2-HMAC-SHA512，128 字节全部相同才算正确，正确才把内核里的状态改成未锁定。不需要 `opd-unlockd`。
 
-- 只读属于 root、别人不能写的普通文件，每份最多 1 MiB；以下划线开头的服务账户不读。一次只核对一个密码，在调用者的线程上算，主机测试里约 0.15 秒（10 万轮）。
-- 账户没有记录、有不止一份记录、记录里没有可用的哈希时，才把密码交给 `opd-unlockd` 用 OpenDirectory 核对。`opd-unlockd` 没有运行时立即返回失败；在运行却没有答复时（例如 OpenDirectory 卡住），一次解锁最多等 2 秒取走、8 秒答复，前面还有保存设置的请求时另外最多等 8 秒，超时一次后后面的请求立即失败，直到 `opd-unlockd` 重新来取请求。这些情况下正确的密码仍能打开桌面，只是内核里还是已锁定，下一次显示器关闭后会再要一次密码。
+- 只核对要解锁的那个会话的账户。账户由钥匙包句柄决定：`loginwindow` 经 `MKBUnlockDevice` 调用，`MobileKeyBag` 在选项里带用户 ID 时传 -uid，否则传 -3（本机 macOS 27.3 的 `MKBUnlockDeviceForACMRef` 反汇编）；-3 指调用者自己的会话，`loginwindow` 以登录用户的身份运行，所以就是这个用户。非 root 调用者只能指定自己的 uid。
+- 账户的短名取自 IORegistry 根上 `IOConsoleUsers` 里这个 uid 的会话（`kCGSSessionUserNameKey`，只有 root 和带 IOResources 设置权限的系统进程能写，由登录流程写入），内核只读 `/private/var/db/dslocal/nodes/Default/users/<短名>.plist` 这一份，记录里的 `uid` 必须等于这个 uid。别的账户的记录不读，密码也不拿去和别的账户比。
+- `authentication_authority` 含 `;DisabledUser;` 的账户（已停用）一律按密码错误处理：返回值和密码错相同，计入失败次数，不计算哈希。不含 `;ShadowHash;` 的记录不由内核核对（OpenDirectory 也不按 `ShadowHashData` 核对它）。
+- 不看 pwpolicy 的锁定和过期（`accountPolicyData`、`passwordpolicy`）。真 Mac 上 9 号解锁由 SEP 按用户的密钥包核对，同样不看 OpenDirectory 的策略；这里由内核自己的失败计数和等待时间限制猜测，见「安全边界」。
+- 只读属于 root、别人不能写的普通文件，最多 1 MiB。一次只核对一个密码，在调用者的线程上算，主机测试里约 0.15 秒（10 万轮）。轮数超过 100 万的记录按不可用处理，所以一份坏记录最多让调用者等主机上约 1.5 秒；OpenDirectory 按 CommonCrypto 约 100 毫秒定轮数，正常记录是几万轮。
+- 这个 uid 没有图形会话、有不止一个会话、短名不是合法的文件名、记录读不出或没有可用的哈希时，才把密码交给 `opd-unlockd` 用 OpenDirectory 核对。`opd-unlockd` 没有运行时立即返回失败；在运行却没有答复时（例如 OpenDirectory 卡住），一次解锁最多等 2 秒取走、8 秒答复，前面还有保存设置的请求时另外最多等 8 秒，超时一次后后面的请求立即失败，直到 `opd-unlockd` 重新来取请求。这些情况下正确的密码仍能打开桌面，只是内核里还是已锁定，下一次显示器关闭后会再要一次密码。
 - PIN 界面需要 `opd-unlockd`。它没有运行时，点「使用系统密码」输入登录密码。
 
 ## 状态变化通知
 
-7、17、35 号接口报告的状态每次变化，AppleKeyStore 都向登记了兴趣的客户发消息 `0xe3ffd00d`，参数是句柄 -3，与真 Mac 的 AppleSEPKeyStore 相同。`libaks` 的 `AKSEventsRegister` 和 `aks_register_for_notifications` 收到后用这个句柄重新读状态；-3 指每个收听者自己的会话。26C91 上登记的有 `secd`（数据保护钥匙串和 iCloud 钥匙串同步）、`dasd`（后台任务调度）、`appleaccountd`、`applekeystored`。
+7、17、35 号接口报告的状态每次变化，AppleKeyStore 都向登记了兴趣的客户发消息 `0xe3ffd00d`，参数值是句柄 -3，这个值与一加的实现相同；一加把 -3 放在 4 字节的参数缓冲区里传，这里直接按值传，`libaks` 读到的都是 -3。`libaks` 的 `AKSEventsRegister` 和 `aks_register_for_notifications` 收到后用这个句柄重新读状态；-3 指每个收听者自己的会话。26C91 上登记的有 `secd`（数据保护钥匙串和 iCloud 钥匙串同步）、`dasd`（后台任务调度）、`appleaccountd`、`applekeystored`。
 
 - 锁定、解锁、等待锁定开始或取消时立即发。等待锁定到时由定时器发；定时器在睡眠时停走，唤醒后的第一次查询或解锁也会结算并发出。
 - 只在 `aks-lock=2` 时发，因为只有这时 7、17、35 报告的状态会变；切换到 2 或从 2 切走时各发一次。
@@ -77,8 +81,8 @@
 
 | 组件 | 锁屏时 | 解锁后 |
 |---|---|---|
-| 登录钥匙串（`securityd`，文件钥匙串；邮件、微信、浏览器密码等用它） | 不看 AppleKeyStore 的锁定状态，照常可读，平板上已验证 | 不变 |
-| 数据保护钥匙串（`secd`） | 读到已锁定。10、11 号接口不看锁定状态；解不开的只会是 `secd` 自己按访问级别拒绝的条目（推断，与真 Mac 锁屏时一致） | 收到通知后恢复 |
+| 登录钥匙串（`securityd`，文件钥匙串；邮件、微信、Chrome 等用登录钥匙串的程序） | 不看 AppleKeyStore 的锁定状态，照常可读，平板上已验证 | 不变 |
+| 数据保护钥匙串（`secd`；Safari 和「密码」App 的密码也在这里，开了 iCloud 钥匙串时同步） | 读到已锁定。10、11 号接口不看锁定状态；解不开的只会是 `secd` 自己按访问级别拒绝的条目（推断，与真 Mac 锁屏时一致） | 收到通知后恢复 |
 | iCloud 钥匙串同步（`secd` 的 CKKS） | 暂停 | 收到通知后继续 |
 | 后台任务（`dasd`） | 要求设备已解锁的任务推迟，与真 Mac 相同 | 收到通知后排期 |
 | Apple 账户（`appleaccountd`）、`sharingd`、`searchpartyd`、HomeKit、CoreCDP | 需要时查询 7、17、35，看到已锁定 | 查询到未锁定 |
@@ -111,7 +115,7 @@
 
 ## 安全边界
 
-- 解锁密码由内核按账户的本地记录核对，保存设置的密码由 `opd-unlockd` 用 OpenDirectory 核对。真机 Mac 的内核两者都不核对，交给 SEP；SEP 按当前用户的密钥包核对是推断。内核不保存密码，也不保存记录和哈希的副本，用过的缓冲区清零。
+- 解锁密码由内核按要解锁的会话所属账户的本地记录核对，保存设置的密码由 `opd-unlockd` 用 OpenDirectory 核对。真机 Mac 的内核两者都不核对，交给 SEP；SEP 按当前用户的密钥包核对是推断。内核不保存密码，也不保存记录和哈希的副本，用过的缓冲区清零。
 - 8、9、32 只接受 root 和带 `com.apple.keystore.device` 权限的程序，`loginwindow`、`applekeystored`、`keybagd` 和 `sharingd` 带有这个权限。非 root 程序只能操作自己的账户。
 - root 账户自己的图形会话不记录锁定状态，显示器关闭后总是需要密码，与设置无关。
 - 真机 Mac 还会告诉 SEP 调用者有没有 `com.apple.keystore.config.set` 权限。`loginwindow` 有这个权限，给访客账户和设置助理账户设成「永不」时不带密码。这里不承认这个权限，没有密码一律拒绝，所以这两类账户保持立即需要密码。

@@ -7,7 +7,7 @@
 //   9  aks_unlock_device             scalars: handle, address and length of a secret, 1 if the secret is an ACM handle.
 //      Without a secret it succeeds only while the session is not locked, and never for a handle without a session.
 //      loginwindow asks this when the display comes back: success means that no password is needed. With a secret the
-//      kernel checks the password against the account's local record (Opd2515ShadowHash.h).
+//      kernel checks the password against the local record of the handle's account alone (Opd2515ShadowRecord.cpp).
 //   12 aks_unlock_bag                scalars: bag, address, length, flags, options. The bag comes from selector 2 or 6,
 //      which are not supported here, so there is no bag to unlock.
 //
@@ -59,7 +59,6 @@ inline bool mayUse(uint32_t uid, uint32_t caller) { return !uid || !caller || ca
 // Sessions are unlocked after a restart: getting to one takes a password, or automatic login. The caller serializes all
 // calls. Times are milliseconds of a clock that also counts sleep.
 struct LockTable {
-
     static constexpr size_t kSlots = 32;
     struct Slot {
         uint32_t uid;    // 0: free

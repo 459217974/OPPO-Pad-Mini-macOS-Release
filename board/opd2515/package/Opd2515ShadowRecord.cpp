@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // Portions adapted from onepluspad-2pro-macos (drivers/common/platform/KeyStoreStandIn.cpp, BSD-2-Clause-Patent),
-// Copyright (c) 2026 yzddMr6 and contributors: reading the local records in the kernel's context.
+// Copyright (c) 2026 yzddMr6 and contributors: reading the local record in the kernel's context.
 //
-// OPPO Pad Mini (OPD2515): a login password checked in the kernel against the account's local record, as OpenDirectory
-// checks it. The records are read on the caller's thread, in the kernel's context: only root-owned regular files that
-// nobody else can write, at most kMaxRecordBytes each. Failures log the uid and the reason, never the password or its
-// length. Every buffer that held the record or the hash is wiped.
+// OPPO Pad Mini (OPD2515): a login password checked in the kernel against the local record of the account whose session
+// is to be unlocked, as OpenDirectory checks it. That account is the uid of the keybag handle (Opd2515KeyStoreLock.h:
+// handleUid). Its short name comes from the console session of that uid in IOConsoleUsers, which only root or a task
+// entitled to set properties of IOResources can set, and only users/<name>.plist is read: no other account's record is
+// read or tried. The record is read on the caller's thread, in the kernel's context: a root-owned regular file that
+// nobody else can write, at most kMaxRecordBytes. Failures log the uid and the reason, never the password or its length.
+// Every buffer that held the record or the hash is wiped.
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <stddef.h>
-#include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -20,12 +27,14 @@ using namespace opd2515_shadow;
 
 namespace {
 
-constexpr char kUsersDirectory[] = "/private/var/db/dslocal/nodes/Default/users";
-constexpr size_t kDirectoryChunk = 8192;
+constexpr char kUsersDirectory[] = "/private/var/db/dslocal/nodes/Default/users/";
+constexpr char kSuffix[] = ".plist";
+// IOKitKeysPrivate.h: kIOConsoleUsersKey, kIOConsoleSessionUIDKey, kIOConsoleSessionUserNameKey.
+constexpr char kConsoleUsers[] = "IOConsoleUsers", kSessionUid[] = "kCGSSessionUserIDKey",
+               kSessionName[] = "kCGSSessionUserNameKey";
 
-struct SearchWork {
-    char entries[kDirectoryChunk];
-    char path[sizeof(kUsersDirectory) + 1 + 256];
+struct RecordWork {
+    char path[sizeof(kUsersDirectory) - 1 + kMaxRecordName + sizeof(kSuffix)];
     ShadowHash hash;
 };
 
@@ -66,75 +75,60 @@ uint8_t *readRootFile(const char *path, size_t &length) {
     return buffer;
 }
 
-// work.path holds the record's path.
-void addRecord(SearchWork &work, RecordSearch &search) {
+// The path of the record of the one console session of `uid`. False when the uid has no such session, more than one, or
+// a name that is not a record's.
+__attribute__((noinline)) bool sessionRecordPath(uint32_t uid, char *path) {
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    OSObject *value = root ? root->copyProperty(kConsoleUsers) : nullptr;
+    const OSArray *users = OSDynamicCast(OSArray, value);
+    const OSString *found = nullptr;
+    unsigned sessions = 0;
+    for (unsigned i = 0; users && i < users->getCount(); ++i) {
+        const OSDictionary *user = OSDynamicCast(OSDictionary, users->getObject(i));
+        const OSNumber *id = user ? OSDynamicCast(OSNumber, user->getObject(kSessionUid)) : nullptr;
+        if (!id || id->unsigned32BitValue() != uid) continue;
+        ++sessions;
+        found = OSDynamicCast(OSString, user->getObject(kSessionName));
+    }
+    const bool ok = sessions == 1 && found && recordName(found->getCStringNoCopy(), found->getLength());
+    if (ok) {
+        const size_t at = sizeof(kUsersDirectory) - 1, length = found->getLength();
+        __builtin_memcpy(path, kUsersDirectory, at);
+        __builtin_memcpy(path + at, found->getCStringNoCopy(), length);
+        __builtin_memcpy(path + at + length, kSuffix, sizeof(kSuffix));
+    }
+    OSSafeReleaseNULL(value);
+    return ok;
+}
+
+__attribute__((noinline)) RecordKind sessionRecord(uint32_t uid, RecordWork &work) {
+    if (!sessionRecordPath(uid, work.path)) return kOtherRecord;
     size_t length = 0;
     uint8_t *bytes = readRootFile(work.path, length);
-    if (!bytes) return;
-    search.add(bytes, length, work.hash);
+    if (!bytes) return kOtherRecord;
+    const RecordKind kind = readRecord(bytes, length, uid, work.hash);
     wipe(bytes, length);
     IOFreeData(bytes, length);
-}
-
-// Goes through one chunk of directory entries. False when an entry does not fit.
-bool addEntries(SearchWork &work, size_t got, RecordSearch &search) {
-    constexpr size_t kNameAt = offsetof(struct dirent, d_name);
-    for (size_t at = 0; at < got;) {
-        const struct dirent *entry = reinterpret_cast<const struct dirent *>(work.entries + at);
-        if (got - at <= kNameAt || entry->d_reclen <= kNameAt || entry->d_reclen > got - at) return false;
-        const size_t reclen = entry->d_reclen, room = reclen - kNameAt;
-        const size_t nameLength = strnlen(entry->d_name, room);
-        if (nameLength >= room || nameLength > 255) return false;
-        if (RecordSearch::candidate(entry->d_name, nameLength)) {
-            __builtin_memcpy(work.path + sizeof(kUsersDirectory), entry->d_name, nameLength + 1);
-            addRecord(work, search);
-        }
-        at += reclen;
-    }
-    return true;
-}
-
-// False when the directory could not be read to its end.
-bool searchRecords(SearchWork &work, RecordSearch &search) {
-    vfs_context_t ctx = vfs_context_kernel();
-    vnode_t dir = NULLVP;
-    if (vnode_open(kUsersDirectory, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &dir, ctx)) return false;
-    bool ok = vnode_isdir(dir);
-    off_t offset = 0;
-    for (int eof = 0; ok && !eof;) {
-        uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
-        int count = 0;
-        ok = uio && !uio_addiov(uio, CAST_USER_ADDR_T(work.entries), kDirectoryChunk) &&
-             !VNOP_READDIR(dir, uio, 0, &eof, &count, ctx);
-        const size_t got = ok ? kDirectoryChunk - static_cast<size_t>(uio_resid(uio)) : 0;
-        ok = ok && (got || eof) && (eof || uio_offset(uio) != offset);
-        if (uio) {
-            offset = uio_offset(uio);
-            uio_free(uio);
-        }
-        ok = ok && addEntries(work, got, search);
-    }
-    vnode_close(dir, FREAD, ctx);
-    return ok;
+    return kind;
 }
 
 } // namespace
 
 extern "C" int32_t opd2515_shadow_check(uint32_t uid, const uint8_t *password, size_t length) {
     if (!uid || !password || !length) return kShadowMissing;
-    SearchWork *work = static_cast<SearchWork *>(IOMallocData(sizeof(SearchWork)));
+    RecordWork *work = static_cast<RecordWork *>(IOMallocData(sizeof(RecordWork)));
     if (!work) return kShadowMissing;
     bzero(work, sizeof(*work));
-    __builtin_memcpy(work->path, kUsersDirectory, sizeof(kUsersDirectory) - 1);
-    work->path[sizeof(kUsersDirectory) - 1] = '/';
-    RecordSearch search(uid);
-    const bool read = searchRecords(*work, search);
+    const RecordKind kind = sessionRecord(uid, *work);
     int32_t verdict = kShadowMissing;
-    if (read && search.found()) {
+    if (kind == kRecordWithHash) {
         verdict = shadowMatches(password, length, work->hash) ? kShadowMatch : kShadowWrong;
+    } else if (kind == kRecordDisabled) {
+        verdict = kShadowWrong;
+        IOLog("OPD2515-LOCK: uid %u is a disabled account\n", uid);
     } else {
-        IOLog("OPD2515-LOCK: uid %u has no password hash the kernel can check (directory %s, %u records)\n", uid,
-              read ? "read" : "unreadable", search.matches);
+        IOLog("OPD2515-LOCK: uid %u has no password hash the kernel can check (%s)\n", uid,
+              kind == kOtherRecord ? "no console session with a readable record" : "record without a usable hash");
     }
     wipe(work, sizeof(*work));
     IOFreeData(work, sizeof(*work));

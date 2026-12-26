@@ -35,7 +35,7 @@ AppleKeyStore 默认用软件实现这套凭据，和真 Mac 一样不需要额�
 
 85 的回答是 DER `SET`。`libaks` 要求 `kid`、`id`、`sr` 是 `OCTET STRING`，令牌的 `kt` 等于 1，否则不接受这份状态。`opendirectoryd` 校验密码前先读令牌的状态。
 
-- 调用者要有 `com.apple.keystore.filevault` 权限，不看是不是 root，和真 Mac 的 AppleSEPKeyStore 一样。26C91 上带这个权限的有 `opendirectoryd`、`authd`、`authorizationhost`、`coreauthd`、`storagekitd`、`keybagd`、`applekeystored`、`syspolicyd`、`fdesetup`，以及以登录用户身份为 LocalAuthentication 画密码框的 `coreautha`（系统设置、「密码」App 和其他要求验证机主的 App 的密码框）。`coreautha` 先读 85 号的令牌状态再用 75 号核对，凭据才会进入弹窗的授权上下文。没有权限的 root 进程（例如 `sysadminctl`，它经 `opendirectoryd` 调用）不能直接调用。
+- 调用者要有 `com.apple.keystore.filevault` 权限，不看是不是 root，和真 Mac 的 AppleSEPKeyStore 一样。26C91 上带这个权限的有 `opendirectoryd`、`authd`、`authorizationhost`、`coreauthd`、`storagekitd`、`keybagd`、`applekeystored`、`syspolicyd`、`fdesetup`，以及以登录用户身份为 LocalAuthentication 画密码框的 `coreautha`（系统设置、「密码」App 和其他要求验证机主的 App 的密码框）。`coreautha` 先读 85 号的令牌状态再用 75 号核对，凭据才会进入弹窗的授权上下文（未上机验证）。没有权限的 root 进程（例如 `sysadminctl`，它经 `opendirectoryd` 调用）不能直接调用。
 - 空密码、含 NUL 的密码、超过 1024 字节的密码、格式或长度不符的请求一律拒绝。
 - 密码不写日志，用过的缓冲区会清零。
 - 每个账户前 9 次输错没有等待。第 10 次起依次等待 30 秒、1 分钟、5 分钟，之后每次 15 分钟。等待期间不校验任何密码，输对也会被拒绝。计数只在内存里，密码正确或重启后清零，不会永久锁定账户。

@@ -9,8 +9,14 @@
 // indexed by secret data, no FP/NEON, and every frame below the 512-byte driver budget.
 //
 // The record is /private/var/db/dslocal/nodes/Default/users/<name>.plist, a binary property list whose values are
-// arrays: "uid" holds the uid as a decimal string, "ShadowHashData" one data object, itself a binary property list:
+// arrays: "uid" holds the uid as a decimal string, "authentication_authority" strings such as ";ShadowHash;HASHLIST:<...>"
+// and ";DisabledUser;", "ShadowHashData" one data object, itself a binary property list:
 //   { "SALTED-SHA512-PBKDF2" = { entropy = <128 bytes>; salt = <32 bytes>; iterations = <integer>; }; ... }
+//
+// A record without ";ShadowHash;" in authentication_authority is not checked here (OpenDirectory would not check its
+// ShadowHashData either). A record with ";DisabledUser;" never matches. Password policies (lockout after failures,
+// expiry) are not read: the Secure Enclave of a Mac checks an unlock against the user's keybag without them, and the
+// kernel's own count of failures and delays applies instead.
 #pragma once
 
 #include <stddef.h>
@@ -25,16 +31,18 @@ using opd2515_sec::wipe;
 // Results of opd2515_shadow_check.
 enum Verdict : int32_t {
     kShadowMatch = 0,
-    kShadowWrong = 1,
-    kShadowMissing = 2,  // no single readable local record of the uid with a SALTED-SHA512-PBKDF2 entry
+    kShadowWrong = 1,    // also every password of a disabled account
+    kShadowMissing = 2,  // no readable local record of the session's account with a usable SALTED-SHA512-PBKDF2 entry
 };
 
 constexpr size_t kMaxRecordBytes = 1u << 20;  // a record with its picture: tens of KiB
 constexpr size_t kMaxShadowBytes = 4096;      // SALTED-SHA512-PBKDF2 and SRP-RFC5054-4096-SHA512-PBKDF2: under 1 KiB
 constexpr size_t kEntropyBytes = 128, kSaltBytes = 32;  // what shadowhash_helpers_verify passes to CCKeyDerivationPBKDF
-// OpenDirectory calibrates the count to about 100 ms of CommonCrypto. Ten million bounds how long a damaged record holds
-// the caller.
-constexpr int64_t kMinIterations = 1, kMaxIterations = 10000000;
+// OpenDirectory calibrates the count to about 100 ms of CommonCrypto, tens of thousands of rounds. A count above a
+// million makes the record unusable here (it goes to opd-unlockd), so that a damaged record holds the caller for at most
+// about 1.5 s of the host's time.
+constexpr int64_t kMinIterations = 1, kMaxIterations = 1000000;
+constexpr size_t kMaxRecordName = 255 - 6;  // "<name>.plist" within a file name
 
 struct ShadowHash {
     uint8_t entropy[kEntropyBytes];
@@ -334,6 +342,23 @@ public:
         return true;
     }
 
+    // The elements of an array: element(body, i) for i < count.
+    bool array(uint64_t ref, uint64_t &count, size_t &body) const { return typed(ref, 0xa, refSize_, count, body); }
+    uint64_t element(size_t body, uint64_t i) const { return refAt(body + i * refSize_); }
+
+    // An ASCII or UTF-16 string: `wide` units of two big-endian bytes.
+    bool text(uint64_t ref, const uint8_t *&units, size_t &length, bool &wide) const {
+        uint8_t type = 0;
+        uint64_t count = 0;
+        size_t body = 0;
+        if (!object(ref, type, count, body) || (type != 0x5 && type != 0x6) || !fits(body, count, type == 0x5 ? 1 : 2))
+            return false;
+        units = bytes_ + body;
+        length = static_cast<size_t>(count);
+        wide = type == 0x6;
+        return true;
+    }
+
     bool data(uint64_t ref, const uint8_t *&bytes, size_t &length) const {
         uint64_t count = 0;
         size_t body = 0;
@@ -401,41 +426,75 @@ inline bool recordShadowHash(const PropertyList &record, ShadowHash &hash) {
     return true;
 }
 
-enum RecordKind { kOtherRecord, kRecordWithHash, kRecordWithoutHash };
+// Where `needle` (ASCII) occurs in a string of PropertyList::text: at its start only, or anywhere.
+inline bool textHas(const uint8_t *units, size_t length, bool wide, const char *needle, bool atStart) {
+    size_t n = 0;
+    while (needle[n]) ++n;
+    for (size_t from = 0; n <= length && from <= length - n; ++from) {
+        size_t i = 0;
+        while (i < n && (wide ? units[2 * (from + i)] == 0 && units[2 * (from + i) + 1] == uint8_t(needle[i])
+                              : units[from + i] == uint8_t(needle[i])))
+            ++i;
+        if (i == n) return true;
+        if (atStart) return false;
+    }
+    return false;
+}
 
-// Whether `bytes` is the record of `uid`, and its hash if it is.
+struct Authority {
+    bool shadowHash = false;  // ";ShadowHash;..."
+    bool disabled = false;    // ";DisabledUser;"
+};
+
+inline bool recordAuthority(const PropertyList &record, Authority &out) {
+    uint64_t array = 0, count = 0;
+    size_t body = 0;
+    if (!record.lookup(record.top(), "authentication_authority", array) || !record.array(array, count, body))
+        return false;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint8_t *units = nullptr;
+        size_t length = 0;
+        bool wide = false;
+        if (!record.text(record.element(body, i), units, length, wide)) return false;
+        out.shadowHash = out.shadowHash || textHas(units, length, wide, ";ShadowHash;", true);
+        out.disabled = out.disabled || textHas(units, length, wide, ";DisabledUser;", false);
+    }
+    return true;
+}
+
+enum RecordKind {
+    kOtherRecord,        // not a record, or the record of another uid
+    kRecordWithHash,     // `hash` holds its SALTED-SHA512-PBKDF2 entry
+    kRecordWithoutHash,  // no usable entry, or not checked with ShadowHash
+    kRecordDisabled,     // ";DisabledUser;": no password opens it
+};
+
+// Whether `bytes` is the record of `uid`, and its hash if it is usable.
 inline RecordKind readRecord(const uint8_t *bytes, size_t n, uint32_t uid, ShadowHash &hash) {
     PropertyList record;
     uint32_t owner = 0;
     if (!record.open(bytes, n) || !recordUid(record, owner) || owner != uid) return kOtherRecord;
+    Authority authority;
+    if (!recordAuthority(record, authority)) return kRecordWithoutHash;
+    if (authority.disabled) return kRecordDisabled;
+    if (!authority.shadowHash) return kRecordWithoutHash;
     return recordShadowHash(record, hash) ? kRecordWithHash : kRecordWithoutHash;
 }
 
-// The records of all accounts, one at a time, as the caller finds them. A uid that has no record, more than one, or one
-// without a usable hash has no password that the kernel can check.
-struct RecordSearch {
-    uint32_t uid;
-    uint32_t matches = 0;
-    bool usable = false;
-
-    explicit RecordSearch(uint32_t owner) : uid(owner) {}
-    // A file name worth reading: "<name>.plist", not hidden, not one of the underscore-named service accounts.
-    static bool candidate(const char *name, size_t length) {
-        static constexpr char kSuffix[] = ".plist";
-        constexpr size_t kSuffixLength = sizeof(kSuffix) - 1;
-        return length > kSuffixLength && length <= 255 && name[0] != '_' && name[0] != '.' &&
-               __builtin_memcmp(name + length - kSuffixLength, kSuffix, kSuffixLength) == 0;
+// A short name that names one file in the users directory: letters, digits, '_', '-' and '.', not starting with '.'.
+inline bool recordName(const char *name, size_t length) {
+    if (!length || length > kMaxRecordName || name[0] == '.') return false;
+    for (size_t i = 0; i < length; ++i) {
+        const char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+              c == '.'))
+            return false;
     }
-    void add(const uint8_t *bytes, size_t n, ShadowHash &hash) {
-        const RecordKind kind = readRecord(bytes, n, uid, hash);
-        if (kind == kOtherRecord) return;
-        ++matches;
-        usable = kind == kRecordWithHash;
-    }
-    bool found() const { return matches == 1 && usable; }
-};
+    return true;
+}
 
 } // namespace opd2515_shadow
 
-// Checks `password` for the account `uid` against its local record. Returns an opd2515_shadow::Verdict.
+// Checks `password` for the session of `uid` against that account's local record alone. Returns an
+// opd2515_shadow::Verdict.
 extern "C" int32_t opd2515_shadow_check(uint32_t uid, const uint8_t *password, size_t length);

@@ -75,23 +75,74 @@ static void testPbkdf2() {
                "d2c927ea75b0221762f9d6600358b6e6e889d5f7f7be841b54556309e5b23fd119db2edfee1d596002032b1a20480cb24"));
 }
 
-// plistlib.dumps({"uid": ["501"], "name": ["caoda"], "home": [...], "generateduid": [...], "ShadowHashData": [inner]})
+// plistlib.dumps(..., fmt=FMT_BINARY, sort_keys=True) of
+//   {"uid": ["501"], "name": ["caoda"], "home": [...], "generateduid": [...], "ShadowHashData": [inner],
+//    "authentication_authority": [";ShadowHash;HASHLIST:<...>", ";Kerberosv5;;...", ";SecureToken;"]}
 // with inner = {"SALTED-SHA512-PBKDF2": {entropy, salt, iterations = 1000}, "SRP-RFC5054-4096-SHA512-PBKDF2": {...}},
 // entropy = PBKDF2-HMAC-SHA512("right密码" in UTF-8, salt, 1000, 128), salt[i] = 7 * i + 3.
 static const char kRecordHex[] =
-    "62706c6973743030d5010203040506080a0c0e5e536861646f7748617368446174615c67656e65726174656475696454686f6d65546e616d"
-    "6553756964a1074f11016a62706c6973743030d20102030a5f101453414c5445442d5348413531322d50424b4446325f101e5352502d5246"
-    "43353035342d343039362d5348413531322d50424b444632d304050607080957656e74726f70795a697465726174696f6e735473616c744f"
-    "1080a04cf85a4ea86f9dc6662a0a922522b6deb326b310016b46d8254492a4e4d7f39991644fff23b19e9a1d3d553ff4ac06f82c1e223695"
-    "3c01bb4c9893184952b902812b3b7b29dbfb57e1e62fb8fd29c94468d45c0b38333c9c80158c4dc32fdd526cddbef1fa6372a662f38230f2"
-    "0fae52507d2b556640a65664cdcbb3a14f5c1103e84f1020030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc"
-    "d305060b08090c5876657269666965724f1010010101010101010101010101010101010008000d00240045004c0054005f006400e700ea01"
-    "0d0114011d0000000000000201000000000000000d00000000000000000000000000000130a1095f102430313233343536372d383941422d"
-    "434445462d303132332d343536373839414243444546a10b5c2f55736572732f63616f6461a10d5563616f6461a10f533530310008001300"
-    "22002f00340039003d003f01ad01af01d601d801e501e701ed01ef0000000000000201000000000000001000000000000000000000000000"
-    "0001f3";
+    "62706c6973743030d601020304050607090d0f11135e536861646f7748617368446174615f101861757468656e7469636174696f6e5f6175"
+    "74686f726974795c67656e65726174656475696454686f6d65546e616d6553756964a1084f11016a62706c6973743030d20102030a5f1014"
+    "53414c5445442d5348413531322d50424b4446325f101e5352502d524643353035342d343039362d5348413531322d50424b444632d30405"
+    "0607080957656e74726f70795a697465726174696f6e735473616c744f1080a04cf85a4ea86f9dc6662a0a922522b6deb326b310016b46d8"
+    "254492a4e4d7f39991644fff23b19e9a1d3d553ff4ac06f82c1e2236953c01bb4c9893184952b902812b3b7b29dbfb57e1e62fb8fd29c944"
+    "68d45c0b38333c9c80158c4dc32fdd526cddbef1fa6372a662f38230f20fae52507d2b556640a65664cdcbb3a14f5c1103e84f1020030a11"
+    "181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dcd305060b08090c5876657269666965724f10100102030405060708"
+    "090a0b0c0d0e0f100008000d00240045004c0054005f006400e700ea010d0114011d0000000000000201000000000000000d000000000000"
+    "00000000000000000130a30a0b0c5f104a3b536861646f77486173683b484153484c4953543a3c53414c5445442d5348413531322d50424b"
+    "4446322c5352502d524643353035342d343039362d5348413531322d50424b4446323e5f10313b4b65726265726f7376353b3b63616f6461"
+    "404c4b44433a534841312e303132333b4c4b44433a534841312e303132333b5d3b536563757265546f6b656e3ba10e5f1024303132333435"
+    "36372d383941422d434445462d303132332d343536373839414243444546a1105c2f55736572732f63616f6461a1125563616f6461a11453"
+    "353031000800150024003f004c00510056005a005c01ca01ce021b024f025d025f0286028802950297029d029f0000000000000201000000"
+    "0000000015000000000000000000000000000002a3";
+
+// The disabled account fvtest: uid 503, "authentication_authority": [";DisabledUser;", ";ShadowHash;HASHLIST:<...>"],
+// a real hash of "fvtest-password" with salt[i] = 11 * i + 5 and 1000 iterations.
+static const char kDisabledHex[] =
+    "62706c6973743030d40102030405070a0c5e536861646f7748617368446174615f101861757468656e7469636174696f6e5f617574686f72"
+    "697479546e616d6553756964a1064f11016a62706c6973743030d20102030a5f101453414c5445442d5348413531322d50424b4446325f10"
+    "1e5352502d524643353035342d343039362d5348413531322d50424b444632d304050607080957656e74726f70795a697465726174696f6e"
+    "735473616c744f1080de8deefa2363db89a4b78ac3585ca7dcd22c5d887240144091396048b124f34d4974441afffff54600b4350d700067"
+    "139d80d3f1092f4f105ce9da5ad81b2abeb00b67aa44ff54ae4a243dc634e342437a27da6f49c9de53f111635ce8df9a022722e49188a6cb"
+    "b73f5a8ade4eae7e8dec46bb1de81addece6c3e62991e9e0021103e84f102005101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d"
+    "18232e39444f5ad305060b08090c5876657269666965724f10100102030405060708090a0b0c0d0e0f100008000d00240045004c0054005f"
+    "006400e700ea010d0114011d0000000000000201000000000000000d00000000000000000000000000000130a208095e3b44697361626c65"
+    "64557365723b5f104a3b536861646f77486173683b484153484c4953543a3c53414c5445442d5348413531322d50424b4446322c5352502d"
+    "524643353035342d343039362d5348413531322d50424b4446323ea10b56667674657374a10d53353033000800110020003b004000440046"
+    "01b401b701c602130215021c021e0000000000000201000000000000000e00000000000000000000000000000222";
+
+// uid 501, [";ShadowHash;"], a zero hash with 1000000 (kLimitHex) and 1000001 (kSlowHex) iterations.
+static const char kLimitHex[] =
+    "62706c6973743030d30102030406085e536861646f7748617368446174615f101861757468656e7469636174696f6e5f617574686f726974"
+    "7953756964a1054f11011562706c6973743030d101025f101453414c5445442d5348413531322d50424b444632d303040506070857656e74"
+    "726f70795a697465726174696f6e735473616c744f1080000000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "00000000000000000000000000000000000000000000000000000000000000000000000000000012000f42404f1020000000000000000000"
+    "0000000000000000000000000000000000000000000000080b2229313c41c4c9000000000000010100000000000000090000000000000000"
+    "00000000000000eca1075c3b536861646f77486173683ba109533530310008000f001e0039003d003f0158015a0167016900000000000002"
+    "01000000000000000a0000000000000000000000000000016d";
+static const char kSlowHex[] =
+    "62706c6973743030d30102030406085e536861646f7748617368446174615f101861757468656e7469636174696f6e5f617574686f726974"
+    "7953756964a1054f11011562706c6973743030d101025f101453414c5445442d5348413531322d50424b444632d303040506070857656e74"
+    "726f70795a697465726174696f6e735473616c744f1080000000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "00000000000000000000000000000000000000000000000000000000000000000000000000000012000f42414f1020000000000000000000"
+    "0000000000000000000000000000000000000000000000080b2229313c41c4c9000000000000010100000000000000090000000000000000"
+    "00000000000000eca1075c3b536861646f77486173683ba109533530310008000f001e0039003d003f0158015a0167016900000000000002"
+    "01000000000000000a0000000000000000000000000000016d";
 
 static const std::string kRight = "right\xe5\xaf\x86\xe7\xa0\x81";
+static const std::string kFvtest = "fvtest-password";
+
+// `record` with the first `from` replaced by `to` of the same length.
+static std::vector<uint8_t> edited(const std::vector<uint8_t> &record, const std::string &from, const std::string &to) {
+    assert(from.size() == to.size());
+    const auto at = std::search(record.begin(), record.end(), from.begin(), from.end());
+    assert(at != record.end());
+    std::vector<uint8_t> out = record;
+    std::copy(to.begin(), to.end(), out.begin() + (at - record.begin()));
+    return out;
+}
 
 static void testRecord() {
     const std::vector<uint8_t> record = hex(kRecordHex);
@@ -131,25 +182,65 @@ static void testRecord() {
     assert(readRecord(changed.data(), changed.size(), 501, h) == kRecordWithHash);
     assert(!shadowMatches(right.data(), right.size(), h));
 
-    // The search: exactly one record of the uid, with a hash.
-    RecordSearch one(501);
-    one.add(record.data(), record.size(), hash);
-    assert(one.found());
-    RecordSearch twice(501);
-    twice.add(record.data(), record.size(), hash);
-    twice.add(record.data(), record.size(), hash);
-    assert(!twice.found());
-    RecordSearch none(502);
-    none.add(record.data(), record.size(), hash);
-    assert(!none.found() && none.matches == 0);
-    assert(RecordSearch::candidate("caoda.plist", 11) && !RecordSearch::candidate("_spotlight.plist", 16));
-    assert(!RecordSearch::candidate(".plist", 6) && !RecordSearch::candidate(".hidden.plist", 13));
-    assert(!RecordSearch::candidate("caoda.plist~", 12) && !RecordSearch::candidate("caoda", 5));
+    // Without authentication_authority, or without ShadowHash in it, OpenDirectory would not check this hash.
+    assert(readRecord(edited(record, "authentication_authority", "authentication_authorit_").data(), record.size(), 501,
+                      h) == kRecordWithoutHash);
+    assert(readRecord(edited(record, ";ShadowHash;", ";ShadowHasX;").data(), record.size(), 501, h) ==
+           kRecordWithoutHash);
+    assert(readRecord(edited(record, ";Kerberosv5;", ";DisabledUs;").data(), record.size(), 501, h) ==
+           kRecordWithHash);  // only the whole tag disables
+}
+
+// The disabled account fvtest, whose record and hash are still there: its password opens neither its own account nor
+// caoda's, whose check never reads fvtest's record.
+static void testDisabled() {
+    const std::vector<uint8_t> caoda = hex(kRecordHex), fvtest = hex(kDisabledHex);
+    const auto password = bytes(kFvtest);
+    ShadowHash hash{};
+    assert(readRecord(fvtest.data(), fvtest.size(), 503, hash) == kRecordDisabled);
+    assert(readRecord(fvtest.data(), fvtest.size(), 501, hash) == kOtherRecord);
+    assert(readRecord(caoda.data(), caoda.size(), 501, hash) == kRecordWithHash);
+    assert(!shadowMatches(password.data(), password.size(), hash));
+    // The hash is real: only ";DisabledUser;" keeps its password out.
+    const std::vector<uint8_t> enabled = edited(fvtest, ";DisabledUser;", ";EnabledUser_;");
+    assert(readRecord(enabled.data(), enabled.size(), 503, hash) == kRecordWithHash && hash.iterations == 1000);
+    assert(shadowMatches(password.data(), password.size(), hash));
+    const auto right = bytes(kRight);
+    assert(!shadowMatches(right.data(), right.size(), hash));
+
+    // The tags in UTF-16 strings too.
+    const uint8_t wide[] = {0, ';', 0, 'D', 0, 'i', 0, 's', 0, 'a', 0, 'b', 0, 'l', 0, 'e', 0, 'd',
+                            0, 'U', 0, 's', 0, 'e', 0, 'r', 0, ';', 0x7e, 0x20};
+    assert(textHas(wide, 15, true, ";DisabledUser;", false) && !textHas(wide, 13, true, ";DisabledUser;", false));
+    assert(textHas(wide + 2, 14, true, "DisabledUser;", true) && !textHas(wide + 2, 14, true, ";Disabled", true));
+    const uint8_t narrow[] = {'x', ';', 'S', 'h', 'a', 'd', 'o', 'w', 'H', 'a', 's', 'h', ';'};
+    assert(textHas(narrow, 13, false, ";ShadowHash;", false) && !textHas(narrow, 13, false, ";ShadowHash;", true));
+}
+
+// Counts above kMaxIterations make the record unusable, so that a damaged one cannot hold the caller for long.
+static void testIterations() {
+    const std::vector<uint8_t> limit = hex(kLimitHex), slow = hex(kSlowHex);
+    ShadowHash hash{};
+    assert(kMaxIterations == 1000000);
+    assert(readRecord(limit.data(), limit.size(), 501, hash) == kRecordWithHash && hash.iterations == 1000000);
+    assert(readRecord(slow.data(), slow.size(), 501, hash) == kRecordWithoutHash);
+}
+
+static void testNames() {
+    assert(recordName("caoda", 5) && recordName("fvtest", 6) && recordName("a.b-c_d", 7) && recordName("_mbsetupuser", 12));
+    assert(!recordName("", 0) && !recordName(".hidden", 7) && !recordName("..", 2) && !recordName("a/b", 3));
+    assert(!recordName("caoda\0", 6) && !recordName("ca oda", 6) && !recordName("\xe6\x9b\xb9", 3));
+    const std::string longest(kMaxRecordName, 'a'), tooLong(kMaxRecordName + 1, 'a');
+    assert(recordName(longest.data(), longest.size()) && !recordName(tooLong.data(), tooLong.size()));
 }
 
 int main() {
     testSha512();
     testPbkdf2();
     testRecord();
-    std::puts("PASS: shadow_hash_host_test (SHA-512, PBKDF2-HMAC-SHA512, record reader, bounds, search)");
+    testDisabled();
+    testIterations();
+    testNames();
+    std::puts("PASS: shadow_hash_host_test (SHA-512, PBKDF2-HMAC-SHA512, record reader, bounds, disabled account, "
+              "iteration limit, record names)");
 }

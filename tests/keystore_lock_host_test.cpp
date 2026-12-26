@@ -28,15 +28,21 @@ extern "C" IOReturn opd2515_acm_copy_password(const uint8_t handle[16], uint8_t 
     return gAcmPassword.empty() ? kDeniedError : kOkay;
 }
 
-// The record of every account holds the password "right", unless gShadowMissing: then no account has a usable record.
+// The record of every account holds the password "right", except uid 503: the disabled account fvtest, whose record
+// holds "fvtest-password" and never matches (Opd2515ShadowHash.h). With gShadowMissing no account has a usable record.
+// gShadowUid is the account of the last check: the only record that check reads.
+constexpr uint32_t kFvtestUid = 503;
 static bool gShadowMissing = true;
 static std::atomic<unsigned> gShadowChecks{0};
+static std::atomic<uint32_t> gShadowUid{0};
 static std::function<void()> gDuringCheck;
 extern "C" int32_t opd2515_shadow_check(uint32_t uid, const uint8_t *password, size_t length) {
     assert(uid && length);
     ++gShadowChecks;
+    gShadowUid = uid;
     if (gDuringCheck) gDuringCheck();
     if (gShadowMissing) return opd2515_shadow::kShadowMissing;
+    if (uid == kFvtestUid) return opd2515_shadow::kShadowWrong;
     return std::string(reinterpret_cast<const char *>(password), length) == "right" ? opd2515_shadow::kShadowMatch
                                                                                      : opd2515_shadow::kShadowWrong;
 }
@@ -372,6 +378,18 @@ static void testDirect() {
     assert(gShadowChecks == checks + 2);
     // A password is checked also while the session is open, and a wrong one is refused.
     assert(unlock("wrong") == kDeniedError && unlock("right") == kOkay && gAks.messages == m + 2);
+    // Only the account of the session is checked. The password of the disabled account fvtest opens neither caoda's
+    // session nor fvtest's own, and counts as a wrong password.
+    assert(lockNow() == kOkay && unlock("fvtest-password") == kDeniedError && gShadowUid == 501 && reported(-3));
+    assert(unlock("right") == kOkay && !reported(-3));
+    caller = {0, false};
+    assert(lockNow(-503) == kOkay && unlock("fvtest-password", -503) == kDeniedError && gShadowUid == kFvtestUid);
+    assert(unlock("right", -503) == kDeniedError && reported(-503) && reported(-501) == false);
+    caller = {kFvtestUid, true};
+    assert(unlock("fvtest-password", -501) == kIOReturnNotPrivileged && unlock("fvtest-password") == kDeniedError);
+    assert(gShadowUid == kFvtestUid && reported(-3));
+    caller = {501, true};
+    assert(!reported(-3));
 
     // The login window (root) names the session; the password from an ACM context.
     caller = {0, false};
