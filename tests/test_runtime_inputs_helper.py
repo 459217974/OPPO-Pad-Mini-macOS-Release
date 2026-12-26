@@ -359,6 +359,57 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             for value, module in enumerate(modules, 1):
                 self.assertIn(bytes([value]) * 20, module)
 
+    def test_trust_bundle_cdhashes_reads_every_module(self) -> None:
+        mod = load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "trust.bundle"
+            make_synthetic_trust_bundle(bundle, [[b"\x01" * 20, b"\x02" * 20], [b"\xaa" * 20]])
+            self.assertEqual(mod.trust_bundle_cdhashes(bundle), {"01" * 20, "02" * 20, "aa" * 20})
+
+    def test_camera_cdhashes_keep_the_cameras_earlier_builds_trusted(self) -> None:
+        """A rebuilt owner module trusts the kit's OPDCamera and every OPDCamera an earlier build trusted: the tablet runs
+        whichever build was installed there, and AMFI refuses to start one whose CDHash is missing (OS_REASON_EXEC)."""
+        mod = load_mod()
+        installed, kit, given = "88" * 20, "e7" * 20, "Ab" * 20
+        with tempfile.TemporaryDirectory() as td:
+            record = Path(td) / mod.CAMERA_TRUST_RECORD
+            self.assertEqual(mod.camera_cdhashes(record, installed, []), {installed})
+            mod.write_camera_record(record, {installed})
+            self.assertEqual(mod.camera_cdhashes(record, kit, []), {installed, kit})
+            self.assertEqual(mod.camera_cdhashes(record, None, [given]), {installed, given.lower()})
+            mod.write_camera_record(record, {installed, kit})
+            self.assertEqual(mod.read_camera_record(record), sorted([installed, kit]))
+            with self.assertRaises(ValueError):
+                mod.camera_cdhashes(record, None, ["xyz"])
+            record.write_text("not a hash\n")
+            with self.assertRaises(ValueError):
+                mod.read_camera_record(record)
+
+    def test_check_camera_reports_a_camera_missing_from_the_trust_bundle(self) -> None:
+        mod = load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "trust.bundle"
+            make_synthetic_trust_bundle(bundle, [[b"\x01" * 20], [b"\x88" * 20]])
+            args = SimpleNamespace(unixnu=Path(td), trust=bundle, cdhash="88" * 20, binary=None, pad=None)
+            with patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_check_camera(args), 0)
+            args.cdhash = "E7" * 20
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), 1)
+            self.assertIn("e7" * 20, err.getvalue())
+            self.assertIn("--camera-cdhash", err.getvalue())
+
+            def tablet(cmd, **_kwargs):
+                self.assertEqual(cmd[0], "ssh")
+                self.assertIn("pad", cmd)
+                self.assertIn(mod.CAMERA_ON_TABLET, cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0, "", "Identifier=org.unixnu.opd-camera\nCDHash=" + "01" * 20 + "\n")
+
+            args.cdhash, args.pad = None, "pad"
+            with patch.object(mod.subprocess, "run", side_effect=tablet), patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(mod.cmd_check_camera(args), 0)
+            self.assertIn("PASS", out.getvalue())
+
     def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cam_dir = Path(td)
