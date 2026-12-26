@@ -74,6 +74,7 @@ int      opd2515_dpu_panel_mask_set(bool on);
 void     opd2515_dpu_panel_mask_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 void     opd2515_dpu_set_variable(bool on);
+bool     opd2515_dpu_get_variable(void);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
 uint32_t opd2515_dpu_fps_epoch(void);
@@ -2426,6 +2427,11 @@ void opd2515_dpu_set_variable(bool on) {
     }
     sm8845_usbcon_printf("[dpu] refresh: %s\r\n", on ? "ProMotion" : "fixed");
     kickRefresh();
+}
+
+// Whether the macOS display mode is ProMotion, as setDigitalOutMode last set it.
+bool opd2515_dpu_get_variable(void) {
+    return __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE) != 0u;
 }
 
 // The rate of the macOS display mode. The panel can be below it, see opd2515_dpu_get_panel_fps().

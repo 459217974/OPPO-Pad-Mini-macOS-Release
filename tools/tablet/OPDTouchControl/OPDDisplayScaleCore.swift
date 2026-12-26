@@ -11,12 +11,15 @@ public struct OPDDisplayModeCandidate: Equatable, Sendable {
     public let height: Int
     public let pixelWidth: Int
     public let refreshRate: Double
+    /// SkyLight's IsVRR: the ProMotion mode, listed next to the fixed mode of the same rate.
+    public let isVRR: Bool
 
-    public init(width: Int, height: Int, pixelWidth: Int, refreshRate: Double) {
+    public init(width: Int, height: Int, pixelWidth: Int, refreshRate: Double, isVRR: Bool = false) {
         self.width = width
         self.height = height
         self.pixelWidth = pixelWidth
         self.refreshRate = refreshRate
+        self.isVRR = isVRR
     }
 }
 
@@ -46,6 +49,8 @@ public enum OPDDisplayScaleCore {
     ///
     /// Rules:
     /// 1. Strictly filters to `width == targetWidth && height == targetHeight && pixelWidth == targetWidth * 2`.
+    ///    When `preferredVRR` is given and some of those match it, only those stay: ProMotion stays ProMotion and a fixed
+    ///    rate stays fixed.
     /// 2. If `preferredRefreshRate > 0` (and finite), prefers candidates minimizing
     ///    `abs(refreshRate - preferredRefreshRate)`.
     /// 3. Whenever candidates are within `0.01` Hz of the minimum refresh-rate error (or when
@@ -55,16 +60,19 @@ public enum OPDDisplayScaleCore {
         candidates: [OPDDisplayModeCandidate],
         targetWidth: Int,
         targetHeight: Int,
-        preferredRefreshRate: Double
+        preferredRefreshRate: Double,
+        preferredVRR: Bool? = nil
     ) -> Int? {
         guard targetWidth > 0, targetHeight > 0 else { return nil }
         let requiredPixelWidth = targetWidth * 2
 
-        let matchingIndices = candidates.indices.filter { idx in
+        let sizeIndices = candidates.indices.filter { idx in
             let c = candidates[idx]
             return c.width == targetWidth && c.height == targetHeight && c.pixelWidth == requiredPixelWidth
         }
-        guard !matchingIndices.isEmpty else { return nil }
+        guard !sizeIndices.isEmpty else { return nil }
+        let vrrIndices = preferredVRR.map { want in sizeIndices.filter { candidates[$0].isVRR == want } } ?? []
+        let matchingIndices = vrrIndices.isEmpty ? sizeIndices : vrrIndices
 
         let hasPreference = preferredRefreshRate.isFinite && preferredRefreshRate > 0
         if !hasPreference {

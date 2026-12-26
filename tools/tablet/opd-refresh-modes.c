@@ -2,7 +2,11 @@
 // Read-only report of what System Settings > Displays > Refresh Rate is built from, for the built-in panel:
 //   1. the framebuffer's DisplayAttributes: SupportsVariableRefreshRate and the variable range (16.16 Hz);
 //   2. every display mode as SkyLight lists it, with the VRR and ProMotion flags that MonitorPanel reads;
-//   3. kern.opd2515.auto_refresh_status, where variable=1 means the driver runs the panel as ProMotion.
+//   3. the modes CGDisplayCopyAllDisplayModes returns at the current size, with SkyLight's VRR flag by IODisplayModeID (what
+//      opd-display-scale, opd-display-rotate, the control center and the lock screen choose from);
+//   4. kern.opd2515.auto_refresh_status, where variable=1 means the driver runs the panel as ProMotion;
+//   5. whether the current mode, the framebuffer's DPTimingModeId, the driver's state and WindowServer's saved CurrentInfo
+//      agree: ProMotion is the 120 Hz timing (1000) with variable=1, a fixed rate its own timing with variable=0.
 // Changes nothing: no mode is set, no preference is written.
 // Build: clang -O2 -framework CoreFoundation -framework IOKit -framework CoreGraphics opd-refresh-modes.c -o opd-refresh-modes
 // Usage: opd-refresh-modes [all]   (default: only the modes at the current size; "all": every size)
@@ -14,6 +18,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 
@@ -32,6 +37,58 @@ typedef int32_t (*CurrentFn)(uint32_t, int32_t *);
 typedef bool (*FlagFn)(uint32_t, int32_t);
 typedef int32_t (*MinRateFn)(uint32_t, int32_t, float *);
 typedef int32_t (*QueryFn)(uint32_t, int32_t);
+
+static int64_t gBuiltinTiming = -1;
+
+// The panel rate of a built-in timing ID (board/opd2515/package/Opd2515DisplayProto.h kFpsModes); 1000 is ProMotion's.
+static int timingHz(int64_t timing) {
+    switch (timing) {
+    case 1000: return 120;
+    case 1001: return 144;
+    case 1002: return 90;
+    case 1003: return 60;
+    default: return 0;
+    }
+}
+
+static int statusField(const char *status, const char *key) {
+    char pat[32];
+    snprintf(pat, sizeof(pat), " %s=", key);
+    const char *p = strstr(status, pat);
+    if (!p && strncmp(status, pat + 1, strlen(pat) - 1) == 0) p = status - 1;
+    return p ? atoi(p + strlen(pat)) : -1;
+}
+
+// WindowServer's saved CurrentInfo of the first display configuration (Hz, IsVRR), as loginwindow and wake restore it.
+static void printSavedCurrentInfo(void) {
+    CFStringRef domain = CFSTR("com.apple.windowserver.displays");
+    const CFStringRef sets[2] = {CFSTR("DisplayAnyUserSets"), CFSTR("DisplaySets")};
+    for (int k = 0; k < 2; ++k) {
+        CFPropertyListRef root = CFPreferencesCopyValue(sets[k], domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+        if (!root) continue;
+        if (CFGetTypeID(root) == CFDictionaryGetTypeID()) {
+            CFArrayRef configs = CFDictionaryGetValue((CFDictionaryRef)root, CFSTR("Configs"));
+            if (configs && CFGetTypeID(configs) == CFArrayGetTypeID() && CFArrayGetCount(configs) > 0) {
+                CFDictionaryRef cfg = CFArrayGetValueAtIndex(configs, 0);
+                CFArrayRef dcs = CFGetTypeID(cfg) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(cfg, CFSTR("DisplayConfig")) : NULL;
+                for (CFIndex i = 0; dcs && CFGetTypeID(dcs) == CFArrayGetTypeID() && i < CFArrayGetCount(dcs); ++i) {
+                    CFDictionaryRef dc = CFArrayGetValueAtIndex(dcs, i);
+                    CFDictionaryRef ci = CFGetTypeID(dc) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(dc, CFSTR("CurrentInfo")) : NULL;
+                    if (!ci || CFGetTypeID(ci) != CFDictionaryGetTypeID()) continue;
+                    double hz = 0;
+                    CFNumberRef n = CFDictionaryGetValue(ci, CFSTR("Hz"));
+                    if (n && CFGetTypeID(n) == CFNumberGetTypeID()) CFNumberGetValue(n, kCFNumberDoubleType, &hz);
+                    CFBooleanRef v = CFDictionaryGetValue(ci, CFSTR("IsVRR"));
+                    const bool isVrr = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+                    char sets8[64] = {0};
+                    CFStringGetCString(sets[k], sets8, sizeof(sets8), kCFStringEncodingUTF8);
+                    printf("saved %s config 0 display %ld: Hz=%.0f IsVRR=%d\n", sets8, (long)i, hz, isVrr);
+                }
+            }
+        }
+        CFRelease(root);
+    }
+}
 
 // A 16.16 rate in Hz, or "absent".
 static const char *fixed16(CFTypeRef n, char *buf, size_t cap) {
@@ -55,6 +112,7 @@ static void printAttributes(void) {
         int64_t timingId = -1;
         if (timing && CFGetTypeID(timing) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)timing, kCFNumberSInt64Type, &timingId);
         printf("framebuffer %s%s: DPTimingModeId=%lld\n", cls, external ? " (external)" : "", (long long)timingId);
+        if (!external) gBuiltinTiming = timingId;
         if (attrs && CFGetTypeID(attrs) == CFDictionaryGetTypeID()) {
             CFDictionaryRef d = (CFDictionaryRef)attrs;
             CFTypeRef sup = CFDictionaryGetValue(d, CFSTR("SupportsVariableRefreshRate"));
@@ -89,6 +147,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int32_t curHz = 0;
+    bool curVrr = false, haveCur = false;
     CGDirectDisplayID ids[8] = {0};
     uint32_t n = 0;
     CGGetOnlineDisplayList(8, ids, &n);
@@ -117,12 +177,44 @@ int main(int argc, char **argv) {
                    i == cur ? "  <- current" : "");
         }
         printf("  VRR modes: %d, ProMotion modes: %d\n", nVrr, nProMotion);
+        haveCur = cur >= 0;
+        curHz = (int32_t)(now.fixPtRefreshRate / 65536.0 + 0.5);
+        curVrr = cur >= 0 && vrr(d, cur);
+
+        const void *keys[1] = {kCGDisplayShowDuplicateLowResolutionModes};
+        const void *vals[1] = {kCFBooleanTrue};
+        CFDictionaryRef opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        CFArrayRef cg = CGDisplayCopyAllDisplayModes(d, opts);
+        if (opts) CFRelease(opts);
+        int32_t cgVrr = 0;
+        printf("  CGDisplayCopyAllDisplayModes at the current size:\n");
+        for (CFIndex i = 0; cg && i < CFArrayGetCount(cg); ++i) {
+            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(cg, i);
+            const int32_t io = CGDisplayModeGetIODisplayModeID(m);
+            const bool isVrr = vrr(d, io);
+            cgVrr += isVrr;
+            if ((int32_t)CGDisplayModeGetWidth(m) != now.width || (int32_t)CGDisplayModeGetHeight(m) != now.height ||
+                (int32_t)CGDisplayModeGetPixelWidth(m) != now.pixelsWide) continue;
+            printf("    %zux%zu pt %8.3f Hz io=%d vrr=%d%s\n", CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m),
+                   CGDisplayModeGetRefreshRate(m), io, isVrr, io == cur ? "  <- current" : "");
+        }
+        printf("  CG modes with VRR: %d\n", cgVrr);
+        if (cg) CFRelease(cg);
     }
+    printSavedCurrentInfo();
 
     char status[512] = {0};
     size_t len = sizeof(status) - 1;
     if (sysctlbyname("kern.opd2515.auto_refresh_status", status, &len, NULL, 0) == 0) {
         printf("kern.opd2515.auto_refresh_status: %s\n", status);
+        const int variable = statusField(status, "variable"), selected = statusField(status, "selected");
+        const int wantHz = curVrr ? 120 : curHz;
+        const bool timingOk = timingHz(gBuiltinTiming) == wantHz && (gBuiltinTiming == 1000) == (curVrr || wantHz == 120);
+        const bool driverOk = selected == wantHz && variable == (gBuiltinTiming == 1000 ? 1 : 0);
+        printf("consistency: current %d Hz %s, DPTimingModeId=%lld (%d Hz), driver selected=%d variable=%d -> %s\n", curHz,
+               curVrr ? "ProMotion" : "fixed", (long long)gBuiltinTiming, timingHz(gBuiltinTiming), selected, variable,
+               haveCur && timingOk && driverOk ? "consistent" : "MISMATCH");
     }
     return 0;
 }

@@ -2,7 +2,8 @@
 // Host-side real-source Swift unit tests for OPDDisplayScaleCore.swift:
 //   1. targetLogicalSize (landscape & portrait for 2.0 / 2.5 / 2.625)
 //   2. selectBestHiDpiModeIndex (refresh-rate preservation across 144/120/90/60 Hz,
-//      strict 2x HiDPI filtering, missing target, no-preference highest Hz, nearest-Hz fallback & ties)
+//      strict 2x HiDPI filtering, missing target, no-preference highest Hz, nearest-Hz fallback & ties,
+//      ProMotion kept as ProMotion and fixed rates kept fixed)
 //   3. detectFactor (all presets in landscape & portrait plus boundary / invalid inputs)
 
 import Foundation
@@ -23,13 +24,14 @@ struct DisplayScaleSwiftTest {
         testSelectBestHiDpiModeRefreshPreservation()
         testSelectBestHiDpiModeFilteringAndMissing()
         testSelectBestHiDpiModeFallbackAndTies()
+        testSelectBestHiDpiModeKeepsProMotion()
         testDetectFactor()
 
         if failures > 0 {
             fputs("FAILED: display_scale_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: display_scale_swift_test (5/5 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + detect-factor)")
+        print("PASS: display_scale_swift_test (6/6 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + promotion + detect-factor)")
     }
 
     private static func testTargetLogicalSize() {
@@ -184,6 +186,30 @@ struct DisplayScaleSwiftTest {
         check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
             candidates: duplicates, targetWidth: 1008, targetHeight: 672, preferredRefreshRate: 120.0
         ) == 0, "identical refresh rates must keep earlier index")
+    }
+
+    private static func testSelectBestHiDpiModeKeepsProMotion() {
+        // One size: fixed 144/120/90/60 Hz and the ProMotion mode at 120 Hz.
+        let modes: [OPDDisplayModeCandidate] = [
+            OPDDisplayModeCandidate(width: 1008, height: 672, pixelWidth: 2016, refreshRate: 144.0),
+            OPDDisplayModeCandidate(width: 1008, height: 672, pixelWidth: 2016, refreshRate: 120.0),
+            OPDDisplayModeCandidate(width: 1008, height: 672, pixelWidth: 2016, refreshRate: 120.0, isVRR: true),
+            OPDDisplayModeCandidate(width: 1008, height: 672, pixelWidth: 2016, refreshRate: 90.0),
+            OPDDisplayModeCandidate(width: 1008, height: 672, pixelWidth: 2016, refreshRate: 60.0),
+        ]
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: modes, targetWidth: 1008, targetHeight: 672, preferredRefreshRate: 120.0, preferredVRR: true
+        ) == 2, "ProMotion must stay ProMotion at a new scale (index 2)")
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: modes, targetWidth: 1008, targetHeight: 672, preferredRefreshRate: 120.0, preferredVRR: false
+        ) == 1, "a fixed 120 Hz mode must stay fixed (index 1)")
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: modes, targetWidth: 1008, targetHeight: 672, preferredRefreshRate: 90.0, preferredVRR: false
+        ) == 3, "a fixed 90 Hz mode must stay fixed at 90 Hz (index 3)")
+        let noProMotion = modes.filter { !$0.isVRR }
+        check(OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: noProMotion, targetWidth: 1008, targetHeight: 672, preferredRefreshRate: 120.0, preferredVRR: true
+        ) == 1, "without a ProMotion mode the refresh rate in use decides (index 1)")
     }
 
     private static func testDetectFactor() {

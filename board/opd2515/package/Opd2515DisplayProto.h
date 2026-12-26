@@ -122,8 +122,11 @@ inline const FpsModeSpec *findModeByTimingId(uint32_t timingId) {
 }
 
 // ProMotion. DisplayAttributes carry the variable range below; for each size QuartzCore adds a variable-rate mode next to the
-// timing with the highest rate above kVariableMinHz and at most kVariableMaxHz. That mode sends this timing's ID, so the timing
-// stands for ProMotion: automatic refresh moves the panel between 60 Hz and 120 Hz. The other timings keep the panel at their rate.
+// timing with the highest rate above kVariableMinHz and at most kVariableMaxHz, and that mode sends this timing's ID. For the
+// built-in panel (an AppleInternalDisplay: no "external" property) QuartzCore's update_framebuffer_locked passes nothing else
+// to the kernel: IOMobileFramebufferSetParameter(15) (adaptive sync, minimum rate) goes only to external displays. So the
+// timing stands for ProMotion: automatic refresh moves the panel between 60 Hz and 120 Hz. System Settings, like a MacBook Pro's,
+// lists ProMotion and fixed rates other than its maximum; the other timings keep the panel at their rate.
 constexpr uint32_t kVariableMinHz    = 60u;
 constexpr uint32_t kVariableMaxHz    = 120u;
 constexpr uint32_t kTimingIdVariable = kTimingId120Hz;
@@ -138,6 +141,46 @@ inline const FpsModeSpec *variableSourceMode() {
         if (m.hz > kVariableMinHz && m.hz <= kVariableMaxHz && (!best || m.hz > best->hz)) best = &m;
     }
     return best;
+}
+
+// The timing published with IsPreferred: QuartzCore's choice of a default mode on a new installation favours it.
+inline bool isPreferredTiming(uint32_t timingId) { return timingId == kTimingIdVariable; }
+
+// The panel starts at the boot rate with that rate's timing in place. When it is the ProMotion timing, ProMotion is on from the
+// start: WindowServer keeps a saved ProMotion mode without calling setDigitalOutMode, and sends a fixed rate's timing otherwise.
+inline bool bootVariable(uint32_t bootHz, bool variableAllowed) {
+    const FpsModeSpec *spec = findModeByHz(bootHz);
+    return variableAllowed && spec && isVariableTiming(spec->timingId);
+}
+
+// IOMFBDisplayRefresh range (opd2515_ui_vrr_en) for the built-in panel: 2 reports 1/120..1/60 s, 0 a fixed interval.
+constexpr uint32_t kRefreshRangeFixed    = 0u;
+constexpr uint32_t kRefreshRangeVariable = 2u;
+
+// What setDigitalOutMode does with a built-in panel timing. Leaving ProMotion clears the flag before the panel rate changes,
+// so automatic refresh never lowers the panel under a fixed rate; entering it sets the flag once the rate is in place.
+struct ModeSwitchPlan {
+    uint32_t hz;             // the timing's rate
+    bool     rateChange;     // the panel rate changes
+    bool     variable;       // ProMotion after the switch
+    bool     clearFirst;     // ProMotion ends: clear the flag before the rate changes
+    bool     setAfter;       // ProMotion starts: set the flag after the rate changed
+    uint32_t refreshRange;   // kRefreshRange* after the switch
+    bool     republish;      // same rate, ProMotion changed: publish the refresh range again
+};
+
+inline bool planModeSwitch(uint32_t timingId, uint32_t currentHz, bool currentVariable, bool variableAllowed,
+                           ModeSwitchPlan &plan) {
+    const FpsModeSpec *spec = findModeByTimingId(timingId);
+    if (!spec) return false;
+    plan.hz           = spec->hz;
+    plan.rateChange   = spec->hz != currentHz;
+    plan.variable     = variableAllowed && isVariableTiming(timingId);
+    plan.clearFirst   = currentVariable && !plan.variable;
+    plan.setAfter     = plan.variable && !currentVariable;
+    plan.refreshRange = plan.variable ? kRefreshRangeVariable : kRefreshRangeFixed;
+    plan.republish    = !plan.rateChange && plan.variable != currentVariable;
+    return true;
 }
 
 // ============================================================================

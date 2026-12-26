@@ -38,13 +38,28 @@ static double now_ms(void) {
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
 }
 
-static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz) {
+typedef bool (*SLSIsDisplayModeVRRFn)(CGDirectDisplayID display, int modeNumber);
+// SkyLight's IsVRR for a mode (the ProMotion mode); SkyLight's mode number is the mode's IODisplayModeID.
+static bool displayModeIsVRR(CGDirectDisplayID d, CGDisplayModeRef mode) {
+    static SLSIsDisplayModeVRRFn fn = NULL;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (h) fn = (SLSIsDisplayModeVRRFn)dlsym(h, "SLSIsDisplayModeVRR");
+    }
+    return fn && mode && fn(d, CGDisplayModeGetIODisplayModeID(mode));
+}
+
+static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz, bool *outVrr) {
     if (outEff) *outEff = 0.0;
     if (outHz) *outHz = 0.0;
+    if (outVrr) *outVrr = false;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
     double hz = CGDisplayModeGetRefreshRate(cur);
+    if (outVrr) *outVrr = displayModeIsVRR(d, cur);
     CGDisplayModeRelease(cur);
     size_t shortSide = w < h ? w : h;
     if (outEff) *outEff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
@@ -114,12 +129,14 @@ static id loadMPDisplay(CGDirectDisplayID d, BOOL verbose) {
     return mp;
 }
 
-static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
+// The HiDPI mode of targetEff at targetHz, ProMotion as targetVrr (the state before the rotation).
+static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz, bool targetVrr) {
     if (targetEff <= 0.5) return 0;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return -1;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
     double curHz = CGDisplayModeGetRefreshRate(cur);
+    bool curVrr = displayModeIsVRR(d, cur);
     BOOL landscape = (cw > ch);
     CGDisplayModeRelease(cur);
 
@@ -135,7 +152,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
     // At 2x the refresh rate the window server chose for the rotated display stays.
     if (cw == tw && ch == th &&
         (fabs(targetEff - 2.0) < 0.025 || targetHz <= 0.0 || !isfinite(targetHz) ||
-         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5 && curVrr == targetVrr))) {
         printf("[scale] already at %zux%zu pt @ %.1f Hz (eff=%.2fx)\n", tw, th, curHz, targetEff);
         return 0;
     }
@@ -148,6 +165,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
     double bestDiff = 1e9;
     double bestHzDiff = 1e9;
     double bestHz = -1.0;
+    bool bestVrr = false;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
@@ -157,9 +175,12 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
         double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
         double hz = CGDisplayModeGetRefreshRate(m);
         double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
+        bool vrr = displayModeIsVRR(d, m);
         BOOL better = NO;
         if (!best || diff < bestDiff - 0.01) {
             better = YES;
+        } else if (fabs(diff - bestDiff) <= 0.01 && vrr != bestVrr) {
+            better = (vrr == targetVrr);
         } else if (fabs(diff - bestDiff) <= 0.01) {
             if (desiredHz > 0.0) {
                 if (hzDiff < bestHzDiff - 0.01 ||
@@ -174,6 +195,7 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz) {
             bestDiff = diff;
             bestHzDiff = hzDiff;
             bestHz = hz;
+            bestVrr = vrr;
             best = m;
         }
     }
@@ -317,7 +339,8 @@ int main(int argc, const char *argv[]) {
 
         double prevScale = 0.0;
         double prevHz = 0.0;
-        snapshotDisplayScaleAndHz(d, &prevScale, &prevHz);
+        bool prevVrr = false;
+        snapshotDisplayScaleAndHz(d, &prevScale, &prevHz, &prevVrr);
         printDisplayStatus("before", d);
         double t0 = now_ms();
         int rc = 0;
@@ -357,7 +380,7 @@ int main(int argc, const char *argv[]) {
 
         double wantScale = explicitScale > 0.5 ? explicitScale : (keepScale ? prevScale : 0.0);
         if (wantScale > 0.5) {
-            applyScale(d, wantScale, prevHz);
+            applyScale(d, wantScale, prevHz, prevVrr);
             printDisplayStatus("after-scale", d);
         }
         return rc;

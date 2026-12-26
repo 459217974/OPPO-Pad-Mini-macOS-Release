@@ -50,6 +50,8 @@ BUILDS = {
 if ARCH != 'arm64e' or not MACOS or BUILD not in BUILDS:
     raise SystemExit(f'OPD2515 driver builder targets arm64e macOS {" or ".join(BUILDS)}, got {ARCH} macos={MACOS} build={BUILD}')
 KERNELCACHE_SHA256, BACKLIGHT_IMPORTS = BUILDS[BUILD]
+# IOAVVideoTimingElement's IsPreferred byte (setIsPreferred / copyProperties, 26C91); 0 leaves the flag alone.
+IOAV_TIMING_PREFERRED = {'26C91': 0x90}.get(BUILD, 0)
 
 ROOT = Path(__file__).resolve().parents[1]
 KITS = ROOT / 'kits/opd2515'
@@ -445,6 +447,8 @@ nld_patches = [
         'extern bool opd2515_dpu_direct_ok(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern void opd2515_dpu_set_variable(bool on);\n'
+        'extern bool opd2515_dpu_get_variable(void);\n'
+        'void sm8845_usbcon_printf(const char *fmt, ...);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
         'extern uint32_t opd2515_dpu_get_panel_fps(void);\n'
         'extern uint32_t opd2515_dpu_fps_epoch(void);\n'
@@ -598,7 +602,12 @@ nld_patches = [
     ),
     (
         '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);',
-        '        vsyncHz=hz;vsyncTimer=timer;if(!dpout)native_legacy_vsync_observed(4,hz);',
+        '        vsyncHz=hz;vsyncTimer=timer;if(!dpout)native_legacy_vsync_observed(4,hz);\n'
+        '        if(!dpout && opd2515_disp::bootVariable(hz,native_legacy_variable_allowed())) {\n'
+        '            __atomic_store_n(&opd2515_ui_vrr_en,opd2515_disp::kRefreshRangeVariable,__ATOMIC_RELEASE);\n'
+        '            opd2515_dpu_set_variable(true);\n'
+        '            native_legacy_set_refresh_properties(this);\n'
+        '        }',
     ),
     (
         '        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}',
@@ -1102,6 +1111,10 @@ nld_patches = [
         '                memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);\n'
         '            };\n'
         '            ident(color,kDisplayColorID,(uint32_t)kDisplayColorID);\n'
+        '            // IOAVVideoTimingElement::setIsPreferred stores the flag that copyProperties reports as IsPreferred.\n'
+        '            auto markPreferred=[](OSObject *element){\n'
+        '                if(OPD2515_IOAV_TIMING_PREFERRED)reinterpret_cast<uint8_t *>(element)[OPD2515_IOAV_TIMING_PREFERRED]=1;\n'
+        '            };\n'
         '            if(!colors->setObject(color) || !timingColors->setObject(color))break;\n'
         '            bool timingsOk=true;\n'
         '            if(dpout && dpoL) {\n'
@@ -1150,6 +1163,7 @@ nld_patches = [
         '                    OSObject *t=native_legacy_ioav_timing(timingData,2,4);\n'
         '                    if(!t){timingsOk=false;break;}\n'
         '                    ident(t,spec.timingId,spec.score);\n'
+        '                    if(opd2515_disp::isPreferredTiming(spec.timingId))markPreferred(t);\n'
         '                    native_legacy_ioav_timing_colors(t,timingColors);\n'
         '                    const bool added=timings->setObject(t);\n'
         '                    t->release();\n'
@@ -2060,19 +2074,28 @@ nld_patches = [
         '        const auto *spec=opd2515_disp::findModeByTimingId(timingID);\n'
         '        if(colorID!=kDisplayColorID || !spec)return kIOReturnBadArgument;\n'
         '        const bool change=spec->hz != vsyncHz;\n'
-        '        // The ProMotion mode and its fixed-rate twin send the same timing: both run the panel between 60 Hz and its rate.\n'
-        '        const uint32_t vrr=(opd2515_disp::isVariableTiming(timingID) && native_legacy_variable_allowed())?2u:0u;\n'
-        '        const bool vrrChange=vrr!=__atomic_load_n(&opd2515_ui_vrr_en,__ATOMIC_ACQUIRE);\n'
+        '        // The 120 Hz timing is ProMotion (Opd2515DisplayProto.h). Leaving it clears the flag before the rate changes;\n'
+        '        // entering it sets the flag once the panel runs at 120 Hz.\n'
+        '        opd2515_disp::ModeSwitchPlan plan{};\n'
+        '        (void)opd2515_disp::planModeSwitch(timingID,vsyncHz,opd2515_dpu_get_variable(),native_legacy_variable_allowed(),plan);\n'
+        '        if(plan.clearFirst) {\n'
+        '            opd2515_dpu_set_variable(false);\n'
+        '            __atomic_store_n(&opd2515_ui_vrr_en,plan.refreshRange,__ATOMIC_RELEASE);\n'
+        '        }\n'
         '        // On failure the panel, the vsync timer and the published mode all stay at the previous rate.\n'
         '        if(change && !opd2515_dpu_set_fps(spec->hz)) {\n'
         '            IOLog("OPD2515-DISP: setDigitalOutMode timingID=%u: the panel did not switch to %u Hz\\n",timingID,spec->hz);\n'
         '            return kIOReturnIOError;\n'
         '        }\n'
-        '        opd2515_dpu_set_variable(vrr!=0u);\n'
-        '        __atomic_store_n(&opd2515_ui_vrr_en,vrr,__ATOMIC_RELEASE);\n'
+        '        if(plan.setAfter) {\n'
+        '            __atomic_store_n(&opd2515_ui_vrr_en,plan.refreshRange,__ATOMIC_RELEASE);\n'
+        '            opd2515_dpu_set_variable(true);\n'
+        '        }\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
         '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
-        '        if(!change && vrrChange)native_legacy_set_refresh_properties(this);\n'
+        '        if(plan.republish)native_legacy_set_refresh_properties(this);\n'
+        '        // Kept in kern.opd2515.klog: which timing WindowServer sent, and when, next to the panel\'s rate switches.\n'
+        '        sm8845_usbcon_printf("[disp] mode timing=%u %u Hz %s\\r\\n",timingID,spec->hz,plan.variable?"ProMotion":"fixed");\n'
         '        if(change) {\n'
         '            vsyncHz=spec->hz;\n'
         '            nanoseconds_to_absolutetime(1000000000ull/spec->hz,&vsyncInterval);\n'
@@ -2177,7 +2200,8 @@ nld_src = OUT / 'NativeLegacyDisplay.cpp'
 write_if_changed(nld_src, nld_patched)
 
 obj = OUT / 'NativeLegacyDisplay.o'
-compile_cpp(nld_src, obj, ('-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)), werror=True)
+compile_cpp(nld_src, obj, ('-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS),
+                          f'-DOPD2515_IOAV_TIMING_PREFERRED={IOAV_TIMING_PREFERRED}'), werror=True)
 check_object(obj.read_bytes(), 'NativeLegacyDisplay')
 print(f'NativeLegacyDisplay (Stage 5C patched): -Werror build and {TRIPLE} object audit passed')
 raw = obj.read_bytes()

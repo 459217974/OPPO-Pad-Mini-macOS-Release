@@ -5,10 +5,24 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef bool (*SLSIsDisplayModeVRRFn)(CGDirectDisplayID display, int modeNumber);
+// SkyLight's IsVRR for a mode (the ProMotion mode); SkyLight's mode number is the mode's IODisplayModeID.
+static bool displayModeIsVRR(CGDirectDisplayID d, CGDisplayModeRef mode) {
+    static SLSIsDisplayModeVRRFn fn = NULL;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (h) fn = (SLSIsDisplayModeVRRFn)dlsym(h, "SLSIsDisplayModeVRR");
+    }
+    return fn && mode && fn(d, CGDisplayModeGetIODisplayModeID(mode));
+}
 
 static void printCurrent(CGDirectDisplayID d) {
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
@@ -16,8 +30,8 @@ static void printCurrent(CGDirectDisplayID d) {
     size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
     size_t pw = CGDisplayModeGetPixelWidth(cur), ph = CGDisplayModeGetPixelHeight(cur);
     double eff = w ? (1680.0 / (double)(w < h ? w : h)) : 0.0;
-    printf("current: %zux%zu pt (%zux%zu px @ %.1f Hz, eff=%.2fx)\n",
-           w, h, pw, ph, CGDisplayModeGetRefreshRate(cur), eff);
+    printf("current: %zux%zu pt (%zux%zu px @ %.1f Hz%s, eff=%.2fx)\n",
+           w, h, pw, ph, CGDisplayModeGetRefreshRate(cur), displayModeIsVRR(d, cur) ? " ProMotion" : "", eff);
     CGDisplayModeRelease(cur);
 }
 
@@ -63,6 +77,7 @@ int main(int argc, const char *argv[]) {
         CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
         BOOL landscape = cur && (CGDisplayModeGetWidth(cur) > CGDisplayModeGetHeight(cur));
         double curHz = cur ? CGDisplayModeGetRefreshRate(cur) : 0.0;
+        bool curVrr = displayModeIsVRR(d, cur);
         if (cur) CGDisplayModeRelease(cur);
 
         size_t tw = 0, th = 0;
@@ -88,6 +103,7 @@ int main(int argc, const char *argv[]) {
         CGDisplayModeRef best = NULL;
         double bestHzDiff = 1e9;
         double bestHz = -1.0;
+        bool bestVrr = false;
         for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
             CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
             size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
@@ -95,9 +111,12 @@ int main(int argc, const char *argv[]) {
             if (w == tw && h == th && pw == w * 2) {
                 double hz = CGDisplayModeGetRefreshRate(m);
                 double hzDiff = (curHz > 0.0) ? fabs(hz - curHz) : 0.0;
+                bool vrr = displayModeIsVRR(d, m);
                 BOOL better = NO;
                 if (!best) {
                     better = YES;
+                } else if (vrr != bestVrr) {
+                    better = (vrr == curVrr); // ProMotion stays ProMotion, a fixed rate stays fixed
                 } else if (curHz > 0.0) {
                     if (hzDiff < bestHzDiff - 0.01 ||
                         (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
@@ -110,6 +129,7 @@ int main(int argc, const char *argv[]) {
                     best = m;
                     bestHzDiff = hzDiff;
                     bestHz = hz;
+                    bestVrr = vrr;
                 }
             }
         }

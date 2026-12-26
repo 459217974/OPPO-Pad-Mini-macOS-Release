@@ -41,6 +41,9 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
                                                # variable=1：「系统设置 → 显示器 → 刷新率」选的是 ProMotion，静止时降到 60 Hz；0：选的是固定刷新率，面板锁在该档
+                                               # 菜单和 ProMotion MacBook Pro 一样：ProMotion 加固定档 144/90/60 Hz，没有单独的固定 120 Hz（120 Hz 是 ProMotion 的上限）
+                                               # 120 Hz 档带 IsPreferred，新装时系统优先选它当默认；升级前选过固定档的，系统保留那一档，要用 ProMotion 就在菜单里选一次
+                                               # kern.opd2515.klog 里的 [disp] mode timing=…：WindowServer 每次下发的档位（1000 = ProMotion）
                                                # merged/split：一次触发发完全部命令 / 逐条发送的次数；merge=0：合并发送失败过，改为逐条
                                                # overrun：命令发完前下一帧已开始；late_seen：发现得晚，无法判断先后
                                                # verify_fail=0、merge_fail=0 只说明选帧率的第 1 条命令（0x2F）生效，其余 8 条用 fps_check 核对

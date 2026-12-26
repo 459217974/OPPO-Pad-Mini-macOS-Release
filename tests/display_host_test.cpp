@@ -959,7 +959,41 @@ static void test_dpu_fault_rule() {
     assert(lines == 13u);
 }
 
+// setDigitalOutMode's decisions for the built-in panel: the 120 Hz timing is ProMotion, the flag is cleared before leaving it
+// and set after entering it, and a same-rate switch republishes the refresh range.
+static void testModeSwitchPlan() {
+    ModeSwitchPlan p{};
+    assert(!planModeSwitch(999u, 120u, false, true, p));
+    // Fixed 90 Hz -> ProMotion: rate first, flag after.
+    assert(planModeSwitch(kTimingId120Hz, 90u, false, true, p));
+    assert(p.hz == 120u && p.rateChange && p.variable && !p.clearFirst && p.setAfter && !p.republish);
+    assert(p.refreshRange == kRefreshRangeVariable);
+    // ProMotion -> fixed 90 Hz: flag cleared before the rate changes.
+    assert(planModeSwitch(kTimingId90Hz, 120u, true, true, p));
+    assert(p.hz == 90u && p.rateChange && !p.variable && p.clearFirst && !p.setAfter && !p.republish);
+    assert(p.refreshRange == kRefreshRangeFixed);
+    // ProMotion -> 144 Hz and 60 Hz stay fixed.
+    assert(planModeSwitch(kTimingId144Hz, 120u, true, true, p) && !p.variable && p.clearFirst);
+    assert(planModeSwitch(kTimingId60Hz, 120u, true, true, p) && !p.variable && p.clearFirst);
+    // The ProMotion timing again: nothing to do.
+    assert(planModeSwitch(kTimingId120Hz, 120u, true, true, p));
+    assert(!p.rateChange && p.variable && !p.clearFirst && !p.setAfter && !p.republish);
+    // Same rate, ProMotion turned on (boot rate already 120 Hz with the flag off): republish only.
+    assert(planModeSwitch(kTimingId120Hz, 120u, false, true, p));
+    assert(!p.rateChange && p.variable && p.setAfter && p.republish);
+    // Boot-arg dpu-vrr=0: the 120 Hz timing is a fixed rate and clears a flag left on.
+    assert(planModeSwitch(kTimingId120Hz, 120u, true, false, p));
+    assert(!p.variable && p.clearFirst && p.republish && p.refreshRange == kRefreshRangeFixed);
+    // Boot: ProMotion on exactly when the boot rate is the ProMotion timing's.
+    assert(bootVariable(120u, true) && !bootVariable(120u, false));
+    assert(!bootVariable(90u, true) && !bootVariable(144u, true) && !bootVariable(60u, true) && !bootVariable(75u, true));
+    // IsPreferred goes to the ProMotion timing only.
+    assert(isPreferredTiming(kTimingId120Hz) && !isPreferredTiming(kTimingId144Hz) && !isPreferredTiming(kTimingId90Hz) &&
+           !isPreferredTiming(kTimingId60Hz));
+}
+
 int main() {
+    testModeSwitchPlan();
     test_dpu_fault_rule();
     testRefreshDecisions();
     testRefreshFailures();
@@ -979,6 +1013,6 @@ int main() {
     test_rgb_layer_max_scale();
     test_dpu_vblank_irq_state_machine();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, automatic refresh)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, automatic refresh, ProMotion mode switch)\n");
     return 0;
 }

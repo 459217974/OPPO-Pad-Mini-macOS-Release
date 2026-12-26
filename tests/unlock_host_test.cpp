@@ -585,13 +585,20 @@ static void testDisplayOrientationAlignment() {
     CHECK(shouldReconcileDesktopOnResume(saved, 0),
           "autoRotate=false desktop must reconcile 0deg -> 180deg after reboot");
 
-    // The mode for a scale: nearest size first, then the refresh rate in use
-    auto fit = [](double sizeDiff, double hz) { DisplayModeFit f; f.sizeDiff = sizeDiff; f.refreshHz = hz; return f; };
-    CHECK(isBetterDisplayMode(fit(0, 60), fit(4, 144), 144.0), "a nearer size beats a nearer refresh rate");
-    CHECK(isBetterDisplayMode(fit(0, 120), fit(0, 144), 120.0), "the same size at the wanted refresh rate wins");
-    CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 120), 120.0), "the wanted refresh rate stays chosen");
-    CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 60), 0.0), "the first mode stays when no refresh rate is wanted");
-    CHECK(isBetterDisplayMode(fit(600, 60), DisplayModeFit{}, 0.0), "any mode beats no mode");
+    // The mode for a scale: nearest size first, then the current mode's ProMotion state, then the refresh rate in use
+    auto fit = [](double sizeDiff, double hz, bool vrr = false) {
+        DisplayModeFit f; f.sizeDiff = sizeDiff; f.refreshHz = hz; f.vrr = vrr; return f;
+    };
+    CHECK(isBetterDisplayMode(fit(0, 60), fit(4, 144), 144.0, false), "a nearer size beats a nearer refresh rate");
+    CHECK(isBetterDisplayMode(fit(0, 120), fit(0, 144), 120.0, false), "the same size at the wanted refresh rate wins");
+    CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 120), 120.0, false), "the wanted refresh rate stays chosen");
+    CHECK(!isBetterDisplayMode(fit(0, 144), fit(0, 60), 0.0, false), "the first mode stays when no refresh rate is wanted");
+    CHECK(isBetterDisplayMode(fit(600, 60), DisplayModeFit{}, 0.0, false), "any mode beats no mode");
+    CHECK(isBetterDisplayMode(fit(0, 120, true), fit(0, 120), 120.0, true), "ProMotion stays ProMotion at a new size");
+    CHECK(!isBetterDisplayMode(fit(0, 120), fit(0, 120, true), 120.0, true), "the fixed twin does not replace ProMotion");
+    CHECK(isBetterDisplayMode(fit(0, 120), fit(0, 120, true), 120.0, false), "a fixed 120 Hz mode stays fixed");
+    CHECK(!isBetterDisplayMode(fit(0, 120, true), fit(0, 90), 90.0, false), "a fixed rate never turns into ProMotion");
+    CHECK(isBetterDisplayMode(fit(0, 120, true), fit(4, 120, true), 120.0, false), "size still decides first");
     CHECK(isWantedDisplaySize(fit(1, 144)) && !isWantedDisplaySize(fit(420, 144)) && !isWantedDisplaySize(DisplayModeFit{}),
           "without the 2.5x mode, 2x is not taken for it and the current mode stays");
     CHECK(scaledModeLostRefreshRate(2500u, 144.0, 60.0), "a scaled mode that fell to 60 Hz is set again");

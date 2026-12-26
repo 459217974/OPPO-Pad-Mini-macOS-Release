@@ -409,8 +409,8 @@ struct OPDDisplaySensorsSettingsView: View {
 }
 
 enum OPDDisplayScale {
-    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation and at the refresh rate
-    /// in use. Each size has one mode per refresh rate.
+    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation, at the refresh rate in use
+    /// and with the same ProMotion state. Each size has one mode per refresh rate, and a ProMotion mode.
     static func mode(for factor: Double) -> CGDisplayMode? {
         let d = opdResolveBuiltinDisplayID()
         guard let cur = CGDisplayCopyDisplayMode(d) else { return nil }
@@ -419,12 +419,26 @@ enum OPDDisplayScale {
         guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return nil }
         return OPDDisplayScaleCore.selectBestHiDpiModeIndex(
             candidates: modes.map {
-                OPDDisplayModeCandidate(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth, refreshRate: $0.refreshRate)
+                OPDDisplayModeCandidate(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth, refreshRate: $0.refreshRate,
+                                        isVRR: isVRR(d, $0))
             },
             targetWidth: tw,
             targetHeight: th,
-            preferredRefreshRate: cur.refreshRate
+            preferredRefreshRate: cur.refreshRate,
+            preferredVRR: isVRR(d, cur)
         ).map { modes[$0] }
+    }
+
+    private typealias IsModeVRRFn = @convention(c) (CGDirectDisplayID, Int32) -> Bool
+    private static let isModeVRRFn: IsModeVRRFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let sym = dlsym(h, "SLSIsDisplayModeVRR") else { return nil }
+        return unsafeBitCast(sym, to: IsModeVRRFn.self)
+    }()
+
+    /// SkyLight's IsVRR for a mode (the ProMotion mode); SkyLight's mode number is the mode's IODisplayModeID.
+    static func isVRR(_ display: CGDirectDisplayID, _ mode: CGDisplayMode) -> Bool {
+        isModeVRRFn?(display, mode.ioDisplayModeID) ?? false
     }
 
     static func apply(_ mode: CGDisplayMode) -> CGError {

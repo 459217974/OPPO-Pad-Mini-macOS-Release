@@ -1287,6 +1287,7 @@ inline uint32_t clampDisplayScaleMilli(uint32_t scaleMilli) {
 struct DisplayModeFit {
     double sizeDiff  = 1e9;  // width and height difference to the wanted size, in points
     double refreshHz = 0.0;
+    bool   vrr       = false; // SkyLight's IsVRR: the ProMotion mode, listed next to the fixed mode of the same rate
 };
 
 // Whether the mode found is the wanted size, up to rounding. When the wanted scale does not exist, for example after its
@@ -1295,10 +1296,12 @@ inline bool isWantedDisplaySize(const DisplayModeFit &fit) {
     return fit.sizeDiff <= 4.0;
 }
 
-// The mode list holds one entry per refresh rate for each size. Size decides first; among equal sizes the entry nearest to
-// wantHz wins, and the first one when wantHz is unknown.
-inline bool isBetterDisplayMode(const DisplayModeFit &candidate, const DisplayModeFit &best, double wantHz) {
+// The mode list holds one entry per refresh rate for each size, and with ProMotion a ProMotion entry next to the fixed entry
+// of its rate. Size decides first; among equal sizes the entry whose ProMotion state is wantVrr (the current mode's), then
+// the entry nearest to wantHz wins, and the first one when wantHz is unknown.
+inline bool isBetterDisplayMode(const DisplayModeFit &candidate, const DisplayModeFit &best, double wantHz, bool wantVrr) {
     if (candidate.sizeDiff != best.sizeDiff) return candidate.sizeDiff < best.sizeDiff;
+    if (candidate.vrr != best.vrr) return candidate.vrr == wantVrr;
     if (!(wantHz > 0.0)) return false;
     return std::fabs(candidate.refreshHz - wantHz) + 0.01 < std::fabs(best.refreshHz - wantHz);
 }
@@ -1309,6 +1312,14 @@ inline bool scaledModeLostRefreshRate(uint32_t scaleMilli, double beforeHz, doub
     const uint32_t off = scaleMilli > kDefaultDisplayScaleMilli ? scaleMilli - kDefaultDisplayScaleMilli
                                                                : kDefaultDisplayScaleMilli - scaleMilli;
     return off > 25u && std::fabs(nowHz - beforeHz) > 0.5;
+}
+
+// Whether a rotation at a scale other than 2x kept the size but swapped the ProMotion mode for its fixed twin, or back.
+inline bool scaledModeLostProMotion(uint32_t scaleMilli, bool beforeVrr, bool nowVrr) {
+    if (scaleMilli < 1000u || beforeVrr == nowVrr) return false;
+    const uint32_t off = scaleMilli > kDefaultDisplayScaleMilli ? scaleMilli - kDefaultDisplayScaleMilli
+                                                               : kDefaultDisplayScaleMilli - scaleMilli;
+    return off > 25u;
 }
 
 inline uint32_t computeLockscreenTargetRotation(const DisplayAlignState &saved, int liveDisplayDeg) {

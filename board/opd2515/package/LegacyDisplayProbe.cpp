@@ -282,7 +282,7 @@ volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
 extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (frames go out at the panel rate, product default); 24..90=experiment-only pacing
-extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range (fb vrr 1), 2=60..hz (ProMotion selected)
+extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // IOMFBDisplayRefresh range, written only by the built-in panel (boot timing, setDigitalOutMode): 0=obey vsync-fixed, 2=60..hz (ProMotion selected)
 extern "C" uint32_t opd2515_dpu_get_panel_fps(void);
 extern "C" void opd2515_dpu_refresh_note_frame(uint64_t nowAbs);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
@@ -892,12 +892,9 @@ static int opd2515FbUsbconCmd(const char *line) {
                              __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_ACQUIRE));
         return 1;
     }
-    if (strncmp(arg, "vrr", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
-        const char *p = arg + 3;
-        while (*p == ' ') p++;
-        if (*p == '0' || strcmp(p, "off") == 0) __atomic_store_n(&opd2515_ui_vrr_en, 0u, __ATOMIC_RELEASE);
-        else if (*p == '1' || strcmp(p, "on") == 0) __atomic_store_n(&opd2515_ui_vrr_en, 1u, __ATOMIC_RELEASE);
-        sm8845_usbcon_printf("\r\n[fb] vrr=%u (takes effect on next refresh-property update)\r\n",
+    if (strcmp(arg, "vrr") == 0) {
+        // Read only: the range follows the mode chosen in System Settings > Displays > Refresh Rate.
+        sm8845_usbcon_printf("\r\n[fb] vrr=%u (0=fixed rate, 2=ProMotion 60..120 Hz)\r\n",
                              __atomic_load_n(&opd2515_ui_vrr_en, __ATOMIC_ACQUIRE));
         return 1;
     }

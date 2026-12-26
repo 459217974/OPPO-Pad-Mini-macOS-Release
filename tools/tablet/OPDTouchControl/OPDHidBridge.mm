@@ -40,6 +40,26 @@ static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
     return fn(d, deg);
 }
 
+typedef bool (*SLSIsDisplayModeVRRFn)(CGDirectDisplayID display, int modeNumber);
+// SkyLight's IsVRR for a mode (the ProMotion mode); SkyLight's mode number is the mode's IODisplayModeID.
+static bool displayModeIsVRR(CGDirectDisplayID d, CGDisplayModeRef mode) {
+    static SLSIsDisplayModeVRRFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (h) fn = (SLSIsDisplayModeVRRFn)dlsym(h, "SLSIsDisplayModeVRR");
+    });
+    return fn && mode && fn(d, CGDisplayModeGetIODisplayModeID(mode));
+}
+
+static bool currentModeVRR(CGDirectDisplayID d) {
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+    if (!cur) return false;
+    const bool vrr = displayModeIsVRR(d, cur);
+    CGDisplayModeRelease(cur);
+    return vrr;
+}
+
 static double currentEffectiveScale(CGDirectDisplayID d) {
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return 0.0;
@@ -57,22 +77,26 @@ static double currentRefreshHz(CGDirectDisplayID d) {
     return hz;
 }
 
-// Sets the HiDPI mode of targetEff, if it exists. wantHz is the refresh rate from before a rotation, 0 to keep the current one.
-static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double wantHz) {
+// Sets the HiDPI mode of targetEff, if it exists. wantHz is the refresh rate from before a rotation, 0 to keep the current one;
+// wantVrr is whether that mode was ProMotion, -1 to keep the current mode's state.
+static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double wantHz, int wantVrr) {
     if (targetEff <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
     double curHz = CGDisplayModeGetRefreshRate(cur);
+    const bool curVrr = displayModeIsVRR(d, cur);
     BOOL landscape = (cw > ch);
     CGDisplayModeRelease(cur);
+    const bool keepVrr = wantVrr < 0 ? curVrr : wantVrr != 0;
 
     size_t shortTarget = (size_t)llround(1680.0 / targetEff);
     size_t longTarget  = (size_t)llround(2520.0 / targetEff);
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
     uint32_t targetMilli = (uint32_t)llround(targetEff * 1000.0);
-    if (cw == tw && ch == th && !opd_unlock::scaledModeLostRefreshRate(targetMilli, wantHz, curHz)) return;
+    if (cw == tw && ch == th && !opd_unlock::scaledModeLostRefreshRate(targetMilli, wantHz, curHz) &&
+        !opd_unlock::scaledModeLostProMotion(targetMilli, keepVrr, curVrr)) return;
     if (wantHz <= 0.0) wantHz = curHz;
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
@@ -90,7 +114,8 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double wan
         opd_unlock::DisplayModeFit fit;
         fit.sizeDiff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
         fit.refreshHz = CGDisplayModeGetRefreshRate(m);
-        if (opd_unlock::isBetterDisplayMode(fit, bestFit, wantHz)) { bestFit = fit; best = m; }
+        fit.vrr = displayModeIsVRR(d, m);
+        if (opd_unlock::isBetterDisplayMode(fit, bestFit, wantHz, keepVrr)) { bestFit = fit; best = m; }
     }
     if (best && opd_unlock::isWantedDisplaySize(bestFit)) {
         CGDisplayConfigRef cfg = NULL;
@@ -583,6 +608,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     const CGDirectDisplayID builtinBefore = builtinDisplayIn(beforeDisplays);
     double savedScale = currentEffectiveScale(builtinBefore);
     double savedHz = currentRefreshHz(builtinBefore);
+    const int savedVrr = currentModeVRR(builtinBefore) ? 1 : 0;
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
     }
@@ -602,7 +628,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             if (savedScale > 0.5 &&
                 opd2515_orient::shouldPreserveBuiltinHiDpiScale(static_cast<uint32_t>(d),
                                                                 static_cast<uint32_t>(builtinBefore))) {
-                preserveHiDPIScale(d, savedScale, savedHz);
+                preserveHiDPIScale(d, savedScale, savedHz, savedVrr);
             }
             guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
@@ -836,7 +862,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         uint32_t curScale = readCurrentEffectiveScaleMilli(d);
         int32_t diff = (int32_t)curScale - (int32_t)saved.scaleMilli;
         if (curScale > 0u && (diff > 25 || diff < -25)) {
-            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0, 0.0);
+            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0, 0.0, -1);
         }
     }
 }
