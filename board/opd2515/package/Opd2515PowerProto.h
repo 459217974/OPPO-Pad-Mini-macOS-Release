@@ -861,8 +861,10 @@ struct CpuGovConfig {
 
 // `opd-gov-early`: when the CPU governor and the thermal limits start, in ms after the driver. The rest of `opd-stage7`
 // always starts at kGovStartMs. 0 = together with the rest, 1 = at 6 s, when the drivers have settled; other values are ms.
+// Without the argument it is kGovEarlyDefault.
 constexpr uint32_t kGovStartMs = 75000u;
 constexpr uint32_t kGovEarlyMs = 6000u;
+constexpr uint32_t kGovEarlyDefault = 1u;
 inline uint32_t govEarlyMs(uint32_t arg) {
     if (arg == 0u || arg >= kGovStartMs) return 0u;
     return arg < kGovEarlyMs ? kGovEarlyMs : arg;

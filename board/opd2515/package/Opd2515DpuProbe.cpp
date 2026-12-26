@@ -351,7 +351,7 @@ static volatile uint32_t gSavedAutoref = 0x80000001u;
 static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
 static IOLock *gCb3Lock = nullptr;
-static volatile uint32_t gFaultKeep = 0u;  // kern.opd2515.dpu_fault_keep; 0: the first fault ends direct scan-out until the next restart
+static volatile uint32_t gFaultKeep = 1u;  // kern.opd2515.dpu_fault_keep; 0: the first fault ends direct scan-out until the next restart
 static volatile uint32_t gFaultTest = 0u;  // so many flips see a fault that is none
 static bool gFaultTestExternal = false;    // ... of the external display
 static opd2515_dpufault::State gPanelFaults = {}, gDpoFaults = {};  // written under gCb3Lock
@@ -907,7 +907,7 @@ static bool gMergeOff  = false;                      // guarded by gDsiLock: one
 static bool gMergeBad  = false;                      // guarded by gDsiLock: the register check found a difference
 static bool gMergeLast = false;                      // guarded by gDsiLock: the latest batch went out by one trigger
 static thread_call_t gRefreshCall = nullptr;
-static volatile uint32_t gRefreshMode = opd2515_refresh::kModeOff; // copy of gRefresh.mode for the frame path
+static volatile uint32_t gRefreshMode = opd2515_refresh::kModeOn;  // copy of gRefresh.mode for the frame path
 static volatile uint32_t gRefreshLow  = 0u;          // the panel is below the selected rate: activity must raise it
 static volatile uint64_t gRefreshFramesNs = 0u;
 static volatile uint64_t gRefreshHoldNs   = 0u;
@@ -1988,6 +1988,7 @@ bool opd2515_dpu_direct_start(void) {
     sm8845_usbcon_printf(
         "\r\n[dpu] DIRECT SCANOUT LIVE! CB%u (SMR%u, VA64=%u) 4x32MiB@0x%08x fr=%u->%u(+%u/100ms) UFS_CB0=%s\r\n",
         gDir.bank, smrIdx, gDir.va64 ? 1u : 0u, kSlotBase, fr0, fr1, fr1 - fr0, ufsOk ? "INTACT" : "CHANGED!");
+    kickRefresh();  // the automatic refresh rate is on from boot and needs the frame counter mapped here: its timer starts now
     return true;
 }
 

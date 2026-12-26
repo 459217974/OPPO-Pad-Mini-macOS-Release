@@ -96,8 +96,8 @@ volatile uint32_t vt_host_size_change = 1;
 // (LostFrame) they are dropped up to the next sync sample. 0: only a frame too large for the device lets the kept ones go.
 volatile uint32_t vt_host_lost_frame = 0;
 // kern.opd2515.vt_keep, `video keep`; from the next picture on. 1: the guest's pool surfaces stay wired and mapped for the device between
-// pictures (VtKeep.h), while the system has enough memory. 0: each is made ready for its picture and let go after it.
-volatile uint32_t vt_host_keep = 0;
+// pictures (VtKeep.h), while the system has enough memory; the default. 0: each is made ready for its picture and let go after it.
+volatile uint32_t vt_host_keep = 1;
 KeepCounts vt_host_kept;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;

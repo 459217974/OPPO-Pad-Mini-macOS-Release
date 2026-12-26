@@ -684,8 +684,8 @@ struct Stage7GovState {
 
 static Stage7GovState gGov = {};
 
-// kern.opd2515.cpu_disk: 1 = the CPU stays ready while the storage works, see DiskFloor.
-extern "C" { volatile uint32_t opd2515_cpu_disk = 0u; }
+// kern.opd2515.cpu_disk: 1 (the default) = the CPU stays ready while the storage works, see DiskFloor.
+extern "C" { volatile uint32_t opd2515_cpu_disk = 1u; }
 // kern.opd2515.dark_busy_boost: 1 = higher clocks for work that goes on with the screen off.
 extern "C" { volatile uint32_t opd2515_dark_busy_boost = 0u; }
 extern "C" { volatile uint32_t opd2515_thermal_blind_seen = 0u; }
@@ -3515,7 +3515,7 @@ static void govStartEarly(uint32_t afterMs) {
 }
 
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    uint32_t early = 0u;
+    uint32_t early = kGovEarlyDefault;
     (void)PE_parse_boot_argn("opd-gov-early", &early, sizeof(early));
     early = govEarlyMs(early);
     if (early != 0u) {

@@ -2477,7 +2477,7 @@ struct GpuHangRegs {
     GpuSmmuFault smmu;
 };
 struct GpuRecovery {
-    volatile uint32_t on;                // kern.opd2515.gpu_recover, 0 at boot
+    volatile uint32_t on = 1u;           // kern.opd2515.gpu_recover, 1 at boot; 0 when the GPU service does not start
     volatile uint32_t dead;              // a restart failed or none was left: the GPU stays off until the next boot
     volatile uint32_t force;             // kInjectRestart or kInjectLost
     volatile uint32_t waiting;           // threads in opd2515_gpu_wait
@@ -4579,12 +4579,14 @@ void runGpuProbe(void *arg, wait_result_t) {
         if (!gmuOk) {
             sm8845_usbcon_printf("\r\n[gpu] bringup FAILED (mem=%u pwr=%u smmu=%u gmu=%u chip=0x%08x)\r\n",
                                  gmuMemOk ? 1u : 0u, pwrOk ? 1u : 0u, smmuOk ? 1u : 0u, gmuOk ? 1u : 0u, gChipId);
+            __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);
         }
         if (gmuOk) {
             ok = (mode >= 4) ? coreUp(mode) : true;
             if (!ok) {
                 sm8845_usbcon_printf("\r\n[gpu] coreUp FAILED (mode=%u chip=0x%08x)\r\n", mode, gChipId);
             }
+            if (!ok || mode < 7) __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);  // no GPU service, nothing to restart
             if (ok && mode >= 7) {
                 gFixedGpuOpp = oppSpeed;
                 gSubmitLock = IOLockAlloc();
@@ -4595,6 +4597,8 @@ void runGpuProbe(void *arg, wait_result_t) {
                 gRec.journal.jobs = static_cast<opd2515_gpu_recovery::Job *>(
                     IOMallocZeroData(sizeof(opd2515_gpu_recovery::Job) * opd2515_gpu_recovery::kJobs));
                 gRec.savedRing = static_cast<volatile uint32_t *>(IOMallocData(kRingSize));
+                // The same conditions as opd2515_gpu_recover_set(): without them the recovery is off from the start.
+                if (!gRec.journal.jobs || !gRec.savedRing || !gTook.cx) __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);
                 if (gSubmitLock && gSpaceLock && gHfiLock && gSpaces) {
                     gLastFence = gFenceView ? gFenceView[kFenceOff / 4u] : 32u;
                     gCurSpace = kSpaceKernel;
@@ -5826,7 +5830,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
 
 void opd2515_gpu_probe(void) {
     unsigned level = 0;
-    if (!PE_parse_boot_argn("gpuprobe", &level, sizeof(level)) || level == 0) return;
+    if (!PE_parse_boot_argn("gpuprobe", &level, sizeof(level)) || level == 0) {
+        __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);  // no GPU service
+        return;
+    }
     sm8845_usbcon_register_cmd(opd2515GpuUsbconCmd);
     thread_t thread = nullptr;
     if (kernel_thread_start(runGpuProbe, reinterpret_cast<void *>(static_cast<uintptr_t>(level)), &thread) == KERN_SUCCESS) {

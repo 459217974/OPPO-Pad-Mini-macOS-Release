@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * opd-membench: measures and checks what the opd_ssbs=1 and opd_ish=1 kernel boot arguments change.
+ * opd-membench: measures and checks what the opd_ssbs and opd_ish kernel settings change.
  *
  *   opd-membench ssbs              time a store-then-load loop with PSTATE.SSBS clear and set (a few seconds)
  *   opd-membench mem               random access latency and core-to-core round trip (under 30 s)

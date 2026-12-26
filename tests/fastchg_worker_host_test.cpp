@@ -611,7 +611,7 @@ static void testCharges() {
     int32_t icl = 0;
     at(60000u, [&] { mv = W.mv; icl = W.fw[kPropIclOrSusp]; });
     run(90);
-    assert(W.asked9 == 1u && mv == 9000u && icl == 2000000 && W.mv == 5000u);
+    assert(W.asked9 == 1u && mv == 9000u && icl == 1500000 && W.mv == 5000u);  // fixed 9 V: 13.5 W (kPd9vMaxMa)
 }
 
 // A computer: D+/D- stay with USB, no voltage is asked for, the input is neither taken nor given back, and its limit stays within the offer.
@@ -833,7 +833,7 @@ static void testSleep() {
     gDark = true;
     run(60);
     same("9 V in a dark wake", W.asked9, 0u);
-    // But the input gets its limit, and 9 V come with the user's wake, before the limit for them.
+    // But the input gets its limit, and 9 V come with the user's wake, before the limit for them: 13.5 W (kPd9vMaxMa).
     begin(kPdFixed);
     gDark = true;
     W.fw[kPropIclOrSusp] = 500000;
@@ -849,7 +849,7 @@ static void testSleep() {
     size_t up = 0u, lim = 0u;
     for (size_t i = from; i < W.said.size(); ++i) {
         if (W.said[i].prop == kPropFixedPdMv && W.said[i].val == 9000 && up == 0u) up = i + 1u;
-        if (W.said[i].prop == kPropIclOrSusp && W.said[i].val == 2000000 && lim == 0u) lim = i + 1u;
+        if (W.said[i].prop == kPropIclOrSusp && W.said[i].val == 1500000 && lim == 0u) lim = i + 1u;
     }
     assert(up != 0u && up < lim);
 }

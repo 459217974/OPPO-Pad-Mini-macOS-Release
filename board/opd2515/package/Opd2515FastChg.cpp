@@ -1807,14 +1807,15 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTem
         traceAppendLine("PD fixed: %umV rc=%d res=%d (vbus=%dmV ibus=%dmA ibat=%dmA)",
                         wantPdOvr, rc, sres, t.vbusMv, t.ibusMa, t.ibatMa);
     }
+    const int32_t iclUa = pdFixedIclUa(plan.iclUa, __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE));
     if (t.chgSusp != 0u) {
         gFc.lastAppliedIclUa = -1; // the input is switched off; it gets its limit when it is back
-    } else if (plan.iclUa != gFc.lastAppliedIclUa) {
+    } else if (iclUa != gFc.lastAppliedIclUa) {
         int32_t sres = -1;
-        const int rc = sendSoccpSetSync(kPropIclOrSusp, plan.iclUa, &sres, nullptr);
+        const int rc = sendSoccpSetSync(kPropIclOrSusp, iclUa, &sres, nullptr);
         if (rc == 0 && sres == 0) {
-            gFc.lastAppliedIclUa = plan.iclUa;
-            traceAppendLine("PD icl: %duA -> OK", plan.iclUa);
+            gFc.lastAppliedIclUa = iclUa;
+            traceAppendLine("PD icl: %duA -> OK", iclUa);
         }
     }
     if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) > 5000u) {

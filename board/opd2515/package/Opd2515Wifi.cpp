@@ -508,7 +508,7 @@ struct WifiCtrlState {
     StaTraffic        staTraffic;
     GroupKeyRetry     groupKeys;
     QuietWatch        quietWatch;
-    volatile bool     saQueryOn = false;   // kern.opd2515.wifi_auto_rejoin, `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see wifiQuietTick()
+    volatile bool     saQueryOn = true;    // kern.opd2515.wifi_auto_rejoin, on from boot, `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see wifiQuietTick()
     bool              saQuerySent = false; // the command for it went out on this connection
     uint64_t          saQueryNextMs = 0u;  // not sent again before this, after a send that failed
     uint32_t          quietCount = 0u;     // silences found

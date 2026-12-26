@@ -56,7 +56,7 @@ struct FrameCadence {
 };
 
 struct Policy {
-    uint32_t mode = kModeOff;
+    uint32_t mode = kModeOn;   // kern.opd2515.auto_refresh, on from boot
     uint64_t idleNs = kIdleMsDefault * kMs;
     uint32_t failures = 0;     // consecutive, cleared by a confirmed switch
     bool     halted = false;   // no further drops until the setting is written again

@@ -84,12 +84,14 @@ class Wiring(unittest.TestCase):
         self.assertIn("arm_normal_sh == SH_INNER_MEMORY", added(ISH, "osfmk/arm/arm_init.c"))
         self.assertIn("#error", added(ISH, "osfmk/arm/pmap/pmap.c"))
 
-    def test_defaults_do_not_change_behaviour(self) -> None:
+    def test_defaults(self) -> None:
+        # opd_ish stays Outer Shareable; opd_ssbs is on in the kernel, so neither needs a boot argument.
         self.assertIn("arm_normal_sh = 2;", added(ISH, "osfmk/arm/pmap/pmap.c"))
-        self.assertIn('TUNABLE_WRITEABLE(int, opd_ssbs, "opd_ssbs", 0);', added(SSBS, "osfmk/arm64/status.c"))
+        self.assertIn('TUNABLE_WRITEABLE(int, opd_ssbs, "opd_ssbs", 1);', added(SSBS, "osfmk/arm64/status.c"))
+        self.assertIn("default: on", SSBS.read_text(encoding="utf-8").splitlines()[0])
         for name in ("board.toml", "configs/unixnu.toml.template"):
             text = (ROOT / "board/opd2515" / name).read_text(encoding="utf-8")
-            self.assertNotRegex(text, r"opd_(ssbs|ish)=1")
+            self.assertNotRegex(text, r"opd_(ssbs|ish)=\d")
 
     def test_ssbs_stays_off_in_the_kernel_and_without_the_feature(self) -> None:
         text = SSBS.read_text(encoding="utf-8").split("diff --git", 1)[1]

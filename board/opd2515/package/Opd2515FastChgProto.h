@@ -1411,6 +1411,14 @@ static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], 
     return sel;
 }
 
+// Fixed 9 V from a PD charger: the input takes at most 1.5 A, 13.5 W, the stock limit, for less heat.
+constexpr uint32_t kPd9vMaxMa = 1500u;
+// The input limit, uA, for the voltage the charger was asked for (`busMv`, 0 for 5 V).
+static inline int32_t pdFixedIclUa(int32_t iclUa, uint32_t busMv) {
+    const int32_t cap = static_cast<int32_t>(kPd9vMaxMa * 1000u);
+    return (busMv == 9000u && iclUa > cap) ? cap : iclUa;
+}
+
 struct PdBuckPlan {
     bool     enableCharging; // true -> ensure kPropOutputSusp = 1
     uint16_t fixedPdMv;      // 5000, 9000, or 12000

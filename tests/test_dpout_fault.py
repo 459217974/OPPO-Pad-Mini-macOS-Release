@@ -46,7 +46,7 @@ class DpoutFaultTests(unittest.TestCase):
         probe = (PACKAGE / "Opd2515DpuProbe.cpp").read_text(encoding="utf-8")
         display = "\n".join(display_replacements())
         parts = {
-            "dpout_fault_driver.inc": cut(probe, "static volatile uint32_t gFaultKeep = 0u;", "gDpoFaults = {};")
+            "dpout_fault_driver.inc": cut(probe, "static volatile uint32_t gFaultKeep = 1u;", "gDpoFaults = {};")
             + "\n"
             + cut(probe, "static uint32_t faultMs(void) {", "bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {", False)
             + cut(probe, "bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,\n", "int opd2515_dpout_register(", False),

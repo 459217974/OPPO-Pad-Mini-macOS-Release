@@ -643,7 +643,8 @@ static rr::Inputs refreshAt(uint64_t ms, uint64_t inputMs, uint64_t framesMs, ui
 
 static void testRefreshDecisions() {
     rr::Policy p;
-    assert(p.mode == rr::kModeOff); // off unless the setting is written
+    assert(p.mode == rr::kModeOn); // on from boot; kern.opd2515.auto_refresh=0 turns it off
+    p.mode = rr::kModeOff;
     assert(rr::decide(p, refreshAt(100000, 1, 1, 120, 120)).action == rr::Action::None);
     assert(rr::decide(p, refreshAt(100000, 1, 1, 120, 120)).wakeNs == 0u); // no timer while off
 

@@ -569,6 +569,12 @@ static void testUsbPdAndPpsPolicy(void) {
     const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
     assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
            pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
+    // Fixed 9 V on the bus: 13.5 W, the stock limit. 5 V (0: nothing asked for) and 12 V keep the plan's limit.
+    assert(kPd9vMaxMa * 9u == 13500u);
+    assert(pdFixedIclUa(pCool.iclUa, 9000u) == 1500000 && pdFixedIclUa(1000000, 9000u) == 1000000);
+    assert(pdFixedIclUa(computePdBuckPlan(s2, 3000, true, 61u, false).iclUa, 9000u) == 1500000);  // a 9 V/3 A charger without PPS
+    assert(pdFixedIclUa(3000000, 0u) == 3000000 && pdFixedIclUa(3000000, 5000u) == 3000000);
+    assert(pdFixedIclUa(2000000, 12000u) == 2000000);
     assert(computePdBuckPlan(s1, 499, true, 61u, false).fccUa == 700000 && computePdBuckPlan(s1, 500, true, 61u, false).fccUa == 3300000);
     assert(computePdBuckPlan(s1, 3500, true, 61u, false).fvMv == 4470 && computePdBuckPlan(s1, 3400, true, 61u, false).fvMv == 4490);
     assert(computePdBuckPlan(s1, 3400, true, 61u, false, 4470).fvMv == 4470 && computePdBuckPlan(s1, 3299, true, 61u, false, 4470).fvMv == 4490);

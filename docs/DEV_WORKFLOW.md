@@ -188,14 +188,15 @@ EOF
 
 ### 5.3 CPU 内存访问的两个实验参数
 
-两个参数都默认关闭，写在 `unixnu.toml` 的内核启动参数里，分开启用、分开测量。测量工具是 `tools/tablet/opd-membench.c`，在 Mac 上用 `clang -O2 -arch arm64 -o opd-membench opd-membench.c` 编译后复制到平板，不需要管理员权限。
+`opd_ssbs` 默认打开，`opd_ish` 默认关闭；要改都写在 `unixnu.toml` 的内核启动参数里，分开改、分开测量。测量工具是 `tools/tablet/opd-membench.c`，在 Mac 上用 `clang -O2 -arch arm64 -o opd-membench opd-membench.c` 编译后复制到平板，不需要管理员权限。
 
-**`opd_ssbs=1`：用户线程启动时允许推测性存储旁路（PSTATE.SSBS=1）**
+**`opd_ssbs`：用户线程启动时允许推测性存储旁路（PSTATE.SSBS=1），默认 1**
 
-- 收益：先写后读密集的代码（直方图、压缩、解释器）不必等前面的写入算出地址。
+- 收益：先写后读密集的代码（直方图、压缩、解释器）不必等前面的写入算出地址。平板上实测 JavaScript、JSON、排序快约 1 倍，gzip、sort 快 6% 到 25%。
 - 代价：应用失去对 Spectre v4（CVE-2018-3639）的硬件防护，受影响的主要是在同一进程内隔离不可信代码的程序，例如浏览器的 JavaScript 引擎。内核仍以 SSBS=0 运行。Linux arm64 默认也允许。
-- 测量（几秒）：`opd-membench ssbs`。处理器允许用户态改写这一位时，程序在同一进程里对比 0 和 1，关着参数也能先看收益。
-- 不重启切换：`sudo sysctl machdep.opd_ssbs=1`，只影响之后启动的线程。
+- 默认值写在内核里，不占启动参数的长度。要关闭就在启动参数里加 `opd_ssbs=0`。
+- 测量（几秒）：`opd-membench ssbs`。处理器允许用户态改写这一位时，程序在同一进程里对比 0 和 1。
+- 不重启切换：`sudo sysctl machdep.opd_ssbs=0`（或 `=1`），只影响之后启动的线程。
 
 **`opd_ish=1`：普通内存和页表遍历改为 Inner Shareable**
 

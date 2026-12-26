@@ -731,10 +731,11 @@ static void testKeep() {
         for (int i = 0; i < n; ++i) p.give(vp9(false));
         p.end();
     }
-    vt_host_keep = 0;
+    vt_host_keep = 1;
 }
 
 int main() {
+    assert(vt_host_keep == 1);  // kern.opd2515.vt_keep is on from boot, so the other tests run as the tablet does
     testLostFrame();
     testKeep();
     puts("vt_host_host_test: PASS");

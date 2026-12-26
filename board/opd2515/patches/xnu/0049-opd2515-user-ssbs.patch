@@ -1,4 +1,4 @@
-Add opd_ssbs=1: start user threads with PSTATE.SSBS set (default: off).
+Add opd_ssbs: start user threads with PSTATE.SSBS set (default: on, opd_ssbs=0 turns it off).
 
 The BCM2837 board config does not define HAS_ARM_FEAT_SSBS2, so PSR64_USER64_DEFAULT leaves SSBS clear and no user
 thread may let a load speculatively bypass an older store. Loops that store and then load pay for it. Apple's own
@@ -9,8 +9,11 @@ What it costs: with SSBS=1 a load may speculatively return the value from before
 (Spectre v4, CVE-2018-3639). Code that isolates untrusted code inside its own process (JavaScript engines, other JITs)
 loses that hardware protection. The boundary between user space and the kernel does not change: SCTLR_EL1.DSSBS stays
 0, so every exception enters EL1 with SSBS=0. HAS_ARM_FEAT_SSBS2 is not used because it also sets SSBS for EL1. When
-ID_AA64PFR1_EL1.SSBS is 2 or more, EL0 can write the bit itself (MSR SSBS), so the argument only selects the initial
+ID_AA64PFR1_EL1.SSBS is 2 or more, EL0 can write the bit itself (MSR SSBS), so the setting only selects the initial
 value.
+
+Why on by default: on this tablet JavaScript, JSON and sorting run about twice as fast, gzip and sort 6% to 25% faster.
+The default lives in the kernel, not in the boot arguments, so it costs no space on the command line.
 
 The bit is set only when the CPU reports FEAT_SSBS. machdep.opd_ssbs shows the setting and lets root change it for
 threads that start later. Signal delivery, sigreturn and thread_set_state keep the thread's bit, because
@@ -42,11 +45,11 @@ index c615764..bb8b4d8 100644
  }
  
 +/*
-+ * opd_ssbs=1: threads start at EL0 with PSTATE.SSBS set, so their loads may speculatively bypass older stores
++ * opd_ssbs=1 (the default): threads start at EL0 with PSTATE.SSBS set, so their loads may speculatively bypass older stores
 + * (no Spectre v4 mitigation in user space). EL1 is unaffected: SCTLR_EL1.DSSBS stays 0. Every other path to a user
 + * CPSR (signals, sigreturn, thread_set_state) keeps the bit the thread has.
 + */
-+TUNABLE_WRITEABLE(int, opd_ssbs, "opd_ssbs", 0);
++TUNABLE_WRITEABLE(int, opd_ssbs, "opd_ssbs", 1);
 +extern int gARM_FEAT_SSBS;
 +
 +static inline uint32_t

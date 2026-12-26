@@ -185,6 +185,7 @@ static void run(bool hupcf) {
 }
 
 int main() {
+    CHECK(opd2515_dpu_fault_keep_get());  // kern.opd2515.dpu_fault_keep is 1 from boot
     run(true);
     run(false);
     printf("dpout_fault_host_test: ALL PASS\n");

@@ -1548,6 +1548,25 @@ def gate_c_host_unit_test(
             )
         )
 
+    kernel_defaults_test = ROOT / "tests/test_kernel_defaults.py"
+    if run_portable and kernel_defaults_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_kernel_defaults",
+                kernel_defaults_test,
+                [
+                    PKG_DIR / "Opd2515DpuProbe.cpp",
+                    PKG_DIR / "Opd2515RefreshPolicy.h",
+                    PKG_DIR / "Opd2515Wifi.cpp",
+                    PKG_DIR / "Opd2515GpuProbe.cpp",
+                    PKG_DIR / "Opd2515ThermalPower.cpp",
+                    PKG_DIR / "Opd2515PowerProto.h",
+                    PKG_DIR / "Opd2515FastChgProto.h",
+                    PKG_DIR / "qcom_iris/kernel/VtHost.cpp",
+                ],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [
