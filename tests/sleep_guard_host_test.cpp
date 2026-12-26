@@ -174,7 +174,18 @@ static void testNap() {
     CHECK(kFedMs + 5000u < kBiteMs);
 }
 
+// Awake: on by itself 180 s after the start, the time from which the start counts as good, unless opd-dog=0 or somebody switched it by
+// hand; and armed only with the memory dump off, read back.
+static void testAwake() {
+    CHECK(kAwakeAfterS == 180u);
+    CHECK(awakeAutoDue(1u, false) && awakeAutoDue(2u, false));
+    CHECK(!awakeAutoDue(0u, false) && !awakeAutoDue(1u, true));
+    CHECK(awakeMayArm(kDumpIsOff));
+    for (uint32_t rc : {kDumpReadFailed, kDumpWriteFailed, kDumpStillOn, kDumpSdiFailed}) CHECK(!awakeMayArm(rc));
+}
+
 int main() {
+    testAwake();
     testDumpOff();
     testArmAndStop();
     testTurns();

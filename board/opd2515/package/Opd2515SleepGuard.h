@@ -180,5 +180,13 @@ inline const char *dumpOffName(uint32_t r) {
            r == kDumpWriteFailed ? "the write was refused" : r == kDumpStillOn ? "still on after the write" : "mode off, but SDI refused";
 }
 
+// ---- Awake ----
+// The watchdog guards the time awake from kAwakeAfterS after the start on (the start counts as good then, Opd2515BootGuardProto.h), unless the
+// boot argument opd-dog=0 says no or somebody has switched it by hand before. It is armed only after the memory dump was switched off and read
+// back: otherwise a bite may end in the dump mode with a dark screen.
+constexpr uint32_t kAwakeAfterS = 180u;
+inline bool awakeAutoDue(uint32_t bootArg, bool touched) { return bootArg != 0u && !touched; }
+inline bool awakeMayArm(uint32_t dumpRc) { return dumpRc == kDumpIsOff; }
+
 }  // namespace opd2515_sleep_dog
 #endif

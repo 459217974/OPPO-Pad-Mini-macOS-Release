@@ -14,6 +14,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/debug.h>
 #include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -307,6 +308,35 @@ bool wdtWanted() {
     return gTurns.wanted;
 }
 
+dog::Secure dogScm(uint32_t service, uint32_t command, uint32_t count, uint64_t a, uint64_t b);
+uint32_t gDumpRc = dog::kDumpReadFailed;   // what a bite of the watchdog finds (opd2515_sleep_dog::DumpOff), until the tablet restarts
+IOLock *gDumpLock = nullptr;
+
+uint32_t dumpOffOnce() {
+    if (gDumpLock) IOLockLock(gDumpLock);
+    if (gDumpRc != dog::kDumpIsOff) gDumpRc = dog::dumpOff(dogScm);
+    const uint32_t rc = gDumpRc;
+    if (gDumpLock) IOLockUnlock(gDumpLock);
+    return rc;
+}
+
+bool gWdtTouched = false;                  // switched by hand: the automatic start leaves it alone
+thread_call_t gWdtAutoCall = nullptr;
+
+// On only with the memory dump off. True: it is as asked.
+bool wdtSwitch(bool on, bool byHand) {
+    if (byHand) gWdtTouched = true;
+    if (on && !dog::awakeMayArm(dumpOffOnce())) return false;
+    wdtSet(on);
+    return wdtWanted() == on;
+}
+
+void wdtAuto(thread_call_param_t, thread_call_param_t) {
+    if (gWdtTouched) return;
+    const bool ok = wdtSwitch(true, false);
+    sm8845_usbcon_printf("\r\n[lpm] watchdog for the time awake: %s (dump %s)\r\n", ok ? "on" : "NOT on", dog::dumpOffName(gDumpRc));
+}
+
 // A freeze takes the timer, and gives it back when the threads run again.
 void wdtTake(uint32_t ms) {
     const WdtHold hold;
@@ -422,8 +452,9 @@ int cmdLpm(const char *line) {
         sm8845_usbcon_printf("\r\n[lpm] clk=0x%x\r\n", gClkWanted);
     }
     else if (strcmp(arg, "wdt on") == 0 || strcmp(arg, "wdt off") == 0) {
-        wdtSet(arg[5] == 'n');
-        sm8845_usbcon_printf("\r\n[lpm] wdt=%u for freezes up to %u ms\r\n", wdtWanted() ? 1u : 0u, kWdtFreezeMaxMs);
+        (void)wdtSwitch(arg[5] == 'n', true);
+        sm8845_usbcon_printf("\r\n[lpm] wdt=%u for freezes up to %u ms, dump %s\r\n", wdtWanted() ? 1u : 0u, kWdtFreezeMaxMs,
+                             dog::dumpOffName(gDumpRc));
     }
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
     else if (strcmp(arg, "vx") == 0)              queueCmd(kCmdVx);
@@ -1001,8 +1032,8 @@ static bool deepResolve() {
 // dump: what a bite of the watchdog finds (opd2515_sleep_dog::DumpOff).
 extern "C" uint32_t opd2515_lpm_deep_prepare(uint32_t parts, bool *rails, uint32_t *dump) {
     using namespace opd2515_deep;
-    static uint32_t done = 0u, dumpRc = dog::kDumpReadFailed;
-    if (dumpRc != dog::kDumpIsOff) dumpRc = dog::dumpOff(dogScm);
+    static uint32_t done = 0u;
+    const uint32_t dumpRc = dumpOffOnce();
     if ((parts & ~done & kPcieSm) != 0u && pcieSmRelease()) done |= kPcieSm;
     if ((parts & ~done & kAopCx) != 0u && opd2515_qmp_send("{class: cx_mol, res: cx, val: off}") == 0) done |= kAopCx;
     if (!gDeepReady) gDeepReady = deepResolve();
@@ -1064,9 +1095,23 @@ extern "C" void opd2515_lpm_init(void) {
     if (gLpm.inited) return;
     gLpm.inited   = true;
     gWdtLock      = IOLockAlloc();
+    gDumpLock     = IOLockAlloc();
     gLpm.workCall = thread_call_allocate(onWork, nullptr);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
+    uint32_t want = 1u;
+    (void)PE_parse_boot_argn("opd-dog", &want, sizeof(want));
+    if (dog::awakeAutoDue(want, false) && (gWdtAutoCall = thread_call_allocate(wdtAuto, nullptr)) != nullptr) {
+        uint64_t at = 0;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(dog::kAwakeAfterS) * 1000000000ULL, &at);
+        (void)thread_call_enter_delayed(gWdtAutoCall, at); // since the start: mach time counts from it
+    }
+}
+
+// kern.opd2515.watchdog: -1 asks, 0 or 1 switches the watchdog for the time awake. Returns whether it is on, or -1 when 1 was refused.
+extern "C" int opd2515_lpm_watchdog(int want) {
+    if (want >= 0 && !wdtSwitch(want != 0, true)) return -1;
+    return wdtWanted() ? 1 : 0;
 }
 
 // kern.opd2515.poll_grid: 0 = off, 1 = with a still picture, 2 = with the screen off as well.

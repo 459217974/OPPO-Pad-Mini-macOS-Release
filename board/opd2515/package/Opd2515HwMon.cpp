@@ -131,6 +131,7 @@ void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
 void     opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
 uint32_t opd2515_battery_get_charge_gap(void);
+int      opd2515_lpm_watchdog(int want);
 void     opd2515_battery_set_charge_gap(uint32_t pct);
 
 int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
@@ -242,6 +243,7 @@ static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidChargeGap = {};
+static struct sysctl_oid       gOidWatchdog = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidMacDisplay = {};
@@ -896,6 +898,16 @@ static int sysctlChargeGap(struct sysctl_oid *, void *, int, struct sysctl_req *
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (!opd2515_aux::chargeLimitGapValid(val)) return EINVAL;
         opd2515_battery_set_charge_gap(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static int sysctlWatchdog(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_lpm_watchdog(-1);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        if (opd2515_lpm_watchdog(val) < 0) return EIO; // the memory dump could not be switched off
     }
     return err;
 }
@@ -1637,6 +1649,7 @@ static void registerSysctls() {
     regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (0 = 5, 2..30)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
+    regChild(&gOidWatchdog,    "watchdog",     kRwIntRoot, sysctlWatchdog,   "I", "A kernel that hangs restarts within 30 s (0=off 1=on; on by itself 180 s after the start unless opd-dog=0)");
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwIntRoot, sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
     regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s with the screen on shuts down (0=off, 1=on)");
