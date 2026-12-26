@@ -333,7 +333,9 @@ def _topic_shell_script(topic: str) -> str:
         )
     if topic == "wifi":
         return (
-            "echo '=== ifconfig en0 awdl0 ==='; ifconfig en0 awdl0 2>&1; "
+            # On macOS a second argument can be parsed as an address, not another interface.
+            "echo '=== ifconfig en0 ==='; ifconfig en0 2>&1 || :; "
+            "echo '=== ifconfig awdl0 ==='; ifconfig awdl0 2>&1 || :; "
             "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1"
         )
     if topic == "bluetooth":

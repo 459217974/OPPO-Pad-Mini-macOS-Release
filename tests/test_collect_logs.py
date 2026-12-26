@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from subprocess import run as run_process
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -43,6 +44,38 @@ class CollectLogsTests(unittest.TestCase):
         for raw, expected in inputs.items():
             with self.subTest(raw=raw):
                 self.assertEqual(collect_logs.sanitize_text(raw), expected)
+
+    @unittest.skipUnless(Path("/bin/sh").is_file(), "requires a POSIX shell")
+    def test_wifi_topic_queries_each_interface_even_if_one_is_missing(self) -> None:
+        # macOS ifconfig accepts one interface per status query. Issue #80
+        # recorded "ifconfig: awdl0: bad value" for the two-argument form.
+        stubs = """
+ifconfig() {
+    echo "call ifconfig $# $*"
+    if [ "$#" -ne 1 ]; then echo "ifconfig: $2: bad value" >&2; return 1; fi
+    if [ "$1" = "$MISSING" ]; then echo "missing $1" >&2; return 1; fi
+    echo "$1: status: active"
+}
+sysctl() { echo "call sysctl $# $*"; }
+"""
+        script = collect_logs._topic_shell_script("wifi")
+        for missing in ("", "en0", "awdl0"):
+            with self.subTest(missing=missing):
+                # No host tools or live interfaces. Exercise the production shell
+                # fragment with errexit enabled for the partial failures.
+                result = run_process(
+                    ["/bin/sh", "-ec" if missing else "-c", stubs + script],
+                    env={"PATH": "/nonexistent", "MISSING": missing},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([s for s in result.stdout.splitlines() if s.startswith("call ")], [
+                    "call ifconfig 1 en0", "call ifconfig 1 awdl0",
+                    "call sysctl 2 -n kern.opd2515.wifi_diag",
+                ])
+                for iface in ("en0", "awdl0"):
+                    expected = f"missing {iface}" if iface == missing else f"{iface}: status: active"
+                    self.assertIn(expected, result.stdout)
 
     def test_archive_omits_ssh_target_and_host_from_error(self) -> None:
         target = "fixture-owner@lab-pad"
