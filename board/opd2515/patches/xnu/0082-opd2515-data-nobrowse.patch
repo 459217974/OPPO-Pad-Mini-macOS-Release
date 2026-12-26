@@ -1,0 +1,27 @@
+Mount /System/Volumes/Data with MNT_DONTBROWSE, as macOS mounts it on a Mac.
+
+native_owner_macos_data_prepare() mounted Data with no flags, so `mount` listed it without nobrowse.
+On a Mac the Data volume of the system volume group, like every volume under /System/Volumes, is
+mounted nobrowse, and clients that list browsable volumes (Finder, the desktop) leave such mounts
+out. The flag changes nothing else: the firmlinks into Data, the checks after the mount and the
+read-write mount are the same.
+
+This patch is in the board series, which every macOS profile applies after its own patches; the
+profiles all get the function from the same macos-owner-data-firmlinks.patch.
+
+MNT_CPROTECT (the "protect" option of a Mac) stays off: this tablet has no SEP content protection for Data.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10318,8 +10318,9 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	memcpy(payload + 16, &mode, sizeof(mode));
+ 	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
+ 	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	/* Data is not browsable, as on a Mac: Finder and the desktop show only the root volume. */
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+-	    .flags = 0, .data = scratch + 0x200};
++	    .flags = MNT_DONTBROWSE, .data = scratch + 0x200};
+ 	int32_t result = 0;
+ 	_Static_assert(sizeof(NATIVE_OWNER_DATA_MOUNT_POINT) <= 0x40, "mount point overlaps the device path");
+ 	if ((error = copyout("apfs", request.type, 5)) ||

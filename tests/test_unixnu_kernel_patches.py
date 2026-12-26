@@ -1776,6 +1776,32 @@ int main(void) {
 }
 """)
 
+    def test_data_is_mounted_nobrowse(self) -> None:
+        name = "0082-opd2515-data-nobrowse.patch"
+        self.assertIn(name, _parse_series(SERIES_FILE))
+        text = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", text, re.M), ["bsd/kern/kern_exec.c"])
+        hunks = _patch_hunks(name)
+        self.assertEqual(len(hunks), 1)
+        before, after = hunks[0]
+        # The macOS Data mount, told apart from the iPadOS one at /private/var by its mount point.
+        self.assertIn("native_owner_macos_data_prepare", text.split("\n@@", 1)[1].split("\n", 1)[0])
+        self.assertIn("sizeof(NATIVE_OWNER_DATA_MOUNT_POINT) <= 0x40", after)
+        self.assertIn("\t    .flags = 0, .data = scratch + 0x200};\n", before)
+        self.assertIn("\t    .flags = MNT_DONTBROWSE, .data = scratch + 0x200};\n", after)
+        self.assertEqual(
+            [line for line in after.splitlines() if line not in before.splitlines() and not line.lstrip().startswith("/*")],
+            ["\t    .flags = MNT_DONTBROWSE, .data = scratch + 0x200};"],
+        )
+        # No content protection (no SEP), and read-write as before: native_owner_macos_data_prepare refuses MNT_RDONLY.
+        self.assertNotIn("MNT_CPROTECT", after)
+        self.assertNotIn("MNT_RDONLY", after)
+        # Both OS builds take it from the board series; the 26C91 profile must not add it a second time.
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        self.assertIn("device:patches/xnu/series", board["kernel"]["patch_series"])
+        profile = (BOARD_DIR / "os-profiles" / "macos-27.3.1-26C91" / "unixnu.patch").read_text(encoding="utf-8")
+        self.assertNotIn("MNT_DONTBROWSE, .data = scratch + 0x200", profile)
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]
