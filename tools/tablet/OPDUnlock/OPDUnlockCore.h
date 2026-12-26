@@ -1188,12 +1188,20 @@ inline bool hasSecureToken(const std::vector<std::string> &authorities) {
     return false;
 }
 
-// Pure policy gate for cold-boot dev auto-login (all 4 guards must hold).
+// While the PIN or pattern screen replaces the login window, every cold boot ends at that screen and automatic login
+// stays off, as on a Mac with FileVault (Apple 102316: with FileVault on, the user has to log in manually).
+inline bool autoLoginBlockedByUnlock(bool authDbEnabled, bool pinEnabled, bool patternEnabled) {
+    return authDbEnabled && (pinEnabled || patternEnabled);
+}
+
+// Pure policy gate for the cold-boot auto-login of the `autologin=1` boot argument: all 4 guards must hold, and the PIN
+// or pattern screen must not be in use.
 inline bool shouldAllowColdBootAutoLogin(bool bootArgEnabled,
                                          bool autoLoginEnabled,
                                          bool markerPresent,
-                                         bool isSecurityAgentHelper) {
-    return bootArgEnabled && autoLoginEnabled && !markerPresent && isSecurityAgentHelper;
+                                         bool isSecurityAgentHelper,
+                                         bool blockedByUnlock) {
+    return bootArgEnabled && autoLoginEnabled && !markerPresent && isSecurityAgentHelper && !blockedByUnlock;
 }
 
 // Whether the next boot goes to the desktop without a password.

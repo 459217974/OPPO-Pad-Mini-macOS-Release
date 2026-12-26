@@ -491,12 +491,20 @@ static void testColdBootDevAutoLogin() {
     CHECK(!bootArgsHasFlag("cpus=8 no-autologin=1 bt=1", "autologin", "1"), "no-autologin=1 rejected");
     CHECK(!bootArgsHasFlag("cpus=8 bt=1", "autologin", "1"), "absent autologin rejected");
 
-    // 3. Policy gate: all 4 conditions required
-    CHECK(shouldAllowColdBootAutoLogin(true, true, false, true), "all 4 guards pass");
-    CHECK(!shouldAllowColdBootAutoLogin(false, true, false, true), "boot-arg OFF blocks autologin");
-    CHECK(!shouldAllowColdBootAutoLogin(true, false, false, true), "tablet autologin OFF blocks autologin");
-    CHECK(!shouldAllowColdBootAutoLogin(true, true, true, true), "already used this boot blocks lockscreen bypass");
-    CHECK(!shouldAllowColdBootAutoLogin(true, true, false, false), "non-SecurityAgentHelper peer rejected");
+    // 3. Policy gate: all 4 conditions required, and no PIN or pattern screen in use
+    CHECK(shouldAllowColdBootAutoLogin(true, true, false, true, false), "all 4 guards pass");
+    CHECK(!shouldAllowColdBootAutoLogin(false, true, false, true, false), "boot-arg OFF blocks autologin");
+    CHECK(!shouldAllowColdBootAutoLogin(true, false, false, true, false), "tablet autologin OFF blocks autologin");
+    CHECK(!shouldAllowColdBootAutoLogin(true, true, true, true, false), "already used this boot blocks lockscreen bypass");
+    CHECK(!shouldAllowColdBootAutoLogin(true, true, false, false, false), "non-SecurityAgentHelper peer rejected");
+    CHECK(!shouldAllowColdBootAutoLogin(true, true, false, true, true), "the PIN screen in use blocks autologin");
+
+    // Apple 102316: a Mac with FileVault on has to be logged in manually at every start. The PIN or pattern screen
+    // replacing the login window is the counterpart here.
+    CHECK(autoLoginBlockedByUnlock(true, true, false), "PIN screen in use");
+    CHECK(autoLoginBlockedByUnlock(true, false, true), "pattern screen in use");
+    CHECK(!autoLoginBlockedByUnlock(false, true, true), "stock login window: the stored PIN is not used at boot");
+    CHECK(!autoLoginBlockedByUnlock(true, false, false), "nothing stored");
 
     // 4. What the next boot does: (userSet, addon, saved, opens)
     using Next = NextBootAutoLogin;

@@ -132,8 +132,11 @@ int main(int argc, char **argv) {
         LockoutDecision dec = evaluateLockout(lst, static_cast<int64_t>(std::time(nullptr)));
         DisplayAlignState dst;
         bool dstPresent = loadDisplayState(dst);
+        const bool authdb = isAuthDbEnabled();
+        const bool blocked = autoLoginBlockedByUnlock(authdb, vaultOk && env.pinSlot.enabled, vaultOk && env.patternSlot.enabled);
         printf("{\n"
                "  \"authdbEnabled\": %s,\n"
+               "  \"autoLoginBlocked\": %s,\n"
                "  \"autoLoginEnabled\": %s,\n"
                "  \"autoLoginNextBoot\": %s,\n"
                "  \"devAutoLoginBootArg\": %s,\n"
@@ -159,7 +162,8 @@ int main(int argc, char **argv) {
                "  \"rotationLocked\": %s,\n"
                "  \"dynamicVolumeKeys\": %s\n"
                "}\n",
-               isAuthDbEnabled() ? "true" : "false",
+               authdb ? "true" : "false",
+               blocked ? "true" : "false",
                isAutoLoginEnabled() ? "true" : "false",
                isAutoLoginOnAtNextBoot() ? "true" : "false",
                isDevAutoLoginBootArgEnabled() ? "true" : "false",
@@ -260,6 +264,13 @@ int main(int argc, char **argv) {
         saveLockout(lst);
         printf("PASS: %s configured for user '%s' (0600 root:wheel, PBKDF2=%u iters, AES-256-GCM)\n",
                cmd.c_str(), user.c_str(), kDefaultPbkdf2Iters);
+        bool autoLoginOff = false;
+        std::string err;
+        if (!keepAutoLoginOffWhileBlocked(autoLoginOff, err)) {
+            fprintf(stderr, "FAIL: the PIN or pattern lock screen is in use, but automatic login is still on: %s\n", err.c_str());
+            return 1;
+        }
+        if (autoLoginOff) printf("NOTE: automatic login is off: the PIN or pattern lock screen is in use\n");
         return 0;
     }
 
@@ -370,11 +381,18 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL: enable-authdb: %s\n", err.c_str());
             return 1;
         }
-        if (keepAuto) {
+        // With a PIN or pattern stored, the plugin's screen now replaces the login window and automatic login stays off.
+        bool changed = false;
+        if (!keepAutoLoginOffWhileBlocked(changed, err)) {
+            fprintf(stderr, "FAIL: enable-authdb: automatic login is still on: %s\n", err.c_str());
+            return 1;
+        }
+        const bool blocked = isAutoLoginBlockedByUnlock();
+        if (keepAuto && !blocked) {
             (void)setAutoLogin(true, "macos");
         }
         printf("PASS: system.login.console updated to OPDUnlockPlugin:pin (autoLogin %s)\n",
-               keepAuto ? "kept ON" : "disabled");
+               keepAuto && !blocked ? "kept ON" : blocked ? "off: PIN or pattern in use" : "disabled");
         return 0;
     }
 
@@ -399,6 +417,11 @@ int main(int argc, char **argv) {
         if (argc < 3) { usage(); return 2; }
         bool on = (strcmp(argv[2], "on") == 0);
         std::string user = (argc >= 4) ? argv[3] : "macos";
+        if (on && isAutoLoginBlockedByUnlock()) {
+            fprintf(stderr, "FAIL: the PIN or pattern lock screen is in use, so every boot starts there. "
+                            "Turn it off first: opd-unlock-ctl disable-authdb\n");
+            return 1;
+        }
         std::string err = "could not turn it on";
         const bool ok = on ? (access(kAutoLoginAddonJob, F_OK) != 0 || setAutoLoginAddonEnabled(true)) && setAutoLogin(true, user)
                            : turnOffAutoLogin(err);
