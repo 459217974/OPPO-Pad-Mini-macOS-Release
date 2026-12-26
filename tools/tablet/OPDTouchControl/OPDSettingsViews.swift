@@ -303,12 +303,27 @@ extension Notification.Name {
     static let opdRefreshIdleDisplay = Notification.Name("org.unixnu.OPDTouchControl.refreshIdleDisplay")
 }
 
+/// Reads the display sleep times that System Settings and `pmset displaysleep` keep. The panel only shows them.
+enum OPDDisplaySleepReader {
+    static func read() -> OPDDisplaySleep {
+        typealias Copy = @convention(c) () -> Unmanaged<CFDictionary>?
+        // RTLD_DEFAULT; IOKit, which has the function, is linked into the app.
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IOPMCopyActivePMPreferences") else {
+            return OPDDisplaySleep()
+        }
+        let prefs = unsafeBitCast(sym, to: Copy.self)()?.takeRetainedValue() as? [String: Any]
+        return opdDisplaySleep(pmPreferences: prefs)
+    }
+}
+
 @available(macOS 26.0, *)
 private struct OPDIdleDisplaySection: View {
     @State private var mode: Int?
     @State private var busy = false
     @State private var refreshPending = false
     @State private var feedback: String?
+    @State private var sleep = OPDDisplaySleep()
+    @State private var settingsError: String?
 
     var body: some View {
         Section("显示休眠") {
@@ -318,7 +333,19 @@ private struct OPDIdleDisplaySection: View {
             ))
             .disabled(busy || mode == nil)
 
-            Text("默认关闭。开启后，屏幕会按「系统设置 → 锁定屏幕」设定的时间进入 OLED 5-lane ULPS 息屏。远控或视频播放要求保持亮屏、外接显示器或使用摄像头时会自动延后。按电源键即可唤醒。")
+            LabeledContent("系统设置的息屏时间", value: opdDisplaySleepSummary(sleep))
+            HStack {
+                Text("时间在「系统设置 → 锁定屏幕」里改，控制中心不另存。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("打开锁定屏幕设置…") { openLockScreenSettings() }
+            }
+            if let settingsError {
+                Text(settingsError).font(.caption).foregroundStyle(.red)
+            }
+
+            Text("默认关闭。开启后，屏幕按上面的时间进入 OLED 5-lane ULPS 息屏；时间是「永不」时不息屏。远控或视频播放要求保持亮屏、外接显示器或使用摄像头时会自动延后。按电源键即可唤醒。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if mode == 1 {
@@ -334,9 +361,25 @@ private struct OPDIdleDisplaySection: View {
                 }
             }
         }
-        .onAppear { update() }
+        .onAppear {
+            sleep = OPDDisplaySleepReader.read()
+            update()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .opdRefreshIdleDisplay)) { _ in
+            sleep = OPDDisplaySleepReader.read()
             if busy { refreshPending = true } else { update() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            sleep = OPDDisplaySleepReader.read()
+        }
+    }
+
+    private func openLockScreenSettings() {
+        settingsError = nil
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"),
+              NSWorkspace.shared.open(url) else {
+            settingsError = "没能打开系统设置，请手动打开「系统设置」里的「锁定屏幕」。"
+            return
         }
     }
 
@@ -557,7 +600,8 @@ private struct OPDAutoLoginRow: View {
                 }
             }
         ))
-        .disabled(unlockStore.autoLogin == .unknown || unlockStore.busy)
+        .disabled(unlockStore.autoLogin == .unknown || unlockStore.busy ||
+                  (unlockStore.autoLoginBlocked && !unlockStore.autoLogin.switchedOn))
         .confirmationDialog("关闭开机自动登录？", isPresented: $asksToTurnOff) {
             Button("关闭") {
                 openedSettings = false
@@ -568,10 +612,11 @@ private struct OPDAutoLoginRow: View {
             Text(opdAutoLoginTurnOffText(touchUnlock: unlockStore.authdbEnabled))
         }
 
-        Text(opdAutoLoginText(unlockStore.autoLogin, touchUnlock: unlockStore.authdbEnabled))
+        Text(unlockStore.autoLoginBlocked ? opdAutoLoginBlockedText
+                                          : opdAutoLoginText(unlockStore.autoLogin, touchUnlock: unlockStore.authdbEnabled))
             .font(.caption)
             .foregroundStyle(.secondary)
-        if openedSettings && unlockStore.autoLogin == .off {
+        if openedSettings && unlockStore.autoLogin == .off && !unlockStore.autoLoginBlocked {
             HStack {
                 Text("在「系统设置」里设置好以后回到这里，开关会变成打开。")
                     .font(.caption)

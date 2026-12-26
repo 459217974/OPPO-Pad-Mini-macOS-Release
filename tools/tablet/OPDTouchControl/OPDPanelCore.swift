@@ -257,3 +257,45 @@ func opdUnlockErrorText(error: String?, detail: String?) -> String {
     guard let detail, let reason = opdUnlockReasonText(detail) else { return text }
     return "\(text)（\(reason)）"
 }
+
+/// opd-unlockd keeps automatic login off while the PIN or pattern screen replaces the login window, so that every start
+/// ends at that screen, as FileVault does on a Mac (Apple 102316). A service that does not report it never blocks.
+func opdAutoLoginBlocked(status: [String: Any]?) -> Bool {
+    guard let status, status["ok"] as? Bool == true else { return false }
+    return status["autoLoginBlocked"] as? Bool == true
+}
+
+let opdAutoLoginBlockedText = "已启用大按钮 PIN / 手势锁屏，每次开机都要先解锁，不能自动登录（和打开了 FileVault 的 Mac 一样）。要自动登录，先在「触控解锁」里关闭「启用大按钮 PIN / 手势锁屏」。"
+
+// MARK: - Display sleep
+
+/// The display sleep times of System Settings → Lock Screen, which `pmset displaysleep` also sets, in minutes. 0 is never,
+/// nil a value that cannot be read.
+struct OPDDisplaySleep: Equatable, Sendable {
+    var battery: Int?
+    var ac: Int?
+}
+
+/// `prefs` is what IOPMCopyActivePMPreferences returns: one profile per power source, each with "Display Sleep Timer".
+/// Only whole numbers count, as for opd-unlockd, which turns the screen off by the same values.
+func opdDisplaySleep(pmPreferences prefs: [String: Any]?) -> OPDDisplaySleep {
+    func minutes(_ profile: String) -> Int? {
+        guard let p = prefs?[profile] as? [String: Any], let v = p["Display Sleep Timer"] as? NSNumber,
+              CFGetTypeID(v) == CFNumberGetTypeID(), !CFNumberIsFloatType(v as CFNumber), v.int64Value >= 0,
+              v.int64Value <= Int64(Int32.max) else { return nil }
+        return v.intValue
+    }
+    return OPDDisplaySleep(battery: minutes("Battery Power"), ac: minutes("AC Power"))
+}
+
+func opdDisplaySleepText(minutes: Int?) -> String {
+    guard let minutes else { return "读不到" }
+    if minutes == 0 { return "永不" }
+    let h = minutes / 60, m = minutes % 60
+    if h == 0 { return "\(m) 分钟" }
+    return m == 0 ? "\(h) 小时" : "\(h) 小时 \(m) 分钟"
+}
+
+func opdDisplaySleepSummary(_ s: OPDDisplaySleep) -> String {
+    "使用电池时 \(opdDisplaySleepText(minutes: s.battery))，接电源时 \(opdDisplaySleepText(minutes: s.ac))"
+}

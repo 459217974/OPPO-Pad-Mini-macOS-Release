@@ -20,6 +20,8 @@ struct PanelCoreSwiftTest {
         testChargeLimitPct()
         testOrientationHUD()
         testUnlock()
+        testAutoLoginBlocked()
+        testDisplaySleep()
         if failures > 0 {
             fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
             exit(1)
@@ -84,6 +86,38 @@ struct PanelCoreSwiftTest {
             let on = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: true, lockToggleOnly: lockOnly)
             check(!on.contains("未开启"), "automatic rotation on")
         }
+    }
+
+    static func testAutoLoginBlocked() {
+        check(!opdAutoLoginBlocked(status: nil), "no answer")
+        check(!opdAutoLoginBlocked(status: ["ok": true, "authdbEnabled": true, "pinEnabled": true]),
+              "a service that does not report it does not keep automatic login off")
+        check(opdAutoLoginBlocked(status: ["ok": true, "autoLoginBlocked": true]), "the PIN screen is in use")
+        check(!opdAutoLoginBlocked(status: ["ok": false, "autoLoginBlocked": true]), "a failed answer")
+        check(opdAutoLoginBlockedText.contains("FileVault") && opdAutoLoginBlockedText.contains("启用大按钮 PIN / 手势锁屏"),
+              "says why and which switch to turn off")
+    }
+
+    /// The profiles of IOPMCopyActivePMPreferences as `pmset -g custom` lists them: "Battery Power" and "AC Power" with
+    /// "Display Sleep Timer" in minutes, 0 for never.
+    static func testDisplaySleep() {
+        let prefs: [String: Any] = [
+            "Battery Power": ["Display Sleep Timer": NSNumber(value: 2), "System Sleep Timer": NSNumber(value: 1)],
+            "AC Power": ["Display Sleep Timer": NSNumber(value: 10)],
+        ]
+        check(opdDisplaySleep(pmPreferences: prefs) == OPDDisplaySleep(battery: 2, ac: 10), "both power sources")
+        check(opdDisplaySleep(pmPreferences: nil) == OPDDisplaySleep(), "nothing read")
+        check(opdDisplaySleep(pmPreferences: ["AC Power": ["Display Sleep Timer": NSNumber(value: 0)]]) ==
+              OPDDisplaySleep(battery: nil, ac: 0), "a tablet that only knows the adapter")
+        for bad: Any in [NSNumber(value: 2.5), NSNumber(value: true), "5", NSNumber(value: -1)] {
+            check(opdDisplaySleep(pmPreferences: ["AC Power": ["Display Sleep Timer": bad]]).ac == nil, "not minutes: \(bad)")
+        }
+        check(opdDisplaySleepText(minutes: 0) == "永不", "never")
+        check(opdDisplaySleepText(minutes: 1) == "1 分钟", "one minute")
+        check(opdDisplaySleepText(minutes: 60) == "1 小时", "one hour")
+        check(opdDisplaySleepText(minutes: 90) == "1 小时 30 分钟", "an hour and a half")
+        check(opdDisplaySleepText(minutes: nil) == "读不到", "missing")
+        check(opdDisplaySleepSummary(OPDDisplaySleep(battery: 2, ac: 0)) == "使用电池时 2 分钟，接电源时 永不", "summary")
     }
 
     static func testUnlock() {
