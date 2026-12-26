@@ -193,7 +193,7 @@ SH
 
 # --- unixnu.toml -----------------------------------------------------------------------------------------------------
 
-toml_tool() {    # toml_tool trip|safety|keys <src> [dst]
+toml_tool() {    # toml_tool trip|safety|keys|default <src> [dst]
   python3 -I - "$ANDROID_ID" "$ABL_REL" "$@" <<'PY'
 import re, sys, tomllib
 android, abl, mode, src = sys.argv[1:5]
@@ -203,6 +203,9 @@ boot = want.get("boot")
 entries = want.get("entry", [])
 if not isinstance(boot, dict):
     sys.exit("unixnu.toml has no [boot] table")
+if mode == "default":
+    print(boot.get("default", ""))
+    sys.exit(0)
 if mode == "keys":
     default = next((e for e in entries if e.get("id") == boot.get("default")), None)
     if default is None or default.get("type") != "xnu":
@@ -236,6 +239,9 @@ if mode == "trip":
 elif mode == "safety":
     if boot.get("default") != "macos-next":
         sys.exit("the staged unixnu.toml does not start macos-next")
+    # Without it UniXNU never reads the Boot Guard cell (BootGuard.c BgProbeSpmi): no fallback to Android, no time limit.
+    if not boot.get("boot_guard_platform"):
+        sys.exit("unixnu.toml has no boot_guard_platform in [boot]: Boot Guard is off and could not start Android")
     changes = {"fallback": android, "max_failures": 2}
 else:
     sys.exit(f"unknown mode {mode}")
@@ -323,8 +329,15 @@ cmd_to_android() {
   mkdir -p "$WORK/trip"
 
   # Read-only comparison first: the trip menu is built from what is on the tablet now.
+  # unixnu.toml.now is the menu undo-trip puts back, so it is never a menu that already starts Android.
   esp_read "$dev" "$WORK/trip/esp-now.img"
-  esp_file "$WORK/trip/esp-now.img" unixnu.toml "$WORK/trip/unixnu.toml.now"
+  esp_file "$WORK/trip/esp-now.img" unixnu.toml "$WORK/trip/unixnu.toml.tablet"
+  if [ "$(toml_tool default "$WORK/trip/unixnu.toml.tablet")" = "$ANDROID_ID" ]; then
+    [ -e "$WORK/trip/unixnu.toml.now" ] || die "平板的 unixnu.toml 已经默认启动 $ANDROID_ID，又没有之前保存的 unixnu.toml.now"
+    say "平板的 unixnu.toml 已经默认启动 $ANDROID_ID：沿用之前保存的 unixnu.toml.now"
+  else
+    mv -f "$WORK/trip/unixnu.toml.tablet" "$WORK/trip/unixnu.toml.now"
+  fi
   toml_tool trip "$WORK/trip/unixnu.toml.now" "$WORK/trip/unixnu.toml" || die "不能生成去 Android 的 unixnu.toml"
   diff -u "$WORK/trip/unixnu.toml.now" "$WORK/trip/unixnu.toml" >&2 || true
   [ "$(mdir -b -i "$WORK/trip/esp-now.img" ::/EFI/UniXNU/Payloads | grep -c macho)" -ge 2 ] \
@@ -350,8 +363,9 @@ cmd_to_android() {
   pad "sudo -n shutdown -r now" || true
   now=$SECONDS
   if ! wait_adb 600; then
-    say "10 分钟内没有等到 Android 的 root ADB。平板可能停在 UniXNU 菜单：用音量键选 macOS 27.3 的 Stable 或 Next 进 macOS，"
-    say "再运行：$0 undo-trip（放回 $WORK/trip/unixnu.toml.now）"
+    say "10 分钟内没有等到 Android 的 root ADB。平板可能停在 UniXNU 菜单：用音量键选 macOS 27.3 的 Stable 或 Next 进 macOS。"
+    say "黑屏不动时长按电源键 10 秒重启：UniXNU 仍默认启动 $ANDROID_ID，要在它 3 秒倒计时内按音量键，再选 Stable 或 Next。"
+    say "进了 macOS 后运行：$0 undo-trip（放回 $WORK/trip/unixnu.toml.now）"
     exit 1
   fi
   say "Android 已就绪（$((SECONDS - now)) 秒），root ADB 可用"
@@ -507,7 +521,9 @@ cmd_rollback() {
   adb reboot
   wait_adb_gone
   wait_serial 900 || die "15 分钟内串口没有应答"
-  say "macOS 已启动：$(pad 'sw_vers -buildVersion' 2>/dev/null | tr -d '\r')。Boot Guard 若显示 tripped=1，串口发 bootguard reset"
+  # After two failed starts the cell says tripped, and UniXNU would keep starting the fallback instead of the old default.
+  serial_cmd 'bootguard reset' >>"$WORK/upgrade.log" || true
+  say "macOS 已启动：$(pad 'sw_vers -buildVersion' 2>/dev/null | tr -d '\r')；$(serial_cmd 'bootguard status' | tr -d '\r' | grep -o 'state=[a-z]*' | head -1)"
 }
 
 case "${1:-}" in
