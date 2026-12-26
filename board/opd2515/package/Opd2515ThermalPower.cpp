@@ -113,6 +113,10 @@ void opd2515_wakes_sleep(bool begin);
 uint32_t opd2515_wakes_format_last(char *buf, uint32_t cap);
 uint32_t opd2515_battery_online_answers(uint32_t *online);
 void opd2515_battery_system_sleep(int on);
+void opd2515_battery_reports_off(int off);
+uint32_t opd2515_battery_reports_off_replies(void);
+void opd2515_battery_msgs(opd2515_wake::BatteryMsgs *out);
+int  opd2515_usb_is_own_bus(void);
 int opd2515_fastchg_sleep(int on);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
@@ -1828,6 +1832,10 @@ extern "C" { volatile uint32_t opd2515_sleep_charge_retry = 0u; }
 // are not touched.
 extern "C" { volatile uint32_t opd2515_sleep_battery_settle = 0u; }
 
+// kern.opd2515.sleep_battery_mute: 1 = a system sleep without a charger stops the battery service's reports, see opd2515_wake::Mute.
+// 0 until it is proven on the tablet that the firmware takes the request and that a charger plugged in during the sleep is found.
+extern "C" { volatile uint32_t opd2515_sleep_battery_mute = 0u; }
+
 // macOS system sleep (`pm sys on`): IOCPUSleepKernel() calls sysSleep() after the drivers went down.
 struct SysSleep {
     uint32_t maxSec; // 0: until the power key
@@ -1855,6 +1863,10 @@ struct SysSleep {
     uint32_t remote;      // why a message from another processor ended the last sleep
     uint32_t remoteIrqs;  // messages that arrived during the last sleep
     uint32_t settleMs;    // of the last sleep: awake for answers of the charging firmware
+    opd2515_wake::Mute mute; // of the sleep under way, or of the last one
+    uint32_t muteOthers;  // messages of the other services on the firmware's channel, when they were last looked at
+    uint32_t muteReplies; // replies to "reports off" when the sleep began, and how many came during it
+    uint32_t onlineKnown; // in this sleep the firmware has said whether a charger is there
     uint32_t onlineSeq;   // answers about the charger already seen
     uint32_t asleep;
     uint32_t lidOpened;
@@ -1956,20 +1968,46 @@ static void sysBatterySettle(uint32_t seen, bool *online) {
     *online = opd2515_wake::onlineAfter(*online, seen, seq, now != 0u);
 }
 
-// Another processor sent something while the system slept. Its message is handled by the threads that run now.
+static uint32_t sysGoneSec(void);
+
+// With the battery service's reports off: a message of another service on the firmware's channel (USB-C) since the last look.
+static bool sysMuteOtherMessage(void) {
+    opd2515_wake::BatteryMsgs m = {};
+    opd2515_battery_msgs(&m);
+    const bool moved = m.others != gSys.muteOthers;
+    gSys.muteOthers = m.others;
+    return moved;
+}
+
+// Whether the battery service's reports stay off: asks the firmware when that changes.
+static void sysMuteFor(bool known, bool online) {
+    const bool want = opd2515_wake::reportsOff(__atomic_load_n(&opd2515_sleep_battery_mute, __ATOMIC_ACQUIRE), known, online,
+                                               opd2515_usb_is_own_bus() != 0);
+    if (gSys.mute.step(want)) opd2515_battery_reports_off(want ? 1 : 0);
+}
+
+// Another processor sent something while the system slept, or a freeze ran its time (timeUp). Messages are handled by the threads
+// that run now. With the reports off, a charger is asked for, as no report would tell of it.
 __attribute__((noinline))
-static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
+static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online, bool timeUp) {
     const bool was = *online;
     uint32_t now = 0u;
     const uint32_t seen = gSys.onlineSeq;
-    for (uint32_t ms = 0u; ms < 50u || (ms < 200u && opd2515_battery_notifs() != *notifs); ms += 2u) {
+    bool asked = false;
+    for (uint32_t ms = 0u; ms < 50u || (ms < 200u && (asked || opd2515_battery_notifs() != *notifs)); ms += 2u) {
         IOSleep(2);
-        if (opd2515_battery_notifs() != *notifs && opd2515_battery_online_answers(&now) != seen) {
+        if (!asked && gSys.mute.off && gSys.mute.look(timeUp, sysMuteOtherMessage(), sysGoneSec())) {
+            opd2515_battery_refresh_now();
+            asked = true;
+        }
+        if ((asked || opd2515_battery_notifs() != *notifs) && opd2515_battery_online_answers(&now) != seen) {
             *online = now != 0u;
+            gSys.onlineKnown = 1u;
             break;
         }
     }
     sysBatterySettle(seen, online);
+    sysMuteFor(gSys.onlineKnown != 0u, *online);
     *notifs = opd2515_battery_notifs();
     gSys.onlineSeq = opd2515_battery_online_answers(&now);
     return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,
@@ -1991,7 +2029,8 @@ __attribute__((noinline))
 static void sysWakesPrint(void) {
     static char line[320];
     (void)opd2515_wakes_format_last(line, sizeof(line));
-    sm8845_usbcon_printf("[pm] sys sleep #%u wakes: settle=%ums %s\r\n", gSys.count, gSys.settleMs, line);
+    sm8845_usbcon_printf("[pm] sys sleep #%u wakes: settle=%ums mute=%u/%u/%u %s\r\n", gSys.count, gSys.settleMs, gSys.mute.turns,
+                         gSys.muteReplies, gSys.mute.looks, line);
 }
 
 static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
@@ -2029,12 +2068,31 @@ static bool sysWifiAgain(bool net, uint32_t *notifs, bool *online) {
     const uint64_t from = mach_absolute_time();
     if (net) (void)opd2515_lpm_net_drain();
     gSys.wifiRc = opd2515_wifi_chip_sleep_again();
-    gSys.remote = sysRemoteEvent(notifs, online);
+    gSys.remote = sysRemoteEvent(notifs, online, false);
     uint64_t ns = 0u;
     absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
     gSys.wifiRetryNs += ns;
     opd2515_lpm::netRetryDone(gSys.wifiRetry, sysGoneSec());
     return gSys.remote != opd2515_lpm::kRemoteNone;
+}
+
+// The reply to "reports off" is awaited, so that it does not wake the first freeze.
+__attribute__((noinline))
+static void sysMuteBegin(bool online) {
+    gSys.mute = {};
+    gSys.muteReplies = opd2515_battery_reports_off_replies();
+    (void)sysMuteOtherMessage();
+    gSys.onlineKnown = gSys.bat.onlineValid;
+    sysMuteFor(gSys.onlineKnown != 0u, online);
+    for (uint32_t ms = 0u; gSys.mute.off && ms < opd2515_wake::kSettleMaxMs &&
+                           opd2515_battery_reports_off_replies() == gSys.muteReplies; ms += opd2515_wake::kSettleStepMs) {
+        IOSleep(opd2515_wake::kSettleStepMs);
+    }
+}
+
+static void sysMuteEnd(void) {
+    if (gSys.mute.step(false)) opd2515_battery_reports_off(0);
+    gSys.muteReplies = opd2515_battery_reports_off_replies() - gSys.muteReplies;
 }
 
 static int sysSleep(void) {
@@ -2092,6 +2150,7 @@ static int sysSleep(void) {
     opd2515_battery_system_sleep(1);
     uint32_t answered = 0u;
     gSys.onlineSeq = opd2515_battery_online_answers(&answered);
+    sysMuteBegin(online);
     const int dispCold = opd2515_deep_begin(chargeEnded, usb, net, gSys.maxSec != 0u || alarm == opd2515_lpm::kAlarmTest, maxSec);
     do {
         int ddrRc = 1, mdpRc = 1;
@@ -2120,13 +2179,13 @@ static int sysSleep(void) {
         gSys.retries += out[3];
         gSys.chunks++;
         opd2515_deep_piece_done(rc, out[0]);
-        if (rc == 0 && opd2515_deep_running()) {
+        if (rc == 0 && (opd2515_deep_running() || gSys.mute.off)) {
             // With CX off a message from another processor may not wake the cores. It is handled here at the latest.
-            gSys.remote = sysRemoteEvent(&notifs, &online);
+            gSys.remote = sysRemoteEvent(&notifs, &online, true);
             if (gSys.remote != opd2515_lpm::kRemoteNone) rc = -1;
         } else if (rc == -1 && out[4] == opd2515_lpm::kIntidIpcc) {
             gSys.remoteIrqs++;
-            gSys.remote = sysRemoteEvent(&notifs, &online);
+            gSys.remote = sysRemoteEvent(&notifs, &online, false);
             if (gSys.remote == opd2515_lpm::kRemoteNone) rc = 0;
         } else if (rc == -1 && out[4] == opd2515_lpm::kIntidWifiCe2) {
             gSys.remote = opd2515_lpm::kRemoteNet;
@@ -2135,6 +2194,7 @@ static int sysSleep(void) {
     opd2515_wakes_sleep(false);
     opd2515_deep_wake(dispCold);
     opd2515_battery_system_sleep(0);
+    sysMuteEnd();
     (void)opd2515_fastchg_sleep(0);
     opd2515_lpm_clk_usb_halted(false);
     if (usb) opd2515_usb_system_wake();

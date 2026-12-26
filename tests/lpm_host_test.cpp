@@ -529,9 +529,41 @@ static void testSettle() {
     CHECK(!onlineAfter(true, 7u, 8u, false) && onlineAfter(true, 7u, 7u, false) && !onlineAfter(false, 7u, 7u, true));
 }
 
+// kern.opd2515.sleep_battery_mute over one sleep: what is sent to the firmware, and when a charger is asked for.
+static void testMute() {
+    using namespace opd2515_wake;
+    // Only without a charger, with an answer about it, and without our own power on the port.
+    CHECK(reportsOff(1u, true, false, false));
+    CHECK(!reportsOff(0u, true, false, false) && !reportsOff(1u, false, false, false));
+    CHECK(!reportsOff(1u, true, true, false) && !reportsOff(1u, true, false, true));
+
+    Mute m = {};
+    CHECK(!m.look(true, true, 900u) && m.looks == 0u);                       // reports on: they tell of a charger
+    CHECK(m.step(true) && m.off && !m.step(true) && m.turns == 1u);          // off once, at the start
+    CHECK(!m.look(true, false, 20u) && !m.look(true, false, 299u));          // pieces of 20 s: no question before 300 s
+    CHECK(m.look(true, false, 300u) && m.lookSec == 300u);
+    CHECK(!m.look(false, false, 900u));                                      // an answer to that question: nothing new
+    CHECK(m.look(false, true, 310u) && m.lookSec == 310u);                   // a USB-C message: at once
+    CHECK(!m.look(true, false, 609u) && m.look(true, false, 610u) && m.looks == 3u);
+    CHECK(m.step(false) && !m.off && m.turns == 2u && !m.step(false));       // a charger found, or the wake: on again
+    CHECK(!m.look(true, true, 2000u) && m.looks == 3u);
+
+    // 300 s asleep on battery, a report every 30 s (as measured): ten wakes for the CPUs with the reports on, one question with
+    // them off, from the freeze that ends at 300 s.
+    const auto sleep = [](uint32_t mode) {
+        Mute s = {};
+        s.step(reportsOff(mode, true, false, false));
+        uint32_t wakes = 0u;
+        for (uint32_t t = 30u; t <= 300u; t += 30u) wakes += s.off ? 0u : 1u;
+        return wakes + (s.look(true, false, 300u) ? 1u : 0u);
+    };
+    CHECK(sleep(0u) == 10u && sleep(1u) == 1u);
+}
+
 int main() {
     testWakeSources();
     testSettle();
+    testMute();
     testGrid();
     testFreeze();
     testBlank();
@@ -543,6 +575,6 @@ int main() {
     testRailSets();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (13/13 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (14/14 suites)\n");
     return 0;
 }

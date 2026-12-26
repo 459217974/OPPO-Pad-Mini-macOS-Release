@@ -68,6 +68,7 @@ constexpr uint32_t kRefreshMs       = 5000u;
 constexpr uint32_t kFastRefreshMs   = 500u;  // while a session over the charge pumps goes by what the battery says
 constexpr uint32_t kFastFullEvery   = 10u;   // every so many of them all values are asked for, as every 5 s otherwise
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
+constexpr uint32_t kOpNotifyOff     = 0x05u; // the battery service's reports off; 0x04 asks for them again (Qualcomm battery charger protocol)
 constexpr uint32_t kMaxGlinkOwners  = 4u;
 
 static uint64_t nowMs() {
@@ -226,6 +227,10 @@ class Opd2515Battery : public IOPMPowerSource {
     OpdGlinkHandle *chan = nullptr;
     volatile uint32_t refreshReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
     volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
+    // kern.opd2515.sleep_battery_mute: wanted and sent state of the reports (1 = off), the channel's start that the sending saw,
+    // and the firmware's replies to the request that switches them off.
+    volatile uint32_t reportsOffWant = 0, reportsOffSent = 0, reportsOffAcks = 0;
+    uint32_t reportsOffUp = 0;
     opd2515_charge::InputAsk input = {};
     volatile uint32_t inputOff = 0;   // the firmware has confirmed that the charger's input is off
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0, chgHeld = 0;
@@ -355,6 +360,7 @@ struct Opd2515Battery : BatteryPollFixture {
     static void onRefresh(OSObject *owner, IOTimerEventSource *) {
         if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
             self->refreshFire++;
+            self->pumpReportsOff();
             if (self->scanning) self->recoverOverdueRequest();
             else if (!self->quiet()) self->beginCycle();
             self->publishPollSnapshot();
@@ -610,7 +616,7 @@ struct Opd2515Battery : BatteryPollFixture {
         reqTimer->setTimeoutMS(200u); // advance asynchronously even on a full queue
     }
 
-    void sendEnableNotif() {
+    int sendEnableNotif() {
         uint8_t pkt[28];
         put32(pkt + 0,  kBattmgrOwner);
         put32(pkt + 4,  kTypeRequest);
@@ -619,7 +625,7 @@ struct Opd2515Battery : BatteryPollFixture {
         put32(pkt + 16, 0u);
         put32(pkt + 20, 1u);
         put32(pkt + 24, 100u);
-        opd2515_glink_send(chan, pkt, sizeof(pkt));
+        return opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
     // The charging firmware reports a change about every 30 s. While the system sleeps only a new charger matters, and every
@@ -653,7 +659,7 @@ struct Opd2515Battery : BatteryPollFixture {
         resetPoll();
         if (up) {
             chanUpCnt++;
-            sendEnableNotif();
+            (void)sendEnableNotif();
             beginCycle();
             refreshTimer->setTimeoutMS(kRefreshMs);
         } else {
@@ -851,7 +857,28 @@ struct Opd2515Battery : BatteryPollFixture {
         }
     }
 
+    // The channel starts again with the reports on: setChannelUp() asks for them.
+    bool reportsAreOff() const { return reportsOffSent != 0u && reportsOffUp == chanUpCnt; }
+
+    int sendReportsOff() {
+        uint8_t pkt[28] = {};
+        put32(pkt + 0, kBattmgrOwner);
+        put32(pkt + 4, kTypeRequest);
+        put32(pkt + 8, kOpNotifyOff);
+        return opd2515_glink_send(chan, pkt, sizeof(pkt));
+    }
+
+    // A request that could not be sent is tried again at the next pass of the inbox or of the refresh timer.
+    void pumpReportsOff() {
+        const bool want = __atomic_load_n(&reportsOffWant, __ATOMIC_ACQUIRE) != 0u;
+        if (!wasUp || !chan || want == reportsAreOff()) return;
+        if ((want ? sendReportsOff() : sendEnableNotif()) < 0) return;
+        reportsOffUp = chanUpCnt;
+        __atomic_store_n(&reportsOffSent, want ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+
     void processInbox() {
+        pumpReportsOff();
         pumpFastChgReqs();
         processPollRequests();
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
@@ -961,6 +988,11 @@ struct Opd2515Battery : BatteryPollFixture {
             return;
         }
         rxAnswers++;
+        if (op == kOpNotifyOff) {
+            __atomic_add_fetch(&reportsOffAcks, 1u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("[bat] reports off: reply type=%u len=%u word3=0x%x\r\n", type, len, len >= 16u ? le32(msg + 12) : 0u);
+            return;
+        }
         if (type != kTypeRequest || op == kOpNotifyReq) return;
         if (op == opd2515_fastchg::kOpPpsReadBuf) {
             if (opd2515_fastchg::parsePpsReadBufResp(msg, len, pdoCache, &pdoCount, &pdoVmax, &pdoImax)) {
@@ -1418,6 +1450,11 @@ public:
         __atomic_store_n(&asleep, on ? 1u : 0u, __ATOMIC_RELEASE);
         if (!on) requestRefresh();
     }
+    void setReportsOff(bool off) {
+        __atomic_store_n(&reportsOffWant, off ? 1u : 0u, __ATOMIC_RELEASE);
+        if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
+    }
+    uint32_t reportsOffReplies() const { return __atomic_load_n(&reportsOffAcks, __ATOMIC_ACQUIRE); }
     void requestRefresh() {
         __atomic_store_n(&refreshReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -1719,6 +1756,16 @@ extern "C" void opd2515_battery_system_sleep(int on) {
 
 extern "C" void opd2515_battery_refresh_now(void) {
     if (gBattery) gBattery->requestRefresh();
+}
+
+// kern.opd2515.sleep_battery_mute: asks the battery service to stop (off) or resume its reports. Sent from the driver's work loop.
+extern "C" void opd2515_battery_reports_off(int off) {
+    if (gBattery) gBattery->setReportsOff(off != 0);
+}
+
+// Replies of the firmware to the request that stops the reports, since boot.
+extern "C" uint32_t opd2515_battery_reports_off_replies(void) {
+    return gBattery ? gBattery->reportsOffReplies() : 0u;
 }
 
 extern "C" void opd2515_battery_probe_susp_ro(void) {

@@ -97,7 +97,8 @@ inline uint32_t formatCounts(char *buf, uint32_t cap, uint32_t at, const Counts 
     return at;
 }
 
-// What the charging firmware (SoCCP) sent over its GLINK channel.
+// What the charging firmware (SoCCP) sent over its GLINK channel. Answers count the replies to our own questions and settings,
+// including those to the requests that switch the reports off and on.
 struct BatteryMsgs {
     uint32_t reports;  // notifications of the battery service: sent without a question
     uint32_t answers;  // to our questions and settings
@@ -128,6 +129,40 @@ struct Settle {
 
 // Whether a charger is there after the wait: the newest answer counts, and without one what was known before.
 inline bool onlineAfter(bool known, uint32_t seen, uint32_t seq, bool answer) { return seq != seen ? answer : known; }
+
+// kern.opd2515.sleep_battery_mute: the battery service of the charging firmware reports about every 30 s, awake and asleep, and each
+// report wakes the CPUs. The request for them (op 0x04) has no field for a pace, and Android (oplus_chg_v2.ko) sends it once,
+// keeps it over a suspend and takes each report as a wake event: the firmware chooses the pace. With the switch, a system sleep without a charger asks the firmware to stop the reports
+// (op 0x05) and asks for them again (op 0x04) when the sleep ends or a charger is found. The checks of the charge need the reports
+// and run only with a charger, and power that we give to a device on the port has reports of its own, so neither sleep mutes them.
+// Asleep without a charger the driver asks the firmware nothing but whether a charger is there, so nothing else is lost.
+// A charger that comes meanwhile is found by asking: after a message of another service on the firmware's channel (USB-C), and
+// at the end of a freeze once kLookEverySec of sleep have gone by since the last question.
+constexpr uint32_t kLookEverySec = 300u;
+
+inline bool reportsOff(uint32_t mode, bool known, bool online, bool ownBus) { return mode != 0u && known && !online && !ownBus; }
+
+struct Mute {
+    bool off;            // as last asked of the firmware
+    uint32_t turns;      // requests sent: off and on again
+    uint32_t looks;      // questions about a charger that no report started
+    uint32_t lookSec;    // seconds of sleep at the last one
+
+    // Returns whether to send a request now: off when `off` has become true, on when it has become false.
+    bool step(bool want) {
+        if (want == off) return false;
+        off = want;
+        ++turns;
+        return true;
+    }
+    // timeUp: a freeze ran its time; otherMessage: another service on the channel sent something. Whether to ask for a charger.
+    bool look(bool timeUp, bool otherMessage, uint32_t sleptSec) {
+        if (!off || !(otherMessage || (timeUp && sleptSec - lookSec >= kLookEverySec))) return false;
+        lookSec = sleptSec;
+        ++looks;
+        return true;
+    }
+};
 
 } // namespace opd2515_wake
 
