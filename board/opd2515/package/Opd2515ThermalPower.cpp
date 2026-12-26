@@ -115,6 +115,7 @@ uint32_t opd2515_battery_online_answers(uint32_t *online);
 void opd2515_battery_system_sleep(int on);
 void opd2515_battery_reports_off(int off);
 uint32_t opd2515_battery_reports_off_replies(void);
+uint32_t opd2515_battery_reports_on_replies(void);
 uint32_t opd2515_battery_online_asks(void);
 void opd2515_battery_msgs(opd2515_wake::BatteryMsgs *out);
 int  opd2515_usb_is_own_bus(void);
@@ -1866,6 +1867,7 @@ struct SysSleep {
     uint32_t settleMs;    // of the last sleep: awake for answers of the charging firmware
     opd2515_wake::Mute mute; // of the sleep under way, or of the last one
     uint32_t muteReplies; // replies to "reports off" when the sleep began, and how many came during it
+    uint32_t onReplies;   // replies to "reports on" when the sleep began
     uint32_t onlineKnown; // in this sleep the firmware has said whether a charger is there
     uint32_t onlineSeq;   // answers about the charger already seen
     uint32_t asleep;
@@ -2024,8 +2026,8 @@ __attribute__((noinline))
 static void sysWakesPrint(void) {
     static char line[320];
     (void)opd2515_wakes_format_last(line, sizeof(line));
-    sm8845_usbcon_printf("[pm] sys sleep #%u wakes: settle=%ums mute=%u/%u/%u %s\r\n", gSys.count, gSys.settleMs, gSys.mute.turns,
-                         gSys.muteReplies, gSys.mute.looks, line);
+    sm8845_usbcon_printf("[pm] sys sleep #%u wakes: settle=%ums mute=%u/%u/%u/%u %s\r\n", gSys.count, gSys.settleMs, gSys.mute.turns,
+                         gSys.muteReplies, gSys.mute.looks, opd2515_battery_reports_on_replies() - gSys.onReplies, line);
 }
 
 static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
@@ -2084,6 +2086,7 @@ __attribute__((noinline))
 static void sysMuteBegin(bool online) {
     gSys.mute = {};
     gSys.muteReplies = opd2515_battery_reports_off_replies();
+    gSys.onReplies = opd2515_battery_reports_on_replies();
     gSys.onlineKnown = gSys.bat.onlineValid;
     sysMuteFor(gSys.onlineKnown != 0u, online);
     for (uint32_t ms = 0u; gSys.mute.off && ms < opd2515_wake::kSettleMaxMs &&

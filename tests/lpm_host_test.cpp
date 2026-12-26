@@ -556,13 +556,19 @@ static void testMute() {
     CHECK(!freezeEndLook(false, false, false) && !freezeEndLook(false, true, true));
 }
 
-// The charging firmware and the battery driver as sysRemoteEvent() sees them, in ms. A question that goes out is answered
-// lagMs later with the charger as it is then; busy: the driver has a question open, so a refresh sends nothing.
+// The charging firmware and the battery driver as sysRemoteEvent() sees them, in ms. ask() only signals the driver's work loop,
+// which sends the question while the caller sleeps next: sent (asks()) moves then, as onlineAsks does. A question that goes
+// out is answered lagMs later with the charger as it is then; busy: the driver has a question open, so a refresh sends nothing.
 struct FakeSoccp {
     uint32_t t = 0u, lagMs = 10u, answerAt = ~0u;
-    bool charger = false, busy = false;
+    bool charger = false, busy = false, pending = false;
     uint32_t seq = 0u, online = 0u, sent = 0u, reports = 0u, other = 0u, sleeps = 0u;
     void sleep(uint32_t ms) {
+        if (pending) {
+            pending = false;
+            ++sent;
+            answerAt = t + lagMs;
+        }
         t += ms;
         sleeps += ms;
         if (t >= answerAt) {
@@ -574,11 +580,7 @@ struct FakeSoccp {
     uint32_t notifs() const { return reports; }
     uint32_t answers(uint32_t *o) const { *o = online; return seq; }
     uint32_t others() const { return other; }
-    void ask() {
-        if (busy) return;
-        ++sent;
-        answerAt = t + lagMs;
-    }
+    void ask() { pending = !busy; }
     uint32_t asks() const { return sent; }
     void settle(uint32_t, bool *) {} // kern.opd2515.sleep_battery_settle=0
 };
@@ -626,6 +628,30 @@ static void testRemoteLook() {
         seen = lookAt(f, m, true, 320u, seen, &online);
         CHECK(!online && seen == 1u && m.off && m.looks == 1u && m.lookSec == 320u && f.sleeps == 12u);
         CHECK(!m.due(true, f.other, 619u));
+    }
+    {   // An answer that came after the wait is still unseen when a USB-C message wakes the CPUs, and no charger is ever found.
+        // The question the message leads to counts once the work loop sends it, so the answer to it asks nothing more: no
+        // question and answer, one after the other, until the wake.
+        FakeSoccp f;
+        Mute m = {};
+        (void)m.step(true, 0u);
+        f.lagMs = 250u;
+        bool online = false;
+        uint32_t seen = lookAt(f, m, true, 300u, 0u, &online);
+        CHECK(seen == 0u && m.looks == 1u && f.sent == 1u);
+        f.sleep(60u); // the late answer arrives in the next freeze
+        CHECK(f.seq == 1u);
+        f.other = 1u;
+        f.lagMs = 10u;
+        seen = lookAt(f, m, false, 301u, seen, &online);
+        CHECK(!online && m.off && m.looks == 2u && m.others == 1u && f.sent == 2u);
+        uint32_t events = 0u;
+        while (events < 10u && (f.pending || f.answerAt != ~0u)) {
+            while (f.pending || f.answerAt != ~0u) f.sleep(1u); // a freeze, until the answer's message wakes the CPUs
+            ++events;
+            seen = lookAt(f, m, false, 301u, seen, &online);
+        }
+        CHECK(events == 1u && f.sent == 2u && seen == f.seq && m.looks == 2u && m.off && !m.due(false, f.other, 301u));
     }
     {   // A USB-C message wakes the CPUs: asked at once, charger found, reports on.
         FakeSoccp f;
@@ -691,16 +717,23 @@ static void testReportsLink() {
     CHECK(l.next(false, true, 2u, 0u, true) == L::kSendOn && !l.done(L::kSendOn, true, 2u, 0u) && l.onTries == 2u);
     CHECK(l.next(false, true, 2u, 1u, true) == L::kNone && !l.onOpen);         // replied
     CHECK(l.next(false, true, 2u, 1u, true) == L::kNone);
-    // Never replied: kOnTries sends in all.
+    // Never replied: kOnTries sends in all, then the next pass of the timer gives up, once.
     CHECK(l.next(true, true, 2u, 1u, false) == L::kSendOff && !l.done(L::kSendOff, true, 2u, 1u));
     CHECK(l.next(false, true, 2u, 1u, false) == L::kSendOn && l.done(L::kSendOn, true, 2u, 1u));
-    uint32_t sends = 1u;
+    uint32_t sends = 1u, gaveUp = 0u, gaveUpAt = 0u;
     for (uint32_t pass = 0u; pass < 10u; ++pass) {
+        CHECK(l.next(false, true, 2u, 1u, false) == L::kNone); // only the timer sends it again or gives up
         const L::Act a = l.next(false, true, 2u, 1u, true);
         if (a == L::kSendOn) ++sends;
-        (void)l.done(a, true, 2u, 1u);
+        if (a == L::kGiveUp) {
+            ++gaveUp;
+            gaveUpAt = pass;
+        }
+        CHECK(!l.done(a, true, 2u, 1u));
     }
-    CHECK(sends == kOnTries && l.onOpen);
+    CHECK(sends == kOnTries && gaveUp == 1u && gaveUpAt == kOnTries - 1u && !l.onOpen && !l.isOff(2u));
+    // A reply that comes after that changes nothing; "off" goes out again when wanted.
+    CHECK(l.next(false, true, 2u, 2u, true) == L::kNone && l.next(true, true, 2u, 2u, false) == L::kSendOff);
     // A send of "on" that fails is tried again at the next pass, and is not one of the tries.
     L f = {};
     (void)f.done(L::kSendOff, true, 1u, 0u);

@@ -873,6 +873,10 @@ struct Opd2515Battery : BatteryPollFixture {
         const Link::Act a = reportsLink.next(__atomic_load_n(&reportsOffWant, __ATOMIC_ACQUIRE) != 0u, wasUp && chan, chanUpCnt,
                                              acks, timer);
         if (a == Link::kNone) return;
+        if (a == Link::kGiveUp) {
+            sm8845_usbcon_printf("[bat] reports on: no reply to %u requests (op 0x04); replies since boot=%u\r\n", opd2515_wake::kOnTries, acks);
+            return;
+        }
         const bool sent = (a == Link::kSendOff ? sendReportsOff() : sendEnableNotif()) >= 0;
         if (reportsLink.done(a, sent, chanUpCnt, acks)) opd2515_usb_on_battmgr_reports_back();
     }
@@ -1460,6 +1464,7 @@ public:
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
     uint32_t reportsOffReplies() const { return __atomic_load_n(&reportsOffAcks, __ATOMIC_ACQUIRE); }
+    uint32_t reportsOnReplies() const { return __atomic_load_n(&reportsOnAcks, __ATOMIC_ACQUIRE); }
     void requestRefresh() {
         __atomic_store_n(&refreshReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -1777,6 +1782,11 @@ extern "C" void opd2515_battery_reports_off(int off) {
 // Replies of the firmware to the request that stops the reports, since boot.
 extern "C" uint32_t opd2515_battery_reports_off_replies(void) {
     return gBattery ? gBattery->reportsOffReplies() : 0u;
+}
+
+// Replies of the firmware to the request for the reports (op 0x04), since boot.
+extern "C" uint32_t opd2515_battery_reports_on_replies(void) {
+    return gBattery ? gBattery->reportsOnReplies() : 0u;
 }
 
 extern "C" void opd2515_battery_probe_susp_ro(void) {

@@ -181,7 +181,9 @@ inline bool freezeEndLook(bool deep, bool due, bool last) { return deep || (due 
 // threads that handle the messages, up to 200 ms for an answer about a charger that a report or our own question leads to, asks
 // for a charger when the reports are off and a question is due (Mute::due), and settles. With the reports off every answer is to
 // a question of ours, so also one that comes after the wait counts at the next event. The question counts as asked (Mute::looked)
-// only when it went out: a refresh that finds a question of the driver still open sends nothing.
+// only when it went out: a refresh that finds a question of the driver still open sends nothing. ask() only signals the driver's
+// work loop, which sends the question a little later; until asks() moves, an answer seen is to an earlier question and does not
+// end the wait, else the CPUs would sleep with the question not counted and ask again at once at the next event.
 // Env: sleep(ms), notifs(), answers(&online) (answers about a charger), others(), ask(), asks() (questions about a charger that
 // went out), settle(seen, &online). *notifs: the reports seen, before and after. Returns the answers about a charger seen, read
 // after the reports, so that an answer to a report that comes in between counts at the next event; *known: an answer counted.
@@ -199,7 +201,7 @@ inline uint32_t remoteLook(Env &env, Mute &m, bool timeUp, uint32_t sleptSec, ui
             env.ask();
             asked = true;
         }
-        if ((muted || env.notifs() != notifs) && env.answers(&now) != seen) {
+        if ((muted || env.notifs() != notifs) && (!asked || env.asks() != asks) && env.answers(&now) != seen) {
             *online = now != 0u;
             *known = true;
             break;
@@ -218,10 +220,11 @@ inline uint32_t remoteLook(Env &env, Mute &m, bool timeUp, uint32_t sleptSec, ui
 
 // The battery driver's side of kern.opd2515.sleep_battery_mute: what went out to the firmware, and what to send next. A start of
 // the channel turns the reports on, as setChannelUp() asks for them. "Reports on" counts as done when the firmware has replied;
-// until then a pass of the refresh timer sends it again, kOnTries times in all.
+// until then a pass of the refresh timer sends it again, kOnTries times in all, and the pass after the last one without a reply
+// gives up (kGiveUp) and says so once.
 constexpr uint32_t kOnTries = 4u;
 struct ReportsLink {
-    enum Act : uint8_t { kNone, kSendOff, kSendOn };
+    enum Act : uint8_t { kNone, kSendOff, kSendOn, kGiveUp };
     bool off;          // the last request that went out stops the reports
     bool onOpen;       // it asks for them again, and the firmware has not replied yet
     uint32_t up;       // the channel's start it went out on
@@ -240,12 +243,15 @@ struct ReportsLink {
             onOpen = false;
             return kNone;
         }
-        return timer && onTries < kOnTries ? kSendOn : kNone;
+        if (!timer) return kNone;
+        if (onTries < kOnTries) return kSendOn;
+        onOpen = false;
+        return kGiveUp;
     }
     // After next(): whether the request went out. One that could not be sent is tried again at the next pass. Returns whether the
     // reports came back on after they were off.
     bool done(Act a, bool sent, uint32_t upCnt, uint32_t acks) {
-        if (a == kNone || !sent) return false;
+        if ((a != kSendOff && a != kSendOn) || !sent) return false;
         const bool resumed = a == kSendOn && isOff(upCnt);
         onTries = a == kSendOn && !resumed && onOpen && up == upCnt ? onTries + 1u : 1u;
         off = a == kSendOff;
