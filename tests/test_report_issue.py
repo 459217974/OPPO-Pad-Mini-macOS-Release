@@ -36,6 +36,33 @@ def _make_bundle(
 
 
 class ReportIssueTests(unittest.TestCase):
+    def test_bundle_read_inflates_only_bounded_prefix_and_keeps_member_list(self) -> None:
+        cap = 2 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as td:
+            bundle = _make_bundle(Path(td) / "big.zip", {
+                "SUMMARY.md": "# example summary\n",
+                "manifest.json": '{"schema":"opd2515-diag-v2"}',
+                "klog-current.log": "a" * cap + "DO_NOT_READ_THIS_TAIL" * 4096,
+            }, {"sample.bin": b"not a real proprietary file"})
+            original = zipfile.ZipExtFile.read
+            read_sizes = []
+
+            def record_read(member, size=-1):
+                read_sizes.append((member.name, size))
+                return original(member, size)
+
+            with patch.object(zipfile.ZipExtFile, "read", record_read):
+                files, members, manifest = report_issue.load_bundle_zip(bundle)
+
+            self.assertEqual(files["klog-current.log"], "a" * cap)
+            self.assertEqual(files["SUMMARY.md"], "# example summary\n")
+            self.assertEqual(manifest, {"schema": "opd2515-diag-v2"})
+            self.assertNotIn("sample.bin", files)
+            self.assertTrue(any(name.endswith("/sample.bin") for name in members))
+            self.assertFalse(any(name.endswith("/sample.bin") for name, _ in read_sizes))
+            self.assertTrue(read_sizes)
+            self.assertTrue(all(0 < size <= cap for _, size in read_sizes), read_sizes)
+
     def test_klog_delta_by_head_and_wraparound_anchor(self) -> None:
         before = "line1\nline2\nline3\n"
         after = "line1\nline2\nline3\nline4\nline5\n"

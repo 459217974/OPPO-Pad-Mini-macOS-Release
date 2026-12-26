@@ -135,8 +135,10 @@ def load_bundle_zip(zip_path: Path) -> tuple[dict[str, str], list[str], dict[str
             ext = Path(rel).suffix.lower()
             if ext in FORBIDDEN_BUNDLE_EXTS:
                 continue
-            # Bound per-file read to 2 MiB in memory.
-            raw = zf.read(info)[: 2 * 1024 * 1024]
+            # Read only the 2 MiB prefix. ZipFile.read() would inflate the
+            # entire member before slicing and can exhaust memory on large logs.
+            with zf.open(info, "r") as member:
+                raw = member.read(2 * 1024 * 1024)
             text = raw.decode("utf-8", errors="replace")
             files[rel] = text
             if rel == "manifest.json":
