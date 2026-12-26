@@ -113,6 +113,9 @@ bool     opd2515_dpu_fault_keep_get(void);
 void     opd2515_dpu_fault_keep_set(bool on);
 bool     opd2515_dpu_fault_inject(uint32_t flips, bool external);
 void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_panel_mask_get(void);
+int      opd2515_dpu_panel_mask_set(bool on);
+void     opd2515_dpu_panel_mask_format(char *buf, uint32_t cap);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
                                       uint32_t *outIn2p95Us, uint32_t *outScanOvl);
@@ -259,6 +262,7 @@ static struct sysctl_oid       gOidFpsCheckStatus = {};
 static struct sysctl_oid       gOidDpuFaultKeep = {};
 static struct sysctl_oid       gOidDpuFaultInject = {};
 static struct sysctl_oid       gOidDpuFaultStatus = {};
+static struct sysctl_oid       gOidPanelMask = {}, gOidPanelMaskStatus = {};
 static struct sysctl_oid       gOidDispCold = {}, gOidDispColdTest = {}, gOidDispColdStatus = {};
 static struct sysctl_oid       gOidDeep = {}, gOidDeepParts = {}, gOidDeepGuard = {}, gOidDeepNet = {}, gOidDeepStatus = {}, gOidWifiDtim = {};
 static struct sysctl_oid       gOidThermalProfile = {};
@@ -1091,6 +1095,19 @@ static int sysctlFpsCheckStatus(struct sysctl_oid *, void *, int, struct sysctl_
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fps_check_format);
 }
 
+static int sysctlPanelMask(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_dpu_panel_mask_get() ? 1 : 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    const int rc = opd2515_dpu_panel_mask_set(val != 0);
+    return rc == 0 ? 0 : rc == -1 ? ENXIO : rc == -2 ? EBUSY : EIO;
+}
+
+static int sysctlPanelMaskStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 512u, opd2515_dpu_panel_mask_format);
+}
+
 static int sysctlDpuFaultKeep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = opd2515_dpu_fault_keep_get() ? 1 : 0;
     const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1604,6 +1621,8 @@ static void registerSysctls() {
     regChild(&gOidDpuFaultKeep, "dpu_fault_keep", kRwIntRoot, sysctlDpuFaultKeep, "I", "1: a display SMMU fault costs one picture; 0: it ends direct scan-out until restart");
     regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault of the panel, -1..-100 of the external display");
     regChild(&gOidDpuFaultStatus, "dpu_fault_status", kRoString, sysctlDpuFaultStatus, "A", "Display SMMU faults and direct scan-out state");
+    regChild(&gOidPanelMask, "panel_mask", kRwIntRoot, sysctlPanelMask, "I", "1: the display controller blacks out the panel's corners and the ring around the front camera, 0: it does not");
+    regChild(&gOidPanelMaskStatus, "panel_mask_status", kRoString, sysctlPanelMaskStatus, "A", "Black corners: state, the register that spoke against them, times written");
     regSetting(&gOidDispCold, "disp_cold", &opd2515_disp_cold, 1, "System sleep: 1=the display controller is switched off and built up again after it, 0=it keeps its power");
     regChild(&gOidDispColdTest, "disp_cold_test", kRwIntRoot, sysctlDispColdTest, "I", "Write 1..100: so many times panel off, display off for 1 s and on, panel on; no system sleep");
     regChild(&gOidDispColdStatus, "disp_cold_status", kRoString, sysctlDispColdStatus, "A", "The display without power: switch, counts, last step and error, last test");

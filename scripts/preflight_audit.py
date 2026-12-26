@@ -81,6 +81,7 @@ LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
 DEEP_SLEEP_HOST_TEST_CPP = ROOT / "tests/deep_sleep_host_test.cpp"
 DISP_COLD_HOST_TEST_CPP = ROOT / "tests/disp_cold_host_test.cpp"
+PANEL_MASK_HOST_TEST_CPP = ROOT / "tests/panel_mask_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
@@ -752,6 +753,7 @@ def gate_c_host_unit_test(
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("deep_sleep_host_test", DEEP_SLEEP_HOST_TEST_CPP),
         ("disp_cold_host_test", DISP_COLD_HOST_TEST_CPP),
+        ("panel_mask_host_test", PANEL_MASK_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
@@ -1436,6 +1438,17 @@ def gate_c_host_unit_test(
                 "test_unixnu_kernel_patches",
                 kpatch_test,
                 kpatch_watched,
+            )
+        )
+
+    mask_test = ROOT / "tests/test_panel_mask.py"
+    if run_portable and mask_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_panel_mask",
+                mask_test,
+                [ROOT / "board/opd2515/scripts/panel_mask.py", PANEL_MASK_HOST_TEST_CPP, PKG_DIR / "Opd2515PanelMaskData.h",
+                 PKG_DIR / "Opd2515PanelMask.h", PKG_DIR / "Opd2515DispGate.h", PKG_DIR / "Opd2515DispColdProto.h", PKG_DIR / "Opd2515DpuProbe.cpp"],
             )
         )
 

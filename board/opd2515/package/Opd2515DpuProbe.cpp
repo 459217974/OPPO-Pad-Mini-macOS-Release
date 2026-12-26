@@ -32,6 +32,7 @@
 #include "Opd2515DpuFault.h"
 #include "Opd2515DispGate.h"
 #include "Opd2515DispColdProto.h"
+#include "Opd2515PanelMask.h"
 #include "Opd2515RefreshPolicy.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
@@ -70,6 +71,9 @@ bool     opd2515_dpu_fault_keep_get(void);
 void     opd2515_dpu_fault_keep_set(bool on);
 bool     opd2515_dpu_fault_inject(uint32_t flips, bool external);
 void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_panel_mask_get(void);
+int      opd2515_dpu_panel_mask_set(bool on);
+void     opd2515_dpu_panel_mask_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -265,6 +269,19 @@ static opd2515_dispgate::Picture gPicture = {};
 struct MdssUse : opd2515_dispgate::Use {
     MdssUse() : Use(gMdss) {}
 };
+
+// Black corners and camera ring in the display controller. Changed under gDsiLock, except by the end of direct scan-out.
+struct MaskIo {
+    uint32_t rd(uint32_t off) { return mmioRd32(gDir.mdss, off); }
+    void wr(uint32_t off, uint32_t v) { mmioWr32(gDir.mdss, off, v); }
+    void sleepMs(uint32_t ms) { IOSleep(ms); }
+    uint32_t us() {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return static_cast<uint32_t>(ns / 1000u);
+    }
+};
+static opd2515_mask::Mask<MaskIo> gMask = {};
 
 static inline uint64_t *ptPage(uint32_t idx) {
     return reinterpret_cast<uint64_t *>(gDir.tablesVa + static_cast<size_t>(idx) * 4096u);
@@ -1962,6 +1979,11 @@ bool opd2515_dpu_direct_start(void) {
                  (!gDir.cb0Off || (mmioRd32(gDir.smmu, gDir.cb0Off + 0x00u) == gDir.ufsBefore[2] &&
                                    mmioRd32(gDir.smmu, gDir.cb0Off + 0x20u) == gDir.ufsBefore[3]));
     __atomic_store_n(&native_ufs_dpu_state, (1u << 31) | gDir.bank, __ATOMIC_RELEASE);
+    unsigned mask = 1u;
+    if (!PE_parse_boot_argn("dpu-panel-mask", &mask, sizeof(mask)) || mask != 0u) {
+        (void)opd2515_dpu_panel_mask_set(true);
+        sm8845_usbcon_printf("\r\n[dpu] panel mask: %s (0x%05x=0x%08x)\r\n", opd2515_mask::kResults[gMask.last], gMask.oddAt, gMask.oddValue);
+    }
     initDpuHwVblankLocked();
     sm8845_usbcon_printf(
         "\r\n[dpu] DIRECT SCANOUT LIVE! CB%u (SMR%u, VA64=%u) 4x32MiB@0x%08x fr=%u->%u(+%u/100ms) UFS_CB0=%s\r\n",
@@ -2136,6 +2158,7 @@ void opd2515_dpu_direct_undo(void) {
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
     // Also called just before every restart. Without power the pipes fetch nothing, and a store to them would never end.
     const MdssUse use;
+    if (gDir.mdss && use.ok) gMask.leave();
     const bool left = gDir.mdss && use.ok && pipesToPanel(true);
     if (!gDir.smmu || !gDir.cbOff) return;
     // Without translation the scan-out addresses are the firmware's memory, so it goes off only after the pipes have left them. Left on it does no
@@ -2313,11 +2336,15 @@ static void bankBack(void) {
 static void reopenLocked(void) {
     opd2515_dispgate::reopen(gMdss, [] { cbTlbAll(); }, [] {
         if (gDir.live) gPicture.again(showPicture);   // the newest one, not the stored one
-        else if (gDir.mdss) (void)pipesToPanel(false);
+        else if (gDir.mdss) {   // direct scan-out ended meanwhile, and could not put these two back itself
+            gMask.leave();
+            (void)pipesToPanel(false);
+        }
     });
 }
 
 static void builtLocked(void) {
+    if (gDir.live) gMask.back();   // its units lost it with the power; the flush waits for the first picture after the panel's wake
     gColdFaults = gPanelFaults.seen + gDir.faultCount;
     gRebuilt = true;
     __atomic_store_n(&gWakeMiss, 0u, __ATOMIC_RELEASE);
@@ -2350,6 +2377,32 @@ int opd2515_dpu_power_back(void) {
     if (rc != 0) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d\r\n", rc);
     if (wake) (void)runDsiPanelSleep(false, 0);
     return rc;
+}
+
+bool opd2515_dpu_panel_mask_get(void) { return __atomic_load_n(&gMask.on, __ATOMIC_ACQUIRE); }
+
+// 0 = as asked. -1: no direct scan-out. -2: the display has no power just now. -3: refused or not taken, the format function tells why.
+int opd2515_dpu_panel_mask_set(bool on) {
+    using namespace opd2515_mask;
+    int rc = -1;
+    if (gDsiLock) IOLockLock(gDsiLock);   // the power goes and comes back under it
+    if (gDir.live && gDir.mdss) {
+        const MdssUse use;
+        const Result r = use.ok ? gMask.set(on, !gPanelAsleep) : kNever;
+        rc = !use.ok ? -2 : r == (on ? kActive : kPutAway) ? 0 : -3;
+    }
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    return rc;
+}
+
+__attribute__((noinline)) void opd2515_dpu_panel_mask_format(char *buf, uint32_t cap) {
+    using namespace opd2515_mask;
+    uint32_t live[4] = {};
+    const MdssUse use;
+    const bool read = gDir.live && gDir.mdss && use.ok;
+    for (uint32_t i = 0; read && i < 4u; ++i) live[i] = mmioRd32(gDir.mdss, kRc[i / 2u] + (i % 2u ? kConfig : kIdle));
+    (void)snprintf(buf, cap, "on=%u state=\"%s\" odd=0x%05x:0x%08x writes=%u write_us=%u live=%u rc0=0x%08x/0x%x rc1=0x%08x/0x%x", gMask.on ? 1u : 0u, kResults[gMask.last],
+                   gMask.oddAt, gMask.oddValue, gMask.writes, gMask.writeUs, read ? 1u : 0u, live[0], live[1], live[2], live[3]);
 }
 
 // opd2515_dispcold::Miss of the panel's first wake after the last rebuild; 0 also before that wake.
