@@ -2843,18 +2843,34 @@ require('_opd2515_idle_sleep_on_display' in {n for n, _, k in object_symbols((BO
         "powerd's display state reaches the idle-sleep code")
 
 # IOSurface.kext's members the GPU driver calls so that a CPU lock waits for the GPU (Opd2515AgxSurface.h). Addresses of
-# the reviewed 26C5035r collection, each found by its own name in the symbol table of com.apple.iokit.IOSurface.
-surf_imports = {
-    '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
-    '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
-    '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
-    '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
-    '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
-    '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
-    '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
-    '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
-    '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+# each reviewed collection, found by their own names in the symbol table of com.apple.iokit.IOSurface. The two builds have the
+# same instructions in these functions and in IOSurface's lock path (lockSurface, synchronize_device_caches, the device cache).
+SURF_IMPORTS = {
+    '26C5035r': {
+        '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
+        '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
+        '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
+        '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
+        '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
+        '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
+        '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
+        '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+        '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+    },
+    '26C91': {
+        '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aefc4e4,
+        '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aefe860,
+        '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aeea908,
+        '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aeed0f8,
+        '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aeed01c,
+        '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aef8c60,
+        '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aef8c78,
+        '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aef8cac,
+        '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aee11a8,
+    },
 }
+require(set(SURF_IMPORTS) == set(BUILDS), f'IOSurface imports for every build: {sorted(set(SURF_IMPORTS) ^ set(BUILDS))}')
+surf_imports = SURF_IMPORTS[BUILD]
 surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
 require(surf_used == set(surf_imports), f'IOSurface imports of the GPU driver: {sorted(surf_used ^ set(surf_imports))}')
 surf_text, surf_addresses = '.text\n.p2align 2\n', ''
