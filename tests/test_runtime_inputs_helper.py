@@ -156,7 +156,8 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             out.mkdir()
             macho = b"\xcf\xfa\xed\xfe" + b"shim"
             make_synthetic_addon(runtime / "opd2515-gpu-addon.bin", [
-                (self.mod.GPU_METADATA, 0o644, b'{"component":"rev"}'), ("bootshim/apfs_boot_util", 0o755, macho)])
+                (self.mod.GPU_METADATA, 0o644, b'{"component":"rev","metal_source_sha256":"patched"}'),
+                ("bootshim/apfs_boot_util", 0o755, macho)])
             make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[bytes([1] * 20)]])
             appended = []
 
@@ -164,11 +165,47 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 appended.extend(cmd[4:])
                 shutil.copyfile(cmd[2], cmd[3])
 
-            with (patch.object(self.mod.subprocess, "check_output", return_value="rev\n"),
+            with (patch.object(self.mod, "adrenometal_identity", return_value={"component": "rev", "metal_source_sha256": "patched"}),
                   patch.object(self.mod, "_codesign_cdhash", return_value="ab" * 20),
                   patch.object(self.mod.subprocess, "run", side_effect=run)):
                 self.mod.prepare_ota_gpu(unixnu, Path(tmp), out)
             self.assertEqual(appended, ["ab" * 20])
+
+    def test_ota_gpu_rebuilds_an_addon_of_the_unpatched_sources(self) -> None:
+        """The component stays the gitlink with board/opd2515/adrenometal-patches applied: only the source digest tells an
+        addon or a plugin build of the bare commit apart, and neither is reused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            unixnu = Path(tmp) / "unixnu"
+            runtime = unixnu / self.mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            make_synthetic_addon(runtime / "opd2515-gpu-addon.bin", [
+                (self.mod.GPU_METADATA, 0o644, b'{"component":"rev","metal_source_sha256":"bare"}')])
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[bytes([1] * 20)]])
+            plugin = unixnu / "build/adreno-metal-plugin-macos27"
+            metadata = plugin / self.mod.GPU_METADATA.split("/", 1)[1]
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text('{"component":"rev","metal_source_sha256":"bare","target":"macos27"}')
+            (plugin / "Shader Cache.app/Contents/MacOS").mkdir(parents=True)
+            (plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister").write_bytes(b"x")
+            with (patch.object(self.mod, "adrenometal_identity", return_value={"component": "rev", "metal_source_sha256": "patched"}),
+                  patch.object(self.mod, "gpu_build_environment", side_effect=RuntimeError("rebuild")) as rebuild):
+                with self.assertRaisesRegex(RuntimeError, "rebuild"):
+                    self.mod.prepare_ota_gpu(unixnu, Path(tmp), Path(tmp))
+            rebuild.assert_called_once()
+
+    def test_adrenometal_identity_names_the_patched_sources(self) -> None:
+        unixnu = Path("/nonexistent/UniXNU")
+        checked = []
+        with (patch.object(self.mod.subprocess, "check_output", return_value="c8365c7\n"),
+              patch.object(self.mod.adrenometal_patches, "check_tree", side_effect=lambda *a: checked.append(a)),
+              patch.object(self.mod.adrenometal_patches, "source_digest", return_value="digest")):
+            self.assertEqual(self.mod.adrenometal_identity(unixnu), {"component": "c8365c7", "metal_source_sha256": "digest"})
+            self.assertEqual(checked, [(unixnu / "drivers/AdrenoMetal", self.mod.adrenometal_patches.PATCH_DIR)])
+            with patch.object(self.mod.adrenometal_patches, "patches", return_value=[]):
+                self.assertEqual(self.mod.adrenometal_identity(unixnu), {"component": "c8365c7"})
+        self.assertTrue(self.mod.matches_identity({"component": "a", "metal_source_sha256": "d", "target": "macos27"},
+                                                  {"component": "a", "metal_source_sha256": "d"}))
+        self.assertFalse(self.mod.matches_identity({"component": "a"}, {"component": "a", "metal_source_sha256": "d"}))
 
     def test_ota_gpu_refresh_preserves_non_graphics_records(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

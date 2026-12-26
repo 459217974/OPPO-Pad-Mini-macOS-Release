@@ -253,7 +253,8 @@ cp "$REPO_ROOT/scripts/ota_local_build.py" "$APP/Contents/Resources/ota/ota_loca
 cp "$REPO_ROOT/scripts/firmware_pins.py" "$APP/Contents/Resources/ota/firmware_pins.py"
 cp "$REPO_ROOT/scripts/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py"
 cp "$REPO_ROOT/scripts/prepare_runtime_inputs.py" "$APP/Contents/Resources/ota/prepare_runtime_inputs.py"
-chmod 644 "$APP/Contents/Resources/ota/firmware_pins.py" "$APP/Contents/Resources/ota/ota_local_build.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prepare_runtime_inputs.py"
+cp "$REPO_ROOT/scripts/adrenometal_patches.py" "$APP/Contents/Resources/ota/adrenometal_patches.py"
+chmod 644 "$APP/Contents/Resources/ota/firmware_pins.py" "$APP/Contents/Resources/ota/ota_local_build.py" "$APP/Contents/Resources/ota/prepare_esp_upgrade.py" "$APP/Contents/Resources/ota/prepare_runtime_inputs.py" "$APP/Contents/Resources/ota/adrenometal_patches.py"
 cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-updaterd.plist"
 
 echo "==> [5/5] Signing appex, opd-updater helper & app..."

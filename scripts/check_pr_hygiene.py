@@ -144,6 +144,7 @@ GATE_C_MACOS_EXACT = {
     "scripts/ota_local_build.py",
     "scripts/prepare_esp_upgrade.py",
     "scripts/firmware_pins.py",
+    "scripts/adrenometal_patches.py",
     "tests/test_ota_pipeline.py",
     "tests/test_opd_linkd.py",
     "board/opd2515/configs/unixnu.toml.template",

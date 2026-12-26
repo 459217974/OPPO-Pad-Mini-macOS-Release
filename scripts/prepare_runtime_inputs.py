@@ -43,7 +43,12 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The OTA builder runs this file from the updater's helper directory. A daemon that predates adrenometal_patches.py
+# copies the other helpers there without it; the upgraded app carries it.
+if not (Path(__file__).resolve().parent / "adrenometal_patches.py").is_file():
+    sys.path.insert(1, "/Applications/OPDTouchControl.app/Contents/Resources/ota")
 from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
+import adrenometal_patches
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UNIXNU = ROOT / "work/UniXNU"
@@ -1048,12 +1053,34 @@ GPU_FILES = {"GPUBundles/NativeAdrenoMetal.publish", "GPUBundles/NativeAdrenoMet
              "Library/LaunchAgents/org.unixnu.ShaderCache.register.plist"}
 
 
-def gpu_component(path: Path) -> str:
-    result = ""
+def gpu_build_info(path: Path) -> dict:
+    result: dict = {}
     for name, _, body in _addon_records(path):
         if name == GPU_METADATA:
-            result = json.loads(body).get("component", "")
+            result = json.loads(body)
     return result
+
+
+def gpu_component(path: Path) -> str:
+    return gpu_build_info(path).get("component", "")
+
+
+def adrenometal_identity(unixnu: Path, patch_dir: Path = adrenometal_patches.PATCH_DIR) -> dict:
+    """What gpu-build.json must record for a plugin of this checkout: the UniXNU gitlink of drivers/AdrenoMetal as its
+    component and, with the patches of `patch_dir` (board/opd2515/adrenometal-patches) applied
+    (adrenometal_patches.check_tree refuses any other working tree), the digest of the patched sources, since the
+    component does not change with them."""
+    identity = {"component": subprocess.check_output(
+        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True).strip()}
+    if adrenometal_patches.patches(patch_dir):
+        checkout = unixnu / adrenometal_patches.SUBMODULE
+        adrenometal_patches.check_tree(checkout, patch_dir)
+        identity["metal_source_sha256"] = adrenometal_patches.source_digest(checkout)
+    return identity
+
+
+def matches_identity(info: dict, identity: dict) -> bool:
+    return all(info.get(key) == value for key, value in identity.items())
 
 
 def merge_gpu_addon(original: Path, rebuilt: Path, output: Path) -> None:
@@ -1114,20 +1141,20 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     addon = runtime / "opd2515-gpu-addon.bin"
     trust = runtime / "opd2515-owner-trust-gpu.bundle"
     validate_trust_bundle(trust)
-    revision = subprocess.check_output(
-        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True,
-    ).strip()
+    # The patches come with the source being built; scripts/ota_local_build.py has applied them.
+    identity = adrenometal_identity(unixnu, board / "adrenometal-patches")
+    revision = identity["component"]
     hashes = set()
     if camera:
         hashes.add(_codesign_cdhash(camera))
-    if gpu_component(addon) != revision:
+    if not matches_identity(gpu_build_info(addon), identity):
         plugin = unixnu / "build/adreno-metal-plugin-macos27"
         metadata = plugin / GPU_METADATA.split("/", 1)[1]
         try:
             built = json.loads(metadata.read_bytes())
         except (FileNotFoundError, ValueError):
             built = {}
-        if (built.get("component") != revision or built.get("target") != "macos27"
+        if (not matches_identity(built, identity) or built.get("target") != "macos27"
                 or not (plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister").is_file()):
             # UniXNU's Rust bridge builder uses hashlib.file_digest (Python 3.11+).
             env = gpu_build_environment(dict(os.environ))
@@ -1142,8 +1169,8 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
                             "import runpy; runpy.run_path('scripts/build-boot-runtime.py')['build_plugin']('macos27')"],
                            cwd=unixnu, env=env, check=True)
         built = json.loads(metadata.read_bytes())
-        if built.get("component") != revision or built.get("target") != "macos27":
-            raise RuntimeError("AdrenoMetal build does not match the UniXNU gitlink")
+        if not matches_identity(built, identity) or built.get("target") != "macos27":
+            raise RuntimeError("AdrenoMetal build does not match the UniXNU gitlink and board/opd2515/adrenometal-patches")
         for bundle in ("NativeAdrenoMetal.bundle", "Shader Cache.app"):
             root = plugin / bundle
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(root)], check=True)
@@ -1155,7 +1182,7 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         merged = destination / addon.name
         merge_gpu_addon(addon, fresh, merged)
         addon = merged
-        if gpu_component(addon) != revision:
+        if not matches_identity(gpu_build_info(addon), identity):
             raise RuntimeError("Packed GPU revision mismatch")
     # AMFI ends a boot helper whose hash is not in the trust cache, so every program of the final addon is registered.
     hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
@@ -1231,7 +1258,12 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
     plugin_dir = unixnu_dir / "build/adreno-metal-plugin-macos27"
     local_toml = unixnu_dir / "unixnu.local.toml"
 
-    # 1. Ensure NativeAdrenoMetal.bundle + Shader Cache.app exist (or build them if requested)
+    # 1. Ensure NativeAdrenoMetal.bundle + Shader Cache.app exist (or build them if requested), from the gitlink with
+    #    board/opd2515/adrenometal-patches applied
+    try:
+        identity = adrenometal_identity(unixnu_dir)
+    except (adrenometal_patches.PatchStateError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"ERROR: AdrenoMetal checkout: {error}")
     bundle_exe = plugin_dir / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
     if args.build_plugin or not bundle_exe.is_file():
         if not args.build_plugin:
@@ -1255,6 +1287,11 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
                 subprocess.run([sys.executable, str(unixnu_dir / "scripts/build-turnip-darwin.py"), "--target", "macos27"], check=True)
             subprocess.run([sys.executable, str(unixnu_dir / "scripts/build-adreno-metal-plugin.py"), "--target", "macos27", "--no-replay"], check=True)
 
+    metadata = plugin_dir / GPU_METADATA.split("/", 1)[1]
+    built = json.loads(metadata.read_text(encoding="utf-8")) if metadata.is_file() else {}
+    if not matches_identity(built, identity):
+        raise SystemExit(f"ERROR: {plugin_dir} was built from other AdrenoMetal sources than the UniXNU gitlink with "
+                         "board/opd2515/adrenometal-patches; re-run with --build-plugin.")
     trust_json = plugin_dir / "trust.json"
     if not trust_json.is_file():
         raise SystemExit(f"ERROR: Missing {trust_json}; rebuild NativeAdrenoMetal plugin first.")
@@ -1579,7 +1616,11 @@ def main() -> int:
                 extension = work / "OPDCamera.systemextension"
                 subprocess.run(["codesign", "--verify", "--strict", str(extension)], check=True)
                 camera = extension / "Contents/MacOS/OPDCamera"
-            addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            try:
+                addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            except adrenometal_patches.PatchStateError as error:
+                raise SystemExit(f"ERROR: AdrenoMetal checkout does not match {args.board.resolve() / 'adrenometal-patches'}: "
+                                 f"{error}")
             shutil.copyfile(addon, args.stage / "gpu.bin")
             shutil.copyfile(trust, args.stage / "trust.bundle")
         return 0

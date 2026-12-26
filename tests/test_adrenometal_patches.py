@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+"""board/opd2515/adrenometal-patches and scripts/adrenometal_patches.py (host only, no device I/O).
+
+1. Every patch is a git format-patch of drivers/AdrenoMetal with its base commit, wired into setup_build.sh.
+2. check_tree() on a scratch repository: a missing, partly applied or reverted patch and any other change are refused,
+   the tree with every patch applied is accepted; source_digest() hashes what UniXNU's plugin build hashes.
+3. With work/UniXNU checked out: the patches apply to its drivers/AdrenoMetal, or are already applied there.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts/adrenometal_patches.py"
+SETUP_SH = ROOT / "scripts/setup_build.sh"
+ADRENOMETAL = ROOT / "work/UniXNU/drivers/AdrenoMetal"
+
+
+def load_mod():
+    spec = importlib.util.spec_from_file_location("adrenometal_patches", SCRIPT)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+class TestPatchFiles(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_mod()
+
+    def test_patches_are_format_patches_of_adrenometal_with_a_base(self) -> None:
+        listed = self.mod.patches()
+        self.assertTrue(listed, "board/opd2515/adrenometal-patches has no patch")
+        for patch in listed:
+            text = patch.read_text(encoding="utf-8")
+            self.assertRegex(patch.name, r"^\d{4}-[a-z0-9-]+\.patch$")
+            self.assertRegex(text, r"^From [0-9a-f]{40} ", f"{patch.name}: not a git format-patch")
+            self.assertRegex(text, r"\nbase-commit: [0-9a-f]{40}\n", f"{patch.name}: no base-commit")
+            paths = self.mod.touched_paths(patch)
+            self.assertTrue(paths)
+            for path in paths:
+                self.assertFalse(path.startswith("/") or ".." in Path(path).parts, path)
+
+    def test_wired_into_setup_build(self) -> None:
+        text = SETUP_SH.read_text(encoding="utf-8")
+        self.assertIn('ADRENOMETAL_PATCH_DIR="$ROOT/board/opd2515/adrenometal-patches"', text)
+        self.assertIn('apply_patches "$UNIXNU_DIR/drivers/AdrenoMetal" AdrenoMetal "$ADRENOMETAL_PATCH_DIR"', text)
+        self.assertNotIn("git -C \"$checkout\" commit", text)
+        res = subprocess.run(["bash", "-n", str(SETUP_SH)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    @unittest.skipUnless((ADRENOMETAL / ".git").exists() and shutil.which("git"), "work/UniXNU not checked out")
+    def test_patches_apply_to_the_local_checkout(self) -> None:
+        for patch in self.mod.patches():
+            forward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--check", str(patch)], capture_output=True)
+            backward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--reverse", "--check", str(patch)],
+                                      capture_output=True)
+            self.assertTrue(forward.returncode == 0 or backward.returncode == 0, f"{patch.name} neither applies nor is applied")
+
+
+@unittest.skipUnless(shutil.which("git"), "git missing")
+class TestCheckTree(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_mod()
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.repo, self.patch_dir = base / "AdrenoMetal", base / "patches"
+        self.repo.mkdir()
+        self.patch_dir.mkdir()
+        git(self.repo, "init", "-q")
+        git(self.repo, "config", "user.email", "test@example.invalid")
+        git(self.repo, "config", "user.name", "test")
+        (self.repo / "Frontend.mm").write_text("one\ntwo\nthree\n")
+        (self.repo / "Other.h").write_text("other\n")
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools/test.mm").write_text("tool\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base")
+        (self.repo / "Frontend.mm").write_text("one\nTWO\nthree\n")
+        (self.repo / "Reflection.h").write_text("new\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "first")
+        (self.repo / "Frontend.mm").write_text("one\nTWO\nthree\nfour\n")
+        git(self.repo, "commit", "-q", "-am", "second")
+        (self.patch_dir / "0001-first.patch").write_text(git(self.repo, "diff", "HEAD~2", "HEAD~1"))
+        (self.patch_dir / "0002-second.patch").write_text(git(self.repo, "diff", "HEAD~1", "HEAD"))
+        git(self.repo, "reset", "-q", "--hard", "HEAD~2")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def apply_all(self) -> None:
+        for patch in self.mod.patches(self.patch_dir):
+            git(self.repo, "apply", str(patch))
+
+    def assertRefused(self, pattern: str) -> None:
+        with self.assertRaisesRegex(self.mod.PatchStateError, pattern):
+            self.mod.check_tree(self.repo, self.patch_dir)
+
+    def test_bare_commit_is_refused(self) -> None:
+        self.assertRefused("0002-second.patch is not applied")
+
+    def test_every_patch_applied_is_accepted(self) -> None:
+        self.apply_all()
+        self.mod.check_tree(self.repo, self.patch_dir)
+        self.assertEqual(self.mod.changed_paths(self.repo), {"Frontend.mm", "Reflection.h"})
+
+    def test_first_patch_only_is_refused(self) -> None:
+        git(self.repo, "apply", str(self.patch_dir / "0001-first.patch"))
+        self.assertRefused("0002-second.patch is not applied")
+
+    def test_other_changes_are_refused(self) -> None:
+        self.apply_all()
+        (self.repo / "Other.h").write_text("changed\n")
+        self.assertRefused("does not make: Other.h")
+        (self.repo / "Other.h").write_text("other\n")
+        (self.repo / "Stray.h").write_text("stray\n")
+        self.assertRefused("does not make: Stray.h")
+        (self.repo / "Stray.h").unlink()
+        (self.repo / "Reflection.h").write_text("new\nmore\n")
+        self.assertRefused("is not applied|is not HEAD")
+
+    def test_without_patches_a_clean_tree_is_accepted(self) -> None:
+        empty = Path(self.tmp.name) / "none"
+        empty.mkdir()
+        self.mod.check_tree(self.repo, empty)
+        (self.repo / "Other.h").write_text("changed\n")
+        with self.assertRaises(self.mod.PatchStateError):
+            self.mod.check_tree(self.repo, empty)
+
+    def test_source_digest_is_the_plugin_builds(self) -> None:
+        self.apply_all()
+        (self.repo / "notes.txt").write_text("not a source\n")
+        expected = hashlib.sha256()
+        for name in ("Frontend.mm", "Other.h", "Reflection.h"):
+            expected.update(name.encode())
+            expected.update((self.repo / name).read_bytes())
+        self.assertEqual(self.mod.source_digest(self.repo), expected.hexdigest())
+        before = self.mod.source_digest(self.repo)
+        (self.repo / "tools/test.mm").write_text("changed tool\n")
+        self.assertEqual(self.mod.source_digest(self.repo), before)
+        git(self.repo, "apply", "--reverse", str(self.patch_dir / "0002-second.patch"))
+        self.assertNotEqual(self.mod.source_digest(self.repo), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
