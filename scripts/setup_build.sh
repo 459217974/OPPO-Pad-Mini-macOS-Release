@@ -5,8 +5,11 @@
 # RamBlock, ArmSmmu4K, XnuPrelink, AdrenoMetal), and gbl_root_canoe (efisp)
 # live directly as commits on the `opd2515` branch under
 # https://github.com/GuangYiDing/. board/opd2515/unixnu-patches/*.patch are applied
-# on top of the pinned UniXNU commit, in name order; a patch already present is
-# left as it is, so running this script again is safe.
+# on top of the pinned UniXNU commit and board/opd2515/adrenometal-patches/*.patch
+# on top of its drivers/AdrenoMetal, in name order, to the working trees without
+# committing them (the AdrenoMetal HEAD stays the UniXNU gitlink; see
+# scripts/adrenometal_patches.py); a patch already present is left as it is, so
+# running this script again is safe.
 #
 # Usage:
 #   bash scripts/setup_build.sh                 # clone/pin UniXNU fork & init submodules
@@ -77,20 +80,29 @@ else
   echo "==> [2/3] Skipping submodule update (--no-submodules)"
 fi
 
+# apply_patches <checkout> <label> <patch dir>
+apply_patches() {
+  local checkout="$1" label="$2" patch name
+  for patch in "$3"/*.patch; do
+    [[ -f "$patch" ]] || continue
+    name="$(basename "$patch")"
+    if git -C "$checkout" apply --reverse --check "$patch" >/dev/null 2>&1; then
+      echo "  $label patch $name: already applied"
+    elif git -C "$checkout" apply --check "$patch"; then
+      git -C "$checkout" apply "$patch"
+      echo "  $label patch $name: applied"
+    else
+      echo "ERROR: $label patch $name does not apply to $checkout" >&2
+      exit 1
+    fi
+  done
+}
 UNIXNU_PATCH_DIR="$ROOT/board/opd2515/unixnu-patches"
-for patch in "$UNIXNU_PATCH_DIR"/*.patch; do
-  [[ -f "$patch" ]] || continue
-  name="$(basename "$patch")"
-  if git -C "$UNIXNU_DIR" apply --reverse --check "$patch" >/dev/null 2>&1; then
-    echo "  UniXNU patch $name: already applied"
-  elif git -C "$UNIXNU_DIR" apply --check "$patch"; then
-    git -C "$UNIXNU_DIR" apply "$patch"
-    echo "  UniXNU patch $name: applied"
-  else
-    echo "ERROR: UniXNU patch $name does not apply to $UNIXNU_DIR" >&2
-    exit 1
-  fi
-done
+ADRENOMETAL_PATCH_DIR="$ROOT/board/opd2515/adrenometal-patches"
+apply_patches "$UNIXNU_DIR" UniXNU "$UNIXNU_PATCH_DIR"
+if [[ -e "$UNIXNU_DIR/drivers/AdrenoMetal/.git" ]]; then
+  apply_patches "$UNIXNU_DIR/drivers/AdrenoMetal" AdrenoMetal "$ADRENOMETAL_PATCH_DIR"
+fi
 
 if [[ "$OS_PROFILE" != macos-27.3-26C5035r && ! -d "$UNIXNU_DIR/profiles/os/$OS_PROFILE" ]]; then
   echo "  Adding the $OS_PROFILE profile..."
