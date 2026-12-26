@@ -750,10 +750,10 @@ typedef uint64_t UINT64;
 #define CHN 0x40000000u
 struct op { uint32_t off, val; };
 static struct op ops[64];
-static int nops, status_reads, failed;
+static int nops, failed;
 static uint32_t status_word;
 static uint32_t rd(vm_offset_t a) {
-    if (a == CHN + 0x08u) { status_reads++; return status_word; }
+    if (a == CHN + 0x08u) return status_word;
     printf("unexpected read at +0x%x\n", (unsigned)(a - CHN)); failed = 1; return 0;
 }
 static void wr(vm_offset_t a, uint32_t v) {
