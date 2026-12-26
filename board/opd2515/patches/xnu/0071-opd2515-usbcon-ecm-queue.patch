@@ -1,0 +1,508 @@
+usbcon: post up to 32 CDC-ECM frames per transfer, behind kern.opd2515.usbnet_depth.
+
+The network endpoints of the console move one frame per round of usbcon_thread(), which sleeps
+1 ms after a round with traffic: one TRB on bulk IN, one 2 KiB receive TRB on bulk OUT, and the
+next only after the XferComplete of the previous one has been seen. That caps en1 at about
+1.3 MB/s each way, on a link of 480 Mbit/s.
+
+With sm8845_usbnet_set_depth(N), N from 2 to 32, one Start Transfer posts up to N frames on bulk
+IN and up to N receive buffers on bulk OUT, from a DMA area of their own. Every frame has its own
+TRB without CHN and a frame of a multiple of 512 B a 0-byte TRB after it, so each still ends in a
+short packet or a ZLP. The last TRB has LST and IOC. OUT TRBs carry CSP, and every round takes the
+TRBs the core has retired, before the list ends. OUT buffers are posted only for free places of
+the receive ring, so a slow reader makes the host wait instead of losing frames. Three lists in a
+row that time out or end early set the depth back to 1. An OUT transfer ended at a switch or after
+an early end still gives up the frames the core retired while End Transfer ran.
+
+The default is 32 (on the tablet 22 MB/s to the host and 29 MB/s from it, 300 MB each way with
+no timeout or early end). Depth 1, also where the DMA area of the queue could not be allocated,
+works as before: the same TRBs and buffers, and the send ring uses 32 places. The rings have 128
+places; the receive ring uses all of them at every depth.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -82,6 +82,7 @@ int sm8845_usbcon_panic_poll(void);
+ #define TRB_HWO         (1u << 0)
+ #define TRB_LST         (1u << 1)
+ #define TRB_CHN         (1u << 2)
++#define TRB_CSP         (1u << 3)
+ #define TRB_ISP_IMI     (1u << 10)
+ #define TRB_IOC         (1u << 11)
+ 
+@@ -150,7 +151,8 @@ enum { E_CONTROL = 0, E_BULK = 2, E_INTR = 3 };
+ #define P_ECM_OUT       8u
+ #define P_ECM_IN        9u
+ 
+-#define ECM_RING_SLOTS  32u
++#define ECM_RING_SLOTS  128u
++#define ECM_RING_ONE    32u     /* places of the send ring in use while the queue is off */
+ #define ECM_FRAME_CAP   1536u
+ struct ecm_slot {
+ 	uint32_t len;
+@@ -163,6 +165,40 @@ static uint32_t ecm_rx_head, ecm_rx_tail;
+ static uint64_t ecm_tx_ok, ecm_tx_drop, ecm_tx_bytes;
+ static uint64_t ecm_rx_ok, ecm_rx_drop, ecm_rx_bytes;
+ 
++/*
++ * Queue of the CDC-ECM bulk endpoints, kern.opd2515.usbnet_depth (ECMQ_MAX by default; 1 = off).
++ * With depth N > 1 one Start Transfer posts up to N frames on bulk IN and up to N receive buffers
++ * on bulk OUT. Every frame has a TRB of its own without CHN, so it still ends in a short packet or
++ * a ZLP (CDC ECM 1.2, 3.3.1); a frame of a multiple of 512 B gets a 0-byte TRB after it. The last
++ * TRB of a list has LST and IOC, so an endpoint has one XferComplete per list, as with one TRB.
++ * OUT TRBs carry CSP: a short packet retires its TRB and the core goes on with the next one.
++ * usbcon_thread takes every retired TRB (HWO clear) in each round, before the list ends. OUT
++ * buffers are posted only for free places of the receive ring: when en1 does not keep up the
++ * host gets NAKs, no frame is dropped after its transfer. Off, the endpoints move one frame per
++ * round, from the TRBs and buffers of the console's DMA area, and the send ring uses 32 places:
++ * at one frame per round more would only make the frames wait longer.
++ */
++#define ECMQ_MAX        32u
++#define ECMQ_OUT_TRB    0x0000u                 /* ECMQ_MAX TRBs */
++#define ECMQ_IN_TRB     0x0400u                 /* 2 * ECMQ_MAX TRBs, a ZLP TRB after each frame at most */
++#define ECMQ_OUT_BUF(i) (0x1000u + ECM_BUF_BYTES * (i))
++#define ECMQ_IN_BUF(i)  (0x1000u + ECM_BUF_BYTES * (ECMQ_MAX + (i)))
++#define ECMQ_BYTES      (0x1000u + ECM_BUF_BYTES * 2u * ECMQ_MAX)
++#define ECMQ_ROW_LIMIT  3u                      /* lists in a row that end wrong before the queue goes off */
++static struct {
++	uint8_t *va;
++	uint64_t pa;
++	uint32_t depth;                         /* asked for; ecmq_fallback() sets it back to 1 */
++	uint8_t in_q, out_q;                    /* the endpoint's transfer was posted as a list */
++	uint8_t in_frames, in_trbs;
++	uint8_t out_n, out_seen;
++	uint8_t in_row, out_row;                /* lists in a row that timed out or ended early */
++	uint32_t fallbacks;
++	const char *why;
++	uint64_t in_lists, out_lists, in_frames_sent, out_frames;
++	uint64_t early, timeouts, bad_len, rx_full, start_fail;
++} ecmq = { .depth = ECMQ_MAX };
++
+ #define EARLY_RING_BYTES (64u * 1024u)
+ #define RUN_RING_BYTES   (512u * 1024u)
+ 
+@@ -556,6 +592,17 @@ dma_sync(uint32_t off, uint32_t len)
+ 	dsb();
+ }
+ 
++static void
++ecmq_sync(uint32_t off, uint32_t len)
++{
++	uintptr_t a = ((uintptr_t)ecmq.va + off) & ~((uintptr_t)u.line - 1);
++	uintptr_t end = (uintptr_t)ecmq.va + off + len;
++	for (; a < end; a += u.line) {
++		__asm__ volatile ("dc civac, %0" : : "r" (a) : "memory");
++	}
++	dsb();
++}
++
+ static uint32_t poll_events(void);
+ static uint32_t pump(void);
+ 
+@@ -1265,6 +1312,279 @@ run_monitor_cmd(void)
+ 	}
+ }
+ 
++/* ---- CDC-ECM queue (see ECMQ_MAX) ---- */
++static void bulk_complete(uint32_t phys);
++
++static uint32_t
++ecmq_depth_now(void)
++{
++	uint32_t d = os_atomic_load(&ecmq.depth, relaxed);
++	return (ecmq.va != NULL && d > 1u) ? (d > ECMQ_MAX ? ECMQ_MAX : d) : 1u;
++}
++
++static uint32_t
++ecm_tx_places(void)
++{
++	return ecmq_depth_now() > 1u ? ECM_RING_SLOTS : ECM_RING_ONE;
++}
++
++static void
++ecmq_trb(uint32_t trb_off, uint32_t i, uint64_t buf, uint32_t len, uint32_t ctl)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(ecmq.va + trb_off + 16u * i);
++	t[0] = (uint32_t)buf;
++	t[1] = (uint32_t)(buf >> 32);
++	t[2] = len;
++	t[3] = ctl;
++}
++
++static uint32_t
++ecmq_ctl(uint32_t trb_off, uint32_t i)
++{
++	return ((volatile uint32_t *)(void *)(ecmq.va + trb_off + 16u * i))[3];
++}
++
++static void
++ecmq_fallback(const char *why)
++{
++	ecmq.why = why;
++	if (os_atomic_load(&ecmq.depth, relaxed) > 1u) {
++		os_atomic_store(&ecmq.depth, 1u, relaxed);
++		ecmq.fallbacks++;
++		note("\r\n[usbnet] queue off (%s): one frame per round again\r\n", why);
++	}
++}
++
++static bool
++ecmq_start(uint32_t phys, uint32_t trb_off, uint32_t bytes)
++{
++	uint64_t trb = ecmq.pa + trb_off;
++	uint32_t v = 0;
++
++	u.ep[phys].busy = 1;
++	u.ep[phys].zlp = 0;
++	u.ep[phys].posted = bytes;
++	u.ep[phys].since = now_us();
++	if (!cmd(phys, C_START, (uint32_t)(trb >> 32), (uint32_t)trb, 0, &v)) {
++		cmd(phys, C_END | FORCERM, 0, 0, 0, NULL);
++		u.ep[phys].busy = 0;
++		ecmq.start_fail++;
++		ecmq_fallback("start transfer failed");
++		return false;
++	}
++	u.ep[phys].res = (uint8_t)((v >> 16) & 0x7f);
++	return true;
++}
++
++/* Moves the retired OUT TRBs of the list into the receive ring, in order; returns their bytes. */
++static uint32_t
++ecmq_out_take(void)
++{
++	uint32_t bytes = 0;
++
++	if (ecmq.out_seen >= ecmq.out_n) {
++		return 0;
++	}
++	ecmq_sync(ECMQ_OUT_TRB + 16u * ecmq.out_seen, 16u * (uint32_t)(ecmq.out_n - ecmq.out_seen));
++	while (ecmq.out_seen < ecmq.out_n) {
++		uint32_t i = ecmq.out_seen;
++		volatile uint32_t *t = (volatile uint32_t *)(void *)(ecmq.va + ECMQ_OUT_TRB + 16u * i);
++		if (t[3] & TRB_HWO) {
++			break;
++		}
++		uint32_t left = t[2] & 0xffffffu;
++		uint32_t got = left <= ECM_BUF_BYTES ? ECM_BUF_BYTES - left : 0;
++		ecmq.out_seen++;
++		if (got < 14u || got > ECM_FRAME_CAP) {
++			ecmq.bad_len++;
++			continue;
++		}
++		uint32_t head = os_atomic_load(&ecm_rx_head, relaxed);
++		uint32_t tail = os_atomic_load(&ecm_rx_tail, acquire);
++		if ((head - tail) >= ECM_RING_SLOTS) {
++			ecmq.rx_full++;
++			ecm_rx_drop++;
++			continue;
++		}
++		ecmq_sync(ECMQ_OUT_BUF(i), got);
++		struct ecm_slot *sl = &ecm_rx_ring[head & (ECM_RING_SLOTS - 1)];
++		sl->len = got;
++		memcpy(sl->data, ecmq.va + ECMQ_OUT_BUF(i), got);
++		os_atomic_store(&ecm_rx_head, head + 1u, release);
++		ecm_rx_ok++;
++		ecm_rx_bytes += got;
++		ecmq.out_frames++;
++		bytes += got;
++	}
++	return bytes;
++}
++
++static void
++ecmq_out_post(uint32_t depth)
++{
++	uint32_t used = os_atomic_load(&ecm_rx_head, relaxed) - os_atomic_load(&ecm_rx_tail, acquire);
++	uint32_t room = used < ECM_RING_SLOTS ? ECM_RING_SLOTS - used : 0;
++	uint32_t cnt = depth < room ? depth : room;
++
++	if (cnt == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < cnt; i++) {
++		uint32_t ctl = TRB_HWO | TRB_CSP | (T_NORMAL << 4);
++		if (i + 1u == cnt) {
++			ctl |= TRB_LST | TRB_IOC | TRB_ISP_IMI;
++		}
++		ecmq_trb(ECMQ_OUT_TRB, i, ecmq.pa + ECMQ_OUT_BUF(i), ECM_BUF_BYTES, ctl);
++	}
++	ecmq_sync(ECMQ_OUT_BUF(0), cnt * ECM_BUF_BYTES);
++	ecmq_sync(ECMQ_OUT_TRB, 16u * cnt);
++	ecmq.out_q = 1;
++	ecmq.out_n = (uint8_t)cnt;
++	ecmq.out_seen = 0;
++	if (ecmq_start(P_ECM_OUT, ECMQ_OUT_TRB, cnt * ECM_BUF_BYTES)) {
++		ecmq.out_lists++;
++	}
++}
++
++/* Copies up to `depth` frames of the send ring into the IN buffers and starts them as one list. */
++static uint32_t
++ecmq_in_post(uint32_t depth, uint32_t mps)
++{
++	uint32_t tail = os_atomic_load(&ecm_tx_tail, relaxed);
++	uint32_t head = os_atomic_load(&ecm_tx_head, acquire);
++	uint32_t f = 0, k = 0, bytes = 0;
++
++	while (f < depth && tail != head) {
++		struct ecm_slot *sl = &ecm_tx_ring[tail & (ECM_RING_SLOTS - 1)];
++		uint32_t flen = sl->len;
++		tail++;
++		if (flen < 14u || flen > ECM_FRAME_CAP) {
++			ecmq.bad_len++;
++			continue;
++		}
++		memcpy(ecmq.va + ECMQ_IN_BUF(f), sl->data, flen);
++		ecmq_sync(ECMQ_IN_BUF(f), flen);
++		ecmq_trb(ECMQ_IN_TRB, k++, ecmq.pa + ECMQ_IN_BUF(f), flen, TRB_HWO | (T_NORMAL << 4));
++		if ((flen % mps) == 0) {
++			ecmq_trb(ECMQ_IN_TRB, k++, u.dma_pa + ZERO_OFF, 0, TRB_HWO | (T_NORMAL << 4));
++		}
++		f++;
++		bytes += flen;
++	}
++	os_atomic_store(&ecm_tx_tail, tail, release);
++	if (k == 0) {
++		return 0;
++	}
++	((volatile uint32_t *)(void *)(ecmq.va + ECMQ_IN_TRB + 16u * (k - 1u)))[3] |= TRB_LST | TRB_IOC | TRB_ISP_IMI;
++	ecmq_sync(ECMQ_IN_TRB, 16u * k);
++	ecmq.in_q = 1;
++	ecmq.in_frames = (uint8_t)f;
++	ecmq.in_trbs = (uint8_t)k;
++	if (!ecmq_start(P_ECM_IN, ECMQ_IN_TRB, bytes)) {
++		ecm_tx_drop += f;
++		return 0;
++	}
++	ecmq.in_lists++;
++	ecm_tx_ok += f;
++	ecm_tx_bytes += bytes;
++	return bytes;
++}
++
++/* XferComplete of a list. One whose last TRB is still owned by the core ended early: it is ended and posted again. */
++static void
++ecmq_complete(uint32_t phys)
++{
++	bool in = (phys == P_ECM_IN);
++	uint32_t trb_off = in ? ECMQ_IN_TRB : ECMQ_OUT_TRB;
++	uint32_t cnt = in ? ecmq.in_trbs : ecmq.out_n;
++
++	if (!u.ep[phys].busy || cnt == 0) {
++		u.stale++;
++		return;
++	}
++	uint32_t last = cnt - 1u;
++	ecmq_sync(trb_off + 16u * last, 16u);
++	bool early = (ecmq_ctl(trb_off, last) & TRB_HWO) != 0;
++	if (!in) {
++		(void)ecmq_out_take();
++	}
++	if (early) {
++		ecmq.early++;
++		xfer_end(phys);
++		if (in) {
++			ecm_tx_drop += ecmq.in_frames;
++		} else {
++			(void)ecmq_out_take(); /* frames the core took in while End Transfer ran */
++		}
++		uint8_t *row = in ? &ecmq.in_row : &ecmq.out_row;
++		if (++*row >= ECMQ_ROW_LIMIT) {
++			ecmq_fallback(in ? "IN lists end early" : "OUT lists end early");
++		}
++		return;
++	}
++	u.ep[phys].busy = 0;
++	if (in) {
++		ecmq.in_row = 0;
++		ecmq.in_frames_sent += ecmq.in_frames;
++	} else {
++		ecmq.out_row = 0;
++	}
++}
++
++/*
++ * An OUT transfer waits for the host as long as nothing comes: one posted the other way is ended at a switch.
++ * The host can still complete frames while End Transfer runs (cmd() waits 2 ms for it); with ForceRM the core does
++ * not write back the TRB it is filling, so the TRBs retired by then hold whole frames and are taken after the end.
++ */
++static void
++ecmq_switch(uint32_t depth)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(P_ECM_OUT));
++
++	if (!u.ep[P_ECM_OUT].busy || (ecmq.out_q != 0) == (depth > 1u)) {
++		return;
++	}
++	if (ecmq.out_q) {
++		(void)ecmq_out_take();
++		if (ecmq.out_seen >= ecmq.out_n) {
++			u.ep[P_ECM_OUT].busy = 0; /* the list is through, its XferComplete comes late */
++			return;
++		}
++		xfer_end(P_ECM_OUT);
++		(void)ecmq_out_take();
++		return;
++	}
++	dma_sync(TRB_OFF(P_ECM_OUT), 32);
++	if (!(t[3] & TRB_HWO)) {
++		bulk_complete(P_ECM_OUT);
++		return;
++	}
++	xfer_end(P_ECM_OUT);
++	dma_sync(TRB_OFF(P_ECM_OUT), 32);
++	if (!(t[3] & TRB_HWO)) {
++		u.ep[P_ECM_OUT].busy = 1;
++		bulk_complete(P_ECM_OUT);
++	}
++}
++
++/* The bulk endpoints of the network with the queue on; returns the bytes moved in both directions. */
++static uint32_t
++ecmq_pump(uint32_t depth, uint32_t mps)
++{
++	uint32_t n = 0;
++
++	if (u.ep[P_ECM_OUT].busy && ecmq.out_q) {
++		n += ecmq_out_take();
++	}
++	if (!u.ep[P_ECM_OUT].busy) {
++		ecmq_out_post(depth);
++	}
++	if (!u.ep[P_ECM_IN].busy && ecm_tx_ring != NULL) {
++		n += ecmq_in_post(depth, mps);
++	}
++	return n;
++}
++
+ static uint32_t
+ pump(void)
+ {
+@@ -1297,20 +1617,35 @@ pump(void)
+ 				}
+ 			}
+ 		}
++		uint32_t depth = ecmq_depth_now();
+ 		if (u.ep[P_ECM_IN].busy && now_us() - u.ep[P_ECM_IN].since > 500000ULL) {
+ 			xfer_end(P_ECM_IN);
+-			ecm_tx_drop++;
++			if (ecmq.in_q) {
++				ecm_tx_drop += ecmq.in_frames;
++				ecmq.timeouts++;
++				if (++ecmq.in_row >= ECMQ_ROW_LIMIT) {
++					ecmq_fallback("IN lists time out");
++					depth = 1u;
++				}
++			} else {
++				ecm_tx_drop++;
++			}
+ 		}
+-		if (!u.ep[P_ECM_OUT].busy) {
++		ecmq_switch(depth);
++		if (depth > 1u) {
++			n += ecmq_pump(depth, mps);
++		} else if (!u.ep[P_ECM_OUT].busy) {
++			ecmq.out_q = 0;
+ 			xfer_start(P_ECM_OUT, ECM_OUT_OFF, ECM_BUF_BYTES, T_NORMAL, false);
+ 		}
+-		if (!u.ep[P_ECM_IN].busy && ecm_tx_ring != NULL) {
++		if (depth <= 1u && !u.ep[P_ECM_IN].busy && ecm_tx_ring != NULL) {
+ 			uint32_t tail = os_atomic_load(&ecm_tx_tail, relaxed);
+ 			uint32_t head = os_atomic_load(&ecm_tx_head, acquire);
+ 			if (tail != head) {
+ 				struct ecm_slot *sl = &ecm_tx_ring[tail & (ECM_RING_SLOTS - 1)];
+ 				uint32_t flen = sl->len;
+ 				if (flen >= 14u && flen <= ECM_FRAME_CAP) {
++					ecmq.in_q = 0;
+ 					memcpy(u.dma + ECM_IN_OFF, sl->data, flen);
+ 					if (xfer_start(P_ECM_IN, ECM_IN_OFF, flen, T_NORMAL, (flen % mps) == 0)) {
+ 						ecm_tx_ok++;
+@@ -1343,6 +1678,10 @@ bulk_complete(uint32_t phys)
+ 	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(phys));
+ 	uint32_t got;
+ 
++	if ((phys == P_ECM_IN && ecmq.in_q) || (phys == P_ECM_OUT && ecmq.out_q)) {
++		ecmq_complete(phys);
++		return;
++	}
+ 	dma_sync(TRB_OFF(phys), 32);
+ 	uint32_t last_ctl = u.ep[phys].zlp ? t[7] : t[3];
+ 	if (!u.ep[phys].busy || (last_ctl & TRB_HWO)) {
+@@ -2322,6 +2661,16 @@ sm8845_usbcon_init(void)
+ 				ecm_rx_ring = (struct ecm_slot *)rxr;
+ 				u.ecm_enabled = 1;
+ 			}
++			/* The queue's TRBs and buffers; without them kern.opd2515.usbnet_depth stays 1. */
++			vm_offset_t qva = 0;
++			if (u.ecm_enabled && kmem_alloc_contig(kernel_map, &qva, ECMQ_BYTES, 0, 0, 0,
++			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++				uint64_t qpa = kvtophys(qva);
++				if (qpa != 0 && kvtophys(qva + ECMQ_BYTES - 1) == qpa + ECMQ_BYTES - 1) {
++					ecmq.pa = qpa;
++					ecmq.va = (uint8_t *)qva;
++				}
++			}
+ 		}
+ 	}
+ 	u.line_coding[1] = 0xc2; /* 115200 8N1 */
+@@ -2381,7 +2730,7 @@ sm8845_usbnet_tx(const void *buf, uint32_t len)
+ 	}
+ 	uint32_t head = os_atomic_load(&ecm_tx_head, relaxed);
+ 	uint32_t tail = os_atomic_load(&ecm_tx_tail, acquire);
+-	if ((head - tail) >= ECM_RING_SLOTS) {
++	if ((head - tail) >= ecm_tx_places()) {
+ 		ecm_tx_drop++;
+ 		return 0;
+ 	}
+@@ -2434,6 +2783,50 @@ sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
+ 	if (rx_bytes) *rx_bytes = ecm_rx_bytes;
+ }
+ 
++/* kern.opd2515.usbnet_depth: frames per transfer on each bulk endpoint of the network, 1 to ECMQ_MAX. */
++uint32_t sm8845_usbnet_get_depth(void);
++uint32_t
++sm8845_usbnet_get_depth(void)
++{
++	return ecmq_depth_now();
++}
++
++int sm8845_usbnet_set_depth(uint32_t depth);
++int
++sm8845_usbnet_set_depth(uint32_t depth)
++{
++	if (depth == 0 || depth > ECMQ_MAX) {
++		return EINVAL;
++	}
++	if (depth > 1u && (!u.ecm_enabled || ecmq.va == NULL)) {
++		return ENODEV;
++	}
++	ecmq.in_row = 0;
++	ecmq.out_row = 0;
++	os_atomic_store(&ecmq.depth, depth, relaxed);
++	return 0;
++}
++
++void sm8845_usbnet_get_queue(uint32_t *depth, uint32_t *fallbacks, const char **why, uint64_t out[9]);
++void
++sm8845_usbnet_get_queue(uint32_t *depth, uint32_t *fallbacks, const char **why, uint64_t out[9])
++{
++	if (depth) *depth = ecmq_depth_now();
++	if (fallbacks) *fallbacks = ecmq.fallbacks;
++	if (why) *why = ecmq.why;
++	if (out) {
++		out[0] = ecmq.in_lists;
++		out[1] = ecmq.in_frames_sent;
++		out[2] = ecmq.out_lists;
++		out[3] = ecmq.out_frames;
++		out[4] = ecmq.early;
++		out[5] = ecmq.timeouts;
++		out[6] = ecmq.bad_len;
++		out[7] = ecmq.rx_full;
++		out[8] = ecmq.start_fail;
++	}
++}
++
+ /* Called from panic_spin_forever()/panic_spin_shmcon()/halt_all_cpus(): keep USB-C console alive after panic! */
+ int
+ sm8845_usbcon_panic_poll(void)

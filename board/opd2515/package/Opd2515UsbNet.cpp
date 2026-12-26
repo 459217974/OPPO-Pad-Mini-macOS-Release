@@ -47,6 +47,9 @@ uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
 void     sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
                                  uint64_t *tx_ok, uint64_t *tx_drop, uint64_t *tx_bytes,
                                  uint64_t *rx_ok, uint64_t *rx_drop, uint64_t *rx_bytes);
+uint32_t sm8845_usbnet_get_depth(void);
+int      sm8845_usbnet_set_depth(uint32_t depth);
+void     sm8845_usbnet_get_queue(uint32_t *depth, uint32_t *fallbacks, const char **why, uint64_t out[9]);
 void     sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 }
@@ -55,6 +58,8 @@ namespace {
 
 constexpr UInt64   kUsbNetLinkSpeedBps = 480ULL * 1000 * 1000; // USB 2.0 HS CDC-ECM
 constexpr uint32_t kUsbNetFrameCap     = 1536u;
+// Frames taken from the receive ring in one round: all of its places (ECM_RING_SLOTS of sm8845_usbcon.c).
+constexpr uint32_t kUsbNetRxBatch      = 128u;
 // Locally administered device MAC -> EUI-64 IPv6 Link-Local fe80::4f:50ff:fe44:2517
 constexpr uint8_t  kUsbNetMac[6]       = { 0x02, 0x4f, 0x50, 0x44, 0x25, 0x17 };
 
@@ -111,7 +116,7 @@ class Opd2515UsbNet : public IOEthernetController {
                 continue;
             }
             uint32_t batch = 0;
-            while (batch < 16u) {
+            while (batch < kUsbNetRxBatch) {
                 uint32_t len = sm8845_usbnet_rx(fRxBuf, kUsbNetFrameCap);
                 if (len < 14u) break;
                 mbuf_t m = allocatePacket(len);
@@ -220,6 +225,19 @@ public:
             (unsigned long long)fRxDelivered, (unsigned long long)rxOk, (unsigned long long)rxDrp,
             (unsigned long long)fRxErrs, (unsigned long long)rxB, fLastRxEth, fLastRxLen);
         sm8845_usbcon_printf("[net] en1 rx thread: lazy=%u step=%u ms looks=%llu\r\n", opd2515_usbnet_lazy, fStepMs, (unsigned long long)fLooks);
+        printQueue();
+    }
+
+    static void printQueue() {
+        uint32_t depth = 0, fallbacks = 0;
+        const char *why = nullptr;
+        uint64_t q[9] = {};
+        sm8845_usbnet_get_queue(&depth, &fallbacks, &why, q);
+        sm8845_usbcon_printf(
+            "[net] usb queue: depth=%u in(lists=%llu frames=%llu) out(lists=%llu frames=%llu) early=%llu timeouts=%llu bad_len=%llu rx_full=%llu start_fail=%llu off=%u%s%s\r\n",
+            depth, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3],
+            (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6], (unsigned long long)q[7],
+            (unsigned long long)q[8], fallbacks, why ? " last=" : "", why ? why : "");
     }
 
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
@@ -231,10 +249,23 @@ OSDefineMetaClassAndStructors(Opd2515UsbNet, IOEthernetController)
 
 static Opd2515UsbNet *volatile gUsbNetController = nullptr;
 
+// `usbnet depth N`: the same switch as kern.opd2515.usbnet_depth, for the serial console.
+static bool usbNetDepthCmd(const char *line) {
+    if (strncmp(line, "usbnet depth ", 13) != 0) return false;
+    uint32_t depth = 0;
+    const char *p = line + 13;
+    while (*p >= '0' && *p <= '9' && depth < 1000u) depth = depth * 10u + static_cast<uint32_t>(*p++ - '0');
+    const int err = (*p == '\0' && p != line + 13) ? sm8845_usbnet_set_depth(depth) : EINVAL;
+    sm8845_usbcon_printf("[net] usb queue depth %u: %s\r\n", sm8845_usbnet_get_depth(),
+                         err == 0 ? "set" : err == ENODEV ? "not available" : "refused, 1..32");
+    return true;
+}
+
 static int opd2515UsbNetCmd(const char *line) {
     if (strcmp(line, "usbnet") != 0 && strncmp(line, "usbnet ", 7) != 0) return 0;
     Opd2515UsbNet *c = __atomic_load_n(&gUsbNetController, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf("\r\n");
+    if (usbNetDepthCmd(line)) return 1;
     if (c) c->printStatus();
     else sm8845_usbcon_printf("[net] en1 (USB-C ECM) not started (state=%d)\r\n", opd2515_usbnet_state);
     return 1;

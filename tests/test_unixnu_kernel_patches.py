@@ -1363,6 +1363,70 @@ int main(void) {
             r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
 
+    def test_usbcon_ecm_queue_same_source_host_behavior(self) -> None:
+        """Run the CDC-ECM queue of sm8845_usbcon.c as the series leaves it against a model of the DWC3 and the host.
+
+        The model and the expected values come from the DWC3 TRB fields (Linux drivers/usb/dwc3/core.h) and the frame
+        rule of CDC ECM 1.2, 3.3.1; see tests/usbcon_ecmq_harness.c. With kern.opd2515.usbnet_depth=1 one frame goes
+        each way per round, as before the queue; with 32 every frame arrives whole and in order at 32 per round.
+        """
+        import shutil
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("No C compiler or git available for the same-source usbcon test")
+        source_path = "bsd/dev/sm8845_usbcon.c"
+
+        def cut(text: str, start: str, end: str) -> str:
+            self.assertIn(start, text)
+            i = text.index(start)
+            self.assertIn(end, text[i:])
+            return text[i:text.index(end, i)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.parent)
+            for name in _parse_series(SERIES_FILE):
+                if f"+++ b/{source_path}" not in (XNU_DIR / name).read_text(encoding="utf-8"):
+                    continue
+                res = subprocess.run(
+                    ["git", "apply", f"--include={source_path}", str(XNU_DIR / name)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+            src = (tmp_dir / source_path).read_text(encoding="utf-8")
+            # The queue is on from boot at its largest depth; ecmq_depth_now() still answers 1 without its DMA area,
+            # and the send ring's size follows that answer.
+            self.assertIn("} ecmq = { .depth = ECMQ_MAX };", src)
+            self.assertIn("return ecmq_depth_now() > 1u ? ECM_RING_SLOTS : ECM_RING_ONE;", src)
+            self.assertLess(src.index("\necmq_depth_now(void)"), src.index("\necm_tx_places(void)"))
+
+            parts = [
+                cut(src, "#define ECM_RING_SLOTS", "\n#define EARLY_RING_BYTES"),
+                cut(src, "static bool\nxfer_start(", "static void\narm_setup(void)"),
+                cut(src, "/* ---- CDC-ECM queue (see ECMQ_MAX) ---- */", "static uint32_t\npump(void)"),
+                cut(src, "static void\nbulk_complete(uint32_t phys)\n", "static uint32_t\ndispatch("),
+                cut(src, "int sm8845_usbnet_active(void);", "void sm8845_usbnet_get_stats("),
+                cut(src, "/* kern.opd2515.usbnet_depth:", "void sm8845_usbnet_get_queue("),
+            ]
+            pump_body = cut(src, "\t\tuint32_t depth = ecmq_depth_now();", "\t/* Wait for host DTR")
+            harness = (RELEASE_ROOT / "tests" / "usbcon_ecmq_harness.c").read_text(encoding="utf-8")
+            self.assertIn("/* @SOURCE@ */", harness)
+            self.assertIn("/* @NET_PUMP@ */", harness)
+            harness = harness.replace("/* @SOURCE@ */", "\n".join(parts)).replace("/* @NET_PUMP@ */", pump_body)
+            c_file = tmp_dir / "usbcon_ecmq.c"
+            bin_file = tmp_dir / "usbcon_ecmq"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-function",
+                 "-Wno-unused-but-set-global", "-fsanitize=address,undefined", str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
     def test_bindfs_mkdir_of_an_existing_directory(self) -> None:
         """Compile bind_lookup from patch 0051 and make cryptexd's directories through it, as mkdir1at does."""
         import shutil
