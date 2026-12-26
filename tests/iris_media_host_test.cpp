@@ -10,12 +10,14 @@
 #include <mutex>
 #include <stdio.h>
 #include <string.h>
+#include <thread>
 #include <vector>
 #include <IOKit/IOMemoryDescriptor.h>
 #include "IrisMedia.h"
 #include "QcomIrisDevice.h"
 #include "VtWire.h"
 extern "C" {
+extern volatile uint32_t iris_media_stats[16];
 #include "QcomIrisHfi.h"
 #include "QcomIrisSession.h"
 }
@@ -30,6 +32,11 @@ qcom_iris_session *gSession;
 std::vector<Command> gCommands;              // commands, no buffers and no properties
 std::deque<qcom_iris_hfi_buffer> gPictures;  // the picture buffers the firmware holds
 bool gStopRaw;                               // a STOP of the picture side to answer
+void (*gWhileClosing)();                     // runs during the wait for CLOSE's answer, with the lock dropped as the kernel's wait does
+int gPowered;                                // gets of the core not yet put
+int gMapped;                                 // the client's buffers mapped for the device
+bool gSilent;                                // the firmware answers nothing
+bool gCheckRelease, gUnpoweredRelease;       // a mapping released with no get held, while gCheckRelease
 unsigned gGivenBack;
 
 void deliver(uint32_t type, uint32_t port, uint32_t payloadInfo, const void *payload, uint32_t size) {
@@ -76,10 +83,11 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
     static uint32_t next = 0x10000000;
     assert(memory->getLength() >= offset + length);
     *b = {memory, next, offset, length, nullptr, nullptr};
+    ++gMapped;
     next += uint32_t(length + 4095) & ~4095u;
     return 0;
 }
-void QcomIrisDeviceRelease(QcomIrisBuffer *b) { *b = {}; }
+void QcomIrisDeviceRelease(QcomIrisBuffer *b) { *b = {}; --gMapped; if (gCheckRelease && !gPowered) gUnpoweredRelease = true; }
 int QcomIrisDeviceAllocateInternal(uint32_t, uint64_t *address, void **handle) {
     static uint32_t next = 0x80000000;
     *address = next; *handle = new char; next += 4096;
@@ -102,6 +110,8 @@ int QcomIrisDeviceSend(const void *message, uint32_t) {
 }
 // The firmware answers while the driver waits: at a STOP every picture buffer comes back empty first.
 bool QcomIrisDeviceWait(qcom_iris_session *s, unsigned) {
+    if (gSilent) { gStopRaw = false; return false; }
+    if (gWhileClosing && s->awaited == HFI_CMD_CLOSE) { IOLockUnlock(&gLock); gWhileClosing(); IOLockLock(&gLock); }
     if (gStopRaw) {
         gStopRaw = false;
         while (!gPictures.empty()) { giveBack(0, 0, 0); ++gGivenBack; }
@@ -112,12 +122,18 @@ bool QcomIrisDeviceWait(qcom_iris_session *s, unsigned) {
 }
 void QcomIrisDeviceSignal(qcom_iris_session *) {}
 extern "C" {
-int qcom_iris_core_get(qcom_iris_core *) { return 0; }
-void qcom_iris_core_put(qcom_iris_core *) {}
+int qcom_iris_core_get(qcom_iris_core *) { ++gPowered; return 0; }
+void qcom_iris_core_put(qcom_iris_core *) { assert(gPowered-- > 0); }
 int qcom_iris_core_init(qcom_iris_core *c) { c->state = QcomIrisCoreInit; return 0; }
 uint32_t qcom_iris_core_session_id(qcom_iris_core *c) { return ++c->next_session_id; }
 int qcom_iris_core_add_session(qcom_iris_core *, qcom_iris_session *s) { gSession = s; return 0; }
 void qcom_iris_core_remove_session(qcom_iris_core *, qcom_iris_session *) { gSession = nullptr; }
+int qcom_iris_core_close_session(qcom_iris_core *c, qcom_iris_session *s) {
+    const int r = qcom_iris_session_close(s);
+    qcom_iris_core_remove_session(c, s);
+    if (r) qcom_iris_session_discard(s);
+    return r;
+}
 }
 
 // --- The client --------------------------------------------------------------------------------------------------------------------
@@ -333,6 +349,81 @@ void streamSize() {
     w = 1920;
     assert(takeStreamSize(640, 360, false, w, h) && w == 640 && h == 360);      // started again after a change, from the old description
 }
+
+// Calls for a session while it is being closed (the wait for the firmware's answer drops the lock), from another thread: an ioctl
+// finds no session, and a second close waits for the first (iris_media_stats[15]) and then finds none either.
+uint32_t gClosingId;
+int gIoctlWhileClosing = -1, gCloseWhileClosing = -1;
+std::thread gOther;
+void callWhileClosing() {
+    gWhileClosing = nullptr;
+    const uint32_t waits = iris_media_stats[15];
+    gOther = std::thread([] {
+        uint32_t f[52] = {StreamonOutput};
+        gIoctlWhileClosing = iris_media_ioctl(IrisMediaDecoder, gClosingId, GFmt, f, sizeof f, sizeof f);
+        gCloseWhileClosing = iris_media_close(IrisMediaDecoder, gClosingId);
+    });
+    // The first close goes on once the second waits for it, or after 2 s.
+    for (unsigned ms = 0; ms < 2000 && iris_media_stats[15] == waits; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+void callsWhileClosing() {
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    gClosingId = d.id;
+    gWhileClosing = callWhileClosing;
+    const uint32_t waits = iris_media_stats[15];
+    d.close();
+    gOther.join();
+    assert(!gWhileClosing && gIoctlWhileClosing == 2 /* ENOENT */ && gCloseWhileClosing == 2 && iris_media_stats[15] > waits);
+}
+
+// The firmware does not answer the STOP of the picture side in a change of the stream: STREAMOFF still succeeds, the session fails, and
+// REQBUFS is refused, so the client's buffers stay mapped until the session is closed. VtHost.cpp (changeCapture) goes by REQBUFS's
+// answer: it keeps its own buffers and surfaces then and lets them go after the close.
+void stopWithoutAnswer() {
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    settings(1920, 1080);
+    expectEvent(SourceChange);
+    d.capture(1920, 1088, 1920, 1080);
+    assert(gMapped == 6);
+    settings(1280, 720);
+    expectEvent(SourceChange);
+    gSilent = true;
+    uint32_t none = 0;
+    assert(d.call(Streamoff, StreamonCapture) == 0);
+    assert(d.request(StreamonCapture, none) && gMapped == 6);
+    gSilent = false;
+    d.close();
+    assert(!gMapped);
+}
+
+// The client's buffers go with the VPU powered: the close holds a get of the core around them.
+void closePowered() {
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    settings(1920, 1080);
+    expectEvent(SourceChange);
+    d.capture(1920, 1088, 1920, 1080);
+    gCheckRelease = true;
+    gUnpoweredRelease = false;
+    d.close();
+    gCheckRelease = false;
+    assert(!gUnpoweredRelease && !gPowered);
+}
+
+// A full ring drops notes and fails the session; the client still hears of the failure once there is room.
+void ringFull() {
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    std::unique_lock<std::mutex> hold(gEventLock);   // the event thread stops in the sink with the first note
+    for (unsigned i = 0; i < 300; ++i) settings(1920, 1080);
+    hold.unlock();
+    unsigned changes = 0;
+    for (Event e = next(); e.kind != 0; e = next()) { assert(e.kind == 2 && e.type == SourceChange); ++changes; }
+    assert(changes < 300);   // some were dropped (the ring holds 256, and notes of other sessions take room too), then the error
+    d.close();
+}
 }  // namespace
 
 int main() {
@@ -344,5 +435,9 @@ int main() {
     change(0x31305641 /* AV01 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
     drainAcross();
     lastWithoutBuffer();
+    callsWhileClosing();
+    stopWithoutAnswer();
+    closePowered();
+    ringFull();
     puts("iris_media_host_test: PASS");
 }

@@ -102,6 +102,7 @@ FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_CORE_REST_HOST_TEST_C = ROOT / "tests/iris_core_rest_host_test.c"
+IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
@@ -1283,6 +1284,9 @@ def gate_c_host_unit_test(
             jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
         if IRIS_CORE_REST_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_core_rest_host_test", IRIS_CORE_REST_HOST_TEST_C,
+                                          ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))
+        if IRIS_CORE_HOST_TEST_C.is_file():
+            jobs.append(lambda: _run_iris("iris_core_host_test", IRIS_CORE_HOST_TEST_C,
                                           ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))
         if IRIS_MEDIA_HOST_TEST_CPP.is_file():
             jobs.append(_run_iris_media)

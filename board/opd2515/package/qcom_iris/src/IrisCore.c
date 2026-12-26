@@ -5,8 +5,10 @@
 #include <string.h>
 #ifdef KERNEL
 #include <sys/errno.h>
+int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);   /* libkern.h needs the BSD headers */
 #else
 #include <errno.h>
+#include <stdio.h>
 #endif
 
 static void note(struct qcom_iris_core *c, const char *text) {if (c->ops->log) c->ops->log(c->ops->context, text);}
@@ -122,9 +124,10 @@ void qcom_iris_core_deinit(struct qcom_iris_core *c)
     /* pm_runtime_resume_and_get first: the firmware is unloaded and the core powered off from the resumed state */
     const int resumed = c->suspended ? qcom_iris_core_get(c) : (c->usage++, 0);
     if (c->state != QcomIrisCoreDeinit) {
-        c->ops->unload_firmware(c->ops->context);
+        if (!c->halted) {c->ops->unload_firmware(c->ops->context); c->firmware_run++;}
         if (!resumed) power_off(c);
         c->state = QcomIrisCoreDeinit;
+        c->halted = false;
     }
     c->usage--;
     c->suspended = false;
@@ -233,7 +236,7 @@ uint32_t qcom_iris_core_session_id(struct qcom_iris_core *c)
 int qcom_iris_core_add_session(struct qcom_iris_core *c, struct qcom_iris_session *s)
 {
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
-        if (!c->sessions[i]) {c->sessions[i] = s; return 0;}
+        if (!c->sessions[i]) {c->sessions[i] = s; s->firmware_run = c->firmware_run; s->core_run = &c->firmware_run; return 0;}
     return -EBUSY;   /* iris_check_session_supported: max_session_count */
 }
 
@@ -241,6 +244,48 @@ void qcom_iris_core_remove_session(struct qcom_iris_core *c, struct qcom_iris_se
 {
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
         if (c->sessions[i] == s) c->sessions[i] = NULL;
+}
+
+bool qcom_iris_core_answer_pending(const struct qcom_iris_core *c, const struct qcom_iris_session *s)
+{
+    return !s->responded && c->state == QcomIrisCoreInit && s->firmware_run == c->firmware_run &&
+           (s->state != QcomIrisError || s->awaited == HFI_CMD_CLOSE);
+}
+
+/* Stops the firmware and leaves its hardware powered (resumed first when it was suspended): what the firmware used can be unmapped
+ * now. The core is failed, as after a system error, and the recovery powers the hardware off and starts the firmware again. */
+static void halt(struct qcom_iris_core *c)
+{
+    const bool got = !qcom_iris_core_get(c);
+    c->ops->unload_firmware(c->ops->context);
+    c->halted = true;
+    c->firmware_run++;
+    c->state = QcomIrisCoreError;
+    for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
+        if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], QCOM_IRIS_ERROR_STOPPED);
+    c->ops->schedule_recovery(c->ops->context, QCOM_IRIS_RECOVERY_MS);
+    if (got) qcom_iris_core_put(c);
+}
+
+int qcom_iris_core_close_session(struct qcom_iris_core *c, struct qcom_iris_session *s)
+{
+    const int ret = s->firmware_run == c->firmware_run ? qcom_iris_session_close(s) : -EIO;
+    qcom_iris_core_remove_session(c, s);
+    if (!ret) return 0;
+    if (s->firmware_run == c->firmware_run) {   /* after the wait: a firmware started during it is not this session's */
+        /* A firmware in its error state counts as well: it is still loaded until the recovery. */
+        char line[96];
+        snprintf(line, sizeof line, "iris: session %u not closed (%d), stopping the firmware", s->session_id, ret);
+        note(c, line);
+        halt(c);
+        qcom_iris_session_discard(s);
+    } else {
+        /* A session of a firmware run that has ended: no command woke the hardware, which may have been suspended since. */
+        const bool got = c->state == QcomIrisCoreInit && !qcom_iris_core_get(c);
+        qcom_iris_session_discard(s);
+        if (got) qcom_iris_core_put(c);
+    }
+    return ret;
 }
 
 /* iris_hfi_gen2_handle_system_error: every session fails, recovery runs after the handler's delay */
@@ -333,6 +378,7 @@ void qcom_iris_core_rest_over(struct qcom_iris_core *c)
 
 void qcom_iris_core_recover(struct qcom_iris_core *c)
 {
+    if (c->state != QcomIrisCoreError) return;
     c->recoveries++;
     qcom_iris_core_deinit(c);
     qcom_iris_core_init(c);

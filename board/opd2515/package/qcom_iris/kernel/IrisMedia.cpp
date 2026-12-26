@@ -20,9 +20,10 @@ extern "C" {
 /* For the boot log: [0] sessions opened, [1] closed, [2] source changes, [3] streams the session cannot give, [4] sessions the
  * firmware failed, [5] its last error, [6] notes dropped at a full ring, [7] the last stream's bit depth word, [8] its coded
  * width << 16 | height, [9] bitstream buffers queued, [10] picture buffers queued, [11] pictures returned with data, [12] buffers
- * returned with the error flag, [13] the last ioctl that failed (code << 16 | errno), [14] last flags that came without a buffer. */
-extern "C" { extern volatile uint32_t iris_media_stats[15]; }
-volatile uint32_t iris_media_stats[15];
+ * returned with the error flag, [13] the last ioctl that failed (code << 16 | errno), [14] last flags that came without a buffer,
+ * [15] closes that waited for a close of the same session in progress. */
+extern "C" { extern volatile uint32_t iris_media_stats[16]; }
+volatile uint32_t iris_media_stats[16];
 
 namespace {
 enum : uint32_t {
@@ -79,7 +80,8 @@ struct Slot {
     bool lent;                   /* the mapping is the client's (iris_media_map) */
 };
 struct Media {
-    bool used, encoder, added, opened, failed, delayEnabled;
+    bool used, closing, encoder, added, opened, failed, delayEnabled;
+    bool errorOwed;              /* failed when the ring was full: the error note goes out once there is room */
     uint32_t device;
     uint32_t delay;
     uint32_t id;
@@ -110,8 +112,13 @@ void (*gSink[IrisMediaDevices])(void *, const uint8_t *, uint32_t);
 void *gSinkContext[IrisMediaDevices];
 
 IOLock *lock() { return QcomIrisDeviceLock(); }
+/* Not one that is being closed: the wait for the firmware's answer drops the lock. */
 Media *find(uint32_t id) {
-    for (Media &m : gTable) if (m.used && m.id == id) return &m;
+    for (Media &m : gTable) if (m.used && !m.closing && m.id == id) return &m;
+    return nullptr;
+}
+Media *closingOne(uint32_t id) {
+    for (Media &m : gTable) if (m.used && m.closing && m.id == id) return &m;
     return nullptr;
 }
 Media *ofIris(struct qcom_iris_session *is) {
@@ -131,7 +138,7 @@ void cacheSync(IOMemoryDescriptor *memory, uint64_t length) {
 void note(const Note &n) {
     if (gHead - gTail >= RingSize) {
         Media *m = find(n.session);
-        if (m) m->failed = true;
+        if (m) { m->failed = true; m->errorOwed = true; }
         iris_media_stats[6] = iris_media_stats[6] + 1;
         return;
     }
@@ -153,10 +160,17 @@ void noteBuffer(Media *m, uint32_t type, uint32_t index, const Slot &slot, uint3
     note(n);
 }
 
+/* The error notes a full ring dropped, as far as there is room now. */
+void noteOwedErrors() {
+    for (Media &m : gTable)
+        if (m.used && m.errorOwed && gHead - gTail < RingSize) { m.errorOwed = false; noteEvent(&m, EvtError, 0); }
+}
+
 void eventThread(void *, wait_result_t) {
     IOLock *l = lock();
     IOLockLock(l);
     for (;;) {
+        noteOwedErrors();
         while (gHead == gTail) IOLockSleep(l, &gRing, THREAD_UNINT);
         const Note n = gRing[gTail++ % RingSize];
         const unsigned dev = n.device < IrisMediaDevices ? n.device : 0u;
@@ -280,15 +294,19 @@ int openIris(Media *m) {
     }
     return 0;
 }
+/* After it the client's buffers may be unmapped: the firmware is done with them. The wait for the firmware's answer drops the lock:
+ * meanwhile calls for the session find none, and a close waits. */
 void closeIris(Media *m) {
     struct qcom_iris_core *core = QcomIrisDeviceCore();
+    m->closing = true;
     if (m->opened) {
         if (m->iris.state == QcomIrisStreaming || m->iris.state == QcomIrisOutputStreaming) qcom_iris_session_stop(&m->iris, false);
         if (m->iris.state == QcomIrisStreaming || m->iris.state == QcomIrisInputStreaming) qcom_iris_session_stop(&m->iris, true);
-        qcom_iris_session_close(&m->iris);
         m->opened = false;
     }
-    if (m->added && core) { qcom_iris_core_remove_session(core, &m->iris); m->added = false; }
+    if (m->added && core) { qcom_iris_core_close_session(core, &m->iris); m->added = false; }
+    m->closing = false;
+    IOLockWakeup(lock(), m, false);
 }
 
 /* The firmware's bit depth word: luma << 16 | chroma. */
@@ -668,11 +686,20 @@ int iris_media_close(unsigned device, uint32_t session) {
     if (device >= IrisMediaDevices) return Enodev;
     IOLockLock(lock());
     Media *m = find(session);
+    for (Media *busy; !m && (busy = closingOne(session)); m = find(session)) {
+        iris_media_stats[15] = iris_media_stats[15] + 1;
+        IOLockSleep(lock(), busy, THREAD_UNINT);
+    }
     if (m && m->device == device) {
+        /* The unmapping with the VPU powered, as in iris_media_unmap: a session left from a stopped firmware sends no command that
+         * would wake it. */
+        struct qcom_iris_core *core = QcomIrisDeviceCore();
+        const bool powered = core && core->state == QcomIrisCoreInit && !qcom_iris_core_get(core);
         closeIris(m);
         unmapQueue(m, true);
         unmapQueue(m, false);
         m->used = false;
+        if (powered) qcom_iris_core_put(core);
         iris_media_stats[1] = iris_media_stats[1] + 1;
     } else {
         m = nullptr;

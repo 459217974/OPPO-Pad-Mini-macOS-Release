@@ -251,6 +251,7 @@ static void test_rest_with_a_waiter(void) {
     assert(qcom_iris_core_get(&R.core) == 0 && R.core.usage == 1);
     R.masked = true;   /* the interrupt thread has not run */
     A.responded = false;
+    A.awaited = HFI_CMD_STOP;   /* the waiter waits for STOP's answer */
     assert(!deliver(A.session_id, HFI_CMD_STOP, HFI_FW_FLAGS_SUCCESS, HFI_PORT_BITSTREAM));
     R.pc_ready = true;
     assert(qcom_iris_core_rest(&R.core) == 0 && !R.powered);
@@ -268,6 +269,7 @@ static void test_rest_refused(void) {
     /* An answer comes while it is asked, and the interrupt thread waits for the lock: the waiter must not run out of time. */
     R.masked = true;
     A.responded = false;
+    A.awaited = HFI_CMD_STOP;   /* the waiter waits for STOP's answer */
     assert(!deliver(A.session_id, HFI_CMD_STOP, HFI_FW_FLAGS_SUCCESS, HFI_PORT_BITSTREAM));
     assert(!A.responded && qcom_iris_core_rest(&R.core) == -EAGAIN && A.responded);
     R.masked = false;

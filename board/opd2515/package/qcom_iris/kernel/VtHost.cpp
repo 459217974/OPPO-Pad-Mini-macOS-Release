@@ -568,6 +568,10 @@ struct Session {
         bool nonRefFrame;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
+    // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
+    bool encFailed = false;
+    // A MediaEvtError came for the device session: kept here as well, as the event ring may have been full.
+    bool deviceFailed = false;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
@@ -668,6 +672,7 @@ void mediaSink(void *context, const uint8_t *event, uint32_t size) {
     for (Session *s : gTable) {
         if (!s || !s->open || s->device != device || s->v4l2 != session) continue;
         IOLockLock(s->lock);
+        if (kind == MediaEvtError) s->deviceFailed = true;
         if (s->eventHead - s->eventTail < 64) s->events[s->eventHead++ % 64] = e;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->events, false);
@@ -1223,18 +1228,27 @@ __attribute__((noinline)) void changeCapture(Session *s) {
     s->captureStreaming = false;
     uint32_t none[5] = {0, TypeCaptureMplane, MemoryUserPtr, 0, 0};
     if (!r && (r = ioctl(s, IocReqbufs, none, sizeof none, sizeof none))) failed(104, r);
+    if (r) {
+        // The device kept the buffers (a STOP the firmware did not answer fails the device session, and REQBUFS is refused then): it
+        // may still write them, surfaces included. They stay as they are and the session goes; closeDevice lets them go after the
+        // device session is closed.
+        IOLockLock(s->lock);
+        s->evict = true;
+        IOLockUnlock(s->lock);
+        return;
+    }
     if (s->direct) giveSurfacesBack(s);
     for (Mapped &m : s->capture) unmapBuffer(s, m);
-    // Nor any surface kept: the pool is another. Not where the queue would not stop, closeDevice does it then.
-    if (!r && vt_host_kept) s->kept.releaseAll(*vt_host_kept);
+    // Nor any surface kept: the pool is another.
+    if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);
     s->direct = false;
     s->captureCount = 0;
     // The new pool's surfaces may have the old ones' IDs.
     IOLockLock(s->surfaceLock);
     s->knownCount = 0;
     IOLockUnlock(s->surfaceLock);
-    if (!r && setUpCapture(s, true)) return;
-    failed(105, r);
+    if (setUpCapture(s, true)) return;
+    failed(105, 0);
     IOLockLock(s->lock);
     s->evict = true;
     IOLockUnlock(s->lock);
@@ -2390,6 +2404,8 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     }
 }
 
+void retireFrame(Session *s, Session::Frame *f);
+
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 or P010, whose layout x420 has (the lock held, released for the copy).
 bool feedFrame(Session *s) {
     unsigned index = OutputBuffers;
@@ -2454,7 +2470,15 @@ bool feedFrame(Session *s) {
     b.plane.bytesused = need;
     const int r = queueBuffer(s, b, out);
     IOLockLock(s->lock);
-    if (r) { failed(85, r); out.queued = false; }
+    if (r) {
+        // The device did not take it, so no coded picture will come for it.
+        failed(85, r);
+        out.queued = false;
+        IOLockUnlock(s->lock);
+        emitEncoded(s, *f, nullptr, 0, false, -12911);
+        retireFrame(s, f);
+        IOLockLock(s->lock);
+    }
     return true;
 }
 
@@ -2553,6 +2577,18 @@ int encoderCommand(Session *s, uint32_t command) {
     return ioctl(s, IocEncoderCmd, cmd, sizeof cmd, sizeof cmd);
 }
 
+// Every frame still out handed over with an error, in the order given. The lock held, released for each.
+void handBackFrames(Session *s) {
+    while (s->frameTail != s->frameHead) {
+        Session::Frame f = s->frames[s->frameTail % 64];
+        ++s->frameTail;
+        if (f.frame == INT64_MIN) continue;
+        IOLockUnlock(s->lock);
+        emitEncoded(s, f, nullptr, 0, false, -12911);
+        IOLockLock(s->lock);
+    }
+}
+
 // ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
 // still out are handed over dropped. The lock held.
 void answerEncodeFinish(Session *s) {
@@ -2569,14 +2605,7 @@ void answerEncodeFinish(Session *s) {
         return;
     }
     if (pending && mach_absolute_time() < s->finishDeadline) return;
-    while (s->frameTail != s->frameHead) {
-        Session::Frame f = s->frames[s->frameTail % 64];
-        ++s->frameTail;
-        if (f.frame == INT64_MIN) continue;
-        IOLockUnlock(s->lock);
-        emitEncoded(s, f, nullptr, 0, false, -12911);
-        IOLockLock(s->lock);
-    }
+    handBackFrames(s);
     Header h;
     h.type = cc("ecfr");
     memcpy(h.uuid, s->uuid, 16);
@@ -2603,14 +2632,23 @@ void encoderWorkerMain(void *argument, wait_result_t) {
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
-            if (s->stopping || s->eventHead != s->eventTail) break;
+            if (s->stopping || s->eventHead != s->eventTail || (s->deviceFailed && !s->encFailed)) break;
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
-            if (s->stopping || s->eventHead != s->eventTail) break;
+            if (s->stopping || s->eventHead != s->eventTail || (s->deviceFailed && !s->encFailed)) break;
             if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
             else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
         }
         if (s->stopping) break;
+        if (s->deviceFailed && !s->encFailed) {
+            // The app learns of it at once and can make a new session: nothing given to this one comes out any more.
+            s->encFailed = true;
+            s->draining = false;
+            handBackFrames(s);
+            IOLockUnlock(s->lock);
+            failed(89, 0);
+            continue;
+        }
         const Event e = s->events[s->eventTail++ % 64];
         IOLockUnlock(s->lock);
         if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
@@ -2624,8 +2662,6 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             requeueCapture(s, e.index);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
             endEncodeDrain(s);
-        } else if (e.kind == MediaEvtError) {
-            failed(89, 0);
         }
     }
     s->workerRunning = false;
@@ -2830,6 +2866,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
     IOLockLock(s->lock);
+    if (s->encFailed) { IOLockUnlock(s->lock); return -12911; }
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
@@ -2862,11 +2899,12 @@ void closeDevice(Session *s) {
         if (s->outputStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
         type = TypeCaptureMplane;
         if (s->captureStreaming) ioctl(s, IocStreamoff, &type, 4, 0);
+        unregisterSession(s);
+        iris_media_close(s->device, s->v4l2);
+        // The device is done with every buffer only now: a STREAMOFF that failed gave none back.
         for (Mapped &m : s->output) unmapBuffer(s, m);
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
-        unregisterSession(s);
-        iris_media_close(s->device, s->v4l2);
         if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);   // after it: till then the device may write to one
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
@@ -2906,7 +2944,7 @@ void teardown(Session *s) {
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
-    s->finishWanted = s->draining = false;
+    s->finishWanted = s->draining = s->encFailed = s->deviceFailed = false;
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);
         if (s->surfaces) {

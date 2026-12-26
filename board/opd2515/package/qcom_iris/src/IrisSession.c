@@ -134,6 +134,7 @@ static int send_packet(struct qcom_iris_session *s, uint32_t session_id, uint32_
     qcom_iris_hfi_begin(&w, s->packet, sizeof s->packet, session_id, (*s->header_id)++);
     qcom_iris_hfi_add(&w, type, flags, payload_type, port, (*s->packet_id)++, payload, payload_size);
     if (!w.ok) return -EINVAL;
+    if (s->core_run && *s->core_run != s->firmware_run) return -EIO;   /* the firmware that had the session is gone */
     return s->ops->send(s->ops->context, s->packet, qcom_iris_hfi_size(&w));
 }
 /* iris_hfi_gen2_packet_session_command / _property */
@@ -824,18 +825,33 @@ int qcom_iris_session_open(struct qcom_iris_session *s)
     return r;
 }
 
+/* Sent once: the firmware answers a second one as for a session it does not know. */
+static int send_close(struct qcom_iris_session *s)
+{
+    if (s->close_sent) return 0;
+    const int r = command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
+                          HFI_PORT_NONE, HFI_PAYLOAD_NONE, NULL, 0);
+    s->close_sent = !r;
+    return r;
+}
+
 int qcom_iris_session_close(struct qcom_iris_session *s)
 {
-    int r = 0;
-    if (s->state != QcomIrisDeinit) {
+    if (s->state != QcomIrisDeinit && !s->closed) {
         s->responded = false;
-        r = command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
-                    HFI_PORT_NONE, HFI_PAYLOAD_NONE, NULL, 0);
-        if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT;
+        s->awaited = HFI_CMD_CLOSE;
+        const int r = send_close(s);
+        if (r) return r;
+        if (!s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) return -ETIMEDOUT;
     }
+    qcom_iris_session_discard(s);
+    return 0;
+}
+
+void qcom_iris_session_discard(struct qcom_iris_session *s)
+{
     for (unsigned k = 0; k < QcomIrisInternalMax; ++k) if (s->internal[k].type) destroy_internal(s, &s->internal[k]);
     s->state = QcomIrisDeinit;
-    return r;
 }
 
 int qcom_iris_decoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32_t h)
@@ -1055,13 +1071,12 @@ int qcom_iris_session_stop(struct qcom_iris_session *s, bool input)
 {
     if (input ? !input_streaming(s) : !output_streaming(s)) return -EINVAL;
     s->responded = false;
+    s->awaited = HFI_CMD_STOP;
     int r = command(s, HFI_CMD_STOP, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
                     port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
     if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT;
     if (r) {
-        /* iris_kill_session */
-        command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
-                HFI_PORT_NONE, HFI_PAYLOAD_NONE, NULL, 0);
+        send_close(s);   /* iris_kill_session */
         s->state = QcomIrisError;
         return r;
     }
@@ -1231,20 +1246,28 @@ static void handle_property(struct qcom_iris_session *s, const struct qcom_iris_
     }
 }
 
+/* The answer to the command that is waited for. A late one to an earlier command does not end the wait. */
+static void answer(struct qcom_iris_session *s, uint32_t type)
+{
+    if (s->awaited != type) return;
+    s->responded = true;
+    if (s->ops->signal) s->ops->signal(s->ops->context, s);
+}
+
 static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
 {
     switch (p->type) {
     case HFI_CMD_CLOSE:
+        /* Any answer ends the session, without the success flag too (msm_vidc's handle_session_close does not look at it). */
         if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) s->state = QcomIrisError;
-        s->responded = true;
-        if (s->ops->signal) s->ops->signal(s->ops->context, s);
+        s->closed = true;
+        answer(s, HFI_CMD_CLOSE);
         break;
     case HFI_CMD_STOP:
         /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
         if (p->port == HFI_PORT_RAW) change_sub_state(s, 0, QcomIrisSubOutputPause);
         else if (p->port == HFI_PORT_BITSTREAM) change_sub_state(s, 0, QcomIrisSubInputPause);
-        s->responded = true;
-        if (s->ops->signal) s->ops->signal(s->ops->context, s);
+        answer(s, HFI_CMD_STOP);
         break;
     case HFI_CMD_BUFFER: handle_buffer(s, p); break;
     case HFI_CMD_SETTINGS_CHANGE:
@@ -1289,6 +1312,7 @@ static void handle_info(struct qcom_iris_session *s, const struct qcom_iris_hfi_
  * properties, commands. */
 void qcom_iris_session_handle(struct qcom_iris_session *s, const void *message)
 {
+    const bool failed_before = s->state == QcomIrisError;
     __builtin_memset(&s->frame_info, 0, sizeof s->frame_info);
     for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(message, NULL); p; p = qcom_iris_hfi_next(message, p))
         if (p->type == HFI_CMD_SETTINGS_CHANGE && p->port == HFI_PORT_BITSTREAM) {init_src_change_param(s); break;}
@@ -1305,11 +1329,16 @@ void qcom_iris_session_handle(struct qcom_iris_session *s, const void *message)
             if (p->flags & HFI_FW_FLAGS_SESSION_ERROR) fail(s, p->type);
             if (p->type <= range[r].begin || p->type >= range[r].end) continue;
             switch (range[r].kind) {
-            case 0: fail(s, p->type); break;
+            case 0:
+                fail(s, p->type);
+                if (p->type == HFI_ERROR_UNKNOWN_SESSION) {s->closed = true; answer(s, HFI_CMD_CLOSE);}
+                break;
             case 1: handle_info(s, p); break;
             case 2: handle_property(s, p); break;
             case 3: handle_command(s, p); break;
             }
         }
     }
+    /* A wait for STOP's answer ends at a session error: the waiter is woken to see it. */
+    if (!failed_before && s->state == QcomIrisError && s->ops->signal) s->ops->signal(s->ops->context, s);
 }
