@@ -1099,7 +1099,7 @@ extern "C" void opd2515_lpm_init(void) {
     gLpm.workCall = thread_call_allocate(onWork, nullptr);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
-    uint32_t want = 1u;
+    uint32_t want = dog::kAwakeDefault;
     (void)PE_parse_boot_argn("opd-dog", &want, sizeof(want));
     if (dog::awakeAutoDue(want, false) && (gWdtAutoCall = thread_call_allocate(wdtAuto, nullptr)) != nullptr) {
         uint64_t at = 0;

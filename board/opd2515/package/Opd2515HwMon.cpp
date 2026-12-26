@@ -1667,7 +1667,7 @@ static void registerSysctls() {
     regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (0 = 5, 2..30)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
-    regChild(&gOidWatchdog,    "watchdog",     kRwIntRoot, sysctlWatchdog,   "I", "A kernel that hangs restarts within 30 s (0=off 1=on; on by itself 180 s after the start unless opd-dog=0)");
+    regChild(&gOidWatchdog,    "watchdog",     kRwIntRoot, sysctlWatchdog,   "I", "A kernel that hangs restarts within 30 s (0=off 1=on; off by default, on by itself 180 s after the start with opd-dog=1)");
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwIntRoot, sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
     regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s with the screen on shuts down (0=off, 1=on)");

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""The settings that are on from boot, read from the driver source the kernel is built from.
+"""What is on, or off, from boot, read from the driver source the kernel is built from.
 
 Each of these is a kern.opd2515 sysctl whose initial value is the default; opd-unlockd writes one only when the user has
 saved a choice in the control center. Several driver objects lose __mod_init_func at link time, so a default that needed
@@ -64,6 +64,10 @@ class KernelDefaults(unittest.TestCase):
         self.assertIn("constexpr uint32_t kGovEarlyDefault = 1u;", source("Opd2515PowerProto.h"))
         thermal = source("Opd2515ThermalPower.cpp")
         self.assertRegex(thermal, r"uint32_t early = kGovEarlyDefault;\n\s+\(void\)PE_parse_boot_argn\(\"opd-gov-early\"")
+
+    def test_awake_watchdog_is_off_without_the_boot_argument(self) -> None:
+        self.assertIn("constexpr uint32_t kAwakeDefault = 0u;", source("Opd2515SleepGuard.h"))
+        self.assertRegex(source("Opd2515Lpm.cpp"), r"uint32_t want = dog::kAwakeDefault;\n\s+\(void\)PE_parse_boot_argn\(\"opd-dog\"")
 
     def test_fixed_pd_is_limited_to_13_5_w_and_2_a(self) -> None:
         proto = source("Opd2515FastChgProto.h")
