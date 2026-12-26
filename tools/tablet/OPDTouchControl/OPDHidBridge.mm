@@ -1347,6 +1347,21 @@ static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
     return res;
 }
 
+// `out` keeps its value when nothing usable is stored.
+static BOOL readStoredCFBoolPref(CFStringRef key, CFStringRef domain, BOOL &out) {
+    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!v) return NO;
+    BOOL stored = YES;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) out = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
+    else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int iv = 0;
+        stored = CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv) ? YES : NO;
+        if (stored) out = (iv != 0);
+    } else stored = NO;
+    CFRelease(v);
+    return stored;
+}
+
 static int readCFIntPref(CFStringRef key, CFStringRef domain, int fallback) {
     CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     if (!v) return fallback;
@@ -1389,10 +1404,14 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     next.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrollSpd);
 
     CFStringRef mt = (__bridge CFStringRef)kDomainMultitouch;
-    // "Clicking" is neither read nor written. macOS stores 0 there for a trackpad that can be pressed; the panel cannot,
-    // so a tap always clicks, and the stored value stays the user's choice for real trackpads.
+    CFStringRef app = (__bridge CFStringRef)kDomainApp;
+    // "Clicking" and "Dragging" are neither read nor written. macOS stores 0 there for a trackpad that can be pressed; the
+    // panel cannot, so a tap always clicks, double-tap-and-drag follows the control center's own switch (on until it is
+    // changed there), and the stored values stay the user's choice for real trackpads.
     next.enableTwoFingerRightClick = readCFBoolPref(CFSTR("TrackpadRightClick"), mt, YES);
-    next.enableTapDrag             = readCFBoolPref(CFSTR("Dragging"), mt, YES);
+    BOOL tapDrag = YES;
+    const BOOL tapDragStored = readStoredCFBoolPref(CFSTR("TapDrag"), app, tapDrag);
+    next.enableTapDrag             = opd_panel::trackpadTapDrag(tapDragStored, tapDrag);
     next.enableDragLock            = readCFBoolPref(CFSTR("DragLock"), mt, NO);
     next.enableInertiaScroll       = readCFBoolPref(CFSTR("TrackpadMomentumScroll"), mt, YES);
     next.enableThreeFingerVert     = (readCFIntPref(CFSTR("TrackpadThreeFingerVertSwipeGesture"), mt, 2) != 0);
@@ -1410,7 +1429,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
                                      (readCFIntPref(CFSTR("TrackpadFourFingerPinchGesture"), mt, 2) != 0);
     next.enableSmartZoom           = (readCFIntPref(CFSTR("TrackpadTwoFingerDoubleTapGesture"), mt, 1) != 0);
 
-    CFStringRef app = (__bridge CFStringRef)kDomainApp;
     next.enableFourFingerToggle    = readCFBoolPref(CFSTR("FourFingerDoubleTapToggle"), app, YES);
     next.fourFingerSingleTapToggle = readCFBoolPref(CFSTR("FourFingerToggleSingleTap"), app, NO);
     next.enableEdgeFilter          = readCFBoolPref(CFSTR("EdgePalmRejection"), app, YES);
@@ -1466,8 +1484,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     };
     CFPreferencesSetValue(CFSTR("TrackpadRightClick"), _cfg.enableTwoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("Dragging"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("DragLock"), _cfg.enableDragLock ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("TrackpadMomentumScroll"), _cfg.enableInertiaScroll ? kCFBooleanTrue : kCFBooleanFalse,
@@ -1488,6 +1504,8 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     setMTInt(CFSTR("TrackpadTwoFingerDoubleTapGesture"), _cfg.enableSmartZoom ? 1 : 0);
     CFPreferencesSynchronize(mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
+    CFPreferencesSetValue(CFSTR("TapDrag"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
+                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerDoubleTapToggle"), _cfg.enableFourFingerToggle ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerToggleSingleTap"), _cfg.fourFingerSingleTapToggle ? kCFBooleanTrue : kCFBooleanFalse,

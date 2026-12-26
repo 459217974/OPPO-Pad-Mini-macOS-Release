@@ -85,6 +85,11 @@ struct RotationQueue {
     }
 };
 
+// Double-tap-and-drag of trackpad mode. Only the control center's own value counts. macOS keeps "Dragging" of
+// com.apple.AppleMultitouchTrackpad for trackpads that can be pressed to drag and stores 0 there by default; the panel
+// cannot be pressed, so that value would leave it no way to drag.
+inline bool trackpadTapDrag(bool panelValueStored, bool panelValue) { return panelValueStored ? panelValue : true; }
+
 // The touch page resets what it shows: speeds, gestures and palm rejection. Rotation and the volume keys live in the same
 // driver configuration but on the display page, so they keep their values.
 template <typename Config>
