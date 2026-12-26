@@ -1945,11 +1945,15 @@ extern "C" bool opd2515_pm_lid(bool closed) {
     return false;
 }
 
-static void sysBatterySettle(void) {
+// seen: the answers about the charger known before this event. A charger may be plugged in or pulled out during the wait.
+static void sysBatterySettle(uint32_t seen, bool *online) {
     if (__atomic_load_n(&opd2515_sleep_battery_settle, __ATOMIC_ACQUIRE) == 0u) return;
     opd2515_wake::Settle s = {};
     while (s.wait(opd2515_battery_asking())) IOSleep(opd2515_wake::kSettleStepMs);
     gSys.settleMs += s.ms;
+    uint32_t now = 0u;
+    const uint32_t seq = opd2515_battery_online_answers(&now);
+    *online = opd2515_wake::onlineAfter(*online, seen, seq, now != 0u);
 }
 
 // Another processor sent something while the system slept. Its message is handled by the threads that run now.
@@ -1965,7 +1969,7 @@ static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
             break;
         }
     }
-    sysBatterySettle();
+    sysBatterySettle(seen, online);
     *notifs = opd2515_battery_notifs();
     gSys.onlineSeq = opd2515_battery_online_answers(&now);
     return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,

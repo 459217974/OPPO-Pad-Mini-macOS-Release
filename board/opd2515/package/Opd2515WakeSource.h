@@ -102,11 +102,12 @@ struct BatteryMsgs {
     uint32_t reports;  // notifications of the battery service: sent without a question
     uint32_t answers;  // to our questions and settings
     uint32_t others;   // for the other services on the channel (USB-C)
-    uint32_t lastCode; // of the last report
+    uint32_t lastCode; // of the last report, 0 without one
 };
 
 inline BatteryMsgs since(const BatteryMsgs &now, const BatteryMsgs &then) {
-    return { now.reports - then.reports, now.answers - then.answers, now.others - then.others, now.lastCode };
+    return { now.reports - then.reports, now.answers - then.answers, now.others - then.others,
+             now.reports != then.reports ? now.lastCode : 0u };
 }
 
 // kern.opd2515.sleep_battery_settle: with it, the CPUs stop only when our questions to the charging firmware are answered.
@@ -124,6 +125,9 @@ struct Settle {
         return true;
     }
 };
+
+// Whether a charger is there after the wait: the newest answer counts, and without one what was known before.
+inline bool onlineAfter(bool known, uint32_t seen, uint32_t seq, bool answer) { return seq != seen ? answer : known; }
 
 } // namespace opd2515_wake
 

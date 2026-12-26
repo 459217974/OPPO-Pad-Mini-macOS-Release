@@ -510,6 +510,7 @@ static void testWakeSources() {
 
     const BatteryMsgs b = since(BatteryMsgs{12u, 30u, 4u, 0x32u}, BatteryMsgs{10u, 25u, 4u, 0x30u});
     CHECK(b.reports == 2u && b.answers == 5u && b.others == 0u && b.lastCode == 0x32u);
+    CHECK(since(BatteryMsgs{12u, 30u, 4u, 0x32u}, BatteryMsgs{12u, 25u, 4u, 0x32u}).lastCode == 0u); // no report in this sleep
 }
 
 static void testSettle() {
@@ -522,6 +523,10 @@ static void testSettle() {
     CHECK(run(0u, ~0u) == kSettleStepMs);
     CHECK(run(10u, ~0u) == 11u * kSettleStepMs && run(10u, 5u) == 11u * kSettleStepMs);
     CHECK(run(~0u, ~0u) == kSettleMaxMs); // no answer comes
+
+    // Plugged in during the wait: that ends the sleep now, and is not taken for known at the next event.
+    CHECK(remoteWake(false, false, false, onlineAfter(false, 7u, 8u, true)) == kRemoteCharger);
+    CHECK(!onlineAfter(true, 7u, 8u, false) && onlineAfter(true, 7u, 7u, false) && !onlineAfter(false, 7u, 7u, true));
 }
 
 int main() {
