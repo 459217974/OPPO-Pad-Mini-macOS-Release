@@ -51,7 +51,6 @@ static constexpr const char *kPowerPrefsPath  = "/Library/Application Support/or
 static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_press";
 static constexpr const char *kChargeLimitSysctl    = "kern.opd2515.charge_limit";
 static constexpr const char *kHallCoverSysctl      = "kern.opd2515.hall_enable";
-static constexpr const char *kAutoRefreshSysctl    = "kern.opd2515.auto_refresh";
 static constexpr const char *kWifiAutoRejoinSysctl = "kern.opd2515.wifi_auto_rejoin";
 static constexpr const char *kGpuRecoverSysctl     = "kern.opd2515.gpu_recover";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
@@ -202,8 +201,7 @@ inline bool savePowerPrefs(const opd_unlock::PowerPrefs &p) {
 }
 
 // Writes the given fields and returns those the kernel does not have afterwards. Only the value read back counts:
-// charge_limit accepts a write without keeping it while the battery driver is not up yet, and auto_refresh refuses every
-// write while the display driver is not up.
+// charge_limit accepts a write without keeping it while the battery driver is not up yet.
 inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields) {
     uint32_t failed = 0u;
     auto put = [&](uint32_t bit, const char *name, int32_t want) {
@@ -216,7 +214,6 @@ inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields
     put(opd_unlock::kPowerPrefLongPress, kPowerLongPressSysctl, p.longPressShutdown ? 1 : 0);
     put(opd_unlock::kPowerPrefChargeLimit, kChargeLimitSysctl, p.chargeLimit);
     put(opd_unlock::kPowerPrefHallCover, kHallCoverSysctl, p.hallCover);
-    put(opd_unlock::kPowerPrefAutoRefresh, kAutoRefreshSysctl, p.autoRefresh);
     put(opd_unlock::kPowerPrefWifiAutoRejoin, kWifiAutoRejoinSysctl, p.wifiAutoRejoin);
     put(opd_unlock::kPowerPrefGpuRecover, kGpuRecoverSysctl, p.gpuRecover);
     return failed;
@@ -233,7 +230,6 @@ inline opd_unlock::PowerPrefs readKernelPowerPrefs() {
     p.longPressShutdown = get(kPowerLongPressSysctl) == 1;
     p.chargeLimit = get(kChargeLimitSysctl);
     p.hallCover = get(kHallCoverSysctl);
-    p.autoRefresh = get(kAutoRefreshSysctl);
     p.wifiAutoRejoin = get(kWifiAutoRejoinSysctl);
     p.gpuRecover = get(kGpuRecoverSysctl);
     return p;

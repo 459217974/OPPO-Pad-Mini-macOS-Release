@@ -294,7 +294,6 @@ final class OPDTelemetryStore: ObservableObject {
         }
         hallEnable = bridge.readHallEnable()
         let optional: [OPDKernelSwitch: Bool] = [
-            .autoRefresh: opdKernelSwitchState(bridge.readAutoRefresh()),
             .wifiAutoRejoin: opdKernelSwitchState(bridge.readWifiAutoRejoin()),
             .gpuRecover: opdKernelSwitchState(bridge.readGpuRecover())
         ].compactMapValues { $0 }

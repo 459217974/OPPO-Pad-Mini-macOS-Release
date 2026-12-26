@@ -10,7 +10,6 @@ import Foundation
 enum OPDKernelSwitch: String, CaseIterable, Sendable {
     case chargeLimit
     case hallCover
-    case autoRefresh
     case wifiAutoRejoin
     case gpuRecover
 
@@ -18,7 +17,7 @@ enum OPDKernelSwitch: String, CaseIterable, Sendable {
     var rootOnly: Bool {
         switch self {
         case .chargeLimit, .hallCover: return false
-        case .autoRefresh, .wifiAutoRejoin, .gpuRecover: return true
+        case .wifiAutoRejoin, .gpuRecover: return true
         }
     }
 }

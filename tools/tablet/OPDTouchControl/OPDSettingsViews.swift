@@ -379,14 +379,6 @@ struct OPDDisplaySensorsSettingsView: View {
                 ))
                 OPDKernelSwitchNote(telemetry: telemetry, switches: [.hallCover])
             }
-
-            OPDOptionalSwitchSection(
-                telemetry: telemetry,
-                title: "刷新率",
-                label: "自动降低刷新率",
-                sw: .autoRefresh,
-                explanation: "默认开启。画面静止时降到 60 Hz 省电：静止约 1 秒后降低，触摸、按键或播放动画时恢复到「系统设置」里选的刷新率。「系统设置」里显示的刷新率不会变。觉得画面闪烁可以关掉。"
-            )
         }
         .formStyle(.grouped)
         .onAppear {

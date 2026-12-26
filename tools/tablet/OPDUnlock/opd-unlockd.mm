@@ -618,9 +618,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         os_log(OS_LOG_DEFAULT,
                "[opd-unlockd] set_power_prefs fields=0x%x longPressShutdown=%d chargeLimit=%d hallCover=%d "
-               "autoRefresh=%d wifiAutoRejoin=%d gpuRecover=%d chargeChime=%d (pid=%d)",
+               "wifiAutoRejoin=%d gpuRecover=%d chargeChime=%d (pid=%d)",
                fields, (int)next.longPressShutdown, next.chargeLimit, next.hallCover,
-               next.autoRefresh, next.wifiAutoRejoin, next.gpuRecover, next.chargeChime, peer.pid);
+               next.wifiAutoRejoin, next.gpuRecover, next.chargeChime, peer.pid);
         return "{\"ok\":true,\"longPressShutdown\":" + jsonBool(next.longPressShutdown) + "}";
     }
 
@@ -1110,9 +1110,9 @@ void restorePowerPrefs() {
         if (failed == 0u || round == 0 || round == 59) {
             os_log(OS_LOG_DEFAULT,
                    "[opd-unlockd] startup power_prefs longPressShutdown=%d chargeLimit=%d hallCover=%d "
-                   "autoRefresh=%d wifiAutoRejoin=%d gpuRecover=%d failed=0x%x round=%d",
+                   "wifiAutoRejoin=%d gpuRecover=%d failed=0x%x round=%d",
                    (int)prefs.longPressShutdown, prefs.chargeLimit, prefs.hallCover,
-                   prefs.autoRefresh, prefs.wifiAutoRejoin, prefs.gpuRecover, failed, round);
+                   prefs.wifiAutoRejoin, prefs.gpuRecover, failed, round);
         }
         if (failed == 0u) return;
         pending = failed;

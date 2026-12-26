@@ -1243,9 +1243,8 @@ static void testPowerPrefs() {
         CHECK(mergePowerPrefsJson(req, same, &bad) == 0u && bad != 0u && same.chargeLimit == 85 && same.hallCover == 0,
               "unusable value is rejected and changes nothing");
     }
-    // The three switches that only root can write.
-    const std::pair<const char *, uint32_t> rootOnly[] = {{"autoRefresh", kPowerPrefAutoRefresh},
-                                                          {"wifiAutoRejoin", kPowerPrefWifiAutoRejoin},
+    // The two switches that only root can write.
+    const std::pair<const char *, uint32_t> rootOnly[] = {{"wifiAutoRejoin", kPowerPrefWifiAutoRejoin},
                                                           {"gpuRecover", kPowerPrefGpuRecover}};
     for (const auto &[key, bit] : rootOnly) {
         CHECK(serializePowerPrefsJson(cur).find(key) == std::string::npos, "never set: left out of the file");
@@ -1256,21 +1255,25 @@ static void testPowerPrefs() {
             CHECK(parsePowerPrefsJson(serializePowerPrefsJson(one), kept) &&
                       powerPrefsStoredFields(kept) == (powerPrefsStoredFields(cur) | bit) && kept.chargeLimit == 85,
                   "kept across a restart, off included, next to the other switches");
-            CHECK(kept.autoRefresh == (bit == kPowerPrefAutoRefresh ? int(on) : kPowerPrefUnset) &&
-                      kept.wifiAutoRejoin == (bit == kPowerPrefWifiAutoRejoin ? int(on) : kPowerPrefUnset) &&
+            CHECK(kept.wifiAutoRejoin == (bit == kPowerPrefWifiAutoRejoin ? int(on) : kPowerPrefUnset) &&
                       kept.gpuRecover == (bit == kPowerPrefGpuRecover ? int(on) : kPowerPrefUnset),
                   "stored under its own name");
         }
         PowerPrefs same = cur;
         CHECK(mergePowerPrefsJson(std::string("{\"") + key + "\":2}", same, &bad) == 0u && bad == bit, "only on and off are accepted");
     }
-    CHECK(savedSwitchesJson(cur) == "{}", "none of the three is stored");
+    CHECK(savedSwitchesJson(cur) == "{}", "neither is stored");
     PowerPrefs sw = cur;
     sw.gpuRecover = 1;
     CHECK(savedSwitchesJson(sw) == "{\"gpuRecover\":true}", "one stored switch");
-    sw.autoRefresh = 0;
     sw.wifiAutoRejoin = 1;
-    CHECK(savedSwitchesJson(sw) == "{\"autoRefresh\":false,\"wifiAutoRejoin\":true,\"gpuRecover\":true}", "all three stored");
+    CHECK(savedSwitchesJson(sw) == "{\"wifiAutoRejoin\":true,\"gpuRecover\":true}", "both stored");
+    // The refresh rate follows System Settings: a stored autoRefresh from an older control center is not read and not
+    // applied at boot.
+    PowerPrefs old;
+    CHECK(mergePowerPrefsJson("{\"autoRefresh\":false}", old, &bad) == 0u && bad == 0u &&
+              serializePowerPrefsJson(old).find("autoRefresh") == std::string::npos,
+          "autoRefresh is ignored");
     CHECK(mergePowerPrefsJson("{\"chargeLimit\":0}", cur) == kPowerPrefChargeLimit && cur.chargeLimit == 0, "0 turns the limit off");
 
     // The charger sound: on until switched off, kept across a restart, nothing for the kernel.

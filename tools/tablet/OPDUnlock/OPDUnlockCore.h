@@ -1473,7 +1473,6 @@ struct PowerPrefs {
     bool longPressShutdown = false;        // kern.opd2515.power_long_press
     int  chargeLimit = kPowerPrefUnset;    // kern.opd2515.charge_limit: 0 = off, 60..95 percent
     int  hallCover = kPowerPrefUnset;      // kern.opd2515.hall_enable: 0/1
-    int  autoRefresh = kPowerPrefUnset;    // kern.opd2515.auto_refresh: 0/1
     int  wifiAutoRejoin = kPowerPrefUnset; // kern.opd2515.wifi_auto_rejoin: 0/1
     int  gpuRecover = kPowerPrefUnset;     // kern.opd2515.gpu_recover: 0/1
     int  chargeChime = kPowerPrefUnset;    // the control center's sound when a charger is plugged in: 0/1, on while unset
@@ -1483,7 +1482,6 @@ enum PowerPrefField : uint32_t {
     kPowerPrefLongPress      = 1u << 0,
     kPowerPrefChargeLimit    = 1u << 2,
     kPowerPrefHallCover      = 1u << 3,
-    kPowerPrefAutoRefresh    = 1u << 4,
     kPowerPrefWifiAutoRejoin = 1u << 5,
     kPowerPrefGpuRecover     = 1u << 6,
     kPowerPrefChargeChime    = 1u << 7,
@@ -1509,7 +1507,6 @@ inline uint32_t mergePowerPrefsJson(const std::string &json, PowerPrefs &io, uin
     };
     readBool("longPressShutdown", kPowerPrefLongPress, [&](bool v) { io.longPressShutdown = v; });
     readBool("hallCover", kPowerPrefHallCover, [&](bool v) { io.hallCover = v ? 1 : 0; });
-    readBool("autoRefresh", kPowerPrefAutoRefresh, [&](bool v) { io.autoRefresh = v ? 1 : 0; });
     readBool("wifiAutoRejoin", kPowerPrefWifiAutoRejoin, [&](bool v) { io.wifiAutoRejoin = v ? 1 : 0; });
     readBool("gpuRecover", kPowerPrefGpuRecover, [&](bool v) { io.gpuRecover = v ? 1 : 0; });
     readBool("chargeChime", kPowerPrefChargeChime, [&](bool v) { io.chargeChime = v ? 1 : 0; });
@@ -1533,7 +1530,6 @@ inline std::string serializePowerPrefsJson(const PowerPrefs &p) {
     };
     if (p.chargeLimit >= 0) s += ",\n  \"chargeLimit\": " + std::to_string(p.chargeLimit);
     putBool("hallCover", p.hallCover);
-    putBool("autoRefresh", p.autoRefresh);
     putBool("wifiAutoRejoin", p.wifiAutoRejoin);
     putBool("gpuRecover", p.gpuRecover);
     putBool("chargeChime", p.chargeChime);
@@ -1552,7 +1548,6 @@ inline std::string savedSwitchesJson(const PowerPrefs &p) {
     auto put = [&](const char *key, int v) {
         if (v >= 0) s += (s.empty() ? "\"" : ",\"") + std::string(key) + "\":" + (v ? "true" : "false");
     };
-    put("autoRefresh", p.autoRefresh);
     put("wifiAutoRejoin", p.wifiAutoRejoin);
     put("gpuRecover", p.gpuRecover);
     return "{" + s + "}";
@@ -1561,7 +1556,7 @@ inline std::string savedSwitchesJson(const PowerPrefs &p) {
 // Fields with a stored value that opd-unlockd writes to the kernel when it starts (chargeChime has nothing to write).
 inline uint32_t powerPrefsStoredFields(const PowerPrefs &p) {
     return kPowerPrefLongPress | (p.chargeLimit >= 0 ? kPowerPrefChargeLimit : 0u) | (p.hallCover >= 0 ? kPowerPrefHallCover : 0u) |
-           (p.autoRefresh >= 0 ? kPowerPrefAutoRefresh : 0u) | (p.wifiAutoRejoin >= 0 ? kPowerPrefWifiAutoRejoin : 0u) |
+           (p.wifiAutoRejoin >= 0 ? kPowerPrefWifiAutoRejoin : 0u) |
            (p.gpuRecover >= 0 ? kPowerPrefGpuRecover : 0u);
 }
 
