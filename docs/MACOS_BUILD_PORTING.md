@@ -139,6 +139,8 @@ bash scripts/build_and_audit.sh --build-only
 
 平板上的 OPDUpdater 和 `ota_local_build.py` 只支持 `26C5035r`，换成 27.3.1 后不要用它们更新内核。
 
+27.3.1 配置的 prelink roots 比 26C5035r 多 10 个苹果扩展：`smbfs`、`autofs`、`tmpfs`（连同在启动时加载它的 `AppleBSDKextStarterTMPFS`）、`cd9660`、`udf`，以及 USB 串口的 `usb.serial`、`usb.cdc.acm` 和 USB 网卡的 `usb.ethernet.asix`、`usb.realtek8153patcher`。系统盘里这些扩展都没有可执行代码，只能从内核集合加载。苹果的 26C91 内核集合里没有 `msdosfs`、`exfat`、`ntfs`，FAT、exFAT、NTFS 卷由 FSKit 挂载，内核这边靠 `lifs`。把集合里没有的扩展写进 roots，XnuPrelink 会报 `Missing prelink dependency` 并停止。`tests/test_os_build_tools.py` 检查这些 roots。
+
 ## 六、装到平板
 
 换 macOS 版本要同时换系统盘和内核，与同一版本内更新内核不同：

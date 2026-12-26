@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""scripts/check_kext_symbols.py on made-up kernel collections, and scripts/os_build_pins.py on this repository."""
+"""scripts/check_kext_symbols.py on made-up kernel collections, scripts/os_build_pins.py on this repository, and the
+prelink roots of the macOS 27.3.1 profile."""
 from __future__ import annotations
 
 import contextlib
 import io
 import json
+import re
 import struct
 import sys
 import tempfile
@@ -47,6 +49,54 @@ def collection(entries: dict[str, tuple[list[str], list[str]]]) -> bytes:
         commands.append(struct.pack("<IIQQII", 0x80000035, 32 + len(text), 0, at, 32, 0) + text)
     head = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0, 12, len(commands), sum(map(len, commands)), 0, 0)
     return head + b"".join(commands) + bytes(blob)
+
+
+def patched_file(patch: str, path: str) -> tuple[str, int]:
+    """The text a new-file diff in `patch` creates at `path`, and the line count its hunk header states."""
+    lines = patch.splitlines()
+    start = lines.index(f"+++ b/{path}")
+    count = int(re.fullmatch(r"@@ -0,0 \+1,(\d+) @@", lines[start + 1])[1])
+    body = []
+    for line in lines[start + 2:]:
+        if not line.startswith("+"):
+            break
+        body.append(line[1:])
+    return "\n".join(body) + "\n", count
+
+
+class PrelinkRootTests(unittest.TestCase):
+    """XnuPrelink takes only the roots and their dependencies from Apple's kernel collection. The system volume's
+    copies of these kexts are codeless, so a kext left out of the roots cannot be loaded at all."""
+
+    PROFILE = "profiles/os/macos-27.3.1-26C91/profile.toml"
+    # The kernel file systems behind mount_smbfs, automountd, mount_tmpfs and ISO/UDF disk images, FSKit's kernel half
+    # (lifs), and USB serial and USB Ethernet adapters. All of them are in Apple's 26C91 mac17j collection.
+    WANTED = {
+        "com.apple.filesystems.lifs", "com.apple.filesystems.smbfs", "com.apple.filesystems.autofs",
+        "com.apple.filesystems.tmpfs", "com.apple.driver.AppleBSDKextStarterTMPFS", "com.apple.filesystems.cd9660",
+        "com.apple.filesystems.udf", "com.apple.driver.usb.serial", "com.apple.driver.usb.cdc.acm",
+        "com.apple.driver.usb.ethernet.asix", "com.apple.driver.usb.realtek8153patcher",
+    }
+    # Not in any 26C91 kernel collection: FAT, exFAT and NTFS mount through FSKit. A root that the collection lacks
+    # stops XnuPrelink with "Missing prelink dependency".
+    ABSENT = {"com.apple.filesystems.msdosfs", "com.apple.filesystems.exfat", "com.apple.filesystems.ntfs"}
+
+    def setUp(self) -> None:
+        patch = (ROOT / "board/opd2515/os-profiles/macos-27.3.1-26C91/unixnu.patch").read_text()
+        self.text, self.count = patched_file(patch, self.PROFILE)
+        self.roots = tomllib.loads(self.text)["kernel"]["prelink"]["roots"]
+
+    def test_hunk_header_counts_every_line(self) -> None:
+        self.assertEqual(self.count, self.text.count("\n"))
+
+    def test_file_systems_and_usb_adapters_are_roots(self) -> None:
+        self.assertEqual(self.WANTED - set(self.roots), set())
+
+    def test_no_root_is_missing_from_apples_collection(self) -> None:
+        self.assertEqual(self.ABSENT & {r.lstrip("!") for r in self.roots}, set())
+
+    def test_roots_are_listed_once(self) -> None:
+        self.assertEqual(len(self.roots), len(set(self.roots)))
 
 
 class KextSymbolTests(unittest.TestCase):
