@@ -118,6 +118,11 @@ final class OPDFocusMonitor {
     // fight the user until focus changes or user explicitly taps back in the field.
     private var currentFocusedHash: UInt = 0
     private var suppressedElementHash: UInt = 0
+    // A touch that went down while the keyboard was hidden by hand and the input's frame was unknown
+    // (OPDDismissTouchEffect.endIfTap): where and when it went down, and whether a drag or scroll followed.
+    private var dismissTapDown: (loc: NSPoint, time: CFTimeInterval)?
+    private var dismissTapMoved = false
+    private var dismissMoveMonitor: Any?
     private var isStarted: Bool = false
 
     // Zero-TCC Secure Event Input rising-edge detector (catches SecurityAgent password
@@ -326,6 +331,7 @@ final class OPDFocusMonitor {
             let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 guard let self, let kbd = self.keyboard else { return }
+                self.finishDismissTap(at: mouseLoc)
                 // In macOS 27 kModeTouch, NSEvent.mouseLocation can lag behind the actual finger
                 // coordinate from hidTouch; prefer lastTapScreenLoc when recorded < 0.8s ago.
                 let loc: NSPoint = {
@@ -388,6 +394,7 @@ final class OPDFocusMonitor {
             NSEvent.removeMonitor(m)
             mouseUpMonitor = nil
         }
+        endDismissTap()
         if let m = directTouchMonitor {
             NSEvent.removeMonitor(m)
             directTouchMonitor = nil
@@ -400,6 +407,41 @@ final class OPDFocusMonitor {
         bridge?.onExtraTouchDown = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
+    }
+
+    private func endManualDismiss() {
+        suppressedElementHash = 0
+        textSessionDismissed = false
+        endDismissTap()
+    }
+
+    private func beginDismissTap(at loc: NSPoint, timestamp: CFTimeInterval) {
+        dismissTapDown = (loc, timestamp)
+        dismissTapMoved = false
+        if dismissMoveMonitor == nil {
+            dismissMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .scrollWheel]) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.dismissTapMoved = true }
+            }
+        }
+    }
+
+    private func endDismissTap() {
+        dismissTapDown = nil
+        if let m = dismissMoveMonitor {
+            NSEvent.removeMonitor(m)
+            dismissMoveMonitor = nil
+        }
+    }
+
+    /// The touch begun in beginDismissTap lifted at `loc`, the pointer position at release.
+    private func finishDismissTap(at loc: NSPoint) {
+        guard let down = dismissTapDown else { return }
+        let tap = opdTouchIsTap(down: down.loc, up: loc, duration: CACurrentMediaTime() - down.time, movedEvents: dismissTapMoved)
+        if tap {
+            endManualDismiss()
+        } else {
+            endDismissTap()
+        }
     }
 
     func noteManualDismiss() {
@@ -680,9 +722,12 @@ final class OPDFocusMonitor {
         }
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
-        textSessionDismissed = false
-        if suppressedElementHash != 0 {
-            suppressedElementHash = 0
+        if suppressedElementHash != 0 || textSessionDismissed {
+            switch opdDismissTouchEffect(touchDown: loc, focusedFrame: lastFocusedFrameInScreen) {
+            case .end: endManualDismiss()
+            case .keep: endDismissTap()
+            case .endIfTap: beginDismissTap(at: loc, timestamp: timestamp)
+            }
         }
 
         let maxInterval = min(max(NSEvent.doubleClickInterval, 0.25), 0.60)

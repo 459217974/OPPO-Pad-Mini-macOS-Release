@@ -51,6 +51,7 @@ struct InteractionCoreSwiftTest {
         testClampOriginAfterResize()
         testDoubleTapDetector()
         testPointMatchesFocusedInput()
+        testDismissTouch()
         testPortraitSecondaryWindowFit()
         testSecondaryFitCorrectsForEnforcedMinSize()
         testInputPingGate()
@@ -212,6 +213,20 @@ struct InteractionCoreSwiftTest {
         check(opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 190, y: 644), focusedFrame: box, tolerance: 16), "within tolerance")
         check(!opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 50, y: 100), focusedFrame: box, tolerance: 16), "outside box")
         check(opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 50, y: 100), focusedFrame: .zero), "empty frame allowed")
+    }
+
+    private static func testDismissTouch() {
+        // A launcher's search field at the top, its icon grid below.
+        let field = CGRect(x: 300, y: 700, width: 400, height: 40)
+        check(opdDismissTouchEffect(touchDown: CGPoint(x: 500, y: 300), focusedFrame: field) == .keep, "swipe on the grid keeps the keyboard hidden")
+        check(opdDismissTouchEffect(touchDown: CGPoint(x: 500, y: 720), focusedFrame: field) == .end, "tap on the field")
+        check(opdDismissTouchEffect(touchDown: CGPoint(x: 290, y: 750), focusedFrame: field) == .end, "tap within tolerance")
+        check(opdDismissTouchEffect(touchDown: CGPoint(x: 500, y: 300), focusedFrame: .zero) == .endIfTap, "no frame")
+        let p = CGPoint(x: 500, y: 300)
+        check(opdTouchIsTap(down: p, up: CGPoint(x: 505, y: 296), duration: 0.12, movedEvents: false), "tap")
+        check(!opdTouchIsTap(down: p, up: CGPoint(x: 500, y: 300), duration: 0.12, movedEvents: true), "scrolled in place")
+        check(!opdTouchIsTap(down: p, up: CGPoint(x: 260, y: 300), duration: 0.15, movedEvents: false), "flick")
+        check(!opdTouchIsTap(down: p, up: p, duration: 0.9, movedEvents: false), "long press")
     }
 
     private static func testPortraitSecondaryWindowFit() {
