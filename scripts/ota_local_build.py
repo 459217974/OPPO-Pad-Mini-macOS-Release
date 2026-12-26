@@ -210,6 +210,12 @@ def ensure_workspace_root_policies(
     Preserves the device's per-installation RSA-3072 owner key across local OTA rebuilds so
     the device's own VerifiedRoot trust anchor stays stable while keeping VROOTC01 content identical.
     """
+    mod = _load_runtime_helper(scripts_dirs)
+    return mod.ensure_root_policies(unixnu_dir, force=False) if mod else None
+
+
+def _load_runtime_helper(scripts_dirs: list[Path | None]) -> Any | None:
+    """scripts/prepare_runtime_inputs.py from the first of scripts_dirs that has it."""
     helper_path: Path | None = None
     for d in scripts_dirs:
         if d is not None:
@@ -224,7 +230,44 @@ def ensure_workspace_root_policies(
         return None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.ensure_root_policies(unixnu_dir, force=False)
+    return mod
+
+
+def installed_cameras(users_root: Path = Path("/Users")) -> list[Path]:
+    """The OPDCamera extensions installed on this tablet (OPDCamera-kit install.sh puts one in each user's Library)."""
+    return sorted(p for p in users_root.glob("*/Library/OPDCamera/OPDCamera.systemextension") if p.is_dir())
+
+
+def record_installed_cameras(runtime: Path, helper: Any, cameras: list[Path]) -> list[str]:
+    """Add the CDHashes of the installed OPDCameras to the camera record next to the imported trust bundle, so that
+    the builds made from it keep trusting them (AMFI refuses to start an OPDCamera the trust cache does not hold).
+    Returns the warnings for the build log."""
+    record = runtime / helper.CAMERA_TRUST_RECORD
+    hashes: set[str] = set()
+    warnings: list[str] = []
+    for camera in cameras:
+        binary = helper.opd_camera_executable(camera)
+        try:
+            if binary is None:
+                raise RuntimeError("no OPDCamera executable in the bundle")
+            hashes.add(helper._codesign_cdhash(binary))
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+            warnings.append(f"cannot read the CDHash of {camera}: {error}")
+    if not hashes:
+        warnings.append(f"no installed OPDCamera found ({', '.join(map(str, cameras)) or 'none in /Users/*/Library/OPDCamera'}); "
+                        f"{record.name} not updated, so later builds trust only the OPDCamera of the camera kit they get")
+        return warnings
+    try:
+        trusted = helper.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle")
+    except (OSError, ValueError, struct.error) as error:
+        warnings.append(f"cannot read the imported trust bundle: {error}")
+        trusted = hashes
+    for value in sorted(hashes - trusted):
+        warnings.append(f"the installed OPDCamera {value} is not in the imported trust bundle; the next build trusts it")
+    known = set(helper.read_camera_record(record))
+    if not hashes <= known:
+        helper.write_camera_record(record, known | hashes)
+    return warnings
 
 
 def write_unixnu_local_toml(workspace: Path, device_dir: Path, llvm_bin: Path) -> Path:
@@ -1127,6 +1170,20 @@ def init_builder(
             if dst_p.is_file():
                 break
 
+    # The OPDCameras installed here go into the camera record next to the imported trust bundle.
+    camera_warnings: list[str] = []
+    if (rt_dst / "opd2515-owner-trust-gpu.bundle").is_file():
+        helper = _load_runtime_helper([Path(__file__).resolve().parent, repo_dir / "scripts" if repo_dir else None])
+        if not hasattr(helper, "opd_camera_executable"):
+            camera_warnings.append("prepare_runtime_inputs.py cannot record cameras; the installed OPDCamera is not recorded")
+        else:
+            record_src = runtime_dir / helper.CAMERA_TRUST_RECORD if runtime_dir else None
+            if record_src is not None and record_src.is_file() and not (rt_dst / record_src.name).is_file():
+                shutil.copy2(record_src, rt_dst / record_src.name)
+            camera_warnings = record_installed_cameras(rt_dst, helper, installed_cameras())
+    for warning in camera_warnings:
+        print(f"WARNING: {warning}", file=sys.stderr)
+
     kc_info: dict[str, Any] | None = None
     if not skip_kernelcache:
         kc_out = workspace / "apple-cache" / "kernelcache.decompressed"
@@ -1153,6 +1210,7 @@ def init_builder(
     status = check_builder(workspace, pins_dir)
     status["imported_firmware"] = imported
     status["imported_runtime"] = imported_runtime
+    status["camera_warnings"] = camera_warnings
     if kc_info:
         status["kernelcache"] = kc_info
     if root_policy_info:

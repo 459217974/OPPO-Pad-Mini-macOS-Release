@@ -7,6 +7,9 @@
 
 ## 未发布
 
+- **Photo Booth 预览不再全黑**（`board/opd2515/adrenometal-patches/0002-frontend-unknown-texture-usage.patch`）：用 `MTLTextureUsageUnknown` 建的纹理，桥接层按 `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView` 建图像，苹果驱动的 `-usage` 也报这四位（`0x17`），AdrenoMetal 前端却报 `0`。Core Image 的 `CIRenderDestination` 因此认为不能写（`texture usage must include MTLTextureUsageShaderWrite`），Photo Booth 每一帧都画不上去。前端现在对 Unknown 报 `0x17`，自己的写入跟踪仍按描述符原值判断。宿主测试 `tests/test_adrenometal_patches.py` 把补丁新增的 `TextureUsage.h` 与 `tools/test-texture-usage.mm` 编出来，和本机苹果 Metal 驱动对同样描述符报的值逐个比较。
+- **重建信任包不再丢掉平板上已装的 `OPDCamera`**：`build-gpu-and-trust` 原来只信任 `releases/companion/OPDCamera-kit.tar.zst` 里那份的 CDHash；平板上装的是别的版本时，重启后 AMFI 拒绝启动它（`OS_REASON_EXEC`），整台机器没有摄像头。现在以前构建信任过的相机 CDHash 记在 `runtime/opd2515-owner-trust-gpu.camera` 并一直保留，`--camera-cdhash` 可以补登记；新增只读的 `check-camera --pad <ssh 主机名>`，核对平板上那份是否在信任包里。这份记录随 `switch-os` 带到新系统版本；`ota_local_build.py init` 导入 ESP 上的信任包时，把平板上已装的 `OPDCamera` 的 CDHash 写进记录（读不到就在日志里报 `WARNING`），平板上的 OTA 构建也信任记录里的相机。`deploy_esp_kernel.sh` 写载荷前用 `check-camera` 核对平板上的 `OPDCamera`（`--pad <ssh 主机名>` 或 `OPD_PAD_HOST`，在平板上运行时直接读本机那份）：不在要部署的信任缓存里就停下，提示用 `--camera-cdhash` 重建；连不到平板只警告，照常部署。
+
 - **UniXNU 接管「重启到原厂 Android」**（`board/opd2515/unixnu-patches/0001-boot-one-shot-restart-to-android.patch`）：原厂 `BDS.efi` 不认 `sdam@7148 = 0x7c`，`kern.opd2515_reboot_gbl=2` 会回到 macOS。打了补丁的 `UniXNU.efi` 在 `unixnu.toml` 写了 `[boot] android = "<efi 启动项>"` 时，开机读到 `0x7c`/`0x7d` 先清除并读回确认，再不倒计时启动该启动项，该启动项返回或起不来时恢复原默认项和倒计时；其他值不改写，没有这个键时不读不写。`deploy_esp_kernel.sh --slot stable` 用模板重写 `unixnu.toml` 时保留已有的 `[boot] android` 及其启动项（`ABL_normal.efi` 仍在时）。内核与 `OPDTouchControl` 的「重启到原厂 Android」写法不变。`releases/efi/UniXNU.efi` 不含该补丁，需要自行编译，见 [docs/DUALBOOT_GUIDE.md](docs/DUALBOOT_GUIDE.md) 第六节。
 
 ---

@@ -151,6 +151,15 @@ python3 scripts/prepare_runtime_inputs.py import-from-esp --boot-img /path/to/yo
    ```
    插件从 gitlink 指向的 AdrenoMetal 提交加 `board/opd2515/adrenometal-patches/` 编出。编之前先核对 `work/UniXNU/drivers/AdrenoMetal` 的工作区：补丁没打全、或者有补丁以外的改动，都会报错停下；gitlink 指向的提交里已经包含的补丁不需要再打。插件记录的 `component` 仍是 gitlink 的提交，所以打了补丁的构建要再对一次源码摘要 `metal_source_sha256`，不一致就不复用，要重新带 `--build-plugin`。可以随时用 `python3 scripts/adrenometal_patches.py check` 单独核对。
 
+   信任的 `OPDCamera` CDHash 来自 `releases/companion/OPDCamera-kit.tar.zst`，再加上以前每次构建信任过的（记在 `runtime/opd2515-owner-trust-gpu.camera`，每行一个），所以换了套件版本后，平板上还没重装的旧 `OPDCamera` 照样能启动。平板上装的 `OPDCamera` 不在信任缓存里时，AMFI 拒绝启动它（`launchctl print gui/501/org.unixnu.opd-camera` 显示 `spawn failed`、`OS_REASON_EXEC`），整台机器没有摄像头。部署新的载荷前可以只读核对：
+   ```bash
+   # 通过 ssh 读平板上 ~/Library/OPDCamera 里那份的 CDHash，和 runtime/ 里的信任包比
+   python3 scripts/prepare_runtime_inputs.py check-camera --pad <ssh 主机名>
+   ```
+   报 `FAIL` 时，要么用套件里的 `install.sh` 把平板上的 `OPDCamera` 换成套件那份，要么带上 `--camera-cdhash <报错里的哈希>` 重跑 `build-gpu-and-trust`，这个哈希之后的构建都会保留。
+
+   退出码：`0` 在信任包里，`1` 不在，`3` 读不到相机签名（ssh 连不上、平板上没装 `OPDCamera`、`codesign` 读失败），读不到时只打印一行 `ERROR`。`switch-os` 切系统版本时把这份记录连同 owner 模块一起带过去。`deploy_esp_kernel.sh` 在写载荷前自动跑这项核对，比的是要部署的 `kernel.macho.trustcache`：带 `--pad <ssh 主机名>`（或设 `OPD_PAD_HOST`）时经 ssh 读平板，在平板上运行时读本机 `/Users/*/Library/OPDCamera` 里的那份。结果为 `1` 时停下不写，为 `3` 或没有可核对的平板时打印 `WARNING` 后照常部署。
+
 ### 第 5 步：只读自检构建输入就绪度
 
 ```bash
