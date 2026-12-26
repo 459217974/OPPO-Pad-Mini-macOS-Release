@@ -548,6 +548,24 @@ inline bool isEapSupplicantFrame(const uint8_t *eth, uint32_t len) {
            type == kEapolTypeLogoff;
 }
 
+// Whose EAPOL frames the station takes: its access point's, whose address as authenticator is the BSSID (IEEE 802.11-2020 12.7.2). Any other
+// computer in the network can send one too, and message 1 of the key handshake has no check sum: answered, it replaces the session key, and
+// the next group key from the access point fails its check. As wpa_supplicant does it (wpa_supplicant_rx_eapol), an authenticator with
+// another address is good as long as none has spoken from the BSSID in this association.
+struct EapolSource {
+    bool     bssidSpoke;
+    uint32_t foreign;    // frames not taken
+
+    void joins() { bssidSpoke = false; }
+    bool takes(const uint8_t from[6], const uint8_t bssid[6]) {
+        static const uint8_t kNone[6] = {};
+        const bool joined = memcmp(bssid, kNone, 6u) != 0;
+        if (joined && memcmp(from, bssid, 6u) == 0) bssidSpoke = true;
+        else if (!joined || bssidSpoke) { foreign++; return false; }
+        return true;
+    }
+};
+
 // Userspace EAPOL injection policy (review round 2): eapolclient may transmit
 // only the supplicant EAP exchange while an enterprise 802.1X join is in the
 // KEYS window. EAPOL-Key (type 3) is owned by this driver's RSN engine and is

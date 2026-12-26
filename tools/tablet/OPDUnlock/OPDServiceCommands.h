@@ -28,7 +28,8 @@ struct ServiceCommand {
 };
 
 // Commands open to anyone change nothing, or check a password, PIN or pattern themselves; confirm_control_center also
-// checks the signature of its caller. set_prefs only moves things around on the lock screen.
+// checks the signature of its caller. set_prefs only moves things around on the lock screen. disable_authdb and
+// remove_plugin take the PIN lock screen away: the control centre needs the macOS password for them as well.
 static constexpr ServiceCommand kServiceCommands[] = {
     {"status", kFromAnyone, false},
     {"get_display_state", kFromAnyone, false},
@@ -41,7 +42,7 @@ static constexpr ServiceCommand kServiceCommands[] = {
     {"confirm_control_center", kFromAnyone, false},
     {"install_plugin", kFromRoot | kFromControlCenter, false},
     {"remove_plugin", kFromRoot | kFromControlCenter, false},
-    {"disable_authdb", kFromTrusted, false},
+    {"disable_authdb", kFromRoot | kFromControlCenter, false},
     {"enable_authdb", kFromAnyone, true},
     {"setup_pin", kFromAnyone, true},
     {"setup_pattern", kFromAnyone, true},
@@ -65,6 +66,14 @@ inline uint8_t callerBit(PeerRole role) {
     case PeerRole::None: break;
     }
     return kFromOthers;
+}
+
+// The commands that take the PIN lock screen away: disable_authdb, and remove_plugin, which switches it off first.
+inline bool takesLockScreenAway(const std::string &cmd) { return cmd == "disable_authdb" || cmd == "remove_plugin"; }
+
+// Taking the PIN lock screen away, as switching it on, needs the password of the user from all but root.
+inline bool mayTakeLockScreenAway(PeerRole role, bool passwordOk) {
+    return role == PeerRole::Root || (role == PeerRole::ControlCenter && passwordOk);
 }
 
 // The error code for a command that is not carried out, or nullptr.
