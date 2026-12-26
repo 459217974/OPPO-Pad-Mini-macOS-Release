@@ -110,10 +110,43 @@ static void testStreamOwnersAndVolumeCurve() {
     CHECK(iceaud::gainQ24(iceaud::kVolRawMax, false) == iceaud::kUnityQ24);
 }
 
+// IO start after an idle backlog: the ring holds a full backlog, the last capture read landed just before the flush, the next
+// one lands a period late, and IO pops one period every period from then on. Returns the periods IO found short.
+static uint32_t shortPeriodsAfterStart(uint32_t blockSamples, uint32_t keep) {
+    constexpr uint32_t kPeriod = 240u;   // Opd2515AudioDevice kPeriodFrames
+    static int16_t block[3840];
+    for (uint32_t i = 0; i < blockSamples; ++i) block[i] = 7;
+    iceaud::MicRing<16384u> ring{};
+    while (ring.available() + blockSamples <= 16384u) ring.push(block, blockSamples);
+    ring.flushForStart(keep);
+    const uint32_t periodsPerBlock = blockSamples / kPeriod;
+    uint32_t shortPeriods = 0;
+    int16_t out[kPeriod];
+    for (uint32_t t = 1; t <= 4u * periodsPerBlock; ++t) {
+        if (t > 1u && (t - 1u) % periodsPerBlock == 0u) ring.push(block, blockSamples);   // reads land one period late
+        if (ring.pop(out, kPeriod) != kPeriod) ++shortPeriods;
+    }
+    return shortPeriods;
+}
+
+static void testMicStartKeepCoversOneCaptureRead() {
+    // Opd2515Stage6 kMicCapBytes = 7680: 1920 mono samples a read with both mics (downmixed), 3840 with one
+    CHECK(iceaud::micStartKeep(7680u / 2u / 2u, 240u) == 2160u);
+    CHECK(iceaud::micStartKeep(7680u / 2u / 1u, 240u) == 4080u);
+    CHECK(shortPeriodsAfterStart(1920u, iceaud::micStartKeep(1920u, 240u)) == 0u);
+    CHECK(shortPeriodsAfterStart(3840u, iceaud::micStartKeep(3840u, 240u)) == 0u);
+    // One period alone runs dry before the first read after the start lands
+    CHECK(shortPeriodsAfterStart(1920u, 240u) > 0u);
+    CHECK(shortPeriodsAfterStart(3840u, 240u) > 0u);
+    // Kept latency (45 ms dual mic, 85 ms single mic) stays under a quarter of the 341 ms idle backlog
+    CHECK(iceaud::micStartKeep(3840u, 240u) < 16384u / 4u);
+}
+
 int main() {
     testMicRingStaleBacklogFlushAndDropAccounting();
     testMicRingUint32WraparoundAndInt16MinPeak();
     testStreamOwnersAndVolumeCurve();
-    std::printf("PASS: audio_host_test (3/3 suites: MicRing stale flush + drop accounting, uint32 wrap + INT16_MIN peak, owners/volume ASan+UBSan OK)\n");
+    testMicStartKeepCoversOneCaptureRead();
+    std::printf("PASS: audio_host_test (4/4 suites: MicRing stale flush + drop accounting, uint32 wrap + INT16_MIN peak, owners/volume, start keep covers one capture read; ASan+UBSan OK)\n");
     return 0;
 }

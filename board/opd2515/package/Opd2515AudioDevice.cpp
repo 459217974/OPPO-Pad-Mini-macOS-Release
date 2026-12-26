@@ -43,6 +43,7 @@ void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count)
 void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+void opd2515_audio_set_mic_block(uint32_t samples);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -91,6 +92,7 @@ AudioSinkFn volatile gDpAudioSink = nullptr;
 
 // Lock-free SPSC ring feeding captured WCD9378 mono 16-bit samples into built-in "Mic" IOAudio2Device
 iceaud::MicRing<kMicRingCap> gMicRing;
+volatile uint32_t gMicBlock = 0;   // mono samples one capture read pushes (Stage6 sets it as the capture starts)
 volatile uint64_t gMicPeriods = 0;
 
 volatile int      gStage      = 0;
@@ -465,9 +467,9 @@ IOReturn Opd2515AudioDevice::startIO() {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
         if (isInput) {
-            // Discard stale background-captured samples accumulated while idle, keeping one period
-            // (~5 ms) so the first HAL read gets fresh audio instead of 341 ms old backlog.
-            (void)gMicRing.flushForStart(kPeriodFrames);
+            // Discard the backlog captured while idle (up to 341 ms) so the first HAL read gets fresh audio, keeping one
+            // capture read plus one period: the reads arrive 40 ms (dual mic) or 80 ms (single mic) apart.
+            (void)gMicRing.flushForStart(iceaud::micStartKeep(__atomic_load_n(&gMicBlock, __ATOMIC_ACQUIRE), kPeriodFrames));
         }
         EngineStatus *s = status();
         startTime = mach_absolute_time();
@@ -949,6 +951,10 @@ extern "C" int opd2515_audio_dp_is_running(void) {
 
 extern "C" void opd2515_audio_push_mic(const int16_t *samples, uint32_t count) {
     (void)gMicRing.push(samples, count);
+}
+
+extern "C" void opd2515_audio_set_mic_block(uint32_t samples) {
+    __atomic_store_n(&gMicBlock, samples, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,

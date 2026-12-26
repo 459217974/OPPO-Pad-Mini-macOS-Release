@@ -240,6 +240,13 @@ struct MicRing {
 		return w - r;
 	}
 };
+
+// What flushForStart keeps when IO starts: the capture arrives a whole read at a time (blockSamples mono samples, every
+// blockSamples / 48 ms), while IO takes periodFrames every period. One block plus one period lasts until the next read
+// lands even when it lands a period late.
+constexpr uint32_t micStartKeep(uint32_t blockSamples, uint32_t periodFrames) {
+	return blockSamples + periodFrames;
+}
 }  // namespace iceaud
 
 #endif /* ICELAND_AUDIO_VOLUME_H */
