@@ -641,6 +641,24 @@ static void testDpAndHttCodecs() {
     wbm[2] = 0u; // TQM source, FRAME_ACKED(0), hw_cc_done=0
     TxCompInfo comp = decodeWbmTxComp(wbm);
     assert(!comp.hwCcDone && comp.swCookie == 0x123u && comp.releaseReason == 0u);
+    assert(comp.sends == 0u && !comp.rateKnown);
+    {
+        TxFormatMeter m;
+        wbm[2] = 2u << 13;              // TQM, not acknowledged
+        wbm[3] = 0x03000005u;           // sent three times; the low part is a status number
+        wbm[5] = 1u | 3u << 4;          // 11ac, 20 MHz, MCS 0
+        comp = decodeWbmTxComp(wbm);
+        assert(comp.releaseReason == 2u && comp.sends == 3u && comp.rateKnown && comp.phy == 3u && comp.bw == 0u && comp.mcs == 0u);
+        m.note(comp);
+        wbm[2] = 0u;
+        wbm[5] = 1u | 2u << 1 | 3u << 4 | 9u << 12; // 80 MHz, MCS 9
+        comp = decodeWbmTxComp(wbm);
+        m.note(comp);
+        comp.bufSource = 3u; // the firmware's reports carry no rate
+        m.note(comp);
+        assert(m.reason[0][0] == 1u && m.reason[0][2] == 1u && m.reason[1][0] == 1u && m.sends == 6u && m.rated == 2u && m.lowest == 1u);
+        assert(m.bw[0] == 1u && m.bw[2] == 1u && m.phy[3] == 2u && m.mcs[0] == 1u && m.mcs[9] == 1u);
+    }
 
     // 4. RXDMA_BUF -> REO_DEST -> rx_pkt_tlvs (120B + l3_header_padding=2!)
     uint32_t rxd[2] = {};
@@ -1510,6 +1528,27 @@ static void testWpa3SaePmfAndHe160() {
                                 true, true, true, false, false, true, false, sec.heOps, &he2gCap) > 0u);
     assert(opd2515_wmi::rdLe32(pa5gHe20 + 0x3cu) == kWmiPhyMode11axHe20);
 
+    // The HE width bits (B1..B7) of an association that asks for 20 MHz only; everything else stays.
+    {
+        static uint8_t full[512], narrow[512];
+        const uint32_t n = buildWmiPeerAssocCmd(full, sizeof(full), 0u, apMac, 4u, 0x0431u, true, true, true, false, false, true, false,
+                                                sec.heOps, &he2gCap);
+        assert(buildWmiPeerAssocCmd(narrow, sizeof(narrow), 0u, apMac, 4u, 0x0431u, true, true, true, false, false, true, false,
+                                    sec.heOps, &he2gCap, kWmiAuthWpa2Psk, true) == n);
+        assert((opd2515_wmi::rdLe32(narrow + 0x84u) & 0xfeu) == 0u);
+        for (uint32_t i = 0u; i < n; ++i) assert(i == 0x84u || full[i] == narrow[i]);
+        uint8_t a[256] = {}, b[256] = {};
+        const uint32_t len = buildAssocReqFrame(a, sizeof(a), staMac, apMac, ssid, 12u, true, true, 5u, kRsnCipherCcmp, false, kRsnAkmSae,
+                                                true, true, true, false);
+        assert(len > 100u && buildAssocReqFrame(b, sizeof(b), staMac, apMac, ssid, 12u, true, true, 5u, kRsnCipherCcmp, false, kRsnAkmSae,
+                                                true, true, true, false, false, 0x02u, 0xffffu, true) == len);
+        uint32_t differ = 0u, at = 0u;
+        for (uint32_t i = 0u; i < len; ++i) {
+            if (a[i] != b[i]) { ++differ; at = i; }
+        }
+        assert(differ == 1u && a[at] == 0x04u && b[at] == 0u && a[at - 9u] == 255u && a[at - 7u] == 35u);
+    }
+
     // WMI_PEER_ASSOC HE160 + PMF (matching stock seq=861 fixed offsets +0x7c..+0x94 & 2 x TLV 0x0285)
     uint8_t pa160[512] = {};
     PeerHeCap parsedHe = { sec.heMacCap0, sec.heMacCap1, { sec.hePhyCap[0], sec.hePhyCap[1], sec.hePhyCap[2] } };
@@ -1807,6 +1846,16 @@ static void testWifiDiagAndVrmAgg() {
         assert(!awdlSelectDataTxOffchan(0u, false)); // auto + same-ch -> TCL RAW
         assert(awdlSelectDataTxOffchan(1u, false));  // force OFFCHAN
         assert(!awdlSelectDataTxOffchan(2u, true));  // force TCL
+        // In mode 4 the devices that cannot use the ring get WMI_OFFCHAN_DATA_TX, as in mode 0. The others keep one path for all.
+        for (uint32_t mode = 0u; mode <= kAwdlTxModeDirect; ++mode) {
+            for (const bool cross : { false, true }) {
+                const AwdlWorkerPaths w = awdlWorkerPaths(mode, cross);
+                const bool offchan = mode == 1u || (mode != 2u && cross);
+                assert(w.queueOffchan == offchan && w.direct == (mode == kAwdlTxModeDirect && cross));
+                assert(w.deferOffchan == (offchan && !w.direct));
+                assert(w.ringInUse == (!offchan || (cross && mode >= kAwdlTxModeRing) || mode == kAwdlTxModeRing));
+            }
+        }
         // Only automatic mode queues, only unicast, and on the same channel only behind frames that still wait.
         assert(awdlSelectDataTxPath(0u, true, false, false) == AwdlTxPath::kQueue);
         assert(awdlSelectDataTxPath(0u, false, false, true) == AwdlTxPath::kQueue);
@@ -1823,6 +1872,27 @@ static void testWifiDiagAndVrmAgg() {
             const bool cross = (k & 1u) != 0u, group = (k & 2u) != 0u, waiting = (k & 4u) != 0u;
             assert(awdlSelectDataTxPath(kAwdlTxModeRing, cross, group, waiting) == awdlSelectDataTxPath(0u, cross, group, waiting));
         }
+    }
+    // Mode 4: across channels the ring carries unicast for a device with a usable peer and many slots.
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        const AwdlRingDev dev = { (k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u };
+        const bool queued = (k & 8u) != 0u;
+        // Frames that wait for the ring keep the later ones behind them; those in AwdlUniQueue do not end its use.
+        assert(awdlSelectDataTxPath(kAwdlTxModeDirect, true, false, queued, dev) ==
+               ((dev.peer && dev.dense) || dev.deferred ? AwdlTxPath::kRing : AwdlTxPath::kQueue));
+        for (uint32_t m = 1u; m < 4u; ++m) {
+            // Group frames, and everything on a shared channel, as in mode 0. The other modes do not look at the device.
+            const bool cross = m == 1u, group = m != 2u;
+            assert(awdlSelectDataTxPath(kAwdlTxModeDirect, cross, group, queued, dev) == awdlSelectDataTxPath(0u, cross, group, queued));
+            assert(awdlSelectDataTxPath(m, true, false, queued, dev) == awdlSelectDataTxPath(m, true, false, queued));
+        }
+    }
+    // WMI_VDEV_PARAM_CHWIDTH_WITH_NOTIFY for en0
+    {
+        uint8_t cmd[16] = {};
+        assert(buildWmiVdevSetParamCmd(cmd, 0u, kVdevParamWidthNotify, chWidthCode(160u)) == 16u);
+        assert(rdLe32(cmd + 4u) == 0u && rdLe32(cmd + 8u) == 0xbau && rdLe32(cmd + 12u) == 3u);
+        assert(chWidthCode(20u) == 0u && chWidthCode(40u) == 1u && chWidthCode(80u) == 2u);
     }
     // When a MIF goes out
     {
@@ -2667,9 +2737,16 @@ static void testStaTraffic() {
     s.take(s.find(), false);
     s.take(s.find(true), true, true);
     s.take(s.find(), false);
-    assert(s.staBusy() == 2u && s.awdlBusy() == 2u);
+    assert(s.staBusy() == 2u && s.awdlBusy() == 2u && s.ours == 2u);
     s.release(0u);
-    assert(s.staBusy() == 1u);
+    assert(s.staBusy() == 1u && s.ours == 2u);
+    s.take(s.find(), true);
+    assert(s.ours == 3u && s.awdlBusy() == 3u);
+    s.release(1u); // the two slots of the A-MSDU
+    s.release(1u); // a second report for it
+    assert(s.ours == 1u && s.awdlBusy() == 1u);
+    s.reset();
+    assert(s.ours == 0u && s.awdlBusy() == 0u);
 }
 
 static void testQuietWatch() {

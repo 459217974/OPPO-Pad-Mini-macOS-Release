@@ -1021,6 +1021,10 @@ void test_shared_channel_devices() {
     assert(l.take(999u, never, &late) == -1 && l.take(1000u + AwdlDeferList::kWaitMs - 1u, never, &late) == -1);
     assert(l.take(1000u + AwdlDeferList::kWaitMs, never, &late) == first && late);
     assert(l.take(1000u + AwdlDeferList::kWaitMs, never, &late) == -1 && l.take(1650u, ready, &late) == second && !late);
+    // `txmode 4` waits for a whole channel sequence.
+    assert(l.add(kPhaseA, 1000u) >= 0 && l.take(1000u + AwdlDeferList::kSequenceMs - 1u, never, &late, AwdlDeferList::kSequenceMs) == -1);
+    assert(l.take(1000u + AwdlDeferList::kSequenceMs, never, &late, AwdlDeferList::kSequenceMs) >= 0 && late && l.count == 0u);
+    static_assert(AwdlDeferList::kSequenceMs * 1000u > 16u * kAwdlSlotUs, "longer than the sequence");
     // The time wraps at 32 bits.
     assert(l.add(kPhaseA, 0xfffffff0ULL) >= 0 && l.take(0x100000100ULL, never, &late) == -1);
     assert(l.take(0xfffffff0ULL + AwdlDeferList::kWaitMs, never, &late) >= 0 && late && l.count == 0u);
@@ -2702,6 +2706,303 @@ void test_vdev_flag() {
     assert(f.due());
 }
 
+// `txmode 4` needs the value 1; what the console asked for counts again without it.
+void test_vdev_flag_needed() {
+    AwdlVdevFlag f{};
+    f.need = true;
+    assert(f.due() && f.value() == 1u);
+    f.told = f.value();
+    assert(!f.due());
+    f.want = 1u;
+    assert(!f.due());
+    f.restarted();
+    assert(f.due());
+    f.told = f.value();
+    f.want = 0u;
+    f.need = false;
+    assert(f.due() && f.value() == 0u);
+}
+
+// A device that acknowledges nothing for long enough while it is heard loses its firmware peer, and only then.
+void test_rate_control_reset() {
+    const uint8_t a[6] = { 2u, 0u, 0u, 0u, 0u, 1u }, group[6] = { 0x33u, 0x33u, 0u, 0u, 0u, 1u };
+    AwdlTclPeerFailTracker t{};
+    AwdlTclPeerFailCand c[8];
+    // Eight failures in one burst are the loss of one A-MPDU.
+    for (uint32_t i = 0u; i < 8u; ++i) t.recordResult(a, false, 1000u + i);
+    assert(t.copyCandidates(1010u, c, 8u) == 0u);
+    // The span counts from the third one, at 1002.
+    t.recordResult(a, false, 1251u);
+    assert(t.copyCandidates(1251u, c, 8u) == 0u);
+    t.recordResult(a, false, 1252u);
+    assert(t.copyCandidates(1252u, c, 8u) == 1u && c[0].consecR2 == 10u && c[0].firstR2Ms == 1002u);
+    assert(t.copyCandidates(1252u, c, 0u) == 0u);
+    assert(awdlShouldResetPeerRateCtrl(c[0], 1252u, 1200u, false, 0u));
+    assert(!awdlShouldResetPeerRateCtrl(c[0], 1252u, 1200u, true, 0u));  // sparse
+    assert(!awdlShouldResetPeerRateCtrl(c[0], 1252u, 0u, false, 0u));    // never heard
+    assert(!awdlShouldResetPeerRateCtrl(c[0], 5000u, 1200u, false, 0u)); // not heard for more than 3 s
+    assert(!awdlShouldResetPeerRateCtrl(c[0], 1252u, 1200u, false, 1000u) && awdlShouldResetPeerRateCtrl(c[0], 3000u, 2900u, false, 1000u));
+    assert(t.copyCandidates(1252u + kAwdlRcResetMaxGapMs + 1u, c, 8u) == 0u);
+    // One acknowledgement ends the row, and so does a long pause.
+    t.recordResult(a, true, 1253u);
+    assert(t.copyCandidates(1253u, c, 8u) == 0u);
+    for (uint32_t i = 0u; i < 7u; ++i) t.recordResult(a, false, 2000u + 100u * i);
+    assert(t.copyCandidates(2600u, c, 8u) == 0u);
+    t.recordResult(a, false, 2600u + kAwdlRcResetMaxGapMs + 1u);
+    assert(t.copyCandidates(2600u + kAwdlRcResetMaxGapMs + 1u, c, 8u) == 0u);
+    // A segment that TCP sends again after 1, 2 and 4 s keeps its row.
+    t.resetAll();
+    uint64_t ms = 1000u;
+    for (uint32_t i = 0u; i < 8u; ++i) { t.recordResult(a, false, ms); ms += i % 3u == 0u ? 1000u : i % 3u == 1u ? 2000u : 4000u; }
+    assert(t.copyCandidates(ms - 2000u, c, 8u) == 1u);
+    // Group frames do not count, and a ninth device takes the entry that failed longest ago.
+    t.resetAll();
+    for (uint32_t i = 0u; i < 20u; ++i) t.recordResult(group, false, 1000u + 100u * i);
+    assert(t.copyCandidates(2900u, c, 8u) == 0u);
+    uint8_t m[6] = { 2u, 0u, 0u, 0u, 0u, 0u };
+    for (uint8_t k = 1u; k <= 9u; ++k) {
+        m[5] = k;
+        for (uint32_t i = 0u; i < 8u; ++i) t.recordResult(m, false, 1000u + k + 60u * i);
+    }
+    assert(t.copyCandidates(1500u, c, 8u) == 8u);
+    for (const auto &e : c) assert(e.mac[5] != 1u);
+    m[5] = 9u;
+    t.clearPeer(m);
+    assert(t.copyCandidates(1500u, c, 8u) == 7u);
+}
+
+void test_path_tally() {
+    AwdlPathTally t{};
+    uint8_t m[6] = { 2u, 0u, 0u, 0u, 0u, 0u };
+    t.done(m, 0u);
+    assert(!t.find(m));
+    for (uint8_t k = 0u; k < 9u; ++k) { m[5] = k; t.sent(m, 100u + k); }
+    m[5] = 0u;
+    assert(!t.find(m)); // the ninth device took its place
+    m[5] = 8u;
+    t.sent(m, 200u);
+    t.done(m, 0u);
+    t.done(m, 2u);
+    t.done(m, 9u);
+    const auto *d = t.find(m);
+    assert(d && d->frames == 2u && d->done[0] == 1u && d->done[2] == 1u && d->done[7] == 1u);
+    const uint8_t group[6] = { 0x33u, 0x33u, 0u, 0u, 0u, 1u };
+    t.sent(group, 300u);
+    assert(!t.find(group));
+    t.clear();
+    assert(!t.find(m));
+}
+
+// Every frame for a device without a firmware peer asks for one, and a failed try is not repeated at once.
+void test_hw_peer_wanted() {
+    AwdlHwSlot slots[3] = {};
+    AwdlPeerEntry p{};
+    p.inUse = true;
+    p.mac[5] = 1u;
+    assert(!awdlHwWanted(slots, 3u, nullptr, 1000u) && awdlHwWanted(slots, 3u, &p, 1000u));
+    p.hwRetryMs = 1000u + kAwdlHwRetryMs;
+    assert(!awdlHwWanted(slots, 3u, &p, 1000u) && !awdlHwWanted(slots, 3u, &p, p.hwRetryMs - 1u) && awdlHwWanted(slots, 3u, &p, p.hwRetryMs));
+    p.hwRetryMs = 0u;
+    memcpy(slots[1].mac, p.mac, 6u);
+    assert(awdlHwWanted(slots, 3u, &p, 1000u)); // a free slot
+    for (auto state : { kAwdlHwLive, kAwdlHwStuck }) {
+        slots[1].state = state;
+        assert(!awdlHwWanted(slots, 3u, &p, 1000u));
+    }
+}
+
+// en0 goes to 20 MHz and back. The driver calls step() in each round of its worker and reports what became of the command.
+void test_en0_narrow() {
+    struct Sim {
+        AwdlNarrow n{};
+        AwdlNarrow::In in{};
+        bool sends = true;
+        uint32_t apMhz = 160u, commands = 0u, fps = 0u;
+        bool follows = true;
+        Sim() { in.nowMs = 10000u; in.up = in.free = in.apart = true; in.joinMhz = 160u; in.link = 1u; }
+        void run(uint32_t ms) {
+            for (uint32_t t = 0u; t < ms; t += 10u) {
+                in.nowMs += 10u;
+                if (in.nowMs % 1000u < fps) in.frames += 10u;
+                in.rxAll += 1u;
+                in.rxWide += apMhz > 20u ? 1u : 0u;
+                if (const uint32_t mhz = n.step(in)) {
+                    ++commands;
+                    n.sent(mhz, sends, in);
+                    if (sends && (follows || mhz != 20u)) apMhz = mhz;
+                }
+            }
+        }
+    };
+    { // off: nothing is sent
+        Sim s;
+        s.fps = 1000u;
+        s.run(10000u);
+        assert(s.commands == 0u && !s.n.narrow);
+    }
+    { // on: at once, without traffic and without awdl0; off: back to the width of the association
+        Sim s;
+        s.in.apart = false;
+        s.run(100u);
+        s.n.set(AwdlNarrow::kOn);
+        s.run(20u);
+        assert(s.commands == 1u && s.n.narrow && s.apMhz == 20u);
+        s.run(3000u);
+        assert(s.commands == 1u && s.n.answer == AwdlNarrow::kFollowed);
+        s.n.set(AwdlNarrow::kOff);
+        s.run(20u);
+        assert(s.commands == 2u && !s.n.narrow && s.apMhz == 160u && s.n.narrowed == 1u && s.n.restored == 1u);
+        // A new association has its full width, and the choice still holds.
+        s.n.set(AwdlNarrow::kOn);
+        s.run(20u);
+        assert(s.n.narrow);
+        s.in.up = false;
+        s.run(20u);
+        assert(!s.n.narrow && s.commands == 3u);
+        s.in.up = true;
+        s.in.link = 2u;
+        s.in.joinMhz = 80u;
+        s.run(20u);
+        assert(s.n.narrow && s.commands == 4u);
+        s.in.link = 3u; // without a round in between
+        s.run(10u);
+        assert(s.n.narrow && s.commands == 5u);
+        s.n.set(AwdlNarrow::kOff);
+        s.run(10u);
+        assert(s.apMhz == 80u);
+    }
+    { // on, but nothing can be done: associated with 20 MHz, or a scan runs
+        Sim s;
+        s.n.set(AwdlNarrow::kOn);
+        s.in.joinMhz = 20u;
+        s.run(1000u);
+        assert(s.commands == 0u);
+        s.in.joinMhz = 160u;
+        s.in.free = false;
+        s.run(1000u);
+        assert(s.commands == 0u);
+        s.in.free = true;
+        s.run(10u);
+        assert(s.commands == 1u);
+    }
+    { // auto: with a transfer, until about three seconds after it
+        Sim s;
+        s.n.set(AwdlNarrow::kAuto);
+        s.fps = 50u; // 50 frames a second: discovery
+        s.run(5000u);
+        assert(s.commands == 0u);
+        s.fps = 1000u;
+        s.run(2200u);
+        assert(s.commands == 1u && s.n.narrow && s.n.transfer);
+        s.run(20000u);
+        assert(s.commands == 1u && s.n.answer == AwdlNarrow::kFollowed);
+        s.fps = 0u;
+        s.run(2000u); // a pause between two files
+        assert(s.n.narrow);
+        s.run(3000u);
+        assert(s.commands == 2u && !s.n.narrow && !s.n.transfer && s.apMhz == 160u);
+        // The channels become the same, or awdl0 stops, during a transfer.
+        s.fps = 1000u;
+        s.run(3000u);
+        assert(s.n.narrow);
+        s.in.apart = false;
+        s.run(10u);
+        assert(!s.n.narrow && s.commands == 4u);
+    }
+    { // The AP keeps its width: back again, and auto does not try a second time on this association.
+        Sim s;
+        s.follows = false;
+        s.n.set(AwdlNarrow::kAuto);
+        s.fps = 1000u;
+        s.run(10000u);
+        assert(s.commands == 2u && !s.n.narrow && s.n.ignored == 1u);
+        s.in.link = 2u;
+        s.run(10000u);
+        assert(s.commands == 4u && s.n.ignored == 2u);
+        s.n.set(AwdlNarrow::kOn); // the user's choice stays
+        s.run(5000u);
+        assert(s.commands == 5u && s.n.narrow && s.n.answer == AwdlNarrow::kIgnored);
+    }
+    { // Nothing comes back on en0 at 20 MHz: auto gives up, also when the AP seemed to follow before.
+        for (const bool judged : { false, true }) {
+            Sim s;
+            s.n.set(AwdlNarrow::kAuto);
+            s.in.quiet = 3u; // earlier ones do not count
+            s.fps = 1000u;
+            s.run(judged ? 5000u : 2200u);
+            assert(s.n.narrow && s.commands == 1u && s.n.answer == (judged ? AwdlNarrow::kFollowed : AwdlNarrow::kUnknown));
+            s.in.quiet = 4u;
+            s.run(10u);
+            assert(!s.n.narrow && s.commands == 2u && s.n.ignored == 1u);
+            s.run(10000u);
+            assert(s.commands == 2u);
+        }
+        Sim s;
+        s.n.set(AwdlNarrow::kOn);
+        s.run(10u);
+        s.in.quiet = 1u;
+        s.run(5000u);
+        assert(s.n.narrow && s.commands == 1u && s.n.answer == AwdlNarrow::kSilent);
+    }
+    { // The connection ends at 20 MHz: the next one gets its full width once, as soon as a command can go out.
+        Sim s;
+        s.n.set(AwdlNarrow::kAuto);
+        s.fps = 1000u;
+        s.run(3000u);
+        assert(s.n.narrow && s.commands == 1u);
+        s.fps = 0u;
+        s.in.up = false;
+        s.run(500u);
+        assert(!s.n.narrow && s.n.owed && s.commands == 1u);
+        s.in.link = 2u;
+        s.in.up = true;
+        s.in.joinMhz = 20u; // nothing to give back on a 20 MHz connection
+        s.run(500u);
+        assert(s.commands == 1u && s.n.owed);
+        s.in.link = 3u;
+        s.in.joinMhz = 80u;
+        s.in.free = false;
+        s.run(500u);
+        assert(s.commands == 1u);
+        s.in.free = true;
+        s.run(5000u);
+        assert(s.commands == 2u && s.apMhz == 80u && !s.n.owed && !s.n.narrow && s.n.restored == 1u);
+        s.in.link = 4u;
+        s.run(5000u);
+        assert(s.commands == 2u);
+    }
+    { // The command does not go out: three tries, one second apart. Going back is tried until it works.
+        Sim s;
+        s.sends = false;
+        s.n.set(AwdlNarrow::kOn);
+        s.run(990u);
+        assert(s.commands == 1u && !s.n.narrow);
+        s.run(9000u);
+        assert(s.commands == 3u && s.n.failed == 3u);
+        s.sends = true;
+        s.n.set(AwdlNarrow::kOn);
+        s.run(10u);
+        assert(s.n.narrow);
+        s.sends = false;
+        s.n.set(AwdlNarrow::kOff);
+        s.run(6000u);
+        assert(s.n.narrow && s.commands >= 9u);
+        s.sends = true;
+        s.run(1000u);
+        assert(!s.n.narrow);
+    }
+    { // `tune clear` starts the counters again
+        Sim s;
+        s.n.set(AwdlNarrow::kAuto);
+        s.fps = 1000u;
+        s.run(2500u);
+        assert(s.n.narrow);
+        s.in.frames = s.in.rxAll = s.in.rxWide = 0u;
+        s.run(5000u);
+        assert(s.n.narrow && s.commands == 1u && s.n.answer == AwdlNarrow::kFollowed);
+    }
+}
+
 // The TX slots, the reports and the queue together, as the driver uses them.
 struct SlotDriver {
     opd2515_dp::TxSlots<16u> slots = {};
@@ -3610,6 +3911,11 @@ int main() {
     test_dead_device();
     test_restarts();
     test_vdev_flag();
+    test_vdev_flag_needed();
+    test_rate_control_reset();
+    test_path_tally();
+    test_hw_peer_wanted();
+    test_en0_narrow();
     test_ring_driver();
     test_fast_amsdu();
     test_fast_transfer();

@@ -405,6 +405,12 @@ struct TxCompInfo {
     uint8_t  bufSource;
     uint8_t  releaseReason;
     bool     hwCcDone;
+    uint8_t  sends;     // times the frame was sent, HAL_WBM_COMPL_TX_INFO1_TRANSMIT_COUNT of the public ath12k driver
+    // How it was sent last, struct hal_tx_rate_stats there; only with rateKnown
+    bool     rateKnown;
+    uint8_t  bw;        // as in RxPktTlvInfo, like the next two
+    uint8_t  phy;
+    uint8_t  mcs;
 };
 
 // TxCompInfo::bufSource and, with it, releaseReason: enum hal_wbm_rel_src_module and hal_wbm_tqm_rel_reason of the public
@@ -419,8 +425,34 @@ inline TxCompInfo decodeWbmTxComp(const uint32_t desc[8]) {
     info.bufSource     = static_cast<uint8_t>(desc[2] & 0x7u);
     info.releaseReason = static_cast<uint8_t>((desc[2] >> 13) & 0xfu);
     info.swCookie      = (desc[1] >> 12) & 0xfffffu;
+    info.sends         = static_cast<uint8_t>((desc[3] >> 24) & 0x7fu);
+    info.rateKnown     = (desc[5] & 1u) != 0u;
+    info.bw            = static_cast<uint8_t>((desc[5] >> 1) & 0x7u);
+    info.phy           = static_cast<uint8_t>((desc[5] >> 4) & 0xfu);
+    info.mcs           = static_cast<uint8_t>((desc[5] >> 12) & 0xfu);
     return info;
 }
+
+// How the frames of the TCL ring for awdl0 ended, for `awdl status`.
+struct TxFormatMeter {
+    uint32_t reason[2][16] = {}; // reports by reason: from the hardware (TQM), and from the firmware or another source
+    uint32_t sends = 0u, rated = 0u; // times the hardware frames were sent, all together; reports with a rate
+    uint32_t bw[8] = {}, phy[8] = {}, mcs[16] = {};
+    uint32_t lowest = 0u;        // 802.11ac, 20 MHz, MCS 0: where the rate control gets stuck, see AwdlTclPeerFailTracker
+
+    void note(const TxCompInfo &c) {
+        const bool hw = c.bufSource == kTxReleaseTqm;
+        reason[hw ? 0 : 1][c.releaseReason & 15u]++;
+        if (!hw) return;
+        sends += c.sends;
+        if (!c.rateKnown) return;
+        rated++;
+        bw[c.bw & 7u]++;
+        phy[c.phy & 7u]++;
+        mcs[c.mcs & 15u]++;
+        lowest += c.phy == 3u && c.bw == 0u && c.mcs == 0u ? 1u : 0u;
+    }
+};
 
 // RXDMA_BUF (2 words / 8B) verified from hal_rxdma_buff_addr_info_set_be @ 0x422724
 inline void encodeRxdmaBufDesc(uint32_t desc[2], uint64_t bufIova, uint32_t swCookie) {
@@ -755,6 +787,7 @@ struct TxSlots {
     uint32_t next = 0u;
     uint32_t seq = 0u;          // goes on after reset(), so that an id from before it matches nothing
     uint32_t held = 0u;         // slots with a reportId
+    uint32_t ours = 0u;         // slots of awdl0
 
     struct Done {
         bool     awdl = false;
@@ -779,6 +812,7 @@ struct TxSlots {
         awdl[s] = isAwdl;
         pair[s] = two;
         if (two) busy[s + 1u] = awdl[s + 1u] = true;
+        ours += isAwdl ? (two ? 2u : 1u) : 0u;
         reportId[s] = reported ? 0x80000000u | (++seq & 0x1fffffu) << 10 | s : 0u;
         held += reported ? 1u : 0u;
         return reportId[s];
@@ -790,6 +824,7 @@ struct TxSlots {
         const Done d{ awdl[s], reportId[s] };
         if (pair[s]) busy[s + 1u] = awdl[s + 1u] = false;
         if (reportId[s] != 0u) held--;
+        ours -= awdl[s] ? (pair[s] ? 2u : 1u) : 0u;
         busy[s] = awdl[s] = pair[s] = false;
         reportId[s] = 0u;
         return d;
@@ -800,7 +835,7 @@ struct TxSlots {
         memset(awdl, 0, sizeof(awdl));
         memset(pair, 0, sizeof(pair));
         memset(reportId, 0, sizeof(reportId));
-        held = 0u;
+        held = ours = 0u;
     }
 
     // Station frames whose completion has not come back.

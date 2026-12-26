@@ -691,7 +691,8 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
                                    bool he = false, bool he160 = false,
                                    bool appleHsIe = false,
                                    uint8_t appleHsFlags = 0x02u,
-                                   uint16_t rsnCapOverride = 0xffffu) {
+                                   uint16_t rsnCapOverride = 0xffffu,
+                                   bool only20 = false) { // the HE capabilities name no width above 20 MHz
     if (cap < 224u || ssidLen > 32u) return 0u;
     const bool useVht80 = vht80 && is5Ghz;
     const bool useHe160 = he && he160 && is5Ghz;
@@ -770,7 +771,7 @@ inline uint32_t buildAssocReqFrame(uint8_t *out, uint32_t cap,
         //   byte 2: B17 (0x02) = NDP with 4x HE-LTF + 3.2 us GI
         //   byte 4: B32 (0x01) = SU Beamformee
         uint8_t hePhy[11] = {
-            static_cast<uint8_t>(useHe160 ? 0x0cu : (is5Ghz ? 0x04u : 0x02u)),
+            static_cast<uint8_t>(useHe160 ? 0x0cu : only20 ? 0u : (is5Ghz ? 0x04u : 0x02u)),
             0x60u,
             0x02u,
             0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
