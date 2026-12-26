@@ -8,6 +8,8 @@
    the tree with every patch applied is accepted; source_digest() hashes what UniXNU's plugin build hashes;
    split_by_path() and unexpected_paths() tell a patch that is partly in the tree and changes no patch makes.
 3. With work/UniXNU checked out: the patches apply to its drivers/AdrenoMetal, or are already applied there.
+4. 0002: TextureUsage.h and tools/test-texture-usage.mm, as the patch adds them, compile on a macOS host and the texture usage the
+   frontend reports matches Apple's Metal driver for the same descriptors (MTLTextureUsageUnknown reports 0x17).
 """
 from __future__ import annotations
 
@@ -67,12 +69,22 @@ class TestPatchFiles(unittest.TestCase):
 
     @unittest.skipUnless((ADRENOMETAL / ".git").exists() and shutil.which("git"), "work/UniXNU not checked out")
     def test_patches_apply_to_the_local_checkout(self) -> None:
-        for patch in self.mod.patches():
-            forward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--check", str(patch)], capture_output=True)
-            backward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--reverse", "--check", str(patch)],
-                                      capture_output=True)
-            self.assertTrue(forward.returncode == 0 or backward.returncode == 0, f"{patch.name} neither applies nor is applied")
-
+        # The series is taken as a whole, in order: a later patch may change lines an earlier one added.
+        # A patched checkout must be HEAD plus the series; a clean one must take the series in order.
+        if self.mod.changed_paths(ADRENOMETAL):
+            self.mod.check_tree(ADRENOMETAL)
+            return
+        with tempfile.TemporaryDirectory(prefix="adrenometal-series-") as td:
+            tree = Path(td) / "tree"
+            subprocess.run(["git", "-C", str(ADRENOMETAL), "worktree", "add", "--detach", str(tree), "HEAD"],
+                           capture_output=True, check=True)
+            try:
+                for patch in self.mod.patches():
+                    res = subprocess.run(["git", "-C", str(tree), "apply", str(patch)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"{patch.name}: {res.stderr}")
+            finally:
+                subprocess.run(["git", "-C", str(ADRENOMETAL), "worktree", "remove", "--force", str(tree)],
+                               capture_output=True, check=False)
 
 @unittest.skipUnless(shutil.which("git"), "git missing")
 class TestCheckTree(unittest.TestCase):
@@ -190,6 +202,66 @@ class TestCheckTree(unittest.TestCase):
         self.assertEqual(self.mod.source_digest(self.repo), before)
         git(self.repo, "apply", "--reverse", str(self.patch_dir / "0002-second.patch"))
         self.assertNotEqual(self.mod.source_digest(self.repo), before)
+
+
+TEXTURE_USAGE_PATCH = ROOT / "board/opd2515/adrenometal-patches/0002-frontend-unknown-texture-usage.patch"
+
+
+def added_files(patch: Path) -> dict[str, str]:
+    """The content of every file a patch creates, from its `new file mode` diffs (a created file's hunk is all `+` lines)."""
+    files: dict[str, str] = {}
+    current: list[str] | None = None
+    for line in patch.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^diff --git a/(\S+) b/(\S+)$", line)
+        if match:
+            current = None
+            name = match.group(2)
+            continue
+        if line.startswith("new file mode"):
+            current = files.setdefault(name, [])  # type: ignore[assignment]
+            continue
+        if current is None:
+            continue
+        if line.startswith("-- ") and line.strip() == "--":
+            current = None
+        elif line.startswith("+") and not line.startswith("+++"):
+            current.append(line[1:])
+        elif line.startswith("@@") or line.startswith("---") or line.startswith("+++") or line.startswith("index "):
+            continue
+        else:
+            current = None
+    return {name: "\n".join(lines) + "\n" for name, lines in files.items()}
+
+
+class TestTextureUsagePatch(unittest.TestCase):
+    def test_getter_reports_through_texture_usage(self) -> None:
+        text = TEXTURE_USAGE_PATCH.read_text(encoding="utf-8")
+        self.assertIn("-- (MTLTextureUsage)usage {return (MTLTextureUsage)_descriptor.usage;}", text)
+        self.assertIn("+- (MTLTextureUsage)usage {return textureusage::reported(_descriptor.usage);}", text)
+        self.assertIn("+- (MTLTextureUsage)requestedUsage {return (MTLTextureUsage)_descriptor.usage;}", text)
+        self.assertEqual(set(added_files(TEXTURE_USAGE_PATCH)), {"TextureUsage.h", "tools/test-texture-usage.mm"})
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang++"), "needs a macOS host with clang++")
+    def test_reported_usage_matches_apple_metal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="texture-usage-") as td:
+            tree = Path(td)
+            for name, content in added_files(TEXTURE_USAGE_PATCH).items():
+                (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                (tree / name).write_text(content, encoding="utf-8")
+            sysroot: list[str] = []
+            if shutil.which("xcrun"):
+                sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=False)
+                if sdk.returncode == 0 and sdk.stdout.strip():
+                    sysroot = ["-isysroot", sdk.stdout.strip()]
+            exe = tree / "texture_usage_test"
+            build = subprocess.run([shutil.which("clang++") or "clang++", *sysroot, "-std=c++17", "-fobjc-arc", "-Wall", "-Wextra",
+                                    "-Werror", "-framework", "Foundation", "-framework", "Metal",
+                                    str(tree / "tools/test-texture-usage.mm"), "-o", str(exe)],
+                                   capture_output=True, text=True, check=False)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("PASS texture usage", run.stdout)
 
 
 if __name__ == "__main__":

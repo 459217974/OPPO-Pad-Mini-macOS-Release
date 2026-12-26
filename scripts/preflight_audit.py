@@ -87,6 +87,7 @@ ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
+CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 AGX_ROUTE_HOST_TEST_CPP = ROOT / "tests/agx_route_host_test.cpp"
 GPU_SHARE_HOST_TEST_CPP = ROOT / "tests/gpu_share_host_test.cpp"
@@ -99,6 +100,7 @@ POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 VT_HOST_HOST_TEST_CPP = ROOT / "tests/vt_host_host_test.cpp"
+VT_PARAVIRT_HOST_TEST_CPP = ROOT / "tests/vt_paravirt_host_test.cpp"
 IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_AV1_HOST_TEST_C = ROOT / "tests/iris_av1_host_test.c"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
@@ -761,6 +763,7 @@ def gate_c_host_unit_test(
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
+        ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("agx_route_host_test", AGX_ROUTE_HOST_TEST_CPP),
         ("gpu_share_host_test", GPU_SHARE_HOST_TEST_CPP),
@@ -777,6 +780,8 @@ def gate_c_host_unit_test(
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
         deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
+        if src_path == CAMERA_USE_HOST_TEST_CPP:
+            deps.append(ROOT / "tools/tablet/OPDCamera/build_and_install.sh")  # it reads the rights in there
         cxx = _host_cc(cxx=True)
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined", *extra_flags]
         key = _compute_cache_key(label, deps, [cxx, *flags])
@@ -875,13 +880,12 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_vt_host():
-        label = "vt_host_host_test"
+    def _run_vt_host(label: str = "vt_host_host_test", src: Path = VT_HOST_HOST_TEST_CPP, shims: str = "tests/host_shims_vt"):
         iris_dir = PKG_DIR / "qcom_iris"
-        inc_dirs = [ROOT / "tests/host_shims_vt", iris_dir / "kernel", iris_dir / "include"]
+        inc_dirs = [ROOT / shims, iris_dir / "kernel", iris_dir / "include"]
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O1", "-fsanitize=address,undefined"]
         cxx = _host_cc(cxx=True)
-        deps = _collect_local_includes([VT_HOST_HOST_TEST_CPP, *sorted(inc_dirs[0].rglob("*.h"))], inc_dirs)
+        deps = _collect_local_includes([src, *sorted(inc_dirs[0].rglob("*.h"))], inc_dirs)
         key = _compute_cache_key(label, deps, [cxx, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
@@ -890,7 +894,7 @@ def gate_c_host_unit_test(
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / label
             incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
-            c = subprocess.run([cxx, *flags, *incs, str(VT_HOST_HOST_TEST_CPP), "-lpthread", "-o", str(exe)], capture_output=True, text=True)
+            c = subprocess.run([cxx, *flags, *incs, str(src), "-lpthread", "-o", str(exe)], capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
             r = subprocess.run([str(exe)], capture_output=True, text=True)
@@ -1099,6 +1103,8 @@ def gate_c_host_unit_test(
             jobs.append(_run_iris_media)
         if VT_HOST_HOST_TEST_CPP.is_file():
             jobs.append(_run_vt_host)
+        if VT_PARAVIRT_HOST_TEST_CPP.is_file():
+            jobs.append(lambda: _run_vt_host("vt_paravirt_host_test", VT_PARAVIRT_HOST_TEST_CPP, "tests/host_shims_vtpv"))
         if IRIS_CORE_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_core_host_test", IRIS_CORE_HOST_TEST_C,
                                           ("IrisCore.c", "IrisSystem.c", "IrisVpu.c")))
@@ -1618,7 +1624,7 @@ def gate_c_host_unit_test(
                 "test_runtime_inputs_helper",
                 rt_test,
                 [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
-                 ROOT / "scripts/adrenometal_patches.py"],
+                 ROOT / "scripts/adrenometal_patches.py", ROOT / "scripts/deploy_esp_kernel.sh"],
             )
         )
 

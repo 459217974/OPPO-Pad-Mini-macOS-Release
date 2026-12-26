@@ -104,33 +104,6 @@ inline bool paramS32(const uint8_t *m, uint32_t n, uint32_t key, int32_t &v) {
     return true;
 }
 
-// A binary property list whose top object is an ASCII string, into `out` (NUL-terminated).
-inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSize) {
-    if (n < 40 || memcmp(p, "bplist00", 8) || !outSize) return false;
-    const uint8_t *trailer = p + n - 32;
-    const uint32_t offsetSize = trailer[6], refSize = trailer[7];
-    const uint64_t objects = be64(trailer + 8), top = be64(trailer + 16), table = be64(trailer + 24);
-    (void)refSize;
-    if (!offsetSize || offsetSize > 8 || top >= objects || table + objects * offsetSize > n - 32) return false;
-    uint64_t offset = 0;
-    for (uint32_t i = 0; i < offsetSize; ++i) offset = offset << 8 | p[table + top * offsetSize + i];
-    if (offset >= n - 32) return false;
-    const uint8_t marker = p[offset];
-    if ((marker & 0xf0) != 0x50) return false;
-    uint64_t length = marker & 0x0f, at = offset + 1;
-    if (length == 0x0f) {
-        if (at >= n || (p[at] & 0xf0) != 0x10) return false;
-        const uint32_t bytes = 1u << (p[at] & 0x0f);
-        length = 0;
-        for (uint32_t i = 0; i < bytes; ++i) length = length << 8 | p[at + 1 + i];
-        at += 1 + bytes;
-    }
-    if (at + length > n - 32 || length >= outSize) return false;
-    memcpy(out, p + at, length);
-    out[length] = 0;
-    return true;
-}
-
 // Bounds-checked, pure-integer reader for Apple binary property lists (bplist00).
 // Kernel code builds with -mgeneral-regs-only, so IEEE 754 float32/float64 objects
 // are converted to scaled int64_t with integer arithmetic only.
@@ -321,6 +294,13 @@ struct BplistView {
         return true;
     }
 };
+
+// A binary property list whose top object is an ASCII string, into `out` (NUL-terminated). Any program can send one: every offset and
+// count in it is checked before it is used.
+inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSize) {
+    BplistView list;
+    return list.init(p, n) && list.readString(list.top, out, outSize);
+}
 
 // A binary property list, built bottom up: leaves first, then the arrays and dictionaries that hold them, the last object made
 // the top one. Integers are written as 8 bytes, object references as 1 byte (at most 255 objects).
