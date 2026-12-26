@@ -209,6 +209,44 @@ void testHotOff() {
            hotOffStep(h, true, 7000, 2300u) == kHotPowerOff);
 }
 
+// A property counts for the power-off only while its last reading is at most 15 s old.
+void testHotOffFresh() {
+    int32_t c = 0;
+    assert(tempFresh(1000u, 16000u) && !tempFresh(1000u, 16001u) && !tempFresh(0u, 100u) && !tempFresh(2000u, 1000u));
+    { // Property 67 read 71 C once, then its readings fail; property 12 goes on at 35 C, a minute apart while asleep. Without the age
+      // the old 71 C would be the third reading after two minutes.
+        HotOff h = {};
+        const uint64_t t0 = 100000u;
+        assert(hotOffRead(h, 3500, t0, 7100, t0, t0, &c) == kHotNear && c == 7100);
+        for (uint64_t t = t0 + 60000u; t <= t0 + 600000u; t += 60000u) {
+            assert(hotOffRead(h, 3500, t, 7100, t0, t, &c) == kHotFine && c == 3500 && h.reads == 0u);
+        }
+    }
+    { // Property 12 read 72 C, then fails; property 67 is gone as well: the old value counts for 15 s, then nothing does.
+        HotOff h = {};
+        const uint64_t t0 = 100000u;
+        assert(hotOffRead(h, 7200, t0, 0, 0u, t0, &c) == kHotNear && h.reads == 1u);
+        assert(hotOffRead(h, 7200, t0, 0, 0u, t0 + 15001u, &c) == kHotNear && h.reads == 1u);
+        assert(hotOffRead(h, 7200, t0, 0, 0u, t0 + 16000u, &c) == kHotNear && h.reads == 1u);
+    }
+    { // Both fresh and at 70 C or more: the third reading a second after the first powers off.
+        HotOff h = {};
+        const uint64_t t0 = 100000u;
+        assert(hotOffRead(h, 7000, t0, 7050, t0, t0, &c) == kHotNear && c == 7050);
+        assert(hotOffRead(h, 7010, t0 + 500u, 7050, t0, t0 + 500u, &c) == kHotNear);
+        assert(hotOffRead(h, 7010, t0 + 500u, 7060, t0 + 999u, t0 + 999u, &c) == kHotNear);   // three, but not yet a second
+        assert(hotOffRead(h, 7020, t0 + 1000u, 7060, t0 + 999u, t0 + 1000u, &c) == kHotPowerOff && c == 7060);
+    }
+    { // A fresh property 12 at 70 C counts though property 67 is old and cool.
+        HotOff h = {};
+        const uint64_t t0 = 100000u;
+        for (uint64_t t = t0 + 20000u; t <= t0 + 21000u; t += 500u) {
+            const HotStep st = hotOffRead(h, 7100, t, 4000, t0, t, &c);
+            assert(c == 7100 && st == (t == t0 + 21000u ? kHotPowerOff : kHotNear));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -221,6 +259,7 @@ int main() {
     testAge();
     testRest();
     testHotOff();
+    testHotOffFresh();
     printf("battery_watch_host_test: ALL PASSED\n");
     return 0;
 }

@@ -137,10 +137,12 @@ static inline uint32_t cellMv(const BatterySample &s, uint32_t pumpMv) {
 // ---- Too hot: the battery's power-off ----
 // At 70 C the battery is switched off (OPPO's sys_high_temp_protect 25928.xml), by the battery driver itself, so that it does not depend on
 // the clock governor. Three readings over at least a second, from 60 C on read every 500 ms. The hotter of the two properties counts, also
-// when they contradict each other: a hot battery must not get away with a second sensor that lags.
+// when they contradict each other: a hot battery must not get away with a second sensor that lags. A property last read more than
+// kHotAgeMs ago does not count: a reading that fails leaves the old value behind.
 constexpr int32_t  kHotOffCentiC  = 7000;
 constexpr int32_t  kHotNearCentiC = 6000;
 constexpr uint32_t kHotReads = 3u, kHotMs = 1000u;
+constexpr uint32_t kHotAgeMs = 15000u;
 struct HotOff { uint8_t reads; uint64_t firstMs; };
 enum HotStep : uint8_t { kHotFine = 0, kHotNear, kHotPowerOff };
 
@@ -161,6 +163,16 @@ static inline HotStep hotOffStep(HotOff &h, bool known, int32_t centiC, uint64_t
     if (h.reads == 0u) h.firstMs = now;
     if (h.reads < 255u) h.reads++;
     return h.reads >= kHotReads && now - h.firstMs >= kHotMs ? kHotPowerOff : kHotNear;
+}
+
+// seenMs: when the property was last read, 0 = never.
+static inline bool tempFresh(uint64_t seenMs, uint64_t now) { return seenMs != 0u && now >= seenMs && now - seenMs <= kHotAgeMs; }
+
+// A new reading of property 12 or 67: the hotter of the two that are fresh enough, then hotOffStep(). *hot is that temperature.
+static inline HotStep hotOffRead(HotOff &h, int32_t centiC, uint64_t seenMs, int32_t oemCentiC, uint64_t oemSeenMs, uint64_t now,
+                                 int32_t *hot) {
+    const bool known = tempHottest(tempFresh(seenMs, now), centiC, tempFresh(oemSeenMs, now), oemCentiC, hot);
+    return hotOffStep(h, known, *hot, now);
 }
 
 // A session has ended because of a fault, or none could begin: a minute without one, after the third time none until the plug is pulled.
