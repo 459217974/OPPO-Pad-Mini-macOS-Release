@@ -50,6 +50,7 @@ int opd2515_buttons_power_ready(void);
 int  opd2515_rpmh_hold(void);
 void opd2515_rproc_print_sleep_stats(void);
 void opd2515_rpmh_unhold(void);
+void opd2515_wakes_ipcc(void);
 int  opd2515_rpmh_vote_held(const uint32_t *addrs, const uint32_t *vals, unsigned count);
 uint32_t sm8845_ufs_get_inflight(void);
 int  sm8845_ufs_hibern8(bool enter);
@@ -648,6 +649,7 @@ int freezeIrq(uint32_t id) {
         irqEnd(id);
         return 0; // ends the sleep
     }
+    if (id == kIntidIpcc) opd2515_wakes_ipcc(); // ends it too, and stays pending for its handler
     if (!gFreezeWake.want || id != kIntidSpmi0) return 0;
     const uint32_t got = static_cast<uint32_t>(__builtin_arm_rsr64("S3_0_C12_C12_0") & 0xffffffu); // ICC_IAR1_EL1
     gFreezeWake.irqs++;

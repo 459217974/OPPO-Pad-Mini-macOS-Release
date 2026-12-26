@@ -34,6 +34,7 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515BootGuardProto.h"
 #include "Opd2515LpmProto.h"
+#include "Opd2515WakeSource.h"
 #include "Opd2515DeepSleepProto.h"
 
 extern "C" {
@@ -208,6 +209,7 @@ struct OpdGlinkHandle {
     uint32_t head;
     uint32_t count;
     uint32_t txQMax, txFullCount;
+    uint32_t rx, rxAtSleep, rxInSleep; // messages: since boot, when the last system sleep began, during it
 };
 
 namespace {
@@ -260,6 +262,9 @@ volatile uint32_t gPending = 0;
 volatile uint32_t gRscDone = 0;
 volatile uint32_t gIpccIrqCount = 0;
 volatile uint32_t gIpccUnknownId = 0;
+opd2515_wake::WakeLog gWakes = {};
+opd2515_wake::Counts gWakesAtSleep = {}, gWakesInSleep = {};
+opd2515_wake::BatteryMsgs gBatAtSleep = {}, gBatInSleep = {};
 
 // Command dispatch from USB-C serial to our worker thread
 enum CmdKind : uint32_t {
@@ -413,6 +418,7 @@ void ipccIrqHandler(void *) {
     uint32_t bits = 0;
     for (unsigned n = 0; n < 32; ++n) {
         const uint32_t id = mmioRd32(gIpccW.va, QCOM_IPCC_RECV_ID);
+        gWakes.take(id, n == 0u);
         if (id == QCOM_IPCC_NONE) break;
         mmioWr32(gIpccW.va, QCOM_IPCC_RECV_CLEAR, id);
         if (id == qcom_ipcc_id(kClientAop, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
@@ -929,6 +935,7 @@ void glinkStateCb(void *ctx, QcomGlinkChannel *, int up) {
 
 void glinkRecvCb(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t len) {
     OpdGlinkHandle *h = static_cast<OpdGlinkHandle *>(ctx);
+    h->rx++;
     if (h->client.receive) h->client.receive(h->context, data, len);
 }
 
@@ -4329,6 +4336,54 @@ extern "C" int opd2515_rproc_adsp_asleep(void) {
     if (memcmp(w[0], w[1], sizeof(w[0])) != 0) return 0;
     const uint64_t entry = (static_cast<uint64_t>(w[0][1]) << 32) | w[0][0], exit = (static_cast<uint64_t>(w[0][3]) << 32) | w[0][2];
     return entry == 0u ? -1 : opd2515_deep::sleeps(entry, exit) ? 1 : 0;
+}
+
+// ---- What wakes the CPUs of a system sleep: `[pm] sys sleep #n wakes:` and kern.opd2515.sleep_wakes ----
+
+extern "C" void opd2515_battery_msgs(opd2515_wake::BatteryMsgs *out);
+
+// The IPCC interrupt has ended a sleep of the CPUs. Interrupts are masked; its handler runs once they are not.
+extern "C" void opd2515_wakes_ipcc(void) { gWakes.woke(); }
+
+extern "C" void opd2515_wakes_sleep(bool begin) {
+    if (begin) {
+        gWakesAtSleep = gWakes.n;
+        opd2515_battery_msgs(&gBatAtSleep);
+    } else {
+        gWakesInSleep = opd2515_wake::since(gWakes.n, gWakesAtSleep);
+        opd2515_wake::BatteryMsgs now = {};
+        opd2515_battery_msgs(&now);
+        gBatInSleep = opd2515_wake::since(now, gBatAtSleep);
+    }
+    const uint32_t count = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; ++i) {
+        OpdGlinkHandle &c = gClients[i];
+        if (begin) c.rxAtSleep = c.rx;
+        else c.rxInSleep = c.rx - c.rxAtSleep;
+    }
+}
+
+// The last system sleep, on one line.
+extern "C" uint32_t opd2515_wakes_format_last(char *buf, uint32_t cap) {
+    using opd2515_wake::append;
+    uint32_t at = opd2515_wake::formatCounts(buf, cap, 0u, gWakesInSleep);
+    at = append(buf, cap, at, " | battery reports=%u code=0x%x answers=%u others=%u | messages", gBatInSleep.reports, gBatInSleep.lastCode,
+                gBatInSleep.answers, gBatInSleep.others);
+    const uint32_t count = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; ++i) {
+        const OpdGlinkHandle &c = gClients[i];
+        if (c.rxInSleep != 0u) at = append(buf, cap, at, " %s:%s=%u", gEdges[c.edge].label, c.name, c.rxInSleep);
+    }
+    return at;
+}
+
+extern "C" void opd2515_wakes_format(char *buf, uint32_t cap) {
+    using opd2515_wake::append;
+    uint32_t at = append(buf, cap, 0u, "%s", "last sleep: ");
+    at += opd2515_wakes_format_last(buf + at, cap - at);
+    at = append(buf, cap, at, "%s", "\nsince boot: ");
+    at = opd2515_wake::formatCounts(buf, cap, at, gWakes.n);
+    (void)append(buf, cap, at, " last_wake=0x%x other=0x%x", gWakes.lastId, gWakes.otherId);
 }
 
 extern "C" int opd2515_rpmh_hold(void) {

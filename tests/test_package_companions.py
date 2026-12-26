@@ -33,6 +33,10 @@ class CompanionPackagingTests(unittest.TestCase):
         self.releases = self.repo / "releases"
         self.write("scripts/package_companions.sh", (ROOT / "scripts/package_companions.sh").read_text(encoding="utf-8"))
         self.write("bin/zstd", '#!/usr/bin/env bash\ncat > "${@: -1}"\n', executable=True)
+        self.write("bin/security", '#!/usr/bin/env bash\n'
+                   'echo \'  1) AA "Developer ID Application: Employer (AAAAAAAAAA)"\'\n'
+                   'echo \'  2) BB "Developer ID Application: Owner (BBBBBBBBBB)"\'\n', executable=True)
+        self.write("tools/tablet/OPDUpdater/OPDUpdaterCore.swift", 'static let expectedTeamID = "BBBBBBBBBB"\n')
         self.write("tools/tablet/OPDTouchControl/build_and_install.sh",
                    'mkdir -p "$1/OPDTouchControl.app"\nprintf "fresh app" > "$1/OPDTouchControl.app/fixture"\n')
         self.write("tools/tablet/OPDUnlock/build_and_install.sh",
@@ -57,13 +61,18 @@ class CompanionPackagingTests(unittest.TestCase):
     def pack(self, *, fail_unlock=False):
         return subprocess.run(
             ["bash", "-c", 'export PATH="$PWD/bin:$PATH"; exec bash scripts/package_companions.sh --only touchcontrol,unlock'],
-            cwd=self.repo, env={**os.environ, "FAIL_UNLOCK": "1" if fail_unlock else ""},
+            cwd=self.repo, env={**{k: v for k, v in os.environ.items() if k != "OPD_CODESIGN_ID"}, "FAIL_UNLOCK": "1" if fail_unlock else ""},
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
 
     def snapshot(self):
         return {name: (self.releases / name).read_bytes() for name in (*FILES, "SHA256SUMS.txt")
                 if (self.releases / name).is_file()}
+
+    def test_kits_are_signed_by_the_team_the_updater_accepts(self):
+        result = self.pack()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Signing with: Developer ID Application: Owner (BBBBBBBBBB)", result.stdout)
 
     def test_failed_later_build_preserves_all_published_files(self):
         before = self.snapshot()

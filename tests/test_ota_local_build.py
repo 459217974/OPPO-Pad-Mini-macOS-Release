@@ -193,6 +193,9 @@ class OtaDefconfigCacheTests(unittest.TestCase):
                 tf.addfile(item, io.BytesIO(data))
 
     def fake_run(self, cmd, *args, **kwargs):
+        if "ota-gpu" in cmd:
+            self.gpu_stage = Path(cmd[cmd.index("--stage") + 1])
+            return subprocess.CompletedProcess(cmd, 0)
         if isinstance(cmd, list) and cmd[:1] == ["./unixnu"]:
             if cmd[1] == "defconfig":
                 self.defconfig_calls += 1
@@ -202,6 +205,8 @@ class OtaDefconfigCacheTests(unittest.TestCase):
                 if self.fail_defconfig:
                     raise subprocess.CalledProcessError(1, cmd)
             elif cmd[1] == "payload":
+                self.assertEqual(cmd[cmd.index("--gpu-addon") + 1], str(self.gpu_stage / "gpu.bin"))
+                self.assertEqual(cmd[cmd.index("--owner-trust-cache") + 1], str(self.gpu_stage / "trust.bundle"))
                 image = self.unixnu / olb.PAYLOAD_IMG_REL
                 image.parent.mkdir(parents=True, exist_ok=True)
                 image.write_bytes(b"synthetic")

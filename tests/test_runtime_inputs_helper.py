@@ -143,6 +143,53 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unknown way"):
                 self.mod.keep_changed_login_password(addon)
 
+    def test_gpu_build_names_the_tools_that_the_build_account_lacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "rustup.*rust-src"):
+                self.mod.gpu_build_environment({"PATH": tmp, "HOME": tmp})
+
+    def test_ota_trust_cache_covers_every_program_of_the_addon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unixnu, out = Path(tmp) / "unixnu", Path(tmp) / "out"
+            runtime = unixnu / self.mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            out.mkdir()
+            macho = b"\xcf\xfa\xed\xfe" + b"shim"
+            make_synthetic_addon(runtime / "opd2515-gpu-addon.bin", [
+                (self.mod.GPU_METADATA, 0o644, b'{"component":"rev"}'), ("bootshim/apfs_boot_util", 0o755, macho)])
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[bytes([1] * 20)]])
+            appended = []
+
+            def run(cmd, **_):
+                appended.extend(cmd[4:])
+                shutil.copyfile(cmd[2], cmd[3])
+
+            with (patch.object(self.mod.subprocess, "check_output", return_value="rev\n"),
+                  patch.object(self.mod, "_codesign_cdhash", return_value="ab" * 20),
+                  patch.object(self.mod.subprocess, "run", side_effect=run)):
+                self.mod.prepare_ota_gpu(unixnu, Path(tmp), out)
+            self.assertEqual(appended, ["ab" * 20])
+
+    def test_ota_gpu_refresh_preserves_non_graphics_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, rebuilt, result = (root / x for x in ("old", "built", "new"))
+            metadata = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+            local = [("sbin/BlueTool", 0o755, b"local"), ("Library/AutoLogin/user", 0o600, b"owner")]
+            make_synthetic_addon(original, [(metadata, 0o644, b'{"component":"old"}'), *local,
+                                            ("Applications/Shader Cache.app/obsolete", 0o755, b"stale")])
+            make_synthetic_addon(rebuilt, [(metadata, 0o644, b'{"component":"new"}')])
+            self.mod.merge_gpu_addon(original, rebuilt, result)
+            self.assertEqual(self.mod.gpu_component(result), "new")
+            self.assertEqual(self.mod.validate_gpu_addon(result)["entries"],
+                             ["sbin/BlueTool", "Library/AutoLogin/user", metadata])
+            expected = root / "expected"
+            make_synthetic_addon(expected, local + [(metadata, 0o644, b'{"component":"new"}')])
+            self.assertEqual(result.read_bytes(), expected.read_bytes())
+            make_synthetic_addon(rebuilt, [("sbin/BlueTool", 0o755, b"unexpected")])
+            with self.assertRaises(ValueError):
+                self.mod.merge_gpu_addon(original, rebuilt, result)
+
     def test_validate_trust_bundle_and_reject_unsorted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "trust.bundle"

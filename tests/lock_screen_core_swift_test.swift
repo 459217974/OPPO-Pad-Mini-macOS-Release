@@ -71,6 +71,8 @@ struct LockScreenCoreSwiftTest {
         testOtherTouchesHide()
         testAreaMatchesLoginWindow()
         testAreaEdges()
+        testTouchesFromTheTablet()
+        testAreaMatchesScreenshot()
         testRotationWhileVisible()
         testTouchPositionOnEveryDisplay()
         testRestingHand()
@@ -97,7 +99,7 @@ struct LockScreenCoreSwiftTest {
             fputs("FAILED: lock_screen_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_core_swift_test (27 suites)")
+        print("PASS: lock_screen_core_swift_test (29 suites)")
     }
 
     private static func testDesktopIsUntouched() {
@@ -190,6 +192,28 @@ struct LockScreenCoreSwiftTest {
                 check(p.evaluate(inputs()).isVisible == inside, "\(point) on \(screen.size)")
             }
         }
+    }
+
+    /// Touches on the lock screen of the tablet at 1260x840, from the log of the keyboard. The field is at
+    /// x 550...710 there. The help button is at x 716...744 and keeps its touches; the last two that do not count
+    /// are above the button.
+    private static func testTouchesFromTheTablet() {
+        for (x, y, onField) in [
+            (741.0, 69.0, false), (736, 64, false), (737, 77, false), (728, 140, false), (772, 219, false),
+            (618, 76, true), (622, 72, true), (625, 74, true),
+        ] {
+            var p = OPDLockScreenKeyboardPolicy()
+            p.touch(CGPoint(x: x, y: y), landscape)
+            check(p.evaluate(inputs()).isVisible == onField, "touch at (\(x),\(y))")
+        }
+    }
+
+    /// Measured in a screenshot of the lock screen at 960x640 (2.625x): the field at x 400...559 and the
+    /// help button around x 580 with a radius of 11. As parts of the width they are 1.31 times as large as at 1260x840.
+    private static func testAreaMatchesScreenshot() {
+        let area = OPDLockScreenPlacement.passwordTouchArea(in: CGRect(x: 0, y: 0, width: 960, height: 640))
+        check(area.minX < 400 && area.maxX > 559, "the whole field")
+        check(area.maxX < 580 - 11, "not the help button")
     }
 
     private static func testRotationWhileVisible() {
