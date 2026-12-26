@@ -1498,6 +1498,7 @@ struct AwdlHwSlot {
     uint8_t  state = kAwdlHwFree;
     uint8_t  mac[6] = {};
     bool     kicked = false;  // the firmware reported PEER_STA_KICKOUT; see awdlHwKicked()
+    bool     ready = false;   // the firmware has its rates and lets data through; a live peer can still wait for that
     uint16_t baTids = 0u;     // TIDs with a receive block-ack session
     uint64_t lastDataMs = 0u; // last unicast frame or block-ack request from the peer
 };
@@ -1801,13 +1802,13 @@ struct AwdlTclPeerFailTracker {
     }
 };
 
-// What unicast to each device did, for `awdl peers`: frames given to the ring and to AwdlUniQueue, and the ring's reports by
-// release reason; 7 is any larger one. The caller serializes all calls.
+// What unicast to each device did on one path, for `awdl peers`: frames given to it and, for the ring, the reports by release
+// reason; 7 is any larger one. The caller serializes all calls.
 struct AwdlPathTally {
     struct Dev {
         uint8_t  mac[6];
         uint64_t ms;
-        uint32_t ring, queue, done[8];
+        uint32_t frames, done[8];
     } dev[8] = {};
 
     void clear() { memset(dev, 0, sizeof(dev)); }
@@ -1819,7 +1820,7 @@ struct AwdlPathTally {
         return nullptr;
     }
 
-    void sent(const uint8_t mac[6], bool ring, uint64_t nowMs) {
+    void sent(const uint8_t mac[6], uint64_t nowMs) {
         if ((mac[0] & 1u) != 0u) return;
         Dev *d = const_cast<Dev *>(find(mac));
         if (!d) {
@@ -1829,7 +1830,7 @@ struct AwdlPathTally {
             memcpy(d->mac, mac, 6u);
         }
         d->ms = nowMs;
-        (ring ? d->ring : d->queue)++;
+        d->frames++;
     }
 
     void done(const uint8_t mac[6], uint8_t reason) {
@@ -1843,7 +1844,7 @@ struct AwdlPathTally {
 // a width changed later has the same effect is not known, and #174 reports none for WMI_VDEV_PARAM_CHWIDTH.
 struct AwdlNarrow {
     enum Mode : uint8_t { kOff = 0u, kOn = 1u, kAuto = 2u };
-    enum Answer : uint8_t { kUnknown = 0u, kFollowed = 1u, kIgnored = 2u }; // how the AP sends since the change
+    enum Answer : uint8_t { kUnknown = 0u, kFollowed = 1u, kIgnored = 2u, kSilent = 3u }; // how the AP sends since the change
     static constexpr uint32_t kSliceMs = 1049u;  // traffic is counted over the 16 slots: a device can be away for half of them
     static constexpr uint32_t kBusy = 128u;      // unicast frames in it that make a transfer; discovery has fewer
     static constexpr uint32_t kCalm = 32u;       // fewer are no transfer
@@ -1862,6 +1863,7 @@ struct AwdlNarrow {
         uint32_t link = 0u;     // changes with each association
         uint32_t frames = 0u;   // unicast frames on awdl0 so far, both directions
         uint32_t rxAll = 0u, rxWide = 0u; // unicast frames from the AP so far, and those wider than 20 MHz
+        uint32_t quiet = 0u;    // times QuietWatch found that nothing comes back on en0
     };
 
     uint8_t  mode = kOff;
@@ -1869,12 +1871,16 @@ struct AwdlNarrow {
     bool     transfer = false;
     uint8_t  answer = kUnknown;
     uint32_t narrowed = 0u, restored = 0u, failed = 0u, ignored = 0u;
+    // A connection ended at 20 MHz. Whether the firmware forgets the width with it is not known, and a 20 MHz receiver would lose
+    // what the AP sends at the full width, so the next connection is given its width once.
+    bool     owed = false;
 
     // The width to set now in MHz, or 0. The caller sends the command and calls sent().
     uint32_t step(const In &in) {
         if (in.link != link || !in.up) {
             // A new association starts at its full width.
             link = in.link;
+            owed = owed || narrow;
             narrow = transfer = refused = false;
             answer = kUnknown;
             tries = calm = 0u;
@@ -1887,7 +1893,8 @@ struct AwdlNarrow {
         judge(in);
         const bool want = in.joinMhz > 20u && (mode == kOn || (mode == kAuto && transfer && in.apart && !refused));
         if (!want) tries = narrow ? tries : 0u;
-        if (want == narrow || !in.free || in.nowMs < retryMs || (want && tries >= kTries)) return 0u;
+        const bool due = want != narrow || (owed && in.joinMhz > 20u);
+        if (!due || !in.free || in.nowMs < retryMs || (want && tries >= kTries)) return 0u;
         return want ? 20u : in.joinMhz;
     }
 
@@ -1899,6 +1906,8 @@ struct AwdlNarrow {
             return;
         }
         narrow = mhz == 20u;
+        owed = false;
+        quietAt = in.quiet;
         (narrow ? narrowed : restored)++;
         tries = 0u;
         retryMs = 0u;
@@ -1916,7 +1925,7 @@ struct AwdlNarrow {
     }
 
 private:
-    uint32_t link = 0u, tries = 0u, calm = 0u, sliceFrames = 0u, baseAll = 0u, baseWide = 0u;
+    uint32_t link = 0u, tries = 0u, calm = 0u, sliceFrames = 0u, baseAll = 0u, baseWide = 0u, quietAt = 0u;
     uint64_t retryMs = 0u, sliceMs = 0u, judgeMs = 0u;
     bool     refused = false; // the AP kept its width; not tried again by itself on this association
     bool     based = false;
@@ -1932,6 +1941,14 @@ private:
     }
 
     void judge(const In &in) {
+        if (narrow && in.quiet != quietAt) {
+            // Frames wider than the receiver do not come in at all, so an AP that kept its width can also show as silence.
+            quietAt = in.quiet;
+            answer = kSilent;
+            ignored++;
+            refused = mode == kAuto;
+            return;
+        }
         if (!narrow || answer != kUnknown || in.nowMs < judgeMs) return;
         if (!based || in.rxAll < baseAll || in.rxWide < baseWide) { // `tune clear` starts the counters again
             baseAll = in.rxAll;
@@ -1983,6 +2000,16 @@ inline AwdlHwPick pickAwdlHwSlot(const AwdlHwSlot *slots, uint32_t nSlots, const
     if (nFree > (weak ? kAwdlHwNearReserve : 0u)) return { kAwdlHwUse, freeSlot };
     if (weak || victim == nSlots || !awdlHwMayDelete(slots, nSlots) || rssi < victimRssi + kAwdlHwEvictMarginDb) return {};
     return { kAwdlHwEvict, victim };
+}
+
+// Whether a frame for the device `p` asks for a firmware peer: it has none, and no try failed a moment ago. Each failed try can
+// keep the worker, which also serves the station, for 0.3 s. A device that is not in the table keeps no time for the next try.
+inline bool awdlHwWanted(const AwdlHwSlot *slots, uint32_t nSlots, const AwdlPeerEntry *p, uint64_t nowMs) {
+    if (!p || nowMs < p->hwRetryMs) return false;
+    for (uint32_t i = 0u; i < nSlots; ++i) {
+        if (slots[i].state != kAwdlHwFree && memcmp(slots[i].mac, p->mac, 6u) == 0) return false;
+    }
+    return true;
 }
 
 // The strongest near device that has no slot and could get one, or nPeers. A device can come close, or a slot can become

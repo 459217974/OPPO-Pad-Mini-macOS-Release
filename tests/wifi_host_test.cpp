@@ -1846,6 +1846,16 @@ static void testWifiDiagAndVrmAgg() {
         assert(!awdlSelectDataTxOffchan(0u, false)); // auto + same-ch -> TCL RAW
         assert(awdlSelectDataTxOffchan(1u, false));  // force OFFCHAN
         assert(!awdlSelectDataTxOffchan(2u, true));  // force TCL
+        // In mode 4 the devices that cannot use the ring get WMI_OFFCHAN_DATA_TX, as in mode 0. The others keep one path for all.
+        for (uint32_t mode = 0u; mode <= kAwdlTxModeDirect; ++mode) {
+            for (const bool cross : { false, true }) {
+                const AwdlWorkerPaths w = awdlWorkerPaths(mode, cross);
+                const bool offchan = mode == 1u || (mode != 2u && cross);
+                assert(w.queueOffchan == offchan && w.direct == (mode == kAwdlTxModeDirect && cross));
+                assert(w.deferOffchan == (offchan && !w.direct));
+                assert(w.ringInUse == (!offchan || (cross && mode >= kAwdlTxModeRing) || mode == kAwdlTxModeRing));
+            }
+        }
         // Only automatic mode queues, only unicast, and on the same channel only behind frames that still wait.
         assert(awdlSelectDataTxPath(0u, true, false, false) == AwdlTxPath::kQueue);
         assert(awdlSelectDataTxPath(0u, false, false, true) == AwdlTxPath::kQueue);

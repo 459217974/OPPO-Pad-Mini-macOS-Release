@@ -1851,6 +1851,19 @@ inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
     return crossChan;
 }
 
+// Where the worker sends what waits. In mode 4 the frames of AwdlUniQueue are for devices that cannot use the ring.
+struct AwdlWorkerPaths {
+    bool direct;       // the waiting frames go on the ring by the rules of mode 4
+    bool deferOffchan; // otherwise: they go out with WMI_OFFCHAN_DATA_TX, not on the ring
+    bool queueOffchan; // the same for AwdlUniQueue
+    bool ringInUse;    // unicast can take the ring, so a peer that the firmware gave up has to be rebuilt
+};
+inline AwdlWorkerPaths awdlWorkerPaths(uint32_t txMode, bool crossChan) {
+    const bool direct = txMode == kAwdlTxModeDirect && crossChan;
+    const bool offchan = awdlSelectDataTxOffchan(txMode, crossChan);
+    return { direct, offchan && !direct, offchan, !offchan || direct || txMode == kAwdlTxModeRing };
+}
+
 // wmi_channel_width
 constexpr uint32_t chWidthCode(uint32_t mhz) { return mhz >= 160u ? 3u : mhz >= 80u ? 2u : mhz >= 40u ? 1u : 0u; }
 

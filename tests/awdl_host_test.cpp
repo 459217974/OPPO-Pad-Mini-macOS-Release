@@ -2776,21 +2776,39 @@ void test_path_tally() {
     uint8_t m[6] = { 2u, 0u, 0u, 0u, 0u, 0u };
     t.done(m, 0u);
     assert(!t.find(m));
-    for (uint8_t k = 0u; k < 9u; ++k) { m[5] = k; t.sent(m, k % 2u == 0u, 100u + k); }
+    for (uint8_t k = 0u; k < 9u; ++k) { m[5] = k; t.sent(m, 100u + k); }
     m[5] = 0u;
     assert(!t.find(m)); // the ninth device took its place
     m[5] = 8u;
-    t.sent(m, false, 200u);
+    t.sent(m, 200u);
     t.done(m, 0u);
     t.done(m, 2u);
     t.done(m, 9u);
     const auto *d = t.find(m);
-    assert(d && d->ring == 1u && d->queue == 1u && d->done[0] == 1u && d->done[2] == 1u && d->done[7] == 1u);
+    assert(d && d->frames == 2u && d->done[0] == 1u && d->done[2] == 1u && d->done[7] == 1u);
     const uint8_t group[6] = { 0x33u, 0x33u, 0u, 0u, 0u, 1u };
-    t.sent(group, false, 300u);
+    t.sent(group, 300u);
     assert(!t.find(group));
     t.clear();
     assert(!t.find(m));
+}
+
+// Every frame for a device without a firmware peer asks for one, and a failed try is not repeated at once.
+void test_hw_peer_wanted() {
+    AwdlHwSlot slots[3] = {};
+    AwdlPeerEntry p{};
+    p.inUse = true;
+    p.mac[5] = 1u;
+    assert(!awdlHwWanted(slots, 3u, nullptr, 1000u) && awdlHwWanted(slots, 3u, &p, 1000u));
+    p.hwRetryMs = 1000u + kAwdlHwRetryMs;
+    assert(!awdlHwWanted(slots, 3u, &p, 1000u) && !awdlHwWanted(slots, 3u, &p, p.hwRetryMs - 1u) && awdlHwWanted(slots, 3u, &p, p.hwRetryMs));
+    p.hwRetryMs = 0u;
+    memcpy(slots[1].mac, p.mac, 6u);
+    assert(awdlHwWanted(slots, 3u, &p, 1000u)); // a free slot
+    for (auto state : { kAwdlHwLive, kAwdlHwStuck }) {
+        slots[1].state = state;
+        assert(!awdlHwWanted(slots, 3u, &p, 1000u));
+    }
 }
 
 // en0 goes to 20 MHz and back. The driver calls step() in each round of its worker and reports what became of the command.
@@ -2904,6 +2922,54 @@ void test_en0_narrow() {
         s.n.set(AwdlNarrow::kOn); // the user's choice stays
         s.run(5000u);
         assert(s.commands == 5u && s.n.narrow && s.n.answer == AwdlNarrow::kIgnored);
+    }
+    { // Nothing comes back on en0 at 20 MHz: auto gives up, also when the AP seemed to follow before.
+        for (const bool judged : { false, true }) {
+            Sim s;
+            s.n.set(AwdlNarrow::kAuto);
+            s.in.quiet = 3u; // earlier ones do not count
+            s.fps = 1000u;
+            s.run(judged ? 5000u : 2200u);
+            assert(s.n.narrow && s.commands == 1u && s.n.answer == (judged ? AwdlNarrow::kFollowed : AwdlNarrow::kUnknown));
+            s.in.quiet = 4u;
+            s.run(10u);
+            assert(!s.n.narrow && s.commands == 2u && s.n.ignored == 1u);
+            s.run(10000u);
+            assert(s.commands == 2u);
+        }
+        Sim s;
+        s.n.set(AwdlNarrow::kOn);
+        s.run(10u);
+        s.in.quiet = 1u;
+        s.run(5000u);
+        assert(s.n.narrow && s.commands == 1u && s.n.answer == AwdlNarrow::kSilent);
+    }
+    { // The connection ends at 20 MHz: the next one gets its full width once, as soon as a command can go out.
+        Sim s;
+        s.n.set(AwdlNarrow::kAuto);
+        s.fps = 1000u;
+        s.run(3000u);
+        assert(s.n.narrow && s.commands == 1u);
+        s.fps = 0u;
+        s.in.up = false;
+        s.run(500u);
+        assert(!s.n.narrow && s.n.owed && s.commands == 1u);
+        s.in.link = 2u;
+        s.in.up = true;
+        s.in.joinMhz = 20u; // nothing to give back on a 20 MHz connection
+        s.run(500u);
+        assert(s.commands == 1u && s.n.owed);
+        s.in.link = 3u;
+        s.in.joinMhz = 80u;
+        s.in.free = false;
+        s.run(500u);
+        assert(s.commands == 1u);
+        s.in.free = true;
+        s.run(5000u);
+        assert(s.commands == 2u && s.apMhz == 80u && !s.n.owed && !s.n.narrow && s.n.restored == 1u);
+        s.in.link = 4u;
+        s.run(5000u);
+        assert(s.commands == 2u);
     }
     { // The command does not go out: three tries, one second apart. Going back is tried until it works.
         Sim s;
@@ -3848,6 +3914,7 @@ int main() {
     test_vdev_flag_needed();
     test_rate_control_reset();
     test_path_tally();
+    test_hw_peer_wanted();
     test_en0_narrow();
     test_ring_driver();
     test_fast_amsdu();
