@@ -375,6 +375,72 @@ void theCompositorBehindAWaitingProgram() {
     detach(r.os, gTable, slot);
 }
 
+// Without a limit of its own set, an ordinary program stands for waitLimitMs(false) behind a GPU that does not finish, then gets its
+// lock with the picture not there, as without a cache.
+void anOrdinaryProgramsOwnLimit() {
+    CHECK(waitLimitMs(false) == 250u && waitLimitMs(true) == 50u);
+    Rig r;
+    Surface s;
+    const int slot = r.import(s);
+    r.os.limit = 0;
+    const uint32_t f = r.draw(s, slot, kAccessReadWrite);
+    r.gpu.hung = true;
+    CHECK(s.cpuLock(false) && r.os.clock == 250 && gStats.late == 1 && s.pixels != f);
+    r.gpu.hung = false;
+    while (r.gpu.step()) {}
+    CHECK(s.cpuLock(false) && r.os.clock == 250 && r.os.waits == 1);  // finished: no second wait
+    detach(r.os, gTable, slot);
+}
+
+// The compositor locks a program's surface once a frame. It waits only for what is still being drawn, never longer than its limit,
+// and not at all when the GPU is through. A job longer than the limit costs it the limit once and leaves the next frame alone.
+void theCompositorFrameByFrame() {
+    Rig r;
+    Surface s;
+    const int slot = r.import(s);
+    r.os.limit = 0;
+    compositor = true;
+    uint64_t longest = 0;
+    for (int frame = 0; frame < 120; ++frame) {
+        for (int k = 0; k < 2 && frame % 3 == 0; ++k) (void)r.gpu.submit({});   // other programs' jobs ahead of this frame
+        const uint32_t f = r.draw(s, slot, kAccessReadWrite);
+        const uint64_t began = r.os.clock;
+        CHECK(s.cpuLock(false) && s.pixels == f);
+        longest = r.os.clock - began > longest ? r.os.clock - began : longest;
+        while (r.gpu.step()) {}
+    }
+    CHECK(longest == 3 && gStats.late == 0 && gStats.waited == 120);
+    const uint32_t waited = gStats.waited;
+    for (int frame = 0; frame < 10; ++frame) CHECK(s.cpuLock(false));        // nothing drawn since: no wait
+    CHECK(gStats.waited == waited);
+    for (int k = 0; k < 80; ++k) (void)r.gpu.submit({});                    // a job of 80 ms ahead of the frame
+    const uint32_t f = r.draw(s, slot, kAccessReadWrite);
+    const uint64_t began = r.os.clock;
+    CHECK(s.cpuLock(false) && r.os.clock - began == 50 && gStats.late == 1 && s.pixels != f);
+    while (r.gpu.step()) {}
+    CHECK(s.cpuLock(false) && s.pixels == f && gStats.late == 1);
+    compositor = false;
+    detach(r.os, gTable, slot);
+}
+
+// The GPU finishes on another thread while the lock sleeps in the driver: the lock returns with the picture, in time.
+void theGpuFinishesDuringTheWait() {
+    for (int round = 0; round < 200; ++round) {
+        Rig r;
+        r.os.threaded = true;
+        Surface s;
+        const int slot = r.import(s);
+        const uint32_t f = r.draw(s, slot, kAccessReadWrite);
+        std::thread gpu;
+        r.os.onWait = [&] { gpu = std::thread([&] { if (round % 2) std::this_thread::yield(); while (r.gpu.step()) {} }); };
+        CHECK(s.cpuLock(round % 4 == 0) && s.pixels == f);
+        gpu.join();
+        CHECK(r.os.waits == 1 && gStats.waited == 1 && gStats.late == 0);
+        detach(r.os, gTable, slot);
+        CHECK(s.refs == 1 && gTable.used == 0);
+    }
+}
+
 void emptiedAndAskedForAgain() {
     Rig r;
     Surface s;
@@ -559,6 +625,9 @@ int main() {
     doneMeansAtOnce();
     aHangDoesNotHoldTheProgram();
     theCompositorBehindAWaitingProgram();
+    anOrdinaryProgramsOwnLimit();
+    theCompositorFrameByFrame();
+    theGpuFinishesDuringTheWait();
     emptiedAndAskedForAgain();
     framesLeaveTheSeedAlone();
     theImportIsTheSurfaces();
