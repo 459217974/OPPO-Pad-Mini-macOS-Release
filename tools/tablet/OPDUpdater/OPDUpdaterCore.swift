@@ -13,7 +13,7 @@ public enum OPDUpdaterConstants {
     public static let githubReleasesAPI = "https://api.github.com/repos/459217974/OPPO-Pad-Mini-macOS-Release/releases"
     /// Start of the error for a release list without a signed release. The panel recognizes it.
     public static let noReleaseErrorPrefix = "No signed OTA release found on GitHub Releases"
-    public static let updaterVersion = "2.0.1"
+    public static let updaterVersion = "2.1.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "MH8YJ23A45"
@@ -272,6 +272,28 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.companions = companions
         self.sourceBuild = sourceBuild
     }
+
+    func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
+        if build.release != "unknown" {
+            // An older release is never an update, although its revision differs as well.
+            let order = OPDSemVer.compare(release, build.release)
+            return order > 0 || (order == 0 && !gitSha.isEmpty && !build.git.hasPrefix(gitSha))
+        }
+
+        // "unknown" has no version ordering. A signed release may still differ
+        // by source revision or by an independently repackaged component.
+        let target = gitSha.isEmpty || gitSha == "unknown" ? (sourceBuild?.commit ?? "") : gitSha
+        if !target.isEmpty && target != "unknown" && !build.git.hasPrefix(target) && !target.hasPrefix(build.git) {
+            return true
+        }
+        // The planner always downloads source. Neither that nor a required
+        // re-download of an identical companion proves a change.
+        return diff.items.contains { item in
+            guard item.action == "download" else { return false }
+            return item.kind == "component" ||
+                (item.kind == "companion" && installedCompanionHashes[item.id]?.lowercased() != item.sha256)
+        }
+    }
 }
 
 public struct OPDBuildInfo: Codable, Equatable, Sendable {
@@ -517,6 +539,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var lastCommittedRelease: String?
     public var lastCommittedGitSha: String?
     public var installedCompanionSha256: [String: String]
+    /// `kern.bootsessionuuid` of the boot that last wrote to the next slot. Nil when unknown, as in state files without the field.
+    public var nextWrittenBootSession: String?
 
     public init(
         pendingCommit: OPDPendingCommitRecord? = nil,
@@ -1155,7 +1179,7 @@ public enum OPDDiffPlanner {
             total &+= app.size
             let want = app.sha256.lowercased()
             let cur = installedCompanionHashes[app.id]?.lowercased()
-            if cur == want {
+            if cur == want && (ossOnly || manifest.sourceBuild == nil || app.id != "OPDCamera") {
                 reused &+= app.size
                 skipped += 1
                 items.append(OPDDiffPlanItem(
@@ -1197,9 +1221,13 @@ public enum OPDUnixnuTomlError: Error, LocalizedError, Equatable {
     case missingBootSection
     case missingEntry(String)
     case missingArgsLine(String)
+    case nonPlainBootArgs
+    case dataReset
 
     public var errorDescription: String? {
         switch self {
+        case .nonPlainBootArgs: return "Expected plain, unescaped XNU boot arguments for upgrade"
+        case .dataReset: return "Refusing data-reset during upgrade: it can erase SHNGDATA. Use a non-install image."
         case .missingBootSection: return "unixnu.toml missing [boot] section"
         case .missingEntry(let id): return "unixnu.toml missing [[entry]] with id = \"\(id)\""
         case .missingArgsLine(let id): return "unixnu.toml entry \"\(id)\" missing args = \"...\""
@@ -1217,6 +1245,18 @@ public struct OPDParsedUnixnuToml: Equatable, Sendable {
 }
 
 public enum OPDUnixnuToml {
+    static func validateUpgradeArgs(_ args: String) throws {
+        // UniXNU emits plain tokens but decodes TOML escapes before boot.
+        let invalid = CharacterSet(charactersIn: "\"\\\0").union(.newlines)
+        guard args.rangeOfCharacter(from: invalid) == nil else { throw OPDUnixnuTomlError.nonPlainBootArgs }
+        // RamBlock discards Data for 1 and 2. XNU accepts bare keys and alternate radices.
+        for token in args.components(separatedBy: .whitespaces) where token != "data-reset=0" {
+            if token == "data-reset" || token.hasPrefix("data-reset=") {
+                throw OPDUnixnuTomlError.dataReset
+            }
+        }
+    }
+
     private static func unquote(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.count >= 2 && s.hasPrefix("\"") && s.hasSuffix("\"") {
@@ -1292,6 +1332,7 @@ public enum OPDUnixnuToml {
         maxFailures: Int = 2,
         bootGuardPlatform: String = "qcom-sm8845"
     ) throws -> String {
+        if let newArgs { try validateUpgradeArgs(newArgs) }
         let eol = existing.contains("\r\n") ? "\r\n" : "\n"
         let rawLines = existing.components(separatedBy: eol)
         var out: [String] = []

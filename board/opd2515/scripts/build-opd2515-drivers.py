@@ -2647,15 +2647,14 @@ def _detect_opd_build_identity():
 
     sha_val = env_sha
     rel_val = env_rel
-    repo_used = None
-    for repo_dir in candidates:
-        if not (repo_dir / '.git').exists():
-            continue
-        repo_used = repo_dir
+    # A shallow checkout can have a valid HEAD but no reachable release tag.
+    # Keep the SHA, tag and dirty state tied to the same source checkout.
+    repo_used = next((repo for repo in candidates if (repo / '.git').exists()), None)
+    if repo_used is not None:
         if not sha_val:
             try:
                 sha_val = subprocess.check_output(
-                    ['git', '-C', str(repo_dir), 'rev-parse', '--short=8', 'HEAD'],
+                    ['git', '-C', str(repo_used), 'rev-parse', '--short=8', 'HEAD'],
                     stderr=subprocess.DEVNULL, text=True, timeout=5
                 ).strip()
             except Exception:
@@ -2663,15 +2662,13 @@ def _detect_opd_build_identity():
         if not rel_val:
             try:
                 rel_val = subprocess.check_output(
-                    ['git', '-C', str(repo_dir), 'describe', '--tags', '--abbrev=0'],
+                    ['git', '-C', str(repo_used), 'describe', '--tags', '--abbrev=0'],
                     stderr=subprocess.DEVNULL, text=True, timeout=5
                 ).strip()
             except Exception:
                 pass
-        if sha_val and rel_val:
-            break
     sha_val = sha_val or 'unknown'
-    rel_val = rel_val or 'v0.5.0'
+    rel_val = rel_val or 'unknown'
 
     dirty = False
     dirty_tag = 'clean'

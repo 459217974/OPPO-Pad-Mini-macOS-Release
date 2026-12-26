@@ -51,8 +51,15 @@ if ! command -v zstd >/dev/null 2>&1; then
   exit 1
 fi
 
+# The updater on the tablet only installs kits signed by this team.
+UPDATER_TEAM="$(sed -n 's/.*expectedTeamID = "\([A-Z0-9]*\)".*/\1/p' "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift")"
+
 resolve_sign_id() {
   local sid="${OPD_CODESIGN_ID:-}"
+  if [[ -z "$sid" ]]; then
+    sid="$(security find-identity -v -p codesigning 2>/dev/null \
+      | awk -F'"' -v team="($UPDATER_TEAM)" '/Developer ID Application:/ && index($2, team) { print $2; exit }')"
+  fi
   if [[ -z "$sid" ]]; then
     sid="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
   fi
@@ -64,6 +71,11 @@ resolve_sign_id() {
   fi
   printf '%s' "$sid"
 }
+
+# Every kit is signed with the same identity.
+OPD_CODESIGN_ID="$(resolve_sign_id)"
+export OPD_CODESIGN_ID
+echo "==> Signing with: $OPD_CODESIGN_ID"
 
 # Keep the staged release on the output filesystem so publishing each verified
 # file is a rename. A later build or checksum failure leaves the old set intact.

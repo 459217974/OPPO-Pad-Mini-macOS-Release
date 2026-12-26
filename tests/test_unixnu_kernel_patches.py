@@ -30,6 +30,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 RELEASE_ROOT = Path(__file__).resolve().parents[1]
 BOARD_DIR = RELEASE_ROOT / "board" / "opd2515"
@@ -521,6 +522,54 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         self.assertFalse(bg_changed2)
         self.assertEqual(bg_patched2, bg_patched)
 
+    def test_esp_upgrade_rejects_data_reset_args(self) -> None:
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        # RamBlock 9e5962d NativeRamBlock.cpp:269-272 discards the Data overlay for
+        # 1 and 2. XNU pexpert/gen/bootargs.c also accepts bare keys and other radices.
+        entry = '[[entry]]\ntype = "xnu"\nargs = "{}"\n'
+        for arg in (
+            "data-reset=1", "data-reset=2", "data-reset", "data-reset=01",
+            "data-reset=0x2", "data-reset=0b1", "data-reset=1 data-reset=0",
+            "data-reset=0 data-reset=2", r"data\u002dreset=1", r"-v\tdata-reset=2",
+        ):
+            with self.subTest(arg=arg), self.assertRaises(ValueError):
+                peu.parse_xnu_args(entry.format(f"-v\t{arg} debug=0"))
+
+        # Only the selected XNU args are staged. An install menu can have its
+        # own confirmation arguments, and unrelated keys/values must survive.
+        safe = "-v  data-reset=0 my-data-reset=1 data-reset-log=2 other=data-reset=1"
+        menu = entry.format(safe) + '[[entry]]\nid = "install"\nconfirm_args = ["data-reset=1"]\n'
+        self.assertEqual(peu.parse_xnu_args(menu), safe)
+
+    def test_esp_upgrade_refuses_reset_before_staging(self) -> None:
+        import io
+        import tempfile
+
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        def extract(_image: Path, dest: Path) -> str:
+            for name in peu.PAYLOAD_FILES:
+                (dest / name).write_bytes(b"payload")
+            return '[[entry]]\ntype = "xnu"\nargs = "-v data-reset=1"\n'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image, out = Path(tmp) / "once.img", Path(tmp) / "stage"
+            image.touch()
+            argv = ["prepare_esp_upgrade.py", str(image), "--out", str(out)]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(sys, "stderr", io.StringIO()) as err,
+                mock.patch.object(peu, "extract_ramdisk_bytes", return_value=b""),
+                mock.patch.object(peu, "extract_from_fat32", extract),
+            ):
+                self.assertNotEqual(peu.main(), 0)
+            self.assertIn("data-reset", err.getvalue())
+            self.assertFalse(out.exists())
+
     def test_esp_ui_scale_with_inline_comment(self) -> None:
         sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
         import prepare_esp_upgrade as peu
@@ -723,6 +772,64 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "com.apple.macos.driver.AppleUSBEthernetHost",
             ):
                 self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
+
+    def test_build_identity_without_release_tags(self) -> None:
+        import ast
+        import hashlib
+        import tempfile
+        from unittest import mock
+
+        # Importing the whole driver builder would start a macOS kernel build.
+        # Compile just the production identity function against real Git checkouts.
+        tree = ast.parse(BUILD_DRIVERS_PY.read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_detect_opd_build_identity")
+        ns = dict(os=os, subprocess=subprocess, hashlib=hashlib, Path=Path)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(BUILD_DRIVERS_PY), "exec"), ns)
+        detect = ns[fn.name]
+
+        def git(repo: Path, *args: str) -> str:
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"HOME": tmp, "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}, clear=True
+        ):
+            tagged, shallow = Path(tmp) / "source", Path(tmp) / "shallow"
+            package = Path("board/opd2515/package")
+            (tagged / package).mkdir(parents=True)
+            (tagged / package / "driver.cpp").write_text("original")
+            git(tagged, "init", "-q")
+            git(tagged, "add", "board")
+            git(tagged, "config", "user.name", "Test")
+            git(tagged, "config", "user.email", "test@example.invalid")
+            git(tagged, "commit", "-qm", "fixture")
+            git(tagged, "tag", "v0.5.2")
+            git(tagged, "clone", "-q", "--depth=1", "--no-tags", tagged.as_uri(), str(shallow))
+            sha = git(shallow, "rev-parse", "--short=8", "HEAD")
+            script = Path("board/opd2515/scripts") / BUILD_DRIVERS_PY.name
+            ns["__file__"] = str(shallow / script)
+            ns["KITS"] = tagged / package
+            self.assertEqual(detect(), (sha, "v0.5.2", f"{sha}-clean", False))
+
+            # A tagless personal build must not claim v0.5.0 (issue #139).
+            ns["KITS"] = shallow / package
+            with self.subTest(case="no tags"):
+                self.assertEqual(detect(), (sha, "unknown", f"{sha}-clean", False))
+
+            # A second checkout must not supply a tag or hide dirty board sources.
+            git(tagged, "commit", "--allow-empty", "-qm", "unrelated version")
+            git(tagged, "tag", "v0.6.0")
+            ns["__file__"] = str(tagged / script)
+            (shallow / package / "driver.cpp").write_text("edited")
+            with self.subTest(case="separate script checkout"):
+                actual_sha, release, build_id, dirty = detect()
+                self.assertEqual((actual_sha, release, dirty), (sha, "unknown", True))
+                self.assertRegex(build_id, rf"^{sha}-[0-9a-f]{{8}}$")
+
+            os.environ.update(OPD_BUILD_SHA="abcd1234", OPD_BUILD_RELEASE="v0.5.3")
+            self.assertEqual(detect()[:2], ("abcd1234", "v0.5.3"))
+            os.environ["OPD_BUILD_ID"] = "ota-test"
+            self.assertEqual(detect(), ("abcd1234", "v0.5.3", "ota-test", False))
 
     def test_build_identity_wiring_and_parser(self) -> None:
         # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh

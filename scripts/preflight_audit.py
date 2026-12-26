@@ -1264,7 +1264,8 @@ def gate_c_host_unit_test(
                 "test_build_ota_manifest",
                 ota_manifest_test,
                 [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prepare_esp_upgrade.py",
-                 ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+                 ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
+                 ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift"],
             )
         )
 

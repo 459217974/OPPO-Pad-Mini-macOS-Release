@@ -43,6 +43,65 @@ public enum OPDUpdaterSysError: Error, LocalizedError {
     }
 }
 
+// MARK: - Files That Survive a Power Loss
+
+enum OPDDurableFile {
+    static func flush(_ url: URL) throws {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw OPDUpdaterSysError.stateInvalid("open \(url.lastPathComponent): errno \(errno)") }
+        defer { close(fd) }
+        // The tests only end the process, and the disk of the computer is shared with everything else that runs on it.
+        let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
+        if isolated || fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+    }
+
+    /// The same for files and bundles. Only the last file waits for the disk's own cache, which holds the others too.
+    static func flushTrees(_ roots: [URL]) throws {
+        var last: URL?
+        func write(_ file: URL) throws {
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw OPDUpdaterSysError.stateInvalid("open \(file.lastPathComponent): errno \(errno)") }
+            defer { close(fd) }
+            guard fsync(fd) == 0 else { throw OPDUpdaterSysError.stateInvalid("fsync \(file.lastPathComponent): errno \(errno)") }
+            last = file
+        }
+        for root in roots {
+            guard try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+                try write(root)
+                continue
+            }
+            var failure: Error?
+            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) { failure = $1; return false }
+            while let file = files?.nextObject() as? URL {
+                if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { try write(file) }
+            }
+            if let failure { throw failure }
+        }
+        if let last { try flush(last) }
+    }
+
+    /// Renames `tmp` over `dst` once its content is on the disk.
+    static func replace(dst: URL, with tmp: URL) throws {
+        try flush(tmp)
+        guard rename(tmp.path, dst.path) == 0 else {
+            throw OPDUpdaterSysError.stateInvalid("rename \(dst.lastPathComponent): errno \(errno)")
+        }
+        OPDPowerLossTest.countWrite()
+    }
+}
+
+/// Ends the process after a given number of replaced or removed files, for tests/test_ota_pipeline.py. Only works on the mock ESP.
+enum OPDPowerLossTest {
+    private static var writes = 0
+
+    static func countWrite() {
+        let env = ProcessInfo.processInfo.environment
+        guard env["OPD_OTA_MOCK_ESP_DIR"] != nil, let limit = env["OPD_OTA_TEST_POWER_LOSS_AFTER"].flatMap(Int.init) else { return }
+        writes += 1
+        if writes == limit { _exit(86) }
+    }
+}
+
 // MARK: - Subprocess & Sysctl Helpers
 
 public enum OPDProcessRunner {
@@ -138,6 +197,12 @@ public enum OPDSystemProbe {
     }
 
     public static func writeSysctlInt(_ name: String, value: Int32) -> Int32 {
+        if let dir = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"], !dir.isEmpty {
+            let log = URL(fileURLWithPath: dir).appendingPathComponent("sysctl.log")
+            let old = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            try? Data("\(old)\(name)=\(value)\n".utf8).write(to: log)
+            return 0
+        }
         var v = value
         if sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) != 0 {
             return errno
@@ -229,7 +294,11 @@ public enum OPDSystemProbe {
         let path = supportDirURL.appendingPathComponent(OPDUpdaterConstants.stateFileName)
         let tmp = supportDirURL.appendingPathComponent(OPDUpdaterConstants.stateFileName + ".tmp")
         try data.write(to: tmp, options: .atomic)
-        _ = try FileManager.default.replaceItemAt(path, withItemAt: tmp)
+        try OPDDurableFile.flush(tmp)
+        guard rename(tmp.path, path.path) == 0 else {
+            throw OPDUpdaterSysError.stateInvalid("rename \(path.lastPathComponent): errno \(errno)")
+        }
+        OPDPowerLossTest.countWrite()
     }
 
     public static func isoTimestampNow() -> String {
@@ -695,6 +764,9 @@ public final class OPDLocalPackage {
             let p = dir.appendingPathComponent(c.assetName)
             if FileManager.default.fileExists(atPath: p.path) { map[c.assetName] = p }
         }
+        if let source = manifest.sourceBuild {
+            map[source.sourceTarballAsset] = dir.appendingPathComponent(source.sourceTarballAsset)
+        }
         for app in manifest.companions {
             let p = dir.appendingPathComponent(app.assetName)
             if FileManager.default.fileExists(atPath: p.path) { map[app.assetName] = p }
@@ -984,6 +1056,7 @@ public enum OPDLocalBuilderBridge {
 
     public static func buildFromSourceTarball(
         tarballURL: URL,
+        cameraKit: URL? = nil,
         unixnuCommit: String,
         release: String = "",
         gitSha: String = "",
@@ -1010,6 +1083,9 @@ public enum OPDLocalBuilderBridge {
         }
         if !gitSha.isEmpty {
             args += ["--git-sha", gitSha]
+        }
+        if let cameraKit {
+            args += ["--camera-kit", cameraKit.path]
         }
         proc.arguments = args
         // Compilers write any amount to both streams. One pipe with one reader cannot leave the builder blocked.
@@ -1070,6 +1146,7 @@ public final class OPDUpdaterEngine {
             "Payloads/kernel-next.macho.vroot",
             "Payloads/kernel-next.macho.trustcache",
             "Payloads/kernel-next.macho.gpuaddon",
+            "UniXNU.efi",
             "Drivers/DarwinBoot.efi",
         ]
         var out: [String: String] = [:]
@@ -1121,7 +1198,9 @@ public final class OPDUpdaterEngine {
             currentSlot = "unknown"
         }
 
-        let canPromote = (buildInfo.boot == "esp" && currentSlot == "next" && bootGuard.confirmed && !bootGuard.tripped && state.pendingCommit == nil)
+        // Files written to the next slot in this boot are not the ones that Boot Guard confirmed.
+        let nextReplaced = state.nextWrittenBootSession != nil && state.nextWrittenBootSession == OPDSystemProbe.readBootSession()
+        let canPromote = (buildInfo.boot == "esp" && currentSlot == "next" && bootGuard.confirmed && !bootGuard.tripped && state.pendingCommit == nil && !nextReplaced)
 
         return OPDUpdaterStatus(
             updaterVersion: OPDUpdaterConstants.updaterVersion,
@@ -1254,19 +1333,43 @@ public final class OPDUpdaterEngine {
             ossOnly: ossOnly,
             includeComponents: includeComps
         )
-        let newer = OPDSemVer.compare(manifest.release, st.buildInfo.release) > 0 ||
-            (!manifest.gitSha.isEmpty && !st.buildInfo.git.hasPrefix(manifest.gitSha))
         return OPDCheckResult(
             source: "github_releases",
             releaseTag: fetched.tag,
             signatureVerified: true,
-            updateAvailable: newer,
+            updateAvailable: manifest.hasUpdate(
+                for: st.buildInfo, diff: diff, installedCompanionHashes: state.installedCompanionSha256
+            ),
             canInstall: blockers.isEmpty,
             manifest: manifest,
             blockers: blockers,
             diffPlan: diff,
             assetUrls: fetched.assetUrls
         )
+    }
+
+    private static func writeBootConfig(_ text: String, to tomlURL: URL) throws {
+        let tmp = tomlURL.deletingLastPathComponent().appendingPathComponent(".unixnu.toml.ota-tmp")
+        try Data(text.utf8).write(to: tmp)
+        try OPDDurableFile.replace(dst: tomlURL, with: tmp)
+    }
+
+    /// Copies that a power loss left unfinished take the room that the next update needs.
+    private static func removeUnfinishedCopies(in uniDir: URL) {
+        let payloads = uniDir.appendingPathComponent("Payloads")
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: payloads.path)) ?? []
+        where name.hasPrefix(".kernel-") && name.hasSuffix(".ota-tmp") {
+            try? FileManager.default.removeItem(at: payloads.appendingPathComponent(name))
+        }
+    }
+
+    /// The record goes first: one that names a missing folder could never be completed.
+    private static func forgetPending(_ state: inout OPDUpdaterPersistentState) throws {
+        guard let pending = state.pendingCommit else { return }
+        state.pendingCommit = nil
+        try OPDSystemProbe.saveState(state)
+        try? FileManager.default.removeItem(atPath: pending.pendingDir)
+        OPDPowerLossTest.countWrite()
     }
 
     private static func copyAtomicVerified(from src: URL, to dst: URL, expectedSha: String) throws {
@@ -1282,10 +1385,7 @@ public final class OPDUpdaterEngine {
             try? FileManager.default.removeItem(at: tmp)
             throw OPDUpdaterSysError.hashMismatch(dst.lastPathComponent, expected: expectedSha, actual: writtenSha)
         }
-        if FileManager.default.fileExists(atPath: dst.path) {
-            try FileManager.default.removeItem(at: dst)
-        }
-        try FileManager.default.moveItem(at: tmp, to: dst)
+        try OPDDurableFile.replace(dst: dst, with: tmp)
     }
 
     public static func stageNext(
@@ -1378,6 +1478,7 @@ public final class OPDUpdaterEngine {
             let buildOutDir = dlDir.appendingPathComponent("local-build-out")
             let built = try OPDLocalBuilderBridge.buildFromSourceTarball(
                 tarballURL: srcTar,
+                cameraKit: manifest.companions.first { $0.id == "OPDCamera" }.flatMap { fetchedAssets[$0.assetName] },
                 unixnuCommit: sb.unixnuCommit,
                 release: manifest.release,
                 gitSha: manifest.gitSha,
@@ -1397,114 +1498,154 @@ public final class OPDUpdaterEngine {
 
         let hasKernelPayload = effectiveComponents.contains(where: { $0.espRelpath.contains("kernel-next.macho") })
 
-        // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
-        if !effectiveComponents.isEmpty {
-            onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入更新组件…", fraction: 0.65))
-            try OPDEspMountSession.withMountedESP(writable: true) { mnt in
-                let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
-                let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
-                let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+        // Check the final arguments after local build overrides, before taking a writable ESP lease.
+        if hasKernelPayload { try OPDUnixnuToml.validateUpgradeArgs(effectiveKernelArgs) }
 
-                // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
-                for comp in effectiveComponents {
-                    let rel = comp.espRelpath
-                    if rel.contains("..") || rel.hasPrefix("/") ||
-                        rel.localizedCaseInsensitiveContains("kernel-stable") ||
-                        rel.localizedCaseInsensitiveContains("IDENTITY.BIN") ||
-                        rel.localizedCaseInsensitiveContains("scratch-data.img") {
-                        throw OPDUpdaterSysError.invalidPackage("Forbidden ESP write target in manifest: \(rel)")
-                    }
-                    let targetURL = uniDir.appendingPathComponent(rel)
-                    let stableURL = uniDir.appendingPathComponent(comp.stableRelpath)
+        // The staged companions are recorded while the stable slot is the default: whatever a power loss leaves behind, a new
+        // kernel that starts finds its companions, and an old one drops them.
+        var state = OPDSystemProbe.loadState()
+        let previousPending = state.pendingCommit
+        let pendingBase = OPDSystemProbe.supportDirURL.appendingPathComponent(OPDUpdaterConstants.pendingDirName)
+        let installNow = !hasKernelPayload && (manifest.otaMode == "oss_only" || ossOnly)
+        if !installNow && !manifest.companions.isEmpty {
+            onProgress?(OPDProgressEvent(stage: "stage_companions", message: "暂存随行套件，待重启进新内核后原子切换…", fraction: 0.64))
+            // What an interrupted run left behind.
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: pendingBase.path)) ?? [] {
+                let dir = pendingBase.appendingPathComponent(name)
+                if dir.path != previousPending?.pendingDir { try? FileManager.default.removeItem(at: dir) }
+            }
+            let pendingRoot = pendingBase.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
+            var stagedList: [OPDOtaCompanion] = []
+            for app in manifest.companions {
+                if let dl = fetchedAssets[app.assetName] {
+                    let copy = pendingRoot.appendingPathComponent(app.assetName)
+                    try FileManager.default.copyItem(at: dl, to: copy)
+                    try OPDDurableFile.flush(copy)
+                    stagedList.append(app)
+                }
+            }
+            state.pendingCommit = stagedList.isEmpty ? nil : OPDPendingCommitRecord(
+                release: manifest.release,
+                gitSha: manifest.gitSha,
+                stagedAt: OPDSystemProbe.isoTimestampNow(),
+                pendingDir: pendingRoot.path,
+                companions: stagedList,
+                stagedBootSession: OPDSystemProbe.readBootSession()
+            )
+        } else {
+            state.pendingCommit = nil
+        }
+        var nextTouched = false  // a file of the next slot is about to change
+        var nextSelected = false // the next slot is complete and starts at the next boot
+        do {
+            if !hasKernelPayload { try OPDSystemProbe.saveState(state) }
+            // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
+            if !effectiveComponents.isEmpty {
+                onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入更新组件…", fraction: 0.65))
+                try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+                    let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
+                    let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
+                    let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                    removeUnfinishedCopies(in: uniDir)
 
-                    // Check if target already matches SHA-256
-                    if FileManager.default.fileExists(atPath: targetURL.path),
-                       let curSha = try? OPDOtaCrypto.sha256Hex(fileURL: targetURL),
-                       curSha.lowercased() == comp.sha256.lowercased() {
-                        continue
-                    }
-                    if let downloaded = fetchedAssets[comp.assetName] {
-                        try copyAtomicVerified(from: downloaded, to: targetURL, expectedSha: comp.sha256)
-                        if comp.id == "UniXNU.efi" {
-                            let bootFallback = mnt.appendingPathComponent("EFI/BOOT/BOOTAA64.EFI")
-                            if FileManager.default.fileExists(atPath: bootFallback.path) {
-                                try copyAtomicVerified(from: downloaded, to: bootFallback, expectedSha: comp.sha256)
-                            }
+                    // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
+                    for comp in effectiveComponents {
+                        let rel = comp.espRelpath
+                        if rel.contains("..") || rel.hasPrefix("/") ||
+                            rel.localizedCaseInsensitiveContains("kernel-stable") ||
+                            rel.localizedCaseInsensitiveContains("IDENTITY.BIN") ||
+                            rel.localizedCaseInsensitiveContains("scratch-data.img") {
+                            throw OPDUpdaterSysError.invalidPackage("Forbidden ESP write target in manifest: \(rel)")
                         }
-                    } else if FileManager.default.fileExists(atPath: stableURL.path),
-                              let stSha = try? OPDOtaCrypto.sha256Hex(fileURL: stableURL),
-                              stSha.lowercased() == comp.sha256.lowercased() {
-                        try copyAtomicVerified(from: stableURL, to: targetURL, expectedSha: comp.sha256)
-                    } else {
-                        throw OPDUpdaterSysError.invalidPackage("Component \(comp.id) missing source and no matching local stable copy")
-                    }
-                }
+                        let targetURL = uniDir.appendingPathComponent(rel)
+                        let stableURL = uniDir.appendingPathComponent(comp.stableRelpath)
 
-                // Patch ONLY macos-next args + default="macos-next" when a kernel payload was staged
-                if hasKernelPayload {
-                    let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
-                    let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
-                    try patchedToml.write(to: tomlTmp, atomically: true, encoding: .utf8)
-                    if FileManager.default.fileExists(atPath: tomlURL.path) {
-                        try FileManager.default.removeItem(at: tomlURL)
+                        // Check if target already matches SHA-256
+                        if FileManager.default.fileExists(atPath: targetURL.path),
+                           let curSha = try? OPDOtaCrypto.sha256Hex(fileURL: targetURL),
+                           curSha.lowercased() == comp.sha256.lowercased() {
+                            continue
+                        }
+                        if rel.localizedCaseInsensitiveContains("kernel-next") && !nextTouched {
+                            // Until every file of the next slot is in place, the tablet has to start the stable slot.
+                            let stableKernel = uniDir.appendingPathComponent("Payloads/kernel-stable.macho")
+                            if OPDUnixnuToml.parse(existingToml).defaultEntry != "macos-stable",
+                               FileManager.default.fileExists(atPath: stableKernel.path) {
+                                try writeBootConfig(OPDUnixnuToml.patchForRollback(existingToml), to: tomlURL)
+                                sync()
+                            }
+                            nextTouched = true
+                            state.nextWrittenBootSession = OPDSystemProbe.readBootSession()
+                            try OPDSystemProbe.saveState(state)
+                        }
+                        if let downloaded = fetchedAssets[comp.assetName] {
+                            try copyAtomicVerified(from: downloaded, to: targetURL, expectedSha: comp.sha256)
+                            if comp.id == "UniXNU.efi" {
+                                let bootFallback = mnt.appendingPathComponent("EFI/BOOT/BOOTAA64.EFI")
+                                if FileManager.default.fileExists(atPath: bootFallback.path) {
+                                    try copyAtomicVerified(from: downloaded, to: bootFallback, expectedSha: comp.sha256)
+                                }
+                            }
+                        } else if FileManager.default.fileExists(atPath: stableURL.path),
+                                  let stSha = try? OPDOtaCrypto.sha256Hex(fileURL: stableURL),
+                                  stSha.lowercased() == comp.sha256.lowercased() {
+                            try copyAtomicVerified(from: stableURL, to: targetURL, expectedSha: comp.sha256)
+                        } else {
+                            throw OPDUpdaterSysError.invalidPackage("Component \(comp.id) missing source and no matching local stable copy")
+                        }
                     }
-                    try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
-                }
 
-                // Re-verify all target components on ESP before unmount + fsck_msdos -n + lease relock
-                onProgress?(OPDProgressEvent(stage: "esp_verify", message: "复核 p17 SHA-256 并回锁只读…", fraction: 0.85))
-                for comp in effectiveComponents {
-                    let targetURL = uniDir.appendingPathComponent(comp.espRelpath)
-                    let actual = try OPDOtaCrypto.sha256Hex(fileURL: targetURL)
-                    guard actual.lowercased() == comp.sha256.lowercased() else {
-                        throw OPDUpdaterSysError.hashMismatch(comp.espRelpath, expected: comp.sha256, actual: actual)
+                    // Re-verify all target components on ESP before unmount + fsck_msdos -n + lease relock
+                    onProgress?(OPDProgressEvent(stage: "esp_verify", message: "复核 p17 SHA-256 并回锁只读…", fraction: 0.85))
+                    for comp in effectiveComponents {
+                        let targetURL = uniDir.appendingPathComponent(comp.espRelpath)
+                        let actual = try OPDOtaCrypto.sha256Hex(fileURL: targetURL)
+                        guard actual.lowercased() == comp.sha256.lowercased() else {
+                            throw OPDUpdaterSysError.hashMismatch(comp.espRelpath, expected: comp.sha256, actual: actual)
+                        }
+                    }
+
+                    // Patch ONLY macos-next args + default="macos-next", after every payload is on the disk
+                    if hasKernelPayload {
+                        if !nextTouched { try OPDSystemProbe.saveState(state) }
+                        sync()
+                        let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
+                        try writeBootConfig(patchedToml, to: tomlURL)
+                        nextSelected = true
                     }
                 }
             }
+        } catch {
+            // The new kernel starts at the next boot, so it keeps its companions.
+            if nextSelected { throw error }
+            // An update that waited for the reboot stays valid as long as its files in the next slot are untouched.
+            if let failed = state.pendingCommit { try? FileManager.default.removeItem(atPath: failed.pendingDir) }
+            state = OPDSystemProbe.loadState()
+            state.pendingCommit = nextTouched ? nil : previousPending
+            try? OPDSystemProbe.saveState(state)
+            throw error
+        }
+        if let previousPending { try? FileManager.default.removeItem(atPath: previousPending.pendingDir) }
+        state = OPDSystemProbe.loadState()
+        // After failed starts Boot Guard keeps starting the stable slot, whatever the default is, until its record is cleared.
+        if nextSelected && curSt.bootGuard.tripped {
+            let rc = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+            guard rc == 0 else {
+                throw OPDUpdaterSysError.stateInvalid("Boot Guard still blocks the next slot: errno \(rc). Install the update again.")
+            }
         }
 
-        // Stage companions: deferred two-stage commit when a new kernel was staged,
-        // or immediate atomic install for pure oss_only companion/EFI updates!
-        var state = OPDSystemProbe.loadState()
-        if !manifest.companions.isEmpty && !hasKernelPayload && (manifest.otaMode == "oss_only" || ossOnly) {
+        // Without a new kernel the companions are installed right away.
+        if installNow && !manifest.companions.isEmpty {
             onProgress?(OPDProgressEvent(stage: "stage_companions", message: "原子更新开源随行套件…", fraction: 0.92))
-            let installed = try installCompanions(from: dlDir, companions: manifest.companions, reloadProcesses: true)
+            let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
+            let installed = try installCompanions(from: dlDir, companions: downloaded, reloadProcesses: true)
             for (k, v) in installed {
                 state.installedCompanionSha256[k] = v
             }
             state.lastCommittedRelease = manifest.release
             state.lastCommittedGitSha = manifest.gitSha
-            state.pendingCommit = nil
-        } else if !manifest.companions.isEmpty {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: "暂存随行套件，待重启进新内核后原子切换…", fraction: 0.92))
-            let pendingRoot = OPDSystemProbe.supportDirURL
-                .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
-                .appendingPathComponent(manifest.release)
-            if FileManager.default.fileExists(atPath: pendingRoot.path) {
-                try FileManager.default.removeItem(at: pendingRoot)
-            }
-            try FileManager.default.createDirectory(at: pendingRoot, withIntermediateDirectories: true)
-
-            var stagedList: [OPDOtaCompanion] = []
-            for app in manifest.companions {
-                if let dl = fetchedAssets[app.assetName] {
-                    let dst = pendingRoot.appendingPathComponent(app.assetName)
-                    try FileManager.default.copyItem(at: dl, to: dst)
-                    stagedList.append(app)
-                }
-            }
-            if !stagedList.isEmpty {
-                state.pendingCommit = OPDPendingCommitRecord(
-                    release: manifest.release,
-                    gitSha: manifest.gitSha,
-                    stagedAt: OPDSystemProbe.isoTimestampNow(),
-                    pendingDir: pendingRoot.path,
-                    companions: stagedList,
-                    stagedBootSession: OPDSystemProbe.readBootSession()
-                )
-            }
-        } else {
-            state.pendingCommit = nil
         }
         // Clear stale rollback notice once a new candidate is cleanly staged
         state.lastRollback = nil
@@ -1517,7 +1658,7 @@ public final class OPDUpdaterEngine {
         return status()
     }
 
-    public static func verifyBundleSignature(at bundleURL: URL, expectedTeamID: String) throws {
+    public static func verifyBundleSignature(at bundleURL: URL, expectedTeamID: String, identifier: String) throws {
         if ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] == "1" {
             return
         }
@@ -1527,7 +1668,11 @@ public final class OPDUpdaterEngine {
             throw OPDUpdaterSysError.codeSignFailed("SecStaticCodeCreateWithPath failed (\(st1)) for \(bundleURL.lastPathComponent)")
         }
         var req: SecRequirement?
-        let reqStr = "anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamID)\""
+        guard expectedTeamID.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil,
+              identifier.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+            throw OPDUpdaterSysError.invalidPackage("Invalid signing requirement")
+        }
+        let reqStr = "identifier \"\(identifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamID)\""
         let stReq = SecRequirementCreateWithString(reqStr as CFString, [], &req)
         guard stReq == errSecSuccess, let requirement = req else {
             throw OPDUpdaterSysError.codeSignFailed("Failed to construct SecRequirement for team \(expectedTeamID)")
@@ -1540,100 +1685,235 @@ public final class OPDUpdaterEngine {
         }
     }
 
+    private struct KitFile {
+        let name: String
+        let target: String
+        let codeID: String?
+        let mode: mode_t?
+
+        init(_ target: String, codeID: String? = nil, mode: mode_t? = nil, name: String? = nil) {
+            self.target = target
+            self.name = name ?? URL(fileURLWithPath: target).lastPathComponent
+            self.codeID = codeID
+            self.mode = mode
+        }
+    }
+
+    private static let unlockDir = "/Library/Application Support/org.unixnu.OPDUnlock"
+    private static let exitPlist = "/Library/LaunchDaemons/org.unixnu.opd-exit.plist"
+
+    /// The first file tells whether the kit is installed.
+    private static func kitFiles(_ app: OPDOtaCompanion) -> [KitFile] {
+        switch app.id {
+        case "OPDUnlock":
+            // Same places as tools/tablet/OPDUnlock/install.sh: the service is always there, the lock screen plugin and
+            // opd-exit only when they were chosen. The packaged plugin is what the control center installs from.
+            let plugin = "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"
+            var files = [
+                KitFile("\(unlockDir)/opd-unlockd", codeID: "opd-unlockd", mode: 0o700),
+                KitFile("/usr/local/bin/opd-unlock-ctl", codeID: "opd-unlock-ctl", mode: 0o755),
+                KitFile("\(unlockDir)/restore_authdb.sh", mode: 0o700),
+                KitFile("/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist", mode: 0o644),
+                KitFile("\(unlockDir)/plugin/OPDUnlockPlugin.bundle", codeID: "org.unixnu.OPDUnlockPlugin"),
+            ]
+            if FileManager.default.fileExists(atPath: kitDestination(plugin).path) {
+                files.append(KitFile(plugin, codeID: "org.unixnu.OPDUnlockPlugin"))
+            }
+            if FileManager.default.fileExists(atPath: kitDestination(exitPlist).path) {
+                files.append(KitFile("\(unlockDir)/opd-exit", codeID: "opd-exit", mode: 0o700))
+                files.append(KitFile(exitPlist, mode: 0o644))
+            }
+            return files
+        case "OPDPenBridge":
+            return [
+                KitFile("/Applications/OPDPenBridge.app", codeID: "org.unixnu.opd-pen-bridge"),
+                KitFile("~/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist", mode: 0o644),
+            ]
+        case "OPDCamera":
+            return [
+                KitFile("~/Library/OPDCamera/OPDCamera.systemextension", codeID: "org.unixnu.opd-camera"),
+                KitFile("~/Library/LaunchAgents/org.unixnu.opd-camera.plist", mode: 0o644,
+                        name: "org.unixnu.opd-camera.user.plist"),
+            ]
+        case "opd-hw-check":
+            return [KitFile("~/bin/opd-hw-check", codeID: "opd-hw-check", mode: 0o755)]
+        default:
+            return [KitFile(app.installPath, codeID: app.bundleId)]
+        }
+    }
+
+    private static func kitDestination(_ path: String) -> URL {
+        let expanded = path.replacingOccurrences(of: "~/", with: "/Users/macos/", options: .anchored)
+        if let esp = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] {
+            return URL(fileURLWithPath: esp).appendingPathComponent("installed").appendingPathComponent(expanded)
+        }
+        return URL(fileURLWithPath: expanded)
+    }
+
+    /// Only loading a job again makes launchd read its plist. It refuses until the old process has ended.
+    private static func reloadJob(_ label: String) {
+        _ = try? OPDProcessRunner.run("/bin/launchctl", ["bootout", "system/\(label)"])
+        for _ in 0..<40 {
+            let out = try? OPDProcessRunner.run("/bin/launchctl", ["bootstrap", "system", "/Library/LaunchDaemons/\(label).plist"])
+            if out?.exitCode == 0 { return }
+            usleep(500_000)
+        }
+        fputs("[opd-updaterd] launchd did not load \(label); it starts at the next boot\n", stderr)
+    }
+
     public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false) throws -> [String: String] {
+        let fm = FileManager.default
+        let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
+        let scratch = fm.temporaryDirectory.appendingPathComponent("opd-kits-\(UUID().uuidString)")
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var keepBackups = false
+        defer { if !keepBackups { try? fm.removeItem(at: scratch) } }
         var installedHashes: [String: String] = [:]
         var toReload: [String] = []
         var daemonBinaryUpdated = false
+        var files: [(source: URL, target: URL)] = []
         for app in companions {
             let archive = dir.appendingPathComponent(app.assetName)
-            guard FileManager.default.fileExists(atPath: archive.path) else {
-                throw OPDUpdaterSysError.invalidPackage("Pending companion archive missing: \(app.assetName)")
-            }
             let sha = try OPDOtaCrypto.sha256Hex(fileURL: archive)
             guard sha.lowercased() == app.sha256.lowercased() else {
                 throw OPDUpdaterSysError.hashMismatch(app.assetName, expected: app.sha256, actual: sha)
             }
-
-            let targetURL = URL(fileURLWithPath: app.installPath)
-            let parentDir = targetURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-
-            let stageDir = parentDir.appendingPathComponent(".\(targetURL.lastPathComponent).ota-stage-\(UUID().uuidString.prefix(8))")
-            try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: stageDir) }
-
-            _ = try OPDProcessRunner.check("/usr/bin/tar", ["-xf", archive.path, "-C", stageDir.path])
-            let extractedBundle = stageDir.appendingPathComponent(targetURL.lastPathComponent)
-            guard FileManager.default.fileExists(atPath: extractedBundle.path) else {
-                throw OPDUpdaterSysError.invalidPackage("Companion archive \(app.assetName) did not unpack \(targetURL.lastPathComponent)")
+            let members = kitFiles(app)
+            let targetURL = kitDestination(members[0].target)
+            // Optional kits only update existing installations. In particular, never enable
+            // the login plugin or install a camera agent on a machine without one.
+            if ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"].contains(app.id) && !fm.fileExists(atPath: targetURL.path) {
+                continue
             }
-
-            let team = app.teamId.isEmpty ? OPDUpdaterConstants.expectedTeamID : app.teamId
-            try verifyBundleSignature(at: extractedBundle, expectedTeamID: team)
-
-            let backupURL = parentDir.appendingPathComponent(".\(targetURL.lastPathComponent).ota-backup-\(UUID().uuidString.prefix(8))")
-            let hadOld = FileManager.default.fileExists(atPath: targetURL.path)
-            if hadOld {
-                try FileManager.default.moveItem(at: targetURL, to: backupURL)
+            let stage = scratch.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+            _ = try OPDProcessRunner.check("/usr/bin/tar", ["-xf", archive.path, "-C", stage.path])
+            // The archive names the owner on the build machine, whose number may be that of a user here.
+            func own(_ url: URL, like model: URL?) throws {
+                guard geteuid() == 0 else { return }
+                var st = stat()
+                if let model, lstat(model.path, &st) != 0 { throw OPDUpdaterSysError.stateInvalid("stat \(model.path): errno \(errno)") }
+                _ = try OPDProcessRunner.check("/usr/sbin/chown", ["-R", "-P", "\(st.st_uid):\(st.st_gid)", url.path])
+                _ = try OPDProcessRunner.check("/bin/chmod", ["-R", "-P", "go-w", url.path])
             }
-            do {
-                try FileManager.default.moveItem(at: extractedBundle, to: targetURL)
-                if hadOld {
-                    try? FileManager.default.removeItem(at: backupURL)
+            let team = OPDUpdaterConstants.expectedTeamID
+            guard app.teamId.isEmpty || app.teamId == team else {
+                throw OPDUpdaterSysError.codeSignFailed("\(app.id) is signed by team \(app.teamId), this fork only installs \(team)")
+            }
+            var staged = Set<String>()
+            for member in members {
+                var source = stage.appendingPathComponent(member.name)
+                let target = kitDestination(member.target)
+                guard fm.fileExists(atPath: source.path),
+                      try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                    throw OPDUpdaterSysError.invalidPackage("Missing or linked kit member: \(member.name)")
                 }
-            } catch {
-                if hadOld && FileManager.default.fileExists(atPath: backupURL.path) {
-                    try? FileManager.default.moveItem(at: backupURL, to: targetURL)
+                if let identifier = member.codeID {
+                    try verifyBundleSignature(at: source, expectedTeamID: team, identifier: identifier)
                 }
-                throw error
+                if let mode = member.mode {
+                    try fm.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: source.path)
+                }
+                if !staged.insert(member.name).inserted {
+                    // Each place gets its own copy, because the replaced file ends up where the new one was.
+                    let copy = scratch.appendingPathComponent(UUID().uuidString)
+                    try fm.copyItem(at: source, to: copy)
+                    source = copy
+                }
+                if member.target.hasPrefix("~/") {
+                    try own(source, like: target.deletingLastPathComponent())
+                } else if member.target.hasPrefix("/Applications/") && fm.fileExists(atPath: target.path) {
+                    try own(source, like: target)
+                } else {
+                    try own(source, like: nil)
+                }
+                files.append((source, target))
+            }
+            // Stage the installed daemon and its Python helpers in the same transaction.
+            let helperDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater")
+            if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && geteuid() == 0 &&
+                !isolated && fm.fileExists(atPath: helperDir.path) {
+                let contents = stage.appendingPathComponent(members[0].name).appendingPathComponent("Contents")
+                func stageHelper(_ bundled: URL) throws {
+                    let copy = scratch.appendingPathComponent(UUID().uuidString)
+                    try fm.copyItem(at: bundled, to: copy)
+                    try own(copy, like: nil)
+                    try fm.setAttributes([.posixPermissions: bundled.pathExtension == "py" ? 0o644 : 0o755], ofItemAtPath: copy.path)
+                    files.append((copy, helperDir.appendingPathComponent(bundled.lastPathComponent)))
+                }
+                try stageHelper(contents.appendingPathComponent("Helpers/opd-updater"))
+                for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
+                    try stageHelper(contents.appendingPathComponent("Resources/ota").appendingPathComponent(scriptName))
+                }
+                daemonBinaryUpdated = true
+            }
+            if app.id == "OPDUnlock" {
+                let pluginDir = kitDestination("\(unlockDir)/plugin")
+                if !fm.fileExists(atPath: pluginDir.path) {
+                    try fm.createDirectory(at: pluginDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+                }
             }
             installedHashes[app.id] = sha
-            let execName = targetURL.deletingPathExtension().lastPathComponent
-            if !execName.isEmpty {
-                toReload.append(execName)
-            }
-
-            // Keep root LaunchDaemon / CLI binary & helper scripts synced with newly committed OPDTouchControl.app
-            if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && geteuid() == 0 {
-                let bundledHelper = targetURL.appendingPathComponent("Contents/Helpers/opd-updater")
-                let installDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater")
-                let installedBin = installDir.appendingPathComponent("opd-updater")
-                if FileManager.default.isExecutableFile(atPath: bundledHelper.path),
-                   FileManager.default.fileExists(atPath: installDir.path) {
-                    let oldSha = try? OPDOtaCrypto.sha256Hex(fileURL: installedBin)
-                    let newSha = try? OPDOtaCrypto.sha256Hex(fileURL: bundledHelper)
-                    let tmpBin = installDir.appendingPathComponent(".opd-updater.ota-tmp")
-                    try? FileManager.default.removeItem(at: tmpBin)
-                    if (try? FileManager.default.copyItem(at: bundledHelper, to: tmpBin)) != nil {
-                        _ = chmod(tmpBin.path, 0o755)
-                        if (try? FileManager.default.replaceItemAt(installedBin, withItemAt: tmpBin)) != nil, oldSha != newSha {
-                            daemonBinaryUpdated = true
-                        }
-                    }
-                    let otaResDir = targetURL.appendingPathComponent("Contents/Resources/ota")
-                    for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
-                        let srcScript = otaResDir.appendingPathComponent(scriptName)
-                        let dstScript = installDir.appendingPathComponent(scriptName)
-                        if FileManager.default.isReadableFile(atPath: srcScript.path) {
-                            let tmpS = installDir.appendingPathComponent(".\(scriptName).ota-tmp")
-                            try? FileManager.default.removeItem(at: tmpS)
-                            if (try? FileManager.default.copyItem(at: srcScript, to: tmpS)) != nil {
-                                _ = chmod(tmpS.path, 0o644)
-                                _ = try? FileManager.default.replaceItemAt(dstScript, withItemAt: tmpS)
-                            }
-                        }
-                    }
-                }
+            if ["OPDTouchControl", "OPDCamera", "OPDPenBridge"].contains(app.id) {
+                toReload.append(targetURL.deletingPathExtension().lastPathComponent)
             }
         }
 
+        // Move old inodes into the private staging directory. Roll back all earlier
+        // members if a later replacement fails, before recording any receipts.
+        var changed: [(source: URL, parent: Int32, name: String, existed: Bool)] = []
+        defer { for item in changed { close(item.parent) } }
+        let targets = Set(files.map { $0.target.standardizedFileURL })
+        guard targets.count == files.count else {
+            throw OPDUpdaterSysError.invalidPackage("Duplicate companion target")
+        }
+        try OPDDurableFile.flushTrees(files.map(\.source))
+        do {
+            for (source, target) in files {
+                // Pin the parent through rollback, including in the user's writable home.
+                let parent = target.deletingLastPathComponent().path
+                // Darwin aliases /var and /tmp to their /private counterparts.
+                let path = parent.hasPrefix("/var/") || parent.hasPrefix("/tmp/") ? "/private" + parent : parent
+                let dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard dir >= 0 else {
+                    throw OPDUpdaterSysError.invalidPackage("Missing or linked parent for \(target.lastPathComponent)")
+                }
+                let name = target.lastPathComponent
+                var attributes = stat()
+                let existed = fstatat(dir, name, &attributes, AT_SYMLINK_NOFOLLOW) == 0
+                let flags = existed ? RENAME_SWAP : RENAME_EXCL
+                guard renameatx_np(AT_FDCWD, source.path, dir, name, UInt32(flags)) == 0 else {
+                    let message = String(cString: strerror(errno))
+                    close(dir)
+                    throw OPDUpdaterSysError.stateInvalid("Cannot replace \(name): \(message)")
+                }
+                changed.append((source, dir, name, existed))
+                OPDPowerLossTest.countWrite()
+            }
+        } catch {
+            for item in changed.reversed() {
+                let flags = item.existed ? RENAME_SWAP : RENAME_EXCL
+                if renameatx_np(item.parent, item.name, AT_FDCWD, item.source.path, UInt32(flags)) != 0 {
+                    keepBackups = true
+                }
+            }
+            if keepBackups {
+                throw OPDUpdaterSysError.stateInvalid("Incomplete rollback; backups retained at \(scratch.path)")
+            }
+            throw error
+        }
         // L-21: Swap disk bundles FIRST, then trigger clean post-swap respawn so LaunchAgent/launchd loads the new inode.
-        if reloadProcesses && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" {
+        if !isolated && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" &&
+            (reloadProcesses || !installedHashes.isEmpty) {
             for procName in toReload {
                 let delay: TimeInterval = (procName == "OPDTouchControl") ? 1.0 : 0.2
                 DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
                     _ = try? OPDProcessRunner.run("/usr/bin/pkill", ["-x", procName])
                 }
+            }
+            if installedHashes["OPDUnlock"] != nil {
+                reloadJob("org.unixnu.opd-unlockd")
+                if fm.fileExists(atPath: exitPlist) { reloadJob("org.unixnu.opd-exit") }
             }
             if daemonBinaryUpdated {
                 DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
@@ -1778,9 +2058,7 @@ public final class OPDUpdaterEngine {
                     tripped: bootGuard.tripped,
                     reason: reason
                 )
-                try? FileManager.default.removeItem(atPath: p.pendingDir)
-                state.pendingCommit = nil
-                try OPDSystemProbe.saveState(state)
+                try forgetPending(&state)
             }
             return ("rolled_back_kept_old", status())
         case .commitNow:
@@ -1789,9 +2067,7 @@ public final class OPDUpdaterEngine {
             for (k, v) in hashes { state.installedCompanionSha256[k] = v }
             state.lastCommittedRelease = p.release
             state.lastCommittedGitSha = p.gitSha
-            try? FileManager.default.removeItem(atPath: p.pendingDir)
-            state.pendingCommit = nil
-            try OPDSystemProbe.saveState(state)
+            try forgetPending(&state)
             return ("committed", status())
         }
     }
@@ -1816,6 +2092,13 @@ public final class OPDUpdaterEngine {
                 throw OPDUnixnuTomlError.missingArgsLine("macos-next")
             }
 
+            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
+            removeUnfinishedCopies(in: uniDir)
+            // The default can be the stable slot here, after a rollback for example. While its files change, the next slot starts.
+            if parsed.defaultEntry != "macos-next" {
+                try writeBootConfig(OPDUnixnuToml.patch(existingToml, defaultEntry: "macos-next"), to: tomlURL)
+                sync()
+            }
             let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
             var copied: [(URL, String)] = []
             for suf in suffixes {
@@ -1829,20 +2112,14 @@ public final class OPDUpdaterEngine {
                 copied.append((dst, srcSha))
             }
 
-            let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
-            let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
-            try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
-            if FileManager.default.fileExists(atPath: tomlURL.path) {
-                try FileManager.default.removeItem(at: tomlURL)
-            }
-            try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
-
             for (dst, want) in copied {
                 let actual = try OPDOtaCrypto.sha256Hex(fileURL: dst)
                 guard actual == want else {
                     throw OPDUpdaterSysError.hashMismatch(dst.lastPathComponent, expected: want, actual: actual)
                 }
             }
+            sync()
+            try writeBootConfig(patched, to: tomlURL)
         }
         // Reset Boot Guard cell cleanly to non-pending
         _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
@@ -1855,20 +2132,11 @@ public final class OPDUpdaterEngine {
             let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
             let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
             let patched = try OPDUnixnuToml.patchForRollback(existingToml)
-            let tomlTmp = uniDir.appendingPathComponent(".unixnu.toml.ota-tmp")
-            try patched.write(to: tomlTmp, atomically: true, encoding: .utf8)
-            if FileManager.default.fileExists(atPath: tomlURL.path) {
-                try FileManager.default.removeItem(at: tomlURL)
-            }
-            try FileManager.default.moveItem(at: tomlTmp, to: tomlURL)
+            try writeBootConfig(patched, to: tomlURL)
         }
         // Clear pending companions if any so stable stays intact
         var state = OPDSystemProbe.loadState()
-        if let p = state.pendingCommit {
-            try? FileManager.default.removeItem(atPath: p.pendingDir)
-            state.pendingCommit = nil
-            try? OPDSystemProbe.saveState(state)
-        }
+        try? forgetPending(&state)
         _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
         return status()
     }
