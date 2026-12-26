@@ -5,7 +5,8 @@
 
 1. Every patch is a git format-patch of drivers/AdrenoMetal with its base commit, wired into setup_build.sh.
 2. check_tree() on a scratch repository: a missing, partly applied or reverted patch and any other change are refused,
-   the tree with every patch applied is accepted; source_digest() hashes what UniXNU's plugin build hashes.
+   the tree with every patch applied is accepted; source_digest() hashes what UniXNU's plugin build hashes;
+   split_by_path() and unexpected_paths() tell a patch that is partly in the tree and changes no patch makes.
 3. With work/UniXNU checked out: the patches apply to its drivers/AdrenoMetal, or are already applied there.
 """
 from __future__ import annotations
@@ -154,6 +155,27 @@ class TestCheckTree(unittest.TestCase):
         (self.repo / "Other.h").write_text("changed\n")
         with self.assertRaises(self.mod.PatchStateError):
             self.mod.check_tree(self.repo, empty)
+
+    def test_split_by_path_finds_the_part_of_a_patch_in_the_tree(self) -> None:
+        first = self.patch_dir / "0001-first.patch"
+        self.assertEqual(self.mod.split_by_path(self.repo, first), (set(), {"Frontend.mm", "Reflection.h"}))
+        (self.repo / "Frontend.mm").write_text("one\nTWO\nthree\n")
+        self.assertEqual(self.mod.split_by_path(self.repo, first), ({"Frontend.mm"}, {"Reflection.h"}))
+        self.mod.revert_part(self.repo, first, {"Frontend.mm"})
+        self.assertEqual(self.mod.changed_paths(self.repo), set())
+        (self.repo / "Frontend.mm").write_text("one\nmine\nthree\n")
+        self.assertIsNone(self.mod.split_by_path(self.repo, first))
+
+    def test_unexpected_paths_compares_with_head_and_the_patches(self) -> None:
+        listed = self.mod.patches(self.patch_dir)
+        self.apply_all()
+        (self.repo / "build.log").write_text("a build product\n")
+        self.assertEqual(self.mod.unexpected_paths(self.repo, listed), set())
+        self.assertEqual(self.mod.unexpected_paths(self.repo, listed[:1]), {"Frontend.mm"})
+        self.assertEqual(self.mod.unexpected_paths(self.repo, []), {"Frontend.mm"})
+        (self.repo / "Reflection.h").write_text("new\nmore\n")
+        (self.repo / "Other.h").write_text("changed\n")
+        self.assertEqual(self.mod.unexpected_paths(self.repo, listed), {"Reflection.h", "Other.h"})
 
     def test_source_digest_is_the_plugin_builds(self) -> None:
         self.apply_all()

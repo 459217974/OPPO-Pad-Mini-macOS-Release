@@ -733,11 +733,13 @@ SOURCE_PATCHES = (
 )
 # workspace/<this>/<patch directory> holds a copy of every patch this builder put into that working tree and has not taken
 # out, so the next build can take out exactly those after this source tree is gone; patches HEAD already contains are not
-# recorded. The copy is written as <patch>.pending before the patch is applied and renamed to <patch> once it is, so an
-# interrupted build leaves a pending copy, and whether that patch reached the tree is decided when it is taken out. The
-# directory exists once a checkout is recorded; a checkout without one was patched by setup_build.sh outside init_builder.
+# recorded. A copy is <patch>.pending from just before its patch is applied until it is, <patch> while the patch is in the
+# tree, and <patch>.reverting from just before the patch is taken out until it is out, so at any moment every patch the
+# tree may carry has a copy, and the suffix says which step an interrupted build was in. The directory exists once a
+# checkout is recorded; a checkout without one was patched by setup_build.sh outside init_builder.
 APPLIED_PATCHES_REL = Path("applied-patches")
 PENDING_SUFFIX = ".pending"
+REVERTING_SUFFIX = ".reverting"
 
 
 def _same_patches(first: list[Path], second: list[Path]) -> bool:
@@ -746,10 +748,15 @@ def _same_patches(first: list[Path], second: list[Path]) -> bool:
 
 
 def _recorded(record: Path) -> list[Path]:
-    """The record's patches in the order they were applied, a pending one included."""
+    """The record's copies in the order their patches were applied, pending and reverting ones included."""
     if not record.is_dir():
         return []
-    return sorted(p for p in record.iterdir() if p.name.endswith((".patch", ".patch" + PENDING_SUFFIX)))
+    return sorted(p for p in record.iterdir()
+                  if p.name.endswith((".patch", ".patch" + PENDING_SUFFIX, ".patch" + REVERTING_SUFFIX)))
+
+
+def _patch_name(copy: Path) -> str:
+    return copy.name.removesuffix(PENDING_SUFFIX).removesuffix(REVERTING_SUFFIX)
 
 
 def _git_out(checkout: Path, *args: str) -> subprocess.CompletedProcess:
@@ -777,28 +784,39 @@ def _with_recovery(message: str, commands: list[str]) -> str:
 
 
 def _take_out_recorded(checkout: Path, record: Path, label: str) -> None:
-    """Take the recorded patches out of `checkout`, last first, dropping each copy as its patch leaves the tree, so the
-    record always lists what the tree still carries. A recorded patch whose paths match HEAD, or that HEAD contains, is
-    not in the tree and is only dropped; so is a pending one that is not applied."""
+    """Take the recorded patches out of `checkout`, last first. Each copy is renamed to <patch>.reverting before the
+    tree changes and dropped once its patch is out (see APPLIED_PATCHES_REL). Whatever its suffix, a copy whose paths
+    match HEAD, or whose patch HEAD contains, is only dropped; an applied patch is taken out; a patch that each touched
+    file carries either whole or not at all (an apply or take-out cut short, or a pending copy whose patch never went in)
+    loses the part that is there. A patch the tree carries in any other way stops the build with recovery commands."""
     entries = _recorded(record)
     for index in range(len(entries) - 1, -1, -1):
         entry = entries[index]
+        name = _patch_name(entry)
+        reverting = record / (name + REVERTING_SUFFIX)
         changed = adrenometal_patches.changed_paths(checkout)
         if not adrenometal_patches.touched_paths(entry) & changed or adrenometal_patches.in_head(checkout, entry):
             entry.unlink()
             continue
         if adrenometal_patches.is_applied(checkout, entry):
-            adrenometal_patches.revert_patch(checkout, entry, label)
-            entry.unlink()
+            os.replace(entry, reverting)
+            adrenometal_patches.revert_patch(checkout, reverting, label, name=name)
+            reverting.unlink()
             continue
-        if entry.name.endswith(PENDING_SUFFIX):
-            entry.unlink()
+        split = adrenometal_patches.split_by_path(checkout, entry)
+        if split is not None:
+            present, _absent = split
+            os.replace(entry, reverting)
+            adrenometal_patches.revert_part(checkout, reverting, present)
+            if present:
+                print(f"  {label} patch {name}: partly in the tree ({', '.join(sorted(present))}), taken out")
+            reverting.unlink()
             continue
         remaining = entries[:index + 1]
         paths = set().union(*(adrenometal_patches.touched_paths(p) for p in remaining)) & changed
         raise adrenometal_patches.PatchStateError(_with_recovery(
-            f"{label} patch {entry.name.removesuffix(PENDING_SUFFIX)} cannot be taken out of {checkout}: the files it "
-            f"changed were changed again ({', '.join(sorted(paths))}).",
+            f"{label} patch {name} cannot be taken out of {checkout}: the files it changed were changed again "
+            f"({', '.join(sorted(paths))}).",
             _restore_commands(checkout, paths) + [shlex.join(["rm", "-rf", "--", str(record)])]))
 
 
@@ -869,28 +887,57 @@ def record_applied_patches(unixnu_dir: Path, board: Path, workspace: Path) -> No
                 shutil.copyfile(patch, record / patch.name)
 
 
+def _reset_commands(checkout: Path, record: Path, patch_dir: Path) -> list[str]:
+    """Commands that put `checkout` back to HEAD, apart from submodules and untracked files no patch touches (build
+    products), and drop its record, so the next build applies the source's patches to HEAD."""
+    patch_files = adrenometal_patches.patches(patch_dir) + _recorded(record)
+    touched = set().union(*(adrenometal_patches.touched_paths(p) for p in patch_files)) if patch_files else set()
+    entries = adrenometal_patches.status_entries(
+        checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"])
+    paths = {path for path, tracked in entries if tracked or path in touched}
+    return _restore_commands(checkout, paths) + [shlex.join(["rm", "-rf", "--", str(record)])]
+
+
 def apply_source_patches(unixnu_dir: Path, board: Path, workspace: Path) -> None:
     """Apply board/opd2515/unixnu-patches and adrenometal-patches of the source being built, as setup_build.sh does: a
-    patch already present is left as it is, one that does not apply raises PatchStateError. Each patch is recorded
-    before it is applied (see APPLIED_PATCHES_REL); one that HEAD contains is not recorded."""
+    patch already present is left as it is. Each patch is recorded before it is applied (see APPLIED_PATCHES_REL); one
+    that HEAD contains is not recorded. Afterwards each working tree must be HEAD with exactly these patches on its
+    tracked files and the files the patches touch. A patch that does not apply, or any other change there (an edited
+    file, another version of a patch, a patch the source no longer carries), stops the build with PatchStateError and
+    the commands that put the checkout back to HEAD."""
+    blocked: list[str] = []
+    recovery: list[str] = []
     for name, label, rel in SOURCE_PATCHES:
         checkout = unixnu_dir / rel
         if not (checkout / ".git").exists():
             continue
         record = workspace / APPLIED_PATCHES_REL / name
         record.mkdir(parents=True, exist_ok=True)
-        for patch in adrenometal_patches.patches(board / name):
-            pending = record / (patch.name + PENDING_SUFFIX)
-            shutil.copyfile(patch, pending)
-            try:
-                outcome = adrenometal_patches.apply_patch(checkout, patch, label)
-            except adrenometal_patches.PatchStateError:
-                pending.unlink()
-                raise
-            if outcome == "committed":
-                pending.unlink()
-            else:
-                os.replace(pending, record / patch.name)
+        in_tree: list[Path] = []
+        try:
+            for patch in adrenometal_patches.patches(board / name):
+                pending = record / (patch.name + PENDING_SUFFIX)
+                shutil.copyfile(patch, pending)
+                try:
+                    outcome = adrenometal_patches.apply_patch(checkout, patch, label)
+                except adrenometal_patches.PatchStateError:
+                    pending.unlink()
+                    raise
+                if outcome == "committed":
+                    pending.unlink()
+                else:
+                    os.replace(pending, record / patch.name)
+                    in_tree.append(patch)
+        except adrenometal_patches.PatchStateError as error:
+            blocked.append(f"{error}")
+            recovery += _reset_commands(checkout, record, board / name)
+            continue
+        wrong = adrenometal_patches.unexpected_paths(checkout, in_tree)
+        if wrong:
+            blocked.append(f"{checkout} has changes that {name} of the source does not make: {', '.join(sorted(wrong))}.")
+            recovery += _reset_commands(checkout, record, board / name)
+    if blocked:
+        raise adrenometal_patches.PatchStateError(_with_recovery("\n".join(blocked), recovery))
 
 
 def drop_localized_version_stamp(unixnu_dir: Path) -> None:

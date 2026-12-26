@@ -14,7 +14,9 @@ applied only in part, and any other change (a modified, deleted or untracked fil
 already contains (in_head: committed upstream while the board still lists it) needs nothing from the working tree.
 
 apply_patch() and revert_patch() put one patch into and take it out of a working tree the way setup_build.sh does;
-scripts/ota_local_build.py uses them for unixnu-patches and adrenometal-patches of the source it builds. The OTA builder
+split_by_path() and revert_part() handle a patch that is in a working tree only in part, and unexpected_paths() compares
+a working tree with HEAD plus a list of patches. scripts/ota_local_build.py uses them for unixnu-patches and
+adrenometal-patches of the source it builds. The OTA builder
 ships this file next to prepare_runtime_inputs.py, outside a repository, so callers there pass the patch directory.
 
 Usage:
@@ -132,14 +134,83 @@ def apply_patch(checkout: Path, patch: Path, label: str, log=print) -> str:
     return "applied"
 
 
-def revert_patch(checkout: Path, patch: Path, label: str, log=print) -> None:
+def revert_patch(checkout: Path, patch: Path, label: str, log=print, name: str = "") -> None:
     """Take one patch out of the working tree of `checkout`, removing the files it created. PatchStateError if the
-    working tree is not the tree it made."""
+    working tree is not the tree it made. `name` is the patch's name in messages (default: the file's name)."""
+    name = name or patch.name
     if not is_applied(checkout, patch):
-        raise PatchStateError(f"{label} patch {patch.name} cannot be taken out of {checkout}: the working tree is not "
+        raise PatchStateError(f"{label} patch {name} cannot be taken out of {checkout}: the working tree is not "
                               "the tree it made")
     _git(checkout, "apply", "--reverse", str(patch))
-    log(f"  {label} patch {patch.name}: taken out")
+    log(f"  {label} patch {name}: taken out")
+
+
+def _include(path: str) -> str:
+    """A `git apply --include` option that matches `path` only (the option takes a glob)."""
+    return "--include=" + re.sub(r"([][*?])", r"[\1]", path)
+
+
+def split_by_path(checkout: Path, patch: Path) -> tuple[set[str], set[str]] | None:
+    """(paths whose part of the patch is in the working tree of `checkout`, paths whose part is not), when each path the
+    patch touches is one or the other: its part reverses, or else applies, on its own. None when a path is neither, so
+    the working tree has a change there that the patch does not explain."""
+    present: set[str] = set()
+    absent: set[str] = set()
+    for path in sorted(touched_paths(patch)):
+        for reverse, bucket in ((True, present), (False, absent)):
+            args = ["git", "-C", str(checkout), "apply", "--check", _include(path), str(patch)]
+            if reverse:
+                args.insert(4, "--reverse")
+            if subprocess.run(args, capture_output=True, check=False).returncode == 0:
+                bucket.add(path)
+                break
+        else:
+            return None
+    return present, absent
+
+
+def revert_part(checkout: Path, patch: Path, paths: set[str]) -> None:
+    """Take the part of `patch` that touches `paths` out of the working tree of `checkout`."""
+    if paths:
+        _git(checkout, "apply", "--reverse", *(_include(p) for p in sorted(paths)), str(patch))
+
+
+def unexpected_paths(checkout: Path, patch_list: list[Path]) -> set[str]:
+    """Paths of `checkout` whose working tree is not what HEAD with `patch_list` applied in order makes: tracked files
+    that differ, and the files the patches touch. Submodules, and untracked files no patch touches (build products), are
+    not looked at. When the patches do not apply to HEAD in order, every such path counts."""
+    touched = set().union(*(touched_paths(p) for p in patch_list)) if patch_list else set()
+    tracked = {path for path, _ in status_entries(
+        checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"])}
+    candidates = tracked | touched
+    if not candidates:
+        return set()
+    with tempfile.TemporaryDirectory(prefix="adrenometal-patches-expected-") as td:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(td) / "index"))
+
+        def git(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", "-C", str(checkout), *args], env=env, capture_output=True, check=False)
+
+        if git("read-tree", "HEAD").returncode:
+            return candidates
+        for patch in patch_list:
+            if git("apply", "--cached", str(patch)).returncode:
+                return candidates
+        wrong = set()
+        for path in sorted(candidates):
+            entry = git("ls-files", "-s", "--", path).stdout.split()
+            expected = entry[1].decode() if len(entry) >= 2 else None
+            file = checkout / path
+            actual = None
+            if file.is_symlink():
+                actual = subprocess.run(["git", "-C", str(checkout), "hash-object", "--stdin"],
+                                        input=os.fsencode(os.readlink(file)), capture_output=True,
+                                        check=True).stdout.decode().strip()
+            elif file.is_file():
+                actual = _git(checkout, "hash-object", "--", path).decode().strip()
+            if actual != expected:
+                wrong.add(path)
+        return wrong
 
 
 def check_tree(checkout: Path, patch_dir: Path = PATCH_DIR) -> None:

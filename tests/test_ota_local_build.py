@@ -242,6 +242,9 @@ class OtaDefconfigCacheTests(unittest.TestCase):
               patch.object(olb, "discover_dtc", return_value=self.root / "dtc"),
               patch.object(olb, "ensure_kernelcache_link", return_value=self.root / "kc"),
               patch.object(olb, "extract_payloads_from_fat32", return_value=("args", [])),
+              # The checkout is a bare directory and git answers come from fake_run; OtaSourcePatchTests covers the
+              # comparison of the working trees with the source's patches.
+              patch.object(olb.adrenometal_patches, "unexpected_paths", return_value=set()),
               patch.object(olb.subprocess, "run", side_effect=self.fake_run)):
             result = olb.build_from_source_tarball(source_tarball=self.tar, workspace=self.workspace,
                                                    out_dir=self.root / "out", unixnu_commit=unixnu_commit)
@@ -694,6 +697,96 @@ class OtaSourcePatchTests(unittest.TestCase):
         self.build(self.next_pin, patches={})
         self.assert_at_head(self.next_pin, self.adreno_upstream)
         self.assertEqual(self.recorded(), [])
+
+    def assert_stopped_at_the_same_pin(self, status: int, stderr: str, message: str) -> None:
+        self.assertEqual(status, 1)
+        self.assertIn(message, stderr)
+        self.assertIn(olb.RECOVERY_HEADER, stderr)
+        self.assertIn(f"git -C {self.unixnu} checkout HEAD -- Main.c", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertIsNone(self.gpu_stage)
+
+    def assert_patched_at_pin(self) -> None:
+        self.assertEqual(self.git(self.unixnu, "rev-parse", "HEAD"), self.pin)
+        self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), self.PATCHED_STATUS)
+        self.assertEqual((self.unixnu / "Main.c").read_text(), "a\nB\n")
+        self.assertEqual((self.adreno / "Frontend.mm").read_text(), self.FRONTEND.replace("l2\n", "L2\n"))
+        self.assertEqual(self.recorded(), ["adrenometal-patches/0001-frontend.patch", "unixnu-patches/0001-main.patch"])
+
+    def test_a_patch_that_does_not_apply_at_the_same_pin_stops_with_recovery(self) -> None:
+        """A recorded tree whose patched file was edited, and a builder without records whose tree carries another
+        version of the source's patch: the same pin cannot apply the patch, and the error says how to recover."""
+        for case in ("edited", "older version"):
+            with self.subTest(case):
+                self.setUp()
+                self.write_runtime(self.adreno_bare)
+                if case == "edited":
+                    self.build(self.pin)
+                    (self.unixnu / "Main.c").write_text("a\nZ\n")
+                else:
+                    older = dict(self.source_patches(),
+                                 **{"unixnu-patches/0001-main.patch": self.unixnu_patch.replace("+B", "+C")})
+                    with patch.object(self, "source_patches", return_value=older):
+                        self.legacy_builder()
+                self.gpu_stage = None
+                status, stderr = self.build_command(self.pin)
+                self.assert_stopped_at_the_same_pin(status, stderr, "ERROR: UniXNU patch 0001-main.patch does not apply")
+                self.recover(stderr)
+                self.build(self.pin)
+                self.assert_patched_at_pin()
+
+    def test_a_builder_without_records_stops_when_the_source_dropped_a_patch_at_the_same_pin(self) -> None:
+        """The dropped UniXNU patch is still in the tree; building the same pin must not compile it in."""
+        self.legacy_builder()
+        self.write_runtime(self.adreno_bare)
+        adreno_only = {"adrenometal-patches/0001-frontend.patch": self.adreno_patch}
+        status, stderr = self.build_command(self.pin, adreno_only)
+        self.assert_stopped_at_the_same_pin(
+            status, stderr, f"ERROR: {self.unixnu} has changes that unixnu-patches of the source does not make: Main.c.")
+        self.recover(stderr)
+        self.build(self.pin, adreno_only)
+        self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), ("", self.PATCHED_STATUS[1]))
+        self.assertEqual(self.recorded(), ["adrenometal-patches/0001-frontend.patch"])
+
+    def test_a_patch_an_interrupted_build_applied_in_part_is_applied_whole(self) -> None:
+        """The pending AdrenoMetal patch reached Frontend.mm but not Reflection.h: that part comes out and the patch
+        goes in whole."""
+        self.write_runtime(self.adreno_bare)
+        (self.record / "adrenometal-patches").mkdir(parents=True)
+        (self.record / "adrenometal-patches/0001-frontend.patch.pending").write_text(self.adreno_patch)
+        (self.adreno / "Frontend.mm").write_text(self.FRONTEND.replace("l2\n", "L2\n"))
+        self.build(self.pin)
+        self.assert_patched_at_pin()
+        self.assertIsNotNone(self.gpu_stage)
+
+    def test_an_interrupted_take_out_is_finished_by_the_next_build(self) -> None:
+        """Two recorded patches change Main.c. The build that takes them out stops before or after 0002 leaves the
+        tree; either way the next build finishes the job."""
+        second = "diff --git a/Main.c b/Main.c\n--- a/Main.c\n+++ b/Main.c\n@@ -1,2 +1,3 @@\n a\n B\n+c\n"
+        patches = dict(self.source_patches(), **{"unixnu-patches/0002-c.patch": second})
+        real_revert = adrenometal_patches.revert_patch
+
+        def after(*args, **kwargs):
+            real_revert(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        def before(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        for case, stop in (("after", after), ("before", before)):
+            with self.subTest(case):
+                self.setUp()
+                self.write_runtime(self.adreno_bare)
+                self.build(self.pin, patches)
+                self.assertEqual((self.unixnu / "Main.c").read_text(), "a\nB\nc\n")
+                self.write_runtime(self.adreno_upstream)
+                with patch.object(olb.adrenometal_patches, "revert_patch", side_effect=stop), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.build(self.next_pin, patches={})
+                self.assertIn("unixnu-patches/0002-c.patch.reverting", self.recorded())
+                self.build(self.next_pin, patches={})
+                self.assert_at_head(self.next_pin, self.adreno_upstream)
+                self.assertEqual(self.recorded(), [])
 
     def test_a_submodule_off_its_gitlink_loses_its_patches_before_submodule_update(self) -> None:
         """Same pin, but AdrenoMetal is checked out at another commit with the patch in its tree: submodule update can
