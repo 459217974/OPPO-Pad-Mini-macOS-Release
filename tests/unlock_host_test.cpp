@@ -1271,6 +1271,19 @@ static void testPowerPrefs() {
     sw.wifiAutoRejoin = 1;
     CHECK(savedSwitchesJson(sw) == "{\"autoRefresh\":false,\"wifiAutoRejoin\":true,\"gpuRecover\":true}", "all three stored");
     CHECK(mergePowerPrefsJson("{\"chargeLimit\":0}", cur) == kPowerPrefChargeLimit && cur.chargeLimit == 0, "0 turns the limit off");
+
+    // The charger sound: on until switched off, kept across a restart, nothing for the kernel.
+    PowerPrefs chime;
+    CHECK(chargeChimeOn(chime) && serializePowerPrefsJson(chime).find("chargeChime") == std::string::npos, "on while never set");
+    CHECK(mergePowerPrefsJson("{\"cmd\":\"set_power_prefs\",\"chargeChime\":false}", chime, &bad) == kPowerPrefChargeChime && bad == 0u &&
+              !chargeChimeOn(chime),
+          "switched off");
+    PowerPrefs chimeBack;
+    CHECK(parsePowerPrefsJson(serializePowerPrefsJson(chime), chimeBack) && !chargeChimeOn(chimeBack), "off survives a restart");
+    CHECK((powerPrefsStoredFields(chimeBack) & kPowerPrefChargeChime) == 0u && savedSwitchesJson(chimeBack) == "{}",
+          "not written to the kernel, not a kernel switch");
+    CHECK(mergePowerPrefsJson("{\"chargeChime\":true}", chimeBack) == kPowerPrefChargeChime && chargeChimeOn(chimeBack), "on again");
+    CHECK(mergePowerPrefsJson("{\"chargeChime\":1}", chimeBack, &bad) == 0u && bad == kPowerPrefChargeChime, "only true and false");
     ++gPassed;
 }
 

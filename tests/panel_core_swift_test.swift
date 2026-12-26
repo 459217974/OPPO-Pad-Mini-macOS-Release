@@ -22,6 +22,7 @@ struct PanelCoreSwiftTest {
         testUnlock()
         testAutoLoginBlocked()
         testDisplaySleep()
+        testChargeChime()
         if failures > 0 {
             fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
             exit(1)
@@ -100,6 +101,18 @@ struct PanelCoreSwiftTest {
 
     /// The profiles of IOPMCopyActivePMPreferences as `pmset -g custom` lists them: "Battery Power" and "AC Power" with
     /// "Display Sleep Timer" in minutes, 0 for never.
+    static func testChargeChime() {
+        check(opdShouldChime(wasAC: 0, isAC: 1, onScreen: true), "plugged in, this session on the screen")
+        check(!opdShouldChime(wasAC: 0, isAC: 1, onScreen: false), "the other session plays it")
+        check(!opdShouldChime(wasAC: 1, isAC: 1, onScreen: true), "another notification while on the charger")
+        check(!opdShouldChime(wasAC: 1, isAC: 0, onScreen: true), "unplugged")
+        check(!opdShouldChime(wasAC: -1, isAC: 1, onScreen: true), "nothing known before")
+        let reply = #"{"ok":true,"chargeChime":false}"#
+        let status = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
+        check(!opdChargeChimeOn(status), "switched off in opd-unlockd")
+        check(opdChargeChimeOn(["ok": true]) && opdChargeChimeOn(nil), "older service, no service: on")
+    }
+
     static func testDisplaySleep() {
         let prefs: [String: Any] = [
             "Battery Power": ["Display Sleep Timer": NSNumber(value: 2), "System Sleep Timer": NSNumber(value: 1)],

@@ -681,6 +681,21 @@ struct OPDPowerSystemSettingsView: View {
                 OPDKernelSwitchNote(telemetry: telemetry, switches: [.chargeLimit])
             }
 
+            Section("充电提示音") {
+                Toggle("插入充电器时播放提示音", isOn: Binding(
+                    get: { telemetry.chargeChime },
+                    set: { telemetry.setChargeChime($0) }
+                ))
+                Text("和 Mac 插上电源时的声音相同，锁屏时也会播放。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !telemetry.chargeChimeError.isEmpty {
+                    Text(telemetry.chargeChimeError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
             Section("电源键") {
                 Toggle("长按电源键 2.5 秒关机", isOn: Binding(
                     get: { telemetry.powerLongPress },

@@ -608,6 +608,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var lockScreenCoordinator: OPDLockScreenCoordinator?
     private let lockHandover = OPDLockHandoverController()
     private var keyboardHost: OPDKeyboardHost?
+    private let chargeChime = OPDChargeChime()
     private var isUnlockStatusQueryFinished = false
 
     private static var isLoginWindowSession: Bool {
@@ -615,6 +616,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        chargeChime.start()
         let kbd = OPDKeyboardController(bridge: store.bridge)
         let focus = OPDFocusMonitor(keyboard: kbd, bridge: store.bridge)
         kbd.focusMonitor = focus

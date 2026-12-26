@@ -157,6 +157,9 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var powerLongPressAvailable: Bool = false
     @Published var powerLongPress: Bool = false
     @Published var powerLongPressError: String = ""
+    // The sound of a charger being plugged in (opd-unlockd keeps the switch)
+    @Published var chargeChime: Bool = true
+    @Published var chargeChimeError: String = ""
     // USB-C OTG / Host status & user preferences (kernel cold-boot default OFF; login auto-restore opt-in)
     @Published var usbStatus = OPDUsbOtgStatus()
     @Published var torchAvailable: Bool = false
@@ -302,7 +305,7 @@ final class OPDTelemetryStore: ObservableObject {
             .gpuRecover: opdKernelSwitchState(bridge.readGpuRecover())
         ].compactMapValues { $0 }
         if optionalSwitches != optional { optionalSwitches = optional }
-        if !optional.isEmpty { refreshSavedSwitches() }
+        refreshSavedSwitches()
         refreshPowerLongPressFromKernel()
         refreshUsbStatusFromKernel()
         refreshTorchStatusFromKernel()
@@ -310,10 +313,13 @@ final class OPDTelemetryStore: ObservableObject {
 
     private func refreshSavedSwitches() {
         kernelSwitchQueue.async { [weak self] in
-            let saved = opdSavedSwitches(OPDUnlockDaemonClient.send(["cmd": "status"]))
+            let status = OPDUnlockDaemonClient.send(["cmd": "status"])
+            let saved = opdSavedSwitches(status)
+            let chime = opdChargeChimeOn(status)
             Task { @MainActor [weak self] in
-                guard let self, self.savedSwitches != saved else { return }
-                self.savedSwitches = saved
+                guard let self else { return }
+                if self.chargeChime != chime { self.chargeChime = chime }
+                if self.savedSwitches != saved { self.savedSwitches = saved }
             }
         }
     }
@@ -480,6 +486,24 @@ final class OPDTelemetryStore: ObservableObject {
                     }
                 }
                 self.refreshPowerLongPressFromKernel()
+            }
+        }
+    }
+
+    func setChargeChime(_ on: Bool) {
+        chargeChime = on
+        chargeChimeError = ""
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(["cmd": "set_power_prefs", "chargeChime": on])
+            await MainActor.run {
+                if (resp?["ok"] as? Bool) != true {
+                    switch resp?["error"] as? String {
+                    case nil: self.chargeChimeError = "设置失败：opd-unlockd 未响应，请先安装 OPDUnlock 组件。"
+                    case "unknown_cmd", "bad_request": self.chargeChimeError = "设置失败：opd-unlockd 版本过旧，请更新 OPDUnlock 组件。"
+                    case let err?: self.chargeChimeError = "设置失败：\(opdUnlockErrorText(error: err, detail: nil))。"
+                    }
+                }
+                self.refreshSavedSwitches()
             }
         }
     }

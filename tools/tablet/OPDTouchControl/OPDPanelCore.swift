@@ -89,6 +89,20 @@ func opdShownSwitch(kernelOn: Bool, savedOn: Bool?) -> (on: Bool, note: String?)
     return (true, "已保存为开启，但当前没有生效，可能是驱动未就绪。下次开机驱动就绪后会自动开启；不需要的话请在这里关闭。")
 }
 
+// MARK: - Charger sound
+
+/// The power source macOS reports: 1 the charger, 0 the battery, -1 unknown.
+/// The sound comes when it changes from the battery to the charger, from the instance whose session is on the screen
+/// (macOS drops the sounds of the other one; locking this tablet switches to the login window).
+func opdShouldChime(wasAC: Int, isAC: Int, onScreen: Bool) -> Bool {
+    wasAC == 0 && isAC == 1 && onScreen
+}
+
+/// The switch from opd-unlockd's status reply; on without a service or without the field.
+func opdChargeChimeOn(_ status: [String: Any]?) -> Bool {
+    status?["chargeChime"] as? Bool ?? true
+}
+
 // MARK: - Orientation HUD
 
 func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) -> String {

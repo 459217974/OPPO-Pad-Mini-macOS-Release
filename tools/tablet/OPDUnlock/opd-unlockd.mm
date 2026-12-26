@@ -496,6 +496,7 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
     resp += idleDisplayFields();
     resp += ",\"savedSwitches\":" + savedSwitchesJson(prefs);
+    resp += ",\"chargeChime\":" + jsonBool(chargeChimeOn(prefs));
     resp += ",\"pluginInstalled\":" + jsonBool(isPluginBundle(kPluginBundle));
     resp += ",\"pluginAvailable\":" + jsonBool(isPluginBundle(kPackagedPlugin));
     resp += std::string(",\"controlCenterTrust\":\"") + controlCenterTrust(peer) + "\"";
@@ -659,9 +660,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         os_log(OS_LOG_DEFAULT,
                "[opd-unlockd] set_power_prefs fields=0x%x longPressShutdown=%d autoBrightness=%d chargeLimit=%d hallCover=%d "
-               "autoRefresh=%d wifiAutoRejoin=%d gpuRecover=%d (pid=%d)",
+               "autoRefresh=%d wifiAutoRejoin=%d gpuRecover=%d chargeChime=%d (pid=%d)",
                fields, (int)next.longPressShutdown, next.autoBrightness, next.chargeLimit, next.hallCover,
-               next.autoRefresh, next.wifiAutoRejoin, next.gpuRecover, peer.pid);
+               next.autoRefresh, next.wifiAutoRejoin, next.gpuRecover, next.chargeChime, peer.pid);
         return "{\"ok\":true,\"longPressShutdown\":" + jsonBool(next.longPressShutdown) + "}";
     }
 
