@@ -558,6 +558,33 @@ public struct OPDDoubleTapDetector {
     }
 }
 
+/// What a touch does to a keyboard the user hid by hand while an input still has focus.
+public enum OPDDismissTouchEffect: Equatable {
+    /// The touch is away from the input: the keyboard stays hidden. Swiping a list or a page
+    /// under a focused search field is such a touch.
+    case keep
+    /// The touch is on the input: the keyboard may come back at once.
+    case end
+    /// The input reports no frame: a tap brings the keyboard back when it lifts, a swipe does not.
+    case endIfTap
+}
+
+public func opdDismissTouchEffect(touchDown: CGPoint, focusedFrame: CGRect, tolerance: CGFloat = 16.0) -> OPDDismissTouchEffect {
+    if focusedFrame.isNull || focusedFrame.isEmpty || focusedFrame.width <= 1.0 || focusedFrame.height <= 1.0 {
+        return .endIfTap
+    }
+    return focusedFrame.insetBy(dx: -tolerance, dy: -tolerance).contains(touchDown) ? .end : .keep
+}
+
+/// A touch is a tap when nothing was dragged or scrolled, it lifted within `slop` points of where it went down,
+/// and it lasted at most `maxDuration` seconds.
+public func opdTouchIsTap(
+    down: CGPoint, up: CGPoint, duration: TimeInterval, movedEvents: Bool,
+    slop: CGFloat = 12.0, maxDuration: TimeInterval = 0.5
+) -> Bool {
+    !movedEvents && duration <= maxDuration && hypot(up.x - down.x, up.y - down.y) <= slop
+}
+
 /// Checks whether a click point lies inside (or within `tolerance` of) the focused input element frame.
 /// If the element reports an empty/unknown frame, returns `true` so custom inputs without AX geometry still work.
 public func opdPointMatchesFocusedInput(
