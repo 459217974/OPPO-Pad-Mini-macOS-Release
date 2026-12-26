@@ -211,6 +211,12 @@ def _extract_build_info(files: dict[str, str], manifest: dict[str, Any]) -> str:
     return ""
 
 
+def _has_panic(files: dict[str, str]) -> bool:
+    reports = _get_file(files, "reports-summary.txt", "ips-summary.txt")
+    serial = files.get("serial-console.log", "")
+    return "KERNEL_PANIC" in reports or collect_logs.serial_has_panic(serial)
+
+
 def infer_topic(explicit_topic: str, files: dict[str, str], title: str, actual: str) -> str:
     if explicit_topic and explicit_topic != "auto":
         return explicit_topic
@@ -228,7 +234,7 @@ def infer_topic(explicit_topic: str, files: dict[str, str], title: str, actual: 
     ).lower()
     if "build-log-tail.txt" in files or "mismatch" in files.get("build-env.txt", "").lower():
         return "build"
-    if "kernel_panic" in blob or "panic(" in blob or "smmu_err=" in blob and "smmu_err=0" not in blob:
+    if "kernel_panic" in blob or "panic(" in blob or _has_panic(files):
         return "crash"
     if any(k in blob for k in ("native-metal", "nativeadrenometal", "impeller", "metal", "shader", "白屏", "掉帧", "gpu")):
         return "gpu"
@@ -344,9 +350,7 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
         )
 
     # 5. Kernel panic
-    reports = _get_file(files, "reports-summary.txt", "ips-summary.txt")
-    serial = files.get("serial-console.log", "")
-    if "KERNEL_PANIC" in reports or "PANIC" in serial or "panic(" in serial:
+    if _has_panic(files):
         findings.append(
             {
                 "code": "kernel_panic",
@@ -358,16 +362,17 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
         )
 
     # 6. SMMU fault
-    smmu_hits = re.findall(r"smmu_err=(\d+)", serial + "\n" + files.get("SUMMARY.md", "") + "\n" + files.get("repro-diff.txt", ""))
-    smmu_max = max((int(x) for x in smmu_hits), default=0)
+    smmu_max = collect_logs.smmu_peak(
+        files.get("serial-console.log", ""), diag_txt, files.get("repro-diff.txt", ""), files.get("SUMMARY.md", "")
+    )
     if smmu_max > 0:
         findings.append(
             {
                 "code": "smmu_fault",
                 "severity": "warning",
                 "suppress_new_issue": False,
-                "summary": f"检测到 SMMU 硬件错误计数 `smmu_err={smmu_max}`。",
-                "remediation": "已保留 SMMU 现场状态与内核日志。",
+                "summary": f"SMMU 异常通道数采样峰值 `smmu_err={smmu_max}`。",
+                "remediation": "请结合对应采样时刻的 CB 状态和内核日志排查。",
             }
         )
 
@@ -384,7 +389,15 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
             }
         )
 
-    # 8. Repro window new crashes
+    # 8. A missing report list or log is not a zero delta.
+    if meta.get("repro_incomplete"):
+        findings.append({
+            "code": "repro_incomplete",
+            "severity": "warning",
+            "suppress_new_issue": False,
+            "summary": "复现窗口采样不完整，部分增量不可用。",
+            "remediation": "请查看 repro-diff.txt 和诊断摘要中的缺失项。",
+        })
     repro_cnt = int(str(meta.get("repro_new_reports_count") or "0") or "0")
     if repro_cnt > 0:
         findings.append(
@@ -393,7 +406,7 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
                 "severity": "warning",
                 "suppress_new_issue": False,
                 "summary": f"复现录制窗口 `[T0, T1]` 内新产生 {repro_cnt} 份崩溃/卡死报告：`{meta.get('repro_new_reports', '')}`。",
-                "remediation": "高价值现场！已优先提取新增崩溃栈与 `[T0, T1]` 增量日志。",
+                "remediation": "请按新增文件名核对对应报告和可用日志。",
             }
         )
 
@@ -593,14 +606,6 @@ def _aggregate_metal_errors(gpu_text: str, limit: int = 30) -> str:
     return "\n".join(lines)
 
 
-def _extract_hw_check_section(diag_txt: str) -> str:
-    if "=== opd-hw-check --doctor ===" not in diag_txt:
-        return ""
-    sec = diag_txt.split("=== opd-hw-check --doctor ===", 1)[1]
-    sec = sec.split("\n=== ", 1)[0]
-    return sec.strip()
-
-
 def render_issue_markdown(
     *,
     title: str,
@@ -735,7 +740,7 @@ def render_issue_markdown(
         evidence_sections.append(("构建 / 审计失败日志尾部 (`build-log-tail.txt`)", files["build-log-tail.txt"], 4500, True))
 
     diag_txt = _get_file(files, "ssh-diag.txt", "local-diag.txt")
-    hw_sec = _extract_hw_check_section(diag_txt)
+    hw_sec = collect_logs.hw_check_section(diag_txt)
     if hw_sec:
         evidence_sections.append(("硬件体检 (`opd-hw-check --doctor`)", hw_sec, 2500, False))
 
