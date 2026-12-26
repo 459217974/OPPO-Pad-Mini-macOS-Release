@@ -7,6 +7,8 @@ import Foundation
 protocol OPDKeyboardHID: AnyObject {
     /// 1 = direct touch, 2 = absolute mouse, 4 = trackpad.
     var mode: UInt32 { get }
+    /// True once a keyboard other than the tablet's own typed a letter or digit without a shortcut modifier; false
+    /// again when that keyboard goes away. Mice and remotes that declare a keyboard do not count until they type.
     var hasExternalHardwareKeyboard: Bool { get }
     /// Reports the first finger down and the last finger up, with where the first finger went down. Coordinates are
     /// normalized to the upright display with a top-left origin. The last value tells, on the lift, that the touch

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 
 #import "OPDKeyboardHIDDevice.h"
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOMessage.h>
 #import <IOKit/hid/IOHIDManager.h>
 
+#include <dlfcn.h>
 #include <math.h>
 #include <vector>
 #include "OPDBuiltinDisplay.h"
@@ -15,6 +17,7 @@
 - (void)attachControlDevice:(IOHIDDeviceRef)dev;
 - (void)detachControlDevice:(IOHIDDeviceRef)dev;
 - (void)externalKeyboard:(IOHIDDeviceRef)dev added:(BOOL)added;
+- (void)handleKeyEvent:(CGEventRef)event type:(CGEventType)type;
 - (void)handleTouchReport:(const uint8_t *)report length:(size_t)length;
 - (void)handleGestureAction;
 @end
@@ -25,6 +28,11 @@ static void onControlMatched(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { 
 static void onControlRemoved(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) detachControlDevice:dev]; }
 static void onKeyboardMatched(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) externalKeyboard:dev added:YES]; }
 static void onKeyboardRemoved(void *ctx, IOReturn, void *, IOHIDDeviceRef dev) { [fromContext(ctx) externalKeyboard:dev added:NO]; }
+
+static CGEventRef onKeyEvent(CGEventTapProxy, CGEventType type, CGEventRef event, void *ctx) {
+    [fromContext(ctx) handleKeyEvent:event type:type];
+    return event;
+}
 
 static void onTouchReport(void *ctx, IOReturn, void *, IOHIDReportType, uint32_t reportID, uint8_t *report, CFIndex length) {
     if (reportID == 1u && length > 0) [fromContext(ctx) handleTouchReport:report length:(size_t)length];
@@ -60,6 +68,49 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
                                            intProperty(dev, CFSTR(kIOHIDProductIDKey)), name.UTF8String);
 }
 
+static uint64_t registryID(IOHIDDeviceRef dev) {
+    uint64_t id = 0;
+    io_service_t service = IOHIDDeviceGetService(dev);
+    if (service) IORegistryEntryGetRegistryEntryID(service, &id);
+    return id;
+}
+
+/// The registry ID of the IOHIDEventService that sent the event, 0 for an event that no HID service sent.
+/// Both functions are private and looked up at run time, so a system without them reports 0.
+static uint64_t hidSenderOf(CGEventRef event) {
+    typedef CFTypeRef (*CopyHIDEvent)(CGEventRef);
+    typedef uint64_t (*GetSenderID)(CFTypeRef);
+    static const CopyHIDEvent copyHIDEvent = (CopyHIDEvent)dlsym(RTLD_DEFAULT, "CGEventCopyIOHIDEvent");
+    static const GetSenderID getSenderID = (GetSenderID)dlsym(RTLD_DEFAULT, "IOHIDEventGetSenderID");
+    if (!copyHIDEvent || !getSenderID) return 0;
+    CFTypeRef hidEvent = copyHIDEvent(event);
+    if (!hidEvent) return 0;
+    uint64_t sender = getSenderID(hidEvent);
+    CFRelease(hidEvent);
+    return sender;
+}
+
+/// The registry ID of the IOHIDDevice an event service belongs to. The service sits under an IOHIDInterface
+/// or directly under the device.
+static uint64_t hidDeviceAbove(uint64_t sender) {
+    if (sender == 0) return 0;
+    io_registry_entry_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(sender));
+    for (int depth = 0; entry && depth <= 4; ++depth) {
+        if (IOObjectConformsTo(entry, "IOHIDDevice")) {
+            uint64_t id = 0;
+            IORegistryEntryGetRegistryEntryID(entry, &id);
+            IOObjectRelease(entry);
+            return id;
+        }
+        io_registry_entry_t parent = 0;
+        if (IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) != KERN_SUCCESS) parent = 0;
+        IOObjectRelease(entry);
+        entry = parent;
+    }
+    if (entry) IOObjectRelease(entry);
+    return 0;
+}
+
 @implementation OPDKeyboardHIDDevice {
     IOHIDManagerRef _controlMgr;
     IOHIDManagerRef _touchMgr;
@@ -70,7 +121,14 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
     io_service_t _service;
     uint32_t _lastActionSeq;
     dispatch_queue_t _ioQueue;
-    NSMutableSet<NSValue *> *_externalKeyboards;
+    opd_kbd_hid::TypedKeyboards _typed;
+    /// Registry IDs of the keyboards in `_typed`, by device; the removal callback finds them here.
+    NSMutableDictionary<NSValue *, NSNumber *> *_keyboardIds;
+    /// IOHIDDevice registry ID (0 when none) by event sender; emptied whenever a keyboard comes or goes.
+    NSMutableDictionary<NSNumber *, NSNumber *> *_senderDevices;
+    CFMachPortRef _keyTap;
+    CFRunLoopSourceRef _keyTapSource;
+    id _accessibilityObserver;
     opd_kbd_hid::TouchEdgeTracker _edges;
     BOOL _touchOpenFailed;
 }
@@ -80,7 +138,8 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
     if (self) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _ioQueue = dispatch_queue_create("org.unixnu.opdkbd.hidio", attr);
-        _externalKeyboards = [NSMutableSet set];
+        _keyboardIds = [NSMutableDictionary dictionary];
+        _senderDevices = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -101,13 +160,23 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
     IOHIDManagerOpen(_controlMgr, kIOHIDOptionsTypeNone);
     for (NSValue *dev in [self devicesOf:_controlMgr]) [self attachControlDevice:(IOHIDDeviceRef)dev.pointerValue];
 
-    // Never opened: only presence matters, and opening a keyboard asks for Input Monitoring.
+    // Never opened, because opening a keyboard asks for Input Monitoring. The manager lists the candidates;
+    // the key tap tells which of them typed.
     _keyboardMgr = [self managerMatching:@{ @(kIOHIDDeviceUsagePageKey): @(kHIDPage_GenericDesktop),
                                             @(kIOHIDDeviceUsageKey): @(kHIDUsage_GD_Keyboard) }
                                  matched:onKeyboardMatched removed:onKeyboardRemoved];
-    for (NSValue *dev in [self devicesOf:_keyboardMgr]) {
-        if (isExternalKeyboard((IOHIDDeviceRef)dev.pointerValue)) [_externalKeyboards addObject:dev];
-    }
+    for (NSValue *dev in [self devicesOf:_keyboardMgr]) [self externalKeyboard:(IOHIDDeviceRef)dev.pointerValue added:YES];
+
+    // The tap needs Accessibility; once it is granted, the tap starts without a relaunch.
+    __weak OPDKeyboardHIDDevice *weakSelf = self;
+    _accessibilityObserver = [[NSDistributedNotificationCenter defaultCenter]
+        addObserverForName:@"com.apple.accessibility.api" object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                        [weakSelf updateKeyTap];
+                    });
+                }];
+    [self updateKeyTap];
 }
 
 - (void)stop {
@@ -123,7 +192,14 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
         CFRelease(*mgr);
         *mgr = NULL;
     }
-    [_externalKeyboards removeAllObjects];
+    if (_accessibilityObserver) {
+        [[NSDistributedNotificationCenter defaultCenter] removeObserver:_accessibilityObserver];
+        _accessibilityObserver = nil;
+    }
+    _typed.clear();
+    [_keyboardIds removeAllObjects];
+    [_senderDevices removeAllObjects];
+    [self removeKeyTap];
 }
 
 - (IOHIDManagerRef)managerMatching:(NSDictionary *)match
@@ -295,16 +371,90 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
     self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _edges.normX, _edges.normY, _edges.moved);
 }
 
-- (BOOL)hasExternalHardwareKeyboard { return _externalKeyboards.count > 0; }
+- (BOOL)hasExternalHardwareKeyboard { return _typed.hasTyped(); }
 
 - (void)externalKeyboard:(IOHIDDeviceRef)dev added:(BOOL)added {
-    if (added && !isExternalKeyboard(dev)) return;
-    BOOL before = self.hasExternalHardwareKeyboard;
     NSValue *key = [NSValue valueWithPointer:dev];
-    if (added) [_externalKeyboards addObject:key];
-    else       [_externalKeyboards removeObject:key];
-    BOOL now = self.hasExternalHardwareKeyboard;
-    if (now != before && self.onExternalKeyboardChanged) self.onExternalKeyboardChanged(now);
+    [_senderDevices removeAllObjects];
+    if (added) {
+        const uint64_t id = isExternalKeyboard(dev) ? registryID(dev) : 0;
+        if (id == 0) return;
+        _keyboardIds[key] = @(id);
+        _typed.matched(id);
+    } else {
+        NSNumber *id = _keyboardIds[key];
+        if (!id) return;
+        [_keyboardIds removeObjectForKey:key];
+        if (_typed.removed(id.unsignedLongLongValue) && self.onExternalKeyboardChanged) self.onExternalKeyboardChanged(NO);
+    }
+    [self updateKeyTap];
+}
+
+/// A listen-only tap on key-downs while a keyboard has not typed yet. Accessibility covers listening, so the
+/// tap asks for no other permission; without Accessibility no tap is made, since that would ask for Input
+/// Monitoring.
+- (void)updateKeyTap {
+    const BOOL wanted = _typed.awaitsTyping() && AXIsProcessTrusted();
+    if (wanted == (_keyTap != NULL)) return;
+    if (!wanted) {
+        [self removeKeyTap];
+        return;
+    }
+    _keyTap = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap, kCGEventTapOptionListenOnly,
+                               CGEventMaskBit(kCGEventKeyDown), onKeyEvent, (__bridge void *)self);
+    if (!_keyTap) {
+        NSLog(@"[kbd-hid] key tap failed ax=1");
+        return;
+    }
+    _keyTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _keyTap, 0);
+    CFRunLoopAddSource(CFRunLoopGetMain(), _keyTapSource, kCFRunLoopCommonModes);
+    NSLog(@"[kbd-hid] key tap created ax=1 keyboards=%zu", _typed.count());
+}
+
+- (void)removeKeyTap {
+    if (!_keyTap) return;
+    CGEventTapEnable(_keyTap, false);
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), _keyTapSource, kCFRunLoopCommonModes);
+    CFRelease(_keyTapSource);
+    _keyTapSource = NULL;
+    CFMachPortInvalidate(_keyTap);
+    CFRelease(_keyTap);
+    _keyTap = NULL;
+    NSLog(@"[kbd-hid] key tap removed");
+}
+
+- (void)handleKeyEvent:(CGEventRef)event type:(CGEventType)type {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (_keyTap) CGEventTapEnable(_keyTap, true);
+        return;
+    }
+    if (type != kCGEventKeyDown) return;
+    const uint16_t keyCode = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    const uint64_t flags = CGEventGetFlags(event);
+    if (!opd_kbd_hid::isTypingKeyDown(keyCode, flags)) return;
+    NSNumber *sender = @(hidSenderOf(event));
+    NSNumber *device = _senderDevices[sender];
+    if (!device) {
+        device = @(hidDeviceAbove(sender.unsignedLongLongValue));
+        _senderDevices[sender] = device;
+    }
+    const BOOL before = _typed.hasTyped();
+    if (!_typed.keyDown(device.unsignedLongLongValue, keyCode, flags)) return;
+    [self logTypedKeyboard:device.unsignedLongLongValue];
+    if (!before && self.onExternalKeyboardChanged) self.onExternalKeyboardChanged(YES);
+    // The tap goes once every keyboard typed; it is not torn down inside its own callback.
+    if (!_typed.awaitsTyping()) dispatch_async(dispatch_get_main_queue(), ^{ [self updateKeyTap]; });
+}
+
+- (void)logTypedKeyboard:(uint64_t)device {
+    for (NSValue *key in _keyboardIds) {
+        if (_keyboardIds[key].unsignedLongLongValue != device) continue;
+        IOHIDDeviceRef dev = (IOHIDDeviceRef)key.pointerValue;
+        NSLog(@"[kbd-hid] keyboard typed: %@ %04x:%04x id=0x%llx",
+              (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey)) ?: @"?",
+              intProperty(dev, CFSTR(kIOHIDVendorIDKey)), intProperty(dev, CFSTR(kIOHIDProductIDKey)), device);
+        return;
+    }
 }
 
 @end

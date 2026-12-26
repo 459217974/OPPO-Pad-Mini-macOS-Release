@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <vector>
 
 namespace opd_kbd_hid {
 
@@ -66,6 +67,77 @@ inline bool isExternalKeyboard(int vendor, int product, const char *name) {
     if (!name) return true;
     return strcmp(name, "OPD2515 Virtual Keyboard") != 0 && !containsIgnoringCase(name, "OPPO Pencil");
 }
+
+/// CGEvent key codes (kVK_ANSI_*) of the 26 letters and the digit row. The codes name key positions, so the
+/// set holds for every layout and input method. Space, return and the keypad stay out: remotes, presenters and
+/// mouse buttons send those, and a keypad alone is no reason to hide the on-screen keyboard.
+constexpr uint64_t kTypingKeyCodeMask =
+    0x3FFull | (1ull << 0x0B) | (0x7Full << 0x0C) | (1ull << 0x13) | (1ull << 0x14) | (1ull << 0x15) |
+    (1ull << 0x16) | (1ull << 0x17) | (1ull << 0x19) | (1ull << 0x1A) | (1ull << 0x1C) | (1ull << 0x1D) |
+    (1ull << 0x1F) | (1ull << 0x20) | (1ull << 0x22) | (1ull << 0x23) | (1ull << 0x25) | (1ull << 0x26) |
+    (1ull << 0x28) | (1ull << 0x2D) | (1ull << 0x2E);
+/// kCGEventFlagMaskControl | Alternate | Command | SecondaryFn: the shortcuts that mouse buttons send.
+constexpr uint64_t kShortcutFlagMask = 0x00040000ull | 0x00080000ull | 0x00100000ull | 0x00800000ull;
+
+/// A letter or digit typed with no modifier other than shift or caps lock.
+inline bool isTypingKeyDown(uint16_t keyCode, uint64_t flags) {
+    return keyCode < 64u && ((kTypingKeyCodeMask >> keyCode) & 1u) != 0u && (flags & kShortcutFlagMask) == 0u;
+}
+
+/// Keyboards other than the tablet's own, by the registry ID of their IOHIDDevice. Many mice and remotes
+/// declare a keyboard too, so a device counts as a physical keyboard only once it typed.
+class TypedKeyboards {
+public:
+    void matched(uint64_t device) {
+        if (device != 0u && !find(device)) entries_.push_back({device, false});
+    }
+
+    /// Returns true when hasTyped() changes.
+    bool removed(uint64_t device) {
+        const bool before = hasTyped();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->device != device) continue;
+            entries_.erase(it);
+            break;
+        }
+        return before != hasTyped();
+    }
+
+    /// `device` is the IOHIDDevice above the event's sender, 0 when the event has none. Returns true when the
+    /// key marks a device that had not typed yet.
+    bool keyDown(uint64_t device, uint16_t keyCode, uint64_t flags) {
+        if (!isTypingKeyDown(keyCode, flags)) return false;
+        Entry *e = find(device);
+        if (!e || e->typed) return false;
+        e->typed = true;
+        return true;
+    }
+
+    bool hasTyped() const {
+        for (const auto &e : entries_) if (e.typed) return true;
+        return false;
+    }
+
+    /// Key events need watching only while a keyboard has not typed yet.
+    bool awaitsTyping() const {
+        for (const auto &e : entries_) if (!e.typed) return true;
+        return false;
+    }
+
+    size_t count() const { return entries_.size(); }
+    void clear() { entries_.clear(); }
+
+private:
+    struct Entry {
+        uint64_t device;
+        bool typed;
+    };
+    Entry *find(uint64_t device) {
+        for (auto &e : entries_) if (e.device == device) return &e;
+        return nullptr;
+    }
+    std::vector<Entry> entries_;
+};
 
 enum class TouchEdge { none, down, up, extraDown };
 

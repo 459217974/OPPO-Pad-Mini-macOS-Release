@@ -65,6 +65,66 @@ static void testExternalKeyboardFilter() {
     assert(isExternalKeyboard(0x1234, 0x0001, "OPPO Pen"));
 }
 
+// kVK_ANSI_* codes and kCGEventFlagMask* values.
+enum : uint16_t { kA = 0x00, kC = 0x08, kE = 0x0E, kOne = 0x12, kM = 0x2E, kZero = 0x1D, kSection = 0x0A,
+                  kEqual = 0x18, kReturn = 0x24, kSpace = 0x31, kKeypad1 = 0x53 };
+constexpr uint64_t kCapsLock = 0x10000, kShift = 0x20000, kControl = 0x40000, kOption = 0x80000,
+                   kCommand = 0x100000, kNumericPad = 0x200000, kFn = 0x800000;
+
+static void testTypingKeys() {
+    int typing = 0;
+    for (uint16_t code = 0; code < 256; ++code) typing += isTypingKeyDown(code, 0) ? 1 : 0;
+    assert(typing == 36);
+    for (uint16_t code : {kA, kC, kE, kOne, kM, kZero}) {
+        assert(isTypingKeyDown(code, 0));
+        assert(isTypingKeyDown(code, kShift | kCapsLock));
+        for (uint64_t mod : {kControl, kOption, kCommand, kFn}) assert(!isTypingKeyDown(code, kShift | mod));
+    }
+    for (uint16_t code : {kSection, kEqual, kReturn, kSpace, kKeypad1}) assert(!isTypingKeyDown(code, 0));
+    assert(!isTypingKeyDown(kKeypad1, kNumericPad));
+}
+
+static void testTypedKeyboards() {
+    const uint64_t mouse = 0x1000001a2, keyboard = 0x1000001b7, virtualKeyboard = 0x100000099;
+    TypedKeyboards t;
+    assert(!t.hasTyped() && !t.awaitsTyping());
+    t.matched(mouse);
+    t.matched(keyboard);
+    t.matched(keyboard);
+    t.matched(0);
+    assert(t.count() == 2u && !t.hasTyped() && t.awaitsTyping());
+
+    // A mouse button that sends a shortcut, a key-down that no keyboard sent and a key of the tablet's own
+    // keyboard leave every device unmarked.
+    assert(!t.keyDown(mouse, kC, kCommand));
+    assert(!t.keyDown(mouse, kReturn, 0));
+    assert(!t.keyDown(0, kA, 0));
+    assert(!t.keyDown(virtualKeyboard, kA, 0));
+    assert(!t.hasTyped());
+
+    assert(t.keyDown(keyboard, kA, kShift) && t.hasTyped());
+    assert(!t.keyDown(keyboard, kE, 0) && t.hasTyped());
+    assert(t.awaitsTyping());
+
+    // The mouse goes away unmarked; the keyboard that typed still counts.
+    assert(!t.removed(mouse) && t.hasTyped() && !t.awaitsTyping());
+    assert(!t.removed(mouse));
+    assert(t.removed(keyboard) && !t.hasTyped() && t.count() == 0u);
+
+    // A keyboard that connects again has to type again.
+    t.matched(keyboard);
+    assert(!t.hasTyped() && t.awaitsTyping());
+    assert(!t.keyDown(keyboard, kSpace, 0) && !t.hasTyped());
+    assert(t.keyDown(keyboard, kOne, 0) && t.hasTyped());
+
+    // A second keyboard types; the first one leaving changes nothing while the second counts.
+    t.matched(mouse);
+    assert(t.keyDown(mouse, kM, 0) && t.hasTyped() && !t.awaitsTyping());
+    assert(!t.removed(keyboard) && t.hasTyped());
+    t.clear();
+    assert(!t.hasTyped() && !t.awaitsTyping() && t.count() == 0u);
+}
+
 static void setFinger(uint8_t *report, unsigned slot, int x, int y) {
     uint8_t *s = report + 1u + slot * opd2515_touch::kTouchSlotBytes;
     s[0] = opd2515_touch::kFlagTip;
@@ -225,6 +285,8 @@ int main() {
     testModeReportCarriesNoSettings();
     testPanelRect();
     testExternalKeyboardFilter();
+    testTypingKeys();
+    testTypedKeyboards();
     testTouchEdges();
     testFingerJoiningOthers();
     testTapTravel();
