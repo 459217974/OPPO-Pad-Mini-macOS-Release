@@ -145,9 +145,20 @@ esp_dev() {
 }
 
 esp_read() {     # esp_read <dev> <out.img>: whole device, checked against a SHA-256 computed on the tablet
-  local dev=$1 out=$2 there here
-  PAD_TIMEOUT=600 pad "sudo -n dd if=/dev/r$dev bs=1m 2>/dev/null" > "$out.part"
-  there=$(PAD_TIMEOUT=600 pad "sudo -n dd if=/dev/r$dev bs=1m 2>/dev/null | shasum -a 256" | awk '{print $1}')
+  # The USB network moves about 1 MB/s, so a 512 MiB copy takes minutes: an image already read
+  # in this work directory with the same SHA-256 as the device is copied locally instead.
+  local dev=$1 out=$2 there here cached
+  there=$(PAD_TIMEOUT=120 pad "sudo -n dd if=/dev/r$dev bs=1m 2>/dev/null | shasum -a 256" | awk '{print $1}')
+  [ -n "$there" ] || die "平板上算不出 unixnu_esp 的 SHA-256"
+  for cached in "$WORK"/esp-backup/*.img "$WORK"/trip/*.img; do
+    [ -f "$cached" ] && [ "$cached" != "$out" ] || continue
+    if [ "$(shasum -a 256 "$cached" | awk '{print $1}')" = "$there" ]; then
+      cp -f "$cached" "$out.part"; mv -f "$out.part" "$out"
+      say "unixnu_esp 和 $(basename "$cached") 相同，直接用本机这份"
+      return 0
+    fi
+  done
+  PAD_TIMEOUT=1800 pad "sudo -n dd if=/dev/r$dev bs=1m 2>/dev/null" > "$out.part"
   here=$(shasum -a 256 "$out.part" | awk '{print $1}')
   [ -n "$there" ] && [ "$there" = "$here" ] || die "unixnu_esp 读出的内容与平板上算的 SHA-256 不同（$here / $there）"
   mv -f "$out.part" "$out"
