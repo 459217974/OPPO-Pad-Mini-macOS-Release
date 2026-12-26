@@ -369,6 +369,28 @@ static inline bool pumpStopped(PumpLook &p, bool running, bool read, uint8_t r06
     return p.still >= kPumpStillLooks;
 }
 
+// More than this through one pump, three looks in a row: 3 A for the rest of a SuperVOOC session ("oplus_spec,voocphy_cp_max_ibus"
+// of this tablet's device tree; oplus_ap_voocphy.c:6412-6437). Levels are 100 mA.
+constexpr uint32_t kPumpMaxMa = 5300u;
+constexpr uint8_t  kPumpOverLooks = 3u, kPumpOverLevel = 30u;
+static inline bool pumpOverloaded(uint8_t &looks, uint32_t masterMa, uint32_t slaveMa) {
+    if (looks >= kPumpOverLooks) return true;
+    looks = (masterMa > kPumpMaxMa || slaveMa > kPumpMaxMa) ? static_cast<uint8_t>(looks + 1u) : static_cast<uint8_t>(0u);
+    return looks >= kPumpOverLooks;
+}
+
+// Who drives the pumps' two wires. A console command in the middle of a session would garble a frame or read away a pump's fault
+// flags, and a session must not start while a console command reads.
+enum BusUser : uint32_t { kBusFree = 0u, kBusConsole = 1u, kBusSession = 2u };
+static inline bool busTake(volatile uint32_t &who, uint32_t user) {
+    uint32_t none = kBusFree;
+    return __atomic_compare_exchange_n(&who, &none, user, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline void busGive(volatile uint32_t &who, uint32_t user) {
+    uint32_t mine = user;
+    (void)__atomic_compare_exchange_n(&who, &mine, static_cast<uint32_t>(kBusFree), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 // Returns WDT code (0..5) for REG 0x09 bits[2:0], or -1 if > 30000 ms.
 static inline int encodeSc8547Wdt(uint32_t ms) {
     if (ms == 0u) return 0;

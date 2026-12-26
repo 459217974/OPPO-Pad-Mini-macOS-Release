@@ -421,6 +421,30 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
 }
 
+// "oplus_spec,voocphy_cp_max_ibus" = 5300 mA in the device tree of this tablet, three looks over it in a row (oplus_ap_voocphy.c:6412-6437):
+// 3 A for the rest of the session, also when the current falls again.
+static void testPumpOverloaded(void) {
+    uint8_t looks = 0u;
+    assert(!pumpOverloaded(looks, 5300u, 5300u) && looks == 0u);            // at the limit is not over it
+    assert(!pumpOverloaded(looks, 5301u, 0u) && !pumpOverloaded(looks, 0u, 5301u));
+    assert(!pumpOverloaded(looks, 4000u, 4000u) && looks == 0u);            // a look below starts the count again
+    assert(!pumpOverloaded(looks, 5400u, 3000u) && !pumpOverloaded(looks, 3000u, 5400u) && pumpOverloaded(looks, 5400u, 5400u));
+    assert(pumpOverloaded(looks, 0u, 0u));                                  // and stays
+    assert(kPumpOverLevel == 30u);
+}
+
+// A console command and a session never use the pumps' wires at once, and each gives back only what it took.
+static void testBusUser(void) {
+    volatile uint32_t who = kBusFree;
+    assert(busTake(who, kBusConsole) && !busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who, kBusSession);                                              // a session that ends without having started
+    assert(who == kBusConsole);
+    busGive(who, kBusConsole);
+    assert(busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who, kBusSession);
+    assert(who == kBusFree);
+}
+
 // Register 0x06 bit 2 = the converter switches (oplus_sc8547.h:126, oplus_hal_sc8547d.c:3342). A read that fails leaves the buffer as it was.
 static void testPumpStopped(void) {
     const uint8_t runs = 0x04u, stands = 0x00u;
@@ -848,6 +872,8 @@ int main(void) {
     testPdHostIcl();
     testBuckLimits();
     testPumpStopped();
+    testPumpOverloaded();
+    testBusUser();
     testUnderCurrent();
     testDirectOver();
     testSetAnswers();

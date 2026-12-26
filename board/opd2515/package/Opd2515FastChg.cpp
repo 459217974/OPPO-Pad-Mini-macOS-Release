@@ -288,6 +288,7 @@ struct FastChgState {
     volatile uint32_t ppsOverrideActive = 0u;
     volatile uint32_t hwTouched = 0u;     // 1 if WAS4783 switched or CP armed/enabled
     volatile uint32_t sessionActive = 0u; // 1 while in SuperVOOC or PPS CP session
+    volatile uint32_t busUser = kBusFree; // BusUser: a session or a console command on the pumps' wires
     volatile uint32_t asleep = 0u;        // from just before the CPUs stop until they run again: no session
     volatile uint32_t revoked = 0u;       // the thread was found hanging: it does nothing any more until a restart
     volatile uint32_t rescue = 0u;        // kern.opd2515.charge_rescue
@@ -907,12 +908,22 @@ void leaveSession() {
     __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.hwTouched, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.sessionActive, 0u, __ATOMIC_SEQ_CST);
+    busGive(gFc.busUser, kBusSession);
 }
 
 // The order matters: the thread says that a session begins and looks whether it may, opd2515_fastchg_sleep() forbids it and looks whether one
 // is under way. The values are read afresh first: until now they were asked for every 5 s only.
 __attribute__((noinline))
 bool enterSession(uint32_t mode) {
+    bool have = false;
+    for (int i = 0; i < 100 && !(have = busTake(gFc.busUser, kBusSession)); ++i) { // a console command reads the pumps
+        IOSleep(20);
+        alive();
+    }
+    if (!have) {
+        traceAppendLine("session not started: a console command holds the pumps' wires");
+        return false;
+    }
     __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gFc.activeMode, mode, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
@@ -1060,7 +1071,7 @@ bool masterFault(uint32_t faults) {
     return true;
 }
 
-struct SvoocRun { uint8_t sessionCap, thermalCap; };
+struct SvoocRun { uint8_t sessionCap, thermalCap, pumpOver; };
 
 // Every 400 ms of a SuperVOOC session: the pumps, the battery, the limits. Not null: why the session ends.
 __attribute__((noinline))
@@ -1092,6 +1103,12 @@ const char *svoocSlowTick(BbI2cBus &mb, SvoocRun &run, uint32_t dtMs) {
         traceAppendLine("SAFETY TRIP temp=%d vbat=%u soc=%u lim=%u",
                         effTemp, refVbat, t.socPct, limPaused ? 1u : 0u);
         return limPaused ? "chg-limit-80" : "safety-trip";
+    }
+    if (gFc.masterCpOn && sessionCap > kPumpOverLevel &&
+        pumpOverloaded(run.pumpOver, gFc.masterAdc.ibusMa, gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u)) {
+        traceAppendLine("TOO MUCH THROUGH ONE PUMP: %u+%umA, %u00mA from here on", gFc.masterAdc.ibusMa,
+                        gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u, kPumpOverLevel);
+        sessionCap = kPumpOverLevel; // the curve below only lowers it
     }
     // 1. Monotonic cell curve (SOC x temp + time-limited peak tiers + duplicate-voltage steps)
     const uint8_t curveMax = svoocCurveMaxLevel(t.socPct, effTemp, refVbat);
@@ -2403,8 +2420,9 @@ void buildDiagBuf() {
     } else {
         diagAppend(&pos, "pdo: TIMEOUT_OR_ERR\n");
     }
-    if (!__atomic_load_n(&gFc.sessionActive, __ATOMIC_ACQUIRE)) {
+    if (busTake(gFc.busUser, kBusConsole)) {
         diagAppendWasAndCp(&pos);
+        busGive(gFc.busUser, kBusConsole);
     }
 }
 
@@ -2853,8 +2871,14 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
 
     const char *sub = (arg[3] == ' ') ? (arg + 4) : "status";
     while (*sub == ' ') sub++;
+    const bool probe = *sub == '\0' || strcmp(sub, "status") == 0 || strcmp(sub, "probe") == 0;
+    const bool wires = probe || strcmp(sub, "adc") == 0 || strcmp(sub, "dump") == 0 || strncmp(sub, "pd ", 3) == 0;
+    const bool mine = wires && busTake(gFc.busUser, kBusConsole);
 
-    if (*sub == '\0' || strcmp(sub, "status") == 0 || strcmp(sub, "probe") == 0) {
+    if (wires && !mine) {
+        sm8845_usbcon_printf("\r\n[chg] %s: REFUSED while a session charges through the pumps, see `s6 chg log`\r\n",
+                             *sub != '\0' ? sub : "status");
+    } else if (probe) {
         sm8845_usbcon_printf("\r\n[chg] === OPD2515 FastChg Hardware Probe ===\r\n");
         probeWas4783Ro();
         probeSc8547Ro("master_cp", kGpioMasterSda, kGpioMasterScl, kGpioMasterIrq, &gFc.masterId);
@@ -2906,6 +2930,7 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
             "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|svooc on [10..61]|svooc off|soccp <prop>|fv <0|4000..4490>|pd <5000|9000|12000>>\r\n");
     }
 
+    if (mine) busGive(gFc.busUser, kBusConsole);
     if (gFc.lock) IOLockUnlock(gFc.lock);
     return 1;
 }
