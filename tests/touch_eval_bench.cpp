@@ -674,6 +674,32 @@ static BenchMetrics runFullSuite(bool isNewEngine) {
         m.crossIdSwaps = swaps;
     }
 
+    // S8b: One finger is replaced in the same scan. With all five slots occupied
+    // the old ID needs a lift report before the new finger can be delivered.
+    for (uint32_t fingers = 3u; isNewEngine && fingers <= 5u; fingers += 2u) {
+        p->init(0u);
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        for (int f = 0; f < 4; ++f) {
+            SimMatrix sm; sm.clear();
+            sm.addBlobPx(500.0, 800.0, 225.0, 9.0, 9.0);
+            sm.addBlobPx(680.0, 800.0, 225.0, 9.0, 9.0);
+            sm.addBlobPx(f < 2 ? 860.0 : 1220.0, 800.0, 225.0, 9.0, 9.0);
+            if (fingers == 5u) {
+                sm.addBlobPx(500.0, 1100.0, 225.0, 9.0, 9.0);
+                sm.addBlobPx(680.0, 1100.0, 225.0, 9.0, 9.0);
+            }
+            const uint32_t t = 5200u + f * 8u;
+            const uint32_t n = p->step(sm, t, ox, oy, oid);
+            assert(n == (fingers == 5u && f == 2 ? 4u : fingers));
+            const auto out = processGestureFrame(g, kModeTouch, n, ox, oy, oid, t);
+            assert(out.keyAction == kGestKeyNone && out.suppressDirectTouch == (fingers == 5u));
+        }
+        assert(p->obs.normalUps == 1u && p->obs.downs == fingers + 1u);
+        const auto lift = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 5232u);
+        assert(lift.keyAction == kGestKeyNone);
+    }
+
     // --- S9: 2D centroid RMSE under OLED CMR (±40) + white noise (±10) ---
     {
         p->init(0u);

@@ -583,12 +583,61 @@ static void testItems1To4ThreeFingerDragLookupPinchDragLock() {
     assert(fired == kGestKeyMissionControl && g.stats.fourSwipes == 1);
     processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 500);
 
+    // A fourth contact during an established drag must release the button once,
+    // without turning the remaining fingers into another shortcut or mode tap.
+    g.cfg.fourFingerSingleTapToggle = true;
+    processGestureFrame(g, kModeTrackpad, 3, xs4, ys4, ids4, 520);
+    for (int i = 0; i < 3; ++i) xs4[i] += 75;
+    GestureOutput drag = processGestureFrame(g, kModeTrackpad, 3, xs4, ys4, ids4, 536);
+    assert(drag.emitTrackpad && drag.buttons == 1u);
+    GestureOutput fourth = processGestureFrame(g, kModeTrackpad, 4, xs4, ys4, ids4, 552);
+    assert(fourth.emitTrackpad && fourth.buttons == 0u && fourth.keyAction == kGestKeyNone);
+    for (int n = 3; n >= 0; --n) {
+        GestureOutput up = processGestureFrame(g, kModeTrackpad, n, xs4, ys4, ids4, 560 + (3 - n) * 8);
+        assert(!up.emitTrackpad && up.keyAction == kGestKeyNone);
+    }
+    assert(!gestureNeedsTick(g));
+
+    // A short drag is inside the lookup tap tolerance, but already used the button.
+    processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 600);
+    for (int i = 0; i < 3; ++i) xs3[i] += 25;
+    drag = processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 616);
+    assert(drag.emitTrackpad && drag.buttons == 1u);
+    lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 632);
+    assert(lift.emitTrackpad && lift.buttons == 0u && lift.keyAction == kGestKeyNone);
+
     // 2. Item 2: Three-finger brief tap -> Look Up (Ctrl+Cmd+D)
     g.cfg.enableThreeFingerDrag = false;
     xs3[0] = 500; xs3[1] = 620; xs3[2] = 740; ys3[0] = ys3[1] = ys3[2] = 1200;
     processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 700);
     GestureOutput lu = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 780);
     assert(lu.keyAction == kGestKeyLookup && g.stats.lookups == 1);
+
+    // Replacing a contact is neither a drag nor a three-finger tap.
+    g.cfg.enableThreeFingerDrag = true;
+    processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 800);
+    processGestureFrame(g, kModeTrackpad, 2, xs3, ys3, ids3, 808);
+    xs3[2] += 540;
+    drag = processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 824);
+    assert(!drag.emitTrackpad && drag.keyAction == kGestKeyNone);
+    lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 840);
+    assert(!lift.emitTrackpad && lift.keyAction == kGestKeyNone);
+
+    // A rejected bezel grip should neither interrupt the drag nor keep it held.
+    xs4[3] = 4;
+    processGestureFrame(g, kModeTrackpad, 4, xs4, ys4, ids4, 860);
+    for (int i = 0; i < 3; ++i) xs4[i] += 25;
+    drag = processGestureFrame(g, kModeTrackpad, 4, xs4, ys4, ids4, 876);
+    assert(drag.emitTrackpad && drag.buttons == 1u);
+    lift = processGestureFrame(g, kModeTrackpad, 1, xs4 + 3, ys4 + 3, ids4 + 3, 892);
+    assert(lift.emitTrackpad && lift.buttons == 0u && lift.keyAction == kGestKeyNone);
+    lift = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 908);
+    assert(!lift.emitTrackpad && lift.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTrackpad, 3, xs3, ys3, ids3, 920);
+    lu = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 960);
+    assert(lu.keyAction == kGestKeyLookup && !lu.emitTrackpad);
+    g.cfg.fourFingerSingleTapToggle = false;
+    g.cfg.enableThreeFingerDrag = false;
 
     // 3. Item 3: Two-finger pinch spread -> Zoom In, pinch contract -> Zoom Out (zero accidental scroll!)
     int32_t ids2[2] = {0, 1}, xs2[2] = {740, 940}, ys2[2] = {1200, 1200};
@@ -703,6 +752,28 @@ static void testItems5To11AndV2ControlPacket() {
     assert(p5 == kGestKeyLaunchpad && g.stats.fivePinches == 2);
     processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1820);
 
+    // A distant fifth finger changes the centroid without swiping. A staggered
+    // five-finger tap still toggles the keyboard, even if that finger lifts first.
+    int32_t tapX[5] = {500, 680, 860, 1040, 1560}, tapY[5] = {800, 800, 800, 800, 800};
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t mode = i == 0 ? kModeTouch : kModeTrackpad;
+        const uint32_t t = 1840u + i * 72u;
+        processGestureFrame(g, mode, 4, tapX, tapY, ids5, t);
+        o = processGestureFrame(g, mode, 5, tapX, tapY, ids5, t + 16);
+        assert(o.keyAction == kGestKeyNone);
+        o = processGestureFrame(g, mode, 4, tapX, tapY, ids5, t + 32);
+        assert(o.keyAction == kGestKeyNone);
+        o = processGestureFrame(g, mode, 0, nullptr, nullptr, nullptr, t + 48);
+        assert(o.keyAction == kGestKeyToggleKeyboard);
+
+        // The same 5 -> 4 transition is not a tap when HBP revokes the fifth slot.
+        processGestureFrame(g, mode, 5, tapX, tapY, ids5, t + 52);
+        o = processGestureFrame(g, mode, 4, tapX, tapY, ids5, t + 60, 1u << 4);
+        assert(o.keyAction == kGestKeyNone);
+        o = processGestureFrame(g, mode, 0, nullptr, nullptr, nullptr, t + 68);
+        assert(o.keyAction == kGestKeyNone);
+    }
+
     // Item 10: Two-finger double-tap -> Smart Zoom
     xs2[0] = 740; xs2[1] = 880; ys2[0] = ys2[1] = 1200;
     processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 2000);
@@ -717,6 +788,18 @@ static void testItems5To11AndV2ControlPacket() {
     processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 2500);
     o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 2560);
     assert(o.keyAction == kGestKeyToggleMode && g.stats.modeToggles == 1);
+
+    // Replacing a fourth finger breaks the tap. Waiting too long for a five-
+    // finger tap must not fall back to the longer four-finger mode toggle.
+    processGestureFrame(g, kModeTouch, 4, tapX, tapY, ids5, 2600);
+    o = processGestureFrame(g, kModeTouch, 4, tapX + 1, tapY + 1, ids5 + 1, 2616);
+    assert(o.keyAction == kGestKeyNone && o.suppressDirectTouch);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 2632);
+    assert(o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTouch, 4, tapX, tapY, ids5, 2700);
+    processGestureFrame(g, kModeTouch, 5, tapX, tapY, ids5, 2800);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 3040);
+    assert(o.keyAction == kGestKeyNone);
 
     // Verify v2 TouchControlPacket encodes & decodes ALL 11 new config fields accurately!
     GestureConfig c = defaultGestureConfig();
@@ -1010,6 +1093,33 @@ static void testDirectTouchIPadOSSystemAndEditGesturesFourWay() {
         GestureOutput copy = processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, 1580u);
         assert(copy.keyAction == kGestKeyCopy && copy.suppressDirectTouch);
         processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 1610u);
+
+        // Replacing the third finger changes the spread without any pinch. Cover
+        // both a reused ID after a two-finger frame and an immediate different ID.
+        for (int replacement = 2; replacement <= 3; ++replacement) {
+            const uint32_t t = 1620u + (replacement - 2) * 88u;
+            id3[2] = 2;
+            for (int i = 0; i < 3; ++i) logicalToPhysPx(500 + i * 180, 800, rot, pxs[i], pys[i]);
+            processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, t);
+            if (replacement == 2) processGestureFrame(g, kModeTouch, 2, pxs, pys, id3, t + 8);
+            id3[2] = replacement;
+            logicalToPhysPx(1220, 800, rot, pxs[2], pys[2]);
+            GestureOutput swap = processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, t + 24);
+            assert(swap.keyAction == kGestKeyNone && !swap.cancelDirectTouch && !swap.suppressDirectTouch);
+
+            // A real spread still produces one Paste even if the report reorders slots.
+            int32_t reversed[3] = {replacement, 1, 0};
+            logicalToPhysPx(1380, 800, rot, pxs[0], pys[0]);
+            logicalToPhysPx(340, 800, rot, pxs[2], pys[2]);
+            GestureOutput paste = processGestureFrame(g, kModeTouch, 3, pxs, pys, reversed, t + 40);
+            assert(paste.keyAction == kGestKeyPaste && paste.cancelDirectTouch && paste.suppressDirectTouch);
+            logicalToPhysPx(340, 800, rot, pxs[0], pys[0]);
+            processGestureFrame(g, kModeTouch, 2, pxs, pys, id3, t + 48);
+            logicalToPhysPx(860, 800, rot, pxs[2], pys[2]);
+            swap = processGestureFrame(g, kModeTouch, 3, pxs, pys, id3, t + 56);
+            assert(swap.keyAction == kGestKeyNone && swap.suppressDirectTouch && !swap.cancelDirectTouch);
+            processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, t + 72);
+        }
 
         // 9. Normal center 1-finger tap passes straight through unsuppressed!
         logicalToPhysPx(maxX / 2, maxY / 2, rot, px, py);
