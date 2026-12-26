@@ -10,9 +10,10 @@ committing them, so the submodule's HEAD stays the UniXNU gitlink and UniXNU's p
 and .git, by path and content) does, and source_digest() computes it here the same way.
 
 check_tree() accepts a checkout whose working tree is exactly its HEAD with every patch applied: a patch that is missing or
-applied only in part, and any other change (a modified, deleted or untracked file), are refused.
+applied only in part, and any other change (a modified, deleted or untracked file), are refused. A patch whose change HEAD
+already contains (in_head: committed upstream while the board still lists it) needs nothing from the working tree.
 
-apply_patches() and revert_patches() put patches into and take them out of a working tree the way setup_build.sh does;
+apply_patch() and revert_patch() put one patch into and take it out of a working tree the way setup_build.sh does;
 scripts/ota_local_build.py uses them for unixnu-patches and adrenometal-patches of the source it builds. The OTA builder
 ships this file next to prepare_runtime_inputs.py, outside a repository, so callers there pass the patch directory.
 
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -60,21 +62,30 @@ def _git(checkout: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def changed_paths(checkout: Path) -> set[str]:
-    """Paths whose working tree differs from HEAD: modified, deleted, renamed (both names) and untracked files."""
-    fields = _git(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=all").split(b"\0")
-    paths: set[str] = set()
+def changed_paths(checkout: Path, *, ignore_submodules: bool = False) -> set[str]:
+    """Paths whose working tree differs from HEAD: modified, deleted, renamed (both names) and untracked files; with
+    `ignore_submodules`, a submodule whose checkout moved or changed is left out."""
+    args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    if ignore_submodules:
+        args.append("--ignore-submodules=all")
+    return {path for path, _tracked in status_entries(checkout, args)}
+
+
+def status_entries(checkout: Path, args: list[str]) -> list[tuple[str, bool]]:
+    """(path, tracked) for every entry of `git status --porcelain=v1 -z` run with `args`."""
+    fields = _git(checkout, *args).split(b"\0")
+    entries: list[tuple[str, bool]] = []
     index = 0
     while index < len(fields):
         entry = fields[index]
         index += 1
         if len(entry) < 4:
             continue
-        paths.add(entry[3:].decode())
+        entries.append((entry[3:].decode(), entry[:2] != b"??"))
         if entry[:1] in (b"R", b"C"):
-            paths.add(fields[index].decode())
+            entries.append((fields[index].decode(), True))
             index += 1
-    return paths
+    return entries
 
 
 def is_applied(checkout: Path, patch: Path) -> bool:
@@ -83,38 +94,58 @@ def is_applied(checkout: Path, patch: Path) -> bool:
                           capture_output=True, check=False).returncode == 0
 
 
-def apply_patches(checkout: Path, listed: list[Path], label: str, log=print) -> None:
-    """Apply `listed` in order to the working tree of `checkout`, as setup_build.sh's apply_patches does: a patch already
-    present is left as it is, one that neither applies nor is present raises PatchStateError. Nothing is committed."""
-    for patch in listed:
-        if is_applied(checkout, patch):
-            log(f"  {label} patch {patch.name}: already applied")
-            continue
-        check = subprocess.run(["git", "-C", str(checkout), "apply", "--check", str(patch)],
-                               capture_output=True, check=False)
-        if check.returncode:
-            raise PatchStateError(f"{label} patch {patch.name} does not apply to {checkout}: "
-                                  f"{check.stderr.decode(errors='replace').strip()}")
-        _git(checkout, "apply", str(patch))
-        log(f"  {label} patch {patch.name}: applied")
+def in_head(checkout: Path, patch: Path) -> bool:
+    """HEAD of `checkout` already contains the patch: its reverse applies to the committed tree."""
+    with tempfile.TemporaryDirectory(prefix="adrenometal-patches-index-") as td:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(td) / "index"))
+        if subprocess.run(["git", "-C", str(checkout), "read-tree", "HEAD"], env=env, capture_output=True,
+                          check=False).returncode:
+            return False
+        return subprocess.run(["git", "-C", str(checkout), "apply", "--cached", "--reverse", "--check", str(patch)],
+                              env=env, capture_output=True, check=False).returncode == 0
 
 
-def revert_patches(checkout: Path, listed: list[Path], label: str, log=print, *, strict: bool = True) -> None:
-    """Take `listed` out of the working tree of `checkout`, last first, removing the files they created. With `strict`, a
-    patch that is not in the tree raises PatchStateError; otherwise it is skipped."""
-    for patch in reversed(listed):
-        if not is_applied(checkout, patch):
-            if strict:
-                raise PatchStateError(f"{label} patch {patch.name} cannot be taken out of {checkout}: the working tree "
-                                      "is not the tree it made")
-            continue
-        _git(checkout, "apply", "--reverse", str(patch))
-        log(f"  {label} patch {patch.name}: taken out")
+def in_working_tree(checkout: Path, patch: Path) -> bool:
+    """The working tree of `checkout` carries the patch on top of HEAD: it is applied, HEAD does not contain it, and a
+    path it touches differs from HEAD."""
+    return (bool(touched_paths(patch) & changed_paths(checkout)) and is_applied(checkout, patch)
+            and not in_head(checkout, patch))
+
+
+def apply_patch(checkout: Path, patch: Path, label: str, log=print) -> str:
+    """Apply one patch to the working tree of `checkout`, as setup_build.sh's apply_patches does, and say what happened:
+    "committed" (HEAD contains it), "present" (already in the working tree) or "applied". A patch that neither applies
+    nor is present raises PatchStateError. Nothing is committed."""
+    if is_applied(checkout, patch):
+        if in_head(checkout, patch):
+            log(f"  {label} patch {patch.name}: already in HEAD")
+            return "committed"
+        log(f"  {label} patch {patch.name}: already applied")
+        return "present"
+    check = subprocess.run(["git", "-C", str(checkout), "apply", "--check", str(patch)],
+                           capture_output=True, check=False)
+    if check.returncode:
+        raise PatchStateError(f"{label} patch {patch.name} does not apply to {checkout}: "
+                              f"{check.stderr.decode(errors='replace').strip()}")
+    _git(checkout, "apply", str(patch))
+    log(f"  {label} patch {patch.name}: applied")
+    return "applied"
+
+
+def revert_patch(checkout: Path, patch: Path, label: str, log=print) -> None:
+    """Take one patch out of the working tree of `checkout`, removing the files it created. PatchStateError if the
+    working tree is not the tree it made."""
+    if not is_applied(checkout, patch):
+        raise PatchStateError(f"{label} patch {patch.name} cannot be taken out of {checkout}: the working tree is not "
+                              "the tree it made")
+    _git(checkout, "apply", "--reverse", str(patch))
+    log(f"  {label} patch {patch.name}: taken out")
 
 
 def check_tree(checkout: Path, patch_dir: Path = PATCH_DIR) -> None:
-    """Raise PatchStateError unless the working tree of `checkout` is its HEAD with every patch of `patch_dir` applied."""
-    listed = patches(patch_dir)
+    """Raise PatchStateError unless the working tree of `checkout` is its HEAD with every patch of `patch_dir` that HEAD
+    does not already contain applied."""
+    listed = [p for p in patches(patch_dir) if not in_head(checkout, p)]
     touched = set().union(*(touched_paths(p) for p in listed)) if listed else set()
     extra = sorted(changed_paths(checkout) - touched)
     if extra:

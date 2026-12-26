@@ -149,7 +149,7 @@ python3 scripts/prepare_runtime_inputs.py import-from-esp --boot-img /path/to/yo
    # 并自动编入 BlueTool、OPDCamera.systemextension 信任 CDHash 与 Apple 官方 3 份 TrustCache
    python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin
    ```
-   插件从 gitlink 指向的 AdrenoMetal 提交加 `board/opd2515/adrenometal-patches/` 编出。编之前先核对 `work/UniXNU/drivers/AdrenoMetal` 的工作区：补丁没打全、或者有补丁以外的改动，都会报错停下。插件记录的 `component` 仍是 gitlink 的提交，所以打了补丁的构建要再对一次源码摘要 `metal_source_sha256`，不一致就不复用，要重新带 `--build-plugin`。可以随时用 `python3 scripts/adrenometal_patches.py check` 单独核对。
+   插件从 gitlink 指向的 AdrenoMetal 提交加 `board/opd2515/adrenometal-patches/` 编出。编之前先核对 `work/UniXNU/drivers/AdrenoMetal` 的工作区：补丁没打全、或者有补丁以外的改动，都会报错停下；gitlink 指向的提交里已经包含的补丁不需要再打。插件记录的 `component` 仍是 gitlink 的提交，所以打了补丁的构建要再对一次源码摘要 `metal_source_sha256`，不一致就不复用，要重新带 `--build-plugin`。可以随时用 `python3 scripts/adrenometal_patches.py check` 单独核对。
 
 ### 第 5 步：只读自检构建输入就绪度
 
@@ -280,7 +280,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 
   更新先写入 Next 的五个文件并校验，最后才把默认启动项切到 Next；写入期间默认启动项是 Stable，断电后重启会进入 Stable，重新执行更新即可。随行套件在新内核启动后才替换。`UniXNU.efi` 和 `DarwinBoot.efi` 由两个槽位共用，不受这个保护：没有变化就不要带 `--unixnu-efi`、`--darwinboot-efi`；`local-offline-bootimg` 会把镜像里的 `DarwinBoot.efi` 一起放进包里，与平板上的相同时更新器不会重写它。
 
-  每次源码 OTA 先把 UniXNU 切到源码包锁定的提交并同步子模块，再把源码包自带的 `board/opd2515/unixnu-patches/` 和 `adrenometal-patches/` 打到工作区，已打过的跳过。换提交之前，会先撤掉上次打进去的补丁，撤哪些以构建目录 `applied-patches/` 里的记录为准（`init-builder` 跑完 `setup_build.sh` 也会记下它打的补丁）；工作区若被改得撤不掉，构建会报错停下，不会写入 ESP。之后按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件，有 `adrenometal-patches/` 时还要核对打过补丁的源码摘要；工作区和源码包的补丁对不上时报 `ERROR: AdrenoMetal checkout does not match …` 并停止。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。后台服务以 root 构建，默认使用 `/var/root/.cargo` 和 `/var/root/.rustup`，只装在个人账户里的 Rust 不会被用到；可以运行 `sudo -H /opt/homebrew/opt/rustup/bin/rustup toolchain install 1.98.0 --profile minimal --component rust-src` 安装。需要完整 Xcode 27 和 macOS 27 SDK，缺少的工具会在报错里列出。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
+  每次源码 OTA 先把 UniXNU 切到源码包锁定的提交并同步子模块，再把源码包自带的 `board/opd2515/unixnu-patches/` 和 `adrenometal-patches/` 打到工作区，已打过的跳过，锁定提交里已经包含的补丁不打也不记录。构建目录的 `applied-patches/` 记着本机打进工作区、还没撤掉的补丁，每个补丁先记录再打（`init-builder` 跑完 `setup_build.sh` 也会记下它打的补丁）。UniXNU 要换提交、AdrenoMetal 不在锁定提交的 gitlink 上，或者源码包的补丁和记录不一样时，先按记录倒序撤补丁，撤掉一个删一条记录；涉及的文件已经和 HEAD 一致、或者内容已在 HEAD 里的补丁只删记录。没有记录的构建机只能撤源码包里列着的补丁。撤完以后工作区若仍有挡住切换的改动，或者某个补丁涉及的文件被改过、撤不掉，构建会在切换提交和写入 ESP 之前停下，报 `ERROR: …` 并列出恢复命令，处理方法见第六节。之后按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件，有 `adrenometal-patches/` 时还要核对打过补丁的源码摘要；工作区和源码包的补丁对不上时报 `ERROR: AdrenoMetal checkout does not match …` 并停止。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。后台服务以 root 构建，默认使用 `/var/root/.cargo` 和 `/var/root/.rustup`，只装在个人账户里的 Rust 不会被用到；可以运行 `sudo -H /opt/homebrew/opt/rustup/bin/rustup toolchain install 1.98.0 --profile minimal --component rust-src` 安装。需要完整 Xcode 27 和 macOS 27 SDK，缺少的工具会在报错里列出。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
 
   `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 
@@ -289,6 +289,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ## 六、常见问题与许可证说明
 
 - **`./unixnu` 报 `ModuleNotFoundError: No module named 'tomllib'`**：当前 `python3` 是 macOS 自带的 3.9，请安装并前置 Homebrew Python 3.12（`export PATH="/opt/homebrew/opt/python@3.12/bin:$PATH"`）。
+- **源码 OTA 报 `cannot move to …` 或 `patch … cannot be taken out`**：构建机工作区里有补丁记录解释不了的改动。报错末尾 `To recover` 下面列出了恢复命令：把涉及的文件恢复成 HEAD 的内容，撤不掉补丁时还要删掉对应的 `applied-patches/` 记录目录。更新器的构建目录属于 root，在平板上用 `sudo` 逐条执行这些命令，再重新开始 OTA，源码包的补丁会重新打上。
 - **Xcode 更新后 XNU 增量编译报 SDK 路径错误**：删除 `work/UniXNU/out/opd2515/.../tree/build/xnu/ios-obj` 缓存或重新运行 `(cd work/UniXNU && ./unixnu defconfig opd2515_macos_defconfig)`。
 - **GBL 0 按键重启 Fork（可选）**：[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支，可通过 `bash scripts/setup_build.sh --with-gbl` 检出），基于 `SuperTurtleDev/gbl_root_canoe@74ed59f` 集成 `0x3d` 一键进 GBL Fastboot、`0x3e` 一次性切回原厂 Android 与链式启动 USB 恢复。
 - **许可证与禁止再分发组合内核说明**：本仓库默认采用 `BSD-2-Clause-Patent`；`board/opd2515/package/qcom_iris/` 下源自 `UniXNU/QcomIris` / Linux kernel Iris 驱动的 25 个文件采用 `GPL-2.0-only`。由于本地构建生成的 `kernel.macho` / `boot.img` 同时包含用户本地提取的私有固件、Apple `26C5035r` 闭源 kext 与 `GPL-2.0-only` 组件，**本地构建产物仅供个人在自有设备上使用，严禁公开再分发**。详见根目录 [`LICENSE`](../LICENSE)、[`NOTICE`](../NOTICE)、[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](../LICENSES/)。

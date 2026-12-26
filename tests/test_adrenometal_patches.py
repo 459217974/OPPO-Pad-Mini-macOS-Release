@@ -135,6 +135,18 @@ class TestCheckTree(unittest.TestCase):
         (self.repo / "Reflection.h").write_text("new\nmore\n")
         self.assertRefused("is not applied|is not HEAD")
 
+    def test_patches_head_contains_need_nothing(self) -> None:
+        git(self.repo, "reset", "-q", "--hard", "ORIG_HEAD")
+        self.assertTrue(all(self.mod.in_head(self.repo, p) for p in self.mod.patches(self.patch_dir)))
+        self.mod.check_tree(self.repo, self.patch_dir)
+        git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+        git(self.repo, "apply", str(self.patch_dir / "0002-second.patch"))
+        self.assertTrue(self.mod.in_head(self.repo, self.patch_dir / "0001-first.patch"))
+        self.assertFalse(self.mod.in_head(self.repo, self.patch_dir / "0002-second.patch"))
+        self.mod.check_tree(self.repo, self.patch_dir)
+        (self.repo / "Reflection.h").write_text("changed\n")
+        self.assertRefused("does not make: Reflection.h")
+
     def test_without_patches_a_clean_tree_is_accepted(self) -> None:
         empty = Path(self.tmp.name) / "none"
         empty.mkdir()

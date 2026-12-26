@@ -4,6 +4,7 @@
 """Host-side regression tests for on-device OTA defconfig, source patches and kernelcache download."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import os
@@ -357,15 +358,20 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": "C"})
 
 
-@unittest.skipUnless(shutil.which("git"), "git missing")
+@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "git or bash missing")
 class OtaSourcePatchTests(unittest.TestCase):
     """A source OTA applies board/opd2515/unixnu-patches and adrenometal-patches of the source it builds, and the real
     `prepare_runtime_inputs.py ota-gpu` accepts the result. Temporary git repositories stand in for UniXNU and its
-    drivers/AdrenoMetal submodule; the next pin has the patches committed upstream."""
+    drivers/AdrenoMetal submodule: the next pin has both patches committed upstream, the third pin adds an unrelated
+    file on top, and an AdrenoMetal side branch changes a line the patch does not touch."""
 
     GIT_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    EXTRA_PATCH = ("diff --git a/Extra.c b/Extra.c\nnew file mode 100644\n--- /dev/null\n+++ b/Extra.c\n"
+                   "@@ -0,0 +1 @@\n+extra\n")
+    FRONTEND = "".join(f"l{n}\n" for n in range(1, 11))
+    PATCHED_STATUS = ("M Main.c", "M Frontend.mm\n?? Reflection.h")
 
     def git(self, repo: Path, *args: str) -> str:
         return REAL_RUN(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
@@ -380,12 +386,17 @@ class OtaSourcePatchTests(unittest.TestCase):
             repo.mkdir()
             self.git(repo, "init", "-q", "-b", "main")
 
-        (self.adreno_src / "Frontend.mm").write_text("one\ntwo\nthree\n")
+        (self.adreno_src / "Frontend.mm").write_text(self.FRONTEND)
         (self.adreno_src / "Other.h").write_text("other\n")
         self.git(self.adreno_src, "add", "-A")
         self.git(self.adreno_src, "commit", "-q", "-m", "bare")
         self.adreno_bare = self.git(self.adreno_src, "rev-parse", "HEAD")
-        (self.adreno_src / "Frontend.mm").write_text("one\nTWO\nthree\n")
+        self.git(self.adreno_src, "checkout", "-q", "-b", "side")
+        (self.adreno_src / "Frontend.mm").write_text(self.FRONTEND.replace("l9\n", "L9\n"))
+        self.git(self.adreno_src, "commit", "-q", "-am", "side")
+        self.adreno_side = self.git(self.adreno_src, "rev-parse", "HEAD")
+        self.git(self.adreno_src, "checkout", "-q", "main")
+        (self.adreno_src / "Frontend.mm").write_text(self.FRONTEND.replace("l2\n", "L2\n"))
         (self.adreno_src / "Reflection.h").write_text("new\n")
         self.git(self.adreno_src, "add", "-A")
         self.git(self.adreno_src, "commit", "-q", "-m", "patched upstream")
@@ -406,6 +417,10 @@ class OtaSourcePatchTests(unittest.TestCase):
         self.git(self.unixnu_src, "commit", "-q", "-m", "next pin")
         self.next_pin = self.git(self.unixnu_src, "rev-parse", "HEAD")
         self.unixnu_patch = self.git(self.unixnu_src, "diff", self.pin, self.next_pin, "--", "Main.c") + "\n"
+        (self.unixnu_src / "Other.c").write_text("other\n")
+        self.git(self.unixnu_src, "add", "-A")
+        self.git(self.unixnu_src, "commit", "-q", "-m", "third pin")
+        self.third_pin = self.git(self.unixnu_src, "rev-parse", "HEAD")
 
         self.workspace = self.root / "workspace"
         self.unixnu = self.workspace / "work/UniXNU"
@@ -415,23 +430,47 @@ class OtaSourcePatchTests(unittest.TestCase):
         self.git(self.unixnu, "submodule", "update", "-q", "--init", "--recursive")
         self.adreno = self.unixnu / "drivers/AdrenoMetal"
         self.config = self.unixnu / olb.RUNTIME_REL.parent / ".config"
+        self.record = self.workspace / olb.APPLIED_PATCHES_REL
         self.gpu_stage: Path | None = None
         self.gpu_stderr = ""
+        self.tarballs = 0
 
-    def write_source(self, tarball: Path, with_patches: bool) -> None:
+    def source_patches(self) -> dict[str, str]:
+        return {"unixnu-patches/0001-main.patch": self.unixnu_patch,
+                "adrenometal-patches/0001-frontend.patch": self.adreno_patch}
+
+    def write_source(self, tarball: Path, patches: dict[str, str]) -> None:
         entries = {
             "board/opd2515/board.toml": "[board]\nname = \"opd2515\"\n",
             "board/opd2515/configs/opd2515_macos_defconfig": "CONFIG_TEST=y\n",
         }
-        if with_patches:
-            entries["board/opd2515/unixnu-patches/0001-main.patch"] = self.unixnu_patch
-            entries["board/opd2515/adrenometal-patches/0001-frontend.patch"] = self.adreno_patch
+        entries.update({f"board/opd2515/{name}": text for name, text in patches.items()})
         with tarfile.open(tarball, "w:gz") as tf:
             for name, text in entries.items():
                 data = text.encode()
                 item = tarfile.TarInfo(name)
                 item.size = len(data)
                 tf.addfile(item, io.BytesIO(data))
+
+    def write_repo(self) -> Path:
+        """A source checkout with the real scripts/setup_build.sh and the source's patches."""
+        repo = self.root / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copyfile(ROOT / "scripts/setup_build.sh", repo / "scripts/setup_build.sh")
+        board = repo / "board/opd2515"
+        (board / "configs").mkdir(parents=True)
+        (board / "configs/unixnu.local.toml.example").write_text('clang_bin = "/opt/homebrew/opt/llvm/bin"\n')
+        (board / "configs/NativeAdrenoMetal.primelist").write_text("")
+        for name, text in self.source_patches().items():
+            (board / name).parent.mkdir(parents=True, exist_ok=True)
+            (board / name).write_text(text)
+        return repo
+
+    def run_setup_build(self, cmd, **kwargs) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k != "OPD_OS_BUILD"}
+        result = REAL_RUN(cmd, env=dict(env, **self.GIT_ENV), capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
 
     def write_runtime(self, component: str) -> None:
         """The imported GPU addon and trust cache, recording the plugin of `component` with the patched sources."""
@@ -469,71 +508,211 @@ class OtaSourcePatchTests(unittest.TestCase):
             if result.returncode:
                 raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
             return result
+        if isinstance(cmd, list) and cmd[:1] == ["bash"] and cmd[1].endswith("setup_build.sh"):
+            return self.run_setup_build(cmd)
         if isinstance(cmd, list) and cmd[0] == "git":
             env = dict(kwargs.pop("env", None) or os.environ, **self.GIT_ENV)
             return REAL_RUN(cmd, *args, env=env, **kwargs)
         self.fail(f"Unexpected host command: {cmd}")
 
-    def build(self, pin: str, with_patches: bool) -> None:
-        tarball = self.root / ("patched.tar.gz" if with_patches else "plain.tar.gz")
-        self.write_source(tarball, with_patches)
-        with (patch.object(olb.os, "environ", dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD="")),
-              patch.object(olb.os, "symlink"),
-              patch.object(olb, "discover_llvm_bin", return_value=self.root / "llvm/bin"),
-              patch.object(olb, "discover_dtc", return_value=self.root / "dtc"),
-              patch.object(olb, "ensure_kernelcache_link", return_value=self.root / "kc"),
-              patch.object(olb, "extract_payloads_from_fat32", return_value=("args", [])),
-              patch.object(olb.subprocess, "run", side_effect=self.fake_run)):
+    def harness(self) -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        for target in (patch.object(olb.os, "environ", dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD="")),
+                       patch.object(olb.os, "symlink"),
+                       patch.object(olb, "discover_llvm_bin", return_value=self.root / "llvm/bin"),
+                       patch.object(olb, "discover_dtc", return_value=self.root / "dtc"),
+                       patch.object(olb, "ensure_kernelcache_link", return_value=self.root / "kc"),
+                       patch.object(olb, "extract_payloads_from_fat32", return_value=("args", [])),
+                       patch.object(olb.subprocess, "run", side_effect=self.fake_run)):
+            stack.enter_context(target)
+        return stack
+
+    def tarball(self, patches: dict[str, str] | None) -> Path:
+        self.tarballs += 1
+        tarball = self.root / f"source-{self.tarballs}.tar.gz"
+        self.write_source(tarball, self.source_patches() if patches is None else patches)
+        return tarball
+
+    def build(self, pin: str, patches: dict[str, str] | None = None) -> None:
+        """Build `pin` from a source carrying `patches` (the source's own patches when None)."""
+        tarball = self.tarball(patches)
+        with self.harness():
             result = olb.build_from_source_tarball(source_tarball=tarball, workspace=self.workspace,
                                                    out_dir=self.root / "out", unixnu_commit=pin)
         self.assertTrue(result["ok"])
 
+    def build_command(self, pin: str, patches: dict[str, str] | None = None) -> tuple[int, str]:
+        """`ota_local_build.py build` as the updater runs it: exit status and stderr."""
+        argv = ["ota_local_build.py", "build", "--source-tarball", str(self.tarball(patches)),
+                "--workspace", str(self.workspace), "--out-dir", str(self.root / "out"), "--unixnu-commit", pin]
+        stderr = io.StringIO()
+        with self.harness(), patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = olb.main()
+        return status, stderr.getvalue()
+
+    def recover(self, stderr: str) -> None:
+        """Run the commands the error lists after "To recover"."""
+        commands = stderr.split(olb.RECOVERY_HEADER + "\n", 1)[1]
+        for line in commands.splitlines():
+            if line.startswith("  "):
+                REAL_RUN(["bash", "-c", line.strip()], check=True)
+
     def status(self, repo: Path) -> str:
         return self.git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all")
 
+    def recorded(self) -> list[str]:
+        return sorted(str(p.relative_to(self.record)) for p in self.record.glob("*/*"))
+
+    def assert_at_head(self, pin: str, adreno: str) -> None:
+        self.assertEqual(self.git(self.unixnu, "rev-parse", "HEAD"), pin)
+        self.assertEqual(self.git(self.adreno, "rev-parse", "HEAD"), adreno)
+        self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), ("", ""))
+
     def test_ota_gpu_accepts_the_patched_checkout_and_the_next_pin_moves_cleanly(self) -> None:
         self.write_runtime(self.adreno_bare)
-        self.build(self.pin, with_patches=True)
+        self.build(self.pin)
         self.assertEqual((self.unixnu / "Main.c").read_text(), "a\nB\n")
         self.assertEqual((self.adreno / "Reflection.h").read_text(), "new\n")
         self.assertEqual(self.git(self.adreno, "rev-parse", "HEAD"), self.adreno_bare)
         patched = (self.status(self.unixnu), self.status(self.adreno))
-        self.assertEqual(patched, ("M Main.c", "M Frontend.mm\n?? Reflection.h"))
+        self.assertEqual(patched, self.PATCHED_STATUS)
+        self.assertEqual(self.recorded(), ["adrenometal-patches/0001-frontend.patch", "unixnu-patches/0001-main.patch"])
 
         # Building the same source again leaves the patched trees as they are.
-        self.build(self.pin, with_patches=True)
+        self.build(self.pin)
         self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), patched)
 
         # Upstream committed both patches and the source no longer carries them: Reflection.h is tracked at the next
         # pin, so submodule update only succeeds once the patch that created it is out.
         self.write_runtime(self.adreno_upstream)
-        self.build(self.next_pin, with_patches=False)
-        self.assertEqual(self.git(self.unixnu, "rev-parse", "HEAD"), self.next_pin)
-        self.assertEqual(self.git(self.adreno, "rev-parse", "HEAD"), self.adreno_upstream)
-        self.assertEqual(self.status(self.unixnu), "")
-        self.assertEqual(self.status(self.adreno), "")
-        self.assertFalse(any((self.workspace / olb.APPLIED_PATCHES_REL).glob("*/*.patch")))
+        self.build(self.next_pin, patches={})
+        self.assert_at_head(self.next_pin, self.adreno_upstream)
+        self.assertEqual(self.recorded(), [])
+
+    def test_patches_upstream_committed_are_neither_recorded_nor_taken_out(self) -> None:
+        """P1 patched; P2 contains both patches while the source still lists them (ota-gpu accepts the committed
+        AdrenoMetal patch, and the plugin identity matches); P3 drops them from the source. The trees stay at HEAD."""
+        self.write_runtime(self.adreno_bare)
+        self.build(self.pin)
+        self.write_runtime(self.adreno_upstream)
+        self.build(self.next_pin)
+        self.assert_at_head(self.next_pin, self.adreno_upstream)
+        self.assertEqual(self.recorded(), [])
+        self.build(self.third_pin, patches={})
+        self.assert_at_head(self.third_pin, self.adreno_upstream)
+        self.assertEqual((self.unixnu / "Main.c").read_text(), self.git(self.unixnu, "show", "HEAD:Main.c") + "\n")
 
     def test_patches_setup_build_applied_come_out_when_the_pin_moves(self) -> None:
-        """init_builder runs setup_build.sh and records what it applied, so the first OTA can take those patches out."""
-        board = self.root / "repo/board/opd2515"
-        for name, text in (("unixnu-patches", self.unixnu_patch), ("adrenometal-patches", self.adreno_patch)):
-            (board / name).mkdir(parents=True)
-            (board / name / "0001.patch").write_text(text)
-        with patch.object(olb.subprocess, "run", side_effect=self.fake_run):
-            adrenometal_patches.apply_patches(self.unixnu, adrenometal_patches.patches(board / "unixnu-patches"), "UniXNU")
-            adrenometal_patches.apply_patches(self.adreno, adrenometal_patches.patches(board / "adrenometal-patches"),
-                                              "AdrenoMetal")
-            olb.record_applied_patches(self.unixnu, board, self.workspace)
+        """init_builder runs the real setup_build.sh, which applies the patches, and records them, so the first OTA can
+        take those patches out."""
+        repo = self.write_repo()
+        (self.unixnu / "unixnu").unlink(missing_ok=True)
+        with (patch.object(olb.subprocess, "run", side_effect=self.fake_run),
+              patch.object(olb, "ensure_kernelcache_link"),
+              patch.object(olb, "discover_llvm_bin", return_value=None),
+              patch.object(olb, "ensure_workspace_root_policies", return_value=None),
+              patch.object(olb, "check_builder", return_value={"ready": True})):
+            olb.init_builder(workspace=self.workspace, repo_dir=repo, fw_dir=None, esp_dir=None, runtime_dir=None,
+                             ipsw_url="", kc_pin="", skip_clone=False, skip_kernelcache=True)
+        self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), self.PATCHED_STATUS)
+        self.assertEqual(self.recorded(), ["adrenometal-patches/0001-frontend.patch", "unixnu-patches/0001-main.patch"])
         self.write_runtime(self.adreno_upstream)
-        self.build(self.next_pin, with_patches=False)
-        self.assertEqual(self.git(self.adreno, "rev-parse", "HEAD"), self.adreno_upstream)
-        self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), ("", ""))
+        self.build(self.next_pin, patches={})
+        self.assert_at_head(self.next_pin, self.adreno_upstream)
+
+    def legacy_builder(self) -> None:
+        """setup_build.sh applied the patches and nothing recorded them."""
+        repo = self.write_repo()
+        self.run_setup_build(["bash", str(repo / "scripts/setup_build.sh"), "--work-dir", str(self.workspace / "work")])
+        self.assertEqual((self.status(self.unixnu), self.status(self.adreno)), self.PATCHED_STATUS)
+        self.assertFalse(self.record.exists())
+
+    def assert_stopped_before_checkout(self, status: int, stderr: str) -> None:
+        self.assertEqual(status, 1)
+        self.assertIn(f"ERROR: {self.unixnu} cannot move to {self.next_pin[:12]}", stderr)
+        self.assertIn(f"{self.adreno} cannot move to {self.adreno_upstream[:12]}", stderr)
+        self.assertIn("To recover, run these commands", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("would be overwritten", stderr)
+        self.assertIsNone(self.gpu_stage)
+        self.assertEqual(self.git(self.unixnu, "rev-parse", "HEAD"), self.pin)
+        self.assertEqual(self.git(self.adreno, "rev-parse", "HEAD"), self.adreno_bare)
+
+    def test_a_builder_without_records_stops_with_recovery_when_the_source_dropped_its_patches(self) -> None:
+        self.legacy_builder()
+        self.write_runtime(self.adreno_upstream)
+        status, stderr = self.build_command(self.next_pin, patches={})
+        self.assert_stopped_before_checkout(status, stderr)
+        self.recover(stderr)
+        self.build(self.next_pin, patches={})
+        self.assert_at_head(self.next_pin, self.adreno_upstream)
+
+    def test_a_builder_without_records_stops_with_recovery_when_the_source_changed_its_patches(self) -> None:
+        self.legacy_builder()
+        changed = {"unixnu-patches/0001-main.patch": self.unixnu_patch.replace("+B", "+C"),
+                   "adrenometal-patches/0001-frontend.patch": self.adreno_patch.replace("+L2", "+X2")}
+        status, stderr = self.build_command(self.next_pin, patches=changed)
+        self.assert_stopped_before_checkout(status, stderr)
+
+    def test_a_patch_that_cannot_be_taken_out_stops_with_recovery_and_a_true_record(self) -> None:
+        patches = dict(self.source_patches(), **{"unixnu-patches/0002-extra.patch": self.EXTRA_PATCH})
+        self.write_runtime(self.adreno_bare)
+        self.build(self.pin, patches=patches)
+        self.assertEqual((self.unixnu / "Extra.c").read_text(), "extra\n")
+        (self.unixnu / "Main.c").write_text("a\nZ\n")
+        self.write_runtime(self.adreno_upstream)
+        for _attempt in range(2):
+            status, stderr = self.build_command(self.next_pin, patches={})
+            self.assertEqual(status, 1)
+            self.assertIn("ERROR: UniXNU patch 0001-main.patch cannot be taken out", stderr)
+            self.assertIn("To recover, run these commands", stderr)
+            self.assertNotIn("Traceback", stderr)
+            # 0002 came out and left the record; 0001 is still in the tree and still recorded.
+            self.assertFalse((self.unixnu / "Extra.c").exists())
+            self.assertIn("unixnu-patches/0001-main.patch", self.recorded())
+            self.assertNotIn("unixnu-patches/0002-extra.patch", self.recorded())
+            self.assertEqual(self.git(self.unixnu, "rev-parse", "HEAD"), self.pin)
+        self.recover(stderr)
+        self.build(self.next_pin, patches={})
+        self.assert_at_head(self.next_pin, self.adreno_upstream)
+
+    def test_a_patch_applied_by_an_interrupted_build_comes_out(self) -> None:
+        real_apply = adrenometal_patches.apply_patch
+
+        def interrupted(checkout, patch_file, label, log=print):
+            real_apply(checkout, patch_file, label, log)
+            raise KeyboardInterrupt
+
+        self.write_runtime(self.adreno_bare)
+        with patch.object(olb.adrenometal_patches, "apply_patch", side_effect=interrupted), \
+                self.assertRaises(KeyboardInterrupt):
+            self.build(self.pin)
+        self.assertEqual(self.recorded(), ["unixnu-patches/0001-main.patch.pending"])
+        self.assertEqual(self.status(self.unixnu), "M Main.c")
+        self.write_runtime(self.adreno_upstream)
+        self.build(self.next_pin, patches={})
+        self.assert_at_head(self.next_pin, self.adreno_upstream)
+        self.assertEqual(self.recorded(), [])
+
+    def test_a_submodule_off_its_gitlink_loses_its_patches_before_submodule_update(self) -> None:
+        """Same pin, but AdrenoMetal is checked out at another commit with the patch in its tree: submodule update can
+        only move it back once the recorded patch is out."""
+        self.write_runtime(self.adreno_bare)
+        self.build(self.pin)
+        recorded = self.record / "adrenometal-patches/0001-frontend.patch"
+        self.git(self.adreno, "apply", "--reverse", str(recorded))
+        self.git(self.adreno, "checkout", "-q", self.adreno_side)
+        self.git(self.adreno, "apply", str(recorded))
+        self.build(self.pin)
+        self.assertEqual(self.git(self.adreno, "rev-parse", "HEAD"), self.adreno_bare)
+        self.assertEqual(self.status(self.adreno), "M Frontend.mm\n?? Reflection.h")
+        self.assertEqual((self.adreno / "Frontend.mm").read_text(), self.FRONTEND.replace("l2\n", "L2\n"))
 
     def test_ota_gpu_refuses_an_unpatched_checkout_with_a_clear_error(self) -> None:
         self.write_runtime(self.adreno_bare)
         with patch.object(olb, "apply_source_patches"), self.assertRaises(subprocess.CalledProcessError):
-            self.build(self.pin, with_patches=True)
+            self.build(self.pin)
         self.assertIn("ERROR: AdrenoMetal checkout does not match", self.gpu_stderr)
         self.assertIn("0001-frontend.patch is not applied", self.gpu_stderr)
         self.assertNotIn("Traceback", self.gpu_stderr)
