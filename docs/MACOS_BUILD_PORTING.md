@@ -70,6 +70,8 @@ hdiutil detach out/relocate/os && hdiutil detach out/relocate/systemos
 
 `MenuBarAgent`、`rapportd`、`sharingd`、`appstoreagent` 与 26C62 逐字节相同；共享缓存与 26C62 不同，偏移不能共用。
 
+账户凭据和锁屏延迟依靠的两处系统代码在 26C5035r 与 26C91 中相同（比较时不计地址和 12 位立即数）：内核集合里的 `AppleCredentialManager`，以及共享缓存里的 `MobileKeyBag`。`apfs`、`AppleMobileFileIntegrity`、`SkyLight`、`QuartzCore`、`VideoToolbox`、`loginwindow` 都有改动，相关功能要在平板上重新检查。
+
 ## 二、检查内核符号
 
 ```bash

@@ -459,7 +459,11 @@ def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> 
     drop = list(args.drop_arg) + ([] if first else [k for k in [arg_key(FIRST_BOOT_ARG)] if k not in args.drop_arg
                                                     and k in map(arg_key, entries[source]["args"].split())])
     merged, notes = merge_args(entries[source]["args"], image_args, drop, args.image_arg, FIRST_BOOT_ARG if first else None)
-    check_args(merged)
+    compared = [f"boot arguments of {source}, compared with the image's:", *(f"  {note}" for note in notes or ["(identical)"])]
+    try:
+        check_args(merged)
+    except ValueError as exc:
+        raise ValueError("\n".join([str(exc), *compared])) from None
     default = "macos-next" if first else "macos-stable"
     changes = {("boot", "default"): default}
     if "fallback" in boot:
@@ -476,8 +480,7 @@ def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> 
         (want["boot"] if where == "boot" else next(e for e in want["entry"] if e.get("id") == where))[key] = value
     if tomllib.loads(text) != want:
         raise ValueError("unixnu.toml could not be changed without changing other settings")
-    report = [f"default: {boot.get('default')} -> {default}", f"boot arguments of {source}, compared with the image's:",
-              *(f"  {note}" for note in notes or ["(identical)"]), f"length: {len(merged)} of at most {MAX_ARGS}"]
+    report = [f"default: {boot.get('default')} -> {default}", *compared, f"length: {len(merged)} of at most {MAX_ARGS}"]
     if "fallback" in boot:
         report.append(f"fallback: {boot['fallback']} -> {default}")
     if first:

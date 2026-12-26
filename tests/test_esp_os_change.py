@@ -102,6 +102,7 @@ class OsChangeTests(unittest.TestCase):
         status, text = self.first(OLD.replace("mine=1", "m" * (fill + 1)))
         self.assertEqual(status, 1)
         self.assertIn("1001 bytes", text)
+        self.assertIn("new=1 (only in the image)", text)
         self.assertFalse((self.out / "unixnu.toml").exists())
 
     def test_finish(self) -> None:

@@ -439,7 +439,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
      --os-change first-boot --os-label "27.3.1 (26C91)" \
      --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
    ```
-   脚本把 `default` 和 `fallback` 改成 `macos-next`，加上 `boot-guard-timeout=600`，保留平板现有的启动参数，并列出与新镜像的每一处差异。逐项看一遍：不要的用 `--drop-arg <名称>` 去掉，要改用新镜像的值就加 `--image-arg <名称>`。例如 `ca-free-wakeup=1` 会让非 120 Hz 的刷新率掉帧，新镜像里没有它，可以加 `--drop-arg ca-free-wakeup`。参数总长超过 1000 字符时脚本会停止。
+   脚本把 `default` 和 `fallback` 改成 `macos-next`，加上 `boot-guard-timeout=600`，保留平板现有的启动参数，并列出与新镜像的每一处差异。逐项看一遍：不要的用 `--drop-arg <名称>` 去掉，要改用新镜像的值就加 `--image-arg <名称>`。例如 `ca-free-wakeup=1` 会让非 120 Hz 的刷新率掉帧，新镜像里没有它，可以加 `--drop-arg ca-free-wakeup`。参数总长超过 1000 字符时脚本会停止，并列出同样的差异；`first-boot` 自己要占 23 个字符。先去掉 `disable-watchdogd`：内核、`DarwinBoot.efi`、26C91 的共享缓存和 `watchdogd` 里都没有这个名字。`reclaim-bs` 和 `outside-splash-tail` 由 `DarwinBoot.efi` 读取，不能去掉。
 2. 把 Next 的 5 个文件和 `unixnu.toml` 写入启动分区。Stable 的文件和 `scratch-data.img` 不动：
    ```bash
    cat > esp-stage/install-next.sh <<'EOF'
