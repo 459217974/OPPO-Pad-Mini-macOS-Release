@@ -166,6 +166,19 @@ static Seen serve(const std::string &program, const char *role, const std::strin
     return seen;
 }
 
+// opd-unlockd hands serveXpc a listener it keeps no reference to: the service still answers once that reference is gone.
+static void testListenerOutlivesTheCaller() {
+    xpc_connection_t listener = xpc_connection_create(nullptr, nullptr);
+    xpc_endpoint_t endpoint = xpc_endpoint_create(listener);
+    serveXpc(listener, [](std::string &request, const audit_token_t &) { return "{\"echo\":" + request + "}"; }, ^(const char *) {});
+    listener = nil;
+    @autoreleasepool {}
+    usleep(100000);
+    std::string response;
+    const XpcResult result = requestOverXpc(xpc_connection_create_from_endpoint(endpoint), "{\"cmd\":\"status\"}", 5.0, response);
+    assert(result == XpcResult::Answered && response == "{\"echo\":{\"cmd\":\"status\"}}");
+}
+
 // A caller that writes a request to a socket and then lets the program `trusted` print to the same socket.
 static Seen serveSocket(const std::string &program, const std::string &trusted, const std::string &requirement) {
     int fds[2];
@@ -428,6 +441,7 @@ int main(int argc, char **argv) {
         char tmpl[] = "/tmp/opd-peer-XXXXXX";
         assert(mkdtemp(tmpl));
         gDir = tmpl;
+        testListenerOutlivesTheCaller();
         testCallers();
         testPluginFiles();
         testLoginRights();
@@ -435,6 +449,6 @@ int main(int argc, char **argv) {
         testSetupLock();
         fs::remove_all(gDir);
     }
-    std::printf("PASS: unlock_peer_host_test (callers: signature, path, rebuilt, exec, shared socket; plugin: install, update, disk, damage, remove; login rights; lock)\n");
+    std::printf("PASS: unlock_peer_host_test (listener kept; callers: signature, path, rebuilt, exec, shared socket; plugin: install, update, disk, damage, remove; login rights; lock)\n");
     return 0;
 }

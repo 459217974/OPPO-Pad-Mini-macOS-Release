@@ -143,8 +143,13 @@ final class OPDUnlockDaemonClient {
                                        gracePeriod: grace, screenOff: screenOff) == .stayUnlocked {
             authdb = send(["cmd": "status"])?["authdbEnabled"] as? Bool
         }
-        switch OPDScreenOffLockCore.decide(authdbEnabled: authdb, prefersNativeLockScreen: prefersNativeLockScreen,
-                                           gracePeriod: grace, screenOff: screenOff) {
+        let decision = OPDScreenOffLockCore.decide(authdbEnabled: authdb, prefersNativeLockScreen: prefersNativeLockScreen,
+                                                   gracePeriod: grace, screenOff: screenOff)
+        print(String(format: "[%.3f] [kbd-lock] screenOff=%d authdb=%@ grace=%@ native=%d -> %@", CACurrentMediaTime(),
+                     screenOff ? 1 : 0, authdb.map { $0 ? "1" : "0" } ?? "nil", grace.map { String($0) } ?? "nil",
+                     prefersNativeLockScreen ? 1 : 0, String(describing: decision)))
+        fflush(stdout)
+        switch decision {
         case .loginWindow:
             guard tryAcquireLockSwitchLatch() else { return }
             OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
