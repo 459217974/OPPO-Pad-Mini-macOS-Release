@@ -866,6 +866,9 @@ uint32_t          gWifiWowCfg   = kWowBlockTx | kWowWakeEvents | kWowDataFilter 
 uint32_t          gWifiWowFlags = 0u;   // flags word of WMI_WOW_ENABLE
 uint32_t          gWifiWowDtim  = 0u;   // the last opd2515_wifi_sleep_dtim sent to the firmware
 uint32_t          gWifiWowTries = 0u;   // requests sent by the last wifiWowEnter()
+volatile uint32_t gWifiSleepPath = 0u;  // ChipSleepPath of the sleep asked for or under way
+volatile uint32_t gWifiResumeUp = 0u;   // WMI_PDEV_RESUME events seen
+bool              gWifiSuspendSent = false; // wifiSuspendEnter() sent WMI_PDEV_SUSPEND
 
 __attribute__((noinline))
 void reportRingFault(OpdRingKind kind, uint32_t index, RingSource src,
@@ -2530,6 +2533,8 @@ void wmiProcessOneEvent(bool verboseEvents) {
         sm8845_usbcon_printf(
             "[wifi] WMI SERVICE_READY_EXT2 (0x4022): len=%u tlv0=0x%08x w04=0x%08x w10=0x%08x w14=0x%08x w20=0x%08x\r\n",
             tlvLen, t0, w1, w4, w5, w8);
+    } else if (evtId == kWmiEvtPdevResume) {
+        gWifiResumeUp = gWifiResumeUp + 1u;
     } else if (evtId == kWmiEvtWowWakeupHost) {
         gWifiWowUp = gWifiWowUp + 1u;
         sm8845_usbcon_printf("[wifi] wow event: len=%u %08x %08x %08x %08x %08x\r\n", tlvLen,
@@ -7059,6 +7064,73 @@ void wifiWowLeave() {
     gWifiWowAwdl = false;
 }
 
+// Worker thread, for a sleep without a link: suspends the firmware with WMI_PDEV_SUSPEND and asks again while it refuses,
+// within the limits of WoW.
+__attribute__((noinline))
+int32_t wifiSuspendEnter() {
+    gWifiWowAwdl = gWifi.awdlEnabled && !(gWifiWowCfg & kWowKeepAwdl);
+    if (gWifiWowAwdl || (gWifi.awdlVdevCreated && !(gWifiWowCfg & kWowKeepAwdl))) wifiAwdlDoStop();
+    uint8_t buf[0x10u];
+    if (gWifiWowCfg & kWowIdlePs) {
+        (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, kWmiPdevParamIdlePs, 1u));
+    }
+    const WowLimits &l = gWifiWowRetry ? kWowAgain : kWowFirst;
+    const uint64_t startMs = wifiNowMs();
+    const uint32_t len = buildWmiPdevSuspendCmd(buf, gWifi.vdevPdevId);
+    gWifiWowTries = 0u;
+    gWifiSuspendSent = false;
+    int32_t rc = -60;
+    for (;;) {
+        gWifiWowAck = 0u;
+        gWifiWowRaw = 0u;
+        ++gWifiWowTries;
+        if (!wmiSendCmd(kWmiCmdPdevSuspend, buf, len)) { rc = -5; break; }
+        gWifiSuspendSent = true;
+        for (uint32_t ms = 0u; ms < kWowAnswerMs && gWifiWowAck == 0u; ms += 2u) {
+            wmiDrainEvents(16u, false);
+            if (gWifiWowAck == 0u) IOSleep(2);
+        }
+        if (gWifiWowAck == kHtcMsgSuspendComplete) { rc = 0; break; }
+        if (gWifiWowAck == 0u) { rc = -60; break; }
+        rc = -16;
+        if (gWifiWowTries >= l.tries || wifiNowMs() - startMs >= l.budgetMs) break;
+        wifiWowDrain(kWowPauseMs);
+    }
+    sm8845_usbcon_printf("[wifi] suspend without a link: rc=%d tries=%u in %ums ack=%08x sta=%u awdl=%u\r\n", rc, gWifiWowTries,
+                         static_cast<uint32_t>(wifiNowMs() - startMs), gWifiWowRaw, gWifi.staState, gWifiWowAwdl ? 1u : 0u);
+    return rc;
+}
+
+// Worker thread: resumes the firmware suspended by wifiSuspendEnter() and waits for its answer.
+__attribute__((noinline))
+void wifiSuspendLeave() {
+    uint8_t buf[0x10u];
+    const uint32_t seen = gWifiResumeUp;
+    const bool sent = gWifiSuspendSent && wmiSendCmd(kWmiCmdPdevResume, buf, buildWmiPdevResumeCmd(buf, gWifi.vdevPdevId));
+    gWifiSuspendSent = false;
+    uint32_t ms = 0u;
+    for (; sent && ms < 1000u && gWifiResumeUp == seen; ms += 2u) {
+        wmiDrainEvents(16u, false);
+        if (gWifiResumeUp == seen) IOSleep(2);
+    }
+    if (gWifiWowCfg & kWowIdlePs) {
+        (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, kWmiPdevParamIdlePs, 0u));
+    }
+    sm8845_usbcon_printf("[wifi] resume without a link: sent=%u answered=%u after %ums\r\n", sent ? 1u : 0u,
+                         gWifiResumeUp != seen ? 1u : 0u, ms);
+    if (gWifiWowAwdl) (void)wifiAwdlDoStart(0u);
+    gWifiWowAwdl = false;
+}
+
+int32_t wifiSleepEnter() {
+    return gWifiSleepPath == static_cast<uint32_t>(ChipSleepPath::kSuspend) ? wifiSuspendEnter() : wifiWowEnter();
+}
+
+void wifiSleepLeave() {
+    if (gWifiSleepPath == static_cast<uint32_t>(ChipSleepPath::kSuspend)) wifiSuspendLeave();
+    else wifiWowLeave();
+}
+
 // Worker thread, after the events and frames that came in were read: asks the AP whether it is still there, and ends the
 // connection when it does not answer.
 __attribute__((noinline))
@@ -7154,16 +7226,16 @@ void wifiWorkerLoop(void *, wait_result_t) {
     for (;;) {
         const uint32_t park = __atomic_load_n(&gWifiPark, __ATOMIC_ACQUIRE);
         if (park == kWifiParkReq) {
-            gWifiWowRc = ringFaulted() ? -5 : wifiWowEnter();
+            gWifiWowRc = ringFaulted() ? -5 : wifiSleepEnter();
             uint32_t want = kWifiParkReq;
             if (!__atomic_compare_exchange_n(&gWifiPark, &want, kWifiParked, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                wifiWowLeave(); // the caller gave up waiting
+                wifiSleepLeave(); // the caller gave up waiting
                 continue;
             }
         }
         if (park == kWifiResume) {
             __atomic_store_n(&gWifiPark, kWifiRun, __ATOMIC_RELEASE);
-            if (!ringFaulted()) wifiWowLeave();
+            if (!ringFaulted()) wifiSleepLeave();
         } else if (park != kWifiRun) {
             IOSleep(2);
             continue;
@@ -8650,12 +8722,15 @@ static int wifiWowNotAsked(int rc) {
 // is parked and txLock stays held in between. Both calls must come from the same thread. Returns 0 when it may sleep.
 static int wifiChipSleep(bool retry) {
     const uint32_t waitMs = retry ? kWifiParkAgainMs : kWifiParkWaitMs;
-    if (gWifi.staState != OPD_STA_UP || gWifi.scanActive || !gWifi.dpReady || ringFaulted()) return wifiWowNotAsked(-11);
+    const ChipSleepPath path = chipSleepPath(gWifi.staState == OPD_STA_UP, gWifi.staState <= OPD_STA_IDLE, gWifi.scanActive,
+                                             gWifi.dpReady, ringFaulted());
+    if (path == ChipSleepPath::kRefuse || !__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) return wifiWowNotAsked(-11);
     wifiEnsureLocks();
     // Only a running worker takes a request: one made during kWifiResume would be lost, and a second caller would wait for
     // a kWifiParked that the first one ends. Both waits are bounded, since macOS cannot finish going to sleep until then.
     uint32_t state = kWifiRun;
     gWifiWowRetry = retry;
+    gWifiSleepPath = static_cast<uint32_t>(path);
     for (uint32_t ms = 0u; !__atomic_compare_exchange_n(&gWifiPark, &state, kWifiParkReq, false, __ATOMIC_ACQ_REL,
                                                         __ATOMIC_ACQUIRE); ms += 2u) {
         if (ms >= waitMs) return wifiWowNotAsked(-EBUSY);

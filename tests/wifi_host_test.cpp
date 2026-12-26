@@ -2969,7 +2969,38 @@ static void testLinkQuality() {
     assert(changes == 1 && q == 50);
 }
 
+// The firmware's own suspend for a system sleep without a link. Expected bytes from the Linux ath12k driver (wmi.h): WMI_GRP_SUSPEND
+// 0x11 gives the command ids 0x11001/0x11002 and the event 0x11001, WMI_TAG_PDEV_SUSPEND_CMD = 115, WMI_TAG_PDEV_RESUME_CMD = 116,
+// TLV header = tag << 16 | length without the header; suspend_opt WMI_PDEV_SUSPEND = 0.
+static void testWifiSuspendCommands() {
+    uint8_t s[0x0c], r[0x08];
+    memset(s, 0xff, sizeof(s));
+    memset(r, 0xff, sizeof(r));
+    static const uint8_t wantS[0x0c] = {0x08, 0x00, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t wantR[0x08] = {0x04, 0x00, 0x74, 0x00, 0x01, 0x00, 0x00, 0x00};
+    assert(buildWmiPdevSuspendCmd(s, 0u) == sizeof(wantS) && memcmp(s, wantS, sizeof(wantS)) == 0);
+    assert(buildWmiPdevResumeCmd(r, 1u) == sizeof(wantR) && memcmp(r, wantR, sizeof(wantR)) == 0);
+    assert(kWmiCmdPdevSuspend == 0x11001u && kWmiCmdPdevResume == 0x11002u && kWmiEvtPdevResume == 0x11001u);
+    assert(kHtcMsgSuspendComplete == 6u && kHtcMsgSuspendNack == 7u);
+}
+
+// Which way a system sleep lets the Wi-Fi processor sleep: WoW with a link, the firmware's own suspend without one (Wi-Fi off or not
+// joined), and neither while a scan or a join runs or the rings are faulted.
+static void testChipSleepPath() {
+    using P = ChipSleepPath;
+    assert(chipSleepPath(true, false, false, true, false) == P::kWow);
+    assert(chipSleepPath(true, false, false, false, false) == P::kRefuse);   // no data path for WoW
+    assert(chipSleepPath(false, true, false, false, false) == P::kSuspend);  // off or idle: the data path is not needed
+    assert(chipSleepPath(false, true, false, true, false) == P::kSuspend);
+    assert(chipSleepPath(false, false, false, true, false) == P::kRefuse);   // auth, assoc or the 4-way handshake under way
+    assert(chipSleepPath(false, true, true, true, false) == P::kRefuse);     // a scan
+    assert(chipSleepPath(true, false, true, true, false) == P::kRefuse);
+    assert(chipSleepPath(false, true, false, true, true) == P::kRefuse);     // faulted ring: the recovery comes first
+}
+
 int main() {
+    testWifiSuspendCommands();
+    testChipSleepPath();
     testLinkQuality();
     testGroupKeyRetry();
     testPmfSetSaQueryCmd();

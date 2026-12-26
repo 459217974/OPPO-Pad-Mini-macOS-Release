@@ -107,6 +107,8 @@ constexpr uint32_t kWmiCmdPdevSetAntennaMode  = 0x00004020u; // wma_send_pdev_se
 constexpr uint32_t kWmiCmdWowWakeEvents       = 0x00013003u; // WMI_WOW_ENABLE_DISABLE_WAKE_EVENT_CMDID (linux ath12k)
 constexpr uint32_t kWmiCmdHwDataFilter        = 0x0003b001u; // WMI_HW_DATA_FILTER_CMDID (linux ath12k)
 constexpr uint32_t kWmiCmdWowEnable           = 0x00013004u; // WMI_WOW_ENABLE_CMDID (linux ath12k wmi.h)
+constexpr uint32_t kWmiCmdPdevSuspend         = 0x00011001u; // WMI_PDEV_SUSPEND_CMDID (WMI_GRP_SUSPEND 0x11, linux ath12k wmi.h)
+constexpr uint32_t kWmiCmdPdevResume          = 0x00011002u; // WMI_PDEV_RESUME_CMDID
 constexpr uint32_t kWmiCmdWowHostWakeup       = 0x00013005u; // send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74
 constexpr uint32_t kWmiCmdArpNsOffload        = 0x00017001u; // WMI_SET_ARP_NS_OFFLOAD_CMDID (linux ath12k wmi.h)
 constexpr uint32_t kWmiCmdGtkOffload          = 0x00019001u; // WMI_GTK_OFFLOAD_CMDID (linux ath12k wmi.h)
@@ -162,6 +164,7 @@ constexpr uint32_t kWmiEvtMgmtTxBundleComp    = 0x00007007u; // WMI_MGMT_TX_BUND
 constexpr uint32_t kWmiEvtOffchanDataTxComp   = 0x00007009u; // FW 0xc0397790 (MSG[10363])
 constexpr uint32_t kWmiEvtMgmtSrngReap        = 0x0000700eu; // target_if_mgmt_srng_reap_event_handler @ 0x5f96f8
 constexpr uint32_t kWmiEvtRoam                = 0x0000b001u; // wmi_tlv_attach @ 0x101d98 (TLV0 +4 vdev, +8 reason: kRoamReason*)
+constexpr uint32_t kWmiEvtPdevResume          = 0x00011001u; // WMI_PDEV_RESUME_EVENTID (linux ath12k wmi.h)
 constexpr uint32_t kWmiEvtWowWakeupHost       = 0x00013001u; // WMI_WOW_WAKEUP_HOST_EVENTID (linux ath12k wmi.h)
 constexpr uint32_t kWmiEvtResmgrQuota         = 0x00021001u; // WMI_RESMGR_CHAN_TIME_QUOTA_CHANGED_EVENTID, FW 0xc03a0abc
 constexpr uint32_t kWmiEvtUpdateStats         = 0x0001d004u; // wmi_tlv_attach @ 0x10244c (TLV 0x0046 fixed + 240B wmi_pdev_stats)
@@ -206,6 +209,8 @@ constexpr uint16_t kTlvNsOffloadTuple         = 0x007du;
 constexpr uint16_t kTlvGtkOffloadFixed        = 0x005bu;
 constexpr uint16_t kTlvHwDataFilterFixed      = 0x026cu;
 constexpr uint16_t kTlvWowEnableFixed         = 0x0077u;
+constexpr uint16_t kTlvPdevSuspendFixed       = 0x0073u; // WMI_TAG_PDEV_SUSPEND_CMD = 115
+constexpr uint16_t kTlvPdevResumeFixed        = 0x0074u; // WMI_TAG_PDEV_RESUME_CMD = 116
 constexpr uint16_t kTlvWowHostWakeupFixed     = 0x0078u;
 constexpr uint16_t kTlvStaKeepaliveFixed      = 0x007fu;
 constexpr uint16_t kTlvStaKeepaliveArpResp    = 0x0080u;
@@ -1425,6 +1430,29 @@ inline uint32_t buildWmiWowHostWakeupCmd(uint8_t out[0x08], bool enableStats = f
 // answers on HTC endpoint 0 with kHtcMsgSuspendComplete, or kHtcMsgSuspendNack while it is busy.
 constexpr uint16_t kHtcMsgSuspendComplete = 6u;
 constexpr uint16_t kHtcMsgSuspendNack     = 7u;
+
+// Without a link there is no WoW to enter. The firmware then suspends itself on WMI_PDEV_SUSPEND_CMDID, answers on HTC
+// endpoint 0 as for WMI_WOW_ENABLE, and answers WMI_PDEV_RESUME_CMDID with WMI_PDEV_RESUME_EVENTID.
+inline uint32_t buildWmiPdevSuspendCmd(uint8_t out[0x0c], uint32_t pdevId) { // wmi_pdev_suspend_cmd_fixed_param
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPdevSuspendFixed, 0x08u));
+    wrLe32(out + 0x04u, pdevId);
+    wrLe32(out + 0x08u, 0u); // WMI_PDEV_SUSPEND
+    return 0x0cu;
+}
+inline uint32_t buildWmiPdevResumeCmd(uint8_t out[0x08], uint32_t pdevId) { // wmi_pdev_resume_cmd_fixed_param
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPdevResumeFixed, 0x04u));
+    wrLe32(out + 0x04u, pdevId);
+    return 0x08u;
+}
+
+// How a system sleep lets the Wi-Fi processor sleep. A link stays up in WoW; without one (Wi-Fi off, or not joined) the
+// firmware is suspended. A scan, a join under way, a missing data path or a faulted ring keep it awake.
+enum class ChipSleepPath : uint32_t { kRefuse = 0u, kWow = 1u, kSuspend = 2u };
+inline ChipSleepPath chipSleepPath(bool linkUp, bool noLink, bool scanning, bool dpReady, bool faulted) {
+    if (scanning || faulted) return ChipSleepPath::kRefuse;
+    if (linkUp) return dpReady ? ChipSleepPath::kWow : ChipSleepPath::kRefuse;
+    return noLink ? ChipSleepPath::kSuspend : ChipSleepPath::kRefuse;
+}
 
 // How long to go on asking when the firmware refuses. Linux ath12k_wow_enable asks 10 times, 200 ms apart.
 struct WowLimits {
