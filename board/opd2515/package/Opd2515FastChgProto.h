@@ -1433,12 +1433,23 @@ static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], 
     return sel;
 }
 
-// Fixed 9 V from a PD charger: the input takes at most 1.5 A, 13.5 W, the stock limit, for less heat.
-constexpr uint32_t kPd9vMaxMa = 1500u;
+// A PD charger with fixed voltages, the stock driver's rules: 13.5 W and never more than 2 A from the charger ("oplus_spec,input-power-mw",
+// "oplus_spec,pd-iclmax-ma", oplus_chg_wired.c:655-664): 2 A at 5 V, 1.5 A at 9 V, 1.125 A at 12 V.
+constexpr uint32_t kPdInputMw = 13500u, kPdMaxMa = 2000u;
 // The input limit, uA, for the voltage the charger was asked for (`busMv`, 0 for 5 V).
 static inline int32_t pdFixedIclUa(int32_t iclUa, uint32_t busMv) {
-    const int32_t cap = static_cast<int32_t>(kPd9vMaxMa * 1000u);
-    return (busMv == 9000u && iclUa > cap) ? cap : iclUa;
+    const uint32_t mv = busMv >= 5000u ? busMv : 5000u;
+    const uint32_t byPower = kPdInputMw * 1000u / mv;
+    const int32_t cap = static_cast<int32_t>((byPower < kPdMaxMa ? byPower : kPdMaxMa) * 1000u);
+    return iclUa > cap ? cap : iclUa;
+}
+
+// 5 V as soon as the battery has 4.5 V ("oplus_spec,vbatt_pdqc_to_5v_thr", oplus_chg_wired.c:1488-1499). The stock driver raises the voltage
+// again only for another reason; here the battery has to be below 4.3 V first. nearFull: the battery had 4.5 V; 0 = no reading, as before.
+constexpr uint32_t kPdFullMv = 4500u, kPdAgainMv = 4300u;
+static inline bool pdNearFullStep(bool &nearFull, uint32_t vbatMv) {
+    if (vbatMv != 0u) nearFull = vbatMv >= (nearFull ? kPdAgainMv : kPdFullMv);
+    return nearFull;
 }
 
 struct PdBuckPlan {

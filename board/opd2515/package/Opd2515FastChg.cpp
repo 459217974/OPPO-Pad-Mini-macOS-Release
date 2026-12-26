@@ -306,6 +306,7 @@ struct FastChgState {
     bool cpWorkNotified = false;
     bool wasSwitched = false;
     bool pdProbedThisPlug = false;
+    bool pdNearFull = false;               // the battery had 4.5 V: pdNearFullStep()
     bool buckChargingEnabled = false;
     uint64_t inputAskMs = 0u, inputHeldMs = 0u;   // the input was told to go off: last time, first time in this session
     bool inputOwed = false;    // the input was given back and the firmware has not confirmed it
@@ -1807,7 +1808,8 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTem
     buckLimitsWant(gFc.buck, plan.fccUa, plan.fvMv);
     writeBuckLimits(tempUse);
     const uint32_t curPdMv = __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE);
-    uint32_t wantPdOvr = (plan.fixedPdMv > 5000u) ? plan.fixedPdMv : 0u;
+    const bool nearFull = pdNearFullStep(gFc.pdNearFull, t.vbatMv > 0 ? static_cast<uint32_t>(t.vbatMv) : 0u);
+    uint32_t wantPdOvr = (plan.fixedPdMv > 5000u && !nearFull) ? plan.fixedPdMv : 0u;
     // Nothing is raised on the way into a sleep or in a dark wake. The input gets its limit all the same: the firmware's own is 500 mA.
     const bool mayRaise = armedNow() != 0u;
     if (!mayRaise && wantPdOvr > curPdMv) wantPdOvr = curPdMv;
@@ -1897,6 +1899,7 @@ void resetPerPlugState() {
     gFc.ppsHandoff = {};
     gFc.buckChargingEnabled = false;
     gFc.pdSel = {};
+    gFc.pdNearFull = false;
     gFc.ppsHandoff = {};
     gFc.rest = {};
     gFc.pdUnsure = false;

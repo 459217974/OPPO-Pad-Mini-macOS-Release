@@ -65,10 +65,10 @@ class KernelDefaults(unittest.TestCase):
         thermal = source("Opd2515ThermalPower.cpp")
         self.assertRegex(thermal, r"uint32_t early = kGovEarlyDefault;\n\s+\(void\)PE_parse_boot_argn\(\"opd-gov-early\"")
 
-    def test_fixed_9v_pd_is_limited_to_13_5_w(self) -> None:
+    def test_fixed_pd_is_limited_to_13_5_w_and_2_a(self) -> None:
         proto = source("Opd2515FastChgProto.h")
-        self.assertIn("constexpr uint32_t kPd9vMaxMa = 1500u;", proto)
-        self.assertIn("return (busMv == 9000u && iclUa > cap) ? cap : iclUa;", proto)
+        self.assertIn("constexpr uint32_t kPdInputMw = 13500u, kPdMaxMa = 2000u;", proto)
+        self.assertIn("return iclUa > cap ? cap : iclUa;", proto)
         # The limit follows the voltage the charger was asked for, which stays at 5 V in a dark wake.
         fixed = source("Opd2515FastChg.cpp")
         fixed = fixed[fixed.index("void applyFixedPdBuck("):]
