@@ -1055,6 +1055,15 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "disable_authdb") {
+        bool passwordOk = false;
+        if (!peer.isRoot) {
+            std::string user, pass;
+            passwordOk = json_detail::findJsonString(req, "username", user) &&
+                         json_detail::findJsonString(req, "password", pass) &&
+                         verifyMacOSPassword(user, pass);
+            secureZeroString(pass);
+        }
+        if (!mayDisableAuthDb(peer.role, passwordOk)) return errJson("invalid_macos_password");
         bool reAuto = false;
         (void)json_detail::findJsonBool(req, "reenableAutoLogin", reAuto);
         std::string err;

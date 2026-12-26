@@ -399,11 +399,15 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
-    func disableUnlock(reenableAutoLogin: Bool = false) {
+    /// The service wants the macOS password for this, as for switching on.
+    func disableUnlock(password: String, reenableAutoLogin: Bool = false, completion: @escaping (Bool, String) -> Void) {
+        let user = username
         busy = true
         Task.detached(priority: .userInitiated) {
             let resp = OPDUnlockDaemonClient.send([
                 "cmd": "disable_authdb",
+                "username": user,
+                "password": password,
                 "reenableAutoLogin": reenableAutoLogin,
             ], timeout: kUnlockSetupTimeout)
             await MainActor.run {
@@ -412,9 +416,12 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.apply(resp)
                     self.feedbackIsError = false
                     self.feedbackText = "已安全还原原生登录界面"
+                    completion(true, self.feedbackText)
                 } else {
+                    let msg = "停用失败：\(Self.errorText(resp))"
                     self.feedbackIsError = true
-                    self.feedbackText = "停用失败：\(Self.errorText(resp))"
+                    self.feedbackText = msg
+                    completion(false, msg)
                 }
             }
         }
@@ -710,6 +717,7 @@ enum OPDUnlockEditorMode {
     case pin
     case pattern
     case enableAuth
+    case disableAuth
     case syncPassword
     case confirmControlCenter
 }
@@ -939,7 +947,9 @@ struct OPDUnlockControlCard: View {
                 get: { unlockStore.authdbEnabled },
                 set: { wantOn in
                     if !wantOn {
-                        unlockStore.disableUnlock(reenableAutoLogin: false)
+                        editor = .disableAuth
+                        macosPassword = ""
+                        localMsg = ""
                     } else if unlockStore.pinEnabled || unlockStore.patternEnabled {
                         editor = .enableAuth
                         macosPassword = ""
@@ -1266,6 +1276,7 @@ struct OPDUnlockControlCard: View {
         case .pin:          return "设置 / 修改数字 PIN（4–8 位）"
         case .pattern:      return "录制 3×3 九宫格解锁手势"
         case .enableAuth:   return "校验系统密码以启用触控锁屏"
+        case .disableAuth:  return "校验系统密码以停用触控锁屏"
         case .syncPassword: return "在系统设置改过登录密码后，更新自动登录和触控解锁"
         case .confirmControlCenter: return "输入当前账户的登录密码，确认这个控制中心"
         case .none:         return ""
@@ -1276,6 +1287,7 @@ struct OPDUnlockControlCard: View {
         switch editor {
         case .pin, .pattern: return "保存"
         case .enableAuth: return "启用"
+        case .disableAuth: return "停用"
         case .syncPassword: return "同步"
         case .confirmControlCenter, .none: return "确认"
         }
@@ -1320,6 +1332,11 @@ struct OPDUnlockControlCard: View {
             }
         case .enableAuth:
             unlockStore.enableUnlock(password: pw) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
+                else { localErr = true; localMsg = msg }
+            }
+        case .disableAuth:
+            unlockStore.disableUnlock(password: pw) { ok, msg in
                 if ok { focusedField = nil; editor = .none; macosPassword = "" }
                 else { localErr = true; localMsg = msg }
             }
