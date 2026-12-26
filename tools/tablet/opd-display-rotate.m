@@ -129,38 +129,10 @@ static id loadMPDisplay(CGDirectDisplayID d, BOOL verbose) {
     return mp;
 }
 
-// The HiDPI mode of targetEff at targetHz, ProMotion as targetVrr (the state before the rotation).
-static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz, bool targetVrr) {
-    if (targetEff <= 0.5) return 0;
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return -1;
-    size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
-    double curHz = CGDisplayModeGetRefreshRate(cur);
-    bool curVrr = displayModeIsVRR(d, cur);
-    BOOL landscape = (cw > ch);
-    CGDisplayModeRelease(cur);
-
-    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
-        ? targetHz
-        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
-
-    size_t shortTarget = (size_t)llround(1680.0 / targetEff);
-    size_t longTarget  = (size_t)llround(2520.0 / targetEff);
-    size_t tw = landscape ? longTarget : shortTarget;
-    size_t th = landscape ? shortTarget : longTarget;
-
-    // At 2x the refresh rate the window server chose for the rotated display stays, but ProMotion is kept at every scale.
-    if (cw == tw && ch == th && curVrr == targetVrr &&
-        (fabs(targetEff - 2.0) < 0.025 || targetHz <= 0.0 || !isfinite(targetHz) ||
-         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
-        printf("[scale] already at %zux%zu pt @ %.1f Hz (eff=%.2fx)\n", tw, th, curHz, targetEff);
-        return 0;
-    }
-
-    NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
-    if (!modes) return -1;
-
+// The 2x mode of the orientation closest to tw x th pt; among equally close ones the one whose VRR flag is targetVrr, then the
+// rate nearest desiredHz (the highest when desiredHz is 0). *outDiff is its distance in points.
+static CGDisplayModeRef pickHiDpiMode(CGDirectDisplayID d, CFArrayRef modes, BOOL landscape, size_t tw, size_t th,
+                                      double desiredHz, bool targetVrr, double *outDiff) {
     CGDisplayModeRef best = NULL;
     double bestDiff = 1e9;
     double bestHzDiff = 1e9;
@@ -199,6 +171,44 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz, bo
             best = m;
         }
     }
+    *outDiff = bestDiff;
+    return best;
+}
+
+// The HiDPI mode of targetEff at targetHz, ProMotion as targetVrr (the state before the rotation).
+static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz, bool targetVrr) {
+    if (targetEff <= 0.5) return 0;
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+    if (!cur) return -1;
+    size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
+    bool curVrr = displayModeIsVRR(d, cur);
+    BOOL landscape = (cw > ch);
+    CGDisplayModeRelease(cur);
+
+    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
+        ? targetHz
+        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
+
+    size_t shortTarget = (size_t)llround(1680.0 / targetEff);
+    size_t longTarget  = (size_t)llround(2520.0 / targetEff);
+    size_t tw = landscape ? longTarget : shortTarget;
+    size_t th = landscape ? shortTarget : longTarget;
+
+    // At 2x the refresh rate the window server chose for the rotated display stays, but ProMotion is kept at every scale.
+    if (cw == tw && ch == th && curVrr == targetVrr &&
+        (fabs(targetEff - 2.0) < 0.025 || targetHz <= 0.0 || !isfinite(targetHz) ||
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
+        printf("[scale] already at %zux%zu pt @ %.1f Hz (eff=%.2fx)\n", tw, th, curHz, targetEff);
+        return 0;
+    }
+
+    NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
+    if (!modes) return -1;
+
+    double bestDiff = 1e9;
+    CGDisplayModeRef best = pickHiDpiMode(d, modes, landscape, tw, th, desiredHz, targetVrr, &bestDiff);
     int rc = -2;
     if (best && bestDiff <= 4.0) {
         CGDisplayConfigRef cfg = NULL;

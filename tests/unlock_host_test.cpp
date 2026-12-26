@@ -1711,6 +1711,9 @@ static void testProMotionRelay() {
         last = delay;
     }
     CHECK(last == 60 && kLookSeconds > 0 && kLookSeconds < 10, "a minute at most; a look every few seconds");
+    CHECK(kHeartbeatFd > 2 && kHangSeconds >= 10 * kLookSeconds,
+          "the heartbeat pipe is past stdio; a helper is killed only after many missed heartbeats");
+    CHECK(kHangSeconds <= kQuickExitSeconds, "a killed helper ran at least as long as a quick exit allows");
     ++gPassed;
 }
 

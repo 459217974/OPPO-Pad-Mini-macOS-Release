@@ -1271,7 +1271,10 @@ void native_legacy_display_late_probe(void) {
                     }
                     OSSafeReleaseNULL(data);
                     native_legacy_dt_attached = dtAttached;
-                    // Before the display starts: WindowServer, which asks MobileGestalt, can only find the display after that.
+                    // QuartzCore asks CADeviceSupportsAPT once per process, so the node has to be there before WindowServer
+                    // starts. This late probe runs synchronously in bsd_autoconf() during bsd_init, before the root volume
+                    // is mounted and before bsd_utaskbootstrap starts launchd, so no user process exists yet. Before the
+                    // display starts, so a failed start removes the node with the display.
                     if (dtAttached) attachAptNode(displayTreeParent);
                 }
                 if (phase == 3) {

@@ -51,7 +51,9 @@ if ARCH != 'arm64e' or not MACOS or BUILD not in BUILDS:
     raise SystemExit(f'OPD2515 driver builder targets arm64e macOS {" or ".join(BUILDS)}, got {ARCH} macos={MACOS} build={BUILD}')
 KERNELCACHE_SHA256, BACKLIGHT_IMPORTS = BUILDS[BUILD]
 # IOAVVideoTimingElement's IsPreferred byte: 26C91 setIsPreferred stores it with strb w1,[x0,#0x90], getIsPreferred and
-# copyProperties read it back from 0x90. 0 leaves the flag alone.
+# copyProperties read it back from 0x90. Only builds listed here (26C91) mark the 120 Hz timing preferred; the others get 0,
+# which leaves the flag alone, and a new installation starts in ProMotion there only because the 120 Hz timing has the highest
+# score (kFpsModes in Opd2515DisplayProto.h).
 IOAV_TIMING_PREFERRED = {'26C91': 0x90}.get(BUILD, 0)
 
 ROOT = Path(__file__).resolve().parents[1]

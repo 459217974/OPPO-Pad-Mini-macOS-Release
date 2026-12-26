@@ -144,92 +144,125 @@ static void printApt(void) {
     if (answer) printf("MobileGestalt SupportsPerseus (APT) = %d\n", answer(CFSTR("SupportsPerseus")) ? 1 : 0);
 }
 
+// SkyLight's display-mode functions, resolved once.
+static struct {
+    CountFn count;
+    DescFn desc;
+    CurrentFn current;
+    FlagFn vrr, promotion;
+    MinRateFn minRate;
+    QueryFn query;
+} gSL;
+
+// The built-in panel's current mode as the consistency check compares it.
+static struct {
+    int32_t hz;
+    bool vrr, have;
+} gCur;
+
+static bool loadSkyLight(void) {
+    void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
+    if (!sl) return false;
+    gSL.count = (CountFn)dlsym(sl, "SLSGetNumberOfDisplayModes");
+    gSL.desc = (DescFn)dlsym(sl, "SLSGetDisplayModeDescriptionOfLength");
+    gSL.current = (CurrentFn)dlsym(sl, "SLSGetCurrentDisplayMode");
+    gSL.vrr = (FlagFn)dlsym(sl, "SLSIsDisplayModeVRR");
+    gSL.promotion = (FlagFn)dlsym(sl, "SLSIsDisplayModeProMotion");
+    gSL.minRate = (MinRateFn)dlsym(sl, "SLSGetDisplayModeMinRefreshRate");
+    gSL.query = (QueryFn)dlsym(sl, "SLSDisplayStatusQuery");
+    return gSL.count && gSL.desc && gSL.current && gSL.vrr && gSL.promotion && gSL.minRate && gSL.query;
+}
+
+// SkyLight's mode list of display d: every mode is counted, the ones at the current size (all: every one) are printed.
+__attribute__((noinline)) static void printSkyLightModes(uint32_t d, int32_t modes, int32_t cur, const ModeDesc *now, bool all) {
+    int32_t nVrr = 0, nProMotion = 0;
+    for (int32_t i = 0; i < modes; ++i) {
+        ModeDesc m = {0};
+        if (gSL.desc(d, i, &m, (int32_t)sizeof(m)) != 0) continue;
+        const bool isVrr = gSL.vrr(d, i), isPro = gSL.promotion(d, i);
+        nVrr += isVrr;
+        nProMotion += isPro;
+        if (!all && (m.width != now->width || m.height != now->height)) continue;
+        float lo = 0.0f;
+        gSL.minRate(d, i, &lo);
+        printf("  #%-3d %4dx%-4d px %4dx%-4d %8.3f Hz flags=0x%08x vrr=%d promotion=%d min=%.3f Hz%s\n", i, m.width, m.height,
+               m.pixelsWide, m.pixelsHigh, m.fixPtRefreshRate / 65536.0, (uint32_t)m.ioModeInfoFlags, isVrr, isPro, lo,
+               i == cur ? "  <- current" : "");
+    }
+    printf("  VRR modes: %d, ProMotion modes: %d\n", nVrr, nProMotion);
+}
+
+// CGDisplayCopyAllDisplayModes of display d: modes with SkyLight's VRR flag are counted over every size, the ones at the
+// current size are printed.
+__attribute__((noinline)) static void printCgModes(uint32_t d, int32_t cur, const ModeDesc *now) {
+    const void *keys[1] = {kCGDisplayShowDuplicateLowResolutionModes};
+    const void *vals[1] = {kCFBooleanTrue};
+    CFDictionaryRef opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef cg = CGDisplayCopyAllDisplayModes(d, opts);
+    if (opts) CFRelease(opts);
+    int32_t cgVrr = 0;
+    printf("  CGDisplayCopyAllDisplayModes at the current size:\n");
+    for (CFIndex i = 0; cg && i < CFArrayGetCount(cg); ++i) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(cg, i);
+        const int32_t io = CGDisplayModeGetIODisplayModeID(m);
+        const bool isVrr = gSL.vrr(d, io);
+        cgVrr += isVrr;
+        if ((int32_t)CGDisplayModeGetWidth(m) != now->width || (int32_t)CGDisplayModeGetHeight(m) != now->height ||
+            (int32_t)CGDisplayModeGetPixelWidth(m) != now->pixelsWide) continue;
+        printf("    %zux%zu pt %8.3f Hz io=%d vrr=%d%s\n", CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m),
+               CGDisplayModeGetRefreshRate(m), io, isVrr, io == cur ? "  <- current" : "");
+    }
+    printf("  CG modes with VRR: %d\n", cgVrr);
+    if (cg) CFRelease(cg);
+}
+
+__attribute__((noinline)) static void printBuiltinDisplay(uint32_t d, bool all) {
+    int32_t modes = 0, cur = -1;
+    gSL.count(d, &modes);
+    gSL.current(d, &cur);
+    ModeDesc now = {0};
+    if (cur >= 0) gSL.desc(d, cur, &now, (int32_t)sizeof(now));
+    gCur.have = cur >= 0;
+    gCur.vrr = cur >= 0 && gSL.vrr(d, cur);
+    gCur.hz = (int32_t)(now.fixPtRefreshRate / 65536.0 + 0.5);
+    printf("display %u (built-in, status 5 = %d): %d modes, current #%d %dx%d @ %.3f Hz%s\n", d, gSL.query(d, 5), modes, cur,
+           now.width, now.height, now.fixPtRefreshRate / 65536.0, gCur.vrr ? " ProMotion/VRR" : "");
+    printSkyLightModes(d, modes, cur, &now, all);
+    printCgModes(d, cur, &now);
+}
+
+// kern.opd2515.auto_refresh_status against the current mode and the framebuffer's timing.
+__attribute__((noinline)) static void printConsistency(void) {
+    static char status[512];
+    size_t len = sizeof(status) - 1;
+    if (sysctlbyname("kern.opd2515.auto_refresh_status", status, &len, NULL, 0) != 0) return;
+    status[len < sizeof(status) ? len : sizeof(status) - 1] = '\0';
+    printf("kern.opd2515.auto_refresh_status: %s\n", status);
+    const int variable = statusField(status, "variable"), selected = statusField(status, "selected");
+    const int reported = statusField(status, "reported");
+    const bool timingOk = timingHz(gBuiltinTiming) == gCur.hz;
+    const bool driverOk = selected == gCur.hz && variable == (gCur.vrr ? 1 : 0);
+    printf("consistency: current %d Hz %s, DPTimingModeId=%lld (%d Hz), driver selected=%d variable=%d reported=%d -> %s\n",
+           gCur.hz, gCur.vrr ? "ProMotion" : "fixed", (long long)gBuiltinTiming, timingHz(gBuiltinTiming), selected, variable,
+           reported, gCur.have && timingOk && driverOk ? "consistent" : "MISMATCH");
+}
+
 int main(int argc, char **argv) {
     const bool all = argc > 1 && strcmp(argv[1], "all") == 0;
     printApt();
     printAttributes();
-
-    void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
-    CountFn count = sl ? (CountFn)dlsym(sl, "SLSGetNumberOfDisplayModes") : NULL;
-    DescFn desc = sl ? (DescFn)dlsym(sl, "SLSGetDisplayModeDescriptionOfLength") : NULL;
-    CurrentFn current = sl ? (CurrentFn)dlsym(sl, "SLSGetCurrentDisplayMode") : NULL;
-    FlagFn vrr = sl ? (FlagFn)dlsym(sl, "SLSIsDisplayModeVRR") : NULL;
-    FlagFn promotion = sl ? (FlagFn)dlsym(sl, "SLSIsDisplayModeProMotion") : NULL;
-    MinRateFn minRate = sl ? (MinRateFn)dlsym(sl, "SLSGetDisplayModeMinRefreshRate") : NULL;
-    QueryFn query = sl ? (QueryFn)dlsym(sl, "SLSDisplayStatusQuery") : NULL;
-    if (!count || !desc || !current || !vrr || !promotion || !minRate || !query) {
+    if (!loadSkyLight()) {
         fprintf(stderr, "SkyLight functions missing\n");
         return 1;
     }
-
-    int32_t curHz = 0;
-    bool curVrr = false, haveCur = false;
     CGDirectDisplayID ids[8] = {0};
     uint32_t n = 0;
     CGGetOnlineDisplayList(8, ids, &n);
     for (uint32_t k = 0; k < n; ++k) {
-        const uint32_t d = ids[k];
-        if (!CGDisplayIsBuiltin(d)) continue;
-        int32_t modes = 0, cur = -1;
-        count(d, &modes);
-        current(d, &cur);
-        ModeDesc now = {0};
-        if (cur >= 0) desc(d, cur, &now, (int32_t)sizeof(now));
-        printf("display %u (built-in, status 5 = %d): %d modes, current #%d %dx%d @ %.3f Hz%s\n", d, query(d, 5), modes, cur,
-               now.width, now.height, now.fixPtRefreshRate / 65536.0, cur >= 0 && vrr(d, cur) ? " ProMotion/VRR" : "");
-        int32_t nVrr = 0, nProMotion = 0;
-        for (int32_t i = 0; i < modes; ++i) {
-            ModeDesc m = {0};
-            if (desc(d, i, &m, (int32_t)sizeof(m)) != 0) continue;
-            const bool isVrr = vrr(d, i), isPro = promotion(d, i);
-            nVrr += isVrr;
-            nProMotion += isPro;
-            if (!all && (m.width != now.width || m.height != now.height)) continue;
-            float lo = 0.0f;
-            minRate(d, i, &lo);
-            printf("  #%-3d %4dx%-4d px %4dx%-4d %8.3f Hz flags=0x%08x vrr=%d promotion=%d min=%.3f Hz%s\n", i, m.width, m.height,
-                   m.pixelsWide, m.pixelsHigh, m.fixPtRefreshRate / 65536.0, (uint32_t)m.ioModeInfoFlags, isVrr, isPro, lo,
-                   i == cur ? "  <- current" : "");
-        }
-        printf("  VRR modes: %d, ProMotion modes: %d\n", nVrr, nProMotion);
-        haveCur = cur >= 0;
-        curHz = (int32_t)(now.fixPtRefreshRate / 65536.0 + 0.5);
-        curVrr = cur >= 0 && vrr(d, cur);
-
-        const void *keys[1] = {kCGDisplayShowDuplicateLowResolutionModes};
-        const void *vals[1] = {kCFBooleanTrue};
-        CFDictionaryRef opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
-                                                  &kCFTypeDictionaryValueCallBacks);
-        CFArrayRef cg = CGDisplayCopyAllDisplayModes(d, opts);
-        if (opts) CFRelease(opts);
-        int32_t cgVrr = 0;
-        printf("  CGDisplayCopyAllDisplayModes at the current size:\n");
-        for (CFIndex i = 0; cg && i < CFArrayGetCount(cg); ++i) {
-            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(cg, i);
-            const int32_t io = CGDisplayModeGetIODisplayModeID(m);
-            const bool isVrr = vrr(d, io);
-            cgVrr += isVrr;
-            if ((int32_t)CGDisplayModeGetWidth(m) != now.width || (int32_t)CGDisplayModeGetHeight(m) != now.height ||
-                (int32_t)CGDisplayModeGetPixelWidth(m) != now.pixelsWide) continue;
-            printf("    %zux%zu pt %8.3f Hz io=%d vrr=%d%s\n", CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m),
-                   CGDisplayModeGetRefreshRate(m), io, isVrr, io == cur ? "  <- current" : "");
-        }
-        printf("  CG modes with VRR: %d\n", cgVrr);
-        if (cg) CFRelease(cg);
+        if (CGDisplayIsBuiltin(ids[k])) printBuiltinDisplay(ids[k], all);
     }
     printSavedCurrentInfo();
-
-    char status[512] = {0};
-    size_t len = sizeof(status) - 1;
-    if (sysctlbyname("kern.opd2515.auto_refresh_status", status, &len, NULL, 0) == 0) {
-        printf("kern.opd2515.auto_refresh_status: %s\n", status);
-        const int variable = statusField(status, "variable"), selected = statusField(status, "selected");
-        const int reported = statusField(status, "reported");
-        const bool timingOk = timingHz(gBuiltinTiming) == curHz;
-        const bool driverOk = selected == curHz && variable == (curVrr ? 1 : 0);
-        printf("consistency: current %d Hz %s, DPTimingModeId=%lld (%d Hz), driver selected=%d variable=%d reported=%d -> %s\n",
-               curHz, curVrr ? "ProMotion" : "fixed", (long long)gBuiltinTiming, timingHz(gBuiltinTiming), selected, variable,
-               reported, haveCur && timingOk && driverOk ? "consistent" : "MISMATCH");
-    }
+    printConsistency();
     return 0;
 }

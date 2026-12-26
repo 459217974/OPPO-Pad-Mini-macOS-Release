@@ -44,10 +44,12 @@ sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位�
                                                # reported=1：opd-unlockd 读到当前模式是 ProMotion（SkyLight IsVRR），写进了 kern.opd2515.promotion（只有 root 能写）
                                                # 只在当前档位是 120 Hz 时接受 reported=1，别的档位写入的 1 直接丢弃，换到别的档位也清掉；opd-unlockd 每 2 秒和每次显示器重配后核对一次，不一致就重写
                                                # ProMotion 生效要同时满足：reported=1、当前档位是 120 Hz、没有启动参数 dpu-vrr=0；开机到第一次报告之前按固定档
-                                               # opd-unlockd 用一个子进程（opd-unlockd --promotion-relay）读 SkyLight；WindowServer 退出时（注销会重启它）子进程写 0 后退出，opd-unlockd 2 秒后再起一个
+                                               # opd-unlockd 用一个子进程（opd-unlockd --promotion-relay）读 SkyLight；WindowServer（注销会重启它）或 opd-unlockd 退出时，子进程在单独的队列上写 0 后立即退出，SkyLight 调用卡住也不影响
+                                               # 子进程每 2 秒从调用 SkyLight 的队列发一次心跳，30 秒没有心跳 opd-unlockd 就杀掉它；子进程每次结束，opd-unlockd 都写 0，2 秒后再起一个（连续很快退出时间隔加倍，最多 60 秒）
                                                # 菜单是 ProMotion、144、90、60 Hz，新装默认 ProMotion，和真 MacBook Pro 一样：内核在设备树加了 /arm-io/disp0（supports-apt=1），
                                                # MobileGestalt SupportsPerseus（APT）因此为真，QuartzCore 把 120 Hz 档直接建成 ProMotion 模式，不再另建固定 120 Hz
                                                # disp0 只是设备树里的一个空节点，不注册、没有 compatible，没有驱动会匹配它；启动参数 dpu-vrr=0 时不加
+                                               # 节点在内核 bsd_init 的 bsd_autoconf 阶段挂上，早于根卷挂载和 launchd 启动；QuartzCore 每个进程只问一次 APT，WindowServer 第一次问时节点已经在
                                                # 内核没有这个节点时（旧内核），菜单会多一个固定 120 Hz，它和 ProMotion 下发同一个档位（1000），驱动靠 reported 区分
                                                # 升级前保存过的档位系统会保留，要用 ProMotion 就在菜单里选一次
                                                # APT 打开后 Core Animation 会自己按 1/240 s 的网格挑帧间隔（静态分析）（120、80、60、48…），面板只有 120/60 两档，80、48 这类间隔落在 120 Hz 上，可能有轻微抖动

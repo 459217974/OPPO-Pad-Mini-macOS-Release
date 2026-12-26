@@ -3,9 +3,14 @@
 // variable-rate (ProMotion) mode. Without APT the fixed 120 Hz mode sends the same timing, and with APT the kernel still runs
 // automatic refresh only on this report (board/opd2515/package/Opd2515DisplayProto.h).
 //
-// The reading needs a WindowServer connection. A helper process does it, the same opd-unlockd binary started with kHelperArg:
-// a connection that WindowServer drops (it restarts at logout) or a SkyLight call that blocks while WindowServer starts then
-// ends or holds up the helper only, and opd-unlockd starts it again.
+// The reading needs a WindowServer connection. A helper process does it, the same opd-unlockd binary started with kHelperArg,
+// so a connection that WindowServer drops (it restarts at logout) or a SkyLight call that blocks while WindowServer starts
+// stays in the helper:
+//   - the helper's main queue makes every SkyLight call and writes a heartbeat byte to kHeartbeatFd every kLookSeconds;
+//     opd-unlockd SIGKILLs a helper that has written none for kHangSeconds;
+//   - the exits of WindowServer and of opd-unlockd are watched on a serial queue of their own, which writes 0 and ends the
+//     helper with _exit even while a SkyLight call holds the main queue;
+//   - after every end of a helper opd-unlockd writes 0 and starts another, so a report outlives no helper.
 #pragma once
 #include <stdint.h>
 
@@ -21,6 +26,10 @@ constexpr int kNothing = -1;
 // The helper looks at the current mode after every display reconfiguration callback and every kLookSeconds while powerd's
 // display state is on, so a mode change is reported even if no callback reaches it.
 constexpr int kLookSeconds = 2;
+
+// The helper's write end of the heartbeat pipe, and how long opd-unlockd waits for a heartbeat before it kills the helper.
+constexpr int kHeartbeatFd = 3;
+constexpr int kHangSeconds = 30;
 
 // Helper exit statuses. kExitNoKernel: the kernel has no kern.opd2515.promotion, and the helper is not started again.
 constexpr int kExitWindowServerGone = 0;
