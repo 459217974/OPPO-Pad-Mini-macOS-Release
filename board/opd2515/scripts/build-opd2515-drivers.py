@@ -4,7 +4,8 @@
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 """Build OPD2515 Stage 3 core drivers against the arm64e ABI of macOS 27.3 (26C5035r) or 27.3.1 (26C91):
   1. GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe)
-  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential + Opd2515KeyStoreGrace)
+  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential + Opd2515KeyStoreGrace
+     + Opd2515ShadowRecord)
   3. SoftwareAES (NativeAES + SoftwareAesProbe)
   4. VerifiedRoot + RootPolicies + RootWindows + RamBlock + RO UFS 4.0 Block Storage
      (pinned IOStorageFamily with TARGET_OS_OSX=1)
@@ -2610,6 +2611,7 @@ dpu_probe_src = KITS / 'Opd2515DpuProbe.cpp'
 hw_survey_src = KITS / 'Opd2515HwSurvey.cpp'
 account_credential_src = KITS / 'Opd2515AccountCredential.cpp'
 keystore_grace_src = KITS / 'Opd2515KeyStoreGrace.cpp'
+shadow_record_src = KITS / 'Opd2515ShadowRecord.cpp'
 buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
@@ -2643,6 +2645,8 @@ board_tasks = [
     (compile_cpp, account_credential_src, BOARD_OUT / 'Opd2515AccountCredential.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, keystore_grace_src, BOARD_OUT / 'Opd2515KeyStoreGrace.o',
+     ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, shadow_record_src, BOARD_OUT / 'Opd2515ShadowRecord.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, buttons_src, BOARD_OUT / 'Opd2515Buttons.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3547,6 +3551,7 @@ objects = [
     BOARD_OUT / 'Opd2515HwSurvey.o',
     BOARD_OUT / 'Opd2515AccountCredential.o',
     BOARD_OUT / 'Opd2515KeyStoreGrace.o',
+    BOARD_OUT / 'Opd2515ShadowRecord.o',
     BOARD_OUT / 'Opd2515Buttons.o',
     BOARD_OUT / 'Opd2515Rtc.o',
     BOARD_OUT / 'Opd2515FastChg.o',
@@ -3680,6 +3685,8 @@ sources = [
     KITS / 'Opd2515KeyStoreGraceProto.h',
     KITS / 'Opd2515KeyStoreGraceService.h',
     KITS / 'Opd2515KeyStoreLock.h',
+    shadow_record_src,
+    KITS / 'Opd2515ShadowHash.h',
     KITS / 'Opd2515KeyStoreCalls.h',
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',

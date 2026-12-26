@@ -65,6 +65,7 @@ KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 FV_CREDENTIAL_HOST_TEST_CPP = ROOT / "tests/fv_credential_host_test.cpp"
 KEYSTORE_GRACE_HOST_TEST_CPP = ROOT / "tests/keystore_grace_host_test.cpp"
 KEYSTORE_LOCK_HOST_TEST_CPP = ROOT / "tests/keystore_lock_host_test.cpp"
+SHADOW_HASH_HOST_TEST_CPP = ROOT / "tests/shadow_hash_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
@@ -742,6 +743,7 @@ def gate_c_host_unit_test(
         ("fv_credential_host_test", FV_CREDENTIAL_HOST_TEST_CPP),
         ("keystore_grace_host_test", KEYSTORE_GRACE_HOST_TEST_CPP),
         ("keystore_lock_host_test", KEYSTORE_LOCK_HOST_TEST_CPP),
+        ("shadow_hash_host_test", SHADOW_HASH_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),

@@ -109,8 +109,15 @@ enum Origin : uint32_t {
     kOrigins = 3,
 };
 
-// One change or unlock at a time on its way to opd-unlockd and back. The caller serializes all calls.
-// `now` is in seconds.
+// An unlock whose password the kernel checks itself, between beginCheck and endCheck.
+struct DirectCheck {
+    uint32_t uid;
+    uint32_t origin;  // Origin
+    uint64_t lockId;  // LockTable::lockId when the check began
+};
+
+// One change or unlock at a time on its way to opd-unlockd and back, and the unlocks that the kernel checks itself. The
+// caller serializes all calls. `now` is in seconds.
 struct GraceBoard {
     enum State : uint32_t { kIdle, kPosted, kTaken, kDone };
     State state;
@@ -151,6 +158,27 @@ struct GraceBoard {
     }
     int32_t postUnlock(uint32_t uid, const Bytes &password, uint64_t now) {
         return post(kFromLockScreen, uid, 0, password, now);
+    }
+
+    // An unlock checked against the account's record counts its wrong passwords as one that opd-unlockd checks.
+    int32_t beginCheck(Origin from, uint32_t uid, uint64_t now, DirectCheck &out) {
+        if (!uid || from == kFromSettings || from >= kOrigins) return kBadArgument;
+        uint8_t key[16];
+        account(uid, key);
+        if (limiters[from].remaining(key, now)) return kNotReady;
+        out = {uid, from, lock.lockId(uid)};
+        return kOk;
+    }
+    // `match`: the password belongs to the account. The session opens unless it was locked again meanwhile.
+    int32_t endCheck(const DirectCheck &check, bool match, uint64_t now) {
+        uint8_t key[16];
+        account(check.uid, key);
+        if (!match) {
+            limiters[check.origin].failed(key, now);
+            return kDenied;
+        }
+        limiters[check.origin].succeeded(key);
+        return lock.verified(check.uid, check.lockId) ? kOk : kNotReady;
     }
 
     bool take(GraceRequest &out, bool unlocksToo = false) {

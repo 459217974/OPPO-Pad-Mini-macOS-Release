@@ -35,6 +35,18 @@ constexpr bool fvEnabled(bool aksFvGiven, uint32_t aksFv, uint32_t acmFastsim) {
     return (!aksFvGiven || aksFv != 0) && acmFastsim == 1;
 }
 
+// Who may call the selectors: what AppleSEPKeyStore asks (handle_filevault), the entitlement alone, whichever user runs
+// the program. On macOS 27.3 it is held by opendirectoryd, authd, authorizationhost, coreauthd, storagekitd, keybagd,
+// applekeystored, syspolicyd, fdesetup, and by coreautha, which draws the password dialogs of LocalAuthentication as the
+// logged-in user (System Settings, the Passwords app, any app that asks for the device owner). Before it takes a password
+// it reads the state of the account's SecureToken (85) and checks the password with 75, which puts the credential into
+// the dialog's ACM context. Root without the entitlement gets nothing.
+constexpr char kFvEntitlement[] = "com.apple.keystore.filevault";
+template <typename Entitled>
+inline bool fvCallerAllowed(Entitled entitled) {
+    return entitled(kFvEntitlement);
+}
+
 constexpr bool isFvSelector(uint32_t selector) {
     return (selector >= kFvNewToken && selector <= kFvBlobSize) || selector == kFvProtection ||
            selector == kFvBlobState;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C: locked login sessions. The state table, the board, the selectors with their callers, waiting and sysctls
-// (Opd2515KeyStoreGrace.cpp over tests/host_shims_aks), opd-unlockd's answers, and the call counts.
+// (Opd2515KeyStoreGrace.cpp over tests/host_shims_aks), passwords checked against the record and by opd-unlockd, the
+// messages to the clients of AppleKeyStore, the timer of pending locks, and the call counts.
 #include "host_shims_aks/AksHostKernel.h"
 
 #include <cassert>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +27,21 @@ extern "C" IOReturn opd2515_acm_copy_password(const uint8_t handle[16], uint8_t 
     *length = gAcmPassword.size();
     return gAcmPassword.empty() ? kDeniedError : kOkay;
 }
+
+// The record of every account holds the password "right", unless gShadowMissing: then no account has a usable record.
+static bool gShadowMissing = true;
+static std::atomic<unsigned> gShadowChecks{0};
+static std::function<void()> gDuringCheck;
+extern "C" int32_t opd2515_shadow_check(uint32_t uid, const uint8_t *password, size_t length) {
+    assert(uid && length);
+    ++gShadowChecks;
+    if (gDuringCheck) gDuringCheck();
+    if (gShadowMissing) return opd2515_shadow::kShadowMissing;
+    return std::string(reinterpret_cast<const char *>(password), length) == "right" ? opd2515_shadow::kShadowMatch
+                                                                                     : opd2515_shadow::kShadowWrong;
+}
+
+static IOService gAks;
 
 static IOReturn call(uint32_t selector, std::vector<uint64_t> in) {
     IOExternalMethodArguments args = {in.data(), static_cast<uint32_t>(in.size()), 0, nullptr, 7};
@@ -181,9 +198,11 @@ struct Daemon {
 static void testSelectors() {
     // The level is 0 until the boot argument has been read.
     assert(lockNow() == kUnsupportedError && enter() == kOkay && unlock("wrong") == kOkay && call(12, {5, 0, 0, 0, 0}) == kOkay);
-    opd2515_lock_publish();
-    opd2515_lock_publish();
-    assert(hostOids[1] && !hostOids[2]);
+    opd2515_lock_publish(&gAks);
+    opd2515_lock_publish(&gAks);
+    assert(hostOids[1] && !hostOids[2] && gAks.retains == 1 && level() == kLockReported);
+    // At level 1 the clients hear nothing: 7, 17 and 35 always report unlocked.
+    assert(setLevel(1) == 0 && gAks.messages == 1);
     const unsigned level = static_cast<unsigned>(oid("opd2515_screen_lock")->oid_kind);
     const unsigned state = static_cast<unsigned>(oid("opd2515_screen_lock_state")->oid_kind);
     assert(!(level & CTLFLAG_ANYBODY) && (level & CTLFLAG_WR) && !(state & CTLFLAG_WR));
@@ -335,14 +354,124 @@ static void testSelectors() {
     assert(opd_host::liveObjects == 0);
 }
 
+// The kernel checks the password against the account's record: no opd-unlockd needed. Every change of the state is
+// announced at level 2.
+static void testDirect() {
+    gShadowMissing = false;
+    caller = {501, true};
+    assert(sessionState()[3] == 0 && enter() == kOkay);  // opd-unlockd has gone
+    const unsigned atStart = gAks.messages;
+    assert(setLevel(2) == 0 && gAks.messages == atStart + 1);
+    assert(gAks.lastType == 0xe3ffd00d && gAks.lastArgument == 0xfffffffdu);  // -3: each listener's own session
+
+    unsigned m = gAks.messages, checks = gShadowChecks;
+    assert(lockNow() == kOkay && reported(-3) && gAks.messages == m + 1);
+    assert(lockNow() == kOkay && gAks.messages == m + 1);  // locking a locked session changes nothing
+    assert(unlock("wrong") == kDeniedError && enter() == kDeniedError && reported(-3) && gAks.messages == m + 1);
+    assert(unlock("right") == kOkay && !reported(-3) && sessionState()[0] == 1 && gAks.messages == m + 2);
+    assert(gShadowChecks == checks + 2);
+    // A password is checked also while the session is open, and a wrong one is refused.
+    assert(unlock("wrong") == kDeniedError && unlock("right") == kOkay && gAks.messages == m + 2);
+
+    // The login window (root) names the session; the password from an ACM context.
+    caller = {0, false};
+    assert(lockNow(-501) == kOkay && reported(-501) && unlock("wrong", -501) == kDeniedError);
+    assert(unlock("right", -501) == kOkay && !reported(-501));
+    caller = {501, true};
+    const std::vector<uint8_t> acm(16, 0xab);
+    const std::vector<uint64_t> viaAcm = {handleOf(-3), reinterpret_cast<uint64_t>(acm.data()), 16, 1};
+    gAcmPassword = "right";
+    assert(lockNow() == kOkay && call(9, viaAcm) == kOkay && enter() == kOkay);
+
+    // Locked again while the password was checked: the check does not undo the later lock.
+    assert(lockNow() == kOkay);
+    gDuringCheck = [] { assert(lockNow() == kOkay); };
+    lockNow();
+    gDuringCheck = [] {
+        gDuringCheck = nullptr;
+        IOLockLock(gLock);
+        gBoard.lock.lock(501, 0, clockMs);  // a new lock request
+        IOLockUnlock(gLock);
+    };
+    assert(unlock("right") == kNotReadyError && enter() == kDeniedError && unlock("right") == kOkay);
+
+    // A pending lock takes effect when its time has come, announced by the timer.
+    restoreSetting(501, 60);
+    const unsigned armed = opd_host::expiry.armed;
+    m = gAks.messages;
+    assert(lockLater() == kOkay && sessionState()[0] == 2 && opd_host::expiry.armed > armed && gAks.messages == m + 1);
+    assert(enter() == kOkay && sessionState()[0] == 1 && gAks.messages == m + 2);  // back before the time
+    assert(lockLater() == kOkay && gAks.messages == m + 3);
+    clockMs += 59999;
+    opd_host::expiry.func(nullptr, nullptr);
+    assert(!reported(-3) && gAks.messages == m + 3);  // too early: nothing changes
+    clockMs += 1;
+    opd_host::expiry.func(nullptr, nullptr);
+    assert(gAks.messages == m + 4 && reported(-3) && enter() == kDeniedError);
+    assert(unlock("right") == kOkay && gAks.messages == m + 5);
+    // Without the timer, as after sleep, the first query settles the state and announces it.
+    assert(lockLater() == kOkay);
+    clockMs += 60000;
+    m = gAks.messages;
+    assert(reported(-3) && gAks.messages == m + 1 && unlock("right") == kOkay);
+    restoreSetting(501, 0);
+
+    // Guessing: the same counts and delays as with opd-unlockd, separately for each origin. No hash is computed while
+    // an account waits. The guesses of other programs in testSelectors still count until a right password.
+    const opd_host::Caller applekeystored = {0, true, false};
+    clockMs += 900000;
+    caller = applekeystored;
+    assert(unlock("right", -501) == kOkay);
+    caller = {501, true};
+    assert(lockNow() == kOkay);
+    unsigned tries = 0;
+    while (unlock("guess") == kDeniedError) assert(++tries < 20);
+    checks = gShadowChecks;
+    assert(tries == opd2515_sec::kFvFreeFailures && unlock("right") == kNotReadyError && gShadowChecks == checks);
+    caller = {502, true};
+    assert(unlock("right") == kOkay);
+    caller = applekeystored;
+    for (tries = 0; unlock("guess", -501) == kDeniedError; ++tries) assert(tries < 20);
+    assert(tries == opd2515_sec::kFvFreeFailures && unlock("right", -501) == kNotReadyError);
+    caller = {501, true};
+    clockMs += 30000;
+    assert(unlock("right") == kOkay && enter() == kOkay);
+    caller = applekeystored;
+    assert(unlock("right", -501) == kOkay);
+    caller = {501, true};
+
+    // An account without a usable record waits for opd-unlockd.
+    gShadowMissing = true;
+    assert(lockNow() == kOkay && unlock("right") == kNotReadyError && reported(-3));
+    Daemon d;
+    d.start(0x4f504404);
+    m = gAks.messages;
+    assert(unlock("wrong") == kDeniedError && unlock("right") == kOkay && !reported(-3) && gAks.messages == m + 1);
+    d.stop();
+    gShadowMissing = false;
+
+    // Level 1: the same checks, and no messages. Leaving level 2 and coming back are news.
+    m = gAks.messages;
+    assert(setLevel(1) == 0 && gAks.messages == m + 1);
+    assert(lockNow() == kOkay && unlock("right") == kOkay && gAks.messages == m + 1);
+    assert(setLevel(0) == 0 && setLevel(1) == 0 && gAks.messages == m + 1);
+    assert(setLevel(2) == 0 && gAks.messages == m + 2);
+    assert(opd_host::liveObjects == 0);
+}
+
 static void testBootArgument() {
+    opd_host::hasBootArgument = false;
+    gLevelOid = gStateOid = {};
+    std::memset(hostOids, 0, sizeof(hostOids));
+    opd2515_lock_publish(&gAks);
+    assert(level() == kLockReported);  // the default: 7, 17 and 35 report a locked session
     opd_host::hasBootArgument = true;
-    const std::pair<unsigned, int> cases[] = {{0, 0}, {1, 1}, {2, 2}, {9, 1}};
+    const std::pair<unsigned, int> cases[] = {{0, 0}, {1, 1}, {2, 2}, {9, 2}};
     for (const auto &[given, want] : cases) {
         opd_host::bootArgument = given;
         gLevelOid = gStateOid = {};
         std::memset(hostOids, 0, sizeof(hostOids));
-        opd2515_lock_publish();
+        opd2515_lock_publish(&gAks);
         assert(static_cast<int>(level()) == want);
     }
 }
@@ -393,8 +522,10 @@ int main() {
     testKinds();
     testHandles();
     testSelectors();
+    testDirect();
     testBootArgument();
     testDaemonProtocol();
     testCalls();
-    std::puts("PASS: keystore_lock_host_test (delays, callers, checks by opd-unlockd, old and missing opd-unlockd, switch, counts)");
+    std::puts("PASS: keystore_lock_host_test (delays, callers, checks against the record and by opd-unlockd, messages, "
+              "timer, old and missing opd-unlockd, switch, default 2, counts)");
 }

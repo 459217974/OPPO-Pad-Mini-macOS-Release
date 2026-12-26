@@ -2,9 +2,10 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 // OPPO Pad Mini (OPD2515): password-bound account credentials for AppleKeyStore.
 //
-// Answers the credential selectors (74-78, 84, 85) used by opendirectoryd, unless the boot argument aks-fv=0 turns them
-// off. A verified login that names an AppleCredentialManager (ACM) context is recorded there, which is what password
-// dialogs look at. That needs acm_fastsim=1: without it ACM waits for a Secure Enclave that this device does not have.
+// Answers the credential selectors (74-78, 84, 85) used by opendirectoryd and coreautha, unless the boot argument aks-fv=0
+// turns them off. Callers need com.apple.keystore.filevault, as on a Mac (fvCallerAllowed). A verified login that names an
+// AppleCredentialManager (ACM) context is recorded there, which is what password dialogs look at. That needs
+// acm_fastsim=1: without it ACM waits for a Secure Enclave that this device does not have.
 //
 // The device root is derived from the chip id, which is not secret: it ties a verifier to this tablet, and the password
 // is the only secret in it. Passwords are never logged, and every buffer that held one is wiped.
@@ -13,11 +14,11 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
-#include <sys/kauth.h>
 #include <sys/random.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -203,6 +204,13 @@ IOReturn fvCall(uint32_t selector, IOExternalMethodArguments *args, FvWork &work
     return writeReply(args, work.reply.data, work.reply.size);
 }
 
+bool entitled(const char *name) {
+    OSObject *value = IOUserClient::copyClientEntitlement(current_task(), name);
+    const bool granted = value == kOSBooleanTrue;
+    OSSafeReleaseNULL(value);
+    return granted;
+}
+
 struct sysctl_oid gOid;
 
 } // namespace
@@ -247,7 +255,7 @@ extern "C" IOReturn opd2515_acm_copy_password(const uint8_t handle[16], uint8_t 
 
 extern "C" IOReturn opd2515_fv_external_method(uint32_t selector, IOExternalMethodArguments *args) {
     if (!isFvSelector(selector) || !available()) return static_cast<IOReturn>(kFvUnsupported);
-    if (!kauth_cred_issuser(kauth_cred_get())) return kIOReturnNotPrivileged;
+    if (!fvCallerAllowed(entitled)) return kIOReturnNotPrivileged;
     FvWork *work = static_cast<FvWork *>(IOMallocData(sizeof(FvWork)));
     if (!work) return kIOReturnNoMemory;
     bzero(work, sizeof(*work));

@@ -395,8 +395,33 @@ static void testBootArguments() {
     assert(!fvEnabled(false, 0, 2));
 }
 
+// The caller needs com.apple.keystore.filevault and nothing else, as in AppleSEPKeyStore's handle_filevault: coreautha
+// draws the password dialogs as the logged-in user and holds it (codesign -d --entitlements on macOS 27.3).
+static void testCallers() {
+    struct Program { uint32_t uid; std::vector<std::string> rights; bool allowed; };
+    const Program programs[] = {
+        {0, {"com.apple.keystore.domain.select", "com.apple.keystore.filevault"}, true},   // opendirectoryd
+        {501, {"com.apple.keystore.device", "com.apple.keystore.device.verify", "com.apple.keystore.filevault"}, true},
+        {0, {"com.apple.keystore.config.set", "com.apple.keystore.device"}, false},         // loginwindow
+        {0, {}, false},                                                                      // sysadminctl, any root tool
+        {501, {}, false},                                                                    // any app
+    };
+    for (const Program &p : programs) {
+        std::vector<std::string> asked;
+        const bool allowed = fvCallerAllowed([&](const char *name) {
+            asked.push_back(name);
+            for (const std::string &r : p.rights) {
+                if (r == name) return true;
+            }
+            return false;
+        });
+        assert(allowed == p.allowed && asked == std::vector<std::string>{"com.apple.keystore.filevault"});
+    }
+}
+
 int main() {
     testBootArguments();
+    testCallers();
     testCrypto();
     testPasswords();
     testDamagedVerifier();
@@ -407,5 +432,6 @@ int main() {
     testScalars();
     testMalformedRequests();
     testMalformedLogin();
-    std::puts("PASS: fv_credential_host_test (boot args, crypto, passwords, token, ACM packets, delays, state, scalars)");
+    std::puts("PASS: fv_credential_host_test (boot args, callers, crypto, passwords, token, ACM packets, delays, state, "
+              "scalars)");
 }

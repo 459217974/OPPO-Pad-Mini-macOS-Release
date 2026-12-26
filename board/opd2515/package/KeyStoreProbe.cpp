@@ -166,7 +166,7 @@ void native_keystore_probe(void) {
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
     opd2515_fv_publish();
-    opd2515_lock_publish();
+    opd2515_lock_publish(service);
     publishCalls();
     IOLog("OPD2515-AKS: AppleKeyStore registered (aks=1, lock_state=%u)\n", native_aks_lock_state());
 }

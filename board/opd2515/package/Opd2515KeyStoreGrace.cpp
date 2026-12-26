@@ -3,15 +3,17 @@
 // OPPO Pad Mini (OPD2515): "Require password after display is turned off" and the locked state of a login session for
 // AppleKeyStore.
 //
-// The kernel cannot check a login password: it has no keybag, and the hash is in the account's record. opd-unlockd waits
-// here for a change of the setting or an unlock, checks the password with OpenDirectory, stores a changed value and
-// answers. Without opd-unlockd, without a password or with a wrong one nothing changes and a locked session stays locked.
-// A root process may answer and restore; it could replace opd-unlockd too.
+// The password of an unlock is checked here, against the account's local record (Opd2515ShadowRecord.cpp), one at a
+// time. Only for an account whose record has no usable hash it goes to opd-unlockd, as a change of the setting does:
+// opd-unlockd waits here, checks the password with OpenDirectory, stores a changed value and answers. Without a password,
+// with a wrong one, or when nobody could check it, nothing changes and a locked session stays locked. A root process may
+// answer and restore; it could replace opd-unlockd too.
 // Passwords are never logged, and every buffer that held one is wiped.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/task.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/kauth.h>
@@ -21,6 +23,7 @@
 #include "Opd2515AccountCredential.h"
 #include "Opd2515KeyStoreGrace.h"
 #include "Opd2515KeyStoreGraceService.h"
+#include "Opd2515ShadowHash.h"
 
 using namespace opd2515_grace;
 using opd2515_sec::wipe;
@@ -37,18 +40,21 @@ constexpr Patience kUnlockPatience = {2, 8};  // the lock screen of loginwindow 
 // a request that it left unanswered, until it is back: loginwindow makes several unlocks in a row.
 constexpr uint64_t kCheckerSeconds = 20;
 
-IOLock *gLock;       // guards everything below but gLevel
+IOLock *gLock;       // guards everything below but gLevel, gService and gExpiry
 GraceBoard gBoard;
 uint32_t gCheckers;      // threads in kSelGraceTakeAny
 uint64_t gCheckerTook;   // seconds(), 0: it has gone or does not answer
 uint32_t gLevel = kLockIgnored;  // LockLevel
+IOLock *gCheckLock;      // one password checked against a record at a time; taken before gLock
+IOService *gService;     // AppleKeyStore, whose clients hear of changes
+thread_call_t gExpiry;   // makes a pending lock take effect when its time has come
 
-bool lockBoard() {
-    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+bool lockOnce(IOLock *&slot) {
+    IOLock *lock = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
     if (!lock) {
         IOLock *fresh = IOLockAlloc();
         if (!fresh) return false;
-        if (__atomic_compare_exchange_n(&gLock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (__atomic_compare_exchange_n(&slot, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             lock = fresh;
         } else {
             IOLockFree(fresh);
@@ -57,6 +63,8 @@ bool lockBoard() {
     IOLockLock(lock);
     return true;
 }
+
+bool lockBoard() { return lockOnce(gLock); }
 
 uint64_t milliseconds() {
     uint64_t ns = 0;
@@ -77,6 +85,42 @@ uint64_t deadlineAfter(uint32_t s) {
 }
 
 void changed() { IOLockWakeup(gLock, &gBoard, false); }  // everybody looks at the state again
+
+// The board is locked and `before` is LockTable::changes from before a change. Arms the timer for the next pending lock
+// and tells whether the clients have to hear of a change.
+bool settled(uint32_t before) {
+    const uint64_t next = gBoard.lock.nextDeadline(milliseconds());
+    if (next && gExpiry) {
+        uint64_t deadline = 0;
+        if (next <= UINT32_MAX) clock_interval_to_deadline(static_cast<uint32_t>(next), NSEC_PER_MSEC, &deadline);
+        else clock_interval_to_deadline(static_cast<uint32_t>((next + 999) / 1000), NSEC_PER_SEC, &deadline);
+        thread_call_enter_delayed(gExpiry, deadline);
+    }
+    return gBoard.lock.changes != before;
+}
+
+// The board is not locked.
+void notify() {
+    IOService *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+    if (!service) return;
+    const uint32_t handle = static_cast<uint32_t>(kSessionKeybag);
+    service->messageClients(kLockStateChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(handle)), 0);
+}
+
+// Only 7, 17 and 35 at level 2 report the state, so only then is a change news.
+void announce() {
+    if (level() == kLockReported) notify();
+}
+
+// The timer is not exact: it runs on a clock that stops during sleep. Every query and every unlock settles the state too.
+void expire(thread_call_param_t, thread_call_param_t) {
+    if (!lockBoard()) return;
+    const uint32_t before = gBoard.lock.changes;
+    gBoard.lock.settle(milliseconds());
+    const bool news = settled(before);
+    IOLockUnlock(gLock);
+    if (news) announce();
+}
 
 // The board is locked. Returns false when the deadline has passed or the thread is being terminated.
 bool waitChange(uint64_t deadline, int32_t &rc) {
@@ -148,6 +192,33 @@ bool mayLock() { return kauth_cred_issuser(kauth_cred_get()) || entitled("com.ap
 // Of the programs above, only loginwindow has this one.
 Origin unlockOrigin() { return entitled("com.apple.keystore.config.set") ? kFromLockScreen : kFromOthers; }
 
+// Against the account's record. Only an account without a usable hash there waits for opd-unlockd.
+IOReturn checkUnlock(Origin from, uint32_t uid, const Bytes &password) {
+    if (!opd2515_sec::isPassword(password) || password.size > kGraceMaxPassword) return kDenied;
+    if (!lockOnce(gCheckLock)) return kIOReturnNoMemory;
+    if (!lockBoard()) {
+        IOLockUnlock(gCheckLock);
+        return kIOReturnNoMemory;
+    }
+    DirectCheck check = {};
+    int32_t rc = gBoard.beginCheck(from, uid, seconds(), check);
+    IOLockUnlock(gLock);
+    int32_t verdict = opd2515_shadow::kShadowMissing;
+    bool news = false;
+    if (rc == kOk) verdict = opd2515_shadow_check(uid, password.data, password.size);
+    if (rc == kOk && verdict != opd2515_shadow::kShadowMissing) {
+        IOLockLock(gLock);
+        const uint32_t before = gBoard.lock.changes;
+        rc = gBoard.endCheck(check, verdict == opd2515_shadow::kShadowMatch, seconds());
+        news = settled(before);
+        IOLockUnlock(gLock);
+    }
+    IOLockUnlock(gCheckLock);
+    if (news) announce();
+    if (rc == kOk && verdict == opd2515_shadow::kShadowMissing) return request(from, uid, 0, password);
+    return rc;
+}
+
 struct UnlockWork {
     uint8_t secret[kGraceMaxPassword];
     uint8_t fromAcm[opd2515_sec::kAcmMaxPassword];
@@ -165,7 +236,7 @@ IOReturn unlockWithSecret(const IOExternalMethodArguments *args, uint32_t uid, U
         if (read != kIOReturnSuccess) return read;
         password = {work.fromAcm, n};
     }
-    return request(unlockOrigin(), uid, 0, password);
+    return checkUnlock(unlockOrigin(), uid, password);
 }
 
 IOReturn lockSelector(uint32_t selector, const IOExternalMethodArguments *args) {
@@ -176,16 +247,22 @@ IOReturn lockSelector(uint32_t selector, const IOExternalMethodArguments *args) 
     if (!mayUse(uid, caller) || !mayLock()) return kIOReturnNotPrivileged;
     if (selector != kSelUnlock) {
         if (!lockBoard()) return kIOReturnNoMemory;
+        const uint32_t before = gBoard.lock.changes;
         gBoard.lock.lock(uid, selector == kSelLockNow ? 0 : gBoard.table.get(uid), milliseconds());
+        const bool news = settled(before);
         IOLockUnlock(gLock);
+        if (news) announce();
         return kOk;
     }
     if (!args->scalarInput[1] && args->scalarInput[2]) return kIOReturnBadArgument;
     if (!uid) return kNotFound;
     if (!args->scalarInput[1]) {
         if (!lockBoard()) return kIOReturnNoMemory;
+        const uint32_t before = gBoard.lock.changes;
         const bool open = gBoard.lock.resume(uid, milliseconds());
+        const bool news = settled(before);
         IOLockUnlock(gLock);
+        if (news) announce();
         return open ? kOk : kDenied;
     }
     UnlockWork *work = static_cast<UnlockWork *>(IOMallocData(sizeof(UnlockWork)));
@@ -232,19 +309,23 @@ IOReturn answerOrRestore(uint32_t selector, const IOExternalMethodArguments *arg
         return kIOReturnBadArgument;
     if (!lockBoard()) return kIOReturnNoMemory;
     int32_t rc;
+    const uint32_t before = gBoard.lock.changes;
     if (selector == kSelGraceAnswer) {
         rc = gBoard.answer(first, second, seconds());
         if (rc != kNotFound) changed();
     } else {
         rc = gBoard.table.set(static_cast<uint32_t>(first), second) ? kOk : kNoSpace;
     }
+    const bool news = settled(before);
     IOLockUnlock(gLock);
+    if (news) announce();
     return rc;
 }
 
-// Writing needs root. Level 0 also forgets every lock.
+// Writing needs root. Level 0 also forgets every lock. Going to level 2 or leaving it changes what 7, 17 and 35 report.
 int sysctlLevel(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
-    int value = static_cast<int>(level());
+    const uint32_t old = level();
+    int value = static_cast<int>(old);
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value < 0 || value > static_cast<int>(kLockReported)) return EINVAL;
@@ -252,6 +333,7 @@ int sysctlLevel(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     if (value == static_cast<int>(kLockIgnored)) bzero(&gBoard.lock, sizeof(gBoard.lock));
     __atomic_store_n(&gLevel, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
     IOLockUnlock(gLock);
+    if ((old == kLockReported) != (value == static_cast<int>(kLockReported))) notify();
     return 0;
 }
 
@@ -262,12 +344,15 @@ int sysctlState(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     const uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (level() != kLockIgnored) {
         if (!lockBoard()) return ENOMEM;
+        const uint32_t before = gBoard.lock.changes;
         const uint64_t now = milliseconds();
         out[0] = static_cast<int>(uid ? gBoard.lock.state(uid, now) : kStateOff);
         out[1] = static_cast<int>((gBoard.lock.remaining(uid, now) + 999) / 1000);
         out[2] = static_cast<int>(gBoard.table.get(uid));
         out[3] = checkerPresent() ? 1 : 0;
+        const bool news = settled(before);
         IOLockUnlock(gLock);
+        if (news) announce();
     }
     return SYSCTL_OUT(req, out, sizeof(out));
 }
@@ -288,8 +373,11 @@ void publish(struct sysctl_oid &oid, const char *name, unsigned kind, int (*hand
 
 } // namespace
 
-extern "C" void opd2515_lock_publish(void) {
+extern "C" void opd2515_lock_publish(IOService *service) {
     if (gLevelOid.oid_name) return;
+    if (service) service->retain();
+    __atomic_store_n(&gService, service, __ATOMIC_RELEASE);
+    gExpiry = thread_call_allocate(expire, nullptr);
     unsigned value = kLockDefault;
     if (!PE_parse_boot_argn("aks-lock", &value, sizeof(value)) || value > kLockReported) value = kLockDefault;
     __atomic_store_n(&gLevel, value, __ATOMIC_RELEASE);
@@ -304,8 +392,11 @@ extern "C" bool opd2515_lock_reported(const IOExternalMethodArguments *args) {
     // Reading needs no right: the I/O Registry shows every program whether a session is locked.
     const uint32_t uid = handleUid(args->scalarInput[0], kauth_cred_getuid(kauth_cred_get()));
     if (!uid || !lockBoard()) return false;
+    const uint32_t before = gBoard.lock.changes;
     const bool locked = gBoard.lock.state(uid, milliseconds()) == kLocked;
+    const bool news = settled(before);
     IOLockUnlock(gLock);
+    if (news) announce();
     return locked;
 }
 

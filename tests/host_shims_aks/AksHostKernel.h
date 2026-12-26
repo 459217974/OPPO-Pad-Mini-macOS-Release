@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host tests: the kernel interfaces that Opd2515KeyStoreGrace.cpp uses, over pthreads. A thread sets its own credentials
- * with opd_host. Waiting for a deadline takes 1/40 of the time; the clock for lock delays only moves when the test moves it. */
+ * with opd_host. Waiting for a deadline takes 1/40 of the time; the clock for lock delays only moves when the test moves it.
+ * Messages to the clients of AppleKeyStore are counted, and the timer only records its callback and deadline. */
 #pragma once
 #include <atomic>
 #include <cerrno>
@@ -52,6 +53,36 @@ struct IOUserClient {
         return &hostTrue;
     }
 };
+
+struct IOService {
+    std::atomic<unsigned> messages{0};
+    uint32_t lastType = 0;
+    uintptr_t lastArgument = 0;
+    int retains = 0;
+    void retain() { ++retains; }
+    IOReturn messageClients(uint32_t type, void *argument = nullptr, size_t size = 0) {
+        lastType = type;
+        lastArgument = reinterpret_cast<uintptr_t>(argument);
+        if (size) std::abort();
+        ++messages;
+        return kIOReturnSuccess;
+    }
+};
+
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+struct HostThreadCall { thread_call_func_t func; uint64_t deadline; unsigned armed; };
+typedef HostThreadCall *thread_call_t;
+namespace opd_host { inline HostThreadCall expiry; }
+inline thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t) {
+    opd_host::expiry = {func, 0, 0};
+    return &opd_host::expiry;
+}
+inline bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline) {
+    call->deadline = deadline;
+    ++call->armed;
+    return false;
+}
 
 struct IOLock { std::mutex mutex; std::condition_variable_any wake; };
 enum { THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTED = 2, THREAD_ABORTSAFE = 2 };
