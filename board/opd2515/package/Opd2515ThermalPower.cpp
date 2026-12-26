@@ -1875,8 +1875,55 @@ struct SysSleep {
     uint32_t lidTold;     // 0 nothing, 1 open, 2 closed
     OSObject *alarmHandle;
     uint32_t noGraphics;  // the system is without its graphics capability: asleep, in a dark wake, or on its way there
+    uint64_t announcedAbs; // macOS has told its programs that it is going to sleep, 0 = no
+    uint32_t blankHeld;    // meanwhile the display was blanked and not woken for it
 };
 static SysSleep gSys;
+
+static uint64_t sysSinceAnnouncedMs(void) {
+    const uint64_t at = __atomic_load_n(&gSys.announcedAbs, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    uint64_t ns = 0;
+    if (at == 0u) return ~0ULL;
+    if (now > at) absolutetime_to_nanoseconds(now - at, &ns);
+    return ns / 1000000ULL;
+}
+
+// For the announcement, and for the sleep called off or come to an end.
+static IOReturn sysAnnounced(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep) {
+        __atomic_store_n(&gSys.blankHeld, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSys.announcedAbs, mach_absolute_time() | 1u, __ATOMIC_RELEASE);
+    } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&gSys.announcedAbs, 0ULL, __ATOMIC_RELEASE);
+        // A blank held back for a sleep that was called off gets its wake now.
+        if (__atomic_exchange_n(&gSys.blankHeld, 0u, __ATOMIC_ACQ_REL) != 0u && message == kIOMessageSystemWillNotSleep)
+            opd2515_fb_notify_blank_suppressed();
+    }
+    return kIOReturnSuccess;
+}
+
+static void sysAnnouncedListen(void *, wait_result_t) {
+    IONotifier *n = nullptr;
+    for (uint32_t i = 0; i < 600u && !n; ++i) {
+        if (IOService::getPMRootDomain()) n = registerSleepWakeInterest(sysAnnounced, nullptr, nullptr);
+        if (!n) IOSleep(200);
+    }
+    if (!n) sm8845_usbcon_printf("\r\n[pm] no sleep announcement: a sleep chosen with the screen on may be called off\r\n");
+    thread_terminate(current_thread());
+}
+
+// macOS is on its way to sleep: nothing but a person may tell it now that somebody is there.
+extern "C" bool opd2515_sys_sleep_on_its_way(void) {
+    return opd2515_lpm::sleepOnItsWay(sysSinceAnnouncedMs());
+}
+
+// The display driver keeps the picture against a blank: may it wake the display for that?
+extern "C" bool opd2515_sys_blank_wakes_screen(bool wanted) {
+    const uint64_t ms = sysSinceAnnouncedMs();
+    const bool wakes = opd2515_lpm::blankWakesScreen(wanted, opd2515_buttons_is_screen_off() != 0, ms);
+    if (!wakes && wanted && opd2515_lpm::sleepOnItsWay(ms)) __atomic_store_n(&gSys.blankHeld, 1u, __ATOMIC_RELEASE);
+    return wakes;
+}
 
 static IOReturn sysCapability(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t size) {
     if (type != kIOMessageSystemCapabilityChange || !arg || size < sizeof(IOPMSystemCapabilityChangeParameters)) {
@@ -3633,6 +3680,10 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedGpuDeciC = kTsensInvalidDeciC;
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
+    {
+        thread_t th = nullptr;
+        if (kernel_thread_start(sysAnnouncedListen, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    }
 
     uint32_t s7 = 0u, rel = 0u;
     (void)PE_parse_boot_argn("opd-stage7", &s7, sizeof(s7));

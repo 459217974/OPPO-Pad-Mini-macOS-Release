@@ -328,6 +328,15 @@ inline bool idleBlankTurnsOff(uint32_t mode, bool screenOff, bool noGraphics, ui
     return sinceInputMs >= kIdleOffQuietMs && sinceOnMs >= kIdleOffQuietMs;
 }
 
+// macOS tells its programs that it is going to sleep (kIOMessageSystemWillSleep) long before the drivers go down, and
+// WindowServer blanks a lit screen some 80 ms later. In that time a wake of the display for the blank (`fb autowake`)
+// or the touch driver's report that somebody is there (`kbd keepalive`, every 45 s) makes macOS call the sleep off, so
+// both wait from the announcement until the sleep has come or been called off. sinceMs: how long ago the announcement
+// was, ~0 = none. One that has led to neither after kOnItsWayMs no longer counts.
+constexpr uint64_t kOnItsWayMs = 60000u;
+constexpr bool sleepOnItsWay(uint64_t sinceMs) { return sinceMs < kOnItsWayMs; }
+constexpr bool blankWakesScreen(bool wanted, bool screenOff, uint64_t sinceMs) { return wanted && !screenOff && !sleepOnItsWay(sinceMs); }
+
 // "Turn display off" (hot corner, pmset displaysleepnow) also blanks right after input. Two parts of macOS say so, and
 // neither does when the picture switches between the login window and the desktop:
 //   - WindowServer asks the built-in display for power state 0, within a few milliseconds of the blank.

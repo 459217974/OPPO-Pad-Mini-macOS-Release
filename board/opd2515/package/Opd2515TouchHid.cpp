@@ -54,6 +54,7 @@ extern void opd2515_dpu_refresh_activity(void);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
 volatile uint64_t opd2515_ui_hid_abs        = 0;
 uint32_t opd2515_idle_sleep_get_mode(void);
+bool opd2515_sys_sleep_on_its_way(void);
 volatile uint64_t opd2515_last_hid_inject_us = 0;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -1145,7 +1146,7 @@ void kbdWorkerThread(void *, wait_result_t) {
             checkKbdStuckKeyWatchdog(__atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE));
             const uint32_t kaSec = opd2515_idle_sleep_get_mode() != 0u ? 0u
                                  : __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
-            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
+            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE) && !opd2515_sys_sleep_on_its_way()) {
                 uint64_t now = mach_absolute_time(), dtNs = 0;
                 if (now > lastKeepaliveAbs) {
                     absolutetime_to_nanoseconds(now - lastKeepaliveAbs, &dtNs);

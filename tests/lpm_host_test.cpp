@@ -87,6 +87,22 @@ template <typename Change> static BlankDecision decide(uint64_t lateMs, Change c
     return blankDecide(in);
 }
 
+// Sleep from the Apple menu with the screen on: WindowServer blanks it 74 to 83 ms after macOS announced the sleep, and
+// the touch driver's 45 s report of activity came 1376 ms after it in the log of upstream PR #166; macOS waits up to
+// 30 s for its programs. Either one in that time called the sleep off.
+static void testSleepOnItsWay() {
+    for (uint64_t ms : {0ull, 46ull, 83ull, 1376ull, 30000ull, 59999ull}) {
+        CHECK(sleepOnItsWay(ms));
+        CHECK(!blankWakesScreen(true, false, ms));
+    }
+    CHECK(!sleepOnItsWay(~0ull));
+    CHECK(!sleepOnItsWay(60000u));                  // an announcement that nothing came of
+    CHECK(blankWakesScreen(true, false, ~0ull));     // the display timeout: woken as before
+    CHECK(blankWakesScreen(true, false, 60000u));
+    CHECK(!blankWakesScreen(true, true, ~0ull));     // off by the power key
+    CHECK(!blankWakesScreen(false, false, ~0ull));   // `fb autowake 0`
+}
+
 static bool is(BlankDecision d, BlankAction action, BlankWhy why) { return d.action == action && d.why == why; }
 
 static void testBlank() {
@@ -755,6 +771,7 @@ int main() {
     testGrid();
     testFreeze();
     testBlank();
+    testSleepOnItsWay();
     testMacSignals();
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
@@ -763,6 +780,6 @@ int main() {
     testRailSets();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (16/16 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (17/17 suites)\n");
     return 0;
 }
