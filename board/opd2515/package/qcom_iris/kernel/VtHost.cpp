@@ -2270,8 +2270,11 @@ void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
+    // DPBRequirements, AttachDPB or SetDPB mark VCPRealtimeEncoder's inner session (EnableLowLatencyRateControl): only it
+    // reads a DecodedPictureBuffer attachment.
+    const bool dpbSession = f.attachDpb || s->encDpbEnabled;
     uint32_t dpbEntries = 0;
-    if (data) {
+    if (data && dpbSession) {
         IOLockLock(s->lock);
         const vtwire::DpbState *incoming = s->encHasPendingSetDpb ? &s->encPendingSetDpb : nullptr;
         vtwire::advanceDpb(s->encDpb, incoming, key, f.nonRefFrame,
@@ -2332,7 +2335,7 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const uint32_t attachments = a.begin(cc("dict"));
         if (!key) dictionaryLeaf(a, "NotSync", cc("bulv"), 'b', nullptr, 1);
         dictionaryLeaf(a, "DependsOnOthers", cc("bulv"), 'b', nullptr, key ? 0 : 1);
-        appendDpbAttachment(a, s->encDpb, s->width, s->height);
+        if (dpbSession) appendDpbAttachment(a, s->encDpb, s->width, s->height);
         a.end(attachments);
         a.end(array);
         a.end(sary);
@@ -2436,6 +2439,10 @@ void applyEncoderProfileLevel(Session *s) {
     if (!hevc && s->encEntropyMode >= 0) (void)setEncControl(s, CidH264Entropy, uint32_t(s->encEntropyMode));
 }
 
+// The GOP the device opens with (IrisSession.c, QcomIrisCapGopSize): what a session with no key frame interval of its own
+// runs at, also after AllowTemporalCompression comes back on from all-intra.
+constexpr uint32_t DeviceDefaultGop = 2 * 30 - 1;
+
 void applyEncoderGop(Session *s) {
     if (!s || !s->open) return;
     if (!s->encAllowTemporal) {
@@ -2449,10 +2456,8 @@ void applyEncoderGop(Session *s) {
         const uint32_t durFrames = fromDur ? (fromDur > 0x7fffffffu ? 0x7fffffffu : uint32_t(fromDur)) : 1u;
         if (!interval || durFrames < interval) interval = durFrames;
     }
-    if (interval) {
-        const uint32_t gop = interval > 1 ? interval - 1 : 0;
-        (void)setEncControl(s, CidGopSize, gop);
-    }
+    const uint32_t gop = !interval ? DeviceDefaultGop : interval > 1 ? interval - 1 : 0;
+    (void)setEncControl(s, CidGopSize, gop);
 }
 
 // The pictures a second the firmware shares the bit rate out over: told too few, it gives every picture too many bits. Before the
@@ -2768,7 +2773,9 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
             s->describedToGuest = describeToGuest(s, f->colour);
             s->describedColour = f->colour;
         }
-        if (avccSize > 0u) avccSize = vtwire::appendFillerNal(avcc, avccSize, avccCap, hevc);
+        // VCPRealtimeEncoder extends the coded frame in place; the filler NAL is the room it writes into. Other sessions get
+        // the frame as coded.
+        if (avccSize > 0u && (f->attachDpb || s->encDpbEnabled)) avccSize = vtwire::appendFillerNal(avcc, avccSize, avccCap, hevc);
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
     }
@@ -3138,9 +3145,10 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
                     bool b = false;
                     if (bp.readBool(valIdx, b) && b) nonRefFrame = true;
                 } else if (!strcmp(key, "SetDPB")) {
+                    // parseDpbDict writes the pending state as it goes: one it refuses leaves nothing pending.
                     IOLockLock(s->lock);
-                    if (vtwire::parseDpbDict(bp, valIdx, s->encPendingSetDpb)) {
-                        s->encHasPendingSetDpb = true;
+                    s->encHasPendingSetDpb = vtwire::parseDpbDict(bp, valIdx, s->encPendingSetDpb);
+                    if (s->encHasPendingSetDpb) {
                         s->encDpbEnabled = true;
                         hasSetDpb = true;
                     }
