@@ -1854,8 +1854,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.isCapsLockOn = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
 
         // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
-        let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
-        applyContextKind(OPDKeyboardFocusPolicy.layoutKind(rawCtx, secure: secureHolder))
+        applyContextKind(perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal)
 
         // Update orientation flag before computing frame
         let scr = opdBuiltinNSScreen()
@@ -1990,9 +1989,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyboardViewDidHideVariants()
         keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
-        if !secureHolder.isSystemPrompt {
-            applyContextKind(.normal)
-        }
+        applyContextKind(.normal)
         bridge?.clearDirectTouchRect()
         statusDidChange()
 
@@ -2063,23 +2060,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     var currentPanelFrame: NSRect { panel.frame }
 
-    /// The holder of Secure Event Input as the focus decisions see it (a stale hold of loginwindow counts as none).
-    private var secureHolder: OPDSecureInputHolder {
-        focusMonitor?.secureHolder() ?? OPDFocusMonitor.currentSecureHolder()
-    }
-
     /// The docked or floating frame, lifted above the field of a system prompt, whose window cannot make room itself.
-    /// Without the field's frame the keyboard keeps clear of the password area at the bottom middle of the screen while
-    /// loginwindow holds the keys (OPDFocusPlacement.promptArea); the field of an app seen before the prompt took the
-    /// keys says nothing about where the prompt is.
+    /// Without the field's frame the keyboard keeps clear of the password area at the bottom middle of the screen when
+    /// the field belongs to loginwindow (OPDFocusPlacement.promptArea).
     private func computeTargetFrame() -> NSRect {
         let frame = computeDesktopFrame()
         guard let screen = opdBuiltinNSScreen() else { return frame }
-        let isFieldOfPrompt = focusMonitor?.lastFocusIsSystemPrompt == true
         return OPDFocusPlacement.target(
             frame,
-            promptField: isFieldOfPrompt ? focusMonitor?.lastFocusedFrameInScreen : nil,
-            holder: secureHolder,
+            field: focusMonitor?.lastFocusedFrameInScreen,
+            owner: focusMonitor?.lastFocusOwner,
             in: screen.frame)
     }
 
@@ -2337,8 +2327,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     // MARK: - Context Sync
 
-    /// `kind` is final: OPDFocusMonitor and show() pick the password layout only for a secure text field or a
-    /// password prompt of macOS (OPDKeyboardFocusPolicy.layoutKind).
+    /// `kind` is final: OPDFocusMonitor gives the password layout to a focused AXSecureTextField only, or, without
+    /// Accessibility, while a password prompt of macOS holds Secure Event Input.
     private func applyContextKind(_ kind: OPDInputContextKind) {
         keyView.inputContextKind = kind
         topBarView.contextKind = kind

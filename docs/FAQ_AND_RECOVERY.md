@@ -78,7 +78,7 @@
 
 ### Q4.1：使用系统锁屏时没有弹出虚拟键盘怎么办？
 - 键盘和桌面上一样跟着输入焦点走：点一下屏幕让锁屏显示密码框，密码框拿到焦点后键盘弹出。五指轻点屏幕随时可以显示或收起键盘。连接了实体键盘，并且开启了「外接物理键盘时自动静默」时，虚拟键盘不会自动弹出。
-- 仍未弹出时，通过 USB-C 串口执行 `kbd type <登录密码>` 和 `kbd enter` 解锁，再查看 `/tmp/opd-touch-ui.log`（安装了 `OPDKeyboard` 时为 `/tmp/opd-keyboard-501.log`）：`[kbd-perf] show trigger=` 是每次弹出的记录，带 `role=` 的来自辅助功能焦点，`role=SecureEventInput` 来自 Secure Event Input；出现 `[kbd-space]` 表示系统拒绝把键盘窗口放到锁屏上方。
+- 仍未弹出时，通过 USB-C 串口执行 `kbd type <登录密码>` 和 `kbd enter` 解锁，再查看 `/tmp/opd-touch-ui.log`（安装了 `OPDKeyboard` 时为 `/tmp/opd-keyboard-501.log`）：`[kbd-focus] decide` 是每次判定的记录，`sw=` 后面是系统范围焦点元素的进程、role/subrole 和尺寸，`holder=` 是 Secure Event Input 的持有者；`[kbd-perf] show trigger=` 是每次弹出的记录，`role=SecureEventInput` 表示没有辅助功能权限，按 Secure Event Input 的持有者弹出；出现 `[kbd-space]` 表示系统拒绝把键盘窗口放到锁屏上方。
 
 ### Q4.2：怎样修改登录密码？
 1. 在「系统设置 → 用户与群组」修改密码。
