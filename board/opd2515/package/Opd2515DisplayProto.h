@@ -121,6 +121,25 @@ inline const FpsModeSpec *findModeByTimingId(uint32_t timingId) {
     return nullptr;
 }
 
+// ProMotion. DisplayAttributes carry the variable range below; for each size QuartzCore adds a variable-rate mode next to the
+// timing with the highest rate above kVariableMinHz and at most kVariableMaxHz. That mode sends this timing's ID, so the timing
+// stands for ProMotion: automatic refresh moves the panel between 60 Hz and 120 Hz. The other timings keep the panel at their rate.
+constexpr uint32_t kVariableMinHz    = 60u;
+constexpr uint32_t kVariableMaxHz    = 120u;
+constexpr uint32_t kTimingIdVariable = kTimingId120Hz;
+
+inline bool isVariableTiming(uint32_t timingId) { return timingId == kTimingIdVariable; }
+
+// The timing QuartzCore picks for the variable-rate mode: the highest rate in (kVariableMinHz, kVariableMaxHz].
+inline const FpsModeSpec *variableSourceMode() {
+    const FpsModeSpec *best = nullptr;
+    for (uint32_t i = 0; i < kNumFpsModes; ++i) {
+        const FpsModeSpec &m = kFpsModes[i];
+        if (m.hz > kVariableMinHz && m.hz <= kVariableMaxHz && (!best || m.hz > best->hz)) best = &m;
+    }
+    return best;
+}
+
 // ============================================================================
 // 3. DSI 6G v2.10 DMA Packet Builder (BOE XN254 v2 Refresh-Switch Sequence)
 // ============================================================================

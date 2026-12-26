@@ -40,13 +40,15 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 ```bash
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
+                                               # variable=1：「系统设置 → 显示器 → 刷新率」选的是 ProMotion，静止时降到 60 Hz；0：选的是固定刷新率，面板锁在该档
                                                # merged/split：一次触发发完全部命令 / 逐条发送的次数；merge=0：合并发送失败过，改为逐条
                                                # overrun：命令发完前下一帧已开始；late_seen：发现得晚，无法判断先后
                                                # verify_fail=0、merge_fail=0 只说明选帧率的第 1 条命令（0x2F）生效，其余 8 条用 fps_check 核对
 sudo sysctl -w kern.opd2515.fps_check=1        # 亮屏时运行，约半秒：60/144 Hz 各切两次，读回面板寄存器，比较合并发送与逐条发送，最后回到当前档
 sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不一致，已改为逐条发送；unreadable：读不到或读值不随档位变，不能下结论
                                                # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
-sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭；1 静止约 1 秒降到 60 Hz，默认）
+sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭；1 选了 ProMotion 时静止约 1 秒降到 60 Hz，默认）；重启后回到 1
+                                               # 启动参数 dpu-vrr=0：系统设置里不出现 ProMotion，只有 60/90/120/144 Hz 固定档
 sudo sysctl -w kern.opd2515.dpu_fault_keep=1   # 屏幕读内存出错（SMMU fault）时只丢那一帧，继续直接显示（默认）；0：出错一次就改为 CPU 复制，直到重启
                                                # 2 秒内超过 8 次：改为 CPU 复制 5 秒再试；连续试 3 次仍这样就复制到重启。重新写 1 会清零
                                                # 外接屏单独计数，规则相同，重新插拔也会清零

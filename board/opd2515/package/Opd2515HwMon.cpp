@@ -1645,7 +1645,7 @@ static void registerSysctls() {
     regChild(&gOidPlugTemp,    "plug_temp",    kRoString, sysctlPlugTemp,    "A", "Temperature of the USB socket's contacts, the USB board's and the battery's connector; nothing acts on it");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
-    regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "Panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");
+    regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "With ProMotion selected in System Settings, panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");
     regChild(&gOidAutoRefreshIdleMs, "auto_refresh_idle_ms", kRwIntRoot, sysctlAutoRefreshIdleMs, "I", "Time without input or moving picture before 60 Hz (500..10000)");
     regChild(&gOidAutoRefreshStatus, "auto_refresh_status", kRoString, sysctlAutoRefreshStatus, "A", "Automatic refresh rate: current rates, switch and failure counts, timings");
     regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");

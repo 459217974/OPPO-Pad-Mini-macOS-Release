@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Automatic panel rate: 60 Hz while the picture is still, the rate chosen in System Settings otherwise.
+// Automatic panel rate for ProMotion, chosen in System Settings > Displays > Refresh Rate: 60 Hz while the picture is still,
+// 120 Hz otherwise. A fixed rate chosen there keeps the panel at that rate.
 // Decisions only, shared by the kernel (Opd2515DpuProbe.cpp) and tests/display_host_test.cpp. All times are nanoseconds.
 //
-// macOS keeps the mode the user chose: vsync notifications and IOMFBDisplayRefresh do not follow the panel, so no display
-// reconfiguration happens. The panel's tearing-effect pulse alone starts the scan of a frame, and a swap is reported complete when its
-// flush clears, at either rate.
+// The display mode stays as macOS set it: vsync notifications do not follow the panel, so no display reconfiguration happens.
+// The panel's tearing-effect pulse alone starts the scan of a frame, and a swap is reported complete when its flush clears, at
+// either rate.
 #pragma once
 #include <stdint.h>
 
@@ -56,7 +57,7 @@ struct FrameCadence {
 };
 
 struct Policy {
-    uint32_t mode = kModeOn;   // kern.opd2515.auto_refresh, on from boot
+    uint32_t mode = kModeOn;   // kern.opd2515.auto_refresh, on from boot; acts only while ProMotion is selected
     uint64_t idleNs = kIdleMsDefault * kMs;
     uint32_t failures = 0;     // consecutive, cleared by a confirmed switch
     bool     halted = false;   // no further drops until the setting is written again
@@ -72,6 +73,7 @@ struct Inputs {
     uint32_t selectedHz;
     uint32_t panelHz;
     bool     screenOff;
+    bool     variable; // the macOS display mode is ProMotion
 };
 
 enum class Action : uint8_t { None, Drop, Raise };
@@ -90,13 +92,13 @@ inline bool within(uint64_t eventNs, uint64_t nowNs, uint64_t spanNs) {
 inline Decision decide(const Policy &p, const Inputs &in) {
     const uint64_t active = latest(in.inputNs, in.framesNs);
     if (in.panelHz != in.selectedHz) {
-        const bool stay = p.mode == kModeOn && !p.halted && in.panelHz == kLowHz && in.selectedHz > kLowHz &&
+        const bool stay = p.mode == kModeOn && in.variable && !p.halted && in.panelHz == kLowHz && in.selectedHz > kLowHz &&
                           !within(active, in.nowNs, p.idleNs);
         if (stay) return {Action::None, 0u};
         if (in.nowNs < p.raiseNotBeforeNs) return {Action::None, p.raiseNotBeforeNs};
         return {Action::Raise, 0u};
     }
-    if (p.mode == kModeOff || p.halted || in.selectedHz <= kLowHz) return {Action::None, 0u};
+    if (p.mode == kModeOff || !in.variable || p.halted || in.selectedHz <= kLowHz) return {Action::None, 0u};
     if (in.screenOff) return {Action::None, in.nowNs + p.idleNs}; // no event reports the end of a screen transition
     const uint64_t still = latest(active, in.holdNs);
     const uint64_t due = latest(still ? still + p.idleNs : 0u, p.dropNotBeforeNs);

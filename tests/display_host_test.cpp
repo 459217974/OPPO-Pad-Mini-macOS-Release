@@ -23,6 +23,11 @@ static void test_fps_modes_and_batches() {
     assert(findModeByTimingId(1002u)->hz == 90u);
     assert(findModeByTimingId(1003u)->hz == 60u);
     assert(findModeByTimingId(999u) == nullptr);
+    // ProMotion: QuartzCore pairs the variable-rate mode with exactly the 120 Hz timing, so its ID means ProMotion.
+    assert(variableSourceMode() && variableSourceMode()->timingId == kTimingIdVariable && variableSourceMode()->hz == kVariableMaxHz);
+    assert(isVariableTiming(kTimingId120Hz) && !isVariableTiming(kTimingId144Hz) && !isVariableTiming(kTimingId90Hz) &&
+           !isVariableTiming(kTimingId60Hz));
+    assert(findModeByHz(kVariableMinHz) && findModeByHz(kVariableMinHz)->hz == kVariableMinHz);
 
     // 144 Hz batch exact live.dts verification
     DsiCmdBatch b144 = {};
@@ -628,6 +633,7 @@ static rr::Inputs refreshAt(uint64_t ms, uint64_t inputMs, uint64_t framesMs, ui
     in.framesNs = framesMs * rr::kMs;
     in.selectedHz = selected;
     in.panelHz = panel;
+    in.variable = true;
     return in;
 }
 
@@ -682,6 +688,17 @@ static void testRefreshDecisions() {
     p.halted = false;
     // A panel at a rate that is neither the low nor the selected one is corrected.
     assert(rr::decide(p, refreshAt(9000, 1, 1, 144, 120)).action == rr::Action::Raise);
+
+    // A fixed rate chosen in System Settings: no drop and no timer; a panel still low from ProMotion comes back at once.
+    in = refreshAt(9000, 1, 1, 120, 120);
+    in.variable = false;
+    d = rr::decide(p, in);
+    assert(d.action == rr::Action::None && d.wakeNs == 0u);
+    in.panelHz = 60u;
+    assert(rr::decide(p, in).action == rr::Action::Raise);
+    in = refreshAt(9000, 1, 1, 90, 60);
+    in.variable = false;
+    assert(rr::decide(p, in).action == rr::Action::Raise);
 }
 
 static void testRefreshFailures() {

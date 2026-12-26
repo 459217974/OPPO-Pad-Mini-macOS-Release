@@ -73,6 +73,7 @@ bool     opd2515_dpu_panel_mask_get(void);
 int      opd2515_dpu_panel_mask_set(bool on);
 void     opd2515_dpu_panel_mask_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_set_fps(uint32_t hz);
+void     opd2515_dpu_set_variable(bool on);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
 uint32_t opd2515_dpu_fps_epoch(void);
@@ -340,6 +341,7 @@ static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gBlWakeSent = 0u;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
+static volatile uint32_t gFpsVariable = 0u;   // the macOS display mode is ProMotion: automatic refresh may lower the panel
 static volatile uint32_t gFpsCur    = 120u;   // what the panel runs at; lower than selected only through automatic refresh
 static volatile uint32_t gFpsEpoch  = 0u;     // counts command batches: the phase of the frame pulse changes with each
 static volatile uint32_t gUlpsEnable = 1u;
@@ -1006,6 +1008,7 @@ opd2515_refresh::Inputs refreshInputs() {
     in.holdNs     = __atomic_load_n(&gRefreshHoldNs, __ATOMIC_ACQUIRE);
     in.selectedHz = __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE);
     in.panelHz    = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    in.variable   = __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE) != 0u;
     in.screenOff  = opd2515_buttons_is_screen_off() != 0 || !gDir.live; // without direct scanout the frame counter is not mapped
     in.nowNs      = nowNs();
     return in;
@@ -2412,6 +2415,19 @@ bool opd2515_dpu_set_fps(uint32_t hz) {
     return runDsiFpsSwitch(hz, false);
 }
 
+// Whether the macOS display mode is ProMotion. Off brings a lowered panel back to the selected rate.
+void opd2515_dpu_set_variable(bool on) {
+    const uint32_t v = on ? 1u : 0u;
+    if (__atomic_exchange_n(&gFpsVariable, v, __ATOMIC_ACQ_REL) == v) return;
+    if (gDsiLock) {
+        IOLockLock(gDsiLock);
+        gRefresh.dropNotBeforeNs = 0u;
+        IOLockUnlock(gDsiLock);
+    }
+    sm8845_usbcon_printf("[dpu] refresh: %s\r\n", on ? "ProMotion" : "fixed");
+    kickRefresh();
+}
+
 // The rate of the macOS display mode. The panel can be below it, see opd2515_dpu_get_panel_fps().
 uint32_t opd2515_dpu_get_fps(void) {
     uint32_t hz = __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE);
@@ -2476,9 +2492,10 @@ __attribute__((noinline))
 void opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap) {
     static const char *const kGapNames[] = { "edge", "never_busy", "always_busy", "missed" };
     const RefreshStats &st = gRefreshStats;
-    int n = snprintf(buf, cap, "mode=%u halted=%u selected=%u panel=%u drops=%u raises=%u drop_fail=%u raise_fail=%u "
+    int n = snprintf(buf, cap, "mode=%u variable=%u halted=%u selected=%u panel=%u drops=%u raises=%u drop_fail=%u raise_fail=%u "
                      "verify_fail=%u dma_fail=%u",
-                     gRefresh.mode, gRefresh.halted ? 1u : 0u, opd2515_dpu_get_fps(), opd2515_dpu_get_panel_fps(),
+                     gRefresh.mode, __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE), gRefresh.halted ? 1u : 0u,
+                     opd2515_dpu_get_fps(), opd2515_dpu_get_panel_fps(),
                      st.drops, st.raises, st.dropFails, st.raiseFails, st.verifyFails, st.dmaFails);
     if (n < 0 || static_cast<uint32_t>(n) >= cap) return;
     const int m = snprintf(buf + n, cap - static_cast<uint32_t>(n),
