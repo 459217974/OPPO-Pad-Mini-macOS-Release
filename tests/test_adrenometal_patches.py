@@ -68,11 +68,14 @@ class TestPatchFiles(unittest.TestCase):
 
     @unittest.skipUnless((ADRENOMETAL / ".git").exists() and shutil.which("git"), "work/UniXNU not checked out")
     def test_patches_apply_to_the_local_checkout(self) -> None:
-        for patch in self.mod.patches():
-            forward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--check", str(patch)], capture_output=True)
-            backward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--reverse", "--check", str(patch)],
-                                      capture_output=True)
-            self.assertTrue(forward.returncode == 0 or backward.returncode == 0, f"{patch.name} neither applies nor is applied")
+        # The series is checked as a whole, in order: a later patch may change lines an earlier one added
+        series = [str(p) for p in self.mod.patches()]
+        forward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--check", *series], capture_output=True)
+        backward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--reverse", "--check", *reversed(series)],
+                                  capture_output=True)
+        self.assertTrue(forward.returncode == 0 or backward.returncode == 0,
+                        "the patch series neither applies nor is applied:\n"
+                        + forward.stderr.decode(errors="replace") + backward.stderr.decode(errors="replace"))
 
 
 @unittest.skipUnless(shutil.which("git"), "git missing")
