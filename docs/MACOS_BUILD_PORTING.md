@@ -64,6 +64,14 @@ hdiutil detach out/relocate/os && hdiutil detach out/relocate/systemos
 
 有 7 条的字节也随地址改变，不能只换偏移：`appstoreagent`、菜单栏高度的 `246c624`、光标限制的 `24c0704`、`24c0724`、`24c0744`、`24c0754`，以及 `.17` 的 `162dcac`。
 
+### 26C91（27.3.1）的结果
+
+41 条全部有结果：37 条完全匹配，4 条的位置经反汇编对照后确认（`447874`、`44802c`、`cf2ec`、`.17` 的 `162dcac`），写在 `text-fixup-places.toml`。新值在 `board.toml` 的 `[os_overrides."macos-27.3.1-26C91".payload]`，顺序与 `[payload]` 相同；在 `[payload]` 增删条目时，这里要同时改。QuartzCore 显示缩放的 `5af8268` 在 26C91 中是 `5ba0b40`。没有在平板上测试。
+
+`MenuBarAgent`、`rapportd`、`sharingd`、`appstoreagent` 与 26C62 逐字节相同；共享缓存与 26C62 不同，偏移不能共用。
+
+账户凭据和锁屏延迟依靠的两处系统代码在 26C5035r 与 26C91 中相同（比较时不计地址和 12 位立即数）：内核集合里的 `AppleCredentialManager`，以及共享缓存里的 `MobileKeyBag`。`apfs`、`AppleMobileFileIntegrity`、`SkyLight`、`QuartzCore`、`VideoToolbox`、`loginwindow` 都有改动，相关功能要在平板上重新检查。
+
 ## 二、检查内核符号
 
 ```bash
@@ -84,7 +92,9 @@ python3 scripts/check_kext_symbols.py \
 - 启动参数 `no-lc=1` 让这个函数在开头直接返回，新增的三个字段不会被读取。这时补丁的作用只是提供链接所需的符号。
 - 去掉 `no-lc=1` 后，AMFI 会读取这三个字段，需要在平板上重新验证系统服务能否启动。
 
-当前版本的内核不需要这个补丁。新建目标版本的 OS 配置时，把它加在 `darwin26-kpi.patch` 之后。
+26C91 缺的也是这 3 个函数，`profiles/os/macos-27.3.1-26C91` 已包含这个补丁。
+
+`26C5035r` 的内核不需要这个补丁。新建目标版本的 OS 配置时，把它加在 `darwin26-kpi.patch` 之后。
 
 ## 三、其他与版本绑定的内容
 
@@ -94,3 +104,54 @@ python3 scripts/os_build_pins.py --check   # 有未登记的使用，或重复�
 ```
 
 Gate C 会运行 `--check`。在新文件里使用版本号时，要在脚本的 `FILES` 中登记处理方式；只在注释里提到版本号不用登记。
+
+## 四、重新生成驱动接口描述
+
+`board/opd2515/scripts/*-<版本>.json` 和 UniXNU 的两张表记录苹果内核缓存里的地址、虚函数表和结构。脚本用当前版本的描述，在目标版本的 `mac17j` 内核缓存里找到同一个类并写出新描述：
+
+```bash
+python3 scripts/generate_driver_abi.py \
+  --source-build 26C5035r --source work/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed \
+  --target-build <目标版本> --target <目标版本的 kernelcache.release.mac17j> \
+  --out-dir board/opd2515/scripts --unixnu work/UniXNU --unixnu-out out/relocate/unixnu
+```
+
+虚函数的数量、签名标记或基类函数的内容不同时会报出来，要先对照再采用。源版本和目标版本都填当前版本时，输出与仓库里的文件逐字节相同。
+
+## 五、编译 26C91
+
+默认编译 `26C5035r`。环境变量 `OPD_OS_BUILD=26C91` 让下列脚本改用 27.3.1 的配置、固定值和输出目录 `out/opd2515/macos-27.3.1-26C91/`：`setup_build.sh`、`build_shngroot.py`、`prepare_runtime_inputs.py`、`build_and_audit.sh`、`deploy_esp_kernel.sh`、`kernel_text_room.py`、`preflight_audit.py`。
+
+UniXNU 里的 27.3.1 配置由 `board/opd2515/os-profiles/macos-27.3.1-26C91/` 的两个补丁提供，`setup_build.sh` 会套用。仓库没有记录 27.3.1 安装包的下载地址，要用本地文件。
+
+```bash
+export OPD_OS_BUILD=26C91 UNIXNU_IPSW=<UniversalMac_27.3.1_26C91_Restore.ipsw>
+bash scripts/setup_build.sh
+python3 scripts/build_shngroot.py --ipsw "$UNIXNU_IPSW" --out ./shngroot-opd2515-26C91.img
+python3 scripts/prepare_runtime_inputs.py switch-os --ipsw "$UNIXNU_IPSW" \
+  --from-runtime work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime
+bash scripts/build_and_audit.sh --build-only
+```
+
+`switch-os` 生成含 27.3.1 三个 TrustCache 和自己的签名模块的信任包，并把 `unixnu.local.toml` 的三个路径指到这个版本。切回来执行 `OPD_OS_BUILD=26C5035r python3 scripts/prepare_runtime_inputs.py switch-os`。路径与所选版本不一致时，`build_and_audit.sh` 会停止。
+
+系统盘、内核、`.vroot`、信任包必须是同一个版本：内核只接受与 `.vroot` 相符的系统盘，`p16 unixnu` 上只能放一份系统盘。
+
+平板上的 OPDUpdater 和 `ota_local_build.py` 只支持 `26C5035r`，换成 27.3.1 后不要用它们更新内核。
+
+## 六、装到平板
+
+换 macOS 版本要同时换系统盘和内核，与同一版本内更新内核不同：
+
+- 写入 27.3.1 系统盘后，Stable 里的 26C5035r 内核不能启动，也不能用来自动退回。`first-boot` 把 `fallback` 设为 `macos-next`，避免切换到它。
+- 反过来，只写回 26C5035r 系统盘，Next 里的 27.3.1 内核也不能启动。
+- 27.3.1 启动过以后，数据卷可能已经被新系统改动，旧系统能否继续使用没有验证。
+
+所以升级前要备份启动分区和数据区，回退时启动分区、系统盘、数据区三样必须全部恢复，再启动 macOS。步骤和命令见 [UPGRADE_GUIDE.md 第八节](UPGRADE_GUIDE.md#八换-macos-版本的升级)，用到两个脚本：
+
+| 脚本 | 作用 |
+| :--- | :--- |
+| `scripts/android_partition.py` | 在原厂 Android 下备份、还原数据区，读写系统盘和启动分区；写系统盘前完整校验映像并显示版本，两端比较 SHA-256，写入后清缓存再回读 |
+| `scripts/prepare_esp_upgrade.py --os-change` | 生成 `unixnu.toml`：`first-boot` 默认启动 Next 并把首次启动时限放宽到 600 秒，`finish` 把新内核放进两个启动项 |
+
+26C91 没有在平板上启动过。

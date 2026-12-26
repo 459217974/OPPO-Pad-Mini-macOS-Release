@@ -6,14 +6,16 @@
   python3 scripts/os_build_pins.py --check    exit 1 when a code use of the build is not in the list below, or when two
                                               copies of a pinned value differ
 
-The build is the one board.toml's os_profile names. Lines that only mention it in a comment are evidence for an offset or
+The build is the one board.toml's os_profile names. --check also covers the builds of its [os_overrides] tables. Lines that only mention it in a comment are evidence for an offset or
 a layout; they are counted per file, because the statement has to be verified again for a new build.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -46,6 +48,7 @@ FILES: dict[str, tuple[str, ...]] = {
     "board/opd2515/scripts/net-ether-{build}.json": (ABI,),
     "board/opd2515/scripts/software-aes-{build}.json": (ABI,),
     "board/opd2515/scripts/usb-xhci-{build}.json": (ABI,),
+    "board/opd2515/os-profiles/macos-27.3.1-26C91/unixnu.patch": (NAME, VALUE, ABI),
     "scripts/build_and_audit.sh": (NAME,),
     "scripts/build_shngroot.py": (VALUE, NAME),
     "scripts/deploy_esp_kernel.sh": (NAME,),
@@ -62,6 +65,13 @@ FILES: dict[str, tuple[str, ...]] = {
     "tests/wifi_host_test.cpp": (TEST,),
     "tools/tablet/OPDUpdater/OPDUpdaterCore.swift": (VALUE,),
     "tools/tablet/aks-fv-check.sh": (RULE,),
+    "tools/upgrade_26c91_unattended.sh": (NAME,),
+}
+
+# Files that belong to a build of [os_overrides] only.
+EXTRA_FILES: dict[str, tuple[str, ...]] = {
+    "board/opd2515/os-profiles/macos-27.3.1-26C91/xnuprelink.patch": (ABI,),
+    "tests/test_os_build_tools.py": (TEST,),
 }
 
 # Build-specific parts of the UniXNU checkout, which is a separate repository.
@@ -71,7 +81,7 @@ UNIXNU = (
      "add patches/xnu-12377/darwin26-launch-constraint-kpi.patch when scripts/check_kext_symbols.py lists launch_constraint_data_* as new gaps"),
     ("kits/XnuPrelink/fixtures/fileset-<build>-symbols.json", "three special pointer bindings"),
     ("scripts/data/ioaccelerator-base-abi-<build>.json", "GPU base class layout"),
-    ("scripts/build-adreno740-accelerator.py", "accepts one build only"),
+    ("scripts/build-adreno740-accelerator.py", "MACOS_BUILDS lists the accepted builds"),
 )
 
 SKIP = re.compile(r"\.md$|^docs/|^NOTICE$|\.(png|jpg|gif|icns|efi|plist)$")
@@ -89,6 +99,11 @@ def without_comments(rel: str, text: str) -> str:
 def build() -> str:
     board = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())
     return board["board"]["os_profile"].rsplit("-", 1)[-1]
+
+
+def other_builds() -> list[str]:
+    board = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())
+    return [profile.rsplit("-", 1)[-1] for profile in board.get("os_overrides", {})]
 
 
 def tracked() -> list[str]:
@@ -150,6 +165,41 @@ def disagreements(name: str) -> list[str]:
     return out
 
 
+def other_build_problems(name: str) -> list[str]:
+    """What is missing or unequal for a build of [os_overrides]."""
+    out = []
+    # The script needs modules of the UniXNU checkout, so its table is read without loading it.
+    tree = ast.parse((ROOT / "board/opd2515/scripts/build-opd2515-drivers.py").read_text())
+    drivers = next(ast.literal_eval(n.value) for n in tree.body
+                   if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "BUILDS")
+    if name not in drivers:
+        return [f"build-opd2515-drivers.py BUILDS has no {name}"]
+    for rel in (r for r in FILES if "{build}" in r):
+        path = ROOT / rel.replace("{build}", name)
+        if not path.is_file():
+            out.append(f"{path.relative_to(ROOT)} does not exist")
+            continue
+        pin = json.loads(path.read_text()).get("kernelcache_sha256")
+        if pin is not None and pin != drivers[name][0]:
+            out.append(f"{path.name} was read from another kernelcache than build-opd2515-drivers.py pins")
+    # Each script selects its pins while it is loaded.
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import build_shngroot as b, prepare_runtime_inputs as p; "
+            "print(json.dumps([{w['name']: [w[k] for k in ('volume_uuid', 'image_bytes', 'blocks', 'image_sha256', 'table_sha256')] "
+            "for w in x} for x in (b.PINNED_WINDOWS, p.PINNED_ROOT_WINDOWS)]))")
+    run = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts")], capture_output=True, text=True,
+                         env={**os.environ, "OPD_OS_BUILD": name}, stdin=subprocess.DEVNULL)
+    if run.returncode:
+        out.append(f"build_shngroot.py or prepare_runtime_inputs.py does not support {name}")
+    else:
+        a, b = json.loads(run.stdout)
+        if a != b:
+            out.append(f"the {name} windows of prepare_runtime_inputs.py differ from build_shngroot.py")
+    listed = {rel.replace("{build}", name) for rel in FILES} | set(EXTRA_FILES)
+    out += [f"{rel}:{code[0]}: uses build {name} but is not in scripts/os_build_pins.py" for rel, (code, _) in scan(name, []).items()
+            if code and rel not in listed and rel != "scripts/os_build_pins.py"]
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true")
@@ -162,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
     problems = [f"{rel}:{found[rel][0][0]}: uses build {name} but is not in scripts/os_build_pins.py FILES" for rel in unlisted]
     problems += [f"{rel}: listed in scripts/os_build_pins.py FILES but does not exist" for rel in files if not (ROOT / rel).is_file()]
     problems += disagreements(name)
+    for other in other_builds():
+        problems += other_build_problems(other)
     if not args.check:
         for kind in (FIXUP, VALUE, ABI, NAME, RULE, TEST):
             print(f"\n{kind}")

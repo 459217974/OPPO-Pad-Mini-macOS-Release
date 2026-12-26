@@ -21,3 +21,13 @@
 # moved with the data (the adrp + add three instructions later forms the same address). The entry keeps that instruction
 # as the target has it; the call that is removed is the same.
 "dyld_shared_cache_arm64e.17+162dcac" = "19f3cac"
+
+["26C5035r"."26C91"]
+# MenuBarAgent and rapportd of 26C91 are the same files as those of 26C62, so the readings above hold for them unchanged.
+"MenuBarAgent+447874" = "454890"
+"MenuBarAgent+44802c" = "455080"
+"rapportd+cf2ec" = "cfe04"
+"rapportd+cf398" = "cfeb0"
+# The 160 instructions on each side are those of 26C62, except for the low 12 bits of addresses in the data segment; the load
+# after the removed call reads its global at 0x6c0 of the page.
+"dyld_shared_cache_arm64e.17+162dcac" = "19f3cac"

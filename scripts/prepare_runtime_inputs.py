@@ -47,8 +47,13 @@ from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pin
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UNIXNU = ROOT / "work/UniXNU"
-RUNTIME_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime")
-ROOT_POLICY_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/verified-root-26C5035r")
+# The macOS build to work with. Another supported one is chosen with OPD_OS_BUILD.
+OS_BUILD = os.environ.get("OPD_OS_BUILD") or "26C5035r"
+if OS_BUILD not in ("26C5035r", "26C91"):
+    raise SystemExit(f"OPD_OS_BUILD={OS_BUILD}: supported builds are 26C5035r and 26C91")
+OS_PROFILE = {"26C5035r": "macos-27.3-26C5035r", "26C91": "macos-27.3.1-26C91"}[OS_BUILD]
+RUNTIME_REL = Path(f"out/opd2515/{OS_PROFILE}/opd2515_macos/runtime")
+ROOT_POLICY_REL = Path(f"out/opd2515/{OS_PROFILE}/opd2515_macos/tree/build/verified-root-{OS_BUILD}")
 DEFAULT_VOLUME_UUID = "5D3CFD95-EC1B-400C-9CB9-58D9ADC72197"
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
@@ -89,6 +94,40 @@ PINNED_IPSW_TRUSTCACHES = (
     ("Cryptex1,SystemOS", "28053cd170ead6c723f1d9e27ea8a0a5f94af91f19b961319751cfd8aa7b3eb3"),
     ("Cryptex1,AppOS", "1db4326f40b9e7a81d58da167bfc448a2f22479854beab0132ee18dd2e004c58"),
 )
+# macOS 27.3.1. The IPSW is read from a local file: no download address is recorded for it.
+if OS_BUILD == "26C91":
+    DEFAULT_IPSW_URL = "UniversalMac_27.3.1_26C91_Restore.ipsw"
+    PINNED_ROOT_WINDOWS = (
+        {
+            "name": "OS",
+            "volume_uuid": "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A",
+            "image_bytes": 14392754176,
+            "blocks": 3513856,
+            "image_sha256": "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02",
+            "table_sha256": "29fa0df669a063a30395ae6cb8e8dc5505251c159276c394e0e4db1f2ae6c4b8",
+        },
+        {
+            "name": "SystemOS",
+            "volume_uuid": "5D539B86-239C-47DB-AF3B-814AC7D54482",
+            "image_bytes": 2923429888,
+            "blocks": 713728,
+            "image_sha256": "fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc",
+            "table_sha256": "8655ce8153ceabd7cdc1a85b73f4666d9f70d5e13e8dda356e0dedae64ae2e84",
+        },
+        {
+            "name": "App",
+            "volume_uuid": "8954AB8F-1EC7-4520-B41C-D1739B3E5597",
+            "image_bytes": 52428800,
+            "blocks": 12800,
+            "image_sha256": "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326",
+            "table_sha256": "bbc798cbad51a084cab873bdc5006693a3b50b1b9fb897250f94a11957df6a12",
+        },
+    )
+    PINNED_IPSW_TRUSTCACHES = (
+        ("OS", "b075c7d1bd194789c2f518381d31b7f9bc627b583cacccfd5b818f818a6a784c"),
+        ("Cryptex1,SystemOS", "fde0407708abb7f3e0308362405f6c41284d34fb2cf624f130364ac8d08571cd"),
+        ("Cryptex1,AppOS", "f07dafa8f3ba8078b8f7d995b881357abeaab296ea3b07913f082aa45f59fa57"),
+    )
 GIB = 1024**3
 PAGE = 4096
 VROOT_HEADER_BYTES = 160
@@ -446,7 +485,7 @@ def validate_root_policies(policy_dir: Path) -> dict:
             or key_h.hex() != key_sha
             or gen < 1
         ):
-            raise ValueError(f"{hdr_p}: header fields do not match pinned 26C5035r {name} invariants")
+            raise ValueError(f"{hdr_p}: header fields do not match pinned {OS_BUILD} {name} invariants")
         if not _verify_vroot_signature(hdr, key):
             raise ValueError(f"{hdr_p}: invalid RSA-3072 signature for {name}")
         if (
@@ -516,7 +555,7 @@ def ensure_root_policies(unixnu_dir: Path, force: bool = False) -> dict:
         anchor_digest = hashlib.sha256(anchor).digest()
         anchor_hex = anchor_digest.hex()
 
-        staged = td_p / "verified-root-26C5035r"
+        staged = td_p / f"verified-root-{OS_BUILD}"
         for w in PINNED_ROOT_WINDOWS:
             name = w["name"]
             wdir = staged / name
@@ -771,7 +810,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     try:
         pmeta = validate_root_policies(policy_dir)
         print(
-            f"  [PASS] root_policies: verified-root-26C5035r "
+            f"  [PASS] root_policies: verified-root-{OS_BUILD} "
             f"(OS/SystemOS/App, content={pmeta['root_content_sha256'][:16]}..., key={pmeta['trusted_key_sha256'][:16]}...)"
         )
     except Exception as err:
@@ -890,7 +929,7 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
         print(f"  1. {dst_gpu.name:34s} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries, sha256={gpu_meta['sha256'][:16]}...)")
         print(f"  2. {dst_trust.name:34s} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
         print(f"  3. {dst_data.name:34s} ({data_meta['encoded_bytes']:,} B packed -> {gib or '?'} GiB, UUID={DEFAULT_VOLUME_UUID})")
-        print(f"  4. verified-root-26C5035r           (OS/SystemOS/App signed policies, key={pmeta['trusted_key_sha256'][:16]}...)")
+        print(f"  4. verified-root-{OS_BUILD}           (OS/SystemOS/App signed policies, key={pmeta['trusted_key_sha256'][:16]}...)")
         print("\nNext step: run `bash scripts/build_and_audit.sh` to compile your updated boot image!")
     return 0
 
@@ -903,7 +942,7 @@ def cmd_build_data_seed(args: argparse.Namespace) -> int:
 
     os_dmg = args.os_dmg
     if os_dmg is None:
-        default_cache = ROOT / ".shngroot-cache/26C5035r"
+        default_cache = ROOT / f".shngroot-cache/{OS_BUILD}"
         cands = sorted(default_cache.glob("*.dmg")) if default_cache.is_dir() else []
         # Prefer the ~13.5 GiB OS DMG (largest .dmg in cache dir)
         if cands:
@@ -911,8 +950,8 @@ def cmd_build_data_seed(args: argparse.Namespace) -> int:
             os_dmg = cands[0]
         else:
             raise SystemExit(
-                "ERROR: No decrypted OS DMG found under .shngroot-cache/26C5035r/.\n"
-                "  Run `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img` first,\n"
+                f"ERROR: No decrypted OS DMG found under .shngroot-cache/{OS_BUILD}/.\n"
+                f"  Run `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-{OS_BUILD}.img` first,\n"
                 "  or pass `--os-dmg /path/to/141-22233-021.dmg` explicitly."
             )
     os_dmg = os_dmg.expanduser().resolve()
@@ -1326,10 +1365,10 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         keep_changed_login_password(final_addon_tmp)
 
         # 5. Fetch Apple 26C5035r IPSW trustcaches & append owner CDHashes
-        print("==> [5/5] Fetching official Apple 26C5035r IPSW trustcaches & building owner trust bundle...")
-        tc_cache = ROOT / ".shngroot-cache/26C5035r/trustcache"
+        print(f"==> [5/5] Fetching official Apple {OS_BUILD} IPSW trustcaches & building owner trust bundle...")
+        tc_cache = ROOT / f".shngroot-cache/{OS_BUILD}/trustcache"
         tc_files = _fetch_ipsw_trustcaches(args.ipsw, tc_cache)
-        ipsw_bundle = runtime_dir / "macos-26C5035r.trustcache.bundle"
+        ipsw_bundle = runtime_dir / f"macos-{OS_BUILD}.trustcache.bundle"
         subprocess.run(
             [sys.executable, str(unixnu_dir / "scripts/bundle-ipsw-trust.py"), str(ipsw_bundle), *[str(p) for p in tc_files]],
             check=True,
@@ -1402,7 +1441,7 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
 
         print(f"SUCCESS: Built {dst_gpu.name} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries)")
         print(f"SUCCESS: Built {dst_trust.name} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
-        print(f"SUCCESS: VerifiedRoot policies ready at verified-root-26C5035r (key={pmeta['trusted_key_sha256'][:16]}...)")
+        print(f"SUCCESS: VerifiedRoot policies ready at verified-root-{OS_BUILD} (key={pmeta['trusted_key_sha256'][:16]}...)")
     return 0
 
 
@@ -1417,6 +1456,61 @@ def cmd_keep_login_password(args: argparse.Namespace) -> int:
             print(f"{addon.name}: AutoLogin keeps a login password changed on the tablet")
     except ValueError as err:
         print(f"WARNING: {err}; a login password changed on the tablet may be replaced at boot", file=sys.stderr)
+    return 0
+
+
+def _trust_modules(bundle: Path) -> list[bytes]:
+    data = bundle.read_bytes()
+    count = struct.unpack_from("<I", data)[0]
+    starts = [*struct.unpack_from(f"<{count}I", data, 4), len(data)]
+    return [data[a:b] for a, b in zip(starts, starts[1:])]
+
+
+def cmd_switch_os(args: argparse.Namespace) -> int:
+    """Point unixnu.local.toml at the inputs of OPD_OS_BUILD, made from those of the other build when they are missing.
+
+    The GPU addon and the data seed do not depend on the build. The trust bundle gets the build's own three Apple modules;
+    the owner modules after them are taken over.
+    """
+    unixnu_dir = args.unixnu.resolve()
+    runtime_dir = unixnu_dir / RUNTIME_REL
+    trust = runtime_dir / "opd2515-owner-trust-gpu.bundle"
+    if args.from_runtime and args.from_runtime.resolve() != runtime_dir:
+        source = args.from_runtime.resolve()
+        validate_trust_bundle(source / trust.name)
+        owner = _trust_modules(source / trust.name)[len(PINNED_IPSW_TRUSTCACHES):]
+        if not owner:
+            raise SystemExit(f"ERROR: {source / trust.name} has no owner module after the Apple ones")
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        ipsw_bundle = runtime_dir / f"macos-{OS_BUILD}.trustcache.bundle"
+        files = _fetch_ipsw_trustcaches(args.ipsw, ROOT / f".shngroot-cache/{OS_BUILD}/trustcache")
+        subprocess.run([sys.executable, str(unixnu_dir / "scripts/bundle-ipsw-trust.py"), str(ipsw_bundle), *map(str, files)],
+                       check=True)
+        apple = _trust_modules(ipsw_bundle)
+        for (name, pin), module in zip(PINNED_IPSW_TRUSTCACHES, apple, strict=True):
+            if hashlib.sha256(module).hexdigest() != pin:
+                raise SystemExit(f"ERROR: the {name} trust cache is not that of {OS_BUILD}")
+        modules = apple + owner
+        offsets, at = [], 4 + 4 * len(modules)
+        for module in modules:
+            offsets.append(at)
+            at += len(module)
+        for path in sorted(source.iterdir()):
+            if path.name in ("opd2515-gpu-addon.bin", "opd2515-boot-shims.bin", "NativeAdrenoMetal.primelist") or path.suffix == ".dbr":
+                shutil.copy2(path, runtime_dir / path.name)
+        trust.write_bytes(struct.pack(f"<{len(modules) + 1}I", len(modules), *offsets) + b"".join(modules))
+    meta = validate_trust_bundle(trust)
+    seeds = sorted(runtime_dir.glob("data-*g.dbr"), key=lambda p: p.stat().st_size)
+    ensure_root_policies(unixnu_dir)
+    local_toml = unixnu_dir / "unixnu.local.toml"
+    for key, path in (("gpu_addon", runtime_dir / "opd2515-gpu-addon.bin"), ("owner_trust_cache", trust),
+                      ("data_ramdisk", runtime_dir / "data-306g.dbr" if seeds and (runtime_dir / "data-306g.dbr").is_file()
+                       else seeds[-1] if seeds else None)):
+        if path is None or not path.is_file():
+            raise SystemExit(f"ERROR: no input for {key} in {runtime_dir}")
+        update_local_toml_key(local_toml, key, str(RUNTIME_REL / path.name))
+    print(f"SUCCESS: {local_toml.name} uses the {OS_BUILD} inputs ({meta['module_count']} trust modules, "
+          f"{meta['total_entries']} CDHashes)")
     return 0
 
 
@@ -1465,6 +1559,10 @@ def main() -> int:
     p_rp = sub.add_parser("build-root-policies", help="Generate & verify local RSA-3072 VerifiedRoot policies (verified-root-26C5035r)")
     p_rp.add_argument("--force", action="store_true", help="Regenerate owner RSA-3072 key and policies even if valid")
 
+    p_sw = sub.add_parser("switch-os", help="Use the inputs of OPD_OS_BUILD, made from the runtime directory of another build")
+    p_sw.add_argument("--from-runtime", type=Path, default=None, help="Runtime directory of the other build (first time only)")
+    p_sw.add_argument("--ipsw", default=DEFAULT_IPSW_URL, help="Local path to the Restore IPSW of OPD_OS_BUILD")
+
     sub.add_parser("keep-login-password", help="Make AutoLogin in the configured GPU addon keep a changed login password")
 
     args = ap.parse_args()
@@ -1487,6 +1585,8 @@ def main() -> int:
         return 0
     if args.cmd == "check":
         return cmd_check(args)
+    if args.cmd == "switch-os":
+        return cmd_switch_os(args)
     if args.cmd == "import-from-esp":
         return cmd_import_from_esp(args)
     if args.cmd == "build-data-seed":

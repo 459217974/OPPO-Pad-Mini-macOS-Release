@@ -6,6 +6,7 @@ releases/seeds/
 *.dbr.zst
 esp-stage/
 esp-backup/
+data-backup*/
 vendor-fw-out/
 .shngroot-cache/
 shngroot-*.img

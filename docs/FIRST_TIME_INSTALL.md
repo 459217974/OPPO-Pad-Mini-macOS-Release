@@ -283,14 +283,12 @@ python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete
 # 1. 再次核对目标分区确实是 unixnu 且容量达标
 adb shell su -c 'ls -l /dev/block/by-name/unixnu && blockdev --getsize64 /dev/block/by-name/unixnu'
 
-# 2. 流式写入 unixnu 分区（offset 0，USB 3.x 约 1–3 分钟，不占 Android 空间）
-adb exec-in "su -c 'dd of=/dev/block/by-name/unixnu bs=4194304 conv=fsync'" < ./shngroot-opd2515-26C5035r.img
-
-# 3. 回读前 4096 字节 manifest，核对与 shngroot-opd2515-26C5035r.json 中 manifest_sha256 完全一致
-adb exec-out "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null'" | shasum -a 256
+# 2. 写入系统盘。N 填第 1 步显示的容量；没有 --write 时只比较，不写入
+python3 scripts/android_partition.py image-write ./shngroot-opd2515-26C5035r.img --partition unixnu \
+  --write --confirm-partition unixnu --confirm-bytes <N>
 ```
 
-（若旧版 `adb` 不支持 `exec-in`，可先 `adb push` 到 `/data/local/tmp/` 再 `dd` 写入并删除临时文件。）
+脚本先完整校验映像并显示它的 macOS 版本，然后每次传 256 MiB，检查平板收到的字节数、SHA-256 和 `dd` 的退出状态，清除平板的块设备缓存后回读比较，最后再完整回读一遍。看到「写入完成」才算成功；中断后重新运行同一条命令，已经写好的部分会跳过。Android 的 `/data` 需要 256 MiB 临时空间。
 
 ---
 

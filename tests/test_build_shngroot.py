@@ -113,6 +113,16 @@ class TestBuildShngroot(unittest.TestCase):
             with self.assertRaises(self.mod.BuildError):
                 self.mod.verify_shngroot(tampered, check_pins=False)
 
+    def test_build_of_names_the_build_of_an_image(self) -> None:
+        for build, windows in self.mod.WINDOWS.items():
+            entries = {w["name"]: {"size": w["image_bytes"], "sha256": w["image_sha256"]} for w in windows}
+            entries |= {w["name"] + ".vroot": {"size": w["blocks"] * 32, "sha256": w["table_sha256"]} for w in windows}
+            self.assertEqual(self.mod.build_of(entries), build)
+            for name in entries:
+                self.assertIsNone(self.mod.build_of({**entries, name: {**entries[name], "sha256": "0" * 64}}))
+                self.assertIsNone(self.mod.build_of({k: v for k, v in entries.items() if k != name}))
+        self.assertIsNone(self.mod.build_of({}))
+
     def test_verify_rejects_invalid_manifest_layout_with_valid_hashes(self) -> None:
         # Both windows contain the same bytes, so aliasing their offsets does not
         # cause a payload digest mismatch. The verifier must validate the layout.

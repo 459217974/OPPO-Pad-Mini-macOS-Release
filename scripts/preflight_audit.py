@@ -102,7 +102,8 @@ IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_AV1_HOST_TEST_C = ROOT / "tests/iris_av1_host_test.c"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
-BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
+OS_PROFILE = {"26C5035r": "macos-27.3-26C5035r", "26C91": "macos-27.3.1-26C91"}[os.environ.get("OPD_OS_BUILD") or "26C5035r"]
+BUILD_DIR = ROOT / f"work/UniXNU/out/opd2515/{OS_PROFILE}/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
 BOOT_IMG = ROOT / "out/opd2515-stage6b.img"
 GATE_C_CACHE_DIR = ROOT / "board/opd2515/.cache/gate_c"
@@ -1067,6 +1068,8 @@ def gate_c_host_unit_test(
                 rc = subprocess.call(
                     [sys.executable, "-m", "unittest", str(test_file)],
                     cwd=str(WORKSPACE_ROOT),
+                    # The test vectors belong to the default macOS build.
+                    env={k: v for k, v in os.environ.items() if k != "OPD_OS_BUILD"},
                     stdout=out_f,
                     stderr=err_f,
                     start_new_session=True,
@@ -1647,6 +1650,10 @@ def gate_c_host_unit_test(
             "scripts/prepare_esp_upgrade.py",
         ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_android_partition", "tests/test_android_partition.py",
+         ["scripts/android_partition.py", "scripts/build_shngroot.py", "tests/persist_overlay_image.cpp"]),
+        ("test_esp_os_change", "tests/test_esp_os_change.py",
+         ["scripts/prepare_esp_upgrade.py", "board/opd2515/configs/unixnu.toml.template"]),
         ("test_kernel_text_room", "tests/test_kernel_text_room.py", ["scripts/kernel_text_room.py", "scripts/build_and_audit.sh"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_s6_wifi_dispatch", "tests/test_s6_wifi_dispatch.py",

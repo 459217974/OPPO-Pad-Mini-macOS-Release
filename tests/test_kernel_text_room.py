@@ -137,7 +137,8 @@ class KernelTextRoomTests(unittest.TestCase):
     def test_build_reports_and_keeps_the_kernel_exit_status(self):
         script = (ROOT / "scripts/build_and_audit.sh").read_text()
         start = script.index('  KERNEL_START="$(date +%s)"')
-        step = script[start:script.index("./unixnu payload)", start) + len("./unixnu payload)")]
+        end = './unixnu payload --os "$OS_PROFILE")'
+        step = script[start:script.index(end, start) + len(end)]
         (self.path / "work/UniXNU").mkdir(parents=True)
         (self.path / "scripts").mkdir()
         (self.path / "scripts/kernel_text_room.py").write_text("import sys; print('room', *sys.argv[1:2]); sys.exit(1)")
@@ -145,7 +146,7 @@ class KernelTextRoomTests(unittest.TestCase):
         for status, expected in ((0, ["kernel", "room", "payload"]), (7, ["kernel", "room --failed-since"])):
             tool.write_text(f'#!/bin/sh\necho "$1"\n[ "$1" = kernel ] && exit {status}\nexit 0\n')
             tool.chmod(0o755)
-            result = subprocess.run(["bash", "-c", f'set -euo pipefail\nROOT="$1"\n{textwrap.dedent(step)}', "-", self.path],
+            result = subprocess.run(["bash", "-c", f'set -euo pipefail\nROOT="$1" OS_PROFILE=x\n{textwrap.dedent(step)}', "-", self.path],
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual((result.returncode, result.stdout.splitlines()), (status, expected), result.stderr)
 

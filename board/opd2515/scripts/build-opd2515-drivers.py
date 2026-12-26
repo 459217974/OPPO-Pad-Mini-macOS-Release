@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, UniXNU contributors. All rights reserved.
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
-"""Build OPD2515 Stage 3 core drivers against the macOS 27.3 (26C5035r) arm64e ABI:
+"""Build OPD2515 Stage 3 core drivers against the arm64e ABI of macOS 27.3 (26C5035r) or 27.3.1 (26C91):
   1. GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe)
   2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential + Opd2515KeyStoreGrace)
   3. SoftwareAES (NativeAES + SoftwareAesProbe)
@@ -30,8 +30,25 @@ from kernel_target import ARCH, TRIPLE, check_object
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
-if ARCH != 'arm64e' or not MACOS or BUILD != '26C5035r':
-    raise SystemExit(f'OPD2515 driver builder targets arm64e macOS 27.3 (26C5035r), got {ARCH} macos={MACOS} build={BUILD}')
+# What differs between the supported builds and is not in the *-<build>.json descriptions: the kernelcache they were read from
+# and the addresses of AppleARMBacklight (scripts/generate_driver_abi.py prints both).
+BUILDS = {
+    '26C5035r': ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9', {
+        '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb11440,
+        '__ZN17AppleARMBacklight9metaClassE': 0xfffffe0007faf5e8,
+        '__ZN17AppleARMBacklightC2EPK11OSMetaClass': 0xfffffe0008ce9e74,
+        '__ZN17AppleARMBacklightD2Ev': 0xfffffe0008ce9f04,
+    }),
+    '26C91': ('0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87', {
+        '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb1d440,
+        '__ZN17AppleARMBacklight9metaClassE': 0xfffffe0007fb35e8,
+        '__ZN17AppleARMBacklightC2EPK11OSMetaClass': 0xfffffe0008cedf24,
+        '__ZN17AppleARMBacklightD2Ev': 0xfffffe0008cedfb4,
+    }),
+}
+if ARCH != 'arm64e' or not MACOS or BUILD not in BUILDS:
+    raise SystemExit(f'OPD2515 driver builder targets arm64e macOS {" or ".join(BUILDS)}, got {ARCH} macos={MACOS} build={BUILD}')
+KERNELCACHE_SHA256, BACKLIGHT_IMPORTS = BUILDS[BUILD]
 
 ROOT = Path(__file__).resolve().parents[1]
 KITS = ROOT / 'kits/opd2515'
@@ -305,7 +322,7 @@ MACOS_CONSTANTS = (
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
 )
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Generated from {ABI_PATH.name} for macOS 27.3 ({BUILD}) arm64e.
+// Generated from {ABI_PATH.name} for macOS build {BUILD} arm64e.
 #pragma once
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
@@ -2359,11 +2376,10 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      BOARD_OUT / 'NativeKeyStoreEvents.o', keyevents_late])
 
-# 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
+# AppleARMPlatform, the same code in 26C5035r and 26C91. The first 272 entries have the same IOService
 # discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
-require(BASE == 272 and abi['kernelcache_sha256'] ==
-        'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
-        'Backlight requires the reviewed 26C5035r kernel collection')
+require(BASE == 272 and abi['kernelcache_sha256'] == KERNELCACHE_SHA256,
+        f'Backlight requires the reviewed {BUILD} kernel collection')
 bl_obj = BOARD_OUT / 'Opd2515Backlight.o'
 compile_cpp(KITS / 'Opd2515Backlight.cpp', bl_obj,
             ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
@@ -2376,12 +2392,7 @@ for index, (name, word) in enumerate(bl_entries[:-1]):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == div,
             f'Backlight ABI mismatch at {index} ({name})')
     require('17AppleARMBacklight' not in name, f'Unexpected Apple hardware method {name}')
-bl_imports = {
-    '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb11440,
-    '__ZN17AppleARMBacklight9metaClassE': 0xfffffe0007faf5e8,
-    '__ZN17AppleARMBacklightC2EPK11OSMetaClass': 0xfffffe0008ce9e74,
-    '__ZN17AppleARMBacklightD2Ev': 0xfffffe0008ce9f04,
-}
+bl_imports = BACKLIGHT_IMPORTS
 bl_text, bl_addresses = '.text\n.p2align 2\n', ''
 for name in sorted(n for n, _, k in bl_symbols if k == 1 and '17AppleARMBacklight' in n):
     require(name in bl_imports, f'Unqualified backlight import {name}')
