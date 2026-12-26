@@ -33,6 +33,63 @@ class CollectLogsTests(unittest.TestCase):
         self.assertEqual(collect_logs.sanitize_text("time=12:34:56.789 kernel=27.3 status=OK"),
                          "time=12:34:56.789 kernel=27.3 status=OK")
 
+    def test_wifi_join_history_redacts_failure_stages(self) -> None:
+        # Opd2515WifiDiagProto.h stage names and Opd2515Wifi.cpp wifi_diag history.
+        raw = ("hist=[#1:NO_AP/3@0(a0,e0/0)'Lab Home' #2:EAPOL_TO/1@5180(a2,e1/0)'Guest' "
+               "#3:OK/0@5180(a2,e2/2)'Cafe token=1']\nnext=42")
+        expected = ("hist=[#1:NO_AP/3@0(a0,e0/0)'<SSID>' #2:EAPOL_TO/1@5180(a2,e1/0)'<SSID>' "
+                    "#3:OK/0@5180(a2,e2/2)'<SSID>']\nnext=42")
+        self.assertEqual(collect_logs.sanitize_text(raw), expected)
+        self.assertEqual(collect_logs.sanitize_text(expected), expected)
+
+        clipped = "#4:NO_AP/0@0(a0,e0/0)'partial\r\n#5:OK/0@5180(a2,e2/2)'Guest'"
+        self.assertEqual(collect_logs.sanitize_text(clipped),
+                         "#4:NO_AP/0@0(a0,e0/0)'<SSID>\r\n#5:OK/0@5180(a2,e2/2)'<SSID>'")
+
+    def test_wifi_console_redacts_raw_ssids(self) -> None:
+        # Opd2515Wifi.cpp prints the raw SSID in these two console records.
+        link = "[wifi] WPA2-PSK 4-WAY COMPLETE! Link UP ("
+        status = "[wifi] state=6 mgmt=1(drop=0/0/0/0,offCh=0) ssid="
+        tail = ", 5180 MHz, bw=80 he=1 pmf=1 igtk=1 AID=3)\r\n"
+        stats = " freq=5180 bw=80 he=1 akm=2 pmf=1 igtk=1 rssi=-44\r\n"
+        raw = link + "Lab (East), token=1" + tail + status + "'Pat's Desk'" + stats
+        clean = link + "<SSID>" + tail + status + "<REDACTED>" + stats
+        self.assertEqual(collect_logs.sanitize_text(raw), clean)
+        self.assertEqual(collect_logs.sanitize_text(clean), clean)
+        clipped = link + "Partial,\r\n" + status + "'Pat's\r\nnext=42"
+        self.assertEqual(collect_logs.sanitize_text(clipped),
+                         link + "<SSID>\r\n" + status + "<REDACTED>\r\nnext=42")
+
+        # An intact 32-byte SSID can contain line breaks. A clipped record must
+        # not borrow an unrelated frequency on the next line.
+        multi = link + "Desk,\nEast" + tail + status + "'Pat's\nDesk'" + stats
+        self.assertEqual(collect_logs.sanitize_text(multi), clean)
+        self.assertEqual(collect_logs.sanitize_text(link + "Room\r\nnext=42, 2412 MHz, bw=20 he=1"),
+                         link + "<SSID>\r\nnext=42, 2412 MHz, bw=20 he=1")
+
+        self.assertEqual(collect_logs.sanitize_text("Link UP (Lab\nDesk, 2422 MHz)"),
+                         "Link UP (<SSID>, 2422 MHz)")
+
+    def test_wifi_scan_redacts_ssids_and_airportd_link(self) -> None:
+        # Opd2515Wifi.cpp scan table and Opd2515WifiNet.cpp onConnectDone.
+        scan = "[wifi]  1  -47  5180   36  WPA/WPA2    "
+        link = "[wifi-net] link UP posted to en0 + airportd (connId=7 ssid="
+        raw = (scan + "02:00:00:00:00:01  Lab, North\r\n"
+               + scan + "<MAC>  Desk\nEast\r\n"
+               + link + "'Pat's Room' freq=5180)\r\n")
+        clean = (scan + "<MAC>  <SSID>\r\n") * 2 + link + "<REDACTED> freq=5180)\r\n"
+        self.assertEqual(collect_logs.sanitize_text(raw), clean)
+        self.assertEqual(collect_logs.sanitize_text(clean), clean)
+        # Old archives can contain only the replacement and an exposed suffix.
+        self.assertEqual(collect_logs.sanitize_text(link + "<REDACTED>s Room' freq=5180)\n"),
+                         link + "<REDACTED> freq=5180)\n")
+        self.assertEqual(collect_logs.sanitize_text(link + "'Pat's\nRoom' freq=5180)\n"),
+                         link + "<REDACTED> freq=5180)\n")
+        self.assertEqual(collect_logs.sanitize_text(link + "'Cut's' freq=7) Private\r\nnext=42"),
+                         link + "<REDACTED>\r\nnext=42")
+        self.assertEqual(collect_logs.sanitize_text(scan + "<MAC>  Lab\nnext=42"),
+                         scan + "<MAC>  <SSID>\nnext=42")
+
     def test_host_home_paths(self) -> None:
         inputs = {
             r"repo=C:\Users\Fixture Owner\Projects\opd": r"repo=C:\Users\<user>\Projects\opd",

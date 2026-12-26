@@ -76,11 +76,65 @@ struct LogSanitizerSwiftTest {
             "#1:STA/5180@80(ch36)'<SSID>'",
             "inline wifi_diag scan SSID"
         )
+        // Mixed wifi_diag history, including failed joins and an SSID resembling a log field.
+        let history = "hist=[#1:NO_AP/3@0(a0,e0/0)'Lab Home' #2:EAPOL_TO/1@5180(a2,e1/0)'Guest' "
+            + "#3:OK/0@5180(a2,e2/2)'Cafe token=1']\nnext=42"
+        let redacted = "hist=[#1:NO_AP/3@0(a0,e0/0)'<SSID>' #2:EAPOL_TO/1@5180(a2,e1/0)'<SSID>' "
+            + "#3:OK/0@5180(a2,e2/2)'<SSID>']\nnext=42"
+        checkEqual(OPDLogSanitizer.sanitize(history), redacted, "Wi-Fi join failure history")
+        checkEqual(OPDLogSanitizer.sanitize(redacted), redacted, "already sanitized Wi-Fi history")
+        checkEqual(
+            OPDLogSanitizer.sanitize("#4:NO_AP/0@0(a0,e0/0)'partial\r\n#5:OK/0@5180(a2,e2/2)'Guest'"),
+            "#4:NO_AP/0@0(a0,e0/0)'<SSID>\r\n#5:OK/0@5180(a2,e2/2)'<SSID>'",
+            "Wi-Fi join failure history clipped before next line"
+        )
         checkEqual(
             OPDLogSanitizer.sanitize("JOIN: 'OfficeNet' Link UP (OfficeNet, 5180 MHz)"),
             "JOIN: '<SSID>' Link UP (<SSID>, 5180 MHz)",
             "inline JOIN and Link UP SSID"
         )
+        let link = "[wifi] WPA2-PSK 4-WAY COMPLETE! Link UP ("
+        let status = "[wifi] state=6 mgmt=1(drop=0/0/0/0,offCh=0) ssid="
+        let tail = ", 5180 MHz, bw=80 he=1 pmf=1 igtk=1 AID=3)\r\n"
+        let stats = " freq=5180 bw=80 he=1 akm=2 pmf=1 igtk=1 rssi=-44\r\n"
+        let raw = link + "Lab (East), token=1" + tail + status + "'Pat's Desk'" + stats
+        let clean = link + "<SSID>" + tail + status + "<REDACTED>" + stats
+        checkEqual(OPDLogSanitizer.sanitize(raw), clean, "Wi-Fi console raw SSIDs")
+        checkEqual(OPDLogSanitizer.sanitize(clean), clean, "already sanitized Wi-Fi console")
+        checkEqual(
+            OPDLogSanitizer.sanitize(link + "Partial,\r\n" + status + "'Pat's\r\nnext=42"),
+            link + "<SSID>\r\n" + status + "<REDACTED>\r\nnext=42",
+            "Wi-Fi console clipped before next line"
+        )
+        let multi = link + "Desk,\nEast" + tail + status + "'Pat's\nDesk'" + stats
+        checkEqual(OPDLogSanitizer.sanitize(multi), clean, "Wi-Fi console multiline SSID")
+        checkEqual(
+            OPDLogSanitizer.sanitize(link + "Room\r\nnext=42, 2412 MHz, bw=20 he=1"),
+            link + "<SSID>\r\nnext=42, 2412 MHz, bw=20 he=1",
+            "Wi-Fi console clipped before unrelated frequency"
+        )
+        checkEqual(
+            OPDLogSanitizer.sanitize("Link UP (Lab\nDesk, 2422 MHz)"),
+            "Link UP (<SSID>, 2422 MHz)",
+            "legacy Link UP format"
+        )
+        let scan = "[wifi]  1  -47  5180   36  WPA/WPA2    "
+        let airport = "[wifi-net] link UP posted to en0 + airportd (connId=7 ssid="
+        let rows = scan + "02:00:00:00:00:01  Lab, North\r\n"
+            + scan + "<MAC>  Desk\nEast\r\n"
+            + airport + "'Pat's Room' freq=5180)\r\n"
+        let safeRows = String(repeating: scan + "<MAC>  <SSID>\r\n", count: 2)
+            + airport + "<REDACTED> freq=5180)\r\n"
+        checkEqual(OPDLogSanitizer.sanitize(rows), safeRows, "Wi-Fi scan SSIDs and airportd link")
+        checkEqual(OPDLogSanitizer.sanitize(safeRows), safeRows, "already sanitized scan rows")
+        checkEqual(OPDLogSanitizer.sanitize(airport + "<REDACTED>s Room' freq=5180)\n"),
+                   airport + "<REDACTED> freq=5180)\n", "old archive with partially masked SSID")
+        checkEqual(OPDLogSanitizer.sanitize(airport + "'Pat's\nRoom' freq=5180)\n"),
+                   airport + "<REDACTED> freq=5180)\n", "airportd multiline SSID")
+        checkEqual(OPDLogSanitizer.sanitize(airport + "'Cut's' freq=7) Private\r\nnext=42"),
+                   airport + "<REDACTED>\r\nnext=42", "clipped airportd link")
+        checkEqual(OPDLogSanitizer.sanitize(scan + "<MAC>  Lab\nnext=42"),
+                   scan + "<MAC>  <SSID>\nnext=42", "LF scan row")
         checkEqual(
             OPDLogSanitizer.sanitize("ro.boot.serialno=LAB0001234 ecid=0x0123456789ABCDEF"),
             "ro.boot.serialno=<REDACTED> ecid=<REDACTED>",
