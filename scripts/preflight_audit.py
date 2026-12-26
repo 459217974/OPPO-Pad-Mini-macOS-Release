@@ -715,6 +715,64 @@ def _find_rime_prefix() -> Path | None:
     return None
 
 
+def _run_python_unittest(label: str, test_file: Path, watched_files: list[Path], *,
+                         use_cache: bool, workspace_root: Path):
+    if not test_file.is_file():
+        return label, "FAIL", f"Gate C ({label}): missing Python test {test_file}", False
+    # unittest's CLI rewrites file paths to dotted module names relative
+    # to cwd, so a checkout name containing dots breaks imports. Discovery
+    # from the test directory also shadows same-named production modules
+    # (e.g. tests/test_xnu_hvf.py and scripts/test_xnu_hvf.py).
+    # Load exactly one file under a private module name, keeping the original
+    # workspace cwd and unittest discovery semantics within that module.
+    runner = """
+import importlib.util
+import sys
+import unittest
+
+spec = importlib.util.spec_from_file_location("_opd_gate_c_test_module", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+result = unittest.TextTestRunner().run(suite)
+sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
+"""
+    command = [sys.executable, "-c", runner, str(test_file.resolve())]
+    key = _compute_cache_key(label, [test_file, *watched_files], command)
+    if use_cache:
+        cached = _read_gate_c_cache(label, key)
+        if cached is not None:
+            return label, "PASS", cached, True
+    # Redirect to files instead of PIPE so detached grandchildren (e.g. SIGKILL
+    # crash-reclamation test's `sleep(60)`) cannot block EOF after unittest exits.
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "stdout.txt"
+        err_p = Path(td) / "stderr.txt"
+        with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
+            rc = subprocess.call(
+                command,
+                cwd=str(workspace_root),
+                # The test vectors belong to the default macOS build.
+                env={k: v for k, v in os.environ.items() if k != "OPD_OS_BUILD"},
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        stdout_txt = out_p.read_text(encoding="utf-8", errors="replace")
+        stderr_txt = err_p.read_text(encoding="utf-8", errors="replace")
+    if rc != 0:
+        return label, "FAIL", f"Gate C ({label}): unittest failed (rc={rc}):\n{stdout_txt}\n{stderr_txt}", False
+    summary = next((ln.strip() for ln in reversed(stderr_txt.splitlines()) if ln.strip().startswith("Ran ")), "")
+    count = re.match(r"Ran (\d+) tests?\b", summary)
+    if count is None or int(count.group(1)) == 0:
+        return label, "FAIL", f"Gate C ({label}): unittest ran no confirmed tests:\n{stdout_txt}\n{stderr_txt}", False
+    out = f"PASS: {label} ({summary})"
+    if use_cache:
+        _write_gate_c_cache(label, key, out)
+    return label, "PASS", out, False
+
+
 def gate_c_host_unit_test(
     use_cache: bool = True,
     include_workspace_tests: bool = True,
@@ -1073,35 +1131,8 @@ def gate_c_host_unit_test(
         return label, "PASS", out, False
 
     def _run_workspace_unittest(label: str, test_file: Path, watched_files: list[Path]):
-        key = _compute_cache_key(label, [test_file, *watched_files], ["python3", "unittest"])
-        if use_cache:
-            cached = _read_gate_c_cache(label, key)
-            if cached is not None:
-                return label, "PASS", cached, True
-        # Redirect to files instead of PIPE so detached grandchildren (e.g. SIGKILL
-        # crash-reclamation test's `sleep(60)`) cannot block EOF after unittest exits.
-        with tempfile.TemporaryDirectory() as td:
-            out_p = Path(td) / "stdout.txt"
-            err_p = Path(td) / "stderr.txt"
-            with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
-                rc = subprocess.call(
-                    [sys.executable, "-m", "unittest", str(test_file)],
-                    cwd=str(WORKSPACE_ROOT),
-                    # The test vectors belong to the default macOS build.
-                    env={k: v for k, v in os.environ.items() if k != "OPD_OS_BUILD"},
-                    stdout=out_f,
-                    stderr=err_f,
-                    start_new_session=True,
-                )
-            stdout_txt = out_p.read_text(encoding="utf-8", errors="replace")
-            stderr_txt = err_p.read_text(encoding="utf-8", errors="replace")
-        if rc != 0:
-            return label, "FAIL", f"Gate C ({label}): unittest failed (rc={rc}):\n{stdout_txt}\n{stderr_txt}", False
-        summary = next((ln.strip() for ln in reversed(stderr_txt.splitlines()) if ln.strip().startswith("Ran ")), "OK")
-        out = f"PASS: {label} ({summary})"
-        if use_cache:
-            _write_gate_c_cache(label, key, out)
-        return label, "PASS", out, False
+        return _run_python_unittest(label, test_file, watched_files,
+                                    use_cache=use_cache, workspace_root=WORKSPACE_ROOT)
 
     jobs = []
     if run_portable:
@@ -1735,6 +1766,7 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDUnlock/build_and_install.sh",
             "tools/tablet/OPDUpdater/build_and_install.sh",
         ]),
+        ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_android_partition", "tests/test_android_partition.py",
          ["scripts/android_partition.py", "scripts/build_shngroot.py", "tests/persist_overlay_image.cpp"]),
