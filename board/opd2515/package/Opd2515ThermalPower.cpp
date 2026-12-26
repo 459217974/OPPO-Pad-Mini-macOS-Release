@@ -125,7 +125,7 @@ uint64_t opd2515_buttons_screen_on_since(void);
 void opd2515_fb_notify_blank_suppressed(void);
 void native_legacy_draw_kept_blank(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
-void opd2515_buttons_system_sleep(void);
+bool opd2515_buttons_system_sleep(void);
 bool opd2515_buttons_follow_mac_display(bool on);
 void opd2515_wifi_chip_wake(void);
 int  opd2515_deep_begin(bool chargeEnded, bool usbHalted, bool net, bool test, uint32_t sec);
@@ -1882,6 +1882,7 @@ struct SysSleep {
     uint32_t noGraphics;  // the system is without its graphics capability: asleep, in a dark wake, or on its way there
     uint64_t announcedAbs; // macOS has told its programs that it is going to sleep, 0 = no
     uint32_t blankHeld;    // meanwhile the display was blanked and not woken for it
+    uint32_t wakeDue;      // the driver's sleep has ended and sysScreenOn has yet to run
 };
 static SysSleep gSys;
 
@@ -1893,6 +1894,9 @@ static uint64_t sysSinceAnnouncedMs(void) {
     return ns / 1000000ULL;
 }
 
+static void idleMacOff(void);
+static void idleMacMayBeOn(void);
+
 // For the announcement, and for the sleep called off or come to an end.
 static IOReturn sysAnnounced(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     if (message == kIOMessageSystemWillSleep) {
@@ -1903,6 +1907,7 @@ static IOReturn sysAnnounced(void *, void *, natural_t message, IOService *, voi
         // A blank held back for a sleep that was called off gets its wake now.
         if (__atomic_exchange_n(&gSys.blankHeld, 0u, __ATOMIC_ACQ_REL) != 0u && message == kIOMessageSystemWillNotSleep)
             opd2515_fb_notify_blank_suppressed();
+        idleMacMayBeOn();
     }
     return kIOReturnSuccess;
 }
@@ -1938,8 +1943,12 @@ static IOReturn sysCapability(void *, void *, UInt32 type, IOService *, void *ar
         return kIOReturnUnsupported;
     }
     const auto *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
-    __atomic_store_n(&gSys.noGraphics, (p->toCapabilities & kIOPMSystemCapabilityGraphics) ? 0u : 1u, __ATOMIC_RELEASE);
-    if (p->toCapabilities & kIOPMSystemCapabilityGraphics) __atomic_store_n(&gSys.lit, 1u, __ATOMIC_RELEASE);
+    const bool graphics = (p->toCapabilities & kIOPMSystemCapabilityGraphics) != 0u;
+    __atomic_store_n(&gSys.noGraphics, graphics ? 0u : 1u, __ATOMIC_RELEASE);
+    if (graphics) {
+        __atomic_store_n(&gSys.lit, 1u, __ATOMIC_RELEASE);
+        idleMacMayBeOn();
+    }
     return kIOReturnSuccess;
 }
 
@@ -2087,6 +2096,8 @@ static void sysWakesPrint(void) {
 
 static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
     if (!opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote)) opd2515_buttons_set_screen_off(0, "wake");
+    __atomic_store_n(&gSys.wakeDue, 0u, __ATOMIC_SEQ_CST);
+    idleMacMayBeOn(); // after a dark wake: macOS may have woken fully meanwhile
     Opd2515BatteryTelemetry b = {};
     const uint64_t ms = (sysBattery(&b) - gSys.batNs) / 1000000ULL;
     sm8845_usbcon_printf("[pm] sys sleep #%u: slept=%llums avg_mw=%u uah=%d->%d mv=%d window=%llums usb=%u->%u"
@@ -2158,7 +2169,7 @@ static void sysMuteEnd(void) {
 static int sysSleep(void) {
     static uint64_t out[6];
     (void)thread_call_cancel_wait(gSys.screenOn); // the last wake's, still pending when the system sleeps again at once
-    opd2515_buttons_system_sleep();
+    if (opd2515_buttons_system_sleep()) idleMacOff(); // a dark wake that becomes a full one lights it
     __atomic_store_n(&gSys.lidOpened, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSys.asleep, 1u, __ATOMIC_RELEASE);
     // The pumps stop within a second once the threads do, and the charger's input would stay off for the whole sleep.
@@ -2286,6 +2297,7 @@ static int sysSleep(void) {
     if (!dark) opd2515_buttons_note_system_wake();
     uint64_t at = 0;
     clock_interval_to_deadline(300, kMillisecondScale, &at);
+    __atomic_store_n(&gSys.wakeDue, 1u, __ATOMIC_SEQ_CST);
     (void)thread_call_enter_delayed(gSys.screenOn, at);
     return rc;
 }
@@ -2318,13 +2330,13 @@ struct IdleSleep {
     uint32_t offs;
     uint32_t askedOffs; // of these, turned off because macOS reported its display off
     uint32_t relights;  // the panel went on again because macOS turned its display on
-    uint32_t asked;     // macOS has asked at least once
+    uint32_t asked;     // the panel has gone off for macOS at least once: for a signal, or for the blank into sleep
     uint32_t chosen;    // the mode is set: by a write of the sysctl, or by the default
     thread_call_t screenOff;
     thread_call_t blank;
     thread_call_t askedOff;
     thread_call_t relight;
-    uint64_t blankAt;      // the blank that waits for a decision, 0 when none does
+    opd2515_lpm::BlankSlot waiting; // the blank that waits for a decision
     opd2515_lpm::MacSignals mac;
     uint32_t blanks;       // decisions so far; the latest ones are in `log`
     BlankRecord log[8];
@@ -2347,12 +2359,29 @@ static void idleAskedOff(thread_call_param_t, thread_call_param_t) {
     idleRelight(nullptr, nullptr); // macOS may have turned its display on while the panel went off
 }
 
-// The blank on the way into sleep; the sleep code decides when the panel goes on. No lock request: macOS locks as set in
-// System Settings, and the lock keys would count as user activity and cancel the sleep.
+// The blank on the way into sleep. No lock request: macOS locks as set in System Settings, and the lock keys would count
+// as user activity and cancel the sleep. The panel goes on with the driver's wake (sysScreenOn) or, like after macOS's
+// display off, when macOS turns its display on again (idleMacMayBeOn): the sleep may be called off, or end in a way the
+// driver's sleep does not see.
 static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
     if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
+    if (!opd2515_buttons_system_sleep()) return;
     gIdle.offs++;
-    opd2515_buttons_system_sleep();
+    idleMacOff();
+    idleMacMayBeOn(); // the capability may have come back while the panel went off
+}
+
+// The panel went off for macOS without a signal: macOS's display on lights it like after a signal's off.
+static void idleMacOff(void) {
+    __atomic_store_n(&gIdle.asked, 1u, __ATOMIC_SEQ_CST);
+}
+
+// macOS may have turned its display on (opd2515_lpm::macRelights decides). The driver's own wake lights the panel with a
+// wake key for macOS and looks again after that (sysScreenOn); until then this waits.
+static void idleMacMayBeOn(void) {
+    if (__atomic_load_n(&gIdle.asked, __ATOMIC_SEQ_CST) == 0u || !gIdle.relight) return;
+    if (__atomic_load_n(&gSys.wakeDue, __ATOMIC_SEQ_CST) != 0u) return;
+    (void)thread_call_enter(gIdle.relight);
 }
 
 static bool idleCall(thread_call_t &call, thread_call_func_t func) {
@@ -2434,26 +2463,33 @@ static opd2515_lpm::BlankAction idleBlankAction(uint64_t blankAt, uint64_t now) 
     return d.action;
 }
 
-// One blank waits at a time; the decision about it covers the blanks that follow within the wait. The next look comes
-// kBlankOffWaitMs from now, which is kBlankOffWaitMs after the blank when the display's work loop calls this.
-static void idleBlankWait(uint64_t blankAt) {
-    uint64_t none = 0u, wait = 0u;
-    if (!__atomic_compare_exchange_n(&gIdle.blankAt, &none, blankAt, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+// The next look comes kBlankOffWaitMs from now, which is kBlankOffWaitMs after the blank when the display's work loop
+// asks for it.
+static void idleBlankLater(void) {
+    uint64_t wait = 0u;
     nanoseconds_to_absolutetime(opd2515_lpm::kBlankOffWaitMs * 1000000ULL, &wait);
     (void)thread_call_enter_delayed(gIdle.blank, mach_absolute_time() + wait);
 }
 
+// One blank waits at a time (opd2515_lpm::BlankSlot).
+static void idleBlankWait(uint64_t blankAt) {
+    if (opd2515_lpm::blankSlotArm(gIdle.waiting, blankAt)) idleBlankLater();
+}
+
 static void idleBlankDecide(thread_call_param_t, thread_call_param_t) {
-    const uint64_t blankAt = __atomic_exchange_n(&gIdle.blankAt, 0u, __ATOMIC_SEQ_CST);
+    uint32_t arms = 0u;
+    const uint64_t blankAt = opd2515_lpm::blankSlotPeek(gIdle.waiting, &arms);
     if (blankAt == 0u) return;
-    switch (idleBlankAction(blankAt, mach_absolute_time())) {
+    const opd2515_lpm::BlankAction action = idleBlankAction(blankAt, mach_absolute_time());
+    const uint64_t next = opd2515_lpm::blankSlotSettle(gIdle.waiting, blankAt, arms, action);
+    switch (action) {
     case opd2515_lpm::kBlankOff:
         native_legacy_draw_kept_blank(); // the panel must not show the old picture when it goes on again
         __atomic_store_n(&gIdle.asked, 1u, __ATOMIC_SEQ_CST);
         (void)thread_call_enter(gIdle.askedOff);
         break;
     case opd2515_lpm::kBlankWait:
-        idleBlankWait(blankAt);
+        idleBlankLater(); // the same blank keeps the slot
         break;
     case opd2515_lpm::kBlankWake:
         opd2515_fb_notify_blank_suppressed();
@@ -2461,6 +2497,7 @@ static void idleBlankDecide(thread_call_param_t, thread_call_param_t) {
     case opd2515_lpm::kBlankKeep:
         break;
     }
+    if (next != 0u) idleBlankWait(next);
 }
 
 // macOS blanked the display; returns a BlankAction. Runs on the display's work loop, so it must not block.
@@ -2473,7 +2510,7 @@ extern "C" uint32_t opd2515_idle_sleep_on_blank(void) {
 }
 
 static void idleOnSignal(bool on) {
-    if (on && __atomic_load_n(&gIdle.asked, __ATOMIC_SEQ_CST) != 0u) (void)thread_call_enter(gIdle.relight);
+    if (on) idleMacMayBeOn();
 }
 
 // WindowServer asks the built-in display for power, on its own thread, which may hold the user client's lock.

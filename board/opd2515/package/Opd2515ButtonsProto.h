@@ -90,4 +90,11 @@ inline void pressStartStep(PressStart &s, bool down, bool wasDown, bool pressed,
     if (down && !wasDown && !pressed) s.dark = screenOff;
 }
 
+// macOS's display on lights the panel only if it went off for macOS (its display off, or the blank on the way into sleep)
+// and has not changed since: a press of the power key changes it, and macOS never undoes that. `epoch` counts the panel's
+// changes, `macOffEpoch` is the count after the latest one made for macOS.
+constexpr bool macLightsPanel(bool screenOff, uint64_t macOffEpoch, uint64_t epoch) {
+    return screenOff && macOffEpoch == epoch;
+}
+
 } // namespace opd2515_buttons

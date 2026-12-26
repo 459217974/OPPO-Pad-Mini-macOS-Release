@@ -448,6 +448,38 @@ inline BlankDecision blankDecide(const BlankInput &in) {
     return { kBlankWake, lit ? kWhyTooSoon : kWhyJustLit };
 }
 
+// The blank that waits for a decision, on the display's work loop and the decision's thread call. The first blank holds it
+// through every kBlankWait until a final decision; the blanks that come meanwhile are covered by that decision. A blank
+// that comes while the final decision is being made gets one of its own: blankSlotSettle returns it.
+struct BlankSlot {
+    uint64_t at;     // 0 when no blank waits
+    uint64_t latest; // the latest blank that asked to wait
+    uint32_t arms;   // blanks that asked to wait
+};
+
+// A blank that keeps its picture asks for a decision. True: it holds the slot, and its decision has to be scheduled.
+inline bool blankSlotArm(BlankSlot &s, uint64_t at) {
+    __atomic_store_n(&s.latest, at, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&s.arms, 1u, __ATOMIC_SEQ_CST);
+    uint64_t none = 0u;
+    return __atomic_compare_exchange_n(&s.at, &none, at, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+// The blank to decide about now, 0 for none, and the count of blanks that asked so far.
+inline uint64_t blankSlotPeek(BlankSlot &s, uint32_t *arms) {
+    *arms = __atomic_load_n(&s.arms, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&s.at, __ATOMIC_SEQ_CST);
+}
+
+// After the decision about `at`: kBlankWait keeps the slot for the next look. Any other decision frees it and returns a
+// blank that asked after blankSlotPeek, 0 when none did; that blank needs blankSlotArm again.
+inline uint64_t blankSlotSettle(BlankSlot &s, uint64_t at, uint32_t arms, BlankAction action) {
+    if (action == kBlankWait) return 0u;
+    uint64_t held = at;
+    (void)__atomic_compare_exchange_n(&s.at, &held, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&s.arms, __ATOMIC_SEQ_CST) != arms ? __atomic_load_n(&s.latest, __ATOMIC_SEQ_CST) : 0u;
+}
+
 // The latest on and off of one signal in mach time, 0 when there was none, and how many came.
 struct MacSignalLog {
     uint64_t onAt;
@@ -478,7 +510,12 @@ inline bool macSignalIsOff(const MacSignalLog &s) {
     return __atomic_load_n(&s.offAt, __ATOMIC_SEQ_CST) > __atomic_load_n(&s.onAt, __ATOMIC_SEQ_CST);
 }
 
-// Whether a panel that went off for a signal goes on again. Neither signal may still say off: WindowServer may light the
+// A panel that went off for macOS, for a signal or for the blank on the way into sleep, is looked at again (macRelights)
+// whenever macOS may have turned its display on: either signal reports on, the system gets its graphics capability back,
+// macOS calls a sleep off, or the system has powered on. The graphics capability comes back with every full wake: after
+// the driver's sleep, after a dark wake, after a sleep called off once the capability was gone, and with idle_sleep=1,
+// where the driver's sleep does not run.
+// Whether such a panel goes on again. Neither signal may still say off: WindowServer may light the
 // display for a moment while it changes sessions behind a lock, and powerd's state stays off if nobody uses the system.
 // A closed cover and a system without graphics keep the panel off.
 inline bool macRelights(const MacSignals &s, bool noGraphics, bool lidClosed) {

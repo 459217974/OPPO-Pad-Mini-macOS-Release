@@ -311,6 +311,14 @@ void testWakePressUnreadableKey() {
     CHECK(!s.on);
 }
 
+// macOS's display on lights only a panel that went off for macOS and has not changed since.
+void testMacLightsPanel() {
+    CHECK(macLightsPanel(true, 7u, 7u));
+    CHECK(!macLightsPanel(false, 7u, 7u)); // already on
+    CHECK(!macLightsPanel(true, 7u, 9u));  // the power key turned it on and off again
+    CHECK(!macLightsPanel(true, 7u, 8u));
+}
+
 } // namespace
 
 int main() {
@@ -327,6 +335,7 @@ int main() {
     testDarkPanel();
     testUnreadableKey();
     testClockBackwards();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights)");
+    testMacLightsPanel();
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, macOS's display on)");
     return 0;
 }

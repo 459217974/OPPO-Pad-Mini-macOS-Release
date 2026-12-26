@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include "Opd2515ButtonsProto.h"
 #include "Opd2515LpmProto.h"
 #include "Opd2515WakeSource.h"
 #include "qcom/QcomScm.h"
@@ -228,6 +229,236 @@ static void testMacSignals() {
     macPowerNote(power, true, 20u);
     macDisplayNote(display, true, 20u);
     CHECK(macRelights(power, false, false) && macRelights(display, false, false));
+}
+
+// The slot the display's work loop and the decision's thread call share, run the way Opd2515ThermalPower.cpp runs it.
+// Times are milliseconds on both clocks.
+struct BlankRig {
+    BlankSlot slot = {};
+    BlankInput in = blankInput();
+    uint64_t timer = 0u;          // when the decision's thread call is due, 0 when it is not
+    BlankDecision last = {};
+    uint32_t decisions = 0u;      // final ones
+
+    void arm(uint64_t at) { if (blankSlotArm(slot, at)) timer = at + kBlankOffWaitMs; }
+    // The work loop: a blank at `at` that keeps its picture.
+    void blank(uint64_t at) {
+        BlankInput b = in;
+        b.blankMs = b.nowMs = at;
+        CHECK(blankDecide(b).action == kBlankWait);
+        arm(at);
+    }
+    // The thread call at `now`; `during` runs between the look and the settling, as the work loop may.
+    template <typename During> void decide(uint64_t now, During during) {
+        timer = 0u;
+        uint32_t arms = 0u;
+        const uint64_t at = blankSlotPeek(slot, &arms);
+        if (at == 0u) return;
+        BlankInput d = in;
+        d.blankMs = at;
+        d.nowMs = now;
+        last = blankDecide(d);
+        during();
+        const uint64_t next = blankSlotSettle(slot, at, arms, last.action);
+        if (last.action == kBlankWait) timer = now + kBlankOffWaitMs;
+        else decisions++;
+        if (next != 0u) arm(next);
+    }
+    void decide(uint64_t now) { decide(now, [] {}); }
+    // Runs the thread call whenever it is due, until `until`.
+    void runUntil(uint64_t until) { while (timer != 0u && timer <= until) decide(timer); }
+};
+
+static void testBlankSlot() {
+    // WindowServer's first off, without an on of its own, 100 ms before the blank: it counts once it has stood for
+    // kFirstOffHoldMs. Blanks that come in the wait, also while a look is being made, leave the first blank in the slot.
+    BlankRig r;
+    r.in.power = { 0u, 59900u };
+    r.in.display = {};
+    r.blank(60000u);
+    CHECK(r.slot.at == 60000u && r.timer == 60040u);
+    r.runUntil(60400u);
+    CHECK(r.last.action == kBlankWait && r.last.why == kWhyTooSoon && r.slot.at == 60000u);
+    r.decide(r.timer, [&] { r.blank(60420u); }); // a blank in the middle of a look that waits
+    CHECK(r.last.action == kBlankWait && r.slot.at == 60000u);
+    for (uint64_t t = 60500u; t < 60900u; t += 7u) r.blank(t);
+    CHECK(r.slot.at == 60000u && r.slot.latest == 60899u);
+    r.runUntil(61000u);
+    // Off at 60900 (kFirstOffHoldMs after the off), for the first blank: with a later one in its place, the off would be
+    // too far before the blank and the display woken at kBlankReportMs.
+    CHECK(r.last.action == kBlankOff && r.last.why == kWhyPower && r.decisions == 1u);
+    CHECK(r.slot.at == 0u && r.timer == 0u);
+    BlankInput late = r.in;
+    late.blankMs = 60420u;
+    late.nowMs = 62420u;
+    CHECK(is(blankDecide(late), kBlankWake, kWhyNoSignal));
+
+    // A blank that comes while a final decision is being made gets one of its own.
+    BlankRig k;
+    k.blank(60000u);
+    k.in.power.onMs = 60100u; // macOS turned its display on again
+    k.decide(60140u, [&] { k.blank(60141u); });
+    CHECK(k.last.action == kBlankKeep && k.decisions == 1u);
+    CHECK(k.slot.at == 60141u && k.timer == 60181u);
+    k.runUntil(62141u);
+    CHECK(is(k.last, kBlankWake, kWhyNoSignal) && k.decisions == 2u && k.slot.at == 0u);
+    // ... and one that came before the look is covered by it.
+    BlankRig c;
+    c.blank(60000u);
+    c.blank(60020u);
+    c.in.display.offMs = 60030u;
+    c.decide(60040u);
+    CHECK(is(c.last, kBlankOff, kWhyDisplay) && c.decisions == 1u && c.slot.at == 0u && c.timer == 0u);
+    // A blank in the moment after the slot is free arms it by itself; the settling then hands nothing back twice.
+    BlankRig f;
+    f.blank(60000u);
+    f.in.power.offMs = 60010u;
+    uint32_t arms = 0u;
+    const uint64_t at = blankSlotPeek(f.slot, &arms);
+    uint64_t held = at;
+    CHECK(__atomic_compare_exchange_n(&f.slot.at, &held, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    f.blank(60041u);
+    held = 0u;
+    CHECK(__atomic_compare_exchange_n(&f.slot.at, &held, at, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) == false);
+    CHECK(blankSlotSettle(f.slot, at, arms, kBlankOff) == 60041u && f.slot.at == 60041u);
+    CHECK(!blankSlotArm(f.slot, 60041u)); // handing it back does not schedule a second decision
+}
+
+// The panel, the system's graphics capability and the two signals, run the way Opd2515ThermalPower.cpp and
+// Opd2515Buttons.cpp run them, for a panel that went off for the blank on the way into sleep.
+struct PanelRig {
+    uint32_t mode = kIdleSystem;
+    bool off = false, asked = false, noGraphics = false, lid = false, wakeDue = false;
+    uint64_t epoch = 0u, macOffEpoch = 0u;
+    MacSignals mac = {};
+    uint64_t now = 100000u;
+
+    void change(bool toOff) { off = toOff; epoch++; }
+    // idleScreenOff and sysSleep: opd2515_buttons_system_sleep, then idleMacOff.
+    void systemSleepOff() {
+        if (off) return;
+        change(true);
+        macOffEpoch = epoch;
+        asked = true;
+    }
+    // The blank that follows the loss of the graphics capability.
+    void blankIntoSleep() {
+        if (idleBlankTurnsOff(mode, off, noGraphics, 60000u)) systemSleepOff();
+        look();
+    }
+    // idleMacMayBeOn -> idleRelight -> opd2515_buttons_follow_mac_display(true).
+    void look() {
+        if (!asked || wakeDue) return;
+        if (macRelights(mac, noGraphics, lid) && opd2515_buttons::macLightsPanel(off, macOffEpoch, epoch)) change(false);
+    }
+    void graphics(bool on) { noGraphics = !on; if (on) look(); }
+    void calledOff() { look(); }      // kIOMessageSystemWillNotSleep
+    void poweredOn() { look(); }      // kIOMessageSystemHasPoweredOn
+    void power(bool on) { macPowerNote(mac, on, ++now); if (on) look(); }
+    void display(bool on) { macDisplayNote(mac, on, ++now); if (on) look(); }
+    void powerKey() { change(!off); }
+    // sysScreenOn: a wake that is not dark lights the panel with a wake key, then it looks again.
+    void driverWake(bool dark) {
+        wakeDue = false;
+        if (!dark && off) change(false);
+        look();
+    }
+};
+
+static void testPanelAfterSleepBlank() {
+    // A driver vetoes the sleep, or input of an external keyboard calls it off, before either signal said off: macOS
+    // stays in a dark wake, then wakes fully.
+    PanelRig v;
+    v.display(true);
+    v.power(true);
+    v.graphics(false);
+    v.blankIntoSleep();
+    CHECK(v.off);
+    v.calledOff();
+    v.poweredOn();
+    CHECK(v.off); // no graphics yet: macOS's display is off
+    v.graphics(true);
+    CHECK(!v.off);
+
+    // Called off after both signals said off: the panel waits until neither does.
+    PanelRig b;
+    b.display(true);
+    b.power(true);
+    b.display(false);
+    b.power(false);
+    b.graphics(false);
+    b.blankIntoSleep();
+    CHECK(b.off);
+    b.graphics(true);
+    CHECK(b.off);
+    b.power(true);
+    CHECK(b.off);
+    b.display(true);
+    CHECK(!b.off);
+
+    // idle_sleep=1: sleep from the Apple menu with the screen on, the driver's sleep does not run, an external keyboard
+    // wakes the system. Neither signal changes; the graphics capability coming back lights the panel.
+    PanelRig m;
+    m.mode = kIdleScreen;
+    m.display(true);
+    m.power(true);
+    m.graphics(false);
+    m.blankIntoSleep();
+    CHECK(m.off);
+    m.graphics(true);
+    CHECK(!m.off);
+
+    // The driver's sleep, then a dark wake that a keyboard turns into a full one later.
+    PanelRig d;
+    d.graphics(false);
+    d.blankIntoSleep();
+    CHECK(d.off);
+    d.wakeDue = true;
+    d.poweredOn();
+    d.driverWake(true);
+    CHECK(d.off);
+    d.graphics(true);
+    CHECK(!d.off);
+    // A full wake within the driver's wake: the graphics capability comes back first, sysScreenOn lights the panel.
+    PanelRig w;
+    w.graphics(false);
+    w.blankIntoSleep();
+    w.wakeDue = true;
+    w.graphics(true);
+    CHECK(w.off);
+    w.driverWake(false);
+    CHECK(!w.off);
+    // The capability back while the panel goes off.
+    PanelRig r;
+    r.graphics(false);
+    r.noGraphics = false;
+    r.systemSleepOff();
+    r.look();
+    CHECK(!r.off);
+
+    // What keeps it dark: a closed cover, a press of the power key, and a panel the power key had turned off before.
+    PanelRig c;
+    c.graphics(false);
+    c.blankIntoSleep();
+    c.lid = true;
+    c.graphics(true);
+    CHECK(c.off);
+    PanelRig k;
+    k.graphics(false);
+    k.blankIntoSleep();
+    k.powerKey();
+    k.powerKey();
+    CHECK(k.off);
+    k.graphics(true);
+    k.power(true);
+    k.display(true);
+    CHECK(k.off);
+    PanelRig p;
+    p.powerKey();
+    p.graphics(false);
+    p.blankIntoSleep();
+    p.graphics(true);
+    CHECK(p.off && !p.asked);
 }
 
 static void testFreeze() {
@@ -795,6 +1026,8 @@ int main() {
     testBlank();
     testSleepOnItsWay();
     testMacSignals();
+    testBlankSlot();
+    testPanelAfterSleepBlank();
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
     testAlarms();
@@ -802,6 +1035,6 @@ int main() {
     testRailSets();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (17/17 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (19/19 suites)\n");
     return 0;
 }

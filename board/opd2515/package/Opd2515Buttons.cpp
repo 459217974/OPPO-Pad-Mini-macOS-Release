@@ -739,19 +739,29 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
 }
 
 // The system sleeps now. macOS leaves the panel on when it sleeps for a closed cover or from the Apple menu. The keys
-// that lock the screen are left out: they would count as user activity and cancel the sleep.
-extern "C" void opd2515_buttons_system_sleep(void) {
-    applyScreenOffState(true, "system sleep", false);
+// that lock the screen are left out: they would count as user activity and cancel the sleep. Like macOS's display off,
+// it lets macOS's display on light the panel again (opd2515_buttons_follow_mac_display). True: the panel went off here.
+extern "C" bool opd2515_buttons_system_sleep(void) {
+    if (!gScreenLock) return false;
+    IOLockLock(gScreenLock);
+    const bool change = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u;
+    if (change) {
+        applyScreenOffHardwareLocked(true, "system sleep", true);
+        gMacOffEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);
+    }
+    IOLockUnlock(gScreenLock);
+    return change;
 }
 
 // macOS turned its display off or on again. Off sends no lock request: the lock keys count as user activity, which
 // can light macOS's display behind the dark panel, and macOS locks by itself as set in System Settings. On applies only
-// to a panel that went off here and has not changed since, so it never undoes the power key. True: the panel changed.
+// to a panel that went off for macOS and has not changed since (macLightsPanel). True: the panel changed.
 extern "C" bool opd2515_buttons_follow_mac_display(bool on) {
     if (!gScreenLock) return false;
     IOLockLock(gScreenLock);
     const bool off = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u;
-    const bool change = on ? off && gMacOffEpoch == __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE) : !off;
+    const bool change = on ? opd2515_buttons::macLightsPanel(off, gMacOffEpoch, __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE))
+                           : !off;
     if (change) {
         applyScreenOffHardwareLocked(!on, "macos", true);
         if (!on) gMacOffEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);

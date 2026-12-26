@@ -128,12 +128,54 @@ class KernelDefaults(unittest.TestCase):
         # as user activity and cancel the sleep.
         off = thermal[thermal.index("static void idleScreenOff("):]
         off = off[:off.index("\n}\n")]
-        self.assertIn("opd2515_buttons_system_sleep();", off)
+        self.assertIn("opd2515_buttons_system_sleep()", off)
         self.assertNotIn("opd2515_buttons_set_screen_off", off)
         # A blank waits for macOS's report in looks kBlankOffWaitMs apart, each from the time of the look before.
-        wait = thermal[thermal.index("static void idleBlankWait("):]
+        wait = thermal[thermal.index("static void idleBlankLater("):]
         wait = wait[:wait.index("\n}\n")]
         self.assertIn("thread_call_enter_delayed(gIdle.blank, mach_absolute_time() + wait)", wait)
+
+    def body(self, text: str, head: str) -> str:
+        # The definition, not a declaration ahead of it.
+        at = text.index(head)
+        while text[at:text.index("\n", at)].rstrip().endswith(";"):
+            at = text.index(head, at + 1)
+        part = text[at:]
+        return part[:part.index("\n}\n")]
+
+    def test_a_waiting_blank_keeps_its_slot(self) -> None:
+        # A wait looks again at the same blank; only a final decision frees the slot (opd2515_lpm::BlankSlot).
+        thermal = source("Opd2515ThermalPower.cpp")
+        decide = self.body(thermal, "static void idleBlankDecide(")
+        self.assertIn("blankSlotPeek(gIdle.waiting, &arms)", decide)
+        self.assertIn("blankSlotSettle(gIdle.waiting, blankAt, arms, action)", decide)
+        self.assertNotIn("__atomic_exchange_n", decide)
+        self.assertIn("if (next != 0u) idleBlankWait(next);", decide)
+        self.assertIn("blankSlotArm(gIdle.waiting, blankAt)", self.body(thermal, "static void idleBlankWait("))
+
+    def test_a_panel_off_for_sleep_goes_on_with_macos(self) -> None:
+        # The blank into sleep and the driver's sleep turn the panel off like macOS's display off: macOS's on lights it
+        # whenever macOS may have turned its display on, also when the driver's own wake does not run.
+        thermal = source("Opd2515ThermalPower.cpp")
+        buttons = source("Opd2515Buttons.cpp")
+        sleep = self.body(buttons, 'extern "C" bool opd2515_buttons_system_sleep(')
+        self.assertIn("gMacOffEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);", sleep)
+        self.assertIn("opd2515_buttons::macLightsPanel(", self.body(buttons, 'extern "C" bool opd2515_buttons_follow_mac_display('))
+        off = self.body(thermal, "static void idleScreenOff(")
+        self.assertIn("idleMacOff();", off)
+        self.assertIn("idleMacMayBeOn();", off)
+        self.assertIn("if (opd2515_buttons_system_sleep()) idleMacOff();", self.body(thermal, "static int sysSleep("))
+        self.assertIn("__atomic_store_n(&gIdle.asked, 1u", self.body(thermal, "static void idleMacOff("))
+        capability = self.body(thermal, "static IOReturn sysCapability(")
+        self.assertIn("idleMacMayBeOn();", capability[capability.index("if (graphics)"):])
+        announced = self.body(thermal, "static IOReturn sysAnnounced(")
+        self.assertIn("idleMacMayBeOn();", announced[announced.index("kIOMessageSystemWillNotSleep ||"):])
+        self.assertIn("idleMacMayBeOn();", self.body(thermal, "static void idleOnSignal("))
+        self.assertIn("idleMacMayBeOn();", self.body(thermal, "static void sysScreenOn("))
+        may = self.body(thermal, "static void idleMacMayBeOn(")
+        self.assertIn("gSys.wakeDue", may)
+        self.assertIn("thread_call_enter(gIdle.relight)", may)
+        self.assertIn("opd2515_lpm::macRelights(", self.body(thermal, "static void idleRelight("))
 
 if __name__ == "__main__":
     unittest.main()
