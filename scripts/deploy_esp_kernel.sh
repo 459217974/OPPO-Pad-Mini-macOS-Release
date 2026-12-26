@@ -48,8 +48,14 @@ Examples:
   # 2. Stage offline dual-boot tree into a local folder (0 writes to tablet!)
   bash scripts/deploy_esp_kernel.sh --target /tmp/esp-stage --slot stable --promote-stable --apply
 
-  # 3. Deploy a new test kernel to mounted unixnu_esp `next` slot (leaves `stable` untouched!)
-  bash scripts/deploy_esp_kernel.sh --target /Volumes/UNIXNU_ESP --slot next --apply
+  # 3. Deploy a new test kernel to the unixnu_esp `next` slot (leaves `stable` untouched!).
+  #    On the tablet, as root: find unixnu_esp by its driver, take a write lease and mount it
+  #    without Finder seeing it (unmount it first if it is mounted already):
+  #      DEV=/dev/$(ioreg -r -c Opd2515EspBlockDevice -l | awk -F'"' '/"BSD Name" = /&&!n{n=$4} END{print n}')
+  #      sysctl kern.opd2515.esp_rw_lease=180; mkdir -p /private/tmp/opd-esp-rw
+  #      diskutil mount -mountOptions nobrowse -mountPoint /private/tmp/opd-esp-rw "$DEV"
+  bash scripts/deploy_esp_kernel.sh --target /private/tmp/opd-esp-rw --slot next --apply
+  #    then: diskutil unmount "$DEV"; sysctl kern.opd2515.esp_rw_lease=0
 EOF
 }
 
