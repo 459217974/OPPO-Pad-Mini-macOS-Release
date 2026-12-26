@@ -1361,7 +1361,8 @@ def gate_c_host_unit_test(
     service_mm, monitor_mm = ROOT / "tests/unlock_service_host_test.mm", UNLOCK_DIR / "OPDIdleDisplayMonitor.mm"
     if run_macos and service_mm.is_file() and monitor_mm.is_file():
         jobs.append(lambda: _run_unlock_mm(service_mm.stem, service_mm, (monitor_mm, UNLOCK_DIR / "OPDPowerStateRelay.mm",
-                                                                              UNLOCK_DIR / "OPDScreenLockDelay.mm")))
+                                                                              UNLOCK_DIR / "OPDScreenLockDelay.mm",
+                                                                              UNLOCK_DIR / "OPDSessionAgents.mm")))
 
     pen_bridge_m = ROOT / "tests/pen_bridge_host_test.m"
     if run_macos and pen_bridge_m.is_file():

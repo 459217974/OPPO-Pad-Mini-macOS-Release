@@ -326,6 +326,9 @@ public struct OPDLockScreenPressLog: Sendable {
 ///     field      ... field + 28   password field, 160 wide, with 28 pt buttons 6 pt beside it
 ///     field - 24 ... field - 8    hint text
 ///
+/// These are points at every display scale: a larger scale leaves fewer points on the screen, and the
+/// field and its buttons take up more of it. Only `field` depends on the height of the screen.
+///
 /// The clock and the menus for power and input sources are at the top.
 public enum OPDLockScreenPlacement {
     /// The password field, both text fields of "Other User" and the pop-up button lie below this height
@@ -351,7 +354,8 @@ public enum OPDLockScreenPlacement {
     }
 
     /// The area whose touches ask for the keyboard: the password field and the user name above it. The
-    /// sides end before the buttons next to the field and the top before the pop-up button and the avatar.
+    /// sides end 2 pt before the buttons next to the field, which leaves 4 pt beside the field, and the top
+    /// before the pop-up button and the avatar.
     /// Fingers tend to land low and only text is below the field, so most of the tolerance is there.
     public static func passwordTouchArea(in screen: CGRect) -> CGRect {
         let halfWidth: CGFloat = 84
