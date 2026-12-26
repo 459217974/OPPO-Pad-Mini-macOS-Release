@@ -65,6 +65,7 @@ FILES: dict[str, tuple[str, ...]] = {
     "tests/wifi_host_test.cpp": (TEST,),
     "tools/tablet/OPDUpdater/OPDUpdaterCore.swift": (VALUE,),
     "tools/tablet/aks-fv-check.sh": (RULE,),
+    "tools/upgrade_26c91_unattended.sh": (NAME,),
 }
 
 # Files that belong to a build of [os_overrides] only.

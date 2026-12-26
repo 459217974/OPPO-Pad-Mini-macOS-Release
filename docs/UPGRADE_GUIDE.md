@@ -401,6 +401,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
 - **直接按电源键会进入上次选过的系统**，不一定是 Android。每次要进 Android，都在关机后按住音量上键再按电源键，选 `Normal Boot`；选过以后，中途重启也会回到 Android。
 - **严禁使用 `--init-data`**，它会清空数据。也不要替换启动分区里的 `scratch-data.img`，数据区与它绑定，换掉后数据卷不能挂载。
 - 所有写入都在原厂 Android（Root ADB）下进行。`scripts/android_partition.py` 不带 `--write` 时只读取和比较；写入要用 `--confirm-partition` 和 `--confirm-bytes` 写明目标分区和容量。
+- 不想按键时用 `tools/upgrade_26c91_unattended.sh`：它从 macOS 把平板的 `ABL_normal.efi` 复制到启动分区，加一个由 UniXNU 启动 Android 的菜单项，在 Android 里写入后 `adb reboot` 回到 BDS 的默认项 `macOS 27.3`。写入的 `unixnu.toml` 把 `fallback` 设为这个 Android 项、`max_failures = 2`，27.3.1 两次没有起来时自动进 Android。它不备份数据区，用法和环境变量见脚本开头。
 - 电脑的磁盘要放得下已使用的数据，平板 Android 的 `/data` 要有 256 MiB 临时空间。电脑上要有 `adb`、`mtools` 和 `zstd`（`brew install mtools zstd`）；没有 `zstd` 时备份不压缩。
 
 ### 8.2 编译和备份
