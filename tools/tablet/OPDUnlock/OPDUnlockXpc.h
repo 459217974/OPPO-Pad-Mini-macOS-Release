@@ -26,6 +26,11 @@ using RequestHandler = std::function<std::string(std::string &request, const aud
 
 // Answers requests on `listener`. Connections are served in parallel; `failed` is called when the listener is unusable.
 inline void serveXpc(xpc_connection_t listener, RequestHandler handler, void (^failed)(const char *why)) {
+    // The listener lives as long as the process: under ARC the caller's temporary is released when this returns, and a
+    // listener whose last reference goes is invalidated, so the Mach service would answer nobody.
+    static xpc_connection_t kept;
+    kept = listener;
+    (void)kept;
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     xpc_connection_set_event_handler(listener, ^(xpc_object_t event) {
         if (xpc_get_type(event) != XPC_TYPE_CONNECTION) {
