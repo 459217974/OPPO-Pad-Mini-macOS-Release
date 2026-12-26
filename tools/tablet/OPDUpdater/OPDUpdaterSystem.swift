@@ -50,7 +50,34 @@ enum OPDDurableFile {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw OPDUpdaterSysError.stateInvalid("open \(url.lastPathComponent): errno \(errno)") }
         defer { close(fd) }
-        if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+        // The tests only end the process, and the disk of the computer is shared with everything else that runs on it.
+        let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
+        if isolated || fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+    }
+
+    /// The same for files and bundles. Only the last file waits for the disk's own cache, which holds the others too.
+    static func flushTrees(_ roots: [URL]) throws {
+        var last: URL?
+        func write(_ file: URL) throws {
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw OPDUpdaterSysError.stateInvalid("open \(file.lastPathComponent): errno \(errno)") }
+            defer { close(fd) }
+            guard fsync(fd) == 0 else { throw OPDUpdaterSysError.stateInvalid("fsync \(file.lastPathComponent): errno \(errno)") }
+            last = file
+        }
+        for root in roots {
+            guard try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+                try write(root)
+                continue
+            }
+            var failure: Error?
+            let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) { failure = $1; return false }
+            while let file = files?.nextObject() as? URL {
+                if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { try write(file) }
+            }
+            if let failure { throw failure }
+        }
+        if let last { try flush(last) }
     }
 
     /// Renames `tmp` over `dst` once its content is on the disk.
@@ -63,7 +90,7 @@ enum OPDDurableFile {
     }
 }
 
-/// Ends the process after a given number of replaced files, for tests/test_ota_pipeline.py. Only works on the mock ESP.
+/// Ends the process after a given number of replaced or removed files, for tests/test_ota_pipeline.py. Only works on the mock ESP.
 enum OPDPowerLossTest {
     private static var writes = 0
 
@@ -170,6 +197,12 @@ public enum OPDSystemProbe {
     }
 
     public static func writeSysctlInt(_ name: String, value: Int32) -> Int32 {
+        if let dir = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"], !dir.isEmpty {
+            let log = URL(fileURLWithPath: dir).appendingPathComponent("sysctl.log")
+            let old = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            try? Data("\(old)\(name)=\(value)\n".utf8).write(to: log)
+            return 0
+        }
         var v = value
         if sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) != 0 {
             return errno
@@ -265,6 +298,7 @@ public enum OPDSystemProbe {
         guard rename(tmp.path, path.path) == 0 else {
             throw OPDUpdaterSysError.stateInvalid("rename \(path.lastPathComponent): errno \(errno)")
         }
+        OPDPowerLossTest.countWrite()
     }
 
     public static func isoTimestampNow() -> String {
@@ -1320,6 +1354,24 @@ public final class OPDUpdaterEngine {
         try OPDDurableFile.replace(dst: tomlURL, with: tmp)
     }
 
+    /// Copies that a power loss left unfinished take the room that the next update needs.
+    private static func removeUnfinishedCopies(in uniDir: URL) {
+        let payloads = uniDir.appendingPathComponent("Payloads")
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: payloads.path)) ?? []
+        where name.hasPrefix(".kernel-") && name.hasSuffix(".ota-tmp") {
+            try? FileManager.default.removeItem(at: payloads.appendingPathComponent(name))
+        }
+    }
+
+    /// The record goes first: one that names a missing folder could never be completed.
+    private static func forgetPending(_ state: inout OPDUpdaterPersistentState) throws {
+        guard let pending = state.pendingCommit else { return }
+        state.pendingCommit = nil
+        try OPDSystemProbe.saveState(state)
+        try? FileManager.default.removeItem(atPath: pending.pendingDir)
+        OPDPowerLossTest.countWrite()
+    }
+
     private static func copyAtomicVerified(from src: URL, to dst: URL, expectedSha: String) throws {
         let dir = dst.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1449,8 +1501,8 @@ public final class OPDUpdaterEngine {
         // Check the final arguments after local build overrides, before taking a writable ESP lease.
         if hasKernelPayload { try OPDUnixnuToml.validateUpgradeArgs(effectiveKernelArgs) }
 
-        // The staged companions are recorded before the boot files change: whatever a power loss leaves behind, a new kernel
-        // that starts finds its companions, and an old one drops them.
+        // The staged companions are recorded while the stable slot is the default: whatever a power loss leaves behind, a new
+        // kernel that starts finds its companions, and an old one drops them.
         var state = OPDSystemProbe.loadState()
         let previousPending = state.pendingCommit
         let pendingBase = OPDSystemProbe.supportDirURL.appendingPathComponent(OPDUpdaterConstants.pendingDirName)
@@ -1487,7 +1539,7 @@ public final class OPDUpdaterEngine {
         var nextTouched = false  // a file of the next slot is about to change
         var nextSelected = false // the next slot is complete and starts at the next boot
         do {
-            try OPDSystemProbe.saveState(state)
+            if !hasKernelPayload { try OPDSystemProbe.saveState(state) }
             // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
             if !effectiveComponents.isEmpty {
                 onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入更新组件…", fraction: 0.65))
@@ -1495,6 +1547,7 @@ public final class OPDUpdaterEngine {
                     let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                     let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
                     let existingToml = try String(contentsOf: tomlURL, encoding: .utf8)
+                    removeUnfinishedCopies(in: uniDir)
 
                     // Guardrail: never allow any manifest component to overwrite stable slot or IDENTITY.BIN / scratch-data.img
                     for comp in effectiveComponents {
@@ -1516,15 +1569,15 @@ public final class OPDUpdaterEngine {
                         }
                         if rel.localizedCaseInsensitiveContains("kernel-next") && !nextTouched {
                             // Until every file of the next slot is in place, the tablet has to start the stable slot.
-                            state.nextWrittenBootSession = OPDSystemProbe.readBootSession()
-                            try OPDSystemProbe.saveState(state)
-                            nextTouched = true
                             let stableKernel = uniDir.appendingPathComponent("Payloads/kernel-stable.macho")
                             if OPDUnixnuToml.parse(existingToml).defaultEntry != "macos-stable",
                                FileManager.default.fileExists(atPath: stableKernel.path) {
                                 try writeBootConfig(OPDUnixnuToml.patchForRollback(existingToml), to: tomlURL)
                                 sync()
                             }
+                            nextTouched = true
+                            state.nextWrittenBootSession = OPDSystemProbe.readBootSession()
+                            try OPDSystemProbe.saveState(state)
                         }
                         if let downloaded = fetchedAssets[comp.assetName] {
                             try copyAtomicVerified(from: downloaded, to: targetURL, expectedSha: comp.sha256)
@@ -1555,6 +1608,7 @@ public final class OPDUpdaterEngine {
 
                     // Patch ONLY macos-next args + default="macos-next", after every payload is on the disk
                     if hasKernelPayload {
+                        if !nextTouched { try OPDSystemProbe.saveState(state) }
                         sync()
                         let patchedToml = try OPDUnixnuToml.patchForStageNext(existingToml, nextArgs: effectiveKernelArgs)
                         try writeBootConfig(patchedToml, to: tomlURL)
@@ -1574,6 +1628,13 @@ public final class OPDUpdaterEngine {
         }
         if let previousPending { try? FileManager.default.removeItem(atPath: previousPending.pendingDir) }
         state = OPDSystemProbe.loadState()
+        // After failed starts Boot Guard keeps starting the stable slot, whatever the default is, until its record is cleared.
+        if nextSelected && curSt.bootGuard.tripped {
+            let rc = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
+            guard rc == 0 else {
+                throw OPDUpdaterSysError.stateInvalid("Boot Guard still blocks the next slot: errno \(rc). Install the update again.")
+            }
+        }
 
         // Without a new kernel the companions are installed right away.
         if installNow && !manifest.companions.isEmpty {
@@ -1806,6 +1867,7 @@ public final class OPDUpdaterEngine {
         guard targets.count == files.count else {
             throw OPDUpdaterSysError.invalidPackage("Duplicate companion target")
         }
+        try OPDDurableFile.flushTrees(files.map(\.source))
         do {
             for (source, target) in files {
                 // Pin the parent through rollback, including in the user's writable home.
@@ -1996,9 +2058,7 @@ public final class OPDUpdaterEngine {
                     tripped: bootGuard.tripped,
                     reason: reason
                 )
-                try? FileManager.default.removeItem(atPath: p.pendingDir)
-                state.pendingCommit = nil
-                try OPDSystemProbe.saveState(state)
+                try forgetPending(&state)
             }
             return ("rolled_back_kept_old", status())
         case .commitNow:
@@ -2007,9 +2067,7 @@ public final class OPDUpdaterEngine {
             for (k, v) in hashes { state.installedCompanionSha256[k] = v }
             state.lastCommittedRelease = p.release
             state.lastCommittedGitSha = p.gitSha
-            try? FileManager.default.removeItem(atPath: p.pendingDir)
-            state.pendingCommit = nil
-            try OPDSystemProbe.saveState(state)
+            try forgetPending(&state)
             return ("committed", status())
         }
     }
@@ -2035,6 +2093,12 @@ public final class OPDUpdaterEngine {
             }
 
             let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
+            removeUnfinishedCopies(in: uniDir)
+            // The default can be the stable slot here, after a rollback for example. While its files change, the next slot starts.
+            if parsed.defaultEntry != "macos-next" {
+                try writeBootConfig(OPDUnixnuToml.patch(existingToml, defaultEntry: "macos-next"), to: tomlURL)
+                sync()
+            }
             let suffixes = ["", ".adt", ".vroot", ".trustcache", ".gpuaddon"]
             var copied: [(URL, String)] = []
             for suf in suffixes {
@@ -2072,11 +2136,7 @@ public final class OPDUpdaterEngine {
         }
         // Clear pending companions if any so stable stays intact
         var state = OPDSystemProbe.loadState()
-        if let p = state.pendingCommit {
-            try? FileManager.default.removeItem(atPath: p.pendingDir)
-            state.pendingCommit = nil
-            try? OPDSystemProbe.saveState(state)
-        }
+        try? forgetPending(&state)
         _ = OPDSystemProbe.writeSysctlInt("kern.opd2515.boot_guard_confirm", value: 2)
         return status()
     }

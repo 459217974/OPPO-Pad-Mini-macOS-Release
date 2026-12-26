@@ -884,16 +884,19 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
     )
     EXIT_FILES = (f"{UNLOCK}/opd-exit", "Library/LaunchDaemons/org.unixnu.opd-exit.plist")
 
-    def _signed_release(self, work: Path) -> tuple[Path, str]:
-        """v0.6.0 with a complete kernel set and all kits."""
+    VERSIONS = {"new": ("v0.6.0", "cafe0600"), "newer": ("v0.6.1", "cafe0601")}
+
+    def _signed_release(self, work: Path, name: str = "new") -> tuple[Path, str]:
+        """A release with a complete kernel set and all kits, whose files are marked with `name`."""
+        version, sha = self.VERSIONS[name]
         key = work / "key"
         key.write_text(hashlib.sha256(b"interrupted update test").hexdigest(), encoding="utf-8")
-        image = work / "boot.img"
-        make_synthetic_boot_img(image, {n: f"new {n}".encode() for n in self.PAYLOADS}, "cpus=8 set=new")
-        out = work / "release"
-        args = ["--boot-img", str(image), "--release", "v0.6.0", "--git-sha", "cafe0600", "--min-efi-version", "",
+        image = work / f"{name}.img"
+        make_synthetic_boot_img(image, {n: f"{name} {n}".encode() for n in self.PAYLOADS}, f"cpus=8 set={name}")
+        out = work / f"release-{name}"
+        args = ["--boot-img", str(image), "--release", version, "--git-sha", sha, "--min-efi-version", "",
                 "--key", str(key), "--out", str(out)]
-        for _, _, _, archive in make_kits(work / "kits", "new"):
+        for _, _, _, archive in make_kits(work / f"kits-{name}", name):
             args += ["--companion", str(archive)]
         return out, run_manifest_builder(args)
 
@@ -923,13 +926,13 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
             **self._boot("next", "one"),
         }
 
-    @staticmethod
-    def _boot(slot: str, session: str, new: bool = False) -> dict[str, str]:
-        version = "release=v0.6.0 git=cafe0600" if new else "release=v0.5.2 git=0000aaaa"
+    @classmethod
+    def _boot(cls, slot: str, session: str, name: str = "old", tripped: int = 0) -> dict[str, str]:
+        version = "release={} git={}".format(*cls.VERSIONS.get(name, ("v0.5.2", "0000aaaa")))
         return {
             "OPD_OTA_MOCK_BOOT_SESSION": session,
             "OPD_OTA_MOCK_BUILD_INFO": f"{version} abi=v1 boot=esp vroot=any esp_found=1 esp_rw=0",
-            "OPD_OTA_MOCK_BOOT_GUARD": f"sdam=1 sz=0x04 wr=1 state=valid slot={slot} pending=0 fails=0 tripped=0 wdog=0 "
+            "OPD_OTA_MOCK_BOOT_GUARD": f"sdam=1 sz=0x04 wr=1 state=valid slot={slot} pending=0 fails=0 tripped={tripped} wdog=0 "
                                        "timeout=120 ws_pid=100 confirmed=1 raw=0x0",
         }
 
@@ -976,7 +979,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         def staged(root: Path, env: dict[str, str]) -> dict[str, str]:
             rc, res = self._run_updater(stage, env)
             self.assertEqual(rc, 0, res)
-            return self._boot("next", "two", new=True)
+            return self._boot("next", "two", name="new")
 
         def committed(root: Path, env: dict[str, str]) -> dict[str, str]:
             env = {**env, **staged(root, env)}
@@ -987,9 +990,11 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         def after_stage(root: Path, env: dict[str, str]) -> None:
             booted = self._boot_set(root)
             self.assertIn(booted, ("stable", "new"))
-            env = {**env, **self._boot("next" if booted == "new" else "stable", "two", new=booted == "new")}
+            env = {**env, **self._boot("next" if booted == "new" else "stable", "two", booted)}
             rc, res = self._run_updater(["commit-pending", "--json"], env)
-            self.assertEqual((rc, res["data"]["action"]), (0, "committed" if booted == "new" else "rolled_back_kept_old"))
+            self.assertEqual(rc, 0, res)
+            # Without a record the power went before anything of the update was in place.
+            self.assertIn(res["data"]["action"], ("committed",) if booted == "new" else ("rolled_back_kept_old", "no_pending"))
             self.assertEqual(self._kit_versions(root), {"new" if booted == "new" else "old"})
             rc, res = self._run_updater(stage, env)
             self.assertEqual(rc, 0, res)
@@ -998,8 +1003,34 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
 
         def after_commit(root: Path, env: dict[str, str]) -> None:
             rc, res = self._run_updater(["commit-pending", "--json"], env)
-            self.assertEqual((rc, res["data"]["action"]), (0, "committed"), res)
+            self.assertEqual(rc, 0, res)
+            self.assertIn(res["data"]["action"], ("committed", "no_pending"))
+            self.assertTrue(res["data"]["status"]["canPromoteStable"])
             self.assertEqual(self._kit_versions(root), {"new"})
+
+        newer, _ = self._signed_release(work, "newer")
+        stage_newer = ["stage-next", "--local", str(newer), "--json"]
+
+        def staged_only(root: Path, env: dict[str, str]) -> dict[str, str]:
+            staged(root, env)
+            return {}
+
+        def after_second_stage(root: Path, env: dict[str, str]) -> None:
+            booted = self._boot_set(root)
+            self.assertIn(booted, ("stable", "new", "newer"))
+            env = {**env, **self._boot("stable" if booted == "stable" else "next", "two", booted)}
+            rc, res = self._run_updater(["commit-pending", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(self._kit_versions(root), {"old" if booted == "stable" else booted})
+
+        def rolled_back(root: Path, env: dict[str, str]) -> dict[str, str]:
+            env = committed(root, env)
+            rc, res = self._run_updater(["rollback", "--json"], env)
+            self.assertEqual((rc, res["data"]["defaultEntry"]), (0, "macos-stable"), res)
+            return env
+
+        def after_promote_of_rolled_back(root: Path, env: dict[str, str]) -> None:
+            self.assertIn(self._boot_set(root), ("stable", "new"))
 
         def after_promote(root: Path, env: dict[str, str]) -> None:
             self.assertEqual(self._boot_set(root), "new")
@@ -1010,6 +1041,25 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         self.assertGreaterEqual(lose_power(lambda *_: {}, stage, after_stage), 7)
         self.assertGreaterEqual(lose_power(staged, ["commit-pending", "--json"], after_commit), len(self.KIT_FILES))
         self.assertGreaterEqual(lose_power(committed, ["promote-stable", "--json"], after_promote), 6)
+        for done in work.glob("*-[0-9]*"):
+            shutil.rmtree(done, ignore_errors=True)
+        self.assertGreaterEqual(lose_power(staged_only, stage_newer, after_second_stage), 7)
+        self.assertGreaterEqual(lose_power(rolled_back, ["promote-stable", "--json"], after_promote_of_rolled_back), 7)
+
+    def test_update_after_failed_starts_can_start(self) -> None:
+        work = self.td / "tripped"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        env = self._old_tablet(work, pub_hex)
+        env.update(self._boot("stable", "one", "old", tripped=1))
+        # A copy that a power loss left unfinished.
+        leftover = work / "esp/EFI/UniXNU/Payloads/.kernel-stable.macho.gpuaddon.ota-tmp"
+        leftover.write_text("half", encoding="utf-8")
+        rc, res = self._run_updater(["stage-next", "--local", str(release), "--json"], env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(self._boot_set(work), "new")
+        self.assertFalse(leftover.exists())
+        self.assertEqual((work / "esp/sysctl.log").read_text(encoding="utf-8"), "kern.opd2515.boot_guard_confirm=2\n")
 
     def test_update_from_the_previous_release(self) -> None:
         work = self.td / "upgrade"
@@ -1026,7 +1076,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         # The new files have not started yet, so they must not become the stable slot.
         self.assertFalse(res["data"]["canPromoteStable"])
 
-        env.update(self._boot("next", "two", new=True))
+        env.update(self._boot("next", "two", name="new"))
         rc, res = self._run_updater(["commit-pending", "--json"], env)
         self.assertEqual((rc, res["data"]["action"]), (0, "committed"), res)
         self.assertEqual(self._kit_versions(work), {"new"})

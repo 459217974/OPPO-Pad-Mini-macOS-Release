@@ -992,25 +992,10 @@ def _extract_addon_macho_cdhashes(addon_path: Path, work_dir: Path) -> dict[str,
     bin/unixnu-absentd, bin/unixnu-session-restorer) are always registered in the owner
     trustcache so AMFI never SIGKILLs mount-phase-1 at boot.
     """
-    data = addon_path.read_bytes()
-    if len(data) < 24 or data[:8] != b"NGPUADD2":
-        raise ValueError(f"{addon_path}: invalid NGPUADD2 header")
-    count, reserved, total_bytes = struct.unpack_from("<IIQ", data, 8)
-    if reserved != 0 or total_bytes != len(data) or count == 0 or count > 4096:
-        raise ValueError(f"{addon_path}: malformed NGPUADD2 header")
     out: dict[str, str] = {}
     stage = work_dir / "addon-macho-cdhash"
     stage.mkdir(parents=True, exist_ok=True)
-    at = 24
-    for idx in range(count):
-        plen, _mode, size, packed = struct.unpack_from("<IIQQ", data, at)
-        at += 24
-        name = data[at : at + plen].rstrip(b"\x00").decode("utf-8", errors="replace")
-        at += (plen + 7) & ~7
-        body = zlib.decompress(data[at : at + packed])
-        if len(body) != size:
-            raise ValueError(f"{addon_path}: decompressed size mismatch for {name}")
-        at += (packed + 7) & ~7
+    for idx, (name, _, body) in enumerate(_addon_records(addon_path)):
         if len(body) >= 4 and body[:4] in _MACHO_MAGICS:
             tmp_bin = stage / f"macho_{idx}"
             tmp_bin.write_bytes(body)
@@ -1047,6 +1032,43 @@ def merge_gpu_addon(original: Path, rebuilt: Path, output: Path) -> None:
     validate_gpu_addon(output)
 
 
+def gpu_build_environment(environ: dict[str, str]) -> dict[str, str]:
+    """The environment of the account that builds, which is root in the updater service. Raises if tools are missing."""
+    env = dict(environ)
+    home = Path(env.get("HOME") or Path.home())
+    cargo_home = Path(env.get("CARGO_HOME") or home / ".cargo")
+    env["CARGO_HOME"] = str(cargo_home)
+    env["RUSTUP_HOME"] = env.get("RUSTUP_HOME") or str(home / ".rustup")
+    env["PATH"] = os.pathsep.join(filter(None, (
+        env.get("PATH"), str(cargo_home / "bin"), "/opt/homebrew/opt/rustup/bin",
+        "/opt/homebrew/opt/bison/bin", "/opt/homebrew/bin", "/usr/local/bin",
+    )))
+    tools = ("rustup", "cargo", "rustc", "xcrun", "ninja", "bison", "glslangValidator",
+             "glslc", "spirv-val", "llvm-as", "llvm-objcopy")
+    missing = [name for name in tools if not shutil.which(name, path=env["PATH"])]
+    hint = (f"GPU build account uid={os.geteuid()}, RUSTUP_HOME={env['RUSTUP_HOME']}. "
+            "Install Rust 1.98.0 with rust-src for that account and select full Xcode 27 "
+            "with the macOS 27 SDK. See docs/BUILD_FROM_SOURCE.md.")
+    if missing:
+        raise RuntimeError(f"Missing GPU tools: {', '.join(missing)}. {hint}")
+
+    def probe(*args: str) -> str:
+        result = subprocess.run(args, env=env, text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise RuntimeError(f"{' '.join(args)}: {result.stderr.strip()}. {hint}")
+        return result.stdout.strip()
+
+    sdk = probe("xcrun", "--sdk", "macosx", "--show-sdk-version")
+    if not sdk.split(".")[0].isdigit() or int(sdk.split(".")[0]) < 27:
+        raise RuntimeError(f"Unsupported macOS SDK {sdk}. {hint}")
+    probe("xcrun", "--find", "xcodebuild")
+    probe("rustup", "which", "--toolchain", "1.98.0", "cargo")
+    sysroot = Path(probe("rustc", "+1.98.0", "--print", "sysroot"))
+    if not (sysroot / "lib/rustlib/src/rust/library/core/src/lib.rs").is_file():
+        raise RuntimeError(f"Missing rust-src. {hint}")
+    return env
+
+
 def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path | None = None) -> tuple[Path, Path]:
     """Assemble a per-build pair. A failed update must never poison the imported ESP cache."""
     runtime = unixnu / RUNTIME_REL
@@ -1069,8 +1091,7 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         if (built.get("component") != revision or built.get("target") != "macos27"
                 or not (plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister").is_file()):
             # UniXNU's Rust bridge builder uses hashlib.file_digest (Python 3.11+).
-            env = dict(os.environ)
-            env["PATH"] = os.pathsep.join([env["PATH"], "/opt/homebrew/bin", "/usr/local/bin"])
+            env = gpu_build_environment(dict(os.environ))
             python = sys.executable
             if sys.version_info < (3, 11):
                 candidates = ("python3.12", "python3.13", "python3.14", "python3.11", "python3.15")
@@ -1087,9 +1108,6 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         for bundle in ("NativeAdrenoMetal.bundle", "Shader Cache.app"):
             root = plugin / bundle
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(root)], check=True)
-            for binary in (root / "Contents/MacOS").iterdir():
-                if binary.is_file():
-                    hashes.add(_codesign_cdhash(binary))
         fresh = destination / "graphics.bin"
         subprocess.run([sys.executable, str(unixnu / "scripts/make-gpu-addon.py"),
                         "--prefix", "GPUBundles", "--publish", "--no-daemon",
@@ -1100,6 +1118,8 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         addon = merged
         if gpu_component(addon) != revision:
             raise RuntimeError("Packed GPU revision mismatch")
+    # AMFI ends a boot helper whose hash is not in the trust cache, so every program of the final addon is registered.
+    hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
     if hashes:
         combined = destination / trust.name
         subprocess.run([sys.executable, str(unixnu / "scripts/trust-append-module.py"),

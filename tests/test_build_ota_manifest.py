@@ -136,6 +136,26 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(source["source_tarball_sha256"], bom.sha256_file(archive))
         self.assertEqual(sign.call_args.args[0], manifest_path.read_bytes())
 
+    def test_repacked_kits_are_released_instead_of_the_committed_ones(self) -> None:
+        key = self.root / "test.key"
+        key.write_bytes(b"t" * 32)
+        name = "OPDUnlock-kit.tar.zst"
+        members = {**bom.KIT_MEMBERS["OPDUnlock"], "repacked": ""}
+        (self.repo / "releases/companion" / name).write_bytes(self.kit(members))
+        for repacked in (False, True):
+            with (patch.object(bom, "verify_companion_kit"),
+                  patch.object(bom, "ed25519_sign_and_pubkey", return_value=(b"s" * 64, b"p" * 32))):
+                bom.build_compliant_ota_release(
+                    mode="source-build", repo_root=self.repo, out_dir=self.root / "repacked",
+                    release="v1", channel="stable", git_sha=self.revision[:8], abi_epoch=1,
+                    breaking_level="none", min_updater_version="", min_efi_version="",
+                    required_vroot_sha256="", required_firmware=[], changelog_md="",
+                    unixnu_efi=None, darwinboot_efi=None, companions=[], signing_key_path=key,
+                    use_repacked_kits=repacked,
+                )
+            with tarfile.open(self.root / "repacked/OPDUnlock-v1.tar.gz", "r:gz") as tf:
+                self.assertEqual("repacked" in tf.getnames(), repacked)
+
     def test_team_is_the_one_the_updater_accepts(self) -> None:
         core = (ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift").read_text(encoding="utf-8")
         self.assertIn(f'expectedTeamID = "{bom.EXPECTED_TEAM_ID}"', core)

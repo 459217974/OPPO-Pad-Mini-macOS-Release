@@ -379,6 +379,7 @@ def build_compliant_ota_release(
     signing_key_path: Path,
     kernel_args: str = "",
     team_id: str = EXPECTED_TEAM_ID,
+    use_repacked_kits: bool = False,
 ) -> tuple[Path, Path, str]:
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -417,7 +418,8 @@ def build_compliant_ota_release(
     if source_commit:
         companions = release_companions(repo_root, companions)
     companion_entries = pack_companions(
-        companions, out_dir, release, team_id, repo_root=repo_root, commit=source_commit,
+        companions, out_dir, release, team_id, repo_root=repo_root,
+        commit=None if use_repacked_kits else source_commit,
     )
 
     source_build_obj = None
@@ -729,6 +731,7 @@ def main() -> int:
             companions=comp_specs,
             signing_key_path=key_path,
             kernel_args=args.kernel_args,
+            use_repacked_kits=args.auto_repack_companions,
         )
     else:
         if args.boot_img is None:
