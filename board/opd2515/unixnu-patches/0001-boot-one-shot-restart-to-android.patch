@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 459217974 <15320524+459217974@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:57:18 +0800
+Subject: [PATCH] boot: one-shot restart to Android from sdam@7148
+
+[boot] android = "<entry id>" names an EFI entry without confirm that
+takes restart-to-Android requests. At start UniXNU reads the PMK8550
+restart reason register (sdam@7148); when it holds reason 0x3e in bits
+[7:1] it writes bit 0 back alone, reads it again, and only then boots
+that entry once, without the countdown. Any other value is left as it is.
+Without the key the register is neither read nor written. When that
+entry returns or fails to start, the configured default and timeout are
+put back, so the menu does not start it again.
+---
+ package/UniXNUPkg/Library/UniXNULib/BootGuard.c   | 104 ++++++++++++++
+ package/UniXNUPkg/Library/UniXNULib/Config.c      |  29 ++++
+ package/UniXNUPkg/Library/UniXNULib/Internal.h    |  24 ++++
+ package/UniXNUPkg/Library/UniXNULib/Main.c        |   2 +
+ .../UniXNUPkg/Library/UniXNULib/RebootRequest.c   | 115 ++++++++++++++++
+ .../UniXNUPkg/Library/UniXNULib/RebootRequest.h   | 144 ++++++++++++++++++++
+ package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf |   2 +
+ 7 files changed, 420 insertions(+)
+
+diff --git a/package/UniXNUPkg/Library/UniXNULib/BootGuard.c b/package/UniXNUPkg/Library/UniXNULib/BootGuard.c
+index 6d83f92..6240f0e 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/BootGuard.c
++++ b/package/UniXNUPkg/Library/UniXNULib/BootGuard.c
+@@ -23,6 +23,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include "RebootRequest.h"
+ 
+ #include <Guid/Fdt.h>
+ #include <Library/FdtLib.h>
+@@ -604,3 +605,106 @@ UniXNUBootGuardOnLaunch (
+     }
+   }
+ }
++
++//
++// Default and timeout a taken request replaced for this start.
++//
++STATIC UNIXNU_RR_ONE_SHOT  mBgOneShot;
++
++STATIC
++BOOLEAN
++BgRebootReasonRead (
++  IN  VOID   *Context,
++  OUT UINT8  *Value
++  )
++{
++  UINT32  Word;
++
++  Word = 0U;
++  if (!mBgSpmi.Ready || !BgSpmiObsRead (mBgSpmi.ObsBase, UNIXNU_RR_SDAM_REG, 1U, &Word)) {
++    return FALSE;
++  }
++
++  *Value = (UINT8)(Word & 0xFFU);
++  return TRUE;
++}
++
++//
++// Single-byte write to sdam@7148 only: the register offset is fixed here.
++//
++STATIC
++BOOLEAN
++BgRebootReasonWrite (
++  IN VOID   *Context,
++  IN UINT8  Value
++  )
++{
++  UINT32  Idx;
++  UINT32  St;
++
++  if (!mBgSpmi.Ready || (mBgSpmi.ChnBase == 0ULL)) {
++    return FALSE;
++  }
++
++  BgMmioWr32 (mBgSpmi.ChnBase + 0x10ULL, (UINT32)Value);
++  BgMmioWr32 (mBgSpmi.ChnBase + 0x00ULL, (UINT32)UNIXNU_RR_SDAM_REG << 4);
++  for (Idx = 0; Idx < 20000U; Idx++) {
++    St = BgMmioRd32 (mBgSpmi.ChnBase + 0x08ULL);
++    if ((St & SPMI_STATUS_DONE) != 0U) {
++      return (BOOLEAN)(St == SPMI_STATUS_DONE);
++    }
++  }
++
++  return FALSE;
++}
++
++VOID
++UniXNURebootRequestApply (
++  IN OUT UNIXNU_CONFIG  *Config
++  )
++{
++  UNIXNU_RR_RESULT  Result;
++  UINT8             Seen;
++
++  if (!Config->AndroidRequest ||
++      (Config->AndroidIndex >= Config->EntryCount) ||
++      (UniXNUGetBootRamDiskHandle () != NULL))
++  {
++    return;
++  }
++
++  if (!BgProbeSpmi (Config->BootGuardPlatform)) {
++    return;
++  }
++
++  Result = UniXNURebootRequestConsume (TRUE, BgRebootReasonRead, BgRebootReasonWrite, NULL, &Seen);
++  if (Result == UniXNURebootRequestTaken) {
++    //
++    // This start only: the countdown is skipped and the Android entry boots.
++    // It is an EFI entry, so UniXNUBootGuardOnLaunch leaves the boot guard
++    // cell as it is. If the entry returns, UniXNURebootRequestReturned puts
++    // the default and timeout back.
++    //
++    UniXNURebootRequestOneShotBegin (&mBgOneShot, Config->AndroidIndex, &Config->DefaultIndex, &Config->Timeout);
++    AsciiSPrint (Config->Notice, sizeof (Config->Notice), "Restart to Android requested");
++    UniXNULog ("reboot-request: sdam@7148 0x%02x cleared -> entry %u, no countdown", (UINT32)Seen, (UINT32)Config->AndroidIndex);
++  } else if (Result == UniXNURebootRequestDropped) {
++    UniXNULog ("reboot-request: sdam@7148 0x%02x not cleared; request ignored", (UINT32)Seen);
++  }
++}
++
++VOID
++UniXNURebootRequestReturned (
++  IN OUT UNIXNU_CONFIG  *Config,
++  IN     UINTN          EntryIndex
++  )
++{
++  if (UniXNURebootRequestOneShotEnd (&mBgOneShot, EntryIndex, &Config->DefaultIndex, &Config->Timeout)) {
++    UniXNULog (
++      "reboot-request: entry %u returned; default %u, timeout %d restored",
++      (UINT32)EntryIndex,
++      (UINT32)Config->DefaultIndex,
++      (INT32)Config->Timeout
++      );
++  }
++}
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index 566a8b2..e9e35e2 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -8,6 +8,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include "RebootRequest.h"
+ 
+ #include <Library/FdtLib.h>
+ 
+@@ -1377,6 +1378,7 @@ ApplyRoot (
+   TOML_NODE    *Acpi;
+   TOML_NODE    *Default;
+   TOML_NODE    *Fallback;
++  CONST CHAR8  *Android;
+   CONST CHAR8  *BgPlatform;
+   CONST CHAR8  *Console;
+   CONST CHAR8  *Layout;
+@@ -1527,6 +1529,33 @@ ApplyRoot (
+   } else if ((Fallback != NULL) && (Fallback->Type == TomlInteger) && ((UINTN)Fallback->Integer < Config->EntryCount)) {
+     Config->FallbackIndex = (UINTN)Fallback->Integer;
+   }
++
++  //
++  // Restart-to-Android requests go only to an EFI entry that boots without
++  // confirmation. Anything else leaves requests off, and the register unread.
++  //
++  Config->AndroidRequest = FALSE;
++  Config->AndroidIndex   = MAX_UINTN;
++  Android                = TomlGetString (Boot, "android", NULL);
++  if (Android != NULL) {
++    for (Index = 0; Index < Config->EntryCount; Index++) {
++      if ((Config->Entries[Index].Id != NULL) && (AsciiStrCmp (Config->Entries[Index].Id, Android) == 0)) {
++        break;
++      }
++    }
++
++    if ((Index < Config->EntryCount) &&
++        UniXNURebootRequestTargetOk (
++          (BOOLEAN)(Config->Entries[Index].Type == UniXNUEntryEfi),
++          (BOOLEAN)(Config->Entries[Index].Confirm != NULL)
++          ))
++    {
++      Config->AndroidRequest = TRUE;
++      Config->AndroidIndex   = Index;
++    } else {
++      UniXNULog ("config: [boot] android '%a' is not an efi entry without confirm; requests ignored", Android);
++    }
++  }
+ }
+ 
+ STATIC
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index 7bc2ce6..1c94f8d 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -267,6 +267,8 @@ typedef struct {
+   UINTN          FallbackIndex;    ///< Boot Guard fallback entry index (MAX_UINTN = none).
+   UINTN          MaxFailures;      ///< Consecutive unconfirmed boots before fallback (0 = off).
+   CHAR8          BootGuardPlatform[32]; ///< Optional SPMI fallback hint when UEFI lacks FDT (e.g. "qcom-sm8845").
++  UINTN          AndroidIndex;     ///< Entry that takes restart-to-Android requests; valid only when AndroidRequest is TRUE.
++  BOOLEAN        AndroidRequest;   ///< [boot] android names such an entry.
+   BOOLEAN        BootGuardAvailable;
+   BOOLEAN        BootGuardTripped;
+   UINT8          BootGuardFailCount;
+@@ -335,6 +337,28 @@ UniXNUBootGuardOnLaunch (
+   IN UINTN          EntryIndex
+   );
+ 
++/**
++  Consume a restart-to-Android request left in sdam@7148 by macOS. When one
++  is cleared, this start boots the [boot] android entry without a countdown.
++  Does nothing without [boot] android or when booting from a RAM disk.
++**/
++VOID
++UniXNURebootRequestApply (
++  IN OUT UNIXNU_CONFIG  *Config
++  );
++
++/**
++  Called after entry EntryIndex returned or failed to start. When it was
++  started by a restart-to-Android request, the default and timeout that
++  UniXNURebootRequestApply replaced are put back, so the menu does not
++  start that entry again.
++**/
++VOID
++UniXNURebootRequestReturned (
++  IN OUT UNIXNU_CONFIG  *Config,
++  IN     UINTN          EntryIndex
++  );
++
+ // ---------------------------------------------------------------------------
+ // Volumes and files (Volume.c)
+ // ---------------------------------------------------------------------------
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index 7c856d3..0f3ce59 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -88,6 +88,7 @@ UniXNURun (
+ 
+   UniXNUConfigLoad (ImageHandle, &Config);
+   UniXNUBootGuardPrepare (&Config);
++  UniXNURebootRequestApply (&Config);
+   UniXNULog (
+     "config: %u entries, %u drivers, %u dt patches, %u acpi tables, %u slices, %u kits loaded, %u skipped",
+     (UINT32)Config.EntryCount,
+@@ -159,6 +160,7 @@ UniXNURun (
+ 
+     UniXNUBootGuardOnLaunch (&Config, Index);
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++    UniXNURebootRequestReturned (&Config, Index);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+       return EFI_SUCCESS;
+     }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/RebootRequest.c b/package/UniXNUPkg/Library/UniXNULib/RebootRequest.c
+new file mode 100644
+index 0000000..7120a29
+--- /dev/null
++++ b/package/UniXNUPkg/Library/UniXNULib/RebootRequest.c
+@@ -0,0 +1,115 @@
++/** @file
++  One-shot "boot Android" request: decoding, the read, clear, verify order, and
++  the menu settings it replaces for one boot attempt. The register access itself
++  is passed in, so this file has no hardware access.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include "RebootRequest.h"
++
++BOOLEAN
++UniXNURebootRequestIsAndroid (
++  IN UINT8  Raw
++  )
++{
++  return (BOOLEAN)((Raw & UNIXNU_RR_REASON_MASK) == ((UNIXNU_RR_REASON_ANDROID << 1) & UNIXNU_RR_REASON_MASK));
++}
++
++UINT8
++UniXNURebootRequestClearValue (
++  IN UINT8  Raw
++  )
++{
++  return (UINT8)(Raw & (UINT8)~UNIXNU_RR_REASON_MASK);
++}
++
++BOOLEAN
++UniXNURebootRequestTargetOk (
++  IN BOOLEAN  IsEfiEntry,
++  IN BOOLEAN  NeedsConfirm
++  )
++{
++  return (BOOLEAN)(IsEfiEntry && !NeedsConfirm);
++}
++
++UNIXNU_RR_RESULT
++UniXNURebootRequestConsume (
++  IN  BOOLEAN          HasTarget,
++  IN  UNIXNU_RR_READ   Read,
++  IN  UNIXNU_RR_WRITE  Write,
++  IN  VOID             *Context,
++  OUT UINT8            *Seen
++  )
++{
++  UINT8  Raw;
++  UINT8  Clear;
++  UINT8  Back;
++
++  *Seen = 0;
++  if (!HasTarget || (Read == NULL) || (Write == NULL)) {
++    return UniXNURebootRequestNone;
++  }
++
++  Raw = 0;
++  if (!Read (Context, &Raw)) {
++    return UniXNURebootRequestNone;
++  }
++
++  *Seen = Raw;
++  if (!UniXNURebootRequestIsAndroid (Raw)) {
++    return UniXNURebootRequestNone;
++  }
++
++  //
++  // Clear before booting: if the Android entry fails or hangs, the next
++  // start is an ordinary one. A request that cannot be cleared is not acted
++  // on, so a stuck register can never send every start to Android.
++  //
++  Clear = UniXNURebootRequestClearValue (Raw);
++  if (!Write (Context, Clear)) {
++    return UniXNURebootRequestDropped;
++  }
++
++  Back = (UINT8)~Clear;
++  if (!Read (Context, &Back) || (Back != Clear)) {
++    return UniXNURebootRequestDropped;
++  }
++
++  return UniXNURebootRequestTaken;
++}
++
++VOID
++UniXNURebootRequestOneShotBegin (
++  OUT    UNIXNU_RR_ONE_SHOT  *OneShot,
++  IN     UINTN               Target,
++  IN OUT UINTN               *DefaultIndex,
++  IN OUT INTN                *Timeout
++  )
++{
++  OneShot->Active       = TRUE;
++  OneShot->Target       = Target;
++  OneShot->SavedDefault = *DefaultIndex;
++  OneShot->SavedTimeout = *Timeout;
++  *DefaultIndex         = Target;
++  *Timeout              = 0;
++}
++
++BOOLEAN
++UniXNURebootRequestOneShotEnd (
++  IN OUT UNIXNU_RR_ONE_SHOT  *OneShot,
++  IN     UINTN               Launched,
++  IN OUT UINTN               *DefaultIndex,
++  IN OUT INTN                *Timeout
++  )
++{
++  if (!OneShot->Active || (Launched != OneShot->Target)) {
++    return FALSE;
++  }
++
++  OneShot->Active = FALSE;
++  *DefaultIndex   = OneShot->SavedDefault;
++  *Timeout        = OneShot->SavedTimeout;
++  return TRUE;
++}
+diff --git a/package/UniXNUPkg/Library/UniXNULib/RebootRequest.h b/package/UniXNUPkg/Library/UniXNULib/RebootRequest.h
+new file mode 100644
+index 0000000..1e3a0ec
+--- /dev/null
++++ b/package/UniXNUPkg/Library/UniXNULib/RebootRequest.h
+@@ -0,0 +1,144 @@
++/** @file
++  One-shot "boot Android" request in the PMK8550 restart reason register.
++
++  sdam@7148 (PPID 0x071, register 0x48) holds the restart reason in bits [7:1];
++  bit 0 belongs to the firmware. The OPD2515 kernel writes reason 0x3e there
++  (byte 0x7c or 0x7d) and then resets through PSCI SYSTEM_RESET when macOS asks
++  to restart to Android. UniXNU consumes that byte: it reads it, writes bit 0
++  back alone, reads it again, and boots the [boot] android entry only when the
++  read-back shows the request gone. Every other value is left untouched: the
++  register is shared with the firmware and Android.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef UNIXNU_REBOOT_REQUEST_H_
++#define UNIXNU_REBOOT_REQUEST_H_
++
++#include <Base.h>
++
++#define UNIXNU_RR_SDAM_REG        0x48U
++#define UNIXNU_RR_REASON_MASK     0xFEU
++#define UNIXNU_RR_REASON_ANDROID  0x3EU
++
++typedef enum {
++  UniXNURebootRequestNone,     ///< No request (or a value that is not ours); nothing was written.
++  UniXNURebootRequestTaken,    ///< Request cleared and verified: boot the Android entry once.
++  UniXNURebootRequestDropped   ///< Request seen but not cleared: boot as if there were none.
++} UNIXNU_RR_RESULT;
++
++/**
++  The menu settings a taken request replaces for one boot attempt, so they
++  can be put back when the requested entry returns or fails to start.
++**/
++typedef struct {
++  BOOLEAN  Active;         ///< The request entry is the default for this start.
++  UINTN    Target;         ///< The request entry.
++  UINTN    SavedDefault;   ///< DefaultIndex before the request.
++  INTN     SavedTimeout;   ///< Timeout before the request.
++} UNIXNU_RR_ONE_SHOT;
++
++/**
++  Read one byte of the restart reason register. FALSE when the read failed.
++**/
++typedef
++BOOLEAN
++(*UNIXNU_RR_READ)(
++  IN  VOID   *Context,
++  OUT UINT8  *Value
++  );
++
++/**
++  Write one byte to the restart reason register. FALSE when the write failed.
++**/
++typedef
++BOOLEAN
++(*UNIXNU_RR_WRITE)(
++  IN VOID   *Context,
++  IN UINT8  Value
++  );
++
++/**
++  TRUE when Raw carries the Android request (reason 0x3e in bits [7:1]).
++**/
++BOOLEAN
++UniXNURebootRequestIsAndroid (
++  IN UINT8  Raw
++  );
++
++/**
++  The byte that clears a request: Raw with only the firmware's bit 0 kept.
++**/
++UINT8
++UniXNURebootRequestClearValue (
++  IN UINT8  Raw
++  );
++
++/**
++  TRUE when an entry may receive requests: it is an EFI entry and it does
++  not ask for confirmation, so it can boot without anyone at the screen.
++**/
++BOOLEAN
++UniXNURebootRequestTargetOk (
++  IN BOOLEAN  IsEfiEntry,
++  IN BOOLEAN  NeedsConfirm
++  );
++
++/**
++  Consume a pending request. Nothing is read without a target, and nothing
++  is written unless the byte read is the Android request.
++
++  @param[in]  HasTarget  An entry was configured to receive requests.
++  @param[in]  Read       Reads the register.
++  @param[in]  Write      Writes the register.
++  @param[in]  Context    Passed to Read and Write.
++  @param[out] Seen       The byte first read; 0 when nothing was read.
++**/
++UNIXNU_RR_RESULT
++UniXNURebootRequestConsume (
++  IN  BOOLEAN          HasTarget,
++  IN  UNIXNU_RR_READ   Read,
++  IN  UNIXNU_RR_WRITE  Write,
++  IN  VOID             *Context,
++  OUT UINT8            *Seen
++  );
++
++/**
++  Make Target the default with no countdown, keeping the settings it replaces.
++
++  @param[out]    OneShot       Records Target and the replaced settings.
++  @param[in]     Target        The request entry.
++  @param[in,out] DefaultIndex  The menu default.
++  @param[in,out] Timeout       The menu timeout in seconds.
++**/
++VOID
++UniXNURebootRequestOneShotBegin (
++  OUT    UNIXNU_RR_ONE_SHOT  *OneShot,
++  IN     UINTN               Target,
++  IN OUT UINTN               *DefaultIndex,
++  IN OUT INTN                *Timeout
++  );
++
++/**
++  Called after an entry returned or failed to start. When it was the request
++  entry, the default and timeout replaced by UniXNURebootRequestOneShotBegin
++  are put back, so the menu does not start the request entry again.
++
++  @param[in,out] OneShot       State from UniXNURebootRequestOneShotBegin.
++  @param[in]     Launched      The entry that returned.
++  @param[in,out] DefaultIndex  The menu default.
++  @param[in,out] Timeout       The menu timeout in seconds.
++
++  @retval TRUE   The settings were put back.
++  @retval FALSE  Nothing changed.
++**/
++BOOLEAN
++UniXNURebootRequestOneShotEnd (
++  IN OUT UNIXNU_RR_ONE_SHOT  *OneShot,
++  IN     UINTN               Launched,
++  IN OUT UINTN               *DefaultIndex,
++  IN OUT INTN                *Timeout
++  );
++
++#endif
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 44fc5f0..689ba18 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -26,6 +26,8 @@
+   Logo.c
+   Main.c
+   Menu.c
++  RebootRequest.c
++  RebootRequest.h
+   Slice.c
+   Toml.c
+   Ui.c

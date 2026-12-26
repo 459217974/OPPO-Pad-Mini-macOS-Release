@@ -4,7 +4,9 @@
 # All OPD2515 changes to UniXNU, its 5 modified submodules (DarwinBoot,
 # RamBlock, ArmSmmu4K, XnuPrelink, AdrenoMetal), and gbl_root_canoe (efisp)
 # live directly as commits on the `opd2515` branch under
-# https://github.com/GuangYiDing/.
+# https://github.com/GuangYiDing/. board/opd2515/unixnu-patches/*.patch are applied
+# on top of the pinned UniXNU commit, in name order; a patch already present is
+# left as it is, so running this script again is safe.
 #
 # Usage:
 #   bash scripts/setup_build.sh                 # clone/pin UniXNU fork & init submodules
@@ -74,6 +76,21 @@ if [[ "$INIT_SUBMODULES" -eq 1 ]]; then
 else
   echo "==> [2/3] Skipping submodule update (--no-submodules)"
 fi
+
+UNIXNU_PATCH_DIR="$ROOT/board/opd2515/unixnu-patches"
+for patch in "$UNIXNU_PATCH_DIR"/*.patch; do
+  [[ -f "$patch" ]] || continue
+  name="$(basename "$patch")"
+  if git -C "$UNIXNU_DIR" apply --reverse --check "$patch" >/dev/null 2>&1; then
+    echo "  UniXNU patch $name: already applied"
+  elif git -C "$UNIXNU_DIR" apply --check "$patch"; then
+    git -C "$UNIXNU_DIR" apply "$patch"
+    echo "  UniXNU patch $name: applied"
+  else
+    echo "ERROR: UniXNU patch $name does not apply to $UNIXNU_DIR" >&2
+    exit 1
+  fi
+done
 
 if [[ "$OS_PROFILE" != macos-27.3-26C5035r && ! -d "$UNIXNU_DIR/profiles/os/$OS_PROFILE" ]]; then
   echo "  Adding the $OS_PROFILE profile..."

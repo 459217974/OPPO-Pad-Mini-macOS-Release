@@ -173,7 +173,16 @@ done
 cp "${TMP_EXTRACT}/scratch-data.img" "${ESP_PAYLOADS}/scratch-data.img.tmp"
 mv -f "${ESP_PAYLOADS}/scratch-data.img.tmp" "${ESP_PAYLOADS}/scratch-data.img"
 
-# Write unixnu.toml only if missing or updating stable
+# Write unixnu.toml only if missing or updating stable. A stable deploy replaces it with the
+# template; the [boot] android key and its efi entry (Tools/ABL_normal.efi, copied from the
+# tablet, not part of the template) are carried over from the installed file when still usable.
+if [[ -f "${ESP_UNIXNU}/unixnu.toml" && "${SLOT}" == "stable" ]]; then
+    # A failure here leaves the template as it is: the kernel files are already in place, so the
+    # deploy goes on and only the restart-to-Android entry is dropped
+    python3 "${REPO_ROOT}/scripts/keep_unixnu_android.py" \
+        "${ESP_UNIXNU}/unixnu.toml" "${TMP_EXTRACT}/unixnu.toml" "${ESP_UNIXNU}" \
+        || echo "WARNING: [boot] android was not carried over to the new unixnu.toml" >&2
+fi
 if [[ ! -f "${ESP_UNIXNU}/unixnu.toml" || "${SLOT}" == "stable" ]]; then
     cp "${TMP_EXTRACT}/unixnu.toml" "${ESP_UNIXNU}/unixnu.toml.tmp"
     mv -f "${ESP_UNIXNU}/unixnu.toml.tmp" "${ESP_UNIXNU}/unixnu.toml"

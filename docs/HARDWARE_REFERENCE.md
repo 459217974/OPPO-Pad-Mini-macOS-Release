@@ -19,7 +19,7 @@
 | **WCN7750 SNOC Wi-Fi** | `CB78`，BAR `0x41e00000`（2 MiB），WPSS `qcom,smp2p-wpss` | **严禁发送 QMI `SOC_WAKE (0x004f)`**（致 WPSS 崩溃）；单 MAC 射频（`hwModes=1, DBS=0`）下多 VDEV 须在扫描期暂停并发 Mgmt TX 并由 Host 闭环处理 RX `ADDBA_REQ` + 丢弃 `REO_EXC` `reoErrCode == 11`；ODM BDF 经 `wifi-bdf.pins` 校验 |
 | **WCN7750 Orne Bluetooth** | QUP2 SE6 `0x00898000`（SPI `0x136`/INTID 342），`GPIO24..27` + 共享 `GPIO18`，`bt_en` SPMI PPID `0x38a` | `0x2001`（`LE_Set_Event_Mask`）必须清零高 5 字节（`lefix_mask=0x27`），否则入站 BLE ACL 静默归零；HFP/mSBC 必须将 `0x0428` 转为 `0x043D` 并配置片上转码（`air=0x05 ↔ host=0x04 Linear PCM 32000 B/s`） |
 | **USB-C 串口与 ECM 网卡** | CDC-ACM `/dev/cu.usbmodemOPD25151`（`115200 8N1`）+ ECM `en1`（IPv6 Link-Local） | `s6` 命令单 worker 执行，须串行等待响应；`en1` 保持 `IOBuiltin=false` + 独立 MAC，绝不污染默认路由 |
-| **0 按键重启机制 / SPMI v8** | SPMI v8（`core=0x0c400000`，`map=0x0c403000`，`own=0x0c42a000`，`obs=0x0c4c0000`，`chn=0x0c900000`，`EE=0`），`PPID=0x071`（`PMK8550 sdam@7100`：`reg 0x44` size=`0x04`，`reg 0x48` bits `[7:1]`），PSCI `SYSTEM_RESET (0x84000009)` | `0x04`（`0x02<<1`）只进原厂 **ABL Fastboot**（**严禁使用 `adb reboot bootloader`**）；`0x7a`（`reason=0x3d`）一次性 0 按键直进 **GBL Fastboot**（`product=canoe`）；`0x7c`（`reason=0x3e`）一次性 0 按键切回原厂 Android 且保留 BDS 默认项 |
+| **0 按键重启机制 / SPMI v8** | SPMI v8（`core=0x0c400000`，`map=0x0c403000`，`own=0x0c42a000`，`obs=0x0c4c0000`，`chn=0x0c900000`，`EE=0`），`PPID=0x071`（`PMK8550 sdam@7100`：`reg 0x44` size=`0x04`，`reg 0x48` bits `[7:1]`），PSCI `SYSTEM_RESET (0x84000009)` | `0x04`（`0x02<<1`）只进原厂 **ABL Fastboot**（**严禁使用 `adb reboot bootloader`**）；`0x7a`（`reason=0x3d`）一次性 0 按键直进 **GBL Fastboot**（`product=canoe`）；`0x7c`（`reason=0x3e`）一次性 0 按键切回原厂 Android 且保留 BDS 默认项：带 sfb-oneshot 的 `BDS.efi` 或打了 `board/opd2515/unixnu-patches/` 的 `UniXNU.efi`（`[boot] android` 指向 `efi` 启动项）读到后先清成只剩 bit 0 再启动 Android；UniXNU 只认 `0x7c`/`0x7d`，其他值不改写 |
 
 ---
 
@@ -29,7 +29,7 @@
 ```bash
 python3 scripts/usb_console.py --send 'reboot status'   # 纯只读检查 SPMI v8 sdam@7144/7148 与 PSCI
 python3 scripts/usb_console.py --send 'reboot gbl'      # 写 sdam@7148=0x7a (0x3d) -> 0 按键直进 GBL Fastboot
-python3 scripts/usb_console.py --send 'reboot android'  # 写 sdam@7148=0x7c (0x3e) -> 0 按键单次切回原厂 Android
+python3 scripts/usb_console.py --send 'reboot android'  # 写 sdam@7148=0x7c (0x3e) -> 0 按键单次切回原厂 Android（BDS 或 UniXNU 认标记时）
 python3 scripts/usb_console.py --send 'reboot'          # 干净软断开 USB + PSCI 正常重启至 BDS 默认项
 python3 scripts/usb_console.py --send 'sys snap'        # 原子系统健康快照（SMMU / 电池 / 温度 / uptime）
 python3 scripts/usb_console.py --send 'sys health'      # 全系统 SMMU 错误总账（验收要求 smmu_err=0）
@@ -88,7 +88,7 @@ sysctl kern.opd2515.plug_temp                  # 插头温度，只显示、不�
                                                # 左触点和电池连接器经过 PMIC 的 GPIO（PM7550BA GPIO 6、PM8550 GPIO 2）：不归本处理器的不读不写，显示 not ours
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
-sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
+sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项；BDS 或 UniXNU 认标记时)
 sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默认项
 ```
 

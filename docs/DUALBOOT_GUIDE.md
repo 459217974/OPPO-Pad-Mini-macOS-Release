@@ -2,7 +2,7 @@
 
 完成本教程后，你的 OPPO Pad Mini 将彻底告别电脑数据线：
 - **平时按电源键直接启动默认系统**（自动记住你上次选择的 Android 或 macOS）；
-- **0 按键一键切回 Android（`0x3e`）**：即便将 `macOS 27.3` 设为 BDS 默认启动项，在 macOS 桌面点 `OPDTouchControl`「重启到原厂 Android」或执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口 `reboot android`，也能 0 按键一次性直启原厂 Android（不改写默认项，下次重启仍自动回 macOS）；
+- **0 按键一键切回 Android（`0x3e`）**：即便将 `macOS 27.3` 设为 BDS 默认启动项，在 macOS 桌面点 `OPDTouchControl`「重启到原厂 Android」或执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口 `reboot android`，也能 0 按键一次性直启原厂 Android（不改写默认项，下次重启仍自动回 macOS）。需要 BDS 或 UniXNU 有一方认这个标记，见第六节；
 - **开机按住「音量上键」1 秒**弹出 SuperFb 引导菜单，自由切换 **`macOS 27.3`** 与 **`Normal Boot`（原厂 Android）**；
 - **内置双内核保底槽位（`Stable` + `Next / Canary`）与双槽 Boot Guard 自动回退**：UniXNU 竖屏菜单内置 `[ui] scale = 4` 一屏完整显示全部选项；启用 `[boot] fallback = "macos-stable"` + `max_failures = 2` 后，`next` 槽位若在 `WindowServer` 就绪前、或开机 180 秒内连续启动失败，会自动回退 `Stable` 槽位，永不失联（已部署双系统的用户升级请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
 - **零破坏原厂系统**：全程 **0 字节改写** `boot_a`、`abl_*`、`xbl_*`、`sde88`（`efisp`）与 Android `userdata`！
@@ -129,7 +129,26 @@ macOS 27.3:UniXNU.efi
 - **拔线冷开机切换系统**：不插 USB 线，关机状态下**按电源键开机并同时按住「音量上键」约 1 秒**，进入 SuperFb **Boot Menu**，用音量键选择 **`macOS 27.3`** 或 **`Normal Boot`（Android）** 按电源键启动（SuperFb 会自动记住上次选择作为下次直接按电源键的默认系统）。
 - **macOS 原生关机 / 重启 / 0 按键一键切 Android（`0x3e`）与 GBL Fastboot（`0x3d`）**：
   - **重启保持默认系统**：点击左上角苹果菜单 **「重新启动…」/「关机…」**（或 `sysctl -w kern.opd2515_reboot_gbl=3` / 串口 `reboot`），通过 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF` 干净重启并继续进入 BDS 默认系统（若已设 macOS 为默认则直接回 macOS）；
-  - **0 按键一键切回原厂 Android（`0x3e`）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启 / 切系统」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核向 PMK8550 `sdam@7148` 写入一次性标志 `0x3e`（`0x7c`）；搭配由 [GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支）编译的 `BDS.efi`（`fastboot getvar sfb-oneshot` 返回 `0x3d,0x3e-74ed59f`），引导器清零标志后以 `Temporary=TRUE` 直接一次性启动 `Normal Boot`（`ABL_normal.efi`），**不改写已保存的 macOS 默认项**；
+  - **0 按键一键切回原厂 Android（`0x3e`）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启 / 切系统」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核向 PMK8550 `sdam@7148` 写入一次性标志 `0x3e`（`0x7c`，原有 bit 0 保留）后普通重启（PSCI `SYSTEM_RESET`）。谁来认这个标记有两种情况，**都不改写已保存的 macOS 默认项**：
+    - 装的是由 [GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支）编译的 `BDS.efi`（`fastboot getvar sfb-oneshot` 返回 `0x3d,0x3e-74ed59f`）：BDS 清零标志后以 `Temporary=TRUE` 直接一次性启动 `Normal Boot`（`ABL_normal.efi`），UniXNU 不会被启动；
+    - 原厂 `BDS.efi`：BDS 不认这个标记，照常启动默认项 `macOS 27.3`（UniXNU）。打了 `board/opd2515/unixnu-patches/` 补丁的 `UniXNU.efi` 会在开机时读 `sdam@7148`，值为 `0x7c` / `0x7d` 时先写回只剩 bit 0 的值、读回确认已清除，再启动 `[boot] android` 指定的启动项，**本次不倒计时**；清除失败就当没有请求，照常启动默认项。其他值（如 `0x7a`、`0x04`）属于固件，UniXNU 读到后不处理、不改写。`releases/efi/UniXNU.efi` 不含这个补丁。平板现在跑的是 macOS 27.3.1（`26C91`），对应 UniXNU 配置 `macos-27.3.1-26C91`：先运行 `OPD_OS_BUILD=26C91 bash scripts/setup_build.sh`（把补丁打到 `work/UniXNU`，并加入这个配置），再执行 `(cd work/UniXNU && ./unixnu package --os macos-27.3.1-26C91)` 编译，产物在 `work/UniXNU/out/opd2515/macos-27.3.1-26C91/opd2515_macos/package/Build/Out/AARCH64-DEBUG/UniXNU.efi`。BDS 启动的是 `/mnt/vendor/persist/efisp/UniXNU.efi`（见第五节）；`OPD_OS_BUILD=26C91 bash scripts/deploy_esp_kernel.sh` 还会把同一个文件写到 `p17` 的 `\EFI\UniXNU\UniXNU.efi` 与 `\EFI\BOOT\BOOTAA64.EFI`。`unixnu.toml` 需要一个不带 `confirm` 的 `type = "efi"` 启动项，并在 `[boot]` 里指向它（`path` 相对 `\EFI\UniXNU\`，`ABL_normal.efi` 从 `/mnt/vendor/persist/efisp/` 复制过去）：
+
+      ```toml
+      [boot]
+      android = "opd-android"
+
+      [[entry]]
+      id = "opd-android"
+      title = "Android (ABL_normal)"
+      type = "efi"
+      path = "Tools/ABL_normal.efi"
+      ```
+
+      不写 `android`，或它指向的不是不带 `confirm` 的 `efi` 启动项时，UniXNU 不读也不写 `sdam@7148`，开机行为与未打补丁时相同，`kern.opd2515_reboot_gbl=2` 会回到 macOS。选中安卓启动项不会动 Boot Guard 单元（Boot Guard 只记 `xnu` 启动项），重启前内核已把这次 macOS 启动记为成功。安卓启动项没起来（文件缺失、`ABL_normal.efi` 返回错误）时，UniXNU 回到菜单并恢复原来的默认项和倒计时：没有输入设备时，倒计时结束启动原默认项（macOS），不会反复重试安卓。
+
+      模板 `board/opd2515/configs/unixnu.toml.template` 不含这个启动项：`ABL_normal.efi` 要从平板复制，分 310 / 500 两个版本，仓库里没有，部署脚本也不会放到 `Tools/`。`deploy_esp_kernel.sh --slot stable --promote-stable` 会用模板重写 `unixnu.toml`；重写前，`scripts/keep_unixnu_android.py` 从 ESP 上原有的 `unixnu.toml` 带上 `[boot] android` 和它指向的启动项，前提是该启动项仍是不带 `confirm` 的 `efi` 项、`path` 指向的文件在 `\EFI\UniXNU\` 下存在；不满足时不带，脚本打印原因，这时重启到安卓会回到 macOS，要重新补上。`--slot next` 不改 `unixnu.toml`。
+
+      没有人认的请求会留在 `sdam@7148`：BDS 是原厂版、`UniXNU.efi` 没打补丁或 `unixnu.toml` 没写 `android` 时，`kern.opd2515_reboot_gbl=2` 写下的 `0x7c` / `0x7d` 经过 PSCI 重启、回到 macOS 后仍在（真机串口 `reboot status` 读到过 `0x7c`），macOS 的普通重启不写这个寄存器，也就不会清掉它；关机后是否还在没有测过。之后换上打了补丁的 `UniXNU.efi` 并写好 `[boot] android`，配置好后的第一次开机会消费这个旧请求，直接进一次安卓；从安卓重启后回到 macOS，之后恢复正常；
   - **0 按键一键直进 GBL Fastboot（`0x3d`）**：点击 `OPDTouchControl` **「GBL Fastboot」**（或 `sysctl -w kern.opd2515_reboot_gbl=1` / 串口 `reboot gbl`），写入 `0x3d`（`0x7a`）约 7 秒免按键直进 `FASTBOOT MODE`。
 - **双槽 Boot Guard 失败自动回退 `stable`**：
   - `unixnu.toml` `[boot]` 支持 `fallback = "macos-stable"` 与 `max_failures = 2`（已默认写入 `unixnu.toml.template`）；
