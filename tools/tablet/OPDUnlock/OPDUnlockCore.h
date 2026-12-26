@@ -1471,7 +1471,6 @@ static constexpr int kPowerPrefUnset = -1;
 
 struct PowerPrefs {
     bool longPressShutdown = false;        // kern.opd2515.power_long_press
-    int  autoBrightness = kPowerPrefUnset; // kern.opd2515.als_enable: 0/1
     int  chargeLimit = kPowerPrefUnset;    // kern.opd2515.charge_limit: 0 = off, 60..95 percent
     int  hallCover = kPowerPrefUnset;      // kern.opd2515.hall_enable: 0/1
     int  autoRefresh = kPowerPrefUnset;    // kern.opd2515.auto_refresh: 0/1
@@ -1482,7 +1481,6 @@ struct PowerPrefs {
 
 enum PowerPrefField : uint32_t {
     kPowerPrefLongPress      = 1u << 0,
-    kPowerPrefAutoBrightness = 1u << 1,
     kPowerPrefChargeLimit    = 1u << 2,
     kPowerPrefHallCover      = 1u << 3,
     kPowerPrefAutoRefresh    = 1u << 4,
@@ -1510,7 +1508,6 @@ inline uint32_t mergePowerPrefsJson(const std::string &json, PowerPrefs &io, uin
         got |= bit;
     };
     readBool("longPressShutdown", kPowerPrefLongPress, [&](bool v) { io.longPressShutdown = v; });
-    readBool("autoBrightness", kPowerPrefAutoBrightness, [&](bool v) { io.autoBrightness = v ? 1 : 0; });
     readBool("hallCover", kPowerPrefHallCover, [&](bool v) { io.hallCover = v ? 1 : 0; });
     readBool("autoRefresh", kPowerPrefAutoRefresh, [&](bool v) { io.autoRefresh = v ? 1 : 0; });
     readBool("wifiAutoRejoin", kPowerPrefWifiAutoRejoin, [&](bool v) { io.wifiAutoRejoin = v ? 1 : 0; });
@@ -1534,7 +1531,6 @@ inline std::string serializePowerPrefsJson(const PowerPrefs &p) {
     auto putBool = [&](const char *key, int v) {
         if (v >= 0) s += ",\n  \"" + std::string(key) + "\": " + (v ? "true" : "false");
     };
-    putBool("autoBrightness", p.autoBrightness);
     if (p.chargeLimit >= 0) s += ",\n  \"chargeLimit\": " + std::to_string(p.chargeLimit);
     putBool("hallCover", p.hallCover);
     putBool("autoRefresh", p.autoRefresh);
@@ -1564,8 +1560,7 @@ inline std::string savedSwitchesJson(const PowerPrefs &p) {
 
 // Fields with a stored value that opd-unlockd writes to the kernel when it starts (chargeChime has nothing to write).
 inline uint32_t powerPrefsStoredFields(const PowerPrefs &p) {
-    return kPowerPrefLongPress | (p.autoBrightness >= 0 ? kPowerPrefAutoBrightness : 0u) |
-           (p.chargeLimit >= 0 ? kPowerPrefChargeLimit : 0u) | (p.hallCover >= 0 ? kPowerPrefHallCover : 0u) |
+    return kPowerPrefLongPress | (p.chargeLimit >= 0 ? kPowerPrefChargeLimit : 0u) | (p.hallCover >= 0 ? kPowerPrefHallCover : 0u) |
            (p.autoRefresh >= 0 ? kPowerPrefAutoRefresh : 0u) | (p.wifiAutoRejoin >= 0 ? kPowerPrefWifiAutoRejoin : 0u) |
            (p.gpuRecover >= 0 ? kPowerPrefGpuRecover : 0u);
 }

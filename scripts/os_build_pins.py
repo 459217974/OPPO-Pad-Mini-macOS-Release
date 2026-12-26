@@ -44,6 +44,7 @@ FILES: dict[str, tuple[str, ...]] = {
     "board/opd2515/patches/xnu/0048-opd2515-osproductversion-cap-proc-filter.patch": (RULE,),
     "board/opd2515/scripts/build-opd2515-drivers.py": (RULE, VALUE, ABI),
     "board/opd2515/scripts/hid-device-{build}.json": (ABI,),
+    "board/opd2515/scripts/hid-event-service-{build}.json": (ABI,),
     "board/opd2515/scripts/legacy-display-{build}.json": (ABI,),
     "board/opd2515/scripts/net-ether-{build}.json": (ABI,),
     "board/opd2515/scripts/software-aes-{build}.json": (ABI,),

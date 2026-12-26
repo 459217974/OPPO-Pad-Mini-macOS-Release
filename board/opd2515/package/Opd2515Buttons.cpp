@@ -15,8 +15,9 @@
 //     Only opd2515_buttons_wake_arm/ack/disarm() do, for the power key while the system is frozen.
 //   - Uses ONLY the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL).
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
-//   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
-//     via existing Opd2515TouchHid Consumer Control HID Report ID 4.
+//   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake and, for Power + Volume, the
+//     brightness keys (0x006F / 0x0070) via existing Opd2515TouchHid Consumer Control HID Report ID 4. macOS
+//     sets the brightness for those keys like for the keys of a Mac keyboard; the driver never sets a level itself.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -43,7 +44,6 @@ void opd2515_hid_key_tap(uint8_t mods, uint8_t usage);
 void opd2515_kbd_send_wake(void);
 void opd2515_kbd_set_keepalive(uint32_t sec);
 uint32_t opd2515_kbd_get_keepalive(void);
-void opd2515_dpu_step_backlight(int deltaPct);
 void opd2515_touch_set_sleep(int sleep);
 void opd2515_touch_post_lock_action(void);
 int  opd2515_touch_ctrl_active(void);
@@ -87,13 +87,15 @@ constexpr uint8_t  kBitGpio        = 1u << 0; // PM8550 GPIO6 bit 0 (active LOW 
 constexpr uint16_t kHidVolUp       = 0x00e9u;
 constexpr uint16_t kHidVolDown     = 0x00eau;
 constexpr uint16_t kHidPower       = 0x0030u;
+constexpr uint16_t kHidBrightUp    = 0x006fu; // Display Brightness Increment
+constexpr uint16_t kHidBrightDown  = 0x0070u; // Display Brightness Decrement
 
 enum PwrMode : uint32_t {
     kPwrToggle = 0, // Tablet-style toggle: ON -> Lock+OLED off; OFF -> OLED on+full wake
     kPwrWake   = 1, // Wake pulse + refresh backlight
     kPwrLock   = 2, // Ctrl+Cmd+Q lock screen
     kPwrHid    = 3, // Consumer Power (0x0030)
-    kPwrBl     = 4, // Cycle OLED brightness
+    kPwrBl     = 4, // Brightness key, up and down in turn
 };
 volatile uint32_t gScreenOff = 0;
 volatile uint64_t gScreenOffSinceAbs = 0ULL;
@@ -437,8 +439,8 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
         gBtn.volUpCount++;
         if (pwrHeld) {
             comboUsed = true;
-            opd2515_dpu_step_backlight(+15);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> OLED brightness +15%%\r\n");
+            opd2515_hid_consumer_set(kHidBrightUp);
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> brightness key up (HID 0x006f)\r\n");
         } else {
             opd2515_hid_consumer_set(kHidVolUp);
             if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolUp DOWN (HID 0x00e9)\r\n");
@@ -452,8 +454,8 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
         gBtn.volDownCount++;
         if (pwrHeld) {
             comboUsed = true;
-            opd2515_dpu_step_backlight(-15);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> OLED brightness -15%%\r\n");
+            opd2515_hid_consumer_set(kHidBrightDown);
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> brightness key down (HID 0x0070)\r\n");
         } else {
             opd2515_hid_consumer_set(kHidVolDown);
             if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolDown DOWN (HID 0x00ea)\r\n");
@@ -482,11 +484,13 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
                 opd2515_hid_consumer_set(0);
                 if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> HID Power (0x0030)\r\n");
             } else if (pm == kPwrBl) {
-                static int32_t stepDir = 25;
+                static bool stepUp = true;
                 if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
-                opd2515_dpu_step_backlight(stepDir);
-                stepDir = (stepDir > 0) ? -25 : 25;
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> toggle OLED brightness\r\n");
+                opd2515_hid_consumer_set(stepUp ? kHidBrightUp : kHidBrightDown);
+                IOSleep(25);
+                opd2515_hid_consumer_set(0);
+                stepUp = !stepUp;
+                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> brightness key\r\n");
             }
         }
     }

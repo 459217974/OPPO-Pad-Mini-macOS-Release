@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 #include "../board/opd2515/package/Opd2515AuxProto.h"
@@ -1101,12 +1102,15 @@ void testEndOfChargeAsleep() {
     }
 }
 
-void testAutoBrightness() {
-    AutoBrightnessState st = {};
-    autoBrightnessInit(st, 55u);
-    st.enabled = true;
+void testAmbientLightReport() {
+    // Panel light is 129 lux * (pct / 100)^2.2: the table holds that curve at every 10% to 0.1 lux
+    for (uint32_t pct = 0u; pct <= 100u; pct += 10u) {
+        const double model = 129000.0 * std::pow(pct / 100.0, 2.2);
+        assert(std::fabs(oledLeakMilliLux(pct) - model) < 100.0);
+    }
+    for (uint32_t pct = 1u; pct <= 100u; ++pct) assert(oledLeakMilliLux(pct) >= oledLeakMilliLux(pct - 1u));
 
-    // One room (about 22 lux), measured at 20/40/60/80% panel level
+    // One room (about 22 lux) on OPD2515, read at five panel levels: what is left is the room
     const struct { uint32_t pct; int32_t raw; } kRoom[] = {
         { 5u, 22465 }, { 20u, 26805 }, { 40u, 40492 }, { 60u, 64083 }, { 80u, 101479 }
     };
@@ -1119,24 +1123,36 @@ void testAutoBrightness() {
     // A reading at or below zero is dark, and the subtraction cannot overflow
     assert(compensateUnderOledLux(0, 55u) == 0);
     assert(compensateUnderOledLux(INT32_MIN, 100u) == 0);
-    assert(luxToBrightnessPct(0) == 8u);
-    assert(luxToBrightnessPct(200000) == 46u);
-    assert(luxToBrightnessPct(5000000) == 100u);
 
-    // Bright outdoor spike -> steps up smoothly (+4%/step every >=250ms)
-    uint32_t out = 0u;
-    assert(autoBrightnessUpdate(st, 5000000, 55u, 1000u, &out));
-    assert(out == 59u);
-    // Too soon (100ms later) -> throttled
-    assert(!autoBrightnessUpdate(st, 5000000, 59u, 1100u, &out));
-    // 300ms later -> next step
-    assert(autoBrightnessUpdate(st, 5000000, 59u, 1300u, &out));
-    assert(out == 63u);
+    // Every reading of the room goes to macOS as the room's lux, whatever level macOS set
+    AmbientLightReport st = {};
+    ambientLightRestart(st);
+    uint32_t lux = 0u;
+    for (const auto &r : kRoom) {
+        assert(ambientLightReading(st, r.raw, r.pct, &lux));
+        assert(lux >= 21u && lux <= 25u);
+    }
+    assert(st.reports == 5u && st.skipped == 0u);
+    // Lux are rounded: 71.0 at 100% from 200 raw, 0.4 -> 0, 0.5 -> 1
+    assert(ambientLightReading(st, 200000, 100u, &lux) && lux == 71u);
+    assert(ambientLightReading(st, 400, 0u, &lux) && lux == 0u);
+    assert(ambientLightReading(st, 500, 0u, &lux) && lux == 1u);
 
-    // Dark room -> steps down slower (-2%/step every >=500ms)
-    assert(!autoBrightnessUpdate(st, 5000, 63u, 1600u, &out));
-    assert(autoBrightnessUpdate(st, 5000, 63u, 1900u, &out));
-    assert(out == 61u);
+    // After the screen comes on the sensor reads zero until it has integrated once (klog after each wake: raw=0, then the
+    // room). Those zeros are not a dark room.
+    ambientLightRestart(st);
+    lux = 99u;
+    assert(!ambientLightReading(st, 0, 20u, &lux) && lux == 99u);
+    assert(ambientLightReading(st, 26805, 20u, &lux) && lux == 23u);
+    // Later zeros are a dark room
+    assert(ambientLightReading(st, 0, 20u, &lux) && lux == 0u);
+
+    // A dark room reads zero from the start: only the first kAlsStartZeros readings are left out
+    ambientLightRestart(st);
+    const uint32_t skipped = st.skipped;
+    for (uint32_t i = 0u; i < kAlsStartZeros; ++i) assert(!ambientLightReading(st, 0, 5u, &lux));
+    assert(ambientLightReading(st, 0, 5u, &lux) && lux == 0u);
+    assert(st.skipped == skipped + kAlsStartZeros);
 }
 
 void testHallCover() {
@@ -1176,8 +1192,8 @@ int main() {
     testShownSoc();
     testChargeToFull();
     testEndOfChargeAsleep();
-    testAutoBrightness();
+    testAmbientLightReport();
     testHallCover();
-    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 ambient light for macOS, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

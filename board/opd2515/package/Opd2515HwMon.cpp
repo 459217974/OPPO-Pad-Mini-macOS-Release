@@ -138,7 +138,6 @@ void     opd2515_battery_set_charge_gap(uint32_t pct);
 int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
                                        uint8_t *outAlsOn, int32_t *outAlsLux,
                                        uint8_t *outHallOn, uint8_t *outHallClosed);
-int      opd2515_sensors_set_als_enable(int enable);
 int      opd2515_sensors_set_hall_enable(int enable);
 uint32_t opd2515_idle_sleep_get_mode(void);
 bool     opd2515_idle_sleep_set_mode(uint32_t mode);
@@ -243,7 +242,6 @@ static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd251
 static struct sysctl_oid       gOidNode = {};
 static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
-static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidChargeGap = {};
 static struct sysctl_oid       gOidWatchdog = {};
@@ -774,7 +772,7 @@ static void fillCoreLocked(Opd2515CoreTelemetryV1 *out, int forceTsens) {
 
     // Sensors & RTC
     if (opd2515_sensors_get_telemetry(out->accelMmS2, &out->imuOrient,
-                                      &out->alsAutoOn, &out->alsLux,
+                                      &out->alsStreaming, &out->alsLux,
                                       &out->hallEnable, &out->hallClosed)) {
         out->flags |= OPD_TELEM_FLAG_SENSORS;
     }
@@ -867,18 +865,6 @@ static int sysctlDdrAuto(struct sysctl_oid *, void *, int, struct sysctl_req *re
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val != 0 && val != 1) return EINVAL;
         if (opd2515_ddr_set_auto(static_cast<uint32_t>(val)) != 0) return ENXIO;
-    }
-    return err;
-}
-
-static int sysctlAlsEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    uint8_t on = 0u;
-    (void)opd2515_sensors_get_telemetry(nullptr, nullptr, &on, nullptr, nullptr, nullptr);
-    int32_t val = on ? 1 : 0;
-    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
-    if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        if (val != 0 && val != 1) return EINVAL;
-        if (!opd2515_sensors_set_als_enable(val)) return ENXIO;
     }
     return err;
 }
@@ -1662,7 +1648,6 @@ static void registerSysctls() {
     regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
-    regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (0 = 5, 2..30)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");

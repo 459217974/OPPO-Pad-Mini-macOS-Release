@@ -62,6 +62,7 @@ ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')
 AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+ALS_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
 XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
@@ -2979,6 +2980,69 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Opd2515TouchHid.cpp', HID_OUT / 'Opd2515TouchHid.o', touch_hid_late])
 print(f'TouchHID: {len(hid_used)} original IOHIDDevice bindings, {hid_vt} matches {len(hid_slots)} diversities')
 
+# 4d2. Ambient light sensor service (Opd2515AmbientLight, an IOHIDEventService checked against hid-event-service-<build>.json)
+def subclass_bindings(raw, desc, vt_name, own, family):
+    """Bindings of a subclass of an Apple kext class whose description names every vtable slot.
+
+    Each slot of the subclass is its own method, signed with the original diversity, or the original family method by
+    name. A slot whose original is a kernel method holds a kernel method, within the IOService slots; the names can differ
+    there, as Apple's kernel and ours name some reserved slots differently. A call to the base class's version of an
+    overridden method binds to the original method of that slot, any other family name to the description's bindings.
+    """
+    found = object_symbols(raw)
+    slots = [(int(t, 16), int(d, 16)) for t, d in desc['slots']]
+    names = desc['slot_names']
+    require(len(names) == len(slots), f'{vt_name}: a name for every slot of the description')
+    pure = int(desc['pure_target'], 16)
+    bindings = {n: int(v, 16) + slide for n, v in desc['bindings'].items()}
+    entries = object_vtable(raw, found, vt_name, len(slots) + 1)
+    require(all(entries[:len(slots)]) and entries[len(slots)] is None, f'{vt_name}: exactly the {len(slots)} original slots')
+    used = {n for n, _, k in found if k == 1 and any(c in n for c in family)}
+    for i, (name, word) in enumerate(entries[:len(slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
+                f'{vt_name} slot {i} ({name}) signed with original diversity {slots[i][1]:#x}')
+        if name.startswith(own):
+            if names[i] in used:
+                bindings.setdefault(names[i], slots[i][0] + slide)
+            continue
+        if any(c in names[i] for c in family):
+            require(name == names[i], f'{vt_name} slot {i}: {name}, the original has {names[i]}')
+            require(slots[i][0] != pure, f'{vt_name} slot {i}: abstract original slot is implemented')
+            require(bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide,
+                    f'{vt_name} slot {i} ({name}) is the original entry')
+            used.add(name)
+        else:
+            require(i < BASE and not any(c in name for c in family),
+                    f'{vt_name} slot {i} ({name}) is a kernel method within IOService slots, as {names[i]}')
+    require(not (used - set(bindings)), f'{vt_name} imports bound: {sorted(used - set(bindings))}')
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name in sorted(used):
+        va = bindings[name]
+        if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+            addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    return used, text, addresses
+
+
+als_abi = json.loads(ALS_ABI_PATH.read_text())
+require(als_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'ALS ABI matches kernelcache')
+require(int(als_abi['instance_size'], 16) == 0xc8, 'IOHIDEventService instance size of OriginalHidEventServiceABI.h')
+als_src = KITS / 'Opd2515AmbientLight.cpp'
+compile_cpp(als_src, HID_OUT / 'Opd2515AmbientLight.o',
+            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+als_used, als_text, als_addresses = subclass_bindings(
+    (HID_OUT / 'Opd2515AmbientLight.o').read_bytes(), als_abi, '__ZTV19Opd2515AmbientLight',
+    ('__ZN19Opd2515AmbientLight', '__ZNK19Opd2515AmbientLight'), ('17IOHIDEventService', '10IOHIDEvent'))
+for stem, source in (('als-bindings', als_text), ('als-addresses', als_addresses)):
+    write_if_changed(HID_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_OUT / f'{stem}.S', '-o', HID_OUT / f'{stem}.o'])
+als_late = HID_OUT / 'Opd2515AmbientLight.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515AmbientLight.cpp', HID_OUT / 'Opd2515AmbientLight.o', als_late])
+print(f'ALS: {len(als_used)} original IOHIDEventService bindings, {len(als_abi["slots"])} slots checked by name')
+
 # 4e. Phase A1.2 macOS 27.3 AppleUSBXHCI Host (Opd2515XhciHost, verified against usb-xhci-26C5035r.json)
 XHCI_OUT = ROOT / 'build/opd2515-xhci'
 XHCI_OUT.mkdir(parents=True, exist_ok=True)
@@ -3486,6 +3550,9 @@ objects = [
     touch_hid_late,
     HID_OUT / 'hid-bindings.o',
     HID_OUT / 'hid-addresses.o',
+    als_late,
+    HID_OUT / 'als-bindings.o',
+    HID_OUT / 'als-addresses.o',
     xhci_late,
     XHCI_OUT / 'xhci-bindings.o',
     XHCI_OUT / 'xhci-addresses.o',
@@ -3641,6 +3708,9 @@ sources = [
     touch_probe_src,
     touch_hid_src,
     HID_ABI_PATH,
+    als_src,
+    KITS / 'OriginalHidEventServiceABI.h',
+    ALS_ABI_PATH,
     gpu_regs_hdr,
     *([gpu_fw_pins] if gpu_fw_pins.is_file() else []),
     *([wifi_bdf_pins] if wifi_bdf_pins.is_file() else []),

@@ -8,7 +8,6 @@ import Foundation
 
 /// Switches that start from the kernel default at every boot. opd-unlockd stores them and applies them when it starts.
 enum OPDKernelSwitch: String, CaseIterable, Sendable {
-    case autoBrightness
     case chargeLimit
     case hallCover
     case autoRefresh
@@ -18,7 +17,7 @@ enum OPDKernelSwitch: String, CaseIterable, Sendable {
     /// The kernel takes these from root only, so without opd-unlockd the control center cannot change them at all.
     var rootOnly: Bool {
         switch self {
-        case .autoBrightness, .chargeLimit, .hallCover: return false
+        case .chargeLimit, .hallCover: return false
         case .autoRefresh, .wifiAutoRejoin, .gpuRecover: return true
         }
     }

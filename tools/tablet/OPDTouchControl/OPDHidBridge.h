@@ -135,7 +135,6 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 
 + (void)postRemoteCommand:(NSString *)notificationName object:(nullable NSString *)obj;
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
-                                        alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct;
 

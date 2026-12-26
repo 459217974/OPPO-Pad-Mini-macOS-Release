@@ -18,7 +18,6 @@ private struct OPDControlStateSnapshot: Codable {
     var rotationDeg: Int = 0
     var autoRotate: Bool = true
     var autoRotateLandscapeOnly: Bool = false
-    var alsEnable: Bool = false
     var chargeLimitOn: Bool = false
     var chargeLimitPct: Int = 80
 }
@@ -279,47 +278,6 @@ struct OPDLandscapeOnlyControlWidget: ControlWidget {
     }
 }
 
-// MARK: - 6. Auto Brightness (ALS)
-
-@available(macOS 26.0, *)
-struct ToggleOPDAutoBrightnessIntent: SetValueIntent {
-    static var title: LocalizedStringResource = "切换自动亮度"
-    static var description = IntentDescription("开启或关闭屏下 tcs3720 环境光自动亮度调节。")
-
-    @Parameter(title: "自动亮度")
-    var value: Bool
-
-    func perform() async throws -> some IntentResult {
-        let v = value ? "1" : "0"
-        writeControlStateAndPost(mutate: { $0.alsEnable = value }, action: "als_enable", value: v)
-        return .result()
-    }
-}
-
-@available(macOS 26.0, *)
-struct OPDAutoBrightnessProvider: ControlValueProvider {
-    var previewValue: Bool { false }
-    func currentValue() async throws -> Bool { readControlState().alsEnable }
-}
-
-@available(macOS 26.0, *)
-struct OPDAutoBrightnessControlWidget: ControlWidget {
-    static let kind: String = "org.unixnu.OPDTouchControl.AutoBrightnessToggle"
-
-    var body: some ControlWidgetConfiguration {
-        StaticControlConfiguration(kind: Self.kind, provider: OPDAutoBrightnessProvider()) { enabled in
-            ControlWidgetToggle("自动亮度", isOn: enabled, action: ToggleOPDAutoBrightnessIntent()) { isOn in
-                Label(
-                    isOn ? "自动亮度" : "手动亮度",
-                    systemImage: isOn ? "sun.max.fill" : "sun.max"
-                )
-            }
-        }
-        .displayName("OPD 自动亮度")
-        .description("控制屏下环境光传感器自动调光")
-    }
-}
-
 // MARK: - 7. 80% Charge Limit
 
 @available(macOS 26.0, *)
@@ -381,7 +339,6 @@ struct OPDTouchControlWidgetBundle: WidgetBundle {
         OPDRotationLockControlWidget()
         OPDAutoRotateControlWidget()
         OPDLandscapeOnlyControlWidget()
-        OPDAutoBrightnessControlWidget()
         OPDChargeLimitControlWidget()
     }
 }

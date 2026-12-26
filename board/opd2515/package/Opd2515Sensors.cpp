@@ -26,11 +26,8 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
-extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
-extern "C" bool opd2515_dpu_als_held(void);
-extern "C" void opd2515_backlight_sensor_switched(void);
-extern "C" int  opd2515_sensors_set_als_enable(int enable);
+extern "C" void opd2515_als_hid_report(uint32_t lux, int32_t rawMilliLux, uint32_t panelPct);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" bool opd2515_pm_lid(bool closed);
 extern "C" int  opd2515_buttons_is_screen_off(void);
@@ -238,11 +235,11 @@ struct SensorState {
     volatile uint32_t sleeping;
     bool wasAccelActiveBeforeSleep;
     bool wasDoActiveBeforeSleep;
-    bool wasLightActiveBeforeSleep;
 
-    // A2.3 Auto-brightness (tcs3720 under-OLED pad_als / pad_wise_rgb / wise_rgb)
-    opd2515_aux::AutoBrightnessState alsState;
+    // A2.3 Ambient light for macOS (tcs3720 under-OLED pad_als / pad_wise_rgb / wise_rgb)
+    opd2515_aux::AmbientLightReport alsReport;
     int32_t activeAlsKind; // -1 if none found, else kKindLight / kKindPadWiseRgb / kKindWiseRgb
+    volatile uint32_t alsWanted; // macOS asks for readings: the sensor service's ReportInterval is not 0
 
     // A2.4 Hall magnetic cover (bu52053nvx msgId=770)
     opd2515_aux::HallCoverState hallState;
@@ -255,6 +252,8 @@ struct SensorState {
 
 static SensorState *gSns = nullptr;
 static IOLock *gSnsLock = nullptr;
+static IOLock *gSnsQmiLock = nullptr; // qmiTxBuf and snsTxn; taken before gSnsLock
+static IOLock *gAlsLock = nullptr;    // the decision to run the light stream; taken before gSnsQmiLock
 
 // 1 closed, 0 open, <0 not reported yet or switched off
 extern "C" int opd2515_sensors_lid_closed(void) {
@@ -297,20 +296,21 @@ static void dispatchHallScreenAction(int wantOff) {
     }
 }
 
+// One light reading goes to macOS without the panel's own light (Opd2515AmbientLight); macOS sets the brightness.
 __attribute__((noinline))
-static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
+static void processAlsReading(int32_t rawMilliLux, const char *srcTag) {
     if (!gSns) return;
-    if (opd2515_buttons_is_screen_off() || opd2515_dpu_als_held()) {
-        gSns->alsState.lastRawMilliLux = rawMilliLux;
+    if (opd2515_buttons_is_screen_off()) {
+        gSns->alsReport.lastRawMilliLux = rawMilliLux;
         return;
     }
-    const uint32_t livePct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
-    uint32_t nextPct = 0u;
-    if (opd2515_aux::autoBrightnessUpdate(gSns->alsState, rawMilliLux, livePct, tMs, &nextPct)) {
-        opd2515_dpu_als_backlight_pct(static_cast<int>(nextPct));
-        sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> bl=%u%% (target=%u%%)\r\n",
-                             srcTag, rawMilliLux, gSns->alsState.compMilliLux, nextPct, gSns->alsState.targetPct);
-    }
+    const uint32_t pct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
+    uint32_t lux = 0u;
+    if (!opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, pct, &lux)) return;
+    opd2515_als_hid_report(lux, rawMilliLux, pct);
+    const uint32_t n = gSns->alsReport.reports;
+    if (n <= 3u || n % 256u == 0u)
+        sm8845_usbcon_printf("[sns] ALS(%s) #%u: raw=%d mlux bl=%u%% -> %u lux\r\n", srcTag, n, rawMilliLux, pct, lux);
 }
 
 __attribute__((noinline))
@@ -520,11 +520,11 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
 
         if (match == kKindWiseRgb) {
             int32_t milliLux = 0;
-            if (wiseRgbMilliLux(ev.meas, &milliLux)) processAlsReading(milliLux, tMs, kKindNames[match]);
+            if (wiseRgbMilliLux(ev.meas, &milliLux)) processAlsReading(milliLux, kKindNames[match]);
             continue;
         }
         if ((match == kKindLight || match == kKindPadWiseRgb) && sl.lastValCount >= 1u) {
-            processAlsReading(sl.lastVals[0], tMs, kKindNames[match]);
+            processAlsReading(sl.lastVals[0], kKindNames[match]);
             continue;
         }
         if (match == kKindHall && sl.lastValCount >= 1u) {
@@ -1367,9 +1367,12 @@ static void snsProbeAllSuids() {
     sm8845_usbcon_printf("[sns] probing %u SUIDs on node=%u port=0x%x...\r\n", kKindCount, node, port);
     for (uint32_t k = 0u; k < kKindCount; ++k) {
         gSns->slots[k].answered = false;
+        IOLockLock(gSnsQmiLock);
         uint16_t txn = ++gSns->snsTxn;
         uint32_t qlen = buildSnsSuidQuery(txn, kKindNames[k], gSns->qmiTxBuf, sizeof(gSns->qmiTxBuf), kKindDefaultOnly[k]);
-        if (!sendSnsQmi(qlen)) {
+        const bool sent = sendSnsQmi(qlen);
+        IOLockUnlock(gSnsQmiLock);
+        if (!sent) {
             sm8845_usbcon_printf("[sns] probe %s TX failed\r\n", kKindNames[k]);
             continue;
         }
@@ -1383,6 +1386,7 @@ static void snsProbeAllSuids() {
 static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
     if (!gSns || kind >= kKindCount || !gSns->slots[kind].found) return false;
     SnsSlot &sl = gSns->slots[kind];
+    IOLockLock(gSnsQmiLock);
     uint16_t txn = ++gSns->snsTxn;
     uint32_t qlen = 0u;
     if (!enable) {
@@ -1392,9 +1396,24 @@ static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
     } else {
         qlen = buildSnsOnChangeReq(txn, sl.low, sl.high, gSns->qmiTxBuf, sizeof(gSns->qmiTxBuf));
     }
-    if (!sendSnsQmi(qlen)) return false;
-    sl.active = enable;
-    return true;
+    const bool sent = sendSnsQmi(qlen);
+    if (sent) sl.active = enable;
+    IOLockUnlock(gSnsQmiLock);
+    return sent;
+}
+
+// The light stream runs while macOS asks for readings and the screen is on.
+static void alsApplyStream() {
+    if (!gSns || !gAlsLock) return;
+    IOLockLock(gAlsLock);
+    const int32_t kind = gSns->activeAlsKind;
+    const bool want = __atomic_load_n(&gSns->alsWanted, __ATOMIC_ACQUIRE) != 0u &&
+                      __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) == 0u;
+    if (kind >= 0 && gSns->slots[kind].active != want) {
+        if (want) opd2515_aux::ambientLightRestart(gSns->alsReport);
+        (void)snsSetStream(static_cast<uint32_t>(kind), want, 0u);
+    }
+    IOLockUnlock(gAlsLock);
 }
 
 static void snsStartDefault(uint32_t hz) {
@@ -1409,7 +1428,8 @@ static void snsStartDefault(uint32_t hz) {
     else if (gSns->slots[kKindPadWiseRgb].found) alsKind = kKindPadWiseRgb;
     else if (gSns->slots[kKindWiseRgb].found)    alsKind = kKindWiseRgb;
     gSns->activeAlsKind = alsKind;
-    bool okAls = (alsKind >= 0) ? snsSetStream(static_cast<uint32_t>(alsKind), true, 0u) : false;
+    alsApplyStream();
+    const bool okAls = alsKind >= 0 && gSns->slots[alsKind].active;
     bool okHall = snsSetStream(kKindHall, true, 0u);
     sm8845_usbcon_printf("[sns] start(%u Hz): device_orient=%d accel=%d als=%d(%s) hall=%d\r\n",
                          gSns->snsAccelHz, okDo ? 1 : 0, okAcc ? 1 : 0, okAls ? 1 : 0,
@@ -1535,17 +1555,16 @@ extern "C" void opd2515_sensors_init(void) {
     if (sInit) return;
     sInit = true;
     gSnsLock = IOLockAlloc();
+    gSnsQmiLock = IOLockAlloc();
+    gAlsLock = IOLockAlloc();
     gSns = static_cast<SensorState *>(IOMallocZero(sizeof(SensorState)));
-    if (!gSnsLock || !gSns) return;
+    if (!gSnsLock || !gSnsQmiLock || !gAlsLock || !gSns) return;
 
     orientFilterInit(gSns->orientFilter);
-    opd2515_aux::autoBrightnessInit(gSns->alsState, 55u);
     opd2515_aux::hallCoverInit(gSns->hallState, true);
     gSns->activeAlsKind = -1;
+    gSns->alsWanted = 1u;
     gSns->hallPendingOff = -1;
-    uint32_t bootAls = 0u;
-    (void)PE_parse_boot_argn("opd-als", &bootAls, sizeof(bootAls));
-    if (bootAls != 0u) gSns->alsState.enabled = true;
     gSns->pubOrient  = -1;
     gSns->accelOrientCommitMs = 0ULL;
     gSns->fakeOrient = -1;
@@ -1632,24 +1651,19 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
     } else if (strcmp(sub, "als") == 0 || strncmp(sub, "als ", 4) == 0) {
         const char *m = (sub[3] == ' ') ? (sub + 4) : "status";
         while (*m == ' ') ++m;
-        if (strcmp(m, "on") == 0) {
-            (void)opd2515_sensors_set_als_enable(1);
-        } else if (strcmp(m, "off") == 0) {
-            (void)opd2515_sensors_set_als_enable(0);
-        } else if (strncmp(m, "fake ", 5) == 0) {
+        if (strncmp(m, "fake ", 5) == 0) {
             const char *p = m + 5;
             int32_t lux = 0;
-            while (*p >= '0' && *p <= '9') { lux = lux * 10 + (*p - '0'); ++p; }
-            gSns->alsState.lastStepMs = 0u; // allow immediate step in test
-            gSns->alsState.anchorMilliLux = -1;
-            processAlsReading(lux * 1000, nowMs(), "fake");
+            while (*p >= '0' && *p <= '9' && lux < 100000) { lux = lux * 10 + (*p - '0'); ++p; }
+            processAlsReading(lux * 1000, "fake");
         }
+        const int32_t kind = gSns->activeAlsKind;
         sm8845_usbcon_printf(
-            "\r\n[sns] als: en=%u kind=%s raw=%d comp=%d mlux bl=%u%%->%u%% updates=%u\r\n",
-            gSns->alsState.enabled ? 1u : 0u,
-            gSns->activeAlsKind >= 0 ? kKindNames[gSns->activeAlsKind] : "none",
-            gSns->alsState.lastRawMilliLux, gSns->alsState.compMilliLux,
-            gSns->alsState.currentPct, gSns->alsState.targetPct, gSns->alsState.updates);
+            "\r\n[sns] als: wanted=%u stream=%u kind=%s raw=%d comp=%d mlux bl=%u%% lux=%u reports=%u skipped=%u\r\n",
+            __atomic_load_n(&gSns->alsWanted, __ATOMIC_ACQUIRE), kind >= 0 && gSns->slots[kind].active ? 1u : 0u,
+            kind >= 0 ? kKindNames[kind] : "none", gSns->alsReport.lastRawMilliLux, gSns->alsReport.compMilliLux,
+            static_cast<uint32_t>(opd2515_dpu_get_backlight_pct()), gSns->alsReport.lux, gSns->alsReport.reports,
+            gSns->alsReport.skipped);
     } else if (strcmp(sub, "hall") == 0 || strncmp(sub, "hall ", 5) == 0) {
         const char *m = (sub[4] == ' ') ? (sub + 5) : "status";
         while (*m == ' ') ++m;
@@ -1672,7 +1686,7 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
             opd2515_buttons_is_screen_off());
     } else {
         sm8845_usbcon_printf(
-            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|als <on|off|status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
+            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|als <status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
     }
     return 1;
 }
@@ -1696,15 +1710,13 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
         if (__atomic_exchange_n(&gSns->sleeping, 1u, __ATOMIC_ACQ_REL) == 0u) {
             gSns->wasAccelActiveBeforeSleep = gSns->slots[kKindAccel].active;
             gSns->wasDoActiveBeforeSleep    = gSns->slots[kKindDevOrient].active;
-            gSns->wasLightActiveBeforeSleep = (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].active);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, false, 0u);
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, false, 0u);
-            if (gSns->wasLightActiveBeforeSleep) (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), false, 0u);
+            alsApplyStream();
             // NOTE: kKindHall stays ACTIVE during sleep so opening the magnetic cover wakes the screen!
-            sm8845_usbcon_printf("[sns] sleep: paused streams (accel=%u do=%u als=%u; hall kept ACTIVE)\r\n",
+            sm8845_usbcon_printf("[sns] sleep: paused streams (accel=%u do=%u; als off; hall kept ACTIVE)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
-                                 gSns->wasDoActiveBeforeSleep ? 1u : 0u,
-                                 gSns->wasLightActiveBeforeSleep ? 1u : 0u);
+                                 gSns->wasDoActiveBeforeSleep ? 1u : 0u);
         }
     } else {
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
@@ -1714,13 +1726,12 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
             orientFilterResume(gSns->orientFilter);
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
-            if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {
-                (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u);
-            }
+            alsApplyStream();
+            const int32_t kind = gSns->activeAlsKind;
             sm8845_usbcon_printf("[sns] wake: resumed streams (accel=%u do=%u als=%u)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
-                                 gSns->wasLightActiveBeforeSleep ? 1u : 0u);
+                                 kind >= 0 && gSns->slots[kind].active ? 1u : 0u);
         }
     }
 }
@@ -1774,28 +1785,21 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
         int32_t o = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
         *outOrient = (o >= 0 && o <= 3) ? static_cast<int8_t>(o) : static_cast<int8_t>(-1);
     }
-    if (outAlsOn) *outAlsOn = gSns->alsState.enabled ? 1u : 0u;
-    if (outAlsLux) {
-        int32_t mlux = gSns->alsState.compMilliLux > 0 ? gSns->alsState.compMilliLux : gSns->alsState.lastRawMilliLux;
-        *outAlsLux = (gSns->alsState.updates > 0u || mlux > 0) ? (mlux / 1000) : -1;
+    if (outAlsOn) {
+        const int32_t kind = gSns->activeAlsKind;
+        *outAlsOn = kind >= 0 && gSns->slots[kind].active ? 1u : 0u;
     }
+    if (outAlsLux) *outAlsLux = gSns->alsReport.reports > 0u ? static_cast<int32_t>(gSns->alsReport.lux) : -1;
     if (outHallOn) *outHallOn = gSns->hallState.enabled ? 1u : 0u;
     if (outHallClosed) *outHallClosed = (gSns->hallState.initialized && gSns->hallState.closed) ? 1u : 0u;
     return 1;
 }
 
-extern "C" int opd2515_sensors_als_enabled(void) {
-    return gSns && gSns->alsState.enabled ? 1 : 0;
-}
-
-extern "C" int opd2515_sensors_set_als_enable(int enable) {
-    if (!gSns) return 0;
-    if (gSnsLock) IOLockLock(gSnsLock);
-    gSns->alsState.enabled = (enable != 0);
-    if (enable != 0) gSns->alsState.anchorMilliLux = -1;
-    if (gSnsLock) IOLockUnlock(gSnsLock);
-    opd2515_backlight_sensor_switched();
-    return 1;
+// macOS's sensor service asks for readings (ReportInterval > 0) or for none (0, while the display is off).
+extern "C" void opd2515_sensors_set_als_wanted(int wanted) {
+    if (!gSns) return;
+    __atomic_store_n(&gSns->alsWanted, wanted ? 1u : 0u, __ATOMIC_RELEASE);
+    alsApplyStream();
 }
 
 extern "C" int opd2515_sensors_set_hall_enable(int enable) {
