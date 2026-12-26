@@ -1193,8 +1193,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
     private static var keyboardBaseLevel: NSWindow.Level {
-        // Match macOS Accessibility Keyboard level (1500) so the keyboard & fallback edge
-        // capsule ALWAYS float cleanly above SecurityAgent password sheets and Spotlight.
+        // The level of the macOS Accessibility Keyboard (1500), which orders the keyboard windows inside
+        // their space (OPDKeyboardSpace).
         NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
     }
 
@@ -1375,20 +1375,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         })
 
-        // Commands from the OPDTouchControl settings page and command line (docs/13 visual verification).
-        // The login window has neither.
-        if !OPDKeyboardRemote.isLoginWindowUser(geteuid()) {
-            dncObservers.append(dnc.addObserver(
-                forName: OPDKeyboardRemote.commandNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] note in
-                let cmd = (note.object as? String) ?? ""
-                Task { @MainActor [weak self] in
-                    self?.handleRemoteCommand(cmd)
-                }
-            })
-        }
+        // Commands from OPDTouchControl (menu bar, control center, settings page) and the command line
+        // (docs/13 visual verification). OPDKeyboardRemote.accepts decides which of them apply now.
+        dncObservers.append(dnc.addObserver(
+            forName: OPDKeyboardRemote.commandNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let cmd = (note.object as? String) ?? ""
+            Task { @MainActor [weak self] in
+                self?.handleRemoteCommand(cmd)
+            }
+        })
 
         // The driver stops reading the panel while the display sleeps, so a lift may never be reported.
         workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
@@ -1409,8 +1407,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     /// Puts the keyboard windows into the keyboard space. A window gets its number when it is first ordered in.
+    /// The edge capsule stays out of it: it only calls the keyboard, and a MacBook has nothing like it.
     private func raiseWindows(again: Bool = false) {
-        let windows = [panel, calloutPanel] + [variantsPanel, popoverPanel, edgeCapsulePanel].compactMap { $0 }
+        let windows = [panel, calloutPanel] + [variantsPanel, popoverPanel].compactMap { $0 }
         let ok = keyboardSpace.raise(windows, again: again)
         if !ok && !didLogSpaceRefusal {
             didLogSpaceRefusal = true
@@ -1639,7 +1638,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private func handleRemoteCommand(_ cmd: String) {
-        guard OPDKeyboardRemote.acceptsCommands(
+        guard OPDKeyboardRemote.accepts(
+            cmd,
             isLoginWindow: OPDKeyboardRemote.isLoginWindowUser(geteuid()),
             isSecureInput: inputSources.isSecureEventInputEnabled
         ) else { return }
@@ -1850,8 +1850,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
         let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
-        let ctxKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : rawCtx
-        applyContextKind(ctxKind)
+        applyContextKind(OPDKeyboardFocusPolicy.layoutKind(rawCtx, secure: OPDFocusMonitor.currentSecureHolder()))
 
         // Update orientation flag before computing frame
         let scr = opdBuiltinNSScreen()
@@ -1986,7 +1985,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyboardViewDidHideVariants()
         keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
-        if !inputSources.isSecureEventInputEnabled {
+        if !OPDFocusMonitor.currentSecureHolder().isSystemPrompt {
             applyContextKind(.normal)
         }
         bridge?.clearDirectTouchRect()
@@ -2059,11 +2058,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     var currentPanelFrame: NSRect { panel.frame }
 
-    /// The docked or floating frame, lifted above the focused field when its window cannot make room itself.
+    /// The docked or floating frame, lifted above the field of a system prompt, whose window cannot make room itself.
+    /// Without the field's frame the keyboard keeps clear of the password area at the bottom middle of the screen;
+    /// the field of an app seen before the prompt took the keys says nothing about where the prompt is.
     private func computeTargetFrame() -> NSRect {
         let frame = computeDesktopFrame()
-        guard let focusMonitor, focusMonitor.lastFocusIsSystemPrompt, let screen = opdBuiltinNSScreen() else { return frame }
-        return OPDFocusPlacement.keyboardFrame(frame, clearOf: focusMonitor.lastFocusedFrameInScreen, in: screen.frame)
+        guard let screen = opdBuiltinNSScreen() else { return frame }
+        let isFieldOfPrompt = focusMonitor?.lastFocusIsSystemPrompt == true
+        let area = OPDFocusPlacement.promptArea(
+            field: isFieldOfPrompt ? focusMonitor?.lastFocusedFrameInScreen : nil,
+            isSystemPrompt: isFieldOfPrompt || OPDFocusMonitor.currentSecureHolder().isSystemPrompt,
+            in: screen.frame)
+        return OPDFocusPlacement.keyboardFrame(frame, clearOf: area, in: screen.frame)
     }
 
     private func computeDesktopFrame() -> NSRect {
@@ -2313,11 +2319,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     // MARK: - Context Sync
 
+    /// `kind` is final: OPDFocusMonitor and show() pick the password layout only for a secure text field or a
+    /// password prompt of macOS (OPDKeyboardFocusPolicy.layoutKind).
     private func applyContextKind(_ kind: OPDInputContextKind) {
-        let effectiveKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : kind
-        keyView.inputContextKind = effectiveKind
-        topBarView.contextKind = effectiveKind
-        if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
+        keyView.inputContextKind = kind
+        topBarView.contextKind = kind
+        if kind == .password || kind == .terminal || kind == .url {
             keyView.clearOneShotModifiers()
         }
     }
@@ -2505,8 +2512,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     // -------------------------------------------------------------------------
-    // Floating Edge Trigger Capsule (Zero-TCC Manual Trigger above SecurityAgent)
-    // Auto-hides while the keyboard panel itself is visible so it never overlaps keys.
+    // Edge capsule: a handle that shows the keyboard by hand. It floats over the apps of every desktop like a
+    // floating panel, below Notification Center and the menu bar, hides during Mission Control and stays off
+    // full-screen apps, the lock screen and the login window (the keyboard itself shows there by the focus).
+    // It hides while the keyboard is visible so it never overlaps keys.
     // -------------------------------------------------------------------------
     private func updateEdgeCapsuleVisibility() {
         guard isRunning else { return }
@@ -2528,9 +2537,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             p.hasShadow = false
             p.isFloatingPanel = true
             p.hidesOnDeactivate = false
-            p.canBecomeVisibleWithoutLogin = true
-            p.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 1)
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.level = .floating
+            p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
 
             let host = NSHostingView(rootView: OPDEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark))
             host.sizingOptions = []
@@ -2559,7 +2567,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             p.contentView = drag
             edgeCapsuleHost = host
             edgeCapsulePanel = p
-            raiseWindows()
             repositionEdgeCapsule()
         }
         updateEdgeCapsuleAppearance()

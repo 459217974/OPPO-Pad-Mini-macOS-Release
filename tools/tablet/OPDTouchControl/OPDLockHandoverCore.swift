@@ -66,6 +66,12 @@ public struct OPDLockHandover: Sendable {
 
     private static let loginWindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
 
+    /// Whether the once-a-second look for a stock lock screen runs. `authDBEnabled` is what opd-unlockd last reported
+    /// about OPDUnlock, nil before it has answered: a lock only goes over while OPDUnlock is on.
+    public static func watchesForLock(authDBEnabled: Bool?) -> Bool {
+        authDBEnabled == true
+    }
+
     private var promptSince: TimeInterval?
 
     public init() {}

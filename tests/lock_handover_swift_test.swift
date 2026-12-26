@@ -51,6 +51,9 @@ struct LockHandoverSwiftTest {
         check(h.step(.pending(0), isDisplayAwake: true, isPrompting: false, now: 102) == .wait(0.1), "never a busy loop")
         // Another program that holds Secure Event Input is no prompt.
         let loginwindow = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+        check(OPDLockHandover.watchesForLock(authDBEnabled: true), "the look runs while OPDUnlock is on")
+        check(!OPDLockHandover.watchesForLock(authDBEnabled: false), "no look while OPDUnlock is off")
+        check(!OPDLockHandover.watchesForLock(authDBEnabled: nil), "no look before opd-unlockd has answered")
         check(OPDLockHandover.isPrompting(secureInput: true, holder: loginwindow), "loginwindow asks")
         check(OPDLockHandover.isPrompting(secureInput: true, holder: nil), "an unknown holder may be loginwindow")
         check(!OPDLockHandover.isPrompting(secureInput: false, holder: loginwindow), "no secure input")

@@ -99,6 +99,9 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             guard let kbd = self?.keyboard else { return }
             if connected && kbd.silenceOnExternalKeyboard && kbd.isVisible {
                 kbd.hide(animated: true, manual: false)
+            } else if !connected {
+                // A field that has the focus gets the keyboard back at once.
+                self?.focus?.evaluateCurrentFocus(trigger: "ext_kbd_off")
             }
         }
         hid.start()

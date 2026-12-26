@@ -10,13 +10,26 @@ final class OPDFocusHelperController: IMKInputController {
     /// InputMethodKit calls the controllers on the main thread.
     private nonisolated(unsafe) static var tracker = OPDTextSession.Tracker()
 
+    /// Between activateServer and deactivateServer.
+    private var isActive = false
+
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
-        Self.tracker.began(self)
-        OPDTextSession.post(.began)
+        isActive = true
+        let client = sender as? IMKTextInput
+        // The client is still busy with the focus change it reports.
+        DispatchQueue.main.async { [self] in
+            guard isActive else { return }
+            let length = client?.length() ?? Int(Int32.max)
+            let attributes = client?.validAttributesForMarkedText() as? [String] ?? []
+            guard OPDTextSession.takesText(length: length, markedTextAttributes: attributes) else { return }
+            Self.tracker.began(self)
+            OPDTextSession.post(.began)
+        }
     }
 
     override func deactivateServer(_ sender: Any!) {
+        isActive = false
         if Self.tracker.ended(self) { OPDTextSession.post(.ended) }
         super.deactivateServer(sender)
     }

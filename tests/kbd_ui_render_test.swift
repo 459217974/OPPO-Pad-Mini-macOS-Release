@@ -541,7 +541,7 @@ func runPasswordLayoutSuite() {
     }
     let barIDs = topBar.debugItemSnapshots().map(\.id)
     check(barIDs.allSatisfy { $0.hasPrefix("pw_") } && barIDs.contains("pw_paste") && barIDs.contains("pw_clear"),
-          "the password top bar offers only paste and clear: \(barIDs)")
+          "the password top bar, also on the lock screen (a Mac pastes into it too), offers paste and clear: \(barIDs)")
 
     keyView.isChineseActive = false
     keyView.isPortrait = true

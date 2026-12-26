@@ -68,10 +68,16 @@ final class OPDUnlockDaemonClient {
         return OPDScreenOffLockCore.gracePeriod(from: dict as NSDictionary)
     }
 
+    /// Posted on the main thread when the cached state of OPDUnlock changes.
+    static let authDBChangedNotification = Notification.Name("org.unixnu.opdunlock.AuthDBChanged")
+
     static func setCachedAuthDBEnabled(_ enabled: Bool) {
         cacheLock.lock()
+        let changed = cachedAuthDBEnabled != enabled
         cachedAuthDBEnabled = enabled
         cacheLock.unlock()
+        guard changed else { return }
+        DispatchQueue.main.async { NotificationCenter.default.post(name: authDBChangedNotification, object: nil) }
     }
 
     static func getCachedAuthDBEnabled() -> Bool? {
@@ -201,11 +207,29 @@ final class OPDLockHandoverController {
     /// The session was seen behind the stock lock screen with loginwindow asking for a password.
     var onLockSeen: (() -> Void)?
     private var watchTimer: Timer?
+    private var authDBObserver: NSObjectProtocol?
     private var wasPromptSeen = false
 
     /// A second way to learn about a lock, beside com.apple.screenIsLocked: loginwindow takes Secure Event Input
-    /// as soon as it covers the session. Runs only while OPDUnlock may be on.
+    /// as soon as it covers the session. The once-a-second look runs only while opd-unlockd last reported OPDUnlock
+    /// on (OPDUnlockDaemonClient.getCachedAuthDBEnabled), and starts and stops with each report that changes it.
     func startWatching() {
+        guard authDBObserver == nil else { return }
+        authDBObserver = NotificationCenter.default.addObserver(
+            forName: OPDUnlockDaemonClient.authDBChangedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateWatchTimer() }
+        }
+        updateWatchTimer()
+    }
+
+    private func updateWatchTimer() {
+        guard OPDLockHandover.watchesForLock(authDBEnabled: OPDUnlockDaemonClient.getCachedAuthDBEnabled()) else {
+            watchTimer?.invalidate()
+            watchTimer = nil
+            wasPromptSeen = false
+            return
+        }
         guard watchTimer == nil else { return }
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.watch() }
@@ -216,7 +240,7 @@ final class OPDLockHandoverController {
     }
 
     private func watch() {
-        let seen = OPDUnlockDaemonClient.getCachedAuthDBEnabled() != false && Self.isCovered && Self.isPrompting()
+        let seen = Self.isCovered && Self.isPrompting()
         if seen && !wasPromptSeen { onLockSeen?() }
         wasPromptSeen = seen
     }

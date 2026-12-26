@@ -29,6 +29,14 @@ enum OPDTextSession {
         case none, show, hide
     }
 
+    /// Whether the client of an input method has a text field in the focus. Without one InputMethodKit reports a
+    /// length of INT_MAX. The Finder's icons take text too, to select a file by its name, and ask for the floating
+    /// input window. The test comes from userland/osk/TouchKeyboard.m of onepluspad-2pro-macos
+    /// (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors).
+    static func takesText(length: Int, markedTextAttributes: [String]) -> Bool {
+        length != Int(Int32.max) && !markedTextAttributes.contains("__NSUsesFloatingInputWindow")
+    }
+
     static func action(for event: Event, in state: State) -> Action {
         guard state.autoPopup, state.signalEnabled, !state.accessibilityTrusted, !state.isSilenced else {
             return .none

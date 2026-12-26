@@ -7,7 +7,7 @@
 //   - Acquires direct touch mode via opd-unlockd (root kDevControl 0x27c6:0x9969) on Invoke,
 //     and seamlessly restores trackpad mode on unlock/deactivate
 //   - Renders fullscreen Liquid Glass NSWindow (canBecomeVisibleWithoutLogin=YES) supporting
-//     4/6-digit PIN, 3x3 Pattern, and built-in Native Password + Touch QWERTY fallback
+//     4/6-digit PIN, 3x3 Pattern, and the native password field
 //   - Injects kAuthorizationEnvironmentUsername + kAuthorizationEnvironmentPassword into
 //     AuthorizationContext and immediately wipes buffers with secureZero()
 //   - Exposes OPDUnlockProvider callback abstraction for future Apple Watch BLE IRK proximity unlock

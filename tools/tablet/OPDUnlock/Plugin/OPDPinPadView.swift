@@ -8,7 +8,8 @@
 //   - Adaptive physical key diameter >= 13.5 mm across 2.0x / 2.5x / 2.625x HiDPI scales
 //   - Zero-latency Touch Down digit input + auto-verify on pinLength
 //   - One-handed bias (center / left / right), 120 Hz spring shake, live cooldown timer
-//   - Built-in Native Password + Touch QWERTY fallback (zero external keyboard required)
+//   - Native password field, typed with the on-screen keyboard of OPDKeyboard, which shows wherever a text
+//     field has the focus
 
 import AppKit
 import Combine
@@ -161,106 +162,6 @@ struct OPDPinDigitKey: View {
     }
 }
 
-// MARK: - Compact Liquid Glass Touch QWERTY Keyboard for Pre-Login Native Password Fallback
-
-struct OPDLockTouchKeyboard: View {
-    @Binding var text: String
-    let onSubmit: () -> Void
-
-    @State private var shifted = false
-    @State private var symbols = false
-    @State private var moreSymbols = false
-
-    private let rowsLower = [
-        ["q","w","e","r","t","y","u","i","o","p"],
-        ["a","s","d","f","g","h","j","k","l"],
-        ["z","x","c","v","b","n","m"],
-    ]
-    private let rowsSymbols = [
-        ["1","2","3","4","5","6","7","8","9","0"],
-        ["-","/",":",";","(",")","$","&","@","\""],
-        [".",",","?","!","'","_","#","%","*","+"],
-    ]
-    private let rowsMoreSymbols = [
-        ["[","]","{","}","#","%","^","*","+","="],
-        ["_","\\","|","~","<",">","`","€","£","¥"],
-        [".",",","?","!","'","\"","@","$","&","/"],
-    ]
-
-    var body: some View {
-        VStack(spacing: 8) {
-            let activeRows = symbols ? (moreSymbols ? rowsMoreSymbols : rowsSymbols) : rowsLower
-            ForEach(0..<activeRows.count, id: \.self) { r in
-                HStack(spacing: 6) {
-                    if r == 2 && !symbols {
-                        keyButton(symbol: shifted ? "shift.fill" : "shift", width: 54, active: shifted) {
-                            shifted.toggle()
-                        }
-                    } else if r == 2 && symbols {
-                        keyButton(label: moreSymbols ? "123" : "#+=", width: 54, active: moreSymbols) {
-                            moreSymbols.toggle()
-                        }
-                    }
-                    ForEach(Array(activeRows[r].enumerated()), id: \.offset) { _, ch in
-                        let display = (!symbols && shifted) ? ch.uppercased() : ch
-                        keyButton(label: display, width: nil, active: false) {
-                            text.append(display)
-                            if shifted { shifted = false }
-                        }
-                    }
-                    if r == 2 {
-                        keyButton(symbol: "delete.left", width: 54, active: false) {
-                            if !text.isEmpty { text.removeLast() }
-                        }
-                    }
-                }
-            }
-            HStack(spacing: 8) {
-                keyButton(label: symbols ? "ABC" : "123", width: 76, active: symbols) {
-                    symbols.toggle()
-                    if !symbols { moreSymbols = false }
-                }
-                keyButton(label: "空格", width: nil, active: false) {
-                    text.append(" ")
-                }
-                keyButton(symbol: "return", width: 92, active: true) {
-                    onSubmit()
-                }
-            }
-        }
-        .padding(12)
-        .glassEffect(.clear.tint(.black.opacity(0.22)), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    @ViewBuilder
-    private func keyButton(label: String? = nil,
-                           symbol: String? = nil,
-                           width: CGFloat?,
-                           active: Bool,
-                           action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Group {
-                if let sym = symbol {
-                    Image(systemName: sym)
-                        .font(.system(size: 16, weight: .semibold))
-                } else if let lbl = label {
-                    Text(lbl)
-                        .font(.system(size: 17, weight: .medium, design: .rounded))
-                }
-            }
-            .foregroundStyle(.white)
-            .frame(maxWidth: width == nil ? .infinity : width, minHeight: 44, maxHeight: 44)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(active ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.14))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-    }
-}
-
 // MARK: - Main Fullscreen Liquid Glass Unlock View
 
 struct OPDUnlockRootView: View {
@@ -280,6 +181,8 @@ struct OPDUnlockRootView: View {
 
     @State private var enteredPin: String = ""
     @State private var nativePassword: String = ""
+    /// The password field takes the focus when it appears, which brings up the on-screen keyboard.
+    @FocusState private var nativeFieldFocused: Bool
     @State private var isVerifying: Bool = false
     @State private var isUnlocked: Bool = false
     @State private var isErrorState: Bool = false
@@ -767,6 +670,8 @@ struct OPDUnlockRootView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.85))
                 SecureField("输入 macOS 登录密码", text: $nativePassword)
+                    .focused($nativeFieldFocused)
+                    .onAppear { nativeFieldFocused = true }
                     .textFieldStyle(.plain)
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.white)
@@ -786,10 +691,6 @@ struct OPDUnlockRootView: View {
             .glassEffect(.clear.tint(.black.opacity(0.22)), in: Capsule())
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1.0))
 
-            OPDLockTouchKeyboard(text: $nativePassword) {
-                submitNativePassword()
-            }
-            .frame(width: cardW)
         }
     }
 

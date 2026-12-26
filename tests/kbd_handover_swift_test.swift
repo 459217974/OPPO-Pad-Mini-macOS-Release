@@ -99,10 +99,18 @@ struct KeyboardHandoverTest {
     }
 
     static func testCommandGate() {
-        check(OPDKeyboardRemote.acceptsCommands(isLoginWindow: false, isSecureInput: false), "the desktop takes commands")
-        check(!OPDKeyboardRemote.acceptsCommands(isLoginWindow: true, isSecureInput: false), "the login window takes none")
-        check(!OPDKeyboardRemote.acceptsCommands(isLoginWindow: false, isSecureInput: true),
-              "none while a password is typed, on the lock screen or anywhere else")
+        let accepts = OPDKeyboardRemote.accepts
+        for cmd in ["sound:off", "context:normal", "shortcuts:back", "theme:dark", "docked"] {
+            check(accepts(cmd, false, false), "the desktop takes \(cmd)")
+            check(!accepts(cmd, true, false), "the login window takes no \(cmd)")
+            check(!accepts(cmd, false, true), "no \(cmd) while a password is typed, on the lock screen or anywhere else")
+        }
+        // The menu bar button, the control center and the settings page show and hide the keyboard at any time,
+        // also over a web password field or the lock screen.
+        for cmd in ["show", "hide", "hide:auto", "toggle"] {
+            check(accepts(cmd, false, false) && accepts(cmd, false, true) && accepts(cmd, true, false) && accepts(cmd, true, true),
+                  "\(cmd) is always accepted")
+        }
         check(OPDKeyboardRemote.isLoginWindowUser(0) && !OPDKeyboardRemote.isLoginWindowUser(501), "session user")
         check(!OPDKeyboardRemote.isOnConsole(["kCGSSessionOnConsoleKey": false]), "background session")
     }

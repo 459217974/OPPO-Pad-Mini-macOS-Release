@@ -47,6 +47,12 @@ struct TextSessionTest {
         check(!tracker.ended(first), "a late end of the previous session does not count")
         check(tracker.ended(second), "the end of the present one does")
 
+        // A client without a text field reports a length of INT_MAX; the Finder's icons ask for the floating window.
+        check(OPDTextSession.takesText(length: 0, markedTextAttributes: ["NSUnderline"]), "an empty text field")
+        check(OPDTextSession.takesText(length: 42, markedTextAttributes: []), "a text field with text")
+        check(!OPDTextSession.takesText(length: Int(Int32.max), markedTextAttributes: []), "no text field")
+        check(!OPDTextSession.takesText(length: 3, markedTextAttributes: ["__NSUsesFloatingInputWindow"]), "Finder icons")
+
         func step(_ typing: Bool, _ secure: Bool, _ waited: TimeInterval) -> OPDTextSession.HideStep {
             OPDTextSession.hideStep(isTyping: typing, isSecureInput: secure, waited: waited)
         }

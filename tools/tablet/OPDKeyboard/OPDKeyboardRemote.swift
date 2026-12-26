@@ -28,10 +28,14 @@ enum OPDKeyboardRemote {
         return command.dropFirst(shortcutsPrefix.count).split(separator: ",").map(String.init)
     }
 
-    /// Any process in the session can post commands, so none may steer the keyboard while a password
-    /// is typed (Secure Event Input is on, also on the lock screen) or in the login window.
-    static func acceptsCommands(isLoginWindow: Bool, isSecureInput: Bool) -> Bool {
-        !isLoginWindow && !isSecureInput
+    /// Showing, hiding and toggling the keyboard by hand works at any time, like the keyboard button of the menu bar.
+    static let visibilityCommands: Set<String> = ["show", "hide", "hide:auto", "toggle"]
+
+    /// Any process in the session can post commands, so none may change the keyboard's settings, layout or keys while a
+    /// password is typed (Secure Event Input is on, also on the lock screen) or in the login window, which has no
+    /// settings page. Showing and hiding it are always accepted.
+    static func accepts(_ command: String, isLoginWindow: Bool, isSecureInput: Bool) -> Bool {
+        visibilityCommands.contains(command) || !isLoginWindow && !isSecureInput
     }
 
     /// True for the login window's own processes, which run as a system user.
