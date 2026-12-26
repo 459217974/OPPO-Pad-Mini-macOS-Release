@@ -54,10 +54,12 @@ PAYLOAD_FILES = (
 )
 
 
-# Keys of boot arguments that earlier releases set and board/opd2515/board.toml no longer has. They count as the
-# release's, so an upgrade removes them. Equal to OPDUnixnuToml.retiredBootArgKeys in
+# Keys of boot arguments that earlier releases set and board/opd2515/board.toml no longer has: armcpu-diagnostics
+# (v0.2.5) and ca-free-wakeup (up to v0.5.2). They count as the release's, so an upgrade removes them. vmm-hide, which
+# v0.2.5 also set, is not one of them: an explicit vmm-hide=... is how a user replaces the built-in list
+# (board/opd2515/package/KeyStoreProbe.cpp). Equal to OPDUnixnuToml.retiredBootArgKeys in
 # tools/tablet/OPDUpdater/OPDUpdaterCore.swift (tests/test_prepare_esp_upgrade.py checks both).
-RETIRED_BOOT_ARG_KEYS = frozenset({"ca-free-wakeup"})
+RETIRED_BOOT_ARG_KEYS = frozenset({"armcpu-diagnostics", "ca-free-wakeup"})
 # DarwinBoot keeps the command line in 1024 bytes with its terminating zero (AGENTS.md: below 1020 B).
 MAX_BOOT_ARGS_BYTES = 1019
 

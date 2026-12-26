@@ -1036,12 +1036,15 @@ inline bool turnOffAutoLogin(std::string &err, const AutoLoginAccess &access = {
     return true;
 }
 
-// opd_unlock::autoLoginBlockedByUnlock() for the stored PIN and pattern and the login rights in use.
-inline bool isAutoLoginBlockedByUnlock() {
+// opd_unlock::autoLoginBlockedByUnlock() for the stored PIN and pattern and the login rights in use. `pluginInUse` is
+// true when the plugin's mechanism is the caller: the login rights then use it whatever `security authorizationdb read`
+// answers, which can fail while authd is still starting.
+inline bool isAutoLoginBlockedByUnlock(bool pluginInUse = false) {
     opd_unlock::VaultEnvelope env;
     const bool vault = loadVault(env);
     if (!vault || (!env.pinSlot.enabled && !env.patternSlot.enabled)) return false;
-    return opd_unlock::autoLoginBlockedByUnlock(isAuthDbEnabled(), env.pinSlot.enabled, env.patternSlot.enabled);
+    return opd_unlock::autoLoginBlockedByUnlock(pluginInUse || isAuthDbEnabled(), env.pinSlot.enabled,
+                                                env.patternSlot.enabled);
 }
 
 // Anything that would log in at the next boot: the account, the saved password or the addon that sets both.

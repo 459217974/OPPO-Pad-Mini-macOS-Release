@@ -57,6 +57,9 @@ class MergeBootArgs(unittest.TestCase):
         # v0.5.2's board.toml had ca-free-wakeup=1; the current one does not.
         self.assertEqual(peu.merge_boot_args("ca-free-wakeup=1 aks-lock=0", RELEASE), RELEASE + " aks-lock=0")
         self.assertEqual(peu.merge_boot_args("old=1 mine=2", RELEASE, frozenset({"old"})), RELEASE + " mine=2")
+        # v0.2.5 set armcpu-diagnostics=1. An explicit vmm-hide replaces the kernel's built-in list, so it stays.
+        self.assertEqual(peu.merge_boot_args("armcpu-diagnostics=1 vmm-hide=bluetoothd mine=1", RELEASE),
+                         RELEASE + " vmm-hide=bluetoothd mine=1")
 
     def test_data_reset_is_never_carried_over(self) -> None:
         self.assertEqual(peu.merge_boot_args("data-reset=1 data-reset=0 mine=1", RELEASE), RELEASE + " mine=1")

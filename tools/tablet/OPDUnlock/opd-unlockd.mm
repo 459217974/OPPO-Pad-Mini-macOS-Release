@@ -675,7 +675,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         const bool bootArgOn = isDevAutoLoginBootArgEnabled();
         const bool autoLoginOn = isAutoLoginEnabled();
         const bool markerDone = hasBootAutoLoginMarker();
-        const bool blocked = isAutoLoginBlockedByUnlock();
+        // Only the plugin's mechanism, run by SecurityAgentHelper, asks for this, so the PIN screen counts as in use
+        // without reading the login rights.
+        const bool blocked = isAutoLoginBlockedByUnlock(peer.isSecurityAgentHelper);
         if (!shouldAllowColdBootAutoLogin(bootArgOn, autoLoginOn, markerDone, peer.isSecurityAgentHelper, blocked)) {
             const char *why = !bootArgOn ? "boot_arg_disabled"
                             : !autoLoginOn ? "autologin_disabled"

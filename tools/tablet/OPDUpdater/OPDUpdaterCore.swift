@@ -1251,10 +1251,12 @@ public struct OPDParsedUnixnuToml: Equatable, Sendable {
 }
 
 public enum OPDUnixnuToml {
-    /// Keys of boot arguments that earlier releases set and the current board.toml no longer has. They count as the
-    /// release's, so an update removes them. tests/test_prepare_esp_upgrade.py keeps this list equal to the one in
-    /// scripts/prepare_esp_upgrade.py and apart from board.toml.
-    public static let retiredBootArgKeys: Set<String> = ["ca-free-wakeup"]
+    /// Keys of boot arguments that earlier releases set and the current board.toml no longer has: armcpu-diagnostics
+    /// (v0.2.5) and ca-free-wakeup (up to v0.5.2). They count as the release's, so an update removes them. vmm-hide, which
+    /// v0.2.5 also set, is not one of them: an explicit vmm-hide=... is how a user replaces the built-in list.
+    /// tests/test_prepare_esp_upgrade.py keeps this list equal to the one in scripts/prepare_esp_upgrade.py and apart
+    /// from board.toml.
+    public static let retiredBootArgKeys: Set<String> = ["armcpu-diagnostics", "ca-free-wakeup"]
     /// DarwinBoot keeps the command line in 1024 bytes with its terminating zero (AGENTS.md: below 1020 B).
     public static let maxBootArgsBytes = 1019
 
