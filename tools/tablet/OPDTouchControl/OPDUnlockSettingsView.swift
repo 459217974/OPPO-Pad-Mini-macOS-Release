@@ -135,8 +135,14 @@ final class OPDUnlockDaemonClient {
            !onConsole {
             return
         }
-        let authdb = getCachedAuthDBEnabled() ?? (send(["cmd": "status"])?["authdbEnabled"] as? Bool)
+        var authdb = getCachedAuthDBEnabled() ?? (send(["cmd": "status"])?["authdbEnabled"] as? Bool)
         let grace = screenOff && authdb == false ? screenLockGracePeriod() : nil
+        // Leaving the session unlocked goes by what opd-unlockd answers now: another client or opd-unlock-ctl may have
+        // turned OPDUnlock on since this process cached it.
+        if OPDScreenOffLockCore.decide(authdbEnabled: authdb, prefersNativeLockScreen: prefersNativeLockScreen,
+                                       gracePeriod: grace, screenOff: screenOff) == .stayUnlocked {
+            authdb = send(["cmd": "status"])?["authdbEnabled"] as? Bool
+        }
         switch OPDScreenOffLockCore.decide(authdbEnabled: authdb, prefersNativeLockScreen: prefersNativeLockScreen,
                                            gracePeriod: grace, screenOff: screenOff) {
         case .loginWindow:
