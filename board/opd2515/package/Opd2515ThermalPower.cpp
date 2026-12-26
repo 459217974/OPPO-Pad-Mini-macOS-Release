@@ -1907,6 +1907,8 @@ static IOReturn sysAnnounced(void *, void *, natural_t message, IOService *, voi
     return kIOReturnSuccess;
 }
 
+static void idleSetDefault(void);
+
 static void sysAnnouncedListen(void *, wait_result_t) {
     IONotifier *n = nullptr;
     for (uint32_t i = 0; i < 600u && !n; ++i) {
@@ -1914,6 +1916,7 @@ static void sysAnnouncedListen(void *, wait_result_t) {
         if (!n) IOSleep(200);
     }
     if (!n) sm8845_usbcon_printf("\r\n[pm] no sleep announcement: a sleep chosen with the screen on may be called off\r\n");
+    if (IOService::getPMRootDomain()) idleSetDefault(); // system sleep registers with the root domain
     thread_terminate(current_thread());
 }
 
@@ -2316,6 +2319,7 @@ struct IdleSleep {
     uint32_t askedOffs; // of these, turned off because macOS reported its display off
     uint32_t relights;  // the panel went on again because macOS turned its display on
     uint32_t asked;     // macOS has asked at least once
+    uint32_t chosen;    // the mode is set: by a write of the sysctl, or by the default
     thread_call_t screenOff;
     thread_call_t blank;
     thread_call_t askedOff;
@@ -2364,7 +2368,7 @@ extern "C" uint32_t opd2515_idle_sleep_get_mode(void) {
     return __atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE);
 }
 
-extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {
+static bool idleSetMode(uint32_t mode) {
     if (mode >= opd2515_lpm::kIdleModes) return false;
     if (mode != opd2515_lpm::kIdleAwake &&
         (!idleCall(gIdle.screenOff, idleScreenOff) || !idleCall(gIdle.blank, idleBlankDecide) ||
@@ -2373,6 +2377,20 @@ extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {
     __atomic_store_n(&gIdle.mode, mode, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u\r\n", mode);
     return true;
+}
+
+extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {
+    __atomic_store_n(&gIdle.chosen, 1u, __ATOMIC_RELEASE);
+    return idleSetMode(mode);
+}
+
+// Once at boot, unless a write came first.
+static void idleSetDefault(void) {
+    uint32_t none = 0u;
+    if (!__atomic_compare_exchange_n(&gIdle.chosen, &none, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    if (!idleSetMode(opd2515_lpm::kIdleDefault)) {
+        sm8845_usbcon_printf("\r\n[pm] idle_sleep=%u at boot failed\r\n", opd2515_lpm::kIdleDefault);
+    }
 }
 
 static uint64_t msSince(uint64_t then, uint64_t now) {

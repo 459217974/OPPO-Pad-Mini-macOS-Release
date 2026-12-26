@@ -189,9 +189,6 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         let targetVC: NSViewController
         if let existing = controllers[section] {
             targetVC = existing
-            if section == .display {
-                NotificationCenter.default.post(name: .opdRefreshDisplaySleep, object: nil)
-            }
         } else {
             let hosting = makeHostingController(for: section)
             hosting.sizingOptions = []

@@ -221,6 +221,8 @@ enum IdleSleepMode : uint32_t {
     kIdleSystem = 2u, // and its system-sleep timer powers the SoC down until the power key
     kIdleModes  = 3u,
 };
+// From boot, as on a Mac: the display-sleep and system-sleep times of System Settings decide. A write of the sysctl replaces it.
+constexpr uint32_t kIdleDefault = kIdleSystem;
 // Alarms powerd sets before the system sleeps, each for one point in time. It chooses them by the user's settings
 // (powernap, tcpkeepalive, scheduled wakes), so the board only has to keep the earliest.
 // Every remote processor's message to the CPUs arrives on this interrupt (IPCC, SPI 246).

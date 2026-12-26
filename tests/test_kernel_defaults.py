@@ -96,6 +96,21 @@ class KernelDefaults(unittest.TestCase):
         self.assertNotRegex(source("Opd2515Buttons.cpp"), r"idleWorker|opd2515_idle_(mode|set_mode|enqueue|status)")
         self.assertIn('regChild(&gOidIdleSleep,   "idle_sleep"', source("Opd2515HwMon.cpp"))
 
+    def test_idle_sleep_follows_macos_from_boot(self) -> None:
+        # Display and system sleep as set in System Settings without a write of the sysctl: with idle_sleep at 0 the touch
+        # driver would report a user every 45 s and a blank of macOS's display sleep would be lit again.
+        self.assertIn("constexpr uint32_t kIdleDefault = kIdleSystem;", source("Opd2515LpmProto.h"))
+        thermal = source("Opd2515ThermalPower.cpp")
+        listen = thermal[thermal.index("static void sysAnnouncedListen("):]
+        listen = listen[:listen.index("\n}\n")]
+        self.assertIn("if (IOService::getPMRootDomain()) idleSetDefault();", listen)
+        default = thermal[thermal.index("static void idleSetDefault(void) {"):]
+        default = default[:default.index("\n}\n")]
+        # A write of the sysctl before the default keeps its value.
+        self.assertIn("__atomic_compare_exchange_n(&gIdle.chosen, &none, 1u", default)
+        self.assertIn("idleSetMode(opd2515_lpm::kIdleDefault)", default)
+        write = thermal[thermal.index('extern "C" bool opd2515_idle_sleep_set_mode(uint32_t mode) {'):]
+        self.assertRegex(write, r"^[^}]*__atomic_store_n\(&gIdle\.chosen, 1u, __ATOMIC_RELEASE\);\n    return idleSetMode\(mode\);")
 
 if __name__ == "__main__":
     unittest.main()

@@ -407,7 +407,7 @@ ssh "$TABLET" 'bash /tmp/opd-cam/install.sh && rm -rf /tmp/opd-cam'
 # 3. Display P3 持久化守护进程（大幅降低 120 Hz WindowServer 发热）
 bash tools/tablet/install-opd-colorspace.sh --deploy --host "$TABLET"
 
-# 4. OPDUnlock 后台服务 opd-unlockd（屏幕方向、长按电源键关机、自动亮度、充电上限、按系统设置息屏、修改登录密码都要用它）
+# 4. OPDUnlock 后台服务 opd-unlockd（屏幕方向、长按电源键关机、自动亮度、充电上限、修改登录密码都要用它）
 rm -rf /tmp/opd-unlock && mkdir -p /tmp/opd-unlock
 zstd -dc releases/companion/OPDUnlock-kit.tar.zst | tar -xf - -C /tmp/opd-unlock
 scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
@@ -419,6 +419,8 @@ ssh -t "$TABLET" 'sudo bash /tmp/opd-unlock/install.sh && rm -rf /tmp/opd-unlock
 > 可选套件：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。
 
 重启一次（使用普通 `bash scripts/boot_macos.sh`，**不带 `--init-data`**）后，在平板终端运行 `~/bin/opd-hw-check --doctor`，预期返回 `Result: HEALTHY`！
+
+> **息屏和睡眠与 Mac 相同**：不用装别的东西，也不用改设置。第一次启动时设成 macOS 的默认值：使用电池时 2 分钟、接电源时 10 分钟不操作就关闭显示器，随后进入系统睡眠，按电源键唤醒。之后在「系统设置 → 锁定屏幕 → 不活跃时关闭显示器」和「系统设置 → 电池 → 选项」里改，重启后保留。这一步由第 5 步构建的 GPU 插件里的 AutoLogin 完成（`prepare_runtime_inputs.py patch-autologin`，`build-gpu-and-trust`、`build_and_audit.sh` 和平板本机 OTA 都会执行），控制中心里没有对应的设置。
 
 ---
 

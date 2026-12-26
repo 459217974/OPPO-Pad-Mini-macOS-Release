@@ -171,7 +171,7 @@
 | **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | 已完备 | 8 核 SMP、SCMI 调频、PSCI C4（+ CL5 深睡底座，默认关）、ARMv8 `AES/PMULL/SHA1/SHA256`、TSENS 49 路温控 |
 | **内存** | 12 GB LPDDR5X | 已完备 | macOS 可用 **`10.31 GiB`**，原生识别 `LPDDR5X` |
 | **GPU 图形加速** | Qualcomm Adreno 829 (`gen80900`) | 已完备 | 原生 Metal 桌面、`NativeAdrenoMetal`（`IOSurface` 500 ms 缓存 + 内联编码 + 231 条共享 Shader Cache）、AGX RT-NC 零 `dc civac`、0.3 ms GMU IFPC，稳锁 **120 Hz** 深度降温 |
-| **屏幕与亮度** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、**原生控制中心/系统设置 OLED 亮度滑块（#8）**、Display P3 持久化 + True Tone + HBM、四向零拷旋屏、**息屏面板真休眠 `0x28/0x10` + 5-lane DSI ULPS（`539 mW`）与零闪屏唤醒（#9）** |
+| **屏幕与亮度** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、**原生控制中心/系统设置 OLED 亮度滑块（#8）**、Display P3 持久化 + True Tone + HBM、四向零拷旋屏、**息屏面板真休眠 `0x28/0x10` + 5-lane DSI ULPS（`539 mW`）与零闪屏唤醒（#9）**；不操作时按「系统设置」的时间关闭显示器、进入系统睡眠，和 Mac 相同 |
 | **视频硬解 / 硬编** | Qualcomm Iris 4 (`vpu40_1v`) | 已完备 | H.264 / HEVC / VP9 / **AV1 8&10-bit P010 硬解（`480–630 fps`）** + H.264/HEVC 硬编 + **HDR10 PQ / HLG BT.2020** 透传 |
 | **触控、主动笔与交互** | Goodix GT9966 + OPPO Pencil 3 + `OPDTouchControl` v3 | 已完备 | 10 MHz SPI 智能休眠 + 5 点直触 + 解锁原生触控板 11 手势；**OPPO Pencil 3 主动笔 HID + MT5806 磁吸无线充 + 灵动岛 HUD**；Liquid Glass 虚拟键盘、Rime 中文输入法、6 ControlWidget、PIN/3×3 手势锁屏 |
 | **Wi-Fi & AirDrop** | Qualcomm WCN7750 | 已完备 | 2.4/5 GHz 38 信道（全 DFS）、802.11ax HE80/HE160 + **RX Block Ack REO（#12）**、**WPA3-SAE H2E/PMF（#7）**、**CoreLocation 定位（#13）**、**WPSS 自恢复（#10）** + **原生 AirDrop (`awdl0`)** |

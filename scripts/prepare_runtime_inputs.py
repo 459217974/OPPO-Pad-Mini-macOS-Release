@@ -18,7 +18,8 @@ Subcommands:
   build-data-seed      [New users, 0->1] Build data-ram2g.dbr + data-<N>g.dbr from local decrypted OS DMG.
   build-gpu-and-trust  [New users, 0->1] Compile BlueTool, fetch 26C5035r IPSW trustcaches via HTTP Range,
                        and assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle.
-  keep-login-password  Make AutoLogin in the configured GPU addon keep a login password changed on the tablet.
+  patch-autologin      Make AutoLogin in the configured GPU addon keep a login password changed on the tablet and
+                       leave display and system sleep to System Settings (see patch_autologin).
                        build_and_audit.sh runs it before the payload is packed.
   check-camera         Read-only: is the CDHash of an OPDCamera build (a file, a hash, or the one installed on the
                        tablet over ssh) in the owner trust bundle? AMFI refuses to start one that is not. Exit status
@@ -300,51 +301,100 @@ def validate_gpu_addon(path: Path) -> dict:
     }
 
 
-# The kernel writes the addon's Library/ files to the Data volume at every boot and org.unixnu.autologin then runs
-# install.sh. Its kcpassword holds the build-time password, so it may only fill in a missing /etc/kcpassword: replacing
-# the file would undo a password the user changed.
+# The kernel writes the addon's Library/ files to the Data volume at every boot, before launchd starts, and
+# org.unixnu.autologin then runs install.sh. Both jobs come from UniXNU scripts/make-macos-autologin-addon.py, which sets
+# up unattended lab tablets.
+# patch_autologin() makes three changes, so that the tablet behaves like a Mac that logs in by itself:
+#   - Its kcpassword holds the build-time password, so it may only fill in a missing /etc/kcpassword: replacing the file
+#     would undo a password the user changed.
+#   - install.sh sets display and system sleep to never at every boot. It sets macOS's own defaults instead, once, and
+#     only where display sleep is still never for every power source; after that the times of System Settings stand.
+#   - org.unixnu.desktop-awake runs `caffeinate -d -i -s` for as long as the system is up, which holds off display and
+#     system sleep. Its job is written disabled; the plist stays, so an addon without this change enables it again.
 AUTOLOGIN_INSTALLER = b"Library/Application Support/UniXNU/AutoLogin/install.sh"
+DESKTOP_AWAKE_JOB = b"Library/LaunchDaemons/org.unixnu.desktop-awake.plist"
 KCPASSWORD_REPLACE = b'if ! /usr/bin/cmp -s "$base/kcpassword" /private/etc/kcpassword; then\n'
 KCPASSWORD_FILL_IN = b"if [ ! -e /private/etc/kcpassword ]; then\n"
+SLEEP_NEVER = b"/usr/bin/pmset -a displaysleep 0 sleep 0 || /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
+# A Mac's defaults: display sleep after 2 minutes on battery and 10 on the adapter, system sleep 1 minute after that.
+SLEEP_DEFAULTS_ONCE = (
+    b'if [ ! -e "$base/sleep-defaults" ]; then\n'
+    b"    if ! /usr/bin/pmset -g custom | /usr/bin/awk '$1 == \"displaysleep\" && $2 != 0 { set = 1 } END { exit !set }'; then\n"
+    b"        /usr/bin/pmset -b displaysleep 2 sleep 1 && /usr/bin/pmset -c displaysleep 10 sleep 1 ||\n"
+    b"            /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
+    b"    fi\n"
+    b'    /usr/bin/touch "$base/sleep-defaults" || :\n'
+    b"fi\n"
+)
 
 
-def keep_changed_login_password(path: Path) -> bool:
-    """Make the AutoLogin installer in a GPU addon keep an existing /etc/kcpassword. Returns True if it was changed.
+def _autologin_installer(script: bytes) -> bytes:
+    if KCPASSWORD_FILL_IN not in script:
+        if script.count(KCPASSWORD_REPLACE) != 1:
+            raise ValueError("AutoLogin/install.sh handles /etc/kcpassword in an unknown way")
+        script = script.replace(KCPASSWORD_REPLACE, KCPASSWORD_FILL_IN)
+    if SLEEP_DEFAULTS_ONCE not in script:
+        if script.count(SLEEP_NEVER) != 1:
+            raise ValueError("AutoLogin/install.sh sets the sleep times in an unknown way")
+        script = script.replace(SLEEP_NEVER, SLEEP_DEFAULTS_ONCE)
+    return script
 
-    All other entries are copied without being unpacked. An addon without AutoLogin is left alone.
+
+def _disabled_job(data: bytes) -> bytes:
+    job = plistlib.loads(data)
+    if job.get("Disabled") is True:
+        return data
+    job["Disabled"] = True
+    return plistlib.dumps(job)
+
+
+def patch_autologin(path: Path, out: Path | None = None) -> bool:
+    """Apply the AutoLogin changes above to a GPU addon. Returns True if it was changed.
+
+    The result replaces `path`, or goes to `out`, which is written only when something changed. All other entries are
+    copied without being unpacked. An addon without AutoLogin is left alone.
     """
     path = path.resolve()
     data = path.read_bytes()
     if len(data) < 24 or data[:8] != b"NGPUADD2":
         raise ValueError(f"{path}: invalid magic (expected NGPUADD2)")
-    at = 24
+    edits = {AUTOLOGIN_INSTALLER + b"\0": _autologin_installer, DESKTOP_AWAKE_JOB + b"\0": _disabled_job}
+    parts, at, copied, changed = [data[:24]], 24, 24, False
     for _ in range(struct.unpack_from("<I", data, 8)[0]):
         entry = at
         plen, mode, _size, packed = struct.unpack_from("<IIQQ", data, at)
         body_at = at + 24 + ((plen + 7) & ~7)
         at = body_at + ((packed + 7) & ~7)
-        if data[entry + 24 : entry + 24 + plen] != AUTOLOGIN_INSTALLER + b"\0":
+        edit = edits.get(data[entry + 24 : entry + 24 + plen])
+        if not edit:
             continue
-        script = zlib.decompress(data[body_at : body_at + packed])
-        if KCPASSWORD_FILL_IN in script:
-            return False
-        if script.count(KCPASSWORD_REPLACE) != 1:
-            raise ValueError(f"{path}: AutoLogin/install.sh handles /etc/kcpassword in an unknown way")
-        script = script.replace(KCPASSWORD_REPLACE, KCPASSWORD_FILL_IN)
-        new = zlib.compress(script, 9)
-        head = struct.pack("<IIQQ", plen, mode, len(script), len(new)) + data[entry + 24 : body_at]
-        body = data[24:entry] + head + new + bytes(-len(new) % 8) + data[at:]
-        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+        old = zlib.decompress(data[body_at : body_at + packed])
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data[:16] + struct.pack("<Q", 24 + len(body)) + body)
-            shutil.copymode(path, tmp)
-            os.replace(tmp, path)
-        except BaseException:
-            os.unlink(tmp)
-            raise
-        return True
-    return False
+            new = edit(old)
+        except ValueError as err:
+            raise ValueError(f"{path}: {err}") from None
+        if new == old:
+            continue
+        body = zlib.compress(new, 9)
+        parts += [data[copied:entry], struct.pack("<IIQQ", plen, mode, len(new), len(body)), data[entry + 24 : body_at],
+                  body, bytes(-len(body) % 8)]
+        copied, changed = at, True
+    if not changed:
+        return False
+    parts.append(data[copied:])
+    result = b"".join(parts)
+    result = result[:16] + struct.pack("<Q", len(result)) + result[24:]
+    target = (out or path).resolve()
+    fd, tmp = tempfile.mkstemp(prefix=target.name + ".", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(result)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    return True
 
 
 def validate_trust_bundle(path: Path) -> dict:
@@ -1193,6 +1243,13 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         addon = merged
         if not matches_identity(gpu_build_info(addon), identity):
             raise RuntimeError("Packed GPU revision mismatch")
+    # The AutoLogin changes of a build, made on a copy: the imported addon stays as it is.
+    patched = destination / ("autologin-" + addon.name)
+    try:
+        if patch_autologin(addon, patched):
+            addon = patched
+    except ValueError as err:
+        print(f"WARNING: {err}; AutoLogin may replace a changed login password or the sleep times at boot", file=sys.stderr)
     # AMFI ends a boot helper whose hash is not in the trust cache, so every program of the final addon is registered.
     hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
     if hashes:
@@ -1421,7 +1478,7 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             ],
             input=user_pw + "\n", text=True, check=True,
         )
-        keep_changed_login_password(final_addon_tmp)
+        patch_autologin(final_addon_tmp)
 
         # 5. Fetch Apple 26C5035r IPSW trustcaches & append owner CDHashes
         print(f"==> [5/5] Fetching official Apple {OS_BUILD} IPSW trustcaches & building owner trust bundle...")
@@ -1517,17 +1574,17 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_keep_login_password(args: argparse.Namespace) -> int:
+def cmd_patch_autologin(args: argparse.Namespace) -> int:
     unixnu_dir = args.unixnu.resolve()
     rel = parse_unixnu_local_toml(unixnu_dir / "unixnu.local.toml").get("gpu_addon")
     addon = unixnu_dir / (rel or RUNTIME_REL / "opd2515-gpu-addon.bin")
     if not addon.is_file():
         return 0  # the payload build reports a missing addon
     try:
-        if keep_changed_login_password(addon):
-            print(f"{addon.name}: AutoLogin keeps a login password changed on the tablet")
+        if patch_autologin(addon):
+            print(f"{addon.name}: AutoLogin keeps a changed login password and the sleep times of System Settings")
     except ValueError as err:
-        print(f"WARNING: {err}; a login password changed on the tablet may be replaced at boot", file=sys.stderr)
+        print(f"WARNING: {err}; AutoLogin may replace a changed login password or the sleep times at boot", file=sys.stderr)
     return 0
 
 
@@ -1761,11 +1818,12 @@ def main() -> int:
     p_sw.add_argument("--from-runtime", type=Path, default=None, help="Runtime directory of the other build (first time only)")
     p_sw.add_argument("--ipsw", default=DEFAULT_IPSW_URL, help="Local path to the Restore IPSW of OPD_OS_BUILD")
 
-    sub.add_parser("keep-login-password", help="Make AutoLogin in the configured GPU addon keep a changed login password")
+    sub.add_parser("patch-autologin",
+                   help="Make AutoLogin in the configured GPU addon keep a changed login password and the sleep times")
 
     args = ap.parse_args()
-    if args.cmd == "keep-login-password":
-        return cmd_keep_login_password(args)
+    if args.cmd == "patch-autologin":
+        return cmd_patch_autologin(args)
     if args.cmd == "ota-gpu":
         args.stage.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.stage) as td:

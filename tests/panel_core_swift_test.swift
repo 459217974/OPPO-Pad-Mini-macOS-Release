@@ -21,7 +21,6 @@ struct PanelCoreSwiftTest {
         testOrientationHUD()
         testUnlock()
         testAutoLoginBlocked()
-        testDisplaySleep()
         testChargeChime()
         if failures > 0 {
             fputs("PANEL CORE TEST FAILED: \(failures)\n", stderr)
@@ -111,26 +110,6 @@ struct PanelCoreSwiftTest {
         let status = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
         check(!opdChargeChimeOn(status), "switched off in opd-unlockd")
         check(opdChargeChimeOn(["ok": true]) && opdChargeChimeOn(nil), "older service, no service: on")
-    }
-
-    static func testDisplaySleep() {
-        let prefs: [String: Any] = [
-            "Battery Power": ["Display Sleep Timer": NSNumber(value: 2), "System Sleep Timer": NSNumber(value: 1)],
-            "AC Power": ["Display Sleep Timer": NSNumber(value: 10)],
-        ]
-        check(opdDisplaySleep(pmPreferences: prefs) == OPDDisplaySleep(battery: 2, ac: 10), "both power sources")
-        check(opdDisplaySleep(pmPreferences: nil) == OPDDisplaySleep(), "nothing read")
-        check(opdDisplaySleep(pmPreferences: ["AC Power": ["Display Sleep Timer": NSNumber(value: 0)]]) ==
-              OPDDisplaySleep(battery: nil, ac: 0), "a tablet that only knows the adapter")
-        for bad: Any in [NSNumber(value: 2.5), NSNumber(value: true), "5", NSNumber(value: -1)] {
-            check(opdDisplaySleep(pmPreferences: ["AC Power": ["Display Sleep Timer": bad]]).ac == nil, "not minutes: \(bad)")
-        }
-        check(opdDisplaySleepText(minutes: 0) == "永不", "never")
-        check(opdDisplaySleepText(minutes: 1) == "1 分钟", "one minute")
-        check(opdDisplaySleepText(minutes: 60) == "1 小时", "one hour")
-        check(opdDisplaySleepText(minutes: 90) == "1 小时 30 分钟", "an hour and a half")
-        check(opdDisplaySleepText(minutes: nil) == "读不到", "missing")
-        check(opdDisplaySleepSummary(OPDDisplaySleep(battery: 2, ac: 0)) == "使用电池时 2 分钟，接电源时 永不", "summary")
     }
 
     static func testUnlock() {

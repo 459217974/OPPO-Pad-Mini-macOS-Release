@@ -299,62 +299,6 @@ private struct OPDOptionalSwitchSection: View {
 
 // MARK: - 3. Display & Sensors
 
-extension Notification.Name {
-    static let opdRefreshDisplaySleep = Notification.Name("org.unixnu.OPDTouchControl.refreshDisplaySleep")
-}
-
-/// Reads the display sleep times that System Settings and `pmset displaysleep` keep. The panel only shows them.
-enum OPDDisplaySleepReader {
-    static func read() -> OPDDisplaySleep {
-        typealias Copy = @convention(c) () -> Unmanaged<CFDictionary>?
-        // RTLD_DEFAULT; IOKit, which has the function, is linked into the app.
-        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IOPMCopyActivePMPreferences") else {
-            return OPDDisplaySleep()
-        }
-        let prefs = unsafeBitCast(sym, to: Copy.self)()?.takeRetainedValue() as? [String: Any]
-        return opdDisplaySleep(pmPreferences: prefs)
-    }
-}
-
-/// The screen goes off when macOS's display sleep says so, as on a Mac. This section only shows the times.
-@available(macOS 26.0, *)
-private struct OPDDisplaySleepSection: View {
-    @State private var sleep = OPDDisplaySleep()
-    @State private var settingsError: String?
-
-    var body: some View {
-        Section("显示休眠") {
-            LabeledContent("不活跃时关闭显示器", value: opdDisplaySleepSummary(sleep))
-            HStack {
-                Text("和 Mac 一样，在「系统设置 → 锁定屏幕」里改，控制中心只显示。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("打开锁定屏幕设置…") { openLockScreenSettings() }
-            }
-            if let settingsError {
-                Text(settingsError).font(.caption).foregroundStyle(.red)
-            }
-        }
-        .onAppear { sleep = OPDDisplaySleepReader.read() }
-        .onReceive(NotificationCenter.default.publisher(for: .opdRefreshDisplaySleep)) { _ in
-            sleep = OPDDisplaySleepReader.read()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            sleep = OPDDisplaySleepReader.read()
-        }
-    }
-
-    private func openLockScreenSettings() {
-        settingsError = nil
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"),
-              NSWorkspace.shared.open(url) else {
-            settingsError = "没能打开系统设置，请手动打开「系统设置」里的「锁定屏幕」。"
-            return
-        }
-    }
-}
-
 @available(macOS 26.0, *)
 struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
@@ -447,8 +391,6 @@ struct OPDDisplaySensorsSettingsView: View {
                 sw: .autoRefresh,
                 explanation: "默认开启。画面静止时降到 60 Hz 省电：静止约 1 秒后降低，触摸、按键或播放动画时恢复到「系统设置」里选的刷新率。「系统设置」里显示的刷新率不会变。觉得画面闪烁可以关掉。"
             )
-
-            OPDDisplaySleepSection()
         }
         .formStyle(.grouped)
         .onAppear {
