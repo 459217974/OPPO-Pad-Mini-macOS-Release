@@ -28,6 +28,7 @@ SLOT="next"
 TARGET_DIR=""
 APPLY=0
 PROMOTE_STABLE=0
+PAD_HOST="${OPD_PAD_HOST:-}"
 
 usage() {
     cat <<'EOF'
@@ -39,6 +40,8 @@ Options:
   --slot <next|stable> Target kernel slot (default: next; stable requires --promote-stable)
   --promote-stable    Explicitly allow promoting current payload or next slot into stable
   --apply             Actually copy files and verify SHA-256 (default is --dry-run)
+  --pad <ssh-host>    Tablet whose installed OPDCamera must be in the trust cache being deployed
+                      (default: $OPD_PAD_HOST; run on the tablet itself, its own OPDCamera is checked)
   -h, --help          Show this help
 
 Examples:
@@ -65,6 +68,7 @@ while [[ $# -gt 0 ]]; do
         --slot) SLOT="${2:-}"; shift 2 ;;
         --promote-stable) PROMOTE_STABLE=1; shift ;;
         --apply) APPLY=1; shift ;;
+        --pad) PAD_HOST="${2:-}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage; exit 2 ;;
     esac
@@ -137,6 +141,41 @@ for f in "${FILES[@]}"; do
 done
 printf "  Total single-slot + scratch: %d B (%.2f MiB; dual-slot ~311 MiB / 512 MiB ESP)\n" \
     "${TOTAL_BYTES}" "$(python3 -c "print(${TOTAL_BYTES}/1048576.0)")"
+
+# The installed OPDCamera has restricted entitlements: AMFI refuses to start it after the next boot unless its CDHash
+# is in the trust cache being deployed, and the tablet then has no camera. check-camera exits 1 when the CDHash is
+# missing (stop) and 3 when the camera's signature cannot be read (warn: the tablet may be unreachable from here).
+check_camera() {
+    local rc=0
+    python3 "${REPO_ROOT}/scripts/prepare_runtime_inputs.py" check-camera \
+        --trust "${TMP_EXTRACT}/kernel.macho.trustcache" "$@" || rc=$?
+    case "${rc}" in
+        0) ;;
+        3) echo "WARNING: the OPDCamera ($*) was not checked against this trust cache; deploying anyway" >&2 ;;
+        *) echo "ERROR: not deploying: after the next boot the tablet would have no camera. Rebuild the trust bundle" \
+                "with 'python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --camera-cdhash <CDHash above>'," \
+                "rebuild the payload, and deploy again (or install the OPDCamera of releases/companion/OPDCamera-kit.tar.zst)." >&2
+           exit 1 ;;
+    esac
+}
+echo "==> Checking the tablet's OPDCamera against kernel.macho.trustcache..."
+CAMERA_CHECKED=0
+if [[ -n "${PAD_HOST}" ]]; then
+    check_camera --pad "${PAD_HOST}"
+    CAMERA_CHECKED=1
+fi
+# kern.opd2515.* exists only on the tablet.
+if sysctl -n kern.opd2515.esp_rw_lease >/dev/null 2>&1; then
+    for ext in /Users/*/Library/OPDCamera/OPDCamera.systemextension; do
+        [[ -d "${ext}" ]] || continue
+        check_camera --binary "${ext}"
+        CAMERA_CHECKED=1
+    done
+fi
+if [[ "${CAMERA_CHECKED}" -ne 1 ]]; then
+    echo "WARNING: no tablet OPDCamera to check against this trust cache (pass --pad <ssh-host> or set OPD_PAD_HOST);" \
+         "deploying anyway" >&2
+fi
 
 if [[ "${APPLY}" -ne 1 ]]; then
     echo "==> DRY-RUN complete (0 bytes written to '${TARGET_DIR}'). Pass --apply to deploy."

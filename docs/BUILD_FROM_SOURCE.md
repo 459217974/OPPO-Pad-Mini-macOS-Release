@@ -158,6 +158,8 @@ python3 scripts/prepare_runtime_inputs.py import-from-esp --boot-img /path/to/yo
    ```
    报 `FAIL` 时，要么用套件里的 `install.sh` 把平板上的 `OPDCamera` 换成套件那份，要么带上 `--camera-cdhash <报错里的哈希>` 重跑 `build-gpu-and-trust`，这个哈希之后的构建都会保留。
 
+   退出码：`0` 在信任包里，`1` 不在，`3` 读不到相机签名（ssh 连不上、平板上没装 `OPDCamera`、`codesign` 读失败），读不到时只打印一行 `ERROR`。`switch-os` 切系统版本时把这份记录连同 owner 模块一起带过去。`deploy_esp_kernel.sh` 在写载荷前自动跑这项核对，比的是要部署的 `kernel.macho.trustcache`：带 `--pad <ssh 主机名>`（或设 `OPD_PAD_HOST`）时经 ssh 读平板，在平板上运行时读本机 `/Users/*/Library/OPDCamera` 里的那份。结果为 `1` 时停下不写，为 `3` 或没有可核对的平板时打印 `WARNING` 后照常部署。
+
 ### 第 5 步：只读自检构建输入就绪度
 
 ```bash

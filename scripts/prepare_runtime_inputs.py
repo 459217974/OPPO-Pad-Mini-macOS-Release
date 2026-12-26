@@ -21,7 +21,8 @@ Subcommands:
   keep-login-password  Make AutoLogin in the configured GPU addon keep a login password changed on the tablet.
                        build_and_audit.sh runs it before the payload is packed.
   check-camera         Read-only: is the CDHash of an OPDCamera build (a file, a hash, or the one installed on the
-                       tablet over ssh) in the owner trust bundle? AMFI refuses to start one that is not.
+                       tablet over ssh) in the owner trust bundle? AMFI refuses to start one that is not. Exit status
+                       0 when it is, 1 when it is not, 3 when the camera's signature cannot be read.
 
 Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device
 (check-camera --pad only reads the installed extension's signature over ssh).
@@ -1151,7 +1152,8 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     # The patches come with the source being built; scripts/ota_local_build.py has applied them.
     identity = adrenometal_identity(unixnu, board / "adrenometal-patches")
     revision = identity["component"]
-    hashes = set()
+    # The OPDCameras earlier builds trusted (CAMERA_TRUST_RECORD) stay trusted, like in build-gpu-and-trust.
+    hashes = set(read_camera_record(runtime / CAMERA_TRUST_RECORD))
     if camera:
         hashes.add(_codesign_cdhash(camera))
     if not matches_identity(gpu_build_info(addon), identity):
@@ -1202,29 +1204,42 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     return addon, trust
 
 
+def _systemextension_executable(sysex: Path) -> Path | None:
+    """The Mach-O executable of an OPDCamera.systemextension bundle (CFBundleExecutable, else OPDCamera)."""
+    exec_name = "OPDCamera"
+    info_plist = sysex / "Contents/Info.plist"
+    if info_plist.is_file():
+        try:
+            pl = plistlib.loads(info_plist.read_bytes())
+            cf_exec = pl.get("CFBundleExecutable")
+            if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
+                exec_name = cf_exec
+        except Exception:
+            pass
+    cand = sysex / "Contents/MacOS" / exec_name
+    return cand if cand.is_file() else None
+
+
 def _find_opd_camera_binary(cam_dir: Path) -> Path | None:
     """Locate the OPDCamera.systemextension Mach-O executable inside an extracted OPDCamera-kit."""
     for sysex in sorted(cam_dir.rglob("OPDCamera.systemextension")):
-        if not sysex.is_dir():
-            continue
-        exec_name = "OPDCamera"
-        info_plist = sysex / "Contents/Info.plist"
-        if info_plist.is_file():
-            try:
-                pl = plistlib.loads(info_plist.read_bytes())
-                cf_exec = pl.get("CFBundleExecutable")
-                if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
-                    exec_name = cf_exec
-            except Exception:
-                pass
-        cand = sysex / "Contents/MacOS" / exec_name
-        if cand.is_file():
+        if sysex.is_dir() and (cand := _systemextension_executable(sysex)):
             return cand
     for name in ("OPDCamera", "OPDCameraExtension"):
         for ext_bin in sorted(cam_dir.rglob(name)):
             if ext_bin.is_file() and ext_bin.parent.name == "MacOS":
                 return ext_bin
     return None
+
+
+def opd_camera_executable(path: Path) -> Path | None:
+    """The OPDCamera executable a path names: the file itself, the executable of that .systemextension bundle, or the
+    one inside an extracted OPDCamera-kit."""
+    if path.is_file():
+        return path
+    if path.suffix == ".systemextension":
+        return _systemextension_executable(path)
+    return _find_opd_camera_binary(path) if path.is_dir() else None
 
 
 def _fetch_ipsw_trustcaches(ipsw_spec: str, cache_dir: Path) -> list[Path]:
@@ -1573,31 +1588,62 @@ def camera_cdhashes(record: Path, kit_camera: str | None, given: list[str]) -> s
     return hashes
 
 
+# check-camera's exit status when the camera's signature could not be read (tablet unreachable over ssh, no OPDCamera
+# installed, codesign failed); scripts/deploy_esp_kernel.sh warns and deploys on it, and stops on a FAIL (1).
+CHECK_CAMERA_UNREADABLE = 3
+
+
+class CameraUnreadable(Exception):
+    pass
+
+
 def _tablet_camera_cdhash(host: str) -> str:
-    res = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, f"codesign --display --verbose=4 {CAMERA_ON_TABLET}"],
-        capture_output=True, text=True, check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
+             f"/usr/bin/codesign --display --verbose=4 {CAMERA_ON_TABLET}"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as error:
+        raise CameraUnreadable(f"cannot run ssh: {error}") from None
+    detail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"exit status {res.returncode}"
+    if res.returncode == 255:
+        raise CameraUnreadable(f"cannot reach {host} over ssh: {detail}")
     if res.returncode:
-        raise RuntimeError(f"ssh {host} codesign {CAMERA_ON_TABLET}: {res.stderr.strip()}")
-    return _cdhash_from_codesign_output(res.stderr + res.stdout, f"{host}:{CAMERA_ON_TABLET}")
+        raise CameraUnreadable(f"codesign on {host} cannot read {CAMERA_ON_TABLET} (is OPDCamera installed?): {detail}")
+    try:
+        return _cdhash_from_codesign_output(res.stderr + res.stdout, f"{host}:{CAMERA_ON_TABLET}")
+    except RuntimeError as error:
+        raise CameraUnreadable(str(error)) from None
+
+
+def _local_camera_cdhash(path: Path) -> tuple[str, Path]:
+    binary = opd_camera_executable(path)
+    if binary is None:
+        raise CameraUnreadable(f"no OPDCamera executable in {path}")
+    try:
+        return _codesign_cdhash(binary), binary
+    except subprocess.CalledProcessError as error:
+        raise CameraUnreadable(f"codesign cannot read {binary}: {(error.stderr or '').strip() or error}") from None
+    except (OSError, RuntimeError) as error:
+        raise CameraUnreadable(f"{binary}: {error}") from None
 
 
 def cmd_check_camera(args: argparse.Namespace) -> int:
     trust = args.trust or args.unixnu.resolve() / RUNTIME_REL / "opd2515-owner-trust-gpu.bundle"
-    if args.cdhash:
-        cdhash, source = args.cdhash.lower(), "--cdhash"
-        if not _CDHASH_RE.match(cdhash):
-            raise SystemExit(f"ERROR: --cdhash {args.cdhash}: not a 40-hex CDHash")
-    elif args.binary:
-        binary = args.binary
-        if binary.is_dir():
-            binary = _find_opd_camera_binary(binary.parent if binary.name == "OPDCamera.systemextension" else binary)
-            if binary is None:
-                raise SystemExit(f"ERROR: no OPDCamera executable in {args.binary}")
-        cdhash, source = _codesign_cdhash(binary), str(binary)
-    else:
-        cdhash, source = _tablet_camera_cdhash(args.pad), f"{args.pad}:{CAMERA_ON_TABLET}"
+    try:
+        if args.cdhash:
+            cdhash, source = args.cdhash.lower(), "--cdhash"
+            if not _CDHASH_RE.match(cdhash):
+                raise SystemExit(f"ERROR: --cdhash {args.cdhash}: not a 40-hex CDHash")
+        elif args.binary:
+            cdhash, binary = _local_camera_cdhash(args.binary)
+            source = str(binary)
+        else:
+            cdhash, source = _tablet_camera_cdhash(args.pad), f"{args.pad}:{CAMERA_ON_TABLET}"
+    except CameraUnreadable as error:
+        print(f"ERROR: check-camera: {error}", file=sys.stderr)
+        return CHECK_CAMERA_UNREADABLE
     if cdhash in trust_bundle_cdhashes(trust):
         print(f"PASS: OPDCamera {cdhash} ({source}) is in {trust}")
         return 0
@@ -1637,7 +1683,9 @@ def cmd_switch_os(args: argparse.Namespace) -> int:
             offsets.append(at)
             at += len(module)
         for path in sorted(source.iterdir()):
-            if path.name in ("opd2515-gpu-addon.bin", "opd2515-boot-shims.bin", "NativeAdrenoMetal.primelist") or path.suffix == ".dbr":
+            # CAMERA_TRUST_RECORD goes with the owner modules that hold its cameras.
+            if path.name in ("opd2515-gpu-addon.bin", "opd2515-boot-shims.bin", "NativeAdrenoMetal.primelist",
+                             CAMERA_TRUST_RECORD) or path.suffix == ".dbr":
                 shutil.copy2(path, runtime_dir / path.name)
         trust.write_bytes(struct.pack(f"<{len(modules) + 1}I", len(modules), *offsets) + b"".join(modules))
     meta = validate_trust_bundle(trust)

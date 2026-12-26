@@ -4,8 +4,10 @@
 """Host unit tests for scripts/prepare_runtime_inputs.py (zero external deps, zero device I/O)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
+import os
 import plistlib
 import shutil
 import struct
@@ -409,6 +411,182 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with patch.object(mod.subprocess, "run", side_effect=tablet), patch("sys.stdout", new_callable=io.StringIO) as out:
                 self.assertEqual(mod.cmd_check_camera(args), 0)
             self.assertIn("PASS", out.getvalue())
+
+    def test_check_camera_binary_uses_the_bundle_it_is_given(self) -> None:
+        """--binary <dir>/OPDCamera.systemextension reads that bundle, not another OPDCamera elsewhere under <dir>."""
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for bundle in (root / "A-older/OPDCamera.systemextension", root / "OPDCamera.systemextension"):
+                (bundle / "Contents/MacOS").mkdir(parents=True)
+                (bundle / "Contents/MacOS/OPDCamera").write_bytes(b"\xcf\xfa\xed\xfe")
+            given = root / "OPDCamera.systemextension"
+            trust = root / "trust.bundle"
+            make_synthetic_trust_bundle(trust, [[b"\x01" * 20], [b"\x88" * 20]])
+            read: list[Path] = []
+
+            def cdhash(path: Path) -> str:
+                read.append(path)
+                return "88" * 20 if path.parent.parent.parent == given else "e7" * 20
+
+            args = SimpleNamespace(unixnu=root, trust=trust, cdhash=None, binary=given, pad=None)
+            with patch.object(mod, "_codesign_cdhash", side_effect=cdhash), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_check_camera(args), 0)
+            self.assertEqual(read, [given / "Contents/MacOS/OPDCamera"])
+            self.assertEqual(mod.opd_camera_executable(given / "Contents/MacOS/OPDCamera"), given / "Contents/MacOS/OPDCamera")
+            self.assertEqual(mod.opd_camera_executable(root), root / "A-older/OPDCamera.systemextension/Contents/MacOS/OPDCamera")
+            self.assertIsNone(mod.opd_camera_executable(root / "missing.systemextension"))
+
+    def test_check_camera_reports_an_unreadable_camera_in_one_line(self) -> None:
+        """ssh that cannot reach the tablet, an OPDCamera that is not installed, or a codesign failure: one ERROR line and
+        exit status 3 (CHECK_CAMERA_UNREADABLE), no traceback."""
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            trust = Path(td) / "trust.bundle"
+            make_synthetic_trust_bundle(trust, [[b"\x01" * 20]])
+            args = SimpleNamespace(unixnu=Path(td), trust=trust, cdhash=None, binary=None, pad="pad")
+            for returncode, stderr, expected in (
+                (255, "ssh: connect to host pad port 22: Operation timed out\n", "cannot reach pad over ssh: ssh: connect"),
+                (1, "/Users/x/Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera: No such file or directory\n",
+                 "is OPDCamera installed?"),
+            ):
+                result = subprocess.CompletedProcess(["ssh"], returncode, "", stderr)
+                with patch.object(mod.subprocess, "run", return_value=result), \
+                        patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+                self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+                self.assertIn(expected, err.getvalue())
+                self.assertTrue(err.getvalue().startswith("ERROR: check-camera: "))
+            with patch.object(mod.subprocess, "run", side_effect=FileNotFoundError("ssh")), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+            self.assertIn("cannot run ssh", err.getvalue())
+
+            binary = Path(td) / "OPDCamera"
+            binary.write_bytes(b"unsigned")
+            args.pad, args.binary = None, binary
+            failure = subprocess.CalledProcessError(1, ["codesign"], "", f"{binary}: code object is not signed at all\n")
+            with patch.object(mod.subprocess, "run", side_effect=failure), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(mod.cmd_check_camera(args), mod.CHECK_CAMERA_UNREADABLE)
+            self.assertIn("not signed at all", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+
+    def test_switch_os_carries_the_camera_record_with_the_owner_modules(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            runtime = unixnu / mod.RUNTIME_REL
+            source = root / "other-runtime"
+            source.mkdir()
+            apple = [[bytes([value]) * 20] for value in (1, 2, 3)]
+            make_synthetic_trust_bundle(source / "opd2515-owner-trust-gpu.bundle", [[b"\x09" * 20]] * 3 + [[b"\x88" * 20]])
+            make_synthetic_addon(source / "opd2515-gpu-addon.bin", [("sbin/BlueTool", 0o755, b"BT")])
+            make_synthetic_dbr(source / "data-306g.dbr", 306, mod.DEFAULT_VOLUME_UUID)
+            (source / mod.CAMERA_TRUST_RECORD).write_text("88" * 20 + "\n")
+            make_synthetic_trust_bundle(root / "apple.bundle", apple)
+            pins = tuple((name, hashlib.sha256(module).hexdigest())
+                         for (name, _), module in zip(mod.PINNED_IPSW_TRUSTCACHES, mod._trust_modules(root / "apple.bundle")))
+
+            def bundle_ipsw(cmd, **_kwargs):
+                shutil.copyfile(root / "apple.bundle", cmd[2])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            args = SimpleNamespace(unixnu=unixnu, from_runtime=source, ipsw="unused.ipsw")
+            with patch.object(mod, "PINNED_IPSW_TRUSTCACHES", pins), \
+                    patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]), \
+                    patch.object(mod.subprocess, "run", side_effect=bundle_ipsw), \
+                    patch.object(mod, "ensure_root_policies"), patch.object(mod, "update_local_toml_key"), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_switch_os(args), 0)
+            self.assertEqual(mod.read_camera_record(runtime / mod.CAMERA_TRUST_RECORD), ["88" * 20])
+            self.assertIn("88" * 20, mod.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle"))
+
+    def test_ota_gpu_trusts_the_recorded_cameras(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "UniXNU" / mod.RUNTIME_REL
+            runtime.mkdir(parents=True)
+            make_synthetic_trust_bundle(runtime / "opd2515-owner-trust-gpu.bundle", [[b"\x01" * 20]])
+            make_synthetic_addon(runtime / "opd2515-gpu-addon.bin", [("sbin/BlueTool", 0o755, b"BT")])
+            (runtime / mod.CAMERA_TRUST_RECORD).write_text("88" * 20 + "\n")
+            appended: list[list[str]] = []
+
+            def append(cmd, **_kwargs):
+                appended.append(cmd[4:])
+                shutil.copyfile(cmd[2], cmd[3])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(mod, "adrenometal_identity", return_value={"component": "x"}), \
+                    patch.object(mod, "matches_identity", return_value=True), \
+                    patch.object(mod, "gpu_build_info", return_value={}), \
+                    patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}), \
+                    patch.object(mod, "_codesign_cdhash", return_value="e7" * 20), \
+                    patch.object(mod.subprocess, "run", side_effect=append):
+                mod.prepare_ota_gpu(root / "UniXNU", root / "board", root, root / "OPDCamera")
+            self.assertEqual(appended, [sorted(["88" * 20, "e7" * 20])])
+
+    def test_deploy_stops_when_the_tablet_camera_is_not_in_the_trust_cache(self) -> None:
+        """deploy_esp_kernel.sh runs check-camera on the trust cache it deploys before it writes: FAIL stops it, an
+        unreadable camera or no tablet to ask only warns."""
+        deploy = REPO_ROOT / "scripts/deploy_esp_kernel.sh"
+        if not shutil.which("shasum"):
+            self.skipTest("needs shasum")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            shutil.copy2(deploy, root / "scripts/deploy_esp_kernel.sh")
+            (root / "scripts/prepare_runtime_inputs.py").write_text(
+                "import os, sys\n"
+                "open(os.environ['CHECK_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(int(os.environ['CHECK_RC']))\n")
+            out = root / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos"
+            for rel in ("payload/payload.img", "package/Build/Out/AARCH64-DEBUG/UniXNU.efi",
+                        "tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"):
+                (out / rel).parent.mkdir(parents=True, exist_ok=True)
+                (out / rel).write_bytes(b"x")
+            (out / "payload/payload.json").write_text('{"kernel_args": "-v"}')
+            (root / "board/opd2515/configs").mkdir(parents=True)
+            (root / "board/opd2515/configs/unixnu.toml.template").write_text("args = \"@KERNEL_ARGS@\"\n")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "mcopy").write_text('#!/bin/sh\nprintf "%s" "$3" > "$4"\n')
+            (bin_dir / "mcopy").chmod(0o755)
+            log = root / "check.log"
+
+            def run(rc: int, *extra: str) -> subprocess.CompletedProcess:
+                esp = root / f"esp-{rc}-{len(extra)}"
+                env = {k: v for k, v in os.environ.items() if k not in ("OPD_OS_BUILD", "OPD_PAD_HOST")}
+                env.update(PATH=f"{bin_dir}:{env['PATH']}", CHECK_LOG=str(log), CHECK_RC=str(rc))
+                log.write_text("")
+                res = subprocess.run(["bash", str(root / "scripts/deploy_esp_kernel.sh"), "--target", str(esp),
+                                      "--apply", *extra], capture_output=True, text=True, env=env)
+                res.esp = esp  # type: ignore[attr-defined]
+                return res
+
+            res = run(1, "--pad", "pad")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("--camera-cdhash", res.stderr)
+            self.assertFalse(res.esp.exists())  # type: ignore[attr-defined]
+            self.assertRegex(log.read_text(), r"check-camera --trust \S+/kernel\.macho\.trustcache --pad pad")
+
+            res = run(0, "--pad", "pad")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((res.esp / "EFI/UniXNU/Payloads/kernel-next.macho.trustcache").is_file())  # type: ignore[attr-defined]
+
+            res = run(3, "--pad", "pad")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("WARNING: the OPDCamera (--pad pad) was not checked", res.stderr)
+            self.assertTrue((res.esp / "EFI/UniXNU/Payloads/kernel-next.macho").is_file())  # type: ignore[attr-defined]
+
+            on_tablet = subprocess.run(["sysctl", "-n", "kern.opd2515.esp_rw_lease"], capture_output=True).returncode == 0
+            if not on_tablet:
+                res = run(1)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("WARNING: no tablet OPDCamera to check", res.stderr)
+                self.assertEqual(log.read_text(), "")
 
     def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -539,6 +539,76 @@ class OtaSourcePatchTests(unittest.TestCase):
         self.assertNotIn("Traceback", self.gpu_stderr)
 
 
+class InstalledCameraRecordTests(unittest.TestCase):
+    """init_builder imports the trust bundle from the ESP; the OPDCameras installed on the tablet go into the camera
+    record next to it, so the builds made from it keep trusting them."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.workspace = self.root / "builder"
+        self.runtime_src = self.root / "runtime-src"
+        self.runtime_src.mkdir()
+        module = struct.pack("<I16sI", 2, uuid.uuid4().bytes, 1) + b"\x88" * 20 + bytes([2, 0, 0, 0])
+        (self.runtime_src / "opd2515-owner-trust-gpu.bundle").write_bytes(struct.pack("<II", 1, 8) + module)
+        self.users = self.root / "Users"
+        self.camera = self.users / "macos/Library/OPDCamera/OPDCamera.systemextension"
+        (self.camera / "Contents/MacOS").mkdir(parents=True)
+        (self.camera / "Contents/MacOS/OPDCamera").write_bytes(b"\xcf\xfa\xed\xfe")
+        self.rt = self.workspace / "work/UniXNU" / olb.RUNTIME_REL
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def init(self, cdhash: str | None) -> dict:
+        def codesign(cmd, **kwargs):
+            if cmd[0] != "codesign":
+                return REAL_RUN(cmd, **kwargs)
+            if cdhash is None:
+                raise subprocess.CalledProcessError(1, cmd, "", "code object is not signed at all")
+            return subprocess.CompletedProcess(cmd, 0, "", f"Identifier=org.unixnu.opd-camera\nCDHash={cdhash}\n")
+
+        installed = olb.installed_cameras(self.users)
+        with patch.object(subprocess, "run", side_effect=codesign), \
+                patch.object(olb, "installed_cameras", return_value=installed), \
+                patch.object(olb, "ensure_workspace_root_policies", return_value=None), \
+                patch.object(olb, "discover_llvm_bin", return_value=None), \
+                patch.object(olb, "check_builder", return_value={}), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            status = olb.init_builder(workspace=self.workspace, repo_dir=None, fw_dir=None, esp_dir=None,
+                                      runtime_dir=self.runtime_src, ipsw_url="", kc_pin="", skip_clone=True,
+                                      skip_kernelcache=True)
+        status["stderr"] = err.getvalue()
+        return status
+
+    def record(self) -> list[str]:
+        return (self.rt / "opd2515-owner-trust-gpu.camera").read_text().split()
+
+    def test_installed_cameras_lists_each_users_extension(self) -> None:
+        self.assertEqual(olb.installed_cameras(self.users), [self.camera])
+        self.assertEqual(olb.installed_cameras(self.root / "nobody"), [])
+
+    def test_the_installed_camera_is_recorded_with_the_imported_trust_bundle(self) -> None:
+        (self.runtime_src / "opd2515-owner-trust-gpu.camera").write_text("aa" * 20 + "\n")
+        status = self.init("88" * 20)
+        self.assertEqual(self.record(), ["88" * 20, "aa" * 20])
+        self.assertEqual(status["camera_warnings"], [])
+
+        # Another OPDCamera installed later: recorded, and the log says the imported bundle does not trust it.
+        status = self.init("e7" * 20)
+        self.assertEqual(self.record(), ["88" * 20, "aa" * 20, "e7" * 20])
+        self.assertIn("e7" * 20 + " is not in the imported trust bundle", status["stderr"])
+
+    def test_an_unreadable_camera_is_a_warning_in_the_log(self) -> None:
+        status = self.init(None)
+        self.assertFalse((self.rt / "opd2515-owner-trust-gpu.camera").exists())
+        self.assertIn("WARNING: cannot read the CDHash of", status["stderr"])
+        self.assertIn("WARNING: no installed OPDCamera found", status["stderr"])
+        shutil.rmtree(self.users)
+        status = self.init("88" * 20)
+        self.assertIn("none in /Users/*/Library/OPDCamera", status["stderr"])
+
+
 class KernelcacheSelectionTests(unittest.TestCase):
     """Synthetic UniversalMac IPSW with the device order reported in issue #78."""
 
