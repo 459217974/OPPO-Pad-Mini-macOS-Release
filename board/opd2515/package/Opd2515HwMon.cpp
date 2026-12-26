@@ -1630,7 +1630,8 @@ static void registerSysctls() {
     regChild(&gOidUfsSpin, "ufs_spin_us", kRwIntRoot, sysctlUfsSpin, "I", "Storage requests of up to 32 KB wait awake for this many us before they sleep (0=off, 1..200; writes at most 30)");
     regChild(&gOidRootRead, "root_read", kRwIntRoot, sysctlRootRead, "I", "System volume: 0=pieces of 256 KB, 1=up to 1 MB (needs boot argument root-read), 2=and large requests on threads of their own");
     regChild(&gOidRootReadStatus, "root_read_status", kRoString, sysctlRootReadStatus, "A", "System volume reads: setting, requests, and blocks that failed the check");
-    regSetting(&gOidRootVolname, "root_volname", &opd2515_root_volname, 1, "System volume superblock read with the name Macintosh HD on pinned builds (1=on, 0=Apple's name; APFS takes it at the next mount)");
+    regChild(&gOidRootVolname, "root_volname", kRoInt, sysctlSetting, "I", "System volume superblock read with the name Macintosh HD on pinned builds (1=on, 0=Apple's name; set at boot, boot argument root-volname=0)",
+             const_cast<uint32_t *>(&opd2515_root_volname));
     regChild(&gOidRootVolnameStatus, "root_volname_status", kRoString, sysctlRootVolnameStatus, "A", "Volume name: setting, pinned windows, superblocks changed, left alone while off, left alone for another SHA-256");
     regChild(&gOidChargeRescue, "charge_rescue", kRwIntRoot, sysctlChargeRescue, "I", "Ordinary charging returns when the charging thread hangs for 10 s (0=only log it)");
     regChild(&gOidChargeSwitch[kOpdChargeGuards], "charge_guards", kRwIntRoot, sysctlChargeSwitch<kOpdChargeGuards>, "I", "Charging: pumps and input are looked at after every command, stricter limits (0=off, 1=on)");

@@ -416,10 +416,11 @@ struct RootWorkers {
 RootWorkers *gRootWorkers = nullptr;
 uint32_t gRootWorkersBegun = 0;
 
-// The pin's block, read and checked, gets the name unless root_volname is 0 or the block is not the one of the pin.
+// The pin's block, read and checked, gets the name unless the block is not the one of the pin. Whether a window has a pin
+// is settled once in configure(), so every read of the superblock in one boot agrees.
 void volnameApply(unsigned char *block, const opd_volname::Pin &pin)
 {
-    const bool on = __atomic_load_n(&opd2515_root_volname, __ATOMIC_ACQUIRE) != 0;
+    const bool on = true;
     const auto sha256 = [](const void *data, size_t bytes, uint8_t *out) {
         return vr_xnu_crypto.sha256(data, bytes, out) != 0;
     };
@@ -645,6 +646,10 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
     if (!manifest) return false;
     volnamePin = opd_volname::pinFor(label, imageSha);
     if (volnamePin && volnamePin->block >= bytes / kBlock) volnamePin = nullptr;
+    if (volnamePin && __atomic_load_n(&opd2515_root_volname, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_fetch_add(&opd2515_root_volname_off, 1, __ATOMIC_RELAXED);
+        volnamePin = nullptr;
+    }
 
     const uint64_t blocks = le64(manifest + 32);
     const uint64_t head = VR_HEADER_BYTES + VR_SIGNATURE_BYTES;

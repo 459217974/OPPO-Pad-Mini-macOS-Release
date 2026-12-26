@@ -586,25 +586,27 @@ void volname() {
         assert(memcmp(first.buffer.data.data(), named.data(), 8) == 0 && memcmp(first.buffer.data.data(), sb.data(), 8) != 0);
         const uint64_t replaced = opd2515_root_volname_replaced;
 
-        // Off: Apple's block
+        // The switch is read when the window is configured: turning it off later leaves every read of this boot alike.
         opd2515_root_volname = 0;
         Request off;
         off.start(w, kSb * 8, 8);
-        assert(off.good() && counts(replaced, 1, 0));
+        off.wait();
+        assert(off.status == kIOReturnSuccess && off.buffer.data == expectAt(kSb * 8, 8, true) && counts(replaced + 1, 0, 0));
         opd2515_root_volname = 1;
+        const uint64_t afterOff = replaced + 1;
 
         // A block with another SHA-256 than the pin's stays as it is.
         pin.blockSha[0] ^= 1;
         Request changed;
         changed.start(w, kSb * 8, 8);
-        assert(changed.good() && counts(replaced, 1, 1));
+        assert(changed.good() && counts(afterOff, 0, 1));
         pin.blockSha[0] ^= 1;
 
         // Without a pin nothing changes and nothing counts.
         w->volnamePin = nullptr;
         Request none;
         none.start(w, kSb * 8, 8);
-        assert(none.good() && counts(replaced, 1, 1));
+        assert(none.good() && counts(afterOff, 0, 1));
         w->volnamePin = &pin;
 
         // A block that fails the hash check is refused before the name is looked at.
@@ -613,7 +615,7 @@ void volname() {
         Request bad;
         bad.start(w, kSb * 8, 8);
         bad.wait();
-        assert(bad.status == kIOReturnNotPrivileged && bad.bytes == 0 && counts(replaced, 1, 1) &&
+        assert(bad.status == kIOReturnNotPrivileged && bad.bytes == 0 && counts(afterOff, 0, 1) &&
                opd2515_root_window_integrity_failures == failures + 1);
         gDisk[(kHead + kSb) * 4096 + 0x2C0] ^= 1;
 
@@ -625,7 +627,7 @@ void volname() {
     char text[128];
     opd2515_root_volname_format(text, sizeof(text));
     assert(std::string(text) == "on=1 windows=0 replaced=" + std::to_string(opd2515_root_volname_replaced) +
-                                " off=1 other=1");
+                                " off=0 other=1");
 }
 
 }  // namespace
