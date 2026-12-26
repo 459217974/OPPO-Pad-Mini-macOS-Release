@@ -219,7 +219,9 @@ IOReturn Opd2515UfsBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
 // Lease-gated block device mapping ONLY LUN0 p17 `unixnu_esp` (validated 0700 FAT32).
 // Safety invariants:
 //   - Never exposes any block outside [espFirstLba .. espFirstLba + totalBlocks).
-//   - Content Hint = "EFI" keeps DiskArbitration from auto-mounting onto Desktop/Finder.
+//   - autodiskmount = false on this node keeps DiskArbitration from mounting it by itself, so it is
+//     not on the desktop or in Finder. DiskArbitration looks the property up on the IOMedia and its
+//     parents; explicit `diskutil mount` still works.
 //   - Every write direction request is fail-closed unless root `kern.opd2515.esp_rw_lease`
 //     is actively leased (enforced here AND again in sm8845_ufs_esp_write_blocks + opd_ufs_permitted).
 class Opd2515EspBlockDevice;
@@ -295,7 +297,6 @@ bool Opd2515EspBlockDevice::start(IOService *provider)
     if (!IOBlockStorageDevice::start(provider)) return false;
 
     setProperty("OPD2515EspDevice", kOSBooleanTrue);
-    setProperty("Content Hint", "EFI");
     setProperty("OPD2515EspFirstLba", espFirstLba, 64);
     setProperty("OPD2515EspBlocks", totalBlocks, 64);
     setProperty(kIOMaximumBlockCountReadKey, static_cast<uint64_t>(kChunkBlocks), 64);
@@ -325,6 +326,7 @@ bool Opd2515EspBlockDevice::start(IOService *provider)
     }
 
     gOpd2515EspDev = this;
+    setProperty("autodiskmount", kOSBooleanFalse);
     registerService();
     return true;
 }
