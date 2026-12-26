@@ -247,6 +247,8 @@ constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
 constexpr uint32_t kVdevParamDisableCabq      = 0x86u; // WMI_VDEV_PARAM_DISABLE_CABQ: an AP vdev holds no group frames for sleeping stations
+constexpr uint32_t kVdevParamWidthNotify      = 0xbau; // WMI_VDEV_PARAM_CHWIDTH_WITH_NOTIFY: tells the AP too, unlike _CHWIDTH (0x15); see chWidthCode()
+constexpr uint32_t kWmiServiceWidthNotify     = 374u;  // WMI_SERVICE_VDEV_PARAM_CHWIDTH_WITH_NOTIFY_SUPPORT
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
 
 // WMI_WOW_ENABLE flags: the whole system sleeps, and the DTIM skipping above is wanted.
@@ -853,7 +855,8 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
                                      bool he = false, bool he160 = false,
                                      uint32_t peerHeOps = 0u,
                                      const PeerHeCap *peerHeCap = nullptr,
-                                     uint32_t peerAkm = kWmiAuthWpa2Psk) {
+                                     uint32_t peerAkm = kWmiAuthWpa2Psk,
+                                     bool only20 = false) { // see buildAssocReqFrame()
     // Basic-rate MSB (0x80) matching stock trace -02 seq 954 (8c 12 98 24 b0 48 60 6c)
     static const uint8_t kLegacy5g[8]  = { 0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c };
     static const uint8_t kLegacy2g[12] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c };
@@ -919,7 +922,7 @@ inline uint32_t buildWmiPeerAssocCmd(uint8_t *out, uint32_t cap,
         // Exact wire offsets verified byte-for-byte from stock OPD2515 trace seq=861 (HE160+PMF, len=460):
         //   +0x7c peer_he_cap_info, +0x80 peer_he_ops, +0x84..+0x8c peer_he_cap_phyinfo[0..2],
         //   +0x90 peer_he_mcs_count, +0x94 peer_he_cap_info_ext
-        const uint32_t chWidthMask = useHe160 ? 0x0cu : (is5Ghz ? 0x04u : 0x02u);
+        const uint32_t chWidthMask = useHe160 ? 0x0cu : only20 ? 0u : (is5Ghz ? 0x04u : 0x02u);
         const uint32_t heMac0 = peerHeCap ? peerHeCap->macCap0 : 0x1a080001u;
         const uint32_t heMac1 = peerHeCap ? static_cast<uint32_t>(peerHeCap->macCap1) : 0x00001044u;
         const uint32_t hePhy0 = peerHeCap
@@ -1836,12 +1839,20 @@ inline bool parseWmiResmgrQuotaEvent(const uint8_t *tlvs, uint32_t tlvLen, WmiRe
 //   txMode == 2: force TCL Bank 1 RAW, without a second try.
 //   txMode == 3: like 0, but cross-channel unicast goes out on the TCL ring while both sides are on the channel, and with
 //                WMI_OFFCHAN_DATA_TX when the ring does not deliver.
+//   txMode == 4: like 0, but cross-channel unicast goes out on the TCL ring, as upstream #174 does it (commits ffc7e107, 06df8cf5 and
+//                b1c00afa by ding and Rose Ding): while the device is on the channel, without a limit for the frames in the air,
+//                so that the firmware can aggregate them, and without a second try. A device without a firmware peer, or
+//                with few slots on the channel, gets WMI_OFFCHAN_DATA_TX as in mode 0.
 constexpr uint32_t kAwdlTxModeRing = 3u;
+constexpr uint32_t kAwdlTxModeDirect = 4u;
 inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
     if (txMode == 1u) return true;
     if (txMode == 2u) return false;
     return crossChan;
 }
+
+// wmi_channel_width
+constexpr uint32_t chWidthCode(uint32_t mhz) { return mhz >= 160u ? 3u : mhz >= 80u ? 2u : mhz >= 40u ? 1u : 0u; }
 
 enum class AwdlTxPath : uint8_t {
     kRing,  // TCL ring, on the same-channel path
@@ -1851,7 +1862,17 @@ enum class AwdlTxPath : uint8_t {
 
 // `queued`: frames for the same device still wait in AwdlUniQueue. The channels may have become the same since then, and a
 // later frame must not overtake them on the ring.
-inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool group, bool queued) {
+// `dev` is for mode 4: whether the device has a usable firmware peer, whether it has many slots on the channel, and whether older
+// frames for it wait for the ring. Frames in AwdlUniQueue do not keep it off the ring; the caller holds new ones until those are gone.
+struct AwdlRingDev {
+    bool peer = false, dense = false, deferred = false;
+    bool usable() const { return peer && dense; }
+};
+inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool group, bool queued, AwdlRingDev dev = {}) {
+    if (txMode == kAwdlTxModeDirect) {
+        if (crossChan && !group) return dev.deferred || dev.usable() ? AwdlTxPath::kRing : AwdlTxPath::kQueue;
+        txMode = 0u;
+    }
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && group) return AwdlTxPath::kNow;
     return awdlSelectDataTxOffchan(txMode, crossChan) ? AwdlTxPath::kNow : AwdlTxPath::kRing;

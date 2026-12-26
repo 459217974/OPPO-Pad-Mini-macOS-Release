@@ -1019,6 +1019,7 @@ struct AwdlPeerEntry {
     uint8_t  vhtStreams = 0u;
     uint64_t lastUnicastMs = 0u; // last unicast data frame from it
     uint64_t hwRetryMs = 0u; // no firmware peer is requested for it before this time
+    uint64_t rcResetMs = 0u; // when its firmware peer was last given up for awdlShouldResetPeerRateCtrl()
     // Availability-window phase from the device's own frames. A device that follows another master hops at other times.
     bool     hasPhase = false;
     uint64_t awAnchorLocalUs = 0u; // local TSF at which AW awAnchorSeq started
@@ -1242,6 +1243,15 @@ struct AwdlEngineState {
         uint32_t n = 0u;
         for (uint8_t c : p->chanSeq) n += c == chan ? 1u : 0u;
         return n != 0u && n <= kSparseSlots;
+    }
+
+    // Whether the device is on `chan` for more slots than a sparse one. False when its sequence is not known.
+    bool isDense(const uint8_t mac[6], uint8_t chan) const {
+        const AwdlPeerEntry *p = findPeer(mac);
+        if (!p || !p->hasChanSeq) return false;
+        uint32_t n = 0u;
+        for (uint8_t c : p->chanSeq) n += c == chan ? 1u : 0u;
+        return n > kSparseSlots;
     }
 
     // Whether a sparse device still listens `airTu` from now when it only does so in the first `windowTu` of a slot. One that
@@ -1577,6 +1587,7 @@ struct AwdlRecentTx {
 struct AwdlDeferList {
     static constexpr uint32_t kCap = 256u;
     static constexpr uint32_t kWaitMs = 600u; // then a frame goes out without its device being there
+    static constexpr uint32_t kSequenceMs = 1200u; // longer than the 16 slots: a device that comes back at all was there
     struct Item {
         uint32_t ms;
         uint8_t  dst[6];
@@ -1613,10 +1624,10 @@ struct AwdlDeferList {
         return -1;
     }
 
-    // Removes the first frame whose device is `ready(dst)`, or that has waited for kWaitMs, and returns its buffer, or -1. The
+    // Removes the first frame whose device is `ready(dst)`, or that has waited for `waitMs`, and returns its buffer, or -1. The
     // buffer is free for the next add(). `ready` must not change its answer for a device within one call.
     template <typename Ready>
-    int take(uint64_t nowMs, Ready ready, bool *late) {
+    int take(uint64_t nowMs, Ready ready, bool *late, uint32_t waitMs = kWaitMs) {
         uint8_t held[kAwdlMaxPeers]; // the first frame of each device that is not ready; an unknown device always is
         uint32_t nHeld = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
@@ -1626,7 +1637,7 @@ struct AwdlDeferList {
             if (h < nHeld) continue;
             const bool now = ready(it.dst);
             // Signed: a frame can be newer than the caller's time.
-            if (now || static_cast<int32_t>(static_cast<uint32_t>(nowMs) - it.ms) >= static_cast<int32_t>(kWaitMs)) {
+            if (now || static_cast<int32_t>(static_cast<uint32_t>(nowMs) - it.ms) >= static_cast<int32_t>(waitMs)) {
                 const uint8_t buf = it.buf;
                 *late = !now;
                 used[buf / 64u] &= ~(1ULL << (buf % 64u));
@@ -1701,10 +1712,240 @@ struct AwdlVdevFlag {
     static constexpr uint8_t kUnknown = 2u;
     uint8_t want = 0u;
     uint8_t told = 0u; // a new interface has 0
+    bool    need = false; // `txmode 4` needs the value 1, whatever `want` says
 
+    uint8_t value() const { return need ? uint8_t{1} : want; }
     void created() { told = 0u; }
-    void restarted() { if (want != 0u || told != 0u) told = kUnknown; } // whether the value outlives a restart is not known
-    bool due() const { return told != want; }
+    void restarted() { if (value() != 0u || told != 0u) told = kUnknown; } // whether the value outlives a restart is not known
+    bool due() const { return told != value(); }
+};
+
+// ---- Cross-channel unicast on the TCL ring, `txmode 4` ----
+// The firmware's rate control can end at VHT20 MCS 0 (rate code 0x300), where a device acknowledges nothing more and no lower rate
+// is allowed; every further frame then fails with release reason 2 until the firmware peer is deleted and created again. The rule,
+// its limits and AwdlTclPeerFailTracker are from upstream #174, commits b1c00afa and 9c29a8ad by Rose Ding, measured there with
+// firmware 16.0.8.310: at least 8 such failures in a row, 250 ms apart from the third to the last, by a device that is still heard.
+constexpr uint32_t kAwdlRcResetMinConsecR2 = 8u;
+constexpr uint32_t kAwdlRcResetLatchAtR2   = 3u;
+constexpr uint64_t kAwdlRcResetMinSpanMs   = 250u;
+constexpr uint64_t kAwdlRcResetMaxGapMs    = 5000u;
+constexpr uint64_t kAwdlRcResetPeerAliveMs = 3000u;
+constexpr uint64_t kAwdlRcResetCooldownMs  = 2000u;
+constexpr uint8_t  kAwdlTxNotAcked         = 2u; // TxCompInfo::releaseReason: sent, not acknowledged
+
+struct AwdlTclPeerFailCand {
+    uint8_t  mac[6] = {};
+    uint32_t consecR2 = 0u;
+    uint64_t firstR2Ms = 0u; // of the third failure in the row
+    uint64_t lastR2Ms = 0u;
+
+    bool lasts(uint64_t nowMs) const {
+        return consecR2 >= kAwdlRcResetMinConsecR2 && firstR2Ms != 0u && lastR2Ms >= firstR2Ms + kAwdlRcResetMinSpanMs &&
+               nowMs >= lastR2Ms && nowMs - lastR2Ms <= kAwdlRcResetMaxGapMs;
+    }
+};
+
+// `heardMs`: when a frame of the device last came in. A sparse device misses frames without any fault of the rate control.
+inline bool awdlShouldResetPeerRateCtrl(const AwdlTclPeerFailCand &c, uint64_t nowMs, uint64_t heardMs, bool sparse, uint64_t resetMs) {
+    if (!c.lasts(nowMs) || sparse) return false;
+    if (heardMs == 0u || nowMs < heardMs || nowMs - heardMs > kAwdlRcResetPeerAliveMs) return false;
+    return resetMs == 0u || nowMs >= resetMs + kAwdlRcResetCooldownMs;
+}
+
+// Failures in a row for each device. The caller serializes all calls.
+struct AwdlTclPeerFailTracker {
+    static constexpr uint32_t kMaxTracked = 8u;
+    AwdlTclPeerFailCand entries[kMaxTracked] = {}; // consecR2 is 0 in one that is not in use
+
+    void resetAll() {
+        for (auto &e : entries) e = {};
+    }
+
+    void clearPeer(const uint8_t mac[6]) {
+        for (auto &e : entries) {
+            if (e.consecR2 != 0u && memcmp(e.mac, mac, 6u) == 0) e = {};
+        }
+    }
+
+    void recordResult(const uint8_t mac[6], bool acked, uint64_t nowMs) {
+        if ((mac[0] & 1u) != 0u) return;
+        if (acked) {
+            clearPeer(mac);
+            return;
+        }
+        uint32_t k = 0u;
+        for (uint32_t i = 0u; i < kMaxTracked; ++i) {
+            if (entries[i].consecR2 != 0u && memcmp(entries[i].mac, mac, 6u) == 0) { k = i; break; }
+            if (entries[i].lastR2Ms < entries[k].lastR2Ms) k = i; // a free one has 0
+        }
+        AwdlTclPeerFailCand &e = entries[k];
+        if (memcmp(e.mac, mac, 6u) != 0) {
+            e = {};
+            memcpy(e.mac, mac, 6u);
+        }
+        // The gap covers the pauses of a TCP connection that sends the same segment again after 1, 2 and 4 s.
+        if (e.consecR2 != 0u && (nowMs < e.lastR2Ms || nowMs - e.lastR2Ms > kAwdlRcResetMaxGapMs)) {
+            e.consecR2 = 0u;
+            e.firstR2Ms = 0u;
+        }
+        if (++e.consecR2 == kAwdlRcResetLatchAtR2) e.firstR2Ms = nowMs;
+        e.lastR2Ms = nowMs;
+    }
+
+    uint32_t copyCandidates(uint64_t nowMs, AwdlTclPeerFailCand *out, uint32_t cap) const {
+        uint32_t n = 0u;
+        for (const auto &e : entries) {
+            if (n < cap && e.lasts(nowMs)) out[n++] = e;
+        }
+        return n;
+    }
+};
+
+// What unicast to each device did, for `awdl peers`: frames given to the ring and to AwdlUniQueue, and the ring's reports by
+// release reason; 7 is any larger one. The caller serializes all calls.
+struct AwdlPathTally {
+    struct Dev {
+        uint8_t  mac[6];
+        uint64_t ms;
+        uint32_t ring, queue, done[8];
+    } dev[8] = {};
+
+    void clear() { memset(dev, 0, sizeof(dev)); }
+
+    const Dev *find(const uint8_t mac[6]) const {
+        for (const auto &d : dev) {
+            if (d.ms != 0u && memcmp(d.mac, mac, 6u) == 0) return &d;
+        }
+        return nullptr;
+    }
+
+    void sent(const uint8_t mac[6], bool ring, uint64_t nowMs) {
+        if ((mac[0] & 1u) != 0u) return;
+        Dev *d = const_cast<Dev *>(find(mac));
+        if (!d) {
+            d = &dev[0];
+            for (auto &o : dev) if (o.ms < d->ms) d = &o;
+            *d = {};
+            memcpy(d->mac, mac, 6u);
+        }
+        d->ms = nowMs;
+        (ring ? d->ring : d->queue)++;
+    }
+
+    void done(const uint8_t mac[6], uint8_t reason) {
+        if (Dev *d = const_cast<Dev *>(find(mac))) d->done[reason < 7u ? reason : 7u]++;
+    }
+};
+
+// When en0 goes to 20 MHz and back, without a new association. With en0 at 40 MHz or more on 5150-5350 MHz and awdl0 at 80 MHz on
+// 5745 MHz the firmware's receiver calibration fails at every change of the channel, which then takes about 23 ms; with en0 at 20 MHz
+// it takes 3 to 6 ms (upstream #174, Finding 5B, firmware 16.0.8.310). That was measured with associations of these widths; whether
+// a width changed later has the same effect is not known, and #174 reports none for WMI_VDEV_PARAM_CHWIDTH.
+struct AwdlNarrow {
+    enum Mode : uint8_t { kOff = 0u, kOn = 1u, kAuto = 2u };
+    enum Answer : uint8_t { kUnknown = 0u, kFollowed = 1u, kIgnored = 2u }; // how the AP sends since the change
+    static constexpr uint32_t kSliceMs = 1049u;  // traffic is counted over the 16 slots: a device can be away for half of them
+    static constexpr uint32_t kBusy = 128u;      // unicast frames in it that make a transfer; discovery has fewer
+    static constexpr uint32_t kCalm = 32u;       // fewer are no transfer
+    static constexpr uint32_t kCalmSlices = 3u;  // after so many slices in a row
+    static constexpr uint32_t kRetryMs = 1000u;
+    static constexpr uint32_t kTries = 3u;       // commands to narrow that were not sent, before it is left as it is
+    static constexpr uint32_t kSettleMs = 1000u; // the AP may use the old width for this long
+    static constexpr uint32_t kJudge = 20u;      // frames after that which decide about the AP
+
+    struct In {
+        uint64_t nowMs = 0u;
+        bool     up = false;    // connected on 5 GHz
+        bool     free = false;  // no scan, no check of the link, no sleep
+        bool     apart = false; // awdl0 is up on another channel
+        uint32_t joinMhz = 20u; // width of the association
+        uint32_t link = 0u;     // changes with each association
+        uint32_t frames = 0u;   // unicast frames on awdl0 so far, both directions
+        uint32_t rxAll = 0u, rxWide = 0u; // unicast frames from the AP so far, and those wider than 20 MHz
+    };
+
+    uint8_t  mode = kOff;
+    bool     narrow = false;   // the firmware was told 20 MHz
+    bool     transfer = false;
+    uint8_t  answer = kUnknown;
+    uint32_t narrowed = 0u, restored = 0u, failed = 0u, ignored = 0u;
+
+    // The width to set now in MHz, or 0. The caller sends the command and calls sent().
+    uint32_t step(const In &in) {
+        if (in.link != link || !in.up) {
+            // A new association starts at its full width.
+            link = in.link;
+            narrow = transfer = refused = false;
+            answer = kUnknown;
+            tries = calm = 0u;
+            retryMs = 0u;
+            sliceMs = in.nowMs;
+            sliceFrames = in.frames;
+            if (!in.up) return 0u;
+        }
+        count(in);
+        judge(in);
+        const bool want = in.joinMhz > 20u && (mode == kOn || (mode == kAuto && transfer && in.apart && !refused));
+        if (!want) tries = narrow ? tries : 0u;
+        if (want == narrow || !in.free || in.nowMs < retryMs || (want && tries >= kTries)) return 0u;
+        return want ? 20u : in.joinMhz;
+    }
+
+    void sent(uint32_t mhz, bool ok, const In &in) {
+        if (!ok) {
+            failed++;
+            tries++;
+            retryMs = in.nowMs + kRetryMs;
+            return;
+        }
+        narrow = mhz == 20u;
+        (narrow ? narrowed : restored)++;
+        tries = 0u;
+        retryMs = 0u;
+        answer = kUnknown;
+        judgeMs = in.nowMs + kSettleMs;
+        based = false;
+    }
+
+    // `s6 wifi awdl narrow`: a new choice gets new tries.
+    void set(uint8_t m) {
+        mode = m;
+        tries = 0u;
+        retryMs = 0u;
+        refused = false;
+    }
+
+private:
+    uint32_t link = 0u, tries = 0u, calm = 0u, sliceFrames = 0u, baseAll = 0u, baseWide = 0u;
+    uint64_t retryMs = 0u, sliceMs = 0u, judgeMs = 0u;
+    bool     refused = false; // the AP kept its width; not tried again by itself on this association
+    bool     based = false;
+
+    void count(const In &in) {
+        if (in.nowMs - sliceMs < kSliceMs) return;
+        const uint32_t seen = in.frames < sliceFrames ? 0u : in.frames - sliceFrames;
+        sliceMs = in.nowMs;
+        sliceFrames = in.frames;
+        calm = seen < kCalm ? calm + 1u : 0u;
+        if (seen >= kBusy) transfer = true;
+        if (calm >= kCalmSlices) transfer = false;
+    }
+
+    void judge(const In &in) {
+        if (!narrow || answer != kUnknown || in.nowMs < judgeMs) return;
+        if (!based || in.rxAll < baseAll || in.rxWide < baseWide) { // `tune clear` starts the counters again
+            baseAll = in.rxAll;
+            baseWide = in.rxWide;
+            based = true;
+            return;
+        }
+        const uint32_t all = in.rxAll - baseAll, wide = in.rxWide - baseWide;
+        if (all < kJudge) return;
+        answer = wide * 4u > all ? kIgnored : kFollowed;
+        if (answer == kFollowed) return;
+        ignored++;
+        refused = mode == kAuto;
+    }
 };
 
 enum AwdlHwPickKind : uint8_t {
