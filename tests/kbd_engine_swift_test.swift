@@ -488,6 +488,64 @@ func testSpaceReturnAndShift(_ keys: [OPDEngineKeyRect]) {
     check(tap(sm, "space", touch: 9, at: 2.5, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
 }
 
+/// Return goes down when its finger lands, as on a physical keyboard, and keeps its place in arrival
+/// order: a letter grazed while Return is held is typed after it, a letter still waiting for its lift is
+/// typed before it, and neither the lift nor a lost touch of Return types anything more.
+/// Backspace swipes count net travel to the left, so a finger rocking back and forth deletes no word.
+func testReturnOrderAndBackspaceRocking(_ keys: [OPDEngineKeyRect]) {
+    let retPt = centerOf("return", in: keys)
+    let lPt = centerOf("l", in: keys)
+    func letter(_ ch: String) -> OPDEngineAction { .emitChar(keyID: ch, char: ch, isFlick: false, uppercase: false) }
+
+    let sm = OPDKeyStrokeStateMachine()
+    check(sm.handleTouchDown(touchID: 1, point: retPt, timestamp: 1.0, keys: keys) == [.holdNextKey(touchID: 1), .emitReturn],
+          "Return is typed when it lands")
+    check(sm.handleTouchDown(touchID: 2, point: lPt, timestamp: 1.05, keys: keys) == [.holdNextKey(touchID: 2), letter("l")],
+          "a letter grazed while Return is held comes after it and adds no Return")
+    check(sm.handleTouchUp(touchID: 2, point: lPt, timestamp: 1.08, keys: keys).isEmpty, "the letter's lift types nothing")
+    check(sm.handleTouchUp(touchID: 1, point: retPt, timestamp: 1.20, keys: keys).isEmpty, "Return's lift types nothing")
+
+    _ = sm.handleTouchDown(touchID: 3, point: retPt, timestamp: 2.0, keys: keys)
+    _ = sm.handleTouchDown(touchID: 4, point: lPt, timestamp: 2.05, keys: keys)
+    sm.handleTouchCancel(touchID: 3)
+    check(sm.handleTouchUp(touchID: 4, point: lPt, timestamp: 2.10, keys: keys).isEmpty, "a lost Return touch types nothing later")
+    check(sm.handleTouchUp(touchID: 3, point: retPt, timestamp: 2.12, keys: keys).isEmpty, "nor does a release that comes after the loss")
+
+    sm.config.enableKeyFlick = true
+    check(sm.handleTouchDown(touchID: 5, point: lPt, timestamp: 3.0, keys: keys).isEmpty, "a flick key waits for its lift")
+    check(sm.handleTouchDown(touchID: 6, point: retPt, timestamp: 3.05, keys: keys) == [letter("l"), .holdNextKey(touchID: 6), .emitReturn],
+          "a letter that was down first is typed before Return")
+    check(sm.handleTouchUp(touchID: 5, point: lPt, timestamp: 3.08, keys: keys).isEmpty, "and only once")
+    _ = sm.handleTouchUp(touchID: 6, point: retPt, timestamp: 3.10, keys: keys)
+
+    let bs = OPDKeyStrokeStateMachine()
+    bs.config.enableBackspaceSwipe = true
+    let bsPt = centerOf("backspace", in: keys)
+    _ = bs.handleTouchDown(touchID: 7, point: bsPt, timestamp: 4.0, keys: keys)
+    var t = 4.0
+    for _ in 0..<20 {
+        for dx: CGFloat in [-8, 0] {
+            t += 0.03
+            let acts = bs.handleTouchMove(touchID: 7, point: CGPoint(x: bsPt.x + dx, y: bsPt.y), timestamp: t, keys: keys)
+            check(acts.isEmpty, "rocking 8 pt left and back deleted at \(t): \(acts)")
+        }
+    }
+    for p in [CGPoint(x: bsPt.x - 20, y: bsPt.y + 50), CGPoint(x: bsPt.x, y: bsPt.y + 50), CGPoint(x: bsPt.x - 20, y: bsPt.y)] {
+        t += 0.03
+        check(bs.handleTouchMove(touchID: 7, point: p, timestamp: t, keys: keys).isEmpty,
+              "coming back from a vertical excursion deleted at \(p)")
+    }
+    t += 0.03
+    check(bs.handleTouchMove(touchID: 7, point: CGPoint(x: bsPt.x - 33, y: bsPt.y), timestamp: t, keys: keys) == [.emitBackspace(wordLevel: true)],
+          "a steady 33 pt slide to the left deletes one word")
+    for dx: CGFloat in [-25, -33, -25, -33, -25, -33] {
+        t += 0.03
+        check(bs.handleTouchMove(touchID: 7, point: CGPoint(x: bsPt.x + dx, y: bsPt.y), timestamp: t, keys: keys).isEmpty,
+              "rocking after a deleted word deleted another at \(dx)")
+    }
+    _ = bs.handleTouchUp(touchID: 7, point: CGPoint(x: bsPt.x - 33, y: bsPt.y), timestamp: t + 0.03, keys: keys)
+}
+
 func testFloatingKeyboardQuadrantAvoidance() {
     let screen = CGRect(x: 0, y: 0, width: 672, height: 980) // below 28pt menu bar
     let floatSize = CGSize(width: 340, height: 258)
@@ -554,9 +612,10 @@ struct KbdEngineSwiftTestMain {
         testKeyFlickSwipeDeleteAndModifiers(keys)
         testSlideToAnotherLetter(keys)
         testSpaceReturnAndShift(keys)
+        testReturnOrderAndBackspaceRocking(keys)
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariants()
-        print("PASS: kbd_engine_swift_test (12/12 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + password Backspace + flick/swipe-del/mods + slide to another letter + space, return and Shift + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (13/13 suites: defaults + rollover/spacebar + press on landing + HID composer + random fingers + password Backspace + flick/swipe-del/mods + slide to another letter + space, return and Shift + Return order and Backspace rocking + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }
