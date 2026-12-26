@@ -240,11 +240,26 @@ constexpr uint32_t kVdevParamRtsThres         = 0x01u;
 constexpr uint32_t kVdevParamFragThres        = 0x02u;
 constexpr uint32_t kVdevParamListenInterval   = 0x04u; // beacons between two wake-ups in power save
 constexpr uint32_t kVdevParamEnableRtsCts     = 0x2cu;
+constexpr uint32_t kVdevParamModulatedDtim    = 0x7au; // suspended: one wake-up out of this many DTIM beacons
+constexpr uint32_t kVdevParamMaxLiModDtim     = 0x7bu; // the most beacons between two such wake-ups
 constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
+constexpr uint32_t kVdevParamDisableCabq      = 0x86u; // WMI_VDEV_PARAM_DISABLE_CABQ: an AP vdev holds no group frames for sleeping stations
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
+
+// WMI_WOW_ENABLE flags: the whole system sleeps, and the DTIM skipping above is wanted.
+constexpr uint32_t kWowFlagSystemSuspend = 1u << 5, kWowFlagModulatedDtim = 1u << 6;
+constexpr uint32_t kSleepDtimMax = 3u, kSleepBeaconsMax = 6u; // the access point was told 10 beacons, see Opd2515Wpa2.h
+// wanted 0: with network wake in effect the firmware hears every DTIM beacon as before, a lost ARP request would hide the tablet from the one who
+// calls it. Without it nobody is expected to call, and most beacons are skipped.
+inline uint32_t sleepDtim(uint32_t wanted, bool netWake) {
+    return wanted == 0u ? (netWake ? 0u : kSleepDtimMax) : wanted > kSleepDtimMax ? kSleepDtimMax : wanted;
+}
+inline uint32_t sleepWowFlags(uint32_t flags, uint32_t dtim) {
+    return dtim > 1u ? flags | kWowFlagSystemSuspend | kWowFlagModulatedDtim : flags;
+}
 constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
 // QCA WCN7750 WMI authentication enum, verified against a public
 // qca_cld3_wcn7750.ko cm_crypto_authmode_to_wmi_authmode disassembly and the
@@ -1840,6 +1855,21 @@ inline AwdlTxPath awdlSelectDataTxPath(uint32_t txMode, bool crossChan, bool gro
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && !group && (crossChan || queued)) return AwdlTxPath::kQueue;
     if ((txMode == 0u || txMode == kAwdlTxModeRing) && group) return AwdlTxPath::kNow;
     return awdlSelectDataTxOffchan(txMode, crossChan) ? AwdlTxPath::kNow : AwdlTxPath::kRing;
+}
+
+// Whether a MIF goes out `sinceMs` after the last one.
+//   answer:  a device was just heard on the AWDL channel, so it listens now
+//   entered: the master has just come to the AWDL channel
+//   idle:    no AWDL data for 3 s; with the two interfaces on different channels MIFs are then rare, since the firmware refuses
+//            management frames when there are many. `idleAnswers` lets answers and entries through at a lower rate then too.
+//   busy:    en0 has traffic
+inline bool awdlShouldSendMif(bool crossChan, bool idle, bool busy, bool idleAnswers, bool answer, bool entered, uint64_t sinceMs) {
+    if (crossChan && idle) {
+        if (sinceMs >= (busy ? 1000u : 500u)) return true;
+        return idleAnswers && ((answer && sinceMs >= (busy ? 500u : 250u)) || (entered && sinceMs >= (busy ? 750u : 450u)));
+    }
+    return sinceMs >= (crossChan ? 300u : 220u) || (answer && sinceMs >= (crossChan ? 250u : 120u)) ||
+           (entered && sinceMs >= (crossChan ? 250u : 80u));
 }
 
 } // namespace opd2515_wmi

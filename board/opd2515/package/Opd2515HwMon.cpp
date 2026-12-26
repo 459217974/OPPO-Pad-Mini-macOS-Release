@@ -34,6 +34,7 @@ extern "C" {
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
+#include "Opd2515FastChg.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
@@ -54,6 +55,19 @@ uint32_t opd2515_thermal_get_reported_level(void);
 bool     opd2515_low_power_active(void);
 void     opd2515_low_power_set(bool on);
 extern volatile uint32_t opd2515_dark_busy_boost;
+extern volatile uint32_t opd2515_cpu_disk;
+uint32_t opd2515_cpu_wall_get(void);
+int      opd2515_cpu_wall_set(uint32_t mode);
+void     opd2515_cpu_wall_format(char *buf, uint32_t cap);
+extern volatile uint32_t opd2515_sleep_charge_retry;
+extern volatile uint32_t opd2515_disp_cold;
+int      opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
+void     opd2515_dispcold_format(char *buf, uint32_t cap);
+extern volatile uint32_t opd2515_wifi_sleep_dtim;
+extern volatile uint32_t opd2515_deep_sleep_parts, opd2515_deep_sleep_guard, opd2515_deep_sleep_net;
+int      opd2515_deep_sleep_get(void);
+int      opd2515_deep_sleep_set(uint32_t on);
+void     opd2515_deep_format(char *buf, uint32_t cap);
 extern volatile uint32_t opd2515_poll_grid;
 extern volatile uint32_t opd2515_poll_grid_enters;
 extern volatile uint32_t opd2515_thermal_blind;
@@ -82,6 +96,8 @@ void     opd2515_agx_nm_get(char *buf, size_t cap);
 void     opd2515_agx_nm_status(char *buf, size_t cap);
 extern volatile uint32_t vt_host_encoder_props;
 extern volatile uint32_t vt_host_size_change;
+extern volatile uint32_t vt_host_lost_frame;
+extern volatile uint32_t vt_host_keep;
 void     opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -97,6 +113,9 @@ bool     opd2515_dpu_fault_keep_get(void);
 void     opd2515_dpu_fault_keep_set(bool on);
 bool     opd2515_dpu_fault_inject(uint32_t flips, bool external);
 void     opd2515_dpu_fault_format(char *buf, uint32_t cap);
+bool     opd2515_dpu_panel_mask_get(void);
+int      opd2515_dpu_panel_mask_set(bool on);
+void     opd2515_dpu_panel_mask_format(char *buf, uint32_t cap);
 uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinctFpsX10,
                                       uint32_t *outP50Us, uint32_t *outP99Us,
                                       uint32_t *outIn2p95Us, uint32_t *outScanOvl);
@@ -165,13 +184,19 @@ int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
 int      sm8845_ufs_auto_hibern8_set(uint32_t ms);
 uint32_t sm8845_ufs_auto_hibern8_get(void);
+int      sm8845_ufs_spin_set(uint32_t us);
+uint32_t sm8845_ufs_spin_get(void);
 void     opd2515_esp_notify_rw_changed(void);
+uint32_t opd2515_root_read_get(void);
+int      opd2515_root_read_set(uint32_t level);
+void     opd2515_root_read_format(char *buf, uint32_t cap);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
 
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
                                uint32_t *outReadOk, uint32_t *outReadMiss);
 
+void     opd2515_spmi_format_plug(char *out, uint32_t size);
 uint32_t opd2515_fastchg_rescue_get(void);
 void     opd2515_fastchg_rescue_set(uint32_t on);
 void     opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive,
@@ -213,13 +238,20 @@ static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidPenHold = {};
 static struct sysctl_oid       gOidPenStatus = {};
+static struct sysctl_oid       gOidPlugTemp = {};
 static struct sysctl_oid       gOidUfsAh8 = {};
+static struct sysctl_oid       gOidUfsSpin = {}, gOidRootRead = {}, gOidRootReadStatus = {};
 static struct sysctl_oid       gOidDarkBusy = {};
 static struct sysctl_oid       gOidPollGrid = {};
 static struct sysctl_oid       gOidPollGridEnters = {};
 static struct sysctl_oid       gOidBlind = {};
+static struct sysctl_oid       gOidCpuDisk = {};
+static struct sysctl_oid       gOidChargeRetry = {};
+static struct sysctl_oid       gOidCpuWall = {};
+static struct sysctl_oid       gOidCpuWallStatus = {};
 static struct sysctl_oid       gOidBlindSeen = {};
 static struct sysctl_oid       gOidChargeRescue = {};
+static struct sysctl_oid       gOidChargeSwitch[kOpdChargeSwitches] = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidRefreshHz = {};
 static struct sysctl_oid       gOidAutoRefresh = {};
@@ -230,6 +262,9 @@ static struct sysctl_oid       gOidFpsCheckStatus = {};
 static struct sysctl_oid       gOidDpuFaultKeep = {};
 static struct sysctl_oid       gOidDpuFaultInject = {};
 static struct sysctl_oid       gOidDpuFaultStatus = {};
+static struct sysctl_oid       gOidPanelMask = {}, gOidPanelMaskStatus = {};
+static struct sysctl_oid       gOidDispCold = {}, gOidDispColdTest = {}, gOidDispColdStatus = {};
+static struct sysctl_oid       gOidDeep = {}, gOidDeepParts = {}, gOidDeepGuard = {}, gOidDeepNet = {}, gOidDeepStatus = {}, gOidWifiDtim = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -260,7 +295,7 @@ static struct sysctl_oid       gOidGpuShare = {};
 static struct sysctl_oid       gOidGpuFrameFence = {};
 static struct sysctl_oid       gOidGpuShareStatus = {};
 static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {};
-static struct sysctl_oid       gOidVtEncProps = {}, gOidVtSizeChange = {};
+static struct sysctl_oid       gOidVtEncProps = {}, gOidVtSizeChange = {}, gOidVtLostFrame = {}, gOidVtKeep = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
@@ -873,6 +908,15 @@ static int sysctlMacDisplay(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlCpuWall(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_cpu_wall_get());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || opd2515_cpu_wall_set(static_cast<uint32_t>(val)) != 0) return EINVAL;
+    }
+    return err;
+}
+
 static int sysctlSleepAlarm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_sleep_alarm_get());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -903,6 +947,17 @@ static int sysctlChargeRescue(struct sysctl_oid *, void *, int, struct sysctl_re
     return err;
 }
 
+template <uint32_t Which>
+static int sysctlChargeSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_fastchg_switch_get(Which));
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_fastchg_switch_set(Which, static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
 static int sysctlUfsAh8(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(sm8845_ufs_auto_hibern8_get());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -914,12 +969,31 @@ static int sysctlUfsAh8(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return err;
 }
 
+static int sysctlUfsSpin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(sm8845_ufs_spin_get());
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || sm8845_ufs_spin_set(static_cast<uint32_t>(val)) != 0) return EINVAL;
+    }
+    return err;
+}
+
 static int sysctlFbPerf(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_fb_perf_get_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val < 0 || val > 2) return EINVAL;
         opd2515_fb_perf_set_mode(static_cast<uint32_t>(val));
+    }
+    return err;
+}
+
+static int sysctlRootRead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_root_read_get());
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        const int rc = val < 0 ? -22 : opd2515_root_read_set(static_cast<uint32_t>(val));
+        if (rc != 0) return rc == -22 ? EINVAL : EBUSY;
     }
     return err;
 }
@@ -942,6 +1016,10 @@ static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, 
     return err;
 }
 
+static int sysctlCpuWallStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 192u, opd2515_cpu_wall_format);
+}
+
 static int sysctlPenHold(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = opd2515_touch_pen_get_hold();
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -952,6 +1030,10 @@ static int sysctlPenHold(struct sysctl_oid *, void *, int, struct sysctl_req *re
 
 static int sysctlPenStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_touch_pen_format);
+}
+
+static int sysctlPlugTemp(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 512u, opd2515_spmi_format_plug);
 }
 
 static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1005,8 +1087,25 @@ static int sysctlFpsCheck(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return err;
 }
 
+static int sysctlRootReadStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_root_read_format);
+}
+
 static int sysctlFpsCheckStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fps_check_format);
+}
+
+static int sysctlPanelMask(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_dpu_panel_mask_get() ? 1 : 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    const int rc = opd2515_dpu_panel_mask_set(val != 0);
+    return rc == 0 ? 0 : rc == -1 ? ENXIO : rc == -2 ? EBUSY : EIO;
+}
+
+static int sysctlPanelMaskStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 512u, opd2515_dpu_panel_mask_format);
 }
 
 static int sysctlDpuFaultKeep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1032,6 +1131,30 @@ static int sysctlDpuFaultInject(struct sysctl_oid *, void *, int, struct sysctl_
 
 static int sysctlDpuFaultStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_fault_format);
+}
+
+static int sysctlDispColdTest(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = 0;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    const int rc = val > 0 ? opd2515_dispcold_test(static_cast<uint32_t>(val), 1000u) : -1;
+    return rc == 0 ? 0 : rc == -1 ? EINVAL : EBUSY;
+}
+
+static int sysctlDispColdStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 640u, opd2515_dispcold_format);
+}
+
+static int sysctlDeepSleep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_deep_sleep_get();
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return opd2515_deep_sleep_set(static_cast<uint32_t>(val)) == 0 ? 0 : ENOMEM;
+}
+
+static int sysctlDeepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 3072u, opd2515_deep_format);
 }
 
 static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1374,6 +1497,24 @@ static int sysctlVtSizeChange(struct sysctl_oid *, void *, int, struct sysctl_re
     return 0;
 }
 
+static int sysctlVtLostFrame(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(vt_host_lost_frame);
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    vt_host_lost_frame = static_cast<uint32_t>(val);
+    return 0;
+}
+
+static int sysctlVtKeep(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(vt_host_keep);
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    vt_host_keep = static_cast<uint32_t>(val);
+    return 0;
+}
+
 static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
@@ -1462,7 +1603,14 @@ static void registerSysctls() {
     regChild(&gOidPenHold,     "pen_hold",     kRwIntRoot, sysctlPenHold,    "I", "Short gaps in the pen signal do not end a line, lifts are 12-25 ms later (0/1)");
     regChild(&gOidPenStatus,   "pen_status",   kRoString, sysctlPenStatus,   "A", "Pen lines that ended or were bridged, by reason");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
+    regChild(&gOidUfsSpin, "ufs_spin_us", kRwIntRoot, sysctlUfsSpin, "I", "Storage requests of up to 32 KB wait awake for this many us before they sleep (0=off, 1..200; writes at most 30)");
+    regChild(&gOidRootRead, "root_read", kRwIntRoot, sysctlRootRead, "I", "System volume: 0=pieces of 256 KB, 1=up to 1 MB (needs boot argument root-read), 2=and large requests on threads of their own");
+    regChild(&gOidRootReadStatus, "root_read_status", kRoString, sysctlRootReadStatus, "A", "System volume reads: setting, requests, and blocks that failed the check");
     regChild(&gOidChargeRescue, "charge_rescue", kRwIntRoot, sysctlChargeRescue, "I", "Ordinary charging returns when the charging thread hangs for 10 s (0=only log it)");
+    regChild(&gOidChargeSwitch[kOpdChargeGuards], "charge_guards", kRwIntRoot, sysctlChargeSwitch<kOpdChargeGuards>, "I", "Charging: pumps and input are looked at after every command, stricter limits (0=off, 1=on)");
+    regChild(&gOidChargeSwitch[kOpdBadCableHold], "bad_cable_hold", kRwIntRoot, sysctlChargeSwitch<kOpdBadCableHold>, "I", "No SuperVOOC after the adapter has called the cable bad, until its power goes away (0=try again, 1=on)");
+    regChild(&gOidChargeSwitch[kOpdPlainBoost], "plain_charger_boost", kRwIntRoot, sysctlChargeSwitch<kOpdPlainBoost>, "I", "Up to 2 A from a plain 5 V wall charger, in steps; never from a computer (0=firmware's 0.5 A, 1=on)");
+    regChild(&gOidPlugTemp,    "plug_temp",    kRoString, sysctlPlugTemp,    "A", "Temperature of the USB socket's contacts, the USB board's and the battery's connector; nothing acts on it");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "Panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");
@@ -1473,16 +1621,31 @@ static void registerSysctls() {
     regChild(&gOidDpuFaultKeep, "dpu_fault_keep", kRwIntRoot, sysctlDpuFaultKeep, "I", "1: a display SMMU fault costs one picture; 0: it ends direct scan-out until restart");
     regChild(&gOidDpuFaultInject, "dpu_fault_inject", kRwIntRoot, sysctlDpuFaultInject, "I", "Test: the next 0..100 flips count a fault of the panel, -1..-100 of the external display");
     regChild(&gOidDpuFaultStatus, "dpu_fault_status", kRoString, sysctlDpuFaultStatus, "A", "Display SMMU faults and direct scan-out state");
+    regChild(&gOidPanelMask, "panel_mask", kRwIntRoot, sysctlPanelMask, "I", "1: the display controller blacks out the panel's corners and the ring around the front camera, 0: it does not");
+    regChild(&gOidPanelMaskStatus, "panel_mask_status", kRoString, sysctlPanelMaskStatus, "A", "Black corners: state, the register that spoke against them, times written");
+    regSetting(&gOidDispCold, "disp_cold", &opd2515_disp_cold, 1, "System sleep: 1=the display controller is switched off and built up again after it, 0=it keeps its power");
+    regChild(&gOidDispColdTest, "disp_cold_test", kRwIntRoot, sysctlDispColdTest, "I", "Write 1..100: so many times panel off, display off for 1 s and on, panel on; no system sleep");
+    regChild(&gOidDispColdStatus, "disp_cold_status", kRoString, sysctlDispColdStatus, "A", "The display without power: switch, counts, last step and error, last test");
+    regChild(&gOidDeep, "deep_sleep", kRwIntRoot, sysctlDeepSleep, "I", "System sleep: 1=the core rail and the crystal go off when nothing needs them, 0=they stay on");
+    regSetting(&gOidDeepParts, "deep_sleep_parts", &opd2515_deep_sleep_parts, 511, "Of a deep sleep: 1=PCIe manager 2=AOP 4=GPU 8=SN1/SN5/IP0 16=nsp2 32=display 64=mmcx (needs 32 and 128) 128=ordered wake votes 256=audio processor asleep");
+    regSetting(&gOidDeepGuard, "deep_sleep_guard", &opd2515_deep_sleep_guard, 2, "Watchdog in a deep sleep: 0=none, 1=pieces of 20 s until three have come back with CX off, then stopped while the cores are, 2=always pieces of 20 s");
+    regSetting(&gOidDeepNet, "deep_sleep_net", &opd2515_deep_sleep_net, 1, "1=deep sleep also with wake for network access in effect, 0=not then");
+    regSetting(&gOidWifiDtim, "wifi_sleep_dtim", &opd2515_wifi_sleep_dtim, 3, "asleep, Wi-Fi wakes for one DTIM beacon out of this many (1 to 3), 0=3 without network wake, else 1");
+    regChild(&gOidDeepStatus, "deep_sleep_status", kRoString, sysctlDeepStatus, "A", "The last system sleeps with deep_sleep on: why not deep, parts, times");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidThermalLevel, "thermal_level", kRoInt, sysctlThermalLevel, "I", "Thermal level told to macOS (0=nominal 1=fair 2=serious 3=critical)");
     regChild(&gOidLowPower,    "low_power",    kRwIntRoot, sysctlLowPower,   "I", "Low Power Mode clock limits in effect (0/1); written by opd-unlockd, `freq lowpower on|off` overrides it");
-    regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest clocks, 2=and off after a minute, counted from when 2 is set");
+    regSetting(&gOidBlind, "thermal_blind", &opd2515_thermal_blind, 2, "No die temperature: 0=only report, 1=lowest CPU and GPU clocks, 2=and off after a minute, counted from when 2 is set");
     regChild(&gOidBlindSeen, "thermal_blind_seen", kRoInt, sysctlSetting, "I", "Times the die had no temperature, since boot",
              const_cast<uint32_t *>(&opd2515_thermal_blind_seen));
     regSetting(&gOidPollGrid, "poll_grid", &opd2515_poll_grid, 2, "Pollers wake together: 0=off, 1=while the picture is still, 2=and with the screen off");
     regChild(&gOidPollGridEnters, "poll_grid_enters", kRoInt, sysctlSetting, "I", "Times the pollers went to the common grid",
              const_cast<uint32_t *>(&opd2515_poll_grid_enters));
     regSetting(&gOidDarkBusy, "dark_busy_boost", &opd2515_dark_busy_boost, 1, "Up to 2.0/2.5 GHz for lasting work with the screen off (0/1)");
+    regChild(&gOidCpuWall, "cpu_wall", kRwIntRoot, sysctlCpuWall, "I", "Hardware thermal limit of the CPU: 0=leave it alone, 1=ask for it once, 2=set 95 C as Android does and read it back");
+    regChild(&gOidCpuWallStatus, "cpu_wall_status", kRoString, sysctlCpuWallStatus, "A", "The last answers about the CPU's hardware thermal limit");
+    regSetting(&gOidChargeRetry, "sleep_charge_retry", &opd2515_sleep_charge_retry, 2, "Charging session that does not end before a sleep: 0=sleep on, 1=screen-off wake after a minute to try again, 2=test, every sleep");
+    regSetting(&gOidCpuDisk, "cpu_disk", &opd2515_cpu_disk, 1, "While the storage works: CPU at 1.7 GHz or more, and only light idle with the screen on (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
@@ -1507,7 +1670,7 @@ static void registerSysctls() {
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
     regChild(&gOidGpuRecover,  "gpu_recover",  kRwIntRoot, sysctlGpuRecover, "I", "Restart a hung GPU so that the other applications go on (0=off, 1=on)");
-    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU");
+    regChild(&gOidGpuInject,   "gpu_recover_inject", kRwIntRoot, sysctlGpuInject, "I", "Test: 0=end a test hang, hang in 1=the driver 2=an application 3=the window server, 4=restart an idle GPU, 5=switch it off as lost: the tablet restarts");
     regChild(&gOidGpuLazy,     "gpu_lazy_mb",  kRwIntRoot, sysctlGpuLazy, "I", "GPU buffers of this many MiB or more get their pages at first use (0=off)");
     regChild(&gOidGpuShare,    "gpu_share",    kRwIntRoot, sysctlGpuShare, "I", "Unfinished GPU jobs a program may have while the window server draws (0=any, 1..7, 8=by their length)");
     regChild(&gOidGpuFrameFence, "gpu_frame_fence", kRwIntRoot, sysctlGpuFrameFence, "I", "1: a frame waits only for the GPU jobs queued when it was handed over");
@@ -1516,6 +1679,8 @@ static void registerSysctls() {
     regChild(&gOidNmStatus,    "nm_status",    kRoString, sysctlNmStatus, "A", "NativeMetal list in effect and the fallback's strikes");
     regChild(&gOidVtEncProps,  "vt_enc_props", kRwIntRoot, sysctlVtEncProps, "I", "Video encoder: 1=start at the first frame, with the app's settings, 2=and tell changes while encoding (0=off)");
     regChild(&gOidVtSizeChange,"vt_size_change", kRwIntRoot, sysctlVtSizeChange, "I", "Video decoder: follow a stream that changes its size inside it (0=off)");
+    regChild(&gOidVtLostFrame, "vt_lost_frame", kRwIntRoot, sysctlVtLostFrame, "I", "Video decoder: 1=a frame that did not get to the device ends what later frames may refer to (0=off)");
+    regChild(&gOidVtKeep,      "vt_keep", kRwIntRoot, sysctlVtKeep, "I", "Video decoder: 1=the player's picture buffers stay wired and mapped between pictures, while memory is not short (0=off)");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }

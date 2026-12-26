@@ -4,7 +4,7 @@
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 """Build OPD2515 Stage 3 core drivers against the arm64e ABI of macOS 27.3 (26C5035r) or 27.3.1 (26C91):
   1. GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe)
-  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential)
+  2. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe + Opd2515AccountCredential + Opd2515KeyStoreGrace)
   3. SoftwareAES (NativeAES + SoftwareAesProbe)
   4. VerifiedRoot + RootPolicies + RootWindows + RamBlock + RO UFS 4.0 Block Storage
      (pinned IOStorageFamily with TARGET_OS_OSX=1)
@@ -983,9 +983,11 @@ nld_patches = [
         '        }\n'
         '        if(!dpout && us>native_legacy_direct[4])native_legacy_direct[4]=us;',
     ),
-    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer)
-    # so macOS WindowServer/QuartzCore performs 100% GPU rotation (0/90/180/270) & HiDPI scaling (2.5x/2.625x)
-    # into a 1:1 1680x2520 scanout surface for DPU13 120Hz zero-copy direct flips, plus reason=3 diag capture.
+    # Phase R0: Truthful IOMFB capability properties: no HW scaler, no HW rotation/flip, single full-frame layer.
+    # Built-in RGBLayer_MaxScale=2 is the exception: SkyLight only offers modes drawn smaller than the panel (2.5x, 2.625x)
+    # when it is above 1. The text fixup of AppleDisplay::update_display_limits in board.toml keeps QuartzCore from taking
+    # it for a hardware scaler, so the GPU enlarges those modes to a 1:1 1680x2520 scanout surface. Also captures diagnostics
+    # of rejected surfaces (reason=3).
     (
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);',
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);\n'
@@ -1014,8 +1016,10 @@ nld_patches = [
         '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);',
-        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) ||\n'
-        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;\n'
+        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) ||\n'
+        '               !putNumber(scaling,"RGBLayer_MaxScale",opd2515_disp::rgbLayerMaxScale(dpout)) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",1) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MaxScale",1))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
         '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&\n'
@@ -2311,7 +2315,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 
 # 3. AppleKeyStoreState (NativeKeyStoreEvents + KeyStoreProbe)
 keystore_probe = KITS / 'KeyStoreProbe.cpp'
-compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o')
+compile_cpp(keystore_probe, OUT / 'KeyStoreProbe.o', ('-I', str(KITS)))
 # Build a private copy of AppleKeyStoreState 309cf58, as for NativeLegacyDisplay.
 # Drop this backport once the OPD2515 pin includes UniXNU/AppleKeyStoreState#4.
 keyevents_original = ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
@@ -2322,11 +2326,19 @@ require(state_cases.count(state_check) == 1 and keyevents_text.count(state_check
         'AppleKeyStoreState query changed: recheck the OPD2515 system keychain backport')
 state_labels = '        case kSelDeviceState:\n        case kSelExtendedDeviceState: {'
 require(keyevents_text.count(state_labels) == 1 and keyevents_text.count('case kSelDeviceState:') == 1
-        and keyevents_text.count('case kSelExtendedDeviceState:') == 1 and 'case 31:' not in keyevents_text,
-        'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 31 backport')
+        and keyevents_text.count('case kSelExtendedDeviceState:') == 1
+        and not re.search(r'case 3[01]:|= 3[01][,;]', keyevents_text),
+        'AppleKeyStoreState dispatch changed: recheck the OPD2515 selector 30 and 31 backport')
 config_case = """        case 31: // aks_get_configuration
             rc = opd2515_aks::getConfiguration(*args, {
-                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError});
+                kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError}, opd2515_grace_seconds());
+            break;
+        case opd2515_grace::kSelSetConfiguration: // aks_set_configuration
+        case opd2515_grace::kSelGraceTake: case opd2515_grace::kSelGraceAnswer: case opd2515_grace::kSelGraceRestore:
+        case opd2515_grace::kSelGraceTakeAny:
+        case opd2515_grace::kSelLock: case opd2515_grace::kSelLockNow: // aks_lock_device
+        case opd2515_grace::kSelUnlock: case opd2515_grace::kSelUnlockBag: // aks_unlock_device, aks_unlock_bag
+            rc = opd2515_grace_external_method(selector, args);
             break;
 """
 # The account credential selectors go to Opd2515AccountCredential (aks-fv, off by default).
@@ -2338,11 +2350,26 @@ fv_case = '        ' + ' '.join(f'case {n}:' for n in fv_selectors) + """
             rc = opd2515_fv_external_method(selector, args);
             break;
 """
+# 8, 9, 12 and 32 go to Opd2515KeyStoreGrace, and 7, 17 and 35 ask it whether the session is locked.
+lock_backports = (
+    ('case 5: case 9: case 12: case 13:', 'case 5: case 13:'),
+    ('args->scalarOutput[0] = kUnlockedSinceBoot;',
+     'args->scalarOutput[0] = kUnlockedSinceBoot | (opd2515_lock_reported(args) ? 1 : 0);'),
+    ('native_aks_encode_state(der, sizeof der, native_aks_lock_state())',
+     'native_aks_encode_state(der, sizeof der, opd2515_lock_reported(args) ? 1 : native_aks_lock_state())'),
+    ('{"ss", kStateFlags}', '{"ss", kStateFlags | (lockState == 1 ? 1u : 0u)}'),
+)
+require(all(keyevents_text.count(old) == 1 for old, _ in lock_backports)
+        and not re.search(r'case (8|32):', keyevents_text),
+        'AppleKeyStoreState dispatch changed: recheck the OPD2515 lock state backport')
+for old, new in lock_backports:
+    keyevents_text = keyevents_text.replace(old, new)
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + fv_case + state_labels)
 write_if_changed(keyevents_src, '#include "Opd2515KeyStoreState.h"\n#include "Opd2515KeyStoreConfig.h"\n'
-                 '#include "Opd2515AccountCredential.h"\n' + keyevents_text)
+                 '#include "Opd2515AccountCredential.h"\n#include "Opd2515KeyStoreGrace.h"\n'
+                 '#include "Opd2515KeyStoreGraceService.h"\n' + keyevents_text)
 compile_cpp(keyevents_src, BOARD_OUT / 'NativeKeyStoreEvents.o', ('-I', str(KITS)))
 keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -2543,6 +2570,7 @@ crash_dump_src = KITS / 'Opd2515CrashDump.cpp'
 dpu_probe_src = KITS / 'Opd2515DpuProbe.cpp'
 hw_survey_src = KITS / 'Opd2515HwSurvey.cpp'
 account_credential_src = KITS / 'Opd2515AccountCredential.cpp'
+keystore_grace_src = KITS / 'Opd2515KeyStoreGrace.cpp'
 buttons_src = KITS / 'Opd2515Buttons.cpp'
 rtc_src = KITS / 'Opd2515Rtc.cpp'
 fastchg_src = KITS / 'Opd2515FastChg.cpp'
@@ -2550,6 +2578,8 @@ penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
+disp_cold_src = KITS / 'Opd2515DispCold.cpp'
+deep_sleep_src = KITS / 'Opd2515DeepSleep.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
@@ -2573,6 +2603,8 @@ board_tasks = [
     (compile_cpp, hw_survey_src, BOARD_OUT / 'Opd2515HwSurvey.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, account_credential_src, BOARD_OUT / 'Opd2515AccountCredential.o',
      ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, keystore_grace_src, BOARD_OUT / 'Opd2515KeyStoreGrace.o',
+     ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, buttons_src, BOARD_OUT / 'Opd2515Buttons.o', ('-mgeneral-regs-only',), True),
     (compile_cpp, rtc_src, BOARD_OUT / 'Opd2515Rtc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, fastchg_src, BOARD_OUT / 'Opd2515FastChg.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2580,6 +2612,8 @@ board_tasks = [
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, dp_src, BOARD_OUT / 'Opd2515Dp.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, deep_sleep_src, BOARD_OUT / 'Opd2515DeepSleep.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3367,6 +3401,7 @@ objects = [
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
     BOARD_OUT / 'Opd2515AccountCredential.o',
+    BOARD_OUT / 'Opd2515KeyStoreGrace.o',
     BOARD_OUT / 'Opd2515Buttons.o',
     BOARD_OUT / 'Opd2515Rtc.o',
     BOARD_OUT / 'Opd2515FastChg.o',
@@ -3374,6 +3409,8 @@ objects = [
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Dp.o',
     BOARD_OUT / 'Opd2515Lpm.o',
+    BOARD_OUT / 'Opd2515DispCold.o',
+    BOARD_OUT / 'Opd2515DeepSleep.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
@@ -3490,12 +3527,24 @@ sources = [
     KITS / 'Opd2515AcmCredential.h',
     KITS / 'Opd2515FvCredential.h',
     KITS / 'Opd2515SecureCrypto.h',
+    keystore_grace_src,
+    KITS / 'Opd2515KeyStoreGrace.h',
+    KITS / 'Opd2515KeyStoreGraceProto.h',
+    KITS / 'Opd2515KeyStoreGraceService.h',
+    KITS / 'Opd2515KeyStoreLock.h',
+    KITS / 'Opd2515KeyStoreCalls.h',
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
     KITS / 'Opd2515BatteryPack.h',
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515DpuFault.h',
+    KITS / 'Opd2515DispGate.h',
+    KITS / 'Opd2515DispColdProto.h',
+    disp_cold_src,
+    KITS / 'Opd2515DeepSleepProto.h',
+    KITS / 'Opd2515SleepGuard.h',
+    deep_sleep_src,
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
     *qcom_srcs,

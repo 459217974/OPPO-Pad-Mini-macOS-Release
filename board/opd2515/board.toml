@@ -103,11 +103,17 @@ timeout = 3
 #    replace `orr w3, w22, w8, lsl #12` with `mov w3, w22` so CADeviceIsVirtualized=1 does not set
 #    copy_surface flag bit 12 (0x1000), which otherwise forces HW-only M2Scaler (absent) and disables
 #    MetalContext::copy_surface GPU fallback, causing Display Mirroring to freeze.
-# 3. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
+# 3. QuartzCore AppleDisplay::update_display_limits (26C5035r dyld_shared_cache_arm64e.03 +0x5af8268):
+#    `strb w8, [x27, #0x10]` -> `strb wzr, [x27, #0x10]`. The byte says that the display hardware can scale layers and is
+#    derived from IOMFBScalingLimits, where the panel's RGBLayer_MaxScale=2 only allows the 2.5x and 2.625x modes.
+#    Kept at 0, IOMFBDisplay::use_assembly_surface makes the GPU enlarge a scaled frame to 1680x2520, and layer
+#    detaching and mirroring never hand the driver a scaled rectangle. At 2x the byte is not used for the frame.
+# 4. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
 #    so Mac App Store recognizes installed apps across separate System/Data APFS containers.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "dyld_shared_cache_arm64e.03,5af8268,68430039,7f430039",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
   # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):
   # Suppress part=9 (Dynamic Island) on Eraserhead_1986 so only the 4 continuous rounded corners
@@ -369,6 +375,11 @@ opd2515-efi-map = "0000000000000000000000000000000000000000000000000000000000000
 # No Apple PMGR / SEP on SM8845P; required so AMFI does not panic waiting for PMGR.
 vmm-present = 1
 "sleep-disabled" = 1
+# The storage has no effaceable area. Without this property APFS looks for one to get the wrapping key of the container
+# keybag, and writing the first login record of an account fails with ENXIO (apfs_keybag_create, err = 6). With it the
+# key is made from the container and volume UUIDs, so the keybag gives no secrecy. Keep it once a record was written:
+# without it APFS cannot read the keybag, and the account credentials (docs/ACCOUNT_CREDENTIALS.md) stop working.
+"no-effaceable-storage" = 1
 # Size of the kernel's file table; without this it is CONFIG_VNODES (1024) and the desktop runs out of vnodes.
 # When the table is full, opening a file throws out another one with its cached pages. Songyt1110 measured on an
 # OPD2515 that reading 60000 small files again takes 1.3 s with 131072 and 2.3-2.7 s with 32768. A full table takes an
@@ -393,6 +404,7 @@ title = "OPPO Pad Mini (OPD2515) - macOS 27.3.1 XNU"
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5e8a68c,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5ea73b0,c332082a,e303162a",
+  "dyld_shared_cache_arm64e.03,5ba0b40,68430039,7f430039",
   "appstoreagent,6d7388,412a009021801f91,c12a009021003591",
   "dyld_shared_cache_arm64e.03,7069390,3f270071,3f230071",
   "dyld_shared_cache_arm64e.03,70698b8,400900b4,4a000014",

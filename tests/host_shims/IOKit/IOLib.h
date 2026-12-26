@@ -3,6 +3,9 @@
 #ifndef OPD_HOST_IOLIB_H
 #define OPD_HOST_IOLIB_H
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <IOKit/IOLocks.h>
+#define IOMallocType(T) static_cast<T *>(calloc(1u, sizeof(T)))
+#define IOFreeType(p, T) free(p)
 #endif

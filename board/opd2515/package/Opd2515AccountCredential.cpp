@@ -129,6 +129,24 @@ IOReturn authorize(const FvReply &reply) {
     return rc;
 }
 
+IOReturn readAcmData(IOService *acm, const OSSymbol *function, const uint8_t *handle, uint32_t type, uint8_t *data,
+                     size_t capacity, size_t *length) {
+    uint8_t packet[kAcmGetDataPacket];
+    acmGetDataPacket(handle, type, packet);
+    IOMemoryDescriptor *in = IOMemoryDescriptor::withAddress(packet, sizeof(packet), kIODirectionOut);
+    IOMemoryDescriptor *out = IOMemoryDescriptor::withAddress(data, capacity, kIODirectionIn);
+    AcmCommandContext context = {};
+    context.session = kAcmKernelSession;
+    context.command = kAcmGetData;
+    uint32_t size = static_cast<uint32_t>(capacity);
+    const IOReturn rc = in && out ? acm->callPlatformFunction(function, true, in, out, &size, &context)
+                                  : kIOReturnNoMemory;
+    OSSafeReleaseNULL(in);
+    OSSafeReleaseNULL(out);
+    *length = rc == kIOReturnSuccess && size <= capacity ? size : 0;
+    return rc;
+}
+
 // ---- AppleKeyStore user client ----
 
 IOReturn writeReply(IOExternalMethodArguments *args, const void *data, size_t n) {
@@ -153,27 +171,17 @@ struct FvWork {
     FvReply reply;
 };
 
-// Number of scalars; the last two are the address and length of the request, except for 78 and 85.
-uint32_t fvScalarCount(uint32_t selector) {
-    switch (selector) {
-    case kFvNewToken: case kFvRewrapVerifier: return 2;
-    case kFvVerify: case kFvNewVerifier: return 3;
-    case kFvProtection: return 4;
-    case kFvBlobSize: return 1;
-    default: return 0;
-    }
-}
-
 IOReturn fvCall(uint32_t selector, IOExternalMethodArguments *args, FvWork &work) {
     const uint32_t scalars = fvScalarCount(selector);
     if (args->scalarInputCount != scalars || (scalars && !args->scalarInput)) return kIOReturnBadArgument;
     size_t n;
-    if (selector == kFvBlobSize || selector == kFvBlobState) {
+    if (!fvRequestByAddress(selector)) {
         n = args->structureInputSize;
         if ((n && !args->structureInput) || n > sizeof(work.request)) return kIOReturnBadArgument;
         if (n) memcpy(work.request, args->structureInput, n);
     } else {
-        const uint64_t address = args->scalarInput[scalars - 2], length = args->scalarInput[scalars - 1];
+        const uint32_t at = fvAddressScalar(selector);
+        const uint64_t address = args->scalarInput[at], length = args->scalarInput[at + 1];
         if (!address || !length || length > sizeof(work.request)) return kIOReturnBadArgument;
         n = static_cast<size_t>(length);
         if (copyin(static_cast<user_addr_t>(address), work.request, n)) return kIOReturnVMError;
@@ -209,6 +217,30 @@ extern "C" void opd2515_fv_publish(void) {
     gOid.oid_descr = "OPD2515 account credentials are available";
     gOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gOid);
+}
+
+extern "C" IOReturn opd2515_acm_copy_password(const uint8_t handle[16], uint8_t *out, size_t capacity, size_t *length) {
+    *length = 0;
+    if (bootArgument("acm_fastsim") != 1) return kIOReturnNotReady;  // ACM would wait for a Secure Enclave
+    if (capacity < kAcmMaxPassword) return kIOReturnNoSpace;
+    IOService *acm = copyCredentialManager();
+    const OSSymbol *function = OSSymbol::withCString("performCommandV3");
+    IOReturn rc = kIOReturnNotReady;
+    if (acm && function) {
+        constexpr uint32_t types[] = {kAcmSecurePassword, kAcmPassword};
+        for (const uint32_t type : types) {
+            rc = readAcmData(acm, function, handle, type, out, capacity, length);
+            if (*length) break;
+        }
+        // An unknown context and one without a password are the same to the caller: there is no password to check.
+        if (!*length) {
+            IOLog("OPD2515-GRACE: no password in the ACM context, rc=0x%x\n", rc);
+            rc = kIOReturnNotPermitted;
+        }
+    }
+    OSSafeReleaseNULL(function);
+    OSSafeReleaseNULL(acm);
+    return rc;
 }
 
 extern "C" IOReturn opd2515_fv_external_method(uint32_t selector, IOExternalMethodArguments *args) {

@@ -299,6 +299,9 @@ static void testCeHtcWmiWire() {
         assert(buildWmiGtkOffloadCmd(gtk, 0u, false, keys, replay) == 0x34u);
         assert(opd2515_wmi::rdLe32(gtk + 8u) == 0x02000000u && gtk[0x1du] == 0u);
     }
+    assert(sleepDtim(0u, true) == 0u && sleepDtim(0u, false) == 3u);
+    for (bool net : {false, true}) assert(sleepDtim(1u, net) == 1u && sleepDtim(2u, net) == 2u && sleepDtim(9u, net) == 3u);
+    assert(sleepWowFlags(0u, 0u) == 0u && sleepWowFlags(4u, 1u) == 4u && sleepWowFlags(4u, 2u) == 0x64u);
     assert(buildWmiWowEnableCmd(buf, 0u, 0u) == 0x10u);
     assert(opd2515_wmi::rdLe32(buf + 0x00u) == 0x0077000cu && opd2515_wmi::rdLe32(buf + 0x04u) == 1u);
     assert(opd2515_wmi::rdLe32(buf + 0x08u) == 0u && opd2515_wmi::rdLe32(buf + 0x0cu) == 0u);
@@ -1820,6 +1823,33 @@ static void testWifiDiagAndVrmAgg() {
             const bool cross = (k & 1u) != 0u, group = (k & 2u) != 0u, waiting = (k & 4u) != 0u;
             assert(awdlSelectDataTxPath(kAwdlTxModeRing, cross, group, waiting) == awdlSelectDataTxPath(0u, cross, group, waiting));
         }
+    }
+    // When a MIF goes out
+    {
+        struct { bool cross, idle, busy, answers, answer, entered; uint32_t firstMs; } const kCase[] = {
+            // Idle on another channel than en0: only the slow rate, unless `idlemif` is on.
+            { true, true, false, false, true, true, 500u }, { true, true, true, false, true, true, 1000u },
+            { true, true, false, true, true, false, 250u }, { true, true, false, true, false, true, 450u },
+            { true, true, false, true, false, false, 500u },
+            { true, true, true, true, true, false, 500u }, { true, true, true, true, false, true, 750u },
+            { true, true, true, true, false, false, 1000u },
+            // During a transfer, and on a shared channel; `idlemif` changes nothing.
+            { true, false, true, false, true, false, 250u }, { true, false, true, false, false, true, 250u },
+            { true, false, true, true, false, false, 300u },
+            { false, true, false, false, false, true, 80u }, { false, true, true, true, true, false, 120u },
+            { false, false, false, false, false, false, 220u },
+        };
+        for (const auto &c : kCase) {
+            for (uint32_t ms = 0u; ms <= 1100u; ++ms) {
+                assert(awdlShouldSendMif(c.cross, c.idle, c.busy, c.answers, c.answer, c.entered, ms) == (ms >= c.firstMs));
+            }
+        }
+    }
+    // WMI_VDEV_PARAM_DISABLE_CABQ for the AWDL interface
+    {
+        uint8_t cmd[16] = {};
+        assert(buildWmiVdevSetParamCmd(cmd, 1u, kVdevParamDisableCabq, 1u) == 16u);
+        assert(rdLe32(cmd + 4u) == 1u && rdLe32(cmd + 8u) == 0x86u && rdLe32(cmd + 12u) == 1u);
     }
     // WMI_RESMGR: the firmware's report of the shares of the channel time
     {

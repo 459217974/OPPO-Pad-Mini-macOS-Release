@@ -7,8 +7,12 @@
 #include <thread>
 #include <vector>
 
+#include "../board/opd2515/package/qcom_iris/kernel/VtKeep.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtLost.h"
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtEncode.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtPieces.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtReplies.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtTransport.h"
@@ -191,6 +195,306 @@ static void testUcRegionAndQueueWrap() {
     assert(gotWrap == static_cast<int>(verLen));
     assert(memcmp(pkt, rx, verLen) == 0);
     assert(qt->q[1].read_idx == 6u);
+}
+
+// --- Surfaces kept ready (VtKeep.h) ---
+// The guest here has memory at addresses, which it can change; what was made ready is wired until it is released, once. The device
+// writes into what a slot holds: that must be the memory the address leads to, and still wired.
+struct GuestMemory {
+    static constexpr unsigned Places = 64;
+    unsigned at[Places];       // the memory at each address
+    int wired[4096];           // how often each memory is
+    unsigned releases;
+};
+static GuestMemory gGuest;
+struct ReadyMemory {
+    unsigned place, memory;
+    vtwire::KeepDiffers differs() const {
+        return gGuest.at[place] == memory ? vtwire::KeepDiffers::None : vtwire::KeepDiffers::Object;
+    }
+    void release() { assert(gGuest.wired[memory] > 0); --gGuest.wired[memory]; ++gGuest.releases; }
+};
+using Keeper = vtwire::SurfaceKeeper<ReadyMemory>;
+struct KeepSession {
+    Keeper kept;
+    vtwire::KeepCounts counts = {};
+    static uint64_t address(unsigned place) { return 0x100000000ull + uint64_t(place) * 0x2000000; }
+    static ReadyMemory ready(unsigned place) { ++gGuest.wired[gGuest.at[place]]; return {place, gGuest.at[place]}; }
+    // A slot takes the surface (its ID is its address's number here): the table's place, or below 0 when it does without.
+    int slot(unsigned place, uint64_t length) {
+        int at = kept.take(counts, place + 1, address(place), length);
+        if (at == Keeper::Absent) {
+            ReadyMemory m = ready(place);
+            at = kept.put(counts, place + 1, address(place), length, m);
+            if (at < 0) m.release();
+        }
+        if (at >= 0) assert(kept.at(at).memory == gGuest.at[place] && gGuest.wired[gGuest.at[place]] > 0);
+        return at;
+    }
+};
+static void newGuest() {
+    gGuest = {};
+    for (unsigned i = 0; i < GuestMemory::Places; ++i) gGuest.at[i] = i + 1;
+}
+static int wiredNow() {
+    int n = 0;
+    for (const int w : gGuest.wired) { assert(w >= 0 && w <= 1); n += w; }
+    return n;
+}
+
+static void testKeptSurfaces() {
+    constexpr uint64_t MB = 1 << 20, small = 3 * MB;
+    // Six slots and a pool of ten surfaces going round: made ready once each, 1000 pictures.
+    {
+        newGuest();
+        KeepSession s;
+        int slots[6];
+        unsigned next = 0;
+        for (int &slot : slots) slot = s.slot(next++ % 10, small);
+        for (unsigned picture = 0; picture < 1000; ++picture) {
+            s.kept.idle(s.counts, slots[picture % 6]);
+            slots[picture % 6] = s.slot(next++ % 10, small);
+            assert(slots[picture % 6] >= 0);
+        }
+        assert(s.counts.misses == 10 && s.counts.hits == 996 && !gGuest.releases && wiredNow() == 10);
+        assert(!s.counts.changed && !s.counts.evicted && !s.counts.expired);
+        assert(s.kept.idleBytes() == 4 * small && s.counts.idleBytes == 4 * small);
+        // The end of the session: every one let go, the slots' too, each once.
+        s.kept.releaseAll(s.counts);
+        assert(gGuest.releases == 10 && !wiredNow() && !s.kept.idleBytes() && !s.counts.idleBytes);
+        s.kept.releaseAll(s.counts);
+        assert(gGuest.releases == 10);
+    }
+    // Other memory at the same address under the same ID; another address or length under the same ID.
+    {
+        newGuest();
+        KeepSession s;
+        s.kept.idle(s.counts, s.slot(5, small));
+        gGuest.at[5] = 1000;
+        int at = s.slot(5, small);
+        assert(at >= 0 && s.kept.at(at).memory == 1000 && s.counts.changed == 1 && !s.counts.hits && s.counts.misses == 2);
+        assert(!gGuest.wired[6] && gGuest.wired[1000] == 1);
+        s.kept.idle(s.counts, at);
+        assert(s.slot(5, 2 * small) >= 0 && s.counts.changed == 2 && gGuest.releases == 2);
+        s.kept.idle(s.counts, s.slot(7, small));
+        assert(s.kept.take(s.counts, 8, KeepSession::address(9), small) == Keeper::Absent && s.counts.changed == 3 && !gGuest.wired[8]);
+        assert(!s.counts.hits);
+        assert(s.counts.differs[unsigned(vtwire::KeepDiffers::Object)] == 1 && s.counts.differs[unsigned(vtwire::KeepDiffers::Address)] == 2);
+        s.kept.releaseAll(s.counts);
+        assert(!wiredNow());
+    }
+    // One a slot holds: not a second time, whatever the guest says, and never let go.
+    {
+        newGuest();
+        KeepSession s;
+        const int held = s.slot(3, small);
+        assert(s.slot(3, small) == Keeper::InUse && s.kept.put(s.counts, 4, 0, small, {3, 4}) == Keeper::Absent);
+        gGuest.at[3] = 1001;
+        assert(s.slot(3, small) == Keeper::InUse && !gGuest.releases && gGuest.wired[4] == 1 && s.kept.at(held).memory == 4);
+        s.kept.releaseIdle(s.counts);
+        assert(!gGuest.releases);
+        s.kept.idle(s.counts, held);
+        assert(s.slot(3, small) >= 0 && gGuest.releases == 1 && s.counts.changed == 1);   // and then the change shows
+        // Every place a slot's: there is none for another, and none is taken from a slot.
+        for (unsigned i = 10; i < 10 + vtwire::KeptSurfaces - 1; ++i) assert(s.slot(i, small) >= 0);
+        const unsigned released = gGuest.releases;
+        assert(s.slot(40, small) == Keeper::Absent && gGuest.releases == released + 1 && !gGuest.wired[41]);   // the one offered
+        assert(wiredNow() == int(vtwire::KeptSurfaces) && !s.counts.evicted);
+        s.kept.releaseAll(s.counts);
+        assert(!wiredNow());
+    }
+    // The table full of idle ones: the one longest away goes for a new one.
+    {
+        newGuest();
+        KeepSession s;
+        for (unsigned i = 0; i < vtwire::KeptSurfaces; ++i) s.kept.idle(s.counts, s.slot(i, small));
+        s.kept.idle(s.counts, s.slot(0, small));   // place 1 is the oldest now
+        s.kept.idle(s.counts, s.slot(50, small));
+        assert(s.counts.evicted == 1 && gGuest.wired[1] == 1 && !gGuest.wired[2] && gGuest.wired[3] == 1 && gGuest.wired[51] == 1);
+        s.kept.releaseAll(s.counts);
+    }
+    // The bytes: idle 8K pictures in 10 bits (99532800 bytes), four at most; what the slots hold does not count.
+    {
+        newGuest();
+        KeepSession s;
+        constexpr uint64_t large = 7680ull * 2 * 4320 * 3 / 2;   // P010: two bytes a sample, half as many of colour again
+        assert(large == 99532800 && 4 * large <= 384 * MB && 5 * large > 384 * MB);
+        int slots[10];
+        for (unsigned i = 0; i < 10; ++i) assert((slots[i] = s.slot(i, large)) >= 0);
+        for (unsigned i = 0; i < 10; ++i) {
+            s.kept.idle(s.counts, slots[i]);
+            assert(s.kept.idleBytes() <= 384 * MB && wiredNow() == int(i < 4 ? 10 : 13 - i));
+        }
+        for (unsigned i = 0; i < 10; ++i) assert(gGuest.wired[i + 1] == (i >= 6));
+        // Another session's count towards the 512 MiB of all: with 200 MiB idle elsewhere three of these are too many.
+        s.counts.idleBytes = s.counts.idleBytes + 200 * MB;
+        s.kept.idle(s.counts, s.slot(9, large));
+        assert(wiredNow() == 3 && s.kept.idleBytes() == 3 * large);
+        assert(s.counts.idleBytes == 3 * large + 200 * MB);
+        s.kept.releaseAll(s.counts);
+        assert(s.counts.idleBytes == 200 * MB);
+    }
+    // A queue taken down: parked, nothing let go while the device may still write, however much it is.
+    {
+        newGuest();
+        KeepSession s;
+        int slots[8];
+        for (unsigned i = 0; i < 8; ++i) slots[i] = s.slot(i, 100 * MB);
+        for (const int slot : slots) s.kept.park(s.counts, slot);
+        assert(!gGuest.releases && s.kept.idleBytes() == 800 * MB);
+        s.kept.park(s.counts, slots[0]);   // twice is once
+        s.kept.park(s.counts, -1);
+        assert(s.kept.idleBytes() == 800 * MB);
+        s.kept.releaseIdle(s.counts);
+        assert(gGuest.releases == 8 && !wiredNow() && !s.counts.idleBytes);
+    }
+    // One the pool gives no more is let go after a while; the ones that go round stay.
+    {
+        newGuest();
+        KeepSession s;
+        s.kept.idle(s.counts, s.slot(20, small));
+        for (unsigned i = 0; i < 200; ++i) s.kept.idle(s.counts, s.slot(i % 12, small));
+        assert(s.counts.expired == 1 && gGuest.releases == 1 && !gGuest.wired[21] && wiredNow() == 12 && s.counts.misses == 13);
+        s.kept.releaseAll(s.counts);
+    }
+}
+
+// A guest's map and the pages behind it, as XNU has them: entries showing a part of a VM object each; an object's pages, each at a
+// physical address of its own. A write through an entry still copy-on-write gives the entry a new object, with a copy.
+struct MapModel {
+    static constexpr uint64_t PageBytes = 16384;
+    struct Entry { uint64_t start, end, offset; unsigned object; bool copyOnWrite; };
+    std::vector<Entry> entries;
+    unsigned objects = 100;
+    bool unwirable = false;
+    static uint32_t hash(unsigned object) { return object % 1000; }   // two objects can have the same
+    static uint64_t page(unsigned object, uint64_t offset) { return (uint64_t(object) << 32 | (offset & ~(PageBytes - 1))) + (offset & (PageBytes - 1)); }
+    Entry *find(uint64_t at) {
+        for (Entry &e : entries) if (at >= e.start && at < e.end) return &e;
+        return nullptr;
+    }
+    // vm_map_region_recurse_64: the entry there, else the next.
+    bool region(uint64_t at, vtwire::MapRegion &r) const {
+        for (const Entry &e : entries) if (at < e.end) { r = {e.start, e.end, e.offset, hash(e.object)}; return true; }
+        return false;
+    }
+    uint64_t write(uint64_t at) {
+        Entry *e = find(at);
+        if (!e || unwirable) return 0;
+        if (e->copyOnWrite) { e->object = objects++; e->copyOnWrite = false; }
+        return page(e->object, e->offset + (at - e->start));
+    }
+};
+struct ModelSurface {
+    MapModel *guest;
+    uint64_t address, length;
+    vtwire::MapRegion was;
+    std::vector<uint64_t> pages;   // the wired ones, by 4096 bytes
+    unsigned object;
+    static ModelSurface wire(MapModel &guest, uint64_t address, uint64_t length) {
+        ModelSurface s = {&guest, address, length, {}, {}, 0};
+        for (uint64_t at = 0; at < length; at += 4096) s.pages.push_back(guest.write(address + at));
+        assert(guest.region(address, s.was));
+        s.object = guest.find(address)->object;
+        return s;
+    }
+    vtwire::KeepDiffers differs() const {
+        return vtwire::compareMemory(address, length, was, [this](uint64_t at, vtwire::MapRegion &r) { return guest->region(at, r); },
+                                     [this](uint64_t at) { return guest->write(at); }, [this](uint64_t offset) { return pages[offset / 4096]; });
+    }
+    // What the device writes to is what the guest reads there.
+    bool visible() const {
+        for (uint64_t at = 0; at < length; at += 4096) {
+            const MapModel::Entry *e = guest->find(address + at);
+            if (!e || MapModel::page(e->object, e->offset + (address + at - e->start)) != pages[at / 4096]) return false;
+        }
+        return true;
+    }
+    // XNU's own rule for the same memory entry (osfmk/vm/vm_memory_entry.c, mach_make_memory_entry_share, MAP_MEM_NAMED_REUSE):
+    // the object, the offset and the size equal, and the first entry's offset 0.
+    bool xnuReuses() const {
+        const MapModel::Entry *e = guest->find(address);
+        return e && e->object == object && e->offset + (address - e->start) == was.offsetAt(address) && was.offsetAt(address) == 0 &&
+               e->end - address >= length;
+    }
+    void release() {}
+};
+
+static void testKeptIdentity() {
+    using Differs = vtwire::KeepDiffers;
+    constexpr uint64_t base = 0x120000000ull, length = 3112960 /* 190 pages of 16384 */, half = 95 * MapModel::PageBytes;
+    // A surface whose picture begins behind the object's start, nothing changed. By XNU's rule another one each time (the tablet, 6600
+    // of 6600), and it is the same; at offset 0 the two agree.
+    for (const uint64_t lead : {uint64_t(0), uint64_t(4096), uint64_t(16384), uint64_t(0x210000)}) {
+        MapModel guest;
+        guest.entries = {{base, base + 0x800000, 0, 1, false}};
+        const ModelSurface s = ModelSurface::wire(guest, base + lead, length);
+        assert(s.was.holds(base + lead, length) && s.differs() == Differs::None && s.visible());
+        assert(s.xnuReuses() == !lead);
+    }
+    // The same through the table: a pool of ten in one object going round six slots.
+    {
+        MapModel guest;
+        guest.entries = {{base, base + 10 * 0x400000, 0, 1, false}};
+        vtwire::SurfaceKeeper<ModelSurface> kept;
+        vtwire::KeepCounts counts = {};
+        int slots[6] = {-1, -1, -1, -1, -1, -1};
+        for (unsigned n = 0; n < 600; ++n) {
+            const uint64_t address = base + (n % 10) * 0x400000 + 4096;
+            int &slot = slots[n % 6];
+            kept.idle(counts, slot);
+            slot = kept.take(counts, n % 10 + 1, address, length);
+            if (slot < 0) slot = kept.put(counts, n % 10 + 1, address, length, ModelSurface::wire(guest, address, length));
+            assert(slot >= 0 && kept.at(slot).visible());
+        }
+        assert(counts.misses == 10 && counts.hits == 590 && !counts.changed);
+    }
+    // What the guest can have done meanwhile, and the reason given; never None unless every wired page still is what it sees.
+    const MapModel::Entry whole = {base, base + 0x400000, 0x8000, 1, false};
+    struct { std::vector<MapModel::Entry> now; Differs why; } const cases[] = {
+        {{whole}, Differs::None},
+        {{{base, base + 0x400000, 0x8000, 2, false}}, Differs::Object},
+        {{{base, base + 0x400000, 0xc000, 1, false}}, Differs::Offset},
+        {{{base, base + 0x400000, 0x8000, 1001, false}}, Differs::Page},   // another object with the same hash
+        {{{base, base + 0x400000, 0x8000, 1, true}}, Differs::Object},     // shared copy-on-write since: the guest's is the copy
+        {{}, Differs::Gone},
+        {{{base + 0x400000, base + 0x800000, 0x8000, 1, false}}, Differs::Gone},   // only one behind it
+        {{{base, base + half, 0x8000, 1, false}}, Differs::Gone},                  // its end unmapped
+        {{{base, base + half, 0x8000, 1, false}, {base + half + 16384, base + 0x400000, 0x8000 + half + 16384, 1, false}}, Differs::Gone},
+        // Split, the same memory; and with another object's in the second part, or the middle.
+        {{{base, base + half, 0x8000, 1, false}, {base + half, base + 0x400000, 0x8000 + half, 1, false}}, Differs::None},
+        {{{base, base + half, 0x8000, 1, false}, {base + half, base + 0x400000, 0x8000 + half, 2, false}}, Differs::Page},
+        {{{base, base + half, 0x8000, 1, false}, {base + half, base + half + 16384, 0, 3, false},
+          {base + half + 16384, base + 0x400000, 0x8000 + half + 16384, 1, false}}, Differs::Page},
+        {{{base, base + 16384, 0x8000, 1, false}, {base + 16384, base + 32768, 0xc000, 1, false}, {base + 32768, base + 49152, 0x10000, 1, false},
+          {base + 49152, base + 65536, 0x14000, 1, false}, {base + 65536, base + 0x400000, 0x18000, 1, false}}, Differs::Split},
+    };
+    for (const auto &c : cases) {
+        MapModel guest;
+        guest.entries = {whole};
+        const ModelSurface s = ModelSurface::wire(guest, base, length);
+        guest.entries = c.now;
+        assert(s.differs() == c.why);
+        if (c.why == Differs::None) assert(s.visible());
+    }
+    {
+        MapModel guest;
+        guest.entries = {whole};
+        const ModelSurface s = ModelSurface::wire(guest, base, length);
+        guest.unwirable = true;
+        assert(s.differs() == Differs::Unwired);
+    }
+    // Wired from two objects, and all of the first one's later: one page of the entry would prove the wrong thing. Not kept, then.
+    {
+        MapModel guest;
+        guest.entries = {{base, base + half, 0, 1, false}, {base + half, base + 0x400000, 0, 2, false}};
+        const ModelSurface s = ModelSurface::wire(guest, base, length);
+        assert(!s.was.holds(base, length));
+        guest.entries = {{base, base + 0x400000, 0, 1, false}};
+        assert(s.differs() == Differs::None && !s.visible());
+    }
+    const vtwire::MapRegion r = {0x10000, 0x20000, 0, 1};
+    assert(r.holds(0x10000, 0x10000) && r.holds(0x1c000, 0x4000) && !r.holds(0x1c000, 0x4001) && !r.holds(0xc000, 0x4000) && !r.holds(0x20000, 0));
 }
 
 static void testParseSysResponse() {
@@ -835,7 +1139,361 @@ static void testKnownSurfaces() {
     assert(ring.count <= 65);
 }
 
+// The pieces' memory: every block given back with the size it was asked for, and allocations that fail on demand.
+struct PieceHeap {
+    static inline int64_t held = 0;
+    static inline int failAfter = -1;   // the allocations that still succeed; -1: all
+    static void *allocate(uint32_t bytes) {
+        if (!failAfter) return nullptr;
+        if (failAfter > 0) --failAfter;
+        held += bytes;
+        return new uint8_t[bytes];
+    }
+    static void release(void *memory, uint32_t bytes) {
+        held -= bytes;
+        delete[] static_cast<uint8_t *>(memory);
+    }
+};
+using Pieces = vtwire::MessagePieces<PieceHeap>;
+using Message = std::vector<uint8_t>;
+
+static void addPara(Message &m, const char (&key)[5], const char (&type)[5], const uint8_t *value, size_t n) {
+    uint8_t head[16];
+    vtwire::put32(head, uint32_t(16 + n));
+    vtwire::put32(head + 4, vtwire::cc("para"));
+    vtwire::put32(head + 8, vtwire::cc(key));
+    vtwire::put32(head + 12, vtwire::cc(type));
+    m.insert(m.end(), head, head + 16);
+    m.insert(m.end(), value, value + n);
+}
+
+static Message dfrmHeader(uint32_t flags, uint64_t request) {
+    Message m(vtwire::HeaderBytes);
+    vtwire::put32(m.data(), vtwire::HeaderBytes);
+    vtwire::put32(m.data() + 4, vtwire::cc("vtpv"));
+    vtwire::put32(m.data() + 8, vtwire::cc("dfrm"));
+    vtwire::put32(m.data() + 12, flags);
+    vtwire::put64(m.data() + 32, request);
+    return m;
+}
+
+// A frame's dfrm as ParavirtualizedVideoDecoder_DecodeFrameWithOptions sends it: no message over `limit` bytes. `options`: the
+// size of a ,fop before the sample buffer.
+static std::vector<Message> guestFrame(int64_t frame, const Message &sample, uint64_t request, size_t limit = 2u << 20,
+                                       size_t options = 0) {
+    std::vector<Message> sent;
+    Message m = dfrmHeader(1, 0);
+    uint8_t value[8];
+    vtwire::put64(value, uint64_t(frame));
+    addPara(m, ",frm", "=s64", value, 8);
+    vtwire::put32(value, 1);
+    addPara(m, ",dfl", "=u32", value, 4);
+    if (options) addPara(m, ",fop", "=pls", Message(options, 0x55).data(), options);
+    for (size_t at = 0;;) {
+        if (m.size() + 17 <= limit) {
+            const size_t left = sample.size() - at, room = limit - m.size() - 16, n = left < room ? left : room;
+            addPara(m, ",sbf", "=sbf", sample.data() + at, n);
+            at += n;
+        }
+        const bool last = at == sample.size();
+        vtwire::put32(m.data() + 12, last ? 1 : 0x10);
+        if (last) vtwire::put64(m.data() + 32, request);
+        sent.push_back(m);
+        if (last) return sent;
+        m = dfrmHeader(1, 0);
+    }
+}
+
+static Message sampleOf(size_t n, uint8_t seed) {
+    Message sample(n);
+    for (size_t i = 0; i < n; ++i) sample[i] = uint8_t(i * 31 + (i >> 11) + seed);
+    return sample;
+}
+
+// From memory of the message's exact size, gone after the call, as the transport's buffer holds another message by the next.
+static Pieces::Result take(Pieces &pieces, const Message &m, uint32_t room = vtwire::roomForPieces(0)) {
+    const Message copy(m);
+    vtwire::Header h;
+    assert(vtwire::header(copy.data(), uint32_t(copy.size()), h));
+    return pieces.take(copy.data(), uint32_t(copy.size()), h, [room] { return room; });
+}
+
+// Every piece but the last held, and the whole the message the guest would send without a limit.
+static void expectJoined(Pieces &pieces, int64_t frame, const Message &sample, const std::vector<Message> &sent, uint64_t request,
+                         size_t options = 0) {
+    for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(pieces, sent[i]) == Pieces::Result::Held);
+    assert(take(pieces, sent.back()) == Pieces::Result::Joined);
+    const Message whole = guestFrame(frame, sample, request, SIZE_MAX, options)[0];
+    assert(pieces.size() == whole.size() && !memcmp(pieces.bytes(), whole.data(), whole.size()));
+    pieces.clear();
+    assert(PieceHeap::held == 0);
+}
+
+static void testMessagePieces() {
+    using Result = Pieces::Result;
+    constexpr size_t Limit = 2u << 20, First = Limit - 48 - 24 - 20 - 16;   // the sample bytes of a first piece
+    {
+        Pieces pieces;
+        const struct { size_t size, count; } cases[] = {{First, 1}, {First + 1, 2}, {2341131, 2}, {2533512, 2}, {3520278, 2},
+                                                        {First + Limit - 64, 2}, {First + Limit - 63, 3}, {7077888, 4}};
+        for (const auto &c : cases) {
+            const Message sample = sampleOf(c.size, 7);
+            const auto sent = guestFrame(5, sample, 99);
+            assert(sent.size() == c.count);
+            for (const Message &m : sent) assert(m.size() <= Limit);
+            if (c.count == 1) {
+                assert(take(pieces, sent[0]) == Result::Whole && PieceHeap::held == 0);
+                continue;
+            }
+            expectJoined(pieces, 5, sample, sent, 99);
+        }
+        // Parameters that leave the first piece's sample buffer one byte, and none.
+        const Message sample = sampleOf(3000, 9);
+        for (const size_t options : {1024 - 48 - 24 - 20 - 16 - 17, 1024 - 48 - 24 - 20 - 16 - 16})
+            expectJoined(pieces, 6, sample, guestFrame(6, sample, 3, 1024, options), 3, options);
+    }
+    {
+        // Two sessions' pieces in turns.
+        Pieces a, b;
+        const Message one = sampleOf(5000, 1), two = sampleOf(4000, 2);
+        const auto first = guestFrame(1, one, 11, 1024), second = guestFrame(1, two, 12, 1024);
+        for (size_t i = 0; i + 1 < first.size(); ++i) {
+            assert(take(a, first[i]) == Result::Held);
+            if (i + 1 < second.size()) assert(take(b, second[i]) == Result::Held);
+        }
+        assert(take(b, second.back()) == Result::Joined && take(a, first.back()) == Result::Joined);
+        const Message wholeA = guestFrame(1, one, 11, SIZE_MAX)[0], wholeB = guestFrame(1, two, 12, SIZE_MAX)[0];
+        assert(a.size() == wholeA.size() && !memcmp(a.bytes(), wholeA.data(), wholeA.size()));
+        assert(b.size() == wholeB.size() && !memcmp(b.bytes(), wholeB.data(), wholeB.size()));
+    }
+    assert(PieceHeap::held == 0);   // a session gone with a joined message
+    {
+        // A frame the guest gave up sending: the next one, whole or in pieces, takes its place.
+        Pieces pieces;
+        const Message sample = sampleOf(3000, 3);
+        const auto left = guestFrame(1, sample, 1, 1024), next = guestFrame(2, sample, 2, 1024);
+        assert(take(pieces, left[0]) == Result::Held && take(pieces, left[1]) == Result::Held);
+        assert(take(pieces, guestFrame(2, sampleOf(100, 0), 2)[0]) == Result::Whole && PieceHeap::held == 0);
+        assert(take(pieces, left[0]) == Result::Held);
+        expectJoined(pieces, 2, sample, next, 2);
+        // Pieces of one whose first never came: no frame to name.
+        assert(take(pieces, next[1]) == Result::Held && PieceHeap::held == 0);
+        assert(take(pieces, next.back()) == Result::Whole && PieceHeap::held == 0);
+        assert(take(pieces, next[0]) == Result::Held && PieceHeap::held > 0);
+        pieces.clear();                                                                     // dinv
+        assert(PieceHeap::held == 0 && take(pieces, next[1]) == Result::Held && PieceHeap::held == 0);
+        assert(take(pieces, next[0]) == Result::Held && PieceHeap::held > 0);
+    }
+    assert(PieceHeap::held == 0);   // a session gone in the middle of one
+    {
+        // No memory, at the first piece and at each growth: the last piece still says which frame failed, and the next frame is well.
+        Pieces pieces;
+        const Message sample = sampleOf(20000, 4);
+        const auto sent = guestFrame(-8, sample, 21, 1024);
+        for (int allowed = 0; allowed < 4; ++allowed) {
+            PieceHeap::failAfter = allowed;
+            for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(pieces, sent[i]) == Result::Held);
+            assert(PieceHeap::held == 0 && take(pieces, sent.back()) == Result::Failed);
+            assert(pieces.frame() == -8 && pieces.error() == -12904 && pieces.decodeFlags() == 1);
+            pieces.clear();
+            PieceHeap::failAfter = -1;
+            expectJoined(pieces, -8, sample, sent, 21);
+        }
+    }
+    {
+        // Over the limit: let go at once, not at the last piece.
+        Pieces pieces;
+        const auto exact = guestFrame(3, Message(vtwire::MaxJoinedBytes - 48 - 24 - 20 - 16, 1), 31);
+        for (size_t i = 0; i + 1 < exact.size(); ++i) assert(take(pieces, exact[i]) == Result::Held);
+        assert(PieceHeap::held <= vtwire::MaxJoinedBytes);
+        assert(take(pieces, exact.back()) == Result::Joined && pieces.size() == vtwire::MaxJoinedBytes);
+        const auto over = guestFrame(4, Message(vtwire::MaxJoinedBytes - 48 - 24 - 20 - 15, 1), 32);
+        for (size_t i = 0; i + 1 < over.size(); ++i) assert(take(pieces, over[i]) == Result::Held);
+        assert(take(pieces, over.back()) == Result::Failed && pieces.frame() == 4 && pieces.error() == -12902 && PieceHeap::held == 0);
+    }
+    {
+        // Malformed: a piece without a sample buffer, one of another type, a first one with something behind its sample buffer.
+        Pieces pieces;
+        const auto sent = guestFrame(9, sampleOf(3000, 5), 41, 1024);
+        Message wrong = dfrmHeader(0x10, 0);
+        addPara(wrong, ",sbf", "=dat", sent[0].data(), 8);
+        for (const Message &bad : {dfrmHeader(0x10, 0), wrong}) {
+            assert(take(pieces, sent[0]) == Result::Held && take(pieces, bad) == Result::Held && PieceHeap::held == 0);
+            assert(take(pieces, sent.back()) == Result::Failed && pieces.frame() == 9 && pieces.error() == -12902);
+        }
+        Message behind = sent[0], cut = sent[0];
+        addPara(behind, ",dfl", "=u32", sent[0].data(), 4);
+        cut.insert(cut.end(), {0, 0, 0});
+        for (const Message &bad : {behind, cut}) {
+            assert(take(pieces, bad) == Result::Held && PieceHeap::held == 0);
+            assert(take(pieces, sent.back()) == Result::Failed && pieces.frame() == 9);
+        }
+    }
+    {
+        // What the client's sessions keep together is limited, and a session that may keep nothing keeps nothing: the frame fails
+        // with its ,dfl still known, and the sessions that kept theirs go on.
+        assert(vtwire::roomForPieces(0) == vtwire::MaxJoinedBytes && vtwire::roomForPieces(vtwire::MaxHeldBytes) == 0);
+        assert(vtwire::roomForPieces(vtwire::MaxHeldBytes - 5) == 5 && vtwire::roomForPieces(~0ull) == 0);
+        const Message sample = sampleOf(12u << 20, 6);
+        const auto sent = guestFrame(7, sample, 51);
+        std::vector<Pieces> sessions(12);
+        const auto room = [&](const Pieces &own) {
+            uint64_t others = 0;
+            for (const Pieces &p : sessions) if (&p != &own) others += p.held();
+            return vtwire::roomForPieces(others);
+        };
+        for (size_t i = 0; i + 1 < sent.size(); ++i)
+            for (Pieces &p : sessions) {
+                assert(take(p, sent[i], room(p)) == Result::Held);
+                assert(PieceHeap::held <= vtwire::MaxHeldBytes);
+            }
+        unsigned joined = 0, failed = 0;
+        for (Pieces &p : sessions) {
+            const Result result = take(p, sent.back(), room(p));
+            if (result == Result::Joined) ++joined;
+            else {
+                assert(result == Result::Failed && p.error() == -12904 && p.frame() == 7 && p.decodeFlags() == 1);
+                ++failed;
+            }
+            p.clear();
+            assert(p.held() == 0);
+        }
+        assert(joined && failed && PieceHeap::held == 0);
+
+        Pieces none;
+        for (size_t i = 0; i + 1 < sent.size(); ++i) assert(take(none, sent[i], 0) == Result::Held && none.held() == 0);
+        assert(take(none, sent.back(), 0) == Result::Failed && none.error() == -12904 && none.decodeFlags() == 1);
+        // A synchronous frame after an asynchronous one: without ,dfl, 0.
+        none.clear();
+        Message bare = dfrmHeader(0x10, 0);
+        uint8_t frame[8];
+        vtwire::put64(frame, 8);
+        addPara(bare, ",frm", "=s64", frame, 8);
+        assert(take(none, bare, 0) == Result::Held && take(none, sent.back(), 0) == Result::Failed);
+        assert(none.frame() == 8 && none.decodeFlags() == 0);
+    }
+    assert(PieceHeap::held == 0);
+}
+
+static void testFrameReplies() {
+    uint64_t request = 0;
+    {
+        // A frame that failed, in display order (nothing held it before): answered only by its own Demt's answer.
+        vtwire::FrameReplies r;
+        assert(!r.waits(5) && r.holdFailed(5, 50) && r.waits(5) && r.count() == 1);
+        r.sent(5, 900);
+        assert(!r.takeDemt(901, request) && !r.takeDemt(0, request) && r.takeDemt(900, request) && request == 50 && !r.count());
+        assert(!r.takeDemt(900, request) && !r.takeFrame(5, request));
+        // In decode order it is held already: not twice.
+        assert(r.hold(6, 60, false) && r.holdFailed(6, 60) && r.count() == 1);
+        assert(r.takeFrame(6, request) && request == 60 && !r.count());
+    }
+    {
+        // Every place for the player's pace taken: a failed frame still waits, up to its own places, and no other does.
+        vtwire::FrameReplies r;
+        for (unsigned i = 0; i < vtwire::MaxSyncReplies; ++i) assert(r.hold(i, 100 + i, i & 1));
+        assert(!r.hold(20, 120, false) && !r.hold(20, 120, true));
+        for (unsigned i = 0; i < vtwire::MaxSyncReplies; ++i) {
+            assert(r.holdFailed(20 + i, 120 + i));
+            r.sent(20 + i, 920 + i);
+        }
+        assert(!r.holdFailed(40, 140) && !r.waits(40) && r.holdFailed(20, 120) && !r.hold(41, 141, false));
+        for (unsigned i = vtwire::MaxSyncReplies; i--;) assert(r.takeDemt(920 + i, request) && request == 120 + i);
+        // The asynchronous ones, the first first, tied to no frame.
+        assert(!r.waits(1) && !r.takeFrame(1, request) && r.waits(0));
+        for (unsigned i = 1; i < vtwire::MaxSyncReplies; i += 2) assert(r.takeOldestAsync(request) && request == 100 + i);
+        assert(!r.takeOldestAsync(request) && r.count() == vtwire::MaxSyncReplies / 2);
+        while (r.count()) assert(r.takeFrame(r.firstFrame(), request));
+    }
+}
+
+// What VtHost.cpp adds to the table: whether to keep now, and the reference to a surface, which goes only after its memory.
+struct WatchedMemory {
+    const vtwire::SurfaceKeeper<WatchedMemory> *kept;
+    uint32_t id;
+    vtwire::KeepDiffers differs() const { return vtwire::KeepDiffers::None; }
+    void release() { assert(kept->holds(id)); }   // still held while it is let go
+};
+static void testKeptReferences() {
+    assert(vtwire::keepsNow(1, 0) && !vtwire::keepsNow(0, 0) && !vtwire::keepsNow(1, 1) && !vtwire::keepsNow(1, 2) && !vtwire::keepsNow(0, 1));
+    vtwire::SurfaceKeeper<WatchedMemory> kept;
+    vtwire::KeepCounts counts = {};
+    const auto put = [&](uint32_t id) { return kept.put(counts, id, id * 0x100000ull, 4096, {&kept, id}); };
+    assert(!kept.holds(0) && !kept.holds(7));
+    const int a = put(7), b = put(8);
+    assert(a >= 0 && b >= 0 && kept.holds(7) && kept.holds(8) && !kept.holds(0));
+    kept.idle(counts, a);
+    assert(kept.holds(7));
+    kept.releaseIdle(counts, true);
+    assert(!kept.holds(7) && kept.holds(8) && counts.tight == 1 && !counts.expired && kept.idleBytes() == 0);
+    kept.park(counts, b);
+    kept.releaseIdle(counts);
+    assert(!kept.holds(8) && counts.expired == 1);
+    for (uint32_t id = 1; id <= vtwire::KeptSurfaces; ++id) kept.idle(counts, put(id));
+    kept.idle(counts, put(100));
+    unsigned held = 0;
+    for (uint32_t id = 1; id <= 100; ++id) held += kept.holds(id);
+    assert(held == vtwire::KeptSurfaces && kept.holds(100) && counts.evicted == 1);
+    kept.releaseAll(counts);
+    for (uint32_t id = 1; id <= 100; ++id) assert(!kept.holds(id));
+}
+
+static void testLostFrames() {
+    using namespace vtwire;
+    // selfContained (VP9, AV1), a sync sample lost: whether a frame that is none is dropped after it.
+    for (const bool selfContained : {false, true})
+        for (const bool sync : {false, true}) {
+            LostFrame lost;
+            assert(!lost.waiting() && !lost.drops(false));
+            lost.refused(selfContained, sync);
+            assert(lost.drops(false) == (selfContained || sync) && !lost.drops(true));
+            lost.queued(false);
+            lost.refused(false, false);   // another one lost ends nothing
+            assert(lost.waiting() == (selfContained || sync));
+            lost.queued(true);
+            assert(!lost.waiting() && !lost.drops(false));
+            lost.refused(true, true);
+            lost.clear();
+            assert(!lost.waiting());
+        }
+    struct { Message sample; uint32_t lengthBytes; bool hevc, cut, sync; } const cases[] = {
+        {{0, 0, 0, 2, 0x65, 1}, 4, false, false, true},
+        {{0, 0, 0, 2, 0x41, 1}, 4, false, false, false},
+        {{0, 0, 0, 2, 0x09, 1, 0, 0, 0, 2, 0x06, 5, 0, 0, 0, 2, 0x65, 1}, 4, false, false, true},   // behind a delimiter and an SEI
+        {{0, 2, 0x67, 1, 0, 2, 0x41, 1}, 2, false, false, false},
+        {{0, 0, 0, 3, 0x26, 1, 1}, 4, true, false, true},                                          // HEVC IDR_W_RADL (19)
+        {{0, 0, 0, 3, 0x2a, 1, 1}, 4, true, false, true},                                          // CRA (21)
+        {{0, 0, 0, 3, 0x02, 1, 1}, 4, true, false, false},
+        {{0, 0, 0, 3, 0x40, 1, 1, 0, 0, 0, 3, 0x26, 1, 1}, 4, true, false, true},                  // behind a VPS (32)
+        {{0, 1, 0, 0, 0x65, 1}, 4, false, true, true},                                             // cut in its slice
+        {{0, 1, 0, 0, 0x65, 1}, 4, false, false, false},
+        {{0, 1, 0, 0, 0x41, 1}, 4, false, true, false},
+        {{0, 1, 0, 0, 0x06, 1}, 4, false, true, false},                                            // before its slice: cannot tell
+        {{0, 0, 0, 0, 0x65}, 4, false, true, false},
+        {{0, 0, 0, 2}, 4, false, true, false},
+        {{}, 4, false, true, false},
+    };
+    for (const auto &c : cases)
+        assert(syncNalUnits(c.sample.data(), c.sample.data() + c.sample.size(), c.lengthBytes, c.hevc, c.cut) == c.sync);
+    // The front of the sample in a first piece: the atoms name the length of the whole.
+    Message m = dfrmHeader(1, 0), sbuf;
+    const uint8_t sizes[] = {0, 1, 0, 0, 's', 'b', 'u', 'f', 0, 0, 0, 12, 's', 't', 'i', 'a', 1, 2, 3, 4, 0, 0, 0xf0, 0, 's', 'd', 'a', 't', 9, 8, 7};
+    sbuf.assign(sizes, sizes + sizeof sizes);
+    addPara(m, ",sbf", "=sbf", sbuf.data(), sbuf.size());
+    const uint8_t *data = nullptr, *end = nullptr;
+    assert(frontOfSample(m.data(), uint32_t(m.size()), data, end) && end - data == 3 && data[0] == 9 && end == m.data() + m.size());
+    // Cut anywhere before the sample's bytes: none found, and no read outside.
+    for (size_t n = 0; n < sizeof sizes - 3; ++n) {
+        Message part = dfrmHeader(1, 0);
+        addPara(part, ",sbf", "=sbf", sbuf.data(), n);
+        part.shrink_to_fit();
+        assert(!frontOfSample(part.data(), uint32_t(part.size()), data, end));
+    }
+}
+
 int main() {
+    testMessagePieces();
+    testFrameReplies();
     testMessageSurfaces();
     testKnownSurfaces();
     testHvcC();
@@ -848,6 +1506,10 @@ int main() {
     testChangeAtLast();
     testRoomVictims();
     testUcRegionAndQueueWrap();
+    testKeptSurfaces();
+    testKeptIdentity();
+    testKeptReferences();
+    testLostFrames();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
     testEncoderFrameRate();

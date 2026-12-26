@@ -717,6 +717,19 @@ def ensure_defconfig(
                          encoding="utf-8")
 
 
+_C_LOCALE_STAMP = re.compile(
+    rb"Kernel Version [0-9.]+: (?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) "
+    rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ 0-9][0-9] [0-9:]{8} [^ ]+ [0-9]{4};"
+)
+
+
+def drop_localized_version_stamp(unixnu_dir: Path) -> None:
+    """make never refreshes version.c for a locale change; ArmDTPlatform parses only the C-locale date."""
+    for path in (unixnu_dir / RUNTIME_REL.parent / "tree/build/xnu/ios-obj").glob("*/version.c"):
+        if not _C_LOCALE_STAMP.search(path.read_bytes()):
+            path.unlink()
+
+
 def build_from_source_tarball(
     *,
     source_tarball: Path,
@@ -803,6 +816,7 @@ def build_from_source_tarball(
 
         env = dict(os.environ)
         env.pop("SDKROOT", None)
+        env["LC_ALL"] = "C"
         path_parts = [str(llvm_bin), str(dtc_bin.parent), env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]
         env["PATH"] = ":".join(dict.fromkeys(p for p in path_parts if p))
         if release:
@@ -811,6 +825,7 @@ def build_from_source_tarball(
             env["OPD_BUILD_SHA"] = git_sha[:8]
 
         ensure_defconfig(unixnu_dir, source_tarball, local_toml, env, progress)
+        drop_localized_version_stamp(unixnu_dir)
 
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
         subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)

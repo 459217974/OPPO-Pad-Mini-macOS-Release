@@ -768,12 +768,12 @@ private struct OPDDisplayStepView: View {
     let onFeedback: (String, String) -> Void
 
     @Namespace private var scaleNS
-    @State private var selectedFactor: Double = 2.5
+    @State private var selectedFactor: Double = 2.0
     @State private var batteryArcProgress: Double = 0.0
 
     private let options: [(factor: Double, label: String, sampleSize: CGFloat)] = [
-        (2.0,   "更多空间", 9.0),
-        (2.5,   "推荐",     11.5),
+        (2.0,   "默认",     9.0),
+        (2.5,   "大字体",   11.5),
         (2.625, "更大字体", 13.5),
     ]
 
@@ -984,13 +984,8 @@ private struct OPDDisplayStepView: View {
     }
 
     private func detectCurrentScaleFactor() -> Double {
-        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.5 }
-        let shortEdge = Double(min(cur.width, cur.height))
-        guard shortEdge > 0 else { return 2.5 }
-        let eff = 1680.0 / shortEdge
-        if abs(eff - 2.0) < 0.2 { return 2.0 }
-        if abs(eff - 2.625) < 0.08 { return 2.625 }
-        return 2.5
+        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.0 }
+        return OPDDisplayScaleCore.detectFactor(width: cur.width, height: cur.height)
     }
 
     private func applyHiDpiScale(_ factor: Double) -> Bool {

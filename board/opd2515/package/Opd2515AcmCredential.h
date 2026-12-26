@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
-// AppleCredentialManager (ACM) "add credential" packets for a password that has been verified.
+// AppleCredentialManager (ACM) packets: "add credential" for a password that has been verified, and "get data" for a
+// password that a dialog has put into a context.
 //
 // Layouts are read from AppleCredentialManager of macOS 27.3 (26C5035r), the kernel collection this board boots:
 //   packet      magic "DRCS", command 5, 0, 0, version 2, handle[16], credential, scope (u32, 1 = this context)
+//   get data    magic "DRCS", command 0x29, 0, 0, version 2, handle[16], data type (u32), size only (u8), parameters
+//               (u32, 0 of them: the answer is not encrypted)
 //   credential  type @0, domain @4, sets @8, uid @12, timestamp @16, usage @24, dataLength @28, data
 //   type 1      flags @0, @4 not identified (8 bytes, sent as zero), keybag UUID @12          (0x1c bytes)
 //   type 10     flags @0, user UUID @4, token UUID @20, @36 not identified (16 bytes, zero)   (0x34 bytes)
@@ -30,8 +33,12 @@ struct AcmCommandContext {
 } __attribute__((packed));
 static_assert(sizeof(AcmCommandContext) == 0x1d, "ACMPerformCommandContextV3");
 
-constexpr uint8_t kAcmAddCredential = 5;
+constexpr uint8_t kAcmAddCredential = 5, kAcmGetData = 0x29;
 constexpr int32_t kAcmKernelSession = -2;  // the only session for which ACM accepts these credential types
+
+// LocalAuthentication keeps a typed password under one of these data types. ACM stores at most 256 bytes for each.
+constexpr uint32_t kAcmSecurePassword = 5, kAcmPassword = 7;
+constexpr size_t kAcmMaxPassword = 256, kAcmGetDataPacket = 33;
 
 namespace acm_detail {
 inline void put32(uint8_t *p, uint32_t v) {
@@ -54,6 +61,15 @@ inline uint8_t *begin(uint8_t *packet, size_t size, const uint8_t handle[kAcmHan
     return credential + credentialHeader;
 }
 } // namespace acm_detail
+
+inline void acmGetDataPacket(const uint8_t handle[kAcmHandleBytes], uint32_t type, uint8_t out[kAcmGetDataPacket]) {
+    __builtin_memset(out, 0, kAcmGetDataPacket);
+    acm_detail::put32(out, 0x53435244u);
+    out[4] = kAcmGetData;
+    out[7] = 2;
+    __builtin_memcpy(out + 8, handle, kAcmHandleBytes);
+    acm_detail::put32(out + 24, type);
+}
 
 inline void acmPasscodePacket(const uint8_t handle[kAcmHandleBytes], uint8_t out[kAcmPasscodePacket]) {
     acm_detail::put32(acm_detail::begin(out, kAcmPasscodePacket, handle, kAcmPasscodeValidated), kAcmPasscodeFlags);

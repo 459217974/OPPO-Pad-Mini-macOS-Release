@@ -687,7 +687,7 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
             uint32_t rl = 3u + static_cast<uint32_t>(tl);
             if (epos + rl > p.extraTlvsLen) break;
             if (tt != kTlvServiceParams) {
-                if (pos + rl > cap) return 0u;
+                if (pos + rl > cap) break; // the frame goes out with the records that fit
                 memcpy(out + pos, p.extraTlvs + epos, rl);
                 pos += rl;
             }
@@ -1017,6 +1017,7 @@ struct AwdlPeerEntry {
     uint32_t vhtCaps = 0u;
     uint8_t  htStreams = 0u;  // streams at which it takes MCS 0 to 7; 0: not even one
     uint8_t  vhtStreams = 0u;
+    uint64_t lastUnicastMs = 0u; // last unicast data frame from it
     uint64_t hwRetryMs = 0u; // no firmware peer is requested for it before this time
     // Availability-window phase from the device's own frames. A device that follows another master hops at other times.
     bool     hasPhase = false;
@@ -1227,6 +1228,37 @@ struct AwdlEngineState {
         if (leftTu <= tailTu && peer->chanSeq[(slot + 1u) & 0x0fu] != curChan) return false;
         const uint32_t slotTu = kAwdlSlotUs / kAwdlTuUs;
         return leftTu + headTu <= slotTu || peer->chanSeq[(slot + 15u) & 0x0fu] == curChan;
+    }
+
+    void noteUnicast(const uint8_t mac[6], uint64_t nowMs) {
+        if (AwdlPeerEntry *p = findPeer(mac)) p->lastUnicastMs = nowMs;
+    }
+
+    // Whether the device spends only a few slots of its sequence on `chan`, as one without a transfer does.
+    static constexpr uint32_t kSparseSlots = 3u;
+    bool isSparse(const uint8_t mac[6], uint8_t chan) const {
+        const AwdlPeerEntry *p = findPeer(mac);
+        if (!p || !p->hasChanSeq) return false;
+        uint32_t n = 0u;
+        for (uint8_t c : p->chanSeq) n += c == chan ? 1u : 0u;
+        return n != 0u && n <= kSparseSlots;
+    }
+
+    // Whether a sparse device still listens `airTu` from now when it only does so in the first `windowTu` of a slot. One that
+    // sent a frame a moment ago is awake in any case.
+    static constexpr uint32_t kAwakeMs = 20u;
+    bool isAwake(const uint8_t mac[6], uint64_t nowLocalTsfUs, uint64_t nowMs, uint32_t windowTu, uint32_t airTu) const {
+        const AwdlPeerEntry *p = findPeer(mac);
+        uint8_t slot = 0u;
+        uint32_t leftTu = 0u;
+        if (!p || (p->lastUnicastMs != 0u && nowMs < p->lastUnicastMs + kAwakeMs)) return true;
+        return !peerSlotNow(*p, nowLocalTsfUs, &slot, &leftTu) || kAwdlSlotUs / kAwdlTuUs - leftTu + airTu <= windowTu;
+    }
+
+    // Whether a frame for `mac` may go on the TCL ring at `cntvct` when both interfaces share a channel. Such a frame is not
+    // sent again, so it waits for the device whenever its times are known, whoever is the master. Without a clock they are not.
+    bool mayRingNow(const uint8_t mac[6], uint64_t cntvct, uint8_t curChan, uint32_t tailTu) const {
+        return !clock.calibrated || isPeerOnChanNow(mac, clock.nowTsfUs(cntvct), curChan, tailTu);
     }
 
     uint32_t activePeerCount() const {
@@ -1539,10 +1571,85 @@ struct AwdlRecentTx {
     }
 };
 
+// Unicast frames for a shared channel that wait for their device. Each device is judged by itself, so that one that is away does
+// not hold back the frames for another, and the frames for one device keep their order. The caller serializes all calls and has
+// a buffer for each `buf`.
+struct AwdlDeferList {
+    static constexpr uint32_t kCap = 256u;
+    static constexpr uint32_t kWaitMs = 600u; // then a frame goes out without its device being there
+    struct Item {
+        uint32_t ms;
+        uint8_t  dst[6];
+        uint8_t  buf;
+    };
+    Item     items[kCap] = {}; // in the order they came
+    uint64_t used[kCap / 64u] = {}; // buffers
+    uint32_t count = 0u;
+
+    void clear() {
+        memset(used, 0, sizeof(used));
+        count = 0u;
+    }
+
+    bool waiting(const uint8_t dst[6]) const {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (memcmp(items[i].dst, dst, 6u) == 0) return true;
+        }
+        return false;
+    }
+
+    // The buffer for the new frame, or -1 when all are in use.
+    int add(const uint8_t dst[6], uint64_t nowMs) {
+        for (uint32_t w = 0u; w < kCap / 64u; ++w) {
+            if (used[w] == ~0ULL) continue;
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(~used[w]));
+            used[w] |= 1ULL << bit;
+            Item &it = items[count++];
+            it.ms  = static_cast<uint32_t>(nowMs);
+            it.buf = static_cast<uint8_t>(w * 64u + bit);
+            memcpy(it.dst, dst, 6u);
+            return it.buf;
+        }
+        return -1;
+    }
+
+    // Removes the first frame whose device is `ready(dst)`, or that has waited for kWaitMs, and returns its buffer, or -1. The
+    // buffer is free for the next add(). `ready` must not change its answer for a device within one call.
+    template <typename Ready>
+    int take(uint64_t nowMs, Ready ready, bool *late) {
+        uint8_t held[kAwdlMaxPeers]; // the first frame of each device that is not ready; an unknown device always is
+        uint32_t nHeld = 0u;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const Item &it = items[i];
+            uint32_t h = 0u;
+            while (h < nHeld && memcmp(items[held[h]].dst, it.dst, 6u) != 0) ++h;
+            if (h < nHeld) continue;
+            const bool now = ready(it.dst);
+            // Signed: a frame can be newer than the caller's time.
+            if (now || static_cast<int32_t>(static_cast<uint32_t>(nowMs) - it.ms) >= static_cast<int32_t>(kWaitMs)) {
+                const uint8_t buf = it.buf;
+                *late = !now;
+                used[buf / 64u] &= ~(1ULL << (buf % 64u));
+                count--;
+                memmove(&items[i], &items[i + 1u], (count - i) * sizeof(Item));
+                return buf;
+            }
+            if (nHeld == kAwdlMaxPeers) return -1;
+            held[nHeld++] = static_cast<uint8_t>(i);
+        }
+        return -1;
+    }
+};
+
 // When the AWDL interface is restarted after the firmware has refused its management frames, and when a restart that failed is
 // tried again. Without the latter the interface would stay down until the system configures it anew.
 struct AwdlRestarts {
     static constexpr uint32_t kErrors = 6u;         // refused management frames in a row
+    static constexpr uint32_t kBusyErrors = 24u;    // the same while data arrives: a restart loses the frames in the air
+    // Data arrives while the last frame did so within this time. It covers the 524 ms a device with half of the slots is away. It
+    // is close to the time in which 6 frames are refused, 0.6 to 0.9 s at the usual rate: when the firmware refuses the data
+    // too, the restart comes at most 0.1 s later and before the frames that wait reach kAwdlUniDeadlineMs.
+    static constexpr uint32_t kBusyMs = 700u;
     static constexpr uint32_t kGapMs = 5000u;       // between two restarts
     static constexpr uint32_t kQuickGapMs = 1000u;  // the same when the last one helped; frames that wait live for 2 s at most
     static constexpr uint32_t kQuickMax = 3u;       // so many in a row, then the long gap again
@@ -1556,10 +1663,13 @@ struct AwdlRestarts {
     uint64_t retryAtMs = 0u;
     uint32_t failures = 0u;
 
-    // `okFrames`: management frames delivered so far. `quickly`: frames that are sent again wait for the interface.
-    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs) const {
+    // `okFrames`: management frames delivered so far. `quickly`: frames that are sent again wait for the interface, so a restart
+    // costs little and comes early. `arrivedMs`: when a device last acknowledged a unicast frame; handing one over says nothing.
+    // `busyMs`: for how long that counts, 0 for never.
+    bool due(uint32_t errors, uint32_t okFrames, bool quickly, uint64_t nowMs, uint64_t arrivedMs = 0u, uint32_t busyMs = kBusyMs) const {
         const bool helped = quickly && quick < kQuickMax && okFrames != okMark;
-        return errors >= kErrors && nowMs >= lastMs + (helped ? kQuickGapMs : kGapMs);
+        const bool busy = !quickly && arrivedMs != 0u && nowMs < arrivedMs + busyMs;
+        return errors >= (busy ? kBusyErrors : kErrors) && nowMs >= lastMs + (helped ? kQuickGapMs : kGapMs);
     }
 
     void done(bool ok, uint32_t okFrames, uint64_t nowMs) {
@@ -1584,6 +1694,18 @@ struct AwdlRestarts {
 inline uint32_t awdlMgmtErrors(uint32_t errors, bool ok, bool resend) {
     return ok ? 0u : resend ? errors : errors + 1u;
 }
+
+// A firmware parameter of the AWDL interface that the serial console turns on and off. The command has no answer, so `told` is
+// only what was sent.
+struct AwdlVdevFlag {
+    static constexpr uint8_t kUnknown = 2u;
+    uint8_t want = 0u;
+    uint8_t told = 0u; // a new interface has 0
+
+    void created() { told = 0u; }
+    void restarted() { if (want != 0u || told != 0u) told = kUnknown; } // whether the value outlives a restart is not known
+    bool due() const { return told != want; }
+};
 
 enum AwdlHwPickKind : uint8_t {
     kAwdlHwReject = 0u,
@@ -1812,6 +1934,7 @@ constexpr uint32_t kAwdlUniReportMs   = 2000u; // a report this late does not co
 constexpr uint32_t kAwdlUniHoldMs     = 20u;   // pause after a first failure; it doubles with each further one
 constexpr uint32_t kAwdlUniHoldMaxMs  = 160u;
 constexpr uint32_t kAwdlUniTailTu     = 3u;    // no frame in the last TUs before the device leaves the channel,
+constexpr uint32_t kAwdlSameTailTu    = 8u;    // the same on a shared channel, where the ring takes any number of frames at once
 constexpr uint32_t kAwdlUniHeadTu     = 2u;    // and none in the first after it arrives; both cover the error of its phase
 constexpr uint32_t kAwdlUniPeriodTu   = 100u;  // the beacon interval both of our interfaces use
 constexpr uint32_t kAwdlUniRateWindow = 64u;    // reports of first tries at the chosen rate that are judged together
@@ -1880,6 +2003,9 @@ struct AwdlUniTune {
     uint32_t offSelf   = 0u; // 1: frames for WMI_OFFCHAN_DATA_TX also wait while the tablet itself is known to be away
 
     uint32_t fast      = kAwdlUniFastFlight;
+    uint32_t sameTailTu = kAwdlSameTailTu;
+    uint32_t busyMs    = AwdlRestarts::kBusyMs;
+    uint32_t coldTu    = 0u; // not 0: frames for a sparse device go out in the first TUs of its slots only, see isAwake()
 
     // False for an unknown name or a value out of range; nothing changes then.
     bool set(const char *name, uint32_t v) {
@@ -1894,6 +2020,8 @@ struct AwdlUniTune {
             { "queue", &AwdlUniTune::queue, 8u, 192u },                { "amsdu", &AwdlUniTune::amsdu, 1u, 2u },
             { "offamsdu", &AwdlUniTune::offAmsdu, 1u, kAwdlAmsduFrames }, { "offlen", &AwdlUniTune::offLen, kAwdlAmsduMaxLen, kAwdlAmsduLongLen },
             { "offself", &AwdlUniTune::offSelf, 0u, 1u },             { "fast", &AwdlUniTune::fast, 1u, kAwdlUniInFlight },
+            { "sametail", &AwdlUniTune::sameTailTu, 0u, 32u },         { "cold", &AwdlUniTune::coldTu, 0u, 64u },
+            { "busy", &AwdlUniTune::busyMs, 0u, 5000u },
         };
         for (const auto &it : kItems) {
             if (strcmp(it.name, name) != 0) continue;
@@ -2270,6 +2398,7 @@ struct AwdlUniQueue {
         bool     ring = false; // path of the frames in flight
         bool     ringPeer = false; // the ring could reach the device when pick() last looked
         uint8_t  offFails = 0u;    // failures with WMI_OFFCHAN_DATA_TX since a frame last arrived
+        bool     cold = false;     // AwdlUniTune::coldTu applied when pick() last looked
         uint32_t deadGapMs = 0u;
         uint64_t deadAtMs = 0u;    // not reported by takeDead() before this time
     };
@@ -2289,6 +2418,7 @@ struct AwdlUniQueue {
     bool         wide = false;     // the interface has 80 MHz, for AwdlAutoRate
     uint32_t     fastInFlight = 0u; // part of inFlight: those that count for AwdlFastTx
     uint32_t     fastFrameUs = kAwdlFastFrameUs; // time the firmware needs for each of them
+    uint64_t     arrivedMs = 0u;   // when a device last acknowledged a frame
     uint64_t     offReportUs = 0u; // last report for WMI_OFFCHAN_DATA_TX
     uint32_t     looked = 0u;      // the entry pick() asks ready() about
     bool         ringOn = false;   // the ring may be used
@@ -2339,7 +2469,7 @@ struct AwdlUniQueue {
         e.order = nextOrder++;
         e.flow  = static_cast<uint8_t>(fi);
         // The ring can stop while many frames are in front of this one, and the other path is slower.
-        e.grace = ringOn && (sick || f.frames >= kAwdlUniFlowCap);
+        e.grace = f.cold || (ringOn && (sick || f.frames >= kAwdlUniFlowCap));
         e.state = kQueued;
         f.frames++;
         count++;
@@ -2386,9 +2516,11 @@ struct AwdlUniQueue {
         bool     fit;    // the device gets full frames that way at the moment, this one or others
     };
 
-    // The plan for the first try of `e` to `peer`. Short frames, such as TCP acknowledgments, stay at the `chosen` rate.
+    // The plan for the first try of `e` to `peer`. Short frames, such as TCP acknowledgments, stay at the `chosen` rate, and
+    // a device with few chances to hear them gets all at the firmware's 6 Mbit/s.
     Plan plan(const Entry &e, const AwdlPeerEntry *peer, uint32_t chosen, uint64_t nowMs) {
         Flow &f = flows[e.flow];
+        if (f.cold) return { 0u, 1u, kAwdlAmsduMaxLen, false, false };
         const uint32_t rate = firstRate(f.dst, chosen, nowMs);
         if (!autoOn) return { rate, offFrames(), tune.offLen, false, false };
         const uint32_t best = fastTx.stop == kAwdlFastOn && rate != 0u ? f.fit.rate(peer, wide, nowMs) : 0u;
@@ -2402,6 +2534,14 @@ struct AwdlUniQueue {
         const uint32_t oneUs = awdlUniFrameUs(p.rate <= 0xffu ? p.rate : kAwdlUniOfdmMbps, 1u);
         const uint32_t planUs = awdlUniFrameUs(p.rate, p.frames), fastUs = fast && planUs > fastFrameUs ? planUs : fastFrameUs;
         return fastInFlight * fastUs + (inFlight - fastInFlight) * oneUs + (fast ? fastUs : oneUs);
+    }
+
+    // Frames for a cold device wait for more than one channel sequence.
+    void setCold(uint32_t flow, bool cold) {
+        if (cold && !flows[flow].cold) {
+            for (Entry &e : entries) e.grace = e.grace || (e.state != kFree && e.flow == flow);
+        }
+        flows[flow].cold = cold;
     }
 
     // Back to single frames at an OFDM rate.
@@ -2786,6 +2926,7 @@ private:
             f.holdUntilMs = 0u;
             f.offFails    = 0u;
             f.deadGapMs   = 0u;
+            arrivedMs     = nowMs;
             stats.delivered++;
             return release(e);
         }
@@ -2955,12 +3096,15 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
         int idx = q.pick(nowMs, [&](const uint8_t *dst, bool ring) {
             const AwdlUniQueue::Entry &e = q.entries[q.looked];
             const bool planned = offchan && !ring;
+            q.setCold(e.flow, planned && !blind && q.tune.coldTu != 0u && st.isSparse(dst, chan));
+            const bool cold = q.flows[e.flow].cold;
             const AwdlUniQueue::Plan p = planned ? q.plan(e, st.findPeer(dst), chosen, nowMs) : AwdlUniQueue::Plan{};
             const uint32_t airUs = planned ? q.airUs(p) : 0u;
-            const uint32_t tailTu = ring ? q.ringLeadTu() : planned ? awdlUniTailTu(airUs, q.tune.tailTu) : q.tune.tailTu;
+            const uint32_t tailTu = ring ? q.ringLeadTu() : planned ? awdlUniTailTu(airUs, q.tune.tailTu) : q.tune.sameTailTu;
             if (blind || st.isPeerOnChanNow(dst, tsf, chan, tailTu, ring ? q.tune.backTu : q.tune.headTu)) {
+                if (cold && !st.isAwake(dst, tsf, nowMs, q.tune.coldTu, awdlUniTailTu(airUs, 0u))) return false;
                 // The ring needs the times of the tablet's own absence to be known; WMI_OFFCHAN_DATA_TX works without them.
-                const bool waits = ring || (planned && !blind && q.away.known && (q.autoOn ? p.fit : q.tune.offSelf != 0u));
+                const bool waits = ring || (planned && !blind && q.away.known && (cold || (q.autoOn ? p.fit : q.tune.offSelf != 0u)));
                 if (!waits || q.away.clear(tsf, tailTu, q.tune.backTu)) return true;
                 // A short frame costs little when it is lost at the edge of the absence, so it only waits inside.
                 if (q.autoOn && planned && e.len < kAwdlAmsduMinLen && q.away.clear(tsf, awdlUniTailTu(airUs, 0u), 0u)) return true;
@@ -2969,7 +3113,9 @@ void awdlUniPump(AwdlUniQueue &q, const AwdlEngineState &st, uint8_t chan, uint3
             }
             margin = margin || st.isPeerOnChanNow(dst, tsf, chan, 0u, 0u);
             return false;
-        }, [&](const uint8_t *dst) { return offchan && !blind && io.ringPeer(dst); });
+        }, [&](const uint8_t *dst) {
+            return offchan && !blind && (q.tune.coldTu == 0u || !st.isSparse(dst, chan)) && io.ringPeer(dst);
+        });
         const bool ring = idx >= 0 && q.entries[idx].ring;
         if (idx >= 0 && !room && !ring) {
             // Only now is the lack of room what holds a frame back.

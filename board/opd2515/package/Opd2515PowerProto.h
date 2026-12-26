@@ -216,6 +216,55 @@ inline uint32_t scmiReplyWordCount(uint32_t shmemLenBytes) {
     return (words > kScmiMaxPayloadWords) ? kScmiMaxPayloadWords : words;
 }
 
+// ---- The processor's hardware thermal limit ----
+// Each CPU cluster has a limiter in hardware below the governor. The CPU control processor answers for its threshold over a
+// transmit channel of its own (device tree: cpucp-sram, qcom,cpucp), in the vendor protocol of the stock kernel's
+// qti_dynamic_hw_trip.c: algorithm "dyntj", parameter 1.
+constexpr uint64_t kCpucpShmemPhys  = 0x1d838000ULL;
+constexpr uint64_t kCpucpTxPhys     = 0x18830000ULL;
+constexpr uint8_t  kScmiProtoVendor = 0x80u;
+constexpr uint8_t  kScmiVendorSet   = 0x10u;
+constexpr uint8_t  kScmiVendorGet   = 0x11u;
+// The firmware starts with 105 C, the stock device tree sets 95 C (cpu-hw-trip-0 and -1). No other value is ever written.
+constexpr uint32_t kWallMilliC      = 95000u;
+constexpr uint32_t kWallMinMilliC   = 80000u; // an answer below is not believed
+constexpr uint32_t kWallTries       = 60u;
+constexpr uint32_t kWallAgainMs     = 5000u;
+
+// The question for one cluster. Returns its words, 0 for a cluster that does not exist.
+inline uint32_t wallAskMsg(uint32_t (&out)[6], uint32_t cluster) {
+    if (cluster >= kScmiMaxDomains) return 0u;
+    out[0] = 0u;
+    out[1] = 0x746e7964u; // "dynt"
+    out[2] = 0x6au;       // "j"
+    out[3] = 1u;
+    out[4] = cluster;
+    out[5] = 0u;
+    return 5u;
+}
+
+// The same with the value to set. Returns its words.
+inline uint32_t wallSetMsg(uint32_t (&out)[6], uint32_t cluster) {
+    if (wallAskMsg(out, cluster) == 0u) return 0u;
+    out[5] = kWallMilliC;
+    return 6u;
+}
+
+// Only a cluster that has just answered with a higher threshold is written to; the driver never raises one.
+inline bool wallTooHigh(uint32_t milliC) { return milliC > kWallMilliC; }
+
+// After a round: do both clusters report the value or a stricter one? The firmware refuses it while its own limiter for a
+// long load is active.
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t (&milliC)[kScmiMaxDomains], uint32_t tries) {
+    bool all = true;
+    for (const uint32_t v : milliC) all = all && v >= kWallMinMilliC && !wallTooHigh(v);
+    return all ? kWallDone : tries < kWallTries ? kWallAgain : kWallGiveUp;
+}
+
+// One result for a transfer: 0 fine, -1 and below the firmware's own status, -100 and below no whole answer.
+inline int32_t wallRc(int rc, uint32_t answered) { return rc < 0 && answered == 0u ? rc - 100 : rc; }
+
 struct ScmiPerfDomainAttr {
     uint8_t  indexingMode;   // bit 25 of attributes
     uint32_t sustainedKhz;
@@ -347,12 +396,18 @@ inline bool scmiParseFastChannel(const uint32_t *out, uint32_t nwords, ScmiFastC
 // ============================================================================
 // 3. Battery Discharge-Only Power Calculation
 // ============================================================================
+// Convert raw PMIC-GLINK uA (positive = discharging) to macOS signed mA
+// (positive = charging) without signed overflow on INT32_MIN.
+inline int32_t batteryRawUaToSignedMa(int32_t rawIbatUa) {
+    return static_cast<int32_t>(-static_cast<int64_t>(rawIbatUa) / 1000LL);
+}
+
 inline void computeBatteryPower(int32_t vbatUv, int32_t rawIbatUa, Opd2515BatteryTelemetry *dst) {
     if (!dst) return;
     const int32_t mv = vbatUv / 1000;
     // Raw PMIC-GLINK sign: positive = discharging, negative = charging.
     // macOS / sys snap convention: negative = discharging, positive = charging.
-    const int32_t ma = -rawIbatUa / 1000;
+    const int32_t ma = batteryRawUaToSignedMa(rawIbatUa);
     dst->vbatMv = mv;
     dst->ibatMa = ma;
     dst->dischg = (rawIbatUa > 0) ? 1u : 0u;
@@ -681,6 +736,22 @@ inline bool groupTempKnown(int32_t group) { return group > 0; }
 // The hottest sensor stands in for a group of cores that has no temperature.
 inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return groupTempKnown(group) ? group : overall; }
 
+// The temperature the GPU's governor goes by. With kern.opd2515.thermal_blind on, the hottest sensor stands in for the
+// GPU's own as well.
+inline int32_t gpuTempDeciC(int32_t gpu, int32_t overall, uint32_t mode) { return mode != 0u ? groupTempDeciC(gpu, overall) : gpu; }
+
+// The GPU's pressure and its clock limit for each pressure. `blind` is what blindAction() says: anything but kSees sends the
+// GPU to its lowest step, 195 MHz, in every profile.
+constexpr uint32_t kBlindGpuMhz[4] = { 195u, 195u, 195u, 195u };
+struct GpuPressure {
+    uint8_t         pressure;
+    const uint32_t *capMhz;
+};
+inline GpuPressure gpuPressureNow(const ThermalPolicyParams &pol, uint8_t shell, uint8_t fused, uint8_t blind) {
+    if (blind != ThermalBlind::kSees) return { 3u, kBlindGpuMhz };
+    return { pol.gpuDecoupleDie ? shell : fused, pol.gpuShellCapMhz };
+}
+
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
     uint32_t ceilFloorIdx;
@@ -887,6 +958,60 @@ inline uint32_t lowPowerCpuCapIdx(const ScmiPerfLevel *levels, uint32_t count, u
     const uint32_t idx = scmiLevelAtMostKhz(levels, count, kLowPowerCpuCapKhz);
     return idx < capIdx ? idx : capIdx;
 }
+
+// kern.opd2515.cpu_disk: the CPU stays ready while the storage works. Between two requests the CPU waits and looks idle; at a
+// low clock or in the deep idle state C4 every request then takes longer to prepare. The storage driver's count of finished
+// commands shows the work, as Linux raises the clock for tasks that wait for storage. From 250 commands a second on the
+// clock is at least 1.7 GHz, the longer it lasts the higher, up to 1 GHz more; it ends 60 ms after the last ones.
+struct DiskFloor {
+    static constexpr uint32_t kFloorKhz = 1700000u;
+    static constexpr uint32_t kHoldMs   = 60u;
+    uint32_t last;     // the count at the last look
+    uint32_t run;      // looks with work, minus those without
+    uint32_t idleMs;   // since the last look with work
+    bool     seen;
+    bool     on;
+
+    // `ops`: the count, which may turn over; `spanMs`: since the last look. Returns the lowest clock in kHz, 0 for none.
+    uint32_t step(uint32_t ops, uint32_t spanMs) {
+        const uint32_t n = seen ? ops - last : 0u;
+        last = ops;
+        seen = true;
+        if (n >= 3u && n * 4u >= spanMs) {
+            on     = true;
+            idleMs = 0u;
+            if (run < 100u) ++run;
+        } else {
+            if (run != 0u) --run;
+            idleMs = spanMs < kHoldMs ? idleMs + spanMs : kHoldMs;
+            if (idleMs >= kHoldMs) on = false;
+        }
+        if (!on) return 0u;
+        return kFloorKhz + (run < 4u ? 0u : run < 12u ? 500000u : 1000000u);
+    }
+};
+
+// Low Power Mode, a hot die or case and an emergency come first: then the storage's work changes nothing.
+inline bool diskFloorAllowed(bool lowPower, uint8_t pressure, bool lowest) { return !lowPower && pressure < 2u && !lowest; }
+
+// How long from now no core goes deeper than WFI, in ms. It outlasts two of the governor's 12 ms ticks. Not with the screen off.
+inline uint32_t diskAwakeMs(uint32_t floorKhz, bool screenOff) { return floorKhz != 0u && !screenOff ? 30u : 0u; }
+
+// The level a cluster runs at: `next` is what the governor chose, coming from `prev`. The floor stays below every limit of
+// this tick (`limIdx`), and above 80 C it climbs no faster than the governor may.
+inline uint32_t diskFloorIdx(const ScmiPerfLevel *levels, uint32_t count, uint32_t floorKhz, uint32_t prev, uint32_t next,
+                             uint32_t limIdx, int32_t tempDeciC) {
+    if (floorKhz == 0u || count == 0u) return next;
+    uint32_t f = scmiLevelAtMostKhz(levels, count, floorKhz);
+    if (f > limIdx) f = limIdx;
+    if (tempDeciC > kThermalRiseGuardDeciC && f > prev + kThermalRiseMaxStep) f = prev + kThermalRiseMaxStep;
+    return next < f ? f : next;
+}
+
+// kern.opd2515.ddr_auto and `ddr auto on|off`. The start of the clock scaling, 75 s after boot, turns the memory's governor
+// on unless somebody has turned it off before.
+enum DdrAutoChoice : uint32_t { kDdrAutoUnset = 0u, kDdrAutoOff = 1u, kDdrAutoOn = 2u };
+inline bool ddrAutoAtStart(uint32_t choice) { return choice != kDdrAutoOff; }
 
 struct CpuGovDomainState {
     uint32_t curIdx;
@@ -1558,6 +1683,25 @@ constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (ol
 constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
 constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
 
+constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6: the left contact of the USB socket (usb_temp_adc_l)
+constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA AMUX6_THM_100K_PU, a pin of its own: the right contact (usb_temp_adc_r)
+constexpr uint16_t kAdc5ChBattCon     = 0x149u; // PM8550  GPIO 2: the battery's connector (batt_con_therm_adc)
+
+// The thermistors at and near the USB socket, for display (kern.opd2515.plug_temp). Two come in over a GPIO of their PMIC, which has an owner
+// in the SPMI arbiter's table. A pin that does not belong to this processor (EE 0) is neither measured nor are its registers read; one that does
+// is only read. The stock system has both without a pull and with the output off: otherwise the voltage is not the thermistor's.
+struct PlugNtc { const char *name; uint16_t ch, pinPpid; };   // pinPpid 0: no GPIO
+constexpr PlugNtc kPlugNtcs[] = {
+    { "left",      kAdc5ChPlugL,     0x78du },
+    { "right",     kAdc5ChPlugR,     0u },
+    { "usb-board", kAdc5ChSysTherm8, 0u },
+    { "battery",   kAdc5ChBattCon,   0x189u },
+};
+constexpr unsigned kPlugNtcCount = sizeof(kPlugNtcs) / sizeof(kPlugNtcs[0]);
+constexpr uint8_t kPinRegPull = 0x42u, kPinRegEn = 0x46u;
+inline bool plugPinOurs(uint32_t owner) { return (owner & 7u) == 0u; }
+inline bool plugPinMeasures(uint8_t pull, uint8_t en) { return (pull & 7u) == 5u && (en & 0x80u) == 0u; }
+
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).
 inline bool isAllowedAdc5Sdam0WriteOff(uint8_t off) {
@@ -2057,5 +2201,179 @@ inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
     }
     return 0u;
 }
+
+// ============================================================================
+// 17. Battery TimeRemaining / AvgTimeToEmpty / AvgTimeToFull / AtWarnLevel
+//     Pure integer, zero kernel deps; matches powerd & AppleSmartBattery semantics:
+//       - 65535 (0xffff) -> powerd kIOPSTimeRemainingUnknown (-1 / "(no estimate)")
+//       - Valid non-empty estimates clamped to [1, 1200] min (powerd 20h cap)
+//       - EMA smoothed current reset immediately on mode switch / channel reset
+// ============================================================================
+constexpr int32_t kBatteryTimeUnknown    = 65535;
+constexpr int32_t kBatteryTimeMaxMin     = 1200;
+constexpr int32_t kBatteryMinDischgEstMa = 20;
+constexpr int32_t kBatteryMinChgEstMa    = 50;
+constexpr int32_t kBatteryWarnPct        = 10;
+
+struct BatteryTimeEstimate {
+    int32_t timeRemaining;
+    int32_t avgTimeToEmpty;
+    int32_t avgTimeToFull;
+    bool    atWarnLevel;
+};
+
+// Decode PMIC-GLINK kPropCapacity (0..10000 centi-percent -> 0..100%) with strict
+// range validation; negative or > 10000 raw values are rejected instead of clamped.
+inline bool batteryDecodeSocPct(bool hasRaw, int32_t rawCentiPct, int32_t &outPct) {
+    if (!hasRaw || rawCentiPct < 0 || rawCentiPct > 10000) return false;
+    outPct = static_cast<int32_t>((static_cast<int64_t>(rawCentiPct) + 50LL) / 100LL);
+    if (outPct > 100) outPct = 100;
+    return true;
+}
+
+// Resolve current capacity in mAh: reject missing/negative values, and treat 0
+// (or < 1000 uAh truncating to 0 mAh) as invalid unless SOC is genuinely 0%.
+inline int32_t batteryResolveCurMah(bool hasCurUah, int32_t curUah,
+                                    bool hasPct, int32_t pct) {
+    if (!hasCurUah || curUah < 0) return -1;
+    const int32_t curMah = curUah / 1000;
+    if (curMah > 0) return curMah;
+    return (hasPct && pct == 0) ? 0 : -1;
+}
+
+// Resolve max capacity in mAh: prefer FullChargeCapacity (prop 17), fall back
+// to DesignCapacity (prop 16) when missing or <= 0 mAh.
+inline int32_t batteryResolveMaxMah(bool hasFullUah, int32_t fullUah,
+                                    bool hasDesignUah, int32_t designUah) {
+    if (hasFullUah && fullUah > 0) {
+        const int32_t fullMah = fullUah / 1000;
+        if (fullMah > 0) return fullMah;
+    }
+    if (hasDesignUah && designUah > 0) {
+        const int32_t designMah = designUah / 1000;
+        if (designMah > 0) return designMah;
+    }
+    return 0;
+}
+
+struct BatteryTimeEstimator {
+    uint8_t mode   = 0u; // 0=none, 1=discharging, 2=charging, 3=ac_idle_or_full
+    bool    hasAvg = false;
+    int32_t avgMa  = 0;
+
+    void reset() {
+        mode   = 0u;
+        hasAvg = false;
+        avgMa  = 0;
+    }
+
+    BatteryTimeEstimate update(bool present, bool ext, bool charging, bool full,
+                               bool hasPct, int32_t pct,
+                               bool hasCurMah, int32_t curMah,
+                               bool hasMaxMah, int32_t maxMah,
+                               bool hasMa, int32_t ma) {
+        if (!present) {
+            reset();
+            return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, false };
+        }
+
+        const bool warn = hasPct && !ext && pct >= 0 && pct <= kBatteryWarnPct;
+        const int32_t effMax = (hasMaxMah && maxMah > 0) ? maxMah : 0;
+        const bool validCurMah = hasCurMah && (curMah > 0 || (curMah == 0 && hasPct && pct == 0));
+        const int32_t effCur = validCurMah
+            ? curMah
+            : ((effMax > 0 && hasPct && pct >= 0 && pct <= 100)
+                   ? static_cast<int32_t>((static_cast<int64_t>(effMax) * pct + 50LL) / 100LL)
+                   : -1);
+
+        const uint8_t nextMode = !ext ? 1u : ((charging && !full) ? 2u : 3u);
+        if (nextMode != mode) {
+            mode   = nextMode;
+            hasAvg = false;
+            avgMa  = 0;
+        }
+
+        if (ext && full) {
+            hasAvg = false;
+            avgMa  = 0;
+            return { 0, kBatteryTimeUnknown, 0, warn };
+        }
+
+        if (ext && !charging) {
+            hasAvg = false;
+            avgMa  = 0;
+            return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+        }
+
+        if (ext) {
+            // Mode 2: ext && charging && !full
+            if (hasMa) {
+                if (ma > 0) {
+                    if (!hasAvg) {
+                        avgMa  = ma;
+                        hasAvg = true;
+                    } else {
+                        avgMa = static_cast<int32_t>(
+                            (3LL * static_cast<int64_t>(avgMa) + static_cast<int64_t>(ma) + 2LL) / 4LL);
+                    }
+                } else {
+                    hasAvg = false;
+                    avgMa  = 0;
+                    return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+                }
+            }
+
+            const int32_t remMah = (effMax > 0 && effCur >= 0 && effMax > effCur) ? (effMax - effCur) : 0;
+            if (effMax <= 0 || effCur < 0 || remMah == 0 || !hasAvg || avgMa < kBatteryMinChgEstMa) {
+                return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+            }
+
+            int64_t mins = (static_cast<int64_t>(remMah) * 60LL + static_cast<int64_t>(avgMa) / 2LL) /
+                           static_cast<int64_t>(avgMa);
+            if (mins < 1LL) mins = 1LL;
+            if (mins > kBatteryTimeMaxMin) mins = kBatteryTimeMaxMin;
+            const int32_t m = static_cast<int32_t>(mins);
+            return { m, kBatteryTimeUnknown, m, warn };
+        }
+
+        // Mode 1: !ext (discharging)
+        if (hasPct && pct <= 0 && effCur == 0) {
+            hasAvg = false;
+            avgMa  = 0;
+            return { 0, 0, kBatteryTimeUnknown, warn };
+        }
+
+        if (hasMa) {
+            if (ma < 0) {
+                int64_t mag = -static_cast<int64_t>(ma);
+                if (mag > static_cast<int64_t>(INT32_MAX)) {
+                    mag = static_cast<int64_t>(INT32_MAX);
+                }
+                if (!hasAvg) {
+                    avgMa  = static_cast<int32_t>(mag);
+                    hasAvg = true;
+                } else {
+                    avgMa = static_cast<int32_t>(
+                        (3LL * static_cast<int64_t>(avgMa) + mag + 2LL) / 4LL);
+                }
+            } else {
+                hasAvg = false;
+                avgMa  = 0;
+                return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+            }
+        }
+
+        if (effCur < 0 || !hasAvg || avgMa < kBatteryMinDischgEstMa) {
+            return { kBatteryTimeUnknown, kBatteryTimeUnknown, kBatteryTimeUnknown, warn };
+        }
+
+        int64_t mins = (static_cast<int64_t>(effCur) * 60LL + static_cast<int64_t>(avgMa) / 2LL) /
+                       static_cast<int64_t>(avgMa);
+        if (mins < 1LL) mins = 1LL;
+        if (mins > kBatteryTimeMaxMin) mins = kBatteryTimeMaxMin;
+        const int32_t m = static_cast<int32_t>(mins);
+        return { m, m, kBatteryTimeUnknown, warn };
+    }
+};
 
 } // namespace opd2515_power

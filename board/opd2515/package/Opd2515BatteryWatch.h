@@ -14,6 +14,11 @@ enum Value : uint8_t { kSoc = 0, kVolt, kCurr, kTemp, kOemTemp, kValues };
 constexpr uint32_t kNever    = 0xffffffffu;   // no good answer since the channel came up
 constexpr uint32_t kMaxAgeMs = 5000u;         // in a session each value is read every 500 ms; a lost answer costs 1.5 s, so this is three in a row
 
+// How old is a value that was read then (0 = never)?
+static inline uint32_t sampleAge(uint64_t at, uint64_t now) {
+    return at == 0u ? kNever : now <= at ? 0u : now - at < kNever ? static_cast<uint32_t>(now - at) : kNever - 1u;
+}
+
 // ---- The thermistor ----
 // Two properties tell the battery's temperature (12 and OPPO's 67). When the charge pumps start, the gauge reads about 8 C less and gets it
 // back when they stop (seen on the tablet: 38.0 -> 30.0 C and 30.0 -> 37.0 C). Property 67 follows within seconds, 12 in one step 10.7-11.2 s
@@ -91,6 +96,8 @@ struct BatterySample {
     int32_t  centiC;           // the hotter sensor, with the larger part of the pumps' step added back
     int32_t  oemCentiC;        // property 67 as read
     int32_t  hidden;
+    int32_t  vbusMv;
+    uint32_t vbusAgeMs;        // judge() does not look at it
 };
 
 enum Fault : uint8_t { kFine = 0, kNoChannel, kOldSoc, kOldVolt, kOldCurr, kOldTemp, kOddSoc, kOddVolt, kOddTemp };

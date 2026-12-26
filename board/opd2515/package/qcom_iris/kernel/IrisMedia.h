@@ -3,12 +3,14 @@
 /* The iris decoder as a stateful V4L2 decoder device, for the VideoToolbox host: sessions, the handful of ioctls a decoder client
  * uses (64-bit Linux layouts and numbers) and the dequeued buffers and events through a sink, as iris_vidc.c, iris_vdec.c and
  * iris_vb2.c give them to user space. Buffers are the client's memory (USERPTR): a queued buffer is mapped for the VPU from its
- * memory descriptor and stays mapped while the client queues the same memory at that index. The VPU writes pictures past the
- * CPU's caches: a client that reads one from memory it read before drops its cache lines over it first. */
+ * memory descriptor and stays mapped while the client queues the same memory at that index; or the client maps it itself and lends
+ * the mapping (iris_media_map). The VPU writes pictures past the CPU's caches: a client that reads one from memory it read before
+ * drops its cache lines over it first. */
 #ifndef QCOM_IRIS_MEDIA_H
 #define QCOM_IRIS_MEDIA_H
 #include <stdint.h>
 class IOMemoryDescriptor;
+struct QcomIrisBuffer;
 enum : unsigned { IrisMediaDecoder = 0, IrisMediaEncoder = 1, IrisMediaDevices = 2 };
 unsigned iris_media_devices(void);
 /* True once the VPU platform is ready. */
@@ -22,5 +24,10 @@ int iris_media_open(unsigned device, uint32_t *session);
 int iris_media_close(unsigned device, uint32_t session);
 int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *payload, uint32_t out, uint32_t in);
 /* VIDIOC_QBUF of a USERPTR buffer: `memory` holds the plane (prepared by the caller, at least the plane's length). */
-int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemoryDescriptor *memory);
+int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemoryDescriptor *memory, const QcomIrisBuffer *map = nullptr);
+/* A mapping of `memory` (prepared by the caller) that is the client's: queued with it (qbuf's `map`), at any index, the buffer is
+ * neither mapped nor its cache lines dropped there, and no queue takes the mapping away. The client lets it go once the buffer is
+ * back or the stream off, and before the memory's own complete(). */
+int iris_media_map(unsigned device, IOMemoryDescriptor *memory, uint64_t length, QcomIrisBuffer **map);
+void iris_media_unmap(QcomIrisBuffer *map);
 #endif

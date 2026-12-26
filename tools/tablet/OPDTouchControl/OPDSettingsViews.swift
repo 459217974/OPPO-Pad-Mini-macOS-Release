@@ -56,7 +56,6 @@ struct OPDTouchSettingsView: View {
 
             Section("基础触控开关") {
                 Toggle("自然滚动", isOn: Binding(get: { store.naturalScroll }, set: { store.bridge.setNaturalScrollValue($0) }))
-                Toggle("轻点点按", isOn: Binding(get: { store.tapToClick }, set: { store.bridge.setTapToClickValue($0) }))
                 Toggle("双指右键", isOn: Binding(get: { store.twoFingerRightClick }, set: { store.bridge.setTwoFingerRightClickValue($0) }))
                 Toggle("双击拖移", isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
             }
@@ -434,18 +433,21 @@ struct OPDDisplaySensorsSettingsView: View {
 
             Section("HiDPI 缩放倍率（8.8\" 1680×2520）") {
                 HStack(spacing: 10) {
-                    Button("2.0× 更多空间") { applyHiDpiScale(2.0) }
+                    Button("2.0× 默认") { applyHiDpiScale(2.0) }
                         .disabled(!availableScales.contains(2.0))
-                    Button("2.5× 推荐甜点") { applyHiDpiScale(2.5) }
+                    Button("2.5× 大字体") { applyHiDpiScale(2.5) }
                         .disabled(!availableScales.contains(2.5))
                     Button("2.625× 更大字体") { applyHiDpiScale(2.625) }
                         .disabled(!availableScales.contains(2.625))
                 }
                 if availableScales.count < Self.scales.count {
-                    Text("灰色的倍率在当前系统的显示模式中不存在。")
+                    Text("灰色的倍率需要先安装显示缩放配置（见文档「常见问题」Q3），重启后才能选。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Text("2.0× 逐像素显示，最清晰、最省电。其他倍率由显卡放大画面，文字略软，画面变化时耗电更多。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if !scaleStatus.isEmpty {
                     Text(scaleStatus)
                         .font(.caption)
@@ -504,22 +506,33 @@ struct OPDDisplaySensorsSettingsView: View {
 }
 
 enum OPDDisplayScale {
-    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation.
+    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation and at the refresh rate
+    /// in use. Each size has one mode per refresh rate.
     static func mode(for factor: Double) -> CGDisplayMode? {
         let d = opdResolveBuiltinDisplayID()
         guard let cur = CGDisplayCopyDisplayMode(d) else { return nil }
-        let long = Int((2520.0 / factor).rounded()), short = Int((1680.0 / factor).rounded())
-        let (tw, th) = cur.width > cur.height ? (long, short) : (short, long)
+        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(factor: factor, landscape: cur.width > cur.height)
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode]
-        return modes?.first { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }
+        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return nil }
+        return OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: modes.map {
+                OPDDisplayModeCandidate(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth, refreshRate: $0.refreshRate)
+            },
+            targetWidth: tw,
+            targetHeight: th,
+            preferredRefreshRate: cur.refreshRate
+        ).map { modes[$0] }
     }
 
     static func apply(_ mode: CGDisplayMode) -> CGError {
         var cfg: CGDisplayConfigRef?
         let err = CGBeginDisplayConfiguration(&cfg)
         guard err == .success else { return err }
-        CGConfigureDisplayWithDisplayMode(cfg, opdResolveBuiltinDisplayID(), mode, nil)
+        let modeErr = CGConfigureDisplayWithDisplayMode(cfg, opdResolveBuiltinDisplayID(), mode, nil)
+        guard modeErr == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            return modeErr
+        }
         return CGCompleteDisplayConfiguration(cfg, .permanently)
     }
 }
@@ -699,7 +712,7 @@ struct OPDPowerSystemSettingsView: View {
                 title: "显卡",
                 label: "卡死后自动恢复（试验功能）",
                 sw: .gpuRecover,
-                explanation: "默认关闭，尚未充分验证。开启后，显卡卡住约 10 秒会自动重启，画面短暂停住后继续，造成卡死的应用可能显示异常或退出。10 分钟内最多恢复 3 次。恢复失败时画面会一直停住，需要强制重启平板，未保存的内容会丢失。"
+                explanation: "默认关闭，尚未充分验证。开启后，显卡卡住约 10 秒会自动重启，画面短暂停住后继续，造成卡死的应用可能显示异常或退出。10 分钟内最多恢复 3 次。恢复失败或次数用完时，画面停住，平板会自动重启（开机不到 5 分钟时等满 5 分钟），未保存的内容会丢失。"
             )
 
             Section("菜单栏状态指示") {

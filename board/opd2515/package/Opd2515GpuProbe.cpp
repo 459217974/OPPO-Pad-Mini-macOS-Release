@@ -49,8 +49,10 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 bool    opd2515_low_power_active(void);
+extern "C" bool opd2515_sys_asleep(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" int reboot_kernel(int howto, char *message); // bsd/sys/reboot.h
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -2476,11 +2478,13 @@ struct GpuHangRegs {
 };
 struct GpuRecovery {
     volatile uint32_t on;                // kern.opd2515.gpu_recover, 0 at boot
-    volatile uint32_t dead;              // a restart failed: the GPU stays off until the next boot
-    volatile uint32_t force;             // kInjectRestart
+    volatile uint32_t dead;              // a restart failed or none was left: the GPU stays off until the next boot
+    volatile uint32_t force;             // kInjectRestart or kInjectLost
+    volatile uint32_t waiting;           // threads in opd2515_gpu_wait
     volatile uint32_t armed;             // kInjectApp or kInjectServer
     volatile uint32_t holdSeq;           // a test hang waits for this number at kHoldOff
     volatile uint32_t tries, refused, lastMs;
+    uint64_t bootMs;                     // recNowMs() when the GPU's thread started, soon after the boot
     uint32_t powerTries;                 // power-ups the last restart needed
     const char *volatile step;           // the step in progress, or the one that failed
     opd2515_gpu_recovery::Journal journal;
@@ -2493,6 +2497,8 @@ struct GpuRecovery {
     uint32_t faultRetired;               // the retired fence at that time
 };
 GpuRecovery gRec = {};
+opd2515_gpu_recovery::PowerDown gPowerDown = {};  // opd2515_gpu_sleep_begin()
+uint32_t gPowerDownMs = 0u;                       // the last time: how long it took to go off
 
 // Users of GMU, GX or SMMU registers outside the watchdog thread that hold none of the GPU's locks. gpuRecover closes the
 // gate and waits for them before it takes power away: an access without clocks is a bus error.
@@ -4293,9 +4299,26 @@ static void recReleaseHold() {
     settle();
 }
 
-// The part under the locks. Returns false with gRec.step set when the GPU could not be brought back.
+// The GPU is off, and the locks keep everybody else out until the sleep is over.
 __attribute__((noinline))
-static bool recRestartLocked(bool hang, uint32_t issued, uint32_t retired) {
+static uint64_t recSleepOff(uint64_t from) {
+    recStep("off for a sleep");
+    gPowerDownMs = static_cast<uint32_t>(recNowMs() - from);
+    gPowerDown.off();
+    for (;;) {
+        assert_wait(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT);
+        if (gPowerDown.mayWake()) break;
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+    (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+    return recNowMs();
+}
+
+// The part under the locks. Returns false with gRec.step set when the GPU could not be brought back. sleep: it stays off
+// until the sleep that asked is over; *t0 is when it went off or, after a sleep, when it began to come back.
+__attribute__((noinline))
+static bool recRestartLocked(bool hang, const char *stayOff, uint32_t issued, uint32_t retired, bool sleep, uint64_t *t0) {
     const bool prevQuiet = gWlogQuiet;
     gWlogQuiet = true;
     recStep("registers");
@@ -4323,10 +4346,17 @@ static bool recRestartLocked(bool hang, uint32_t issued, uint32_t retired) {
                                    hang && retired == gRec.stall.fence);
     gRec.regs.guiltySpace = gRec.plan.guiltySpace;
     for (uint32_t i = 0; i < kRingWords; ++i) gRec.savedRing[i] = gRingView[i];
+    if (ok && sleep) *t0 = recSleepOff(*t0);
     if (ok) {
         // Below every fence to come, so that BR waits for BV again in what is replayed.
         gFenceView[kBvFenceOff / 4u] = retired;
         recReleaseHold();
+        if (stayOff) {
+            recStep(stayOff);
+            ok = false;
+        }
+    }
+    if (ok) {
         const uint32_t first = gRec.plan.firstFence();
         ok = opd2515_gpu_recovery::powerCycle(gRec.powerTries, [first] { return recPowerOn(first); }, recPowerOffAgain,
                                               [](uint32_t ms) { IOSleep(ms); });
@@ -4347,10 +4377,35 @@ static bool recRestartLocked(bool hang, uint32_t issued, uint32_t retired) {
     return ok;
 }
 
-// The whole restart. `hang`: the ring stands still at gRec.stall.fence; otherwise the GPU has to be idle.
+// The GPU is off for good. The caller is the watchdog thread and holds nothing.
 __attribute__((noinline))
-static void gpuRecover(bool hang) {
-    const uint64_t t0 = recNowMs();
+static void recRestartTablet() {
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) == 0u) return;
+    bool told = false;
+    for (;;) {
+        if (__atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) == 0u) return;
+        const uint64_t upMs = recNowMs() - gRec.bootMs;
+        if (opd2515_gpu_recovery::mayRestartTablet(upMs, opd2515_sys_asleep())) break;
+        if (!told) sm8845_usbcon_printf("\r\n[gpu] recover: the GPU is lost, the restart waits (up %llu s); gpu_recover=0 calls it off\r\n",
+                                        (unsigned long long)(upMs / 1000ULL));
+        told = true;
+        IOSleep(500);
+    }
+    const auto waiting = [] { return __atomic_load_n(&gRec.waiting, __ATOMIC_SEQ_CST); };
+    (void)opd2515_gpu_recovery::allLeft(waiting, [](uint32_t ms) { IOSleep(ms); });
+    sm8845_usbcon_printf("\r\n[gpu] recover: the GPU is lost, restarting the tablet (%u still wait)\r\n", waiting());
+    IOLog("OPD2515-GPU: lost at \"%s\", restarting\n", gRec.step ? gRec.step : "-");
+    static char why[] = "GPU lost";
+    const int rc = reboot_kernel(0, why);  // comes back only when a shutdown is already under way
+    sm8845_usbcon_printf("\r\n[gpu] recover: restart rc=%d\r\n", rc);
+}
+
+// The whole restart. `hang`: the ring stands still at gRec.stall.fence; otherwise the GPU has to be idle. `stayOff`: the
+// GPU is only switched off and counts as lost; this says why. `sleep`: see recRestartLocked(); it counts as a restart for the
+// applications' drivers, not for the limit.
+__attribute__((noinline))
+static void gpuRecover(bool hang, const char *stayOff = nullptr, bool sleep = false) {
+    uint64_t t0 = recNowMs();
     __atomic_store_n(&gHwClosed, 1u, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&gHwUsers, __ATOMIC_SEQ_CST) != 0u) IOSleep(1);
     IOLockLock(gSubmitLock);
@@ -4363,12 +4418,14 @@ static void gpuRecover(bool hang) {
         IOSleep(1);
         retired = gFenceView[kFenceOff / 4u];
     }
-    const bool go = hang ? (issued != retired && retired == gRec.stall.fence) : issued == retired;
+    const bool go = hang ? (issued != retired && retired == gRec.stall.fence) : issued == retired && (!sleep || gTook.cx);
     bool ok = true;
     if (go) {
-        gRec.limit.note(t0);
-        gRec.tries = gRec.tries + 1u;
-        ok = recRestartLocked(hang, issued, retired);
+        if (!sleep) {
+            gRec.limit.note(t0);
+            gRec.tries = gRec.tries + 1u;
+        }
+        ok = recRestartLocked(hang, stayOff, issued, retired, sleep, &t0);
         gRec.lastMs = static_cast<uint32_t>(recNowMs() - t0);
         if (ok) {
             __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
@@ -4377,6 +4434,8 @@ static void gpuRecover(bool hang) {
             __atomic_store_n(&gApiUp, false, __ATOMIC_RELEASE);
             __atomic_add_fetch(&gRestartLost, 1u, __ATOMIC_ACQ_REL);
         }
+    } else if (sleep) {
+        gPowerDown.refuse();
     }
 
     IOLockUnlock(gHfiLock);
@@ -4390,6 +4449,7 @@ static void gpuRecover(bool hang) {
                          !go ? "not needed" : ok ? "OK" : "FAILED, GPU off until the next boot",
                          gRec.step ? gRec.step : "-", gRec.lastMs, retired, issued,
                          static_cast<int>(gRec.regs.guiltySpace), gRec.plan.replayed, gRec.plan.dropped);
+    if (!ok) recRestartTablet();
 }
 
 // A test hang in an entry of the driver itself: the ring waits for a number that only recReleaseHold writes.
@@ -4436,6 +4496,7 @@ static void gpuReportStall(uint32_t issued, uint32_t retired, uint32_t fsr) {
 }
 
 void runGpuProbe(void *arg, wait_result_t) {
+    gRec.bootMs = recNowMs();
     const unsigned rawLevel = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
     const unsigned mode     = rawLevel & 0xfu;
     const unsigned flags    = rawLevel & ~0xfu;
@@ -4596,8 +4657,13 @@ void runGpuProbe(void *arg, wait_result_t) {
                             gpuIfpcTick();
                         }
 
-                        if (__atomic_exchange_n(&gRec.force, 0u, __ATOMIC_ACQ_REL) != 0u) {
-                            gpuRecover(false);
+                        if (const uint32_t force = __atomic_exchange_n(&gRec.force, 0u, __ATOMIC_ACQ_REL);
+                            opd2515_gpu_recovery::forceCounts(force, __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) != 0u)) {
+                            gpuRecover(false, force == opd2515_gpu_recovery::kInjectLost ? "test" : nullptr);
+                            continue;
+                        }
+                        if (gPowerDown.wanted()) {
+                            gpuRecover(false, nullptr, true);
                             continue;
                         }
 
@@ -4628,15 +4694,19 @@ void runGpuProbe(void *arg, wait_result_t) {
                         // A hang makes frequency votes fail, which turns the governor off; a restart turns it on again.
                         if (gRec.stall.moved) dcvsWanted = __atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE);
                         if (gRec.stall.justStalled()) gpuReportStall(issued, retired, fsr);
-                        if (gRec.stall.stalled() && __atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) != 0u) {
-                            if (gRec.limit.allow(recNowMs())) {
-                                gpuRecover(true);
-                                __atomic_store_n(&gGpuDcvsWant, dcvsWanted, __ATOMIC_RELEASE);
-                            } else if (gRec.stall.justStalled()) {
+                        if (gRec.stall.stalled()) {
+                            using opd2515_gpu_recovery::OnHang;
+                            const OnHang next = opd2515_gpu_recovery::onHang(__atomic_load_n(&gRec.on, __ATOMIC_ACQUIRE) != 0u,
+                                                                             gRec.limit.allow(recNowMs()));
+                            if (next == OnHang::giveUp) {
                                 gRec.refused = gRec.refused + 1u;
-                                sm8845_usbcon_printf("\r\n[gpu] recover: %u restarts within %llu min, left alone\r\n",
+                                sm8845_usbcon_printf("\r\n[gpu] recover: %u restarts within %llu min, giving up\r\n",
                                                      opd2515_gpu_recovery::kMaxRestarts,
                                                      (unsigned long long)(opd2515_gpu_recovery::kWindowMs / 60000ULL));
+                            }
+                            if (next != OnHang::report) {
+                                gpuRecover(true, next == OnHang::giveUp ? "no restarts left" : nullptr);
+                                __atomic_store_n(&gGpuDcvsWant, dcvsWanted, __ATOMIC_RELEASE);
                             }
                         }
                     }
@@ -5105,6 +5175,11 @@ bool opd2515_gpu_agx_done(uint32_t fence) {
 }
 
 int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
+    struct Waiting {
+        Waiting() { __atomic_fetch_add(&gRec.waiting, 1u, __ATOMIC_SEQ_CST); }
+        ~Waiting() { __atomic_fetch_sub(&gRec.waiting, 1u, __ATOMIC_SEQ_CST); }
+    };
+    const Waiting waiting;
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
     for (;;) {
@@ -5310,6 +5385,42 @@ int opd2515_gpu_recover_set(uint32_t on) {
     return 0;
 }
 
+// The GPU's power goes away before a sleep, once everything submitted is done; the LLCC slices stay active. 0: it is off and
+// stays off until opd2515_gpu_sleep_end(). 1: no GPU runs, there is nothing to switch off. Below 0: the sleep must not
+// happen. -EBUSY: it was not idle, or its power is not ours to take, and it is as it was; after -EIO it is lost until a restart of the tablet.
+int opd2515_gpu_sleep_begin(uint32_t *ms) {
+    using namespace opd2515_gpu_recovery;
+    *ms = 0u;
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) return -EIO;
+    if (!opd2515_gpu_agx_up()) return 1;
+    if (!gRec.journal.jobs || !gRec.savedRing) return -ENOTSUP;
+    int rc = -ETIMEDOUT;
+    gPowerDown.ask();
+    for (uint32_t t = 0u; t < 8000u && rc == -ETIMEDOUT; t += 5u) {
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        IOSleep(5);
+        const uint32_t seen = gPowerDown.seen();
+        if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) rc = -EIO;
+        else if (seen & kPowerIsOff) rc = 0;
+        else if (seen & kPowerRefused) rc = -EBUSY;
+    }
+    if (rc != 0) gPowerDown.back();
+    *ms = gPowerDownMs;
+    return rc;
+}
+
+// Asks for the power again and does not wait: a submission waits for the GPU by itself.
+void opd2515_gpu_sleep_end(void) {
+    gPowerDown.back();
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+}
+
+// Whether it runs again after that: 1 = yes, 0 = its thread is still at it, below 0 = it is lost.
+int opd2515_gpu_sleep_back(void) {
+    if (__atomic_load_n(&gRec.dead, __ATOMIC_ACQUIRE) != 0u) return -EIO;
+    return (gPowerDown.seen() & opd2515_gpu_recovery::kPowerIsOff) == 0u && __atomic_load_n(&gHwClosed, __ATOMIC_SEQ_CST) == 0u ? 1 : 0;
+}
+
 // kern.opd2515.gpu_recover_inject, for tests by root. A test hang needs the recovery on: without it the picture stands still.
 int opd2515_gpu_recover_inject(uint32_t what) {
     using namespace opd2515_gpu_recovery;
@@ -5322,8 +5433,8 @@ int opd2515_gpu_recover_inject(uint32_t what) {
         err = ENXIO;
     } else if (what == kInjectRelease) {
         recReleaseHold();
-    } else if (what == kInjectRestart) {
-        __atomic_store_n(&gRec.force, 1u, __ATOMIC_RELEASE);
+    } else if (what == kInjectRestart || what == kInjectLost) {
+        __atomic_store_n(&gRec.force, what, __ATOMIC_RELEASE);
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
     } else if (what == kInjectKernel) {
         if (ringRoom(40u)) (void)ringPushKernelEntry(true);

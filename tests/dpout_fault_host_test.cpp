@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "Opd2515DispGate.h"
 #include "Opd2515DpuFault.h"
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -38,6 +39,8 @@ static struct {
     uint32_t directFlips, directFaults, lastIova, lastStride, lastDstX, lastDstY, lastDstW, lastDstH;
 } gDpo = {true, &gLocks[1], 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 static int opd2515_dpout_is_hw_on() { return gDpo.hwOn != 0u; }
+static opd2515_dispgate::Gate gPower = {};   // shut while the display has no power
+struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gPower) {} };
 
 #include "dpout_fault_driver.inc"
 
@@ -155,6 +158,13 @@ static void run(bool hupcf) {
     CHECK(opd2515_dpu_fault_inject(9u, false));
     frames(60u, behind, direct);
     CHECK(direct == 60u && gPanelFaults.seen == panel + 9u && gPanelFaults.mode == opd2515_dpufault::kPaused);
+    // A fault that switching the display off leaves behind is no picture's: nobody takes it before the rebuild does.
+    const uint32_t dpout = gDpoFaults.seen;
+    opd2515_dispgate::close(gPower);
+    gSmmu.reg[kBank + 0x58u] = 2u;
+    CHECK(!opd2515_dpu_direct_ok() && gPanelFaults.seen == panel + 9u && gDpoFaults.seen == dpout && gSmmu.reg[kBank + 0x58u] == 2u);
+    gSmmu.reg[kBank + 0x58u] = 0u;
+    opd2515_dispgate::open(gPower);
     gDpo.hwOn = 0u;
     CHECK(!opd2515_dpu_fault_inject(1u, true) && opd2515_dpu_fault_inject(0u, true));
     gDpo.hwOn = 1u;

@@ -49,7 +49,7 @@ hdiutil detach out/relocate/os && hdiutil detach out/relocate/systemos
 
 ### 26C62 的结果
 
-40 条全部有结果：36 条完全匹配，4 条的位置经反汇编对照后确认。没有在平板上测试。
+下表的 40 条全部有结果：36 条完全匹配，4 条的位置经反汇编对照后确认。没有在平板上测试。`dyld_shared_cache_arm64e.03` 的 `5af8268`（QuartzCore，显示缩放）不在表里，它在 26C62 中的位置还没有查。
 
 | 文件 | 条数 | 偏移变化 |
 | :--- | :--- | :--- |
@@ -66,7 +66,7 @@ hdiutil detach out/relocate/os && hdiutil detach out/relocate/systemos
 
 ### 26C91（27.3.1）的结果
 
-40 条全部有结果：36 条完全匹配，4 条的位置经反汇编对照后确认（`447874`、`44802c`、`cf2ec`、`.17` 的 `162dcac`），写在 `text-fixup-places.toml`。新值在 `board.toml` 的 `[os_overrides."macos-27.3.1-26C91".payload]`。没有在平板上测试。
+41 条全部有结果：37 条完全匹配，4 条的位置经反汇编对照后确认（`447874`、`44802c`、`cf2ec`、`.17` 的 `162dcac`），写在 `text-fixup-places.toml`。新值在 `board.toml` 的 `[os_overrides."macos-27.3.1-26C91".payload]`，顺序与 `[payload]` 相同；在 `[payload]` 增删条目时，这里要同时改。QuartzCore 显示缩放的 `5af8268` 在 26C91 中是 `5ba0b40`。没有在平板上测试。
 
 `MenuBarAgent`、`rapportd`、`sharingd`、`appstoreagent` 与 26C62 逐字节相同；共享缓存与 26C62 不同，偏移不能共用。
 

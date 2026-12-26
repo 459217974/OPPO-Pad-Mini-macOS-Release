@@ -111,6 +111,7 @@ static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0
 #define SHENG_AWDL_TRAFFIC_SLOTS            16u
 #define SHENG_AWDL_TRAFFIC_NAME_MAX         48u
 #define SHENG_AWDL_SERVICE_TLVS_MAX         2048u
+#define SHENG_AWDL_MIF_SVC_TLVS_MAX         1536u /* what the driver stores for the MIF; it would cut a longer list inside a record */
 #define SHENG_AWDL_SVC_EXPAND_MAX           0x1ffu /* name/rdata expansion cap (putAsNameD2Dv1, compressAwdl) */
 #define SHENG_AWDL_SYNC_TEMPLATE_MAX        512u
 #define SHENG_AWDL_ADVERTISERS_MAX          8u
@@ -1022,15 +1023,16 @@ static inline size_t sheng_awdl_svc_emit(struct sheng_awdl_ioctl_state *st, cons
 }
 
 /* Service names allowed in on-air 0x02 ServiceResponse TLVs (stored in __DATA_CONST to preserve __TEXT
- * headroom). Tier 1 (priority 1): AirDrop/AirPlay/RAOP plus macOS 27 Rapport pairing services.
- * Tier 2 (priority 2): Continuity services (_companion-link, _rdlink, _remotepairing, _sidecar,
- * _continuity). Tier 1 records are always emitted ahead of Tier 2 so Continuity services can never
- * evict AirDrop/AirPlay/pairing TLVs if the MIF TLV buffer fills up. */
+ * headroom). Tier 1 (priority 1): AirDrop (incl. AirDropNW _asquic._udp)/AirPlay/RAOP plus macOS 27
+ * Rapport pairing services. Tier 2 (priority 2): Continuity services (_companion-link, _rdlink,
+ * _remotepairing, _sidecar, _continuity). Tier 1 records are always emitted ahead of Tier 2 so
+ * Continuity services can never evict AirDrop/AirPlay/pairing TLVs if the MIF TLV buffer fills up. */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_priority(const uint8_t *name, size_t name_len) {
   static const char kAllowCore[][28] SHENG_AWDL_DC = {
     "airplay",
     "raop",
     "airdrop",
+    "asquic",
     "appsvcprepair",
     "applicationservicepairing",
   };
@@ -1062,7 +1064,9 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
     struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops) {
   if (!st || !ops || !ops->set_service_tlvs) return;
   uint8_t *out = st->service_tlvs_scratch;
-  const size_t cap = sizeof(st->service_tlvs_scratch);
+  const size_t cap = sizeof(st->service_tlvs_scratch) < SHENG_AWDL_MIF_SVC_TLVS_MAX
+                         ? sizeof(st->service_tlvs_scratch)
+                         : SHENG_AWDL_MIF_SVC_TLVS_MAX;
   struct sheng_awdl_svc_rec r;
   size_t name_len = 0u;
 

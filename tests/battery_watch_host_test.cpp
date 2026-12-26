@@ -167,6 +167,18 @@ void testJudge() {
     assert(cellMv(s, 0u) == 4000u && cellMv(s, 3990u) == 4000u && cellMv(s, 4555u) == 4555u && cellMv(s, 9000u) == 4000u);
 }
 
+void testAge() {
+    assert(sampleAge(0u, 0u) == kNever && sampleAge(0u, 99999u) == kNever);
+    assert(sampleAge(1000u, 1000u) == 0u && sampleAge(1000u, 900u) == 0u && sampleAge(1000u, 1500u) == 500u);
+    assert(sampleAge(1u, 1ULL << 40) == kNever - 1u);
+    // Read, then an hour of sleep, then half a second: too old by the clock that runs on, fresh by the one that stands still.
+    BatterySample s = good();
+    for (uint32_t &a : s.ageMs) a = sampleAge(5000u, 5000u + 3600000u + 500u);
+    assert(judge(s) != kFine);
+    for (uint32_t &a : s.ageMs) a = sampleAge(5000u, 5000u + 500u);
+    assert(judge(s) == kFine);
+}
+
 void testRest() {
     SampleRest r = {};
     assert(restOver(r, 5u));
@@ -187,6 +199,7 @@ int main() {
     testLooseThermistor();
     testTwoSensors();
     testJudge();
+    testAge();
     testRest();
     printf("battery_watch_host_test: ALL PASSED\n");
     return 0;

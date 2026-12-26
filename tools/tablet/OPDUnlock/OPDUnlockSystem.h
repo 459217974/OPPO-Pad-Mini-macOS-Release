@@ -628,7 +628,7 @@ inline bool accountCredentialsAvailable() {
 }
 
 // Adds the tag of needsSecureTokenDisabledTag() to the main account, so that its password can be changed in System
-// Settings, and to every account with a SecureToken, so that it can log in without the credential selectors.
+// Settings, and to every account with a SecureToken, so that only its hash counts without the credential selectors.
 // Returns false when an account could not be read or changed. `added` counts the changed accounts.
 inline bool ensureLocalPasswordsUsable(int &added) {
     const bool credentialsAvailable = accountCredentialsAvailable();

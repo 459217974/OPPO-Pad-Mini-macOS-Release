@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Scaled HiDPI modes of the built-in panel of the OPPO Pad Mini, read by SkyLight when the display connects.
+  SkyLight names the file after the vendor (0x610, built-in display) and the product. The panel's product number reads as
+  'unkn' (0x756e6b6e), because SkyLight only takes a built-in panel's number from text of the form "A<decimal>".
+  Resolutions are big-endian 32-bit width and height in pixels: 840x1260 points as the default (2x),
+  then 1344x2016 (2.5x) and 1280x1920 (2.625x).
+-->
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>1970170734</integer>
+	<key>DisplayProductName</key>
+	<string>OPD2515 OLED P3</string>
+	<key>DisplayVendorID</key>
+	<integer>1552</integer>
+	<key>IOGFlags</key>
+	<integer>4</integer>
+	<key>default-resolution</key>
+	<data>AAADSAAABOwAAAAA</data>
+	<key>scale-resolutions</key>
+	<array>
+		<data>AAAFQAAAB+A=</data>
+		<data>AAAFAAAAB4A=</data>
+	</array>
+</dict>
+</plist>

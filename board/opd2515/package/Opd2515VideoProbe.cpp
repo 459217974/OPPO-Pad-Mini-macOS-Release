@@ -9,7 +9,7 @@
 //   - apps-SMMU:    1 shared 4 KiB live CB (ArmSmmu4KLive) in [8..77], ACTLR=0x103,
 //                   4 NS SIDs {0x1940, 0x1943, 0x1944, 0x1a20} in SMRs >= 10
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
-//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status
+//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1]
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -23,6 +23,7 @@
 #include "Opd2515VideoProto.h"
 #include "QcomIrisAv1.h"
 #include "QcomIrisDevice.h"
+#include "VtKeep.h"
 extern "C" {
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
@@ -40,13 +41,15 @@ int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
 extern volatile uint32_t iris_media_stats[14];
-extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
+extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_joined;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped, vt_host_frames_copied;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
 extern char              vt_host_trace[64][112];
 extern volatile uint32_t vt_host_trace_count;
+extern volatile uint32_t vt_host_keep;
+extern vtwire::KeepCounts vt_host_kept;
 }
 
 using namespace opd2515_video;
@@ -1033,13 +1036,14 @@ static void doVideoStatus() {
                          gV.core.session_errors, gV.core.system_errors, gV.core.last_error, gV.core.recoveries);
     sm8845_usbcon_printf(
         "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u "
-        "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u copied=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\r\n",
+        "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u copied=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u joined=%u\r\n",
         vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped,
         iris_media_stats[0], iris_media_stats[1], iris_media_stats[2],
         iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
         iris_media_stats[4], iris_media_stats[5],
         vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_copied, vt_host_frames_dropped, vt_host_frames_skipped,
-        vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+        vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies,
+        vt_host_frames_joined);
     const uint32_t tc = vt_host_trace_count;
     if (tc > 0 && (vt_host_errors > 0 || native_video_fw_errors > 0)) {
         const uint32_t start = tc > 4 ? tc - 4 : 0;
@@ -1110,7 +1114,29 @@ static void setVideoAv1(const char *text) {
     }
 }
 
-enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5, kCmdAv1 = 6 };
+// "video keep": the pool surfaces kept ready between pictures (VtKeep.h)
+__attribute__((noinline))
+static void doVideoKeep() {
+    const vtwire::KeepCounts &k = vt_host_kept;
+    sm8845_usbcon_printf("\r\n[video] keep surfaces %u: hits=%u misses=%u (changed=%u refused=%u, %u scattered) evicted=%u expired=%u tight=%u idle=%llu KB\r\n",
+                         vt_host_keep, k.hits, k.misses, k.changed, k.refused, k.scattered, k.evicted, k.expired, k.tight,
+                         static_cast<unsigned long long>(k.idleBytes >> 10));
+    using Why = vtwire::KeepDiffers;
+    const auto why = [](Why reason) { return vt_host_kept.differs[static_cast<unsigned>(reason)]; };
+    sm8845_usbcon_printf("[video] changed: address=%u gone=%u split=%u unwired=%u object=%u offset=%u page=%u; last kept at %#llx of its VM object\r\n",
+                         why(Why::Address), why(Why::Gone), why(Why::Split), why(Why::Unwired), why(Why::Object), why(Why::Offset),
+                         why(Why::Page), static_cast<unsigned long long>(k.objectOffset));
+}
+
+// "video keep", "video keep 0|1": the switch is kern.opd2515.vt_keep's, from the next picture on. False: neither.
+static bool setVideoKeep(const char *text) {
+    if (!*text) return true;
+    if (text[0] != ' ' || (text[1] != '0' && text[1] != '1') || text[2]) return false;
+    vt_host_keep = static_cast<uint32_t>(text[1] - '0');
+    return true;
+}
+
+enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5, kCmdAv1 = 6, kCmdKeep = 7 };
 static volatile uint32_t gPending = kCmdNone;
 static volatile uint32_t gBusy    = 0u;
 
@@ -1123,6 +1149,7 @@ static void videoWorker(void *, wait_result_t) {
     case kCmdStatus: doVideoStatus(); break;
     case kCmdVtOn:   doVideoVtOn();   break;
     case kCmdAv1:    doVideoAv1();    break;
+    case kCmdKeep:   doVideoKeep();   break;
     default: break;
     }
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
@@ -1150,6 +1177,7 @@ static int parseVideoCmd(const char *line) {
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
     if (strcmp(line, "video av1") == 0)       { dispatchVideo(kCmdAv1);    return 1; }
     if (strncmp(line, "video av1 ", 10) == 0) { setVideoAv1(line + 10);    return 1; }
+    if (strncmp(line, "video keep", 10) == 0 && setVideoKeep(line + 10)) { dispatchVideo(kCmdKeep); return 1; }
     return 0;
 }
 
@@ -1254,6 +1282,24 @@ void QcomIrisDeviceReleaseInternal(void *handle) {
     if (!b) return;
     QcomIrisDeviceRelease(b);
     IOFreeType(b, QcomIrisBuffer);
+}
+
+// Nobody decodes or encodes and the block has no power.
+extern "C" bool opd2515_video_idle(void) {
+    if (!gV.ready || !gV.lock) return true;
+    IOLockLock(gV.lock);
+    const bool idle = !gV.core.powered;
+    IOLockUnlock(gV.lock);
+    return idle;
+}
+
+// Its rail was off: the next use votes for the rail and sets up the clock controller again.
+extern "C" void opd2515_video_rail_lost(void) {
+    if (!gV.ready || !gV.lock) return;
+    IOLockLock(gV.lock);
+    gV.rpmhVoted = false;
+    gV.ccInited = false;
+    IOLockUnlock(gV.lock);
 }
 
 extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,

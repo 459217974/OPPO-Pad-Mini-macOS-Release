@@ -204,8 +204,8 @@ final class OPDLockScreenCoordinator {
         }
     }
 
-    // Trackpad mode without tap-to-click leaves no way to reach the password field, so the lock
-    // screen always takes direct touches. The flag survives a restart of this process.
+    // The lock screen always takes direct touches, so one touch reaches the password field without
+    // moving a pointer there first. The flag survives a restart of this process.
     private static let trackpadModeKey = "KbdLockScreenRestoreTrackpadMode"
     private static let touchMode: UInt32 = 1
     private static let trackpadMode: UInt32 = 4

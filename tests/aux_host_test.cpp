@@ -38,6 +38,30 @@ void testRtcLogic() {
     assert(cell2 == cell + 60u);
 }
 
+void testRtcBuildDateFloor() {
+    // Expected values: UTC midnight of the civil date (calendar.timegm) minus 86400.
+    assert(rtcParseCompileDateFloor("Dec 25 2026") == 1798070400ULL);
+    assert(rtcParseCompileDateFloor("Jan  1 2026") == 1767139200ULL);
+    assert(rtcParseCompileDateFloor("Feb 29 2028") == 1835308800ULL);
+    assert(rtcParseCompileDateFloor("Mar  1 2028") == 1835395200ULL);
+    // SOURCE_DATE_EPOCH=0, lower bound, localized, day-first, empty and null input.
+    static const char *const kBadDates[] = {
+        "Jan  1 1970", "Jan  1 2024", "2026年12月25日", "25 Dec 2026", ""
+    };
+    for (const char *bad : kBadDates) {
+        assert(rtcParseCompileDateFloor(bad) == kRtcMinValidUnix);
+    }
+    assert(rtcParseCompileDateFloor(nullptr) == kRtcMinValidUnix);
+
+    const uint64_t floorSec = 1798070400ULL;
+    uint64_t wall = 0u;
+    assert(rtcResolveWallSeconds(false, 50000u, 1798150000u, floorSec, wall) == kRtcWallFloorReadFail && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 0u, floorSec, wall) == kRtcWallFloorBadCell && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 0x12345678u, floorSec, wall) == kRtcWallFloorBadCell && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 1767225600u, floorSec, wall) == kRtcWallFloorStale && wall == floorSec);
+    assert(rtcResolveWallSeconds(true, 50000u, 1798150000u, floorSec, wall) == kRtcWallHardware && wall == 1798200000ULL);
+}
+
 void testChargeLimit() {
     ChargeLimitState st = {};
     chargeLimitInit(st, true, 80u);
@@ -1086,6 +1110,7 @@ void testHallCover() {
 
 int main() {
     testRtcLogic();
+    testRtcBuildDateFloor();
     testChargeLimit();
     testRechargeThresholds();
     testRecharge();
@@ -1100,6 +1125,6 @@ int main() {
     testEndOfChargeAsleep();
     testAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

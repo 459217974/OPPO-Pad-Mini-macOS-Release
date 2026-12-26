@@ -119,6 +119,12 @@ static void testBatteryAndFbPerf() {
     computeBatteryPower(4047000, -1486000, &bt);
     assert(bt.vbatMv == 4047 && bt.ibatMa == 1486 && bt.dischg == 0u && bt.powerMw == 0);
 
+    // Extreme rawIbatUa values must not trigger signed negation overflow UB
+    computeBatteryPower(4000000, INT32_MIN, &bt);
+    assert(bt.vbatMv == 4000 && bt.ibatMa == 2147483 && bt.dischg == 0u && bt.powerMw == 0);
+    computeBatteryPower(4000000, INT32_MAX, &bt);
+    assert(bt.vbatMv == 4000 && bt.ibatMa == -2147483 && bt.dischg == 1u && bt.powerMw == 0);
+
     // fb perf O(1) histogram percentiles
     uint32_t hist[kFbDtBins] = {};
     // 98 frames at 8.33 ms (bin 33 = 8250..8500 us), 2 frames at 16.5 ms (bin 66)
@@ -719,6 +725,20 @@ static void testWave3AThermalNtcRoDecoders() {
     assert(decodePmicTempAlarmStage(0xffu) == 3u);
 }
 
+// The USB socket's thermistors: channel numbers and pins from the stock device tree (usb_temp_adc_l/r, usb_con_therm_adc, batt_con_therm_adc),
+// peripheral ids as in Linux' pinctrl-spmi-gpio.c: PMIC number, then 0x88 for GPIO 1 and one more for every further pin.
+static void testPlugNtc() {
+    assert(kPlugNtcCount == 4u);
+    assert(kPlugNtcs[0].ch == 0x74bu && kPlugNtcs[0].pinPpid == ((7u << 8) | (0x88u + 5u)));
+    assert(kPlugNtcs[1].ch == 0x749u && kPlugNtcs[1].pinPpid == 0u);
+    assert(kPlugNtcs[2].ch == 0x747u && kPlugNtcs[2].pinPpid == 0u);
+    assert(kPlugNtcs[3].ch == 0x149u && kPlugNtcs[3].pinPpid == ((1u << 8) | (0x88u + 1u)));
+    for (uint32_t ee = 0u; ee < 8u; ++ee) assert(plugPinOurs(0x1230u << 4 | ee) == (ee == 0u));
+    assert(plugPinMeasures(0x05u, 0x00u) && plugPinMeasures(0x05u, 0x03u));
+    assert(!plugPinMeasures(0x05u, 0x80u));                       // output on
+    for (uint8_t pull = 0u; pull < 5u; ++pull) assert(!plugPinMeasures(pull, 0x00u));
+}
+
 static void testWave3BAdc5Gen3Ntc() {
     // 1. Strict adc-sdam0 write offset whitelist (NEVER allows header 0x40..0x44 or TM regs)
     assert(isAllowedAdc5Sdam0WriteOff(0x4bu));
@@ -966,6 +986,274 @@ static void testGov12msTickTimingContracts() {
 }
 
 #include "../board/opd2515/package/Opd2515AuxProto.h"
+#include "../board/opd2515/package/Opd2515ChargeRules.h"
+static void testBatteryTimeEstimate() {
+    static constexpr int32_t kUnk = kBatteryTimeUnknown;
+
+    // 1. Discharging steady-state + EMA spike smoothing + missing-current hold
+    BatteryTimeEstimator est = {};
+    auto r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -1000);
+    assert(r.timeRemaining == 240 && r.avgTimeToEmpty == 240 && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+    assert(est.mode == 1u && est.hasAvg && est.avgMa == 1000);
+
+    // Transient -5000 mA spike is smoothed to (3*1000 + 5000 + 2)/4 = 2000 mA -> 120 min (not 48 min)
+    r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -5000);
+    assert(est.avgMa == 2000);
+    assert(r.timeRemaining == 120 && r.avgTimeToEmpty == 120 && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+
+    // Missing current sample in same mode retains smoothed EMA
+    r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, false, 0);
+    assert(est.avgMa == 2000 && r.timeRemaining == 120 && r.avgTimeToEmpty == 120 && r.avgTimeToFull == kUnk);
+
+    // Return toward -1000 mA: (3*2000 + 1000 + 2)/4 = 1750 mA -> (4000*60 + 875)/1750 = 137 min
+    r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -1000);
+    assert(est.avgMa == 1750 && r.timeRemaining == 137 && r.avgTimeToEmpty == 137 && r.avgTimeToFull == kUnk);
+
+    // 2. Discharging low current (< 20 mA) returns 65535; boundary 20 mA estimates normally
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, true, 100, true, 8059, true, -19);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, true, 100, true, 8059, true, -20);
+    assert(r.timeRemaining == 300 && r.avgTimeToEmpty == 300 && r.avgTimeToFull == kUnk);
+
+    // 3. Discharging upper clamp 1200 min (very low current / large capacity)
+    est.reset();
+    r = est.update(true, false, false, false, true, 99, true, 8000, true, 8059, true, -20);
+    assert(r.timeRemaining == kBatteryTimeMaxMin && r.avgTimeToEmpty == kBatteryTimeMaxMin && r.avgTimeToFull == kUnk);
+    est.reset();
+    r = est.update(true, false, false, false, true, 99, true, 8000, true, 8059, true, -300);
+    assert(r.timeRemaining == kBatteryTimeMaxMin && r.avgTimeToEmpty == kBatteryTimeMaxMin);
+
+    // 4. Discharging lower clamp 1 min when pct > 0 with valid positive capacity
+    est.reset();
+    r = est.update(true, false, false, false, true, 1, true, 5, true, 8059, true, -1000);
+    assert(r.timeRemaining == 1 && r.avgTimeToEmpty == 1 && r.avgTimeToFull == kUnk && r.atWarnLevel);
+    est.reset();
+    r = est.update(true, false, false, false, true, 1, true, 1, true, 8059, true, -1000);
+    assert(r.timeRemaining == 1 && r.avgTimeToEmpty == 1 && r.avgTimeToFull == kUnk && r.atWarnLevel);
+
+    // 4b. Zero / < 1000 uAh curMah conflicting with positive SOC falls back to SOC * maxMah
+    assert(batteryResolveCurMah(false, 4000000, true, 50) == -1);
+    assert(batteryResolveCurMah(true, -1000, true, 50) == -1);
+    assert(batteryResolveCurMah(true, 0, true, 50) == -1);
+    assert(batteryResolveCurMah(true, 999, true, 50) == -1);
+    assert(batteryResolveCurMah(true, 0, false, 0) == -1);
+    assert(batteryResolveCurMah(true, 999, false, 0) == -1);
+    assert(batteryResolveCurMah(true, 0, true, 0) == 0);
+    assert(batteryResolveCurMah(true, 999, true, 0) == 0);
+    assert(batteryResolveCurMah(true, 1000, true, 1) == 1);
+    assert(batteryResolveCurMah(true, 4000500, true, 50) == 4000);
+
+    for (int32_t rawCurUah : { 0, 999 }) {
+        const int32_t cur50 = batteryResolveCurMah(true, rawCurUah, true, 50);
+        assert(cur50 == -1);
+        est.reset();
+        r = est.update(true, false, false, false, true, 50, cur50 >= 0, cur50, true, 8059, true, -500);
+        assert(r.timeRemaining == 484 && r.avgTimeToEmpty == 484 && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+        est.reset();
+        r = est.update(true, true, true, false, true, 50, cur50 >= 0, cur50, true, 8059, true, 500);
+        assert(r.timeRemaining == 483 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 483 && !r.atWarnLevel);
+        // Without maxMah fallback, returns 65535
+        est.reset();
+        r = est.update(true, false, false, false, true, 50, cur50 >= 0, cur50, false, 0, true, -500);
+        assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+        // Genuine 0% SOC preserves empty semantics
+        const int32_t cur0 = batteryResolveCurMah(true, rawCurUah, true, 0);
+        assert(cur0 == 0);
+        est.reset();
+        r = est.update(true, false, false, false, true, 0, cur0 >= 0, cur0, true, 8059, true, -500);
+        assert(r.timeRemaining == 0 && r.avgTimeToEmpty == 0 && r.avgTimeToFull == kUnk && r.atWarnLevel);
+    }
+    // Depth-in-defense inside update(): direct hasCurMah=true, curMah=0 with pct=50 also falls back
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, true, 0, true, 8059, true, -500);
+    assert(r.timeRemaining == 484 && r.avgTimeToEmpty == 484 && r.avgTimeToFull == kUnk);
+    est.reset();
+    r = est.update(true, true, true, false, true, 50, true, 0, true, 8059, true, 500);
+    assert(r.timeRemaining == 483 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 483);
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, true, 0, false, 0, true, -500);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+
+    // 4c. Protocol centi-percent SOC decoder (0..10000) validation & rounding boundaries
+    int32_t decPct = -99;
+    assert(!batteryDecodeSocPct(false, 5000, decPct));
+    assert(!batteryDecodeSocPct(true, -1, decPct));
+    assert(!batteryDecodeSocPct(true, 10001, decPct));
+    assert(batteryDecodeSocPct(true, 0, decPct) && decPct == 0);
+    assert(batteryDecodeSocPct(true, 49, decPct) && decPct == 0);
+    assert(batteryDecodeSocPct(true, 50, decPct) && decPct == 1);
+    assert(batteryDecodeSocPct(true, 1049, decPct) && decPct == 10);
+    assert(batteryDecodeSocPct(true, 1050, decPct) && decPct == 11);
+    assert(batteryDecodeSocPct(true, 9950, decPct) && decPct == 100);
+    assert(batteryDecodeSocPct(true, 10000, decPct) && decPct == 100);
+
+    // 5. Discharging empty (pct == 0 && curMah == 0) returns 0 and resets EMA
+    est.reset();
+    (void)est.update(true, false, false, false, true, 2, true, 100, true, 8059, true, -500);
+    assert(est.hasAvg && est.avgMa == 500);
+    r = est.update(true, false, false, false, true, 0, true, 0, true, 8059, true, -500);
+    assert(r.timeRemaining == 0 && r.avgTimeToEmpty == 0 && r.avgTimeToFull == kUnk && r.atWarnLevel);
+    assert(!est.hasAvg && est.avgMa == 0);
+    // Also when curMah missing but pct == 0 and maxMah > 0 -> effCur == 0
+    r = est.update(true, false, false, false, true, 0, false, 0, true, 8059, true, -500);
+    assert(r.timeRemaining == 0 && r.avgTimeToEmpty == 0 && r.avgTimeToFull == kUnk && r.atWarnLevel);
+
+    // 6. Discharging unplug transient ma >= 0 resets EMA and returns 65535 (while keeping warn)
+    est.reset();
+    (void)est.update(true, false, false, false, true, 8, true, 600, true, 8059, true, -500);
+    assert(est.hasAvg);
+    r = est.update(true, false, false, false, true, 8, true, 600, true, 8059, true, 0);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && r.atWarnLevel);
+    assert(!est.hasAvg && est.avgMa == 0);
+    (void)est.update(true, false, false, false, true, 8, true, 600, true, 8059, true, -500);
+    r = est.update(true, false, false, false, true, 8, true, 600, true, 8059, true, 250);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && r.atWarnLevel);
+    assert(!est.hasAvg && est.avgMa == 0);
+
+    // 7. INT32_MIN current safety (zero UB in raw-uA conversion and EMA saturation)
+    assert(batteryRawUaToSignedMa(INT32_MIN) == 2147483);
+    assert(batteryRawUaToSignedMa(INT32_MAX) == -2147483);
+    assert(batteryRawUaToSignedMa(109000) == -109);
+    assert(batteryRawUaToSignedMa(-1486000) == 1486);
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, INT32_MIN);
+    assert(est.hasAvg && est.avgMa == INT32_MAX && r.timeRemaining == 1 && r.avgTimeToEmpty == 1 && r.avgTimeToFull == kUnk);
+    r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, INT32_MIN);
+    assert(est.avgMa == INT32_MAX && r.timeRemaining == 1 && r.avgTimeToEmpty == 1);
+
+    // 8. Charging steady-state: real-device 8001/8059 mAh @ 563 mA -> 6 min, plus 55W SuperVOOC +11773 mA
+    est.reset();
+    r = est.update(true, true, true, false, true, 99, true, 8001, true, 8059, true, 563);
+    assert(r.timeRemaining == 6 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 6 && !r.atWarnLevel);
+    assert(est.mode == 2u && est.hasAvg && est.avgMa == 563);
+
+    est.reset();
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, 11773);
+    assert(r.timeRemaining == 21 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 21 && !r.atWarnLevel);
+    // Charging EMA smoothing + missing-current hold
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, 3773);
+    assert(est.avgMa == 9773 && r.timeRemaining == 25 && r.avgTimeToFull == 25);
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, false, 0);
+    assert(est.avgMa == 9773 && r.timeRemaining == 25 && r.avgTimeToFull == 25);
+    // Charging lower clamp 1 & upper clamp 1200
+    est.reset();
+    r = est.update(true, true, true, false, true, 99, true, 8058, true, 8059, true, 11773);
+    assert(r.timeRemaining == 1 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 1);
+    est.reset();
+    r = est.update(true, true, true, false, true, 0, true, 0, true, 8059, true, 50);
+    assert(r.timeRemaining == kBatteryTimeMaxMin && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kBatteryTimeMaxMin);
+
+    // 9. Charging CV tail (remMah == 0 && !full), pct == 100 && !full, low current (< 50 mA), and ma <= 0 reset
+    est.reset();
+    r = est.update(true, true, true, false, true, 99, true, 8059, true, 8059, true, 563);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+    r = est.update(true, true, true, false, true, 99, true, 8100, true, 8059, true, 563);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+    // pct == 100 && !full: positive remaining capacity still estimates, remMah == 0 returns 65535
+    est.reset();
+    r = est.update(true, true, true, false, true, 100, true, 8001, true, 8059, true, 563);
+    assert(r.timeRemaining == 6 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 6 && !r.atWarnLevel);
+    r = est.update(true, true, true, false, true, 100, true, 8059, true, 8059, true, 563);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+    est.reset();
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, 49);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+    est.reset();
+    r = est.update(true, true, true, false, true, 99, true, 8000, true, 8059, true, 50);
+    assert(r.timeRemaining == 71 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 71);
+    // charging && ma <= 0 resets EMA and returns 65535
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, 0);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+    assert(!est.hasAvg && est.avgMa == 0);
+    (void)est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, 1000);
+    assert(est.hasAvg);
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, -200);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+    assert(!est.hasAvg && est.avgMa == 0);
+
+    // 10. ext && full -> (0, 65535, 0); ext && !charging && !full (80% limit pause) -> all 65535
+    (void)est.update(true, true, true, false, true, 99, true, 8001, true, 8059, true, 563);
+    r = est.update(true, true, false, true, true, 100, true, 8059, true, 8059, true, 0);
+    assert(r.timeRemaining == 0 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 0 && !r.atWarnLevel);
+    assert(est.mode == 3u && !est.hasAvg && est.avgMa == 0);
+
+    (void)est.update(true, true, true, false, true, 79, true, 6366, true, 8059, true, 2000);
+    r = est.update(true, true, false, false, true, 80, true, 6447, true, 8059, true, 0);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+    assert(est.mode == 3u && !est.hasAvg && est.avgMa == 0);
+
+    // 11. !present, !hasPct, missing curMah fallback, vals[9] -> DesignCapacity fallback, all capacity missing
+    (void)est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -1000);
+    r = est.update(false, false, false, false, true, 5, true, 400, true, 8059, true, -1000);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+    assert(est.mode == 0u && !est.hasAvg && est.avgMa == 0);
+
+    // !hasPct: never false-warns, still estimates from curMah
+    r = est.update(true, false, false, false, false, 5, true, 4000, true, 8059, true, -1000);
+    assert(r.timeRemaining == 240 && r.avgTimeToEmpty == 240 && r.avgTimeToFull == kUnk && !r.atWarnLevel);
+
+    // Missing curMah falls back to maxMah * pct / 100
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, false, 0, true, 8000, true, -1000);
+    assert(r.timeRemaining == 240 && r.avgTimeToEmpty == 240 && r.avgTimeToFull == kUnk);
+
+    // Missing vals[9] (kPropFull) falls back to DesignCapacity (vals[8])
+    assert(batteryResolveMaxMah(true, 8059000, true, 8152000) == 8059);
+    assert(batteryResolveMaxMah(false, 0, true, 8152000) == 8152);
+    assert(batteryResolveMaxMah(true, 0, true, 8152000) == 8152);
+    assert(batteryResolveMaxMah(true, -5000, true, 8152000) == 8152);
+    assert(batteryResolveMaxMah(true, 500, true, 8152000) == 8152);
+    assert(batteryResolveMaxMah(false, 0, false, 0) == 0);
+    const int32_t fallbackMax = batteryResolveMaxMah(false, 0, true, 8152000);
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, false, 0, fallbackMax > 0, fallbackMax, true, -1000);
+    assert(r.timeRemaining == 245 && r.avgTimeToEmpty == 245 && r.avgTimeToFull == kUnk);
+    est.reset();
+    r = est.update(true, true, true, false, true, 86, true, 7000, fallbackMax > 0, fallbackMax, true, 1000);
+    assert(r.timeRemaining == 69 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 69);
+
+    // All capacity missing returns 65535 in both discharging and charging
+    est.reset();
+    r = est.update(true, false, false, false, true, 50, false, 0, false, 0, true, -1000);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+    est.reset();
+    r = est.update(true, true, true, false, true, 50, false, 0, false, 0, true, 1000);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
+
+    // 12. AtWarnLevel boundaries
+    est.reset();
+    assert(!est.update(true, false, false, false, true, 11, true, 900, true, 8059, true, -500).atWarnLevel);
+    assert(est.update(true, false, false, false, true, 10, true, 800, true, 8059, true, -500).atWarnLevel);
+    assert(est.update(true, false, false, false, true, 5, true, 400, true, 8059, true, -500).atWarnLevel);
+    assert(est.update(true, false, false, false, true, 0, true, 0, true, 8059, true, -500).atWarnLevel);
+    assert(!est.update(true, false, false, false, true, -1, true, 400, true, 8059, true, -500).atWarnLevel);
+    assert(!est.update(true, true, true, false, true, 10, true, 800, true, 8059, true, 1000).atWarnLevel);
+    assert(!est.update(true, true, false, false, true, 10, true, 800, true, 8059, true, 0).atWarnLevel);
+    assert(!est.update(true, false, false, false, false, 5, true, 400, true, 8059, true, -500).atWarnLevel);
+    assert(!est.update(false, false, false, false, true, 5, true, 400, true, 8059, true, -500).atWarnLevel);
+
+    // 13. Mode switching (discharging <-> charging <-> full/paused) immediately resets EMA
+    est.reset();
+    (void)est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -2000);
+    assert(est.mode == 1u && est.hasAvg && est.avgMa == 2000);
+    // Switch to charging without current sample: must NOT reuse discharging avgMa!
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, false, 0);
+    assert(est.mode == 2u && !est.hasAvg && est.avgMa == 0 && r.timeRemaining == kUnk);
+    // Charging sample starts fresh at 500 mA (no carryover from -2000 mA)
+    r = est.update(true, true, true, false, true, 50, true, 4000, true, 8059, true, 500);
+    assert(est.avgMa == 500 && r.timeRemaining == 487 && r.avgTimeToFull == 487);
+    // Switch back to discharging at -400 mA: starts fresh at 400 mA
+    r = est.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -400);
+    assert(est.mode == 1u && est.avgMa == 400 && r.timeRemaining == 600 && r.avgTimeToEmpty == 600);
+    // Switch to AC paused (mode 3) -> clears EMA -> resume charging starts fresh at 600 mA
+    (void)est.update(true, true, false, false, true, 80, true, 6447, true, 8059, true, 0);
+    assert(est.mode == 3u && !est.hasAvg && est.avgMa == 0);
+    r = est.update(true, true, true, false, true, 80, true, 6447, true, 8059, true, 600);
+    assert(est.mode == 2u && est.avgMa == 600 && r.timeRemaining == 161 && r.avgTimeToFull == 161);
+}
+
 #include "../board/opd2515/package/Opd2515Rproc.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
@@ -988,13 +1276,34 @@ struct BatteryPollFixture {
     struct { bool enabled = false; } chgLimit;
     int rc = -1;
     unsigned sent = 0, finished = 0, evaluated = 0;
+    bool warnLevel = false;
+    int timeRemaining = -1;
+    int64_t avgTimeToEmpty = -1;
+    int64_t avgTimeToFull = -1;
+    unsigned warnCalls = 0, timeRemCalls = 0, avgEmptyCalls = 0, avgFullCalls = 0, otherNumCalls = 0;
     uint64_t nowMs() const { return clockMs; }
     uint64_t sleepClockMs() const { return clockMs; }
     void evalChargeSwitch() { ++evaluated; }
     int opd2515_glink_send(OpdGlinkHandle *, const void *, uint32_t) { ++sent; return rc; }
     void finishCycle() { ++finished; }
     void notifyGlinkOwnersState(int) {}
+    opd2515_charge::InputAsk input = {};
+    bool inputOffSaid = false;
+    void publishInput() { inputOffSaid = opd2515_charge::inputIsOff(input); }
     void sm8845_usbcon_printf(const char *, ...) {}
+    void setAtWarnLevel(bool v) { warnLevel = v; ++warnCalls; }
+    void setTimeRemaining(int v) { timeRemaining = v; ++timeRemCalls; }
+    void setNum(const char *key, int64_t val) {
+        if (std::strcmp(key, "AvgTimeToEmpty") == 0) {
+            avgTimeToEmpty = val;
+            ++avgEmptyCalls;
+        } else if (std::strcmp(key, "AvgTimeToFull") == 0) {
+            avgTimeToFull = val;
+            ++avgFullCalls;
+        } else {
+            ++otherNumCalls;
+        }
+    }
 };
 #define OPD2515_BATTERY_POLL_HOST_TEST
 #include "../board/opd2515/package/Opd2515Battery.cpp"
@@ -1046,8 +1355,16 @@ static void testPoll() {
     b.beginCycle(); // lost retry timer must not invalidate the cached SOC
     assert(b.recoverStall == 3 && b.retryCount == 2 && b.req.ms == 100);
     assert(b.cursor == 2 && (b.validMask & 4u) && b.vals[2] == 8100);
+    opd2515_charge::inputSaid(b.input, 0, true, b.clockMs);
+    opd2515_charge::inputAnswered(b.input, 0);
+    b.publishInput();
+    assert(b.inputOffSaid);
+    b.timeEst.update(true, false, false, false, true, 50, true, 4000, true, 8059, true, -1000);
+    assert(b.timeEst.mode == 1u && b.timeEst.hasAvg && b.timeEst.avgMa == 1000);
     b.setChannelUp(false);
+    assert(!b.inputOffSaid);                  // the firmware may have started again
     assert(!b.wasUp && !b.req.ms && !b.inFlight && !b.retryPending && !b.retryCount && b.cursor == 14);
+    assert(b.timeEst.mode == 0u && !b.timeEst.hasAvg && b.timeEst.avgMa == 0);
     b.rc = 0;
     b.setChannelUp(true);
     assert(b.chanDownCnt == 1 && b.chanUpCnt == 2 && b.cursor == 0 && b.inFlight);
@@ -1253,6 +1570,114 @@ static void testPollAsleepBattery() {
     b.asleep = 0;
     for (unsigned i = 0; i < 13; ++i) answer();
     assert(b.cursor == 13 && b.inFlight && b.evaluated == 2);
+}
+
+static void testTimePublish() {
+    auto resetRegs = [](Opd2515Battery &b) {
+        b.timeEst.reset();
+        b.validMask = 0u;
+        for (int32_t &v : b.vals) v = 0;
+    };
+
+    Opd2515Battery b{};
+    unsigned expectCalls = 0u;
+    auto checkCounts = [&]() {
+        ++expectCalls;
+        assert(b.warnCalls == expectCalls && b.timeRemCalls == expectCalls);
+        assert(b.avgEmptyCalls == expectCalls && b.avgFullCalls == expectCalls);
+        assert(b.otherNumCalls == 0u);
+    };
+
+    // 1. Exact IORegistry key names, call counts, literal 65535 & 1200 via production publish path
+    resetRegs(b);
+    b.validMask = (1u << 2) | (1u << 4) | (1u << 6) | (1u << 9);
+    b.vals[2] = 9900;     // 99%
+    b.vals[6] = 8000000;  // 8000 mAh
+    b.vals[9] = 8059000;  // 8059 mAh
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -100);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 1200 && b.avgTimeToEmpty == 1200 && b.avgTimeToFull == 65535);
+
+    // Unknown / AC-paused publishes literal 65535 across all three time keys
+    (void)b.updateAndPublishTimeTelemetry(true, true, false, false, 0);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
+
+    // 2. Raw vals[2] centi-percent SOC boundaries (< 1%, 10%/11%, out-of-range -1 / 10001)
+    resetRegs(b);
+    b.validMask = (1u << 2) | (1u << 4) | (1u << 6) | (1u << 9);
+    b.vals[6] = 50000;    // 50 mAh
+    b.vals[9] = 8059000;
+    b.vals[2] = 50;       // 0.50% -> 1% -> AtWarnLevel = true
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+    checkCounts();
+    assert(b.warnLevel && b.timeRemaining == 6 && b.avgTimeToEmpty == 6 && b.avgTimeToFull == 65535);
+
+    b.vals[2] = 49;       // 0.49% -> 0%; with curMah = 0 reports empty (0, 0, 65535)
+    b.vals[6] = 0;
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+    checkCounts();
+    assert(b.warnLevel && b.timeRemaining == 0 && b.avgTimeToEmpty == 0 && b.avgTimeToFull == 65535);
+
+    b.vals[6] = 800000;   // 800 mAh
+    b.vals[2] = 1049;     // 10.49% -> 10% -> AtWarnLevel = true
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+    checkCounts();
+    assert(b.warnLevel && b.timeRemaining == 96 && b.avgTimeToEmpty == 96 && b.avgTimeToFull == 65535);
+
+    b.vals[2] = 1050;     // 10.50% -> 11% -> AtWarnLevel = false
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 96 && b.avgTimeToEmpty == 96 && b.avgTimeToFull == 65535);
+
+    b.vals[2] = -1;       // negative out-of-range -> rejected (never false-warns or treated as 0%)
+    b.vals[6] = 0;
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
+
+    b.vals[2] = 10001;    // > 10000 out-of-range -> rejected (never treated as 100%)
+    b.vals[6] = 0;
+    (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
+
+    // 3. Raw vals[6] = 0 / 999 uAh + vals[2] = 5000 (50%) + vals[9] = 8059000 -> 484 / 483 min
+    for (int32_t rawCurUah : { 0, 999 }) {
+        resetRegs(b);
+        b.validMask = (1u << 2) | (1u << 4) | (1u << 6) | (1u << 9);
+        b.vals[2] = 5000;
+        b.vals[6] = rawCurUah;
+        b.vals[9] = 8059000;
+        (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+        checkCounts();
+        assert(!b.warnLevel && b.timeRemaining == 484 && b.avgTimeToEmpty == 484 && b.avgTimeToFull == 65535);
+
+        (void)b.updateAndPublishTimeTelemetry(true, true, true, false, 500);
+        checkCounts();
+        assert(!b.warnLevel && b.timeRemaining == 483 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 483);
+
+        // Without vals[9]/vals[8] fallback -> 65535
+        b.validMask &= ~((1u << 8) | (1u << 9));
+        (void)b.updateAndPublishTimeTelemetry(true, false, false, false, -500);
+        checkCounts();
+        assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
+    }
+
+    // 4. pct == 100 && !full: positive remMah estimates 6 min; remMah == 0 returns 65535
+    resetRegs(b);
+    b.validMask = (1u << 2) | (1u << 4) | (1u << 6) | (1u << 9);
+    b.vals[2] = 10000;    // 100.00%
+    b.vals[6] = 8001000;  // 8001 mAh -> remMah = 58 mAh
+    b.vals[9] = 8059000;
+    (void)b.updateAndPublishTimeTelemetry(true, true, true, false, 563);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 6 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 6);
+
+    b.vals[6] = 8059000;  // remMah == 0 while !full -> 65535 (no fake 0:00)
+    (void)b.updateAndPublishTimeTelemetry(true, true, true, false, 563);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
 }
 } // namespace battery_test
 
@@ -1503,6 +1928,104 @@ static void testThermalBlind() {
     assert(blindAction(B::kOff, 2u) == B::kOff && blindAction(B::kSlow, 2u) == B::kSlow && blindAction(B::kSees, 2u) == B::kSees);
 }
 
+static void testBlindGpu() {
+    using B = ThermalBlind;
+    static const uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    const int32_t kNone[] = { kTsensInvalidDeciC, 0, -1 };
+    for (const int32_t none : kNone) {
+        assert(gpuTempDeciC(none, 910, 0u) == none);   // the switch is off: the sensors' own answer
+        assert(gpuTempDeciC(none, 910, 1u) == 910 && gpuTempDeciC(none, 910, 2u) == 910);
+    }
+    for (uint32_t mode = 0u; mode <= 2u; ++mode) assert(gpuTempDeciC(700, 910, mode) == 700);
+
+    for (uint8_t prof = 0u; prof <= kThermalProfileLegacy; ++prof) {
+        const ThermalPolicyParams &pol = thermalPolicyParams(prof);
+        const auto oppAfter = [&](uint32_t mode, bool ui) {
+            const GpuPressure now = gpuPressureNow(pol, 0u, 0u, blindAction(B::kSlow, mode));
+            GpuDcvsState g = {};
+            g.init(17u);
+            return gpuDcvsStep(kMhz, g, 16000000ULL, 16000000ULL, true, ui, kTsensInvalidDeciC, true, now.pressure, 1000ULL, 50u,
+                               pol.gpuPassiveDeciC, pol.gpuCoolDeciC, now.capMhz);
+        };
+        assert(oppAfter(0u, true) == 17u);
+        for (uint32_t mode = 1u; mode <= 2u; ++mode) assert(oppAfter(mode, true) == 1u && oppAfter(mode, false) == 1u);
+        for (uint8_t shell = 0u; shell <= 3u; ++shell) {
+            const uint8_t fused = 3u;
+            const GpuPressure sees = gpuPressureNow(pol, shell, fused, B::kSees);
+            assert(sees.capMhz == pol.gpuShellCapMhz && sees.pressure == (pol.gpuDecoupleDie ? shell : fused));
+        }
+    }
+}
+
+static void testDiskFloor() {
+    DiskFloor f = {};
+    uint32_t c = 5000000u;
+    assert(f.step(c, 12u) == 0u);                                             // what was before the first look says nothing
+    for (unsigned i = 0u; i < 50u; ++i) assert(f.step(c += 2u, 12u) == 0u);   // 170 a second
+    assert(f.step(c += 3u, 12u) == 1700000u);
+    uint32_t top = 0u;
+    for (unsigned i = 0u; i < 40u; ++i) { const uint32_t khz = f.step(c += 15u, 12u); assert(khz >= top); top = khz; }
+    assert(top == 2700000u);
+    for (unsigned i = 0u; i < 4u; ++i) assert(f.step(c, 12u) == 2700000u);    // a gap of less than 60 ms
+    assert(f.step(c, 12u) == 0u);
+    // Looks far apart: 20 commands in 200 ms are few, 60 are not, and one long look without any ends it.
+    DiskFloor slow = {};
+    (void)slow.step(0u, 200u);
+    assert(slow.step(20u, 200u) == 0u && slow.step(80u, 200u) == 1700000u && slow.step(80u, 200u) == 0u);
+    DiskFloor over = {};
+    (void)over.step(0xfffffffeu, 12u);
+    assert(over.step(4u, 12u) == 1700000u);
+
+    assert(diskFloorAllowed(false, 0u, false) && diskFloorAllowed(false, 1u, false));
+    assert(!diskFloorAllowed(true, 0u, false) && !diskFloorAllowed(false, 2u, false) && !diskFloorAllowed(false, 0u, true));
+    assert(diskAwakeMs(1700000u, false) >= 2u * GovTicks::kTickMs && diskAwakeMs(0u, false) == 0u && diskAwakeMs(1700000u, true) == 0u);
+
+    ScmiPerfLevel l[7] = {};
+    const uint32_t kKhz[7] = { 384000u, 900000u, 1200000u, 1651200u, 2208000u, 2688000u, 3436800u };
+    for (uint32_t i = 0u; i < 7u; ++i) l[i].khz = kKhz[i];
+    assert(diskFloorIdx(l, 7u, 0u, 0u, 0u, 6u, 400) == 0u);
+    assert(diskFloorIdx(l, 7u, 1700000u, 0u, 0u, 6u, 400) == 3u && diskFloorIdx(l, 7u, 2700000u, 0u, 0u, 6u, 400) == 5u);
+    assert(diskFloorIdx(l, 7u, 1700000u, 6u, 6u, 6u, 400) == 6u);    // never slows the CPU down
+    assert(diskFloorIdx(l, 7u, 2700000u, 5u, 1u, 1u, 400) == 1u);    // a limit of this tick wins
+    assert(diskFloorIdx(l, 7u, 2700000u, 0u, 0u, 6u, 810) == kThermalRiseMaxStep);
+    assert(diskFloorIdx(l, 0u, 2700000u, 0u, 0u, 0u, 400) == 0u);
+
+    // Together with the governor: an idle CPU stays at the floor from tick to tick, and falls once the storage rests.
+    CpuGovConfig cfg = {};
+    cfg.headroomPct = 145u; cfg.topSustainedIdx = 6u; cfg.maxBoostIdx = 6u;
+    CpuGovDomainState st = {};
+    const auto tick = [&](uint32_t khz, uint32_t shellCap) {
+        const uint32_t prev = st.curIdx;
+        uint32_t next = cpuGovStep(l, 7u, cfg, st, 100u, 450, 6u, shellCap, 0u, false, false);
+        if (khz != 0u) st.curIdx = next = diskFloorIdx(l, 7u, khz, prev, next, st.lastLimIdx, 450);
+        return next;
+    };
+    assert(tick(0u, 6u) == 0u);
+    for (uint32_t i = 0u; i < 30u; ++i) assert(tick(1700000u, 6u) == 3u);
+    assert(tick(2700000u, 2u) == 2u);
+    for (uint32_t i = 0u; i < 30u; ++i) (void)tick(0u, 6u);
+    assert(st.curIdx == 0u);
+}
+
+static void testCpuWall() {
+    uint32_t m[6] = {};
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        assert(wallAskMsg(m, c) == 5u && m[0] == 0u && m[3] == 1u && m[4] == c);
+        assert(memcmp(&m[1], "dyntj\0\0", 8u) == 0);
+    }
+    assert(wallAskMsg(m, 2u) == 0u && wallSetMsg(m, 2u) == 0u);
+    assert(wallSetMsg(m, 1u) == 6u && memcmp(&m[1], "dyntj\0\0", 8u) == 0 && m[4] == 1u && m[5] == 95000u);
+    // Written only over a higher answer: not without one, and never upwards.
+    assert(wallTooHigh(105000u) && !wallTooHigh(95000u) && !wallTooHigh(90000u) && !wallTooHigh(0u));
+    const uint32_t both[2] = { 95000u, 95000u }, strict[2] = { 90000u, 95000u }, one[2] = { 95000u, 105000u },
+                   none[2] = { 0u, 0u }, odd[2] = { 95u, 95000u };
+    assert(wallNext(both, 1u) == kWallDone && wallNext(both, kWallTries) == kWallDone && wallNext(strict, 1u) == kWallDone);
+    assert(wallNext(one, 1u) == kWallAgain && wallNext(none, kWallTries - 1u) == kWallAgain && wallNext(odd, 1u) == kWallAgain);
+    assert(wallNext(one, kWallTries) == kWallGiveUp && wallNext(none, kWallTries) == kWallGiveUp);
+    // The firmware's own status and a missing answer stay apart although both start at -1.
+    assert(wallRc(0, 2u) == 0 && wallRc(-3, 1u) == -3 && wallRc(-3, 0u) == -103);
+}
+
 static void testGovTicks() {
     // Without the grid: every 8th, the 8th and every 400th tick, however long a tick takes.
     GovTicks g = {};
@@ -1539,6 +2062,7 @@ int main() {
     battery_test::testPollFast();
     battery_test::testPollAsleep();
     battery_test::testPollAsleepBattery();
+    battery_test::testTimePublish();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);
@@ -1546,6 +2070,7 @@ int main() {
     testTsensV2();
     testScmiPerf();
     testBatteryAndFbPerf();
+    testBatteryTimeEstimate();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
     testGov12msTickTimingContracts();
@@ -1556,6 +2081,7 @@ int main() {
     testWave1ThermalProfiles();
     testWave1CpuOnlyDdrAuto();
     testWave3AThermalNtcRoDecoders();
+    testPlugNtc();
     testWave3BAdc5Gen3Ntc();
     testWave3BAlorLlccEncoding();
     testWave3BGen8BwDcvs();
@@ -1567,6 +2093,10 @@ int main() {
     testScmiReprobe();
     testDarkBusy();
     testThermalBlind();
+    testBlindGpu();
+    testDiskFloor();
+    testCpuWall();
+    assert(ddrAutoAtStart(kDdrAutoUnset) && ddrAutoAtStart(kDdrAutoOn) && !ddrAutoAtStart(kDdrAutoOff));
     testGovTicks();
     std::printf("  PASS: power_host_test (TSENS-v2 + SCMI 0x13 + Thermal 7A.3 + Wave1 T1.1/T1.2 + Wave3A/3B NTC/LLCC/BW-DCVS + Wave4B AMP/BgCap + CPU Gov 7B.2 + Smooth T-4.3 + GPU DCVS/ACD/ABQ + DDR BCM 7B.4 + P3 ChgSusp ASan+UBSan 100%% OK)\n");
     return 0;

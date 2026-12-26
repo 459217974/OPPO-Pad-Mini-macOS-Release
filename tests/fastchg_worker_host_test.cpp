@@ -19,6 +19,7 @@
 #include "../board/opd2515/package/Opd2515BatteryWatch.h"
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 #include "../board/opd2515/package/Opd2515FastChgProto.h"
+#include "../board/opd2515/package/Opd2515ChargeRules.h"
 #include "../board/opd2515/package/Opd2515DpProto.h"
 #include "../board/opd2515/package/Opd2515FastChg.h"
 #include "../board/opd2515/package/Opd2515Usb.h"
@@ -59,6 +60,11 @@ struct World {
     uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
     uint32_t sessions = 0u, asked9 = 0u, falls = 0u, toPump = 0u;   // toPump: D+/D- put at the pump
     bool     sessionWas = false;
+    int32_t  holdMa = 5000;                 // a plain charger: above this VBUS gives way, or
+    bool     collapses = false;             // it switches off for 2 s
+    bool     usbPort = false;               // a computer without PD: type 1
+    int32_t  mostMa = 0;                    // the largest limit it had
+    bool     weak = false;                  // the adapter gives 0.6 A, whatever it was asked for
     bool     drags = false;                 // it does not follow a lower current
     uint32_t ppsMv = 0u;
 
@@ -87,7 +93,13 @@ struct World {
     uint64_t fedAt[2] = {};
     uint32_t enables = 0u, watchdogs = 0u;
     uint32_t enableMs = 0u;                 // so long did the pumps run
+    bool     quiet = false;                 // the adapter says nothing any more
+    uint8_t  odd = 0xffu;                   // its next question is this command
+    uint32_t answered = 0u;                 // answers written to the pump's sender
+    uint8_t  flag0f = 0u;                   // fault bits of register 0x0f, gone once they are read
     bool     deaf = false;                  // the pumps' status can no longer be read
+    bool     stuck[2] = {};                 // this pump does not listen when it is told to stop; its own watchdog still works
+    uint32_t bothOn = 0u;                   // the input was given back while a pump ran
 
     // The SuperVOOC adapter
     uint32_t step = 0u, frames = 0u;
@@ -119,6 +131,7 @@ struct Driver {
     uint64_t readAt = 0u;
     uint32_t fast = 0u, pumps = 0u, susp = 0u, limit = 0u;
     HandBack back = {};
+    opd2515_charge::InputAsk input = {};
     uint32_t want = kNoSetProp, setSeq = 0u, getSeq = 0u, getProp = 0u, pdoSeq = 0u;
     int32_t  setRes = -1, getVal = 0;
 };
@@ -129,6 +142,7 @@ static uint32_t pumpedMa() {                 // out of the adapter
     if (!pumpOn(kMaster) || !W.vbus) return 0u;
     if (W.kind == kVooc) return 2500u;
     if (W.drags) return 6500u;
+    if (W.weak) return 600u;
     const uint32_t half = 2u * static_cast<uint32_t>(W.vbatMv);
     return W.mv > half ? (W.mv - half) * 10u : 0u;      // 100 mOhm
 }
@@ -226,7 +240,15 @@ static void sm8845_usbcon_printf(const char *fmt, ...) {
 }
 static void sm8845_usbcon_register_reset_hook(void (*)(void)) {}
 static int opd2515_buttons_is_screen_off() { return 0; }
-static uint8_t opd2515_thermal_get_pressure() { return 0u; }
+static uint8_t gPressure = 0u, gProfile = 0u;
+static int32_t gDieDeciC = 500, gCaseDeciC = 300;
+static uint8_t opd2515_thermal_get_pressure() { return gPressure; }
+extern "C" uint8_t opd2515_thermal_get_heat(int32_t *die, int32_t *shell, uint8_t *profile) {
+    *die = gDieDeciC;
+    *shell = gCaseDeciC;
+    *profile = gProfile;
+    return gPressure;
+}
 static bool gDark = false;
 static bool opd2515_sys_dark() { return gDark; }
 extern "C" int opd2515_usb_is_host_active(void) { return 0; }
@@ -260,6 +282,7 @@ struct BbI2cBus {
         if (reg == kScRegDeviceId) return kScId8547D;
         if (reg == kScRegConvStat) return pumpOn(chip) ? 0x04u : 0x00u;
         if (reg == kScRegCtrl2Wdt) return r[reg];
+        if (reg == 0x0fu && chip == kMaster) { const uint8_t v = W.flag0f; W.flag0f = 0u; return v; }
         if (reg >= kScRegAdcIbusHi && reg < kScRegAdcIbusHi + 10u) {
             const uint32_t ma = pumpedMa() / (pumpOn(kSlave) ? 2u : 1u);
             const uint32_t raw[5] = { (chip == kMaster || pumpOn(kSlave)) ? ma * 1000u / 1875u : 0u, (W.vbus ? W.mv : 0u) * 100u / 375u, (W.vbus ? W.mv : 0u) / 5u,
@@ -283,12 +306,15 @@ struct BbI2cBus {
         if (chip == kSlave && pumpOn(kMaster) && !pumpOn(kSlave)) mayHang(kSlaveSetup);
         uint8_t *r = W.r[chip];
         if (chip != kSwitch && reg == kScRegChgCtrl) {
+            if ((val & 0x80u) == 0u && pumpOn(chip) && W.stuck[chip]) return 0;
             if ((val & 0x80u) != 0u) mayHang(kBeforePump);
             if ((val & 0x40u) != 0u) val = 0u;                                       // reset
+            if ((val & 0x80u) != 0u && W.fw[kPropIclOrSusp] != 0) W.bothOn++;
             if ((val & 0x80u) != 0u && !pumpOn(chip)) { W.enables++; W.fedAt[chip] = now(); }
         }
         if (chip == kMaster && reg == kScRegVoocCtrl && val == 0x81u) { W.step = 0u; W.frameAt = now() + 60u; }
         if (chip == kSwitch && reg == kWasRegSwSelect && (val & 0x80u) != 0u && (r[reg] & 0x80u) == 0u) W.toPump++;
+        if (chip == kMaster && reg == kScRegVoocTxHi) W.answered++;
         r[reg] = val;
         return 0;
     }
@@ -298,11 +324,15 @@ struct BbI2cBus {
 // ---- What the battery driver offers ----
 static void tell(uint32_t prop, int32_t val) {                    // a SET on its way to the firmware
     W.said.push_back({ prop, val, now(), W.vbus ? W.mv : 0u });
+    if (prop == kPropIclOrSusp) opd2515_charge::inputSaid(D.input, val, true, now());
+    if (prop == kPropIclOrSusp && val != 0 && (pumpOn(kMaster) || pumpOn(kSlave))) W.bothOn++;
     if (gSay) printf("    %8.3f   firmware <- %u = %d (VBUS %u mV)\n", static_cast<double>(now()) / 1000.0, prop, val, W.vbus ? W.mv : 0u);
     if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
     if (prop == W.lose && W.loseTimes != 0u) { W.loseTimes--; return; }
     if (static_cast<int32_t>(prop) != W.refuse) {
         W.fw[prop] = val;
+        if (prop == kPropIclOrSusp && W.kind == kPlain && val / 1000 > W.mostMa) W.mostMa = val / 1000;
+        if (prop == kPropIclOrSusp && W.kind == kPlain && W.collapses && val / 1000 > W.holdMa && W.vbus) { W.awayAt = now() + 300u; W.backAt = now() + 2300u; }
         if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + W.slowMs; }
         if (prop == kPropPpsVoltMv) W.ppsMv = static_cast<uint32_t>(val);
         if (prop == kPropPpsCurrMa && W.kind == kPdPps && W.vbus) { W.mvNext = W.ppsMv; W.mvAt = now() + 50u; }
@@ -314,6 +344,7 @@ extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) {
     return 0;
 }
 extern "C" uint32_t opd2515_battery_expect_set(uint32_t prop) { D.want = prop; return D.setSeq; }
+extern "C" uint32_t opd2515_battery_input_is_off(void) { return opd2515_charge::inputIsOff(D.input) ? 1u : 0u; }
 extern "C" int opd2515_battery_soccp_get_ro(uint32_t prop) { W.getProp = prop; W.getAt = now() + 8u; return 0; }
 extern "C" int opd2515_battery_req_pdo_ro(void) { W.pdoAt = now() + 15u; return 0; }
 extern "C" int opd2515_battery_get_soccp_last(uint32_t prop, int32_t *val, int32_t *res) {
@@ -359,6 +390,8 @@ extern "C" void opd2515_battery_get_sample(opd2515_watch::BatterySample *out) {
     w.vbatMv = W.vbatMv;
     w.ibatMa = D.ibatMa;
     w.centiC = w.oemCentiC = D.centiC;
+    w.vbusMv = D.vbusMv;
+    w.vbusAgeMs = w.ageMs[0];
 }
 extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *t) {
     *t = {};
@@ -389,6 +422,7 @@ static void driverRound() {                                     // onRefresh and
         if (W.mute != 0u) W.mute--;
         if (D.onlineKnown) D.online = W.vbus;
         D.vbusMv = W.vbus ? static_cast<int32_t>(W.mv) : 0;
+        if (W.vbus && W.kind == kPlain && W.fw[kPropIclOrSusp] / 1000 > W.holdMa) D.vbusMv = 4300;
     }
     if (const uint32_t what = opd2515_fastchg_watch()) {
         D.back = {};
@@ -407,6 +441,7 @@ static void driverRound() {                                     // onRefresh and
 }
 
 static void answered(const World::Msg &m) {
+    if (m.prop == kPropIclOrSusp) opd2515_charge::inputAnswered(D.input, static_cast<int32_t>(m.prop) == W.refuse ? -22 : 0);
     if (!setAnswerFor(D.want, m.prop, false)) return;
     D.setRes = static_cast<int32_t>(m.prop) == W.refuse ? -22 : 0;
     D.want = kNoSetProp;
@@ -424,7 +459,7 @@ static void firmware() {
         W.getAt = 0u;
         const bool pd = W.kind == kPdFixed || W.kind == kPdPps;
         D.getProp = W.getProp;
-        D.getVal = W.getProp == kPropChgType ? (!W.vbus ? 0 : pd ? 6 : W.kind == kMac ? 17 : 2) : W.getProp < 128u ? W.fw[W.getProp] : 0;
+        D.getVal = W.getProp == kPropChgType ? (!W.vbus ? 0 : pd ? 6 : W.kind == kMac ? 17 : W.usbPort ? 1 : 2) : W.getProp < 128u ? W.fw[W.getProp] : 0;
         D.getSeq++;
     }
     if (W.pdoAt != 0u && now() >= W.pdoAt) { W.pdoAt = 0u; D.pdoSeq++; }
@@ -437,6 +472,7 @@ static void charger() {
         W.falls++;
         W.mv = 5000u;
         W.mvNext = 0u;
+        if (W.kind == kPlain) W.fw[kPropIclOrSusp] = 500000;               // forgotten with VBUS
         D.next = now() + 20u;                                              // the firmware tells of it
     }
     if (W.backAt != 0u && now() >= W.backAt) {
@@ -471,6 +507,7 @@ static void pumps() {
 // The questions of an OPPO adapter up to charging, then one for the battery's voltage every 46 ms.
 static uint8_t voocQuestion() {
     const auto frame = [](unsigned m) { return static_cast<uint8_t>((4u << 5) | ((m & 15u) << 1)); };
+    if (W.odd != 0xffu) { const uint8_t m = W.odd; W.odd = 0xffu; return frame(m); }
     const uint32_t s = W.step++;
     if (s == 0u) return frame(4u);
     if (s == 1u) return frame(12u);
@@ -487,7 +524,7 @@ static uint8_t voocQuestion() {
 }
 static void vooc() {
     uint8_t *r = W.r[kMaster];
-    if (W.kind != kVooc || !W.vbus || r[kScRegVoocCtrl] != 0x81u || (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u || now() < W.frameAt) return;
+    if (W.kind != kVooc || W.quiet || !W.vbus || r[kScRegVoocCtrl] != 0x81u || (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u || now() < W.frameAt) return;
     W.frameAt = now() + 46u;
     W.frames++;
     r[kScRegVoocRxData] = voocQuestion();
@@ -509,6 +546,7 @@ static void tick() {
 }
 
 // ---- The tests ----
+static uint32_t gGuards = 1u;
 static void begin(Adapter kind) {
     pass(1000000u);
     W = World{};
@@ -521,6 +559,7 @@ static void begin(Adapter kind) {
     W.r[kSwitch][kWasRegSwSelect] = kWasSelUsb;
     W.fw[kPropIclOrSusp] = -1;
     opd2515_fastchg_init();
+    opd2515_fastchg_switch_set(kOpdChargeGuards, gGuards);
 }
 // The thread runs so long. The end is the ordinary one: fast charging is switched off.
 static uint32_t gSilence = 0u;                                          // the longest one of a healthy thread with the input off
@@ -993,9 +1032,261 @@ static void testHangs() {
     same("not taken away", gFc.revoked, 0u);
     same("and then it goes on", W.sessions, 2u);
 }
-int main(int argc, char **) {
-    gSay = argc > 1;
-    setvbuf(stdout, nullptr, _IONBF, 0u);
+
+// A pump goes on although it was told to stop. Its watchdog is the only thing left: nobody may switch that off or feed it, and the charger's
+// input comes back only when it has done its work.
+static void testDeafPump() {
+    const Adapter both[] = { kVooc, kPdPps };
+    for (const Adapter kind : both) for (unsigned chip = kMaster; chip <= kSlave; ++chip) {
+        begin(kind);
+        at(20000u, [&] { assert(pumpOn(chip)); W.stuck[chip] = true; D.limit = 1u; });
+        run(40);
+        same("pumps on after a session", pumpOn(kMaster) || pumpOn(kSlave) ? 1u : 0u, 0u);
+        same("stopped by the watchdog", W.watchdogs, 1u);
+        same("input and pump at once", W.bothOn, 0u);
+        assert(W.fw[kPropIclOrSusp] == -1 && logHas("NOT CONFIRMED as off"));
+    }
+    // The slave pump alone has to stop, because little current flows: the session does not go on with it.
+    begin(kPdPps);
+    uint32_t on = 1u;
+    at(20000u, [] { assert(pumpOn(kSlave)); W.stuck[kSlave] = true; });
+    at(60000u, [] { W.weak = true; });
+    at(75000u, [&] { on = pumpOn(kSlave) ? 1u : 0u; });
+    run(76);
+    same("a slave pump that does not stop", on, 0u);
+    same("input and slave pump at once", W.bothOn, 0u);
+    assert(logHas("teardown: pps-slave-not-stopped"));
+    // Without the guard nothing is read back, and the watchdog is switched off while the pump runs.
+    begin(kVooc);
+    opd2515_fastchg_switch_set(kOpdChargeGuards, 0u);
+    at(20000u, [] { W.stuck[kMaster] = true; D.limit = 1u; });
+    run(40);
+    same("without the guard: input and pump at once", W.bothOn != 0u ? 1u : 0u, 1u);
+    W.stuck[kMaster] = false;
+}
+
+// The message that switches the input off gets lost, once or always, or the firmware is slow or refuses: no pump starts next to the input.
+static void testInputStaysOn() {
+    const Adapter both[] = { kVooc, kPdPps };
+    for (const Adapter kind : both) for (unsigned how = 0u; how < 4u; ++how) {
+        begin(kind);
+        // From the first message on that switches it off; the way back is not lost.
+        at(1u, [&] { if (how == 0u) { W.lose = kPropIclOrSusp; W.loseTimes = 1u; } if (how == 1u) { W.lose = kPropIclOrSusp; W.loseTimes = 5u; } });
+        if (how == 2u) W.answerMs = 280u;
+        if (how == 3u) W.refuse = kPropIclOrSusp;
+        uint32_t ma = 0u;
+        at(20000u, [&] { ma = pumpedMa(); });
+        run(30);
+        same("a pump next to the input", W.bothOn, 0u);
+        same("sessions", W.sessions, 1u);
+        assert((how == 0u || how == 2u) == (ma >= 2000u));
+        assert(logHas(kind == kVooc ? "teardown: input-not-off" : "teardown: pps-input-not-off") == (how == 1u || how == 3u));
+        assert(gFaults == (how == 1u || how == 3u ? 1u : 0u));
+    }
+    begin(kVooc);
+    opd2515_fastchg_switch_set(kOpdChargeGuards, 0u);
+    W.lose = kPropIclOrSusp;
+    W.loseTimes = 1u;
+    run(20);
+    same("without the guard: a pump next to the input", W.bothOn != 0u ? 1u : 0u, 1u);
+}
+
+// A fault of the master pump is told once, to whoever reads it first. True: the pump is off 0.6 s after a fault at this moment.
+static bool faultStops(uint32_t guard, uint32_t ms) {
+    begin(kVooc);
+    opd2515_fastchg_switch_set(kOpdChargeGuards, guard);
+    bool on = true;
+    at(20000u + ms, [] { assert(pumpOn(kMaster)); W.flag0f = 0x40u; });   // the battery's voltage is too high
+    at(20600u + ms, [&] { on = pumpOn(kMaster); });
+    run(21);
+    assert(on || W.bothOn == 0u);
+    return !on;
+}
+static void testFaultSeenOnce() {
+    uint32_t missed = 0u;
+    for (uint32_t ms = 0u; ms < 460u; ++ms) {
+        if (faultStops(0u, ms)) continue;
+        missed++;                                                      // the look between two frames has taken it
+        same("a pump with a fault", faultStops(1u, ms) ? 0u : 1u, 0u);
+        assert(logHas("MASTER FAULT") && logHas("teardown: master-fault"));
+    }
+    assert(missed != 0u);
+    for (uint32_t ms = 0u; ms < 460u; ms += 20u) same("a pump with a fault", faultStops(1u, ms) ? 0u : 1u, 0u);
+}
+
+// The adapter falls silent: 200 ms later the pumps stop. A thread that comes late has not heard silence.
+static void testSilence() {
+    begin(kVooc);
+    uint32_t on = 1u, before = 0u;
+    at(20000u, [] { assert(pumpOn(kMaster)); W.quiet = true; });
+    at(20150u, [&] { before = pumpOn(kMaster) ? 1u : 0u; });
+    at(20300u, [&] { on = pumpOn(kMaster) || pumpOn(kSlave) ? 1u : 0u; });
+    run(22);
+    same("150 ms of silence at most", before, 1u);
+    same("pumps after 300 ms of silence", on, 0u);
+    assert(logHas("teardown: silence") && W.fw[kPropIclOrSusp] == -1);
+    for (uint32_t ms = 150u; ms < 900u; ms += 50u) {
+        begin(kVooc);
+        W.hangAt = now() + 20000u;
+        W.hangMs = ms;
+        run(40);
+        same("sessions with a late thread", W.sessions, 1u);
+        assert(W.hungAt != 0u && !logHas("silence"));
+    }
+}
+
+// A command that does not exist gets no answer, as long as the pumps run. It is not the end either.
+static void testOddCommand() {
+    const uint8_t odd[] = { 0x0u, 0xeu, 0xfu };
+    for (uint32_t guard = 0u; guard < 2u; ++guard) for (const uint8_t cmd : odd) {
+        begin(kVooc);
+        opd2515_fastchg_switch_set(kOpdChargeGuards, guard);
+        uint32_t frames = 0u, answers = 0u;
+        at(20000u, [&] { frames = W.frames; answers = W.answered; W.odd = cmd; });
+        at(21000u, [&] { frames = W.frames - frames; answers = W.answered - answers; });
+        run(30);
+        same("frames without an answer", frames - answers, guard);
+        same("sessions with an odd command", W.sessions, 1u);
+    }
+}
+
+// The performance profile allows 43 C at the case where the balanced one allows 41 C. Charging goes by the stricter one.
+static void testHeat() {
+    const Adapter both[] = { kVooc, kPdPps };
+    for (const Adapter kind : both) for (uint32_t guard = 0u; guard < 2u; ++guard) for (uint8_t profile = 0u; profile < 2u; ++profile) {
+        begin(kind);
+        opd2515_fastchg_switch_set(kOpdChargeGuards, guard);
+        gProfile = profile;
+        uint32_t cap = 0u;
+        at(20000u, [] { gCaseDeciC = 420; });                          // the governor's own pressure stays 0
+        at(25000u, [] { assert(gFc.sessionActive != 0u); });
+        run(26);
+        cap = logHas(kind == kVooc ? "p=1 shell" : "PPS THERM cap") ? 1u : 0u;
+        same("charging limited by the balanced profile", cap, guard != 0u && profile == 1u ? 1u : 0u);
+        gProfile = 0u;
+        gCaseDeciC = 300;
+    }
+}
+
+// The adapter calls the cable bad every time it charges. With the switch on it is asked once per supply of power.
+static void testBadCable() {
+    for (uint32_t hold = 0u; hold < 2u; ++hold) {
+        begin(kVooc);
+        opd2515_fastchg_switch_set(kOpdBadCableHold, hold);
+        for (uint32_t ms = 10000u; ms < 400000u; ms += 1000u) at(ms, [] { if (pumpOn(kMaster)) W.odd = 9u; });
+        uint32_t first = 0u, second = 0u;
+        int32_t icl = 0;
+        at(200000u, [&] { first = W.sessions; icl = W.fw[kPropIclOrSusp]; W.in = W.vbus = false; D.next = now(); });
+        at(210000u, [] { W.in = W.vbus = true; D.next = now(); });
+        at(400000u, [&] { second = W.sessions - first; });
+        run(401);
+        assert(hold == 0u ? first > 5u && second > 5u : first == 1u && second == 1u);
+        assert((hold == 0u || icl == -1) && W.bothOn == 0u);
+    }
+}
+
+// A plain 5 V charger, with the switch on.
+static void beginPlain(uint32_t on = 1u) {
+    begin(kPlain);
+    W.fw[kPropIclOrSusp] = 500000;
+    opd2515_fastchg_switch_set(kOpdPlainBoost, on);
+}
+static int32_t limitMa() { return W.fw[kPropIclOrSusp] < 0 ? 500 : W.fw[kPropIclOrSusp] / 1000; }
+static void testPlainCharger() {
+    int32_t ma = 0;
+    // Off: the firmware's own.
+    beginPlain(0u);
+    run(300);
+    assert(W.mostMa <= 0);
+    // On: 2 A, and 0.5 A again when the thread ends.
+    beginPlain();
+    at(120000u, [&] { ma = limitMa(); assert(D.fast == 0u); });
+    run(300);
+    assert(ma == 2000 && W.mostMa == 2000 && limitMa() == 500 && W.bothOn == 0u);
+    // The switch goes off meanwhile.
+    beginPlain();
+    at(120000u, [] { opd2515_fastchg_switch_set(kOpdPlainBoost, 0u); });
+    at(122000u, [&] { ma = limitMa(); });
+    run(300);
+    assert(W.mostMa == 2000 && ma == 500);
+    // The charge limit pauses charging: no step up, and no fast questions for as long as that lasts.
+    beginPlain();
+    D.limit = 1u;
+    uint32_t fast = 1u;
+    at(120000u, [&] { ma = limitMa(); fast = D.fast; });
+    run(130);
+    assert(ma == 500 && fast == 0u);
+    // Unplugged, and the firmware takes no limit without a charger: it has gone back by itself, so nothing is asked for again and again.
+    beginPlain();
+    size_t gone = 0u, still = 0u;
+    at(60000u, [&] { assert(limitMa() == 2000); W.in = W.vbus = false; W.fw[kPropIclOrSusp] = 500000; W.refuse = kPropIclOrSusp; D.next = now() + 20u; gone = W.said.size(); });
+    at(100000u, [&] { still = W.said.size(); });
+    run(101);
+    for (size_t i = gone; i < still; ++i) assert(W.said[i].prop != kPropIclOrSusp);
+    // It holds 1.6 A: VBUS gives way, or it switches off, once.
+    for (unsigned how = 0u; how < 2u; ++how) {
+        beginPlain();
+        W.holdMa = 1600;
+        W.collapses = how == 1u;
+        at(600000u, [&] { ma = limitMa(); });
+        run(601);
+        assert(ma == 1500 && W.mostMa == 1750 && W.falls <= 1u);
+    }
+    // An answer gets lost, or every one to a limit: at the end nothing is left above 0.5 A, as far as the firmware listens.
+    beginPlain();
+    at(100000u, [] { W.lose = kPropIclOrSusp; W.loseTimes = 2u; opd2515_fastchg_switch_set(kOpdPlainBoost, 0u); });
+    run(120);
+    assert(limitMa() == 500);
+    // Pulled, and a computer comes 2 s later: it is never asked for more than 0.5 A, nor for more than it offers.
+    for (unsigned mac = 0u; mac < 2u; ++mac) {
+        beginPlain();
+        size_t from = 0u;
+        at(60000u, [] { assert(limitMa() == 2000); W.in = W.vbus = false; W.fw[kPropIclOrSusp] = 500000; D.next = now() + 20u; });
+        at(62000u, [&] { W.in = W.vbus = true; if (mac != 0u) W.kind = kMac; else W.usbPort = true; D.next = now() + 20u; from = W.said.size(); });
+        run(200);
+        for (size_t i = from; i < W.said.size(); ++i) assert(W.said[i].prop != kPropIclOrSusp || W.said[i].val <= (mac != 0u ? 3000000 : 500000));
+        // The type changes without VBUS going away.
+        beginPlain();
+        at(60000u, [&] { W.usbPort = true; from = W.said.size(); });
+        at(62000u, [&] { ma = limitMa(); });
+        run(200);
+        assert(ma == 500);
+        for (size_t i = from; i < W.said.size(); ++i) assert(W.said[i].prop != kPropIclOrSusp || W.said[i].val <= 500000);
+    }
+    // A sleep: nothing is raised in a dark wake, and the limit is looked at again after it.
+    beginPlain();
+    at(8000u, [] { gDark = true; });
+    at(60000u, [&] { ma = limitMa(); });
+    at(60001u, [] { gDark = false; W.fw[kPropIclOrSusp] = 500000; });
+    int32_t later = 0;
+    at(120000u, [&] { later = limitMa(); });
+    run(130);
+    assert(ma < 2000 && later == 2000);
+    // batt suspend: nobody writes a limit.
+    beginPlain();
+    size_t from = 0u, to = 0u;
+    at(60000u, [&] { D.susp = 1u; W.fw[kPropIclOrSusp] = 0; });
+    at(61000u, [&] { from = W.said.size(); });
+    at(90000u, [&] { to = W.said.size(); D.susp = 0u; W.fw[kPropIclOrSusp] = -1; });
+    at(120000u, [&] { later = limitMa(); });
+    run(130);
+    for (size_t i = from; i < to; ++i) assert(W.said[i].prop != kPropIclOrSusp);
+    assert(later == 2000);
+    // A PD charger and an OPPO one are charged as without the switch.
+    const Adapter other[] = { kVooc, kPdPps, kPdFixed };
+    for (const Adapter kind : other) {
+        size_t said[2] = {};
+        for (uint32_t on = 0u; on < 2u; ++on) {
+            begin(kind);
+            opd2515_fastchg_switch_set(kOpdPlainBoost, on);
+            run(120);
+            said[on] = W.said.size();
+        }
+        assert(said[0] == said[1]);
+    }
+}
+
+static void testEverything() {
     testCharges();
     testComputer();
     testFaultsAreCounted();
@@ -1010,6 +1301,21 @@ int main(int argc, char **) {
     testAfterADeadKernel();
     assert(gSilence < 1500u);
     testHangs();
+}
+
+int main(int argc, char **) {
+    gSay = argc > 1;
+    setvbuf(stdout, nullptr, _IONBF, 0u);
+    for (gGuards = 0u; gGuards < 2u; ++gGuards) testEverything();
+    gGuards = 1u;
+    testDeafPump();
+    testInputStaysOn();
+    testFaultSeenOnce();
+    testSilence();
+    testOddCommand();
+    testHeat();
+    testBadCable();
+    testPlainCharger();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

@@ -9,10 +9,41 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
 
 #include "Opd2515AccountCredential.h"
+#include "Opd2515KeyStoreCalls.h"
+#include "Opd2515KeyStoreGraceService.h"
 
 extern kmod_info_t g_kernel_kmod_info;
+
+namespace {
+opd2515_aks::CallCounts gCalls;
+struct sysctl_oid gCallsOid;
+
+int sysctlCalls(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char *text = static_cast<char *>(IOMallocData(opd2515_aks::kCallText));
+    if (!text) return ENOMEM;
+    const size_t n = opd2515_aks::formatCalls(gCalls, text, opd2515_aks::kCallText, snprintf);
+    const int error = SYSCTL_OUT(req, text, n + 1);
+    IOFreeData(text, opd2515_aks::kCallText);
+    return error;
+}
+
+void publishCalls() {
+    if (gCallsOid.oid_name) return;
+    gCallsOid.oid_parent = &sysctl__kern_children;
+    gCallsOid.oid_number = OID_AUTO;
+    gCallsOid.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gCallsOid.oid_name = "opd2515_aks_calls";
+    gCallsOid.oid_handler = sysctlCalls;
+    gCallsOid.oid_fmt = "A";
+    gCallsOid.oid_descr = "AppleKeyStore selectors: number, calls, failures, last error";
+    gCallsOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCallsOid);
+}
+}
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 
@@ -86,8 +117,7 @@ void native_aks_opened(void) {
 }
 
 void native_aks_call(uint32_t selector, int32_t result) {
-    (void)selector;
-    (void)result;
+    gCalls.add(selector, result);
     native_aks_calls = native_aks_calls + 1;
 }
 
@@ -136,6 +166,8 @@ void native_keystore_probe(void) {
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
     opd2515_fv_publish();
+    opd2515_lock_publish();
+    publishCalls();
     IOLog("OPD2515-AKS: AppleKeyStore registered (aks=1, lock_state=%u)\n", native_aks_lock_state());
 }
 }

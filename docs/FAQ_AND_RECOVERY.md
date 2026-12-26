@@ -57,6 +57,13 @@
 
 ### Q3：如何切换显示缩放倍率或强制恢复 144 Hz / 横竖屏？
 - 在原生 **系统设置 → 显示器** 中可直接选择 **`144 / 120 / 90 / 60 Hertz`** 与分辨率、`0°/90°/180°/270°` 旋转。
+- 默认缩放是 2.0×（840 × 1260），每个像素直接显示。还可以加 2.5×（672 × 1008）和 2.625×（640 × 960）两档，文字和按钮更大：
+  1. 内核和 `tools/tablet` 用同一版本，把 `install-opd-display-override.sh` 和 `DisplayVendorID-610` 文件夹放在平板的同一个目录里。
+  2. 在平板上执行 `sudo bash install-opd-display-override.sh`，然后重启。它只在 `/Library/Displays` 里放一个配置文件，不改系统卷，也不会切换倍率。
+  3. 在「系统设置 → 显示器」或控制中心的「显示与传感器」里选倍率，刷新率保持不变，锁屏跟随桌面的倍率。
+  - 屏幕控制器不能缩放，所以 2.5× 和 2.625× 时，每一帧先画成较小的画面，再由显卡放大到整块屏幕。文字比 2.0× 略软，画面变化时显卡多做一次全屏绘制；画面静止时没有新的帧，也就没有这项开销。
+  - 选了 2.5× 或 2.625× 后黑屏或画面不动：倍率已经保存，重启不会换回 2.0×。用平板的登录账号通过 SSH 连上，执行 `~/bin/opd-display-scale 2.0 --persist`；没有这个工具时，执行 `sudo bash install-opd-display-override.sh --uninstall` 并重启，这两档不再存在，系统会改用别的显示模式。第一次试用前先确认 SSH 能连上。
+  - 不再需要时，先选回 2.0×，再执行 `sudo bash install-opd-display-override.sh --uninstall` 并重启。
 - 也可在菜单栏点击 `OPDTouchControl.app` 一键切换自动旋转、仅横屏、方向锁定与手动旋转。
 
 ### Q4：如果 `OPDUnlock` 触控锁屏遇到异常无法解锁怎么办？
@@ -77,7 +84,7 @@
 1. 在「系统设置 → 用户与群组」修改密码。
 2. 打开控制中心的「触控解锁」，点「同步密码」并输入新密码。没有安装 PIN 和手势锁屏时也可以使用；设置过 PIN 或手势时，还要输入现在使用的 PIN 或画出手势。这一步会更新自动登录和触控解锁，不会打开已经关闭的自动登录。
 
-`opd-unlockd` 启动时会给自动登录的账户（没有打开自动登录时是平板上的第一个账户）加上 `;DisabledTags;SecureToken`，否则 macOS 会因为没有 SEP 而取消改密。带这个标记的账户得不到 SecureToken，也就不能用于 FileVault。内核提供账户凭据（`aks-fv=1`）时不会添加。内核不提供时，有 SecureToken 的账户也会加上，否则无法登录，见 [账户凭据](ACCOUNT_CREDENTIALS.md)。
+`opd-unlockd` 启动时会给自动登录的账户（没有打开自动登录时是平板上的第一个账户）加上 `;DisabledTags;SecureToken`，否则 macOS 会因为没有 SEP 而取消改密。带这个标记的账户得不到 SecureToken，也就不能用于 FileVault。内核提供账户凭据（`aks-fv=1`）时不会添加。内核不提供时，有 SecureToken 的账户也会加上，否则不能改密，见 [账户凭据](ACCOUNT_CREDENTIALS.md)。
 
 重启后仍会用回构建时的密码，说明 ESP 上的 `.gpuaddon` 还是旧的：用 `bash scripts/build_and_audit.sh` 重新构建并更新 ESP。
 

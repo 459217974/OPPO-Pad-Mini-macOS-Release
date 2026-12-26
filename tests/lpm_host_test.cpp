@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include "Opd2515LpmProto.h"
 
 using namespace opd2515_lpm;
@@ -222,9 +223,9 @@ static void testFreeze() {
     CHECK(freezeKeyPoll(k, true, false) == kFreezeWakeKey);
     CHECK(kIntidSpmi0 == 778u);
     const RailVote mem[] = { { 0x50000u, 0u, 0u }, { 0x50010u, 0u, 0u } }, bus = { 0x50010u, 0u, 0u }, mmcx = { kRpmhMmcx, 0u, 0u };
-    CHECK(!railAllowed(mem, 2u, false) && railAllowed(mem, 2u, true) && !railAllowed(mem, 1u, false));
+    CHECK(!railAllowed(mem, 2u, false, false) && railAllowed(mem, 2u, true, false) && !railAllowed(mem, 1u, false, false));
     const uint32_t sysN = sizeof(kRailSystemSleep) / sizeof(kRailSystemSleep[0]);
-    CHECK(sysN <= kRailSetMax && railAllowed(kRailSystemSleep, sysN, true) && !railAllowed(kRailSystemSleep, sysN, false));
+    CHECK(sysN <= kRailSetMax && railAllowed(kRailSystemSleep, sysN, true, false) && !railAllowed(kRailSystemSleep, sysN, false, false));
     CHECK(idleBlankTurnsOff(kIdleScreen, false, false, 60000u, 60000u) && idleBlankTurnsOff(kIdleSystem, false, false, 30000u, 30000u));
     CHECK(!idleBlankTurnsOff(kIdleAwake, false, false, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, false, 60000u, 60000u));
     CHECK(!idleBlankTurnsOff(kIdleSystem, true, false, 60000u, 60000u));
@@ -233,7 +234,11 @@ static void testFreeze() {
     CHECK(idleBlankTurnsOff(kIdleSystem, false, true, 0u, 60000u) && idleBlankTurnsOff(kIdleScreen, false, true, 200u, 1000u));
     CHECK(!idleBlankTurnsOff(kIdleSystem, false, true, 60000u, 999u) && !idleBlankTurnsOff(kIdleSystem, true, true, 0u, 60000u));
     CHECK(!idleBlankTurnsOff(kIdleAwake, false, true, 60000u, 60000u) && !idleBlankTurnsOff(kIdleModes, false, true, 0u, 60000u));
-    CHECK(railAllowed(&bus, 1u, false) && !railAllowed(&mmcx, 1u, true));
+    CHECK(railAllowed(&bus, 1u, false, false) && !railAllowed(&mmcx, 1u, true, false));
+    // The display's rail: only with the display switched off, and never without a way back.
+    const RailVote off = { kRpmhMmcx, 0u, kMmcxWake }, low = { kRpmhMmcx, 1u, kMmcxWake };
+    CHECK(railAllowed(&off, 1u, true, true) && !railAllowed(&off, 1u, true, false) && !railAllowed(&off, 1u, false, true));
+    CHECK(!railAllowed(&mmcx, 1u, true, true) && !railAllowed(&low, 1u, true, false));
     CHECK(gccGroupsAllowed(kGccAll, true, true, true) == kGccAll && gccGroupsAllowed(~0u, true, true, true) == kGccAll);
     CHECK(gccGroupsAllowed(kGccAll, false, true, true) == (kGccBus | kGccDisplay | kGccUsb | kGccGpu));
     CHECK(gccGroupsAllowed(kGccAll, true, false, true) == (kGccBus | kGccUfs | kGccUsb | kGccGpu));
@@ -249,6 +254,116 @@ static void testFreeze() {
     CHECK(avgPowerMw(5000000, 5001000, 4000, 14400ULL) == 0u);
     CHECK(avgPowerMw(5001000, 5000000, 4000, 0ULL) == 0u);
     CHECK(avgPowerMw(8000000, 0, 4500, 300000ULL) == 432000u);
+}
+
+static uint32_t railFind(const RailVote *v, uint32_t n, uint32_t addr) {
+    uint32_t at = n, hits = 0u;
+    for (uint32_t i = 0; i < n; ++i) if (v[i].addr == addr) { at = i; ++hits; }
+    return hits <= 1u ? at : ~0u;
+}
+
+static void testDeepVotes() {
+    constexpr uint32_t sysN = sizeof(kRailSystemSleep) / sizeof(kRailSystemSleep[0]);
+    const RailDeep base = { false, false, false, false, false, { 0x50014u, 0x50024u, 0x5003cu }, 9u, 10u };
+    RailVote v[kRailSetMax] = {};
+    CHECK(railSystemSet(v, base) == sysN && memcmp(v, kRailSystemSleep, sizeof(kRailSystemSleep)) == 0); // off: the votes of an ordinary sleep
+    for (uint32_t k = 0; k < 32u; ++k) {
+        RailDeep d = base;
+        d.on = (k & 1u) != 0u; d.buses = (k & 2u) != 0u; d.nsp2 = (k & 4u) != 0u; d.mmcx = (k & 8u) != 0u; d.kept = (k & 16u) != 0u;
+        const uint32_t n = railSystemSet(v, d);
+        const bool buses = d.kept || (d.on && d.buses), mmcx = d.on && d.mmcx;
+        CHECK(n <= 30u && n == sysN - (d.on || d.kept ? 3u : 0u) + (buses ? 3u : 0u) + (d.on && d.nsp2 ? 1u : 0u) + (mmcx ? 1u : 0u));
+        CHECK(railFind(v, n, kRpmhMmcx) == (mmcx ? n - 1u : n));      // the last one, or absent
+        CHECK(railAllowed(v, n, true, true) && railAllowed(v, n, true, false) == !mmcx && !railAllowed(v, n, false, true));
+        if (mmcx) CHECK(railAllowed(v, n - 1u, true, false) && v[n - 1u].sleep == 0u && v[n - 1u].wake == kMmcxWake);
+        for (uint32_t i = 0; i < n; ++i) CHECK(railFind(v, n, v[i].addr) == i);
+        for (uint32_t a : base.addr) CHECK((railFind(v, n, a) != n) == buses);
+        for (uint32_t a : { 0x46004u, 0x46504u, 0x46604u }) CHECK(railFind(v, n, a) == n);
+        for (const RailVote &s : kRailSystemSleep) {
+            const uint32_t at = railFind(v, n, s.addr);
+            const bool left = (d.on || d.kept) && (s.addr == 0x30060u || s.addr == 0x30090u || s.addr == 0x300d0u);
+            CHECK((at == n) == left);
+            if (left) CHECK(s.sleep == 0u && s.wake == 0u);
+            else CHECK(v[at].sleep == s.sleep && (d.on || v[at].wake == s.wake));
+        }
+        if (!d.on) continue;
+        CHECK(v[railFind(v, n, kRpmhCx)].wake == 9u && v[railFind(v, n, kRpmhMx)].wake == 10u);
+        for (uint32_t i = 0; i < n; ++i) {     // no bus is left without a vote after the wake; MC0 and SH0 get exactly what stood
+            if ((v[i].addr >> 16) != 5u) continue;
+            if (v[i].addr <= 0x50004u) CHECK(v[i].wake == kRailWakeStanding);
+            else CHECK((railWakeVote(v[i], nullptr, nullptr, 0u) & kBusValid) != 0u);
+        }
+    }
+    const uint32_t addrs[] = { 0x50010u, 0x50018u }, vals[] = { 0x61234567u, kBusNone };
+    CHECK(railWakeVote({ 0x50010u, kBusNone, kRailWakeOrLow }, addrs, vals, 2u) == 0x61234567u);
+    CHECK(railWakeVote({ 0x50018u, kBusNone, kRailWakeOrLow }, addrs, vals, 2u) == kBusLow);
+    CHECK(railWakeVote({ 0x50018u, 5u, kRailWakeStanding }, addrs, vals, 2u) == kBusNone);
+    CHECK(railWakeVote({ 0x50030u, 5u, kRailWakeStanding }, addrs, vals, 2u) == 5u);
+    CHECK(pcieSmReachable(0xfa22f801u) && !pcieSmReachable(0x0222f801u) && !pcieSmReachable(~0u) && !pcieSmReachable(0x80000000u) && !pcieSmReachable(0u));
+}
+
+// The registers of the RSC, and the order they were written in.
+struct FakeRsc {
+    static constexpr uint32_t kWords = 0x2000u / 4u;
+    uint32_t reg[kWords];
+    uint32_t off[512], val[512], n;
+    uint32_t rd(uint32_t at) { CHECK(at / 4u < kWords); return reg[at / 4u]; }
+    void wr(uint32_t at, uint32_t v) {
+        CHECK(at / 4u < kWords && n < 512u);
+        reg[at / 4u] = v;
+        off[n] = at;
+        val[n++] = v;
+    }
+};
+
+static void testRailSets() {
+    // rpmh-rsc.c, rpmh_rsc_reg_offset_ver_3_0: WAIT_FOR_CMPL 0x20, CMD_ENABLE 0x2c, CMD_STATUS 0x40; tcs-offset 0xd00, sleep 3..4, wake 5..6.
+    constexpr uint32_t kSet = 672u;
+    const auto wake = [](const RailVote &v) { return v.wake + 1u; };
+    for (uint32_t n : { 1u, 16u, 17u, 28u, 30u, 32u }) {
+        RailVote v[kRailSetMax];
+        for (uint32_t i = 0; i < n; ++i) v[i] = { 0x50000u + 4u * i, 0x100u + i, 0x200u + i };
+        const uint32_t m0 = n >= 16u ? 0xffffu : (1u << n) - 1u, m1 = n > 16u ? static_cast<uint32_t>((1ull << (n - 16u)) - 1u) : 0u;
+        for (bool wait : { false, true }) {
+            static FakeRsc r;
+            r = {};
+            for (uint32_t t = 0; t < 8u; ++t) r.reg[(0xd00u + kSet * t + 0x20u) / 4u] = 0xaaaau; // left by somebody else
+            railSetsWrite(r, v, n, wait, wake);
+            for (uint32_t t = 0; t < 8u; ++t) {
+                const uint32_t at = 0xd00u + kSet * t, mask = (t & 1u) ? m0 : m1; // sets 3 and 5 are the first ones
+                const bool ours = t >= 3u && t <= 6u;
+                CHECK(r.reg[(at + 0x2cu) / 4u] == (ours ? mask : 0u));
+                CHECK(r.reg[(at + 0x20u) / 4u] == (!ours || !wait ? 0xaaaau : t >= 5u ? mask : 0u));
+                if (!ours) for (uint32_t i = 0; i < r.n; ++i) CHECK(r.off[i] < at || r.off[i] >= at + kSet);
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t s = 0xd00u + kSet * (3u + i / 16u) + 24u * (i % 16u), w = s + 2u * kSet;
+                CHECK(r.rd(s + 0x34u) == 0x10008u && r.rd(s + 0x38u) == v[i].addr && r.rd(s + 0x3cu) == v[i].sleep);
+                CHECK(r.rd(w + 0x34u) == 0x10108u && r.rd(w + 0x38u) == v[i].addr && r.rd(w + 0x3cu) == v[i].wake + 1u);
+            }
+            // The last four writes are the enables, and nothing is enabled before.
+            uint32_t enables = 0u;
+            for (uint32_t i = 0; i < r.n; ++i) {
+                if ((r.off[i] - 0xd00u) % kSet != 0x2cu) continue;
+                CHECK(i < 4u ? r.val[i] == 0u : i >= r.n - 4u);
+                ++enables;
+            }
+            CHECK(enables == 8u && r.n == (wait ? 14u : 8u) + 6u * n); // without `wait` its register is not touched
+            uint32_t sent = 1u, done = 1u;
+            railSetsSeen(r, n, &sent, &done);
+            CHECK(sent == 0u && done == 0u);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t s = 0xd00u + kSet * (3u + i / 16u) + 24u * (i % 16u) + 0x40u;
+                r.reg[s / 4u] = 0x101u;
+                r.reg[(s + 2u * kSet) / 4u] = i == n - 1u ? 0x101u : 0x10101u;
+            }
+            railSetsSeen(r, n, &sent, &done);
+            const uint32_t all = n == 32u ? ~0u : (1u << n) - 1u;
+            CHECK(sent == all && done == (all & ~(1u << (n - 1u))));
+            railSetsOff(r, wait);
+            for (uint32_t t = 3u; t <= 6u; ++t) CHECK(r.rd(0xd00u + kSet * t + 0x2cu) == 0u && r.rd(0xd00u + kSet * t + 0x20u) == (wait ? 0u : 0xaaaau));
+        }
+    }
 }
 
 static void testRemoteWake() {
@@ -296,6 +411,19 @@ static void testAlarms() {
     uint32_t sec = 0u;
     const uint64_t none[kAlarmCount] = {};
     CHECK(nextAlarm(none, 1000u, &sec) == kAlarmNone);
+    ChargeRetry retry = {};
+    CHECK(retry.step(true, false, false) == 0u);
+    const uint32_t kWaits[] = { 60u, 120u, 240u, 480u, 960u, 1920u, 3600u, 3600u, 3600u };
+    for (const uint32_t w : kWaits) CHECK(retry.step(false, true, false) == w);
+    CHECK(retry.step(true, true, false) == 0u && retry.step(false, true, false) == 60u && retry.step(false, true, false) == 120u);
+    CHECK(retry.step(false, false, false) == 60u); // the screen was on in between
+    CHECK(retry.step(false, true, false) == 120u);
+    CHECK(retry.step(false, true, true) == 60u);   // turned on in a wake that began with the screen off
+    uint64_t charge[kAlarmCount] = { 5000u };
+    charge[kAlarmCharge] = 1060u;
+    CHECK(nextAlarm(charge, 1000u, &sec) == kAlarmCharge && sec == 60u && wakeIsDark(kAlarmCharge, kRemoteNone));
+    charge[kAlarmUser] = 1030u; // the user's own alarm comes first and lights the screen
+    CHECK(nextAlarm(charge, 1000u, &sec) == kAlarmUser && sec == 30u);
     const uint64_t two[kAlarmCount] = { 5000u, 1500u, 0u, 0u };
     CHECK(nextAlarm(two, 1000u, &sec) == kAlarmMaintenance && sec == 500u);
     CHECK(nextAlarm(two, 1520u, &sec) == kAlarmMaintenance && sec == kFreezeMinSec); // rang on the way into sleep
@@ -349,8 +477,10 @@ int main() {
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
     testAlarms();
+    testDeepVotes();
+    testRailSets();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (9/9 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (11/11 suites)\n");
     return 0;
 }

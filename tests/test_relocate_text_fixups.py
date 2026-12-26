@@ -343,7 +343,9 @@ class FileTests(Case):
         entries = [rtf.Fixup("tool", TEXT + 4 * i, struct.pack("<I", old[i]), struct.pack("<I", NOP)).format() for i in (100, 270)]
         board = self.dir / "board.toml"
         board.write_text('[board]\nos_profile = "macos-1.0-10A1"\n[payload]\ntext_fixups = [\n'
-                         + "".join(f'  "{e}",\n' for e in entries) + ']\n')
+                         + "".join(f'  "{e}",\n' for e in entries) + ']\n'
+                         # Another build may hold the same line, for a file that did not change.
+                         f'[os_overrides."macos-1.0-10A3".payload]\ntext_fixups = [\n  "{entries[0]}",\n]\n')
         profile = self.dir / "profile.toml"
         profile.write_text('"name" = "macos-1.0-10A1"\nos_volume_uuid = "AAAA"\n"darwin" = "25.5.0"\n')
         args = ["--board", str(board), "--source-root", str(source), "--target-root", str(target), "--places", str(self.dir / "none"),
@@ -361,6 +363,7 @@ class FileTests(Case):
         self.assertEqual(tomllib.loads(draft)["payload"]["text_fixups"],
                          [f"tool,{TEXT + 420:x},{struct.pack('<I', old[100]).hex()},1f2003d5"])
         self.assertEqual(tomllib.loads(draft)["board"]["os_profile"], "macos-1.0-10A2")
+        self.assertEqual(tomllib.loads(draft)["os_overrides"]["macos-1.0-10A3"]["payload"]["text_fixups"], entries[:1])
         self.assertIn("# TODO entry 1", draft)
         made = tomllib.loads((self.dir / "d/profile.10A2.toml").read_text())
         self.assertEqual(made, {"name": "macos-1.0-10A2", "os_volume_uuid": "TODO-10A2", "darwin": "25.5.0"})

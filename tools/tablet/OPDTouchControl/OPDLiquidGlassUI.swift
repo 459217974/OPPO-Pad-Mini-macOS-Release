@@ -31,7 +31,6 @@ final class TouchControlStore: ObservableObject {
     @Published var scrollStepPx: Int32 = 22
 
     @Published var naturalScroll: Bool = true
-    @Published var tapToClick: Bool = true
     @Published var twoFingerRightClick: Bool = true
     @Published var tapDrag: Bool = true
     @Published var inertiaScroll: Bool = true
@@ -148,7 +147,6 @@ final class TouchControlStore: ObservableObject {
         scrollScale = bridge.scrollScale
         scrollStepPx = bridge.scrollStepPx
         naturalScroll = bridge.naturalScroll
-        tapToClick = bridge.tapToClick
         twoFingerRightClick = bridge.twoFingerRightClick
         tapDrag = bridge.tapDrag
         inertiaScroll = bridge.inertiaScroll
@@ -608,6 +606,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sessionActiveObserver: NSObjectProtocol?
     private var loginWindowKbdStarted = false
     private var lockScreenCoordinator: OPDLockScreenCoordinator?
+    private let lockHandover = OPDLockHandoverController()
     private var keyboardHost: OPDKeyboardHost?
     private var isUnlockStatusQueryFinished = false
 
@@ -831,9 +830,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
+            MainActor.assumeIsolated { self?.lockHandover.returned() }
         }
+        lockHandover.onStockLockScreenInUse = { [weak self] in self?.lockScreenCoordinator?.refresh() }
         // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -924,6 +925,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            self?.lockHandover.end()
             self?.lockScreenCoordinator?.refresh()
             if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
                let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
@@ -958,7 +960,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             bridge: store.bridge,
             isLoginWindow: isLoginWindow,
             isOPDUnlockActive: { [weak self] in
-                OPDLockScreenInputs.isOPDUnlockActive(known: OPDUnlockDaemonClient.getCachedAuthDBEnabled(),
+                self?.lockHandover.isStockLockScreenInUse != true && OPDLockScreenInputs.isOPDUnlockActive(known: OPDUnlockDaemonClient.getCachedAuthDBEnabled(),
                                                       isQueryFinished: self?.isUnlockStatusQueryFinished ?? true)
             }
         )
@@ -968,11 +970,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         coordinator.start()
     }
 
-    /// OPDUnlock takes over when the user enabled it; otherwise the stock lock screen stays and the
+    /// OPDUnlock takes over when the user enabled it and the session needs a password; otherwise the stock lock screen stays and the
     /// virtual keyboard serves it.
     private func handleScreenLocked(source: String) {
         guard !(kbdController?.isLockScreenActive ?? false) else { return }
-        redirectNativeLockToOPDUnlock(source: source)
+        panelController?.hide()
+        kbdController?.hide(animated: false, manual: false)
+        lockHandover.begin(source: source)
         // The notification can arrive before the session dictionary reports the lock.
         for delay in [0.0, 0.3, 1.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in

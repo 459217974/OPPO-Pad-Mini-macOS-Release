@@ -34,6 +34,16 @@ uint32_t opd2515_fastchg_watch(void);
 uint32_t opd2515_fastchg_rescue_get(void);
 void opd2515_fastchg_rescue_set(uint32_t on);
 
+// The switches of the charging code under kern.opd2515, 0 or 1 each.
+enum OpdChargeSwitch {
+    kOpdChargeGuards = 0,   // charge_guards, 1 unless somebody writes 0: what the driver has told the pumps and the firmware counts once it is seen
+    kOpdBadCableHold,       // bad_cable_hold, 0: after an adapter has called the cable bad, no SuperVOOC until its power goes away
+    kOpdPlainBoost,         // plain_charger_boost, 0: up to 2 A from a plain 5 V wall charger
+    kOpdChargeSwitches
+};
+uint32_t opd2515_fastchg_switch_get(uint32_t which);
+void opd2515_fastchg_switch_set(uint32_t which, uint32_t on);
+
 // The battery driver lowered or restored the voltage limit, or ended charging (stop: 1 full, 2 over-voltage). Goes to the log.
 void opd2515_fastchg_log_charge_end(uint32_t stop, int32_t loweredMv, int32_t fvMv, int32_t vbatMv, int32_t ibatMa,
                                     int32_t inputMa, int32_t inputLimitMa, int32_t centiC, uint32_t socPct, uint32_t asleep);
@@ -50,6 +60,8 @@ int  opd2515_battery_soccp_get_ro(uint32_t prop);
 int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);
 // The next answer to a setting of `prop` counts in outSetSeq below, no other one. Returns that count as it is now.
 uint32_t opd2515_battery_expect_set(uint32_t prop);
+// 1 once the firmware has confirmed that the charger's input is off, and nothing else was said to it since.
+uint32_t opd2515_battery_input_is_off(void);
 int  opd2515_battery_req_pdo_ro(void);
 int  opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes);
 void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
