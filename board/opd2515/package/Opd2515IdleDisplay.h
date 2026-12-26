@@ -12,6 +12,7 @@ struct OpdPanelResult {
 
 extern "C" {
 bool opd2515_dpu_panel_transition(bool sleep, uint64_t epoch);
+void opd2515_dpu_screen_on_done(void);
 void opd2515_dpu_panel_result(OpdPanelResult *out);
 uint32_t opd2515_idle_mode(void);
 void opd2515_idle_set_mode(uint32_t mode);

@@ -336,6 +336,8 @@ static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
 static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
 static volatile int32_t  gBlCurPct  = 55;
+// The level the last wake sent, until the display counts as on (opd2515_dpu_screen_on_done); 0 otherwise.
+static volatile uint32_t gBlWakeSent = 0u;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
 static volatile uint32_t gFpsCur    = 120u;   // what the panel runs at; lower than selected only through automatic refresh
@@ -1476,12 +1478,15 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
             (void)sendFpsBatchLocked(__atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE), FpsSend::Now);
         recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
-        // The level macOS last asked for, also while the display was off.
-        const uint32_t lvl = opd2515_bl::wakeLevel(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE));
+        // The level macOS last asked for, also while the display was off. It is written back only if no request
+        // replaced it meanwhile; such a request is sent by opd2515_dpu_screen_on_done().
+        uint32_t raw = __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
+        const uint32_t lvl = opd2515_bl::wakeLevel(raw);
         const int32_t pct = static_cast<int32_t>(opd2515_bl::pctFromDbv(lvl));
-        __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
+        if (raw != lvl && __atomic_compare_exchange_n(&gBlTarget, &raw, lvl, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBlWakeSent, lvl, __ATOMIC_RELEASE);
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
-        __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
         bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
         if (!restored) {
             cleanCycle = false;
@@ -2205,6 +2210,14 @@ void opd2515_dpu_set_backlight_dbv(uint32_t requested) {
         __atomic_store_n(&gBlTarget, level, __ATOMIC_RELEASE);
     }
     if (!opd2515_bl::sendsLevel(changed, opd2515_buttons_is_screen_off() != 0)) return;
+    __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
+    launchWorker(kMaskBlSet);
+}
+
+// The display counts as on (Opd2515Buttons cleared gScreenOff). A request kept while the panel was coming on goes out now.
+void opd2515_dpu_screen_on_done(void) {
+    const uint32_t sent = __atomic_exchange_n(&gBlWakeSent, 0u, __ATOMIC_ACQ_REL);
+    if (!opd2515_bl::resendsAfterWake(sent, __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))) return;
     __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
 }

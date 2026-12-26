@@ -280,8 +280,8 @@ struct OPDLandscapeOnlyControlWidget: ControlWidget {
 
 // MARK: - 6. Display Brightness
 
-// macOS sets the brightness and runs automatic brightness from the light sensor. The control keeps the kind of the former
-// automatic brightness switch, so a control already in Control Center opens System Settings > Displays.
+// macOS sets the brightness and runs automatic brightness from the light sensor; this control opens System Settings >
+// Displays. Its kind is the AutoBrightnessToggle one, so a control added under that kind opens the same page.
 @available(macOS 26.0, *)
 struct OpenOPDDisplaySettingsIntent: AppIntent {
     static var title: LocalizedStringResource = "打开显示器设置"

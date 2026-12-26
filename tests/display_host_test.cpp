@@ -244,7 +244,7 @@ static void test_dci_p3_edid_chromaticity() {
 
 static void testNativeBrightness() {
     using namespace opd2515_bl;
-    static_assert(kMaxDbv == kDsiBlNormalMax && kMinDbv == dbv(kMinPct) && kMinDbv == 175u, "30 nits is DBV 175");
+    static_assert(kMaxDbv == kDsiBlNormalMax && kMinDbv == dbv(kMinPct) && kMinDbv == 175u, "the lowest level is DBV 175");
     // The calibration table's 30, 120 and 600 nits
     assert(dbvFromFixedNits(30 << 16) == 176u && dbvFromFixedNits(120 << 16) == 703u);
     assert(dbvFromFixedNits(600 << 16) == kMaxDbv && dbvFromFixedNits(INT32_MAX) == kMaxDbv);
@@ -293,7 +293,20 @@ static void testBrightnessWhileOff() {
             if (changed) target = level;
             if (sendsLevel(changed, off)) { sent = target; ++sends; }
         }
-        void wake() { off = false; sent = target = wakeLevel(target); ++sends; }
+        uint32_t wakeSent = 0u;
+        // The wake restores the kept level while the display still counts as off; then the display counts as on
+        void panelWake() {
+            const uint32_t lvl = wakeLevel(target);
+            if (target != lvl) target = lvl;
+            wakeSent = sent = lvl;
+            ++sends;
+        }
+        void screenOn() {
+            off = false;
+            if (resendsAfterWake(wakeSent, target)) { sent = target; ++sends; }
+            wakeSent = 0u;
+        }
+        void wake() { panelWake(); screenOn(); }
     } p;
     p.request(200u << 16, true);
     assert(p.sent == 1172u && p.sends == 1u);
@@ -314,6 +327,24 @@ static void testBrightnessWhileOff() {
     p.request(0u, true);
     assert(p.sent == kMinDbv && p.sends == 3u);
     assert(wakeLevel(0u) == dbv(55) && wakeLevel(4094u) == kMaxDbv && wakeLevel(1u) == kMinDbv);
+    // A request between the restore and the display counting as on (the last step of macOS's own ramp) is kept, and
+    // the panel gets it once the display is on; a later request for the same level then has nothing to send
+    p.off = true;
+    p.request(100u << 16, true);
+    assert(p.target == 586u && p.sends == 3u);
+    p.panelWake();
+    assert(p.sent == 586u && p.sends == 4u);
+    p.request(110u << 16, true);
+    assert(p.target == 644u && p.sent == 586u && p.sends == 4u);
+    p.screenOn();
+    assert(p.sent == 644u && p.sends == 5u);
+    p.request(110u << 16, true);
+    assert(p.sends == 5u);
+    // Without such a request the wake's level stands and nothing more is sent
+    p.off = true;
+    p.wake();
+    assert(p.sent == 644u && p.sends == 6u);
+    assert(!resendsAfterWake(0u, 644u) && !resendsAfterWake(kMaxDbv, 4094u) && resendsAfterWake(586u, 644u));
 }
 
 static void test_rgb_layer_max_scale() {

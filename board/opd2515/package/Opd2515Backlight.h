@@ -5,8 +5,8 @@
 namespace opd2515_bl {
 // Nominal SDR mapping for XN254. Keep HBM and panel blanking separate.
 // The panel's DBV (DCS 0x51, 0..3515) is taken as linear in nits: 600 nits at 3515, as the calibration table of the
-// backlight service has it (30, 120 and 600 nits at its lowest, middle and highest slider positions). Its lowest step,
-// 30 nits, is DBV 175 (5%). Percentages refer to DCS drive, not calibrated photometer measurements.
+// backlight service has it (30, 120 and 600 nits at its lowest, middle and highest slider positions). 30 nits is
+// DBV 176; the lowest level is DBV 175 (5%). Percentages refer to DCS drive, not calibrated photometer measurements.
 constexpr uint32_t kMaxNits = 600;
 constexpr uint32_t kMinPct = 5;
 constexpr uint32_t kSliderMax = 65536;
@@ -42,5 +42,10 @@ constexpr bool keepsRequest(uint32_t raw, bool screenOff) { return raw != 0u || 
 constexpr bool sendsLevel(bool changed, bool screenOff) { return changed && !screenOff; }
 // The level the panel gets when it comes on: the last one kept.
 constexpr uint32_t wakeLevel(uint32_t target) { return target ? clampDbv(target) : dbv(55); }
+// A request that arrives while the panel comes on, before the display counts as on, is kept but not sent; once the
+// display is on, the panel gets it if it differs from what the wake sent (0: the wake sent nothing).
+constexpr bool resendsAfterWake(uint32_t wakeSent, uint32_t target) {
+    return wakeSent != 0u && wakeLevel(target) != wakeSent;
+}
 
 }

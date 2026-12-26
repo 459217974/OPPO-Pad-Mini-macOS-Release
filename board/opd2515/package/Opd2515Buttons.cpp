@@ -336,6 +336,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) 
         __atomic_store_n(&gLastWakeAbs, onAbs, __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOnSinceAbs, onAbs, __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
+        opd2515_dpu_screen_on_done();
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
         opd2515_touch_set_sleep(0);
         opd2515_sensors_set_sleep(0);      // Resume IMU/ALS streams on screen wake

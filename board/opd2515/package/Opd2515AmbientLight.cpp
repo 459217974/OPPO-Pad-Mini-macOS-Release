@@ -7,7 +7,9 @@
 // "supports-float-lux" it reads the integer level as lux. It also sets the service's ReportInterval, 0 while the display
 // is off, and the light stream runs only while that is not 0. Opd2515Sensors passes each reading without the panel's own
 // light (Opd2515AuxProto.h). The stream sends a reading only when it changes; like a Mac's own sensor, the service sends
-// the latest one every report interval, and copyEvent gives it to CoreBrightness when the user sets a level by hand.
+// the latest one every report interval, and copyEvent gives it to CoreBrightness when the user sets a level by hand. Each
+// time the light stream starts or stops, copyEvent gives nothing until a new sample is due, as before the first sample
+// after boot, so CoreBrightness never takes the level from before the display went off for a current one.
 // CBALSNode reads Placement and Orientation as 32-bit numbers; both are 1, as on a Mac's built-in sensor.
 //
 // The service is a subclass of IOHIDFamily's IOHIDEventService (OriginalHidEventServiceABI.h). Its provider is a plain nub
@@ -27,7 +29,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void opd2515_als_hid_init_classes() __asm__("__GLOBAL__sub_I_Opd2515AmbientLight.cpp");
 extern "C" void opd2515_sensors_set_als_interval(uint32_t us);
-extern "C" int opd2515_sensors_als_tick(uint32_t *outLux);
+extern "C" int opd2515_sensors_als_tick(void);
 extern "C" void sm8845_usbcon_register_cmd(int (*)(const char *));
 extern "C" void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
 
@@ -42,6 +44,7 @@ thread_call_t gDispatchCall;
 thread_call_t gTickCall;
 IOLock *gSendLock;               // one event at a time, from either thread call
 volatile uint32_t gLux;          // the reading the next dispatch sends
+volatile uint64_t gLuxAbs;       // when it was taken or fell due
 volatile int32_t gRawMilliLux;   // the same reading as the sensor gave it, with the panel's light
 volatile uint32_t gPanelPct;     // the panel level the reading was taken at
 volatile uint32_t gPending;
@@ -49,7 +52,7 @@ volatile uint32_t gDispatched;
 volatile uint32_t gInterval;     // the last ReportInterval from macOS, in microseconds
 volatile uint32_t gIntervalSets;
 volatile uint32_t gTicking;      // the timer is armed
-volatile uint32_t gHaveLux;      // a reading went to macOS since the service started
+volatile uint32_t gHaveLux;      // gLux is a sample since the light stream last started or stopped
 bool gRegistering;
 
 void armTick() {
@@ -115,22 +118,24 @@ public:
         const IOReturn rc = IOHIDEventService::setProperties(properties);
         return interval ? kIOReturnSuccess : rc;
     }
-    // The latest reading, for a client that asks (IOHIDEventServiceUserClient releases it).
+    // The latest sample with the time it was taken, for a client that asks (IOHIDEventServiceUserClient releases it).
     IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) override {
         if (type != kEventTypeAmbientLight || !__atomic_load_n(&gHaveLux, __ATOMIC_ACQUIRE))
             return IOHIDEventService::copyEvent(type, matching, options);
-        return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), __atomic_load_n(&gLux, __ATOMIC_ACQUIRE));
+        return IOHIDEvent::ambientLightSensorEvent(__atomic_load_n(&gLuxAbs, __ATOMIC_ACQUIRE),
+                                                   __atomic_load_n(&gLux, __ATOMIC_ACQUIRE));
     }
+    // The latest sample, read under gSendLock so that of two sends the later one carries the newer sample.
     // CurrentLux is what macOS got; SensorMilliLux and PanelPercent show what it was computed from.
-    void send(uint32_t lux) {
-        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux);
-        if (!event) return;
+    void sendLatest() {
         IOLockLock(gSendLock);
-        dispatchEvent(event);
+        const uint32_t lux = __atomic_load_n(&gLux, __ATOMIC_ACQUIRE);
+        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux);
+        if (event) dispatchEvent(event);
         IOLockUnlock(gSendLock);
+        if (!event) return;
         OSObject *object = reinterpret_cast<OSObject *>(event);
         OSSafeReleaseNULL(object);
-        __atomic_store_n(&gHaveLux, 1u, __ATOMIC_RELEASE);
         setProperty("CurrentLux", lux, 32);
         setProperty("SensorMilliLux", static_cast<uint32_t>(__atomic_load_n(&gRawMilliLux, __ATOMIC_RELAXED)), 32);
         setProperty("PanelPercent", __atomic_load_n(&gPanelPct, __ATOMIC_RELAXED), 32);
@@ -143,25 +148,37 @@ OSDefineMetaClassAndStructors(Opd2515AmbientLight, IOHIDEventService)
 static void dispatchLatest(thread_call_param_t, thread_call_param_t) {
     auto *als = static_cast<Opd2515AmbientLight *>(__atomic_load_n(&gAls, __ATOMIC_ACQUIRE));
     __atomic_store_n(&gPending, 0u, __ATOMIC_RELEASE);
-    if (als) als->send(__atomic_load_n(&gLux, __ATOMIC_ACQUIRE));
+    if (als) als->sendLatest();
 }
 
-// Every report interval while macOS asks for readings: the sample Opd2515Sensors has due, if the stream runs.
+// Every report interval while macOS asks for readings: the sample Opd2515Sensors has due (opd2515_als_hid_due), if the
+// stream runs.
 static void tick(thread_call_param_t, thread_call_param_t) {
     __atomic_store_n(&gTicking, 0u, __ATOMIC_RELEASE);
     auto *als = static_cast<Opd2515AmbientLight *>(__atomic_load_n(&gAls, __ATOMIC_ACQUIRE));
-    uint32_t lux = 0u;
-    if (als && __atomic_load_n(&gInterval, __ATOMIC_RELAXED) && opd2515_sensors_als_tick(&lux)) {
-        __atomic_store_n(&gLux, lux, __ATOMIC_RELEASE);
-        als->send(lux);
-    }
+    if (als && __atomic_load_n(&gInterval, __ATOMIC_RELAXED) && opd2515_sensors_als_tick()) als->sendLatest();
     armTick();
 }
 
+static void storeLux(uint32_t lux) {
+    __atomic_store_n(&gLux, lux, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLuxAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    __atomic_store_n(&gHaveLux, 1u, __ATOMIC_RELEASE);
+}
+
+// The three below come from Opd2515Sensors under the lock that guards its light report, so the latest sample here is the
+// one that report decided on last.
+// The light stream started or stopped: until the next sample, there is none.
+extern "C" void opd2515_als_hid_restart() { __atomic_store_n(&gHaveLux, 0u, __ATOMIC_RELEASE); }
+
+// A sample falls due at a report interval; the timer sends it.
+extern "C" void opd2515_als_hid_due(uint32_t lux) { storeLux(lux); }
+
+// A new reading; a thread call sends it.
 extern "C" void opd2515_als_hid_report(uint32_t lux, int32_t rawMilliLux, uint32_t panelPct) {
     __atomic_store_n(&gRawMilliLux, rawMilliLux > 0 ? rawMilliLux : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&gPanelPct, panelPct, __ATOMIC_RELAXED);
-    __atomic_store_n(&gLux, lux, __ATOMIC_RELEASE);
+    storeLux(lux);
     if (!__atomic_load_n(&gAls, __ATOMIC_ACQUIRE) || !gDispatchCall) return;
     if (__atomic_exchange_n(&gPending, 1u, __ATOMIC_ACQ_REL) == 0u) thread_call_enter(gDispatchCall);
 }

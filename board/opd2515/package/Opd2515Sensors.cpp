@@ -28,6 +28,8 @@ extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, siz
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" void opd2515_als_hid_report(uint32_t lux, int32_t rawMilliLux, uint32_t panelPct);
+extern "C" void opd2515_als_hid_due(uint32_t lux);
+extern "C" void opd2515_als_hid_restart();
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" bool opd2515_pm_lid(bool closed);
 extern "C" int  opd2515_buttons_is_screen_off(void);
@@ -254,6 +256,9 @@ static SensorState *gSns = nullptr;
 static IOLock *gSnsLock = nullptr;
 static IOLock *gSnsQmiLock = nullptr; // qmiTxBuf and snsTxn; taken before gSnsLock
 static IOLock *gAlsLock = nullptr;    // the decision to run the light stream; taken before gSnsQmiLock
+// alsReport and the sample it hands to Opd2515AmbientLight, from the sensor channel's thread and the service's timer.
+// Taken last: nothing under it takes another driver lock or dispatches an event.
+static IOLock *gAlsReportLock = nullptr;
 
 // 1 closed, 0 open, <0 not reported yet or switched off
 extern "C" int opd2515_sensors_lid_closed(void) {
@@ -299,17 +304,21 @@ static void dispatchHallScreenAction(int wantOff) {
 // One light reading goes to macOS without the panel's own light (Opd2515AmbientLight); macOS sets the brightness.
 __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, const char *srcTag) {
-    if (!gSns) return;
-    if (opd2515_buttons_is_screen_off()) {
-        gSns->alsReport.lastRawMilliLux = rawMilliLux;
-        return;
-    }
+    if (!gSns || !gAlsReportLock) return;
+    const bool off = opd2515_buttons_is_screen_off() != 0;
     const uint32_t pct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
-    uint32_t lux = 0u;
-    if (!opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, pct, nowMs(), &lux)) return;
-    opd2515_als_hid_report(lux, rawMilliLux, pct);
-    const uint32_t n = gSns->alsReport.reports;
-    if (n <= 3u || n % 256u == 0u)
+    uint32_t lux = 0u, n = 0u;
+    IOLockLock(gAlsReportLock);
+    bool sent = false;
+    if (off) {
+        gSns->alsReport.lastRawMilliLux = rawMilliLux;
+    } else if (opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, pct, nowMs(), &lux)) {
+        opd2515_als_hid_report(lux, rawMilliLux, pct);
+        n = gSns->alsReport.reports;
+        sent = true;
+    }
+    IOLockUnlock(gAlsReportLock);
+    if (sent && (n <= 3u || n % 256u == 0u))
         sm8845_usbcon_printf("[sns] ALS(%s) #%u: raw=%d mlux bl=%u%% -> %u lux\r\n", srcTag, n, rawMilliLux, pct, lux);
 }
 
@@ -1404,14 +1413,17 @@ static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
 
 // The light stream runs while macOS asks for readings and the screen is on: a system wake leaves the screen off.
 static void alsApplyStream() {
-    if (!gSns || !gAlsLock) return;
+    if (!gSns || !gAlsLock || !gAlsReportLock) return;
     IOLockLock(gAlsLock);
     const int32_t kind = gSns->activeAlsKind;
     const bool want = opd2515_aux::ambientLightStreamWanted(__atomic_load_n(&gSns->alsIntervalUs, __ATOMIC_ACQUIRE),
                                                             __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u,
                                                             opd2515_buttons_is_screen_off() != 0);
     if (kind >= 0 && gSns->slots[kind].active != want) {
+        IOLockLock(gAlsReportLock);
         if (want) opd2515_aux::ambientLightRestart(gSns->alsReport);
+        opd2515_als_hid_restart();
+        IOLockUnlock(gAlsReportLock);
         (void)snsSetStream(static_cast<uint32_t>(kind), want, 0u);
     }
     IOLockUnlock(gAlsLock);
@@ -1438,9 +1450,18 @@ static void snsStartDefault(uint32_t hz) {
 }
 
 static void snsStopAll() {
+    if (!gAlsLock || !gAlsReportLock) return;
+    IOLockLock(gAlsLock);
+    const int32_t alsKind = gSns->activeAlsKind;
+    if (alsKind >= 0 && gSns->slots[alsKind].active) {
+        IOLockLock(gAlsReportLock);
+        opd2515_als_hid_restart();
+        IOLockUnlock(gAlsReportLock);
+    }
     for (uint32_t k = 0u; k < kKindCount; ++k) {
         if (gSns->slots[k].active) (void)snsSetStream(k, false, 0u);
     }
+    IOLockUnlock(gAlsLock);
     sm8845_usbcon_printf("[sns] stopped all active sensor streams\r\n");
 }
 
@@ -1558,8 +1579,9 @@ extern "C" void opd2515_sensors_init(void) {
     gSnsLock = IOLockAlloc();
     gSnsQmiLock = IOLockAlloc();
     gAlsLock = IOLockAlloc();
+    gAlsReportLock = IOLockAlloc();
     gSns = static_cast<SensorState *>(IOMallocZero(sizeof(SensorState)));
-    if (!gSnsLock || !gSnsQmiLock || !gAlsLock || !gSns) return;
+    if (!gSnsLock || !gSnsQmiLock || !gAlsLock || !gAlsReportLock || !gSns) return;
 
     orientFilterInit(gSns->orientFilter);
     opd2515_aux::hallCoverInit(gSns->hallState, true);
@@ -1806,11 +1828,16 @@ extern "C" void opd2515_sensors_set_als_interval(uint32_t us) {
 }
 
 // Each report interval of the sensor service (Opd2515AmbientLight): the sample due for macOS while the stream runs.
-extern "C" int opd2515_sensors_als_tick(uint32_t *outLux) {
-    if (!gSns || opd2515_buttons_is_screen_off()) return 0;
+extern "C" int opd2515_sensors_als_tick(void) {
+    if (!gSns || !gAlsReportLock || opd2515_buttons_is_screen_off()) return 0;
     const int32_t kind = gSns->activeAlsKind;
     if (kind < 0 || !gSns->slots[kind].active) return 0;
-    return opd2515_aux::ambientLightTick(gSns->alsReport, nowMs(), outLux) ? 1 : 0;
+    uint32_t lux = 0u;
+    IOLockLock(gAlsReportLock);
+    const bool due = opd2515_aux::ambientLightTick(gSns->alsReport, nowMs(), &lux);
+    if (due) opd2515_als_hid_due(lux);
+    IOLockUnlock(gAlsReportLock);
+    return due ? 1 : 0;
 }
 
 extern "C" int opd2515_sensors_set_hall_enable(int enable) {
