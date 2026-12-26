@@ -5,12 +5,16 @@
 
 scripts/setup_build.sh applies the patches, in name order, to the working tree of work/UniXNU/drivers/AdrenoMetal without
 committing them, so the submodule's HEAD stays the UniXNU gitlink and UniXNU's plugin build records that commit as its
-`component`. The component alone then no longer tells a patched build from one of the bare commit; the build's
+`component`. The component alone does not tell a patched build from one of the bare commit; the build's
 `metal_source_sha256` (UniXNU scripts/build-adreno-metal-plugin.py: every .h, .mm, .cpp, .rs and .patch file outside tools/
 and .git, by path and content) does, and source_digest() computes it here the same way.
 
 check_tree() accepts a checkout whose working tree is exactly its HEAD with every patch applied: a patch that is missing or
 applied only in part, and any other change (a modified, deleted or untracked file), are refused.
+
+apply_patches() and revert_patches() put patches into and take them out of a working tree the way setup_build.sh does;
+scripts/ota_local_build.py uses them for unixnu-patches and adrenometal-patches of the source it builds. The OTA builder
+ships this file next to prepare_runtime_inputs.py, outside a repository, so callers there pass the patch directory.
 
 Usage:
   python3 scripts/adrenometal_patches.py check [--unixnu work/UniXNU]
@@ -71,6 +75,41 @@ def changed_paths(checkout: Path) -> set[str]:
             paths.add(fields[index].decode())
             index += 1
     return paths
+
+
+def is_applied(checkout: Path, patch: Path) -> bool:
+    """The patch is in the working tree of `checkout`: its reverse applies."""
+    return subprocess.run(["git", "-C", str(checkout), "apply", "--reverse", "--check", str(patch)],
+                          capture_output=True, check=False).returncode == 0
+
+
+def apply_patches(checkout: Path, listed: list[Path], label: str, log=print) -> None:
+    """Apply `listed` in order to the working tree of `checkout`, as setup_build.sh's apply_patches does: a patch already
+    present is left as it is, one that neither applies nor is present raises PatchStateError. Nothing is committed."""
+    for patch in listed:
+        if is_applied(checkout, patch):
+            log(f"  {label} patch {patch.name}: already applied")
+            continue
+        check = subprocess.run(["git", "-C", str(checkout), "apply", "--check", str(patch)],
+                               capture_output=True, check=False)
+        if check.returncode:
+            raise PatchStateError(f"{label} patch {patch.name} does not apply to {checkout}: "
+                                  f"{check.stderr.decode(errors='replace').strip()}")
+        _git(checkout, "apply", str(patch))
+        log(f"  {label} patch {patch.name}: applied")
+
+
+def revert_patches(checkout: Path, listed: list[Path], label: str, log=print, *, strict: bool = True) -> None:
+    """Take `listed` out of the working tree of `checkout`, last first, removing the files they created. With `strict`, a
+    patch that is not in the tree raises PatchStateError; otherwise it is skipped."""
+    for patch in reversed(listed):
+        if not is_applied(checkout, patch):
+            if strict:
+                raise PatchStateError(f"{label} patch {patch.name} cannot be taken out of {checkout}: the working tree "
+                                      "is not the tree it made")
+            continue
+        _git(checkout, "apply", "--reverse", str(patch))
+        log(f"  {label} patch {patch.name}: taken out")
 
 
 def check_tree(checkout: Path, patch_dir: Path = PATCH_DIR) -> None:

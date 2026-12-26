@@ -93,6 +93,23 @@ class FirmwarePinsTests(unittest.TestCase):
             self.assertIsNotNone(spec)
             self.assertEqual(Path(spec.origin), daemon_helper)
 
+    def test_daemon_without_the_patch_helper_finds_the_app_bundled_one(self) -> None:
+        daemon_dir = self.root / "daemon"
+        app_ota_dir = self.root / "app/Contents/Resources/ota"
+        daemon_dir.mkdir()
+        app_ota_dir.mkdir(parents=True)
+        shutil.copyfile(ROOT / "scripts/firmware_pins.py", daemon_dir / "firmware_pins.py")
+        helper = app_ota_dir / "adrenometal_patches.py"
+        shutil.copyfile(ROOT / "scripts/adrenometal_patches.py", helper)
+        importlib.invalidate_caches()
+        with patch.object(sys, "path", []):
+            ota_local_build._add_firmware_pins_search_path(daemon_dir, app_ota_dir)
+            spec = PathFinder.find_spec("adrenometal_patches")
+            self.assertIsNotNone(spec)
+            self.assertEqual(Path(spec.origin), helper)
+            spec = PathFinder.find_spec("firmware_pins")
+            self.assertEqual(Path(spec.origin), daemon_dir / "firmware_pins.py")
+
     def test_both_daemon_script_syncs_include_pin_helper(self) -> None:
         source = (ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift").read_text(encoding="utf-8")
         script_lists = re.findall(r"for scriptName in \[([^\]]+)\]", source)
@@ -101,6 +118,7 @@ class FirmwarePinsTests(unittest.TestCase):
             self.assertIn('"ota_local_build.py"', scripts)
             self.assertIn('"prepare_esp_upgrade.py"', scripts)
             self.assertIn('"firmware_pins.py"', scripts)
+            self.assertIn('"adrenometal_patches.py"', scripts)
 
     def test_ota_builder_accepts_either_approved_fingerprint(self) -> None:
         for data in (self.old, self.new):

@@ -280,7 +280,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 
   更新先写入 Next 的五个文件并校验，最后才把默认启动项切到 Next；写入期间默认启动项是 Stable，断电后重启会进入 Stable，重新执行更新即可。随行套件在新内核启动后才替换。`UniXNU.efi` 和 `DarwinBoot.efi` 由两个槽位共用，不受这个保护：没有变化就不要带 `--unixnu-efi`、`--darwinboot-efi`；`local-offline-bootimg` 会把镜像里的 `DarwinBoot.efi` 一起放进包里，与平板上的相同时更新器不会重写它。
 
-  每次源码 OTA 都按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件，有 `board/opd2515/adrenometal-patches/` 时还要核对打过补丁的源码摘要。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。后台服务以 root 构建，默认使用 `/var/root/.cargo` 和 `/var/root/.rustup`，只装在个人账户里的 Rust 不会被用到；可以运行 `sudo -H /opt/homebrew/opt/rustup/bin/rustup toolchain install 1.98.0 --profile minimal --component rust-src` 安装。需要完整 Xcode 27 和 macOS 27 SDK，缺少的工具会在报错里列出。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
+  每次源码 OTA 先把 UniXNU 切到源码包锁定的提交并同步子模块，再把源码包自带的 `board/opd2515/unixnu-patches/` 和 `adrenometal-patches/` 打到工作区，已打过的跳过。换提交之前，会先撤掉上次打进去的补丁，撤哪些以构建目录 `applied-patches/` 里的记录为准（`init-builder` 跑完 `setup_build.sh` 也会记下它打的补丁）；工作区若被改得撤不掉，构建会报错停下，不会写入 ESP。之后按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件，有 `adrenometal-patches/` 时还要核对打过补丁的源码摘要；工作区和源码包的补丁对不上时报 `ERROR: AdrenoMetal checkout does not match …` 并停止。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。后台服务以 root 构建，默认使用 `/var/root/.cargo` 和 `/var/root/.rustup`，只装在个人账户里的 Rust 不会被用到；可以运行 `sudo -H /opt/homebrew/opt/rustup/bin/rustup toolchain install 1.98.0 --profile minimal --component rust-src` 安装。需要完整 Xcode 27 和 macOS 27 SDK，缺少的工具会在报错里列出。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
 
   `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 

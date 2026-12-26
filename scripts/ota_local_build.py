@@ -35,13 +35,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+HELPER_MODULES = ("firmware_pins.py", "adrenometal_patches.py")
+
+
 def _add_firmware_pins_search_path(script_dir: Path, app_ota_dir: Path) -> None:
     sys.path.insert(0, str(script_dir))
-    # A v2.0.0 daemon initially copies ota_local_build.py without the new helper.
-    # During that transition, load the copy already included in the upgraded app.
-    if not (script_dir / "firmware_pins.py").is_file() and (
-        app_ota_dir / "firmware_pins.py"
-    ).is_file():
+    # An older daemon copies ota_local_build.py without the helpers it did not know.
+    # During that transition, load the copies already included in the upgraded app.
+    if any(not (script_dir / name).is_file() and (app_ota_dir / name).is_file() for name in HELPER_MODULES):
         sys.path.insert(1, str(app_ota_dir))
 
 
@@ -50,6 +51,7 @@ _add_firmware_pins_search_path(
     Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
 )
 from firmware_pins import fingerprint_file, matches_pin, read_pins
+import adrenometal_patches
 
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
@@ -723,6 +725,70 @@ _C_LOCALE_STAMP = re.compile(
 )
 
 
+# Patch directories under board/opd2515 and the checkouts under work/UniXNU they go into, as in scripts/setup_build.sh.
+SOURCE_PATCHES = (
+    ("unixnu-patches", "UniXNU", Path(".")),
+    ("adrenometal-patches", "AdrenoMetal", adrenometal_patches.SUBMODULE),
+)
+# workspace/<this>/<patch directory> holds a copy of every patch that is in the working tree, so the next build can take
+# out exactly those after this source tree is gone.
+APPLIED_PATCHES_REL = Path("applied-patches")
+
+
+def _same_patches(first: list[Path], second: list[Path]) -> bool:
+    return ([p.name for p in first] == [p.name for p in second]
+            and all(a.read_bytes() == b.read_bytes() for a, b in zip(first, second)))
+
+
+def take_out_source_patches(unixnu_dir: Path, board: Path, workspace: Path, *, moving: bool) -> None:
+    """Before git moves the checkouts (`moving`), or when the source brings other patches than the ones in the trees,
+    take the recorded patches out, so that neither a checkout nor `submodule update` meets files a patch changed or
+    created. Patches applied without a record (setup_build.sh run outside init_builder) are, when moving, taken out as far
+    as they are the source's own."""
+    for name, label, rel in SOURCE_PATCHES:
+        checkout = unixnu_dir / rel
+        record = workspace / APPLIED_PATCHES_REL / name
+        current = adrenometal_patches.patches(board / name)
+        if not (checkout / ".git").exists():
+            shutil.rmtree(record, ignore_errors=True)
+            continue
+        if record.is_dir():
+            recorded = adrenometal_patches.patches(record)
+            if moving or not _same_patches(recorded, current):
+                adrenometal_patches.revert_patches(checkout, recorded, label)
+                shutil.rmtree(record)
+        elif moving and current:
+            adrenometal_patches.revert_patches(checkout, current, label, strict=False)
+
+
+def record_applied_patches(unixnu_dir: Path, board: Path, workspace: Path) -> None:
+    """Record the patches of `board` that are in the working trees, as setup_build.sh leaves them."""
+    for name, _label, rel in SOURCE_PATCHES:
+        checkout = unixnu_dir / rel
+        if not (checkout / ".git").exists():
+            continue
+        applied = [p for p in adrenometal_patches.patches(board / name) if adrenometal_patches.is_applied(checkout, p)]
+        record = workspace / APPLIED_PATCHES_REL / name
+        for patch in applied:
+            record.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(patch, record / patch.name)
+
+
+def apply_source_patches(unixnu_dir: Path, board: Path, workspace: Path) -> None:
+    """Apply board/opd2515/unixnu-patches and adrenometal-patches of the source being built, as setup_build.sh does: a
+    patch already present is left as it is, one that does not apply raises PatchStateError."""
+    for name, label, rel in SOURCE_PATCHES:
+        checkout = unixnu_dir / rel
+        current = adrenometal_patches.patches(board / name)
+        if not current or not (checkout / ".git").exists():
+            continue
+        record = workspace / APPLIED_PATCHES_REL / name
+        record.mkdir(parents=True, exist_ok=True)
+        for patch in current:
+            adrenometal_patches.apply_patches(checkout, [patch], label)
+            shutil.copyfile(patch, record / patch.name)
+
+
 def drop_localized_version_stamp(unixnu_dir: Path) -> None:
     """make never refreshes version.c for a locale change; ArmDTPlatform parses only the C-locale date."""
     for path in (unixnu_dir / RUNTIME_REL.parent / "tree/build/xnu/ios-obj").glob("*/version.c"):
@@ -789,12 +855,17 @@ def build_from_source_tarball(
             raise RuntimeError("Device Tree Compiler (dtc) not found")
 
         unixnu_dir = workspace / "work" / "UniXNU"
+        board_dir = src_root / "board" / "opd2515"
+        cur_head = ""
         if unixnu_commit and (unixnu_dir / ".git").exists():
             cur_head = subprocess.run(
                 ["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
                 capture_output=True, text=True, check=False,
             ).stdout.strip()
-            if not cur_head.startswith(unixnu_commit):
+        moving = bool(unixnu_commit) and not cur_head.startswith(unixnu_commit)
+        take_out_source_patches(unixnu_dir, board_dir, workspace, moving=moving)
+        if unixnu_commit and (unixnu_dir / ".git").exists():
+            if moving:
                 emit_progress(progress, "local_build", f"同步 UniXNU 工作区至 {unixnu_commit[:8]}…", 0.34)
                 has_local = subprocess.run(
                     ["git", "-C", str(unixnu_dir), "rev-parse", "--verify", f"{unixnu_commit}^{{commit}}"],
@@ -806,6 +877,8 @@ def build_from_source_tarball(
             # HEAD moves before the submodules do, so a matching HEAD does not prove that an interrupted sync finished.
             # The build uses the pinned sources: a submodule checked out at another commit is moved back as well.
             subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
+        emit_progress(progress, "local_build", "打上源码自带的 UniXNU 与 AdrenoMetal 补丁…", 0.35)
+        apply_source_patches(unixnu_dir, board_dir, workspace)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
@@ -917,6 +990,7 @@ def init_builder(
     if not skip_clone and not (workspace / "work" / "UniXNU" / "unixnu").is_file():
         if repo_dir and (repo_dir / "scripts" / "setup_build.sh").is_file():
             subprocess.run(["bash", str(repo_dir / "scripts" / "setup_build.sh"), "--work-dir", str(workspace / "work")], check=True)
+            record_applied_patches(workspace / "work" / "UniXNU", repo_dir / "board" / "opd2515", workspace)
         else:
             subprocess.run(
                 ["git", "clone", "--branch", "opd2515", "--recurse-submodules",

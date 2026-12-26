@@ -1855,7 +1855,7 @@ public final class OPDUpdaterEngine {
                     files.append((copy, helperDir.appendingPathComponent(bundled.lastPathComponent)))
                 }
                 try stageHelper(contents.appendingPathComponent("Helpers/opd-updater"))
-                for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
+                for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py", "adrenometal_patches.py"] {
                     try stageHelper(contents.appendingPathComponent("Resources/ota").appendingPathComponent(scriptName))
                 }
                 daemonBinaryUpdated = true
@@ -1970,7 +1970,7 @@ public final class OPDUpdaterEngine {
             appURL.appendingPathComponent("Contents/Resources/ota"),
             srcBin.deletingLastPathComponent().appendingPathComponent("../Resources/ota").standardizedFileURL,
         ]
-        for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
+        for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py", "adrenometal_patches.py"] {
             if let dir = otaDirs.first(where: { FileManager.default.isReadableFile(atPath: $0.appendingPathComponent(scriptName).path) }) {
                 let srcS = dir.appendingPathComponent(scriptName)
                 let dstS = installDir.appendingPathComponent(scriptName)

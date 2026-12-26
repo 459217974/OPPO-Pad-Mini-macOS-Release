@@ -197,10 +197,10 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
         unixnu = Path("/nonexistent/UniXNU")
         checked = []
         with (patch.object(self.mod.subprocess, "check_output", return_value="c8365c7\n"),
-              patch.object(self.mod.adrenometal_patches, "check_tree", side_effect=checked.append),
+              patch.object(self.mod.adrenometal_patches, "check_tree", side_effect=lambda *a: checked.append(a)),
               patch.object(self.mod.adrenometal_patches, "source_digest", return_value="digest")):
             self.assertEqual(self.mod.adrenometal_identity(unixnu), {"component": "c8365c7", "metal_source_sha256": "digest"})
-            self.assertEqual(checked, [unixnu / "drivers/AdrenoMetal"])
+            self.assertEqual(checked, [(unixnu / "drivers/AdrenoMetal", self.mod.adrenometal_patches.PATCH_DIR)])
             with patch.object(self.mod.adrenometal_patches, "patches", return_value=[]):
                 self.assertEqual(self.mod.adrenometal_identity(unixnu), {"component": "c8365c7"})
         self.assertTrue(self.mod.matches_identity({"component": "a", "metal_source_sha256": "d", "target": "macos27"},

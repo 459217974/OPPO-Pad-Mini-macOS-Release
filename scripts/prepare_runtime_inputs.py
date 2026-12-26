@@ -43,6 +43,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The OTA builder runs this file from the updater's helper directory. A daemon that predates adrenometal_patches.py
+# copies the other helpers there without it; the upgraded app carries it.
+if not (Path(__file__).resolve().parent / "adrenometal_patches.py").is_file():
+    sys.path.insert(1, "/Applications/OPDTouchControl.app/Contents/Resources/ota")
 from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
 import adrenometal_patches
 
@@ -1061,15 +1065,16 @@ def gpu_component(path: Path) -> str:
     return gpu_build_info(path).get("component", "")
 
 
-def adrenometal_identity(unixnu: Path) -> dict:
+def adrenometal_identity(unixnu: Path, patch_dir: Path = adrenometal_patches.PATCH_DIR) -> dict:
     """What gpu-build.json must record for a plugin of this checkout: the UniXNU gitlink of drivers/AdrenoMetal as its
-    component and, with board/opd2515/adrenometal-patches applied (adrenometal_patches.check_tree refuses any other
-    working tree), the digest of the patched sources, since the component does not change with them."""
+    component and, with the patches of `patch_dir` (board/opd2515/adrenometal-patches) applied
+    (adrenometal_patches.check_tree refuses any other working tree), the digest of the patched sources, since the
+    component does not change with them."""
     identity = {"component": subprocess.check_output(
         ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True).strip()}
-    if adrenometal_patches.patches():
+    if adrenometal_patches.patches(patch_dir):
         checkout = unixnu / adrenometal_patches.SUBMODULE
-        adrenometal_patches.check_tree(checkout)
+        adrenometal_patches.check_tree(checkout, patch_dir)
         identity["metal_source_sha256"] = adrenometal_patches.source_digest(checkout)
     return identity
 
@@ -1136,7 +1141,8 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     addon = runtime / "opd2515-gpu-addon.bin"
     trust = runtime / "opd2515-owner-trust-gpu.bundle"
     validate_trust_bundle(trust)
-    identity = adrenometal_identity(unixnu)
+    # The patches come with the source being built; scripts/ota_local_build.py has applied them.
+    identity = adrenometal_identity(unixnu, board / "adrenometal-patches")
     revision = identity["component"]
     hashes = set()
     if camera:
@@ -1610,7 +1616,11 @@ def main() -> int:
                 extension = work / "OPDCamera.systemextension"
                 subprocess.run(["codesign", "--verify", "--strict", str(extension)], check=True)
                 camera = extension / "Contents/MacOS/OPDCamera"
-            addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            try:
+                addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            except adrenometal_patches.PatchStateError as error:
+                raise SystemExit(f"ERROR: AdrenoMetal checkout does not match {args.board.resolve() / 'adrenometal-patches'}: "
+                                 f"{error}")
             shutil.copyfile(addon, args.stage / "gpu.bin")
             shutil.copyfile(trust, args.stage / "trust.bundle")
         return 0
