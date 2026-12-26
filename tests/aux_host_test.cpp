@@ -119,6 +119,7 @@ struct SwitchSim {
     int32_t  fv = 4510;    // prop 104: what the firmware has
     unsigned fvWrites = 0u;
     int32_t  fvRes = 0;
+    bool     follows = true;  // after a confirmed 0 the battery takes nothing, whatever `in` says
 
     SwitchSim() {
         in.onlineValid = in.online = in.valid = in.tempValid = true;
@@ -155,7 +156,9 @@ struct SwitchSim {
     }
     void poll(unsigned n = 1u, uint64_t step = 5000u) {
         while (n--) {
-            run(chargeSwitchEval(st, in, ms));
+            ChargeSwitchInput seen = in;
+            if (follows && prop70 == 0 && st.confirmed && !st.target && seen.ibatMa > 0) seen.ibatMa = 0;
+            run(chargeSwitchEval(st, seen, ms));
             if (chargeSwitchFvDue(st, in.fastCharging, ms)) writeFv();
             ms += step;
         }
@@ -415,6 +418,39 @@ void testSwitchLimitAndFailures() {
         s.poll();
         assert(s.off == 2u && s.prop70 == 0);
     }
+}
+
+// The firmware has lost a confirmed "charging off" and charges again. Three looks with more than 100 mA into the battery, the first 5 s
+// after the confirmed write, write it again; less, earlier, or during a session over the pumps, do not.
+void testSwitchLostSetting() {
+    SwitchSim s;
+    s.poll();
+    s.in.limitPaused = true;
+    s.idle(4100);
+    s.poll();
+    assert(s.off == 1u && s.prop70 == 0 && s.st.confirmed && !s.st.target);
+    s.follows = false;
+    s.in.status = 1;
+    s.in.ibatMa = 100;              // not more than 100 mA
+    s.poll(10u);
+    assert(s.off == 1u && s.st.oddResends == 0u);
+    s.in.ibatMa = 800;              // the firmware charges again
+    s.poll(2u);
+    assert(s.off == 1u && s.st.oddCount == 2u);
+    s.in.fastCharging = true;       // a session has its own rules
+    s.poll();
+    assert(s.off == 1u && s.st.oddCount == 0u);
+    s.in.fastCharging = false;
+    s.poll(3u);
+    assert(s.off == 2u && s.st.oddResends == 1u && s.st.confirmed && s.prop70 == 0);
+    s.ms -= 4000u;                  // within 5 s of that write nothing counts
+    s.poll(4u, 1000u);
+    assert(s.st.oddCount == 0u);
+    s.poll(3u, 1000u);              // from 5 s on; looks closer than 4 s count once
+    assert(s.off == 2u && s.st.oddCount == 1u);
+    s.in.ibatMa = -50;
+    s.poll(5u);
+    assert(s.off == 2u && s.st.oddResends == 1u);
 }
 
 void testOverVoltage() {
@@ -1132,6 +1168,7 @@ int main() {
     testRecharge();
     testRechargePlug();
     testSwitchLimitAndFailures();
+    testSwitchLostSetting();
     testOverVoltage();
     testTemperatureStop();
     testSwitchAsleep();

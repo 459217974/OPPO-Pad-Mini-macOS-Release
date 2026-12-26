@@ -1144,6 +1144,11 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// The battery driver's own power-off at 70 C, for when the governor does not run (Opd2515BatteryWatch.h hotOffStep).
+extern "C" void opd2515_thermal_battery_off(int32_t batCentiC) {
+    govHandleEmergencyShutdown(2u, 0, batCentiC);
+}
+
 // The battery is asked only when the die says that it is freezing.
 __attribute__((noinline))
 static bool dieUnseenNow(int32_t hottestDieDeciC) {

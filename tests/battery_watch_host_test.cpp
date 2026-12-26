@@ -190,6 +190,25 @@ void testRest() {
     assert(!restOver(r, 100000000u));
 }
 
+// The power-off at 70 C (OPPO's sys_high_temp_protect 25928.xml): three readings over at least a second; from 60 C on, read faster.
+void testHotOff() {
+    HotOff h = {};
+    int32_t c = 0;
+    assert(tempHottest(true, 3500, true, 7100, &c) && c == 7100);       // the hotter one, though 36 C apart
+    assert(tempHottest(false, 0, true, 6500, &c) && c == 6500);
+    assert(tempHottest(true, 7200, true, -3000, &c) && c == 7200);      // a sensor that is not connected does not count
+    assert(!tempHottest(true, 12500, false, 0, &c));                     // a short circuit is not a battery
+    assert(hotOffStep(h, true, 5999, 1000u) == kHotFine && hotOffStep(h, true, 6000, 1500u) == kHotNear);
+    assert(hotOffStep(h, true, 7000, 2000u) == kHotNear && hotOffStep(h, true, 7000, 2500u) == kHotNear);
+    assert(hotOffStep(h, true, 7000, 2999u) == kHotNear);               // three, but not yet a second
+    assert(hotOffStep(h, true, 7000, 3000u) == kHotPowerOff);
+    h = {};
+    assert(hotOffStep(h, true, 7000, 0u) == kHotNear && hotOffStep(h, false, 0, 600u) == kHotNear);   // a missing one changes nothing
+    assert(hotOffStep(h, true, 6900, 1200u) == kHotNear && h.reads == 0u);                          // one below starts again
+    assert(hotOffStep(h, true, 7000, 1300u) == kHotNear && hotOffStep(h, true, 7000, 1800u) == kHotNear &&
+           hotOffStep(h, true, 7000, 2300u) == kHotPowerOff);
+}
+
 } // namespace
 
 int main() {
@@ -201,6 +220,7 @@ int main() {
     testJudge();
     testAge();
     testRest();
+    testHotOff();
     printf("battery_watch_host_test: ALL PASSED\n");
     return 0;
 }

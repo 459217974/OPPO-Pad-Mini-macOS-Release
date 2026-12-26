@@ -41,6 +41,7 @@ extern "C" {
 #include "Opd2515Usb.h"
 #include <pexpert/pexpert.h>
 void sm8845_usbcon_printf(const char *fmt, ...);
+void opd2515_thermal_battery_off(int32_t batCentiC);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.cpp");
 }
@@ -252,6 +253,7 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t pumpsOn = 0; // the charge pumps run, the thermistor reads less
     opd2515_watch::TempWatch tempWatch = {};
     int32_t  watchCentiC = 0;
+    opd2515_watch::HotOff hotOff = {};
     opd2515_fastchg::HandBack handBack = {};
     volatile uint32_t fcActive = 0, fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
@@ -281,6 +283,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t oemTempValid = 0;
     bool watchTempOk = false;
     volatile uint32_t fastPoll = 0;
+    volatile uint32_t hotPoll = 0;  // the battery is 60 C or hotter: opd2515_watch::hotOffStep()
     uint32_t fastCycles = 0, cycleMask = kPollAll;
     bool sleepCheck = false; // asleep: a present charger is followed by the battery questions
     opd2515_aux::ChargeSwitchState chgSw = {};
@@ -448,6 +451,14 @@ struct Opd2515Battery : BatteryPollFixture {
         int32_t raw = 0;
         watchTempOk = opd2515_watch::tempHotter(seenMs[5] != 0u, vals[5], seenMs[kPollCount] != 0u, oemTempCentiC, &raw) &&
                       opd2515_watch::tempWatchStep(tempWatch, raw, __atomic_load_n(&pumpsOn, __ATOMIC_ACQUIRE) != 0u, nowMs(), &watchCentiC);
+        int32_t hot = 0;
+        const bool known = opd2515_watch::tempHottest(seenMs[5] != 0u, vals[5], seenMs[kPollCount] != 0u, oemTempCentiC, &hot);
+        const opd2515_watch::HotStep step = opd2515_watch::hotOffStep(hotOff, known, hot, nowMs());
+        const uint32_t near = step != opd2515_watch::kHotFine ? 1u : 0u;
+        if (__atomic_exchange_n(&hotPoll, near, __ATOMIC_ACQ_REL) != near && near != 0u) {
+            sm8845_usbcon_printf("\r\n[bat] hot: %d (0.01C), read every 500 ms\r\n", hot);
+        }
+        if (step == opd2515_watch::kHotPowerOff) opd2515_thermal_battery_off(hot);
     }
 
     void askOemTemp() {
@@ -534,7 +545,12 @@ struct Opd2515Battery : BatteryPollFixture {
         const auto stop = chgSw.stop;
         const bool tempStop = chgSw.tempStop;
         const int32_t trim = chgSw.fvTrimMv;
+        const uint8_t odd = chgSw.oddResends;
         const auto act = opd2515_aux::chargeSwitchEval(chgSw, in, now);
+        if (chgSw.oddResends != odd) {
+            sm8845_usbcon_printf("\r\n[bat] charging off was confirmed, yet the battery takes %dmA: writing it again (#%u)\r\n", in.ibatMa,
+                                 chgSw.oddResends);
+        }
         __atomic_store_n(&chgLimitPaused, chgLimit.paused ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&chgHeld, chgSw.hold ? 1u : 0u, __ATOMIC_RELEASE);
         if (chgSw.stop != stop || chgSw.fvTrimMv != trim) {
@@ -636,7 +652,8 @@ struct Opd2515Battery : BatteryPollFixture {
     }
 
     bool fast() const {
-        return __atomic_load_n(&fastPoll, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&asleep, __ATOMIC_ACQUIRE) == 0u;
+        return (__atomic_load_n(&fastPoll, __ATOMIC_ACQUIRE) | __atomic_load_n(&hotPoll, __ATOMIC_ACQUIRE)) != 0u &&
+               __atomic_load_n(&asleep, __ATOMIC_ACQUIRE) == 0u;
     }
 
     // To the next question of this cycle.

@@ -134,6 +134,35 @@ static inline uint32_t cellMv(const BatterySample &s, uint32_t pumpMv) {
     return (pumpMv > gauge && pumpMv <= 5000u) ? pumpMv : gauge;
 }
 
+// ---- Too hot: the battery's power-off ----
+// At 70 C the battery is switched off (OPPO's sys_high_temp_protect 25928.xml), by the battery driver itself, so that it does not depend on
+// the clock governor. Three readings over at least a second, from 60 C on read every 500 ms. The hotter of the two properties counts, also
+// when they contradict each other: a hot battery must not get away with a second sensor that lags.
+constexpr int32_t  kHotOffCentiC  = 7000;
+constexpr int32_t  kHotNearCentiC = 6000;
+constexpr uint32_t kHotReads = 3u, kHotMs = 1000u;
+struct HotOff { uint8_t reads; uint64_t firstMs; };
+enum HotStep : uint8_t { kHotFine = 0, kHotNear, kHotPowerOff };
+
+static inline bool tempHottest(bool has, int32_t centiC, bool hasOem, int32_t oemCentiC, int32_t *out) {
+    const bool a = has && tempInRange(centiC), b = hasOem && tempInRange(oemCentiC);
+    if (!a && !b) return false;
+    *out = !a ? oemCentiC : (!b || centiC > oemCentiC) ? centiC : oemCentiC;
+    return true;
+}
+
+// One new reading. A reading that is missing or out of range leaves the count as it is.
+static inline HotStep hotOffStep(HotOff &h, bool known, int32_t centiC, uint64_t now) {
+    if (!known) return h.reads != 0u ? kHotNear : kHotFine;
+    if (centiC < kHotOffCentiC) {
+        h.reads = 0u;
+        return centiC >= kHotNearCentiC ? kHotNear : kHotFine;
+    }
+    if (h.reads == 0u) h.firstMs = now;
+    if (h.reads < 255u) h.reads++;
+    return h.reads >= kHotReads && now - h.firstMs >= kHotMs ? kHotPowerOff : kHotNear;
+}
+
 // A session has ended because of a fault, or none could begin: a minute without one, after the third time none until the plug is pulled.
 struct SampleRest {
     uint32_t times;

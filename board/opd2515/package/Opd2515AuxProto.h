@@ -206,6 +206,11 @@ constexpr uint32_t kSwitchTempLostMs   = 60000u;  // charging stops after this l
 constexpr int32_t  kSwitchHotCentiC    = 5300;
 constexpr int32_t  kSwitchHotSleepCentiC = 4500;  // asleep nothing lowers the current by temperature
 constexpr int32_t  kSwitchTempHystCentiC = 200;
+// Charging off was confirmed, and the battery still takes more than kSwitchOddMa on kSwitchOddReads looks at least kSwitchSampleGapMs apart,
+// the first kSwitchOddAfterMs after the write: the firmware has lost the setting, and it is written again.
+constexpr int32_t  kSwitchOddMa        = 100;
+constexpr uint32_t kSwitchOddAfterMs   = 5000u;
+constexpr uint8_t  kSwitchOddReads     = 3u;
 
 // live.dts oplus,comm: wired-vbatdet-mv (recharge) and sw-fv-mv (full) by batt-them-thr. 0 = do not turn charging on.
 static inline int32_t rechargeMv(int32_t centiC) {
@@ -306,6 +311,8 @@ struct ChargeSwitchState {
     uint8_t  sendTries;
     uint8_t  readTries;
     uint8_t  resumes;
+    uint8_t  oddCount;       // looks in a row at a battery that charges although charging off was confirmed
+    uint8_t  oddResends;     // times charging off was written again for that
     int32_t  bandCentiC;     // switchBandTemp() of the last known temperature
     int32_t  port;
     int32_t  fvBaseMv;       // last voltage limit asked for by the fast charging driver, 0 = none
@@ -321,6 +328,7 @@ struct ChargeSwitchState {
     uint64_t writeMs;
     uint64_t nextWriteMs;
     uint64_t evalMs;
+    uint64_t oddMs;
 };
 
 static inline bool chargeSwitchWritePending(const ChargeSwitchState &st) {
@@ -505,6 +513,19 @@ static inline ChargeSwitchAction chargeSwitchEval(ChargeSwitchState &st, const C
     if (st.plugged && in.port != 0) st.port = in.port;
     chargeSwitchEnd(st, in, nowMs);
     st.hold = in.limitPaused || st.stop != kStopNone || st.tempStop;
+    if (st.hold && st.confirmed && !st.target && !st.writing && st.plugged && in.valid && !in.fastCharging && !in.inputSuspended &&
+        in.ibatMa > kSwitchOddMa && nowMs - st.writeMs >= kSwitchOddAfterMs) {
+        if (st.oddCount == 0u || nowMs - st.oddMs >= kSwitchSampleGapMs) {
+            st.oddMs = nowMs;
+            if (++st.oddCount >= kSwitchOddReads) {
+                st.oddCount = 0u;
+                st.confirmed = false;   // chargeSwitchWritePending(): charging off is written again
+                if (st.oddResends < 255u) st.oddResends++;
+            }
+        }
+    } else {
+        st.oddCount = 0u;
+    }
     if (st.hold || chargeSwitchWritePending(st)) {
         st.low = false;
         return chargeSwitchNext(st, nowMs);
