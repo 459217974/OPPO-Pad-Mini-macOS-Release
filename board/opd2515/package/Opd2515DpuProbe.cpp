@@ -2336,12 +2336,15 @@ static void bankBack(void) {
 static void reopenLocked(void) {
     opd2515_dispgate::reopen(gMdss, [] { cbTlbAll(); }, [] {
         if (gDir.live) gPicture.again(showPicture);   // the newest one, not the stored one
-        else if (gDir.mdss) (void)pipesToPanel(false);
+        else if (gDir.mdss) {   // direct scan-out ended meanwhile, and could not put these two back itself
+            gMask.leave();
+            (void)pipesToPanel(false);
+        }
     });
 }
 
 static void builtLocked(void) {
-    gMask.back();   // its units lost it with the power; the flush waits for the first picture after the panel's wake
+    if (gDir.live) gMask.back();   // its units lost it with the power; the flush waits for the first picture after the panel's wake
     gColdFaults = gPanelFaults.seen + gDir.faultCount;
     gRebuilt = true;
     __atomic_store_n(&gWakeMiss, 0u, __ATOMIC_RELEASE);

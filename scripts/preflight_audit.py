@@ -1447,7 +1447,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_panel_mask",
                 mask_test,
-                [ROOT / "board/opd2515/scripts/panel_mask.py", ROOT / "board/opd2515/package/Opd2515PanelMaskData.h"],
+                [ROOT / "board/opd2515/scripts/panel_mask.py", PANEL_MASK_HOST_TEST_CPP, PKG_DIR / "Opd2515PanelMaskData.h",
+                 PKG_DIR / "Opd2515PanelMask.h", PKG_DIR / "Opd2515DispGate.h", PKG_DIR / "Opd2515DispColdProto.h", PKG_DIR / "Opd2515DpuProbe.cpp"],
             )
         )
 

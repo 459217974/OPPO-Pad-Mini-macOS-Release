@@ -119,7 +119,7 @@ template <class Io> struct Mask {
     }
     // The display was built up again and the panel still sleeps: the mask counts from the first picture.
     void back() { if (on) write(); }
-    // Direct scan-out ends, also just before a restart: no waiting.
+    // Direct scan-out ends, also just before a restart: no waiting. If it ends without power, this is called once the display is built up again.
     void leave() {
         if (!on) return;
         unwrite();

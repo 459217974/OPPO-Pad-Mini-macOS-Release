@@ -225,7 +225,69 @@ static void picture() {
     CHECK(black == 0u);
 }
 
+#ifdef PANEL_MASK_DRIVER
+// The driver's own end of direct scan-out and its way back from a shut gate, cut out of Opd2515DpuProbe.cpp by tests/test_panel_mask.py.
+#include "Opd2515DispGate.h"
+
+static Rig *gRig;
+static opd2515_dispgate::Gate gMdss;
+static struct { bool live; Machine *mdss; uint32_t smmu, cbOff, faultCount; } gDir;
+static struct { uint32_t seen; } gPanelFaults;
+static opd2515_dispgate::Picture gPicture;
+static uint32_t native_ufs_dpu_state, gColdFaults, gWakeMiss, gVblank, gFirmwarePictures;
+static bool gRebuilt;
+#define gMask (gRig->mask)
+struct MdssUse : opd2515_dispgate::Use { MdssUse() : Use(gMdss) {} };
+namespace opd2515_disp { static bool vblankSuspendAndDrain(uint32_t *) { return true; } }
+static void dpoEmergencyKill(bool) {}
+static void cbTlbAll() {}
+static void restoreBank() {}
+static uint32_t mmioRd32(uint32_t, uint32_t) { return 0u; }
+static void mmioWr32(uint32_t, uint32_t, uint32_t) {}
+static void showPicture(uint32_t, uint32_t) { gMask.io.wr(kCtlFlush, 3u); }
+static bool pipesToPanel(bool) { ++gFirmwarePictures; showPicture(0u, 0u); return true; }
+#include "panel_mask_driver.inc"
+
+// Direct scan-out ends with the gate shut or open; the power goes, or taking it away was called off.
+static void endsWhileShut() {
+    for (const bool ends : {true, false}) for (const bool lost : {true, false}) for (const bool on : {true, false}) {
+        Rig r;
+        gRig = &r;
+        gMdss = {};
+        gFirmwarePictures = 0u;
+        gDir = {true, &r.m, 1u, 1u, 0u};
+        gPicture.last = 1u;
+        if (on) CHECK(r.mask.set(true, true) == kActive);
+        r.m.frames = false;
+        opd2515_dispgate::close(gMdss);
+        if (lost) r.m.lose();
+        if (ends) opd2515_dpu_direct_undo();
+        CHECK(r.m.hangs == 0u && gFirmwarePictures == 0u);
+        r.m.power = true;
+        if (lost) builtLocked();
+        reopenLocked();
+        r.m.frame();   // the first one after the panel's wake
+        CHECK(r.mask.on == (on && !ends) && r.m.shows(0u) == r.mask.on && r.m.shows(1u) == r.mask.on);
+        CHECK(gFirmwarePictures == (ends ? 1u : 0u) && r.mask.writes == (on ? 1u + (lost && !ends) : 0u));
+        if (ends && on) CHECK(r.asFound() && r.mask.last == kPutAway);
+        r.fine();
+    }
+    Rig r;
+    gRig = &r;
+    gMdss = {};
+    gDir = {true, &r.m, 1u, 1u, 0u};
+    CHECK(r.mask.set(true, true) == kActive);
+    opd2515_dpu_direct_undo();
+    r.m.frame();
+    CHECK(!r.mask.on && r.asFound());
+    r.fine();
+}
+#endif
+
 int main() {
+#ifdef PANEL_MASK_DRIVER
+    endsWhileShut();
+#endif
     onAndOff();
     refused();
     notTaken();
