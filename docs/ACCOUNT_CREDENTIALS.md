@@ -85,7 +85,8 @@ AppleKeyStore 默认用软件实现这套凭据，和真 Mac 一样不需要额�
 - 内核不提供这些接口时，取得过凭据而没有标记的账户仍能用密码哈希普通登录，但改密和弹窗会失败。`opd-unlockd` 启动时会检查所有本地账户：读不到 `kern.opd2515_aks_fv=1` 时，给有 `;SecureToken;` 而没有标记的账户补上标记。`opendirectoryd` 启动较慢时最多重试 2 分钟。
 - 换回不含这些接口的内核、AppleKeyStore 没有启动、或启动参数写了 `aks-fv=0` 时，也会补标记，不看启动参数里其他的 `aks-fv` 值。
 - 去掉 `aks-fv=0` 不会自动去掉标记。登录记录还在，去掉标记后凭据重新生效。
-- 带标记的账户不算 SecureToken 账户，可以删除；它的登录记录会留在数据卷上。`PlistFile.bundle` 的 `SecureTokenPurgeOrphaned` 删掉没有对应账户的记录，记录全部删完时一并删除访问令牌。没有标记、并且是最后一个凭据账户时，`opendirectoryd` 拒绝删除（`Last SEP credential user cannot be deleted`）。
+- 没有标记、并且是最后一个凭据账户时，`opendirectoryd` 拒绝删除（`Last SEP credential user cannot be deleted`），也拒绝给它补标记（`User is the last SEP credential user, cannot disable`）。内核不提供这些接口时补标记能成功：`fvtest` 是唯一凭据账户时，第七节第 6 步的回退在真机上通过。
+- 按反汇编，带标记的账户不算 SecureToken 账户，可以删除，它的登录记录留在数据卷上；`PlistFile.bundle` 的 `SecureTokenPurgeOrphaned` 删掉没有对应账户的记录，记录全部删完时一并删除访问令牌。这两点没有真机验证。
 
 `opd-unlockd` 没有运行时，用 root 手动补上：
 
@@ -119,20 +120,51 @@ sudo dscl . -append /Users/fvtest AuthenticationAuthority ';DisabledTags;SecureT
 
 ## 八、主账户取得凭据
 
-数据卷上已经有 `fvtest` 的登录记录，主账户不会自动取得凭据（见第六节）。正常授予要输入一个已有凭据的管理员的密码，`fvtest` 的密码随机生成、只有 root 能读，不拿来用。做法是让主账户像新装的 Mac 一样成为第一个凭据账户：
+数据卷上已经有 `fvtest` 的登录记录，主账户不会自动取得凭据（见第六节）。脚本是 `tools/tablet/aks-main-enable.sh`，用法和 `aks-fv-check.sh` 相同，每次一步，不加 `--run` 只打印。它不读取、不保存、不传递任何密码，不改自动登录和 `/etc/kcpassword`，不动主账户的密码哈希，也不重启平板。只有 `rollback-fv`、`undo-rollback-fv` 两步改启动参数。
 
-1. `fvtest` 带着标记，可以删除。删除前把它的账户记录、个人文件夹和管理员身份保存到 `/private/var/root/opd-aks-main`，然后删除账户，再调用 `SecureTokenPurgeOrphaned` 删掉它留下的登录记录。数据卷上的记录变为 0 条。
-2. 去掉主账户的 `;DisabledTags;SecureToken`。
-3. 重启。`opendirectoryd` 重新启动后，主账户下一次用密码登录时取得凭据：自动登录会自动完成；开机停在登录界面时输入一次登录密码。
+### 首选：用 `fvtest` 授权
 
-脚本是 `tools/tablet/aks-main-enable.sh`，用法和 `aks-fv-check.sh` 相同，每次一步：`preflight`、`backup`、`retire-fvtest`、`untag-main`、重启、`confirm-main`、`finish`。它不读取、不保存、不传递任何密码，不改启动参数、自动登录和 `/etc/kcpassword`，也不重启平板。
+这是 Apple 支持的做法：已有凭据的管理员授权，给另一个账户加凭据。用户在平板上一共输入 4 次密码：给 `fvtest` 设的新密码 2 次，主账户密码 1 次，`fvtest` 的新密码 1 次。不用重启。
 
-回退：
+1. `aks-main-enable.sh backup --run`；再 `aks-fv-check.sh backup --run`，刷新它保存的账户快照。
+2. 用户在平板的「终端」里运行 `sudo bash aks-fv-check.sh untag --run`（去掉 `fvtest` 的标记，脚本用它保存的随机密码核对），再运行 `sudo bash aks-fv-check.sh set-password --run`，给 `fvtest` 设一个自己知道、和主账户不同的密码，输两次。
+3. `aks-main-enable.sh untag-main --run`：去掉主账户的标记。卷上已有 `fvtest` 的记录，所以什么都不会自动发生。这一步之后 `aks-fv-check.sh` 的大多数步骤会停下，因为主账户没有标记也没有凭据；所以第 2 步要在它之前做。
+4. `aks-main-enable.sh grant-main --run` 检查状态并打印命令。用户在平板的终端里运行：
+   ```bash
+   sysadminctl -secureTokenOn <主账户> -password - -adminUser fvtest -adminPassword -
+   ```
+   它要两个密码，提示里写着账户名。终端里输入密码时屏幕上什么都不显示（没有圆点），用屏幕键盘输完按回车。密码不对时 `sysadminctl` 报错退出，什么都不改。
+5. `aks-main-enable.sh confirm-main --run`：主账户的 SecureToken 为 ENABLED，卷上有它的记录。
+6. `aks-fv-check.sh backup --run`，然后 `aks-fv-check.sh delete --run` 删除 `fvtest`；最后 `aks-main-enable.sh finish --run`。
+
+真机上还没验证过的地方：用户授权给第二个账户加凭据的路径（`fvtest` 是在新建账户时取得凭据的）。
+
+### 备选：删除 `fvtest`，主账户成为第一个凭据账户
+
+首选做法被拒绝、又查不出原因时用。`retire-fvtest` 把 `fvtest` 的账户记录、个人文件夹和管理员身份保存到 `/private/var/root/opd-aks-main`，删除账户，再调用 `SecureTokenPurgeOrphaned` 清掉它的记录。卷上变为 0 条记录后运行 `untag-main`，重启；主账户下一次用密码登录（包括自动登录）时取得凭据，然后 `confirm-main`、`finish`。不用任何密码，但要多重启一次。
+
+它依赖第六节最后一条没有验证过的推断。平板上 `fvtest` 记录的 `APFSCryptoUserType` 是 `Unknown`（正常的记录是 `Local Open Directory User`），清理可能不处理它；清不掉时脚本停下，运行 `restore-fvtest` 再重启，`fvtest` 带着标记回来。
+
+### 回退
+
+主账户的密码哈希全程不变，所以普通登录和自动登录一直按原来的密码工作。
 
 | 出问题的地方 | 怎样恢复 |
 |---|---|
-| `retire-fvtest` 删除被拒绝 | 脚本恢复 `fvtest` 的管理员身份后停下，什么都没变 |
+| `sysadminctl -secureTokenOn` 报错 | 什么都没改。不再继续时运行 `restore-main`：主账户这时没有凭据，补标记一定成功 |
+| `retire-fvtest` 删除被拒绝 | 脚本恢复 `fvtest` 的管理员身份并核对后停下；没恢复成功时会打印手动命令 |
 | 删掉了 `fvtest`，记录没有清掉 | 运行 `restore-fvtest` 再重启，`fvtest` 带着标记回来。主账户没有动过 |
-| 去掉标记之后的任何问题 | 运行 `restore-main` 给主账户补回标记，或者加上 `aks-fv=0` 重启，由 `opd-unlockd` 补标记。主账户按密码哈希登录，自动登录照常 |
+| 主账户取得凭据之后出问题 | 先运行 `restore-main`，它只补标记。主账户是唯一的凭据账户时 `opendirectoryd` 可能拒绝，这时运行 `rollback-fv` 并重启 |
+| 只想先关掉账户凭据 | `rollback-fv` 并重启 |
 
-整个过程不改主账户的密码哈希，所以普通登录和自动登录一直按原来的密码工作。取得凭据后，系统设置里「打开 FileVault」的按钮可以点了；平板没有 `AKSFileVaultServices`，打开会卡住，不要点。
+`restore-main` 的手动命令：
+
+```bash
+sudo dscl . -append /Users/<主账户> AuthenticationAuthority ';DisabledTags;SecureToken'
+```
+
+`rollback-fv` 给启动分区 `\EFI\UniXNU\unixnu.toml` 里 `macos-stable` 和 `macos-next` 两项的 `args` 末尾加上 `aks-fv=0`，原文件保存到 `/private/var/root/opd-aks-main`。写法和装内核相同：取得 `kern.opd2515.esp_rw_lease` 写入许可，挂到私有挂载点，改完读回核对，再跑 `fsck_msdos -n`。每项 `args` 不能超过 1019 字节（`scripts/prepare_esp_upgrade.py` 的 `MAX_BOOT_ARGS_BYTES`），超出就不写。重启后内核不提供凭据，`opd-unlockd` 在约 2 分钟内给主账户补上标记。升级内核时手加的启动参数会保留，`aks-fv=0` 也一样；不再需要时运行 `undo-rollback-fv` 再重启。
+
+Boot Guard 在 Next 连续两次起不来时切到 Stable。Stable 装的是不默认提供凭据的旧内核时，效果和 `aks-fv=0` 相同。
+
+取得凭据后，系统设置里「打开 FileVault」的按钮可以点了；平板没有 `AKSFileVaultServices`，打开会卡住，不要点。

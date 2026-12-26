@@ -34,10 +34,15 @@ class Decisions(unittest.TestCase):
         # kernel fv count fvrec main maintag mainrec
         for args, step in (
             (("no", "disabled", "1", "yes", "none", "yes", "no"), "kernel"),
-            # The state of the tablet now: fvtest holds the only record, tagged; the main account is tagged.
-            (("yes", "disabled", "1", "yes", "none", "yes", "no"), "retire-fvtest"),
+            # The grant way. fvtest holds the only record, tagged; the main account is tagged.
+            (("yes", "disabled", "1", "yes", "none", "yes", "no"), "untag-fvtest"),
+            (("yes", "active", "1", "yes", "none", "yes", "no"), "set-password"),
+            (("yes", "active", "1", "yes", "none", "no", "no"), "grant"),
+            (("yes", "active", "2", "yes", "none", "no", "no"), "blocked"),
+            (("yes", "active", "1", "yes", "active", "no", "yes"), "finish"),
+            # The retire way.
             (("yes", "none", "0", "no", "none", "yes", "no"), "retire-fvtest"),
-            (("yes", "active", "1", "yes", "none", "yes", "no"), "tag-fvtest"),
+            (("yes", "disabled", "0", "no", "none", "yes", "no"), "retire-fvtest"),
             (("yes", "disabled", "2", "yes", "none", "yes", "no"), "blocked"),
             (("yes", "disabled", "1", "no", "none", "yes", "no"), "blocked"),
             # fvtest deleted and its record not purged yet: purge again (or restore-fvtest).
@@ -53,6 +58,66 @@ class Decisions(unittest.TestCase):
         ):
             self.assertEqual(self.ask("next_step", *args), step, args)
 
+    def test_retire_ready(self):
+        # fv count fvrec main maintag mainrec
+        for args, ready in (
+            (("disabled", "1", "yes", "none", "yes", "no"), "yes"),
+            (("absent", "1", "yes", "none", "yes", "no"), "yes"),
+            (("absent", "0", "no", "none", "yes", "no"), "yes"),
+            (("active", "1", "yes", "none", "yes", "no"), "no"),
+            (("disabled", "1", "yes", "none", "no", "no"), "no"),
+            (("disabled", "2", "yes", "none", "yes", "no"), "no"),
+            (("disabled", "1", "no", "none", "yes", "no"), "no"),
+            (("disabled", "1", "yes", "disabled", "yes", "yes"), "no"),
+        ):
+            self.assertEqual(self.ask("retire_ready", *args), ready, args)
+
+
+TOML = """[boot]
+default = "macos-next"
+
+[[entry]]
+id = "macos-stable"
+type = "xnu"
+args = "cpus=8 aks=1 acm_fastsim=1 autologin=1"
+
+[[entry]]
+id = "macos-next"
+type = "xnu"
+args = "cpus=8 aks-fv=1 aks=1 acm_fastsim=1"
+
+[[entry]]
+id = "opd-android"
+args = "aks-fv=1"
+"""
+
+
+class BootArguments(unittest.TestCase):
+    def edit(self, mode, text):
+        return subprocess.run(["/bin/bash", "-c", f'. "$1"; toml_fv0 {mode}', "sourced", str(SCRIPT)],
+                              input=text, capture_output=True, text=True, timeout=60)
+
+    def test_add_touches_only_the_macos_entries(self):
+        result = self.edit("add", TOML)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn('args = "cpus=8 aks=1 acm_fastsim=1 autologin=1 aks-fv=0"', result.stdout)
+        self.assertIn('args = "cpus=8 aks=1 acm_fastsim=1 aks-fv=0"', result.stdout)
+        self.assertIn('args = "aks-fv=1"', result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), len(TOML.splitlines()))
+
+    def test_add_twice_and_delete_come_back(self):
+        once = self.edit("add", TOML).stdout
+        self.assertEqual(self.edit("add", once).stdout, once)
+        back = self.edit("del", once).stdout
+        self.assertIn('args = "cpus=8 aks=1 acm_fastsim=1 autologin=1"', back)
+        self.assertNotIn("aks-fv=0", back)
+
+    def test_too_long_fails(self):
+        long_toml = TOML.replace("autologin=1", "x=" + "a" * 1010)
+        self.assertEqual(self.edit("add", long_toml).returncode, 9)
+        fits = TOML.replace("autologin=1", "x=" + "a" * (1019 - len("cpus=8 aks=1 acm_fastsim=1 x= aks-fv=0")))
+        self.assertEqual(self.edit("add", fits).returncode, 0)
+
 
 # Every command that touches the system is replaced; calls are printed as "call ...".
 STUBS = r"""
@@ -63,7 +128,7 @@ FV_ALIVE=yes; echo 1 >"$1/records"; RECORDS=$1/records; PURGE_CLEARS=yes; DELETE
 read_state() {
     MAIN=caoda; MAIN_UUID=M; MAIN_AUTH=";ShadowHash;x ;DisabledTags;SecureToken"; FV_UUID=F
     if [ "$FV_ALIVE" = yes ]; then FV_STATE_NOW=disabled; else FV_STATE_NOW=absent; fi
-    NEXT=retire-fvtest
+    NEXT=untag-fvtest; RETIRE=yes
 }
 read_volume_records() { VOLUME_COUNT=$(cat "$RECORDS"); }
 user_exists() { [ "$1" = fvtest ] && [ "$FV_ALIVE" = yes ]; }
@@ -123,12 +188,56 @@ class Steps(unittest.TestCase):
         result, _ = self.retire("FV_ALIVE=no")
         self.assertEqual((result.returncode, self.calls(result)), (0, ["purge"]), result)
 
-    def test_confirm_waits_for_a_restart(self):
+    def test_a_refused_delete_with_admin_not_restored_says_so(self):
+        result, _ = self.retire("DELETE_OK=no; dseditgroup() { echo \"call dseditgroup $*\"; [ \"$3\" = -d ]; }")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("没有恢复", result.stderr)
+
+    def test_retire_needs_its_own_conditions(self):
+        result, _ = self.retire("RETIRE=no; read_state() { MAIN=caoda; FV_STATE_NOW=active; NEXT=set-password; RETIRE=no; }")
+        self.assertEqual((result.returncode, self.calls(result)), (1, []), result)
+
+    def confirm(self, next_step):
         with tempfile.TemporaryDirectory() as folder:
-            code = STUBS + 'echo B >"$MAIN_STATE/untag-boot"; boot_session() { echo B; }; step_confirm_main'
+            code = STUBS + ('echo B >"$MAIN_STATE/untag-boot"; boot_session() { echo B; }; sysctl() { echo "{ sec = 1 }"; }; '
+                            f'log() {{ :; }}; read_state() {{ MAIN=caoda; MAIN_UUID=M; NEXT={next_step}; VOLUME_COUNT=2; }}; '
+                            'token_enabled() { true; }; step_confirm_main')
+            return bash(code, folder)
+
+    def test_confirm_waits_for_a_restart_only_without_the_credential(self):
+        result = self.confirm("login")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("重启", result.stderr)
+        result = self.confirm("finish")
+        self.assertEqual(result.returncode, 0, result)
+
+    def test_grant_prints_and_runs_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code = STUBS + ('read_state() { MAIN=caoda; NEXT=grant; }; token_enabled() { true; }; '
+                            'sysadminctl() { echo "call sysadminctl"; }; step_grant_main')
             result = bash(code, folder)
-            self.assertEqual(result.returncode, 1, result)
-            self.assertIn("重启", result.stderr)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertNotIn("call ", result.stdout)
+            self.assertIn("sysadminctl -secureTokenOn caoda -password - -adminUser fvtest -adminPassword -", result.stdout)
+
+    def restore_main(self, accepts):
+        with tempfile.TemporaryDirectory() as folder:
+            code = (f'ACCEPTS={accepts}; TAGGED=no; main_user() {{ echo caoda; }}; user_exists() {{ true; }}; '
+                    'read_state() { echo "call read_state"; exit 3; }; '
+                    'authority() { if [ "$TAGGED" = yes ]; then echo ";ShadowHash;x $TAG"; else echo ";ShadowHash;x ;SecureToken;M"; fi; }; '
+                    'dscl() { echo "call dscl $*"; [ "$ACCEPTS" = yes ] && TAGGED=yes; [ "$ACCEPTS" = yes ]; }; step_restore_main')
+            return bash(code, folder)
+
+    def test_restore_main_only_adds_the_tag(self):
+        result = self.restore_main("yes")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertNotIn("read_state", result.stdout)
+        self.assertIn("call dscl . -append /Users/caoda AuthenticationAuthority ;DisabledTags;SecureToken", result.stdout)
+
+    def test_a_refused_tag_points_to_rollback(self):
+        result = self.restore_main("no")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("rollback-fv", result.stderr)
 
     def test_preflight_leaves_no_folder(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -140,15 +249,31 @@ class Steps(unittest.TestCase):
 
 class Source(unittest.TestCase):
     def test_what_the_script_must_not_do(self):
-        code = [line for line in SCRIPT.read_text().splitlines() if not line.lstrip().startswith("#")]
+        # Text the script prints (cat <<TEXT) is left out; it must not run commands either. Quoted here-documents feed
+        # an interpreter and count as code.
+        code, printed, end = [], [], None
+        for line in SCRIPT.read_text().splitlines():
+            if end is not None:
+                if line == end:
+                    end = None
+                else:
+                    printed.append(line)
+                continue
+            if re.search(r"<<\w", line):
+                self.assertRegex(line, r"\bcat <<TEXT\s*$", "unquoted here-documents are only printed")
+                end = "TEXT"
+            if not line.lstrip().startswith("#"):
+                code.append(line)
+        for line in printed:
+            self.assertNotRegex(line, r"\$\(|`", "printed text must not run commands")
         for line in code:
             if re.search(r"\brm\b", line):
                 self.assertNotRegex(line, r"\$(?!\{(MAIN_STATE|FV_STATE):\?\})", "every removal must fail on an empty name")
-            self.assertNotRegex(line, r"(^|[\s;&|/])(pkill|killall|kill|reboot|shutdown|nvram|sysadminctl -secureTokenO)"
-                                      r"(\s|$)|set -x|defaults write|bootargs|authonly [^$]")
+            self.assertNotRegex(line, r"(^|[\s;&|/])(pkill|killall|kill|reboot|shutdown|nvram)(\s|$)|sysadminctl\s+-secureToken"
+                                      r"|set -x|defaults write|bootargs|authonly [^$]")
             if "kcpassword" in line:
                 self.assertNotRegex(line, r"[>|]|\b(cp|mv|rm|ditto|tee)\b")
-            self.assertNotRegex(line, r"-(admin)?[pP]assword\b")
+            self.assertNotRegex(line, r"(?<!\w)-(admin)?[pP]assword\b")
         # The only lines that name the saved fvtest password delete it.
         for line in code:
             if "/password" in line:
