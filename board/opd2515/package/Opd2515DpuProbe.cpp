@@ -2243,17 +2243,6 @@ int opd2515_dpu_get_backlight_pct(void) {
     return pct;
 }
 
-void opd2515_dpu_panel_result(OpdPanelResult *out) {
-    *out = {};
-    out->lastFailure = "unavailable";
-    if (!gDsiLock || !IOLockTryLock(gDsiLock)) return;
-    *out = gPanelResult;
-    out->activeMask = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
-    out->enterCount = __atomic_load_n(&gUlpsEnterCnt, __ATOMIC_RELAXED);
-    out->exitCount = __atomic_load_n(&gUlpsExitCnt, __ATOMIC_RELAXED);
-    IOLockUnlock(gDsiLock);
-}
-
 bool opd2515_dpu_panel_transition(bool sleep, uint64_t epoch) {
     return runDsiPanelSleep(sleep, epoch);
 }

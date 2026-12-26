@@ -1380,9 +1380,9 @@ def gate_c_host_unit_test(
     for unlock_mm in (ROOT / "tests/unlock_mock_hid_host_test.mm", ROOT / "tests/unlock_peer_host_test.mm"):
         if run_macos and unlock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
             jobs.append(lambda src=unlock_mm: _run_unlock_mm(src.stem, src))
-    service_mm, monitor_mm = ROOT / "tests/unlock_service_host_test.mm", UNLOCK_DIR / "OPDIdleDisplayMonitor.mm"
-    if run_macos and service_mm.is_file() and monitor_mm.is_file():
-        jobs.append(lambda: _run_unlock_mm(service_mm.stem, service_mm, (monitor_mm, UNLOCK_DIR / "OPDPowerStateRelay.mm",
+    service_mm, relay_mm = ROOT / "tests/unlock_service_host_test.mm", UNLOCK_DIR / "OPDDisplayStateRelay.mm"
+    if run_macos and service_mm.is_file() and relay_mm.is_file():
+        jobs.append(lambda: _run_unlock_mm(service_mm.stem, service_mm, (relay_mm, UNLOCK_DIR / "OPDPowerStateRelay.mm",
                                                                               UNLOCK_DIR / "OPDScreenLockDelay.mm",
                                                                               UNLOCK_DIR / "OPDSessionAgents.mm")))
 

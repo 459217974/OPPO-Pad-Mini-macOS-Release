@@ -21,8 +21,8 @@ enum OPDScreenOffLockCore {
 
     /// - authdbEnabled: whether OPDUnlock is on, as opd-unlockd answered; nil when it did not answer.
     /// - gracePeriod: seconds from `gracePeriod(from:)`; nil when they could not be read.
-    /// - screenOff: the driver turned the panel off. False for the lock button and for the idle lock of opd-unlockd,
-    ///   which locks always, like the Lock Screen command of a Mac.
+    /// - screenOff: the driver turned the panel off. False for the lock button, which locks always, like the Lock Screen
+    ///   command of a Mac.
     ///
     /// Only a known OPDUnlock off together with a read "Never" leaves the session unlocked.
     static func decide(authdbEnabled: Bool?, prefersNativeLockScreen: Bool, gracePeriod: Int?,

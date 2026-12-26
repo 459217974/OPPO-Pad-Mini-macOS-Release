@@ -35,8 +35,6 @@ static constexpr ServiceCommand kServiceCommands[] = {
     {"get_display_state", kFromAnyone, false},
     {"sync_display_state", kFromTrusted, false},
     {"set_power_prefs", kFromTrusted, false},
-    {"set_idle_display_enable", kFromRoot | kFromControlCenter, false},
-    {"claim_idle_lock", kFromControlCenter, false},
     {"sync_login_password", kFromTrusted, false},
     {"turn_off_autologin", kFromRoot | kFromControlCenter, false},
     {"confirm_control_center", kFromAnyone, false},

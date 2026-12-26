@@ -7,10 +7,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Darwin notification is a wakeup only. Pull an expiring intent from the root daemon.
-FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
-FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
-
 // Sends one JSON request to opd-unlockd and returns its JSON answer, or nil. Blocks for up to `timeout` seconds.
 FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NSTimeInterval timeout);
 

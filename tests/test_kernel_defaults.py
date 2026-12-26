@@ -89,6 +89,13 @@ class KernelDefaults(unittest.TestCase):
         self.assertRegex(battery, r"hotOffRead\(hotOff, vals\[5\], readAt\[5\], oemTempCentiC, readAt\[kPollCount\], sleepClockMs\(\), &hot\)")
         self.assertRegex(battery, r"mach_continuous_time")
 
+    def test_only_macos_display_sleep_turns_the_screen_off(self) -> None:
+        # The panel goes off for macOS's display sleep (kern.opd2515.idle_sleep follows the blank); no timer of the driver's
+        # own counts idle time.
+        self.assertNotIn("idle_display", source("Opd2515HwMon.cpp"))
+        self.assertNotRegex(source("Opd2515Buttons.cpp"), r"idleWorker|opd2515_idle_(mode|set_mode|enqueue|status)")
+        self.assertIn('regChild(&gOidIdleSleep,   "idle_sleep"', source("Opd2515HwMon.cpp"))
+
 
 if __name__ == "__main__":
     unittest.main()

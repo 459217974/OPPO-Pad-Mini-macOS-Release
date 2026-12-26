@@ -55,7 +55,6 @@ static constexpr const char *kHallCoverSysctl      = "kern.opd2515.hall_enable";
 static constexpr const char *kAutoRefreshSysctl    = "kern.opd2515.auto_refresh";
 static constexpr const char *kWifiAutoRejoinSysctl = "kern.opd2515.wifi_auto_rejoin";
 static constexpr const char *kGpuRecoverSysctl     = "kern.opd2515.gpu_recover";
-static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/org.unixnu.OPDUnlock/idle_display.json";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";

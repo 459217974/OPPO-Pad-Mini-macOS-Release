@@ -12,7 +12,6 @@
 //   - Uses shared mutex-protected bit-masked WAS4783 arbiter (mask 0x60) so USB 2.0 never drops.
 //   - Gunyah EL2 ISV=1 safe MMIO + Gate A <= 512 B single-function stack budget (all large structs static).
 #include "Opd2515Dp.h"
-#include "Opd2515IdleDisplayProto.h"
 #include "Opd2515DpProto.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515Rproc.h"
@@ -1651,21 +1650,6 @@ extern "C" void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t
     } else if (!isActive || (enMode >= 2 && !s2Up) || !prevHpd || pin != prevPin || orient != prevOri) {
         queueDpCmd(kDpCmdReconcile);
     }
-}
-
-extern "C" int opd2515_dp_has_active_display(void) {
-    if (!gDp.inited) return 0;
-    // Do not wait for link training from a sysctl. Busy/unstable is a veto.
-    if (!gDp.lock || !IOLockTryLock(gDp.lock)) return 1;
-    const uint32_t pending = __atomic_load_n(&gDp.pendingCmd, __ATOMIC_ACQUIRE);
-    const bool active = opd_idle::activeDisplay({
-        gDp.panOrient, gDp.panPin, gDp.panHpd, gDp.lk.up != 0,
-        __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0,
-        __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) != 0 || opd2515_dpout_is_hw_on(),
-        __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0,
-        (pending & (kDpCmdReconcile | kDpCmdRetrain | kDpCmdSetMode)) != 0});
-    IOLockUnlock(gDp.lock);
-    return active;
 }
 
 extern "C" int opd2515_dp_is_active(void) {

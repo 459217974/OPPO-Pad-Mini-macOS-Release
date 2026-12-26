@@ -61,7 +61,7 @@ struct ScreenOffLockSwiftTest {
         check(decide(nil, never) == .lockScreen, "an unknown OPDUnlock state locks even with Never")
         check(decide(nil, nil) == .lockScreen, "nothing known locks")
         check(decide(false, never, screenOff: false) == .lockScreen,
-              "the lock button and the idle lock of opd-unlockd lock even with Never")
+              "the lock button locks even with Never")
     }
 
     static func testGracePeriodParsing() {

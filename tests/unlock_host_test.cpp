@@ -1376,8 +1376,8 @@ static void testServiceCommands() {
         const char *r = commandRefusal(cmd, role, plugin);
         return std::string(r ? r : "");
     };
-    for (const char *cmd : {"status", "get_display_state", "sync_display_state", "set_power_prefs", "set_idle_display_enable",
-                            "claim_idle_lock", "sync_login_password", "turn_off_autologin", "confirm_control_center",
+    for (const char *cmd : {"status", "get_display_state", "sync_display_state", "set_power_prefs",
+                            "sync_login_password", "turn_off_autologin", "confirm_control_center",
                             "install_plugin",
                             "remove_plugin", "disable_authdb"}) {
         CHECK(refusal(cmd, PeerRole::ControlCenter, false).empty(), cmd);
@@ -1386,7 +1386,7 @@ static void testServiceCommands() {
         CHECK(refusal(cmd, PeerRole::ControlCenter, false) == "plugin_missing", cmd);
         CHECK(refusal(cmd, PeerRole::ControlCenter, true).empty(), cmd);
     }
-    for (const char *cmd : {"sync_display_state", "set_power_prefs", "set_idle_display_enable", "claim_idle_lock",
+    for (const char *cmd : {"sync_display_state", "set_power_prefs",
                             "sync_login_password", "turn_off_autologin", "install_plugin", "remove_plugin",
                             "disable_authdb", "apply_kernel_rot",
                             "touch_acquire", "touch_release", "try_boot_autologin"}) {

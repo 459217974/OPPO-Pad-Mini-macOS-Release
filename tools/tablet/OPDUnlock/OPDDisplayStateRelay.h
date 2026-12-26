@@ -18,4 +18,6 @@ constexpr int valueToWrite(uint64_t policy, bool starting) {
     return policy == 0 ? kOn : policy == 3 && !starting ? kOff : kNothing;
 }
 
+void start();
+
 } // namespace opd_display_state

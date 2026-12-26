@@ -300,7 +300,7 @@ private struct OPDOptionalSwitchSection: View {
 // MARK: - 3. Display & Sensors
 
 extension Notification.Name {
-    static let opdRefreshIdleDisplay = Notification.Name("org.unixnu.OPDTouchControl.refreshIdleDisplay")
+    static let opdRefreshDisplaySleep = Notification.Name("org.unixnu.OPDTouchControl.refreshDisplaySleep")
 }
 
 /// Reads the display sleep times that System Settings and `pmset displaysleep` keep. The panel only shows them.
@@ -316,26 +316,17 @@ enum OPDDisplaySleepReader {
     }
 }
 
+/// The screen goes off when macOS's display sleep says so, as on a Mac. This section only shows the times.
 @available(macOS 26.0, *)
-private struct OPDIdleDisplaySection: View {
-    @State private var mode: Int?
-    @State private var busy = false
-    @State private var refreshPending = false
-    @State private var feedback: String?
+private struct OPDDisplaySleepSection: View {
     @State private var sleep = OPDDisplaySleep()
     @State private var settingsError: String?
 
     var body: some View {
         Section("显示休眠") {
-            Toggle("闲置自动息屏（跟随系统锁定屏幕）", isOn: Binding(
-                get: { mode == 2 },
-                set: { update(enabled: $0) }
-            ))
-            .disabled(busy || mode == nil)
-
-            LabeledContent("系统设置的息屏时间", value: opdDisplaySleepSummary(sleep))
+            LabeledContent("不活跃时关闭显示器", value: opdDisplaySleepSummary(sleep))
             HStack {
-                Text("时间在「系统设置 → 锁定屏幕」里改，控制中心不另存。")
+                Text("和 Mac 一样，在「系统设置 → 锁定屏幕」里改，控制中心只显示。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -344,30 +335,10 @@ private struct OPDIdleDisplaySection: View {
             if let settingsError {
                 Text(settingsError).font(.caption).foregroundStyle(.red)
             }
-
-            Text("默认关闭。开启后，屏幕按上面的时间进入 OLED 5-lane ULPS 息屏；时间是「永不」时不息屏。远控或视频播放要求保持亮屏、外接显示器或使用摄像头时会自动延后。按电源键即可唤醒。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if mode == 1 {
-                Text("当前为观察模式，只记录闲置事件，不会自动息屏。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if let feedback {
-                HStack {
-                    Text(feedback).font(.caption).foregroundStyle(.red)
-                    Spacer()
-                    Button("重新读取") { update() }.disabled(busy)
-                }
-            }
         }
-        .onAppear {
+        .onAppear { sleep = OPDDisplaySleepReader.read() }
+        .onReceive(NotificationCenter.default.publisher(for: .opdRefreshDisplaySleep)) { _ in
             sleep = OPDDisplaySleepReader.read()
-            update()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .opdRefreshIdleDisplay)) { _ in
-            sleep = OPDDisplaySleepReader.read()
-            if busy { refreshPending = true } else { update() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             sleep = OPDDisplaySleepReader.read()
@@ -380,47 +351,6 @@ private struct OPDIdleDisplaySection: View {
               NSWorkspace.shared.open(url) else {
             settingsError = "没能打开系统设置，请手动打开「系统设置」里的「锁定屏幕」。"
             return
-        }
-    }
-
-    private func update(enabled: Bool? = nil) {
-        guard !busy else { return }
-        let previous = mode
-        if let enabled { mode = enabled ? 2 : 0 }
-        busy = true
-        feedback = nil
-        Task.detached(priority: .userInitiated) {
-            let request: [String: Any] = enabled.map {
-                ["cmd": "set_idle_display_enable", "enabled": $0]
-            } ?? ["cmd": "status"]
-            let reply = OPDUnlockDaemonClient.send(request)
-            let actual = reply?["idleDisplayMode"] as? Int
-            let ready = reply?["ok"] as? Bool == true &&
-                reply?["idleDisplayAvailable"] as? Bool != false
-            let error = reply?["error"] as? String
-            await MainActor.run {
-                busy = false
-                defer {
-                    if refreshPending {
-                        refreshPending = false
-                        update()
-                    }
-                }
-                guard ready, let actual, (0...2).contains(actual),
-                      enabled == nil || actual == (enabled == true ? 2 : 0) else {
-                    mode = previous
-                    switch error {
-                    case "unauthorized": feedback = "请从当前登录用户的「应用程序」打开控制面板后重试；仍不行时，在「触控解锁」里查看后台服务是否认识这个控制中心。"
-                    case "idle_display_save_failed": feedback = "无法保存息屏偏好，已恢复原设置。"
-                    case "idle_display_restore_pending": feedback = "无法保存息屏偏好，正在重试恢复原设置。请稍后重新读取。"
-                    case "idle_display_write_failed": feedback = "无法更改内核息屏设置，请稍后重试。"
-                    default: feedback = enabled == nil ? "无法读取息屏状态，请检查 OPD 解锁服务和内核版本。"
-                                                       : "未能确认更改，请重新读取息屏状态。"
-                    }
-                    return
-                }
-                mode = actual
-            }
         }
     }
 }
@@ -518,7 +448,7 @@ struct OPDDisplaySensorsSettingsView: View {
                 explanation: "默认开启。画面静止时降到 60 Hz 省电：静止约 1 秒后降低，触摸、按键或播放动画时恢复到「系统设置」里选的刷新率。「系统设置」里显示的刷新率不会变。觉得画面闪烁可以关掉。"
             )
 
-            OPDIdleDisplaySection()
+            OPDDisplaySleepSection()
         }
         .formStyle(.grouped)
         .onAppear {

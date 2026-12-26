@@ -27,7 +27,6 @@ extern "C" {
 
 #include "Opd2515AuxProto.h"
 #include "Opd2515HwMon.h"
-#include "Opd2515IdleDisplay.h"
 #include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
@@ -315,8 +314,6 @@ static struct sysctl_oid       gOidGpuFrameFence = {};
 static struct sysctl_oid       gOidGpuShareStatus = {};
 static struct sysctl_oid       gOidNmList = {}, gOidNmStatus = {}, gOidCpuLockStatus = {};
 static struct sysctl_oid       gOidVtEncProps = {}, gOidVtSizeChange = {}, gOidVtLostFrame = {}, gOidVtKeep = {};
-static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
-static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -1588,27 +1585,6 @@ static int sysctlGpuRecStatus(struct sysctl_oid *, void *, int, struct sysctl_re
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_gpu_recover_format);
 }
 
-static int sysctlIdleEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    int val = static_cast<int>(opd2515_idle_mode());
-    const int err = sysctl_handle_int(nullptr, &val, 0, req);
-    if (err || req->newptr == USER_ADDR_NULL) return err;
-    if (val < 0 || val > 2) return EINVAL;
-    opd2515_idle_set_mode(static_cast<uint32_t>(val));
-    return 0;
-}
-
-static int sysctlIdleRequest(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    opd_idle::Request request{};
-    if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(request)) return EINVAL;
-    const int err = SYSCTL_IN(req, &request, sizeof(request));
-    return err ? err : opd2515_idle_enqueue(&request);
-}
-
-static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    // Camera sampling must stay independent of gHwMonLock.
-    return sysctlDiagString(req, gIdleStatusLock, 768u, opd2515_idle_status);
-}
-
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -1656,10 +1632,6 @@ static void registerSysctls() {
     const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
     const int kRwStringRoot = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
-    regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
-    regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
@@ -1793,8 +1765,6 @@ extern "C" void opd2515_hwmon_init(void) {
     gHwMonInited = true;
     gHwMonLock = IOLockAlloc();
     if (!gHwMonLock) return;
-    // Allocate once before publishing the OIDs. Failure only disables idle status.
-    gIdleStatusLock = IOLockAlloc();
     IOLockLock(gHwMonLock);
     registerBuiltins();
     IOLockUnlock(gHwMonLock);

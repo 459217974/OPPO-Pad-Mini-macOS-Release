@@ -291,7 +291,7 @@ struct OPDDisplaySleep: Equatable, Sendable {
 }
 
 /// `prefs` is what IOPMCopyActivePMPreferences returns: one profile per power source, each with "Display Sleep Timer".
-/// Only whole numbers count, as for opd-unlockd, which turns the screen off by the same values.
+/// Only whole numbers count.
 func opdDisplaySleep(pmPreferences prefs: [String: Any]?) -> OPDDisplaySleep {
     func minutes(_ profile: String) -> Int? {
         guard let p = prefs?[profile] as? [String: Any], let v = p["Display Sleep Timer"] as? NSNumber,

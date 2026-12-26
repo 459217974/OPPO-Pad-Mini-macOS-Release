@@ -2,10 +2,10 @@
 // opd-unlockd — root LaunchDaemon for OPPO Pad Mini (OPD2515), always installed.
 //
 // Independent of the PIN lock screen: display orientation and scale for the login window, power preferences (long press,
-// automatic brightness, charge limit, cover), idle display-off, the audiomxd spin guard, making the login password
-// changeable, bringing /etc/kcpassword up to date after the password was changed, and checking and keeping "Require password
-// after display is turned off" (OPDScreenLockDelay.h), and starting the virtual keyboard on the lock screen of a restored
-// session (OPDSessionAgents.h).
+// automatic brightness, charge limit, cover), passing powerd's display state on to the display driver
+// (OPDDisplayStateRelay.h), the audiomxd spin guard, making the login password changeable, bringing /etc/kcpassword up to
+// date after the password was changed, and checking and keeping "Require password after display is turned off"
+// (OPDScreenLockDelay.h), and starting the virtual keyboard on the lock screen of a restored session (OPDSessionAgents.h).
 //
 // For the optional OPDUnlockPlugin.bundle: vault.json + lockout.json (0600 root:wheel), PIN and pattern checks, the login
 // rights, the HID trackpad<->touch switch on the lock screen, and installing and removing the plugin itself.
@@ -18,11 +18,10 @@
 #import <os/log.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
-#include "OPDIdleDisplayMonitor.h"
+#include "OPDDisplayStateRelay.h"
 #include "OPDPowerStateRelay.h"
 #include "OPDScreenLockDelay.h"
 #include "OPDSessionAgents.h"
-#include "OPDIdleDisplayPreferences.h"
 #include <pwd.h>
 #include <signal.h>
 #include <sys/proc.h>
@@ -411,33 +410,6 @@ PeerInfo socketPeer(int fd) {
 
 std::string jsonBool(bool b) { return b ? "true" : "false"; }
 
-std::string idleDisplayFields() {
-    bool available = false;
-    const int mode = idleDisplayMode(available);
-    return ",\"idleDisplayMode\":" + std::to_string(mode) +
-           ",\"idleDisplayEnabled\":" + jsonBool(mode == 2) +
-           ",\"idleDisplayAvailable\":" + jsonBool(available);
-}
-
-// Never coerce strings, numeric booleans, floats or conflicting fields into
-// a privileged change. Check the top-level command as well as the payload.
-int requestedIdleMode(const std::string &req) {
-    NSData *data = [NSData dataWithBytes:req.data() length:req.size()];
-    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![dict isKindOfClass:NSDictionary.class] ||
-        ![dict[@"cmd"] isEqual:@"set_idle_display_enable"]) return -1;
-    NSNumber *enabled = dict[@"enabled"], *mode = dict[@"mode"];
-    if (enabled) {
-        if (mode || CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID()) return -1;
-        return opd_idle::modeForEnabled(enabled.boolValue);
-    }
-    if (![mode isKindOfClass:NSNumber.class] ||
-        CFGetTypeID((__bridge CFTypeRef)mode) != CFNumberGetTypeID() ||
-        CFNumberIsFloatType((__bridge CFNumberRef)mode) ||
-        mode.longLongValue < 0 || mode.unsignedLongLongValue > 2) return -1;
-    return mode.intValue;
-}
-
 // What the control center has to know about itself: "ok", "confirm" (self-built, waits for confirm_control_center) or
 // "mismatch" (signed by someone else than opd-unlockd).
 const char *controlCenterTrust(const PeerInfo &peer) {
@@ -494,7 +466,6 @@ std::string buildStatusJson(const PeerInfo &peer) {
     resp += ",\"autoRotateLandscapeOnly\":" + jsonBool(dstPresent && dst.autoRotateLandscapeOnly);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
-    resp += idleDisplayFields();
     resp += ",\"savedSwitches\":" + savedSwitchesJson(prefs);
     resp += ",\"chargeChime\":" + jsonBool(chargeChimeOn(prefs));
     resp += ",\"pluginInstalled\":" + jsonBool(isPluginBundle(kPluginBundle));
@@ -564,19 +535,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return errJson("invalid_macos_password");
     }
 
-    if (cmd == "claim_idle_lock") {
-        return claimIdleLock(peer.uid, peer.pid, peer.audit, peer.path);
-    }
-    if (cmd == "set_idle_display_enable") {
-        @autoreleasepool {
-            if (!peer.isRoot && !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path))
-                return errJson("unauthorized");
-            const int mode = requestedIdleMode(req);
-            if (mode < 0) return errJson("bad_request", "expected enabled: bool or mode: 0, 1, 2");
-            if (const char *error = setIdleDisplayMode(mode)) return errJson(error);
-            return "{\"ok\":true" + idleDisplayFields() + "}";
-        }
-    }
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
@@ -1299,7 +1257,7 @@ int main() {
 
     os_log(OS_LOG_DEFAULT, "[opd-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
 
-    startIdleDisplayMonitor();
+    opd_display_state::start();
     opd_power_state::start();
     opd_screen_lock::start();
     opd_session_agents::start();
