@@ -1725,6 +1725,17 @@ extern "C" void opd2515_usb_on_battmgr_notif(uint32_t code) {
     if (kick) armCallMs(gUsb.vbusCall, delayMs);
 }
 
+// The battery service's reports come back after a system sleep with them off (kern.opd2515.sleep_battery_mute). A cable-ID
+// change in between was not reported, so the cable ID counts as unknown, as after a report of one.
+extern "C" void opd2515_usb_on_battmgr_reports_back(void) {
+    if (!gUsb.inited || !gUsb.lock) return;
+    IOLockLock(gUsb.lock);
+    __atomic_store_n(&gUsb.cidValid, false, __ATOMIC_RELEASE);
+    const bool kick = gUsb.vbusEnabled;
+    IOLockUnlock(gUsb.lock);
+    if (kick) armCallMs(gUsb.vbusCall, 100u);
+}
+
 extern "C" void opd2515_usb_on_battmgr_soccp(uint32_t op, uint32_t prop, int32_t val, int32_t res) {
     if (!gUsb.inited || !gUsb.lock) return;
     bool kick = false, refusedNow = false;

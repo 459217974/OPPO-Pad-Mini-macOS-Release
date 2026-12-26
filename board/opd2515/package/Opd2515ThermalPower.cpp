@@ -115,6 +115,7 @@ uint32_t opd2515_battery_online_answers(uint32_t *online);
 void opd2515_battery_system_sleep(int on);
 void opd2515_battery_reports_off(int off);
 uint32_t opd2515_battery_reports_off_replies(void);
+uint32_t opd2515_battery_online_asks(void);
 void opd2515_battery_msgs(opd2515_wake::BatteryMsgs *out);
 int  opd2515_usb_is_own_bus(void);
 int opd2515_fastchg_sleep(int on);
@@ -1864,7 +1865,6 @@ struct SysSleep {
     uint32_t remoteIrqs;  // messages that arrived during the last sleep
     uint32_t settleMs;    // of the last sleep: awake for answers of the charging firmware
     opd2515_wake::Mute mute; // of the sleep under way, or of the last one
-    uint32_t muteOthers;  // messages of the other services on the firmware's channel, when they were last looked at
     uint32_t muteReplies; // replies to "reports off" when the sleep began, and how many came during it
     uint32_t onlineKnown; // in this sleep the firmware has said whether a charger is there
     uint32_t onlineSeq;   // answers about the charger already seen
@@ -1970,46 +1970,41 @@ static void sysBatterySettle(uint32_t seen, bool *online) {
 
 static uint32_t sysGoneSec(void);
 
-// With the battery service's reports off: a message of another service on the firmware's channel (USB-C) since the last look.
-static bool sysMuteOtherMessage(void) {
+// Messages of the other services on the firmware's channel (USB-C) since boot.
+static uint32_t sysOtherMessages(void) {
     opd2515_wake::BatteryMsgs m = {};
     opd2515_battery_msgs(&m);
-    const bool moved = m.others != gSys.muteOthers;
-    gSys.muteOthers = m.others;
-    return moved;
+    return m.others;
 }
 
 // Whether the battery service's reports stay off: asks the firmware when that changes.
 static void sysMuteFor(bool known, bool online) {
     const bool want = opd2515_wake::reportsOff(__atomic_load_n(&opd2515_sleep_battery_mute, __ATOMIC_ACQUIRE), known, online,
                                                opd2515_usb_is_own_bus() != 0);
-    if (gSys.mute.step(want)) opd2515_battery_reports_off(want ? 1 : 0);
+    if (gSys.mute.step(want, sysOtherMessages())) opd2515_battery_reports_off(want ? 1 : 0);
 }
+
+// What opd2515_wake::remoteLook() reads and asks of the battery driver.
+struct SysLookEnv {
+    static void sleep(uint32_t ms) { IOSleep(ms); }
+    static uint32_t notifs() { return opd2515_battery_notifs(); }
+    static uint32_t answers(uint32_t *online) { return opd2515_battery_online_answers(online); }
+    static uint32_t others() { return sysOtherMessages(); }
+    static void ask() { opd2515_battery_refresh_now(); }
+    static uint32_t asks() { return opd2515_battery_online_asks(); }
+    static void settle(uint32_t seen, bool *online) { sysBatterySettle(seen, online); }
+};
 
 // Another processor sent something while the system slept, or a freeze ran its time (timeUp). Messages are handled by the threads
 // that run now. With the reports off, a charger is asked for, as no report would tell of it.
 __attribute__((noinline))
 static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online, bool timeUp) {
     const bool was = *online;
-    uint32_t now = 0u;
-    const uint32_t seen = gSys.onlineSeq;
-    bool asked = false;
-    for (uint32_t ms = 0u; ms < 50u || (ms < 200u && (asked || opd2515_battery_notifs() != *notifs)); ms += 2u) {
-        IOSleep(2);
-        if (!asked && gSys.mute.off && gSys.mute.look(timeUp, sysMuteOtherMessage(), sysGoneSec())) {
-            opd2515_battery_refresh_now();
-            asked = true;
-        }
-        if ((asked || opd2515_battery_notifs() != *notifs) && opd2515_battery_online_answers(&now) != seen) {
-            *online = now != 0u;
-            gSys.onlineKnown = 1u;
-            break;
-        }
-    }
-    sysBatterySettle(seen, online);
+    SysLookEnv env;
+    bool known = false;
+    gSys.onlineSeq = opd2515_wake::remoteLook(env, gSys.mute, timeUp, sysGoneSec(), notifs, gSys.onlineSeq, online, &known);
+    if (known) gSys.onlineKnown = 1u;
     sysMuteFor(gSys.onlineKnown != 0u, *online);
-    *notifs = opd2515_battery_notifs();
-    gSys.onlineSeq = opd2515_battery_online_answers(&now);
     return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,
                                    opd2515_sensors_lid_closed() == 1, was, *online);
 }
@@ -2076,12 +2071,19 @@ static bool sysWifiAgain(bool net, uint32_t *notifs, bool *online) {
     return gSys.remote != opd2515_lpm::kRemoteNone;
 }
 
+// A freeze ran its time. maxSec: the sleep's limit, 0 without one; the loop ends before a freeze shorter than kFreezeMinSec.
+__attribute__((noinline))
+static bool sysFreezeEndLook(uint32_t maxSec) {
+    const uint32_t gone = sysGoneSec();
+    return opd2515_wake::freezeEndLook(opd2515_deep_running(), gSys.mute.due(true, sysOtherMessages(), gone),
+                                       maxSec != 0u && gone + opd2515_lpm::kFreezeMinSec > maxSec);
+}
+
 // The reply to "reports off" is awaited, so that it does not wake the first freeze.
 __attribute__((noinline))
 static void sysMuteBegin(bool online) {
     gSys.mute = {};
     gSys.muteReplies = opd2515_battery_reports_off_replies();
-    (void)sysMuteOtherMessage();
     gSys.onlineKnown = gSys.bat.onlineValid;
     sysMuteFor(gSys.onlineKnown != 0u, online);
     for (uint32_t ms = 0u; gSys.mute.off && ms < opd2515_wake::kSettleMaxMs &&
@@ -2091,7 +2093,7 @@ static void sysMuteBegin(bool online) {
 }
 
 static void sysMuteEnd(void) {
-    if (gSys.mute.step(false)) opd2515_battery_reports_off(0);
+    if (gSys.mute.step(false, 0u)) opd2515_battery_reports_off(0);
     gSys.muteReplies = opd2515_battery_reports_off_replies() - gSys.muteReplies;
 }
 
@@ -2179,8 +2181,9 @@ static int sysSleep(void) {
         gSys.retries += out[3];
         gSys.chunks++;
         opd2515_deep_piece_done(rc, out[0]);
-        if (rc == 0 && (opd2515_deep_running() || gSys.mute.off)) {
-            // With CX off a message from another processor may not wake the cores. It is handled here at the latest.
+        if (rc == 0 && sysFreezeEndLook(maxSec)) {
+            // With CX off a message from another processor may not wake the cores; it is handled here at the latest. With the
+            // battery service's reports off, a charger is asked for when a question is due.
             gSys.remote = sysRemoteEvent(&notifs, &online, true);
             if (gSys.remote != opd2515_lpm::kRemoteNone) rc = -1;
         } else if (rc == -1 && out[4] == opd2515_lpm::kIntidIpcc) {

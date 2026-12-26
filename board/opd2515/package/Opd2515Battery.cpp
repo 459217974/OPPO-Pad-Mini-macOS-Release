@@ -227,10 +227,10 @@ class Opd2515Battery : public IOPMPowerSource {
     OpdGlinkHandle *chan = nullptr;
     volatile uint32_t refreshReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
     volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
-    // kern.opd2515.sleep_battery_mute: wanted and sent state of the reports (1 = off), the channel's start that the sending saw,
-    // and the firmware's replies to the request that switches them off.
-    volatile uint32_t reportsOffWant = 0, reportsOffSent = 0, reportsOffAcks = 0;
-    uint32_t reportsOffUp = 0;
+    // kern.opd2515.sleep_battery_mute: the reports wanted off, what went out (on the work loop only), and the firmware's replies
+    // to the requests that switch them off and on.
+    volatile uint32_t reportsOffWant = 0, reportsOffAcks = 0, reportsOnAcks = 0;
+    opd2515_wake::ReportsLink reportsLink = {};
     opd2515_charge::InputAsk input = {};
     volatile uint32_t inputOff = 0;   // the firmware has confirmed that the charger's input is off
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0, chgHeld = 0;
@@ -274,7 +274,7 @@ struct Opd2515Battery : BatteryPollFixture {
     uint64_t reqStartMs = 0;
     uint32_t cursor = kPollCount;
     int32_t vals[kPollCount];
-    volatile uint32_t asleep = 0, onlineSeq = 0;
+    volatile uint32_t asleep = 0, onlineSeq = 0, onlineAsks = 0; // answers about a charger, and the questions that went out
     uint32_t validMask = 0;
     uint64_t seenMs[kPollCount + 1u] = {}; // when each value was last read since the channel came up, 0 = never; the last one: property 67
     uint64_t readAt[kPollCount + 1u] = {}; // the same by the clock that runs on in sleep: how old a value is
@@ -360,7 +360,7 @@ struct Opd2515Battery : BatteryPollFixture {
     static void onRefresh(OSObject *owner, IOTimerEventSource *) {
         if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
             self->refreshFire++;
-            self->pumpReportsOff();
+            self->pumpReportsOff(true);
             if (self->scanning) self->recoverOverdueRequest();
             else if (!self->quiet()) self->beginCycle();
             self->publishPollSnapshot();
@@ -584,6 +584,7 @@ struct Opd2515Battery : BatteryPollFixture {
         const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
         reqStartMs = nowMs();
         if (rc == 0) {
+            if (!scanning && cursor == kPollOnline) __atomic_add_fetch(&onlineAsks, 1u, __ATOMIC_RELEASE);
             inFlight = true;
             retryPending = false;
             retryCount = 0;
@@ -857,9 +858,6 @@ struct Opd2515Battery : BatteryPollFixture {
         }
     }
 
-    // The channel starts again with the reports on: setChannelUp() asks for them.
-    bool reportsAreOff() const { return reportsOffSent != 0u && reportsOffUp == chanUpCnt; }
-
     int sendReportsOff() {
         uint8_t pkt[28] = {};
         put32(pkt + 0, kBattmgrOwner);
@@ -868,17 +866,19 @@ struct Opd2515Battery : BatteryPollFixture {
         return opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
-    // A request that could not be sent is tried again at the next pass of the inbox or of the refresh timer.
-    void pumpReportsOff() {
-        const bool want = __atomic_load_n(&reportsOffWant, __ATOMIC_ACQUIRE) != 0u;
-        if (!wasUp || !chan || want == reportsAreOff()) return;
-        if ((want ? sendReportsOff() : sendEnableNotif()) < 0) return;
-        reportsOffUp = chanUpCnt;
-        __atomic_store_n(&reportsOffSent, want ? 1u : 0u, __ATOMIC_RELEASE);
+    // At each pass of the inbox and of the refresh timer (timer), see opd2515_wake::ReportsLink.
+    void pumpReportsOff(bool timer) {
+        using Link = opd2515_wake::ReportsLink;
+        const uint32_t acks = __atomic_load_n(&reportsOnAcks, __ATOMIC_ACQUIRE);
+        const Link::Act a = reportsLink.next(__atomic_load_n(&reportsOffWant, __ATOMIC_ACQUIRE) != 0u, wasUp && chan, chanUpCnt,
+                                             acks, timer);
+        if (a == Link::kNone) return;
+        const bool sent = (a == Link::kSendOff ? sendReportsOff() : sendEnableNotif()) >= 0;
+        if (reportsLink.done(a, sent, chanUpCnt, acks)) opd2515_usb_on_battmgr_reports_back();
     }
 
     void processInbox() {
-        pumpReportsOff();
+        pumpReportsOff(false);
         pumpFastChgReqs();
         processPollRequests();
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
@@ -993,7 +993,11 @@ struct Opd2515Battery : BatteryPollFixture {
             sm8845_usbcon_printf("[bat] reports off: reply type=%u len=%u word3=0x%x\r\n", type, len, len >= 16u ? le32(msg + 12) : 0u);
             return;
         }
-        if (type != kTypeRequest || op == kOpNotifyReq) return;
+        if (op == kOpNotifyReq) {
+            __atomic_add_fetch(&reportsOnAcks, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        if (type != kTypeRequest) return;
         if (op == opd2515_fastchg::kOpPpsReadBuf) {
             if (opd2515_fastchg::parsePpsReadBufResp(msg, len, pdoCache, &pdoCount, &pdoVmax, &pdoImax)) {
                 __atomic_store_n(&pdoValid, 1u, __ATOMIC_RELEASE);
@@ -1441,6 +1445,7 @@ public:
     }
     opd2515_wake::BatteryMsgs msgs() const { return { notifs(), rxAnswers, rxOthers, lastNotif }; }
     uint32_t notifs() const { return __atomic_load_n(&rxNotif, __ATOMIC_ACQUIRE); }
+    uint32_t onlineQuestions() const { return __atomic_load_n(&onlineAsks, __ATOMIC_ACQUIRE); }
     uint32_t onlineAnswers(uint32_t *online) const {
         const uint32_t seq = __atomic_load_n(&onlineSeq, __ATOMIC_ACQUIRE);
         *online = ((validMask >> kPollOnline) & 1u) != 0u && vals[kPollOnline] != 0 ? 1u : 0u;
@@ -1742,6 +1747,12 @@ extern "C" uint32_t opd2515_battery_notifs(void) {
 extern "C" uint32_t opd2515_battery_online_answers(uint32_t *online) {
     *online = 0u;
     return gBattery ? gBattery->onlineAnswers(online) : 0u;
+}
+
+// Counts the questions "is a charger connected" that went out to the firmware. A refresh that finds another question still open
+// sends none.
+extern "C" uint32_t opd2515_battery_online_asks(void) {
+    return gBattery ? gBattery->onlineQuestions() : 0u;
 }
 
 extern "C" bool opd2515_battery_asking(void) { return gBattery && gBattery->asking(); }
