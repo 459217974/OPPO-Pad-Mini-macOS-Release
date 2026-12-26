@@ -226,6 +226,23 @@ EOF
 
 ---
 
+### GPU 内存异常只读采样（#85 / #142）
+
+在**已经启动的平板 macOS**上运行 `python3 scripts/collect_logs.py --local --topic gpu`，
+或者从宿主机使用 `--ssh <target>` / `--auto-ecm-ssh`。追加 `--repro` 可分别在正常基线和
+复现之后采样（仅执行平常的应用操作，不强制压满内存）。诊断包包含
+`gpu-memory.json` 或 `gpu-memory-repro.json`，后者也进入 `report_issue.py` 草稿。
+
+- 记录 VM 页大小、wired bytes、内存压力状态，以及 IOKit 全局分配字节数和指定类的实例计数。
+  IOKit 的 Pageable allocation **不是**某一 GPU 客户端的独占显存；不能将全局统计解读为泄漏证据。
+- 仅在两次采样的 build ID、启动时刻、ioreg 所见 Metal 插件一致时输出数值差；缺失项保持未知，
+  不补零。Metal 插件属性可能按进程路由，匹配不代表控制了所有实验变量。
+- 导入已有诊断包时，草稿和可选 Gist 只保留允许的采样字段，按有效身份重新计算差值。
+  无法识别的 GPU JSON 会被省略。原始 ZIP 保持不变，手动分享前仍须自行核对。
+- 不保存完整 ioreg plist，不改内核参数或启动槽。主机单测不等同于真机验收；根因仍需按 RCA 门禁验证。
+
+---
+
 ## 7. 公开 `scripts/` 全量目录索引
 
 提交新脚本前请先查此表，优先复用现有工具、避免重复造轮子：

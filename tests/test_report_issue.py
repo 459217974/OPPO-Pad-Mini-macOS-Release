@@ -169,6 +169,10 @@ class ReportIssueTests(unittest.TestCase):
                         }
                     ),
                     "repro-diff.txt": "=== Repro Capture Window (T0 -> T1) ===\nDuration: 5s\nNew DiagnosticReports (1): FlClash-2026-12-21.ips\n",
+                    "gpu-memory-repro.json": json.dumps({"before": {"metrics": {"class_AGXBoView": 30}},
+                                                          "after": {"metrics": {"class_AGXBoView": 31}},
+                                                          "comparison": {"status": "matched_sample_identity",
+                                                                         "delta": {"class_AGXBoView": 1}}}),
                     "klog-delta.log": big_klog,
                     "gpu-metal-log-repro.txt": big_klog,
                     "reports-summary.txt": "=== .ips Crash Overview (total=1, panics=0, distinct=1) ===\n  - FlClash count=1 latest=FlClash-2026-12-21.ips (EXC_CRASH SIGABRT)\n",
@@ -220,6 +224,78 @@ class ReportIssueTests(unittest.TestCase):
             self.assertIn("2. 等待主窗口渲染", draft)
             self.assertIn("尚未经维护者证实", draft)
             self.assertIn("klog-delta.log", draft)
+            self.assertIn("GPU 内存采样", draft)
+            self.assertIn("class_AGXBoView", draft)
+
+    def test_imported_gpu_json_is_filtered_in_draft_and_gist(self) -> None:
+        sample = {"identity": {"build_id": "974cccd7-clean", "boot_time_seconds": 1760000000,
+                              "reported_metal_plugin": "NativeAdrenoMetal", "serialno": "SYNTHETIC-SERIAL-01"},
+                   "metrics": {"wired_bytes": 4096, "class_AGXBoView": 1, "private": "SYNTHETIC-SERIAL-02",
+                               "free_page_bytes": True, "class_IOMemoryMap": -1, "physical_memory_bytes": 2**64},
+                   "sources": {"iokit": {"rc": 0, "status": "ok", "serialno": "SYNTHETIC-SERIAL-03"}},
+                   "serialno": "SYNTHETIC-SERIAL-04"}
+        second = {**sample, "metrics": {"wired_bytes": 8192, "class_AGXBoView": 3}}
+        imported = json.dumps({"before": sample, "after": second,
+                               "comparison": {"status": "matched_sample_identity", "delta": {
+                                   "class_AGXBoView": 999, "serialno": "SYNTHETIC-SERIAL-05"}}})
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = _make_bundle(root / "fixture.zip", {
+                "SUMMARY.md": "# diagnostic",
+                "gpu-memory.json": json.dumps(sample),
+                "gpu-memory-repro.json": imported,
+            })
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = report_issue.main(["--bundle", str(bundle), "--topic", "gpu", "--no-network",
+                                        "--out-dir", str(root / "out"), "--json"])
+            self.assertEqual(rc, 0)
+            result = json.loads(buf.getvalue())
+            self.assertTrue(result["privacy_audit_passed"])
+            draft = Path(result["draft_md"]).read_text()
+            self.assertNotIn("SYNTHETIC-SERIAL", draft)
+            self.assertIn('"wired_bytes": 4096', draft)
+            self.assertIn('"class_AGXBoView": 2', draft)
+            self.assertNotIn('"class_AGXBoView": 999', draft)
+
+            captured = {}
+
+            def fake_run(cmd, timeout=0):
+                for name in cmd[5:]:
+                    f = Path(name)
+                    if f.is_file():
+                        captured[f.name] = f.read_text()
+                return 0, "https://gist.github.com/fixture/123", ""
+
+            with patch.object(report_issue.shutil, "which", return_value="/mock/gh"), \
+                 patch.object(collect_logs, "run_cmd", side_effect=fake_run):
+                report_issue._create_secret_gist({"gpu-memory-repro.json": imported,
+                                                  "gpu-memory.json": json.dumps(sample)}, "fixture.zip")
+            self.assertEqual(set(captured), {"gpu-memory-repro.json", "gpu-memory.json"})
+            self.assertNotIn("SYNTHETIC-SERIAL", "".join(captured.values()))
+            snapshot = json.loads(captured["gpu-memory.json"])
+            self.assertEqual(snapshot["metrics"], {"wired_bytes": 4096, "class_AGXBoView": 1})
+            self.assertEqual(snapshot["sources"], {"iokit": {"rc": 0, "status": "ok"}})
+            repro = json.loads(captured["gpu-memory-repro.json"])
+            self.assertEqual(repro["before"], snapshot)
+            self.assertEqual(repro["comparison"], {"status": "matched_sample_identity",
+                                                  "delta": {"wired_bytes": 4096, "class_AGXBoView": 2}})
+
+    def test_gpu_import_rejects_invalid_json_and_untrusted_comparisons(self) -> None:
+        identity = {"build_id": "974cccd7-clean", "boot_time_seconds": 1760000000,
+                    "reported_metal_plugin": "NativeAdrenoMetal"}
+        sample = {"identity": identity, "metrics": {"wired_bytes": 1024}}
+        forged = {"status": "matched_sample_identity", "delta": {"wired_bytes": 999}}
+        for change, expected in (({"boot_time_seconds": 1760000001}, "identity_mismatch"),
+                                 ({"reported_metal_plugin": "private-plugin"}, "identity_unavailable")):
+            other = {**sample, "identity": {**identity, **change}}
+            raw = json.dumps({"before": sample, "after": other, "comparison": forged})
+            clean = collect_logs.sanitize_gpu_memory_json(raw, repro=True)
+            self.assertEqual(json.loads(clean)["comparison"], {"status": expected})
+            self.assertNotIn("private-plugin", clean)
+        for invalid in ("not-json", "[]", '{"metrics":false}', '{"private":"ignored"}'):
+            self.assertEqual(collect_logs.sanitize_gpu_memory_json(invalid), "")
+        self.assertEqual(collect_logs.sanitize_gpu_memory_json('{"before":{}}', repro=True), "")
 
     def test_web_prefill_sanitizes_imported_summary_before_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
