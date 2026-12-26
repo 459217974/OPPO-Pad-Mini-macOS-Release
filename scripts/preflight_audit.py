@@ -1433,6 +1433,7 @@ def gate_c_host_unit_test(
             ROOT / "board/opd2515/package/Opd2515HwMon.cpp",
             ROOT / "tools/tablet/DisplayVendorID-610/DisplayProductID-756e6b6e",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
+            *sorted((ROOT / "board/opd2515/unixnu-patches").glob("*.patch")),
         ]
         for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
             sub_dir = ROOT / "board/opd2515/patches" / sub
@@ -1652,6 +1653,12 @@ def gate_c_host_unit_test(
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_android_partition", "tests/test_android_partition.py",
          ["scripts/android_partition.py", "scripts/build_shngroot.py", "tests/persist_overlay_image.cpp"]),
+        ("test_unixnu_reboot_request", "tests/test_unixnu_reboot_request.py", [
+            "tests/unixnu_reboot_request_host_test.cpp",
+            "board/opd2515/unixnu-patches/0001-boot-one-shot-restart-to-android.patch",
+            "board/opd2515/package/Opd2515BootGuardProto.h",
+            "scripts/setup_build.sh",
+        ]),
         ("test_esp_os_change", "tests/test_esp_os_change.py",
          ["scripts/prepare_esp_upgrade.py", "board/opd2515/configs/unixnu.toml.template"]),
         ("test_kernel_text_room", "tests/test_kernel_text_room.py", ["scripts/kernel_text_room.py", "scripts/build_and_audit.sh"]),

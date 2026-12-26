@@ -5,6 +5,12 @@
 
 ---
 
+## 未发布（`own/next`）
+
+- **UniXNU 接管「重启到原厂 Android」**（`board/opd2515/unixnu-patches/0001-boot-one-shot-restart-to-android.patch`）：原厂 `BDS.efi` 不认 `sdam@7148 = 0x7c`，`kern.opd2515_reboot_gbl=2` 会回到 macOS。打了补丁的 `UniXNU.efi` 在 `unixnu.toml` 写了 `[boot] android = "<efi 启动项>"` 时，开机读到 `0x7c`/`0x7d` 先清除并读回确认，再不倒计时启动该启动项；其他值不改写，没有这个键时不读不写。内核与 `OPDTouchControl` 的「重启到原厂 Android」写法不变。`releases/efi/UniXNU.efi` 不含该补丁，需要自行编译，见 [docs/DUALBOOT_GUIDE.md](docs/DUALBOOT_GUIDE.md) 第六节。
+
+---
+
 ## [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)（当前最新）
 
 - **系统稳定性与应用兼容性提升**：

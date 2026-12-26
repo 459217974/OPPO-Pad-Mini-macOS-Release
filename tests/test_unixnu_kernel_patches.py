@@ -543,6 +543,130 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         menu = entry.format(safe) + '[[entry]]\nid = "install"\nconfirm_args = ["data-reset=1"]\n'
         self.assertEqual(peu.parse_xnu_args(menu), safe)
 
+    def test_reboot_android_request_matches_unixnu_same_source(self) -> None:
+        """kern.opd2515_reboot_gbl=2 and serial `reboot android` leave exactly the byte UniXNU takes as a request.
+
+        reboot_with_sdam_reason() as the series leaves it runs against a model of sdam@7148; the byte it writes is
+        decoded by RebootRequest.c from board/opd2515/unixnu-patches. GBL (0x3d) and ABL (0x02) stay foreign to UniXNU.
+        """
+        import shutil
+        import tempfile
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("No C compiler or git available for the same-source reboot test")
+
+        source_path = "bsd/dev/sm8845_usbcon.c"
+        unixnu_patch = BOARD_DIR / "unixnu-patches" / "0001-boot-one-shot-restart-to-android.patch"
+        lib = "package/UniXNUPkg/Library/UniXNULib"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.parent)
+            for name in _parse_series(SERIES_FILE):
+                if f"+++ b/{source_path}" not in (XNU_DIR / name).read_text(encoding="utf-8"):
+                    continue
+                res = subprocess.run(
+                    ["git", "apply", f"--include={source_path}", str(XNU_DIR / name)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+            for name in ("RebootRequest.c", "RebootRequest.h"):
+                res = subprocess.run(
+                    ["git", "apply", f"--include={lib}/{name}", str(unixnu_patch)],
+                    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, f"{unixnu_patch.name}: {res.stderr}")
+            source = (tmp_dir / source_path).read_text(encoding="utf-8")
+
+            # Every way macOS asks for Android ends in reboot_with_sdam_reason(REBOOT_REASON_ANDROID, ...).
+            self.assertIn('strcmp(u.mon, "reboot android") == 0) {\n\t\tu.mon_cmd = 13;', source)
+            self.assertIn('} else if (c == 13) {\n\t\treboot_with_sdam_reason(REBOOT_REASON_ANDROID, "android");', source)
+            self.assertIn("(c == 4 || c == 9 || c == 11 || c == 12 || c == 13)", source)
+            handler = source[source.index("\nsysctl_opd2515_reboot_gbl SYSCTL_HANDLER_ARGS"):]
+            handler = handler[:handler.index("\nSYSCTL_PROC(_kern, OID_AUTO, opd2515_reboot_gbl,")]
+            self.assertIn("usbcon_leaving_hook();", handler)
+            android_then_reset = re.compile(
+                r'reboot_with_sdam_reason\(REBOOT_REASON_ANDROID, "android"\);\n\t+\}\n(?:\t+note\([^;]*;\n\t+flush_tx_before_reset\(\);\n)?\t+psci_system_reset\(\);'
+            )
+            self.assertEqual(len(android_then_reset.findall(handler)), 1)
+            thread = source[source.index("\nusbcon_thread(__unused void *arg"):]
+            self.assertEqual(len(android_then_reset.findall(thread)), 2)
+
+            defines = "\n".join(re.findall(r"^#define (?:SDAM_REG_|REBOOT_REASON_)\w+\s+0x[0-9a-f]+u", source, re.M))
+            func = source[source.index("static void\nreboot_with_sdam_reason("):]
+            func = func[:func.index("\n}\n") + 3]
+            harness = r"""
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+@DEFINES@
+static struct { bool sdam_probed, sdam_wr_ok, busy_wait; int sdam_apid; uintptr_t sdam_obs, sdam_chn; } u;
+static uint8_t regs[256];
+static int writes, resets, failed;
+static void sdam71_probe_ro(void) { u.sdam_probed = true; }
+static int sdam71_obs_rd8(uint8_t reg, uint8_t *val, uint32_t *st) { *st = 1u; *val = regs[reg]; return 0; }
+static int sdam71_chn_wr8(uint8_t reg, uint8_t val, uint32_t *st) {
+    *st = 1u;
+    if (reg != SDAM_REG_RESTART_REASON) return -1;
+    regs[reg] = val; writes++; return 0;
+}
+static void note(const char *fmt, ...) { (void)fmt; }
+static void flush_tx_before_reset(void) {}
+static void psci_system_reset(void) { resets++; }
+@FUNC@
+#include "RebootRequest.c"
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failed = 1; } } while (0)
+static void reboot(uint8_t reason, uint8_t old, bool wr_ok) {
+    u.sdam_probed = true; u.sdam_wr_ok = wr_ok; u.sdam_apid = 583; u.sdam_obs = 1; u.sdam_chn = 1;
+    regs[SDAM_REG_MEM_SIZE] = 0x04; regs[SDAM_REG_RESTART_REASON] = old; writes = 0; resets = 0;
+    reboot_with_sdam_reason(reason, "test");
+}
+int main(void) {
+    const uint8_t olds[] = { 0x00, 0x01, 0x7a, 0x7d, 0xfe, 0xff };
+    for (unsigned i = 0; i < sizeof(olds); i++) {
+        uint8_t old = olds[i];
+        reboot(REBOOT_REASON_ANDROID, old, true);
+        uint8_t r = regs[SDAM_REG_RESTART_REASON];
+        CHECK(writes == 1 && resets == 1);
+        CHECK(r == (uint8_t)((old & 1u) | 0x7cu));
+        CHECK(UniXNURebootRequestIsAndroid(r));
+        CHECK(UniXNURebootRequestClearValue(r) == (old & 1u));
+        reboot(REBOOT_REASON_GBL, old, true);
+        CHECK(!UniXNURebootRequestIsAndroid(regs[SDAM_REG_RESTART_REASON]));
+        reboot(REBOOT_REASON_BOOTLOADER, old, true);
+        CHECK(!UniXNURebootRequestIsAndroid(regs[SDAM_REG_RESTART_REASON]));
+    }
+    CHECK(UNIXNU_RR_SDAM_REG == SDAM_REG_RESTART_REASON);
+    CHECK(UNIXNU_RR_REASON_ANDROID == REBOOT_REASON_ANDROID);
+    /* No write channel: nothing is written and the serial command does not reset. */
+    reboot(REBOOT_REASON_ANDROID, 0x00, false);
+    CHECK(writes == 0 && resets == 0 && regs[SDAM_REG_RESTART_REASON] == 0x00);
+    /* An implausible SDAM size: nothing is written. */
+    u.sdam_wr_ok = true; regs[SDAM_REG_MEM_SIZE] = 0x00; writes = 0; resets = 0;
+    reboot_with_sdam_reason(REBOOT_REASON_ANDROID, "test");
+    CHECK(writes == 0 && resets == 0);
+    return failed;
+}
+""".replace("@DEFINES@", defines).replace("@FUNC@", func)
+            base_h = (
+                "#include <stdint.h>\ntypedef unsigned char BOOLEAN;\ntypedef uint8_t UINT8;\n#define VOID void\n"
+                "#define IN\n#define OUT\n#define TRUE ((BOOLEAN)1)\n#define FALSE ((BOOLEAN)0)\n#include <stddef.h>\n"
+            )
+            (tmp_dir / lib / "Base.h").write_text(base_h, encoding="utf-8")
+            c_file = tmp_dir / "reboot_android.c"
+            bin_file = tmp_dir / "reboot_android"
+            c_file.write_text(harness, encoding="utf-8")
+            c_res = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(tmp_dir / lib),
+                 str(c_file), "-o", str(bin_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(c_res.returncode, 0, f"Compile failed:\n{c_res.stderr}")
+            r_res = subprocess.run([str(bin_file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_res.returncode, 0, f"Host test failed:\n{r_res.stdout}\n{r_res.stderr}")
+
     def test_esp_upgrade_refuses_reset_before_staging(self) -> None:
         import io
         import tempfile

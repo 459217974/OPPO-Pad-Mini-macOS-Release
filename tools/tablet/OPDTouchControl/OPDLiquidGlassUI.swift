@@ -209,7 +209,7 @@ final class TouchControlStore: ObservableObject {
             alert.addButton(withTitle: "重启到 GBL")
         } else {
             alert.messageText = "重启到原厂 Android？"
-            alert.informativeText = "将同步磁盘缓存并写入一次性 Android 标记（sdam@7148 = 0x3e），0 按键直接启动原厂 Android（不改写 BDS 默认系统；如尚未更新含 0x3e 补丁的 BDS.efi，请在重启黑屏时按住「音量上键」打开 Boot Menu）。"
+            alert.informativeText = "将同步磁盘缓存并写入一次性 Android 标记（sdam@7148 = 0x3e）后重启，UniXNU 读到标记后清除并直接启动原厂 Android，不倒计时；下次重启回到默认系统。需要 unixnu.toml 的 [boot] android 指向安卓启动项，否则会回到 macOS，这时请在重启黑屏时按住「音量上键」打开 Boot Menu。"
             alert.addButton(withTitle: "立即切回 Android")
         }
         alert.addButton(withTitle: "取消")
