@@ -31,7 +31,8 @@ from kernel_target import ARCH, TRIPLE, check_object
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
 # What differs between the supported builds and is not in the *-<build>.json descriptions: the kernelcache they were read from
-# and the addresses of AppleARMBacklight (scripts/generate_driver_abi.py prints both).
+# and the addresses of AppleARMBacklight (scripts/generate_driver_abi.py prints both), and the IOSurface members the GPU driver calls
+# (SURF_IMPORTS, below).
 BUILDS = {
     '26C5035r': ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9', {
         '__ZN17AppleARMBacklight10gMetaClassE': 0xfffffe000cb11440,
@@ -2842,6 +2843,46 @@ run_parallel(board_tasks)
 require('_opd2515_idle_sleep_on_display' in {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515HwMon.o').read_bytes()) if k == 1},
         "powerd's display state reaches the idle-sleep code")
 
+# IOSurface.kext's members the GPU driver calls so that a CPU lock waits for the GPU (Opd2515AgxSurface.h). Addresses of
+# each reviewed collection, found by their own names in the symbol table of com.apple.iokit.IOSurface. The two builds have the
+# same instructions in these functions and in IOSurface's lock path (lockSurface, synchronize_device_caches, the device cache).
+SURF_IMPORTS = {
+    '26C5035r': {
+        '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
+        '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
+        '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
+        '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
+        '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
+        '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
+        '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
+        '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+        '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+    },
+    '26C91': {
+        '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aefc4e4,
+        '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aefe860,
+        '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aeea908,
+        '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aeed0f8,
+        '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aeed01c,
+        '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aef8c60,
+        '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aef8c78,
+        '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aef8cac,
+        '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aee11a8,
+    },
+}
+require(set(SURF_IMPORTS) == set(BUILDS), f'IOSurface imports for every build: {sorted(set(SURF_IMPORTS) ^ set(BUILDS))}')
+surf_imports = SURF_IMPORTS[BUILD]
+surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
+require(surf_used == set(surf_imports), f'IOSurface imports of the GPU driver: {sorted(surf_used ^ set(surf_imports))}')
+surf_text, surf_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(surf_imports.items()):
+    surf_addresses += f'.globl {name}.original\n.set {name}.original, {va + slide:#x}\n'
+    surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+for stem, source in [('surf-bindings', surf_text), ('surf-addresses', surf_addresses)]:
+    write_if_changed(BOARD_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
@@ -3399,7 +3440,7 @@ objects = [
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
-    agx_accel_late,
+    agx_accel_late, BOARD_OUT / 'surf-bindings.o', BOARD_OUT / 'surf-addresses.o',
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',

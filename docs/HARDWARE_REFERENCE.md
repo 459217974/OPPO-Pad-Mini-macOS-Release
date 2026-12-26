@@ -149,6 +149,20 @@ sysctl kern.opd2515.gpu_share_status             # held：让位次数；job_us�
 - `gpu_frame_fence` 如果等错任务，画面会撕裂或出现没画完的内容，看到就写回 0。
 - 单个任务本身很长（例如 30 毫秒）时，两个开关都不能让桌面插到它前面。
 
+### 3.3 CPU 锁 IOSurface 时等显卡画完（默认打开）
+只对用 NativeMetal 的程序起作用：程序用 SetMetadata 告诉驱动某块导入内存是哪块 IOSurface（`"IOSurfID"` 加编号），之后它提交的命令里对这块内存带读写位时，别的进程调用 `IOSurfaceLock` 会先等这次提交在显卡上做完。普通程序最多等 250 毫秒，窗口服务最多等 50 毫秒，超时后照常返回，此时读到的画面可能没画完。用 AdrenoMetal 的程序不发这种命名，行为不受影响。
+```bash
+sysctl kern.opd2515.gpu_cpulock_status                  # 不需要 sudo
+python3 scripts/usb_console.py --send 'gpu cpulock'     # 同一行内容；'gpu cpulock off' 关闭，'gpu cpulock on' 打开
+# cpulock=1 named=3 now=2 refused=0 off=0 unseen=0 other=0 nocache=0 noroom=0 marks=40 asked=900 waited=35 late=0 early=0 all=12000us longest=3100us
+```
+上面的数字只是格式示例。`named` 是开始被盯住的 surface 数，`now` 是现在还在盯的；`refused` 是没登记成功的命名，后面 5 项是原因：`off` 开关关着，`unseen` 这个进程查不到这个编号的 surface，`other` 导入的内存不是这块 surface 从第一页开始的内存，`nocache` IOSurface 没给设备缓存，`noroom` 1024 项的表满了。`asked` 是 CPU 加锁时问过的次数，`waited` 是其中显卡还没做完、真的等了的次数，`late` 是等到时限仍没做完的次数，`all` 和 `longest` 是总共和最长等了多久。
+
+- **登记失败时程序不知道**：SetMetadata 仍然返回成功。NativeMetal 不认识这个命名时会照样存下继续运行，也没有读回登记结果的接口，改返回值会破坏现有客户端。Query 只在开关打开、登记表已建好、并且提供 manifest（method 21）时才给出标志位 `1<<24`；单块 surface 登记失败只体现在 `refused` 上。上机测这个功能时，必须先确认 `refused=0`，否则那几块 surface 不会被等，测出来的撕裂与这个功能无关。
+- **共享事件（`IOSurfaceSignalSharedEventOperation`）也会等**：显卡做完后才发出信号；超过时限时照样发信号，这时画面没画完，计入 `early`（同时计入 `late`）。上机时 `early` 应为 0。
+- **启动参数 `agx-cpulock=0`**：从开机就关闭。关闭时 Query 不给标志位，命名不登记（计入 `off`），提交不记录，加锁不等待。
+- **运行中关闭有一个收不回的后果**：程序只在打开设备时问一次 Query，已经拿到标志位的程序在关闭后仍然把等待交给 `IOSurfaceLock`，自己不再等，可能读到没画完的画面，直到重新打开设备（通常是重启程序）。所以 `gpu cpulock off` 只适合做对比测试；出了问题要回退，用 `agx-cpulock=0` 重启平板。运行中再打开时，关闭期间的提交没有记录，之后的提交照常等待。
+
 ### 4. 每个应用占用的显存
 ```bash
 python3 scripts/usb_console.py --send 'gpu agx'
