@@ -263,8 +263,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     return kIOReturnSuccess;
 }
 
-// Selector 3: a message of `length` bytes in the send buffer, with the IDs of the IOSurfaces that go with it. Recorded; the
-// host's side is not there yet, so nothing answers it.
+// Selector 3: a message of `length` bytes in the send buffer, with the IDs of the IOSurfaces that go with it (up to the first 0).
+// Recorded, then handed to the host's side (VtHost.cpp). The log is every process's, and each connection's calls hold only that
+// connection's lock, so two processes' messages (an export's decoder and encoder) are here at once: each message takes a record
+// of its own, and the IDs the host is handed are the call's own, never read back from the log.
 IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
                                                                uint64_t *status) {
     if (!send || length < HeaderBytes || length > capacity) {
@@ -272,7 +274,15 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         return kIOReturnBadArgument;
     }
     const uint8_t *bytes = static_cast<const uint8_t *>(send->getBytesNoCopy());
-    const uint32_t seq = vt_paravirt_messages;
+    uint32_t ids[MaxSurfaces];
+    unsigned idCount = 0;
+    while (idCount < count && idCount < MaxSurfaces && surfaces[idCount]) {
+        ids[idCount] = uint32_t(surfaces[idCount]);
+        ++idCount;
+    }
+    // vt_paravirt_messages counts the sequence numbers handed out, not records finished; a record may be read half written, as the
+    // log is only for debugging and nothing in the driver reads it.
+    const uint32_t seq = __atomic_fetch_add(&vt_paravirt_messages, 1, __ATOMIC_RELAXED);
     vt_paravirt_record &r = vt_paravirt_log[seq % LogEntries];
     r.seq = seq;
     r.pid = uint32_t(proc_selfpid());
@@ -281,15 +291,13 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     r.flags = big32(bytes + 12);
     memcpy(r.uuid, bytes + 16, sizeof r.uuid);
     r.request = big64(bytes + 32);
-    r.surface_count = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
+    r.surface_count = idCount;
+    memset(r.surfaces, 0, sizeof r.surfaces);
+    memcpy(r.surfaces, ids, idCount * sizeof ids[0]);
     memset(r.payload, 0, sizeof r.payload);
     memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
     captureMessage(bytes, uint32_t(length), 0);
-    vt_paravirt_messages = seq + 1;
-    uint32_t ids[MaxSurfaces];
-    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
-    if (host) vt_host_message(host, bytes, uint32_t(length), ids, r.surface_count);
+    if (host) vt_host_message(host, bytes, uint32_t(length), ids, idCount);
     *status = 0;
     return kIOReturnSuccess;
 }
