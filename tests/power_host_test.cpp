@@ -1173,10 +1173,10 @@ static void testBatteryTimeEstimate() {
     assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
     assert(!est.hasAvg && est.avgMa == 0);
 
-    // 10. ext && full -> (0, 65535, 0); ext && !charging && !full (80% limit pause) -> all 65535
+    // 10. ext && full and ext && !charging && !full (80% limit pause) -> all 65535, as AppleSmartBattery
     (void)est.update(true, true, true, false, true, 99, true, 8001, true, 8059, true, 563);
     r = est.update(true, true, false, true, true, 100, true, 8059, true, 8059, true, 0);
-    assert(r.timeRemaining == 0 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 0 && !r.atWarnLevel);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
     assert(est.mode == 3u && !est.hasAvg && est.avgMa == 0);
 
     (void)est.update(true, true, true, false, true, 79, true, 6366, true, 8059, true, 2000);

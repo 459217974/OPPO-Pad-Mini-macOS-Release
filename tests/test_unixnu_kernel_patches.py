@@ -429,12 +429,28 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             f"osver-cap value exceeds 0048 1023-byte truncation cap ({len(osver_cap)} bytes)",
         )
         cap_procs = set(osver_cap.split(","))
-        for req in ("Skydive", "SkydiveHelper", "SkyComputerUseService", "CUALockScreenGuardian"):
+        for req in ("Skydive", "SkydiveHelper", "SkyComputerUseService", "SkyComputerUseClient", "CUALockScreenGuardian"):
             self.assertIn(req, cap_procs, f"osver-cap missing required process {req!r}")
         for forbidden in ("launchd", "WindowServer", "amfid", "watchdogd", "ChatGPT"):
             self.assertNotIn(forbidden, cap_procs, f"osver-cap must not cap {forbidden!r}")
         for tok in cap_procs:
             self.assertLessEqual(len(tok), 31, f"osver-cap token exceeds 31-char proc_best_name limit: {tok!r}")
+        self.assertNotIn("Skydive", procs, "vmm-hide must never hide Skydive (breaks ParavirtualizedVideoEncoder)")
+
+        # 1b. VideoToolbox LowLatencyRateControl three-gate contract:
+        #     Gate 1: VtHost advertises Apple AVE encoder IDs (VideoProcessing whitelist);
+        #     Gate 2: Opd2515VideoProbe publishes exact 14-char "arm-io,vmapple" (NOT "arm-io,vmapple1")
+        #             on IODeviceTree:/arm-io for VCPRealtimeEncoder passthrough.
+        vt_wire = (BOARD_DIR / "package" / "qcom_iris" / "kernel" / "VtWire.h").read_text(encoding="utf-8")
+        vt_host = (BOARD_DIR / "package" / "qcom_iris" / "kernel" / "VtHost.cpp").read_text(encoding="utf-8")
+        vid_probe = (BOARD_DIR / "package" / "Opd2515VideoProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("com.apple.videotoolbox.videoencoder.ave.avc", vt_wire)
+        self.assertIn("com.apple.videotoolbox.videoencoder.ave.hevc", vt_wire)
+        self.assertNotIn("com.unixnu.videoencoder.iris.avc", vt_host)
+        self.assertNotIn("com.unixnu.videoencoder.iris.hevc", vt_host)
+        self.assertIn('kArmIoVmappleCompat[15] = "arm-io,vmapple";', vt_wire)
+        self.assertNotIn('"arm-io,vmapple1"', vid_probe)
+        self.assertIn("kArmIoVmappleCompat", vid_probe)
 
         # 2. board.toml kernel_args stays well under DarwinBoot's 1023-byte CommandLine limit
         #    and carries the appstoreagent cross-container fixup.
