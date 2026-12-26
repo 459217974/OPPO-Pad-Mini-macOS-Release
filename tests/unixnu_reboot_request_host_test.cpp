@@ -3,7 +3,8 @@
 // (RebootRequest.c from board/opd2515/unixnu-patches), together with the boot
 // guard state machine of Opd2515BootGuardProto.h that mirrors UniXNU BootGuard.c.
 // Built and run by tests/test_unixnu_reboot_request.py, which extracts the
-// patched sources and supplies a host Base.h.
+// patched sources, writes the [boot] android lines the patch adds to Config.c
+// ApplyRoot to ConfigAndroid.inc, and supplies a host Base.h.
 
 #include <cassert>
 #include <cstdio>
@@ -17,6 +18,53 @@ extern "C" {
 #include "../board/opd2515/package/Opd2515BootGuardProto.h"
 
 using namespace opd2515_bootguard;
+
+// The UniXNU names the ConfigAndroid.inc lines use, with only the fields they read and write.
+namespace cfg {
+
+enum UNIXNU_ENTRY_TYPE { UniXNUEntryXnu, UniXNUEntryEfi, UniXNUEntryAction };
+
+struct UNIXNU_ENTRY {
+    CHAR8 *Id;
+    UNIXNU_ENTRY_TYPE Type;
+    CHAR16 *Confirm;
+};
+
+struct UNIXNU_CONFIG {
+    UNIXNU_ENTRY Entries[6];
+    UINTN EntryCount;
+    UINTN AndroidIndex;
+    BOOLEAN AndroidRequest;
+};
+
+struct TOML_NODE {
+    const CHAR8 *android;  // value of [boot] android, nullptr when the key is absent
+    int lookups;
+};
+
+int gLogs;
+
+CONST CHAR8 *TomlGetString(TOML_NODE *Table, CONST CHAR8 *Key, CONST CHAR8 *Default) {
+    Table->lookups++;
+    assert(std::strcmp(Key, "android") == 0);
+    return (Table->android != nullptr) ? Table->android : Default;
+}
+
+int AsciiStrCmp(CONST CHAR8 *A, CONST CHAR8 *B) { return std::strcmp(A, B); }
+
+void UniXNULog(CONST CHAR8 *Format, ...) {
+    assert(std::strstr(Format, "[boot] android") != nullptr);
+    gLogs++;
+}
+
+// The lines run inside ApplyRoot, where Index is a UINTN and Boot the [boot] table.
+void ApplyAndroid(UNIXNU_CONFIG *Config, TOML_NODE *Boot) {
+    UINTN Index = 0;
+    CONST CHAR8 *Android = nullptr;
+#include "ConfigAndroid.inc"
+}
+
+}  // namespace cfg
 
 namespace {
 
@@ -189,6 +237,125 @@ Start uniXnuStart(uint32_t &cell, FakeReason &reason, bool androidConfigured) {
     return { defaultIndex, took };
 }
 
+// Menu loop of UniXNURun after a taken request: Apply replaced the default and the timeout,
+// the Android entry returns, and the menu starts its default again when the timer ends
+// (no input: fallback_timeout). Entries: 0 = macos-stable, 1 = macos-next, 2 = opd-android.
+void testOneShotPutsMenuBack() {
+    UNIXNU_RR_ONE_SHOT os;
+    std::memset(&os, 0, sizeof(os));  // UniXNUConfigLoad zeroes UNIXNU_CONFIG; mBgOneShot is a zeroed static
+    UINTN def = 1;
+    INTN timeout = 3;
+
+    // Nothing taken: a return of any entry changes nothing.
+    for (UINTN i = 0; i < 3; ++i) {
+        assert(!UniXNURebootRequestOneShotEnd(&os, i, &def, &timeout));
+        assert(def == 1 && timeout == 3);
+    }
+
+    UniXNURebootRequestOneShotBegin(&os, 2, &def, &timeout);
+    assert(def == 2 && timeout == 0 && os.Active && os.Target == 2);
+    assert(os.SavedDefault == 1 && os.SavedTimeout == 3);
+
+    // Another entry returning (chosen by a key) leaves the request in place.
+    assert(!UniXNURebootRequestOneShotEnd(&os, 0, &def, &timeout));
+    assert(def == 2 && timeout == 0 && os.Active);
+
+    // Android returned or failed: the configured default and timeout come back, once.
+    assert(UniXNURebootRequestOneShotEnd(&os, 2, &def, &timeout));
+    assert(def == 1 && timeout == 3 && !os.Active);
+    assert(!UniXNURebootRequestOneShotEnd(&os, 2, &def, &timeout));
+    assert(def == 1 && timeout == 3);
+
+    // A timeout that waits for input (-1) is kept as it was.
+    UINTN def2 = 0;
+    INTN timeout2 = -1;
+    UniXNURebootRequestOneShotBegin(&os, 2, &def2, &timeout2);
+    assert(def2 == 2 && timeout2 == 0);
+    assert(UniXNURebootRequestOneShotEnd(&os, 2, &def2, &timeout2));
+    assert(def2 == 0 && timeout2 == -1);
+
+    // A failing Android entry on a tablet with no input: the menu loop boots its default each time the
+    // timer ends. With the default put back it starts macOS once, not Android every fallback_timeout.
+    UINTN d = 1;
+    INTN t = 3;
+    UniXNURebootRequestOneShotBegin(&os, 2, &d, &t);
+    unsigned androidStarts = 0, macStarts = 0;
+    for (int round = 0; round < 4; ++round) {
+        const UINTN launched = d;  // UniXNUMenuRun returns DefaultIndex when the timer ends
+        if (launched == 2) {
+            androidStarts++;
+            UniXNURebootRequestOneShotEnd(&os, launched, &d, &t);  // ABL_normal.efi returned an error
+        } else {
+            macStarts++;
+            break;  // macOS does not return to the menu
+        }
+    }
+    assert(androidStarts == 1 && macStarts == 1);
+}
+
+// Config.c ApplyRoot: which [boot] android values turn requests on.
+void testConfigAndroidKey() {
+    using namespace cfg;
+    static CHAR8 kStable[] = "macos-stable", kNext[] = "macos-next", kAndroid[] = "opd-android";
+    static CHAR8 kReset[] = "reset", kInstall[] = "install";
+    static CHAR16 kSure[] = { 'S', 'u', 'r', 'e', '?', 0 };
+    auto base = [&]() {
+        UNIXNU_CONFIG c;
+        std::memset(&c, 0, sizeof(c));
+        c.Entries[0] = { kStable, UniXNUEntryXnu, nullptr };
+        c.Entries[1] = { kNext, UniXNUEntryXnu, nullptr };
+        c.Entries[2] = { kReset, UniXNUEntryAction, nullptr };
+        c.Entries[3] = { kAndroid, UniXNUEntryEfi, nullptr };
+        c.Entries[4] = { nullptr, UniXNUEntryEfi, nullptr };
+        c.Entries[5] = { kInstall, UniXNUEntryEfi, kSure };
+        c.EntryCount = 6;
+        c.AndroidRequest = TRUE;  // stale values: ApplyRoot sets both every time
+        c.AndroidIndex = 1;
+        return c;
+    };
+    struct Case {
+        const char *android;
+        bool on;
+        UINTN index;
+        int logs;
+    };
+    const Case cases[] = {
+        { nullptr, false, MAX_UINTN, 0 },          // no key: off, nothing logged
+        { "opd-android", true, 3, 0 },             // efi entry without confirm
+        { "android", false, MAX_UINTN, 1 },        // id not found
+        { "", false, MAX_UINTN, 1 },               // empty id matches nothing (the entry without an id is skipped)
+        { "macos-next", false, MAX_UINTN, 1 },     // xnu entry
+        { "reset", false, MAX_UINTN, 1 },          // action entry
+        { "install", false, MAX_UINTN, 1 },        // efi entry with confirm
+    };
+    for (const Case &k : cases) {
+        UNIXNU_CONFIG c = base();
+        TOML_NODE boot = { k.android, 0 };
+        gLogs = 0;
+        ApplyAndroid(&c, &boot);
+        assert(boot.lookups == 1);
+        assert((c.AndroidRequest != FALSE) == k.on);
+        assert(c.AndroidIndex == k.index);
+        assert(gLogs == k.logs);
+    }
+
+    // The id is matched against entries only: an id beyond EntryCount is not found.
+    UNIXNU_CONFIG c = base();
+    c.EntryCount = 3;
+    TOML_NODE boot = { "opd-android", 0 };
+    gLogs = 0;
+    ApplyAndroid(&c, &boot);
+    assert(!c.AndroidRequest && c.AndroidIndex == MAX_UINTN && gLogs == 1);
+
+    // Two entries with the id: the first one decides.
+    c = base();
+    c.Entries[1] = { kAndroid, UniXNUEntryXnu, nullptr };
+    gLogs = 0;
+    boot = { "opd-android", 0 };
+    ApplyAndroid(&c, &boot);
+    assert(!c.AndroidRequest && gLogs == 1);
+}
+
 void testBootGuardCycleThroughAndroid() {
     uint32_t cell = 0;
     FakeReason reason;
@@ -253,6 +420,8 @@ int main() {
     testBootGuardCycleThroughAndroid();
     testRequestDoesNotEraseTrippedFallback();
     testWithoutConfigNothingChanges();
-    std::printf("unixnu_reboot_request_host_test: 9 groups passed\n");
+    testOneShotPutsMenuBack();
+    testConfigAndroidKey();
+    std::printf("unixnu_reboot_request_host_test: 11 groups passed\n");
     return 0;
 }
