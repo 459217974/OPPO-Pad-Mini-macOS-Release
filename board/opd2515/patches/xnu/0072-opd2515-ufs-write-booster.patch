@@ -1,0 +1,191 @@
+# The flash's fast write buffer (WriteBooster, UFS 3.1 and later) is switched on when the disk is ready, as Android does at every start.
+#
+# - Three flags of the device: enable, flush the buffer, flush it during hibernate. The whitelist of requests lets exactly these three be
+#   set and cleared, and the four attributes that describe the buffer (0x1c..0x1f) be read; the reset's own whitelist lets it set them.
+# - The buffer is flash, so what a write or SYNCHRONIZE CACHE promises does not change.
+# - A reset of the device clears the flags. The controller reset (0066) sets them again on its own slot, after the LUNs are ready; a
+#   refusal there is logged and does not fail the reset.
+# - opd-ufs-wb=0 leaves them alone at the start. kern.opd2515.ufs_wb reads 1 on, 0 off, -1 refused, and switches them.
+#
+# After 0079-opd2515-ufs-write-booster.patch of Songyt1110 (PR #166, commit 088f656), on top of our reset.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -379,9 +379,15 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
+         return true;
+     }
+ 
+-    if (u[0] == 0x16u) { /* QUERY READ ATTRIBUTE bCurrentPowerMode (0x02) only */
+-        return dir == 0u && u[1] == 0u && u[2] == 0u && u[3] == (uint8_t)slot &&
+-               u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u;
++    if (u[0] == 0x16u) { /* QUERY: read bCurrentPowerMode (0x02) and the write booster's state; its three flags may be set and cleared */
++        const bool wbFlag = u[13] >= 0x0eu && u[13] <= 0x10u;
++        const bool wbAttr = u[13] >= 0x1cu && u[13] <= 0x1fu;
++        if (dir != 0u || u[1] != 0u || u[2] != 0u || u[3] != (uint8_t)slot || u[14] != 0u || u[15] != 0u) {
++            return false;
++        }
++        return (u[5] == 0x01u && u[12] == 0x03u && (u[13] == 0x02u || wbAttr)) ||
++               (u[5] == 0x01u && u[12] == 0x05u && wbFlag) ||
++               (u[5] == 0x81u && (u[12] == 0x06u || u[12] == 0x07u) && wbFlag);
+     }
+ 
+     if (u[0] != 0x01u || u[3] != (uint8_t)slot) {
+@@ -428,10 +434,11 @@ static inline bool opd_ufs_reset_permitted(const uint8_t u[32], uint32_t dw0) {
+             if (u[i] != 0u) return false;
+         }
+         return true;
+-    case 0x16u: /* QUERY: SET FLAG and READ FLAG fDeviceInit, READ ATTRIBUTE bCurrentPowerMode */
++    case 0x16u: /* QUERY: SET FLAG and READ FLAG fDeviceInit, READ ATTRIBUTE bCurrentPowerMode, SET FLAG of the write booster */
+         return u[2] == 0u && ((u[5] == 0x81u && u[12] == 0x06u && u[13] == 0x01u) ||
+                               (u[5] == 0x01u && u[12] == 0x05u && u[13] == 0x01u) ||
+-                              (u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u));
++                              (u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u) ||
++                              (u[5] == 0x81u && u[12] == 0x06u && u[13] >= 0x0eu && u[13] <= 0x10u));
+     case 0x01u: /* TEST UNIT READY on LUN 0..5, START STOP UNIT (Active) on the device W-LUN */
+         if (opd_ufs_be32(u + 12) != 0u) return false;
+         if (u[2] == OPD_UFS_WLUN_DEVICE) return u[16] == 0x1bu && (u[17] & 1u) == 0u && u[20] == 0x10u;
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -16,6 +16,7 @@
+  *   - Boot-arg guardrails: ufs-qd=1..32 (default 16), ufs-irq=0|1 (default 1).
+  *   - ufs-read-pipe=1..4, ufs-write-pipe=1..4 (default 4): commands that one large request may have in flight.
+  *   - ufs-reset=0|1 (default 0): a controller that stops answering is reset and the commands it lost are sent again.
++ *   - opd-ufs-wb=0|1 (default 1): the flash's fast write buffer (WriteBooster) is switched on when the disk is ready.
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+@@ -64,6 +65,8 @@ int sm8845_ufs_inject_reset(bool timeout);
+ int sm8845_ufs_read_runs(const OpdUfsRun *runs, uint32_t count);
+ int sm8845_ufs_write_runs(const OpdUfsRun *runs, uint32_t count, int fua);
+ uint32_t sm8845_ufs_write_pipe(void);
++int sm8845_ufs_write_booster_set(int on);
++int sm8845_ufs_write_booster_get(void);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -920,6 +923,30 @@ reset_link(void)
+ 	return NULL;
+ }
+ 
++/*
++ * WriteBooster (UFS 3.1 and later): writes land in a buffer of single-level cells and move on while the link rests. Three flags of the
++ * device: enable, flush the buffer, flush it during hibernate; Android sets them at every start. The buffer is flash, so what a write or
++ * SYNCHRONIZE CACHE promises does not change. A reset of the device clears them; the reset sets them again on its own slot.
++ * g_wb: 1 on, 0 off, -1 the device refused to switch it on.
++ */
++static const uint8_t g_wb_flags[3] = { 0x0e, 0x0f, 0x10 };
++static int g_wb;
++static int wb_switch(int on);
++
++static __attribute__((noinline)) void
++wb_after_reset(void)
++{
++	uint32_t v = 0u;
++	if (__atomic_load_n(&g_wb, __ATOMIC_ACQUIRE) != 1) {
++		return;
++	}
++	for (uint32_t i = 0u; i < 3u; ++i) {
++		if (!reset_query(6u, g_wb_flags[i], &v)) {
++			ufs_log("reset: write booster flag %#x refused\n", g_wb_flags[i]);
++		}
++	}
++}
++
+ /* NULL: the device answers and every LUN in use is ready. */
+ static __attribute__((noinline)) const char *
+ reset_device(bool *device_reset)
+@@ -983,6 +1010,7 @@ reset_device(bool *device_reset)
+ 			return "LUN not ready";
+ 		}
+ 	}
++	wb_after_reset();
+ 	return NULL;
+ }
+ 
+@@ -2072,6 +2100,11 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		    ms, g_qd, (lun0_blocks * BLOCK_SIZE) >> 20);
+ 		sm8845_usbcon_printf("[boot-ms] ufs_ready t=%llu qd=%u lun0_mib=%llu\r\n",
+ 		    ms, g_qd, (lun0_blocks * BLOCK_SIZE) >> 20);
++		uint32_t booster = 1u;
++		(void)PE_parse_boot_argn("opd-ufs-wb", &booster, sizeof(booster));
++		if (booster != 0u) {
++			(void)wb_switch(1);
++		}
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
+ 	thread_terminate(current_thread());
+@@ -2668,6 +2701,73 @@ ah8_disarm(uint32_t ms)
+ 	return -60;
+ }
+ 
++/* op: 3 reads an attribute, 5 reads a flag, 6 sets one, 7 clears one; *value gets the answer. Under ufs_mtx. */
++static __attribute__((noinline)) const char *
++wb_query(uint8_t op, uint8_t idn, uint32_t *value)
++{
++	struct ufs_cmd c;
++	uint8_t resp[64];
++
++	bzero(resp, sizeof(resp));
++	make_query_read_attr(&c, idn);
++	c.upiu[5] = op >= 6u ? 0x81 : 0x01;
++	c.upiu[12] = op;
++	const char *err = run_cmd_slot(&c, NULL, NULL, resp, 1000000ULL);
++	if (value != NULL) {
++		*value = err == NULL ? be32(resp + 20) : 0xffffffffu;
++	}
++	return err;
++}
++
++/* Switches the write buffer on or off; 0 when the device took the enable flag. */
++static __attribute__((noinline)) int
++wb_switch(int on)
++{
++	uint32_t v[3] = { 0u, 0u, 0u }, avail = 0u, size = 0u, worn = 0u;
++	int rc = 0;
++
++	for (uint32_t i = 0u; i < 3u; ++i) {
++		const char *err = wb_query(on ? 6u : 7u, g_wb_flags[i], NULL);
++		if (err != NULL) {
++			ufs_log("write booster: flag %#x: %s\n", g_wb_flags[i], err);
++			if (i == 0u) {
++				rc = -5;
++			}
++		}
++	}
++	for (uint32_t i = 0u; i < 3u; ++i) {
++		(void)wb_query(5u, g_wb_flags[i], &v[i]);
++	}
++	(void)wb_query(3u, 0x1d, &avail);
++	(void)wb_query(3u, 0x1f, &size);
++	(void)wb_query(3u, 0x1e, &worn);
++	if (rc == 0 && (v[0] & 1u) != (on ? 1u : 0u)) {
++		rc = -5;
++	}
++	__atomic_store_n(&g_wb, rc != 0 ? (on ? -1 : 1) : on, __ATOMIC_RELEASE);
++	ufs_log("write booster: on=%u flush=%u flush asleep=%u free=%u0%% size=%u units worn=%u\n", v[0], v[1], v[2], avail, size, worn);
++	return rc;
++}
++
++/* kern.opd2515.ufs_wb: 1 on, 0 off. */
++int
++sm8845_ufs_write_booster_set(int on)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead) {
++		return -19;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	const int rc = wb_switch(on != 0);
++	lck_mtx_unlock(&ufs_mtx);
++	return rc;
++}
++
++int
++sm8845_ufs_write_booster_get(void)
++{
++	return __atomic_load_n(&g_wb, __ATOMIC_ACQUIRE);
++}
++
+ /* 0 turns it off, else the idle time in ms (5..1023). Not while it is held. */
+ int
+ sm8845_ufs_auto_hibern8_set(uint32_t ms)

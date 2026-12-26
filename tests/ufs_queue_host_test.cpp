@@ -551,6 +551,25 @@ void testWriteLatch() {
     assert(!w.note(false, Opd2515StoreFault::kWrite, 7, 64) && strcmp(w.entry(false), "write") == 0);
 }
 
+// Write booster, Linux include/ufs/ufs.h: flags 0x0e enable, 0x0f flush, 0x10 flush during hibernate; attributes 0x1c..0x1f describe the buffer.
+// Query opcodes there: 3 read attribute, 4 write attribute, 5 read flag, 6 set, 7 clear, 8 toggle; function 0x01 reads, 0x81 writes.
+void testWriteBoosterQueries() {
+    const OpdUfsPolicy pol = {};
+    const uint32_t dw0 = opd_ufs_utrd_dw0(false, false);
+    for (uint32_t fn = 0; fn < 256u; ++fn) for (uint32_t op = 0; op < 16u; ++op) for (uint32_t idn = 0; idn < 256u; ++idn) {
+        uint8_t u[32] = {};
+        u[0] = 0x16; u[3] = 3; u[5] = static_cast<uint8_t>(fn); u[12] = static_cast<uint8_t>(op); u[13] = static_cast<uint8_t>(idn);
+        const bool flag = idn == 0x0eu || idn == 0x0fu || idn == 0x10u;
+        const bool want = (fn == 0x01u && op == 3u && (idn == 0x02u || (idn >= 0x1cu && idn <= 0x1fu))) || (fn == 0x01u && op == 5u && flag) ||
+                          (fn == 0x81u && (op == 6u || op == 7u) && flag);
+        assert(opd_ufs_permitted(u, dw0, 3u, &pol) == want);
+        u[14] = 1;                                                              // another index of the same flag
+        assert(!opd_ufs_permitted(u, dw0, 3u, &pol));
+        u[14] = 0; u[3] = 4;                                                    // another slot
+        assert(!opd_ufs_permitted(u, dw0, 3u, &pol));
+    }
+}
+
 void testResetWhitelist() {
     const uint32_t dw0 = opd_ufs_utrd_dw0(false, false);
     uint8_t u[32] = {};
@@ -565,6 +584,9 @@ void testResetWhitelist() {
     };
     assert(query(0x81, 0x06, 1) && query(0x01, 0x05, 1) && query(0x01, 0x03, 2));
     assert(!query(0x81, 0x04, 1) && !query(0x81, 0x06, 3) && !query(0x81, 0x08, 1) && !query(0x01, 0x05, 6) && !query(0x01, 0x01, 0));
+    // The reset sets the write booster's flags again, and does nothing else with them.
+    assert(query(0x81, 0x06, 0x0e) && query(0x81, 0x06, 0x0f) && query(0x81, 0x06, 0x10));
+    assert(!query(0x81, 0x06, 0x0d) && !query(0x81, 0x06, 0x11) && !query(0x81, 0x07, 0x0e) && !query(0x01, 0x05, 0x0e));
 
     for (unsigned op = 0; op < 256; ++op) {
         for (unsigned lun = 0; lun < 256; ++lun) {
@@ -723,11 +745,12 @@ int main() {
     testSlotOutOfServiceEndsTheWait();
     testStatisticsAndLogLimit();
     testWriteLatch();
+    testWriteBoosterQueries();
     testResetWhitelist();
     testResetTakesTheCommandsAway();
     testResendAfterReset();
     testPieces();
     testPipeEndsWithNothingInFlight();
-    std::printf("PASS: ufs_queue_host_test (17/17 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost cached writes, stalls, failure records, lost slots, statistics, write latch, controller reset, several commands per request + ASan/UBSan)\n");
+    std::printf("PASS: ufs_queue_host_test (18/18 suites: write booster queries, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback, BUSY retry, test answers, lost cached writes, stalls, failure records, lost slots, statistics, write latch, controller reset, several commands per request + ASan/UBSan)\n");
     return 0;
 }

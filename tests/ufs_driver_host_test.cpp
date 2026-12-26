@@ -46,6 +46,8 @@ int sm8845_ufs_inject_busy(uint32_t count);
 int sm8845_ufs_inject_reset(bool timeout);
 int sm8845_ufs_spin_set(uint32_t us);
 uint32_t sm8845_ufs_spin_get(void);
+int sm8845_ufs_write_booster_set(int on);
+int sm8845_ufs_write_booster_get(void);
 int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
 int sm8845_ufs_read_blocks_lun(uint32_t lun, uint64_t lba, uint32_t count, void *dst);
@@ -149,6 +151,8 @@ struct Sim {
     std::map<uint64_t, Block> lun4;
     uint8_t ua[6] = {};
     bool initFlag = false;
+    uint8_t wbFlag[3] = {};  // write booster: enable, flush, flush during hibernate (flags 0x0e..0x10); a device reset clears them
+    bool wbRefused = false;
     std::vector<Cmd> kept; // writes that the device still holds after a reset
     // counters
     unsigned hceOff = 0, linkStarts = 0, writes = 0, reads = 0, syncs = 0, bellsClosed = 0;
@@ -279,6 +283,7 @@ void deviceReset() {
     } else {
         if (g.dropsCache) g.cache.clear();
         for (uint8_t &u : g.ua) u = 0x29;
+        for (uint8_t &f : g.wbFlag) f = 0;
     }
     g.hung.clear();
 }
@@ -296,10 +301,19 @@ void bell(uint32_t slot) {
     }
     if (u[0] == 0x00 && g.paused) return g.heldNops.push_back(slot);
     if (u[0] == 0x00) return answer(slot, 0, 0x20, 0);
+    if (u[0] == 0x16 && u[13] >= 0x0e && u[13] <= 0x10) {
+        uint8_t *r = ucd(slot) + OPD_UFS_UCD_RESP_OFF;
+        uint8_t &f = g.wbFlag[u[13] - 0x0e];
+        r[6] = g.wbRefused && (u[12] == 0x06 || u[12] == 0x07) ? 0xff : 0x00;   // query response: general failure
+        if (r[6] != 0) return answer(slot, 0, 0x36, 0);
+        if (u[12] == 0x06 || u[12] == 0x07) f = u[12] == 0x06;
+        r[23] = f;
+        return answer(slot, 0, 0x36, 0);
+    }
     if (u[0] == 0x16) {
         uint8_t *r = ucd(slot) + OPD_UFS_UCD_RESP_OFF;
         if (u[12] == 0x06) g.initFlag = true;
-        r[23] = u[12] == 0x03 ? 0x11 : (g.initFlag ? 1 : 0);
+        r[23] = u[12] == 0x03 ? (u[13] == 0x02 ? 0x11 : 0x05) : (g.initFlag ? 1 : 0);
         if (u[12] == 0x05 && g.initSticks > 0) --g.initSticks;
         else if (u[12] == 0x05) g.initFlag = false;
         return answer(slot, 0, 0x36, 0);
@@ -1091,6 +1105,56 @@ void spinEndsWithAReset() {
     assert(stats().resets == 1 && stats().failures == 0 && stats().cache_lost == 0 && put(0, 2, true) && onFlash(0) == 2);
 }
 
+bool waitFor(const std::function<bool()> &f) {
+    for (int i = 0; i < 20000; ++i) {
+        if (f()) return true;
+        usleep(100);
+    }
+    return f();
+}
+
+// The write booster is on once the disk is ready, comes back after a controller reset that reset the device, and can be switched.
+void writeBooster() {
+    start({{"ufs-reset", 1}});
+    assert(waitFor([] { return sm8845_ufs_write_booster_get() == 1; }));
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        assert(g.wbFlag[0] == 1 && g.wbFlag[1] == 1 && g.wbFlag[2] == 1);
+    }
+    assert(sm8845_ufs_inject_reset(false) == 0 && stats().resets == 1);
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        assert(g.wbFlag[0] == 1 && g.wbFlag[1] == 1 && g.wbFlag[2] == 1);
+    }
+    assert(put(0, 1, true) && get(0) == 1);
+    assert(sm8845_ufs_write_booster_set(0) == 0 && sm8845_ufs_write_booster_get() == 0);
+    assert(sm8845_ufs_inject_reset(false) == 0);
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        assert(g.wbFlag[0] == 0 && g.wbFlag[1] == 0 && g.wbFlag[2] == 0);   // off stays off
+        g.wbRefused = true;
+    }
+    assert(sm8845_ufs_write_booster_set(1) != 0 && sm8845_ufs_write_booster_get() == -1);
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        g.wbRefused = false;
+    }
+    assert(sm8845_ufs_write_booster_set(1) == 0 && sm8845_ufs_write_booster_get() == 1);
+    // A refusal during a reset is written down, and the reset still succeeds.
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        g.wbRefused = true;
+    }
+    assert(sm8845_ufs_inject_reset(false) == 0 && logged("write booster flag 0xe refused") && put(1, 2, true) && get(1) == 2);
+}
+
+void writeBoosterLeftAlone() {
+    start({{"opd-ufs-wb", 0}});
+    usleep(200000);
+    std::lock_guard<std::mutex> l(g.m);
+    assert(sm8845_ufs_write_booster_get() == 0 && g.wbFlag[0] == 0);
+}
+
 struct Scenario { const char *name; void (*fn)(); };
 const Scenario kScenarios[] = {
     {"defaults", defaultsNeverReset},
@@ -1121,6 +1185,8 @@ const Scenario kScenarios[] = {
     {"spin sees the answer", spinSeesTheAnswer},
     {"spin ends and sleeps", spinEndsAndSleeps},
     {"spin ends with a reset", spinEndsWithAReset},
+    {"write booster", writeBooster},
+    {"write booster left alone", writeBoosterLeftAlone},
 };
 
 } // namespace

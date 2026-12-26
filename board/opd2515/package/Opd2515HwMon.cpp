@@ -193,6 +193,8 @@ int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
 int      sm8845_ufs_auto_hibern8_set(uint32_t ms);
 uint32_t sm8845_ufs_auto_hibern8_get(void);
+int      sm8845_ufs_write_booster_set(int on);
+int      sm8845_ufs_write_booster_get(void);
 int      sm8845_ufs_spin_set(uint32_t us);
 uint32_t sm8845_ufs_spin_get(void);
 void     opd2515_esp_notify_rw_changed(void);
@@ -244,6 +246,7 @@ static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidChargeGap = {};
 static struct sysctl_oid       gOidWatchdog = {};
+static struct sysctl_oid       gOidUfsWb = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidMacDisplay = {};
@@ -908,6 +911,16 @@ static int sysctlWatchdog(struct sysctl_oid *, void *, int, struct sysctl_req *r
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val != 0 && val != 1) return EINVAL;
         if (opd2515_lpm_watchdog(val) < 0) return EIO; // the memory dump could not be switched off
+    }
+    return err;
+}
+
+static int sysctlUfsWb(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = sm8845_ufs_write_booster_get();
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        if (sm8845_ufs_write_booster_set(val) != 0) return EIO;
     }
     return err;
 }
@@ -1656,6 +1669,7 @@ static void registerSysctls() {
     regChild(&gOidPenHold,     "pen_hold",     kRwIntRoot, sysctlPenHold,    "I", "Short gaps in the pen signal do not end a line, lifts are 12-25 ms later (0/1)");
     regChild(&gOidPenStatus,   "pen_status",   kRoString, sysctlPenStatus,   "A", "Pen lines that ended or were bridged, by reason");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");
+    regChild(&gOidUfsWb, "ufs_wb", kRwIntRoot, sysctlUfsWb, "I", "The flash's fast write buffer (WriteBooster): 1 on, 0 off, -1 refused by the device");
     regChild(&gOidUfsSpin, "ufs_spin_us", kRwIntRoot, sysctlUfsSpin, "I", "Storage requests of up to 32 KB wait awake for this many us before they sleep (0=off, 1..200; writes at most 30)");
     regChild(&gOidRootRead, "root_read", kRwIntRoot, sysctlRootRead, "I", "System volume: 0=pieces of 256 KB, 1=up to 1 MB (needs boot argument root-read), 2=and large requests on threads of their own");
     regChild(&gOidRootReadStatus, "root_read_status", kRoString, sysctlRootReadStatus, "A", "System volume reads: setting, requests, and blocks that failed the check");

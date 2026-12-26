@@ -379,9 +379,15 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
         return true;
     }
 
-    if (u[0] == 0x16u) { /* QUERY READ ATTRIBUTE bCurrentPowerMode (0x02) only */
-        return dir == 0u && u[1] == 0u && u[2] == 0u && u[3] == (uint8_t)slot &&
-               u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u;
+    if (u[0] == 0x16u) { /* QUERY: read bCurrentPowerMode (0x02) and the write booster's state; its three flags may be set and cleared */
+        const bool wbFlag = u[13] >= 0x0eu && u[13] <= 0x10u;
+        const bool wbAttr = u[13] >= 0x1cu && u[13] <= 0x1fu;
+        if (dir != 0u || u[1] != 0u || u[2] != 0u || u[3] != (uint8_t)slot || u[14] != 0u || u[15] != 0u) {
+            return false;
+        }
+        return (u[5] == 0x01u && u[12] == 0x03u && (u[13] == 0x02u || wbAttr)) ||
+               (u[5] == 0x01u && u[12] == 0x05u && wbFlag) ||
+               (u[5] == 0x81u && (u[12] == 0x06u || u[12] == 0x07u) && wbFlag);
     }
 
     if (u[0] != 0x01u || u[3] != (uint8_t)slot) {
@@ -428,10 +434,11 @@ static inline bool opd_ufs_reset_permitted(const uint8_t u[32], uint32_t dw0) {
             if (u[i] != 0u) return false;
         }
         return true;
-    case 0x16u: /* QUERY: SET FLAG and READ FLAG fDeviceInit, READ ATTRIBUTE bCurrentPowerMode */
+    case 0x16u: /* QUERY: SET FLAG and READ FLAG fDeviceInit, READ ATTRIBUTE bCurrentPowerMode, SET FLAG of the write booster */
         return u[2] == 0u && ((u[5] == 0x81u && u[12] == 0x06u && u[13] == 0x01u) ||
                               (u[5] == 0x01u && u[12] == 0x05u && u[13] == 0x01u) ||
-                              (u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u));
+                              (u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u) ||
+                              (u[5] == 0x81u && u[12] == 0x06u && u[13] >= 0x0eu && u[13] <= 0x10u));
     case 0x01u: /* TEST UNIT READY on LUN 0..5, START STOP UNIT (Active) on the device W-LUN */
         if (opd_ufs_be32(u + 12) != 0u) return false;
         if (u[2] == OPD_UFS_WLUN_DEVICE) return u[16] == 0x1bu && (u[17] & 1u) == 0u && u[20] == 0x10u;
