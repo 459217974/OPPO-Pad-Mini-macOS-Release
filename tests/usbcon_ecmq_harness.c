@@ -79,6 +79,8 @@ static struct {
 static bool sim_no_csp;          /* a core that ends an OUT transfer at every short packet */
 static uint32_t events[8192], nev;
 static uint32_t trb_errors, cut_frames;
+static uint32_t end_window;      /* OUT frames the host completes while an End Transfer runs */
+static void sim_end_window(void);
 
 static bool
 cmd(uint32_t phys, uint32_t command, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *result)
@@ -96,6 +98,9 @@ cmd(uint32_t phys, uint32_t command, uint32_t p0, uint32_t p1, uint32_t p2, uint
 			*result = (phys + 1u) << 16;
 		}
 	} else if ((command & 0xfu) == C_END) {
+		if (phys == P_ECM_OUT) {
+			sim_end_window();
+		}
 		sim[phys].active = false;
 	}
 	return true;
@@ -310,6 +315,22 @@ traffic_round(struct traffic *tr)
 	}
 }
 
+static struct traffic *end_tr;
+
+/* With end_window set, the host goes on sending into the OUT transfer until End Transfer has taken effect. */
+static void
+sim_end_window(void)
+{
+	uint8_t b[ECM_FRAME_CAP];
+	for (uint32_t k = 0; end_tr != NULL && k < end_window && end_tr->rx_next < end_tr->total; k++) {
+		frame_fill(end_tr->rx_next, b);
+		if (!host_out_frame(b, frame_len(end_tr->rx_next))) {
+			break;
+		}
+		end_tr->rx_next++;
+	}
+}
+
 static bool
 traffic_done(const struct traffic *tr)
 {
@@ -342,6 +363,8 @@ reset_all(void)
 	ecm_tx_ok = ecm_tx_drop = ecm_tx_bytes = ecm_rx_ok = ecm_rx_drop = ecm_rx_bytes = 0;
 	sim_no_csp = false;
 	nev = trb_errors = cut_frames = 0;
+	end_tr = NULL;
+	end_window = 0;
 	clock_us = 1000000u;
 }
 
@@ -507,6 +530,32 @@ main(void)
 	u.ecm_enabled = 0;
 	ecmq.va = q_area;
 	CHECK(sm8845_usbnet_set_depth(2) == ENODEV);
+
+	/* 11. Frames the host completes while End Transfer runs reach en1: a list ended at a switch, a list ended after a
+	 * late XferComplete, the single TRB ended at a switch to the queue. */
+	for (int c = 0; c < 3; c++) {
+		reset_all();
+		struct traffic tr = { .total = 400, .host_reads = true };
+		CHECK(sm8845_usbnet_set_depth(c == 2 ? 1u : 32u) == 0);
+		for (int i = 0; i < 3; i++) {
+			traffic_round(&tr);
+		}
+		CHECK(u.ep[P_ECM_OUT].busy && (ecmq.out_q != 0) == (c != 2));
+		end_tr = &tr;
+		end_window = c == 2 ? 1u : 5u;
+		uint32_t sent = tr.rx_next;
+		if (c == 1) {
+			events[nev++] = P_ECM_OUT;
+		} else {
+			CHECK(sm8845_usbnet_set_depth(c == 0 ? 1u : 32u) == 0);
+		}
+		round_once();
+		CHECK(tr.rx_next == sent + end_window);
+		end_tr = NULL;
+		uint32_t rounds = run_traffic(&tr, 5000);
+		CHECK(traffic_done(&tr) && tr.bad == 0 && rounds < 1000u);
+		CHECK(ecm_rx_drop == 0 && u.cmd_errors == 0 && trb_errors == 0 && cut_frames == 0);
+	}
 
 	return failed;
 }

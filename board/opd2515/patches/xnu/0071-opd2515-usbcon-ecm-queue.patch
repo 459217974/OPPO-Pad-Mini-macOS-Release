@@ -11,7 +11,8 @@ TRB without CHN and a frame of a multiple of 512 B a 0-byte TRB after it, so eac
 short packet or a ZLP. The last TRB has LST and IOC. OUT TRBs carry CSP, and every round takes the
 TRBs the core has retired, before the list ends. OUT buffers are posted only for free places of
 the receive ring, so a slow reader makes the host wait instead of losing frames. Three lists in a
-row that time out or end early set the depth back to 1.
+row that time out or end early set the depth back to 1. An OUT transfer ended at a switch or after
+an early end still gives up the frames the core retired while End Transfer ran.
 
 The default is 1: the endpoints work as before, from the same TRBs and buffers, and the send ring
 uses 32 places. The rings have 128 places; the receive ring uses all of them at every depth.
@@ -96,7 +97,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  static uint32_t poll_events(void);
  static uint32_t pump(void);
  
-@@ -1265,6 +1312,265 @@ run_monitor_cmd(void)
+@@ -1265,6 +1312,279 @@ run_monitor_cmd(void)
  	}
  }
  
@@ -301,6 +302,8 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 +		xfer_end(phys);
 +		if (in) {
 +			ecm_tx_drop += ecmq.in_frames;
++		} else {
++			(void)ecmq_out_take(); /* frames the core took in while End Transfer ran */
 +		}
 +		uint8_t *row = in ? &ecmq.in_row : &ecmq.out_row;
 +		if (++*row >= ECMQ_ROW_LIMIT) {
@@ -317,10 +320,16 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 +	}
 +}
 +
-+/* An OUT transfer waits for the host as long as nothing comes: one posted the other way is ended at a switch. */
++/*
++ * An OUT transfer waits for the host as long as nothing comes: one posted the other way is ended at a switch.
++ * The host can still complete frames while End Transfer runs (cmd() waits 2 ms for it); with ForceRM the core does
++ * not write back the TRB it is filling, so the TRBs retired by then hold whole frames and are taken after the end.
++ */
 +static void
 +ecmq_switch(uint32_t depth)
 +{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(P_ECM_OUT));
++
 +	if (!u.ep[P_ECM_OUT].busy || (ecmq.out_q != 0) == (depth > 1u)) {
 +		return;
 +	}
@@ -330,15 +339,21 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
 +			u.ep[P_ECM_OUT].busy = 0; /* the list is through, its XferComplete comes late */
 +			return;
 +		}
-+	} else {
-+		volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(P_ECM_OUT));
-+		dma_sync(TRB_OFF(P_ECM_OUT), 32);
-+		if (!(t[3] & TRB_HWO)) {
-+			bulk_complete(P_ECM_OUT);
-+			return;
-+		}
++		xfer_end(P_ECM_OUT);
++		(void)ecmq_out_take();
++		return;
++	}
++	dma_sync(TRB_OFF(P_ECM_OUT), 32);
++	if (!(t[3] & TRB_HWO)) {
++		bulk_complete(P_ECM_OUT);
++		return;
 +	}
 +	xfer_end(P_ECM_OUT);
++	dma_sync(TRB_OFF(P_ECM_OUT), 32);
++	if (!(t[3] & TRB_HWO)) {
++		u.ep[P_ECM_OUT].busy = 1;
++		bulk_complete(P_ECM_OUT);
++	}
 +}
 +
 +/* The bulk endpoints of the network with the queue on; returns the bytes moved in both directions. */
@@ -362,7 +377,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  static uint32_t
  pump(void)
  {
-@@ -1297,20 +1603,35 @@ pump(void)
+@@ -1297,20 +1617,35 @@ pump(void)
  				}
  			}
  		}
@@ -401,7 +416,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  					memcpy(u.dma + ECM_IN_OFF, sl->data, flen);
  					if (xfer_start(P_ECM_IN, ECM_IN_OFF, flen, T_NORMAL, (flen % mps) == 0)) {
  						ecm_tx_ok++;
-@@ -1343,6 +1664,10 @@ bulk_complete(uint32_t phys)
+@@ -1343,6 +1678,10 @@ bulk_complete(uint32_t phys)
  	volatile uint32_t *t = (volatile uint32_t *)(void *)(u.dma + TRB_OFF(phys));
  	uint32_t got;
  
@@ -412,7 +427,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  	dma_sync(TRB_OFF(phys), 32);
  	uint32_t last_ctl = u.ep[phys].zlp ? t[7] : t[3];
  	if (!u.ep[phys].busy || (last_ctl & TRB_HWO)) {
-@@ -2322,6 +2647,16 @@ sm8845_usbcon_init(void)
+@@ -2322,6 +2661,16 @@ sm8845_usbcon_init(void)
  				ecm_rx_ring = (struct ecm_slot *)rxr;
  				u.ecm_enabled = 1;
  			}
@@ -429,7 +444,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  		}
  	}
  	u.line_coding[1] = 0xc2; /* 115200 8N1 */
-@@ -2381,7 +2716,7 @@ sm8845_usbnet_tx(const void *buf, uint32_t len)
+@@ -2381,7 +2730,7 @@ sm8845_usbnet_tx(const void *buf, uint32_t len)
  	}
  	uint32_t head = os_atomic_load(&ecm_tx_head, relaxed);
  	uint32_t tail = os_atomic_load(&ecm_tx_tail, acquire);
@@ -438,7 +453,7 @@ diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
  		ecm_tx_drop++;
  		return 0;
  	}
-@@ -2434,6 +2769,50 @@ sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
+@@ -2434,6 +2783,50 @@ sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
  	if (rx_bytes) *rx_bytes = ecm_rx_bytes;
  }
  
