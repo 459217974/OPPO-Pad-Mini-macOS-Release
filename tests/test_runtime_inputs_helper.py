@@ -221,6 +221,23 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertFalse(changed)
             self.assertRegex(problems[0], "not a property list")
 
+            # A screen saver line of another form is reported; the other changes are made.
+            other_saver = self.AUTOLOGIN_SH.replace(b"idleTime -int 0", b"idleTime 0")
+            make_synthetic_addon(addon, [(base + "install.sh", 0o700, other_saver)])
+            changed, problems = self.mod.patch_autologin(addon, out)
+            self.assertTrue(changed)
+            self.assertEqual(len(problems), 1)
+            self.assertRegex(problems[0], "screen saver in an unknown way")
+
+            # An addon patched at b29e035f: its block after the account check moves before it, and the screen saver
+            # line goes.
+            b29 = self.AUTOLOGIN_SH.replace(lines[3], self.mod.SLEEP_DEFAULTS_AFTER_ACCOUNT).replace(
+                lines[6], self.mod.KCPASSWORD_FILL_IN)
+            make_synthetic_addon(addon, [(base + "install.sh", 0o700, b29)])
+            self.assertEqual(self.mod.patch_autologin(addon, out), (True, []))
+            make_synthetic_addon(root / "want.bin", [(base + "install.sh", 0o700, script)])
+            self.assertEqual(out.read_bytes(), (root / "want.bin").read_bytes())
+
     def test_gpu_build_names_the_tools_that_the_build_account_lacks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.object(shutil, "which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "rustup.*rust-src"):

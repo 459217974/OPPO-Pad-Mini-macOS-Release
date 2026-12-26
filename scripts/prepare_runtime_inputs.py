@@ -312,6 +312,8 @@ def validate_gpu_addon(path: Path) -> dict:
 #     only where display sleep is still never for every power source; after that the times of System Settings stand. This
 #     runs before the account check, so it does not depend on the account name.
 #   - install.sh sets the screen saver of that account to never at every boot. That line is removed.
+#   - Addons patched at commit b29e035f carry a once-only block in place of the never line, after the account check
+#     (SLEEP_DEFAULTS_AFTER_ACCOUNT). That block is replaced by the one before the account check.
 #   - org.unixnu.desktop-awake runs `caffeinate -d -i -s` for as long as the system is up, which holds off display and
 #     system sleep. Its job is written disabled; the plist stays, so an addon without this change enables it again.
 # Each change is made where its part of the addon has the expected form and reported where it does not; the other
@@ -336,6 +338,16 @@ SLEEP_DEFAULTS_ONCE = (
     b"    fi\n"
     b"fi\n"
 )
+# The block that patch_autologin of commit b29e035f puts in place of SLEEP_NEVER, after the account check.
+SLEEP_DEFAULTS_AFTER_ACCOUNT = (
+    b'if [ ! -e "$base/sleep-defaults" ]; then\n'
+    b"    if ! /usr/bin/pmset -g custom | /usr/bin/awk '$1 == \"displaysleep\" && $2 != 0 { set = 1 } END { exit !set }'; then\n"
+    b"        /usr/bin/pmset -b displaysleep 2 sleep 1 && /usr/bin/pmset -c displaysleep 10 sleep 1 ||\n"
+    b"            /usr/bin/logger -t UniXNUAutoLogin 'pmset failed'\n"
+    b"    fi\n"
+    b'    /usr/bin/touch "$base/sleep-defaults" || :\n'
+    b"fi\n"
+)
 
 
 def _autologin_installer(script: bytes) -> tuple[bytes, list[str]]:
@@ -347,13 +359,14 @@ def _autologin_installer(script: bytes) -> tuple[bytes, list[str]]:
             problems.append("AutoLogin/install.sh handles /etc/kcpassword in an unknown way; "
                             "it may replace a login password changed on the tablet")
     if SLEEP_DEFAULTS_ONCE not in script:
-        if script.count(SLEEP_NEVER) == 1 and script.count(AUTOLOGIN_BASE) == 1:
-            script = script.replace(SLEEP_NEVER, b"").replace(AUTOLOGIN_BASE, AUTOLOGIN_BASE + SLEEP_DEFAULTS_ONCE)
+        never = script.count(SLEEP_NEVER) + script.count(SLEEP_DEFAULTS_AFTER_ACCOUNT)
+        if never == 1 and script.count(AUTOLOGIN_BASE) == 1:
+            script = (script.replace(SLEEP_NEVER, b"").replace(SLEEP_DEFAULTS_AFTER_ACCOUNT, b"")
+                      .replace(AUTOLOGIN_BASE, AUTOLOGIN_BASE + SLEEP_DEFAULTS_ONCE))
         else:
             problems.append("AutoLogin/install.sh sets the sleep times in an unknown way; it may set them to never at boot")
-    if script.count(SCREENSAVER_NEVER) <= 1:
-        script = script.replace(SCREENSAVER_NEVER, b"")
-    else:
+    script = script.replace(SCREENSAVER_NEVER, b"")
+    if b"idleTime" in script:
         problems.append("AutoLogin/install.sh sets the screen saver in an unknown way; it may set it to never at boot")
     return script, problems
 

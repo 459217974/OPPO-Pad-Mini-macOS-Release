@@ -2347,11 +2347,12 @@ static void idleAskedOff(thread_call_param_t, thread_call_param_t) {
     idleRelight(nullptr, nullptr); // macOS may have turned its display on while the panel went off
 }
 
-// The blank on the way into sleep; the sleep code decides when the panel goes on.
+// The blank on the way into sleep; the sleep code decides when the panel goes on. No lock request: macOS locks as set in
+// System Settings, and the lock keys would count as user activity and cancel the sleep.
 static void idleScreenOff(thread_call_param_t, thread_call_param_t) {
     if (__atomic_load_n(&gIdle.mode, __ATOMIC_ACQUIRE) == opd2515_lpm::kIdleAwake) return;
     gIdle.offs++;
-    opd2515_buttons_set_screen_off(1, "sleep");
+    opd2515_buttons_system_sleep();
 }
 
 static bool idleCall(thread_call_t &call, thread_call_func_t func) {
@@ -2433,12 +2434,13 @@ static opd2515_lpm::BlankAction idleBlankAction(uint64_t blankAt, uint64_t now) 
     return d.action;
 }
 
-// One blank waits at a time; the decision about it covers the blanks that follow within the wait.
+// One blank waits at a time; the decision about it covers the blanks that follow within the wait. The next look comes
+// kBlankOffWaitMs from now, which is kBlankOffWaitMs after the blank when the display's work loop calls this.
 static void idleBlankWait(uint64_t blankAt) {
     uint64_t none = 0u, wait = 0u;
     if (!__atomic_compare_exchange_n(&gIdle.blankAt, &none, blankAt, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
     nanoseconds_to_absolutetime(opd2515_lpm::kBlankOffWaitMs * 1000000ULL, &wait);
-    (void)thread_call_enter_delayed(gIdle.blank, blankAt + wait);
+    (void)thread_call_enter_delayed(gIdle.blank, mach_absolute_time() + wait);
 }
 
 static void idleBlankDecide(thread_call_param_t, thread_call_param_t) {

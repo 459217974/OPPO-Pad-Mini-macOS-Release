@@ -124,6 +124,16 @@ class KernelDefaults(unittest.TestCase):
         self.assertIn("return noGraphics && sinceOnMs >= kSleepOffOnMs;", turns)
         thermal = source("Opd2515ThermalPower.cpp")
         self.assertNotIn('opd2515_buttons_set_screen_off(1, "idle")', thermal)
+        # The Sleep command's blank sends no lock keys: macOS locks as set in System Settings, and the keys would count
+        # as user activity and cancel the sleep.
+        off = thermal[thermal.index("static void idleScreenOff("):]
+        off = off[:off.index("\n}\n")]
+        self.assertIn("opd2515_buttons_system_sleep();", off)
+        self.assertNotIn("opd2515_buttons_set_screen_off", off)
+        # A blank waits for macOS's report in looks kBlankOffWaitMs apart, each from the time of the look before.
+        wait = thermal[thermal.index("static void idleBlankWait("):]
+        wait = wait[:wait.index("\n}\n")]
+        self.assertIn("thread_call_enter_delayed(gIdle.blank, mach_absolute_time() + wait)", wait)
 
 if __name__ == "__main__":
     unittest.main()

@@ -119,12 +119,24 @@ static void testBlank() {
     // Nothing is decided earlier, not even with both.
     CHECK(decide(0u, [](In &i) { i.power.offMs = i.display.offMs = 59990u; }).action == kBlankWait);
     CHECK(decide(39u, [](In &i) { i.power.offMs = i.display.offMs = 59990u; }).action == kBlankWait);
-    // The login window and the desktop change places: no signal, or one from an earlier display-off.
-    CHECK(is(decide(40u, [](In &) {}), kBlankWake, kWhyNoSignal));
-    CHECK(is(decide(40u, [](In &i) { i.power = {}; i.display = {}; }), kBlankWake, kWhyNoSignal));
-    CHECK(is(decide(40u, [](In &i) { i.power = { 50000u, 40000u }; i.display = { 50000u, 40000u }; }), kBlankWake, kWhyNoSignal));
+    // The login window and the desktop change places: no signal, or one from an earlier display-off. The picture stays
+    // while a report may still come, and the display is woken only kBlankReportMs after the blank.
+    for (uint64_t late : {40ull, 1000ull, 1999ull}) {
+        CHECK(decide(late, [](In &) {}).action == kBlankWait);
+        CHECK(decide(late, [](In &i) { i.power = {}; i.display = {}; }).action == kBlankWait);
+        CHECK(decide(late, [](In &i) { i.power.offMs = i.display.offMs = 59749u; }).action == kBlankWait);
+    }
+    CHECK(is(decide(2000u, [](In &) {}), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(2000u, [](In &i) { i.power = {}; i.display = {}; }), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(2000u, [](In &i) { i.power = { 50000u, 40000u }; i.display = { 50000u, 40000u }; }), kBlankWake, kWhyNoSignal));
     CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59750u; }), kBlankOff, kWhyPower));
-    CHECK(is(decide(40u, [](In &i) { i.power.offMs = i.display.offMs = 59749u; }), kBlankWake, kWhyNoSignal));
+    CHECK(is(decide(2000u, [](In &i) { i.power.offMs = i.display.offMs = 59749u; }), kBlankWake, kWhyNoSignal));
+    // A report that comes late, as when opd-unlockd is held up by a busy system: the panel goes off when it comes.
+    CHECK(is(decide(600u, [](In &i) { i.display.offMs = 60550u; }), kBlankOff, kWhyDisplay));
+    CHECK(is(decide(1999u, [](In &i) { i.display.offMs = 61990u; }), kBlankOff, kWhyDisplay));
+    CHECK(is(decide(1999u, [](In &i) { i.power.offMs = 61990u; }), kBlankOff, kWhyPower));
+    // ... and an on that comes in the wait instead keeps the picture.
+    CHECK(is(decide(600u, [](In &i) { i.display.onMs = 60550u; }), kBlankKeep, kWhyOnAgain));
     // Off and on again: an on of either signal cancels the off of both, before the blank and within the wait.
     CHECK(is(decide(40u, [](In &i) { i.power = { 59900u, 59800u }; }), kBlankWake, kWhyTooSoon));
     CHECK(is(decide(40u, [](In &i) { i.power.offMs = 59800u; i.display.onMs = 59900u; }), kBlankWake, kWhyTooSoon));
@@ -135,7 +147,20 @@ static void testBlank() {
     CHECK(is(decide(40u, [](In &i) { i.power = { 59001u, 60000u }; }), kBlankWake, kWhyTooSoon));
     CHECK(is(decide(40u, [](In &i) { i.power = { 59000u, 60000u }; }), kBlankOff, kWhyPower));
     CHECK(is(decide(40u, [](In &i) { i.power.offMs = 60000u; i.display.onMs = 59001u; }), kBlankWake, kWhyTooSoon));
-    CHECK(is(decide(40u, [](In &i) { i.power = { 0u, 60000u }; }), kBlankWake, kWhyTooSoon));
+    // Without an on of its own an off waits kFirstOffHoldMs: a new WindowServer sets the display up with an off and an on.
+    CHECK(is(decide(40u, [](In &i) { i.power = { 0u, 60000u }; }), kBlankWait, kWhyTooSoon));
+    CHECK(is(decide(999u, [](In &i) { i.power = { 0u, 60000u }; }), kBlankWait, kWhyTooSoon));
+    CHECK(is(decide(1000u, [](In &i) { i.power = { 0u, 60000u }; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(600u, [](In &i) { i.power = { 60500u, 60000u }; }), kBlankKeep, kWhyOnAgain));
+    // A new install without opd-unlockd: only WindowServer reports, maybe without ever having asked for on.
+    CHECK(is(decide(40u, [](In &i) { i.power = { 0u, 60003u }; i.display = {}; }), kBlankWait, kWhyTooSoon));
+    CHECK(is(decide(1003u, [](In &i) { i.power = { 0u, 60003u }; i.display = {}; }), kBlankOff, kWhyPower));
+    CHECK(is(decide(40u, [](In &i) { i.power = { 1000u, 60003u }; i.display = {}; }), kBlankOff, kWhyPower));
+    // An off that comes late in the wait gets its hold too, past kBlankReportMs.
+    CHECK(is(decide(2500u, [](In &i) { i.power = { 0u, 61900u }; i.display = {}; }), kBlankWait, kWhyTooSoon));
+    CHECK(is(decide(2900u, [](In &i) { i.power = { 0u, 61900u }; i.display = {}; }), kBlankOff, kWhyPower));
+    // The first state from opd-unlockd is off: the same hold.
+    CHECK(is(decide(1000u, [](In &i) { i.display = { 0u, 60000u }; i.power = {}; }), kBlankOff, kWhyDisplay));
     CHECK(is(decide(40u, [](In &i) { i.power = { 60010u, 60020u }; }), kBlankWake, kWhyTooSoon));
     // The black frame about 10 ms after the panel lit up.
     CHECK(is(decide(40u, [](In &i) { i.sinceOnMs = 999u; i.power.offMs = 60000u; }), kBlankWake, kWhyJustLit));
@@ -147,7 +172,8 @@ static void testBlank() {
     // Typing on a USB or Bluetooth keyboard leaves the touch driver quiet for minutes. A blank without macOS's display-off
     // keeps the panel on, and display sleep, which comes with one, turns it off.
     CHECK(decide(0u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; }).action == kBlankWait);
-    CHECK(is(decide(40u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; }), kBlankWake, kWhyNoSignal));
+    CHECK(decide(40u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; }).action == kBlankWait);
+    CHECK(is(decide(2000u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; }), kBlankWake, kWhyNoSignal));
     CHECK(is(decide(40u, [](In &i) { i.sinceInputMs = i.sinceOnMs = 600000u; i.display.offMs = 60000u; }), kBlankOff, kWhyDisplay));
     CHECK(is(decide(0u, [](In &i) { i.noGraphics = true; i.sinceInputMs = 0u; i.sinceOnMs = 1000u; }), kBlankOff, kWhySleep));
     CHECK(decide(0u, [](In &i) { i.noGraphics = true; i.sinceInputMs = 0u; i.sinceOnMs = 999u; }).action == kBlankWait);

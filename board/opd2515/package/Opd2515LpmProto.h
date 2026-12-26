@@ -346,13 +346,23 @@ constexpr bool blankWakesScreen(bool wanted, bool screenOff, uint64_t sinceMs) {
 // Either is enough. A request can come before the blank by more than that: the blank queues behind the previous frame,
 // whose GPU fence (CPU copy path, 200 ms) and latch (50 ms) both have timeouts.
 // The decision always waits until kBlankOffWaitMs after the blank, so a display that goes on again at once stays lit.
+// Without a report by then it keeps waiting, every kBlankOffWaitMs, until kBlankReportMs after the blank: powerd's state
+// passes through opd-unlockd, which a busy system (an on-tablet build) can hold up. Only then is the display woken
+// (kBlankWake): the wake is user activity to macOS and calls off display sleep and idle system sleep. It exists for a
+// display that macOS has turned off without either report: the panel would go on showing the old picture, also over a
+// lock, while macOS draws nothing new.
 constexpr uint32_t kBlankOffBeforeMs = 250u;
 constexpr uint32_t kBlankOffWaitMs   = 40u;
+constexpr uint32_t kBlankReportMs    = 2000u;
+// A signal without an on of its own (WindowServer when it has not turned this display on yet, powerd before opd-unlockd
+// wrote its first state) has its off count once it has stood this long. A new WindowServer sets the display up with an
+// off and an on.
+constexpr uint32_t kFirstOffHoldMs   = 1000u;
 
 enum BlankAction : uint32_t {
     kBlankWake = 0u, // keep the picture and wake the display
     kBlankOff  = 1u, // draw the blank and turn the panel off
-    kBlankWait = 2u, // keep the picture and decide again kBlankOffWaitMs after the blank
+    kBlankWait = 2u, // keep the picture and decide again kBlankOffWaitMs later
     kBlankKeep = 3u, // keep the picture; macOS turned the display on again by itself
 };
 
@@ -365,7 +375,7 @@ enum BlankWhy : uint32_t {
     kWhyPanelOff = 5u,
     kWhyJustLit  = 6u, // the panel has been on for less than kSleepOffOnMs
     kWhyOnAgain  = 7u, // macOS turned the display on after the blank
-    kWhyNoSignal = 8u, // neither part of macOS reported off near the blank
+    kWhyNoSignal = 8u, // neither part of macOS reported off near the blank, until kBlankReportMs after it
     kWhyTooSoon  = 9u, // an off came near the blank, but without an on before it or too close to one
     kWhyCount    = 10u,
 };
@@ -407,9 +417,15 @@ inline bool offNearBlank(const MacSignal &s, uint64_t blankMs) {
 }
 
 // An off counts only a second after the latest on of either signal, so one contradicts the other's off. Without an on of
-// its own a signal does not count: WindowServer has then not turned this display on yet.
-inline bool offCounts(const MacSignal &s, uint64_t lastOnMs, uint64_t blankMs) {
-    return offNearBlank(s, blankMs) && s.onMs != 0u && s.offMs >= lastOnMs + kSleepOffOnMs;
+// its own it counts after kFirstOffHoldMs, so an on that follows contradicts it.
+inline bool offFollowsOn(const MacSignal &s, uint64_t lastOnMs, uint64_t blankMs) {
+    return offNearBlank(s, blankMs) && s.offMs >= lastOnMs + kSleepOffOnMs;
+}
+inline bool offCounts(const MacSignal &s, uint64_t lastOnMs, uint64_t blankMs, uint64_t nowMs) {
+    return offFollowsOn(s, lastOnMs, blankMs) && (s.onMs != 0u || nowMs >= s.offMs + kFirstOffHoldMs);
+}
+inline bool offHeld(const MacSignal &s, uint64_t lastOnMs, uint64_t blankMs, uint64_t nowMs) {
+    return offFollowsOn(s, lastOnMs, blankMs) && !offCounts(s, lastOnMs, blankMs, nowMs);
 }
 
 inline BlankDecision blankDecide(const BlankInput &in) {
@@ -421,11 +437,14 @@ inline BlankDecision blankDecide(const BlankInput &in) {
     const uint64_t lastOn = in.power.onMs > in.display.onMs ? in.power.onMs : in.display.onMs;
     const uint64_t lastOff = in.power.offMs > in.display.offMs ? in.power.offMs : in.display.offMs;
     const bool lit = in.sinceOnMs >= kSleepOffOnMs;
-    const bool power = lit && offCounts(in.power, lastOn, in.blankMs);
-    const bool display = lit && offCounts(in.display, lastOn, in.blankMs);
+    const bool power = lit && offCounts(in.power, lastOn, in.blankMs, in.nowMs);
+    const bool display = lit && offCounts(in.display, lastOn, in.blankMs, in.nowMs);
     if (power || display) return { kBlankOff, power && display ? kWhyBoth : power ? kWhyPower : kWhyDisplay };
     if (lastOn >= in.blankMs && lastOn >= lastOff) return { kBlankKeep, kWhyOnAgain };
-    if (!offNearBlank(in.power, in.blankMs) && !offNearBlank(in.display, in.blankMs)) return { kBlankWake, kWhyNoSignal };
+    if (!offNearBlank(in.power, in.blankMs) && !offNearBlank(in.display, in.blankMs))
+        return { in.nowMs < in.blankMs + kBlankReportMs ? kBlankWait : kBlankWake, kWhyNoSignal };
+    if (lit && (offHeld(in.power, lastOn, in.blankMs, in.nowMs) || offHeld(in.display, lastOn, in.blankMs, in.nowMs)))
+        return { kBlankWait, kWhyTooSoon };
     return { kBlankWake, lit ? kWhyTooSoon : kWhyJustLit };
 }
 

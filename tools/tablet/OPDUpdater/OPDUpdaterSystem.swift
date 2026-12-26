@@ -108,15 +108,22 @@ enum OPDPowerLossTest {
 /// Holds off idle system sleep while an update is staged, built or installed, as softwareupdated does for a macOS update:
 /// a sleep would stop the work halfway. The display still goes off as set in System Settings, and closing the cover or the
 /// Sleep command still puts the system to sleep.
+/// opd-updaterd stays up and its child processes have no time limit, so a child that hangs would hold the assertion for
+/// good. powerd turns the assertion off after `timeoutSeconds`; the work itself goes on.
 public enum OPDSleepGuard {
     public static let assertionType = "PreventUserIdleSystemSleep" // kIOPMAssertPreventUserIdleSystemSleep
+    /// Two hours: well above the longest guarded step. The on-tablet build is incremental (the same kernel build takes
+    /// about 3 minutes on a Mac); the first `init-builder` clones the sources and fetches the kernelcache, and takes as long
+    /// as the network needs. A hung step then keeps the system awake for two hours at most.
+    public static let timeoutSeconds: CFTimeInterval = 2 * 60 * 60
+    static let timeoutAction = "TimeoutActionTurnOff" // kIOPMAssertionTimeoutActionTurnOff
 
     public static func hold(_ reason: String) -> IOPMAssertionID? {
         var id = IOPMAssertionID(0)
-        let rc = IOPMAssertionCreateWithName(assertionType as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                             reason as CFString, &id)
+        let rc = IOPMAssertionCreateWithDescription(assertionType as CFString, reason as CFString, nil, nil, nil,
+                                                    timeoutSeconds, timeoutAction as CFString, &id)
         if rc != kIOReturnSuccess {
-            fputs("[opd-updater] IOPMAssertionCreateWithName failed: \(rc)\n", stderr)
+            fputs("[opd-updater] IOPMAssertionCreateWithDescription failed: \(rc)\n", stderr)
             return nil
         }
         return id

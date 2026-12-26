@@ -9,7 +9,8 @@
 namespace opd_display_state {
 namespace {
 
-// The driver decides 40 ms after a black frame, so the relay has a queue that no other work of the daemon holds up.
+// The driver turns the panel off 40 ms after a black frame when a report is there, and waits up to 2 s for a late one,
+// so the relay has a queue that no other work of the daemon holds up.
 dispatch_queue_t gQueue;
 int gToken = NOTIFY_TOKEN_INVALID;
 
@@ -20,7 +21,8 @@ bool relay(bool starting) {
     return value == kNothing || sysctlbyname(kSysctl, nullptr, nullptr, &value, sizeof(value)) == 0;
 }
 
-// The driver counts an off only after an on. Its sysctl may appear after the daemon starts, or never on an older kernel.
+// The driver counts an off at once only after an on. Its sysctl may appear after the daemon starts, or never on an older
+// kernel.
 void relayFirst(int triesLeft) {
     if (relay(true) || triesLeft == 0) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), gQueue, ^{ relayFirst(triesLeft - 1); });

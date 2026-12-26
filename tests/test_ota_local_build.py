@@ -991,11 +991,14 @@ class SleepDuringLongStepsTests(unittest.TestCase):
                   contextlib.redirect_stdout(io.StringIO())):
                 olb.main()
             calls = [c.args[0] for c in popen.call_args_list]
-            self.assertEqual(calls, [["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())]] if held else [], cmd[0])
+            self.assertEqual(calls, [["/usr/bin/caffeinate", "-i", "-t", "7200", "-w", str(os.getpid())]] if held else [], cmd[0])
 
     def test_updater_holds_an_assertion_for_its_long_steps(self) -> None:
         source = (Path(__file__).resolve().parents[1] / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift").read_text()
         self.assertIn('assertionType = "PreventUserIdleSystemSleep"', source)
+        # A hung child process does not keep the system awake for good.
+        self.assertIn("timeoutSeconds: CFTimeInterval = 2 * 60 * 60", source)
+        self.assertIn("timeoutSeconds, timeoutAction as CFString, &id)", source)
         for start in ("public static func stageNext(", "public static func installCompanions(",
                       "public static func initBuilder("):
             body = source[source.index(start):]
