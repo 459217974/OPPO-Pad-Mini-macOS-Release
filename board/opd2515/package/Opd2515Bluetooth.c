@@ -1715,7 +1715,8 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
         }
     }
 
-    uint8_t tmp[256];
+    /* Static, not on the stack: opd2515_rproc_init starts this thread once and it never returns. */
+    static uint8_t tmp[256];
     for (;;) {
         if (gNvmDumpReq) {
             gNvmDumpReq = false;
