@@ -9,7 +9,7 @@
 //   - Secure Event Input and the process that holds it. A system prompt (loginwindow, SecurityAgent,
 //     coreautha) holds it while its password field has the focus, and needs no permission to be seen.
 //     loginwindow can keep holding it after the screen is unlocked (a known macOS issue); the system-wide
-//     focus on an element of another process tells such a stale hold apart.
+//     focus on a text input of another process tells such a stale hold apart.
 //
 // Compiled standalone by tests/kbd_focus_core_swift_test.swift.
 
@@ -135,14 +135,46 @@ enum OPDAXScope: Equatable, Sendable {
     case app
 }
 
+/// The element that the query for the focused element of the whole system returned.
+struct OPDSystemWideElement: Equatable, Sendable {
+    /// The kind of its process; nil when the executable of the process could not be read.
+    var owner: OPDInputOwner?
+    /// The name of the executable of its process, for the log.
+    var processName: String
+    var role: String
+    var subrole: String
+    /// It is an editable text input whose frame was read and has an area.
+    var isInputWithArea: Bool
+
+    init(owner: OPDInputOwner?, processName: String = "", role: String = "", subrole: String = "", isInputWithArea: Bool = false) {
+        self.owner = owner
+        self.processName = processName
+        self.role = role
+        self.subrole = subrole
+        self.isInputWithArea = isInputWithArea
+    }
+
+    var logDescription: String {
+        "\(processName.isEmpty ? "?" : processName) role=\(role.isEmpty ? "-" : role)/\(subrole.isEmpty ? "-" : subrole) area=\(isInputWithArea ? 1 : 0)"
+    }
+}
+
 /// What the query for the focused element of the whole system found in one look at the focus.
 enum OPDSystemWideAnswer: Equatable, Sendable {
     /// The look did not ask it: the focus of one app, a notification of one app, or no Accessibility.
     case notAsked
     /// It failed or reported no element.
     case nothing
-    /// An element of a process of this kind.
-    case element(OPDInputOwner)
+    /// An element of another process.
+    case element(OPDSystemWideElement)
+
+    var logDescription: String {
+        switch self {
+        case .notAsked: return "not-asked"
+        case .nothing: return "nothing"
+        case .element(let element): return element.logDescription
+        }
+    }
 }
 
 /// What Accessibility says about the focused element.
@@ -213,17 +245,20 @@ enum OPDKeyboardFocusPolicy {
         return pid == holder
     }
 
-    /// Whether a hold of loginwindow is stale. The system-wide focus on an element of a process that draws no password
-    /// prompt shows that the interface of loginwindow is not in front. On the lock screen and in the login window the
-    /// system-wide focus is an element of loginwindow or SecurityAgent, or nothing. A look that did not ask the
-    /// system-wide focus keeps `wasStale`, what the last one found for the same hold.
+    /// Whether a hold of loginwindow is stale. On the lock screen and in the login window the system-wide focus is a
+    /// text field of loginwindow or SecurityAgent once loginwindow holds Secure Event Input (macOS 27.3: loginwindow's
+    /// AXTextField or AXSecureTextField, with its real frame). Only two answers change what the last look found,
+    /// `wasStale`:
+    ///   - an element of a system prompt process: the hold is live;
+    ///   - an editable text input with an area in a process that draws no password prompt: keys go there, the hold
+    ///     is stale.
+    /// An application element, a stand-in element, an element that takes no text, an element whose process could not
+    /// be read, no element and a failed query tell nothing either way.
     static func loginwindowHoldIsStale(systemWide: OPDSystemWideAnswer, secure: OPDSecureInputHolder, wasStale: Bool) -> Bool {
         guard secure.isLoginwindow else { return false }
-        switch systemWide {
-        case .element(let owner): return !owner.isSystemPrompt
-        case .nothing: return false
-        case .notAsked: return wasStale
-        }
+        guard case .element(let element) = systemWide, let owner = element.owner else { return wasStale }
+        if owner.isSystemPrompt { return false }
+        return element.isInputWithArea ? true : wasStale
     }
 
     /// The holder that the decisions go by: a stale hold of loginwindow counts as none.

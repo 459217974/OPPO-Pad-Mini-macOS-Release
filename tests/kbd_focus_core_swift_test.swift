@@ -4,8 +4,12 @@
 //
 // The process paths are those of macOS 27.3. The lock screen and login window cases use what the tablet
 // logged: the login window keyboard (root, Accessibility trusted) found SecurityAgent's AXTextField (pid
-// 303), and loginwindow holds Secure Event Input while its password field is the first responder. On the
-// lock screen the system-wide focus is an element of loginwindow or nothing.
+// 303), and loginwindow holds Secure Event Input while its password field is the first responder.
+// testMeasuredLock uses a lock with SACLockScreenImmediate on the tablet in landscape (macOS 27.3.1, sampled
+// every 0.5 s from an app process): for 1 to 2 s Secure Event Input stays off and the system-wide focus is the
+// AXApplication element of the app in front (System Settings); then loginwindow (pid 184) holds Secure Event
+// Input and the system-wide focus is its AXTextField or AXSecureTextField at 563,746 (top left origin), 133 x 18,
+// where the field is drawn, without a tap.
 
 import CoreGraphics
 import Foundation
@@ -39,13 +43,19 @@ private let fromLoginwindow = OPDAXScope.system(.loginwindow, pid: loginwindowPI
 private let fromAgent = OPDAXScope.system(.authorizationPrompt, pid: agentPID)
 private let fromSafari = OPDAXScope.system(.app, pid: 700)
 
-/// What the system-wide query found in a look whose answer is `ax`: the element's process for a system-wide answer,
-/// nothing asked otherwise.
+/// What the system-wide query found in a look whose answer is `ax`: the element's process and whether it is a text
+/// input with an area for a system-wide answer, nothing asked otherwise.
 private func systemWide(of ax: OPDAXFocus) -> OPDSystemWideAnswer {
     switch ax {
-    case .field(_, _, _, .system(let owner, _)), .noText(.system(let owner, _)): return .element(owner)
+    case .field(_, _, let isVisible, .system(let owner, _)): return .element(OPDSystemWideElement(owner: owner, isInputWithArea: isVisible))
+    case .noText(.system(let owner, _)): return .element(OPDSystemWideElement(owner: owner))
     default: return .notAsked
     }
+}
+
+/// System-wide answers by kind of element.
+private func swElement(_ owner: OPDInputOwner?, role: String = "AXApplication", input: Bool = false) -> OPDSystemWideAnswer {
+    .element(OPDSystemWideElement(owner: owner, role: role, isInputWithArea: input))
 }
 
 /// What the monitor does with a look: the defaults are those of a look that may hide the keyboard. A stale hold of
@@ -86,11 +96,13 @@ struct KeyboardFocusCoreTest {
         testPlacementFollowsFocus()
         testDefaultPromptArea()
         testLiftAndManualShow()
+        testMeasuredLock()
+        testStaleHoldAcrossLooks()
         if failures > 0 {
             print("FAIL: kbd_focus_core_swift_test (\(failures) failures)")
             exit(1)
         }
-        print("PASS: kbd_focus_core_swift_test (lock screen, login window, SecurityAgent, PIN, desktop, stale hold, placement, lift)")
+        print("PASS: kbd_focus_core_swift_test (lock screen, login window, SecurityAgent, PIN, desktop, stale hold, placement, lift, measured lock)")
     }
 
     static func testOwners() {
@@ -127,6 +139,8 @@ struct KeyboardFocusCoreTest {
         check(act(.noText(.app), lockScreenSecure, systemWide: .nothing) == .show(.password),
               "launch, the system-wide query has no element")
         check(act(.noText(.app), lockScreenSecure) == .show(.password), "launch, a stand-in element of an app")
+        check(act(.noText(fromSafari), lockScreenSecure) == .show(.password),
+              "launch, the system-wide focus is the application element of the app behind the lock screen")
         check(act(.field(.normal, owner: .app, frame: CGRect(x: 0, y: 500, width: 400, height: 20)),
                   lockScreenSecure) == .show(.password), "launch, the desktop field from before the lock")
         check(act(.unavailable, lockScreenSecure) == .show(.password), "launch without Accessibility")
@@ -155,8 +169,12 @@ struct KeyboardFocusCoreTest {
                 check(act(ax, secure, suppressed: true) == .keep, "\(ax) under \(secure) keeps a keyboard put away by hand")
             }
         }
-        // The system-wide focus on an app under a dialog of SecurityAgent or coreautha says nothing about the dialog.
-        check(act(.noText(fromSafari), agentSecure) == .show(.password), "an app's element under an authorization dialog")
+        // The system-wide focus on an app element that takes no text says nothing about the prompt.
+        for secure in [lockScreenSecure, agentSecure] {
+            check(act(.noText(fromSafari), secure) == .show(.password), "an app's element under \(secure)")
+            check(act(.field(.normal, owner: .app, frame: .zero, scope: fromSafari), secure) == .show(.password),
+                  "an app's text area of no size under \(secure)")
+        }
         // A hide decided before the prompt took the keys does not run once it has them.
         check(!OPDKeyboardFocusPolicy.hideStillHolds(decidedUnderSystemPrompt: false, secureNow: lockScreenSecure),
               "the prompt came up during the delay")
@@ -318,17 +336,26 @@ struct KeyboardFocusCoreTest {
         check(!OPDKeyboardFocusPolicy.isHolder(fromLoginwindow, of: noSecure), "no holder")
     }
 
-    /// loginwindow keeps Secure Event Input after the unlock (a known macOS issue): the system-wide focus on an element
-    /// of an app shows that the lock screen is not in front, and the keyboard follows Accessibility as on the desktop.
+    /// loginwindow keeps Secure Event Input after the unlock (a known macOS issue): the system-wide focus on a text
+    /// input of an app shows that keys go there, and the keyboard follows Accessibility as on the desktop.
     static func testStaleLoginwindowHold() {
         let stale = OPDKeyboardFocusPolicy.loginwindowHoldIsStale
-        check(stale(.element(.app), lockScreenSecure, false), "an app's element: stale")
-        check(!stale(.element(.loginwindow), lockScreenSecure, true), "loginwindow's element: live again")
-        check(!stale(.element(.authorizationPrompt), lockScreenSecure, true), "SecurityAgent's element: live")
-        check(!stale(.nothing, lockScreenSecure, true), "the system-wide query fails or has no element, as on the lock screen")
-        check(stale(.notAsked, lockScreenSecure, true) && !stale(.notAsked, lockScreenSecure, false),
-              "a look of one app keeps what the last system-wide look found")
-        check(!stale(.element(.app), agentSecure, false) && !stale(.element(.app), safariSecure, false) && !stale(.element(.app), noSecure, true),
+        check(stale(swElement(.app, role: "AXTextField", input: true), lockScreenSecure, false), "an app's text input with an area: stale")
+        check(!stale(swElement(.loginwindow, role: "AXSecureTextField", input: true), lockScreenSecure, true), "loginwindow's field: live again")
+        check(!stale(swElement(.loginwindow), lockScreenSecure, true), "any element of loginwindow: live")
+        check(!stale(swElement(.authorizationPrompt, role: "AXTextField", input: true), lockScreenSecure, true), "SecurityAgent's element: live")
+        // Answers that tell nothing either way keep what the last look found.
+        for wasStale in [false, true] {
+            check(stale(swElement(.app), lockScreenSecure, wasStale) == wasStale, "an app's AXApplication element, was \(wasStale)")
+            check(stale(swElement(.app, role: "AXButton"), lockScreenSecure, wasStale) == wasStale, "an element that takes no text, was \(wasStale)")
+            check(stale(swElement(.app, role: "AXTextArea"), lockScreenSecure, wasStale) == wasStale, "a text area of no size, was \(wasStale)")
+            check(stale(swElement(nil, role: "AXTextField", input: true), lockScreenSecure, wasStale) == wasStale,
+                  "a field of a process that could not be read, was \(wasStale)")
+            check(stale(.nothing, lockScreenSecure, wasStale) == wasStale, "the query fails or has no element, was \(wasStale)")
+            check(stale(.notAsked, lockScreenSecure, wasStale) == wasStale, "a look of one app, was \(wasStale)")
+        }
+        check(!stale(swElement(.app, input: true), agentSecure, false) && !stale(swElement(.app, input: true), safariSecure, false)
+              && !stale(swElement(.app, input: true), noSecure, true),
               "only a hold of loginwindow can be stale")
         check(OPDKeyboardFocusPolicy.effectiveHolder(lockScreenSecure, isStale: true) == .none, "a stale hold counts as none")
         check(OPDKeyboardFocusPolicy.effectiveHolder(lockScreenSecure, isStale: false) == lockScreenSecure, "a live hold")
@@ -336,8 +363,8 @@ struct KeyboardFocusCoreTest {
         // On the desktop after the unlock: a text field shows the full layout, a button or an empty spot hides it.
         let field = CGRect(x: 10, y: 600, width: 500, height: 30)
         check(act(.field(.url, owner: .app, frame: field, scope: fromSafari), lockScreenSecure) == .show(.url), "address field")
-        check(act(.noText(fromSafari), lockScreenSecure) == .hide, "nothing takes text")
-        check(act(.field(.normal, owner: .app, frame: .zero, scope: fromSafari), lockScreenSecure) == .show(.normal),
+        check(act(.noText(fromSafari), lockScreenSecure, wasStale: true) == .hide, "nothing takes text")
+        check(act(.field(.normal, owner: .app, frame: .zero, scope: fromSafari), lockScreenSecure, wasStale: true) == .show(.normal),
               "a text area of no size")
         // Later looks of one app go by the last system-wide look.
         check(act(.noText(.app), lockScreenSecure, wasStale: true) == .hide, "an app's notification, stale hold")
@@ -346,8 +373,10 @@ struct KeyboardFocusCoreTest {
         check(OPDKeyboardFocusPolicy.layoutKind(.normal, secure: holder) == .normal, "the full layout")
         check(OPDKeyboardFocusPolicy.fieldServes(owner: .app, kind: .normal, pid: 700, secure: holder), "the app's field places it")
         check(OPDFocusPlacement.promptArea(field: nil, holder: holder, in: landscape) == nil, "nothing lifts it")
-        // The screen locks again: loginwindow's element or nothing makes the hold live.
-        check(act(.noText(.app), lockScreenSecure, systemWide: .nothing, wasStale: true) == .show(.password), "locked again")
+        // An app that does not answer keeps the hold stale: the desktop does not turn into a password prompt.
+        check(act(.failed, lockScreenSecure, systemWide: .nothing, wasStale: true) == .hide, "an app that does not answer")
+        check(act(.noText(.app), lockScreenSecure, systemWide: .nothing, wasStale: true) == .hide, "no system-wide element")
+        // The screen locks again: loginwindow's field makes the hold live.
         check(act(.field(.password, owner: .loginwindow, frame: passwordField, scope: fromLoginwindow), lockScreenSecure,
                   wasStale: true) == .show(.password), "locked again, the password field")
     }
@@ -394,6 +423,74 @@ struct KeyboardFocusCoreTest {
         check(!looks(true, 1000), "a drag, a scroll, or more fingers")
         check(!looks(false, 0.1), "the lift of the gesture that showed it")
         check(!looks(true, 0.1), "both")
+    }
+
+    /// The lock measured on the tablet in landscape (see the header): the keyboard is up on the desktop when the screen
+    /// locks, and it goes just above loginwindow's password field once the system-wide focus reports it.
+    static func testMeasuredLock() {
+        let screen = landscape  // 1260 x 840, the primary display
+        let settingsPID: pid_t = 612
+        let lwPID: pid_t = 184
+        let holder = OPDSecureInputHolder(isSecureInput: true, holderPID: lwPID, holderPath: loginwindow)
+        let docked = CGRect(x: screen.minX + 6, y: screen.minY + 6, width: screen.width - 12, height: 320)
+
+        // 0 to 2 s after the lock: Secure Event Input is off, the system-wide focus is System Settings' AXApplication.
+        let before = OPDAXFocus.noText(.system(.app, pid: settingsPID))
+        let beforeSW = swElement(.app, role: "AXApplication")
+        var stale = OPDKeyboardFocusPolicy.loginwindowHoldIsStale(systemWide: beforeSW, secure: noSecure, wasStale: false)
+        check(!stale, "no hold yet")
+        check(OPDKeyboardFocusPolicy.verdict(ax: before, secure: noSecure) == .notFocused, "before the hold: nothing takes text")
+        check(act(before, noSecure, systemWide: beforeSW, typing: true) == .keep, "before the hold: typing keeps the keyboard")
+        check(OPDFocusPlacement.target(docked, promptField: nil, holder: noSecure, in: screen) == docked, "before the hold: docked")
+
+        // Then loginwindow holds Secure Event Input and the system-wide focus is its field, with the frame it is drawn at.
+        let quartz = CGRect(x: 563, y: 746, width: 133, height: 18)
+        let field = CGRect(x: quartz.minX, y: screen.maxY - quartz.minY - quartz.height, width: quartz.width, height: quartz.height)
+        check(field == CGRect(x: 563, y: 76, width: 133, height: 18), "the field in AppKit coordinates")
+        for (role, kind) in [("AXSecureTextField", OPDInputContextKind.password), ("AXTextField", .normal)] {
+            let ax = OPDAXFocus.field(kind, owner: .loginwindow, frame: field, scope: .system(.loginwindow, pid: lwPID))
+            let sw = OPDSystemWideAnswer.element(OPDSystemWideElement(
+                owner: OPDInputOwner(path: loginwindow), processName: "loginwindow", role: role, isInputWithArea: true))
+            for wasStale in [stale, true] {
+                check(!OPDKeyboardFocusPolicy.loginwindowHoldIsStale(systemWide: sw, secure: holder, wasStale: wasStale),
+                      "\(role): the hold is live, was stale \(wasStale)")
+            }
+            stale = OPDKeyboardFocusPolicy.loginwindowHoldIsStale(systemWide: sw, secure: holder, wasStale: stale)
+            let effective = OPDKeyboardFocusPolicy.effectiveHolder(holder, isStale: stale)
+            check(act(ax, holder, systemWide: sw) == .show(.password), "\(role): the password layout")
+            check(OPDKeyboardFocusPolicy.layoutKind(kind, secure: effective) == .password, "\(role): password keys")
+            check(OPDKeyboardFocusPolicy.fieldServes(owner: .loginwindow, kind: kind, pid: lwPID, secure: effective),
+                  "\(role): its frame places the keyboard")
+            let placed = OPDFocusPlacement.target(docked, promptField: field, holder: effective, in: screen)
+            check(placed.minY == field.maxY + OPDFocusPlacement.margin && placed.minY == 102 && placed.size == docked.size,
+                  "\(role): the keyboard sits 8 points above the field")
+            check(!placed.intersects(field), "\(role): the field stays visible")
+            // A keyboard put away by hand stays away.
+            check(act(ax, holder, systemWide: sw, suppressed: true) == .keep, "\(role): put away by hand")
+        }
+        check(OPDSystemWideElement(owner: .loginwindow, processName: "loginwindow", role: "AXSecureTextField", isInputWithArea: true)
+              .logDescription == "loginwindow role=AXSecureTextField/- area=1", "the log line")
+    }
+
+    /// What one look after another makes of a hold of loginwindow, as the polling sees it while the hold lasts.
+    static func testStaleHoldAcrossLooks() {
+        let lwField = swElement(.loginwindow, role: "AXSecureTextField", input: true)
+        let appField = swElement(.app, role: "AXTextField", input: true)
+        var stale = false
+        let steps: [(OPDSystemWideAnswer, Bool, String)] = [
+            (lwField, false, "locked: loginwindow's field"),
+            (swElement(.app), false, "an app's AXApplication element does not make it stale"),
+            (.nothing, false, "no element"),
+            (appField, true, "unlocked into an app's text field: stale"),
+            (swElement(.app), true, "an app's AXApplication element keeps it stale"),
+            (.nothing, true, "a failed query keeps it stale"),
+            (swElement(nil, role: "AXTextField", input: true), true, "an unreadable process keeps it"),
+            (lwField, false, "locked again: live"),
+        ]
+        for (answer, expected, name) in steps {
+            stale = OPDKeyboardFocusPolicy.loginwindowHoldIsStale(systemWide: answer, secure: lockScreenSecure, wasStale: stale)
+            check(stale == expected, name)
+        }
     }
 
     /// The lock screen's password field at the bottom middle, when Accessibility does not tell where it is.
