@@ -21,7 +21,7 @@ constexpr uint32_t kDsi = 0x2c0000u, kPhy = 0x2c1000u, kPll = 0x2c1500u, kCc = 0
 
 // Only words a published driver knows (dispcc-canoe.c; Linux dpu_13_0_kaanapali.h and dpu_hw_catalog.c, +0x1000 here), all inside the ranges
 // that the device tree gives to the display: the gaps between the blocks answer to nobody, and a read of one restarts the tablet. The colour
-// blocks (DSPP) are not kept: they come back bypassed.
+// blocks (DSPP) are not kept: they come back bypassed. Opd2515PanelMask.h writes its two units there again by itself.
 enum Kind : uint8_t { kCc_, kPhy_, kPll_, kDsi_, kMdss_, kVbif_, kTop_, kUidle_, kPlain_, kIntf_, kCtl_ };
 struct Block { const char *name; uint32_t off; uint16_t words; Kind kind; };
 constexpr Block kBlocks[] = {
