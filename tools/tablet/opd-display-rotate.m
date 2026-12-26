@@ -149,10 +149,10 @@ static int applyScale(CGDirectDisplayID d, double targetEff, double targetHz, bo
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
 
-    // At 2x the refresh rate the window server chose for the rotated display stays.
-    if (cw == tw && ch == th &&
+    // At 2x the refresh rate the window server chose for the rotated display stays, but ProMotion is kept at every scale.
+    if (cw == tw && ch == th && curVrr == targetVrr &&
         (fabs(targetEff - 2.0) < 0.025 || targetHz <= 0.0 || !isfinite(targetHz) ||
-         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5 && curVrr == targetVrr))) {
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
         printf("[scale] already at %zux%zu pt @ %.1f Hz (eff=%.2fx)\n", tw, th, curHz, targetEff);
         return 0;
     }

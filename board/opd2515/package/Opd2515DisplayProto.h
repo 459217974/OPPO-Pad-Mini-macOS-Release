@@ -121,12 +121,16 @@ inline const FpsModeSpec *findModeByTimingId(uint32_t timingId) {
     return nullptr;
 }
 
-// ProMotion. DisplayAttributes carry the variable range below; for each size QuartzCore adds a variable-rate mode next to the
-// timing with the highest rate above kVariableMinHz and at most kVariableMaxHz, and that mode sends this timing's ID. For the
-// built-in panel (an AppleInternalDisplay: no "external" property) QuartzCore's update_framebuffer_locked passes nothing else
-// to the kernel: IOMobileFramebufferSetParameter(15) (adaptive sync, minimum rate) goes only to external displays. So the
-// timing stands for ProMotion: automatic refresh moves the panel between 60 Hz and 120 Hz. System Settings, like a MacBook Pro's,
-// lists ProMotion and fixed rates other than its maximum; the other timings keep the panel at their rate.
+// ProMotion. DisplayAttributes carry the variable range below. For each size QuartzCore (update_digital_modes) adds a
+// variable-rate mode next to the timing with the highest rate above kVariableMinHz and at most kVariableMaxHz, and that mode
+// sends this timing's ID. The fixed mode of that timing stays in the list as well: QuartzCore builds a 120 Hz timing as a
+// variable-rate mode only, with no fixed twin, when the device answers MobileGestalt SupportsPerseus (APT), which a MacBook Pro
+// does through IODeviceTree:/arm-io/disp0 "supports-apt". The tablet has no such node and answers 0, so System Settings lists
+// ProMotion, 144, 120, 90 and 60 Hz, and both the ProMotion mode and the fixed 120 Hz mode send timing 1000. For the built-in
+// panel (no "external" property) nothing else reaches the kernel: IOMobileFramebufferSetParameter(15) (adaptive sync) goes
+// only to external displays. So the kernel cannot tell the two modes apart and takes ProMotion from the session instead:
+// OPDTouchControl reads SkyLight's IsVRR flag of the current mode (SLSIsDisplayModeVRR) after every display reconfiguration and
+// writes it to kern.opd2515.promotion. The timing alone sets the panel rate.
 constexpr uint32_t kVariableMinHz    = 60u;
 constexpr uint32_t kVariableMaxHz    = 120u;
 constexpr uint32_t kTimingIdVariable = kTimingId120Hz;
@@ -143,44 +147,47 @@ inline const FpsModeSpec *variableSourceMode() {
     return best;
 }
 
-// The timing published with IsPreferred: QuartzCore's choice of a default mode on a new installation favours it.
+// The timing published with IsPreferred. QuartzCore adds 0x10000 to an IsPreferred timing's score when it picks the default
+// mode among the fixed modes it builds. With APT the 120 Hz timing is built as the ProMotion mode, so a new installation
+// starts in ProMotion as on a MacBook Pro. Without APT (the tablet) the variable-rate mode is added after that choice with the
+// source's score minus 1, and the default is the fixed 120 Hz mode wherever IsPreferred is; the 120 Hz timing has the highest
+// score in kFpsModes either way.
 inline bool isPreferredTiming(uint32_t timingId) { return timingId == kTimingIdVariable; }
-
-// The panel starts at the boot rate with that rate's timing in place. When it is the ProMotion timing, ProMotion is on from the
-// start: WindowServer keeps a saved ProMotion mode without calling setDigitalOutMode, and sends a fixed rate's timing otherwise.
-inline bool bootVariable(uint32_t bootHz, bool variableAllowed) {
-    const FpsModeSpec *spec = findModeByHz(bootHz);
-    return variableAllowed && spec && isVariableTiming(spec->timingId);
-}
 
 // IOMFBDisplayRefresh range (opd2515_ui_vrr_en) for the built-in panel: 2 reports 1/120..1/60 s, 0 a fixed interval.
 constexpr uint32_t kRefreshRangeFixed    = 0u;
 constexpr uint32_t kRefreshRangeVariable = 2u;
 
-// What setDigitalOutMode does with a built-in panel timing. Leaving ProMotion clears the flag before the panel rate changes,
-// so automatic refresh never lowers the panel under a fixed rate; entering it sets the flag once the rate is in place.
-struct ModeSwitchPlan {
-    uint32_t hz;             // the timing's rate
-    bool     rateChange;     // the panel rate changes
-    bool     variable;       // ProMotion after the switch
-    bool     clearFirst;     // ProMotion ends: clear the flag before the rate changes
-    bool     setAfter;       // ProMotion starts: set the flag after the rate changed
-    uint32_t refreshRange;   // kRefreshRange* after the switch
-    bool     republish;      // same rate, ProMotion changed: publish the refresh range again
+// ProMotion is in effect when the session reported a variable-rate mode, boot-arg dpu-vrr does not forbid it, and macOS runs
+// the timing that the variable-rate mode sends. Until a session component reports, ProMotion is off: the panel stays at the
+// selected rate, which is what the fixed 120 Hz mode, a new installation's default without APT, asks for.
+inline bool variableActive(bool reported, bool allowed, uint32_t selectedHz) {
+    const FpsModeSpec *src = variableSourceMode();
+    return reported && allowed && src && selectedHz == src->hz;
+}
+
+// A report of ProMotion holds while macOS stays at the variable-rate mode's timing. When the selected rate moves away from it the
+// report ends, so a later fixed mode at that rate is not run as ProMotion if no session component reports again. A report that
+// arrives before macOS switches to that timing is kept and takes effect with the switch.
+inline bool keepVariableReport(bool reported, uint32_t beforeHz, uint32_t afterHz) {
+    const FpsModeSpec *src = variableSourceMode();
+    return reported && !(src && beforeHz == src->hz && afterHz != src->hz);
+}
+
+// The ProMotion state after a rate switch. On failure macOS still uses beforeHz, and the report and the state stay as they were.
+struct VariableAfterSwitch {
+    bool     reported;     // the report kept
+    bool     active;       // variableActive() afterwards
+    uint32_t refreshRange; // kRefreshRange* afterwards
 };
 
-inline bool planModeSwitch(uint32_t timingId, uint32_t currentHz, bool currentVariable, bool variableAllowed,
-                           ModeSwitchPlan &plan) {
-    const FpsModeSpec *spec = findModeByTimingId(timingId);
-    if (!spec) return false;
-    plan.hz           = spec->hz;
-    plan.rateChange   = spec->hz != currentHz;
-    plan.variable     = variableAllowed && isVariableTiming(timingId);
-    plan.clearFirst   = currentVariable && !plan.variable;
-    plan.setAfter     = plan.variable && !currentVariable;
-    plan.refreshRange = plan.variable ? kRefreshRangeVariable : kRefreshRangeFixed;
-    plan.republish    = !plan.rateChange && plan.variable != currentVariable;
-    return true;
+inline VariableAfterSwitch variableAfterSwitch(bool reported, bool allowed, uint32_t beforeHz, uint32_t requestedHz, bool switched) {
+    const uint32_t hz = switched ? requestedHz : beforeHz;
+    VariableAfterSwitch v{};
+    v.reported     = switched ? keepVariableReport(reported, beforeHz, hz) : reported;
+    v.active       = variableActive(v.reported, allowed, hz);
+    v.refreshRange = v.active ? kRefreshRangeVariable : kRefreshRangeFixed;
+    return v;
 }
 
 // ============================================================================

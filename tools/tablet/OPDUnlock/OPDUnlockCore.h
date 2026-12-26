@@ -1314,12 +1314,10 @@ inline bool scaledModeLostRefreshRate(uint32_t scaleMilli, double beforeHz, doub
     return off > 25u && std::fabs(nowHz - beforeHz) > 0.5;
 }
 
-// Whether a rotation at a scale other than 2x kept the size but swapped the ProMotion mode for its fixed twin, or back.
+// Whether a rotation kept the size but swapped the ProMotion mode for the fixed 120 Hz mode at the same size, or back. Checked at
+// every scale, 2x included: WindowServer picks the rotated mode itself, and the two modes share size and rate.
 inline bool scaledModeLostProMotion(uint32_t scaleMilli, bool beforeVrr, bool nowVrr) {
-    if (scaleMilli < 1000u || beforeVrr == nowVrr) return false;
-    const uint32_t off = scaleMilli > kDefaultDisplayScaleMilli ? scaleMilli - kDefaultDisplayScaleMilli
-                                                               : kDefaultDisplayScaleMilli - scaleMilli;
-    return off > 25u;
+    return scaleMilli >= 1000u && beforeVrr != nowVrr;
 }
 
 inline uint32_t computeLockscreenTargetRotation(const DisplayAlignState &saved, int liveDisplayDeg) {

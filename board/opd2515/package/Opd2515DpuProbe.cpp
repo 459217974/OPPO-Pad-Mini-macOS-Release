@@ -73,7 +73,9 @@ bool     opd2515_dpu_panel_mask_get(void);
 int      opd2515_dpu_panel_mask_set(bool on);
 void     opd2515_dpu_panel_mask_format(char *buf, uint32_t cap);
 bool     opd2515_dpu_set_fps(uint32_t hz);
-void     opd2515_dpu_set_variable(bool on);
+void     opd2515_dpu_variable_attach(bool allowed, void (*publish)(void *), void *display);
+void     opd2515_dpu_promotion_report(bool on);
+bool     opd2515_dpu_promotion_reported(void);
 bool     opd2515_dpu_get_variable(void);
 uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
@@ -90,6 +92,7 @@ uint32_t opd2515_dpu_fps_check_get(void);
 void     opd2515_dpu_fps_check_format(char *buf, uint32_t cap);
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
+extern volatile uint32_t opd2515_ui_vrr_en;
 int      opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void     opd2515_dpu_vblank_arm(bool enable);
 bool     opd2515_dpu_vblank_teardown(void);
@@ -342,7 +345,11 @@ static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gBlWakeSent = 0u;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
-static volatile uint32_t gFpsVariable = 0u;   // the macOS display mode is ProMotion: automatic refresh may lower the panel
+static volatile uint32_t gFpsVariable = 0u;   // ProMotion in effect (opd2515_disp::variableActive): automatic refresh may lower the panel
+static volatile uint32_t gPromotionReport = 0u; // kern.opd2515.promotion: the session found the current macOS mode to be ProMotion
+static bool gVariableAllowed = false;           // guarded by gDsiLock: the built-in panel offers ProMotion (boot-arg dpu-vrr)
+static void (*volatile gVariablePublish)(void *) = nullptr; // publishes IOMFBDisplayRefresh of the built-in panel
+static void *volatile gVariableDisplay = nullptr;
 static volatile uint32_t gFpsCur    = 120u;   // what the panel runs at; lower than selected only through automatic refresh
 static volatile uint32_t gFpsEpoch  = 0u;     // counts command batches: the phase of the frame pulse changes with each
 static volatile uint32_t gUlpsEnable = 1u;
@@ -1138,6 +1145,33 @@ void refreshWork(thread_call_param_t, thread_call_param_t) {
     }
 }
 
+// Caller holds gDsiLock. Sets ProMotion in effect or not, with the IOMFBDisplayRefresh range that goes with it. True when it
+// changed: the caller publishes IOMFBDisplayRefresh again (see opd2515_dpu_variable_attach).
+bool setVariableLocked(bool on) {
+    const uint32_t v = on ? 1u : 0u;
+    if (__atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE) == v) return false;
+    __atomic_store_n(&opd2515_ui_vrr_en, on ? opd2515_disp::kRefreshRangeVariable : opd2515_disp::kRefreshRangeFixed,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&gFpsVariable, v, __ATOMIC_RELEASE);
+    gRefresh.dropNotBeforeNs = 0u;
+    sm8845_usbcon_printf("[dpu] refresh: %s\r\n", on ? "ProMotion" : "fixed");
+    return true;
+}
+
+// Caller holds gDsiLock. The ProMotion state once macOS's rate went from beforeHz to hz, or stayed at beforeHz after a failed
+// switch. Selected rate and state change under the same lock, so automatic refresh never sees a fixed rate as ProMotion.
+void applyVariableSwitchLocked(uint32_t beforeHz, uint32_t hz, bool switched) {
+    const opd2515_disp::VariableAfterSwitch v = opd2515_disp::variableAfterSwitch(
+        __atomic_load_n(&gPromotionReport, __ATOMIC_ACQUIRE) != 0u, gVariableAllowed, beforeHz, hz, switched);
+    __atomic_store_n(&gPromotionReport, v.reported ? 1u : 0u, __ATOMIC_RELEASE);
+    (void)setVariableLocked(v.active);
+}
+
+void publishVariable() {
+    void (*publish)(void *) = __atomic_load_n(&gVariablePublish, __ATOMIC_ACQUIRE);
+    if (publish) publish(__atomic_load_n(&gVariableDisplay, __ATOMIC_ACQUIRE));
+}
+
 bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
     if (!opd2515_disp::findModeByHz(hz)) {
         sm8845_usbcon_printf("[dpu] fps: unsupported %u Hz (valid: 60 90 120 144)\r\n", hz);
@@ -1150,6 +1184,7 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
     if (gPanelAsleep) {
         // Waking the panel sends the selected rate.
         setPanelHzLocked(__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE));
+        applyVariableSwitchLocked(before, hz, true);
         if (gDsiLock) IOLockUnlock(gDsiLock);
         sm8845_usbcon_printf("[dpu] fps=%u Hz at the next panel wake\r\n", hz);
         return true;
@@ -1165,6 +1200,7 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf) {
         startRefreshVerifyLocked();
     }
     setPanelHzLocked(__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE));
+    applyVariableSwitchLocked(before, hz, ok);
     if (gDsiLock) IOLockUnlock(gDsiLock);
     kickRefresh();
 
@@ -2416,20 +2452,41 @@ bool opd2515_dpu_set_fps(uint32_t hz) {
     return runDsiFpsSwitch(hz, false);
 }
 
-// Whether the macOS display mode is ProMotion. Off brings a lowered panel back to the selected rate.
-void opd2515_dpu_set_variable(bool on) {
-    const uint32_t v = on ? 1u : 0u;
-    if (__atomic_exchange_n(&gFpsVariable, v, __ATOMIC_ACQ_REL) == v) return;
-    if (gDsiLock) {
-        IOLockLock(gDsiLock);
-        gRefresh.dropNotBeforeNs = 0u;
-        IOLockUnlock(gDsiLock);
+// The built-in panel, once its vsync timer runs: whether it offers ProMotion, and how to publish its IOMFBDisplayRefresh when the
+// ProMotion state changes outside setDigitalOutMode (which publishes it itself).
+void opd2515_dpu_variable_attach(bool allowed, void (*publish)(void *), void *display) {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    gVariableAllowed = allowed;
+    const bool changed = setVariableLocked(opd2515_disp::variableActive(__atomic_load_n(&gPromotionReport, __ATOMIC_ACQUIRE) != 0u,
+                                                                        allowed, __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE)));
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    __atomic_store_n(&gVariableDisplay, display, __ATOMIC_RELEASE);
+    __atomic_store_n(&gVariablePublish, publish, __ATOMIC_RELEASE);
+    if (changed) {
+        publishVariable();
+        kickRefresh();
     }
-    sm8845_usbcon_printf("[dpu] refresh: %s\r\n", on ? "ProMotion" : "fixed");
-    kickRefresh();
 }
 
-// Whether the macOS display mode is ProMotion, as setDigitalOutMode last set it.
+// kern.opd2515.promotion, written by OPDTouchControl after each display reconfiguration: whether the current macOS mode of the
+// built-in display is the variable-rate one. Off brings a lowered panel back to the selected rate.
+void opd2515_dpu_promotion_report(bool on) {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    __atomic_store_n(&gPromotionReport, on ? 1u : 0u, __ATOMIC_RELEASE);
+    const bool changed = setVariableLocked(opd2515_disp::variableActive(on, gVariableAllowed,
+                                                                        __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE)));
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (changed) {
+        publishVariable();
+        kickRefresh();
+    }
+}
+
+bool opd2515_dpu_promotion_reported(void) {
+    return __atomic_load_n(&gPromotionReport, __ATOMIC_ACQUIRE) != 0u;
+}
+
+// Whether ProMotion is in effect: reported by the session and the selected rate is the variable-rate mode's timing.
 bool opd2515_dpu_get_variable(void) {
     return __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE) != 0u;
 }
@@ -2498,9 +2555,10 @@ __attribute__((noinline))
 void opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap) {
     static const char *const kGapNames[] = { "edge", "never_busy", "always_busy", "missed" };
     const RefreshStats &st = gRefreshStats;
-    int n = snprintf(buf, cap, "mode=%u variable=%u halted=%u selected=%u panel=%u drops=%u raises=%u drop_fail=%u raise_fail=%u "
-                     "verify_fail=%u dma_fail=%u",
-                     gRefresh.mode, __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE), gRefresh.halted ? 1u : 0u,
+    int n = snprintf(buf, cap, "mode=%u variable=%u reported=%u halted=%u selected=%u panel=%u drops=%u raises=%u drop_fail=%u "
+                     "raise_fail=%u verify_fail=%u dma_fail=%u",
+                     gRefresh.mode, __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&gPromotionReport, __ATOMIC_ACQUIRE), gRefresh.halted ? 1u : 0u,
                      opd2515_dpu_get_fps(), opd2515_dpu_get_panel_fps(),
                      st.drops, st.raises, st.dropFails, st.raiseFails, st.verifyFails, st.dmaFails);
     if (n < 0 || static_cast<uint32_t>(n) >= cap) return;

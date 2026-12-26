@@ -605,6 +605,12 @@ static void testDisplayOrientationAlignment() {
     CHECK(!scaledModeLostRefreshRate(2500u, 144.0, 143.9), "a scaled mode at its refresh rate stays");
     CHECK(!scaledModeLostRefreshRate(2500u, 0.0, 60.0), "an unknown earlier refresh rate changes nothing");
     CHECK(!scaledModeLostRefreshRate(2000u, 144.0, 60.0), "2x is left to the window server");
+    CHECK(scaledModeLostProMotion(2000u, true, false), "2x: a rotation that landed on the fixed 120 Hz mode is set back to ProMotion");
+    CHECK(scaledModeLostProMotion(2500u, true, false) && scaledModeLostProMotion(2500u, false, true),
+          "a scaled mode that swapped ProMotion for the fixed mode, or back, is set again");
+    CHECK(!scaledModeLostProMotion(2000u, true, true) && !scaledModeLostProMotion(2000u, false, false),
+          "the same ProMotion state stays");
+    CHECK(!scaledModeLostProMotion(0u, true, false), "an unknown scale changes nothing");
 
     // 5. JSON persistence round-trip & malformed input resilience
     std::string js = serializeDisplayStateJson(saved);

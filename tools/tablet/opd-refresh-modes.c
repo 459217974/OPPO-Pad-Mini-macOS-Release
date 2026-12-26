@@ -4,9 +4,12 @@
 //   2. every display mode as SkyLight lists it, with the VRR and ProMotion flags that MonitorPanel reads;
 //   3. the modes CGDisplayCopyAllDisplayModes returns at the current size, with SkyLight's VRR flag by IODisplayModeID (what
 //      opd-display-scale, opd-display-rotate, the control center and the lock screen choose from);
-//   4. kern.opd2515.auto_refresh_status, where variable=1 means the driver runs the panel as ProMotion;
-//   5. whether the current mode, the framebuffer's DPTimingModeId, the driver's state and WindowServer's saved CurrentInfo
-//      agree: ProMotion is the 120 Hz timing (1000) with variable=1, a fixed rate its own timing with variable=0.
+//   4. kern.opd2515.auto_refresh_status: variable=1 means the driver runs the panel as ProMotion, reported=1 that
+//      OPDTouchControl last wrote kern.opd2515.promotion=1;
+//   5. whether the current mode, the framebuffer's DPTimingModeId and the driver's state agree: the timing has the current
+//      mode's rate (the ProMotion mode and the fixed 120 Hz mode both send 1000), and variable equals the mode's VRR flag;
+//   6. MobileGestalt SupportsPerseus (APT). With it QuartzCore builds the 120 Hz timing as the ProMotion mode only, as on a
+//      MacBook Pro; without it a fixed 120 Hz mode is listed next to ProMotion.
 // Changes nothing: no mode is set, no preference is written.
 // Build: clang -O2 -framework CoreFoundation -framework IOKit -framework CoreGraphics opd-refresh-modes.c -o opd-refresh-modes
 // Usage: opd-refresh-modes [all]   (default: only the modes at the current size; "all": every size)
@@ -40,7 +43,8 @@ typedef int32_t (*QueryFn)(uint32_t, int32_t);
 
 static int64_t gBuiltinTiming = -1;
 
-// The panel rate of a built-in timing ID (board/opd2515/package/Opd2515DisplayProto.h kFpsModes); 1000 is ProMotion's.
+// The panel rate of a built-in timing ID (board/opd2515/package/Opd2515DisplayProto.h kFpsModes). 1000 is sent by the
+// ProMotion mode and by the fixed 120 Hz mode.
 static int timingHz(int64_t timing) {
     switch (timing) {
     case 1000: return 120;
@@ -130,8 +134,17 @@ static void printAttributes(void) {
     IOObjectRelease(it);
 }
 
+typedef bool (*MGBoolFn)(CFStringRef);
+
+static void printApt(void) {
+    void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+    MGBoolFn answer = mg ? (MGBoolFn)dlsym(mg, "MGGetBoolAnswer") : NULL;
+    if (answer) printf("MobileGestalt SupportsPerseus (APT) = %d\n", answer(CFSTR("SupportsPerseus")) ? 1 : 0);
+}
+
 int main(int argc, char **argv) {
     const bool all = argc > 1 && strcmp(argv[1], "all") == 0;
+    printApt();
     printAttributes();
 
     void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
@@ -209,12 +222,12 @@ int main(int argc, char **argv) {
     if (sysctlbyname("kern.opd2515.auto_refresh_status", status, &len, NULL, 0) == 0) {
         printf("kern.opd2515.auto_refresh_status: %s\n", status);
         const int variable = statusField(status, "variable"), selected = statusField(status, "selected");
-        const int wantHz = curVrr ? 120 : curHz;
-        const bool timingOk = timingHz(gBuiltinTiming) == wantHz && (gBuiltinTiming == 1000) == (curVrr || wantHz == 120);
-        const bool driverOk = selected == wantHz && variable == (gBuiltinTiming == 1000 ? 1 : 0);
-        printf("consistency: current %d Hz %s, DPTimingModeId=%lld (%d Hz), driver selected=%d variable=%d -> %s\n", curHz,
-               curVrr ? "ProMotion" : "fixed", (long long)gBuiltinTiming, timingHz(gBuiltinTiming), selected, variable,
-               haveCur && timingOk && driverOk ? "consistent" : "MISMATCH");
+        const int reported = statusField(status, "reported");
+        const bool timingOk = timingHz(gBuiltinTiming) == curHz;
+        const bool driverOk = selected == curHz && variable == (curVrr ? 1 : 0);
+        printf("consistency: current %d Hz %s, DPTimingModeId=%lld (%d Hz), driver selected=%d variable=%d reported=%d -> %s\n",
+               curHz, curVrr ? "ProMotion" : "fixed", (long long)gBuiltinTiming, timingHz(gBuiltinTiming), selected, variable,
+               reported, haveCur && timingOk && driverOk ? "consistent" : "MISMATCH");
     }
     return 0;
 }

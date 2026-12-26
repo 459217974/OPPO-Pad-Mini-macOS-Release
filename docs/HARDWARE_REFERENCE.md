@@ -40,17 +40,22 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 ```bash
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
-                                               # variable=1：「系统设置 → 显示器 → 刷新率」选的是 ProMotion，静止时降到 60 Hz；0：选的是固定刷新率，面板锁在该档
-                                               # 菜单和 ProMotion MacBook Pro 一样：ProMotion 加固定档 144/90/60 Hz，没有单独的固定 120 Hz（120 Hz 是 ProMotion 的上限）
-                                               # 120 Hz 档带 IsPreferred，新装时系统优先选它当默认；升级前选过固定档的，系统保留那一档，要用 ProMotion 就在菜单里选一次
-                                               # kern.opd2515.klog 里的 [disp] mode timing=…：WindowServer 每次下发的档位（1000 = ProMotion）
+                                               # variable=1：ProMotion 生效，静止时降到 60 Hz；0：面板锁在系统设置选的固定档
+                                               # reported=1：控制中心 OPDTouchControl 读到当前模式是 ProMotion（SkyLight IsVRR），写进了 kern.opd2515.promotion
+                                               # ProMotion 生效要同时满足：reported=1、当前档位是 120 Hz、没有启动参数 dpu-vrr=0；控制中心没运行时一直按固定档
+                                               # 菜单是 ProMotion、144、120、90、60 Hz。真 MacBook Pro 没有固定 120 Hz，是因为它的 MobileGestalt SupportsPerseus（APT）为真，
+                                               # QuartzCore 把 120 Hz 档直接建成 ProMotion 模式；平板设备树里没有 /arm-io/disp0 的 supports-apt，这个值为 0，所以多一个固定 120 Hz
+                                               # 固定 120 Hz 和 ProMotion 下发同一个档位（1000），驱动靠 reported 区分，两个都按系统设置执行
+                                               # 新装默认是固定 120 Hz：不开 APT 时，QuartzCore 先在固定档里选默认，ProMotion 模式之后才加进来，120 Hz 档的 IsPreferred 改变不了这一点
+                                               # 升级前保存过的档位系统会保留，要用 ProMotion 就在菜单里选一次
+                                               # kern.opd2515.klog 里的 [disp] mode timing=…：WindowServer 每次下发的档位和当时是否 ProMotion
                                                # merged/split：一次触发发完全部命令 / 逐条发送的次数；merge=0：合并发送失败过，改为逐条
                                                # overrun：命令发完前下一帧已开始；late_seen：发现得晚，无法判断先后
                                                # verify_fail=0、merge_fail=0 只说明选帧率的第 1 条命令（0x2F）生效，其余 8 条用 fps_check 核对
 sudo sysctl -w kern.opd2515.fps_check=1        # 亮屏时运行，约半秒：60/144 Hz 各切两次，读回面板寄存器，比较合并发送与逐条发送，最后回到当前档
 sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不一致，已改为逐条发送；unreadable：读不到或读值不随档位变，不能下结论
                                                # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
-sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭；1 选了 ProMotion 时静止约 1 秒降到 60 Hz，默认）；重启后回到 1
+sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭；1 ProMotion 生效时静止约 1 秒降到 60 Hz，默认）；重启后回到 1
                                                # 启动参数 dpu-vrr=0：系统设置里不出现 ProMotion，只有 60/90/120/144 Hz 固定档
 sudo sysctl -w kern.opd2515.dpu_fault_keep=1   # 屏幕读内存出错（SMMU fault）时只丢那一帧，继续直接显示（默认）；0：出错一次就改为 CPU 复制，直到重启
                                                # 2 秒内超过 8 次：改为 CPU 复制 5 秒再试；连续试 3 次仍这样就复制到重启。重新写 1 会清零

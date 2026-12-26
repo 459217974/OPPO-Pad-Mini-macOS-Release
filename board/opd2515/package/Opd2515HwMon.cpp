@@ -107,6 +107,8 @@ uint32_t opd2515_dpu_get_fps(void);
 uint32_t opd2515_dpu_get_panel_fps(void);
 uint32_t opd2515_dpu_auto_refresh_get(void);
 bool     opd2515_dpu_auto_refresh_set(uint32_t mode);
+void     opd2515_dpu_promotion_report(bool on);
+bool     opd2515_dpu_promotion_reported(void);
 uint32_t opd2515_dpu_auto_refresh_get_idle_ms(void);
 bool     opd2515_dpu_auto_refresh_set_idle_ms(uint32_t ms);
 void     opd2515_dpu_auto_refresh_format(char *buf, uint32_t cap);
@@ -270,6 +272,7 @@ static struct sysctl_oid       gOidChargeSwitch[kOpdChargeSwitches] = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidRefreshHz = {};
 static struct sysctl_oid       gOidAutoRefresh = {};
+static struct sysctl_oid       gOidPromotion = {};
 static struct sysctl_oid       gOidAutoRefreshIdleMs = {};
 static struct sysctl_oid       gOidAutoRefreshStatus = {};
 static struct sysctl_oid       gOidFpsCheck = {};
@@ -1096,6 +1099,16 @@ static int sysctlAutoRefresh(struct sysctl_oid *, void *, int, struct sysctl_req
     return err;
 }
 
+static int sysctlPromotion(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_dpu_promotion_reported() ? 1 : 0;
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != 0 && val != 1) return EINVAL;
+        opd2515_dpu_promotion_report(val == 1);
+    }
+    return err;
+}
+
 static int sysctlAutoRefreshIdleMs(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_dpu_auto_refresh_get_idle_ms());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1646,6 +1659,9 @@ static void registerSysctls() {
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "With ProMotion selected in System Settings, panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");
+    // Written by OPDTouchControl in the console session, which runs as the logged-in user: any user may write it. A wrong value
+    // only lets automatic refresh lower a fixed 120 Hz mode to 60 Hz while the picture is still, or keeps ProMotion at 120 Hz.
+    regChild(&gOidPromotion,   "promotion",    kRwInt,    sysctlPromotion,   "I", "The current macOS mode of the built-in display is ProMotion, as OPDTouchControl reads it from SkyLight (0/1)");
     regChild(&gOidAutoRefreshIdleMs, "auto_refresh_idle_ms", kRwIntRoot, sysctlAutoRefreshIdleMs, "I", "Time without input or moving picture before 60 Hz (500..10000)");
     regChild(&gOidAutoRefreshStatus, "auto_refresh_status", kRoString, sysctlAutoRefreshStatus, "A", "Automatic refresh rate: current rates, switch and failure counts, timings");
     regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");
