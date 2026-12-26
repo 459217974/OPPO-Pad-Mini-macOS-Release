@@ -385,7 +385,18 @@ static void testMalformedLogin() {
            kFvBadArgument);
 }
 
+static void testBootArguments() {
+    assert(fvEnabled(false, 0, 1));   // no aks-fv: on
+    assert(fvEnabled(true, 1, 1));    // aks-fv or aks-fv=1
+    assert(fvEnabled(true, 2, 1));
+    assert(!fvEnabled(true, 0, 1));   // aks-fv=0: off
+    assert(!fvEnabled(false, 0, 0));  // no acm_fastsim
+    assert(!fvEnabled(true, 1, 0));
+    assert(!fvEnabled(false, 0, 2));
+}
+
 int main() {
+    testBootArguments();
     testCrypto();
     testPasswords();
     testDamagedVerifier();
@@ -396,5 +407,5 @@ int main() {
     testScalars();
     testMalformedRequests();
     testMalformedLogin();
-    std::puts("PASS: fv_credential_host_test (crypto vectors, passwords, token, ACM packets, delays, state, scalars)");
+    std::puts("PASS: fv_credential_host_test (boot args, crypto, passwords, token, ACM packets, delays, state, scalars)");
 }

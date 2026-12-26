@@ -2342,7 +2342,7 @@ config_case = """        case 31: // aks_get_configuration
             rc = opd2515_grace_external_method(selector, args);
             break;
 """
-# The account credential selectors go to Opd2515AccountCredential (aks-fv, off by default).
+# The account credential selectors go to Opd2515AccountCredential (on unless the boot argument aks-fv=0).
 fv_selectors = (74, 75, 76, 77, 78, 84, 85)
 require(not any(f'case {n}:' in keyevents_text or f'= {n},' in keyevents_text or f'= {n};' in keyevents_text
                 for n in fv_selectors),

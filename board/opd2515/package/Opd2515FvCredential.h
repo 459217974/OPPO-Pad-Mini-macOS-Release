@@ -29,6 +29,12 @@ constexpr uint32_t kFvNewToken = 74, kFvVerify = 75, kFvNewVerifier = 76, kFvRew
 constexpr uint32_t kFvBlobSize = 78, kFvProtection = 84, kFvBlobState = 85;
 constexpr uint64_t kFvBindToken = 3, kFvOwnersExist = 17, kFvSizeToken = 1, kFvSizeVerifier = 2;
 
+// Whether the boot arguments let the selectors be answered: on unless aks-fv=0, as a Mac always has its credentials.
+// ACM also needs acm_fastsim=1, without which it waits for a Secure Enclave that this device does not have.
+constexpr bool fvEnabled(bool aksFvGiven, uint32_t aksFv, uint32_t acmFastsim) {
+    return (!aksFvGiven || aksFv != 0) && acmFastsim == 1;
+}
+
 constexpr bool isFvSelector(uint32_t selector) {
     return (selector >= kFvNewToken && selector <= kFvBlobSize) || selector == kFvProtection ||
            selector == kFvBlobState;
