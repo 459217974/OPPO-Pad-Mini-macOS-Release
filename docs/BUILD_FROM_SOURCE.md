@@ -263,7 +263,15 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
     --key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
-  发布前先运行 `bash scripts/package_companions.sh` 并提交更新后的套件。源码模式默认从同一提交读取控制中心、手写笔、相机、解锁和硬件检查工具。将输出目录中的五份版本化 `.tar.gz` 与源码包、清单和签名一起上传。旧客户端需先安装带有 `opd-updater 2.1.0` 或更高版本的控制中心并更新守护进程。可选套件只更新已安装的项目。
+  源码模式默认从同一提交读取控制中心、手写笔、相机、解锁和硬件检查工具。发布步骤：
+
+  1. 运行 `bash scripts/package_companions.sh`，用更新器认可的开发者团队（`OPDUpdaterCore.swift` 的 `expectedTeamID`）签名重新打包五份套件，然后提交 `releases/`。套件过期、缺文件或由别的团队签名时，`build_ota_manifest.py` 拒绝生成清单；控制中心和解锁服务必须一起发布。
+  2. 给该提交打版本标签，标签与 `--release` 相同，并且高于平板上的版本。
+  3. 运行上面的命令，把输出目录里的全部文件上传到这个标签的 GitHub Release。
+
+  平板上的更新器低于 2.1.0 时不能安装这种版本，要先装新的控制中心，再运行 `sudo opd-updater install-daemon`。可选套件只更新已安装的项目：解锁服务总是更新，锁屏插件和 `opd-exit` 只在平板上装过时才更新。
+
+  更新先写入 Next 的五个文件并校验，最后才把默认启动项切到 Next；写入期间默认启动项是 Stable，断电后重启会进入 Stable，重新执行更新即可。随行套件在新内核启动后才替换。
 
   每次源码 OTA 都按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
 

@@ -27,12 +27,76 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import tomllib
 from pathlib import Path
+from unittest import mock
 
 RELEASE_ROOT = Path(__file__).resolve().parents[1]
 UPDATER_DIR = RELEASE_ROOT / "tools" / "tablet" / "OPDUpdater"
 BUILD_MANIFEST_PY = RELEASE_ROOT / "scripts" / "build_ota_manifest.py"
 TMPL_TOML = RELEASE_ROOT / "board" / "opd2515" / "configs" / "unixnu.toml.template"
+sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+import build_ota_manifest as bom  # noqa: E402
+
+POWER_LOSS_RC = 86  # OPDPowerLossTest in OPDUpdaterSystem.swift
+
+
+def make_kits(folder: Path, version: str) -> list[tuple[str, str, str, Path]]:
+    """All companion kits with every member that the release needs, unsigned and marked with `version`."""
+    specs = []
+    for cid, (archive, bundle_id, target) in bom.COMPANION_KITS.items():
+        root = folder / cid
+        for member in bom.KIT_MEMBERS[cid]:
+            path = root / member
+            if path.suffix in (".app", ".bundle", ".systemextension"):
+                path = path / "Contents/version.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(version, encoding="utf-8")
+        raw = subprocess.check_output(["tar", "-C", str(root), "-cf", "-", *sorted(p.name for p in root.iterdir())])
+        (folder / archive).write_bytes(subprocess.check_output(["zstd", "-c"], input=raw))
+        specs.append((cid, bundle_id, target, folder / archive))
+    return specs
+
+
+def boot_config_with(text: str, entry_id: str, args: str) -> str:
+    """The boot configuration with `entry_id` as the default and with `args`."""
+    out, current, boot = [], "", False
+    for line in text.splitlines():
+        key = line.split("=")[0].strip()
+        if line.strip().startswith("["):
+            boot, current = line.strip() == "[boot]", ""
+        elif key == "id":
+            current = line.split('"')[1]
+        elif key == "default" and boot:
+            line = f'default = "{entry_id}"'
+        elif key == "args" and current == entry_id:
+            line = f'args = "{args}"'
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def run_manifest_builder(args: list[str], kits: Path | None = None) -> str:
+    """Run build_ota_manifest.py in this process, without the check of the kit signatures. With `kits`, the committed kits
+    are replaced by the ones in that folder. Returns the public key."""
+    import contextlib
+    import io
+
+    read_commit_file = bom._read_commit_file
+
+    def read(repo: Path, commit: str, rel: str) -> bytes | None:
+        if kits is not None and rel.startswith("releases/companion/"):
+            return (kits / Path(rel).name).read_bytes()
+        return read_commit_file(repo, commit, rel)
+
+    out = io.StringIO()
+    with (
+        mock.patch.object(bom, "verify_companion_kit"),
+        mock.patch.object(bom, "_read_commit_file", read),
+        mock.patch.object(sys, "argv", [str(BUILD_MANIFEST_PY), *args]),
+        contextlib.redirect_stdout(out),
+    ):
+        assert bom.main() == 0
+    return next(line.split("->")[-1].strip() for line in out.getvalue().splitlines() if "Public Key" in line)
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -386,8 +450,10 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         self.assertEqual(rc, 0, res)
         self.assertEqual(res["data"]["defaultEntry"], "macos-stable")
 
-    def _start_mock_github_server(self, tag: str, assets_dir: Path):
-        """Start a local HTTP server emulating GitHub Releases API + asset downloads."""
+    def _start_mock_github_server(self, tag: str, assets_dir: Path, damage: dict[str, str] | None = None):
+        """Start a local HTTP server emulating GitHub Releases API + asset downloads.
+
+        `damage` names assets that are cut off in the middle ("cut") or arrive with a wrong byte ("flip")."""
         import http.server
         import socketserver
         import threading
@@ -430,6 +496,11 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                         self.send_response(200)
                         self.send_header("Content-Length", str(len(data)))
                         self.end_headers()
+                        kind = (damage or {}).get(name)
+                        if kind == "cut":
+                            data = data[:len(data) // 2]
+                        elif kind == "flip":
+                            data = bytes([data[0] ^ 1]) + data[1:]
                         self.wfile.write(data)
                         return
                 self.send_response(404)
@@ -557,7 +628,6 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         key_file.write_text(key_seed.hex() + "\n", encoding="utf-8")
 
         # Prepare a real VROOTB01 bundle signed with a local installation owner key (different from official vroot!)
-        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
         import ota_local_build as olb
         import prepare_runtime_inputs as pri
 
@@ -585,11 +655,10 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         self.assertNotEqual(official_vroot_sha, local_vroot_sha)
 
         ota_out = work / "ota-src"
-        out = subprocess.check_output(
+        make_kits(work / "kits", "new")
+        pub_hex = run_manifest_builder(
             [
-                sys.executable,
-                str(BUILD_MANIFEST_PY),
-                "--mode", "source-build",
+                "--mode", "source-build", "--allow-stale-companions",
                 "--release", "v0.4.2",
                 "--git-sha", "d00d0402",
                 "--required-vroot-sha256", official_vroot_sha,
@@ -597,9 +666,8 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 "--key", str(key_file),
                 "--out", str(ota_out),
             ],
-            text=True,
+            kits=work / "kits",
         )
-        pub_hex = next(l.split("->")[-1].strip() for l in out.splitlines() if "Public Key" in l)
         src_manifest_obj = json.loads((ota_out / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(src_manifest_obj["required_root_vroot_sha256"], official_vroot_sha)
         self.assertEqual(src_manifest_obj["required_root_content_sha256"], pri.PINNED_ROOT_CONTENT_SHA256)
@@ -617,6 +685,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                      "usr/local/bin", "Users/macos/Library/LaunchAgents",
                      "Users/macos/Library/OPDCamera/OPDCamera.systemextension", "Users/macos/bin"):
             (installed / path).mkdir(parents=True)
+        (installed / "Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd").write_bytes(b"old")
         vault = installed / "Library/Application Support/org.unixnu.OPDUnlock/vault.json"
         vault.write_bytes(b"keep")
         cli = installed / "Users/macos/bin/opd-hw-check"
@@ -794,6 +863,254 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    # -- Updates that are interrupted ---------------------------------------------------------------------------------
+
+    PAYLOADS = ("kernel.macho", "kernel.macho.adt", "kernel.macho.vroot", "kernel.macho.trustcache", "kernel.macho.gpuaddon")
+    UNLOCK = "Library/Application Support/org.unixnu.OPDUnlock"
+    PLUGIN = "Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle/Contents/version.txt"
+    KIT_FILES = (
+        "Applications/OPDTouchControl.app/Contents/version.txt",
+        "Applications/OPDPenBridge.app/Contents/version.txt",
+        "Users/macos/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist",
+        "Users/macos/Library/OPDCamera/OPDCamera.systemextension/Contents/version.txt",
+        "Users/macos/Library/LaunchAgents/org.unixnu.opd-camera.plist",
+        "Users/macos/bin/opd-hw-check",
+        f"{UNLOCK}/opd-unlockd",
+        f"{UNLOCK}/restore_authdb.sh",
+        f"{UNLOCK}/plugin/OPDUnlockPlugin.bundle/Contents/version.txt",
+        "usr/local/bin/opd-unlock-ctl",
+        "Library/LaunchDaemons/org.unixnu.opd-unlockd.plist",
+    )
+    EXIT_FILES = (f"{UNLOCK}/opd-exit", "Library/LaunchDaemons/org.unixnu.opd-exit.plist")
+
+    def _signed_release(self, work: Path) -> tuple[Path, str]:
+        """v0.6.0 with a complete kernel set and all kits."""
+        key = work / "key"
+        key.write_text(hashlib.sha256(b"interrupted update test").hexdigest(), encoding="utf-8")
+        image = work / "boot.img"
+        make_synthetic_boot_img(image, {n: f"new {n}".encode() for n in self.PAYLOADS}, "cpus=8 set=new")
+        out = work / "release"
+        args = ["--boot-img", str(image), "--release", "v0.6.0", "--git-sha", "cafe0600", "--min-efi-version", "",
+                "--key", str(key), "--out", str(out)]
+        for _, _, _, archive in make_kits(work / "kits", "new"):
+            args += ["--companion", str(archive)]
+        return out, run_manifest_builder(args)
+
+    def _old_tablet(self, root: Path, pub_hex: str) -> dict[str, str]:
+        """A tablet that runs v0.5.2 from the next slot, with another complete set in the stable slot."""
+        toml = TMPL_TOML.read_text(encoding="utf-8").replace("@KERNEL_ARGS@", "cpus=8 set=stable")
+        toml = boot_config_with(toml, "macos-next", "cpus=8 set=next")
+        files = {"EFI/UniXNU/unixnu.toml": toml, "EFI/UniXNU/IDENTITY.BIN": "identity",
+                 "EFI/UniXNU/Payloads/scratch-data.img": "user data", "EFI/UniXNU/Drivers/DarwinBoot.efi": "old"}
+        for slot in ("stable", "next"):
+            for name in self.PAYLOADS:
+                files[f"EFI/UniXNU/Payloads/{name.replace('kernel', f'kernel-{slot}', 1)}"] = f"{slot} {name}"
+        for name in self.KIT_FILES:
+            if "/plugin/" not in name:  # kits before the optional lock screen had no packaged plugin
+                files[f"installed/{name}"] = "old"
+        files[f"installed/{self.UNLOCK}/vault.json"] = "secret"
+        for name, text in files.items():
+            path = root / "esp" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return {
+            "OPD_OTA_SUPPORT_DIR": str(root / "state"),
+            "OPD_OTA_MOCK_ESP_DIR": str(root / "esp"),
+            "OPD_OTA_PUBKEY_HEX": pub_hex,
+            "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+            "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+            **self._boot("next", "one"),
+        }
+
+    @staticmethod
+    def _boot(slot: str, session: str, new: bool = False) -> dict[str, str]:
+        version = "release=v0.6.0 git=cafe0600" if new else "release=v0.5.2 git=0000aaaa"
+        return {
+            "OPD_OTA_MOCK_BOOT_SESSION": session,
+            "OPD_OTA_MOCK_BUILD_INFO": f"{version} abi=v1 boot=esp vroot=any esp_found=1 esp_rw=0",
+            "OPD_OTA_MOCK_BOOT_GUARD": f"sdam=1 sz=0x04 wr=1 state=valid slot={slot} pending=0 fails=0 tripped=0 wdog=0 "
+                                       "timeout=120 ws_pid=100 confirmed=1 raw=0x0",
+        }
+
+    def _boot_set(self, root: Path) -> str:
+        """The set that the next boot starts. Fails unless all of its files and its arguments belong together."""
+        esp = root / "esp/EFI/UniXNU"
+        config = tomllib.loads((esp / "unixnu.toml").read_text(encoding="utf-8"))
+        entry = next(e for e in config["entry"] if e["id"] == config["boot"]["default"])
+        sets = {(esp / (entry["path"] + n[len("kernel.macho"):])).read_text(encoding="utf-8").split()[0] for n in self.PAYLOADS}
+        sets.add(entry["args"].split("set=")[1].split()[0])
+        self.assertEqual(len(sets), 1, f"{config['boot']['default']} mixes {sets}")
+        return sets.pop()
+
+    def _kit_versions(self, root: Path, names: tuple[str, ...] | None = None) -> set[str]:
+        base = root / "esp/installed"
+        return {(base / n).read_text(encoding="utf-8") for n in names or self.KIT_FILES if (base / n).exists()}
+
+    def _assert_untouched(self, root: Path) -> None:
+        for name, text in (("EFI/UniXNU/IDENTITY.BIN", "identity"), ("EFI/UniXNU/Payloads/scratch-data.img", "user data"),
+                           (f"installed/{self.UNLOCK}/vault.json", "secret")):
+            self.assertEqual((root / "esp" / name).read_text(encoding="utf-8"), text)
+
+    def test_power_loss_at_every_step_of_an_update(self) -> None:
+        work = self.td / "power-loss"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        stage = ["stage-next", "--local", str(release), "--json"]
+
+        def lose_power(prepare, cmd: list[str], check) -> int:
+            """Run `cmd` with a power loss after every replaced file in turn, until it gets through."""
+            for step in range(1, 60):
+                root = work / f"{cmd[0]}-{step}"
+                env = self._old_tablet(root, pub_hex)
+                env.update(prepare(root, env))
+                rc, res = self._run_updater(cmd, {**env, "OPD_OTA_TEST_POWER_LOSS_AFTER": str(step)})
+                with self.subTest(cmd=cmd[0], step=step):
+                    if rc != POWER_LOSS_RC:
+                        self.assertEqual(rc, 0, res)
+                        return step - 1
+                    self._assert_untouched(root)
+                    check(root, env)
+            self.fail(f"{cmd[0]} never finished")
+
+        def staged(root: Path, env: dict[str, str]) -> dict[str, str]:
+            rc, res = self._run_updater(stage, env)
+            self.assertEqual(rc, 0, res)
+            return self._boot("next", "two", new=True)
+
+        def committed(root: Path, env: dict[str, str]) -> dict[str, str]:
+            env = {**env, **staged(root, env)}
+            rc, res = self._run_updater(["commit-pending", "--json"], env)
+            self.assertEqual((rc, res["data"]["action"]), (0, "committed"), res)
+            return env
+
+        def after_stage(root: Path, env: dict[str, str]) -> None:
+            booted = self._boot_set(root)
+            self.assertIn(booted, ("stable", "new"))
+            env = {**env, **self._boot("next" if booted == "new" else "stable", "two", new=booted == "new")}
+            rc, res = self._run_updater(["commit-pending", "--json"], env)
+            self.assertEqual((rc, res["data"]["action"]), (0, "committed" if booted == "new" else "rolled_back_kept_old"))
+            self.assertEqual(self._kit_versions(root), {"new" if booted == "new" else "old"})
+            rc, res = self._run_updater(stage, env)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(self._boot_set(root), "new")
+            self.assertLessEqual(len(list((root / "state/pending").iterdir())), 1)
+
+        def after_commit(root: Path, env: dict[str, str]) -> None:
+            rc, res = self._run_updater(["commit-pending", "--json"], env)
+            self.assertEqual((rc, res["data"]["action"]), (0, "committed"), res)
+            self.assertEqual(self._kit_versions(root), {"new"})
+
+        def after_promote(root: Path, env: dict[str, str]) -> None:
+            self.assertEqual(self._boot_set(root), "new")
+            rc, res = self._run_updater(["promote-stable", "--json"], env)
+            self.assertEqual((rc, res["data"]["defaultEntry"]), (0, "macos-stable"), res)
+            self.assertEqual(self._boot_set(root), "new")
+
+        self.assertGreaterEqual(lose_power(lambda *_: {}, stage, after_stage), 7)
+        self.assertGreaterEqual(lose_power(staged, ["commit-pending", "--json"], after_commit), len(self.KIT_FILES))
+        self.assertGreaterEqual(lose_power(committed, ["promote-stable", "--json"], after_promote), 6)
+
+    def test_update_from_the_previous_release(self) -> None:
+        work = self.td / "upgrade"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        env = self._old_tablet(work, pub_hex)
+        installed = work / "esp/installed"
+        rc, res = self._run_updater(["status", "--json"], env)
+        self.assertTrue(res["data"]["canPromoteStable"])
+        rc, res = self._run_updater(["stage-next", "--local", str(release), "--json"], env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(self._boot_set(work), "new")
+        self.assertEqual(self._kit_versions(work), {"old"})
+        # The new files have not started yet, so they must not become the stable slot.
+        self.assertFalse(res["data"]["canPromoteStable"])
+
+        env.update(self._boot("next", "two", new=True))
+        rc, res = self._run_updater(["commit-pending", "--json"], env)
+        self.assertEqual((rc, res["data"]["action"]), (0, "committed"), res)
+        self.assertEqual(self._kit_versions(work), {"new"})
+        self.assertTrue(all((installed / n).exists() for n in self.KIT_FILES))
+        # What was not chosen at installation stays away.
+        self.assertFalse(any((installed / n).exists() for n in (self.PLUGIN, *self.EXIT_FILES)))
+        self.assertTrue(res["data"]["status"]["canPromoteStable"])
+        self._assert_untouched(work)
+
+        # What was chosen is updated.
+        for name in (self.PLUGIN, *self.EXIT_FILES):
+            (installed / name).parent.mkdir(parents=True, exist_ok=True)
+            (installed / name).write_text("old", encoding="utf-8")
+        rc, res = self._run_updater(["update-companions", "--from", str(release), "--json"], env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(self._kit_versions(work, (*self.KIT_FILES, self.PLUGIN, *self.EXIT_FILES)), {"new"})
+
+    def test_bad_downloads_and_signatures_change_nothing(self) -> None:
+        work = self.td / "bad-download"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        env = self._old_tablet(work, pub_hex)
+        damage: dict[str, str] = {}
+        srv, env["OPD_OTA_GITHUB_API"] = self._start_mock_github_server("v0.6.0", release, damage)
+        stage = ["stage-next", "--release", "v0.6.0", "--json"]
+
+        def refused(expected: str) -> None:
+            before = {p: p.read_bytes() for p in (work / "esp").rglob("*") if p.is_file()}
+            rc, res = self._run_updater(stage, env)
+            self.assertNotEqual(rc, 0, res)
+            self.assertIn(expected, res["detail"])
+            self.assertEqual(before, {p: p.read_bytes() for p in (work / "esp").rglob("*") if p.is_file()})
+            self.assertFalse((work / "state/pending").exists())
+
+        manifest, signature = release / "manifest.json", release / "manifest.json.sig"
+        good = manifest.read_bytes(), signature.read_bytes()
+        try:
+            for name in ("opd2515-v0.6.0-kernel.macho.gpuaddon", "opd-hw-check-v0.6.0.tar.gz"):
+                for kind, expected in (("cut", "request failed"), ("flip", "SHA-256 mismatch")):
+                    with self.subTest(asset=name, damage=kind):
+                        damage.clear()
+                        damage[name] = kind
+                        refused(expected)
+            damage.clear()
+
+            with self.subTest("manifest changed after signing"):
+                manifest.write_bytes(good[0].replace(b"cafe0600", b"cafe0601"))
+                refused("Ed25519")
+            with self.subTest("signed with another key"):
+                import base64
+                manifest.write_bytes(good[0])
+                signature.write_bytes(base64.b64encode(bom.ed25519_sign_and_pubkey(good[0], b"x" * 32)[0]))
+                refused("Ed25519")
+            manifest.write_bytes(good[0])
+            signature.write_bytes(good[1])
+
+            rc, res = self._run_updater(stage, env)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(self._boot_set(work), "new")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_kits_of_another_team_are_refused(self) -> None:
+        work = self.td / "other-team"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        env = self._old_tablet(work, pub_hex)
+        install = ["update-companions", "--from", str(release), "--json"]
+        # The kits of this test carry no signature.
+        rc, res = self._run_updater(install, {**env, "OPD_OTA_ALLOW_ADHOC_TEST": ""})
+        self.assertNotEqual(rc, 0)
+        self.assertIn("code-signature check failed", res["detail"])
+        manifest = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
+        manifest["companions"][-1]["team_id"] = "NCZGHKR266"
+        data = json.dumps(manifest).encode()
+        (release / "manifest.json").write_bytes(data)
+        import base64
+        seed = bom.load_ed25519_seed(work / "key")
+        (release / "manifest.json.sig").write_bytes(base64.b64encode(bom.ed25519_sign_and_pubkey(data, seed)[0]))
+        rc, res = self._run_updater(install, env)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("NCZGHKR266", res["detail"])
+        self.assertEqual(self._kit_versions(work), {"old"})
 
 
 if __name__ == "__main__":

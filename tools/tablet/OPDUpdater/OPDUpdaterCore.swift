@@ -275,8 +275,9 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
 
     func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
         if build.release != "unknown" {
-            return OPDSemVer.compare(release, build.release) > 0 ||
-                (!gitSha.isEmpty && !build.git.hasPrefix(gitSha))
+            // An older release is never an update, although its revision differs as well.
+            let order = OPDSemVer.compare(release, build.release)
+            return order > 0 || (order == 0 && !gitSha.isEmpty && !build.git.hasPrefix(gitSha))
         }
 
         // "unknown" has no version ordering. A signed release may still differ
@@ -538,6 +539,8 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var lastCommittedRelease: String?
     public var lastCommittedGitSha: String?
     public var installedCompanionSha256: [String: String]
+    /// `kern.bootsessionuuid` of the boot that last wrote to the next slot. Nil when unknown, as in state files without the field.
+    public var nextWrittenBootSession: String?
 
     public init(
         pendingCommit: OPDPendingCommitRecord? = nil,

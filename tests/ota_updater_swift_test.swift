@@ -171,7 +171,9 @@ private func testDifferentialPlanner() {
     }
     target.gitSha = local.git
     expect(offered(upToDate, build: OPDBuildInfo(release: "v0.5.1", git: local.git)), "known newer version")
-    expect(!offered(installedApps, build: OPDBuildInfo(release: "v0.5.3", git: local.git)), "known older version")
+    for git in [local.git, "0badc0de"] {
+        expect(!offered(installedApps, build: OPDBuildInfo(release: "v0.5.3", git: git)), "older release offered over git=\(git)")
+    }
     target.otaMode = "source_build"
     target.sourceBuild = OPDOtaSourceBuild(commit: "64989a4ea8e8cab63a01ccf6b0073077da7ee955",
         sourceTarballAsset: "src.tar.gz", sourceTarballSha256: "src", sourceTarballSize: 42)
