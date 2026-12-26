@@ -1497,7 +1497,7 @@ def gate_c_host_unit_test(
                 "test_root_read",
                 root_read_test,
                 [ROOT / "tests/root_read_host_test.cpp", PKG_DIR / "Opd2515RootWindows.cpp", PKG_DIR / "VrootTableCache.h",
-                 *sorted((ROOT / "tests/host_shims").rglob("*.h"))],
+                 PKG_DIR / "Opd2515RootVolname.h", *sorted((ROOT / "tests/host_shims").rglob("*.h"))],
             )
         )
 
@@ -1635,6 +1635,16 @@ def gate_c_host_unit_test(
                 "test_build_shngroot",
                 shng_test,
                 [ROOT / "scripts/build_shngroot.py"],
+            )
+        )
+
+    root_volname_test = ROOT / "tests/test_root_volname.py"
+    if run_portable and root_volname_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_root_volname",
+                root_volname_test,
+                [ROOT / "scripts/root_volname_pin.py", ROOT / "scripts/build_shngroot.py", PKG_DIR / "Opd2515RootVolname.h"],
             )
         )
 

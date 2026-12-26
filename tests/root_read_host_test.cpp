@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of the request path of Opd2515RootWindows.cpp (kern.opd2515.root_read). tests/test_root_read.py cuts it out of the
-// driver into root_read_types.inc and root_read_members.inc. The disk is memory, the hashes are not SHA-256 but as strict here.
+// Host test of the request path of Opd2515RootWindows.cpp (kern.opd2515.root_read) and of the volume name it hands APFS
+// (kern.opd2515.root_volname, Opd2515RootVolname.h). tests/test_root_read.py cuts it out of the driver into
+// root_read_types.inc and root_read_members.inc. The disk is memory, the hashes are not SHA-256 but as strict here.
 #undef NDEBUG
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -154,15 +155,22 @@ int vr_verify_block(const vr_view *v, uint64_t index, const void *data, size_t n
     return memcmp(digest, v->hashes + index * 32, 32) == 0 ? VR_OK : VR_BLOCK;
 }
 #include "VrootTableCache.h"
+#include "Opd2515RootVolname.h"
 
 extern "C" {
 volatile uint32_t opd2515_root_window_integrity_failures = 0;
 volatile uint32_t opd2515_root_window_read_failures = 0;
 volatile uint64_t opd2515_root_window_verified_blocks = 0;
 volatile uint64_t opd2515_root_window_requests = 0;
+volatile uint32_t opd2515_root_volname = 1;
+volatile uint32_t opd2515_root_volname_windows = 0;
+volatile uint64_t opd2515_root_volname_replaced = 0;
+volatile uint64_t opd2515_root_volname_off = 0;
+volatile uint64_t opd2515_root_volname_other = 0;
 uint32_t opd2515_root_read_get(void);
 int opd2515_root_read_set(uint32_t level);
 void opd2515_root_read_format(char *buf, uint32_t cap);
+void opd2515_root_volname_format(char *buf, uint32_t cap);
 }
 class Opd2515RootWindow;
 
@@ -178,6 +186,7 @@ public:
     struct vr_view verified = {};
     struct VrootTable table = {};
     VrootShared *shared = nullptr;
+    const opd_volname::Pin *volnamePin = nullptr;
     static constexpr unsigned kReadPool = 8;
     unsigned char *snapshotPool[kReadPool] = {};
     uint32_t pieceBytes = 0, poolInUseMask = 0;
@@ -476,13 +485,156 @@ void offWithRequestsWaiting() {
     assert(own.done == 1 && own.good() && w->poolInUseMask == 0);
 }
 
+// ---- Volume name -------------------------------------------------------------------------------------------------------
+
+// Block `b` of the window becomes `data`, with the hash tables that go with it.
+void setBlock(uint64_t b, const std::vector<uint8_t> &data) {
+    assert(data.size() == 4096);
+    memcpy(&gDisk[(kHead + b) * 4096], data.data(), 4096);
+    fakeSha(data.data(), 4096, &gHashes[b * 32]);
+    memcpy(&gDisk[(kHead + kTable) * 4096], gHashes.data(), gHashes.size());
+    const uint64_t page = b * 32 / 4096;
+    fakeSha(&gHashes[page * 4096], 4096, &gPageHashes[page * 32]);
+}
+
+uint64_t storedSum(const uint8_t *block) {
+    uint64_t sum = 0;
+    for (unsigned i = 0; i < 8; ++i) sum |= uint64_t(block[i]) << (8 * i);
+    return sum;
+}
+
+void volname() {
+    using namespace opd_volname;
+    // Fletcher-64 as APFS stores it (values of scripts/root_volname_pin.py, which checks it on Apple's images)
+    std::vector<uint8_t> v(4096);
+    for (size_t i = 0; i < v.size(); ++i) v[i] = uint8_t(i * 7 + 3);
+    assert(fletcher64(v.data(), 4096) == 0x5693ee3ff7a83be8ull);
+    std::fill(v.begin(), v.end(), 0);
+    assert(fletcher64(v.data(), 4096) == ~0ull);
+
+    // Only the SystemOS window of a pinned image has a pin.
+    const Pin &known = kPins[0];
+    assert(std::string(known.build) == "26C91" && known.block == 107341);
+    assert(pinFor("SystemOS", known.imageSha) == &known);
+    assert(!pinFor("OS", known.imageSha) && !pinFor("App", known.imageSha) && !pinFor(nullptr, known.imageSha));
+    uint8_t other[32];
+    memcpy(other, known.imageSha, 32);
+    other[31] ^= 1;
+    assert(!pinFor("SystemOS", other));
+
+    // A volume superblock with a name and a good checksum at block 300
+    constexpr uint64_t kSb = 300;
+    std::mt19937_64 rng(11);
+    std::vector<uint8_t> sb(4096);
+    for (uint8_t &x : sb) x = uint8_t(rng());
+    memcpy(&sb[0x20], "APSB", 4);
+    memset(&sb[kNameOffset], 0, kNameBytes);
+    memcpy(&sb[kNameOffset], "FizzC26C91.arm64eSystemCryptex", 30);
+    const uint64_t sum = fletcher64(sb.data(), 4096);
+    for (unsigned i = 0; i < 8; ++i) sb[i] = uint8_t(sum >> (8 * i));
+    setBlock(kSb, sb);
+    std::vector<uint8_t> named = sb;
+    memset(&named[kNameOffset], 0, kNameBytes);
+    memcpy(&named[kNameOffset], "Macintosh HD", 12);
+    const uint64_t namedSum = fletcher64(named.data(), 4096);
+    for (unsigned i = 0; i < 8; ++i) named[i] = uint8_t(namedSum >> (8 * i));
+    assert(storedSum(named.data()) == fletcher64(named.data(), 4096) && namedSum != sum);
+
+    Pin pin = {"test", {}, kSb, {}};
+    fakeSha(sb.data(), 4096, pin.blockSha);
+    const std::vector<uint8_t> disk = gDisk;
+    auto counts = [](uint64_t replaced, uint64_t off, uint64_t other) {
+        return opd2515_root_volname_replaced == replaced && opd2515_root_volname_off == off &&
+               opd2515_root_volname_other == other;
+    };
+    // `expect` is what the reader gets from sector `at` on: the disk, with the named block where it lies in the request.
+    auto expectAt = [&](uint64_t at, uint64_t count, bool replaced) {
+        std::vector<uint8_t> want(&gDisk[kHead * 4096 + at * 512], &gDisk[kHead * 4096 + (at + count) * 512]);
+        for (uint64_t i = 0; i < want.size(); ++i) {
+            const uint64_t pos = at * 512 + i;
+            if (replaced && pos / 4096 == kSb) want[i] = named[pos % 4096];
+        }
+        return want;
+    };
+    for (int cached = 0; cached < 2; ++cached) {
+        opd2515_root_volname_replaced = opd2515_root_volname_off = opd2515_root_volname_other = 0;
+        Opd2515RootWindow *w = makeWindow(cached != 0);
+        w->volnamePin = &pin;
+        for (uint32_t level = 0; level <= 1; ++level) {
+            assert(opd2515_root_read_set(level) == 0);
+            const uint64_t base = opd2515_root_volname_replaced;
+            // The whole block, a request that holds it among others, the sector with the name (0x2C0..0x3C0) and one
+            // without a change: each is read with the whole block, so each counts.
+            const uint64_t at[] = {kSb * 8, kSb * 8 - 1000, kSb * 8 + 1, kSb * 8 + 5}, count[] = {8, 2048, 1, 1};
+            for (unsigned i = 0; i < 4; ++i) {
+                Request r;
+                r.start(w, at[i], count[i]);
+                r.wait();
+                assert(r.status == kIOReturnSuccess && r.buffer.data == expectAt(at[i], count[i], true));
+            }
+            assert(counts(base + 4, 0, 0));
+            // Requests without the block do not count.
+            Request e;
+            e.start(w, (kSb + 1) * 8, 512);
+            assert(e.good() && counts(base + 4, 0, 0));
+        }
+        // The first sector holds the checksum, so it changes too.
+        Request first;
+        first.start(w, kSb * 8, 1);
+        first.wait();
+        assert(first.status == kIOReturnSuccess && first.buffer.data == expectAt(kSb * 8, 1, true));
+        assert(memcmp(first.buffer.data.data(), named.data(), 8) == 0 && memcmp(first.buffer.data.data(), sb.data(), 8) != 0);
+        const uint64_t replaced = opd2515_root_volname_replaced;
+
+        // Off: Apple's block
+        opd2515_root_volname = 0;
+        Request off;
+        off.start(w, kSb * 8, 8);
+        assert(off.good() && counts(replaced, 1, 0));
+        opd2515_root_volname = 1;
+
+        // A block with another SHA-256 than the pin's stays as it is.
+        pin.blockSha[0] ^= 1;
+        Request changed;
+        changed.start(w, kSb * 8, 8);
+        assert(changed.good() && counts(replaced, 1, 1));
+        pin.blockSha[0] ^= 1;
+
+        // Without a pin nothing changes and nothing counts.
+        w->volnamePin = nullptr;
+        Request none;
+        none.start(w, kSb * 8, 8);
+        assert(none.good() && counts(replaced, 1, 1));
+        w->volnamePin = &pin;
+
+        // A block that fails the hash check is refused before the name is looked at.
+        const uint32_t failures = opd2515_root_window_integrity_failures;
+        gDisk[(kHead + kSb) * 4096 + 0x2C0] ^= 1;
+        Request bad;
+        bad.start(w, kSb * 8, 8);
+        bad.wait();
+        assert(bad.status == kIOReturnNotPrivileged && bad.bytes == 0 && counts(replaced, 1, 1) &&
+               opd2515_root_window_integrity_failures == failures + 1);
+        gDisk[(kHead + kSb) * 4096 + 0x2C0] ^= 1;
+
+        // The disk itself is never changed.
+        assert(gDisk == disk);
+        assert(opd2515_root_read_set(0) == 0);
+    }
+
+    char text[128];
+    opd2515_root_volname_format(text, sizeof(text));
+    assert(std::string(text) == "on=1 windows=0 replaced=" + std::to_string(opd2515_root_volname_replaced) +
+                                " off=1 other=1");
+}
+
 }  // namespace
 
 #include <sys/wait.h>
 
 int main() {
     makeDisk();
-    void (*const scenarios[])() = {off, bigPieces, threads, failures, changesUnderLoad, noThreads, offWithRequestsWaiting};
+    void (*const scenarios[])() = {off, bigPieces, threads, failures, changesUnderLoad, noThreads, offWithRequestsWaiting, volname};
     unsigned ran = 0;
     for (auto *fn : scenarios) {
         fflush(nullptr);
@@ -500,6 +652,6 @@ int main() {
         }
         ++ran;
     }
-    std::printf("PASS: root_read_host_test (%u scenarios: off, 1 MB pieces, threads, failures, changes under load, no memory for threads, off with requests waiting)\n", ran);
+    std::printf("PASS: root_read_host_test (%u scenarios: off, 1 MB pieces, threads, failures, changes under load, no memory for threads, off with requests waiting, volume name)\n", ran);
     return 0;
 }

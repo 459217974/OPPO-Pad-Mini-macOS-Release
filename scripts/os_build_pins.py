@@ -60,6 +60,7 @@ FILES: dict[str, tuple[str, ...]] = {
     "tests/ota_updater_swift_test.swift": (TEST,),
     "tests/root_policies_host_test.cpp": (TEST,),
     "tests/test_cs_bitmap_text_fixup.py": (TEST,),
+    "tests/test_root_volname.py": (TEST,),
     "tests/test_runtime_inputs_helper.py": (TEST,),
     "tests/test_unixnu_kernel_patches.py": (TEST,),
     "tests/wifi_host_test.cpp": (TEST,),
@@ -71,6 +72,8 @@ FILES: dict[str, tuple[str, ...]] = {
 # Files that belong to a build of [os_overrides] only.
 EXTRA_FILES: dict[str, tuple[str, ...]] = {
     "board/opd2515/os-profiles/macos-27.3.1-26C91/xnuprelink.patch": (ABI,),
+    "board/opd2515/package/Opd2515RootVolname.h": (RULE, VALUE),
+    "tests/root_read_host_test.cpp": (TEST,),
     "tests/test_os_build_tools.py": (TEST,),
 }
 

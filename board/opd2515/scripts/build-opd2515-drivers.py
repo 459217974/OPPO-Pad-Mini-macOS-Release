@@ -3607,6 +3607,7 @@ sources = [
     root_policies_src,
     root_windows_src,
     KITS / 'VrootTableCache.h',
+    KITS / 'Opd2515RootVolname.h',
     ABI_PATH,
     AES_ABI_PATH,
     ETH_ABI_PATH,
