@@ -265,6 +265,13 @@ echo "==> [5/5] Signing appex, opd-updater helper & app..."
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
 SIGN_ID="${OPD_CODESIGN_ID:-}"
 SIGN_DESC="explicit"
+# The Developer ID of the team opd-updater accepts comes first (as scripts/package_companions.sh picks it), so a
+# keychain holding several teams' identities signs with this project's team.
+UPDATER_TEAM="$(sed -n 's/.*expectedTeamID = "\([A-Z0-9]*\)".*/\1/p' "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift")"
+if [ -z "$SIGN_ID" ] && [ -n "$UPDATER_TEAM" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v team="($UPDATER_TEAM)" '/Developer ID Application:/ && index($2, team) { print $2; exit }')"
+  [ -n "$SIGN_ID" ] && SIGN_DESC="Developer ID Application, team $UPDATER_TEAM (stable TCC identity)"
+fi
 if [ -z "$SIGN_ID" ]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
   [ -n "$SIGN_ID" ] && SIGN_DESC="Developer ID Application (stable TCC identity)"
