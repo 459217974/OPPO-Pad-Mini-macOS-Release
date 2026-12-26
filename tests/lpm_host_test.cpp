@@ -5,6 +5,8 @@
 #include <cstring>
 #include <initializer_list>
 #include "Opd2515LpmProto.h"
+#include "Opd2515WakeSource.h"
+#include "qcom/QcomScm.h"
 
 using namespace opd2515_lpm;
 
@@ -469,7 +471,62 @@ static void testGrid() {
     CHECK(n > 0u && n < 16u);                                             // lasting load below a full core ends it too
 }
 
+// The remote processors' clients and signals: live.dts (`mboxes` / `interrupts-extended` of the SMP2P and GLINK nodes).
+static void testWakeSources() {
+    using namespace opd2515_wake;
+    const struct { uint32_t client, signal; const char *name; } k[] = {
+        {QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP, "aop-qmp"}, {13u, 2u, "soccp-smp2p"}, {13u, 0u, "soccp-glink"},
+        {QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P, "adsp-smp2p"}, {3u, 0u, "adsp-glink"}, {17u, 2u, "wpss-smp2p"}, {17u, 0u, "wpss-glink"},
+    };
+    CHECK(sizeof(k) / sizeof(k[0]) == kKnown && kNoId == QCOM_IPCC_NONE);
+    for (const auto &e : k) CHECK(std::strcmp(sourceName(sourceOf(qcom_ipcc_id(e.client, e.signal))), e.name) == 0);
+
+    const uint32_t soccp = qcom_ipcc_id(13u, 0u), adsp = qcom_ipcc_id(3u, 0u);
+    WakeLog w = {};
+    const auto handler = [&w](std::initializer_list<uint32_t> ids) { // as ipccIrqHandler() reads them, up to the empty answer
+        uint32_t n = 0u;
+        for (uint32_t id : ids) w.take(id, n++ == 0u);
+        w.take(kNoId, n == 0u);
+    };
+    handler({soccp, adsp});                                              // awake: rings, no wake
+    const Counts then = w.n;
+    w.woke();
+    handler({soccp, adsp});
+    handler({soccp});                                                    // the answer to a question, still awake
+    w.woke();
+    handler({0x00060000u});
+    w.woke();
+    handler({});
+    CHECK(w.lastId == kNoId && w.otherId == 0x00060000u && w.armed == 0u);
+    char buf[160];
+    (void)formatCounts(buf, sizeof(buf), 0u, since(w.n, then));
+    CHECK(std::strcmp(buf, "ipcc=3 soccp-glink=1/2 adsp-glink=0/1 other=1/1 empty=1/1") == 0);
+
+    for (uint32_t cap = 1u; cap < 70u; ++cap) {                          // cut short, never past the end
+        std::memset(buf, 'x', sizeof(buf));
+        const uint32_t n = formatCounts(buf, cap, 0u, since(w.n, then));
+        CHECK(n < cap && (cap == 1u || buf[n] == '\0') && buf[cap] == 'x');
+    }
+
+    const BatteryMsgs b = since(BatteryMsgs{12u, 30u, 4u, 0x32u}, BatteryMsgs{10u, 25u, 4u, 0x30u});
+    CHECK(b.reports == 2u && b.answers == 5u && b.others == 0u && b.lastCode == 0x32u);
+}
+
+static void testSettle() {
+    using namespace opd2515_wake;
+    const auto run = [](uint32_t busy, uint32_t gap) { // questions open for `busy` looks, with one look between two of them at `gap`
+        Settle s = {};
+        for (uint32_t n = 0u; s.wait(n < busy && n != gap); ++n) CHECK(n < 1000u);
+        return s.ms;
+    };
+    CHECK(run(0u, ~0u) == kSettleStepMs);
+    CHECK(run(10u, ~0u) == 11u * kSettleStepMs && run(10u, 5u) == 11u * kSettleStepMs);
+    CHECK(run(~0u, ~0u) == kSettleMaxMs); // no answer comes
+}
+
 int main() {
+    testWakeSources();
+    testSettle();
     testGrid();
     testFreeze();
     testBlank();
@@ -481,6 +538,6 @@ int main() {
     testRailSets();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (11/11 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (13/13 suites)\n");
     return 0;
 }

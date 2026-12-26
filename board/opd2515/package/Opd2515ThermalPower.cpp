@@ -31,6 +31,7 @@
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
 #include "Opd2515DeepSleepProto.h"
+#include "Opd2515WakeSource.h"
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -107,6 +108,9 @@ bool opd2515_audio_system_sleep(int sleep);
 bool opd2515_mic_system_sleep(void);
 int  opd2515_sensors_lid_closed(void);
 uint32_t opd2515_battery_notifs(void);
+bool opd2515_battery_asking(void);
+void opd2515_wakes_sleep(bool begin);
+uint32_t opd2515_wakes_format_last(char *buf, uint32_t cap);
 uint32_t opd2515_battery_online_answers(uint32_t *online);
 void opd2515_battery_system_sleep(int on);
 int opd2515_fastchg_sleep(int on);
@@ -1819,6 +1823,11 @@ static void freezePrint(const FreezeRun &r) {
 // 2 is for tests: every sleep counts as one whose session did not end.
 extern "C" { volatile uint32_t opd2515_sleep_charge_retry = 0u; }
 
+// kern.opd2515.sleep_battery_settle: 1 = the CPUs stop again only when our questions to the charging firmware are answered, for at
+// most opd2515_wake::kSettleMaxMs. An answer that comes after they have stopped wakes them once more. The firmware's own reports
+// are not touched.
+extern "C" { volatile uint32_t opd2515_sleep_battery_settle = 0u; }
+
 // macOS system sleep (`pm sys on`): IOCPUSleepKernel() calls sysSleep() after the drivers went down.
 struct SysSleep {
     uint32_t maxSec; // 0: until the power key
@@ -1845,6 +1854,7 @@ struct SysSleep {
     uint32_t lit;         // the system had its graphics capability since the last sleep
     uint32_t remote;      // why a message from another processor ended the last sleep
     uint32_t remoteIrqs;  // messages that arrived during the last sleep
+    uint32_t settleMs;    // of the last sleep: awake for answers of the charging firmware
     uint32_t onlineSeq;   // answers about the charger already seen
     uint32_t asleep;
     uint32_t lidOpened;
@@ -1935,6 +1945,13 @@ extern "C" bool opd2515_pm_lid(bool closed) {
     return false;
 }
 
+static void sysBatterySettle(void) {
+    if (__atomic_load_n(&opd2515_sleep_battery_settle, __ATOMIC_ACQUIRE) == 0u) return;
+    opd2515_wake::Settle s = {};
+    while (s.wait(opd2515_battery_asking())) IOSleep(opd2515_wake::kSettleStepMs);
+    gSys.settleMs += s.ms;
+}
+
 // Another processor sent something while the system slept. Its message is handled by the threads that run now.
 __attribute__((noinline))
 static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
@@ -1948,6 +1965,7 @@ static uint32_t sysRemoteEvent(uint32_t *notifs, bool *online) {
             break;
         }
     }
+    sysBatterySettle();
     *notifs = opd2515_battery_notifs();
     gSys.onlineSeq = opd2515_battery_online_answers(&now);
     return opd2515_lpm::remoteWake(__atomic_exchange_n(&gSys.lidOpened, 0u, __ATOMIC_ACQ_REL) != 0u,
@@ -1964,6 +1982,14 @@ static uint64_t sysBattery(Opd2515BatteryTelemetry *b) {
     return ns;
 }
 
+// Only sysScreenOn() calls it, and one of those runs at a time. A line of the console holds 383 characters.
+__attribute__((noinline))
+static void sysWakesPrint(void) {
+    static char line[320];
+    (void)opd2515_wakes_format_last(line, sizeof(line));
+    sm8845_usbcon_printf("[pm] sys sleep #%u wakes: settle=%ums %s\r\n", gSys.count, gSys.settleMs, line);
+}
+
 static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
     if (!opd2515_lpm::wakeIsDark(gSys.wake, gSys.remote)) opd2515_buttons_set_screen_off(0, "wake");
     Opd2515BatteryTelemetry b = {};
@@ -1977,6 +2003,7 @@ static void sysScreenOn(thread_call_param_t, thread_call_param_t) {
                          (unsigned long long)gSys.soc[0], (unsigned long long)gSys.soc[1], (unsigned long long)gSys.soc[2], gSys.chunks,
                          (unsigned long long)(gSys.ss3Ns / 1000000ULL), (unsigned long long)gSys.retries, gSys.wake, gSys.remote, gSys.remoteIrqs,
                          gSys.wifiFirstRc, gSys.wifiRc, gSys.wifiRetry.count);
+    sysWakesPrint();
 }
 
 // "Wake for network access" in System Settings. It is offered and used with a charger only, as on a MacBook.
@@ -2054,6 +2081,8 @@ static int sysSleep(void) {
     int rc = 0;
     gSys.remote = opd2515_lpm::kRemoteNone;
     gSys.remoteIrqs = 0u;
+    gSys.settleMs = 0u;
+    opd2515_wakes_sleep(true);
     uint32_t notifs = opd2515_battery_notifs();
     bool online = gSys.bat.usbOnline != 0u;
     opd2515_battery_system_sleep(1);
@@ -2099,6 +2128,7 @@ static int sysSleep(void) {
             gSys.remote = opd2515_lpm::kRemoteNet;
         }
     } while (rc == 0);
+    opd2515_wakes_sleep(false);
     opd2515_deep_wake(dispCold);
     opd2515_battery_system_sleep(0);
     (void)opd2515_fastchg_sleep(0);

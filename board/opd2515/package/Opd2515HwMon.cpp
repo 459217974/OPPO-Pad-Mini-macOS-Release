@@ -60,6 +60,8 @@ uint32_t opd2515_cpu_wall_get(void);
 int      opd2515_cpu_wall_set(uint32_t mode);
 void     opd2515_cpu_wall_format(char *buf, uint32_t cap);
 extern volatile uint32_t opd2515_sleep_charge_retry;
+extern volatile uint32_t opd2515_sleep_battery_settle;
+void     opd2515_wakes_format(char *buf, uint32_t cap);
 extern volatile uint32_t opd2515_disp_cold;
 int      opd2515_dispcold_test(uint32_t cycles, uint32_t holdMs);
 void     opd2515_dispcold_format(char *buf, uint32_t cap);
@@ -265,6 +267,7 @@ static struct sysctl_oid       gOidDpuFaultStatus = {};
 static struct sysctl_oid       gOidPanelMask = {}, gOidPanelMaskStatus = {};
 static struct sysctl_oid       gOidDispCold = {}, gOidDispColdTest = {}, gOidDispColdStatus = {};
 static struct sysctl_oid       gOidDeep = {}, gOidDeepParts = {}, gOidDeepGuard = {}, gOidDeepNet = {}, gOidDeepStatus = {}, gOidWifiDtim = {};
+static struct sysctl_oid       gOidSleepWakes = {}, gOidBatterySettle = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidThermalLevel = {};
 static struct sysctl_oid       gOidLowPower = {};
@@ -1157,6 +1160,10 @@ static int sysctlDeepStatus(struct sysctl_oid *, void *, int, struct sysctl_req 
     return sysctlDiagString(req, gHwMonLock, 3072u, opd2515_deep_format);
 }
 
+static int sysctlSleepWakes(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wakes_format);
+}
+
 static int sysctlWifiAutoRejoin(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int val = opd2515_wifi_get_auto_rejoin() ? 1 : 0;
     const int err = sysctl_handle_int(nullptr, &val, 0, req);
@@ -1645,6 +1652,8 @@ static void registerSysctls() {
     regChild(&gOidCpuWall, "cpu_wall", kRwIntRoot, sysctlCpuWall, "I", "Hardware thermal limit of the CPU: 0=leave it alone, 1=ask for it once, 2=set 95 C as Android does and read it back");
     regChild(&gOidCpuWallStatus, "cpu_wall_status", kRoString, sysctlCpuWallStatus, "A", "The last answers about the CPU's hardware thermal limit");
     regSetting(&gOidChargeRetry, "sleep_charge_retry", &opd2515_sleep_charge_retry, 2, "Charging session that does not end before a sleep: 0=sleep on, 1=screen-off wake after a minute to try again, 2=test, every sleep");
+    regSetting(&gOidBatterySettle, "sleep_battery_settle", &opd2515_sleep_battery_settle, 1, "System sleep: 1=the CPUs stop again only when the charging firmware has answered our questions (200 ms at most), 0=at once");
+    regChild(&gOidSleepWakes, "sleep_wakes", kRoString, sysctlSleepWakes, "A", "Messages of other processors that woke the CPUs in a system sleep, as wakes/doorbells by source: the last sleep, since boot");
     regSetting(&gOidCpuDisk, "cpu_disk", &opd2515_cpu_disk, 1, "While the storage works: CPU at 1.7 GHz or more, and only light idle with the screen on (0/1)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");

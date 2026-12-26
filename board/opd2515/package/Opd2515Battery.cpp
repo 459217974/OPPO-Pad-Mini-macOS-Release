@@ -34,6 +34,7 @@
 #include "Opd2515BatteryPack.h"
 #include "Opd2515BatteryWatch.h"
 #include "Opd2515ChargeRules.h"
+#include "Opd2515WakeSource.h"
 
 extern "C" {
 #include "Opd2515FastChg.h"
@@ -285,6 +286,7 @@ struct Opd2515Battery : BatteryPollFixture {
     uint32_t scanOp = kOpBattGet;
     uint32_t scanProp = 0;
 
+    uint32_t rxOthers = 0, rxAnswers = 0, lastNotif = 0;
     uint32_t rxTotal = 0, rxOk = 0, rxErr = 0, rxNotif = 0, timeouts = 0, cycles = 0;
     uint32_t sendErr = 0, sendDrop = 0, lastSendOp = 0, lastSendProp = 0;
     int32_t lastSendRc = 0;
@@ -938,6 +940,7 @@ struct Opd2515Battery : BatteryPollFixture {
         const uint32_t type  = le32(msg + 4);
         const uint32_t op    = le32(msg + 8);
         if (owner != kBattmgrOwner) {
+            rxOthers++;
             PmicGlinkOwnerSlot match = {};
             glinkOwnerLock();
             for (uint32_t i = 0; i < kMaxGlinkOwners; ++i) {
@@ -951,11 +954,13 @@ struct Opd2515Battery : BatteryPollFixture {
             return;
         }
         if (op == kOpNotification) {
+            if (len >= 16u) lastNotif = le32(msg + 12);
             __atomic_add_fetch(&rxNotif, 1u, __ATOMIC_RELEASE);
             if (len >= 16u) opd2515_usb_on_battmgr_notif(le32(msg + 12));
             beginCycle();
             return;
         }
+        rxAnswers++;
         if (type != kTypeRequest || op == kOpNotifyReq) return;
         if (op == opd2515_fastchg::kOpPpsReadBuf) {
             if (opd2515_fastchg::parsePpsReadBufResp(msg, len, pdoCache, &pdoCount, &pdoVmax, &pdoImax)) {
@@ -1396,6 +1401,13 @@ public:
     uint32_t inputIsOff() const { return __atomic_load_n(&inputOff, __ATOMIC_ACQUIRE); }
     void setPumps(uint32_t on) { __atomic_store_n(&pumpsOn, on, __ATOMIC_RELEASE); }
 
+    // A question of a poll cycle or about the charge switch is still open, or its answer leads to another one.
+    bool asking() const {
+        return __atomic_load_n(&inFlight, __ATOMIC_ACQUIRE) || __atomic_load_n(&retryPending, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&sleepCheck, __ATOMIC_ACQUIRE) || __atomic_load_n(&chgSw.reading, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&chgSw.writing, __ATOMIC_ACQUIRE);
+    }
+    opd2515_wake::BatteryMsgs msgs() const { return { notifs(), rxAnswers, rxOthers, lastNotif }; }
     uint32_t notifs() const { return __atomic_load_n(&rxNotif, __ATOMIC_ACQUIRE); }
     uint32_t onlineAnswers(uint32_t *online) const {
         const uint32_t seq = __atomic_load_n(&onlineSeq, __ATOMIC_ACQUIRE);
@@ -1693,6 +1705,12 @@ extern "C" uint32_t opd2515_battery_notifs(void) {
 extern "C" uint32_t opd2515_battery_online_answers(uint32_t *online) {
     *online = 0u;
     return gBattery ? gBattery->onlineAnswers(online) : 0u;
+}
+
+extern "C" bool opd2515_battery_asking(void) { return gBattery && gBattery->asking(); }
+
+extern "C" void opd2515_battery_msgs(opd2515_wake::BatteryMsgs *out) {
+    *out = gBattery ? gBattery->msgs() : opd2515_wake::BatteryMsgs{};
 }
 
 extern "C" void opd2515_battery_system_sleep(int on) {
