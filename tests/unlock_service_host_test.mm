@@ -61,10 +61,24 @@ int main() {
         assert(json_detail::findJsonString(answer, "detail", detail) && detail.rfind("setup_lock:", 0) == 0);
     }
 
+    // The lock screen of a restored session, in the form of IOConsoleUsers.
+    const auto session = [](int uid, bool console, bool locked) {
+        NSMutableDictionary *d = [@{@"kCGSSessionUserIDKey": @(uid), @"kCGSSessionOnConsoleKey": @(console)} mutableCopy];
+        if (locked) d[@"CGSSessionScreenIsLocked"] = @YES; // absent while unlocked
+        return d;
+    };
+    using opd_session_agents::isLockedOnConsole;
+    assert(isLockedOnConsole(@[session(501, true, true)], 501));
+    assert(!isLockedOnConsole(@[session(501, true, false)], 501));
+    assert(!isLockedOnConsole(@[session(501, false, true), session(502, true, false)], 501));
+    assert(!isLockedOnConsole(@[session(501, false, true), session(502, true, true)], 501));
+    assert(isLockedOnConsole(@[session(501, false, true), session(502, true, true)], 502));
+    assert(!isLockedOnConsole(nil, 501) && !isLockedOnConsole(@{}, 501) && !isLockedOnConsole(@[@"x", @{}], 501));
+
     // The control center is not confirmed for a request that came over the socket.
     assert(ask("confirm_control_center", PeerRole::None) == "unauthorized");
 
-    std::printf("PASS: unlock_service_host_test (%zu commands: callers, no plugin, setup lock)\n",
+    std::printf("PASS: unlock_service_host_test (%zu commands: callers, no plugin, setup lock, locked session)\n",
                 sizeof(kServiceCommands) / sizeof(kServiceCommands[0]));
     return 0;
 }

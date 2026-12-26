@@ -26,6 +26,7 @@
 #include "OPDPeerTrust.h"
 #include "OPDPluginSetup.h"
 #include "OPDServiceCommands.h"
+#include "OPDSessionAgents.h"
 #include "OPDUnlockCore.h"
 
 using namespace opd_unlock;
@@ -1581,6 +1582,65 @@ static void testPowerStateRelay() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 20: the keyboard on the lock screen of a restored session
+// -----------------------------------------------------------------------------
+static void testSessionAgents() {
+    using namespace opd_session_agents;
+    CHECK(domain(501) == "gui/501" && std::string(kAgents[0].label) == "org.unixnu.opd-keyboard", "keyboard first");
+    for (const Agent &a : kAgents)
+        CHECK(std::string(a.plist) == std::string("/Library/LaunchAgents/") + a.label + ".plist", "plist of the label");
+
+    const std::string list = "\n\tdisabled services = {\n\t\t\"org.unixnu.opd-keyboard\" => disabled\n"
+                             "\t\t\"org.unixnu.opd-touch-ui\" => enabled\n\t\t\"org.unixnu.opd-camera\" => true\n\t}\n";
+    CHECK(isDisabled(list, "org.unixnu.opd-keyboard") && !isDisabled(list, "org.unixnu.opd-touch-ui"), "launchctl disable");
+    CHECK(isDisabled(list, "org.unixnu.opd-camera") && !isDisabled(list, "opd-keyboard"), "whole labels, both spellings");
+    CHECK(!isDisabled("", "org.unixnu.opd-keyboard"), "no list: launchd decides");
+
+    {
+        Watch w;
+        CHECK(!w.consoleChanged(0) && w.nextDelay() == 0, "nothing to do at the login window");
+        CHECK(!w.consoleChanged(248) && w.nextDelay() == 0, "nor for an account of macOS");
+        CHECK(w.consoleChanged(501) && w.uid() == 501, "a user comes on the console");
+        w.looked();
+        w.settle(0);
+        w.failed(1);
+        CHECK(!w.wants(0) && w.wants(1) && w.nextDelay() == 1, "only what is not running is tried again");
+        CHECK(!w.consoleChanged(501) && !w.wants(0), "the same user again starts nothing over");
+        w.settle(1);
+        CHECK(w.nextDelay() == 0, "both run: no more timers");
+        CHECK(w.consoleChanged(502) && w.wants(0) && w.wants(1), "another user has jobs of their own");
+        CHECK(!w.consoleChanged(0) && w.nextDelay() == 0, "back at the login window");
+        CHECK(w.consoleChanged(502), "a new login");
+    }
+    {
+        // A session that is not locked is only looked at.
+        Watch w;
+        CHECK(w.consoleChanged(501), "login");
+        int looks = 0, seconds = 0;
+        for (int delay = 1; delay && looks < 1000; ) {
+            w.looked();
+            ++looks;
+            delay = w.nextDelay();
+            seconds += delay;
+        }
+        CHECK(looks == Watch::kChecks && seconds >= 55 && seconds <= 65, "it ends after about a minute");
+    }
+    {
+        // launchd refuses every time.
+        Watch w;
+        CHECK(w.consoleChanged(501), "login");
+        int starts = 0, looks = 0;
+        for (int delay = 1; delay && looks < 1000; delay = w.nextDelay()) {
+            w.looked();
+            ++looks;
+            for (size_t i = 0; i < kAgentCount; ++i) if (w.wants(i)) { ++starts; w.failed(i); }
+        }
+        CHECK(starts == Watch::kTries * static_cast<int>(kAgentCount) && looks == Watch::kTries, "it gives up");
+    }
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1601,12 +1661,13 @@ int main() {
     testLoginRepair();
     testDisplayStateRelay();
     testPowerStateRelay();
+    testSessionAgents();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/19 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + PowerStateRelay + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/20 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + PowerStateRelay + SessionAgents + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

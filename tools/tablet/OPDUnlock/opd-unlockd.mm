@@ -4,7 +4,8 @@
 // Independent of the PIN lock screen: display orientation and scale for the login window, power preferences (long press,
 // automatic brightness, charge limit, cover), idle display-off, the audiomxd spin guard, making the login password
 // changeable, bringing /etc/kcpassword up to date after the password was changed, and checking and keeping "Require password
-// after display is turned off" (OPDScreenLockDelay.h).
+// after display is turned off" (OPDScreenLockDelay.h), and starting the virtual keyboard on the lock screen of a restored
+// session (OPDSessionAgents.h).
 //
 // For the optional OPDUnlockPlugin.bundle: vault.json + lockout.json (0600 root:wheel), PIN and pattern checks, the login
 // rights, the HID trackpad<->touch switch on the lock screen, and installing and removing the plugin itself.
@@ -20,6 +21,7 @@
 #include "OPDIdleDisplayMonitor.h"
 #include "OPDPowerStateRelay.h"
 #include "OPDScreenLockDelay.h"
+#include "OPDSessionAgents.h"
 #include "OPDIdleDisplayPreferences.h"
 #include <pwd.h>
 #include <signal.h>
@@ -1227,6 +1229,7 @@ int main() {
     startIdleDisplayMonitor();
     opd_power_state::start();
     opd_screen_lock::start();
+    opd_session_agents::start();
     serveXpc(xpc_connection_create_mach_service(kMachService, nullptr, XPC_CONNECTION_MACH_SERVICE_LISTENER),
              [](std::string &request, const audit_token_t &sender) { return handleRequest(request, messagePeer(sender)); },
              ^(const char *why) {
