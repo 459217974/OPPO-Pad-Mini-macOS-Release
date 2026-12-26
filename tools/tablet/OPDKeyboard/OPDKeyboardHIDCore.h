@@ -8,7 +8,9 @@
 #include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 namespace opd_kbd_hid {
@@ -84,12 +86,31 @@ inline bool isTypingKeyDown(uint16_t keyCode, uint64_t flags) {
     return keyCode < 64u && ((kTypingKeyCodeMask >> keyCode) & 1u) != 0u && (flags & kShortcutFlagMask) == 0u;
 }
 
+/// What names a physical keyboard across reconnects, launches and new registry IDs: vendor, product, primary usage,
+/// transport and serial number or unique ID. Empty when the device reports no vendor and no product.
+inline std::string keyboardIdentity(int vendor, int product, int primaryUsagePage, int primaryUsage,
+                                    const char *transport, const char *serial) {
+    if (vendor == 0 && product == 0) return std::string();
+    char head[48];
+    snprintf(head, sizeof(head), "%04x:%04x:%x:%x:", vendor & 0xffff, product & 0xffff, primaryUsagePage & 0xffff,
+             primaryUsage & 0xffff);
+    return std::string(head) + (transport ? transport : "") + ":" + (serial ? serial : "");
+}
+
 /// Keyboards other than the tablet's own, by the registry ID of their IOHIDDevice. Many mice and remotes
-/// declare a keyboard too, so a device counts as a physical keyboard only once it typed.
+/// declare a keyboard too, so a device counts as a physical keyboard only once it typed. The identities of the
+/// keyboards that typed are remembered, so the same keyboard counts again at once when it reconnects, also under a
+/// new registry ID or in a new launch.
 class TypedKeyboards {
 public:
-    void matched(uint64_t device) {
-        if (device != 0u && !find(device)) entries_.push_back({device, false});
+    static constexpr size_t kRememberedLimit = 16;
+
+    /// Returns true when hasTyped() changes.
+    bool matched(uint64_t device, const std::string &identity) {
+        if (device == 0u || find(device)) return false;
+        const bool before = hasTyped();
+        entries_.push_back({device, identity, isRemembered(identity)});
+        return before != hasTyped();
     }
 
     /// Returns true when hasTyped() changes.
@@ -104,18 +125,32 @@ public:
     }
 
     /// `device` is the IOHIDDevice above the event's sender, 0 when the event has none. Returns true when the
-    /// key marks a device that had not typed yet.
+    /// key marks a device that had not typed yet; its identity is then remembered.
     bool keyDown(uint64_t device, uint16_t keyCode, uint64_t flags) {
         if (!isTypingKeyDown(keyCode, flags)) return false;
         Entry *e = find(device);
         if (!e || e->typed) return false;
         e->typed = true;
+        remember(e->identity);
         return true;
+    }
+
+    /// A key typed while Secure Event Input is on, which no event tap sees and no device can be named for, counts
+    /// for the keyboards that have not typed yet until `typed` is false again. Returns true when hasTyped() changes.
+    bool setSecureTyping(bool typed) {
+        const bool before = hasTyped();
+        secureTyping_ = typed;
+        return before != hasTyped();
+    }
+
+    bool isTyped(uint64_t device) const {
+        for (const auto &e : entries_) if (e.device == device) return e.typed;
+        return false;
     }
 
     bool hasTyped() const {
         for (const auto &e : entries_) if (e.typed) return true;
-        return false;
+        return secureTyping_ && !entries_.empty();
     }
 
     /// Key events need watching only while a keyboard has not typed yet.
@@ -124,19 +159,86 @@ public:
         return false;
     }
 
+    /// Oldest first. An identity that types again moves to the end; past kRememberedLimit the oldest goes.
+    const std::vector<std::string> &remembered() const { return remembered_; }
+
+    void setRemembered(const std::vector<std::string> &identities) {
+        remembered_.clear();
+        for (const auto &identity : identities) remember(identity);
+        for (auto &e : entries_) if (isRemembered(e.identity)) e.typed = true;
+    }
+
     size_t count() const { return entries_.size(); }
-    void clear() { entries_.clear(); }
+
+    /// Forgets the devices and the secure typing; the remembered identities stay.
+    void clear() {
+        entries_.clear();
+        secureTyping_ = false;
+    }
 
 private:
     struct Entry {
         uint64_t device;
+        std::string identity;
         bool typed;
     };
     Entry *find(uint64_t device) {
         for (auto &e : entries_) if (e.device == device) return &e;
         return nullptr;
     }
+    bool isRemembered(const std::string &identity) const {
+        if (identity.empty()) return false;
+        for (const auto &r : remembered_) if (r == identity) return true;
+        return false;
+    }
+    void remember(const std::string &identity) {
+        if (identity.empty()) return;
+        for (auto it = remembered_.begin(); it != remembered_.end(); ++it) {
+            if (*it != identity) continue;
+            remembered_.erase(it);
+            break;
+        }
+        remembered_.push_back(identity);
+        if (remembered_.size() > kRememberedLimit) remembered_.erase(remembered_.begin());
+    }
     std::vector<Entry> entries_;
+    std::vector<std::string> remembered_;
+    bool secureTyping_ = false;
+};
+
+/// While Secure Event Input is on no event tap gets key events, so typing shows only as a rise of the HID system's
+/// key-down counter, which also counts the keys of the tablet's own keyboard. A rise between two samples counts as
+/// typing when no finger is on the glass and no touch edge or key sent through the tablet's keyboard came after
+/// kLagSeconds before the earlier sample. What counted stays until Secure Event Input goes off.
+class SecureKeyCounter {
+public:
+    /// How long a key sent through the tablet's keyboard may take to reach the counter.
+    static constexpr double kLagSeconds = 0.25;
+
+    /// `keyDowns` is the counter now, `lastOwnInput` the time of the last touch edge or key sent through the tablet's
+    /// keyboard, on the clock of `now`. Returns whether a key was typed in the current Secure Event Input period.
+    bool sample(bool secure, uint32_t keyDowns, double now, bool touched, double lastOwnInput) {
+        if (!secure) {
+            reset();
+            return false;
+        }
+        if (watching_ && keyDowns != base_ && !touched && lastOwnInput < since_ - kLagSeconds) typed_ = true;
+        watching_ = true;
+        base_ = keyDowns;
+        since_ = now;
+        return typed_;
+    }
+
+    void reset() {
+        watching_ = false;
+        typed_ = false;
+    }
+
+private:
+    bool watching_ = false;
+    bool typed_ = false;
+    uint32_t base_ = 0u;
+    double since_ = 0.0;
 };
 
 enum class TouchEdge { none, down, up, extraDown };

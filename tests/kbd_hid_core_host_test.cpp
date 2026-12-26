@@ -7,6 +7,8 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string>
+#include <vector>
 
 using namespace opd_kbd_hid;
 
@@ -86,12 +88,14 @@ static void testTypingKeys() {
 
 static void testTypedKeyboards() {
     const uint64_t mouse = 0x1000001a2, keyboard = 0x1000001b7, virtualKeyboard = 0x100000099;
+    const std::string mouseId = keyboardIdentity(0x046d, 0xb01b, 1, 2, "Bluetooth Low Energy", "c8:1f:aa:00:00:01");
+    const std::string keyboardId = keyboardIdentity(0x05ac, 0x029c, 1, 6, "Bluetooth", "a0:4e:cf:00:00:02");
     TypedKeyboards t;
     assert(!t.hasTyped() && !t.awaitsTyping());
-    t.matched(mouse);
-    t.matched(keyboard);
-    t.matched(keyboard);
-    t.matched(0);
+    assert(!t.matched(mouse, mouseId));
+    assert(!t.matched(keyboard, keyboardId));
+    assert(!t.matched(keyboard, keyboardId));
+    assert(!t.matched(0, ""));
     assert(t.count() == 2u && !t.hasTyped() && t.awaitsTyping());
 
     // A mouse button that sends a shortcut, a key-down that no keyboard sent and a key of the tablet's own
@@ -100,29 +104,101 @@ static void testTypedKeyboards() {
     assert(!t.keyDown(mouse, kReturn, 0));
     assert(!t.keyDown(0, kA, 0));
     assert(!t.keyDown(virtualKeyboard, kA, 0));
-    assert(!t.hasTyped());
+    assert(!t.hasTyped() && t.remembered().empty());
 
     assert(t.keyDown(keyboard, kA, kShift) && t.hasTyped());
     assert(!t.keyDown(keyboard, kE, 0) && t.hasTyped());
     assert(t.awaitsTyping());
+    assert(t.remembered().size() == 1u && t.remembered()[0] == keyboardId);
 
     // The mouse goes away unmarked; the keyboard that typed still counts.
     assert(!t.removed(mouse) && t.hasTyped() && !t.awaitsTyping());
     assert(!t.removed(mouse));
     assert(t.removed(keyboard) && !t.hasTyped() && t.count() == 0u);
 
-    // A keyboard that connects again has to type again.
-    t.matched(keyboard);
-    assert(!t.hasTyped() && t.awaitsTyping());
+    // The keyboard reconnects after sleep under a new registry ID and counts at once; the mouse still has to type.
+    const uint64_t keyboardAgain = 0x1000002c4, mouseAgain = 0x1000002c9;
+    assert(t.matched(keyboardAgain, keyboardId) && t.hasTyped() && !t.awaitsTyping());
+    assert(!t.matched(mouseAgain, mouseId) && t.awaitsTyping());
+    assert(t.isTyped(keyboardAgain) && !t.isTyped(mouseAgain) && !t.isTyped(keyboard));
+    assert(t.removed(keyboardAgain) && !t.hasTyped());
+
+    // A device of the same model with another serial number, or with no identity, has to type itself.
+    assert(!t.matched(keyboard, keyboardIdentity(0x05ac, 0x029c, 1, 6, "Bluetooth", "a0:4e:cf:00:00:03")));
+    assert(!t.matched(virtualKeyboard, ""));
     assert(!t.keyDown(keyboard, kSpace, 0) && !t.hasTyped());
     assert(t.keyDown(keyboard, kOne, 0) && t.hasTyped());
+    assert(t.keyDown(virtualKeyboard, kM, 0) && t.remembered().size() == 2u);
 
     // A second keyboard types; the first one leaving changes nothing while the second counts.
-    t.matched(mouse);
-    assert(t.keyDown(mouse, kM, 0) && t.hasTyped() && !t.awaitsTyping());
+    assert(t.keyDown(mouseAgain, kM, 0) && t.hasTyped());
     assert(!t.removed(keyboard) && t.hasTyped());
     t.clear();
-    assert(!t.hasTyped() && !t.awaitsTyping() && t.count() == 0u);
+    assert(!t.hasTyped() && !t.awaitsTyping() && t.count() == 0u && t.remembered().size() == 3u);
+}
+
+static void testKeyboardIdentity() {
+    assert(keyboardIdentity(0, 0, 1, 6, "USB", "x").empty());
+    assert(keyboardIdentity(0x05ac, 0x029c, 1, 6, nullptr, nullptr) == "05ac:029c:1:6::");
+    assert(keyboardIdentity(0x046d, 0xc52b, 1, 6, "USB", "") != keyboardIdentity(0x046d, 0xc52b, 1, 2, "USB", ""));
+    assert(keyboardIdentity(0x046d, 0xc52b, 1, 6, "USB", "") != keyboardIdentity(0x046d, 0xc52b, 1, 6, "Bluetooth", ""));
+}
+
+// The remembered identities survive a launch, are capped, and a remembered one that types again moves to the end.
+static void testRememberedKeyboards() {
+    std::vector<std::string> saved;
+    for (int i = 0; i < 20; ++i) saved.push_back(keyboardIdentity(0x1000 + i, 1, 1, 6, "USB", ""));
+    saved.push_back("");
+    TypedKeyboards t;
+    assert(!t.matched(7, saved[19]) && !t.hasTyped());
+    t.setRemembered(saved);
+    assert(t.remembered().size() == TypedKeyboards::kRememberedLimit && t.remembered().front() == saved[4]);
+    assert(t.hasTyped() && !t.awaitsTyping());
+    assert(!t.matched(8, saved[0]) && t.awaitsTyping());
+    assert(!t.matched(9, saved[5]));
+    assert(t.keyDown(8, kA, 0) && t.remembered().back() == saved[0] && t.remembered().front() == saved[5]);
+}
+
+// Under Secure Event Input no event tap sees keys; typing that the counter shows silences the keyboard until it goes off.
+static void testSecureTyping() {
+    TypedKeyboards t;
+    assert(!t.setSecureTyping(true) && !t.hasTyped());
+    assert(!t.setSecureTyping(false));
+    const uint64_t mouse = 0x10, keyboard = 0x20;
+    t.matched(mouse, "m");
+    assert(t.setSecureTyping(true) && t.hasTyped());
+    assert(t.setSecureTyping(false) && !t.hasTyped());
+    assert(t.setSecureTyping(true));
+    assert(t.removed(mouse) && !t.hasTyped());
+    t.matched(keyboard, "k");
+    assert(t.hasTyped() && t.keyDown(keyboard, kA, 0));
+    assert(!t.setSecureTyping(false) && t.hasTyped());
+    t.clear();
+    t.matched(mouse, "m");
+    assert(!t.hasTyped());
+
+    SecureKeyCounter c;
+    const double never = -1e9;
+    // Off: nothing counts, whatever the counter does.
+    assert(!c.sample(false, 100, 10.0, false, never));
+    // The first sample after it goes on only takes the counter.
+    assert(!c.sample(true, 100, 10.5, false, never));
+    assert(!c.sample(true, 100, 11.0, false, never));
+    // Keys of the on-screen keyboard: a finger on the glass, or a key sent just before.
+    assert(!c.sample(true, 101, 11.5, true, never));
+    assert(!c.sample(true, 102, 12.0, false, 11.9));
+    // A key sent just before the earlier sample can reach the counter after it.
+    assert(!c.sample(true, 103, 12.5, false, 11.8));
+    assert(!c.sample(true, 103, 13.0, false, 11.8));
+    // A rise that nothing on the tablet explains is typing, and stays so while Secure Event Input stays on.
+    assert(c.sample(true, 104, 13.5, false, 11.8));
+    assert(c.sample(true, 104, 14.0, true, 13.9));
+    assert(!c.sample(false, 104, 14.5, false, never));
+    assert(!c.sample(true, 110, 15.0, false, never));
+    assert(!c.sample(true, 110, 15.5, false, never));
+    c.reset();
+    assert(!c.sample(true, 111, 16.0, false, never));
+    assert(c.sample(true, 112, 16.5, false, never));
 }
 
 static void setFinger(uint8_t *report, unsigned slot, int x, int y) {
@@ -287,6 +363,9 @@ int main() {
     testExternalKeyboardFilter();
     testTypingKeys();
     testTypedKeyboards();
+    testKeyboardIdentity();
+    testRememberedKeyboards();
+    testSecureTyping();
     testTouchEdges();
     testFingerJoiningOthers();
     testTapTravel();

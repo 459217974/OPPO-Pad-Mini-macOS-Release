@@ -11,8 +11,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 1 = direct touch, 2 = absolute mouse, 4 = trackpad.
 @property (nonatomic, readonly) uint32_t mode;
-/// True once a keyboard other than the tablet's own typed a letter or digit without a shortcut modifier; false
-/// again when that keyboard goes away. Needs Accessibility; without it no keyboard counts.
+/// True while a keyboard other than the tablet's own is attached that typed a letter or digit without a shortcut
+/// modifier, now or in an earlier connection or launch. While Secure Event Input is on, a key-down that no touch and
+/// no key of the tablet's own keyboard explains also counts, until Secure Event Input goes off. Outside Secure Event
+/// Input typing is seen only with Accessibility.
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
 
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY, BOOL moved);
@@ -20,8 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL isTouchScreenReadable;
 @property (nonatomic, readonly) BOOL isTouchScreenTouched;
 @property (nonatomic, copy, nullable) void (^onToggleKeyboardRequested)(void);
-/// Reports each change of hasExternalHardwareKeyboard: YES on the first typed key, NO when the last keyboard
-/// that typed goes away.
+/// Reports each change of hasExternalHardwareKeyboard: YES on the first typed key or when a keyboard that typed
+/// before reconnects, NO when the last such keyboard goes away or Secure Event Input that counted typing goes off.
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
 
 - (void)start;
