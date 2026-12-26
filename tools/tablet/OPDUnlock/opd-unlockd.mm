@@ -20,6 +20,7 @@
 #include <mach/mach_time.h>
 #include "OPDDisplayStateRelay.h"
 #include "OPDPowerStateRelay.h"
+#include "OPDProMotionRelay.h"
 #include "OPDScreenLockDelay.h"
 #include "OPDSessionAgents.h"
 #include <pwd.h>
@@ -1203,11 +1204,12 @@ void watchAutoLogin() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     if (getuid() != 0) {
         fprintf(stderr, "opd-unlockd must run as root\n");
         return 1;
     }
+    if (argc == 2 && strcmp(argv[1], opd_promotion::kHelperArg) == 0) return opd_promotion::runHelper();
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {};
     sa.sa_handler = onSignal;
@@ -1259,6 +1261,7 @@ int main() {
 
     opd_display_state::start();
     opd_power_state::start();
+    opd_promotion::start();
     opd_screen_lock::start();
     opd_session_agents::start();
     watchAutoLogin();

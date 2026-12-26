@@ -41,13 +41,17 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
 sysctl kern.opd2515.auto_refresh_status        # 自动刷新率：当前档位、切换与失败次数、耗时（微秒）
                                                # variable=1：ProMotion 生效，静止时降到 60 Hz；0：面板锁在系统设置选的固定档
-                                               # reported=1：控制中心 OPDTouchControl 读到当前模式是 ProMotion（SkyLight IsVRR），写进了 kern.opd2515.promotion
-                                               # ProMotion 生效要同时满足：reported=1、当前档位是 120 Hz、没有启动参数 dpu-vrr=0；控制中心没运行时一直按固定档
-                                               # 菜单是 ProMotion、144、120、90、60 Hz。真 MacBook Pro 没有固定 120 Hz，是因为它的 MobileGestalt SupportsPerseus（APT）为真，
-                                               # QuartzCore 把 120 Hz 档直接建成 ProMotion 模式；平板设备树里没有 /arm-io/disp0 的 supports-apt，这个值为 0，所以多一个固定 120 Hz
-                                               # 固定 120 Hz 和 ProMotion 下发同一个档位（1000），驱动靠 reported 区分，两个都按系统设置执行
-                                               # 新装默认是固定 120 Hz：不开 APT 时，QuartzCore 先在固定档里选默认，ProMotion 模式之后才加进来，120 Hz 档的 IsPreferred 改变不了这一点
+                                               # reported=1：opd-unlockd 读到当前模式是 ProMotion（SkyLight IsVRR），写进了 kern.opd2515.promotion（只有 root 能写）
+                                               # 只在当前档位是 120 Hz 时接受 reported=1，别的档位写入的 1 直接丢弃，换到别的档位也清掉；opd-unlockd 每 2 秒和每次显示器重配后核对一次，不一致就重写
+                                               # ProMotion 生效要同时满足：reported=1、当前档位是 120 Hz、没有启动参数 dpu-vrr=0；开机到第一次报告之前按固定档
+                                               # opd-unlockd 用一个子进程（opd-unlockd --promotion-relay）读 SkyLight；WindowServer 退出时（注销会重启它）子进程写 0 后退出，opd-unlockd 2 秒后再起一个
+                                               # 菜单是 ProMotion、144、90、60 Hz，新装默认 ProMotion，和真 MacBook Pro 一样：内核在设备树加了 /arm-io/disp0（supports-apt=1），
+                                               # MobileGestalt SupportsPerseus（APT）因此为真，QuartzCore 把 120 Hz 档直接建成 ProMotion 模式，不再另建固定 120 Hz
+                                               # disp0 只是设备树里的一个空节点，不注册、没有 compatible，没有驱动会匹配它；启动参数 dpu-vrr=0 时不加
+                                               # 内核没有这个节点时（旧内核），菜单会多一个固定 120 Hz，它和 ProMotion 下发同一个档位（1000），驱动靠 reported 区分
                                                # 升级前保存过的档位系统会保留，要用 ProMotion 就在菜单里选一次
+                                               # APT 打开后 Core Animation 会自己按 1/240 s 的网格挑帧间隔（静态分析）（120、80、60、48…），面板只有 120/60 两档，80、48 这类间隔落在 120 Hz 上，可能有轻微抖动
+                                               # 自动降档要静止约 1 秒才降到 60 Hz，Core Animation 降到 30 fps 时面板仍停在 120 Hz（只是没省电）
                                                # kern.opd2515.klog 里的 [disp] mode timing=…：WindowServer 每次下发的档位和当时是否 ProMotion
                                                # merged/split：一次触发发完全部命令 / 逐条发送的次数；merge=0：合并发送失败过，改为逐条
                                                # overrun：命令发完前下一帧已开始；late_seen：发现得晚，无法判断先后
@@ -56,7 +60,7 @@ sudo sysctl -w kern.opd2515.fps_check=1        # 亮屏时运行，约半秒：6
 sysctl kern.opd2515.fps_check_status           # match：一致；mismatch：不一致，已改为逐条发送；unreadable：读不到或读值不随档位变，不能下结论
                                                # 面板接受读命令却不应答时，显示命令通道可能卡住，亮度和换挡失效，需重启
 sudo sysctl -w kern.opd2515.auto_refresh=2     # 只测量两帧之间的空隙，不切档（0 关闭；1 ProMotion 生效时静止约 1 秒降到 60 Hz，默认）；重启后回到 1
-                                               # 启动参数 dpu-vrr=0：系统设置里不出现 ProMotion，只有 60/90/120/144 Hz 固定档
+                                               # 启动参数 dpu-vrr=0：系统设置里不出现 ProMotion，只有 60/90/120/144 Hz 固定档，设备树也不加 /arm-io/disp0
 sudo sysctl -w kern.opd2515.dpu_fault_keep=1   # 屏幕读内存出错（SMMU fault）时只丢那一帧，继续直接显示（默认）；0：出错一次就改为 CPU 复制，直到重启
                                                # 2 秒内超过 8 次：改为 CPU 复制 5 秒再试；连续试 3 次仍这样就复制到重启。重新写 1 会清零
                                                # 外接屏单独计数，规则相同，重新插拔也会清零

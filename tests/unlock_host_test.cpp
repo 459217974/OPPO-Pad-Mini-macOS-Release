@@ -23,6 +23,7 @@
 #include "OPDAudioSpinGuard.h"
 #include "OPDDisplayStateRelay.h"
 #include "OPDPowerStateRelay.h"
+#include "OPDProMotionRelay.h"
 #include "OPDPeerTrust.h"
 #include "OPDPluginSetup.h"
 #include "OPDServiceCommands.h"
@@ -1689,6 +1690,30 @@ static void testSessionAgents() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 21: the ProMotion report of the current macOS mode for the display driver
+// -----------------------------------------------------------------------------
+static void testProMotionRelay() {
+    using namespace opd_promotion;
+    CHECK(std::string(kSysctl) == "kern.opd2515.promotion" && std::string(kHelperArg) == "--promotion-relay", "names");
+    CHECK(valueToWrite(1, 0) == 1 && valueToWrite(0, 1) == 0, "a reading that differs from the kernel is written");
+    CHECK(valueToWrite(1, -1) == 1 && valueToWrite(0, -1) == 0, "an unreadable kernel value is written over");
+    CHECK(valueToWrite(1, 1) == kNothing && valueToWrite(0, 0) == kNothing, "agreement writes nothing");
+    CHECK(valueToWrite(-1, 1) == kNothing && valueToWrite(-1, 0) == kNothing, "an unknown mode writes nothing");
+    CHECK(shouldRestartHelper(kExitWindowServerGone) && shouldRestartHelper(1) && shouldRestartHelper(-1),
+          "the helper is started again after WindowServer left, a failure or a signal");
+    CHECK(!shouldRestartHelper(kExitNoKernel), "not on a kernel without the sysctl");
+    CHECK(restartDelaySeconds(0) == 2, "soon after a long run");
+    int last = 0;
+    for (uint32_t quick = 1; quick < 12; ++quick) {
+        const int delay = restartDelaySeconds(quick);
+        CHECK(delay >= last && delay <= 60, "quick exits in a row wait longer, at most a minute");
+        last = delay;
+    }
+    CHECK(last == 60 && kLookSeconds > 0 && kLookSeconds < 10, "a minute at most; a look every few seconds");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1710,12 +1735,13 @@ int main() {
     testDisplayStateRelay();
     testPowerStateRelay();
     testSessionAgents();
+    testProMotionRelay();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/20 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + PowerStateRelay + SessionAgents + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/21 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PowerPrefs + LoginPassword + PeerTrust + ServiceCommands + PluginSetup + LoginRepair + DisplayStateRelay + PowerStateRelay + SessionAgents + ProMotionRelay + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

@@ -76,6 +76,41 @@ static IOService *activeDpOutNub;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded;
 static bool unitRotationAdded;
+static IORegistryEntry *aptNode;
+
+// MobileGestalt answers SupportsPerseus (APT) from IODeviceTree:/arm-io/disp0 "supports-apt", read as an integer. With the
+// answer QuartzCore builds the built-in display's 120 Hz timing as the ProMotion mode only, so System Settings lists ProMotion,
+// 144, 90 and 60 Hz and a new installation starts in ProMotion (Opd2515DisplayProto.h). The node is a plain registry entry in
+// the device tree plane: not an IOService and never registered, without "compatible" or "reg", so no driver matches it and
+// AppleARMIO makes no nub for it. libMobileGestalt is the only user of /arm-io/disp0 on the system; the other properties it reads
+// there are missing, as they were without the node. Boot-arg dpu-vrr=0 offers no ProMotion and leaves the node out.
+static void attachAptNode(IORegistryEntry *armIo) {
+    unsigned allowed = 1;
+    PE_parse_boot_argn("dpu-vrr", &allowed, sizeof(allowed));
+    if (!allowed || !armIo || aptNode) return;
+    if (IORegistryEntry *existing = IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane)) {
+        existing->release();
+        return;
+    }
+    IORegistryEntry *node = new IORegistryEntry;
+    const uint32_t one = 1;
+    OSData *value = OSData::withBytes(&one, sizeof(one));
+    bool attached = false;
+    if (node && value && node->init() && node->setProperty("supports-apt", value)) {
+        node->setName("disp0");
+        node->setName("disp0", gIODTPlane);
+        attached = node->attachToParent(armIo, gIODTPlane);
+    }
+    OSSafeReleaseNULL(value);
+    if (attached) aptNode = node;
+    else OSSafeReleaseNULL(node);
+}
+
+static void detachAptNode(IORegistryEntry *armIo) {
+    if (!aptNode) return;
+    if (armIo) aptNode->detachFromParent(armIo, gIODTPlane);
+    OSSafeReleaseNULL(aptNode);
+}
 
 static void finishUnitScalePolicy(bool keep) {
     if (unitScaleChosen && !keep) {
@@ -1236,6 +1271,8 @@ void native_legacy_display_late_probe(void) {
                     }
                     OSSafeReleaseNULL(data);
                     native_legacy_dt_attached = dtAttached;
+                    // Before the display starts: WindowServer, which asks MobileGestalt, can only find the display after that.
+                    if (dtAttached) attachAptNode(displayTreeParent);
                 }
                 if (phase == 3) {
                     IOService *presenter = native_gop_presenter_create();
@@ -1336,6 +1373,7 @@ void native_legacy_display_late_probe(void) {
         finishUnitScalePolicy(false);
         if (started) display->stop(nub);
         if (attached) display->detach(nub);
+        detachAptNode(displayTreeParent);
         if (dtAttached) nub->detachFromParent(displayTreeParent, gIODTPlane);
         if (nubStarted) nub->stop(parent);
         if (nubAttached) nub->detach(parent);

@@ -6,6 +6,7 @@
 #include <string.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 #include "../board/opd2515/package/Opd2515RefreshPolicy.h"
+#include "../tools/tablet/OPDUnlock/OPDProMotionRelay.h"
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
 #include "../board/opd2515/package/Opd2515DpuFault.h"
@@ -959,7 +960,7 @@ static void test_dpu_fault_rule() {
     assert(lines == 13u);
 }
 
-// The ProMotion state for the built-in panel, as Opd2515DpuProbe.cpp keeps it: kern.opd2515.promotion (the session's report
+// The ProMotion state for the built-in panel, as Opd2515DpuProbe.cpp keeps it: kern.opd2515.promotion (opd-unlockd's report
 // of SkyLight's IsVRR) and the selected rate, both changed under gDsiLock.
 struct VariableSim {
     bool allowed = true;
@@ -968,8 +969,8 @@ struct VariableSim {
     uint32_t selectedHz = 120u;
     uint32_t refreshRange = kRefreshRangeFixed;
     void report(bool on) {  // opd2515_dpu_promotion_report
-        reported = on;
-        active = variableActive(on, allowed, selectedHz);
+        reported = acceptVariableReport(on, selectedHz);
+        active = variableActive(reported, allowed, selectedHz);
         refreshRange = active ? kRefreshRangeVariable : kRefreshRangeFixed;
     }
     void select(uint32_t hz, bool ok) {  // runDsiFpsSwitch from setDigitalOutMode
@@ -982,17 +983,17 @@ struct VariableSim {
 };
 
 static void testVariableState() {
-    // QuartzCore pairs the variable-rate mode with the 120 Hz timing; IsPreferred goes to that timing only.
+    // QuartzCore builds the variable-rate mode from the 120 Hz timing; IsPreferred goes to that timing only.
     assert(isPreferredTiming(kTimingId120Hz) && !isPreferredTiming(kTimingId144Hz) && !isPreferredTiming(kTimingId90Hz) &&
            !isPreferredTiming(kTimingId60Hz));
     assert(variableActive(true, true, 120u));
     assert(!variableActive(false, true, 120u) && !variableActive(true, false, 120u));
     assert(!variableActive(true, true, 144u) && !variableActive(true, true, 90u) && !variableActive(true, true, 60u));
 
-    // Boot without any report: fixed 120 Hz, what a new installation without APT starts in.
+    // Boot without any report: the panel stays at the selected rate until opd-unlockd reports.
     VariableSim v;
     assert(!v.active && v.refreshRange == kRefreshRangeFixed);
-    // ProMotion and the fixed 120 Hz mode send the same timing: only the session's report switches between them.
+    // Without APT ProMotion and the fixed 120 Hz mode send the same timing: only opd-unlockd's report switches between them.
     v.report(true);
     assert(v.active && v.refreshRange == kRefreshRangeVariable);
     v.select(120u, true);
@@ -1000,20 +1001,25 @@ static void testVariableState() {
     v.report(false);
     assert(!v.active && v.refreshRange == kRefreshRangeFixed);
 
-    // ProMotion -> 90 Hz: ProMotion ends with the rate switch, before the session reports again.
+    // ProMotion -> 90 Hz: ProMotion ends with the rate switch, before opd-unlockd reports again.
     v.report(true);
     v.select(90u, true);
     assert(!v.active && !v.reported && v.selectedHz == 90u && v.refreshRange == kRefreshRangeFixed);
-    // 90 Hz -> fixed 120 Hz with no session component running: the report from before does not come back.
+    // 90 Hz -> fixed 120 Hz before opd-unlockd reports: the report from before does not come back.
     v.select(120u, true);
     assert(!v.active && !v.reported);
 
-    // 90 Hz -> ProMotion, the report before the switch: kept at 90 Hz, in effect at 120 Hz.
+    // A report of ProMotion counts only at 120 Hz: written at 90 Hz it is dropped and does not take effect with a later switch
+    // to 120 Hz (a stale reading, or one that came before the switch). opd-unlockd sees the kernel's 0 and writes again.
     v.select(90u, true);
     v.report(true);
-    assert(!v.active && v.reported);
+    assert(!v.active && !v.reported);
     v.select(120u, true);
+    assert(!v.active && !v.reported && v.refreshRange == kRefreshRangeFixed);
+    v.report(true);
     assert(v.active && v.refreshRange == kRefreshRangeVariable);
+    assert(!acceptVariableReport(true, 144u) && !acceptVariableReport(true, 90u) && !acceptVariableReport(true, 60u));
+    assert(acceptVariableReport(true, 120u) && !acceptVariableReport(false, 120u));
     // 90 Hz -> ProMotion, the report after the switch.
     v.select(90u, true);
     v.select(120u, true);
@@ -1024,22 +1030,27 @@ static void testVariableState() {
     // A failed switch keeps the rate, the report and the state; setDigitalOutMode publishes IOMFBDisplayRefresh again.
     v.select(90u, false);
     assert(v.active && v.reported && v.selectedHz == 120u && v.refreshRange == kRefreshRangeVariable);
+    // A failed switch from 90 Hz to 120 Hz stays at 90 Hz, where a report of ProMotion is dropped.
     v.report(false);
     v.select(90u, true);
-    v.report(true);
     v.select(120u, false);
-    assert(!v.active && v.reported && v.selectedHz == 90u && v.refreshRange == kRefreshRangeFixed);
+    v.report(true);
+    assert(!v.active && !v.reported && v.selectedHz == 90u && v.refreshRange == kRefreshRangeFixed);
     VariableAfterSwitch f = variableAfterSwitch(true, true, 120u, 144u, false);
     assert(f.reported && f.active && f.refreshRange == kRefreshRangeVariable);
     f = variableAfterSwitch(false, true, 120u, 60u, false);
     assert(!f.reported && !f.active && f.refreshRange == kRefreshRangeFixed);
 
-    // 144 Hz and 60 Hz are fixed whatever was reported; boot-arg dpu-vrr=0 turns ProMotion off altogether.
+    // 144 Hz and 60 Hz are fixed whatever was reported, and a report there is not kept for a later fixed 120 Hz mode; boot-arg
+    // dpu-vrr=0 turns ProMotion off altogether.
     v.select(144u, true);
     v.report(true);
-    assert(!v.active);
+    assert(!v.active && !v.reported);
+    v.select(120u, true);
+    assert(!v.active && !v.reported);
     v.select(60u, true);
-    assert(!v.active);
+    v.report(true);
+    assert(!v.active && !v.reported);
     VariableSim off;
     off.allowed = false;
     off.report(true);
@@ -1057,8 +1068,63 @@ static void testVariableState() {
     assert(rr::decide(p, in).action == rr::Action::None);
 }
 
+// opd-unlockd's relay and the kernel together: the relay writes what valueToWrite asks for after comparing the current mode
+// with the kernel's value (VariableSim::reported, what the sysctl reads back), at every look.
+static void relayLook(VariableSim &k, int vrr) {
+    const int value = opd_promotion::valueToWrite(vrr, k.reported ? 1 : 0);
+    if (value != opd_promotion::kNothing) k.report(value == 1);
+}
+
+static void testProMotionRelay() {
+    using opd_promotion::kNothing;
+    using opd_promotion::valueToWrite;
+    assert(valueToWrite(1, 0) == 1 && valueToWrite(0, 1) == 0 && valueToWrite(1, -1) == 1 && valueToWrite(0, -1) == 0);
+    assert(valueToWrite(1, 1) == kNothing && valueToWrite(0, 0) == kNothing);
+    assert(valueToWrite(-1, 0) == kNothing && valueToWrite(-1, 1) == kNothing && valueToWrite(2, 0) == kNothing);
+
+    // 90 Hz -> ProMotion, the relay looking before macOS's switch reached the kernel: the 1 is dropped at 90 Hz and written
+    // again at the next look, once the kernel runs 120 Hz.
+    VariableSim k;
+    k.select(90u, true);
+    relayLook(k, 1);
+    assert(!k.reported && !k.active);
+    k.select(120u, true);
+    assert(!k.active);
+    relayLook(k, 1);
+    assert(k.active && k.refreshRange == kRefreshRangeVariable);
+    relayLook(k, 1);
+    assert(k.active);
+
+    // ProMotion -> the fixed 120 Hz mode (listed without APT): same timing, no rate switch; the next look ends ProMotion.
+    relayLook(k, 0);
+    assert(!k.active && !k.reported && k.refreshRange == kRefreshRangeFixed);
+
+    // An unknown reading (no built-in display, WindowServer starting) changes nothing.
+    relayLook(k, 1);
+    relayLook(k, kNothing);
+    assert(k.active);
+    // WindowServer exits: the helper writes 0, and the next helper reports the mode the new WindowServer runs.
+    k.report(false);
+    assert(!k.active);
+    relayLook(k, 1);
+    assert(k.active);
+
+    // ProMotion -> 144 Hz: the switch ends it, the relay then agrees with the kernel and writes nothing.
+    k.select(144u, true);
+    assert(!k.active && !k.reported);
+    assert(valueToWrite(0, k.reported ? 1 : 0) == kNothing);
+    // A stale 1 at 144 Hz is dropped, so the fixed 120 Hz mode that may follow is not run as ProMotion.
+    relayLook(k, 1);
+    assert(!k.reported);
+    k.select(120u, true);
+    assert(!k.active);
+    relayLook(k, 0);
+    assert(!k.active);
+}
+
 int main() {
     testVariableState();
+    testProMotionRelay();
     test_dpu_fault_rule();
     testRefreshDecisions();
     testRefreshFailures();

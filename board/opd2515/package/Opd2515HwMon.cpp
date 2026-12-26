@@ -1659,9 +1659,9 @@ static void registerSysctls() {
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidRefreshHz,   "refresh_hz",   kRoInt,    sysctlRefreshHz,   "I", "Refresh rate of the current macOS display mode");
     regChild(&gOidAutoRefresh, "auto_refresh", kRwIntRoot, sysctlAutoRefresh, "I", "With ProMotion selected in System Settings, panel at 60 Hz while the picture is still (0=off, 1=on, 2=measure only)");
-    // Written by OPDTouchControl in the console session, which runs as the logged-in user: any user may write it. A wrong value
-    // only lets automatic refresh lower a fixed 120 Hz mode to 60 Hz while the picture is still, or keeps ProMotion at 120 Hz.
-    regChild(&gOidPromotion,   "promotion",    kRwInt,    sysctlPromotion,   "I", "The current macOS mode of the built-in display is ProMotion, as OPDTouchControl reads it from SkyLight (0/1)");
+    // Written by opd-unlockd, which runs as root. Only root may write it: a wrong value would let automatic refresh lower a fixed
+    // 120 Hz mode to 60 Hz while the picture is still, or keep ProMotion at 120 Hz.
+    regChild(&gOidPromotion,   "promotion",    kRwIntRoot, sysctlPromotion,  "I", "The current macOS mode of the built-in display is ProMotion, as opd-unlockd reads it from SkyLight (0/1; 1 counts only at 120 Hz)");
     regChild(&gOidAutoRefreshIdleMs, "auto_refresh_idle_ms", kRwIntRoot, sysctlAutoRefreshIdleMs, "I", "Time without input or moving picture before 60 Hz (500..10000)");
     regChild(&gOidAutoRefreshStatus, "auto_refresh_status", kRoString, sysctlAutoRefreshStatus, "A", "Automatic refresh rate: current rates, switch and failure counts, timings");
     regChild(&gOidFpsCheck, "fps_check", kRwIntRoot, sysctlFpsCheck, "I", "Write 1: compare panel registers after merged and separate rate commands (1=match, 2=mismatch, 3=unreadable, 4=failed)");

@@ -50,7 +50,8 @@ BUILDS = {
 if ARCH != 'arm64e' or not MACOS or BUILD not in BUILDS:
     raise SystemExit(f'OPD2515 driver builder targets arm64e macOS {" or ".join(BUILDS)}, got {ARCH} macos={MACOS} build={BUILD}')
 KERNELCACHE_SHA256, BACKLIGHT_IMPORTS = BUILDS[BUILD]
-# IOAVVideoTimingElement's IsPreferred byte (setIsPreferred / copyProperties, 26C91); 0 leaves the flag alone.
+# IOAVVideoTimingElement's IsPreferred byte: 26C91 setIsPreferred stores it with strb w1,[x0,#0x90], getIsPreferred and
+# copyProperties read it back from 0x90. 0 leaves the flag alone.
 IOAV_TIMING_PREFERRED = {'26C91': 0x90}.get(BUILD, 0)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1118,7 +1119,8 @@ nld_patches = [
         '                memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);\n'
         '            };\n'
         '            ident(color,kDisplayColorID,(uint32_t)kDisplayColorID);\n'
-        '            // IOAVVideoTimingElement::setIsPreferred stores the flag that copyProperties reports as IsPreferred.\n'
+        '            // IOAVVideoTimingElement::setIsPreferred stores the flag that copyProperties reports as IsPreferred; it also tells the\n'
+        '            // element\'s owner (+0x98), which a timing has not yet here. With APT this makes ProMotion the default mode.\n'
         '            auto markPreferred=[](OSObject *element){\n'
         '                if(OPD2515_IOAV_TIMING_PREFERRED)reinterpret_cast<uint8_t *>(element)[OPD2515_IOAV_TIMING_PREFERRED]=1;\n'
         '            };\n'
@@ -1209,10 +1211,11 @@ nld_patches = [
         '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;\n'
         '            } else if(!putNumber(attributes,"MaxHorizontalImageSize",opd2515_disp::kPanelWidthCm) ||\n'
         '                      !putNumber(attributes,"MaxVerticalImageSize",opd2515_disp::kPanelHeightCm))break;\n'
-        '            // ProMotion in System Settings. For each size QuartzCore adds a variable-rate mode next to the timing with the\n'
+        '            // ProMotion in System Settings. For each size QuartzCore builds a variable-rate mode from the timing with the\n'
         '            // highest rate above the minimum and at most the maximum (16.16 Hz): the 120 Hz timing. A maximum of 144 Hz would\n'
-        '            // pair it with the 144 Hz timing instead. The mode sends the 120 Hz timing ID like the fixed 120 Hz mode next to\n'
-        '            // it; kern.opd2515.promotion tells them apart (Opd2515DisplayProto.h). Boot-arg dpu-vrr=0 leaves the fixed rates.\n'
+        '            // pick the 144 Hz timing instead. With APT (/arm-io/disp0 supports-apt, LegacyDisplayProbe.cpp) that timing is\n'
+        '            // built as the ProMotion mode only; without it a fixed 120 Hz mode sending the same timing ID is listed as well, and\n'
+        '            // kern.opd2515.promotion tells them apart (Opd2515DisplayProto.h). Boot-arg dpu-vrr=0 leaves the fixed rates.\n'
         '            if(!dpout && native_legacy_variable_allowed()) {\n'
         '                if(!attributes->setObject("SupportsVariableRefreshRate",kOSBooleanTrue) ||\n'
         '                   !putNumber(attributes,"MinimumVariableRefreshRate",opd2515_disp::kVariableMinHz<<16) ||\n'

@@ -4,12 +4,14 @@
 //   2. every display mode as SkyLight lists it, with the VRR and ProMotion flags that MonitorPanel reads;
 //   3. the modes CGDisplayCopyAllDisplayModes returns at the current size, with SkyLight's VRR flag by IODisplayModeID (what
 //      opd-display-scale, opd-display-rotate, the control center and the lock screen choose from);
-//   4. kern.opd2515.auto_refresh_status: variable=1 means the driver runs the panel as ProMotion, reported=1 that
-//      OPDTouchControl last wrote kern.opd2515.promotion=1;
+//   4. kern.opd2515.auto_refresh_status: variable=1 means the driver runs the panel as ProMotion, reported=1 that the
+//      driver holds opd-unlockd's kern.opd2515.promotion=1;
 //   5. whether the current mode, the framebuffer's DPTimingModeId and the driver's state agree: the timing has the current
-//      mode's rate (the ProMotion mode and the fixed 120 Hz mode both send 1000), and variable equals the mode's VRR flag;
-//   6. MobileGestalt SupportsPerseus (APT). With it QuartzCore builds the 120 Hz timing as the ProMotion mode only, as on a
-//      MacBook Pro; without it a fixed 120 Hz mode is listed next to ProMotion.
+//      mode's rate (the ProMotion mode sends 1000, and so does the fixed 120 Hz mode when it is listed), and variable equals
+//      the mode's VRR flag;
+//   6. MobileGestalt SupportsPerseus (APT), which the kernel's IODeviceTree:/arm-io/disp0 "supports-apt" answers. With it
+//      QuartzCore builds the 120 Hz timing as the ProMotion mode only, as on a MacBook Pro; without it a fixed 120 Hz mode
+//      is listed next to ProMotion.
 // Changes nothing: no mode is set, no preference is written.
 // Build: clang -O2 -framework CoreFoundation -framework IOKit -framework CoreGraphics opd-refresh-modes.c -o opd-refresh-modes
 // Usage: opd-refresh-modes [all]   (default: only the modes at the current size; "all": every size)
@@ -44,7 +46,7 @@ typedef int32_t (*QueryFn)(uint32_t, int32_t);
 static int64_t gBuiltinTiming = -1;
 
 // The panel rate of a built-in timing ID (board/opd2515/package/Opd2515DisplayProto.h kFpsModes). 1000 is sent by the
-// ProMotion mode and by the fixed 120 Hz mode.
+// ProMotion mode and, without APT, by the fixed 120 Hz mode as well.
 static int timingHz(int64_t timing) {
     switch (timing) {
     case 1000: return 120;

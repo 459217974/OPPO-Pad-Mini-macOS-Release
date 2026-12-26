@@ -346,8 +346,11 @@ static volatile uint32_t gBlWakeSent = 0u;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
 static volatile uint32_t gFpsVariable = 0u;   // ProMotion in effect (opd2515_disp::variableActive): automatic refresh may lower the panel
-static volatile uint32_t gPromotionReport = 0u; // kern.opd2515.promotion: the session found the current macOS mode to be ProMotion
+static volatile uint32_t gPromotionReport = 0u; // kern.opd2515.promotion as accepted (opd2515_disp::acceptVariableReport)
 static bool gVariableAllowed = false;           // guarded by gDsiLock: the built-in panel offers ProMotion (boot-arg dpu-vrr)
+// Set by opd2515_dpu_variable_attach each time the built-in panel's vsync timer starts, always to the same NativeLegacyDisplay
+// and its publish function, and never cleared. LegacyDisplayProbe.cpp keeps that display referenced in activeLegacyDisplay for
+// the life of the kernel, so the pointer stays valid; publishing goes through the display's work loop.
 static void (*volatile gVariablePublish)(void *) = nullptr; // publishes IOMFBDisplayRefresh of the built-in panel
 static void *volatile gVariableDisplay = nullptr;
 static volatile uint32_t gFpsCur    = 120u;   // what the panel runs at; lower than selected only through automatic refresh
@@ -2468,13 +2471,15 @@ void opd2515_dpu_variable_attach(bool allowed, void (*publish)(void *), void *di
     }
 }
 
-// kern.opd2515.promotion, written by OPDTouchControl after each display reconfiguration: whether the current macOS mode of the
-// built-in display is the variable-rate one. Off brings a lowered panel back to the selected rate.
+// kern.opd2515.promotion, written by opd-unlockd (root only): whether the current macOS mode of the built-in display is the
+// variable-rate one. A report of ProMotion at another selected rate is dropped. Off brings a lowered panel back to the
+// selected rate.
 void opd2515_dpu_promotion_report(bool on) {
     if (gDsiLock) IOLockLock(gDsiLock);
-    __atomic_store_n(&gPromotionReport, on ? 1u : 0u, __ATOMIC_RELEASE);
-    const bool changed = setVariableLocked(opd2515_disp::variableActive(on, gVariableAllowed,
-                                                                        __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE)));
+    const uint32_t selected = __atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE);
+    const bool accepted = opd2515_disp::acceptVariableReport(on, selected);
+    __atomic_store_n(&gPromotionReport, accepted ? 1u : 0u, __ATOMIC_RELEASE);
+    const bool changed = setVariableLocked(opd2515_disp::variableActive(accepted, gVariableAllowed, selected));
     if (gDsiLock) IOLockUnlock(gDsiLock);
     if (changed) {
         publishVariable();
@@ -2486,7 +2491,7 @@ bool opd2515_dpu_promotion_reported(void) {
     return __atomic_load_n(&gPromotionReport, __ATOMIC_ACQUIRE) != 0u;
 }
 
-// Whether ProMotion is in effect: reported by the session and the selected rate is the variable-rate mode's timing.
+// Whether ProMotion is in effect: reported by opd-unlockd and the selected rate is the variable-rate mode's timing.
 bool opd2515_dpu_get_variable(void) {
     return __atomic_load_n(&gFpsVariable, __ATOMIC_ACQUIRE) != 0u;
 }

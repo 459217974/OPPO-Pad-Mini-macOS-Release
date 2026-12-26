@@ -14,7 +14,6 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <sys/socket.h>
-#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
@@ -252,25 +251,6 @@ static BOOL isSessionOnConsole(void) {
     return onCon.boolValue;
 }
 
-// kern.opd2515.promotion: whether the built-in display's current mode is SkyLight's variable-rate (ProMotion) mode. The kernel
-// cannot tell it from the fixed 120 Hz mode, which sends the same timing (board/opd2515/package/Opd2515DisplayProto.h), and runs
-// automatic refresh only on this report. Written by the copy of the app in the console session, the login window's included.
-static void reportProMotionToKernel(void) {
-    if (!isSessionOnConsole()) return;
-    const CGDirectDisplayID d = resolveBuiltinDisplayID();
-    if (!d || !CGDisplayIsBuiltin(d)) return;
-    int on = currentModeVRR(d) ? 1 : 0;
-    (void)sysctlbyname("kern.opd2515.promotion", NULL, NULL, &on, sizeof(on));
-}
-
-// Every mode change ends with a call without kCGDisplayBeginConfigurationFlag, after WindowServer has set the mode.
-static void proMotionDisplayReconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
-    (void)display;
-    (void)userInfo;
-    if (flags & kCGDisplayBeginConfigurationFlag) return;
-    reportProMotionToKernel();
-}
-
 typedef void (*CoreDockSendNotifFn)(CFStringRef notification, void *unused);
 static void sendCoreDockNotification(CFStringRef notif) {
     static CoreDockSendNotifFn fn = NULL;
@@ -436,8 +416,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                                                            selector:@selector(onSessionDidBecomeActive:)
                                                                name:NSWorkspaceSessionDidBecomeActiveNotification
                                                              object:nil];
-    CGDisplayRegisterReconfigurationCallback(proMotionDisplayReconfigured, NULL);
-    reportProMotionToKernel();
     [self pullFromKernelNotify:NO];
     [self pushConfigToKernelWithMode:0];
     [self writeSharedModeState];
@@ -463,7 +441,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     if (_speedSavePending) [self saveCfgToMacOSTrackpadPreferences];
     [_pollTimer invalidate];
     _pollTimer = nil;
-    CGDisplayRemoveReconfigurationCallback(proMotionDisplayReconfigured, NULL);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
@@ -778,8 +755,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         OPDTouchBridge *s = weakSelf;
         if (!s || !isSessionOnConsole()) return;
-        // The session that comes to the front may run another mode than the one that left.
-        reportProMotionToKernel();
         int32_t nowDeg = readCurrentDisplayRotationDeg();
         if (nowDeg != s->_displayRotDeg) {
             s->_displayRotDeg = nowDeg;
