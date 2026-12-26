@@ -153,9 +153,16 @@ apply(int16_t *f, uint32_t frames, Slew &s, uint32_t want, uint64_t t)
 	}
 }
 
-// ---- A-1c: lock-free SPSC microphone PCM ring with start-of-IO stale flush & overflow accounting --------------------------
-// Zero-initializable (stays in BSS in kernel builds). Single producer calls push(); single consumer calls flushForStart()
-// before starting the IO thread and pop() on each IO period.
+// ---- A-1c: lock-free SPSC microphone PCM ring with per-session freshness & overflow accounting ---------------------------
+// Zero-initializable (stays in BSS in kernel builds). The single producer (the capture read callback) calls pushSince();
+// the single consumer calls beginSession() before starting the IO thread, then dropPreSession() and pop() on each IO
+// period.
+//
+// The capture keeps running while no HAL client reads, and push() never overwrites: once the ring is full it drops the
+// newest samples, so a ring left alone holds the Cap samples captured right after the previous session stopped. A new
+// session therefore keeps nothing that is in the ring when it starts: beginSession() discards it all, and pushSince()
+// drops what the reads up to the first one that reaches the start captured before it, judged by each read's host
+// timestamp.
 template <uint32_t Cap>
 struct MicRing {
 	static_assert((Cap & (Cap - 1u)) == 0u && Cap > 0u, "MicRing capacity must be power-of-2");
@@ -168,53 +175,70 @@ struct MicRing {
 	uint64_t flushed;
 	uint64_t nonZero;
 	uint32_t peak;
+	uint64_t sessionStart;   // host time the current session started (beginSession)
+	uint32_t freshFrom;      // write position where a push racing beginSession() reached the session's own samples
+	uint32_t freshPending;   // freshFrom is set and dropPreSession() has not applied it yet
+	uint64_t openedStart;    // producer only: the session start whose samples it has begun to push
 
 	uint32_t push(const int16_t *samples, uint32_t count) {
+		uint32_t w = 0u;
+		return pushAt(samples, count, w);
+	}
+
+	// Pushes the samples of one read whose last sample was captured at host time endTime; toFrames(d) converts a host
+	// time span to whole samples. Until a read reaches the current session's start, the samples captured before that
+	// start are dropped (counted as flushed); the reads after it follow on from it and go in whole, so the session's
+	// samples stay contiguous even when a late callback stamps the first one late.
+	template <class ToFrames>
+	uint32_t pushSince(const int16_t *samples, uint32_t count, uint64_t endTime, ToFrames toFrames) {
 		if (!samples || !count) return 0u;
-		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_RELAXED);
-		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_ACQUIRE);
-		const uint32_t space = Cap - (w - r);
-		const uint32_t n = count < space ? count : space;
-		uint64_t localNz = 0u;
-		uint32_t localPeak = 0u;
-		for (uint32_t i = 0u; i < n; ++i) {
-			const int16_t s = samples[i];
-			buf[(w + i) & (Cap - 1u)] = s;
-			if (s != 0) {
-				++localNz;
-				const int32_t sv = static_cast<int32_t>(s);
-				const uint32_t a = static_cast<uint32_t>(sv < 0 ? -sv : sv);
-				if (a > localPeak) localPeak = a;
+		const uint64_t start = __atomic_load_n(&sessionStart, __ATOMIC_SEQ_CST);
+		const uint32_t skip = openedStart == start ? 0u : before(count, endTime, start, toFrames);
+		if (skip) __atomic_fetch_add(&flushed, static_cast<uint64_t>(skip), __ATOMIC_RELAXED);
+		if (skip < count) openedStart = start;
+		uint32_t w = 0u;
+		const uint32_t n = pushAt(samples + skip, count - skip, w);
+		// A session that started during this push: beginSession() may have read wr before this push stored it, so the
+		// samples this push wrote from before that start are marked for the consumer to skip.
+		const uint64_t now = __atomic_load_n(&sessionStart, __ATOMIC_SEQ_CST);
+		if (now != start) {
+			const uint32_t skipNow = before(count, endTime, now, toFrames);
+			if (skipNow < count) openedStart = now;
+			if (skipNow > skip) {
+				const uint32_t extra = skipNow - skip < n ? skipNow - skip : n;
+				__atomic_store_n(&freshFrom, w + extra, __ATOMIC_RELAXED);
+				__atomic_store_n(&freshPending, 1u, __ATOMIC_RELEASE);
 			}
-		}
-		__atomic_store_n(&wr, w + n, __ATOMIC_RELEASE);
-		__atomic_fetch_add(&pushed, static_cast<uint64_t>(n), __ATOMIC_RELAXED);
-		if (count > n) {
-			__atomic_fetch_add(&dropped, static_cast<uint64_t>(count - n), __ATOMIC_RELAXED);
-		}
-		if (localNz) {
-			__atomic_fetch_add(&nonZero, localNz, __ATOMIC_RELAXED);
-		}
-		uint32_t curPeak = __atomic_load_n(&peak, __ATOMIC_RELAXED);
-		while (localPeak > curPeak &&
-		       !__atomic_compare_exchange_n(&peak, &curPeak, localPeak, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		}
 		return n;
 	}
 
-	// Discard stale backlog queued while no HAL client was reading, keeping at most keepFrames of freshest samples
-	// so the first IO period starts at low latency without underflowing. Must run before the consumer IO thread starts.
-	uint32_t flushForStart(uint32_t keepFrames) {
-		const uint32_t keep = keepFrames < Cap ? keepFrames : (Cap - 1u);
+	// Starts a session at host time start: everything in the ring was captured before it and is discarded. Must run
+	// before the consumer IO thread starts.
+	uint32_t beginSession(uint64_t start) {
+		__atomic_store_n(&freshPending, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&sessionStart, start, __ATOMIC_SEQ_CST);
+		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_SEQ_CST);
+		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_RELAXED);
+		__atomic_store_n(&peak, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&rd, w, __ATOMIC_RELEASE);
+		if (w != r) __atomic_fetch_add(&flushed, static_cast<uint64_t>(w - r), __ATOMIC_RELAXED);
+		return w - r;
+	}
+
+	// Consumer side of the race in pushSince(): skips what a push that overlapped beginSession() wrote from before the
+	// session's start. Returns the samples skipped.
+	uint32_t dropPreSession() {
+		if (!__atomic_load_n(&freshPending, __ATOMIC_RELAXED)) return 0u;
+		if (!__atomic_exchange_n(&freshPending, 0u, __ATOMIC_ACQUIRE)) return 0u;
+		const uint32_t f = __atomic_load_n(&freshFrom, __ATOMIC_RELAXED);
 		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_ACQUIRE);
 		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_RELAXED);
-		const uint32_t avail = w - r;
-		__atomic_store_n(&peak, 0u, __ATOMIC_RELAXED);
-		if (avail <= keep) return 0u;
-		const uint32_t discard = avail - keep;
-		__atomic_store_n(&rd, w - keep, __ATOMIC_RELEASE);
-		__atomic_fetch_add(&flushed, static_cast<uint64_t>(discard), __ATOMIC_RELAXED);
-		return discard;
+		const uint32_t skip = f - r;
+		if (skip == 0u || skip > w - r) return 0u;
+		__atomic_store_n(&rd, f, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&flushed, static_cast<uint64_t>(skip), __ATOMIC_RELAXED);
+		return skip;
 	}
 
 	uint32_t pop(int16_t *dst, uint32_t count) {
@@ -239,13 +263,57 @@ struct MicRing {
 		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_ACQUIRE);
 		return w - r;
 	}
+
+private:
+	// How many of count samples ending at host time endTime were captured before host time start.
+	template <class ToFrames>
+	static uint32_t before(uint32_t count, uint64_t endTime, uint64_t start, ToFrames toFrames) {
+		if (endTime <= start) return count;
+		const uint64_t since = toFrames(endTime - start);
+		return since >= count ? 0u : count - static_cast<uint32_t>(since);
+	}
+
+	uint32_t pushAt(const int16_t *samples, uint32_t count, uint32_t &wOut) {
+		if (!samples || !count) return 0u;
+		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_RELAXED);
+		const uint32_t r = __atomic_load_n(&rd, __ATOMIC_ACQUIRE);
+		const uint32_t space = Cap - (w - r);
+		const uint32_t n = count < space ? count : space;
+		uint64_t localNz = 0u;
+		uint32_t localPeak = 0u;
+		for (uint32_t i = 0u; i < n; ++i) {
+			const int16_t s = samples[i];
+			buf[(w + i) & (Cap - 1u)] = s;
+			if (s != 0) {
+				++localNz;
+				const int32_t sv = static_cast<int32_t>(s);
+				const uint32_t a = static_cast<uint32_t>(sv < 0 ? -sv : sv);
+				if (a > localPeak) localPeak = a;
+			}
+		}
+		wOut = w;
+		__atomic_store_n(&wr, w + n, __ATOMIC_SEQ_CST);
+		__atomic_fetch_add(&pushed, static_cast<uint64_t>(n), __ATOMIC_RELAXED);
+		if (count > n) {
+			__atomic_fetch_add(&dropped, static_cast<uint64_t>(count - n), __ATOMIC_RELAXED);
+		}
+		if (localNz) {
+			__atomic_fetch_add(&nonZero, localNz, __ATOMIC_RELAXED);
+		}
+		uint32_t curPeak = __atomic_load_n(&peak, __ATOMIC_RELAXED);
+		while (localPeak > curPeak &&
+		       !__atomic_compare_exchange_n(&peak, &curPeak, localPeak, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+		return n;
+	}
 };
 
-// What flushForStart keeps when IO starts: the capture arrives a whole read at a time (blockSamples mono samples, every
-// blockSamples / 48 ms), while IO takes periodFrames every period. One block plus one period lasts until the next read
-// lands even when it lands a period late.
-constexpr uint32_t micStartKeep(uint32_t blockSamples, uint32_t periodFrames) {
-	return blockSamples + periodFrames;
+// How long the IO thread outputs silence at the start of a session before it pops: the capture arrives a whole read at a
+// time (blockSamples mono samples, every blockSamples / 48 ms), possibly a period late, while IO takes periodFrames every
+// period. The session's own samples (from its start on) then come out this much later, with none missing and the ring
+// never running dry. Rounded up to whole periods.
+constexpr uint32_t micStartLead(uint32_t blockSamples, uint32_t periodFrames) {
+	return (blockSamples + 2u * periodFrames - 1u) / periodFrames * periodFrames;
 }
 }  // namespace iceaud
 
