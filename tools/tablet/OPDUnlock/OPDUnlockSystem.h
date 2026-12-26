@@ -204,8 +204,8 @@ inline bool savePowerPrefs(const opd_unlock::PowerPrefs &p) {
 }
 
 // Writes the given fields and returns those the kernel does not have afterwards. Only the value read back counts:
-// charge_limit accepts a write without keeping it while the battery driver is not up yet, and auto_refresh refuses even
-// "off" while the display driver is not up, although it is off then.
+// charge_limit accepts a write without keeping it while the battery driver is not up yet, and auto_refresh refuses every
+// write while the display driver is not up.
 inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields) {
     uint32_t failed = 0u;
     auto put = [&](uint32_t bit, const char *name, int32_t want) {

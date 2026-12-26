@@ -41,11 +41,18 @@ class KernelDefaults(unittest.TestCase):
         gpu = source("Opd2515GpuProbe.cpp")
         self.assertRegex(gpu, r"struct GpuRecovery \{\n    volatile uint32_t on = 1u;")
         self.assertIn("GpuRecovery gRec = {};", gpu)
-        # Off again wherever the GPU service does not come up, as opd2515_gpu_recover_set() would refuse 1 there.
+        # 0 wherever no GPU service runs, as opd2515_gpu_recover_set() would refuse 1 there: every way out of the GPU's
+        # thread passes cleanup_maps, and without the journal, the ring copy or the CX vote the service runs without it.
         self.assertIn("if (!gRec.journal.jobs || !gRec.savedRing || !gTook.cx) __atomic_store_n(&gRec.on, 0u", gpu)
-        self.assertIn("if (!ok || mode < 7) __atomic_store_n(&gRec.on, 0u", gpu)
-        probe_start = gpu[gpu.index("void opd2515_gpu_probe(void) {"):]
-        self.assertLess(probe_start.index("__atomic_store_n(&gRec.on, 0u"), probe_start.index("kernel_thread_start"))
+        thread = gpu[gpu.index("void runGpuProbe(void *arg, wait_result_t) {"):]
+        thread = thread[:thread.index("\n}\n")]
+        self.assertEqual(thread.count("goto "), thread.count("goto cleanup_maps;"))
+        self.assertNotRegex(thread[:thread.index("\ncleanup_maps:\n")], r"\breturn\s*;")
+        self.assertRegex(thread, r"\ncleanup_maps:\n    __atomic_store_n\(&gRec\.on, 0u")
+        probe = gpu[gpu.index("void opd2515_gpu_probe(void) {"):]
+        probe = probe[:probe.index("\n}\n")]
+        self.assertLess(probe.index("__atomic_store_n(&gRec.on, 0u"), probe.index("kernel_thread_start"))
+        self.assertRegex(probe, r"\} else \{\n        __atomic_store_n\(&gRec\.on, 0u")
 
     def test_cpu_disk_is_on(self) -> None:
         self.assertIn('extern "C" { volatile uint32_t opd2515_cpu_disk = 1u; }', source("Opd2515ThermalPower.cpp"))

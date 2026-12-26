@@ -2477,7 +2477,7 @@ struct GpuHangRegs {
     GpuSmmuFault smmu;
 };
 struct GpuRecovery {
-    volatile uint32_t on = 1u;           // kern.opd2515.gpu_recover, 1 at boot; 0 when the GPU service does not start
+    volatile uint32_t on = 1u;           // kern.opd2515.gpu_recover, 1 at boot; 0 without a GPU service to restart
     volatile uint32_t dead;              // a restart failed or none was left: the GPU stays off until the next boot
     volatile uint32_t force;             // kInjectRestart or kInjectLost
     volatile uint32_t waiting;           // threads in opd2515_gpu_wait
@@ -4579,21 +4579,19 @@ void runGpuProbe(void *arg, wait_result_t) {
         if (!gmuOk) {
             sm8845_usbcon_printf("\r\n[gpu] bringup FAILED (mem=%u pwr=%u smmu=%u gmu=%u chip=0x%08x)\r\n",
                                  gmuMemOk ? 1u : 0u, pwrOk ? 1u : 0u, smmuOk ? 1u : 0u, gmuOk ? 1u : 0u, gChipId);
-            __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);
         }
         if (gmuOk) {
             ok = (mode >= 4) ? coreUp(mode) : true;
             if (!ok) {
                 sm8845_usbcon_printf("\r\n[gpu] coreUp FAILED (mode=%u chip=0x%08x)\r\n", mode, gChipId);
             }
-            if (!ok || mode < 7) __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);  // no GPU service, nothing to restart
             if (ok && mode >= 7) {
                 gFixedGpuOpp = oppSpeed;
                 gSubmitLock = IOLockAlloc();
                 gSpaceLock = IOLockAlloc();
                 gHfiLock = IOLockAlloc();
                 gSpaces = static_cast<GpuSpace *>(IOMallocZero(sizeof(GpuSpace) * kMaxSpaces));
-                // Without these two the GPU works as usual and gpu_recover cannot be turned on.
+                // Without these two the GPU works as usual and gpu_recover cannot be 1.
                 gRec.journal.jobs = static_cast<opd2515_gpu_recovery::Job *>(
                     IOMallocZeroData(sizeof(opd2515_gpu_recovery::Job) * opd2515_gpu_recovery::kJobs));
                 gRec.savedRing = static_cast<volatile uint32_t *>(IOMallocData(kRingSize));
@@ -4760,6 +4758,7 @@ void runGpuProbe(void *arg, wait_result_t) {
     }
 
 cleanup_maps:
+    __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);  // no GPU service from here on, nothing to restart
     if (gLlccAnd) { ml_io_unmap(gLlccAnd, kLlccMapSize); gLlccAnd = 0; }
     if (gLlccOr)  { ml_io_unmap(gLlccOr,  kLlccMapSize); gLlccOr  = 0; }
     if (gLlcc0)   { ml_io_unmap(gLlcc0,   kLlccMapSize); gLlcc0   = 0; }
@@ -5838,6 +5837,8 @@ void opd2515_gpu_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(runGpuProbe, reinterpret_cast<void *>(static_cast<uintptr_t>(level)), &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
+    } else {
+        __atomic_store_n(&gRec.on, 0u, __ATOMIC_RELEASE);
     }
 }
 
