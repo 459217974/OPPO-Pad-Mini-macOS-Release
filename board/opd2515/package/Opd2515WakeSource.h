@@ -97,7 +97,8 @@ inline uint32_t formatCounts(char *buf, uint32_t cap, uint32_t at, const Counts 
     return at;
 }
 
-// What the charging firmware (SoCCP) sent over its GLINK channel.
+// What the charging firmware (SoCCP) sent over its GLINK channel. Answers count the replies to our own questions and settings,
+// including those to the requests that switch the reports off and on.
 struct BatteryMsgs {
     uint32_t reports;  // notifications of the battery service: sent without a question
     uint32_t answers;  // to our questions and settings
@@ -128,6 +129,138 @@ struct Settle {
 
 // Whether a charger is there after the wait: the newest answer counts, and without one what was known before.
 inline bool onlineAfter(bool known, uint32_t seen, uint32_t seq, bool answer) { return seq != seen ? answer : known; }
+
+// kern.opd2515.sleep_battery_mute: the battery service of the charging firmware reports about every 30 s, awake and asleep, and each
+// report wakes the CPUs. The request for them (op 0x04) has no field for a pace, and Android (oplus_chg_v2.ko) sends it once,
+// keeps it over a suspend and takes each report as a wake event: the firmware chooses the pace. With the switch, a system sleep
+// without a charger asks the firmware to stop the reports (op 0x05) and asks for them again (op 0x04) when the sleep ends or a
+// charger is found. The checks of the charge need the reports and run only with a charger, and power that we give to a device on
+// the port has reports of its own, so neither sleep mutes them. Asleep without a charger the battery driver asks the firmware
+// nothing but whether a charger is there. The reports also carry the port's OTG and cable-ID changes (codes 0x50, 0x51, 0x53)
+// that Opd2515Usb follows. The OTG changes follow power that we give, which keeps the reports on; a cable-ID change is not sent
+// again, so when the reports come back the USB driver takes its cable ID as unknown, as after a report of one.
+// A charger that comes meanwhile is found by asking: after a message of another service on the firmware's channel (USB-C), and
+// at the end of a freeze once kLookEverySec of sleep have gone by since the last question that went out.
+constexpr uint32_t kLookEverySec = 300u;
+
+inline bool reportsOff(uint32_t mode, bool known, bool online, bool ownBus) { return mode != 0u && known && !online && !ownBus; }
+
+struct Mute {
+    bool off;            // as last asked of the firmware
+    uint32_t turns;      // requests sent: off and on again
+    uint32_t looks;      // questions about a charger that no report started and that went out
+    uint32_t lookSec;    // seconds of sleep at the last one
+    uint32_t others;     // messages of the other services on the channel, as counted then
+
+    // Returns whether to send a request now: off when `off` has become true, on when it has become false. others: the messages
+    // of the other services so far; only those that come after the reports went off lead to a question.
+    bool step(bool want, uint32_t othersNow) {
+        if (want == off) return false;
+        off = want;
+        if (want) this->others = othersNow;
+        ++turns;
+        return true;
+    }
+    // timeUp: a freeze ran its time. Whether to ask for a charger.
+    bool due(bool timeUp, uint32_t othersNow, uint32_t sleptSec) const {
+        return off && (othersNow != others || (timeUp && sleptSec - lookSec >= kLookEverySec));
+    }
+    // The question went out: the messages counted and the seconds of sleep when it was decided.
+    void looked(uint32_t othersThen, uint32_t sleptSec) {
+        others = othersThen;
+        lookSec = sleptSec;
+        ++looks;
+    }
+};
+
+// At the end of a freeze that ran its time: whether to look at the firmware's messages before the next one. With CX off (deep) a
+// message may not have woken the cores. With the reports off only when a question is due and the sleep goes on (not last).
+inline bool freezeEndLook(bool deep, bool due, bool last) { return deep || (due && !last); }
+
+// sysRemoteEvent(): the CPUs woke for a message of another processor, or a freeze ran its time (timeUp). Waits 50 ms for the
+// threads that handle the messages, up to 200 ms for an answer about a charger that a report or our own question leads to, asks
+// for a charger when the reports are off and a question is due (Mute::due), and settles. With the reports off every answer is to
+// a question of ours, so also one that comes after the wait counts at the next event. The question counts as asked (Mute::looked)
+// only when it went out: a refresh that finds a question of the driver still open sends nothing. ask() only signals the driver's
+// work loop, which sends the question a little later; until asks() moves, an answer seen is to an earlier question and does not
+// end the wait, else the CPUs would sleep with the question not counted and ask again at once at the next event.
+// Env: sleep(ms), notifs(), answers(&online) (answers about a charger), others(), ask(), asks() (questions about a charger that
+// went out), settle(seen, &online). *notifs: the reports seen, before and after. Returns the answers about a charger seen, read
+// after the reports, so that an answer to a report that comes in between counts at the next event; *known: an answer counted.
+template <class Env>
+inline uint32_t remoteLook(Env &env, Mute &m, bool timeUp, uint32_t sleptSec, uint32_t *notifsSeen, uint32_t seen, bool *online,
+                           bool *known) {
+    const uint32_t notifs = *notifsSeen;
+    const bool muted = m.off;
+    bool asked = false;
+    uint32_t others = 0u, asks = 0u, now = 0u;
+    for (uint32_t ms = 0u; ms < 50u || (ms < 200u && (asked || env.notifs() != notifs)); ms += 2u) {
+        env.sleep(2u);
+        if (muted && !asked && m.due(timeUp, others = env.others(), sleptSec)) {
+            asks = env.asks();
+            env.ask();
+            asked = true;
+        }
+        if ((muted || env.notifs() != notifs) && (!asked || env.asks() != asks) && env.answers(&now) != seen) {
+            *online = now != 0u;
+            *known = true;
+            break;
+        }
+    }
+    if (asked && env.asks() != asks) m.looked(others, sleptSec);
+    env.settle(seen, online);
+    *notifsSeen = env.notifs();
+    const uint32_t seq = env.answers(&now);
+    if (muted && seq != seen) {
+        *online = now != 0u;
+        *known = true;
+    }
+    return seq;
+}
+
+// The battery driver's side of kern.opd2515.sleep_battery_mute: what went out to the firmware, and what to send next. A start of
+// the channel turns the reports on, as setChannelUp() asks for them. "Reports on" counts as done when the firmware has replied;
+// until then a pass of the refresh timer sends it again, kOnTries times in all, and the pass after the last one without a reply
+// gives up (kGiveUp) and says so once.
+constexpr uint32_t kOnTries = 4u;
+struct ReportsLink {
+    enum Act : uint8_t { kNone, kSendOff, kSendOn, kGiveUp };
+    bool off;          // the last request that went out stops the reports
+    bool onOpen;       // it asks for them again, and the firmware has not replied yet
+    uint32_t up;       // the channel's start it went out on
+    uint32_t onAcks;   // replies to "reports on" counted when it went out
+    uint32_t onTries;  // times it went out
+
+    bool isOff(uint32_t upCnt) const { return off && up == upCnt; }
+    // want: the reports wanted off; upCnt: starts of the channel; acks: replies to "reports on" so far; timer: a pass of the
+    // refresh timer, the only one that sends "reports on" again.
+    Act next(bool want, bool chanUp, uint32_t upCnt, uint32_t acks, bool timer) {
+        if (!chanUp) return kNone;
+        if (want) return isOff(upCnt) ? kNone : kSendOff;
+        if (isOff(upCnt)) return kSendOn;
+        if (!onOpen || up != upCnt) return kNone;
+        if (acks != onAcks) {
+            onOpen = false;
+            return kNone;
+        }
+        if (!timer) return kNone;
+        if (onTries < kOnTries) return kSendOn;
+        onOpen = false;
+        return kGiveUp;
+    }
+    // After next(): whether the request went out. One that could not be sent is tried again at the next pass. Returns whether the
+    // reports came back on after they were off.
+    bool done(Act a, bool sent, uint32_t upCnt, uint32_t acks) {
+        if ((a != kSendOff && a != kSendOn) || !sent) return false;
+        const bool resumed = a == kSendOn && isOff(upCnt);
+        onTries = a == kSendOn && !resumed && onOpen && up == upCnt ? onTries + 1u : 1u;
+        off = a == kSendOff;
+        onOpen = a == kSendOn;
+        up = upCnt;
+        onAcks = acks;
+        return resumed;
+    }
+};
 
 } // namespace opd2515_wake
 
