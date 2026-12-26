@@ -826,6 +826,11 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 self.assertEqual((actual_sha, release, dirty), (sha, "unknown", True))
                 self.assertRegex(build_id, rf"^{sha}-[0-9a-f]{{8}}$")
 
+            # board/opd2515/RELEASE names the version of the tree the drivers come from, tags or not.
+            (shallow / "board/opd2515/RELEASE").write_text("v0.5.3-own.1\n")
+            with self.subTest(case="release file"):
+                self.assertEqual(detect()[1], "v0.5.3-own.1")
+
             os.environ.update(OPD_BUILD_SHA="abcd1234", OPD_BUILD_RELEASE="v0.5.3")
             self.assertEqual(detect()[:2], ("abcd1234", "v0.5.3"))
             os.environ["OPD_BUILD_ID"] = "ota-test"

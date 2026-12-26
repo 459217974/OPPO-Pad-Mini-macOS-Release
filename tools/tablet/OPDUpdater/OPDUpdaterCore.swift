@@ -541,6 +541,9 @@ public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var installedCompanionSha256: [String: String]
     /// `kern.bootsessionuuid` of the boot that last wrote to the next slot. Nil when unknown, as in state files without the field.
     public var nextWrittenBootSession: String?
+    /// Keys of every boot argument a release staged by this updater set. On the next update they count as the release's,
+    /// so arguments a newer release drops go away while the ones the user added stay. Nil in state files without the field.
+    public var managedBootArgKeys: [String]?
 
     public init(
         pendingCommit: OPDPendingCommitRecord? = nil,
@@ -1223,9 +1226,12 @@ public enum OPDUnixnuTomlError: Error, LocalizedError, Equatable {
     case missingArgsLine(String)
     case nonPlainBootArgs
     case dataReset
+    case bootArgsTooLong(Int)
 
     public var errorDescription: String? {
         switch self {
+        case .bootArgsTooLong(let n):
+            return "Boot arguments with the ones added by hand take \(n) bytes, DarwinBoot takes fewer than \(OPDUnixnuToml.maxBootArgsBytes + 1). Remove some of your own from unixnu.toml."
         case .nonPlainBootArgs: return "Expected plain, unescaped XNU boot arguments for upgrade"
         case .dataReset: return "Refusing data-reset during upgrade: it can erase SHNGDATA. Use a non-install image."
         case .missingBootSection: return "unixnu.toml missing [boot] section"
@@ -1245,6 +1251,45 @@ public struct OPDParsedUnixnuToml: Equatable, Sendable {
 }
 
 public enum OPDUnixnuToml {
+    /// Keys of boot arguments that earlier releases set and the current board.toml no longer has. They count as the
+    /// release's, so an update removes them. tests/test_prepare_esp_upgrade.py keeps this list equal to the one in
+    /// scripts/prepare_esp_upgrade.py and apart from board.toml.
+    public static let retiredBootArgKeys: Set<String> = ["ca-free-wakeup"]
+    /// DarwinBoot keeps the command line in 1024 bytes with its terminating zero (AGENTS.md: below 1020 B).
+    public static let maxBootArgsBytes = 1019
+
+    /// "key=value" and "-flag" tokens are told apart by what comes before "=".
+    public static func bootArgKey(_ token: Substring) -> Substring {
+        token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first ?? token
+    }
+
+    /// The release's boot arguments, followed by the ones the user added to `current`, in their order. A token of
+    /// `current` is the user's when its key is neither in `release`, nor in `managedKeys` (keys that earlier releases
+    /// installed by this updater set), nor in retiredBootArgKeys. `data-reset` is never carried over.
+    public static func mergeBootArgs(current: String, release: String, managedKeys: Set<String> = []) throws -> String {
+        try validateUpgradeArgs(release)
+        let releaseTokens = release.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        var ours = managedKeys.union(retiredBootArgKeys)
+        ours.insert("data-reset")
+        for t in releaseTokens { ours.insert(String(bootArgKey(t))) }
+        let userTokens = current.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .filter { !ours.contains(String(bootArgKey($0))) }
+        if userTokens.isEmpty { return release }
+        let merged = ([release] + userTokens.map(String.init)).joined(separator: " ")
+        try validateUpgradeArgs(merged)
+        let bytes = merged.utf8.count
+        if bytes > maxBootArgsBytes { throw OPDUnixnuTomlError.bootArgsTooLong(bytes) }
+        return merged
+    }
+
+    /// The arguments for the next slot: the release's, with what the user added to the entry that starts now (the default
+    /// entry, else the next one).
+    public static func stageNextArgs(_ existing: String, release: String, managedKeys: Set<String> = []) throws -> String {
+        let parsed = parse(existing)
+        let current = parsed.entryArgs[parsed.defaultEntry] ?? parsed.entryArgs["macos-next"] ?? ""
+        return try mergeBootArgs(current: current, release: release, managedKeys: managedKeys)
+    }
+
     static func validateUpgradeArgs(_ args: String) throws {
         // UniXNU emits plain tokens but decodes TOML escapes before boot.
         let invalid = CharacterSet(charactersIn: "\"\\\0").union(.newlines)

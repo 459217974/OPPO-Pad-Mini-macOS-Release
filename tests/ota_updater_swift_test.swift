@@ -260,6 +260,59 @@ private func testDualSlotUnixnuTomlPatcher() {
     expect(pr.entryArgs["macos-stable"] == "cpus=8 stable-old=1", "rollback preserves stable args")
 }
 
+/// TODO 400: an update replaced the arguments the user had added by hand, such as `aks-lock=0`.
+private func testUserBootArgsSurviveAnUpdate() {
+    let release = "cpus=8 debug=0x14e autologin=1"
+    // Hand-added flags stay, in their order, after the release's; the release's own keys take the release's value.
+    expect(try! OPDUnixnuToml.mergeBootArgs(current: "cpus=8 debug=0x0 aks-lock=0 -v autologin=1", release: release) ==
+           "cpus=8 debug=0x14e autologin=1 aks-lock=0 -v", "user arguments stay, ours are replaced")
+    expect(try! OPDUnixnuToml.mergeBootArgs(current: "cpus=8 debug=0x14e", release: release) == release, "nothing added")
+    // v0.5.2's board.toml had ca-free-wakeup=1; the current one dropped it (TODO 152).
+    expect(try! OPDUnixnuToml.mergeBootArgs(current: "cpus=8 ca-free-wakeup=1 aks-lock=0", release: release) ==
+           "cpus=8 debug=0x14e autologin=1 aks-lock=0", "an argument a release dropped goes")
+    expect(try! OPDUnixnuToml.mergeBootArgs(current: "old-release=1 mine=2", release: release, managedKeys: ["old-release"]) ==
+           "cpus=8 debug=0x14e autologin=1 mine=2", "keys an earlier update installed count as ours")
+    expect(try! OPDUnixnuToml.mergeBootArgs(current: "data-reset=0 mine=1", release: release) ==
+           "cpus=8 debug=0x14e autologin=1 mine=1", "data-reset is never carried over")
+    expect((try? OPDUnixnuToml.mergeBootArgs(current: "data-reset=1", release: release)) == release,
+           "not even a hand-added reset")
+    expect((try? OPDUnixnuToml.mergeBootArgs(current: "", release: "data-reset=1")) == nil, "a release that resets is refused")
+    let long = String(repeating: "x", count: 1000)
+    do {
+        _ = try OPDUnixnuToml.mergeBootArgs(current: "mine=\(long)", release: release)
+        expect(false, "a command line DarwinBoot cannot take is refused")
+    } catch OPDUnixnuTomlError.bootArgsTooLong(let n) {
+        expect(n == release.utf8.count + 1 + 5 + long.count, "reports the length")
+    } catch {
+        expect(false, "unexpected error \(error)")
+    }
+
+    let toml = """
+    [boot]
+    default = "macos-stable"
+
+    [[entry]]
+    id = "macos-stable"
+    type = "xnu"
+    args = "cpus=8 aks-lock=0"
+
+    [[entry]]
+    id = "macos-next"
+    type = "xnu"
+    args = "cpus=8"
+    """
+    let next = try! OPDUnixnuToml.stageNextArgs(toml, release: release)
+    expect(next == "cpus=8 debug=0x14e autologin=1 aks-lock=0", "takes what was added to the entry that starts now")
+    let staged = try! OPDUnixnuToml.patchForStageNext(toml, nextArgs: next)
+    expect(OPDUnixnuToml.parse(staged).entryArgs["macos-stable"] == "cpus=8 aks-lock=0", "stable is untouched")
+    let noDefault = toml.replacingOccurrences(of: "default = \"macos-stable\"", with: "timeout = 3")
+    expect(try! OPDUnixnuToml.stageNextArgs(noDefault, release: release) == release, "without a default the next entry counts")
+
+    let oldState = try! JSONDecoder().decode(OPDUpdaterPersistentState.self,
+                                             from: Data(#"{"installedCompanionSha256":{}}"#.utf8))
+    expect(oldState.managedBootArgKeys == nil, "a state file from before has no keys")
+}
+
 private func testDeferredCommitAndRollbackStateMachine() {
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
 
@@ -805,11 +858,12 @@ struct OtaUpdaterSwiftTestMain {
         testBreakingGates()
         testDifferentialPlanner()
         testDualSlotUnixnuTomlPatcher()
+        testUserBootArgsSurviveAnUpdate()
         testDeferredCommitAndRollbackStateMachine()
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
         testFileHashReleasesChunks()
-        print("PASS: ota_updater_swift_test (10/10 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
+        print("PASS: ota_updater_swift_test (11/11 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, hand-added boot args, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
     }
 }
