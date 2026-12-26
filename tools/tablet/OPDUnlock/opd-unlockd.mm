@@ -5,7 +5,7 @@
 // charge limit, cover), passing powerd's display state on to the display driver (OPDDisplayStateRelay.h), the audiomxd
 // spin guard, making the login password changeable, bringing /etc/kcpassword up to date after the password was changed, and
 // checking and keeping "Require password after display is turned off" (OPDScreenLockDelay.h), and starting the virtual
-// keyboard on the lock screen of a restored session (OPDSessionAgents.h).
+// keyboard in a user session as soon as it is on the console (OPDSessionAgents.h).
 //
 // For the optional OPDUnlockPlugin.bundle: vault.json + lockout.json (0600 root:wheel), PIN and pattern checks, the login
 // rights, the HID trackpad<->touch switch on the lock screen, and installing and removing the plugin itself.

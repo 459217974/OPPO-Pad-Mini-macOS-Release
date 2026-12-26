@@ -160,7 +160,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(keyFlickEnabled ? 1 : 0)|\(cells.count)|\(isLockScreen ? 1 : 0)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(keyFlickEnabled ? 1 : 0)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -247,14 +247,6 @@ final class OPDMultiTouchKeyView: NSView {
         didSet {
             if oldValue != inputContextKind {
                 stateMachine.isPasswordField = (inputContextKind == .password)
-                rebuildLayout()
-            }
-        }
-    }
-    /// Password-only layout used above the stock lock screen.
-    var isLockScreen: Bool = false {
-        didSet {
-            if oldValue != isLockScreen {
                 rebuildLayout()
             }
         }
@@ -601,14 +593,14 @@ final class OPDMultiTouchKeyView: NSView {
 
         let baseRows = OPDKeyboardLayoutBuilder.mainRows(
             layer: currentLayer,
-            isChinese: isChineseActive && !isLockScreen,
+            isChinese: isChineseActive && inputContextKind != .password,
             compact: isCompactFloating,
             isSplit: isSplitLayout,
             isPortrait: isPortrait,
             landscapeStyle: landscapeStyle,
             contextKind: inputContextKind
         )
-        let rows = isLockScreen ? OPDKeyboardLayoutBuilder.lockScreenRows(baseRows) : baseRows
+        let rows = inputContextKind == .password ? OPDKeyboardLayoutBuilder.passwordRows(baseRows) : baseRows
 
         let usableH = max(b.height - padTop - padBottom - grabberH, 80)
         let rowCount = CGFloat(rows.count)

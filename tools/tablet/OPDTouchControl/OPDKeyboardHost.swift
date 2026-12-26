@@ -13,7 +13,6 @@ final class OPDKeyboardHost {
     private let lease: OPDKeyboardLease?
     private let startKeyboard: () -> Void
     private let stopKeyboard: () -> Void
-    private let onScreenLocked: () -> Void
     private var observers: [NSObjectProtocol] = []
 
     /// This app draws the keyboard.
@@ -25,13 +24,11 @@ final class OPDKeyboardHost {
     init(
         keyboard: OPDKeyboardController,
         startKeyboard: @escaping () -> Void,
-        stopKeyboard: @escaping () -> Void,
-        onScreenLocked: @escaping () -> Void
+        stopKeyboard: @escaping () -> Void
     ) {
         self.keyboard = keyboard
         self.startKeyboard = startKeyboard
         self.stopKeyboard = stopKeyboard
-        self.onScreenLocked = onScreenLocked
         lease = OPDKeyboardLease.defaultPath().map(OPDKeyboardLease.init(path:))
     }
 
@@ -39,11 +36,6 @@ final class OPDKeyboardHost {
         observe(OPDKeyboardLease.yieldNotification) { host, _ in host.yield() }
         observe(OPDKeyboardRemote.statusNotification) { host, text in
             if let status = OPDKeyboardStatus.decode(text) { host.keyboard.applyMirroredStatus(status) }
-        }
-        observe(OPDKeyboardRemote.screenLockedNotification) { host, _ in
-            // Anyone can post this, so the lock is confirmed here.
-            guard !host.isDrawing, OPDKeyboardRemote.isScreenLocked(OPDKeyboardRemote.currentSession) else { return }
-            host.onScreenLocked()
         }
         keyboard.startLongPressAssist()
         if lease?.tryAcquire() == .held {

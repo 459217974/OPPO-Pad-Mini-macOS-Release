@@ -86,11 +86,11 @@
 
 ### L-15：macOS 27 `kModeTouch` 直触、输入源切换与 `Secure Event Input` 虚拟键盘硬约束
 - **根因**：① 后台 `LSUIElement` 直接调 `TISSelectInputSource` 不一定激活前台应用的 `IMKInputController`；② 多数中文输入法把单独按一次 Shift 当作中英文切换；③ `kModeTouch` 直触下 `leftMouseUp` 的 `NSEvent.mouseLocation` 滞后；④ `Secure Event Input` 期间 AX 短暂返回非可编辑会误触发自动隐藏丢字。
-- **硬规矩**：地球键短按一律发送 HID Consumer Globe（`0x029D`），由系统选择下一个输入源；不过滤、不自动切换用户启用的输入源（微信输入法、系统拼音等）；手指停在 Shift 上时不发送报告，Shift 只与字母键在同一报告中发出，单独的 Shift 只由「中/英」键发送；全局触控结合零 TCC `IOHIDManager` 与 `lastFocusedPID` 保护非激活浮层；`OPDFocusMonitor` 严禁在 `IsSecureEventInputEnabled()` 或正在打字窗口自动隐藏键盘。
+- **硬规矩**：地球键短按一律发送 HID Consumer Globe（`0x029D`），由系统选择下一个输入源；不过滤、不自动切换用户启用的输入源（微信输入法、系统拼音等）；手指停在 Shift 上时不发送报告，Shift 只与字母键在同一报告中发出，单独的 Shift 只由「中/英」键发送；全局触控结合零 TCC `IOHIDManager` 与 `lastFocusedPID` 保护非激活浮层；`Secure Event Input` 由普通 app 持有时（WebKit 密码框、终端的安全键盘输入），AX 说「没有可编辑焦点」不作数，键盘不自动隐藏；刚打过字时也不自动隐藏。
 
 ### L-15.1：在系统锁屏上方显示窗口要使用独立的 SkyLight 空间，不能依靠 `NSWindow.level`
 - **根因**：`loginwindow` 把锁屏画在绝对层级为 300 的 SkyLight 空间里，`NSWindow.level` 只决定同一空间内的前后顺序，因此桌面空间里的窗口无论设多高都会被锁屏盖住。
-- **硬规矩**：锁屏期间用 `OPDLockScreenSpace` 把键盘窗口移到层级 400 的空间（系统通知中心在锁屏时使用的层级），解锁后移回并销毁该空间；系统密码框位于屏幕底部中间，锁屏键盘必须放在距底边 200 点以上的位置，避免遮挡；锁屏期间的显示与隐藏只由 `OPDLockScreenCoordinator` 决定；密码场景下日志不得记录按键标识。
+- **硬规矩**：键盘的所有窗口从启动起就放在 `OPDKeyboardSpace` 创建的层级 400 的空间里（系统通知中心在锁屏时使用的层级），桌面、锁屏、登录窗口共用这一层，进程在锁屏时启动或重启也能马上显示；显示与隐藏只看输入焦点（`OPDKeyboardFocusPolicy`），不读锁屏状态、会话类型或 OPDUnlock 状态；焦点所在窗口挪不动时（系统密码框在屏幕底部中间），键盘按 AX 报告的输入框位置抬到它上方；密码场景下日志不得记录按键标识。
 - **登录窗口的额外要求**：用户登录之前，WindowServer 只接受可执行文件带有 `__CGPreLoginApp,__cgpreloginapp` 段的进程，缺少该段时进程无法显示窗口，系统日志会出现 `This program is not permitted to connect to or launch Window Server before login`。`build_and_install.sh` 用链接参数 `-sectcreate` 写入这个空段，可用 `otool -l <可执行文件> | grep -i cgprelogin` 检查。
 
 ### L-17：根因排查严禁未核源码误读派生指标、混比前置状态或对 `kernel_task` 盲猜

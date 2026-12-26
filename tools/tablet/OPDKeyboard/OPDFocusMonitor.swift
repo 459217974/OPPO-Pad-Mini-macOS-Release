@@ -2,6 +2,10 @@
 // Layer 1 iPadOS-style Auto-Popup / Auto-Dismiss Focus Monitor powered by
 // event-driven AXObserver + NSWorkspace + early mouseDown/mouseUp monitors (ZERO polling!).
 //
+// The keyboard follows the input focus alone, like a hardware keyboard: the desktop, Spotlight, system
+// password prompts, the lock screen and the login window are all handled the same way. Every look at the
+// focus goes through OPDKeyboardFocusPolicy (OPDKeyboardFocusCore.swift).
+//
 // Without Accessibility it asks for nothing and the keyboard can still be shown by hand. Password
 // prompts are found through Secure Event Input, and OPDFocusHelper reports text sessions when the
 // user has switched it on.
@@ -11,36 +15,6 @@ import AppKit
 import Carbon
 import Foundation
 import QuartzCore
-
-enum OPDInputContextKind: Int, Equatable, Sendable {
-    case normal = 0
-    case url = 1
-    case email = 2
-    case search = 3
-    case password = 4
-    case terminal = 5
-    case messaging = 6
-
-    var returnKeyLabel: String {
-        switch self {
-        case .url:       return "前往"
-        case .search:    return "搜索"
-        case .messaging: return "发送"
-        case .password, .email: return "完成"
-        case .terminal, .normal: return "换行"
-        }
-    }
-
-    var returnKeySymbol: String {
-        switch self {
-        case .url:       return "arrow.right"
-        case .search:    return "magnifyingglass"
-        case .messaging: return "paperplane.fill"
-        case .password, .email: return "checkmark"
-        case .terminal, .normal: return "return"
-        }
-    }
-}
 
 @available(macOS 26.0, *)
 struct OPDFocusPerfContext {
@@ -65,6 +39,11 @@ private struct OPDAXInspectionResult: @unchecked Sendable {
     let tEditMs: Double
     let focusedFrameTopLeft: CGRect
     let inputContextKind: OPDInputContextKind
+    /// The position and size of an editable element could be read.
+    var frameKnown = false
+    var owner: OPDInputOwner = .app
+    /// Accessibility answered: an element, or that nothing has the focus. False when the query failed.
+    var answered = true
 }
 
 @available(macOS 26.0, *)
@@ -85,11 +64,9 @@ final class OPDFocusMonitor {
     private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
+    /// The focused field belongs to a password prompt of macOS, whose window does not make room for the keyboard.
+    private(set) var lastFocusIsSystemPrompt = false
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
-    var onScreenLockedDetected: (() -> Void)?
-    /// Receives touches while the keyboard serves the stock lock screen.
-    var onLockScreenTouch: ((OPDLockScreenTouch) -> Void)?
-    private var wasScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
     private var mouseDownCheckWork: DispatchWorkItem?
@@ -236,6 +213,22 @@ final class OPDFocusMonitor {
             }
         })
 
+        // A session that leaves the console has no input focus; one that comes back looks again.
+        workspaceObservers.append(wsnc.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cancelPendingDebounces()
+                self?.keyboard?.hide(animated: false, manual: false)
+            }
+        })
+        for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.screensDidWakeNotification] {
+            workspaceObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let trigger = note.name == NSWorkspace.screensDidWakeNotification ? "wake" : "session_active"
+                MainActor.assumeIsolated { self?.evaluateCurrentFocus(trigger: trigger) }
+            })
+        }
+
         // Event-driven click monitors (ZERO polling):
         // 1) leftMouseDown clears manual-dismiss suppression immediately, detects double-tap on
         //    focused inputs (even when autoPopupEnabled == false), and fires an early probe so
@@ -298,29 +291,27 @@ final class OPDFocusMonitor {
                 guard let self else { return }
                 self.keyboard?.noteTouchScreenEdge(isDown: isDown)
                 guard let scr = opdBuiltinNSScreen()?.frame else { return }
-                let loc = OPDLockScreenPlacement.touchPoint(CGPoint(x: normX, y: normY), in: scr)
+                // The driver reports 0...1 from the top left corner of the built-in display as it is turned now.
+                let loc = NSPoint(x: scr.minX + normX * scr.width, y: scr.maxY - normY * scr.height)
                 let tNow = CACurrentMediaTime()
-                if let onLockScreenTouch = self.onLockScreenTouch, self.keyboard?.isLockScreenActive == true {
-                    onLockScreenTouch(isDown ? .firstDown(CGPoint(x: normX, y: normY)) : .lastUp)
-                    return
-                }
                 if isDown {
                     if self.debugLogging {
                         opdKbdPerfLog(String(format: "[kbd-focus] hidTouch down loc=(%.0f,%.0f) dt=%.3f", loc.x, loc.y, tNow - self.lastTouchOrMouseDownTime))
                     }
                     self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false, fromHidTouch: true)
-                } else if let kbd = self.keyboard, self.pendingDoubleTapUpCheck, kbd.doubleTapToShowEnabled, !kbd.isVisible {
-                    let isLocal = self.pendingDoubleTapIsLocal
-                    self.pendingDoubleTapUpCheck = false
-                    self.scheduleDoubleTapUpFollowup(at: loc, allowSelfPid: isLocal)
+                } else {
+                    if let kbd = self.keyboard, self.pendingDoubleTapUpCheck, kbd.doubleTapToShowEnabled, !kbd.isVisible {
+                        let isLocal = self.pendingDoubleTapIsLocal
+                        self.pendingDoubleTapUpCheck = false
+                        self.scheduleDoubleTapUpFollowup(at: loc, allowSelfPid: isLocal)
+                    }
+                    // Global mouse monitors stay silent under Secure Event Input (password prompts, the lock
+                    // screen), so the lift of the finger stands in for the mouse-up there.
+                    if IsSecureEventInputEnabled(), let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.containsScreenPoint(loc) {
+                        self.scheduleSecureInputBurst(trigger: "tap_secure")
+                        self.reevaluateAfterExternalTap(at: loc)
+                    }
                 }
-            }
-        }
-
-        bridge?.onExtraTouchDown = { [weak self] normX, normY in
-            Task { @MainActor [weak self] in
-                guard let self, self.keyboard?.isLockScreenActive == true else { return }
-                self.onLockScreenTouch?(.extraDown(CGPoint(x: normX, y: normY)))
             }
         }
 
@@ -370,6 +361,8 @@ final class OPDFocusMonitor {
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
+        // Started on the lock screen, in the login window or over an open prompt: the focus decides at once.
+        evaluateCurrentFocus(trigger: "launch")
         opdKbdPerfLog("[kbd-focus] started trusted=\(isTrusted ? 1 : 0) activePID=\(activePID) secure=\(wasSecureInputActive ? 1 : 0)")
     }
 
@@ -404,7 +397,6 @@ final class OPDFocusMonitor {
             textSessionObserver = nil
         }
         bridge?.onTouchScreenEdge = nil
-        bridge?.onExtraTouchDown = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
     }
@@ -474,7 +466,6 @@ final class OPDFocusMonitor {
             autoPopup: kbd.autoPopupEnabled,
             signalEnabled: kbd.textSessionSignalEnabled,
             accessibilityTrusted: AXIsProcessTrusted(),
-            isLockScreen: kbd.isLockScreenActive || isSessionScreenLocked(),
             isSilenced: kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false),
             isDismissed: textSessionDismissed
         )
@@ -529,69 +520,44 @@ final class OPDFocusMonitor {
         secureWatchTimer = nil
     }
 
-    private func isSessionScreenLocked() -> Bool {
-        guard geteuid() >= 500,
-              let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
-        }
-        return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
-            || (dict["CGSSessionScreenIsLocked"] as? Int) == 1
+    /// Who holds Secure Event Input right now. Reads public session state only, no Accessibility.
+    nonisolated static func currentSecureHolder() -> OPDSecureInputHolder {
+        guard IsSecureEventInputEnabled() else { return .none }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let pid = (session?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value ?? 0
+        return OPDSecureInputHolder(isSecureInput: true, holderPath: pid > 0 ? processPath(pid) : nil)
     }
 
-    /// Zero-TCC detection of macOS password dialogs (SecurityAgent / NSSecureTextField):
-    /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
-    /// the password prompt closes (true -> false).
+    nonisolated static func processPath(_ pid: pid_t) -> String? {
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+        return String(cString: path)
+    }
+
+    /// Looks at the focus now, through Accessibility when it is granted and through Secure Event Input otherwise.
+    func evaluateCurrentFocus(trigger: String) {
+        guard isStarted, let kbd = keyboard, kbd.autoPopupEnabled else { return }
+        if AXIsProcessTrusted() {
+            evaluateSystemFocusedElementAsync(trigger: trigger, allowHide: true)
+        } else {
+            applyFocus(.unavailable, field: nil, trigger: trigger, tStart: CACurrentMediaTime(), allowHide: true)
+        }
+    }
+
+    /// Secure Event Input goes on when a password field takes the focus (any app, SecurityAgent, the lock screen,
+    /// the login window) and off when it loses it. Each change is a focus change, and the focus decides.
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
-        if let keyboard, keyboard.isLockScreenActive {
-            // OPDLockScreenCoordinator owns visibility here.
-            wasSecureInputActive = nowSecure
-            wasScreenLocked = true
-            return
-        }
-        let locked = nowSecure && isSessionScreenLocked()
-        let prevLocked = wasScreenLocked
-        wasScreenLocked = locked
-        // On the native LockScreen, notify on the rising edge only (fallback in case distnoted
-        // delayed com.apple.screenIsLocked). OPDUnlock or OPDLockScreenCoordinator takes over.
-        if locked {
-            wasSecureInputActive = nowSecure
-            if !prevLocked {
-                onScreenLockedDetected?()
-            }
-            return
-        }
         let prev = wasSecureInputActive
         wasSecureInputActive = nowSecure
-
-        if !prev && nowSecure {
+        guard prev != nowSecure else { return }
+        if nowSecure {
             // Even if the keyboard is already visible (or autoPopup is off), immediately enforce
             // password context so that Shift one-shot is cleared.
             onFocusedElementChanged?(.password)
-            guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
-            if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return }
-            guard !kbd.isVisible else { return }
-            openedBySecureInput = true
-            let now = CACurrentMediaTime()
-            let ctx = OPDFocusPerfContext(
-                trigger: trigger,
-                pid: 0,
-                role: "SecureEventInput",
-                tTapDown: lastTapDownTime,
-                tEventStart: now,
-                tAxFetchMs: 0.0,
-                tEditableMs: 0.0,
-                inputContextKind: .password
-            )
-            lastAutoShowTime = now
-            kbd.show(animated: true, perfContext: ctx)
-        } else if prev && !nowSecure && openedBySecureInput {
-            openedBySecureInput = false
-            if let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
-                scheduleAutoHide()
-            }
         }
+        evaluateCurrentFocus(trigger: nowSecure ? trigger : "\(trigger)_off")
     }
 
     func refreshSettingAndTrust() {
@@ -711,9 +677,6 @@ final class OPDFocusMonitor {
             lastHidTouchDownTime = timestamp
         }
         guard let kbd = keyboard else { return }
-        // Events carry the pointer position, which lags behind the finger. On the lock screen the touch
-        // screen edge reports touches and OPDLockScreenCoordinator reads real clicks itself.
-        if kbd.isLockScreenActive, onLockScreenTouch != nil { return }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
             cancelDoubleTapBurst()
@@ -1074,10 +1037,10 @@ final class OPDFocusMonitor {
 
     private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false, clickLoc: NSPoint? = nil) {
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid {
-            return
-        }
-        if let pt = clickLoc, ownWindowContaining(pt) != nil {
+        // Accessibility calls into this process would run AppKit off the main thread, so its own windows are
+        // judged by Secure Event Input alone: a prompt that opens over them still gets the keyboard.
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid || clickLoc.map({ ownWindowContaining($0) != nil }) == true {
+            applyFocus(.unavailable, field: nil, trigger: trigger, tStart: CACurrentMediaTime(), allowHide: false)
             return
         }
         evalGeneration &+= 1
@@ -1094,6 +1057,8 @@ final class OPDFocusMonitor {
             let tAxMs = (CACurrentMediaTime() - tAx0) * 1000.0
             var targetElem: AXUIElement?
             var elemPid: pid_t = fallbackPid
+            // .noValue: the query worked and nothing has the focus.
+            var answered = rc == .success || rc == .noValue
             if rc == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
                 let el = focusedRef as! AXUIElement
                 AXUIElementGetPid(el, &elemPid)
@@ -1104,13 +1069,15 @@ final class OPDFocusMonitor {
                 let appElem = AXUIElementCreateApplication(fallbackPid)
                 AXUIElementSetMessagingTimeout(appElem, 0.04)
                 var f2: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &f2) == .success,
-                   let f2, CFGetTypeID(f2) == AXUIElementGetTypeID() {
+                let rc2 = AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &f2)
+                answered = answered || rc2 == .success || rc2 == .noValue
+                if rc2 == .success, let f2, CFGetTypeID(f2) == AXUIElementGetTypeID() {
                     targetElem = (f2 as! AXUIElement)
                     elemPid = fallbackPid
                 }
             }
             var res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout)
+            res.answered = answered
             // Fallback hit-test under clickLoc for non-activating overlays (e.g. Spotlight, XPC sheets)
             // whose focused element is not exposed via the previous app's activePID.
             if !res.editable, let pt = clickLoc, primaryMaxY > 0 {
@@ -1172,7 +1139,8 @@ final class OPDFocusMonitor {
             if rc == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
                 targetElem = (focusedRef as! AXUIElement)
             }
-            let res = Self.inspectElementOffMain(targetElem, pid: pid, tAxMs: tAxMs)
+            var res = Self.inspectElementOffMain(targetElem, pid: pid, tAxMs: tAxMs)
+            res.answered = rc == .success || rc == .noValue
             Task { @MainActor [weak self] in
                 guard let self, self.evalGeneration == gen else { return }
                 _ = self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
@@ -1199,65 +1167,93 @@ final class OPDFocusMonitor {
         tStart: CFTimeInterval,
         allowHide: Bool
     ) -> Bool {
-        guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
-            cancelPendingDebounces()
-            return false
-        }
-
+        let ax: OPDAXFocus
         if res.editable {
-            // Desktop focus rules do not apply to the native LockScreen
-            // (e.g. spurious AXTextField focus on loginwindow while switching to OPDUnlock).
-            if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
-                return false
-            }
-            lastFocusedPID = res.pid
-            lastInputContextKind = res.inputContextKind
-            if !res.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
+            ax = .field(res.inputContextKind, owner: res.owner, frame: res.frameKnown ? res.focusedFrameTopLeft : nil)
+        } else {
+            ax = res.answered ? .none : .failed
+        }
+        return applyFocus(ax, field: res.editable ? res : nil, trigger: trigger, tStart: tStart, allowHide: allowHide)
+    }
+
+    /// Turns one look at the focus into showing, hiding or leaving the keyboard. Returns true when something takes text.
+    @discardableResult
+    private func applyFocus(
+        _ ax: OPDAXFocus,
+        field: OPDAXInspectionResult?,
+        trigger: String,
+        tStart: CFTimeInterval,
+        allowHide: Bool
+    ) -> Bool {
+        guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
+        let isSilenced = kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false)
+        if isSilenced { cancelPendingDebounces() }
+        let secure = Self.currentSecureHolder()
+        let verdict = OPDKeyboardFocusPolicy.verdict(ax: ax, secure: secure)
+
+        switch verdict {
+        case .focused(let kind):
+            // A field of an app while a system prompt holds the keys is stale: the prompt has the focus.
+            let real = field.flatMap { f in f.owner == .app && secure.isSystemPrompt ? nil : f }
+            let hash = real?.elemHash ?? 0
+            lastFocusedPID = real?.pid ?? 0
+            lastFocusIsSystemPrompt = real.map { $0.owner == .systemPrompt } ?? secure.isSystemPrompt
+            lastInputContextKind = kind
+            if let real, !real.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
                 // Convert Quartz top-left AX coordinates -> AppKit bottom-left screen coordinates
-                lastFocusedFrameInScreen = opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: scr.frame.maxY)
+                lastFocusedFrameInScreen = opdQuartzToAppKitRect(real.focusedFrameTopLeft, primaryScreenMaxY: scr.frame.maxY)
             } else {
                 lastFocusedFrameInScreen = .zero
             }
-
-            if res.elemHash != currentFocusedHash {
-                if res.elemHash != suppressedElementHash {
+            if hash != currentFocusedHash {
+                if hash != suppressedElementHash {
                     suppressedElementHash = 0
                 }
-                currentFocusedHash = res.elemHash
-                onFocusedElementChanged?(res.inputContextKind)
+                currentFocusedHash = hash
+                onFocusedElementChanged?(kind)
             }
-            if suppressedElementHash == res.elemHash {
-                return true
+            // Without an element the dismissal lasts until the user touches something.
+            let isSuppressed = hash != 0 ? suppressedElementHash == hash : textSessionDismissed
+            let action = OPDKeyboardFocusPolicy.action(
+                for: verdict, autoPopup: true, isSilenced: isSilenced, isSuppressed: isSuppressed,
+                isTyping: kbd.isTypingRecently, mayHide: allowHide)
+            if case .show = action {
+                if real == nil, !kbd.isVisible { openedBySecureInput = true }
+                let ctx = OPDFocusPerfContext(
+                    trigger: trigger,
+                    pid: real?.pid ?? 0,
+                    role: real?.role ?? "SecureEventInput",
+                    tTapDown: lastTapDownTime,
+                    tEventStart: tStart,
+                    tAxFetchMs: real?.tAxMs ?? 0,
+                    tEditableMs: real?.tEditMs ?? 0,
+                    focusedFrameInScreen: lastFocusedFrameInScreen,
+                    inputContextKind: kind
+                )
+                triggerImmediateAutoShow(perfContext: ctx)
             }
-            let ctx = OPDFocusPerfContext(
-                trigger: trigger,
-                pid: res.pid,
-                role: res.role,
-                tTapDown: lastTapDownTime,
-                tEventStart: tStart,
-                tAxFetchMs: res.tAxMs,
-                tEditableMs: res.tEditMs,
-                focusedFrameInScreen: lastFocusedFrameInScreen,
-                inputContextKind: res.inputContextKind
-            )
-            triggerImmediateAutoShow(perfContext: ctx)
             return true
-        } else {
+        case .notFocused:
             lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
             lastInputContextKind = .normal
-            if allowHide {
-                // Never auto-hide while Secure Event Input is active (Safari/WebKit password
-                // fields transiently fail AX editable checks while typing) or right after a
-                // keystroke on the virtual keyboard!
-                if IsSecureEventInputEnabled() || kbd.isTypingRecently {
-                    return false
-                }
+            lastFocusIsSystemPrompt = false
+            let action = OPDKeyboardFocusPolicy.action(
+                for: verdict, autoPopup: true, isSilenced: isSilenced, isSuppressed: false,
+                isTyping: kbd.isTypingRecently, mayHide: allowHide)
+            if action == .hide {
                 currentFocusedHash = 0
                 suppressedElementHash = 0
+                openedBySecureInput = false
                 onFocusedElementChanged?(.normal)
                 scheduleAutoHide()
+            }
+            return false
+        case .unknown:
+            // Without Accessibility, the end of Secure Event Input closes a keyboard that it opened.
+            if case .unavailable = ax, !secure.isOn, openedBySecureInput, allowHide {
+                openedBySecureInput = false
+                if kbd.isVisible && currentFocusedHash == 0 { scheduleAutoHide() }
             }
             return false
         }
@@ -1337,8 +1333,11 @@ final class OPDFocusMonitor {
         }
 
         var frameTopLeft = CGRect.zero
+        var frameKnown = false
+        var owner = OPDInputOwner.app
         var kind: OPDInputContextKind = .normal
         if isEditable {
+            owner = processPath(pid).map(OPDInputOwner.init(path:)) ?? .app
             let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() ?? ""
             let terminalBundles: Set<String> = [
                 "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
@@ -1382,6 +1381,7 @@ final class OPDFocusMonitor {
                 if AXValueGetValue(pr as! AXValue, .cgPoint, &pt),
                    AXValueGetValue(sr as! AXValue, .cgSize, &sz) {
                     frameTopLeft = CGRect(origin: pt, size: sz)
+                    frameKnown = true
                 }
             }
         }
@@ -1395,7 +1395,9 @@ final class OPDFocusMonitor {
             tAxMs: tAxMs,
             tEditMs: tEditMs,
             focusedFrameTopLeft: frameTopLeft,
-            inputContextKind: kind
+            inputContextKind: kind,
+            frameKnown: frameKnown,
+            owner: owner
         )
     }
 
@@ -1433,11 +1435,10 @@ final class OPDFocusMonitor {
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
         if keyboard?.isVisible == false { return }
-        if IsSecureEventInputEnabled() { return }
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
-            if IsSecureEventInputEnabled() || kbd.isTypingRecently { return }
+            if kbd.isTypingRecently { return }
             opdKbdPerfLog("[kbd-focus] autoHide firing activePID=\(self.activePID) lastFocusedPID=\(self.lastFocusedPID)")
             kbd.hide(animated: true, manual: false)
         }

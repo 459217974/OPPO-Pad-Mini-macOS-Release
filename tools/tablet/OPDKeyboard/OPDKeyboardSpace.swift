@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Places keyboard windows above the stock macOS lock screen.
+// Keeps the keyboard windows in one SkyLight space above everything else on screen, so that the
+// keyboard can be shown wherever text is typed: on the desktop, over full-screen apps, over the stock
+// lock screen and the login window.
 //
 // loginwindow draws the lock screen in its own SkyLight space at absolute level 300
 // (kSLSSpaceAbsoluteLevelScreenLock). NSWindow.level only orders windows inside one space, so no
-// window level makes an ordinary window visible there. Apple's Accessibility Keyboard solves this
-// with a space of a higher absolute level, and this file does the same for our panels.
+// window level makes an ordinary window visible there. Apple's Accessibility Keyboard keeps its
+// windows in a space of a higher absolute level all the time, and this file does the same for ours.
 //
 // SkyLight is resolved at run time. If a symbol is missing or the level is refused, `raise`
-// returns false, the windows stay where they are, and the lock screen is left untouched.
+// returns false and the windows stay in the normal spaces.
 
 import AppKit
 
 @MainActor
-final class OPDLockScreenSpace {
+final class OPDKeyboardSpace {
     private typealias MainConnectionFn = @convention(c) () -> Int32
     private typealias SpaceCreateFn = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
     private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Int32
@@ -20,7 +22,6 @@ final class OPDLockScreenSpace {
     private typealias SpaceGetLevelFn = @convention(c) (Int32, UInt64) -> Int32
     private typealias SpacesFn = @convention(c) (Int32, CFArray) -> Void
     private typealias SpaceAddWindowsFn = @convention(c) (Int32, UInt64, CFArray, Int32) -> Void
-    private typealias RemoveWindowsFn = @convention(c) (Int32, CFArray, CFArray) -> Void
 
     private struct API {
         let connection: Int32
@@ -29,9 +30,7 @@ final class OPDLockScreenSpace {
         let setLevel: SpaceSetLevelFn
         let getLevel: SpaceGetLevelFn
         let show: SpacesFn
-        let hide: SpacesFn
         let addWindows: SpaceAddWindowsFn
-        let removeWindows: RemoveWindowsFn
         let raisedLevel: Int32
 
         init?() {
@@ -47,9 +46,7 @@ final class OPDLockScreenSpace {
                   let setLevel = symbol("SLSSpaceSetAbsoluteLevel", SpaceSetLevelFn.self),
                   let getLevel = symbol("SLSSpaceGetAbsoluteLevel", SpaceGetLevelFn.self),
                   let show = symbol("SLSShowSpaces", SpacesFn.self),
-                  let hide = symbol("SLSHideSpaces", SpacesFn.self),
                   let add = symbol("SLSSpaceAddWindowsAndRemoveFromSpaces", SpaceAddWindowsFn.self),
-                  let remove = symbol("SLSRemoveWindowsFromSpaces", RemoveWindowsFn.self),
                   let level = dlsym(lib, "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock")
             else { return nil }
             self.connection = main()
@@ -58,9 +55,7 @@ final class OPDLockScreenSpace {
             self.setLevel = setLevel
             self.getLevel = getLevel
             self.show = show
-            self.hide = hide
             self.addWindows = add
-            self.removeWindows = remove
             // The level macOS itself uses for interactive content on top of the lock screen.
             self.raisedLevel = level.assumingMemoryBound(to: Int32.self).pointee
         }
@@ -75,9 +70,10 @@ final class OPDLockScreenSpace {
 
     var isRaised: Bool { spaceID != 0 }
 
-    /// Moves `windows` above the lock screen. Safe to call again with more windows.
+    /// Moves `windows` into the space. Safe to call again with more windows. `again` also moves windows that
+    /// are members already, in case macOS put them back into a desktop space.
     @discardableResult
-    func raise(_ windows: [NSWindow]) -> Bool {
+    func raise(_ windows: [NSWindow], again: Bool = false) -> Bool {
         guard let api else { return false }
         if spaceID == 0 {
             let id = api.create(api.connection, 1, nil)
@@ -90,24 +86,11 @@ final class OPDLockScreenSpace {
             api.show(api.connection, [NSNumber(value: id)] as CFArray)
             spaceID = id
         }
-        let added = windows.map(\.windowNumber).filter { $0 > 0 && !members.contains($0) }
+        let added = windows.map(\.windowNumber).filter { $0 > 0 && (again || !members.contains($0)) }
         if !added.isEmpty {
             api.addWindows(api.connection, spaceID, added.map { NSNumber(value: $0) } as CFArray, Self.allSpacesMask)
             members.formUnion(added)
         }
         return true
-    }
-
-    /// Returns the windows to the user's desktop spaces.
-    func lower() {
-        guard let api, spaceID != 0 else { return }
-        let space = [NSNumber(value: spaceID)] as CFArray
-        if !members.isEmpty {
-            api.removeWindows(api.connection, members.map { NSNumber(value: $0) } as CFArray, space)
-        }
-        api.hide(api.connection, space)
-        _ = api.destroy(api.connection, spaceID)
-        members.removeAll()
-        spaceID = 0
     }
 }

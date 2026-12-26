@@ -73,7 +73,6 @@ final class OPDTopBarView: NSView {
         }
     }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
-    var isLockScreen: Bool = false { didSet { if oldValue != isLockScreen { rebuildItems() } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
 
     // Read-only telemetry for Gate C performance & cache regression assertions
@@ -183,7 +182,7 @@ final class OPDTopBarView: NSView {
     }
 
     func rebuildItems() {
-        let specs = isLockScreen ? OPDKeyboardLayoutBuilder.lockScreenTopBarItems() : OPDKeyboardLayoutBuilder.topBarItems(
+        let specs = OPDKeyboardLayoutBuilder.topBarItems(
             context: contextKind,
             compact: isFloating,
             highlightUndo: highlightUndo

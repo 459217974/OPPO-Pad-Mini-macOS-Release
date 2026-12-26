@@ -138,7 +138,7 @@ static void testFingerJoiningOthers() {
 
 // The password field of the login window is centered near the bottom edge, whichever way the tablet is
 // held: 110 pt up on the 1260 pt tall portrait screen, 84 pt up on the 840 pt tall landscape screen.
-// tests/lock_screen_core_swift_test.swift checks what the keyboard does with these positions.
+// OPDFocusMonitor turns these positions into screen points.
 static void testPasswordFieldPositionFollowsRotation() {
     const int midX = opd2515_touch::kPanelMaxX / 2, midY = opd2515_touch::kPanelMaxY / 2;
     const double maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;

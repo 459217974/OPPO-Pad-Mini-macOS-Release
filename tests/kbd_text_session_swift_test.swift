@@ -16,7 +16,7 @@ private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
 struct TextSessionTest {
     static func main() {
         let ready = OPDTextSession.State(autoPopup: true, signalEnabled: true, accessibilityTrusted: false,
-                                         isLockScreen: false, isSilenced: false, isDismissed: false)
+                                         isSilenced: false, isDismissed: false)
         check(OPDTextSession.action(for: .began, in: ready) == .show, "a session shows the keyboard")
         check(OPDTextSession.action(for: .ended, in: ready) == .hide, "its end hides it")
 
@@ -24,7 +24,6 @@ struct TextSessionTest {
             ("auto popup off", { $0.autoPopup = false }),
             ("signal off", { $0.signalEnabled = false }),
             ("Accessibility granted", { $0.accessibilityTrusted = true }),
-            ("lock screen", { $0.isLockScreen = true }),
             ("hardware keyboard", { $0.isSilenced = true }),
         ]
         for (name, change) in blocked {

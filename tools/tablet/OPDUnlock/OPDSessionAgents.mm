@@ -10,15 +10,14 @@
 
 namespace opd_session_agents {
 
-bool isLockedOnConsole(id sessions, uint32_t uid) {
+bool isOnConsole(id sessions, uint32_t uid) {
     if (![sessions isKindOfClass:NSArray.class]) return false;
     for (NSDictionary *session in (NSArray *)sessions) {
         if (![session isKindOfClass:NSDictionary.class]) continue;
         NSNumber *user = session[@"kCGSSessionUserIDKey"];
-        NSNumber *onConsole = session[@"kCGSSessionOnConsoleKey"], *locked = session[@"CGSSessionScreenIsLocked"];
+        NSNumber *onConsole = session[@"kCGSSessionOnConsoleKey"];
         if ([user isKindOfClass:NSNumber.class] && user.unsignedIntValue == uid &&
-            [onConsole isKindOfClass:NSNumber.class] && onConsole.boolValue &&
-            [locked isKindOfClass:NSNumber.class] && locked.boolValue) return true;
+            [onConsole isKindOfClass:NSNumber.class] && onConsole.boolValue) return true;
     }
     return false;
 }
@@ -37,11 +36,11 @@ uint32_t consoleUid() {
     return user.length && ![user isEqualToString:@"loginwindow"] ? uid : 0;
 }
 
-bool isLocked(uint32_t uid) {
+bool isSessionOnConsole(uint32_t uid) {
     const io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
     id sessions = CFBridgingRelease(IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0));
     IOObjectRelease(root);
-    return isLockedOnConsole(sessions, uid);
+    return isOnConsole(sessions, uid);
 }
 
 void startAgents() {
@@ -60,7 +59,7 @@ void startAgents() {
         if (ok) gWatch.settle(i);
         else gWatch.failed(i);
         if (ok || !gWatch.wants(i)) {
-            os_log(OS_LOG_DEFAULT, "[session-agents] locked session, start %{public}s ok=%d", target.c_str(), (int)ok);
+            os_log(OS_LOG_DEFAULT, "[session-agents] session on console, start %{public}s ok=%d", target.c_str(), (int)ok);
         }
     }
 }
@@ -69,7 +68,7 @@ void look(uint64_t round) {
     @autoreleasepool {
         if (round != gRound) return;
         gWatch.looked();
-        if (isLocked(gWatch.uid())) startAgents();
+        if (isSessionOnConsole(gWatch.uid())) startAgents();
         if (const int delay = gWatch.nextDelay()) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * static_cast<int64_t>(NSEC_PER_SEC)), gQueue, ^{ look(round); });
         }

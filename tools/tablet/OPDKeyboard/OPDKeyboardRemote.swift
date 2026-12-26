@@ -8,8 +8,6 @@ import Foundation
 enum OPDKeyboardRemote {
     static let commandNotification = Notification.Name("org.unixnu.opdkbd.Command")
     static let statusNotification = Notification.Name("org.unixnu.opdkbd.Status")
-    /// The keyboard saw the native lock screen; OPDTouchControl decides whether OPDUnlock takes over.
-    static let screenLockedNotification = Notification.Name("org.unixnu.opdkbd.ScreenLocked")
 
     static func post(_ name: Notification.Name, _ object: String? = nil) {
         DistributedNotificationCenter.default().postNotificationName(name, object: object, userInfo: nil, deliverImmediately: true)
@@ -30,19 +28,15 @@ enum OPDKeyboardRemote {
         return command.dropFirst(shortcutsPrefix.count).split(separator: ",").map(String.init)
     }
 
-    /// Any process in the session can post commands, so none may steer the keyboard while a
-    /// password is being typed for login or unlock.
-    static func acceptsCommands(isLoginWindow: Bool, isScreenLocked: Bool, isLockScreenKeyboard: Bool) -> Bool {
-        !isLoginWindow && !isScreenLocked && !isLockScreenKeyboard
+    /// Any process in the session can post commands, so none may steer the keyboard while a password
+    /// is typed (Secure Event Input is on, also on the lock screen) or in the login window.
+    static func acceptsCommands(isLoginWindow: Bool, isSecureInput: Bool) -> Bool {
+        !isLoginWindow && !isSecureInput
     }
 
     /// True for the login window's own processes, which run as a system user.
     static func isLoginWindowUser(_ uid: uid_t) -> Bool {
         uid < 500
-    }
-
-    static func isScreenLocked(_ session: [String: Any]?) -> Bool {
-        (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
     }
 
     static func isOnConsole(_ session: [String: Any]?) -> Bool {

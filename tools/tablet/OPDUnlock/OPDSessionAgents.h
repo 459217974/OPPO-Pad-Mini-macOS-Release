@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Starts the virtual keyboard and the control center when macOS restores a locked session, for example after a restart
-// with automatic login on.
+// Starts the virtual keyboard and the control center as soon as a user session is on the console, for example when macOS
+// restores a session after a restart with automatic login on. Whether the session is locked does not matter: the keyboard
+// is needed wherever text can be typed.
 //
 // For about a minute after such a session appears, launchd keeps its gui/<uid> domain in on-demand-only mode: RunAtLoad
 // and KeepAlive jobs stay "pending spawn", so nothing can type the password. `launchctl kickstart` is a demand.
@@ -22,8 +23,7 @@ struct Agent {
     const char *plist;
 };
 
-// The keyboard comes first: it is what the lock screen needs. The control center draws the keyboard where that app is
-// not installed.
+// The keyboard comes first. The control center draws the keyboard where that app is not installed.
 constexpr Agent kAgents[] = {
     {"org.unixnu.opd-keyboard", "/Library/LaunchAgents/org.unixnu.opd-keyboard.plist"},
     {"org.unixnu.opd-touch-ui", "/Library/LaunchAgents/org.unixnu.opd-touch-ui.plist"},
@@ -45,7 +45,7 @@ inline bool isDisabled(const std::string &list, const std::string &label) {
     return list.compare(value, 8, "disabled") == 0 || list.compare(value, 4, "true") == 0;
 }
 
-// What to do after a user has come on the console. The lock state and the loaded jobs can follow a moment later, so it
+// What to do after a user has come on the console. The session and the loaded jobs can follow a moment later, so it
 // looks once a second for 10 s and then every 5 s until the minute is over. Then it is finished until the next time
 // somebody comes on the console, whatever has happened.
 class Watch {
@@ -95,8 +95,9 @@ private:
 void start();
 
 #ifdef __OBJC__
-// `sessions` is IOConsoleUsers of the I/O Registry root, which WindowServer keeps up to date.
-bool isLockedOnConsole(id sessions, uint32_t uid);
+// `sessions` is IOConsoleUsers of the I/O Registry root, which WindowServer keeps up to date. True once WindowServer
+// reports the session of `uid` on the console.
+bool isOnConsole(id sessions, uint32_t uid);
 #endif
 
 } // namespace opd_session_agents

@@ -243,9 +243,9 @@ struct OPDTopBarItem: Identifiable, Equatable {
 }
 
 enum OPDKeyboardLayoutBuilder {
-    /// Keeps only the keys that type a password into the stock lock screen. Input source, emoji,
-    /// dictation, shortcuts and text that has no HID usage do not work there.
-    static func lockScreenRows(_ rows: [[OPDKeySpec]]) -> [[OPDKeySpec]] {
+    /// Keeps only the keys that type a password. Password fields take neither input sources, emoji,
+    /// dictation nor text that has no HID usage, and shortcuts would act on something else.
+    static func passwordRows(_ rows: [[OPDKeySpec]]) -> [[OPDKeySpec]] {
         rows.map { row in
             row.compactMap { spec in
                 switch spec.role {
@@ -268,14 +268,6 @@ enum OPDKeyboardLayoutBuilder {
                 }
             }
         }
-    }
-
-    static func lockScreenTopBarItems() -> [OPDTopBarItem] {
-        [
-            OPDTopBarItem(id: "lock_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
-            OPDTopBarItem(id: "lock_clear", label: "清空", symbol: "xmark.circle", action: .clearField, minWidth: 64),
-            OPDTopBarItem(id: "lock_spacer_r", action: .spacer, isFlexible: true, minWidth: 8),
-        ]
     }
 
     /// Context-pruned top bar items (rendered independently by OPDTopBarView).

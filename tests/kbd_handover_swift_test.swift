@@ -99,16 +99,11 @@ struct KeyboardHandoverTest {
     }
 
     static func testCommandGate() {
-        func accepts(_ login: Bool, _ locked: Bool, _ lockKeyboard: Bool) -> Bool {
-            OPDKeyboardRemote.acceptsCommands(isLoginWindow: login, isScreenLocked: locked, isLockScreenKeyboard: lockKeyboard)
-        }
-        check(accepts(false, false, false), "the desktop takes commands")
-        check(!accepts(true, false, false), "the login window takes none")
-        check(!accepts(false, true, false), "a locked screen takes none, even before the keyboard switches layout")
-        check(!accepts(false, false, true), "the lock screen keyboard takes none, even while it is being lowered")
+        check(OPDKeyboardRemote.acceptsCommands(isLoginWindow: false, isSecureInput: false), "the desktop takes commands")
+        check(!OPDKeyboardRemote.acceptsCommands(isLoginWindow: true, isSecureInput: false), "the login window takes none")
+        check(!OPDKeyboardRemote.acceptsCommands(isLoginWindow: false, isSecureInput: true),
+              "none while a password is typed, on the lock screen or anywhere else")
         check(OPDKeyboardRemote.isLoginWindowUser(0) && !OPDKeyboardRemote.isLoginWindowUser(501), "session user")
-        check(OPDKeyboardRemote.isScreenLocked(["CGSSessionScreenIsLocked": 1]), "locked session")
-        check(!OPDKeyboardRemote.isScreenLocked([:]) && !OPDKeyboardRemote.isScreenLocked(nil), "unlocked session")
         check(!OPDKeyboardRemote.isOnConsole(["kCGSSessionOnConsoleKey": false]), "background session")
     }
 

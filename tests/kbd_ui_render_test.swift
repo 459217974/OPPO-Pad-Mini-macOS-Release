@@ -479,10 +479,11 @@ private let usASCII: [UInt8: (Character, Character)] = {
     return m
 }()
 
-/// The lock screen layout must be able to type any printable ASCII password, in every keyboard
-/// shape, and must not offer keys that act on anything but the password field.
+/// The password layout (lock screen, login window, system prompts and every other password field) must be
+/// able to type any printable ASCII password, in every keyboard shape, and must not offer keys that act on
+/// anything but the password field.
 @MainActor
-func runLockScreenSuite() {
+func runPasswordLayoutSuite() {
     let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp/opd_kbd_render"
     let bridge = MockKeyboardHID()
     let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
@@ -490,8 +491,6 @@ func runLockScreenSuite() {
     keyView.bridge = bridge
     keyView.inputContextKind = .password
     topBar.contextKind = .password
-    keyView.isLockScreen = true
-    topBar.isLockScreen = true
 
     let printable = Set((0x20...0x7E).map { Character(UnicodeScalar($0)!) })
     for (shape, portrait, compact, split, style) in [
@@ -532,7 +531,7 @@ func runLockScreenSuite() {
                     case .space: reachable.insert(" ")
                     case .modifier(let bit, _, _): check(bit == OPDHidMod.shift, "\(shape): only Shift may stay")
                     case .capsLock, .backspace, .enter, .dismiss, .layerSwitch, .arrow, .spacer: break
-                    default: check(false, "\(shape)/\(layer): key \(cell.spec.id) does not belong on the lock screen")
+                    default: check(false, "\(shape)/\(layer): key \(cell.spec.id) does not belong in a password field")
                     }
                 }
             }
@@ -540,21 +539,23 @@ func runLockScreenSuite() {
             check(missing.isEmpty, "\(shape) chinese=\(chinese): cannot type \(missing)")
         }
     }
-    check(topBar.debugItemSnapshots().allSatisfy { $0.id.hasPrefix("lock_") }, "lock screen top bar must not offer paste")
+    let barIDs = topBar.debugItemSnapshots().map(\.id)
+    check(barIDs.allSatisfy { $0.hasPrefix("pw_") } && barIDs.contains("pw_paste") && barIDs.contains("pw_clear"),
+          "the password top bar offers only paste and clear: \(barIDs)")
 
     keyView.isChineseActive = false
     keyView.isPortrait = true
     keyView.isCompactFloating = false
     keyView.isSplitLayout = false
     keyView.currentLayer = .letters
-    for (name, w, portrait) in [("lock-portrait", CGFloat(656), true), ("lock-landscape", CGFloat(980), false)] {
+    for (name, w, portrait) in [("password-portrait", CGFloat(656), true), ("password-landscape", CGFloat(980), false)] {
         keyView.isPortrait = portrait
         keyView.isDarkAppearance = true
         topBar.isDarkAppearance = true
         renderSnapshot(topBar: topBar, keyView: keyView, size: NSSize(width: w, height: 300), isDark: true,
                        isFloating: false, backdropColor: .darkGray, outPath: "\(outDir)/\(name).png")
     }
-    print("PASS: kbd lock screen layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
+    print("PASS: kbd password layout (95 printable ASCII reachable in 5 shapes x 2 input sources)")
 }
 
 /// Slow and trembling fingers: the key under the finger is down from the landing to the lift, so that
@@ -1105,7 +1106,7 @@ struct KbdUIRenderTestMain {
         let _ = NSApplication.shared
         MainActor.assumeIsolated {
             runAll()
-            runLockScreenSuite()
+            runPasswordLayoutSuite()
             runShiftSuite()
             runHeldKeySuite()
             runManyFingersSuite()

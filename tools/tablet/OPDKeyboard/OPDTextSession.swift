@@ -19,8 +19,6 @@ enum OPDTextSession {
         var signalEnabled: Bool
         /// Accessibility reports the focused field itself and knows whether it can be edited.
         var accessibilityTrusted: Bool
-        /// The login window and the lock screen: OPDLockScreenCoordinator decides there.
-        var isLockScreen: Bool
         /// A connected hardware keyboard keeps the keyboard down.
         var isSilenced: Bool
         /// The user put the keyboard away and has not touched anything else since.
@@ -32,7 +30,7 @@ enum OPDTextSession {
     }
 
     static func action(for event: Event, in state: State) -> Action {
-        guard state.autoPopup, state.signalEnabled, !state.accessibilityTrusted, !state.isLockScreen, !state.isSilenced else {
+        guard state.autoPopup, state.signalEnabled, !state.accessibilityTrusted, !state.isSilenced else {
             return .none
         }
         switch event {

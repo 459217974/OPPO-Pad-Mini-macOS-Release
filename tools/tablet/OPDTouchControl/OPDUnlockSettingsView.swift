@@ -196,9 +196,30 @@ final class OPDLockHandoverController {
     private var round = 0
     private var wakeObserver: NSObjectProtocol?
     private var returnedAt: TimeInterval?
-    /// The stock lock screen came up right after OPDUnlock let the user in, and serves this lock with the virtual keyboard.
+    /// The stock lock screen came up right after OPDUnlock let the user in, and takes the password for this lock.
     private(set) var isStockLockScreenInUse = false
-    var onStockLockScreenInUse: (() -> Void)?
+    /// The session was seen behind the stock lock screen with loginwindow asking for a password.
+    var onLockSeen: (() -> Void)?
+    private var watchTimer: Timer?
+    private var wasPromptSeen = false
+
+    /// A second way to learn about a lock, beside com.apple.screenIsLocked: loginwindow takes Secure Event Input
+    /// as soon as it covers the session. Runs only while OPDUnlock may be on.
+    func startWatching() {
+        guard watchTimer == nil else { return }
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.watch() }
+        }
+        t.tolerance = 0.5
+        RunLoop.main.add(t, forMode: .common)
+        watchTimer = t
+    }
+
+    private func watch() {
+        let seen = OPDUnlockDaemonClient.getCachedAuthDBEnabled() != false && Self.isCovered && Self.isPrompting()
+        if seen && !wasPromptSeen { onLockSeen?() }
+        wasPromptSeen = seen
+    }
 
     func begin(source: String) {
         guard startedAt == nil, !isStockLockScreenInUse,
@@ -225,7 +246,6 @@ final class OPDLockHandoverController {
             MainActor.assumeIsolated {
                 guard let self, self.round == round, Self.isCovered else { return }
                 self.isStockLockScreenInUse = true
-                self.onStockLockScreenInUse?()
             }
         }
     }

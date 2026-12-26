@@ -229,8 +229,10 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
         AXUIElementSetMessagingTimeout(system, Self.timeout)
         guard let element = Self.element(system, kAXFocusedUIElementAttribute) else { return nil }
         var pid: pid_t = 0
-        // Accessibility calls to this process would run AppKit code on this thread.
-        guard AXUIElementGetPid(element, &pid) == .success, pid != getpid(), Self.takesText(element),
+        // Accessibility calls to this process would run AppKit code on this thread. Only windows of regular apps
+        // move: password prompts of macOS (loginwindow, SecurityAgent) are not theirs to lose.
+        guard AXUIElementGetPid(element, &pid) == .success, pid != getpid(),
+              NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular, Self.takesText(element),
               let frame = Self.frame(element, primaryScreenMaxY),
               var window = Self.element(element, kAXWindowAttribute) else { return nil }
         // A sheet moves with the window it belongs to.

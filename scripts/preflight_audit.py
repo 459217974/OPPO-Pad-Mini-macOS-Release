@@ -1123,10 +1123,14 @@ def gate_c_host_unit_test(
     if run_macos and swift_engine.is_file() and swift_test.is_file():
         jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_engine, swift_test]))
 
-    swift_lock = kbd_dir / "OPDLockScreenCore.swift"
-    swift_lock_test = ROOT / "tests/lock_screen_core_swift_test.swift"
+    swift_focus = [kbd_dir / "OPDKeyboardFocusCore.swift", ROOT / "tests/kbd_focus_core_swift_test.swift"]
+    if run_macos and all(s.is_file() for s in swift_focus):
+        jobs.append(lambda: _run_swift("kbd_focus_core_swift_test", swift_focus))
+
+    swift_lock = ROOT / "tools/tablet/OPDTouchControl/OPDLockHandoverCore.swift"
+    swift_lock_test = ROOT / "tests/lock_handover_swift_test.swift"
     if run_macos and swift_lock.is_file() and swift_lock_test.is_file():
-        jobs.append(lambda: _run_swift("lock_screen_core_swift_test", [swift_lock, swift_lock_test]))
+        jobs.append(lambda: _run_swift("lock_handover_swift_test", [swift_lock, swift_lock_test]))
 
     swift_source = kbd_dir / "OPDInputSourcePolicy.swift"
     swift_source_test = ROOT / "tests/kbd_input_source_swift_test.swift"
@@ -1173,7 +1177,7 @@ def gate_c_host_unit_test(
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     # The controller with everything it draws, without the app entry point and its HID device.
     swift_mirror = [
-        *(p for p in sorted(kbd_dir.glob("*.swift")) if p.name not in ("OPDKeyboardApp.swift", "OPDUnlockStatus.swift")),
+        *(p for p in sorted(kbd_dir.glob("*.swift")) if p.name != "OPDKeyboardApp.swift"),
         swift_interact,
         ROOT / "tests/kbd_mirror_swift_test.swift",
     ]

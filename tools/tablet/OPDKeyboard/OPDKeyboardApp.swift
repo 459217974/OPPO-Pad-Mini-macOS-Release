@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Standalone virtual keyboard. launchd starts one instance in the login window and one in each
-// user session (org.unixnu.opd-keyboard.plist). Settings live in OPDTouchControl.
+// user session (org.unixnu.opd-keyboard.plist). Settings live in OPDTouchControl. Every instance
+// starts the same way and shows the keyboard wherever text has the focus (OPDFocusMonitor).
 
 import AppKit
 import Darwin
@@ -12,16 +13,12 @@ extension OPDKeyboardHIDDevice: OPDKeyboardHID {}
 final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private let hid = OPDKeyboardHIDDevice()
     private let lease = OPDKeyboardLease.defaultPath().map(OPDKeyboardLease.init(path:))
-    private let unlockStatus = OPDUnlockStatus()
     private var keyboard: OPDKeyboardController?
     private var focus: OPDFocusMonitor?
-    private var coordinator: OPDLockScreenCoordinator?
     private var terminationSignal: DispatchSourceSignal?
 
     private let isLoginWindow = OPDKeyboardRemote.isLoginWindowUser(geteuid())
 
-    /// OPDUnlock draws its own keyboard at once; the delay keeps this one out of its transition.
-    private static let unlockScreenStartDelay: TimeInterval = 3.5
     private static let unusableLeaseRetryDelay: TimeInterval = 30
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -37,7 +34,6 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        coordinator?.stop()
         focus?.stop()
         keyboard?.stop()
         hid.stop()
@@ -90,10 +86,7 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         kbd.focusMonitor = focus
         keyboard = kbd
         self.focus = focus
-        kbd.onManualDismiss = { [weak self] in
-            self?.focus?.noteManualDismiss()
-            self?.coordinator?.noteManualDismiss()
-        }
+        kbd.onManualDismiss = { [weak self] in self?.focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
 
         hid.onToggleKeyboardRequested = { [weak self] in
@@ -110,29 +103,14 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         }
         hid.start()
 
-        if isLoginWindow {
-            unlockStatus.refresh(waitsForDaemon: true) { [weak self] in
-                guard let self else { return }
-                let delay = self.unlockStatus.isActive ? Self.unlockScreenStartDelay : 0
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    guard let self else { return }
-                    self.beginKeyboard()
-                    // The stock login window has no keyboard of its own.
-                    if !self.unlockStatus.isActive { self.startCoordinator() }
-                }
-            }
-        } else {
+        if !isLoginWindow {
             kbd.onStatusChanged = { status in
                 OPDKeyboardRemote.post(OPDKeyboardRemote.statusNotification, status.encoded())
             }
-            focus.onScreenLockedDetected = { [weak self] in
-                OPDKeyboardRemote.post(OPDKeyboardRemote.screenLockedNotification)
-                self?.screenLockChanged()
-            }
-            observeSession()
-            beginKeyboard()
-            unlockStatus.refresh { [weak self] in self?.startCoordinator() }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        beginKeyboard()
     }
 
     private func beginKeyboard() {
@@ -140,48 +118,10 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         focus?.start()
     }
 
-    private func startCoordinator() {
-        guard coordinator == nil, let keyboard, let focus else { return }
-        let c = OPDLockScreenCoordinator(
-            keyboard: keyboard,
-            bridge: hid,
-            isLoginWindow: isLoginWindow,
-            isOPDUnlockActive: { [unlockStatus] in unlockStatus.isActive }
-        )
-        coordinator = c
-        focus.onLockScreenTouch = { [weak c] touch in c?.noteTouch(touch) }
-        keyboard.onLockScreenToggle = { [weak c] in c?.toggleRequested() }
-        c.start()
-    }
-
     // MARK: - Session
 
-    private func observeSession() {
-        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
-            DistributedNotificationCenter.default().addObserver(
-                self, selector: #selector(screenLockNotification), name: Notification.Name(name), object: nil,
-                suspensionBehavior: .deliverImmediately)
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
-    }
-
-    @objc private func screenLockNotification() {
-        screenLockChanged()
-    }
-
-    private func screenLockChanged() {
-        // The notification can arrive before the session dictionary reports the lock.
-        for delay in [0.0, 0.3, 1.0] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.coordinator?.refresh()
-            }
-        }
-        unlockStatus.refresh { [weak self] in self?.coordinator?.refresh() }
-    }
-
+    /// OPDFocusMonitor hides the keyboard of a session that leaves the console; its audio stops here.
     @objc private func sessionResigned() {
-        keyboard?.hide(animated: false, manual: false)
         OPDKeySoundAudioCore.suspendAllSync()
     }
 }

@@ -59,6 +59,8 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDLogRecorder.swift" \
   "$SCRIPT_DIR/OPDScreenOffLockCore.swift" \
   "$SCRIPT_DIR/OPDUnlockSettingsView.swift" \
+  "$SCRIPT_DIR/OPDLockHandoverCore.swift" \
+  "$SCRIPT_DIR/OPDLockScreenTouchMode.swift" \
   "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift" \
   "$SCRIPT_DIR/OPDUpdateStateCore.swift" \
   "$SCRIPT_DIR/OPDUpdateStore.swift" \
@@ -76,9 +78,8 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$KBD_DIR/OPDKeyboardLayout.swift" \
   "$KBD_DIR/OPDTopBarView.swift" \
   "$KBD_DIR/OPDMultiTouchKeyView.swift" \
-  "$KBD_DIR/OPDLockScreenCore.swift" \
-  "$KBD_DIR/OPDLockScreenSpace.swift" \
-  "$KBD_DIR/OPDLockScreenCoordinator.swift" \
+  "$KBD_DIR/OPDKeyboardFocusCore.swift" \
+  "$KBD_DIR/OPDKeyboardSpace.swift" \
   "$KBD_DIR/OPDKeyboardPanel.swift" \
   "$KBD_DIR/OPDFocusMonitor.swift" \
   "$KBD_DIR/OPDFocusHelperControl.swift" \
