@@ -529,9 +529,229 @@ static void testSettle() {
     CHECK(!onlineAfter(true, 7u, 8u, false) && onlineAfter(true, 7u, 7u, false) && !onlineAfter(false, 7u, 7u, true));
 }
 
+// kern.opd2515.sleep_battery_mute over one sleep: what is sent to the firmware, and when a charger is asked for.
+static void testMute() {
+    using namespace opd2515_wake;
+    // Only without a charger, with an answer about it, and without our own power on the port.
+    CHECK(reportsOff(1u, true, false, false));
+    CHECK(!reportsOff(0u, true, false, false) && !reportsOff(1u, false, false, false));
+    CHECK(!reportsOff(1u, true, true, false) && !reportsOff(1u, true, false, true));
+
+    Mute m = {};
+    CHECK(!m.due(true, 5u, 900u));                                           // reports on: they tell of a charger
+    CHECK(m.step(true, 4u) && m.off && m.others == 4u && !m.step(true, 9u) && m.turns == 1u && m.others == 4u);
+    CHECK(m.due(false, 5u, 0u));                                             // a USB-C message after the reports went off
+    m.others = 5u;
+    CHECK(!m.due(true, 5u, 20u) && !m.due(true, 5u, 299u));                  // pieces of 20 s: no question before 300 s
+    CHECK(m.due(true, 5u, 300u) && !m.due(false, 5u, 300u));                 // only when a freeze ran its time
+    m.looked(5u, 300u);
+    CHECK(m.lookSec == 300u && m.looks == 1u && !m.due(true, 5u, 599u) && m.due(true, 5u, 600u));
+    m.looked(6u, 310u);                                                      // a USB-C message that came meanwhile is that question's
+    CHECK(!m.due(false, 6u, 310u) && m.looks == 2u);
+    CHECK(m.step(false, 0u) && !m.off && m.turns == 2u && !m.step(false, 0u)); // a charger found, or the wake: on again
+    CHECK(!m.due(true, 9u, 2000u));
+
+    // The end of a freeze that ran its time: with CX off always; with the reports off when a question is due and the sleep goes on.
+    CHECK(freezeEndLook(true, false, true) && freezeEndLook(false, true, false));
+    CHECK(!freezeEndLook(false, false, false) && !freezeEndLook(false, true, true));
+}
+
+// The charging firmware and the battery driver as sysRemoteEvent() sees them, in ms. ask() only signals the driver's work loop,
+// which sends the question while the caller sleeps next: sent (asks()) moves then, as onlineAsks does. A question that goes
+// out is answered lagMs later with the charger as it is then; busy: the driver has a question open, so a refresh sends nothing.
+struct FakeSoccp {
+    uint32_t t = 0u, lagMs = 10u, answerAt = ~0u;
+    bool charger = false, busy = false, pending = false;
+    uint32_t seq = 0u, online = 0u, sent = 0u, reports = 0u, other = 0u, sleeps = 0u;
+    void sleep(uint32_t ms) {
+        if (pending) {
+            pending = false;
+            ++sent;
+            answerAt = t + lagMs;
+        }
+        t += ms;
+        sleeps += ms;
+        if (t >= answerAt) {
+            ++seq;
+            online = charger ? 1u : 0u;
+            answerAt = ~0u;
+        }
+    }
+    uint32_t notifs() const { return reports; }
+    uint32_t answers(uint32_t *o) const { *o = online; return seq; }
+    uint32_t others() const { return other; }
+    void ask() { pending = !busy; }
+    uint32_t asks() const { return sent; }
+    void settle(uint32_t, bool *) {} // kern.opd2515.sleep_battery_settle=0
+};
+
+// One event of a sleep, as sysRemoteEvent() runs it, with kern.opd2515.sleep_battery_mute=mode: returns the answers seen, and
+// whether a charger is there in *online. *notifs: the reports seen, as sysSleep() keeps them.
+static uint32_t lookAt(FakeSoccp &f, opd2515_wake::Mute &m, bool timeUp, uint32_t sec, uint32_t seen, bool *online,
+                       uint32_t *notifs = nullptr, uint32_t mode = 1u) {
+    bool known = false;
+    uint32_t own = f.reports;
+    f.sleeps = 0u;
+    const uint32_t seq = opd2515_wake::remoteLook(f, m, timeUp, sec, notifs ? notifs : &own, seen, online, &known);
+    (void)m.step(opd2515_wake::reportsOff(mode, true, *online, false), f.other);
+    return seq;
+}
+
+// sysRemoteEvent() with the reports off: which answer counts, when the question counts as asked, how long the CPUs stay up.
+static void testRemoteLook() {
+    using namespace opd2515_wake;
+    {   // A charger plugged in at 60 s without a USB-C message; the answer to the question at 300 s comes 250 ms later, after the
+        // wait. Its message wakes the CPUs again, and then it counts: the reports go on.
+        FakeSoccp f;
+        Mute m = {};
+        (void)m.step(true, 0u);
+        f.charger = true;
+        f.lagMs = 250u;
+        bool online = false;
+        uint32_t seen = lookAt(f, m, true, 300u, 0u, &online);
+        CHECK(!online && seen == 0u && m.off && m.looks == 1u && m.lookSec == 300u && f.sleeps == 200u);
+        f.sleep(60u); // the answer arrives in the next freeze
+        CHECK(f.seq == 1u);
+        seen = lookAt(f, m, false, 300u, seen, &online);
+        CHECK(online && seen == 1u && !m.off && m.turns == 2u && f.sleeps == 2u);
+    }
+    {   // The refresh finds a question of the driver open: nothing went out, so the next freeze end asks again.
+        FakeSoccp f;
+        Mute m = {};
+        (void)m.step(true, 0u);
+        f.busy = true;
+        bool online = false;
+        uint32_t seen = lookAt(f, m, true, 300u, 0u, &online);
+        CHECK(!online && seen == 0u && m.looks == 0u && m.lookSec == 0u && f.sleeps == 200u);
+        f.busy = false;
+        CHECK(m.due(true, f.other, 320u));
+        seen = lookAt(f, m, true, 320u, seen, &online);
+        CHECK(!online && seen == 1u && m.off && m.looks == 1u && m.lookSec == 320u && f.sleeps == 12u);
+        CHECK(!m.due(true, f.other, 619u));
+    }
+    {   // An answer that came after the wait is still unseen when a USB-C message wakes the CPUs, and no charger is ever found.
+        // The question the message leads to counts once the work loop sends it, so the answer to it asks nothing more: no
+        // question and answer, one after the other, until the wake.
+        FakeSoccp f;
+        Mute m = {};
+        (void)m.step(true, 0u);
+        f.lagMs = 250u;
+        bool online = false;
+        uint32_t seen = lookAt(f, m, true, 300u, 0u, &online);
+        CHECK(seen == 0u && m.looks == 1u && f.sent == 1u);
+        f.sleep(60u); // the late answer arrives in the next freeze
+        CHECK(f.seq == 1u);
+        f.other = 1u;
+        f.lagMs = 10u;
+        seen = lookAt(f, m, false, 301u, seen, &online);
+        CHECK(!online && m.off && m.looks == 2u && m.others == 1u && f.sent == 2u);
+        uint32_t events = 0u;
+        while (events < 10u && (f.pending || f.answerAt != ~0u)) {
+            while (f.pending || f.answerAt != ~0u) f.sleep(1u); // a freeze, until the answer's message wakes the CPUs
+            ++events;
+            seen = lookAt(f, m, false, 301u, seen, &online);
+        }
+        CHECK(events == 1u && f.sent == 2u && seen == f.seq && m.looks == 2u && m.off && !m.due(false, f.other, 301u));
+    }
+    {   // A USB-C message wakes the CPUs: asked at once, charger found, reports on.
+        FakeSoccp f;
+        Mute m = {};
+        (void)m.step(true, 3u);
+        f.other = 3u;
+        bool online = false;
+        uint32_t seen = lookAt(f, m, false, 40u, 0u, &online);
+        CHECK(!online && m.looks == 0u && f.sleeps == 50u);  // another processor's message: 50 ms, no question
+        f.other = 4u;
+        f.charger = true;
+        seen = lookAt(f, m, false, 41u, seen, &online);
+        CHECK(online && seen == 1u && m.looks == 1u && m.others == 4u && !m.off);
+    }
+    {   // Reports on (mode 0): an answer counts only with a report before it, as the driver asks after a report.
+        FakeSoccp f;
+        Mute m = {};
+        f.charger = true;
+        f.seq = 1u;
+        f.online = 1u;
+        bool online = false;
+        uint32_t notifs = 0u;
+        CHECK(lookAt(f, m, false, 10u, 0u, &online, &notifs, 0u) == 1u && !online && !m.off && f.sent == 0u && f.sleeps == 50u);
+        f.reports = 1u;
+        f.seq = 2u;
+        CHECK(lookAt(f, m, false, 11u, 1u, &online, &notifs, 0u) == 2u && online && notifs == 1u && !m.off);
+    }
+    {   // 900 s on battery in freezes of 20 s, without an alarm: a question at 300, 600 and 900 s, and no other look.
+        FakeSoccp f;
+        Mute m = {};
+        (void)m.step(true, 0u);
+        bool online = false;
+        uint32_t seen = 0u, looks = 0u;
+        for (uint32_t sec = 20u; sec <= 900u; sec += 20u) {
+            if (!freezeEndLook(false, m.due(true, f.other, sec), false)) continue;
+            ++looks;
+            seen = lookAt(f, m, true, sec, seen, &online);
+        }
+        CHECK(looks == 3u && m.looks == 3u && f.sent == 3u && seen == 3u && m.off);
+        // A sleep with an alarm at 300 s: its last freeze ends at the alarm, and the wake follows without a question.
+        Mute a = {};
+        (void)a.step(true, 0u);
+        CHECK(a.due(true, 0u, 300u) && !freezeEndLook(false, a.due(true, 0u, 300u), 300u + kFreezeMinSec > 300u));
+    }
+}
+
+// The battery driver's requests: sent again after a start of the channel or a failed send; "reports on" until it is answered.
+static void testReportsLink() {
+    using namespace opd2515_wake;
+    using L = ReportsLink;
+    L l = {};
+    CHECK(l.next(false, true, 1u, 0u, true) == L::kNone);                       // on, as the channel's start asked
+    CHECK(l.next(true, false, 1u, 0u, false) == L::kNone);                      // channel down: nothing
+    CHECK(l.next(true, true, 1u, 0u, false) == L::kSendOff);
+    CHECK(!l.done(L::kSendOff, false, 1u, 0u) && l.next(true, true, 1u, 0u, false) == L::kSendOff); // not sent: again
+    CHECK(!l.done(L::kSendOff, true, 1u, 0u) && l.isOff(1u) && l.next(true, true, 1u, 0u, true) == L::kNone);
+    // The firmware started again: the reports are on, so "off" goes out again.
+    CHECK(!l.isOff(2u) && l.next(true, true, 2u, 0u, false) == L::kSendOff);
+    CHECK(!l.done(L::kSendOff, true, 2u, 0u));
+    // On again: the USB driver hears of it once; until the firmware replies, each pass of the timer sends it again.
+    CHECK(l.next(false, true, 2u, 0u, false) == L::kSendOn && l.done(L::kSendOn, true, 2u, 0u));
+    CHECK(l.onOpen && l.onTries == 1u && l.next(false, true, 2u, 0u, false) == L::kNone);
+    CHECK(l.next(false, true, 2u, 0u, true) == L::kSendOn && !l.done(L::kSendOn, true, 2u, 0u) && l.onTries == 2u);
+    CHECK(l.next(false, true, 2u, 1u, true) == L::kNone && !l.onOpen);         // replied
+    CHECK(l.next(false, true, 2u, 1u, true) == L::kNone);
+    // Never replied: kOnTries sends in all, then the next pass of the timer gives up, once.
+    CHECK(l.next(true, true, 2u, 1u, false) == L::kSendOff && !l.done(L::kSendOff, true, 2u, 1u));
+    CHECK(l.next(false, true, 2u, 1u, false) == L::kSendOn && l.done(L::kSendOn, true, 2u, 1u));
+    uint32_t sends = 1u, gaveUp = 0u, gaveUpAt = 0u;
+    for (uint32_t pass = 0u; pass < 10u; ++pass) {
+        CHECK(l.next(false, true, 2u, 1u, false) == L::kNone); // only the timer sends it again or gives up
+        const L::Act a = l.next(false, true, 2u, 1u, true);
+        if (a == L::kSendOn) ++sends;
+        if (a == L::kGiveUp) {
+            ++gaveUp;
+            gaveUpAt = pass;
+        }
+        CHECK(!l.done(a, true, 2u, 1u));
+    }
+    CHECK(sends == kOnTries && gaveUp == 1u && gaveUpAt == kOnTries - 1u && !l.onOpen && !l.isOff(2u));
+    // A reply that comes after that changes nothing; "off" goes out again when wanted.
+    CHECK(l.next(false, true, 2u, 2u, true) == L::kNone && l.next(true, true, 2u, 2u, false) == L::kSendOff);
+    // A send of "on" that fails is tried again at the next pass, and is not one of the tries.
+    L f = {};
+    (void)f.done(L::kSendOff, true, 1u, 0u);
+    CHECK(f.next(false, true, 1u, 0u, false) == L::kSendOn && !f.done(L::kSendOn, false, 1u, 0u) && f.isOff(1u));
+    CHECK(f.next(false, true, 1u, 0u, false) == L::kSendOn && f.done(L::kSendOn, true, 1u, 0u) && f.onTries == 1u);
+    // Back and forth before a reply: each change goes out, and a pending "on" ends with "off".
+    CHECK(f.next(true, true, 1u, 0u, false) == L::kSendOff && !f.done(L::kSendOff, true, 1u, 0u) && !f.onOpen);
+    CHECK(f.next(false, true, 1u, 0u, false) == L::kSendOn && f.done(L::kSendOn, true, 1u, 0u) && f.onTries == 1u);
+    // The channel starts again while "on" waits for its reply: the start asked for the reports.
+    CHECK(f.next(false, true, 2u, 0u, true) == L::kNone);
+}
+
 int main() {
     testWakeSources();
     testSettle();
+    testMute();
+    testRemoteLook();
+    testReportsLink();
     testGrid();
     testFreeze();
     testBlank();
@@ -543,6 +763,6 @@ int main() {
     testRailSets();
     testRemoteWake();
     testNetRetry();
-    std::printf("lpm_host_test: ALL PASS (13/13 suites)\n");
+    std::printf("lpm_host_test: ALL PASS (16/16 suites)\n");
     return 0;
 }

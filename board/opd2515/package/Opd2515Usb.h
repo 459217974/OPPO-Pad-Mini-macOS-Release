@@ -38,6 +38,7 @@ void opd2515_usb_system_wake(void);
 // BATTMGR (owner=0x800a) notification & SOCCP reply hooks called by Opd2515Battery.cpp.
 void opd2515_usb_on_battmgr_notif(uint32_t code);
 void opd2515_usb_on_battmgr_soccp(uint32_t op, uint32_t prop, int32_t val, int32_t res);
+void opd2515_usb_on_battmgr_reports_back(void);
 
 // Programmatic host enter/leave (called from serial CLI / sysctl / UCSI OTG).
 int  opd2515_usb_enter_host(uint32_t returnSec, int enableSs);
