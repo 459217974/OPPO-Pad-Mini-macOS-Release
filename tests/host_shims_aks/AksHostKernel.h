@@ -39,7 +39,10 @@ struct IOExternalMethodArguments {
     uint32_t scalarOutputCount;
 };
 
-struct OSObject { void release() { --opd_host::liveObjects; } };
+struct OSObject {
+    virtual ~OSObject() = default;
+    void release() const { --opd_host::liveObjects; }
+};
 inline OSObject hostTrue, hostFalse;
 #define kOSBooleanTrue (&hostTrue)
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)

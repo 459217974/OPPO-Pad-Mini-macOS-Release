@@ -15,8 +15,9 @@
 //
 // A record without ";ShadowHash;" in authentication_authority is not checked here (OpenDirectory would not check its
 // ShadowHashData either). A record with ";DisabledUser;" never matches. Password policies (lockout after failures,
-// expiry) are not read: the Secure Enclave of a Mac checks an unlock against the user's keybag without them, and the
-// kernel's own count of failures and delays applies instead.
+// expiry, and isDisabled in accountPolicyData, which pwpolicy -disableuser sets) are not read: the Secure Enclave of a
+// Mac checks an unlock against the user's keybag without them, and the kernel's own count of failures and delays applies
+// instead.
 #pragma once
 
 #include <stddef.h>

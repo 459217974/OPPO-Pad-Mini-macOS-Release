@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C: locked login sessions. The state table, the board, the selectors with their callers, waiting and sysctls
-// (Opd2515KeyStoreGrace.cpp over tests/host_shims_aks), passwords checked against the record and by opd-unlockd, the
-// messages to the clients of AppleKeyStore, the timer of pending locks, and the call counts.
+// (Opd2515KeyStoreGrace.cpp over tests/host_shims_aks), passwords checked against the record of the session's account
+// (Opd2515ShadowRecord.cpp over the same shims) and by opd-unlockd, the messages to the clients of AppleKeyStore, the
+// timer of pending locks, and the call counts.
 #include "host_shims_aks/AksHostKernel.h"
+#include "host_shims_aks/AksHostRecord.h"
 
+#include <algorithm>
 #include <cassert>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515KeyStoreGrace.cpp"
+#include "../board/opd2515/package/Opd2515ShadowRecord.cpp"
 #include "OPDScreenLockDelay.h"
 #include "Opd2515KeyStoreCalls.h"
 
@@ -28,23 +33,88 @@ extern "C" IOReturn opd2515_acm_copy_password(const uint8_t handle[16], uint8_t 
     return gAcmPassword.empty() ? kDeniedError : kOkay;
 }
 
-// The record of every account holds the password "right", except uid 503: the disabled account fvtest, whose record
-// holds "fvtest-password" and never matches (Opd2515ShadowHash.h). With gShadowMissing no account has a usable record.
-// gShadowUid is the account of the last check: the only record that check reads.
-constexpr uint32_t kFvtestUid = 503;
-static bool gShadowMissing = true;
-static std::atomic<unsigned> gShadowChecks{0};
-static std::atomic<uint32_t> gShadowUid{0};
-static std::function<void()> gDuringCheck;
-extern "C" int32_t opd2515_shadow_check(uint32_t uid, const uint8_t *password, size_t length) {
-    assert(uid && length);
-    ++gShadowChecks;
-    gShadowUid = uid;
-    if (gDuringCheck) gDuringCheck();
-    if (gShadowMissing) return opd2515_shadow::kShadowMissing;
-    if (uid == kFvtestUid) return opd2515_shadow::kShadowWrong;
-    return std::string(reinterpret_cast<const char *>(password), length) == "right" ? opd2515_shadow::kShadowMatch
-                                                                                     : opd2515_shadow::kShadowWrong;
+// The records, written by Python's plistlib with sort_keys and a SALTED-SHA512-PBKDF2 entry of 1000 iterations:
+// kCaodaHex is uid 501, name "caoda", [";ShadowHash;HASHLIST:<...>"], the password "right", salt[i] = 7 * i + 3.
+// kRetiredHex is a disabled account: uid 503, name "retired", [";DisabledUser;", ";ShadowHash;HASHLIST:<...>"], a real
+// hash of "retired-password", salt[i] = 11 * i + 5.
+static const char kCaodaHex[] =
+    "62706c6973743030d4010203040507090b5e536861646f7748617368446174615f101861757468656e7469636174696f6e5f617574686f72"
+    "697479546e616d6553756964a1064f11011362706c6973743030d101025f101453414c5445442d5348413531322d50424b444632d3030405"
+    "06070857656e74726f70795a697465726174696f6e735473616c744f1080be4954eee13597994d149f71f74c53a39e6c31d9b7db3beb7107"
+    "e53f2f2ed6393f7fc3fdd681c7720b56376f3582ca80019c755d9eca48b3360a856eec0d9f64f0118a239cad4d78238f3ea1134eaaf9dbf5"
+    "1fd983c30e24a717d7f3da4112824ff27aadd17f50089bc6b31d79582c06769921e7ad7a7a84109a5c63b72369c81103e84f1020030a1118"
+    "1f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc080b2229313c41c4c700000000000001010000000000000009000000"
+    "000000000000000000000000eaa1085f102b3b536861646f77486173683b484153484c4953543a3c53414c5445442d5348413531322d5042"
+    "4b4446323ea10a5563616f6461a10c53353031000800110020003b004000440046015d015f018d018f019501970000000000000201000000"
+    "000000000d0000000000000000000000000000019b";
+static const char kRetiredHex[] =
+    "62706c6973743030d40102030405070a0c5e536861646f7748617368446174615f101861757468656e7469636174696f6e5f617574686f72"
+    "697479546e616d6553756964a1064f11011362706c6973743030d101025f101453414c5445442d5348413531322d50424b444632d3030405"
+    "06070857656e74726f70795a697465726174696f6e735473616c744f1080a31303c810c0163bd264efb78525e4fa765a4be98016e5a541e4"
+    "bb235f3d4aadf96ca17cb764b36f18fcf5240dd6bef552cc9e34fbee2a60173e5af27b9050f2a1ee957a478378315b0af00c29374bc51819"
+    "60e432eb36ee8ea4eb0484449f52d1e348a9bfe0ef0df8aa57b435f0d8132d276b6cc18cb695424dd3c63d34617b1103e84f102005101b26"
+    "313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a080b2229313c41c4c700000000000001010000000000000009000000"
+    "000000000000000000000000eaa208095e3b44697361626c6564557365723b5f102b3b536861646f77486173683b484153484c4953543a3c"
+    "53414c5445442d5348413531322d50424b4446323ea10b5772657469726564a10d53353033000800110020003b004000440046015d016001"
+    "6f019d019f01a701a90000000000000201000000000000000e000000000000000000000000000001ad";
+
+static std::vector<uint8_t> hex(const char *text) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; text[i] && text[i + 1]; i += 2) {
+        unsigned v = 0;
+        std::sscanf(text + i, "%2x", &v);
+        out.push_back(static_cast<uint8_t>(v));
+    }
+    return out;
+}
+
+// `record` with its one `from` replaced by `to` of the same length.
+static std::vector<uint8_t> edited(const std::vector<uint8_t> &record, const std::string &from, const std::string &to) {
+    assert(from.size() == to.size());
+    const auto at = std::search(record.begin(), record.end(), from.begin(), from.end());
+    assert(at != record.end() && std::search(at + 1, record.end(), from.begin(), from.end()) == record.end());
+    std::vector<uint8_t> out = record;
+    std::copy(to.begin(), to.end(), out.begin() + (at - record.begin()));
+    return out;
+}
+
+static std::string recordPath(const std::string &name) {
+    return "/private/var/db/dslocal/nodes/Default/users/" + name + ".plist";
+}
+
+static std::vector<std::unique_ptr<OSObject>> gObjects;
+template <class T, class... A> static T *make(A &&...a) {
+    gObjects.push_back(std::make_unique<T>(std::forward<A>(a)...));
+    return static_cast<T *>(gObjects.back().get());
+}
+static OSDictionary *session(uint32_t uid, const std::string &name) {
+    OSDictionary *d = make<OSDictionary>();
+    d->entries = {{"kCGSSessionUserIDKey", make<OSNumber>(uid)}, {"kCGSSessionUserNameKey", make<OSString>(name)}};
+    return d;
+}
+static OSArray *sessions(std::vector<OSObject *> entries) {
+    OSArray *a = make<OSArray>();
+    a->items = std::move(entries);
+    return a;
+}
+
+// The records of caoda (501), other (502, the record of caoda with another uid and name) and retired (503).
+static void installRecords() {
+    const std::vector<uint8_t> caoda = hex(kCaodaHex);
+    opd_host::files[recordPath("caoda")].bytes = caoda;
+    opd_host::files[recordPath("other")].bytes = edited(edited(caoda, "caoda", "other"), "501", "502");
+    opd_host::files[recordPath("retired")].bytes = hex(kRetiredHex);
+}
+
+// Whether the kernel reads records: the console sessions of 501 caoda, 502 other and 503 retired, or none, so that no
+// record is read and every password goes to opd-unlockd.
+static void useRecords(bool on) {
+    static OSArray *const all = sessions({session(501, "caoda"), session(502, "other"), session(503, "retired")});
+    opd_host::consoleUsers = on ? all : nullptr;
+}
+
+static int32_t check(uint32_t uid, const std::string &pw) {
+    return opd2515_shadow_check(uid, reinterpret_cast<const uint8_t *>(pw.data()), pw.size());
 }
 
 static IOService gAks;
@@ -363,31 +433,43 @@ static void testSelectors() {
 // The kernel checks the password against the account's record: no opd-unlockd needed. Every change of the state is
 // announced at level 2.
 static void testDirect() {
-    gShadowMissing = false;
+    useRecords(true);
     caller = {501, true};
     assert(sessionState()[3] == 0 && enter() == kOkay);  // opd-unlockd has gone
     const unsigned atStart = gAks.messages;
     assert(setLevel(2) == 0 && gAks.messages == atStart + 1);
     assert(gAks.lastType == 0xe3ffd00d && gAks.lastArgument == 0xfffffffdu);  // -3: each listener's own session
 
-    unsigned m = gAks.messages, checks = gShadowChecks;
+    unsigned m = gAks.messages, checks = opd_host::consoleReads;
     assert(lockNow() == kOkay && reported(-3) && gAks.messages == m + 1);
     assert(lockNow() == kOkay && gAks.messages == m + 1);  // locking a locked session changes nothing
     assert(unlock("wrong") == kDeniedError && enter() == kDeniedError && reported(-3) && gAks.messages == m + 1);
     assert(unlock("right") == kOkay && !reported(-3) && sessionState()[0] == 1 && gAks.messages == m + 2);
-    assert(gShadowChecks == checks + 2);
+    assert(opd_host::consoleReads == checks + 2);
     // A password is checked also while the session is open, and a wrong one is refused.
     assert(unlock("wrong") == kDeniedError && unlock("right") == kOkay && gAks.messages == m + 2);
-    // Only the account of the session is checked. The password of the disabled account fvtest opens neither caoda's
-    // session nor fvtest's own, and counts as a wrong password.
-    assert(lockNow() == kOkay && unlock("fvtest-password") == kDeniedError && gShadowUid == 501 && reported(-3));
+    // Only the account of the session is checked: the password of the disabled account is a wrong password of caoda's,
+    // and only caoda's record is read.
+    opd_host::opened.clear();
+    assert(lockNow() == kOkay && unlock("retired-password") == kDeniedError && reported(-3));
+    assert(opd_host::opened == std::vector<std::string>{recordPath("caoda")});
     assert(unlock("right") == kOkay && !reported(-3));
+    // The disabled account's own password, which the hash in its record matches (testSessionRecord), does not open it
+    // and counts as a wrong password: after kFvFreeFailures of them the account waits, and no record is read meanwhile.
     caller = {0, false};
-    assert(lockNow(-503) == kOkay && unlock("fvtest-password", -503) == kDeniedError && gShadowUid == kFvtestUid);
-    assert(unlock("right", -503) == kDeniedError && reported(-503) && reported(-501) == false);
-    caller = {kFvtestUid, true};
-    assert(unlock("fvtest-password", -501) == kIOReturnNotPrivileged && unlock("fvtest-password") == kDeniedError);
-    assert(gShadowUid == kFvtestUid && reported(-3));
+    assert(lockNow(-503) == kOkay);
+    opd_host::opened.clear();
+    checks = opd_host::consoleReads;
+    unsigned denied = 0;
+    while (unlock("retired-password", -503) == kDeniedError) assert(++denied < 20);
+    assert(denied == opd2515_sec::kFvFreeFailures && opd_host::consoleReads == checks + denied);
+    assert(opd_host::opened == std::vector<std::string>(denied, recordPath("retired")));
+    assert(unlock("retired-password", -503) == kNotReadyError && opd_host::consoleReads == checks + denied);
+    assert(reported(-503) && !reported(-501));
+    // The account itself cannot name caoda's session, and waits as well.
+    caller = {503, true};
+    assert(unlock("retired-password", -501) == kIOReturnNotPrivileged && unlock("retired-password") == kNotReadyError);
+    assert(opd_host::consoleReads == checks + denied && reported(-3));
     caller = {501, true};
     assert(!reported(-3));
 
@@ -403,10 +485,10 @@ static void testDirect() {
 
     // Locked again while the password was checked: the check does not undo the later lock.
     assert(lockNow() == kOkay);
-    gDuringCheck = [] { assert(lockNow() == kOkay); };
+    opd_host::onConsoleUsers = [] { assert(lockNow() == kOkay); };
     lockNow();
-    gDuringCheck = [] {
-        gDuringCheck = nullptr;
+    opd_host::onConsoleUsers = [] {
+        opd_host::onConsoleUsers = nullptr;
         IOLockLock(gLock);
         gBoard.lock.lock(501, 0, clockMs);  // a new lock request
         IOLockUnlock(gLock);
@@ -444,8 +526,8 @@ static void testDirect() {
     assert(lockNow() == kOkay);
     unsigned tries = 0;
     while (unlock("guess") == kDeniedError) assert(++tries < 20);
-    checks = gShadowChecks;
-    assert(tries == opd2515_sec::kFvFreeFailures && unlock("right") == kNotReadyError && gShadowChecks == checks);
+    checks = opd_host::consoleReads;
+    assert(tries == opd2515_sec::kFvFreeFailures && unlock("right") == kNotReadyError && opd_host::consoleReads == checks);
     caller = {502, true};
     assert(unlock("right") == kOkay);
     caller = applekeystored;
@@ -459,14 +541,14 @@ static void testDirect() {
     caller = {501, true};
 
     // An account without a usable record waits for opd-unlockd.
-    gShadowMissing = true;
+    useRecords(false);
     assert(lockNow() == kOkay && unlock("right") == kNotReadyError && reported(-3));
     Daemon d;
     d.start(0x4f504404);
     m = gAks.messages;
     assert(unlock("wrong") == kDeniedError && unlock("right") == kOkay && !reported(-3) && gAks.messages == m + 1);
     d.stop();
-    gShadowMissing = false;
+    useRecords(true);
 
     // Level 1: the same checks, and no messages. Leaving level 2 and coming back are news.
     m = gAks.messages;
@@ -535,7 +617,85 @@ static void testCalls() {
     assert(n < out.size() && !out[n] && std::string(out.data(), n).find("\nother 4294967295 ") != std::string::npos);
 }
 
+// The record of the one console session of a uid: IOConsoleUsers names the account, users/<name>.plist alone is read, and
+// its uid must be the session's. Anything else is missing, and the password goes to opd-unlockd.
+static void testSessionRecord() {
+    using namespace opd2515_shadow;
+    char path[sizeof(RecordWork::path)];
+    opd_host::consoleUsers = nullptr;
+    assert(!sessionRecordPath(501, path) && check(501, "right") == kShadowMissing);
+
+    opd_host::consoleUsers = sessions({session(501, "caoda"), session(503, "retired")});
+    assert(sessionRecordPath(501, path) && path == recordPath("caoda"));
+    assert(sessionRecordPath(503, path) && path == recordPath("retired") && !sessionRecordPath(502, path));
+    opd_host::opened.clear();
+    assert(check(501, "right") == kShadowMatch && check(501, "wrong") == kShadowWrong);
+    assert(check(501, "retired-password") == kShadowWrong && check(502, "right") == kShadowMissing);
+    assert(opd_host::opened == std::vector<std::string>(3, recordPath("caoda")));
+    // The disabled account: its own password is wrong, though the hash matches it once the tag is gone.
+    assert(check(503, "retired-password") == kShadowWrong && check(503, "right") == kShadowWrong);
+    opd_host::File &retired = opd_host::files[recordPath("retired")];
+    const std::vector<uint8_t> disabled = retired.bytes;
+    retired.bytes = edited(disabled, ";DisabledUser;", ";EnabledUser_;");
+    assert(check(503, "retired-password") == kShadowMatch && check(503, "right") == kShadowWrong);
+    retired.bytes = disabled;
+
+    // Not exactly one session of the uid.
+    for (OSArray *users : {sessions({}), sessions({session(501, "caoda"), session(501, "other")}),
+                           sessions({session(501, "caoda"), session(501, "caoda")}), sessions({session(502, "caoda")})}) {
+        opd_host::consoleUsers = users;
+        opd_host::opened.clear();
+        assert(!sessionRecordPath(501, path) && check(501, "right") == kShadowMissing && opd_host::opened.empty());
+    }
+    // Entries that are not sessions of the uid with a name.
+    OSDictionary *noUid = make<OSDictionary>(), *numberName = make<OSDictionary>(), *noName = make<OSDictionary>();
+    noUid->entries = {{"kCGSSessionUserNameKey", make<OSString>("caoda")}};
+    numberName->entries = {{"kCGSSessionUserIDKey", make<OSNumber>(501)}, {"kCGSSessionUserNameKey", make<OSNumber>(1)}};
+    noName->entries = {{"kCGSSessionUserIDKey", make<OSNumber>(501)}};
+    opd_host::consoleUsers = sessions({make<OSString>("caoda"), noUid, numberName});
+    assert(!sessionRecordPath(501, path));
+    opd_host::consoleUsers = sessions({noName});
+    assert(!sessionRecordPath(501, path));
+    opd_host::consoleUsers = sessions({noUid, session(501, "caoda")});
+    assert(sessionRecordPath(501, path) && path == recordPath("caoda"));
+    // Names that are not a record's file name; the longest one fills the path.
+    const std::string longest(kMaxRecordName, 'a');
+    for (const std::string &name : {std::string(), std::string(".hidden"), std::string("../caoda"), std::string("a/b"),
+                                   std::string("ca oda"), longest + "a"}) {
+        opd_host::consoleUsers = sessions({session(501, name)});
+        assert(!sessionRecordPath(501, path));
+    }
+    opd_host::consoleUsers = sessions({session(501, longest)});
+    assert(sessionRecordPath(501, path) && path == recordPath(longest) && std::strlen(path) + 1 == sizeof(path));
+
+    // The record that the session names belongs to another uid.
+    opd_host::consoleUsers = sessions({session(501, "other")});
+    opd_host::opened.clear();
+    assert(check(501, "right") == kShadowMissing && opd_host::opened == std::vector<std::string>{recordPath("other")});
+    // Files that are not root's own regular files of at most kMaxRecordBytes, and no file.
+    opd_host::consoleUsers = sessions({session(501, "caoda")});
+    opd_host::File &caoda = opd_host::files[recordPath("caoda")];
+    const opd_host::File saved = caoda;
+    const auto missingWith = [&](const std::function<void(opd_host::File &)> &change) {
+        change(caoda);
+        const bool missing = check(501, "right") == kShadowMissing;
+        caoda = saved;
+        return missing;
+    };
+    assert(missingWith([](opd_host::File &f) { f.owner = 501; }) && missingWith([](opd_host::File &f) { f.mode = 0620; }));
+    assert(missingWith([](opd_host::File &f) { f.mode = 0602; }) && missingWith([](opd_host::File &f) { f.regular = false; }));
+    assert(missingWith([](opd_host::File &f) { f.bytes.resize(kMaxRecordBytes + 1); }));
+    assert(missingWith([](opd_host::File &f) { f.bytes.clear(); }));
+    assert(!missingWith([](opd_host::File &f) { f.mode = 0644; }) && check(501, "right") == kShadowMatch);
+    opd_host::consoleUsers = sessions({session(501, "nobody")});
+    assert(check(501, "right") == kShadowMissing);
+    opd_host::consoleUsers = nullptr;
+    assert(opd_host::openVnodes == 0 && opd_host::liveObjects == 0);
+}
+
 int main() {
+    installRecords();
+    testSessionRecord();
     testTable();
     testKinds();
     testHandles();
@@ -544,6 +704,6 @@ int main() {
     testBootArgument();
     testDaemonProtocol();
     testCalls();
-    std::puts("PASS: keystore_lock_host_test (delays, callers, checks against the record and by opd-unlockd, messages, "
-              "timer, old and missing opd-unlockd, switch, default 2, counts)");
+    std::puts("PASS: keystore_lock_host_test (session records, delays, callers, checks against the record and by "
+              "opd-unlockd, disabled accounts, messages, timer, old and missing opd-unlockd, switch, default 2, counts)");
 }

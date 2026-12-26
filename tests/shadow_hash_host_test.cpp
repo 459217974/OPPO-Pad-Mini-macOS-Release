@@ -96,20 +96,20 @@ static const char kRecordHex[] =
     "353031000800150024003f004c00510056005a005c01ca01ce021b024f025d025f0286028802950297029d029f0000000000000201000000"
     "0000000015000000000000000000000000000002a3";
 
-// The disabled account fvtest: uid 503, "authentication_authority": [";DisabledUser;", ";ShadowHash;HASHLIST:<...>"],
-// a real hash of "fvtest-password" with salt[i] = 11 * i + 5 and 1000 iterations.
+// A disabled account: uid 503, name "retired", "authentication_authority": [";DisabledUser;",
+// ";ShadowHash;HASHLIST:<...>"], a real hash of "retired-password" with salt[i] = 11 * i + 5 and 1000 iterations.
 static const char kDisabledHex[] =
     "62706c6973743030d40102030405070a0c5e536861646f7748617368446174615f101861757468656e7469636174696f6e5f617574686f72"
     "697479546e616d6553756964a1064f11016a62706c6973743030d20102030a5f101453414c5445442d5348413531322d50424b4446325f10"
     "1e5352502d524643353035342d343039362d5348413531322d50424b444632d304050607080957656e74726f70795a697465726174696f6e"
-    "735473616c744f1080de8deefa2363db89a4b78ac3585ca7dcd22c5d887240144091396048b124f34d4974441afffff54600b4350d700067"
-    "139d80d3f1092f4f105ce9da5ad81b2abeb00b67aa44ff54ae4a243dc634e342437a27da6f49c9de53f111635ce8df9a022722e49188a6cb"
-    "b73f5a8ade4eae7e8dec46bb1de81addece6c3e62991e9e0021103e84f102005101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d"
+    "735473616c744f1080a31303c810c0163bd264efb78525e4fa765a4be98016e5a541e4bb235f3d4aadf96ca17cb764b36f18fcf5240dd6be"
+    "f552cc9e34fbee2a60173e5af27b9050f2a1ee957a478378315b0af00c29374bc5181960e432eb36ee8ea4eb0484449f52d1e348a9bfe0ef"
+    "0df8aa57b435f0d8132d276b6cc18cb695424dd3c63d34617b1103e84f102005101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d"
     "18232e39444f5ad305060b08090c5876657269666965724f10100102030405060708090a0b0c0d0e0f100008000d00240045004c0054005f"
     "006400e700ea010d0114011d0000000000000201000000000000000d00000000000000000000000000000130a208095e3b44697361626c65"
     "64557365723b5f104a3b536861646f77486173683b484153484c4953543a3c53414c5445442d5348413531322d50424b4446322c5352502d"
-    "524643353035342d343039362d5348413531322d50424b4446323ea10b56667674657374a10d53353033000800110020003b004000440046"
-    "01b401b701c602130215021c021e0000000000000201000000000000000e00000000000000000000000000000222";
+    "524643353035342d343039362d5348413531322d50424b4446323ea10b5772657469726564a10d53353033000800110020003b0040004400"
+    "4601b401b701c602130215021d021f0000000000000201000000000000000e00000000000000000000000000000223";
 
 // uid 501, [";ShadowHash;"], a zero hash with 1000000 (kLimitHex) and 1000001 (kSlowHex) iterations.
 static const char kLimitHex[] =
@@ -132,7 +132,7 @@ static const char kSlowHex[] =
     "01000000000000000a0000000000000000000000000000016d";
 
 static const std::string kRight = "right\xe5\xaf\x86\xe7\xa0\x81";
-static const std::string kFvtest = "fvtest-password";
+static const std::string kRetired = "retired-password";
 
 // `record` with the first `from` replaced by `to` of the same length.
 static std::vector<uint8_t> edited(const std::vector<uint8_t> &record, const std::string &from, const std::string &to) {
@@ -191,18 +191,20 @@ static void testRecord() {
            kRecordWithHash);  // only the whole tag disables
 }
 
-// The disabled account fvtest, whose record and hash are still there: its password opens neither its own account nor
-// caoda's, whose check never reads fvtest's record.
+// A disabled account whose record and hash are still there: its password opens neither its own account nor caoda's,
+// whose check never reads its record. The fvtest account on the tablet is not of this kind: uid 502 with the shell
+// /usr/bin/false and no authentication_authority, so its record has no hash the kernel checks (kRecordWithoutHash) and
+// its passwords go to opd-unlockd.
 static void testDisabled() {
-    const std::vector<uint8_t> caoda = hex(kRecordHex), fvtest = hex(kDisabledHex);
-    const auto password = bytes(kFvtest);
+    const std::vector<uint8_t> caoda = hex(kRecordHex), retired = hex(kDisabledHex);
+    const auto password = bytes(kRetired);
     ShadowHash hash{};
-    assert(readRecord(fvtest.data(), fvtest.size(), 503, hash) == kRecordDisabled);
-    assert(readRecord(fvtest.data(), fvtest.size(), 501, hash) == kOtherRecord);
+    assert(readRecord(retired.data(), retired.size(), 503, hash) == kRecordDisabled);
+    assert(readRecord(retired.data(), retired.size(), 501, hash) == kOtherRecord);
     assert(readRecord(caoda.data(), caoda.size(), 501, hash) == kRecordWithHash);
     assert(!shadowMatches(password.data(), password.size(), hash));
     // The hash is real: only ";DisabledUser;" keeps its password out.
-    const std::vector<uint8_t> enabled = edited(fvtest, ";DisabledUser;", ";EnabledUser_;");
+    const std::vector<uint8_t> enabled = edited(retired, ";DisabledUser;", ";EnabledUser_;");
     assert(readRecord(enabled.data(), enabled.size(), 503, hash) == kRecordWithHash && hash.iterations == 1000);
     assert(shadowMatches(password.data(), password.size(), hash));
     const auto right = bytes(kRight);

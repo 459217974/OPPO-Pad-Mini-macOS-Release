@@ -50,7 +50,8 @@
 - 只核对要解锁的那个会话的账户。账户由钥匙包句柄决定：`loginwindow` 经 `MKBUnlockDevice` 调用，`MobileKeyBag` 在选项里带用户 ID 时传 -uid，否则传 -3（本机 macOS 27.3 的 `MKBUnlockDeviceForACMRef` 反汇编）；-3 指调用者自己的会话，`loginwindow` 以登录用户的身份运行，所以就是这个用户。非 root 调用者只能指定自己的 uid。
 - 账户的短名取自 IORegistry 根上 `IOConsoleUsers` 里这个 uid 的会话（`kCGSSessionUserNameKey`，只有 root 和带 IOResources 设置权限的系统进程能写，由登录流程写入），内核只读 `/private/var/db/dslocal/nodes/Default/users/<短名>.plist` 这一份，记录里的 `uid` 必须等于这个 uid。别的账户的记录不读，密码也不拿去和别的账户比。
 - `authentication_authority` 含 `;DisabledUser;` 的账户（已停用）一律按密码错误处理：返回值和密码错相同，计入失败次数，不计算哈希。不含 `;ShadowHash;` 的记录不由内核核对（OpenDirectory 也不按 `ShadowHashData` 核对它）。
-- 不看 pwpolicy 的锁定和过期（`accountPolicyData`、`passwordpolicy`）。真 Mac 上 9 号解锁由 SEP 按用户的密钥包核对，同样不看 OpenDirectory 的策略；这里由内核自己的失败计数和等待时间限制猜测，见「安全边界」。
+- 不看 pwpolicy 的锁定、过期和停用（`accountPolicyData`、`passwordpolicy`）。真 Mac 上 9 号解锁由 SEP 按用户的密钥包核对，同样不看 OpenDirectory 的策略；这里由内核自己的失败计数和等待时间限制猜测，见「安全边界」。
+  - 用 pwpolicy 停用的账户（`pwpolicy -disableuser`，记在 `accountPolicyData` 的 `isDisabled`，未上机验证）不算已停用，内核照样按 `ShadowHashData` 核对它的密码。影响：这个账户如果还有图形会话，正确的密码经 9 号接口送来（例如 `securityd` 转来的钥匙串密码）时，内核把这个会话改成未锁定，7、17、35 号接口随之报告未锁定。锁屏本身不受影响：`loginwindow` 只在 OpenDirectory 核对通过后才调 9 号接口，OpenDirectory 拒绝停用的账户。
 - 只读属于 root、别人不能写的普通文件，最多 1 MiB。一次只核对一个密码，在调用者的线程上算，主机测试里约 0.15 秒（10 万轮）。轮数超过 100 万的记录按不可用处理，所以一份坏记录最多让调用者等主机上约 1.5 秒；OpenDirectory 按 CommonCrypto 约 100 毫秒定轮数，正常记录是几万轮。
 - 这个 uid 没有图形会话、有不止一个会话、短名不是合法的文件名、记录读不出或没有可用的哈希时，才把密码交给 `opd-unlockd` 用 OpenDirectory 核对。`opd-unlockd` 没有运行时立即返回失败；在运行却没有答复时（例如 OpenDirectory 卡住），一次解锁最多等 2 秒取走、8 秒答复，前面还有保存设置的请求时另外最多等 8 秒，超时一次后后面的请求立即失败，直到 `opd-unlockd` 重新来取请求。这些情况下正确的密码仍能打开桌面，只是内核里还是已锁定，下一次显示器关闭后会再要一次密码。
 - PIN 界面需要 `opd-unlockd`。它没有运行时，点「使用系统密码」输入登录密码。
