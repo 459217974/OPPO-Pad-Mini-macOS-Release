@@ -60,3 +60,4 @@
 0067-opd2515-ufs-parallel-commands.patch
 0068-opd2515-ufs-spin-without-lock.patch
 0070-opd2515-usbcon-poll-grid.patch
+0071-opd2515-usbcon-ecm-queue.patch

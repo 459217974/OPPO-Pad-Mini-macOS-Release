@@ -1163,8 +1163,10 @@ static inline uint32_t evaluateOtgVbus(const OtgVbusInput &in) {
 }
 
 // ---- The network card on the cable (en1): how long its receive thread sleeps between two looks into the ring ----
-// The console thread puts at most one frame into the ring in a round and sleeps at least 1 ms after it (sm8845_usbcon.c);
-// the ring has 32 places, so 16 ms fill half of it at the worst.
+// The console thread sleeps at least 1 ms after a round with traffic (sm8845_usbcon.c); the receive ring has 128 places.
+// With kern.opd2515.usbnet_depth=1 it puts at most one frame into the ring in a round, so 16 ms bring 16 frames at the
+// worst. With a deeper queue it puts up to that many frames in a round, but only into free places: a full ring makes the
+// host wait (NAK), it loses no frame.
 enum : uint32_t {
     kNetTakenMs       = 1u,     // frames came: look again at once
     kNetBusyMs        = 4u,
