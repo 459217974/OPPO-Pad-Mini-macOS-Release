@@ -397,7 +397,8 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
 ### 8.1 先了解
 
 - **Stable 不可用**：`unixnu` 分区只能放一份系统盘，内核只接受与它配套的那一份。写入 27.3.1 系统盘后，Stable 里的旧内核不能启动。8.3 生成的配置把 `fallback` 也设为 `macos-next`，收尾之前 Boot Guard 不会切换启动项，也不会限时重启；Next 启动不了时，回到原厂 Android 按 8.5 节回退。
-- **首次启动时限**：平时 120 秒内没有进入桌面，内核会强制重启。首次启动可能要迁移数据，所以把时限放宽到 600 秒（上限）。实际需要多久没有测量过。
+- **首次启动不限时**：`fallback` 就是 `macos-next` 时，引导程序不给这次启动加「未确认」标记，内核也就不会因为超时强制重启。如果标记没能清掉，内核仍会计时，所以把平时的 120 秒放宽到 600 秒（上限）。首次启动可能要迁移数据，实际需要多久没有测量过。
+- **直接按电源键会进入上次选过的系统**，不一定是 Android。每次要进 Android，都在关机后按住音量上键再按电源键，选 `Normal Boot`；选过以后，中途重启也会回到 Android。
 - **严禁使用 `--init-data`**，它会清空数据。也不要替换启动分区里的 `scratch-data.img`，数据区与它绑定，换掉后数据卷不能挂载。
 - 所有写入都在原厂 Android（Root ADB）下进行。`scripts/android_partition.py` 不带 `--write` 时只读取和比较；写入要用 `--confirm-partition` 和 `--confirm-bytes` 写明目标分区和容量。
 - 电脑的磁盘要放得下已使用的数据，平板 Android 的 `/data` 要有 256 MiB 临时空间。电脑上要有 `adb`、`mtools` 和 `zstd`（`brew install mtools zstd`）；没有 `zstd` 时备份不压缩。
@@ -413,7 +414,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
    OPD_OS_BUILD=26C91 python3 scripts/build_shngroot.py --verify ./shngroot-opd2515-26C91.img
    ```
    每条命令都要写明 `OPD_OS_BUILD`：终端里执行过 `export OPD_OS_BUILD=26C91` 时，不写就会按 27.3.1 生成和校验。
-2. 在平板的 macOS 里把个人文件另外复制一份到电脑。装了 `OPDUnlock` 锁屏插件的，运行安装包里的 `sudo bash restore_authdb.sh` 恢复系统登录窗口。然后从苹果菜单正常关机，再启动到原厂 Android。备份完成前不要再启动 macOS。
+2. 在平板的 macOS 里把个人文件另外复制一份到电脑。装了 `OPDUnlock` 锁屏插件的，运行安装包里的 `sudo bash restore_authdb.sh` 恢复系统登录窗口。然后从苹果菜单正常关机，再按住音量上键按电源键，选 `Normal Boot` 进入原厂 Android。备份完成前不要再启动 macOS。
 3. 备份启动分区，并取出当前的 `unixnu.toml`：
    ```bash
    mkdir -p esp-backup
@@ -439,7 +440,9 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
      --os-change first-boot --os-label "27.3.1 (26C91)" \
      --existing-toml esp-backup/unixnu.toml.orig --out esp-stage/next
    ```
-   脚本把 `default` 和 `fallback` 改成 `macos-next`，加上 `boot-guard-timeout=600`，保留平板现有的启动参数，并列出与新镜像的每一处差异。逐项看一遍：不要的用 `--drop-arg <名称>` 去掉，要改用新镜像的值就加 `--image-arg <名称>`。例如 `ca-free-wakeup=1` 会让非 120 Hz 的刷新率掉帧，新镜像里没有它，可以加 `--drop-arg ca-free-wakeup`。参数总长超过 1000 字符时脚本会停止，并列出同样的差异；`first-boot` 自己要占 23 个字符。先去掉 `disable-watchdogd`：内核、`DarwinBoot.efi`、26C91 的共享缓存和 `watchdogd` 里都没有这个名字。`reclaim-bs` 和 `outside-splash-tail` 由 `DarwinBoot.efi` 读取，不能去掉。
+   脚本把 `default` 和 `fallback` 改成 `macos-next`，加上 `boot-guard-timeout=600`，保留平板现有的启动参数，并列出与新镜像的每一处差异。逐项看一遍：不要的用 `--drop-arg <名称>` 去掉，要改用新镜像的值就加 `--image-arg <名称>`。例如 `ca-free-wakeup=1` 会让非 120 Hz 的刷新率掉帧，新镜像里没有它，可以加 `--drop-arg ca-free-wakeup`。参数总长超过 1000 字符时脚本会停止，并列出同样的差异；`first-boot` 自己要占 23 个字符。先去掉 `disable-watchdogd`：内核、`DarwinBoot.efi` 和 26C91 的系统文件里都没有这个名字。`reclaim-bs` 和 `outside-splash-tail` 由 `DarwinBoot.efi` 读取，不能去掉。
+
+   平板用 NativeMetal 显卡驱动（参数里有 `agx-nmone=0 agx-nmv2=…`）而新镜像里没有 `NMAdrenoMetal.bundle` 时，脚本也会停止：保留这两个参数会让窗口服务找不到显卡，进不了桌面。加 `--drop-arg agx-nmone --drop-arg agx-nmv2`，首次启动改用镜像自带的 AdrenoMetal；这也省出约 23 个字符，不一定还要去掉别的参数。
 2. 把 Next 的 5 个文件和 `unixnu.toml` 写入启动分区。Stable 的文件和 `scratch-data.img` 不动：
    ```bash
    cat > esp-stage/install-next.sh <<'EOF'
@@ -476,7 +479,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
 
 ### 8.4 启动和收尾
 
-1. 开机按住音量上键，进入 macOS 菜单，选标题里有 `27.3.1 (26C91) (Next)` 的一项。首次启动最长等 10 分钟，不要手动重启。
+1. 关机后按住音量上键再按电源键，在第一个菜单选 `macOS 27.3`（这一层的名称不随版本改变）。第二个菜单会在 3 秒后自动启动标题里有 `27.3.1 (26C91) (Next)` 的一项，不要选 Stable。首次启动最长等 10 分钟，不要手动重启；超过后长按电源键 10 秒断电，按 8.5 节回退。
 2. 检查 `sw_vers` 显示 `27.3.1`、`26C91`，再检查原有文件、登录、触摸、显示、Wi-Fi、蓝牙、声音、睡眠唤醒、隔空投送、自动亮度、视频播放和控制中心的辅助功能授权。不要用「系统更新」更新内核，它只支持 `26C5035r`。
 3. 使用几天没有问题后，把 27.3.1 内核也放进 Stable，自动退回才重新有用。回到原厂 Android，取出当前的 `unixnu.toml` 并生成文件：
    ```bash
@@ -492,7 +495,7 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
 
 启动分区、系统盘和数据区要一起恢复，中间不要启动 macOS。只恢复系统盘时，Next 仍是 27.3.1 内核，不能启动；不恢复数据区时，旧系统会挂载可能已被新系统改动的数据卷。**升级后新建和修改的文件会丢失**，能进桌面就先复制出来。
 
-1. 回到原厂 Android。macOS 不能启动时，开机按住音量上键，选 `Normal Boot`。
+1. 回到原厂 Android。macOS 不能启动时，长按电源键 10 秒断电，再按住音量上键按电源键，选 `Normal Boot`。
 2. 恢复启动分区：
    ```bash
    python3 scripts/android_partition.py image-write esp-backup/before-os-change.img --partition unixnu_esp \
@@ -512,4 +515,4 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
    还原先清空数据区头，最后才写回。中断后重新运行同一条命令；在看到「还原完成」之前不要启动 macOS，更不要用 `--init-data`。
 
    脚本提示平板的数据区头已损坏、不是 `SHNGDATA`，或属于另一个种子时，默认不写入。确定要用备份覆盖它，就在两条命令后面都加上 `--replace-other-data`。启动分区里的 `scratch-data.img` 也必须是备份时的那一份，第 2 步恢复的就是它。
-5. 三条命令都成功后，启动 Stable。
+5. 三条命令都成功后，启动升级前使用的那一项，即 `esp-backup/unixnu.toml.orig` 里 `default` 指定的项，让菜单自动启动它即可。Stable 可能是更旧的内核：没有 `no-effaceable-storage` 的内核读不了账户凭据，见 [ACCOUNT_CREDENTIALS.md](ACCOUNT_CREDENTIALS.md)。

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import struct
 import sys
 import tempfile
 import tomllib
@@ -23,6 +24,19 @@ TABLET = "cpus=8 -v vsync=60 mine=1"
 OLD = TEMPLATE.replace('args = "@KERNEL_ARGS@"', f'args = "{TABLET}"')
 
 
+def addon(*names: str) -> bytes:
+    """The format UniXNU's scripts/make-gpu-addon.py writes; the content of the files is not read here."""
+    out = b""
+    for number, name in enumerate(names):
+        raw, body = name.encode() + b"\0", b"z" * (number * 3 + 1)
+        out += struct.pack("<IIQQ", len(raw), 0o755, 1, len(body)) + raw + bytes(-len(raw) % 8) + body + bytes(-len(body) % 8)
+    return b"NGPUADD2" + struct.pack("<IIQ", len(names), 0, 24 + len(out)) + out
+
+
+ADRENO = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist"
+NATIVE = "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
+
+
 class OsChangeTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -30,13 +44,14 @@ class OsChangeTests(unittest.TestCase):
         self.tmp = Path(tmp.name)
         (self.tmp / "boot.img").write_bytes(b"x")
         self.out = self.tmp / "out"
+        self.addon = addon(ADRENO)
 
     def run_tool(self, toml: str, *args: str, image: str = IMAGE) -> tuple[int, str]:
         (self.tmp / "old.toml").write_text(toml)
 
         def unpack(_ramdisk: Path, folder: Path) -> str:
             for name in peu.PAYLOAD_FILES:
-                (folder / name).write_bytes(name.encode())
+                (folder / name).write_bytes(self.addon if name.endswith(".gpuaddon") else name.encode())
             return f'[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "{image}"\n'
 
         argv = ["prepare", str(self.tmp / "boot.img"), "--existing-toml", str(self.tmp / "old.toml"), "--out", str(self.out), *args]
@@ -104,6 +119,26 @@ class OsChangeTests(unittest.TestCase):
         self.assertIn("1001 bytes", text)
         self.assertIn("new=1 (only in the image)", text)
         self.assertFalse((self.out / "unixnu.toml").exists())
+
+    def test_gpu_driver_that_the_image_lacks(self) -> None:
+        self.assertEqual(self.first()[0], 0)
+        native = OLD.replace("mine=1", "agx-nmone=0 agx-nmv2=/")
+        for step in (self.first, lambda toml: self.run_tool(toml, "--slot", "stable", "--promote-stable", "--os-change", "finish",
+                                                            "--os-label", "x")):
+            status, text = step(native)
+            self.assertEqual(status, 1)
+            self.assertIn("--drop-arg agx-nmone --drop-arg agx-nmv2", text)
+            self.assertFalse((self.out / "unixnu.toml").exists())
+        self.assertEqual(self.first(native, "--drop-arg", "agx-nmone", "--drop-arg", "agx-nmv2")[0], 0)
+        self.assertNotIn("agx-nm", self.entries()[2]["args"])
+        # Without agx-nmone=0 the kernel does not read the list.
+        for unused in ("agx-nmv2=/", "agx-nmone=1 agx-nmv2=/", "agx-nmone=0", "agx-nmone=0 agx-nmv2="):
+            self.assertEqual(self.first(OLD.replace("mine=1", unused))[0], 0, unused)
+        self.addon = b"something else"
+        self.assertEqual(self.first(native)[0], 1)
+        self.addon = addon(ADRENO, NATIVE)
+        self.assertEqual(self.first(native)[0], 0)
+        self.assertIn("agx-nmone=0 agx-nmv2=/", self.entries()[2]["args"])
 
     def test_finish(self) -> None:
         self.first()

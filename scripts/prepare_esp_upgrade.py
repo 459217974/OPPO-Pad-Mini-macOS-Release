@@ -421,6 +421,36 @@ def check_args(args: str) -> None:
         raise ValueError("the boot arguments contain a quote, a backslash or a character outside ASCII")
 
 
+def addon_files(path: Path) -> list[str]:
+    """Names of the files in a GPU addon (NGPUADD2, UniXNU scripts/make-gpu-addon.py)."""
+    data = path.read_bytes()
+    try:
+        if data[:8] != b"NGPUADD2":
+            raise ValueError
+        at, names = 24, []
+        for _ in range(struct.unpack_from("<I", data, 8)[0]):
+            length, _mode, _size, packed = struct.unpack_from("<IIQQ", data, at)
+            names.append(data[at + 24:at + 24 + length - 1].decode())
+            at += 24 + align_up(length, 8) + align_up(packed, 8)
+        if at > len(data):
+            raise ValueError
+    except (ValueError, struct.error):
+        raise ValueError(f"{path.name} is not a GPU addon") from None
+    return names
+
+
+def check_gpu_plugin(args: str, addon: Path) -> None:
+    """agx-nmone=0 with agx-nmv2=<names> sends programs to NMAdrenoMetal (Opd2515AgxAccelerator.cpp agx_nm_by_list), and
+    without that bundle they have no Metal device; for WindowServer that means no desktop."""
+    values = [token.partition("=")[::2] for token in args.split()]
+    by_list = any(key == "agx-nmone" and re.fullmatch(r"0[xX]?0*", value) for key, value in values)
+    if by_list and any(key == "agx-nmv2" and value for key, value in values) \
+            and not any(name.startswith("GPUBundles/NMAdrenoMetal.bundle/") for name in addon_files(addon)):
+        raise ValueError("agx-nmone=0 and agx-nmv2 select the NativeMetal GPU driver, which this image does not contain: the "
+                         "desktop would not start. Use an image with NMAdrenoMetal.bundle, or go back to the image's driver "
+                         "with --drop-arg agx-nmone --drop-arg agx-nmv2")
+
+
 def set_toml_string(text: str, table: str, key: str, value: str, entry_id: str | None = None) -> str:
     """Sets `key = "value"` in `[table]`, or in the `[[entry]]` whose id is entry_id. The key must be there already."""
     lines = text.splitlines(keepends=True)
@@ -440,7 +470,7 @@ def set_toml_string(text: str, table: str, key: str, value: str, entry_id: str |
     raise ValueError(f"unixnu.toml has no `{key} = \"...\"` in {entry_id or header}")
 
 
-def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> tuple[str, list[str]]:
+def change_os(existing_text: str, image_args: str, args: argparse.Namespace, addon: Path) -> tuple[str, list[str]]:
     """unixnu.toml for a kernel of another macOS version, and what changed. Only one system disk fits on the tablet, so the
     other slot's kernel does not start with it: the first start selects Next, `finish` puts the same kernel in both."""
     import tomllib
@@ -461,6 +491,7 @@ def change_os(existing_text: str, image_args: str, args: argparse.Namespace) -> 
     merged, notes = merge_args(entries[source]["args"], image_args, drop, args.image_arg, FIRST_BOOT_ARG if first else None)
     compared = [f"boot arguments of {source}, compared with the image's:", *(f"  {note}" for note in notes or ["(identical)"])]
     try:
+        check_gpu_plugin(merged, addon)
         check_args(merged)
     except ValueError as exc:
         raise ValueError("\n".join([str(exc), *compared])) from None
@@ -621,7 +652,7 @@ def main() -> int:
         entry_id = f"macos-{args.slot}"
         if args.os_change:
             try:
-                patched_text, report = change_os(existing_text, new_args, args)
+                patched_text, report = change_os(existing_text, new_args, args, payloads_out / f"kernel-{args.slot}.macho.gpuaddon")
             except ValueError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 1
