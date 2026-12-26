@@ -110,8 +110,9 @@ static void testStreamOwnersAndVolumeCurve() {
     CHECK(iceaud::gainQ24(iceaud::kVolRawMax, false) == iceaud::kUnityQ24);
 }
 
-// IO start after an idle backlog: the ring holds a full backlog, the last capture read landed just before the flush, the next
-// one lands a period late, and IO pops one period every period from then on. Returns the periods IO found short.
+// IO start after an idle backlog: the ring holds a full backlog, the last capture read landed just before the flush, and IO
+// pops one period every period from then on. Each later read lands one period after a whole block has been popped, after
+// that period's pop. Returns the periods IO found short.
 static uint32_t shortPeriodsAfterStart(uint32_t blockSamples, uint32_t keep) {
     constexpr uint32_t kPeriod = 240u;   // Opd2515AudioDevice kPeriodFrames
     static int16_t block[3840];
@@ -123,8 +124,8 @@ static uint32_t shortPeriodsAfterStart(uint32_t blockSamples, uint32_t keep) {
     uint32_t shortPeriods = 0;
     int16_t out[kPeriod];
     for (uint32_t t = 1; t <= 4u * periodsPerBlock; ++t) {
-        if (t > 1u && (t - 1u) % periodsPerBlock == 0u) ring.push(block, blockSamples);   // reads land one period late
         if (ring.pop(out, kPeriod) != kPeriod) ++shortPeriods;
+        if (t > 1u && (t - 1u) % periodsPerBlock == 0u) ring.push(block, blockSamples);
     }
     return shortPeriods;
 }
@@ -135,6 +136,9 @@ static void testMicStartKeepCoversOneCaptureRead() {
     CHECK(iceaud::micStartKeep(7680u / 2u / 1u, 240u) == 4080u);
     CHECK(shortPeriodsAfterStart(1920u, iceaud::micStartKeep(1920u, 240u)) == 0u);
     CHECK(shortPeriodsAfterStart(3840u, iceaud::micStartKeep(3840u, 240u)) == 0u);
+    // A whole block without the extra period runs dry for the period the next read is late
+    CHECK(shortPeriodsAfterStart(1920u, 1920u) > 0u);
+    CHECK(shortPeriodsAfterStart(3840u, 3840u) > 0u);
     // One period alone runs dry before the first read after the start lands
     CHECK(shortPeriodsAfterStart(1920u, 240u) > 0u);
     CHECK(shortPeriodsAfterStart(3840u, 240u) > 0u);

@@ -2270,8 +2270,8 @@ void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
-    // DPBRequirements, AttachDPB or SetDPB mark VCPRealtimeEncoder's inner session (EnableLowLatencyRateControl): only it
-    // reads a DecodedPictureBuffer attachment.
+    // DPBRequirements, AttachDPB or SetDPB mark VCPRealtimeEncoder's inner session: only it reads a DecodedPictureBuffer
+    // attachment.
     const bool dpbSession = f.attachDpb || s->encDpbEnabled;
     uint32_t dpbEntries = 0;
     if (data && dpbSession) {
