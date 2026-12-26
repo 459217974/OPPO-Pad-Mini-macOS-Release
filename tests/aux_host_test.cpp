@@ -87,6 +87,22 @@ void testChargeLimit() {
     assert(chargeLimitEval(st, true, true, 85u, false) == kChgActionPause);
     st.enabled = false;
     assert(chargeLimitEval(st, true, true, 85u, false) == kChgActionResume);
+    // kern.opd2515.charge_limit_gap: charging starts again so far below the limit; 0 keeps 5.
+    ChargeLimitState g = {};
+    chargeLimitInit(g, true, 80u);
+    g.gapPct = 20u;
+    assert(chargeLimitEval(g, true, true, 80u, false) == kChgActionPause);
+    assert(chargeLimitEval(g, true, true, 75u, false) == kChgActionNone);
+    assert(chargeLimitEval(g, true, true, 61u, false) == kChgActionNone);
+    assert(chargeLimitEval(g, true, true, 60u, false) == kChgActionResume);
+    g.gapPct = 2u;
+    assert(chargeLimitEval(g, true, true, 80u, false) == kChgActionPause && chargeLimitEval(g, true, true, 79u, false) == kChgActionNone);
+    assert(chargeLimitEval(g, true, true, 78u, false) == kChgActionResume);
+    g.gapPct = 0u;
+    assert(chargeLimitEval(g, true, true, 80u, false) == kChgActionPause && chargeLimitEval(g, true, true, 76u, false) == kChgActionNone);
+    assert(chargeLimitEval(g, true, true, 75u, false) == kChgActionResume);
+    assert(chargeLimitGapValid(0) && chargeLimitGapValid(2) && chargeLimitGapValid(30));
+    assert(!chargeLimitGapValid(1) && !chargeLimitGapValid(31) && !chargeLimitGapValid(-1));
     assert(st.pauseCount == 3u && st.resumeCount == 3u);
 }
 

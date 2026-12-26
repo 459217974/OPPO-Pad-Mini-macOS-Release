@@ -1508,6 +1508,16 @@ public:
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    // The battery thread reads the byte at its next evaluation.
+    void requestChargeGap(uint32_t pct) {
+        __atomic_store_n(&chgLimit.gapPct, static_cast<uint8_t>(pct), __ATOMIC_RELEASE);
+        if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
+    }
+    uint32_t chargeGap() const {
+        const uint8_t g = __atomic_load_n(&chgLimit.gapPct, __ATOMIC_ACQUIRE);
+        return g != 0u ? g : opd2515_aux::kChgLimitHystPct;
+    }
+
     void getChargeLimitState(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused) const {
         const uint32_t pending = __atomic_load_n(&chgLimitSetReq, __ATOMIC_ACQUIRE);
         if (pending) {
@@ -1526,7 +1536,7 @@ public:
         getTelemetry(&t);
         sm8845_usbcon_printf(
             "\r\n[bat] limit: en=%u cap=%u%% hyst=%u%% paused=%u pauses=%u resumes=%u | soc=%u%% usb=%u bat_ma=%d\r\n",
-            chgLimit.enabled ? 1u : 0u, chgLimit.limitPct, opd2515_aux::kChgLimitHystPct,
+            chgLimit.enabled ? 1u : 0u, chgLimit.limitPct, chargeGap(),
             __atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE),
             chgLimit.pauseCount, chgLimit.resumeCount,
             t.socPct, t.usbOnline, t.ibatMa);
@@ -1823,6 +1833,14 @@ extern "C" void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct) 
         return;
     }
     gBattery->requestChargeLimit(enable != 0, limitPct);
+}
+
+extern "C" void opd2515_battery_set_charge_gap(uint32_t pct) {
+    if (gBattery) gBattery->requestChargeGap(pct);
+}
+
+extern "C" uint32_t opd2515_battery_get_charge_gap(void) {
+    return gBattery ? gBattery->chargeGap() : opd2515_aux::kChgLimitHystPct;
 }
 
 extern "C" void opd2515_battery_dump_charge_limit(void) {

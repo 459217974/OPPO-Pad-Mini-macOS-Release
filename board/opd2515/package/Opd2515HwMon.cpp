@@ -25,6 +25,7 @@ extern "C" {
 #include <sys/systm.h>
 }
 
+#include "Opd2515AuxProto.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Flash.h"
@@ -129,6 +130,8 @@ extern volatile uint32_t opd2515_touch_rotation;
 void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
 void     opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
+uint32_t opd2515_battery_get_charge_gap(void);
+void     opd2515_battery_set_charge_gap(uint32_t pct);
 
 int      opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
                                        uint8_t *outAlsOn, int32_t *outAlsLux,
@@ -238,6 +241,7 @@ static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
 static struct sysctl_oid       gOidChargeLimit = {};
+static struct sysctl_oid       gOidChargeGap = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidMacDisplay = {};
@@ -882,6 +886,16 @@ static int sysctlChargeLimit(struct sysctl_oid *, void *, int, struct sysctl_req
         uint8_t en = 0u, newPct = OPD_CHG_LIMIT_DEFAULT_PCT;
         if (!opd_charge_limit_validate(val, &en, &newPct)) return EINVAL;
         opd2515_battery_set_charge_limit(en ? 1 : 0, newPct);
+    }
+    return err;
+}
+
+static int sysctlChargeGap(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_battery_get_charge_gap());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (!opd2515_aux::chargeLimitGapValid(val)) return EINVAL;
+        opd2515_battery_set_charge_gap(static_cast<uint32_t>(val));
     }
     return err;
 }
@@ -1620,6 +1634,7 @@ static void registerSysctls() {
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
+    regChild(&gOidChargeGap,   "charge_limit_gap", kRwInt, sysctlChargeGap,  "I", "A limited charge starts again so many percent below the limit (0 = 5, 2..30)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep");
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");

@@ -121,10 +121,16 @@ constexpr uint32_t kSoccpPropOutputSuspend = 70u; // 0x46: val=0 pause charge, v
 constexpr uint32_t kChgLimitMinPct         = 60u;
 constexpr uint32_t kChgLimitMaxPct         = 100u;
 constexpr uint32_t kChgLimitHystPct        = 5u;
+constexpr uint32_t kChgLimitGapMinPct      = 2u;  // kern.opd2515.charge_limit_gap: 0 = kChgLimitHystPct, else this..kChgLimitGapMaxPct
+constexpr uint32_t kChgLimitGapMaxPct      = 30u;
+static inline bool chargeLimitGapValid(int32_t v) {
+    return v == 0 || (v >= static_cast<int32_t>(kChgLimitGapMinPct) && v <= static_cast<int32_t>(kChgLimitGapMaxPct));
+}
 
 struct ChargeLimitState {
     bool     enabled;
     uint8_t  limitPct;      // e.g. 80
+    uint8_t  gapPct;        // charging starts again so far below the limit; 0 = kChgLimitHystPct
     bool     paused;        // true => prop=70 set to 0 (charging paused, USB still powers system)
     uint32_t pauseCount;
     uint32_t resumeCount;
@@ -167,8 +173,8 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         }
         return kChgActionNone;
     }
-    const uint32_t resumeFloor = (st.limitPct > kChgLimitHystPct)
-                               ? (st.limitPct - kChgLimitHystPct) : 50u;
+    const uint32_t gap = st.gapPct != 0u ? st.gapPct : kChgLimitHystPct;
+    const uint32_t resumeFloor = (st.limitPct > gap) ? (st.limitPct - gap) : 50u;
     if (!st.paused && socPct >= st.limitPct) {
         st.paused = true;
         st.pauseCount++;

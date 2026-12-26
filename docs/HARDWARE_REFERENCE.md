@@ -270,6 +270,7 @@ sudo sysctl -w kern.opd2515.vt_keep=0    # 0 关闭；1 播放器的画面缓冲
   - 状态里的 `votes` 是唤醒投票的结果：`done` 自己完成；`stale, sent again` 睡前读到的就是已完成，说明状态是旧的，已直接补投；`repeated` 10 毫秒内没完成，已补投；`not reported, answered directly` 硬件没有给出完成状态（这颗芯片总是这样），醒来后直接再投一次 CX、MX 和 mmcx 并得到应答，与 `done` 同样计入 `proven`；`not sent` 没有停核或没有撤票。
   - 深睡中合盖、开盖和插拔充电器的消息可能唤不醒处理器，最迟在下一段开始前处理：分段时 20 秒，不分段时 5 分钟。电源键和闹钟走单独的唤醒通路。
 - **`sysctl -w kern.opd2515.ddr_auto=0`**：关闭内存自动档。开机第 75 秒驱动会自动打开它；在那之前写过 `0`（或串口 `ddr auto off`）就保持关闭，直到写 `1` 或重启。
+- **`sudo sysctl -w kern.opd2515.charge_limit_gap=N`**：开了充电上限（`kern.opd2515.charge_limit`）时，电量回落到上限以下 N 个百分点才重新充电，N 取 2 到 30。0 是默认的 5。重启后回到默认。
 - **`sudo sysctl -w kern.opd2515.poll_grid=1`**：画面静止、没有输入 1 秒且负载低时，Wi-Fi、蓝牙、USB、按键、手写笔充电、GPU、音频和调频线程都在同一个 16 ms 节拍上醒来，外接屏的插拔检查和外接屏音频线程按 16 拍（亮屏 256 ms、熄屏 480 ms）醒来，处理器才有整段空闲时间。写 `2` 时熄屏后也这样，节拍 30 ms。默认 0。触摸线程不参与；一有输入、动画或负载就恢复各自的周期。芯片到 60 °C 或正在限温时，调频线程仍每 12 ms 检查温度。`sysctl kern.opd2515.poll_grid_enters` 是进入次数。
 
 ### 10. 隔空投送（AWDL）发送开关：串口 `s6 wifi awdl …`
