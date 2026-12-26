@@ -68,15 +68,22 @@ class TestPatchFiles(unittest.TestCase):
 
     @unittest.skipUnless((ADRENOMETAL / ".git").exists() and shutil.which("git"), "work/UniXNU not checked out")
     def test_patches_apply_to_the_local_checkout(self) -> None:
-        # The series is checked as a whole, in order: a later patch may change lines an earlier one added
-        series = [str(p) for p in self.mod.patches()]
-        forward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--check", *series], capture_output=True)
-        backward = subprocess.run(["git", "-C", str(ADRENOMETAL), "apply", "--reverse", "--check", *reversed(series)],
-                                  capture_output=True)
-        self.assertTrue(forward.returncode == 0 or backward.returncode == 0,
-                        "the patch series neither applies nor is applied:\n"
-                        + forward.stderr.decode(errors="replace") + backward.stderr.decode(errors="replace"))
-
+        # The series is taken as a whole, in order: a later patch may change lines an earlier one added.
+        # A patched checkout must be HEAD plus the series; a clean one must take the series in order.
+        if self.mod.changed_paths(ADRENOMETAL):
+            self.mod.check_tree(ADRENOMETAL)
+            return
+        with tempfile.TemporaryDirectory(prefix="adrenometal-series-") as td:
+            tree = Path(td) / "tree"
+            subprocess.run(["git", "-C", str(ADRENOMETAL), "worktree", "add", "--detach", str(tree), "HEAD"],
+                           capture_output=True, check=True)
+            try:
+                for patch in self.mod.patches():
+                    res = subprocess.run(["git", "-C", str(tree), "apply", str(patch)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"{patch.name}: {res.stderr}")
+            finally:
+                subprocess.run(["git", "-C", str(ADRENOMETAL), "worktree", "remove", "--force", str(tree)],
+                               capture_output=True, check=False)
 
 @unittest.skipUnless(shutil.which("git"), "git missing")
 class TestCheckTree(unittest.TestCase):
