@@ -596,6 +596,7 @@ struct TouchGestureEngine {
     bool     edgeRejected;
     uint32_t prevRawMask;
     uint32_t edgeRejectedMask;
+    uint32_t cancelledGesturePeers; // still-down slots from an interrupted gesture
     int32_t  edgeStartLx[kMaxContacts];
     int32_t  edgeStartLy[kMaxContacts];
     bool     liftLocked;
@@ -684,20 +685,15 @@ inline void initGestureEngine(TouchGestureEngine &g) {
     g.cfg = defaultGestureConfig();
 }
 
-inline void resetGestureSession(TouchGestureEngine &g) {
+inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.prevFingers = 0;
     g.peakFingers = 0;
     g.motionUnlocked = false;
     g.gestureFired = false;
     g.startedAtBottom = false;
     g.startedAtRightEdge = false;
-    g.edgeRejected = false;
-    g.prevRawMask = 0u;
-    g.edgeRejectedMask = 0u;
     g.liftLocked = false;
     g.liftLockUntilMs = 0u;
-    memset(g.edgeStartLx, 0, sizeof(g.edgeStartLx));
-    memset(g.edgeStartLy, 0, sizeof(g.edgeStartLy));
     memset(g.prevSlotLx, 0, sizeof(g.prevSlotLx));
     memset(g.prevSlotLy, 0, sizeof(g.prevSlotLy));
     g.accMoveX = g.accMoveY = 0;
@@ -716,7 +712,6 @@ inline void resetGestureSession(TouchGestureEngine &g) {
     g.directHomePauseMs = 0;
     g.directThreeActive = false;
     g.directThreeFired = false;
-    g.directTouchSuppressedPrev = false;
     g.heldButtons = 0;
     g.tapDragging = false;
     g.dragLockPending = false;
@@ -728,6 +723,17 @@ inline void resetGestureSession(TouchGestureEngine &g) {
     g.fourActive = false;
     g.fourFired = false;
     g.fourPeakFingers = 0;
+}
+
+inline void resetGestureSession(TouchGestureEngine &g) {
+    resetGestureCandidates(g);
+    g.edgeRejected = false;
+    g.prevRawMask = 0u;
+    g.edgeRejectedMask = 0u;
+    g.cancelledGesturePeers = 0u;
+    g.directTouchSuppressedPrev = false;
+    memset(g.edgeStartLx, 0, sizeof(g.edgeStartLx));
+    memset(g.edgeStartLy, 0, sizeof(g.edgeStartLy));
 }
 
 inline int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
@@ -1326,11 +1332,23 @@ inline GestureOutput processGestureFrame(
     const int32_t *xs,
     const int32_t *ys,
     const int32_t *ids,
-    uint32_t nowMs
+    uint32_t nowMs,
+    uint32_t cancelMask = 0u
 ) {
     GestureOutput out = {};
     g.stats.frames++;
     if (count > kMaxContacts) count = kMaxContacts;
+
+    // Previous slots are already scoped to this recognizer by the keyboard splitter.
+    // A retroactive palm cancel is not a lift. Never finish its tap or shortcut.
+    const uint32_t participants = g.prevRawMask & ~g.edgeRejectedMask;
+    if ((cancelMask & participants) != 0u) {
+        out.emitTrackpad = g.heldButtons != 0u || g.pulseButton != 0u;
+        if (out.emitTrackpad) g.stats.relReports++;
+        resetGestureCandidates(g);
+        g.cancelledGesturePeers = participants & ~cancelMask;
+        g.lastTapUpMs = g.lastTwoTapUpMs = g.lastFourTapUpMs = 0u;
+    }
 
     // 1. Check 60 ms pause-gap reset rule (prevents jump if SPI stalled or fingers paused)
     const uint32_t frameDtMs = (g.lastMs != 0u && nowMs >= g.lastMs) ? (nowMs - g.lastMs) : 8u;
@@ -1408,6 +1426,14 @@ inline GestureOutput processGestureFrame(
         fCount = rawCount;
     }
     g.prevRawMask = curRawMask;
+
+    // Don't reinterpret a staggered lift as a fresh tap. Preserve native delivery
+    // for ordinary direct touches, and suppression for an already claimed gesture.
+    g.cancelledGesturePeers &= curRawMask;
+    if (g.cancelledGesturePeers != 0u) {
+        out.suppressDirectTouch = g.directTouchSuppressedPrev;
+        return out;
+    }
 
     const int32_t *pxs = lxs;
     const int32_t *pys = lys;

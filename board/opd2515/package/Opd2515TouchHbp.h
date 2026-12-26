@@ -1312,7 +1312,8 @@ inline void processHbpFrame(
         if (sl.role != kRoleFinger) {
             if (sl.hidSlot >= 0) {
                 out.cancelMask |= (1u << static_cast<uint32_t>(sl.hidSlot));
-                st.hidSlotUsed[static_cast<uint32_t>(sl.hidSlot)] = 0u;
+                // Keep this slot reserved until hidSlotUsed is rebuilt next frame.
+                // Otherwise cancelMask also revokes a new finger assigned the same ID.
                 sl.hidSlot = -1;
                 sl.everCancelled = true;
                 st.stats.singleCancels++;

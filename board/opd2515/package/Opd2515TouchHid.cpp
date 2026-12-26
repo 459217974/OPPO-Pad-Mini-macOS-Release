@@ -1704,12 +1704,12 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
         }
         if (split.emitTrackpadFrame) {
             opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-                gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs);
+                gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask);
             applyGestureOutput(go);
         }
     } else if (mode == opd2515_touch::kModeTouch) {
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
-            gGesture, mode, count, xs, ys, ids, nowMs);
+            gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
         if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
             if (go.cancelDirectTouch) {
                 t->sendTouchCancelFrame(captureAbs);

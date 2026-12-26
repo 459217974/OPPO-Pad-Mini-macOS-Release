@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <type_traits>
 
 using namespace opd2515_touch;
 
@@ -476,37 +477,64 @@ static BenchMetrics runFullSuite(bool isNewEngine) {
         p->init(0u);
         Rng rng;
         uint32_t t = 1000u;
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        auto stepPalm = [&](const SimMatrix &sm) {
+            uint32_t n = p->step(sm, t, ox, oy, oid);
+            if constexpr (std::is_same_v<Pipe, NewPipeline>) {
+                // The direct HID observer alone cannot see virtual trackpad clicks.
+                auto out = processGestureFrame(g, kModeTrackpad, n, ox, oy, oid, t, p->lastOut.cancelMask);
+                assert(!out.emitTrackpad && out.keyAction == kGestKeyNone);
+            }
+            t += 8u;
+        };
         // Frame 0: initial small landing before palm flattens (~10 mm finger-like)
         {
             SimMatrix sm; sm.clear();
             sm.addBlobPx(1100.0, 1400.0, 220.0, 10.5, 10.5);
             sm.addNoise(rng, 15, 15, 5);
-            p->step(sm, t, ox, oy, oid);
-            t += 8u;
+            stepPalm(sm);
         }
         // Frames 1..8: palm flattens to 28x32 mm heel
         for (int f = 0; f < 8; ++f) {
             SimMatrix sm; sm.clear();
             sm.addBlobPx(1100.0, 1400.0, 240.0, 26.0 + f * 1.0, 30.0 + f * 1.0);
             sm.addNoise(rng, 15, 15, 5);
-            p->step(sm, t, ox, oy, oid);
-            t += 8u;
+            stepPalm(sm);
         }
         // Frame 9: palm begins lifting (shrinks back to 10 mm -> MUST NOT resurrect as click!)
         {
             SimMatrix sm; sm.clear();
             sm.addBlobPx(1100.0, 1400.0, 210.0, 10.0, 10.0);
             sm.addNoise(rng, 15, 15, 5);
-            p->step(sm, t, ox, oy, oid);
-            t += 8u;
+            stepPalm(sm);
         }
         // Frame 10: full lift
         {
             SimMatrix sm; sm.clear();
-            p->step(sm, t, ox, oy, oid);
+            stepPalm(sm);
         }
         m.palmSpuriousClicks = static_cast<int>(p->obs.completedClicks);
         m.palmCancelCount    = static_cast<int>(p->obs.cancelledTouches);
+    }
+
+    // S4b: As the same palm flattens, a different finger lands in the same scan.
+    // A cancelled HID slot cannot also deliver a new down (encodeTouchReportEx).
+    if constexpr (std::is_same_v<Pipe, NewPipeline>) {
+        p->init(0u);
+        SimMatrix sm; sm.clear();
+        sm.addBlobPx(1100.0, 1400.0, 220.0, 10.5, 10.5);
+        uint32_t n = p->step(sm, 1000u, ox, oy, oid);
+        assert(n == 1u);
+        const uint32_t palmBit = 1u << oid[0];
+        sm.clear();
+        sm.addBlobPx(1100.0, 1400.0, 240.0, 27.0, 31.0);
+        sm.addBlobPx(420.0, 700.0, 260.0, 9.5, 9.5);
+        n = p->step(sm, 1008u, ox, oy, oid);
+        assert(n == 1u);
+        assert(p->lastOut.cancelMask == palmBit);
+        assert((palmBit & (1u << oid[0])) == 0u);
+        assert(p->obs.cancelledTouches == 1u && p->obs.downs == 2u);
     }
 
     // --- S5: Resting palm + 2 nearby palm satellites + opposite-hand active finger tap ---

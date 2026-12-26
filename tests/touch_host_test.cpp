@@ -178,6 +178,47 @@ static void testTrackpadTapClickDoubleTapDragAndTwoFingerRClick() {
     assert(o.emitTrackpad && o.buttons == 0x02u && g.stats.rclicks == 1);
     o = processGestureTick(g, 2104);
     assert(o.emitTrackpad && o.buttons == 0x00u);
+
+    // A cancelled second finger must not turn the remaining finger into a new tap.
+    processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 3000);
+    o = processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3016, 1u << 1);
+    assert(!o.emitTrackpad && o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3032);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 3048);
+    assert(!o.emitTrackpad && !gestureNeedsTick(g));
+
+    // A fresh tap that follows must still click on lift, not start a double-tap drag.
+    o = processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3100);
+    assert(!o.emitTrackpad);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 3132);
+    assert(o.emitTrackpad && o.buttons == 0x01u);
+    processGestureTick(g, 3156);
+
+    // Cancellation must send a release even when Drag Lock normally defers it.
+    g.cfg.enableDragLock = true;
+    o = processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3200);
+    assert(o.emitTrackpad && o.buttons == 0x01u);
+    xs2[0] += 60;
+    processGestureFrame(g, kModeTrackpad, 1, xs2, ys2, ids2, 3216);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 3232, 1u);
+    assert(o.emitTrackpad && o.buttons == 0u && !gestureNeedsTick(g));
+    assert(!processGestureTick(g, 3700).emitTrackpad);
+
+    // The keyboard splitter retains the original HID IDs. A keyboard-only cancel
+    // on slot 0 must not eat a simultaneous, valid trackpad tap on slot 3.
+    int32_t otherId = 3;
+    processGestureFrame(g, kModeTrackpad, 1, &x, &y, &otherId, 4000);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 4032, 1u);
+    assert(o.emitTrackpad && o.buttons == 0x01u);
+    processGestureTick(g, 4056);
+
+    // Cancelling both fingers is neither a right click nor the first tap of a zoom.
+    processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 4500);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 4532, 3u);
+    assert(!o.emitTrackpad && o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTrackpad, 2, xs2, ys2, ids2, 4600);
+    o = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 4632);
+    assert(o.emitTrackpad && o.buttons == 0x02u && o.keyAction == kGestKeyNone);
 }
 
 static void testTrackpadTwoFingerInertiaScrollVAndH() {
@@ -276,6 +317,24 @@ static void testThreeFingerSwipesAndDoubleTapHotSwitch() {
     processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 6200);
     o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 6260);
     assert(o.keyAction == kGestKeyToggleMode && g.stats.modeToggles == 1);
+
+    // A cancelled second tap must neither toggle nor re-expose the three claimed
+    // fingers to native touch while they are still down.
+    processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 7000);
+    processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 7040);
+    processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 7100);
+    o = processGestureFrame(g, kModeTouch, 3, xs4, ys4, ids4, 7120, 1u << 3);
+    assert(o.suppressDirectTouch && !o.cancelDirectTouch && o.keyAction == kGestKeyNone);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 7140);
+    assert(o.keyAction == kGestKeyNone);
+    processGestureFrame(g, kModeTouch, 4, xs4, ys4, ids4, 7200);
+    o = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 7240);
+    assert(o.keyAction == kGestKeyNone);
+
+    // Ordinary direct touches, on the other hand, must remain visible.
+    processGestureFrame(g, kModeTouch, 2, xs4, ys4, ids4, 7300);
+    o = processGestureFrame(g, kModeTouch, 1, xs4, ys4, ids4, 7320, 1u << 1);
+    assert(!o.suppressDirectTouch && !o.cancelDirectTouch && !o.edgeDropMask);
 }
 
 static void testEdgePalmRejectionAndBottomDockSwipe() {
@@ -885,6 +944,15 @@ static void testDirectTouchIPadOSSystemAndEditGesturesFourWay() {
         assert(pull.suppressDirectTouch && pull.cancelDirectTouch);
         GestureOutput dock = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 190u);
         assert(dock.keyAction == kGestKeyDockToggle);
+
+        // Same swipe, but HBP revokes the contact instead of reporting a normal lift.
+        logicalToPhysPx(maxX / 2, maxY - 12, rot, px, py);
+        processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 200u);
+        logicalToPhysPx(maxX / 2, maxY - 150, rot, px, py);
+        pull = processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 224u);
+        assert(pull.cancelDirectTouch);
+        dock = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 240u, 1u);
+        assert(dock.keyAction == kGestKeyNone && !dock.cancelDirectTouch);
 
         // 2. Bottom Home Bar tall swipe up -> Mission Control
         logicalToPhysPx(maxX / 2, maxY - 12, rot, px, py);
