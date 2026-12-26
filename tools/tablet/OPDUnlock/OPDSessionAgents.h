@@ -2,8 +2,8 @@
 // Starts the virtual keyboard and the control center when macOS restores a locked session, for example after a restart
 // with automatic login on.
 //
-// Until such a session is unlocked, or for about a minute, launchd keeps its gui/<uid> domain in on-demand-only mode:
-// RunAtLoad and KeepAlive jobs stay "pending spawn", so nothing can type the password. `launchctl kickstart` is a demand.
+// For about a minute after such a session appears, launchd keeps its gui/<uid> domain in on-demand-only mode: RunAtLoad
+// and KeepAlive jobs stay "pending spawn", so nothing can type the password. `launchctl kickstart` is a demand.
 // It leaves a job that is running alone, and the launch macOS does later finds the job running.
 //
 // This only starts two jobs that macOS has loaded for the user anyway. loginwindow still checks the password.

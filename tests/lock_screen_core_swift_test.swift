@@ -194,8 +194,9 @@ struct LockScreenCoreSwiftTest {
         }
     }
 
-    /// Touches on the lock screen of the tablet at 1260x840, from the log of the keyboard. The help button
-    /// is at x 716...744 there and keeps its touches; the others are on the field or just below it.
+    /// Touches on the lock screen of the tablet at 1260x840, from the log of the keyboard. The field is at
+    /// x 550...710 there. The help button is at x 716...744 and keeps its touches; the last two that do not count
+    /// are above the button.
     private static func testTouchesFromTheTablet() {
         for (x, y, onField) in [
             (741.0, 69.0, false), (736, 64, false), (737, 77, false), (728, 140, false), (772, 219, false),
