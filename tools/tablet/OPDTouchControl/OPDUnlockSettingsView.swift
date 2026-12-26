@@ -53,6 +53,20 @@ final class OPDUnlockDaemonClient {
         guard let h = loginFrameworkHandle, let ptr = dlsym(h, "SACLockScreenImmediate") else { return nil }
         return unsafeBitCast(ptr, to: SACVoidFn.self)
     }()
+    /// Returns a dictionary that the caller releases.
+    typealias MKBGracePeriodFn = @convention(c) (CFDictionary?) -> Unmanaged<CFDictionary>?
+    private static let mkbGetGracePeriodFn: MKBGracePeriodFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag", RTLD_LAZY),
+              let ptr = dlsym(h, "MKBDeviceGetGracePeriod") else { return nil }
+        return unsafeBitCast(ptr, to: MKBGracePeriodFn.self)
+    }()
+
+    /// "Require password after screen saver begins or display is turned off" of this account, read as
+    /// `sysadminctl -screenLock status` reads it. nil when it cannot be read.
+    static func screenLockGracePeriod() -> Int? {
+        guard let get = mkbGetGracePeriodFn, let dict = get(nil)?.takeRetainedValue() else { return nil }
+        return OPDScreenOffLockCore.gracePeriod(from: dict as NSDictionary)
+    }
 
     static func setCachedAuthDBEnabled(_ enabled: Bool) {
         cacheLock.lock()
@@ -109,30 +123,33 @@ final class OPDUnlockDaemonClient {
         }
     }
 
-    // Invoked by Power key (kGestKeyLockScreen) or "立即锁屏" button:
-    //   - If OPDUnlock AuthDB is active -> Path 2B SACSwitchToLoginWindow() (zero double-lock!)
-    //   - Otherwise -> stock SACLockScreenImmediate()
-    static func triggerLockScreen() {
+    // Invoked when the driver turns the panel off (kGestKeyLockScreen: power key, cover, idle blank; screenOff true),
+    // by the "立即锁屏" button and by the idle lock of opd-unlockd. OPDScreenOffLockCore.decide picks:
+    //   - OPDUnlock AuthDB active -> Path 2B SACSwitchToLoginWindow() (zero double-lock!)
+    //   - screen off, OPDUnlock off and macOS screen lock "Never" -> no lock
+    //   - otherwise -> stock SACLockScreenImmediate()
+    static func triggerLockScreen(screenOff: Bool = false) {
         // Guard: NEVER call SACSwitchToLoginWindow() if session is already off-console (prevents stacked loginwindows)
         if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
            let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
            !onConsole {
             return
         }
-        let useSwitch: Bool
-        if let cached = getCachedAuthDBEnabled() {
-            useSwitch = cached
-        } else {
-            let status = send(["cmd": "status"])
-            useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
-        }
-        if useSwitch && !prefersNativeLockScreen {
+        let authdb = getCachedAuthDBEnabled() ?? (send(["cmd": "status"])?["authdbEnabled"] as? Bool)
+        let grace = screenOff && authdb == false ? screenLockGracePeriod() : nil
+        switch OPDScreenOffLockCore.decide(authdbEnabled: authdb, prefersNativeLockScreen: prefersNativeLockScreen,
+                                           gracePeriod: grace, screenOff: screenOff) {
+        case .loginWindow:
             guard tryAcquireLockSwitchLatch() else { return }
             OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
             sacSwitchToLoginWindowFn?()
-        } else {
+        case .lockScreen:
             OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
             sacLockScreenImmediateFn?()
+        case .stayUnlocked:
+            print(String(format: "[%.3f] [kbd-lock] screen off without lock: macOS screen lock is Never",
+                         CACurrentMediaTime()))
+            fflush(stdout)
         }
     }
 

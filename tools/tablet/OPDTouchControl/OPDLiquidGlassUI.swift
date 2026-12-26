@@ -767,10 +767,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.keyboardHost?.isDrawing == true else { return }
             self.kbdController?.toggle()
         }
+        // The driver turned the panel off (kGestKeyLockScreen).
         store.onLockScreen = { [weak self] in
             self?.panelController?.hide()
             self?.kbdController?.hide(animated: false, manual: false)
-            OPDUnlockDaemonClient.triggerLockScreen()
+            OPDUnlockDaemonClient.triggerLockScreen(screenOff: true)
         }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }

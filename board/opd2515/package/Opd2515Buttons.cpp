@@ -306,12 +306,15 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) 
         opd2515_kbd_set_keepalive(0u);
         bool usedUnlockAction = !quiet && (opd2515_touch_ctrl_active() != 0);
         if (usedUnlockAction) {
-            // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
-            // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
+            // Path 2B: OPDTouchControl invokes SACSwitchToLoginWindow() when OPDUnlock is on, leaves the session
+            // unlocked when OPDUnlock is off and macOS screen lock is "Never", and invokes SACLockScreenImmediate()
+            // otherwise — avoids Ctrl+Cmd+Q double-lock!
             opd2515_touch_post_lock_action();
             IOSleep(150);
         } else if (!quiet) {
-            opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
+            // Fallback Ctrl+Cmd+Q lock screen, also with "Never": the setting belongs to the console user, and the
+            // kernel cannot tell reliably who that is while OPDTouchControl is not running.
+            opd2515_hid_key_tap(0x09u, 0x14u);
         }
         opd2515_touch_set_sleep(1);
         panelOk = opd2515_dpu_panel_transition(true, epoch);

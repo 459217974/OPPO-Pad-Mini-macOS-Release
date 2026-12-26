@@ -148,7 +148,7 @@ enum GestureKeyAction : uint8_t {
     kGestKeyLaunchpad      = 14, // 4~5 finger pinch -> Apps / Launchpad (CoreDock)
     kGestKeySmartZoom      = 15, // 2-finger double-tap -> Smart Zoom toggle (Cmd+=/Cmd+0)
     kGestKeyToggleKeyboard = 16, // 5-finger brief tap -> Toggle OPD2515 Virtual Keyboard
-    kGestKeyLockScreen     = 17, // Physical Power button -> OPDUnlock Path 2B (SACSwitchToLoginWindow / LockScreen)
+    kGestKeyLockScreen     = 17, // Driver screen off -> OPDUnlock Path 2B (SACSwitchToLoginWindow / LockScreen / none)
     // Stage 2 (P1): Stock iPadOS 27 Direct-Touch System & Editing Gestures
     kGestKeyControlCenter  = 18, // Top-right edge swipe down -> Open OPDTouchControl Liquid Glass Control Center
     kGestKeySwitchAppNext  = 19, // Bottom Home Bar horizontal right swipe -> Next App / Space

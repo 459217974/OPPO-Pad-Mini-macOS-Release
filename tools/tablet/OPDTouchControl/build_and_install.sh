@@ -57,6 +57,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDLogSanitizer.swift" \
   "$SCRIPT_DIR/OPDDiagCore.swift" \
   "$SCRIPT_DIR/OPDLogRecorder.swift" \
+  "$SCRIPT_DIR/OPDScreenOffLockCore.swift" \
   "$SCRIPT_DIR/OPDUnlockSettingsView.swift" \
   "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift" \
   "$SCRIPT_DIR/OPDUpdateStateCore.swift" \

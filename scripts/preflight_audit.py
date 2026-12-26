@@ -1203,6 +1203,13 @@ def gate_c_host_unit_test(
     if run_macos and swift_scale.is_file() and swift_scale_test.is_file():
         jobs.append(lambda: _run_swift("display_scale_swift_test", [swift_scale, swift_scale_test]))
 
+    swift_screen_off_lock = ROOT / "tools/tablet/OPDTouchControl/OPDScreenOffLockCore.swift"
+    swift_screen_off_lock_test = ROOT / "tests/screen_off_lock_swift_test.swift"
+    if run_macos and swift_screen_off_lock.is_file() and swift_screen_off_lock_test.is_file():
+        jobs.append(
+            lambda: _run_swift("screen_off_lock_swift_test", [swift_screen_off_lock, swift_screen_off_lock_test])
+        )
+
     override_test = ROOT / "tests/test_display_override_installer.py"
     if run_macos and override_test.is_file():
         jobs.append(
