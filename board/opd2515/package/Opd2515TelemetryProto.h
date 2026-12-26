@@ -117,7 +117,7 @@ typedef struct Opd2515CoreTelemetryV1 {
     // Display & Frame Pacing (40 bytes, cumulative 208)
     uint8_t  dpuDirectLive;
     uint8_t  blPct;
-    uint8_t  alsAutoOn;
+    uint8_t  alsStreaming;      // the light stream runs: macOS asks for readings and the screen is on
     uint8_t  dpuRefreshHz;      // 60 / 90 / 120 / 144
     uint16_t displayRotDeg;     // 0 / 90 / 180 / 270
     uint16_t fpsX10;

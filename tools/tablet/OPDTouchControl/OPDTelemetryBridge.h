@@ -58,7 +58,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL dpuDirectLive;
 @property (nonatomic, assign) uint8_t dpuRefreshHz;
 @property (nonatomic, assign) uint8_t blPct;
-@property (nonatomic, assign) BOOL alsAutoOn;
+@property (nonatomic, assign) BOOL alsStreaming;
 @property (nonatomic, assign) int32_t alsLux;
 @property (nonatomic, assign) uint16_t displayRotDeg;
 @property (nonatomic, assign) uint32_t intfFrame;
@@ -141,8 +141,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<OPDTelemetryHistoryPoint *> *)historyForWindowSeconds:(NSInteger)seconds;
 
 // Safe sysctl control switches
-- (BOOL)readAlsEnable;
-- (BOOL)setAlsEnable:(BOOL)enable;
 - (int32_t)readChargeLimit;
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on
 - (BOOL)readHallEnable;

@@ -372,16 +372,12 @@ struct OPDDisplaySensorsSettingsView: View {
                 }
             }
 
-            Section("环境光与霍尔传感器") {
-                Toggle("tcs3720 自动亮度", isOn: Binding(
-                    get: { telemetry.alsEnable },
-                    set: { telemetry.setAlsEnable($0) }
-                ))
+            Section("霍尔传感器") {
                 Toggle("霍尔磁吸皮套合盖息屏", isOn: Binding(
                     get: { telemetry.hallEnable },
                     set: { telemetry.setHallEnable($0) }
                 ))
-                OPDKernelSwitchNote(telemetry: telemetry, switches: [.autoBrightness, .hallCover])
+                OPDKernelSwitchNote(telemetry: telemetry, switches: [.hallCover])
             }
 
             OPDOptionalSwitchSection(

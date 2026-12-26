@@ -12,4 +12,5 @@ struct OpdPanelResult {
 
 extern "C" {
 bool opd2515_dpu_panel_transition(bool sleep, uint64_t epoch);
+void opd2515_dpu_screen_on_done(void);
 }

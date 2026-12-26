@@ -1626,7 +1626,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
 }
 
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
-                                        alsEnable:(BOOL)als
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct {
     if (isLoginWindowInstance()) return;
@@ -1639,7 +1638,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
         @"rotationDeg": @(_displayRotDeg),
         @"autoRotate": @(_cfg.autoRotateEnable),
         @"autoRotateLandscapeOnly": @(_autoRotateLandscapeOnly),
-        @"alsEnable": @(als),
         @"chargeLimitOn": @(chgOn),
         @"chargeLimitPct": @(chgPct > 0 ? chgPct : 80),
     };

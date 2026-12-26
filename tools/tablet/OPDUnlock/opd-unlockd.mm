@@ -2,10 +2,10 @@
 // opd-unlockd — root LaunchDaemon for OPPO Pad Mini (OPD2515), always installed.
 //
 // Independent of the PIN lock screen: display orientation and scale for the login window, power preferences (long press,
-// automatic brightness, charge limit, cover), passing powerd's display state on to the display driver
-// (OPDDisplayStateRelay.h), the audiomxd spin guard, making the login password changeable, bringing /etc/kcpassword up to
-// date after the password was changed, and checking and keeping "Require password after display is turned off"
-// (OPDScreenLockDelay.h), and starting the virtual keyboard on the lock screen of a restored session (OPDSessionAgents.h).
+// charge limit, cover), passing powerd's display state on to the display driver (OPDDisplayStateRelay.h), the audiomxd
+// spin guard, making the login password changeable, bringing /etc/kcpassword up to date after the password was changed, and
+// checking and keeping "Require password after display is turned off" (OPDScreenLockDelay.h), and starting the virtual
+// keyboard on the lock screen of a restored session (OPDSessionAgents.h).
 //
 // For the optional OPDUnlockPlugin.bundle: vault.json + lockout.json (0600 root:wheel), PIN and pattern checks, the login
 // rights, the HID trackpad<->touch switch on the lock screen, and installing and removing the plugin itself.
@@ -617,9 +617,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("power_prefs_save_failed");
         }
         os_log(OS_LOG_DEFAULT,
-               "[opd-unlockd] set_power_prefs fields=0x%x longPressShutdown=%d autoBrightness=%d chargeLimit=%d hallCover=%d "
+               "[opd-unlockd] set_power_prefs fields=0x%x longPressShutdown=%d chargeLimit=%d hallCover=%d "
                "autoRefresh=%d wifiAutoRejoin=%d gpuRecover=%d chargeChime=%d (pid=%d)",
-               fields, (int)next.longPressShutdown, next.autoBrightness, next.chargeLimit, next.hallCover,
+               fields, (int)next.longPressShutdown, next.chargeLimit, next.hallCover,
                next.autoRefresh, next.wifiAutoRejoin, next.gpuRecover, next.chargeChime, peer.pid);
         return "{\"ok\":true,\"longPressShutdown\":" + jsonBool(next.longPressShutdown) + "}";
     }
@@ -1109,9 +1109,9 @@ void restorePowerPrefs() {
         const uint32_t failed = applyPowerPrefs(prefs, pending & powerPrefsStoredFields(prefs));
         if (failed == 0u || round == 0 || round == 59) {
             os_log(OS_LOG_DEFAULT,
-                   "[opd-unlockd] startup power_prefs longPressShutdown=%d autoBrightness=%d chargeLimit=%d hallCover=%d "
+                   "[opd-unlockd] startup power_prefs longPressShutdown=%d chargeLimit=%d hallCover=%d "
                    "autoRefresh=%d wifiAutoRejoin=%d gpuRecover=%d failed=0x%x round=%d",
-                   (int)prefs.longPressShutdown, prefs.autoBrightness, prefs.chargeLimit, prefs.hallCover,
+                   (int)prefs.longPressShutdown, prefs.chargeLimit, prefs.hallCover,
                    prefs.autoRefresh, prefs.wifiAutoRejoin, prefs.gpuRecover, failed, round);
         }
         if (failed == 0u) return;

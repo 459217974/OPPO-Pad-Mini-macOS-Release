@@ -49,7 +49,6 @@ static constexpr const char *kLockoutPath     = "/Library/Application Support/or
 using opd_unlock::kDisplayStatePath;
 static constexpr const char *kPowerPrefsPath  = "/Library/Application Support/org.unixnu.OPDUnlock/power_prefs.json";
 static constexpr const char *kPowerLongPressSysctl = "kern.opd2515.power_long_press";
-static constexpr const char *kAutoBrightnessSysctl = "kern.opd2515.als_enable";
 static constexpr const char *kChargeLimitSysctl    = "kern.opd2515.charge_limit";
 static constexpr const char *kHallCoverSysctl      = "kern.opd2515.hall_enable";
 static constexpr const char *kAutoRefreshSysctl    = "kern.opd2515.auto_refresh";
@@ -215,7 +214,6 @@ inline uint32_t applyPowerPrefs(const opd_unlock::PowerPrefs &p, uint32_t fields
         if (sysctlbyname(name, &got, &len, nullptr, 0) != 0 || got != want) failed |= bit;
     };
     put(opd_unlock::kPowerPrefLongPress, kPowerLongPressSysctl, p.longPressShutdown ? 1 : 0);
-    put(opd_unlock::kPowerPrefAutoBrightness, kAutoBrightnessSysctl, p.autoBrightness);
     put(opd_unlock::kPowerPrefChargeLimit, kChargeLimitSysctl, p.chargeLimit);
     put(opd_unlock::kPowerPrefHallCover, kHallCoverSysctl, p.hallCover);
     put(opd_unlock::kPowerPrefAutoRefresh, kAutoRefreshSysctl, p.autoRefresh);
@@ -233,7 +231,6 @@ inline opd_unlock::PowerPrefs readKernelPowerPrefs() {
     };
     opd_unlock::PowerPrefs p;
     p.longPressShutdown = get(kPowerLongPressSysctl) == 1;
-    p.autoBrightness = get(kAutoBrightnessSysctl);
     p.chargeLimit = get(kChargeLimitSysctl);
     p.hallCover = get(kHallCoverSysctl);
     p.autoRefresh = get(kAutoRefreshSysctl);

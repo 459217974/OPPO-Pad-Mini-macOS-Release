@@ -176,7 +176,7 @@
 | **触控、主动笔与交互** | Goodix GT9966 + OPPO Pencil 3 + `OPDTouchControl` v3 | 已完备 | 10 MHz SPI 智能休眠 + 5 点直触 + 解锁原生触控板 11 手势；**OPPO Pencil 3 主动笔 HID + MT5806 磁吸无线充 + 灵动岛 HUD**；Liquid Glass 虚拟键盘、Rime 中文输入法、6 ControlWidget、PIN/3×3 手势锁屏 |
 | **Wi-Fi & AirDrop** | Qualcomm WCN7750 | 已完备 | 2.4/5 GHz 38 信道（全 DFS）、802.11ax HE80/HE160 + **RX Block Ack REO（#12）**、**WPA3-SAE H2E/PMF（#7）**、**CoreLocation 定位（#13）**、**WPSS 自恢复（#10）** + **原生 AirDrop (`awdl0`)** |
 | **蓝牙与音频** | WCN7750 BT + 双 TFA9866 + WCD9378 | 已完备 | 原生 `bluetoothd`（A2DP AAC + HFP 16 kHz mSBC 通话麦）、立体声外放、内置麦克风、实体电源/动态音量键 |
-| **传感器中枢** | ADSP SSC（IMU / ALS / 霍尔 / 地磁） | 已完备 | 四向自动旋屏 + 屏下光感自动亮度 + 霍尔磁吸皮套合盖息屏/唤醒 + 3 轴地磁 |
+| **传感器中枢** | ADSP SSC（IMU / ALS / 霍尔 / 地磁） | 已完备 | 四向自动旋屏 + 屏下光感作为 macOS 环境光传感器（系统设置 → 显示器 → 自动调节亮度） + 霍尔磁吸皮套合盖息屏/唤醒 + 3 轴地磁 |
 | **电池、双协议快充与 RTC** | PMIC-GLINK + 双 `SC8547D` + PMK8550 RTC | 已完备 | **SuperVOOC v5 原厂快充（最高 67W）+ 第三方 USB-PD PPS 双电荷泵直充 / Fixed 9V/12V 回退（#14）** + 80% 护电池上限 + 跨重启硬件 RTC |
 | **存储、系统与诊断** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 并发（**`73,648 IOPS` / `1,079 MB/s`**）、306 GiB 持久 Data 卷、**ROSV 共享空间 + `/Library/Apple` 自动迁移（#4，支持 Xcode CLT / `.pkg`）**、脱线双系统、`512 KiB klog` 黑匣子与 `collect_logs.py` |
 | **USB-C 外接屏、扩展坞与音频** | DWC3 xHCI + QMP DP Alt-Mode + UCSI 2.1 | 已完备 | **USB-C DisplayPort 原生外接双屏（含 DP 音频）** + **`AppleUSBAudio` USB-C 数字耳机/声卡** + **有源 PD/DP 扩展坞无 5V 升压自动 Host 边充边用**；无源 OTG 默认关闭，可在 **OPPO Pad 控制中心**一键开启 5V 反向供电（无外设 10 分钟自动关闭，插电脑保持串口与 `en1` 网卡） |

@@ -3,7 +3,7 @@
 //   - A7:   PMK8550 Hardware RTC (PPID 0x061) + SDAM@7100 offset cell guard
 //   - A3.3: 80% Charge Limit hysteresis controller (SOCCP OUTPUT_SUSPEND prop=70)
 //   - A3.4: End of charge, automatic recharge and over-voltage stop (same prop=70, and prop=104)
-//   - A2.3: Under-OLED tcs3720 auto-brightness curve + hysteresis + smoothing
+//   - A2.3: Under-OLED tcs3720 readings for macOS without the panel's own light, and when each goes out
 //   - A2.4: bu52053nvx Hall magnetic cover open/close state machine
 //
 // Shared directly between kernel drivers and tests/aux_host_test.cpp (Gate C).
@@ -603,32 +603,13 @@ static inline uint32_t shownSocEval(ShownSoc &s, bool powered, bool stopped, uin
     return s.pct = s.full ? 100u : gaugePct;
 }
 
-// ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----
-struct AutoBrightnessState {
-    bool     enabled;
-    int32_t  lastRawMilliLux;
-    int32_t  compMilliLux;
-    int32_t  anchorMilliLux; // hysteresis anchor
-    uint32_t currentPct;     // 1..100
-    uint32_t targetPct;      // 1..100
-    uint64_t lastStepMs;
-    uint32_t updates;
-};
+// ---- A2.3: Under-OLED tcs3720 ambient light for macOS ----
+// macOS sets the brightness from the lux the sensor service reports. The sensor sits under the OLED and also sees the
+// panel's own light, so the driver takes that light out of each reading before it reports.
 
-static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialPct = 55u) {
-    st.enabled = false;
-    st.lastRawMilliLux = 0;
-    st.compMilliLux = 0;
-    st.anchorMilliLux = -1;
-    st.currentPct = (initialPct < 1u) ? 1u : (initialPct > 100u ? 100u : initialPct);
-    st.targetPct = st.currentPct;
-    st.lastStepMs = 0u;
-    st.updates = 0u;
-}
-
-// Under-OLED emission leakage compensation. The brightness percentage is linear in
-// DBV and panel light grows with its 2.2 power. 129 lux at 100% fits readings on
-// OPD2515 at 20/40/60/80% (5/18/42/79 lux). It varies with what the screen shows.
+// Panel light reaching the sensor. The brightness percentage is linear in DBV and panel light grows with its 2.2 power:
+// 129 lux * (pct / 100)^2.2. The 129 lux at 100% fits readings on OPD2515 in one room of about 22 lux at 5/20/40/60/80%
+// (22.5/26.8/40.5/64.1/101.5 lux, so 5/18/42/79 lux of panel light at 20..80%). It varies with what the screen shows.
 static inline int32_t oledLeakMilliLux(uint32_t oledPct) {
     static const int32_t kLeak[11] = { 0, 813, 3740, 9120, 17160, 28070, 41930, 58860, 78950, 102300, 129000 };
     if (oledPct >= 100u) return kLeak[10];
@@ -641,75 +622,73 @@ static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledP
     return comp > 0 ? comp : 0;
 }
 
-// Piece-wise monotonic lux (in milli-lux) -> OLED brightness % [8..100].
-static inline uint32_t luxToBrightnessPct(int32_t milliLux) {
-    struct Knot { int32_t mlux; uint32_t pct; };
-    static const Knot kCurve[] = {
-        {       0,   8u },
-        {   10000,  18u }, // 10 lux (dim room)
-        {   50000,  30u }, // 50 lux (indoor dark)
-        {  200000,  46u }, // 200 lux (office)
-        {  500000,  62u }, // 500 lux (bright indoor)
-        { 1500000,  80u }, // 1500 lux (near window)
-        { 5000000, 100u }, // 5000+ lux (outdoor)
-    };
-    if (milliLux <= kCurve[0].mlux) return kCurve[0].pct;
-    constexpr unsigned kN = sizeof(kCurve) / sizeof(kCurve[0]);
-    for (unsigned i = 1u; i < kN; ++i) {
-        if (milliLux <= kCurve[i].mlux) {
-            const int64_t dx = kCurve[i].mlux - kCurve[i - 1].mlux;
-            const int64_t dy = static_cast<int64_t>(kCurve[i].pct) - static_cast<int64_t>(kCurve[i - 1].pct);
-            const int64_t off = milliLux - kCurve[i - 1].mlux;
-            return static_cast<uint32_t>(static_cast<int64_t>(kCurve[i - 1].pct) + (dy * off + dx / 2) / dx);
-        }
-    }
-    return 100u;
+// The first readings after the stream starts are zero until the sensor has integrated once; macOS would take them for a
+// dark room. A dark room keeps reading zero, so only this many are left out, and for at most kAlsStartZeroMs after the
+// first of them: the stream sends a reading only when it changes, and CoreBrightness needs a first sample.
+constexpr uint32_t kAlsStartZeros = 2u;
+constexpr uint32_t kAlsStartZeroMs = 1000u;
+
+struct AmbientLightReport {
+    uint32_t startZeros;      // zero readings left out since the stream started
+    bool     started;         // a reading went to macOS since the stream started
+    uint64_t firstZeroMs;     // when the first of them came
+    int32_t  lastRawMilliLux;
+    int32_t  compMilliLux;    // last reading without panel light
+    uint32_t lux;             // last lux reported
+    uint32_t reports;
+    uint32_t skipped;
+};
+
+static inline void ambientLightRestart(AmbientLightReport &st) {
+    st.startZeros = 0u;
+    st.started = false;
+    st.firstZeroMs = 0u;
 }
 
-// Feed a new raw under-OLED lux reading. Returns true if brightness should step to *outPct.
-static inline bool autoBrightnessUpdate(AutoBrightnessState &st, int32_t rawMilliLux,
-                                        uint32_t liveOledPct, uint64_t nowMs, uint32_t *outPct) {
+static inline uint32_t ambientLightSend(AmbientLightReport &st, int32_t compMilliLux) {
+    st.started = true;
+    st.compMilliLux = compMilliLux;
+    st.lux = static_cast<uint32_t>((static_cast<int64_t>(compMilliLux) + 500) / 1000);
+    st.reports++;
+    return st.lux;
+}
+
+// One reading at panel level oledPct. Returns whether it goes to macOS, as *outLux.
+static inline bool ambientLightReading(AmbientLightReport &st, int32_t rawMilliLux, uint32_t oledPct, uint64_t nowMs,
+                                       uint32_t *outLux) {
     st.lastRawMilliLux = rawMilliLux;
-    st.currentPct = (liveOledPct < 1u) ? 1u : (liveOledPct > 100u ? 100u : liveOledPct);
-    const int32_t comp = compensateUnderOledLux(rawMilliLux, st.currentPct);
-    st.compMilliLux = comp;
-    if (!st.enabled) return false;
-
-    // Hysteresis deadband: ignore <15% relative change AND <15 lux absolute change
-    if (st.anchorMilliLux >= 0) {
-        const int32_t diff = (comp >= st.anchorMilliLux) ? (comp - st.anchorMilliLux) : (st.anchorMilliLux - comp);
-        const int32_t relThresh = st.anchorMilliLux / 7; // ~14.3%
-        const int32_t thresh = (relThresh > 15000) ? relThresh : 15000;
-        if (diff < thresh && st.targetPct == st.currentPct) {
-            return false;
-        }
-        if (diff >= thresh) {
-            st.anchorMilliLux = comp;
-            st.targetPct = luxToBrightnessPct(comp);
-        }
-    } else {
-        st.anchorMilliLux = comp;
-        st.targetPct = luxToBrightnessPct(comp);
+    if (!st.started && rawMilliLux <= 0 && st.startZeros < kAlsStartZeros &&
+        (st.startZeros == 0u || nowMs - st.firstZeroMs < kAlsStartZeroMs)) {
+        if (st.startZeros++ == 0u) st.firstZeroMs = nowMs;
+        st.skipped++;
+        return false;
     }
+    const uint32_t lux = ambientLightSend(st, compensateUnderOledLux(rawMilliLux, oledPct));
+    if (outLux) *outLux = lux;
+    return true;
+}
 
-    if (st.targetPct == st.currentPct) return false;
-    // Asymmetric rate limit: brighten every >=250ms (+4%), dim every >=500ms (-2%)
-    const bool up = st.targetPct > st.currentPct;
-    const uint64_t minGap = up ? 250ULL : 500ULL;
-    if (st.lastStepMs != 0u && nowMs - st.lastStepMs < minGap) return false;
+// The light stream runs while the sensor service has a ReportInterval that is not 0, the system is awake and the screen is
+// on: a system wake can leave the screen off.
+constexpr bool ambientLightStreamWanted(uint32_t reportIntervalUs, bool systemAsleep, bool screenOff) {
+    return reportIntervalUs != 0u && !systemAsleep && !screenOff;
+}
 
-    uint32_t next = st.currentPct;
-    if (up) {
-        const uint32_t step = (st.targetPct - st.currentPct > 4u) ? 4u : (st.targetPct - st.currentPct);
-        next = st.currentPct + step;
-    } else {
-        const uint32_t step = (st.currentPct - st.targetPct > 2u) ? 2u : (st.currentPct - st.targetPct);
-        next = st.currentPct - step;
+// The period of the service's timer for a ReportInterval: none for 0, otherwise the interval within 100 ms .. 1 s, so the
+// zero at the start goes out about kAlsStartZeroMs late at most.
+constexpr uint32_t ambientLightTickUs(uint32_t reportIntervalUs) {
+    return reportIntervalUs == 0u ? 0u : reportIntervalUs < 100000u ? 100000u : reportIntervalUs > 1000000u ? 1000000u
+                                                                                                           : reportIntervalUs;
+}
+
+// macOS gets a sample every report interval, as from a Mac's own sensor: the last one sent, or a dark room once the
+// zeros at the start have been left out for kAlsStartZeroMs and nothing else came. Returns whether one is due, as *outLux.
+static inline bool ambientLightTick(AmbientLightReport &st, uint64_t nowMs, uint32_t *outLux) {
+    if (!st.started) {
+        if (st.startZeros == 0u || nowMs - st.firstZeroMs < kAlsStartZeroMs) return false;
+        (void)ambientLightSend(st, 0);
     }
-    st.currentPct = next;
-    st.lastStepMs = nowMs;
-    st.updates++;
-    if (outPct) *outPct = next;
+    if (outLux) *outLux = st.lux;
     return true;
 }
 

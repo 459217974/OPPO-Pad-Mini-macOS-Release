@@ -444,9 +444,9 @@ struct OPDHardwareMonitorView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Image(systemName: s.alsAutoOn ? "sun.max.fill" : "sun.max")
+                            Image(systemName: s.alsStreaming ? "sun.max.fill" : "sun.max")
                                 .foregroundStyle(.orange)
-                            Text("ALS 光感：\(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") → 背光 \(s.blPct)%")
+                            Text("环境光：\(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") · 背光 \(s.blPct)%")
                                 .font(.caption.monospacedDigit())
                         }
                         HStack {

@@ -407,7 +407,7 @@ ssh "$TABLET" 'bash /tmp/opd-cam/install.sh && rm -rf /tmp/opd-cam'
 # 3. Display P3 持久化守护进程（大幅降低 120 Hz WindowServer 发热）
 bash tools/tablet/install-opd-colorspace.sh --deploy --host "$TABLET"
 
-# 4. OPDUnlock 后台服务 opd-unlockd（屏幕方向、长按电源键关机、自动亮度、充电上限、修改登录密码都要用它）
+# 4. OPDUnlock 后台服务 opd-unlockd（屏幕方向、长按电源键关机、充电上限、修改登录密码都要用它）
 rm -rf /tmp/opd-unlock && mkdir -p /tmp/opd-unlock
 zstd -dc releases/companion/OPDUnlock-kit.tar.zst | tar -xf - -C /tmp/opd-unlock
 scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"

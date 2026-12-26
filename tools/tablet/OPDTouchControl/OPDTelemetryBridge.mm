@@ -350,7 +350,7 @@ static const char *const kTsensNames[49] = {
         s.dpuDirectLive = raw.dpuDirectLive != 0;
         s.dpuRefreshHz = raw.dpuRefreshHz ? raw.dpuRefreshHz : 120;
         s.blPct = raw.blPct;
-        s.alsAutoOn = raw.alsAutoOn != 0;
+        s.alsStreaming = raw.alsStreaming != 0;
         s.alsLux = raw.alsLux;
         s.displayRotDeg = raw.displayRotDeg;
         s.intfFrame = raw.intfFrame;
@@ -505,8 +505,6 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
     return sysctlbyname(name, NULL, NULL, &v, sizeof(v)) == 0;
 }
 
-- (BOOL)readAlsEnable { return readSysctlInt("kern.opd2515.als_enable", 0) != 0; }
-- (BOOL)setAlsEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.als_enable", enable ? 1 : 0); }
 - (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable { return readSysctlInt("kern.opd2515.hall_enable", 0) != 0; }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 #include "../board/opd2515/package/Opd2515AuxProto.h"
@@ -1101,12 +1102,15 @@ void testEndOfChargeAsleep() {
     }
 }
 
-void testAutoBrightness() {
-    AutoBrightnessState st = {};
-    autoBrightnessInit(st, 55u);
-    st.enabled = true;
+void testAmbientLightReport() {
+    // Panel light is 129 lux * (pct / 100)^2.2: the table holds that curve at every 10% to 0.1 lux
+    for (uint32_t pct = 0u; pct <= 100u; pct += 10u) {
+        const double model = 129000.0 * std::pow(pct / 100.0, 2.2);
+        assert(std::fabs(oledLeakMilliLux(pct) - model) < 100.0);
+    }
+    for (uint32_t pct = 1u; pct <= 100u; ++pct) assert(oledLeakMilliLux(pct) >= oledLeakMilliLux(pct - 1u));
 
-    // One room (about 22 lux), measured at 20/40/60/80% panel level
+    // One room (about 22 lux) on OPD2515, read at five panel levels: what is left is the room
     const struct { uint32_t pct; int32_t raw; } kRoom[] = {
         { 5u, 22465 }, { 20u, 26805 }, { 40u, 40492 }, { 60u, 64083 }, { 80u, 101479 }
     };
@@ -1119,24 +1123,99 @@ void testAutoBrightness() {
     // A reading at or below zero is dark, and the subtraction cannot overflow
     assert(compensateUnderOledLux(0, 55u) == 0);
     assert(compensateUnderOledLux(INT32_MIN, 100u) == 0);
-    assert(luxToBrightnessPct(0) == 8u);
-    assert(luxToBrightnessPct(200000) == 46u);
-    assert(luxToBrightnessPct(5000000) == 100u);
 
-    // Bright outdoor spike -> steps up smoothly (+4%/step every >=250ms)
-    uint32_t out = 0u;
-    assert(autoBrightnessUpdate(st, 5000000, 55u, 1000u, &out));
-    assert(out == 59u);
-    // Too soon (100ms later) -> throttled
-    assert(!autoBrightnessUpdate(st, 5000000, 59u, 1100u, &out));
-    // 300ms later -> next step
-    assert(autoBrightnessUpdate(st, 5000000, 59u, 1300u, &out));
-    assert(out == 63u);
+    // Every reading of the room goes to macOS as the room's lux, whatever level macOS set
+    AmbientLightReport st = {};
+    ambientLightRestart(st);
+    uint32_t lux = 0u;
+    uint64_t ms = 5000u;
+    for (const auto &r : kRoom) {
+        assert(ambientLightReading(st, r.raw, r.pct, ms += 200u, &lux));
+        assert(lux >= 21u && lux <= 25u);
+    }
+    assert(st.reports == 5u && st.skipped == 0u);
+    // Lux are rounded: 71.0 at 100% from 200 raw, 0.4 -> 0, 0.5 -> 1
+    assert(ambientLightReading(st, 200000, 100u, ms, &lux) && lux == 71u);
+    assert(ambientLightReading(st, 400, 0u, ms, &lux) && lux == 0u);
+    assert(ambientLightReading(st, 500, 0u, ms, &lux) && lux == 1u);
 
-    // Dark room -> steps down slower (-2%/step every >=500ms)
-    assert(!autoBrightnessUpdate(st, 5000, 63u, 1600u, &out));
-    assert(autoBrightnessUpdate(st, 5000, 63u, 1900u, &out));
-    assert(out == 61u);
+    // After the screen comes on the sensor reads zero until it has integrated once (klog after each wake: raw=0, then the
+    // room). Those zeros are not a dark room.
+    ambientLightRestart(st);
+    lux = 99u;
+    assert(!ambientLightReading(st, 0, 20u, ms, &lux) && lux == 99u);
+    assert(ambientLightReading(st, 26805, 20u, ms + 300u, &lux) && lux == 23u);
+    // Later zeros are a dark room
+    assert(ambientLightReading(st, 0, 20u, ms + 600u, &lux) && lux == 0u);
+
+    // A dark room reads zero from the start: only the first kAlsStartZeros readings are left out
+    ambientLightRestart(st);
+    const uint32_t skipped = st.skipped;
+    for (uint32_t i = 0u; i < kAlsStartZeros; ++i) assert(!ambientLightReading(st, 0, 5u, ms + i, &lux));
+    assert(ambientLightReading(st, 0, 5u, ms + 2u, &lux) && lux == 0u);
+    assert(st.skipped == skipped + kAlsStartZeros);
+}
+
+void testAmbientLightTicks() {
+    // macOS gets a sample every report interval (the timer of Opd2515AmbientLight). Before the stream has given one,
+    // there is nothing to send.
+    AmbientLightReport st = {};
+    ambientLightRestart(st);
+    uint32_t lux = 77u;
+    uint64_t ms = 10000u;
+    for (int i = 0; i < 20; ++i) assert(!ambientLightTick(st, ms += 200u, &lux));
+    assert(lux == 77u && st.reports == 0u);
+
+    // The stream sends a reading only when it changes: a steady room still reaches macOS every interval
+    assert(ambientLightReading(st, 40492, 40u, ms, &lux) && lux == 23u);
+    for (int i = 0; i < 10; ++i) {
+        lux = 0u;
+        assert(ambientLightTick(st, ms += 200u, &lux) && lux == 23u);
+    }
+    assert(st.reports == 1u);
+
+    // A dark room at wake: the stream gives one or two zeros and then nothing more. A zero goes to macOS
+    // kAlsStartZeroMs after the first, as a tick or as a later reading, so CoreBrightness gets its first sample.
+    ambientLightRestart(st);
+    const uint64_t t0 = ms += 200u;
+    assert(!ambientLightReading(st, 0, 30u, t0, &lux));
+    assert(!ambientLightTick(st, t0 + 200u, &lux));
+    assert(!ambientLightReading(st, 0, 30u, t0 + 400u, &lux));
+    assert(!ambientLightTick(st, t0 + kAlsStartZeroMs - 1u, &lux));
+    lux = 99u;
+    assert(ambientLightTick(st, t0 + kAlsStartZeroMs, &lux) && lux == 0u && st.started && st.reports == 2u);
+    assert(ambientLightTick(st, t0 + kAlsStartZeroMs + 200u, &lux) && lux == 0u && st.reports == 2u);
+
+    // One zero, then the second only after kAlsStartZeroMs: that one is the dark room
+    ambientLightRestart(st);
+    assert(!ambientLightReading(st, 0, 30u, t0, &lux));
+    lux = 99u;
+    assert(ambientLightReading(st, 0, 30u, t0 + kAlsStartZeroMs, &lux) && lux == 0u);
+
+    // A room that lights up within the wait is sent as it is, and no zero goes out
+    ambientLightRestart(st);
+    assert(!ambientLightReading(st, 0, 30u, t0, &lux));
+    assert(ambientLightReading(st, 30000, 30u, t0 + 500u, &lux) && lux == 21u);
+    assert(ambientLightTick(st, t0 + 2000u, &lux) && lux == 21u);
+
+    // The stream restarts with the screen: the last room is not sent again before a new reading
+    ambientLightRestart(st);
+    assert(!ambientLightTick(st, t0 + 5000u, &lux));
+}
+
+void testAmbientLightInterval() {
+    // corebrightnessd's ReportInterval runs the stream: 200000 us with the display on, 0 with it off
+    assert(ambientLightStreamWanted(200000u, false, false));
+    assert(!ambientLightStreamWanted(0u, false, false));
+    // A system wake that leaves the screen off, and a sleeping system, keep it off whatever macOS asked for
+    assert(!ambientLightStreamWanted(200000u, false, true));
+    assert(!ambientLightStreamWanted(200000u, true, false));
+    assert(!ambientLightStreamWanted(200000u, true, true));
+    // The service's timer runs at the interval, within 100 ms .. 1 s, and not at all for 0
+    assert(ambientLightTickUs(0u) == 0u);
+    assert(ambientLightTickUs(200000u) == 200000u && ambientLightTickUs(378080u) == 378080u);
+    assert(ambientLightTickUs(1u) == 100000u && ambientLightTickUs(5000000u) == 1000000u);
+    assert(ambientLightTickUs(UINT32_MAX) == 1000000u);
 }
 
 void testHallCover() {
@@ -1176,8 +1255,10 @@ int main() {
     testShownSoc();
     testChargeToFull();
     testEndOfChargeAsleep();
-    testAutoBrightness();
+    testAmbientLightReport();
+    testAmbientLightTicks();
+    testAmbientLightInterval();
     testHallCover();
-    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A3.4 end of charge + recharge, A2.3 ambient light for macOS, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

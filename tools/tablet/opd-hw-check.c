@@ -166,9 +166,9 @@ static void printJson(const Opd2515CoreTelemetryV1 *c, const Opd2515SubsysSnapsh
            c->batValid, c->socPct, c->dischg, c->usbOnline, c->chgSusp,
            c->chgLimitOn, c->chgLimitPct, c->chgLimitPaused,
            c->vbatMv, c->ibatMa, c->powerMw, c->batCentiC / 100.0, c->vbusMv, c->ibusMa);
-    printf("  \"sensors\": {\"alsAutoOn\": %u, \"alsLux\": %d, \"accelMmS2\": [%d,%d,%d], "
+    printf("  \"sensors\": {\"alsStreaming\": %u, \"alsLux\": %d, \"accelMmS2\": [%d,%d,%d], "
            "\"imuOrient\": %d, \"hallEnable\": %u, \"hallClosed\": %u, \"rtcValid\": %u},\n",
-           c->alsAutoOn, c->alsLux, c->accelMmS2[0], c->accelMmS2[1], c->accelMmS2[2],
+           c->alsStreaming, c->alsLux, c->accelMmS2[0], c->accelMmS2[1], c->accelMmS2[2],
            (int)c->imuOrient, c->hallEnable, c->hallClosed, c->rtcValid);
     printf("  \"health\": {\"smmuErrCount\": %u, \"subsysCount\": %u, \"faultMask\": %u, \"smmuCbFsr\": [",
            c->smmuErrCount, s->count, s->faultMask);
@@ -224,7 +224,7 @@ static void printTable(const Opd2515CoreTelemetryV1 *c, const Opd2515SubsysSnaps
            c->usbOnline, c->chgLimitOn ? "ON" : "OFF", c->chgLimitPct,
            c->chgLimitPaused ? ",PAUSED" : "");
     printf("  %sSensors%s ALS=%s(%d lux)  Hall=%s(%s)  IMU=[%d,%d,%d] o=%d  RTC=%s\n",
-           C_DIM, C_RST, c->alsAutoOn ? "ON" : "OFF", c->alsLux,
+           C_DIM, C_RST, c->alsStreaming ? "ON" : "OFF", c->alsLux,
            c->hallEnable ? "ON" : "OFF", c->hallClosed ? "CLOSED" : "OPEN",
            c->accelMmS2[0], c->accelMmS2[1], c->accelMmS2[2], (int)c->imuOrient,
            c->rtcValid ? "VALID" : "UNSET");

@@ -788,10 +788,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 if want != (self.kbdController?.isVisible ?? false) {
                     self.kbdController?.toggle()
                 }
-            case "als_enable":
-                self.telemetry.setAlsEnable(value == "1")
             case "charge_limit":
                 self.telemetry.setChargeLimit(enabled: value == "1")
+            case "open_displays":
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+                    NSWorkspace.shared.open(url)
+                }
             default:
                 break
             }
@@ -1062,7 +1064,6 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private func syncControlWidgets() {
         store.bridge.syncControlWidgetState(
             withKeyboardVisible: kbdController?.isVisible ?? false,
-            alsEnable: telemetry.alsEnable,
             chargeLimitOn: telemetry.chargeLimitOn,
             chargeLimitPct: Int32(telemetry.chargeLimitPct)
         )

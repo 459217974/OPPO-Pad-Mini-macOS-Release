@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KERNEL = kext.KERNEL
 AMFI = "com.apple.driver.AppleMobileFileIntegrity"
 FAIRPLAY = "com.apple.driver.FairPlayIOKit"
-NAMES = ("hid-device", "legacy-display", "net-ether", "software-aes", "usb-xhci")
+NAMES = ("hid-device", "hid-event-service", "legacy-display", "net-ether", "software-aes", "usb-xhci")
 BACKLIGHT = ("__ZN17AppleARMBacklight10gMetaClassE", "__ZN17AppleARMBacklight9metaClassE",
              "__ZN17AppleARMBacklightC2EPK11OSMetaClass", "__ZN17AppleARMBacklightD2Ev")
 LC_SEGMENT_64 = 0x19
