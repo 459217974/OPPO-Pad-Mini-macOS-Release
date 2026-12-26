@@ -292,7 +292,7 @@ static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
         return;
     }
     if (edge == opd_kbd_hid::TouchEdge::none || !self.onTouchScreenEdge) return;
-    self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _edges.normX, _edges.normY);
+    self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _edges.normX, _edges.normY, _edges.moved);
 }
 
 - (BOOL)hasExternalHardwareKeyboard { return _externalKeyboards.count > 0; }

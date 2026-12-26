@@ -621,6 +621,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         kbdController = kbd
         focusMonitor = focus
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
+        kbd.onManualShow = { [weak focus] in focus?.noteManualShow() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
         // The control center draws the keyboard only while OPDKeyboard is not running. It starts the same way in
         // every session: the input focus alone shows and hides it, from the first moment.

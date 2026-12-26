@@ -73,12 +73,18 @@ enum class TouchEdge { none, down, up, extraDown };
 /// fingers that join others on the glass. The driver keeps each finger in one slot while it is down.
 class TouchEdgeTracker {
 public:
+    /// How far, in panel units (the pixels of the display), the finger of a tap may travel: 12 points at 2x.
+    static constexpr int32_t kTapSlop = 24;
+
     /// Where the first finger went down. `up` leaves it alone.
     double normX = 0.0;
     double normY = 0.0;
     /// Where the finger of the last `extraDown` went down.
     double extraX = 0.0;
     double extraY = 0.0;
+    /// The touch is no tap: the finger of its `down` traveled more than kTapSlop, lifted before the others, or
+    /// other fingers joined it; or fingers landed together. False from a `down` until one of those happens.
+    bool moved = false;
 
     /// The driver stops reading the panel while the display sleeps, so the lifting of a
     /// finger can go unreported.
@@ -93,32 +99,55 @@ public:
         if (!report || length < opd2515_touch::kTouchReportLen) return TouchEdge::none;
         uint32_t mask = 0u;
         const uint8_t *added = nullptr;
+        uint32_t addedSlot = 0u;
         uint32_t addedCount = 0u;
+        const uint8_t *first = nullptr;
         for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
             const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
             if ((slot[0] & opd2515_touch::kFlagTip) == 0u) continue;
             mask |= 1u << i;
+            if (i == firstSlot_) first = slot;
             if ((mask_ & (1u << i)) != 0u) continue;
             added = slot;
+            addedSlot = i;
             ++addedCount;
         }
         const uint32_t prev = mask_;
         mask_ = mask;
         if (prev != 0u && mask == 0u) return TouchEdge::up;
+        if (prev != 0u && (addedCount != 0u || !first || isFar(first))) moved = true;
         // Fingers landing together are a gesture, not a tap.
-        if (addedCount != 1u) return TouchEdge::none;
+        if (addedCount != 1u) {
+            if (prev == 0u && addedCount > 1u) moved = true;
+            return TouchEdge::none;
+        }
 
         const uint8_t rot = static_cast<uint8_t>(opd2515_kbd::normalizeRotationDeg(rotationDeg()) / 90);
         int32_t lx = 0, ly = 0, maxX = 0, maxY = 0;
-        opd2515_touch::physToLogicalPx(added[2] | (added[3] << 8), added[4] | (added[5] << 8), rot, lx, ly);
+        opd2515_touch::physToLogicalPx(rawX(added), rawY(added), rot, lx, ly);
         opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
         (prev != 0u ? extraX : normX) = maxX > 0 ? static_cast<double>(lx) / maxX : 0.0;
         (prev != 0u ? extraY : normY) = maxY > 0 ? static_cast<double>(ly) / maxY : 0.0;
-        return prev != 0u ? TouchEdge::extraDown : TouchEdge::down;
+        if (prev != 0u) return TouchEdge::extraDown;
+        firstSlot_ = addedSlot;
+        downX_ = rawX(added);
+        downY_ = rawY(added);
+        moved = false;
+        return TouchEdge::down;
     }
 
 private:
+    static int32_t rawX(const uint8_t *slot) { return slot[2] | (slot[3] << 8); }
+    static int32_t rawY(const uint8_t *slot) { return slot[4] | (slot[5] << 8); }
+    bool isFar(const uint8_t *slot) const {
+        const int32_t dx = rawX(slot) - downX_, dy = rawY(slot) - downY_;
+        return dx * dx + dy * dy > kTapSlop * kTapSlop;
+    }
+
     uint32_t mask_ = 0u;
+    uint32_t firstSlot_ = opd2515_touch::kMaxContacts;
+    int32_t downX_ = 0;
+    int32_t downY_ = 0;
 };
 
 } // namespace opd_kbd_hid

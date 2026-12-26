@@ -32,7 +32,7 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
 final class MockKeyboardHID: OPDKeyboardHID {
     let mode: UInt32 = 1
     let hasExternalHardwareKeyboard = false
-    var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
+    var onTouchScreenEdge: ((Bool, Double, Double, Bool) -> Void)?
     var onExtraTouchDown: ((Double, Double) -> Void)?
     let isTouchScreenReadable = true
     var isTouchScreenTouched = false

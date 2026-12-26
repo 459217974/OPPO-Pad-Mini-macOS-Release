@@ -3,6 +3,7 @@
 
 #include "../tools/tablet/OPDKeyboard/OPDKeyboardHIDCore.h"
 
+#include <array>
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -136,6 +137,55 @@ static void testFingerJoiningOthers() {
     assert(t.feed(palm, sizeof(palm), rotation) == TouchEdge::down);
 }
 
+// The lift of a touch tells whether it was a tap: OPDFocusMonitor looks at the focus again only after one.
+static void testTapTravel() {
+    const uint8_t none[opd2515_touch::kTouchReportLen] = {1};
+    const int slop = TouchEdgeTracker::kTapSlop;
+    auto at = [](unsigned slot, int x, int y) {
+        std::array<uint8_t, opd2515_touch::kTouchReportLen> r{};
+        r[0] = 1;
+        setFinger(r.data(), slot, x, y);
+        return r;
+    };
+    TouchEdgeTracker t;
+    const auto rotation = [] { return 0; };
+
+    // A tap: the finger wobbles within the slop and lifts.
+    auto down = at(2, 800, 1200), wobble = at(2, 800 + slop, 1200);
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::down && !t.moved);
+    assert(t.feed(wobble.data(), wobble.size(), rotation) == TouchEdge::none && !t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up && !t.moved);
+
+    // A drag or a scroll: the finger travels farther, even when it comes back before lifting.
+    auto far = at(2, 800, 1200 + slop + 1);
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::down && !t.moved);
+    assert(t.feed(far.data(), far.size(), rotation) == TouchEdge::none && t.moved);
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::none && t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up && t.moved);
+
+    // The next touch starts as a tap again.
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::down && !t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up && !t.moved);
+
+    // Another finger joins (the five-finger gesture begins this way), or the first one lifts before the other.
+    auto both = at(2, 800, 1200);
+    setFinger(both.data(), 3, 300, 300);
+    auto other = at(3, 300, 300);
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::down);
+    assert(t.feed(both.data(), both.size(), rotation) == TouchEdge::extraDown && t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up && t.moved);
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::down && !t.moved);
+    assert(t.feed(both.data(), both.size(), rotation) == TouchEdge::extraDown);
+    assert(t.feed(other.data(), other.size(), rotation) == TouchEdge::none && t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up && t.moved);
+
+    // Fingers that land together.
+    assert(t.feed(down.data(), down.size(), rotation) == TouchEdge::down && !t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up);
+    assert(t.feed(both.data(), both.size(), rotation) == TouchEdge::none && t.moved);
+    assert(t.feed(none, sizeof(none), rotation) == TouchEdge::up && t.moved);
+}
+
 // The password field of the login window is centered near the bottom edge, whichever way the tablet is
 // held: 110 pt up on the 1260 pt tall portrait screen, 84 pt up on the 840 pt tall landscape screen.
 // OPDFocusMonitor turns these positions into screen points.
@@ -177,6 +227,7 @@ int main() {
     testExternalKeyboardFilter();
     testTouchEdges();
     testFingerJoiningOthers();
+    testTapTravel();
     testCornerFollowsRotation();
     testPasswordFieldPositionFollowsRotation();
     puts("PASS: kbd_hid_core_host_test");

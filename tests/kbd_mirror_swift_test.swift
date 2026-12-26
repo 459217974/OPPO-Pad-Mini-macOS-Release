@@ -8,7 +8,7 @@ import AppKit
 private final class RecordingHID: OPDKeyboardHID {
     nonisolated let mode: UInt32 = 1
     nonisolated let hasExternalHardwareKeyboard = false
-    nonisolated(unsafe) var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
+    nonisolated(unsafe) var onTouchScreenEdge: ((Bool, Double, Double, Bool) -> Void)?
     nonisolated(unsafe) var onExtraTouchDown: ((Double, Double) -> Void)?
     nonisolated let isTouchScreenReadable = true
     nonisolated let isTouchScreenTouched = false

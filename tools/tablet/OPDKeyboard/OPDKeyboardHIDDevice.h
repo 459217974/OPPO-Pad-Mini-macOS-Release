@@ -13,7 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t mode;
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
 
-@property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
+@property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY, BOOL moved);
 @property (nonatomic, copy, nullable) void (^onExtraTouchDown)(double normX, double normY);
 @property (nonatomic, readonly) BOOL isTouchScreenReadable;
 @property (nonatomic, readonly) BOOL isTouchScreenTouched;

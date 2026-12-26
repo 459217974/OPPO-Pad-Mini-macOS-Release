@@ -87,6 +87,7 @@ final class OPDKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         keyboard = kbd
         self.focus = focus
         kbd.onManualDismiss = { [weak self] in self?.focus?.noteManualDismiss() }
+        kbd.onManualShow = { [weak self] in self?.focus?.noteManualShow() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
 
         hid.onToggleKeyboardRequested = { [weak self] in

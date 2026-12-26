@@ -8,6 +8,8 @@
 //   - Accessibility: the focused element, its process, kind and frame.
 //   - Secure Event Input and the process that holds it. A system prompt (loginwindow, SecurityAgent,
 //     coreautha) holds it while its password field has the focus, and needs no permission to be seen.
+//     loginwindow can keep holding it after the screen is unlocked (a known macOS issue); the system-wide
+//     focus on an element of another process tells such a stale hold apart.
 //
 // Compiled standalone by tests/kbd_focus_core_swift_test.swift.
 
@@ -46,20 +48,30 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
 
 /// What kind of process a focused element or the holder of Secure Event Input belongs to.
 enum OPDInputOwner: Equatable, Sendable {
-    /// A password prompt drawn by macOS itself: loginwindow (lock screen, login window), SecurityAgent and
-    /// its helpers (authorization dialogs, login window plug-ins), coreautha (LocalAuthentication).
-    case systemPrompt
+    /// loginwindow: the lock screen and the login window, with the password field at the bottom middle of the screen.
+    case loginwindow
+    /// Another password prompt drawn by macOS itself: SecurityAgent and its helpers (authorization dialogs, login
+    /// window plug-ins), coreautha (LocalAuthentication).
+    case authorizationPrompt
     case app
 
-    private static let systemPromptNames: Set<String> = [
-        "loginwindow", "SecurityAgent", "SecurityAgentHelper", "coreautha",
-    ]
+    /// loginwindow, SecurityAgent and coreautha: the processes that draw the password prompts of macOS.
+    var isSystemPrompt: Bool { self != .app }
 
     /// `path` is the executable of the process, as proc_pidpath reports it.
     init(path: String) {
         let name = (path as NSString).lastPathComponent
-        let isSystem = path.hasPrefix("/System/") && (Self.systemPromptNames.contains(name) || name.hasPrefix("SecurityAgent"))
-        self = isSystem ? .systemPrompt : .app
+        guard path.hasPrefix("/System/") else {
+            self = .app
+            return
+        }
+        if name == "loginwindow" {
+            self = .loginwindow
+        } else if name == "coreautha" || name.hasPrefix("SecurityAgent") {
+            self = .authorizationPrompt
+        } else {
+            self = .app
+        }
     }
 }
 
@@ -91,9 +103,15 @@ enum OPDSecureInputHolder: Equatable, Sendable {
     var isSystemPrompt: Bool {
         switch self {
         case .unknown: return true
-        case .owner(let owner, _): return owner == .systemPrompt
+        case .owner(let owner, _): return owner.isSystemPrompt
         case .none: return false
         }
+    }
+
+    /// loginwindow holds it: the lock screen or the login window.
+    var isLoginwindow: Bool {
+        if case .owner(.loginwindow, _) = self { return true }
+        return false
     }
 
     /// An app holds it: its own password field, or a terminal with Secure Keyboard Entry and no field at all.
@@ -115,6 +133,16 @@ enum OPDAXScope: Equatable, Sendable {
     /// Anything else: the focus of one app, a notification of one app, a hit test, or a system-wide query that
     /// returned no element. On the lock screen an app answers for itself only, with no focus or a stand-in element.
     case app
+}
+
+/// What the query for the focused element of the whole system found in one look at the focus.
+enum OPDSystemWideAnswer: Equatable, Sendable {
+    /// The look did not ask it: the focus of one app, a notification of one app, or no Accessibility.
+    case notAsked
+    /// It failed or reported no element.
+    case nothing
+    /// An element of a process of this kind.
+    case element(OPDInputOwner)
 }
 
 /// What Accessibility says about the focused element.
@@ -155,11 +183,12 @@ enum OPDKeyboardFocusAction: Equatable, Sendable {
 enum OPDKeyboardFocusPolicy {
     static func verdict(ax: OPDAXFocus, secure: OPDSecureInputHolder) -> OPDFocusVerdict {
         if secure.isSystemPrompt {
-            // The password field of the prompt has the focus. Only the system-wide focus, reporting an element of
-            // a system prompt, can say that nothing there takes text. An app knows its own focus only, and the
-            // lock screen gives apps no focus or a stand-in element; what an app had before the lock is stale.
+            // The password field of the prompt has the focus. Only the system-wide focus, reporting an element of the
+            // process that holds Secure Event Input, can say that nothing there takes text. An app knows its own focus
+            // only, the lock screen gives apps no focus or a stand-in element, and what an app had before the lock is
+            // stale. `secure` is the holder as returned by effectiveHolder.
             switch ax {
-            case .noText(let scope) where speaksForPrompt(scope):
+            case .noText(let scope) where isHolder(scope, of: secure):
                 return .notFocused
             default:
                 return .focused(.password)
@@ -178,12 +207,28 @@ enum OPDKeyboardFocusPolicy {
         }
     }
 
-    /// The answer is the system-wide focus, and it is an element of a system prompt: the holder of Secure Event
-    /// Input, or the prompt it shares the screen with. In the login window loginwindow and SecurityAgent work
-    /// together, and the password field there belongs to SecurityAgent.
-    static func speaksForPrompt(_ scope: OPDAXScope) -> Bool {
-        guard case .system(let owner, _) = scope else { return false }
-        return owner == .systemPrompt
+    /// The answer is the system-wide focus, and it is an element of the process that holds Secure Event Input.
+    static func isHolder(_ scope: OPDAXScope, of secure: OPDSecureInputHolder) -> Bool {
+        guard case .system(_, let pid) = scope, let holder = secure.pid else { return false }
+        return pid == holder
+    }
+
+    /// Whether a hold of loginwindow is stale. The system-wide focus on an element of a process that draws no password
+    /// prompt shows that the interface of loginwindow is not in front. On the lock screen and in the login window the
+    /// system-wide focus is an element of loginwindow or SecurityAgent, or nothing. A look that did not ask the
+    /// system-wide focus keeps `wasStale`, what the last one found for the same hold.
+    static func loginwindowHoldIsStale(systemWide: OPDSystemWideAnswer, secure: OPDSecureInputHolder, wasStale: Bool) -> Bool {
+        guard secure.isLoginwindow else { return false }
+        switch systemWide {
+        case .element(let owner): return !owner.isSystemPrompt
+        case .nothing: return false
+        case .notAsked: return wasStale
+        }
+    }
+
+    /// The holder that the decisions go by: a stale hold of loginwindow counts as none.
+    static func effectiveHolder(_ secure: OPDSecureInputHolder, isStale: Bool) -> OPDSecureInputHolder {
+        isStale ? .none : secure
     }
 
     /// The layout for a field of `kind`: only a secure text field, or a password prompt of macOS, gets the
@@ -192,10 +237,29 @@ enum OPDKeyboardFocusPolicy {
         secure.isSystemPrompt ? .password : kind
     }
 
-    /// Whether the frame of a focused field tells where the field that takes the keys is. While a system prompt holds
-    /// them, only a field of a system prompt does.
-    static func fieldServes(owner: OPDInputOwner, secure: OPDSecureInputHolder) -> Bool {
-        !secure.isSystemPrompt || owner == .systemPrompt
+    /// Whether a focused field is the one that takes the keys, so that its frame tells where it is. While a system
+    /// prompt holds them, that is a password field of any system prompt process (in the login window loginwindow and
+    /// SecurityAgent work together, and the password field belongs to SecurityAgent), or a field of the holder itself.
+    static func fieldServes(owner: OPDInputOwner, kind: OPDInputContextKind, pid: pid_t, secure: OPDSecureInputHolder) -> Bool {
+        guard secure.isSystemPrompt else { return true }
+        guard owner.isSystemPrompt else { return false }
+        return kind == .password || pid == secure.pid
+    }
+
+    /// How long a keyboard shown by hand (five fingers, the menu bar, the control center) stays whatever the looks at
+    /// the focus find: the lift of the finger that asked for it, or a look begun before, does not put it away.
+    static let manualShowGrace: TimeInterval = 0.5
+
+    /// `sinceManualShow`: seconds since the keyboard was last shown by hand.
+    static func manualShowHolds(sinceManualShow: TimeInterval) -> Bool {
+        sinceManualShow < manualShowGrace
+    }
+
+    /// Whether the lift of the last finger has the focus looked at again. Only a tap does: a touch that dragged,
+    /// scrolled or had other fingers join moved no focus, and an app whose focus Accessibility cannot read would lose
+    /// the keyboard to every scroll.
+    static func looksAgainAfterLift(moved: Bool, sinceManualShow: TimeInterval) -> Bool {
+        !moved && !manualShowHolds(sinceManualShow: sinceManualShow)
     }
 
     /// `mayHide` is false for looks taken while the focus may still be moving, such as the moment a finger lands.
@@ -230,12 +294,19 @@ enum OPDKeyboardFocusPolicy {
 enum OPDFocusPlacement {
     static let margin: CGFloat = 8
 
-    /// What the keyboard keeps clear of while a system prompt has the focus: the field Accessibility reported, or,
-    /// when it did not, the password area of the lock screen and the login window. nil while no system prompt has it.
-    static func promptArea(field: CGRect?, isSystemPrompt: Bool, in screen: CGRect) -> CGRect? {
-        guard isSystemPrompt else { return nil }
+    /// Where the keyboard goes for the focus as it is now. `frame` is its docked or floating frame, `promptField` the
+    /// frame of the system prompt's field that takes the keys (nil for a field of an app or no field), `holder` the
+    /// holder of Secure Event Input as returned by OPDKeyboardFocusPolicy.effectiveHolder.
+    static func target(_ frame: CGRect, promptField: CGRect?, holder: OPDSecureInputHolder, in screen: CGRect) -> CGRect {
+        keyboardFrame(frame, clearOf: promptArea(field: promptField, holder: holder, in: screen), in: screen)
+    }
+
+    /// What the keyboard keeps clear of: the field of a system prompt that Accessibility reported, or, when it did not
+    /// and loginwindow holds the keys, the password area of the lock screen and the login window. The dialogs of
+    /// SecurityAgent and coreautha sit in the middle of the screen, clear of a keyboard at the bottom edge.
+    static func promptArea(field: CGRect?, holder: OPDSecureInputHolder, in screen: CGRect) -> CGRect? {
         if let field, !field.isEmpty { return field }
-        return defaultPromptArea(in: screen)
+        return holder.isLoginwindow ? defaultPromptArea(in: screen) : nil
     }
 
     /// The password area of the lock screen and the login window, centered at the bottom of the screen as it is

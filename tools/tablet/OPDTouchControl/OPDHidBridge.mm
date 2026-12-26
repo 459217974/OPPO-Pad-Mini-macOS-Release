@@ -915,7 +915,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         return;
     }
     if (edge == opd_kbd_hid::TouchEdge::none || !self.onTouchScreenEdge) return;
-    self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _touchEdges.normX, _touchEdges.normY);
+    self.onTouchScreenEdge(edge == opd_kbd_hid::TouchEdge::down, _touchEdges.normX, _touchEdges.normY, _touchEdges.moved);
 }
 
 - (BOOL)isTouchScreenReadable { return !_touchOpenFailed; }

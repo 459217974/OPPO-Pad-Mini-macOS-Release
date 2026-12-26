@@ -8,9 +8,10 @@ protocol OPDKeyboardHID: AnyObject {
     /// 1 = direct touch, 2 = absolute mouse, 4 = trackpad.
     var mode: UInt32 { get }
     var hasExternalHardwareKeyboard: Bool { get }
-    /// Reports the first finger down and the last finger up. Coordinates are normalized to the
-    /// upright display with a top-left origin.
-    var onTouchScreenEdge: ((Bool, Double, Double) -> Void)? { get set }
+    /// Reports the first finger down and the last finger up, with where the first finger went down. Coordinates are
+    /// normalized to the upright display with a top-left origin. The last value tells, on the lift, that the touch
+    /// was no tap: its finger moved more than a tap allows or other fingers joined it. It is false on the way down.
+    var onTouchScreenEdge: ((Bool, Double, Double, Bool) -> Void)? { get set }
     /// Reports a finger that goes down while others are on the glass, in the same coordinates.
     var onExtraTouchDown: ((Double, Double) -> Void)? { get set }
     /// False when the touch screen could not be opened, so none of the touches above are reported.

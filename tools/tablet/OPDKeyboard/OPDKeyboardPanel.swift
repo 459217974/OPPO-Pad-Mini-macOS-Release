@@ -1145,6 +1145,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     weak var focusMonitor: OPDFocusMonitor?
     var onAutoPopupSettingChanged: ((Bool) -> Void)?
     var onManualDismiss: (() -> Void)?
+    /// The keyboard was shown by hand: five fingers, the menu bar, the control center or the edge capsule.
+    var onManualShow: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
 
     /// Receives the visible state and settings after they change.
@@ -1335,6 +1337,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.keyView.clearOneShotModifiers()
             self.applyContextKind(ctxKind)
             self.windowAvoider.focusChanged()
+            self.refreshPlacement()
         }
         inputSources.onChange = { [weak self] in
             guard let self else { return }
@@ -1841,6 +1844,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             return
         }
         let tShowStart = CACurrentMediaTime()
+        // Looks at the focus pass a context; a show without one is asked for by hand.
+        if perfContext == nil { onManualShow?() }
         visibilityGeneration &+= 1
         keyView.acceptsKeys = true
         dismissPopover()
@@ -1850,7 +1855,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
         // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
         let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
-        applyContextKind(OPDKeyboardFocusPolicy.layoutKind(rawCtx, secure: OPDFocusMonitor.currentSecureHolder()))
+        applyContextKind(OPDKeyboardFocusPolicy.layoutKind(rawCtx, secure: secureHolder))
 
         // Update orientation flag before computing frame
         let scr = opdBuiltinNSScreen()
@@ -1985,7 +1990,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyboardViewDidHideVariants()
         keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
-        if !OPDFocusMonitor.currentSecureHolder().isSystemPrompt {
+        if !secureHolder.isSystemPrompt {
             applyContextKind(.normal)
         }
         bridge?.clearDirectTouchRect()
@@ -2058,18 +2063,31 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     var currentPanelFrame: NSRect { panel.frame }
 
+    /// The holder of Secure Event Input as the focus decisions see it (a stale hold of loginwindow counts as none).
+    private var secureHolder: OPDSecureInputHolder {
+        focusMonitor?.secureHolder() ?? OPDFocusMonitor.currentSecureHolder()
+    }
+
     /// The docked or floating frame, lifted above the field of a system prompt, whose window cannot make room itself.
-    /// Without the field's frame the keyboard keeps clear of the password area at the bottom middle of the screen;
-    /// the field of an app seen before the prompt took the keys says nothing about where the prompt is.
+    /// Without the field's frame the keyboard keeps clear of the password area at the bottom middle of the screen while
+    /// loginwindow holds the keys (OPDFocusPlacement.promptArea); the field of an app seen before the prompt took the
+    /// keys says nothing about where the prompt is.
     private func computeTargetFrame() -> NSRect {
         let frame = computeDesktopFrame()
         guard let screen = opdBuiltinNSScreen() else { return frame }
         let isFieldOfPrompt = focusMonitor?.lastFocusIsSystemPrompt == true
-        let area = OPDFocusPlacement.promptArea(
-            field: isFieldOfPrompt ? focusMonitor?.lastFocusedFrameInScreen : nil,
-            isSystemPrompt: isFieldOfPrompt || OPDFocusMonitor.currentSecureHolder().isSystemPrompt,
+        return OPDFocusPlacement.target(
+            frame,
+            promptField: isFieldOfPrompt ? focusMonitor?.lastFocusedFrameInScreen : nil,
+            holder: secureHolder,
             in: screen.frame)
-        return OPDFocusPlacement.keyboardFrame(frame, clearOf: area, in: screen.frame)
+    }
+
+    /// Moves a keyboard that is up to its place for the focus now: lifted above the password field of the lock
+    /// screen after the desktop's field had the focus, back to the bottom edge after the unlock, and so on.
+    func refreshPlacement() {
+        guard isRunning, isVisible, panel.frame != computeTargetFrame() else { return }
+        relayoutPanel(animated: false)
     }
 
     private func computeDesktopFrame() -> NSRect {
