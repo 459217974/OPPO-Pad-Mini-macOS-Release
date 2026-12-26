@@ -720,13 +720,28 @@ static void testVtWireBplistAndEncoderProps() {
             assert(bp.init(supParam.value, supParam.size));
 
             bool sawProfile = false, sawVbv = false, sawPrimaries = false, sawEntropy = false, sawHw = false;
+            bool sawTemporal = false, sawMinQp = false, sawMaxQp = false, sawDpbReq = false;
+            bool sawLowLatency = false, sawFieldCount = false, sawBitDepth = false, sawPriority = false;
+            bool sawMaxPixRate = false, sawNumCores = false;
             bool sawTargetProfile = false;
             const char *wantProfile = hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel";
+            uint32_t entries = 0;
             assert(bp.forEachDict(bp.top, [&](const char *k, uint64_t vi) {
+                ++entries;
                 if (!strcmp(k, "UsingHardwareAcceleratedVideoEncoder")) sawHw = true;
                 else if (!strcmp(k, "VBVMaxBitRate")) sawVbv = true;
                 else if (!strcmp(k, "ColorPrimaries")) sawPrimaries = true;
                 else if (!strcmp(k, "H264EntropyMode")) sawEntropy = true;
+                else if (!strcmp(k, "AllowTemporalCompression")) sawTemporal = true;
+                else if (!strcmp(k, "MinAllowedFrameQP")) sawMinQp = true;
+                else if (!strcmp(k, "MaxAllowedFrameQP")) sawMaxQp = true;
+                else if (!strcmp(k, "DPBRequirements")) sawDpbReq = true;
+                else if (!strcmp(k, "EnableLowLatencyRateControl")) sawLowLatency = true;
+                else if (!strcmp(k, "FieldCount")) sawFieldCount = true;
+                else if (!strcmp(k, "OutputBitDepth")) sawBitDepth = true;
+                else if (!strcmp(k, "Priority")) sawPriority = true;
+                else if (!strcmp(k, "MaxEncoderPixelRate")) sawMaxPixRate = true;
+                else if (!strcmp(k, "NumberOfCores")) sawNumCores = true;
                 else if (!strcmp(k, "ProfileLevel")) {
                     sawProfile = true;
                     bool sawEnum = false, sawRw = false, sawList = false;
@@ -757,10 +772,232 @@ static void testVtWireBplistAndEncoderProps() {
                 }
             }));
             assert(sawHw && sawProfile && sawVbv && sawPrimaries && sawTargetProfile);
+            assert(sawTemporal && sawMinQp && sawMaxQp && sawDpbReq);
+            assert(sawLowLatency && sawFieldCount && sawBitDepth && sawPriority && sawMaxPixRate && sawNumCores);
             assert(sawEntropy == !hevc);
+            assert(entries == (hevc ? 34u : 35u));   // every property listed, none cut by the builder's table
         };
         verifyEsup(false);
         verifyEsup(true);
+
+        // 7. VideoProcessing LowLatencyRateControl & VCPRealtimeEncoder passthrough constants
+        assert(!strcmp(kAvcEncoderId, "com.apple.videotoolbox.videoencoder.ave.avc"));
+        assert(!strcmp(kHevcEncoderId, "com.apple.videotoolbox.videoencoder.ave.hevc"));
+        static_assert(sizeof(kArmIoVmappleCompat) == 15, "exact 14-char arm-io,vmapple + NUL");
+        assert(strlen(kArmIoVmappleCompat) == 14);
+        assert(!strncmp(kArmIoVmappleCompat, "arm-io,vmapple", 14));
+        assert(strcmp(kArmIoVmappleCompat, "arm-io,vmapple1") != 0);
+
+        // 8. Standard 1024-byte Filler Data NAL (ITU-T H.264 NAL=12 / HEVC FD_NUT=38)
+        {
+            static_assert(kFillerNalPayloadBytes == 1024u && kFillerNalTotalBytes == 1028u, "filler size");
+            std::vector<uint8_t> h264(16 + kFillerNalTotalBytes, 0xaa);
+            // Empty input or insufficient capacity must leave size unchanged
+            assert(appendFillerNal(h264.data(), 0, uint32_t(h264.size()), false) == 0);
+            assert(appendFillerNal(h264.data(), 16, 16 + kFillerNalTotalBytes - 1, false) == 16);
+            // H.264 Filler Data NAL (NAL=12, 0x0c, 1022x 0xff, 0x80)
+            uint32_t outLen = appendFillerNal(h264.data(), 16, uint32_t(h264.size()), false);
+            assert(outLen == 16u + kFillerNalTotalBytes);
+            assert(be32(h264.data() + 16) == 1024u);
+            assert(h264[20] == 0x0cu);
+            for (uint32_t i = 21; i < 20 + 1023; ++i) assert(h264[i] == 0xffu);
+            assert(h264[20 + 1023] == 0x80u);
+
+            // HEVC Filler Data NAL (FD_NUT=38 -> 0x4c, 0x01, 1021x 0xff, 0x80)
+            std::vector<uint8_t> hevc(12 + kFillerNalTotalBytes, 0x55);
+            outLen = appendFillerNal(hevc.data(), 12, uint32_t(hevc.size()), true);
+            assert(outLen == 12u + kFillerNalTotalBytes);
+            assert(be32(hevc.data() + 12) == 1024u);
+            assert(hevc[16] == 0x4cu && hevc[17] == 0x01u);
+            for (uint32_t i = 18; i < 16 + 1023; ++i) assert(hevc[i] == 0xffu);
+            assert(hevc[16 + 1023] == 0x80u);
+        }
+
+        // 9. Virtual AVE DPB state machine + wire atom serialization (DecodedPictureBuffer + SWRCMetaData 5 keys)
+        {
+            DpbState st = {};
+            st.maxEntries = 3;
+
+            // First IDR without SetDPB -> 1 entry, NumberOfReferenceFrames == 0, frameNumber == 1 (0 means no frame)
+            advanceDpb(st, nullptr, true, false, 0, 30);
+            assert(st.count == 1);
+            assert(st.numberOfReferenceFrames() == 0);
+            assert(st.frameNumberFromIdr == 0);
+            assert(st.howManyShortTermFromIdr == 0);
+            assert(st.entries[0].frameNumber == 1 && st.entries[0].referenceType == 0);
+
+            // A zeroed state (startEncoder memsets it) numbers its first IDR 1 as well
+            {
+                DpbState zeroed;
+                memset(&zeroed, 0, sizeof zeroed);
+                zeroed.maxEntries = 3;
+                advanceDpb(zeroed, nullptr, true, false, 0, 30);
+                assert(zeroed.count == 1 && zeroed.entries[0].frameNumber == 1);
+            }
+
+            // Default P-frame without SetDPB -> matches macOS 27.3 VCPRealtimeEncoder single-entry schema
+            advanceDpb(st, nullptr, false, false, 1, 30);
+            assert(st.count == 1 && st.numberOfReferenceFrames() == 0);
+            assert(st.frameNumberFromIdr == 1 && st.howManyShortTermFromIdr == 1);
+            assert(st.entries[0].frameNumber == 2 && st.entries[0].frameNumberFromIdr == 1);
+            assert(st.entries[0].referenceType == 0 && st.entries[0].ptsValue == 1 && st.entries[0].ptsTimescale == 30);
+
+            // Serialize DecodedPictureBuffer into real FigAtom + single-object bplist00 and verify every key/value!
+            std::vector<uint8_t> atomBuf(8192, 0);
+            AtomOut ao(atomBuf.data(), uint32_t(atomBuf.size()));
+            const uint32_t dictAt = ao.begin(cc("dict"));
+            appendDpbAttachment(ao, st, 1280, 720);
+            ao.end(dictAt);
+            assert(ao.ok() && ao.size() > 512 && ao.size() < 4096);
+
+            auto readStrAtom = [](const Atom &a, char *dst, uint32_t dstCap) -> bool {
+                BplistView bp;
+                return a.type == cc("strk") && bp.init(a.body, a.size) && bp.readString(bp.top, dst, dstCap);
+            };
+            auto readIntAtom = [](const Atom &a, int64_t &out) -> bool {
+                BplistView bp;
+                return a.type == cc("nmbv") && bp.init(a.body, a.size) && bp.readInt64(bp.top, out);
+            };
+
+            Atom rootDict;
+            assert(find(atomBuf.data(), ao.size(), cc("dict"), rootDict));
+            Atom topKv;
+            assert(find(rootDict.body, rootDict.size, cc("keyv"), topKv));
+            const uint8_t *p = topKv.body, *end = topKv.body + topKv.size;
+            Atom kAtom, vAtom;
+            assert(next(p, end, kAtom) && next(p, end, vAtom));
+            char kName[64] = "";
+            assert(readStrAtom(kAtom, kName, sizeof kName) && !strcmp(kName, "DecodedPictureBuffer"));
+            assert(vAtom.type == cc("dict"));
+
+            bool sawFnIdr = false, sawLtIdr = false, sawStIdr = false, sawNumRef = false, sawRefs = false;
+            bool sawSwrcAck = false, sawSwrcRes = false, sawSwrcCadIdx = false, sawSwrcCadAnc = false, sawSwrcRefFn = false;
+            bool sawOrigW = false, sawOrigH = false, sawOrigSid = false;
+            bool sawRvraW = false, sawRvraH = false, sawRvraSid = false;
+            const uint8_t *dp = vAtom.body, *dend = vAtom.body + vAtom.size;
+            Atom kv;
+            while (next(dp, dend, kv)) {
+                assert(kv.type == cc("keyv"));
+                const uint8_t *kp = kv.body, *kend = kv.body + kv.size;
+                Atom ka, va;
+                assert(next(kp, kend, ka) && next(kp, kend, va));
+                assert(readStrAtom(ka, kName, sizeof kName));
+                int64_t iv = -999;
+                if (!strcmp(kName, "FrameNumberFromIDR")) { assert(readIntAtom(va, iv) && iv == 1); sawFnIdr = true; }
+                else if (!strcmp(kName, "LongTermFrameNumberFromIDR")) { assert(readIntAtom(va, iv) && iv == 0); sawLtIdr = true; }
+                else if (!strcmp(kName, "HowManyShortTermFromIDR")) { assert(readIntAtom(va, iv) && iv == 1); sawStIdr = true; }
+                else if (!strcmp(kName, "NumberOfReferenceFrames")) { assert(readIntAtom(va, iv) && iv == 0); sawNumRef = true; }
+                else if (!strcmp(kName, "DPBReferenceFrames")) {
+                    assert(va.type == cc("aray"));
+                    sawRefs = true;
+                    const uint8_t *ap = va.body, *aend = va.body + va.size;
+                    Atom item;
+                    assert(next(ap, aend, item) && item.type == cc("dict"));
+                    const uint8_t *ip = item.body, *iend = item.body + item.size;
+                    Atom ikv;
+                    while (next(ip, iend, ikv)) {
+                        const uint8_t *ikp = ikv.body, *ikend = ikv.body + ikv.size;
+                        Atom ika, iva;
+                        assert(next(ikp, ikend, ika) && next(ikp, ikend, iva));
+                        char ikName[64] = "";
+                        assert(readStrAtom(ika, ikName, sizeof ikName));
+                        if (!strcmp(ikName, "SWRCMetaData")) {
+                            assert(iva.type == cc("dict"));
+                            const uint8_t *sp = iva.body, *send = iva.body + iva.size;
+                            Atom skv;
+                            while (next(sp, send, skv)) {
+                                const uint8_t *skp = skv.body, *skend = skv.body + skv.size;
+                                Atom ska, sva;
+                                assert(next(skp, skend, ska) && next(skp, skend, sva));
+                                char skName[64] = "";
+                                assert(readStrAtom(ska, skName, sizeof skName) && readIntAtom(sva, iv) && iv == 0);
+                                if (!strcmp(skName, "Acknowledged")) sawSwrcAck = true;
+                                else if (!strcmp(skName, "Reserved")) sawSwrcRes = true;
+                                else if (!strcmp(skName, "CadenceIndex")) sawSwrcCadIdx = true;
+                                else if (!strcmp(skName, "CadenceAnchor")) sawSwrcCadAnc = true;
+                                else if (!strcmp(skName, "RefFrameNum")) sawSwrcRefFn = true;
+                            }
+                        } else if (!strcmp(ikName, "OriginalBuffer")) {
+                            assert(iva.type == cc("dict"));
+                            const uint8_t *op = iva.body, *oend = iva.body + iva.size;
+                            Atom okv;
+                            while (next(op, oend, okv)) {
+                                const uint8_t *okp = okv.body, *okend = okv.body + okv.size;
+                                Atom oka, ova;
+                                assert(next(okp, okend, oka) && next(okp, okend, ova));
+                                char okName[64] = "";
+                                assert(readStrAtom(oka, okName, sizeof okName) && readIntAtom(ova, iv));
+                                if (!strcmp(okName, "Width")) { assert(iv == 1280); sawOrigW = true; }
+                                else if (!strcmp(okName, "Height")) { assert(iv == 720); sawOrigH = true; }
+                                else if (!strcmp(okName, "IOSurfaceID")) { assert(iv == 0); sawOrigSid = true; }
+                            }
+                        } else if (!strcmp(ikName, "RVRABuffer")) {
+                            assert(iva.type == cc("dict"));
+                            const uint8_t *rp = iva.body, *rend = iva.body + iva.size;
+                            Atom rkv;
+                            while (next(rp, rend, rkv)) {
+                                const uint8_t *rkp = rkv.body, *rkend = rkv.body + rkv.size;
+                                Atom rka, rva;
+                                assert(next(rkp, rkend, rka) && next(rkp, rkend, rva));
+                                char rkName[64] = "";
+                                assert(readStrAtom(rka, rkName, sizeof rkName) && readIntAtom(rva, iv) && iv == 0);
+                                if (!strcmp(rkName, "Width")) sawRvraW = true;
+                                else if (!strcmp(rkName, "Height")) sawRvraH = true;
+                                else if (!strcmp(rkName, "IOSurfaceID")) sawRvraSid = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert(sawFnIdr && sawLtIdr && sawStIdr && sawNumRef && sawRefs);
+            assert(sawSwrcAck && sawSwrcRes && sawSwrcCadIdx && sawSwrcCadAnc && sawSwrcRefFn);
+            assert(sawOrigW && sawOrigH && sawOrigSid && sawRvraW && sawRvraH && sawRvraSid);
+
+            // Explicit SetDPB roundtrip via real bplist00 + LTR preservation on eviction: the entry echoes the first IDR
+            // (FrameNumber 1) as a short-term reference, and it survives both the parse and the advance
+            Plist pl;
+            int e0k[5] = {pl.string("FrameNumber"), pl.string("FrameNumberFromIDR"), pl.string("ReferenceType"),
+                          pl.string("PresentationTimestamp"), pl.string("PTSTimescale")};
+            int e0v[5] = {pl.integer(1), pl.integer(0), pl.integer(1), pl.integer(0), pl.integer(30)};
+            int e0 = pl.dict(e0k, e0v, 5);
+            int arr = pl.array(&e0, 1);
+            int dk[5] = {pl.string("FrameNumberFromIDR"), pl.string("LongTermFrameNumberFromIDR"),
+                         pl.string("HowManyShortTermFromIDR"), pl.string("NumberOfReferenceFrames"),
+                         pl.string("DPBReferenceFrames")};
+            int dv[5] = {pl.integer(0), pl.integer(0), pl.integer(1), pl.integer(0), arr};
+            int top = pl.dict(dk, dv, 5);
+            uint8_t buf[1024];
+            uint32_t sz = pl.write(top, buf, sizeof buf);
+            assert(sz > 40);
+            BplistView bp;
+            assert(bp.init(buf, sz));
+            DpbState parsed = {};
+            assert(parseDpbDict(bp, bp.top, parsed));
+            assert(parsed.count == 1 && parsed.entries[0].frameNumber == 1 && parsed.entries[0].referenceType == 1);
+
+            advanceDpb(st, &parsed, false, false, 2, 30);
+            assert(st.count == 2 && st.numberOfReferenceFrames() == 1);
+            assert(st.entries[0].frameNumber == 1 && st.entries[1].frameNumber == 3);
+
+            // SetDPB promotes Frame 2 to LTR (type 2), eviction respects maxEntries=3 and keeps LTR
+            DpbState ltrIn = {};
+            ltrIn.frameNumberFromIdr = 1;
+            ltrIn.longTermFromIdr = 1;
+            ltrIn.howManyShortTermFromIdr = 1;
+            ltrIn.count = 3;
+            ltrIn.entries[0] = {2, 1, 2, 1, 30};
+            ltrIn.entries[1] = {3, 2, 1, 2, 30};
+            ltrIn.entries[2] = {4, 3, 1, 3, 30};
+            advanceDpb(st, &ltrIn, false, false, 4, 30);
+            assert(st.count == 3);
+            assert(st.entries[0].frameNumber == 2 && st.entries[0].referenceType == 2);
+            assert(st.entries[1].frameNumber == 4 && st.entries[2].frameNumber == 5);
+
+            // Mid-stream IDR resets count to 1 while keeping strictly increasing frameNumber
+            advanceDpb(st, nullptr, true, false, 5, 30);
+            assert(st.count == 1 && st.numberOfReferenceFrames() == 0);
+            assert(st.entries[0].frameNumber == 6 && st.entries[0].frameNumberFromIdr == 0);
+        }
     }
 }
 
