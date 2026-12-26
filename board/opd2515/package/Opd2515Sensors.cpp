@@ -305,10 +305,11 @@ static void dispatchHallScreenAction(int wantOff) {
 __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, const char *srcTag) {
     if (!gSns || !gAlsReportLock) return;
-    const bool off = opd2515_buttons_is_screen_off() != 0;
     const uint32_t pct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
     uint32_t lux = 0u, n = 0u;
     IOLockLock(gAlsReportLock);
+    // Read under the lock: a reading that started before the stream stopped cannot mark a lux after the restart.
+    const bool off = opd2515_buttons_is_screen_off() != 0;
     bool sent = false;
     if (off) {
         gSns->alsReport.lastRawMilliLux = rawMilliLux;
@@ -1829,12 +1830,12 @@ extern "C" void opd2515_sensors_set_als_interval(uint32_t us) {
 
 // Each report interval of the sensor service (Opd2515AmbientLight): the sample due for macOS while the stream runs.
 extern "C" int opd2515_sensors_als_tick(void) {
-    if (!gSns || !gAlsReportLock || opd2515_buttons_is_screen_off()) return 0;
+    if (!gSns || !gAlsReportLock) return 0;
     const int32_t kind = gSns->activeAlsKind;
     if (kind < 0 || !gSns->slots[kind].active) return 0;
     uint32_t lux = 0u;
     IOLockLock(gAlsReportLock);
-    const bool due = opd2515_aux::ambientLightTick(gSns->alsReport, nowMs(), &lux);
+    const bool due = !opd2515_buttons_is_screen_off() && opd2515_aux::ambientLightTick(gSns->alsReport, nowMs(), &lux);
     if (due) opd2515_als_hid_due(lux);
     IOLockUnlock(gAlsReportLock);
     return due ? 1 : 0;

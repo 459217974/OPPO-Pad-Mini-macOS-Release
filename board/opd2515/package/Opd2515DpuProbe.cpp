@@ -2209,6 +2209,9 @@ void opd2515_dpu_set_backlight_dbv(uint32_t requested) {
         __atomic_store_n(&gBlCurPct, static_cast<int32_t>(opd2515_bl::pctFromDbv(level)), __ATOMIC_RELEASE);
         __atomic_store_n(&gBlTarget, level, __ATOMIC_RELEASE);
     }
+    // Pairs with the fence in opd2515_dpu_screen_on_done: either this request sees the display on and sends,
+    // or the screen-on path sees this level and sends it.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!opd2515_bl::sendsLevel(changed, opd2515_buttons_is_screen_off() != 0)) return;
     __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
@@ -2217,6 +2220,7 @@ void opd2515_dpu_set_backlight_dbv(uint32_t requested) {
 // The display counts as on (Opd2515Buttons cleared gScreenOff). A request kept while the panel was coming on goes out now.
 void opd2515_dpu_screen_on_done(void) {
     const uint32_t sent = __atomic_exchange_n(&gBlWakeSent, 0u, __ATOMIC_ACQ_REL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!opd2515_bl::resendsAfterWake(sent, __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))) return;
     __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
