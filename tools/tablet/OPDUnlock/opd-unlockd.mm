@@ -2,7 +2,7 @@
 // opd-unlockd — root LaunchDaemon for OPPO Pad Mini (OPD2515), always installed.
 //
 // Independent of the PIN lock screen: display orientation and scale for the login window, power preferences (long press,
-// automatic brightness, charge limit, cover), idle display-off, the audiomxd spin guard, making the login password
+// charge limit, cover), idle display-off, the audiomxd spin guard, making the login password
 // changeable, bringing /etc/kcpassword up to date after the password was changed, and checking and keeping "Require password
 // after display is turned off" (OPDScreenLockDelay.h), and starting the virtual keyboard on the lock screen of a restored
 // session (OPDSessionAgents.h).

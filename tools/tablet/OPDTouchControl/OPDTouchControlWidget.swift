@@ -278,6 +278,41 @@ struct OPDLandscapeOnlyControlWidget: ControlWidget {
     }
 }
 
+// MARK: - 6. Display Brightness
+
+// macOS sets the brightness and runs automatic brightness from the light sensor. The control keeps the kind of the former
+// automatic brightness switch, so a control already in Control Center opens System Settings > Displays.
+@available(macOS 26.0, *)
+struct OpenOPDDisplaySettingsIntent: AppIntent {
+    static var title: LocalizedStringResource = "打开显示器设置"
+    static var description = IntentDescription("在系统设置的显示器页面调节亮度和自动调节亮度。")
+
+    func perform() async throws -> some IntentResult {
+        DistributedNotificationCenter.default().postNotificationName(
+            kNotifControlAction,
+            object: "open_displays=1",
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        return .result()
+    }
+}
+
+@available(macOS 26.0, *)
+struct OPDDisplaySettingsControlWidget: ControlWidget {
+    static let kind: String = "org.unixnu.OPDTouchControl.AutoBrightnessToggle"
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: Self.kind) {
+            ControlWidgetButton(action: OpenOPDDisplaySettingsIntent()) {
+                Label("显示器", systemImage: "sun.max")
+            }
+        }
+        .displayName("OPD 显示器亮度")
+        .description("打开系统设置的显示器页面，调节亮度和自动调节亮度")
+    }
+}
+
 // MARK: - 7. 80% Charge Limit
 
 @available(macOS 26.0, *)
@@ -339,6 +374,7 @@ struct OPDTouchControlWidgetBundle: WidgetBundle {
         OPDRotationLockControlWidget()
         OPDAutoRotateControlWidget()
         OPDLandscapeOnlyControlWidget()
+        OPDDisplaySettingsControlWidget()
         OPDChargeLimitControlWidget()
     }
 }

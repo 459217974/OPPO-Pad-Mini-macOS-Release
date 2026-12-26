@@ -39,7 +39,7 @@
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
 
-extern "C" void opd2515_backlight_publish(int pct);
+extern "C" void opd2515_backlight_publish(uint32_t level);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
@@ -1372,7 +1372,7 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
     if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
-        opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
+        opd2515_backlight_publish(level);
 }
 
 void recordDcs(bool sent, uint32_t bit, const char *stage) {
@@ -1476,11 +1476,10 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
             (void)sendFpsBatchLocked(__atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE), FpsSend::Now);
         recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
-        int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
-        if (pct < 5) pct = 55;
+        // The level macOS last asked for, also while the display was off.
+        const uint32_t lvl = opd2515_bl::wakeLevel(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE));
+        const int32_t pct = static_cast<int32_t>(opd2515_bl::pctFromDbv(lvl));
         __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
-        uint32_t lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
-        if (lvl < 1u) lvl = 1u;
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
         bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
@@ -2197,15 +2196,21 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     out->faults    = gDir.faultCount + gPanelFaults.seen;
 }
 
-// The level macOS asked for (Opd2515Backlight). The panel keeps it across display sleep.
-void opd2515_dpu_set_backlight_pct(int requested) {
-    if (opd2515_buttons_is_screen_off()) return;
-    const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
-    if (opd2515_bl::dbv(pct) == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE)) return;
-    __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
-    __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
+// The level macOS asked for (Opd2515Backlight). While the display is off it is only kept: the wake sends it.
+void opd2515_dpu_set_backlight_dbv(uint32_t requested) {
+    const uint32_t level = opd2515_bl::clampDbv(requested);
+    const bool changed = level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
+    if (changed) {
+        __atomic_store_n(&gBlCurPct, static_cast<int32_t>(opd2515_bl::pctFromDbv(level)), __ATOMIC_RELEASE);
+        __atomic_store_n(&gBlTarget, level, __ATOMIC_RELEASE);
+    }
+    if (!opd2515_bl::sendsLevel(changed, opd2515_buttons_is_screen_off() != 0)) return;
     __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
+}
+
+uint32_t opd2515_dpu_get_backlight_dbv(void) {
+    return opd2515_bl::clampDbv(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE));
 }
 
 int opd2515_dpu_get_backlight_pct(void) {

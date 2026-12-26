@@ -790,6 +790,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 }
             case "charge_limit":
                 self.telemetry.setChargeLimit(enabled: value == "1")
+            case "open_displays":
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+                    NSWorkspace.shared.open(url)
+                }
             default:
                 break
             }

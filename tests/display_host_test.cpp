@@ -244,26 +244,76 @@ static void test_dci_p3_edid_chromaticity() {
 
 static void testNativeBrightness() {
     using namespace opd2515_bl;
-    assert(pctFromFixedNits(-1) == 5 && pctFromFixedNits(0) == 5);
-    assert(pctFromFixedNits(300 << 16) == 50 && pctFromFixedNits(INT32_MAX) == 100);
-    assert(pctFromSlider(0) == 5 && pctFromSlider(65536) == 100);
-    assert(pctFromSlider(UINT32_MAX) == 100 && dbv(100) == kDsiBlNormalMax);
-    for (int p = 5; p <= 100; ++p) {
-        assert(pctFromSlider(slider(p)) == static_cast<unsigned>(p));
-        assert(pctFromFixedNits((6 * p) << 16) == static_cast<unsigned>(p));
-        assert(dbv(p) > 0 && dbv(p) <= kDsiBlNormalMax);
-        if (p > 5) assert(dbv(p) > dbv(p-1));
+    static_assert(kMaxDbv == kDsiBlNormalMax && kMinDbv == dbv(kMinPct) && kMinDbv == 175u, "30 nits is DBV 175");
+    // The calibration table's 30, 120 and 600 nits
+    assert(dbvFromFixedNits(30 << 16) == 176u && dbvFromFixedNits(120 << 16) == 703u);
+    assert(dbvFromFixedNits(600 << 16) == kMaxDbv && dbvFromFixedNits(INT32_MAX) == kMaxDbv);
+    assert(dbvFromFixedNits(-1) == kMinDbv && dbvFromFixedNits(0) == kMinDbv && dbvFromFixedNits(1 << 16) == kMinDbv);
+    assert(dbvFromSlider(0) == kMinDbv && dbvFromSlider(kSliderMax) == kMaxDbv && dbvFromSlider(UINT32_MAX) == kMaxDbv);
+    // Every request is the nearest DBV: nits * 3515 / 600, from 30 to 600 nits in steps of 1/16 nit. Below about 300 nits
+    // every quarter nit is its own panel level, so a ramp from CoreBrightness moves in steps of about 1/6 nit instead of 6.
+    uint32_t prev = kMinDbv, levels = 0u;
+    for (uint32_t q = 30u * 16u; q <= 600u * 16u; ++q) {
+        const int32_t fixed = static_cast<int32_t>(q << 12);          // q / 16 nits in 16.16
+        const uint32_t want = static_cast<uint32_t>(std::lround(q / 16.0 * kMaxDbv / kMaxNits));
+        const uint32_t got = dbvFromFixedNits(fixed);
+        assert(got == (want < kMinDbv ? kMinDbv : want));
+        assert(got >= prev && got - prev <= 1u);
+        if (got != prev) ++levels;
+        prev = got;
+        if (q % 4u == 0u && q < 300u * 16u) assert(dbvFromFixedNits(static_cast<int32_t>((q + 4u) << 12)) > got);
     }
-    // Every level macOS asks for is the panel level: nits / 6 rounded, from 30 to 600 nits in steps of 1/4 nit. The
-    // backlight service passes each request on, so an EDR ramp (WindowServer's swap brightness 122.175 -> 124.99 nits
-    // when the screen wakes) shows as 20% -> 21% and the slider stays where macOS has it.
-    for (uint32_t q = 30u * 4u; q <= 600u * 4u; ++q) {
-        const int32_t fixed = static_cast<int32_t>(q << 14);          // q / 4 nits in 16.16
-        const uint32_t want = static_cast<uint32_t>(std::lround(q / 4.0 / 6.0));
-        assert(pctFromFixedNits(fixed) == (want < kMinPct ? kMinPct : want));
+    assert(levels == kMaxDbv - 176u + 1u);
+    // WindowServer's swap brightness when the screen wakes (an EDR ramp from 122.175 to 124.99 nits) is 16 panel levels
+    assert(dbvFromFixedNits(static_cast<int32_t>(122.175 * 65536)) == 716u);
+    assert(dbvFromFixedNits(static_cast<int32_t>(124.99 * 65536)) == 732u);
+    // What the backlight service publishes follows the level back: slider, nits and percentage
+    for (uint32_t d = kMinDbv; d <= kMaxDbv; ++d) {
+        assert(dbvFromSlider(sliderFromDbv(d)) == d);
+        assert(dbvFromFixedNits(static_cast<int32_t>((static_cast<uint64_t>(milliNitsFromDbv(d)) << 16) / 1000u)) >= d - 1u);
+        assert(std::abs(static_cast<int>(milliNitsFromDbv(d)) - static_cast<int>(std::lround(d * 600000.0 / kMaxDbv))) <= 1);
+        assert(pctFromDbv(d) == static_cast<uint32_t>(std::lround(d * 100.0 / kMaxDbv)));
     }
-    assert(pctFromFixedNits(static_cast<int32_t>(122.175 * 65536)) == 20u);
-    assert(pctFromFixedNits(static_cast<int32_t>(124.99 * 65536)) == 21u);
+    assert(milliNitsFromDbv(kMaxDbv) == 600000u && sliderFromDbv(kMaxDbv) == kSliderMax && pctFromDbv(kMaxDbv) == 100u);
+    for (int p = 5; p <= 100; ++p) assert(pctFromDbv(dbv(p)) == static_cast<uint32_t>(p));
+}
+
+static void testBrightnessWhileOff() {
+    using namespace opd2515_bl;
+    // The panel side of Opd2515Backlight and opd2515_dpu_set_backlight_dbv, and the level the wake restores
+    struct Panel {
+        bool off = false;
+        uint32_t target = dbv(55);
+        uint32_t sent = 0u;
+        uint32_t sends = 0u;
+        void request(uint32_t raw, bool nits) {
+            if (!keepsRequest(raw, off)) return;
+            const uint32_t level = nits ? dbvFromFixedNits(static_cast<int32_t>(raw)) : dbvFromSlider(raw);
+            const bool changed = level != target;
+            if (changed) target = level;
+            if (sendsLevel(changed, off)) { sent = target; ++sends; }
+        }
+        void wake() { off = false; sent = target = wakeLevel(target); ++sends; }
+    } p;
+    p.request(200u << 16, true);
+    assert(p.sent == 1172u && p.sends == 1u);
+    p.request(200u << 16, true);                   // the same level again sends nothing
+    assert(p.sends == 1u);
+    // The display goes off: macOS's zero is left out, and Power + Volume Up (macOS raises its level, the screen stays
+    // off) is kept for the wake without lighting the panel
+    p.off = true;
+    p.request(0u, true);
+    assert(p.target == 1172u && p.sends == 1u);
+    p.request(300u << 16, true);
+    assert(p.target == 1758u && p.sends == 1u && p.sent == 1172u);
+    p.request(kSliderMax / 4u, false);
+    assert(p.target == 879u && p.sends == 1u);
+    p.wake();
+    assert(p.sent == 879u && p.sends == 2u);
+    // With the display on a zero is the lowest level
+    p.request(0u, true);
+    assert(p.sent == kMinDbv && p.sends == 3u);
+    assert(wakeLevel(0u) == dbv(55) && wakeLevel(4094u) == kMaxDbv && wakeLevel(1u) == kMinDbv);
 }
 
 static void test_rgb_layer_max_scale() {
@@ -873,6 +923,7 @@ int main() {
     testFpsCheck();
     testMeasuredMode();
     testNativeBrightness();
+    testBrightnessWhileOff();
     test_fps_modes_and_batches();
     test_ulps_helpers();
     testScreenOffPacing();

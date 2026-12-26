@@ -3,7 +3,7 @@
 //   - A7:   PMK8550 Hardware RTC (PPID 0x061) + SDAM@7100 offset cell guard
 //   - A3.3: 80% Charge Limit hysteresis controller (SOCCP OUTPUT_SUSPEND prop=70)
 //   - A3.4: End of charge, automatic recharge and over-voltage stop (same prop=70, and prop=104)
-//   - A2.3: Under-OLED tcs3720 auto-brightness curve + hysteresis + smoothing
+//   - A2.3: Under-OLED tcs3720 readings for macOS without the panel's own light, and when each goes out
 //   - A2.4: bu52053nvx Hall magnetic cover open/close state machine
 //
 // Shared directly between kernel drivers and tests/aux_host_test.cpp (Gate C).
@@ -623,12 +623,15 @@ static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledP
 }
 
 // The first readings after the stream starts are zero until the sensor has integrated once; macOS would take them for a
-// dark room. A dark room keeps reading zero, so only this many are left out.
+// dark room. A dark room keeps reading zero, so only this many are left out, and for at most kAlsStartZeroMs after the
+// first of them: the stream sends a reading only when it changes, and CoreBrightness needs a first sample.
 constexpr uint32_t kAlsStartZeros = 2u;
+constexpr uint32_t kAlsStartZeroMs = 1000u;
 
 struct AmbientLightReport {
     uint32_t startZeros;      // zero readings left out since the stream started
     bool     started;         // a reading went to macOS since the stream started
+    uint64_t firstZeroMs;     // when the first of them came
     int32_t  lastRawMilliLux;
     int32_t  compMilliLux;    // last reading without panel light
     uint32_t lux;             // last lux reported
@@ -639,20 +642,52 @@ struct AmbientLightReport {
 static inline void ambientLightRestart(AmbientLightReport &st) {
     st.startZeros = 0u;
     st.started = false;
+    st.firstZeroMs = 0u;
+}
+
+static inline uint32_t ambientLightSend(AmbientLightReport &st, int32_t compMilliLux) {
+    st.started = true;
+    st.compMilliLux = compMilliLux;
+    st.lux = static_cast<uint32_t>((static_cast<int64_t>(compMilliLux) + 500) / 1000);
+    st.reports++;
+    return st.lux;
 }
 
 // One reading at panel level oledPct. Returns whether it goes to macOS, as *outLux.
-static inline bool ambientLightReading(AmbientLightReport &st, int32_t rawMilliLux, uint32_t oledPct, uint32_t *outLux) {
+static inline bool ambientLightReading(AmbientLightReport &st, int32_t rawMilliLux, uint32_t oledPct, uint64_t nowMs,
+                                       uint32_t *outLux) {
     st.lastRawMilliLux = rawMilliLux;
-    if (!st.started && rawMilliLux <= 0 && st.startZeros < kAlsStartZeros) {
-        st.startZeros++;
+    if (!st.started && rawMilliLux <= 0 && st.startZeros < kAlsStartZeros &&
+        (st.startZeros == 0u || nowMs - st.firstZeroMs < kAlsStartZeroMs)) {
+        if (st.startZeros++ == 0u) st.firstZeroMs = nowMs;
         st.skipped++;
         return false;
     }
-    st.started = true;
-    st.compMilliLux = compensateUnderOledLux(rawMilliLux, oledPct);
-    st.lux = static_cast<uint32_t>((static_cast<int64_t>(st.compMilliLux) + 500) / 1000);
-    st.reports++;
+    const uint32_t lux = ambientLightSend(st, compensateUnderOledLux(rawMilliLux, oledPct));
+    if (outLux) *outLux = lux;
+    return true;
+}
+
+// The light stream runs while the sensor service has a ReportInterval that is not 0, the system is awake and the screen is
+// on: a system wake can leave the screen off.
+constexpr bool ambientLightStreamWanted(uint32_t reportIntervalUs, bool systemAsleep, bool screenOff) {
+    return reportIntervalUs != 0u && !systemAsleep && !screenOff;
+}
+
+// The period of the service's timer for a ReportInterval: none for 0, otherwise the interval within 100 ms .. 1 s, so the
+// zero at the start goes out about kAlsStartZeroMs late at most.
+constexpr uint32_t ambientLightTickUs(uint32_t reportIntervalUs) {
+    return reportIntervalUs == 0u ? 0u : reportIntervalUs < 100000u ? 100000u : reportIntervalUs > 1000000u ? 1000000u
+                                                                                                           : reportIntervalUs;
+}
+
+// macOS gets a sample every report interval, as from a Mac's own sensor: the last one sent, or a dark room once the
+// zeros at the start have been left out for kAlsStartZeroMs and nothing else came. Returns whether one is due, as *outLux.
+static inline bool ambientLightTick(AmbientLightReport &st, uint64_t nowMs, uint32_t *outLux) {
+    if (!st.started) {
+        if (st.startZeros == 0u || nowMs - st.firstZeroMs < kAlsStartZeroMs) return false;
+        (void)ambientLightSend(st, 0);
+    }
     if (outLux) *outLux = st.lux;
     return true;
 }

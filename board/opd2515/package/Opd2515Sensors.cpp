@@ -239,7 +239,7 @@ struct SensorState {
     // A2.3 Ambient light for macOS (tcs3720 under-OLED pad_als / pad_wise_rgb / wise_rgb)
     opd2515_aux::AmbientLightReport alsReport;
     int32_t activeAlsKind; // -1 if none found, else kKindLight / kKindPadWiseRgb / kKindWiseRgb
-    volatile uint32_t alsWanted; // macOS asks for readings: the sensor service's ReportInterval is not 0
+    volatile uint32_t alsIntervalUs; // the sensor service's ReportInterval; until macOS sets one, the stream runs
 
     // A2.4 Hall magnetic cover (bu52053nvx msgId=770)
     opd2515_aux::HallCoverState hallState;
@@ -306,7 +306,7 @@ static void processAlsReading(int32_t rawMilliLux, const char *srcTag) {
     }
     const uint32_t pct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
     uint32_t lux = 0u;
-    if (!opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, pct, &lux)) return;
+    if (!opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, pct, nowMs(), &lux)) return;
     opd2515_als_hid_report(lux, rawMilliLux, pct);
     const uint32_t n = gSns->alsReport.reports;
     if (n <= 3u || n % 256u == 0u)
@@ -1402,13 +1402,14 @@ static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
     return sent;
 }
 
-// The light stream runs while macOS asks for readings and the screen is on.
+// The light stream runs while macOS asks for readings and the screen is on: a system wake leaves the screen off.
 static void alsApplyStream() {
     if (!gSns || !gAlsLock) return;
     IOLockLock(gAlsLock);
     const int32_t kind = gSns->activeAlsKind;
-    const bool want = __atomic_load_n(&gSns->alsWanted, __ATOMIC_ACQUIRE) != 0u &&
-                      __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) == 0u;
+    const bool want = opd2515_aux::ambientLightStreamWanted(__atomic_load_n(&gSns->alsIntervalUs, __ATOMIC_ACQUIRE),
+                                                            __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u,
+                                                            opd2515_buttons_is_screen_off() != 0);
     if (kind >= 0 && gSns->slots[kind].active != want) {
         if (want) opd2515_aux::ambientLightRestart(gSns->alsReport);
         (void)snsSetStream(static_cast<uint32_t>(kind), want, 0u);
@@ -1563,7 +1564,7 @@ extern "C" void opd2515_sensors_init(void) {
     orientFilterInit(gSns->orientFilter);
     opd2515_aux::hallCoverInit(gSns->hallState, true);
     gSns->activeAlsKind = -1;
-    gSns->alsWanted = 1u;
+    gSns->alsIntervalUs = 200000u;
     gSns->hallPendingOff = -1;
     gSns->pubOrient  = -1;
     gSns->accelOrientCommitMs = 0ULL;
@@ -1659,8 +1660,8 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
         }
         const int32_t kind = gSns->activeAlsKind;
         sm8845_usbcon_printf(
-            "\r\n[sns] als: wanted=%u stream=%u kind=%s raw=%d comp=%d mlux bl=%u%% lux=%u reports=%u skipped=%u\r\n",
-            __atomic_load_n(&gSns->alsWanted, __ATOMIC_ACQUIRE), kind >= 0 && gSns->slots[kind].active ? 1u : 0u,
+            "\r\n[sns] als: interval=%u us stream=%u kind=%s raw=%d comp=%d mlux bl=%u%% lux=%u reports=%u skipped=%u\r\n",
+            __atomic_load_n(&gSns->alsIntervalUs, __ATOMIC_ACQUIRE), kind >= 0 && gSns->slots[kind].active ? 1u : 0u,
             kind >= 0 ? kKindNames[kind] : "none", gSns->alsReport.lastRawMilliLux, gSns->alsReport.compMilliLux,
             static_cast<uint32_t>(opd2515_dpu_get_backlight_pct()), gSns->alsReport.lux, gSns->alsReport.reports,
             gSns->alsReport.skipped);
@@ -1732,6 +1733,8 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
                                  gSns->wasDoActiveBeforeSleep ? 1u : 0u,
                                  kind >= 0 && gSns->slots[kind].active ? 1u : 0u);
+        } else {
+            alsApplyStream(); // the screen came on after a system wake that left it off
         }
     }
 }
@@ -1796,10 +1799,18 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
 }
 
 // macOS's sensor service asks for readings (ReportInterval > 0) or for none (0, while the display is off).
-extern "C" void opd2515_sensors_set_als_wanted(int wanted) {
+extern "C" void opd2515_sensors_set_als_interval(uint32_t us) {
     if (!gSns) return;
-    __atomic_store_n(&gSns->alsWanted, wanted ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSns->alsIntervalUs, us, __ATOMIC_RELEASE);
     alsApplyStream();
+}
+
+// Each report interval of the sensor service (Opd2515AmbientLight): the sample due for macOS while the stream runs.
+extern "C" int opd2515_sensors_als_tick(uint32_t *outLux) {
+    if (!gSns || opd2515_buttons_is_screen_off()) return 0;
+    const int32_t kind = gSns->activeAlsKind;
+    if (kind < 0 || !gSns->slots[kind].active) return 0;
+    return opd2515_aux::ambientLightTick(gSns->alsReport, nowMs(), outLux) ? 1 : 0;
 }
 
 extern "C" int opd2515_sensors_set_hall_enable(int enable) {
