@@ -2625,6 +2625,122 @@ int main(void) {
 }
 """.replace("@FUNC@", func).replace("@OLAST@", olast))
 
+    def test_copies_keep_to_the_pages_of_each_map(self) -> None:
+        """Memory copied in from a 64-bit process is held as whole 16 KiB pages. Out-of-line memory of a message is
+        mapped as it is only when it is aligned to the receiver's pages; a copy put into kernel_map keeps only the 4 KiB
+        pages its data is on, the ones the kernel frees; a physical copy for a 16 KiB map spans whole 16 KiB."""
+        name = "0081-opd2515-vm-copies-keep-to-target-pages.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), ["osfmk/ipc/ipc_kmsg.c", "osfmk/vm/vm_map.c"])
+        hunks = _patch_hunks(name)
+        before = "".join(b for b, _ in hunks)
+        after = "".join(a for _, a in hunks)
+        self.assertIn("\t\t    (trunc_page(copy->offset) != copy->offset ||\n\t\t    round_page(dsc->size) != dsc->size)) {\n", before)
+        misaligned = re.search(r"\(copy->type == VM_MAP_COPY_ENTRY_LIST\) &&\n\t\t    \((.+?)\)\) \{\n\t\t\tmisaligned = TRUE;", after, re.S).group(1)
+        func = after[after.index("static void\nvm_map_copy_trim_to_target(\n"):]
+        func = func[:func.index("\n}\n") + 3]
+        # in vm_map_copyout_internal(), after vm_map_copy_adjust_to_target() for a copy of another page size
+        hook = next(a for b, a in hunks if "\t\t\tcopy = target_copy;\n\t\t}\n\t\tcopy_size = copy->size;\n\t}\n" in b)
+        self.assertRegex(hook, r"^\t\t\tcopy = target_copy;\n\t\t\}\n\t\tcopy_size = copy->size;\n"
+                               r"\t\tif \(VM_MAP_COPY_PAGE_SHIFT\(copy\) > VM_MAP_PAGE_SHIFT\(dst_map\)\) \{\n"
+                               r"(\t\t\t/\*[^\n]*\*/\n)?\t\t\tvm_map_copy_trim_to_target\(copy, dst_map\);\n\t\t\}\n\t\}\n")
+        self.assertIn("\tsize = VM_MAP_ROUND_PAGE(copy_map->size, PAGE_MASK);\n", before)
+        physcopy = re.search(r"\n\tsize = (VM_MAP_ROUND_PAGE\(copy_map->size,\s+MAX\(PAGE_MASK, VM_MAP_PAGE_MASK\(target_map\)\)\));\n",
+                             after).group(1)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define PAGE_MASK 0xfffull
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define trunc_page(x) ((uint64_t)(x) & ~PAGE_MASK)
+#define round_page(x) (((uint64_t)(x) + PAGE_MASK) & ~PAGE_MASK)
+#define vm_map_trunc_page(x, mask) ((uint64_t)(x) & ~(uint64_t)(mask))
+#define vm_map_round_page(x, mask) (((uint64_t)(x) + (mask)) & ~(uint64_t)(mask))
+#define VM_MAP_ROUND_PAGE(x, mask) vm_map_round_page(x, mask)
+typedef uint64_t vm_map_offset_t, vm_map_size_t;
+typedef struct { int shift; } *vm_map_t;
+#define VM_MAP_PAGE_SHIFT(map) ((map)->shift)
+#define VM_MAP_PAGE_MASK(map) ((1ull << (map)->shift) - 1)
+
+/* a copy: entries of whole pages in a row from the first one's start, as vm_map_copyin() makes them */
+struct entry { uint64_t start, end; };
+typedef struct {
+    struct { uint16_t page_shift; } cpy_hdr;
+    uint64_t offset, size;
+    int n;
+    struct entry e[8];
+} *vm_map_copy_t;
+#define VM_MAP_COPY_PAGE_SHIFT(copy) ((copy)->cpy_hdr.page_shift)
+#define VM_MAP_COPY_PAGE_MASK(copy) ((1ull << (copy)->cpy_hdr.page_shift) - 1)
+
+/* vm_map_copy_trim(): [trim_start, trim_end) from the first entry's start, clipped at the new page size, goes */
+static void vm_map_copy_trim(vm_map_copy_t copy, uint16_t new_shift, uint64_t trim_start, uint64_t trim_end) {
+    const uint64_t mask = (1ull << new_shift) - 1;
+    assert(copy->n > 0);
+    trim_start += copy->e[0].start;
+    trim_end += copy->e[0].start;
+    assert(!(trim_start & mask) && !(trim_end & mask));
+    struct entry kept[16];
+    int k = 0;
+    for (int i = 0; i < copy->n; i++) {
+        struct entry e = copy->e[i];
+        if (e.end <= trim_start || e.start >= trim_end) { kept[k++] = e; continue; }
+        if (e.start < trim_start) kept[k++] = (struct entry){e.start, trim_start};
+        if (e.end > trim_end) kept[k++] = (struct entry){trim_end, e.end};
+        copy->size -= (e.end < trim_end ? e.end : trim_end) - (e.start > trim_start ? e.start : trim_start);
+    }
+    assert(k <= 8);
+    memcpy(copy->e, kept, sizeof(kept[0]) * (size_t)k);
+    copy->n = k;
+}
+@FUNC@
+struct dsc { uint32_t size; };
+static int misaligned(vm_map_copy_t copy, const struct dsc *dsc, vm_map_t map) { return @MISALIGNED@; }
+static uint64_t physcopy_size(vm_map_copy_t copy_map, vm_map_t target_map) { return @PHYSCOPY@; }
+
+int main(void) {
+    __typeof__(*(vm_map_t)0) kernel = {12}, process = {14};
+    for (uint64_t offset = 0x100000; offset < 0x108000; offset += 0x400) {
+        for (uint64_t size = 1; size < 0xc000; size += 0x3ff) {
+            /* copied in from a 16 KiB map, in one to three entries of whole 16 KiB pages */
+            const uint64_t start = vm_map_trunc_page(offset, 0x3fff), end = vm_map_round_page(offset + size, 0x3fff);
+            for (int split = 0; split < 3; split++) {
+                __typeof__(*(vm_map_copy_t)0) copy = {{14}, offset, size, 0, {{0}}};
+                uint64_t at = start;
+                while (at < end) {
+                    uint64_t next = (split && at + 0x4000 * split < end) ? at + 0x4000 * split : end;
+                    copy.e[copy.n++] = (struct entry){at, next};
+                    at = next;
+                }
+                vm_map_copy_trim_to_target(&copy, &kernel);
+                assert(copy.offset == offset && copy.size == size && copy.cpy_hdr.page_shift == 12);
+                assert(copy.n > 0 && copy.e[0].start == trunc_page(offset) && copy.e[copy.n - 1].end == round_page(offset + size));
+                for (int i = 1; i < copy.n; i++) assert(copy.e[i].start == copy.e[i - 1].end);
+                /* what vm_map_copyout() maps is what the kernel frees: [trunc_page(addr), round_page(addr + size)) */
+                assert(round_page(offset + size) - trunc_page(offset) ==
+                       vm_map_round_page(copy.offset + copy.size, VM_MAP_COPY_PAGE_MASK(&copy)) - vm_map_trunc_page(copy.offset, VM_MAP_COPY_PAGE_MASK(&copy)));
+            }
+        }
+    }
+    __typeof__(*(vm_map_copy_t)0) empty = {{14}, 0x101000, 0, 1, {{0x100000, 0x104000}}};
+    vm_map_copy_trim_to_target(&empty, &kernel);
+    assert(empty.n == 1 && empty.cpy_hdr.page_shift == 14);
+
+    /* out-of-line memory: the tablet's buffers at 0x1000 and 0x2000 into a 16 KiB page are copied, not mapped */
+    const struct dsc big = {0x40000}, odd = {0x40100};
+    __typeof__(*(vm_map_copy_t)0) at1 = {{14}, 0x101000, 0x40000, 0, {{0}}}, at2 = {{14}, 0x102000, 0x40000, 0, {{0}}};
+    __typeof__(*(vm_map_copy_t)0) at4 = {{14}, 0x104000, 0x40000, 0, {{0}}};
+    assert(misaligned(&at1, &big, &process) && misaligned(&at2, &big, &process));
+    assert(!misaligned(&at4, &big, &process) && misaligned(&at4, &odd, &process));
+    assert(!misaligned(&at1, &big, &kernel) && misaligned(&at4, &odd, &kernel));
+    /* a physical copy for a 16 KiB map spans whole 16 KiB; for a 4 KiB map whole 4 KiB */
+    __typeof__(*(vm_map_copy_t)0) phys = {{12}, 0, 0x5000, 0, {{0}}};
+    assert(physcopy_size(&phys, &process) == 0x8000 && physcopy_size(&phys, &kernel) == 0x5000);
+    return 0;
+}
+""".replace("@FUNC@", func).replace("@MISALIGNED@", misaligned).replace("@PHYSCOPY@", physcopy))
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]

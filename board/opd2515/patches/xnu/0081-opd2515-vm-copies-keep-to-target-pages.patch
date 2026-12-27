@@ -1,0 +1,135 @@
+vm: copies between maps keep to the pages of each
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074), so memory copied in from a process
+is held as whole 16 KiB pages.
+
+- ipc_kmsg_copyout_ool_descriptor() maps out-of-line memory of a message as it is when it is aligned, and judged
+  that by the kernel's 4 KiB page. A buffer that starts 4 KiB- but not 16 KiB-aligned was mapped in whole 16 KiB
+  pages of the receiver, which so got the sender's memory around the data: 4096 bytes before and 12288 after for a
+  buffer at offset 0x1000 on the tablet, none on a Mac. Alignment is now judged by the receiver's pages; other
+  buffers take the copy into a fresh allocation, as on a Mac.
+- vm_map_copyout() of such a copy into kernel_map (IOKit takes matching dictionaries, registry paths and properties
+  out of line this way) mapped all its 16 KiB pages and returned the address of the data, and the kernel frees only
+  the 4 KiB pages the data is on: up to 24 KiB of kernel address space and a reference to the memory were lost with each call. The
+  copy is now trimmed to the 4 KiB pages of its data before it is mapped (vm_map_copy_trim_to_target).
+  vm_map_copy_adjust_to_target(), called there for the whole copy, trims nothing when the target's pages are
+  smaller.
+- vm_map_copy_to_physcopy() makes the new object for a map of 16 KiB pages whole pages of that map, not of the
+  kernel, so that the mapping does not reach past the object's end.
+
+The frame of vm_map_copyout_internal() stays 432 B; vm_map_copy_trim_to_target() is 64 B. Check on the tablet with
+"opd-vm16k-check DIR" and "opd-vm16k-check --kleak N" (tools/tablet/opd-vm16k-check.c).
+
+From vm-keep-copies-between-maps-to-the-pages-of-each.patch of yzddmr6 (commit 8b97e744);
+vm_map_copy_trim_to_target() here returns early for a copy of size 0.
+
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..d458116 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3804,9 +3804,15 @@ ipc_kmsg_copyout_ool_descriptor(
+ 			    dsc, dsc->size, (unsigned long long)copy->size, copy);
+ 		}
+ 
++		/*
++		 * Only alignment to the receiver's pages, which can be larger
++		 * than the kernel's, lets the copy be mapped as it is: a
++		 * mapping covers whole pages of the receiver, and would give
++		 * it the sender's memory around the data.
++		 */
+ 		if ((copy->type == VM_MAP_COPY_ENTRY_LIST) &&
+-		    (trunc_page(copy->offset) != copy->offset ||
+-		    round_page(dsc->size) != dsc->size)) {
++		    (vm_map_trunc_page(copy->offset, VM_MAP_PAGE_MASK(map)) != copy->offset ||
++		    vm_map_round_page(dsc->size, VM_MAP_PAGE_MASK(map)) != dsc->size)) {
+ 			misaligned = TRUE;
+ 		}
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index c4c0cc5..9ba1138 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -331,6 +331,10 @@ static boolean_t        vm_map_fork_copy(
+ 	vm_map_t          new_map,
+ 	int               vm_map_copyin_flags);
+ 
++static void             vm_map_copy_trim_to_target(
++	vm_map_copy_t   copy_map,
++	vm_map_t        target_map);
++
+ static kern_return_t    vm_map_remap_extract(
+ 	vm_map_t                map,
+ 	vm_map_offset_t         addr,
+@@ -11480,6 +11484,10 @@ vm_map_copyout_internal(
+ 			copy = target_copy;
+ 		}
+ 		copy_size = copy->size;
++		if (VM_MAP_COPY_PAGE_SHIFT(copy) > VM_MAP_PAGE_SHIFT(dst_map)) {
++			/* 16 KiB pages of a process copied out to a map of 4 KiB pages */
++			vm_map_copy_trim_to_target(copy, dst_map);
++		}
+ 	}
+ 
+ 	/*
+@@ -16918,8 +16926,12 @@ vm_map_copy_to_physcopy(
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
+ 
+-	/* allocate new VM object */
+-	size = VM_MAP_ROUND_PAGE(copy_map->size, PAGE_MASK);
++	/*
++	 * allocate new VM object: it spans whole pages of "target_map",
++	 * which can be larger than the kernel's
++	 */
++	size = VM_MAP_ROUND_PAGE(copy_map->size,
++	    MAX(PAGE_MASK, VM_MAP_PAGE_MASK(target_map)));
+ 	new_object = vm_object_allocate(size, VM_MAP_SERIAL_NONE);
+ 	assert(new_object);
+ 
+@@ -17115,6 +17127,46 @@ vm_map_copy_trim(
+ 	copy_map->cpy_hdr.page_shift = copy_page_shift;
+ }
+ 
++/*
++ * "copy_map" holds whole pages of the map it was copied in from, which are
++ * larger than the pages of "target_map" (16 KiB pages of a 64-bit process,
++ * 4 KiB pages of the kernel).  Whoever gets the data in "target_map" knows
++ * only of the target pages the data is on and gives back just those: keep
++ * only them, so that nothing else is mapped there and left behind.
++ * The copy's offset and size (of the data) stay; its page size becomes the
++ * target's.
++ */
++static void
++vm_map_copy_trim_to_target(
++	vm_map_copy_t   copy_map,
++	vm_map_t        target_map)
++{
++	uint16_t        target_page_shift = (uint16_t)VM_MAP_PAGE_SHIFT(target_map);
++	vm_map_offset_t target_page_mask = VM_MAP_PAGE_MASK(target_map);
++	vm_map_offset_t copy_page_mask = VM_MAP_COPY_PAGE_MASK(copy_map);
++	vm_map_size_t   size = copy_map->size;
++	vm_map_offset_t start, data_start, data_end, end;
++
++	if (size == 0) {
++		return;
++	}
++	start = vm_map_trunc_page(copy_map->offset, copy_page_mask);
++	data_start = vm_map_trunc_page(copy_map->offset, target_page_mask);
++	data_end = vm_map_round_page(copy_map->offset + size, target_page_mask);
++	end = vm_map_round_page(copy_map->offset + size, copy_page_mask);
++
++	if (data_end < end) {
++		vm_map_copy_trim(copy_map, target_page_shift,
++		    data_end - start, end - start);
++	}
++	if (start < data_start) {
++		vm_map_copy_trim(copy_map, target_page_shift,
++		    0, data_start - start);
++	}
++	copy_map->size = size;
++	copy_map->cpy_hdr.page_shift = target_page_shift;
++}
++
+ /*
+  * Make any necessary adjustments to "copy_map" to allow it to be
+  * mapped into "target_map".
