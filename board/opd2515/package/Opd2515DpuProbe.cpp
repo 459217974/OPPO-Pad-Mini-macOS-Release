@@ -364,7 +364,8 @@ void initPanelMask() {
     sm8845_usbcon_printf("[dpu] RC latch failed, restored panel configuration\r\n");
 }
 
-void pipesToPanel(bool waitFlush) {
+// True once the pipes have taken the boot loader's framebuffer.
+bool pipesToPanel(bool waitFlush) {
     for (uint32_t p = 0; p < 2u; ++p) {
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, static_cast<uint32_t>(kSplashPhys));
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, kPanelStride);
@@ -377,10 +378,11 @@ void pipesToPanel(bool waitFlush) {
     mmioWr32(gDir.mdss, kCtl0FlushOff, flush);
     if (waitFlush) {
         for (uint32_t i = 0; i < 60u; ++i) {
-            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & flush) == 0u) break;
+            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & flush) == 0u) return true;
             IODelay(500);
         }
     }
+    return false;
 }
 
 void restoreBank() {
@@ -396,6 +398,11 @@ void restoreBank() {
     if (gDir.va64) {
         mmioWr32(gDir.smmu, gDir.cbOff + 0x10u, gDir.found[0]);
     }
+}
+
+// Whether the display's bank still translates (SCTLR.M).
+bool bankTranslates() {
+    return gDir.smmu && gDir.cbOff && (mmioRd32(gDir.smmu, gDir.cbOff + 0x00u) & 1u) != 0u;
 }
 
 static volatile uint32_t gProbeBusy = 0;
@@ -1385,7 +1392,8 @@ int opd2515DpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "direct off") == 0) {
         opd2515_dpu_direct_undo();
-        sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to 0xfc800000 + CB%u original SCTLR\r\n", gDir.bank);
+        sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to the boot framebuffer, CB%u %s\r\n", gDir.bank,
+                             bankTranslates() ? "translation left on" : "SCTLR as found");
         return 1;
     }
     if (strcmp(arg, "colour") == 0 || strncmp(arg, "colour ", 7) == 0) {
@@ -1724,6 +1732,8 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
             gDir.flipCount, gDir.bank, fsr,
             mmioRd32(gDir.smmu, gDir.cbOff + 0x64u), mmioRd32(gDir.smmu, gDir.cbOff + 0x60u));
         opd2515_dpu_direct_undo();
+        if (bankTranslates())
+            sm8845_usbcon_printf("\r\n[dpu] CB%u translation left on: the pipes did not take the boot framebuffer\r\n", gDir.bank);
         return false;
     }
     const uint32_t useStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
@@ -1762,8 +1772,23 @@ void opd2515_dpu_direct_undo(void) {
     // Also called just before every restart: a store to a display without power would keep it from happening.
     const MdssUse use;
     if (use.ok) arefEnd(); // first: the flush below is only taken over with the next transfer, and the wait for it ends after 30 ms
-    if (gDir.mdss && use.ok) pipesToPanel(true);
-    if (gDir.smmu && gDir.cbOff && use.ok) restoreBank();
+    const uint32_t frame = gDir.mdss && use.ok ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
+    const bool left = gDir.mdss && use.ok && pipesToPanel(true);
+    if (!gDir.smmu || !gDir.cbOff || !use.ok) return;
+    // Without translation the scan-out addresses are the firmware's memory, so it goes off only once nothing reads them: the pipes took the
+    // boot loader's framebuffer, or the panel sleeps (asleep or in ULPS), no frame went out during the wait, and the next one takes it at its
+    // start. While FSR holds a fault the fetches after it are terminated (SCTLR.HUPCF is clear) and a frame can stop part-way, so a counter
+    // that did not move does not show that the pipes are done with the scan-out address. FSR keeps a fault until it is written back.
+    // gPanelAsleep is read without gDsiLock: the reset hook may run while another processor holds it.
+    const bool fault = (mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) & kFsrFault) != 0u;
+    const bool sleeps = __atomic_load_n(&gPanelAsleep, __ATOMIC_ACQUIRE) || __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u;
+    if (left || (!fault && sleeps && gDir.mdss && mmioRd32(gDir.mdss, kIntf1Frame) == frame)) {
+        restoreBank();
+    } else {
+        // The pipes may still read the scan-out address: the tables still map the framebuffer. The fault is cleared; one that comes again ends
+        // the fetches after it, and the panel may stay dark until the restart.
+        mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, mmioRd32(gDir.smmu, gDir.cbOff + 0x58u));
+    }
 }
 
 int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx) {

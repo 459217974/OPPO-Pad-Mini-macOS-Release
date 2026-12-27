@@ -27,10 +27,18 @@ class PanelMaskRebuildTests(unittest.TestCase):
         def function(head: str) -> str:
             return span(head, "\n}\n")
 
+        def up_to_init_panel_mask_end(text: str) -> str:
+            text = text[: -len("\nbool pipesToPanel(bool waitFlush) {")]
+            self.assertIn("\nvoid initPanelMask() {\n", text)
+            end = text.rindex("\n}\n") + len("\n}\n")
+            # Between the two functions only blank lines and comments.
+            self.assertTrue(all(not line.strip() or line.startswith("//") for line in text[end:].splitlines()), text[end:])
+            return text[:end]
+
         parts = [
             span("static volatile uint32_t gFlipHold", "MdssUse() : Use(gMdss) {}\n};\n"),
-            # From the shape's header to the end of initPanelMask(), the last function before pipesToPanel().
-            span('#include "Opd2515PanelMask.h"', "\n}\n\nvoid pipesToPanel(")[: -len("\nvoid pipesToPanel(")],
+            # From the shape's header to the end of initPanelMask(), the last function before pipesToPanel() and its comment.
+            up_to_init_panel_mask_end(span('#include "Opd2515PanelMask.h"', "\nbool pipesToPanel(bool waitFlush) {")),
             span("// ---- Colour temperature", "\n    return true;\n}\n"),
             function("int opd2515_dpu_power_save(void) {"),
             function("static int powerBackLocked(uint32_t *bankWords) {"),
