@@ -31,7 +31,7 @@ constexpr DeviceRoom deviceRoom(unsigned others, uint64_t otherBlocks, uint64_t 
 enum class Refusal : uint8_t { None, Place, Start };
 
 // An open session as makeRoom sees it. idle: given nothing for EvictIdleMs. drainable: every frame fed, at most EvictFrames to
-// come out (drained before it goes). finished: its stream ended (dfin).
+// come out (drained before it goes). finished: its stream ended (dfin), and its player is not one that only waits for its pictures.
 struct RoomSession {
     uint64_t blocks, lastInputAt;
     bool encoder, idle, drainable, finished;

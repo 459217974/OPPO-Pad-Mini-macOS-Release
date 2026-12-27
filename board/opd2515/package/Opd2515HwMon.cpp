@@ -1744,7 +1744,7 @@ static void registerSysctls() {
     regChild(&gOidVtSizeChange,"vt_size_change", kRwIntRoot, sysctlVtSizeChange, "I", "Video decoder: follow a stream that changes its size inside it (0=off)");
     regChild(&gOidVtLostFrame, "vt_lost_frame", kRwIntRoot, sysctlVtLostFrame, "I", "Video decoder: 1=a frame that did not get to the device ends what later frames may refer to (0=off)");
     regChild(&gOidVtKeep,      "vt_keep", kRwIntRoot, sysctlVtKeep, "I", "Video decoder: 1=the player's picture buffers stay wired and mapped between pictures, while memory is not short (0=off)");
-    regChild(&gOidVtAnew,      "vt_anew", kRwIntRoot, sysctlVtAnew, "I", "Video decoder: 1=a sync sample after a drain gets a new device session (0=the decoder goes on in the old one)");
+    regChild(&gOidVtAnew,      "vt_anew", kRwIntRoot, sysctlVtAnew, "I", "Video decoder: 1=a sync sample after a drain gets a new device session (0=the decoder goes on in the old one; a jump after a finish gets a new one either way)");
     regChild(&gOidGpuRecStatus, "gpu_recover_status", kRoString, sysctlGpuRecStatus, "A", "GPU restarts and the registers of the last hang");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
 }

@@ -39,7 +39,7 @@ enum : int { Enomem = 12, Einval = 22 };
 struct Buffer { uint32_t index, type, bytesused, flags, field, pad; int64_t sec; uint32_t more[14], used, length, rest[14]; };
 static_assert(sizeof(Buffer) == 88 + 64);
 struct Stream {
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0, inside = 0;
     bool read = false, wentOn = false, stuck = false, draining = false, stopped = false;
     std::vector<Buffer> kept, inputs;
 };
@@ -54,6 +54,7 @@ unsigned gStops;                          // drains asked for
 unsigned gCutShort;                       // sessions closed during one
 unsigned gBackTakes;                      // microseconds to take a buffer for a picture back
 bool gKeepsInputs;                        // the buffers of the compressed pictures are not given back (sendInputs)
+unsigned gSlow;                           // milliseconds for a picture, one after the other, on threads of the device's own
 bool gKeepsBack;                          // the last two pictures stay inside till a drain, as in display order
 unsigned gOpenings;                       // sessions opened
 constexpr uint32_t InputBytes = 4096;     // a buffer for a compressed picture
@@ -94,6 +95,14 @@ void endStops() {
 }
 // The frame the device was given last, -1 for none.
 int64_t lastFed() { std::lock_guard<std::recursive_mutex> l(gDevice); return gFed.empty() ? -1 : gFed.back().first; }
+// Whether the device was given each frame of [from, to) once, in order, and nothing else since `at` (gFed's size then).
+size_t fed() { std::lock_guard<std::recursive_mutex> l(gDevice); return gFed.size(); }
+bool fedOnce(size_t at, int64_t from, int64_t to) {
+    std::lock_guard<std::recursive_mutex> l(gDevice);
+    if (gFed.size() - at != size_t(to - from)) return false;
+    for (int64_t n = from; n < to; ++n) if (gFed[at + size_t(n - from)].first != n) return false;
+    return true;
+}
 unsigned stops() { std::lock_guard<std::recursive_mutex> l(gDevice); return gStops; }
 size_t openSessions() { std::lock_guard<std::recursive_mutex> l(gDevice); return gOpen.size(); }
 }
@@ -165,6 +174,14 @@ static int queued(uint32_t session, void *buffer, IOMemoryDescriptor *memory) {
         for (; !s.stuck && s.kept.size() > 2; s.kept.erase(s.kept.begin())) giveBack(session, s.kept[0], 0x40);
         return 0;
     }
+    if (gSlow) {
+        std::thread([session, b, us = ++s.inside * gSlow * 1000] {
+            usleep(us);
+            std::lock_guard<std::recursive_mutex> l(gDevice);
+            if (gOpen.count(session)) { --gOpen[session].inside; giveBack(session, b, 0x40); }
+        }).detach();
+        return 0;
+    }
     if (!gHolds) giveBack(session, b, 0x40);
     return 0;
 }
@@ -191,6 +208,7 @@ struct Guest {
     std::map<uint64_t, size_t> handedBefore;   // request -> how many frames were handed over when it was answered
     size_t sent = 0, startBytes = 0;       // the last message's bytes, the last dsta's
     std::map<int64_t, std::vector<int32_t>> handedOver;   // frame -> the errors of its Demts
+    bool saysTimes = true;                                     // false: the samples say no time (ffmpeg)
     uint64_t request = 0;
     std::vector<uint8_t> sets;   // the hvcC's arrays of parameter sets, one
     std::atomic<bool> busy{false}, closed{false};   // busy: Demts wait in `later` till work(); closed: the dinv is answered
@@ -282,16 +300,16 @@ struct Guest {
     }
     // Picture `n` of the wallpaper, in decode order's simplest form: each group of 16 (4.17 ms apart) with its layers 0, 1, 2, 3, 4.
     static unsigned layer(int64_t n) { const unsigned at = n % 16; return !at ? 0 : at == 8 ? 1 : !(at % 4) ? 2 : !(at % 2) ? 3 : 4; }
-    uint64_t give(uint8_t id, int64_t frame, int64_t n, bool sync, bool asynchronous = true, uint32_t bytes = 16) {
+    uint64_t give(uint8_t id, int64_t frame, int64_t n, bool sync, bool asynchronous = true, uint32_t bytes = 16, int64_t time = INT64_MIN) {
         std::vector<uint8_t> number(8), flags(4), nal(bytes), times(72);
         put64(number.data(), uint64_t(frame));
         put32(flags.data(), asynchronous);   // kVTDecodeFrame_EnableAsynchronousDecompression
         put32(nal.data(), bytes - 4);
         nal[4] = uint8_t((sync ? 19 : 1) << 1);
         nal[5] = uint8_t(layer(n) + 1);
-        const int64_t value = n;
+        const int64_t value = time == INT64_MIN ? n : time;   // in 1/240 s
         const int32_t scale = 240;
-        const uint32_t valid = 1;
+        const uint32_t valid = saysTimes;
         memcpy(times.data() + 24, &value, 8);
         memcpy(times.data() + 32, &scale, 4);
         memcpy(times.data() + 36, &valid, 4);

@@ -1145,7 +1145,7 @@ static bool setVideoKeep(const char *text) {
 static bool setVideoAnew(const char *text) {
     if (*text && (text[0] != ' ' || (text[1] != '0' && text[1] != '1') || text[2])) return false;
     if (*text) vt_host_anew = static_cast<uint32_t>(text[1] - '0');
-    sm8845_usbcon_printf("\r\n[video] a new session at a jump: %s\r\n", vt_host_anew ? "on" : "off");
+    sm8845_usbcon_printf("\r\n[video] a new session after a drain: %s (after a jump: always)\r\n", vt_host_anew ? "on" : "off");
     return true;
 }
 
