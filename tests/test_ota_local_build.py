@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import plistlib
 import shlex
@@ -497,7 +498,7 @@ class InstalledCameraRecordTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def init(self, cdhash: str | None) -> dict:
+    def init(self, cdhash: str | None, fw_dir: Path | None = None) -> dict:
         def codesign(cmd, **kwargs):
             if cmd[0] != "codesign":
                 return REAL_RUN(cmd, **kwargs)
@@ -512,7 +513,7 @@ class InstalledCameraRecordTests(unittest.TestCase):
                 patch.object(olb, "discover_llvm_bin", return_value=None), \
                 patch.object(olb, "check_builder", return_value={}), \
                 patch("sys.stderr", new_callable=io.StringIO) as err:
-            status = olb.init_builder(workspace=self.workspace, repo_dir=None, fw_dir=None, esp_dir=None,
+            status = olb.init_builder(workspace=self.workspace, repo_dir=None, fw_dir=fw_dir, esp_dir=None,
                                       runtime_dir=self.runtime_src, ipsw_url="", kc_pin="", skip_clone=True,
                                       skip_kernelcache=True)
         status["stderr"] = err.getvalue()
@@ -540,6 +541,22 @@ class InstalledCameraRecordTests(unittest.TestCase):
         (self.runtime_src / "opd2515-owner-trust-gpu.camera").write_text("aa" * 20 + "\n" + "bb" * 20 + "\n")
         self.init("88" * 20)
         self.assertEqual(self.record(), ["88" * 20, "aa" * 20, "bb" * 20, "e7" * 20])
+
+    def test_recording_cameras_keeps_the_imported_firmware_in_the_status(self) -> None:
+        """The camera records and the firmware files init imports are reported apart: the status lists the firmware
+        file names and stays JSON, with or without a camera record in --runtime-dir."""
+        fw = self.root / "fw"
+        fw.mkdir()
+        (fw / "regdb.bin").write_bytes(b"regdb")
+        (self.runtime_src / "opd2515-owner-trust-gpu.camera").write_text("aa" * 20 + "\n")
+        status = self.init("88" * 20, fw)
+        self.assertEqual(status["imported_firmware"], ["regdb.bin"])
+        json.dumps({k: v for k, v in status.items() if k != "stderr"})
+
+        (self.workspace / "inputs/wifi-bdf/regdb.bin").unlink()
+        (self.runtime_src / "opd2515-owner-trust-gpu.camera").unlink()
+        status = self.init("88" * 20, fw)
+        self.assertEqual(status["imported_firmware"], ["regdb.bin"])
 
     def test_a_malformed_record_is_a_warning_in_the_log(self) -> None:
         self.rt.mkdir(parents=True)

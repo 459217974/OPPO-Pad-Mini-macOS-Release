@@ -1044,13 +1044,14 @@ def init_builder(
     # imported trust bundle (the ESP holds no camera record).
     camera_warnings: list[str] = []
     if (rt_dst / "opd2515-owner-trust-gpu.bundle").is_file():
-        helper = _load_runtime_helper([Path(__file__).resolve().parent, repo_dir / "scripts" if repo_dir else None])
+        helper = _load_runtime_helper([Path(__file__).resolve().parent, repo_dir / "scripts" if repo_dir else None,
+                                       Path("/Applications/OPDTouchControl.app/Contents/Resources/ota")])
         if not hasattr(helper, "opd_camera_executable"):
             camera_warnings.append("prepare_runtime_inputs.py cannot record cameras; the installed OPDCamera is not recorded")
         else:
             record_src = runtime_dir / helper.CAMERA_TRUST_RECORD if runtime_dir else None
-            imported = [record_src] if record_src is not None and record_src.is_file() else []
-            camera_warnings = record_installed_cameras(rt_dst, helper, installed_cameras(), imported)
+            camera_records = [record_src] if record_src is not None and record_src.is_file() else []
+            camera_warnings = record_installed_cameras(rt_dst, helper, installed_cameras(), camera_records)
     for warning in camera_warnings:
         print(f"WARNING: {warning}", file=sys.stderr)
 
