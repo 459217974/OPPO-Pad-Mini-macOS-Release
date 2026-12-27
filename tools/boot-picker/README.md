@@ -5,7 +5,8 @@ manner of the Mac startup manager: "Macintosh HD" for the default xnu entry,
 "Android" for the `ABL_normal.efi` entry, other efi entries as plain disks,
 and Restart, Shut Down and Boot Menu as buttons. A ring around the start button
 counts down to the default. Volume keys move the highlight, the power key
-starts it, the first key stops the countdown.
+starts it, the first key stops the countdown. Boot Menu opens the text boot
+menu inside the picker; its last entry, "Startup Disk", comes back.
 
 It is UniXNU built with `PcdUniXNUPickerMode`
 (`board/opd2515/unixnu-patches/0002-boot-picker.patch`). The UniXNU menu that
@@ -53,6 +54,22 @@ entry, so nothing in efisp, abl or the boot slots changes.
   chosen entry starts or when Boot Menu goes back to the first UniXNU.
 - **Fallback.** No graphics console, or a screen too small for the fixed-size
   text (landscape under about 1080 pixels high): the text menu runs instead.
+- **The screen.** The picker turns the screen black as soon as it starts, so
+  firmware text or the first UniXNU's frame does not stay up while it reads
+  the toml, and again right before an entry starts. While an xnu entry starts,
+  the text console (`gST->ConOut`, `gST->StdErr`) writes to the serial port
+  only, so DarwinBoot's log does not cover the screen; xnu then takes over the
+  black screen. `-v` in the entry's `args` keeps the log on the screen.
+  `ConsoleOutHandle` is left alone (DarwinBoot finds the GOP through it).
+- **Boot Menu** toggles between the disks and the text boot menu, both drawn
+  by the picker; the picker never returns to the first UniXNU, which may be
+  hidden (`[ui] console = "none"`, below). The picker itself reads
+  `console = "none"` as `"auto"`.
+- **Start-up cost.** The picker does not connect controllers again (the first
+  UniXNU did during the same boot) and turns a rotated frame onto the panel in
+  32x32 blocks. In QEMU (1680x2520, `rotate=90`) it shows its first frame
+  about 0.15 s after it starts, the first UniXNU takes about 0.17 s before
+  that.
 
 ## Build and preview on the Mac
 
@@ -60,6 +77,8 @@ entry, so nothing in efisp, abl or the boot slots changes.
 OPD_OS_BUILD=26C91 bash scripts/setup_build.sh          # applies unixnu-patches/*
 (cd work/UniXNU && ./unixnu package --os macos-27.3.1-26C91)
 #   .../package/Build/Out/AARCH64-DEBUG/UniXNUPicker.efi next to UniXNU.efi
+#   build the picker for the tablet with -b RELEASE (package/build.sh), which
+#   leaves out DEBUG() output on StdErr: .../Build/Out/AARCH64-RELEASE/
 python3 tools/boot-picker/render_preview.py             # PNG frames in out/boot-picker-preview
 python3 tests/test_unixnu_boot_picker.py
 ```
@@ -185,15 +204,25 @@ path = "Picker/UniXNUPicker.efi"
 args = "default=macos-next timeout=3 rotate=90"
 ```
 
+```toml
+[ui]
+scale = 4
+console = "none"
+```
+
 The other `[boot]` keys and entries stay as they are.
 
-- **What shows at power-on.** The release `UniXNU.efi` draws its menu frame
-  once even with `timeout = 0`, then starts the picker; the frame stays on the
-  screen until the picker's first frame, about 0.35 s in QEMU. There is no
-  countdown and no wait in the text menu.
-- **Boot Menu** returns to the text menu without a countdown; it waits for a
-  key (the volume keys count as an input device). Choosing "Startup Disk"
-  there starts the picker again, with its countdown.
+- **What shows at power-on.** With `console = "none"` the release
+  `UniXNU.efi` draws nothing; DarwinBoot, which it loads, prints one line
+  (`DARWINBOOT: loader v2 installed`) on the text console. The picker then
+  turns the screen black and shows its first frame. Without `console =
+  "none"` the release `UniXNU.efi` draws its menu frame once even with
+  `timeout = 0`, until the picker starts.
+- **After a choice** the screen stays black until the entry draws: for macOS
+  until xnu takes the display, for Android until ABL does.
+- **Boot Menu** opens the text boot menu inside the picker, without a
+  countdown; it waits for a key (the volume keys count as an input device).
+  "Startup Disk", its last entry, comes back to the disks.
 - **Boot Guard.** Before a trip, the picker arms the cell when it boots xnu,
   as with the picker as an ordinary entry. After a trip the first UniXNU
   boots the fallback directly on every start, with neither the picker nor the
@@ -215,8 +244,14 @@ The other `[boot]` keys and entries stay as they are.
   makes Normal Boot the BDS default.
 - **A missing or failing picker stops the boot.** If
   `Picker/UniXNUPicker.efi` is missing or does not load, the first UniXNU
-  shows its menu without a countdown and waits for a key; nothing boots
-  unattended. Choosing an entry there works. The deploy and OTA scripts do not
+  runs its menu without a countdown and waits for a key; nothing boots
+  unattended. With `console = "none"` that menu is not drawn: the screen
+  shows whatever was there before (firmware logo or text) and keys still
+  work. The highlight is on the default (the picker, the last entry) and
+  each volume key moves it by one, wrapping around the entry order of the
+  toml (`macos-stable`, `macos-next`, `reset`, `shutdown`, `tools`,
+  `opd-android`, `picker`): Vol- then power starts `macos-stable`, Vol- Vol-
+  then power `macos-next`, Vol+ then power `opd-android`. The deploy and OTA scripts do not
   copy the picker, so keep it in place when p17 is rewritten. Changing this
   needs the first UniXNU (`persist/efisp/UniXNU.efi`), which stays the release
   build.
@@ -247,7 +282,10 @@ The other `[boot]` keys and entries stay as they are.
   reboot only after both compare equal to the Mac copies (the step 3 script
   copies in this order and stops at the first failure). A picker without
   `timeout=` support takes `timeout = 0` from the toml and boots its
-  `default=` entry at once, so neither the picker nor Boot Menu shows. Only `UniXNUPicker.efi` goes to p17; `persist/efisp/UniXNU.efi`
+  `default=` entry at once, so neither the picker nor Boot Menu shows. A
+  picker that does not read `console = "none"` as `"auto"` runs headless
+  under it: the countdown still boots `default=`, but nothing shows and
+  Boot Menu goes back to the hidden first UniXNU. Only `UniXNUPicker.efi` goes to p17; `persist/efisp/UniXNU.efi`
   stays the release build.
 - **First start with someone present.** Two things QEMU cannot show:
   - the countdown is 3 s. With 5 s and a "Startup Disk" tile in the picker,

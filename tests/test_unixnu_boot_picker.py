@@ -204,7 +204,7 @@ class UniXnuBootPickerTests(unittest.TestCase):
         ui = _added(self.patch, f"{LIB}/UiPicker.c")
         self.assertRegex(ui, r"\nDone:\n  PickerFreeBuffers \(\);\n")
         self.assertRegex(ui, r"\nTextMenu:\n  PickerFreeBuffers \(\);\n")
-        run = ui[ui.index("\nUniXNUPickerRun ("):]
+        run = _function(ui + "\n", "UniXNUPickerRun")
         self.assertEqual(len(re.findall(r"^  return ", run, re.M)), 2)  # Done, TextMenu
 
     def test_ramdisk_from_parent_is_reused(self) -> None:
@@ -217,6 +217,9 @@ class UniXnuBootPickerTests(unittest.TestCase):
     def test_patch_removes_only_known_lines(self) -> None:
         self.assertEqual(_removed(self.patch), [
             "    if (Index == Config->EntryCount) {",
+            "  UniXNUConnectAll ();",
+            "  UniXNUInstallBootRamDisk ();",
+            "  UniXNUConnectAll ();",
             "  UniXNUPublishSlices (&Config);",
             "",
             "  //",
@@ -228,6 +231,86 @@ class UniXnuBootPickerTests(unittest.TestCase):
             "    Index  = UniXNUMenuRun (&Ui, &Config, Countdown);",
             "for m in UniXNU UniXNUDxe UniXNURamDiskDxe HelloPayload SampleDriver XnuTest; do",
         ])
+
+    def test_picker_skips_connect_all_and_starts_black(self) -> None:
+        # The parent connected the controllers during the same boot; the picker blanks the screen first.
+        main = _added(self.patch, f"{LIB}/Main.c")
+        self.assertRegex(main, r"if \(PcdGetBool \(PcdUniXNUPickerMode\)\) \{\n(\s*//.*\n)*"
+                               r"\s*UniXNUPickerClearScreen \(\);\n\s*UniXNUInstallBootRamDisk \(\);\n"
+                               r"\s*\} else \{\n\s*UniXNUConnectAll \(\);\n\s*UniXNUInstallBootRamDisk \(\);\n"
+                               r"\s*UniXNUConnectAll \(\);\n\s*\}")
+
+    def test_console_none_is_for_the_parent(self) -> None:
+        # [ui] console = "none" hides the release UniXNU; only the picker build turns it back to "auto".
+        config = _added(self.patch, f"{LIB}/Config.c")
+        options = _function(config + "\n", "PickerOptions")
+        self.assertRegex(options, r"if \(Config->Console == UniXNUConsoleNone\) \{\n\s*Config->Console = UniXNUConsoleAuto;")
+        self.assertEqual(config.count("UniXNUConsoleNone"), 1)
+
+    def test_boot_menu_stays_in_the_picker(self) -> None:
+        # The parent may draw nothing, so an exit entry toggles the picker's own text menu instead of returning.
+        main = _added(self.patch, f"{LIB}/Main.c")
+        self.assertIn("Index = UniXNUMenuRun (&Ui, &Config, FALSE);", main)
+        self.assertRegex(main, r"if \(PcdGetBool \(PcdUniXNUPickerMode\) && \(Entry->Type == UniXNUEntryAction\) && "
+                               r"\(Entry->Action == UniXNUActionExit\)\) \{(.|\n)*?TextMenu\s*= !TextMenu;(.|\n)*?continue;")
+        toggle = main.index("TextMenu      = !TextMenu;")
+        self.assertLess(toggle, main.index("UniXNUBootGuardOnLaunch") if "UniXNUBootGuardOnLaunch" in main else len(main))
+        options = _function(_added(self.patch, f"{LIB}/Config.c") + "\n", "PickerOptions")
+        self.assertIn('AllocateCopyPool (sizeof (L"Startup Disk"), L"Startup Disk")', options)
+
+    def test_loader_log_is_silenced_for_xnu(self) -> None:
+        ui = _added(self.patch, f"{LIB}/UiPicker.c")
+        screen = _function(ui + "\n", "UniXNUPickerBootScreen")
+        self.assertIn("PickerBlack (PickerFindGop ());", screen)
+        self.assertIn("(Entry->Type != UniXNUEntryXnu)", screen)
+        self.assertIn("PickerVerbose (Entry->Args)", screen)
+        self.assertIn("gST->ConOut  = &mSilentOut;", screen)
+        self.assertIn("gST->StdErr  = &mSilentOut;", screen)
+        self.assertLess(screen.index("PickerVerbose"), screen.index("gST->ConOut  = &mSilentOut;"))
+        self.assertIn("PickerTableChanged ();", screen)
+        back = _function(ui + "\n", "UniXNUPickerBootReturned")
+        self.assertIn("gST->ConOut = mShownConOut;", back)
+        self.assertIn("gST->StdErr = mShownStdErr;", back)
+        self.assertIn("PickerTableChanged ();", back)
+        crc = _function(ui + "\n", "PickerTableChanged")
+        self.assertIn("gST->Hdr.CRC32 = 0;", crc)
+        self.assertIn("gBS->CalculateCrc32 ((UINT8 *)&gST->Hdr, gST->Hdr.HeaderSize, &gST->Hdr.CRC32);", crc)
+        # The loader finds the GOP through ConsoleOutHandle, which stays.
+        self.assertNotRegex(ui, r"ConsoleOutHandle\s*=[^=]")
+        self.assertIn("UniXNULogText (String);", _function(ui + "\n", "SilentOutputString"))
+        # UniXNUBootEntry() silences after the self check and restores on every path through Done.
+        boot = _added(self.patch, f"{LIB}/Boot.c")
+        self.assertRegex(boot, r"return EFI_ALREADY_STARTED;\n  \}\n\n  if \(PcdGetBool \(PcdUniXNUPickerMode\)\) \{\n"
+                               r"\s*UniXNUPickerBootScreen \(Entry\);")
+        self.assertRegex(_file_diff(self.patch, f"{LIB}/Boot.c"),
+                         r"\n\+  if \(PcdGetBool \(PcdUniXNUPickerMode\)\) \{\n\+    UniXNUPickerBootReturned \(\);\n"
+                         r"\+  \}\n\+\n   return Status;\n \}")
+
+    def test_verbose_argument(self) -> None:
+        # PickerVerbose() from the patch, built on the host: -v as a whole argument only.
+        cc = self._cc()
+        fn = _function(_added(self.patch, f"{LIB}/UiPicker.c") + "\n", "PickerVerbose")
+        src = ("#include <stdint.h>\n#include <stdio.h>\n#include <stddef.h>\n"
+               "typedef uint16_t CHAR16; typedef unsigned char BOOLEAN;\n#define CONST const\n#define STATIC static\n"
+               "#define IN\n#define TRUE 1\n#define FALSE 0\n#define NULL_ARGS ((const CHAR16 *)0)\n"
+               "static BOOLEAN PickerVerbose (const CHAR16 *Args);\n"
+               "STATIC\nBOOLEAN" + fn + "\n"
+               "int main (void) {\n"
+               "  struct { const CHAR16 *a; int want; } v[] = {\n"
+               "    { u\"-v\", 1 }, { u\"debug=0x14e -v\", 1 }, { u\"-v cpus=8\", 1 }, { u\"  -v  \", 1 },\n"
+               "    { u\"a -v b\", 1 }, { u\"-vx\", 0 }, { u\"x-v\", 0 }, { u\"-V\", 0 }, { u\"vc-text=1\", 0 },\n"
+               "    { u\"\", 0 }, { u\"-\", 0 }, { NULL_ARGS, 0 } };\n"
+               "  int bad = 0;\n"
+               "  for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) if (PickerVerbose (v[i].a) != v[i].want) { printf (\"case %zu\\n\", i); bad = 1; }\n"
+               "  return bad;\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            c_file, exe = Path(tmp) / "verbose.c", Path(tmp) / "verbose"
+            c_file.write_text(src.replace("NULL;", "0;"), encoding="utf-8")
+            c = subprocess.run([cc, "-std=c11", "-Wall", "-Werror", "-Wno-unused-function", *SANITIZE, "-DNULL=((void *)0)",
+                                str(c_file), "-o", str(exe)], capture_output=True, text=True, timeout=300)
+            self.assertEqual(c.returncode, 0, c.stderr + src)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_templates(self) -> None:
         for path in TEMPLATES:

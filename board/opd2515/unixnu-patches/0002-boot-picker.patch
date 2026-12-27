@@ -7,8 +7,8 @@ UniXNUPicker.efi is UniXNU built with PcdUniXNUPickerMode. A UniXNU menu
 starts it as an efi entry; it reads the same unixnu.toml and shows the
 default xnu entry as "Macintosh HD", the ABL_normal.efi entry as
 "Android" and other efi entries as disks, with Restart, Shut Down and
-Boot Menu (back to the menu that started it) as buttons, a countdown
-ring around the start button and the key hint. Volume keys move the
+Boot Menu as buttons, a countdown ring around the start button and the
+key hint. Volume keys move the
 highlight, the power key starts it, the first key stops the countdown,
 as in UniXNUMenuRun(). The layout works in portrait and landscape;
 rotate=<deg> in the load options turns it on the panel. The countdown
@@ -20,6 +20,19 @@ the picker itself then counts down 5 s unless timeout= applies.
 Without a graphics console, or on a screen too small for the text, the
 text menu runs instead. The frame buffers are freed before the picker
 returns, so none of them is left when the chosen entry starts.
+
+Boot Menu opens the text boot menu inside the picker, where an entry
+"Startup Disk" comes back to the disks; the picker never returns to the
+UniXNU that started it. That UniXNU can then stay off the screen with
+[ui] console = "none", which the picker reads as "auto" for itself.
+The picker turns the screen black when it starts and again in
+UniXNUBootEntry() before an efi, linux or xnu entry starts. While an
+xnu entry starts, gST->ConOut and gST->StdErr are a text output that
+writes to the serial port only, so the loader's log does not cover the
+screen; ConsoleOutHandle stays, and the console comes back if the entry
+returns. -v in the entry's arguments keeps the log on the screen. The
+picker skips UniXNUConnectAll() (its parent connected everything during
+the same boot) and turns a rotated frame onto the panel in 32x32 blocks.
 
 PickerDraw.c and PickerModel.h use integer arithmetic only and no UEFI
 headers, so host tools build the same source to test it and render it
@@ -41,22 +54,22 @@ For every build:
   tethered boot.
 ---
  .../Application/UniXNU/UniXNUPicker.inf       |   32 +
- package/UniXNUPkg/Library/UniXNULib/Boot.c    |    5 +
+ package/UniXNUPkg/Library/UniXNULib/Boot.c    |   13 +
  .../UniXNUPkg/Library/UniXNULib/BootRamDisk.c |   21 +
- package/UniXNUPkg/Library/UniXNULib/Config.c  |  259 ++-
- .../UniXNUPkg/Library/UniXNULib/Internal.h    |   37 +
- package/UniXNUPkg/Library/UniXNULib/Main.c    |   27 +-
+ package/UniXNUPkg/Library/UniXNULib/Config.c  |  270 ++-
+ .../UniXNUPkg/Library/UniXNULib/Internal.h    |   73 +
+ package/UniXNUPkg/Library/UniXNULib/Main.c    |   90 +-
  package/UniXNUPkg/Library/UniXNULib/Menu.c    |    8 +
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.c  | 1276 +++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.h  |  209 ++
  .../UniXNUPkg/Library/UniXNULib/PickerFont.h  | 1940 +++++++++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerModel.h |  562 +++++
- .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  459 ++++
+ .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  799 +++++++
  .../UniXNUPkg/Library/UniXNULib/UniXNULib.inf |    6 +
  package/UniXNUPkg/UniXNUPkg.dec               |    5 +
  package/UniXNUPkg/UniXNUPkg.dsc               |    4 +
  package/build.sh                              |    2 +-
- 16 files changed, 4841 insertions(+), 11 deletions(-)
+ 16 files changed, 5296 insertions(+), 14 deletions(-)
  create mode 100644 package/UniXNUPkg/Application/UniXNU/UniXNUPicker.inf
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
@@ -103,10 +116,10 @@ index 0000000..a6652a8
 +[Protocols]
 +  gEfiLoadedImageProtocolGuid   ## CONSUMES
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-index 4b1e737..3dd415d 100644
+index 4b1e737..4e73cb3 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-@@ -126,6 +126,11 @@ UniXNUBootEntry (
+@@ -126,6 +126,15 @@ UniXNUBootEntry (
      return RunAction (Entry);
    }
  
@@ -115,9 +128,23 @@ index 4b1e737..3dd415d 100644
 +    return EFI_ALREADY_STARTED;
 +  }
 +
++  if (PcdGetBool (PcdUniXNUPickerMode)) {
++    UniXNUPickerBootScreen (Entry);
++  }
++
    Fdt          = NULL;
    FdtSize      = 0;
    Initrd       = NULL;
+@@ -219,5 +228,9 @@ Done:
+     FreePool (Initrd);
+   }
+ 
++  if (PcdGetBool (PcdUniXNUPickerMode)) {
++    UniXNUPickerBootReturned ();
++  }
++
+   return Status;
+ }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c b/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c
 index cb9a3ee..a9244c9 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/BootRamDisk.c
@@ -151,7 +178,7 @@ index cb9a3ee..a9244c9 100644
    End    = 0;
    Source = "firmware FDT";
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
-index e9e35e2..4d56dc0 100644
+index e9e35e2..14ff316 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -12,6 +12,8 @@
@@ -307,7 +334,7 @@ index e9e35e2..4d56dc0 100644
        ConfigError (Config, "default entry '%a' not found", Default->String);
      }
    } else if ((Default != NULL) && (Default->Type == TomlInteger) && ((UINTN)Default->Integer < Config->EntryCount)) {
-@@ -1590,6 +1712,131 @@ TryVolume (
+@@ -1590,6 +1712,142 @@ TryVolume (
    return TRUE;
  }
  
@@ -328,9 +355,10 @@ index e9e35e2..4d56dc0 100644
 +// does that 0 apply to the picker: without a timeout= that applies, it
 +// counts down PICKER_DEFAULT_TIMEOUT seconds instead.
 +// When [boot] default names the picker and there is no default=, the first
-+// xnu entry that is not the Boot Guard fallback is used. An exit entry
-+// ("Boot Menu") is added when there is none, to get back to the menu that
-+// started it.
++// xnu entry that is not the Boot Guard fallback is used. An exit entry is
++// added when there is none: the picker shows it as the "Boot Menu" button,
++// which opens the text boot menu inside the picker, and the text menu lists
++// it as "Startup Disk", which comes back (UniXNURun()).
 +//
 +#define PICKER_NO_TIMEOUT       (-1000)
 +#define PICKER_DEFAULT_TIMEOUT  5
@@ -354,6 +382,16 @@ index e9e35e2..4d56dc0 100644
 +  //
 +  Config->AndroidRequest = FALSE;
 +  Config->AndroidIndex   = MAX_UINTN;
++
++  //
++  // [ui] console = "none" keeps the UniXNU that starts the picker off the
++  // screen; the picker, which draws the startup disks and the text boot menu
++  // in its place, uses the display as with "auto".
++  //
++  if (Config->Console == UniXNUConsoleNone) {
++    Config->Console = UniXNUConsoleAuto;
++    UniXNULog ("picker: [ui] console \"none\" is for the UniXNU that started it; the picker draws");
++  }
 +
 +  Rotate  = 0;
 +  Timeout = PICKER_NO_TIMEOUT;
@@ -420,7 +458,7 @@ index e9e35e2..4d56dc0 100644
 +    Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
 +    if (Entry != NULL) {
 +      Entry->Id     = AsciiDup ("picker-exit");
-+      Entry->Title  = AllocateCopyPool (sizeof (L"Boot Menu"), L"Boot Menu");
++      Entry->Title  = AllocateCopyPool (sizeof (L"Startup Disk"), L"Startup Disk");
 +      Entry->Type   = UniXNUEntryAction;
 +      Entry->Action = UniXNUActionExit;
 +    }
@@ -439,7 +477,7 @@ index e9e35e2..4d56dc0 100644
  VOID
  UniXNUConfigLoad (
    IN  EFI_HANDLE  ImageHandle,
-@@ -1608,6 +1855,11 @@ UniXNUConfigLoad (
+@@ -1608,6 +1866,11 @@ UniXNUConfigLoad (
  
    ZeroMem (Config, sizeof (*Config));
    Loaded = FALSE;
@@ -451,7 +489,7 @@ index e9e35e2..4d56dc0 100644
  
    //
    // An active in-memory fastboot boot ramdisk ALWAYS wins over persistent disk
-@@ -1647,6 +1899,7 @@ UniXNUConfigLoad (
+@@ -1647,6 +1910,7 @@ UniXNUConfigLoad (
      CopyMem (Saved, Config->Error, sizeof (Saved));
      ZeroMem (Config, sizeof (*Config));
      CopyMem (Config->Error, Saved, sizeof (Saved));
@@ -459,7 +497,7 @@ index e9e35e2..4d56dc0 100644
  
      Status = TomlParse (mBuiltinConfig, sizeof (mBuiltinConfig) - 1, &Root, Error, sizeof (Error));
      ASSERT_EFI_ERROR (Status);
-@@ -1705,4 +1958,8 @@ UniXNUConfigLoad (
+@@ -1705,4 +1969,8 @@ UniXNUConfigLoad (
        }
      }
    }
@@ -469,10 +507,26 @@ index e9e35e2..4d56dc0 100644
 +  }
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index 1c94f8d..7a3cc9f 100644
+index 1c94f8d..728fdfd 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-@@ -310,6 +310,14 @@ typedef struct {
+@@ -54,6 +54,15 @@ UniXNULog (
+   ...
+   );
+ 
++/**
++  Write Text to the serial port as it is (no prefix, no DEBUG()); characters
++  outside ASCII become '?'. Nothing happens without a serial port.
++**/
++VOID
++UniXNULogText (
++  IN CONST CHAR16  *Text
++  );
++
+ // ---------------------------------------------------------------------------
+ // TOML subset (Toml.c)
+ // ---------------------------------------------------------------------------
+@@ -310,6 +319,14 @@ typedef struct {
    CHAR8          Notice[96];       ///< Note for the menu that is not an error, empty if none.
    UINTN          KitsLoaded;
    UINTN          KitsSkipped;
@@ -487,7 +541,7 @@ index 1c94f8d..7a3cc9f 100644
  } UNIXNU_CONFIG;
  
  /**
-@@ -700,6 +708,35 @@ UniXNUMenuRun (
+@@ -700,6 +717,62 @@ UniXNUMenuRun (
    IN BOOLEAN    Countdown
    );
  
@@ -501,6 +555,33 @@ index 1c94f8d..7a3cc9f 100644
 +  IN UNIXNU_UI      *Ui,
 +  IN UNIXNU_CONFIG  *Config,
 +  IN BOOLEAN        Countdown
++  );
++
++/**
++  Picker build only: paint the whole screen black (or clear the text console
++  when there is no GOP) and hide the text cursor.
++**/
++VOID
++UniXNUPickerClearScreen (
++  VOID
++  );
++
++/**
++  Picker build only, right before an efi, linux or xnu entry starts
++  (UniXNUBootEntry()): the screen turns black, and for an xnu entry without
++  -v in its arguments the text console is silenced (ConOut and StdErr write
++  to the serial port only) so the loader's log does not show.
++  UniXNUPickerBootReturned(), at the end of UniXNUBootEntry(), undoes the
++  silencing when the entry comes back.
++**/
++VOID
++UniXNUPickerBootScreen (
++  IN CONST UNIXNU_ENTRY  *Entry
++  );
++
++VOID
++UniXNUPickerBootReturned (
++  VOID
 +  );
 +
 +/**
@@ -524,10 +605,74 @@ index 1c94f8d..7a3cc9f 100644
    Show the Tools menu, run the selected plugin, and return when the user
    chooses Back. Tools are discovered through the menu plugin protocol, so no
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
-index 0f3ce59..9934efd 100644
+index 0f3ce59..bdcd93f 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Main.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
-@@ -100,15 +100,24 @@ UniXNURun (
+@@ -46,6 +46,30 @@ UniXNULog (
+   }
+ }
+ 
++VOID
++UniXNULogText (
++  IN CONST CHAR16  *Text
++  )
++{
++  CHAR8  Chunk[128];
++  UINTN  Length;
++  UINTN  Size;
++
++  if ((mSerial == NULL) || (Text == NULL)) {
++    return;
++  }
++
++  Length = 0;
++  for ( ; *Text != L'\0'; Text++) {
++    Chunk[Length++] = (*Text < 0x80) ? (CHAR8)*Text : '?';
++    if ((Length == sizeof (Chunk)) || (Text[1] == L'\0')) {
++      Size = Length;
++      mSerial->Write (mSerial, &Size, Chunk);
++      Length = 0;
++    }
++  }
++}
++
+ EFI_STATUS
+ EFIAPI
+ UniXNURun (
+@@ -59,6 +83,7 @@ UniXNURun (
+   UNIXNU_INJECT_STATS  Stats;
+   UINTN            Index;
+   BOOLEAN          Countdown;
++  BOOLEAN          TextMenu;
+   UNIXNU_ENTRY         *Entry;
+   UNIXNU_ENTRY         BootCopy;
+ 
+@@ -82,9 +107,21 @@ UniXNURun (
+   // UniXNURamDiskDxe installs it, so without this the initrd volume never gets a
+   // SimpleFileSystem and payload discovery reports that no payload exists.
+   //
+-  UniXNUConnectAll ();
+-  UniXNUInstallBootRamDisk ();
+-  UniXNUConnectAll ();
++  if (PcdGetBool (PcdUniXNUPickerMode)) {
++    //
++    // The UniXNU that started the picker has connected the controllers and
++    // published the boot ramdisk during this boot already; the ramdisk call
++    // only finds its handle. The screen turns black first, so nothing that
++    // was on it before (firmware text, a driver's log line) stays visible
++    // while the picker reads its configuration.
++    //
++    UniXNUPickerClearScreen ();
++    UniXNUInstallBootRamDisk ();
++  } else {
++    UniXNUConnectAll ();
++    UniXNUInstallBootRamDisk ();
++    UniXNUConnectAll ();
++  }
+ 
+   UniXNUConfigLoad (ImageHandle, &Config);
+   UniXNUBootGuardPrepare (&Config);
+@@ -100,15 +137,24 @@ UniXNURun (
      (UINT32)Config.KitsSkipped
      );
  
@@ -560,15 +705,43 @@ index 0f3ce59..9934efd 100644
  
    UniXNUUiInit (&Config, &Ui);
  
-@@ -124,7 +133,7 @@ UniXNURun (
+@@ -123,8 +169,14 @@ UniXNURun (
+     );
  
    Countdown = TRUE;
++  TextMenu  = FALSE;
    for ( ; ;) {
 -    Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
-+    Index  = PcdGetBool (PcdUniXNUPickerMode) ? UniXNUPickerRun (&Ui, &Config, Countdown) : UniXNUMenuRun (&Ui, &Config, Countdown);
++    if (TextMenu) {
++      Index = UniXNUMenuRun (&Ui, &Config, FALSE);
++    } else {
++      Index = PcdGetBool (PcdUniXNUPickerMode) ? UniXNUPickerRun (&Ui, &Config, Countdown) : UniXNUMenuRun (&Ui, &Config, Countdown);
++    }
++
      Entry  = &Config.Entries[Index];
      BootCopy = *Entry;
      if (Entry->Confirm != NULL) {
+@@ -158,6 +210,20 @@ UniXNURun (
+       continue;
+     }
+ 
++    if (PcdGetBool (PcdUniXNUPickerMode) && (Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
++      //
++      // The picker's exit entries switch between the startup disks and the
++      // text boot menu, both drawn by the picker. The UniXNU that started
++      // the picker may draw nothing ([ui] console = "none"), so the picker
++      // does not return to it.
++      //
++      TextMenu      = !TextMenu;
++      Countdown     = FALSE;
++      Ui.Notice[0]  = L'\0';
++      UniXNULog ("picker: %a", TextMenu ? "text boot menu" : "back to the startup disks");
++      continue;
++    }
++
+     UniXNUBootGuardOnLaunch (&Config, Index);
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     UniXNURebootRequestReturned (&Config, Index);
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 index e3e4619..4efd90a 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
@@ -4601,10 +4774,10 @@ index 0000000..84809c2
 +#endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UiPicker.c b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
 new file mode 100644
-index 0000000..9f24b1a
+index 0000000..b66daf7
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,799 @@
 +/** @file
 +  Boot picker: the entries of the configuration shown as startup disks, in
 +  the manner of a Mac's Startup Manager. Built into UniXNUPicker.efi
@@ -4620,6 +4793,12 @@ index 0000000..9f24b1a
 +  part that changed is copied to the screen. With rotate= the drawing is
 +  turned onto the panel on that copy.
 +
++  Around the picker the screen is black, as on a Mac: from the picker's start
++  until its first frame, and from the choice until the chosen entry draws.
++  While an xnu entry starts, the text console writes to the serial port only,
++  so the loader's log does not cover the screen (-v in the entry's arguments
++  keeps it on the screen).
++
 +  Copyright (c) 2026, UniXNU contributors. All rights reserved.
 +  SPDX-License-Identifier: BSD-2-Clause-Patent
 +**/
@@ -4629,6 +4808,11 @@ index 0000000..9f24b1a
 +#include "PickerModel.h"
 +
 +#define PICKER_TICK_MS  100
++
++//
++// Side of the square blocks in which PickerShow() turns a rectangle.
++//
++#define PICKER_TURN_BLOCK  32
 +
 +#ifndef SCAN_SUSPEND
 +#define SCAN_SUSPEND  0x0102
@@ -4728,6 +4912,9 @@ index 0000000..9f24b1a
 +  pk_i32  Ay;
 +  pk_i32  Bx;
 +  pk_i32  By;
++  pk_i32  Tx;
++  pk_i32  Ty;
++  INTN    Step;
 +
 +  if ((X0 >= X1) || (Y0 >= Y1)) {
 +    return;
@@ -4751,12 +4938,29 @@ index 0000000..9f24b1a
 +
 +  //
 +  // Turn the rectangle onto the panel, then copy the panel rectangle it
-+  // covers. The panel is Ui->Width wide.
++  // covers. The panel is Ui->Width wide. Each logical row becomes a panel
++  // column (90, 270) or a reversed panel row (180): the first pixel's place
++  // comes from pkm_rotate_point(), the rest follow at a fixed step. The copy
++  // goes in square blocks, so that the writes down a panel column stay
++  // within a few memory pages at a time.
 +  //
-+  for (Y = Y0; Y < Y1; Y++) {
-+    for (X = X0; X < X1; X++) {
-+      pkm_rotate_point (mRotate, mLogicalW, mLogicalH, X, Y, &Px, &Py);
-+      mTurned[(UINTN)Py * Ui->Width + (UINTN)Px] = mFrame[(UINTN)Y * (UINTN)mLogicalW + (UINTN)X];
++  Step = (mRotate == 90) ? (INTN)Ui->Width : (mRotate == 180) ? -1 : -(INTN)Ui->Width;
++  for (Ty = Y0; Ty < Y1; Ty += PICKER_TURN_BLOCK) {
++    for (Tx = X0; Tx < X1; Tx += PICKER_TURN_BLOCK) {
++      pk_i32  Xe = MIN (Tx + PICKER_TURN_BLOCK, X1);
++      pk_i32  Ye = MIN (Ty + PICKER_TURN_BLOCK, Y1);
++
++      for (Y = Ty; Y < Ye; Y++) {
++        CONST pk_u32  *Src = &mFrame[(UINTN)Y * (UINTN)mLogicalW + (UINTN)Tx];
++        INTN          To;
++
++        pkm_rotate_point (mRotate, mLogicalW, mLogicalH, Tx, Y, &Px, &Py);
++        To = (INTN)Py * (INTN)Ui->Width + Px;
++        for (X = Tx; X < Xe; X++) {
++          mTurned[To] = *Src++;
++          To         += Step;
++        }
++      }
 +    }
 +  }
 +
@@ -5063,6 +5267,315 @@ index 0000000..9f24b1a
 +  }
 +
 +  return UniXNUMenuRun (Ui, Config, Countdown);
++}
++
++// ---------------------------------------------------------------------------
++// The screen around the picker: black before the first frame and while the
++// chosen entry starts, as on a Mac.
++// ---------------------------------------------------------------------------
++
++STATIC
++EFI_GRAPHICS_OUTPUT_PROTOCOL *
++PickerFindGop (
++  VOID
++  )
++{
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
++
++  Gop = NULL;
++  if ((gST->ConsoleOutHandle == NULL) ||
++      EFI_ERROR (gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, (VOID **)&Gop)))
++  {
++    if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop))) {
++      Gop = NULL;
++    }
++  }
++
++  if ((Gop != NULL) && ((Gop->Mode == NULL) || (Gop->Mode->Info == NULL))) {
++    Gop = NULL;
++  }
++
++  return Gop;
++}
++
++STATIC
++VOID
++PickerBlack (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
++
++  if (gST->ConOut != NULL) {
++    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
++  }
++
++  if (Gop != NULL) {
++    ZeroMem (&Black, sizeof (Black));
++    Gop->Blt (
++           Gop,
++           &Black,
++           EfiBltVideoFill,
++           0,
++           0,
++           0,
++           0,
++           Gop->Mode->Info->HorizontalResolution,
++           Gop->Mode->Info->VerticalResolution,
++           0
++           );
++  } else if (gST->ConOut != NULL) {
++    gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
++    gST->ConOut->ClearScreen (gST->ConOut);
++  }
++}
++
++VOID
++UniXNUPickerClearScreen (
++  VOID
++  )
++{
++  PickerBlack (PickerFindGop ());
++}
++
++//
++// A text output that shows nothing: what is written goes to the serial port
++// (UniXNULogText) and nowhere else. ConsoleOutHandle stays as it is, so a
++// loader that looks up the GOP through it still finds the display.
++//
++STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *mShownConOut;
++STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *mShownStdErr;
++STATIC BOOLEAN                          mSilenced;
++STATIC EFI_SIMPLE_TEXT_OUTPUT_MODE      mSilentMode;
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentReset (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN BOOLEAN                          ExtendedVerification
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentOutputString (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN CHAR16                           *String
++  )
++{
++  UniXNULogText (String);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentTestString (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN CHAR16                           *String
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentQueryMode (
++  IN  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN  UINTN                            ModeNumber,
++  OUT UINTN                            *Columns,
++  OUT UINTN                            *Rows
++  )
++{
++  if ((mShownConOut != NULL) && (mShownConOut->QueryMode != NULL)) {
++    return mShownConOut->QueryMode (mShownConOut, ModeNumber, Columns, Rows);
++  }
++
++  if (ModeNumber != 0) {
++    return EFI_UNSUPPORTED;
++  }
++
++  *Columns = 80;
++  *Rows    = 25;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentSetMode (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN UINTN                            ModeNumber
++  )
++{
++  if (ModeNumber >= (UINTN)mSilentMode.MaxMode) {
++    return EFI_UNSUPPORTED;
++  }
++
++  mSilentMode.Mode          = (INT32)ModeNumber;
++  mSilentMode.CursorColumn  = 0;
++  mSilentMode.CursorRow     = 0;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentSetAttribute (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN UINTN                            Attribute
++  )
++{
++  mSilentMode.Attribute = (INT32)Attribute;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentClearScreen (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This
++  )
++{
++  mSilentMode.CursorColumn = 0;
++  mSilentMode.CursorRow    = 0;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentSetCursorPosition (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN UINTN                            Column,
++  IN UINTN                            Row
++  )
++{
++  mSilentMode.CursorColumn = (INT32)Column;
++  mSilentMode.CursorRow    = (INT32)Row;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SilentEnableCursor (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN BOOLEAN                          Visible
++  )
++{
++  mSilentMode.CursorVisible = Visible;
++  return EFI_SUCCESS;
++}
++
++STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  mSilentOut = {
++  SilentReset,
++  SilentOutputString,
++  SilentTestString,
++  SilentQueryMode,
++  SilentSetMode,
++  SilentSetAttribute,
++  SilentClearScreen,
++  SilentSetCursorPosition,
++  SilentEnableCursor,
++  &mSilentMode
++};
++
++STATIC
++VOID
++PickerTableChanged (
++  VOID
++  )
++{
++  gST->Hdr.CRC32 = 0;
++  gBS->CalculateCrc32 ((UINT8 *)&gST->Hdr, gST->Hdr.HeaderSize, &gST->Hdr.CRC32);
++}
++
++//
++// -v in the arguments asks for a verbose boot, as on a Mac: the loader's log
++// stays on the screen then.
++//
++STATIC
++BOOLEAN
++PickerVerbose (
++  IN CONST CHAR16  *Args
++  )
++{
++  CONST CHAR16  *P;
++
++  if (Args == NULL) {
++    return FALSE;
++  }
++
++  for (P = Args; *P != L'\0'; ) {
++    while (*P == L' ') {
++      P++;
++    }
++
++    if ((P[0] == L'-') && (P[1] == L'v') && ((P[2] == L' ') || (P[2] == L'\0'))) {
++      return TRUE;
++    }
++
++    while ((*P != L' ') && (*P != L'\0')) {
++      P++;
++    }
++  }
++
++  return FALSE;
++}
++
++VOID
++UniXNUPickerBootScreen (
++  IN CONST UNIXNU_ENTRY  *Entry
++  )
++{
++  PickerBlack (PickerFindGop ());
++  if ((Entry->Type != UniXNUEntryXnu) || mSilenced || (gST->ConOut == NULL)) {
++    return;
++  }
++
++  if (PickerVerbose (Entry->Args)) {
++    UniXNULog ("picker: -v, the loader's log stays on the screen");
++    return;
++  }
++
++  ZeroMem (&mSilentMode, sizeof (mSilentMode));
++  if (gST->ConOut->Mode != NULL) {
++    CopyMem (&mSilentMode, gST->ConOut->Mode, sizeof (mSilentMode));
++  }
++
++  if (mSilentMode.MaxMode < 1) {
++    mSilentMode.MaxMode = 1;
++  }
++
++  mShownConOut = gST->ConOut;
++  mShownStdErr = gST->StdErr;
++  gST->ConOut  = &mSilentOut;
++  gST->StdErr  = &mSilentOut;
++  PickerTableChanged ();
++  mSilenced = TRUE;
++  UniXNULog ("picker: text console silenced while '%a' starts; its output goes to the serial port", (Entry->Id != NULL) ? Entry->Id : "?");
++}
++
++VOID
++UniXNUPickerBootReturned (
++  VOID
++  )
++{
++  if (!mSilenced) {
++    return;
++  }
++
++  gST->ConOut = mShownConOut;
++  gST->StdErr = mShownStdErr;
++  PickerTableChanged ();
++  mSilenced = FALSE;
++  UniXNULog ("picker: text console back");
 +}
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 index 689ba18..0ec4f37 100644
