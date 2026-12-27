@@ -37,6 +37,55 @@ class ProbeSuiteTests(unittest.TestCase):
                 self.assertNotIn("@always ", main_part)
                 self.assertNotIn("@on-fail ", main_part)
 
+    def test_awdl_requires_clean_snapshots_on_both_sides_of_wake(self) -> None:
+        # Opd2515ThermalPower.cpp dumpSysSnap ends the line with smmu_err=%u.
+        prefix = (
+            "[net] awdl0 (AWDL): en=1\n[bt] ble_madv: enSlots=1\n[wifi] state=6\n"
+            "[awdl] stats: rx_psf=3\n[awdl] === AWDL Peers: 1 active ===\n"
+        )
+        wake = "[pm] sleep WAKE OK dur=6s sleep_mw=116\n[awdl] stats: rx_psf=4\n"
+        snap = "[sys] snap: uptime_ms=12345 cb0_fsr=0x0"
+        clean = snap + " smmu_err=0\n"
+        fault = snap + " smmu_err=2\n"
+        with tempfile.TemporaryDirectory(prefix="opd-suite-awdl-") as td:
+            root = Path(td)
+            suite = root / "awdl.suite"
+            suite.write_text("wifi_awdl\n")
+            manifest = ps.compile_suite(str(suite), root / "awdl.steps")
+            log = root / "awdl.log"
+            marker = manifest["probes"][0]["marker"]
+            for before, after, expected in [
+                (clean, clean, "PASS"),
+                (clean, fault, "FAIL"),
+                (fault, clean, "FAIL"),
+                (clean, "", "FAIL"),
+                ("", clean, "FAIL"),
+                (clean + clean, "", "FAIL"),
+                ("", clean + clean, "FAIL"),
+                (clean, snap + "\n[sys] health: smmu_err=0\n", "FAIL"),
+                (clean, snap + " smmu_err=01\n", "FAIL"),
+                (clean, fault + clean, "FAIL"),
+                (fault + clean, clean, "FAIL"),
+            ]:
+                with self.subTest(before=before, after=after):
+                    window = prefix + before + wake + after
+                    log.write_text(f"{clean}[bench] BEGIN {marker}\n{window}[bench] END {marker}\n{clean}")
+                    report = ps.summarize_suite_log(Path(manifest["manifest_path"]), log)
+                    self.assertEqual(report["overall"], expected, report)
+
+            # Without bench markers the whole log is searched. An earlier
+            # wake must never satisfy a new round that stopped before sleep.
+            complete = prefix + clean + wake + clean
+            for raw, expected in [
+                (wake + prefix + clean, "FAIL"),
+                (complete + prefix + clean, "FAIL"),
+                (complete + complete, "PASS"),
+            ]:
+                with self.subTest(raw=raw):
+                    log.write_text(raw)
+                    report = ps.summarize_suite_log(Path(manifest["manifest_path"]), log)
+                    self.assertEqual(report["overall"], expected, report)
+
     def test_per_probe_isolation_raw_fail_regex_and_pass_case(self) -> None:
         with tempfile.TemporaryDirectory(prefix="opd-suite-sum-") as td:
             out_steps = Path(td) / "inline.steps"

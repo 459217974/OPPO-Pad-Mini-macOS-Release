@@ -9,15 +9,19 @@ exec:bt vsc::\[bt\] ble_madv::10
 exec:s6 wifi status::\[wifi\] state=::10
 exec:s6 wifi awdl::\[awdl\] stats::10
 exec:s6 wifi awdl peers::=== AWDL Peers::10
-exec:sys snap::\[sys\] snap::8
-assert:smmu_err=0::3
+# "assert" searches the entire capture. Start at the latest peer list and
+# require its first snap to end in zero before WAKE (also in offline logs).
+exec:sys snap::\[sys\] snap:[^\r\n]* smmu_err=0\r?\n::8
+assert:(?s)=== AWDL Peers(?!.*=== AWDL Peers)(?:(?!\[sys\] snap|\[pm\] sleep WAKE).)*\[sys\] snap:[^\r\n]* smmu_err=0\r?\n::3
 
 # Verify <50ms sleep_quiesce + wake recovery
 exec:s6 pm sleep 6::\[pm\] sleep WAKE OK dur=6s::25
 sleep:2
 exec:s6 wifi awdl::\[awdl\] stats::10
-exec:sys snap::\[sys\] snap::8
-assert:smmu_err=0::3
+# The last WAKE must follow the last peer list, even in unmarked logs.
+# Use the first snap after its AWDL stats, not a later recovery sample.
+exec:sys snap::\[sys\] snap:[^\r\n]* smmu_err=0\r?\n::8
+assert:(?s)\[pm\] sleep WAKE OK dur=6s(?!.*(?:\[pm\] sleep WAKE|=== AWDL Peers))(?:(?!\[awdl\] stats).)*\[awdl\] stats(?:(?!\[sys\] snap).)*\[sys\] snap:[^\r\n]* smmu_err=0\r?\n::3
 
 @on-fail
 exec?:net::\[net\]::6
