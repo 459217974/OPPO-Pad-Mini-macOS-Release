@@ -3290,12 +3290,14 @@ int main(void) {
            .replace("@TOP@", top))
     def test_paging_space_shortage_spares_the_bands_above_idle(self) -> None:
         """With swap full, jetsam answers as Apple's macOS kernel does: the idle band, then the no-paging-space action
-        that kills the process holding more than half of the compressed memory. With the compressor out of space (at
-        its limit, or near it with swap short) and nobody above half, the process holding the most compressed memory
-        goes, and only after three throttle periods with no kill of that kind and no fall in the compressed pages.
-        Pageout starvation is answered the same way and an exhausted zone map takes one kill. Band order, which
-        reaches loginwindow (160) and WindowServer (170) before a process started from ssh (180), is left for a page
-        shortage. Runs memstat_pick_paging_space_action() as patch 0079 leaves it."""
+        that kills the process holding more than half of the compressed memory. With paging space out (the compressor
+        at its limit, or swap short with the compressor near it or pushing pages out to swap) and nobody above half,
+        the process holding the most compressed memory goes, and only after three throttle periods with no kill of
+        that kind and no fall in the compressed pages. A page shortage with swap short kills the largest footprint at
+        once, and nobody while a killed process is still exiting. Pageout starvation is answered like paging space and
+        an exhausted zone map takes one kill. Band order, which reaches loginwindow (160) and WindowServer (170) before
+        a process started from ssh (180), is left for a page shortage with nobody else to kill or with swap to spare.
+        Runs memstat_pick_paging_space_action() as patch 0079 leaves it."""
         name = "0079-opd2515-macos-paging-space-jetsam.patch"
         patch = (XNU_DIR / name).read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), [
@@ -3307,6 +3309,9 @@ int main(void) {
         after = "".join(a for _, a in hunks)
         start = after.index("#define MEMSTAT_PAGING_SPACE_GRACE_PERIODS")
         helper = after[start:after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */", start)]
+        # the swapout mark of the small kernel address layout, whatever the host
+        self.assertEqual(helper.count("#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)\n"), 1)
+        helper = helper.replace("#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)\n", "#if 1\n")
         # memorystatus_pick_action() asks it before anything else of the jetsam configuration
         self.assertIn("#if CONFIG_JETSAM\n#if XNU_TARGET_OS_OSX\n\tmemorystatus_action_t paging_space_action;\n"
                       "\tif (memstat_pick_paging_space_action(state, &status, is_system_healthy, &paging_space_action, kill_cause)) {\n"
@@ -3316,9 +3321,11 @@ int main(void) {
         self.assertIn("memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)\n{\n"
                       "#if !CONFIG_JETSAM || XNU_TARGET_OS_OSX\n", after)
         self.assertIn("#if !CONFIG_JETSAM || XNU_TARGET_OS_OSX\n/* The timestamp (MAS) of the last no paging space action */\n", after)
-        self.assertIn("\tcase MEMORYSTATUS_KILL_LARGEST_COMPRESSED:\n#if CONFIG_JETSAM && XNU_TARGET_OS_OSX\n"
-                      "\t\tkilled = memstat_kill_largest_compressed_process(state, kill_cause);\n", after)
+        self.assertIn("\tcase MEMORYSTATUS_KILL_LARGEST_COMPRESSED:\n\tcase MEMORYSTATUS_KILL_LARGEST_FOOTPRINT:\n"
+                      "#if CONFIG_JETSAM && XNU_TARGET_OS_OSX\n\t\tkilled = memstat_kill_largest_process(state, kill_cause, "
+                      "action == MEMORYSTATUS_KILL_LARGEST_FOOTPRINT);\n", after)
         self.assertIn("    MEMORYSTATUS_KILL_LARGEST_COMPRESSED,", after)
+        self.assertIn("    MEMORYSTATUS_KILL_LARGEST_FOOTPRINT,", after)
         self._run_c(r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -3332,9 +3339,17 @@ int main(void) {
 #define _Atomic
 #define NSEC_PER_SEC 1000000000ull
 typedef enum { MEMORYSTATUS_KILL_NONE, MEMORYSTATUS_KILL_IDLE, MEMORYSTATUS_NO_PAGING_SPACE,
-               MEMORYSTATUS_KILL_LARGEST_COMPRESSED, MEMORYSTATUS_KILL_TOP_PROCESS } memorystatus_action_t;
-enum { kMemorystatusKilledVMCompressorSpaceShortage = 7, kMemorystatusKilledZoneMapExhaustion = 10,
-       kMemorystatusKilledLowSwap = 18 };
+               MEMORYSTATUS_KILL_LARGEST_COMPRESSED, MEMORYSTATUS_KILL_LARGEST_FOOTPRINT,
+               MEMORYSTATUS_KILL_TOP_PROCESS } memorystatus_action_t;
+enum { kMemorystatusKilledVMPageShortage = 2, kMemorystatusKilledVMCompressorSpaceShortage = 7,
+       kMemorystatusKilledZoneMapExhaustion = 10, kMemorystatusKilledLowSwap = 18 };
+typedef enum { MEMSTAT_LARGEST_VICTIM_NONE, MEMSTAT_LARGEST_VICTIM_EXITING,
+               MEMSTAT_LARGEST_VICTIM_FOUND } memstat_largest_victim_t;
+static memstat_largest_victim_t largest = MEMSTAT_LARGEST_VICTIM_FOUND;  /* what memstat_check_largest_victim() finds */
+static unsigned largest_checks;
+static memstat_largest_victim_t memstat_check_largest_victim(bool by_footprint) {
+    assert(by_footprint); largest_checks++; return largest;
+}
 struct memorystatus_system_health_s {
     bool msh_available_pages_below_critical, msh_compressor_is_thrashing, msh_filecache_is_thrashing,
          msh_zone_map_is_exhausted, msh_pageout_starved, msh_compressor_exhausted, msh_compressor_low_on_space,
@@ -3347,10 +3362,12 @@ static uint64_t mach_absolute_time(void) { return clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static uint32_t idle_procs;
 static uint32_t memstat_get_idle_proccnt(void) { return idle_procs; }
-static uint32_t compressed_pages = 2500000;               /* in-core compressor at its limit */
-static uint32_t vm_compressor_pages_compressed(void) { return compressed_pages; }
+uint32_t c_segment_pages_compressed = 2500000;             /* compressed pages, swapped ones included */
+#define compressed_pages c_segment_pages_compressed
 static bool near_limit = true;                            /* in-core compressor at 98% of its limit or more */
 static bool vm_compressor_low_on_space(void) { return near_limit; }
+static bool pool_high = true;                             /* in-core compressor at vm_swap_high_pct or more */
+static bool vm_compressor_incore_pool_high(void) { return pool_high; }
 static bool memorystatus_pageout_starved;
 static uint64_t last_no_space_action_ts;
 static uint64_t no_paging_space_action_throttle_delay_ns = 5 * NSEC_PER_SEC;
@@ -3419,9 +3436,31 @@ int main(void) {
     struct memorystatus_system_health_s other = full;
     other.msh_swap_low_on_space = false;
     assert(!pick(other, true));
-    other = full; other.msh_available_pages_below_critical = true;
-    assert(!pick(other, false));
     struct memorystatus_system_health_s none = { 0 };
+    none.msh_available_pages_below_critical = true;
+    assert(!pick(none, false));
+    /* a page shortage with the compressor short and swap to spare: band order */
+    other = none; other.msh_compressor_low_on_space = true;
+    assert(!pick(other, false) && largest_checks == 0);
+    /* a page shortage with swap short: the largest footprint outside the session at once, nobody while a killed
+       process is still exiting, band order only with nobody else left; the throttle plays no part */
+    other = full; other.msh_available_pages_below_critical = true;
+    struct memorystatus_system_health_s low_only = { .msh_swap_low_on_space = true,
+        .msh_available_pages_below_critical = true };
+    for (int i = 0; i < 2; i++) {
+        largest = MEMSTAT_LARGEST_VICTIM_FOUND;
+        assert(pick(i ? low_only : other, false) && action == MEMORYSTATUS_KILL_LARGEST_FOOTPRINT &&
+               cause == kMemorystatusKilledVMPageShortage);
+        largest = MEMSTAT_LARGEST_VICTIM_EXITING;
+        assert(pick(i ? low_only : other, false) && action == MEMORYSTATUS_KILL_NONE && cause == 0);
+        largest = MEMSTAT_LARGEST_VICTIM_NONE;
+        assert(!pick(i ? low_only : other, false));
+    }
+    /* a thread limited to the low bands leaves it to the main thread */
+    largest = MEMSTAT_LARGEST_VICTIM_FOUND;
+    unsigned checks = largest_checks;
+    assert(pick_on(&helper_thread, other, false) && action == MEMORYSTATUS_KILL_NONE && largest_checks == checks);
+    none = (struct memorystatus_system_health_s){ 0 };
     assert(!pick(none, false));
     /* pageout starvation or an exhausted zone map alone is left to the band order with its own cause */
     none.msh_pageout_starved = true;
@@ -3482,28 +3521,57 @@ int main(void) {
     wait_s(60);
     compressed_pages = 2500000;
     assert(pick(out, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
-    struct memorystatus_system_health_s room = swap;
-    near_limit = false;
+    struct memorystatus_system_health_s room = swap;           /* swap full, the compressor below its swapout mark */
+    near_limit = false; pool_high = false;
     for (int i = 0; i < 3; i++) {
         wait_s(4);
         idle_procs = 0;
         assert(pick(room, false));
-        near_limit = true;
+        near_limit = true; pool_high = true;
         assert(pick(out, false) && action != MEMORYSTATUS_KILL_LARGEST_COMPRESSED);
-        near_limit = false;
+        near_limit = false; pool_high = false;
     }
-    near_limit = true;
+    near_limit = true; pool_high = true;
     t = run(out, 30, 0);
     assert(t > 3 && t <= 9);
     /* with room for longer than the grace period, the next shortage waits three throttle periods again */
-    near_limit = false;
+    near_limit = false; pool_high = false;
     for (int i = 0; i < 16; i++) {
         wait_s(1);
         assert(pick(room, false) && action != MEMORYSTATUS_KILL_LARGEST_COMPRESSED);
     }
-    near_limit = true;
+    near_limit = true; pool_high = true;
     t = run(out, 30, 0);
     assert(t > 15 && t <= 21);
+
+    /* swap full with the compressor pushing pages out to swap but well below its in-core limit (two hogs, data that
+       compresses badly): the largest compressed goes three throttle periods in, idle daemons that relaunch or not */
+    near_limit = false;
+    for (int relaunch = 0; relaunch < 2; relaunch++) {
+        wait_s(60);
+        compressed_pages = 2500000;
+        idle_procs = 0;
+        assert(pick(swap, false) && action == MEMORYSTATUS_NO_PAGING_SPACE && cause == kMemorystatusKilledLowSwap);
+        for (uint64_t s = 1; s <= 30; s++) {
+            wait_s(1);
+            compressed_pages += 3200;                         /* both still growing */
+            idle_procs = relaunch ? 2 : 0;
+            assert(pick(swap, false) && action != MEMORYSTATUS_KILL_TOP_PROCESS);
+            if (action == MEMORYSTATUS_KILL_LARGEST_COMPRESSED) {
+                assert(s > 15 && s <= 21 && cause == kMemorystatusKilledLowSwap);
+                break;
+            }
+            assert(s < 21);
+        }
+    }
+    /* swap full with the compressor below its swapout mark: nobody is killed, however long it lasts */
+    pool_high = false;
+    idle_procs = 0;
+    for (uint64_t s = 1; s <= 120; s++) {
+        wait_s(1);
+        assert(pick(swap, false) && action != MEMORYSTATUS_KILL_LARGEST_COMPRESSED);
+    }
+    near_limit = true; pool_high = true;
 
     /* the count hovers at the in-core limit: picks see it at the limit or just below, swap full; the largest goes
        three throttle periods in, whichever the picks see */
@@ -3572,14 +3640,7 @@ int main(void) {
         self.assertIn("\t\tif (!(p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP | "
                       "P_MEMSTAT_LOCKED))) {\n\t\t\tcount++;\n", after)
 
-    def test_paging_space_kill_takes_the_largest_compressed_outside_the_session(self) -> None:
-        """The kill for a compressor that stays out of space takes the process holding the most compressed memory,
-        never loginwindow, WindowServer or a band above that of a shell, and nobody while the largest holder is
-        exiting. Runs memstat_kill_largest_compressed_process() as patch 0079 leaves it, on a scripted process list."""
-        after = "".join(a for _, a in _patch_hunks("0079-opd2515-macos-paging-space-jetsam.patch"))
-        start = after.index("static bool\nmemstat_kill_largest_compressed_process(")
-        func = after[start:after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */", start)]
-        self._run_c(r"""
+    _LARGEST_VICTIM_STUBS = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -3589,6 +3650,7 @@ int main(void) {
 #define PROC_NULL ((proc_t)0)
 #define TASK_NULL ((task_t)0)
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define NSEC_PER_SEC 1000000000ull
 #define JETSAM_PRIORITY_HOME 160
 #define JETSAM_PRIORITY_EXECUTIVE 170
 #define JETSAM_PRIORITY_IMPORTANT 180
@@ -3597,15 +3659,24 @@ int main(void) {
 #define P_MEMSTAT_TERMINATED 0x20
 #define P_MEMSTAT_INTERNAL 0x1000
 #define P_MEMSTAT_SKIP 0x2000
+#define MB (1ull << 20)
 #define GB (1ull << 30)
+#define OS_CLOSED_ENUM(name, type, ...) typedef enum { __VA_ARGS__ } name##_t
 typedef uint32_t memorystatus_kill_cause_t;
-typedef struct task { uint64_t compressed; } *task_t;
+typedef struct task { uint64_t compressed, footprint; } *task_t;
 typedef struct proc {
     const char *name; int32_t p_memstat_effectivepriority; uint32_t p_memstat_state; struct task task; int refs;
+    int pid; uint64_t exit_left;
 } *proc_t;
-typedef struct jetsam_state_s { uint32_t errors; bool post_snapshot; uint64_t memory_reclaimed; } *jetsam_state_t;
+typedef struct jetsam_state_s {
+    uint32_t errors; bool post_snapshot; uint64_t memory_reclaimed; bool limit_to_low_bands;
+} *jetsam_state_t;
 typedef void *os_reason_t;
-static struct proc procs[16];
+static uint64_t clock_ns = 3600 * NSEC_PER_SEC;           /* mach time in ns */
+static uint64_t mach_absolute_time(void) { return clock_ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static uint64_t no_paging_space_action_throttle_delay_ns = 5 * NSEC_PER_SEC;
+static struct proc procs[64];
 static unsigned nprocs;
 static proc_t memorystatus_get_first_proc_locked(unsigned int *i, int search) {
     (void)search; *i = 0; return nprocs ? &procs[0] : PROC_NULL;
@@ -3615,13 +3686,15 @@ static proc_t memorystatus_get_next_proc_locked(unsigned int *i, proc_t p, int s
 }
 static task_t proc_task(proc_t p) { return &p->task; }
 static uint64_t get_task_compressed(task_t t) { return t->compressed; }
+static uint64_t get_task_phys_footprint(task_t t) { return t->footprint; }
 static int locked;
 static void proc_list_lock(void) { assert(!locked); locked = 1; }
 static void proc_list_unlock(void) { assert(locked); locked = 0; }
-static proc_t proc_ref(proc_t p, bool l) { assert(l && locked); p->refs++; return p; }
+static bool proc_ref_fails;
+static proc_t proc_ref(proc_t p, bool l) { assert(l && locked); if (proc_ref_fails) return PROC_NULL; p->refs++; return p; }
 static void proc_rele(proc_t p) { p->refs--; }
 static const char *proc_best_name(proc_t p) { return p->name; }
-static int proc_getpid(proc_t p) { return (int)(p - procs) + 100; }
+static int proc_getpid(proc_t p) { return p->pid; }
 static unsigned memorystatus_jetsam_snapshot_count;
 static void memorystatus_init_jetsam_snapshot_locked(void *a, int b) { (void)a; (void)b; memorystatus_jetsam_snapshot_count = 1; }
 static bool memorystatus_should_post_snapshot(int32_t priority, memorystatus_kill_cause_t cause) { (void)priority; (void)cause; return true; }
@@ -3629,60 +3702,364 @@ static os_reason_t create_jetsam_reason(memorystatus_kill_cause_t cause) { (void
 static void os_reason_free(os_reason_t r) { (void)r; }
 #define memorystatus_log(...) printf(__VA_ARGS__)
 static proc_t last_killed;
+static unsigned kills;
 static bool memorystatus_kill_proc(proc_t p, uint32_t cause, os_reason_t r, bool *killed, uint64_t *footprint) {
     (void)cause; (void)r;
     assert(!locked && (p->p_memstat_state & P_MEMSTAT_TERMINATED));
-    last_killed = p; *killed = true; *footprint = p->task.compressed; return true;
+    last_killed = p; kills++; *killed = true; *footprint = p->task.footprint; return true;
 }
-""" + func + r"""
-static void add(const char *name, int32_t prio, uint64_t compressed, uint32_t state) {
-    procs[nprocs++] = (struct proc){ .name = name, .p_memstat_effectivepriority = prio, .p_memstat_state = state,
-                                     .task = { compressed } };
+static int next_pid = 100;
+static proc_t add(const char *name, int32_t prio, uint64_t compressed, uint64_t footprint, uint32_t state) {
+    procs[nprocs] = (struct proc){ .name = name, .p_memstat_effectivepriority = prio, .p_memstat_state = state,
+                                   .task = { compressed, footprint }, .pid = next_pid++ };
+    return &procs[nprocs++];
 }
 static proc_t find(const char *name) {
     for (unsigned i = 0; i < nprocs; i++) if (!strcmp(procs[i].name, name)) return &procs[i];
     return PROC_NULL;
 }
-static void drop(const char *name) {
-    proc_t p = find(name); unsigned i = (unsigned)(p - procs);
+static void drop_at(unsigned i) {
     memmove(&procs[i], &procs[i + 1], (nprocs - i - 1) * sizeof(procs[0])); nprocs--;
 }
+static void drop(const char *name) { drop_at((unsigned)(find(name) - procs)); }
+"""
+
+    def _largest_victim_code(self) -> tuple[str, str]:
+        """The victim search and kill of patch 0079 (kern_memorystatus.c) and the enum it returns."""
+        after = "".join(a for _, a in _patch_hunks("0079-opd2515-macos-paging-space-jetsam.patch"))
+        start = after.index("static memstat_largest_victim_t\nmemstat_find_largest_victim_locked(")
+        func = after[start:after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */", start)]
+        start = after.index("OS_CLOSED_ENUM(memstat_largest_victim, uint32_t,")
+        enum = after[start:after.index(");\n", start) + 3]
+        return enum, func
+
+    def test_paging_space_kill_takes_the_largest_compressed_outside_the_session(self) -> None:
+        """The kills for paging space take the process holding the most compressed memory, or the largest footprint
+        for a page shortage, never loginwindow, WindowServer or a band above that of a shell, and nobody while a
+        killed process still holds half of what the victim holds, unless it has freed nothing for a throttle period.
+        Runs memstat_kill_largest_process() as patch 0079 leaves it, on a scripted process list."""
+        enum, func = self._largest_victim_code()
+        self._run_c(self._LARGEST_VICTIM_STUBS + enum + func + r"""
 int main(void) {
     struct jetsam_state_s st = { 0 };
     /* in band order, as memorystatus keeps the list */
-    add("amfid", 0, 1 << 20, 0);
-    add("WebContents", 100, 3 * GB, 0);
-    add("dasd", 140, 30 << 20, 0);
-    add("loginwindow", 160, 6 * GB, 0);
-    add("WindowServer", 170, 9 * GB, 0);
-    add("hog-a", 180, 7 * GB, 0);                             /* two processes at 40% each, started from ssh */
-    add("hog-b", 180, 8 * GB, 0);
-    add("logd", 180, 15 << 20, 0);
-    add("telephony", 190, 10 * GB, 0);
-    add("launchd", 180, 12 * GB, P_MEMSTAT_INTERNAL);
-    assert(memstat_kill_largest_compressed_process(&st, 7) && last_killed == find("hog-b"));
+    add("amfid", 0, 1 * MB, 2 * MB, 0);
+    add("WebContents", 100, 3 * GB, 3 * GB + 500 * MB, 0);
+    add("dasd", 140, 30 * MB, 40 * MB, 0);
+    add("loginwindow", 160, 6 * GB, 6 * GB, 0);
+    add("WindowServer", 170, 9 * GB, 10 * GB, 0);
+    add("hog-a", 180, 7 * GB, 7 * GB + 100 * MB, 0);          /* two processes at 40% each, started from ssh */
+    add("hog-b", 180, 8 * GB, 8 * GB + 100 * MB, 0);
+    add("logd", 180, 15 * MB, 20 * MB, 0);
+    add("telephony", 190, 10 * GB, 10 * GB, 0);
+    add("launchd", 180, 12 * GB, 12 * GB, P_MEMSTAT_INTERNAL);
+    assert(memstat_check_largest_victim(false) == MEMSTAT_LARGEST_VICTIM_FOUND);
+    assert(memstat_kill_largest_process(&st, 7, false) && last_killed == find("hog-b"));
     assert(find("hog-b")->p_memstat_state & P_MEMSTAT_TERMINATED && find("hog-b")->refs == 0 && !locked);
-    assert(st.post_snapshot && st.memory_reclaimed == 8 * GB);
-    /* hog-b is exiting with more compressed memory than anybody left: nobody is killed */
+    assert(st.post_snapshot && st.memory_reclaimed == 8 * GB + 100 * MB);
+    /* hog-b is exiting with more than half of what hog-a holds: nobody is killed, by either measure */
     last_killed = PROC_NULL;
-    assert(!memstat_kill_largest_compressed_process(&st, 7) && last_killed == PROC_NULL && !locked);
-    /* it has freed most of its pages: the next largest goes */
-    find("hog-b")->task.compressed = 1 * GB;
-    assert(memstat_kill_largest_compressed_process(&st, 7) && last_killed == find("hog-a"));
+    assert(memstat_check_largest_victim(false) == MEMSTAT_LARGEST_VICTIM_EXITING && !locked);
+    assert(!memstat_kill_largest_process(&st, 7, false) && last_killed == PROC_NULL && !locked);
+    assert(!memstat_kill_largest_process(&st, 2, true) && last_killed == PROC_NULL && !locked);
+    /* it goes on freeing, slowly: still waited for, past a throttle period */
+    for (int s = 0; s < 8; s++) {
+        clock_ns += NSEC_PER_SEC;
+        find("hog-b")->task.compressed -= 200 * MB; find("hog-b")->task.footprint -= 200 * MB;
+        assert(memstat_check_largest_victim(false) == MEMSTAT_LARGEST_VICTIM_EXITING);
+    }
+    /* it has freed more than half: the next largest goes */
+    find("hog-b")->task.compressed = 3 * GB; find("hog-b")->task.footprint = 3 * GB;
+    assert(memstat_kill_largest_process(&st, 7, false) && last_killed == find("hog-a"));
     drop("hog-a"); drop("hog-b");
     /* WindowServer and loginwindow hold the most: the largest outside the session goes */
-    assert(memstat_kill_largest_compressed_process(&st, 7) && last_killed == find("WebContents"));
+    assert(memstat_kill_largest_process(&st, 7, false) && last_killed == find("WebContents"));
     drop("WebContents");
-    assert(memstat_kill_largest_compressed_process(&st, 7) && last_killed == find("dasd"));
+    assert(memstat_kill_largest_process(&st, 7, false) && last_killed == find("dasd"));
     drop("dasd"); drop("logd"); drop("amfid");
-    /* only processes it never chooses are left */
+    /* only processes it never chooses are left: nobody, which leaves band order to the caller */
     last_killed = PROC_NULL;
-    assert(!memstat_kill_largest_compressed_process(&st, 7) && last_killed == PROC_NULL && !locked);
-    /* a process with nothing compressed, or one in error or locked, is not chosen */
-    add("idle-daemon", 0, 0, 0);
-    add("frozen", 40, 2 * GB, P_MEMSTAT_LOCKED);
-    add("in-exec", 40, 2 * GB, P_MEMSTAT_ERROR);
-    assert(!memstat_kill_largest_compressed_process(&st, 7) && last_killed == PROC_NULL);
+    assert(memstat_check_largest_victim(true) == MEMSTAT_LARGEST_VICTIM_NONE);
+    assert(!memstat_kill_largest_process(&st, 7, false) && last_killed == PROC_NULL && !locked);
+    /* a process with nothing compressed, or one in error or locked, is not chosen for paging space */
+    add("idle-daemon", 0, 0, 1 * MB, 0);
+    add("frozen", 40, 2 * GB, 2 * GB, P_MEMSTAT_LOCKED);
+    add("in-exec", 40, 2 * GB, 2 * GB, P_MEMSTAT_ERROR);
+    assert(!memstat_kill_largest_process(&st, 7, false) && last_killed == PROC_NULL);
+    /* for a page shortage the footprint counts: the daemon goes */
+    assert(memstat_kill_largest_process(&st, 2, true) && last_killed == find("idle-daemon"));
+    drop("idle-daemon"); drop("frozen"); drop("in-exec");
+
+    /* by footprint: a process with much resident memory and little compressed goes before a compressed one */
+    add("Xcode", 100, 100 * MB, 3 * GB, 0);
+    add("hog", 180, 2 * GB, 2 * GB + 50 * MB, 0);
+    assert(memstat_kill_largest_process(&st, 2, true) && last_killed == find("Xcode"));
+    /* a killed process that frees nothing for a throttle period is stuck: the next one goes */
+    find("Xcode")->task.footprint = 2 * GB;                   /* still exiting with more than half of the hog */
+    assert(memstat_check_largest_victim(true) == MEMSTAT_LARGEST_VICTIM_EXITING);
+    clock_ns += 4 * NSEC_PER_SEC;
+    assert(memstat_check_largest_victim(true) == MEMSTAT_LARGEST_VICTIM_EXITING);
+    clock_ns += 2 * NSEC_PER_SEC;
+    assert(memstat_kill_largest_process(&st, 2, true) && last_killed == find("hog"));
+    drop("Xcode"); drop("hog");
+    /* a victim that cannot be referenced (exiting on its own) is put in error and skipped, nobody is killed */
+    add("exiting", 100, 1 * GB, 1 * GB, 0);
+    add("next", 100, 10 * MB, 20 * MB, 0);
+    proc_ref_fails = true;
+    last_killed = PROC_NULL;
+    assert(!memstat_kill_largest_process(&st, 2, true) && last_killed == PROC_NULL && st.errors == 1);
+    assert(find("exiting")->p_memstat_state & P_MEMSTAT_ERROR);
+    proc_ref_fails = false;
+    assert(memstat_kill_largest_process(&st, 2, true) && last_killed == find("next"));
+    return 0;
+}
+""")
+
+    def test_two_hogs_with_swap_full_keep_the_session(self) -> None:
+        """Two processes started from ssh (band 180) grow together with data that compresses badly, fill the 5 GiB of
+        swap with nobody above half of the compressed memory, and the compressor, at about 90% of its in-core limit,
+        takes the RAM until available pages fall below the critical mark. One of them is killed within three
+        throttle periods of swap running short, or at once when the page
+        shortage comes first; nobody is killed in band order, loginwindow (160) and WindowServer (170) live, and the
+        other one is not killed while the first exits. Runs memstat_pick_paging_space_action() and
+        memstat_kill_largest_process() as patch 0079 leaves them, on a simulated memory system."""
+        name = "0079-opd2515-macos-paging-space-jetsam.patch"
+        after = "".join(a for _, a in _patch_hunks(name))
+        start = after.index("#define MEMSTAT_PAGING_SPACE_GRACE_PERIODS")
+        helper = after[start:after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */", start)]
+        helper = helper.replace("#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)\n", "#if 1\n")
+        enum, func = self._largest_victim_code()
+        self._run_c(self._LARGEST_VICTIM_STUBS + enum + func + r"""
+#define relaxed 0
+#define release 0
+#define os_atomic_load(p, o) (*(p))
+#define os_atomic_store(p, v, o) (*(p) = (v))
+#define os_atomic_xchg(p, v, o) ({ __typeof__(*(p)) _old = *(p); *(p) = (v); _old; })
+#define os_atomic_cmpxchg(p, e, v, o) ({ bool _ok = (*(p) == (e)); if (_ok) { *(p) = (v); } _ok; })
+#define _Atomic
+typedef enum { MEMORYSTATUS_KILL_NONE, MEMORYSTATUS_KILL_IDLE, MEMORYSTATUS_NO_PAGING_SPACE,
+               MEMORYSTATUS_KILL_LARGEST_COMPRESSED, MEMORYSTATUS_KILL_LARGEST_FOOTPRINT,
+               MEMORYSTATUS_KILL_TOP_PROCESS } memorystatus_action_t;
+enum { kMemorystatusKilledVMPageShortage = 2, kMemorystatusKilledVMCompressorSpaceShortage = 7,
+       kMemorystatusKilledZoneMapExhaustion = 10, kMemorystatusKilledLowSwap = 18 };
+struct memorystatus_system_health_s {
+    bool msh_available_pages_below_critical, msh_compressor_is_thrashing, msh_filecache_is_thrashing,
+         msh_zone_map_is_exhausted, msh_pageout_starved, msh_compressor_exhausted, msh_compressor_low_on_space,
+         msh_swap_exhausted, msh_swap_low_on_space;
+};
+typedef struct memorystatus_system_health_s *memorystatus_system_health_t;
+static uint32_t memstat_get_idle_proccnt(void) {
+    uint32_t n = 0;
+    for (unsigned i = 0; i < nprocs; i++) {
+        n += procs[i].p_memstat_effectivepriority == 0 && !(procs[i].p_memstat_state & P_MEMSTAT_TERMINATED);
+    }
+    return n;
+}
+uint32_t c_segment_pages_compressed;
+static bool near_limit, pool_high;
+static bool vm_compressor_low_on_space(void) { return near_limit; }
+static bool vm_compressor_incore_pool_high(void) { return pool_high; }
+static bool memorystatus_pageout_starved;
+static uint64_t last_no_space_action_ts;
+""" + helper + r"""
+/* The tablet: 10.3 GiB of RAM, an in-core compressor limit of 2584058 pages, 5 GiB of swap filled from
+   vm_swap_high_pct (60%) of that limit, a critical mark of about 100000 pages, data compressing to 90% of its size. */
+#define STEP_MS 250
+#define RAM_MB 10547
+#define BASE_MB 2000                                      /* kernel, wired memory, the session's resident pages */
+#define LIMIT_MB 10094
+#define SWAP_MB 5120
+#define CRITICAL_MB 400
+#define PHYS_PCT 90
+static struct jetsam_state_s main_thread;
+static unsigned band_kills, largest_kills, idle_kills, steps, first_shortage, first_short, first_full;
+static int32_t highest_band_killed = -1;
+static uint64_t sum(bool compressed) {
+    uint64_t t = 0;
+    for (unsigned i = 0; i < nprocs; i++) t += compressed ? procs[i].task.compressed : procs[i].task.footprint;
+    return t;
+}
+static struct memorystatus_system_health_s health(bool *healthy) {
+    uint64_t total = sum(true) / MB, resident = (sum(false) - sum(true)) / MB;
+    uint64_t swapped = total > LIMIT_MB * 60 / 100 ? total - LIMIT_MB * 60 / 100 : 0;
+    if (swapped > SWAP_MB) swapped = SWAP_MB;
+    uint64_t incore = total - swapped;
+    int64_t available = (int64_t)RAM_MB - BASE_MB - (int64_t)(incore * PHYS_PCT / 100) - (int64_t)resident;
+    struct memorystatus_system_health_s h = { 0 };
+    c_segment_pages_compressed = (uint32_t)(total * 256);
+    near_limit = incore >= LIMIT_MB * 98 / 100;
+    pool_high = incore >= LIMIT_MB * 60 / 100;
+    h.msh_swap_exhausted = swapped >= SWAP_MB;
+    h.msh_swap_low_on_space = swapped >= SWAP_MB * 7 / 8;
+    h.msh_compressor_exhausted = incore >= LIMIT_MB;
+    h.msh_compressor_low_on_space = near_limit && h.msh_swap_low_on_space;
+    h.msh_available_pages_below_critical = available < CRITICAL_MB;
+    *healthy = !(h.msh_available_pages_below_critical || h.msh_compressor_exhausted ||
+                 h.msh_compressor_low_on_space || h.msh_swap_exhausted);
+    return h;
+}
+static void start_exit(proc_t p) { p->p_memstat_state |= P_MEMSTAT_TERMINATED; p->exit_left = 3000 / STEP_MS; }
+/* memstat_kill_top_process(): the lowest band first */
+static void band_kill(void) {
+    for (unsigned i = 0; i < nprocs; i++) {
+        proc_t p = &procs[i];
+        if (!(p->p_memstat_state & (P_MEMSTAT_TERMINATED | P_MEMSTAT_INTERNAL))) {
+            printf("band kill %s (%d)\n", p->name, p->p_memstat_effectivepriority);
+            highest_band_killed = MAX(highest_band_killed, p->p_memstat_effectivepriority);
+            band_kills++;
+            start_exit(p);
+            return;
+        }
+    }
+}
+static bool is_hog(proc_t p) { return !strncmp(p->name, "hog", 3); }
+/* one run of the memorystatus thread: picks until it takes no action */
+static void jetsam_run(void) {
+    for (int n = 0; ; n++) {
+        assert(n < 64);                                       /* the thread does not spin */
+        bool healthy;
+        struct memorystatus_system_health_s h = health(&healthy);
+        memorystatus_action_t action;
+        uint32_t cause = 0;
+        if (!memstat_pick_paging_space_action(&main_thread, &h, healthy, &action, &cause)) {
+            if (healthy) return;
+            band_kill();                                      /* the rest of memorystatus_pick_action() */
+            continue;
+        }
+        switch (action) {
+        case MEMORYSTATUS_KILL_NONE:
+            return;
+        case MEMORYSTATUS_KILL_IDLE:
+            for (unsigned i = 0; i < nprocs; i++) {
+                if (procs[i].p_memstat_effectivepriority == 0 && !(procs[i].p_memstat_state & P_MEMSTAT_TERMINATED)) {
+                    start_exit(&procs[i]); procs[i].exit_left = 1; idle_kills++;
+                    break;
+                }
+            }
+            break;
+        case MEMORYSTATUS_NO_PAGING_SPACE: {
+            last_no_space_action_ts = clock_ns;               /* memstat_perform_no_paging_space_action() */
+            proc_t big = PROC_NULL;                           /* no_paging_space_action(): above half of all */
+            for (unsigned i = 0; i < nprocs; i++) {
+                if (!(procs[i].p_memstat_state & P_MEMSTAT_TERMINATED) &&
+                    (!big || procs[i].task.compressed > big->task.compressed)) big = &procs[i];
+            }
+            if (big && big->task.compressed / 4096 > c_segment_pages_compressed / 2) {
+                printf("no-paging-space kill %s\n", big->name);
+                start_exit(big);
+            }
+            break;
+        }
+        case MEMORYSTATUS_KILL_LARGEST_COMPRESSED:
+        case MEMORYSTATUS_KILL_LARGEST_FOOTPRINT:
+            assert(cause == (action == MEMORYSTATUS_KILL_LARGEST_FOOTPRINT ? kMemorystatusKilledVMPageShortage :
+                             kMemorystatusKilledLowSwap));
+            if (memstat_kill_largest_process(&main_thread, cause, action == MEMORYSTATUS_KILL_LARGEST_FOOTPRINT)) {
+                printf("%.2f s: %s kill %s\n", steps * STEP_MS / 1000.0,
+                       action == MEMORYSTATUS_KILL_LARGEST_FOOTPRINT ? "page-shortage" : "paging-space", last_killed->name);
+                start_exit(last_killed);
+                largest_kills++;
+            }
+            break;
+        default:
+            band_kill();
+            break;
+        }
+    }
+}
+/* a step of 250 ms: the hogs grow, killed processes free their memory and leave, killed daemons relaunch */
+static void step(uint64_t grow_mb, uint64_t grow_full_mb) {
+    bool healthy;
+    struct memorystatus_system_health_s h = health(&healthy);
+    for (unsigned i = 0; i < nprocs; i++) {
+        proc_t p = &procs[i];
+        if (p->p_memstat_state & P_MEMSTAT_TERMINATED) {
+            p->task.compressed -= p->task.compressed / p->exit_left;
+            p->task.footprint -= p->task.footprint / p->exit_left;
+            if (--p->exit_left == 0) {
+                const char *name = p->name;
+                int32_t prio = p->p_memstat_effectivepriority;
+                drop_at(i--);
+                if (prio == 0) add(name, 0, 0, 1 * MB, 0);  /* launchd starts it again */
+            }
+        } else if (is_hog(p)) {
+            uint64_t mb = h.msh_swap_exhausted ? grow_full_mb : grow_mb;
+            p->task.compressed += mb * MB; p->task.footprint += mb * MB;
+        }
+    }
+    clock_ns += STEP_MS * 1000000ull;
+    steps++;
+    h = health(&healthy);
+    if (h.msh_available_pages_below_critical && !first_shortage) first_shortage = steps;
+    if (h.msh_swap_low_on_space && !first_short) first_short = steps;
+    if (h.msh_swap_exhausted && !first_full) first_full = steps;
+    jetsam_run();
+}
+static void boot(void) {
+    nprocs = 0; band_kills = largest_kills = idle_kills = steps = first_shortage = first_short = first_full = 0;
+    highest_band_killed = -1;
+    clock_ns += 3600 * NSEC_PER_SEC;
+    add("launchd", 0, 2 * MB, 20 * MB, P_MEMSTAT_INTERNAL);
+    for (int i = 0; i < 8; i++) add("idle-daemon", 0, 0, 1 * MB, 0);
+    for (int i = 0; i < 20; i++) add("daemon", 40, 1 * MB, 5 * MB, 0);
+    add("Finder", 100, 20 * MB, 150 * MB, 0);
+    add("coreaudiod", 120, 2 * MB, 12 * MB, 0);
+    add("syslogd", 140, 1 * MB, 10 * MB, 0);
+    add("loginwindow", 160, 5 * MB, 45 * MB, 0);
+    add("WindowServer", 170, 40 * MB, 350 * MB, 0);
+    add("sshd", 180, 1 * MB, 5 * MB, 0);
+    add("hog-c1", 180, 0, 64 * MB, 0);
+    add("hog-c2", 180, 0, 64 * MB, 0);
+}
+static void check_session(void) {
+    assert(band_kills == 0 && highest_band_killed < 0);
+    assert(find("loginwindow") && !(find("loginwindow")->p_memstat_state & P_MEMSTAT_TERMINATED));
+    assert(find("WindowServer") && !(find("WindowServer")->p_memstat_state & P_MEMSTAT_TERMINATED));
+    assert(find("Finder") && !(find("Finder")->p_memstat_state & P_MEMSTAT_TERMINATED));
+}
+static unsigned hogs_left(void) { return (unsigned)(find("hog-c1") != PROC_NULL) + (unsigned)(find("hog-c2") != PROC_NULL); }
+static bool hog_exiting(void) {
+    for (unsigned i = 0; i < nprocs; i++) if (is_hog(&procs[i]) && (procs[i].p_memstat_state & P_MEMSTAT_TERMINATED)) return true;
+    return false;
+}
+int main(void) {
+    /* 128 MB/s each until swap is full, then slowed down to about 13 MB/s each by the paging, as on the tablet. Swap
+       fills with the compressor near 60% of its limit; the largest compressed goes three throttle periods after swap
+       ran short (7/8 used), before the RAM runs out. */
+    boot();
+    unsigned killed_at = 0;
+    while (steps < 600 && !killed_at) {
+        step(32, 3);
+        if (hog_exiting()) killed_at = steps;
+    }
+    printf("swap short at %.2f s, full at %.2f s, killed at %.2f s, shortage at %.2f s\n", first_short * STEP_MS / 1000.0,
+           first_full * STEP_MS / 1000.0, killed_at * STEP_MS / 1000.0, first_shortage * STEP_MS / 1000.0);
+    assert(first_short && first_full && killed_at && largest_kills == 1 && idle_kills > 0);
+    assert(killed_at > first_short + 15 * 1000 / STEP_MS && killed_at <= first_short + 21 * 1000 / STEP_MS);
+    assert(!first_shortage || first_shortage > killed_at);
+    check_session();
+    /* the victim frees its memory over 3 s; the other one lives on for 30 s more, swap no longer full */
+    for (unsigned i = 0; i < 30 * 1000 / STEP_MS; i++) step(32, 3);
+    assert(largest_kills == 1 && hogs_left() == 1);
+    check_session();
+
+    /* Without the slowdown, 128 MB/s each: the compressor takes the RAM 12 s after swap fills, before the grace is
+       over. Available pages fall below the critical mark and the largest footprint goes at once; nobody else while
+       it exits, though the shortage lasts until it has freed enough. */
+    boot();
+    killed_at = 0;
+    while (steps < 600 && !killed_at) {
+        step(32, 32);
+        if (hog_exiting()) killed_at = steps;
+    }
+    printf("swap short at %.2f s, full at %.2f s, killed at %.2f s, shortage at %.2f s\n", first_short * STEP_MS / 1000.0,
+           first_full * STEP_MS / 1000.0, killed_at * STEP_MS / 1000.0, first_shortage * STEP_MS / 1000.0);
+    assert(first_full && first_shortage && killed_at == first_shortage && largest_kills == 1);
+    assert(killed_at < first_short + 15 * 1000 / STEP_MS);
+    check_session();
+    for (unsigned i = 0; i < 20 * 1000 / STEP_MS; i++) step(32, 32);
+    assert(largest_kills == 1 && hogs_left() == 1);
+    check_session();
     return 0;
 }
 """)
