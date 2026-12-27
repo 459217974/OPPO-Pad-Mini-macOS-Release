@@ -486,8 +486,11 @@ extern "C" void opd2515_flash_init(void) {
     sm8845_usbcon_register_cmd(cmdFlash);
     sm8845_usbcon_register_reset_hook(opd2515_flash_emergency_off);
 
+    static constexpr char kFlashHwMonName[] = "PM8550 闪光灯/手电筒";
+    static_assert(sizeof(kFlashHwMonName) <= OPD_SUBSYS_NAME_LEN,
+                  "flash hwmon display name must fit within OPD_SUBSYS_NAME_LEN");
     static const Opd2515HwMonProvider kProv = {
-        "flash", "PM8550 后置闪光灯/手电筒", OPD_SUBSYS_CAT_BUS, -1, nullptr, sampleFlashHwMon
+        "flash", kFlashHwMonName, OPD_SUBSYS_CAT_BUS, -1, nullptr, sampleFlashHwMon
     };
     (void)opd2515_hwmon_register(&kProv);
 

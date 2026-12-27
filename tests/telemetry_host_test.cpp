@@ -216,6 +216,132 @@ static void test_klog_ring_helpers() {
     CHECK(dropped == 12345ull && len == kCap && start == 1000ull + 12345ull, "klog delta wrapped drop");
 }
 
+static bool is_valid_utf8(const char *s) {
+    if (!s) return false;
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(s);
+    while (*p != 0u) {
+        const unsigned char b0 = p[0];
+        if (b0 <= 0x7Fu) {
+            p += 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if ((p[1] & 0xC0u) != 0x80u) return false;
+            p += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            const unsigned char b1 = p[1];
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            const unsigned char b2 = p[2];
+            if ((b2 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xE0u && b1 < 0xA0u) return false; // overlong
+            if (b0 == 0xEDu && b1 >= 0xA0u) return false; // UTF-16 surrogate
+            p += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            const unsigned char b1 = p[1];
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            const unsigned char b2 = p[2];
+            if ((b2 & 0xC0u) != 0x80u) return false;
+            const unsigned char b3 = p[3];
+            if ((b3 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xF0u && b1 < 0x90u) return false; // overlong
+            if (b0 == 0xF4u && b1 >= 0x90u) return false; // > U+10FFFF
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_str_copy_z_utf8_safety() {
+    // 0. Validator self-check on tight truncated string literals (must not read past NUL under ASan).
+    CHECK(!is_valid_utf8("\xC3"), "validator rejects 1/2 truncated 2B literal");
+    CHECK(!is_valid_utf8("\xE7"), "validator rejects 1/3 truncated 3B literal");
+    CHECK(!is_valid_utf8("\xE7\xAD"), "validator rejects 2/3 truncated 3B literal");
+    CHECK(!is_valid_utf8("\xF0"), "validator rejects 1/4 truncated 4B literal");
+    CHECK(!is_valid_utf8("\xF0\x9F"), "validator rejects 2/4 truncated 4B literal");
+    CHECK(!is_valid_utf8("\xF0\x9F\x94"), "validator rejects 3/4 truncated 4B literal");
+
+    // 1. Exact regression vector from Opd2515Flash.cpp: 32 UTF-8 bytes into char[32]
+    //    previously chopped byte 3 of '筒' (E7 AD 92), emitting invalid UTF-8 in JSON.
+    char nameBuf[OPD_SUBSYS_NAME_LEN];
+    const char *oldFlash = "PM8550 \xE5\x90\x8E\xE7\xBD\xAE\xE9\x97\xAA\xE5\x85\x89\xE7\x81\xAF/\xE6\x89\x8B\xE7\x94\xB5\xE7\xAD\x92";
+    CHECK(std::strlen(oldFlash) == 32u, "old flash label is 32 UTF-8 bytes");
+    opd_str_copy_z(nameBuf, sizeof(nameBuf), oldFlash);
+    CHECK(is_valid_utf8(nameBuf), "truncated 32B UTF-8 flash label stays valid UTF-8");
+    CHECK(std::strcmp(nameBuf, "PM8550 \xE5\x90\x8E\xE7\xBD\xAE\xE9\x97\xAA\xE5\x85\x89\xE7\x81\xAF/\xE6\x89\x8B\xE7\x94\xB5") == 0,
+          "truncated 32B flash label drops incomplete trailing 3B char");
+
+    // 2. Fixed flash label (26 bytes) and exact-fit camera label (31 bytes) fit verbatim.
+    const char *newFlash = "PM8550 \xE9\x97\xAA\xE5\x85\x89\xE7\x81\xAF/\xE6\x89\x8B\xE7\x94\xB5\xE7\xAD\x92";
+    CHECK(std::strlen(newFlash) < OPD_SUBSYS_NAME_LEN, "fixed flash label fits in OPD_SUBSYS_NAME_LEN");
+    opd_str_copy_z(nameBuf, sizeof(nameBuf), newFlash);
+    CHECK(is_valid_utf8(nameBuf) && std::strcmp(nameBuf, newFlash) == 0, "fixed flash label copied intact");
+
+    const char *camLabel = "\xE5\x89\x8D\xE5\x90\x8E\xE5\x8F\x8C\xE6\x91\x84 (SC820CS/SC1320CS)";
+    CHECK(std::strlen(camLabel) == OPD_SUBSYS_NAME_LEN - 1u, "camera label is exact 31B");
+    opd_str_copy_z(nameBuf, sizeof(nameBuf), camLabel);
+    CHECK(is_valid_utf8(nameBuf) && std::strcmp(nameBuf, camLabel) == 0, "exact-fit 31B UTF-8 copied intact");
+
+    // 3. 2-byte (é = C3 A9), 3-byte (筒 = E7 AD 92), 4-byte (U+1F526 = F0 9F 94 A6)
+    //    split at every partial byte offset + preserved when complete before trailing chars.
+    char small[16] = {};
+    const char *s2 = "ab\xC3\xA9z";
+    opd_str_copy_z(small, 4u, s2); // cap 4 -> max 3 payload bytes -> splits after C3
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "ab") == 0, "2B UTF-8 split drops partial lead");
+    opd_str_copy_z(small, 5u, s2); // cap 5 -> max 4 payload bytes -> complete 'é', drops 'z'
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "ab\xC3\xA9") == 0, "2B UTF-8 exact boundary preserved");
+
+    const char *s3 = "a\xE7\xAD\x92z";
+    opd_str_copy_z(small, 3u, s3); // 1 byte of 3B char
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "a") == 0, "3B UTF-8 1/3 split dropped");
+    opd_str_copy_z(small, 4u, s3); // 2 bytes of 3B char
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "a") == 0, "3B UTF-8 2/3 split dropped");
+    opd_str_copy_z(small, 5u, s3); // complete 3B char before 'z'
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "a\xE7\xAD\x92") == 0, "3B UTF-8 exact boundary preserved");
+
+    const char *s4 = "x\xF0\x9F\x94\xA6y";
+    opd_str_copy_z(small, 3u, s4); // 1/4
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "x") == 0, "4B UTF-8 1/4 split dropped");
+    opd_str_copy_z(small, 4u, s4); // 2/4
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "x") == 0, "4B UTF-8 2/4 split dropped");
+    opd_str_copy_z(small, 5u, s4); // 3/4
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "x") == 0, "4B UTF-8 3/4 split dropped");
+    opd_str_copy_z(small, 6u, s4); // 4/4 before 'y'
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "x\xF0\x9F\x94\xA6") == 0, "4B UTF-8 exact boundary preserved");
+
+    // Offset-0 complete 4-byte char before trailing byte (j == 0 && cont == 3 boundary)
+    // and adjacent multi-byte-to-multi-byte cuts.
+    opd_str_copy_z(small, 5u, "\xF0\x9F\x94\xA6z");
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "\xF0\x9F\x94\xA6") == 0, "offset-0 4B exact boundary preserved");
+    const char *adj3 = "\xE7\xAD\x92\xE7\xAD\x92";
+    opd_str_copy_z(small, 4u, adj3); // exact first 3B char
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "\xE7\xAD\x92") == 0, "adjacent 3B cap=4 preserves first char");
+    opd_str_copy_z(small, 5u, adj3); // first 3B + 1/3 of second
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "\xE7\xAD\x92") == 0, "adjacent 3B cap=5 drops 1/3 of second");
+    opd_str_copy_z(small, 6u, adj3); // first 3B + 2/3 of second
+    CHECK(is_valid_utf8(small) && std::strcmp(small, "\xE7\xAD\x92") == 0, "adjacent 3B cap=6 drops 2/3 of second");
+
+    // 4. Degenerate capacities & null/empty/ASCII
+    char tiny[4] = { 'Z', 'Z', 'Z', 'Z' };
+    opd_str_copy_z(tiny, 0u, "abc");
+    CHECK(tiny[0] == 'Z', "cap=0 leaves dst untouched");
+    opd_str_copy_z(tiny, 1u, "\xF0\x9F\x94\xA6");
+    CHECK(tiny[0] == '\0', "cap=1 writes empty string");
+    opd_str_copy_z(tiny, 4u, "\xF0\x9F\x94\xA6"); // 3/4 of 4B char at offset 0 -> empty string
+    CHECK(is_valid_utf8(tiny) && tiny[0] == '\0', "4B char at offset 0 with cap=4 trims to empty");
+    opd_str_copy_z(tiny, 4u, nullptr);
+    CHECK(tiny[0] == '\0', "null src writes empty string");
+    opd_str_copy_z(tiny, 4u, "abcdef");
+    CHECK(std::strcmp(tiny, "abc") == 0, "ASCII truncation unchanged");
+
+    // 5. End-to-end registry snapshot path preserves UTF-8 validity even on overlong provider names.
+    Opd2515HwMonRegistry reg = {};
+    Opd2515HwMonProvider p = { "flash", oldFlash, OPD_SUBSYS_CAT_BUS, -1, const_cast<char *>("ok"), sample_ok };
+    CHECK(opd_hwmon_reg_upsert(&reg, &p) == 0, "register overlong flash name");
+    Opd2515SubsysSnapshotV1 snap = {};
+    opd_hwmon_reg_snapshot(&reg, 1000u, &snap);
+    CHECK(snap.count == 1u && is_valid_utf8(snap.entries[0].name), "snapshot entry name is valid UTF-8");
+}
+
 int main() {
     test_abi_layout();
     test_smmu_fsr_rules();
@@ -224,9 +350,10 @@ int main() {
     test_psci_residency();
     test_registry_32_slots();
     test_klog_ring_helpers();
+    test_str_copy_z_utf8_safety();
     gFails += opd_glink_rproc_test::run_all();
     if (gFails == 0) {
-        std::printf("PASS: telemetry_host_test (8/8 suites incl. QcomGlink + Opd2515RprocProto)\n");
+        std::printf("PASS: telemetry_host_test (9/9 suites incl. QcomGlink + Opd2515RprocProto)\n");
         return 0;
     }
     std::fprintf(stderr, "FAIL: telemetry_host_test (%d failures)\n", gFails);

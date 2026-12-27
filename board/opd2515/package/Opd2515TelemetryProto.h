@@ -283,6 +283,28 @@ static inline void opd_str_copy_z(char *dst, size_t cap, const char *src) {
         dst[i] = src[i];
         i++;
     }
+    // If truncation occurred inside a multi-byte UTF-8 sequence, drop the incomplete
+    // trailing sequence so telemetry/JSON consumers never receive malformed UTF-8.
+    if (i > 0u && src[i] != '\0' && (((uint8_t)dst[i - 1u]) & 0x80u) != 0u) {
+        size_t j = i - 1u;
+        size_t cont = 0u;
+        while (j > 0u && cont < 3u && (((uint8_t)dst[j]) & 0xC0u) == 0x80u) {
+            j--;
+            cont++;
+        }
+        uint8_t lead = (uint8_t)dst[j];
+        size_t expected = 0u;
+        if (lead >= 0xC2u && lead <= 0xDFu) {
+            expected = 2u;
+        } else if (lead >= 0xE0u && lead <= 0xEFu) {
+            expected = 3u;
+        } else if (lead >= 0xF0u && lead <= 0xF4u) {
+            expected = 4u;
+        }
+        if (expected > 0u && (i - j) < expected) {
+            i = j;
+        }
+    }
     dst[i] = '\0';
 }
 
