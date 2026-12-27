@@ -3004,7 +3004,9 @@ static void testGroupFrameWatch() {
         assert(r.losts == 0u && r.firstMisses == 0u);
         r.key();
         r.miss(200u, 100u);
-        assert(r.losts == 0u && r.firstMisses == 1u);
+        assert(r.losts == 0u && r.firstMisses == 1u && r.w.missed == 0u);
+        r.decrypt();
+        assert(r.w.others == 0u);
     }
     {   // a key arms once decrypted frames span kGroupCleanMs with none missed between them
         GroupRig r;
@@ -3051,6 +3053,22 @@ static void testGroupFrameWatch() {
         r.arm();
         r.miss(60u, 100u);
         assert(r.losts == 1u);
+    }
+    {   // a key change: the AP's frames under the previous key, before and in the look of the first frame decrypted under the
+        // new one, count neither as missed nor as another VLAN's, and the new key is watched like any other
+        GroupRig r;
+        r.key();
+        r.arm();
+        r.key();
+        r.miss(16u, 100u);
+        assert(r.losts == 0u && r.firstMisses == 1u && r.w.missed == 0u);
+        r.read++;
+        r.missed += 16u;
+        r.look();
+        assert(r.w.read && r.w.missed == 0u && r.w.others == 0u);
+        r.arm();
+        r.miss(60u, 100u);
+        assert(r.losts == 1u && r.w.others == 0u);
     }
     {   // one frame decrypted between the missed ones, in the same look too, starts the count again; per-VLAN group keys
         GroupRig r;
