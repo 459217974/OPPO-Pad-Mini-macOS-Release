@@ -66,6 +66,16 @@ static int write_locked(struct qcom_iris_core *c, const void *message, uint32_t 
     return 0;
 }
 
+/* Every stop of the firmware: the first one of a run unloads it and ends the run its sessions belong to, any later one does nothing, so the
+ * secure world gets one shutdown per load whichever path (a close not answered, the tablet's sleep, the deinit) comes first. */
+static void stop_firmware(struct qcom_iris_core *c)
+{
+    if (c->halted) return;
+    c->ops->unload_firmware(c->ops->context);
+    c->halted = true;
+    c->firmware_run++;
+}
+
 static int boot(struct qcom_iris_core *c)
 {
     uint32_t status = 0;
@@ -84,6 +94,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     if (ret) goto error;
     ret = c->ops->load_firmware(c->ops->context);
     if (ret) goto power;
+    c->halted = false;
     ret = boot(c);
     if (ret) goto firmware;
     uint32_t n = qcom_iris_system_init(c->command, sizeof c->command, &c->header_id, &c->packet_id);
@@ -111,7 +122,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     }
     return c->state == QcomIrisCoreInit ? 0 : -EIO;
 firmware:
-    c->ops->unload_firmware(c->ops->context);
+    stop_firmware(c);
 power:
     power_off(c);
 error:
@@ -124,10 +135,9 @@ void qcom_iris_core_deinit(struct qcom_iris_core *c)
     /* pm_runtime_resume_and_get first: the firmware is unloaded and the core powered off from the resumed state */
     const int resumed = c->suspended ? qcom_iris_core_get(c) : (c->usage++, 0);
     if (c->state != QcomIrisCoreDeinit) {
-        if (!c->halted) {c->ops->unload_firmware(c->ops->context); c->firmware_run++;}
+        stop_firmware(c);
         if (!resumed) power_off(c);
         c->state = QcomIrisCoreDeinit;
-        c->halted = false;
     }
     c->usage--;
     c->suspended = false;
@@ -257,9 +267,7 @@ bool qcom_iris_core_answer_pending(const struct qcom_iris_core *c, const struct 
 static void halt(struct qcom_iris_core *c)
 {
     const bool got = !qcom_iris_core_get(c);
-    c->ops->unload_firmware(c->ops->context);
-    c->halted = true;
-    c->firmware_run++;
+    stop_firmware(c);
     c->state = QcomIrisCoreError;
     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
         if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], QCOM_IRIS_ERROR_STOPPED);
@@ -355,7 +363,7 @@ int qcom_iris_core_rest(struct qcom_iris_core *c)
 {
     if (!c->powered) return 0;
     if (c->state != QcomIrisCoreInit) {   /* its firmware is of no use any more: held in reset, and started anew by rest_over */
-        c->ops->unload_firmware(c->ops->context);
+        stop_firmware(c);
         power_off(c);
         return 0;
     }

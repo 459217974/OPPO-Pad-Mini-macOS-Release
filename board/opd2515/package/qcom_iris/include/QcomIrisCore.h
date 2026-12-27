@@ -73,7 +73,7 @@ struct qcom_iris_core {
     uint32_t last_error;              /* the type of the last system error */
     unsigned recoveries;
     unsigned firmware_run;            /* counts the times the firmware was stopped */
-    bool halted;                      /* stopped with its hardware left powered; the recovery powers it off */
+    bool halted;                      /* the firmware loaded last is stopped; the next load clears it */
     uint32_t debug_level;   /* the firmware debug message kinds asked for at init (qcom_iris_system_debug); 0: none */
     uint8_t message[QCOM_IRIS_CORE_PKT_SIZE];
     uint8_t command[512];

@@ -29,6 +29,7 @@ static struct rig {
     bool pc_ready;                  /* the firmware is idle: a suspend power-collapses the hardware */
     bool open[MaxIds];              /* the sessions the firmware has: their buffers are its own, from OPEN until it says closed */
     unsigned stops, closes, starts; /* STOP and CLOSE commands it got, times it was loaded */
+    unsigned unloads;               /* shutdowns asked of the secure world: one per load at most */
     unsigned buffers[MaxIds];       /* internal buffers allocated and not released, by session */
     unsigned signals;               /* wakes of a waiting session */
     struct qcom_iris_irq_line line_count;
@@ -99,7 +100,7 @@ static void nothing(void *c) { (void)c; }
 static int power_on(void *c) { (void)c; if (R.power_fails) return -EIO; R.powered = true; return 0; }
 static void power_off(void *c) { (void)c; R.powered = false; }
 static int load(void *c) { (void)c; R.loaded = true; memset(R.open, 0, sizeof R.open); R.starts++; return 0; }
-static void unload(void *c) { (void)c; R.loaded = false; }
+static void unload(void *c) { (void)c; assert(R.loaded); R.loaded = false; R.unloads++; }
 static int remote_state(void *c, bool resume) { (void)c; (void)resume; return 0; }
 static bool wait_init(void *c, unsigned ms) {
     (void)c; (void)ms;
@@ -436,6 +437,47 @@ static void test_interrupt_line(void) {
     }
 }
 
+/* The firmware is stopped by a close that is not answered and by the tablet's sleep with the core failed, in either order, and by the
+ * deinit of the recovery after them: it is unloaded once per load and its run ends once. */
+static void crash_and_sleep(void) {
+    crash();
+    assert(qcom_iris_core_rest(&R.core) == 0 && !R.powered && !R.loaded);
+    qcom_iris_core_rest_over(&R.core);
+}
+static void test_stopped_once(void) {
+    streaming(); /* not closed: stopped with the hardware powered; the sleep comes before the recovery */
+    session_error();
+    R.while_waiting = NULL;
+    unsigned run = R.core.firmware_run;
+    assert(close_a(-ETIMEDOUT) == 1000 && R.unloads == 1 && R.core.firmware_run == run + 1 && R.powered);
+    assert(qcom_iris_core_rest(&R.core) == 0 && !R.powered && R.unloads == 1 && R.core.firmware_run == run + 1);
+    assert(qcom_iris_core_rest(&R.core) == 0 && R.unloads == 1);   /* asked twice */
+    qcom_iris_core_rest_over(&R.core);
+    assert(R.core.state == QcomIrisCoreInit && R.starts == 2 && R.loaded && R.unloads == 1 && R.core.firmware_run == run + 1);
+    assert(qcom_iris_core_close_session(&R.core, &B) == -EIO && R.unloads == 1 && R.loaded);
+    open_session(&A, QcomIrisCodecH264);   /* the firmware loaded by the recovery is stopped in its turn */
+    session_error();
+    assert(close_a(-ETIMEDOUT) == 1000 && R.unloads == 2 && !R.loaded && R.core.firmware_run == run + 2);
+
+    streaming(); /* failed, and the sleep stops it: the next close finds its session's run ended and stops nothing */
+    crash();
+    run = R.core.firmware_run;
+    assert(qcom_iris_core_rest(&R.core) == 0 && !R.powered && R.unloads == 1 && R.core.firmware_run == run + 1);
+    assert(qcom_iris_core_rest(&R.core) == 0 && R.unloads == 1 && R.core.firmware_run == run + 1);   /* asked twice */
+    qcom_iris_core_rest_over(&R.core);
+    assert(R.core.state == QcomIrisCoreInit && R.starts == 2 && R.loaded && R.unloads == 1 && R.core.firmware_run == run + 1);
+    close_a(-EIO);
+    assert(R.unloads == 1 && R.loaded && R.starts == 2 && R.core.state == QcomIrisCoreInit);
+
+    streaming(); /* the same during a close's wait: after it the session's run has ended, and the new firmware is left alone */
+    session_error();
+    R.while_waiting = crash_and_sleep;
+    run = R.core.firmware_run;
+    assert(close_a(-ETIMEDOUT) == 0);
+    assert(R.core.state == QcomIrisCoreInit && R.starts == 2 && R.loaded && R.unloads == 1 && R.core.firmware_run == run + 1);
+    assert(qcom_iris_core_close_session(&R.core, &B) == -EIO && R.unloads == 1 && R.loaded);
+}
+
 int main(void) {
     test_close_answered();
     test_close_not_answered();
@@ -444,7 +486,8 @@ int main(void) {
     test_stale_session();
     test_stale_session_later();
     test_interrupt_line();
+    test_stopped_once();
     free(R.uc);
-    printf("PASS: iris_core_host_test (buffers released only when the firmware is done, powered; no command from a stale session; interrupt line after a watchdog)\n");
+    printf("PASS: iris_core_host_test (buffers released only when the firmware is done, powered; no command from a stale session; interrupt line after a watchdog; stopped once per load)\n");
     return 0;
 }
