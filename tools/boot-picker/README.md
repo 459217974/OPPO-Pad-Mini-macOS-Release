@@ -18,12 +18,15 @@ entry, so nothing in efisp, abl or the boot slots changes.
   kernel arguments written by the updater apply to it at once. Its own settings
   come from the entry's `args` (the image's load options), never from new toml
   keys, which the release `UniXNU.efi` would report as errors:
-  - `default=<id>`: the entry the countdown starts (an entry without `confirm`);
-  - `rotate=0|90|180|270`: turns the picture on the panel.
+  - `rotate=0|90|180|270`: turns the picture on the panel;
+  - `default=<id>`: read only when `[boot] default` names the picker itself
+    (see below). Otherwise the countdown starts `[boot] default`, the key the
+    updater rewrites on stage, rollback and promote, and `default=` is
+    ignored with a log line.
 - **Itself.** An entry whose path is the running image on its own volume is left
   out of the picker and refused at boot. When the toml default names the
-  picker, the picker counts down to `default=` or, without it, to the first
-  xnu entry that is not the fallback.
+  picker, the picker counts down to `default=` (an entry without `confirm`)
+  or, without it, to the first xnu entry that is not the fallback.
 - **Boot Guard** runs in full in both instances. The first UniXNU writes the
   cell only when it trips (the picker then also reads "tripped" and counts down
   to the fallback) or when it launches an xnu entry (it launches the picker, an
@@ -35,6 +38,9 @@ entry, so nothing in efisp, abl or the boot slots changes.
 - **Tethered boot.** A UniXNU started by UniXNU finds the boot ramdisk the
   first one published (by its fixed device path) instead of failing, and skips
   Boot Guard as the first one does.
+- **Memory.** The frame buffers (a full screen each, two or three of them) are
+  freed before the picker returns, so none of them is left allocated when the
+  chosen entry starts or when Boot Menu goes back to the first UniXNU.
 - **Fallback.** No graphics console, or a screen too small for the fixed-size
   text (landscape under about 1080 pixels high): the text menu runs instead.
 
@@ -75,33 +81,54 @@ is written outside `unixnu_esp` (p17). Rollback is copying the saved
    title = "Startup Disk"
    type = "efi"
    path = "Picker/UniXNUPicker.efi"
-   args = "default=macos-next"
    ```
 
-   Keep `timeout = 3` and `default = "macos-next"`. Parse it with
+   No `args`: the picker then counts down to `[boot] default`, the same entry
+   as the old menu, and follows the updater when it rewrites it. Keep
+   `timeout = 3` and `default = "macos-next"`. Parse it with
    `python3 -c 'import tomllib,sys; tomllib.load(open(sys.argv[1],"rb"))'`,
    then boot it in QEMU with the built `UniXNUPicker.efi`
    (`qemu-system-aarch64 -M virt` with the edk2 firmware of Homebrew's qemu and
    a FAT image holding the same `\EFI\UniXNU` layout): the old menu must list
    "Startup Disk" last and the picker must open from it.
-3. **Write p17 from macOS, as root**, the way the updater does:
+3. **Write p17 from macOS, as root, in bash** (`sudo bash`), the way the
+   updater does (`OPDUpdaterSystem.swift`, physical p17 branch): unmount an
+   existing FSKit mount first, check that the mount really is p17, compare
+   what was written, run `fsck_msdos -n` after unmounting. The script stops at
+   the first failure and always drops the lease.
 
    ```sh
-   DEV=/dev/$(ioreg -r -c Opd2515EspBlockDevice -l | awk -F'"' '/"BSD Name" = /&&!n{n=$4} END{print n}')
-   sysctl kern.opd2515.esp_rw_lease=180; mkdir -p /private/tmp/opd-esp-rw
-   diskutil mount -mountOptions nobrowse -mountPoint /private/tmp/opd-esp-rw "$DEV"
-   E=/private/tmp/opd-esp-rw/EFI/UniXNU
+   set -euo pipefail
+   PICKER=./UniXNUPicker.efi NEW=./unixnu.toml.new   # the Mac copies, checked in step 2
+   BSD=$(ioreg -r -c Opd2515EspBlockDevice -l | awk -F'"' '/"BSD Name" = /&&!n{n=$4} END{print n}')
+   [ -n "$BSD" ] || { echo "no p17 block device"; exit 1; }
+   DEV=/dev/$BSD M=/private/tmp/opd-esp-rw
+   if mount | grep -q "^$DEV on "; then diskutil unmount force "$DEV"; fi
+   sysctl kern.opd2515.esp_rw_lease=180
+   trap 'sysctl kern.opd2515.esp_rw_lease=0' EXIT
+   sleep 0.4                                        # Writable=Yes reaches IOMedia
+   mkdir -p "$M"
+   diskutil mount -mountOptions nobrowse -mountPoint "$M" "$DEV"
+   mount | grep -q "^$DEV on $M " || { echo "p17 is not mounted on $M"; exit 1; }
+   E=$M/EFI/UniXNU
+   [ -f "$E/unixnu.toml" ] && [ -f "$E/Tools/ABL_normal.efi" ] || { echo "not the expected p17 layout"; exit 1; }
    mkdir -p "$E/Picker"
-   cp UniXNUPicker.efi "$E/Picker/UniXNUPicker.efi.tmp" && mv "$E/Picker/UniXNUPicker.efi.tmp" "$E/Picker/UniXNUPicker.efi"
-   cp unixnu.toml.new "$E/unixnu.toml.tmp" && mv "$E/unixnu.toml.tmp" "$E/unixnu.toml"
-   shasum -a 256 "$E/Picker/UniXNUPicker.efi" "$E/unixnu.toml"     # must match the Mac copies
-   sync; diskutil unmount "$DEV"; sysctl kern.opd2515.esp_rw_lease=0
+   cp "$PICKER" "$E/Picker/UniXNUPicker.efi.tmp" && mv "$E/Picker/UniXNUPicker.efi.tmp" "$E/Picker/UniXNUPicker.efi"
+   cp "$NEW" "$E/unixnu.toml.tmp" && mv "$E/unixnu.toml.tmp" "$E/unixnu.toml"
+   cmp "$PICKER" "$E/Picker/UniXNUPicker.efi"; cmp "$NEW" "$E/unixnu.toml"
+   shasum -a 256 "$E/Picker/UniXNUPicker.efi" "$E/unixnu.toml"
+   sync
+   diskutil unmount "$DEV" || diskutil unmount force "$DEV"
+   fsck_msdos -n "/dev/r$BSD"
    ```
+
+   Any failure after the mount: do not reboot. Mount again and compare
+   `unixnu.toml` with the saved copy, copying it back if it differs (step 5).
 
 4. **Boot and choose it by hand.** In the old menu press a volume key within the
    3 seconds, move to "Startup Disk", press the power key. Then:
-   - the picture is upright and fills the panel (if not, set `rotate=` in
-     `args` and repeat step 3 for the toml only);
+   - the picture is upright and fills the panel (if not, add
+     `args = "rotate=90"` (or 180, 270) to the entry and repeat step 3);
    - the countdown starts Macintosh HD (`macos-next`) after 3 s, and macOS
      confirms the boot as usual (`kern.opd2515.boot_guard` clean afterwards);
    - each option once: Android (boots Android), Restart, Shut Down, Boot Menu
@@ -109,12 +136,44 @@ is written outside `unixnu_esp` (p17). Rollback is copying the saved
    - a key stops the countdown; with the countdown stopped, 2 minutes idle
      neither resets nor boots anything;
    - choose the picker five times in a row, back through Boot Menu each time.
-5. **Rollback** at any point: from macOS (step 3's mount) copy the saved
-   `unixnu.toml` back; `Picker/UniXNUPicker.efi` can stay, nothing starts it.
-   If macOS does not come up: let the old menu count down (its default is
-   unchanged), or pick an entry in it; the BDS menu (Vol+) still reaches
-   Normal Boot. `fastboot boot` is not part of this test.
+5. **Rollback** at any point: from macOS (step 3, with the saved toml as
+   `NEW`) copy the saved `unixnu.toml` back; `Picker/UniXNUPicker.efi` can
+   stay, nothing starts it. If macOS does not come up: let the old menu count
+   down (its default is unchanged), or pick an entry in it.
+6. **Recovery if p17's `unixnu.toml` cannot be read.** The release
+   `UniXNU.efi` then runs its built-in menu (Return to firmware, Restart,
+   Power off, Tools), which has no macOS entry, so macOS cannot be used to
+   copy the toml back. In order:
+   - Vol+ at power-on → BDS menu → Normal Boot → Android. With root ADB, mount
+     p17 read-write and copy the saved toml back as in
+     `docs/UPGRADE_GUIDE.md` (method 1C). Choosing Normal Boot makes it the
+     BDS default; choose the macOS item in the BDS menu once afterwards.
+   - BDS menu → Enter Fastboot → `fastboot boot` of a memory-only image
+     (`docs/BOOT_GUIDE.md`): the configuration in its ramdisk takes precedence
+     over p17, macOS starts, and step 3 copies the toml back. Do not retry in
+     the same fastboot session if no USB serial appears within 20 s.
 
-Making the picker the default needs the updater and the deploy script to keep
-the entry and the default across a stable rewrite of `unixnu.toml`; until then
-it stays an entry chosen by hand.
+   Neither path writes efisp, abl or the slots. Outside this recovery,
+   `fastboot boot` is not part of the test.
+
+## Before the picker can be the default
+
+The test above keeps the old menu as the default. Making `picker` the
+`[boot] default` is blocked until these are dealt with:
+
+- **A missing or failing picker stops the boot.** When an efi entry returns
+  or fails to load, UniXNU shows its menu again without the countdown, and
+  with an input device present (the volume keys count) it waits for a key.
+  If `Picker/UniXNUPicker.efi` is missing (the deploy and OTA scripts do not
+  copy it) or LoadImage fails, every unattended boot stops at the text menu.
+  The fix belongs in the UniXNU that BDS starts (count down to a non-picker
+  entry after the default efi entry fails), and that file,
+  `persist/efisp/UniXNU.efi`, stays the release build.
+- **The updater copies the default entry's args into kernel args.**
+  `stageNextArgs` (`OPDUpdaterCore.swift`) merges `entryArgs[defaultEntry]`,
+  so with `default = "picker"` the tokens `default=` and `rotate=` would end
+  up in the next kernel's boot-args. It also writes `default` on stage,
+  rollback and promote, which removes a picker default.
+- **Boot Guard after a trip.** The first UniXNU boots the fallback directly
+  without showing the picker; that is the intended behaviour, but it means
+  the picker is not shown on those boots.

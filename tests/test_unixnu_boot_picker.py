@@ -172,6 +172,21 @@ class UniXnuBootPickerTests(unittest.TestCase):
         self.assertIn("Config->Entries[Index].Confirm == NULL", options)
         self.assertNotIn("BootGuard", _added(self.patch, f"{LIB}/UiPicker.c"))
 
+    def test_load_option_default_only_when_toml_default_is_the_picker(self) -> None:
+        # [boot] default is what the updater rewrites; default= must not override it.
+        options = _function(_added(self.patch, f"{LIB}/Config.c") + "\n", "PickerOptions")
+        self.assertIn("if ((Id[0] != '\\0') && !Config->DefaultIsSelf) {", options)
+        ignored = options.index("!Config->DefaultIsSelf) {")
+        self.assertLess(ignored, options.index("Config->DefaultIndex = Index;"))
+
+    def test_frame_buffers_freed_before_returning(self) -> None:
+        # The chosen entry (xnu, ABL_normal.efi) starts after UniXNUPickerRun() returns.
+        ui = _added(self.patch, f"{LIB}/UiPicker.c")
+        self.assertRegex(ui, r"\nDone:\n  PickerFreeBuffers \(\);\n")
+        self.assertRegex(ui, r"\nTextMenu:\n  PickerFreeBuffers \(\);\n")
+        run = ui[ui.index("\nUniXNUPickerRun ("):]
+        self.assertEqual(len(re.findall(r"^  return ", run, re.M)), 2)  # Done, TextMenu
+
     def test_ramdisk_from_parent_is_reused(self) -> None:
         ramdisk = _added(self.patch, f"{LIB}/BootRamDisk.c")
         self.assertIn("gBS->LocateDevicePath (&gEfiBlockIoProtocolGuid, &Remaining, &Handle)", ramdisk)
