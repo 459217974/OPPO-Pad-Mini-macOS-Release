@@ -206,7 +206,7 @@ with (root / ".trust_log").open("a", encoding="utf-8") as f:
 
     def test_if_developer_id_skips_when_absent_and_runs_when_forced(self):
         self._write("tools/tablet/OPDPenBridge/Pen.swift", "// pen v2\n")
-        with mock.patch.object(cf, "has_developer_id_identity", return_value=False):
+        with mock.patch.object(cf, "has_team_signing_identity", return_value=False):
             with mock.patch.dict(os.environ, {"OPD_AUTO_SYNC_COMPANIONS": "0"}, clear=False):
                 rc = cf.sync_companions(self.repo, if_developer_id=True)
                 self.assertEqual(rc, 0)

@@ -10,6 +10,13 @@ WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
 OUT_DIR="${1:-$REPO_ROOT/out/OPDInputMethod}"
 APP="$OUT_DIR/OPDInputMethod.app"
 
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+
 RIME_PREFIX="${RIME_PREFIX:-$(brew --prefix librime 2>/dev/null || echo /opt/homebrew/opt/librime)}"
 RIME_ICE_DIR="${RIME_ICE_DIR:-$WORKSPACE_ROOT/inputs/rime/rime-ice}"
 if [ ! -d "$RIME_ICE_DIR" ]; then
@@ -280,16 +287,6 @@ printf '"org.unixnu.inputmethod.OPDRime.Pinyin" = "OPD 拼音（雾凇）";\n"CF
 printf '"org.unixnu.inputmethod.OPDRime.Pinyin" = "OPD Pinyin";\n"CFBundleName" = "OPD Pinyin";\n' > "$APP/Contents/Resources/Base.lproj/InfoPlist.strings"
 
 echo "==> [5/5] Signing Frameworks & OPDInputMethod.app..."
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="-"
-fi
 for dylib in "$APP/Contents/Frameworks/"*.dylib "$APP/Contents/Frameworks/rime-plugins/"*.dylib; do
   [ -f "$dylib" ] && codesign --force --sign "$SIGN_ID" "$dylib"
 done

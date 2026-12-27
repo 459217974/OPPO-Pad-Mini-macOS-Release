@@ -28,6 +28,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [ "$RUN_BUILD" -eq 1 ]; then
+  # Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+  # (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+  # shellcheck source=../../../scripts/codesign_identity.sh
+  source "$REPO_ROOT/scripts/codesign_identity.sh"
+  opd_codesign_identity "$REPO_ROOT" || exit 1
+  echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+fi
+
 unset SDKROOT
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -124,16 +133,6 @@ if [ "$RUN_BUILD" -eq 1 ]; then
     -o "$APP/Contents/MacOS/OPDMark"
 
   echo "==> [3/4] Code signing OPDMark.app..."
-  SIGN_ID="${OPD_CODESIGN_ID:-}"
-  if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-  fi
-  if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-  fi
-  if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="-"
-  fi
   codesign --force --sign "$SIGN_ID" "$APP"
 
   echo "==> [4/4] Verification..."

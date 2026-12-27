@@ -8,6 +8,13 @@ OUT_DIR="${1:-$REPO_ROOT/out/OPDUpdater}"
 BIN="$OUT_DIR/opd-updater"
 PLIST_OUT="$OUT_DIR/org.unixnu.opd-updaterd.plist"
 
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+
 unset SDKROOT
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -28,16 +35,6 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
 cp "$SCRIPT_DIR/org.unixnu.opd-updaterd.plist" "$PLIST_OUT"
 
 echo "==> [2/2] Signing opd-updater..."
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="-"
-fi
 codesign --force --sign "$SIGN_ID" "$BIN"
 
 echo "PASS: Built $BIN ($(du -sh "$BIN" | awk '{print $1}'))"

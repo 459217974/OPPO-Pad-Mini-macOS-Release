@@ -31,11 +31,13 @@ class CompanionPackagingTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name)
         self.releases = self.repo / "releases"
-        self.write("scripts/package_companions.sh", (ROOT / "scripts/package_companions.sh").read_text(encoding="utf-8"))
+        for rel in ("scripts/package_companions.sh", "scripts/codesign_identity.sh"):
+            if (ROOT / rel).is_file():
+                self.write(rel, (ROOT / rel).read_text(encoding="utf-8"))
         self.write("bin/zstd", '#!/usr/bin/env bash\ncat > "${@: -1}"\n', executable=True)
         self.write("bin/security", '#!/usr/bin/env bash\n'
-                   'echo \'  1) AA "Developer ID Application: Employer (AAAAAAAAAA)"\'\n'
-                   'echo \'  2) BB "Developer ID Application: Owner (BBBBBBBBBB)"\'\n', executable=True)
+                   f'echo \'  1) {"A" * 40} "Developer ID Application: Employer (AAAAAAAAAA)"\'\n'
+                   f'echo \'  2) {"B" * 40} "Developer ID Application: Owner (BBBBBBBBBB)"\'\n', executable=True)
         self.write("tools/tablet/OPDUpdater/OPDUpdaterCore.swift", 'static let expectedTeamID = "BBBBBBBBBB"\n')
         self.write("tools/tablet/OPDTouchControl/build_and_install.sh",
                    'mkdir -p "$1/OPDTouchControl.app"\nprintf "fresh app" > "$1/OPDTouchControl.app/fixture"\n')
@@ -58,9 +60,9 @@ class CompanionPackagingTests(unittest.TestCase):
     def expected_sums(self):
         return "".join(f"{hashlib.sha256((self.releases / rel).read_bytes()).hexdigest()}  {rel}\n" for rel in FILES)
 
-    def pack(self, *, fail_unlock=False):
+    def pack(self, *, fail_unlock=False, only="touchcontrol,unlock"):
         return subprocess.run(
-            ["bash", "-c", 'export PATH="$PWD/bin:$PATH"; exec bash scripts/package_companions.sh --only touchcontrol,unlock'],
+            ["bash", "-c", f'export PATH="$PWD/bin:$PATH"; exec bash scripts/package_companions.sh --only {only}'],
             cwd=self.repo, env={**{k: v for k, v in os.environ.items() if k != "OPD_CODESIGN_ID"}, "FAIL_UNLOCK": "1" if fail_unlock else ""},
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
@@ -72,7 +74,7 @@ class CompanionPackagingTests(unittest.TestCase):
     def test_kits_are_signed_by_the_team_the_updater_accepts(self):
         result = self.pack()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Signing with: Developer ID Application: Owner (BBBBBBBBBB)", result.stdout)
+        self.assertIn(f"Signing with: {'B' * 40} (Developer ID Application: Owner (BBBBBBBBBB))", result.stdout)
 
     def test_failed_later_build_preserves_all_published_files(self):
         before = self.snapshot()
@@ -107,6 +109,32 @@ class CompanionPackagingTests(unittest.TestCase):
         }
         self.assertEqual(checksums, {name: hashlib.sha256(after[name]).hexdigest() for name in FILES})
         self.assertEqual(list(self.releases.glob(".opd-companions.*")), [])
+
+    def test_hw_check_is_signed_with_the_team_listed_second(self):
+        """opd-hw-check, which package_companions.sh signs itself, gets the identity of the team in expectedTeamID
+        although `security` lists another team's Developer ID first."""
+        signed = self.repo / "codesign.log"
+        self.write("bin/codesign", f'#!/usr/bin/env bash\nprintf "%s\\n" "$3" >> "{signed}"\n', executable=True)
+        self.write("bin/xcrun", "#!/usr/bin/env bash\necho /nonexistent-sdk\n", executable=True)
+        self.write("bin/clang", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && : > "$2"; shift; done\n',
+                   executable=True)
+        self.write("tools/tablet/opd-hw-check.c", "int main(void) { return 0; }\n")
+        result = self.pack(only="hwcheck")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(signed.read_text(encoding="utf-8").splitlines(), ["B" * 40])
+
+    def test_no_identity_of_the_team_stops_before_any_build(self):
+        """With only another team's Developer ID, nothing is built or signed and the published files stay as they were."""
+        self.write("bin/security", '#!/usr/bin/env bash\n'
+                   f'echo \'  1) {"A" * 40} "Developer ID Application: Employer (AAAAAAAAAA)"\'\n', executable=True)
+        before = self.snapshot()
+        result = self.pack()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("team BBBBBBBBBB", result.stderr)
+        self.assertIn("OPD_CODESIGN_ID", result.stderr)
+        self.assertNotIn("Signing with:", result.stdout)
+        self.assertNotIn("Building", result.stdout)
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":

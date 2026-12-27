@@ -224,7 +224,7 @@ bash tools/tablet/OPDKeyboard/build_and_install.sh
 clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 ```
 
-> 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
+> 签名提示：各 `build_and_install.sh`、`OPDMark/build.sh` 和 `scripts/package_companions.sh` 在编译前选定签名身份，由 `scripts/codesign_identity.sh` 统一选择。设置了 `OPD_CODESIGN_ID` 时按原样使用（`-` 表示 ad-hoc 签名）；没有设置时，只使用钥匙串里团队 `expectedTeamID`（见 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift`）的 `Developer ID Application` 证书，不会改用其他团队的证书，也不会自动改用 `Apple Development` 证书或 ad-hoc 签名。找不到这个团队的证书时，脚本报错退出，错误信息写明团队编号，这时要么导入该团队的证书，要么用 `OPD_CODESIGN_ID` 指定签名身份。ad-hoc 签名的套件不会被 `opd-updater` 安装。
 >
 > `opd-unlockd` 只执行它认识的控制中心发来的设置，因此 `OPDUnlock` 和 `OPDTouchControl` 要用同一个签名身份编译。有签名团队时比对团队和标识符。ad-hoc 签名没有团队，只认管理员确认过的那一次编译：`install.sh` 会确认 `/Applications` 里已有的控制中心，之后更换控制中心时，在它的「触控解锁」里输入管理员登录密码确认。
 >

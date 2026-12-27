@@ -3,6 +3,14 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
 OUT="$ROOT/out/OPDPenBridge.app"
+
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
@@ -38,19 +46,8 @@ clang -arch arm64 -fobjc-arc -O2 -Wall -Wextra \
   -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreBluetooth \
   "$DIR/PenHUD.m" "$DIR/main.m" -o "$OUT/Contents/MacOS/OPDPenBridge"
 
-# OPD_CODESIGN_ID overrides the choice; "-" means ad-hoc.
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-for kind in "Developer ID Application:" "Apple Development:"; do
-  [[ -n "$SIGN_ID" ]] && break
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v kind="$kind" 'index($0, kind) { print $2; exit }')"
-done
-if [[ -n "$SIGN_ID" ]]; then
-  codesign --force --sign "$SIGN_ID" "$OUT"
-  echo "Signed $OUT with: $SIGN_ID"
-else
-  codesign --force --sign - "$OUT"
-  echo "Ad-hoc signed $OUT"
-fi
+codesign --force --sign "$SIGN_ID" "$OUT"
+echo "Signed $OUT with: $SIGN_ID"
 
 if [[ "${1:-}" == "--deploy" || "${1:-}" == "--install" ]]; then
   TARGET="$(python3 -c "import sys; sys.path.insert(0,'$ROOT/scripts'); from ui_harness import discover_en1_ssh_target; _, t = discover_en1_ssh_target(5.0); print(t or '')")"

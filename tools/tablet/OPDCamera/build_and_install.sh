@@ -9,11 +9,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 OUT_DIR="/tmp/opd_camera_build"
 SYSEX="$OUT_DIR/OPDCamera.systemextension"
 BIN="$SYSEX/Contents/MacOS/OPDCamera"
 BUNDLE_ID="org.unixnu.opd-camera"
-SIGN_ID="${OPD_SIGN_ID:-Developer ID Application: GuangYi Ding (NCZGHKR266)}"
 
 BUILD_ONLY=0
 TRUST_BUNDLE=""
@@ -26,6 +26,13 @@ while [[ $# -gt 0 ]]; do
         *)                    echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$SYSEX/Contents/MacOS"

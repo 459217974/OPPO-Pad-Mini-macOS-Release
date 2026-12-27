@@ -319,26 +319,24 @@ def check_companions(repo_root: Path, only_kits: set[str] | None = None) -> list
     return results
 
 
-def has_developer_id_identity() -> bool:
-    """Return True when this macOS host has a Developer ID Application signing identity."""
-    env_id = os.environ.get("OPD_CODESIGN_ID", "").strip()
-    if env_id.startswith("Developer ID Application:"):
-        return True
-    if sys.platform != "darwin":
-        return False
+def has_team_signing_identity(repo_root: Path) -> bool:
+    """Return True when scripts/package_companions.sh can sign with a certificate here: OPD_CODESIGN_ID names an
+    identity (not "-"), or the keychain holds the Developer ID Application identity of the team in expectedTeamID.
+    The choice is made by scripts/codesign_identity.sh, which never picks another team's identity."""
     try:
         r = subprocess.run(
-            ["security", "find-identity", "-v", "-p", "codesigning"],
+            ["bash", "-c", 'source "$1" && opd_codesign_identity "$2" && printf "%s" "$SIGN_ID"',
+             "bash", str(repo_root / "scripts/codesign_identity.sh"), str(repo_root)],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=30,
             check=False,
         )
-        return r.returncode == 0 and "Developer ID Application:" in r.stdout
     except (OSError, subprocess.SubprocessError):
         return False
+    return r.returncode == 0 and r.stdout not in ("", "-")
 
 
 def sync_companions(
@@ -363,9 +361,10 @@ def sync_companions(
         print(f"    - {s.kit}: {s.reason}")
 
     if if_developer_id and os.environ.get("OPD_AUTO_SYNC_COMPANIONS", "0") != "1":
-        if not has_developer_id_identity():
+        if not has_team_signing_identity(repo_root):
             print(
-                "    NOTE: No Developer ID Application certificate in local keychain; "
+                "    NOTE: No Developer ID Application certificate of the team in expectedTeamID "
+                "(tools/tablet/OPDUpdater/OPDUpdaterCore.swift) in local keychain and no OPD_CODESIGN_ID; "
                 "skipping automatic repack of tracked releases/companion/ archives "
                 "(set OPD_AUTO_SYNC_COMPANIONS=1 to force local repack)."
             )
@@ -469,7 +468,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sync.add_argument(
         "--if-developer-id",
         action="store_true",
-        help="Auto-repack only when a Developer ID Application cert is present (or OPD_AUTO_SYNC_COMPANIONS=1)",
+        help="Auto-repack only when the Developer ID Application cert of the team in expectedTeamID is present "
+        "or OPD_CODESIGN_ID names an identity (or OPD_AUTO_SYNC_COMPANIONS=1)",
     )
     p_sync.add_argument("--dry-run", action="store_true", help="Print actions without executing")
 

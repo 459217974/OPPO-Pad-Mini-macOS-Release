@@ -29,6 +29,13 @@ done
 
 BUNDLE="$OUT_DIR/OPDUnlockPlugin.bundle"
 
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+
 unset SDKROOT
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -117,14 +124,6 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "==> [4/4] Signing binaries & AuthorizationPlugin bundle..."
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-[ -z "$SIGN_ID" ] && SIGN_ID="-"
 echo "    Signing identity: $SIGN_ID"
 
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlock-ctl"

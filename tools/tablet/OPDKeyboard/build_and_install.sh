@@ -12,6 +12,14 @@ OUT_DIR="${1:-$REPO_ROOT/out/OPDKeyboard}"
 APP="$OUT_DIR/OPDKeyboard.app"
 HELPER_DIR="$SCRIPT_DIR/../OPDFocusHelper"
 HELPER="$OUT_DIR/OPDFocusHelper.app"
+
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+
 unset SDKROOT
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -87,15 +95,9 @@ swiftc -target "$TARGET" -sdk "$SDK" -O \
 cp "$HELPER_DIR/Info.plist" "$HELPER/Contents/Info.plist"
 
 echo "==> [4/4] Signing..."
-# A stable identity keeps the Accessibility grant across rebuilds. OPD_CODESIGN_ID overrides the
-# choice; "-" means ad-hoc.
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-for kind in "Developer ID Application:" "Apple Development:"; do
-  [ -n "$SIGN_ID" ] && break
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v kind="$kind" 'index($0, kind) { print $2; exit }')"
-done
+# A stable identity keeps the Accessibility grant across rebuilds.
 for bundle in "$HELPER" "$APP"; do
-  codesign --force --sign "${SIGN_ID:--}" "$bundle"
+  codesign --force --sign "$SIGN_ID" "$bundle"
   codesign --verify --strict "$bundle"
 done
 

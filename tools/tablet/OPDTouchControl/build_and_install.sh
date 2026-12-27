@@ -9,6 +9,16 @@ KBD_DIR="$REPO_ROOT/tools/tablet/OPDKeyboard"
 OUT_DIR="${1:-$REPO_ROOT/out/OPDTouchControl}"
 APP="$OUT_DIR/OPDTouchControl.app"
 APPEX="$APP/Contents/PlugIns/OPDTouchControlWidget.appex"
+
+# Signing identity: OPD_CODESIGN_ID, otherwise the Developer ID Application of this tree's team
+# (scripts/codesign_identity.sh). It is chosen before building, so a host without one stops here.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT" || exit 1
+echo "==> Signing with: $SIGN_ID ($SIGN_DESC)"
+# The nested OPDUpdater build signs with the same identity.
+export OPD_CODESIGN_ID="$SIGN_ID"
+
 unset SDKROOT
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -263,28 +273,6 @@ cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchD
 echo "==> [5/5] Signing appex, opd-updater helper & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
-# Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-SIGN_DESC="explicit"
-# The Developer ID of the team opd-updater accepts comes first (as scripts/package_companions.sh picks it), so a
-# keychain holding several teams' identities signs with this project's team.
-UPDATER_TEAM="$(sed -n 's/.*expectedTeamID = "\([A-Z0-9]*\)".*/\1/p' "$REPO_ROOT/tools/tablet/OPDUpdater/OPDUpdaterCore.swift")"
-if [ -z "$SIGN_ID" ] && [ -n "$UPDATER_TEAM" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' -v team="($UPDATER_TEAM)" '/Developer ID Application:/ && index($2, team) { print $2; exit }')"
-  [ -n "$SIGN_ID" ] && SIGN_DESC="Developer ID Application, team $UPDATER_TEAM (stable TCC identity)"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-  [ -n "$SIGN_ID" ] && SIGN_DESC="Developer ID Application (stable TCC identity)"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-  [ -n "$SIGN_ID" ] && SIGN_DESC="Apple Development (stable TCC identity)"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="-"
-  SIGN_DESC="ad-hoc (fallback)"
-fi
 echo "    Signing mode: $SIGN_DESC"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"

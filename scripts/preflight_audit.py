@@ -1704,9 +1704,24 @@ def gate_c_host_unit_test(
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",
+            "scripts/codesign_identity.sh",
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
             "scripts/prepare_esp_upgrade.py",
+        ]),
+        ("test_codesign_identity", "tests/test_codesign_identity.py", [
+            "scripts/codesign_identity.sh",
+            "scripts/companion_freshness.py",
+            "scripts/package_companions.sh",
+            "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
+            "tools/tablet/OPDCamera/build_and_install.sh",
+            "tools/tablet/OPDInputMethod/build_and_install.sh",
+            "tools/tablet/OPDKeyboard/build_and_install.sh",
+            "tools/tablet/OPDMark/build.sh",
+            "tools/tablet/OPDPenBridge/build_and_install.sh",
+            "tools/tablet/OPDTouchControl/build_and_install.sh",
+            "tools/tablet/OPDUnlock/build_and_install.sh",
+            "tools/tablet/OPDUpdater/build_and_install.sh",
         ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_android_partition", "tests/test_android_partition.py",
@@ -1781,6 +1796,12 @@ def gate_c_host_unit_test(
                 wpaths.extend(
                     p for p in (ROOT / "tools/tablet").rglob("*")
                     if p.suffix in (".h", ".c", ".m", ".mm", ".swift")
+                )
+            if py_label == "test_codesign_identity":
+                # It checks that no other shell or Python file reads the keychain.
+                wpaths.extend(
+                    p for top in ("scripts", "tools", "board") for p in (ROOT / top).rglob("*")
+                    if p.suffix in (".sh", ".py") and p.is_file()
                 )
             if py_label == "test_sysctl_eagain_audit":
                 wpaths.extend(_sysctl_sources(PKG_DIR))
@@ -1889,7 +1910,8 @@ def gate_c_host_unit_test(
     if run_portable and package_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_package_companions", package_test, [ROOT / "scripts/package_companions.sh"],
+                "test_package_companions", package_test,
+                [ROOT / "scripts/package_companions.sh", ROOT / "scripts/codesign_identity.sh"],
             )
         )
 
