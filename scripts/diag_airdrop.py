@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -127,22 +128,29 @@ ifconfig awdl0 2>&1
 echo "===NDP_AWDL0==="
 ndp -an 2>/dev/null | grep awdl0 || true
 echo "===LOG_COUNTS==="
-/usr/bin/log show --last {window} --info --style compact --predicate '{pred}' 2>/dev/null > /tmp/opd_airdrop_diag.log || true
-grep -c 'because there is no Wi-Fi' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/wifip2pd_no_wifi=/'
-grep -c 'Failed to bind to awdl0' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/wifip2pd_bind_fail=/'
-grep -c 'Could not start LE scan' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/bt_le_scan_fail=/'
-grep -c 'Waiting for scan state to settle' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/bt_scan_settle_wedge=/'
-grep -c 'got a found event when scan is stopped' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/bt_found_while_stopped=/'
-grep -c 'Local network prohibited' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/necp_local_net_prohibited=/'
-grep -c 'Dropping legacy endpoint' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/sharingd_drop_legacy=/'
-grep -c 'ServerRegistrationUnsupported' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/ids_reg_unsupported=/'
-grep -c 'status = 6001' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/ids_status_6001=/'
-grep -c 'Failed to add AWDL discovery client' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/mdns_awdl_client_fail=/'
-grep -c 'PairVerify' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/rapport_pair_verify=/'
-grep -c 'SameAccountDevice' /tmp/opd_airdrop_diag.log 2>/dev/null | sed 's/^/rapport_same_account=/'
+log_file=$(mktemp "${{TMPDIR:-/tmp}}/opd_airdrop_diag.XXXXXXXX" 2>/dev/null) || exit 0
+trap 'rm -f "$log_file"' EXIT
+log_rc=0
+/usr/bin/log show --last {shlex.quote(window)} --info --style compact --predicate '{pred}' 2>/dev/null > "$log_file" || log_rc=$?
+echo "log_show_exit=$log_rc"
+count_log() {{
+    hits=$(grep -c "$2" "$log_file" 2>/dev/null) || [ "$?" -eq 1 ] || return 0
+    if [ "$log_rc" -eq 0 ] || [ "$hits" != 0 ]; then echo "$1=$hits"; fi
+}}
+count_log wifip2pd_no_wifi 'because there is no Wi-Fi'
+count_log wifip2pd_bind_fail 'Failed to bind to awdl0'
+count_log bt_le_scan_fail 'Could not start LE scan'
+count_log bt_scan_settle_wedge 'Waiting for scan state to settle'
+count_log bt_found_while_stopped 'got a found event when scan is stopped'
+count_log necp_local_net_prohibited 'Local network prohibited'
+count_log sharingd_drop_legacy 'Dropping legacy endpoint'
+count_log ids_reg_unsupported 'ServerRegistrationUnsupported'
+count_log ids_status_6001 'status = 6001'
+count_log mdns_awdl_client_fail 'Failed to add AWDL discovery client'
+count_log rapport_pair_verify 'PairVerify'
+count_log rapport_same_account 'SameAccountDevice'
 echo "===LOG_SAMPLES==="
-grep -E 'because there is no Wi-Fi|Failed to bind|Could not start LE scan|Waiting for scan state to settle|Local network prohibited|Dropping legacy endpoint|ServerRegistrationUnsupported|status = 6001|Failed to add AWDL discovery client|PairVerify|RPNWDiscoverySession|alloy\\.nearby' /tmp/opd_airdrop_diag.log 2>/dev/null | tail -n 30 || true
-rm -f /tmp/opd_airdrop_diag.log
+grep -E 'because there is no Wi-Fi|Failed to bind|Could not start LE scan|Waiting for scan state to settle|Local network prohibited|Dropping legacy endpoint|ServerRegistrationUnsupported|status = 6001|Failed to add AWDL discovery client|PairVerify|RPNWDiscoverySession|alloy\\.nearby' "$log_file" 2>/dev/null | tail -n 30 || true
 """
     cmd = [sys.executable, str(ROOT / "scripts" / "pad_connect.py"), "ssh"]
     if ssh_host:
@@ -446,44 +454,45 @@ def parse_ssh_layers(
     for line in sec.get("LOG_COUNTS", "").splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            try:
+            if re.fullmatch(r"[0-9]{1,18}", v.strip()):
                 counts[k.strip()] = int(v.strip())
-            except ValueError:
-                pass
+
+    log_rc = counts.pop("log_show_exit", None)
+    if log_rc != 0:
+        # Partial output can prove a hit, never the absence of one.
+        counts = {k: v for k, v in counts.items() if v}
+
+    def log_metrics(*names: str) -> dict[str, int | None]:
+        return {name: counts.get(name) for name in names}
 
     # Merge bluetoothd log signals into Layer 2
-    l2.metrics.update(
-        {
-            "bt_le_scan_fail": counts.get("bt_le_scan_fail", 0),
-            "bt_scan_settle_wedge": counts.get("bt_scan_settle_wedge", 0),
-            "bt_found_while_stopped": counts.get("bt_found_while_stopped", 0),
-        }
-    )
+    bt = log_metrics("bt_le_scan_fail", "bt_scan_settle_wedge", "bt_found_while_stopped")
+    l2.metrics.update(bt)
     if counts.get("bt_le_scan_fail", 0) > 0 or counts.get("bt_scan_settle_wedge", 0) > 0:
         l2.status = "RED"
         l2.findings.append(
-            f"bluetoothd LE scan wedged: leScanFail={counts.get('bt_le_scan_fail', 0)}, "
-            f"settleWedge={counts.get('bt_scan_settle_wedge', 0)}, "
-            f"foundWhileStopped={counts.get('bt_found_while_stopped', 0)}"
+            f"bluetoothd LE scan wedged: leScanFail={counts.get('bt_le_scan_fail', '?')}, "
+            f"settleWedge={counts.get('bt_scan_settle_wedge', '?')}, "
+            f"foundWhileStopped={counts.get('bt_found_while_stopped', '?')}"
         )
         l2.fanout_hint = "Subagent A: audit Opd2515BtProto.h / Opd2515Bluetooth.c & bluetoothd scan state"
-    elif l2.status == "SKIP" and sec.get("LOG_COUNTS"):
+    elif l2.status == "SKIP" and log_rc == 0:
         l2.status = "GREEN"
     l2.summary += (
-        f" | bluetoothd(scanFail={counts.get('bt_le_scan_fail', 0)}, "
-        f"wedge={counts.get('bt_scan_settle_wedge', 0)})"
+        f" | bluetoothd(scanFail={counts.get('bt_le_scan_fail', '?')}, "
+        f"wedge={counts.get('bt_scan_settle_wedge', '?')})"
     )
 
     # Layer 3: wifip2pd & awdl0 interface / NDP
     if_out = sec.get("IFCONFIG_AWDL0", "")
     ndp_lines = [l.strip() for l in sec.get("NDP_AWDL0", "").splitlines() if l.strip()]
+    wifi = log_metrics("wifip2pd_no_wifi", "wifip2pd_bind_fail")
     l3_metrics: dict[str, Any] = {
         "awdl0_up_running": ("UP" in if_out and "RUNNING" in if_out),
         "awdl0_ll": None,
         "awdl0_mac": None,
         "ndp_peer_count": len(ndp_lines),
-        "wifip2pd_no_wifi": counts.get("wifip2pd_no_wifi", 0),
-        "wifip2pd_bind_fail": counts.get("wifip2pd_bind_fail", 0),
+        **wifi,
     }
     m_ll = re.search(r"inet6\s+(fe80::[0-9a-f:]+)%awdl0", if_out, re.I)
     if m_ll:
@@ -497,11 +506,11 @@ def parse_ssh_layers(
     if not l3_metrics["awdl0_up_running"] or not l3_metrics["awdl0_ll"]:
         l3_status = "RED"
         l3_findings.append("awdl0 not UP,RUNNING or missing fe80:: link-local address")
-    if l3_metrics["wifip2pd_no_wifi"] > 0 or l3_metrics["wifip2pd_bind_fail"] > 0:
+    if l3_metrics["wifip2pd_no_wifi"] or l3_metrics["wifip2pd_bind_fail"]:
         l3_status = "RED"
         l3_findings.append(
-            f"wifip2pd bind failure: no_wifi={l3_metrics['wifip2pd_no_wifi']}, "
-            f"bind_fail={l3_metrics['wifip2pd_bind_fail']}"
+            f"wifip2pd bind failure: no_wifi={counts.get('wifip2pd_no_wifi', '?')}, "
+            f"bind_fail={counts.get('wifip2pd_bind_fail', '?')}"
         )
     if l3_status == "GREEN" and l3_metrics["ndp_peer_count"] == 0:
         l3_status = "YELLOW"
@@ -512,7 +521,7 @@ def parse_ssh_layers(
         status=l3_status,
         summary=(
             f"up_running={l3_metrics['awdl0_up_running']} ll={l3_metrics['awdl0_ll'] or 'none'} "
-            f"ndp_peers={l3_metrics['ndp_peer_count']} no_wifi={l3_metrics['wifip2pd_no_wifi']}"
+            f"ndp_peers={l3_metrics['ndp_peer_count']} no_wifi={counts.get('wifip2pd_no_wifi', '?')}"
         ),
         findings=l3_findings,
         metrics=l3_metrics,
@@ -521,54 +530,59 @@ def parse_ssh_layers(
 
     # Layer 4: Apple userspace discovery stack
     disc_mode = sec.get("DISCOVERABLE", "").strip()
+    apple = log_metrics(
+        "necp_local_net_prohibited", "sharingd_drop_legacy", "ids_reg_unsupported",
+        "ids_status_6001", "mdns_awdl_client_fail", "rapport_pair_verify", "rapport_same_account",
+    )
     l4_metrics: dict[str, Any] = {
         "build_info": sec.get("BUILD_INFO", "").strip(),
         "discoverable_mode": disc_mode,
-        "necp_local_net_prohibited": counts.get("necp_local_net_prohibited", 0),
-        "sharingd_drop_legacy": counts.get("sharingd_drop_legacy", 0),
-        "ids_reg_unsupported": counts.get("ids_reg_unsupported", 0),
-        "ids_status_6001": counts.get("ids_status_6001", 0),
-        "mdns_awdl_client_fail": counts.get("mdns_awdl_client_fail", 0),
-        "rapport_pair_verify": counts.get("rapport_pair_verify", 0),
-        "rapport_same_account": counts.get("rapport_same_account", 0),
+        **apple,
     }
     l4_findings: list[str] = []
     l4_status = "GREEN"
     if disc_mode.lower() in ("off", "no one", "(unset)"):
         l4_status = "YELLOW"
         l4_findings.append(f"AirDrop DiscoverableMode={disc_mode!r}")
-    if l4_metrics["necp_local_net_prohibited"] > 0:
+    if l4_metrics["necp_local_net_prohibited"]:
         l4_status = "RED"
         l4_findings.append(
-            f"NECP Local Network Privacy blocking rapportd ({l4_metrics['necp_local_net_prohibited']} hits — check on-screen Allow prompt)"
+            f"NECP Local Network Privacy blocking rapportd ({counts.get('necp_local_net_prohibited', '?')} hits — check on-screen Allow prompt)"
         )
-    if l4_metrics["mdns_awdl_client_fail"] > 0:
+    if l4_metrics["mdns_awdl_client_fail"]:
         l4_status = "RED"
-        l4_findings.append(f"mDNSResponder failed to add AWDL client x{l4_metrics['mdns_awdl_client_fail']}")
-    if l4_metrics["ids_reg_unsupported"] > 0 or l4_metrics["ids_status_6001"] > 0:
+        l4_findings.append(f"mDNSResponder failed to add AWDL client x{counts.get('mdns_awdl_client_fail', '?')}")
+    if l4_metrics["ids_reg_unsupported"] or l4_metrics["ids_status_6001"]:
         if l4_status != "RED":
             l4_status = "YELLOW"
         l4_findings.append(
-            f"IDS ServerRegistrationUnsupported/6001 detected (reg={l4_metrics['ids_reg_unsupported']}, 6001={l4_metrics['ids_status_6001']}); "
+            f"IDS ServerRegistrationUnsupported/6001 detected (reg={counts.get('ids_reg_unsupported', '?')}, 6001={counts.get('ids_status_6001', '?')}); "
             "SameAccountDevice requires Sharing.framework updateWithRPIdentity fixup"
         )
-    if l4_metrics["sharingd_drop_legacy"] > 0:
+    if l4_metrics["sharingd_drop_legacy"]:
         l4_findings.append(
-            f"sharingd dropped legacy _airdrop._tcp ({l4_metrics['sharingd_drop_legacy']} hits — PIN-pair/Rapport path active)"
+            f"sharingd dropped legacy _airdrop._tcp ({counts.get('sharingd_drop_legacy', '?')} hits — PIN-pair/Rapport path active)"
         )
 
     l4 = LayerVerdict(
         layer="L4 Apple Discovery Stack",
         status=l4_status,
         summary=(
-            f"mode={disc_mode} necpBlock={l4_metrics['necp_local_net_prohibited']} "
-            f"ids6001={l4_metrics['ids_status_6001']} dropLegacy={l4_metrics['sharingd_drop_legacy']} "
-            f"pairVerify={l4_metrics['rapport_pair_verify']}"
+            f"mode={disc_mode} necpBlock={counts.get('necp_local_net_prohibited', '?')} "
+            f"ids6001={counts.get('ids_status_6001', '?')} dropLegacy={counts.get('sharingd_drop_legacy', '?')} "
+            f"pairVerify={counts.get('rapport_pair_verify', '?')}"
         ),
         findings=l4_findings,
         metrics=l4_metrics,
         fanout_hint="Subagent C: audit sharingd / rapportd / Sharing.framework & NECP/IDS" if l4_status in ("RED", "YELLOW") else "",
     )
+    for layer, group in ((l2, bt), (l3, wifi), (l4, apple)):
+        layer.metrics["log_show_exit"] = log_rc
+        if log_rc != 0 or None in group.values():
+            if layer.status != "RED":
+                layer.status = "YELLOW"
+            reason = f"log show exited {log_rc}" if log_rc else "missing log status or counts"
+            layer.findings.append(f"Unified log incomplete ({reason}). Counts may be partial.")
     return l3, l4, {"pad_awdl_mac": l3_metrics["awdl0_mac"], "pad_awdl_ll": l3_metrics["awdl0_ll"]}
 
 
@@ -745,6 +759,7 @@ awdl0: flags=8943<UP,BROADCAST,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
 ===NDP_AWDL0===
 fe80::60aa:7dff:feee:47a9%awdl0 62:aa:7d:ee:47:a9 awdl0 permanent R
 ===LOG_COUNTS===
+log_show_exit=0
 wifip2pd_no_wifi=0
 wifip2pd_bind_fail=0
 bt_le_scan_fail=1
