@@ -2556,15 +2556,18 @@ static void testBootAndRestartTickets() {
 
 static void testWpssBootBits() {
     OpdWpssBootBits cold(0u);
-    assert(cold.fresh && cold.update(0x6u));
+    assert(cold.fresh && cold.update(0x6u) && !cold.missedClear);
     for (uint32_t stale : {0x107u, 0x10eu, 0x4u}) { // crash, clean stop, handover alone
         OpdWpssBootBits b(stale);
-        assert(!b.fresh && !b.update(stale));
-        assert(b.update(0x100u) && b.update(0x6u));
-        for (uint32_t next : {0x4u, 0x6u, 0x1u}) { // the zero in between was not polled
+        assert(!b.fresh && !b.update(stale) && !b.missedClear);
+        assert(b.update(0x100u) && !b.missedClear); // the cleared word: what follows is reported as it changes
+        assert(b.update(0x6u) && !b.missedClear);
+        for (uint32_t next : {0x4u, 0x6u, 0x1u, 0x107u}) { // the zero in between was not polled
             if (next == stale) continue;
             OpdWpssBootBits missed(stale);
-            assert(!missed.update(stale) && missed.update(next));
+            assert(!missed.update(stale) && !missed.missedClear);
+            assert(missed.update(next) && missed.missedClear); // its fault note and fatal dump are due
+            assert(missed.update(0x6u) && missed.missedClear); // set once, by the value that made the word fresh
         }
     }
 }

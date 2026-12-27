@@ -1016,6 +1016,16 @@ void resetEdgeGlinkSmem(EdgeState &e) {
     for (uint32_t off = 0u; txf && off + 4u <= txSz; off += 4u) mmioWr32(txf, off, 0u);
 }
 
+void dumpEdgeFatal(const EdgeState &e) {
+    const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
+                        (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
+    dumpCrashReason(e.label, ci, e.partValid ? &e.part : nullptr);
+    if (e.id == OPD_EDGE_WPSS && e.partValid) {
+        dumpSmemPartitionScan("wpss-fatal", e.part);
+        dumpSmemTextItem("wpss-fatal", 611u, &e.part);
+    }
+}
+
 void serviceEdgeSmp2p(EdgeState &e) {
     if (!e.partValid) return;
     if (!e.p2p.in) {
@@ -1035,13 +1045,7 @@ void serviceEdgeSmp2p(EdgeState &e) {
         }
     }
     if ((changed & val & kSmp2pFatal) && !e.staleWord) {
-        const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
-                            (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
-        dumpCrashReason(e.label, ci, e.partValid ? &e.part : nullptr);
-        if (e.id == OPD_EDGE_WPSS && e.partValid) {
-            dumpSmemPartitionScan("wpss-fatal", e.part);
-            dumpSmemTextItem("wpss-fatal", 611u, &e.part);
-        }
+        dumpEdgeFatal(e);
     }
     if (e.id == OPD_EDGE_WPSS && e.p2p.in) {
         const int wIdx = qcom_smp2p_find_in(&e.p2p, "wlan");
@@ -1742,6 +1746,12 @@ bool startWpssFirmware() {
         if (!boot.fresh) {
             if (!boot.update(e.slaveBits)) return false;
             e.handedOver = e.staleWord = false;
+            if (boot.missedClear) {
+                // serviceEdgeSmp2p() consumed this value's change while the word still counted as stale.
+                opd_wifi_fault_note((e.slaveBits & kSmp2pFatal) ? WF_FATAL : WF_SLAVE, e.slaveBits, gWpssInWlanLast);
+                if (e.slaveBits & kSmp2pFatal) dumpEdgeFatal(e);
+                serviceEdgeSmp2p(e); // a handover bit that came with this value releases the votes now
+            }
         }
         return (e.slaveBits & (kSmp2pReady | kSmp2pFatal)) != 0;
     });
@@ -3123,6 +3133,7 @@ void runWpssStop() {
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
         qcom_qmp_abandon(&gQmp);
     }
+    dropWpssVotes(); // a firmware stopped before its handover still has them
     announceWpssEvent(opd2515_rproc::kSsctlAfterShutdown);
     announceWpssDown();
     e.glinkStarted = false;
@@ -3180,7 +3191,6 @@ void runWpssBringup() {
 void runWpssRestart() {
     gWpssStarting = true;
     runWpssStop();
-    dropWpssVotes();
     waitUntil(250, [] { return false; });
     gWpssForceColdBoot = true;
     announceWpssEvent(opd2515_rproc::kSsctlBeforePowerup);

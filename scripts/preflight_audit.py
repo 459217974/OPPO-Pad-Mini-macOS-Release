@@ -1621,6 +1621,16 @@ def gate_c_host_unit_test(
             )
         )
 
+    wpss_wiring_test = ROOT / "tests/test_wpss_vote_wiring.py"
+    if run_portable and wpss_wiring_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_wpss_vote_wiring",
+                wpss_wiring_test,
+                [PKG_DIR / "Opd2515Rproc.cpp"],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [

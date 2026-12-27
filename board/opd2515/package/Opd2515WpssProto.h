@@ -16,14 +16,21 @@ inline OpdWpssState opdWpssState(uint32_t ticket, uint32_t issued, uint32_t done
 
 // slave-kernel bits: 0 fatal, 1 ready, 2 handover. The word in shared memory keeps the stopped firmware's value until the new
 // firmware clears it, so nothing in it counts before that. The new firmware sets handover soon after clearing the word, and a
-// poll can miss the zero in between, so any other value than the old one also comes from the new firmware.
+// poll can miss the zero in between, so any other value than the old one also comes from the new firmware. missedClear: the
+// value that made the word fresh already has bits set, so the zero was missed and that value is the new firmware's first news.
 struct OpdWpssBootBits {
     static constexpr uint32_t kMask = 7u;
     uint32_t before;
     bool fresh;
+    bool missedClear = false;
 
     explicit OpdWpssBootBits(uint32_t beforeReset) : before(beforeReset), fresh((beforeReset & kMask) == 0u) {}
-    bool update(uint32_t bits) { return fresh || (fresh = bits != before); }
+    bool update(uint32_t bits) {
+        if (fresh) return true;
+        fresh = bits != before;
+        missedClear = fresh && (bits & kMask) != 0u;
+        return fresh;
+    }
 };
 
 // Whether WPSS holds its CE0, cx and mx votes. CE0 is counted together with the ADSP's vote, so WPSS adds one at most and only
