@@ -257,7 +257,7 @@ static struct qcom_iris_session A, B;
 static uint32_t answer_flags;
 
 static void answer_close(void) {
-    if (answer_flags & HFI_FW_FLAGS_SUCCESS) R.open_id = 0;
+    R.open_id = 0;   /* any answer ends the session, without the success flag too */
     deliver(A.session_id, HFI_CMD_CLOSE, answer_flags, HFI_PORT_NONE);
 }
 static void forget_session(void) { R.open_id = 0; deliver(A.session_id, HFI_ERROR_UNKNOWN_SESSION, 0, HFI_PORT_NONE); }
@@ -326,6 +326,11 @@ static void test_close_answered(void) {
     R.while_waiting = forget_session;
     assert(close_a(0) == 0);
     firmware_kept();
+
+    streaming(); /* answered without the success flag: the session is over all the same, the other one goes on */
+    answer_flags = 0;
+    assert(close_a(0) == 0 && R.closes == 1);
+    firmware_kept();
 }
 
 static void test_close_not_answered(void) {
@@ -334,11 +339,6 @@ static void test_close_not_answered(void) {
     R.while_waiting = NULL;
     assert(close_a(-ETIMEDOUT) == 1000);
     assert(strstr(R.line, "not closed") && B.last_error == QCOM_IRIS_ERROR_STOPPED);
-    firmware_stopped();
-
-    streaming(); /* refused */
-    answer_flags = 0;
-    assert(close_a(-EIO) == 0);
     firmware_stopped();
 
     streaming(); /* the command cannot be sent: the core sleeps and does not wake */

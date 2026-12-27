@@ -3,7 +3,6 @@
 #include "QcomIrisSession.h"
 #include "iris_hfi_gen1_defines.h"   /* HFI_RATE_CONTROL_OFF / _CQ, which iris_set_layer_type compares against */
 
-#define EIO_ 5
 #define EINVAL_ 22
 #define ETIMEDOUT_ 60
 #define ENOMEM_ 12
@@ -837,8 +836,7 @@ int qcom_iris_session_close(struct qcom_iris_session *s)
         s->awaited = HFI_CMD_CLOSE;
         const int r = send_close(s);
         if (r) return r;
-        if (!s->close_refused && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) return -ETIMEDOUT_;
-        if (s->close_refused) return -EIO_;
+        if (!s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) return -ETIMEDOUT_;
     }
     qcom_iris_session_discard(s);
     return 0;
@@ -1252,8 +1250,9 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
 {
     switch (p->type) {
     case HFI_CMD_CLOSE:
-        if (p->flags & HFI_FW_FLAGS_SUCCESS) s->closed = true;
-        else {s->close_refused = true; s->state = QcomIrisError;}
+        /* Any answer ends the session, without the success flag too (msm_vidc's handle_session_close does not look at it). */
+        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) s->state = QcomIrisError;
+        s->closed = true;
         answer(s, HFI_CMD_CLOSE);
         break;
     case HFI_CMD_STOP:
