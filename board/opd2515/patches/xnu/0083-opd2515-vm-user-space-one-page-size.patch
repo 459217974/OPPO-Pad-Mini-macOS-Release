@@ -21,22 +21,28 @@ vm_region() and mach_vm_page_range_query() answered in 4 KiB pages.
   and are paged out on their own: it counts as resident, dirtied, swapped out, shared now private or reusable once if
   any of the four is, and its disposition is the union of theirs. VM_REGION_TOP_INFO counts the resident pages of
   whole objects, so there the 4 KiB count is divided by four and rounded up, which can be less than the 16 KiB pages
-  they are in.
-- mach_vm_page_info(), mach_vm_page_query() and the ulock code keep looking at the 4 KiB page of an address: a shared
-  ulock is known by the object of that page, which a copy on write replaces 4 KiB at a time.
+  they are in. mach_vm_page_info() and mach_vm_page_query() answer for the caller's page the same way, and the
+  ulock code asks for the 4 KiB page of the address: a shared ulock is known by the object of that page, which a copy
+  on write replaces 4 KiB at a time.
+- mach_memory_entry_get_page_counts() counts in 16 KiB pages, a page once for any of its 4 KiB pages
+  (vm_object_get_user_page_counts()); IOKit takes the counts in 4 KiB pages from
+  mach_memory_entry_get_kernel_page_counts().
 
 The kernel itself still counts, pages and tunes in 4 KiB pages. Its tunables, the debugging counters of pageout and
 the compressor, vm.memory_pressure, the memorystatus page sysctls and stackshots (which carry their own page size) are
 in 4 KiB pages. 32-bit processes have 16 KiB pages too (0074) and see the same. Programs that align to
 vm_kernel_page_size now align to 16 KiB, as on a Mac: malloc() gives memory back with madvise() in such pages, which
 0078 takes at any alignment of 4 KiB or more. Frames: vm_map_page_range_info_internal() 512 B as before (its new
-helper call is kept out of line), vm_map_region_walk() 160 to 208 B, vm_stats() 384 to 400 B.
+helper call is kept out of line), vm_map_region_walk() 160 to 208 B, vm_stats() 384 to 400 B,
+vm_object_get_user_page_counts() 128 B.
 
 From vm-show-user-space-one-page-size.patch of yzddmr6 (commit 039621fc). Here the sysctls of kern_sysctl.c are in
 16 KiB pages too, the wired count of host_statistics64() is converted after its MTE adjustment, a region counts a 16
 KiB page once for any of its 4 KiB pages (there the count of 4 KiB pages was divided by four, which gives 1 for four
 pages that each hold one), and VM_REGION_TOP_INFO converts to the page size the caller asks for
-(vm.self_region_page_size), as the region walk does.
+(vm.self_region_page_size), as the region walk does. There vm_map_page_info() looks at the 4 KiB page for every
+caller; here only the ulock code does, and mach_vm_page_info() and mach_vm_page_query() answer for the caller's page.
+mach_memory_entry_get_page_counts() is converted here only.
 
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 index 036855a..e1417c4 100644
@@ -208,6 +214,24 @@ index 033dc9f..461da43 100644
  SYSCTL_UINT(_vm, OID_AUTO, compressor_segment_svp_in_hash, CTLFLAG_RD | CTLFLAG_LOCKED, &c_segment_svp_in_hash, 0, "");
  SYSCTL_UINT(_vm, OID_AUTO, compressor_segment_svp_hash_succeeded, CTLFLAG_RD | CTLFLAG_LOCKED, &c_segment_svp_hash_succeeded, 0, "");
  SYSCTL_UINT(_vm, OID_AUTO, compressor_segment_svp_hash_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &c_segment_svp_hash_failed, 0, "");
+diff --git a/bsd/kern/sys_ulock.c b/bsd/kern/sys_ulock.c
+index 5291239..66814de 100644
+--- a/bsd/kern/sys_ulock.c
++++ b/bsd/kern/sys_ulock.c
+@@ -444,7 +444,12 @@ uaddr_findobj(user_addr_t uaddr, uint64_t *objectp, uint64_t *offsetp)
+ 	uaddr = vm_map_strip_addr(current_map(), uaddr);
+ #endif /* HAS_MTE || HAS_MTE_EMULATION_SHIMS */
+ 
+-	ret = vm_map_page_info(current_map(), uaddr, VM_PAGE_INFO_BASIC, (vm_page_info_t)&info, &count);
++	/*
++	 * The object of the kernel page of the address: a copy on write replaces
++	 * one kernel page at a time, and the pages of the map can be larger.
++	 */
++	ret = vm_map_page_range_info_internal(current_map(), uaddr, uaddr + 1, PAGE_SHIFT,
++	    VM_PAGE_INFO_BASIC, (vm_page_info_t)&info, &count);
+ 	if (ret != KERN_SUCCESS) {
+ 		return EINVAL;
+ 	}
 diff --git a/bsd/sys/sysctl.h b/bsd/sys/sysctl.h
 index e1343c9..160316e 100644
 --- a/bsd/sys/sysctl.h
@@ -472,6 +496,19 @@ index 62fdd67..e471393 100644
  
  
  SYSCTL_NODE(_vm_compressor, OID_AUTO, segment, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "VM Compressor Segment Counts");
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index f23e70a..86dfc2d 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -1716,7 +1716,7 @@ IOGeneralMemoryDescriptor::memoryReferenceGetPageCounts(
+ 	entries = ref->entries + ref->count;
+ 	while (entries > &ref->entries[0]) {
+ 		entries--;
+-		err = mach_memory_entry_get_page_counts(entries->entry, &resident, &dirty, &swapped);
++		err = mach_memory_entry_get_kernel_page_counts(entries->entry, &resident, &dirty, &swapped);
+ 		if (KERN_SUCCESS != err) {
+ 			break;
+ 		}
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 index c340418..2ffc4cf 100644
 --- a/osfmk/arm/commpage/commpage.c
@@ -682,8 +719,25 @@ index 1227c60..a446934 100644
  
  	pinfo->pri_pages_resident = extended.pages_resident;
  	pinfo->pri_pages_shared_now_private = extended.pages_shared_now_private;
+diff --git a/osfmk/vm/vm_iokit.h b/osfmk/vm/vm_iokit.h
+index 2d4e0fa..5cc04f9 100644
+--- a/osfmk/vm/vm_iokit.h
++++ b/osfmk/vm/vm_iokit.h
+@@ -140,6 +140,12 @@ extern kern_return_t mach_memory_entry_get_page_counts(
+ 	uint64_t        *dirty_page_count,
+ 	uint64_t        *swapped_page_count);
+ 
++extern kern_return_t mach_memory_entry_get_kernel_page_counts(
++	ipc_port_t      entry_port,
++	uint64_t        *resident_page_count,
++	uint64_t        *dirty_page_count,
++	uint64_t        *swapped_page_count);
++
+ extern kern_return_t mach_memory_entry_phys_page_offset(
+ 	ipc_port_t              entry_port,
+ 	vm_object_offset_t      *offset_p);
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
-index 9ba1138..eb0fe73 100644
+index 9ba1138..48be2f5 100644
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
 @@ -1051,10 +1051,6 @@ vm_self_region_page_shift_safely(
@@ -820,15 +874,6 @@ index 9ba1138..eb0fe73 100644
  		}
  
  		if (do_region_footprint) {
-@@ -19093,7 +19139,7 @@ vm_map_page_info(
- 	return vm_map_page_range_info_internal(map,
- 	           offset_u, /* start of range */
- 	           vm_sanitize_compute_ut_end(offset_u, 1), /* this will get rounded in the call to the page boundary */
--	           (int)-1, /* effective_page_shift: unspecified */
-+	           PAGE_SHIFT, /* the kernel page of the address: ulocks are keyed by its object */
- 	           flavor,
- 	           info,
- 	           count);
 @@ -19140,6 +19186,7 @@ vm_map_page_range_info_sanitize(
  	return KERN_SUCCESS;
  }
@@ -931,3 +976,155 @@ index d798dff..c3ee26e 100644
  	vm_map_entry_t entry,
  	vm_region_top_info_t top);
  
+diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
+index 08f1b10..08e3370 100644
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -1869,9 +1869,10 @@ mach_memory_entry_ownership_from_user(
+ 	return kr;
+ }
+ 
+-kern_return_t
+-mach_memory_entry_get_page_counts(
++static kern_return_t
++memory_entry_get_page_counts(
+ 	ipc_port_t      entry_port,
++	bool            user_pages,
+ 	uint64_t        *resident_page_count,
+ 	uint64_t        *dirty_page_count,
+ 	uint64_t        *swapped_page_count)
+@@ -1911,13 +1912,43 @@ mach_memory_entry_get_page_counts(
+ 
+ 	named_entry_unlock(mem_entry);
+ 
+-	kr = vm_object_get_page_counts(object, offset, size, resident_page_count, dirty_page_count, swapped_page_count);
++	if (user_pages) {
++		kr = vm_object_get_user_page_counts(object, offset, size,
++		    resident_page_count, dirty_page_count, swapped_page_count);
++	} else {
++		kr = vm_object_get_page_counts(object, offset, size,
++		    resident_page_count, dirty_page_count, swapped_page_count);
++	}
+ 
+ 	vm_object_unlock(object);
+ 
+ 	return kr;
+ }
+ 
++/* The MIG routine: counts in the pages of user processes. */
++kern_return_t
++mach_memory_entry_get_page_counts(
++	ipc_port_t      entry_port,
++	uint64_t        *resident_page_count,
++	uint64_t        *dirty_page_count,
++	uint64_t        *swapped_page_count)
++{
++	return memory_entry_get_page_counts(entry_port, true,
++	           resident_page_count, dirty_page_count, swapped_page_count);
++}
++
++/* For IOKit: counts in the kernel's pages. */
++kern_return_t
++mach_memory_entry_get_kernel_page_counts(
++	ipc_port_t      entry_port,
++	uint64_t        *resident_page_count,
++	uint64_t        *dirty_page_count,
++	uint64_t        *swapped_page_count)
++{
++	return memory_entry_get_page_counts(entry_port, false,
++	           resident_page_count, dirty_page_count, swapped_page_count);
++}
++
+ kern_return_t
+ mach_memory_entry_phys_page_offset(
+ 	ipc_port_t              entry_port,
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+index da261ba..956dc72 100644
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -6562,6 +6562,66 @@ out:
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * vm_object_get_page_counts() in the pages of user processes (PAGE_MAX_SIZE,
++ * at object offsets that are multiples of it): a page counts once as resident,
++ * dirty or paged out if any of the kernel's pages in it is.
++ */
++kern_return_t
++vm_object_get_user_page_counts(
++	vm_object_t             object,
++	vm_object_offset_t      offset,
++	vm_object_size_t        size,
++	uint64_t               *resident_page_count,
++	uint64_t               *dirty_page_count,
++	uint64_t               *swapped_page_count)
++{
++	vm_page_t               p;
++	vm_object_offset_t      cur_offset;
++	vm_object_offset_t      end_offset = offset + size;
++	uint64_t                resident = 0, dirty = 0, swapped = 0;
++	bool                    is_resident = false, is_dirty = false, is_swapped = false;
++
++	if (object == VM_OBJECT_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	vm_object_lock_assert_exclusive(object);
++
++	for (cur_offset = offset; cur_offset < end_offset; cur_offset += PAGE_SIZE_64) {
++		p = vm_page_lookup(object, cur_offset);
++
++		if (p != VM_PAGE_NULL) {
++			is_resident = true;
++			if (p->vmp_dirty ||
++			    (p->vmp_wpmapped && pmap_is_modified(VM_PAGE_GET_PHYS_PAGE(p)))) {
++				is_dirty = true;
++			}
++		} else if (page_is_paged_out(object, cur_offset)) {
++			is_swapped = true;
++		}
++		if (((cur_offset + PAGE_SIZE_64) & PAGE_MAX_MASK) == 0 ||
++		    cur_offset + PAGE_SIZE_64 >= end_offset) {
++			resident += is_resident;
++			dirty += is_dirty;
++			swapped += is_swapped;
++			is_resident = is_dirty = is_swapped = false;
++		}
++	}
++
++	if (resident_page_count != NULL) {
++		*resident_page_count = resident;
++	}
++	if (dirty_page_count != NULL) {
++		*dirty_page_count = dirty;
++	}
++	if (swapped_page_count != NULL) {
++		*swapped_page_count = swapped;
++	}
++
++	return KERN_SUCCESS;
++}
++
+ /*
+  * vm_object_transpose
+  *
+diff --git a/osfmk/vm/vm_object_internal.h b/osfmk/vm/vm_object_internal.h
+index cdcd3b3..d49e186 100644
+--- a/osfmk/vm/vm_object_internal.h
++++ b/osfmk/vm/vm_object_internal.h
+@@ -392,6 +392,14 @@ __private_extern__ kern_return_t vm_object_get_page_counts(
+ 	uint64_t                *dirty_page_count,
+ 	uint64_t                *swapped_page_count);
+ 
++__private_extern__ kern_return_t vm_object_get_user_page_counts(
++	vm_object_t             object,
++	vm_object_offset_t      offset,
++	vm_object_size_t        size,
++	uint64_t                *resident_page_count,
++	uint64_t                *dirty_page_count,
++	uint64_t                *swapped_page_count);
++
+ __exported_hidden boolean_t    vm_object_coalesce(
+ 	vm_object_t             prev_object,
+ 	vm_object_t             next_object,

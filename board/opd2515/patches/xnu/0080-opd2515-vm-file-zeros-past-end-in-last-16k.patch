@@ -14,21 +14,24 @@ already there, or the file has grown over it by the time the UPL is held, the UP
 again. Pages from the 16 KiB boundary on still fail as before.
 
 A MAP_SHARED, PROT_WRITE map can store into such a page, which then is a dirty page wholly past the end of the file.
-The file system cannot page it out: cluster_pageout() fails an offset at or past the end with EINVAL and aborts the
-UPL without dropping the page, so the page stays dirty and each pageout and msync() of it fails again. A Mac writes
-its last 16 KiB page up to the end of the file, the bytes past the end never reach the file, and the page is clean.
-vnode_pageout() now takes such pages out of a request it gets without a UPL (the pageout thread and msync(), for
-VNOP_PAGEOUT v2 file systems and the others alike) before the file system sees it: it holds their dirty pages in a
-UPL and aborts it with UPL_ABORT_DUMP_PAGES, and the file system is called for the rest of the range, if any. The file
-is unchanged and the next fault reads zeros. The pages are dropped rather than committed clean so that a file that
-grows over them reads zeros there: ubc_setsize() does nothing to the cache when a file grows, and a clean page would
-still hold the stored bytes. On a Mac (macOS 27.3, APFS), a 5000-byte file stored into at 6000, 8192 and 12288
-through a shared map, msync()ed and grown to 20000 bytes reads zeros at all three. A Mac differs only in how long a
-map shows the stored bytes after msync(): until its page leaves the cache (e.g. by MS_INVALIDATE); here they read as
-zeros at once.
-If the file has grown over the pages by the time the UPL is held, the UPL is aborted without dropping them and the
-file system pages them out with the rest. As in vnode_pagein(), the end of the file is the size the UBC has, taken
-without the file system's locks.
+The file system cannot page it out: cluster_pageout() fails an offset at or past the end with EINVAL, so each pageout
+and msync() of the page fails again. vnode_pageout() now takes such pages out of a request it gets without a UPL (the
+pageout thread and msync(), for VNOP_PAGEOUT v2 file systems and the others alike) before the file system sees it: it
+holds their dirty pages in a UPL and aborts it, which ends their pageout without I/O and leaves them dirty in the
+cache, as cluster_pageout() does with the pages past the end of a request that starts before the end. The file system
+is called for the rest of the range, if any, and msync() succeeds. If the file has grown over the pages by the time
+the UPL is let go, the file system pages them out with the rest.
+
+The pages are not dropped. The end of the file here is the size the UBC has, taken without the file system's locks,
+as in vnode_pagein(), and a write() that extends the file stores into its new pages and commits them dirty
+(cluster_write()) before the file system sets the new size with ubc_setsize(): in that window a dirty page past the
+size holds written data. The pages stay until the file shrinks below them (ubc_setsize() drops them, below) or grows
+over them, when they are written as part of the file; the pageout thread finds them dirty each time it looks at them,
+and a file has at most three. A Mac (macOS 27.3, APFS) writes its last 16 KiB page up to the end of the file and the
+page is then clean: a 5000-byte file stored into at 6000, 8192 and 12288 through a shared map and msync()ed reads
+zeros there after MS_INVALIDATE, and also after it grows to 20000 bytes. Here the stores at 8192 and 12288 stay in the
+cache: a map shows them after MS_INVALIDATE, and a file that grows over them gets them, as a file does on a Mac that
+grows before its last page is written.
 
 ubc_setsize() invalidates the pages past a file's new end up to the 16 KiB boundary after the old end, so that a file
 that shrinks also drops the zero pages that a process read past its old end.
@@ -55,21 +58,26 @@ index f2a2074..a4fc9e7 100644
  	assert(control);
  	lastoff = (nsize & PAGE_MASK_64);
 diff --git a/bsd/vm/vnode_pager.c b/bsd/vm/vnode_pager.c
-index dd3dbcd..120ca60 100644
+index dd3dbcd..9fc70fb 100644
 --- a/bsd/vm/vnode_pager.c
 +++ b/bsd/vm/vnode_pager.c
-@@ -329,6 +329,50 @@ trim_exit:
+@@ -329,6 +329,53 @@ trim_exit:
  	return error;
  }
  
 +/*
 + * vnode_pagein() fills the kernel pages from round_page(size) up to the
 + * 16 KiB boundary after the end of a file with zeros, and a process that maps
-+ * the file shared can write to them.  The file system has nowhere to write
-+ * them and fails their pageout, so they would stay dirty for as long as they
-+ * are cached.  A Mac writes its last 16 KiB page up to the end of the file
-+ * and the bytes past the end never reach the file.  Such pages are dropped
-+ * here without I/O: the file is unchanged, and the next fault reads zeros.
++ * the file shared can store into them.  The file system has nowhere to write
++ * such a dirty page and fails a pageout that starts at or past the end of the
++ * file, so these pages are taken out of the request here, as cluster_pageout()
++ * leaves the pages past the end of a request that starts before it: they are
++ * held in a UPL and let go dirty, which ends their pageout without I/O.  They
++ * stay in the cache until the file shrinks below them or grows over them.
++ *
++ * They are not dropped: the end of the file is the size the UBC has, and a
++ * write() that extends the file stores into its new pages before the file
++ * system sets that size, so a dirty page past the size can hold written data.
 + *
 + * Returns the size of the part of [f_offset, f_offset + size) that is left to
 + * the file system.
@@ -96,20 +104,18 @@ index dd3dbcd..120ca60 100644
 +	    VM_KERN_MEMORY_FILE) != KERN_SUCCESS || upl == NULL) {
 +		return size;
 +	}
++	ubc_upl_abort_range(upl, 0, (upl_size_t)(f_offset + size - start), UPL_ABORT_FREE_ON_EMPTY);
 +	if (start < round_page_64(ubc_getsize(vp))) {
 +		/* The file has grown over the pages: they are paged out with it. */
-+		ubc_upl_abort_range(upl, 0, (upl_size_t)(f_offset + size - start), UPL_ABORT_FREE_ON_EMPTY);
 +		return size;
 +	}
-+	ubc_upl_abort_range(upl, 0, (upl_size_t)(f_offset + size - start),
-+	    UPL_ABORT_DUMP_PAGES | UPL_ABORT_FREE_ON_EMPTY);
 +	return (upl_size_t)(start - f_offset);
 +}
 +
  pager_return_t
  vnode_pageout(struct vnode *vp,
      upl_t                   upl,
-@@ -410,6 +454,12 @@ vnode_pageout(struct vnode *vp,
+@@ -410,6 +457,12 @@ vnode_pageout(struct vnode *vp,
  	if (upl == NULL) {
  		int                     request_flags;
  
@@ -122,7 +128,7 @@ index dd3dbcd..120ca60 100644
  		if (vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSVNOP_PAGEOUTV2) {
  			/*
  			 * filesystem has requested the new form of VNOP_PAGEOUT for file
-@@ -639,6 +689,53 @@ vnode_get_ids(struct vnode *vp, uint64_t *fsid_out, uint64_t *fsobj_id_out)
+@@ -639,6 +692,53 @@ vnode_get_ids(struct vnode *vp, uint64_t *fsid_out, uint64_t *fsobj_id_out)
  }
  
  
@@ -176,7 +182,7 @@ index dd3dbcd..120ca60 100644
  pager_return_t
  vnode_pagein(
  	struct vnode            *vp,
-@@ -699,6 +796,10 @@ vnode_pagein(
+@@ -699,6 +799,10 @@ vnode_pagein(
  			error  = PAGER_ERROR;
  			goto out;
  		}

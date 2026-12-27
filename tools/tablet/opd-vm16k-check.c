@@ -9,9 +9,10 @@
  *   opd-vm16k-check --shm        64 System V segments of 5000 bytes made and removed, then one more (0082); on a
  *                                kernel without 0082 this leaves shmget() failing with ENOMEM until restart
  *   opd-vm16k-check --pages      every page size user space sees is 16 KiB, counts of pages are in such pages
- *                                (host statistics, vm.pages, vm.page_free_count), and a region reports a 16 KiB page
- *                                once for any of its 4 KiB pages (vm_region, proc_pidinfo, mach_vm_page_range_query)
- *                                (0083). It only reads.
+ *                                (host statistics, vm.pages, vm.page_free_count), and a region or memory entry
+ *                                reports a 16 KiB page once for any of its 4 KiB pages (vm_region, proc_pidinfo,
+ *                                mach_vm_page_range_query, mach_vm_page_query, mach_memory_entry_get_page_counts)
+ *                                (0083). It only reads, apart from memory of its own.
  *   opd-vm16k-check --kleak N    N calls that send 128 KiB of properties out of line to the kernel (0081); on a kernel
  *                                without 0081 each loses up to 24 KiB of kernel address space and a map entry.
  *                                Compare the in-use count of `sudo zprint | grep VM.map.entries` before and after.
@@ -25,6 +26,7 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach/memory_entry.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -119,9 +121,12 @@ static int poke(volatile char *p, char v) {
 	return -1;
 }
 
-// A shared writable map of a 5000-byte file stores past its end in its last 16 KiB page. msync() writes the file up
-// to its end only, and its size stays. A Mac keeps the stored bytes in its cache until the page goes (MS_INVALIDATE)
-// and they never reach the file; a kernel of 4 KiB pages drops the pages wholly past the end at the msync() (0080).
+// A shared writable map of a 5000-byte file stores past its end in its last 16 KiB page. msync() succeeds and writes
+// the file up to its end only, and its size stays. A Mac keeps the stored bytes in its cache until the page goes
+// (MS_INVALIDATE) and then reads zeros there, also when the file grows. A kernel of 4 KiB pages writes the 4 KiB page
+// with the end the same way, so 6000 reads zero; the pages wholly past the end (8192, 12288) stay dirty in the cache
+// (0080), so there a map shows the stored bytes after MS_INVALIDATE and a file that grows over them gets them, as on a
+// Mac whose file grows before the page is written. Either is a PASS there; the line says which.
 static void eof_write(const char *dir, int grow) {
 	char path[512], buf[16];
 	snprintf(path, sizeof(path), "%s/vm16k2-write.bin", dir);
@@ -152,9 +157,16 @@ static void eof_write(const char *dir, int grow) {
 	printf("  stores %d msync %d size %lld pread(4995)=%zd pread(8192)=%zd; map [4999]=%d [8192]=%d (cache); "
 	    "%s: [6000]=%d [8192]=%d [12288]=%d\n", st, ms, (long long)size, tail, past, a, b,
 	    grow ? "grown to 20000" : "after MS_INVALIDATE", c, d, e);
-	expect(!st && !ms && size == 5000 && tail == 5 && buf[4] == 'B' && !past && a == 'B' && !c && !d && !e,
-	    grow ? "stores past the end of a shared map, msync, the file grows: zeros there"
-	         : "stores past the end of a shared map, msync: file unchanged past its end, zeros there once dropped");
+	int kept = d == 'W' && e == 'W';
+	expect(!st && !ms && size == 5000 && tail == 5 && buf[4] == 'B' && !past && a == 'B' && !c &&
+	    ((!d && !e) || kept),
+	    grow ? (kept ? "stores past the end of a shared map, msync, the file grows: zeros at 6000, the stores kept "
+	                   "at 8192 and 12288"
+	                 : "stores past the end of a shared map, msync, the file grows: zeros there")
+	         : (kept ? "stores past the end of a shared map, msync: file unchanged past its end, zeros at 6000 once "
+	                   "dropped, the stores kept in the cache at 8192 and 12288"
+	                 : "stores past the end of a shared map, msync: file unchanged past its end, zeros there once "
+	                   "dropped"));
 	close(fd);
 	unlink(path);
 }
@@ -323,17 +335,50 @@ static void region_case(const char *what, const int *touched, int ntouched, unsi
 	int disp[16] = {0};
 	mach_vm_size_t ndisp = 16;
 	kr |= mach_vm_page_range_query(mach_task_self(), a, size, (mach_vm_address_t)disp, &ndisp);
-	unsigned present = 0;
+	unsigned present = 0, queried = 0;
 	for (mach_vm_size_t i = 0; i < ndisp && i < 16; i++) present += (disp[i] & VM_PAGE_QUERY_PAGE_PRESENT) != 0;
+	// one query at the start of each page of vm_kernel_page_size
+	for (mach_vm_address_t p = a; p < a + size; p += vm_kernel_page_size) {
+		int d = 0, ref = 0;
+		kr |= mach_vm_page_query(mach_task_self(), p, &d, &ref);
+		queried += (d & VM_PAGE_QUERY_PAGE_PRESENT) != 0;
+	}
 	printf("  %s: region 0x%llx+0x%llx resident %u dirtied %u; top private %u; pidinfo resident %u; "
-	    "page_range_query %llu pages, %u present\n", what, ra, rsize, ext.pages_resident, ext.pages_dirtied,
-	    top.private_pages_resident, got == sizeof(pri) ? pri.pri_pages_resident : 0u, ndisp, present);
+	    "page_range_query %llu pages, %u present; page_query %u present\n", what, ra, rsize, ext.pages_resident,
+	    ext.pages_dirtied, top.private_pages_resident, got == sizeof(pri) ? pri.pri_pages_resident : 0u, ndisp, present,
+	    queried);
 	char line[200];
 	snprintf(line, sizeof(line), "region of 4 x 16 KiB, %s: %u pages resident everywhere", what, want);
 	expect(kr == KERN_SUCCESS && ra == a && rsize == size && ext.pages_resident == want && ext.pages_dirtied == want &&
-	    top.private_pages_resident >= top_min && top.private_pages_resident <= want && got == sizeof(pri) && pri.pri_pages_resident == want && ndisp == 4 &&
-	    present == want, line);
+	    top.private_pages_resident >= top_min && top.private_pages_resident <= want && got == sizeof(pri) &&
+	    pri.pri_pages_resident == want && ndisp == 4 && present == want && queried == want, line);
 	mach_vm_deallocate(mach_task_self(), a, size);
+}
+
+// A named memory entry of 4 pages of 16 KiB with the 4 KiB parts in `touched` written:
+// mach_memory_entry_get_page_counts() counts a page once for any of its 4 KiB pages.
+static void entry_case(const char *what, const int *touched, int ntouched, uint64_t want) {
+	memory_object_size_t size = 0x10000;
+	mach_port_t entry = MACH_PORT_NULL;
+	kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &size, 0, MAP_MEM_NAMED_CREATE | VM_PROT_DEFAULT,
+	    &entry, MACH_PORT_NULL);
+	mach_vm_address_t a = 0;
+	if (kr == KERN_SUCCESS)
+		kr = mach_vm_map(mach_task_self(), &a, size, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, VM_PROT_DEFAULT,
+		    VM_PROT_DEFAULT, VM_INHERIT_NONE);
+	if (kr != KERN_SUCCESS) {
+		printf("memory entry: 0x%x\n", kr);
+		exit(2);
+	}
+	for (int i = 0; i < ntouched; i++) ((volatile char *)a)[touched[i] * 0x1000] = 1;
+	uint64_t resident = 0, dirty = 0, swapped = 0;
+	kr = mach_memory_entry_get_page_counts(entry, &resident, &dirty, &swapped);
+	printf("  entry of 0x%llx, %s: resident %llu dirty %llu swapped %llu\n", size, what, resident, dirty, swapped);
+	char line[200];
+	snprintf(line, sizeof(line), "memory entry of 4 x 16 KiB, %s: %llu pages resident and dirty", what, want);
+	expect(kr == KERN_SUCCESS && size == 0x10000 && resident == want && dirty == want && !swapped, line);
+	mach_vm_deallocate(mach_task_self(), a, size);
+	mach_port_deallocate(mach_task_self(), entry);
 }
 
 static void pages(void) {
@@ -345,6 +390,10 @@ static void pages(void) {
 	region_case("all 4 KiB of the first 16 KiB written", first_page, 4, 1, 1);
 	region_case("one 4 KiB of each 16 KiB written", each_page, 4, 4, 1);
 	region_case("one 4 KiB written", one, 1, 1, 1);
+	static const int all[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+	entry_case("all written", all, 16, 4);
+	entry_case("one 4 KiB of each 16 KiB written", each_page, 4, 4);
+	entry_case("one 4 KiB written", one, 1, 1);
 }
 
 int main(int argc, char **argv) {

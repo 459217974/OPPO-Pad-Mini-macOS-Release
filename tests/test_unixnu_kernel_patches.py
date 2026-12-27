@@ -2625,10 +2625,12 @@ int main(void) {
 }
 """.replace("@FUNC@", func).replace("@OLAST@", olast))
 
-    def test_file_pageout_drops_stores_past_end_in_last_16k(self) -> None:
+    def test_file_pageout_leaves_stores_past_end_in_last_16k(self) -> None:
         """A shared writable map can store into the zero pages past a file's end in its last 16 KiB page. The file
-        system fails to page out an offset at or past the end, so vnode_pageout() drops those dirty pages from a request
-        without a UPL before the file system sees it, and leaves them to it if the file has grown over them."""
+        system fails to page out an offset at or past the end, so vnode_pageout() takes those dirty pages out of a
+        request without a UPL before the file system sees it and lets them go dirty, never dropped (a write() that
+        extends the file fills its pages before the size is set), and leaves them to it if the file has grown over
+        them."""
         name = "0080-opd2515-vm-file-zeros-past-end-in-last-16k.patch"
         hunks = _patch_hunks(name)
         after = "".join(a for _, a in hunks)
@@ -2640,6 +2642,8 @@ int main(void) {
         site = next(a for b, a in hunks if "VFC_VFSVNOP_PAGEOUTV2" in b)
         self.assertTrue(site.startswith("\tif (upl == NULL) {\n\t\tint                     request_flags;\n\n" + call), site)
         self.assertLess(site.index(call), site.index("VFC_VFSVNOP_PAGEOUTV2"))
+        self.assertNotIn("DUMP", func)
+        self.assertNotIn("CLEAR_DIRTY", func)
         self._run_c(r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -2656,7 +2660,7 @@ typedef uint32_t upl_size_t;
 enum { KERN_SUCCESS = 0, UPL_MSYNC = 0x10, UPL_IOSYNC = 0x20, UPL_UBC_MSYNC = 0x100, UPL_UBC_PAGEOUT = 0x200,
        UPL_RET_ONLY_DIRTY = 0x400, VM_KERN_MEMORY_FILE = 3, UPL_ABORT_FREE_ON_EMPTY = 1, UPL_ABORT_DUMP_PAGES = 2 };
 /* a file's size and the one UPL taken on its cache */
-struct vnode { uint64_t size, grows_to; bool fail, null_upl, held; uint64_t start; upl_size_t len; int flags, aborts, abort_flags; };
+struct vnode { uint64_t size, grows_to, grows_late; bool fail, null_upl, held; uint64_t start; upl_size_t len; int flags, aborts, abort_flags; };
 typedef struct vnode *upl_t;
 typedef struct vnode upl_page_info_t;
 static uint64_t ubc_getsize(struct vnode *vp) { return vp->size; }
@@ -2675,6 +2679,7 @@ static int ubc_create_upl_kernel(struct vnode *vp, uint64_t off, upl_size_t size
 static void ubc_upl_abort_range(upl_t upl, upl_size_t off, upl_size_t size, int flags) {
     assert(upl->held && !off && size == upl->len);
     upl->held = false; upl->aborts++; upl->abort_flags = flags;
+    if (upl->grows_late) upl->size = upl->grows_late;   /* a write extends the file as the UPL is let go */
 }
 @FUNC@
 
@@ -2693,13 +2698,15 @@ int main(void) {
                         assert(left == size && !f.len && !f.aborts);
                         continue;
                     }
-                    /* the dirty pages from the end's page on are held and dropped; the file system gets the rest */
+                    /* the dirty pages past the end's page are held and let go dirty; the file system gets the rest */
                     assert(left == start - off && f.start == start && f.len == off + size - start && !f.held);
                     assert(f.flags == ((msync ? UPL_UBC_MSYNC : UPL_UBC_PAGEOUT) | UPL_RET_ONLY_DIRTY));
-                    assert(f.aborts == 1 && f.abort_flags == (UPL_ABORT_DUMP_PAGES | UPL_ABORT_FREE_ON_EMPTY));
-                    struct vnode grown = {.size = fsize, .grows_to = start + 1};
+                    assert(f.aborts == 1 && f.abort_flags == UPL_ABORT_FREE_ON_EMPTY);
+                    struct vnode grown = {.size = fsize, .grows_to = start + 1};   /* grown by the time it is let go */
                     assert(vnode_pageout_after_end(&grown, off, size, flags) == size);
                     assert(grown.aborts == 1 && grown.abort_flags == UPL_ABORT_FREE_ON_EMPTY && !grown.held);
+                    struct vnode late = {.size = fsize, .grows_late = start + 1};
+                    assert(vnode_pageout_after_end(&late, off, size, flags) == size && late.aborts == 1);
                     struct vnode failed = {.size = fsize, .fail = true}, none = {.size = fsize, .null_upl = true};
                     assert(vnode_pageout_after_end(&failed, off, size, flags) == size && !failed.aborts);
                     assert(vnode_pageout_after_end(&none, off, size, flags) == size && !none.aborts);
@@ -2707,8 +2714,8 @@ int main(void) {
             }
         }
     }
-    /* the tablet's 5000-byte file: the pageout of 0x2000 or 0x3000 is dropped, an msync of 0x1000-0x4000 writes the
-     * page with the end only, 0x4000 on is the file system's as before */
+    /* the tablet's 5000-byte file: the pageout of 0x2000 or 0x3000 ends without I/O, an msync of 0x1000-0x4000 writes
+     * the page with the end only, 0x4000 on is the file system's as before */
     struct vnode a = {.size = 5000}, b = {.size = 5000}, c = {.size = 5000}, d = {.size = 5000};
     assert(vnode_pageout_after_end(&a, 0x2000, PAGE_SIZE, UPL_IOSYNC) == 0 && a.aborts == 1);
     assert(vnode_pageout_after_end(&b, 0x3000, PAGE_SIZE, 0) == 0 && b.aborts == 1);
@@ -2882,14 +2889,17 @@ int main(void) {
 
     def test_user_space_sees_one_page_size(self) -> None:
         """User processes have 16 KiB pages and the kernel pages 4 KiB. The commpage, host_page_size() and vm.pagesize
-        give 16 KiB, counts of pages that leave the kernel are in 16 KiB pages, and region and page range queries count
-        a 16 KiB page once for any of its 4 KiB pages; the ulock key stays the 4 KiB page of the address."""
+        give 16 KiB, counts of pages that leave the kernel are in 16 KiB pages, and region, page and memory entry
+        queries count a 16 KiB page once for any of its 4 KiB pages; the ulock key stays the 4 KiB page of the address
+        and IOKit keeps the counts of memory entries in 4 KiB pages."""
         name = "0083-opd2515-vm-user-space-one-page-size.patch"
         patch = (XNU_DIR / name).read_text(encoding="utf-8")
         self.assertEqual(sorted(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M)), sorted([
-            "bsd/kern/kern_memorystatus.c", "bsd/kern/kern_newsysctl.c", "bsd/kern/kern_sysctl.c", "bsd/sys/sysctl.h",
-            "bsd/vm/vm_unix.c", "osfmk/arm/commpage/commpage.c", "osfmk/kern/host.c", "osfmk/mach/vm_param.h",
-            "osfmk/vm/bsd_vm.c", "osfmk/vm/vm_map.c", "osfmk/vm/vm_map_internal.h"]))
+            "bsd/kern/kern_memorystatus.c", "bsd/kern/kern_newsysctl.c", "bsd/kern/kern_sysctl.c", "bsd/kern/sys_ulock.c",
+            "bsd/sys/sysctl.h", "bsd/vm/vm_unix.c", "iokit/Kernel/IOMemoryDescriptor.cpp",
+            "osfmk/arm/commpage/commpage.c", "osfmk/kern/host.c", "osfmk/mach/vm_param.h", "osfmk/vm/bsd_vm.c",
+            "osfmk/vm/vm_iokit.h", "osfmk/vm/vm_map.c", "osfmk/vm/vm_map_internal.h", "osfmk/vm/vm_memory_entry.c",
+            "osfmk/vm/vm_object.c", "osfmk/vm/vm_object_internal.h"]))
         hunks = _patch_hunks(name)
         before = "".join(b for b, _ in hunks)
         after = "".join(a for _, a in hunks)
@@ -2960,11 +2970,26 @@ int main(void) {
         self.assertEqual(after.count("/ PAGE_MAX_SIZE);"), 10)
         self.assertEqual(after.count("= VM_USER_PAGES((uint64_t)"), 6)
 
-        # region queries: the caller's page size also on a 4 KiB kernel; the ulock key is the 4 KiB page
+        # region and page queries: the caller's page size also on a 4 KiB kernel (vm_map_page_info() as it is, for
+        # mach_vm_page_info() and mach_vm_page_query()); the ulock key is the 4 KiB page of the address
         self.assertIn("\tif (PAGE_SIZE == (4096)) {\n\t\t/* x86_64 and 4k watches: always use 4k */\n", before)
         self.assertNotIn("x86_64 and 4k watches", after)
-        self.assertIn("\t           (int)-1, /* effective_page_shift: unspecified */\n", before)
-        self.assertRegex(after, r"\n\t           PAGE_SHIFT, /\* [^\n]*ulock")
+        self.assertFalse([line for line in changed if "unspecified" in line or line.startswith("+")
+                          and "vm_map_page_info(" in line])
+        ulock = "".join(a for b, a in hunks if "vm_map_page_info(current_map(), uaddr," in b)
+        self.assertIn("\tret = vm_map_page_range_info_internal(current_map(), uaddr, uaddr + 1, PAGE_SHIFT,\n"
+                      "\t    VM_PAGE_INFO_BASIC, (vm_page_info_t)&info, &count);\n", ulock)
+        self.assertNotIn("vm_map_page_info(", ulock)
+
+        # memory entries: the MIG routine in 16 KiB pages, IOKit in 4 KiB pages
+        self.assertIn("\t\terr = mach_memory_entry_get_kernel_page_counts(entries->entry, &resident, &dirty, &swapped);\n",
+                      after)
+        self.assertIn("\treturn memory_entry_get_page_counts(entry_port, true,\n", one(
+            r"\n(kern_return_t\nmach_memory_entry_get_page_counts\(\n.*?\n\}\n)", flags=re.S))
+        self.assertIn("\treturn memory_entry_get_page_counts(entry_port, false,\n", one(
+            r"\n(kern_return_t\nmach_memory_entry_get_kernel_page_counts\(\n.*?\n\}\n)", flags=re.S))
+        self.assertIn("\tif (user_pages) {\n\t\tkr = vm_object_get_user_page_counts(object, offset, size,\n", after)
+        user_counts = one(r"\n(kern_return_t\nvm_object_get_user_page_counts\(\n.*?\n\}\n)", flags=re.S)
         self.assertEqual(after.count("vm_map_region_top_walk(ctx->vmlc_map, entry, "), 2)
 
         params = "\n".join(one(rf"\n(#define {m}\b(?:[^\n]*\\\n)*[^\n]*)") for m in
@@ -2987,6 +3012,73 @@ int main(void) {
                    flags=re.S)
         populate_call = one(r"\n\t\t\tvm_map_page_info_populate\(flavor, \(uintptr_t\)info,\n\t\t\t    \(vm_object_id_t\)VM_KERNEL_ADDRHASH\(curr_object\),\n"
                             r"\t\t\t    curr_object_offs \+ offset_in_page,\n\t\t\t    object_ref, depth, disposition,\n\t\t\t    ([^\n]+)\);\n")
+        self._run_c(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define PAGE_SIZE_64 4096ull
+#define PAGE_MAX_MASK 16383ull
+typedef uint64_t vm_object_offset_t, vm_object_size_t;
+typedef int kern_return_t;
+enum { KERN_SUCCESS = 0, KERN_INVALID_ARGUMENT = 4 };
+enum { RES = 1, DIRTY = 2, MODIFIED = 4, WPMAPPED = 8, SWAPPED = 16 };
+static int kpage[512];                         /* the state of each 4 KiB page of the object */
+struct vm_page { int k; bool vmp_dirty, vmp_wpmapped; } pages[512];
+typedef struct vm_page *vm_page_t;
+typedef struct { int locked; } *vm_object_t;
+#define VM_OBJECT_NULL ((vm_object_t)0)
+#define VM_PAGE_NULL ((vm_page_t)0)
+#define vm_object_lock_assert_exclusive(o) assert((o)->locked)
+#define VM_PAGE_GET_PHYS_PAGE(p) (p)
+static vm_page_t vm_page_lookup(vm_object_t o, vm_object_offset_t off) {
+    (void)o;
+    struct vm_page *p = &pages[off >> 12];
+    p->k = kpage[off >> 12];
+    p->vmp_dirty = p->k & DIRTY;
+    p->vmp_wpmapped = p->k & WPMAPPED;
+    return (p->k & RES) ? p : VM_PAGE_NULL;
+}
+static bool pmap_is_modified(vm_page_t p) { return p->k & MODIFIED; }
+static bool page_is_paged_out(vm_object_t o, vm_object_offset_t off) { (void)o; return kpage[off >> 12] & SWAPPED; }
+@USER_COUNTS@
+int main(void) {
+    unsigned seed = 7;
+    for (int k = 0; k < 512; k++) {
+        seed = seed * 1103515245 + 12345;
+        int r = (seed >> 16) & 31;
+        kpage[k] = (r & 1) ? RES | (r & (DIRTY | MODIFIED | WPMAPPED)) : (r & SWAPPED);
+    }
+    struct { int locked; } obj = {1};
+    vm_object_t o = (vm_object_t)&obj;
+    for (vm_object_offset_t off = 0; off < 0x80000; off += 0x4000) {
+        for (vm_object_size_t size = 0x1000; off + size <= 0x200000; size += 0x5000) {
+            uint64_t r = 9, d = 9, sw = 9, wr = 0, wd = 0, ws = 0;
+            assert(vm_object_get_user_page_counts(o, off, size, &r, &d, &sw) == KERN_SUCCESS);
+            for (vm_object_offset_t page = off; page < off + size; page += 0x4000) {
+                int res = 0, dirty = 0, swapped = 0;
+                for (vm_object_offset_t a = page; a < page + 0x4000 && a < off + size; a += 0x1000) {
+                    int k = kpage[a >> 12];
+                    res |= k & RES;
+                    dirty |= (k & RES) && ((k & DIRTY) || ((k & WPMAPPED) && (k & MODIFIED)));
+                    swapped |= !(k & RES) && (k & SWAPPED);
+                }
+                wr += !!res; wd += !!dirty; ws += !!swapped;
+            }
+            assert(r == wr && d == wd && sw == ws);
+        }
+    }
+    /* one 4 KiB written in each of four 16 KiB pages: 4, not 1; all of one page: 1, not 4 */
+    for (int k = 0; k < 32; k++) kpage[k] = 0;
+    kpage[1] = kpage[5] = kpage[9] = kpage[13] = RES | DIRTY;
+    kpage[16] = kpage[17] = kpage[18] = kpage[19] = RES | WPMAPPED | MODIFIED;
+    uint64_t r, d, sw;
+    assert(vm_object_get_user_page_counts(o, 0, 0x10000, &r, &d, &sw) == KERN_SUCCESS && r == 4 && d == 4 && !sw);
+    assert(vm_object_get_user_page_counts(o, 0x10000, 0x4000, &r, NULL, NULL) == KERN_SUCCESS && r == 1);
+    assert(vm_object_get_user_page_counts(VM_OBJECT_NULL, 0, 0x4000, &r, &d, &sw) == KERN_INVALID_ARGUMENT);
+    return 0;
+}
+""".replace("@USER_COUNTS@", user_counts))
         advance = one(r"\n(\t\t\tcurr_s_offset \+= step;\n\t\t\tif \(\(curr_s_offset & effective_page_mask\) == 0\) \{\n\t\t\t\tinfo  \+= stride;\n\t\t\t\}\n)(?=\n\t\t\t/\*)")
         self._run_c(r"""
 #include <assert.h>
