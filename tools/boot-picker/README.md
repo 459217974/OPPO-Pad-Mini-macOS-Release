@@ -219,7 +219,18 @@ The other `[boot]` keys and entries stay as they are.
   "none"` the release `UniXNU.efi` draws its menu frame once even with
   `timeout = 0`, until the picker starts.
 - **After a choice** the screen stays black until the entry draws: for macOS
-  until xnu takes the display, for Android until ABL does.
+  until xnu takes the display, for Android until ABL does. DarwinBoot's
+  text output does not show then (the picker hands it a text console that
+  writes to the UEFI serial port only). The log stays on the screen instead
+  when:
+  - the entry was chosen in Boot Menu (the text boot menu says so in its
+    footer), which is the way to see the log of `macos-stable` or
+    `macos-next` on the tablet;
+  - Boot Guard counted an unconfirmed start of next (fail count above 0)
+    and the entry is not the fallback, so a next that just failed shows its
+    log on the retry;
+  - Boot Guard has tripped;
+  - the entry's `args` contain `-v`.
 - **Boot Menu** opens the text boot menu inside the picker, without a
   countdown; it waits for a key (the volume keys count as an input device).
   "Startup Disk", its last entry, comes back to the disks.
@@ -247,11 +258,18 @@ The other `[boot]` keys and entries stay as they are.
   runs its menu without a countdown and waits for a key; nothing boots
   unattended. With `console = "none"` that menu is not drawn: the screen
   shows whatever was there before (firmware logo or text) and keys still
-  work. The highlight is on the default (the picker, the last entry) and
-  each volume key moves it by one, wrapping around the entry order of the
-  toml (`macos-stable`, `macos-next`, `reset`, `shutdown`, `tools`,
-  `opd-android`, `picker`): Vol- then power starts `macos-stable`, Vol- Vol-
-  then power `macos-next`, Vol+ then power `opd-android`. The deploy and OTA scripts do not
+  work. The first key puts the highlight on `[boot] default`, then moves it
+  by one, wrapping around the entry order of the toml (`macos-stable`,
+  `macos-next`, `reset`, `shutdown`, `tools`, `opd-android`, `picker`):
+  - Boot Guard not tripped (default is the picker, the last entry): Vol-
+    then power starts `macos-stable`, Vol- Vol- then power `macos-next`,
+    Vol+ then power `opd-android`.
+  - Boot Guard tripped (default is the fallback, `macos-stable`, the first
+    entry; the menu waits only after stable came back with an error): Vol-
+    then power starts `macos-next`, Vol+ then power the picker, which shows
+    itself if its file loads.
+
+  The deploy and OTA scripts do not
   copy the picker, so keep it in place when p17 is rewritten. Changing this
   needs the first UniXNU (`persist/efisp/UniXNU.efi`), which stays the release
   build.
@@ -300,3 +318,8 @@ The other `[boot]` keys and entries stay as they are.
 - **Rollback to the text menu as the default:** set `timeout = 3` and
   `default = "macos-next"` again (or `"macos-stable"`); the picker entry may
   keep its args, which are then ignored.
+- **Rollback to an older picker:** put back a `unixnu.toml` without
+  `console = "none"` first (or both files in one go), then the older
+  `UniXNUPicker.efi`. An older picker under `console = "none"` runs
+  headless: after its countdown it starts `default=` with nothing on the
+  screen, and its Boot Menu returns to the hidden first UniXNU.

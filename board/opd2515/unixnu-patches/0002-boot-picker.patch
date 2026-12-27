@@ -30,8 +30,11 @@ UniXNUBootEntry() before an efi, linux or xnu entry starts. While an
 xnu entry starts, gST->ConOut and gST->StdErr are a text output that
 writes to the serial port only, so the loader's log does not cover the
 screen; ConsoleOutHandle stays, and the console comes back if the entry
-returns. -v in the entry's arguments keeps the log on the screen. The
-picker skips UniXNUConnectAll() (its parent connected everything during
+returns. The log stays on the screen when the entry was chosen in the
+text boot menu (the way to read it on a device without a serial port),
+when Boot Guard has tripped or counted an unconfirmed start of next and
+the entry is not the fallback, and when -v is in the entry's arguments.
+The picker skips UniXNUConnectAll() (its parent connected everything during
 the same boot) and turns a rotated frame onto the panel in 32x32 blocks.
 
 PickerDraw.c and PickerModel.h use integer arithmetic only and no UEFI
@@ -54,22 +57,22 @@ For every build:
   tethered boot.
 ---
  .../Application/UniXNU/UniXNUPicker.inf       |   32 +
- package/UniXNUPkg/Library/UniXNULib/Boot.c    |   13 +
+ package/UniXNUPkg/Library/UniXNULib/Boot.c    |   15 +-
  .../UniXNUPkg/Library/UniXNULib/BootRamDisk.c |   21 +
  package/UniXNUPkg/Library/UniXNULib/Config.c  |  270 ++-
- .../UniXNUPkg/Library/UniXNULib/Internal.h    |   73 +
- package/UniXNUPkg/Library/UniXNULib/Main.c    |   90 +-
+ .../UniXNUPkg/Library/UniXNULib/Internal.h    |   86 +
+ package/UniXNUPkg/Library/UniXNULib/Main.c    |  128 +-
  package/UniXNUPkg/Library/UniXNULib/Menu.c    |    8 +
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.c  | 1276 +++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.h  |  209 ++
  .../UniXNUPkg/Library/UniXNULib/PickerFont.h  | 1940 +++++++++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerModel.h |  562 +++++
- .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  799 +++++++
+ .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  836 +++++++
  .../UniXNUPkg/Library/UniXNULib/UniXNULib.inf |    6 +
  package/UniXNUPkg/UniXNUPkg.dec               |    5 +
  package/UniXNUPkg/UniXNUPkg.dsc               |    4 +
  package/build.sh                              |    2 +-
- 16 files changed, 5296 insertions(+), 14 deletions(-)
+ 16 files changed, 5385 insertions(+), 15 deletions(-)
  create mode 100644 package/UniXNUPkg/Application/UniXNU/UniXNUPicker.inf
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
@@ -116,7 +119,7 @@ index 0000000..a6652a8
 +[Protocols]
 +  gEfiLoadedImageProtocolGuid   ## CONSUMES
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-index 4b1e737..4e73cb3 100644
+index 4b1e737..b6297be 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
 @@ -126,6 +126,15 @@ UniXNUBootEntry (
@@ -135,6 +138,15 @@ index 4b1e737..4e73cb3 100644
    Fdt          = NULL;
    FdtSize      = 0;
    Initrd       = NULL;
+@@ -140,7 +149,7 @@ UniXNUBootEntry (
+ 
+   Status = UniXNUPrepareDeviceTree (Config, Entry, &Fdt, &FdtSize);
+   if (EFI_ERROR (Status)) {
+-    return Status;
++    goto Done;
+   }
+ 
+   if (Entry->Initrd != NULL) {
 @@ -219,5 +228,9 @@ Done:
      FreePool (Initrd);
    }
@@ -507,7 +519,7 @@ index e9e35e2..14ff316 100644
 +  }
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index 1c94f8d..728fdfd 100644
+index 1c94f8d..f4c43dc 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 @@ -54,6 +54,15 @@ UniXNULog (
@@ -541,7 +553,7 @@ index 1c94f8d..728fdfd 100644
  } UNIXNU_CONFIG;
  
  /**
-@@ -700,6 +717,62 @@ UniXNUMenuRun (
+@@ -700,6 +717,75 @@ UniXNUMenuRun (
    IN BOOLEAN    Countdown
    );
  
@@ -567,10 +579,23 @@ index 1c94f8d..728fdfd 100644
 +  );
 +
 +/**
++  Picker build only, right before an entry is started: Reason says why the
++  loader's log stays on the screen for it (main loop: chosen in the text boot
++  menu, or a Boot Guard state), NULL for a quiet start. A start from the text
++  menu UniXNUPickerRun() shows when the disks cannot be drawn keeps the log
++  as well.
++**/
++VOID
++UniXNUPickerBootLog (
++  IN CONST CHAR8  *Reason
++  );
++
++/**
 +  Picker build only, right before an efi, linux or xnu entry starts
-+  (UniXNUBootEntry()): the screen turns black, and for an xnu entry without
-+  -v in its arguments the text console is silenced (ConOut and StdErr write
-+  to the serial port only) so the loader's log does not show.
++  (UniXNUBootEntry()): the screen turns black, and for a quiet xnu start
++  (see UniXNUPickerBootLog(); no -v in the arguments; a GOP display) the
++  text console is silenced (ConOut and StdErr write to the serial port
++  only) so the loader's log does not show.
 +  UniXNUPickerBootReturned(), at the end of UniXNUBootEntry(), undoes the
 +  silencing when the entry comes back.
 +**/
@@ -605,10 +630,10 @@ index 1c94f8d..728fdfd 100644
    Show the Tools menu, run the selected plugin, and return when the user
    chooses Back. Tools are discovered through the menu plugin protocol, so no
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
-index 0f3ce59..bdcd93f 100644
+index 0f3ce59..ddbbb4c 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Main.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
-@@ -46,6 +46,30 @@ UniXNULog (
+@@ -46,6 +46,60 @@ UniXNULog (
    }
  }
  
@@ -636,10 +661,40 @@ index 0f3ce59..bdcd93f 100644
 +  }
 +}
 +
++//
++// Picker build: why the loader's log stays on the screen when the entry at
++// Index starts, NULL for a quiet start. The text boot menu is the way to see
++// it by hand. Boot Guard keeps it while next is being retried after an
++// unconfirmed start (the fail count is cleared when macOS confirms a start)
++// and after a trip.
++//
++STATIC
++CONST CHAR8 *
++PickerLogReason (
++  IN CONST UNIXNU_CONFIG  *Config,
++  IN UINTN                Index,
++  IN BOOLEAN              FromTextMenu
++  )
++{
++  if (FromTextMenu) {
++    return "chosen in the text boot menu";
++  }
++
++  if (Config->BootGuardTripped) {
++    return "boot guard has fallen back to the stable slot";
++  }
++
++  if ((Config->BootGuardFailCount > 0) && (Index != Config->FallbackIndex)) {
++    return "boot guard counted an unconfirmed start of next";
++  }
++
++  return NULL;
++}
++
  EFI_STATUS
  EFIAPI
  UniXNURun (
-@@ -59,6 +83,7 @@ UniXNURun (
+@@ -59,6 +113,7 @@ UniXNURun (
    UNIXNU_INJECT_STATS  Stats;
    UINTN            Index;
    BOOLEAN          Countdown;
@@ -647,7 +702,7 @@ index 0f3ce59..bdcd93f 100644
    UNIXNU_ENTRY         *Entry;
    UNIXNU_ENTRY         BootCopy;
  
-@@ -82,9 +107,21 @@ UniXNURun (
+@@ -82,9 +137,21 @@ UniXNURun (
    // UniXNURamDiskDxe installs it, so without this the initrd volume never gets a
    // SimpleFileSystem and payload discovery reports that no payload exists.
    //
@@ -672,7 +727,7 @@ index 0f3ce59..bdcd93f 100644
  
    UniXNUConfigLoad (ImageHandle, &Config);
    UniXNUBootGuardPrepare (&Config);
-@@ -100,15 +137,24 @@ UniXNURun (
+@@ -100,15 +167,24 @@ UniXNURun (
      (UINT32)Config.KitsSkipped
      );
  
@@ -705,7 +760,7 @@ index 0f3ce59..bdcd93f 100644
  
    UniXNUUiInit (&Config, &Ui);
  
-@@ -123,8 +169,14 @@ UniXNURun (
+@@ -123,8 +199,14 @@ UniXNURun (
      );
  
    Countdown = TRUE;
@@ -721,7 +776,7 @@ index 0f3ce59..bdcd93f 100644
      Entry  = &Config.Entries[Index];
      BootCopy = *Entry;
      if (Entry->Confirm != NULL) {
-@@ -158,6 +210,20 @@ UniXNURun (
+@@ -158,6 +240,28 @@ UniXNURun (
        continue;
      }
  
@@ -735,8 +790,16 @@ index 0f3ce59..bdcd93f 100644
 +      TextMenu      = !TextMenu;
 +      Countdown     = FALSE;
 +      Ui.Notice[0]  = L'\0';
++      if (TextMenu) {
++        StrCpyS (Ui.Notice, ARRAY_SIZE (Ui.Notice), L"Entries started from this menu show their boot log");
++      }
++
 +      UniXNULog ("picker: %a", TextMenu ? "text boot menu" : "back to the startup disks");
 +      continue;
++    }
++
++    if (PcdGetBool (PcdUniXNUPickerMode)) {
++      UniXNUPickerBootLog (PickerLogReason (&Config, Index, TextMenu));
 +    }
 +
      UniXNUBootGuardOnLaunch (&Config, Index);
@@ -4774,10 +4837,10 @@ index 0000000..84809c2
 +#endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UiPicker.c b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
 new file mode 100644
-index 0000000..b66daf7
+index 0000000..b226d31
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
-@@ -0,0 +1,799 @@
+@@ -0,0 +1,836 @@
 +/** @file
 +  Boot picker: the entries of the configuration shown as startup disks, in
 +  the manner of a Mac's Startup Manager. Built into UniXNUPicker.efi
@@ -4796,8 +4859,9 @@ index 0000000..b66daf7
 +  Around the picker the screen is black, as on a Mac: from the picker's start
 +  until its first frame, and from the choice until the chosen entry draws.
 +  While an xnu entry starts, the text console writes to the serial port only,
-+  so the loader's log does not cover the screen (-v in the entry's arguments
-+  keeps it on the screen).
++  so the loader's log does not cover the screen. The log stays on the screen
++  for an entry chosen in the text boot menu, after Boot Guard has counted a
++  failed start (UniXNUPickerBootLog()) and with -v in the entry's arguments.
 +
 +  Copyright (c) 2026, UniXNU contributors. All rights reserved.
 +  SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -5039,6 +5103,12 @@ index 0000000..b66daf7
 +  }
 +}
 +
++//
++// The startup disks could not be drawn and UniXNUPickerRun() showed the text
++// boot menu in their place.
++//
++STATIC BOOLEAN  mPickerTextMenu;
++
 +UINTN
 +UniXNUPickerRun (
 +  IN UNIXNU_UI      *Ui,
@@ -5067,7 +5137,9 @@ index 0000000..b66daf7
 +  INTN           RemainingMs;
 +  INTN           LastSecond;
 +
++  mPickerTextMenu = FALSE;
 +  if ((Ui->Mode != UniXNUUiGraphics) || (Ui->Gop == NULL) || (Config->EntryCount == 0)) {
++    mPickerTextMenu = TRUE;
 +    return UniXNUMenuRun (Ui, Config, Countdown);
 +  }
 +
@@ -5258,6 +5330,7 @@ index 0000000..b66daf7
 +
 +TextMenu:
 +  PickerFreeBuffers ();
++  mPickerTextMenu = TRUE;
 +  if (Entries != NULL) {
 +    FreePool (Entries);
 +  }
@@ -5529,18 +5602,45 @@ index 0000000..b66daf7
 +  return FALSE;
 +}
 +
++//
++// Why the next start keeps the loader's log on the screen; NULL for a quiet
++// start.
++//
++STATIC CONST CHAR8  *mShowLog;
++
++VOID
++UniXNUPickerBootLog (
++  IN CONST CHAR8  *Reason
++  )
++{
++  mShowLog = Reason;
++  if ((mShowLog == NULL) && mPickerTextMenu) {
++    mShowLog = "chosen in the text boot menu";
++  }
++}
++
 +VOID
 +UniXNUPickerBootScreen (
 +  IN CONST UNIXNU_ENTRY  *Entry
 +  )
 +{
-+  PickerBlack (PickerFindGop ());
-+  if ((Entry->Type != UniXNUEntryXnu) || mSilenced || (gST->ConOut == NULL)) {
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
++  CONST CHAR8                   *ShowLog;
++
++  ShowLog  = mShowLog;
++  mShowLog = NULL;
++  Gop      = PickerFindGop ();
++  PickerBlack (Gop);
++  if ((Entry->Type != UniXNUEntryXnu) || mSilenced || (gST->ConOut == NULL) || (Gop == NULL)) {
 +    return;
 +  }
 +
 +  if (PickerVerbose (Entry->Args)) {
-+    UniXNULog ("picker: -v, the loader's log stays on the screen");
++    ShowLog = "-v in the arguments";
++  }
++
++  if (ShowLog != NULL) {
++    UniXNULog ("picker: %a, the loader's log stays on the screen", ShowLog);
 +    return;
 +  }
 +

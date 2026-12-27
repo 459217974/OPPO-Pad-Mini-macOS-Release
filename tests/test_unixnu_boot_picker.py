@@ -216,6 +216,7 @@ class UniXnuBootPickerTests(unittest.TestCase):
 
     def test_patch_removes_only_known_lines(self) -> None:
         self.assertEqual(_removed(self.patch), [
+            "    return Status;",
             "    if (Index == Config->EntryCount) {",
             "  UniXNUConnectAll ();",
             "  UniXNUInstallBootRamDisk ();",
@@ -261,7 +262,8 @@ class UniXnuBootPickerTests(unittest.TestCase):
     def test_loader_log_is_silenced_for_xnu(self) -> None:
         ui = _added(self.patch, f"{LIB}/UiPicker.c")
         screen = _function(ui + "\n", "UniXNUPickerBootScreen")
-        self.assertIn("PickerBlack (PickerFindGop ());", screen)
+        self.assertRegex(screen, r"Gop      = PickerFindGop \(\);\n  PickerBlack \(Gop\);")
+        self.assertIn("(Gop == NULL)", screen)
         self.assertIn("(Entry->Type != UniXNUEntryXnu)", screen)
         self.assertIn("PickerVerbose (Entry->Args)", screen)
         self.assertIn("gST->ConOut  = &mSilentOut;", screen)
@@ -285,6 +287,33 @@ class UniXnuBootPickerTests(unittest.TestCase):
         self.assertRegex(_file_diff(self.patch, f"{LIB}/Boot.c"),
                          r"\n\+  if \(PcdGetBool \(PcdUniXNUPickerMode\)\) \{\n\+    UniXNUPickerBootReturned \(\);\n"
                          r"\+  \}\n\+\n   return Status;\n \}")
+
+    def test_device_tree_failure_restores_the_console(self) -> None:
+        # Every path after UniXNUPickerBootScreen() reaches Done, where UniXNUPickerBootReturned() runs.
+        diff = _file_diff(self.patch, f"{LIB}/Boot.c")
+        self.assertRegex(diff, r"Status = UniXNUPrepareDeviceTree \(Config, Entry, &Fdt, &FdtSize\);\n"
+                               r"   if \(EFI_ERROR \(Status\)\) \{\n-    return Status;\n\+    goto Done;\n")
+
+    def test_log_shown_when_chosen_by_hand_or_after_a_failure(self) -> None:
+        # The quiet start has a way back on a device without a serial port: the text boot menu, and Boot Guard.
+        main = _added(self.patch, f"{LIB}/Main.c")
+        reason = _function(main + "\n", "PickerLogReason")
+        self.assertRegex(reason, r"if \(FromTextMenu\) \{\n\s*return \"chosen in the text boot menu\";")
+        self.assertRegex(reason, r"if \(Config->BootGuardTripped\) \{\n\s*return ")
+        self.assertRegex(reason, r"if \(\(Config->BootGuardFailCount > 0\) && \(Index != Config->FallbackIndex\)\) \{\n\s*return ")
+        self.assertRegex(_file_diff(self.patch, f"{LIB}/Main.c"),
+                         r"\+      UniXNUPickerBootLog \(PickerLogReason \(&Config, Index, TextMenu\)\);\n\+    \}\n\+\n"
+                         r"     UniXNUBootGuardOnLaunch \(&Config, Index\);")
+        self.assertIn('L"Entries started from this menu show their boot log"', main)
+        ui = _added(self.patch, f"{LIB}/UiPicker.c")
+        log = _function(ui + "\n", "UniXNUPickerBootLog")
+        self.assertIn("mShowLog = Reason;", log)
+        self.assertIn("mPickerTextMenu", log)
+        self.assertRegex(ui, r"\nTextMenu:\n  PickerFreeBuffers \(\);\n  mPickerTextMenu = TRUE;\n")
+        screen = _function(ui + "\n", "UniXNUPickerBootScreen")
+        # The reason is used once, then cleared; it is checked before the console is swapped.
+        self.assertRegex(screen, r"ShowLog  = mShowLog;\n  mShowLog = NULL;")
+        self.assertLess(screen.index("if (ShowLog != NULL)"), screen.index("gST->ConOut  = &mSilentOut;"))
 
     def test_verbose_argument(self) -> None:
         # PickerVerbose() from the patch, built on the host: -v as a whole argument only.
