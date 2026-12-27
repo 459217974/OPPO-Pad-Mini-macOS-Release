@@ -599,6 +599,10 @@ def parse_vm_stat(text: str) -> dict[str, int]:
         "Swapouts": "swapouts",
     }
     for line in text.splitlines():
+        mp = re.search(r"page size of\s+(\d+)\s+bytes", line)
+        if mp:
+            out["page_size"] = int(mp.group(1))
+            continue
         for label, key in mapping.items():
             if line.strip().startswith(label):
                 m = re.search(r":\s*(\d+)", line)
@@ -692,6 +696,17 @@ def parse_tick_block(
     mm = _MEMP_RE.search(sections.get("MEMP", ""))
     if mm:
         memp_free = int(mm.group(1))
+
+    # Only byte counts with an explicit page size can fill missing top fields.
+    # vm_stat page categories do not report the system free percentage.
+    psize = vm.get("page_size", 0)
+    if psize > 0:
+        mb_scale = psize / (1024.0 * 1024.0)
+        th = top["header"]
+        if "mem_wired_mb" not in th and "wired" in vm:
+            th["mem_wired_mb"] = round(vm["wired"] * mb_scale, 1)
+        if "mem_compressor_mb" not in th and "occupied_by_compressor" in vm:
+            th["mem_compressor_mb"] = round(vm["occupied_by_compressor"] * mb_scale, 1)
 
     cpu = hw.get("cpu") or {}
     therm = hw.get("thermal") or {}

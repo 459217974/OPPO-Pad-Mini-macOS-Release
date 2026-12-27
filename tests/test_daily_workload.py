@@ -327,6 +327,49 @@ class DailyWorkloadTests(unittest.TestCase):
             sc = load_scenario(f, {})
             self.assertIn("phases", sc)
 
+    def test_vm_tick_uses_reported_page_size_for_missing_top_counts(self) -> None:
+        for size in (4096, 16384):
+            with self.subTest(size=size):
+                vm = (
+                    f"Mach Virtual Memory Statistics: (page size of {size} bytes)\n"
+                    "Pages free: 1024.\nPages active: 8192.\nPages wired down: 1024.\n"
+                    "Pages stored in compressor: 2048.\nPages occupied by compressor: 512.\n"
+                )
+                tick = parse_tick_block({"VM": vm}, host_ts=1.0, phase="sample")
+                self.assertEqual(tick["vm"]["page_size"], size)
+                self.assertEqual(tick["top_header"]["mem_wired_mb"], size / 1024)
+                self.assertEqual(tick["top_header"]["mem_compressor_mb"], size / 2048)
+                self.assertNotIn("mem_used_mb", tick["top_header"])
+                self.assertIsNone(tick["mem_free_pct"])
+                phase = summarize_phase("sample", [tick])
+                self.assertEqual(phase["mem_compressor_mb"]["max"], size / 2048)
+
+    def test_vm_tick_keeps_top_and_free_readings(self) -> None:
+        parts = {
+            "VM": "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  "Pages wired down: 256.\nPages occupied by compressor: 0.\n",
+            "TOP": "PhysMem: 6G used (3M wired, 5M compressor), 128M unused.\n",
+            "MEMP": "System-wide memory free percentage: 37%\n",
+        }
+        tick = parse_tick_block(parts, host_ts=1.0, phase="sample")
+        self.assertEqual(tick["top_header"]["mem_wired_mb"], 3.0)
+        self.assertEqual(tick["top_header"]["mem_compressor_mb"], 5.0)
+        self.assertEqual(tick["mem_free_pct"], 37)
+        parts["TOP"] = "PhysMem: 6G used (3M wired), 128M unused.\n"
+        partial = parse_tick_block(parts, host_ts=2.0, phase="sample")
+        self.assertEqual(partial["top_header"]["mem_wired_mb"], 3.0)
+        self.assertEqual(partial["top_header"]["mem_compressor_mb"], 0.0)
+
+    def test_vm_tick_does_not_assume_page_size_or_missing_counters(self) -> None:
+        for head in ("", "(page size of 0 bytes)\n", "(page size of unknown bytes)\n"):
+            with self.subTest(head=head):
+                tick = parse_tick_block({"VM": head + "Pages wired down: 128.\n"}, host_ts=1.0, phase="sample")
+                self.assertNotIn("mem_wired_mb", tick["top_header"])
+        vm = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages stored in compressor: 128.\n"
+        tick = parse_tick_block({"VM": vm}, host_ts=1.0, phase="sample")
+        self.assertNotIn("mem_compressor_mb", tick["top_header"])
+        self.assertNotIn("mem_wired_mb", tick["top_header"])
+
     def test_aux_parsers(self) -> None:
         vm = parse_vm_stat("Pages free: 61143.\nSwapouts: 0.\nCompressions: 808404.\n")
         self.assertEqual(vm["free"], 61143)
