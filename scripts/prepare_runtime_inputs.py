@@ -18,8 +18,13 @@ Subcommands:
   build-data-seed      [New users, 0->1] Build data-ram2g.dbr + data-<N>g.dbr from local decrypted OS DMG.
   build-gpu-and-trust  [New users, 0->1] Compile BlueTool, fetch 26C5035r IPSW trustcaches via HTTP Range,
                        and assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle.
+  check-camera         Read-only: is the CDHash of an OPDCamera build (a file, a hash, or those installed on the
+                       tablet over ssh) in the owner trust bundle? AMFI refuses to start one that is not. Exit status
+                       0 when it is, 1 when it is not, 3 when a camera's signature cannot be read, 4 when the
+                       check cannot run.
 
-Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device.
+Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device
+(check-camera --pad only reads the installed extensions' signatures over ssh).
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -919,15 +925,19 @@ def cmd_build_data_seed(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cdhash_from_codesign_output(text: str, what: object) -> str:
+    m = re.search(r"^CDHash=([a-f0-9]{40})$", text, re.M)
+    if not m:
+        raise RuntimeError(f"Could not extract CDHash from codesign output for {what}")
+    return m.group(1)
+
+
 def _codesign_cdhash(path: Path) -> str:
     res = subprocess.run(
         ["codesign", "--display", "--verbose=4", str(path)],
         capture_output=True, text=True, check=True,
     )
-    m = re.search(r"^CDHash=([a-f0-9]{40})$", res.stderr, re.M)
-    if not m:
-        raise RuntimeError(f"Could not extract CDHash from codesign output for {path}")
-    return m.group(1)
+    return _cdhash_from_codesign_output(res.stderr, path)
 
 
 _MACHO_MAGICS = (
@@ -1031,7 +1041,11 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     revision = subprocess.check_output(
         ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True,
     ).strip()
-    hashes = set()
+    # The OPDCameras earlier builds trusted (CAMERA_TRUST_RECORD) stay trusted, like in build-gpu-and-trust.
+    try:
+        hashes = set(read_camera_record(runtime / CAMERA_TRUST_RECORD))
+    except CameraRecordError as error:
+        raise CameraRecordError(f"cannot read the trusted OPDCameras: {error}") from None
     if camera:
         hashes.add(_codesign_cdhash(camera))
     if gpu_component(addon) != revision:
@@ -1082,29 +1096,42 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     return addon, trust
 
 
+def _systemextension_executable(sysex: Path) -> Path | None:
+    """The Mach-O executable of an OPDCamera.systemextension bundle (CFBundleExecutable, else OPDCamera)."""
+    exec_name = "OPDCamera"
+    info_plist = sysex / "Contents/Info.plist"
+    if info_plist.is_file():
+        try:
+            pl = plistlib.loads(info_plist.read_bytes())
+            cf_exec = pl.get("CFBundleExecutable")
+            if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
+                exec_name = cf_exec
+        except Exception:
+            pass
+    cand = sysex / "Contents/MacOS" / exec_name
+    return cand if cand.is_file() else None
+
+
 def _find_opd_camera_binary(cam_dir: Path) -> Path | None:
     """Locate the OPDCamera.systemextension Mach-O executable inside an extracted OPDCamera-kit."""
     for sysex in sorted(cam_dir.rglob("OPDCamera.systemextension")):
-        if not sysex.is_dir():
-            continue
-        exec_name = "OPDCamera"
-        info_plist = sysex / "Contents/Info.plist"
-        if info_plist.is_file():
-            try:
-                pl = plistlib.loads(info_plist.read_bytes())
-                cf_exec = pl.get("CFBundleExecutable")
-                if isinstance(cf_exec, str) and cf_exec and "/" not in cf_exec and "\\" not in cf_exec and cf_exec not in (".", ".."):
-                    exec_name = cf_exec
-            except Exception:
-                pass
-        cand = sysex / "Contents/MacOS" / exec_name
-        if cand.is_file():
+        if sysex.is_dir() and (cand := _systemextension_executable(sysex)):
             return cand
     for name in ("OPDCamera", "OPDCameraExtension"):
         for ext_bin in sorted(cam_dir.rglob(name)):
             if ext_bin.is_file() and ext_bin.parent.name == "MacOS":
                 return ext_bin
     return None
+
+
+def opd_camera_executable(path: Path) -> Path | None:
+    """The OPDCamera executable a path names: the file itself, the executable of that .systemextension bundle, or the
+    one inside an extracted OPDCamera-kit."""
+    if path.is_file():
+        return path
+    if path.suffix == ".systemextension":
+        return _systemextension_executable(path)
+    return _find_opd_camera_binary(path) if path.is_dir() else None
 
 
 def _fetch_ipsw_trustcaches(ipsw_spec: str, cache_dir: Path) -> list[Path]:
@@ -1336,7 +1363,10 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         for entry_name, entry_hash in addon_macho_hashes.items():
             cdhashes.append(entry_hash)
 
-        # Optionally include OPDCamera.systemextension CDHash from releases/companion/OPDCamera-kit.tar.zst
+        # OPDCamera.systemextension: the CDHash of releases/companion/OPDCamera-kit.tar.zst, those of --camera-cdhash, and
+        # those earlier builds trusted (CAMERA_TRUST_RECORD).
+        camera_record = runtime_dir / CAMERA_TRUST_RECORD
+        kit_camera: str | None = None
         cam_tar = ROOT / "releases/companion/OPDCamera-kit.tar.zst"
         if cam_tar.is_file() and shutil.which("zstd"):
             cam_dir = td_p / "opdcam"
@@ -1351,12 +1381,29 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
                     raise RuntimeError(f"zstd decompression failed for {cam_tar}")
             cam_bin = _find_opd_camera_binary(cam_dir)
             if cam_bin is not None:
-                cdhashes.append(_codesign_cdhash(cam_bin))
+                kit_camera = _codesign_cdhash(cam_bin)
+                print(f"  OPDCamera {kit_camera} from {cam_tar.name}")
             else:
                 print(
                     f"WARNING: OPDCamera executable not found inside {cam_tar}; skipping camera CDHash",
                     file=sys.stderr,
                 )
+
+        try:
+            camera_hashes = camera_cdhashes(camera_record, kit_camera, args.camera_cdhash, args.forget_camera_cdhash)
+            recorded = set(read_camera_record(camera_record))
+        except ValueError as error:
+            raise SystemExit(f"ERROR: {error}")
+        for value in sorted(recorded & camera_hashes - {kit_camera}):
+            print(f"  OPDCamera {value} kept from {camera_record.name}")
+        for value in sorted({value.lower() for value in args.forget_camera_cdhash}):
+            if value == kit_camera:
+                print(f"  OPDCamera {value} is the camera of {cam_tar.name}; it stays trusted and recorded")
+            elif value in recorded:
+                print(f"  OPDCamera {value} forgotten: no longer trusted or recorded")
+            else:
+                print(f"WARNING: --forget-camera-cdhash {value} is not in {camera_record.name}", file=sys.stderr)
+        cdhashes.extend(camera_hashes)
 
         for extra in args.extra_cdhash:
             cdhashes.append(extra.lower())
@@ -1376,6 +1423,7 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         os.replace(dst_gpu.with_suffix(".bin.tmp"), dst_gpu)
         shutil.copy2(final_trust_tmp, dst_trust.with_suffix(".bundle.tmp"))
         os.replace(dst_trust.with_suffix(".bundle.tmp"), dst_trust)
+        write_camera_record(camera_record, camera_hashes)
 
         if local_toml.is_file():
             update_local_toml_key(local_toml, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
@@ -1390,6 +1438,170 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         import nativemetal
         nativemetal.add(unixnu_dir)
     return 0
+
+
+def trust_bundle_cdhashes(bundle: Path) -> set[str]:
+    """Every CDHash of a trust bundle, all modules, as lowercase hex."""
+    meta = validate_trust_bundle(bundle)
+    data = bundle.read_bytes()
+    hashes: set[str] = set()
+    for i in range(meta["module_count"]):
+        start = struct.unpack_from("<I", data, 4 + 4 * i)[0]
+        for e in range(meta["entries_per_module"][i]):
+            at = start + 24 + 24 * e
+            hashes.add(data[at:at + 20].hex())
+    return hashes
+
+
+# Next to opd2515-owner-trust-gpu.bundle: the OPDCamera CDHashes build-gpu-and-trust has put into the owner module, one per
+# line. Each build keeps them, because the camera installed on the tablet is whatever build was installed there, not
+# necessarily the one in releases/companion/OPDCamera-kit.tar.zst, and AMFI refuses to start an OPDCamera (restricted
+# entitlements) whose CDHash the trust cache does not hold. The kit's camera is recorded too: after the kit moves on, a
+# tablet that has not reinstalled OPDCamera still runs it. --forget-camera-cdhash removes one.
+CAMERA_TRUST_RECORD = "opd2515-owner-trust-gpu.camera"
+# OPDCamera-kit's install.sh puts the extension in the Library of the user who runs it.
+TABLET_USERS = "/Users"
+CAMERA_IN_HOME = "Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+CAMERA_ON_TABLET = f"{TABLET_USERS}/*/{CAMERA_IN_HOME}"
+_CDHASH_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class CameraRecordError(ValueError):
+    pass
+
+
+def read_camera_record(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    hashes = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        value = line.strip().lower()
+        if not value or value.startswith("#"):
+            continue
+        if not _CDHASH_RE.match(value):
+            raise CameraRecordError(f"{path}:{number}: not a 40-hex CDHash: {line!r} (fix or delete that line)")
+        hashes.append(value)
+    return hashes
+
+
+def write_camera_record(path: Path, hashes: set[str]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(f"{value}\n" for value in sorted(hashes)), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def camera_cdhashes(record: Path, kit_camera: str | None, given: list[str], forget: list[str] = ()) -> set[str]:
+    """The OPDCamera CDHashes a new owner module trusts: those the record keeps and the given ones, less the forgotten
+    ones, plus the kit's (always trusted)."""
+    added = {value.lower() for value in given}
+    forgotten = {value.lower() for value in forget}
+    for value in added | forgotten:
+        if not _CDHASH_RE.match(value):
+            raise ValueError(f"camera CDHash {value}: not 40-hex")
+    hashes = (set(read_camera_record(record)) | added) - forgotten
+    if kit_camera:
+        hashes.add(kit_camera.lower())
+    return hashes
+
+
+# check-camera's exit status: 1 when a camera is not in the trust bundle (scripts/deploy_esp_kernel.sh stops), 3 when a
+# camera's signature could not be read (tablet unreachable over ssh, no OPDCamera installed, codesign failed; deploy warns
+# and goes on), 4 when the check itself could not run (trust bundle missing or invalid, bad --cdhash; deploy stops).
+CHECK_CAMERA_UNREADABLE = 3
+CHECK_CAMERA_ERROR = 4
+SSH_TIMEOUT_S = 60
+
+
+class CameraUnreadable(Exception):
+    pass
+
+
+def _tablet_camera_cdhashes(host: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The OPDCameras installed in any user's Library on the tablet, over ssh: ([(source, cdhash)], [unreadable])."""
+    script = (f'found=0; for f in {CAMERA_ON_TABLET}; do [ -f "$f" ] || continue; found=1; echo "@@camera $f"; '
+              '/usr/bin/codesign --display --verbose=4 "$f" 2>&1 || echo "@@unreadable"; done; '
+              '[ "$found" = 1 ] || echo "@@none"')
+    try:
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+             "-o", "ServerAliveCountMax=3", host, f"/bin/sh -c {shlex.quote(script)}"],
+            capture_output=True, text=True, check=False, timeout=SSH_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise CameraUnreadable(f"ssh {host} did not finish within {SSH_TIMEOUT_S} s") from None
+    except OSError as error:
+        raise CameraUnreadable(f"cannot run ssh: {error}") from None
+    detail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"exit status {res.returncode}"
+    if res.returncode == 255:
+        raise CameraUnreadable(f"cannot reach {host} over ssh: {detail}")
+    if res.returncode:
+        raise CameraUnreadable(f"listing the OPDCameras on {host} failed: {detail}")
+    if re.search(r"^@@none$", res.stdout, re.M):
+        raise CameraUnreadable(f"no OPDCamera installed on {host} ({CAMERA_ON_TABLET}; "
+                               "other users' Libraries are readable only by root)")
+    parts = re.split(r"^@@camera (.+)$", res.stdout, flags=re.M)
+    cameras: list[tuple[str, str]] = []
+    unreadable: list[str] = []
+    for path, body in zip(parts[1::2], parts[2::2]):
+        lines = [line for line in body.strip().splitlines() if not line.startswith("@@")]
+        try:
+            if re.search(r"^@@unreadable$", body, re.M):
+                raise RuntimeError(lines[-1] if lines else "codesign failed")
+            cameras.append((f"{host}:{path}", _cdhash_from_codesign_output(body, f"{host}:{path}")))
+        except RuntimeError as error:
+            unreadable.append(f"codesign on {host} cannot read {path}: {error}")
+    if not cameras and not unreadable:
+        raise CameraUnreadable(f"unexpected output listing the OPDCameras on {host}: {res.stdout.strip()[:200]!r}")
+    return cameras, unreadable
+
+
+def _local_camera_cdhash(path: Path) -> tuple[str, Path]:
+    binary = opd_camera_executable(path)
+    if binary is None:
+        raise CameraUnreadable(f"no OPDCamera executable in {path}")
+    try:
+        return _codesign_cdhash(binary), binary
+    except subprocess.CalledProcessError as error:
+        raise CameraUnreadable(f"codesign cannot read {binary}: {(error.stderr or '').strip() or error}") from None
+    except (OSError, RuntimeError) as error:
+        raise CameraUnreadable(f"{binary}: {error}") from None
+
+
+def cmd_check_camera(args: argparse.Namespace) -> int:
+    trust = args.trust or args.unixnu.resolve() / RUNTIME_REL / "opd2515-owner-trust-gpu.bundle"
+    unreadable: list[str] = []
+    try:
+        if args.cdhash:
+            if not _CDHASH_RE.match(args.cdhash.lower()):
+                print(f"ERROR: check-camera: --cdhash {args.cdhash}: not a 40-hex CDHash", file=sys.stderr)
+                return CHECK_CAMERA_ERROR
+            cameras = [("--cdhash", args.cdhash.lower())]
+        elif args.binary:
+            cdhash, binary = _local_camera_cdhash(args.binary)
+            cameras = [(str(binary), cdhash)]
+        else:
+            cameras, unreadable = _tablet_camera_cdhashes(args.pad)
+    except CameraUnreadable as error:
+        print(f"ERROR: check-camera: {error}", file=sys.stderr)
+        return CHECK_CAMERA_UNREADABLE
+    try:
+        trusted = trust_bundle_cdhashes(trust)
+    except (OSError, ValueError, struct.error) as error:
+        print(f"ERROR: check-camera: cannot read the trust bundle {trust}: {error}", file=sys.stderr)
+        return CHECK_CAMERA_ERROR
+    missing = [(source, cdhash) for source, cdhash in cameras if cdhash not in trusted]
+    for source, cdhash in cameras:
+        if cdhash in trusted:
+            print(f"PASS: OPDCamera {cdhash} ({source}) is in {trust}")
+    for source, cdhash in missing:
+        print(f"FAIL: OPDCamera {cdhash} ({source}) is not in {trust}; AMFI will refuse to start it (OS_REASON_EXEC).\n"
+              "  Install the OPDCamera of releases/companion/OPDCamera-kit.tar.zst (its install.sh), or rebuild the trust "
+              f"bundle with `build-gpu-and-trust --camera-cdhash {cdhash}`.", file=sys.stderr)
+    for message in unreadable:
+        print(f"ERROR: check-camera: {message}", file=sys.stderr)
+    if missing:
+        return 1
+    return CHECK_CAMERA_UNREADABLE if unreadable else 0
 
 
 def cmd_build_root_policies(args: argparse.Namespace) -> int:
@@ -1432,9 +1644,21 @@ def main() -> int:
     p_gpu.add_argument("--build-plugin", action="store_true", help="Build Turnip + NativeAdrenoMetal plugin first if missing")
     p_gpu.add_argument("--user", default="macos:macos", help="AutoLogin user:password (default: macos:macos)")
     p_gpu.add_argument("--extra-cdhash", action="append", default=[], help="Additional 40-hex CDHash to append to owner trust module")
+    p_gpu.add_argument("--camera-cdhash", action="append", default=[],
+                       help=f"40-hex CDHash of an installed OPDCamera; trusted by this and later builds ({CAMERA_TRUST_RECORD})")
+    p_gpu.add_argument("--forget-camera-cdhash", action="append", default=[],
+                       help=f"40-hex CDHash to remove from {CAMERA_TRUST_RECORD}; this and later builds no longer trust it "
+                            "(the camera of OPDCamera-kit.tar.zst stays trusted)")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
     p_gpu.add_argument("--with-nativemetal", action="store_true",
                        help="Also put the optional NativeMetal driver beside the default one (see scripts/nativemetal.py)")
+
+    p_cam = sub.add_parser("check-camera", help="Read-only: is an OPDCamera build's CDHash in the owner trust bundle?")
+    p_cam.add_argument("--trust", type=Path, help="Trust bundle (default: runtime/opd2515-owner-trust-gpu.bundle)")
+    cam_source = p_cam.add_mutually_exclusive_group(required=True)
+    cam_source.add_argument("--pad", metavar="SSH_HOST", help=f"Read every {CAMERA_ON_TABLET} on the tablet over ssh")
+    cam_source.add_argument("--binary", type=Path, help="OPDCamera executable, OPDCamera.systemextension, or an extracted kit")
+    cam_source.add_argument("--cdhash", help="40-hex CDHash")
 
     p_rp = sub.add_parser("build-root-policies", help="Generate & verify local RSA-3072 VerifiedRoot policies (verified-root-26C5035r)")
     p_rp.add_argument("--force", action="store_true", help="Regenerate owner RSA-3072 key and policies even if valid")
@@ -1451,7 +1675,11 @@ def main() -> int:
                 extension = work / "OPDCamera.systemextension"
                 subprocess.run(["codesign", "--verify", "--strict", str(extension)], check=True)
                 camera = extension / "Contents/MacOS/OPDCamera"
-            addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            try:
+                addon, trust = prepare_ota_gpu(args.unixnu.resolve(), args.board.resolve(), work, camera)
+            except CameraRecordError as error:
+                print(f"ERROR: ota-gpu: {error}", file=sys.stderr)
+                return 1
             shutil.copyfile(addon, args.stage / "gpu.bin")
             shutil.copyfile(trust, args.stage / "trust.bundle")
         return 0
@@ -1465,6 +1693,8 @@ def main() -> int:
         return cmd_build_gpu_and_trust(args)
     if args.cmd == "build-root-policies":
         return cmd_build_root_policies(args)
+    if args.cmd == "check-camera":
+        return cmd_check_camera(args)
     return 2
 
 

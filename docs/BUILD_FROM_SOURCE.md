@@ -147,6 +147,19 @@ python3 scripts/prepare_runtime_inputs.py import-from-esp --boot-img /path/to/yo
    python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin
    ```
 
+   信任的 `OPDCamera` CDHash 来自 `releases/companion/OPDCamera-kit.tar.zst`，再加上以前每次构建信任过的（记在 `runtime/opd2515-owner-trust-gpu.camera`，每行一个，套件里那份也记进去），所以换了套件版本后，平板上还没重装的旧 `OPDCamera` 照样能启动。平板上装的 `OPDCamera` 不在信任缓存里时，AMFI 拒绝启动它（`launchctl print gui/501/org.unixnu.opd-camera` 显示 `spawn failed`、`OS_REASON_EXEC`），整台机器没有摄像头。部署新的载荷前可以只读核对：
+   ```bash
+   # 通过 ssh 读平板上每个用户 ~/Library/OPDCamera 里那份的 CDHash，和 runtime/ 里的信任包比
+   python3 scripts/prepare_runtime_inputs.py check-camera --pad <ssh 主机名>
+   ```
+   报 `FAIL` 时，要么用套件里的 `install.sh` 把平板上的 `OPDCamera` 换成套件那份，要么带上 `--camera-cdhash <报错里的哈希>` 重跑 `build-gpu-and-trust`，这个哈希之后的构建都会保留。以 `root@<主机>` 登录能读到所有用户的那份；普通用户只读得到自己的，其他用户的看不到。
+
+   不再需要信任某个相机（比如 `--camera-cdhash` 打错了）时，带上 `--forget-camera-cdhash <哈希>` 重跑 `build-gpu-and-trust`：这个哈希从记录里删掉，这次和之后的构建都不再信任它。也可以直接删掉记录里那一行再重跑。套件里那份每次构建都会信任，删不掉。
+
+   `check-camera` 退出码：`0` 在信任包里，`1` 不在，`3` 读不到相机签名（ssh 连不上或 60 秒内没结束、平板上没装 `OPDCamera`、`codesign` 读失败），`4` 核对本身没法做（信任包不存在或格式不对、`--cdhash` 不是 40 位十六进制）；`3`、`4` 都只打印一行 `ERROR`。`deploy_esp_kernel.sh` 在写载荷前自动跑这项核对，比的是要部署的 `kernel.macho.trustcache`：带 `--pad <ssh 主机名>`（或设 `OPD_PAD_HOST`）时经 ssh 读平板，在平板上运行时读本机各用户 `~/Library/OPDCamera` 里的那份。结果为 `1` 或 `4` 时停下不写，为 `3` 或没有可核对的平板时打印 `WARNING` 后照常部署。
+
+   平板本机构建时，`ota_local_build.py init` 在构建工作区里维护同一份记录：把 `--runtime-dir` 里的记录合并进来（ESP 上没有这份记录），再加上本机已装 `OPDCamera` 的 CDHash；记录或相机读不到时在日志里报 `WARNING`，不中断。`ota-gpu` 也信任记录里的相机，记录有坏行时报一行 `ERROR` 停下。
+
 ### 第 5 步：只读自检构建输入就绪度
 
 ```bash

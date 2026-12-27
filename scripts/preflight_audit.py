@@ -1631,7 +1631,7 @@ def gate_c_host_unit_test(
                 "test_runtime_inputs_helper",
                 rt_test,
                 [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
-                 ROOT / "scripts/grow_data_seed.py"],
+                 ROOT / "scripts/grow_data_seed.py", ROOT / "scripts/deploy_esp_kernel.sh"],
             )
         )
 
