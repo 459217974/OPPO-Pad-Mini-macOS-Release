@@ -916,17 +916,32 @@ int main(void) {
         # The product number is part of the display's identity, which saved display settings refer to.
         self.assertIn('putNumber(product,"ProductID",0x2515)', src)
 
-    @unittest.skipUnless(os.environ.get("OPD_DSC_DIR"), "OPD_DSC_DIR: folder with the 26C5035r dyld_shared_cache files")
-    def test_shared_cache_text_fixups_match_the_cache(self) -> None:
-        board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
-        body = re.search(r"(?m)^text_fixups\s*=\s*\[(.*?)^\]", board_toml, re.S).group(1)
-        entries = re.findall(r'"(dyld_shared_cache_[^"]+)"', re.sub(r"#.*", "", body))
+    def _check_shared_cache_text_fixups(self, entries: list[str], dsc_dir: Path) -> None:
+        entries = [entry for entry in entries if entry.startswith("dyld_shared_cache_")]
         self.assertTrue(entries)
         for entry in entries:
             name, off, orig, _ = entry.split(",")
-            with self.subTest(entry=entry), open(Path(os.environ["OPD_DSC_DIR"]) / name, "rb") as f:
+            with self.subTest(entry=entry), open(dsc_dir / name, "rb") as f:
                 f.seek(int(off, 16))
                 self.assertEqual(f.read(len(orig) // 2).hex(), orig)
+        # The WiFiCloudSyncEngine entries patch a `mov w5, #1`, which is common in the subcache; each 16-byte original
+        # occurs exactly once.
+        data = (dsc_dir / "dyld_shared_cache_arm64e.40").read_bytes()
+        wcse = [entry.split(",") for entry in entries if entry.split(",")[2][16:24] == "25008052"]
+        self.assertEqual(len(wcse), 2)
+        for name, off, orig, _ in wcse:
+            self.assertEqual(data.count(bytes.fromhex(orig)), 1, f"{name}+0x{off}")
+
+    @unittest.skipUnless(os.environ.get("OPD_DSC_DIR"), "OPD_DSC_DIR: folder with the 26C5035r dyld_shared_cache files")
+    def test_shared_cache_text_fixups_match_the_cache(self) -> None:
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        self._check_shared_cache_text_fixups(board["payload"]["text_fixups"], Path(os.environ["OPD_DSC_DIR"]))
+
+    @unittest.skipUnless(os.environ.get("OPD_DSC_DIR_26C91"), "OPD_DSC_DIR_26C91: folder with the 26C91 dyld_shared_cache files")
+    def test_shared_cache_text_fixups_match_the_26c91_cache(self) -> None:
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        entries = board["os_overrides"]["macos-27.3.1-26C91"]["payload"]["text_fixups"]
+        self._check_shared_cache_text_fixups(entries, Path(os.environ["OPD_DSC_DIR_26C91"]))
 
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
@@ -1025,6 +1040,30 @@ int main(void) {
             parsed[("sharingd", 0x116E8)],
             (bytes.fromhex("8b000054"), bytes.fromhex("1f2003d5")),
         )
+        # WiFiCloudSyncEngine readStoreValueForKey: both waitUntilDone arguments become NO (mov w5, #1 -> mov w5, #0).
+        # A bare `mov w5, #1` occurs 1430 times in that subcache, so each entry also matches `mov x2; mov x4` before and
+        # the bl after; only the w5 word changes. The 26C91 entries have the same shape.
+        wcse_26c91 = {
+            (f[0], int(f[1], 16)): (bytes.fromhex(f[2]), bytes.fromhex(f[3]))
+            for f in (e.split(",") for e in tomllib.loads(board_toml)["os_overrides"]["macos-27.3.1-26C91"]["payload"]["text_fixups"])
+        }
+        for entries_of_build, off, orig_hex in (
+            (parsed, 0x6D0FFD8, "e20314aae40315aa25008052e7223d94"),
+            (parsed, 0x6D10070, "e20315aae40314aa25008052c1223d94"),
+            (wcse_26c91, 0x77CFFD8, "e20314aae40315aa25008052a7871294"),
+            (wcse_26c91, 0x77D0070, "e20315aae40314aa2500805281871294"),
+        ):
+            with self.subTest(offset=hex(off)):
+                self.assertIn(("dyld_shared_cache_arm64e.40", off), entries_of_build)
+                orig, repl = entries_of_build[("dyld_shared_cache_arm64e.40", off)]
+                self.assertEqual(orig.hex(), orig_hex)
+                self.assertEqual(orig[8:12], bytes.fromhex("25008052"))
+                self.assertEqual(orig[15] & 0xFC, 0x94, "the call after it is a bl")
+                self.assertEqual(repl, orig[:8] + bytes.fromhex("05008052") + orig[12:])
+        for entries_of_build in (parsed, wcse_26c91):
+            for (name, off), (orig, _) in entries_of_build.items():
+                if name.startswith("dyld_shared_cache_"):
+                    self.assertNotEqual(orig, bytes.fromhex("25008052"), f"bare mov w5, #1 at {name}+0x{off:x}")
         # AudioAccessoryServices _ensureXPCStarted: "no console user" is not reported as a server death.
         # Only the bl to _handleServerDied changes; the instructions around it identify the branch.
         self.assertIn(("dyld_shared_cache_arm64e.17", 0x162DCAC), parsed)

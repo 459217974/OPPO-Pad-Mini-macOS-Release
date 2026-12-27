@@ -192,6 +192,8 @@ text_fixups = [
   "rapportd,db3bc,c0110054,1f2003d5",
   # WiFiCloudSyncEngine -[WiFiCloudSyncEngineCore readStoreValueForKey:] (26C5035r dyld_shared_cache_arm64e.40 +0x6d0ffe0, +0x6d10078):
   # `mov w5, #1` -> `mov w5, #0` (waitUntilDone:YES -> NO) on both performSelector:onThread:withObject:waitUntilDone: calls.
+  # Each entry starts 8 bytes earlier and also matches `mov x2, ...; mov x4, ...` and the `bl` after it; only the w5 word changes.
+  # A bare `mov w5, #1` occurs 1430 times in that subcache; each 16-byte original occurs once.
   # Deadlock with YES: __WiFiCloudSyncEngineProcessCloudChangeEvent runs on the client thread (WiFiAgent `Cloud Sync Engine`)
   # and waits forever on a semaphore of 4 before each dispatch to `com.apple.wifi.wcse.kvs_events`. Each worker signals it
   # only after its last readStoreValueForKey: returns, so with 4 workers waiting for the client thread a 5th iCloud KVS
@@ -208,8 +210,8 @@ text_fixups = [
   #   itself with NO and the same -context, so it relies on the same lifetime.
   # A client that releases the engine or its wrapper at run time would break the last point; recheck WiFiAgent when the build changes.
   # The clientQueue branch (dispatch_sync) is unchanged; WiFiAgent schedules the engine on a run loop and does not use it.
-  "dyld_shared_cache_arm64e.40,6d0ffe0,25008052,05008052",
-  "dyld_shared_cache_arm64e.40,6d10078,25008052,05008052",
+  "dyld_shared_cache_arm64e.40,6d0ffd8,e20314aae40315aa25008052e7223d94,e20314aae40315aa05008052e7223d94",
+  "dyld_shared_cache_arm64e.40,6d10070,e20315aae40314aa25008052c1223d94,e20315aae40314aa05008052c1223d94",
   # AudioAccessoryServices -[BTAudioRoutingRequest _ensureXPCStarted] (26C5035r dyld_shared_cache_arm64e.17 +0x162dcac):
   # `mov x0, x20; bl _objc_msgSend$_handleServerDied; ldr w8, [x21, #0xd60]; cmp w8, #0x32` -> the bl becomes a nop.
   # This is the branch for "no console user" (login window). There is no server that could die, but the notification
@@ -441,7 +443,7 @@ text_fixups = [
   "sharingd,116e8,8b000054,1f2003d5",
   "rapportd,cfe04,740500b5,2b000014",
   "rapportd,dbed4,c0110054,1f2003d5",
-  "dyld_shared_cache_arm64e.40,77cffe0,25008052,05008052",
-  "dyld_shared_cache_arm64e.40,77d0078,25008052,05008052",
+  "dyld_shared_cache_arm64e.40,77cffd8,e20314aae40315aa25008052a7871294,e20314aae40315aa05008052a7871294",
+  "dyld_shared_cache_arm64e.40,77d0070,e20315aae40314aa2500805281871294,e20315aae40314aa0500805281871294",
   "dyld_shared_cache_arm64e.17,19f3cac,e00314aa70688995a8c246b91fc90071,e00314aa1f2003d5a8c246b91fc90071",
 ]
