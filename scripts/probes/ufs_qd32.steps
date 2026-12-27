@@ -14,8 +14,10 @@ sleep:2
 exec:ufs diag::\[ufs\] diag: CAP=::5
 assert:\[ufs\] diag:.*qd=16 irq=1::3
 
-exec:ufs bench::\[ufs\] bench: 8T-4K-rand::25
-assert:\[ufs\] bench:.*err=0.*irq=1::3
+# err covers only random reads; dirq is a counter delta, separate from irq.
+# exec checks the current reply. Keep assert to stop the suite on a missing result.
+exec:ufs bench::\[ufs\] bench: 8T-4K-rand [1-9][0-9]* ops in [0-9]+ ms -> [0-9]+ IOPS \(err=0 dirq=[0-9]+ peak=[0-9]+ qd=16 irq=1\) \| 32MiB-seq=[1-9][0-9]* MB/s(?=[\r\n]|$)::25
+assert:\[ufs\] bench: 8T-4K-rand [1-9][0-9]* ops in [0-9]+ ms -> [0-9]+ IOPS \(err=0 dirq=[0-9]+ peak=[0-9]+ qd=16 irq=1\) \| 32MiB-seq=[1-9][0-9]* MB/s(?=[\r\n]|$)::3
 
 exec:ufs diag::\[ufs\] diag: CAP=::5
 exec:isa::\[isa\] ID_AA64ISAR0_EL1=::5

@@ -104,6 +104,44 @@ class ProbeSuiteTests(unittest.TestCase):
             self.assertEqual(rep_partial["probes"][0]["status"], "PASS")
             self.assertEqual(rep_partial["probes"][1]["status"], "FAIL")
 
+    def test_ufs_bench_requires_current_random_and_sequential_results(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="opd-suite-ufs-") as td:
+            root = Path(td)
+            suite = root / "ufs.suite"
+            suite.write_text("ufs_qd32\n", encoding="utf-8")
+            manifest = ps.compile_suite(str(suite), root / "ufs.steps")
+            probe = manifest["probes"][0]
+            marker = probe["marker"]
+            diag = "[ufs] diag: CAP=0x1f qd=16 irq=1(cnt=7000)"
+            good = ("[ufs] bench: 8T-4K-rand 4000 ops in 800 ms -> 5000 IOPS "
+                    "(err=0 dirq=1533 peak=8 qd=16 irq=1) | 32MiB-seq=833 MB/s")
+            log = root / "serial.log"
+            for line, expected in (
+                (good, "PASS"),
+                (good.replace("dirq=1533", "dirq=0").replace("833 MB", "1 MB"), "PASS"),
+                (good.replace("err=0", "err=1"), "FAIL"),
+                (good.replace(" irq=1", " irq=0"), "FAIL"),  # dirq=1533 is not irq=1
+                (good.replace(" irq=1", " irq=10"), "FAIL"),
+                (good.replace("qd=16", "qd=1"), "FAIL"),
+                (good.replace("833 MB", "0 MB"), "FAIL"),
+                (good.split(" | ")[0], "FAIL"),
+                (good.removesuffix(" MB/s"), "FAIL"),
+                (good.replace(" | ", "\n"), "FAIL"),
+            ):
+                with self.subTest(line=line):
+                    log.write_text(
+                        f"{good}\nagx: started on NativeAdrenoGpuPublished\n"
+                        f"[bench] BEGIN {marker}\n{diag}\n{line}\n{diag}\n"
+                        "[isa] ID_AA64ISAR0_EL1=0x10\n[sys] snap: uptime_ms=42000 smmu_err=0\n"
+                        f"[bench] END {marker}\n", encoding="utf-8")
+                    report = ps.summarize_suite_log(Path(manifest["manifest_path"]), log)
+                    self.assertFalse(report["fail_regex_or_session_failed"])
+                    self.assertEqual(report["overall"], expected)
+
+            # Only exec checks new output. A historical success can satisfy a later assert.
+            step = next(s for s in probe["steps"] if s.startswith("exec:ufs bench::"))
+            self.assertNotRegex(good.replace("err=0", "err=3"), ps._extract_step_regex(step))
+
     def test_boot_wait_dedup_matches_escaped_steps_syntax(self) -> None:
         self.assertIsNotNone(ps._COMMON_BOOT_WAIT_RE.match(r"wait:\[hwmon\] ready:.*subsys=13::45"))
         self.assertIsNotNone(ps._COMMON_BOOT_WAIT_RE.match(r"wait:\[s6\]|loginwindow::40"))
