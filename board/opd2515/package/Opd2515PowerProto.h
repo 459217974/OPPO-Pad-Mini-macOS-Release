@@ -686,6 +686,10 @@ struct ThermalBlind {
 };
 // The hottest sensor stands in for a group (middle cores, prime cores, GPU) whose own do not answer, or say nothing above zero.
 inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
+// Whether a group of cores has a reading of its own: a sensor is mapped (above kTsensInvalidDeciC) and it is not 0.0 or -0.1 C, what
+// a sensor without power or clock reads (the same values dieUnseen counts as empty).
+inline bool groupTempKnown(int32_t group) { return group > kTsensInvalidDeciC && group != 0 && group != -1; }
+inline int32_t groupOwnDeciC(const TsensSummary &s, uint32_t domain) { return domain == 0u ? s.perfMaxDeciC : s.primeMaxDeciC; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -877,6 +881,11 @@ inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
     const uint32_t khz = busyMs < kDarkBusyMs ? 1200000u : domain == 0u ? 2016000u : 2476800u;
     const uint32_t cap = scmiLevelAtMostKhz(levels, count, khz);
     return cap < ceiling ? cap : ceiling;
+}
+
+// The screen-off clocks for work in the dark (cpu.dark) need the group's own temperature: a sensor without power looks like a cool cluster.
+inline bool darkBusyAllowed(const TsensSummary &s, uint32_t domain, bool dark, bool enabled) {
+    return dark && enabled && groupTempKnown(groupOwnDeciC(s, domain));
 }
 
 // How far the processor may go, the user's choice (kern.opd2515.power_mode). None: nobody has chosen, only the governor's own limits.
@@ -1203,7 +1212,8 @@ inline CpuDomainBurstCaps computeCpuDomainBurstCaps(const ScmiPerfLevel *levels,
                                                     bool ownHold,
                                                     bool burstActive,
                                                     bool turbo,
-                                                    bool pacedOff) {
+                                                    bool pacedOff,
+                                                    int32_t ownDeciC) {   // groupOwnDeciC(): the boost needs the cluster's own reading
     uint32_t effShellCap = burstActive ? topSustainedIdx : shellCapIdx;
     const uint32_t uidx = (userCapKhz > 0u)
         ? scmiLevelAtMostKhz(levels, numLevels, userCapKhz)
@@ -1226,7 +1236,7 @@ inline CpuDomainBurstCaps computeCpuDomainBurstCaps(const ScmiPerfLevel *levels,
         if (midx < effShellCap) effShellCap = midx;
         if (midx < maxBoostIdx) maxBoostIdx = midx;
     }
-    const bool allowBoost = !pacedOff && (domain == 1u) && turbo &&
+    const bool allowBoost = !pacedOff && (domain == 1u) && turbo && groupTempKnown(ownDeciC) &&
                             ((burstActive && !mcHotCapUserOverride) || !(allCoreHot && mcHotCapKhz > 0u));
     return { effShellCap, maxBoostIdx, allowBoost };
 }
@@ -1255,11 +1265,11 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     //   maxBoostIdx <= user/mode cap).
     bool inBoost = false;
     const bool normalBoost = (pressure == 0u && lim == cfg.topSustainedIdx &&
-                              busyPm > 820u && domTempDeciC > kTsensInvalidDeciC &&
+                              busyPm > 820u && groupTempKnown(domTempDeciC) &&
                               domTempDeciC < cfg.boostMaxTempDeciC);
     const bool elasticBoost = (burstActive && pressure == 0u && lim == cfg.topSustainedIdx &&
                                ((uiActive && busyPm >= 500u) || busyPm >= 600u) &&
-                               domTempDeciC > kTsensInvalidDeciC &&
+                               groupTempKnown(domTempDeciC) &&
                                domTempDeciC < elasticMaxTempDeciC);
     if (cfg.allowBoost && !smooth && !shutdownLatched &&
         cfg.maxBoostIdx > lim && (normalBoost || elasticBoost)) {

@@ -416,6 +416,56 @@ static void testCpuGovernorAndBoost() {
     assert(st.curIdx == 20u);
 }
 
+// The boost of the big cores (normal and elastic burst) and the screen-off clocks above 1.2 GHz go by the cluster's own sensors. Unmapped,
+// or 0.0 / -0.1 C (no power or clock): none of them, even with the other sensors cool. Real frost (-5.0 C) is a temperature.
+static void testNoHigherClocksWithoutTemp() {
+    static constexpr uint32_t kKhz[5] = { 2995200, 3148800, 3244800, 3436800, 3801600 };
+    ScmiPerfLevel l[5] = {};
+    for (uint32_t i = 0; i < 5u; ++i) { l[i].level = i; l[i].khz = kKhz[i]; }
+    CpuGovConfig c = {};
+    c.headroomPct = 145u; c.topSustainedIdx = 3u; c.maxBoostIdx = 4u; c.boostMaxTempDeciC = 750; c.allowBoost = true;
+    // cpuGovStep at the top sustained step: normal boost (busy 100 %), elastic burst boost (busy 75 %, touch, burst window open).
+    const auto normalStep = [&](int32_t domDeciC) {
+        CpuGovDomainState st = {};
+        st.curIdx = 3u;
+        return cpuGovStep(l, 5u, c, st, 1000u, domDeciC, 3u, 3u, 0u, false, false);
+    };
+    const auto elasticStep = [&](int32_t domDeciC) {
+        CpuGovDomainState st = {};
+        st.curIdx = 3u;
+        return cpuGovStep(l, 5u, c, st, 750u, domDeciC, 3u, 3u, 0u, true, false, true, 950);
+    };
+    // computeCpuDomainBurstCaps for the prime cores, screen on, turbo, no caps; burst window open or not.
+    const auto boostCap = [&](int32_t ownDeciC, bool burst) {
+        return computeCpuDomainBurstCaps(l, 5u, 1u, 3u, 3u, 0u, 0u, 4u, 0u, false, false, false, burst, true, false, ownDeciC).allowBoost;
+    };
+
+    TsensSummary ts = {};
+    ts.perfMaxDeciC = ts.primeMaxDeciC = ts.overallMaxDeciC = 450;
+    assert(normalStep(450) == 4u && elasticStep(450) == 4u);
+    assert(boostCap(450, false) && boostCap(450, true));
+    assert(darkBusyAllowed(ts, 0u, true, true) && darkBusyAllowed(ts, 1u, true, true));
+    assert(!darkBusyAllowed(ts, 1u, false, true) && !darkBusyAllowed(ts, 1u, true, false));    // screen on, or cpu.dark 0
+    ts.perfMaxDeciC = ts.primeMaxDeciC = -50;
+    assert(normalStep(-50) == 4u && elasticStep(-50) == 4u && boostCap(-50, false) && darkBusyAllowed(ts, 0u, true, true));
+    // Each cluster by its own sensors: middle cores without a reading, prime cores at 45 C, and the reverse.
+    ts.perfMaxDeciC = 0; ts.primeMaxDeciC = 450;
+    assert(!darkBusyAllowed(ts, 0u, true, true) && darkBusyAllowed(ts, 1u, true, true) && boostCap(groupOwnDeciC(ts, 1u), false));
+    ts.perfMaxDeciC = 450; ts.primeMaxDeciC = 0;
+    assert(darkBusyAllowed(ts, 0u, true, true) && !darkBusyAllowed(ts, 1u, true, true) && !boostCap(groupOwnDeciC(ts, 1u), false));
+
+    const int32_t kNoTemp[] = { 0, -1, kTsensInvalidDeciC };
+    for (const int32_t none : kNoTemp) {
+        ts.perfMaxDeciC = ts.primeMaxDeciC = none;
+        ts.overallMaxDeciC = 450;                                                                // other sensors cool
+        assert(!boostCap(groupOwnDeciC(ts, 1u), false) && !boostCap(groupOwnDeciC(ts, 1u), true));
+        assert(!darkBusyAllowed(ts, 0u, true, true) && !darkBusyAllowed(ts, 1u, true, true));
+        // cpuGovStep itself: no boost on such a reading when no other sensor stands in for it.
+        const int32_t dom = groupTempDeciC(none, none);
+        assert(normalStep(dom) == 3u && elasticStep(dom) == 3u);
+    }
+}
+
 static void testGpuDcvs() {
     // Adreno 829 17 OPPs (1-indexed: opp 1=195 MHz, opp 5=589 MHz, opp 17=1225 MHz)
     static constexpr uint32_t kOppMhz[18] = {
@@ -2655,11 +2705,11 @@ static void testPhase2M2WakeBurstAndMultiTierDdr() {
         const uint32_t m1500 = scmiLevelAtMostKhz(primeLvls, 25u, 1500000u);
         const CpuDomainBurstCaps mcUserCaps = computeCpuDomainBurstCaps(
             primeLvls, 25u, 1u, 20u, 20u, 0u, 0u, 24u, 1500000u, true,
-            true, false, true, true, false);
+            true, false, true, true, false, 450);
         assert(mcUserCaps.effShellCap == m1500 && mcUserCaps.maxBoostIdx == m1500 && !mcUserCaps.allowBoost);
         const CpuDomainBurstCaps uCap3500 = computeCpuDomainBurstCaps(
             primeLvls, 25u, 1u, 20u, 20u, 3500000u, 0u, 24u, 0u, false,
-            false, false, true, true, false);
+            false, false, true, true, false, 450);
         assert(primeLvls[uCap3500.maxBoostIdx].khz <= 3500000u);
         assert(!burstLiftsCpuBounce(false, true, true));  // non-touch burst does NOT lift ownHold
         assert(burstLiftsCpuBounce(true, true, true));    // real touch/HID input still lifts
@@ -2719,6 +2769,7 @@ int main() {
     testBatteryTimeEstimate();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
+    testNoHigherClocksWithoutTemp();
     testGov12msTickTimingContracts();
     testGpuDcvs();
     testDdrBcmVoting();

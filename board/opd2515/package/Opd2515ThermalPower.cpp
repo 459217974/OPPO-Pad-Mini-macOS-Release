@@ -1308,11 +1308,11 @@ static void govTickOnce() {
             const CpuDomainBurstCaps dcaps = computeCpuDomainBurstCaps(
                 gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, topIdx, shellCapIdx[d],
                 ucap, bgCapPerfKhz, modeIdx, mcap, mcUserOverride,
-                allCoreHot, ownHold, burstActive, turbo, pacedOff);
+                allCoreHot, ownHold, burstActive, turbo, pacedOff, groupOwnDeciC(ts, d));
             const uint32_t effShellCap = dcaps.effShellCap;
             gGov.cfg[d].maxBoostIdx    = dcaps.maxBoostIdx;
             gGov.cfg[d].allowBoost     = dcaps.allowBoost;
-            const uint32_t darkMs = darkBusyMs(d, busiest[d], pacedOff && gTuneDark != 0u, nowAbs);   // 0 = 1.2 GHz in the dark for all work
+            const uint32_t darkMs = darkBusyMs(d, busiest[d], darkBusyAllowed(ts, d, pacedOff, gTuneDark != 0u), nowAbs);   // 0 = 1.2 GHz in the dark for all work
             const uint32_t rawThermCeil = thermOn
                 ? (burstActive ? gGov.tcap[d].capIdx : gGov.tcap[d].effectiveCeiling())
                 : gScmi.dom[d].topSustainedIdx;
