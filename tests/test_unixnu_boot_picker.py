@@ -179,6 +179,18 @@ class UniXnuBootPickerTests(unittest.TestCase):
         ignored = options.index("!Config->DefaultIsSelf) {")
         self.assertLess(ignored, options.index("Config->DefaultIndex = Index;"))
 
+    def test_load_option_timeout_follows_the_default_rule(self) -> None:
+        # timeout= applies under the same rule as default=. A toml timeout of 0
+        # (the first UniXNU boots its default at once) never makes the picker
+        # boot at once: not as the default, and not when chosen by hand.
+        options = _function(_added(self.patch, f"{LIB}/Config.c") + "\n", "PickerOptions")
+        self.assertRegex(options, r"if \(\(Timeout != PICKER_NO_TIMEOUT\) && !Config->DefaultIsSelf\) \{\n"
+                                  r".*\n\s*Timeout = PICKER_NO_TIMEOUT;\n")
+        self.assertRegex(options, r"if \(Timeout != PICKER_NO_TIMEOUT\) \{\n\s*Config->Timeout = \(INTN\)Timeout;\n"
+                                  r"\s*\} else if \(Config->Timeout == 0\) \{\n"
+                                  r"\s*Config->Timeout = PICKER_DEFAULT_TIMEOUT;")
+        self.assertIn("#define PICKER_DEFAULT_TIMEOUT  5", _added(self.patch, f"{LIB}/Config.c"))
+
     def test_frame_buffers_freed_before_returning(self) -> None:
         # The chosen entry (xnu, ABL_normal.efi) starts after UniXNUPickerRun() returns.
         ui = _added(self.patch, f"{LIB}/UiPicker.c")

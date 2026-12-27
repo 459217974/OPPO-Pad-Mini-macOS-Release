@@ -126,35 +126,62 @@ test_options (void)
 {
   char    id[16];
   pk_u32  rot = 7;
+  pk_i32  to  = -1000;
 
-  pkm_parse_options (u16 ("default=macos-next rotate=90"), 30, id, sizeof (id), &rot);
-  CHECK (strcmp (id, "macos-next") == 0 && rot == 90);
+  pkm_parse_options (u16 ("default=macos-next rotate=90"), 30, id, sizeof (id), &rot, &to);
+  CHECK (strcmp (id, "macos-next") == 0 && rot == 90 && to == -1000);
 
   rot = 7;
-  pkm_parse_options (u16 ("  rotate=45 junk default=a"), 40, id, sizeof (id), &rot);
+  pkm_parse_options (u16 ("  rotate=45 junk default=a"), 40, id, sizeof (id), &rot, &to);
   CHECK (strcmp (id, "a") == 0 && rot == 7);
 
-  pkm_parse_options (u16 ("rotate=270"), 10, id, sizeof (id), &rot);
+  pkm_parse_options (u16 ("rotate=270"), 10, id, sizeof (id), &rot, &to);
   CHECK (id[0] == 0 && rot == 270);
 
+  // timeout=: -1 waits, 0..60 seconds; anything else leaves it alone.
+  pkm_parse_options (u16 ("default=macos-next timeout=3 rotate=90"), 40, id, sizeof (id), &rot, &to);
+  CHECK (strcmp (id, "macos-next") == 0 && rot == 90 && to == 3);
+  pkm_parse_options (u16 ("timeout=-1"), 10, id, sizeof (id), &rot, &to);
+  CHECK (to == -1);
+  pkm_parse_options (u16 ("timeout=0"), 9, id, sizeof (id), &rot, &to);
+  CHECK (to == 0);
+  pkm_parse_options (u16 ("timeout=60"), 10, id, sizeof (id), &rot, &to);
+  CHECK (to == 60);
+  {
+    static const char  *bad[] = {
+      "timeout=61", "timeout=", "timeout=-2", "timeout=-", "timeout=3s", "timeout=99999999999", "timeout=-10", "timeouts=3"
+    };
+    unsigned           i;
+
+    for (i = 0; i < sizeof (bad) / sizeof (bad[0]); i++) {
+      to = 7;
+      pkm_parse_options (u16 (bad[i]), (pk_u32)strlen (bad[i]), id, sizeof (id), &rot, &to);
+      CHECK (to == 7);
+    }
+  }
+
   // An id longer than the buffer is cut, never overrun.
-  pkm_parse_options (u16 ("default=abcdefghijklmnopqrstuvwxyz"), 40, id, sizeof (id), &rot);
+  pkm_parse_options (u16 ("default=abcdefghijklmnopqrstuvwxyz"), 40, id, sizeof (id), &rot, &to);
   CHECK (strlen (id) == sizeof (id) - 1);
 
   // Length bounds the scan: nothing past len is read.
-  pkm_parse_options (u16 ("default=xyz"), 9, id, sizeof (id), &rot);
+  pkm_parse_options (u16 ("default=xyz"), 9, id, sizeof (id), &rot, &to);
   CHECK (strcmp (id, "x") == 0);
+  to = 7;
+  pkm_parse_options (u16 ("timeout=12"), 9, id, sizeof (id), &rot, &to);
+  CHECK (to == 1);
 
-  // Firmware boot-option data that is not text leaves both alone.
+  // Firmware boot-option data that is not text leaves all of them alone.
   {
     pk_u16  bin[4] = { 0x0001, 0xFFFF, 0x2020, 0 };
 
     rot = 0;
-    pkm_parse_options (bin, 4, id, sizeof (id), &rot);
-    CHECK (id[0] == 0 && rot == 0);
+    to  = 7;
+    pkm_parse_options (bin, 4, id, sizeof (id), &rot, &to);
+    CHECK (id[0] == 0 && rot == 0 && to == 7);
   }
 
-  pkm_parse_options (0, 0, id, sizeof (id), &rot);
+  pkm_parse_options (0, 0, id, sizeof (id), &rot, &to);
   CHECK (id[0] == 0);
   groups++;
 }

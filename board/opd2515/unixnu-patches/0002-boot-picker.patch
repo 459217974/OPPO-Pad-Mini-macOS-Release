@@ -13,7 +13,10 @@ highlight, the power key starts it, the first key stops the countdown,
 as in UniXNUMenuRun(). The layout works in portrait and landscape;
 rotate=<deg> in the load options turns it on the panel. The countdown
 boots [boot] default, which the updater rewrites; only when that names
-the picker itself does default=<id> in the load options pick the entry.
+the picker itself do default=<id> and timeout=<-1|0..60> in the load
+options pick the entry and the countdown. [boot] timeout = 0 makes the
+first UniXNU boot its default at once (the picker, or another entry);
+the picker itself then counts down 5 s unless timeout= applies.
 Without a graphics console, or on a screen too small for the text, the
 text menu runs instead. The frame buffers are freed before the picker
 returns, so none of them is left when the chosen entry starts.
@@ -40,20 +43,20 @@ For every build:
  .../Application/UniXNU/UniXNUPicker.inf       |   32 +
  package/UniXNUPkg/Library/UniXNULib/Boot.c    |    5 +
  .../UniXNUPkg/Library/UniXNULib/BootRamDisk.c |   21 +
- package/UniXNUPkg/Library/UniXNULib/Config.c  |  165 +-
+ package/UniXNUPkg/Library/UniXNULib/Config.c  |  190 +-
  .../UniXNUPkg/Library/UniXNULib/Internal.h    |   37 +
  package/UniXNUPkg/Library/UniXNULib/Main.c    |   27 +-
  package/UniXNUPkg/Library/UniXNULib/Menu.c    |    8 +
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.c  | 1276 +++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.h  |  209 ++
  .../UniXNUPkg/Library/UniXNULib/PickerFont.h  | 1940 +++++++++++++++++
- .../UniXNUPkg/Library/UniXNULib/PickerModel.h |  535 +++++
+ .../UniXNUPkg/Library/UniXNULib/PickerModel.h |  562 +++++
  .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  459 ++++
  .../UniXNUPkg/Library/UniXNULib/UniXNULib.inf |    6 +
  package/UniXNUPkg/UniXNUPkg.dec               |    5 +
  package/UniXNUPkg/UniXNUPkg.dsc               |    4 +
  package/build.sh                              |    2 +-
- 16 files changed, 4720 insertions(+), 11 deletions(-)
+ 16 files changed, 4772 insertions(+), 11 deletions(-)
  create mode 100644 package/UniXNUPkg/Application/UniXNU/UniXNUPicker.inf
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
@@ -148,7 +151,7 @@ index cb9a3ee..a9244c9 100644
    End    = 0;
    Source = "firmware FDT";
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
-index e9e35e2..b3c3c04 100644
+index e9e35e2..5218672 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -12,6 +12,8 @@
@@ -240,7 +243,7 @@ index e9e35e2..b3c3c04 100644
        ConfigError (Config, "default entry '%a' not found", Default->String);
      }
    } else if ((Default != NULL) && (Default->Type == TomlInteger) && ((UINTN)Default->Integer < Config->EntryCount)) {
-@@ -1590,6 +1648,101 @@ TryVolume (
+@@ -1590,6 +1648,126 @@ TryVolume (
    return TRUE;
  }
  
@@ -253,11 +256,21 @@ index e9e35e2..b3c3c04 100644
 +//   and boots that entry when the countdown ends. Otherwise the countdown
 +//   boots [boot] default, which the updater rewrites (stage, rollback,
 +//   promote), so the picker follows it.
++// - timeout=<seconds> (-1 waits for a key, 0..60) applies under the same
++//   rule as default= and replaces [boot] timeout for the picker.
++// [boot] timeout = 0 makes the first UniXNU boot its default at once: the
++// picker when it is the default, otherwise an entry that is not the picker,
++// so the picker then only runs because someone chose it. In neither case
++// does that 0 apply to the picker: without a timeout= that applies, it
++// counts down PICKER_DEFAULT_TIMEOUT seconds instead.
 +// When [boot] default names the picker and there is no default=, the first
 +// xnu entry that is not the Boot Guard fallback is used. An exit entry
 +// ("Boot Menu") is added when there is none, to get back to the menu that
 +// started it.
 +//
++#define PICKER_NO_TIMEOUT       (-1000)
++#define PICKER_DEFAULT_TIMEOUT  5
++
 +STATIC
 +VOID
 +PickerOptions (
@@ -267,6 +280,7 @@ index e9e35e2..b3c3c04 100644
 +{
 +  CHAR8         Id[64];
 +  UINT32        Rotate;
++  pk_i32        Timeout;
 +  UINTN         Index;
 +  UNIXNU_ENTRY  *Entry;
 +
@@ -277,13 +291,26 @@ index e9e35e2..b3c3c04 100644
 +  Config->AndroidRequest = FALSE;
 +  Config->AndroidIndex   = MAX_UINTN;
 +
-+  Rotate = 0;
-+  Id[0]  = '\0';
++  Rotate  = 0;
++  Timeout = PICKER_NO_TIMEOUT;
++  Id[0]   = '\0';
 +  if ((Self != NULL) && (Self->LoadOptions != NULL)) {
-+    pkm_parse_options ((CONST pk_u16 *)Self->LoadOptions, Self->LoadOptionsSize / sizeof (CHAR16), Id, sizeof (Id), &Rotate);
++    pkm_parse_options ((CONST pk_u16 *)Self->LoadOptions, Self->LoadOptionsSize / sizeof (CHAR16), Id, sizeof (Id), &Rotate, &Timeout);
 +  }
 +
 +  Config->PickerRotate = Rotate;
++  if ((Timeout != PICKER_NO_TIMEOUT) && !Config->DefaultIsSelf) {
++    UniXNULog ("picker: timeout=%d ignored: [boot] default is not the picker", (INT32)Timeout);
++    Timeout = PICKER_NO_TIMEOUT;
++  }
++
++  if (Timeout != PICKER_NO_TIMEOUT) {
++    Config->Timeout = (INTN)Timeout;
++  } else if (Config->Timeout == 0) {
++    Config->Timeout = PICKER_DEFAULT_TIMEOUT;
++    UniXNULog ("picker: [boot] timeout 0 is not the picker's; counting down %d s", (INT32)PICKER_DEFAULT_TIMEOUT);
++  }
++
 +  if ((Id[0] != '\0') && !Config->DefaultIsSelf) {
 +    UniXNULog ("picker: default=%a ignored: [boot] default is not the picker", Id);
 +  } else if (Id[0] != '\0') {
@@ -331,9 +358,10 @@ index e9e35e2..b3c3c04 100644
 +  }
 +
 +  UniXNULog (
-+    "picker: default %u '%a', rotate %u, %u entries",
++    "picker: default %u '%a', timeout %d, rotate %u, %u entries",
 +    (UINT32)Config->DefaultIndex,
 +    (Config->Entries[Config->DefaultIndex].Id != NULL) ? Config->Entries[Config->DefaultIndex].Id : "?",
++    (INT32)Config->Timeout,
 +    Rotate,
 +    (UINT32)Config->EntryCount
 +    );
@@ -342,7 +370,7 @@ index e9e35e2..b3c3c04 100644
  VOID
  UniXNUConfigLoad (
    IN  EFI_HANDLE  ImageHandle,
-@@ -1608,6 +1761,11 @@ UniXNUConfigLoad (
+@@ -1608,6 +1786,11 @@ UniXNUConfigLoad (
  
    ZeroMem (Config, sizeof (*Config));
    Loaded = FALSE;
@@ -354,7 +382,7 @@ index e9e35e2..b3c3c04 100644
  
    //
    // An active in-memory fastboot boot ramdisk ALWAYS wins over persistent disk
-@@ -1647,6 +1805,7 @@ UniXNUConfigLoad (
+@@ -1647,6 +1830,7 @@ UniXNUConfigLoad (
      CopyMem (Saved, Config->Error, sizeof (Saved));
      ZeroMem (Config, sizeof (*Config));
      CopyMem (Config->Error, Saved, sizeof (Saved));
@@ -362,7 +390,7 @@ index e9e35e2..b3c3c04 100644
  
      Status = TomlParse (mBuiltinConfig, sizeof (mBuiltinConfig) - 1, &Root, Error, sizeof (Error));
      ASSERT_EFI_ERROR (Status);
-@@ -1705,4 +1864,8 @@ UniXNUConfigLoad (
+@@ -1705,4 +1889,8 @@ UniXNUConfigLoad (
        }
      }
    }
@@ -3936,10 +3964,10 @@ index 0000000..5fab8b0
 +#endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/PickerModel.h b/package/UniXNUPkg/Library/UniXNULib/PickerModel.h
 new file mode 100644
-index 0000000..648e449
+index 0000000..84809c2
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/PickerModel.h
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,562 @@
 +/** @file
 +  Boot picker model: which configured entries become disk tiles and which
 +  become buttons, their names, the picker's load options, and the test for an
@@ -4363,9 +4391,10 @@ index 0000000..648e449
 +
 +/**
 +  Load options of the picker: words separated by spaces, of which
-+  "default=<entry id>" and "rotate=<0|90|180|270>" are understood and the
-+  rest are ignored. The id is copied into default_id (empty when absent);
-+  rotate is left alone when absent or invalid. len counts UTF-16 units.
++  "default=<entry id>", "rotate=<0|90|180|270>" and "timeout=<-1|0..60>"
++  are understood and the rest are ignored. The id is copied into default_id
++  (empty when absent); rotate and timeout are left alone when absent or
++  invalid. len counts UTF-16 units.
 +**/
 +static inline void
 +pkm_parse_options (
@@ -4373,7 +4402,8 @@ index 0000000..648e449
 +  pk_u32        len,
 +  char          *default_id,
 +  pk_u32        id_size,
-+  pk_u32        *rotate
++  pk_u32        *rotate,
++  pk_i32        *timeout
 +  )
 +{
 +  pk_u32  i = 0;
@@ -4433,6 +4463,31 @@ index 0000000..648e449
 +
 +      if (ok && ((v == 0) || (v == 90) || (v == 180) || (v == 270))) {
 +        *rotate = v;
++      }
++    } else if ((end - start > 8) && (opt[start] == 't') && (opt[start + 1] == 'i') && (opt[start + 2] == 'm') &&
++               (opt[start + 3] == 'e') && (opt[start + 4] == 'o') && (opt[start + 5] == 'u') && (opt[start + 6] == 't') &&
++               (opt[start + 7] == '='))
++    {
++      pk_u32  v = 0;
++      pk_u32  k;
++      int     ok = 1;
++
++      if ((end - start == 10) && (opt[start + 8] == '-') && (opt[start + 9] == '1')) {
++        *timeout = -1;
++        continue;
++      }
++
++      for (k = start + 8; k < end; k++) {
++        if ((opt[k] < '0') || (opt[k] > '9') || (v > 60)) {
++          ok = 0;
++          break;
++        }
++
++        v = v * 10 + (opt[k] - '0');
++      }
++
++      if (ok && (v <= 60)) {
++        *timeout = (pk_i32)v;
 +      }
 +    }
 +  }
