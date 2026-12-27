@@ -632,6 +632,8 @@ struct WifiCtrlState {
     uint64_t          awdlVisitEndMs = 0u;       // a visit without an end report is given up after this
     uint32_t          awdlVisits = 0u, awdlVisitFails = 0u, awdlVisitLost = 0u, awdlVisitOnChanEvts = 0u, awdlVisitBlindTx = 0u;
     uint64_t          awdlLastSearchMs = 0u;     // the last visit that looked for the master, see kAwdlSearchMs
+    uint32_t          awdlParkBwMhz = 0u;        // width of vdev 1 while parked
+    uint32_t          awdlParkQuotaMark = 0u;    // awdlQuotaEvts when vdev 1 was last parked
     uint32_t          awdlVisitSearches = 0u;
     uint8_t           awdlChanSeqIdx = 0u;
     uint8_t           awdlSvcTlvs[1536] = {}; // SHENG_AWDL_MIF_SVC_TLVS_MAX
@@ -5197,18 +5199,24 @@ void wifiAwdlTellCabq() {
     sm8845_usbcon_printf("[awdl] vdev 1 DISABLE_CABQ=%u sent\r\n", want);
 }
 
-// Center frequency for vdev 1, or 0 for 20 MHz. The firmware has stopped with "PCSS watchdog timeout PHY0 IU" with en0 on 5785 MHz
-// and an 80 MHz awdl0 on 5745 MHz, so AWDL uses 20 MHz when the two are on different channels of one 80 MHz block.
 // The frequency vdev 1 runs on: the station's while parked (see AwdlPark), the AWDL channel otherwise.
 uint32_t wifiAwdlTargetMhz() {
     if (gWifi.awdlPark.parked && gWifi.connFreqMhz != 0u) return gWifi.connFreqMhz;
     return gWifi.awdlFreqMhz ? gWifi.awdlFreqMhz : 5745u;
 }
 
+// Center frequency for vdev 1, or 0 for 20 MHz. The firmware has stopped with "PCSS watchdog timeout PHY0 IU" with en0 on 5785 MHz
+// and an 80 MHz awdl0 on 5745 MHz, so AWDL uses 20 MHz when the two are on different channels of one 80 MHz block.
 uint32_t wifiAwdlCenterMhz(uint32_t freqMhz) {
     const uint32_t center = vht80CenterFreqMhz(freqMhz);
     const uint32_t sta = gWifi.staState >= OPD_STA_AUTH ? gWifi.connFreqMhz : 0u;
     return opd2515_awdl::awdlSharesBlock(freqMhz, center, sta, vht80CenterFreqMhz(sta)) ? 0u : center;
+}
+
+// Center frequency for vdev 1 parked on the station's channel, or 0 for 20 MHz: the width vdev 0 was started with, so that the
+// firmware sees one channel for both. A 160 MHz station gets its primary 80 MHz, as VDEV_RESTART here carries no second center.
+uint32_t wifiAwdlParkCenterMhz() {
+    return gWifi.connBwMhz >= 80u ? vht80CenterFreqMhz(gWifi.connFreqMhz) : 0u;
 }
 
 __attribute__((noinline))
@@ -5460,8 +5468,10 @@ bool wifiAwdlRestartVdev() {
     gWifi.awdlAddba.forgetAll();
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
     wifiAwdlUniRestarted();
-    uint32_t cfreq1 = gWifi.awdlVht80 ? wifiAwdlCenterMhz(freqMhz) : 0u;
-    gWifi.awdlVht80 = cfreq1 != 0u;
+    const bool parked = gWifi.awdlPark.parked && freqMhz == gWifi.connFreqMhz;
+    uint32_t cfreq1 = parked ? wifiAwdlParkCenterMhz() : gWifi.awdlVht80 ? wifiAwdlCenterMhz(freqMhz) : 0u;
+    if (parked) gWifi.awdlParkBwMhz = cfreq1 != 0u ? 80u : 20u;
+    else gWifi.awdlVht80 = cfreq1 != 0u;
     uint32_t pmode = (cfreq1 != 0u) ? kWmiPhyMode11acVht80 : ((freqMhz >= 5000u) ? 4u : 5u);
     gWifi.gotAwdlVdevStartResp = false;
     gWifi.awdlVdevStartStatus = 0xffu;
@@ -5594,7 +5604,9 @@ __attribute__((noinline))
 bool wifiAwdlMoveVdev(uint32_t freqMhz) {
     if (!gWifi.awdlVdevStarted || !gWifi.awdlVdevUp || opd2515_awdl::freqMhzToChan(freqMhz) == 0u) return false;
     wifiAwdlHoldRing(true);
-    const uint32_t cfreq1 = wifiAwdlCenterMhz(freqMhz);
+    // awdlVht80 is the width on the AWDL channel, which peers and rates go by; the parked width does not change it.
+    const bool toSta = freqMhz == gWifi.connFreqMhz && freqMhz != gWifi.awdlFreqMhz;
+    const uint32_t cfreq1 = toSta ? wifiAwdlParkCenterMhz() : wifiAwdlCenterMhz(freqMhz);
     bool vht80 = cfreq1 != 0u;
     bool ok = false;
     for (uint32_t attempt = 0; attempt < 2u; ++attempt) {
@@ -5613,7 +5625,8 @@ bool wifiAwdlMoveVdev(uint32_t freqMhz) {
         vht80 = false; // the second try is at 20 MHz
     }
     if (ok) {
-        gWifi.awdlVht80 = vht80;
+        if (toSta) gWifi.awdlParkBwMhz = vht80 ? 80u : 20u;
+        else gWifi.awdlVht80 = vht80;
         uint8_t ubuf[0x28u];
         buildWmiVdevUpCmd(ubuf, 1u, 0u, opd2515_awdl::kAwdlBssid);
         ok = wmiSendCmd(kWmiCmdVdevUp, ubuf, sizeof(ubuf));
@@ -5634,11 +5647,15 @@ __attribute__((noinline))
 void wifiAwdlParkChoose() {
     const uint8_t awdlCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
     const uint8_t staCh = opd2515_awdl::freqMhzToChan(gWifi.connFreqMhz);
-    uint8_t want[16];
+    uint8_t want[16] = {};
     uint16_t mask = 0u;
+    if (gWifi.lock) {
+        IOLockLock(gWifi.lock);
+        memcpy(want, gWifi.awdlWantSeq, sizeof(want));
+        IOLockUnlock(gWifi.lock);
+    }
     {
         AwdlStateGuard guard;
-        memcpy(want, gWifi.awdlWantSeq, sizeof(want));
         const uint8_t *masterSeq = nullptr;
         if (!gWifi.awdl.isMaster) {
             const opd2515_awdl::AwdlPeerEntry *m = gWifi.awdl.findPeer(gWifi.awdl.topMaster);
@@ -5671,10 +5688,11 @@ void wifiAwdlParkVisit(uint32_t dwellMs, uint64_t nowMs) {
     gWifi.awdlVisits++;
 }
 
-// The tablet's slots are counted in the master's phase. Without it (after a TSF jump, or before any frame of the master was
-// heard) no slot can be aimed at, so one long visit looks for the master: it covers more than half of a sequence, which holds
-// at least one of the master's slots when it has two eight slots apart, as idle macOS sequences do.
-constexpr uint32_t kAwdlSearchMs = 600u, kAwdlSearchEveryMs = 5000u;
+// The tablet's slots are counted in the master's phase. Without it and without the phase of the device the tablet synchronises
+// through (after a TSF jump, or before any of their frames was heard) no slot can be aimed at, so short visits look for them:
+// 160 ms, about 2.5 slots, one sequence (1049 ms) and two slots apart, so that each starts two slots later in the sequence than
+// the one before and eight of them cover all 16 slots. en0 is away for at most 160 ms each time.
+constexpr uint32_t kAwdlSearchMs = 160u, kAwdlSearchEveryMs = 1180u;
 
 // Worker thread, while parked: the visits and the PSF and MIF sent during them.
 __attribute__((noinline))
@@ -5704,7 +5722,16 @@ void wifiAwdlParkTick(uint64_t nowMs) {
         return;
     }
     if (!gWifi.awdl.clock.calibrated) return;
-    if (!gWifi.awdl.isMaster && !gWifi.awdl.hasMasterSyncPhase) {
+    uint16_t slotSeq = 0u;
+    uint32_t leftUs = 0u;
+    bool phase = false;
+    {
+        AwdlStateGuard guard;
+        uint64_t cntvct = 0u;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
+        phase = gWifi.awdl.syncSlotClock(gWifi.awdl.clock.nowTsfUs(cntvct), &slotSeq, &leftUs);
+    }
+    if (!phase) {
         if (gWifi.awdlLastSearchMs == 0u || nowMs >= gWifi.awdlLastSearchMs + kAwdlSearchEveryMs) {
             gWifi.awdlLastSearchMs = nowMs;
             gWifi.awdlVisitSearches++;
@@ -5712,11 +5739,7 @@ void wifiAwdlParkTick(uint64_t nowMs) {
         }
         return;
     }
-    uint64_t cntvct = 0u;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
-    uint16_t awSeq = 0u, txDownTu = 0u;
-    gWifi.awdl.computeSyncFields(gWifi.awdl.clock.nowTsfUs(cntvct), &awSeq, &txDownTu, nullptr, nullptr);
-    const uint32_t dwellMs = v.plan(static_cast<uint16_t>(awSeq >> 2), static_cast<uint32_t>(txDownTu) * opd2515_awdl::kAwdlTuUs);
+    const uint32_t dwellMs = v.plan(slotSeq, leftUs);
     if (dwellMs != 0u) wifiAwdlParkVisit(dwellMs, nowMs);
 }
 
@@ -5734,15 +5757,25 @@ void wifiAwdlParkStep(uint64_t nowMs) {
     }
     in.awdlCh = opd2515_awdl::freqMhzToChan(gWifi.awdlFreqMhz);
     in.staCh = gWifi.staState == OPD_STA_UP ? opd2515_awdl::freqMhzToChan(gWifi.connFreqMhz) : 0u;
+    in.staKey = (static_cast<uint64_t>(gWifi.activeConnGen) << 32) | gWifi.connFreqMhz;
     in.traffic = __atomic_load_n(&gWifi.awdlTrafficActive, __ATOMIC_ACQUIRE) != 0u;
+    in.refused = pk.parked && gWifi.awdlMgmtTxConsecErr >= opd2515_awdl::AwdlRestarts::kErrors;
     in.lastDataMs = gWifi.awdlLastDataMs;
     in.nowMs = nowMs;
+    {
+        AwdlStateGuard guard;
+        in.peerBusy = opd2515_awdl::awdlPeerBusy(gWifi.awdl.peers, opd2515_awdl::kAwdlMaxPeers, in.awdlCh, in.staCh,
+                                                 opd2515_awdl::AwdlPark::kIdleSlots, nowMs, opd2515_awdl::AwdlPark::kPeerMs);
+    }
     const bool want = pk.want(in);
     const bool follow = want && pk.parked && gWifi.awdlVdevMhz != gWifi.connFreqMhz; // the station changed its channel
     if ((want == pk.parked && !follow) || __atomic_load_n(&gWifi.awdlVisitSid, __ATOMIC_ACQUIRE) != 0u) return;
     const uint32_t to = want ? gWifi.connFreqMhz : gWifi.awdlFreqMhz;
     const bool ok = wifiAwdlMoveVdev(to);
     pk.moved(want, ok, wifiNowMs());
+    // Refused frames of one channel say nothing about the other; without this the restart watchdog would act on the old count.
+    gWifi.awdlMgmtTxConsecErr = 0u;
+    if (ok && want) gWifi.awdlParkQuotaMark = gWifi.awdlQuotaEvts;
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
         gWifi.awdlUni.away.forget(); // the firmware's turns, if any, start anew
@@ -5763,18 +5796,23 @@ void wifiAwdlParkStep(uint64_t nowMs) {
 __attribute__((noinline))
 void wifiAwdlDumpPark() {
     static constexpr const char *kPolicy[] = { "off", "auto", "force" };
-    static constexpr const char *kWhy[] = { "-", "off", "station", "no sequence", "slots", "traffic", "frames", "data" };
+    static constexpr const char *kWhy[] = { "-", "off", "station", "no sequence", "slots", "traffic", "frames", "data", "peer",
+                                            "dfs", "refused", "gave up" };
     static_assert(sizeof(kWhy) / sizeof(kWhy[0]) == opd2515_awdl::AwdlPark::kWhyCount, "one name for each reason");
     const auto &pk = gWifi.awdlPark;
     const auto &v = gWifi.awdlVisit;
     const uint8_t *a = gWifi.awdlParkAdvert;
-    sm8845_usbcon_printf("[awdl] park: policy=%s parked=%u vdev1=%u MHz why=%s parks=%u unparks=%u fails=%u "
-                         "ended(slots=%u traffic=%u frames=%u data=%u station=%u)\r\n",
+    using P = opd2515_awdl::AwdlPark;
+    const auto &q = gWifi.awdlQuotaEvt;
+    sm8845_usbcon_printf("[awdl] park: policy=%s parked=%u vdev1=%u MHz/%u why=%s parks=%u unparks=%u fails=%u strikes=%u "
+                         "ended(slots=%u traffic=%u frames=%u data=%u peer=%u refused=%u station=%u) "
+                         "quota since park=%u last type=%u %u:%u%% %u:%u%%\r\n",
                          kPolicy[pk.policy < 3u ? pk.policy : 0u], pk.parked ? 1u : 0u, gWifi.awdlVdevMhz,
-                         kWhy[pk.why < opd2515_awdl::AwdlPark::kWhyCount ? pk.why : 0u], pk.parks, pk.unparks, pk.fails,
-                         pk.ended[opd2515_awdl::AwdlPark::kWhySlots], pk.ended[opd2515_awdl::AwdlPark::kWhyTraffic],
-                         pk.ended[opd2515_awdl::AwdlPark::kWhyAction], pk.ended[opd2515_awdl::AwdlPark::kWhyData],
-                         pk.ended[opd2515_awdl::AwdlPark::kWhyStation]);
+                         pk.parked ? gWifi.awdlParkBwMhz : (gWifi.awdlVht80 ? 80u : 20u),
+                         kWhy[pk.why < P::kWhyCount ? pk.why : 0u], pk.parks, pk.unparks, pk.fails, pk.strikes,
+                         pk.ended[P::kWhySlots], pk.ended[P::kWhyTraffic], pk.ended[P::kWhyAction], pk.ended[P::kWhyData],
+                         pk.ended[P::kWhyPeer], pk.ended[P::kWhyRefused], pk.ended[P::kWhyStation],
+                         gWifi.awdlQuotaEvts - gWifi.awdlParkQuotaMark, q.type, q.mhz[0], q.percent[0], q.mhz[1], q.percent[1]);
     sm8845_usbcon_printf("[awdl] park visits: mask=0x%04x max=%u dwell=%u ms lead=%u us | started=%u failed=%u lost=%u onChan=%u "
                          "blindTx=%u searches=%u | announce %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\r\n",
                          v.mask, gWifi.awdlParkMaxVisits, v.dwellMs, v.leadUs, gWifi.awdlVisits, gWifi.awdlVisitFails,
@@ -6315,7 +6353,8 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     // cleanly bounce VDEV_DOWN->STOP->START->UP in-place while preserving peers & service TLVs! See AwdlRestarts for how many.
     const uint64_t tclArrivedMs = __atomic_load_n(&gWifi.awdlTclArrivedMs, __ATOMIC_RELAXED);
     const uint64_t arrivedMs = gWifi.awdlUni.arrivedMs > tclArrivedMs ? gWifi.awdlUni.arrivedMs : tclArrivedMs;
-    if (gWifi.awdlRestarts.due(gWifi.awdlMgmtTxConsecErr, gWifi.awdlMgmtTxCompOk, gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs, arrivedMs,
+    // While parked the refused frames are those of the visits; wifiAwdlParkStep() brings vdev 1 back for them instead.
+    if (!gWifi.awdlPark.parked && gWifi.awdlRestarts.due(gWifi.awdlMgmtTxConsecErr, gWifi.awdlMgmtTxCompOk, gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs, arrivedMs,
                               gWifi.awdlUni.tune.busyMs)) {
         uint32_t prevErrs = gWifi.awdlMgmtTxConsecErr;
         bool ok = wifiAwdlRecoverVdev();
@@ -8188,9 +8227,9 @@ static bool wifiAwdlParkCmd(const char *a) {
     };
     auto &pk = gWifi.awdlPark;
     if (*p == 0) {
-    } else if (strcmp(p, "auto") == 0 || strcmp(p, "on") == 0) pk.policy = opd2515_awdl::AwdlPark::kPolicyAuto;
-    else if (strcmp(p, "off") == 0) pk.policy = opd2515_awdl::AwdlPark::kPolicyOff;
-    else if (strcmp(p, "force") == 0) pk.policy = opd2515_awdl::AwdlPark::kPolicyForce;
+    } else if (strcmp(p, "auto") == 0 || strcmp(p, "on") == 0) pk.setPolicy(opd2515_awdl::AwdlPark::kPolicyAuto);
+    else if (strcmp(p, "off") == 0) pk.setPolicy(opd2515_awdl::AwdlPark::kPolicyOff);
+    else if (strcmp(p, "force") == 0) pk.setPolicy(opd2515_awdl::AwdlPark::kPolicyForce);
     else if (value("visits ", 1u, 4u)) { gWifi.awdlParkMaxVisits = v; gWifi.awdlParkMaskMs = 0u; }
     else if (value("dwell ", 20u, 64u)) gWifi.awdlVisit.dwellMs = v;
     else if (value("lead ", 0u, 10000u)) gWifi.awdlVisit.leadUs = v;

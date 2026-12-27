@@ -3911,6 +3911,10 @@ void test_park_channels() {
 
 void test_park_decision() {
     AwdlPark pk;
+    // Off until turned on from the console.
+    assert(pk.policy == AwdlPark::kPolicyOff);
+    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 500u)) && pk.why == AwdlPark::kWhyOff);
+    pk.setPolicy(AwdlPark::kPolicyAuto);
     // Idle: parks only once nothing has stood in the way for kCalmMs.
     assert(!pk.want(park_in(kSeqTabletIdle, 40u, 1000u)) && pk.why == AwdlPark::kWhyNone);
     assert(!pk.want(park_in(kSeqTabletIdle, 40u, 3999u)));
@@ -3939,6 +3943,9 @@ void test_park_decision() {
     assert(!pk.want(in) && pk.why == AwdlPark::kWhyData);
     in.lastDataMs = 18000u;
     assert(!pk.want(in) && pk.why == AwdlPark::kWhyNone); // kDataMs ago: calm starts now
+    in.peerBusy = true;
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyPeer);
+    in.peerBusy = false;
     in.haveWant = false;
     assert(!pk.want(in) && pk.why == AwdlPark::kWhySeq);
 
@@ -3961,6 +3968,126 @@ void test_park_decision() {
     assert(!pk.want(park_in(kSeqTabletIdle, 40u, 50999u)));
     assert(!pk.want(park_in(kSeqTabletIdle, 40u, 52999u)));
     assert(pk.want(park_in(kSeqTabletIdle, 40u, 53000u)));
+}
+
+// Failures on one station back off 1, 2 and 4 s; after kStrikes parking stops until the station or association changes.
+void test_park_strikes() {
+    AwdlPark pk;
+    pk.setPolicy(AwdlPark::kPolicyAuto);
+    AwdlPark::In in = park_in(kSeqTabletIdle, 40u, 1000u);
+    in.staKey = 7u;
+    assert(!pk.want(in));
+    in.nowMs = 4000u;
+    assert(pk.want(in));
+    pk.moved(true, false, 4000u);                     // strike 1: retry at 5000
+    assert(pk.strikes == 1u && pk.fails == 1u && pk.retryMs == 5000u);
+    in.nowMs = 4500u;
+    assert(!pk.want(in));                             // calm starts again
+    in.nowMs = 7500u;
+    assert(pk.want(in));
+    pk.moved(true, false, 7500u);                     // strike 2: retry at 9500
+    assert(pk.strikes == 2u && pk.retryMs == 9500u);
+    in.nowMs = 7600u;
+    assert(!pk.want(in));
+    in.nowMs = 10599u;
+    assert(!pk.want(in));
+    in.nowMs = 10600u;
+    assert(pk.want(in));                              // calm since 7600 for 3 s, past 9500
+    pk.reset();
+    in.nowMs = 20000u;
+    assert(!pk.want(in));
+    in.nowMs = 23000u;
+    assert(pk.want(in));
+    pk.moved(true, true, 23000u);
+    assert(pk.parked);
+    // Parked, the firmware refuses the frames of the visits: back, and that is strike 3.
+    in.refused = true;
+    in.nowMs = 24000u;
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyRefused);
+    pk.moved(false, true, 24000u);
+    assert(!pk.parked && pk.strikes == 3u && pk.ended[AwdlPark::kWhyRefused] == 1u);
+    in.refused = false;
+    in.nowMs = 60000u;
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyGaveUp);
+    pk.setPolicy(AwdlPark::kPolicyForce);             // the console forgets the failures; force still needs a station
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyNone);
+    pk.setPolicy(AwdlPark::kPolicyAuto);
+    for (int i = 0; i < 3; ++i) pk.moved(true, false, 60000u);
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyGaveUp);
+    // Another association (or channel) is tried again.
+    in.staKey = 8u;
+    in.nowMs = 61000u;
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyNone && pk.strikes == 0u);
+    in.nowMs = 64000u;
+    assert(pk.want(in));
+}
+
+// DFS channels are left alone by `auto`.
+void test_park_dfs() {
+    assert(!awdlDfsChan(36u) && !awdlDfsChan(48u) && awdlDfsChan(52u) && awdlDfsChan(64u) && awdlDfsChan(100u));
+    assert(awdlDfsChan(144u) && !awdlDfsChan(149u) && !awdlDfsChan(165u) && !awdlDfsChan(6u));
+    AwdlPark pk;
+    pk.setPolicy(AwdlPark::kPolicyAuto);
+    uint8_t seq[16];
+    std::memcpy(seq, kSeqTabletIdle, 16u);
+    for (uint8_t &c : seq) c = c == 44u ? 100u : c;
+    assert(!pk.want(park_in(seq, 100u, 1000u)) && pk.why == AwdlPark::kWhyDfs);
+    pk.setPolicy(AwdlPark::kPolicyForce);
+    assert(!pk.want(park_in(seq, 100u, 1000u)) && pk.why == AwdlPark::kWhyNone);
+}
+
+// A device heard lately that is on the AWDL channel in more than three slots keeps vdev 1 there.
+void test_park_peer_busy() {
+    AwdlPeerEntry peers[3] = {};
+    for (AwdlPeerEntry &p : peers) {
+        p.inUse = true;
+        p.hasChanSeq = true;
+        p.lastSeenMs = 10000u;
+    }
+    std::memcpy(peers[0].chanSeq, kSeqPhoneIdle, 16u);
+    std::memcpy(peers[1].chanSeq, kSeqMacIdle, 16u);
+    std::memcpy(peers[2].chanSeq, kSeqMacFind, 16u);
+    assert(!awdlPeerBusy(peers, 2u, 149u, 40u, AwdlPark::kIdleSlots, 11000u, AwdlPark::kPeerMs));
+    assert(awdlPeerBusy(peers, 3u, 149u, 40u, AwdlPark::kIdleSlots, 11000u, AwdlPark::kPeerMs));
+    assert(!awdlPeerBusy(peers, 3u, 149u, 40u, AwdlPark::kIdleSlots, 15000u, AwdlPark::kPeerMs)); // not heard for kPeerMs
+    std::memcpy(peers[2].chanSeq, kSeqMacSend, 16u);
+    assert(awdlPeerBusy(peers, 3u, 149u, 40u, AwdlPark::kIdleSlots, 11000u, AwdlPark::kPeerMs));
+    peers[2].hasChanSeq = false;
+    assert(!awdlPeerBusy(peers, 3u, 149u, 40u, AwdlPark::kIdleSlots, 11000u, AwdlPark::kPeerMs));
+}
+
+// Slot counter and time left in it, from the master's phase or from the device the tablet synchronises through. A slot is
+// 4 AWs of 16 TU (64 TU); an extended window starts at an AW number that is a multiple of 4.
+void test_sync_slot_clock() {
+    const uint64_t anchor = 5000000u;      // local TSF at the start of the slot with AWs 400..403
+    const uint64_t now = anchor + 70u * kAwdlTuUs + 100u; // 6 TU and 100 us into the next slot
+    uint16_t seq = 0u;
+    uint32_t left = 0u;
+
+    AwdlEngineState a = {};
+    a.isMaster = false;
+    assert(!a.syncSlotClock(now, &seq, &left));
+    a.hasMasterSyncPhase = true;
+    a.masterAwAnchorLocalUs = anchor;
+    a.masterAwAnchorSeq = 399u;            // nextAwSeq of the slot's first AW (400) less one, as onRxActionBody() keeps it
+    a.masterAwPeriodTu = 16u;
+    a.masterPresenceMode = 4u;
+    assert(a.syncSlotClock(now, &seq, &left));
+    assert(seq == 101u && left == 58u * kAwdlTuUs); // whole TUs on this path
+
+    AwdlEngineState b = {};
+    b.isMaster = false;
+    const uint8_t sync[6] = { 0x02, 0, 0, 0, 0, 9 };
+    std::memcpy(b.syncAddr, sync, 6u);
+    b.peers[3].inUse = true;
+    std::memcpy(b.peers[3].mac, sync, 6u);
+    assert(!b.syncSlotClock(now, &seq, &left)); // no phase of it yet
+    b.peers[3].hasPhase = true;
+    b.peers[3].awAnchorLocalUs = anchor;
+    b.peers[3].awAnchorSeq = 400u;         // as updatePeerPhase() rounds it
+    b.peers[3].awPeriodTu = 16u;
+    assert(b.syncSlotClock(now, &seq, &left));
+    assert(seq == 101u && left == 58u * kAwdlTuUs - 100u);
 }
 
 void test_park_visits() {
@@ -4095,6 +4222,10 @@ int main() {
     test_addba_resend();
     test_park_channels();
     test_park_decision();
+    test_park_strikes();
+    test_park_dfs();
+    test_park_peer_busy();
+    test_sync_slot_clock();
     test_park_visits();
     test_park_visit_times();
     test_iface_down();

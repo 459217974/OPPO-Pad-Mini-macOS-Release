@@ -1192,6 +1192,29 @@ struct AwdlEngineState {
         return true;
     }
 
+    // The slot counter (AWs / 4, not wrapped at 16) at `nowLocalTsfUs` and the µs left in that slot, in the master's phase:
+    // from the master's own frames when the tablet hears it, else from the device it synchronises through, which shares that
+    // phase (a master two hops away is never heard). False when neither is known.
+    bool syncSlotClock(uint64_t nowLocalTsfUs, uint16_t *outSlotSeq, uint32_t *outLeftUs) const {
+        if (isMaster || hasMasterSyncPhase) {
+            uint16_t awSeq = 0u, txDownTu = 0u;
+            computeSyncFields(nowLocalTsfUs, &awSeq, &txDownTu, nullptr, nullptr);
+            *outSlotSeq = static_cast<uint16_t>(awSeq >> 2);
+            *outLeftUs  = static_cast<uint32_t>(txDownTu) * kAwdlTuUs;
+            return true;
+        }
+        const AwdlPeerEntry *p = findPeer(syncAddr);
+        if (!p || !p->hasPhase || p->awPeriodTu == 0u) return false;
+        const int64_t awUs = static_cast<int64_t>(p->awPeriodTu) * kAwdlTuUs;
+        const int64_t d    = static_cast<int64_t>(nowLocalTsfUs - p->awAnchorLocalUs);
+        int64_t steps = d / awUs, rem = d % awUs;
+        if (rem < 0) { rem += awUs; steps -= 1; }
+        const uint16_t aw = static_cast<uint16_t>(p->awAnchorSeq + steps);
+        *outSlotSeq = static_cast<uint16_t>(aw >> 2);
+        *outLeftUs  = static_cast<uint32_t>((kAwdlAwsPerSlot - (aw & 3u)) * static_cast<uint64_t>(awUs) - static_cast<uint64_t>(rem));
+        return true;
+    }
+
     // Channel-sequence slot of `mac` at `nowLocalTsfUs`, or -1 when the device or its phase is not known.
     int slotOf(const uint8_t mac[6], uint64_t nowLocalTsfUs) const {
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
@@ -3761,51 +3784,90 @@ inline uint8_t awdlStartChan(const uint8_t seq[16], uint8_t staCh) {
     return seq[0];
 }
 
+// DFS channels (52 to 64, 100 to 144). vdev 1 is not parked on them by itself: starting it there can ask the firmware for radar
+// detection, which nobody has looked at.
+inline constexpr bool awdlDfsChan(uint8_t ch) { return (ch >= 52u && ch <= 64u) || (ch >= 100u && ch <= 144u); }
+
+// Whether a device heard in the last `freshMs` spends more than `idleSlots` slots of its sequence on the AWDL channel, as Macs
+// and iPhones do while they look for devices or send to one. Such a device may be about to send to the tablet, and frames it
+// sends while the tablet is parked arrive only during a visit, if the firmware passes them on during a scan at all. A device
+// whose own station is on the AWDL channel also counts: its slots cannot be told from those of a search.
+inline bool awdlPeerBusy(const AwdlPeerEntry *peers, uint32_t nPeers, uint8_t awdlCh, uint8_t staCh, uint32_t idleSlots,
+                         uint64_t nowMs, uint32_t freshMs) {
+    for (uint32_t p = 0u; p < nPeers; ++p) {
+        const AwdlPeerEntry &e = peers[p];
+        if (!e.inUse || !e.hasChanSeq || nowMs >= e.lastSeenMs + freshMs) continue;
+        if (awdlAwaySlots(e.chanSeq, awdlCh, staCh) > idleSlots) return true;
+    }
+    return false;
+}
+
 struct AwdlPark {
     static constexpr uint32_t kIdleSlots = 3u;   // the most AWDL slots of an idle sequence: macOS asks for 1 to 3
     static constexpr uint32_t kCalmMs = 3000u;   // parking waits this long after the last reason against it
     static constexpr uint32_t kDataMs = 2000u;   // an AWDL data frame this recently keeps vdev 1 on the AWDL channel
-    static constexpr uint32_t kRetryMs = 1000u;  // after a move that failed
+    static constexpr uint32_t kPeerMs = 5000u;   // a device heard this recently counts for awdlPeerBusy()
+    static constexpr uint32_t kRetryMs = 1000u;  // after the first failure on a station; it doubles with each further one
+    // Failures on one station (channel and association) before parking stops until the station changes: a move the firmware
+    // refused, or visits whose frames it refused. Each move that fails blocks the worker for up to a second and restarts vdev 1.
+    static constexpr uint32_t kStrikes = 3u;
     enum Policy : uint8_t { kPolicyOff = 0u, kPolicyAuto = 1u, kPolicyForce = 2u };
     // Why vdev 1 is not parked (kWhyNone: it may be).
-    enum Why : uint8_t { kWhyNone = 0u, kWhyOff, kWhyStation, kWhySeq, kWhySlots, kWhyTraffic, kWhyAction, kWhyData, kWhyCount };
+    enum Why : uint8_t {
+        kWhyNone = 0u, kWhyOff, kWhyStation, kWhySeq, kWhySlots, kWhyTraffic, kWhyAction, kWhyData, kWhyPeer, kWhyDfs,
+        kWhyRefused, kWhyGaveUp, kWhyCount
+    };
     struct In {
         uint8_t  want[16] = {};   // wifip2pd's sequence, channel numbers, 0 for none
         bool     haveWant = false;
         uint8_t  awdlCh = 0u;     // the AWDL channel of the interface
         uint8_t  staCh = 0u;      // the station's channel, 0 without one
+        uint64_t staKey = 0u;     // changes with the station's channel and with each association
         bool     traffic = false; // wifip2pd registered peer traffic that needs AWDL
         bool     action = false;  // frames of wifip2pd wait to go out
+        bool     peerBusy = false;// awdlPeerBusy()
+        bool     refused = false; // parked, and the firmware refused the management frames of the visits (AwdlRestarts::kErrors)
         uint64_t lastDataMs = 0u; // last AWDL data frame in or out, 0 for none
         uint64_t nowMs = 0u;
     };
 
-    uint8_t  policy = kPolicyAuto;
+    // Off until the parked visits are known to keep the tablet visible: `s6 wifi awdl park auto` turns it on.
+    uint8_t  policy = kPolicyOff;
     bool     parked = false;
     uint8_t  why = kWhyNone;
     bool     calm = false;
     uint64_t calmSinceMs = 0u;
     uint64_t retryMs = 0u;
+    uint64_t strikeKey = 0u;
+    uint32_t strikes = 0u;     // failures on the station of strikeKey
     uint32_t parks = 0u, unparks = 0u, fails = 0u;
     uint32_t ended[kWhyCount] = {}; // parks ended, by reason
 
-    // kPolicyForce parks whenever there is a station on another channel; for measurements.
+    // kPolicyForce parks whenever there is a station on another channel, DFS included; for measurements.
     uint8_t blocker(const In &in) const {
         if (policy == kPolicyOff) return kWhyOff;
         // One channel has nothing to share. Inside one 80 MHz block (149 and 157) the slots of the two cannot be told apart.
         if (in.awdlCh == 0u || in.staCh == 0u || awdlOnStaChan(in.awdlCh, in.staCh)) return kWhyStation;
+        if (in.refused) return kWhyRefused;
+        if (strikes >= kStrikes && in.staKey == strikeKey) return kWhyGaveUp;
         if (policy == kPolicyForce) return kWhyNone;
+        if (awdlDfsChan(in.staCh)) return kWhyDfs;
         if (!in.haveWant) return kWhySeq;
         if (awdlAwaySlots(in.want, in.awdlCh, in.staCh) > kIdleSlots) return kWhySlots;
         if (in.traffic) return kWhyTraffic;
         if (in.action) return kWhyAction;
         if (in.lastDataMs != 0u && in.nowMs < in.lastDataMs + kDataMs) return kWhyData;
+        if (in.peerBusy) return kWhyPeer;
         return kWhyNone;
     }
 
     // Whether vdev 1 should be parked now. Leaving is at once; parking waits until no reason against it has been seen for
-    // kCalmMs, and kRetryMs after a move that failed.
+    // kCalmMs, and until retryMs after a failure.
     bool want(const In &in) {
+        if (in.staKey != strikeKey) {
+            strikeKey = in.staKey;
+            strikes = 0u;
+        }
         why = blocker(in);
         if (why != kWhyNone) {
             calm = false;
@@ -3823,8 +3885,7 @@ struct AwdlPark {
     void moved(bool toParked, bool ok, uint64_t nowMs) {
         if (!ok) {
             fails++;
-            retryMs = nowMs + kRetryMs;
-            calm = false;
+            strike(nowMs);
             parked = false; // a failed move leaves vdev 1 to the recovery, which starts it on the AWDL channel
             return;
         }
@@ -3832,6 +3893,7 @@ struct AwdlPark {
         else {
             unparks++;
             ended[why < kWhyCount ? why : 0u]++;
+            if (why == kWhyRefused) strike(nowMs);
         }
         parked = toParked;
     }
@@ -3839,6 +3901,21 @@ struct AwdlPark {
     // vdev 1 was started again on the AWDL channel by other code (a start, a new address, a stop).
     void reset() {
         parked = false;
+        calm = false;
+    }
+
+    // A new policy from the console; it also forgets the failures.
+    void setPolicy(uint8_t p) {
+        policy = p;
+        strikes = 0u;
+        retryMs = 0u;
+    }
+
+private:
+    void strike(uint64_t nowMs) {
+        strikes++;
+        const uint32_t shift = strikes <= kStrikes ? strikes - 1u : kStrikes - 1u;
+        retryMs = nowMs + (static_cast<uint64_t>(kRetryMs) << shift);
         calm = false;
     }
 };
