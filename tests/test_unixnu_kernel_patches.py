@@ -2224,6 +2224,138 @@ int main(void) {
 }
 """.replace("@COND@", condition))
 
+    def test_iopl_empty_fast_path_takes_the_size_asked_for(self) -> None:
+        """prepare() of a pageable IOBufferMemoryDescriptor wires the size it asked for, which ends inside the last 16 KiB
+        of its object (0075). The fast path for an empty object takes that size and fills only [0, size); the path for a
+        fully resident object still needs the whole object; other requests keep the per-page path."""
+        hunk = next(a for b, a in _patch_hunks("0075-opd2515-vm-named-entry-object-whole-16k.patch")
+                    if "fast_path_full_req = TRUE;" in b)
+        def condition(text: str, start: str, end: str) -> str:
+            body = text[text.index(start) + len(start):]
+            return " ".join(body[:body.index(end)].split())
+        self.assertTrue(hunk.startswith("\t    object->purgable != VM_PURGABLE_VOLATILE &&\n"), hunk)
+        outer = "!(cntrl_flags & (UPL_NEED_32BIT_ADDR | UPL_BLOCK_ACCESS)) && " + condition(hunk, "", ") {\n")
+        full = condition(hunk, "\t\tif (", ") {\n")
+        empty = condition(hunk, "\t\t} else if (", ") {\n")
+        self.assertIn("size <= object->vo_size", outer)
+        self.assertIn("size == object->vo_size", full)
+        self._run_c(r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#define PAGE_MAX_SIZE 0x4000ull
+#define VM_PURGABLE_VOLATILE 1
+#define VM_PURGABLE_EMPTY 2
+#define UPL_NEED_32BIT_ADDR 1
+#define UPL_BLOCK_ACCESS 2
+struct vm_object { int purgable; void *vo_copy, *shadow, *pager; uint64_t vo_size; unsigned resident_page_count; };
+enum { SLOW, FULL_PATH, EMPTY_PATH };
+static int path(const struct vm_object *object, uint64_t offset, uint32_t size, unsigned cntrl_flags) {
+    const unsigned size_in_pages = size >> 12;
+    if (@OUTER@) {
+        if (@FULL@) return FULL_PATH;
+        if (@EMPTY@) return EMPTY_PATH;
+    }
+    return SLOW;
+}
+int main(void) {
+    struct vm_object surface = {0, 0, 0, 0, 0xc8000, 0};            /* 0xc6000 asked for, 0xc8000 made */
+    assert(path(&surface, 0, 0xc6000, 0) == EMPTY_PATH);
+    assert(path(&surface, 0, 0xc8000, 0) == EMPTY_PATH);
+    assert(path(&surface, 0, 0xc4000, 0) == SLOW);                   /* not the whole buffer */
+    assert(path(&surface, 0x1000, 0xc6000, 0) == SLOW);
+    assert(path(&surface, 0, 0xc6000, UPL_BLOCK_ACCESS) == SLOW);
+    surface.resident_page_count = 0xc6000 >> 12;
+    assert(path(&surface, 0, 0xc6000, 0) == SLOW);                   /* resident, not the whole object */
+    surface.resident_page_count = 0xc8000 >> 12;
+    assert(path(&surface, 0, 0xc8000, 0) == FULL_PATH);
+    struct vm_object kernel4k = {0, 0, 0, 0, 0xc6000, 0};           /* objects sized in 4 KiB keep their paths */
+    assert(path(&kernel4k, 0, 0xc6000, 0) == EMPTY_PATH);
+    kernel4k.resident_page_count = 0xc6000 >> 12;
+    assert(path(&kernel4k, 0, 0xc6000, 0) == FULL_PATH);
+    struct vm_object paged = {0, 0, 0, (void *)1, 0xc8000, 0};
+    assert(path(&paged, 0, 0xc6000, 0) == SLOW);
+    struct vm_object big = {0, 0, 0, 0, 0xc6000, 0};
+    assert(path(&big, 0, 0xc8000, 0) == SLOW);                      /* never past the object */
+    return 0;
+}
+""".replace("@OUTER@", outer).replace("@FULL@", full).replace("@EMPTY@", empty))
+
+    def test_device_block_map_ends_with_pager_range(self) -> None:
+        """A physical IOMemoryDescriptor is mapped through a device pager sized in 4 KiB pages; its entry in a 16 KiB
+        map reaches up to the end of the map page. A fault on a physically contiguous range maps a block, which ends with
+        the pager's range and never takes in the physical pages after it. The faulting page is always in the block."""
+        name = "0077-opd2515-vm-device-block-map-ends-with-pager.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M),
+                         ["osfmk/vm/device_vm.c", "osfmk/vm/vm_fault.c", "osfmk/vm/vm_protos_internal.h"])
+        hunks = _patch_hunks(name)
+        helper = next(a for _, a in hunks if "device_pager_bytes_from(memory_object_t mem_obj" in a)
+        helper = helper[helper.index("memory_object_size_t\ndevice_pager_bytes_from("):]
+        self.assertIn("mem_obj->mo_pager_ops != &device_pager_ops", helper)
+        fault = next(a for b, a in hunks if "hdelta = entry->vme_end - laddr;" in b)
+        clip = fault[fault.index("\t\tif (object->pager_created) {\n"):]
+        clip = clip[:clip.index("\n\t\t}\n") + 4]
+        self.assertLess(fault.index("hdelta = entry->vme_end - laddr;"), fault.index(clip))
+        self.assertIn("object->paging_offset + VME_OFFSET(entry) + (laddr - entry->vme_start)", clip)
+        self.assertIn("\t\t\t\tkr = KERN_MEMORY_ERROR;\n\t\t\t\tgoto cleanup;\n", clip)
+        self.assertIn("extern memory_object_size_t device_pager_bytes_from(memory_object_t mem_obj, "
+                      "memory_object_offset_t offset);", "".join(a for _, a in hunks))
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+typedef uint64_t memory_object_size_t, memory_object_offset_t, vm_map_offset_t;
+struct memory_object_pager_ops { int unused; };
+static const struct memory_object_pager_ops device_pager_ops = {0}, vnode_pager_ops = {0};
+struct memory_object { const struct memory_object_pager_ops *mo_pager_ops; };
+typedef struct memory_object *memory_object_t;
+typedef struct device_pager { struct memory_object dev_pgr_hdr; uint64_t size; } *device_pager_t;
+#define MEMORY_OBJECT_NULL ((memory_object_t)0)
+@HELPER@
+struct vm_object { int pager_created; memory_object_t pager; uint64_t paging_offset; };
+struct vm_map_entry { vm_map_offset_t vme_start, vme_end, offset; };
+#define VME_OFFSET(e) ((e)->offset)
+#define KERN_SUCCESS 0
+#define KERN_MEMORY_ERROR 10
+/* the bounds of the block vm_fault_internal maps for a fault at laddr */
+static int block(const struct vm_object *object, const struct vm_map_entry *entry, vm_map_offset_t laddr,
+    vm_map_offset_t *lo, vm_map_offset_t *hi) {
+    int kr = KERN_SUCCESS;
+    vm_map_offset_t hdelta, ldelta;
+    hdelta = ldelta = (vm_map_offset_t)0xFFFFFFFFFFFFF000ULL;
+    if (ldelta > (laddr - entry->vme_start)) ldelta = laddr - entry->vme_start;
+    if (hdelta > (entry->vme_end - laddr)) hdelta = entry->vme_end - laddr;
+@CLIP@
+    *lo = laddr - ldelta; *hi = laddr + hdelta;
+    return kr;
+cleanup:
+    return kr;
+}
+int main(void) {
+    /* the framebuffer: 0x1026000 bytes, its entry in a 16 KiB map 0x1028000 */
+    struct device_pager fb = {{&device_pager_ops}, 0x1026000};
+    struct vm_object object = {1, &fb.dev_pgr_hdr, 0};
+    const struct vm_map_entry entry = {0x100000000ull, 0x100000000ull + 0x1028000, 0};
+    for (vm_map_offset_t off = 0; off < 0x1026000; off += 0x1000) {
+        vm_map_offset_t lo, hi;
+        assert(block(&object, &entry, entry.vme_start + off, &lo, &hi) == KERN_SUCCESS);
+        assert(lo == entry.vme_start && hi == entry.vme_start + 0x1026000);   /* the range, nothing after it */
+    }
+    vm_map_offset_t lo, hi;
+    assert(block(&object, &entry, entry.vme_start + 0x1026000, &lo, &hi) == KERN_MEMORY_ERROR);
+    /* a mapping of part of the range at an offset, in a 4 KiB map: the entry ends first */
+    const struct vm_map_entry part = {0x200000000ull, 0x200000000ull + 0x3000, 0x5000};
+    assert(block(&object, &part, part.vme_start + 0x1000, &lo, &hi) == KERN_SUCCESS);
+    assert(lo == part.vme_start && hi == part.vme_end);
+    /* a pager that is not a device pager, and a superpage object without one: the entry bounds the block */
+    struct device_pager other = {{&vnode_pager_ops}, 0x1000};
+    struct vm_object vnode = {1, &other.dev_pgr_hdr, 0}, superpage = {0, MEMORY_OBJECT_NULL, 0};
+    assert(block(&vnode, &entry, entry.vme_start, &lo, &hi) == KERN_SUCCESS && hi == entry.vme_end);
+    assert(block(&superpage, &entry, entry.vme_start, &lo, &hi) == KERN_SUCCESS && hi == entry.vme_end);
+    return 0;
+}
+""".replace("@HELPER@", helper).replace("@CLIP@", clip))
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]

@@ -1,0 +1,75 @@
+vm: a block mapping of device memory ends with its device pager's range
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074). IOKit maps physical memory (an
+IODeviceMemory or another physical IOMemoryDescriptor) through a device pager sized in 4 KiB pages, and its entry in a
+16 KiB map reaches past the pager's range up to the end of the map page. For a physically contiguous range a fault
+maps a block of pages from the device memory, bounded by the entry alone, so it also takes in the physical pages after
+the range: a framebuffer of 0x1026000 bytes (1680 x 2520 x 4) mapped into a process would hand it the 8 KiB after it.
+
+The block ends with the pager's range. A touch of the rest of the entry asks the device pager, which refuses an offset
+past its size, so the access fails as one past the end of a file does. Superpage objects have no pager and keep their
+block. Mappings in 4 KiB maps end inside the range and are mapped as before.
+
+diff --git a/osfmk/vm/device_vm.c b/osfmk/vm/device_vm.c
+index b90fd4a..54111c6 100644
+--- a/osfmk/vm/device_vm.c
++++ b/osfmk/vm/device_vm.c
+@@ -546,3 +546,19 @@ is_device_pager_ops(const struct memory_object_pager_ops *pager_ops)
+ 	}
+ 	return FALSE;
+ }
++
++/*
++ * Bytes of a device pager's range from offset to its end: 0 at or past the
++ * end, and no limit for a memory object that is not a device pager.
++ */
++memory_object_size_t
++device_pager_bytes_from(memory_object_t mem_obj, memory_object_offset_t offset)
++{
++	device_pager_t device_object;
++
++	if (mem_obj == MEMORY_OBJECT_NULL || mem_obj->mo_pager_ops != &device_pager_ops) {
++		return (memory_object_size_t)-1;
++	}
++	device_object = (device_pager_t)mem_obj;
++	return offset < device_object->size ? device_object->size - offset : 0;
++}
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 8ed69ac..a10fb94 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -7308,6 +7308,22 @@ handle_copy_delay:
+ 		if (hdelta > (entry->vme_end - laddr)) {
+ 			hdelta = entry->vme_end - laddr;
+ 		}
++		if (object->pager_created) {
++			/*
++			 * A device pager's range ends in a kernel page, and the
++			 * entry of a map with larger pages reaches past it to the
++			 * end of its map page. The block ends with the range.
++			 */
++			memory_object_size_t left = device_pager_bytes_from(object->pager,
++			    object->paging_offset + VME_OFFSET(entry) + (laddr - entry->vme_start));
++			if (left == 0) {
++				kr = KERN_MEMORY_ERROR;
++				goto cleanup;
++			}
++			if (hdelta > left) {
++				hdelta = left;
++			}
++		}
+ 		assert(object != VM_OBJECT_NULL);
+ 		assert(VME_OBJECT(entry) == object);
+ 
+diff --git a/osfmk/vm/vm_protos_internal.h b/osfmk/vm/vm_protos_internal.h
+index eba053c..d29371d 100644
+--- a/osfmk/vm/vm_protos_internal.h
++++ b/osfmk/vm/vm_protos_internal.h
+@@ -209,6 +209,7 @@ struct vm_map_entry;
+ extern struct vm_object *find_vnode_object(struct vm_map_entry *entry);
+ 
+ extern boolean_t is_device_pager_ops(const struct memory_object_pager_ops *pager_ops);
++extern memory_object_size_t device_pager_bytes_from(memory_object_t mem_obj, memory_object_offset_t offset);
+ 
+ extern void log_stack_execution_failure(addr64_t vaddr, vm_prot_t prot);
+ extern void log_unnest_badness(

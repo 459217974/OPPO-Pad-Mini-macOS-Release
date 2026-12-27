@@ -14,6 +14,10 @@ changes require, and the compressor pager, sized from the object, covers them. T
 purgeable IOBufferMemoryDescriptor of Apple's kexts and ours. A 64-bit process asks in whole 16 KiB already, so its
 objects keep their size.
 
+IOKit wires such a buffer (prepare()) in the size it asked for, which ends inside the object's last 16 KiB.
+vm_object_iopl_request takes its fast path for an empty object also for that size, filling [0, size) as for the whole
+object; the path for a fully resident object still needs the whole object.
+
 diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
 index a92c3c0..08f1b10 100644
 --- a/osfmk/vm/vm_memory_entry.c
@@ -67,3 +71,34 @@ index a92c3c0..08f1b10 100644
  	DEBUG4K_MEMENTRY("map %p offset 0x%llx size 0x%llx prot 0x%x -> entry "
  	    "%p kr 0x%x\n", target_map, offset, VM_SANITIZE_UNSAFE_UNWRAP(*size_u),
  	    permission, user_entry, KERN_SUCCESS);
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 7976f69..bf14e10 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -9202,15 +9202,23 @@ vm_object_iopl_request(
+ 	    object->purgable != VM_PURGABLE_VOLATILE &&
+ 	    object->purgable != VM_PURGABLE_EMPTY &&
+ 	    object->vo_copy == NULL &&
+-	    size == object->vo_size &&
++	    size <= object->vo_size &&
+ 	    offset == 0 &&
+ 	    object->shadow == NULL &&
+ 	    object->pager == NULL) {
+-		if (object->resident_page_count == size_in_pages) {
++		if (object->resident_page_count == size_in_pages &&
++		    size == object->vo_size) {
+ 			assert(object != compressor_object);
+ 			assert(!is_kernel_object(object));
+ 			fast_path_full_req = TRUE;
+-		} else if (object->resident_page_count == 0) {
++		} else if (object->resident_page_count == 0 &&
++		    object->vo_size - size < PAGE_MAX_SIZE) {
++			/*
++			 * The whole object, or all of it but the end of its
++			 * last PAGE_MAX_SIZE page: an object made for a named
++			 * entry spans whole PAGE_MAX_SIZE pages, and its owner
++			 * wires the size it asked for. Only [0, size) is filled.
++			 */
+ 			assert(object != compressor_object);
+ 			assert(!is_kernel_object(object));
+ 			fast_path_empty_req = TRUE;
