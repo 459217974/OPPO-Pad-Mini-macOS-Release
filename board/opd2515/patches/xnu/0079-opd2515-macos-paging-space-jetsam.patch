@@ -22,15 +22,23 @@ of last_no_space_action_ts, and not the threads limited to the low bands). Half 
 (c_segment_pages_compressed), as the compressed size of a task counts its swapped pages too.
 
 Swap cannot grow here, so a compressor out of space may find nobody above half (two large processes, or a web
-content process and a build). With the compressor out of space the no-paging-space action comes first. Once
-the compressor has stayed out of space for three throttle periods since it ran out, since the last such kill
-and since the compressed pages last fell by a 64th, MEMORYSTATUS_KILL_LARGEST_COMPRESSED kills the process
-holding the most compressed memory, never loginwindow (JETSAM_PRIORITY_HOME), WindowServer
-(JETSAM_PRIORITY_EXECUTIVE) or a process above JETSAM_PRIORITY_IMPORTANT, and nobody while the largest holder
-is already exiting. A killed process frees its compressed pages over many seconds while it exits, and each fall
-starts the wait again. A compressor not seen out of space for a grace period counts as running out anew, since
-the memorystatus thread sleeps through the throttle and nothing wakes it when the compressor recovers. A page
-shortage, an exhausted zone map and pageout starvation still kill in band order.
+content process and a build). The compressor counts as out of space at its in-core limit, or near it
+(vm_compressor_low_on_space()) with swap short, as its page count hovers around the limit. With the compressor
+out of space the no-paging-space action comes first. Once the compressor has stayed out of space for three
+throttle periods since it ran out, since the last such kill and since the compressed pages last fell by a 64th,
+MEMORYSTATUS_KILL_LARGEST_COMPRESSED kills the process holding the most compressed memory, never loginwindow
+(JETSAM_PRIORITY_HOME), WindowServer (JETSAM_PRIORITY_EXECUTIVE) or a process above JETSAM_PRIORITY_IMPORTANT,
+and nobody while the largest holder is already exiting. A killed process frees its compressed pages over many
+seconds while it exits, and each fall starts the wait again. A compressor not seen out of space for a grace
+period counts as running out anew, since the memorystatus thread sleeps through the throttle and nothing wakes
+it when the compressor recovers.
+
+With compressor or swap short, pageout starvation is answered by the paging-space action and its flag cleared
+(Apple's macOS kernel has no starvation kill; the memorystatus thread clears the flag only after a kill with
+that cause), and an exhausted zone map takes one kill in band order with its own cause, after which the thread
+clears its flag. A page shortage still kills in band order. The idle count of macOS on the jetsam configuration
+(memstat_get_idle_proccnt()) leaves out the processes memstat_kill_top_process() skips, such as idle victims
+still exiting, so an idle kill is picked only while there is somebody to kill.
 
 c_decompress_page() swaps a segment in without a synchronous kill, as Apple's macOS kernel does; near the in-core
 limit with swap short it asks the memorystatus thread to make room (memorystatus_kill_on_VM_compressor_space_shortage
@@ -83,7 +91,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	uint64_t now = mach_absolute_time();
  	os_atomic_store(&last_no_space_action_ts, now, relaxed);
  
-@@ -4921,11 +4923,85 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+@@ -4921,12 +4923,86 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  		return false;
  	}
  	return true;
@@ -93,8 +101,8 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	panic("No-Paging-Space Action unsupported on this platform");
 -#endif /* !CONFIG_JETSAM */
 +#endif /* !CONFIG_JETSAM || XNU_TARGET_OS_OSX */
-+}
-+
+ }
+ 
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +/*
 + * The compressor has stayed out of space past the no-paging-space action with no process holding more than half
@@ -166,11 +174,12 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	proc_rele(victim);
 +	state->memory_reclaimed = footprint;
 +	return killed;
- }
++}
 +#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
- 
++
  static bool
  memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memorystatus_kill_cause_t kill_cause)
+ {
 @@ -4977,6 +5053,13 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
  		memstat_purge_caches(state);
  		killed = true;
@@ -205,6 +214,26 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  		max_priority = JETSAM_PRIORITY_MAX;
  #else /* !CONFIG_JETSAM */
  		if (kill_on_no_paging_space ||
+@@ -9726,7 +9820,18 @@ memstat_get_idle_proccnt(void)
+ 	for (proc_t p = memorystatus_get_first_proc_locked(&bucket, FALSE);
+ 	    p != PROC_NULL;
+ 	    p = memorystatus_get_next_proc_locked(&bucket, p, FALSE)) {
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++		/*
++		 * A macOS userspace on the jetsam configuration. Counts the processes memstat_kill_top_process()
++		 * would kill: not one that hit an error on this jetsam iteration, one already killed and still
++		 * exiting, one skipped or one locked. A victim of an idle kill stays in the band until it has
++		 * exited; counting it would have the memorystatus thread pick idle kills that find nobody, one
++		 * after another without sleeping, instead of the no-paging-space action.
++		 */
++		if (!(p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED))) {
++			count++;
++		}
++#elif CONFIG_JETSAM
+ 		if (!_memstat_proc_has_error(p)) {
+ 			/*
+ 			 * If termination hit an error on this jetsam iteration, don't consider the
 diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
 --- a/bsd/kern/kern_memorystatus_internal.h
 +++ b/bsd/kern/kern_memorystatus_internal.h
@@ -219,7 +248,7 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
 diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
 --- a/bsd/kern/kern_memorystatus_policy.c
 +++ b/bsd/kern/kern_memorystatus_policy.c
-@@ -328,6 +328,121 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
+@@ -328,6 +328,132 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
  #endif /* CONFIG_JETSAM */
  }
  
@@ -233,16 +262,23 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 + * from a shell (180), and the processes below them hold little of the compressed memory.
 + *
 + * Swap here cannot grow past vm_swap_get_max_configured_space(), so a compressor out of space may find no
-+ * process above half of the compressed memory (two large processes, say). With the compressor out of space
-+ * the no-paging-space action comes first. memstat_kill_largest_compressed_process(), which kills the process
-+ * holding the most compressed memory outside the session's critical bands, comes once the compressor has stayed
-+ * out of space for MEMSTAT_PAGING_SPACE_GRACE_PERIODS throttle periods since it ran out, since that kill was last
-+ * taken and since the compressed pages last fell by a 64th (MEMSTAT_PAGING_SPACE_PROGRESS_SHIFT): a process
-+ * that was killed frees its compressed pages over many seconds while it exits. A compressor not seen out of
-+ * space for a grace period counts as running out anew, because the memorystatus thread sleeps through the
-+ * throttle and nothing wakes it when the compressor recovers.
++ * process above half of the compressed memory (two large processes, say). The compressor counts as out of space
++ * when it is at its in-core limit, or near it (vm_compressor_low_on_space) with swap short: its page count
++ * hovers around the limit, below it after every free and back at it after the next compression. With the
++ * compressor out of space the no-paging-space action comes first. memstat_kill_largest_compressed_process(),
++ * which kills the process holding the most compressed memory outside the session's critical bands, comes once
++ * the compressor has stayed out of space for MEMSTAT_PAGING_SPACE_GRACE_PERIODS throttle periods since it ran
++ * out, since that kill was last taken and since the compressed pages last fell by a 64th
++ * (MEMSTAT_PAGING_SPACE_PROGRESS_SHIFT): a process that was killed frees its compressed pages over many seconds
++ * while it exits. A compressor not seen out of space for a grace period counts as running out anew, because the
++ * memorystatus thread sleeps through the throttle and nothing wakes it when the compressor recovers.
 + *
-+ * A page shortage, an exhausted zone map and pageout starvation kill in band order.
++ * With compressor or swap short, pageout starvation (memorystatus_kill_on_vps_starvation) is answered by the
++ * paging-space action too: the pageout thread finds few anonymous pages it can move, and Apple's macOS kernel
++ * has no starvation kill (it pages anonymous memory instead). The flag is cleared here, as the memorystatus
++ * thread clears it only after a kill with that cause. An exhausted zone map takes one kill in band order with
++ * its own cause, as in Apple's macOS kernel, after which the memorystatus thread clears its flag. A page
++ * shortage kills in band order.
 + */
 +#define MEMSTAT_PAGING_SPACE_GRACE_PERIODS      3
 +#define MEMSTAT_PAGING_SPACE_PROGRESS_SHIFT     6       /* a fall of 1/64 of the compressed pages */
@@ -287,22 +323,25 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +    bool is_system_healthy, memorystatus_action_t *action, uint32_t *kill_cause)
 +{
 +	uint64_t now = mach_absolute_time();
++	bool swap_short = status->msh_swap_exhausted || status->msh_swap_low_on_space;
 +
-+	if (!status->msh_compressor_exhausted) {
-+		os_atomic_store(&memstat_paging_space_seen_ts, 0, relaxed);
++	if (!(status->msh_compressor_exhausted || status->msh_compressor_low_on_space || swap_short)) {
++		return false;
 +	}
 +	/* Low swap makes Apple's macOS kernel unhealthy; the health check of the jetsam configuration ignores it. */
 +	if ((is_system_healthy && !status->msh_swap_low_on_space) ||
 +	    status->msh_available_pages_below_critical ||
 +	    status->msh_compressor_is_thrashing ||
-+	    status->msh_filecache_is_thrashing ||
-+	    status->msh_zone_map_is_exhausted ||
-+	    status->msh_pageout_starved) {
++	    status->msh_filecache_is_thrashing) {
 +		return false;
 +	}
-+	if (!(status->msh_compressor_exhausted || status->msh_compressor_low_on_space ||
-+	    status->msh_swap_exhausted || status->msh_swap_low_on_space)) {
-+		return false;
++	if (status->msh_zone_map_is_exhausted) {
++		*kill_cause = kMemorystatusKilledZoneMapExhaustion;
++		*action = MEMORYSTATUS_KILL_TOP_PROCESS;
++		return true;
++	}
++	if (status->msh_pageout_starved) {
++		os_atomic_store(&memorystatus_pageout_starved, false, release);
 +	}
 +	/* A kill for compressor space clears memorystatus_compressor_space_shortage (is_reason_thrashing). */
 +	*kill_cause = (status->msh_compressor_exhausted || status->msh_compressor_low_on_space) ?
@@ -311,7 +350,8 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +		*action = MEMORYSTATUS_KILL_IDLE;
 +		return true;
 +	}
-+	bool grace_over = status->msh_compressor_exhausted && memstat_paging_space_grace_over(now);
++	bool out_of_space = status->msh_compressor_exhausted || (swap_short && vm_compressor_low_on_space());
++	bool grace_over = out_of_space && memstat_paging_space_grace_over(now);
 +
 +	/* One action per throttle period, taken by the thread that may reach every band. */
 +	uint64_t last_action_ts = os_atomic_load(&last_no_space_action_ts, relaxed);
@@ -341,7 +381,7 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
  /*
   * Inspects the state of various resources in the system to see if
   * the system is healthy. If the system is not healthy, picks a
-@@ -349,6 +464,12 @@ memorystatus_pick_action(jetsam_state_t state,
+@@ -349,6 +475,12 @@ memorystatus_pick_action(jetsam_state_t state,
  	bool is_system_healthy = memstat_check_system_health(&status);
  
  #if CONFIG_JETSAM

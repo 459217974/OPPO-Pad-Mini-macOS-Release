@@ -3290,11 +3290,12 @@ int main(void) {
            .replace("@TOP@", top))
     def test_paging_space_shortage_spares_the_bands_above_idle(self) -> None:
         """With swap full, jetsam answers as Apple's macOS kernel does: the idle band, then the no-paging-space action
-        that kills the process holding more than half of the compressed memory. With the compressor out of space and
-        nobody above half, the process holding the most compressed memory goes, and only after three throttle periods
-        with no kill of that kind and no fall in the compressed pages. Band order, which reaches loginwindow (160) and
-        WindowServer (170) before a process started from ssh (180), is left for a page shortage. Runs
-        memstat_pick_paging_space_action() as patch 0079 leaves it."""
+        that kills the process holding more than half of the compressed memory. With the compressor out of space (at
+        its limit, or near it with swap short) and nobody above half, the process holding the most compressed memory
+        goes, and only after three throttle periods with no kill of that kind and no fall in the compressed pages.
+        Pageout starvation is answered the same way and an exhausted zone map takes one kill. Band order, which
+        reaches loginwindow (160) and WindowServer (170) before a process started from ssh (180), is left for a page
+        shortage. Runs memstat_pick_paging_space_action() as patch 0079 leaves it."""
         name = "0079-opd2515-macos-paging-space-jetsam.patch"
         patch = (XNU_DIR / name).read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), [
@@ -3323,6 +3324,7 @@ int main(void) {
 #include <stdbool.h>
 #include <stdint.h>
 #define relaxed 0
+#define release 0
 #define os_atomic_load(p, o) (*(p))
 #define os_atomic_store(p, v, o) (*(p) = (v))
 #define os_atomic_xchg(p, v, o) ({ __typeof__(*(p)) _old = *(p); *(p) = (v); _old; })
@@ -3330,8 +3332,9 @@ int main(void) {
 #define _Atomic
 #define NSEC_PER_SEC 1000000000ull
 typedef enum { MEMORYSTATUS_KILL_NONE, MEMORYSTATUS_KILL_IDLE, MEMORYSTATUS_NO_PAGING_SPACE,
-               MEMORYSTATUS_KILL_LARGEST_COMPRESSED } memorystatus_action_t;
-enum { kMemorystatusKilledVMCompressorSpaceShortage = 7, kMemorystatusKilledLowSwap = 18 };
+               MEMORYSTATUS_KILL_LARGEST_COMPRESSED, MEMORYSTATUS_KILL_TOP_PROCESS } memorystatus_action_t;
+enum { kMemorystatusKilledVMCompressorSpaceShortage = 7, kMemorystatusKilledZoneMapExhaustion = 10,
+       kMemorystatusKilledLowSwap = 18 };
 struct memorystatus_system_health_s {
     bool msh_available_pages_below_critical, msh_compressor_is_thrashing, msh_filecache_is_thrashing,
          msh_zone_map_is_exhausted, msh_pageout_starved, msh_compressor_exhausted, msh_compressor_low_on_space,
@@ -3346,6 +3349,9 @@ static uint32_t idle_procs;
 static uint32_t memstat_get_idle_proccnt(void) { return idle_procs; }
 static uint32_t compressed_pages = 2500000;               /* in-core compressor at its limit */
 static uint32_t vm_compressor_pages_compressed(void) { return compressed_pages; }
+static bool near_limit = true;                            /* in-core compressor at 98% of its limit or more */
+static bool vm_compressor_low_on_space(void) { return near_limit; }
+static bool memorystatus_pageout_starved;
 static uint64_t last_no_space_action_ts;
 static uint64_t no_paging_space_action_throttle_delay_ns = 5 * NSEC_PER_SEC;
 """ + helper + r"""
@@ -3362,6 +3368,7 @@ static bool pick_on(jetsam_state_t t, struct memorystatus_system_health_s s, boo
 }
 static bool pick(struct memorystatus_system_health_s s, bool healthy) { return pick_on(&main_thread, s, healthy); }
 static void wait_s(uint64_t s) { clock_ns += s * NSEC_PER_SEC; }
+static void wait_ms(uint64_t ms) { clock_ns += ms * 1000000ull; }
 /* picks once a second for `seconds`; returns the second of the first kill of the largest, or 0 */
 static uint64_t run(struct memorystatus_system_health_s s, uint64_t seconds, uint32_t fall_per_s) {
     for (uint64_t t = 1; t <= seconds; t++) {
@@ -3372,6 +3379,20 @@ static uint64_t run(struct memorystatus_system_health_s s, uint64_t seconds, uin
                action == MEMORYSTATUS_KILL_LARGEST_COMPRESSED);
         if (action == MEMORYSTATUS_KILL_LARGEST_COMPRESSED) {
             return t;
+        }
+    }
+    return 0;
+}
+/* picks four times a second for `seconds`, every `nth` pick seeing `other`; returns the second of the first kill
+   of the largest, or 0; a kill in band order fails */
+static uint64_t run_mix(struct memorystatus_system_health_s s, struct memorystatus_system_health_s other,
+                        uint64_t seconds, unsigned nth) {
+    for (unsigned n = 1; n <= seconds * 4; n++) {
+        wait_ms(250);
+        assert(pick(n % nth ? s : other, false));
+        assert(action != MEMORYSTATUS_KILL_TOP_PROCESS);
+        if (action == MEMORYSTATUS_KILL_LARGEST_COMPRESSED) {
+            return (n + 3) / 4;
         }
     }
     return 0;
@@ -3400,12 +3421,22 @@ int main(void) {
     assert(!pick(other, true));
     other = full; other.msh_available_pages_below_critical = true;
     assert(!pick(other, false));
-    other = full; other.msh_zone_map_is_exhausted = true;
-    assert(!pick(other, false));
-    other = full; other.msh_pageout_starved = true;
-    assert(!pick(other, false));
     struct memorystatus_system_health_s none = { 0 };
     assert(!pick(none, false));
+    /* pageout starvation or an exhausted zone map alone is left to the band order with its own cause */
+    none.msh_pageout_starved = true;
+    assert(!pick(none, false));
+    none.msh_pageout_starved = false; none.msh_zone_map_is_exhausted = true;
+    assert(!pick(none, false));
+    /* an exhausted zone map with paging space short: one kill in band order with its own cause, which clears it */
+    other = full; other.msh_zone_map_is_exhausted = true;
+    assert(pick(other, false) && action == MEMORYSTATUS_KILL_TOP_PROCESS && cause == kMemorystatusKilledZoneMapExhaustion);
+    /* pageout starvation with paging space short: the paging-space action, and the flag is cleared */
+    wait_s(60);
+    idle_procs = 0;
+    memorystatus_pageout_starved = true;
+    other = full; other.msh_pageout_starved = true;
+    assert(pick(other, false) && action == MEMORYSTATUS_NO_PAGING_SPACE && !memorystatus_pageout_starved);
     /* a thread limited to the low bands takes no paging-space action and leaves the throttle alone */
     idle_procs = 0;
     wait_s(60);
@@ -3447,12 +3478,78 @@ int main(void) {
     assert(pick(out, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
     t = run(out, 30, 0);
     assert(t > 15 && t <= 21);
-    /* a pick that sees the compressor with room starts the wait again too */
-    wait_s(1);
-    assert(pick(full, false) && action == MEMORYSTATUS_KILL_IDLE);
-    wait_s(10);
+    /* picks that see the compressor with room for a moment do not start the wait again */
+    wait_s(60);
+    compressed_pages = 2500000;
+    assert(pick(out, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
+    struct memorystatus_system_health_s room = swap;
+    near_limit = false;
+    for (int i = 0; i < 3; i++) {
+        wait_s(4);
+        idle_procs = 0;
+        assert(pick(room, false));
+        near_limit = true;
+        assert(pick(out, false) && action != MEMORYSTATUS_KILL_LARGEST_COMPRESSED);
+        near_limit = false;
+    }
+    near_limit = true;
+    t = run(out, 30, 0);
+    assert(t > 3 && t <= 9);
+    /* with room for longer than the grace period, the next shortage waits three throttle periods again */
+    near_limit = false;
+    for (int i = 0; i < 16; i++) {
+        wait_s(1);
+        assert(pick(room, false) && action != MEMORYSTATUS_KILL_LARGEST_COMPRESSED);
+    }
+    near_limit = true;
     t = run(out, 30, 0);
     assert(t > 15 && t <= 21);
+
+    /* the count hovers at the in-core limit: picks see it at the limit or just below, swap full; the largest goes
+       three throttle periods in, whichever the picks see */
+    for (unsigned nth = 2; nth <= 10; nth++) {
+        wait_s(60);
+        compressed_pages = 2500000;
+        assert(pick(out, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
+        t = run_mix(out, full, 30, nth);
+        assert(t > 15 && t <= 21);
+        wait_s(60);
+        assert(pick(full, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
+        t = run_mix(full, out, 30, nth);
+        assert(t > 15 && t <= 21);
+    }
+
+    /* pageout starvation every second while two hogs fill the compressor: no kill in band order, and the largest
+       goes three throttle periods in */
+    wait_s(60);
+    compressed_pages = 2500000;
+    for (uint64_t s = 1; s <= 30; s++) {
+        wait_s(1);
+        memorystatus_pageout_starved = true;              /* memorystatus_kill_on_vps_starvation() */
+        struct memorystatus_system_health_s st = out;
+        st.msh_pageout_starved = memorystatus_pageout_starved;
+        assert(pick(st, false) && action != MEMORYSTATUS_KILL_TOP_PROCESS && !memorystatus_pageout_starved);
+        if (action == MEMORYSTATUS_KILL_LARGEST_COMPRESSED) {
+            assert(s > 15 && s <= 21);
+            break;
+        }
+        assert(s < 21);
+    }
+    /* an exhausted zone map in the middle of it: one kill in band order, then the memorystatus thread clears the
+       flag and the paging-space action goes on */
+    struct memorystatus_system_health_s zm = out;
+    zm.msh_zone_map_is_exhausted = true;
+    unsigned band_kills = 0;
+    for (int i = 0; i < 20; i++) {
+        wait_s(1);
+        assert(pick(zm, false));
+        if (action == MEMORYSTATUS_KILL_TOP_PROCESS) {
+            assert(cause == kMemorystatusKilledZoneMapExhaustion);
+            band_kills++;
+            zm.msh_zone_map_is_exhausted = false;         /* memorystatus_thread_internal() after the kill */
+        }
+    }
+    assert(band_kills == 1);
     return 0;
 }
 """)
@@ -3471,6 +3568,9 @@ int main(void) {
         self.assertNotIn("FALSE /* async */", osx)
         self.assertNotIn("goto ReTry", osx)
         self.assertIn("(!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space())", osx)
+        # The idle count leaves out what memstat_kill_top_process() skips, idle victims still exiting among them.
+        self.assertIn("\t\tif (!(p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP | "
+                      "P_MEMSTAT_LOCKED))) {\n\t\t\tcount++;\n", after)
 
     def test_paging_space_kill_takes_the_largest_compressed_outside_the_session(self) -> None:
         """The kill for a compressor that stays out of space takes the process holding the most compressed memory,
