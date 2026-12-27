@@ -3921,10 +3921,16 @@ private:
     }
 };
 
+// The slots an idle Mac spends on the AWDL channel (2 and 10). Parked visits take them when nothing else names a slot, so that
+// the tablet keeps listening and announcing with no device heard, as when it is the master alone.
+constexpr uint16_t kAwdlParkIdleMask = static_cast<uint16_t>((1u << 2) | (1u << 10));
+
 // Slots of one sequence to visit while parked, at most `maxVisits`: those of the device the tablet takes its times from
 // (`masterSeq`, null when the tablet is the master), so that it keeps hearing it; then those of `want`, a sequence set through
 // the ioctl (all 0 without one); then those of devices that spend at most AwdlEngineState::kSparseSlots slots on the AWDL
-// channel, as idle Macs and iPhones do. Devices on it for more slots are found in any of them. Slots are counted in the master's phase, which synchronised devices share.
+// channel, as idle Macs and iPhones do. Devices on it for more slots are found in any of them. With none of these, the slots
+// of kAwdlParkIdleMask: the result is never empty while `maxVisits` is not 0. Slots are counted in the master's phase, which
+// synchronised devices share.
 inline uint16_t awdlParkVisitMask(const uint8_t want[16], const uint8_t *masterSeq, const AwdlPeerEntry *peers, uint32_t nPeers,
                                   uint8_t awdlCh, uint8_t staCh, uint32_t maxVisits) {
     uint32_t score[16] = {};
@@ -3946,6 +3952,12 @@ inline uint16_t awdlParkVisitMask(const uint8_t want[16], const uint8_t *masterS
         }
         if (best == 16u) break;
         mask = static_cast<uint16_t>(mask | (1u << best));
+    }
+    if (mask != 0u) return mask;
+    for (uint32_t i = 0u, k = 0u; i < 16u && k < maxVisits; ++i) {
+        if (!(kAwdlParkIdleMask & (1u << i))) continue;
+        mask = static_cast<uint16_t>(mask | (1u << i));
+        k++;
     }
     return mask;
 }

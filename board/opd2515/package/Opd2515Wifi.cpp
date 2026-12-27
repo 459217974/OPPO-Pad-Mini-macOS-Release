@@ -6281,11 +6281,15 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
         }
         if (cfgEn && cfgMode != 0u) {
             if (!gWifi.awdlEnabled || !gWifi.awdlVdevUp || macChanged) {
+                // The sequence given to opd2515_wifi_awdl_set_chanseq(), if any; awdl.init() does not touch it. Without one,
+                // wifiAwdlDoStart() picks the channel.
                 uint32_t startFreq = 0u;
                 if (gWifi.lock && gWifi.awdlChanSeqCount) {
+                    uint8_t seq[16];
                     IOLockLock(gWifi.lock);
+                    for (uint32_t i = 0u; i < 16u; ++i) seq[i] = opd2515_awdl::freqMhzToChan(gWifi.awdlChanSeqFreqs[i]);
                     const uint8_t sta = gWifi.staState == OPD_STA_UP ? opd2515_awdl::freqMhzToChan(gWifi.connFreqMhz) : 0u;
-                    startFreq = opd2515_awdl::chanToFreqMhz(opd2515_awdl::awdlStartChan(gWifi.awdl.chanSeq, sta));
+                    startFreq = opd2515_awdl::chanToFreqMhz(opd2515_awdl::awdlStartChan(seq, sta));
                     IOLockUnlock(gWifi.lock);
                 }
                 (void)wifiAwdlDoStart(startFreq);
@@ -9063,7 +9067,7 @@ extern "C" int opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const
 }
 
 // The sequence in force, which the get of APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE reports: the country's default
-// (`requested` 0) or one a client set (`requested` 1). Only the latter counts for parking.
+// (`requested` 0) or one a client set (`requested` 1). Only the latter counts for parking; the default withdraws it.
 extern "C" int opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count, int requested) {
     if (!freqs || count == 0u) return -EINVAL;
     uint8_t n = static_cast<uint8_t>(count > 16u ? 16u : count);
@@ -9075,10 +9079,10 @@ extern "C" int opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count
         const uint8_t ch = opd2515_awdl::freqMhzToChan(f);
         gWifi.awdlChanSeqFreqs[i] = f;
         gWifi.awdl.chanSeq[i] = ch;
-        if (requested) gWifi.awdlWantSeq[i] = ch;
+        gWifi.awdlWantSeq[i] = requested ? ch : 0u;
     }
     gWifi.awdlChanSeqCount = n;
-    if (requested) gWifi.awdlWantSeqSet = true;
+    gWifi.awdlWantSeqSet = requested != 0;
     IOLockUnlock(gWifi.lock);
     return 0;
 }

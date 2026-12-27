@@ -3872,9 +3872,9 @@ void test_addba_resend() {
     assert(left && left->token == 6u);
 }
 
-// Sequences from wifip2pd logs (macOS 27.3), which wifip2pd reads from the driver: the tablet driver's US default
-// (fillCountryChanSeq()), a Mac's idle, discovery and transfer ones with its station on 40, and an idle iPhone's with its station
-// on 44.
+// Sequences from wifip2pd logs (macOS 27.3): the tablet driver's US default (fillCountryChanSeq()), which wifip2pd reads from the
+// driver and which the tests also use as a sequence a client sets; a Mac's idle, discovery and transfer ones with its station on
+// 40; and an idle iPhone's with its station on 44.
 constexpr uint8_t kSeqUsDefault[16] = { 44, 44, 44, 44, 44, 44, 0, 0, 149, 44, 44, 44, 44, 44, 0, 0 };
 constexpr uint8_t kSeqMacIdle[16] = { 40, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
 constexpr uint8_t kSeqMacFind[16] = { 40, 0, 149, 0, 0, 149, 40, 40, 6, 0, 149, 0, 0, 149, 40, 40 };
@@ -4109,17 +4109,29 @@ void test_park_visits() {
     std::memcpy(peers[0].chanSeq, kSeqPhoneIdle, 16u);
     std::memset(peers[1].chanSeq, 149, 16u); // a device in a transfer is on the channel in any slot
     std::memcpy(peers[2].chanSeq, kSeqMacIdle, 16u);
-    // The master's slots 2 and 10, then wifip2pd's slot 8.
+    const uint8_t unset[16] = {}; // no sequence set through the ioctl, as with wifip2pd on macOS 27
+    // The master's slots 2 and 10 first.
+    assert(awdlParkVisitMask(unset, kSeqMacIdle, peers, 3u, 149u, 40u, 3u) == 0x0404u);
+    assert(awdlParkVisitMask(unset, kSeqMacIdle, peers, 3u, 149u, 40u, 1u) == 0x0004u);
+    // The tablet as the master: the slots the idle devices share.
+    assert(awdlParkVisitMask(unset, nullptr, peers, 3u, 149u, 40u, 3u) == 0x0404u);
+    // The tablet as the master and no idle device heard (none, or only busy ones): the idle Mac's slots all the same.
+    assert(awdlParkVisitMask(unset, nullptr, peers, 0u, 149u, 40u, 3u) == kAwdlParkIdleMask);
+    assert(awdlParkVisitMask(unset, nullptr, peers + 1, 1u, 149u, 40u, 3u) == kAwdlParkIdleMask);
+    assert(awdlParkVisitMask(nullptr, nullptr, nullptr, 0u, 149u, 40u, 1u) == 0x0004u);
+    assert(awdlParkVisitMask(unset, nullptr, nullptr, 0u, 149u, 40u, 0u) == 0u);
+    // A sequence a client set: its slot 8 after the master's, and before the idle devices' when the tablet is the master.
     assert(awdlParkVisitMask(kSeqUsDefault, kSeqMacIdle, peers, 3u, 149u, 40u, 3u) == 0x0504u);
-    assert(awdlParkVisitMask(kSeqUsDefault, kSeqMacIdle, peers, 3u, 149u, 40u, 2u) == 0x0404u);
-    // The tablet as the master: wifip2pd's slot first, then the slots the idle devices share, the lower one first.
     assert(awdlParkVisitMask(kSeqUsDefault, nullptr, peers, 3u, 149u, 40u, 2u) == 0x0104u);
-    assert(awdlParkVisitMask(kSeqUsDefault, nullptr, peers, 1u, 149u, 40u, 4u) == 0x0504u);
-    // Nothing on the AWDL channel: no visit.
+    // A set sequence with nothing on the AWDL channel names no slot either.
     const uint8_t none[16] = { 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44 };
-    assert(awdlParkVisitMask(none, nullptr, peers + 1, 1u, 149u, 40u, 3u) == 0u);
+    assert(awdlParkVisitMask(none, nullptr, peers + 1, 1u, 149u, 40u, 3u) == kAwdlParkIdleMask);
 
+    // The announced sequence: the visited slots, nothing elsewhere; a set sequence adds its station slots.
     uint8_t adv[16] = {};
+    awdlParkAdvert(0x0404u, unset, 149u, 40u, adv);
+    const uint8_t idle[16] = { 0, 0, 149, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0, 0, 0, 0 };
+    assert(std::memcmp(adv, idle, 16u) == 0);
     awdlParkAdvert(0x0504u, kSeqUsDefault, 149u, 40u, adv);
     const uint8_t expect[16] = { 44, 44, 149, 44, 44, 44, 0, 0, 149, 44, 149, 44, 44, 44, 0, 0 };
     assert(std::memcmp(adv, expect, 16u) == 0);
@@ -4222,6 +4234,25 @@ void test_chanseq_requested() {
     len = sizeof(cc);
     assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_COUNTRY_CODE, &reqVal, &len, cc, sizeof(cc)) == 0);
     assert(seen.calls == 2);
+
+    // A sequence without any channel withdraws it: the country's default is in force again, not as a request.
+    uint8_t empty[16] = {};
+    len = sizeof(empty);
+    assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &reqVal, &len, empty, sizeof(empty)) == 0);
+    assert(seen.calls == 3 && seen.requested == 0 && seen.count == 16u && !st.custom_chanseq);
+    uint8_t de[16] = {};
+    uint16_t deFreqs[16] = {};
+    uint32_t m = 0u, sec = 0u;
+    sheng_awdl_country_defaults(st.country_code, &m, &sec, de, deFreqs);
+    assert(std::memcmp(st.chanseq, de, 16u) == 0 && std::memcmp(seen.freqs, deFreqs, sizeof(deFreqs)) == 0);
+    // Without a client's sequence an empty one changes nothing, and a new country applies again.
+    assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &reqVal, &len, empty, sizeof(empty)) == 0);
+    assert(seen.calls == 3);
+    cc[0] = 'U';
+    cc[1] = 'S';
+    len = sizeof(cc);
+    assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_COUNTRY_CODE, &reqVal, &len, cc, sizeof(cc)) == 0);
+    assert(seen.calls == 4 && seen.requested == 0);
 }
 
 } // namespace

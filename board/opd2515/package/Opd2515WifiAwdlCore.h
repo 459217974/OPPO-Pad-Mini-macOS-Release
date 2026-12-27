@@ -1614,6 +1614,15 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
           if (ops->wake_worker) ops->wake_worker(ops->ctx);
         }
         if (ops->post_event) ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_CHAN_SEQ, NULL, 0u);
+      } else if (st->custom_chanseq) {
+        /* A sequence without any channel withdraws the client's: the country's default is in force again. */
+        uint32_t m = st->master_chan, s = st->sec_master_chan;
+        sheng_awdl_country_defaults(st->country_code, &m, &s, chans, freqs);
+        memcpy(st->chanseq, chans, sizeof(st->chanseq));
+        st->custom_chanseq = 0u;
+        if (ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u, 0);
+        if (ops->wake_worker) ops->wake_worker(ops->ctx);
+        if (ops->post_event) ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_CHAN_SEQ, NULL, 0u);
       }
       return 0;
     }
