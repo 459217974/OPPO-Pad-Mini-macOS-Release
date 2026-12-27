@@ -31,8 +31,21 @@ static struct rig {
     unsigned stops, closes, starts; /* STOP and CLOSE commands it got, times it was loaded */
     unsigned buffers[MaxIds];       /* internal buffers allocated and not released, by session */
     unsigned signals;               /* wakes of a waiting session */
+    struct qcom_iris_irq_line line_count;
+    bool masked;                    /* the interrupt line */
     void (*while_waiting)(void);    /* what happens during a wait for an answer; none: the wait times out */
 } R;
+
+/* ---- the interrupt line, as the platform drives it: a masked line leaves the message in the queue ---- */
+static bool interrupt(void) {
+    if (R.masked) return false;
+    R.masked = true;
+    const bool again = qcom_iris_core_thread(&R.core);
+    if (qcom_iris_irq_thread_done(&R.line_count, again)) R.masked = false;
+    return again;
+}
+static void enable_irq(void *c) { (void)c; if (qcom_iris_irq_enable(&R.line_count)) R.masked = false; }
+static void disable_irq(void *c) { (void)c; if (qcom_iris_irq_disable(&R.line_count)) R.masked = true; }
 
 /* ---- the firmware's side of the queues ---- */
 static volatile struct qcom_iris_queue_header *queue(unsigned id) {
@@ -51,7 +64,7 @@ static void deliver(uint32_t session, uint32_t type, uint32_t flags, uint32_t po
     assert(size && h->write_idx * 4 + size < QCOM_IRIS_IFACEQ_QUEUE_SIZE);
     memcpy(queue_bytes(QcomIrisMsgQ) + h->write_idx * 4, message, size);
     h->write_idx += size / 4;
-    qcom_iris_core_thread(&R.core);
+    interrupt();
 }
 
 /* Reads the commands. */
@@ -90,8 +103,9 @@ static void unload(void *c) { (void)c; R.loaded = false; }
 static int remote_state(void *c, bool resume) { (void)c; (void)resume; return 0; }
 static bool wait_init(void *c, unsigned ms) {
     (void)c; (void)ms;
+    const bool heard = !R.masked;
     deliver(0, HFI_CMD_INIT, HFI_FW_FLAGS_SUCCESS, HFI_PORT_NONE);
-    return true;
+    return heard;
 }
 static void schedule_recovery(void *c, unsigned ms) { (void)c; (void)ms; R.recoveries_asked++; }
 static void schedule_suspend(void *c, unsigned ms) { (void)c; (void)ms; }
@@ -105,7 +119,7 @@ static void log_line(void *c, const char *text) {
 static const struct qcom_iris_core_ops kOps = {
     .context = NULL, .power_on_controller = power_on, .power_on_hardware = ok, .set_hwmode = ok, .clear_hwmode = nothing,
     .power_off_hardware = nothing, .power_off_controller = power_off, .load_firmware = load, .unload_firmware = unload,
-    .set_remote_state = remote_state, .enable_irq = nothing, .disable_irq = nothing, .wait_init = wait_init,
+    .set_remote_state = remote_state, .enable_irq = enable_irq, .disable_irq = disable_irq, .wait_init = wait_init,
     .signal_init = nothing, .schedule_recovery = schedule_recovery, .schedule_suspend = schedule_suspend, .now_ms = now_ms,
     .log = log_line,
 };
@@ -116,6 +130,8 @@ static void boot(void) {
     R.uc = calloc(1, qcom_iris_uc_region_size());
     assert(R.uc);
     R.now = 100000;
+    R.line_count.disabled = 1;
+    R.masked = true;
     R.queues = (struct qcom_iris_queues){R.uc, UcAddress};
     R.sfr = (volatile uint32_t *)(R.uc + QCOM_IRIS_QUEUE_BYTES);
     const struct qcom_iris_vpu_io io = {NULL, vpu_read, vpu_write, vpu_delay};
@@ -397,6 +413,29 @@ static void test_stale_session_later(void) {
     assert(R.starts == 2 && R.loaded && R.powered);
 }
 
+/* The interrupt line is open while the hardware is powered and the firmware lives, and closed otherwise: after a watchdog the recovery
+ * hears the new firmware's answer to the system init, also where a session's close stopped the failed firmware first. */
+static void test_interrupt_line(void) {
+    static struct qcom_iris_session s;
+    boot();
+    assert(!R.masked && !R.line_count.disabled);
+    for (unsigned round = 0; round < 2; ++round) {
+        open_session(&s, QcomIrisCodecH264);
+        R.intr = 1u << 3;
+        assert(!interrupt() && R.masked && R.core.state == QcomIrisCoreError);
+        R.intr = 0;
+        if (round == 1) assert(qcom_iris_core_close_session(&R.core, &s) == -EINVAL);
+        qcom_iris_core_recover(&R.core);
+        assert(R.core.state == QcomIrisCoreInit && !R.masked && !R.line_count.disabled);
+        if (round == 0) assert(qcom_iris_core_close_session(&R.core, &s) == -EIO);
+        /* any other error leaves the line open until the power goes */
+        deliver(0, HFI_SYS_ERROR_WD_TIMEOUT + 1, 0, HFI_PORT_NONE);
+        assert(!R.masked && R.core.state == QcomIrisCoreError);
+        qcom_iris_core_recover(&R.core);
+        assert(R.core.state == QcomIrisCoreInit && !R.masked && !R.line_count.disabled);
+    }
+}
+
 int main(void) {
     test_close_answered();
     test_close_not_answered();
@@ -404,7 +443,8 @@ int main(void) {
     test_close_after_stop();
     test_stale_session();
     test_stale_session_later();
+    test_interrupt_line();
     free(R.uc);
-    printf("PASS: iris_core_host_test (buffers released only when the firmware is done, powered; no command from a stale session)\n");
+    printf("PASS: iris_core_host_test (buffers released only when the firmware is done, powered; no command from a stale session; interrupt line after a watchdog)\n");
     return 0;
 }
