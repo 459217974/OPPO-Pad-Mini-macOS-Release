@@ -143,18 +143,22 @@ printf "  Total single-slot + scratch: %d B (%.2f MiB; dual-slot ~311 MiB / 512 
     "${TOTAL_BYTES}" "$(python3 -c "print(${TOTAL_BYTES}/1048576.0)")"
 
 # The installed OPDCamera has restricted entitlements: AMFI refuses to start it after the next boot unless its CDHash
-# is in the trust cache being deployed, and the tablet then has no camera. check-camera exits 1 when the CDHash is
-# missing (stop) and 3 when the camera's signature cannot be read (warn: the tablet may be unreachable from here).
+# is in the trust cache being deployed, and the tablet then has no camera. check-camera exits 1 when a CDHash is
+# missing (stop), 3 when a camera's signature cannot be read (warn: the tablet may be unreachable from here), and
+# anything else when the check itself failed (stop).
 check_camera() {
     local rc=0
     python3 "${REPO_ROOT}/scripts/prepare_runtime_inputs.py" check-camera \
         --trust "${TMP_EXTRACT}/kernel.macho.trustcache" "$@" || rc=$?
     case "${rc}" in
         0) ;;
-        3) echo "WARNING: the OPDCamera ($*) was not checked against this trust cache; deploying anyway" >&2 ;;
-        *) echo "ERROR: not deploying: after the next boot the tablet would have no camera. Rebuild the trust bundle" \
+        1) echo "ERROR: not deploying: after the next boot the tablet would have no camera. Rebuild the trust bundle" \
                 "with 'python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --camera-cdhash <CDHash above>'," \
                 "rebuild the payload, and deploy again (or install the OPDCamera of releases/companion/OPDCamera-kit.tar.zst)." >&2
+           exit 1 ;;
+        3) echo "WARNING: the OPDCamera ($*) was not checked against this trust cache; deploying anyway" >&2 ;;
+        *) echo "ERROR: not deploying: check-camera could not check the OPDCamera ($*) against this trust cache" \
+                "(exit status ${rc}, see above)." >&2
            exit 1 ;;
     esac
 }

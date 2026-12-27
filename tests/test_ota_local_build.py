@@ -871,6 +871,27 @@ class InstalledCameraRecordTests(unittest.TestCase):
         self.assertEqual(self.record(), ["88" * 20, "aa" * 20, "e7" * 20])
         self.assertIn("e7" * 20 + " is not in the imported trust bundle", status["stderr"])
 
+        # The --runtime-dir record gained a camera: merged into the existing record, nothing dropped.
+        (self.runtime_src / "opd2515-owner-trust-gpu.camera").write_text("aa" * 20 + "\n" + "bb" * 20 + "\n")
+        self.init("88" * 20)
+        self.assertEqual(self.record(), ["88" * 20, "aa" * 20, "bb" * 20, "e7" * 20])
+
+    def test_a_malformed_record_is_a_warning_in_the_log(self) -> None:
+        self.rt.mkdir(parents=True)
+        (self.rt / "opd2515-owner-trust-gpu.camera").write_text("not a hash\n")
+        (self.runtime_src / "opd2515-owner-trust-gpu.camera").write_text("aa" * 20 + "\nalso not a hash\n")
+        status = self.init("88" * 20)
+        self.assertIn("WARNING: ", status["stderr"])
+        self.assertIn(":1: not a 40-hex CDHash: 'not a hash'", status["stderr"])
+        self.assertNotIn("Traceback", status["stderr"])
+        self.assertEqual((self.rt / "opd2515-owner-trust-gpu.camera").read_text(), "not a hash\n")
+
+        (self.rt / "opd2515-owner-trust-gpu.camera").unlink()
+        status = self.init("88" * 20)
+        self.assertIn(":2: not a 40-hex CDHash: 'also not a hash'", status["stderr"])
+        self.assertIn("its cameras are not merged", status["stderr"])
+        self.assertEqual(self.record(), ["88" * 20])
+
     def test_an_unreadable_camera_is_a_warning_in_the_log(self) -> None:
         status = self.init(None)
         self.assertFalse((self.rt / "opd2515-owner-trust-gpu.camera").exists())
@@ -878,7 +899,7 @@ class InstalledCameraRecordTests(unittest.TestCase):
         self.assertIn("WARNING: no installed OPDCamera found", status["stderr"])
         shutil.rmtree(self.users)
         status = self.init("88" * 20)
-        self.assertIn("none in /Users/*/Library/OPDCamera", status["stderr"])
+        self.assertIn("none in any user's Library/OPDCamera", status["stderr"])
 
 
 class KernelcacheSelectionTests(unittest.TestCase):

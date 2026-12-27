@@ -257,13 +257,23 @@ def installed_cameras(users_root: Path = Path("/Users")) -> list[Path]:
     return sorted(p for p in users_root.glob("*/Library/OPDCamera/OPDCamera.systemextension") if p.is_dir())
 
 
-def record_installed_cameras(runtime: Path, helper: Any, cameras: list[Path]) -> list[str]:
-    """Add the CDHashes of the installed OPDCameras to the camera record next to the imported trust bundle, so that
-    the builds made from it keep trusting them (AMFI refuses to start an OPDCamera the trust cache does not hold).
-    Returns the warnings for the build log."""
+def record_installed_cameras(runtime: Path, helper: Any, cameras: list[Path], imported: list[Path] = ()) -> list[str]:
+    """Add the CDHashes of the installed OPDCameras, and those of the camera records in `imported`, to the camera record
+    next to the imported trust bundle, so that the builds made from it keep trusting them (AMFI refuses to start an
+    OPDCamera the trust cache does not hold). Returns the warnings for the build log."""
     record = runtime / helper.CAMERA_TRUST_RECORD
-    hashes: set[str] = set()
+    try:
+        known = set(helper.read_camera_record(record))
+    except ValueError as error:
+        return [f"{error}; {record.name} not updated"]
     warnings: list[str] = []
+    merged = set(known)
+    for source in imported:
+        try:
+            merged |= set(helper.read_camera_record(source))
+        except ValueError as error:
+            warnings.append(f"{error}; its cameras are not merged into {record}")
+    hashes: set[str] = set()
     for camera in cameras:
         binary = helper.opd_camera_executable(camera)
         try:
@@ -273,19 +283,20 @@ def record_installed_cameras(runtime: Path, helper: Any, cameras: list[Path]) ->
         except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
             warnings.append(f"cannot read the CDHash of {camera}: {error}")
     if not hashes:
-        warnings.append(f"no installed OPDCamera found ({', '.join(map(str, cameras)) or 'none in /Users/*/Library/OPDCamera'}); "
-                        f"{record.name} not updated, so later builds trust only the OPDCamera of the camera kit they get")
-        return warnings
-    try:
-        trusted = helper.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle")
-    except (OSError, ValueError, struct.error) as error:
-        warnings.append(f"cannot read the imported trust bundle: {error}")
-        trusted = hashes
-    for value in sorted(hashes - trusted):
-        warnings.append(f"the installed OPDCamera {value} is not in the imported trust bundle; the next build trusts it")
-    known = set(helper.read_camera_record(record))
-    if not hashes <= known:
-        helper.write_camera_record(record, known | hashes)
+        found = ", ".join(map(str, cameras)) or "none in any user's Library/OPDCamera"
+        warnings.append(f"no installed OPDCamera found ({found}); later builds trust only the cameras in {record.name} "
+                        "and the OPDCamera of the camera kit they get")
+    else:
+        try:
+            trusted = helper.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle")
+        except (OSError, ValueError, struct.error) as error:
+            warnings.append(f"cannot read the imported trust bundle: {error}")
+            trusted = hashes
+        for value in sorted(hashes - trusted):
+            warnings.append(f"the installed OPDCamera {value} is not in the imported trust bundle; the next build trusts it")
+    merged |= hashes
+    if merged != known:
+        helper.write_camera_record(record, merged)
     return warnings
 
 
@@ -1236,7 +1247,8 @@ def init_builder(
             if dst_p.is_file():
                 break
 
-    # The OPDCameras installed here go into the camera record next to the imported trust bundle.
+    # The camera record of --runtime-dir and the OPDCameras installed here go into the camera record next to the
+    # imported trust bundle (the ESP holds no camera record).
     camera_warnings: list[str] = []
     if (rt_dst / "opd2515-owner-trust-gpu.bundle").is_file():
         helper = _load_runtime_helper([Path(__file__).resolve().parent, repo_dir / "scripts" if repo_dir else None])
@@ -1244,9 +1256,8 @@ def init_builder(
             camera_warnings.append("prepare_runtime_inputs.py cannot record cameras; the installed OPDCamera is not recorded")
         else:
             record_src = runtime_dir / helper.CAMERA_TRUST_RECORD if runtime_dir else None
-            if record_src is not None and record_src.is_file() and not (rt_dst / record_src.name).is_file():
-                shutil.copy2(record_src, rt_dst / record_src.name)
-            camera_warnings = record_installed_cameras(rt_dst, helper, installed_cameras())
+            imported = [record_src] if record_src is not None and record_src.is_file() else []
+            camera_warnings = record_installed_cameras(rt_dst, helper, installed_cameras(), imported)
     for warning in camera_warnings:
         print(f"WARNING: {warning}", file=sys.stderr)
 

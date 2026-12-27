@@ -21,12 +21,13 @@ Subcommands:
   patch-autologin      Make AutoLogin in the configured GPU addon keep a login password changed on the tablet and
                        leave display and system sleep to System Settings (see patch_autologin).
                        build_and_audit.sh runs it before the payload is packed.
-  check-camera         Read-only: is the CDHash of an OPDCamera build (a file, a hash, or the one installed on the
+  check-camera         Read-only: is the CDHash of an OPDCamera build (a file, a hash, or those installed on the
                        tablet over ssh) in the owner trust bundle? AMFI refuses to start one that is not. Exit status
-                       0 when it is, 1 when it is not, 3 when the camera's signature cannot be read.
+                       0 when it is, 1 when it is not, 3 when a camera's signature cannot be read, 4 when the
+                       check cannot run.
 
 Safety guarantee: 100% host-side. NEVER flashes, formats, or writes to any connected tablet or block device
-(check-camera --pad only reads the installed extension's signature over ssh).
+(check-camera --pad only reads the installed extensions' signatures over ssh).
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -1235,7 +1237,10 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     identity = adrenometal_identity(unixnu, board / "adrenometal-patches")
     revision = identity["component"]
     # The OPDCameras earlier builds trusted (CAMERA_TRUST_RECORD) stay trusted, like in build-gpu-and-trust.
-    hashes = set(read_camera_record(runtime / CAMERA_TRUST_RECORD))
+    try:
+        hashes = set(read_camera_record(runtime / CAMERA_TRUST_RECORD))
+    except CameraRecordError as error:
+        raise CameraRecordError(f"cannot read the trusted OPDCameras: {error}") from None
     if camera:
         hashes.add(_codesign_cdhash(camera))
     if not matches_identity(gpu_build_info(addon), identity):
@@ -1569,11 +1574,19 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
                 )
 
         try:
-            camera_hashes = camera_cdhashes(camera_record, kit_camera, args.camera_cdhash)
+            camera_hashes = camera_cdhashes(camera_record, kit_camera, args.camera_cdhash, args.forget_camera_cdhash)
+            recorded = set(read_camera_record(camera_record))
         except ValueError as error:
             raise SystemExit(f"ERROR: {error}")
-        for value in sorted(set(read_camera_record(camera_record)) - {kit_camera}):
+        for value in sorted(recorded & camera_hashes - {kit_camera}):
             print(f"  OPDCamera {value} kept from {camera_record.name}")
+        for value in sorted({value.lower() for value in args.forget_camera_cdhash}):
+            if value == kit_camera:
+                print(f"  OPDCamera {value} is the camera of {cam_tar.name}; it stays trusted and recorded")
+            elif value in recorded:
+                print(f"  OPDCamera {value} forgotten: no longer trusted or recorded")
+            else:
+                print(f"WARNING: --forget-camera-cdhash {value} is not in {camera_record.name}", file=sys.stderr)
         cdhashes.extend(camera_hashes)
 
         for extra in args.extra_cdhash:
@@ -1642,22 +1655,30 @@ def trust_bundle_cdhashes(bundle: Path) -> set[str]:
 # Next to opd2515-owner-trust-gpu.bundle: the OPDCamera CDHashes build-gpu-and-trust has put into the owner module, one per
 # line. Each build keeps them, because the camera installed on the tablet is whatever build was installed there, not
 # necessarily the one in releases/companion/OPDCamera-kit.tar.zst, and AMFI refuses to start an OPDCamera (restricted
-# entitlements) whose CDHash the trust cache does not hold.
+# entitlements) whose CDHash the trust cache does not hold. The kit's camera is recorded too: after the kit moves on, a
+# tablet that has not reinstalled OPDCamera still runs it. --forget-camera-cdhash removes one.
 CAMERA_TRUST_RECORD = "opd2515-owner-trust-gpu.camera"
-CAMERA_ON_TABLET = "~/Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+# OPDCamera-kit's install.sh puts the extension in the Library of the user who runs it.
+TABLET_USERS = "/Users"
+CAMERA_IN_HOME = "Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+CAMERA_ON_TABLET = f"{TABLET_USERS}/*/{CAMERA_IN_HOME}"
 _CDHASH_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class CameraRecordError(ValueError):
+    pass
 
 
 def read_camera_record(path: Path) -> list[str]:
     if not path.is_file():
         return []
     hashes = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         value = line.strip().lower()
         if not value or value.startswith("#"):
             continue
         if not _CDHASH_RE.match(value):
-            raise ValueError(f"{path}: not a 40-hex CDHash: {line!r}")
+            raise CameraRecordError(f"{path}:{number}: not a 40-hex CDHash: {line!r} (fix or delete that line)")
         hashes.append(value)
     return hashes
 
@@ -1668,44 +1689,69 @@ def write_camera_record(path: Path, hashes: set[str]) -> None:
     os.replace(tmp, path)
 
 
-def camera_cdhashes(record: Path, kit_camera: str | None, given: list[str]) -> set[str]:
-    """The OPDCamera CDHashes a new owner module trusts: the kit's, the given ones and those the record keeps."""
-    hashes = set(read_camera_record(record)) | {value.lower() for value in given}
-    if kit_camera:
-        hashes.add(kit_camera.lower())
-    for value in hashes:
+def camera_cdhashes(record: Path, kit_camera: str | None, given: list[str], forget: list[str] = ()) -> set[str]:
+    """The OPDCamera CDHashes a new owner module trusts: those the record keeps and the given ones, less the forgotten
+    ones, plus the kit's (always trusted)."""
+    added = {value.lower() for value in given}
+    forgotten = {value.lower() for value in forget}
+    for value in added | forgotten:
         if not _CDHASH_RE.match(value):
             raise ValueError(f"camera CDHash {value}: not 40-hex")
+    hashes = (set(read_camera_record(record)) | added) - forgotten
+    if kit_camera:
+        hashes.add(kit_camera.lower())
     return hashes
 
 
-# check-camera's exit status when the camera's signature could not be read (tablet unreachable over ssh, no OPDCamera
-# installed, codesign failed); scripts/deploy_esp_kernel.sh warns and deploys on it, and stops on a FAIL (1).
+# check-camera's exit status: 1 when a camera is not in the trust bundle (scripts/deploy_esp_kernel.sh stops), 3 when a
+# camera's signature could not be read (tablet unreachable over ssh, no OPDCamera installed, codesign failed; deploy warns
+# and goes on), 4 when the check itself could not run (trust bundle missing or invalid, bad --cdhash; deploy stops).
 CHECK_CAMERA_UNREADABLE = 3
+CHECK_CAMERA_ERROR = 4
+SSH_TIMEOUT_S = 60
 
 
 class CameraUnreadable(Exception):
     pass
 
 
-def _tablet_camera_cdhash(host: str) -> str:
+def _tablet_camera_cdhashes(host: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The OPDCameras installed in any user's Library on the tablet, over ssh: ([(source, cdhash)], [unreadable])."""
+    script = (f'found=0; for f in {CAMERA_ON_TABLET}; do [ -f "$f" ] || continue; found=1; echo "@@camera $f"; '
+              '/usr/bin/codesign --display --verbose=4 "$f" 2>&1 || echo "@@unreadable"; done; '
+              '[ "$found" = 1 ] || echo "@@none"')
     try:
         res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
-             f"/usr/bin/codesign --display --verbose=4 {CAMERA_ON_TABLET}"],
-            capture_output=True, text=True, check=False,
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+             "-o", "ServerAliveCountMax=3", host, f"/bin/sh -c {shlex.quote(script)}"],
+            capture_output=True, text=True, check=False, timeout=SSH_TIMEOUT_S,
         )
+    except subprocess.TimeoutExpired:
+        raise CameraUnreadable(f"ssh {host} did not finish within {SSH_TIMEOUT_S} s") from None
     except OSError as error:
         raise CameraUnreadable(f"cannot run ssh: {error}") from None
     detail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"exit status {res.returncode}"
     if res.returncode == 255:
         raise CameraUnreadable(f"cannot reach {host} over ssh: {detail}")
     if res.returncode:
-        raise CameraUnreadable(f"codesign on {host} cannot read {CAMERA_ON_TABLET} (is OPDCamera installed?): {detail}")
-    try:
-        return _cdhash_from_codesign_output(res.stderr + res.stdout, f"{host}:{CAMERA_ON_TABLET}")
-    except RuntimeError as error:
-        raise CameraUnreadable(str(error)) from None
+        raise CameraUnreadable(f"listing the OPDCameras on {host} failed: {detail}")
+    if re.search(r"^@@none$", res.stdout, re.M):
+        raise CameraUnreadable(f"no OPDCamera installed on {host} ({CAMERA_ON_TABLET}; "
+                               "other users' Libraries are readable only by root)")
+    parts = re.split(r"^@@camera (.+)$", res.stdout, flags=re.M)
+    cameras: list[tuple[str, str]] = []
+    unreadable: list[str] = []
+    for path, body in zip(parts[1::2], parts[2::2]):
+        lines = [line for line in body.strip().splitlines() if not line.startswith("@@")]
+        try:
+            if re.search(r"^@@unreadable$", body, re.M):
+                raise RuntimeError(lines[-1] if lines else "codesign failed")
+            cameras.append((f"{host}:{path}", _cdhash_from_codesign_output(body, f"{host}:{path}")))
+        except RuntimeError as error:
+            unreadable.append(f"codesign on {host} cannot read {path}: {error}")
+    if not cameras and not unreadable:
+        raise CameraUnreadable(f"unexpected output listing the OPDCameras on {host}: {res.stdout.strip()[:200]!r}")
+    return cameras, unreadable
 
 
 def _local_camera_cdhash(path: Path) -> tuple[str, Path]:
@@ -1722,26 +1768,39 @@ def _local_camera_cdhash(path: Path) -> tuple[str, Path]:
 
 def cmd_check_camera(args: argparse.Namespace) -> int:
     trust = args.trust or args.unixnu.resolve() / RUNTIME_REL / "opd2515-owner-trust-gpu.bundle"
+    unreadable: list[str] = []
     try:
         if args.cdhash:
-            cdhash, source = args.cdhash.lower(), "--cdhash"
-            if not _CDHASH_RE.match(cdhash):
-                raise SystemExit(f"ERROR: --cdhash {args.cdhash}: not a 40-hex CDHash")
+            if not _CDHASH_RE.match(args.cdhash.lower()):
+                print(f"ERROR: check-camera: --cdhash {args.cdhash}: not a 40-hex CDHash", file=sys.stderr)
+                return CHECK_CAMERA_ERROR
+            cameras = [("--cdhash", args.cdhash.lower())]
         elif args.binary:
             cdhash, binary = _local_camera_cdhash(args.binary)
-            source = str(binary)
+            cameras = [(str(binary), cdhash)]
         else:
-            cdhash, source = _tablet_camera_cdhash(args.pad), f"{args.pad}:{CAMERA_ON_TABLET}"
+            cameras, unreadable = _tablet_camera_cdhashes(args.pad)
     except CameraUnreadable as error:
         print(f"ERROR: check-camera: {error}", file=sys.stderr)
         return CHECK_CAMERA_UNREADABLE
-    if cdhash in trust_bundle_cdhashes(trust):
-        print(f"PASS: OPDCamera {cdhash} ({source}) is in {trust}")
-        return 0
-    print(f"FAIL: OPDCamera {cdhash} ({source}) is not in {trust}; AMFI will refuse to start it (OS_REASON_EXEC).\n"
-          "  Install the OPDCamera of releases/companion/OPDCamera-kit.tar.zst (its install.sh), or rebuild the trust bundle "
-          f"with `build-gpu-and-trust --camera-cdhash {cdhash}`.", file=sys.stderr)
-    return 1
+    try:
+        trusted = trust_bundle_cdhashes(trust)
+    except (OSError, ValueError, struct.error) as error:
+        print(f"ERROR: check-camera: cannot read the trust bundle {trust}: {error}", file=sys.stderr)
+        return CHECK_CAMERA_ERROR
+    missing = [(source, cdhash) for source, cdhash in cameras if cdhash not in trusted]
+    for source, cdhash in cameras:
+        if cdhash in trusted:
+            print(f"PASS: OPDCamera {cdhash} ({source}) is in {trust}")
+    for source, cdhash in missing:
+        print(f"FAIL: OPDCamera {cdhash} ({source}) is not in {trust}; AMFI will refuse to start it (OS_REASON_EXEC).\n"
+              "  Install the OPDCamera of releases/companion/OPDCamera-kit.tar.zst (its install.sh), or rebuild the trust "
+              f"bundle with `build-gpu-and-trust --camera-cdhash {cdhash}`.", file=sys.stderr)
+    for message in unreadable:
+        print(f"ERROR: check-camera: {message}", file=sys.stderr)
+    if missing:
+        return 1
+    return CHECK_CAMERA_UNREADABLE if unreadable else 0
 
 
 def cmd_switch_os(args: argparse.Namespace) -> int:
@@ -1836,12 +1895,15 @@ def main() -> int:
     p_gpu.add_argument("--extra-cdhash", action="append", default=[], help="Additional 40-hex CDHash to append to owner trust module")
     p_gpu.add_argument("--camera-cdhash", action="append", default=[],
                        help=f"40-hex CDHash of an installed OPDCamera; trusted by this and later builds ({CAMERA_TRUST_RECORD})")
+    p_gpu.add_argument("--forget-camera-cdhash", action="append", default=[],
+                       help=f"40-hex CDHash to remove from {CAMERA_TRUST_RECORD}; this and later builds no longer trust it "
+                            "(the camera of OPDCamera-kit.tar.zst stays trusted)")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
 
     p_cam = sub.add_parser("check-camera", help="Read-only: is an OPDCamera build's CDHash in the owner trust bundle?")
     p_cam.add_argument("--trust", type=Path, help="Trust bundle (default: runtime/opd2515-owner-trust-gpu.bundle)")
     cam_source = p_cam.add_mutually_exclusive_group(required=True)
-    cam_source.add_argument("--pad", metavar="SSH_HOST", help=f"Read {CAMERA_ON_TABLET} on the tablet over ssh")
+    cam_source.add_argument("--pad", metavar="SSH_HOST", help=f"Read every {CAMERA_ON_TABLET} on the tablet over ssh")
     cam_source.add_argument("--binary", type=Path, help="OPDCamera executable, OPDCamera.systemextension, or an extracted kit")
     cam_source.add_argument("--cdhash", help="40-hex CDHash")
 
@@ -1874,6 +1936,9 @@ def main() -> int:
             except adrenometal_patches.PatchStateError as error:
                 raise SystemExit(f"ERROR: AdrenoMetal checkout does not match {args.board.resolve() / 'adrenometal-patches'}: "
                                  f"{error}")
+            except CameraRecordError as error:
+                print(f"ERROR: ota-gpu: {error}", file=sys.stderr)
+                return 1
             shutil.copyfile(addon, args.stage / "gpu.bin")
             shutil.copyfile(trust, args.stage / "trust.bundle")
         return 0
