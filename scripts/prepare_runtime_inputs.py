@@ -1824,7 +1824,9 @@ def cmd_switch_os(args: argparse.Namespace) -> int:
         subprocess.run([sys.executable, str(unixnu_dir / "scripts/bundle-ipsw-trust.py"), str(ipsw_bundle), *map(str, files)],
                        check=True)
         apple = _trust_modules(ipsw_bundle)
-        for (name, pin), module in zip(PINNED_IPSW_TRUSTCACHES, apple, strict=True):
+        if len(apple) != len(PINNED_IPSW_TRUSTCACHES):
+            raise SystemExit(f"ERROR: {ipsw_bundle} has {len(apple)} trust caches, {OS_BUILD} has {len(PINNED_IPSW_TRUSTCACHES)}")
+        for (name, pin), module in zip(PINNED_IPSW_TRUSTCACHES, apple):
             if hashlib.sha256(module).hexdigest() != pin:
                 raise SystemExit(f"ERROR: the {name} trust cache is not that of {OS_BUILD}")
         modules = apple + owner

@@ -735,6 +735,33 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertEqual(mod.read_camera_record(runtime / mod.CAMERA_TRUST_RECORD), ["88" * 20])
             self.assertIn("88" * 20, mod.trust_bundle_cdhashes(runtime / "opd2515-owner-trust-gpu.bundle"))
 
+    def test_switch_os_refuses_an_ipsw_with_another_number_of_trust_caches(self) -> None:
+        """The IPSW's trust caches are compared one by one with the pinned ones; a missing or extra one stops the switch."""
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            source = root / "other-runtime"
+            source.mkdir()
+            make_synthetic_trust_bundle(source / "opd2515-owner-trust-gpu.bundle", [[b"\x09" * 20]] * 3 + [[b"\x88" * 20]])
+            make_synthetic_trust_bundle(root / "apple.bundle", [[bytes([value]) * 20] for value in (1, 2)])
+            pins = tuple((name, "00" * 32) for name, _ in mod.PINNED_IPSW_TRUSTCACHES[:3])
+            if len(pins) < 3:
+                pins = pins + tuple((f"extra{n}", "00" * 32) for n in range(3 - len(pins)))
+
+            def bundle_ipsw(cmd, **_kwargs):
+                shutil.copyfile(root / "apple.bundle", cmd[2])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            args = SimpleNamespace(unixnu=unixnu, from_runtime=source, ipsw="unused.ipsw")
+            with patch.object(mod, "PINNED_IPSW_TRUSTCACHES", pins), \
+                    patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]), \
+                    patch.object(mod.subprocess, "run", side_effect=bundle_ipsw), \
+                    patch.object(mod, "ensure_root_policies"), patch.object(mod, "update_local_toml_key"), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                with self.assertRaisesRegex(SystemExit, "has 2 trust caches"):
+                    mod.cmd_switch_os(args)
+
     def test_ota_gpu_trusts_the_recorded_cameras(self) -> None:
         mod = self.mod
         with tempfile.TemporaryDirectory() as td:
