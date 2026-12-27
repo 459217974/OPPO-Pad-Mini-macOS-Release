@@ -6118,6 +6118,7 @@ void recoverWifi() {
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
     const bool joining = gWifi.pendConn.pending || gWifi.staState == OPD_STA_KEYS;
     const uint32_t gen = gWifi.pendConn.pending ? gWifi.pendConn.gen : gWifi.activeConnGen;
+    const bool wasConnected = gWifi.staState == OPD_STA_UP;
     // Keep the normal configure slot writable throughout SSR so a later stop wins.
     gWifi.pendAwdlCfg = opdWifiResumeAwdl(gWifi.awdlVdevUp, gWifi.pendAwdlCfg,
                                          gWifi.pendAwdlCfgEn, gWifi.pendAwdlCfgMode,
@@ -6155,7 +6156,7 @@ void recoverWifi() {
     });
     gWifi.autoInitDone = ready;
     sm8845_usbcon_printf("[wifi] WPSS recovery: %s\r\n", gWifi.autoInitDone ? "ready" : "offline");
-    opd2515_wifi_net_end_recovery(epoch, ready);
+    opd2515_wifi_net_end_recovery(epoch, ready, wasConnected);
     opd2515_wifi_release_recovery();
 }
 

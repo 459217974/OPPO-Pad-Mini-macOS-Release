@@ -1308,7 +1308,7 @@ extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     return epoch;
 }
 
-extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready) {
+extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready, bool wasConnected) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     if (gNet.recovery.current(epoch)) {
@@ -1318,6 +1318,7 @@ extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready) {
         if (gNet.attached) {
             opdWifiNotify(announce, ready, [](bool up) { postDriverAvailable(up); },
                           []() { postEvent(kEvPowerChanged, nullptr, 0u); });
+            opdWifiReportLostLink(ready, gNet.power, wasConnected, []() { postLinkDown(false, 3); });
         }
     }
     IOLockUnlock(gNet.ioctlLock);

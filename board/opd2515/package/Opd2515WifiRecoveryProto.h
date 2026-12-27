@@ -83,6 +83,14 @@ inline bool opdWifiResumeAwdl(bool up, bool pending, int enable, uint32_t mode, 
     return true;
 }
 
+// airportd joins again when it learns that the link went down. During a WPSS restart that attempt fails, and afterwards
+// airportd only scans in the background, so a link that was up before the restart is reported lost again once the
+// firmware can join.
+template <typename LinkDown>
+void opdWifiReportLostLink(bool ready, bool power, bool wasConnected, LinkDown linkDown) {
+    if (ready && power && wasConnected) linkDown();
+}
+
 inline bool opdWifiReady(bool mission, bool wmi, bool htt, bool dp, bool vdev, bool ringFault, bool fatal) {
     return mission && wmi && htt && dp && vdev && !ringFault && !fatal;
 }

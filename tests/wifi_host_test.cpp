@@ -2471,6 +2471,16 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+static void testLostLinkAfterRecovery() {
+    // ready, Wi-Fi switched on, link up before the restart -> one more link-down for airportd
+    for (unsigned bits = 0; bits < 8u; ++bits) {
+        const bool ready = bits & 1u, power = bits & 2u, wasConnected = bits & 4u;
+        unsigned posted = 0;
+        opdWifiReportLostLink(ready, power, wasConnected, [&] { ++posted; });
+        assert(posted == (ready && power && wasConnected ? 1u : 0u));
+    }
+}
+
 static void testWifiRecovery() {
     using Recovery = OpdWifiRecovery;
     bool suppressed = true;
@@ -2701,6 +2711,7 @@ int main() {
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();
+    testLostLinkAfterRecovery();
     testScanCacheRefresh();
     testScanCoverage();
     testKickoutFailover();
