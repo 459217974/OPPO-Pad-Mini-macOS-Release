@@ -779,10 +779,11 @@ __attribute__((noinline))
 bool ensureShmAllocatedLocked() {
     if (gC.shmDesc && gC.shmBase && gC.smmuTblDesc && gC.smmuTblBase) return true;
     if (!gC.shmDesc) {
+        // Rounded up to 16 KiB, the page of the client that maps it, so that its mapping stays inside this buffer.
         gC.shmDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared),
-            kCamShmTotalBytes,
+            (kCamShmTotalBytes + PAGE_MAX_MASK) & ~static_cast<uint32_t>(PAGE_MAX_MASK),
             0x0000000fffffffffULL);
         if (!gC.shmDesc || gC.shmDesc->prepare() != kIOReturnSuccess) {
             if (gC.shmDesc) { gC.shmDesc->release(); gC.shmDesc = nullptr; }

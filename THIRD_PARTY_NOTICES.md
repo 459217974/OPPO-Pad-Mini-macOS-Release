@@ -42,15 +42,18 @@ The following upstream components and derived works are licensed under
 - **onepluspad-2pro-macos** (`https://github.com/yzddmr6/onepluspad-2pro-macos`)
   - `Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.`
   - `drivers/soc/power/PowerSource.cpp` there is adapted from UniXNU-xiaomipad8pro `Sm8750Battery.cpp`: `Copyright (c) 2026 Leo Zhang.`
-  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects), `board/opd2515/patches/xnu/0062-opd2515-work-interval-thread-group.patch`,
+  - Portions adapted in: `board/opd2515/package/Opd2515Battery.cpp` (battery pack and bank objects),
     `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `UfsReset.h`),
-    `board/opd2515/patches/xnu/{0073-opd2515-vm-fault-lock-one-kernel-page.patch,0074-opd2515-vm-64bit-user-16k-pages.patch}`
-    (16 KiB pages for 64-bit processes and the fault range they need, commit `6b9e2943`),
     and the idea of `board/opd2515/patches/xnu/0064-opd2515-slide-pages-in-one-read.patch`,
     `board/opd2515/package/{Opd2515ShadowHash.h,Opd2515ShadowRecord.cpp}` (bounds of the binary property list reader and
     of the local records, `KeyStoreStandIn.cpp`),
     `board/opd2515/package/Opd2515WifiProto.h` (`GroupFrameWatch`: the rule and numbers for a group key lost without a
     handshake, `drivers/soc/wifi/Sm8750Wifi/WifiSta.h` `staGroupFrames`).
+  - XNU patches taken from its patches under `kernel/patches/xnu-12377.121.6/local/`, which are `APSL-2.0` like the XNU
+    they change (full text in [`LICENSES/APSL-2.0.txt`](LICENSES/APSL-2.0.txt)), not `BSD-2-Clause-Patent`:
+    `board/opd2515/patches/xnu/0062-opd2515-work-interval-thread-group.patch` (`SPDX-FileCopyrightText: 2026 EnglandLobster`),
+    `board/opd2515/patches/xnu/{0073-opd2515-vm-fault-lock-one-kernel-page.patch,0074-opd2515-vm-64bit-user-16k-pages.patch}`
+    (16 KiB pages for 64-bit processes and the fault range they need, commit `6b9e2943`).
 - **UniXNU-xiaomipad8pro** (`https://github.com/lenzhang/UniXNU-xiaomipad8pro`)
   - `Copyright (c) 2026 Leo Zhang.`
   - Portions adapted in: `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `RootRecover.h`).

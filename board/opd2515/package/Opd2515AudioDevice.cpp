@@ -346,10 +346,12 @@ bool Opd2515AudioDevice::initDevice(bool input, bool dp) {
     iceaud::slewReset(slew, volWant);
     lock = IOLockAlloc();
     ownLock = IOLockAlloc();
-    statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, page_size, page_size);
+    // Clients map these in 16 KiB pages, so each spans whole 16 KiB and the mapping stays inside the buffer
+    // (the ring's pages come to 32 KiB stereo and 16 KiB mono).
+    statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, PAGE_MAX_SIZE, page_size);
     ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, kRingFrames * 2u * channels(), page_size);
     if (!lock || !ownLock || !statusMemory || !ring) return false;
-    bzero(statusMemory->getBytesNoCopy(), page_size);
+    bzero(statusMemory->getBytesNoCopy(), PAGE_MAX_SIZE);
     bzero(ring->getBytesNoCopy(), ring->getLength());
     return true;
 }

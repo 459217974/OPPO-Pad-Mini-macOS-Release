@@ -2086,6 +2086,29 @@ int main(void) {
             text = (XNU_DIR / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"^\+.*SIXTEENK_PAGE_(?:MASK|SHIFT)", name)
 
+    def test_user_mapped_kernel_buffers_span_whole_16k_pages(self) -> None:
+        """A buffer of the 4 KiB kernel mapped into a 16 KiB map is mapped up to the next 16 KiB of its VM object
+        (vm_map_copy_adjust_to_target). The pages past the buffer are zero-filled on a touch and later handed to a
+        compressor pager sized for the buffer alone. Every buffer a user client hands out spans whole 16 KiB."""
+        package = BOARD_DIR / "package"
+        agx = (package / "Opd2515AgxAccelerator.cpp").read_text(encoding="utf-8")
+        stat = agx[agx.index("agx_stat_page(void)\n{"):]
+        self.assertRegex(stat[:stat.index("\n}\n")], r"kIOMemoryKernelUserShared, PAGE_MAX_SIZE, PAGE_SIZE\);")
+        audio = (package / "Opd2515AudioDevice.cpp").read_text(encoding="utf-8")
+        self.assertIn("statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, PAGE_MAX_SIZE,", audio)
+        self.assertIn("ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kShared, kRingFrames * 2u * channels(),", audio)
+        periods, period = map(int, re.search(r"kRingFrames\s*=\s*(\d+)u\s*\*\s*(\d+)u", audio).groups())
+        frames = periods * period
+        for name in ("kChannels", "kMicChannels"):
+            channels = int(re.search(rf"\b{name}\s*=\s*(\d+)u", audio).group(1))
+            ring_pages = -(-frames * 2 * channels // 4096) * 4096
+            self.assertEqual(ring_pages % 16384, 0, name)
+        awdl = (package / "Opd2515WifiAwdlIoucRing.h").read_text(encoding="utf-8")
+        for name in ("OPD_AWDL_IOUC_RING_BYTES", "OPD_AWDL_IOUC_STATE_BYTES"):
+            self.assertEqual(int(re.search(rf"#define {name}\s+(\d+)u", awdl).group(1)) % 16384, 0, name)
+        camera = (package / "Opd2515Camera.cpp").read_text(encoding="utf-8")
+        self.assertIn("(kCamShmTotalBytes + PAGE_MAX_MASK) & ~static_cast<uint32_t>(PAGE_MAX_MASK),", camera)
+
     def test_fault_locks_one_kernel_page(self) -> None:
         """A fault in a 16 KiB map on the 4 KiB kernel locks from the touched 4 KiB page to at most the end of its 16 KiB page.
         Behind that page may be the next slot of guarded objects; a lock that reaches into it kills the process."""

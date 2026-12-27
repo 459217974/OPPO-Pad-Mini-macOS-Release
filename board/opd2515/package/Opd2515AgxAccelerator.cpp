@@ -1333,11 +1333,12 @@ agx_stat_page(void)
 	if (agx_stat_md == NULL && agx_clients_lock_get() != NULL) {
 		IOLockLock(agx_clients_lock);
 		if (agx_stat_md == NULL) {
+			/* 16 KiB, the page of the processes that map it: their mapping then stays inside this buffer */
 			IOBufferMemoryDescriptor * md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut |
-			    kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
+			    kIOMemoryKernelUserShared, PAGE_MAX_SIZE, PAGE_SIZE);
 
 			if (md != NULL) {
-				bzero(md->getBytesNoCopy(), PAGE_SIZE);
+				bzero(md->getBytesNoCopy(), PAGE_MAX_SIZE);
 				opd2515_gpu_agx_stat(md->getBytesNoCopy());
 				agx_stat_md = md;
 			}
