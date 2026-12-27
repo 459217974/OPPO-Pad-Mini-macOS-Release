@@ -397,7 +397,8 @@ struct UcsiSm {
     bool      statusRetry;    // reread the status once its failed read is acknowledged
     uint8_t   statusRetries;
     bool      restartPending; // a notification arrived in kUcsiFailed
-    uint8_t   restarts;       // restarts since the last valid status
+    uint8_t   restarts;       // restarts since the last valid status, up to kUcsiRestartMaxShift + 1
+    uint32_t  budgetPolls;    // quiet ticks of the init, see ucsiInitSilent
     UcsiConnectorStatus conn;
 };
 
@@ -420,25 +421,37 @@ constexpr uint32_t kUcsiMaxPolls = 250u; // 250 * 20 ms = 5 s
 constexpr uint32_t kUcsiStatusMaxPolls = 22u;
 constexpr uint32_t kUcsiBackoffMs = 250u;
 constexpr uint8_t  kUcsiStatusMaxRetries = 2u;
-// Restart delay doubles from 1 s to 32 s until a status read succeeds.
+// Restart delay doubles from 1 s to 32 s until a status read succeeds. A failed init restarts by
+// itself up to and including the 32 s step; after that a notification, pmic-glink UP or an OTG/VBUS
+// operation starts a session.
 constexpr uint32_t kUcsiRestartMs = 1000u;
 constexpr uint8_t  kUcsiRestartMaxShift = 5u;
+// An init that gets no answer for 20 tick intervals of 250 ms fails on the 20th.
+constexpr uint32_t kUcsiInitSilentPolls = 19u;
 
 // The partner object may be stale here, so silence must expire it.
 static inline bool ucsiStatusOutstanding(const UcsiSm &u) {
     return u.state == kUcsiAskStatus || (u.state == kUcsiAckStatus && u.statusRetry);
 }
 
+// The init waits for an answer to its last command. Silence here is bounded across the init steps;
+// a not yet complete answer sets polling and is reread every 20 ms within kUcsiMaxPolls per step.
+static inline bool ucsiInitSilent(const UcsiSm &u) {
+    return !u.polling && u.state >= kUcsiFirstRead && u.state < kUcsiAskStatus;
+}
+
 static inline uint32_t ucsiPollDelayMs(const UcsiSm &u) {
-    if (u.state == kUcsiFailed) return kUcsiRestartMs << u.restarts;
-    if (u.txBackoff) return kUcsiBackoffMs;
+    if (u.state == kUcsiFailed) {
+        return kUcsiRestartMs << (u.restarts < kUcsiRestartMaxShift ? u.restarts : kUcsiRestartMaxShift);
+    }
+    if (u.txBackoff || ucsiInitSilent(u)) return kUcsiBackoffMs;
     if (!ucsiStatusOutstanding(u)) return 20u;
     return u.polls < 4u ? 20u << u.polls : kUcsiBackoffMs;
 }
 
 static inline bool ucsiNeedsTick(const UcsiSm &u) {
     // Cover silence before the first ACK as well as a lost retry.
-    return u.polling || ucsiStatusOutstanding(u) || u.restartPending;
+    return u.polling || ucsiStatusOutstanding(u) || u.restartPending || ucsiInitSilent(u);
 }
 
 static inline uint32_t ucsiStart(UcsiSm *u, uint8_t *out) {
@@ -658,15 +671,22 @@ static inline uint32_t ucsiTick(UcsiSm *u, uint8_t *out) {
         const uint8_t restarts = u->restarts;
         const uint32_t n = ucsiStart(u, out);
         u->generation = generation;
-        u->restarts   = restarts < kUcsiRestartMaxShift ? static_cast<uint8_t>(restarts + 1u) : restarts;
+        u->restarts   = restarts <= kUcsiRestartMaxShift ? static_cast<uint8_t>(restarts + 1u) : restarts;
         return n;
     }
     u->txBackoff = false;
-    if (++u->polls > (ucsiStatusOutstanding(*u) ? kUcsiStatusMaxPolls : kUcsiMaxPolls)) {
+    const bool silentInit = ucsiInitSilent(*u);
+    const bool init = u->state >= kUcsiFirstRead && u->state < kUcsiAskStatus;
+    const uint32_t limit = silentInit                ? kUcsiInitSilentPolls :
+                           ucsiStatusOutstanding(*u) ? kUcsiStatusMaxPolls : kUcsiMaxPolls;
+    if ((silentInit ? ++u->budgetPolls : ++u->polls) > limit) {
         ucsiInvalidatePartner(u);
         u->state   = kUcsiFailed;
         u->polling = false;
         u->retryWrite = false;
+        // The firmware notifies only after an init has enabled notifications, so a failed init
+        // cannot wait for one.
+        u->restartPending = init && u->restarts <= kUcsiRestartMaxShift;
         return 0u;
     }
     // A retry can be lost, including a failed GLINK send. Keep its timer

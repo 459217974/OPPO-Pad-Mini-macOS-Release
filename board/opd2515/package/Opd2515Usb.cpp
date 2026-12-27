@@ -928,8 +928,11 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
         const bool prevValid   = gUsb.ucsi.statusValid;
         const UcsiState prev = gUsb.ucsi.state;
         const bool wasPolling = ucsiNeedsTick(gUsb.ucsi);
+        const bool wasSilentInit = ucsiInitSilent(gUsb.ucsi);
         const uint32_t outLen  = ucsiReceive(&gUsb.ucsi, data, len, gUsb.txBuf);
-        sendAndArmUcsi(outLen, wasPolling && prev == gUsb.ucsi.state);
+        // An incomplete init answer moves the 250 ms silence timer up to the 20 ms reread.
+        const bool keepTimer = wasPolling && prev == gUsb.ucsi.state && !(wasSilentInit && gUsb.ucsi.polling);
+        sendAndArmUcsi(outLen, keepTimer);
         if (prevValid != gUsb.ucsi.statusValid || (gUsb.ucsi.statusValid && gUsb.ucsi.conn.rawStatus != prevRaw)) {
             sm8845_usbcon_printf("[usb] conn-chg: gen=%u present=%u partner=%s src=%u opmode=%u raw=0x%08x\r\n",
                                  gUsb.ucsi.generation, gUsb.ucsi.conn.connected ? 1u : 0u,
