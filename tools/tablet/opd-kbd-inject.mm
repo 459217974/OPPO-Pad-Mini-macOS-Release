@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <vector>
 
 #include "Opd2515KbdProto.h"
 
@@ -36,9 +37,9 @@ static IOHIDDeviceRef openCtrlDevice(IOHIDManagerRef *outMgr) {
     }
     CFSetRef devs = IOHIDManagerCopyDevices(mgr);
     IOHIDDeviceRef found = NULL;
-    if (devs && CFSetGetCount(devs) > 0) {
-        IOHIDDeviceRef arr[4] = {};
-        CFSetGetValues(devs, (const void **)arr);
+    std::vector<IOHIDDeviceRef> arr(devs ? (size_t)CFSetGetCount(devs) : 0u, NULL);
+    if (!arr.empty()) {
+        CFSetGetValues(devs, (const void **)arr.data());
         found = arr[0];
         CFRetain(found);
         IOReturn orc = IOHIDDeviceOpen(found, kIOHIDOptionsTypeNone);
