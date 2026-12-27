@@ -1249,6 +1249,27 @@ public struct OPDParsedUnixnuToml: Equatable, Sendable {
     public var bootGuardPlatform: String = ""
     public var entryArgs: [String: String] = [:]
     public var entryPaths: [String: String] = [:]
+    public var entryTypes: [String: String] = [:]
+    /// Entry ids in file order.
+    public var entryOrder: [String] = []
+
+    /// The `[boot] default` entry when it is the startup-disk picker (`Picker/UniXNUPicker.efi`, an efi entry), else "".
+    public var pickerDefaultEntry: String {
+        guard entryTypes[defaultEntry] == "efi", let path = entryPaths[defaultEntry] else { return "" }
+        let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map { $0.lowercased() } ?? ""
+        return name == "unixnupicker.efi" ? defaultEntry : ""
+    }
+
+    /// The entry that boots when nobody chooses one. With the picker as `[boot] default`, that is the picker's `default=`
+    /// argument, else the first xnu entry that is not the fallback (UniXNU's PickerOptions()); otherwise `[boot] default`.
+    public var startEntry: String {
+        let picker = pickerDefaultEntry
+        if picker.isEmpty { return defaultEntry }
+        for token in (entryArgs[picker] ?? "").split(whereSeparator: { $0 == " " || $0 == "\t" }) where token.hasPrefix("default=") {
+            return String(token.dropFirst("default=".count))
+        }
+        return entryOrder.first { entryTypes[$0] == "xnu" && $0 != fallbackEntry } ?? fallbackEntry
+    }
 }
 
 public enum OPDUnixnuToml {
@@ -1285,11 +1306,13 @@ public enum OPDUnixnuToml {
         return merged
     }
 
-    /// The arguments for the next slot: the release's, with what the user added to the entry that starts now (the default
-    /// entry, else the next one).
+    /// The arguments for the next slot: the release's, with what the user added to the entry that starts now (startEntry
+    /// when it is an xnu entry, else the next one).
     public static func stageNextArgs(_ existing: String, release: String, managedKeys: Set<String> = []) throws -> String {
         let parsed = parse(existing)
-        let current = parsed.entryArgs[parsed.defaultEntry] ?? parsed.entryArgs["macos-next"] ?? ""
+        let start = parsed.startEntry
+        let fromStart = (parsed.entryTypes[start] ?? "xnu") == "xnu" ? parsed.entryArgs[start] : nil
+        let current = fromStart ?? parsed.entryArgs["macos-next"] ?? ""
         return try mergeBootArgs(current: current, release: release, managedKeys: managedKeys)
     }
 
@@ -1329,14 +1352,19 @@ public enum OPDUnixnuToml {
         var curArgs: String? = nil
         var curPath: String? = nil
 
+        var curType: String? = nil
+
         func flushEntry() {
             if !curEntryId.isEmpty {
                 if let a = curArgs { res.entryArgs[curEntryId] = a }
                 if let p = curPath { res.entryPaths[curEntryId] = p }
+                if let t = curType { res.entryTypes[curEntryId] = t }
+                res.entryOrder.append(curEntryId)
             }
             curEntryId = ""
             curArgs = nil
             curPath = nil
+            curType = nil
         }
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
@@ -1360,6 +1388,7 @@ public enum OPDUnixnuToml {
                 case "id":   curEntryId = unquote(v)
                 case "args": curArgs = unquote(v)
                 case "path": curPath = unquote(v)
+                case "type": curType = unquote(v)
                 default: break
                 }
             }
@@ -1368,8 +1397,17 @@ public enum OPDUnixnuToml {
         return res
     }
 
+    /// The picker's arguments with `default=<entry>` first and every other `default=` removed.
+    public static func pickerArgs(_ current: String, defaultEntry: String) -> String {
+        let rest = current.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .filter { !$0.hasPrefix("default=") }.map(String.init)
+        return (["default=\(defaultEntry)"] + rest).joined(separator: " ")
+    }
+
     /// Updates `[boot]` (`default`, enforcing `fallback = "macos-stable"` & `max_failures = 2`)
     /// and optionally updates ONLY `args = "..."` for `targetEntryId`.
+    /// When `[boot] default` is the startup-disk picker (pickerDefaultEntry), `[boot] default` stays the picker and
+    /// `defaultEntry` goes into the picker entry's `default=` argument instead, which is what the picker boots.
     /// Leaves every other `[[entry]]` (including `macos-stable` during stage-next) untouched.
     public static func patch(
         _ existing: String,
@@ -1398,6 +1436,24 @@ public enum OPDUnixnuToml {
         var sawTargetEntry = (targetEntryId == nil)
         var replacedArgs = (targetEntryId == nil || newArgs == nil)
 
+        let pickerId = parse(existing).pickerDefaultEntry
+        var entryIsPicker = false
+        var entryIdIndex: Int? = nil
+        var entryArgsIndex: Int? = nil
+
+        // Called at the end of each [[entry]] block: puts defaultEntry into the picker's default= argument.
+        func finishEntry() {
+            defer { entryIsPicker = false; entryIdIndex = nil; entryArgsIndex = nil }
+            guard entryIsPicker else { return }
+            if let i = entryArgsIndex, let (_, v) = splitKeyVal(out[i]) {
+                let indent = String(out[i].prefix(while: { $0 == " " || $0 == "\t" }))
+                out[i] = indent + "args = \"\(pickerArgs(unquote(v), defaultEntry: defaultEntry))\""
+            } else if let i = entryIdIndex {
+                let indent = String(out[i].prefix(while: { $0 == " " || $0 == "\t" }))
+                out.insert(indent + "args = \"\(pickerArgs("", defaultEntry: defaultEntry))\"", at: i + 1)
+            }
+        }
+
         func flushBootKeys() {
             if !wroteDefault {
                 out.append("default = \"\(defaultEntry)\"")
@@ -1421,6 +1477,7 @@ public enum OPDUnixnuToml {
             let s = line.trimmingCharacters(in: .whitespaces)
             if s.hasPrefix("[") {
                 if inBoot { flushBootKeys() }
+                if inEntry { finishEntry() }
                 inBoot = (s == "[boot]")
                 if inBoot { sawBoot = true }
                 inEntry = (s == "[[entry]]")
@@ -1432,7 +1489,7 @@ public enum OPDUnixnuToml {
             if inBoot, let (k, _) = splitKeyVal(s) {
                 switch k {
                 case "default":
-                    out.append("default = \"\(defaultEntry)\"")
+                    out.append(pickerId.isEmpty ? "default = \"\(defaultEntry)\"" : line)
                     wroteDefault = true
                     continue
                 case "fallback":
@@ -1454,6 +1511,15 @@ public enum OPDUnixnuToml {
                 }
             }
 
+            if inEntry, !pickerId.isEmpty, let (k, v) = splitKeyVal(s) {
+                if k == "id" {
+                    entryIsPicker = (unquote(v) == pickerId)
+                    entryIdIndex = out.count
+                } else if k == "args" {
+                    entryArgsIndex = out.count
+                }
+            }
+
             if inEntry, let wantId = targetEntryId, let (k, v) = splitKeyVal(s) {
                 if k == "id" && unquote(v) == wantId {
                     matchedTarget = true
@@ -1472,6 +1538,7 @@ public enum OPDUnixnuToml {
         }
 
         if inBoot { flushBootKeys() }
+        if inEntry { finishEntry() }
         if !sawBoot { throw OPDUnixnuTomlError.missingBootSection }
         if let wantId = targetEntryId {
             if !sawTargetEntry { throw OPDUnixnuTomlError.missingEntry(wantId) }

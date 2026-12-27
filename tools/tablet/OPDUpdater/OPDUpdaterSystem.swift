@@ -1202,6 +1202,7 @@ public final class OPDUpdaterEngine {
         let espDev = OPDSystemProbe.findEspBsdDevice() ?? ""
 
         var defaultEntry = ""
+        var startEntry = ""
         var fallbackEntry = ""
         var maxFailures = 0
         var hashes: [String: String] = [:]
@@ -1212,6 +1213,7 @@ public final class OPDUpdaterEngine {
                 if let txt = try? String(contentsOf: tomlURL, encoding: .utf8) {
                     let parsed = OPDUnixnuToml.parse(txt)
                     defaultEntry = parsed.defaultEntry
+                    startEntry = parsed.startEntry
                     fallbackEntry = parsed.fallbackEntry
                     maxFailures = parsed.maxFailures
                 }
@@ -1224,9 +1226,9 @@ public final class OPDUpdaterEngine {
             currentSlot = "ramdisk"
         } else if bootGuard.slot == "next" || bootGuard.slot == "stable" {
             currentSlot = bootGuard.slot
-        } else if defaultEntry == "macos-next" {
+        } else if startEntry == "macos-next" {
             currentSlot = "next"
-        } else if defaultEntry == "macos-stable" {
+        } else if startEntry == "macos-stable" {
             currentSlot = "stable"
         } else {
             currentSlot = "unknown"
@@ -1612,7 +1614,7 @@ public final class OPDUpdaterEngine {
                         if rel.localizedCaseInsensitiveContains("kernel-next") && !nextTouched {
                             // Until every file of the next slot is in place, the tablet has to start the stable slot.
                             let stableKernel = uniDir.appendingPathComponent("Payloads/kernel-stable.macho")
-                            if OPDUnixnuToml.parse(existingToml).defaultEntry != "macos-stable",
+                            if OPDUnixnuToml.parse(existingToml).startEntry != "macos-stable",
                                FileManager.default.fileExists(atPath: stableKernel.path) {
                                 try writeBootConfig(OPDUnixnuToml.patchForRollback(existingToml), to: tomlURL)
                                 sync()
@@ -2146,7 +2148,7 @@ public final class OPDUpdaterEngine {
             let patched = try OPDUnixnuToml.patchForPromoteStable(existingToml, stableArgs: nextArgs)
             removeUnfinishedCopies(in: uniDir)
             // The default can be the stable slot here, after a rollback for example. While its files change, the next slot starts.
-            if parsed.defaultEntry != "macos-next" {
+            if parsed.startEntry != "macos-next" {
                 try writeBootConfig(OPDUnixnuToml.patch(existingToml, defaultEntry: "macos-next"), to: tomlURL)
                 sync()
             }

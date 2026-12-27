@@ -22,7 +22,12 @@ entry, so nothing in efisp, abl or the boot slots changes.
   - `default=<id>`: read only when `[boot] default` names the picker itself
     (see below). Otherwise the countdown starts `[boot] default`, the key the
     updater rewrites on stage, rollback and promote, and `default=` is
-    ignored with a log line.
+    ignored with a log line;
+  - `timeout=<seconds>` (`-1` waits for a key, `0` to `60`): the picker's
+    countdown, under the same rule as `default=`. Otherwise the countdown is
+    `[boot] timeout`, except that a `[boot] timeout` of 0 becomes 5 s in the
+    picker: 0 tells the first UniXNU to boot its default at once, and the
+    picker only runs because it is that default or because someone chose it.
 - **Itself.** An entry whose path is the running image on its own volume is left
   out of the picker and refused at boot. When the toml default names the
   picker, the picker counts down to `default=` (an entry without `confirm`)
@@ -156,24 +161,59 @@ is written outside `unixnu_esp` (p17). Rollback is copying the saved
    Neither path writes efisp, abl or the slots. Outside this recovery,
    `fastboot boot` is not part of the test.
 
-## Before the picker can be the default
+## The picker as the default
 
-The test above keeps the old menu as the default. Making `picker` the
-`[boot] default` is blocked until these are dealt with:
+The first UniXNU then starts the picker at once and the picker counts down:
 
-- **A missing or failing picker stops the boot.** When an efi entry returns
-  or fails to load, UniXNU shows its menu again without the countdown, and
-  with an input device present (the volume keys count) it waits for a key.
-  If `Picker/UniXNUPicker.efi` is missing (the deploy and OTA scripts do not
-  copy it) or LoadImage fails, every unattended boot stops at the text menu.
-  The fix belongs in the UniXNU that BDS starts (count down to a non-picker
-  entry after the default efi entry fails), and that file,
-  `persist/efisp/UniXNU.efi`, stays the release build.
-- **The updater copies the default entry's args into kernel args.**
-  `stageNextArgs` (`OPDUpdaterCore.swift`) merges `entryArgs[defaultEntry]`,
-  so with `default = "picker"` the tokens `default=` and `rotate=` would end
-  up in the next kernel's boot-args. It also writes `default` on stage,
-  rollback and promote, which removes a picker default.
-- **Boot Guard after a trip.** The first UniXNU boots the fallback directly
-  without showing the picker; that is the intended behaviour, but it means
-  the picker is not shown on those boots.
+```toml
+[boot]
+timeout = 0
+default = "picker"
+fallback = "macos-stable"
+max_failures = 2
+
+[[entry]]
+id = "picker"
+title = "Startup Disk"
+type = "efi"
+path = "Picker/UniXNUPicker.efi"
+args = "default=macos-next timeout=3 rotate=90"
+```
+
+The other `[boot]` keys and entries stay as they are.
+
+- **What shows at power-on.** The release `UniXNU.efi` draws its menu frame
+  once even with `timeout = 0`, then starts the picker; the frame stays on the
+  screen until the picker's first frame, about 0.35 s in QEMU. There is no
+  countdown and no wait in the text menu.
+- **Boot Menu** returns to the text menu without a countdown; it waits for a
+  key (the volume keys count as an input device). Choosing "Startup Disk"
+  there starts the picker again, with its countdown.
+- **Boot Guard.** After a trip the first UniXNU boots the fallback directly,
+  without the picker. Before a trip, the picker arms the cell when it boots
+  xnu, as with the picker as an ordinary entry.
+- **A missing or failing picker stops the boot.** If
+  `Picker/UniXNUPicker.efi` is missing or does not load, the first UniXNU
+  shows its menu without a countdown and waits for a key; nothing boots
+  unattended. Choosing an entry there works. The deploy and OTA scripts do not
+  copy the picker, so keep it in place when p17 is rewritten. Changing this
+  needs the first UniXNU (`persist/efisp/UniXNU.efi`), which stays the release
+  build.
+- **The updater.** `OPDUnixnuToml` sees the picker as the default
+  (`pickerDefaultEntry`) and works with the entry it boots (`startEntry`): the
+  picker's `default=`, or the first xnu entry that is not the fallback.
+  Stage, rollback and promote leave `[boot] default = "picker"` and write the
+  slot into the picker's `default=`; `stageNextArgs` takes the hand-added
+  arguments of that slot, never the picker's `args`. An updater whose
+  `OPDUnixnuToml` has no `startEntry` replaces `[boot] default` (the picker
+  then does not start, and with `timeout = 0` the text menu shows only after
+  a failed boot) and, on stage, adds `default=`, `timeout=` and `rotate=` to
+  the next kernel's boot-args while dropping the arguments added by hand to
+  `macos-next`. With such an updater installed, do not stage, roll back or
+  promote while the picker is the default. `scripts/prepare_esp_upgrade.py` resolves the entry
+  that starts now the same way (`start_entry`); its `--os-change first-boot`
+  refuses a picker default, and `--os-change finish` sets
+  `[boot] default = "macos-stable"`, which replaces the picker.
+- **Rollback to the text menu as the default:** set `timeout = 3` and
+  `default = "macos-next"` again (or `"macos-stable"`); the picker entry may
+  keep its args, which are then ignored.

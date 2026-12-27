@@ -321,6 +321,92 @@ private func testUserBootArgsSurviveAnUpdate() {
     expect(oldState.managedBootArgKeys == nil, "a state file from before has no keys")
 }
 
+/// With the startup-disk picker as `[boot] default`, the updater keeps it and steers the picker's `default=` argument.
+private func testPickerAsDefaultEntry() {
+    let toml = """
+    version = 1
+
+    [boot]
+    timeout = 0
+    default = "picker"
+    fallback = "macos-stable"
+    max_failures = 2
+    boot_guard_platform = "qcom-sm8845"
+
+    [[entry]]
+    id = "macos-stable"
+    type = "xnu"
+    path = "Payloads/kernel-stable.macho"
+    args = "cpus=8 stable-old=1"
+
+    [[entry]]
+    id = "macos-next"
+    type = "xnu"
+    path = "Payloads/kernel-next.macho"
+    args = "cpus=8 aks-lock=0"
+
+    [[entry]]
+    id = "opd-android"
+    type = "efi"
+    path = "Tools/ABL_normal.efi"
+
+    [[entry]]
+    id = "picker"
+    title = "Startup Disk"
+    type = "efi"
+    path = "Picker/UniXNUPicker.efi"
+    args = "default=macos-next timeout=3 rotate=90"
+    """
+    let p = OPDUnixnuToml.parse(toml)
+    expect(p.pickerDefaultEntry == "picker" && p.startEntry == "macos-next", "the picker's default= is what starts")
+    expect(p.entryOrder == ["macos-stable", "macos-next", "opd-android", "picker"], "entries in file order")
+
+    // The picker's own arguments never reach a kernel; what the user added to the entry that starts stays.
+    let release = "cpus=8 debug=0x14e"
+    let next = try! OPDUnixnuToml.stageNextArgs(toml, release: release)
+    expect(next == "cpus=8 debug=0x14e aks-lock=0", "stage-next takes the args of the picker's default, got \(next)")
+
+    let staged = try! OPDUnixnuToml.patchForStageNext(toml, nextArgs: next)
+    let ps = OPDUnixnuToml.parse(staged)
+    expect(ps.defaultEntry == "picker", "stage-next keeps the picker as [boot] default")
+    expect(ps.entryArgs["picker"] == "default=macos-next timeout=3 rotate=90", "stage-next points the picker at next")
+    expect(ps.entryArgs["macos-next"] == next && ps.entryArgs["macos-stable"] == "cpus=8 stable-old=1", "slot args")
+    expect(staged.contains("timeout = 0"), "timeout is left alone")
+
+    let rolled = try! OPDUnixnuToml.patchForRollback(staged)
+    let pr = OPDUnixnuToml.parse(rolled)
+    expect(pr.defaultEntry == "picker" && pr.startEntry == "macos-stable", "rollback makes the picker boot stable")
+    expect(pr.entryArgs["picker"] == "default=macos-stable timeout=3 rotate=90", "rollback keeps the picker's other args")
+    expect(rolled.components(separatedBy: "\n").count == toml.components(separatedBy: "\n").count, "no line added or lost")
+
+    let promoted = try! OPDUnixnuToml.patchForPromoteStable(staged, stableArgs: next)
+    let pp = OPDUnixnuToml.parse(promoted)
+    expect(pp.defaultEntry == "picker" && pp.startEntry == "macos-stable", "promote makes the picker boot stable")
+    expect(pp.entryArgs["macos-stable"] == next, "promote copies next's args")
+
+    // A picker entry without args gets one; without default= it counts down to the first xnu entry not the fallback.
+    let bare = toml.replacingOccurrences(of: "\nargs = \"default=macos-next timeout=3 rotate=90\"", with: "")
+    expect(OPDUnixnuToml.parse(bare).entryArgs["picker"] == nil, "test toml: picker without args")
+    expect(OPDUnixnuToml.parse(bare).startEntry == "macos-next", "no default=: first xnu entry that is not the fallback")
+    let bareRolled = OPDUnixnuToml.parse(try! OPDUnixnuToml.patchForRollback(bare))
+    expect(bareRolled.entryArgs["picker"] == "default=macos-stable", "rollback adds default= to a picker without args")
+    expect(bareRolled.entryArgs["opd-android"] == nil, "other efi entries stay without args")
+
+    // Another efi entry as default is not the picker: [boot] default is written as before, and stage-next uses next.
+    let android = toml.replacingOccurrences(of: "default = \"picker\"", with: "default = \"opd-android\"")
+    expect(OPDUnixnuToml.parse(android).pickerDefaultEntry == "", "only Picker/UniXNUPicker.efi counts as the picker")
+    expect(try! OPDUnixnuToml.stageNextArgs(android, release: release) == "cpus=8 debug=0x14e aks-lock=0",
+           "an efi default never gives kernel args")
+    expect(OPDUnixnuToml.parse(try! OPDUnixnuToml.patchForRollback(android)).defaultEntry == "macos-stable",
+           "a non-picker default is replaced")
+
+    // CRLF files keep CRLF.
+    let crlf = toml.replacingOccurrences(of: "\n", with: "\r\n")
+    let crlfRolled = try! OPDUnixnuToml.patchForRollback(crlf)
+    expect(!crlfRolled.replacingOccurrences(of: "\r\n", with: "").contains("\n"), "CRLF kept")
+    expect(OPDUnixnuToml.parse(crlfRolled).entryArgs["picker"] == "default=macos-stable timeout=3 rotate=90", "CRLF picker")
+}
+
 private func testDeferredCommitAndRollbackStateMachine() {
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
 
@@ -867,11 +953,12 @@ struct OtaUpdaterSwiftTestMain {
         testDifferentialPlanner()
         testDualSlotUnixnuTomlPatcher()
         testUserBootArgsSurviveAnUpdate()
+        testPickerAsDefaultEntry()
         testDeferredCommitAndRollbackStateMachine()
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
         testFileHashReleasesChunks()
-        print("PASS: ota_updater_swift_test (11/11 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, hand-added boot args, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
+        print("PASS: ota_updater_swift_test (12/12 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, hand-added boot args, picker as default entry, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
     }
 }

@@ -77,6 +77,23 @@ class MergeBootArgs(unittest.TestCase):
         self.assertEqual(peu.entry_args(patched, "macos-next"), RELEASE + " aks-lock=0")
         self.assertEqual(peu.entry_args(patched, "macos-stable"), "cpus=8 aks-lock=0")
 
+    def test_picker_default_gives_the_args_of_the_entry_it_boots(self) -> None:
+        picker = TOML.replace('default = "macos-stable"', 'default = "picker"\nfallback = "macos-stable"') + """
+[[entry]]
+id = "picker"
+type = "efi"
+path = "Picker/UniXNUPicker.efi"
+args = "default=macos-stable timeout=3 rotate=90"
+"""
+        self.assertEqual(peu.start_entry(picker), "macos-stable")
+        self.assertEqual(peu.slot_args(picker, "macos-next", RELEASE), RELEASE + " aks-lock=0")
+        no_option = picker.replace('args = "default=macos-stable timeout=3 rotate=90"', 'args = "rotate=90"')
+        self.assertEqual(peu.start_entry(no_option), "macos-next")
+        self.assertEqual(peu.slot_args(no_option, "macos-next", RELEASE), RELEASE)
+        other_efi = picker.replace("Picker/UniXNUPicker.efi", "Tools/ABL_normal.efi")
+        self.assertIsNone(peu.start_entry(other_efi))
+        self.assertEqual(peu.slot_args(other_efi, "macos-next", RELEASE), RELEASE)
+
     def test_retired_keys_match_the_updater_and_board(self) -> None:
         swift = (ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift").read_text(encoding="utf-8")
         m = re.search(r"retiredBootArgKeys: Set<String> = \[([^\]]*)\]", swift)
