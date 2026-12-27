@@ -2525,6 +2525,106 @@ int main(void) {
            .replace("@LOOP@", loop).replace("@STORE@", store).replace("@CHECK@", check).replace("@COPY@", copy)
            .replace("@ADVANCE@", advance))
 
+    def test_file_reads_zeros_past_end_in_last_16k(self) -> None:
+        """Maps of 64-bit processes have 16 KiB pages and the kernel pages 4 KiB. The 4 KiB pages of a file's last
+        16 KiB page that lie wholly past its end have no data in the file system; vnode_pagein() zero-fills them in the
+        cache instead of failing the read (SIGBUS), and ubc_setsize() drops them when the file shrinks."""
+        name = "0080-opd2515-vm-file-zeros-past-end-in-last-16k.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), ["bsd/kern/ubc_subr.c", "bsd/vm/vnode_pager.c"])
+        hunks = _patch_hunks(name)
+        before = "".join(b for b, _ in hunks)
+        after = "".join(a for _, a in hunks)
+        func = after[after.index("static bool\nvnode_pagein_after_end(\n"):]
+        func = func[:func.index("\n}\n") + 3]
+        # called for the page the fault needs, with no UPL yet, before either way of asking the file system
+        call = "\t\tif (vnode_pagein_after_end(vp, f_offset + upl_offset, &result)) {\n\t\t\terror = result;\n\t\t\tgoto out;\n\t\t}\n"
+        site = next(a for b, a in hunks if "VFC_VFSVNOP_PAGEINV2" in b)
+        self.assertEqual(site.count(call), 1)
+        # right after the MAX_UPL_SIZE_BYTES check of the branch without a UPL
+        self.assertTrue(site.startswith("\t\t\terror  = PAGER_ERROR;\n\t\t\tgoto out;\n\t\t}\n" + call), site)
+        self.assertLess(site.index(call), site.index("\t\tif (vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSVNOP_PAGEINV2) {\n"))
+        self.assertIn("\tolastpgend = round_page_64(osize);\n", before)
+        olast = re.search(r"\n\tolastpgend = ([^;]+);\n", after).group(1)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define PAGE_SIZE 4096
+#define PAGE_MASK 4095
+#define PAGE_MAX_MASK 16383ull
+#define round_page_64(x) (((uint64_t)(x) + PAGE_MASK) & ~(uint64_t)PAGE_MASK)
+#define vm_map_round_page(x, pgmask) (((uint64_t)(x) + (pgmask)) & ~(uint64_t)(pgmask))
+typedef uint64_t vm_object_offset_t;
+typedef int64_t off_t_;
+enum { PAGER_SUCCESS = 0, PAGER_ABSENT = 1, UPL_UBC_PAGEIN = 1, UPL_RET_ONLY_ABSENT = 2, VM_KERN_MEMORY_FILE = 3,
+       UPL_ABORT_FREE_ON_EMPTY = 1, UPL_COMMIT_CLEAR_DIRTY = 1, UPL_COMMIT_FREE_ON_EMPTY = 2 };
+/* one page of a file's cache and the file's size */
+struct vnode { uint64_t size, grows_to; bool no_upl, present, valid, held; int zeroed, committed, aborted; };
+typedef struct vnode *upl_t;
+typedef struct vnode upl_page_info_t;
+static uint64_t ubc_getsize(struct vnode *vp) { return vp->size; }
+static int ubc_create_upl_kernel(struct vnode *vp, uint64_t off, int size, upl_t *upl, upl_page_info_t **pl, int flags, int tag) {
+    assert(!(off & PAGE_MASK) && size == PAGE_SIZE && flags == (UPL_UBC_PAGEIN | UPL_RET_ONLY_ABSENT) && tag == VM_KERN_MEMORY_FILE);
+    *upl = NULL;
+    if (vp->no_upl) return 5;
+    vp->held = true;
+    if (vp->grows_to) vp->size = vp->grows_to;          /* a write extends the file before the UPL is held */
+    *upl = *pl = vp;
+    return 0;
+}
+static void ubc_upl_range_needed(upl_t upl, int page, int count) { assert(upl->held && page == 0 && count == 1); }
+static bool upl_page_present(upl_page_info_t *pl, int page) { return pl[page].present; }
+static bool upl_valid_page(upl_page_info_t *pl, int page) { return pl[page].valid; }
+static void cluster_zero(upl_t upl, int off, int size, void *bp) { assert(upl->held && !off && size == PAGE_SIZE && !bp); upl->zeroed++; }
+static void ubc_upl_commit_range(upl_t upl, int off, int size, int flags) {
+    assert(upl->held && !off && size == PAGE_SIZE && flags == (UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY));
+    upl->held = false; upl->committed++;
+}
+static void ubc_upl_abort_range(upl_t upl, int off, int size, int flags) {
+    assert(upl->held && !off && size == PAGE_SIZE && flags == UPL_ABORT_FREE_ON_EMPTY);
+    upl->held = false; upl->aborted++;
+}
+@FUNC@
+static uint64_t olastpgend(off_t_ osize) { return (uint64_t)(@OLAST@); }
+
+int main(void) {
+    for (uint64_t size = 0; size <= 0x24000; size += 0x400) {
+        for (uint64_t off = 0; off < 0x28000; off += PAGE_SIZE) {
+            const bool past = off >= round_page_64(size) && off < vm_map_round_page(size, PAGE_MAX_MASK);
+            int result = -1;
+            struct vnode page = {.size = size, .present = true};
+            assert(vnode_pagein_after_end(&page, off, &result) == past);
+            if (!past) {                                 /* left to the file system */
+                assert(result == -1 && !page.held && !page.zeroed && !page.aborted);
+                continue;
+            }
+            assert(result == PAGER_SUCCESS && page.zeroed == 1 && page.committed == 1 && !page.aborted && !page.held);
+            struct vnode cached = {.size = size, .present = true, .valid = true};      /* filled by another fault */
+            assert(vnode_pagein_after_end(&cached, off, &result) && result == PAGER_SUCCESS && !cached.zeroed && cached.aborted == 1);
+            struct vnode resident = {.size = size};                                    /* UPL_RET_ONLY_ABSENT skipped it */
+            assert(vnode_pagein_after_end(&resident, off, &result) && result == PAGER_SUCCESS && !resident.zeroed && resident.aborted == 1);
+            struct vnode grown = {.size = size, .grows_to = off + 1, .present = true};
+            assert(vnode_pagein_after_end(&grown, off, &result) && result == PAGER_SUCCESS && !grown.zeroed && grown.aborted == 1);
+            struct vnode gone = {.size = size, .no_upl = true};
+            assert(vnode_pagein_after_end(&gone, off, &result) && result == PAGER_ABSENT && !gone.zeroed);
+        }
+    }
+    /* the tablet's 5000-byte file: 0x2000 and 0x3000 read zeros, 0x4000 still fails */
+    int result;
+    struct vnode p2 = {.size = 5000, .present = true}, p4 = {.size = 5000, .present = true};
+    assert(vnode_pagein_after_end(&p2, 0x2000, &result) && p2.zeroed);
+    assert(!vnode_pagein_after_end(&p4, 0x4000, &result));
+    /* a file that shrinks invalidates up to the 16 KiB page of its old end, where zero pages may be */
+    for (off_t_ osize = 0; osize <= 0x24000; osize += 0x3ff) {
+        assert(olastpgend(osize) == vm_map_round_page(osize, PAGE_MAX_MASK));
+        assert(olastpgend(osize) >= round_page_64(osize));
+    }
+    return 0;
+}
+""".replace("@FUNC@", func).replace("@OLAST@", olast))
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]

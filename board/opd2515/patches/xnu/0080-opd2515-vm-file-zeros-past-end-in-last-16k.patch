@@ -1,0 +1,106 @@
+vm: a file reads as zeros past its end up to the end of a process's last 16 KiB page
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074). A process that maps a file can read
+up to the end of the 16 KiB page the file ends in, and that page can hold 4 KiB kernel pages that lie wholly past the
+end of the file. The file system has no data for them: APFS (VNOP_PAGEIN v2) and cluster_pagein fail the read and the
+process gets SIGBUS, where a Mac, whose kernel pages are 16 KiB, reads zeros. A 5000-byte file mapped on the tablet
+reads zeros up to 8192 and gets SIGBUS at 8192 and 12288, for MAP_SHARED and MAP_PRIVATE alike. LLVM's MemoryBuffer
+maps a file whose size is not a multiple of getpagesize() and reads the byte at its end as the terminating NUL; for
+a size that is a multiple of 4 KiB that byte is in such a page.
+
+vnode_pagein() now fills such a page itself, before it calls the file system: a page from round_page(size) up to the
+16 KiB boundary after the end of the file is zero-filled in the file's cache and committed clean. If the page is
+already there, or the file has grown over it by the time the UPL is held, the UPL is aborted and the fault looks
+again. Pages from the 16 KiB boundary on still fail as before.
+
+ubc_setsize() invalidates the pages past a file's new end up to the 16 KiB boundary after the old end, so that a file
+that shrinks also drops the zero pages that a process read past its old end.
+
+The frame of vnode_pagein() is 192 B (176 B before); vnode_pagein_after_end() is inlined into it. Check on the tablet
+with "opd-vm16k-check DIR" (tools/tablet/opd-vm16k-check.c).
+
+From ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch of yzddmr6 (commit 8b334281).
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index f2a2074..a4fc9e7 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -1304,7 +1304,8 @@ ubc_setsize_ex(struct vnode *vp, off_t nsize, ubc_setsize_opts_t opts)
+ 	 * subsequent page-in will zero-fill the tail properly
+ 	 */
+ 	lastpg = trunc_page_64(nsize);
+-	olastpgend = round_page_64(osize);
++	/* A 16 KiB page of a process may have read zeros past the old end (vnode_pagein). */
++	olastpgend = vm_map_round_page(osize, PAGE_MAX_MASK);
+ 	control = uip->ui_control;
+ 	assert(control);
+ 	lastoff = (nsize & PAGE_MASK_64);
+diff --git a/bsd/vm/vnode_pager.c b/bsd/vm/vnode_pager.c
+index dd3dbcd..806c1a3 100644
+--- a/bsd/vm/vnode_pager.c
++++ b/bsd/vm/vnode_pager.c
+@@ -639,6 +639,53 @@ vnode_get_ids(struct vnode *vp, uint64_t *fsid_out, uint64_t *fsobj_id_out)
+ }
+ 
+ 
++/*
++ * A 64-bit process maps a file in 16 KiB pages while the kernel pages it in
++ * 4 KiB pages, so the process's last page of the file can hold kernel pages
++ * that lie wholly past the end of the file.  The file system has no data for
++ * them; such a page reads as zeros, as the tail of a Mac's last 16 KiB page
++ * does.
++ *
++ * Returns false when the page at f_offset is not such a page.  Otherwise the
++ * page is zero-filled (or left to whoever filled it first, or to the file if
++ * it has grown over it) and *errorp is the pager result.
++ */
++static bool
++vnode_pagein_after_end(
++	struct vnode            *vp,
++	vm_object_offset_t      f_offset,
++	int                     *errorp)
++{
++	upl_page_info_t         *pl;
++	upl_t                   upl;
++	vm_object_offset_t      end = (vm_object_offset_t)ubc_getsize(vp);
++
++	if (f_offset < round_page_64(end) ||
++	    f_offset >= vm_map_round_page(end, PAGE_MAX_MASK)) {
++		return false;
++	}
++
++	ubc_create_upl_kernel(vp, f_offset, PAGE_SIZE, &upl, &pl,
++	    UPL_UBC_PAGEIN | UPL_RET_ONLY_ABSENT, VM_KERN_MEMORY_FILE);
++	if (upl == NULL) {
++		*errorp = PAGER_ABSENT;
++		return true;
++	}
++	ubc_upl_range_needed(upl, 0, 1);
++
++	if (!upl_page_present(pl, 0) || upl_valid_page(pl, 0) ||
++	    f_offset < round_page_64(ubc_getsize(vp))) {
++		/* The page is there already, or now belongs to the file: the fault looks again. */
++		ubc_upl_abort_range(upl, 0, PAGE_SIZE, UPL_ABORT_FREE_ON_EMPTY);
++	} else {
++		cluster_zero(upl, 0, PAGE_SIZE, NULL);
++		ubc_upl_commit_range(upl, 0, PAGE_SIZE,
++		    UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++	}
++	*errorp = PAGER_SUCCESS;
++	return true;
++}
++
+ pager_return_t
+ vnode_pagein(
+ 	struct vnode            *vp,
+@@ -699,6 +746,10 @@ vnode_pagein(
+ 			error  = PAGER_ERROR;
+ 			goto out;
+ 		}
++		if (vnode_pagein_after_end(vp, f_offset + upl_offset, &result)) {
++			error = result;
++			goto out;
++		}
+ 		if (vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSVNOP_PAGEINV2) {
+ 			/*
+ 			 * filesystem has requested the new form of VNOP_PAGEIN for file

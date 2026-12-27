@@ -55,7 +55,9 @@ The following upstream components and derived works are licensed under
     `board/opd2515/patches/xnu/{0073-opd2515-vm-fault-lock-one-kernel-page.patch,0074-opd2515-vm-64bit-user-16k-pages.patch}`
     (16 KiB pages for 64-bit processes and the fault range they need, commit `6b9e2943`),
     `board/opd2515/patches/xnu/0078-opd2515-vm-madvise-mincore-user-pages.patch` (the ranges of `madvise()` and the
-    vector of `mincore()` in pages of a 16 KiB process, commit `f30a19bc`).
+    vector of `mincore()` in pages of a 16 KiB process, commit `f30a19bc`),
+    `board/opd2515/patches/xnu/0080-opd2515-vm-file-zeros-past-end-in-last-16k.patch` (zeros past a file's end in the
+    last 16 KiB page of a process, commit `8b334281`).
 - **UniXNU-xiaomipad8pro** (`https://github.com/lenzhang/UniXNU-xiaomipad8pro`)
   - `Copyright (c) 2026 Leo Zhang.`
   - Portions adapted in: `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `RootRecover.h`).
