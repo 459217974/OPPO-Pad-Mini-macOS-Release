@@ -275,9 +275,9 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
 
     func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
         if build.release != "unknown" {
-            // An older release is never an update, although its revision differs as well.
+            // An older release is never an update, although its revision differs as well. "unknown" names no revision.
             let order = OPDSemVer.compare(release, build.release)
-            return order > 0 || (order == 0 && !gitSha.isEmpty && !build.git.hasPrefix(gitSha))
+            return order > 0 || (order == 0 && !gitSha.isEmpty && gitSha != "unknown" && !build.git.hasPrefix(gitSha))
         }
 
         // "unknown" has no version ordering. A signed release may still differ
@@ -893,7 +893,8 @@ public enum OPDSemVer {
             s.removeFirst()
         }
         let mainAndPre = s.split(separator: "-", maxSplits: 1)
-        let nums = mainAndPre[0].split(separator: ".")
+        guard let head = mainAndPre.first else { return nil }   // "", "v", "-"
+        let nums = head.split(separator: ".")
         guard !nums.isEmpty, let maj = Int(nums[0]) else { return nil }
         let min = nums.count > 1 ? (Int(nums[1]) ?? 0) : 0
         let pat = nums.count > 2 ? (Int(nums[2]) ?? 0) : 0

@@ -174,6 +174,14 @@ private func testDifferentialPlanner() {
     for git in [local.git, "0badc0de"] {
         expect(!offered(installedApps, build: OPDBuildInfo(release: "v0.5.3", git: git)), "older release offered over git=\(git)")
     }
+    expect(offered(upToDate, build: OPDBuildInfo(release: "v0.5.2", git: "0badc0de")), "same release from another revision")
+    target.gitSha = "unknown"   // what build_ota_manifest.py writes without git
+    expect(!offered(upToDate, build: OPDBuildInfo(release: "v0.5.2", git: local.git)), "same release with an unknown revision offered")
+    target.gitSha = local.git
+    for raw in ["", " ", "v", "-"] {
+        expect(OPDSemVer.parse(raw) == nil, "version \"\(raw)\" parsed")
+    }
+    expect(OPDSemVer.compare("", "0.5.2") < 0, "an empty version sorts before a release")
     target.otaMode = "source_build"
     target.sourceBuild = OPDOtaSourceBuild(commit: "64989a4ea8e8cab63a01ccf6b0073077da7ee955",
         sourceTarballAsset: "src.tar.gz", sourceTarballSha256: "src", sourceTarballSize: 42)
