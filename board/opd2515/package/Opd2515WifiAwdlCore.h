@@ -505,6 +505,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t custom_chanseq;
   uint8_t custom_master_chan;
   uint8_t mac_in_use;
+  uint8_t iface_down;  /* awdl0 is marked down (ifconfig awdl0 down) */
   uint8_t chanseq[16];
   uint32_t oper_mode;
   uint32_t election_id;
@@ -561,6 +562,8 @@ struct sheng_awdl_ops {
   int (*set_service_tlvs)(void *ctx, const uint8_t *tlvs, size_t len);
   /* APPLE80211_IOC_POST_PRESENCE_DONE: wifip2pd has posted this peer (see struct sheng_awdl_nodes). */
   void (*presence_done)(void *ctx, const uint8_t mac[6]);
+  /* Number of registered peer traffic entries that need AWDL (peer_traffic_active), after each change. */
+  void (*set_demand)(void *ctx, uint32_t awdl_traffic);
 };
 
 /* ---- IPv6 neighbours on awdl0 ----
@@ -1260,6 +1263,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
   sheng_awdl_clear_traffic_and_services(st, ops, 1, 0);
   st->sleep_acks++;
+  if (ops->set_demand) ops->set_demand(ops->ctx, st->peer_traffic_active);
   if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
   if (ops->set_link) ops->set_link(ops->ctx, 0);
@@ -1271,7 +1275,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
 }
 
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
-  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
+  if (!st->power_on || st->sleeping || st->iface_down || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
     return 0;
   }
   /* Explicit AWDL transfer/service demand always activates awdl0. */
@@ -1291,6 +1295,7 @@ static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
                                             const struct sheng_awdl_ops *ops) {
   int want = sheng_awdl_want_active(st);
+  if (ops->set_demand) ops->set_demand(ops->ctx, st->peer_traffic_active);
   if ((uint8_t)want == st->sync_enabled) {
     if (want && ops->wake_worker) ops->wake_worker(ops->ctx);
     return;
@@ -1323,6 +1328,14 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
     uint32_t avail = 1u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
+  sheng_awdl_sync_hardware(st, ops);
+}
+
+/* awdl0 marked down keeps AWDL off whatever wifip2pd asks for, as `ifconfig awdl0 down` does on a Mac; marked up again, it
+ * resumes what wifip2pd asked for in the meantime. */
+static inline void sheng_awdl_handle_iface(struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops, int up) {
+  if (!st || !ops) return;
+  st->iface_down = up ? 0u : 1u;
   sheng_awdl_sync_hardware(st, ops);
 }
 

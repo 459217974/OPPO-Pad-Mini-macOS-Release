@@ -179,6 +179,10 @@ int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
     return opd2515_wifi_awdl_set_service_tlvs(tlvs, len);
 }
 
+void opsSetDemand(void *, uint32_t awdlTraffic) {
+    opd2515_wifi_awdl_set_demand(awdlTraffic);
+}
+
 void opsPresenceDone(void *, const uint8_t mac[6]) {
     if (!gAwdlNodeLock || !gAwdlNodes || !mac) return;
     IOLockLock(gAwdlNodeLock);
@@ -244,6 +248,7 @@ const sheng_awdl_ops kAwdlOps = {
     opsTxAction,
     opsSetServiceTlvs,
     opsPresenceDone,
+    opsSetDemand,
 };
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
@@ -537,6 +542,16 @@ extern "C" void opd2515_wifi_awdl_radio_power(int on) {
         IOLockUnlock(gAwdlNodeLock);
         drainAwdlNodes();
     }
+}
+
+extern "C" void opd2515_wifi_awdl_iface(int up) {
+    if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+    IOLockLock(gAwdlLock);
+    const bool was = gAwdlState->iface_down == 0u;
+    sheng_awdl_handle_iface(gAwdlState, &kAwdlOps, up);
+    const bool active = gAwdlState->sync_enabled != 0u;
+    IOLockUnlock(gAwdlLock);
+    if (was != (up != 0)) sm8845_usbcon_printf("[awdl-k] awdl0 marked %s -> AWDL %s\r\n", up ? "up" : "down", active ? "on" : "off");
 }
 
 extern "C" void opd2515_wifi_awdl_on_mac_changed(const uint8_t mac[6]) {

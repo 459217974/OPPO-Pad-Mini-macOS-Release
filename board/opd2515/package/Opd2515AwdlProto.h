@@ -3718,4 +3718,197 @@ struct AwdlAddbaResponses {
     }
 };
 
+// ---- Parking vdev 1 on the station's channel while AWDL is idle ----
+// With vdev 1 on another channel than the station, the firmware gives each channel half of the radio's time, in turns of one
+// beacon interval (100 TU), whatever the AWDL channel sequence asks for; every station frame then waits up to 100 ms. An idle
+// wifip2pd asks for at most three of the sixteen 64 TU slots on the AWDL channel. While nothing needs more, vdev 1 sits on the
+// station's channel ("parked"), and the tablet goes to the AWDL channel only for a few slots of each sequence, with a passive
+// remain-on-channel scan that starts at the slot's start. Anything that needs AWDL for real moves vdev 1 back at once.
+
+// The 5 GHz 80 MHz block of a channel, 0 outside 5 GHz.
+inline constexpr uint32_t awdlBlock80(uint8_t ch) {
+    return (ch >= 36u && ch <= 64u)    ? 1u + (ch - 36u) / 16u
+         : (ch >= 100u && ch <= 144u) ? 3u + (ch - 100u) / 16u
+         : (ch >= 149u && ch <= 177u) ? 6u + (ch - 149u) / 16u
+                                      : 0u;
+}
+
+// Whether `ch` is the station's channel `staCh` or in its 80 MHz block; wifip2pd names the station's slots by a channel of
+// that block (44 for a station on 40).
+inline constexpr bool awdlOnStaChan(uint8_t ch, uint8_t staCh) {
+    return ch != 0u && staCh != 0u && (ch == staCh || (awdlBlock80(ch) != 0u && awdlBlock80(ch) == awdlBlock80(staCh)));
+}
+
+// Whether slot channel `ch` is the AWDL channel `awdlCh` (or in its block) and not the station's.
+inline constexpr bool awdlOnAwdlChan(uint8_t ch, uint8_t awdlCh, uint8_t staCh) {
+    return ch != 0u && !awdlOnStaChan(ch, staCh) &&
+           (ch == awdlCh || (awdlBlock80(ch) != 0u && awdlBlock80(ch) == awdlBlock80(awdlCh)));
+}
+
+inline uint32_t awdlAwaySlots(const uint8_t seq[16], uint8_t awdlCh, uint8_t staCh) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) n += awdlOnAwdlChan(seq[i], awdlCh, staCh) ? 1u : 0u;
+    return n;
+}
+
+// The channel to start AWDL on from wifip2pd's sequence: its first 5 GHz slot that is not the station's, slot 0 when there is
+// none. Slot 0 of an idle sequence is the station's (kSeqTabletIdle in tests/awdl_host_test.cpp starts with 44 for a station
+// on 40).
+inline uint8_t awdlStartChan(const uint8_t seq[16], uint8_t staCh) {
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (seq[i] >= 36u && !awdlOnStaChan(seq[i], staCh)) return seq[i];
+    }
+    return seq[0];
+}
+
+struct AwdlPark {
+    static constexpr uint32_t kIdleSlots = 3u;   // the most AWDL slots of an idle sequence: macOS asks for 1 to 3
+    static constexpr uint32_t kCalmMs = 3000u;   // parking waits this long after the last reason against it
+    static constexpr uint32_t kDataMs = 2000u;   // an AWDL data frame this recently keeps vdev 1 on the AWDL channel
+    static constexpr uint32_t kRetryMs = 1000u;  // after a move that failed
+    enum Policy : uint8_t { kPolicyOff = 0u, kPolicyAuto = 1u, kPolicyForce = 2u };
+    // Why vdev 1 is not parked (kWhyNone: it may be).
+    enum Why : uint8_t { kWhyNone = 0u, kWhyOff, kWhyStation, kWhySeq, kWhySlots, kWhyTraffic, kWhyAction, kWhyData, kWhyCount };
+    struct In {
+        uint8_t  want[16] = {};   // wifip2pd's sequence, channel numbers, 0 for none
+        bool     haveWant = false;
+        uint8_t  awdlCh = 0u;     // the AWDL channel of the interface
+        uint8_t  staCh = 0u;      // the station's channel, 0 without one
+        bool     traffic = false; // wifip2pd registered peer traffic that needs AWDL
+        bool     action = false;  // frames of wifip2pd wait to go out
+        uint64_t lastDataMs = 0u; // last AWDL data frame in or out, 0 for none
+        uint64_t nowMs = 0u;
+    };
+
+    uint8_t  policy = kPolicyAuto;
+    bool     parked = false;
+    uint8_t  why = kWhyNone;
+    bool     calm = false;
+    uint64_t calmSinceMs = 0u;
+    uint64_t retryMs = 0u;
+    uint32_t parks = 0u, unparks = 0u, fails = 0u;
+    uint32_t ended[kWhyCount] = {}; // parks ended, by reason
+
+    // kPolicyForce parks whenever there is a station on another channel; for measurements.
+    uint8_t blocker(const In &in) const {
+        if (policy == kPolicyOff) return kWhyOff;
+        // One channel has nothing to share. Inside one 80 MHz block (149 and 157) the slots of the two cannot be told apart.
+        if (in.awdlCh == 0u || in.staCh == 0u || awdlOnStaChan(in.awdlCh, in.staCh)) return kWhyStation;
+        if (policy == kPolicyForce) return kWhyNone;
+        if (!in.haveWant) return kWhySeq;
+        if (awdlAwaySlots(in.want, in.awdlCh, in.staCh) > kIdleSlots) return kWhySlots;
+        if (in.traffic) return kWhyTraffic;
+        if (in.action) return kWhyAction;
+        if (in.lastDataMs != 0u && in.nowMs < in.lastDataMs + kDataMs) return kWhyData;
+        return kWhyNone;
+    }
+
+    // Whether vdev 1 should be parked now. Leaving is at once; parking waits until no reason against it has been seen for
+    // kCalmMs, and kRetryMs after a move that failed.
+    bool want(const In &in) {
+        why = blocker(in);
+        if (why != kWhyNone) {
+            calm = false;
+            return false;
+        }
+        if (parked) return true;
+        if (!calm) {
+            calm = true;
+            calmSinceMs = in.nowMs;
+        }
+        return in.nowMs >= calmSinceMs + kCalmMs && in.nowMs >= retryMs;
+    }
+
+    // The driver tried to move vdev 1 as want() asked.
+    void moved(bool toParked, bool ok, uint64_t nowMs) {
+        if (!ok) {
+            fails++;
+            retryMs = nowMs + kRetryMs;
+            calm = false;
+            parked = false; // a failed move leaves vdev 1 to the recovery, which starts it on the AWDL channel
+            return;
+        }
+        if (toParked) parks++;
+        else {
+            unparks++;
+            ended[why < kWhyCount ? why : 0u]++;
+        }
+        parked = toParked;
+    }
+
+    // vdev 1 was started again on the AWDL channel by other code (a start, a new address, a stop).
+    void reset() {
+        parked = false;
+        calm = false;
+    }
+};
+
+// Slots of one sequence to visit while parked, at most `maxVisits`: those of the device the tablet takes its times from
+// (`masterSeq`, null when the tablet is the master), so that it keeps hearing it; then those wifip2pd asks for; then those of
+// devices that spend at most AwdlEngineState::kSparseSlots slots on the AWDL channel, as idle Macs and iPhones do. Devices on it
+// for more slots are found in any of them. Slots are counted in the master's phase, which synchronised devices share.
+inline uint16_t awdlParkVisitMask(const uint8_t want[16], const uint8_t *masterSeq, const AwdlPeerEntry *peers, uint32_t nPeers,
+                                  uint8_t awdlCh, uint8_t staCh, uint32_t maxVisits) {
+    uint32_t score[16] = {};
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (masterSeq && awdlOnAwdlChan(masterSeq[i], awdlCh, staCh)) score[i] += 1024u;
+        if (want && awdlOnAwdlChan(want[i], awdlCh, staCh)) score[i] += 64u;
+    }
+    for (uint32_t p = 0u; p < nPeers; ++p) {
+        if (!peers[p].inUse || !peers[p].hasChanSeq) continue;
+        const uint32_t n = awdlAwaySlots(peers[p].chanSeq, awdlCh, staCh);
+        if (n == 0u || n > AwdlEngineState::kSparseSlots) continue;
+        for (uint32_t i = 0u; i < 16u; ++i) score[i] += awdlOnAwdlChan(peers[p].chanSeq[i], awdlCh, staCh) ? 1u : 0u;
+    }
+    uint16_t mask = 0u;
+    for (uint32_t k = 0u; k < maxVisits; ++k) {
+        uint32_t best = 16u;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (score[i] != 0u && !(mask & (1u << i)) && (best == 16u || score[i] > score[best])) best = i;
+        }
+        if (best == 16u) break;
+        mask = static_cast<uint16_t>(mask | (1u << best));
+    }
+    return mask;
+}
+
+// The sequence the tablet announces while parked: the AWDL channel in the visited slots, wifip2pd's station slots where it
+// asks for them, nothing elsewhere. Devices then send to it only while it is there.
+inline void awdlParkAdvert(uint16_t mask, const uint8_t want[16], uint8_t awdlCh, uint8_t staCh, uint8_t out[16]) {
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        out[i] = (mask & (1u << i)) ? awdlCh : (want && awdlOnStaChan(want[i], staCh)) ? want[i] : 0u;
+    }
+}
+
+// When to start the visits of `mask`. A visit begins `leadUs` before its slot, so that the firmware is on the AWDL channel when
+// the slot starts, and lasts `dwellMs` into it; one that missed its start still goes when enough of the dwell is left.
+struct AwdlParkVisits {
+    static constexpr uint32_t kMinDwellMs = 20u; // buildWmiStartRocScanCmd() makes a shorter dwell this long
+    uint16_t mask = 0u;
+    uint32_t dwellMs = 32u; // the first half of the slot; a device that is idle listens at its start
+    uint32_t leadUs = 3000u;
+    bool     have = false;
+    uint16_t lastSeq = 0u;  // the slot of the last visit
+
+    // The dwell in ms of a visit to start now, 0 for none. `slotSeq` counts slots, `leftUs` is the time left in slot `slotSeq`.
+    uint32_t plan(uint16_t slotSeq, uint32_t leftUs) {
+        const uint16_t next = static_cast<uint16_t>(slotSeq + 1u);
+        if (visit(next) && leftUs <= leadUs) {
+            lastSeq = next;
+            have = true;
+            return dwellMs + (leftUs + 999u) / 1000u;
+        }
+        const uint32_t intoMs = leftUs < kAwdlSlotUs ? (kAwdlSlotUs - leftUs) / 1000u : 0u;
+        if (visit(slotSeq) && intoMs + kMinDwellMs <= dwellMs) {
+            lastSeq = slotSeq;
+            have = true;
+            return dwellMs - intoMs;
+        }
+        return 0u;
+    }
+
+private:
+    bool visit(uint16_t seq) const { return (mask & (1u << (seq & 0x0fu))) && !(have && lastSeq == seq); }
+};
+
 } // namespace opd2515_awdl
