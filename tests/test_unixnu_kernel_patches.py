@@ -2087,9 +2087,9 @@ int main(void) {
             self.assertNotRegex(text, r"^\+.*SIXTEENK_PAGE_(?:MASK|SHIFT)", name)
 
     def test_user_mapped_kernel_buffers_span_whole_16k_pages(self) -> None:
-        """A buffer of the 4 KiB kernel mapped into a 16 KiB map is mapped up to the next 16 KiB of its VM object
-        (vm_map_copy_adjust_to_target). The pages past the buffer are zero-filled on a touch and later handed to a
-        compressor pager sized for the buffer alone. Every buffer a user client hands out spans whole 16 KiB."""
+        """A buffer of wired kernel memory in 4 KiB pages mapped into a 16 KiB map is mapped up to the next 16 KiB
+        (vm_map_copy_adjust_to_target), and a touch past the buffer fails (0076), which kills the process that maps it.
+        Every buffer a user client hands out spans whole 16 KiB."""
         package = BOARD_DIR / "package"
         agx = (package / "Opd2515AgxAccelerator.cpp").read_text(encoding="utf-8")
         stat = agx[agx.index("agx_stat_page(void)\n{"):]
@@ -2138,6 +2138,91 @@ int main(void) {
     return 0;
 }
 """.replace("@NEW@", end_of(after)).replace("@OLD@", end_of(before)))
+
+    def test_named_entry_object_spans_whole_16k(self) -> None:
+        """An anonymous object made for a named entry (pageable IOBufferMemoryDescriptors such as IOSurface's) spans
+        whole 16 KiB, so its mapping into a 16 KiB map stays inside it, while the caller gets back the size it asked for
+        (IOKit's memoryReferenceCreate panics on a larger one). WindowServer's 0xc6000-byte surface is the case seen."""
+        hunks = _patch_hunks("0075-opd2515-vm-named-entry-object-whole-16k.patch")
+        before = "".join(b for b, _ in hunks)
+        after = "".join(a for _, a in hunks)
+        def object_size(text: str) -> str:
+            arg = re.search(r"\n\tobject = vm_object_allocate\((\w+), vm_map_maybe_serial_id\(target_map\)\);", text).group(1)
+            if arg == "map_size":
+                return "map_size"
+            return re.search(rf"\n\t{arg} = ([^;]+);", text).group(1)
+        self.assertEqual(object_size(before), "map_size")
+        self.assertIn("\t\tobject,\n\t\t0,\n\t\tobj_size,\n\t\t(protections & VM_PROT_ALL));\n", after)
+        self.assertIn("\tuser_entry->size = obj_size;\n", after)
+        self.assertIn("\t*size_u = vm_sanitize_wrap_size(map_size);\n", after)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#define PAGE_MASK 0xfffull
+#define PAGE_MAX_MASK 0x3fffull
+#define vm_map_round_page(x, pgmask) (((uint64_t)(x) + (pgmask)) & ~(uint64_t)(pgmask))
+static uint64_t object_size(uint64_t map_size) { return @NEW@; }
+static uint64_t old_object_size(uint64_t map_size) { return @OLD@; }
+int main(void) {
+    int old_past_end = 0;
+    for (uint64_t capacity = 1; capacity <= 0x100000; capacity += 0x3ff) {
+        const uint64_t map_size = vm_map_round_page(capacity, PAGE_MASK);       /* IOKit passes no map: kernel pages */
+        const uint64_t obj = object_size(map_size), entry = obj, returned = map_size;
+        assert(returned <= entry);                                              /* memoryReferenceCreate: actualSize */
+        assert(vm_map_round_page(returned, PAGE_MAX_MASK) <= obj);              /* the 16 KiB mapping */
+        assert(obj - map_size <= PAGE_MAX_MASK - PAGE_MASK);
+        if (!(map_size & PAGE_MAX_MASK)) assert(obj == map_size);               /* a 64-bit process asks in 16 KiB */
+        old_past_end += vm_map_round_page(returned, PAGE_MAX_MASK) > old_object_size(map_size);
+    }
+    assert(object_size(0xc6000) == 0xc8000 && old_object_size(0xc6000) == 0xc6000);
+    assert(old_past_end > 0);
+    return 0;
+}
+""".replace("@NEW@", object_size(after)).replace("@OLD@", object_size(before)))
+
+    def test_fault_past_object_end_fails(self) -> None:
+        """A mapping in a 16 KiB map that reaches past the end of a 4 KiB-rounded anonymous object (wired kernel memory
+        shared with a process) gets an error there: SIGBUS for the process, a failed prepare() for IOKit, a failed wiring.
+        No page is put past the end of the object (vm_page_insert_internal panics on one)."""
+        name = "0076-opd2515-vm-fault-past-object-end-fails.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), ["osfmk/vm/vm_fault.c"])
+        hunks = _patch_hunks(name)
+        guard = "\tif (object->internal && offset >= object->vo_size) {\n"
+        page = next(a for b, a in hunks if "\taccess_required = fault_type;\n" in b)
+        block = page[page.index(guard):]
+        block = block[:block.index("\n\t}\n")]
+        self.assertIn("\t\tvm_fault_cleanup(object, first_m);\n\t\tthread_interrupt_level(interruptible_state);\n", block)
+        self.assertIn("\t\t\t*error_code = KERN_MEMORY_ERROR;\n", block)   # vm_object_iopl_request leaves its error_code unset
+        self.assertTrue(block.rstrip().endswith("return VM_FAULT_MEMORY_ERROR;"), block)
+        internal = next(a for b, a in hunks if "\tpmap = real_map->pmap;\n" in b)
+        block = internal[internal.index(guard):]
+        self.assertLess(internal.index("\t\tgoto done;\n\t}\n"), internal.index(guard))
+        self.assertTrue(block.startswith(guard))
+        block = block[:block.index("\n\t}\n")]
+        self.assertTrue(block.rstrip().endswith("vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);\n\t\tkr = KERN_MEMORY_ERROR;\n\t\tgoto done;"), block)
+        self.assertLess(internal.index(guard), internal.index("\tpmap = real_map->pmap;\n"))
+        wire = next(a for b, a in hunks if "__vm_fault_wire_object_offset_oob_panic(map, object," in b)
+        self.assertIn("\t\t\tvm_object_unlock(object);\n\t\t\tvm_fault_unwire_object_pages(map, object, start_offset, wire_size - amount_left);\n"
+                      "\t\t\treturn KERN_MEMORY_ERROR;\n", wire)
+        self.assertNotIn("__vm_fault_wire_object_offset_oob_panic", "".join(a for _, a in hunks))
+        condition = re.search(r"\tif \((object->internal && offset >= object->vo_size)\) \{", guard).group(1)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+struct vm_object { int internal; uint64_t vo_size; };
+static int fails(const struct vm_object *object, uint64_t offset) { return @COND@; }
+int main(void) {
+    /* wired kernel memory of one 4 KiB page, mapped in a 16 KiB map: its first page faults in, the other three fail */
+    const struct vm_object kmem = {1, 0x1000}, file = {0, 0x1000}, surface = {1, 0xc8000};
+    int failed = 0;
+    for (uint64_t offset = 0; offset < 0x4000; offset += 0x1000) failed += fails(&kmem, offset);
+    assert(failed == 3 && !fails(&kmem, 0));
+    assert(!fails(&file, 0x3000));                       /* a pager-backed object answers past its end itself */
+    for (uint64_t offset = 0; offset < 0xc8000; offset += 0x1000) assert(!fails(&surface, offset));   /* 0075 */
+    return 0;
+}
+""".replace("@COND@", condition))
 
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))

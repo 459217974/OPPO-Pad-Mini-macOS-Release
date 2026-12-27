@@ -63,3 +63,5 @@
 0072-opd2515-ufs-write-booster.patch
 0073-opd2515-vm-fault-lock-one-kernel-page.patch
 0074-opd2515-vm-64bit-user-16k-pages.patch
+0075-opd2515-vm-named-entry-object-whole-16k.patch
+0076-opd2515-vm-fault-past-object-end-fails.patch

@@ -1,0 +1,69 @@
+vm: an anonymous object made for a named entry spans whole 16 KiB
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074). A mapping into such a map covers
+whole map pages, so it reaches up to the end of the 16 KiB page its object ends in. An anonymous object sized in
+4 KiB pages then has up to 12 KiB of mapping past its end. The first touch there makes the fault zero-fill a page
+past the object, which panics ("inserted at offset past object bounds", vm_resident.c). WindowServer does this on
+every start: IOSurface's buffers are pageable IOBufferMemoryDescriptors (MAP_MEM_NAMED_CREATE, 4 KiB-rounded),
+and the GPU import pins the surface's mapping in 16 KiB pages.
+
+mach_make_memory_entry_named_create rounds the object and its entry up to PAGE_MAX_SIZE; the caller still gets back
+the size it asked for, as IOKit expects (memoryReferenceCreate panics when the size returned is larger). The extra
+pages are filled only when touched. The entry size equals the object size, which purgeable control and ownership
+changes require, and the compressor pager, sized from the object, covers them. This covers every pageable or
+purgeable IOBufferMemoryDescriptor of Apple's kexts and ours. A 64-bit process asks in whole 16 KiB already, so its
+objects keep their size.
+
+diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
+index a92c3c0..08f1b10 100644
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -308,6 +308,7 @@ mach_make_memory_entry_named_create(
+ 	vm_named_entry_t        user_entry = NULL;
+ 	kern_return_t           kr;
+ 	vm_map_size_t           map_size;
++	vm_object_size_t        obj_size;
+ 	vm_map_offset_t         map_start, map_end, offset;
+ 
+ 	if (VM_SANITIZE_UNSAFE_IS_ZERO(*size_u)) {
+@@ -351,7 +352,14 @@ mach_make_memory_entry_named_create(
+ 	}
+ #endif /* __LP64__ */
+ 
+-	object = vm_object_allocate(map_size, vm_map_maybe_serial_id(target_map));
++	/*
++	 * The object spans whole pages of the largest map page size. Its
++	 * entry may be mapped into a map whose pages are larger than the
++	 * kernel's, and that mapping covers the object up to the end of the
++	 * map page it ends in. The caller gets back map_size.
++	 */
++	obj_size = vm_map_round_page(map_size, PAGE_MAX_MASK);
++	object = vm_object_allocate(obj_size, vm_map_maybe_serial_id(target_map));
+ 	assert(object != VM_OBJECT_NULL);
+ 	vm_object_lock(object);
+ 
+@@ -460,7 +468,7 @@ mach_make_memory_entry_named_create(
+ 		user_entry,
+ 		object,
+ 		0,
+-		map_size,
++		obj_size,
+ 		(protections & VM_PROT_ALL));
+ 	user_entry->internal = TRUE;
+ 	user_entry->is_sub_map = FALSE;
+@@ -468,13 +476,13 @@ mach_make_memory_entry_named_create(
+ 	user_entry->data_offset = 0;
+ 	user_entry->protection = protections;
+ 	user_entry->access = access;
+-	user_entry->size = map_size;
++	user_entry->size = obj_size;
+ 	user_entry->is_fully_owned = fully_owned;
+ 
+ 	/* user_object pager and internal fields are not used */
+ 	/* when the object field is filled in.		      */
+ 
+-	*size_u = vm_sanitize_wrap_size(user_entry->size - user_entry->data_offset);
++	*size_u = vm_sanitize_wrap_size(map_size);
+ 	DEBUG4K_MEMENTRY("map %p offset 0x%llx size 0x%llx prot 0x%x -> entry "
+ 	    "%p kr 0x%x\n", target_map, offset, VM_SANITIZE_UNSAFE_UNWRAP(*size_u),
+ 	    permission, user_entry, KERN_SUCCESS);

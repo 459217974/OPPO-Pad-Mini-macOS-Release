@@ -1,0 +1,97 @@
+vm: a fault past the end of an anonymous object fails
+
+Mappings into the 16 KiB maps of 64-bit processes cover whole map pages (0074), so a 4 KiB-rounded object that is
+not made through a named entry (0075), such as wired kernel memory shared with a process, has mapping past its end.
+A page put there panics in vm_page_insert_internal, and an unwired one that is paged out panics in the compressor
+pager, which is sized for the object. Three places now refuse that range instead:
+
+- vm_fault_internal, right after the lookup: the access fails with KERN_MEMORY_ERROR, so the process gets SIGBUS,
+  as past the end of a mapped file.
+- vm_fault_page, at its start: VM_FAULT_MEMORY_ERROR, so vm_object_iopl_request and IOMemoryDescriptor::prepare
+  fail instead of panicking.
+- vm_fault_wire_object_pages: a wiring that reaches past the end of the object unwires what it wired and returns
+  KERN_MEMORY_ERROR in place of its panic.
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 8e48edf..8ed69ac 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -1344,6 +1344,20 @@ vm_fault_page(
+ 	first_m = VM_PAGE_NULL;
+ 	access_required = fault_type;
+ 
++	if (object->internal && offset >= object->vo_size) {
++		/*
++		 * Past the end of an anonymous object: a mapping that
++		 * ends in a larger map page than the object covers.
++		 * No page may be put there (vm_page_insert_internal).
++		 */
++		vm_fault_cleanup(object, first_m);
++		thread_interrupt_level(interruptible_state);
++		if (error_code) {
++			*error_code = KERN_MEMORY_ERROR;
++		}
++		return VM_FAULT_MEMORY_ERROR;
++	}
++
+ 	vm_lock_contention_event_with_excl_ctx_dev(vml_ctx_for_vaddr, &vm_fault_page_excl_count, VMLP_EVENT_LC_NONE);
+ 
+ 	/*
+@@ -5285,6 +5299,17 @@ RetryFault:
+ 		goto done;
+ 	}
+ 
++	if (object->internal && offset >= object->vo_size) {
++		/*
++		 * The map page reaches past the end of an anonymous
++		 * object (a larger map page than the object covers):
++		 * the access fails, as one past the end of a file does.
++		 */
++		vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
++		kr = KERN_MEMORY_ERROR;
++		goto done;
++	}
++
+ 	pmap = real_map->pmap;
+ 	fault_info->io_sync = FALSE;
+ 	fault_info->mark_zf_absent = FALSE;
+@@ -7579,22 +7604,6 @@ vm_fault_wire_resident_pages(
+ 	return KERN_SUCCESS;
+ }
+ 
+-/*
+- * For this to happen, the object likely was shrunk during the call to vm_wire
+- */
+-__abortlike
+-static void
+-__vm_fault_wire_object_offset_oob_panic(
+-	vm_map_t                map,
+-	vm_object_t             object,
+-	vm_object_offset_t      offset,
+-	vm_map_size_t           wire_size,
+-	vm_map_size_t           object_size)
+-{
+-	panic("vm_fault_wire_object_pages(%p,%p): offset(0x%llx) out of bounds with wire_size = 0x%llx and object size = 0x%llx",
+-	    map, object, (uint64_t)offset, (uint64_t)wire_size, (uint64_t)object_size);
+-}
+-
+ /*!
+  * @abstract
+  * Wire all the pages in an object for a given range
+@@ -7655,8 +7664,14 @@ vm_fault_wire_object_pages(
+ 		vm_page_grab_prime();
+ 		vm_object_lock(object);
+ 		if (object->internal && start_offset + wire_size > object->vo_size) {
+-			__vm_fault_wire_object_offset_oob_panic(map, object,
+-			    offset, wire_size, object->vo_size);
++			/*
++			 * The range reaches past the end of the object: the
++			 * object shrank during the wiring, or the mapping ends
++			 * in a larger map page than the object covers.
++			 */
++			vm_object_unlock(object);
++			vm_fault_unwire_object_pages(map, object, start_offset, wire_size - amount_left);
++			return KERN_MEMORY_ERROR;
+ 		}
+ 
+ 		vm_object_paging_begin(object);
