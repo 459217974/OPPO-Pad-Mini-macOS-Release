@@ -1,0 +1,87 @@
+vm: 64-bit processes have 16 KiB pages, as on a Mac (yzddmr6/onepluspad-2pro-macos)
+
+Programs for Apple silicon are built for 16 KiB pages. Apple's source gives every 64-bit process a map of 16 KiB
+pages also on a kernel with 4 KiB pages. native-4k-user-abi.patch of UniXNU sets that map, the shared region map and
+the page size in the commpage (vm_page_size, getpagesize(), hw.pagesize) to 4 KiB for this kernel. A program that
+takes the page size from the system in one place and has 16 KiB built in at another then disagrees with itself:
+Bun 1.5 puts a guard page of the reported 4 KiB before its JIT memory, aligns that memory to 16 KiB, and traps at its
+start every time.
+
+This patch restores Apple's lines in the four places, so 64-bit maps place, align and slide in 16 KiB by themselves
+and report 16 KiB. The kernel page size stays 4 KiB (PAGE_SHIFT_CONST, native-4k-user-abi.patch), and the kernel
+still pages, signs and slides in 4 KiB pages. 32-bit processes get 16 KiB as in Apple's source.
+
+From vm-give-64-bit-processes-16-KiB-pages-again.patch of yzddmr6 (commit 6b9e2943, issue #862).
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 8da63ea..54c7f0a 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -800,12 +800,8 @@ load_machfile(
+ 	int vm_map_pageshift = PAGE_SHIFT;
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		vm_map_pageshift = FOURK_PAGE_SHIFT;
+-#else
+ 		/* enforce 16KB alignment of VM map entries */
+ 		vm_map_pageshift = SIXTEENK_PAGE_SHIFT;
+-#endif
+ 	} else {
+ 		vm_map_pageshift = (int)page_shift_user32;
+ 	}
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 961b679..e7bc0d3 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -455,12 +455,8 @@ arm_init(
+ 
+ #endif
+ 
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		page_shift_user32 = ARM_PGSHIFT;
+-#else
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
+-#endif
+ #ifdef  APPLETYPHOON
+ 		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
+ 			if ((cpus_defeatures & 0xF) != 0) {
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 7e05822..c340418 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -155,13 +155,8 @@ commpage_populate(void)
+ #if __arm64__
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+-#else
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+-#endif
+ #endif /* __arm64__ */
+ 
+ 	commpage_update_timebase();
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 451f335..b1ffba1 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -787,15 +787,11 @@ vm_shared_region_create(
+ 			csm_setup_nested_address_space(nested_pmap, base_address, size);
+ #endif /* CODE_SIGNING_MONITOR */
+ 			int vm_map_pageshift = PAGE_SHIFT;
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-			vm_map_pageshift = FOURK_PAGE_SHIFT;
+-#else
+ 			if (is_64bit ||
+ 			    page_shift_user32 == SIXTEENK_PAGE_SHIFT) {
+ 				/* enforce 16KB alignment of VM map entries */
+ 				vm_map_pageshift = SIXTEENK_PAGE_SHIFT;
+ 			}
+-#endif
+ #if __ARM_MIXED_PAGE_SIZE__
+ 			if (cputype == CPU_TYPE_ARM64 &&
+ 			    target_page_shift == FOURK_PAGE_SHIFT) {

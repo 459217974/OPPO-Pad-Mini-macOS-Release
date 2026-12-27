@@ -119,7 +119,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             "macos-owner-volume-group",          # conflicts with 0022-opd2515-system-data-flag-and-bindfs-root-name
             "macos-gpu-bundle-stale-dylib",      # deletes libvulkan_freedreno.dylib needed by Adreno 829 Turnip
             "native-wifi-association-event",     # duplicates 0012-wifi-kev-cluster-mbuf
-            "macos-dyld-16k-image-alignment",    # overlaps 0021-opd2515-vm-align-64bit-user-va-16k
+            "macos-dyld-16k-image-alignment",    # 16 KiB user maps (0074) already align the images
         ]
         for bad in forbidden:
             self.assertNotIn(bad, joined, f"Conflicting upstream patch must not be added to series: {bad}")
@@ -2057,6 +2057,64 @@ int main(void) {
     return 0;
 }
 """)
+
+    def test_user_maps_have_16k_pages(self) -> None:
+        """0074 takes out the 4 KiB lines of native-4k-user-abi.patch (UniXNU) and leaves Apple's 16 KiB lines in their place."""
+        guard = "#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__\n"
+        patch = (XNU_DIR / "0074-opd2515-vm-64bit-user-16k-pages.patch").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), [
+            "bsd/kern/mach_loader.c", "osfmk/arm/arm_init.c", "osfmk/arm/commpage/commpage.c", "osfmk/vm/vm_shared_region.c",
+        ])
+        self.assertNotRegex(patch, r"^\+(?!\+\+ )", "0074 only removes lines")
+        hunks = _patch_hunks("0074-opd2515-vm-64bit-user-16k-pages.patch")
+        self.assertEqual(len(hunks), 4)
+        for before, after in hunks:
+            self.assertEqual(before.count(guard), 1)
+            self.assertNotIn(guard, after)
+            removed = [line for line in before.splitlines() if line not in after.splitlines()]
+            self.assertTrue(any("FOURK_PAGE_SHIFT" in line or "= ARM_PGSHIFT;" in line for line in removed), removed)
+        joined = "".join(after for _, after in hunks)
+        self.assertIn("\t\t/* enforce 16KB alignment of VM map entries */\n\t\tvm_map_pageshift = SIXTEENK_PAGE_SHIFT;\n\t} else {", joined)
+        self.assertIn("\t\t/* 32-bit apps always see 16KB page size */\n\t\tpage_shift_user32 = PAGE_MAX_SHIFT;\n", joined)
+        self.assertEqual(joined.count("_COMM_PAGE_USER_PAGE_SHIFT_64"), 2)
+        self.assertEqual(joined.count("(uint8_t) SIXTEENK_PAGE_SHIFT;"), 2)
+        self.assertIn("\t\t\tif (is_64bit ||\n\t\t\t    page_shift_user32 == SIXTEENK_PAGE_SHIFT) {", joined)
+        # The kernel's own page size stays 4 KiB: PAGE_SHIFT_CONST is left to native-4k-user-abi.patch.
+        self.assertNotIn("PAGE_SHIFT_CONST", patch[patch.index("\ndiff --git"):])
+        # With 16 KiB maps no patch adds a 16 KiB mask to the placements or the slides of a 4 KiB map.
+        for name in _parse_series(SERIES_FILE):
+            text = (XNU_DIR / name).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"^\+.*SIXTEENK_PAGE_(?:MASK|SHIFT)", name)
+
+    def test_fault_locks_one_kernel_page(self) -> None:
+        """A fault in a 16 KiB map on the 4 KiB kernel locks from the touched 4 KiB page to at most the end of its 16 KiB page.
+        Behind that page may be the next slot of guarded objects; a lock that reaches into it kills the process."""
+        ((before, after),) = _patch_hunks("0073-opd2515-vm-fault-lock-one-kernel-page.patch")
+        def end_of(text: str) -> str:
+            return re.search(r"\n\t+ *(vaddr \+ [^,]+), flags\);", text).group(1).replace("VM_MAP_PAGE_SIZE(tmp_map)", "map_page")
+        self.assertEqual(end_of(after), "vaddr + fault_page_mask + 1")
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+static uint64_t lock_end(uint64_t vaddr, uint64_t fault_page_mask, uint64_t map_page) { (void)map_page; return @NEW@; }
+static uint64_t old_end(uint64_t vaddr, uint64_t fault_page_mask, uint64_t map_page) { (void)fault_page_mask; return @OLD@; }
+int main(void) {
+    const uint64_t slot = 0x140004000ull, kernel_page = 4096;
+    int old_reaches_out = 0;
+    for (uint64_t map_page = 4096; map_page <= 16384; map_page *= 4) {
+        const uint64_t fault_page = map_page < kernel_page ? map_page : kernel_page;   /* MIN(VM_MAP_PAGE_MASK, PAGE_MASK) + 1 */
+        for (uint64_t address = slot; address < slot + map_page; address += 1024) {
+            const uint64_t vaddr = address & ~(fault_page - 1);
+            const uint64_t end = lock_end(vaddr, fault_page - 1, map_page);
+            assert(end >= vaddr + fault_page);
+            assert(end <= slot + map_page);
+            old_reaches_out += old_end(vaddr, fault_page - 1, map_page) > slot + map_page;
+        }
+    }
+    assert(old_reaches_out == 12);   /* 16 KiB map: the faults in the last three 4 KiB pages, four addresses each */
+    return 0;
+}
+""".replace("@NEW@", end_of(after)).replace("@OLD@", end_of(before)))
 
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))

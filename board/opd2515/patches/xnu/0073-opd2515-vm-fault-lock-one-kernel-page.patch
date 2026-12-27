@@ -1,0 +1,23 @@
+vm: a fault in a map of 16 KiB pages locks the one kernel page it maps (yzddmr6/onepluspad-2pro-macos)
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074). A fault starts at the 4 KiB page
+that was touched, so a range of one map page from there ends 12 KiB into the next map page. In the last 4 KiB page of
+a guarded slot that range reaches into the next slot, which counts as an access to another object and kills the
+process (logd at its first read of the kernel's log buffer). The range is the page the fault maps:
+fault_page_mask + 1 = MIN(map page, kernel page).
+
+From vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch of yzddmr6 (commit 6b9e2943, issue #862).
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index dc1a199..8e48edf 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4801,7 +4801,7 @@ vm_map_lookup_object_and_lock_entry(
+ 	} else {
+ 		vm_map_t tmp_map = original_map;
+ 		kr = vm_map_range_sh_lock(ctx, &tmp_map, vaddr,
+-		    vaddr + VM_MAP_PAGE_SIZE(tmp_map), flags);
++		    vaddr + fault_page_mask + 1, flags);
+ 		if (kr != KERN_SUCCESS) {
+ 			return kr;
+ 		}

@@ -14,7 +14,6 @@
 0018-opd2515-ufs-fast-probe-and-diag.patch
 0019-opd2515-ufs-multislot-irq.patch
 0020-opd2515-pe-halt-restart-psci.patch
-0021-opd2515-vm-align-64bit-user-va-16k.patch
 0022-opd2515-system-data-flag-and-bindfs-root-name.patch
 0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch
 # Upstream UniXNU P0 kernel patches cherry-picked from UniXNU/UniXNU@6b5722b (PR #381 + 1243b88):
@@ -62,3 +61,5 @@
 0070-opd2515-usbcon-poll-grid.patch
 0071-opd2515-usbcon-ecm-queue.patch
 0072-opd2515-ufs-write-booster.patch
+0073-opd2515-vm-fault-lock-one-kernel-page.patch
+0074-opd2515-vm-64bit-user-16k-pages.patch
