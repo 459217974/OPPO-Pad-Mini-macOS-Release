@@ -72,7 +72,8 @@ entry, so nothing in efisp, abl or the boot slots changes.
   only, so DarwinBoot's log does not cover the screen; xnu then takes over the
   black screen. `-v` in the entry's `args` keeps the log on the screen.
   `ConsoleOutHandle` is left alone (DarwinBoot finds the GOP through it).
-- **Boot Menu** toggles between the disks and the text boot menu, both drawn
+- **选项 (Options)**, the gear, toggles between the disks and the text boot
+  menu ("Startup Disk" in that menu comes back to the disks), both drawn
   by the picker; the picker never returns to the first UniXNU, which may be
   hidden (`[ui] console = "none"`, below). The picker itself reads
   `console = "none"` as `"auto"`.
