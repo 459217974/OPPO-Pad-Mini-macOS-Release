@@ -212,6 +212,9 @@ AGXAccelerator::start(IOService * provider)
 	}
 	setProperty("NativeAdrenoRenderServer", kRenderServer);
 	setProperty("model", "Qualcomm Adreno 829");
+	/* Read without a look whether it is there (PyTorch crashed: yzddmr6's OnePlus Pad port, fafeaa676). Four colour caches in two
+	 * slices (Mesa, freedreno_devices.py), and as many shader processors as colour caches (freedreno_dev_info.py). */
+	setProperty("gpu-core-count", 4, 32);
 	plugin = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	registerService();
