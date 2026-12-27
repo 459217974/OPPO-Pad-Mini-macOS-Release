@@ -2956,6 +2956,13 @@ struct GroupRig {
     }
     void key() { w.keyInstalled(read, missed); }
     void decrypt(uint32_t n = 1u) { read += n; look(); }
+    // decrypted frames over kGroupCleanMs, none missed: the key is armed
+    void arm() {
+        decrypt();
+        now += opd2515_wmi::kGroupCleanMs;
+        decrypt();
+        assert(w.armed);
+    }
     // `count` frames that do not decrypt, one every `everyMs`; stops at the first Lost.
     void miss(uint32_t count, uint32_t everyMs) {
         for (uint32_t i = 0u; i < count; ++i) {
@@ -2971,7 +2978,7 @@ static void testGroupFrameWatch() {
     {   // a stale key: after 16 frames over 5 s, not before either
         GroupRig r;
         r.key();
-        r.decrypt(3u);
+        r.arm();
         r.miss(50u, 100u); // the first at +100 ms, the 50th at +5000 ms: 4900 ms apart
         assert(r.losts == 0u && r.firstMisses == 1u && r.w.missed == 50u);
         r.miss(1u, 100u);
@@ -2980,7 +2987,7 @@ static void testGroupFrameWatch() {
     {   // 15 frames over 15 s end nothing, nor a minute without any frame (asleep, scanning, AWDL's channel); the 16th does
         GroupRig r;
         r.key();
-        r.decrypt();
+        r.arm();
         r.miss(15u, 1000u);
         r.now += 60000u;
         r.look();
@@ -2996,24 +3003,56 @@ static void testGroupFrameWatch() {
         r.miss(200u, 100u);
         assert(r.losts == 0u && r.firstMisses == 1u);
     }
+    {   // a key arms once decrypted frames span kGroupCleanMs with none missed between them
+        GroupRig r;
+        r.key();
+        r.decrypt();
+        r.now += kGroupCleanMs - 1u;
+        r.decrypt();
+        assert(!r.w.armed);
+        r.miss(60u, 100u); // not armed: nothing ends
+        assert(r.losts == 0u && r.firstMisses == 1u);
+        r.decrypt();       // the miss ended the clean run: it starts again here
+        r.now += kGroupCleanMs - 1u;
+        r.decrypt();
+        assert(!r.w.armed);
+        r.now += 1u;
+        r.decrypt();
+        assert(r.w.armed);
+        // a look with a decrypted and a missed frame in it ends the clean run as well
+        r.key();
+        r.decrypt();
+        r.now += kGroupCleanMs;
+        r.read++;
+        r.missed++;
+        r.look();
+        assert(!r.w.armed && !r.w.clean);
+        // armed stays armed under the key, a later miss notwithstanding
+        r.arm();
+        r.miss(3u, 100u);
+        r.decrypt();
+        assert(r.w.armed);
+        r.key();
+        assert(!r.w.armed);
+    }
     {   // a key change that reaches us late, every hour for a day: the frames missed until the new key is in end nothing
         GroupRig r;
         for (int hour = 0; hour < 24; ++hour) {
             r.key();
-            r.decrypt();
-            r.miss(45u, 100u);
+            r.arm();
             r.now += 3600000u;
+            r.miss(45u, 100u);
         }
         assert(r.losts == 0u && r.firstMisses == 24u);
         r.key();
-        r.decrypt();
+        r.arm();
         r.miss(60u, 100u);
         assert(r.losts == 1u);
     }
     {   // one frame decrypted between the missed ones, in the same look too, starts the count again; per-VLAN group keys
         GroupRig r;
         r.key();
-        r.decrypt();
+        r.arm();
         r.miss(15u, 1000u);
         r.decrypt();
         r.miss(15u, 1000u);
@@ -3024,27 +3063,40 @@ static void testGroupFrameWatch() {
         // by now this AP plainly sends frames we never could decrypt: they end nothing, nor after a change of the key
         r.miss(500u, 100u);
         r.key();
-        r.decrypt();
+        r.arm();
         r.miss(500u, 100u);
         assert(r.losts == 0u && r.w.others >= kGroupMissFrames);
         // the next association watches again
         r.w.leave();
         r.key();
-        r.decrypt();
+        r.arm();
         r.miss(60u, 100u);
         assert(r.losts == 1u);
+    }
+    {   // per-VLAN group keys on a fresh association, our own VLAN quiet: one frame of ours decrypts (our own mDNS that the AP
+        // sends back), then another VLAN's ARP comes 4 times a second, and ours every 30 s. The key never arms.
+        GroupRig r;
+        r.key();
+        r.decrypt();
+        r.miss(40u, 250u);
+        assert(r.losts == 0u && r.w.others == 0u && r.w.missed == 40u);
+        for (int i = 0; i < 120; ++i) { // an hour
+            r.decrypt();
+            r.miss(120u, 250u);
+        }
+        assert(r.losts == 0u && !r.w.armed);
     }
     {   // one end holds the next one off for ten minutes, over the rejoin
         GroupRig r;
         r.key();
-        r.decrypt();
+        r.arm();
         r.miss(60u, 100u);
         assert(r.losts == 1u);
         const uint64_t lostAt = r.now;
         r.w.leave();
         r.key();
-        r.decrypt();
-        r.miss(590u, 1000u);
+        r.arm();
+        r.miss(479u, 1000u);
         assert(r.losts == 1u && r.now - lostAt < kGroupLostHoldMs);
         r.miss(20u, 1000u);
         assert(r.losts == 2u && r.now - lostAt == kGroupLostHoldMs);
@@ -3052,7 +3104,7 @@ static void testGroupFrameWatch() {
     {   // frames while the association is not up (still joining, or being ended) count neither then nor later
         GroupRig r;
         r.key();
-        r.decrypt();
+        r.arm();
         r.up = false;
         r.miss(100u, 100u);
         r.up = true;
@@ -3091,7 +3143,14 @@ static void testClassifyUndecrypted() {
     };
     uint8_t key = 0xffu;
     make(0x88u, 0x42u, kMcast, kBssid, 0xa0u); // QoS data from the AP, protected, key ID 2
-    assert(decodeRxPktTlvs(buf.data()).decryptErr);
+    assert(decodeRxPktTlvs(buf.data()).decryptErr && !decodeRxPktTlvs(buf.data()).mcbc);
+    {   // mcast_bcast is bit 2 of the same word
+        const uint32_t w38 = 0x00000004u;
+        std::memcpy(&buf[0x38], &w38, 4u);
+        const RxPktTlvInfo t = decodeRxPktTlvs(buf.data());
+        assert(t.mcbc && !t.decryptErr && !t.hasErr);
+        make(0x88u, 0x42u, kMcast, kBssid, 0xa0u);
+    }
     assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::ApGroup && key == 2u);
     make(0x08u, 0x42u, kMcast, kBssid, 0x60u); // data without QoS, key ID 1
     assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::ApGroup && key == 1u);

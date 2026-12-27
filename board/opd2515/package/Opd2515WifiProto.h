@@ -1400,13 +1400,16 @@ struct GroupKeyRetry {
 
 // The AP's group-addressed frames under the group key installed last. An AP that changes the key without reaching us leaves a
 // connection on which unicast works and no broadcast or multicast frame decrypts: no ARP, DHCP or mDNS. The connection ends
-// after kGroupMissFrames such frames over at least kGroupMissMs with none decrypted between them, and only once a frame has
-// decrypted under the key (the frames before that are those of an ordinary key change). An AP with a group key for each VLAN
-// sends frames we can never decrypt among those we can: once kGroupMissFrames of those were followed by a decrypted one, the
-// rule is off for the rest of the association. One end by the rule holds the next one off for kGroupLostHoldMs, so that such a
-// network is not left again and again. The numbers are a choice, not measured ones.
+// after kGroupMissFrames such frames over at least kGroupMissMs with none decrypted between them, and only once the key is armed:
+// frames decrypted under it over at least kGroupCleanMs with none missed between them. A key goes stale after it served the AP's
+// group frames until the AP changed it, usually an hour or more. An AP with a group key for each VLAN sends us frames of the
+// other VLANs, which we can never decrypt, from the start of the association: these keep the key from arming. Once
+// kGroupMissFrames of those were followed by a decrypted one, the rule is off for the rest of the association. One end by the
+// rule holds the next one off for kGroupLostHoldMs, so that such a network is not left again and again. A key that goes stale
+// before it is armed is not found. The numbers are a choice, not measured ones.
 constexpr uint32_t kGroupMissFrames = 16u;
 constexpr uint32_t kGroupMissMs     = 5000u;
+constexpr uint32_t kGroupCleanMs    = 120000u;
 constexpr uint32_t kGroupLostHoldMs = 600000u;
 
 enum class GroupStep : uint32_t { None, FirstMiss, Lost };
@@ -1416,6 +1419,8 @@ enum class GroupStep : uint32_t { None, FirstMiss, Lost };
 struct GroupFrameWatch {
     bool     keyed = false;   // a group key is installed on this association
     bool     read = false;    // a frame decrypted under it
+    bool     clean = false;   // frames decrypted since `cleanFrom` and none missed
+    bool     armed = false;   // decrypted frames spanned kGroupCleanMs with none missed between them, under this key
     bool     said = false;    // FirstMiss returned under it
     bool     held = false;    // `lostAt` is set
     uint32_t missed = 0u;     // since the last frame that decrypted
@@ -1423,15 +1428,16 @@ struct GroupFrameWatch {
     uint32_t lost = 0u;       // ends by the rule, since boot
     uint32_t seenRead = 0u, seenMissed = 0u; // the totals at the last look
     uint64_t since = 0u;      // the first of `missed`
+    uint64_t cleanFrom = 0u;  // the first decrypted frame of the clean run
     uint64_t lostAt = 0u;     // the last end by the rule; kept over joins
 
     static uint32_t add(uint32_t a, uint32_t b) { return a > UINT32_MAX - b ? UINT32_MAX : a + b; }
 
     // The association ended.
     void leave() {
-        keyed = read = said = false;
+        keyed = read = clean = armed = said = false;
         missed = others = 0u;
-        since = 0u;
+        since = cleanFrom = 0u;
     }
     void keyInstalled(uint32_t readTotal, uint32_t missedTotal) {
         const uint32_t vlan = others >= kGroupMissFrames ? others : 0u;
@@ -1448,12 +1454,22 @@ struct GroupFrameWatch {
         seenMissed = missedTotal;
         if (!up || !keyed) return GroupStep::None;
         if (r != 0u) {
+            // within one look the order of decrypted and missed frames is not known: a miss among them ends the clean run
+            if (m != 0u) {
+                clean = false;
+            } else if (!clean) {
+                clean = true;
+                cleanFrom = nowMs;
+            } else if (nowMs - cleanFrom >= kGroupCleanMs) {
+                armed = true;
+            }
             others = add(others, add(missed, m));
             missed = 0u;
             read = true;
             return GroupStep::None;
         }
         if (m == 0u) return GroupStep::None;
+        clean = false;
         if (missed == 0u) since = nowMs;
         missed = add(missed, m);
         GroupStep step = GroupStep::None;
@@ -1461,7 +1477,7 @@ struct GroupFrameWatch {
             said = true;
             step = GroupStep::FirstMiss;
         }
-        if (!read || others >= kGroupMissFrames || missed < kGroupMissFrames || nowMs - since < kGroupMissMs) return step;
+        if (!armed || others >= kGroupMissFrames || missed < kGroupMissFrames || nowMs - since < kGroupMissMs) return step;
         if (held && nowMs - lostAt < kGroupLostHoldMs) return step;
         held = true;
         lostAt = nowMs;

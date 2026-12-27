@@ -512,8 +512,10 @@ struct WifiCtrlState {
     GroupKeyRetry     groupKeys;
     GroupFrameWatch   groupWatch;
     // The AP's group-addressed frames on en0 since boot: decrypted, not decrypted; frames the hardware could not decrypt that
-    // are not the AP's group frames, and those without an 802.11 header to tell; the key index of the last not decrypted.
-    uint32_t          grpRead = 0u, grpMissed = 0u, grpOther = 0u, grpNotRaw = 0u;
+    // are not the AP's group frames, and those without an 802.11 header to tell; decrypted frames with a group destination
+    // that the AP sent to us alone (address 1 not a group address, under the pairwise key); the key index of the last not
+    // decrypted.
+    uint32_t          grpRead = 0u, grpMissed = 0u, grpOther = 0u, grpNotRaw = 0u, grpToUs = 0u;
     uint8_t           grpMissedKey = 0u;
     QuietWatch        quietWatch;
     // kern.opd2515.wifi_auto_rejoin, on from boot, `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see
@@ -3445,8 +3447,8 @@ void wifiGroupFrameTick(uint64_t nowMs) {
     const bool up = gWifi.staState == OPD_STA_UP && !__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
     const GroupStep step = w.look(gWifi.grpRead, gWifi.grpMissed, up, nowMs);
     if (step == GroupStep::FirstMiss) {
-        sm8845_usbcon_printf("[wifi] a group frame of the AP does not decrypt (key index %u; one did under this key: %u)\r\n",
-                             gWifi.grpMissedKey, w.read ? 1u : 0u);
+        sm8845_usbcon_printf("[wifi] a group frame of the AP does not decrypt (key index %u; under this key one did: %u, armed: %u)\r\n",
+                             gWifi.grpMissedKey, w.read ? 1u : 0u, w.armed ? 1u : 0u);
     } else if (step == GroupStep::Lost) {
         const bool rejoin = __atomic_load_n(&gWifi.saQueryOn, __ATOMIC_ACQUIRE);
         sm8845_usbcon_printf("[wifi] group key lost: %u group frames of the AP in %llu ms and none decrypts (key index %u): %s\r\n",
@@ -3718,7 +3720,12 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
     if (tlv.msduDone && !tlv.hasErr && tlv.msduLen >= 14u && (tlv.ethOffset + tlv.msduLen) <= kDpBufStride) {
         const uint8_t *eth = buf + tlv.ethOffset;
         uint32_t ethLen = tlv.msduLen;
-        if (eth[0] & 1u) gWifi.grpRead++; // en0 has one peer, the AP: a group frame here decrypted under its group key
+        // en0 has one peer, the AP. A group destination in an MPDU sent to a group address decrypted under the AP's group key;
+        // in one sent to us alone (an A-MSDU subframe, the AP's multicast to unicast) under the pairwise key.
+        if (eth[0] & 1u) {
+            if (tlv.mcbc) gWifi.grpRead++;
+            else          gWifi.grpToUs++;
+        }
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) != 0) gWifi.staTraffic.noteRx(eth, wifiNowMs());
         if (ri && (eth[0] & 1u) == 0u) gWifi.en0RxFormat.note(tlv, *ri);
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) == 0) {
@@ -7873,13 +7880,14 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
     // rx: ms since the last unicast frame, -1 for none; tx: unicast frames sent since; pend: not reported as finished.
     // dis, roam: how many since boot, and the last reason. quiet, since boot: silences found, connections
     // ended because the AP did not answer the firmware's SA Queries. grp, since boot: the AP's group frames decrypted and not,
-    // other frames not decrypted, those without an 802.11 header, group keys found lost (GroupFrameWatch).
+    // other frames not decrypted, those without an 802.11 header, group keys found lost (GroupFrameWatch), frames with a group
+    // destination the AP sent to us alone.
     const StaTraffic &t = gWifi.staTraffic;
-    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u quiet=%u/%u grp=%u/%u/%u/%u/%u",
+    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u quiet=%u/%u grp=%u/%u/%u/%u/%u/%u",
                             static_cast<long long>(t.rxAge(wifiNowMs())), t.sentSinceRx(), wifiStaTxPending(),
                             t.disconnects, t.disconnectReason, t.roams, t.roamReason,
                             gWifi.quietCount, gWifi.saQueryLost,
-                            gWifi.grpRead, gWifi.grpMissed, gWifi.grpOther, gWifi.grpNotRaw, gWifi.groupWatch.lost);
+                            gWifi.grpRead, gWifi.grpMissed, gWifi.grpOther, gWifi.grpNotRaw, gWifi.groupWatch.lost, gWifi.grpToUs);
     if (tn < 0 || static_cast<uint32_t>(tn) >= bufCap - static_cast<uint32_t>(off)) return;
     off += tn;
 
@@ -8556,11 +8564,12 @@ static void wifiPrintStaTraffic() {
     sm8845_usbcon_printf("[wifi] en0 quiet=%u | SA Query by the firmware: %s, sent on this connection=%u, connections ended=%u\r\n", gWifi.quietCount,
                          __atomic_load_n(&gWifi.saQueryOn, __ATOMIC_ACQUIRE) ? "on" : "off", gWifi.saQuerySent ? 1u : 0u, gWifi.saQueryLost);
     const GroupFrameWatch &w = gWifi.groupWatch;
-    // AP group frames decrypted, not (key index of the last), other undecrypted frames, those without an 802.11 header; under
-    // the key installed last: installed, one decrypted, missed since, missed ones a decrypted one followed; group keys lost
-    sm8845_usbcon_printf("[wifi] grp read=%u missed=%u key=%u other=%u noHdr=%u | key=%u read=%u missed=%u vlan=%u | lost=%u\r\n",
-                         gWifi.grpRead, gWifi.grpMissed, gWifi.grpMissedKey, gWifi.grpOther, gWifi.grpNotRaw,
-                         w.keyed ? 1u : 0u, w.read ? 1u : 0u, w.missed, w.others, w.lost);
+    // AP group frames decrypted, not (key index of the last), other undecrypted frames, those without an 802.11 header, frames
+    // with a group destination the AP sent to us alone; under the key installed last: installed, one decrypted, armed, missed
+    // since, missed ones a decrypted one followed; group keys lost
+    sm8845_usbcon_printf("[wifi] grp read=%u missed=%u key=%u other=%u noHdr=%u toUs=%u | key=%u read=%u armed=%u missed=%u vlan=%u | lost=%u\r\n",
+                         gWifi.grpRead, gWifi.grpMissed, gWifi.grpMissedKey, gWifi.grpOther, gWifi.grpNotRaw, gWifi.grpToUs,
+                         w.keyed ? 1u : 0u, w.read ? 1u : 0u, w.armed ? 1u : 0u, w.missed, w.others, w.lost);
 }
 
 extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {

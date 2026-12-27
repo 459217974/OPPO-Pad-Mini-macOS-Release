@@ -564,6 +564,7 @@ struct RxPktTlvInfo {
     bool     decryptedOk;
     bool     hasErr;
     bool     decryptErr; // decrypt_err(29) of w38
+    bool     mcbc;       // mcast_bcast(2) of w38: address 1 of the MPDU is a group address; set on its first MSDU only
     uint8_t  phy;        // 0 = 11a, 1 = 11b, 2 = 11n, 3 = 11ac, 4 = 11ax, 6 = 11be
     uint8_t  mcs;
     uint8_t  bw;         // 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz
@@ -594,6 +595,9 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     // Check mpdu_len_err(27), mic_err(28), decrypt_err(29), fcs_err(31)
     t.hasErr      = (w38 & 0xb8000000u) != 0u;
     t.decryptErr  = (w38 & 0x20000000u) != 0u;
+    // w38 and w3c are rx_msdu_end info13 and info14 (RX_MSDU_END_INFO13_*/INFO14_* in ath12k wifi7/hal_rx_desc.h): the error
+    // bits above and msdu_done(31) of w3c sit where they say, and info13 has mcast_bcast in bit 2.
+    t.mcbc        = (w38 & 0x00000004u) != 0u;
     // RX_MSDU_END_INFO12_* in ath12k wifi7/hal_rx_desc.h. Bit k of kHalRxMsduEndWmaskBe selects the 8 bytes k-1 of
     // rx_msdu_end, so info12 follows info10 (0x28) and info11 (0x2c).
     t.phy         = static_cast<uint8_t>((w30 >> 8) & 0xfu);

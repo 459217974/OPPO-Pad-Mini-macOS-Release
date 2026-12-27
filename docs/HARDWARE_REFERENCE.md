@@ -80,7 +80,7 @@ sudo sysctl -w kern.opd2515.disp_cold=1        # 每次系统睡眠都让显示�
 sudo sysctl -w kern.opd2515.deep_sleep=1       # 系统睡眠时让芯片核心供电（CX）和主晶振断电（0 关闭，默认）；各项条件和看门狗见第 9 节
 sysctl kern.opd2515.deep_sleep_status          # 最近 8 次睡眠：没有深睡的原因、完成了哪些条件、cxsd/aosd 毫秒数
 sudo sysctl -w kern.opd2515.wifi_auto_rejoin=0 # 关掉：路由器不再认得平板，或换了组密钥而平板一个广播帧都解不开时，断开并重新连接 Wi-Fi（默认 1，打开）；串口为 s6 wifi link auto on|off
-sysctl kern.opd2515.wifi_diag                  # 其中 grp=a/b/c/d/e：路由器的广播帧解开的、没解开的，其他没解开的帧，没有 802.11 头可看的，判定组密钥丢失的次数（开机以来）
+sysctl kern.opd2515.wifi_diag                  # 其中 grp=a/b/c/d/e/f：路由器的广播帧解开的、没解开的，其他没解开的帧，没有 802.11 头可看的，判定组密钥丢失的次数，路由器单独发给平板的多播帧（开机以来）
 sudo sysctl machdep.opd_slide_run=1            # 16 KiB 链接页缺的部分一次读完（0 逐页读，默认）；启动参数为 opd_slide_run=1
 sudo sysctl -w kern.opd2515.bt_le_reset=1      # 蓝牙芯片拒绝全部旧式低功耗命令时复位蓝牙（0 只计数，默认），10 分钟内最多 3 次；启动参数 bt_le_reset=1
                                                # 计数在串口 bt status 的 leRefused(hits=)；复位时已连接的蓝牙设备会断开一次
