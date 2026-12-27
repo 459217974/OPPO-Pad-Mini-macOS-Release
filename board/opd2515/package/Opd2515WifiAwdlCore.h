@@ -550,7 +550,8 @@ struct sheng_awdl_ioctl_state {
 struct sheng_awdl_ops {
   void *ctx;
   int (*configure)(void *ctx, int enable, uint32_t oper_mode, const uint8_t *mac);
-  int (*set_chanseq)(void *ctx, const uint16_t *freqs_mhz, size_t count);
+  /* `requested`: 1 for a sequence set with APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE, 0 for the country's default. */
+  int (*set_chanseq)(void *ctx, const uint16_t *freqs_mhz, size_t count, int requested);
   void (*status_get)(void *ctx, struct opd_awdl_status *out);
   void (*country_get)(void *ctx, char cc[3]);
   void (*sleep_quiesce)(void *ctx);
@@ -1513,7 +1514,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       }
       if (!st->custom_chanseq) {
         memcpy(st->chanseq, seq, sizeof(seq));
-        if (ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u);
+        if (ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u, 0);
         if (ops->wake_worker) ops->wake_worker(ops->ctx);
       }
       if (ops->post_event) ops->post_event(ops->ctx, SHENG_A80211_EV_COUNTRY_CODE, cc, 3u);
@@ -1608,7 +1609,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         memcpy(st->chanseq, chans, sizeof(st->chanseq));
         st->custom_chanseq = 1u;
         if (ops->set_chanseq) {
-          int rc = ops->set_chanseq(ops->ctx, freqs, count);
+          int rc = ops->set_chanseq(ops->ctx, freqs, count, 1);
           if (rc < 0) return err->err_inval;
           if (ops->wake_worker) ops->wake_worker(ops->ctx);
         }

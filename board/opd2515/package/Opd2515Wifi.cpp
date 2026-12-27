@@ -616,7 +616,9 @@ struct WifiCtrlState {
     uint16_t          awdlChanSeqFreqs[16] = {};
     uint8_t           awdlChanSeqCount = 0u;
     // Parking vdev 1 on the station's channel while AWDL is idle (see AwdlPark); worker thread unless noted.
-    uint8_t           awdlWantSeq[16] = {};      // wifip2pd's sequence in channel numbers; protected by `lock`
+    // A sequence set with APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE, channel numbers; protected by `lock`. wifip2pd on macOS 27
+    // only reads the sequence, so it stays unset unless another client sets one.
+    uint8_t           awdlWantSeq[16] = {};
     bool              awdlWantSeqSet = false;    // protected by `lock`
     volatile uint32_t awdlTrafficActive = 0u;    // peer traffic entries that need AWDL, from Opd2515WifiAwdl.cpp
     uint32_t          awdlVdevMhz = 0u;          // where vdev 1 runs: awdlFreqMhz, or the station's channel while parked
@@ -5796,20 +5798,21 @@ void wifiAwdlParkStep(uint64_t nowMs) {
 __attribute__((noinline))
 void wifiAwdlDumpPark() {
     static constexpr const char *kPolicy[] = { "off", "auto", "force" };
-    static constexpr const char *kWhy[] = { "-", "off", "station", "no sequence", "slots", "traffic", "frames", "data", "peer",
-                                            "dfs", "refused", "gave up" };
+    static constexpr const char *kWhy[] = { "-", "off", "station", "slots", "traffic", "frames", "data", "peer", "dfs", "refused",
+                                            "gave up" };
     static_assert(sizeof(kWhy) / sizeof(kWhy[0]) == opd2515_awdl::AwdlPark::kWhyCount, "one name for each reason");
     const auto &pk = gWifi.awdlPark;
     const auto &v = gWifi.awdlVisit;
     const uint8_t *a = gWifi.awdlParkAdvert;
     using P = opd2515_awdl::AwdlPark;
     const auto &q = gWifi.awdlQuotaEvt;
-    sm8845_usbcon_printf("[awdl] park: policy=%s parked=%u vdev1=%u MHz/%u why=%s parks=%u unparks=%u fails=%u strikes=%u "
-                         "ended(slots=%u traffic=%u frames=%u data=%u peer=%u refused=%u station=%u) "
+    sm8845_usbcon_printf("[awdl] park: policy=%s parked=%u vdev1=%u MHz/%u why=%s set sequence=%u parks=%u unparks=%u fails=%u "
+                         "strikes=%u ended(slots=%u traffic=%u frames=%u data=%u peer=%u refused=%u station=%u) "
                          "quota since park=%u last type=%u %u:%u%% %u:%u%%\r\n",
                          kPolicy[pk.policy < 3u ? pk.policy : 0u], pk.parked ? 1u : 0u, gWifi.awdlVdevMhz,
                          pk.parked ? gWifi.awdlParkBwMhz : (gWifi.awdlVht80 ? 80u : 20u),
-                         kWhy[pk.why < P::kWhyCount ? pk.why : 0u], pk.parks, pk.unparks, pk.fails, pk.strikes,
+                         kWhy[pk.why < P::kWhyCount ? pk.why : 0u], gWifi.awdlWantSeqSet ? 1u : 0u, pk.parks, pk.unparks,
+                         pk.fails, pk.strikes,
                          pk.ended[P::kWhySlots], pk.ended[P::kWhyTraffic], pk.ended[P::kWhyAction], pk.ended[P::kWhyData],
                          pk.ended[P::kWhyPeer], pk.ended[P::kWhyRefused], pk.ended[P::kWhyStation],
                          gWifi.awdlQuotaEvts - gWifi.awdlParkQuotaMark, q.type, q.mhz[0], q.percent[0], q.mhz[1], q.percent[1]);
@@ -6282,7 +6285,7 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
                 if (gWifi.lock && gWifi.awdlChanSeqCount) {
                     IOLockLock(gWifi.lock);
                     const uint8_t sta = gWifi.staState == OPD_STA_UP ? opd2515_awdl::freqMhzToChan(gWifi.connFreqMhz) : 0u;
-                    startFreq = opd2515_awdl::chanToFreqMhz(opd2515_awdl::awdlStartChan(gWifi.awdlWantSeq, sta));
+                    startFreq = opd2515_awdl::chanToFreqMhz(opd2515_awdl::awdlStartChan(gWifi.awdl.chanSeq, sta));
                     IOLockUnlock(gWifi.lock);
                 }
                 (void)wifiAwdlDoStart(startFreq);
@@ -9059,21 +9062,23 @@ extern "C" int opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const
     return 0;
 }
 
-extern "C" int opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count) {
+// The sequence in force, which the get of APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE reports: the country's default
+// (`requested` 0) or one a client set (`requested` 1). Only the latter counts for parking.
+extern "C" int opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count, int requested) {
     if (!freqs || count == 0u) return -EINVAL;
     uint8_t n = static_cast<uint8_t>(count > 16u ? 16u : count);
     wifiEnsureLocks();
     IOLockLock(gWifi.lock);
-    // A slot without a channel (0) is one wifip2pd leaves empty; it replaces what the slot had before.
+    // A slot without a channel (0) is one the sequence leaves empty; it replaces what the slot had before.
     for (uint8_t i = 0; i < 16u; ++i) {
         const uint16_t f = i < n ? freqs[i] : 0u;
         const uint8_t ch = opd2515_awdl::freqMhzToChan(f);
         gWifi.awdlChanSeqFreqs[i] = f;
         gWifi.awdl.chanSeq[i] = ch;
-        gWifi.awdlWantSeq[i] = ch;
+        if (requested) gWifi.awdlWantSeq[i] = ch;
     }
     gWifi.awdlChanSeqCount = n;
-    gWifi.awdlWantSeqSet = true;
+    if (requested) gWifi.awdlWantSeqSet = true;
     IOLockUnlock(gWifi.lock);
     return 0;
 }

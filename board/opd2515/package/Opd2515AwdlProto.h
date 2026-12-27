@@ -3743,8 +3743,8 @@ struct AwdlAddbaResponses {
 
 // ---- Parking vdev 1 on the station's channel while AWDL is idle ----
 // With vdev 1 on another channel than the station, the firmware gives each channel half of the radio's time, in turns of one
-// beacon interval (100 TU), whatever the AWDL channel sequence asks for; every station frame then waits up to 100 ms. An idle
-// wifip2pd asks for at most three of the sixteen 64 TU slots on the AWDL channel. While nothing needs more, vdev 1 sits on the
+// beacon interval (100 TU), whatever the AWDL channel sequence asks for; every station frame then waits up to 100 ms. Idle Macs
+// and iPhones spend at most three of the sixteen 64 TU slots on the AWDL channel. While nothing needs more, vdev 1 sits on the
 // station's channel ("parked"), and the tablet goes to the AWDL channel only for a few slots of each sequence, with a passive
 // remain-on-channel scan that starts at the slot's start. Anything that needs AWDL for real moves vdev 1 back at once.
 
@@ -3756,7 +3756,7 @@ inline constexpr uint32_t awdlBlock80(uint8_t ch) {
                                       : 0u;
 }
 
-// Whether `ch` is the station's channel `staCh` or in its 80 MHz block; wifip2pd names the station's slots by a channel of
+// Whether `ch` is the station's channel `staCh` or in its 80 MHz block; sequences name the station's slots by a channel of
 // that block (44 for a station on 40).
 inline constexpr bool awdlOnStaChan(uint8_t ch, uint8_t staCh) {
     return ch != 0u && staCh != 0u && (ch == staCh || (awdlBlock80(ch) != 0u && awdlBlock80(ch) == awdlBlock80(staCh)));
@@ -3774,9 +3774,9 @@ inline uint32_t awdlAwaySlots(const uint8_t seq[16], uint8_t awdlCh, uint8_t sta
     return n;
 }
 
-// The channel to start AWDL on from wifip2pd's sequence: its first 5 GHz slot that is not the station's, slot 0 when there is
-// none. Slot 0 of an idle sequence is the station's (kSeqTabletIdle in tests/awdl_host_test.cpp starts with 44 for a station
-// on 40).
+// The channel to start AWDL on from the sequence in force (the country's default, or one set through the ioctl): its first
+// 5 GHz slot that is not the station's, slot 0 when there is none. Slot 0 of the US default is 44, the station's block for a
+// station on 40.
 inline uint8_t awdlStartChan(const uint8_t seq[16], uint8_t staCh) {
     for (uint32_t i = 0u; i < 16u; ++i) {
         if (seq[i] >= 36u && !awdlOnStaChan(seq[i], staCh)) return seq[i];
@@ -3814,11 +3814,13 @@ struct AwdlPark {
     enum Policy : uint8_t { kPolicyOff = 0u, kPolicyAuto = 1u, kPolicyForce = 2u };
     // Why vdev 1 is not parked (kWhyNone: it may be).
     enum Why : uint8_t {
-        kWhyNone = 0u, kWhyOff, kWhyStation, kWhySeq, kWhySlots, kWhyTraffic, kWhyAction, kWhyData, kWhyPeer, kWhyDfs,
+        kWhyNone = 0u, kWhyOff, kWhyStation, kWhySlots, kWhyTraffic, kWhyAction, kWhyData, kWhyPeer, kWhyDfs,
         kWhyRefused, kWhyGaveUp, kWhyCount
     };
+    // wifip2pd on macOS 27 does not set the sequence: it reads the driver's (APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE get) and
+    // logs it as "Updated AWDL channel sequence". A sequence set with that ioctl still limits parking to idle sequences.
     struct In {
-        uint8_t  want[16] = {};   // wifip2pd's sequence, channel numbers, 0 for none
+        uint8_t  want[16] = {};   // a sequence set through the ioctl, channel numbers, 0 for none
         bool     haveWant = false;
         uint8_t  awdlCh = 0u;     // the AWDL channel of the interface
         uint8_t  staCh = 0u;      // the station's channel, 0 without one
@@ -3852,8 +3854,7 @@ struct AwdlPark {
         if (strikes >= kStrikes && in.staKey == strikeKey) return kWhyGaveUp;
         if (policy == kPolicyForce) return kWhyNone;
         if (awdlDfsChan(in.staCh)) return kWhyDfs;
-        if (!in.haveWant) return kWhySeq;
-        if (awdlAwaySlots(in.want, in.awdlCh, in.staCh) > kIdleSlots) return kWhySlots;
+        if (in.haveWant && awdlAwaySlots(in.want, in.awdlCh, in.staCh) > kIdleSlots) return kWhySlots;
         if (in.traffic) return kWhyTraffic;
         if (in.action) return kWhyAction;
         if (in.lastDataMs != 0u && in.nowMs < in.lastDataMs + kDataMs) return kWhyData;
@@ -3921,9 +3922,9 @@ private:
 };
 
 // Slots of one sequence to visit while parked, at most `maxVisits`: those of the device the tablet takes its times from
-// (`masterSeq`, null when the tablet is the master), so that it keeps hearing it; then those wifip2pd asks for; then those of
-// devices that spend at most AwdlEngineState::kSparseSlots slots on the AWDL channel, as idle Macs and iPhones do. Devices on it
-// for more slots are found in any of them. Slots are counted in the master's phase, which synchronised devices share.
+// (`masterSeq`, null when the tablet is the master), so that it keeps hearing it; then those of `want`, a sequence set through
+// the ioctl (all 0 without one); then those of devices that spend at most AwdlEngineState::kSparseSlots slots on the AWDL
+// channel, as idle Macs and iPhones do. Devices on it for more slots are found in any of them. Slots are counted in the master's phase, which synchronised devices share.
 inline uint16_t awdlParkVisitMask(const uint8_t want[16], const uint8_t *masterSeq, const AwdlPeerEntry *peers, uint32_t nPeers,
                                   uint8_t awdlCh, uint8_t staCh, uint32_t maxVisits) {
     uint32_t score[16] = {};
@@ -3949,8 +3950,8 @@ inline uint16_t awdlParkVisitMask(const uint8_t want[16], const uint8_t *masterS
     return mask;
 }
 
-// The sequence the tablet announces while parked: the AWDL channel in the visited slots, wifip2pd's station slots where it
-// asks for them, nothing elsewhere. Devices then send to it only while it is there.
+// The sequence the tablet announces while parked: the AWDL channel in the visited slots, the station slots of `want` (a
+// sequence set through the ioctl), nothing elsewhere. Devices then send to it only while it is there.
 inline void awdlParkAdvert(uint16_t mask, const uint8_t want[16], uint8_t awdlCh, uint8_t staCh, uint8_t out[16]) {
     for (uint32_t i = 0u; i < 16u; ++i) {
         out[i] = (mask & (1u << i)) ? awdlCh : (want && awdlOnStaChan(want[i], staCh)) ? want[i] : 0u;

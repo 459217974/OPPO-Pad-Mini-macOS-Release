@@ -114,8 +114,8 @@ int opsConfigure(void *, int enable, uint32_t oper_mode, const uint8_t *mac) {
     return opd2515_wifi_awdl_configure(enable, oper_mode, mac);
 }
 
-int opsSetChanseq(void *, const uint16_t *freqs, size_t count) {
-    return opd2515_wifi_awdl_set_chanseq(freqs, count);
+int opsSetChanseq(void *, const uint16_t *freqs, size_t count, int requested) {
+    return opd2515_wifi_awdl_set_chanseq(freqs, count, requested);
 }
 
 void opsStatusGet(void *, struct opd_awdl_status *out) {

@@ -67,7 +67,7 @@ struct opd_awdl_driver_events {
 /* WCN7750 hardware backend entry points (implemented in Opd2515Wifi.cpp). */
 void opd2515_wifi_awdl_set_events(const struct opd_awdl_driver_events *events);
 int  opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac);
-int  opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count);
+int  opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count, int requested);
 void opd2515_wifi_awdl_status_get(struct opd_awdl_status *out);
 void opd2515_wifi_awdl_country_get(char cc[3]);
 void opd2515_wifi_awdl_sleep_quiesce_hw(void);

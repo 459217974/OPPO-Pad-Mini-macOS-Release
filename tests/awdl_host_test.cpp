@@ -3872,9 +3872,10 @@ void test_addba_resend() {
     assert(left && left->token == 6u);
 }
 
-// Sequences from wifip2pd logs (macOS 27.3): the tablet's idle one with the station on 40, a Mac's idle, discovery and transfer
-// ones with its station on 40, and an idle iPhone's with its station on 44.
-constexpr uint8_t kSeqTabletIdle[16] = { 44, 44, 44, 44, 44, 44, 0, 0, 149, 44, 44, 44, 44, 44, 0, 0 };
+// Sequences from wifip2pd logs (macOS 27.3), which wifip2pd reads from the driver: the tablet driver's US default
+// (fillCountryChanSeq()), a Mac's idle, discovery and transfer ones with its station on 40, and an idle iPhone's with its station
+// on 44.
+constexpr uint8_t kSeqUsDefault[16] = { 44, 44, 44, 44, 44, 44, 0, 0, 149, 44, 44, 44, 44, 44, 0, 0 };
 constexpr uint8_t kSeqMacIdle[16] = { 40, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };
 constexpr uint8_t kSeqMacFind[16] = { 40, 0, 149, 0, 0, 149, 40, 40, 6, 0, 149, 0, 0, 149, 40, 40 };
 constexpr uint8_t kSeqMacSend[16] = { 149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149, 0, 0, 0, 0, 0 };
@@ -3894,13 +3895,13 @@ void test_park_channels() {
     assert(awdlBlock80(36u) == awdlBlock80(40u) && awdlBlock80(44u) == awdlBlock80(48u) && awdlBlock80(40u) != awdlBlock80(52u));
     assert(awdlBlock80(149u) == awdlBlock80(161u) && awdlBlock80(149u) != awdlBlock80(165u) && awdlBlock80(6u) == 0u);
     assert(awdlOnStaChan(44u, 40u) && !awdlOnStaChan(149u, 40u) && !awdlOnStaChan(0u, 40u) && !awdlOnStaChan(6u, 1u));
-    assert(awdlAwaySlots(kSeqTabletIdle, 149u, 40u) == 1u);
+    assert(awdlAwaySlots(kSeqUsDefault, 149u, 40u) == 1u);
     assert(awdlAwaySlots(kSeqMacIdle, 149u, 40u) == 2u); // channel 6 is not the AWDL channel
     assert(awdlAwaySlots(kSeqMacFind, 149u, 40u) == 4u);
     assert(awdlAwaySlots(kSeqMacSend, 149u, 40u) == 5u);
 
-    assert(awdlStartChan(kSeqTabletIdle, 40u) == 149u && awdlStartChan(kSeqMacIdle, 40u) == 149u);
-    assert(awdlStartChan(kSeqTabletIdle, 0u) == 44u);
+    assert(awdlStartChan(kSeqUsDefault, 40u) == 149u && awdlStartChan(kSeqMacIdle, 40u) == 149u);
+    assert(awdlStartChan(kSeqUsDefault, 0u) == 44u);
     uint8_t cn[16] = {}, eu[16] = {};
     uint8_t pri = 0u, sec = 0u;
     fillCountryChanSeq("CN", cn, &pri, &sec);
@@ -3913,12 +3914,12 @@ void test_park_decision() {
     AwdlPark pk;
     // Off until turned on from the console.
     assert(pk.policy == AwdlPark::kPolicyOff);
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 500u)) && pk.why == AwdlPark::kWhyOff);
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 500u)) && pk.why == AwdlPark::kWhyOff);
     pk.setPolicy(AwdlPark::kPolicyAuto);
     // Idle: parks only once nothing has stood in the way for kCalmMs.
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 1000u)) && pk.why == AwdlPark::kWhyNone);
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 3999u)));
-    assert(pk.want(park_in(kSeqTabletIdle, 40u, 4000u)));
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 1000u)) && pk.why == AwdlPark::kWhyNone);
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 3999u)));
+    assert(pk.want(park_in(kSeqUsDefault, 40u, 4000u)));
     pk.moved(true, true, 4000u);
     assert(pk.parked && pk.parks == 1u);
     assert(pk.want(park_in(kSeqMacIdle, 40u, 5000u)));
@@ -3928,10 +3929,10 @@ void test_park_decision() {
     assert(!pk.parked && pk.unparks == 1u && pk.ended[AwdlPark::kWhySlots] == 1u);
     assert(!pk.want(park_in(kSeqMacSend, 40u, 9000u)) && pk.why == AwdlPark::kWhySlots);
     // Calm again from the first idle look after the transfer.
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 9001u)));
-    assert(pk.want(park_in(kSeqTabletIdle, 40u, 12001u)));
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 9001u)));
+    assert(pk.want(park_in(kSeqUsDefault, 40u, 12001u)));
 
-    AwdlPark::In in = park_in(kSeqTabletIdle, 40u, 20000u);
+    AwdlPark::In in = park_in(kSeqUsDefault, 40u, 20000u);
     pk.reset();
     in.traffic = true;
     assert(!pk.want(in) && pk.why == AwdlPark::kWhyTraffic);
@@ -3946,16 +3947,25 @@ void test_park_decision() {
     in.peerBusy = true;
     assert(!pk.want(in) && pk.why == AwdlPark::kWhyPeer);
     in.peerBusy = false;
+    // Without a sequence set through the ioctl (wifip2pd on macOS 27 sets none) the other reasons decide alone.
+    pk.reset();
+    in = park_in(kSeqMacSend, 40u, 21000u);
     in.haveWant = false;
-    assert(!pk.want(in) && pk.why == AwdlPark::kWhySeq);
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyNone);
+    in.nowMs = 24000u;
+    assert(pk.want(in));
+    in.traffic = true;
+    assert(!pk.want(in) && pk.why == AwdlPark::kWhyTraffic);
+    in.traffic = false;
+    pk.reset();
 
     // Without a station, on the AWDL channel itself, or in its block, there is nothing to share.
-    assert(!pk.want(park_in(kSeqTabletIdle, 0u, 30000u)) && pk.why == AwdlPark::kWhyStation);
-    assert(!pk.want(park_in(kSeqTabletIdle, 149u, 30000u)) && pk.why == AwdlPark::kWhyStation);
-    assert(!pk.want(park_in(kSeqTabletIdle, 157u, 30000u)) && pk.why == AwdlPark::kWhyStation);
+    assert(!pk.want(park_in(kSeqUsDefault, 0u, 30000u)) && pk.why == AwdlPark::kWhyStation);
+    assert(!pk.want(park_in(kSeqUsDefault, 149u, 30000u)) && pk.why == AwdlPark::kWhyStation);
+    assert(!pk.want(park_in(kSeqUsDefault, 157u, 30000u)) && pk.why == AwdlPark::kWhyStation);
 
     pk.policy = AwdlPark::kPolicyOff;
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 40000u)) && pk.why == AwdlPark::kWhyOff);
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 40000u)) && pk.why == AwdlPark::kWhyOff);
     pk.policy = AwdlPark::kPolicyForce;
     assert(!pk.want(park_in(kSeqMacSend, 40u, 40000u)) && pk.why == AwdlPark::kWhyNone);
     assert(pk.want(park_in(kSeqMacSend, 40u, 43000u)));
@@ -3964,17 +3974,17 @@ void test_park_decision() {
     pk.policy = AwdlPark::kPolicyAuto;
     pk.moved(true, false, 50000u);
     assert(!pk.parked && pk.fails == 1u);
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 50000u)));
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 50999u)));
-    assert(!pk.want(park_in(kSeqTabletIdle, 40u, 52999u)));
-    assert(pk.want(park_in(kSeqTabletIdle, 40u, 53000u)));
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 50000u)));
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 50999u)));
+    assert(!pk.want(park_in(kSeqUsDefault, 40u, 52999u)));
+    assert(pk.want(park_in(kSeqUsDefault, 40u, 53000u)));
 }
 
 // Failures on one station back off 1, 2 and 4 s; after kStrikes parking stops until the station or association changes.
 void test_park_strikes() {
     AwdlPark pk;
     pk.setPolicy(AwdlPark::kPolicyAuto);
-    AwdlPark::In in = park_in(kSeqTabletIdle, 40u, 1000u);
+    AwdlPark::In in = park_in(kSeqUsDefault, 40u, 1000u);
     in.staKey = 7u;
     assert(!pk.want(in));
     in.nowMs = 4000u;
@@ -4029,7 +4039,7 @@ void test_park_dfs() {
     AwdlPark pk;
     pk.setPolicy(AwdlPark::kPolicyAuto);
     uint8_t seq[16];
-    std::memcpy(seq, kSeqTabletIdle, 16u);
+    std::memcpy(seq, kSeqUsDefault, 16u);
     for (uint8_t &c : seq) c = c == 44u ? 100u : c;
     assert(!pk.want(park_in(seq, 100u, 1000u)) && pk.why == AwdlPark::kWhyDfs);
     pk.setPolicy(AwdlPark::kPolicyForce);
@@ -4100,17 +4110,17 @@ void test_park_visits() {
     std::memset(peers[1].chanSeq, 149, 16u); // a device in a transfer is on the channel in any slot
     std::memcpy(peers[2].chanSeq, kSeqMacIdle, 16u);
     // The master's slots 2 and 10, then wifip2pd's slot 8.
-    assert(awdlParkVisitMask(kSeqTabletIdle, kSeqMacIdle, peers, 3u, 149u, 40u, 3u) == 0x0504u);
-    assert(awdlParkVisitMask(kSeqTabletIdle, kSeqMacIdle, peers, 3u, 149u, 40u, 2u) == 0x0404u);
+    assert(awdlParkVisitMask(kSeqUsDefault, kSeqMacIdle, peers, 3u, 149u, 40u, 3u) == 0x0504u);
+    assert(awdlParkVisitMask(kSeqUsDefault, kSeqMacIdle, peers, 3u, 149u, 40u, 2u) == 0x0404u);
     // The tablet as the master: wifip2pd's slot first, then the slots the idle devices share, the lower one first.
-    assert(awdlParkVisitMask(kSeqTabletIdle, nullptr, peers, 3u, 149u, 40u, 2u) == 0x0104u);
-    assert(awdlParkVisitMask(kSeqTabletIdle, nullptr, peers, 1u, 149u, 40u, 4u) == 0x0504u);
+    assert(awdlParkVisitMask(kSeqUsDefault, nullptr, peers, 3u, 149u, 40u, 2u) == 0x0104u);
+    assert(awdlParkVisitMask(kSeqUsDefault, nullptr, peers, 1u, 149u, 40u, 4u) == 0x0504u);
     // Nothing on the AWDL channel: no visit.
     const uint8_t none[16] = { 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44 };
     assert(awdlParkVisitMask(none, nullptr, peers + 1, 1u, 149u, 40u, 3u) == 0u);
 
     uint8_t adv[16] = {};
-    awdlParkAdvert(0x0504u, kSeqTabletIdle, 149u, 40u, adv);
+    awdlParkAdvert(0x0504u, kSeqUsDefault, 149u, 40u, adv);
     const uint8_t expect[16] = { 44, 44, 149, 44, 44, 44, 0, 0, 149, 44, 149, 44, 44, 44, 0, 0 };
     assert(std::memcmp(adv, expect, 16u) == 0);
 }
@@ -4164,6 +4174,54 @@ void test_iface_down() {
     assert(seen.configures == 3 && seen.lastEnable == 1 && seen.link == 1 && st.iface_down == 0u);
     sheng_awdl_handle_iface(&st, &ops, 1);
     assert(seen.configures == 3);
+}
+
+// The country's default sequence is the driver's own; only one set through APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE is a
+// request that parking follows.
+void test_chanseq_requested() {
+    static struct sheng_awdl_ioctl_state st;
+    const uint8_t mac[6] = { 0x02, 0, 0, 0, 0, 1 };
+    sheng_awdl_state_init(&st, mac);
+    struct Seen { int calls, requested; uint16_t freqs[16]; size_t count; } seen = { 0, -1, {}, 0u };
+    struct sheng_awdl_ops ops = {};
+    ops.ctx = &seen;
+    ops.set_chanseq = [](void *c, const uint16_t *f, size_t n, int requested) -> int {
+        auto *s = static_cast<Seen *>(c);
+        s->calls++;
+        s->requested = requested;
+        s->count = n;
+        std::memcpy(s->freqs, f, (n < 16u ? n : 16u) * sizeof(uint16_t));
+        return 0;
+    };
+    const struct sheng_awdl_errnos errnos = { 22, 45 };
+    int32_t reqVal = 0;
+    uint8_t cc[4] = { 'U', 'S', 0, 0 };
+    uint32_t len = sizeof(cc);
+    assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_COUNTRY_CODE, &reqVal, &len, cc, sizeof(cc)) == 0);
+    assert(seen.calls == 1 && seen.requested == 0 && seen.count == 16u && seen.freqs[0] == 5220u && seen.freqs[2] == 5745u);
+    assert(seen.freqs[1] == 0u && seen.freqs[8] == 2437u && st.chanseq[10] == 149u && !st.custom_chanseq);
+
+    // apple80211_awdl_sync_channel_sequence, version 1: 16 slots of apple80211_channel from +12.
+    uint8_t wire[SHENG_AWDL_CHANSEQ_WIRE_BYTES] = {};
+    const uint32_t ver = 1u;
+    std::memcpy(wire, &ver, 4u);
+    wire[4] = 3u;
+    wire[5] = 16u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t ch[3] = { 1u, kSeqMacIdle[i], kSeqMacIdle[i] ? (kSeqMacIdle[i] > 14u ? 0x10u : 0x08u) | 0x02u : 0u };
+        std::memcpy(wire + 12u + i * 12u, ch, sizeof(ch));
+    }
+    len = sizeof(wire);
+    assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &reqVal, &len, wire, sizeof(wire)) == 0);
+    assert(seen.calls == 2 && seen.requested == 1 && seen.count == 16u && seen.freqs[0] == 5200u && seen.freqs[2] == 5745u);
+    assert(seen.freqs[8] == 2437u && seen.freqs[1] == 0u && st.custom_chanseq);
+
+    // A requested sequence stays when the country changes.
+    cc[0] = 'D';
+    cc[1] = 'E';
+    len = sizeof(cc);
+    assert(sheng_awdl_handle_ioctl(&st, &ops, &errnos, 1, SHENG_A80211_COUNTRY_CODE, &reqVal, &len, cc, sizeof(cc)) == 0);
+    assert(seen.calls == 2);
 }
 
 } // namespace
@@ -4229,6 +4287,7 @@ int main() {
     test_park_visits();
     test_park_visit_times();
     test_iface_down();
+    test_chanseq_requested();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
     return 0;
 }
