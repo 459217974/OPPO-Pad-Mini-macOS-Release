@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Real-source Mac host unit tests for the power key's long press and the presses that only light the panel (Opd2515ButtonsProto.h).
+// Real-source Mac host unit tests for the power key's long press, the presses that only light the panel and the dynamic volume keys
+// (Opd2515ButtonsProto.h).
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -319,6 +320,19 @@ void testMacLightsPanel() {
     CHECK(!macLightsPanel(true, 7u, 8u));
 }
 
+// The volume key that sits higher, or further right, raises the volume (and, with power held, the brightness).
+void testVolumeKeysSwapped() {
+    CHECK(!volumeKeysSwapped(0u, true));  // portrait: Vol+ right of Vol-
+    CHECK(volumeKeysSwapped(1u, true));   // landscape: Vol+ below Vol-
+    CHECK(volumeKeysSwapped(2u, true));   // portrait upside down: Vol+ left of Vol-
+    CHECK(!volumeKeysSwapped(3u, true));  // landscape: Vol+ above Vol-
+    for (uint32_t rot = 0u; rot < 4u; ++rot) {
+        CHECK(!volumeKeysSwapped(rot, false)); // dynamic volume keys off: the keys keep their labels
+        CHECK(volumeKeysSwapped(rot, true) == volumeKeysSwapped(rot + 4u, true)); // only the low two bits count
+        CHECK(volumeKeysSwapped(rot, true) != volumeKeysSwapped(rot + 2u, true)); // turning the tablet over trades them
+    }
+}
+
 } // namespace
 
 int main() {
@@ -336,6 +350,7 @@ int main() {
     testUnreadableKey();
     testClockBackwards();
     testMacLightsPanel();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, macOS's display on)");
+    testVolumeKeysSwapped();
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, macOS's display on, dynamic volume keys)");
     return 0;
 }

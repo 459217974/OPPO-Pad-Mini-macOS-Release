@@ -215,7 +215,7 @@ struct GestureConfig {
     bool     autoRotateEnable;        // true = follow IMU when unlocked
     bool     rotationLocked;          // true = lock current orientation
     bool     directTouchKernelRotate; // false (default, R0 proven: WindowServer rotates kDevTouch natively)
-    bool     dynamicVolumeKeys;       // true = swap Vol+/Vol- on 180°/270° (iPadOS style)
+    bool     dynamicVolumeKeys;       // true = swap Vol+/Vol- on 90°/180° (iPadOS style)
     uint8_t  imuOrient;               // 0..3 (kernel -> userland telemetry)
     bool     imuValid;                // true if kernel IMU has a valid orientation
     // Stage 2 (P1): Stock iPadOS 27 Direct-Touch System & Editing Gestures
