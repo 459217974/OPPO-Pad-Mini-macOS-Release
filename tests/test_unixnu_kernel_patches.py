@@ -3288,6 +3288,179 @@ int main(void) {
            .replace("@WALK_LOOP@", walk_loop).replace("@WALK_FOLD@", walk_fold).replace("@MORE@", more)
            .replace("@STEP@", step).replace("@POPULATE_ARG@", populate_call).replace("@ADVANCE@", advance)
            .replace("@TOP@", top))
+    def test_paging_space_shortage_spares_the_bands_above_idle(self) -> None:
+        """With swap full, jetsam answers as Apple's macOS kernel does: the idle band, then the no-paging-space action
+        that kills the process holding more than half of the compressed memory. Band order, which reaches loginwindow
+        (160) and WindowServer (170) before a process started from ssh (180), is left for a page shortage and for a
+        compressor that stays out of space. Runs memstat_pick_paging_space_action() as patch 0079 leaves it."""
+        name = "0079-opd2515-macos-paging-space-jetsam.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), [
+            "bsd/kern/kern_memorystatus.c", "bsd/kern/kern_memorystatus_policy.c",
+            "osfmk/vm/vm_compressor.c", "osfmk/vm/vm_pageout.c",
+        ])
+        hunks = _patch_hunks(name)
+        after = "".join(a for _, a in hunks)
+        helper = after[after.index("#define MEMSTAT_COMPRESSOR_EXHAUSTED_GRACE_ACTIONS"):
+                       after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */")]
+        # memorystatus_pick_action() asks it before anything else of the jetsam configuration
+        self.assertIn("#if CONFIG_JETSAM\n#if XNU_TARGET_OS_OSX\n\tmemorystatus_action_t paging_space_action;\n"
+                      "\tif (memstat_pick_paging_space_action(&status, is_system_healthy, &paging_space_action, kill_cause)) {\n"
+                      "\t\treturn paging_space_action;\n\t}\n#endif /* XNU_TARGET_OS_OSX */\n"
+                      "\tif (status.msh_available_pages_below_soft || !is_system_healthy) {\n", after)
+        # the no-paging-space action and its throttle are built for macOS on the jetsam configuration
+        self.assertIn("memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)\n{\n"
+                      "#if !CONFIG_JETSAM || XNU_TARGET_OS_OSX\n", after)
+        self.assertIn("#if !CONFIG_JETSAM || XNU_TARGET_OS_OSX\n/* The timestamp (MAS) of the last no paging space action */\n", after)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#define relaxed 0
+#define os_atomic_load(p, o) (*(p))
+#define os_atomic_store(p, v, o) (*(p) = (v))
+#define _Atomic
+#define NSEC_PER_SEC 1000000000ull
+typedef enum { MEMORYSTATUS_KILL_NONE, MEMORYSTATUS_KILL_IDLE, MEMORYSTATUS_NO_PAGING_SPACE } memorystatus_action_t;
+enum { kMemorystatusKilledVMCompressorSpaceShortage = 7, kMemorystatusKilledLowSwap = 18 };
+struct memorystatus_system_health_s {
+    bool msh_available_pages_below_critical, msh_compressor_is_thrashing, msh_filecache_is_thrashing,
+         msh_zone_map_is_exhausted, msh_pageout_starved, msh_compressor_exhausted, msh_compressor_low_on_space,
+         msh_swap_exhausted, msh_swap_low_on_space;
+};
+typedef struct memorystatus_system_health_s *memorystatus_system_health_t;
+static uint64_t clock_ns = 3600 * NSEC_PER_SEC;           /* mach time in ns */
+static uint64_t mach_absolute_time(void) { return clock_ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static uint32_t idle_procs;
+static uint32_t memstat_get_idle_proccnt(void) { return idle_procs; }
+static uint64_t last_no_space_action_ts;
+static uint64_t no_paging_space_action_throttle_delay_ns = 5 * NSEC_PER_SEC;
+""" + helper + r"""
+static memorystatus_action_t action;
+static uint32_t cause;
+static bool pick(struct memorystatus_system_health_s s, bool healthy) {
+    action = (memorystatus_action_t)-1; cause = 99;
+    return memstat_pick_paging_space_action(&s, healthy, &action, &cause);
+}
+int main(void) {
+    /* both incidents: swap full ("swap_low": 1, "swap_exhausted": 1), the in-core limit near, no page shortage */
+    struct memorystatus_system_health_s full = { .msh_compressor_low_on_space = true,
+        .msh_swap_exhausted = true, .msh_swap_low_on_space = true };
+    idle_procs = 60;
+    assert(pick(full, false) && action == MEMORYSTATUS_KILL_IDLE && cause == kMemorystatusKilledVMCompressorSpaceShortage);
+    idle_procs = 0;
+    assert(pick(full, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
+    last_no_space_action_ts = clock_ns;                          /* memstat_perform_no_paging_space_action() */
+    clock_ns += 1 * NSEC_PER_SEC;                                /* the victim is still exiting */
+    assert(pick(full, false) && action == MEMORYSTATUS_KILL_NONE && cause == 0);
+    clock_ns += 5 * NSEC_PER_SEC;
+    assert(pick(full, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
+    /* swap alone: the cause is low swap */
+    struct memorystatus_system_health_s swap = { .msh_swap_exhausted = true, .msh_swap_low_on_space = true };
+    idle_procs = 3;
+    assert(pick(swap, false) && action == MEMORYSTATUS_KILL_IDLE && cause == kMemorystatusKilledLowSwap);
+    /* healthy, or short of something other than paging space: band order as before */
+    assert(!pick(full, true));
+    struct memorystatus_system_health_s other = full;
+    other.msh_available_pages_below_critical = true;
+    assert(!pick(other, false));
+    other = full; other.msh_zone_map_is_exhausted = true;
+    assert(!pick(other, false));
+    other = full; other.msh_pageout_starved = true;
+    assert(!pick(other, false));
+    struct memorystatus_system_health_s none = { 0 };
+    assert(!pick(none, false));
+
+    /* compressor out of space: the no-paging-space action first, band order after three throttle periods */
+    struct memorystatus_system_health_s out = full;
+    out.msh_compressor_exhausted = true;
+    idle_procs = 60;
+    clock_ns += 60 * NSEC_PER_SEC;
+    assert(pick(out, false) && action == MEMORYSTATUS_NO_PAGING_SPACE && cause == kMemorystatusKilledVMCompressorSpaceShortage);
+    last_no_space_action_ts = clock_ns;
+    clock_ns += 2 * NSEC_PER_SEC;
+    assert(pick(out, false) && action == MEMORYSTATUS_KILL_NONE);
+    clock_ns += 14 * NSEC_PER_SEC;
+    assert(!pick(out, false));
+    /* the clock of the exhaustion starts again once the compressor has room */
+    assert(pick(full, false) && action == MEMORYSTATUS_KILL_IDLE);
+    clock_ns += 60 * NSEC_PER_SEC;
+    assert(pick(out, false) && action == MEMORYSTATUS_NO_PAGING_SPACE);
+    return 0;
+}
+""")
+        # Sustained-pressure kills stay in the bands up to memstat_sustained_pressure_max_pri (the idle band).
+        self.assertIn("#if CONFIG_JETSAM && XNU_TARGET_OS_OSX\n", after)
+        self.assertIn("\t\tif (cause == kMemorystatusKilledSustainedPressure) {\n"
+                      "\t\t\tmax_priority = memstat_sustained_pressure_max_pri;\n", after)
+        # A swap-in is not held up by a synchronous kill in band order on macOS.
+        osx = after[after.index("#if CONFIG_FREEZE\n#if XNU_TARGET_OS_OSX\n"):after.index("#else /* XNU_TARGET_OS_OSX */")]
+        self.assertIn("memorystatus_kill_on_VM_compressor_space_shortage(TRUE /* async */);", osx)
+        self.assertNotIn("FALSE /* async */", osx)
+        self.assertNotIn("goto ReTry", osx)
+        self.assertIn("(!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space())", osx)
+
+    def test_pressure_level_follows_swap_use(self) -> None:
+        """The pressure level reaches warning and critical while the 5 GiB of swap fill, and comes down only below
+        lower marks. Runs the compressor branches of the four VM_PRESSURE_* transitions as patch 0079 leaves them."""
+        hunks = [a for _, a in _patch_hunks("0079-opd2515-macos-paging-space-jetsam.patch")
+                 if "vm_pressure_swap_used_pct" in a]
+        helper = hunks[0]
+        helper = helper[helper.index("#define VM_PRESSURE_SWAP_WARNING_PCT"):helper.index("#endif /* XNU_TARGET_OS_OSX")]
+        bodies = []
+        for name, mark in (("VM_PRESSURE_NORMAL_TO_WARNING", "SWAP_WARNING_PCT)"),
+                           ("VM_PRESSURE_WARNING_TO_CRITICAL", "SWAP_CRITICAL_PCT)"),
+                           ("VM_PRESSURE_WARNING_TO_NORMAL", "SWAP_WARNING_TO_NORMAL_PCT)"),
+                           ("VM_PRESSURE_CRITICAL_TO_WARNING", "SWAP_CRITICAL_TO_WARNING_PCT)")):
+            (hunk,) = [h for h in hunks[1:] if mark in h]
+            body = hunk[hunk.index("} else {\n") + len("} else {\n"):hunk.rindex("\t}\n}")]
+            bodies.append(f"static boolean_t {name}(void) {{\n{body}}}\n")
+        self._run_c(r"""
+#define XNU_TARGET_OS_OSX 1
+#ifndef __arm64__
+#define __arm64__ 1
+#endif
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef int boolean_t;
+#define TRUE 1
+#define FALSE 0
+static bool swap_active = true;
+#define VM_CONFIG_SWAP_IS_ACTIVE (swap_active)
+static uint64_t used;
+static uint64_t vm_swap_get_used_space(void) { return used; }
+static uint64_t vm_swap_get_max_configured_space(void) { return 5ull << 30; }
+static bool compressor_low;
+static bool vm_compressor_low_on_space(void) { return compressor_low; }
+static unsigned int AVAILABLE_NON_COMPRESSED_MEMORY = 1800000;   /* pages free, active and inactive in both incidents */
+#define VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD 300000
+#define VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD 200000
+""" + helper + "".join(bodies) + r"""
+static void set_pct(unsigned pct) { used = (5ull << 30) * pct / 100; }
+int main(void) {
+    /* vm_pressure_response() never sees a share of swap that moves the level both ways */
+    for (unsigned pct = 0; pct <= 100; pct++) {
+        set_pct(pct);
+        assert(!(VM_PRESSURE_NORMAL_TO_WARNING() && VM_PRESSURE_WARNING_TO_NORMAL()));
+        assert(!(VM_PRESSURE_WARNING_TO_CRITICAL() && VM_PRESSURE_CRITICAL_TO_WARNING()));
+    }
+    set_pct(49); assert(!VM_PRESSURE_NORMAL_TO_WARNING() && !VM_PRESSURE_WARNING_TO_CRITICAL());
+    set_pct(50); assert(VM_PRESSURE_NORMAL_TO_WARNING() && !VM_PRESSURE_WARNING_TO_CRITICAL());
+    set_pct(80); assert(VM_PRESSURE_WARNING_TO_CRITICAL());
+    set_pct(75); assert(!VM_PRESSURE_WARNING_TO_NORMAL() && !VM_PRESSURE_CRITICAL_TO_WARNING());
+    set_pct(69); assert(VM_PRESSURE_CRITICAL_TO_WARNING() && !VM_PRESSURE_WARNING_TO_NORMAL());
+    set_pct(45); assert(!VM_PRESSURE_WARNING_TO_NORMAL());
+    set_pct(39); assert(VM_PRESSURE_WARNING_TO_NORMAL());
+    /* without swap the thresholds of AVAILABLE_NON_COMPRESSED_MEMORY decide alone, as before */
+    swap_active = false; used = 5ull << 30;
+    assert(!VM_PRESSURE_NORMAL_TO_WARNING() && !VM_PRESSURE_WARNING_TO_CRITICAL() && VM_PRESSURE_WARNING_TO_NORMAL());
+    compressor_low = true;
+    assert(VM_PRESSURE_WARNING_TO_CRITICAL());
+    return 0;
+}
+""")
 
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))

@@ -1,0 +1,330 @@
+jetsam: a shortage of paging space takes the macOS no-paging-space action; the pressure level follows swap use
+
+This kernel runs macOS on the jetsam configuration with the small kernel address layout. Swap holds at most
+vm_swap_get_max_configured_space(), 5 swap files of 1 GiB (0028), and the compressor starts swapping at
+vm_swap_high_pct of an in-core limit of about the size of RAM (compressor_pool_multiplier 1).
+
+When swap fills, jetsam killed in band order. memorystatus_pick_action() returned MEMORYSTATUS_KILL_TOP_PROCESS for
+compressor space (msh_compressor_low_on_space) and swap exhaustion, and c_decompress_page() killed the lowest band
+synchronously and retried until a segment swapping in fitted under the in-core limit. Band order reaches
+loginwindow (160) and WindowServer (170) before a process started from ssh (180): `memory_pressure -l warn` filled
+the 5 GiB with data that compresses about 15:1 (21 and 36 GB of footprint), and jetsam killed some 100 daemons,
+the Dock, Finder, loginwindow and WindowServer before memory_pressure, with 4 to 7 GB of memory still available.
+
+Apple's macOS kernel answers a shortage of paging space by killing the idle band and then taking the
+no-paging-space action, at most once every no_paging_space_action_throttle_delay_ns (5 s): no_paging_space_action()
+kills the process that holds more than half of the compressed memory, or acts on a process that set a
+pcontrol action and puts up the out-of-application-memory note. On this kernel that is now the answer when only
+the compressor or swap is short (memstat_pick_paging_space_action()). With the compressor out of space the
+no-paging-space action comes first, and killing in band order is left for when the compressor stays out of space
+for three throttle periods: uncompressible pages count as available memory, so no page shortage need follow. A
+page shortage, an exhausted zone map and pageout starvation still kill in band order. The throttle state and the
+body of memstat_perform_no_paging_space_action() are built for macOS on the jetsam configuration too.
+
+c_decompress_page() swaps a segment in without a synchronous kill, as Apple's macOS kernel does; near the in-core
+limit with swap short it asks the memorystatus thread to make room (memorystatus_kill_on_VM_compressor_space_shortage
+with async), and with swap to spare the swapper makes room.
+
+The pressure level stayed normal while swap filled, because AVAILABLE_NON_COMPRESSED_MEMORY stays high when
+compressed data goes to swap, and it went from normal to critical only when the compressor ran out of in-core
+space; processes got no warning to give memory back, and `memory_pressure -l warn` never stopped. The level now
+also follows the share of the configured swap in use: warning from 50%, critical from 80%, back to warning below
+70% and to normal below 40%.
+
+With the level reaching warning, the sustained-pressure kills of memorystatus_pressure_config (warning for
+kill_on_sustained_pressure_window_s, 600 s) matter: sustained_pressure_handler() makes up to twice as many kills as
+there are idle processes, and on the jetsam configuration memstat_kill_process_sync() took them in band order
+through every band. They stay in the bands up to memstat_sustained_pressure_max_pri (the idle band), as in Apple's
+macOS kernel.
+
+iPadOS (!XNU_TARGET_OS_OSX) is unchanged.
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -1175,13 +1175,15 @@
+ bool kill_on_no_paging_space = false;
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#endif /* CONFIG_JETSAM */
++
++#if !CONFIG_JETSAM || XNU_TARGET_OS_OSX
+ /* The timestamp (MAS) of the last no paging space action */
+ _Atomic uint64_t last_no_space_action_ts = 0;
+ /* The minimum duration between no paging space actions */
+ TUNABLE(uint64_t, no_paging_space_action_throttle_delay_ns,
+     "no_paging_space_throttle_delay_ns", 5 * NSEC_PER_SEC);
+-
+-#endif /* CONFIG_JETSAM */
++#endif /* !CONFIG_JETSAM || XNU_TARGET_OS_OSX */
+ 
+ static inline uint32_t
+ roundToNearestMB(uint32_t in)
+@@ -4906,7 +4908,7 @@
+ static bool
+ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+ {
+-#if !CONFIG_JETSAM
++#if !CONFIG_JETSAM || XNU_TARGET_OS_OSX
+ 	uint64_t now = mach_absolute_time();
+ 	os_atomic_store(&last_no_space_action_ts, now, relaxed);
+ 
+@@ -4921,10 +4923,10 @@
+ 		return false;
+ 	}
+ 	return true;
+-#else /* CONFIG_JETSAM */
++#else /* !CONFIG_JETSAM || XNU_TARGET_OS_OSX */
+ 	(void)cause;
+ 	panic("No-Paging-Space Action unsupported on this platform");
+-#endif /* !CONFIG_JETSAM */
++#endif /* !CONFIG_JETSAM || XNU_TARGET_OS_OSX */
+ }
+ 
+ static bool
+@@ -5412,7 +5414,18 @@
+ 
+ 	if (victim_pid == -1) {
+ 		uint32_t max_priority;
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++		/*
++		 * Kills for sustained pressure stay in the bands up to memstat_sustained_pressure_max_pri (the idle
++		 * band), as in Apple's macOS kernel: sustained_pressure_handler() makes up to twice as many kills
++		 * as there are idle processes, which would otherwise go on past the idle band in band order.
++		 */
++		if (cause == kMemorystatusKilledSustainedPressure) {
++			max_priority = memstat_sustained_pressure_max_pri;
++		} else {
++			max_priority = JETSAM_PRIORITY_MAX;
++		}
++#elif CONFIG_JETSAM
+ 		max_priority = JETSAM_PRIORITY_MAX;
+ #else /* !CONFIG_JETSAM */
+ 		if (kill_on_no_paging_space ||
+diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
+--- a/bsd/kern/kern_memorystatus_policy.c
++++ b/bsd/kern/kern_memorystatus_policy.c
+@@ -328,7 +328,78 @@
+ #endif /* CONFIG_JETSAM */
+ }
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
+ /*
++ * A macOS userspace on the jetsam configuration. When only the compressor or swap is short, Apple's macOS
++ * kernel kills the idle band and then takes the no-paging-space action, at most once every
++ * no_paging_space_action_throttle_delay_ns: it kills the process that holds more than half of the
++ * compressed memory, or asks the user which applications to quit. It does not kill in band order for
++ * paging space: band order reaches loginwindow (160) and WindowServer (170) before a process started
++ * from a shell (180), and the processes below them hold little of the compressed memory. With the
++ * compressor out of space the no-paging-space action comes first, and killing in band order is left
++ * for when the compressor stays out of space for MEMSTAT_COMPRESSOR_EXHAUSTED_GRACE_ACTIONS throttle
++ * periods: uncompressible pages count as available memory, so a page shortage need not follow. A page
++ * shortage, an exhausted zone map and pageout starvation kill in band order.
++ */
++#define MEMSTAT_COMPRESSOR_EXHAUSTED_GRACE_ACTIONS 3
++static _Atomic uint64_t memstat_compressor_exhausted_since_ts;
++
++static bool
++memstat_pick_paging_space_action(const memorystatus_system_health_t status, bool is_system_healthy,
++    memorystatus_action_t *action, uint32_t *kill_cause)
++{
++	uint64_t now = mach_absolute_time();
++
++	if (!status->msh_compressor_exhausted) {
++		os_atomic_store(&memstat_compressor_exhausted_since_ts, 0, relaxed);
++	}
++	if (is_system_healthy ||
++	    status->msh_available_pages_below_critical ||
++	    status->msh_compressor_is_thrashing ||
++	    status->msh_filecache_is_thrashing ||
++	    status->msh_zone_map_is_exhausted ||
++	    status->msh_pageout_starved) {
++		return false;
++	}
++	if (!(status->msh_compressor_exhausted || status->msh_compressor_low_on_space ||
++	    status->msh_swap_exhausted || status->msh_swap_low_on_space)) {
++		return false;
++	}
++	if (status->msh_compressor_exhausted) {
++		uint64_t since = os_atomic_load(&memstat_compressor_exhausted_since_ts, relaxed);
++		uint64_t exhausted_ns = 0;
++		if (since == 0) {
++			os_atomic_store(&memstat_compressor_exhausted_since_ts, now, relaxed);
++		} else if (now >= since) {
++			absolutetime_to_nanoseconds(now - since, &exhausted_ns);
++		}
++		if (exhausted_ns > MEMSTAT_COMPRESSOR_EXHAUSTED_GRACE_ACTIONS * no_paging_space_action_throttle_delay_ns) {
++			return false;
++		}
++	}
++	/* A kill for compressor space clears memorystatus_compressor_space_shortage (is_reason_thrashing). */
++	*kill_cause = (status->msh_compressor_exhausted || status->msh_compressor_low_on_space) ?
++	    kMemorystatusKilledVMCompressorSpaceShortage : kMemorystatusKilledLowSwap;
++	if (!status->msh_compressor_exhausted && memstat_get_idle_proccnt() > 0) {
++		*action = MEMORYSTATUS_KILL_IDLE;
++		return true;
++	}
++	uint64_t last_action_ts = os_atomic_load(&last_no_space_action_ts, relaxed);
++	uint64_t delta_since_last_no_space_ns = UINT64_MAX;
++	if (now >= last_action_ts) {
++		absolutetime_to_nanoseconds(now - last_action_ts, &delta_since_last_no_space_ns);
++	}
++	if (last_action_ts == 0 || delta_since_last_no_space_ns > no_paging_space_action_throttle_delay_ns) {
++		*action = MEMORYSTATUS_NO_PAGING_SPACE;
++	} else {
++		*kill_cause = 0;
++		*action = MEMORYSTATUS_KILL_NONE;
++	}
++	return true;
++}
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
++
++/*
+  * Inspects the state of various resources in the system to see if
+  * the system is healthy. If the system is not healthy, picks a
+  * memorystatus_action_t to recover the system.
+@@ -349,6 +420,12 @@
+ 	bool is_system_healthy = memstat_check_system_health(&status);
+ 
+ #if CONFIG_JETSAM
++#if XNU_TARGET_OS_OSX
++	memorystatus_action_t paging_space_action;
++	if (memstat_pick_paging_space_action(&status, is_system_healthy, &paging_space_action, kill_cause)) {
++		return paging_space_action;
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ 	if (status.msh_available_pages_below_soft || !is_system_healthy) {
+ 		/*
+ 		 * If swap is enabled, first check if we're running low or are out of swap space.
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -5849,6 +5849,22 @@
+ 	if (dst) {  /* would be NULL if we don't want the page content, from free */
+ 		if (C_SEG_IS_ONDISK(c_seg)) {
+ #if CONFIG_FREEZE
++#if XNU_TARGET_OS_OSX
++			/*
++			 * A macOS userspace: swapping a segment in goes ahead, as in Apple's macOS kernel, which
++			 * counts no in-core limit here. Near the in-core limit with swap short, the memorystatus
++			 * thread is asked to make room and takes the paging-space action
++			 * (memstat_pick_paging_space_action); with swap to spare, the swapper makes room. A
++			 * synchronous kill here takes the lowest band first and retries until the swap-in fits,
++			 * which goes on in band order through WindowServer and loginwindow.
++			 */
++			if (freezer_incore_cseg_acct &&
++			    (!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space()) &&
++			    ((c_seg->c_slots_used + c_segment_pages_compressed_incore) >= c_segment_pages_compressed_nearing_limit ||
++			    (c_segment_count - c_swappedout_count - c_swappedout_sparse_count + 1) >= c_segments_nearing_limit)) {
++				memorystatus_kill_on_VM_compressor_space_shortage(TRUE /* async */);
++			}
++#else /* XNU_TARGET_OS_OSX */
+ 			if (freezer_incore_cseg_acct) {
+ 				if ((c_seg->c_slots_used + c_segment_pages_compressed_incore) >= c_segment_pages_compressed_nearing_limit) {
+ 					c_page_replacement_disallowed_end();
+@@ -5869,6 +5885,7 @@
+ 					goto ReTry;
+ 				}
+ 			}
++#endif /* XNU_TARGET_OS_OSX */
+ 
+ #if DEVELOPMENT || DEBUG
+ 			if (c_seg->c_task_owner) {
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -110,6 +110,7 @@
+ #include <vm/vm_purgeable_internal.h>
+ #include <vm/vm_shared_region.h>
+ #include <vm/vm_compressor_internal.h>
++#include <vm/vm_compressor_backing_store_internal.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_iokit.h>
+ #include <vm/vm_ubc.h>
+@@ -11059,6 +11060,37 @@
+ #endif /* UPL_DEBUG */
+ 
+ #if VM_PRESSURE_EVENTS
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++/*
++ * A macOS userspace on the small kernel address layout. Swap here holds at most
++ * vm_swap_get_max_configured_space() (5 GiB, where Apple's macOS kernel grows swap with the disk), and the
++ * compressor starts swapping at vm_swap_high_pct of an in-core limit of about the size of RAM, long before
++ * AVAILABLE_NON_COMPRESSED_MEMORY falls to the thresholds below: compressible data fills the swap with the
++ * pressure level still normal. So the level also follows the share of that swap in use: warning from
++ * VM_PRESSURE_SWAP_WARNING_PCT, critical from VM_PRESSURE_SWAP_CRITICAL_PCT, and down again only below the
++ * lower marks, so the level does not flip at one mark.
++ */
++#define VM_PRESSURE_SWAP_WARNING_PCT            50
++#define VM_PRESSURE_SWAP_CRITICAL_PCT           80
++#define VM_PRESSURE_SWAP_WARNING_TO_NORMAL_PCT  40
++#define VM_PRESSURE_SWAP_CRITICAL_TO_WARNING_PCT 70
++
++static uint32_t
++vm_pressure_swap_used_pct(void)
++{
++	uint64_t max_space;
++
++	if (!VM_CONFIG_SWAP_IS_ACTIVE) {
++		return 0;
++	}
++	max_space = vm_swap_get_max_configured_space();
++	if (max_space == 0) {
++		return 0;
++	}
++	return (uint32_t)((vm_swap_get_used_space() * 100) / max_space);
++}
++#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++
+ /*
+  * Upward trajectory.
+  */
+@@ -11084,6 +11116,11 @@
+ 		}
+ 		return FALSE;
+ 	} else {
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++		if (vm_pressure_swap_used_pct() >= VM_PRESSURE_SWAP_WARNING_PCT) {
++			return TRUE;
++		}
++#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY < VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) ? 1 : 0;
+ 	}
+ }
+@@ -11096,6 +11133,11 @@
+ 		uint32_t available_pages = memorystatus_get_available_page_count();
+ 		return available_pages < memorystatus_get_critical_page_shortage_threshold();
+ 	} else {
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++		if (vm_pressure_swap_used_pct() >= VM_PRESSURE_SWAP_CRITICAL_PCT) {
++			return TRUE;
++		}
++#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 		return vm_compressor_low_on_space() || (AVAILABLE_NON_COMPRESSED_MEMORY < ((12 * VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+@@ -11112,6 +11154,11 @@
+ 		uint32_t target_threshold = (((115 * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100));
+ 		return available_pages > target_threshold;
+ 	} else {
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++		if (vm_pressure_swap_used_pct() >= VM_PRESSURE_SWAP_WARNING_TO_NORMAL_PCT) {
++			return FALSE;
++		}
++#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((12 * VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+@@ -11124,6 +11171,11 @@
+ 		uint32_t target_threshold = (((115 * memorystatus_get_critical_page_shortage_threshold()) / 100));
+ 		return available_pages > target_threshold;
+ 	} else {
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++		if (vm_pressure_swap_used_pct() >= VM_PRESSURE_SWAP_CRITICAL_TO_WARNING_PCT) {
++			return FALSE;
++		}
++#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((14 * VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
