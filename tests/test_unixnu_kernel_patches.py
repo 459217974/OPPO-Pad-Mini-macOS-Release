@@ -2356,6 +2356,136 @@ int main(void) {
 }
 """.replace("@HELPER@", helper).replace("@CLIP@", clip))
 
+    def test_madvise_and_mincore_keep_to_the_pages_their_callers_mean(self) -> None:
+        """Maps of 64-bit processes have 16 KiB pages and the kernel pages 4 KiB. madvise() leaves the alignment to
+        mach_vm_behavior_set(), so malloc()'s MADV_FREE_REUSABLE of a 4 KiB piece frees that piece and not the live data
+        next to it in the same 16 KiB page. mincore() writes one byte for each page of the process into the vector sized
+        with getpagesize(), and a page reports the flags of any of its 4 KiB pages."""
+        name = "0078-opd2515-vm-madvise-mincore-user-pages.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), ["bsd/kern/kern_mman.c"])
+        hunks = _patch_hunks(name)
+        before = "".join(b for b, _ in hunks)
+        after = "".join(a for _, a in hunks)
+
+        def one(pattern: str, text: str = after) -> str:
+            found = re.findall(pattern, text)
+            self.assertEqual(len(found), 1, pattern)
+            return found[0]
+
+        # madvise(): the mask of the range before mach_vm_behavior_set() aligns it per behavior
+        self.assertIn("VM_SANITIZE_CALLER_MADVISE,\n\t           user_map, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH", before)
+        mask = one(r"VM_SANITIZE_CALLER_MADVISE,\n\t +([^\n]+), user_map,\n")
+        # mincore(): before, one byte for each kernel page
+        self.assertIn("\t\teffective_page_shift = PAGE_SHIFT;\n", before)
+        self.assertIn("\t\t\tvecindex = (addr - first_addr) >> effective_page_shift;\n"
+                      "\t\t\tkernel_vec[vecindex] = (char)mincoreinfo;\n", before)
+        shifts = one(r"\n(\tvec_page_shift = [^\n]+\n\teffective_page_shift = [^\n]+\n\teffective_page_size = [^\n]+\n)")
+        kvsize = one(r"\n(\tsize_t kernel_vec_size = [^\n]+\n)")
+        chunk = one(r"\n(\t\tcur_vec_bytes = [^\n]+\n\t\tbzero\(kernel_vec, cur_vec_bytes\);\n)")
+        loop = one(r"\n(\t\tfor \(infoindex = 0; [^\n]+\n\t\t\tpqueryinfo = info\[infoindex\]\.disposition;\n)")
+        store = one(r"\n(\t\t\tvecindex = [^\n]+\n\t\t\tkernel_vec\[vecindex\] [^\n]+\n)")
+        check = one(r"\n(\t\tassert\(vecindex == [^\n]+\n)")
+        copy = one(r"\n(\t\terror = copyout\(kernel_vec, vec, [^\n]+\n)")
+        advance = one(r"\n(\t\tvec \+= [^\n]+\n)")
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#define PAGE_SHIFT 12
+#define PAGE_SIZE 4096
+#define PAGE_MASK 0xfffull
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define trunc(x, m) ((uint64_t)(x) & ~(uint64_t)(m))
+#define round(x, m) (((uint64_t)(x) + (m)) & ~(uint64_t)(m))
+static int map_shift;
+static uint64_t max_query;
+#define MAX_PAGE_RANGE_QUERY max_query
+#define vm_map_page_shift(m) ((void)(m), map_shift)
+#define vm_map_page_mask(m) ((void)(m), (1ull << map_shift) - 1)
+#define copyout(k, u, n) (memcpy((void *)(u), (k), (n)), 0)
+enum { INCORE = 1, REFERENCED = 2, MODIFIED = 4 };
+struct info { int disposition; };
+static int disposition[1024];                   /* flags of each 4 KiB page from address 0 */
+
+/* madvise(MADV_FREE_REUSABLE): madvise_sanitize(), then mach_vm_behavior_set() at the kernel page */
+static void reusable(uint64_t mask, uint64_t addr, uint64_t len, uint64_t *lo, uint64_t *hi) {
+    *lo = trunc(trunc(addr, mask), PAGE_MASK);
+    *hi = round(round(addr + len, mask), PAGE_MASK);
+}
+static uint64_t madvise_mask(void) { void *user_map = 0; return @MASK@; }
+
+static void mincore_vec(uint64_t size, char *uvec) {
+    void *map = 0;
+    uint64_t addr = 0, end = size, cur_end, infoindex = 0;
+    uint64_t req_vec_size_pages, cur_vec_size_pages, vecindex = 0, cur_vec_bytes = 0;
+    int effective_page_shift, effective_page_size, vec_page_shift, pqueryinfo, mincoreinfo, error = 0;
+    uintptr_t vec = (uintptr_t)uvec;
+@SHIFTS@
+    req_vec_size_pages = size >> effective_page_shift;
+    cur_vec_size_pages = MIN(req_vec_size_pages, (MAX_PAGE_RANGE_QUERY >> effective_page_shift));
+@KVSIZE@
+    char *kernel_vec = calloc(kernel_vec_size, 1);
+    while (addr < end) {
+        uint64_t first_addr = addr;
+        cur_end = addr + (cur_vec_size_pages * effective_page_size);
+@CHUNK@
+        const struct info *info = (const struct info *)&disposition[addr >> effective_page_shift];
+@LOOP@
+            mincoreinfo = pqueryinfo;
+@STORE@
+        }
+@CHECK@
+@COPY@
+        assert(!error);
+@ADVANCE@
+        req_vec_size_pages = (end - addr) >> effective_page_shift;
+        cur_vec_size_pages = MIN(req_vec_size_pages, (MAX_PAGE_RANGE_QUERY >> effective_page_shift));
+    }
+    free(kernel_vec);
+}
+
+int main(void) {
+    uint64_t lo, hi;
+    map_shift = 14;
+    /* malloc() frees the second 4 KiB of a 16 KiB page: that piece only; before, the whole 16 KiB page */
+    reusable(madvise_mask(), 0x105000, 0x1000, &lo, &hi);
+    assert(lo == 0x105000 && hi == 0x106000);
+    reusable(vm_map_page_mask(0), 0x105000, 0x1000, &lo, &hi);
+    assert(lo == 0x104000 && hi == 0x108000);
+    map_shift = 12;
+    assert(madvise_mask() == 0xfff);
+
+    /* 16 KiB pages: page j has only its 4 KiB page j % 4 resident, every fifth page none */
+    for (int j = 0; j < 256; j++) {
+        if (j % 5) disposition[j * 4 + j % 4] = INCORE | (j % 3 ? REFERENCED : MODIFIED);
+    }
+    map_shift = 14;
+    for (max_query = 0x4000; max_query <= 0x400000; max_query <<= 2) {
+        for (uint64_t size = 0x4000; size <= 0x400000; size += 0x4000 * 7) {
+            char *vec = malloc(size >> 14);    /* getpagesize() bytes per byte, as a program sizes it */
+            mincore_vec(size, vec);
+            for (uint64_t j = 0; j < size >> 14; j++) {
+                assert(vec[j] == (j % 5 ? INCORE | (j % 3 ? REFERENCED : MODIFIED) : 0));
+            }
+            free(vec);
+        }
+    }
+    /* maps of the kernel's page size: one byte for each 4 KiB page, as before */
+    map_shift = 12;
+    max_query = 0x10000;
+    char *vec = malloc(0x40000 >> 12);
+    mincore_vec(0x40000, vec);
+    for (int i = 0; i < 0x40; i++) assert(vec[i] == (char)disposition[i]);
+    free(vec);
+    return 0;
+}
+""".replace("@MASK@", mask).replace("@SHIFTS@", shifts).replace("@KVSIZE@", kvsize).replace("@CHUNK@", chunk)
+           .replace("@LOOP@", loop).replace("@STORE@", store).replace("@CHECK@", check).replace("@COPY@", copy)
+           .replace("@ADVANCE@", advance))
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]

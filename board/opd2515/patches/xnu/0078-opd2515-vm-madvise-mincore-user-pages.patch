@@ -1,0 +1,146 @@
+vm: madvise and mincore keep to the pages their callers mean (yzddmr6/onepluspad-2pro-macos)
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074), and user space uses both sizes:
+getpagesize() reports 16 KiB, and malloc() gives memory back with madvise(MADV_FREE_REUSABLE) in pages of
+vm_kernel_page_size (4 KiB).
+
+madvise() rounded the range out to the map's 16 KiB pages before mach_vm_behavior_set() chose the alignment of the
+behavior, which is the kernel page for MADV_FREE_REUSABLE, MADV_FREE_REUSE, MADV_CAN_REUSE and MADV_ZERO. A freed 4 KiB
+piece took the live data next to it in the same 16 KiB page with it: adid, whose heap gives memory back at once,
+crashed at each start, and the App Store and the Apple Account waited for it. madvise() now rounds to the kernel page
+at most and leaves the rest to mach_vm_behavior_set(), as the Mach call already does; the other behaviors are still
+aligned to the map's pages there.
+
+mincore() wrote one byte for each 4 KiB page into a vector that programs size with getpagesize(), and so wrote four
+times its length. It now writes one byte for each page of the process. Residency is still looked up for each 4 KiB
+page, and a 16 KiB page reports the flags of any of its four, since the four fault in and are paged out on their own.
+
+From vm-keep-madvise-and-mincore-to-the-pages-their-callers-mean.patch of yzddmr6 (commit f30a19bc); mincore() here
+folds the four kernel pages into the byte of their page instead of reporting the first of them.
+
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index 32d27c9..6c611a6 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -1390,8 +1390,14 @@ madvise_sanitize(
+ 	addr_u = vm_sanitize_canonicalize_ut_addr(user_map, addr_u);
+ #endif /* HAS_MTE || HAS_MTE_EMULATION_SHIMS */
+ 
++	/*
++	 * malloc() gives memory back in pages of the kernel's size, which can be
++	 * smaller than the process's. mach_vm_behavior_set() aligns the range to
++	 * what each behavior needs; no wider than a kernel page here.
++	 */
+ 	return vm_sanitize_addr_size(addr_u, len_u, VM_SANITIZE_CALLER_MADVISE,
+-	           user_map, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
++	           MIN(vm_map_page_mask(user_map), PAGE_MASK), user_map,
++	           VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
+ }
+ 
+ int
+@@ -1522,16 +1528,16 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 	vm_map_t map = VM_MAP_NULL;
+ 	user_addr_t vec = 0;
+ 	int error = 0;
+-	int64_t lastvecindex = 0;
++	uint64_t infoindex = 0;
+ 	int mincoreinfo = 0;
+ 	int pqueryinfo = 0;
+ 	uint64_t pqueryinfo_vec_size = 0;
+ 	vm_page_info_basic_t info = NULL;
+ 	mach_msg_type_number_t count = 0;
+ 	char *kernel_vec = NULL;
+-	uint64_t req_vec_size_pages = 0, cur_vec_size_pages = 0, vecindex = 0;
++	uint64_t req_vec_size_pages = 0, cur_vec_size_pages = 0, vecindex = 0, cur_vec_bytes = 0;
+ 	kern_return_t kr = KERN_SUCCESS;
+-	int effective_page_shift, effective_page_size;
++	int effective_page_shift, effective_page_size, vec_page_shift;
+ 
+ 	map = current_map();
+ 
+@@ -1550,18 +1556,14 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 	}
+ 
+ 	/*
+-	 * On systems with 4k kernel space and 16k user space, we will
+-	 * use the kernel page size to report back the residency information.
+-	 * This is for backwards compatibility since we already have
+-	 * processes that depend on this behavior.
++	 * The vector has one byte for each page of the process, as programs
++	 * size it with getpagesize(). Residency is looked up in pages no larger
++	 * than the kernel's, and a page of the process reports what any of the
++	 * pages looked up in it reports.
+ 	 */
+-	if (vm_map_page_shift(map) < PAGE_SHIFT) {
+-		effective_page_shift = vm_map_page_shift(map);
+-		effective_page_size = vm_map_page_size(map);
+-	} else {
+-		effective_page_shift = PAGE_SHIFT;
+-		effective_page_size = PAGE_SIZE;
+-	}
++	vec_page_shift = vm_map_page_shift(map);
++	effective_page_shift = MIN(vec_page_shift, PAGE_SHIFT);
++	effective_page_size = 1 << effective_page_shift;
+ 
+ 	/*
+ 	 * We are going to loop through the whole 'req_vec_size' pages
+@@ -1570,7 +1572,7 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 
+ 	req_vec_size_pages = size >> effective_page_shift;
+ 	cur_vec_size_pages = MIN(req_vec_size_pages, (MAX_PAGE_RANGE_QUERY >> effective_page_shift));
+-	size_t kernel_vec_size = cur_vec_size_pages;
++	size_t kernel_vec_size = cur_vec_size_pages >> (vec_page_shift - effective_page_shift);
+ 
+ 	kernel_vec = (char *)kalloc_data(kernel_vec_size, Z_WAITOK | Z_ZERO);
+ 
+@@ -1596,6 +1598,8 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 		mach_vm_offset_t first_addr = addr;
+ 
+ 		cur_end = addr + (cur_vec_size_pages * effective_page_size);
++		cur_vec_bytes = cur_vec_size_pages >> (vec_page_shift - effective_page_shift);
++		bzero(kernel_vec, cur_vec_bytes);
+ 
+ 		count =  VM_PAGE_INFO_BASIC_COUNT;
+ 		kr = vm_map_page_range_info_internal(map,
+@@ -1613,10 +1617,8 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 		 * in the current processes address space, we can easily look
+ 		 * up the pages elsewhere.
+ 		 */
+-		lastvecindex = -1;
+-
+-		for (; addr < cur_end; addr += effective_page_size) {
+-			pqueryinfo = info[lastvecindex + 1].disposition;
++		for (infoindex = 0; addr < cur_end; addr += effective_page_size, infoindex++) {
++			pqueryinfo = info[infoindex].disposition;
+ 
+ 			mincoreinfo = 0;
+ 
+@@ -1641,15 +1643,14 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 			/*
+ 			 * calculate index into user supplied byte vector
+ 			 */
+-			vecindex = (addr - first_addr) >> effective_page_shift;
+-			kernel_vec[vecindex] = (char)mincoreinfo;
+-			lastvecindex = vecindex;
++			vecindex = (addr - first_addr) >> vec_page_shift;
++			kernel_vec[vecindex] |= (char)mincoreinfo;
+ 		}
+ 
+ 
+-		assert(vecindex == (cur_vec_size_pages - 1));
++		assert(vecindex == (cur_vec_bytes - 1));
+ 
+-		error = copyout(kernel_vec, vec, cur_vec_size_pages * sizeof(char) /* a char per page */);
++		error = copyout(kernel_vec, vec, cur_vec_bytes /* a char per page of the process */);
+ 
+ 		if (error) {
+ 			break;
+@@ -1661,7 +1662,7 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 		 * - new length
+ 		 * - starting address
+ 		 */
+-		vec += cur_vec_size_pages * sizeof(char);
++		vec += cur_vec_bytes;
+ 		req_vec_size_pages = (end - addr) >> effective_page_shift;
+ 		cur_vec_size_pages = MIN(req_vec_size_pages, (MAX_PAGE_RANGE_QUERY >> effective_page_shift));
+ 
