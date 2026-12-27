@@ -21,6 +21,18 @@ are built for macOS on the jetsam configuration too, and one jetsam thread takes
 of last_no_space_action_ts, and not the threads limited to the low bands). Half is of all compressed pages
 (c_segment_pages_compressed), as the compressed size of a task counts its swapped pages too.
 
+An idle kill takes what Apple's macOS kernel takes from the idle band, a tracked process that allows idle exit, is
+clean and is not terminating, and only once it has been in the idle band for the idle deferral time
+(memorystatus_sysprocs_idle_delay_time, 10 s): the time the aging bands of the jetsam configuration, which macOS
+turns off, hold a daemon that goes idle (memstat_proc_idle_killable_locked(), used by memstat_kill_top_process() for
+kills limited to the idle band and by memstat_get_idle_proccnt()). The jetsam configuration took any process in the
+idle band, and launchd starts a killed daemon again within a second when work is waiting for it: with two allocators
+filling the 5 GiB of swap and 1.1 to 2.9 GB still available, the memorystatus thread made some 4300 idle kills for
+low swap, about 110 a second for 35 s, amfid, hidd, keybagd, corerepaird and AppleCredentialManagerDaemon 140 times
+each or so, 85% of them in the first second after launchd had started the daemon again. Each daemon goes at most once
+in the idle deferral time, and the idle kills give way to the no-paging-space action once nobody in the idle band
+qualifies.
+
 Swap cannot grow here, so paging space may run out with nobody above half (two large processes, or a web content
 process and a build). Paging space counts as out with the compressor at its in-core limit, or with swap short
 (full, or short after making a swap file failed) while the compressor is near that limit
@@ -57,6 +69,12 @@ that cause), and an exhausted zone map takes one kill in band order with its own
 clears its flag. The idle count of macOS on the jetsam configuration
 (memstat_get_idle_proccnt()) leaves out the processes memstat_kill_top_process() skips, such as idle victims
 still exiting, so an idle kill is picked only while there is somebody to kill.
+
+A swap-in near the in-core limit sets memorystatus_compressor_space_shortage to wake the memorystatus thread. The
+health check of macOS on the jetsam configuration takes the compressor as short of room from its counters alone,
+near that limit with swap short or inactive, and clears the request (memstat_compressor_needs_room()). The thread
+clears it only after a kill for compressor space: left set after the victim had gone and swap had room again, it kept
+the system unhealthy and the idle kills going with the cause vm-compressor-space-shortage.
 
 c_decompress_page() swaps a segment in without a synchronous kill, as Apple's macOS kernel does; near the in-core
 limit with swap short it asks the memorystatus thread to make room (memorystatus_kill_on_VM_compressor_space_shortage
@@ -109,7 +127,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	uint64_t now = mach_absolute_time();
  	os_atomic_store(&last_no_space_action_ts, now, relaxed);
  
-@@ -4921,12 +4923,124 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+@@ -4921,11 +4923,123 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  		return false;
  	}
  	return true;
@@ -154,8 +172,8 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	*victim_out = victim;
 +	*size_out = victim_size;
 +	return victim != PROC_NULL;
- }
- 
++}
++
 +bool
 +memstat_has_largest_victim(bool by_footprint)
 +{
@@ -230,12 +248,11 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	proc_rele(victim);
 +	state->memory_reclaimed = footprint;
 +	return killed;
-+}
+ }
 +#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
-+
+ 
  static bool
  memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memorystatus_kill_cause_t kill_cause)
- {
 @@ -4977,6 +5091,14 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
  		memstat_purge_caches(state);
  		killed = true;
@@ -271,7 +288,70 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  		max_priority = JETSAM_PRIORITY_MAX;
  #else /* !CONFIG_JETSAM */
  		if (kill_on_no_paging_space ||
-@@ -9726,7 +9859,18 @@ memstat_get_idle_proccnt(void)
+@@ -6653,6 +6786,32 @@ memorystatus_kill_proc(proc_t p, uint32_t cause, os_reason_t jetsam_reason, bool
+ 	return retval;
+ }
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++/*
++ * A macOS userspace on the jetsam configuration: the processes an idle kill may take (MEMORYSTATUS_KILL_IDLE, the
++ * long-idle reaper and sustained-pressure kills, all limited to the idle band). Apple's macOS kernel takes from the
++ * idle band only a process that is tracked, allows idle exit, is clean and is not terminating: a daemon that has
++ * not opted in to idle exit, or holds a transaction for a request, stays. The jetsam configuration also keeps a
++ * daemon that goes idle in an aging band for the idle deferral time (memorystatus_sysprocs_idle_delay_time,
++ * memstat_idle_deferral_time_s) before it reaches the idle band; macOS turns the aging bands off
++ * (system_procs_aging_band 0), so here a process qualifies once it has been in the idle band for that time.
++ * launchd starts a killed daemon again within a second when work is waiting for it; without the wait the
++ * memorystatus thread kills it again as soon as it is back, for as long as paging space is short. Also leaves out
++ * what memstat_kill_top_process() skips: a process in error on this jetsam run, killed and still exiting, skipped
++ * or locked. Called with proc_list_lock held.
++ */
++static bool
++memstat_proc_idle_killable_locked(proc_t p, uint64_t now)
++{
++	if ((p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED)) ||
++	    !_memstat_proc_can_idle_exit(p) || _memstat_proc_is_dirty(p) || _memstat_proc_is_terminating(p)) {
++		return false;
++	}
++	return now >= p->p_memstat_prio_start &&
++	       now - p->p_memstat_prio_start >= memorystatus_sysprocs_idle_delay_time;
++}
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
++
+ /*
+  * Jetsam the first process in the queue.
+  */
+@@ -6708,6 +6867,10 @@ memstat_kill_top_process(uint32_t cause, os_reason_t jetsam_reason,
+ 
+ 	_memstat_refresh_oldest_reapable_proc_info();
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++	uint64_t now = mach_absolute_time();
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
++
+ 	proc_list_lock();
+ 
+ 	next_p = memorystatus_get_first_proc_locked(&i, TRUE);
+@@ -6763,6 +6926,10 @@ memstat_kill_top_process(uint32_t cause, os_reason_t jetsam_reason,
+ 			    "%s [%d] (0x%x)\n", proc_best_name(p), proc_getpid(p), p->p_memstat_state);
+ 			continue;
+ 		}
++#elif XNU_TARGET_OS_OSX
++		if (max_priority == JETSAM_PRIORITY_IDLE && !memstat_proc_idle_killable_locked(p, now)) {
++			continue;
++		}
+ #endif /* !CONFIG_JETSAM */
+ #if CONFIG_FREEZE
+ 		if (p->p_memstat_state & P_MEMSTAT_LOCKED) {
+@@ -9721,12 +9888,26 @@ memstat_get_idle_proccnt(void)
+ {
+ 	uint32_t count = 0;
+ 	uint32_t bucket = JETSAM_PRIORITY_IDLE;
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++	uint64_t now = mach_absolute_time();
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 
+ 	proc_list_lock();
  	for (proc_t p = memorystatus_get_first_proc_locked(&bucket, FALSE);
  	    p != PROC_NULL;
  	    p = memorystatus_get_next_proc_locked(&bucket, p, FALSE)) {
@@ -279,12 +359,12 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +		/*
 +		 * A macOS userspace on the jetsam configuration. Counts the processes memstat_kill_top_process()
-+		 * would kill: not one that hit an error on this jetsam iteration, one already killed and still
-+		 * exiting, one skipped or one locked. A victim of an idle kill stays in the band until it has
-+		 * exited; counting it would have the memorystatus thread pick idle kills that find nobody, one
-+		 * after another without sleeping, instead of the no-paging-space action.
++		 * would kill for an idle kill (memstat_proc_idle_killable_locked). A victim of an idle kill stays in
++		 * the band until it has exited, and a daemon launchd starts again comes back to it at once; counting
++		 * either would have the memorystatus thread pick idle kills that find nobody, or kill the same
++		 * daemons again and again, instead of the no-paging-space action.
 +		 */
-+		if (!(p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED))) {
++		if (memstat_proc_idle_killable_locked(p, now)) {
 +			count++;
 +		}
 +#elif CONFIG_JETSAM
@@ -326,7 +406,29 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
 diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
 --- a/bsd/kern/kern_memorystatus_policy.c
 +++ b/bsd/kern/kern_memorystatus_policy.c
-@@ -328,6 +328,240 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
+@@ -74,6 +74,10 @@ extern bool     memstat_reaper_is_currently_sweeping;
+ 
+ extern vm_pressure_level_t memorystatus_vm_pressure_level;
+ 
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++static bool memstat_compressor_needs_room(void);
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
++
+ static void
+ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+ {
+@@ -84,9 +88,7 @@ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+ 	 * drives swapout rather than an immediate jetsam kill unless swap itself
+ 	 * is unavailable or low. Compressor exhaustion (100%) still kills.
+ 	 */
+-	status->msh_compressor_low_on_space =
+-	    (vm_compressor_low_on_space() && (!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space())) ||
+-	    os_atomic_load(&memorystatus_compressor_space_shortage, relaxed);
++	status->msh_compressor_low_on_space = memstat_compressor_needs_room();
+ #else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 	status->msh_compressor_low_on_space = vm_compressor_low_on_space() ||
+ 	    os_atomic_load(&memorystatus_compressor_space_shortage, relaxed);
+@@ -328,6 +330,264 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
  #endif /* CONFIG_JETSAM */
  }
  
@@ -338,6 +440,14 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 + * compressed memory, or asks the user which applications to quit. It never kills in band order for
 + * paging space: band order reaches loginwindow (160) and WindowServer (170) before a process started
 + * from a shell (180), and the processes below them hold little of the compressed memory.
++ *
++ * An idle kill takes what Apple's macOS kernel takes from the idle band, a clean process that allows idle exit,
++ * once it has been in the idle band for the idle deferral time (memstat_proc_idle_killable_locked, counted by
++ * memstat_get_idle_proccnt). launchd starts a killed daemon again within a second when work is waiting for it, and
++ * with swap full an idle kill gives back a MB or two: without the wait the same daemons (amfid, hidd, keybagd)
++ * would be killed again as soon as they are back, for as long as paging space stays short. So each daemon is
++ * killed at most once in that time, and the idle kills give way to the no-paging-space action once nobody in the
++ * idle band qualifies.
 + *
 + * Swap here cannot grow past vm_swap_get_max_configured_space(), so paging space may run out with no process
 + * above half of the compressed memory (two large processes, say). Paging space counts as out when the
@@ -457,6 +567,22 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +	return false;
 +}
 +
++/*
++ * The compressor is near its in-core limit (vm_compressor_low_on_space) with swap short or inactive. A swap-in near
++ * that limit (c_decompress_page, the swap defragmenter) sets memorystatus_compressor_space_shortage to wake the
++ * memorystatus thread before it adds the segment; here that only wakes the thread, and the request is taken as seen.
++ * The counters show whether the room is still needed. A request left standing after swap or the compressor has
++ * recovered would keep the system unhealthy and the idle kills for compressor space going with nothing short.
++ */
++static bool
++memstat_compressor_needs_room(void)
++{
++	if (os_atomic_load(&memorystatus_compressor_space_shortage, relaxed)) {
++		os_atomic_store(&memorystatus_compressor_space_shortage, false, release);
++	}
++	return vm_compressor_low_on_space() && (!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space());
++}
++
 +static bool
 +memstat_paging_space_grace_over(uint64_t now)
 +{
@@ -567,7 +693,7 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
  /*
   * Inspects the state of various resources in the system to see if
   * the system is healthy. If the system is not healthy, picks a
-@@ -349,6 +583,12 @@ memorystatus_pick_action(jetsam_state_t state,
+@@ -349,6 +609,12 @@ memorystatus_pick_action(jetsam_state_t state,
  	bool is_system_healthy = memstat_check_system_health(&status);
  
  #if CONFIG_JETSAM

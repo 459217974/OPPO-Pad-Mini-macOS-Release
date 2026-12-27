@@ -3373,6 +3373,10 @@ static bool vm_compressor_incore_pool_high(void) { return pool_high; }
 static bool memorystatus_pageout_starved;
 static uint64_t last_no_space_action_ts;
 static uint64_t no_paging_space_action_throttle_delay_ns = 5 * NSEC_PER_SEC;
+static bool memorystatus_compressor_space_shortage;      /* set by a swap-in near the in-core limit */
+static bool swap_active = true, swap_left_low = true;
+#define VM_CONFIG_SWAP_IS_ACTIVE swap_active
+static bool vm_swap_low_on_space(void) { return swap_left_low; }
 """ + helper + r"""
 static struct jetsam_state_s main_thread = { false }, helper_thread = { true };
 static memorystatus_action_t action;
@@ -3705,9 +3709,26 @@ int main(void) {
         }
     }
     assert(band_kills == 1);
+
+    /* the compressor short of room: near its in-core limit with swap short or inactive, from the counters; a
+       swap-in's request only wakes the thread and is taken as seen, so a request left after recovery counts nothing */
+    near_limit = true; swap_left_low = true; memorystatus_compressor_space_shortage = true;
+    assert(memstat_compressor_needs_room() && !memorystatus_compressor_space_shortage);
+    swap_left_low = false;
+    assert(!memstat_compressor_needs_room());
+    swap_active = false;
+    assert(memstat_compressor_needs_room());
+    swap_active = true;
+    near_limit = false; swap_left_low = true; memorystatus_compressor_space_shortage = true;
+    assert(!memstat_compressor_needs_room() && !memorystatus_compressor_space_shortage);
+    near_limit = false; swap_left_low = false; memorystatus_compressor_space_shortage = true;
+    assert(!memstat_compressor_needs_room() && !memorystatus_compressor_space_shortage);
     return 0;
 }
 """)
+        # The health check of macOS on the jetsam configuration takes compressor room from memstat_compressor_needs_room().
+        self.assertIn("\tstatus->msh_compressor_low_on_space = memstat_compressor_needs_room();\n"
+                      "#else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */\n", after)
         # Sustained-pressure kills stay in the bands up to memstat_sustained_pressure_max_pri (the idle band).
         self.assertIn("#if CONFIG_JETSAM && XNU_TARGET_OS_OSX\n", after)
         self.assertIn("\t\tif (cause == kMemorystatusKilledSustainedPressure) {\n"
@@ -3723,9 +3744,12 @@ int main(void) {
         self.assertNotIn("FALSE /* async */", osx)
         self.assertNotIn("goto ReTry", osx)
         self.assertIn("(!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space())", osx)
-        # The idle count leaves out what memstat_kill_top_process() skips, idle victims still exiting among them.
-        self.assertIn("\t\tif (!(p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP | "
-                      "P_MEMSTAT_LOCKED))) {\n\t\t\tcount++;\n", after)
+        # The idle count and the kills limited to the idle band take the same processes: what Apple's macOS kernel
+        # takes, settled in the idle band, not what memstat_kill_top_process() skips (idle victims still exiting).
+        self.assertIn("\t\tif (memstat_proc_idle_killable_locked(p, now)) {\n\t\t\tcount++;\n", after)
+        self.assertIn("#elif XNU_TARGET_OS_OSX\n\t\tif (max_priority == JETSAM_PRIORITY_IDLE && "
+                      "!memstat_proc_idle_killable_locked(p, now)) {\n\t\t\tcontinue;\n\t\t}\n"
+                      "#endif /* !CONFIG_JETSAM */\n", after)
 
     _LARGEST_VICTIM_STUBS = r"""
 #include <assert.h>
@@ -3753,7 +3777,7 @@ typedef uint32_t memorystatus_kill_cause_t;
 typedef struct task { uint64_t compressed, footprint; } *task_t;
 typedef struct proc {
     const char *name; int32_t p_memstat_effectivepriority; uint32_t p_memstat_state; struct task task; int refs;
-    int pid; uint64_t exit_left;
+    int pid; uint64_t exit_left; uint32_t p_memstat_dirty; uint64_t p_memstat_prio_start;
 } *proc_t;
 typedef struct jetsam_state_s {
     uint32_t errors; bool post_snapshot; uint64_t memory_reclaimed; bool limit_to_low_bands;
@@ -3943,6 +3967,9 @@ static bool vm_compressor_low_on_space(void) { return near_limit; }
 static bool vm_compressor_incore_pool_high(void) { return pool_high; }
 static bool memorystatus_pageout_starved;
 static uint64_t last_no_space_action_ts;
+static bool memorystatus_compressor_space_shortage;
+#define VM_CONFIG_SWAP_IS_ACTIVE 1
+static bool vm_swap_low_on_space(void) { return true; }
 """ + helper + r"""
 /* The tablet: 10.3 GiB of RAM, an in-core compressor limit of 2584058 pages, 5 GiB of swap filled from
    vm_swap_high_pct (60%) of that limit, a critical mark of about 100000 pages, data compressing to 90% of its size. */
@@ -4165,6 +4192,311 @@ int main(void) {
     check_session();
     for (unsigned i = 0; i < 20 * 1000 / STEP_MS; i++) step(32, 32);
     assert(largest_kills == 1);
+    check_session();
+    return 0;
+}
+""")
+
+    def _idle_killable_code(self) -> str:
+        """The idle-band eligibility of patch 0079 (kern_memorystatus.c)."""
+        after = "".join(a for _, a in _patch_hunks("0079-opd2515-macos-paging-space-jetsam.patch"))
+        start = after.index("static bool\nmemstat_proc_idle_killable_locked(")
+        return after[start:after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */", start)]
+
+    def test_idle_kills_for_paging_space_spare_relaunched_daemons(self) -> None:
+        """With swap full, an idle kill frees a MB or two and launchd starts a killed daemon again 100 to 500 ms later
+        when work is waiting for it; on the tablet the memorystatus thread killed amfid, hidd, keybagd and some 30
+        others about 140 times each in 35 s. An idle kill takes what Apple's macOS kernel takes from the idle band (a
+        tracked, clean process that allows idle exit) and only once it has been there for the idle deferral time, so
+        each daemon goes at most once in that time, more than a throttle period; a daemon that has not opted in to
+        idle exit or is busy is never taken. The test C replay: two processes fill the 5 GiB of swap, the largest
+        compressed goes three throttle periods in, nobody in band order, and once its memory is back and swap has room
+        no idle kill follows, though a swap-in keeps setting memorystatus_compressor_space_shortage. Runs
+        memstat_proc_idle_killable_locked(), memstat_pick_paging_space_action(), memstat_compressor_needs_room() and
+        memstat_kill_largest_process() as patch 0079 leaves them, on a simulated memory system."""
+        name = "0079-opd2515-macos-paging-space-jetsam.patch"
+        after = "".join(a for _, a in _patch_hunks(name))
+        start = after.index("#define MEMSTAT_PAGING_SPACE_GRACE_PERIODS")
+        helper = after[start:after.index("#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */", start)]
+        helper = helper.replace("#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)\n", "#if 1\n")
+        self._run_c(self._LARGEST_VICTIM_STUBS + self._largest_victim_code() + r"""
+/* xnu bsd/sys/proc.h and bsd/kern/kern_memorystatus_internal.h */
+#define P_DIRTY_TRACK               0x00000001
+#define P_DIRTY_ALLOW_IDLE_EXIT     0x00000002
+#define P_DIRTY                     0x00000008
+#define P_DIRTY_SHUTDOWN            0x00000010
+#define P_DIRTY_TERMINATED          0x00000020
+#define P_DIRTY_IM_NEW_HERE         0x00001000
+#define P_DIRTY_IS_DIRTY            (P_DIRTY | P_DIRTY_SHUTDOWN)
+static inline bool _memstat_proc_is_tracked(proc_t p) { return p->p_memstat_dirty & P_DIRTY_TRACK; }
+static inline bool _memstat_proc_is_dirty(proc_t p) { return p->p_memstat_dirty & P_DIRTY_IS_DIRTY; }
+static inline bool _memstat_proc_is_terminating(proc_t p) { return p->p_memstat_dirty & P_DIRTY_TERMINATED; }
+static inline bool _memstat_proc_can_idle_exit(proc_t p) {
+    return _memstat_proc_is_tracked(p) && (p->p_memstat_dirty & P_DIRTY_ALLOW_IDLE_EXIT);
+}
+static uint64_t memorystatus_sysprocs_idle_delay_time = 10 * NSEC_PER_SEC;   /* memstat_idle_deferral_time_s */
+""" + self._idle_killable_code() + r"""
+#define relaxed 0
+#define release 0
+#define acquire 0
+#define os_atomic_load(p, o) (*(p))
+#define os_atomic_store(p, v, o) (*(p) = (v))
+#define os_atomic_xchg(p, v, o) ({ __typeof__(*(p)) _old = *(p); *(p) = (v); _old; })
+#define os_atomic_cmpxchg(p, e, v, o) ({ bool _ok = (*(p) == (e)); if (_ok) { *(p) = (v); } _ok; })
+#define _Atomic
+typedef enum { MEMORYSTATUS_KILL_NONE, MEMORYSTATUS_KILL_IDLE, MEMORYSTATUS_NO_PAGING_SPACE,
+               MEMORYSTATUS_KILL_LARGEST_COMPRESSED, MEMORYSTATUS_KILL_LARGEST_FOOTPRINT,
+               MEMORYSTATUS_KILL_TOP_PROCESS } memorystatus_action_t;
+enum { kMemorystatusKilledVMPageShortage = 2, kMemorystatusKilledVMCompressorSpaceShortage = 7,
+       kMemorystatusKilledZoneMapExhaustion = 10, kMemorystatusKilledLowSwap = 18 };
+struct memorystatus_system_health_s {
+    bool msh_available_pages_below_critical, msh_compressor_is_thrashing, msh_filecache_is_thrashing,
+         msh_zone_map_is_exhausted, msh_pageout_starved, msh_compressor_exhausted, msh_compressor_low_on_space,
+         msh_swap_exhausted, msh_swap_low_on_space;
+};
+typedef struct memorystatus_system_health_s *memorystatus_system_health_t;
+/* memstat_get_idle_proccnt() of macOS on the jetsam configuration */
+static uint32_t memstat_get_idle_proccnt(void) {
+    uint32_t n = 0;
+    for (unsigned i = 0; i < nprocs; i++) {
+        n += procs[i].p_memstat_effectivepriority == 0 && memstat_proc_idle_killable_locked(&procs[i], clock_ns);
+    }
+    return n;
+}
+uint32_t c_segment_pages_compressed;
+uint32_t memorystatus_available_pages = 512 * 256;        /* 2 GB, above the critical mark */
+static bool near_limit, pool_high, swap_short;
+static bool vm_compressor_low_on_space(void) { return near_limit; }
+static bool vm_compressor_incore_pool_high(void) { return pool_high; }
+static bool memorystatus_pageout_starved;
+static uint64_t last_no_space_action_ts;
+static bool memorystatus_compressor_space_shortage;
+#define VM_CONFIG_SWAP_IS_ACTIVE 1
+static bool vm_swap_low_on_space(void) { return swap_short; }
+""" + helper + r"""
+#define STEP_MS 50
+#define POOL_MB 6056                                      /* vm_swap_high_pct (60%) of the in-core limit */
+#define SWAP_MB 5120
+#define NEAR_MB 9892                                      /* 98% of the in-core limit */
+#define DRAIN_STEPS (3000 / STEP_MS)                      /* a killed process gives its memory back over 3 s */
+#define NDAEMONS 30
+static const char *daemon_names[NDAEMONS] = {
+    "amfid", "hidd", "keybagd", "aslmanager", "corerepaird", "AppleCredentialManagerDaemon", "sandboxd",
+    "photoanalysisd", "secinitd", "ctkd", "colorsyncd", "captiveagent", "ContextService", "APFSUserAgent", "feedbackd",
+    "ospredictiond", "commerce", "fskit_helper", "BlueTool", "bootinstalld", "applekeystored", "writeconfig",
+    "gamecontrollerd", "assessmentagent", "FindMyMacd", "ReportCrash", "powerexperienced", "systemsoundserverd",
+    "wallpaperexportd", "filederivatived" };
+static struct jetsam_state_s main_thread;
+static uint64_t old_swap_mb;                              /* swap holding data of processes no longer growing */
+static uint64_t drain_compressed;
+static unsigned drain_left;
+static uint64_t relaunch_at[NDAEMONS];                    /* when launchd starts a killed daemon again, or 0 */
+static uint64_t last_kill[NDAEMONS];
+static unsigned daemon_kills[NDAEMONS], idle_kills, band_kills, largest_kills, nps_actions;
+static uint64_t min_gap_ns = ~0ull;
+static uint32_t rng = 12345;
+static unsigned rand_ms(unsigned lo, unsigned hi) { rng = rng * 1103515245u + 12345u; return lo + (rng >> 16) % (hi - lo + 1); }
+static int daemon_index(proc_t p) {
+    for (int d = 0; d < NDAEMONS; d++) if (!strcmp(p->name, daemon_names[d])) return d;
+    return -1;
+}
+static uint64_t compressed_mb(void) {
+    uint64_t t = old_swap_mb + drain_compressed / MB;
+    for (unsigned i = 0; i < nprocs; i++) t += procs[i].task.compressed / MB;
+    return t;
+}
+/* memstat_evaluate_health_conditions() and memstat_is_system_healthy() of macOS on the jetsam configuration */
+static struct memorystatus_system_health_s health(bool *healthy) {
+    uint64_t total = compressed_mb(), swapped = total > POOL_MB ? total - POOL_MB : 0;
+    if (old_swap_mb > swapped) swapped = old_swap_mb;
+    if (swapped > SWAP_MB) swapped = SWAP_MB;
+    uint64_t incore = total - swapped;
+    struct memorystatus_system_health_s h = { 0 };
+    c_segment_pages_compressed = (uint32_t)(total * 256);
+    near_limit = incore >= NEAR_MB;
+    pool_high = incore >= POOL_MB;
+    h.msh_swap_exhausted = swapped >= SWAP_MB;
+    h.msh_swap_low_on_space = swap_short = swapped >= SWAP_MB * 7 / 8;
+    h.msh_compressor_low_on_space = memstat_compressor_needs_room();
+    *healthy = !(h.msh_compressor_exhausted || h.msh_compressor_low_on_space || h.msh_swap_exhausted);
+    return h;
+}
+static void gone(proc_t p) {
+    int d = daemon_index(p);
+    if (d >= 0) {
+        relaunch_at[d] = clock_ns + rand_ms(100, 500) * 1000000ull;
+    }
+    drain_compressed += p->task.compressed;
+    drain_left = DRAIN_STEPS;
+    drop_at((unsigned)(p - procs));
+}
+static void idle_kill(void) {
+    for (unsigned i = 0; i < nprocs; i++) {
+        proc_t p = &procs[i];
+        if (p->p_memstat_effectivepriority == 0 && memstat_proc_idle_killable_locked(p, clock_ns)) {
+            int d = daemon_index(p);
+            assert(d >= 0);                               /* the untracked and the busy daemon stay */
+            if (last_kill[d] && clock_ns - last_kill[d] < min_gap_ns) min_gap_ns = clock_ns - last_kill[d];
+            last_kill[d] = clock_ns;
+            daemon_kills[d]++;
+            idle_kills++;
+            gone(p);
+            return;
+        }
+    }
+    assert(0);                                            /* the idle count saw somebody */
+}
+/* one run of the memorystatus thread: picks until it takes no action */
+static void jetsam_run(void) {
+    for (int n = 0; ; n++) {
+        assert(n < 2 * NDAEMONS);                         /* the thread does not spin */
+        bool healthy;
+        struct memorystatus_system_health_s h = health(&healthy);
+        memorystatus_action_t action;
+        uint32_t cause = 0;
+        if (!memstat_pick_paging_space_action(&main_thread, &h, healthy, &action, &cause)) {
+            assert(healthy);                              /* nothing for band order */
+            return;
+        }
+        switch (action) {
+        case MEMORYSTATUS_KILL_NONE:
+            return;
+        case MEMORYSTATUS_KILL_IDLE:
+            idle_kill();
+            break;
+        case MEMORYSTATUS_NO_PAGING_SPACE:
+            last_no_space_action_ts = clock_ns;           /* nobody above half */
+            nps_actions++;
+            return;
+        case MEMORYSTATUS_KILL_LARGEST_COMPRESSED:
+            assert(memstat_kill_largest_process(&main_thread, cause, false));
+            printf("%s killed\n", last_killed->name);
+            gone(last_killed);
+            largest_kills++;
+            break;
+        default:
+            band_kills++;
+            return;
+        }
+    }
+}
+static void spawn(int d, uint64_t at) {
+    proc_t p = add(daemon_names[d], 0, 0, 2 * MB, 0);
+    p->p_memstat_dirty = P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT | P_DIRTY_IM_NEW_HERE;
+    p->p_memstat_prio_start = at;
+}
+/* a step of 50 ms: the hogs grow, killed processes give their memory back, launchd starts killed daemons again,
+   a swap-in near the in-core limit sets the shortage flag, and the memorystatus thread runs */
+static void step(uint64_t grow_kb, bool swapin_requests) {
+    clock_ns += STEP_MS * 1000000ull;
+    for (int d = 0; d < NDAEMONS; d++) {
+        if (relaunch_at[d] && relaunch_at[d] <= clock_ns) {
+            spawn(d, relaunch_at[d]);
+            relaunch_at[d] = 0;
+        }
+    }
+    if (drain_left) {
+        drain_compressed -= drain_compressed / drain_left;
+        drain_left--;
+    }
+    for (unsigned i = 0; i < nprocs; i++) {
+        if (!strncmp(procs[i].name, "hog", 3)) procs[i].task.compressed += grow_kb * 1024;
+    }
+    if (swapin_requests) memorystatus_compressor_space_shortage = true;
+    jetsam_run();
+}
+static void boot(void) {
+    nprocs = 0; idle_kills = band_kills = largest_kills = nps_actions = 0; old_swap_mb = 0;
+    drain_compressed = 0; drain_left = 0; min_gap_ns = ~0ull;
+    clock_ns += 3600 * NSEC_PER_SEC;
+    memset(relaunch_at, 0, sizeof(relaunch_at)); memset(last_kill, 0, sizeof(last_kill));
+    memset(daemon_kills, 0, sizeof(daemon_kills));
+    add("launchd", 0, 2 * MB, 20 * MB, P_MEMSTAT_INTERNAL);
+    for (int d = 0; d < NDAEMONS; d++) spawn(d, clock_ns - 120 * NSEC_PER_SEC);  /* idle for two minutes */
+    add("untracked-daemon", 0, 0, 1 * MB, 0)->p_memstat_dirty = 0;
+    add("busy-daemon", 0, 0, 1 * MB, 0)->p_memstat_dirty = P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT | P_DIRTY;
+    for (int i = 0; i < 20; i++) add("daemon", 40, 1 * MB, 5 * MB, 0);
+    add("Finder", 100, 20 * MB, 150 * MB, 0);
+    add("loginwindow", 160, 5 * MB, 45 * MB, 0);
+    add("WindowServer", 170, 40 * MB, 350 * MB, 0);
+    add("sshd", 180, 1 * MB, 5 * MB, 0);
+}
+static void check_session(void) {
+    assert(band_kills == 0);
+    assert(find("loginwindow") && find("WindowServer") && find("Finder") && find("sshd"));
+    assert(find("untracked-daemon") && find("busy-daemon"));
+}
+int main(void) {
+    /* who qualifies */
+    struct proc t = { .name = "t", .p_memstat_dirty = P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT };
+    uint64_t now = 7200 * NSEC_PER_SEC;
+    t.p_memstat_prio_start = now - 10 * NSEC_PER_SEC;
+    assert(memstat_proc_idle_killable_locked(&t, now));
+    t.p_memstat_prio_start = now - 10 * NSEC_PER_SEC + 1;
+    assert(!memstat_proc_idle_killable_locked(&t, now));
+    t.p_memstat_prio_start = now + NSEC_PER_SEC;              /* entered the band after the caller read the clock */
+    assert(!memstat_proc_idle_killable_locked(&t, now));
+    t.p_memstat_prio_start = 0;
+    uint32_t never[] = { 0, P_DIRTY_TRACK, P_DIRTY_ALLOW_IDLE_EXIT, P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT | P_DIRTY,
+        P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT | P_DIRTY_SHUTDOWN, P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT | P_DIRTY_TERMINATED };
+    for (unsigned i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+        t.p_memstat_dirty = never[i];
+        assert(!memstat_proc_idle_killable_locked(&t, now));
+    }
+    t.p_memstat_dirty = P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT | P_DIRTY_IM_NEW_HERE;
+    assert(memstat_proc_idle_killable_locked(&t, now));
+    uint32_t skipped[] = { P_MEMSTAT_ERROR, P_MEMSTAT_TERMINATED, P_MEMSTAT_SKIP, P_MEMSTAT_LOCKED };
+    for (unsigned i = 0; i < 4; i++) {
+        t.p_memstat_state = skipped[i];
+        assert(!memstat_proc_idle_killable_locked(&t, now));
+    }
+
+    /* Swap full of data of processes that no longer grow, the compressor below its swapout mark: paging space is
+       short for a minute with nobody to kill for it. The daemons go in the first pass and then at most once in the
+       idle deferral time each, however fast launchd starts them again. */
+    boot();
+    old_swap_mb = SWAP_MB;
+    for (unsigned s = 0; s < 60 * 1000 / STEP_MS; s++) step(0, false);
+    printf("long shortage: %u idle kills, closest kills of one daemon %.2f s apart, %u no-paging-space actions\n",
+           idle_kills, min_gap_ns / 1e9, nps_actions);
+    for (int d = 0; d < NDAEMONS; d++) assert(daemon_kills[d] >= 1 && daemon_kills[d] <= 7);
+    assert(min_gap_ns >= no_paging_space_action_throttle_delay_ns && min_gap_ns >= memorystatus_sysprocs_idle_delay_time);
+    assert(idle_kills <= NDAEMONS * 7 && largest_kills == 0 && nps_actions > 0);
+    check_session();
+
+    /* Test C: two processes started from ssh fill swap and grow on at 13 MB/s each with the compressor pushing pages
+       out to swap below its in-core limit. The idle kills keep to the same limit; the largest compressed goes three
+       throttle periods after paging space ran out, nobody in band order. */
+    boot();
+    add("hog-c1", 180, 5600 * MB, 5650 * MB, 0);
+    add("hog-c2", 180, 5650 * MB, 5700 * MB, 0);
+    unsigned s = 0;
+    while (largest_kills == 0 && s < 60 * 1000 / STEP_MS) {
+        step(13 * 1024 * STEP_MS / 1000, false);
+        s++;
+    }
+    printf("test C: hog killed at %.2f s after %u idle kills, closest kills of one daemon %.2f s apart\n",
+           s * STEP_MS / 1000.0, idle_kills, min_gap_ns / 1e9);
+    assert(largest_kills == 1 && !find("hog-c2") && find("hog-c1"));
+    assert(s > 15 * 1000 / STEP_MS && s <= 21 * 1000 / STEP_MS);
+    for (int d = 0; d < NDAEMONS; d++) assert(daemon_kills[d] >= 1 && daemon_kills[d] <= 3);
+    assert(min_gap_ns >= no_paging_space_action_throttle_delay_ns);
+    check_session();
+    /* Its memory comes back over 3 s and the other one stops growing: swap has room and the compressor is far from
+       its limit, while swap-ins keep setting the shortage flag. No idle kill, no other kill, and the system counts
+       as healthy. */
+    for (unsigned i = 0; i < 4000 / STEP_MS; i++) step(0, false);
+    bool healthy;
+    (void)health(&healthy);
+    assert(healthy && !swap_short);
+    unsigned idle_before = idle_kills, nps_before = nps_actions;
+    for (unsigned i = 0; i < 60 * 1000 / STEP_MS; i++) {
+        step(0, true);
+        (void)health(&healthy);
+        assert(healthy && !memorystatus_compressor_space_shortage);
+    }
+    printf("after recovery: %u idle kills, %u no-paging-space actions\n", idle_kills - idle_before, nps_actions - nps_before);
+    assert(idle_kills == idle_before && nps_actions == nps_before && largest_kills == 1 && find("hog-c1"));
     check_session();
     return 0;
 }
