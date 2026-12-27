@@ -1537,6 +1537,18 @@ def gate_c_host_unit_test(
             )
         )
 
+    root_volname_test = ROOT / "tests/test_root_volname.py"
+    if run_portable and root_volname_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_root_volname",
+                root_volname_test,
+                [ROOT / "tests/root_volname_host_test.cpp", ROOT / "scripts/root_volname_pin.py", ROOT / "scripts/build_shngroot.py",
+                 PKG_DIR / "Opd2515RootVolname.h", PKG_DIR / "Opd2515RootWindows.cpp", PKG_DIR / "Opd2515HwMon.cpp",
+                 ROOT / "board/opd2515/scripts/build-opd2515-drivers.py", ROOT / "board/opd2515/board.toml"],
+            )
+        )
+
     ramblock_test = ROOT / "tests/test_ramblock_direct.py"      # skips itself without work/UniXNU
     if run_portable and ramblock_test.is_file():
         jobs.append(

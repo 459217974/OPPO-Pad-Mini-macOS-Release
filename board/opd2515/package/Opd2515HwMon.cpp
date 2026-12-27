@@ -120,6 +120,7 @@ int      sm8845_ufs_esp_set_lease(uint32_t seconds);
 void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
+void     opd2515_root_volname_format(char *buf, uint32_t cap);
 
 void     opd2515_rtc_get_hwmon(uint8_t *outValid, uint64_t *outWallSec,
                                uint32_t *outReadOk, uint32_t *outReadMiss);
@@ -180,6 +181,7 @@ static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
+static struct sysctl_oid       gOidRootVolnameStatus = {};
 static struct sysctl_oid       gOidEspRwLease = {};
 static struct sysctl_oid       gOidDiskAsync = {};
 static struct sysctl_oid       gOidDiskZero = {};
@@ -840,6 +842,10 @@ static int sysctlDiagString(struct sysctl_req *req, IOLock *lock, uint32_t cap, 
     return err;
 }
 
+static int sysctlRootVolnameStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 128u, opd2515_root_volname_format);
+}
+
 static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 1024u, opd2515_wifi_format_diag);
 }
@@ -1226,6 +1232,7 @@ static void registerSysctls() {
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
+    regChild(&gOidRootVolnameStatus, "root_volname_status", kRoString, sysctlRootVolnameStatus, "A", "System volume named Macintosh HD on pinned builds: on (default 0, 1 with boot argument root-volname=1), pinned windows, reads of the pinned block changed, pinned windows left alone while off, reads of the pinned block left alone for another SHA-256");
     regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
     regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");

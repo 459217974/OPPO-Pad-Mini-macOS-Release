@@ -8,6 +8,9 @@
 //   (os-a / systemos-a / app-a / vroot-a) layouts.
 // - Verifies every 4 KiB block against the owner-signed VerifiedRoot policy (with bounded LRU
 //   .vroot hash table page cache, defaulting to 16 MiB) before handing data to APFS.
+//
+// With the boot argument root-volname=1, the SystemOS window of a pinned build hands APFS its volume superblock with the
+// name "Macintosh HD" (Opd2515RootVolname.h); kern.opd2515.root_volname_status counts the windows and blocks.
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
@@ -32,6 +35,7 @@
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
 #include "Opd2515DiskWorkers.h"
+#include "Opd2515RootVolname.h"
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
@@ -58,6 +62,12 @@ volatile uint32_t opd2515_root_window_integrity_failures = 0;
 volatile uint32_t opd2515_root_window_read_failures = 0;
 volatile uint64_t opd2515_root_window_verified_blocks = 0;
 volatile uint64_t opd2515_root_window_requests = 0;
+volatile uint32_t opd2515_root_volname = 0;           // 1 with the boot argument root-volname=1
+volatile uint32_t opd2515_root_volname_windows = 0;   // windows with a pin
+volatile uint64_t opd2515_root_volname_replaced = 0;  // reads of the pinned block handed on with the name
+volatile uint64_t opd2515_root_volname_off = 0;       // pinned windows left alone: root-volname=1 not given
+volatile uint64_t opd2515_root_volname_other = 0;     // reads of the pinned block handed on as they are: not the pin's SHA-256
+void opd2515_root_volname_format(char *buf, uint32_t cap);
 
 volatile int opd2515_disk_async_kb = 256;
 volatile int opd2515_disk_zero_copy = 1;
@@ -352,6 +362,18 @@ struct VrootWindowOps {
 
 Opd2515DiskWorkers gWindowWorkers;   // for all windows
 
+// The pin's block, read and checked, gets the name unless its SHA-256 is not the pin's.
+void volnameApply(unsigned char *block, const opd_volname::Pin &pin)
+{
+    const auto sha256 = [](const void *data, size_t bytes, uint8_t *out) {
+        return vr_xnu_crypto.sha256(data, bytes, out) != 0;
+    };
+    if (opd_volname::apply(block, pin, sha256))
+        __atomic_fetch_add(&opd2515_root_volname_replaced, 1, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_add(&opd2515_root_volname_other, 1, __ATOMIC_RELAXED);
+}
+
 }  // namespace
 
 class Opd2515RootWindow : public IOBlockStorageDevice {
@@ -368,6 +390,8 @@ class Opd2515RootWindow : public IOBlockStorageDevice {
 
     struct VrootTable table = {};
     VrootShared *shared = nullptr;
+    const opd_volname::Pin *volnamePin = nullptr;  // SystemOS of a pinned build, settled in configure()
+    bool volnameOff = false;                       // it had a pin, left out: root-volname=1 not given
     vm_offset_t tableHashStorage = 0, tableIndexStorage = 0;
     vm_size_t tableHashBytes = 0, tableIndexBytes = 0;
     mutable uint8_t envelopeDigest[kDigestBytes] = {};
@@ -392,6 +416,8 @@ public:
                    const uint8_t imageSha[32], uint64_t tableOffset, uint64_t tableBytes);
     bool authenticatesVolume(const char *uuid, uint8_t *manifestDigest = nullptr) const;
     bool tableCached() const { return table.pageHashes != nullptr; }
+    const opd_volname::Pin *volname() const { return volnamePin; }
+    bool volnameLeftOff() const { return volnameOff; }
     const char *refusal = "no memory";   // why configure() or start() said no
     void free() override;
 
@@ -563,6 +589,10 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
         manifestBytes = policy.manifestBytes;
     }
     if (!manifest) return false;
+    // Settled here once, so every read of the superblock in one boot agrees.
+    volnamePin = opd_volname::pinFor(label, imageSha, bytes);
+    volnameOff = volnamePin && __atomic_load_n(&opd2515_root_volname, __ATOMIC_ACQUIRE) == 0;
+    if (volnameOff) volnamePin = nullptr;
 
     refusal = "checksum table of another size";
     const uint64_t blocks = le64(manifest + 32);
@@ -766,6 +796,8 @@ IOReturn Opd2515RootWindow::readVerified(uint64_t sector, uint32_t bytes, unsign
         }
         __atomic_fetch_add(&opd2515_root_window_verified_blocks, 1, __ATOMIC_RELAXED);
     }
+    if (volnamePin && volnamePin->block >= alignedBegin / kBlock && volnamePin->block < alignedEnd / kBlock)
+        volnameApply(buf + (volnamePin->block * kBlock - alignedBegin), *volnamePin);
     if (begin != alignedBegin) memmove(buf, buf + (begin - alignedBegin), bytes);
     return kIOReturnSuccess;
 }
@@ -924,6 +956,16 @@ int verifiedVolumeQuery(dev_t device, const char *expectedUUID, uint8_t *manifes
 }  // namespace
 
 extern "C" {
+
+void opd2515_root_volname_format(char *buf, uint32_t cap)
+{
+    snprintf(buf, cap, "on=%u windows=%u replaced=%llu off=%llu other=%llu",
+             __atomic_load_n(&opd2515_root_volname, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&opd2515_root_volname_windows, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&opd2515_root_volname_replaced, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&opd2515_root_volname_off, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&opd2515_root_volname_other, __ATOMIC_RELAXED));
+}
 
 int native_ufs_block_authenticates(IOService *provider, const char *uuid, uint8_t *digest)
 {
@@ -1127,6 +1169,11 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
         uint32_t cacheMiB = 0; // Default wired full .vroot tables (136 MiB / 10.32 GiB RAM); override with vroot-cache-mb=16
         PE_parse_boot_argn("vroot-cache-mb", &cacheMiB, sizeof(cacheMiB));
         if (cacheMiB > 0) vrootSharedInit(cacheMiB);
+        // Default off: the system volume keeps Apple's name; only root-volname=1 names it "Macintosh HD". A value that is not a
+        // number reaches volname as copied characters, so the test is for exactly 1.
+        uint32_t volname = 0;
+        if (PE_parse_boot_argn("root-volname", &volname, sizeof(volname)) && volname == 1u)
+            __atomic_store_n(&opd2515_root_volname, 1u, __ATOMIC_RELEASE);
 
         IOLog("OPD2515-RootWindows: %s SHNGROOT v%u with %u entries\n",
               innerGpt ? "inner-GPT" : "direct", le32(manifest + 8), count);
@@ -1232,6 +1279,13 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
             IOLog("OPD2515-RootWindows: configured %s (%s%s)\n",
                   list[i].name, tableBytes ? "header+vroot" : "whole",
                   window->tableCached() ? ", page-cached" : ", wired");
+            if (const opd_volname::Pin *pin = window->volname()) {
+                __atomic_fetch_add(&opd2515_root_volname_windows, 1, __ATOMIC_RELAXED);
+                IOLog("OPD2515-RootWindows: %s of %s: volume superblock at block %llu reads as \"%s\"\n", list[i].name,
+                      pin->build, (unsigned long long)pin->block, opd_volname::kName);
+            } else if (window->volnameLeftOff()) {
+                __atomic_fetch_add(&opd2515_root_volname_off, 1, __ATOMIC_RELAXED);
+            }
             staged[stagedCount] = window;
             stagedIdx[stagedCount] = i;
             ++stagedCount;
