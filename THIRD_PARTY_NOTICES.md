@@ -46,7 +46,9 @@ The following upstream components and derived works are licensed under
     `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `UfsReset.h`),
     and the idea of `board/opd2515/patches/xnu/0064-opd2515-slide-pages-in-one-read.patch`,
     `board/opd2515/package/{Opd2515ShadowHash.h,Opd2515ShadowRecord.cpp}` (bounds of the binary property list reader and
-    of the local records, `KeyStoreStandIn.cpp`).
+    of the local records, `KeyStoreStandIn.cpp`),
+    `board/opd2515/package/Opd2515WifiProto.h` (`GroupFrameWatch`: the rule and numbers for a group key lost without a
+    handshake, `drivers/soc/wifi/Sm8750Wifi/WifiSta.h` `staGroupFrames`).
 - **UniXNU-xiaomipad8pro** (`https://github.com/lenzhang/UniXNU-xiaomipad8pro`)
   - `Copyright (c) 2026 Leo Zhang.`
   - Portions adapted in: `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `RootRecover.h`).

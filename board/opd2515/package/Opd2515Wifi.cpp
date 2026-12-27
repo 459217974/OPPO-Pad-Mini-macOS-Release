@@ -510,8 +510,15 @@ struct WifiCtrlState {
     LinkCheck         linkCheck;
     StaTraffic        staTraffic;
     GroupKeyRetry     groupKeys;
+    GroupFrameWatch   groupWatch;
+    // The AP's group-addressed frames on en0 since boot: decrypted, not decrypted; frames the hardware could not decrypt that
+    // are not the AP's group frames, and those without an 802.11 header to tell; the key index of the last not decrypted.
+    uint32_t          grpRead = 0u, grpMissed = 0u, grpOther = 0u, grpNotRaw = 0u;
+    uint8_t           grpMissedKey = 0u;
     QuietWatch        quietWatch;
-    volatile bool     saQueryOn = true;    // kern.opd2515.wifi_auto_rejoin, on from boot, `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see wifiQuietTick()
+    // kern.opd2515.wifi_auto_rejoin, on from boot, `s6 wifi link auto on`: the firmware asks an AP that disowns the station, see
+    // wifiQuietTick(), and a lost group key ends the connection, see wifiGroupFrameTick()
+    volatile bool     saQueryOn = true;
     bool              saQuerySent = false; // the command for it went out on this connection
     uint64_t          saQueryNextMs = 0u;  // not sent again before this, after a send that failed
     uint32_t          quietCount = 0u;     // silences found
@@ -3390,6 +3397,7 @@ uint8_t wifiInstallGroupKeys(uint8_t want, uint16_t *failSt) {
             *failSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfdu);
             return want;
         }
+        gWifi.groupWatch.keyInstalled(gWifi.grpRead, gWifi.grpMissed);
         want &= static_cast<uint8_t>(~kGroupKeyGtk);
     }
     if (want & kGroupKeyIgtk) {
@@ -3424,6 +3432,27 @@ void wifiGroupKeyTick(uint64_t nowMs) {
                            gWifi.connFreqMhz, gWifi.connAkm,
                            static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                            gWifi.connSsid, gWifi.connSsidLen);
+        __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
+        if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(16); // 802.11 reason: group key handshake timeout
+    }
+}
+
+// Worker thread, after wifiPollDp(): ends a connection on which none of the AP's group frames decrypts any more, see
+// GroupFrameWatch. The way out is the one of wifiGroupKeyTick().
+__attribute__((noinline))
+void wifiGroupFrameTick(uint64_t nowMs) {
+    GroupFrameWatch &w = gWifi.groupWatch;
+    const bool up = gWifi.staState == OPD_STA_UP && !__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
+    const GroupStep step = w.look(gWifi.grpRead, gWifi.grpMissed, up, nowMs);
+    if (step == GroupStep::FirstMiss) {
+        sm8845_usbcon_printf("[wifi] a group frame of the AP does not decrypt (key index %u; one did under this key: %u)\r\n",
+                             gWifi.grpMissedKey, w.read ? 1u : 0u);
+    } else if (step == GroupStep::Lost) {
+        const bool rejoin = __atomic_load_n(&gWifi.saQueryOn, __ATOMIC_ACQUIRE);
+        sm8845_usbcon_printf("[wifi] group key lost: %u group frames of the AP in %llu ms and none decrypts (key index %u): %s\r\n",
+                             w.missed, static_cast<unsigned long long>(nowMs - w.since), gWifi.grpMissedKey,
+                             rejoin ? "disconnecting to join again" : "wifi_auto_rejoin is off, staying");
+        if (!rejoin) return;
         __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
         if (gWifi.cb.onLinkLost) gWifi.cb.onLinkLost(16); // 802.11 reason: group key handshake timeout
     }
@@ -3606,6 +3635,27 @@ void wifiAwdlNoteRx(const uint8_t *raw, uint32_t len, const ReoDestInfo *ri) {
     gWifi.awdlRxMeter.note(raw, len, d, gWifi.awdl.slotOf(raw + 10u, gWifi.awdl.clock.nowTsfUs(cntvct)), wifiNowUs());
 }
 
+// A receive buffer the hardware could not decrypt, its cache lines already invalidated: counted for GroupFrameWatch.
+void wifiNoteUndecrypted(const uint8_t *buf) {
+    uint8_t keyIndex = 0u;
+    switch (classifyUndecrypted(buf, kDpBufStride, gWifi.connBssid, keyIndex)) {
+    case Undecrypted::ApGroup:
+        gWifi.grpMissed++;
+        gWifi.grpMissedKey = keyIndex;
+        break;
+    case Undecrypted::Other: gWifi.grpOther++; break;
+    case Undecrypted::NotRaw: gWifi.grpNotRaw++; break;
+    }
+}
+
+// A buffer that WBM2SW_RELEASE returns with an RXDMA decrypt error, before it goes back to the refill ring.
+void wifiNoteUndecryptedCookie(uint32_t cookie) {
+    if (cookie == 0u || cookie > kDpRxCount) return;
+    uint8_t *buf = gWifi.hw.dmaVa + kOffDpRxBufs + static_cast<uint64_t>(cookie - 1u) * kDpBufStride;
+    wifiCleanInvDcache(buf, kDpBufStride);
+    wifiNoteUndecrypted(buf);
+}
+
 void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = false, const ReoDestInfo *ri = nullptr) {
     if (cookie == 0u || cookie > kDpRxCount) return;
     uint32_t idx = cookie - 1u;
@@ -3668,6 +3718,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
     if (tlv.msduDone && !tlv.hasErr && tlv.msduLen >= 14u && (tlv.ethOffset + tlv.msduLen) <= kDpBufStride) {
         const uint8_t *eth = buf + tlv.ethOffset;
         uint32_t ethLen = tlv.msduLen;
+        if (eth[0] & 1u) gWifi.grpRead++; // en0 has one peer, the AP: a group frame here decrypted under its group key
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) != 0) gWifi.staTraffic.noteRx(eth, wifiNowMs());
         if (ri && (eth[0] & 1u) == 0u) gWifi.en0RxFormat.note(tlv, *ri);
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) == 0) {
@@ -3710,6 +3761,7 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         }
     } else {
         gWifi.dpRxErr++;
+        if (tlv.decryptErr) wifiNoteUndecrypted(buf);
         if (gWifi.dpRxErrLogged < 8u) {
             gWifi.dpRxErrLogged++;
             sm8845_usbcon_printf("[wifi] DP RX err #%u cookie=%u done=%u err=%u len=%u pad=%u decap=%u w28=%08x w38=%08x w3c=%08x\r\n",
@@ -3749,8 +3801,10 @@ bool dpReturnLinkDesc(uint32_t addrLo, uint32_t addrHiInfo) {
 
 // Walk a chained WBM MSDU link descriptor list (up to kMaxLinkChain hops), process or
 // replenish all MSDU cookies, and return every link descriptor to WBM_IDLE via SW2WBM.
+// `undecrypted`: the buffers that are not delivered carry an RXDMA decrypt error, see wifiNoteUndecrypted().
 bool dpDrainLinkDescChain(uint32_t firstLo, uint32_t firstHi, uint32_t firstCookie,
-                          bool deliver, bool isExc, uint32_t &delivered, const ReoDestInfo *ri = nullptr) {
+                          bool deliver, bool isExc, uint32_t &delivered, const ReoDestInfo *ri = nullptr,
+                          bool undecrypted = false) {
     if (dpSw2WbmFreeSlots() < kMaxLinkChain) return false;
     uint32_t curLo = firstLo;
     uint32_t curHi = firstHi;
@@ -3768,8 +3822,12 @@ bool dpDrainLinkDescChain(uint32_t firstLo, uint32_t firstHi, uint32_t firstCook
             if (mLo == 0u && (mHi & 0xffu) == 0u) break;
             uint32_t c = (mHi >> 12) & 0xfffffu;
             if (c >= 1u && c <= kDpRxCount) {
-                if (deliver) dpProcessRxCookie(c, delivered, isExc, ri);
-                else         rxdmaReplenishCookie(c);
+                if (deliver) {
+                    dpProcessRxCookie(c, delivered, isExc, ri);
+                } else {
+                    if (undecrypted) wifiNoteUndecryptedCookie(c);
+                    rxdmaReplenishCookie(c);
+                }
             }
         }
         if (!dpReturnLinkDesc(curLo, curHi)) gWifi.dpRxLinkReturnFail++;
@@ -3842,15 +3900,21 @@ uint32_t wifiPollDp() {
                 dpSw2WbmFreeSlots() < kMaxLinkChain) {
                 break;
             }
+            // release source 1 (RXDMA) with rxdma_error_code 3: a frame the hardware could not decrypt
+            const bool undecrypted = we.errSrc == 1u && we.rxdmaErrCode == kRxdmaErrDecrypt;
             if (!we.isLinkDesc && we.swCookie >= 1u && we.swCookie <= kDpRxCount) {
                 bool deliver = (we.errSrc == 2u && (we.reoErrCode == 0u || we.reoErrCode == 1u)) ||
                                (we.errSrc == 0u);
-                if (deliver) dpProcessRxCookie(we.swCookie, delivered, false);
-                else         rxdmaReplenishCookie(we.swCookie);
+                if (deliver) {
+                    dpProcessRxCookie(we.swCookie, delivered, false);
+                } else {
+                    if (undecrypted) wifiNoteUndecryptedCookie(we.swCookie);
+                    rxdmaReplenishCookie(we.swCookie);
+                }
             } else if (we.isLinkDesc && we.swCookie >= 1u && we.swCookie <= kWbmLinkCount) {
                 bool deliver = (we.errSrc == 2u && (we.reoErrCode == 0u || we.reoErrCode == 1u)) ||
                                (we.errSrc == 0u);
-                (void)dpDrainLinkDescChain(desc[0], desc[1], we.swCookie, deliver, false, delivered);
+                (void)dpDrainLinkDescChain(desc[0], desc[1], we.swCookie, deliver, false, delivered, nullptr, undecrypted);
             }
             r.tp = (r.tp + r.esz) % r.ringSizeWords;
             gWifi.dpRxRel++;
@@ -6171,6 +6235,7 @@ void wifiDoDisconnect() {
     gWifi.linkCheck.stop();
     gWifi.saQuerySent = false;
     gWifi.groupKeys.stop();
+    gWifi.groupWatch.leave();
     // Send clean 802.11 Deauth (reason 3 = DEAUTH_LEAVING) before teardown so AP clears STA state cleanly
     if (gWifi.vdevUp && gWifi.peerCreated) {
         const bool pmfProt = gWifi.connPmf && gWifi.wpa2.hasPtk;
@@ -6705,6 +6770,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
 
     // Step 4: 802.11 Assoc Request (up to 3 attempts; chanfreq=0 uses VDEV home channel)
     gWifi.staState = OPD_STA_ASSOC;
+    gWifi.groupWatch.leave();
     gWifi.gotAssocResp = false;
     gWifi.assocRespStatus = 0xffffu;
     gWifi.assocRespAid = 0u;
@@ -7342,6 +7408,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         wifiAwdlTickWorker(nowMs);
         wifiNarrowTick();
         wifiGroupKeyTick(nowMs);
+        wifiGroupFrameTick(nowMs);
         wifiLinkCheckTick(nowMs);
         wifiQuietTick(nowMs);
         if (gWifi.scanActive && nowMs >= gWifi.scanDeadlineMs) {
@@ -7671,6 +7738,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.linkCheck.stop();
     gWifi.saQuerySent = false;
     gWifi.groupKeys.stop();
+    gWifi.groupWatch.leave();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
@@ -7804,12 +7872,14 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
 
     // rx: ms since the last unicast frame, -1 for none; tx: unicast frames sent since; pend: not reported as finished.
     // dis, roam: how many since boot, and the last reason. quiet, since boot: silences found, connections
-    // ended because the AP did not answer the firmware's SA Queries.
+    // ended because the AP did not answer the firmware's SA Queries. grp, since boot: the AP's group frames decrypted and not,
+    // other frames not decrypted, those without an 802.11 header, group keys found lost (GroupFrameWatch).
     const StaTraffic &t = gWifi.staTraffic;
-    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u quiet=%u/%u",
+    const int tn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off), " en0=rx:%lld,tx:%u,pend:%u dis=%u/%u roam=%u/%u quiet=%u/%u grp=%u/%u/%u/%u/%u",
                             static_cast<long long>(t.rxAge(wifiNowMs())), t.sentSinceRx(), wifiStaTxPending(),
                             t.disconnects, t.disconnectReason, t.roams, t.roamReason,
-                            gWifi.quietCount, gWifi.saQueryLost);
+                            gWifi.quietCount, gWifi.saQueryLost,
+                            gWifi.grpRead, gWifi.grpMissed, gWifi.grpOther, gWifi.grpNotRaw, gWifi.groupWatch.lost);
     if (tn < 0 || static_cast<uint32_t>(tn) >= bufCap - static_cast<uint32_t>(off)) return;
     off += tn;
 
@@ -8485,6 +8555,12 @@ static void wifiPrintStaTraffic() {
                          t.disconnects, t.disconnectReason, t.roams, t.roamReason);
     sm8845_usbcon_printf("[wifi] en0 quiet=%u | SA Query by the firmware: %s, sent on this connection=%u, connections ended=%u\r\n", gWifi.quietCount,
                          __atomic_load_n(&gWifi.saQueryOn, __ATOMIC_ACQUIRE) ? "on" : "off", gWifi.saQuerySent ? 1u : 0u, gWifi.saQueryLost);
+    const GroupFrameWatch &w = gWifi.groupWatch;
+    // AP group frames decrypted, not (key index of the last), other undecrypted frames, those without an 802.11 header; under
+    // the key installed last: installed, one decrypted, missed since, missed ones a decrypted one followed; group keys lost
+    sm8845_usbcon_printf("[wifi] grp read=%u missed=%u key=%u other=%u noHdr=%u | key=%u read=%u missed=%u vlan=%u | lost=%u\r\n",
+                         gWifi.grpRead, gWifi.grpMissed, gWifi.grpMissedKey, gWifi.grpOther, gWifi.grpNotRaw,
+                         w.keyed ? 1u : 0u, w.read ? 1u : 0u, w.missed, w.others, w.lost);
 }
 
 extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {

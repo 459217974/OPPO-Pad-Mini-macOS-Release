@@ -638,7 +638,7 @@ struct OPDPowerSystemSettingsView: View {
                 title: "Wi-Fi",
                 label: "连接失效时自动重新连接",
                 sw: .wifiAutoRejoin,
-                explanation: "默认开启。如果路由器不再认得这台平板（例如路由器重启过），平板会断开并重新连接，网络会中断几秒。只对启用了管理帧保护的网络有效，WPA3 网络都已启用。"
+                explanation: "默认开启。如果路由器不再认得这台平板（例如路由器重启过），或者路由器换了广播用的密钥而平板没拿到（表现为 Wi-Fi 已连接却上不了网），平板会断开并重新连接，网络会中断几秒。前一种情况只对启用了管理帧保护的网络有效，WPA3 网络都已启用。"
             )
 
             OPDOptionalSwitchSection(

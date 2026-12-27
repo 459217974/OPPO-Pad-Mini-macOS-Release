@@ -1398,6 +1398,78 @@ struct GroupKeyRetry {
     }
 };
 
+// The AP's group-addressed frames under the group key installed last. An AP that changes the key without reaching us leaves a
+// connection on which unicast works and no broadcast or multicast frame decrypts: no ARP, DHCP or mDNS. The connection ends
+// after kGroupMissFrames such frames over at least kGroupMissMs with none decrypted between them, and only once a frame has
+// decrypted under the key (the frames before that are those of an ordinary key change). An AP with a group key for each VLAN
+// sends frames we can never decrypt among those we can: once kGroupMissFrames of those were followed by a decrypted one, the
+// rule is off for the rest of the association. One end by the rule holds the next one off for kGroupLostHoldMs, so that such a
+// network is not left again and again. The numbers are a choice, not measured ones.
+constexpr uint32_t kGroupMissFrames = 16u;
+constexpr uint32_t kGroupMissMs     = 5000u;
+constexpr uint32_t kGroupLostHoldMs = 600000u;
+
+enum class GroupStep : uint32_t { None, FirstMiss, Lost };
+
+// Used by the Wi-Fi worker thread only. `look` gets the totals the data path counts: the AP's group frames that decrypted and
+// those that did not.
+struct GroupFrameWatch {
+    bool     keyed = false;   // a group key is installed on this association
+    bool     read = false;    // a frame decrypted under it
+    bool     said = false;    // FirstMiss returned under it
+    bool     held = false;    // `lostAt` is set
+    uint32_t missed = 0u;     // since the last frame that decrypted
+    uint32_t others = 0u;     // missed ones that a decrypted one followed
+    uint32_t lost = 0u;       // ends by the rule, since boot
+    uint32_t seenRead = 0u, seenMissed = 0u; // the totals at the last look
+    uint64_t since = 0u;      // the first of `missed`
+    uint64_t lostAt = 0u;     // the last end by the rule; kept over joins
+
+    static uint32_t add(uint32_t a, uint32_t b) { return a > UINT32_MAX - b ? UINT32_MAX : a + b; }
+
+    // The association ended.
+    void leave() {
+        keyed = read = said = false;
+        missed = others = 0u;
+        since = 0u;
+    }
+    void keyInstalled(uint32_t readTotal, uint32_t missedTotal) {
+        const uint32_t vlan = others >= kGroupMissFrames ? others : 0u;
+        leave();
+        keyed = true;
+        others = vlan;
+        seenRead = readTotal;
+        seenMissed = missedTotal;
+    }
+    // `up`: the association is up and not being ended.
+    GroupStep look(uint32_t readTotal, uint32_t missedTotal, bool up, uint64_t nowMs) {
+        const uint32_t r = readTotal - seenRead, m = missedTotal - seenMissed;
+        seenRead = readTotal;
+        seenMissed = missedTotal;
+        if (!up || !keyed) return GroupStep::None;
+        if (r != 0u) {
+            others = add(others, add(missed, m));
+            missed = 0u;
+            read = true;
+            return GroupStep::None;
+        }
+        if (m == 0u) return GroupStep::None;
+        if (missed == 0u) since = nowMs;
+        missed = add(missed, m);
+        GroupStep step = GroupStep::None;
+        if (!said) {
+            said = true;
+            step = GroupStep::FirstMiss;
+        }
+        if (!read || others >= kGroupMissFrames || missed < kGroupMissFrames || nowMs - since < kGroupMissMs) return step;
+        if (held && nowMs - lostAt < kGroupLostHoldMs) return step;
+        held = true;
+        lostAt = nowMs;
+        lost++;
+        return GroupStep::Lost;
+    }
+};
+
 // Probe request to one AP.
 inline uint32_t buildProbeReqFrame(uint8_t *out, uint32_t cap, const uint8_t sta[6], const uint8_t bssid[6],
                                    const uint8_t *ssid, uint8_t ssidLen, bool is5Ghz, uint16_t seqNum) {

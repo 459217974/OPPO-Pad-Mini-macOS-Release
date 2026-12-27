@@ -1700,7 +1700,7 @@ static void registerSysctls() {
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
-    regChild(&gOidWifiAutoRejoin, "wifi_auto_rejoin", kRwIntRoot, sysctlWifiAutoRejoin, "I", "Join again when the AP disowns us (0/1)");
+    regChild(&gOidWifiAutoRejoin, "wifi_auto_rejoin", kRwIntRoot, sysctlWifiAutoRejoin, "I", "Join again when the AP disowns us or its group key is lost (0/1)");
     regChild(&gOidWifiLinkQuality, "wifi_link_quality", kRwIntRoot, sysctlWifiLinkQuality, "I", "Report en0's link quality to macOS (0/1)");
     regChild(&gOidBtLeReset,   "bt_le_reset",  kRwIntRoot, sysctlBtLeReset,   "I", "Reset a Bluetooth chip that refuses all legacy LE commands (0/1)");
     regChild(&gOidUsbNetLazy,  "usbnet_lazy",  kRwIntRoot, sysctlUsbNetLazy,  "I", "en1 looks for frames less often without traffic (0/1)");

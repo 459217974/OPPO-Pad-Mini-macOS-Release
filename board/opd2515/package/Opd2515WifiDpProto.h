@@ -563,6 +563,7 @@ struct RxPktTlvInfo {
     bool     msduDone;
     bool     decryptedOk;
     bool     hasErr;
+    bool     decryptErr; // decrypt_err(29) of w38
     uint8_t  phy;        // 0 = 11a, 1 = 11b, 2 = 11n, 3 = 11ac, 4 = 11ax, 6 = 11be
     uint8_t  mcs;
     uint8_t  bw;         // 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz
@@ -592,6 +593,7 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     t.decryptedOk = (w3c & 0x00001c00u) == 0u;
     // Check mpdu_len_err(27), mic_err(28), decrypt_err(29), fcs_err(31)
     t.hasErr      = (w38 & 0xb8000000u) != 0u;
+    t.decryptErr  = (w38 & 0x20000000u) != 0u;
     // RX_MSDU_END_INFO12_* in ath12k wifi7/hal_rx_desc.h. Bit k of kHalRxMsduEndWmaskBe selects the 8 bytes k-1 of
     // rx_msdu_end, so info12 follows info10 (0x28) and info11 (0x2c).
     t.phy         = static_cast<uint8_t>((w30 >> 8) & 0xfu);
@@ -599,6 +601,33 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     t.bw          = static_cast<uint8_t>((w30 >> 18) & 0x7u);
     t.nss         = static_cast<uint8_t>(__builtin_popcount((w30 >> 24) & 0x7fu));
     return t;
+}
+
+// rxdma_error_code of a WBM2SW_RELEASE entry (WbmRxErrInfo) for a frame the hardware could not decrypt: the HAL's
+// HAL_RXDMA_ERR_DECRYPT, ath12k's HAL_REO_ENTR_RING_RXDMA_ECODE_DECRYPT_ERR.
+constexpr uint8_t kRxdmaErrDecrypt = 3u;
+
+enum class Undecrypted : uint8_t { ApGroup, Other, NotRaw };
+
+// A receive buffer of `bufLen` bytes the hardware could not decrypt. Only a raw buffer (decap 0) keeps the 802.11 header that
+// says who sent it and to whom; the decision reads that header, not the descriptor's own address or multicast fields. ApGroup:
+// a protected group-addressed data frame from the distribution system whose transmitter (address 2) is `bssid`; `keyIndex` is
+// the key ID of its CCMP, GCMP or TKIP header.
+inline Undecrypted classifyUndecrypted(const uint8_t *rxBuf, uint32_t bufLen, const uint8_t bssid[6], uint8_t &keyIndex) {
+    if (bufLen < kRxPktTlvSize) return Undecrypted::Other;
+    const RxPktTlvInfo t = decodeRxPktTlvs(rxBuf);
+    if (t.decapFmt != 0u) return Undecrypted::NotRaw;
+    if (t.ethOffset + 24u > bufLen) return Undecrypted::Other;
+    const uint8_t *f = rxBuf + t.ethOffset;
+    // data, from the distribution system and not to it, protected, address 1 a group address
+    if ((f[0] & 0x0cu) != 0x08u || (f[1] & 0x03u) != 0x02u || (f[1] & 0x40u) == 0u || (f[4] & 1u) == 0u)
+        return Undecrypted::Other;
+    uint32_t header = 24u;
+    if (f[0] & 0x80u) header += (f[1] & 0x80u) ? 6u : 2u; // QoS control, and HT control when the order bit is set
+    if (t.ethOffset + header + 8u > bufLen || (f[header + 3u] & 0x20u) == 0u || memcmp(f + 10u, bssid, 6u) != 0)
+        return Undecrypted::Other;
+    keyIndex = static_cast<uint8_t>(f[header + 3u] >> 6);
+    return Undecrypted::ApGroup;
 }
 
 // How unicast frames of one interface arrived, by the descriptors alone. en0 and awdl0 have one each: the access point of en0

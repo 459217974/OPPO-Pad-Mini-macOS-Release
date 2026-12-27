@@ -2940,6 +2940,187 @@ static void testGroupKeyRetry() {
     assert(g.step(9000u) == KeyStep::None);
 }
 
+// The AP's group frames as the data path counts them, looked at by the worker every `everyMs`.
+struct GroupRig {
+    opd2515_wmi::GroupFrameWatch w;
+    uint32_t read = 0u, missed = 0u;
+    uint64_t now = 1000u;
+    bool up = true;
+    uint32_t firstMisses = 0u, losts = 0u;
+
+    opd2515_wmi::GroupStep look() {
+        const opd2515_wmi::GroupStep step = w.look(read, missed, up, now);
+        if (step == opd2515_wmi::GroupStep::FirstMiss) firstMisses++;
+        if (step == opd2515_wmi::GroupStep::Lost) losts++;
+        return step;
+    }
+    void key() { w.keyInstalled(read, missed); }
+    void decrypt(uint32_t n = 1u) { read += n; look(); }
+    // `count` frames that do not decrypt, one every `everyMs`; stops at the first Lost.
+    void miss(uint32_t count, uint32_t everyMs) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            now += everyMs;
+            missed++;
+            if (look() == opd2515_wmi::GroupStep::Lost) return;
+        }
+    }
+};
+
+static void testGroupFrameWatch() {
+    using namespace opd2515_wmi;
+    {   // a stale key: after 16 frames over 5 s, not before either
+        GroupRig r;
+        r.key();
+        r.decrypt(3u);
+        r.miss(50u, 100u); // the first at +100 ms, the 50th at +5000 ms: 4900 ms apart
+        assert(r.losts == 0u && r.firstMisses == 1u && r.w.missed == 50u);
+        r.miss(1u, 100u);
+        assert(r.losts == 1u && r.w.lost == 1u && r.w.missed == 51u && r.now - r.w.since == 5000u);
+    }
+    {   // 15 frames over 15 s end nothing, nor a minute without any frame (asleep, scanning, AWDL's channel); the 16th does
+        GroupRig r;
+        r.key();
+        r.decrypt();
+        r.miss(15u, 1000u);
+        r.now += 60000u;
+        r.look();
+        assert(r.losts == 0u);
+        r.miss(1u, 10u);
+        assert(r.losts == 1u);
+    }
+    {   // frames before the group key is installed, and under a key that decrypted nothing yet
+        GroupRig r;
+        r.miss(200u, 100u);
+        assert(r.losts == 0u && r.firstMisses == 0u);
+        r.key();
+        r.miss(200u, 100u);
+        assert(r.losts == 0u && r.firstMisses == 1u);
+    }
+    {   // a key change that reaches us late, every hour for a day: the frames missed until the new key is in end nothing
+        GroupRig r;
+        for (int hour = 0; hour < 24; ++hour) {
+            r.key();
+            r.decrypt();
+            r.miss(45u, 100u);
+            r.now += 3600000u;
+        }
+        assert(r.losts == 0u && r.firstMisses == 24u);
+        r.key();
+        r.decrypt();
+        r.miss(60u, 100u);
+        assert(r.losts == 1u);
+    }
+    {   // one frame decrypted between the missed ones, in the same look too, starts the count again; per-VLAN group keys
+        GroupRig r;
+        r.key();
+        r.decrypt();
+        r.miss(15u, 1000u);
+        r.decrypt();
+        r.miss(15u, 1000u);
+        r.read++;
+        r.missed++;
+        r.look();
+        assert(r.losts == 0u && r.w.others == 31u);
+        // by now this AP plainly sends frames we never could decrypt: they end nothing, nor after a change of the key
+        r.miss(500u, 100u);
+        r.key();
+        r.decrypt();
+        r.miss(500u, 100u);
+        assert(r.losts == 0u && r.w.others >= kGroupMissFrames);
+        // the next association watches again
+        r.w.leave();
+        r.key();
+        r.decrypt();
+        r.miss(60u, 100u);
+        assert(r.losts == 1u);
+    }
+    {   // one end holds the next one off for ten minutes, over the rejoin
+        GroupRig r;
+        r.key();
+        r.decrypt();
+        r.miss(60u, 100u);
+        assert(r.losts == 1u);
+        const uint64_t lostAt = r.now;
+        r.w.leave();
+        r.key();
+        r.decrypt();
+        r.miss(590u, 1000u);
+        assert(r.losts == 1u && r.now - lostAt < kGroupLostHoldMs);
+        r.miss(20u, 1000u);
+        assert(r.losts == 2u && r.now - lostAt == kGroupLostHoldMs);
+    }
+    {   // frames while the association is not up (still joining, or being ended) count neither then nor later
+        GroupRig r;
+        r.key();
+        r.decrypt();
+        r.up = false;
+        r.miss(100u, 100u);
+        r.up = true;
+        r.look();
+        assert(r.w.missed == 0u && r.firstMisses == 0u);
+        r.miss(15u, 1000u);
+        assert(r.losts == 0u);
+        r.miss(1u, 1000u);
+        assert(r.losts == 1u);
+    }
+}
+
+// A receive buffer as the hardware leaves it: the 120-byte rx_pkt_tlvs, the L3 pad, the frame. The frames follow IEEE
+// 802.11-2020: frame control 9.2.4.1 (byte 0 type/subtype, byte 1 To DS bit 0, From DS bit 1, Protected Frame bit 6, +HTC/Order
+// bit 7), the CCMP header 12.5.3.2 (its fourth byte: Key ID in bits 6-7, Ext IV bit 5).
+static void testClassifyUndecrypted() {
+    static const uint8_t kBssid[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    static const uint8_t kMcast[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb };
+    static const uint8_t kUs[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    std::vector<uint8_t> buf(2048u);
+    const auto make = [&](uint8_t fc0, uint8_t fc1, const uint8_t *a1, const uint8_t *a2, uint8_t keyByte,
+                          uint32_t decap = 0u, uint32_t pad = 0u) {
+        std::fill(buf.begin(), buf.end(), 0u);
+        const uint32_t w10 = pad << 26, w2c = decap << 8, w38 = 0x20000000u;
+        std::memcpy(&buf[0x10], &w10, 4u);
+        std::memcpy(&buf[0x2c], &w2c, 4u);
+        std::memcpy(&buf[0x38], &w38, 4u);
+        uint8_t *f = &buf[0x78u + pad];
+        f[0] = fc0;
+        f[1] = fc1;
+        std::memcpy(f + 4, a1, 6u);
+        std::memcpy(f + 10, a2, 6u);
+        std::memcpy(f + 16, kBssid, 6u);
+        const uint32_t header = 24u + ((fc0 & 0x80u) ? ((fc1 & 0x80u) ? 6u : 2u) : 0u);
+        f[header + 3u] = keyByte;
+    };
+    uint8_t key = 0xffu;
+    make(0x88u, 0x42u, kMcast, kBssid, 0xa0u); // QoS data from the AP, protected, key ID 2
+    assert(decodeRxPktTlvs(buf.data()).decryptErr);
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::ApGroup && key == 2u);
+    make(0x08u, 0x42u, kMcast, kBssid, 0x60u); // data without QoS, key ID 1
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::ApGroup && key == 1u);
+    make(0x88u, 0xc2u, kMcast, kBssid, 0xe0u); // QoS data with an HT control field, key ID 3
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::ApGroup && key == 3u);
+    make(0x88u, 0x42u, kMcast, kBssid, 0x20u, 0u, 2u); // two bytes of L3 pad before the frame, key ID 0
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::ApGroup && key == 0u);
+
+    make(0x88u, 0x42u, kUs, kBssid, 0xa0u); // unicast: the pairwise key's business
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::Other);
+    static const uint8_t kOtherAp[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x56 };
+    make(0x88u, 0x42u, kMcast, kOtherAp, 0xa0u); // another network's
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::Other);
+    make(0x88u, 0x40u, kMcast, kBssid, 0xa0u); // neither to nor from the distribution system, as AWDL's
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::Other);
+    make(0x88u, 0x02u, kMcast, kBssid, 0xa0u); // not protected
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::Other);
+    make(0x88u, 0x42u, kMcast, kBssid, 0x80u); // no Ext IV: not a CCMP, GCMP or TKIP header
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::Other);
+    make(0x80u, 0x42u, kMcast, kBssid, 0xa0u); // a beacon
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::Other);
+    make(0x88u, 0x42u, kMcast, kBssid, 0xa0u);
+    assert(classifyUndecrypted(buf.data(), 0x78u + 26u + 7u, kBssid, key) == Undecrypted::Other); // short of the CCMP header
+    assert(classifyUndecrypted(buf.data(), 0x78u + 26u + 8u, kBssid, key) == Undecrypted::ApGroup);
+    assert(classifyUndecrypted(buf.data(), 100u, kBssid, key) == Undecrypted::Other);
+    make(0x88u, 0x42u, kMcast, kBssid, 0xa0u, 2u); // Ethernet: no 802.11 header left to tell
+    assert(classifyUndecrypted(buf.data(), uint32_t(buf.size()), kBssid, key) == Undecrypted::NotRaw);
+}
+
 // The steps are the IFNET_LQM_THRESH_* values of XNU's bsd/net/if_private.h; 10 there means "drop the TCP connections"
 static void testLinkQuality() {
     using namespace opd2515_a80211;
@@ -3003,6 +3184,8 @@ int main() {
     testChipSleepPath();
     testLinkQuality();
     testGroupKeyRetry();
+    testGroupFrameWatch();
+    testClassifyUndecrypted();
     testPmfSetSaQueryCmd();
     testQuietWatch();
     testStaTraffic();
