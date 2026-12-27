@@ -159,6 +159,14 @@ class UniXnuBootPickerTests(unittest.TestCase):
         is_self = _function(config + "\n", "UniXNUEntryIsSelf")
         self.assertIn("Entry->Volume == Config->SelfDevice", is_self)
         self.assertIn("pkm_same_path", is_self)
+        # The picker matches its own path on any volume; only the UniXNU build needs the volume.
+        self.assertRegex(is_self, r"PcdGetBool \(PcdUniXNUPickerMode\) \|\|\s*\(\(Config->SelfDevice != NULL\) && "
+                                  r"\(Entry->Volume == Config->SelfDevice\)\)")
+        # Its own path comes from the file path nodes alone, read without assuming alignment.
+        set_self = _function(config + "\n", "SetSelf")
+        self.assertIn("DevicePathSubType (Node) == MEDIA_FILEPATH_DP", set_self)
+        self.assertIn("CopyMem (&Char,", set_self)
+        self.assertNotIn("ConvertDevicePathToText", set_self)
         boot = _added(self.patch, f"{LIB}/Boot.c")
         self.assertRegex(boot, r"if \(UniXNUEntryIsSelf \(Config, Entry\)\) \{(.|\n)*?return EFI_ALREADY_STARTED;")
         # Only the "not found" error is relaxed when the default named the picker itself.

@@ -28,8 +28,13 @@ entry, so nothing in efisp, abl or the boot slots changes.
     `[boot] timeout`, except that a `[boot] timeout` of 0 becomes 5 s in the
     picker: 0 tells the first UniXNU to boot its default at once, and the
     picker only runs because it is that default or because someone chose it.
-- **Itself.** An entry whose path is the running image on its own volume is left
-  out of the picker and refused at boot. When the toml default names the
+- **Itself.** An efi entry whose path is the running image's file path is left
+  out of the picker and refused at boot. The picker compares the path alone
+  (case and `/` or `\` do not matter), on any volume, and takes its own path
+  from the file path nodes of its loaded image, so a firmware that leaves the
+  whole device path there changes nothing. The UniXNU build also requires its
+  own volume. The picker logs `picker: running from <path>; [boot] default
+  is (not) the picker`. When the toml default names the
   picker, the picker counts down to `default=` (an entry without `confirm`)
   or, without it, to the first xnu entry that is not the fallback.
 - **Boot Guard** runs in full in both instances. The first UniXNU writes the
@@ -189,9 +194,25 @@ The other `[boot]` keys and entries stay as they are.
 - **Boot Menu** returns to the text menu without a countdown; it waits for a
   key (the volume keys count as an input device). Choosing "Startup Disk"
   there starts the picker again, with its countdown.
-- **Boot Guard.** After a trip the first UniXNU boots the fallback directly,
-  without the picker. Before a trip, the picker arms the cell when it boots
-  xnu, as with the picker as an ordinary entry.
+- **Boot Guard.** Before a trip, the picker arms the cell when it boots xnu,
+  as with the picker as an ordinary entry. After a trip the first UniXNU
+  boots the fallback directly on every start, with neither the picker nor the
+  text menu, until the cell is cleared: macOS confirming a stable boot keeps
+  "tripped". A trip needs `max_failures` (2) unconfirmed starts of next in a
+  row, and a forced power-off (holding the power key) before macOS confirms
+  counts as one, so two of them in a row while testing trip it. To get the
+  picker back:
+  - next is fine (the trip came from forced power-offs): as root in macOS,
+    `sysctl kern.opd2515.boot_guard_confirm=2`. The toml is not touched; the
+    next start shows the picker and counts down to next, which again gets
+    `max_failures` tries;
+  - next is broken: `opd-updater rollback` with an updater that keeps the
+    picker default (it writes `default=macos-stable` into the picker's args
+    and clears the cell). An older updater's rollback replaces
+    `[boot] default` instead, and the picker stays away until the toml is
+    edited back.
+  Android stays reachable through the BDS menu (Vol+ at power-on), which then
+  makes Normal Boot the BDS default.
 - **A missing or failing picker stops the boot.** If
   `Picker/UniXNUPicker.efi` is missing or does not load, the first UniXNU
   shows its menu without a countdown and waits for a key; nothing boots
@@ -214,6 +235,30 @@ The other `[boot]` keys and entries stay as they are.
   that starts now the same way (`start_entry`); its `--os-change first-boot`
   refuses a picker default, and `--os-change finish` sets
   `[boot] default = "macos-stable"`, which replaces the picker.
+- **Before installing it.** Every tool that writes this toml must know the
+  picker default, or it mixes `default=`, `timeout=` and `rotate=` into the
+  next kernel's boot-args and drops the arguments added by hand: the updater
+  on the tablet (`OPDUnixnuToml.startEntry`) and, on the Mac,
+  `scripts/prepare_esp_upgrade.py` (`start_entry`) with
+  `scripts/deploy_esp_kernel.sh`, which calls it. Use a checkout that has
+  them, and install such an updater on the tablet first; until then, do not
+  stage, roll back, promote or run those scripts against the tablet.
+- **Install order:** `Picker/UniXNUPicker.efi` first, then `unixnu.toml`, and
+  reboot only after both compare equal to the Mac copies (the step 3 script
+  copies in this order and stops at the first failure). A picker without
+  `timeout=` support takes `timeout = 0` from the toml and boots its
+  `default=` entry at once, so neither the picker nor Boot Menu shows. Only `UniXNUPicker.efi` goes to p17; `persist/efisp/UniXNU.efi`
+  stays the release build.
+- **First start with someone present.** Two things QEMU cannot show:
+  - the countdown is 3 s. With 5 s and a "Startup Disk" tile in the picker,
+    the picker did not recognise its own entry: it then counts down to
+    `[boot] default`, the picker, and starts it again, so nothing boots
+    unattended. Choose a disk by hand and put `default = "macos-next"`,
+    `timeout = 3` back;
+  - the picker writes Boot Guard: after the picker started stable by hand,
+    `opd-updater status` shows slot stable; after it started next by its
+    countdown, slot next. Otherwise starts through the picker are not
+    counted and a broken next is not caught.
 - **Rollback to the text menu as the default:** set `timeout = 3` and
   `default = "macos-next"` again (or `"macos-stable"`); the picker entry may
   keep its args, which are then ignored.

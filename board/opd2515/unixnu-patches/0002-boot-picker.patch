@@ -43,7 +43,7 @@ For every build:
  .../Application/UniXNU/UniXNUPicker.inf       |   32 +
  package/UniXNUPkg/Library/UniXNULib/Boot.c    |    5 +
  .../UniXNUPkg/Library/UniXNULib/BootRamDisk.c |   21 +
- package/UniXNUPkg/Library/UniXNULib/Config.c  |  190 +-
+ package/UniXNUPkg/Library/UniXNULib/Config.c  |  259 ++-
  .../UniXNUPkg/Library/UniXNULib/Internal.h    |   37 +
  package/UniXNUPkg/Library/UniXNULib/Main.c    |   27 +-
  package/UniXNUPkg/Library/UniXNULib/Menu.c    |    8 +
@@ -56,7 +56,7 @@ For every build:
  package/UniXNUPkg/UniXNUPkg.dec               |    5 +
  package/UniXNUPkg/UniXNUPkg.dsc               |    4 +
  package/build.sh                              |    2 +-
- 16 files changed, 4772 insertions(+), 11 deletions(-)
+ 16 files changed, 4841 insertions(+), 11 deletions(-)
  create mode 100644 package/UniXNUPkg/Application/UniXNU/UniXNUPicker.inf
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
@@ -151,7 +151,7 @@ index cb9a3ee..a9244c9 100644
    End    = 0;
    Source = "firmware FDT";
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
-index e9e35e2..5218672 100644
+index e9e35e2..4d56dc0 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -12,6 +12,8 @@
@@ -163,7 +163,7 @@ index e9e35e2..5218672 100644
  //
  // UniXNU targets AArch64 UEFI only.
  //
-@@ -1099,6 +1101,41 @@ LoadKits (
+@@ -1099,6 +1101,105 @@ LoadKits (
    FreePool (Dir);
  }
  
@@ -172,8 +172,11 @@ index e9e35e2..5218672 100644
 +// ---------------------------------------------------------------------------
 +
 +//
-+// Remember the running image's volume and file path; ConvertDevicePathToText
-+// gives the path of a file path device path, nodes joined with "/".
++// Remember the running image's volume and file path. The path is built from
++// the file path nodes of the loaded image's FilePath alone, joined with "\\",
++// so it is the same whether a firmware leaves only the file part there (as
++// the UEFI specification says) or the whole device path. Node contents are
++// read with CopyMem: a node after a device node of odd length is unaligned.
 +//
 +STATIC
 +VOID
@@ -182,30 +185,91 @@ index e9e35e2..5218672 100644
 +  IN  EFI_LOADED_IMAGE_PROTOCOL  *Self
 +  )
 +{
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  CHAR16                    *Path;
++  CHAR16                    Char;
++  UINTN                     Chars;
++  UINTN                     Length;
++  UINTN                     Offset;
++  UINTN                     NodeChars;
++
 +  if ((Self == NULL) || (Self->FilePath == NULL)) {
 +    return;
 +  }
 +
 +  Config->SelfDevice = Self->DeviceHandle;
-+  Config->SelfPath   = ConvertDevicePathToText (Self->FilePath, FALSE, FALSE);
++
++  Chars = 0;
++  for (Node = Self->FilePath; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++    if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) && (DevicePathSubType (Node) == MEDIA_FILEPATH_DP) &&
++        (DevicePathNodeLength (Node) > SIZE_OF_FILEPATH_DEVICE_PATH))
++    {
++      Chars += (DevicePathNodeLength (Node) - SIZE_OF_FILEPATH_DEVICE_PATH) / sizeof (CHAR16) + 1;
++    }
++  }
++
++  if (Chars == 0) {
++    return;
++  }
++
++  Path = AllocateZeroPool ((Chars + 1) * sizeof (CHAR16));
++  if (Path == NULL) {
++    return;
++  }
++
++  Length = 0;
++  for (Node = Self->FilePath; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++    if ((DevicePathType (Node) != MEDIA_DEVICE_PATH) || (DevicePathSubType (Node) != MEDIA_FILEPATH_DP) ||
++        (DevicePathNodeLength (Node) <= SIZE_OF_FILEPATH_DEVICE_PATH))
++    {
++      continue;
++    }
++
++    if ((Length > 0) && (Length < Chars)) {
++      Path[Length++] = L'\\';
++    }
++
++    NodeChars = (DevicePathNodeLength (Node) - SIZE_OF_FILEPATH_DEVICE_PATH) / sizeof (CHAR16);
++    for (Offset = 0; (Offset < NodeChars) && (Length < Chars); Offset++) {
++      CopyMem (&Char, (UINT8 *)Node + SIZE_OF_FILEPATH_DEVICE_PATH + Offset * sizeof (CHAR16), sizeof (Char));
++      if (Char == L'\0') {
++        break;
++      }
++
++      Path[Length++] = Char;
++    }
++  }
++
++  Config->SelfPath = Path;
 +}
 +
++//
++// The picker build treats any efi or linux entry with its own file path as
++// itself, on whatever volume: starting a picker from the picker would only
++// show the same picker again, and when [boot] default names the picker this
++// is what keeps the countdown from starting a picker after a picker. The
++// UniXNU build also requires the volume it was started from.
++//
 +BOOLEAN
 +UniXNUEntryIsSelf (
 +  IN CONST UNIXNU_CONFIG  *Config,
 +  IN CONST UNIXNU_ENTRY   *Entry
 +  )
 +{
-+  return (BOOLEAN)(((Entry->Type == UniXNUEntryEfi) || (Entry->Type == UniXNUEntryLinux)) &&
-+                   (Config->SelfDevice != NULL) && (Config->SelfPath != NULL) &&
-+                   (Entry->Volume == Config->SelfDevice) &&
-+                   pkm_same_path ((CONST pk_u16 *)Entry->Path, (CONST pk_u16 *)Config->SelfPath));
++  if (((Entry->Type != UniXNUEntryEfi) && (Entry->Type != UniXNUEntryLinux)) || (Config->SelfPath == NULL) ||
++      !pkm_same_path ((CONST pk_u16 *)Entry->Path, (CONST pk_u16 *)Config->SelfPath))
++  {
++    return FALSE;
++  }
++
++  return (BOOLEAN)(PcdGetBool (PcdUniXNUPickerMode) ||
++                   ((Config->SelfDevice != NULL) && (Entry->Volume == Config->SelfDevice)));
 +}
 +
  // ---------------------------------------------------------------------------
  // Entries
  // ---------------------------------------------------------------------------
-@@ -1497,7 +1534,28 @@ ApplyRoot (
+@@ -1497,7 +1598,28 @@ ApplyRoot (
      AddEntry (Config, Item);
    }
  
@@ -234,7 +298,7 @@ index e9e35e2..5218672 100644
    Config->DefaultIndex = 0;
    if ((Default != NULL) && (Default->Type == TomlString)) {
      for (Index = 0; Index < Config->EntryCount; Index++) {
-@@ -1507,7 +1565,7 @@ ApplyRoot (
+@@ -1507,7 +1629,7 @@ ApplyRoot (
        }
      }
  
@@ -243,7 +307,7 @@ index e9e35e2..5218672 100644
        ConfigError (Config, "default entry '%a' not found", Default->String);
      }
    } else if ((Default != NULL) && (Default->Type == TomlInteger) && ((UINTN)Default->Integer < Config->EntryCount)) {
-@@ -1590,6 +1648,126 @@ TryVolume (
+@@ -1590,6 +1712,131 @@ TryVolume (
    return TRUE;
  }
  
@@ -299,6 +363,11 @@ index e9e35e2..5218672 100644
 +  }
 +
 +  Config->PickerRotate = Rotate;
++  UniXNULog (
++    "picker: running from %s; [boot] default %a the picker",
++    (Config->SelfPath != NULL) ? Config->SelfPath : L"(unknown path)",
++    Config->DefaultIsSelf ? "is" : "is not"
++    );
 +  if ((Timeout != PICKER_NO_TIMEOUT) && !Config->DefaultIsSelf) {
 +    UniXNULog ("picker: timeout=%d ignored: [boot] default is not the picker", (INT32)Timeout);
 +    Timeout = PICKER_NO_TIMEOUT;
@@ -370,7 +439,7 @@ index e9e35e2..5218672 100644
  VOID
  UniXNUConfigLoad (
    IN  EFI_HANDLE  ImageHandle,
-@@ -1608,6 +1786,11 @@ UniXNUConfigLoad (
+@@ -1608,6 +1855,11 @@ UniXNUConfigLoad (
  
    ZeroMem (Config, sizeof (*Config));
    Loaded = FALSE;
@@ -382,7 +451,7 @@ index e9e35e2..5218672 100644
  
    //
    // An active in-memory fastboot boot ramdisk ALWAYS wins over persistent disk
-@@ -1647,6 +1830,7 @@ UniXNUConfigLoad (
+@@ -1647,6 +1899,7 @@ UniXNUConfigLoad (
      CopyMem (Saved, Config->Error, sizeof (Saved));
      ZeroMem (Config, sizeof (*Config));
      CopyMem (Config->Error, Saved, sizeof (Saved));
@@ -390,7 +459,7 @@ index e9e35e2..5218672 100644
  
      Status = TomlParse (mBuiltinConfig, sizeof (mBuiltinConfig) - 1, &Root, Error, sizeof (Error));
      ASSERT_EFI_ERROR (Status);
-@@ -1705,4 +1889,8 @@ UniXNUConfigLoad (
+@@ -1705,4 +1958,8 @@ UniXNUConfigLoad (
        }
      }
    }
