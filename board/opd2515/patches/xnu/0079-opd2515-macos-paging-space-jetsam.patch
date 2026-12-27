@@ -32,19 +32,24 @@ MEMORYSTATUS_KILL_LARGEST_COMPRESSED kills the process holding the most compress
 Paging space not seen out for a grace period counts as running out anew, since the memorystatus thread sleeps
 through the throttle and nothing wakes it when the compressor recovers.
 
+Apple's macOS kernel has no page-shortage kill; the page shortage of the jetsam configuration kills in band order.
 With swap full, the compressor keeps in RAM what it cannot push out, and with data that compresses badly the
 available pages fall below the critical mark while the compressor is still well below its in-core limit: two
 processes growing together, each with about 9 GB, filled the 5 GiB of swap with the compressor at 87% of its
 limit, and the page shortage killed some 300 processes in band order, loginwindow and WindowServer among them.
-A page shortage with swap short now kills the process with the largest footprint outside the same bands at once
-(MEMORYSTATUS_KILL_LARGEST_FOOTPRINT). Band order is left for a page shortage with no such process, and for one
-with swap to spare.
+With swap to spare the pager may not keep up either (memory the compressor cannot take, swap-out slower than the
+allocations). A page shortage now kills the process with the largest footprint outside the same bands
+(MEMORYSTATUS_KILL_LARGEST_FOOTPRINT): at once with swap short, and after a throttle period of shortage with swap
+to spare, which leaves the pager time to catch up. Band order is left for a page shortage with no such process.
 
-A killed process frees its memory over a few seconds while it exits, and each fall of the compressed pages starts
-the wait for the next paging-space kill again. Neither kill is taken while a process killed before still holds at
-least half of what the victim holds (memstat_check_largest_victim()); one whose footprint has not changed for a
-throttle period is stuck and not waited for. With a process exiting the memorystatus thread takes no action and
-sleeps, and the page shortage wakes it again.
+A process killed by jetsam leaves the memorystatus lists before the kill returns (exit_with_reason() runs
+proc_prepareexit() on the jetsam thread) and gives its memory back after that: in the incident above, the
+available pages took 2.8 s to come back after the no-paging-space action killed a 9 GB process. After each kill for paging space or a page shortage,
+no-paging-space kills included (memstat_note_paging_space_kill()), the memorystatus thread takes no paging-space
+or page-shortage action and sleeps while that memory comes back (memstat_victim_freeing()): while the compressed
+pages less the available pages keep falling, by a MiB within a second, for at most a throttle period. A victim that
+is done or stuck ends the wait a second after the last fall. The next paging-space kill waits three throttle
+periods from that kill.
 
 With compressor or swap short, pageout starvation is answered by the paging-space action and its flag cleared
 (Apple's macOS kernel has no starvation kill; the memorystatus thread clears the flag only after a kill with
@@ -104,7 +109,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	uint64_t now = mach_absolute_time();
  	os_atomic_store(&last_no_space_action_ts, now, relaxed);
  
-@@ -4921,11 +4923,151 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+@@ -4921,12 +4923,124 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  		return false;
  	}
  	return true;
@@ -119,22 +124,16 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +/*
 + * The victims of memstat_kill_largest_process(), for paging space (memstat_pick_paging_space_action): the process
-+ * holding the most compressed memory, or the largest footprint for a page shortage with swap short. Never
-+ * loginwindow (JETSAM_PRIORITY_HOME), WindowServer (JETSAM_PRIORITY_EXECUTIVE) or a process above
-+ * JETSAM_PRIORITY_IMPORTANT, the band of a process started from a shell.
-+ *
-+ * A killed process frees its memory over a few seconds while it exits. While a killed process still holds at
-+ * least half of what the victim holds, it is waited for and nobody is killed (MEMSTAT_LARGEST_VICTIM_EXITING);
-+ * one whose footprint has not changed for a throttle period (no_paging_space_action_throttle_delay_ns) is stuck
-+ * and not waited for. Called with proc_list_lock held, which also guards the footprint it last saw.
++ * holding the most compressed memory, or the largest footprint for a page shortage. Never loginwindow
++ * (JETSAM_PRIORITY_HOME), WindowServer (JETSAM_PRIORITY_EXECUTIVE) or a process above JETSAM_PRIORITY_IMPORTANT,
++ * the band of a process started from a shell. Called with proc_list_lock held.
 + */
-+static memstat_largest_victim_t
++static bool
 +memstat_find_largest_victim_locked(bool by_footprint, proc_t *victim_out, uint64_t *size_out)
 +{
-+	static uint64_t exiting_seen_footprint, exiting_seen_ts;
 +	proc_t p, victim = PROC_NULL;
 +	unsigned int i = 0;
-+	uint64_t size, victim_size = 0, exiting_size = 0, exiting_footprint = 0, now, elapsed_ns;
++	uint64_t size, victim_size = 0;
 +	int32_t priority;
 +
 +	for (p = memorystatus_get_first_proc_locked(&i, TRUE); p != PROC_NULL;
@@ -142,20 +141,11 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +		priority = p->p_memstat_effectivepriority;
 +		if (priority > JETSAM_PRIORITY_IMPORTANT ||
 +		    (priority >= JETSAM_PRIORITY_HOME && priority <= JETSAM_PRIORITY_EXECUTIVE) ||
-+		    (p->p_memstat_state & P_MEMSTAT_INTERNAL) || proc_task(p) == TASK_NULL) {
++		    (p->p_memstat_state & (P_MEMSTAT_INTERNAL | P_MEMSTAT_TERMINATED | P_MEMSTAT_ERROR |
++		    P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED)) || proc_task(p) == TASK_NULL) {
 +			continue;
 +		}
 +		size = by_footprint ? get_task_phys_footprint(proc_task(p)) : get_task_compressed(proc_task(p));
-+		if (p->p_memstat_state & P_MEMSTAT_TERMINATED) {
-+			if (size > exiting_size) {
-+				exiting_size = size;
-+				exiting_footprint = get_task_phys_footprint(proc_task(p));
-+			}
-+			continue;
-+		}
-+		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED)) {
-+			continue;
-+		}
 +		if (size > victim_size) {
 +			victim = p;
 +			victim_size = size;
@@ -163,33 +153,15 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	}
 +	*victim_out = victim;
 +	*size_out = victim_size;
-+	if (victim == PROC_NULL) {
-+		return MEMSTAT_LARGEST_VICTIM_NONE;
-+	}
-+	if (exiting_size * 2 < victim_size) {
-+		exiting_seen_footprint = 0;
-+		return MEMSTAT_LARGEST_VICTIM_FOUND;
-+	}
-+	now = mach_absolute_time();
-+	if (exiting_footprint != exiting_seen_footprint) {
-+		exiting_seen_footprint = exiting_footprint;
-+		exiting_seen_ts = now;
-+		return MEMSTAT_LARGEST_VICTIM_EXITING;
-+	}
-+	elapsed_ns = 0;
-+	if (now > exiting_seen_ts) {
-+		absolutetime_to_nanoseconds(now - exiting_seen_ts, &elapsed_ns);
-+	}
-+	return elapsed_ns > no_paging_space_action_throttle_delay_ns ?
-+	       MEMSTAT_LARGEST_VICTIM_FOUND : MEMSTAT_LARGEST_VICTIM_EXITING;
-+}
-+
-+memstat_largest_victim_t
-+memstat_check_largest_victim(bool by_footprint)
++	return victim != PROC_NULL;
+ }
+ 
++bool
++memstat_has_largest_victim(bool by_footprint)
 +{
-+	memstat_largest_victim_t found;
 +	proc_t victim;
 +	uint64_t size;
++	bool found;
 +
 +	proc_list_lock();
 +	found = memstat_find_largest_victim_locked(by_footprint, &victim, &size);
@@ -198,8 +170,10 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +}
 +
 +/*
-+ * Kills the victim memstat_find_largest_victim_locked() finds. Kills nothing while a process killed before is
-+ * still exiting with half of what the victim holds, or when there is no victim.
++ * Kills the victim memstat_find_largest_victim_locked() finds. The kill takes the victim off the memorystatus
++ * lists before its memory comes back, so the wait for that memory is recorded apart from them
++ * (memstat_note_paging_space_kill). A victim that cannot be referenced is exiting on its own: it is waited for the
++ * same way, and skipped until the errors are cleared at the end of this jetsam run.
 + */
 +static bool
 +memstat_kill_largest_process(jetsam_state_t state, memorystatus_kill_cause_t cause, bool by_footprint)
@@ -208,21 +182,21 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	uint64_t victim_size, footprint = 0;
 +	bool killed = false, freed;
 +	int32_t priority;
-+	memstat_largest_victim_t found;
 +
 +	proc_list_lock();
-+	found = memstat_find_largest_victim_locked(by_footprint, &victim, &victim_size);
-+	if (found != MEMSTAT_LARGEST_VICTIM_FOUND || proc_ref(victim, true) != victim) {
-+		if (found == MEMSTAT_LARGEST_VICTIM_FOUND) {
-+			/* Exiting on its own: skipped until the errors are cleared at the end of this jetsam run. */
-+			victim->p_memstat_state |= P_MEMSTAT_ERROR;
-+			state->errors++;
-+		}
++	if (!memstat_find_largest_victim_locked(by_footprint, &victim, &victim_size)) {
 +		proc_list_unlock();
-+		memorystatus_log("memorystatus: no process to kill for %s (%s)\n",
-+		    by_footprint ? "page shortage" : "paging space",
-+		    found == MEMSTAT_LARGEST_VICTIM_EXITING ? "a killed process is still exiting" :
-+		    found == MEMSTAT_LARGEST_VICTIM_NONE ? "none outside the session" : "the largest is exiting");
++		memorystatus_log("memorystatus: no process outside the session to kill for %s\n",
++		    by_footprint ? "page shortage" : "paging space");
++		return false;
++	}
++	if (proc_ref(victim, true) != victim) {
++		victim->p_memstat_state |= P_MEMSTAT_ERROR;
++		state->errors++;
++		proc_list_unlock();
++		memstat_note_paging_space_kill();
++		memorystatus_log("memorystatus: the largest process for %s is exiting, %llu MB\n",
++		    by_footprint ? "page shortage" : "paging space", victim_size >> 20);
 +		return false;
 +	}
 +	victim->p_memstat_state |= P_MEMSTAT_TERMINATED;
@@ -233,7 +207,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	proc_list_unlock();
 +
 +	memorystatus_log("memorystatus: %s, killing %s process %s [%d] %llu MB\n",
-+	    by_footprint ? "page shortage with swap short" : "paging space out",
++	    by_footprint ? "page shortage" : "paging space out",
 +	    by_footprint ? "largest" : "largest compressed",
 +	    proc_best_name(victim), proc_getpid(victim), victim_size >> 20);
 +	os_reason_t jetsam_reason = create_jetsam_reason(cause);
@@ -247,18 +221,22 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +			state->errors++;
 +		}
 +		proc_list_unlock();
-+	} else if (memorystatus_should_post_snapshot(priority, cause)) {
-+		state->post_snapshot = true;
++	} else {
++		memstat_note_paging_space_kill();
++		if (memorystatus_should_post_snapshot(priority, cause)) {
++			state->post_snapshot = true;
++		}
 +	}
 +	proc_rele(victim);
 +	state->memory_reclaimed = footprint;
 +	return killed;
- }
++}
 +#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
- 
++
  static bool
  memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memorystatus_kill_cause_t kill_cause)
-@@ -4977,6 +5119,14 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
+ {
+@@ -4977,6 +5091,14 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
  		memstat_purge_caches(state);
  		killed = true;
  		break;
@@ -273,7 +251,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	case MEMORYSTATUS_KILL_NONE:
  		panic("memorystatus_do_action: Impossible! memorystatus_do_action called with action = NONE\n");
  	}
-@@ -5412,7 +5562,18 @@ memstat_kill_process_sync(pid_t victim_pid, uint32_t cause, os_reason_t jetsam_r
+@@ -5412,7 +5534,18 @@ memstat_kill_process_sync(pid_t victim_pid, uint32_t cause, os_reason_t jetsam_r
  
  	if (victim_pid == -1) {
  		uint32_t max_priority;
@@ -293,7 +271,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  		max_priority = JETSAM_PRIORITY_MAX;
  #else /* !CONFIG_JETSAM */
  		if (kill_on_no_paging_space ||
-@@ -9726,7 +9887,18 @@ memstat_get_idle_proccnt(void)
+@@ -9726,7 +9859,18 @@ memstat_get_idle_proccnt(void)
  	for (proc_t p = memorystatus_get_first_proc_locked(&bucket, FALSE);
  	    p != PROC_NULL;
  	    p = memorystatus_get_next_proc_locked(&bucket, p, FALSE)) {
@@ -325,22 +303,21 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
      MEMORYSTATUS_KILL_NONE,     // Do nothing
      );
  
-@@ -560,6 +562,20 @@ uint32_t memstat_get_proccnt_upto_priority(uint32_t max_bucket_index);
+@@ -560,6 +562,19 @@ uint32_t memstat_get_proccnt_upto_priority(uint32_t max_bucket_index);
   */
  uint32_t memstat_get_idle_proccnt(void);
  
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +/*
-+ * What MEMORYSTATUS_KILL_LARGEST_COMPRESSED (by_footprint false) or MEMORYSTATUS_KILL_LARGEST_FOOTPRINT (true)
-+ * would find, outside loginwindow, WindowServer and the bands above JETSAM_PRIORITY_IMPORTANT: nobody, a process
-+ * killed before that is still exiting with at least half of what the victim holds, or a victim.
++ * Whether MEMORYSTATUS_KILL_LARGEST_COMPRESSED (by_footprint false) or MEMORYSTATUS_KILL_LARGEST_FOOTPRINT (true)
++ * finds a victim outside loginwindow, WindowServer and the bands above JETSAM_PRIORITY_IMPORTANT.
 + */
-+OS_CLOSED_ENUM(memstat_largest_victim, uint32_t,
-+    MEMSTAT_LARGEST_VICTIM_NONE,
-+    MEMSTAT_LARGEST_VICTIM_EXITING,
-+    MEMSTAT_LARGEST_VICTIM_FOUND,
-+    );
-+memstat_largest_victim_t memstat_check_largest_victim(bool by_footprint);
++bool memstat_has_largest_victim(bool by_footprint);
++/*
++ * Records a kill for paging space or a page shortage: no other process is killed for them while the victim's
++ * memory comes back (kern_memorystatus_policy.c).
++ */
++void memstat_note_paging_space_kill(void);
 +#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
 +
  /*
@@ -349,7 +326,7 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
 diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
 --- a/bsd/kern/kern_memorystatus_policy.c
 +++ b/bsd/kern/kern_memorystatus_policy.c
-@@ -328,6 +328,178 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
+@@ -328,6 +328,240 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
  #endif /* CONFIG_JETSAM */
  }
  
@@ -368,18 +345,26 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 + * while the compressor is near that limit (vm_compressor_low_on_space) or pushing pages out to swap
 + * (memstat_compressor_swapping_out). The no-paging-space action comes first. MEMORYSTATUS_KILL_LARGEST_COMPRESSED,
 + * which kills the process holding the most compressed memory outside the session's critical bands, comes once
-+ * paging space has stayed out for MEMSTAT_PAGING_SPACE_GRACE_PERIODS throttle periods since it ran out, since that
-+ * kill or a page-shortage kill was last taken and since the compressed pages, swapped ones included, last fell by
-+ * a 64th (MEMSTAT_PAGING_SPACE_PROGRESS_SHIFT): a process that was killed frees its compressed pages over a few
-+ * seconds while it exits. Paging space not seen out for a grace period counts as running out anew, because the
-+ * memorystatus thread sleeps through the throttle and nothing wakes it when the compressor recovers.
++ * paging space has stayed out for MEMSTAT_PAGING_SPACE_GRACE_PERIODS throttle periods since it ran out, since the
++ * last kill for paging space or a page shortage and since the compressed pages, swapped ones included, last fell
++ * by a 64th (MEMSTAT_PAGING_SPACE_PROGRESS_SHIFT). Paging space not seen out for a grace period counts as running
++ * out anew, because the memorystatus thread sleeps through the throttle and nothing wakes it when the compressor
++ * recovers.
 + *
-+ * With swap short, the compressor keeps in RAM what it cannot push out, and available pages can fall below the
-+ * critical mark before it reaches its in-core limit (data that compresses badly). That page shortage kills the
-+ * process with the largest footprint outside the session's critical bands at once
-+ * (MEMORYSTATUS_KILL_LARGEST_FOOTPRINT), and nobody while a process killed before is still exiting with half of
-+ * what the next one holds (memstat_check_largest_victim). Band order is left for a page shortage with no such
-+ * process, and for one with swap to spare.
++ * Apple's macOS kernel has no page-shortage kill; here the page shortage of the jetsam configuration kills in band
++ * order. With swap short, the compressor keeps in RAM what it cannot push out, and available pages can fall below
++ * the critical mark before it reaches its in-core limit (data that compresses badly); with swap to spare, the
++ * pager may not keep up (memory the compressor cannot take, swap-out slower than the allocations). A page shortage
++ * kills the process with the largest footprint outside the session's critical bands
++ * (MEMORYSTATUS_KILL_LARGEST_FOOTPRINT): at once with swap short, and after a throttle period of shortage with swap
++ * to spare, which leaves the pager time to catch up. Band order is left for a page shortage with no such process.
++ *
++ * A killed process leaves the memorystatus lists as it is killed (proc_prepareexit) and gives its memory back
++ * after that, over a few seconds for gigabytes in the compressor and swap (vm_object_reap_async). After each kill
++ * for paging space or a page shortage, no-paging-space kills included (memstat_note_paging_space_kill), the
++ * memorystatus thread takes no paging-space or page-shortage action while that memory comes back
++ * (memstat_victim_freeing): while the held pages (memstat_victim_held_pages) keep falling, for at most a throttle
++ * period. The wait ends a MEMSTAT_VICTIM_STALL_NS after they last fell, whether the victim is done or stuck.
 + *
 + * With compressor or swap short, pageout starvation (memorystatus_kill_on_vps_starvation) is answered by the
 + * paging-space action too: the pageout thread finds few anonymous pages it can move, and Apple's macOS kernel
@@ -389,10 +374,28 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 + */
 +#define MEMSTAT_PAGING_SPACE_GRACE_PERIODS      3
 +#define MEMSTAT_PAGING_SPACE_PROGRESS_SHIFT     6       /* a fall of 1/64 of the compressed pages */
++#define MEMSTAT_VICTIM_STALL_NS                 NSEC_PER_SEC
++#define MEMSTAT_VICTIM_PROGRESS_PAGES           ((int64_t)atop_64(1024 * 1024))
 +extern uint32_t c_segment_pages_compressed;
 +static _Atomic uint64_t memstat_paging_space_seen_ts;      /* last pick with paging space out */
 +static _Atomic uint64_t memstat_paging_space_progress_ts;  /* start of the wait, last kill or last fall */
 +static _Atomic uint32_t memstat_paging_space_compressed;   /* compressed pages at that point, or the peak since */
++static _Atomic uint64_t memstat_page_shortage_seen_ts;     /* last pick with a page shortage */
++static _Atomic uint64_t memstat_page_shortage_start_ts;    /* start of that page shortage */
++static _Atomic uint64_t memstat_victim_kill_ts;            /* last kill for paging space or a page shortage, or 0 */
++static _Atomic uint64_t memstat_victim_progress_ts;        /* that kill, or the last fall of the held pages */
++static _Atomic int64_t memstat_victim_held;                /* held pages at that kill, then the lowest since */
++
++static uint64_t
++memstat_elapsed_ns(uint64_t now, uint64_t then)
++{
++	uint64_t elapsed_ns = 0;
++
++	if (now > then) {
++		absolutetime_to_nanoseconds(now - then, &elapsed_ns);
++	}
++	return elapsed_ns;
++}
 +
 +/* The compressor pushes pages out to swap from vm_swap_high_pct of its in-core limit. */
 +static bool
@@ -405,18 +408,63 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +#endif /* defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
 +}
 +
++/*
++ * The compressed pages, swapped ones included, less the available pages: falls as a killed process gives back
++ * its resident pages and its compressed pages, in RAM or in swap.
++ */
++static int64_t
++memstat_victim_held_pages(void)
++{
++	return (int64_t)os_atomic_load(&c_segment_pages_compressed, relaxed) -
++	       (int64_t)os_atomic_load(&memorystatus_available_pages, relaxed);
++}
++
++void
++memstat_note_paging_space_kill(void)
++{
++	uint64_t now = mach_absolute_time();
++
++	os_atomic_store(&memstat_victim_held, memstat_victim_held_pages(), relaxed);
++	os_atomic_store(&memstat_victim_progress_ts, now, relaxed);
++	os_atomic_store(&memstat_paging_space_progress_ts, now, relaxed);
++	os_atomic_store(&memstat_victim_kill_ts, now, release);
++}
++
++/*
++ * A process killed for paging space or a page shortage is still giving its memory back: within a throttle period
++ * of the kill, with the held pages falling by MEMSTAT_VICTIM_PROGRESS_PAGES within the last MEMSTAT_VICTIM_STALL_NS.
++ */
++static bool
++memstat_victim_freeing(uint64_t now)
++{
++	uint64_t kill_ts = os_atomic_load(&memstat_victim_kill_ts, acquire);
++	int64_t held = memstat_victim_held_pages();
++
++	if (kill_ts == 0) {
++		return false;
++	}
++	if (memstat_elapsed_ns(now, kill_ts) <= no_paging_space_action_throttle_delay_ns) {
++		if (held + MEMSTAT_VICTIM_PROGRESS_PAGES <= os_atomic_load(&memstat_victim_held, relaxed)) {
++			os_atomic_store(&memstat_victim_held, held, relaxed);
++			os_atomic_store(&memstat_victim_progress_ts, now, relaxed);
++			return true;
++		}
++		if (memstat_elapsed_ns(now, os_atomic_load(&memstat_victim_progress_ts, relaxed)) <= MEMSTAT_VICTIM_STALL_NS) {
++			return true;
++		}
++	}
++	os_atomic_cmpxchg(&memstat_victim_kill_ts, kill_ts, 0, relaxed);
++	return false;
++}
++
 +static bool
 +memstat_paging_space_grace_over(uint64_t now)
 +{
 +	uint64_t grace_ns = MEMSTAT_PAGING_SPACE_GRACE_PERIODS * no_paging_space_action_throttle_delay_ns;
 +	uint32_t compressed = os_atomic_load(&c_segment_pages_compressed, relaxed);
 +	uint64_t seen = os_atomic_xchg(&memstat_paging_space_seen_ts, now, relaxed);
-+	uint64_t elapsed_ns = UINT64_MAX;
 +
-+	if (seen != 0 && now >= seen) {
-+		absolutetime_to_nanoseconds(now - seen, &elapsed_ns);
-+	}
-+	if (elapsed_ns > grace_ns) {
++	if (seen == 0 || memstat_elapsed_ns(now, seen) > grace_ns) {
 +		os_atomic_store(&memstat_paging_space_progress_ts, now, relaxed);
 +		os_atomic_store(&memstat_paging_space_compressed, compressed, relaxed);
 +		return false;
@@ -429,35 +477,27 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +		os_atomic_store(&memstat_paging_space_progress_ts, now, relaxed);
 +		return false;
 +	}
-+	uint64_t since = os_atomic_load(&memstat_paging_space_progress_ts, relaxed);
-+	elapsed_ns = 0;
-+	if (now >= since) {
-+		absolutetime_to_nanoseconds(now - since, &elapsed_ns);
-+	}
-+	return elapsed_ns > grace_ns;
++	return memstat_elapsed_ns(now, os_atomic_load(&memstat_paging_space_progress_ts, relaxed)) > grace_ns;
 +}
 +
-+/* A page shortage with swap short; the thread that may reach every band takes it. */
++/* A page shortage; the thread that may reach every band takes it. */
 +static bool
-+memstat_pick_page_shortage_action(jetsam_state_t state, uint64_t now, memorystatus_action_t *action,
-+    uint32_t *kill_cause)
++memstat_pick_page_shortage_action(jetsam_state_t state, bool swap_short, uint64_t now,
++    memorystatus_action_t *action, uint32_t *kill_cause)
 +{
-+	memstat_largest_victim_t found = MEMSTAT_LARGEST_VICTIM_EXITING;
++	uint64_t seen = os_atomic_xchg(&memstat_page_shortage_seen_ts, now, relaxed);
 +
-+	if (!state->limit_to_low_bands) {
-+		found = memstat_check_largest_victim(true);
++	if (seen == 0 || memstat_elapsed_ns(now, seen) > no_paging_space_action_throttle_delay_ns) {
++		os_atomic_store(&memstat_page_shortage_start_ts, now, relaxed);
 +	}
-+	if (found == MEMSTAT_LARGEST_VICTIM_NONE) {
++	bool wait = state->limit_to_low_bands || memstat_victim_freeing(now) ||
++	    (!swap_short && memstat_elapsed_ns(now, os_atomic_load(&memstat_page_shortage_start_ts, relaxed)) <=
++	    no_paging_space_action_throttle_delay_ns);
++	if (!wait && !memstat_has_largest_victim(true)) {
 +		return false;
 +	}
-+	if (found == MEMSTAT_LARGEST_VICTIM_FOUND) {
-+		os_atomic_store(&memstat_paging_space_progress_ts, now, relaxed);
-+		*kill_cause = kMemorystatusKilledVMPageShortage;
-+		*action = MEMORYSTATUS_KILL_LARGEST_FOOTPRINT;
-+	} else {
-+		*kill_cause = 0;
-+		*action = MEMORYSTATUS_KILL_NONE;
-+	}
++	*kill_cause = wait ? 0 : kMemorystatusKilledVMPageShortage;
++	*action = wait ? MEMORYSTATUS_KILL_NONE : MEMORYSTATUS_KILL_LARGEST_FOOTPRINT;
 +	return true;
 +}
 +
@@ -468,11 +508,11 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +	uint64_t now = mach_absolute_time();
 +	bool swap_short = status->msh_swap_exhausted || status->msh_swap_low_on_space;
 +
++	if (status->msh_available_pages_below_critical) {
++		return memstat_pick_page_shortage_action(state, swap_short, now, action, kill_cause);
++	}
 +	if (!(status->msh_compressor_exhausted || status->msh_compressor_low_on_space || swap_short)) {
 +		return false;
-+	}
-+	if (status->msh_available_pages_below_critical) {
-+		return swap_short && memstat_pick_page_shortage_action(state, now, action, kill_cause);
 +	}
 +	/* Low swap makes Apple's macOS kernel unhealthy; the health check of the jetsam configuration ignores it. */
 +	if ((is_system_healthy && !status->msh_swap_low_on_space) ||
@@ -488,13 +528,18 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +	if (status->msh_pageout_starved) {
 +		os_atomic_store(&memorystatus_pageout_starved, false, release);
 +	}
-+	/* A kill for compressor space clears memorystatus_compressor_space_shortage (is_reason_thrashing). */
-+	*kill_cause = (status->msh_compressor_exhausted || status->msh_compressor_low_on_space) ?
-+	    kMemorystatusKilledVMCompressorSpaceShortage : kMemorystatusKilledLowSwap;
 +	bool out_of_space = status->msh_compressor_exhausted ||
 +	    (swap_short && (vm_compressor_low_on_space() || memstat_compressor_swapping_out()));
 +	bool grace_over = out_of_space && memstat_paging_space_grace_over(now);
 +
++	if (memstat_victim_freeing(now)) {
++		*kill_cause = 0;
++		*action = MEMORYSTATUS_KILL_NONE;
++		return true;
++	}
++	/* A kill for compressor space clears memorystatus_compressor_space_shortage (is_reason_thrashing). */
++	*kill_cause = (status->msh_compressor_exhausted || status->msh_compressor_low_on_space) ?
++	    kMemorystatusKilledVMCompressorSpaceShortage : kMemorystatusKilledLowSwap;
 +	if (!grace_over && !status->msh_compressor_exhausted && memstat_get_idle_proccnt() > 0) {
 +		*action = MEMORYSTATUS_KILL_IDLE;
 +		return true;
@@ -502,14 +547,8 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
 +
 +	/* One action per throttle period, taken by the thread that may reach every band. */
 +	uint64_t last_action_ts = os_atomic_load(&last_no_space_action_ts, relaxed);
-+	uint64_t delta_since_last_no_space_ns = UINT64_MAX;
-+	if (last_action_ts != 0 && now >= last_action_ts) {
-+		absolutetime_to_nanoseconds(now - last_action_ts, &delta_since_last_no_space_ns);
-+	} else if (last_action_ts != 0) {
-+		delta_since_last_no_space_ns = 0;
-+	}
 +	if (state->limit_to_low_bands ||
-+	    delta_since_last_no_space_ns <= no_paging_space_action_throttle_delay_ns ||
++	    (last_action_ts != 0 && memstat_elapsed_ns(now, last_action_ts) <= no_paging_space_action_throttle_delay_ns) ||
 +	    !os_atomic_cmpxchg(&last_no_space_action_ts, last_action_ts, now, relaxed)) {
 +		*kill_cause = 0;
 +		*action = MEMORYSTATUS_KILL_NONE;
@@ -528,7 +567,7 @@ diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_po
  /*
   * Inspects the state of various resources in the system to see if
   * the system is healthy. If the system is not healthy, picks a
-@@ -349,6 +521,12 @@ memorystatus_pick_action(jetsam_state_t state,
+@@ -349,6 +583,12 @@ memorystatus_pick_action(jetsam_state_t state,
  	bool is_system_healthy = memstat_check_system_health(&status);
  
  #if CONFIG_JETSAM
@@ -573,6 +612,17 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
  		/*
  		 * for now we'll knock out any task that has more then 50% of the pages
  		 * held by the compressor
+@@ -5153,6 +5166,10 @@ no_paging_space_action(memorystatus_kill_cause_t cause)
+ 				    proc_best_name(p), proc_getpid(p), (nps.npcs_max_size / MB_SIZE));
+ 				kill_reason = os_reason_create(OS_REASON_JETSAM, cause);
+ 				psignal_with_reason(p, SIGKILL, kill_reason);
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++				/* The memorystatus thread waits while the victim gives its memory back. */
++				memstat_note_paging_space_kill();
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 
+ 				proc_rele(p);
+ 
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
