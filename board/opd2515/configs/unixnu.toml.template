@@ -48,7 +48,7 @@ args = "@KERNEL_ARGS@"
 
 [[entry]]
 id = "reset"
-title = "Restart to Android (ABL_normal)"
+title = "Restart"
 type = "action"
 action = "reset"
 
