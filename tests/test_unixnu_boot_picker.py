@@ -93,7 +93,7 @@ class UniXnuBootPickerTests(unittest.TestCase):
             self.assertEqual(c.returncode, 0, c.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("9 groups passed", r.stdout)
+            self.assertIn("10 groups passed", r.stdout)
 
     def test_preview_frames(self) -> None:
         cc = self._cc()

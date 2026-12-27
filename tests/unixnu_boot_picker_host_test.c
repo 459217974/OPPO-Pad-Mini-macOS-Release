@@ -222,9 +222,12 @@ test_build (void)
   CHECK (m.tile_entry[0] == 1 && strcmp (s.tiles[0].name, "Macintosh HD") == 0 && s.tiles[0].icon == PK_ICON_MAC_DISK);
   CHECK (strcmp (s.tiles[0].caption, "macOS 27.3 (Next / Canary)") == 0);
   CHECK (m.tile_entry[1] == 5 && strcmp (s.tiles[1].name, "Android") == 0 && s.tiles[1].icon == PK_ICON_ANDROID_DISK);
-  CHECK (m.button_entry[0] == 2 && s.buttons[0].kind == PK_BUTTON_RESTART);
-  CHECK (m.button_entry[1] == 3 && s.buttons[1].kind == PK_BUTTON_SHUTDOWN);
-  CHECK (m.button_entry[2] == 6 && s.buttons[2].kind == PK_BUTTON_MENU);
+  // Buttons in the order the volume keys reach them after the disks: Options
+  // (the text boot menu) at the end of the row, then Shut Down and Restart.
+  CHECK (m.button_entry[0] == 6 && s.buttons[0].kind == PK_BUTTON_MENU && strcmp (s.buttons[0].label, "\xe9\x80\x89\xe9\xa1\xb9") == 0);
+  CHECK (m.button_entry[1] == 3 && s.buttons[1].kind == PK_BUTTON_SHUTDOWN && strcmp (s.buttons[1].label, "\xe5\x85\xb3\xe6\x9c\xba") == 0);
+  CHECK (m.button_entry[2] == 2 && s.buttons[2].kind == PK_BUTTON_RESTART &&
+         strcmp (s.buttons[2].label, "\xe9\x87\x8d\xe6\x96\xb0\xe5\x90\xaf\xe5\x8a\xa8") == 0);
   CHECK (m.default_tile == 0);
 
   // Boot Guard tripped: the default became macos-stable; the disk follows it.
@@ -255,6 +258,68 @@ test_build (void)
   CHECK (strcmp (s.tiles[2].name, "UEFI Shell") == 0 && s.tiles[2].icon == PK_ICON_DISK);
   CHECK (strcmp (s.tiles[3].name, "linux") == 0);
 
+  // The countdown line: whole seconds rounded up, then the text; nothing
+  // once the countdown has stopped.
+  {
+    char  st[PK_TEXT_MAX * 2];
+    char  small[2];
+
+    pkm_status_text (3000, st, sizeof (st));
+    CHECK (strcmp (st, "3 \xe7\xa7\x92\xe5\x90\x8e\xe8\x87\xaa\xe5\x8a\xa8\xe5\x90\xaf\xe5\x8a\xa8") == 0);
+    pkm_status_text (2001, st, sizeof (st));
+    CHECK (st[0] == '3' && st[1] == ' ');
+    pkm_status_text (100, st, sizeof (st));
+    CHECK (st[0] == '1' && st[1] == ' ');
+    pkm_status_text (60000, st, sizeof (st));
+    CHECK (st[0] == '6' && st[1] == '0' && st[2] == ' ');
+    pkm_status_text (-1, st, sizeof (st));
+    CHECK (st[0] == 0);
+    pkm_status_text (60000, small, sizeof (small));
+    CHECK (strcmp (small, "6") == 0);
+  }
+
+  // Notices: English notes become Chinese; a boot attempt names the disk.
+  {
+    char  nt[PK_TEXT_MAX * 2];
+    char  tiny[4];
+
+    n = installed (e, 1);
+    CHECK (pkm_build (e, n, 1, 0, &s, &m));
+    pkm_notice_text ("'Android (ABL_normal.efi)' returned: Not Found", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FAILED PKM_TEXT_QUOTE_OPEN "Android" PKM_TEXT_QUOTE_CLOSE) == 0);
+    // Any xnu entry is the Macintosh HD disk, the tile or not.
+    pkm_notice_text ("'OPPO Pad Mini (OPD2515) - macOS 27.3 (Stable)' returned: Load Error", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FAILED PKM_TEXT_QUOTE_OPEN "Macintosh HD" PKM_TEXT_QUOTE_CLOSE) == 0);
+    pkm_notice_text ("'Android (ABL_normal.efi)' cancelled", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_CANCELLED PKM_TEXT_QUOTE_OPEN "Android" PKM_TEXT_QUOTE_CLOSE) == 0);
+    // An entry that is not a disk keeps its title; so does an unknown one.
+    pkm_notice_text ("'UEFI Shell' returned: Aborted", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FAILED PKM_TEXT_QUOTE_OPEN "UEFI Shell" PKM_TEXT_QUOTE_CLOSE) == 0);
+    pkm_notice_text ("'Gone' returned: Not Found", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FAILED PKM_TEXT_QUOTE_OPEN "Gone" PKM_TEXT_QUOTE_CLOSE) == 0);
+    // A quote inside the title: the last "' returned: " ends it.
+    pkm_notice_text ("'It's' returned: Aborted", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FAILED PKM_TEXT_QUOTE_OPEN "It's" PKM_TEXT_QUOTE_CLOSE) == 0);
+    pkm_notice_text ("Boot guard: next failed 2/2 -> fallback stable", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FELL_BACK) == 0);
+    pkm_notice_text ("Boot guard: fallback active (3 fail) -> stable", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_FELL_BACK) == 0);
+    pkm_notice_text ("Boot guard: next unconfirmed (1/2), retrying", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_RETRYING) == 0);
+    pkm_notice_text ("Restart to Android requested", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, PKM_TEXT_ANDROID_ASKED) == 0);
+    // Anything else, and a quote without its ending, is copied.
+    pkm_notice_text ("driver x: y", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, "driver x: y") == 0);
+    pkm_notice_text ("'Android (ABL_norm", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, "'Android (ABL_norm") == 0);
+    pkm_notice_text ("' cancelled", e, n, &s, &m, nt, sizeof (nt));
+    CHECK (strcmp (nt, "' cancelled") == 0);
+    // Small buffers stay terminated.
+    pkm_notice_text ("'Android (ABL_normal.efi)' returned: Not Found", e, n, &s, &m, tiny, sizeof (tiny));
+    CHECK (strlen (tiny) == 3);
+  }
+
   // Nothing bootable: no picker.
   {
     pkm_entry  only[2] = {
@@ -277,46 +342,124 @@ rect_inside (const pk_rect *r, pk_i32 w, pk_i32 h)
 static void
 test_layout (void)
 {
-  static const pk_i32  sizes[][2] = { { 1680, 2520 }, { 2520, 1680 }, { 1080, 1920 }, { 1920, 1080 }, { 800, 1280 } };
+  static const pk_i32  sizes[][2] = {
+    { 1680, 2520 }, { 2520, 1680 }, { 1200, 1920 }, { 1920, 1200 }, { 1080, 1920 }, { 1920, 1080 }, { 1280, 800 }, { 800, 1280 }
+  };
   size_t               k;
   pk_u32               t;
   pk_u32               b;
   pk_layout            lay;
+  pk_i32               name_top, name_bottom, small_top, small_bottom;
 
+  InkOf (&gPkFontName, &name_top, &name_bottom);
+  InkOf (&gPkFontSmall, &small_top, &small_bottom);
   for (k = 0; k < sizeof (sizes) / sizeof (sizes[0]); k++) {
     pk_i32  w = sizes[k][0];
     pk_i32  h = sizes[k][1];
 
     for (t = 1; t <= PK_MAX_TILES; t++) {
       for (b = 0; b <= 3; b++) {
-        pk_u32  i;
+        pk_u32   slots = t + (b > 0);
+        int      fits  = pk_layout_compute (&lay, w, h, t, b);
+        pk_rect  last;
+        pk_rect  tick;
+        pk_u32   i;
 
-        CHECK (pk_layout_compute (&lay, w, h, t, b));
+        // Both tablet orientations and every landscape size with a short
+        // side of 1080 or more take any count; narrower portrait panels take
+        // up to three row items (two disks and Options). The rest fall back
+        // to the text menu, where the fixed-size text would not fit.
+        if ((Min (w, h) >= 1080) && ((w >= 1600) || (w > h) || (slots <= 3))) {
+          CHECK (fits);
+        }
+
+        if (!fits) {
+          continue;
+        }
+
         CHECK (lay.portrait == (h > w));
         for (i = 0; i < t; i++) {
           CHECK (rect_inside (&lay.tiles[i], w, h));
-          CHECK (i == 0 || lay.tiles[i].x0 >= lay.tiles[i - 1].x1);
+          CHECK (i == 0 || lay.tiles[i].x0 > lay.tiles[i - 1].x1);
           CHECK (lay.tiles[i].x1 - lay.tiles[i].x0 > lay.icon);
+          CHECK (lay.tiles[i].y0 == lay.tiles[0].y0 && lay.tiles[i].y1 == lay.tiles[0].y1);
         }
 
-        // Rows from top to bottom: notice, tiles, start button and ring, status, buttons, hint.
-        CHECK (lay.notice_base < lay.tiles[0].y0);
-        CHECK (lay.tiles[0].y1 <= lay.go_cy - lay.ring_r - lay.ring_t);
-        CHECK (lay.go_cy + lay.ring_r + lay.ring_t < lay.status_base - gPkFontStatus.ascent);
-        for (i = 0; i < b; i++) {
-          CHECK (rect_inside (&lay.buttons[i], w, h));
-          CHECK (lay.status_base + gPkFontStatus.descent <= lay.buttons[i].y0);
-          CHECK (lay.buttons[i].y1 < lay.button_label_base - gPkFontSmall.ascent);
-          CHECK (i == 0 || lay.buttons[i].x0 > lay.buttons[i - 1].x1);
-        }
+        // Text drawn at its fixed size is never cut: the longest disk name
+        // fits inside the focus outline.
+        CHECK (NameFont (Unit (&lay)) != 0);
+        CHECK (pk_text_width (NameFont (Unit (&lay)), TEXT_LONG_NAME) <= NameRoom (Unit (&lay)));
+        CHECK (NameRoom (Unit (&lay)) < lay.tiles[0].x1 - lay.tiles[0].x0 - 2 * lay.ring_t);
 
-        CHECK (lay.button_label_base + gPkFontSmall.descent < lay.hint_base - gPkFontSmall.ascent);
-        CHECK (lay.hint_base + gPkFontSmall.descent <= h);
+        // One centred row: the disks, then Options when there are buttons.
+        last = (b > 0) ? lay.buttons[PK_BUTTON_MENU] : lay.tiles[t - 1];
+        CHECK (rect_inside (&last, w, h));
+        CHECK (last.x0 >= lay.tiles[t - 1].x0);
+        CHECK (Abs (lay.tiles[0].x0 + last.x1 - w) <= 1);
+
+        // Top to bottom: status line, row, Continue button, countdown, Shut Down and Restart.
+        CHECK (lay.hint_base == lay.notice_base);
+        CHECK (lay.hint_base + gPkFontSmall.descent <= lay.content.y0);
+        CHECK (lay.content.y0 <= lay.tiles[0].y0 && lay.content.y1 == h && lay.content.x0 == 0 && lay.content.x1 == w);
+        CHECK (lay.tiles[0].y0 + lay.name_base + name_bottom < lay.tiles[0].y1);
+        CHECK (lay.tiles[0].y1 < lay.go_cy - lay.go_r);
+        CHECK (lay.go_cy + lay.go_r < lay.status_base - small_top);
+        // The Continue button holds its text.
+        CHECK (2 * lay.go_r > name_top + name_bottom);
+        CHECK (2 * lay.ring_r >= pk_text_width (&gPkFontName, TEXT_CONTINUE) + lay.go_r);
+        tick = pk_countdown_rect (&lay, 0);
+        CHECK (rect_inside (&tick, w, h) && tick.y0 >= lay.content.y0);
+        CHECK (tick.y0 > lay.go_cy + lay.go_r && tick.y1 > lay.status_base);
+        if (b > 0) {
+          const pk_rect  *sd = &lay.buttons[PK_BUTTON_SHUTDOWN];
+          const pk_rect  *rs = &lay.buttons[PK_BUTTON_RESTART];
+
+          CHECK (rect_inside (sd, w, h) && rect_inside (rs, w, h));
+          CHECK (sd->x1 < rs->x0 && sd->y0 == rs->y0 && Abs (sd->x0 + rs->x1 - w) <= 1);
+          CHECK (tick.y1 <= sd->y0);
+          CHECK (sd->y1 < lay.button_label_base - name_top);
+          CHECK (lay.button_label_base + name_bottom < h);
+        }
       }
     }
   }
 
-  // Text sizes are fixed: a short landscape canvas falls back to the text menu.
+  // With the installed entries, wherever the layout fits, the disk names and
+  // the Shut Down and Restart labels are drawn in full.
+  {
+    pkm_entry  e[12];
+    pk_u32     n = installed (e, 1);
+    pk_scene   s;
+    pkm_map    m;
+
+    memset (&s, 0, sizeof (s));
+    CHECK (pkm_build (e, n, 1, 0, &s, &m));
+    for (k = 0; k < sizeof (sizes) / sizeof (sizes[0]); k++) {
+      PLACE   p;
+      pk_u32  i;
+
+      if (!pk_layout_compute (&lay, sizes[k][0], sizes[k][1], s.tile_count, s.button_count)) {
+        continue;
+      }
+
+      Arrange (&lay, &s, &p);
+      CHECK (p.low_count == 2);
+      for (i = 0; i < s.tile_count; i++) {
+        CHECK (pk_text_width (NameFont (p.u), s.tiles[i].name) <= NameRoom (p.u));
+      }
+
+      CHECK (pk_text_width (NameFont (p.u), s.buttons[0].label) <= NameRoom (p.u));
+      for (i = 0; i < 2; i++) {
+        CHECK (pk_text_width (&gPkFontName, s.buttons[p.low_button[i]].label) <= LowRoom (&lay, &s, &p, (pk_i32)i));
+      }
+    }
+  }
+
+  // Too small or too narrow for the row: the text menu.
+  CHECK (!pk_layout_compute (&lay, 640, 480, 2, 3));
+  CHECK (!pk_layout_compute (&lay, 800, 1280, PK_MAX_TILES, 3));
+  // Panels where the text would not fit the outline or the row.
+  CHECK (!pk_layout_compute (&lay, 800, 1280, 2, 3));
   CHECK (!pk_layout_compute (&lay, 1280, 800, 2, 3));
   CHECK (!pk_layout_compute (&lay, 639, 900, 2, 3));
   CHECK (!pk_layout_compute (&lay, 1680, 2520, 0, 3));
@@ -343,6 +486,69 @@ test_fit_text (void)
   // Small buffers stay terminated.
   pk_fit_text (&gPkFontName, "Macintosh HD", 100000, out, 5);
   CHECK (strlen (out) == 4);
+
+  // UTF-8 is cut between characters, never inside one.
+  {
+    const char  *restart = PKM_TEXT_RESTART;
+    pk_i32      two      = pk_text_width (&gPkFontName, "\xe9\x87\x8d\xe6\x96\xb0");
+
+    CHECK (pk_text_width (&gPkFontName, restart) == 4 * gPkFontName.size);
+    pk_fit_text (&gPkFontName, restart, two + pk_text_width (&gPkFontName, "..."), out, sizeof (out));
+    CHECK (strcmp (out, "\xe9\x87\x8d\xe6\x96\xb0...") == 0);
+    pk_fit_text (&gPkFontName, restart, 100000, out, 8);
+    CHECK (strcmp (out, "\xe9\x87\x8d\xe6\x96\xb0") == 0);
+    // A sequence cut short draws as '?' per byte and is not read past its end.
+    CHECK (pk_text_width (&gPkFontName, "\xe9\x87") == 2 * pk_text_width (&gPkFontName, "?"));
+  }
+
+  // Every character the picker shows is in the font it is drawn with.
+  {
+    static const char  *names[] = {
+      "Macintosh HD", "Android", PKM_TEXT_OPTIONS, PKM_TEXT_SHUT_DOWN, PKM_TEXT_RESTART, TEXT_CONTINUE
+    };
+    static const char  *small[] = {
+      PKM_TEXT_HINT, PKM_TEXT_NO_INPUT, PKM_TEXT_CONFIG_ERROR, PKM_TEXT_FAILED PKM_TEXT_QUOTE_OPEN "Android" PKM_TEXT_QUOTE_CLOSE,
+      PKM_TEXT_CANCELLED, PKM_TEXT_FELL_BACK, PKM_TEXT_RETRYING, PKM_TEXT_ANDROID_ASKED
+    };
+    char               st[PK_TEXT_MAX * 2];
+    size_t             i;
+    pk_i32             ms;
+
+    for (i = 0; i < sizeof (names) / sizeof (names[0]); i++) {
+      const char  *p = names[i];
+
+      while (*p != 0) {
+        CHECK (FindGlyph (&gPkFontName, NextChar (&p)) != 0);
+      }
+    }
+
+    // The row's names, drawn in the small font where the row is narrow.
+    for (i = 0; i < 3; i++) {
+      const char  *p = names[i];
+
+      while (*p != 0) {
+        CHECK (FindGlyph (&gPkFontSmall, NextChar (&p)) != 0);
+      }
+    }
+
+    for (i = 0; i < sizeof (small) / sizeof (small[0]); i++) {
+      const char  *p = small[i];
+
+      CHECK (strlen (small[i]) < sizeof (((pk_scene *)0)->hint));
+      while (*p != 0) {
+        CHECK (FindGlyph (&gPkFontSmall, NextChar (&p)) != 0);
+      }
+    }
+
+    for (ms = 0; ms <= 60000; ms += 1000) {
+      const char  *p = st;
+
+      pkm_status_text (ms, st, sizeof (st));
+      while (*p != 0) {
+        CHECK (FindGlyph (&gPkFontSmall, NextChar (&p)) != 0);
+      }
+    }
+  }
   groups++;
 }
 
@@ -447,21 +653,26 @@ test_draw (void)
     s.focus        = 0;
     s.total_ms     = 3000;
     s.remaining_ms = 3000;
-    snprintf (s.status, sizeof (s.status), "Starting Macintosh HD in 3 s");
+    pkm_status_text (3000, s.status, sizeof (s.status));
+    snprintf (s.hint, sizeof (s.hint), "%s", PKM_TEXT_HINT);
     a              = render (w, h, &s, &lay);
 
-    // The focused tile carries the highlight: brighter than the same box of the other tile.
+    // The background is black; the focused tile has the grey outline along its
+    // edge, the other none.
     {
-      pk_rect  t0 = { lay.tiles[0].x0 + 4, lay.tiles[0].y1 - 12, lay.tiles[0].x1 - 4, lay.tiles[0].y1 - 4 };
-      pk_rect  t1 = { lay.tiles[1].x0 + 4, lay.tiles[1].y1 - 12, lay.tiles[1].x1 - 4, lay.tiles[1].y1 - 4 };
+      pk_rect  corner = { 0, h - 4, 4, h };
+      pk_rect  t0     = { lay.tiles[0].x0 + 40, lay.tiles[0].y1 - 4, lay.tiles[0].x1 - 40, lay.tiles[0].y1 };
+      pk_rect  t1     = { lay.tiles[1].x0 + 40, lay.tiles[1].y1 - 4, lay.tiles[1].x1 - 40, lay.tiles[1].y1 };
 
-      CHECK (luma (a, w, &t0) > luma (a, w, &t1) + 20);
+      CHECK (luma (a, w, &corner) == 0);
+      CHECK (luma (a, w, &t0) > 60);
+      CHECK (luma (a, w, &t1) == 0);
     }
 
     // A countdown tick changes pixels only inside pk_countdown_rect, which is
     // all the picker copies to the screen on a tick.
     s.remaining_ms = 1100;
-    snprintf (s.status, sizeof (s.status), "Starting Macintosh HD in 2 s");
+    pkm_status_text (1100, s.status, sizeof (s.status));
     b              = render (w, h, &s, &lay);
     tick           = pk_countdown_rect (&lay, &s);
     for (y = 0; y < h; y++) {
@@ -482,16 +693,318 @@ test_draw (void)
     CHECK (diff_inside > 100);
     free (b);
 
-    // Moving the focus changes nothing above the content rectangle.
-    s.focus        = 3;
-    s.remaining_ms = -1;
-    b              = render (w, h, &s, &lay);
-    for (y = 0; y < lay.content.y0; y++) {
-      CHECK (memcmp (&a[y * w], &b[y * w], (size_t)w * sizeof (pk_u32)) == 0);
+    // Moving the focus changes nothing above the content rectangle. The
+    // Continue button goes with the focus to Options and away from the row
+    // for Shut Down; the countdown goes when it stops.
+    {
+      pk_i32   g0 = (lay.tiles[0].x0 + lay.tiles[0].x1) / 2;
+      pk_i32   gm = (lay.buttons[PK_BUTTON_MENU].x0 + lay.buttons[PK_BUTTON_MENU].x1) / 2;
+      pk_rect  go0 = { g0 - lay.ring_r / 2, lay.go_cy - lay.go_r / 2, g0 + lay.ring_r / 2, lay.go_cy + lay.go_r / 2 };
+      pk_rect  gom = { gm - lay.ring_r / 2, lay.go_cy - lay.go_r / 2, gm + lay.ring_r / 2, lay.go_cy + lay.go_r / 2 };
+      pk_rect  sd  = lay.buttons[PK_BUTTON_SHUTDOWN];
+      pk_rect  ring = { sd.x0 - 4, sd.y0 - (sd.y1 - sd.y0), sd.x1 + 4, sd.y0 - 4 };
+      pk_u32   f;
+
+      CHECK (luma (a, w, &go0) > 200 && luma (a, w, &gom) == 0);
+      for (f = 1; f < s.tile_count + s.button_count; f++) {
+        s.focus        = f;
+        s.remaining_ms = -1;
+        pkm_status_text (-1, s.status, sizeof (s.status));
+        b              = render (w, h, &s, &lay);
+        for (y = 0; y < lay.content.y0; y++) {
+          CHECK (memcmp (&a[y * w], &b[y * w], (size_t)w * sizeof (pk_u32)) == 0);
+        }
+
+        CHECK (luma (b, w, &tick) == 0);
+        if (f == s.tile_count) {
+          CHECK (luma (b, w, &go0) == 0 && luma (b, w, &gom) > 200);
+        }
+
+        if (f == s.tile_count + 1) {
+          CHECK (luma (b, w, &go0) == 0 && luma (b, w, &gom) == 0);
+          CHECK (luma (b, w, &ring) > 0 && luma (a, w, &ring) == 0);
+        }
+
+        free (b);
+      }
     }
 
     free (a);
-    free (b);
+  }
+
+  groups++;
+}
+
+// A face mark file as PickerDraw.h describes it, written here from that
+// description: header, FNV-1a 32 of the mask, mask bytes from fill.
+static pk_u32
+make_mark (pk_u8 *out, pk_u32 w, pk_u32 h, int fill)
+{
+  pk_u32  hash = 2166136261u;
+  pk_u32  i;
+
+  memcpy (out, "PKMK", 4);
+  out[4]  = 1;
+  out[5]  = 1;
+  out[6]  = (pk_u8)w;
+  out[7]  = (pk_u8)(w >> 8);
+  out[8]  = (pk_u8)h;
+  out[9]  = (pk_u8)(h >> 8);
+  out[10] = 0;
+  out[11] = 0;
+  for (i = 0; i < w * h; i++) {
+    pk_u32  x = i % w;
+    pk_u32  y = i / w;
+
+    // fill 0: a disc; 1: every byte 255; 2: noise.
+    if (fill == 0) {
+      pk_i32  dx = (pk_i32)(2 * x + 1) - (pk_i32)w;
+      pk_i32  dy = (pk_i32)(2 * y + 1) - (pk_i32)h;
+
+      out[16 + i] = (pk_u8)((dx * dx + dy * dy < (pk_i32)(w * w) * 3 / 4) ? 255 : 0);
+    } else if (fill == 1) {
+      out[16 + i] = 255;
+    } else {
+      out[16 + i] = (pk_u8)rand ();
+    }
+
+    hash ^= out[16 + i];
+    hash *= 16777619u;
+  }
+
+  out[12] = (pk_u8)hash;
+  out[13] = (pk_u8)(hash >> 8);
+  out[14] = (pk_u8)(hash >> 16);
+  out[15] = (pk_u8)(hash >> 24);
+  return 16 + w * h;
+}
+
+// Pixels that differ between two frames, and the box round them.
+static size_t
+frame_diff (const pk_u32 *a, const pk_u32 *b, pk_i32 w, pk_i32 h, pk_rect *box)
+{
+  size_t  n = 0;
+  pk_i32  x;
+  pk_i32  y;
+
+  box->x0 = w;
+  box->y0 = h;
+  box->x1 = 0;
+  box->y1 = 0;
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      if (a[y * w + x] != b[y * w + x]) {
+        n++;
+        box->x0 = (x < box->x0) ? x : box->x0;
+        box->y0 = (y < box->y0) ? y : box->y0;
+        box->x1 = (x + 1 > box->x1) ? x + 1 : box->x1;
+        box->y1 = (y + 1 > box->y1) ? y + 1 : box->y1;
+      }
+    }
+  }
+
+  return n;
+}
+
+static void
+test_mark (void)
+{
+  static pk_u8  file[PK_MARK_MAX_FILE + 64];
+  pk_u8         *copy;
+  pk_mark       m;
+  pk_u32        size;
+  pk_u32        i;
+  int           k;
+
+  // A good file: the mask is the bytes after the header.
+  size = make_mark (file, 40, 48, 0);
+  CHECK (size == 16 + 40 * 48);
+  CHECK (pk_mark_parse (file, size, &m) == 1);
+  CHECK (m.w == 40 && m.h == 48 && m.alpha == file + 16);
+  CHECK (m.alpha[24 * 40 + 20] == 255 && m.alpha[0] == 0);
+  CHECK (pk_mark_parse (file, size, NULL) == 0);
+  size = make_mark (file, PK_MARK_MIN_DIM, PK_MARK_MAX_DIM, 2);
+  CHECK (pk_mark_parse (file, size, &m) == 1);
+  size = make_mark (file, PK_MARK_MAX_DIM, PK_MARK_MAX_DIM, 2);   // The largest file.
+  CHECK (size == PK_MARK_MAX_FILE && pk_mark_parse (file, size, &m) == 1);
+
+  // Truncated: every shorter length fails, and the copy sits at the end of
+  // its own allocation so that ASan catches any read past it.
+  size = make_mark (file, 40, 48, 0);
+  for (i = 0; i < size; i++) {
+    copy = malloc (i + 1);
+    CHECK (copy != NULL);
+    memcpy (copy, file, i);
+    m.w = 1;
+    CHECK (pk_mark_parse (copy, i, &m) == 0);
+    CHECK (m.alpha == NULL && m.w == 0 && m.h == 0);
+    free (copy);
+  }
+
+  CHECK (pk_mark_parse (NULL, size, &m) == 0);
+  CHECK (pk_mark_parse (file, size + 1, &m) == 0);   // A spare byte after the mask.
+
+  // Oversized: longer than PK_MARK_MAX_FILE, or dimensions out of range.
+  size = make_mark (file, PK_MARK_MAX_DIM, PK_MARK_MAX_DIM, 1);
+  file[size] = 0;
+  CHECK (pk_mark_parse (file, size + 1, &m) == 0);
+  size = make_mark (file, 257, 16, 1);
+  CHECK (pk_mark_parse (file, size, &m) == 0);
+  size = make_mark (file, 16, 300, 1);
+  CHECK (pk_mark_parse (file, size, &m) == 0);
+  size = make_mark (file, PK_MARK_MIN_DIM - 1, 16, 1);
+  CHECK (pk_mark_parse (file, size, &m) == 0);
+  CHECK (pk_mark_parse (file, 0xFFFFFFFFu, &m) == 0);
+
+  // Bad magic, version, kind, reserved field or checksum.
+  for (k = 0; k < 9; k++) {
+    static const int  at[9] = { 0, 1, 2, 3, 4, 5, 10, 11, 12 };
+
+    size = make_mark (file, 40, 48, 0);
+    file[at[k]] ^= 0x20;
+    CHECK (pk_mark_parse (file, size, &m) == 0);
+  }
+
+  size = make_mark (file, 40, 48, 0);
+  file[16 + 100] ^= 1;
+  CHECK (pk_mark_parse (file, size, &m) == 0);
+
+  // Random bytes and random damage to a good file never pass with a size
+  // that does not match the header, and never read outside the buffer.
+  srand (7);
+  for (i = 0; i < 3000; i++) {
+    pk_u32  len = (pk_u32)rand () % 4000;
+    pk_u32  j;
+
+    copy = malloc (len + 1);
+    CHECK (copy != NULL);
+    if (i % 2) {
+      make_mark (file, 8 + (pk_u32)rand () % 40, 8 + (pk_u32)rand () % 40, 2);
+      memcpy (copy, file, len);
+      if (len > 0) {
+        copy[(pk_u32)rand () % len] ^= (pk_u8)(1 + rand () % 255);
+      }
+    } else {
+      for (j = 0; j < len; j++) {
+        copy[j] = (pk_u8)rand ();
+      }
+
+      if (len >= 4) {
+        memcpy (copy, "PKMK", 4);
+      }
+    }
+
+    if (pk_mark_parse (copy, len, &m)) {
+      CHECK (len == 16u + (pk_u32)m.w * m.h && m.alpha == copy + 16);
+    }
+
+    free (copy);
+  }
+
+  // Drawing. Without a mark (absent file, or a zeroed scene) the Macintosh HD
+  // disk is drawn exactly as the plain third disk; with one, only pixels
+  // inside the Macintosh HD disk change. The Android disk differs from the
+  // plain one when the robot is built in.
+  {
+    static const pk_i32  sizes[][2] = { { 2520, 1680 }, { 1680, 2520 } };
+    size_t               z;
+
+    for (z = 0; z < 2; z++) {
+      pk_i32     w = sizes[z][0];
+      pk_i32     h = sizes[z][1];
+      pkm_entry  e[12];
+      pk_u32     n = installed (e, 1);
+      pk_scene   s;
+      pkm_map    map;
+      pk_layout  lay;
+      pk_u32     *plain;
+      pk_u32     *marked;
+      pk_rect    box;
+      pk_rect    disk[3];
+      pk_i32     dw;
+      pk_i32     dh;
+      pk_i32     x;
+      pk_i32     y;
+      pk_u32     t;
+      size_t     changed;
+
+      e[n++] = (pkm_entry){ PKM_EFI, 0, 0, "shell", u16 ("\\EFI\\Tools\\Shell.efi"), u16 ("UEFI Shell") };
+      memset (&s, 0, sizeof (s));
+      CHECK (pkm_build (e, n, 1, 0, &s, &map));
+      CHECK (s.tile_count == 3 && s.tiles[0].icon == PK_ICON_MAC_DISK && s.tiles[1].icon == PK_ICON_ANDROID_DISK &&
+             s.tiles[2].icon == PK_ICON_DISK);
+      CHECK (pk_layout_compute (&lay, w, h, s.tile_count, s.button_count));
+      s.focus        = 3;                        // Options: no outline over the disks.
+      s.remaining_ms = -1;
+      CHECK (s.mac_mark == NULL);
+      plain = render (w, h, &s, &lay);
+
+      dw = Px (Unit (&lay), G_DISK_W);
+      dh = Px (Unit (&lay), G_DISK_H);
+      for (t = 0; t < 3; t++) {
+        pk_i32  cx = (lay.tiles[t].x0 + lay.tiles[t].x1) / 2;
+        pk_i32  cy = lay.tiles[t].y0 + lay.icon_y + Px (Unit (&lay), G_DISK_H / 2);
+
+        disk[t] = Rect (cx - dw / 2, cy - dh / 2, cx - dw / 2 + dw, cy - dh / 2 + dh);
+      }
+
+      {
+        size_t  same_mac = 0;
+        size_t  same_android = 0;
+
+        for (y = 0; y < dh; y++) {
+          for (x = 0; x < dw; x++) {
+            pk_u32  p = plain[(disk[2].y0 + y) * w + disk[2].x0 + x];
+
+            same_mac     += (plain[(disk[0].y0 + y) * w + disk[0].x0 + x] == p);
+            same_android += (plain[(disk[1].y0 + y) * w + disk[1].x0 + x] == p);
+          }
+        }
+
+        CHECK (same_mac == (size_t)dw * dh);
+        CHECK ((PK_ANDROID_MARK == PK_ANDROID_NONE) == (same_android == (size_t)dw * dh));
+      }
+
+      // Rejected files leave the face plain: the picker then passes no mark.
+      size = make_mark (file, 40, 48, 0);
+      file[0] = 'X';
+      CHECK (pk_mark_parse (file, size, &m) == 0);
+
+      // A good mark: a disc. Also a full square and the largest noise mask,
+      // which must stay inside the disk as well.
+      for (k = 0; k < 3; k++) {
+        size = (k == 0) ? make_mark (file, 40, 48, 0) : (k == 1) ? make_mark (file, 64, 64, 1) : make_mark (file, 255, 256, 2);
+        CHECK (pk_mark_parse (file, size, &m) == 1);
+        s.mac_mark = &m;
+        marked     = render (w, h, &s, &lay);
+        changed    = frame_diff (plain, marked, w, h, &box);
+        CHECK (changed > 200);
+        CHECK (box.x0 >= disk[0].x0 && box.x1 <= disk[0].x1 && box.y0 >= disk[0].y0 && box.y1 <= disk[0].y1);
+        free (marked);
+      }
+
+      // A mark that did not come from pk_mark_parse and is out of range is
+      // not drawn.
+      {
+        pk_mark  bad = { NULL, 40, 48 };
+
+        s.mac_mark = &bad;
+        marked     = render (w, h, &s, &lay);
+        CHECK (frame_diff (plain, marked, w, h, &box) == 0);
+        free (marked);
+        bad.alpha  = file + 16;
+        bad.w      = PK_MARK_MAX_DIM + 1;
+        marked     = render (w, h, &s, &lay);
+        CHECK (frame_diff (plain, marked, w, h, &box) == 0);
+        free (marked);
+        bad.w      = 0;
+        marked     = render (w, h, &s, &lay);
+        CHECK (frame_diff (plain, marked, w, h, &box) == 0);
+        free (marked);
+      }
+
+      free (plain);
+    }
   }
 
   groups++;
@@ -509,6 +1022,7 @@ main (void)
   test_fit_text ();
   test_rotate ();
   test_draw ();
+  test_mark ();
   printf ("%d groups passed\n", groups);
   return 0;
 }

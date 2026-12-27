@@ -288,7 +288,20 @@ combined kernel binary.
 
 ---
 
-## 6. Additional Build-Time Upstream Dependencies (Not Redistributed Here)
+## 6. Creative Commons Attribution 3.0 Artwork
+
+- **Android robot** (Google)
+  - The Android robot is reproduced or modified from work created and shared by
+    Google and used according to terms described in the Creative Commons 3.0
+    Attribution License.
+  - Used in: the Android disk of the UniXNU boot picker, drawn from its shapes
+    by `PickerDraw.c` in `board/opd2515/unixnu-patches/0002-boot-picker.patch`,
+    and the `UniXNUPicker.efi` built from it.
+  - License: `https://creativecommons.org/licenses/by/3.0/`.
+
+---
+
+## 7. Additional Build-Time Upstream Dependencies (Not Redistributed Here)
 
 The following external projects are fetched locally only when a user builds from
 source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:

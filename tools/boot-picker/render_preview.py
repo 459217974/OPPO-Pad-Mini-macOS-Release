@@ -6,11 +6,14 @@ Takes PickerDraw.c, PickerDraw.h, PickerFont.h and PickerModel.h out of
 board/opd2515/unixnu-patches/0002-boot-picker.patch, builds
 tools/boot-picker/render_preview.c against them and writes one PNG per frame
 (portrait 1680x2520 and landscape 2520x1680: countdown, each selection, a
-notice) into the output directory. PNG conversion needs Pillow; without it the
-PPM files are left as they are.
+notice) into the output directory. With a face mark file (made by
+make_private_mark.py) its mask is engraved into Macintosh HD as on a device
+that holds it. PNG conversion needs Pillow; without it the PPM files are left
+as they are.
 
 Usage:
-  python3 tools/boot-picker/render_preview.py [out dir]   (default: out/boot-picker-preview)
+  python3 tools/boot-picker/render_preview.py [out dir [face mark file]]
+  (default out dir: out/boot-picker-preview)
 """
 from __future__ import annotations
 
@@ -49,7 +52,8 @@ def main() -> int:
         exe = tmp_dir / "render_preview"
         subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(inc),
                         str(RENDERER), "-o", str(exe)], check=True, timeout=300)
-        subprocess.run([str(exe), str(out)], check=True, timeout=300)
+        mark = [str(Path(sys.argv[2]).resolve())] if len(sys.argv) > 2 else []
+        subprocess.run([str(exe), str(out), *mark], check=True, timeout=300)
     try:
         from PIL import Image
     except ImportError:

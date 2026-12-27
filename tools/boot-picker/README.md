@@ -1,12 +1,22 @@
 # UniXNU boot picker
 
 `UniXNUPicker.efi` shows the entries of `unixnu.toml` as startup disks, in the
-manner of the Mac startup manager: "Macintosh HD" for the default xnu entry,
-"Android" for the `ABL_normal.efi` entry, other efi entries as plain disks,
-and Restart, Shut Down and Boot Menu as buttons. A ring around the start button
-counts down to the default. Volume keys move the highlight, the power key
-starts it, the first key stops the countdown. Boot Menu opens the text boot
-menu inside the picker; its last entry, "Startup Disk", comes back.
+manner of the startup options screen of an Apple silicon Mac, worded in
+simplified Chinese as macOS words it: on black, one row with "Macintosh HD"
+for the default xnu entry, "Android" for the `ABL_normal.efi` entry, other efi
+entries as further disks, and the Boot Menu as the "选项" (Options) gear;
+"关机" (Shut Down) and "重新启动" (Restart) near the bottom. The focused item has
+a thin grey outline and, in the row, a grey "继续" (Continue) button under it.
+A small grey line under that button counts down to the default ("3 秒后自动启动").
+Volume keys move the focus (disks, 选项, 关机, 重新启动), the power key starts
+it, the first key stops the countdown. The key hint sits small and grey at the
+top right; a notice (a disk that did not start, a Boot Guard fallback) sits
+opposite it in Chinese, with the English note in the log. 选项 opens the
+text boot menu inside the picker; its last entry, "Startup Disk", comes back.
+
+The disks are silver solid-state blocks. Android carries the Android robot,
+drawn in `PickerDraw.c` and pressed into the metal. Macintosh HD has a plain
+face unless the device holds a private face mark file (see "Disk face marks").
 
 It is UniXNU built with `PcdUniXNUPickerMode`
 (`board/opd2515/unixnu-patches/0002-boot-picker.patch`). The UniXNU menu that
@@ -51,9 +61,10 @@ entry, so nothing in efisp, abl or the boot slots changes.
   Boot Guard as the first one does.
 - **Memory.** The frame buffers (a full screen each, two or three of them) are
   freed before the picker returns, so none of them is left allocated when the
-  chosen entry starts or when Boot Menu goes back to the first UniXNU.
+  chosen entry starts or when the picker exits.
 - **Fallback.** No graphics console, or a screen too small for the fixed-size
-  text (landscape under about 1080 pixels high): the text menu runs instead.
+  text (a short side under about 840 pixels, or a portrait screen under about
+  1640 wide with more than two disks): the text menu runs instead.
 - **The screen.** The picker turns the screen black as soon as it starts, so
   firmware text or the first UniXNU's frame does not stay up while it reads
   the toml, and again right before an entry starts. While an xnu entry starts,
@@ -80,6 +91,7 @@ OPD_OS_BUILD=26C91 bash scripts/setup_build.sh          # applies unixnu-patches
 #   build the picker for the tablet with -b RELEASE (package/build.sh), which
 #   leaves out DEBUG() output on StdErr: .../Build/Out/AARCH64-RELEASE/
 python3 tools/boot-picker/render_preview.py             # PNG frames in out/boot-picker-preview
+#   ... render_preview.py <out dir> <face mark file>    # the same with a private face mark
 python3 tests/test_unixnu_boot_picker.py
 ```
 
@@ -90,6 +102,52 @@ python3 tests/test_unixnu_boot_picker.py
 python3 tools/boot-picker/gen_picker_font.py --regular NotoSansSC-Regular.otf \
     --medium NotoSansSC-Medium.otf --out PickerFont.h
 ```
+
+## Disk face marks
+
+- **Android.** `PickerDraw.c` draws the Android robot from its shapes (head,
+  eyes, antennae, body, arms, legs). `PK_ANDROID_MARK` picks the style at
+  build time: `PK_ANDROID_ENGRAVED` (default) presses it into the metal,
+  `PK_ANDROID_GREEN` draws it flat in Android green (#3DDC84),
+  `PK_ANDROID_NONE` leaves the face plain. The Android robot is reproduced or
+  modified from work created and shared by Google and used according to terms
+  described in the Creative Commons 3.0 Attribution License. The Android
+  wordmark is not used.
+- **Macintosh HD.** The repository holds no mark for this disk. The picker looks
+  for `\EFI\UniXNU\Picker\private\macos-mark.bin` on the volume it was loaded
+  from and, when the file is there and passes every check, engraves its mask
+  into the face. Otherwise the face stays plain and the picker runs as without
+  it; the log says `picker: face mark WxH` or why the file was ignored.
+- **The file** is a 16-byte header and an 8-bit coverage mask, at most 65552 bytes
+  (layout in `PickerDraw.h`, checked by `pk_mark_parse`): magic `PKMK`,
+  version 1, kind 1, width and height 8-256, a zero reserved field, the FNV-1a
+  32 of the mask, then width x height bytes. Any other size or value, or a
+  checksum mismatch, rejects it. The picker reads at most 65553 bytes and
+  frees the buffer with its frame buffers before it returns.
+- **Making it** is up to each user, from artwork on their own machine. It is a
+  private file: do not commit it (`*.bin` is in `.gitignore`) or distribute it.
+
+  ```sh
+  # A glyph of a font on your Mac, e.g. the code point your system font maps to the mark you want:
+  python3 tools/boot-picker/make_private_mark.py --font /System/Library/Fonts/SFNS.ttf \
+      --char U+XXXX --out ~/opd-private/macos-mark.bin --preview ~/opd-private/macos-mark.png
+  # or --image mark.png (alpha, or dark on light), or --svg mark.svg (needs cairosvg)
+  python3 tools/boot-picker/make_private_mark.py --check ~/opd-private/macos-mark.bin
+  python3 tools/boot-picker/render_preview.py out/boot-picker-preview ~/opd-private/macos-mark.bin
+  ```
+
+  To install it, add to the p17 write script of the device test below, after
+  `mkdir -p "$E/Picker"`:
+
+  ```sh
+  MARK=~/opd-private/macos-mark.bin                 # checked with --check
+  mkdir -p "$E/Picker/private"
+  cp "$MARK" "$E/Picker/private/macos-mark.bin.tmp" && mv "$E/Picker/private/macos-mark.bin.tmp" "$E/Picker/private/macos-mark.bin"
+  cmp "$MARK" "$E/Picker/private/macos-mark.bin"
+  ```
+
+  Removing the file (`rm "$E/Picker/private/macos-mark.bin"` in the same
+  script) brings the plain face back. The file does not change what boots.
 
 ## Device test: the picker as a non-default entry
 
@@ -160,11 +218,11 @@ is written outside `unixnu_esp` (p17). Rollback is copying the saved
      `args = "rotate=90"` (or 180, 270) to the entry and repeat step 3);
    - the countdown starts Macintosh HD (`macos-next`) after 3 s, and macOS
      confirms the boot as usual (`kern.opd2515.boot_guard` clean afterwards);
-   - each option once: Android (boots Android), Restart, Shut Down, Boot Menu
-     (back to the text menu, which then boots macOS);
+   - each option once: Android (boots Android), 重新启动 (Restart), 关机 (Shut
+     Down), 选项 (back to the text menu, which then boots macOS);
    - a key stops the countdown; with the countdown stopped, 2 minutes idle
      neither resets nor boots anything;
-   - choose the picker five times in a row, back through Boot Menu each time.
+   - choose the picker five times in a row, back through 选项 each time.
 5. **Rollback** at any point: from macOS (step 3, with the saved toml as
    `NEW`) copy the saved `unixnu.toml` back; `Picker/UniXNUPicker.efi` can
    stay, nothing starts it. If macOS does not come up: let the old menu count
@@ -223,15 +281,15 @@ The other `[boot]` keys and entries stay as they are.
   text output does not show then (the picker hands it a text console that
   writes to the UEFI serial port only). The log stays on the screen instead
   when:
-  - the entry was chosen in Boot Menu (the text boot menu says so in its
-    footer), which is the way to see the log of `macos-stable` or
+  - the entry was chosen in the text boot menu behind "选项" (the menu
+    says so in its footer), which is the way to see the log of `macos-stable` or
     `macos-next` on the tablet;
   - Boot Guard counted an unconfirmed start of next (fail count above 0)
     and the entry is not the fallback, so a next that just failed shows its
     log on the retry;
   - Boot Guard has tripped;
   - the entry's `args` contain `-v`.
-- **Boot Menu** opens the text boot menu inside the picker, without a
+- **"选项" (Options)** opens the text boot menu inside the picker, without a
   countdown; it waits for a key (the volume keys count as an input device).
   "Startup Disk", its last entry, comes back to the disks.
 - **Boot Guard.** Before a trip, the picker arms the cell when it boots xnu,
@@ -296,15 +354,17 @@ The other `[boot]` keys and entries stay as they are.
   `scripts/deploy_esp_kernel.sh`, which calls it. Use a checkout that has
   them, and install such an updater on the tablet first; until then, do not
   stage, roll back, promote or run those scripts against the tablet.
-- **Install order:** `Picker/UniXNUPicker.efi` first, then `unixnu.toml`, and
-  reboot only after both compare equal to the Mac copies (the step 3 script
+- **Install order:** `Picker/UniXNUPicker.efi` (with the private face mark
+  file, if any) first, then `unixnu.toml`, and reboot only after both compare
+  equal to the Mac copies (the step 3 script
   copies in this order and stops at the first failure). A picker without
   `timeout=` support takes `timeout = 0` from the toml and boots its
   `default=` entry at once, so neither the picker nor Boot Menu shows. A
   picker that does not read `console = "none"` as `"auto"` runs headless
   under it: the countdown still boots `default=`, but nothing shows and
-  Boot Menu goes back to the hidden first UniXNU. Only `UniXNUPicker.efi` goes to p17; `persist/efisp/UniXNU.efi`
-  stays the release build.
+  Boot Menu goes back to the hidden first UniXNU. Only `UniXNUPicker.efi`
+  (and the face mark file) goes to p17; `persist/efisp/UniXNU.efi` stays the
+  release build.
 - **First start with someone present.** Two things QEMU cannot show:
   - the countdown is 3 s. With 5 s and a "Startup Disk" tile in the picker,
     the picker did not recognise its own entry: it then counts down to

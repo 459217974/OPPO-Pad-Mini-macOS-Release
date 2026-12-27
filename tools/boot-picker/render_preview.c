@@ -2,10 +2,16 @@
 // Host renderer for the UniXNU boot picker: draws picker frames with the
 // production PickerDraw.c / PickerModel.h and writes them as binary PPM.
 //
-//   render_preview <out dir>
+//   render_preview <out dir> [face mark file]
+//
+// With a face mark file (the format of PickerDraw.h, made by
+// make_private_mark.py) its mask is engraved into the Macintosh HD disk; a
+// missing or rejected file leaves the disk plain, as on the device.
 //
 // Built and run by tools/boot-picker/render_preview.py, which also turns the
-// PPM files into PNG. The status and hint lines use the texts of UiPicker.c.
+// PPM files into PNG. The countdown, hint and notice lines use the texts
+// UiPicker.c takes from PickerModel.h; notices start as the English notes
+// UniXNU keeps.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,17 +103,33 @@ main (int argc, char **argv)
     { "portrait-countdown-3s",       1680, 2520, 0, PKM_NONE, 3000, "" },
     { "portrait-countdown-1s",       1680, 2520, 0, PKM_NONE, 1100, "" },
     { "portrait-android-selected",   1680, 2520, 0, 1,        -1,   "" },
-    { "portrait-restart-selected",   1680, 2520, 0, 2,        -1,   "" },
+    { "portrait-restart-selected",   1680, 2520, 0, 4,        -1,   "" },
     { "portrait-returned-notice",    1680, 2520, 0, 1,        -1,   "'Android (ABL_normal.efi)' returned: Not Found" },
     { "portrait-three-disks",        1680, 2520, 1, PKM_NONE, 2400, "" },
     { "landscape-countdown-3s",      2520, 1680, 0, PKM_NONE, 3000, "" },
     { "landscape-countdown-2s",      2520, 1680, 0, PKM_NONE, 1900, "" },
     { "landscape-android-selected",  2520, 1680, 0, 1,        -1,   "" },
-    { "landscape-menu-selected",     2520, 1680, 0, 4,        -1,   "" },
+    { "landscape-menu-selected",     2520, 1680, 0, 2,        -1,   "" },
     { "landscape-three-disks",       2520, 1680, 1, 2,        -1,   "Boot guard: next failed 2/2 -> fallback stable" },
   };
   const char *dir = (argc > 1) ? argv[1] : ".";
+  static unsigned char mark_file[PK_MARK_MAX_FILE + 1];
+  pk_mark    mark;
+  int        has_mark = 0;
   size_t     i;
+
+  if (argc > 2) {
+    FILE   *f = fopen (argv[2], "rb");
+    size_t got = 0;
+
+    if (f != NULL) {
+      got = fread (mark_file, 1, sizeof (mark_file), f);
+      fclose (f);
+    }
+
+    has_mark = pk_mark_parse (mark_file, (pk_u32)got, &mark);
+    fprintf (stderr, "%s: %s\n", argv[2], has_mark ? "face mark engraved" : "missing or rejected, face left plain");
+  }
 
   for (i = 0; i < sizeof (shots) / sizeof (shots[0]); i++) {
     const shot *sh = &shots[i];
@@ -134,14 +156,10 @@ main (int argc, char **argv)
     s.focus        = (sh->focus == PKM_NONE) ? map.default_tile : sh->focus;
     s.remaining_ms = sh->remaining_ms;
     s.total_ms     = (sh->remaining_ms >= 0) ? 3000 : 0;
-    if (sh->remaining_ms >= 0) {
-      snprintf (s.status, sizeof (s.status), "Starting %s in %d s", s.tiles[map.default_tile].name, (sh->remaining_ms + 999) / 1000);
-    } else {
-      snprintf (s.status, sizeof (s.status), "Select a startup disk");
-    }
-
-    snprintf (s.hint, sizeof (s.hint), "Volume keys: choose      Power key: start");
-    snprintf (s.notice, sizeof (s.notice), "%s", sh->notice);
+    pkm_status_text (sh->remaining_ms, s.status, sizeof (s.status));
+    snprintf (s.hint, sizeof (s.hint), "%s", PKM_TEXT_HINT);
+    pkm_notice_text (sh->notice, e, n, &s, &map, s.notice, sizeof (s.notice));
+    s.mac_mark = has_mark ? &mark : NULL;
 
     c.w      = sh->w;
     c.h      = sh->h;
