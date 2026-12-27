@@ -17,7 +17,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void opd2515_bl_init_classes() __asm__("__GLOBAL__sub_I_Opd2515Backlight.cpp");
 extern "C" uint32_t opd2515_dpu_get_backlight_dbv();
-extern "C" void opd2515_dpu_set_backlight_dbv(uint32_t level);
+extern "C" void opd2515_dpu_set_backlight_dbv(uint32_t level, bool blank);
 extern "C" int opd2515_buttons_is_screen_off();
 extern "C" void opd2515_als_hid_register();
 extern "C" volatile uint32_t native_legacy_retirement_calls;
@@ -126,7 +126,7 @@ public:
         const uint32_t count = __atomic_add_fetch(&gRequests, 1u, __ATOMIC_RELAXED);
         if (count <= 4 || count % 64 == 0)
             sm8845_usbcon_printf("[bl] native request=%u nits=%u dbv=%u\r\n",count,nits?1u:0u,dbv);
-        opd2515_dpu_set_backlight_dbv(dbv);
+        opd2515_dpu_set_backlight_dbv(dbv, raw == 0u);
         return kIOReturnSuccess;
     }
 };

@@ -343,6 +343,8 @@ static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
 static volatile int32_t  gBlCurPct  = 55;
 // The level the last wake sent, until the display counts as on (opd2515_dpu_screen_on_done); 0 otherwise.
 static volatile uint32_t gBlWakeSent = 0u;
+// The level the next wake restores: macOS's last one that was not a zero (opd2515_bl::keptLevel).
+static volatile uint32_t gBlKept = opd2515_bl::dbv(55);
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
 static volatile uint32_t gFpsVariable = 0u;   // ProMotion in effect (opd2515_disp::variableActive): automatic refresh may lower the panel
@@ -1521,10 +1523,10 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
             (void)sendFpsBatchLocked(__atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE), FpsSend::Now);
         recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
-        // The level macOS last asked for, also while the display was off. It is written back only if no request
-        // replaced it meanwhile; such a request is sent by opd2515_dpu_screen_on_done().
+        // The level macOS last asked for, also while the display was off, leaving out the zero of its display-off. It is
+        // written back only if no request replaced it meanwhile; such a request is sent by opd2515_dpu_screen_on_done().
         uint32_t raw = __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
-        const uint32_t lvl = opd2515_bl::wakeLevel(raw);
+        const uint32_t lvl = opd2515_bl::wakeLevel(__atomic_load_n(&gBlKept, __ATOMIC_ACQUIRE));
         const int32_t pct = static_cast<int32_t>(opd2515_bl::pctFromDbv(lvl));
         if (raw != lvl && __atomic_compare_exchange_n(&gBlTarget, &raw, lvl, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
@@ -1730,6 +1732,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             return 1;
         }
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBlKept, lvl, __ATOMIC_RELEASE);
         int32_t pct = static_cast<int32_t>((lvl * 100u + 1757u) / 0x0dbbu);
         if (pct > 100) pct = 100;
         __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELAXED);
@@ -2244,9 +2247,12 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     out->faults    = gDir.faultCount + gPanelFaults.seen;
 }
 
-// The level macOS asked for (Opd2515Backlight). While the display is off it is only kept: the wake sends it.
-void opd2515_dpu_set_backlight_dbv(uint32_t requested) {
+// The level macOS asked for (Opd2515Backlight). While the display is off it is only kept: the wake sends it. blank:
+// macOS's zero, which the panel shows but the wake does not restore.
+void opd2515_dpu_set_backlight_dbv(uint32_t requested, bool blank) {
     const uint32_t level = opd2515_bl::clampDbv(requested);
+    __atomic_store_n(&gBlKept, opd2515_bl::keptLevel(blank, level, __atomic_load_n(&gBlKept, __ATOMIC_ACQUIRE)),
+                     __ATOMIC_RELEASE);
     const bool changed = level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
     if (changed) {
         __atomic_store_n(&gBlCurPct, static_cast<int32_t>(opd2515_bl::pctFromDbv(level)), __ATOMIC_RELEASE);

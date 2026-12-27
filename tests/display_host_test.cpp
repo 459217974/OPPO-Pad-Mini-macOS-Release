@@ -290,11 +290,13 @@ static void testBrightnessWhileOff() {
     struct Panel {
         bool off = false;
         uint32_t target = dbv(55);
+        uint32_t kept = dbv(55);
         uint32_t sent = 0u;
         uint32_t sends = 0u;
         void request(uint32_t raw, bool nits) {
             if (!keepsRequest(raw, off)) return;
             const uint32_t level = nits ? dbvFromFixedNits(static_cast<int32_t>(raw)) : dbvFromSlider(raw);
+            kept = keptLevel(raw == 0u, level, kept);
             const bool changed = level != target;
             if (changed) target = level;
             if (sendsLevel(changed, off)) { sent = target; ++sends; }
@@ -302,7 +304,7 @@ static void testBrightnessWhileOff() {
         uint32_t wakeSent = 0u;
         // The wake restores the kept level while the display still counts as off; then the display counts as on
         void panelWake() {
-            const uint32_t lvl = wakeLevel(target);
+            const uint32_t lvl = wakeLevel(kept);
             if (target != lvl) target = lvl;
             wakeSent = sent = lvl;
             ++sends;
@@ -329,27 +331,32 @@ static void testBrightnessWhileOff() {
     assert(p.target == 879u && p.sends == 1u);
     p.wake();
     assert(p.sent == 879u && p.sends == 2u);
-    // With the display on a zero is the lowest level
+    // With the display on a zero is the lowest level, but macOS's zero as its display goes off does not become the
+    // level of the next wake
     p.request(0u, true);
-    assert(p.sent == kMinDbv && p.sends == 3u);
+    assert(p.sent == kMinDbv && p.sends == 3u && p.kept == 879u);
+    p.off = true;
+    p.wake();
+    assert(p.sent == 879u && p.sends == 4u);
     assert(wakeLevel(0u) == dbv(55) && wakeLevel(4094u) == kMaxDbv && wakeLevel(1u) == kMinDbv);
+    static_assert(keptLevel(true, kMinDbv, 879u) == 879u && keptLevel(false, kMinDbv, 879u) == kMinDbv, "zero is no level");
     // A request between the restore and the display counting as on (the last step of macOS's own ramp) is kept, and
     // the panel gets it once the display is on; a later request for the same level then has nothing to send
     p.off = true;
     p.request(100u << 16, true);
-    assert(p.target == 586u && p.sends == 3u);
+    assert(p.target == 586u && p.sends == 4u);
     p.panelWake();
-    assert(p.sent == 586u && p.sends == 4u);
+    assert(p.sent == 586u && p.sends == 5u);
     p.request(110u << 16, true);
-    assert(p.target == 644u && p.sent == 586u && p.sends == 4u);
+    assert(p.target == 644u && p.sent == 586u && p.sends == 5u);
     p.screenOn();
-    assert(p.sent == 644u && p.sends == 5u);
+    assert(p.sent == 644u && p.sends == 6u);
     p.request(110u << 16, true);
-    assert(p.sends == 5u);
+    assert(p.sends == 6u);
     // Without such a request the wake's level stands and nothing more is sent
     p.off = true;
     p.wake();
-    assert(p.sent == 644u && p.sends == 6u);
+    assert(p.sent == 644u && p.sends == 7u);
     assert(!resendsAfterWake(0u, 644u) && !resendsAfterWake(kMaxDbv, 4094u) && resendsAfterWake(586u, 644u));
 }
 

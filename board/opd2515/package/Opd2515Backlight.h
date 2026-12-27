@@ -40,6 +40,9 @@ constexpr uint32_t milliNitsFromDbv(uint32_t level) {
 constexpr bool keepsRequest(uint32_t raw, bool screenOff) { return raw != 0u || !screenOff; }
 // A kept level goes to the panel at once while the display is on.
 constexpr bool sendsLevel(bool changed, bool screenOff) { return changed && !screenOff; }
+// macOS also sends a zero as its display goes off while the panel is still lit. The panel shows the lowest level for
+// it, but the zero never becomes the level the next wake restores: that stays the last level that was not a zero.
+constexpr uint32_t keptLevel(bool blank, uint32_t level, uint32_t kept) { return blank ? kept : level; }
 // The level the panel gets when it comes on: the last one kept.
 constexpr uint32_t wakeLevel(uint32_t target) { return target ? clampDbv(target) : dbv(55); }
 // A request that arrives while the panel comes on, before the display counts as on, is kept but not sent; once the
