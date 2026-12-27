@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -239,6 +240,17 @@ def evaluate_serial_invariants(
     return {"ok": len(failures) == 0, "failures": failures, "deltas": deltas}
 
 
+def _valid_health_snapshot(data: Any) -> bool:
+    if not isinstance(data, dict) or set(data) != {"pids", "ips_count"}:
+        return False
+    pids, count = data["pids"], data["ips_count"]
+    return (
+        type(count) is int and count >= 0
+        and isinstance(pids, dict) and set(pids) == set(WATCHED_DAEMONS)
+        and all(pid is None or (type(pid) is int and pid > 0) for pid in pids.values())
+    )
+
+
 def evaluate_system_health(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -246,22 +258,26 @@ def evaluate_system_health(
 ) -> dict[str, Any]:
     """Verify zero daemon PID drift, zero new .ips crashes, and zero VT/DPB log errors."""
     failures: list[str] = []
-    pid_drift: dict[str, list[int | None]] = {}
-    pids_b = before.get("pids", {})
-    pids_a = after.get("pids", {})
-    for name in WATCHED_DAEMONS:
-        pb = pids_b.get(name)
-        pa = pids_a.get(name)
-        if pb is not None and pa != pb:
-            pid_drift[name] = [pb, pa]
-    if pid_drift:
-        failures.append(f"daemon PID drift: {pid_drift}")
+    pid_drift: dict[str, list[int | None]] | None = None
+    new_ips = None
+    for phase, snapshot in (("pre", before), ("post", after)):
+        if not _valid_health_snapshot(snapshot):
+            reason = snapshot.get("error", "invalid health snapshot")
+            failures.append(f"{phase}-run health unavailable: {reason}")
 
-    ips_b = int(before.get("ips_count", 0))
-    ips_a = int(after.get("ips_count", 0))
-    new_ips = max(0, ips_a - ips_b)
-    if new_ips > 0:
-        failures.append(f"new crash reports (.ips): {new_ips}")
+    if not failures:
+        pid_drift = {}
+        for name in WATCHED_DAEMONS:
+            pb = before["pids"][name]
+            pa = after["pids"][name]
+            if pb is not None and pa != pb:
+                pid_drift[name] = [pb, pa]
+        if pid_drift:
+            failures.append(f"daemon PID drift: {pid_drift}")
+
+        new_ips = max(0, after["ips_count"] - before["ips_count"])
+        if new_ips > 0:
+            failures.append(f"new crash reports (.ips): {new_ips}")
 
     if vt_log_errors:
         failures.append(f"VCPRealtimeEncoder/VT log errors ({len(vt_log_errors)}): {vt_log_errors[0]}")
@@ -322,24 +338,41 @@ def _read_serial_snapshot() -> dict[str, Any]:
 
 
 def _read_remote_health(target: str) -> dict[str, Any]:
-    script = (
-        "python3 -c 'import json, pathlib, subprocess; "
-        "daemons = [\"WindowServer\", \"coreaudiod\", \"VTEncoderXPCService\", \"VTDecoderXPCService\"]; "
-        "pids = {}; "
-        "for d in daemons:\n"
-        "  r = subprocess.run([\"pgrep\", \"-x\", d], capture_output=True, text=True)\n"
-        "  lines = [x.strip() for x in r.stdout.splitlines() if x.strip()]\n"
-        "  pids[d] = int(lines[0]) if lines else None\n"
-        "ips = 0\n"
-        "for p in [pathlib.Path(\"/Library/Logs/DiagnosticReports\"), pathlib.Path.home()/\"Library/Logs/DiagnosticReports\"]:\n"
-        "  if p.is_dir(): ips += sum(1 for f in p.glob(\"*.ips\"))\n"
-        "print(json.dumps({\"pids\": pids, \"ips_count\": ips}))'"
-    )
-    res = subprocess.run(["ssh", *_ssh_opts(), target, script], capture_output=True, text=True, timeout=15)
+    # Keep compound statements on their own lines in the remote Python program.
+    program = """\
+import json, pathlib, subprocess, sys
+
+pids = {}
+for name in sys.argv[1:]:
+    result = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True)
+    if result.returncode == 1 and not result.stdout.strip():
+        pids[name] = None
+    else:
+        result.check_returncode()
+        pids[name] = int(result.stdout.splitlines()[0])
+
+ips = 0
+for directory in (pathlib.Path("/Library/Logs/DiagnosticReports"), pathlib.Path.home() / "Library/Logs/DiagnosticReports"):
     try:
-        return json.loads(res.stdout.strip())
-    except json.JSONDecodeError:
-        return {"pids": {}, "ips_count": 0}
+        ips += sum(1 for entry in directory.iterdir() if entry.name.endswith(".ips"))
+    except FileNotFoundError:
+        pass
+print(json.dumps({"pids": pids, "ips_count": ips}))
+"""
+    script = shlex.join(["python3", "-c", program, *WATCHED_DAEMONS])
+    try:
+        res = subprocess.run(["ssh", *_ssh_opts(), target, script], capture_output=True, text=True, timeout=15)
+        if res.returncode:
+            return {"error": f"health command exited {res.returncode}"}
+        data = json.loads(res.stdout)
+    except subprocess.TimeoutExpired:
+        return {"error": "health command timed out"}
+    except (OSError, ValueError):
+        return {"error": "cannot read health snapshot"}
+
+    if _valid_health_snapshot(data):
+        return data
+    return {"error": "invalid health snapshot"}
 
 
 def _scan_vt_log_errors(target: str, window_sec: int) -> list[str]:

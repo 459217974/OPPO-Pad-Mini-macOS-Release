@@ -4,10 +4,13 @@
 """Host unit tests for scripts/verify_macos_apis.py and tools/tablet/verify_macos_apis.mm."""
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -96,6 +99,83 @@ class VerifyMacosApisTest(unittest.TestCase):
         self.assertFalse(vma.evaluate_system_health(b, dict(a, ips_count=3), [])["ok"])
         # Any VCPRealtimeEncoder/VT error log must fail closed
         self.assertFalse(vma.evaluate_system_health(b, a, ["Failed to update DBP context"])["ok"])
+
+    def test_remote_health_command(self) -> None:
+        # Execute the generated remote program. Only the process table and paths are fixtures.
+        run = subprocess.run
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "python3").symlink_to(sys.executable)
+            pgrep = root / "pgrep"
+            pgrep.write_text("""#!/bin/sh
+case "$2" in
+    WindowServer) echo 120 ;;
+    coreaudiod) echo "$CORE_PID" ;;
+    VTEncoderXPCService) exit 1 ;;
+    VTDecoderXPCService) echo 300 ;;
+    *) exit 2 ;;
+esac
+""")
+            pgrep.chmod(0o700)
+            env = {"HOME": td, "PATH": td, "CORE_PID": "200"}
+            system = root / "system"
+            system.mkdir()
+            (system / "old.ips").touch()
+            (system / "unrelated.txt").touch()
+
+            def local(cmd, **kwargs):
+                self.assertEqual(cmd[0], "ssh")
+                self.assertEqual(cmd[-1].count("/Library/Logs/DiagnosticReports"), 1)
+                script = cmd[-1].replace("/Library/Logs/DiagnosticReports", "system")
+                return run(["/bin/sh", "-c", script], cwd=td, env=env, **kwargs)
+
+            with patch.object(vma.subprocess, "run", side_effect=local):
+                before = vma._read_remote_health("offline")
+                expected = {"WindowServer": 120, "coreaudiod": 200,
+                            "VTEncoderXPCService": None, "VTDecoderXPCService": 300}
+                self.assertEqual(before, {"pids": expected, "ips_count": 1})
+                user = root / "Library/Logs/DiagnosticReports"
+                user.mkdir(parents=True)
+                (user / "new.ips").touch()
+                env["CORE_PID"] = "201"
+                after = vma._read_remote_health("offline")
+                health = vma.evaluate_system_health(before, after, [])
+                self.assertFalse(health["ok"])
+                self.assertEqual(health["new_ips"], 1)
+                self.assertEqual(health["pid_drift"], {"coreaudiod": [200, 201]})
+                pgrep.write_text("#!/bin/sh\nexit 2\n")
+                missing = vma._read_remote_health("offline")
+                self.assertFalse(vma.evaluate_system_health(missing, missing, [])["ok"])
+
+    def test_unavailable_health_cannot_pass(self) -> None:
+        good = {"pids": dict.fromkeys(vma.WATCHED_DAEMONS, 100), "ips_count": 1}
+        for rc, payload in [
+            (255, json.dumps(good)), (0, ""), (0, "private-text"), (0, "null"),
+            (0, json.dumps(dict(good, extra="private"))), (0, json.dumps(dict(good, ips_count="1"))),
+            (0, '{"pids":{},"ips_count":0}'), (0, json.dumps({"pids": good["pids"]})),
+            (0, json.dumps(dict(good, ips_count=-1))), (0, json.dumps(dict(good, ips_count=True))),
+            (0, json.dumps(dict(good, pids=dict(good["pids"], coreaudiod=False)))),
+        ]:
+            with self.subTest(rc=rc, payload=payload), patch.object(
+                vma.subprocess, "run", return_value=subprocess.CompletedProcess([], rc, payload, "private-stderr")
+            ):
+                bad = vma._read_remote_health("offline")
+                self.assertNotIn("private", repr(bad))
+                for a, b in ((bad, good), (good, bad), (bad, bad)):
+                    result = vma.evaluate_system_health(a, b, [])
+                    self.assertFalse(result["ok"])
+                    self.assertIsNone(result["new_ips"])
+                    self.assertIsNone(result["pid_drift"])
+                self.assertEqual(vma.evaluate_system_health(bad, bad, ["VT error"])["vt_log_error_count"], 1)
+
+    def test_incomplete_health_comparison(self) -> None:
+        old_fallback = {"pids": {}, "ips_count": 0}
+        self.assertFalse(vma.evaluate_system_health(old_fallback, old_fallback, [])["ok"])
+
+    def test_health_timeout_is_reported(self) -> None:
+        with patch.object(vma.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 15)):
+            missing = vma._read_remote_health("offline")
+        self.assertFalse(vma.evaluate_system_health(missing, missing, [])["ok"])
 
     def test_compile_mm_on_darwin(self) -> None:
         if sys.platform != "darwin":
