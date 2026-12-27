@@ -310,7 +310,7 @@ void showPicture(uint32_t iova, uint32_t stride) {
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
 }
 
-// True once the pipes have left the picture they showed.
+// True once the pipes have left the picture they showed. The panel mask's flush is not waited for: its units fetch nothing through the SMMU.
 bool pipesToPanel(bool waitFlush) {
     showPicture(static_cast<uint32_t>(kSplashPhys), kPanelStride);
     if (waitFlush) {
@@ -335,6 +335,11 @@ void restoreBank() {
     if (gDir.va64) {
         mmioWr32(gDir.smmu, gDir.cbOff + 0x10u, gDir.found[0]);
     }
+}
+
+// Whether the display's bank still translates (SCTLR.M).
+bool bankTranslates() {
+    return gDir.smmu && gDir.cbOff && (mmioRd32(gDir.smmu, gDir.cbOff + 0x00u) & 1u) != 0u;
 }
 
 static volatile uint32_t gProbeBusy = 0;
@@ -1722,7 +1727,8 @@ int opd2515DpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "direct off") == 0) {
         opd2515_dpu_direct_undo();
-        sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to 0xfc800000 + CB%u original SCTLR\r\n", gDir.bank);
+        sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to the boot framebuffer, CB%u %s\r\n", gDir.bank,
+                             bankTranslates() ? "translation left on" : "SCTLR as found");
         return 1;
     }
     if (strncmp(arg, "bl ", 3) == 0) {
@@ -2176,6 +2182,8 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
             gDir.flipCount, gDir.bank, fsr,
             mmioRd32(gDir.smmu, gDir.cbOff + 0x64u), mmioRd32(gDir.smmu, gDir.cbOff + 0x60u));
         opd2515_dpu_direct_undo();
+        if (bankTranslates())
+            sm8845_usbcon_printf("\r\n[dpu] CB%u translation left on: the pipes may still read the scan-out addresses\r\n", gDir.bank);
         return false;
     }
     gDir.flipCount++;
@@ -2207,11 +2215,14 @@ void opd2515_dpu_direct_undo(void) {
     // Also called just before every restart. Without power the pipes fetch nothing, and a store to them would never end.
     const MdssUse use;
     if (gDir.mdss && use.ok) gMask.leave();
+    const uint32_t frame = gDir.mdss && use.ok ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
     const bool left = gDir.mdss && use.ok && pipesToPanel(true);
     if (!gDir.smmu || !gDir.cbOff) return;
-    // Without translation the scan-out addresses are the firmware's memory, so it goes off only after the pipes have left them. Left on it does no
-    // harm; a fault outstanding is cleared so that the boot loader's framebuffer can be fetched.
-    if (left) restoreBank();
+    // Without translation the scan-out addresses are the firmware's memory, so it goes off only once nothing reads them: the pipes left them, or
+    // no frame went out during the wait (ULPS, the panel asleep, a restart with the screen off) and the next one takes the flush at its start.
+    // Otherwise, and without power, it stays on: its tables map the boot loader's framebuffer, and a fault outstanding is cleared so that
+    // the framebuffer can be fetched.
+    if (left || (gDir.mdss && use.ok && mmioRd32(gDir.mdss, kIntf1Frame) == frame)) restoreBank();
     else mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, mmioRd32(gDir.smmu, gDir.cbOff + 0x58u));
 }
 

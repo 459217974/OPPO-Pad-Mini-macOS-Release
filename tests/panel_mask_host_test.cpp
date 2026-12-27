@@ -243,6 +243,8 @@ static void dpoEmergencyKill(bool) {}
 static void cbTlbAll() {}
 static void restoreBank() {}
 static uint32_t mmioRd32(uint32_t, uint32_t) { return 0u; }
+static uint32_t mmioRd32(Machine *m, uint32_t o) { return Io{m}.rd(o); }   // the display's registers
+static constexpr uint32_t kIntf1Frame = kFrames;
 static void mmioWr32(uint32_t, uint32_t, uint32_t) {}
 static void showPicture(uint32_t, uint32_t) { gMask.io.wr(kCtlFlush, 3u); }
 static bool pipesToPanel(bool) { ++gFirmwarePictures; showPicture(0u, 0u); return true; }

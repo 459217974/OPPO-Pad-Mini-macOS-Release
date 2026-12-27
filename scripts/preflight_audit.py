@@ -1505,6 +1505,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    dpu_rollback_test = ROOT / "tests/test_dpu_rollback.py"
+    if run_portable and dpu_rollback_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_dpu_rollback",
+                dpu_rollback_test,
+                [ROOT / "tests/dpu_rollback_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp", PKG_DIR / "Opd2515DispGate.h",
+                 PKG_DIR / "Opd2515PanelMask.h", PKG_DIR / "Opd2515PanelMaskData.h"],
+            )
+        )
+
     ufs_driver_test = ROOT / "tests/test_ufs_driver.py"
     if run_portable and ufs_driver_test.is_file():
         jobs.append(
