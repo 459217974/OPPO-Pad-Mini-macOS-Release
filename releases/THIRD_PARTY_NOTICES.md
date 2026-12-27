@@ -61,7 +61,9 @@ The following upstream components and derived works are licensed under
     `board/opd2515/patches/xnu/0081-opd2515-vm-copies-keep-to-target-pages.patch` (copies between maps of different
     page sizes, commit `8b97e744`),
     `board/opd2515/patches/xnu/0082-opd2515-shm-committed-in-process-pages.patch` (the count of System V shared memory
-    in pages of the process, commit `79329200`).
+    in pages of the process, commit `79329200`),
+    `board/opd2515/patches/xnu/0083-opd2515-vm-user-space-one-page-size.patch` (one page size for user space, commit
+    `039621fc`).
 - **UniXNU-xiaomipad8pro** (`https://github.com/lenzhang/UniXNU-xiaomipad8pro`)
   - `Copyright (c) 2026 Leo Zhang.`
   - Portions adapted in: `board/opd2515/patches/xnu/0066-opd2515-ufs-host-reset.patch` (order of the controller reset, `RootRecover.h`).

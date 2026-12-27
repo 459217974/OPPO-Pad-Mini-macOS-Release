@@ -2880,6 +2880,323 @@ int main(void) {
 }
 """.replace("@ROUNDING@", rounding))
 
+    def test_user_space_sees_one_page_size(self) -> None:
+        """User processes have 16 KiB pages and the kernel pages 4 KiB. The commpage, host_page_size() and vm.pagesize
+        give 16 KiB, counts of pages that leave the kernel are in 16 KiB pages, and region and page range queries count
+        a 16 KiB page once for any of its 4 KiB pages; the ulock key stays the 4 KiB page of the address."""
+        name = "0083-opd2515-vm-user-space-one-page-size.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(sorted(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M)), sorted([
+            "bsd/kern/kern_memorystatus.c", "bsd/kern/kern_newsysctl.c", "bsd/kern/kern_sysctl.c", "bsd/sys/sysctl.h",
+            "bsd/vm/vm_unix.c", "osfmk/arm/commpage/commpage.c", "osfmk/kern/host.c", "osfmk/mach/vm_param.h",
+            "osfmk/vm/bsd_vm.c", "osfmk/vm/vm_map.c", "osfmk/vm/vm_map_internal.h"]))
+        hunks = _patch_hunks(name)
+        before = "".join(b for b, _ in hunks)
+        after = "".join(a for _, a in hunks)
+
+        def one(pattern: str, text: str = after, flags: int = 0) -> str:
+            found = re.findall(pattern, text, flags)
+            self.assertEqual(len(found), 1, pattern)
+            return found[0]
+
+        # page sizes: the commpage (vm_kernel_page_size, host_page_size()), the MIG routine, vm.pagesize
+        for slot in ("_COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY + _COMM_PAGE_RW_OFFSET",
+                     "_COMM_PAGE_KERNEL_PAGE_SHIFT + _COMM_PAGE_RO_OFFSET"):
+            self.assertIn(f"*((uint8_t*)({slot})) = (uint8_t) page_shift;", before)
+            self.assertIn(f"*((uint8_t*)({slot})) = (uint8_t) PAGE_MAX_SHIFT;", after)
+        changed = re.findall(r"^[-+]\t[^\n]*", patch, re.M)
+        self.assertFalse([line for line in changed if "USER_PAGE_SHIFT" in line])   # the user page sizes stay
+        self.assertIn("\t*out_page_size = PAGE_SIZE;\n", before)
+        self.assertIn("\t*out_page_size = PAGE_MAX_SIZE;\n", after)
+        self.assertIn("SYSCTL_INT(_vm, OID_AUTO, pagesize, CTLFLAG_RD | CTLFLAG_LOCKED,\n    (int *)NULL, PAGE_MAX_SIZE, ", after)
+
+        # sysctls of page counts: every one in 16 KiB pages, none left as before
+        user_pages = {
+            "_vm": ["vm_page_free_target", "page_reusable_count", "page_free_count", "page_speculative_count",
+                    "page_cleaned_count", "page_throttled_count", "page_pageable_internal_count",
+                    "page_pageable_external_count", "page_realtime_count", "page_shared_region_count",
+                    "page_secluded_target", "page_secluded_count", "page_secluded_count_free",
+                    "page_secluded_count_inuse", "page_secluded_count_over_target", "pages", "pages_excluded",
+                    "page_wire_count", "lopage_free_count", "page_stolen_count", "page_swapped_count",
+                    "compressor_segment_pages_compressed_limit", "compressor_segment_pages_compressed"],
+            "_vm_compressor": ["pages_compressed", "pages_compressed_incore", "pages_compressed_incore_late_swapout",
+                               "pages_compressed_limit", "pages_swapped", "pages_swapped_pressure",
+                               "pages_swapped_freezer", "pages_swapped_scavenger", "pages_swapped_donated",
+                               "pages_swapped_darkwake", "pages_swap", "pages_swap_pressure", "pages_swap_freezer",
+                               "pages_swap_scavenger", "pages_swap_donated", "pages_swap_darkwake"],
+        }
+        counters = ["page_purgeable_count", "page_purgeable_wired_count", "vm_page_internal_count",
+                    "vm_page_external_count"]
+        for parent, names in user_pages.items():
+            for oid in names:
+                self.assertRegex(before, rf"SYSCTL_(U?INT|QUAD)\({parent}, OID_AUTO, {oid},\s", oid)
+                self.assertRegex(after, rf"\nSYSCTL_USER_PAGES\({parent}, {oid},\s", oid)
+                self.assertNotRegex(after, rf"SYSCTL_(U?INT|QUAD)\({parent}, OID_AUTO, {oid},\s", oid)
+        for oid in counters:
+            self.assertRegex(before, rf"SYSCTL_SCALABLE_COUNTER\(_vm, {oid},", oid)
+            self.assertRegex(after, rf"SYSCTL_SCALABLE_COUNTER_USER_PAGES\(_vm, {oid},", oid)
+        self.assertIn("page_free_wanted = VM_USER_PAGES(mach_vm_ctl_page_free_wanted());", after)
+        self.assertIn("pages_wanted = VM_USER_PAGES_ROUND(pages_wanted);", after)
+        self.assertIn("pages_reclaimed = VM_USER_PAGES(pages_reclaimed);", after)
+
+        # host statistics: counts of pages converted, events not; the wired count after its MTE adjustment
+        stats = "".join(a for b, a in hunks if "\tstat->" in b)
+        for field in ("free_count", "active_count", "inactive_count", "zero_fill_count", "reactivations", "pageins",
+                      "pageouts", "purges", "speculative_count", "throttled_count", "compressor_page_count",
+                      "compressions", "decompressions", "swapins", "swapouts", "external_page_count",
+                      "internal_page_count", "total_uncompressed_pages_in_compressor", "swapped_count"):
+            self.assertRegex(stats, rf"\tstat->{field} = VM_USER_PAGES\(", field)
+        self.assertRegex(stats, r"\tstat->purgeable_count =\n\t +VM_STATISTICS_TRUNCATE_TO_32_BIT\(VM_USER_PAGES\(")
+        for field in ("faults", "cow_faults", "lookups", "hits"):
+            self.assertIn(f"\tstat->{field} = host_vm_stat.{field};\n", stats)
+        self.assertIn("stat->wire_count -= mteinfo_tag_storage_active_zero_locked();\n#endif /* HAS_MTE */\n"
+                      "\tstat->wire_count = VM_USER_PAGES(stat->wire_count);\n", stats)
+        stat32 = "".join(a for b, a in hunks if "stat32->" in b)
+        for field in ("free_count", "inactive_count", "wire_count", "zero_fill_count", "reactivations", "pageins",
+                      "pageouts"):
+            self.assertRegex(stat32, rf"\tstat32->{field} = VM_STATISTICS_TRUNCATE_TO_32_BIT\(VM_USER_PAGES\(", field)
+        self.assertIn("\t\tstat32->active_count = VM_USER_PAGES(stat32->active_count);\n", stat32)
+        # jetsam snapshot entries
+        self.assertEqual(after.count("/ PAGE_MAX_SIZE);"), 10)
+        self.assertEqual(after.count("= VM_USER_PAGES((uint64_t)"), 6)
+
+        # region queries: the caller's page size also on a 4 KiB kernel; the ulock key is the 4 KiB page
+        self.assertIn("\tif (PAGE_SIZE == (4096)) {\n\t\t/* x86_64 and 4k watches: always use 4k */\n", before)
+        self.assertNotIn("x86_64 and 4k watches", after)
+        self.assertIn("\t           (int)-1, /* effective_page_shift: unspecified */\n", before)
+        self.assertRegex(after, r"\n\t           PAGE_SHIFT, /\* [^\n]*ulock")
+        self.assertEqual(after.count("vm_map_region_top_walk(ctx->vmlc_map, entry, "), 2)
+
+        params = "\n".join(one(rf"\n(#define {m}\b(?:[^\n]*\\\n)*[^\n]*)") for m in
+                           ("VM_USER_PAGES_SHIFT", "VM_USER_PAGES", "VM_USER_PAGES_ROUND"))
+        sysctl_macros = "\n".join(one(rf"\n(#define {m}\(parent(?:[^\n]*\\\n)*[^\n]*)") for m in
+                                  ("SYSCTL_USER_PAGES", "SYSCTL_SCALABLE_COUNTER_USER_PAGES"))
+        handlers = "\n".join(one(rf"\n(int\n{h} SYSCTL_HANDLER_ARGS\n\{{\n.*?\n\}}\n)", flags=re.S) for h in
+                             ("scalable_counter_user_pages_sysctl_handler", "user_pages_sysctl_handler"))
+        top = one(r"\n(\t\tint shift = vm_self_region_page_shift\(map\) - PAGE_SHIFT;\n\t\tif \(shift > 0\) \{\n.*?\n\t\t\}\n)",
+                  flags=re.S)
+        fold = one(r"\n(static void\nvm_map_region_walk_fold\(\n.*?\n\}\n)", flags=re.S)
+        step_size = one(r"\n(\tstep_size = [^\n]+\n)")
+        trunc = one(r"\n(\toffset = vm_map_trunc_page\(offset, step_size - 1\);\n)")
+        walk_loop = one(r"\n(\t\tfor \(last_offset = offset \+ range;\n\t\t    offset < last_offset;\n\t\t    offset \+= step_size, va \+= step_size\) \{\n)")
+        walk_fold = one(r"\n(\t\t\tif \(step_size != effective_page_size &&\n.*?\n\t\t\t\}\n)", flags=re.S)
+        self.assertIn("\tvm_page_disposition_t   disp,\n\tboolean_t               more_of_page)\n", after)
+        more = one(r"\n\t\tbasic_info = \(vm_page_info_basic_t\)info_addr;\n(\t\tif \(more_of_page\) \{\n.*?\n\t\t\}\n)"
+                   r"\t\tbasic_info->disposition = disp;\n", flags=re.S)
+        step = one(r"\n(\tstep = effective_page_size;\n\tif \(effective_page_shift <= VM_MAP_PAGE_SHIFT\(original_map\)\) \{\n.*?\n\t\}\n)",
+                   flags=re.S)
+        populate_call = one(r"\n\t\t\tvm_map_page_info_populate\(flavor, \(uintptr_t\)info,\n\t\t\t    \(vm_object_id_t\)VM_KERNEL_ADDRHASH\(curr_object\),\n"
+                            r"\t\t\t    curr_object_offs \+ offset_in_page,\n\t\t\t    object_ref, depth, disposition,\n\t\t\t    ([^\n]+)\);\n")
+        advance = one(r"\n(\t\t\tcurr_s_offset \+= step;\n\t\t\tif \(\(curr_s_offset & effective_page_mask\) == 0\) \{\n\t\t\t\tinfo  \+= stride;\n\t\t\t\}\n)(?=\n\t\t\t/\*)")
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define PAGE_SHIFT 12
+#define PAGE_SIZE 4096
+#define PAGE_MAX_SHIFT 14
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define FALSE 0
+typedef int boolean_t;
+typedef unsigned int mach_msg_type_number_t;
+typedef uint64_t vm_map_offset_t, vm_object_offset_t, vm_object_id_t;
+typedef unsigned int os_ref_count_t;
+typedef int vm_page_disposition_t;
+@PARAMS@
+
+/* sysctl: the oid an SYSCTL_PROC makes, and what the handler copies out */
+struct oid { unsigned kind; void *arg1; int arg2; int (*handler)(void *, void *, int, void *); const char *fmt; };
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, void *req)
+#define SYSCTL_PROC(parent, nbr, name, access, ptr, arg, handler, fmt, descr) \
+    static const struct oid oid_##name = {(access), (ptr), (arg), (handler), (fmt)}
+enum { CTLTYPE_INT = 2, CTLTYPE_QUAD = 4, CTLFLAG_RD = 0x80000000, CTLFLAG_LOCKED = 0x00800000 };
+static uint64_t out_value;
+static size_t out_len;
+#define SYSCTL_OUT(req, p, len) ((void)(req), out_len = (len), memcpy(&out_value, (p), (len)), 0)
+typedef uint64_t *scalable_counter_t;
+static uint64_t counter_load(scalable_counter_t *c) { return **c; }
+int user_pages_sysctl_handler SYSCTL_HANDLER_ARGS;
+int scalable_counter_user_pages_sysctl_handler SYSCTL_HANDLER_ARGS;
+@SYSCTL_MACROS@
+@HANDLERS@
+static unsigned int free_count = 0x2fffff;
+static uint64_t swap_count = 0x500000003ull;
+static uint64_t percpu = 0x10007, *purgeable = &percpu;
+SYSCTL_USER_PAGES(_vm, page_free_count, free_count, "");
+SYSCTL_USER_PAGES(_vm, pages_swap, swap_count, "");
+SYSCTL_SCALABLE_COUNTER_USER_PAGES(_vm, page_purgeable_count, purgeable, "");
+
+/* region walk: the extended counts of one entry, looked up per 4 KiB page */
+struct vm_region_extended_info {
+    unsigned int pages_resident, pages_shared_now_private, pages_swapped_out, pages_dirtied, pages_reusable;
+};
+typedef struct vm_region_extended_info *vm_region_extended_info_t;
+#define VM_REGION_EXTENDED_INFO_COUNT 15
+enum { RES = 1, DIRTY = 2, SWAPPED = 4, REUSABLE = 8, SHARED_NOW_PRIVATE = 16 };
+static int kpage[256];                         /* the state of each 4 KiB page of the entry from va 0 */
+static void look(vm_region_extended_info_t e, vm_map_offset_t va) {
+    int k = kpage[va >> PAGE_SHIFT];
+    e->pages_resident += !!(k & RES);
+    e->pages_dirtied += !!(k & DIRTY);
+    e->pages_swapped_out += !!(k & SWAPPED);
+    e->pages_reusable += !!(k & REUSABLE);
+    e->pages_shared_now_private += !!(k & SHARED_NOW_PRIVATE);
+}
+@FOLD@
+static void region_walk(int effective_page_shift, vm_map_offset_t va, vm_object_offset_t offset,
+    vm_object_offset_t range, vm_region_extended_info_t extended, mach_msg_type_number_t count) {
+    int effective_page_size = 1 << effective_page_shift;
+    vm_map_offset_t effective_page_mask = effective_page_size - 1, last_offset;
+    int step_size;
+#define vm_map_trunc_page(x, m) ((x) & ~(vm_map_offset_t)(m))
+@STEP_SIZE@@TRUNC@
+    struct vm_region_extended_info before = *extended;
+@WALK_LOOP@
+        look(extended, va);
+@WALK_FOLD@
+    }
+}
+
+/* page range query: one info per page of the caller's */
+typedef struct { int disposition, ref_count; vm_object_id_t object_id; vm_object_offset_t offset; int depth; }
+    vm_page_info_basic_data_t, *vm_page_info_basic_t;
+typedef int vm_page_info_flavor_t;
+#define VM_PAGE_INFO_BASIC 1
+static void vm_map_page_info_populate(vm_page_info_flavor_t flavor, uintptr_t info_addr, vm_object_id_t object_id,
+    vm_object_offset_t offset, os_ref_count_t ref_count, int depth, vm_page_disposition_t disp, boolean_t more_of_page) {
+    vm_page_info_basic_t basic_info;
+    switch (flavor) {
+    case VM_PAGE_INFO_BASIC:
+        basic_info = (vm_page_info_basic_t)info_addr;
+@MORE@
+        basic_info->disposition = disp;
+        basic_info->ref_count = ref_count;
+        basic_info->depth = depth;
+        basic_info->object_id = object_id;
+        basic_info->offset = offset;
+        break;
+    }
+}
+static void range_info(int effective_page_shift, int map_shift, vm_map_offset_t start, vm_map_offset_t end,
+    vm_page_info_basic_data_t *out) {
+    struct { int shift; } m = {map_shift}, *original_map = &m;
+#define VM_MAP_PAGE_SHIFT(map) ((map)->shift)
+    int effective_page_size = 1 << effective_page_shift;
+    vm_map_offset_t effective_page_mask = effective_page_size - 1, step, curr_s_offset = start;
+    char *info = (char *)out;
+    size_t stride = sizeof(*out);
+    vm_page_info_flavor_t flavor = VM_PAGE_INFO_BASIC;
+@STEP@
+    while (curr_s_offset < end) {
+        int disposition = kpage[curr_s_offset >> PAGE_SHIFT];
+        vm_map_page_info_populate(flavor, (uintptr_t)info, 7, curr_s_offset, 3, 0, disposition,
+            @POPULATE_ARG@);
+@ADVANCE@
+    }
+}
+
+static void top(int effective_page_shift, unsigned *private_pages, unsigned *shared_pages) {
+    struct { unsigned private_pages_resident, shared_pages_resident; } t = {*private_pages, *shared_pages}, *top = &t;
+    int map = effective_page_shift;
+#define vm_self_region_page_shift(m) (m)
+@TOP@
+    *private_pages = top->private_pages_resident;
+    *shared_pages = top->shared_pages_resident;
+}
+
+int main(void) {
+    assert(VM_USER_PAGES(0u) == 0 && VM_USER_PAGES(7u) == 1 && VM_USER_PAGES(8u) == 2);
+    assert(VM_USER_PAGES_ROUND(0u) == 0 && VM_USER_PAGES_ROUND(1u) == 1 && VM_USER_PAGES_ROUND(5u) == 2);
+    assert(VM_USER_PAGES(0xffffffffu) == 0x3fffffffu && VM_USER_PAGES(1ull << 40) == 1ull << 38);
+
+    /* 32-bit counts read as unsigned int, 64-bit ones as quads; both in 16 KiB pages */
+    assert(oid_page_free_count.kind == (CTLFLAG_RD | CTLFLAG_LOCKED | CTLTYPE_INT) && oid_page_free_count.arg2 == 4);
+    assert(!strcmp(oid_page_free_count.fmt, "IU"));
+    assert(oid_page_free_count.handler(0, oid_page_free_count.arg1, oid_page_free_count.arg2, 0) == 0);
+    assert(out_len == 4 && (uint32_t)out_value == 0x2fffff >> 2);
+    assert(oid_pages_swap.kind == (CTLFLAG_RD | CTLFLAG_LOCKED | CTLTYPE_QUAD) && !strcmp(oid_pages_swap.fmt, "QU"));
+    assert(oid_pages_swap.handler(0, oid_pages_swap.arg1, oid_pages_swap.arg2, 0) == 0);
+    assert(out_len == 8 && out_value == 0x500000003ull >> 2);
+    assert(oid_page_purgeable_count.kind == (CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED));
+    assert(oid_page_purgeable_count.handler(0, oid_page_purgeable_count.arg1, 0, 0) == 0);
+    assert(out_len == 8 && out_value == 0x10007 >> 2);
+
+    /* each 16 KiB page i of a 1 MiB entry has its own mix of 4 KiB pages */
+    unsigned seed = 1;
+    for (int k = 0; k < 256; k++) {
+        seed = seed * 1103515245 + 12345;
+        kpage[k] = (seed >> 16) % 5 ? 0 : (seed >> 20) & 31;
+    }
+    kpage[0] = kpage[1] = kpage[2] = kpage[3] = RES | DIRTY;           /* a page wholly resident */
+    kpage[5] = RES; kpage[9] = RES; kpage[13] = RES; kpage[4] = kpage[6] = kpage[7] = 0;
+    for (int k = 8; k < 16; k++) kpage[k] &= RES;
+    for (vm_object_offset_t first = 0; first < 0x40000; first += 0x4000) {
+        for (vm_object_offset_t range = 0x4000; first + range <= 0x100000; range += 0x14000) {
+            for (int legacy = 0; legacy < 2; legacy++) {
+                mach_msg_type_number_t count = legacy ? 9 : VM_REGION_EXTENDED_INFO_COUNT;
+                struct vm_region_extended_info e = {0}, want = {0};
+                region_walk(14, first, first, range, &e, count);
+                for (vm_map_offset_t page = first; page < first + range; page += 0x4000) {
+                    int any = 0;
+                    for (int k = 0; k < 4; k++) any |= kpage[(page >> PAGE_SHIFT) + k];
+                    want.pages_resident += !!(any & RES);
+                    want.pages_dirtied += !!(any & DIRTY);
+                    want.pages_swapped_out += !!(any & SWAPPED);
+                    want.pages_shared_now_private += !!(any & SHARED_NOW_PRIVATE);
+                    if (!legacy) want.pages_reusable += !!(any & REUSABLE);
+                    else for (int k = 0; k < 4; k++) want.pages_reusable += !!(kpage[(page >> PAGE_SHIFT) + k] & REUSABLE);
+                }
+                assert(!memcmp(&e, &want, sizeof(e)));
+                /* a caller of 4 KiB pages: each 4 KiB page, as before */
+                struct vm_region_extended_info e4 = {0};
+                region_walk(12, first, first, range, &e4, count);
+                unsigned res4 = 0;
+                for (vm_map_offset_t a = first; a < first + range; a += 0x1000) res4 += !!(kpage[a >> PAGE_SHIFT] & RES);
+                assert(e4.pages_resident == res4);
+            }
+        }
+    }
+    struct vm_region_extended_info e = {0};
+    region_walk(14, 0, 0, 0x4000, &e, VM_REGION_EXTENDED_INFO_COUNT);
+    assert(e.pages_resident == 1 && e.pages_dirtied == 1);          /* four 4 KiB pages of one page: 1 */
+    e = (struct vm_region_extended_info){0};
+    region_walk(14, 0x4000, 0x4000, 0xc000, &e, VM_REGION_EXTENDED_INFO_COUNT);
+    assert(e.pages_resident == 3);                       /* at least 4 KiB resident in each of 3 pages: 3, not 1 */
+
+    /* page range: one entry per 16 KiB page, the union of its 4 KiB pages, the rest from the first of them */
+    vm_page_info_basic_data_t info[64];
+    memset(info, 0xa5, sizeof(info));
+    range_info(14, 14, 0x8000, 0x8000 + 0x4000 * 60, info);
+    for (int i = 0; i < 60; i++) {
+        int any = 0;
+        for (int k = 0; k < 4; k++) any |= kpage[8 + i * 4 + k];
+        assert(info[i].disposition == any && info[i].ref_count == 3 && info[i].offset == 0x8000 + 0x4000ull * i);
+    }
+    assert(info[60].ref_count == (int)0xa5a5a5a5);
+    /* a caller asking for 4 KiB pages, and one of 16 KiB looking at a map of 4 KiB pages: one look per entry */
+    range_info(12, 14, 0, 0x10000, info);
+    for (int i = 0; i < 16; i++) assert(info[i].disposition == kpage[i] && info[i].offset == 0x1000ull * i);
+    range_info(14, 12, 0, 0x10000, info);
+    for (int i = 0; i < 4; i++) assert(info[i].disposition == kpage[i * 4] && info[i].offset == 0x4000ull * i);
+
+    /* top info: whole objects, rounded up to the caller's pages */
+    unsigned priv = 5, shared = 0;
+    top(14, &priv, &shared);
+    assert(priv == 2 && shared == 0);
+    priv = 4; shared = 9;
+    top(14, &priv, &shared);
+    assert(priv == 1 && shared == 3);
+    priv = 5; shared = 9;
+    top(12, &priv, &shared);
+    assert(priv == 5 && shared == 9);
+    return 0;
+}
+""".replace("@PARAMS@", params).replace("@SYSCTL_MACROS@", sysctl_macros).replace("@HANDLERS@", handlers)
+           .replace("@FOLD@", fold).replace("@STEP_SIZE@", step_size).replace("@TRUNC@", trunc)
+           .replace("@WALK_LOOP@", walk_loop).replace("@WALK_FOLD@", walk_fold).replace("@MORE@", more)
+           .replace("@STEP@", step).replace("@POPULATE_ARG@", populate_call).replace("@ADVANCE@", advance)
+           .replace("@TOP@", top))
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * opd-vm16k-check: checks what XNU patches 0080-0082 change for the 16 KiB pages of 64-bit processes on a kernel
+ * opd-vm16k-check: checks what XNU patches 0080-0083 change for the 16 KiB pages of 64-bit processes on a kernel
  * of 4 KiB pages. A Mac gives the same answers.
  *
  *   opd-vm16k-check DIR          a mapped file reads zeros past its end up to its 16 KiB page end and SIGBUS after,
@@ -8,6 +8,10 @@
  *                                message memory carries none of the sender's memory around it (0081)
  *   opd-vm16k-check --shm        64 System V segments of 5000 bytes made and removed, then one more (0082); on a
  *                                kernel without 0082 this leaves shmget() failing with ENOMEM until restart
+ *   opd-vm16k-check --pages      every page size user space sees is 16 KiB, counts of pages are in such pages
+ *                                (host statistics, vm.pages, vm.page_free_count), and a region reports a 16 KiB page
+ *                                once for any of its 4 KiB pages (vm_region, proc_pidinfo, mach_vm_page_range_query)
+ *                                (0083). It only reads.
  *   opd-vm16k-check --kleak N    N calls that send 128 KiB of properties out of line to the kernel (0081); on a kernel
  *                                without 0081 each loses up to 24 KiB of kernel address space and a map entry.
  *                                Compare the in-use count of `sudo zprint | grep VM.map.entries` before and after.
@@ -18,7 +22,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -27,6 +33,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static sigjmp_buf jb;
@@ -229,6 +236,117 @@ static void kleak(long n) {
 	IOObjectRelease(root);
 }
 
+static uint64_t sysctl_u64(const char *name) {
+	uint64_t v = 0;
+	size_t len = sizeof(v);
+	if (sysctlbyname(name, &v, &len, NULL, 0) != 0) {
+		printf("  %s: not available\n", name);
+		return 0;
+	}
+	return len == sizeof(uint32_t) ? (uint32_t)v : v;
+}
+
+// a over b within [lo, hi]
+static int ratio_in(double a, double b, double lo, double hi) { return b > 0 && a / b >= lo && a / b <= hi; }
+
+static void page_sizes(void) {
+	vm_size_t host = 0;
+	host_page_size(mach_host_self(), &host);
+	uint64_t vm = sysctl_u64("vm.pagesize"), hw = sysctl_u64("hw.pagesize");
+	printf("  getpagesize %d vm_page_size %lu vm_kernel_page_size %lu host_page_size %lu vm.pagesize %llu "
+	    "hw.pagesize %llu\n", getpagesize(), (unsigned long)vm_page_size, (unsigned long)vm_kernel_page_size,
+	    (unsigned long)host, vm, hw);
+	expect(getpagesize() == 0x4000 && vm_page_size == 0x4000 && vm_kernel_page_size == 0x4000 && host == 0x4000 &&
+	    vm == 0x4000 && hw == 0x4000, "every page size user space sees is 16 KiB");
+}
+
+static void page_counts(void) {
+	uint64_t mem = sysctl_u64("hw.memsize"), pagesize = sysctl_u64("vm.pagesize");
+	uint64_t pages = sysctl_u64("vm.pages");
+	printf("  hw.memsize %llu, vm.pages %llu x vm.pagesize %llu = %llu\n", mem, pages, pagesize, pages * pagesize);
+	expect(ratio_in((double)(pages * pagesize), (double)mem, 0.8, 1.0), "vm.pages x vm.pagesize is the memory");
+
+	vm_statistics64_data_t s64;
+	mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+	kern_return_t kr = host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&s64, &n);
+	uint64_t sum = (uint64_t)s64.free_count + s64.active_count + s64.inactive_count + s64.wire_count +
+	    s64.throttled_count + s64.compressor_page_count;
+	printf("  host_statistics64: free %u active %u inactive %u wired %u throttled %u compressor %u; "
+	    "x vm_kernel_page_size = %llu\n", s64.free_count, s64.active_count, s64.inactive_count, s64.wire_count,
+	    s64.throttled_count, s64.compressor_page_count, sum * vm_kernel_page_size);
+	expect(kr == KERN_SUCCESS && ratio_in((double)(sum * vm_kernel_page_size), (double)mem, 0.8, 1.05),
+	    "host_statistics64 pages x vm_kernel_page_size is the memory");
+
+	vm_statistics_data_t s32;
+	n = HOST_VM_INFO_COUNT;
+	kr = host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t)&s32, &n);
+	uint64_t wired32 = s32.wire_count, wired64 = s64.wire_count;
+	uint64_t free_sysctl = sysctl_u64("vm.page_free_count") + sysctl_u64("vm.page_speculative_count");
+	uint64_t internal = sysctl_u64("vm.page_pageable_internal_count");
+	printf("  host_statistics wired %llu; vm.page_free_count + vm.page_speculative_count %llu; "
+	    "vm.page_pageable_internal_count %llu, internal_page_count %u\n", wired32, free_sysctl, internal,
+	    s64.internal_page_count);
+	// the counts move between the reads; a count in 4 KiB pages is 4 times the others
+	expect(kr == KERN_SUCCESS && ratio_in((double)wired32, (double)wired64, 0.5, 2.0) &&
+	    ratio_in((double)internal, (double)s64.internal_page_count, 0.5, 2.0) &&
+	    (free_sysctl + s64.free_count < 0x4000 || ratio_in((double)free_sysctl, (double)s64.free_count, 0.25, 4.0)),
+	    "host_statistics and the vm.page_*_count sysctls count in the same pages");
+}
+
+// A region of 4 pages of 16 KiB, of its own (its tag keeps it from joining a neighbour), with the 4 KiB parts in
+// `touched` written: what vm_region, proc_pidinfo and mach_vm_page_range_query report for it. VM_REGION_TOP_INFO
+// counts the resident pages of the whole object; on a kernel of 4 KiB pages that is their number in 16 KiB, rounded
+// up, which can be less than the pages they are in (top_min).
+static void region_case(const char *what, const int *touched, int ntouched, unsigned want, unsigned top_min) {
+	mach_vm_address_t a = 0;
+	mach_vm_size_t size = 0x10000;
+	if (mach_vm_allocate(mach_task_self(), &a, size, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_16))) {
+		printf("mach_vm_allocate failed\n");
+		exit(2);
+	}
+	for (int i = 0; i < ntouched; i++) ((volatile char *)a)[touched[i] * 0x1000] = 1;
+
+	mach_vm_address_t ra = a;
+	mach_vm_size_t rsize = 0;
+	mach_port_t obj = MACH_PORT_NULL;
+	vm_region_extended_info_data_t ext = {0};
+	mach_msg_type_number_t n = VM_REGION_EXTENDED_INFO_COUNT;
+	kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rsize, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ext,
+	    &n, &obj);
+	vm_region_top_info_data_t top = {0};
+	mach_vm_address_t ta = a;
+	mach_vm_size_t tsize = 0;
+	n = VM_REGION_TOP_INFO_COUNT;
+	kr |= mach_vm_region(mach_task_self(), &ta, &tsize, VM_REGION_TOP_INFO, (vm_region_info_t)&top, &n, &obj);
+	struct proc_regioninfo pri = {0};
+	int got = proc_pidinfo(getpid(), PROC_PIDREGIONINFO, a, &pri, sizeof(pri));
+	int disp[16] = {0};
+	mach_vm_size_t ndisp = 16;
+	kr |= mach_vm_page_range_query(mach_task_self(), a, size, (mach_vm_address_t)disp, &ndisp);
+	unsigned present = 0;
+	for (mach_vm_size_t i = 0; i < ndisp && i < 16; i++) present += (disp[i] & VM_PAGE_QUERY_PAGE_PRESENT) != 0;
+	printf("  %s: region 0x%llx+0x%llx resident %u dirtied %u; top private %u; pidinfo resident %u; "
+	    "page_range_query %llu pages, %u present\n", what, ra, rsize, ext.pages_resident, ext.pages_dirtied,
+	    top.private_pages_resident, got == sizeof(pri) ? pri.pri_pages_resident : 0u, ndisp, present);
+	char line[200];
+	snprintf(line, sizeof(line), "region of 4 x 16 KiB, %s: %u pages resident everywhere", what, want);
+	expect(kr == KERN_SUCCESS && ra == a && rsize == size && ext.pages_resident == want && ext.pages_dirtied == want &&
+	    top.private_pages_resident >= top_min && top.private_pages_resident <= want && got == sizeof(pri) && pri.pri_pages_resident == want && ndisp == 4 &&
+	    present == want, line);
+	mach_vm_deallocate(mach_task_self(), a, size);
+}
+
+static void pages(void) {
+	page_sizes();
+	page_counts();
+	static const int first_page[] = {0, 1, 2, 3};
+	static const int each_page[] = {1, 5, 9, 13};
+	static const int one[] = {6};
+	region_case("all 4 KiB of the first 16 KiB written", first_page, 4, 1, 1);
+	region_case("one 4 KiB of each 16 KiB written", each_page, 4, 4, 1);
+	region_case("one 4 KiB written", one, 1, 1, 1);
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	struct sigaction sa = {0};
@@ -238,6 +356,8 @@ int main(int argc, char **argv) {
 	printf("getpagesize=%d vm_kernel_page_size=%lu\n", getpagesize(), (unsigned long)vm_kernel_page_size);
 	if (argc > 1 && !strcmp(argv[1], "--shm")) {
 		shm();
+	} else if (argc > 1 && !strcmp(argv[1], "--pages")) {
+		pages();
 	} else if (argc > 2 && !strcmp(argv[1], "--kleak")) {
 		kleak(atol(argv[2]));
 	} else {
