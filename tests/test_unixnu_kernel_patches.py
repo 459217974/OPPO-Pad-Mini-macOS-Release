@@ -2625,6 +2625,99 @@ int main(void) {
 }
 """.replace("@FUNC@", func).replace("@OLAST@", olast))
 
+    def test_file_pageout_drops_stores_past_end_in_last_16k(self) -> None:
+        """A shared writable map can store into the zero pages past a file's end in its last 16 KiB page. The file
+        system fails to page out an offset at or past the end, so vnode_pageout() drops those dirty pages from a request
+        without a UPL before the file system sees it, and leaves them to it if the file has grown over them."""
+        name = "0080-opd2515-vm-file-zeros-past-end-in-last-16k.patch"
+        hunks = _patch_hunks(name)
+        after = "".join(a for _, a in hunks)
+        func = after[after.index("static upl_size_t\nvnode_pageout_after_end(\n"):]
+        func = func[:func.index("\n}\n") + 3]
+        # first thing for a request without a UPL, before either way of calling the file system
+        call = ("\t\tsize = vnode_pageout_after_end(vp, f_offset, size, flags);\n\t\tif (size == 0) {\n\t\t\tgoto out;\n"
+                "\t\t}\n\t\tisize = (int)size;\n")
+        site = next(a for b, a in hunks if "VFC_VFSVNOP_PAGEOUTV2" in b)
+        self.assertTrue(site.startswith("\tif (upl == NULL) {\n\t\tint                     request_flags;\n\n" + call), site)
+        self.assertLess(site.index(call), site.index("VFC_VFSVNOP_PAGEOUTV2"))
+        self._run_c(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define PAGE_SIZE 4096
+#define PAGE_MASK 4095
+#define PAGE_MAX_MASK 16383ull
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define round_page_64(x) (((uint64_t)(x) + PAGE_MASK) & ~(uint64_t)PAGE_MASK)
+#define vm_map_round_page(x, pgmask) (((uint64_t)(x) + (pgmask)) & ~(uint64_t)(pgmask))
+typedef uint64_t vm_object_offset_t;
+typedef uint32_t upl_size_t;
+enum { KERN_SUCCESS = 0, UPL_MSYNC = 0x10, UPL_IOSYNC = 0x20, UPL_UBC_MSYNC = 0x100, UPL_UBC_PAGEOUT = 0x200,
+       UPL_RET_ONLY_DIRTY = 0x400, VM_KERN_MEMORY_FILE = 3, UPL_ABORT_FREE_ON_EMPTY = 1, UPL_ABORT_DUMP_PAGES = 2 };
+/* a file's size and the one UPL taken on its cache */
+struct vnode { uint64_t size, grows_to; bool fail, null_upl, held; uint64_t start; upl_size_t len; int flags, aborts, abort_flags; };
+typedef struct vnode *upl_t;
+typedef struct vnode upl_page_info_t;
+static uint64_t ubc_getsize(struct vnode *vp) { return vp->size; }
+static int ubc_create_upl_kernel(struct vnode *vp, uint64_t off, upl_size_t size, upl_t *upl, upl_page_info_t **pl,
+    int flags, int tag) {
+    assert(!vp->held && !(off & PAGE_MASK) && size && !(size & PAGE_MASK) && tag == VM_KERN_MEMORY_FILE);
+    vp->start = off; vp->len = size; vp->flags = flags;
+    *upl = NULL;
+    if (vp->fail) return 5;
+    if (vp->grows_to) vp->size = vp->grows_to;          /* a write extends the file before the UPL is held */
+    if (vp->null_upl) return KERN_SUCCESS;
+    vp->held = true;
+    *upl = *pl = vp;
+    return KERN_SUCCESS;
+}
+static void ubc_upl_abort_range(upl_t upl, upl_size_t off, upl_size_t size, int flags) {
+    assert(upl->held && !off && size == upl->len);
+    upl->held = false; upl->aborts++; upl->abort_flags = flags;
+}
+@FUNC@
+
+int main(void) {
+    for (uint64_t fsize = 0; fsize <= 0x24000; fsize += 0x400) {
+        const uint64_t past = round_page_64(fsize), end16 = vm_map_round_page(fsize, PAGE_MAX_MASK);
+        for (uint64_t off = 0; off < 0x28000; off += PAGE_SIZE) {
+            for (upl_size_t size = PAGE_SIZE; size <= 0x8000; size += PAGE_SIZE) {
+                for (int msync = 0; msync < 2; msync++) {
+                    const int flags = msync ? UPL_MSYNC : UPL_IOSYNC;
+                    const uint64_t start = MAX(off, past);
+                    const bool drop = start < off + size && off + size <= end16;
+                    struct vnode f = {.size = fsize};
+                    upl_size_t left = vnode_pageout_after_end(&f, off, size, flags);
+                    if (!drop) {                         /* all left to the file system, the cache untouched */
+                        assert(left == size && !f.len && !f.aborts);
+                        continue;
+                    }
+                    /* the dirty pages from the end's page on are held and dropped; the file system gets the rest */
+                    assert(left == start - off && f.start == start && f.len == off + size - start && !f.held);
+                    assert(f.flags == ((msync ? UPL_UBC_MSYNC : UPL_UBC_PAGEOUT) | UPL_RET_ONLY_DIRTY));
+                    assert(f.aborts == 1 && f.abort_flags == (UPL_ABORT_DUMP_PAGES | UPL_ABORT_FREE_ON_EMPTY));
+                    struct vnode grown = {.size = fsize, .grows_to = start + 1};
+                    assert(vnode_pageout_after_end(&grown, off, size, flags) == size);
+                    assert(grown.aborts == 1 && grown.abort_flags == UPL_ABORT_FREE_ON_EMPTY && !grown.held);
+                    struct vnode failed = {.size = fsize, .fail = true}, none = {.size = fsize, .null_upl = true};
+                    assert(vnode_pageout_after_end(&failed, off, size, flags) == size && !failed.aborts);
+                    assert(vnode_pageout_after_end(&none, off, size, flags) == size && !none.aborts);
+                }
+            }
+        }
+    }
+    /* the tablet's 5000-byte file: the pageout of 0x2000 or 0x3000 is dropped, an msync of 0x1000-0x4000 writes the
+     * page with the end only, 0x4000 on is the file system's as before */
+    struct vnode a = {.size = 5000}, b = {.size = 5000}, c = {.size = 5000}, d = {.size = 5000};
+    assert(vnode_pageout_after_end(&a, 0x2000, PAGE_SIZE, UPL_IOSYNC) == 0 && a.aborts == 1);
+    assert(vnode_pageout_after_end(&b, 0x3000, PAGE_SIZE, 0) == 0 && b.aborts == 1);
+    assert(vnode_pageout_after_end(&c, 0x1000, 0x3000, UPL_MSYNC) == 0x1000 && c.start == 0x2000 && c.len == 0x2000);
+    assert(vnode_pageout_after_end(&d, 0x4000, PAGE_SIZE, 0) == PAGE_SIZE && !d.aborts);
+    return 0;
+}
+""".replace("@FUNC@", func))
+
     def test_copies_keep_to_the_pages_of_each_map(self) -> None:
         """Memory copied in from a 64-bit process is held as whole 16 KiB pages. Out-of-line memory of a message is
         mapped as it is only when it is aligned to the receiver's pages; a copy put into kernel_map keeps only the 4 KiB

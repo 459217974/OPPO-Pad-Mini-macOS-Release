@@ -3,9 +3,9 @@
  * opd-vm16k-check: checks what XNU patches 0080-0082 change for the 16 KiB pages of 64-bit processes on a kernel
  * of 4 KiB pages. A Mac gives the same answers.
  *
- *   opd-vm16k-check DIR          a mapped file reads zeros past its end up to its 16 KiB page end and SIGBUS after
- *                                (0080); out-of-line message memory carries none of the sender's memory around it
- *                                (0081)
+ *   opd-vm16k-check DIR          a mapped file reads zeros past its end up to its 16 KiB page end and SIGBUS after,
+ *                                and what a shared map stores there never reaches the file (0080); out-of-line
+ *                                message memory carries none of the sender's memory around it (0081)
  *   opd-vm16k-check --shm        64 System V segments of 5000 bytes made and removed, then one more (0082); on a
  *                                kernel without 0082 this leaves shmget() failing with ENOMEM until restart
  *   opd-vm16k-check --kleak N    N calls that send 128 KiB of properties out of line to the kernel (0081); on a kernel
@@ -101,6 +101,53 @@ static void eof_resize(const char *dir) {
 	expect(z == 0 && a == 'A' && b == 0 && c == 0 && d == 0 && e == 0 && f == 'B',
 	    "a file that shrinks and grows reads zeros past its end and its own data after a write");
 	munmap(m, 0x4000);
+	close(fd);
+	unlink(path);
+}
+
+// 0: stored, -1: signal
+static int poke(volatile char *p, char v) {
+	got_sig = 0;
+	if (sigsetjmp(jb, 1) == 0) { *p = v; return 0; }
+	return -1;
+}
+
+// A shared writable map of a 5000-byte file stores past its end in its last 16 KiB page. msync() writes the file up
+// to its end only, and its size stays. A Mac keeps the stored bytes in its cache until the page goes (MS_INVALIDATE)
+// and they never reach the file; a kernel of 4 KiB pages drops the pages wholly past the end at the msync() (0080).
+static void eof_write(const char *dir, int grow) {
+	char path[512], buf[16];
+	snprintf(path, sizeof(path), "%s/vm16k2-write.bin", dir);
+	int fd = make_file(path, 5000, 'A');
+	char *m = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) { perror("mmap"); exit(2); }
+	int st = poke(m + 4999, 'B') | poke(m + 6000, 'W') | poke(m + 8192, 'W') | poke(m + 12288, 'W');
+	int ms = msync(m, 0x4000, MS_SYNC);
+	off_t size = lseek(fd, 0, SEEK_END);
+	ssize_t tail = pread(fd, buf, sizeof(buf), 4995), past = pread(fd, buf + 8, 1, 8192);
+	int a = probe(m + 4999), b = probe(m + 8192);
+	munmap(m, 0x4000);
+	int c, d, e;
+	if (grow) {
+		// the file grows over what the map stored: it reads zeros there
+		ftruncate(fd, 20000);
+		char x = 1, y = 1, z = 1;
+		pread(fd, &x, 1, 6000), pread(fd, &y, 1, 8192), pread(fd, &z, 1, 12288);
+		c = x, d = y, e = z;
+	} else {
+		m = mmap(NULL, 0x4000, PROT_READ, MAP_SHARED, fd, 0);
+		ms |= msync(m, 0x4000, MS_INVALIDATE);
+		munmap(m, 0x4000);
+		m = mmap(NULL, 0x4000, PROT_READ, MAP_SHARED, fd, 0);
+		c = probe(m + 6000), d = probe(m + 8192), e = probe(m + 12288);
+		munmap(m, 0x4000);
+	}
+	printf("  stores %d msync %d size %lld pread(4995)=%zd pread(8192)=%zd; map [4999]=%d [8192]=%d (cache); "
+	    "%s: [6000]=%d [8192]=%d [12288]=%d\n", st, ms, (long long)size, tail, past, a, b,
+	    grow ? "grown to 20000" : "after MS_INVALIDATE", c, d, e);
+	expect(!st && !ms && size == 5000 && tail == 5 && buf[4] == 'B' && !past && a == 'B' && !c && !d && !e,
+	    grow ? "stores past the end of a shared map, msync, the file grows: zeros there"
+	         : "stores past the end of a shared map, msync: file unchanged past its end, zeros there once dropped");
 	close(fd);
 	unlink(path);
 }
@@ -201,6 +248,8 @@ int main(int argc, char **argv) {
 		eof_case(dir, 12288, MAP_SHARED, PROT_READ);
 		eof_case(dir, 16384, MAP_SHARED, PROT_READ);
 		eof_resize(dir);
+		eof_write(dir, 0);
+		eof_write(dir, 1);
 		ool(0x1000, 0x40000);
 		ool(0x2000, 0x40000);
 		ool(0x1000, 0x41000);

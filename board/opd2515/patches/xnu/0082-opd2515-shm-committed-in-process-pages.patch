@@ -1,4 +1,4 @@
-shm: shmget() counts a segment in the pages it is taken off in
+shm: shmget() counts a segment in the pages it is taken off in (yzddmr6/onepluspad-2pro-macos)
 
 The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074). shmget() added a segment to
 shm_committed in 4 KiB pages of its size, and shm_deallocate_segment() takes it off in pages of the size rounded to
