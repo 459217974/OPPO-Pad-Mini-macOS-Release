@@ -69,3 +69,4 @@
 0078-opd2515-vm-madvise-mincore-user-pages.patch
 0080-opd2515-vm-file-zeros-past-end-in-last-16k.patch
 0081-opd2515-vm-copies-keep-to-target-pages.patch
+0082-opd2515-shm-committed-in-process-pages.patch

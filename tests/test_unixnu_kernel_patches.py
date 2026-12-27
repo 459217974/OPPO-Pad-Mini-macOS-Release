@@ -2741,6 +2741,52 @@ int main(void) {
 }
 """.replace("@FUNC@", func).replace("@MISALIGNED@", misaligned).replace("@PHYSCOPY@", physcopy))
 
+    def test_shm_committed_in_the_pages_it_is_taken_off_in(self) -> None:
+        """shm_deallocate_segment() takes a segment off shm_committed in pages of its size rounded to the current map's
+        page (16 KiB for a 64-bit process); shmget() counts it rounded the same way, so the count does not go negative
+        and fail later segments with ENOMEM."""
+        name = "0082-opd2515-shm-committed-in-process-pages.patch"
+        patch = (XNU_DIR / name).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\+\+\+ b/(\S+)", patch, re.M), ["bsd/kern/sysv_shm.c"])
+        ((before, after),) = _patch_hunks(name)
+        self.assertIn("\tif (mach_vm_round_page_overflow(uap->size, &total_size)) {\n\t\treturn EINVAL;\n\t}\n"
+                      "\tif ((user_ssize_t)(shm_committed + btoc(total_size)) > shminfo.shmall) {\n", before)
+        rounding = re.search(r"\n\ttotal_size = ([^;]+);\n\tif \(\(user_ssize_t\)\(shm_committed \+ btoc\(total_size\)\) > shminfo\.shmall\) \{\n",
+                             after).group(1)
+        self.assertEqual(rounding, "vm_map_round_page(total_size, vm_map_page_mask(current_map()))")
+        # shm_deallocate_segment() of xnu-12377.121.6, which the series leaves as it is
+        self.assertNotIn("shm_deallocate_segment(struct shmid_kernel", patch)
+        self._run_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#define PGSHIFT 12
+#define NBPG 4096
+#define btoc(x) (((unsigned)(x) + (NBPG - 1)) >> PGSHIFT)
+#define vm_map_round_page(x, pgmask) (((uint64_t)(x) + (pgmask)) & ~(uint64_t)(pgmask))
+static int map_shift;
+#define vm_map_page_mask(m) ((void)(m), (1ull << map_shift) - 1)
+#define current_map() 0
+static unsigned counted(uint64_t segsz) {                      /* shmget(): one memory entry of total_size */
+    uint64_t total_size = vm_map_round_page(segsz, 0xfff);      /* mach_vm_round_page_overflow() */
+    total_size = @ROUNDING@;
+    return btoc(total_size);
+}
+static unsigned taken_off(uint64_t segsz) { return btoc(vm_map_round_page(segsz, vm_map_page_mask(current_map()))); }
+int main(void) {
+    for (map_shift = 12; map_shift <= 14; map_shift += 2) {
+        int shm_committed = 0;
+        for (uint64_t segsz = 1; segsz <= 0x100000; segsz += 0x3ff) {
+            shm_committed += counted(segsz);
+            shm_committed -= taken_off(segsz);
+            assert(shm_committed == 0);
+        }
+    }
+    map_shift = 14;
+    assert(counted(5000) == 4 && btoc(vm_map_round_page(5000, 0xfff)) == 2);    /* xnu's own count: 2 in, 4 out */
+    return 0;
+}
+""".replace("@ROUNDING@", rounding))
+
     def test_file_table_size(self) -> None:
         board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
         size = board["adt"]["defaults"]["u32"]["kern.maxvnodes"]

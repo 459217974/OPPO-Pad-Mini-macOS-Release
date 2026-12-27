@@ -1,0 +1,30 @@
+shm: shmget() counts a segment in the pages it is taken off in
+
+The kernel pages 4 KiB and the maps of 64-bit processes have 16 KiB pages (0074). shmget() added a segment to
+shm_committed in 4 KiB pages of its size, and shm_deallocate_segment() takes it off in pages of the size rounded to
+the current map's page: a 5000-byte segment adds 2 and takes off 4. shm_committed (int) goes negative, and the check
+in shmget() compares it plus the unsigned btoc() of the new size, so it wraps and each later segment smaller than the
+deficit fails with ENOMEM until restart.
+
+shmget() now rounds the size to the current map's page, as shm_deallocate_segment() does, before the check, the
+memory entries and the count. The segment's objects were already whole 16 KiB (0075). Check on the tablet with
+"opd-vm16k-check --shm" (tools/tablet/opd-vm16k-check.c).
+
+From the sysv_shm.c hunk of vm-end-what-programs-map-on-a-page-of-theirs.patch of yzddmr6 (commit 79329200).
+
+diff --git a/bsd/kern/sysv_shm.c b/bsd/kern/sysv_shm.c
+index 0ceac0a..ea55ab1 100644
+--- a/bsd/kern/sysv_shm.c
++++ b/bsd/kern/sysv_shm.c
+@@ -782,6 +782,11 @@ shmget_allocate_segment(struct proc *p, struct shmget_args *uap, int mode,
+ 	if (mach_vm_round_page_overflow(uap->size, &total_size)) {
+ 		return EINVAL;
+ 	}
++	/*
++	 * shm_deallocate_segment() takes the segment off shm_committed in
++	 * pages of the process, which can be larger than the kernel's.
++	 */
++	total_size = vm_map_round_page(total_size, vm_map_page_mask(current_map()));
+ 	if ((user_ssize_t)(shm_committed + btoc(total_size)) > shminfo.shmall) {
+ 		return ENOMEM;
+ 	}
