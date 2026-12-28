@@ -9,7 +9,7 @@
 //   - apps-SMMU:    1 shared 4 KiB live CB (ArmSmmu4KLive) in [8..77], ACTLR=0x103,
 //                   4 NS SIDs {0x1940, 0x1943, 0x1944, 0x1a20} in SMRs >= 10
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
-//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1]
+//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1]
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -52,7 +52,7 @@ extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
 extern char              vt_host_trace[64][112];
 extern volatile uint32_t vt_host_trace_count;
-extern volatile uint32_t vt_host_keep;
+extern volatile uint32_t vt_host_anew, vt_host_keep;
 extern vtwire::KeepCounts vt_host_kept;
 }
 
@@ -1141,6 +1141,14 @@ static bool setVideoKeep(const char *text) {
     return true;
 }
 
+// "video anew", "video anew 0|1": the switch is kern.opd2515.vt_anew's (VtHost.cpp, beginsAnew), printed after a change too. False: neither.
+static bool setVideoAnew(const char *text) {
+    if (*text && (text[0] != ' ' || (text[1] != '0' && text[1] != '1') || text[2])) return false;
+    if (*text) vt_host_anew = static_cast<uint32_t>(text[1] - '0');
+    sm8845_usbcon_printf("\r\n[video] a new session after a drain: %s (after a jump: always)\r\n", vt_host_anew ? "on" : "off");
+    return true;
+}
+
 enum VideoCmd : uint32_t { kCmdNone = 0, kCmdRo = 1, kCmdBoot = 2, kCmdOff = 3, kCmdStatus = 4, kCmdVtOn = 5, kCmdAv1 = 6, kCmdKeep = 7 };
 static volatile uint32_t gPending = kCmdNone;
 static volatile uint32_t gBusy    = 0u;
@@ -1183,6 +1191,7 @@ static int parseVideoCmd(const char *line) {
     if (strcmp(line, "video av1") == 0)       { dispatchVideo(kCmdAv1);    return 1; }
     if (strncmp(line, "video av1 ", 10) == 0) { setVideoAv1(line + 10);    return 1; }
     if (strncmp(line, "video keep", 10) == 0 && setVideoKeep(line + 10)) { dispatchVideo(kCmdKeep); return 1; }
+    if (strncmp(line, "video anew", 10) == 0 && setVideoAnew(line + 10)) return 1;
     return 0;
 }
 
