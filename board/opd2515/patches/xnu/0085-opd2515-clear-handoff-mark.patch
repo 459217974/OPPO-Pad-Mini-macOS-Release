@@ -1,0 +1,45 @@
+console: clear an intact DarwinBoot marker when the kernel meter starts
+
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -3202,6 +3202,30 @@
+ 
+ extern void IORecordProgressBackbuffer(void * buffer, size_t size, uint32_t theme);
+ 
++/* DarwinBoot marks the branch to XNU in the last 48 rows of the panel. */
++static void
++vc_clear_handoff_mark(void)
++{
++	if (!vinfo.v_baseaddr || vinfo.v_width != 1680 || vinfo.v_height != 2520 ||
++	    vinfo.v_depth != 32 || vinfo.v_rowbytes < 1680 * 4 ||
++	    vinfo.v_rowbytes > 16384 || ((vinfo.v_baseaddr | vinfo.v_rowbytes) & 3)) {
++		return;
++	}
++
++	for (unsigned pass = 0; pass < 2; pass++) {
++		for (unsigned y = vinfo.v_height - 48; y < vinfo.v_height - 24; y++) {
++			volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr + y * vinfo.v_rowbytes);
++			for (unsigned x = vinfo.v_width - 120; x < vinfo.v_width - 96; x++) {
++				if (pass) {
++					row[x] = 0xff000000;
++				} else if (row[x] != 0xff00ff00) {
++					return;
++				}
++			}
++		}
++	}
++}
++
+ static void
+ internal_enable_progressmeter(int new_value)
+ {
+@@ -3227,6 +3251,9 @@
+ 	if (new_value != vc_progressmeter_enable) {
+ 		if (new_value) {
+ 			if (kProgressMeterOff == vc_progressmeter_enable) {
++				if (new_value == kProgressMeterKernel) {
++					vc_clear_handoff_mark();
++				}
+ 				vc_progressmeter_backbuffer = new_buffer;
+ 				vc_draw_progress_meter(kDataAlpha | kSave | flags, 0, (kProgressBarWidth * vc_uiscale), 0);
+ 				new_buffer = NULL;
