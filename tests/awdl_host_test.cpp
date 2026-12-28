@@ -3789,6 +3789,27 @@ void test_our_caps() {
     assert(!findAwdlTlv(changed + from, psf - from, kTlvHtCaps, &v, &n) && !findAwdlTlv(changed + from, psf - from, kTlvVhtCaps, &v, &n));
 }
 
+void test_mgmt_refusals() {
+    // WMI_MGMT_TX_COMP_STATUS_TYPE applies to both the single and bundled events.
+    AwdlMgmtCompletions m{};
+    for (uint32_t status : {1u, 1u, 1u, 1u, 1u, 3u}) m.note(status, false);
+    assert(m.refused == 0u && m.ok == 0u && m.errors == 6u && m.discard == 5u && m.noAck == 1u);
+    for (unsigned i = 0u; i < 24u; ++i) m.note(3u, false);
+    assert(m.refused == 0u && !AwdlRestarts{}.due(m.refused, m.ok, false, 30000u));
+    for (unsigned i = 0u; i < 6u; ++i) m.note(1u, false);
+    assert(m.refused == 6u && AwdlRestarts{}.due(m.refused, m.ok, false, 30000u));
+    m.note(1u, true);
+    assert(m.refused == 6u && m.discard == 12u);
+    m.note(3u, true);
+    assert(m.refused == 0u && m.noAck == 26u && m.ok == 0u);
+    m.note(2u, false);
+    m.note(0x10003u, false);
+    assert(m.refused == 2u && m.inspect == 1u && m.other == 1u);
+    m.note(0u, true);
+    assert(m.refused == 0u && m.ok == 1u && m.errors == 40u);
+    assert(m.errors == m.discard + m.inspect + m.noAck + m.other);
+}
+
 void test_addba_resend() {
     AwdlAddbaResponses a{};
     const auto here = [](const uint8_t *) { return true; };
@@ -3797,12 +3818,13 @@ void test_addba_resend() {
     assert(!a.report(0x8002u, 3u, 100u)); // another frame
     assert(a.any() && a.next(101u, agreed, here) == nullptr);
     // Four failures of one response count once towards a restart, and the resends keep their distance.
-    uint32_t desc = 0x8001u, errors = 0u;
+    uint32_t desc = 0x8001u;
+    AwdlMgmtCompletions m{};
     uint64_t ms = 110u;
     for (uint32_t k = 1u; k <= 3u; ++k) {
-        const bool resend = a.report(desc, 3u, ms);
+        const bool resend = a.report(desc, 1u, ms);
         assert(resend == (k > 1u));
-        errors = awdlMgmtErrors(errors, false, resend);
+        m.note(1u, resend);
         const uint64_t gap = 30u << (k - 1u);
         assert(a.next(ms + gap - 1u, agreed, here) == nullptr);
         ms += gap;
@@ -3814,9 +3836,9 @@ void test_addba_resend() {
         assert(!a.report(0x8001u + (k == 1u ? 0u : 0x100u), 3u, ms)); // an old report means nothing
         assert(a.next(ms + 500u, agreed, here) == nullptr);
     }
-    assert(a.report(desc, 3u, ms) && !a.report(desc, 3u, ms));
-    errors = awdlMgmtErrors(errors, false, true);
-    assert(errors == 1u && awdlMgmtErrors(errors, false, false) == 2u && awdlMgmtErrors(5u, true, true) == 0u);
+    assert(a.report(desc, 1u, ms) && !a.report(desc, 1u, ms));
+    m.note(1u, true);
+    assert(m.refused == 1u && m.errors == 4u && m.discard == 4u);
     assert(!a.any() && a.given == 1u && a.resent == 3u && a.next(ms + 1u, agreed, here) == nullptr);
     // Acknowledged, replaced by a new request, withdrawn, too old.
     a.sent(kPhaseA, 8u, 0u, 0u, 64u, 0x8020u, 200u);
@@ -4308,6 +4330,7 @@ int main() {
     test_rx_format();
     test_mif_store();
     test_our_caps();
+    test_mgmt_refusals();
     test_addba_resend();
     test_park_channels();
     test_park_decision();
