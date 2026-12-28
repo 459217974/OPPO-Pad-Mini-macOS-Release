@@ -505,6 +505,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t custom_chanseq;
   uint8_t custom_master_chan;
   uint8_t mac_in_use;
+  uint8_t iface_down;  /* awdl0 is marked down (ifconfig awdl0 down) */
   uint8_t chanseq[16];
   uint32_t oper_mode;
   uint32_t election_id;
@@ -549,7 +550,8 @@ struct sheng_awdl_ioctl_state {
 struct sheng_awdl_ops {
   void *ctx;
   int (*configure)(void *ctx, int enable, uint32_t oper_mode, const uint8_t *mac);
-  int (*set_chanseq)(void *ctx, const uint16_t *freqs_mhz, size_t count);
+  /* `requested`: 1 for a sequence set with APPLE80211_IOC_AWDL_SYNC_CHANNEL_SEQUENCE, 0 for the country's default. */
+  int (*set_chanseq)(void *ctx, const uint16_t *freqs_mhz, size_t count, int requested);
   void (*status_get)(void *ctx, struct opd_awdl_status *out);
   void (*country_get)(void *ctx, char cc[3]);
   void (*sleep_quiesce)(void *ctx);
@@ -561,6 +563,8 @@ struct sheng_awdl_ops {
   int (*set_service_tlvs)(void *ctx, const uint8_t *tlvs, size_t len);
   /* APPLE80211_IOC_POST_PRESENCE_DONE: wifip2pd has posted this peer (see struct sheng_awdl_nodes). */
   void (*presence_done)(void *ctx, const uint8_t mac[6]);
+  /* Number of registered peer traffic entries that need AWDL (peer_traffic_active), after each change. */
+  void (*set_demand)(void *ctx, uint32_t awdl_traffic);
 };
 
 /* ---- IPv6 neighbours on awdl0 ----
@@ -1260,6 +1264,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
   sheng_awdl_clear_traffic_and_services(st, ops, 1, 0);
   st->sleep_acks++;
+  if (ops->set_demand) ops->set_demand(ops->ctx, st->peer_traffic_active);
   if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
   if (ops->set_link) ops->set_link(ops->ctx, 0);
@@ -1271,7 +1276,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
 }
 
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
-  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
+  if (!st->power_on || st->sleeping || st->iface_down || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
     return 0;
   }
   /* Explicit AWDL transfer/service demand always activates awdl0. */
@@ -1291,6 +1296,7 @@ static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
                                             const struct sheng_awdl_ops *ops) {
   int want = sheng_awdl_want_active(st);
+  if (ops->set_demand) ops->set_demand(ops->ctx, st->peer_traffic_active);
   if ((uint8_t)want == st->sync_enabled) {
     if (want && ops->wake_worker) ops->wake_worker(ops->ctx);
     return;
@@ -1323,6 +1329,14 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
     uint32_t avail = 1u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
+  sheng_awdl_sync_hardware(st, ops);
+}
+
+/* awdl0 marked down keeps AWDL off whatever wifip2pd asks for, as `ifconfig awdl0 down` does on a Mac; marked up again, it
+ * resumes what wifip2pd asked for in the meantime. */
+static inline void sheng_awdl_handle_iface(struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops, int up) {
+  if (!st || !ops) return;
+  st->iface_down = up ? 0u : 1u;
   sheng_awdl_sync_hardware(st, ops);
 }
 
@@ -1500,7 +1514,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       }
       if (!st->custom_chanseq) {
         memcpy(st->chanseq, seq, sizeof(seq));
-        if (ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u);
+        if (ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u, 0);
         if (ops->wake_worker) ops->wake_worker(ops->ctx);
       }
       if (ops->post_event) ops->post_event(ops->ctx, SHENG_A80211_EV_COUNTRY_CODE, cc, 3u);
@@ -1595,10 +1609,19 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         memcpy(st->chanseq, chans, sizeof(st->chanseq));
         st->custom_chanseq = 1u;
         if (ops->set_chanseq) {
-          int rc = ops->set_chanseq(ops->ctx, freqs, count);
+          int rc = ops->set_chanseq(ops->ctx, freqs, count, 1);
           if (rc < 0) return err->err_inval;
           if (ops->wake_worker) ops->wake_worker(ops->ctx);
         }
+        if (ops->post_event) ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_CHAN_SEQ, NULL, 0u);
+      } else if (st->custom_chanseq) {
+        /* A sequence without any channel withdraws the client's: the country's default is in force again. */
+        uint32_t m = st->master_chan, s = st->sec_master_chan;
+        sheng_awdl_country_defaults(st->country_code, &m, &s, chans, freqs);
+        memcpy(st->chanseq, chans, sizeof(st->chanseq));
+        st->custom_chanseq = 0u;
+        if (ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u, 0);
+        if (ops->wake_worker) ops->wake_worker(ops->ctx);
         if (ops->post_event) ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_CHAN_SEQ, NULL, 0u);
       }
       return 0;

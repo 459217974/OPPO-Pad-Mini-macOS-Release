@@ -67,7 +67,7 @@ struct opd_awdl_driver_events {
 /* WCN7750 hardware backend entry points (implemented in Opd2515Wifi.cpp). */
 void opd2515_wifi_awdl_set_events(const struct opd_awdl_driver_events *events);
 int  opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac);
-int  opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count);
+int  opd2515_wifi_awdl_set_chanseq(const uint16_t *freqs, size_t count, int requested);
 void opd2515_wifi_awdl_status_get(struct opd_awdl_status *out);
 void opd2515_wifi_awdl_country_get(char cc[3]);
 void opd2515_wifi_awdl_sleep_quiesce_hw(void);
@@ -77,6 +77,7 @@ int  opd2515_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 int  opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len);
 void opd2515_wifi_awdl_ensure_peer_hw(const uint8_t mac[6]);
 void opd2515_wifi_awdl_set_mac(const uint8_t mac[6]);
+void opd2515_wifi_awdl_set_demand(uint32_t awdl_traffic);
 
 /* Opd2515WifiAwdl.cpp lifecycle entry points. */
 void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]);
@@ -84,6 +85,7 @@ void opd2515_wifi_awdl_sleep_quiesce(void);
 void opd2515_wifi_awdl_radio_power(int on);
 void opd2515_wifi_awdl_dump_stats(void);
 void opd2515_wifi_awdl_on_mac_changed(const uint8_t mac[6]);
+void opd2515_wifi_awdl_iface(int up);
 
 /* Opd2515Ethernet.cpp awdl0 virtual NIC hooks. */
 bool  opd2515_ethernet_awdl_attach(int (*output)(void *mbuf),

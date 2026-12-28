@@ -686,13 +686,16 @@ public:
         if (ifp) (void)ifnet_set_lladdr(ifp, fAddress, 6u);
     }
 
+    // awdl0 marked up or down also turns AWDL on or off, see sheng_awdl_handle_iface().
     IOReturn enable(IONetworkInterface *) override {
         fEnabled = true;
+        if (fIsAwdl) opd2515_wifi_awdl_iface(1);
         updateLink(fIsAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
         return kIOReturnSuccess;
     }
 
     IOReturn disable(IONetworkInterface *) override {
+        if (fIsAwdl) opd2515_wifi_awdl_iface(0);
         fEnabled = false;
         setLinkStatus(kIONetworkLinkValid, nullptr);
         return kIOReturnSuccess;
