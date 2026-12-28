@@ -95,7 +95,7 @@ def collect_serial_snapshot(wait_sec: float = 5.0, no_lease: bool = False) -> tu
         "sleep:0.35",
         "--step",
         *["send:bt vsc", "--step", f"sleep:{BT_SNAPSHOT_GAP_SEC}", "--step"] * BT_SNAPSHOTS,
-        "send:smmu status",
+        "send:sys health",
         "--step",
         "sleep:0.35",
         "--tail",
@@ -319,9 +319,15 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
     if m_diag:
         wifi_metrics["wifi_health"] = m_diag.group(1).lower()
 
-    m_smmu = re.search(r"smmu_err=(\d+)", serial_text)
-    if m_smmu:
-        wifi_metrics["smmu_err"] = int(m_smmu.group(1))
+    # The system ledger counts faulting channels per snapshot. Keep the peak,
+    # excluding unrelated console text such as an SSID containing "smmu_err=".
+    samples = re.finditer(
+        r"^[ \t]*\[sys\] (?:health|snap):[^\r\n]*?[ \t]smmu_err=([0-9]{1,10})(?=[ \t\r\n]|$)",
+        serial_text, re.M,
+    )
+    peak = max((n for m in samples if (n := int(m[1])) <= 0xFFFFFFFF), default=None)
+    if peak is not None:
+        wifi_metrics["smmu_err"] = peak
 
     if "REJECT NotReady" in serial_text:
         wifi_findings.append("Saw newUserClient REJECT NotReady (cold-boot publish race)")
@@ -330,15 +336,15 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
     if "cmnos_assert" in serial_text:
         wifi_findings.append("Saw WPSS firmware assert (cmnos_assert)")
 
-    l1_status = "GREEN"
     if not wifi_metrics:
         l1_status = "SKIP"
         wifi_findings.append("No [wifi]/[awdl] telemetry captured from serial")
     else:
+        l1_status = "RED" if wifi_findings else "GREEN"
         if wifi_metrics.get("smmu_err", 0) > 0:
             l1_status = "RED"
             wifi_findings.append(f"smmu_err={wifi_metrics['smmu_err']} (>0)")
-        if wifi_metrics.get("awdl_en", 0) == 0 or wifi_metrics.get("vdev1_up", 0) == 0:
+        if wifi_metrics.get("awdl_en") == 0 or wifi_metrics.get("vdev1_up") == 0:
             l1_status = "RED"
             wifi_findings.append(
                 f"AWDL vdev1 inactive: en={wifi_metrics.get('awdl_en')} "
@@ -368,8 +374,12 @@ def parse_serial_layers(serial_text: str) -> tuple[LayerVerdict, LayerVerdict, d
                 wifi_findings.append(
                     f"Cross-channel MCC ({wifi_metrics['en0_freq']} vs {wifi_metrics['awdl_freq']} MHz) with tx_data>0 & rx_data=0"
                 )
-        if wifi_findings and l1_status == "GREEN":
-            l1_status = "RED"
+        for key, message in (("awdl_en", "AWDL vdev1 status unavailable"),
+                             ("smmu_err", "SMMU ledger unavailable (sys health)")):
+            if key not in wifi_metrics:
+                wifi_findings.append(message)
+                if l1_status == "GREEN":
+                    l1_status = "YELLOW"
 
     l1_summary = (
         f"awdl en={wifi_metrics.get('awdl_en', '?')} vdev1_up={wifi_metrics.get('vdev1_up', '?')} "
@@ -740,7 +750,8 @@ def run_self_test() -> int:
     """Offline unit test covering Bugs #1-#5 parsers with zero hardware access."""
     sample_serial = """
 [wifi] connected CMCC-mmhr-5G freq=5280 bw=160 he=1
-[wifi] diag: h=0xffff smmu_err=0
+[wifi] diag: v=1 st=4 h=0xffff
+[sys] health: uptime=120ms subsys=5 fault_mask=0x0 smmu_err=0 cb=[0:0x0 3:0x0]
 [awdl] en=1 vdev1(cr=1 st=1 up=1) freq=5745(ch149,bw=80) mac=c2:ef:10:ba:d4:80 tsfCal=1
 [awdl] elect: master=0 top=62:aa:7d:ee:47:a9(m=518 dist=1 off=0us) peers=2
 [awdl] stats: rx_psf=5 rx_mif=37 tx_psf=115 tx_mif=74 tx_data=31 rx_data=4 comp=3990/579 rec=15
@@ -793,7 +804,8 @@ rapport_same_account=2
     # Verify clean healthy case produces all GREEN
     clean_serial = """
 [wifi] connected CMCC-mmhr-5G freq=5280 bw=80 he=1
-[wifi] diag: h=0xffff smmu_err=0
+[wifi] diag: v=1 st=4 h=0xffff
+[sys] health: uptime=120ms subsys=5 fault_mask=0x0 smmu_err=0 cb=[0:0x0 3:0x0]
 [awdl] en=1 vdev1(cr=1 st=1 up=1) freq=5745(ch149,bw=80) mac=c2:ef:10:ba:d4:80 tsfCal=1
 [awdl] elect: master=0 top=62:aa:7d:ee:47:a9(m=518 dist=1 off=0us) peers=2
 [awdl] stats: rx_psf=10 rx_mif=40 tx_psf=50 tx_mif=40 tx_data=20 rx_data=20 comp=500/2 rec=0
