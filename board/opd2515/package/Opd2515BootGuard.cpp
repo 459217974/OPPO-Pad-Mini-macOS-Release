@@ -5,8 +5,9 @@
 //   - On normal/RAMDisk/stable boots (pending==0 or cell empty): purely passive RO
 //     monitor; never writes SDAM and never triggers a watchdog reboot.
 //   - On an armed canary boot (UniXNU.efi set pending=1 for macos-next):
-//       1) Polls live processes every 2s for `WindowServer` (deadlock-free
-//          proc_iterate -> proc_name).
+//       1) Polls live processes every 2s for `WindowServer` (proc_iterate ->
+//          proc_name). That may wait for ever for a process that hangs in exec,
+//          so a thread of its own does it and this one keeps the time.
 //       2) Once WindowServer stays alive for 3 consecutive polls (6s) and the system
 //          has been awake for 180s, confirms healthy (clears pending=0, fail_count=0
 //          in sdam@71b8) and exits. An ordered restart or power-off before confirms too.
@@ -14,11 +15,14 @@
 //          120s, clamped 30..600s; 0 disables active reboot), triggers clean
 //          sm8845_usbcon_psci_reset() so UniXNU.efi increments fail_count and
 //          automatically falls back to `macos-stable` after max_failures.
+//          After a stable desktop, 30 unanswered polls trigger the same
+//          reset while the watchdog is armed and its timeout is enabled.
 //   - Exposes serial `bootguard [status|confirm|reset|arm next [fails]]` and
 //     sysctls `kern.opd2515.boot_guard` (RO string) & `kern.opd2515.boot_guard_confirm` (RW).
 
 #include "Opd2515BootGuardProto.h"
 
+#ifndef OPD2515_BOOT_GUARD_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
@@ -29,6 +33,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 
@@ -52,6 +57,7 @@ using namespace opd2515_bootguard;
 namespace {
 
 constexpr unsigned int kProcAllProcList = 0x1u;
+constexpr unsigned int kProcNoWaitTrans = 0x4u;   // without it the walk waits for the end of every exec that is going on
 constexpr int kProcReturned = 0;
 
 struct BgDriverState {
@@ -64,6 +70,8 @@ struct BgDriverState {
     int              wsPid;
     uint32_t         confirmUptimeS;
     BgWatchdogState  wdog;
+    uint32_t         looks;      // completed queries, published with wsPid under lock
+    volatile uint32_t lookRound; // whose looking thread goes on (bgLookBegin)
     BgAutoResetState autoReset;
     IOLock          *lock;
     volatile uint32_t busy;
@@ -96,7 +104,7 @@ int findWindowServerPid() {
     int *pids = static_cast<int *>(IOMallocData(sizeof(int) * kCap));
     if (!pids) return 0;
     BgProcList ctx = { pids, 0u, kCap };
-    proc_iterate(kProcAllProcList, bgProcIterCb, &ctx, nullptr, nullptr);
+    proc_iterate(kProcAllProcList | kProcNoWaitTrans, bgProcIterCb, &ctx, nullptr, nullptr);
     int found = 0;
     for (uint32_t i = 0u; i < ctx.count; ++i) {
         char name[32] = {};
@@ -165,7 +173,7 @@ int doConfirmHealthy(const char *why) {
         gBg.wdog.armed = false;
         gBg.confirmUptimeS = uptimeSeconds();
         sm8845_usbcon_printf("\r\n[boot-guard] confirmed healthy (%s, ws_pid=%d, up=%us): sdam@71b8 -> 0x%08x\r\n",
-                             why, gBg.wsPid, gBg.confirmUptimeS, rb);
+                             why, __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED), gBg.confirmUptimeS, rb);
     } else {
         sm8845_usbcon_printf("\r\n[boot-guard] confirm write FAILED rc=%d (new=0x%08x rb=0x%08x)\r\n",
                              rc, newRaw, rb);
@@ -240,6 +248,9 @@ void formatStatus(char *buf, size_t cap) {
         IOLockLock(gBg.lock);
         arDeadline = gBg.autoReset.armed ? gBg.autoReset.deadlineSec : 0u;
         IOLockUnlock(gBg.lock);
+    } else {
+        // The boot deadline is immutable without runtime commands.
+        arDeadline = gBg.autoReset.deadlineSec;
     }
     snprintf(buf, cap,
              "sdam=%u sz=0x%02x wr=%u state=%s slot=%s pending=%u fails=%u tripped=%u wdog=%u timeout=%u autoreset=%u ws_pid=%d confirmed=%u raw=0x%08x",
@@ -252,7 +263,7 @@ void formatStatus(char *buf, size_t cap) {
              gBg.wdog.armed ? 1u : 0u,
              gBg.wdog.timeoutSec,
              arDeadline,
-             gBg.wsPid,
+             __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED),
              gBg.wdog.confirmed ? 1u : 0u,
              gBg.lastRaw);
 }
@@ -272,8 +283,6 @@ void bgCmdWorker(void *, wait_result_t) {
     const uint32_t arg = __atomic_load_n(&gBg.cmdArg, __ATOMIC_ACQUIRE);
     if (req == kCmdStatus) {
         refreshSdamSnapshot();
-        int pid = findWindowServerPid();
-        if (pid > 1) gBg.wsPid = pid;
         formatStatus(gBgCmdStatusBuf, sizeof(gBgCmdStatusBuf));
         sm8845_usbcon_printf("\r\n[boot-guard] %s\r\n", gBgCmdStatusBuf);
     } else if (req == kCmdConfirm) {
@@ -300,7 +309,9 @@ void bgCmdWorker(void *, wait_result_t) {
             }
             IOLockUnlock(gBg.lock);
         }
-        if (arg == 0u) {
+        if (!gBg.lock) {
+            sm8845_usbcon_printf("\r\n[boot-guard] cannot change autoreset without a lock\r\n");
+        } else if (arg == 0u) {
             sm8845_usbcon_printf("\r\n[boot-guard] autoreset DISARMED (up=%us)\r\n", up);
         } else {
             sm8845_usbcon_printf("\r\n[boot-guard] autoreset ARMED: deadline=%us (up=%us)\r\n",
@@ -349,6 +360,24 @@ IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_si
     return kIOReturnSuccess;
 }
 
+void bgLookThread(void *round, wait_result_t) {
+    const uint32_t mine = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(round));
+    while (bgLookGoesOn(&gBg.lookRound, mine)) {
+        const int pid = findWindowServerPid();
+        // A monitor can retire this round while the process lookup is blocked.
+        IOLockLock(gBg.lock);
+        const bool current = bgLookGoesOn(&gBg.lookRound, mine);
+        if (current) {
+            __atomic_store_n(&gBg.wsPid, pid, __ATOMIC_RELAXED);
+            ++gBg.looks;
+        }
+        IOLockUnlock(gBg.lock);
+        if (!current) break;
+        IOSleep(2000);
+    }
+    thread_terminate(current_thread());
+}
+
 void bgMonitorThread(void *, wait_result_t) {
     if (!gBg.monitorInited) {
         gBg.monitorInited = true;
@@ -364,7 +393,10 @@ void bgMonitorThread(void *, wait_result_t) {
             arDeadline = gBg.autoReset.armed ? gBg.autoReset.deadlineSec : 0u;
             IOLockUnlock(gBg.lock);
         }
-        if (arDeadline > 0u) {
+        if (!gBg.lock) {
+            sm8845_usbcon_printf("\r\n[boot-guard] no lock: lookup and runtime autoreset unavailable, boot autoreset=%us\r\n",
+                                 gBg.autoReset.deadlineSec);
+        } else if (arDeadline > 0u) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET ARMED: deadline=%us (disarm via 'bootguard autoreset off')\r\n",
                 arDeadline);
@@ -386,17 +418,46 @@ void bgMonitorThread(void *, wait_result_t) {
             }
         }
     }
+    bool wdogDone = gBg.wdog.confirmed;
+    bool roundOpen = !wdogDone && gBg.lock;
+    bool looking = false;
+    uint32_t round = 0u;
+    BgLookState look = {};
+    if (roundOpen) {
+        IOLockLock(gBg.lock);
+        round = bgLookBegin(&gBg.lookRound);
+        gBg.looks = 0u;
+        gBg.wdog.wsStableCnt = 0u;  // Only this round's replies can form a consecutive streak.
+        __atomic_store_n(&gBg.wsPid, 0, __ATOMIC_RELAXED);
+        IOLockUnlock(gBg.lock);
+    }
 
     // If neither boot-guard nor HIL autoreset is armed, observe for at most 90s then exit cleanly.
     const uint32_t maxPassiveWaitS = 90u;
-    bool wdogDone = gBg.wdog.confirmed;
     for (;;) {
         const uint32_t up = uptimeSeconds();
+        bool watchdogReboot = false;
         if (!wdogDone) {
-            const int pid = findWindowServerPid();
-            if (pid > 1) gBg.wsPid = pid;
-
-            const BgWatchdogAction act = bgWatchdogStep(gBg.wdog, pid > 1, up);
+            // Retry on the next regular tick. The timer must never walk the process list.
+            if (roundOpen && !looking) {
+                thread_t th = nullptr;
+                if (kernel_thread_start(bgLookThread, reinterpret_cast<void *>(static_cast<uintptr_t>(round)), &th) == KERN_SUCCESS) {
+                    thread_deallocate(th);
+                    looking = true;
+                } else if (look.turns == 0u) {
+                    sm8845_usbcon_printf("\r\n[boot-guard] lookup thread unavailable, retrying every 2s\r\n");
+                }
+            }
+            uint32_t looks = 0u;
+            bool alive = false;
+            if (looking) {
+                // Pair the PID with its completion count so one answer cannot count twice.
+                IOLockLock(gBg.lock);
+                looks = gBg.looks;
+                alive = __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED) > 1;
+                IOLockUnlock(gBg.lock);
+            }
+            const BgWatchdogAction act = bgWatchdogTurn(gBg.wdog, look, looks, alive, up);
             if (act == kBgWdogConfirm) {
                 // One failed write would count this good start as a failed one, and two of those switch to the stable system.
                 for (unsigned turn = 0; turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
@@ -407,33 +468,31 @@ void bgMonitorThread(void *, wait_result_t) {
             } else if (act == kBgWdogDone) {
                 wdogDone = true;
             } else if (act == kBgWdogReboot) {
-                sm8845_usbcon_printf(
-                    "\r\n[boot-guard] WATCHDOG TIMEOUT (%us >= %us) before WindowServer healthy (raw=0x%08x) -> PSCI reset!\r\n",
-                    up, gBg.wdog.timeoutSec, gBg.lastRaw);
-                IOSleep(150);
-                sm8845_usbcon_psci_reset();
-                break;
+                watchdogReboot = true;
             }
         }
 
-        BgAutoResetAction arAct = kBgAutoResetNone;
-        uint32_t arDeadline = 0u;
-        bool shouldExit = false;
-        if (gBg.lock) {
-            IOLockLock(gBg.lock);
-            arDeadline = gBg.autoReset.deadlineSec;
-            arAct = bgAutoResetStep(gBg.autoReset, up);
-            if (arAct != kBgAutoResetReboot &&
-                (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) &&
-                !gBg.autoReset.armed) {
-                gBg.monitorRunning = false;
-                shouldExit = true;
-            }
-            IOLockUnlock(gBg.lock);
-        } else if (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) {
-            shouldExit = true;
+        // With no lock the monitor owns the boot-time HIL timer exclusively.
+        if (gBg.lock) IOLockLock(gBg.lock);
+        const uint32_t arDeadline = gBg.autoReset.deadlineSec;
+        const BgAutoResetAction arAct = watchdogReboot ? kBgAutoResetNone : bgAutoResetStep(gBg.autoReset, up);
+        const bool shouldExit = !watchdogReboot && arAct != kBgAutoResetReboot &&
+            (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) && !gBg.autoReset.armed;
+        if (roundOpen && (wdogDone || shouldExit || watchdogReboot || arAct == kBgAutoResetReboot)) {
+            bgLookEnd(&gBg.lookRound, round);
+            roundOpen = false;
         }
+        if (shouldExit) gBg.monitorRunning = false;
+        if (gBg.lock) IOLockUnlock(gBg.lock);
 
+        if (watchdogReboot) {
+            sm8845_usbcon_printf(
+                "\r\n[boot-guard] WATCHDOG TIMEOUT: up %us, limit %us, desktop seen %u, unanswered polls %u (raw=0x%08x) -> PSCI reset!\r\n",
+                up, gBg.wdog.timeoutSec, gBg.wdog.healthy ? 1u : 0u, look.turns, gBg.lastRaw);
+            IOSleep(150);
+            sm8845_usbcon_psci_reset();
+            break;
+        }
         if (arAct == kBgAutoResetReboot) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET TIMEOUT (%us >= %us) -> PSCI reset!\r\n",

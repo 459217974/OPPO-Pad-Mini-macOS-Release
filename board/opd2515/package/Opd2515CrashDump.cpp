@@ -26,6 +26,7 @@ extern void psignal(proc_t p, int sig);
 namespace {
 
 constexpr unsigned int kProcAllProcList = 1u << 0;
+constexpr unsigned int kProcNoWaitTrans = 1u << 2;   // without it the walk waits for the end of every exec that is going on
 constexpr int kProcReturned = 0;
 
 bool hasPrefix(const char *s, const char *p) {
@@ -385,7 +386,7 @@ int scanDesktopProcs(bool printAll) {
     WsProcEntry *arr = static_cast<WsProcEntry *>(IOMallocData(sizeof(WsProcEntry) * kCap));
     if (!arr) return 0;
     WsListCtx ctx = { 0, 0, arr, kCap };
-    proc_iterate(kProcAllProcList, wsProcIterCb, &ctx, nullptr, nullptr);
+    proc_iterate(kProcAllProcList | kProcNoWaitTrans, wsProcIterCb, &ctx, nullptr, nullptr);
 
     int wsPid = 0;
     uint32_t shown = 0;
