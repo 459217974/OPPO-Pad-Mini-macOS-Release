@@ -32,11 +32,13 @@ int main(int argc, const char **argv) {
             return 2;
         }
         NSString *sharedDir = [NSString stringWithUTF8String:argv[1]];
-        NSString *userDir = @"/tmp/opd-rime-test-user";
-        NSString *logDir = @"/tmp/opd-rime-test-logs";
         NSFileManager *fm = [NSFileManager defaultManager];
-        [fm removeItemAtPath:userDir error:nil];
-        [fm createDirectoryAtPath:userDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSString *userDir = [root stringByAppendingPathComponent:@"user"];
+        NSString *logDir = [root stringByAppendingPathComponent:@"logs"];
+        check([fm createDirectoryAtPath:root withIntermediateDirectories:NO attributes:nil error:nil], "test directory");
+        check([fm createDirectoryAtPath:userDir withIntermediateDirectories:NO attributes:nil error:nil], "user directory");
+        check([fm createDirectoryAtPath:logDir withIntermediateDirectories:NO attributes:nil error:nil], "log directory");
         NSString *customSrc = [sharedDir stringByAppendingPathComponent:@"default.custom.yaml"];
         if ([fm fileExistsAtPath:customSrc]) {
             [fm copyItemAtPath:customSrc toPath:[userDir stringByAppendingPathComponent:@"default.custom.yaml"] error:nil];
@@ -113,6 +115,7 @@ int main(int argc, const char **argv) {
         check(p95 < 25.0, "P95 latency too high");
 
         [bridge shutdown];
+        check([fm removeItemAtPath:root error:nil], "test directory cleanup");
         std::cout << "PASS: kbd_rime_host_test (6/6 phrases + BS + paging + commit + ASCII, boot="
                   << (int)bootMs << "ms, p50=" << p50 << "ms, p95=" << p95 << "ms)" << std::endl;
     }
