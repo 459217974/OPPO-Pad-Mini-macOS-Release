@@ -535,7 +535,9 @@ class PartitionTests(unittest.TestCase):
     def test_images_that_do_not_belong(self) -> None:
         self.stops("数据区", "image-write", self.system_image(FIRST - 3, "1A2"), "--partition", "unixnu", *self.confirmed())
         damaged = self.system_image(10, "1A3")
-        damaged.write_bytes(damaged.read_bytes()[:100] + b"x" + damaged.read_bytes()[101:])
+        header_and_data = bytearray(damaged.read_bytes())
+        header_and_data[100] ^= 1
+        damaged.write_bytes(header_and_data)
         self.stops("不是系统盘映像", "image-write", damaged, "--partition", "unixnu", *self.confirmed())
         self.stops("整分区备份", "image-write", self.system_image(10, "1A4"), "--partition", "unixnu_esp")
         self.stops("内核不会接受", "image-write", self.system_image(10, "1A5", known=False), "--partition", "unixnu", *self.confirmed())
