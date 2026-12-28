@@ -1,0 +1,26 @@
+console: place the OPD2515 boot meter 210 pixels below the center of the landscape screen
+
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -3130,6 +3130,12 @@
+ 	// 1 white, 0 greyed out
+ 	int onoff;
+ 
++	/* The OPD2515 panel scans down the long axis of the landscape desktop. */
++	const bool landscape = vinfo.v_width == 1680 && vinfo.v_height == 2520;
++	if (landscape) {
++		flags = (flags & ~kDataRotate) | kDataRotate90;
++	}
++
+ 	for (i = start; i < end; i += width) {
+ 		onoff       = (i < pos);
+ 		endCapPos   = ((style && onoff) ? pos : barWidth);
+@@ -3158,7 +3164,7 @@
+ 		case kDataRotate90: // left middle, bar goes down
+ 			rectW   = barHeight;
+ 			rectH   = width;
+-			rectX   = (6 * vinfo.v_width) / 100 + 34 * vc_uiscale - (barHeight / 2);
++			rectX   = (landscape ? 630 : (6 * vinfo.v_width) / 100 + 34 * vc_uiscale) - (barHeight / 2);
+ 			rectY   = ((vinfo.v_height - barWidth) / 2) + i;
+ 			bx      = i * barHeight;
+ 			backRow = barHeight;
