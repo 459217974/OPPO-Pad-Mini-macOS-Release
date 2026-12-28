@@ -672,7 +672,7 @@ final class OPDFocusMonitor {
         }
 
         // A field that the click of the switch has not reached yet is found by the short follow-up.
-        lookAtFocus(trigger: "activate", allowHide: true, followupIfMiss: true)
+        lookAtFocus(trigger: "activate", allowHide: true, tapCheck: .initial)
         if pid != activePID {
             attachObserver(to: pid)
         }
@@ -1095,7 +1095,7 @@ final class OPDFocusMonitor {
 
     private func reevaluateAfterExternalTap(at loc: NSPoint? = nil, allowHide: Bool = true) {
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
-        lookAtFocus(trigger: "mouseUp", allowHide: allowHide, followupIfMiss: true, clickLoc: loc)
+        lookAtFocus(trigger: "mouseUp", allowHide: allowHide, tapCheck: .initial, clickLoc: loc)
         guard AXIsProcessTrusted(), let front = NSWorkspace.shared.frontmostApplication else { return }
         let pid = front.processIdentifier
         if pid != 0 && pid != ProcessInfo.processInfo.processIdentifier && pid != activePID {
@@ -1103,15 +1103,18 @@ final class OPDFocusMonitor {
         }
     }
 
-    private func scheduleShortFollowupCheck() {
+    private func scheduleTapFocusCheck(_ check: OPDTapFocusCheck, generation: UInt64, frontPID: pid_t?) {
         tapFollowupWork?.cancel()
+        let tap = lastTapDownTime
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible else { return }
-            guard AXIsProcessTrusted() else { return }
-            self.lookAtFocus(trigger: "followup", allowHide: false)
+            guard let self, self.evalGeneration == generation, self.lastTapDownTime == tap,
+                  let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID,
+                  AXIsProcessTrusted() else { return }
+            self.lookAtFocus(trigger: check == .retry ? "tap_retry" : "followup", allowHide: false, tapCheck: check)
         }
         tapFollowupWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.022, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + check.delay, execute: work)
     }
 
     /// Asks for the focused element of the whole system and decides from it (applyFocus). Every trigger comes here: a
@@ -1123,7 +1126,7 @@ final class OPDFocusMonitor {
     ///   before it ends.
     /// - `looksAgainAfterTyping`: a hide of this look that is given up because the user typed during its debounce looks at
     ///   the focus once more after the typing (scheduleAutoHide); false for that second look.
-    private func lookAtFocus(trigger: String, allowHide: Bool, followupIfMiss: Bool = false, clickLoc: NSPoint? = nil,
+    private func lookAtFocus(trigger: String, allowHide: Bool, tapCheck: OPDTapFocusCheck? = nil, clickLoc: NSPoint? = nil,
                              relayout: Bool = false, isPoll: Bool = false, looksAgainAfterTyping: Bool = true) {
         guard isStarted else { return }
         let tStart = CACurrentMediaTime()
@@ -1147,6 +1150,8 @@ final class OPDFocusMonitor {
         }
         if !isPoll { evalGeneration &+= 1 }
         let gen = evalGeneration
+        let frontPID = tapCheck == nil ? nil : NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let tap = lastTapDownTime
         let sysElem = systemWideElement
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         axQueue.async { [weak self] in
@@ -1182,11 +1187,16 @@ final class OPDFocusMonitor {
             let detail = note
             Task { @MainActor [weak self] in
                 guard let self, self.evalGeneration == gen else { return }
+                if tapCheck != nil {
+                    guard self.lastTapDownTime == tap,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
+                }
                 let takesText = self.applyFocus(result, inspection: found, trigger: trigger, tStart: tStart, allowHide: allowHide,
                                                 relayout: relayout, isPoll: isPoll, looksAgainAfterTyping: looksAgainAfterTyping,
                                                 note: detail)
-                if followupIfMiss && !takesText && self.keyboard?.isVisible == false {
-                    self.scheduleShortFollowupCheck()
+                if let next = tapCheck?.next(takesText: takesText, cannotComplete: rc == .cannotComplete),
+                   self.keyboard?.isVisible == false {
+                    self.scheduleTapFocusCheck(next, generation: gen, frontPID: frontPID)
                 }
             }
         }

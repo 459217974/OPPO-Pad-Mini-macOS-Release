@@ -108,6 +108,7 @@ struct KeyboardFocusCoreTest {
         testManualDismissal()
         testUserChoices()
         testLift()
+        testTapFocusRetry()
         testDoubleTap()
         testAfterSecureInputOff()
         testPollDropsPromptLayout()
@@ -324,6 +325,21 @@ struct KeyboardFocusCoreTest {
         silenced.silenced = true
         check(silenced.look(lockPassword, lockHolder) == .keep, "hardware keyboard attached")
         check(silenced.look(desktopButton) == .hide, "hiding still works")
+    }
+
+    static func testTapFocusRetry() {
+        let lift = OPDTapFocusCheck.initial
+        let followup = lift.next(takesText: false, cannotComplete: false)
+        check(followup == .followup, "the web area can still own focus on release")
+        let retry = followup?.next(takesText: false, cannotComplete: true)
+        check(retry == .retry, "a busy app may not answer the focus check after release")
+        check(retry?.next(takesText: false, cannotComplete: true) == nil, "the retry is bounded")
+        check(retry?.next(takesText: true, cannotComplete: false) == nil, "the field now owns focus")
+        check(followup?.next(takesText: false, cannotComplete: false) == nil, "no extra read for plain content")
+        check(lift.next(takesText: true, cannotComplete: false) == nil, "no followup for a focused field")
+        check(lift.next(takesText: false, cannotComplete: true) == .followup, "busy on release")
+        check(OPDTapFocusCheck.retry.delay > OPDTapFocusCheck.followup.delay, "let the app finish handling the tap")
+        check(OPDTapFocusCheck.retry.delay <= 0.15, "keep the retry within the tap")
     }
 
     /// The touch screen and the mouse judge a press by the same rule: a drag or a scroll never hides.
