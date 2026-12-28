@@ -72,6 +72,7 @@ final class OPDTopBarView: NSView {
             }
         }
     }
+    var isSplitLayout = false { didSet { if oldValue != isSplitLayout { rebuildItems() } } }
     var contextKind: OPDInputContextKind = .normal { didSet { if oldValue != contextKind { rebuildItems() } } }
     var highlightUndo: Bool = false { didSet { if oldValue != highlightUndo { rebuildItems() } } }
 
@@ -187,20 +188,36 @@ final class OPDTopBarView: NSView {
             compact: isFloating,
             highlightUndo: highlightUndo
         )
+        laidOutItems.removeAll(keepingCapacity: true)
+        if isSplitLayout {
+            let buttons = specs.filter { $0.action != .spacer }
+            let middle = (buttons.count + 1) / 2
+            let wing = round(bounds.width * OPDKeyboardLayoutBuilder.splitWingFraction)
+            layoutItems(buttons[..<middle], start: 0, width: wing)
+            layoutItems(buttons[middle...], start: bounds.width - wing, width: wing)
+        } else {
+            layoutItems(specs[...], start: 0, width: bounds.width)
+        }
+        needsDisplay = true
+    }
+
+    private func layoutItems(_ specs: ArraySlice<OPDTopBarItem>, start: CGFloat, width: CGFloat) {
         let padX: CGFloat = isFloating ? 7 : 10
-        let gap: CGFloat = isFloating ? 4 : 6
         let h = max(24, bounds.height - 6)
         let y = (bounds.height - h) * 0.5
-        let availW = max(0, bounds.width - padX * 2 - gap * CGFloat(max(0, specs.count - 1)))
-
         let fixedSum = specs.filter { !$0.isFlexible }.reduce(CGFloat(0)) { $0 + $1.minWidth }
+        let spaces = CGFloat(max(0, specs.count - 1))
+        var gap: CGFloat = isFloating ? 4 : 6
+        if isSplitLayout, spaces > 0 {
+            gap = min(gap, max(0, (width - padX * 2 - fixedSum) / spaces))
+        }
+        let availW = max(0, width - padX * 2 - gap * spaces)
         let flexCount = specs.filter { $0.isFlexible }.count
         let scale = (fixedSum > availW && fixedSum > 0) ? (availW / fixedSum) : 1.0
         let leftover = max(0, availW - fixedSum * scale)
         let flexW = flexCount > 0 ? (leftover / CGFloat(flexCount)) : 0
 
-        laidOutItems.removeAll(keepingCapacity: true)
-        var x = padX
+        var x = start + padX + (isSplitLayout ? leftover * 0.5 : 0)
         for sp in specs {
             let w = sp.isFlexible ? max(sp.minWidth, flexW) : (sp.minWidth * scale)
             if sp.action != .spacer {
@@ -208,7 +225,6 @@ final class OPDTopBarView: NSView {
             }
             x += w + gap
         }
-        needsDisplay = true
     }
 
     // MARK: - Pointer Handling (Direct Touch + Mouse Fallback)

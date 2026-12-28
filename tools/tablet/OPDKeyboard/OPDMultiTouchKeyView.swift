@@ -641,14 +641,25 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func layoutRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, padX: CGFloat, gap: CGFloat, width: CGFloat) {
+        // A row can have more keys on one side. Fit each side inside its own touch zone.
+        if isSplitLayout, !isCompactFloating, let divider = specs.firstIndex(where: { $0.role == .spacer }) {
+            let wing = round(width * OPDKeyboardLayoutBuilder.splitWingFraction)
+            layoutKeys(specs[..<divider], y: y, height: height, gap: gap, start: padX, end: wing - padX)
+            layoutKeys(specs[(divider + 1)...], y: y, height: height, gap: gap, start: width - wing + padX, end: width - padX)
+        } else {
+            layoutKeys(specs[...], y: y, height: height, gap: gap, start: padX, end: width - padX)
+        }
+    }
+
+    private func layoutKeys(_ specs: ArraySlice<OPDKeySpec>, y: CGFloat, height: CGFloat, gap: CGFloat, start: CGFloat, end: CGFloat) {
         guard !specs.isEmpty else { return }
         let totalWeight = specs.reduce(CGFloat(0)) { $0 + $1.weight }
-        let availW = width - padX * 2 - gap * CGFloat(specs.count - 1)
-        var x = padX
+        let availW = end - start - gap * CGFloat(specs.count - 1)
+        var x = start
         for (idx, sp) in specs.enumerated() {
             let w: CGFloat
             if idx == specs.count - 1 {
-                w = max(width - padX - x, 14)
+                w = max(end - x, 14)
             } else {
                 w = round(availW * (sp.weight / totalWeight))
             }

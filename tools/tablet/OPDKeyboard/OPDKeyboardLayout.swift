@@ -243,6 +243,9 @@ struct OPDTopBarItem: Identifiable, Equatable {
 }
 
 enum OPDKeyboardLayoutBuilder {
+    /// The two direct-touch zones leave the middle of the split keyboard to the trackpad.
+    static let splitWingFraction: CGFloat = 0.405
+
     /// Keeps only the keys that type a password. Password fields take neither input sources, emoji,
     /// dictation nor text that has no HID usage, and shortcuts would act on something else.
     static func passwordRows(_ rows: [[OPDKeySpec]]) -> [[OPDKeySpec]] {
@@ -367,21 +370,6 @@ enum OPDKeyboardLayoutBuilder {
         }
     }
 
-    private static func normalizeSplitRow(left: [OPDKeySpec], right: [OPDKeySpec], gapID: String) -> [OPDKeySpec] {
-        let targetWing: CGFloat = 40.5
-        let gapWeight: CGFloat = 19.0
-        let leftSum = max(0.01, left.reduce(0) { $0 + $1.weight })
-        let rightSum = max(0.01, right.reduce(0) { $0 + $1.weight })
-        let scaledLeft = left.map { k in
-            OPDKeySpec(id: k.id, role: k.role, style: k.style, weight: k.weight * (targetWing / leftSum), sfSymbol: k.sfSymbol, secondaryHint: k.secondaryHint)
-        }
-        let scaledRight = right.map { k in
-            OPDKeySpec(id: k.id, role: k.role, style: k.style, weight: k.weight * (targetWing / rightSum), sfSymbol: k.sfSymbol, secondaryHint: k.secondaryHint)
-        }
-        let gap = OPDKeySpec(id: gapID, role: .spacer, style: .standard, weight: gapWeight)
-        return scaledLeft + [gap] + scaledRight
-    }
-
     /// Build the 4 main keyboard rows (below the independent OPDTopBarView).
     static func mainRows(
         layer: OPDKeyboardLayer,
@@ -417,7 +405,7 @@ enum OPDKeyboardLayoutBuilder {
                 left = Array(filtered.prefix(splitIdx))
                 right = Array(filtered.suffix(filtered.count - splitIdx))
             }
-            return normalizeSplitRow(left: left, right: right, gapID: "split_gap_\(rIdx)")
+            return left + [OPDKeySpec(id: "split_gap_\(rIdx)", role: .spacer)] + right
         }
     }
 

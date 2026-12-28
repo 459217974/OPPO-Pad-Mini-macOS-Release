@@ -400,7 +400,7 @@ final class OPDKeyboardBackdropView: NSView {
         }
 
         if isSplit {
-            let wingW = max(120, content.width * 0.405)
+            let wingW = max(120, content.width * OPDKeyboardLayoutBuilder.splitWingFraction)
             leftCard.isHidden = false
             rightCard.isHidden = false
             styleCard(leftCard, leftSheen, frame: CGRect(x: content.minX, y: content.minY, width: wingW, height: content.height))
@@ -1291,6 +1291,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let kvH = max(20, innerH - tbH)
         // AppKit container is non-flipped (y=0 at bottom): topBar sits at the TOP!
         backdropView.frame = NSRect(origin: .zero, size: size)
+        topBarView.isSplitLayout = presentationMode == .split
         topBarView.frame = NSRect(x: inset, y: inset + kvH, width: innerW, height: tbH)
         keyView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
     }
@@ -2104,7 +2105,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             floatingOrigin = origin
             return NSRect(origin: NSPoint(x: round(origin.x), y: round(origin.y)), size: NSSize(width: round(w), height: round(h)))
         } else if presentationMode == .split {
-            // Split Thumb Keyboard (iPadOS style): full-width frame with 22% transparent trackpad center gap
+            // Split Thumb Keyboard (iPadOS style): full-width frame with a central trackpad gap
             let marginX: CGFloat = 6
             let marginBottom: CGFloat = 6
             let w = min(vf.width - marginX * 2, 1180)
@@ -2166,7 +2167,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let rot = Int32(CGDisplayRotation(opdResolveBuiltinDisplayID()).rounded())
         if isVisible && presentationMode == .split {
             // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
-            let wingW = round(targetFrame.width * 0.405)
+            let wingW = round(targetFrame.width * OPDKeyboardLayoutBuilder.splitWingFraction)
             let leftRect = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: wingW, height: targetFrame.height)
             let rightRect = NSRect(x: targetFrame.maxX - wingW, y: targetFrame.minY, width: wingW, height: targetFrame.height)
             _ = bridge?.syncLogicalPanelFrame(leftRect, inScreenFrame: sf, rotationDeg: rot)

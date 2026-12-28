@@ -1100,6 +1100,47 @@ func runShiftSuite() {
     print("PASS: kbd Shift suite (no lone Shift from the Shift key, one from the language key)")
 }
 
+/// The driver routes touches in the middle of a split keyboard to the trackpad for their whole lifetime.
+@MainActor
+func runSplitTouchZoneSuite() {
+    let keys = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 620, height: 260))
+    let bar = OPDTopBarView(frame: NSRect(x: 0, y: 0, width: 620, height: 44))
+    keys.isSplitLayout = true
+    bar.isSplitLayout = true
+    for shortEdge: CGFloat in [640, 672, 840] {
+        for portrait in [false, true] {
+            let panelWidth = min((portrait ? shortEdge : shortEdge * 1.5) - 12, 1180)
+            let wing = round(panelWidth * 0.405)
+            func insideWing(_ frame: NSRect) -> Bool {
+                let x0 = frame.minX + 4, x1 = frame.maxX + 4
+                return frame.width > 0 && x0 >= 0 && x1 <= panelWidth && (x1 <= wing || x0 >= panelWidth - wing)
+            }
+            keys.setFrameSize(NSSize(width: panelWidth - 8, height: 260))
+            bar.setFrameSize(NSSize(width: panelWidth - 8, height: 44))
+            keys.isPortrait = portrait
+            for kind in [OPDInputContextKind.normal, .url, .email, .search, .password, .terminal, .messaging] {
+                keys.inputContextKind = kind
+                bar.contextKind = kind
+                for active in [true, false] {
+                    bar.highlightUndo = active
+                    let buttons = bar.debugItemSnapshots()
+                    let expected = OPDKeyboardLayoutBuilder.topBarItems(context: kind, compact: false, highlightUndo: active)
+                    check(buttons.map(\.id) == expected.filter { $0.action != .spacer }.map(\.id), "split bar button order")
+                    check(buttons.allSatisfy { insideWing($0.frame) && $0.frame.width >= 44 }, "split bar \(kind) at \(panelWidth)")
+                    keys.isChineseActive = active
+                    for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {
+                        keys.currentLayer = layer
+                        let caps = keys.cells.filter { $0.spec.role != .spacer }
+                        check(!caps.isEmpty && caps.allSatisfy { insideWing($0.frame) },
+                              "split keys \(kind)/\(layer) at \(panelWidth)")
+                    }
+                }
+            }
+        }
+    }
+    print("PASS: split keyboard keys and toolbar fit the two direct-touch zones")
+}
+
 @main
 struct KbdUIRenderTestMain {
     static func main() {
@@ -1107,6 +1148,7 @@ struct KbdUIRenderTestMain {
         MainActor.assumeIsolated {
             runAll()
             runPasswordLayoutSuite()
+            runSplitTouchZoneSuite()
             runShiftSuite()
             runHeldKeySuite()
             runManyFingersSuite()
