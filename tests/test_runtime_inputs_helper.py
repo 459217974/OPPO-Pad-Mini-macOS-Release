@@ -4,6 +4,7 @@
 """Host unit tests for scripts/prepare_runtime_inputs.py (zero external deps, zero device I/O)."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import io
@@ -26,8 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/prepare_runtime_inputs.py"
 
 
-def load_mod():
-    spec = importlib.util.spec_from_file_location("prepare_runtime_inputs", SCRIPT)
+def load_mod(script: Path = SCRIPT):
+    spec = importlib.util.spec_from_file_location(script.stem, script)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -344,6 +345,53 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             bad.write_bytes(raw)
             with self.assertRaises(ValueError):
                 self.mod.validate_trust_bundle(bad)
+
+    def test_sparse_data_seed_scan_must_not_drop_later_pages(self) -> None:
+        grow = load_mod(SCRIPT.with_name("grow_data_seed.py"))
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "seed.raw"
+            out = Path(td) / "data.dbr"
+            # The first page passes the volume UUID check even if the last page is lost.
+            first = bytearray(4096)
+            first[32:36] = b"APSB"
+            first[240:256] = uuid.UUID(grow.DEFAULT_VOLUME_UUID).bytes
+            offset = 4 * 1024**2
+            last = b"Z" * 4096
+            logical = 3 * 1024**3
+            with raw.open("wb") as f:
+                f.write(first)
+                f.seek(offset)
+                f.write(last)
+                f.truncate(logical)
+
+            # Per Apple's lseek(2), only ENXIO ends a SEEK_DATA scan.
+            # Script the extent map independently of the host filesystem.
+            for code in (errno.EIO, errno.EINVAL, errno.EOVERFLOW):
+                failed = Path(td) / f"error-{code}.dbr"
+                with self.subTest(code=code), patch.object(
+                    grow.os, "lseek", side_effect=[0, 4096, OSError(code, "seek failed")]
+                ):
+                    with self.assertRaises(OSError) as caught:
+                        grow.dbr_pack(raw, failed)
+                    self.assertEqual(caught.exception.errno, code)
+                    self.assertFalse(failed.exists())
+
+            seeks = [0, 4096, offset, offset + 4096, OSError(errno.ENXIO, "trailing hole")]
+            with patch.object(grow.os, "lseek", side_effect=seeks):
+                grow.dbr_pack(raw, out)
+            expected = struct.pack("<8sIIQQQQQQ", b"DBRDISK1", 1, 4096, logical, 2, 0, 4096, offset, 4096)
+            self.assertEqual(out.read_bytes(), expected + first + last)
+
+            def shrink(_fd, _pos, _whence):
+                with raw.open("r+b") as f:
+                    f.truncate(4096)
+                raise OSError(errno.ENXIO, "past new EOF")
+
+            short = Path(td) / "truncated.dbr"
+            with patch.object(grow.os, "lseek", side_effect=shrink):
+                with self.assertRaisesRegex(ValueError, "Raw input changed"):
+                    grow.dbr_pack(raw, short)
+            self.assertFalse(short.exists())
 
     def test_validate_dbr_seed_and_uuid_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -15,6 +15,7 @@ from `data-ram2g.dbr` (2 GiB base seed).
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -94,7 +95,10 @@ def data_ranges(stream, logical: int):
     while pos < logical:
         try:
             start = os.lseek(fd, pos, os.SEEK_DATA)
-        except OSError:
+        except OSError as exc:
+            # Only ENXIO means there is no more data after this offset.
+            if exc.errno != errno.ENXIO:
+                raise
             return
         end = min(os.lseek(fd, start, os.SEEK_HOLE), logical)
         yield start, end
@@ -138,6 +142,10 @@ def dbr_pack(source: Path, destination: Path) -> dict:
                 total += PAGE
                 if total > MAX_INPUT or len(extents) > 65536:
                     raise ValueError("Nonzero input exceeds packed format bound")
+
+        # A truncated file can also end a sparse scan with ENXIO.
+        if os.fstat(stream.fileno()).st_size != logical:
+            raise ValueError("Raw input changed during packing")
 
     with destination.open("xb") as out:
         out.write(struct.pack("<8sIIQQ", b"DBRDISK1", 1, PAGE, logical, len(extents)))
