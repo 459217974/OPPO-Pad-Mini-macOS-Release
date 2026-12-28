@@ -75,3 +75,4 @@
 0084-opd2515-landscape-boot-meter.patch
 0085-opd2515-clear-handoff-mark.patch
 0086-opd2515-x86-only-lzss-boot-icon.patch
+0087-opd2515-ufs-spin-count-answers.patch
