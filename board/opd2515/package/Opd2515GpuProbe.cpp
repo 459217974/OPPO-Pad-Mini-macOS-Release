@@ -17,6 +17,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSAllocation.h>
 #include <libkern/libkern.h>
 #include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
@@ -3488,7 +3489,11 @@ bool zapLoad() {
         IOLog("OPD2515-GPU: zap bad phdrs (%u @ 0x%x)\n", phnum, phoff);
         return false;
     }
-    uint32_t ph[16][8] = {};
+    // Keep the complete 512-byte header table off the kernel stack.
+    struct ProgramHeaders { uint32_t words[16][8]; };
+    OSAllocation<ProgramHeaders> headers(1, OSAllocateMemoryZero);
+    if (!headers) return false;
+    auto &ph = headers.data()->words;
     uint32_t hash = ~0u, minAddr = ~0u, maxAddr = 0;
     for (uint32_t i = 0; i < phnum; ++i) {
         memcpy(ph[i], img + phoff + 32u * i, 32);
