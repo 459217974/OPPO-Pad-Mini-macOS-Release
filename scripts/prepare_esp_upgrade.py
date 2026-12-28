@@ -640,6 +640,105 @@ def format_args_diff(old_args: str, new_args: str) -> str:
     return "\n".join(parts)
 
 
+def _prepare_menu(args: argparse.Namespace, new_args: str, raw: Path) -> tuple[str | None, list[str]]:
+    """Render and validate the menu from the extracted payload before publishing the slot."""
+    if args.existing_toml is None:
+        check_args(new_args)
+        template = Path(__file__).resolve().parent.parent / "releases" / "efi" / "unixnu.toml.template"
+        if not template.is_file():
+            return None, []
+        return template.read_text(encoding="utf-8").replace("@KERNEL_ARGS@", new_args), []
+
+    if not args.existing_toml.is_file():
+        raise ValueError(f"--existing-toml not found: {args.existing_toml}")
+    existing_text = args.existing_toml.read_bytes().decode("utf-8")
+    entry_id = f"macos-{args.slot}"
+    if args.os_change:
+        text, report = change_os(existing_text, new_args, args, raw / "kernel.macho.gpuaddon")
+    else:
+        merged = slot_args(existing_text, entry_id, new_args)
+        check_args(merged)
+        text, old = patch_slot_toml(existing_text, entry_id, merged)
+        report = [f'Updated ONLY `id = "{entry_id}"`']
+        if old is not None:
+            report.extend([f"Boot-args diff for `{entry_id}`:", format_args_diff(old, merged)])
+            kept = merged[len(new_args):].split()
+            if kept:
+                report.append("Kept (added by hand): " + " ".join(kept))
+    if args.set_ui_scale is not None:
+        text, changed = ensure_ui_scale(text, args.set_ui_scale)
+        report.append(f"Applied `[ui] scale = {args.set_ui_scale}` ({'updated' if changed else 'already set'})")
+    elif "[ui]" not in text:
+        report.append("Tip: your existing unixnu.toml has no `[ui]` section; pass `--set-ui-scale 4` so all menu entries fit on portrait 1680x2520.")
+    if args.enable_boot_guard:
+        text, changed = ensure_boot_guard(text)
+        report.append(f'Applied `[boot]` Boot Guard (`fallback = "macos-stable"`, `max_failures = 2`, {"updated" if changed else "already set"})')
+    return text, report
+
+
+def _stage_files(stage: Path, raw_dir: Path, args: argparse.Namespace, new_args: str) -> tuple[int, str]:
+    payloads_out = stage / "Payloads"
+    payloads_out.mkdir()
+
+    sum_lines = [f"# OPD2515 ESP slot `{args.slot}` payload SHA-256 (source: {args.boot_img.name})"]
+    total_bytes = 0
+    for name in PAYLOAD_FILES:
+        suffix = name[len("kernel.macho"):]
+        dst_name = f"kernel-{args.slot}.macho{suffix}"
+        src = raw_dir / name
+        dst = payloads_out / dst_name
+        shutil.copy2(src, dst)
+        sz = dst.stat().st_size
+        digest = sha256_file(dst)
+        total_bytes += sz
+        sum_lines.append(f"{digest}  {dst_name}")
+        print(f"  {dst_name:32s} {sz:11,d} B  sha256={digest[:16]}...")
+
+    sums_path = payloads_out / f"SHA256SUMS-{args.slot}.txt"
+    sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+    (stage / "kernel-args.txt").write_text(new_args + "\n", encoding="utf-8")
+    return total_bytes, sums_path.name
+
+
+def _publish_slot(out: Path, stage: Path) -> None:
+    """Keep the menu out of view during replacement and restore the old set on an I/O error."""
+    payloads = Path("Payloads")
+    if (out / payloads).is_symlink():
+        raise ValueError("Payloads must belong to the staging directory")
+    (out / payloads).mkdir(exist_ok=True)
+    files = [p.relative_to(stage) for p in sorted((stage / payloads).iterdir())]
+    files.append(Path("kernel-args.txt"))
+    menus = [Path("unixnu.toml")]
+    if (stage / "unixnu.toml.template-filled").exists():
+        menus.append(Path("unixnu.toml.template-filled"))
+    previous = Path(tempfile.mkdtemp(prefix=".opd-previous-", dir=out))
+    saved: list[Path] = []
+    published: list[Path] = []
+    try:
+        for name in menus + files:
+            dst = out / name
+            if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+                raise ValueError(f"Expected a regular staging file: {dst}")
+            if dst.is_file():
+                dst.replace(previous / name.name)
+                saved.append(name)
+        for name in files + menus:
+            if (stage / name).is_file():
+                (stage / name).replace(out / name)
+                published.append(name)
+    except BaseException:
+        # Keep the backup directory if the filesystem also refuses a rollback.
+        for name in reversed(published):
+            (out / name).replace(stage / name)
+        for name in reversed(saved):
+            (previous / name.name).replace(out / name)
+        previous.rmdir()
+        raise
+    for name in saved:
+        (previous / name.name).unlink()
+    previous.rmdir()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Stage dual-slot kernel payloads and patched unixnu.toml for OPD2515 ESP upgrade (host-side only)."
@@ -705,7 +804,16 @@ def main() -> int:
         print("  Tip: run `bash scripts/boot_macos.sh --decompress-only` first.", file=sys.stderr)
         return 1
 
-    (args.out / "unixnu.toml").unlink(missing_ok=True)      # none is left when a check below fails
+    if args.existing_toml is not None and args.set_ui_scale is not None and not 1 <= args.set_ui_scale <= 12:
+        print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
+        return 2
+    if args.os_change:
+        # A failed OS transition must not leave a first-boot menu ready to deploy.
+        menu = args.out / "unixnu.toml"
+        if args.existing_toml.resolve() == menu.resolve():
+            print("ERROR: --os-change needs an input menu outside the output menu path.", file=sys.stderr)
+            return 2
+        menu.unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="opd2515-esp-stage-") as td:
         td_path = Path(td)
@@ -723,81 +831,33 @@ def main() -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
-        payloads_out = args.out / "Payloads"
-        payloads_out.mkdir(parents=True, exist_ok=True)
-
-        sum_lines = [f"# OPD2515 ESP slot `{args.slot}` payload SHA-256 (source: {args.boot_img.name})"]
-        total_bytes = 0
-        for name in PAYLOAD_FILES:
-            suffix = name[len("kernel.macho"):]
-            dst_name = f"kernel-{args.slot}.macho{suffix}"
-            src = raw_dir / name
-            dst = payloads_out / dst_name
-            shutil.copy2(src, dst)
-            sz = dst.stat().st_size
-            digest = sha256_file(dst)
-            total_bytes += sz
-            sum_lines.append(f"{digest}  {dst_name}")
-            print(f"  {dst_name:32s} {sz:11,d} B  sha256={digest[:16]}...")
-
-        sums_path = payloads_out / f"SHA256SUMS-{args.slot}.txt"
-        sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
-        (args.out / "kernel-args.txt").write_text(new_args + "\n", encoding="utf-8")
-        print(f"  Total staged ({args.slot}): {total_bytes / 1048576.0:.2f} MiB -> {payloads_out}")
-        print(f"  Checksums written to: {sums_path}")
-
-    print("[3/3] Preparing unixnu.toml...")
-    repo_root = Path(__file__).resolve().parent.parent
-    tmpl_path = repo_root / "releases" / "efi" / "unixnu.toml.template"
-    if args.existing_toml is not None:
-        if not args.existing_toml.is_file():
-            print(f"ERROR: --existing-toml not found: {args.existing_toml}", file=sys.stderr)
+        try:
+            menu_text, report = _prepare_menu(args, new_args, raw_dir)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: cannot prepare unixnu.toml: {exc}", file=sys.stderr)
             return 1
-        existing_text = args.existing_toml.read_bytes().decode("utf-8")
-        entry_id = f"macos-{args.slot}"
-        if args.os_change:
-            try:
-                patched_text, report = change_os(existing_text, new_args, args, payloads_out / f"kernel-{args.slot}.macho.gpuaddon")
-            except ValueError as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 1
-            old_args = None
-        else:
-            try:
-                slot_new_args = slot_args(existing_text, entry_id, new_args)
-            except ValueError as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 1
-            patched_text, old_args = patch_slot_toml(existing_text, entry_id, slot_new_args)
-            report = [f"Updated ONLY `id = \"{entry_id}\"`"]
-        if args.set_ui_scale is not None:
-            if args.set_ui_scale < 1 or args.set_ui_scale > 12:
-                print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
-                return 2
-            patched_text, ui_changed = ensure_ui_scale(patched_text, args.set_ui_scale)
-            print(f"  Applied `[ui] scale = {args.set_ui_scale}` ({'updated' if ui_changed else 'already set'})")
-        elif "[ui]" not in patched_text:
-            print("  Tip: your existing unixnu.toml has no `[ui]` section; pass `--set-ui-scale 4` so all menu entries fit on portrait 1680x2520.")
-        if args.enable_boot_guard:
-            patched_text, bg_changed = ensure_boot_guard(patched_text)
-            print(f"  Applied `[boot]` Boot Guard (`fallback = \"macos-stable\"`, `max_failures = 2`, {'updated' if bg_changed else 'already set'})")
-        out_toml = args.out / "unixnu.toml"
-        out_toml.write_bytes(patched_text.encode("utf-8"))
-        for line in report:
-            print(f"  {line}")
-        print(f"  Written: {out_toml}")
-        if old_args is not None:
-            print(f"  Boot-args diff for `{entry_id}`:")
-            print(format_args_diff(old_args, slot_new_args))
-            kept = slot_new_args[len(new_args):].split()
-            if kept:
-                print("  Kept (added by hand): " + " ".join(kept))
-    elif tmpl_path.is_file():
-        tmpl = tmpl_path.read_text(encoding="utf-8")
-        out_toml = args.out / "unixnu.toml.template-filled"
-        out_toml.write_text(tmpl.replace("@KERNEL_ARGS@", new_args), encoding="utf-8")
-        print(f"  No --existing-toml supplied; wrote reference template (both slots set to new args) -> {out_toml}")
-        print("  For safe dual-slot upgrades, prefer passing `--existing-toml` pulled from your tablet's unixnu_esp.")
+
+        try:
+            args.out.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".opd-stage-", dir=args.out) as tmp:
+                stage = Path(tmp)
+                total_bytes, sums_name = _stage_files(stage, raw_dir, args, new_args)
+                name = "unixnu.toml" if args.existing_toml is not None else "unixnu.toml.template-filled"
+                if menu_text is not None:
+                    (stage / name).write_bytes(menu_text.encode("utf-8"))
+                print("[3/3] Publishing slot and menu...")
+                _publish_slot(args.out, stage)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: cannot stage slot: {exc}", file=sys.stderr)
+            return 1
+    print(f"  Total staged ({args.slot}): {total_bytes / 1048576.0:.2f} MiB -> {args.out / 'Payloads'}")
+    print(f"  Checksums written to: {args.out / 'Payloads' / sums_name}")
+    for line in report:
+        print(f"  {line}")
+    if menu_text is not None:
+        print(f"  Written: {args.out / name}")
+        if args.existing_toml is None:
+            print("  For safe dual-slot upgrades, prefer passing `--existing-toml` pulled from your tablet's unixnu_esp.")
 
     print("DONE. Follow docs/UPGRADE_GUIDE.md to copy these staged files into /EFI/UniXNU/ safely.")
     return 0

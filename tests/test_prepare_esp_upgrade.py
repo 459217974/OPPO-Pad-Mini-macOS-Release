@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import re
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -44,6 +46,117 @@ def board_kernel_arg_keys() -> set[str]:
 
     args = find(tomllib.loads((ROOT / "board/opd2515/board.toml").read_text(encoding="utf-8")))
     return {peu.boot_arg_key(a) for a in args}
+
+
+class StageMenu(unittest.TestCase):
+    def test_rollback_at_every_file_replacement(self) -> None:
+        names = [Path("Payloads", n.replace("kernel.", "kernel-next.")) for n in peu.PAYLOAD_FILES]
+        names.extend([Path("Payloads/SHA256SUMS-next.txt"), Path("kernel-args.txt"), Path("unixnu.toml")])
+
+        def files(root: Path) -> dict[Path, bytes]:
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = Path(td) / "out", Path(td) / "stage"
+            for root in (out, stage):
+                (root / "Payloads").mkdir(parents=True)
+                for name in names:
+                    (root / name).write_bytes((root.name + str(name)).encode())
+            (out / "Payloads/kernel-stable.macho").write_bytes(b"stable")
+            before, staged = files(out), files(stage)
+            replace = Path.replace
+            for fault in range(1, 2 * len(names) + 1):
+                calls = 0
+
+                def fail_once(src: Path, dst: Path) -> Path:
+                    nonlocal calls
+                    calls += 1
+                    if calls == fault:
+                        raise OSError("injected write failure")
+                    if src.parent == stage / "Payloads":
+                        self.assertFalse((out / "unixnu.toml").exists())
+                    return replace(src, dst)
+
+                with self.subTest(fault=fault), mock.patch.object(Path, "replace", fail_once):
+                    with self.assertRaisesRegex(OSError, "injected write failure"):
+                        peu._publish_slot(out, stage)
+                    self.assertEqual(files(out), before)
+                    self.assertEqual(files(stage), staged)
+                    self.assertFalse(list(out.glob(".opd-previous-*")))
+            peu._publish_slot(out, stage)
+            self.assertEqual(files(out), {**before, **staged})
+
+    def test_publish_leaves_linked_payloads_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out, stage = root / "out", root / "stage"
+            out.mkdir()
+            stage.mkdir()
+            (out / "Payloads").symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "Payloads"):
+                peu._publish_slot(out, stage)
+            self.assertTrue((out / "Payloads").is_symlink())
+
+    def test_esp_restage_checks_menu_before_replacing_outputs(self) -> None:
+        import io
+
+        def extract(_image: Path, dest: Path) -> str:
+            for name in peu.PAYLOAD_FILES:
+                (dest / name).write_bytes(b"new " + name.encode())
+            return '[[entry]]\ntype = "xnu"\nargs = "-v generation=B"\n'
+
+        def snapshot(folder: Path) -> dict[Path, bytes]:
+            return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "new.img"
+            image.touch()
+            prior = root / "previous.toml"
+            prior.write_bytes(b'[[entry]]\r\nid = "macos-stable"\r\nargs = "stable"\r\n'
+                              b'[[entry]]\r\nid = "macos-next"\r\nargs = "old"\r\n')
+            bad = root / "bad.toml"
+            bad.write_bytes(b"\xff")
+            other = root / "other.toml"
+            other.write_text('[[entry]]\nid = "other"\nargs = "old"\n', encoding="utf-8")
+
+            def stage(out: Path, menu: Path, scale: int) -> tuple[int, str]:
+                argv = ["prepare_esp_upgrade.py", str(image), "--out", str(out), "--slot", "next",
+                        "--existing-toml", str(menu), "--set-ui-scale", str(scale), "--enable-boot-guard"]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(sys, "stdout", io.StringIO()),
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err,
+                    mock.patch.object(peu, "extract_ramdisk_bytes", return_value=b""),
+                    mock.patch.object(peu, "extract_from_fat32", side_effect=extract),
+                ):
+                    return peu.main(), err.getvalue()
+
+            missing = root / "missing.toml"
+            for menu, scale, expected in ((missing, 4, 1), (other, 4, 1), (bad, 4, 1),
+                                          (prior, 0, 2), (prior, 13, 2)):
+                with self.subTest(menu=menu.name, scale=scale):
+                    out = root / f"stage-{menu.name}-{scale}"
+                    (out / "Payloads").mkdir(parents=True)
+                    (out / "Payloads/kernel-next.macho").write_bytes(b"old kernel")
+                    (out / "Payloads/SHA256SUMS-next.txt").write_bytes(b"old checksums")
+                    (out / "kernel-args.txt").write_bytes(b"old args")
+                    (out / "unixnu.toml").write_bytes(prior.read_bytes())
+                    before = snapshot(out)
+                    rc, error = stage(out, menu, scale)
+                    self.assertEqual(rc, expected)
+                    self.assertIn("ERROR:", error)
+                    self.assertEqual(snapshot(out), before)
+
+            fresh = root / "fresh"
+            self.assertEqual(stage(fresh, missing, 4)[0], 1)
+            self.assertFalse(fresh.exists())
+            self.assertEqual(stage(fresh, prior, 4), (0, ""))
+            doc = tomllib.loads((fresh / "unixnu.toml").read_text(encoding="utf-8"))
+            self.assertEqual([e["args"] for e in doc["entry"]], ["stable", "-v generation=B old"])
+            self.assertEqual(doc["ui"]["scale"], 4)
+            self.assertEqual(doc["boot"]["fallback"], "macos-stable")
+            self.assertEqual((fresh / "Payloads/kernel-next.macho").read_bytes(), b"new kernel.macho")
 
 
 class MergeBootArgs(unittest.TestCase):
