@@ -395,6 +395,19 @@ typedef struct {
     uint8_t  dlBound;
 } OpdStage6WifiDiag;
 
+// IONetworkInterface::if_output accounts for the frame length before calling
+// the driver. These interfaces supply only packet and error counts.
+typedef struct {
+    uint32_t packets;
+    uint32_t bytes;
+    uint32_t errors;
+} OpdIfOutputStat;
+
+static inline OpdIfOutputStat opd_if_output_stat(bool sent) {
+    OpdIfOutputStat s = { sent ? 1u : 0u, 0u, sent ? 0u : 1u };
+    return s;
+}
+
 #ifdef __cplusplus
 }
 #endif

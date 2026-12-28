@@ -27,6 +27,7 @@ extern "C" {
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiAwdlCore.h"
+#include "Opd2515WifiDiagProto.h"
 #include "Opd2515AwdlProto.h"
 
 #define OPD_AWDL_SIOCSA80211 0x802869c8UL
@@ -388,8 +389,6 @@ int awdlOutput(void *mbufPtr) {
                 int rc = opd2515_wifi_awdl_tx_eth(flat, len);
                 if (rc == 0) {
                     gAwdlTxCount++;
-                    // IONetworkInterface::if_output() has already added the packet's length to the byte count.
-                    if (ifp) ifnet_stat_increment_out(ifp, 1, 0, 0);
                     err = 0;
                 } else {
                     err = (rc == -22) ? EINVAL : ENOBUFS;
@@ -399,10 +398,9 @@ int awdlOutput(void *mbufPtr) {
         }
     }
     mbuf_freem(m);
-    if (err != 0) {
-        gAwdlTxDrop++;
-        if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
-    }
+    if (err != 0) gAwdlTxDrop++;
+    const OpdIfOutputStat stat = opd_if_output_stat(err == 0);
+    if (ifp) ifnet_stat_increment_out(ifp, stat.packets, stat.bytes, stat.errors);
     return err;
 }
 

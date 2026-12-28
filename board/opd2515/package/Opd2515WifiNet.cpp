@@ -471,7 +471,8 @@ int wifiNetOutput(void *mbufPtr) {
     size_t len = mbuf_pkthdr_len(m);
     if (len < 14u || len > sizeof(gNet.txBuf)) {
         mbuf_freem(m);
-        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, 0u, 0u, 1u);
+        const OpdIfOutputStat stat = opd_if_output_stat(false);
+        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, stat.packets, stat.bytes, stat.errors);
         return EINVAL;
     }
     ensureLocks();
@@ -483,13 +484,10 @@ int wifiNetOutput(void *mbufPtr) {
     }
     IOLockUnlock(gNet.txLock);
     mbuf_freem(m);
-    if (rc == 0) {
-        gNet.txDelivered++;
-        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, 1u, static_cast<uint32_t>(len), 0u);
-    } else {
-        gNet.txErrors++;
-        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, 0u, 0u, 1u);
-    }
+    if (rc == 0) gNet.txDelivered++;
+    else gNet.txErrors++;
+    const OpdIfOutputStat stat = opd_if_output_stat(rc == 0);
+    if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, stat.packets, stat.bytes, stat.errors);
     return rc;
 }
 

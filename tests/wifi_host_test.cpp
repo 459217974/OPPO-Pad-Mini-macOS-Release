@@ -3269,7 +3269,24 @@ static void testChipSleepPath() {
     assert(chipSleepPath(false, true, false, true, true) == P::kRefuse);     // faulted ring: the recovery comes first
 }
 
+static void testIfOutputCountsEachByteOnce() {
+    struct IfnetOut { uint64_t packets, bytes, errors; } ifnet = {0u, 0u, 0u};
+    auto sendFrame = [&](uint32_t frameLen, bool sent) {
+        ifnet.bytes += frameLen; // IONetworkInterface::if_output()
+        const OpdIfOutputStat d = opd_if_output_stat(sent);
+        ifnet.packets += d.packets;
+        ifnet.bytes += d.bytes;
+        ifnet.errors += d.errors;
+    };
+    sendFrame(1514u, true);
+    sendFrame(86u, true);
+    assert(ifnet.packets == 2u && ifnet.bytes == 1514u + 86u && ifnet.errors == 0u);
+    sendFrame(1514u, false); // a dropped frame is an error, not a packet
+    assert(ifnet.packets == 2u && ifnet.bytes == 1514u + 86u + 1514u && ifnet.errors == 1u);
+}
+
 int main() {
+    testIfOutputCountsEachByteOnce();
     testWifiSuspendCommands();
     testChipSleepPath();
     testLinkQuality();
