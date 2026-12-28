@@ -3,11 +3,13 @@
 """Host-side unit tests for the OPD2515 daily workload testing framework."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT_DIR / "scripts"
@@ -88,6 +90,56 @@ SAMPLE_PS = """\
 
 
 class DailyWorkloadTests(unittest.TestCase):
+    def _start_capture(self, parent: Path, *args: str) -> tuple[int, str]:
+        # Stop fresh captures at the first device boundary. A collision must exit earlier.
+        offline = dw_mod.PadUIError("offline fixture")
+        with (
+            mock.patch.object(sys, "argv", ["daily_workload.py", *args, "--out-dir", str(parent)]),
+            mock.patch.object(dw_mod, "PadUI", side_effect=offline),
+            mock.patch.object(dw_mod, "DeviceLease", side_effect=offline),
+            mock.patch.object(dw_mod, "resolve_ssh_target", side_effect=AssertionError("unexpected SSH")),
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err,
+        ):
+            signals = [dw_mod.signal.SIGINT, dw_mod.signal.SIGTERM]
+            if hasattr(dw_mod.signal, "SIGHUP"):
+                signals.append(dw_mod.signal.SIGHUP)
+            handlers = [dw_mod.signal.getsignal(sig) for sig in signals]
+            rc = dw_mod.main()
+            self.assertEqual(handlers, [dw_mod.signal.getsignal(sig) for sig in signals])
+            return rc, err.getvalue()
+
+    def test_capture_rejects_old_run_before_writing_or_acquiring_device(self) -> None:
+        for args in (("run", "baseline_light"), ("watch",)):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as td:
+                run = Path(td) / "manual-run"
+                run.mkdir()
+                original = {
+                    "scenario_resolved.json": b'{"name":"old"}\n',
+                    "ticks.jsonl": b'{"host_ts":123}\n',
+                    "report.json": b'{"meta":{"sample_count":1}}\n',
+                }
+                for name, data in original.items():
+                    (run / name).write_bytes(data)
+                rc, err = self._start_capture(Path(td), *args, "--tag", run.name)
+                self.assertEqual({p.name: p.read_bytes() for p in run.iterdir()}, original)
+                self.assertEqual(rc, 2)
+                self.assertIn(str(run), err)
+                self.assertIn("--tag", err)
+                self.assertIn("--out-dir", err)
+
+    def test_capture_reserves_even_empty_directory_after_failed_start(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "new-parent"
+            rc, err = self._start_capture(parent, "watch", "--tag", "first")
+            self.assertEqual(rc, dw_mod.PadUIError.exit_code)
+            self.assertIn("offline fixture", err)
+            self.assertEqual(list((parent / "first").iterdir()), [])
+            self.assertEqual(self._start_capture(parent, "watch", "--tag", "first")[0], 2)
+            rc, err = self._start_capture(parent, "run", "baseline_light", "--tag", "second")
+            self.assertEqual(rc, dw_mod.PadUIError.exit_code)
+            self.assertIn("offline fixture", err)
+            self.assertTrue((parent / "second" / "scenario_resolved.json").is_file())
+
     def test_serial_parsers(self) -> None:
         ss = parse_sys_snap(
             "[sys] snap: uptime_ms=1261799 battery_mv=4338 battery_ma=-3 tsens_max_c=44.4 cb3_fsr=0x400 smmu_err=0"

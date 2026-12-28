@@ -916,14 +916,36 @@ def _print_tick_line(tick: dict[str, Any], t0: float) -> None:
     )
 
 
+def _claim_report_dir(path: Path) -> bool:
+    # Reserve the run before setup can overwrite a report or mix samples from different captures.
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        print(f"ERROR: {path} already exists. Choose a new --tag or --out-dir.", file=sys.stderr)
+        return False
+    return True
+
+
 def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
     stop_ev = threading.Event()
     def _sig(_signum: int, _frame: Any) -> None:
         stop_ev.set()
         print("\n[dw] Caught interrupt — finalizing report cleanly...", flush=True)
-    signal.signal(signal.SIGINT, _sig)
-    signal.signal(signal.SIGTERM, _sig)
+    prev_sigint = signal.signal(signal.SIGINT, _sig)
+    prev_sigterm = signal.signal(signal.SIGTERM, _sig)
+    prev_sighup = None
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        prev_sighup = signal.signal(signal.SIGHUP, _sig)
+    try:
+        return _run_or_watch(args, mode, stop_ev)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, prev_sighup)
 
+
+def _run_or_watch(args: argparse.Namespace, mode: str, stop_ev: threading.Event) -> int:
     scenario: dict[str, Any] = {}
     scenario_name = "watch"
     if mode == "run":
@@ -933,7 +955,8 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
 
     tag = args.tag or f"{scenario_name}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     out_dir = Path(args.out_dir) / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not _claim_report_dir(out_dir):
+        return 2
     if mode == "run":
         (out_dir / "scenario_resolved.json").write_text(json.dumps(scenario, ensure_ascii=False, indent=2) + "\n")
 
