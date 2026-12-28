@@ -194,11 +194,22 @@ def discover_dtc(workspace: Path) -> Path | None:
     return None
 
 
+def _sized_data_seed(directory: Path) -> Path | None:
+    """Use the final seed produced by prepare_runtime_inputs, never guess between sizes."""
+    names = ("data-306g.dbr", "data-128g.dbr", "data-96g.dbr")
+    seeds = [directory / name for name in names if (directory / name).is_file()]
+    if len(seeds) > 1:
+        raise ValueError(f"Multiple Data seeds in {directory}. Provide only the intended size.")
+    return seeds[0] if seeds else None
+
+
 def find_runtime_payloads(workspace: Path) -> dict[str, Path | None]:
     rt = workspace / "work" / "UniXNU" / RUNTIME_REL
     gpu = rt / "opd2515-gpu-addon.bin"
     tc = rt / "opd2515-owner-trust-gpu.bundle"
-    data = next((rt / n for n in ("data-306g.dbr", "data-ram2g.dbr", "scratch-data.img") if (rt / n).is_file()), None)
+    data = _sized_data_seed(rt) or next(
+        (rt / n for n in ("data-ram2g.dbr", "scratch-data.img") if (rt / n).is_file()), None
+    )
     return {
         "gpu_addon": gpu if gpu.is_file() else None,
         "owner_trust_cache": tc if tc.is_file() else None,
@@ -360,10 +371,14 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     _, fw_missing = verify_workspace_firmware(workspace, pins_dir)
     missing.extend(fw_missing)
 
-    rt = find_runtime_payloads(workspace)
-    for rk in ("gpu_addon", "owner_trust_cache", "data_ramdisk"):
-        if rt[rk] is None:
-            missing.append(f"runtime:{rk}")
+    try:
+        rt = find_runtime_payloads(workspace)
+    except ValueError as exc:
+        missing.append(f"runtime:data_ramdisk ({exc})")
+    else:
+        for rk in ("gpu_addon", "owner_trust_cache", "data_ramdisk"):
+            if rt[rk] is None:
+                missing.append(f"runtime:{rk}")
 
     ready = len(missing) == 0
     if ready:
@@ -372,9 +387,15 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     else:
         detail = "缺少本地增量构建所需依赖：" + ", ".join(missing[:6])
         remediation = (
-            f"在平板终端执行 `sudo opd-updater init-builder --workspace \"{workspace}\"` "
+            f"在平板终端执行 `sudo opd-updater init-builder --workspace {shlex.quote(str(workspace))}` "
             "以初始化本机 UniXNU 工作区、LLVM/dtc 工具链、Apple KernelCache、本机固件与 p17 运行时载荷（仅需执行一次）。"
         )
+        if any(item.startswith("runtime:") for item in missing):
+            remediation += (
+                "请在上述命令后加 `--runtime-dir <目录>`（本机 GPU 插件、信任缓存和一份匹配容量的 Data 种子）"
+                "或 `--esp-dir <目录>`（本机已有的 ESP 目录备份或只读挂载根目录）。"
+                "`--fw-dir` 只导入固件。"
+            )
     return {
         "ready": ready,
         "workspace": str(workspace),
@@ -1227,10 +1248,17 @@ def init_builder(
     rt_dst = workspace / "work" / "UniXNU" / RUNTIME_REL
     rt_dst.mkdir(parents=True, exist_ok=True)
     imported_runtime: list[str] = []
+    # Reuse an installed seed. For a new workspace preserve the selected runtime filename.
+    seed = _sized_data_seed(rt_dst)
+    if seed is None and runtime_dir is not None:
+        seed = _sized_data_seed(runtime_dir)
+    data_entry = (seed.name, (seed.name,)) if seed else (
+        "data-306g.dbr", ("data-306g.dbr", "data-ram2g.dbr", "EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img")
+    )
     rt_map = [
         ("opd2515-gpu-addon.bin", ("opd2515-gpu-addon.bin", "EFI/UniXNU/Payloads/kernel-stable.macho.gpuaddon", "Payloads/kernel-stable.macho.gpuaddon")),
         ("opd2515-owner-trust-gpu.bundle", ("opd2515-owner-trust-gpu.bundle", "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache", "Payloads/kernel-stable.macho.trustcache")),
-        ("data-306g.dbr", ("data-306g.dbr", "data-ram2g.dbr", "EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img")),
+        data_entry,
     ]
     rt_sources = [d for d in (runtime_dir, esp_dir) if d and d.is_dir()]
     for dst_name, rel_cands in rt_map:

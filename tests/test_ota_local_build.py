@@ -10,6 +10,7 @@ import io
 import json
 import os
 import plistlib
+import shlex
 import shutil
 import struct
 import subprocess
@@ -917,6 +918,79 @@ class InstalledCameraRecordTests(unittest.TestCase):
         shutil.rmtree(self.users)
         status = self.init("88" * 20)
         self.assertIn("none in any user's Library/OPDCamera", status["stderr"])
+
+
+class RuntimeDataSeedTests(unittest.TestCase):
+    def init(self, ws: Path, source: Path | None) -> dict:
+        # Keep init from copying any firmware from the host's default directory.
+        for group, files in (("gpu-firmware", ("gen80900_gmu.bin", "gen80900_sqe.fw", "gen80900_zap.mbn")),
+                             ("wifi-bdf", ("bdwlan.elf", "regdb.bin"))):
+            folder = ws / "inputs" / group
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                (folder / name).touch()
+        with patch.object(olb, "ensure_workspace_root_policies", return_value=None), \
+             patch.object(olb, "discover_llvm_bin", return_value=ws / "llvm"), \
+             patch.dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD=""):
+            return olb.init_builder(workspace=ws, repo_dir=None, fw_dir=None, esp_dir=None,
+                                    runtime_dir=source, ipsw_url="", kc_pin="",
+                                    skip_clone=True, skip_kernelcache=True)
+
+    def test_missing_runtime_explains_init_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "Owner's builder"
+            status = self.init(ws, None)
+            self.assertFalse(status["ready"])
+            self.assertIn("runtime:gpu_addon", status["missing"])
+            self.assertIn("runtime:owner_trust_cache", status["missing"])
+            self.assertIn("runtime:data_ramdisk", status["missing"])
+            hint = next(part for part in status["remediation"].split("`") if part.startswith("sudo "))
+            command = shlex.split(hint)
+            self.assertEqual(command[:3], ["sudo", "opd-updater", "init-builder"])
+            self.assertIn("--workspace", command)
+            self.assertEqual(command[command.index("--workspace") + 1], str(ws))
+            for flag in ("--runtime-dir", "--esp-dir"):
+                self.assertIn(flag, status["remediation"])
+
+    def test_init_preserves_final_data_seed_and_reuses_it(self) -> None:
+        # BUILD_FROM_SOURCE.md step 4. build-data-seed also leaves a 2 GiB base.
+        for size in (96, 128, 306):
+            for with_base in (False, True):
+                with self.subTest(size=size, with_base=with_base), tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    ws = root / "builder"
+                    name = f"data-{size}g.dbr"
+                    (root / name).write_bytes(b"final")
+                    if with_base:
+                        (root / "data-ram2g.dbr").write_bytes(b"base")
+                    status = self.init(ws, root)
+                    self.assertNotIn("runtime:data_ramdisk", status["missing"])
+                    self.assertIn(name, status["imported_runtime"])
+                    unixnu = ws / "work" / "UniXNU"
+                    dest = unixnu / olb.RUNTIME_REL / name
+                    self.assertEqual(dest.read_bytes(), b"final")
+                    self.assertEqual(olb.find_runtime_payloads(ws)["data_ramdisk"], dest)
+                    self.assertIn(f'data_ramdisk = "{olb.RUNTIME_REL / name}"',
+                                  (unixnu / "unixnu.local.toml").read_text())
+                    (root / name).write_bytes(b"changed")
+                    self.assertNotIn(name, self.init(ws, root)["imported_runtime"])
+                    self.assertEqual(dest.read_bytes(), b"final")
+
+    def test_ambiguous_final_seeds_do_not_fall_back_to_the_base(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("data-96g.dbr", "data-128g.dbr", "data-ram2g.dbr"):
+                (root / name).write_bytes(b"seed")
+            with self.assertRaisesRegex(ValueError, "Multiple Data seeds"):
+                self.init(root / "builder", root)
+            self.assertFalse((root / "builder/work/UniXNU/unixnu.local.toml").exists())
+            rt = root / "builder/work/UniXNU" / olb.RUNTIME_REL
+            for size in (96, 128):
+                (rt / f"data-{size}g.dbr").touch()
+            with patch.dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD=""):
+                status = olb.check_builder(root / "builder", None)
+            self.assertFalse(status["ready"])
+            self.assertIn("Multiple Data seeds", str(status["missing"]))
 
 
 class KernelcacheSelectionTests(unittest.TestCase):
