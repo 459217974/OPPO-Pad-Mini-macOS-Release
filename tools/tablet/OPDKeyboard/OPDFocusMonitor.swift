@@ -319,17 +319,18 @@ final class OPDFocusMonitor {
                         self.pendingDoubleTapUpCheck = false
                         self.scheduleDoubleTapUpFollowup(at: loc, allowSelfPid: isLocal)
                     }
-                    // Global mouse monitors stay silent under Secure Event Input (password prompts, the lock screen)
-                    // and miss touches that system interfaces such as Notification Center and Mission Control take,
-                    // so the lift of the finger stands in for the mouse-up there: it ends a manual dismissal with a
-                    // tap and looks at the focus again. A drag or a scroll, as the touch screen or AppKit reports it,
-                    // does not hide the keyboard, as on the mouse-up.
+                    // A direct-touch tap in an app reaches no global mouse-up monitor, global mouse monitors stay silent
+                    // under Secure Event Input (password prompts, the lock screen), and the look on touch-down runs
+                    // before the tapped field takes the focus. The lift of the finger stands in for the mouse-up: it
+                    // ends a manual dismissal with a tap and looks at the focus again, with the keyboard up or down, so
+                    // a field focused by touch gets the keyboard on the first tap. A drag or a scroll, as the touch
+                    // screen or AppKit reports it, does not hide the keyboard, as on the mouse-up.
                     self.pressMoved = self.pressMoved || moved
                     let pressMoved = self.pressMoved
                     self.endPressMonitor()
                     self.finishDismissTap(at: nil, moved: pressMoved)
                     let secure = IsSecureEventInputEnabled()
-                    if let kbd = self.keyboard, kbd.autoPopupEnabled, secure || kbd.isVisible, !kbd.containsScreenPoint(loc) {
+                    if let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.containsScreenPoint(loc) {
                         if secure { self.scheduleSecureInputBurst(trigger: "tap_secure") }
                         self.reevaluateAfterExternalTap(at: loc, allowHide: OPDKeyboardFocusPolicy.liftMayHide(moved: pressMoved))
                     }
@@ -693,10 +694,20 @@ final class OPDFocusMonitor {
             }
         }, &obs)
 
-        guard err == .success, let obs else { return }
+        // An app that is still launching refuses the observer (kAXErrorCannotComplete). activePID goes back to 0 so that
+        // the next tap or switch of the front app attaches again; otherwise that app sends no focus notification at all.
+        guard err == .success, let obs else {
+            activePID = 0
+            return
+        }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
-        AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
+        let focusErr = AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
+        guard focusErr == .success || focusErr == .notificationAlreadyRegistered else {
+            opdKbdPerfLog("[kbd-focus] observer pid=\(pid) not attached rc=\(focusErr.rawValue)")
+            activePID = 0
+            return
+        }
         AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
 
