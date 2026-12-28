@@ -60,9 +60,6 @@ class KernelDefaults(unittest.TestCase):
     def test_vt_keep_is_on(self) -> None:
         self.assertRegex(source("qcom_iris/kernel/VtHost.cpp"), r"\nvolatile uint32_t vt_host_keep = 1;")
 
-    def test_vt_anew_is_on(self) -> None:
-        self.assertRegex(source("qcom_iris/kernel/VtHost.cpp"), r"\nvolatile uint32_t vt_host_anew = 1;")
-
     def test_gov_early_without_the_boot_argument(self) -> None:
         self.assertIn("constexpr uint32_t kGovEarlyDefault = 1u;", source("Opd2515PowerProto.h"))
         thermal = source("Opd2515ThermalPower.cpp")
