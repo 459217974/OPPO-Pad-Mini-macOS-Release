@@ -263,8 +263,11 @@ private:
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_queue_t ispQueue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
+    // Frames from both cameras are upright and unmirrored, like the frames of a Mac's built-in camera.
+    // A mirrored self-view is the app's choice: Photo Booth mirrors every camera it shows, and
+    // AVFoundation's automatic preview mirroring only mirrors devices whose position is Front, which a
+    // CoreMediaIO extension device never reports (its position is Unspecified).
     const uint32_t blackLevel = (_camId == kCamFront) ? 65u : 64u;
-    const bool mirrorX        = (_camId == kCamFront);
     uint64_t lastSeq = 0ULL;
     initIspState(&_isp);
 
@@ -318,7 +321,7 @@ private:
                     ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
                 debayerRaw10ToNv12Slice(raw, hwW, hwH, hwStride, blackLevel, rotCw,
                                         dstY, yStride, dstUV, uvStride, outW, outH,
-                                        y0, y1, ispSnapPtr, &sliceAwbPtr[s], mirrorX);
+                                        y0, y1, ispSnapPtr, &sliceAwbPtr[s]);
             });
             AwbAccum totalAwb = {};
             for (size_t s = 0; s < kSlices; ++s) {

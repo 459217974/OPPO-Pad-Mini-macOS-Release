@@ -152,11 +152,18 @@ static void testAeRingAndRotation() {
     dummySlot[250] = 0x34u; // head + tail both written -> whole!
     EXPECT_TRUE(isRingBufferFrameWhole(dummySlot, sizeof(dummySlot), kCamBufFillByte));
 
-    // Upright rotation (live-verified on OPD2515 Front SC820CS & Rear SC1320CS in portrait & landscape)
+    // Upright rotation. Landscape disp=270: Photo Booth stills of text (Photo Booth undoes its preview
+    // mirror on save by default) show both sensors read out upright and unmirrored, so both need 0.
+    // Rear portrait disp=0 needs 90.
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 0u), 270u);
-    EXPECT_EQ(computeUprightRotationCw(kCamFront, 90u), 0u);
+    EXPECT_EQ(computeUprightRotationCw(kCamFront, 90u), 180u);
     EXPECT_EQ(computeUprightRotationCw(kCamFront, 180u), 90u);
-    EXPECT_EQ(computeUprightRotationCw(kCamFront, 270u), 180u);
+    EXPECT_EQ(computeUprightRotationCw(kCamFront, 270u), 0u);
+    // Front and rear face opposite ways: turning the panel turns an unmirrored front image the other way
+    // round from the rear one, so the two corrections always sum to the same angle.
+    for (uint32_t d = 0u; d < 360u; d += 90u) {
+        EXPECT_EQ((computeUprightRotationCw(kCamFront, d) + computeUprightRotationCw(kCamRear, d)) % 360u, 0u);
+    }
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 0u), 90u);
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 90u), 180u);
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 180u), 270u);

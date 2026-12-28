@@ -171,7 +171,7 @@ static inline void updateIspAwb(IspState *st, const AwbAccum &acc) {
 
 // Sliceable RAW10 BGGR -> NV12 ('420v') converter for row range [yBegin, yEnd) (both even!).
 // Thread-safe when multiple slices cover disjoint even row ranges of the same frame.
-// `mirrorX = true` horizontally mirrors the upright output image (left<->right, used for Front selfie camera).
+// `mirrorX = true` horizontally mirrors the upright output image (left<->right).
 static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                                            uint32_t rawW, uint32_t rawH, uint32_t rawStride,
                                            uint32_t blackLevel,

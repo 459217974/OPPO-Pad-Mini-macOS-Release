@@ -279,14 +279,16 @@ static inline bool stepAutoExposure(uint32_t *ioLineCount,
     return true;
 }
 
-// Compute effective CW rotation (0/90/180/270) to make sensor image upright for current tablet display rotation.
-// Live-verified on OPD2515 in both landscape (disp=270) and portrait (disp=0):
-//   Front (SC820CS):  (270 + disp) % 360 -> disp=0: 270°, disp=90: 0°,   disp=180: 90°,  disp=270: 180°
+// Compute effective CW rotation (0/90/180/270) that turns a sensor readout into an upright, unmirrored
+// image for the current display rotation (`disp`, macOS CGDisplayRotation: the panel turned CW by `disp`).
+// Both sensors read out upright and unmirrored in landscape disp=270, so both corrections are 0 there.
+// The cameras face opposite ways, so as the panel turns their corrections turn in opposite directions:
+//   Front (SC820CS):  (270 - disp) % 360 -> disp=0: 270°, disp=90: 180°, disp=180: 90°,  disp=270: 0°
 //   Rear  (SC1320CS): (90  + disp) % 360 -> disp=0: 90°,  disp=90: 180°, disp=180: 270°, disp=270: 0°
 static inline uint32_t computeUprightRotationCw(CamId cam, uint32_t displayRotCwDeg) {
     const uint32_t disp = (displayRotCwDeg / 90u) * 90u % 360u;
     if (cam == kCamFront) {
-        return (270u + disp) % 360u;
+        return (270u + 360u - disp) % 360u;
     }
     return (90u + disp) % 360u;
 }
