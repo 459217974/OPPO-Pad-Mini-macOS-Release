@@ -352,14 +352,19 @@ class UniXnuBootPickerTests(unittest.TestCase):
     def test_applies_to_local_unixnu_checkout(self) -> None:
         if not (UNIXNU_DIR / LIB / "Config.c").is_file() or not shutil.which("git"):
             self.skipTest("work/UniXNU not checked out")
-        for patch in (FIRST, PATCH):
-            fwd = subprocess.run(["git", "-C", str(UNIXNU_DIR), "apply", "--check", str(patch)], capture_output=True, text=True)
-            rev = subprocess.run(["git", "-C", str(UNIXNU_DIR), "apply", "--reverse", "--check", str(patch)],
-                                 capture_output=True, text=True)
-            if patch == PATCH:
-                self.assertTrue(fwd.returncode == 0 or rev.returncode == 0, fwd.stderr + rev.stderr)
-            elif fwd.returncode != 0:
-                # 0002 must not touch 0001's lines: setup_build.sh tells "applied" by a reverse check.
+        # The picker builds on the reboot request patch. Mirror setup_build.sh
+        # in a disposable tree for clean, partially patched and ready checkouts.
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(UNIXNU_DIR / "package", Path(tmp) / "package", symlinks=True)
+            apply = ["git", "-C", tmp, "apply"]
+            for patch in (FIRST, PATCH):
+                rev = subprocess.run([*apply, "--reverse", "--check", str(patch)], capture_output=True, text=True)
+                if rev.returncode:
+                    result = subprocess.run([*apply, str(patch)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            # Setup detects installed patches by reverse-checking each independently.
+            for patch in (FIRST, PATCH):
+                rev = subprocess.run([*apply, "--reverse", "--check", str(patch)], capture_output=True, text=True)
                 self.assertEqual(rev.returncode, 0, rev.stderr)
 
     def test_font_header_is_reproducible(self) -> None:
