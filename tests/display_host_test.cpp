@@ -299,6 +299,25 @@ static void testNativeBrightness() {
     for (int p = 5; p <= 100; ++p) assert(pctFromDbv(dbv(p)) == static_cast<uint32_t>(p));
 }
 
+// Estimate the luminance of SDR white when macOS raises the panel drive and compensates the SDR pixels.
+// The OLED light model uses the same 2.2 exponent as the ambient light sensor's display leakage estimate.
+static double hdrWhiteRatio(int32_t nits16, uint32_t multiplier16) {
+    using namespace opd2515_bl;
+    const auto boosted = static_cast<int32_t>((static_cast<int64_t>(nits16) * multiplier16) >> 16);
+    const double base = dbvFromFixedNits(nits16);
+    return std::pow(dbvFromFixedNits(boosted) / base, 2.2) * 65536.0 / multiplier16;
+}
+
+static void testHdrKeepsWhite() {
+    using namespace opd2515_bl;
+    assert(kHeadroom == 65536u);
+    for (int q = 30 * 16; q <= 600 * 16; ++q) {
+        assert(std::abs(hdrWhiteRatio(q << 12, kHeadroom) - 1.0) < 0.01);
+    }
+    assert(hdrWhiteRatio(180 << 16, 2u << 16) > 2.0);
+    assert(hdrWhiteRatio(600 << 16, 2u << 16) == 0.5);
+}
+
 static void testBrightnessWhileOff() {
     using namespace opd2515_bl;
     // The panel side of Opd2515Backlight and opd2515_dpu_set_backlight_dbv, and the level the wake restores
@@ -1158,6 +1177,7 @@ int main() {
     testFpsCheck();
     testMeasuredMode();
     testNativeBrightness();
+    testHdrKeepsWhite();
     testBrightnessWhileOff();
     test_fps_modes_and_batches();
     test_ulps_helpers();

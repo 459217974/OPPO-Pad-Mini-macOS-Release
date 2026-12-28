@@ -8,6 +8,8 @@ namespace opd2515_bl {
 // backlight service has it (30, 120 and 600 nits at its lowest, middle and highest slider positions). 30 nits is
 // DBV 176; the lowest level is DBV 175 (5%). Percentages refer to DCS drive, not calibrated photometer measurements.
 constexpr uint32_t kMaxNits = 600;
+// SDR drive levels are nominal nits. Allowing an HDR boost also raises the brightness of SDR white on this panel.
+constexpr uint32_t kHeadroom = 1u << 16;  // 16.16 EDR multiplier
 constexpr uint32_t kMinPct = 5;
 constexpr uint32_t kSliderMax = 65536;
 constexpr uint32_t kMaxDbv = 3515;

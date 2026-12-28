@@ -91,6 +91,7 @@ public:
         };
         const uint8_t force = 1;
         const uint32_t peak = kMaxNits << 16;
+        const uint32_t headroom = kHeadroom;
         OSDictionary *cal = OSDictionary::withCapacity(6);
         const bool ready = cal && number(cal,"lMinProduct",table[1]) && number(cal,"lMinPanel",table[1]) &&
             number(cal,"lMidProduct",table[8]) && number(cal,"lMidPanel",table[8]) &&
@@ -98,6 +99,7 @@ public:
             setProperty("backlight-calibration-parameters",cal) &&
             blob(this,"backlight-marketing-table",table,sizeof(table)) &&
             blob(this,"LmaxProduct",&peak,sizeof(peak)) &&
+            blob(this,"EDRPotentialHeadroom",&headroom,sizeof(headroom)) &&
             setProperty("LminProduct",30ULL,32) && setProperty("LmidProduct",120ULL,32) &&
             blob(this,"force-brightness-control",&force,sizeof(force)) &&
             setProperty("Built-In",kOSBooleanTrue) && publish(this,opd2515_dpu_get_backlight_dbv()) &&
