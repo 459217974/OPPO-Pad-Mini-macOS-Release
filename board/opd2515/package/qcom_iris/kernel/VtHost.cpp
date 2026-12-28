@@ -1239,7 +1239,7 @@ __attribute__((noinline)) void followStream(Session *s, bool change) {
     pixelBufferAttributes(s);
 }
 
-__attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
+__attribute__((noinline)) bool readCaptureFormat(Session *s, bool change) {
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
     int r = ioctl(s, IocGFmt, &f, sizeof f, sizeof f);
@@ -1262,13 +1262,18 @@ __attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
         }
     }
     if (change || vt_host_size_change) followStream(s, change);   // a change begun is finished, the switch off meanwhile or not
+    return true;
+}
+
+__attribute__((noinline)) bool setUpCapture(Session *s, bool change = false) {
+    if (!readCaptureFormat(s, change)) return false;
     uint32_t control[2] = {CidMinBuffersForCapture, 0};
     unsigned count = ioctl(s, IocGCtrl, control, sizeof control, sizeof control) ? 8 : control[1] + 2;
     const unsigned inFlight = av1Session(s) && qcom_iris_av1_switches[QcomIrisAv1Capture] ? Av1CaptureInFlight : CaptureInFlight;
     if (inFlight > CaptureInFlight && count < inFlight) count = inFlight;
     if (count > MaxCaptureBuffers) count = MaxCaptureBuffers;
     uint32_t request[5] = {count, TypeCaptureMplane, MemoryUserPtr, 0, 0};
-    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
+    int r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || !request[0]) { failed(51, r); return false; }
     // Only CaptureInFlight of them used: the rest never queued, never given memory.
     s->captureCount = request[0] < inFlight ? request[0] : inFlight;

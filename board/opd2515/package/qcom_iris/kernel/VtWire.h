@@ -950,14 +950,14 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     const int profVals[3] = {vEnum, vReadWrite, profList};
     const int profDict = p.dict(profKeys, profVals, 3);
 
-    constexpr uint32_t kMaxProperties = 40;   // 35 listed below
-    int names[kMaxProperties];
-    int values[kMaxProperties];
+    constexpr unsigned capacity = 34 + 1;   // Common keys plus the H.264 entropy mode.
+    int names[capacity], values[capacity];
     uint32_t n = 0;
     auto add = [&](const char *name, int desc) {
-        if (n >= kMaxProperties) return;
-        names[n] = p.string(name);
-        values[n] = desc;
+        if (n < capacity) {
+            names[n] = p.string(name);
+            values[n] = desc;
+        }
         ++n;
     };
     add("UsingHardwareAcceleratedVideoEncoder", roBool);
@@ -995,7 +995,7 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     add("PixelAspectRatio", rwOnly);
     add("DPBRequirements", rwOnly);
     if (!hevc) add("H264EntropyMode", rwEnum);
-    return p.dict(names, values, n);
+    return n <= capacity ? p.dict(names, values, n) : -1;
 }
 
 // Reads the bits of an H.264 NAL unit without its emulation prevention bytes (00 00 03; H.264 7.3.1, 7.2).
