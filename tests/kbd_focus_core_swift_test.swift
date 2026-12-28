@@ -340,6 +340,15 @@ struct KeyboardFocusCoreTest {
         check(lift.next(takesText: false, cannotComplete: true) == .followup, "busy on release")
         check(OPDTapFocusCheck.retry.delay > OPDTapFocusCheck.followup.delay, "let the app finish handling the tap")
         check(OPDTapFocusCheck.retry.delay <= 0.15, "keep the retry within the tap")
+
+        let notice = OPDTapFocusCheck.notification
+        check(notice.delay == 0, "read the new focus immediately")
+        let replacement = notice.next(takesText: false, cannotComplete: true)
+        check(replacement == .retry, "a busy AX notification can supersede the pending lift follow-up")
+        check(replacement?.next(takesText: false, cannotComplete: true) == nil, "no retry loop for an unresponsive field")
+        check(replacement?.next(takesText: true, cannotComplete: false) == nil, "the notification retry reached the field")
+        check(notice.next(takesText: false, cannotComplete: false) == nil, "no second read on an ordinary focus change")
+        check(notice.next(takesText: true, cannotComplete: false) == nil, "a focused notification needs no retry")
     }
 
     /// The touch screen and the mouse judge a press by the same rule: a drag or a scroll never hides.

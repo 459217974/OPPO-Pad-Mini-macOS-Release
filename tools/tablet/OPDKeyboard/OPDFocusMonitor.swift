@@ -731,7 +731,10 @@ final class OPDFocusMonitor {
     /// A focus notification of the app in front starts a look at the system-wide focus.
     private func handleAXNotification(name: String) {
         guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
-        lookAtFocus(trigger: name == (kAXFocusedUIElementChangedNotification as String) ? "ax_focus" : "ax_win", allowHide: true)
+        // An AX notification supersedes the pending tap read. If the app is still busy,
+        // the winning notification needs the same single retry as the tap follow-up.
+        let trigger = name == (kAXFocusedUIElementChangedNotification as String) ? "ax_focus" : "ax_win"
+        lookAtFocus(trigger: trigger, allowHide: true, tapCheck: .notification)
     }
 
     private func handleMouseDown(at loc: NSPoint, timestamp: CFTimeInterval, clickCount: Int, isLocal: Bool, fromHidTouch: Bool = false) {
