@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown, and which presses only light the panel. No kernel dependencies; shared by
-// Opd2515Buttons.cpp and tests/buttons_host_test.cpp.
+// OPPO Pad Mini (OPD2515): when a held power key asks for a shutdown, which presses only light the panel, and which display rotations trade
+// the volume keys. No kernel dependencies; shared by Opd2515Buttons.cpp and tests/buttons_host_test.cpp.
 #pragma once
 
 #include <stdint.h>
@@ -95,6 +95,21 @@ inline void pressStartStep(PressStart &s, bool down, bool wasDown, bool pressed,
 // changes, `macOffEpoch` is the count after the latest one made for macOS.
 constexpr bool macLightsPanel(bool screenOff, uint64_t macOffEpoch, uint64_t epoch) {
     return screenOff && macOffEpoch == epoch;
+}
+
+// Dynamic volume keys follow the iPadOS rule: the volume key that sits higher, or further right, raises the volume.
+// `rot` is the display rotation (0..3 = 0°/90°/180°/270°, macOS CGDisplayRotation). Where the key the PMIC reports as
+// Vol+ (PON RESIN) sits, and so whether the two keys trade roles. The keys are on the portrait top edge (the front
+// camera's edge), with the power key at its end:
+//   0°   Vol+ right of Vol-       -> keep
+//   90°  Vol+ below Vol-          -> swap
+//   180° Vol+ left of Vol-        -> swap
+//   270° Vol+ above Vol-          -> keep
+// The 270° row is checked on the tablet in hand; 90° is its mirror image. The portrait rows (0°, 180°) are not checked.
+// Power + volume changes the brightness through the same mapping, so the key that raises the volume also raises the
+// brightness.
+constexpr bool volumeKeysSwapped(uint32_t rot, bool dynamic) {
+    return dynamic && ((rot & 3u) == 1u || (rot & 3u) == 2u);
 }
 
 } // namespace opd2515_buttons
