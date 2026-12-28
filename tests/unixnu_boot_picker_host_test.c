@@ -1010,6 +1010,70 @@ test_mark (void)
   groups++;
 }
 
+static void
+test_boot_mark (void)
+{
+  static pk_u8  mask[196 * 160];
+  pk_mark       mark = { mask, 160, 196 };
+  pk_boot_mark  box;
+  int           r, x, y, px, py;
+
+  for (y = 2; y < 194; y++) {
+    for (x = 2; x < 158; x++) {
+      mask[y * 160 + x] = (pk_u8)(x < 80 ? 255 : 20);
+    }
+  }
+
+  CHECK (!pk_boot_mark_layout (0, 90, 1680, 2520, &box));
+  CHECK (!pk_boot_mark_layout (&mark, 90, 1680, 2520, 0));
+  CHECK (!pk_boot_mark_layout (&mark, 90, 195, 160, &box));
+  CHECK (!pk_boot_mark_layout (&mark, 0, 160, 195, &box));
+  CHECK (!pk_boot_mark_layout (&mark, 0, 160, 0xffffffffu, &box));
+  for (r = 0; r < 360; r += 90) {
+    CHECK (pk_boot_mark_layout (&mark, r, 1680, 2520, &box));
+    CHECK (pk_boot_mark_alpha (&mark, &box, -1, 0) == 0);
+    CHECK (pk_boot_mark_alpha (&mark, &box, 0, box.h) == 0);
+    if ((r == 90) || (r == 270)) {
+      CHECK ((box.w == 152) && (box.h == 185));
+      CHECK ((box.dst.x1 - box.dst.x0 == 185) && (box.dst.y1 - box.dst.y0 == 152));
+      for (y = 0; y < box.h; y++) {
+        for (x = 0; x < box.w; x++) {
+          pkm_rotate_point (r, box.w, box.h, x, y, &px, &py);
+          px += box.dst.x0;
+          py += box.dst.y0;
+          CHECK ((r == 90 ? py : 2519 - py) == 1181 + x);
+          CHECK ((r == 90 ? 1679 - px : px) == 748 + y);
+          CHECK (pk_boot_mark_alpha (&mark, &box, x, y) == (x < 76 ? 255 : 20));
+        }
+      }
+    } else {
+      CHECK ((box.w == 160) && (box.h == 196));
+      CHECK ((box.dst.x0 == 760) && (box.dst.y0 == 1162));
+    }
+
+    CHECK (pk_boot_mark_layout (&mark, r, 1024, 768, &box));
+    CHECK ((box.w == 160) && (box.h == 196));
+    for (y = 0; y < box.h; y++) {
+      for (x = 0; x < box.w; x++) {
+        CHECK (pk_boot_mark_alpha (&mark, &box, x, y) == mask[y * 160 + x]);
+      }
+    }
+  }
+
+  // The central sample straddles two rows with equal weights.
+  memset (mask + 98 * 160 + 2, 0, 156);
+  CHECK (pk_boot_mark_layout (&mark, 90, 1680, 2520, &box));
+  CHECK (pk_boot_mark_alpha (&mark, &box, 20, 92) == 128);
+  mask[159] = 1;
+  CHECK (pk_boot_mark_layout (&mark, 90, 1680, 2520, &box));
+  CHECK ((box.w == 160) && (box.h == 196));
+  CHECK ((box.dst.x0 == 742) && (box.dst.y0 == 1180));
+  CHECK (pk_boot_mark_alpha (&mark, &box, 159, 0) == 1);
+  mark.w = 0;
+  CHECK (!pk_boot_mark_layout (&mark, 90, 1680, 2520, &box));
+  groups++;
+}
+
 int
 main (void)
 {
@@ -1023,6 +1087,7 @@ main (void)
   test_rotate ();
   test_draw ();
   test_mark ();
+  test_boot_mark ();
   printf ("%d groups passed\n", groups);
   return 0;
 }

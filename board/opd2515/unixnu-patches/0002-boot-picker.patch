@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 459217974 <15320524+459217974@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 21:35:36 +0800
+Date: Mon, 28 Dec 2026 21:26:30 +0800
 Subject: [PATCH] boot: startup-disk picker (UniXNUPicker.efi)
 
 UniXNUPicker.efi is UniXNU built with PcdUniXNUPickerMode. A UniXNU menu
@@ -47,6 +47,8 @@ engraves the mask of an optional private file,
 \EFI\UniXNU\Picker\private\macos-mark.bin on the picker's volume
 (format in PickerDraw.h), which each user makes for their own device;
 none is shipped, and without a valid file the face stays plain.
+The optional mask also supplies the quiet boot mark. Its visible
+bounds match the system on the OPD2515 landscape display.
 
 PickerDraw.c and PickerModel.h use integer arithmetic only and no UEFI
 headers, so host tools build the same source to test it and render it
@@ -75,16 +77,16 @@ For every build:
  .../UniXNUPkg/Library/UniXNULib/Internal.h    |   86 +
  package/UniXNUPkg/Library/UniXNULib/Main.c    |  128 +-
  package/UniXNUPkg/Library/UniXNULib/Menu.c    |    8 +
- .../UniXNUPkg/Library/UniXNULib/PickerDraw.c  | 2197 +++++++++++++++++
- .../UniXNUPkg/Library/UniXNULib/PickerDraw.h  |  263 ++
+ .../UniXNUPkg/Library/UniXNULib/PickerDraw.c  | 2297 +++++++++++++++++
+ .../UniXNUPkg/Library/UniXNULib/PickerDraw.h  |  291 +++
  .../UniXNUPkg/Library/UniXNULib/PickerFont.h  | 1753 +++++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerModel.h |  793 ++++++
- .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  965 ++++++++
+ .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  964 +++++++
  .../UniXNUPkg/Library/UniXNULib/UniXNULib.inf |    6 +
  package/UniXNUPkg/UniXNUPkg.dec               |    5 +
  package/UniXNUPkg/UniXNUPkg.dsc               |    4 +
  package/build.sh                              |    2 +-
- 16 files changed, 6533 insertions(+), 15 deletions(-)
+ 16 files changed, 6660 insertions(+), 15 deletions(-)
  create mode 100644 package/UniXNUPkg/Application/UniXNU/UniXNUPicker.inf
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
@@ -838,10 +840,10 @@ index e3e4619..4efd90a 100644
  DrawCountdown (
 diff --git a/package/UniXNUPkg/Library/UniXNULib/PickerDraw.c b/package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
 new file mode 100644
-index 0000000..2d290ee
+index 0000000..8afa0a4
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
-@@ -0,0 +1,2197 @@
+@@ -0,0 +1,2297 @@
 +/** @file
 +  Boot picker drawing. See PickerDraw.h.
 +
@@ -2128,6 +2130,106 @@ index 0000000..2d290ee
 +  return 1;
 +}
 +
++static int
++HasMarkPadding (
++  const pk_mark  *m
++  )
++{
++  pk_i32  x, y;
++
++  for (y = 0; y < m->h; y++) {
++    for (x = 0; x < m->w; x++) {
++      if (((x < 2) || (x >= m->w - 2) || (y < 2) || (y >= m->h - 2)) && m->alpha[y * m->w + x]) {
++        return 0;
++      }
++    }
++  }
++
++  return 1;
++}
++
++int
++pk_boot_mark_layout (
++  const pk_mark  *mark,
++  pk_u32         rotate,
++  pk_u32         sw,
++  pk_u32         sh,
++  pk_boot_mark   *box
++  )
++{
++  pk_i32  w, h, x, y;
++  int     side = (rotate == 90) || (rotate == 270);
++
++  if ((mark == 0) || (box == 0) || (mark->alpha == 0) || (mark->w < PK_MARK_MIN_DIM) || (mark->h < PK_MARK_MIN_DIM) ||
++      (mark->w > PK_MARK_MAX_DIM) || (mark->h > PK_MARK_MAX_DIM) || (sw > 0x7fffffff) || (sh > 0x7fffffff))
++  {
++    return 0;
++  }
++
++  box->src = (pk_rect){ 0, 0, mark->w, mark->h };
++  box->w   = mark->w;
++  box->h   = mark->h;
++  w        = side ? mark->h : mark->w;
++  h        = side ? mark->w : mark->h;
++  if ((w > (pk_i32)sw) || (h > (pk_i32)sh)) {
++    return 0;
++  }
++
++  x = ((pk_i32)sw - w) / 2;
++  y = ((pk_i32)sh - h) / 2;
++  // The system draws the ink at (1181,748) in the 2520 x 1680 landscape
++  // view. The standard 160 x 196 file includes two clear pixels per edge.
++  if (side && (sw == 1680) && (sh == 2520) && (mark->w == 160) && (mark->h == 196) && HasMarkPadding (mark)) {
++    box->src = (pk_rect){ 2, 2, 158, 194 };
++    box->w   = 152;
++    box->h   = 185;
++    w        = box->h;
++    h        = box->w;
++    x        = (rotate == 90) ? (1680 - 748 - w) : 748;
++    y        = (rotate == 90) ? 1181 : (2520 - 1181 - h);
++  }
++
++  box->dst = (pk_rect){ x, y, x + w, y + h };
++  return 1;
++}
++
++//
++// The panel layout only downsamples. Map destination pixel centres to
++// 8.8 source coordinates and interpolate coverage before rotation.
++//
++pk_u8
++pk_boot_mark_alpha (
++  const pk_mark       *mark,
++  const pk_boot_mark  *box,
++  pk_i32              x,
++  pk_i32              y
++  )
++{
++  const pk_u8  *a = mark->alpha;
++  pk_i32       w  = mark->w;
++  pk_i32       sx, sy, x0, x1, y0, y1, fx, fy, top, bottom;
++
++  if ((x < 0) || (y < 0) || (x >= box->w) || (y >= box->h)) {
++    return 0;
++  }
++
++  if ((box->w == w) && (box->h == mark->h)) {
++    return a[y * w + x];
++  }
++
++  sx = (2 * x + 1) * (box->src.x1 - box->src.x0) * 128 / box->w - 128;
++  sy = (2 * y + 1) * (box->src.y1 - box->src.y0) * 128 / box->h - 128;
++  x0 = box->src.x0 + (sx >> 8);
++  y0 = box->src.y0 + (sy >> 8);
++  x1 = Min (x0 + 1, box->src.x1 - 1);
++  y1 = Min (y0 + 1, box->src.y1 - 1);
++  fx = sx & 255;
++  fy = sy & 255;
++  top    = a[y0 * w + x0] * (256 - fx) + a[y0 * w + x1] * fx;
++  bottom = a[y1 * w + x0] * (256 - fx) + a[y1 * w + x1] * fx;
++  return (pk_u8)((top * (256 - fy) + bottom * fy + 32768) >> 16);
++}
++
 +//
 +// Coverage 0..255 of a shape at pixel (x, y).
 +//
@@ -3041,10 +3143,10 @@ index 0000000..2d290ee
 +}
 diff --git a/package/UniXNUPkg/Library/UniXNULib/PickerDraw.h b/package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
 new file mode 100644
-index 0000000..60dfa1f
+index 0000000..611519f
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,291 @@
 +/** @file
 +  Boot picker drawing: a startup-disk chooser in the style of an Apple
 +  silicon Mac's startup options, laid out for portrait and landscape panels
@@ -3268,6 +3370,34 @@ index 0000000..60dfa1f
 +  const void  *data,
 +  pk_u32      size,
 +  pk_mark     *mark
++  );
++
++//
++// A quiet-boot mask. The destination rectangle is in panel pixels, the
++// source rectangle in the unrotated coverage mask.
++//
++typedef struct {
++  pk_rect  src;
++  pk_rect  dst;
++  pk_i32   w;
++  pk_i32   h;
++} pk_boot_mark;
++
++int
++pk_boot_mark_layout (
++  const pk_mark  *mark,
++  pk_u32         rotate,
++  pk_u32         sw,
++  pk_u32         sh,
++  pk_boot_mark   *box
++  );
++
++pk_u8
++pk_boot_mark_alpha (
++  const pk_mark       *mark,
++  const pk_boot_mark  *box,
++  pk_i32              x,
++  pk_i32              y
 +  );
 +
 +//
@@ -5868,10 +5998,10 @@ index 0000000..0688839
 +#endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UiPicker.c b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
 new file mode 100644
-index 0000000..d32b4ae
+index 0000000..145b05d
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
-@@ -0,0 +1,965 @@
+@@ -0,0 +1,964 @@
 +/** @file
 +  Boot picker: the entries of the configuration shown as startup disks, in
 +  the manner of the startup options screen of an Apple silicon Mac. Built into UniXNUPicker.efi
@@ -6741,8 +6871,7 @@ index 0000000..d32b4ae
 +  EFI_GRAPHICS_OUTPUT_BLT_PIXEL   *Pixels;
 +  UINT32                         W;
 +  UINT32                         H;
-+  UINT32                         Sw;
-+  UINT32                         Sh;
++  pk_boot_mark                   Box;
 +  INT32                          X;
 +  INT32                          Y;
 +  INT32                          Px;
@@ -6754,23 +6883,23 @@ index 0000000..d32b4ae
 +    return;
 +  }
 +
-+  Sw = Gop->Mode->Info->HorizontalResolution;
-+  Sh = Gop->Mode->Info->VerticalResolution;
-+  W  = ((mRotate == 90) || (mRotate == 270)) ? Mark->h : Mark->w;
-+  H  = ((mRotate == 90) || (mRotate == 270)) ? Mark->w : Mark->h;
-+  if ((W <= Sw) && (H <= Sh)) {
++  if (pk_boot_mark_layout (Mark, mRotate, Gop->Mode->Info->HorizontalResolution,
++                           Gop->Mode->Info->VerticalResolution, &Box))
++  {
++    W = Box.dst.x1 - Box.dst.x0;
++    H = Box.dst.y1 - Box.dst.y0;
 +    Pixels = AllocatePool (W * H * sizeof (*Pixels));
 +    if (Pixels != NULL) {
-+      for (Y = 0; Y < Mark->h; ++Y) {
-+        for (X = 0; X < Mark->w; ++X) {
-+          pkm_rotate_point (mRotate, Mark->w, Mark->h, X, Y, &Px, &Py);
-+          Alpha = Mark->alpha[Y * Mark->w + X];
++      for (Y = 0; Y < Box.h; ++Y) {
++        for (X = 0; X < Box.w; ++X) {
++          pkm_rotate_point (mRotate, Box.w, Box.h, X, Y, &Px, &Py);
++          Alpha = pk_boot_mark_alpha (Mark, &Box, X, Y);
 +          SetMem (&Pixels[Py * W + Px], sizeof (*Pixels), Alpha);
 +          Pixels[Py * W + Px].Reserved = 0;
 +        }
 +      }
 +
-+      Gop->Blt (Gop, Pixels, EfiBltBufferToVideo, 0, 0, (Sw - W) / 2, (Sh - H) / 2, W, H, 0);
++      Gop->Blt (Gop, Pixels, EfiBltBufferToVideo, 0, 0, Box.dst.x0, Box.dst.y0, W, H, 0);
 +      FreePool (Pixels);
 +    }
 +  }
