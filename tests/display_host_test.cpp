@@ -115,23 +115,29 @@ static void testMergedBatch() {
 
 // A panel that keeps register bytes by page and offset, as 0xF0 and 0x6F select them.
 struct FakePanel {
-    uint8_t reg[2][256][64] = {}; // pages 0 and 8
+    uint8_t reg[2][256][256] = {}; // pages 0 and 8, with 8-bit register and offset selectors
     uint8_t page = 0, offset = 0;
 
     void take(const DsiDmaPkt &pkt) {
         const uint32_t h = pkt.words[0];
-        uint8_t p[28];
+        uint8_t p[(kDsiMaxPktWords - 1u) * 4u];
         uint32_t n = 2u;
         if (((h >> 16) & 0xffu) == 0x39u) {
             n = h & 0xffffu;
+            assert(n >= 2u && n <= sizeof(p) && 1u + (n + 3u) / 4u <= pkt.nWords);
             for (uint32_t i = 0; i < n; ++i) p[i] = static_cast<uint8_t>(pkt.words[1u + i / 4u] >> ((i % 4u) * 8u));
         } else {
             p[0] = static_cast<uint8_t>(h);
             p[1] = static_cast<uint8_t>(h >> 8);
         }
         if (p[0] == 0x6fu) { offset = p[1]; return; }
-        if (p[0] == 0xf0u) page = p[5] == 8u ? 1u : 0u;
-        else for (uint32_t i = 1; i < n; ++i) reg[page][p[0]][offset + i - 1u] = p[i];
+        if (p[0] == 0xf0u) {
+            assert(n >= 6u);
+            page = p[5] == 8u ? 1u : 0u;
+        } else {
+            assert(offset + n - 1u <= sizeof(reg[page][p[0]]));
+            for (uint32_t i = 1; i < n; ++i) reg[page][p[0]][offset + i - 1u] = p[i];
+        }
         offset = 0;
     }
     // Takes the packets whose bit is set.
@@ -167,6 +173,15 @@ static FpsCheck checkFps(uint32_t takenOfMerged) {
 }
 
 static void testFpsCheck() {
+    FakePanel panel;
+    const uint8_t select[] = {0x6f, 0x41}, value[] = {0xbe, 0x57};
+    DsiDmaPkt cmd = {};
+    assert(encodeDsiDmaPacket(0x15, select, sizeof(select), &cmd));
+    panel.take(cmd);
+    assert(encodeDsiDmaPacket(0x15, value, sizeof(value), &cmd));
+    panel.take(cmd);
+    assert(panel.reg[0][0xbe][0x41] == 0x57 && panel.reg[0][0xbf][1] == 0);
+
     static constexpr uint32_t kAll = (1u << kFpsSwitchMaxCmds) - 1u;
     assert(checkFps(kAll) == FpsCheck::Match);
     // Only the first packets arrive, down to 0x2F alone, which gives the right frame rate.

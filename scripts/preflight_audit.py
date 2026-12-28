@@ -787,7 +787,8 @@ def gate_c_host_unit_test(
         if src_path == CAMERA_USE_HOST_TEST_CPP:
             deps.append(ROOT / "tools/tablet/OPDCamera/build_and_install.sh")  # it reads the rights in there
         cxx = _host_cc(cxx=True)
-        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined", *extra_flags]
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined",
+                 "-fno-sanitize-recover=undefined", *extra_flags]
         key = _compute_cache_key(label, deps, [cxx, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
