@@ -1751,11 +1751,16 @@ static void dumpPenFrameHex(const uint8_t *fbuf, size_t readLen) {
 }
 
 bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsigned dummyLen) {
-    size_t prefix = 1u + 4u + dummyLen;
-    if (prefix + len > 1024u) return false;
-    uint8_t tx[1024];
-    uint8_t rx[1024];
+    constexpr size_t kReadLimit = 1024;
+    const size_t prefix = 5u + static_cast<size_t>(dummyLen);
+    if (prefix > kReadLimit || len > kReadLimit - prefix) return false;
+    // The polling thread owns all transfers. GENI copies both directions synchronously,
+    // and every full frame rebuilds frameTx. Keep frameRx intact across status reads.
+    static_assert(sizeof(s.frameTx) >= 2u * kReadLimit);
+    uint8_t *const tx = s.frameTx;
+    uint8_t *const rx = tx + kReadLimit;
     memset(tx, 0, prefix + len);
+    memset(rx, 0, prefix + len);
     tx[0] = kGoodixSpiReadFlag;
     tx[1] = static_cast<uint8_t>(addr >> 24);
     tx[2] = static_cast<uint8_t>(addr >> 16);
@@ -1772,6 +1777,7 @@ bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsig
     return true;
 }
 
+__attribute__((noinline))
 bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t len) {
     size_t prefix = 1u + 4u;
     if (prefix + len > 256u) return false;
@@ -2163,6 +2169,32 @@ static void ackStuckFrame(GoodixSession *s, uint32_t tag) {
     if (n <= 5u || (n & 0xffu) == 0u) IOLog("OPD2515-TOUCH: frame %08x still stands, acknowledged again (#%u)\n", tag, n);
 }
 
+__attribute__((noinline))
+static void printGoodixSnapshot(const GoodixSession *s, const uint8_t *snap, const uint8_t *fsnap,
+                                const uint8_t *csnap, bool sok, bool fok, bool cok, bool csum) {
+    static constexpr char digits[] = "0123456789abcdef";
+    const uint8_t *const rows[] = {snap, snap + 8, csnap, fsnap, fsnap + 8};
+    char hex[5][24];
+    for (unsigned i = 0; i < 5; ++i) {
+        for (unsigned j = 0; j < 8; ++j) {
+            const uint8_t byte = rows[i][j];
+            hex[i][3 * j] = digits[byte >> 4];
+            hex[i][3 * j + 1] = digits[byte & 0xf];
+            hex[i][3 * j + 2] = j == 7 ? '\0' : ' ';
+        }
+    }
+    sm8845_usbcon_printf("\r\n[touch] dump irq=0x%x rst=0x%x | touch@0x%x(ok=%u):\r\n"
+                         "  hdr: %s (csum=%u)\r\n"
+                         "  pt0: %s\r\n"
+                         "  cmd@0x%x(ok=%u): %s\r\n"
+                         "  frm@0x%x(ok=%u): %s | %s\r\n",
+                         gLastIrqIo, gLastRstIo, s->touchDataAddr, sok ? 1u : 0u,
+                         hex[0], csum ? 1u : 0u, hex[1], s->cmdAddr, cok ? 1u : 0u,
+                         hex[2], s->frameDataAddr, fok ? 1u : 0u, hex[3], hex[4]);
+}
+
+static void pollGoodix(GoodixSession *s);
+
 void touchBringupThread(void *, wait_result_t) {
     // Wait until display is published AND first frame has been presented (or 8s post-display
     // fallback) so early OS/SystemOS/App/Data APFS mounts & GPU bring-up NEVER race IOKit/OSKext!
@@ -2381,17 +2413,20 @@ void touchBringupThread(void *, wait_result_t) {
     }
 
     // 10. Read ic_info & extract runtime touch_data_addr
-    uint8_t icBuf[512] = {};
+    // The controller description is used only before the first frame.
+    constexpr size_t kInfoLimit = 512;
+    static_assert(sizeof(s->frameRx) >= kInfoLimit);
+    uint8_t *const icBuf = s->frameRx;
     if (!goodixSpiRead(*s, icInfoAddr, icBuf, 2, s->dummyLen)) return;
     uint16_t icLen = le16(icBuf);
     IOLog("OPD2515-TOUCH: ic_info @0x%x len=%u\n", icInfoAddr, icLen);
-    if (icLen < 64 || icLen > sizeof(icBuf)) return;
+    if (icLen < 64 || icLen > kInfoLimit) return;
     if (!goodixSpiRead(*s, icInfoAddr, icBuf, icLen, s->dummyLen)) return;
 
     uint32_t touchAddr = 0, frameAddr = 0, cmdAddr = 0, cfgId = 0;
     uint16_t headLen = 8, pointLen = 8;
     uint8_t drvSen[4] = {};
-    if (!parseIcInfo(icBuf, sizeof(icBuf), &touchAddr, &frameAddr, &cmdAddr, &cfgId, &headLen, &pointLen, drvSen)) {
+    if (!parseIcInfo(icBuf, icLen, &touchAddr, &frameAddr, &cmdAddr, &cfgId, &headLen, &pointLen, drvSen)) {
         return;
     }
     if (headLen < 8 || headLen > 32) headLen = 8;
@@ -2413,20 +2448,13 @@ void touchBringupThread(void *, wait_result_t) {
     // Start macOS 27.3 IOHIDDevice Touch Screen publisher asynchronously (after root/SystemOS/WS are up).
     opd2515_touch_hid_start();
 
-    // 11. Live coordinate polling loop (8 ms interval): reads GT9966 touch packets, handles
-    //     queued live USB-C serial SPI/cmd/RPMh diagnostic actions safely on this thread,
-    //     applies runtime-tunable axis mapping, and pushes via seqlock + sink to HID.
-    uint32_t prevCount = 0;
-    uint32_t moveSeq = 0;
-    bool desktopRecalDone = false;
-    for (;;) {
-        if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            IOSleep(200);
-            continue;
-        }
-        gLastIrqIo = s->tlmmIrq.rd32(0x04);
-        gLastRstIo = s->tlmmRst.rd32(0x04);
+    pollGoodix(s);
+}
 
+__attribute__((noinline))
+static void pollGoodix(GoodixSession *s) {
+    // Keep diagnostic buffers and variadic arguments off the frame-processing stack.
+    const auto serviceAction = [s]() __attribute__((noinline)) {
         uint32_t act = __atomic_load_n(&gActKind, __ATOMIC_ACQUIRE);
         if (act != kActNone) {
             if (act == kActDump) {
@@ -2434,21 +2462,8 @@ void touchBringupThread(void *, wait_result_t) {
                 bool sok = goodixSpiRead(*s, s->touchDataAddr, snap, sizeof(snap), s->dummyLen);
                 bool fok = s->frameDataAddr ? goodixSpiRead(*s, s->frameDataAddr, fsnap, sizeof(fsnap), s->dummyLen) : false;
                 bool cok = s->cmdAddr ? goodixSpiRead(*s, s->cmdAddr, csnap, sizeof(csnap), s->dummyLen) : false;
-                sm8845_usbcon_printf(
-                    "\r\n[touch] dump irq=0x%x rst=0x%x | touch@0x%x(ok=%u):\r\n"
-                    "  hdr: %02x %02x %02x %02x %02x %02x %02x %02x (csum=%u)\r\n"
-                    "  pt0: %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
-                    "  cmd@0x%x(ok=%u): %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
-                    "  frm@0x%x(ok=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
-                    gLastIrqIo, gLastRstIo, s->touchDataAddr, sok ? 1u : 0u,
-                    snap[0], snap[1], snap[2], snap[3], snap[4], snap[5], snap[6], snap[7],
-                    goodixChecksumValid(snap, headLen) ? 1u : 0u,
-                    snap[8], snap[9], snap[10], snap[11], snap[12], snap[13], snap[14], snap[15],
-                    s->cmdAddr, cok ? 1u : 0u,
-                    csnap[0], csnap[1], csnap[2], csnap[3], csnap[4], csnap[5], csnap[6], csnap[7],
-                    s->frameDataAddr, fok ? 1u : 0u,
-                    fsnap[0], fsnap[1], fsnap[2], fsnap[3], fsnap[4], fsnap[5], fsnap[6], fsnap[7],
-                    fsnap[8], fsnap[9], fsnap[10], fsnap[11], fsnap[12], fsnap[13], fsnap[14], fsnap[15]);
+                const bool csum = s->headLen <= sizeof(snap) && goodixChecksumValid(snap, s->headLen);
+                printGoodixSnapshot(s, snap, fsnap, csnap, sok, fok, cok, csum);
             } else if (act == kActSpiRead) {
                 uint8_t rbuf[64] = {};
                 uint32_t rlen = gActLen > 64 ? 64 : gActLen;
@@ -2551,6 +2566,23 @@ void touchBringupThread(void *, wait_result_t) {
             }
             __atomic_store_n(&gActKind, kActNone, __ATOMIC_RELEASE);
         }
+    };
+
+    // 11. Live coordinate polling loop (8 ms interval): reads GT9966 touch packets, handles
+    //     queued live USB-C serial SPI/cmd/RPMh diagnostic actions safely on this thread,
+    //     applies runtime-tunable axis mapping, and pushes via seqlock + sink to HID.
+    uint32_t prevCount = 0;
+    uint32_t moveSeq = 0;
+    bool desktopRecalDone = false;
+    for (;;) {
+        if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(200);
+            continue;
+        }
+        gLastIrqIo = s->tlmmIrq.rd32(0x04);
+        gLastRstIo = s->tlmmRst.rd32(0x04);
+
+        serviceAction();
 
         // Oplus HBP GT9966 Host-Based Processing: read 20-byte header + 32x48 uint16 mutual-capacitance
         // matrix from frame_data_addr (0x1036c, 3092 bytes in one SE-DMA burst), compute auto-calibrated
