@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import struct
 import sys
@@ -14,6 +15,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -148,6 +150,19 @@ class PinTests(unittest.TestCase):
         self.assertEqual(pins.other_builds(), ["26C91"])
         self.assertEqual(pins.other_build_problems("26C91"), [])
         self.assertIn("BUILDS has no 10A1", pins.other_build_problems("10A1")[0])
+
+    def test_override_in_calling_shell_does_not_replace_default_build_pins(self) -> None:
+        with patch.dict(os.environ, {"OPD_OS_BUILD": "26C91"}):
+            self.assertEqual(pins.disagreements(pins.build()), [])
+            self.assertEqual(os.environ["OPD_OS_BUILD"], "26C91")
+
+    def test_override_kernelcache_must_match_the_driver_build(self) -> None:
+        response = json.dumps([{}, {}, "0" * 64])
+        with patch.object(pins, "tracked", return_value=[]), patch.object(pins.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = response
+            problems = pins.other_build_problems("26C91")
+        self.assertTrue(any("different kernelcache for 26C91" in p for p in problems), problems)
 
     def test_both_builds_patch_the_same_places(self) -> None:
         board = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())

@@ -61,11 +61,14 @@ FILES: dict[str, tuple[str, ...]] = {
     "tests/ota_updater_swift_test.swift": (TEST,),
     "tests/root_policies_host_test.cpp": (TEST,),
     "tests/test_cs_bitmap_text_fixup.py": (TEST,),
+    "tests/test_ota_local_build.py": (TEST,),
     "tests/test_root_volname.py": (TEST,),
     "tests/test_runtime_inputs_helper.py": (TEST,),
     "tests/test_unixnu_kernel_patches.py": (TEST,),
+    "tests/updater_subprocess_swift_test.swift": (TEST,),
     "tests/wifi_host_test.cpp": (TEST,),
     "tools/tablet/OPDUpdater/OPDUpdaterCore.swift": (VALUE,),
+    "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift": (RULE,),
     "tools/tablet/aks-fv-check.sh": (RULE,),
     "tools/upgrade_26c91_unattended.sh": (NAME,),
 }
@@ -120,7 +123,16 @@ def _load(rel: str):
     spec = importlib.util.spec_from_file_location("pins_" + Path(rel).stem, ROOT / rel)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    # These modules select their values at import. The inventory starts with board.toml's default.
+    previous = os.environ.get("OPD_OS_BUILD")
+    os.environ["OPD_OS_BUILD"] = build()
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if previous is None:
+            del os.environ["OPD_OS_BUILD"]
+        else:
+            os.environ["OPD_OS_BUILD"] = previous
     return mod
 
 
@@ -187,15 +199,17 @@ def other_build_problems(name: str) -> list[str]:
         if pin is not None and pin != drivers[name][0]:
             out.append(f"{path.name} was read from another kernelcache than build-opd2515-drivers.py pins")
     # Each script selects its pins while it is loaded.
-    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import build_shngroot as b, prepare_runtime_inputs as p; "
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import build_shngroot as b, prepare_runtime_inputs as p, ota_local_build as ota; "
             "print(json.dumps([{w['name']: [w[k] for k in ('volume_uuid', 'image_bytes', 'blocks', 'image_sha256', 'table_sha256')] "
-            "for w in x} for x in (b.PINNED_WINDOWS, p.PINNED_ROOT_WINDOWS)]))")
+            "for w in x} for x in (b.PINNED_WINDOWS, p.PINNED_ROOT_WINDOWS)] + [ota.DEFAULT_KERNELCACHE_PIN]))")
     run = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts")], capture_output=True, text=True,
                          env={**os.environ, "OPD_OS_BUILD": name}, stdin=subprocess.DEVNULL)
     if run.returncode:
-        out.append(f"build_shngroot.py or prepare_runtime_inputs.py does not support {name}")
+        out.append(f"build_shngroot.py, prepare_runtime_inputs.py or ota_local_build.py does not support {name}")
     else:
-        a, b = json.loads(run.stdout)
+        a, b, kernel = json.loads(run.stdout)
+        if kernel != drivers[name][0]:
+            out.append(f"ota_local_build.py pins a different kernelcache for {name} than build-opd2515-drivers.py")
         if a != b:
             out.append(f"the {name} windows of prepare_runtime_inputs.py differ from build_shngroot.py")
     listed = {rel.replace("{build}", name) for rel in FILES} | set(EXTRA_FILES)
