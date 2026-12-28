@@ -390,7 +390,140 @@ static void retry() {
     assert(ctl.done && !gBg.wdog.confirmed);
     assert(writeTimes == std::vector<unsigned>({0,10,20}));
 }
+// The monitor may miss the negative reply between two positive streaks.
+static void skippedReply(bool gap, bool delayed) {
+    fresh(true);
+    timeoutArg = 600;
+    Job &m = start(); m.run(8000);
+    Job &w = *jobs[1];
+    driveTo(m,172000);
+    w.run(172000); m.run(174000);
+    w.run(174000); m.run(176000);
+    assert(gBg.looks == 2 && gBg.wdog.wsStableCnt == 2);
+    w.pid = gap ? 0 : 202;
+    w.run(176000);
+    if (!delayed) m.run(178000);
+    w.pid = 202;
+    w.run(178000); m.run(180000);
+    assert(gBg.looks == 4 && resetTimes.empty());
+    if (gap) {
+        assert(!gBg.wdog.healthy && gBg.wdog.wsStableCnt == 1);
+        assert(writeTimes.empty() && inMemoryCell == pending);
+        w.run(180000); m.run(182000);
+        assert(!gBg.wdog.healthy && writeTimes.empty());
+        w.run(182000); m.run(184000);
+    }
+    assert(m.done && gBg.wdog.confirmed);
+    assert(writeTimes == std::vector<unsigned>({gap ? 184000u : 180000u}));
+}
+
+// A direct switch requires current evidence. An ordered shutdown uses the
+// historical healthy bit even when WindowServer has already exited.
+static void restartAfterLogout(bool consumed, bool ordered) {
+    fresh(true);
+    Job &m = start(); m.run(8000);
+    Job &w = *jobs[1];
+    for (unsigned t = 8000; t <= 12000; t += 2000) { w.run(t); m.run(t + 2000); }
+    assert(bgConfirmOnReset(gBg.wdog));
+    w.pid = 0;
+    w.run(14000);
+    if (consumed) m.run(16000);
+    if (ordered) {
+        bgLeaving(nullptr,nullptr,kIOMessageSystemWillRestart,nullptr,nullptr,0);
+        assert(writeTimes == std::vector<unsigned>({consumed ? 16000u : 14000u}));
+        return;
+    }
+    bgSwitching();
+    assert(writeTimes.empty() && inMemoryCell == pending && gBg.wdog.healthy);
+    w.pid = 202;
+    for (unsigned t = 16000; t <= 20000; t += 2000) {
+        w.run(t);
+        bgSwitching();
+        assert(writeTimes.empty() && inMemoryCell == pending);
+        m.run(t + 2000);
+        bgSwitching();
+        if (t < 20000) assert(writeTimes.empty() && inMemoryCell == pending);
+    }
+    assert(writeTimes == std::vector<unsigned>({22000}) && gBg.wdog.confirmed);
+}
+
+static void hilAfterReply(bool gap) {
+    fresh(true);
+    arArg = 60;
+    Job &m = start(); m.run(8000);
+    Job &w = *jobs[1];
+    for (unsigned t = 8000; t <= 54000; t += 2000) { w.run(t); m.run(t + 2000); }
+    w.pid = gap ? 0 : 202;
+    w.run(56000);
+    w.pid = 202;
+    w.run(58000);
+    m.run(60000);
+    driveTo(m,60150);
+    assert(m.done && resetTimes == std::vector<unsigned>({60150}));
+    assert((inMemoryCell == pending) == gap && writeTimes.size() == (gap ? 0u : 1u));
+}
+
+static void runCommand(const char *line) {
+    assert(command(line) == 1);
+    Job &c = *jobs.back();
+    c.run(nowMs);
+    assert(c.done && !gBg.busy);
+}
+
+// Two retired monitors can have lookups stuck in proc_name. The third must
+// keep the HIL deadline and retry when a slot becomes available.
+static void saturatedLookups(bool release) {
+    fresh(false);
+    Job &first = start(); first.run(8000);
+    Job &a = *jobs.back(); a.holdName = true; a.run(8000);
+    driveTo(first,90000);
+    assert(first.done && !a.done);
+    runCommand("bootguard autoreset 60");
+    Job &second = *jobs.back(); second.run(90000);
+    Job &b = *jobs.back(); b.pid = 0; b.holdName = true; b.run(90000);
+    runCommand("bootguard autoreset off");
+    second.run(92000);
+    assert(second.done && !b.done);
+    runCommand("bootguard autoreset 60");
+    Job &third = *jobs.back();
+    unsigned attempts = spawnAttempts;
+    third.run(92000); third.run(94000);
+    assert(spawnAttempts == attempts && walks == 2 && gBg.looks == 0);
+    if (release) {
+        a.holdName = false; a.run(94000);
+        assert(a.done && gBg.looks == 0 && gBg.wsPid == 0);
+        spawnFailures = 1;
+        third.run(96000);
+        assert(spawnAttempts == attempts + 1 && jobs.back().get() == &third);
+        third.run(98000);
+        assert(spawnAttempts == attempts + 2 && jobs.back().get() != &third);
+        Job &current = *jobs.back(); current.pid = 202;
+        current.run(98000); third.run(100000);
+        b.holdName = false; b.run(100000);
+        assert(b.done && gBg.wsPid == 202 && gBg.looks == 1 && gBg.wdog.wsStableCnt == 1);
+        current.run(100000); third.run(102000);
+        current.run(102000); third.run(104000);
+        assert(gBg.wdog.confirmed && gBg.looks == 3);
+        current.run(104000);
+        assert(current.done);
+    }
+    driveTo(third,152150);
+    if (!release) assert(spawnAttempts == attempts && walks == 2);
+    assert(third.done && resetTimes == std::vector<unsigned>({152150}) && writeTimes.empty());
+}
+
 int main() {
+    for (bool gap : {false, true}) {
+        skippedReply(gap,false);
+        skippedReply(gap,true);
+        hilAfterReply(gap);
+    }
+    for (bool consumed : {false, true}) {
+        restartAfterLogout(consumed,false);
+        restartAfterLogout(consumed,true);
+    }
+    saturatedLookups(false);
+    saturatedLookups(true);
     blocked(true,120,0,120150);
     blocked(true,600,0,600150);
     blocked(true,30,0,66150); // 30 unanswered polls from 8s through 66s, then a 150ms wait.
@@ -410,6 +543,6 @@ int main() {
     shortLimit();
     retry();
     jobs.clear();
-    std::puts("PASS: boot_guard_driver_host_test (blocked lookup, HIL, lock and spawn failures, retry, rounds, snapshots, confirmation)");
+    std::puts("PASS: boot_guard_driver_host_test (blocked lookup, HIL, lock and spawn failures, retry, rounds, snapshots, logout, lookup limits, confirmation)");
     return 0;
 }

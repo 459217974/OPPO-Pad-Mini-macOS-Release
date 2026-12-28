@@ -71,6 +71,7 @@ struct BgDriverState {
     uint32_t         confirmUptimeS;
     BgWatchdogState  wdog;
     uint32_t         looks;      // completed queries, published with wsPid under lock
+    uint32_t         lookThreads; // reserved or running, including retired rounds still in a lookup
     volatile uint32_t lookRound; // whose looking thread goes on (bgLookBegin)
     BgAutoResetState autoReset;
     IOLock          *lock;
@@ -347,17 +348,33 @@ void launchBgCmd(uint32_t req, uint32_t arg) {
     }
 }
 
+// Check eligibility at the same lock as completed lookups. Ordered shutdown
+// can use a past healthy desktop, while a direct reset needs a current streak.
+void confirmBeforeRestart(const char *why, bool ordered) {
+    if (!gBg.lock) return; // No lookup could have established a healthy desktop.
+    IOLockLock(gBg.lock);
+    const bool eligible = ordered ? bgConfirmOnLeaving(gBg.wdog) : bgConfirmOnReset(gBg.wdog);
+    IOLockUnlock(gBg.lock);
+    if (eligible) (void)confirmNow(why);
+}
+
 // Before the serial console or kern.opd2515_reboot_gbl (switch to Android) restarts, in the thread that does it.
 void bgSwitching(void) {
-    if (bgConfirmOnReset(gBg.wdog)) (void)confirmNow("switch");
+    confirmBeforeRestart("switch", false);
 }
 
 // Called by IOPMrootDomain in the thread that restarts, before the drivers are stopped.
 IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
-    if ((message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) && bgConfirmOnLeaving(gBg.wdog)) {
-        (void)confirmNow("ordered restart");
+    if (message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) {
+        confirmBeforeRestart("ordered restart", true);
     }
     return kIOReturnSuccess;
+}
+
+void releaseLookupSlot() {
+    IOLockLock(gBg.lock);
+    --gBg.lookThreads;
+    IOLockUnlock(gBg.lock);
 }
 
 void bgLookThread(void *round, wait_result_t) {
@@ -370,12 +387,35 @@ void bgLookThread(void *round, wait_result_t) {
         if (current) {
             __atomic_store_n(&gBg.wsPid, pid, __ATOMIC_RELAXED);
             ++gBg.looks;
+            // A later positive can replace this PID before the next monitor tick.
+            // Only the monitor earns a positive tick, but every negative breaks the streak.
+            if (pid <= 1) gBg.wdog.wsStableCnt = 0u;
         }
         IOLockUnlock(gBg.lock);
         if (!current) break;
         IOSleep(2000);
     }
+    releaseLookupSlot();
     thread_terminate(current_thread());
+}
+
+// Let a fresh round run alongside one stalled lookup. A full pair leaves
+// timekeeping to the monitor until one of the workers returns.
+bool startLookup(uint32_t round) {
+    constexpr uint32_t kMaxLookThreads = 2u;
+    IOLockLock(gBg.lock);
+    const bool available = gBg.lookThreads < kMaxLookThreads;
+    if (available) ++gBg.lookThreads;
+    IOLockUnlock(gBg.lock);
+    if (!available) return false;
+
+    thread_t th = nullptr;
+    if (kernel_thread_start(bgLookThread, reinterpret_cast<void *>(static_cast<uintptr_t>(round)), &th) != KERN_SUCCESS) {
+        releaseLookupSlot();
+        return false;
+    }
+    thread_deallocate(th);
+    return true;
 }
 
 void bgMonitorThread(void *, wait_result_t) {
@@ -440,24 +480,17 @@ void bgMonitorThread(void *, wait_result_t) {
         if (!wdogDone) {
             // Retry on the next regular tick. The timer must never walk the process list.
             if (roundOpen && !looking) {
-                thread_t th = nullptr;
-                if (kernel_thread_start(bgLookThread, reinterpret_cast<void *>(static_cast<uintptr_t>(round)), &th) == KERN_SUCCESS) {
-                    thread_deallocate(th);
-                    looking = true;
-                } else if (look.turns == 0u) {
+                looking = startLookup(round);
+                if (!looking && look.turns == 0u) {
                     sm8845_usbcon_printf("\r\n[boot-guard] lookup thread unavailable, retrying every 2s\r\n");
                 }
             }
-            uint32_t looks = 0u;
-            bool alive = false;
-            if (looking) {
-                // Pair the PID with its completion count so one answer cannot count twice.
-                IOLockLock(gBg.lock);
-                looks = gBg.looks;
-                alive = __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED) > 1;
-                IOLockUnlock(gBg.lock);
-            }
+            // A negative reply must not land between the snapshot and the streak update.
+            if (gBg.lock) IOLockLock(gBg.lock);
+            const uint32_t looks = looking ? gBg.looks : 0u;
+            const bool alive = looking && __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED) > 1;
             const BgWatchdogAction act = bgWatchdogTurn(gBg.wdog, look, looks, alive, up);
+            if (gBg.lock) IOLockUnlock(gBg.lock);
             if (act == kBgWdogConfirm) {
                 // One failed write would count this good start as a failed one, and two of those switch to the stable system.
                 for (unsigned turn = 0; turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
@@ -497,7 +530,7 @@ void bgMonitorThread(void *, wait_result_t) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET TIMEOUT (%us >= %us) -> PSCI reset!\r\n",
                 up, arDeadline);
-            if (bgConfirmOnReset(gBg.wdog)) (void)confirmNow("autoreset");
+            confirmBeforeRestart("autoreset", false);
             IOSleep(150);
             sm8845_usbcon_psci_reset();
             break;
