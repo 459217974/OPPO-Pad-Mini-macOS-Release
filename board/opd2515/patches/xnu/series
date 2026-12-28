@@ -77,3 +77,4 @@
 0086-opd2515-x86-only-lzss-boot-icon.patch
 0087-opd2515-ufs-spin-count-answers.patch
 0088-opd2515-match-system-boot-meter.patch
+0089-opd2515-usbcon-panic-stack.patch

@@ -1486,6 +1486,72 @@ int main(void) {
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
+    def test_usbcon_early_panic_frame_and_single_writer(self) -> None:
+        """Compile the series' panic writer with a bounded stack and re-enter it during output."""
+        import shutil
+
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc or not shutil.which("git"):
+            self.skipTest("A C compiler and git are required for the console test")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src = _series_source(work, "bsd/dev/sm8845_usbcon.c")
+            start = src.index("void\nsm8845_usbcon_early_panic(")
+            body = src[start:src.index("\n}", start) + 2]
+            # The host has neither the hardware drain loop nor kernel frame addresses.
+            body = body.replace('__asm__ volatile ("yield" ::: "memory");', '(void)0;')
+            model = r"""
+#include <assert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define os_atomic_xchg(p, v, o) __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL)
+#define VM_MIN_KERNEL_ADDRESS UINTPTR_MAX
+#define VM_KERNEL_STRIP_PTR(lr) (lr)
+#undef strlcpy
+#define strlcpy(to, from, n) snprintf(to, n, "%s", from)
+static uintptr_t kvtophys(uintptr_t fp) { (void)fp; return 0; }
+static int proc_selfpid(void) { return 17; }
+static void proc_selfname(char *p, int n) { snprintf(p, n, "console"); }
+static void console_write_unbuffered(char c);
+static int disableConsoleOutput = 1;
+static struct { int state; } u;
+enum { S_RUN = 1 };
+static uint64_t now_us(void) { return 0; }
+static int ring_pending(void) { return 0; }
+""" + body + r"""
+static char output[512];
+static size_t used;
+static void console_write_unbuffered(char c) {
+    assert(used + 1 < sizeof(output));
+    output[used++] = c;
+    if (used == 1) sm8845_usbcon_early_panic("nested", NULL, 2);
+}
+static void report(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    sm8845_usbcon_early_panic(fmt, &ap, 1);
+    va_end(ap);
+}
+int main(void) {
+    report("value %d", 42);
+    report("second");
+    assert(disableConsoleOutput == 0);
+    assert(!strcmp(output, "\r\n=== EARLY PANIC caller=0x1 pid=17 comm=console: value 42 ===\r\n"));
+    return 0;
+}
+"""
+            unit = work / "panic.c"
+            unit.write_text(model, encoding="utf-8")
+            binary = work / "panic"
+            result = subprocess.run(
+                [cc, "-std=c11", "-O2", "-Wframe-larger-than=512", "-Werror", "-Wno-unknown-pragmas",
+                 str(unit), "-o", str(binary)], capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(binary)], check=True, timeout=10)
+
     def test_usbcon_poll_grid_same_source_host_behavior(self) -> None:
         """Run the wait of usbcon_thread() from patch 0070: 4 ms without the grid, common points with it."""
         import shutil

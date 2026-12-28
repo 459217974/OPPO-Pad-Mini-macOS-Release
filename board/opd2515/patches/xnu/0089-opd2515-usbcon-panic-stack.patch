@@ -1,0 +1,34 @@
+usbcon: keep the first panic message off the kernel stack
+
+The atomic guard admits a single writer for the lifetime of the kernel.
+Reserve the formatting buffers in static storage so printing the first
+panic and its backtrace needs neither a large frame nor an allocation.
+
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2861,14 +2861,15 @@
+ sm8845_usbcon_early_panic(const char *fmt, va_list *args, unsigned long caller)
+ {
+-	static volatile uint32_t seen = 0;
+-	char msg[384], line[448];
+-	char comm[32];
+-	if (os_atomic_xchg(&seen, 1, acq_rel) != 0) {
+-		return;
+-	}
+-	disableConsoleOutput = 0;
+-	if (fmt && args) {
+-		va_list ap;
+-		va_copy(ap, *args);
++	static volatile uint32_t seen = 0;
++	/* The one writer admitted by seen owns both buffers through the panic. */
++	static char msg[384], line[448];
++	char comm[32];
++	if (os_atomic_xchg(&seen, 1, acq_rel) != 0) {
++		return;
++	}
++	disableConsoleOutput = 0;
++	if (fmt && args) {
++		va_list ap;
++		va_copy(ap, *args);
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wformat-nonliteral"
