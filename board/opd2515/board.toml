@@ -81,6 +81,10 @@ extra_args = [
   "--root", "com.apple.filesystems.smbfs",
   "--root", "com.apple.filesystems.autofs",
   "--root", "com.apple.filesystems.webdav",
+  # PPP, L2TP and PPP over Ethernet used by the system network services.
+  "--root", "com.apple.nke.ppp",
+  "--root", "com.apple.nke.l2tp",
+  "--root", "com.apple.nke.pppoe",
 ]
 
 [device_tree]
@@ -421,7 +425,12 @@ unixnu = "../../work/UniXNU"
 # Values that differ for macOS 27.3.1 (26C91), used with `./unixnu <command> --os macos-27.3.1-26C91` (OPD_OS_BUILD=26C91 for the scripts here).
 [os_overrides."macos-27.3.1-26C91".kernel.prelink]
 # This profile includes smbfs and autofs in its own prelink roots.
-extra_args = ["--root", "com.apple.filesystems.webdav"]
+extra_args = [
+  "--root", "com.apple.filesystems.webdav",
+  "--root", "com.apple.nke.ppp",
+  "--root", "com.apple.nke.l2tp",
+  "--root", "com.apple.nke.pppoe",
+]
 
 [os_overrides."macos-27.3.1-26C91".payload]
 title = "OPPO Pad Mini (OPD2515) - macOS 27.3.1 XNU"
