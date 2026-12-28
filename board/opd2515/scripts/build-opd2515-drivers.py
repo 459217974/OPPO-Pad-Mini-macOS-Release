@@ -3745,6 +3745,8 @@ sources = [
     KITS / 'Opd2515AgxRoute.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
+    KITS / 'Opd2515MicGain.h',
+    KITS / 'Opd2515MicSource.h',
     KITS / 'Opd2515Rproc.h',
     KITS / 'Opd2515WpssProto.h',
     KITS / 'Opd2515RprocProto.h',
