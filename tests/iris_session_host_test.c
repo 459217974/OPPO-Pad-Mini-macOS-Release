@@ -122,6 +122,22 @@ static void test_iris4_buffers(void) {
     assert(qcom_iris_buffer_size(&vp9, QcomIrisBufPersist) >= 0x1158f00u);
     assert(qcom_iris_buffer_size(&vp9, QcomIrisBufLine) > 0u);
 
+    /* The line buffer is never smaller than OPPO's driver makes it: the numbers are what the formulas of its hfi_buffer_iris4.h give for one
+     * pipe. The firmware refuses less ("insufficient memory"), seen with upright HEVC of 10 bits. */
+    static const struct {enum qcom_iris_codec codec; uint32_t width, height, least;} lines[] = {
+        {QcomIrisCodecHevc, 2176, 3840, 5238528}, {QcomIrisCodecHevc, 1440, 2560, 4794880}, {QcomIrisCodecHevc, 320, 256, 1561344},
+        {QcomIrisCodecH264, 1440, 2560, 4826368}, {QcomIrisCodecH264, 2160, 3840, 5324288}, {QcomIrisCodecVp9, 2560, 1440, 2968576},
+        {QcomIrisCodecVp9, 1440, 2560, 4287488}, {QcomIrisCodecVp9, 4480, 3104, 6490624}, {QcomIrisCodecAv1, 3840, 2160, 4625920},
+        {QcomIrisCodecAv1, 1440, 2560, 3574016},
+    };
+    for (unsigned i = 0; i < sizeof lines / sizeof *lines; ++i) {
+        struct qcom_iris_buffer_query q = av1;
+        q.codec = lines[i].codec;
+        q.src_width = q.crop_width = lines[i].width; q.src_height = q.crop_height = lines[i].height;
+        q.dst_width = (lines[i].width + 127) / 128 * 128; q.dst_height = (lines[i].height + 31) / 32 * 32;
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufLine) >= lines[i].least);
+    }
+
     /* 3. H.264 & HEVC 1080p encoder buffers (verifies VPU4x enc_line fix!) */
     for (int i = 0; i < 2; ++i) {
         struct qcom_iris_buffer_query enc = {

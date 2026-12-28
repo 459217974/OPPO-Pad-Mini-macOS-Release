@@ -157,6 +157,34 @@ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_ty
     }
 }
 
+/* A decoder's line buffer in OPPO's driver (hfi_buffer_iris4.h, HFI_BUFFER_LINE_*_IRIS4, for pictures put out as they are): a part for the
+ * pictures' height, most of it for each pipe, and one for their width, both by the next larger of four sizes. The pinned calculator uses the
+ * VPU 3 formulas for all codecs but VP9, and they give less for many sizes. The firmware counts for itself and refuses a stream with too little: no HEVC film of
+ * 10 bits that is higher than wide started, from 1080x1920 up. The numbers are the sums of the header's tables. */
+struct line_table {u32 once[4], pipe[4], top[4];};
+
+static unsigned line_step(u32 size, const u32 edge[3])
+{
+    return size <= edge[0] ? 0 : size <= edge[1] ? 1 : size <= edge[2] ? 2 : 3;
+}
+
+static u32 line_iris4(enum qcom_iris_codec codec, u32 width, u32 height, u32 pipes)
+{
+    static const u32 edge[] = {1280, 1920, 4096}, short_edge[] = {736, 1088, 2176}, vp9_qp[] = {30720, 65280, 278528, 1114112};
+    static const struct line_table
+        h264 = {{880640, 1320960, 2818048, 5636096}, {495872, 742400, 1580032, 3156992}, {207360, 310528, 665088, 1320192}},
+        hevc = {{880640, 1320960, 2818048, 5636096}, {499968, 748288, 1592576, 3181824}, {178176, 266496, 566784, 1132032}},
+        av1 = {{0, 0, 0, 0}, {905472, 1356800, 2890752, 5778432}, {430080, 683264, 1735168, 4518400}},
+        vp9_wide = {{377856, 535296, 1070592, 2141184}, {298752, 422144, 840960, 1678592}, {243456, 365056, 778496, 1556736}},
+        vp9_high = {{629760, 944640, 2015232, 4030464}, {495872, 742400, 1580032, 3156992}, {146176, 207104, 413696, 827136}};
+    const bool high = codec == QcomIrisCodecVp9 && height > width, wide = codec == QcomIrisCodecVp9 && !high;
+    const unsigned w = line_step(width, high ? short_edge : edge), h = line_step(height, wide ? short_edge : edge);
+    const struct line_table *t = codec == QcomIrisCodecH264 ? &h264 : codec == QcomIrisCodecHevc ? &hevc : codec == QcomIrisCodecAv1 ? &av1 : high ? &vp9_high : &vp9_wide;
+    const u32 size = t->once[h] + t->pipe[h] * pipes + t->top[w];
+    if (codec == QcomIrisCodecAv1) return size;
+    return size + (codec == QcomIrisCodecVp9 ? vp9_qp[max(w, h)] : ALIGN(DIV_ROUND_UP(width, 64) * DIV_ROUND_UP(height, 64) * 128, DMA_ALIGNMENT));
+}
+
 struct view {
     struct iris_inst inst;
     struct iris_core core;
@@ -212,6 +240,7 @@ uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *q, enum qcom
     view(&v, q);
     if (type == QcomIrisBufInput || type == QcomIrisBufOutput) return (uint32_t)iris_get_buffer_size(&v.inst, (enum iris_buffer_type)type);
     uint32_t size = iris_vpu4x_buf_size(&v.inst, (enum iris_buffer_type)type);
+    if (!q->encoder && type == QcomIrisBufLine) size = max(size, line_iris4(q->codec, q->src_width, q->src_height, q->num_vpp_pipe));
     /* Enforce stock Iris 4 (alor vpu40_1v) minimum persist buffer sizes verified from msm_video.ko. */
     if (!q->encoder && type == QcomIrisBufPersist) {
         if (q->codec == QcomIrisCodecHevc) {
