@@ -19,6 +19,18 @@ struct UpdaterSubprocessSwiftTest {
     static let builder = #"""
     import json, os, signal, sys
     signal.alarm(10)
+    profile = os.environ["OPD_OS_BUILD"]
+    if profile != os.environ["OPD_EXPECT_BUILD"]:
+        sys.exit(91)
+    if sys.argv[1] == "check":
+        if os.environ.get("OPD_TEST_INVALID_CHECK"):
+            print("not json")
+        else:
+            print(json.dumps({"ready": True, "detail": profile}))
+        sys.exit(int(os.environ.get("OPD_TEST_CHECK_RC", "0")))
+    if sys.argv[1] == "init":
+        print(profile)
+        sys.exit(0)
     out = sys.argv[sys.argv.index("--out-dir") + 1]
     def progress(stage):
         print(json.dumps({"type": "progress", "stage": stage, "message": "m", "fraction": 0.5,
@@ -46,7 +58,7 @@ struct UpdaterSubprocessSwiftTest {
         setenv("OPD_OTA_BUILDER_ROOT", dir.path, 1)
 
         try testRunnerDrainsBothStreams()
-        testBuildSurvivesLargeStderr(dir)
+        try testBuilderProfiles(dir)
         testBuildFailureKeepsTheTail(dir)
         testOutputWithoutLineEnds()
         testEventAfterUnfinishedLine()
@@ -55,7 +67,45 @@ struct UpdaterSubprocessSwiftTest {
             fputs("FAILED: updater_subprocess_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: updater_subprocess_swift_test (runner + build + build failure + long line + event after unfinished line)")
+        print("PASS: updater_subprocess_swift_test (runner + build profiles + build failure + long line + event after unfinished line)")
+    }
+
+    private static func testBuilderProfiles(_ dir: URL) throws {
+        let profiles = [
+            ("26C5035r", OPDUpdaterConstants.pinned26C5035rRootContentSha256),
+            ("26C91", OPDUpdaterConstants.pinned26C91RootContentSha256),
+        ]
+        setenv("OPD_OS_BUILD", "26C91", 1)
+        for unknown in [nil, "none", String(repeating: "8", count: 64)] as [String?] {
+            let raw = unknown.map { "vroot_content=\($0)" } ?? "vroot=none"
+            setenv("OPD_OTA_MOCK_BUILD_INFO", raw, 1)
+            check(!OPDLocalBuilderBridge.checkBuilder(rootContentSha256: unknown).ready, "unknown root blocks check")
+            do {
+                _ = try OPDLocalBuilderBridge.initBuilder()
+                check(false, "unknown root must block init")
+            } catch OPDUpdaterSysError.stateInvalid { }
+            do {
+                _ = try build(dir) { _ in }
+                check(false, "unknown root must block build")
+            } catch OPDUpdaterSysError.stateInvalid { }
+        }
+        for (profile, digest) in profiles {
+            setenv("OPD_OS_BUILD", profile == "26C91" ? "26C5035r" : "26C91", 1)
+            setenv("OPD_EXPECT_BUILD", profile, 1)
+            setenv("OPD_OTA_MOCK_BUILD_INFO", "vroot_content=\(digest.uppercased())", 1)
+            let result = OPDLocalBuilderBridge.checkBuilder(rootContentSha256: digest)
+            check(result.ready && result.detail == profile, "check uses \(profile): \(result.detail)")
+            let initialized = try OPDLocalBuilderBridge.initBuilder()
+            check(initialized.trimmingCharacters(in: .whitespacesAndNewlines) == profile, "init uses \(profile)")
+            testBuildSurvivesLargeStderr(dir)
+        }
+        let root = OPDUpdaterConstants.pinned26C91RootContentSha256
+        setenv("OPD_TEST_CHECK_RC", "3", 1)
+        check(!OPDLocalBuilderBridge.checkBuilder(rootContentSha256: root).ready, "check exited unsuccessfully")
+        unsetenv("OPD_TEST_CHECK_RC")
+        setenv("OPD_TEST_INVALID_CHECK", "1", 1)
+        check(!OPDLocalBuilderBridge.checkBuilder(rootContentSha256: root).ready, "malformed builder result")
+        unsetenv("OPD_TEST_INVALID_CHECK")
     }
 
     private static func testRunnerDrainsBothStreams() throws {
@@ -68,6 +118,7 @@ struct UpdaterSubprocessSwiftTest {
 
     private static func build(_ dir: URL, onProgress: @escaping (OPDProgressEvent) -> Void) throws -> String {
         try OPDLocalBuilderBridge.buildFromSourceTarball(
+            rootContentSha256: OPDSystemProbe.readBuildInfo().vrootContent,
             tarballURL: dir.appendingPathComponent("source.tar.gz"), unixnuCommit: "", outDir: dir, onProgress: onProgress
         ).kernelArgs
     }

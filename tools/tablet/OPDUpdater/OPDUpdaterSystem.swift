@@ -1017,7 +1017,18 @@ public enum OPDLocalBuilderBridge {
         return nil
     }
 
-    public static func checkBuilder(_ sb: OPDOtaSourceBuild) -> OPDLocalBuilderCheck {
+    private static func builderEnvironment(rootContentSha256: String?) throws -> [String: String] {
+        switch rootContentSha256?.lowercased() {
+        case OPDUpdaterConstants.pinned26C91RootContentSha256:
+            return ["OPD_OS_BUILD": "26C91"]
+        case OPDUpdaterConstants.pinned26C5035rRootContentSha256:
+            return ["OPD_OS_BUILD": "26C5035r"]
+        default:
+            throw OPDUpdaterSysError.stateInvalid("无法根据当前系统根卷识别 macOS 构建版本，已停止本机编译。")
+        }
+    }
+
+    public static func checkBuilder(rootContentSha256: String?) -> OPDLocalBuilderCheck {
         guard let script = builderScriptPath() else {
             return OPDLocalBuilderCheck(
                 ready: false,
@@ -1032,21 +1043,24 @@ public enum OPDLocalBuilderBridge {
         do {
             let out = try OPDProcessRunner.run(
                 "/usr/bin/python3",
-                [script, "check", "--workspace", workspaceURL.path, "--json"]
+                [script, "check", "--workspace", workspaceURL.path, "--json"],
+                env: try builderEnvironment(rootContentSha256: rootContentSha256)
             )
             if let data = out.stdout.data(using: .utf8),
                let parsed = try? JSONDecoder().decode(CheckResultJSON.self, from: data) {
                 return OPDLocalBuilderCheck(
-                    ready: parsed.ready,
+                    ready: out.exitCode == 0 && parsed.ready,
                     detail: parsed.detail ?? "",
                     remediation: parsed.remediation ?? ""
                 )
             }
             return OPDLocalBuilderCheck(
-                ready: out.exitCode == 0,
+                ready: false,
                 detail: (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines),
                 remediation: OPDLocalBuilderCheck.offlinePackageHint
             )
+        } catch OPDUpdaterSysError.stateInvalid(let message) {
+            return OPDLocalBuilderCheck(ready: false, detail: message, remediation: OPDLocalBuilderCheck.offlinePackageHint)
         } catch {
             return OPDLocalBuilderCheck(
                 ready: false,
@@ -1068,6 +1082,10 @@ public enum OPDLocalBuilderBridge {
         guard let script = builderScriptPath() else {
             throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found")
         }
+        let content = OPDUpdaterEngine.resolveLiveRootContentSha256(
+            buildInfo: OPDSystemProbe.readBuildInfo(), currentSlot: OPDSystemProbe.readBootGuardInfo().slot
+        )
+        let env = try builderEnvironment(rootContentSha256: content)
         let awake = OPDSleepGuard.hold("OPD update: setting up the on-tablet builder")
         defer { OPDSleepGuard.release(awake) }
         var args = [script, "init", "--workspace", workspace ?? workspaceURL.path, "--json"]
@@ -1077,7 +1095,7 @@ public enum OPDLocalBuilderBridge {
         if let runtimeDir, !runtimeDir.isEmpty { args += ["--runtime-dir", runtimeDir] }
         if skipClone { args.append("--skip-clone") }
         if skipKernelCache { args.append("--skip-kernelcache") }
-        let out = try OPDProcessRunner.run("/usr/bin/python3", args)
+        let out = try OPDProcessRunner.run("/usr/bin/python3", args, env: env)
         if out.exitCode != 0 {
             throw OPDUpdaterSysError.commandFailed(
                 "ota_local_build.py init",
@@ -1089,6 +1107,7 @@ public enum OPDLocalBuilderBridge {
     }
 
     public static func buildFromSourceTarball(
+        rootContentSha256: String?,
         tarballURL: URL,
         cameraKit: URL? = nil,
         unixnuCommit: String,
@@ -1121,6 +1140,8 @@ public enum OPDLocalBuilderBridge {
         if let cameraKit {
             args += ["--camera-kit", cameraKit.path]
         }
+        let env = try builderEnvironment(rootContentSha256: rootContentSha256)
+        proc.environment = ProcessInfo.processInfo.environment.merging(env) { _, selected in selected }
         proc.arguments = args
         // Compilers write any amount to both streams. One pipe with one reader cannot leave the builder blocked.
         let pipe = Pipe()
@@ -1357,7 +1378,7 @@ public final class OPDUpdaterEngine {
             buildInfo: st.buildInfo,
             efiVersion: st.efiVersion,
             firmwareVerifier: verifyFirmware,
-            builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+            builderVerifier: { _ in OPDLocalBuilderBridge.checkBuilder(rootContentSha256: rootContentProvider()) },
             ossOnly: ossOnly,
             rootContentDigestProvider: rootContentProvider
         )
@@ -1515,6 +1536,7 @@ public final class OPDUpdaterEngine {
             onProgress?(OPDProgressEvent(stage: "local_build", message: "开始本机合规增量编译与本地 XnuPrelink…", fraction: 0.25))
             let buildOutDir = dlDir.appendingPathComponent("local-build-out")
             let built = try OPDLocalBuilderBridge.buildFromSourceTarball(
+                rootContentSha256: resolveLiveRootContentSha256(buildInfo: curSt.buildInfo, currentSlot: curSt.currentSlot),
                 tarballURL: srcTar,
                 cameraKit: manifest.companions.first { $0.id == "OPDCamera" }.flatMap { fetchedAssets[$0.assetName] },
                 unixnuCommit: sb.unixnuCommit,

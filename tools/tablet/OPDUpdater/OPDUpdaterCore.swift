@@ -27,7 +27,8 @@ public enum OPDUpdaterConstants {
     public static let maxLeaseSeconds: Int32 = 180
     // Offline-generated Ed25519 public key (the private key stays on the maintainer machine, outside the repository)
     public static let defaultPublicKeyHex = "edce29880f10947dd756c423e48fb76bf67d899b3a4b0f9e76e9d85c5f8b76f6"
-    // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows
+    // VROOTC01 content digests bind the local build to the running OS, independent of the owner's signing key.
+    public static let pinned26C91RootContentSha256 = "dce81348735bc8441e9186f40dbc51211809a622ae489acdf997935f58158d95"
     public static let pinned26C5035rRootContentSha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
     // Known maintainer-signed VROOTB01 bundle SHA-256 published in legacy v0.5.0/v0.5.1 manifests,
     // cryptographically proven to carry pinned26C5035rRootContentSha256
