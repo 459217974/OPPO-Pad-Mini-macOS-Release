@@ -574,9 +574,7 @@ struct WifiCtrlState {
     uint64_t          awdlLastPsfTxMs = 0u;
     uint64_t          awdlLastTsfCalMs = 0u;
     uint64_t          awdlLastExpireMs = 0u;
-    uint32_t          awdlMgmtTxCompOk = 0u;
-    uint32_t          awdlMgmtTxCompErr = 0u;
-    uint32_t          awdlMgmtTxConsecErr = 0u;
+    opd2515_awdl::AwdlMgmtCompletions awdlMgmt = {};
     uint32_t          awdlRecoverCount = 0u;
     opd2515_awdl::AwdlRestarts awdlRestarts = {}; // worker thread
     uint32_t          awdlBadLlcLogged = 0u;
@@ -2788,12 +2786,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         if (tlvLen >= 0x0cu) opd_wifi_fault_note(WF_MGMT, descId, st);
         if (descId & 0x8000u) {
             const bool resend = gWifi.awdlAddba.report(descId, st, wifiNowMs());
-            gWifi.awdlMgmtTxConsecErr = opd2515_awdl::awdlMgmtErrors(gWifi.awdlMgmtTxConsecErr, st == 0u, resend);
-            if (st == 0u) {
-                gWifi.awdlMgmtTxCompOk++;
-            } else {
-                gWifi.awdlMgmtTxCompErr++;
-            }
+            gWifi.awdlMgmt.note(st, resend);
         } else if (tlvLen >= 0x0cu) {
             wifiLinkTxDone(descId, st);
         }
@@ -2830,14 +2823,9 @@ void wmiProcessOneEvent(bool verboseEvents) {
             opd_wifi_fault_note(WF_MGMT, descId, st);
             if (descId & 0x8000u) {
                 const bool resend = gWifi.awdlAddba.report(descId, st, wifiNowMs());
-                gWifi.awdlMgmtTxConsecErr = opd2515_awdl::awdlMgmtErrors(gWifi.awdlMgmtTxConsecErr, st == 0u, resend);
-                if (st == 0u) {
-                    gWifi.awdlMgmtTxCompOk++;
-                } else {
-                    gWifi.awdlMgmtTxCompErr++;
-                    if (gWifi.awdlMgmtTxCompErr <= 16u) {
-                        sm8845_usbcon_printf("[wifi] WMI MGMT_TX_BUNDLE_COMP desc=0x%x status=%u\r\n", descId, st);
-                    }
+                gWifi.awdlMgmt.note(st, resend);
+                if (st != 0u && gWifi.awdlMgmt.errors <= 16u) {
+                    sm8845_usbcon_printf("[wifi] WMI MGMT_TX_BUNDLE_COMP desc=0x%x status=%u\r\n", descId, st);
                 }
             } else {
                 wifiLinkTxDone(descId, st);
@@ -4896,7 +4884,7 @@ void wifiAwdlUniState() {
     q.ringOn = gWifi.awdlDataTxMode == kAwdlTxModeRing;
     q.away.bind(cross ? gWifi.connFreqMhz : 0u, gWifi.awdlFreqMhz, bssid,
                 gWifi.awdlStartCount, gWifi.awdlRecoverCount, gWifi.awdl.tsfJumps);
-    q.setSick(gWifi.awdlMgmtTxConsecErr >= 3u, wifiNowMs());
+    q.setSick(gWifi.awdlMgmt.refused >= 3u, wifiNowMs());
     uint32_t stops = 0u;
     for (uint32_t n : q.ringStats.stops) stops += n;
     IOLockUnlock(gWifi.lock);
@@ -5426,7 +5414,7 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
     gWifi.awdlLastMifTxMs = nowMs;
     gWifi.awdlLastTsfCalMs = nowMs;
     gWifi.awdlLastExpireMs = nowMs;
-    gWifi.awdlMgmtTxConsecErr = 0u;
+    gWifi.awdlMgmt.refused = 0u;
     gWifi.awdlStartCount++;
     gWifi.awdlEnabled = true;
     gWifi.awdlRestarts.failed = false;
@@ -5503,7 +5491,7 @@ bool wifiAwdlRestartVdev() {
         }
     }
     wifiAwdlHoldRing(false);
-    gWifi.awdlMgmtTxConsecErr = 0u;
+    gWifi.awdlMgmt.refused = 0u;
     gWifi.awdlRecoverCount++;
     wifiAwdlRequestTsf(1u); // the restart can move the TSF, and every phase is kept in it
     return true;
@@ -5516,7 +5504,7 @@ bool wifiAwdlRecoverVdev() {
         gWifi.awdlDefer.clear();
         IOLockUnlock(gWifi.lock);
     }
-    gWifi.awdlRestarts.done(ok, gWifi.awdlMgmtTxCompOk, wifiNowMs());
+    gWifi.awdlRestarts.done(ok, gWifi.awdlMgmt.ok, wifiNowMs());
     return ok;
 }
 
@@ -5524,7 +5512,7 @@ bool wifiAwdlRecoverVdev() {
 __attribute__((noinline))
 void wifiAwdlRetryRestart() {
     const bool ok = wifiAwdlDoStart(gWifi.awdlFreqMhz);
-    gWifi.awdlRestarts.done(ok, gWifi.awdlMgmtTxCompOk, wifiNowMs());
+    gWifi.awdlRestarts.done(ok, gWifi.awdlMgmt.ok, wifiNowMs());
     // A vdev whose deletion for a new address was not confirmed is not deleted a second time.
     if (!ok && gWifi.awdlVdevCreated && memcmp(gWifi.awdlVdevMac, gWifi.awdlMac, 6u) != 0) gWifi.awdlRestarts.failed = false;
     if (gWifi.awdlRestarts.failures <= 32u) {
@@ -5580,7 +5568,7 @@ void wifiAwdlDoStop() {
     (void)wifiAwdlDeleteVdev();
     sm8845_usbcon_printf("[awdl] STOPPED (rxPsf=%u rxMif=%u txPsf=%u compOk=%u compErr=%u)\r\n",
                          gWifi.awdl.rxPsfTotal, gWifi.awdl.rxMifTotal, gWifi.awdl.txPsfTotal,
-                         gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr);
+                         gWifi.awdlMgmt.ok, gWifi.awdlMgmt.errors);
 }
 
 __attribute__((noinline))
@@ -5745,6 +5733,12 @@ void wifiAwdlParkTick(uint64_t nowMs) {
     if (dwellMs != 0u) wifiAwdlParkVisit(dwellMs, nowMs);
 }
 
+static void wifiAwdlDumpMgmt() {
+    sm8845_usbcon_printf("[awdl] mgmt: discard=%u inspect=%u noAck=%u other=%u refused=%u\r\n",
+                         gWifi.awdlMgmt.discard, gWifi.awdlMgmt.inspect, gWifi.awdlMgmt.noAck, gWifi.awdlMgmt.other,
+                         gWifi.awdlMgmt.refused);
+}
+
 // Worker thread: parks vdev 1 or brings it back as AwdlPark decides. A visit in flight ends first.
 __attribute__((noinline))
 void wifiAwdlParkStep(uint64_t nowMs) {
@@ -5761,7 +5755,7 @@ void wifiAwdlParkStep(uint64_t nowMs) {
     in.staCh = gWifi.staState == OPD_STA_UP ? opd2515_awdl::freqMhzToChan(gWifi.connFreqMhz) : 0u;
     in.staKey = (static_cast<uint64_t>(gWifi.activeConnGen) << 32) | gWifi.connFreqMhz;
     in.traffic = __atomic_load_n(&gWifi.awdlTrafficActive, __ATOMIC_ACQUIRE) != 0u;
-    in.refused = pk.parked && gWifi.awdlMgmtTxConsecErr >= opd2515_awdl::AwdlRestarts::kErrors;
+    in.refused = pk.parked && gWifi.awdlMgmt.refused >= opd2515_awdl::AwdlRestarts::kErrors;
     in.lastDataMs = gWifi.awdlLastDataMs;
     in.nowMs = nowMs;
     {
@@ -5773,10 +5767,11 @@ void wifiAwdlParkStep(uint64_t nowMs) {
     const bool follow = want && pk.parked && gWifi.awdlVdevMhz != gWifi.connFreqMhz; // the station changed its channel
     if ((want == pk.parked && !follow) || __atomic_load_n(&gWifi.awdlVisitSid, __ATOMIC_ACQUIRE) != 0u) return;
     const uint32_t to = want ? gWifi.connFreqMhz : gWifi.awdlFreqMhz;
+    if (in.refused) wifiAwdlDumpMgmt();
     const bool ok = wifiAwdlMoveVdev(to);
     pk.moved(want, ok, wifiNowMs());
     // Refused frames of one channel say nothing about the other; without this the restart watchdog would act on the old count.
-    gWifi.awdlMgmtTxConsecErr = 0u;
+    gWifi.awdlMgmt.refused = 0u;
     if (ok && want) gWifi.awdlParkQuotaMark = gWifi.awdlQuotaEvts;
     if (gWifi.lock) {
         IOLockLock(gWifi.lock);
@@ -6046,7 +6041,7 @@ void wifiAwdlDumpStatus() {
         "[awdl] stats: rx_psf=%u rx_mif=%u tx_psf=%u tx_mif=%u tx_data=%u rx_data=%u comp=%u/%u rec=%u txmode=%u tclComp=%u/%u offComp=%u/%u/%u defer=%u/%u/%u/%u scanSkip=%u amsdu=%u pad=%u osnap=%u fcs=%u rxOtherAct=%u drop(self=%u trunc=%u evict=%u raw=%u/%u/%u/%u)\r\n",
         a.rxPsfTotal, a.rxMifTotal, a.txPsfTotal, a.txMifTotal,
         a.txDataTotal, a.rxDataTotal,
-        gWifi.awdlMgmtTxCompOk, gWifi.awdlMgmtTxCompErr, gWifi.awdlRecoverCount,
+        gWifi.awdlMgmt.ok, gWifi.awdlMgmt.errors, gWifi.awdlRecoverCount,
         gWifi.awdlDataTxMode, gWifi.awdlTclCompOk, gWifi.awdlTclCompErr,
         gWifi.awdlOffCompOk, gWifi.awdlOffCompErr, gWifi.awdlOffTxDropFull,
         gWifi.awdlDeferEnq, gWifi.awdlDeferFlush, gWifi.awdlDeferTimeout, gWifi.awdlDeferDropFull,
@@ -6055,6 +6050,7 @@ void wifiAwdlDumpStatus() {
         gWifi.awdlActionRxOther,
         a.drops.afSelfLoop, a.drops.afTruncTlv, a.drops.peerTableEvict,
         a.drops.dataRxNotData, a.drops.dataRxBadDs, a.drops.dataRxBadLlc, a.drops.dataRxBadMagic);
+    wifiAwdlDumpMgmt();
     sm8845_usbcon_printf("[awdl] switches: nocabq=%u(sent %u) idlemif=%u | stopTimeout=%u offLastErr=%u txWhileDown=%u\r\n",
                          gWifi.awdlNoCabq.value(), gWifi.awdlNoCabq.told, gWifi.awdlIdleMif ? 1u : 0u, gWifi.awdlVdevStopTimeouts, gWifi.awdlOffLastErr,
                          __atomic_load_n(&gWifi.awdlTxWhileDown, __ATOMIC_RELAXED));
@@ -6361,9 +6357,9 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
     const uint64_t tclArrivedMs = __atomic_load_n(&gWifi.awdlTclArrivedMs, __ATOMIC_RELAXED);
     const uint64_t arrivedMs = gWifi.awdlUni.arrivedMs > tclArrivedMs ? gWifi.awdlUni.arrivedMs : tclArrivedMs;
     // While parked the refused frames are those of the visits; wifiAwdlParkStep() brings vdev 1 back for them instead.
-    if (!gWifi.awdlPark.parked && gWifi.awdlRestarts.due(gWifi.awdlMgmtTxConsecErr, gWifi.awdlMgmtTxCompOk, gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs, arrivedMs,
+    if (!gWifi.awdlPark.parked && gWifi.awdlRestarts.due(gWifi.awdlMgmt.refused, gWifi.awdlMgmt.ok, gWifi.awdlDataTxMode == kAwdlTxModeRing, nowMs, arrivedMs,
                               gWifi.awdlUni.tune.busyMs)) {
-        uint32_t prevErrs = gWifi.awdlMgmtTxConsecErr;
+        uint32_t prevErrs = gWifi.awdlMgmt.refused;
         bool ok = wifiAwdlRecoverVdev();
         sm8845_usbcon_printf("[awdl] auto-recover vdev1 #%u after %u consec mgmtTx errs -> ok=%u\r\n",
                              gWifi.awdlRecoverCount, prevErrs, ok ? 1u : 0u);

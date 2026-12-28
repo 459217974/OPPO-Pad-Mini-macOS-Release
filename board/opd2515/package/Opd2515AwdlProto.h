@@ -1724,11 +1724,32 @@ struct AwdlRestarts {
     bool retry(uint64_t nowMs) const { return failed && nowMs >= retryAtMs; }
 };
 
-// Refused management frames in a row after one more report. A failed `resend` of an ADDBA response is left out: with it one
-// response could restart the interface.
-inline uint32_t awdlMgmtErrors(uint32_t errors, bool ok, bool resend) {
-    return ok ? 0u : resend ? errors : errors + 1u;
-}
+// Both WMI management completion events carry WMI_MGMT_TX_COMP_STATUS_TYPE.
+// COMPLETE_NO_ACK counts as a failed delivery, but the firmware did send the frame.
+// Only the first report for one ADDBA response can add to the refusal streak.
+struct AwdlMgmtCompletions {
+    enum : uint32_t { kOk = 0u, kDiscard = 1u, kInspect = 2u, kNoAck = 3u };
+    uint32_t ok = 0u, errors = 0u, refused = 0u;
+    uint32_t discard = 0u, inspect = 0u, noAck = 0u, other = 0u;
+
+    void note(uint32_t status, bool resend) {
+        if (status == kOk) {
+            ok++;
+            refused = 0u;
+            return;
+        }
+        errors++;
+        if (status == kNoAck) {
+            noAck++;
+            refused = 0u;
+            return;
+        }
+        if (status == kDiscard) discard++;
+        else if (status == kInspect) inspect++;
+        else other++;
+        if (!resend) refused++;
+    }
+};
 
 // A firmware parameter of the AWDL interface that the serial console turns on and off. The command has no answer, so `told` is
 // only what was sent.
