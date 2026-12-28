@@ -136,7 +136,8 @@ enum class Act { Run, Hang, Busy, Ocs, Medium };
 
 struct Sim {
     std::mutex m;
-    std::condition_variable cv, irqCv;
+    std::condition_variable cv, irqCv, spinCv;
+    bool holdSpinRead = false, spinHeld = false;
     // controller
     std::map<uint32_t, uint32_t> reg;
     uint32_t is = 0, ie = 0, dbr = 0, hcs = 0x0f, hce = 1, rsr = 1, ahit = 0;
@@ -376,6 +377,8 @@ void setHce(uint32_t v) {
         g.queue.clear();
         g.heldNops.clear();
         g.dbr = g.rsr = g.ie = g.is = g.ahit = 0;
+        g.holdSpinRead = false;
+        g.spinCv.notify_all();
         g.hcs = 0;
         g.reg[0xd8] = g.reg[0x284c] = 0;
         g.attr[0x1568] = g.attr[0x1583] = 1;
@@ -1090,21 +1093,6 @@ void spinEndsAndSleeps() {
     assert(spins().hits == 0 && stats().failures == 0);
 }
 
-void spinEndsWithAReset() {
-    start({{"ufs-reset", 1}});
-    assert(put(0, 1, true) && sm8845_ufs_spin_set(200) == 0);
-    hang(0x88, kData);
-    std::thread t = frozenRead(0, 1); // it spins until the reset takes its command, and is then sent again
-    while (inFlight() == 0) usleep(100);
-    usleep(1000);
-    g.hceSticks = 1; // the doorbell stays set for a while after the reset began
-    assert(sm8845_ufs_inject_reset(false) == 0);
-    t.join();
-    unhang();
-    assert(spins().tried == 2 && spins().hits == 1); // the first one ended without an answer
-    assert(stats().resets == 1 && stats().failures == 0 && stats().cache_lost == 0 && put(0, 2, true) && onFlash(0) == 2);
-}
-
 bool waitFor(const std::function<bool()> &f) {
     for (int i = 0; i < 20000; ++i) {
         if (f()) return true;
@@ -1112,6 +1100,30 @@ bool waitFor(const std::function<bool()> &f) {
     }
     return f();
 }
+
+void spinReset(bool overlap) {
+    start({{"ufs-reset", 1}});
+    assert(put(0, 1, true) && sm8845_ufs_spin_set(200) == 0);
+    hang(0x88, kData);
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        g.holdSpinRead = overlap;
+        g.hceSticks = 1;
+    }
+    std::thread t = frozenRead(0, 1); // it spins until the reset takes its command, and is then sent again
+    assert(waitFor([=] {
+        std::lock_guard<std::mutex> l(g.m);
+        return !g.hung.empty() && (!overlap || g.spinHeld);
+    }));
+    assert(sm8845_ufs_inject_reset(false) == 0);
+    t.join();
+    unhang();
+    assert(spins().tried == 2 && spins().hits == 1); // the first one ended without an answer
+    assert(stats().resets == 1 && stats().failures == 0 && stats().cache_lost == 0 && put(0, 2, true) && onFlash(0) == 2);
+}
+
+void spinEndsWithAReset() { spinReset(false); }
+void spinReadsAcrossReset() { spinReset(true); }
 
 // The write booster is on once the disk is ready, comes back after a controller reset that reset the device, and can be switched.
 void writeBooster() {
@@ -1185,6 +1197,7 @@ const Scenario kScenarios[] = {
     {"spin sees the answer", spinSeesTheAnswer},
     {"spin ends and sleeps", spinEndsAndSleeps},
     {"spin ends with a reset", spinEndsWithAReset},
+    {"spin reads across reset", spinReadsAcrossReset},
     {"write booster", writeBooster},
     {"write booster left alone", writeBoosterLeftAlone},
 };
@@ -1267,7 +1280,7 @@ int ml_set_interrupts_enabled(int) { return 1; }
 
 uint32_t sim_rd32(sim_vm_offset_t a) {
     if (a < kHc || a >= kHc + 0x3000u) return __atomic_load_n(reinterpret_cast<uint32_t *>(a), __ATOMIC_SEQ_CST);
-    std::lock_guard<std::mutex> l(g.m);
+    std::unique_lock<std::mutex> l(g.m);
     switch (const uint32_t off = uint32_t(a - kHc)) {
     case 0x00: return (1u << 23) | 31u;
     case 0x08: return 0x400u;
@@ -1276,7 +1289,13 @@ uint32_t sim_rd32(sim_vm_offset_t a) {
     case 0x24: return g.ie;
     case 0x30: return g.hcs;
     case 0x34: return g.hce;
-    case 0x58: return g.dbr;
+    case 0x58:
+        // A reset can clear the doorbell after the spinner tests the reset flag but before its register read completes.
+        if (g.holdSpinRead && tFrozen && !tSpin) {
+            g.spinHeld = true;
+            g.spinCv.wait(l, [] { return !g.holdSpinRead; });
+        }
+        return g.dbr;
     case 0x60: return g.rsr;
     default: return g.reg[off];
     }
