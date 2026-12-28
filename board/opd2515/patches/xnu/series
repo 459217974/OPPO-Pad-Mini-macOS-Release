@@ -74,3 +74,4 @@
 0083-opd2515-vm-user-space-one-page-size.patch
 0084-opd2515-landscape-boot-meter.patch
 0085-opd2515-clear-handoff-mark.patch
+0086-opd2515-x86-only-lzss-boot-icon.patch

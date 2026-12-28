@@ -1,0 +1,23 @@
+console: build the LZSS boot icon decoder only for its x86 caller
+
+The ARM platform expert displays the indexed no-root icon with vc_display_icon.
+The LZSS decoder uses a 4 KiB stack ring for the x86 boot image format.
+
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2243,6 +2243,7 @@
+ #endif
+ }
+ 
++#if defined(__i386__) || defined(__x86_64__)
+ /*
+  * Routines to render the lzss image format
+  */
+@@ -2395,6 +2396,7 @@
+ 	}
+ 	return 0;
+ }
++#endif /* x86 PE_display_icon */
+ 
+ void
+ noroot_icon_test(void)
