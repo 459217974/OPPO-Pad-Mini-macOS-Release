@@ -79,12 +79,12 @@ For every build:
  .../UniXNUPkg/Library/UniXNULib/PickerDraw.h  |  263 ++
  .../UniXNUPkg/Library/UniXNULib/PickerFont.h  | 1753 +++++++++++++
  .../UniXNUPkg/Library/UniXNULib/PickerModel.h |  793 ++++++
- .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  913 +++++++
+ .../UniXNUPkg/Library/UniXNULib/UiPicker.c    |  965 ++++++++
  .../UniXNUPkg/Library/UniXNULib/UniXNULib.inf |    6 +
  package/UniXNUPkg/UniXNUPkg.dec               |    5 +
  package/UniXNUPkg/UniXNUPkg.dsc               |    4 +
  package/build.sh                              |    2 +-
- 16 files changed, 6481 insertions(+), 15 deletions(-)
+ 16 files changed, 6533 insertions(+), 15 deletions(-)
  create mode 100644 package/UniXNUPkg/Application/UniXNU/UniXNUPicker.inf
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.c
  create mode 100644 package/UniXNUPkg/Library/UniXNULib/PickerDraw.h
@@ -5868,10 +5868,10 @@ index 0000000..0688839
 +#endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UiPicker.c b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
 new file mode 100644
-index 0000000..30ee46e
+index 0000000..d32b4ae
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/UiPicker.c
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,965 @@
 +/** @file
 +  Boot picker: the entries of the configuration shown as startup disks, in
 +  the manner of the startup options screen of an Apple silicon Mac. Built into UniXNUPicker.efi
@@ -6727,6 +6727,57 @@ index 0000000..30ee46e
 +  }
 +}
 +
++//
++// The optional disk mask is also the quiet boot silhouette. Rotate just
++// the mask and release both allocations before starting the loader.
++//
++STATIC
++VOID
++PickerBootMark (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop
++  )
++{
++  CONST pk_mark                  *Mark;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL   *Pixels;
++  UINT32                         W;
++  UINT32                         H;
++  UINT32                         Sw;
++  UINT32                         Sh;
++  INT32                          X;
++  INT32                          Y;
++  INT32                          Px;
++  INT32                          Py;
++  UINT8                          Alpha;
++
++  Mark = PickerLoadMark ();
++  if (Mark == NULL) {
++    return;
++  }
++
++  Sw = Gop->Mode->Info->HorizontalResolution;
++  Sh = Gop->Mode->Info->VerticalResolution;
++  W  = ((mRotate == 90) || (mRotate == 270)) ? Mark->h : Mark->w;
++  H  = ((mRotate == 90) || (mRotate == 270)) ? Mark->w : Mark->h;
++  if ((W <= Sw) && (H <= Sh)) {
++    Pixels = AllocatePool (W * H * sizeof (*Pixels));
++    if (Pixels != NULL) {
++      for (Y = 0; Y < Mark->h; ++Y) {
++        for (X = 0; X < Mark->w; ++X) {
++          pkm_rotate_point (mRotate, Mark->w, Mark->h, X, Y, &Px, &Py);
++          Alpha = Mark->alpha[Y * Mark->w + X];
++          SetMem (&Pixels[Py * W + Px], sizeof (*Pixels), Alpha);
++          Pixels[Py * W + Px].Reserved = 0;
++        }
++      }
++
++      Gop->Blt (Gop, Pixels, EfiBltBufferToVideo, 0, 0, (Sw - W) / 2, (Sh - H) / 2, W, H, 0);
++      FreePool (Pixels);
++    }
++  }
++
++  PickerFreeBuffers ();
++}
++
 +VOID
 +UniXNUPickerBootScreen (
 +  IN CONST UNIXNU_ENTRY  *Entry
@@ -6767,6 +6818,7 @@ index 0000000..30ee46e
 +  gST->StdErr  = &mSilentOut;
 +  PickerTableChanged ();
 +  mSilenced = TRUE;
++  PickerBootMark (Gop);
 +  UniXNULog ("picker: text console silenced while '%a' starts; its output goes to the serial port", (Entry->Id != NULL) ? Entry->Id : "?");
 +}
 +
