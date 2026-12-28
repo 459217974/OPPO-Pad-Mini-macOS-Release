@@ -84,6 +84,7 @@ DEEP_SLEEP_HOST_TEST_CPP = ROOT / "tests/deep_sleep_host_test.cpp"
 DISP_COLD_HOST_TEST_CPP = ROOT / "tests/disp_cold_host_test.cpp"
 PANEL_MASK_HOST_TEST_CPP = ROOT / "tests/panel_mask_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
+BOOT_GUARD_DRIVER_TEST_CPP = ROOT / "tests/boot_guard_driver_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
@@ -762,6 +763,7 @@ def gate_c_host_unit_test(
         ("disp_cold_host_test", DISP_COLD_HOST_TEST_CPP),
         ("panel_mask_host_test", PANEL_MASK_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
+        ("boot_guard_driver_host_test", BOOT_GUARD_DRIVER_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
@@ -1098,6 +1100,8 @@ def gate_c_host_unit_test(
     if run_portable:
         for label, src_path in cpp_suites:
             shims = ("-I", str(ROOT / "tests/host_shims_aks")) if src_path == KEYSTORE_LOCK_HOST_TEST_CPP else ()
+            if src_path == BOOT_GUARD_DRIVER_TEST_CPP:
+                shims = ("-pthread",)
             jobs.append(lambda l=label, p=src_path, f=shims: _run_cpp(l, p, f))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
