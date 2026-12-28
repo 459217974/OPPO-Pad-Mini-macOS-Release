@@ -2,11 +2,11 @@
 # Prebuilt kernel / boot.img / trustcache / Data seed binaries are NOT distributed here.
 # Build your own local boot.img from source via docs/BUILD_FROM_SOURCE.md.
 f3833b61abbea16198e30dba3cb4fb495e2e701f75e31672a50335c336d84e07  LICENSE
-d72efd057fd663f4efbb345287adaa0bd1a50265870306f92c16992c38688fe9  THIRD_PARTY_NOTICES.md
+97416079197b0719cae3944c213134b87752b929ee067616ec86a5f1af71304c  THIRD_PARTY_NOTICES.md
 fe1739d766c8f3245249f6aeefb8dc3081e371451df83b746a69e962a02dfb00  efi/LICENSE
 45c277c7aaefe253273a6cb5253708f0c23d339f5904f0482bed9e177afeec8e  efi/UniXNU.efi
 5f0c2ef968cb5da36d1df37b2b3af312f4a5ff843f5b640d9d94029354a56d61  efi/DarwinBoot.efi
-e7a577a6e5184f89d3ba690124fe588a8be68794638790be74b8583d72abfdc6  efi/unixnu.toml.template
+f00fad9b7071dc47111ce90a72b41ce5e0eef6f25a2088fa7345d12069b4e37a  efi/unixnu.toml.template
 a0f163ba4bed595a88c85174eaaac54ddecb9727d0c587a62e26bac73ed0ad74  companion/OPDTouchControl.app.tar.zst
 3b7a9bd8f0a05cc3af1a2cafbd9c48ae749f0b7c5fca87585208d03f1080892d  companion/OPDCamera-kit.tar.zst
 107cda19e9ac437c36821f6fa423626d7ac590c4ab4fc26999c7a1ff0f86517c  companion/OPDUnlock-kit.tar.zst

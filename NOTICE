@@ -20,6 +20,8 @@ and [`LICENSES/`](LICENSES/).
 | `board/opd2515/package/qcom_iris/` (25 remaining files under `include/`, `src/`, `shim/`, `deps/linux/`, `kernel/IrisMedia.{cpp,h}`) | `GPL-2.0-only` | Derived from `UniXNU/QcomIris` and Linux `drivers/media/platform/qcom/iris`. Full text in [`LICENSES/GPL-2.0-only.txt`](LICENSES/GPL-2.0-only.txt) and `board/opd2515/package/qcom_iris/LICENSE`. **Source-only — see GPL-2.0-only policy below.** |
 | `board/opd2515/package/Opd2515AgxAccelerator.cpp`, `Opd2515AudioDevice.cpp`, `Opd2515AudioVolume.h`, `OriginalUsbXhciABI.h` | `BSD-2-Clause-Patent` | Portions adapted from `UniXNU`, `UniXNU-sheng`, and `UniXNU-iceland`. |
 | `board/opd2515/package/Opd2515KeyStoreState.h` | `BSD-2-Clause-Patent` | Adapted from `UniXNU/AppleKeyStoreState` (`Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.`). |
+| `board/opd2515/unixnu-patches/0002-boot-picker.patch` (`PickerFont.h` in it) | `OFL-1.1` | Glyph bitmaps of the boot picker rendered from Noto Sans CJK SC (`Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.`). Full text in [`LICENSES/OFL-1.1.txt`](LICENSES/OFL-1.1.txt). The rest of the patch is `BSD-2-Clause-Patent`. |
+| `board/opd2515/unixnu-patches/0002-boot-picker.patch` (Android robot drawn by `PickerDraw.c` in it) | `CC-BY-3.0` (artwork) | The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License (`https://creativecommons.org/licenses/by/3.0/`). The code that draws it is `BSD-2-Clause-Patent`. The Android wordmark is not used. |
 | `board/opd2515/patches/xnu/` | `APSL-2.0` | Patches to Apple Open Source `xnu` (full text in [`LICENSES/APSL-2.0.txt`](LICENSES/APSL-2.0.txt)). |
 | `board/opd2515/scripts/*-26C5035r.json`, `board/opd2515/configs/*.pins` | Metadata only | Public ABI offset tables and SHA-256 firmware verification pins (contain no executable code or firmware blobs). |
 | `releases/efi/{UniXNU.efi,DarwinBoot.efi}` | `BSD-2-Clause-Patent` / `BSD-2-Clause` | Open-source UEFI binaries compiled from `UniXNU`, `DarwinBoot`, `UniXNURamDiskDxe`, and `TianoCore EDK2`. Accompanied by `releases/efi/LICENSE`, `releases/LICENSE`, and `releases/THIRD_PARTY_NOTICES.md`. |
@@ -44,6 +46,8 @@ Full verbatim notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_
 
 - This is an independent community hardware bring-up and research project. It is **not** affiliated with, endorsed by, or sponsored by Apple Inc., OPPO Mobile Telecommunications Corp., Qualcomm Technologies, Inc., or the upstream UniXNU project (any binaries or releases published here are solely the responsibility of this repository's maintainers).
 - macOS, iPadOS, AirDrop, Retina, and Liquid Glass are trademarks of Apple Inc.
+- Android is a trademark of Google LLC.
+- The boot picker contains no Apple logo. A user may place a face mark file made from their own artwork on their own device (`tools/boot-picker/README.md`, "Disk face marks"); such files are not part of this repository or its releases.
 - OPPO and OPPO Pad are trademarks of Guangdong OPPO Mobile Telecommunications Corp.
 - Snapdragon and Adreno are trademarks of Qualcomm Technologies, Inc.
 - All software, tools, and instructions are provided "AS IS" without warranty of any kind.

@@ -1735,6 +1735,15 @@ def gate_c_host_unit_test(
             "scripts/keep_unixnu_android.py",
             "board/opd2515/configs/unixnu.toml.template",
         ]),
+        ("test_unixnu_boot_picker", "tests/test_unixnu_boot_picker.py", [
+            "tests/unixnu_boot_picker_host_test.c",
+            "board/opd2515/unixnu-patches/0001-boot-one-shot-restart-to-android.patch",
+            "board/opd2515/unixnu-patches/0002-boot-picker.patch",
+            "tools/boot-picker/render_preview.c",
+            "tools/boot-picker/gen_picker_font.py",
+            "board/opd2515/configs/unixnu.toml.template",
+            "releases/efi/unixnu.toml.template",
+        ]),
         ("test_adrenometal_patches", "tests/test_adrenometal_patches.py", [
             "scripts/adrenometal_patches.py",
             "scripts/setup_build.sh",

@@ -131,9 +131,32 @@ def default_entry(toml_text: str) -> str | None:
     return None
 
 
+def start_entry(toml_text: str) -> str | None:
+    """The entry that boots when nobody chooses one: `[boot] default`, or, when that is the startup-disk picker
+    (`Picker/UniXNUPicker.efi`), the picker's `default=` argument, else the first xnu entry that is not the fallback
+    (as UniXNU's PickerOptions() and OPDParsedUnixnuToml.startEntry). None for an efi or action default."""
+    import tomllib
+    config = tomllib.loads(toml_text)
+    boot = config.get("boot", {})
+    entries = [e for e in config.get("entry", []) if isinstance(e, dict)]
+    by_id = {e.get("id"): e for e in entries}
+    start = boot.get("default")
+    entry = by_id.get(start)
+    if entry is not None and entry.get("type") == "efi" and \
+            re.split(r"[/\\]", str(entry.get("path", "")))[-1].lower() == "unixnupicker.efi":
+        start = next((t[len("default="):] for t in str(entry.get("args", "")).split() if t.startswith("default=")), None)
+        if start is None:
+            start = next((e.get("id") for e in entries if e.get("type") == "xnu" and e.get("id") != boot.get("fallback")),
+                         boot.get("fallback"))
+        entry = by_id.get(start)
+    if entry is not None and entry.get("type", "xnu") != "xnu":
+        return None
+    return start
+
+
 def slot_args(existing_text: str, entry_id: str, release: str) -> str:
     """The arguments for `entry_id`: the release's, with what the user added to the entry that starts now."""
-    start = default_entry(existing_text)
+    start = start_entry(existing_text)
     current = (entry_args(existing_text, start) if start else None)
     if current is None:
         current = entry_args(existing_text, entry_id) or ""
