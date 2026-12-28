@@ -181,6 +181,18 @@ class MergeBootArgs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bytes"):
             peu.merge_boot_args("mine=" + "x" * 1000, RELEASE)
 
+    def test_boot_arg_budget_is_in_bytes_with_or_without_user_tokens(self) -> None:
+        full = "x" * 997 + "界"
+        self.assertEqual(peu.merge_boot_args("", full), full)
+        self.assertEqual(peu.merge_boot_args("x", "x" * 995 + "界"), "x" * 995 + "界 x")
+        with self.assertRaisesRegex(ValueError, "1001 bytes"):
+            peu.merge_boot_args("", full + "a")
+        with self.assertRaisesRegex(ValueError, "1001 bytes"):
+            peu.merge_boot_args("x", "x" * 996 + "界")
+        for invalid in ['flag="', "flag=\\", "flag=\0", "flag=\n", "data-reset=1"]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                peu.merge_boot_args("", invalid)
+
     def test_takes_the_entry_that_starts_now(self) -> None:
         self.assertEqual(peu.slot_args(TOML, "macos-next", RELEASE), RELEASE + " aks-lock=0")
         no_default = TOML.replace('default = "macos-stable"', "timeout = 3")

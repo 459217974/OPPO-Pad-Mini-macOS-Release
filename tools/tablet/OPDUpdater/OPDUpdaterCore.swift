@@ -1232,7 +1232,7 @@ public enum OPDUnixnuTomlError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .bootArgsTooLong(let n):
-            return "Boot arguments with the ones added by hand take \(n) bytes, DarwinBoot takes fewer than \(OPDUnixnuToml.maxBootArgsBytes + 1). Remove some of your own from unixnu.toml."
+            return "Boot arguments take \(n) bytes. This board allows at most \(OPDUnixnuToml.maxBootArgsBytes) bytes."
         case .nonPlainBootArgs: return "Expected plain, unescaped XNU boot arguments for upgrade"
         case .dataReset: return "Refusing data-reset during upgrade: it can erase SHNGDATA. Use a non-install image."
         case .missingBootSection: return "unixnu.toml missing [boot] section"
@@ -1279,8 +1279,8 @@ public enum OPDUnixnuToml {
     /// tests/test_prepare_esp_upgrade.py keeps this list equal to the one in scripts/prepare_esp_upgrade.py and apart
     /// from board.toml.
     public static let retiredBootArgKeys: Set<String> = ["armcpu-diagnostics", "ca-free-wakeup"]
-    /// DarwinBoot keeps the command line in 1024 bytes with its terminating zero (AGENTS.md: below 1020 B).
-    public static let maxBootArgsBytes = 1019
+    /// The board reserves space in DarwinBoot's command-line buffer for the loader.
+    public static let maxBootArgsBytes = 1000
 
     /// "key=value" and "-flag" tokens are told apart by what comes before "=".
     public static func bootArgKey(_ token: Substring) -> Substring {
@@ -1301,8 +1301,6 @@ public enum OPDUnixnuToml {
         if userTokens.isEmpty { return release }
         let merged = ([release] + userTokens.map(String.init)).joined(separator: " ")
         try validateUpgradeArgs(merged)
-        let bytes = merged.utf8.count
-        if bytes > maxBootArgsBytes { throw OPDUnixnuTomlError.bootArgsTooLong(bytes) }
         return merged
     }
 
@@ -1317,6 +1315,8 @@ public enum OPDUnixnuToml {
     }
 
     static func validateUpgradeArgs(_ args: String) throws {
+        let bytes = args.utf8.count
+        if bytes > maxBootArgsBytes { throw OPDUnixnuTomlError.bootArgsTooLong(bytes) }
         // UniXNU emits plain tokens but decodes TOML escapes before boot.
         let invalid = CharacterSet(charactersIn: "\"\\\0").union(.newlines)
         guard args.rangeOfCharacter(from: invalid) == nil else { throw OPDUnixnuTomlError.nonPlainBootArgs }

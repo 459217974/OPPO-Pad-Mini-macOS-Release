@@ -285,6 +285,12 @@ private func testUserBootArgsSurviveAnUpdate() {
     expect((try? OPDUnixnuToml.mergeBootArgs(current: "data-reset=1", release: release)) == release,
            "not even a hand-added reset")
     expect((try? OPDUnixnuToml.mergeBootArgs(current: "", release: "data-reset=1")) == nil, "a release that resets is refused")
+    let limit = String(repeating: "x", count: 997) + "界"
+    expect((try? OPDUnixnuToml.mergeBootArgs(current: "", release: limit)) == limit, "release at 1000 bytes")
+    expect((try? OPDUnixnuToml.mergeBootArgs(current: "", release: limit + "x")) == nil, "release at 1001 bytes")
+    let short = String(repeating: "x", count: 995) + "界"
+    expect((try? OPDUnixnuToml.mergeBootArgs(current: "y", release: short)) == short + " y", "merged at 1000 bytes")
+    expect((try? OPDUnixnuToml.mergeBootArgs(current: "yy", release: short)) == nil, "merged at 1001 bytes")
     let long = String(repeating: "x", count: 1000)
     do {
         _ = try OPDUnixnuToml.mergeBootArgs(current: "mine=\(long)", release: release)

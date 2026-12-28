@@ -67,8 +67,8 @@ PAYLOAD_FILES = (
 # (board/opd2515/package/KeyStoreProbe.cpp). Equal to OPDUnixnuToml.retiredBootArgKeys in
 # tools/tablet/OPDUpdater/OPDUpdaterCore.swift (tests/test_prepare_esp_upgrade.py checks both).
 RETIRED_BOOT_ARG_KEYS = frozenset({"armcpu-diagnostics", "ca-free-wakeup"})
-# DarwinBoot keeps the command line in 1024 bytes with its terminating zero (AGENTS.md: below 1020 B).
-MAX_BOOT_ARGS_BYTES = 1019
+# The board reserves space in DarwinBoot's command-line buffer for the loader.
+MAX_BOOT_ARGS_BYTES = 1000
 
 
 def boot_arg_key(token: str) -> str:
@@ -84,16 +84,14 @@ def merge_boot_args(current: str, release: str, managed_keys: frozenset[str] = f
     """
     ours = set(managed_keys) | RETIRED_BOOT_ARG_KEYS | {"data-reset"} | {boot_arg_key(t) for t in release.split()}
     user = [t for t in current.split() if boot_arg_key(t) not in ours]
-    if not user:
-        return release
     merged = " ".join([release, *user])
-    if any(c in merged for c in ('\\', '"', '\0')):
+    refuse_data_reset(merged)
+    if any(c in merged for c in ('\\', '"', '\0', '\r', '\n')):
         raise ValueError("Expected plain, unescaped XNU boot arguments in the existing unixnu.toml")
     size = len(merged.encode("utf-8"))
     if size > MAX_BOOT_ARGS_BYTES:
         raise ValueError(
-            f"Boot arguments with the ones added by hand take {size} bytes, DarwinBoot takes fewer than "
-            f"{MAX_BOOT_ARGS_BYTES + 1}. Remove some of your own from unixnu.toml."
+            f"Boot arguments take {size} bytes. This board allows at most {MAX_BOOT_ARGS_BYTES} bytes."
         )
     return merged
 
@@ -472,7 +470,7 @@ def ensure_boot_guard(
 
 
 # DarwinBoot refuses a command line of 1023 bytes or more (docs/LESSONS_LEARNED.md L-18).
-MAX_ARGS = 1000
+MAX_ARGS = MAX_BOOT_ARGS_BYTES
 FIRST_BOOT_ARG = "boot-guard-timeout=600"
 
 
