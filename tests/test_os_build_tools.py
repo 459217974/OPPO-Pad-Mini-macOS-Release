@@ -92,6 +92,16 @@ class PrelinkRootTests(unittest.TestCase):
         self.text, self.count = patched_file(patch, self.PROFILE)
         self.roots = tomllib.loads(self.text)["kernel"]["prelink"]["roots"]
 
+    def test_share_roots_are_present_once_per_profile(self) -> None:
+        board = tomllib.loads((ROOT / "board/opd2515/board.toml").read_text())
+        expected = {"com.apple.filesystems." + fs for fs in ("smbfs", "autofs", "webdav")}
+        release = board["os_overrides"]["macos-27.3.1-26C91"]
+        for section, roots in ((board, []), (release, self.roots)):
+            args = section["kernel"]["prelink"]["extra_args"]
+            added = [args[i + 1] for i, arg in enumerate(args) if arg == "--root"]
+            for name in expected:
+                self.assertEqual((roots + added).count(name), 1, name)
+
     def test_hunk_header_counts_every_line(self) -> None:
         self.assertEqual(self.count, self.text.count("\n"))
 

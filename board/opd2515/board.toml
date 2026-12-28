@@ -64,6 +64,25 @@ GopFramebuffer = "build-opd2515-drivers.py"
 RamBlock = "build-opd2515-drivers.py"
 QcomGeniSpi = "build-opd2515-drivers.py"
 
+# Apple's own drivers beside the ones the macOS profile lists (its "roots"; UniXNU appends extra_args to the same command).
+# A driver that is here only because another one needs its code loses its IOKit personalities, so everything that has to find its
+# hardware by itself is a root of its own.
+#
+# Network shares:
+#   smbfs                  Windows and NAS shares, Time Machine to a NAS; brings kext.triggers and kec.Compression with it
+#   autofs                 /net, /home and the automounter's maps
+#   webdav                 "Connect to Server" with http(s)://
+# Not here: nfs. It needs an XnuPrelink that knows seven pointers into the kernel's _vttoif_tab, without them the prelink step stops with "missing".
+#
+# The code stays where it lies in Apple's collection. These lie last in it, where our own kernel's code starts without them: XnuPrelink then
+# puts that code behind them, 0x16c000 higher.
+[kernel.prelink]
+extra_args = [
+  "--root", "com.apple.filesystems.smbfs",
+  "--root", "com.apple.filesystems.autofs",
+  "--root", "com.apple.filesystems.webdav",
+]
+
 [device_tree]
 source = "device:dts/opd2515.dts"
 include_dirs = ["soc:dts"]
@@ -400,6 +419,10 @@ unixnu = "../../work/UniXNU"
 "macos-27.3.1-26C91" = "opd2515_macos_defconfig"
 
 # Values that differ for macOS 27.3.1 (26C91), used with `./unixnu <command> --os macos-27.3.1-26C91` (OPD_OS_BUILD=26C91 for the scripts here).
+[os_overrides."macos-27.3.1-26C91".kernel.prelink]
+# This profile includes smbfs and autofs in its own prelink roots.
+extra_args = ["--root", "com.apple.filesystems.webdav"]
+
 [os_overrides."macos-27.3.1-26C91".payload]
 title = "OPPO Pad Mini (OPD2515) - macOS 27.3.1 XNU"
 # The entries of [payload] text_fixups in the same order, at their places in 26C91 (scripts/relocate_text_fixups.py and
