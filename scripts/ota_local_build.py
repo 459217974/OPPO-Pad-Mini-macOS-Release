@@ -194,6 +194,16 @@ def discover_dtc(workspace: Path) -> Path | None:
     return None
 
 
+def _import_builder_input(src: Path, dst: Path) -> None:
+    """Publish only a completed copy. Subsequent init runs reuse any existing file."""
+    with tempfile.TemporaryDirectory(prefix=".opd-import-", dir=dst.parent) as td:
+        staged = Path(td) / dst.name
+        shutil.copy2(src, staged)
+        # Link within the destination filesystem so publication is atomic and
+        # cannot replace a file another init created while we were copying.
+        os.link(staged, dst)
+
+
 def _sized_data_seed(directory: Path) -> Path | None:
     """Use the final seed produced by prepare_runtime_inputs, never guess between sizes."""
     names = ("data-306g.dbr", "data-128g.dbr", "data-96g.dbr")
@@ -1227,7 +1237,7 @@ def init_builder(
         for src_root in fw_sources:
             for cand in (src_root / fname, src_root / "gpu-firmware" / fname, src_root / "wifi-bdf" / fname):
                 if cand.is_file():
-                    shutil.copy2(cand, dst)
+                    _import_builder_input(cand, dst)
                     imported.append(fname)
                     break
             if dst.is_file():
@@ -1269,7 +1279,7 @@ def init_builder(
             for rel_c in rel_cands:
                 cand = src_base / rel_c
                 if cand.is_file():
-                    shutil.copy2(cand, dst_p)
+                    _import_builder_input(cand, dst_p)
                     imported_runtime.append(dst_name)
                     break
             if dst_p.is_file():

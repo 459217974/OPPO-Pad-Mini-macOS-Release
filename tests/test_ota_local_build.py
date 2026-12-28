@@ -920,6 +920,76 @@ class InstalledCameraRecordTests(unittest.TestCase):
         self.assertIn("none in any user's Library/OPDCamera", status["stderr"])
 
 
+class BuilderImportTests(unittest.TestCase):
+    def init(self, ws: Path, source: Path, kind: str) -> dict:
+        with patch.object(olb, "ensure_workspace_root_policies", return_value=None), \
+             patch.object(olb, "discover_llvm_bin", return_value=None), \
+             patch.dict(os.environ, OPD_OTA_BUILDER_MOCK_CMD=""):
+            return olb.init_builder(workspace=ws, repo_dir=None, fw_dir=source / "fw",
+                                    esp_dir=source if kind == "esp" else None,
+                                    runtime_dir=source if kind == "runtime" else None,
+                                    ipsw_url="", kc_pin="", skip_clone=True, skip_kernelcache=True)
+
+    def fixtures(self, root: Path) -> tuple[Path, Path]:
+        ws, source = root / "builder", root / "source"
+        # Supply every input locally so init never needs the host firmware directory.
+        (source / "fw").mkdir(parents=True)
+        for name in ("gen80900_gmu.bin", "gen80900_sqe.fw", "gen80900_zap.mbn", "bdwlan.elf", "regdb.bin"):
+            (source / "fw" / name).write_bytes(b"fixture")
+        return ws, source
+
+    def test_interrupted_copy_is_retried_without_reusing_partial_input(self) -> None:
+        runtime = Path("work/UniXNU") / olb.RUNTIME_REL
+        for kind, src_rel, dst_rel in (
+            ("firmware", "fw/gen80900_gmu.bin", Path("inputs/gpu-firmware/gen80900_gmu.bin")),
+            ("runtime", "data-128g.dbr", runtime / "data-128g.dbr"),
+            ("esp", "EFI/UniXNU/Payloads/scratch-data.img", runtime / "data-306g.dbr"),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                ws, source = self.fixtures(Path(td))
+                src, dst = source / src_rel, ws / dst_rel
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(b"complete fixture")
+                copy = olb.shutil.copy2
+
+                def interrupt(path, target):
+                    if path != src:
+                        return copy(path, target)
+                    Path(target).write_bytes(b"partial")
+                    raise OSError("interrupted copy")
+
+                with patch.object(olb.shutil, "copy2", side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, "interrupted copy"):
+                        self.init(ws, source, kind)
+                self.assertEqual(list(dst.parent.iterdir()), [])
+                key = "imported_firmware" if kind == "firmware" else "imported_runtime"
+                self.assertIn(dst.name, self.init(ws, source, kind)[key])
+                self.assertEqual(dst.read_bytes(), b"complete fixture")
+                src.write_bytes(b"different")
+                self.assertNotIn(dst.name, self.init(ws, source, kind)[key])
+                self.assertEqual(dst.read_bytes(), b"complete fixture")
+
+    def test_publication_does_not_replace_a_concurrent_import(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws, source = self.fixtures(Path(td))
+            src = source / "data-96g.dbr"
+            dst = ws / "work/UniXNU" / olb.RUNTIME_REL / src.name
+            src.write_bytes(b"this import")
+            copy = olb.shutil.copy2
+
+            def competing_copy(path, target):
+                result = copy(path, target)
+                if path == src:
+                    dst.write_bytes(b"other import")
+                return result
+
+            with patch.object(olb.shutil, "copy2", side_effect=competing_copy):
+                with self.assertRaises(FileExistsError):
+                    self.init(ws, source, "runtime")
+            self.assertEqual(list(dst.parent.iterdir()), [dst])
+            self.assertEqual(dst.read_bytes(), b"other import")
+
+
 class RuntimeDataSeedTests(unittest.TestCase):
     def init(self, ws: Path, source: Path | None) -> dict:
         # Keep init from copying any firmware from the host's default directory.
