@@ -1404,7 +1404,9 @@ struct GroupKeyRetry {
 // frames decrypted under it over at least kGroupCleanMs with none missed between them. A key goes stale after it served the AP's
 // group frames until the AP changed it, usually an hour or more. An AP with a group key for each VLAN sends us frames of the
 // other VLANs, which we can never decrypt, from the start of the association: these keep the key from arming. Once
-// kGroupMissFrames of those were followed by a decrypted one, the rule is off for the rest of the association. One end by the
+// kGroupMissFrames of those were followed by a decrypted one, the rule is off for the rest of the association. Frames missed
+// under a key before its first decrypted frame, in the look of that frame too, count for neither: at a key change the AP's
+// frames under the previous key can keep coming, kGroupMissFrames of them or more. One end by the
 // rule holds the next one off for kGroupLostHoldMs, so that such a network is not left again and again. A key that goes stale
 // before it is armed is not found. The numbers are a choice, not measured ones.
 constexpr uint32_t kGroupMissFrames = 16u;
@@ -1424,7 +1426,7 @@ struct GroupFrameWatch {
     bool     said = false;    // FirstMiss returned under it
     bool     held = false;    // `lostAt` is set
     uint32_t missed = 0u;     // since the last frame that decrypted
-    uint32_t others = 0u;     // missed ones that a decrypted one followed
+    uint32_t others = 0u;     // missed ones that a decrypted one followed, after the first decrypted one
     uint32_t lost = 0u;       // ends by the rule, since boot
     uint32_t seenRead = 0u, seenMissed = 0u; // the totals at the last look
     uint64_t since = 0u;      // the first of `missed`
@@ -1463,20 +1465,21 @@ struct GroupFrameWatch {
             } else if (nowMs - cleanFrom >= kGroupCleanMs) {
                 armed = true;
             }
-            others = add(others, add(missed, m));
+            if (read) others = add(others, add(missed, m));
             missed = 0u;
             read = true;
             return GroupStep::None;
         }
         if (m == 0u) return GroupStep::None;
         clean = false;
-        if (missed == 0u) since = nowMs;
-        missed = add(missed, m);
         GroupStep step = GroupStep::None;
         if (!said) {
             said = true;
             step = GroupStep::FirstMiss;
         }
+        if (!read) return step;
+        if (missed == 0u) since = nowMs;
+        missed = add(missed, m);
         if (!armed || others >= kGroupMissFrames || missed < kGroupMissFrames || nowMs - since < kGroupMissMs) return step;
         if (held && nowMs - lostAt < kGroupLostHoldMs) return step;
         held = true;
