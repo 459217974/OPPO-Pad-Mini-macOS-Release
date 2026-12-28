@@ -1,0 +1,287 @@
+console: match the boot meter to the 2x landscape system progress bar
+
+On the OPD2515, the system progress view occupies 468 by 12 pixels and is
+centred at (1260, 1512). Keep this geometry local to the boot meter. A
+continuous handoff shares the same layout, and the background passed to
+IOKit retains its native size and orientation. A close invalidates any
+pending allocation before a late timer can start drawing.
+
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2501,7 +2501,7 @@
+ 
+ 		simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 
+-		if (vc_progress_enable != enable) {
++		if (vc_progress_enable != enable && (!enable || vc_progressmeter_enable == kProgressMeterKernel)) {
+ 			vc_progress_enable = enable;
+ 			if (enable) {
+ 				vc_progressmeter_count = 0;
+@@ -2623,7 +2623,7 @@
+ 	uint64_t interval;
+ 
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+-	if (kProgressMeterKernel == vc_progressmeter_enable) {
++	if (vc_progress_enable && kProgressMeterKernel == vc_progressmeter_enable) {
+ 		uint32_t pos = (vc_progressmeter_count >> 13);
+ 		internal_set_progressmeter(vc_progressmeter_range(pos));
+ 		if (pos < kProgressMeterEnd) {
+@@ -3115,6 +3115,59 @@
+ 
+ #if defined(XNU_TARGET_OS_OSX)
+ 
++/* A user taking over an active boot meter inherits its layout until close. */
++static struct {
++	uint64_t request;
++	uintptr_t panel_base;
++	unsigned int panel_stride;
++	int native_scale;
++	bool boot;
++} vc_meter;
++
++static bool
++vc_meter_panel(void)
++{
++	return vinfo.v_width == 1680 && vinfo.v_height == 2520 && vinfo.v_depth == 32;
++}
++
++static bool
++vc_meter_current(void)
++{
++	return vc_meter.native_scale == vc_uiscale && (!vc_meter.panel_base ||
++	       (vc_meter_panel() && vc_meter.panel_base == vinfo.v_baseaddr &&
++	       vc_meter.panel_stride == vinfo.v_rowbytes));
++}
++
++static int
++vc_meter_scale(void)
++{
++	return vc_meter.boot ? 2 : vc_meter.native_scale;
++}
++
++static size_t
++vc_meter_bytes(int scale)
++{
++	return (size_t)kProgressBarWidth * kProgressBarHeight * scale * scale * sizeof(uint32_t);
++}
++
++/* IOKit expects the native background in scanline order at the native position. */
++static void
++vc_meter_save_native(uint32_t *out)
++{
++	const int width = kProgressBarHeight * vc_meter.native_scale;
++	const int height = kProgressBarWidth * vc_meter.native_scale;
++	const int x = 630 - width / 2;
++	const int y = (2520 - height) / 2;
++
++	for (int row = 0; row < height; row++) {
++		const volatile uint32_t *src = (const volatile uint32_t *)
++		    (vc_meter.panel_base + (y + row) * vc_meter.panel_stride);
++		for (int col = 0; col < width; col++) {
++			*out++ = src[x + col];
++		}
++	}
++}
++
+ // redraw progress meter between pixels start, end, position at pos,
+ // options (including rotation) passed in flags
+ static void
+@@ -3124,9 +3177,11 @@
+ 	int i, width, bx, srcRow, backRow;
+ 	int rectX, rectY, rectW, rectH;
+ 	int endCapPos, endCapStart;
+-	int barWidth  = kProgressBarWidth * vc_uiscale;
+-	int barHeight = kProgressBarHeight * vc_uiscale;
+-	int capWidth  = kProgressBarCapWidth * vc_uiscale;
++	const int meter_scale = vc_meter_scale();
++	const int panel_x = vc_meter.boot ? (1680 - 1512) : 630;
++	int barWidth  = kProgressBarWidth * meter_scale;
++	int barHeight = kProgressBarHeight * meter_scale;
++	int capWidth  = kProgressBarCapWidth * meter_scale;
+ 	// 1 rounded fill, 0 square end
+ 	int style = (0 == (2 & vc_progress_withmeter));
+ 	// 1 white, 0 greyed out
+@@ -3148,16 +3203,16 @@
+ 			srcRow  = 0;
+ 		} else if (i < capWidth) { // drawing the left cap
+ 			width   = (end < capWidth) ? (end - i) : (capWidth - i);
+-			data    = progressmeter_leftcap[vc_uiscale >= 2][onoff];
++			data    = progressmeter_leftcap[meter_scale >= 2][onoff];
+ 			data    += i;
+ 			srcRow  = capWidth;
+ 		} else if (i < endCapStart) { // drawing the middle
+ 			width   = (end < endCapStart) ? (end - i) : (endCapStart - i);
+-			data    = progressmeter_middle[vc_uiscale >= 2][onoff];
++			data    = progressmeter_middle[meter_scale >= 2][onoff];
+ 			srcRow  = 1;
+ 		} else { // drawing the right cap
+ 			width   = endCapPos - i;
+-			data    = progressmeter_rightcap[vc_uiscale >= 2][onoff];
++			data    = progressmeter_rightcap[meter_scale >= 2][onoff];
+ 			data    += i - endCapStart;
+ 			srcRow  = capWidth;
+ 		}
+@@ -3166,7 +3221,7 @@
+ 		case kDataRotate90: // left middle, bar goes down
+ 			rectW   = barHeight;
+ 			rectH   = width;
+-			rectX   = (landscape ? 630 : (6 * vinfo.v_width) / 100 + 34 * vc_uiscale) - (barHeight / 2);
++			rectX   = (landscape ? panel_x : (6 * vinfo.v_width) / 100 + 34 * vc_uiscale) - (barHeight / 2);
+ 			rectY   = ((vinfo.v_height - barWidth) / 2) + i;
+ 			bx      = i * barHeight;
+ 			backRow = barHeight;
+@@ -3231,61 +3286,88 @@
+ static void
+ internal_enable_progressmeter(int new_value)
+ {
+-	void    * new_buffer;
+-	boolean_t stashBackbuffer;
+-	int flags = vinfo.v_rotate;
+-
+-	stashBackbuffer = FALSE;
+-	new_buffer = NULL;
+-	if (new_value) {
+-		new_buffer = kalloc_data((kProgressBarWidth * vc_uiscale) *
+-		    (kProgressBarHeight * vc_uiscale) * sizeof(int), Z_WAITOK);
+-	}
++	void *buffer = NULL;
++	size_t bytes = 0, record_bytes = 0;
++	uint32_t theme = 0;
+ 
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 
+-	if (kProgressMeterUser == new_value) {
+-		if (gc_enabled || !gc_acquired || !gc_graphics_boot) {
+-			new_value = vc_progressmeter_enable;
+-		}
+-	}
+-
+-	if (new_value != vc_progressmeter_enable) {
+-		if (new_value) {
+-			if (kProgressMeterOff == vc_progressmeter_enable) {
+-				if (new_value == kProgressMeterKernel) {
+-					vc_clear_handoff_mark();
+-				}
+-				vc_progressmeter_backbuffer = new_buffer;
+-				vc_draw_progress_meter(kDataAlpha | kSave | flags, 0, (kProgressBarWidth * vc_uiscale), 0);
+-				new_buffer = NULL;
+-				vc_progressmeter_drawn = 0;
+-			}
+-			vc_progressmeter_enable = new_value;
+-		} else if (vc_progressmeter_backbuffer) {
+-			if (kProgressMeterUser == vc_progressmeter_enable) {
+-				vc_draw_progress_meter(kDataBack | flags, 0, (kProgressBarWidth * vc_uiscale), vc_progressmeter_drawn);
++	if (new_value == kProgressMeterUser && (gc_enabled || !gc_acquired || !gc_graphics_boot)) {
++		goto done;
++	}
++
++	/* A close must invalidate a pending allocation even when the meter is off. */
++	const uint64_t request = ++vc_meter.request;
++	if (new_value == vc_progressmeter_enable) {
++		goto done;
++	}
++	if (new_value && !vc_progressmeter_enable) {
++		const int native = vc_uiscale;
++		const bool panel = vc_meter_panel();
++		const bool boot = panel && new_value == kProgressMeterKernel;
++		const uintptr_t base = vinfo.v_baseaddr;
++		const unsigned int stride = vinfo.v_rowbytes;
++		if (panel && (!base || stride < 1680 * 4 || stride > 16384 ||
++		    ((base | stride) & 3) || (native != 1 && native != 2))) {
++			goto done;
++		}
++
++		bytes = vc_meter_bytes(native) + (boot ? vc_meter_bytes(2) : 0);
++		simple_unlock(&vc_progress_lock);
++		buffer = kalloc_data(bytes, Z_WAITOK);
++		simple_lock(&vc_progress_lock, LCK_GRP_NULL);
++		if (!buffer || request != vc_meter.request || native != vc_uiscale ||
++		    base != vinfo.v_baseaddr || stride != vinfo.v_rowbytes ||
++		    panel != vc_meter_panel() ||
++		    (new_value == kProgressMeterUser && (gc_enabled || !gc_acquired || !gc_graphics_boot))) {
++			goto done;
++		}
++
++		if (new_value == kProgressMeterKernel) {
++			vc_clear_handoff_mark();
++		}
++		vc_meter.native_scale = native;
++		vc_meter.boot = boot;
++		vc_meter.panel_base = panel ? base : 0;
++		vc_meter.panel_stride = stride;
++		if (boot) {
++			vc_meter_save_native((uint32_t *)((char *)buffer + vc_meter_bytes(2)));
++		}
++		vc_progressmeter_backbuffer = buffer;
++		buffer = NULL;
++		vc_draw_progress_meter(kDataAlpha | kSave | vinfo.v_rotate, 0, kProgressBarWidth * vc_meter_scale(), 0);
++		vc_progressmeter_drawn = 0;
++	} else if (!new_value) {
++		if (vc_meter.boot && vc_progress_enable) {
++			vc_progress_enable = FALSE;
++			thread_call_cancel(&vc_progressmeter_call);
++		}
++		buffer = vc_progressmeter_backbuffer;
++		bytes = vc_meter_bytes(vc_meter.native_scale) + (vc_meter.boot ? vc_meter_bytes(2) : 0);
++		if (vc_meter_current()) {
++			if (vc_progressmeter_enable == kProgressMeterUser) {
++				vc_draw_progress_meter(kDataBack | vinfo.v_rotate, 0,
++				    kProgressBarWidth * vc_meter_scale(), vc_progressmeter_drawn);
+ 			} else {
+-				stashBackbuffer = TRUE;
+-			}
+-			new_buffer = vc_progressmeter_backbuffer;
+-			vc_progressmeter_backbuffer = NULL;
+-			vc_progressmeter_enable = FALSE;
+-		}
+-	}
+-
++				record_bytes = vc_meter_bytes(vc_meter.native_scale);
++				theme = vc_progress_white;
++			}
++		}
++		vc_progressmeter_backbuffer = NULL;
++		vc_meter.boot = false;
++		vc_meter.panel_base = 0;
++	} else if (!vc_meter_current()) {
++		goto done;
++	}
++	vc_progressmeter_enable = new_value;
++
++done:
+ 	simple_unlock(&vc_progress_lock);
+-
+-	if (new_buffer) {
+-		if (stashBackbuffer) {
+-			IORecordProgressBackbuffer(new_buffer,
+-			    (kProgressBarWidth * vc_uiscale)
+-			    * (kProgressBarHeight * vc_uiscale)
+-			    * sizeof(int),
+-			    vc_progress_white);
+-		}
+-		kfree_data(new_buffer, (kProgressBarWidth * vc_uiscale) *
+-		    (kProgressBarHeight * vc_uiscale) * sizeof(int));
++	if (record_bytes) {
++		IORecordProgressBackbuffer((char *)buffer + (bytes - record_bytes), record_bytes, theme);
++	}
++	if (buffer) {
++		kfree_data(buffer, bytes);
+ 	}
+ }
+ 
+@@ -3302,11 +3384,12 @@
+ 		return;
+ 	}
+ 
+-	if (vc_progressmeter_enable) {
++	if (vc_progressmeter_enable && vc_meter_current()) {
++		const int meter_scale = vc_meter_scale();
+ 		vc_progressmeter_value = new_value;
+ 
+-		capRedraw = (style ? (kProgressBarCapWidth * vc_uiscale) : 0);
+-		x3 = (((kProgressBarWidth * vc_uiscale) - 2 * capRedraw) * vc_progressmeter_value) / kProgressMeterMax;
++		capRedraw = (style ? (kProgressBarCapWidth * meter_scale) : 0);
++		x3 = (((kProgressBarWidth * meter_scale) - 2 * capRedraw) * vc_progressmeter_value) / kProgressMeterMax;
+ 		x3 += (2 * capRedraw);
+ 
+ 		if (x3 > vc_progressmeter_drawn) {
