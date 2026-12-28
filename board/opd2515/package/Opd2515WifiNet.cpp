@@ -1101,6 +1101,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             if (st.state < OPD_STA_AUTH) { rc = ENOENT; break; }
             w[0] = 1u;
             fillChannel(*reinterpret_cast<WifiChannel *>(outp->raw + 4u), st.freqMhz ? st.freqMhz : 2412u);
+            if (st.state == OPD_STA_UP) setChannelWidth(*reinterpret_cast<WifiChannel *>(outp->raw + 4u), st.bwMhz);
             rc = copyOutReq(rq, w, 16u);
             break;
         case kRssi:

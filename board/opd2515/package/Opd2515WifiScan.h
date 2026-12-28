@@ -427,6 +427,11 @@ inline void fillChannel(WifiChannel &c, uint32_t mhz) {
     }
 }
 
+// The width of the connection in the record of its channel: one flag each for 20, 40, 80 and 160 MHz. A list of channels keeps 20 MHz.
+inline void setChannelWidth(WifiChannel &c, uint32_t mhz) {
+    c.flags = (c.flags & ~0xc06u) | (mhz >= 160u ? 0x800u : mhz >= 80u ? 0x400u : mhz >= 40u ? 0x4u : 0x2u);
+}
+
 inline uint32_t channelToMhz(uint32_t channel, uint32_t flags) {
     if (flags & 0x2000u) {
         if (channel >= 1u && channel <= 233u) return 5950u + 5u * channel;

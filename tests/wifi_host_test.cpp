@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <utility>
 
 using namespace opd2515_wmi;
 using namespace opd2515_dp;
@@ -899,6 +900,15 @@ static void testApple80211Abi() {
     fillChannel(ch6g, 6135u);
     assert(ch6g.channel == 37u && ch6g.flags == 0x2002u);
     assert(channelToMhz(37u, 0x2002u) == 6135u);
+    // The channel of the connection names its width; the band's flag stays. System Information showed 20 MHz for every connection.
+    for (const auto &w : { std::pair<uint32_t, uint32_t>{ 20u, 0x2u }, { 40u, 0x4u }, { 80u, 0x400u }, { 160u, 0x800u } }) {
+        WifiChannel c = {};
+        fillChannel(c, 5745u);
+        setChannelWidth(c, w.first);
+        assert(c.channel == 149u && c.flags == (0x10u | w.second) && channelToMhz(c.channel, c.flags) == 5745u);
+        setChannelWidth(c, 20u);   // and back
+        assert(c.flags == 0x12u);
+    }
 
     // DRIVER_AVAILABLE (event 55: offset +0 must remain 0, +8 = available) & CHANNELS_INFO (207)
     DriverAvailableEvent dav = {};
