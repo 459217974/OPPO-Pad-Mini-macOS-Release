@@ -137,7 +137,9 @@ bash scripts/build_and_audit.sh --build-only
 
 系统盘、内核、`.vroot`、信任包必须是同一个版本：内核只接受与 `.vroot` 相符的系统盘，`p16 unixnu` 上只能放一份系统盘。
 
-平板上的 OPDUpdater 和 `ota_local_build.py` 只支持 `26C5035r`，换成 27.3.1 后不要用它们更新内核。
+本地构建器 `scripts/ota_local_build.py` 与上面的编译脚本使用相同的 `OPD_OS_BUILD`。26C91 从本地 `UNIXNU_IPSW` 读取内核缓存，核对安装包版本和内核缓存摘要。工作区中的缓存放在 `apple-cache/26C91/`，运行时文件放在所选系统的配置目录。内核打包后还会复核根卷内容摘要和三个 Apple 信任模块。工作区必须具备对应的 UniXNU 配置及同一系统的运行时文件。
+
+平板上的旧版 OPDUpdater 只支持 `26C5035r`。27.3.1 的内核更新须等对应版本的更新器和启动恢复流程通过真机验证。
 
 27.3.1 配置的 prelink roots 比 26C5035r 多 12 个苹果扩展：`smbfs`、`autofs`、`tmpfs`（连同在启动时加载它的 `AppleBSDKextStarterTMPFS`）、`cd9660`、`udf`，USB 串口的 `usb.serial`、`usb.cdc.acm`、`IOSerialFamily`、`usb.cdc`，以及 USB 网卡的 `usb.ethernet.asix`、`usb.realtek8153patcher`。系统盘里这些扩展都没有可执行代码，只能从内核集合加载。XnuPrelink 只保留 roots 的 IOKit personality，只作为依赖带进来的扩展会被去掉 personality：`IOSerialFamily` 要靠它的 `IOSerialBSDClient` 给串口建 `/dev/cu.*`，`usb.cdc` 要靠它的 `AppleUSBCDCCompositeDevice` 配置 bDeviceClass 为 2 的 CDC 设备，所以这两个也写进 roots。苹果的 26C91 内核集合里没有 `msdosfs`、`exfat`、`ntfs`，FAT、exFAT、NTFS 卷由 FSKit 挂载，内核这边靠 `lifs`。把集合里没有的扩展写进 roots，XnuPrelink 会报 `Missing prelink dependency` 并停止。`tests/test_os_build_tools.py` 检查这些 roots。
 

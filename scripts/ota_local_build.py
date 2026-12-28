@@ -7,7 +7,7 @@ Allows zero-PC on-device dual-slot kernel OTA without ever distributing Apple cl
 kexts/trustcache/corecrypto, Qualcomm/OPPO proprietary firmware, or GPL-2.0-only linked
 kernel binaries:
   - `check`: verifies local builder readiness (toolchain, UniXNU checkout, user-extracted
-    firmware matching *.pins, and locally cached Apple 26C5035r kernelcache).
+    firmware matching *.pins, and the kernelcache for the selected macOS build).
   - `fetch-kernelcache`: downloads ONLY the ~30 MiB unencrypted LZFSE IM4P KernelCache
     directly from Apple's official CDN via HTTP Range requests, decompresses via macOS
     native `/usr/bin/compression_tool`, extracts the arm64 slice, and checks its SHA-256 pin.
@@ -55,12 +55,22 @@ from firmware_pins import fingerprint_file, matches_pin, read_pins
 import adrenometal_patches
 
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
+OS_BUILD = os.environ.get("OPD_OS_BUILD") or "26C5035r"
+OS_PROFILES = {"26C5035r": "macos-27.3-26C5035r", "26C91": "macos-27.3.1-26C91"}
+if OS_BUILD not in OS_PROFILES:
+    raise SystemExit(f"OPD_OS_BUILD={OS_BUILD}: supported builds are 26C5035r and 26C91")
+OS_PROFILE = OS_PROFILES[OS_BUILD]
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"
     "UniversalMac_27.3_26C5035r_Restore.ipsw"
 )
 DEFAULT_KERNELCACHE_PIN = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+APPLE_CACHE_REL = Path("apple-cache")
+if OS_BUILD == "26C91":
+    DEFAULT_IPSW_URL = os.environ.get("UNIXNU_IPSW") or "UniversalMac_27.3.1_26C91_Restore.ipsw"
+    DEFAULT_KERNELCACHE_PIN = "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
+    APPLE_CACHE_REL /= OS_BUILD
 PAYLOAD_FILES = (
     "kernel.macho",
     "kernel.macho.adt",
@@ -144,10 +154,11 @@ def verify_workspace_firmware(workspace: Path, pins_dir: Path | None) -> tuple[b
     return (len(missing) == 0), missing
 
 
-RUNTIME_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime")
-ROOT_POLICY_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/verified-root-26C5035r")
-PAYLOAD_IMG_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/payload/payload.img")
-IPSW_KC_REL = Path("out/ipsw/26C5035r/kernelcache.decompressed")
+OS_OUT_REL = Path("out/opd2515") / OS_PROFILE / "opd2515_macos"
+RUNTIME_REL = OS_OUT_REL / "runtime"
+ROOT_POLICY_REL = OS_OUT_REL / "tree/build" / f"verified-root-{OS_BUILD}"
+PAYLOAD_IMG_REL = OS_OUT_REL / "payload/payload.img"
+IPSW_KC_REL = Path("out/ipsw") / OS_BUILD / "kernelcache.decompressed"
 REQUIRED_LLVM_TOOLS = ("clang", "lld-link", "llvm-lib", "llvm-rc", "llvm-objdump")
 
 
@@ -228,8 +239,11 @@ def find_runtime_payloads(workspace: Path) -> dict[str, Path | None]:
 
 
 def ensure_kernelcache_link(workspace: Path) -> Path | None:
-    src = workspace / "apple-cache" / "kernelcache.decompressed"
+    src = workspace / APPLE_CACHE_REL / "kernelcache.decompressed"
     dst = workspace / "work" / "UniXNU" / IPSW_KC_REL
+    candidate = dst if dst.is_file() else src
+    if candidate.is_file() and sha256_file(candidate) != DEFAULT_KERNELCACHE_PIN:
+        raise RuntimeError(f"KernelCache does not match macOS {OS_BUILD}: {candidate}")
     if dst.is_file():
         return dst
     if src.is_file():
@@ -245,7 +259,7 @@ def ensure_workspace_root_policies(
     unixnu_dir: Path,
     scripts_dirs: list[Path | None],
 ) -> dict[str, Any] | None:
-    """Reuse existing valid verified-root-26C5035r owner key, or generate once if absent.
+    """Reuse the verified-root owner key for the selected build, or generate once if absent.
 
     Preserves the device's per-installation RSA-3072 owner key across local OTA rebuilds so
     the device's own VerifiedRoot trust anchor stays stable while keeping VROOTC01 content identical.
@@ -332,9 +346,9 @@ def write_unixnu_local_toml(workspace: Path, device_dir: Path, llvm_bin: Path) -
         f'device = "{device_dir.resolve()}"\n'
         f'clang_bin = "{llvm_bin.resolve()}"\n'
         'unique_chip_id = "0000060525150001"\n'
-        'owner_trust_cache = "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/opd2515-owner-trust-gpu.bundle"\n'
-        'gpu_addon = "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/opd2515-gpu-addon.bin"\n'
-        f'data_ramdisk = "out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime/{data_name}"\n'
+        f'owner_trust_cache = "{RUNTIME_REL}/opd2515-owner-trust-gpu.bundle"\n'
+        f'gpu_addon = "{RUNTIME_REL}/opd2515-gpu-addon.bin"\n'
+        f'data_ramdisk = "{RUNTIME_REL}/{data_name}"\n'
     )
     toml_path.write_text(content, encoding="utf-8")
     return toml_path
@@ -372,11 +386,14 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
         missing.append("unixnu:work/UniXNU/unixnu")
 
     kc_candidates = [
-        workspace / "apple-cache" / "kernelcache.decompressed",
+        workspace / APPLE_CACHE_REL / "kernelcache.decompressed",
         workspace / "work" / "UniXNU" / IPSW_KC_REL,
     ]
-    if not any(p.is_file() for p in kc_candidates):
+    active_kc = next((p for p in reversed(kc_candidates) if p.is_file()), None)
+    if active_kc is None:
         missing.append("apple_cache:kernelcache.decompressed")
+    elif sha256_file(active_kc) != DEFAULT_KERNELCACHE_PIN:
+        missing.append(f"apple_cache:kernelcache.decompressed (expected {OS_BUILD})")
 
     _, fw_missing = verify_workspace_firmware(workspace, pins_dir)
     missing.extend(fw_missing)
@@ -572,10 +589,26 @@ def fetch_apple_kernelcache(
         if not expected_sha256 or cur == expected_sha256.lower():
             return {"path": str(out_path), "sha256": cur, "cached": True}
 
-    emit_progress(progress, "apple_cache", "从 Apple 官方 CDN 获取 26C5035r IPSW 目录…", 0.15)
-    total_len = _http_content_length(ipsw_url)
+    local = None if "://" in ipsw_url else Path(ipsw_url).expanduser()
+    if local is not None and not local.is_file():
+        raise FileNotFoundError(f"Local IPSW for {OS_BUILD} not found: {local}")
+    emit_progress(progress, "apple_cache", f"读取 {OS_BUILD} IPSW 目录…", 0.15)
+    total_len = local.stat().st_size if local is not None else _http_content_length(ipsw_url)
+
+    def read_range(start: int, end: int, timeout: int = 60) -> bytes:
+        if local is None:
+            return _http_range(ipsw_url, start, end, timeout=timeout, total_length=total_len)
+        if not 0 <= start <= end < total_len:
+            raise RuntimeError(f"Invalid local IPSW byte range {start}-{end} (size={total_len})")
+        with local.open("rb") as stream:
+            stream.seek(start)
+            data = stream.read(end - start + 1)
+        if len(data) != end - start + 1:
+            raise RuntimeError("Local IPSW changed or was truncated")
+        return data
+
     tail_size = min(total_len, 256 * 1024)
-    tail = _http_range(ipsw_url, total_len - tail_size, total_len - 1, total_length=total_len)
+    tail = read_range(total_len - tail_size, total_len - 1)
 
     # Locate EOCD (0x06054b50) and optional ZIP64 EOCD locator (0x07064b50)
     eocd_pos = tail.rfind(b"PK\x05\x06")
@@ -585,21 +618,21 @@ def fetch_apple_kernelcache(
     z64_loc = tail.rfind(b"PK\x06\x07", 0, eocd_pos)
     if z64_loc >= 0 and 0xFFFFFFFF in (cd_size, cd_off):
         z64_eocd_off = struct.unpack_from("<Q", tail, z64_loc + 8)[0]
-        z64_buf = _http_range(ipsw_url, z64_eocd_off, z64_eocd_off + 55, total_length=total_len)
+        z64_buf = read_range(z64_eocd_off, z64_eocd_off + 55)
         if z64_buf[:4] != b"PK\x06\x06":
             raise RuntimeError("Invalid ZIP64 EOCD")
         cd_size, cd_off = struct.unpack_from("<QQ", z64_buf, 40)
 
-    cd_bytes = _http_range(ipsw_url, cd_off, cd_off + cd_size - 1, total_length=total_len)
+    cd_bytes = read_range(cd_off, cd_off + cd_size - 1)
     entries = parse_zip_central_directory(cd_bytes)
 
     def fetch_entry(entry: dict[str, Any]) -> bytes:
-        lh = _http_range(ipsw_url, entry["lhoff"], entry["lhoff"] + 29, total_length=total_len)
+        lh = read_range(entry["lhoff"], entry["lhoff"] + 29)
         if lh[:4] != b"PK\x03\x04":
             raise RuntimeError(f"Invalid local header for {entry['name']}")
         nlen, elen = struct.unpack_from("<HH", lh, 26)
         data_off = entry["lhoff"] + 30 + nlen + elen
-        raw = _http_range(ipsw_url, data_off, data_off + entry["csize"] - 1, timeout=180, total_length=total_len)
+        raw = read_range(data_off, data_off + entry["csize"] - 1, timeout=180)
         if entry["method"] == 0:
             return raw
         if entry["method"] == 8:
@@ -611,6 +644,8 @@ def fetch_apple_kernelcache(
     if bm_ent is None:
         raise RuntimeError("BuildManifest.plist not found in IPSW")
     manifest = plistlib.loads(fetch_entry(bm_ent))
+    if local is not None and manifest.get("ProductBuildVersion") != OS_BUILD:
+        raise RuntimeError(f"Local IPSW does not match macOS {OS_BUILD}")
     # Match the same k114cap Erase profile as build_shngroot.py. The
     # BuildManifest supplies the member path, independent of the pin value.
     kc_relpath = None
@@ -645,7 +680,7 @@ def fetch_apple_kernelcache(
     if kc_ent is None:
         raise RuntimeError(f"KernelCache entry not found in IPSW ({kc_relpath})")
 
-    emit_progress(progress, "apple_cache", f"下载 {kc_ent['name']} ({kc_ent['csize'] // (1024*1024)} MiB)…", 0.50)
+    emit_progress(progress, "apple_cache", f"读取 {kc_ent['name']} ({kc_ent['csize'] // (1024*1024)} MiB)…", 0.50)
     im4p_raw = fetch_entry(kc_ent)
     payload = extract_im4p_payload(im4p_raw)
 
@@ -677,7 +712,7 @@ def fetch_apple_kernelcache(
         tmp_out = out_path.with_suffix(".tmp")
         tmp_out.write_bytes(fat)
         tmp_out.replace(out_path)
-        emit_progress(progress, "apple_cache", "Apple 26C5035r KernelCache 校验通过并已缓存", 1.0)
+        emit_progress(progress, "apple_cache", f"Apple {OS_BUILD} KernelCache 校验通过并已缓存", 1.0)
         return {"path": str(out_path), "sha256": got_sha, "size": len(fat), "cached": False}
 
 
@@ -723,8 +758,32 @@ def safe_extract_tarball(tar_path: Path, dst_dir: Path) -> None:
                 os.symlink(m.linkname, dest)
 
 
+def verify_built_os(out_dir: Path) -> None:
+    """Require the root windows and Apple trust modules of the selected macOS build."""
+    helper = _load_runtime_helper([Path(__file__).resolve().parent])
+    if helper is None or getattr(helper, "OS_BUILD", None) != OS_BUILD:
+        raise RuntimeError(f"Runtime helper does not support the selected macOS build {OS_BUILD}")
+    vroot = (out_dir / "kernel.macho.vroot").read_bytes()
+    if helper.compute_root_content_sha256_from_bundle(vroot) != helper.PINNED_ROOT_CONTENT_SHA256:
+        raise ValueError(f"Built root windows do not match {OS_BUILD}")
+    trust = out_dir / "kernel.macho.trustcache"
+    helper.validate_trust_bundle(trust)
+    modules = helper._trust_modules(trust)
+    if len(modules) <= len(helper.PINNED_IPSW_TRUSTCACHES):
+        raise ValueError("Built trust cache is missing Apple or owner modules")
+    for (name, expected), module in zip(helper.PINNED_IPSW_TRUSTCACHES, modules):
+        if hashlib.sha256(module).hexdigest() != expected:
+            raise ValueError(f"Built {name} trust cache does not match {OS_BUILD}")
+
+
 def extract_payloads_from_fat32(payload_img: Path, out_dir: Path, scripts_dir: Path | None = None) -> tuple[str, list[dict[str, Any]]]:
     """Extract the 5 ESP payload files + kernel_args directly from UniXNU's FAT32 payload.img."""
+    result = _read_payloads(payload_img, out_dir, scripts_dir)
+    verify_built_os(out_dir)
+    return result
+
+
+def _read_payloads(payload_img: Path, out_dir: Path, scripts_dir: Path | None = None) -> tuple[str, list[dict[str, Any]]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     search_dirs = [d for d in (scripts_dir, Path(__file__).resolve().parent) if d and d.is_dir()]
     for d in search_dirs:
@@ -734,6 +793,8 @@ def extract_payloads_from_fat32(payload_img: Path, out_dir: Path, scripts_dir: P
 
     embedded_toml = peu.extract_from_fat32(payload_img, out_dir)
     kernel_args = peu.parse_xnu_args(embedded_toml)
+    if len(kernel_args.encode("utf-8")) > 1000:
+        raise ValueError("Kernel boot arguments exceed 1000 bytes")
 
     components: list[dict[str, Any]] = []
     for name in PAYLOAD_FILES:
@@ -772,7 +833,7 @@ def extract_payloads_from_bootimg(boot_img: Path, out_dir: Path, scripts_dir: Pa
             subprocess.run(["zstd", "-d", "-f", str(boot_img), "-o", str(img)], check=True)
         rd = td_p / "payload.fat32.img"
         rd.write_bytes(peu.extract_ramdisk_bytes(img))
-        return extract_payloads_from_fat32(rd, out_dir, scripts_dir)
+        return _read_payloads(rd, out_dir, scripts_dir)
 
 
 def ensure_defconfig(
@@ -814,7 +875,7 @@ def ensure_defconfig(
     # fails after writing part of .config, a retry must configure again.
     stamp.unlink(missing_ok=True)
     emit_progress(progress, "local_build", "配置 UniXNU defconfig 与驱动源码树…", 0.38)
-    subprocess.run(["./unixnu", "defconfig", "opd2515_macos_defconfig"],
+    subprocess.run(["./unixnu", "defconfig", "opd2515_macos_defconfig", "--os", OS_PROFILE],
                    cwd=str(unixnu_dir), env=env, check=True)
     if not config_path.is_file() or config_path.stat().st_size == 0:
         raise RuntimeError(f"UniXNU defconfig did not generate a nonempty .config ({config_path})")
@@ -1137,11 +1198,11 @@ def build_from_source_tarball(
         apply_source_patches(unixnu_dir, board_dir, workspace)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
-        # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
+        # and the matching kernelcache is linked where UniXNU expects it.
         local_toml = write_unixnu_local_toml(workspace, src_root / "board" / "opd2515", llvm_bin)
         if ensure_kernelcache_link(workspace) is None:
-            raise RuntimeError("Apple 26C5035r kernelcache.decompressed missing in builder workspace")
-        # Preserve existing verified-root-26C5035r owner key across OTA rebuilds (or create once if absent).
+            raise RuntimeError(f"Apple {OS_BUILD} kernelcache.decompressed missing in builder workspace")
+        # Keep the verified-root owner key in this profile across OTA rebuilds.
         ensure_workspace_root_policies(unixnu_dir, [src_root / "scripts"])
 
         env = dict(os.environ)
@@ -1167,9 +1228,9 @@ def build_from_source_tarball(
         subprocess.run(gpu_args, env=env, check=True)
 
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
-        subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)
+        subprocess.run(["./unixnu", "kernel", "--os", OS_PROFILE], cwd=str(unixnu_dir), env=env, check=True)
         emit_progress(progress, "local_build", "打包 FAT32 载荷并执行 Gate A 二进制安全审计…", 0.56)
-        subprocess.run(["./unixnu", "payload", "--gpu-addon", str(gpu_stage / "gpu.bin"),
+        subprocess.run(["./unixnu", "payload", "--os", OS_PROFILE, "--gpu-addon", str(gpu_stage / "gpu.bin"),
                         "--owner-trust-cache", str(gpu_stage / "trust.bundle")],
                        cwd=str(unixnu_dir), env=env, check=True)
 
@@ -1302,7 +1363,7 @@ def init_builder(
 
     kc_info: dict[str, Any] | None = None
     if not skip_kernelcache:
-        kc_out = workspace / "apple-cache" / "kernelcache.decompressed"
+        kc_out = workspace / APPLE_CACHE_REL / "kernelcache.decompressed"
         kc_info = fetch_apple_kernelcache(out_path=kc_out, ipsw_url=ipsw_url, expected_sha256=kc_pin)
     ensure_kernelcache_link(workspace)
 
@@ -1346,7 +1407,7 @@ def main() -> int:
     p_chk.add_argument("--pins-dir", type=Path, default=None)
     p_chk.add_argument("--json", action="store_true")
 
-    p_kc = sub.add_parser("fetch-kernelcache", help="Fetch & verify Apple 26C5035r KernelCache directly from Apple CDN")
+    p_kc = sub.add_parser("fetch-kernelcache", help="Read and verify the selected kernelcache from a local IPSW or Apple CDN")
     p_kc.add_argument("--out", type=Path, required=True)
     p_kc.add_argument("--ipsw-url", default=DEFAULT_IPSW_URL)
     p_kc.add_argument("--pin", default=DEFAULT_KERNELCACHE_PIN)

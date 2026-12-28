@@ -44,7 +44,113 @@ class RangeResponse(io.BytesIO):
         return super().read(size)
 
 
+class BuiltOSTests(unittest.TestCase):
+    def test_root_and_trust_must_both_match_the_selected_build(self) -> None:
+        helper = olb._load_runtime_helper([ROOT / "scripts"])
+        self.assertEqual(helper.OS_BUILD, olb.OS_BUILD)
+        policies = [helper.vroot_content_prefix_for_window(w).ljust(helper.VROOT_SIGNED_HEADER_BYTES, b"\0")
+                    for w in helper.PINNED_ROOT_WINDOWS]
+        first = 32 + 16 * len(policies)
+        total = first + sum(map(len, policies))
+        table = b"".join(struct.pack("<QQ", first + i * len(policy), len(policy)) for i, policy in enumerate(policies))
+        root = struct.pack("<8sQQQ", b"VROOTB01", 1, len(policies), total) + table + b"".join(policies)
+        modules = [struct.pack("<I16sI20sI", 2, bytes([i]) * 16, 1, bytes([i]) * 20, 2) for i in range(4)]
+        pins = [(f"apple-{i}", hashlib.sha256(module).hexdigest()) for i, module in enumerate(modules[:3])]
+
+        def encode(parts):
+            offsets = [4 + 4 * len(parts) + 48 * i for i in range(len(parts))]
+            return struct.pack(f"<{len(parts)+1}I", len(parts), *offsets) + b"".join(parts)
+
+        with (tempfile.TemporaryDirectory() as td,
+              patch.object(olb, "_load_runtime_helper", return_value=helper),
+              patch.object(helper, "PINNED_IPSW_TRUSTCACHES", pins)):
+            vroot = Path(td) / "kernel.macho.vroot"
+            trust = Path(td) / "kernel.macho.trustcache"
+            vroot.write_bytes(root)
+            trust.write_bytes(encode(modules))
+            olb.verify_built_os(Path(td))
+            altered = bytearray(root)
+            altered[first + 88] ^= 1
+            vroot.write_bytes(altered)
+            with self.assertRaisesRegex(ValueError, "root windows"):
+                olb.verify_built_os(Path(td))
+            vroot.write_bytes(root)
+            trust.write_bytes(encode(modules[:3]))
+            with self.assertRaisesRegex(ValueError, "missing"):
+                olb.verify_built_os(Path(td))
+            trust.write_bytes(encode([modules[1], modules[0], *modules[2:]]))
+            with self.assertRaisesRegex(ValueError, "apple-0"):
+                olb.verify_built_os(Path(td))
+
+
 class KernelcacheRangeTests(unittest.TestCase):
+
+    def test_local_ipsw_uses_only_the_selected_build(self) -> None:
+        def der(tag: int, content: bytes) -> bytes:
+            return bytes((tag, len(content))) + content
+
+        def decode(args, *, check: bool) -> None:
+            self.assertEqual(Path(args[args.index("-i") + 1]).read_bytes(), b"cache")
+            Path(args[args.index("-o") + 1]).write_bytes(decoded)
+
+        decoded = b"\xcf\xfa\xed\xfe" + b"fixture"
+        digest = hashlib.sha256(decoded).hexdigest()
+        kc = "kernelcache.release.mac17j"
+        im4p = der(0x30, der(0x16, b"IM4P") + der(0x16, b"krnl") + der(0x16, b"test") + der(4, b"cache"))
+        expected = {"Info": {"DeviceClass": "k114cap", "RestoreBehavior": "Erase"},
+                    "ApChipID": "0x6050", "ApBoardID": "0x04",
+                    "Manifest": {"KernelCache": {"Info": {"Path": kc}}}}
+        for build in olb.OS_PROFILES:
+            with self.subTest(build=build), tempfile.TemporaryDirectory() as td:
+                archive = Path(td) / "test.ipsw"
+                out = Path(td) / "cache" / "kc"
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("BuildManifest.plist", plistlib.dumps({"ProductBuildVersion": build, "BuildIdentities": [expected]}))
+                    zf.writestr(kc, im4p)
+                with (patch.object(olb.urllib.request, "urlopen", side_effect=AssertionError("unexpected HTTP")),
+                      patch.object(olb.subprocess, "run", side_effect=decode) as decompress):
+                    params = dict(out_path=out, ipsw_url=str(archive), expected_sha256=digest)
+                    if build == olb.OS_BUILD:
+                        self.assertFalse(olb.fetch_apple_kernelcache(**params)["cached"])
+                        self.assertEqual(out.read_bytes(), decoded)
+                        self.assertTrue(olb.fetch_apple_kernelcache(**params)["cached"])
+                        self.assertEqual(decompress.call_count, 1)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "Local IPSW does not match"):
+                            olb.fetch_apple_kernelcache(**params)
+                        self.assertFalse(out.exists())
+                        decompress.assert_not_called()
+
+    def test_builder_rejects_mismatched_cache_before_linking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            kc = ws / olb.APPLE_CACHE_REL / "kernelcache.decompressed"
+            kc.parent.mkdir(parents=True)
+            dst = ws / "work/UniXNU" / olb.IPSW_KC_REL
+            kc.write_bytes(b"wrong kernelcache")
+            with self.assertRaisesRegex(RuntimeError, olb.OS_BUILD):
+                olb.ensure_kernelcache_link(ws)
+            self.assertFalse(dst.exists())
+            with patch.object(olb, "DEFAULT_KERNELCACHE_PIN", olb.sha256_file(kc)):
+                self.assertEqual(olb.ensure_kernelcache_link(ws), dst)
+                self.assertEqual(dst.resolve(), kc.resolve())
+                kc.write_bytes(b"replaced")
+                with self.assertRaisesRegex(RuntimeError, olb.OS_BUILD):
+                    olb.ensure_kernelcache_link(ws)
+                self.assertEqual(dst.read_bytes(), b"replaced")
+
+    def test_profile_and_cache_paths_match_the_board(self) -> None:
+        self.assertIn(olb.OS_BUILD, str(olb.RUNTIME_REL))
+        self.assertIn(olb.OS_BUILD, str(olb.PAYLOAD_IMG_REL))
+        self.assertIn(olb.OS_BUILD, str(olb.ROOT_POLICY_REL))
+        self.assertIn(olb.OS_BUILD, str(olb.IPSW_KC_REL))
+        if olb.OS_BUILD == "26C91":
+            profile = ROOT / "board/opd2515/os-profiles" / olb.OS_PROFILE / "unixnu.patch"
+            self.assertIn(f'"kernelcache_sha256" = "{olb.DEFAULT_KERNELCACHE_PIN}"', profile.read_text())
+            self.assertEqual(olb.APPLE_CACHE_REL, Path("apple-cache/26C91"))
+        else:
+            self.assertEqual(olb.APPLE_CACHE_REL, Path("apple-cache"))
+
     url = "https://example.invalid/synthetic.ipsw"
 
     def test_server_ignoring_range_is_rejected_before_body_read(self) -> None:
@@ -207,6 +313,7 @@ class OtaDefconfigCacheTests(unittest.TestCase):
             self.gpu_stage = Path(cmd[cmd.index("--stage") + 1])
             return subprocess.CompletedProcess(cmd, 0)
         if isinstance(cmd, list) and cmd[:1] == ["./unixnu"]:
+            self.assertEqual(cmd[cmd.index("--os") + 1], olb.OS_PROFILE)
             if cmd[1] == "defconfig":
                 self.defconfig_calls += 1
                 if self.create_config:
@@ -324,7 +431,10 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         assert first is not None
         self.assertEqual(
             first["root_content_sha256"],
-            "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1",
+            {
+                "26C5035r": "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1",
+                "26C91": "dce81348735bc8441e9186f40dbc51211809a622ae489acdf997935f58158d95",
+            }[olb.OS_BUILD],
         )
         second = olb.ensure_workspace_root_policies(self.unixnu, [ROOT / "scripts"])
         self.assertIsNotNone(second)
@@ -493,6 +603,7 @@ class OtaSourcePatchTests(unittest.TestCase):
 
     def fake_run(self, cmd, *args, **kwargs):
         if isinstance(cmd, list) and cmd[:1] == ["./unixnu"]:
+            self.assertEqual(cmd[cmd.index("--os") + 1], olb.OS_PROFILE)
             if cmd[1] == "defconfig":
                 self.config.parent.mkdir(parents=True, exist_ok=True)
                 self.config.write_text("CONFIG_MOCK=y\n", encoding="utf-8")
@@ -507,7 +618,8 @@ class OtaSourcePatchTests(unittest.TestCase):
         if isinstance(cmd, list) and "ota-gpu" in cmd:
             # The real helper, in its own process: it checks the AdrenoMetal working tree against the source's patches.
             self.gpu_stage = Path(cmd[cmd.index("--stage") + 1])
-            env = {k: v for k, v in kwargs["env"].items() if k != "OPD_OS_BUILD"}
+            env = kwargs["env"]
+            self.assertEqual(env.get("OPD_OS_BUILD") or "26C5035r", olb.OS_BUILD)
             result = REAL_RUN(cmd, env=env, capture_output=True, text=True, check=False)
             self.gpu_stderr = result.stderr
             if result.returncode:
