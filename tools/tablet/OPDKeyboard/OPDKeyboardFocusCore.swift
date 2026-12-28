@@ -204,6 +204,29 @@ enum OPDFocusVerdict: Equatable, Sendable {
     case unknown
 }
 
+/// A web view may still own focus at lift, and its content process can be busy on the first followup.
+/// Only a transient AX failure warrants one more read. A successful non-text result ends the sequence.
+enum OPDTapFocusCheck: Equatable, Sendable {
+    case initial, followup, retry
+
+    var delay: CFTimeInterval {
+        switch self {
+        case .initial: return 0
+        case .followup: return 0.022
+        case .retry: return 0.080
+        }
+    }
+
+    func next(takesText: Bool, cannotComplete: Bool) -> Self? {
+        guard !takesText else { return nil }
+        switch self {
+        case .initial: return .followup
+        case .followup: return cannotComplete ? .retry : nil
+        case .retry: return nil
+        }
+    }
+}
+
 /// What the keyboard should do.
 enum OPDKeyboardFocusAction: Equatable, Sendable {
     case show(OPDInputContextKind)
