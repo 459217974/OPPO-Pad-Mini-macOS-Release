@@ -226,10 +226,8 @@ void drainAwdlNodes() {
         uint32_t cur = __atomic_load_n(&gAwdlNodeLogCount, __ATOMIC_RELAXED);
         if (cur < kAwdlDiagLogLimit &&
             __atomic_compare_exchange_n(&gAwdlNodeLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            sm8845_usbcon_printf("[awdl-k] node %s %02x:%02x:%02x:%02x:%02x:%02x rssi=%d rc=%d drops=%u\r\n",
+            sm8845_usbcon_printf("[awdl-k] node %s rssi=%d rc=%d drops=%u\r\n",
                                  evs[i].kind == SHENG_AWDL_NODE_PRESENT ? "presence" : "absence",
-                                 evs[i].mac[0], evs[i].mac[1], evs[i].mac[2],
-                                 evs[i].mac[3], evs[i].mac[4], evs[i].mac[5],
                                  static_cast<int>(evs[i].rssi), static_cast<int>(rc),
                                  static_cast<unsigned>(drops));
         }
