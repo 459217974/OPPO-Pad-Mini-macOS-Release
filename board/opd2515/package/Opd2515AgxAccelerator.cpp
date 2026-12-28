@@ -1749,73 +1749,95 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
  * counted as busy, not waited for. No state of its own.
  */
 void
-AGXDeviceUserClient::memRow(uint64_t t)
+__attribute__((noinline)) AGXDeviceUserClient::memRow(uint64_t t)
 {
-	enum { kTop = 6 };
-	struct {
-		char name[20];
-		int pid;
-		uint64_t own, imp;
-		uint32_t bos;
-	} top[kTop];
-	uint64_t own_all = 0, imp_all = 0;
-	uint32_t clients = 0, busy = 0;
-	char line[512];
-	int at = 0;
+	enum { kTop = 6, kEntry = 75, kLine = kTop * kEntry };
+	/* Each item costs at most 75 bytes (19 name, 11 pid, two 14-digit MB counts,
+	 * 10 for the buffer count and 7 punctuation). The first item omits ", ". */
+	char line[kLine] = {};
+	const auto describe = [](char * line, uint64_t t) __attribute__((noinline)) {
+		struct Entry {
+			char name[20];
+			int pid;
+			uint64_t own, imp;
+			uint32_t bos;
+		};
+		/* Keep snapshots at the tail. Entry k starts at or beyond offset k * kEntry. */
+		static_assert(sizeof(Entry) <= kEntry);
+		char * slots = line + kLine - kTop * sizeof(Entry);
+		uint64_t own_all = 0, imp_all = 0;
+		uint32_t clients = 0, busy = 0;
+		size_t at = 0;
 
-	bzero(top, sizeof(top));
-	if (agx_clients_lock == NULL) {
-		return;
-	}
-	IOLockLock(agx_clients_lock);
-	for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
-		uint64_t own = 0, imp = 0;
-		uint32_t bos = 0;
-
-		clients++;
-		if (!IOLockTryLock(c->lock_)) {
-			busy++;
-			continue;
+		if (agx_clients_lock == NULL) {
+			return;
 		}
-		for (uint32_t i = 0; i < c->cap_; i++) {
-			if (c->bos_[i].handle == 0 || c->bos_[i].memory == NULL) {
+		IOLockLock(agx_clients_lock);
+		for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
+			uint64_t own = 0, imp = 0;
+			uint32_t bos = 0;
+
+			clients++;
+			if (!IOLockTryLock(c->lock_)) {
+				busy++;
 				continue;
 			}
-			bos++;
-			if (c->bos_[i].imported) {
-				imp += c->bos_[i].bytes;
-			} else {
-				own += c->bos_[i].bytes;
+			for (uint32_t i = 0; i < c->cap_; i++) {
+				if (c->bos_[i].handle == 0 || c->bos_[i].memory == NULL) {
+					continue;
+				}
+				bos++;
+				if (c->bos_[i].imported) {
+					imp += c->bos_[i].bytes;
+				} else {
+					own += c->bos_[i].bytes;
+				}
+			}
+			IOLockUnlock(c->lock_);
+			own_all += own;
+			imp_all += imp;
+			for (size_t k = 0; k < kTop; k++) {
+				char * slot = slots + k * sizeof(Entry);
+				Entry entry;
+				memcpy(&entry, slot, sizeof(entry));
+				if (own + imp > entry.own + entry.imp) {
+					memmove(slot + sizeof(entry), slot, (kTop - 1 - k) * sizeof(entry));
+					strlcpy(entry.name, c->name_, sizeof(entry.name));
+					entry.pid = c->pid_;
+					entry.own = own;
+					entry.imp = imp;
+					entry.bos = bos;
+					memcpy(slot, &entry, sizeof(entry));
+					break;
+				}
 			}
 		}
-		IOLockUnlock(c->lock_);
-		own_all += own;
-		imp_all += imp;
-		for (int k = 0; k < kTop; k++) {
-			if (own + imp > top[k].own + top[k].imp) {
-				memmove(&top[k + 1], &top[k], (kTop - 1 - k) * sizeof(top[0]));
-				strlcpy(top[k].name, c->name_, sizeof(top[k].name));
-				top[k].pid = c->pid_;
-				top[k].own = own;
-				top[k].imp = imp;
-				top[k].bos = bos;
+		IOLockUnlock(agx_clients_lock);
+		if (clients == 0) {
+			return;
+		}
+		for (size_t k = 0; k < kTop; k++) {
+			Entry entry;
+			memcpy(&entry, slots + k * sizeof(entry), sizeof(entry));
+			if (entry.own + entry.imp == 0) {
 				break;
 			}
+			/* The formatter, including its NUL, cannot reach the next unread slot. */
+			const size_t room = (k + 1) * kEntry - at;
+			int n = snprintf(line + at, room, "%s%s(%d) %llu+%llu/%u", k ? ", " : "", entry.name, entry.pid,
+			    entry.own >> 20, entry.imp >> 20, entry.bos);
+			if (n < 0 || static_cast<size_t>(n) >= room) {
+				return;
+			}
+			at += static_cast<size_t>(n);
 		}
-	}
-	IOLockUnlock(agx_clients_lock);
-	if (clients == 0) {
-		return;
-	}
-	for (int k = 0; k < kTop && top[k].own + top[k].imp != 0 && at < (int)sizeof(line) - 80; k++) {
-		at += snprintf(line + at, sizeof(line) - at, "%s%s(%d) %llu+%llu/%u", k ? ", " : "", top[k].name, top[k].pid,
-		    top[k].own >> 20, top[k].imp >> 20, top[k].bos);
-	}
-	if (at == 0) {
-		strlcpy(line, "none holds buffers", sizeof(line));
-	}
-	IOLog("icemem: t=%llu gpu clients %u (%u busy), own %llu MB + imported %llu MB; by process MB own+imported/bos: %s\n", t,
-	    clients, busy, own_all >> 20, imp_all >> 20, line);
+		if (at == 0) {
+			strlcpy(line, "none holds buffers", kLine);
+		}
+		IOLog("icemem: t=%llu gpu clients %u (%u busy), own %llu MB + imported %llu MB; by process MB own+imported/bos: %s\n", t,
+		    clients, busy, own_all >> 20, imp_all >> 20, line);
+	};
+	describe(line, t);
 }
 
 extern "C" void agx_mem_row(uint64_t t);
@@ -2078,6 +2100,27 @@ AGXDeviceUserClient::usbconDump(void)
 		sm8845_usbcon_printf("\r\n[agx] no clients\r\n");
 		return;
 	}
+	/* Snapshot under the client lock and format after dropping it. */
+	struct Timing {
+		uint32_t subs, waits, longw, wc, kfp, msubs, mskips, csubs, invw;
+		uint64_t mckb, lookNs, lookMaxNs, waitNs, cleanNs, cleanMaxNs;
+
+		__attribute__((noinline)) void print(const char * name, int pid) const
+		{
+			sm8845_usbcon_printf(
+			    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu)\r\n",
+			    name, pid, wc, kfp, subs,
+			    (unsigned long long)(subs ? (lookNs / 1000ull) / subs : 0ull),
+			    (unsigned long long)(lookMaxNs / 1000ull),
+			    csubs,
+			    (unsigned long long)(csubs ? (cleanNs / 1000ull) / csubs : 0ull),
+			    (unsigned long long)(cleanMaxNs / 1000ull),
+			    invw, waits,
+			    (unsigned long long)(waits ? (waitNs / 1000ull) / waits : 0ull),
+			    longw, msubs, mskips, (unsigned long long)mckb);
+		}
+	};
+
 	uint32_t total = 0, busy = 0;
 	uint64_t ownAll = 0;
 	uint64_t bhSync = __atomic_load_n(&agx_retire_q.sync_freed, __ATOMIC_RELAXED);
@@ -2103,16 +2146,10 @@ AGXDeviceUserClient::usbconDump(void)
 			busy++;
 			continue;
 		}
-		const uint32_t subs = c->submits_;
-		const uint32_t waits = c->waits_;
-		const uint32_t longw = c->waitsLong_;
-		const uint32_t wc = c->wcscan_;
-		const uint32_t kfp = c->kfp_;
-		const uint32_t msubs = c->mSubs_;
-		const uint32_t mskips = c->mSkips_;
-		const uint32_t csubs = c->cleanSubs_;
-		const uint32_t invw = c->invWalks_;
-		const uint64_t mckb = c->mCleanKb_;
+		Timing metrics = {
+			c->submits_, c->waits_, c->waitsLong_, c->wcscan_, c->kfp_, c->mSubs_, c->mSkips_, c->cleanSubs_,
+			c->invWalks_, c->mCleanKb_, 0, 0, 0, 0, 0,
+		};
 		const uint32_t made = c->made_;
 		AgxBoTally mem = {};
 		AgxBoSizes sizes = {};
@@ -2126,32 +2163,21 @@ AGXDeviceUserClient::usbconDump(void)
 				}
 			}
 		}
-		uint64_t lookNs = 0, lookMaxNs = 0, waitNs = 0, cleanNs = 0, cleanMaxNs = 0;
-		absolutetime_to_nanoseconds(c->look_, &lookNs);
-		absolutetime_to_nanoseconds(c->lookMax_, &lookMaxNs);
-		absolutetime_to_nanoseconds(c->waitAbs_, &waitNs);
-		absolutetime_to_nanoseconds(c->cleanAbs_, &cleanNs);
-		absolutetime_to_nanoseconds(c->cleanMax_, &cleanMaxNs);
+		absolutetime_to_nanoseconds(c->look_, &metrics.lookNs);
+		absolutetime_to_nanoseconds(c->lookMax_, &metrics.lookMaxNs);
+		absolutetime_to_nanoseconds(c->waitAbs_, &metrics.waitNs);
+		absolutetime_to_nanoseconds(c->cleanAbs_, &metrics.cleanNs);
+		absolutetime_to_nanoseconds(c->cleanMax_, &metrics.cleanMaxNs);
 		IOLockUnlock(c->lock_);
 		ownAll += mem.own;
 		/* every client, also one that never submitted: its buffers are wired all the same */
 		sm8845_usbcon_printf("[agx] %s(%d): bo=%u own=%lluK view=%lluK big=%lluK later=%lluK imp=%lluK made=%u\r\n", c->name_,
 		    c->pid_, mem.count, mem.own >> 10, mem.viewed >> 10, mem.largest >> 10, mem.later >> 10, mem.imported >> 10, made);
 		agx_sizes_row(&sizes);
-		if (subs == 0 && waits == 0) {
+		if (metrics.subs == 0 && metrics.waits == 0) {
 			continue;
 		}
-		sm8845_usbcon_printf(
-		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu)\r\n",
-		    c->name_, c->pid_, wc, kfp, subs,
-		    (unsigned long long)(subs ? (lookNs / 1000ull) / subs : 0ull),
-		    (unsigned long long)(lookMaxNs / 1000ull),
-		    csubs,
-		    (unsigned long long)(csubs ? (cleanNs / 1000ull) / csubs : 0ull),
-		    (unsigned long long)(cleanMaxNs / 1000ull),
-		    invw, waits,
-		    (unsigned long long)(waits ? (waitNs / 1000ull) / waits : 0ull),
-		    longw, msubs, mskips, (unsigned long long)mckb);
+		metrics.print(c->name_, c->pid_);
 	}
 	IOLockUnlock(agx_clients_lock);
 	opd2515_agx_cpulock(-1);
@@ -4781,6 +4807,8 @@ fail:
  */
 static uint8_t * agx_wire;              /* the tunnel's record: 8 bytes + the largest record (Submit's) */
 
+/* Keep the external method argument record off the stack frame holding the test state. */
+__attribute__((noinline))
 static IOReturn
 agx_call(IOUserClient * uc, uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t outSize)
 {
@@ -4858,15 +4886,37 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	IOMemoryMap * view[3] = { NULL, NULL, NULL };
 	volatile uint32_t * w[3] = { NULL, NULL, NULL };
 	uint32_t * host = NULL, refused = 0, i, live, ok = 0;
-	uint64_t at[3], t[2] = { 0, 0 }, st[2] = { 0, 0 }, ns = 0, began;
+	uint64_t * at, * t, st[2] = { 0, 0 }, ns = 0, began;
+	/* The per-test allocation owns the request and result arrays until all clients close. */
 	struct SelftestBuf {
 		AGXAbiMetadata meta;
 		AGXAbiDeviceInfo info;
 		uint32_t words[24];
+		struct {
+			AGXAbiFlexHdr h;
+			AGXAbiSubmitBuffer ib;
+			AGXAbiAccess acc[2];
+		} fx;
+		uint64_t at[3], t[2];
+		AGXAbiHandle h[3];
+		AGXAbiCpuMapReply cr[3];
+
+		__attribute__((noinline)) void report(AGXAccelerator * agx, uint32_t mode, AGXAbiU64 f1,
+		    AGXAbiU64 queue, AGXAbiU64 f2, uint64_t ns, uint32_t refused, const AGXAbiParams & q) const
+		{
+			IOLog("agx: selftest PASS %u (%s%s): open %#x, probe, Query (ABI %u, %u/%u bits, HostImport, max %llu MiB), DeviceInfo "
+			    "(chip %#x, GMEM %u MiB at %#llx, va %#llx+%#llx), 3 BOs + 1 import (%s) mapped, BO pages write-combined (default "
+			    "once freed), IB of 5 CP_MEM_WRITEs: fence %llu in %llu us, 8/8 words; queue %llu fence %llu, timestamps "
+			    "%llu..%llu, metadata, priority, note; %u refusals; close, double close; 2 connections%s\n", mode,
+			    mode == 3 ? "software stand-in" : "GPU", agx == NULL ? ", unpublished" : "", (unsigned)kAGXOpenType,
+			    q.abi_version, q.input_bits, q.output_bits, q.max_bo_bytes >> 20, info.chip_id, info.gmem_bytes >> 20,
+			    info.gmem_base, info.va_start, info.va_size, agx_imports[0] != 0 ? "persistent" : "plain", f1.value, ns / 1000,
+			    queue.value, f2.value, t[0], t[1], refused, agx != NULL ? "; 6 progress markers" : "");
+		}
 	};
 	AGXAbiParams q;
-	AGXAbiHandle h[3] = {}, imp = {}, h2 = {}, bh = {};
-	AGXAbiCpuMapReply cr[3];
+	AGXAbiHandle * h, imp = {}, h2 = {}, bh = {};
+	AGXAbiCpuMapReply * cr;
 	AGXAbiU64 u = {}, f1 = {}, f2 = {}, queue = {};
 	AGXAbiSubmit * s = NULL;
 	SelftestBuf * sb = NULL;
@@ -4881,13 +4931,18 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		r = kIOReturnNoMemory;
 		goto fail;
 	}
+	at = sb->at;
+	t = sb->t;
+	h = sb->h;
+	cr = sb->cr;
 	agx_soft_on = mode == 3;
 	AGX_EXPECT("open", agx_open(agx, &uc), kIOReturnSuccess);
 	step = "probe";
 	{
 		uint32_t probe[2] = { kAGXTunnelMagic, kAGXTunnelProbe }, n = 0;
 
-		if ((r = agx_selftest_call(uc, 0, probe, sizeof(probe), NULL, &n)) != kIOReturnSuccess ||
+		/* Direct requests use the same stack boundary as agx_call. */
+		[[clang::noinline]] if ((r = agx_selftest_call(uc, 0, probe, sizeof(probe), NULL, &n)) != kIOReturnSuccess ||
 		    (r = agx_selftest_call(uc, 255, probe, sizeof(probe), NULL, &n)) != kIOReturnSuccess) {
 			goto fail;
 		}
@@ -4930,7 +4985,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	if (q.input_bits != 39 || q.output_bits != 36 || q.max_bo_bytes == 0) {
 		goto fail;
 	}
-	AGX_EXPECT("Query (direct selector)", agx_selftest_call(uc, mQuery, NULL, 0, &q, &(i = sizeof(q))), kIOReturnSuccess);
+	[[clang::noinline]] AGX_EXPECT("Query (direct selector)", agx_selftest_call(uc, mQuery, NULL, 0, &q, &(i = sizeof(q))), kIOReturnSuccess);
 	bzero(&sb->info, sizeof(sb->info));
 	AGX_EXPECT("GetDeviceInfo", agx_call(uc, mGetDeviceInfo, NULL, 0, &sb->info, sizeof(sb->info)), kIOReturnSuccess);
 	step = "GetDeviceInfo's answer";
@@ -5083,7 +5138,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	}
 	{
 		AGXAbiPriority p = { 0, 2 }, bad = { 3, 0 };
-		AGXAbiNote note = { 1, 2, { 7, 9 } }, odd = { 9, 0, {} };
+		static const AGXAbiNote note = { 1, 2, { 7, 9 } }, odd = { 9, 0, {} };
 
 		AGX_EXPECT("SetPriority", agx_call(uc, mSetPriority, &p, sizeof(p), NULL, 0), kIOReturnSuccess);
 		AGX_EXPECT("SetPriority 3", agx_call(uc, mSetPriority, &bad, sizeof(bad), NULL, 0), kIOReturnBadArgument);
@@ -5136,7 +5191,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 		AGX_EXPECT("BoCpuUnmap wrong token", agx_call(uc, mBoCpuUnmap, &cu, sizeof(cu), NULL, 0), kIOReturnBadArgument);
 		AGX_EXPECT("BoFree leased", agx_call(uc, mBoFree, &h[1], sizeof(h[1]), NULL, 0), kIOReturnBusy);
 		AGX_EXPECT("unknown method", agx_call(uc, mSubmitManifestFlex + 1, NULL, 0, NULL, 0), kIOReturnUnsupported);
-		AGX_EXPECT("unknown selector", agx_selftest_call(uc, 40, NULL, 0, NULL, &(i = 0)), kIOReturnUnsupported);
+		[[clang::noinline]] AGX_EXPECT("unknown selector", agx_selftest_call(uc, 40, NULL, 0, NULL, &(i = 0)), kIOReturnUnsupported);
 	}
 
 	/*
@@ -5147,11 +5202,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	 * all three are unsupported.
 	 */
 	if ((q.flags & kAGXParamsManifestFlex) != 0) {
-		struct {
-			AGXAbiFlexHdr h;
-			AGXAbiSubmitBuffer ib;
-			AGXAbiAccess acc[2];
-		} fx;
+		auto & fx = sb->fx;
 		AGXAbiSubmit * ms = (AGXAbiSubmit *)(void *)m19;
 		AGXAbiAccess one = { imp.handle, 0, 1u | 3u << 30, 1ull << 63 | 8 };
 		AGXAbiWaitFence wf = { 0, 200000000ull };
@@ -5266,14 +5317,7 @@ agx_selftest2(AGXAccelerator * agx, uint32_t mode)
 	step = "nm fallback";
 	AGX_EXPECT("nm fallback", agx_nmfb_selftest() ? kIOReturnSuccess : kIOReturnInternalError, kIOReturnSuccess);
 	IOLog("agx: selftest nm fallback PASS: 1 end keeps NativeMetal, a working minute clears, 2 ends turn it off, not armed never\n");
-	IOLog("agx: selftest PASS %u (%s%s): open %#x, probe, Query (ABI %u, %u/%u bits, HostImport, max %llu MiB), DeviceInfo "
-	    "(chip %#x, GMEM %u MiB at %#llx, va %#llx+%#llx), 3 BOs + 1 import (%s) mapped, BO pages write-combined (default "
-	    "once freed), IB of 5 CP_MEM_WRITEs: fence %llu in %llu us, 8/8 words; queue %llu fence %llu, timestamps "
-	    "%llu..%llu, metadata, priority, note; %u refusals; close, double close; 2 connections%s\n", mode,
-	    mode == 3 ? "software stand-in" : "GPU", agx == NULL ? ", unpublished" : "", (unsigned)kAGXOpenType,
-	    q.abi_version, q.input_bits, q.output_bits, q.max_bo_bytes >> 20, sb->info.chip_id, sb->info.gmem_bytes >> 20,
-	    sb->info.gmem_base, sb->info.va_start, sb->info.va_size, agx_imports[0] != 0 ? "persistent" : "plain", f1.value, ns / 1000,
-	    queue.value, f2.value, t[0], t[1], refused, agx != NULL ? "; 6 progress markers" : "");
+	sb->report(agx, mode, f1, queue, f2, ns, refused, q);
 	goto out;
 fail:
 	IOLog("agx: selftest FAIL %u at %s (%#x)%s\n", mode, step, r, agx == NULL ? " (unpublished)" : "");

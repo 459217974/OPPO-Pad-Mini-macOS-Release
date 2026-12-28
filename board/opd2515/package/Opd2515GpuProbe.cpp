@@ -725,8 +725,9 @@ inline uint32_t bcmCmd(bool commit, bool valid, uint32_t x, uint32_t y) {
            ((x & 0x3fffu) << 14) | (y & 0x3fffu);
 }
 
+// Rail snapshots and bandwidth inputs are needed in separate phases of table construction.
 __attribute__((noinline))
-bool buildHfiTables() {
+static bool buildHfiPerformance() {
     ArcRail gfx = {"gfx.lvl", 0, {}, 0};
     ArcRail mx  = {"mx.lvl", 0, {}, 0};
     ArcRail cx  = {"cx.lvl", 0, {}, 0};
@@ -810,6 +811,11 @@ bool buildHfiTables() {
         gPerfMsg[at++] = kAlorGmuOpps[i - 1].mhz * 1000u;
     }
     gPerfWords = at;
+    return true;
+}
+
+__attribute__((noinline))
+static bool buildHfiBandwidth() {
 
     // BW table (SH0/16, MC0/4, ACV perfmode bit 2 >= 10687500 kB/s, CN0)
     struct BcmDef { const char *name; uint32_t buswidth; bool fixed; uint32_t perfmode; uint32_t perfmodeKbps; };
@@ -872,6 +878,11 @@ bool buildHfiTables() {
           gNumGpu, gGpuMhz[1], gGpuMhz[gNumGpu - 1], gNumGmu, gNumBw,
           gBwMsg[24], gBwMsg[25], gBwMsg[26], gBwMsg[6]);
     return true;
+}
+
+__attribute__((noinline))
+bool buildHfiTables() {
+    return buildHfiPerformance() && buildHfiBandwidth();
 }
 
 // ---- Firmware parsing ----
