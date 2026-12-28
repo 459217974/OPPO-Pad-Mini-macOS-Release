@@ -12,6 +12,7 @@
 //     (IOBufferMemoryDescriptor mapped zero-copy RO to Phase 4 CMIOExtension via clientMemoryForType(0)).
 //   - 100% lazy OFF at boot: zero power draw until explicitly started; full reverse teardown on stop.
 
+#include "Opd2515CameraCsid.h"
 #include "Opd2515CameraProto.h"
 #include "Opd2515CameraSensorTables.h"
 #include "Opd2515HwMon.h"
@@ -36,6 +37,7 @@ void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 }
 
 using namespace opd2515_cam;
+using namespace opd2515_cam_csid;
 
 namespace {
 
@@ -79,22 +81,9 @@ constexpr uint32_t kGdscCfgDownBit    = 1u << 15;
 // ---- CSID0 (csid1080) & TFE0 (mc_tfe1080) & CSIPHY (v2.4.1 / ivyfront) ----
 constexpr uint32_t kCsidRstCfg        = 0x108u;
 constexpr uint32_t kCsidRstCmd        = 0x10cu;
-constexpr uint32_t kCsidIrqCmd        = 0x110u;
 constexpr uint32_t kCsidRupCmd        = 0x114u;
 constexpr uint32_t kCsidAupCmd        = 0x118u;
 constexpr uint32_t kCsidRupAupCmd     = 0x11cu;
-constexpr uint32_t kCsidTopStatus     = 0x180u;
-constexpr uint32_t kCsidTopMask       = 0x184u;
-constexpr uint32_t kCsidTopClear      = 0x188u;
-constexpr uint32_t kCsidBufStatus     = 0x1a0u;
-constexpr uint32_t kCsidBufMask       = 0x1a4u;
-constexpr uint32_t kCsidBufClear      = 0x1a8u;
-constexpr uint32_t kCsidRxStatus      = 0x1b0u;
-constexpr uint32_t kCsidRxMask        = 0x1b4u;
-constexpr uint32_t kCsidRxClear       = 0x1b8u;
-constexpr uint32_t kCsidRdiStatus     = 0x224u;
-constexpr uint32_t kCsidRdiMask       = 0x228u;
-constexpr uint32_t kCsidRdiClear      = 0x22cu;
 constexpr uint32_t kCsidRxCfg0        = 0x880u;
 constexpr uint32_t kCsidRxCfg1        = 0x884u;
 constexpr uint32_t kCsidRdiCfg0       = 0x5480u;
@@ -102,7 +91,6 @@ constexpr uint32_t kCsidRdiCtrl       = 0x5488u;
 constexpr uint32_t kCsidRdiCfg1       = 0x5494u;
 constexpr uint32_t kCsidRdiPixStore   = 0x5498u;
 constexpr uint32_t kRdi0Bit           = 1u << 8;
-constexpr uint32_t kBufDoneRdi0       = 1u << 16;
 constexpr uint32_t kRdiSof            = 1u << 12;
 constexpr uint32_t kRdiEof            = 1u << 9;
 constexpr uint32_t kRdiRupDone        = 1u << 23;
@@ -1360,22 +1348,19 @@ void generatePatternFrame(uint8_t *slotBuf, uint32_t w, uint32_t h, uint32_t str
 __attribute__((noinline))
 bool pollCsidOnceLocked() {
     if (!gC.csid0.va) return false;
-    const uint32_t top = mmioRd32(gC.csid0.va, kCsidTopStatus);
-    const uint32_t buf = mmioRd32(gC.csid0.va, kCsidBufStatus);
-    const uint32_t rdi = mmioRd32(gC.csid0.va, kCsidRdiStatus);
-    const uint32_t rx  = mmioRd32(gC.csid0.va, kCsidRxStatus);
-    if ((top | buf | rdi | rx) == 0u) return false;
-    if (top) mmioWr32(gC.csid0.va, kCsidTopClear, top);
-    if (buf) mmioWr32(gC.csid0.va, kCsidBufClear, buf);
-    if (rdi) mmioWr32(gC.csid0.va, kCsidRdiClear, rdi);
-    if (rx)  mmioWr32(gC.csid0.va, kCsidRxClear,  rx);
-    mmioWr32(gC.csid0.va, kCsidIrqCmd, 1u);
-    if (rdi & kRdiSof)     gC.st.sofCnt++;
-    if (rdi & kRdiEof)     gC.st.eofCnt++;
-    if (rdi & kRdiRupDone) gC.st.rupCnt++;
-    gC.st.rxBits  |= rx;
-    gC.st.rdiBits |= rdi;
-    return (buf & kBufDoneRdi0) != 0u;
+    struct Io {
+        volatile uint8_t *va;
+        uint32_t rd(uint32_t off) { return mmioRd32(va, off); }
+        void wr(uint32_t off, uint32_t v) { mmioWr32(va, off, v); }
+    } io = { gC.csid0.va };
+    const Events e = acknowledge(io);
+    if ((e.top | e.buf | e.rdi | e.rx) == 0u) return false;
+    if (e.rdi & kRdiSof)     gC.st.sofCnt++;
+    if (e.rdi & kRdiEof)     gC.st.eofCnt++;
+    if (e.rdi & kRdiRupDone) gC.st.rupCnt++;
+    gC.st.rxBits  |= e.rx;
+    gC.st.rdiBits |= e.rdi;
+    return (e.buf & kBufDoneRdi0) != 0u;
 }
 
 __attribute__((noinline))
