@@ -204,6 +204,28 @@ enum OPDFocusVerdict: Equatable, Sendable {
     case unknown
 }
 
+/// AX can reject a subscription while the front application is launching. A focus read
+/// and a subscription have separate lifetimes: a read cannot replace a missing observer.
+struct OPDFocusSubscriptionRetry: Equatable, Sendable {
+    let pid: Int32
+    let generation: UInt64
+    let attempt: Int
+
+    func delay(cannotComplete: Bool) -> CFTimeInterval? {
+        guard cannotComplete else { return nil }
+        switch attempt {
+        case 0: return 0.15
+        case 1: return 0.45
+        case 2: return 1.0
+        default: return nil
+        }
+    }
+
+    func stillNeeded(generation current: UInt64, front: Int32?, active: Int32, enabled: Bool) -> Bool {
+        enabled && generation == current && pid > 0 && front == pid && active == 0
+    }
+}
+
 /// A web view may still own focus at lift, and its content process can be busy on the first followup.
 /// Only a transient AX failure warrants one more read. A successful non-text result ends the sequence.
 enum OPDTapFocusCheck: Equatable, Sendable {

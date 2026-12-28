@@ -56,6 +56,8 @@ final class OPDFocusMonitor {
     private weak var bridge: (any OPDKeyboardHID)?
 
     private var activePID: pid_t = 0
+    private var subscriptionGeneration: UInt64 = 0
+    private var subscriptionRetry: DispatchWorkItem?
     private var observer: AXObserver?
     private var observedApp: AXUIElement?
     private let systemWideElement: AXUIElement = AXUIElementCreateSystemWide()
@@ -232,6 +234,7 @@ final class OPDFocusMonitor {
             MainActor.assumeIsolated {
                 self?.cancelPendingDebounces()
                 self?.cancelSecureOffLooks()
+                self?.cancelSubscriptionRetry()
                 self?.manualShow.end()
                 self?.keyboard?.hide(animated: false, manual: false)
             }
@@ -239,7 +242,11 @@ final class OPDFocusMonitor {
         for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.screensDidWakeNotification] {
             workspaceObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let trigger = note.name == NSWorkspace.screensDidWakeNotification ? "wake" : "session_active"
-                MainActor.assumeIsolated { self?.evaluateCurrentFocus(trigger: trigger) }
+                MainActor.assumeIsolated {
+                    guard let self, self.isStarted else { return }
+                    if self.activePID == 0 { self.refreshSettingAndTrust() }
+                    self.evaluateCurrentFocus(trigger: trigger)
+                }
             })
         }
 
@@ -659,6 +666,7 @@ final class OPDFocusMonitor {
     }
 
     private func handleFrontAppChanged(pid: pid_t) {
+        guard isStarted else { return }
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == 0 || pid == myPID { return }
 
@@ -678,7 +686,31 @@ final class OPDFocusMonitor {
         }
     }
 
-    private func attachObserver(to pid: pid_t) {
+    private func cancelSubscriptionRetry() {
+        subscriptionGeneration &+= 1
+        subscriptionRetry?.cancel()
+        subscriptionRetry = nil
+    }
+
+    private func observerFailed(_ error: AXError, pid: pid_t, attempt: Int) {
+        activePID = 0
+        opdKbdPerfLog("[kbd-focus] observer pid=\(pid) not attached rc=\(error.rawValue) attempt=\(attempt)")
+        let retry = OPDFocusSubscriptionRetry(pid: pid, generation: subscriptionGeneration, attempt: attempt)
+        guard let delay = retry.delay(cannotComplete: error == .cannotComplete) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isStarted,
+                  retry.stillNeeded(generation: self.subscriptionGeneration,
+                                    front: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                    active: self.activePID, enabled: self.keyboard?.autoPopupEnabled == true),
+                  OPDKeyboardRemote.isOnConsole(OPDKeyboardRemote.currentSession), AXIsProcessTrusted() else { return }
+            self.subscriptionRetry = nil
+            self.attachObserver(to: pid, attempt: attempt + 1)
+        }
+        subscriptionRetry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attachObserver(to pid: pid_t, attempt: Int = 0) {
         detachObserver()
         activePID = pid
         var obs: AXObserver?
@@ -694,18 +726,15 @@ final class OPDFocusMonitor {
             }
         }, &obs)
 
-        // An app that is still launching refuses the observer (kAXErrorCannotComplete). activePID goes back to 0 so that
-        // the next tap or switch of the front app attaches again; otherwise that app sends no focus notification at all.
         guard err == .success, let obs else {
-            activePID = 0
+            observerFailed(err, pid: pid, attempt: attempt)
             return
         }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
         let focusErr = AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString, refcon)
         guard focusErr == .success || focusErr == .notificationAlreadyRegistered else {
-            opdKbdPerfLog("[kbd-focus] observer pid=\(pid) not attached rc=\(focusErr.rawValue)")
-            activePID = 0
+            observerFailed(focusErr, pid: pid, attempt: attempt)
             return
         }
         AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification as CFString, refcon)
@@ -713,9 +742,15 @@ final class OPDFocusMonitor {
 
         observer = obs
         observedApp = appElem
+        if attempt > 0 {
+            opdKbdPerfLog("[kbd-focus] observer pid=\(pid) attached attempt=\(attempt)")
+            // A field can take focus before registration succeeds. Do not interrupt a newer tap.
+            lookAtFocus(trigger: "observer_ready", allowHide: false, isPoll: true)
+        }
     }
 
     private func detachObserver() {
+        cancelSubscriptionRetry()
         if let obs = observer {
             if let appElem = observedApp {
                 AXObserverRemoveNotification(obs, appElem, kAXFocusedUIElementChangedNotification as CFString)

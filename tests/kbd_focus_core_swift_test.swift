@@ -109,6 +109,7 @@ struct KeyboardFocusCoreTest {
         testUserChoices()
         testLift()
         testTapFocusRetry()
+        testSubscriptionRetry()
         testDoubleTap()
         testAfterSecureInputOff()
         testPollDropsPromptLayout()
@@ -325,6 +326,22 @@ struct KeyboardFocusCoreTest {
         silenced.silenced = true
         check(silenced.look(lockPassword, lockHolder) == .keep, "hardware keyboard attached")
         check(silenced.look(desktopButton) == .hide, "hiding still works")
+    }
+
+    static func testSubscriptionRetry() {
+        let first = OPDFocusSubscriptionRetry(pid: 31, generation: 4, attempt: 0)
+        check(first.stillNeeded(generation: 4, front: 31, active: 0, enabled: true), "launch without a tap needs an observer")
+        check(!first.stillNeeded(generation: 5, front: 31, active: 0, enabled: true), "stopping or switching away and back invalidates the request")
+        check(!first.stillNeeded(generation: 4, front: 32, active: 0, enabled: true), "a different app is in front")
+        check(!first.stillNeeded(generation: 4, front: nil, active: 0, enabled: true), "no app in front")
+        check(!first.stillNeeded(generation: 4, front: 31, active: 31, enabled: true), "a tap already attached the observer")
+        check(!first.stillNeeded(generation: 4, front: 31, active: 0, enabled: false), "automatic keyboard is off")
+        for attempt in 0...5 {
+            let retry = OPDFocusSubscriptionRetry(pid: 31, generation: 4, attempt: attempt)
+            check(retry.delay(cannotComplete: false) == nil, "no repeated request for unsupported notifications")
+            let expected: CFTimeInterval? = attempt < 3 ? [0.15, 0.45, 1.0][attempt] : nil
+            check(retry.delay(cannotComplete: true) == expected, "at most three attempts after the first refusal")
+        }
     }
 
     static func testTapFocusRetry() {
