@@ -10,9 +10,70 @@ func check(_ cond: Bool, _ msg: String) {
     }
 }
 
+private func item(_ id: String, chinese: Bool, selected: Bool = false) -> OPDInputSourceItem {
+    OPDInputSourceItem(id: id, localizedName: id, shortName: id, isChinese: chinese, isSelected: selected)
+}
+
+private let abc = "com.apple.keylayout.ABC"
+private let opdPinyin = "org.unixnu.inputmethod.OPDRime.Pinyin"
+private let weChat = "com.tencent.inputmethod.wetype.pinyin"
+private let sogou = "com.sogou.inputmethod.sogou.pinyin"
+private let applePinyin = "com.apple.inputmethod.SCIM.ITABC"
+private let pressAndHold = "com.apple.PressAndHold"
+
+private func testOfferedSources() {
+    let withOPD = [
+        item(abc, chinese: false),
+        item(opdPinyin, chinese: true),
+        item(weChat, chinese: true, selected: true),
+        item(sogou, chinese: true),
+        item(applePinyin, chinese: true),
+        item(pressAndHold, chinese: false),
+        item("com.apple.CharacterPalette", chinese: false),
+    ]
+    let offered = OPDInputSourcePolicy.offeredSources(withOPD).map(\.id)
+    check(offered == [abc, opdPinyin, weChat, sogou, applePinyin],
+          "with OPD Pinyin installed every typing source stays, in order: \(offered)")
+
+    let withoutOPD = withOPD.filter { $0.id != opdPinyin }
+    let offeredWithout = OPDInputSourcePolicy.offeredSources(withoutOPD).map(\.id)
+    check(offeredWithout == [abc, weChat, sogou, applePinyin],
+          "without OPD Pinyin every typing source stays, in order: \(offeredWithout)")
+
+    check(OPDInputSourcePolicy.offeredSources([]).isEmpty, "no enabled sources")
+}
+
+private func testDeduplicateByID() {
+    let abcItem = OPDInputSourceItem(id: abc, localizedName: "ABC",
+                                     shortName: "ABC", isChinese: false, isSelected: false)
+    let pinyinItem = OPDInputSourceItem(id: opdPinyin, localizedName: "OPD Pinyin",
+                                        shortName: "OPD", isChinese: true, isSelected: true)
+    let repeated = [abcItem] + Array(repeating: pinyinItem, count: 6)
+    check(OPDInputSourceItem.uniqueByID(repeated) == [abcItem, pinyinItem],
+          "uniqueByID must offer selected Pinyin once")
+    let chosen = OPDInputSourcePolicy.offeredSources(repeated)
+    check(chosen == [abcItem, pinyinItem],
+          "offeredSources must offer selected Pinyin once")
+
+    let other = OPDInputSourceItem(id: "example.other", localizedName: pinyinItem.localizedName,
+                                   shortName: "Other", isChinese: true, isSelected: false)
+    let renamed = OPDInputSourceItem(id: abcItem.id, localizedName: "Later name",
+                                     shortName: "ABC", isChinese: false, isSelected: false)
+    check(OPDInputSourceItem.uniqueByID([pinyinItem, abcItem, pinyinItem, other, renamed]) == [pinyinItem, abcItem, other],
+          "Keep first occurrence and system order, even when distinct IDs share a name")
+    check(OPDInputSourcePolicy.offeredSources([pinyinItem, abcItem, pinyinItem, other, renamed]) == [pinyinItem, abcItem, other],
+          "offeredSources keeps first occurrence and system order")
+    check(chosen.filter(\.isSelected) == [pinyinItem], "A repeated active source gets one checkmark")
+    check(OPDInputSourcePolicy.globeHopLimit(sourceCount: chosen.count) == 2,
+          "Duplicate rows must not extend the Globe walk")
+    check(OPDInputSourceItem.uniqueByID([]).isEmpty, "An empty refresh must clear prior sources")
+}
+
 @main
 struct KbdInputSourceSwiftTestMain {
     static func main() {
+        testOfferedSources()
+        testDeduplicateByID()
         // (id, localized name, languages, Chinese?, spacebar name)
         let table: [(String, String, [String], Bool, String)] = [
             ("com.tencent.inputmethod.wetype.pinyin", "微信输入法", ["zh-Hans"], true, "微信输入法"),
@@ -40,6 +101,6 @@ struct KbdInputSourceSwiftTestMain {
         check(OPDInputSourcePolicy.globeHopLimit(sourceCount: 6) == 6, "every enabled source must be reachable")
         check(OPDInputSourcePolicy.globeHopLimit(sourceCount: 40) == 8, "the walk must stay short")
         check(OPDInputSourcePolicy.nextInputSourceUsage == 0x029D, "Globe usage")
-        print("PASS: kbd_input_source_swift_test (\(table.count) input sources, Globe hop limit)")
+        print("PASS: kbd_input_source_swift_test (\(table.count) input sources, offered sources, unique IDs, Globe hop limit)")
     }
 }

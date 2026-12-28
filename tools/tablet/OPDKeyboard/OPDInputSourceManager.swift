@@ -8,14 +8,6 @@ import Carbon
 import Combine
 import Foundation
 
-struct OPDInputSourceItem: Identifiable, Equatable {
-    let id: String
-    let localizedName: String
-    let shortName: String
-    let isChinese: Bool
-    let isSelected: Bool
-}
-
 @MainActor
 final class OPDInputSourceManager: ObservableObject {
     @Published private(set) var sources: [OPDInputSourceItem] = []
@@ -86,8 +78,6 @@ final class OPDInputSourceManager: ObservableObject {
         if let rawList = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] {
             for src in rawList {
                 guard let sid = stringProperty(src, key: kTISPropertyInputSourceID) else { continue }
-                // Skip non-typing utility modes if any appear
-                if sid.contains("PressAndHold") || sid.contains("CharacterPalette") { continue }
                 let fullName = stringProperty(src, key: kTISPropertyLocalizedName) ?? sid
                 let isZh = isChineseSource(id: sid, src: src)
                 let item = OPDInputSourceItem(
@@ -101,9 +91,9 @@ final class OPDInputSourceManager: ObservableObject {
             }
         }
 
-        sources = list
+        sources = OPDInputSourcePolicy.offeredSources(list)
         currentSourceID = curID
-        if let active = list.first(where: { $0.isSelected }) {
+        if let active = sources.first(where: { $0.isSelected }) {
             currentSourceName = active.shortName
             isChineseActive = active.isChinese
         } else if let curRef {
