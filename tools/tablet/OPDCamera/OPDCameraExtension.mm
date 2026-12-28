@@ -164,7 +164,7 @@ private:
     NSMutableArray<CMIOExtensionStreamFormat *> *fmts = [NSMutableArray array];
     CMTime frameDur = CMTimeMake(1, 30);
     for (const auto &dim : _fmtDims) {
-        const bool isHd = (dim.second >= 720u);
+        const bool isHd = formatIsBt709(dim.second);
         NSDictionary *fdExt = @{
             (id)kCVImageBufferColorPrimariesKey   : (id)kCVImageBufferColorPrimaries_ITU_R_709_2,
             (id)kCVImageBufferTransferFunctionKey : (id)kCVImageBufferTransferFunction_ITU_R_709_2,
@@ -333,7 +333,7 @@ private:
             updateIspAwb(&_isp, totalAwb);
             CVPixelBufferUnlockBaseAddress(pb, 0);
 
-            const bool isHd = (outH >= 720u);
+            const bool isHd = formatIsBt709(outH);
             CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
                                   kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
             CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,

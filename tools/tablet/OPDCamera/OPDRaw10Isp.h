@@ -46,20 +46,33 @@ static inline uint32_t clampU32(uint32_t v, uint32_t lo, uint32_t hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
-// Fast RGB8 -> BT.601 Video Range Luma Y ('420v': [16..235]).
-static inline uint8_t rgbToY601(uint32_t r, uint32_t g, uint32_t b) {
-    const int32_t y = ((66 * static_cast<int32_t>(r) + 129 * static_cast<int32_t>(g) +
-                        25 * static_cast<int32_t>(b) + 128) >> 8) + 16;
+// From 720 lines on a picture is BT.709, below that BT.601. The conversion here and the tag in OPDCameraExtension.mm
+// both ask this function: an app turns the picture back into RGB with the matrix named in the tag.
+static inline bool formatIsBt709(uint32_t dstH) {
+    return dstH >= 720u;
+}
+
+// RGB8 -> video range ('420v'), Q8. The luma weights add up to 220 (16..235), the chroma weights to 0, so that grey stays grey.
+struct YuvMatrix {
+    int32_t yR, yG, yB;
+    int32_t cbR, cbG, cbB;
+    int32_t crR, crG, crB;
+};
+static constexpr YuvMatrix kBt601 = { 66, 129, 25,   -38, -74, 112,   112,  -94, -18 };
+static constexpr YuvMatrix kBt709 = { 47, 157, 16,   -26, -86, 112,   112, -102, -10 };
+
+static inline uint8_t rgbToY(const YuvMatrix &m, uint32_t r, uint32_t g, uint32_t b) {
+    const int32_t y = ((m.yR * static_cast<int32_t>(r) + m.yG * static_cast<int32_t>(g) +
+                        m.yB * static_cast<int32_t>(b) + 128) >> 8) + 16;
     return static_cast<uint8_t>(y < 16 ? 16 : (y > 235 ? 235 : y));
 }
 
-// Fast RGB8 -> BT.601 Video Range Chroma Cb/Cr ('420v': [16..240]).
-static inline void rgbToCbCr601(uint32_t r, uint32_t g, uint32_t b,
-                                uint8_t *outCb, uint8_t *outCr) {
-    const int32_t cb = ((-38 * static_cast<int32_t>(r) - 74 * static_cast<int32_t>(g) +
-                         112 * static_cast<int32_t>(b) + 128) >> 8) + 128;
-    const int32_t cr = ((112 * static_cast<int32_t>(r) - 94 * static_cast<int32_t>(g) -
-                         18 * static_cast<int32_t>(b) + 128) >> 8) + 128;
+static inline void rgbToCbCr(const YuvMatrix &m, uint32_t r, uint32_t g, uint32_t b,
+                             uint8_t *outCb, uint8_t *outCr) {
+    const int32_t cb = ((m.cbR * static_cast<int32_t>(r) + m.cbG * static_cast<int32_t>(g) +
+                         m.cbB * static_cast<int32_t>(b) + 128) >> 8) + 128;
+    const int32_t cr = ((m.crR * static_cast<int32_t>(r) + m.crG * static_cast<int32_t>(g) +
+                         m.crB * static_cast<int32_t>(b) + 128) >> 8) + 128;
     *outCb = static_cast<uint8_t>(cb < 16 ? 16 : (cb > 240 ? 240 : cb));
     *outCr = static_cast<uint8_t>(cr < 16 ? 16 : (cr > 240 ? 240 : cr));
 }
@@ -201,6 +214,7 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
     const uint32_t gR = st->gainRQ10;
     const uint32_t gB = st->gainBQ10;
     const uint8_t *lut = st->gammaLut;
+    const YuvMatrix yuv = formatIsBt709(dstH) ? kBt709 : kBt601;
     AwbAccum acc = {};
 
     if ((rot == 0u || rot == 180u) && dstW == srcW && dstH == srcH) {
@@ -230,11 +244,11 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                     sampleBggrPairFromGroup(r10 + gOff, r11 + gOff, blackLevel, gR, gB, lut,
                                             &ra1, &ga1, &ba1, &rb1, &gb1, &bb1, nullptr);
 
-                    yRow0[x]     = rgbToY601(ra0, ga0, ba0);
-                    yRow0[x + 1] = rgbToY601(rb0, gb0, bb0);
-                    yRow1[x]     = rgbToY601(ra1, ga1, ba1);
-                    yRow1[x + 1] = rgbToY601(rb1, gb1, bb1);
-                    rgbToCbCr601((static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
+                    yRow0[x]     = rgbToY(yuv, ra0, ga0, ba0);
+                    yRow0[x + 1] = rgbToY(yuv, rb0, gb0, bb0);
+                    yRow1[x]     = rgbToY(yuv, ra1, ga1, ba1);
+                    yRow1[x + 1] = rgbToY(yuv, rb1, gb1, bb1);
+                    rgbToCbCr(yuv, (static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
                                  (static_cast<uint32_t>(ga0) + gb0 + ga1 + gb1 + 2u) >> 2,
                                  (static_cast<uint32_t>(ba0) + bb0 + ba1 + bb1 + 2u) >> 2,
                                  &uvRow[x], &uvRow[x + 1]);
@@ -249,11 +263,11 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                     sampleBggrPairFromGroup(r10 + gOff, r11 + gOff, blackLevel, gR, gB, lut,
                                             &ra1, &ga1, &ba1, &rb1, &gb1, &bb1, nullptr);
 
-                    yRow0[x]     = rgbToY601(rb0, gb0, bb0);
-                    yRow0[x + 1] = rgbToY601(ra0, ga0, ba0);
-                    yRow1[x]     = rgbToY601(rb1, gb1, bb1);
-                    yRow1[x + 1] = rgbToY601(ra1, ga1, ba1);
-                    rgbToCbCr601((static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
+                    yRow0[x]     = rgbToY(yuv, rb0, gb0, bb0);
+                    yRow0[x + 1] = rgbToY(yuv, ra0, ga0, ba0);
+                    yRow1[x]     = rgbToY(yuv, rb1, gb1, bb1);
+                    yRow1[x + 1] = rgbToY(yuv, ra1, ga1, ba1);
+                    rgbToCbCr(yuv, (static_cast<uint32_t>(ra0) + rb0 + ra1 + rb1 + 2u) >> 2,
                                  (static_cast<uint32_t>(ga0) + gb0 + ga1 + gb1 + 2u) >> 2,
                                  (static_cast<uint32_t>(ba0) + bb0 + ba1 + bb1 + 2u) >> 2,
                                  &uvRow[x], &uvRow[x + 1]);
@@ -365,11 +379,11 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                 sampleBggr2x2(raw, rawStride, sx[2], sy[2], blackLevel, gR, gB, lut, &rr[2], &gg[2], &bb[2], nullptr);
                 sampleBggr2x2(raw, rawStride, sx[3], sy[3], blackLevel, gR, gB, lut, &rr[3], &gg[3], &bb[3], nullptr);
 
-                yRow0[dx]     = rgbToY601(rr[0], gg[0], bb[0]);
-                yRow0[dx + 1] = rgbToY601(rr[1], gg[1], bb[1]);
-                yRow1[dx]     = rgbToY601(rr[2], gg[2], bb[2]);
-                yRow1[dx + 1] = rgbToY601(rr[3], gg[3], bb[3]);
-                rgbToCbCr601((static_cast<uint32_t>(rr[0]) + rr[1] + rr[2] + rr[3] + 2u) >> 2,
+                yRow0[dx]     = rgbToY(yuv, rr[0], gg[0], bb[0]);
+                yRow0[dx + 1] = rgbToY(yuv, rr[1], gg[1], bb[1]);
+                yRow1[dx]     = rgbToY(yuv, rr[2], gg[2], bb[2]);
+                yRow1[dx + 1] = rgbToY(yuv, rr[3], gg[3], bb[3]);
+                rgbToCbCr(yuv, (static_cast<uint32_t>(rr[0]) + rr[1] + rr[2] + rr[3] + 2u) >> 2,
                              (static_cast<uint32_t>(gg[0]) + gg[1] + gg[2] + gg[3] + 2u) >> 2,
                              (static_cast<uint32_t>(bb[0]) + bb[1] + bb[2] + bb[3] + 2u) >> 2,
                              &uvRow[dx], &uvRow[dx + 1]);
