@@ -87,7 +87,10 @@ private:
 };
 class IOMemoryDescriptor : public OSObject {
 public:
-    IOMemoryMap *createMappingInTask(task_t task, uint64_t, IOOptionBits) { return new IOMemoryMap(task); }
+    static inline bool failMap = false;
+    IOMemoryMap *createMappingInTask(task_t task, uint64_t, IOOptionBits) {
+        return failMap ? nullptr : new IOMemoryMap(task);
+    }
 };
 class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
 public:
@@ -107,7 +110,11 @@ private:
 /* A queue of `room` messages, whatever their size. */
 class IOSharedDataQueue : public OSObject {
 public:
-    static IOSharedDataQueue *withCapacity(uint32_t) { return new IOSharedDataQueue; }
+    struct Queue { UInt32 head = 0u, tail = 0u; } positions;
+    Queue *dataQueue = &positions;
+    unsigned notifications = 0u;
+    bool initWithCapacity(UInt32) { return true; }
+    void sendDataAvailableNotification() { ++notifications; }
     IOMemoryDescriptor *getMemoryDescriptor() { return new IOMemoryDescriptor; }
     bool enqueue(void *, uint32_t) { return room > 0 && room--; }
     void setNotificationPort(mach_port_t) {}

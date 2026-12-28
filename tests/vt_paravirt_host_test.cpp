@@ -126,7 +126,32 @@ static void testCloseEndsWaitForRoom() {
     delete h;
 }
 
+// A reply can arrive between the last dequeue and selector 4. A full port can lose the first announcement.
+static void testUnreadAtDrain() {
+    Client *c = openClient();
+    Host *h = static_cast<Host *>(c->host);
+    assert(call(c, 4, {}) == kIOReturnSuccess);
+    IOMemoryDescriptor::failMap = true;
+    assert(call(c, 0, {0x4000}) == kIOReturnNoMemory && !c->queue && gOpener.mappings == 0);
+    IOMemoryDescriptor::failMap = false;
+    assert(c->registerNotificationPort(1, 0, 0) == kIOReturnSuccess);
+    auto *q = c->queue;
+    assert(q && call(c, 4, {}) == kIOReturnSuccess && q->notifications == 0u);
+    q->positions.tail = 64u;
+    assert(call(c, 4, {}) == kIOReturnSuccess && q->notifications == 1u);
+    q->positions.head = 64u;
+    assert(call(c, 4, {}) == kIOReturnSuccess && q->notifications == 1u);
+    q->positions.tail = 16u; // wrapped, still unread
+    assert(call(c, 4, {}) == kIOReturnSuccess && q->notifications == 2u);
+    assert(c->clientClose() == kIOReturnSuccess);
+    assert(call(c, 4, {}) == kIOReturnSuccess && q->notifications == 2u);
+    c->release();
+    assert(gOpener.mappings == 0);
+    delete h;
+}
+
 int main() {
+    testUnreadAtDrain();
     testCloseUnderCall();
     testCloseEndsWaitForRoom();
     std::printf("PASS: vt_paravirt_host_test (a close under a call of another process waits for it; late calls refused, nothing mapped)\n");

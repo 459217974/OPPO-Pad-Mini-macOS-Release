@@ -12,7 +12,7 @@
 //               larger message, page rounded, before it is written).
 //   selector 1  structure in: a guest UUID (16 bytes) a session registers; selector 2 deregisters it.
 //   selector 3  scalars {length, IOSurface IDs (up to 5)} -> {status}: the message of `length` bytes now in the send buffer.
-//   selector 4  no arguments: the queue was drained (after the notification's dequeue loop).
+//   selector 4  no arguments: the queue was drained (after the notification's dequeue loop). What came since is announced again.
 //   notification port type 0: the queue's (IODataQueueAllocateNotificationPort; each dequeue takes at most 16 KiB).
 // A message (VTParavirtualizationCreateMessageAndByteStream) is a FigAtom 'vtpv' of 48 bytes, big endian: its size and type,
 // the message type (a FourCC), flags, the guest UUID, a request ID and 8 reserved bytes; atoms of serialized CF types and
@@ -32,6 +32,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSharedDataQueue.h>
+#include <IOKit/IODataQueueShared.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
@@ -67,6 +68,7 @@ volatile uint32_t vt_paravirt_selectors[8];
 // 3 the send buffer, 4 its mapping, 5 too large); clients closed.
 volatile uint32_t vt_paravirt_notify_calls, vt_paravirt_notify_type, vt_paravirt_notify_result, vt_paravirt_buffer_fail;
 volatile uint32_t vt_paravirt_closes;
+volatile uint32_t vt_paravirt_again; // notifications repeated for unread replies
 volatile uint32_t vt_paravirt_late;   // calls on a connection that was closed already
 Record vt_paravirt_log[LogEntries];   // the last messages, of every process
 volatile uint64_t vt_paravirt_capture_pa;
@@ -111,6 +113,20 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
 
+// An unread reply can outlive its notification. Selector 4 gives the guest another chance to drain the queue.
+class VtGuestQueue : public IOSharedDataQueue {
+    OSDeclareDefaultStructors(VtGuestQueue)
+public:
+    static VtGuestQueue *make(UInt32 size) {
+        VtGuestQueue *q = OSTypeAlloc(VtGuestQueue);
+        if (q && !q->initWithCapacity(size)) OSSafeReleaseNULL(q);
+        return q;
+    }
+    bool unread() const { return __atomic_load_n(&dataQueue->head, __ATOMIC_ACQUIRE) != __atomic_load_n(&dataQueue->tail, __ATOMIC_ACQUIRE); }
+    void announce() { sendDataAvailableNotification(); }
+};
+OSDefineMetaClassAndStructors(VtGuestQueue, IOSharedDataQueue)
+
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
     typedef IOUserClient super;
@@ -118,11 +134,12 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOLock *lock;         // the calls, one at a time (but selector 4), and `host`
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
-    IOSharedDataQueue *queue;
+    VtGuestQueue *queue;
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
     bool closing;         // set under sendLock in clientClose() to wake any backpressured sendToGuest()
+    bool isClosing() const { return __atomic_load_n(&closing, __ATOMIC_ACQUIRE); }
     void *host;
     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
 
@@ -159,7 +176,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
     vt_paravirt_closes = vt_paravirt_closes + 1;
     if (sendLock) {
         IOLockLock(sendLock);
-        closing = true;
+        __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
         IOLockWakeup(sendLock, &queue, false);
         IOLockUnlock(sendLock);
     }
@@ -196,12 +213,19 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes) { vt_paravirt_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!queue) { vt_paravirt_buffer_fail = 1; return kIOReturnNoMemory; }
-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
+        VtGuestQueue *fresh = VtGuestQueue::make(QueueBytes);
+        if (!fresh) { vt_paravirt_buffer_fail = 1; return kIOReturnNoMemory; }
+        IOMemoryDescriptor *memory = fresh->getMemoryDescriptor();
         queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
-        if (!queueMap) { vt_paravirt_buffer_fail = 2; return kIOReturnNoMemory; }
+        if (!queueMap) {
+            vt_paravirt_buffer_fail = 2;
+            OSSafeReleaseNULL(fresh);
+            return kIOReturnNoMemory;
+        }
+        IOLockLock(sendLock);
+        queue = fresh;
+        IOLockUnlock(sendLock);
     }
     if (!send || size > capacity) {
         IOBufferMemoryDescriptor *buffer =
@@ -247,19 +271,19 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
-    bool sent = self->queue && !self->closing && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
-    if (!sent && self->queue && !self->closing) {
+    bool sent = self->queue && !self->isClosing() && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    if (!sent && self->queue && !self->isClosing()) {
         // Backpressure instead of silently dropping chunks of multi-piece Eemt messages when the
         // guest's dequeue loop lags behind a burst of large IDR frames. Woken immediately by
         // selector 4 (queue drained) or clientClose(), and bounded at 200ms with 2ms polls so a
         // wedged guest can never deadlock the host.
         AbsoluteTime deadline;
         clock_interval_to_deadline(200, kMillisecondScale, &deadline);
-        while (!sent && self->queue && !self->closing && mach_absolute_time() < deadline) {
+        while (!sent && self->queue && !self->isClosing() && mach_absolute_time() < deadline) {
             AbsoluteTime step;
             clock_interval_to_deadline(2, kMillisecondScale, &step);
             IOLockSleepDeadline(self->sendLock, &self->queue, step, THREAD_UNINT);
-            if (!self->queue || self->closing) break;
+            if (!self->queue || self->isClosing()) break;
             sent = self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
         }
     }
@@ -277,12 +301,16 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
     if (selector == 4) {
         IOLockLock(sendLock);
         IOLockWakeup(sendLock, &queue, false);
+        if (queue && !isClosing() && queue->unread()) {
+            __atomic_fetch_add(&vt_paravirt_again, 1u, __ATOMIC_RELAXED);
+            queue->announce();
+        }
         IOLockUnlock(sendLock);
         return kIOReturnSuccess;
     }
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
-    if (closing) {
+    if (isClosing()) {
         IOLockUnlock(lock);
         vt_paravirt_late = vt_paravirt_late + 1;
         return kIOReturnNotAttached;
@@ -320,7 +348,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     if (type != 0) { vt_paravirt_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
     IOLockLock(lock);
     IOReturn result = kIOReturnNotReady;
-    if (closing) {
+    if (isClosing()) {
         IOLockUnlock(lock);
         vt_paravirt_late = vt_paravirt_late + 1;
         vt_paravirt_notify_result = kIOReturnNotAttached;
@@ -331,8 +359,13 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
         result = buffers(FirstSendBytes, out);
     }
     if (queue) {
-        queue->setNotificationPort(port);
-        result = kIOReturnSuccess;
+        IOLockLock(sendLock);
+        if (isClosing()) result = kIOReturnNotAttached;
+        else {
+            queue->setNotificationPort(port);
+            result = kIOReturnSuccess;
+        }
+        IOLockUnlock(sendLock);
     }
     IOLockUnlock(lock);
     vt_paravirt_notify_result = uint32_t(result);
