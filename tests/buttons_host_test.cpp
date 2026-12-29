@@ -313,6 +313,16 @@ void testWakePressUnreadableKey() {
 }
 
 // macOS's display on lights only a panel that went off for macOS and has not changed since.
+void testScreenSource() {
+    for (int lid = -1; lid <= 1; ++lid) {
+        CHECK(allowsScreenAction(true, ScreenSource::Automatic, lid));
+        CHECK(allowsScreenAction(false, ScreenSource::Automatic, lid) == (lid != 1));
+        CHECK(allowsScreenAction(false, ScreenSource::Key, lid));
+        CHECK(allowsScreenAction(false, ScreenSource::PowerToggle, lid));
+        CHECK(allowsScreenAction(true, ScreenSource::PowerToggle, lid));
+    }
+}
+
 void testMacLightsPanel() {
     CHECK(macLightsPanel(true, 7u, 7u));
     CHECK(!macLightsPanel(false, 7u, 7u)); // already on
@@ -372,9 +382,10 @@ int main() {
     testDarkPanel();
     testUnreadableKey();
     testClockBackwards();
+    testScreenSource();
     testMacLightsPanel();
     testVolumeKeysSwapped();
     testVolumePress();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, macOS's display on, dynamic volume keys)");
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, cover at wake, macOS's display on, dynamic volume keys)");
     return 0;
 }

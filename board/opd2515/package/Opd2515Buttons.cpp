@@ -54,6 +54,7 @@ extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" bool opd2515_sys_asleep(void);
+extern "C" int  opd2515_sensors_lid_closed(void);
 extern "C" bool opd2515_idle_sleep_button_display(uint64_t buttonAt, bool relight);
 
 namespace {
@@ -335,10 +336,12 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet, 
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason, bool powerKey = false) {
+void applyScreenOffState(bool wantOff, const char *reason,
+                         opd2515_buttons::ScreenSource source = opd2515_buttons::ScreenSource::Key) {
     if (!gScreenLock) return;
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, false, powerKey);
+    if (opd2515_buttons::allowsScreenAction(wantOff, source, opd2515_sensors_lid_closed()))
+        applyScreenOffHardwareLocked(wantOff, reason, false, source == opd2515_buttons::ScreenSource::PowerToggle);
     IOLockUnlock(gScreenLock);
 }
 
@@ -388,7 +391,7 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
             uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
             if (pm == kPwrToggle) {
                 bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
-                applyScreenOffState(!wasOff && !onlyLights, "btn", true);
+                applyScreenOffState(!wasOff && !onlyLights, "btn", opd2515_buttons::ScreenSource::PowerToggle);
             } else if (pm == kPwrWake) {
                 if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
                 else opd2515_kbd_send_wake();
@@ -747,7 +750,7 @@ void btnAutoInitThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
-    applyScreenOffState(off != 0, reason);
+    applyScreenOffState(off != 0, reason, opd2515_buttons::ScreenSource::Automatic);
 }
 
 // The system sleeps now. macOS leaves the panel on when it sleeps for a closed cover or from the Apple menu. The keys
@@ -794,7 +797,9 @@ extern "C" bool opd2515_buttons_follow_mac_display(bool on) {
     uint64_t keyAt = opd2515_buttons_key_off_since();
     const bool keyWake = on && off && keyAt && opd2515_idle_sleep_button_display(keyAt, true) &&
         __atomic_compare_exchange_n(&gButtonOffAt, &keyAt, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    const bool change = on ? keyWake || opd2515_buttons::macLightsPanel(off, gMacOffEpoch, epoch) : !off;
+    const bool allowed = opd2515_buttons::allowsScreenAction(!on, opd2515_buttons::ScreenSource::Automatic,
+                                                              opd2515_sensors_lid_closed());
+    const bool change = on ? allowed && (keyWake || opd2515_buttons::macLightsPanel(off, gMacOffEpoch, epoch)) : !off;
     if (change) {
         applyScreenOffHardwareLocked(!on, "macos", true);
         if (!on) gMacOffEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);

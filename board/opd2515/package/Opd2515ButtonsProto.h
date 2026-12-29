@@ -90,6 +90,14 @@ inline void pressStartStep(PressStart &s, bool down, bool wasDown, bool pressed,
     if (down && !wasDown && !pressed) s.dark = screenOff;
 }
 
+// A queued wake may run after the cover worker has already blanked the panel.
+// A direct key press still works if the cover sensor is stuck or disabled.
+enum class ScreenSource : uint8_t { Key, PowerToggle, Automatic };
+
+constexpr bool allowsScreenAction(bool wantOff, ScreenSource source, int lid) {
+    return wantOff || source != ScreenSource::Automatic || lid != 1;
+}
+
 // macOS's display on lights the panel only if it went off for macOS (its display off, or the blank on the way into sleep)
 // and has not changed since: a press of the power key changes it, and macOS never undoes that. `epoch` counts the panel's
 // changes, `macOffEpoch` is the count after the latest one made for macOS.
