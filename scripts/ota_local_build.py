@@ -1208,6 +1208,7 @@ def build_from_source_tarball(
         env = dict(os.environ)
         env.pop("SDKROOT", None)
         env["LC_ALL"] = "C"
+        env["OPD2515_REQUIRE_GPU_FW"] = "1"
         path_parts = [str(llvm_bin), str(dtc_bin.parent), env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]
         env["PATH"] = ":".join(dict.fromkeys(p for p in path_parts if p))
         if release:

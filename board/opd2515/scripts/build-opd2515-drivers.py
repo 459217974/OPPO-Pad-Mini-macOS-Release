@@ -3160,6 +3160,7 @@ gpu_fw_symbols = {
 }
 gpu_fw_obj = None
 gpu_fw_pinned = {}
+gpu_fw_required = os.environ.get('OPD2515_REQUIRE_GPU_FW') == '1'
 if gpu_fw_pins.is_file():
     parsed_pins = read_pins(gpu_fw_pins)
     require(set(parsed_pins) == set(gpu_fw_symbols), f'{gpu_fw_pins}: incomplete firmware pins')
@@ -3195,7 +3196,10 @@ if gpu_fw_pins.is_file():
         compile_c(fw_c_path, gpu_fw_obj, ('-mgeneral-regs-only',), werror=True)
         print(f'OPD2515 GPU Firmware: pinned & linked {len(gpu_fw_pinned)} images ({total_fw_bytes} B)')
     else:
+        require(not gpu_fw_required, f'{gpu_fw_dir}: incomplete required GPU firmware')
         print(f'OPD2515 GPU Firmware: {gpu_fw_dir} incomplete; linking weak empty defaults')
+elif gpu_fw_required:
+    raise SystemExit(f'{gpu_fw_pins}: missing required GPU firmware pins')
 
 wifi_bdf_pins = board_dir / 'configs/wifi-bdf.pins'
 wifi_bdf_dir = Path(os.environ.get('OPD2515_WIFI_BDF_DIR') or str(repo_root / 'inputs/wifi-bdf'))

@@ -35,7 +35,7 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = ROOT.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from firmware_pins import matches_pin, read_pins
+from firmware_pins import fingerprint_file, matches_pin, read_pins
 PKG_DIR = ROOT / "board/opd2515/package"
 WIFI_CPP = PKG_DIR / "Opd2515Wifi.cpp"
 STAGE6_CPP = PKG_DIR / "Opd2515Stage6.cpp"
@@ -407,6 +407,52 @@ def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
     return errs
 
 
+def _gpu_firmware_report_errors(
+    output: Path, obj: Path, pins: dict[str, list[tuple[str, int | None]]],
+) -> list[str]:
+    """Require a complete pin report and the matching GPU object in the driver archive."""
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return obj
+
+    report = output / "build-report.json"
+    archive = output / "libNativeLegacyDisplay.late.a"
+    for path in (report, archive, obj):
+        if not path.is_file():
+            return [f"Gate B: missing GPU firmware build output {path}"]
+    try:
+        record = json.loads(report.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError) as err:
+        return [f"Gate B: cannot read GPU firmware build report {report}: {err}"]
+    entries = record.get("gpu_firmware_pinned") if isinstance(record, dict) else None
+    if not isinstance(entries, dict) or not entries or set(entries) != set(pins):
+        return [f"Gate B: incomplete GPU firmware list in {report}"]
+    for name, variants in pins.items():
+        item = entries[name]
+        if (not isinstance(item, dict) or type(item.get("bytes")) is not int
+                or not isinstance(item.get("sha256"), str)
+                or not matches_pin(variants, item["sha256"], item["bytes"])):
+            return [f"Gate B: GPU firmware build report SHA256/size mismatch for {name}"]
+    try:
+        digest, size = fingerprint_file(archive)
+    except OSError as err:
+        return [f"Gate B: cannot read {archive}: {err}"]
+    if not size or record.get("archive_sha256") != digest:
+        return [f"Gate B: GPU firmware report does not match {archive}"]
+    try:
+        members = subprocess.check_output(["ar", "-t", archive], stderr=subprocess.PIPE).splitlines()
+        if members.count(os.fsencode(obj.name)) != 1:
+            return [f"Gate B: expected exactly one {obj.name} in {archive}"]
+        embedded = subprocess.check_output(["ar", "-p", archive, obj.name], stderr=subprocess.PIPE)
+        if not embedded or embedded != obj.read_bytes():
+            return [f"Gate B: {obj.name} differs from its archive member"]
+    except (OSError, subprocess.CalledProcessError) as err:
+        return [f"Gate B: cannot verify GPU firmware in {archive}: {err}"]
+    return []
+
+
 def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = False):
     print("[Gate B] Stock qca_cld3_wcn7750.ko cross-check, .pins & zero-silence audit...")
     capture_root = None if public_mode else find_capture_root()
@@ -580,6 +626,8 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
         except (OSError, ValueError) as err:
             errs.append(f"Gate B: invalid firmware pins {pins_file.name}: {err}")
             continue
+        if pins_file == GPU_FW_PINS:
+            errs.extend(_gpu_firmware_report_errors(BUILD_DIR / "native-legacy-display", req_obj, pins))
         for fname, variants in pins.items():
             inp = inputs_dir / fname
             if not inp.is_file():
@@ -1797,6 +1845,7 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDUpdater/build_and_install.sh",
         ]),
         ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
+        ("test_preflight_gpu", "tests/test_preflight_gpu.py", ["scripts/preflight_audit.py", "scripts/firmware_pins.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_android_partition", "tests/test_android_partition.py",
          ["scripts/android_partition.py", "scripts/build_shngroot.py", "tests/persist_overlay_image.cpp"]),

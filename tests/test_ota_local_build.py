@@ -462,6 +462,8 @@ class OtaDefconfigCacheTests(unittest.TestCase):
         def spy(cmd, *args, **kwargs):
             if isinstance(cmd, list) and cmd[:1] == ["./unixnu"]:
                 locales[cmd[1]] = kwargs["env"].get("LC_ALL")
+                if cmd[1] in ("kernel", "payload"):
+                    self.assertEqual(kwargs["env"].get("OPD2515_REQUIRE_GPU_FW"), "1")
                 if cmd[1] == "kernel":
                     self.assertFalse(localized_zh.exists())
                     self.assertFalse(localized_gb.exists())
