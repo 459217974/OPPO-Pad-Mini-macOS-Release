@@ -4,10 +4,11 @@
 //
 // The chip keeps two copies: `flash`, which survives everything, and `cache`, which a reset may drop. Every scenario checks
 // what the driver reports as written against `flash`, so data that was lost without an error fails the test.
-// The clock runs at normal speed, and 200 times faster while a command hangs or a reset is made to fail.
+// Hangs run at 200x wall time. Scripted synchronous resets advance on polls and explicit delays.
 #undef NDEBUG
 #include "ufs_sim_kernel.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -78,13 +79,29 @@ std::mutex gTimeM;
 uint64_t gTimeNs = 1000000000ull;
 std::chrono::steady_clock::time_point gTimeAt = std::chrono::steady_clock::now();
 int gFast = 0;
+bool gSteppedReset = false; // protected by gTimeM
+thread_local bool tSteppedReset = false;
 
 uint64_t timeLocked() {
     const auto now = std::chrono::steady_clock::now();
-    gTimeNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - gTimeAt).count()) * (gFast > 0 ? 200u : 1u);
+    if (gSteppedReset) {
+        if (tSteppedReset) gTimeNs += 1000u; // one microsecond per poll, including busy waits
+    } else {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - gTimeAt);
+        gTimeNs += uint64_t(elapsed.count()) * (gFast > 0 ? 200u : 1u);
+    }
     gTimeAt = now;
     return gTimeNs;
 }
+// The scripted controller answers synchronously on the reset thread. Its polls and
+// delays advance the shared clock. Host preemption does not consume a simulated timeout.
+void stepResetClock(bool enabled) {
+    std::lock_guard<std::mutex> l(gTimeM);
+    assert(gSteppedReset == tSteppedReset);
+    timeLocked();
+    gSteppedReset = tSteppedReset = enabled;
+}
+
 void fast(int by) {
     std::lock_guard<std::mutex> l(gTimeM);
     timeLocked();
@@ -163,8 +180,10 @@ struct Sim {
     std::function<Act(const Cmd &)> act;
     bool deviceResets = true, dropsCache = true;
     bool paused = false; // the device takes commands and answers none
+    bool pauseInInit = false;
     int linkFails = 0, hceSticks = 0, initBusyReads = 0;
     bool stallNextInit = false;
+    bool scriptedReset = false;
     bool shuffle = false;
     std::mt19937 rng{12345};
     std::map<uint64_t, Block> *store(uint8_t lun) { return lun == 4 ? &lun4 : &flash; }
@@ -297,6 +316,7 @@ void bell(uint32_t slot) {
     const bool reset = slot == (gArgs.count("ufs-qd") ? gArgs["ufs-qd"] : 16u);
     g.dbr |= 1u << slot;
     g.peak = std::max(g.peak, opd_ufs_popcount32(g.dbr));
+    if (!reset && tSteppedReset) stepResetClock(false); // asynchronous commands use the running clock
     if (reset) {
         assert(opd_ufs_reset_permitted(u, opd_ufs_utrd_dw0(false, false)));
         g.resetOps.push_back(u[0] == 0x16 ? uint8_t(0x80 | u[12]) : u[0] == 0 ? 0xff : u[16]);
@@ -321,6 +341,12 @@ void bell(uint32_t slot) {
         }
         r[23] = u[12] == 0x03 ? (u[13] == 0x02 ? 0x11 : 0x05) : (g.initFlag ? 1 : 0);
         if (u[12] == 0x05 && !g.initStalled) {
+            if (g.initBusyReads > 0 && g.pauseInInit) {
+                // Model a 10 ms host deschedule during the finite busy interval, without sleeping.
+                std::lock_guard<std::mutex> l(gTimeM);
+                gTimeAt -= std::chrono::milliseconds(10);
+                g.pauseInInit = false;
+            }
             if (g.initBusyReads > 0) --g.initBusyReads;
             else g.initFlag = false;
         }
@@ -375,6 +401,7 @@ void uicCommand(uint32_t command) {
 void setHce(uint32_t v) {
     if (v == 0) {
         assert(sm8845_ufs_get_inflight() != 0u); // what the memory clock and the sleep path look at
+        if (g.scriptedReset && !tSteppedReset) stepResetClock(true);
         ++g.hceOff;
         if (g.hceSticks > 0) {
             --g.hceSticks;
@@ -646,6 +673,7 @@ void resetFailsThreeTimes() {
     assert(put(0, 1, true));
     g.hceSticks = 1;        // first attempt cannot stop the controller
     g.linkFails = 3;        // second attempt exhausts the link retries
+    g.scriptedReset = true;
     g.stallNextInit = true; // third attempt cannot clear fDeviceInit
     g.initBusyReads = 2;    // fourth attempt sees a finite busy interval
     hang(0x8a, kData + 5);
@@ -653,6 +681,10 @@ void resetFailsThreeTimes() {
     unhang();
     assert(logged("reset try 1: does not stop") && logged("reset try 2: no link") && logged("reset try 3: fDeviceInit stays set"));
     assert(!g.initFlag && !g.initStalled && g.initBusyReads == 0);
+    assert(!tSteppedReset);
+    // The successful NOP and set are followed by three busy replies, a clear one and the attribute read.
+    const std::vector<uint8_t> ready = {0xff, 0x86, 0x85, 0x85, 0x85, 0x85, 0x83};
+    assert(std::search(g.resetOps.begin(), g.resetOps.end(), ready.begin(), ready.end()) != g.resetOps.end());
     assert(onFlash(5) == 3 && stats().resets == 1 && stats().resets_failed == 0 && g.hceOff == 4 && logged("does not stop"));
 }
 
@@ -1209,6 +1241,11 @@ const Scenario kScenarios[] = {
     {"lost SYNC", lostSync},
     {"write the device may still hold", writeTheDeviceMayStillHold},
     {"reset fails three times", resetFailsThreeTimes},
+    {"reset across host pause", [] {
+        g.pauseInInit = true;
+        resetFailsThreeTimes();
+        assert(!g.pauseInInit);
+    }},
     {"reset never works", resetNeverWorks},
     {"fourth stall gives up", fourthStallGivesUp},
     {"test timeout", testTimeout},
@@ -1271,6 +1308,11 @@ void sim_wakeup(const void *ev, int one) {
 }
 void sim_delay(uint64_t ns) {
     assert(tSpin == 0);
+    if (tSteppedReset) {
+        std::lock_guard<std::mutex> l(gTimeM);
+        gTimeNs += ns;
+        return;
+    }
     for (const uint64_t until = sim_time_ns() + ns; sim_time_ns() < until;) usleep(ns > 1000000 ? 200 : 1);
 }
 void *sim_self(void) { return &tSelf; }
