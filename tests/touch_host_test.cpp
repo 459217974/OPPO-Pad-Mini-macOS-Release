@@ -222,6 +222,24 @@ static void testTrackpadTapClickDoubleTapDragAndTwoFingerRClick() {
 }
 
 static void testTrackpadTwoFingerInertiaScrollVAndH() {
+    // A short wheel scroll fits inside the tap tolerance but cannot also click or zoom.
+    {
+        TouchGestureEngine shortScroll;
+        initGestureEngine(shortScroll);
+        int32_t ids[2] = {0, 1}, xs[2] = {700, 900}, ys[2] = {900, 900};
+        processGestureFrame(shortScroll, kModeTrackpad, 2, xs, ys, ids, 1000);
+        ys[0] += 12; ys[1] += 12;
+        processGestureFrame(shortScroll, kModeTrackpad, 2, xs, ys, ids, 1008);
+        ys[0] += 12; ys[1] += 12;
+        GestureOutput wheel = processGestureFrame(shortScroll, kModeTrackpad, 2, xs, ys, ids, 1016);
+        assert(wheel.emitTrackpad && wheel.scrollV == 1);
+        GestureOutput lift = processGestureFrame(shortScroll, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1024);
+        assert(!lift.emitTrackpad && lift.keyAction == kGestKeyNone && !gestureNeedsTick(shortScroll));
+        processGestureFrame(shortScroll, kModeTrackpad, 2, xs, ys, ids, 1100);
+        lift = processGestureFrame(shortScroll, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1132);
+        assert(lift.emitTrackpad && lift.buttons == 2 && lift.keyAction == kGestKeyNone);
+    }
+
     TouchGestureEngine g;
     initGestureEngine(g);
     int32_t ids2[2] = {0, 1};

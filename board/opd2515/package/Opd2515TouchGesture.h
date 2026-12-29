@@ -655,6 +655,7 @@ struct TouchGestureEngine {
     int32_t  twoStartSpan;
     int32_t  twoPinchAnchorSpan;
     bool     twoPinchActive;
+    bool     twoFingerActionSent;
     uint32_t lastTwoTapUpMs;
     int32_t  lastTwoTapUpX;
     int32_t  lastTwoTapUpY;
@@ -721,6 +722,7 @@ inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.dragLockPending = false;
     g.pulseButton = 0;
     g.twoPinchActive = false;
+    g.twoFingerActionSent = false;
     g.threeActive = false;
     g.threeDragging = false;
     g.threeFired = false;
@@ -1586,6 +1588,7 @@ inline GestureOutput processGestureFrame(
         g.startedAtBottom = (count == 1u && cy >= (logMaxY - g.cfg.bottomEdgePx));
         g.startedAtRightEdge = (count == 2u && cx >= (logMaxX - 180));
         g.twoPinchActive = false;
+        g.twoFingerActionSent = false;
         if (count == 2u && pxs && pys) {
             g.twoStartSpan = iabs32(pxs[1] - pxs[0]) + iabs32(pys[1] - pys[0]);
             g.twoPinchAnchorSpan = g.twoStartSpan;
@@ -1790,6 +1793,11 @@ inline GestureOutput processGestureFrame(
         }
     }
 
+    // A reported wheel step or pinch consumes a secondary-click candidate until full lift.
+    if (outScrollV || outScrollH || out.keyAction == kGestKeyZoomIn || out.keyAction == kGestKeyZoomOut) {
+        g.twoFingerActionSent = true;
+    }
+
     // Epoch end: all fingers lifted (N -> 0)
     if (count == 0u && g.prevFingers > 0u) {
         const uint32_t dur = nowMs - g.downMs;
@@ -1831,7 +1839,10 @@ inline GestureOutput processGestureFrame(
                                      (nowMs - g.lastTwoTapUpMs) <= 360u &&
                                      iabs32(g.prevCx - g.lastTwoTapUpX) <= 80 &&
                                      iabs32(g.prevCy - g.lastTwoTapUpY) <= 80;
-                if (isDbl2f) {
+                if (g.cfg.enableTwoFingerRightClick && g.twoFingerActionSent) {
+                    // A short right-click candidate stops inertia even when motion consumes the tap.
+                    g.velScrollX = g.velScrollY = 0;
+                } else if (isDbl2f) {
                     g.lastTwoTapUpMs = 0u;
                     g.velScrollX = g.velScrollY = 0;
     g.velHistCount = 0;
@@ -1870,6 +1881,7 @@ inline GestureOutput processGestureFrame(
                 }
             }
         }
+        if (g.cfg.enableTwoFingerRightClick && g.twoFingerActionSent) g.lastTwoTapUpMs = 0u;
         g.peakFingers = 0;
         g.startedAtBottom = false;
         g.startedAtRightEdge = false;
