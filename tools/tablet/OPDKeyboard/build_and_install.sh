@@ -39,6 +39,7 @@ echo "==> [2/4] Compiling the keyboard app..."
 # WindowServer refuses connections before login unless the executable has a __CGPreLoginApp,__cgpreloginapp section.
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   -import-objc-header "$SCRIPT_DIR/OPDKeyboardHIDDevice.h" \
+  "$REPO_ROOT/tools/tablet/OPDTouchControl/OPDL10n.swift" \
   "$SCRIPT_DIR"/*.swift "$REPO_ROOT/tools/tablet/OPDTouchControl/OPDInteractionCore.swift" \
   "$OUT_DIR/OPDKeyboardHIDDevice.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework QuartzCore \
@@ -48,13 +49,24 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   -Xlinker -sectcreate -Xlinker __CGPreLoginApp -Xlinker __cgpreloginapp -Xlinker /dev/null \
   -o "$APP/Contents/MacOS/OPDKeyboard"
 
+for app_lang in zh-Hans en; do
+  app_lproj="$APP/Contents/Resources/$app_lang.lproj"
+  mkdir -p "$app_lproj"
+  cp "$SCRIPT_DIR/Resources/$app_lang.lproj/InfoPlist.strings" "$app_lproj/"
+done
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>OPDKeyboard</string>
     <key>CFBundleIconFile</key>

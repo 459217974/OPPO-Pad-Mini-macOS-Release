@@ -180,7 +180,7 @@ public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
         self.remediation = remediation
     }
 
-    public static let offlinePackageHint = "请改用离线包更新：在电脑上生成 .opdpkg 文件，再拖进「系统更新」页安装。"
+    public static let offlinePackageHint = OPDL10n.s(en: "Create an .opdpkg file on a computer and drag it to Software Update for offline installation.", zh: "请改用离线包更新：在电脑上生成 .opdpkg 文件，再拖进「系统更新」页安装。")
 
     /// Without developer tools /usr/bin/python3 is only a stub that offers to install them, so it must not be run.
     public static func developerToolsMissing(fileExists: (String) -> Bool) -> OPDLocalBuilderCheck? {
@@ -188,7 +188,7 @@ public struct OPDLocalBuilderCheck: Codable, Equatable, Sendable {
         let tools = ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app",
                      "/var/db/xcode_select_link/usr/bin/python3"]
         guard !tools.contains(where: fileExists) else { return nil }
-        return OPDLocalBuilderCheck(ready: false, detail: "本机没有安装开发工具，无法在平板上编译这个版本。",
+        return OPDLocalBuilderCheck(ready: false, detail: OPDL10n.s(en: "Developer tools are missing. This tablet can’t build the selected version locally.", zh: "本机没有安装开发工具，无法在平板上编译这个版本。"),
                                     remediation: offlinePackageHint)
     }
 }
@@ -952,27 +952,27 @@ public enum OPDBreakingGate {
         if manifest.schemaVersion < 1 || manifest.schemaVersion > OPDUpdaterConstants.supportedSchemaVersion {
             blockers.append(OPDGateBlocker(
                 code: .schemaUnsupported,
-                title: "清单协议版本不兼容 (schema v\(manifest.schemaVersion))",
-                detail: "当前更新器仅支持 schema_version 1..\(OPDUpdaterConstants.supportedSchemaVersion)。",
-                remediation: "请先升级 OPPO Pad 控制中心与 opd-updater 至最新版本。"
+                title: OPDL10n.s(en: "Incompatible manifest protocol version (schema v\(manifest.schemaVersion))", zh: "清单协议版本不兼容 (schema v\(manifest.schemaVersion))"),
+                detail: OPDL10n.s(en: "The current updater only supports schema_version 1..\(OPDUpdaterConstants.supportedSchemaVersion).", zh: "当前更新器仅支持 schema_version 1..\(OPDUpdaterConstants.supportedSchemaVersion)。"),
+                remediation: OPDL10n.s(en: "Please upgrade OPPO Pad Control Center and opd-updater to the latest version first.", zh: "请先升级 OPPO Pad 控制中心与 opd-updater 至最新版本。")
             ))
         }
 
         if manifest.abiEpoch != currentAbiEpoch {
             blockers.append(OPDGateBlocker(
                 code: .abiEpochMismatch,
-                title: "内核/用户态 ABI 世代不匹配 (epoch \(manifest.abiEpoch) ≠ \(currentAbiEpoch))",
-                detail: "目标版本包含跨代 ABI 变更，不可通过增量 OTA 直接原地切换。",
-                remediation: "请按升级指南通过电脑端完整刷入引导与系统镜像。"
+                title: OPDL10n.s(en: "Kernel/user mode ABI generation mismatch (epoch \(manifest.abiEpoch) ≠ \(currentAbiEpoch))", zh: "内核/用户态 ABI 世代不匹配 (epoch \(manifest.abiEpoch) ≠ \(currentAbiEpoch))"),
+                detail: OPDL10n.s(en: "The target version contains cross-generation ABI changes and cannot be directly switched in-place via incremental OTA.", zh: "目标版本包含跨代 ABI 变更，不可通过增量 OTA 直接原地切换。"),
+                remediation: OPDL10n.s(en: "Please follow the upgrade guide to completely flash the boot and system image through the computer.", zh: "请按升级指南通过电脑端完整刷入引导与系统镜像。")
             ))
         }
 
         if OPDSemVer.compare(updaterVersion, manifest.minUpdaterVersion) < 0 {
             blockers.append(OPDGateBlocker(
                 code: .updaterTooOld,
-                title: "更新器版本过低 (需 >= \(manifest.minUpdaterVersion))",
-                detail: "当前 opd-updater 为 v\(updaterVersion)，无法安全处理目标版本格式。",
-                remediation: "请先安装新版 OPPO Pad 控制中心（含 opd-updater）后再试。"
+                title: OPDL10n.s(en: "The updater version is too low (requires >= \(manifest.minUpdaterVersion))", zh: "更新器版本过低 (需 >= \(manifest.minUpdaterVersion))"),
+                detail: OPDL10n.s(en: "The current opd-updater is v\(updaterVersion) and cannot safely handle the target version format.", zh: "当前 opd-updater 为 v\(updaterVersion)，无法安全处理目标版本格式。"),
+                remediation: OPDL10n.s(en: "Please install the new version of OPPO Pad Control Center (including opd-updater) and try again.", zh: "请先安装新版 OPPO Pad 控制中心（含 opd-updater）后再试。")
             ))
         }
 
@@ -982,17 +982,17 @@ public enum OPDBreakingGate {
             if buildInfo.boot != "esp" {
                 blockers.append(OPDGateBlocker(
                     code: .ramdiskBoot,
-                    title: "当前为电脑联机 RAMDisk 启动",
-                    detail: "系统当前通过 fastboot boot 内存盘运行，并非从物理 p17 unixnu_esp 脱线启动。",
-                    remediation: "请拔掉数据线并重启进入脱线双系统（p17 unixnu_esp）后再执行免电脑 OTA 更新。"
+                    title: OPDL10n.s(en: "Currently booted from fastboot RAMDisk while connected to a computer", zh: "当前为电脑联机 RAMDisk 启动"),
+                    detail: OPDL10n.s(en: "The system is currently running from a fastboot boot ramdisk and is not booting offline from a physical p17 unixnu_esp.", zh: "系统当前通过 fastboot boot 内存盘运行，并非从物理 p17 unixnu_esp 脱线启动。"),
+                    remediation: OPDL10n.s(en: "Please unplug the data cable and reboot into the offline dual system (p17 unixnu_esp) before performing the computer-free OTA update.", zh: "请拔掉数据线并重启进入脱线双系统（p17 unixnu_esp）后再执行免电脑 OTA 更新。")
                 ))
             }
             if !buildInfo.espFound {
                 blockers.append(OPDGateBlocker(
                     code: .espNotFound,
-                    title: "未检测到受控 p17 unixnu_esp 分区",
-                    detail: "内核启动未校验通过 LUN0 unixnu_esp（需 0700 Basic Data + 256MiB..1GiB + FAT32）。",
-                    remediation: "请先参照 docs/DUALBOOT_GUIDE.md 创建并初始化 p17 unixnu_esp 双槽分区。"
+                    title: OPDL10n.s(en: "Controlled p17 unixnu_esp partition not detected", zh: "未检测到受控 p17 unixnu_esp 分区"),
+                    detail: OPDL10n.s(en: "Kernel boot does not pass LUN0 unixnu_esp (requires 0700 Basic Data + 256MiB..1GiB + FAT32).", zh: "内核启动未校验通过 LUN0 unixnu_esp（需 0700 Basic Data + 256MiB..1GiB + FAT32）。"),
+                    remediation: OPDL10n.s(en: "Please refer to docs/DUALBOOT_GUIDE.md first to create and initialize the p17 unixnu_esp dual-slot partition.", zh: "请先参照 docs/DUALBOOT_GUIDE.md 创建并初始化 p17 unixnu_esp 双槽分区。")
                 ))
             }
         }
@@ -1000,9 +1000,9 @@ public enum OPDBreakingGate {
         if !skipEspGates && !efiSatisfies(current: efiVersion, required: manifest.minEfiVersion) {
             blockers.append(OPDGateBlocker(
                 code: .efiVersionTooOld,
-                title: "UEFI / efisp 引导版本过低 (需 \(manifest.minEfiVersion))",
-                detail: "当前检测到的引导版本为「\(efiVersion.isEmpty ? "未知" : efiVersion)」。",
-                remediation: "请先按 docs/UPGRADE_GUIDE.md 更新 efisp / UniXNU.efi 后再进行 OTA。"
+                title: OPDL10n.s(en: "UEFI / efisp boot version is too low (requires \(manifest.minEfiVersion))", zh: "UEFI / efisp 引导版本过低 (需 \(manifest.minEfiVersion))"),
+                detail: OPDL10n.s(en: "The currently detected boot version is \(efiVersion.isEmpty ? "Unknown" : efiVersion).", zh: "当前检测到的引导版本为「\(efiVersion.isEmpty ? "未知" : efiVersion)」。"),
+                remediation: OPDL10n.s(en: "Please update efisp / UniXNU.efi according to docs/UPGRADE_GUIDE.md before performing OTA.", zh: "请先按 docs/UPGRADE_GUIDE.md 更新 efisp / UniXNU.efi 后再进行 OTA。")
             ))
         }
 
@@ -1034,22 +1034,22 @@ public enum OPDBreakingGate {
                     if liveContent.isEmpty && !curVroot.isEmpty {
                         blockers.append(OPDGateBlocker(
                             code: .rootVrootMismatch,
-                            title: "未能读取本机 p16 根盘内容摘要 (vroot_content)",
-                            detail: "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前旧版内核未上报 vroot_content，且本次只读检查未能挂载 p17 校验当前槽位 .vroot（本机签名指纹为 \(String(curVroot.prefix(16)))…）。",
-                            remediation: "无需重刷 p16 根盘！请先点击上方「一键升级守护进程」升级/连接 root 后台服务 opd-updaterd（或在终端运行 sudo opd-updater check）后再重试。"
+                            title: OPDL10n.s(en: "Unable to read this device's p16 root disk content digest (vroot_content)", zh: "未能读取本机 p16 根盘内容摘要 (vroot_content)"),
+                            detail: OPDL10n.s(en: "This update requires the p16 root disk content digest (vroot_content) to be \(String(reqContent.prefix(16)))…, but the current older kernel does not report vroot_content and this read-only check could not mount p17 to verify the active slot's .vroot (local signature fingerprint: \(String(curVroot.prefix(16)))…).", zh: "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前旧版内核未上报 vroot_content，且本次只读检查未能挂载 p17 校验当前槽位 .vroot（本机签名指纹为 \(String(curVroot.prefix(16)))…）。"),
+                            remediation: OPDL10n.s(en: "No need to reflash the p16 root disk! First click 'Upgrade Daemon' above to upgrade/connect the root background service opd-updaterd (or run sudo opd-updater check in Terminal) and try again.", zh: "无需重刷 p16 根盘！请先点击上方「一键升级守护进程」升级/连接 root 后台服务 opd-updaterd（或在终端运行 sudo opd-updater check）后再重试。")
                         ))
                     } else {
                         let detail: String
                         if liveContent.isEmpty {
-                            detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前内核未提供 vroot_content 且未能从 p17 校验当前槽位 .vroot。"
+                            detail = OPDL10n.s(en: "This update requires the p16 root disk content digest (vroot_content) to be \(String(reqContent.prefix(16)))…, but the current kernel does not provide vroot_content and the active slot's .vroot could not be verified from p17.", zh: "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，但当前内核未提供 vroot_content 且未能从 p17 校验当前槽位 .vroot。")
                         } else {
-                            detail = "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，当前设备为 \(String(liveContent.prefix(16)))…（与本机 RSA-3072 签名密钥无关，说明 p16 根盘镜像内容不同）。"
+                            detail = OPDL10n.s(en: "This update requires the p16 root disk content digest (vroot_content) to be \(String(reqContent.prefix(16)))…, but this device is \(String(liveContent.prefix(16)))… (independent of the local RSA-3072 signing key; the p16 root disk image content differs).", zh: "此更新要求 p16 根盘内容摘要 (vroot_content) 为 \(String(reqContent.prefix(16)))…，当前设备为 \(String(liveContent.prefix(16)))…（与本机 RSA-3072 签名密钥无关，说明 p16 根盘镜像内容不同）。")
                         }
                         blockers.append(OPDGateBlocker(
                             code: .rootVrootMismatch,
-                            title: "p16 根盘 (VerifiedRoot) 内容版本不匹配",
+                            title: OPDL10n.s(en: "p16 root disk (VerifiedRoot) content version mismatch", zh: "p16 根盘 (VerifiedRoot) 内容版本不匹配"),
                             detail: detail,
-                            remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
+                            remediation: OPDL10n.s(en: "Changes involve the first 20 GiB root disk image of p16; OTA is strictly prohibited from writing p16; please use a computer to flash the new root disk according to the installation guide.", zh: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。")
                         ))
                     }
                 }
@@ -1060,16 +1060,16 @@ public enum OPDBreakingGate {
                     if !liveContent.isEmpty && liveContent == OPDUpdaterConstants.pinned26C5035rRootContentSha256 {
                         blockers.append(OPDGateBlocker(
                             code: .rootVrootMismatch,
-                            title: "旧版发布清单仅锁定官方签名指纹 (vroot)",
-                            detail: "当前 p16 根盘内容摘要 (vroot_content=\(String(liveContent.prefix(16)))…) 与 macOS 27.3 (26C5035r) 基线一致，但该旧版清单未提供 required_root_content_sha256，仅比对签名后的 vroot=\(String(reqVroot.prefix(16)))…（本机自签为 \(curVroot.isEmpty ? "未知" : String(curVroot.prefix(16)) + "…")）。",
-                            remediation: "无需重刷 p16 根盘！请升级至包含 required_root_content_sha256 的新版 Release，或使用电脑端本地构建镜像经离线导入升级。"
+                            title: OPDL10n.s(en: "Legacy release manifest only pins the official signature fingerprint (vroot)", zh: "旧版发布清单仅锁定官方签名指纹 (vroot)"),
+                            detail: OPDL10n.s(en: "The current p16 root disk content digest (vroot_content=\(String(liveContent.prefix(16)))…) matches the macOS 27.3 (26C5035r) baseline, but this legacy manifest does not provide required_root_content_sha256 and only compares the signed vroot=\(String(reqVroot.prefix(16)))… (this device's self-signed fingerprint is \(curVroot.isEmpty ? "Unknown" : String(curVroot.prefix(16)) + "…")).", zh: "当前 p16 根盘内容摘要 (vroot_content=\(String(liveContent.prefix(16)))…) 与 macOS 27.3 (26C5035r) 基线一致，但该旧版清单未提供 required_root_content_sha256，仅比对签名后的 vroot=\(String(reqVroot.prefix(16)))…（本机自签为 \(curVroot.isEmpty ? "未知" : String(curVroot.prefix(16)) + "…")）。"),
+                            remediation: OPDL10n.s(en: "No need to reflash the p16 root disk! Please upgrade to a newer Release containing required_root_content_sha256, or use a locally built image from a computer and upgrade via offline import.", zh: "无需重刷 p16 根盘！请升级至包含 required_root_content_sha256 的新版 Release，或使用电脑端本地构建镜像经离线导入升级。")
                         ))
                     } else {
                         blockers.append(OPDGateBlocker(
                             code: .rootVrootMismatch,
-                            title: "p16 根盘 (VerifiedRoot) 版本不匹配",
-                            detail: "此更新要求根盘 vroot 指纹为 \(String(reqVroot.prefix(16)))…，当前为 \(curVroot.isEmpty ? "未知" : String(curVroot.prefix(16)) + "…")。",
-                            remediation: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。"
+                            title: OPDL10n.s(en: "p16 root disk (VerifiedRoot) version mismatch", zh: "p16 根盘 (VerifiedRoot) 版本不匹配"),
+                            detail: OPDL10n.s(en: "This update requires the root disk vroot fingerprint to be \(String(reqVroot.prefix(16)))…, currently it is \(curVroot.isEmpty ? "Unknown" : String(curVroot.prefix(16)) + "…").", zh: "此更新要求根盘 vroot 指纹为 \(String(reqVroot.prefix(16)))…，当前为 \(curVroot.isEmpty ? "未知" : String(curVroot.prefix(16)) + "…")。"),
+                            remediation: OPDL10n.s(en: "Changes involve the first 20 GiB root disk image of p16; OTA is strictly prohibited from writing p16; please use a computer to flash the new root disk according to the installation guide.", zh: "涉及 p16 前 20 GiB 根盘镜像变更，OTA 严禁写 p16；请使用电脑端按安装指南刷入新版根盘。")
                         ))
                     }
                 }
@@ -1079,21 +1079,21 @@ public enum OPDBreakingGate {
         if manifest.breakingLevel == OPDBreakingLevel.rootVroot.rawValue && reqVroot.isEmpty && reqContent.isEmpty {
             blockers.append(OPDGateBlocker(
                 code: .breakingLevelUnsupported,
-                title: "目标版本标记为根盘破坏性升级 (root_vroot)",
-                detail: "需人工核验并更新 p16 根盘镜像，不能由免电脑 OTA 自动写入。",
-                remediation: "请查看该版本 Release Notes，按电脑端升级步骤操作。"
+                title: OPDL10n.s(en: "Target version is marked as a destructive root-disk upgrade (root_vroot)", zh: "目标版本标记为根盘破坏性升级 (root_vroot)"),
+                detail: OPDL10n.s(en: "The p16 root disk image needs to be manually verified and updated, and cannot be automatically written by computer-free OTA.", zh: "需人工核验并更新 p16 根盘镜像，不能由免电脑 OTA 自动写入。"),
+                remediation: OPDL10n.s(en: "Please check the Release Notes of this version and follow the computer upgrade steps.", zh: "请查看该版本 Release Notes，按电脑端升级步骤操作。")
             ))
         }
 
         for fw in manifest.requiredFirmware {
             let check = firmwareVerifier(fw)
             if !check.exists || !check.shaMatches {
-                let why = check.exists ? "SHA-256 校验不一致" : "本地文件缺失"
+                let why = check.exists ? OPDL10n.s(en: "SHA-256 checksum inconsistent", zh: "SHA-256 校验不一致") : OPDL10n.s(en: "Local files are missing", zh: "本地文件缺失")
                 blockers.append(OPDGateBlocker(
                     code: .missingFirmware,
-                    title: "缺少原厂固件：\(fw.label)",
+                    title: OPDL10n.s(en: "Missing original firmware: \(fw.label)", zh: "缺少原厂固件：\(fw.label)"),
                     detail: "\(fw.path)（\(why)）。",
-                    remediation: "请先按 docs/FIRST_TIME_INSTALL.md 从本机 Android 提取原厂固件并放置到对应路径。"
+                    remediation: OPDL10n.s(en: "Please follow docs/FIRST_TIME_INSTALL.md first to extract the original firmware from Android and place it in the corresponding path.", zh: "请先按 docs/FIRST_TIME_INSTALL.md 从本机 Android 提取原厂固件并放置到对应路径。")
                 ))
             }
         }
@@ -1103,8 +1103,8 @@ public enum OPDBreakingGate {
             if !bCheck.ready {
                 blockers.append(OPDGateBlocker(
                     code: .builderNotReady,
-                    title: "本机合规构建环境尚未就绪",
-                    detail: bCheck.detail.isEmpty ? "本版本采用开源源码本机增量编译 OTA，需先初始化本机工作区。" : bCheck.detail,
+                    title: OPDL10n.s(en: "Native compliance build environment is not ready yet", zh: "本机合规构建环境尚未就绪"),
+                    detail: bCheck.detail.isEmpty ? OPDL10n.s(en: "This version uses open-source code to build the OTA natively and incrementally; the local workspace must be initialized first.", zh: "本版本采用开源源码本机增量编译 OTA，需先初始化本机工作区。") : bCheck.detail,
                     remediation: bCheck.remediation.isEmpty
                         ? OPDLocalBuilderCheck.offlinePackageHint
                         : bCheck.remediation
@@ -1587,12 +1587,12 @@ public enum OPDCommitDecision: Equatable, Sendable {
         }
         if bootGuard.tripped {
             return .recordRollbackAndKeepOld(
-                reason: "新内核 \(p.release) 连续启动失败 \(bootGuard.fails) 次，Boot Guard 已自动回退至稳定槽位，旧版随行套件已保留。"
+                reason: OPDL10n.s(en: "New kernel \(p.release) failed to boot \(bootGuard.fails) consecutive times; Boot Guard automatically rolled back to the stable slot and kept the previous companion suite.", zh: "新内核 \(p.release) 连续启动失败 \(bootGuard.fails) 次，Boot Guard 已自动回退至稳定槽位，旧版随行套件已保留。")
             )
         }
         if bootGuard.slot == "stable" && !bootGuard.pending {
             return .recordRollbackAndKeepOld(
-                reason: "当前已回退至稳定槽位（\(buildInfo.release)），未切换到目标内核 \(p.release)，旧版随行套件已保留。"
+                reason: OPDL10n.s(en: "Currently rolled back to the stable slot (\(buildInfo.release)); the target kernel \(p.release) was not selected, and the previous companion kit was kept.", zh: "当前已回退至稳定槽位（\(buildInfo.release)），未切换到目标内核 \(p.release)，旧版随行套件已保留。")
             )
         }
         return .deferUntilTargetBoot
@@ -1634,9 +1634,9 @@ public struct OPDGitHubRateLimitInfo: Equatable, Sendable {
     public func formattedMessage(nowEpoch: TimeInterval = Date().timeIntervalSince1970) -> String {
         var quotaParts: [String] = []
         if let rem = remaining, let lim = limit {
-            quotaParts.append("剩余配额 \(rem)/\(lim)")
+            quotaParts.append(OPDL10n.s(en: "\(rem) of \(lim) requests remaining", zh: "剩余配额 \(rem)/\(lim)"))
         } else if let rem = remaining {
-            quotaParts.append("剩余配额 \(rem)")
+            quotaParts.append(OPDL10n.s(en: "\(rem) requests remaining", zh: "剩余配额 \(rem)"))
         }
         if let res = resource, !res.isEmpty {
             quotaParts.append("resource=\(res)")
@@ -1649,17 +1649,18 @@ public struct OPDGitHubRateLimitInfo: Equatable, Sendable {
             fmt.timeZone = TimeZone(secondsFromGMT: 0)
             fmt.dateFormat = "HH:mm:ss'Z'"
             let utcStr = fmt.string(from: Date(timeIntervalSince1970: reset))
-            quotaParts.append("约 \(mins) 分钟后重置（UTC \(utcStr)）")
+            quotaParts.append(OPDL10n.s(en: "Resets in about \(mins) minutes (\(utcStr) UTC)", zh: "约 \(mins) 分钟后重置（UTC \(utcStr)）"))
         } else if let retryAfter = retryAfterSeconds, retryAfter > 0 {
-            quotaParts.append("建议等待 \(retryAfter) 秒后重试")
+            quotaParts.append(OPDL10n.s(en: "Try again in \(retryAfter) seconds", zh: "建议等待 \(retryAfter) 秒后重试"))
         }
 
-        let quotaSummary = quotaParts.isEmpty ? "" : "（\(quotaParts.joined(separator: "，"))）"
-        return "GitHub API 匿名请求触发限流 HTTP \(statusCode)\(quotaSummary)。" +
-            "可选绕过方式：" +
-            "1) 设置环境变量 OPD_GITHUB_TOKEN（或 GITHUB_TOKEN）提升限额；" +
-            "2) 使用 --release <tag>（如 --release v0.5.2）直连 Release 下载地址跳过 API 查询；" +
-            "3) 使用 --local <boot.img|.opdpkg> 离线写入双槽。"
+        let quotaSummary = quotaParts.isEmpty ? "" : OPDL10n.s(
+            en: ", \(quotaParts.joined(separator: ", "))",
+            zh: "（\(quotaParts.joined(separator: "，"))）")
+        return OPDL10n.s(en: "GitHub API rate limit reached (HTTP \(statusCode)\(quotaSummary)).\n", zh: "GitHub API 匿名请求触发限流 HTTP \(statusCode)\(quotaSummary)。可选绕过方式：") +
+            OPDL10n.s(en: "1) Set OPD_GITHUB_TOKEN or GITHUB_TOKEN to raise the limit.\n", zh: "1) 设置环境变量 OPD_GITHUB_TOKEN（或 GITHUB_TOKEN）提升限额；") +
+            OPDL10n.s(en: "2) Use --release <tag> (for example, --release v0.5.2) to download a release directly.\n", zh: "2) 使用 --release <tag>（如 --release v0.5.2）直连 Release 下载地址跳过 API 查询；") +
+            OPDL10n.s(en: "3) Use --local <boot.img|.opdpkg> to update both macOS slots offline.", zh: "3) 使用 --local <boot.img|.opdpkg> 离线写入双槽。")
     }
 }
 

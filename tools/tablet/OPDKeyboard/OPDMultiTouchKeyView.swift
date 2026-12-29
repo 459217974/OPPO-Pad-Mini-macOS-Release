@@ -1914,7 +1914,7 @@ final class OPDMultiTouchKeyView: NSView {
         default:                   dirSym = "hand.draw"
         }
         drawSFSymbol(dirSym, pointSize: 14.5, weight: .semibold, in: NSRect(x: pr.minX + 14, y: pr.minY, width: 20, height: pr.height), color: .white, ctx: ctx)
-        let hudText = cursorSelectingText ? "选区模式 · 拖动选择文本" : "光标触控板 · 第二指轻点选字"
+        let hudText = cursorSelectingText ? OPDL10n.s(en: "Selection mode · Drag to select text", zh: "选区模式 · 拖动选择文本") : OPDL10n.s(en: "Cursor trackpad · Second finger tap to select words", zh: "光标触控板 · 第二指轻点选字")
         drawCenteredText(hudText, in: NSRect(x: pr.minX + 36, y: pr.minY, width: pr.width - 44, height: pr.height), font: .systemFont(ofSize: 12.5, weight: .semibold), color: .white)
     }
 
@@ -2061,7 +2061,7 @@ final class OPDMultiTouchKeyView: NSView {
             drawCenteredText(label, in: gr, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
 
         case .imeLanguageToggle:
-            drawCenteredText("中/英", in: gr, font: .systemFont(ofSize: isCompactFloating ? 11 : 13, weight: .medium), color: fgColor)
+            drawCenteredText(OPDL10n.s(en: "ZH/EN", zh: "中/英"), in: gr, font: .systemFont(ofSize: isCompactFloating ? 11 : 13, weight: .medium), color: fgColor)
 
         case .literalText(let text):
             drawCenteredText(text, in: gr, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)

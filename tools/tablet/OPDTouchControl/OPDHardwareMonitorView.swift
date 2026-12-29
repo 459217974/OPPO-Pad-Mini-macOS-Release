@@ -20,11 +20,11 @@ struct OPDHardwareMonitorView: View {
         ScrollView {
             VStack(spacing: 14) {
                 HStack(spacing: 10) {
-                    Text("实时遥测 · \(s.dpuRefreshHz) Hz")
+                    Text(OPDL10n.s(en: "Live telemetry · \(s.dpuRefreshHz) Hz", zh: "实时遥测 · \(s.dpuRefreshHz) Hz"))
                         .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Picker("时间窗", selection: $telemetry.historyWindow) {
+                    Picker(OPDL10n.s(en: "Window", zh: "时间窗"), selection: $telemetry.historyWindow) {
                         ForEach(OPDHistoryWindow.allCases) { w in
                             Text(w.label).tag(w)
                         }
@@ -55,7 +55,7 @@ struct OPDHardwareMonitorView: View {
         HStack(spacing: 8) {
             Image(systemName: "info.circle.fill")
                 .foregroundStyle(.orange)
-            Text("当前未检测到 kern.opd2515.telemetry 内核节点（仅展示用户态 CPU 与网卡指标）。")
+            Text(OPDL10n.s(en: "The kern.opd2515.telemetry kernel node is currently not detected (only user mode CPU and network card indicators are displayed).", zh: "当前未检测到 kern.opd2515.telemetry 内核节点（仅展示用户态 CPU 与网卡指标）。"))
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -73,7 +73,7 @@ struct OPDHardwareMonitorView: View {
         let tempC = max(s.tsensMaxC, 0)
 
         let cpu = gaugeCard(
-            title: "Oryon 8 核",
+            title: OPDL10n.s(en: "Oryon 8-Core", zh: "Oryon 8 核"),
             subtitle: "P \(s.cpuPerfMhz) / X \(s.cpuPrimeMhz) MHz",
             value: cpuPct,
             maxValue: 100,
@@ -89,16 +89,16 @@ struct OPDHardwareMonitorView: View {
             tint: gradientFor(value: gpuPct, warn: 75, crit: 92, base: .mint)
         )
         let power = gaugeCard(
-            title: "整机功耗",
-            subtitle: s.chgSusp ? "独立电池 · 基准 4.0W" : "SOC \(s.socPct)% · \(s.ibatMa) mA",
+            title: OPDL10n.s(en: "System Power", zh: "整机功耗"),
+            subtitle: s.chgSusp ? OPDL10n.s(en: "On battery · 4.0 W baseline", zh: "独立电池 · 基准 4.0W") : "SOC \(s.socPct)% · \(s.ibatMa) mA",
             value: min(powerW, 8.0),
             maxValue: 8.0,
             centerText: String(format: "%.1fW", powerW),
             tint: gradientFor(value: powerW, warn: 4.0, crit: 6.5, base: .green)
         )
         let temp = gaugeCard(
-            title: "TSENS 峰值",
-            subtitle: s.tsensHotIdx < 49 ? OPDTelemetryBridge.tsensSensorName(at: Int(s.tsensHotIdx)) : "警戒 85°C",
+            title: OPDL10n.s(en: "TSENS Peak", zh: "TSENS 峰值"),
+            subtitle: s.tsensHotIdx < 49 ? OPDTelemetryBridge.tsensSensorName(at: Int(s.tsensHotIdx)) : OPDL10n.s(en: "85°C Alert", zh: "警戒 85°C"),
             value: min(tempC, 100),
             maxValue: 100,
             centerText: s.tsensMaxC > -50 ? String(format: "%.0f°", tempC) : "--",
@@ -150,7 +150,7 @@ struct OPDHardwareMonitorView: View {
         return LazyVGrid(columns: cols, spacing: 12) {
             // Left: CPU 8-core + PSCI stacked bar
             VStack(alignment: .leading, spacing: 10) {
-                cardHeader("CPU & PSCI 能效", icon: "cpu", trailing: s.freqGovOn ? "DVFS ON · 压级 \(s.thermalPressure)" : "DVFS OFF")
+                cardHeader(OPDL10n.s(en: "CPU & PSCI Efficiency", zh: "CPU & PSCI 能效"), icon: "cpu", trailing: s.freqGovOn ? OPDL10n.s(en: "DVFS ON · Level \(s.thermalPressure)", zh: "DVFS ON · 压级 \(s.thermalPressure)") : "DVFS OFF")
 
                 let cores = s.cpuCoreUsage.map(\.doubleValue)
                 let count = max(min(cores.count, 8), 8)
@@ -186,7 +186,7 @@ struct OPDHardwareMonitorView: View {
                 let wfi = Int(s.wfiPct)
                 let active = max(0, 100 - min(100, c4 + cl5 + wfi))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("PSCI 驻留占比（fail=\(s.idleFailCnt)）")
+                    Text(OPDL10n.s(en: "PSCI Residency (fail=\(s.idleFailCnt))", zh: "PSCI 驻留占比（fail=\(s.idleFailCnt)）"))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     GeometryReader { geo in
@@ -214,7 +214,7 @@ struct OPDHardwareMonitorView: View {
                 if history.count >= 2 {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text("整机功耗趋势")
+                            Text(OPDL10n.s(en: "System Power Trend", zh: "整机功耗趋势"))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -237,9 +237,9 @@ struct OPDHardwareMonitorView: View {
                     if let idx = hoveredTsensIdx, idx < s.tsensSensorsC.count {
                         return "\(OPDTelemetryBridge.tsensSensorName(at: idx)): \(String(format: "%.1f°C", s.tsensSensorsC[idx].doubleValue))"
                     }
-                    return "\(s.tsensValidCount)/49 有效"
+                    return OPDL10n.s(en: "\(s.tsensValidCount)/49 Valid", zh: "\(s.tsensValidCount)/49 有效")
                 }()
-                cardHeader("TSENS 49 路温控", icon: "thermometer.medium", trailing: hoverTxt)
+                cardHeader(OPDL10n.s(en: "TSENS 49-Sensor Thermals", zh: "TSENS 49 路温控"), icon: "thermometer.medium", trailing: hoverTxt)
 
                 let vals = s.tsensSensorsC.map(\.doubleValue)
                 let cpuMax = sliceMax(vals, 0..<28)
@@ -254,7 +254,7 @@ struct OPDHardwareMonitorView: View {
                         zoneTempBar("GPU", temp: gpuMax)
                         zoneTempBar("DDR", temp: ddrVal)
                         zoneTempBar("NSP", temp: nspMax)
-                        zoneTempBar("电池", temp: batVal, maxScale: 60)
+                        zoneTempBar(OPDL10n.s(en: "Battery", zh: "电池"), temp: batVal, maxScale: 60)
                     }
                     .frame(maxWidth: .infinity)
 
@@ -273,7 +273,7 @@ struct OPDHardwareMonitorView: View {
                                 .onHover { inside in
                                     hoveredTsensIdx = inside ? idx : (hoveredTsensIdx == idx ? nil : hoveredTsensIdx)
                                 }
-                                .help(valid ? "\(OPDTelemetryBridge.tsensSensorName(at: idx)): \(String(format: "%.1f °C", t))" : "无效探头")
+                                .help(valid ? "\(OPDTelemetryBridge.tsensSensorName(at: idx)): \(String(format: "%.1f °C", t))" : OPDL10n.s(en: "Invalid probe", zh: "无效探头"))
                         }
                     }
                 }
@@ -317,7 +317,7 @@ struct OPDHardwareMonitorView: View {
             // Frame pacing chart
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Label("\(s.dpuRefreshHz) Hz 帧步调", systemImage: "waveform.path.ecg")
+                    Label(OPDL10n.s(en: "\(s.dpuRefreshHz) Hz frame pace", zh: "\(s.dpuRefreshHz) Hz 帧步调"), systemImage: "waveform.path.ecg")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -325,7 +325,7 @@ struct OPDHardwareMonitorView: View {
                         Button {
                             telemetry.setFbPerfDeep(!telemetry.fbPerfDeep)
                         } label: {
-                            Text(s.fbPerfFull ? "深度" : (s.fbPerfActive ? "轻量" : "未采样"))
+                            Text(s.fbPerfFull ? OPDL10n.s(en: "Deep", zh: "深度") : (s.fbPerfActive ? OPDL10n.s(en: "Lite", zh: "轻量") : OPDL10n.s(en: "Not sampled", zh: "未采样")))
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -336,16 +336,16 @@ struct OPDHardwareMonitorView: View {
                                 .foregroundStyle(s.fbPerfFull ? .purple : (s.fbPerfActive ? .green : .secondary))
                         }
                         .buttonStyle(.plain)
-                        .help("切换轻量模式（仅 FPS/P50/P99，近零开销）与深度模式（含去重帧率 dFPS 与输入延迟 in2p）")
+                        .help(OPDL10n.s(en: "Switch between lightweight mode (FPS/P50/P99 only, near zero overhead) and deep mode (with deduplication frame rate dFPS and input delay in2p)", zh: "切换轻量模式（仅 FPS/P50/P99，近零开销）与深度模式（含去重帧率 dFPS 与输入延迟 in2p）"))
                     }
-                    Text(String(format: "预算 %.2fms · ovl=%u", budgetMs, s.scanOvl))
+                    Text(String(format: OPDL10n.s(en: "Budget %.2fms · ovl=%u", zh: "预算 %.2fms · ovl=%u"), budgetMs, s.scanOvl))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 if s.fbPerfActive {
                     Chart {
-                        RuleMark(y: .value("预算", budgetMs))
+                        RuleMark(y: .value(OPDL10n.s(en: "Budget", zh: "预算"), budgetMs))
                             .foregroundStyle(.red.opacity(0.75))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
                         ForEach(Array(history.suffix(60).enumerated()), id: \.offset) { idx, pt in
@@ -364,7 +364,7 @@ struct OPDHardwareMonitorView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.primary.opacity(0.04))
-                        Text("帧步调采样未开启（需要内核 kern.opd2515.fb_perf 或串口 fb perf reset）")
+                        Text(OPDL10n.s(en: "Frame pacing sampling is not enabled (kernel kern.opd2515.fb_perf or serial port fb perf reset is required)", zh: "帧步调采样未开启（需要内核 kern.opd2515.fb_perf 或串口 fb perf reset）"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -394,7 +394,7 @@ struct OPDHardwareMonitorView: View {
         let wifi = telemetry.subsys(id: "wifi")
         let bt = telemetry.subsys(id: "bt")
         return VStack(alignment: .leading, spacing: 8) {
-                cardHeader("WCN7750 无线 & 蓝牙", icon: "wifi",
+                cardHeader(OPDL10n.s(en: "WCN7750 Wireless & Bluetooth", zh: "WCN7750 无线 & 蓝牙"), icon: "wifi",
                            trailing: String(format: "↓%@ ↑%@", fmtRate(s.wifiRxBps / 1024), fmtRate(s.wifiTxBps / 1024)))
                 Chart {
                     ForEach(Array(history.suffix(60).enumerated()), id: \.offset) { idx, pt in
@@ -413,13 +413,13 @@ struct OPDHardwareMonitorView: View {
                     legendDot(.blue, "RX")
                     legendDot(.purple, "TX")
                     Spacer()
-                    Text(wifi?.summary ?? "Wi-Fi 等待数据")
+                    Text(wifi?.summary ?? OPDL10n.s(en: "Wi-Fi awaiting data", zh: "Wi-Fi 等待数据"))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 if let bt {
-                    Text("蓝牙：\(bt.summary)")
+                    Text(OPDL10n.s(en: "Bluetooth:\(bt.summary)", zh: "蓝牙：\(bt.summary)"))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -436,7 +436,7 @@ struct OPDHardwareMonitorView: View {
         let cols = [GridItem(.adaptive(minimum: 320), spacing: 12, alignment: .top)]
         return LazyVGrid(columns: cols, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                cardHeader("ADSP 传感器与 RTC", icon: "gyroscope", trailing: s.rtcValid ? "RTC 已校时" : "RTC 未校时")
+                cardHeader(OPDL10n.s(en: "ADSP sensor and RTC", zh: "ADSP 传感器与 RTC"), icon: "gyroscope", trailing: s.rtcValid ? OPDL10n.s(en: "RTC is corrected", zh: "RTC 已校时") : OPDL10n.s(en: "RTC uncorrected time", zh: "RTC 未校时"))
                 HStack(spacing: 14) {
                     // IMU Spirit-Level Bubble
                     imuBubbleView
@@ -446,19 +446,19 @@ struct OPDHardwareMonitorView: View {
                         HStack {
                             Image(systemName: s.alsStreaming ? "sun.max.fill" : "sun.max")
                                 .foregroundStyle(.orange)
-                            Text("环境光：\(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") · 背光 \(s.blPct)%")
+                            Text(OPDL10n.s(en: "Ambient light \(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") · Backlight \(s.blPct)%", zh: "环境光：\(s.alsLux >= 0 ? "\(s.alsLux) lux" : "--") · 背光 \(s.blPct)%"))
                                 .font(.caption.monospacedDigit())
                         }
                         HStack {
                             Image(systemName: s.hallClosed ? "book.closed.fill" : "book.fill")
                                 .foregroundStyle(s.hallClosed ? .orange : .green)
-                            Text("霍尔皮套：\(s.hallClosed ? "合盖" : "展开")（\(s.hallEnable ? "已启用" : "已关")）")
+                            Text(OPDL10n.s(en: "Hall Sensor: \(s.hallClosed ? "Off" : "Open") (\(s.hallEnable ? "Enabled" : "Off"))", zh: "霍尔皮套：\(s.hallClosed ? "合盖" : "展开")（\(s.hallEnable ? "已启用" : "已关")）"))
                                 .font(.caption)
                         }
                         HStack {
                             Image(systemName: "gyroscope")
                                 .foregroundStyle((0...3).contains(s.imuOrient) ? .green : .secondary)
-                            Text("IMU 方向：\((0...3).contains(s.imuOrient) ? "\(Int(s.imuOrient) * 90)°" : "未知") · ACC [\(s.accelX), \(s.accelY), \(s.accelZ)]")
+                            Text(OPDL10n.s(en: "IMU direction: \((0...3).contains(s.imuOrient) ? "\(Int(s.imuOrient) * 90)°" : "Unknown") · ACC [\(s.accelX), \(s.accelY), \(s.accelZ)]", zh: "IMU 方向：\((0...3).contains(s.imuOrient) ? "\(Int(s.imuOrient) * 90)°" : "未知") · ACC [\(s.accelX), \(s.accelY), \(s.accelZ)]"))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -471,10 +471,10 @@ struct OPDHardwareMonitorView: View {
             .opdMonitorCard(cornerRadius: 16)
 
             VStack(alignment: .leading, spacing: 10) {
-                cardHeader("UFS 4.0 · Iris 4 · 音频", icon: "internaldrive", trailing: "")
-                compactSubsysRow(icon: "internaldrive.fill", color: .blue, entry: telemetry.subsys(id: "ufs"), fallback: "UFS 4.0 等待数据")
-                compactSubsysRow(icon: "film.fill", color: .purple, entry: telemetry.subsys(id: "video"), fallback: "Iris 4 等待数据")
-                compactSubsysRow(icon: "hifispeaker.2.fill", color: .green, entry: telemetry.subsys(id: "audio"), fallback: "ADSP 音频等待数据")
+                cardHeader(OPDL10n.s(en: "UFS 4.0 · Iris 4 · Audio", zh: "UFS 4.0 · Iris 4 · 音频"), icon: "internaldrive", trailing: "")
+                compactSubsysRow(icon: "internaldrive.fill", color: .blue, entry: telemetry.subsys(id: "ufs"), fallback: OPDL10n.s(en: "UFS 4.0 awaiting data", zh: "UFS 4.0 等待数据"))
+                compactSubsysRow(icon: "film.fill", color: .purple, entry: telemetry.subsys(id: "video"), fallback: OPDL10n.s(en: "Iris 4 awaiting data", zh: "Iris 4 等待数据"))
+                compactSubsysRow(icon: "hifispeaker.2.fill", color: .green, entry: telemetry.subsys(id: "audio"), fallback: OPDL10n.s(en: "ADSP audio wait data", zh: "ADSP 音频等待数据"))
             }
             .padding(14)
             .frame(maxWidth: .infinity)
@@ -530,9 +530,9 @@ struct OPDHardwareMonitorView: View {
             return a.subsysId < b.subsysId
         }
         return VStack(alignment: .leading, spacing: 10) {
-            cardHeader("SMMU 7 路总账 & 子系统自动发现",
+            cardHeader(OPDL10n.s(en: "SMMU 7-way ledger & subsystem auto-discovery", zh: "SMMU 7 路总账 & 子系统自动发现"),
                        icon: "shield.checkered",
-                       trailing: "错误=\(s.smmuErrCount) · 已注册 \(telemetry.subsystems.count)/32 · 新 .ips=\(s.newIpsCount)")
+                       trailing: OPDL10n.s(en: "Error=\(s.smmuErrCount) · Registered \(telemetry.subsystems.count)/32 · New .ips=\(s.newIpsCount)", zh: "错误=\(s.smmuErrCount) · 已注册 \(telemetry.subsystems.count)/32 · 新 .ips=\(s.newIpsCount)"))
 
             // 7-channel SMMU LED capsules
             ViewThatFits(in: .horizontal) {
@@ -544,7 +544,7 @@ struct OPDHardwareMonitorView: View {
             }
 
             if sortedSubs.isEmpty {
-                Text("暂无已注册子系统（请确认内核已启用 Opd2515HwMon）。")
+                Text(OPDL10n.s(en: "There are no registered subsystems yet (please confirm that Opd2515HwMon is enabled in the kernel).", zh: "暂无已注册子系统（请确认内核已启用 Opd2515HwMon）。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

@@ -26,6 +26,7 @@ mkdir -p "$OUT_DIR"
 
 echo "==> [1/2] Compiling opd-updater (CLI + opd-updaterd daemon)..."
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
+  "$REPO_ROOT/tools/tablet/OPDTouchControl/OPDL10n.swift" \
   "$SCRIPT_DIR/OPDUpdaterCore.swift" \
   "$SCRIPT_DIR/OPDUpdaterSystem.swift" \
   "$SCRIPT_DIR/main.swift" \

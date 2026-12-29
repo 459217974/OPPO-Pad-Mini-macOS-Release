@@ -141,8 +141,8 @@ struct OPDOnboardingRootView: View {
         case .touch:
             OPDTouchStepView(store: store) { isTrackpad in
                 showTransientHud(
-                    title: isTrackpad ? "虚拟触控板" : "直触模式",
-                    sub: "四指双击随时切换",
+                    title: isTrackpad ? OPDL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板") : OPDL10n.s(en: "Direct Touch Mode", zh: "直触模式"),
+                    sub: OPDL10n.s(en: "Double-click with four fingers to switch at any time", zh: "四指双击随时切换"),
                     symbol: isTrackpad ? "rectangle.and.hand.point.up.left.filled" : "hand.point.up.left.fill"
                 )
             }
@@ -166,7 +166,7 @@ struct OPDOnboardingRootView: View {
             OPDPencilStepView(probe: probe) { pct in
                 showTransientHud(
                     title: "OPPO Pencil 3",
-                    sub: pct >= 0 ? "电量 \(pct)% · 磁吸已连接" : "磁吸已连接 · 侧键双击就绪",
+                    sub: pct >= 0 ? OPDL10n.s(en: "Battery \(pct)% · Magnetic suction connected", zh: "电量 \(pct)% · 磁吸已连接") : OPDL10n.s(en: "Magnetic suction is connected·Double-click the side button to prepare", zh: "磁吸已连接 · 侧键双击就绪"),
                     ring: pct >= 0 ? Double(pct) / 100.0 : 0.94,
                     symbol: "applepencil"
                 )
@@ -190,7 +190,7 @@ struct OPDOnboardingRootView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("返回")
+                    Text(OPDL10n.s(en: "Return", zh: "返回"))
                         .font(.system(size: 13.5, weight: .medium))
                 }
                 .foregroundStyle(.secondary)
@@ -230,7 +230,7 @@ struct OPDOnboardingRootView: View {
                             _ = navigator.goNext()
                         }
                     } label: {
-                        Text(step == .pencil ? "没有笔，跳过" : "稍后设置")
+                        Text(step == .pencil ? OPDL10n.s(en: "No pen, skip", zh: "没有笔，跳过") : OPDL10n.s(en: "Set up later", zh: "稍后设置"))
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 10)
@@ -245,7 +245,7 @@ struct OPDOnboardingRootView: View {
                             _ = navigator.goNext()
                         }
                     } label: {
-                        Text("继续")
+                        Text(OPDL10n.s(en: "Continue", zh: "继续"))
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 24)
@@ -305,7 +305,7 @@ private struct OPDHelloStepView: View {
                 replayCalligraphy()
             }
 
-            Text("你好")
+            Text(OPDL10n.s(en: "Hello", zh: "你好"))
                 .font(.system(size: 28, weight: .light, design: .rounded))
                 .tracking(cnVisible ? 7 : 2)
                 .foregroundStyle(OPDOnboardingTheme.helloGradient(for: scheme))
@@ -409,10 +409,10 @@ private struct OPDTouchStepView: View {
     var body: some View {
         VStack(spacing: 18) {
             VStack(spacing: 6) {
-                Text("直触，也是触控板")
+                Text(OPDL10n.s(en: "Direct touch, also a trackpad", zh: "直触，也是触控板"))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
-                Text("四指双击屏幕，感受两种操控")
+                Text(OPDL10n.s(en: "Double-tap the screen with four fingers to experience two kinds of control", zh: "四指双击屏幕，感受两种操控"))
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .opdStaggered(1)
@@ -461,11 +461,11 @@ private struct OPDTouchStepView: View {
                 VStack(spacing: 12) {
                     OPDTouchModeMedallion(isTrackpad: isTrackpad)
 
-                    Text(isTrackpad ? "虚拟触控板 · 11 项手势" : "直触模式 · 像 iPad 点按")
+                    Text(isTrackpad ? OPDL10n.s(en: "Virtual trackpad · 11 gestures", zh: "虚拟触控板 · 11 项手势") : OPDL10n.s(en: "Direct touch mode · Click like an iPad", zh: "直触模式 · 像 iPad 点按"))
                         .font(.system(size: 16, weight: .semibold))
                         .contentTransition(.numericText())
 
-                    Text("轻点画布或四指双击试一试")
+                    Text(OPDL10n.s(en: "Try it by tapping the canvas or double-clicking with four fingers", zh: "轻点画布或四指双击试一试"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -475,7 +475,7 @@ private struct OPDTouchStepView: View {
                     VStack {
                         HStack {
                             Spacer()
-                            Label("已切换", systemImage: "checkmark.circle.fill")
+                            Label(OPDL10n.s(en: "Switched", zh: "已切换"), systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(OPDOnboardingTheme.green)
                                 .padding(.horizontal, 11)
@@ -501,11 +501,11 @@ private struct OPDTouchStepView: View {
 
             // Smooth sliding matchedGeometryEffect mode switcher
             HStack(spacing: 6) {
-                modePill(title: "直触", symbol: "hand.point.up.left", active: !isTrackpad) {
+                modePill(title: OPDL10n.s(en: "Direct Touch", zh: "直触"), symbol: "hand.point.up.left", active: !isTrackpad) {
                     store.selectMode(1)
                     triggerSwitchCelebration(trackpad: false)
                 }
-                modePill(title: "虚拟触控板", symbol: "rectangle.and.hand.point.up.left", active: isTrackpad) {
+                modePill(title: OPDL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板"), symbol: "rectangle.and.hand.point.up.left", active: isTrackpad) {
                     store.selectMode(4)
                     triggerSwitchCelebration(trackpad: true)
                 }
@@ -589,12 +589,12 @@ private struct OPDKeyboardStepView: View {
     var body: some View {
         VStack(spacing: 18) {
             VStack(spacing: 6) {
-                Text("掌上轻松输入")
+                Text(OPDL10n.s(en: "Easy input from the palm of your hand", zh: "掌上轻松输入"))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
                 Text(store.hasExternalHardwareKeyboard
-                     ? "已检测到实体键盘，拔出后自动唤出软键盘"
-                     : "轻点下方，试试液态玻璃键盘与 OPD 拼音")
+                     ? OPDL10n.s(en: "The physical keyboard has been detected and the soft keyboard will be automatically called up after being pulled out.", zh: "已检测到实体键盘，拔出后自动唤出软键盘")
+                     : OPDL10n.s(en: "Tap below to try the Liquid Glass Keyboard and OPD Pinyin", zh: "轻点下方，试试液态玻璃键盘与 OPD 拼音"))
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .opdStaggered(1)
@@ -616,7 +616,7 @@ private struct OPDKeyboardStepView: View {
                         .frame(width: 38, height: 38)
                 }
 
-                TextField("写一句「你好」…", text: $sampleText)
+                TextField(OPDL10n.s(en: "Type \"Hello\"...", zh: "写一句「你好」…"), text: $sampleText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 16, weight: .medium))
                     .focused($fieldFocused)
@@ -657,8 +657,8 @@ private struct OPDKeyboardStepView: View {
 
             // Animated visual silhouette switcher: Docked vs Floating
             HStack(spacing: 12) {
-                kbdSilhouetteCard(mode: .docked, title: "停靠底栏", isFloating: false)
-                kbdSilhouetteCard(mode: .floating, title: "悬浮迷你", isFloating: true)
+                kbdSilhouetteCard(mode: .docked, title: OPDL10n.s(en: "Docked Bottom Bar", zh: "停靠底栏"), isFloating: false)
+                kbdSilhouetteCard(mode: .floating, title: OPDL10n.s(en: "Floating Mini", zh: "悬浮迷你"), isFloating: true)
             }
             .frame(maxWidth: 500)
             .opdStaggered(3)
@@ -672,7 +672,7 @@ private struct OPDKeyboardStepView: View {
                         Button {
                             probe.requestAccessibilityPermission()
                         } label: {
-                            Label("开启自动弹出权限", systemImage: "hand.tap")
+                            Label(OPDL10n.s(en: "Enable automatic pop-up permission", zh: "开启自动弹出权限"), systemImage: "hand.tap")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .padding(.horizontal, 14)
                                 .frame(height: 36)
@@ -685,10 +685,10 @@ private struct OPDKeyboardStepView: View {
                     if needIME {
                         Button {
                             if probe.enableOPDPinyin() {
-                                onFeedback("OPD 拼音已启用", "轻点键盘地球键随时切换")
+                                onFeedback(OPDL10n.s(en: "OPD Pinyin is enabled", zh: "OPD 拼音已启用"), OPDL10n.s(en: "Tap the globe key on the keyboard to switch at any time", zh: "轻点键盘地球键随时切换"))
                             }
                         } label: {
-                            Label("一键启用 OPD 拼音", systemImage: "character.textbox")
+                            Label(OPDL10n.s(en: "Enable OPD pinyin with one click", zh: "一键启用 OPD 拼音"), systemImage: "character.textbox")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .padding(.horizontal, 14)
                                 .frame(height: 36)
@@ -714,7 +714,7 @@ private struct OPDKeyboardStepView: View {
             if !kbd.isVisible {
                 kbd.show(animated: true)
             }
-            onFeedback(isFloating ? "悬浮迷你键盘" : "底栏停靠键盘", "可随时拖拽或切换形态")
+            onFeedback(isFloating ? OPDL10n.s(en: "Floating mini keyboard", zh: "悬浮迷你键盘") : OPDL10n.s(en: "Bottom bar dock keyboard", zh: "底栏停靠键盘"), OPDL10n.s(en: "Can be dragged or switched at any time", zh: "可随时拖拽或切换形态"))
         } label: {
             VStack(spacing: 10) {
                 // Miniature Liquid Glass tablet preview with real keycap rows
@@ -772,18 +772,18 @@ private struct OPDDisplayStepView: View {
     @State private var batteryArcProgress: Double = 0.0
 
     private let options: [(factor: Double, label: String, sampleSize: CGFloat)] = [
-        (2.0,   "默认",     9.0),
-        (2.5,   "大字体",   11.5),
-        (2.625, "更大字体", 13.5),
+        (2.0,   OPDL10n.s(en: "Default", zh: "默认"),     9.0),
+        (2.5,   OPDL10n.s(en: "Larger Text", zh: "大字体"),   11.5),
+        (2.625, OPDL10n.s(en: "Larger Font", zh: "更大字体"), 13.5),
     ]
 
     var body: some View {
         VStack(spacing: 20) {
             VStack(spacing: 6) {
-                Text("选择你的视野")
+                Text(OPDL10n.s(en: "Choose your vision", zh: "选择你的视野"))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
-                Text("轻点预览，立即生效")
+                Text(OPDL10n.s(en: "Tap to preview and it will take effect immediately", zh: "轻点预览，立即生效"))
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .opdStaggered(1)
@@ -795,13 +795,13 @@ private struct OPDDisplayStepView: View {
                     let isSelected = abs(selectedFactor - opt.factor) < 0.05
                     Button {
                         guard applyHiDpiScale(opt.factor) else {
-                            onFeedback(opt.label, String(format: "当前系统没有 %.4g× 显示模式", opt.factor))
+                            onFeedback(opt.label, String(format: OPDL10n.s(en: "This system has no %.4g× display mode.", zh: "当前系统没有 %.4g× 显示模式"), opt.factor))
                             return
                         }
                         withAnimation(OPDOnboardingTheme.snappySpring) {
                             selectedFactor = opt.factor
                         }
-                        onFeedback(opt.label, String(format: "%.3g× HiDPI 已生效", opt.factor))
+                        onFeedback(opt.label, String(format: OPDL10n.s(en: "%.3g× HiDPI is active", zh: "%.3g× HiDPI 已生效"), opt.factor))
                     } label: {
                         VStack(spacing: 10) {
                             ZStack {
@@ -909,7 +909,7 @@ private struct OPDDisplayStepView: View {
                     withAnimation(OPDOnboardingTheme.snappySpring) {
                         store.bridge.setAutoRotateEnableValue(next)
                     }
-                    onFeedback(next ? "自动旋屏已开启" : "自动旋屏已关闭", "支持四向重力旋转与动态音量键")
+                    onFeedback(next ? OPDL10n.s(en: "Auto-rotation is on", zh: "自动旋屏已开启") : OPDL10n.s(en: "Auto-rotation is turned off", zh: "自动旋屏已关闭"), OPDL10n.s(en: "Supports four-way gravity rotation and dynamic volume keys", zh: "支持四向重力旋转与动态音量键"))
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "ipad.landscape")
@@ -917,7 +917,7 @@ private struct OPDDisplayStepView: View {
                             .rotationEffect(.degrees(Double(store.displayRotationDeg)))
                             .foregroundStyle(store.autoRotateEnable ? OPDOnboardingTheme.green : .secondary)
                             .animation(OPDOnboardingTheme.snappySpring, value: store.displayRotationDeg)
-                        Text("自动旋屏")
+                        Text(OPDL10n.s(en: "Automatic screen rotation", zh: "自动旋屏"))
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .padding(.horizontal, 16)
@@ -941,7 +941,7 @@ private struct OPDDisplayStepView: View {
                         telemetry.setChargeLimit(enabled: next, pct: next ? 80 : nil)
                         batteryArcProgress = next ? 0.80 : 0.0
                     }
-                    onFeedback(next ? "80% 护电池已开启" : "已关闭充电上限", "减少长插电高压老化")
+                    onFeedback(next ? OPDL10n.s(en: "80% battery protection is on", zh: "80% 护电池已开启") : OPDL10n.s(en: "Charging limit has been turned off", zh: "已关闭充电上限"), OPDL10n.s(en: "Reduce long-term plug-in and high-voltage aging", zh: "减少长插电高压老化"))
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
@@ -954,7 +954,7 @@ private struct OPDDisplayStepView: View {
                                 .rotationEffect(.degrees(-90))
                                 .frame(width: 18, height: 18)
                         }
-                        Text("80% 护电池")
+                        Text(OPDL10n.s(en: "80% battery protection", zh: "80% 护电池"))
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .padding(.horizontal, 16)
@@ -1009,10 +1009,10 @@ private struct OPDUsbOtgStepView: View {
     var body: some View {
         VStack(spacing: 18) {
             VStack(spacing: 6) {
-                Text("USB-C 外设与 OTG")
+                Text(OPDL10n.s(en: "USB-C peripherals and OTG", zh: "USB-C 外设与 OTG"))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
-                Text("支持外接键盘、鼠标、U 盘与扩展坞，连接电脑时自动保持串口与网卡")
+                Text(OPDL10n.s(en: "Supports external keyboard, mouse, USB flash drive and docking station, automatically maintains serial port and network card when connected to computer", zh: "支持外接键盘、鼠标、U 盘与扩展坞，连接电脑时自动保持串口与网卡"))
                     .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1023,36 +1023,36 @@ private struct OPDUsbOtgStepView: View {
             HStack(spacing: 16) {
                 strategyCard(
                     selected: !autoModeSelected,
-                    badge: "推荐 · 原厂策略",
+                    badge: OPDL10n.s(en: "Recommended · Original factory strategy", zh: "推荐 · 原厂策略"),
                     symbol: "cable.connector",
                     accent: OPDOnboardingTheme.lavender,
-                    title: "按需一键开启",
-                    subtitle: "平时默认关闭省电，需要接键鼠或扩展坞时在顶部控制中心一键开启；插着使用不限时，拔线闲置 10 分钟自动关闭。",
-                    footer: "顶部菜单栏随时切换 · 冷启零写入"
+                    title: OPDL10n.s(en: "Turn on with one click", zh: "按需一键开启"),
+                    subtitle: OPDL10n.s(en: "It is turned off by default to save power. When you need to connect a keyboard, mouse or docking station, you can turn it on with one click in the top control center. There is no time limit for plug-in use, and it will automatically turn off after 10 minutes of unplugging.", zh: "平时默认关闭省电，需要接键鼠或扩展坞时在顶部控制中心一键开启；插着使用不限时，拔线闲置 10 分钟自动关闭。"),
+                    footer: OPDL10n.s(en: "The top menu bar can be switched at any time · Cold start zero writing", zh: "顶部菜单栏随时切换 · 冷启零写入")
                 ) {
                     withAnimation(OPDOnboardingTheme.snappySpring) {
                         telemetry.usbAutoEnableOnLogin = false
                         telemetry.setUsbIdleAutoOff(true)
                         telemetry.setUsbOtgEnabled(false)
                     }
-                    onFeedback("按需开启（原厂策略）", "随时可在顶部控制中心一键开启 OTG")
+                    onFeedback(OPDL10n.s(en: "Turn on on demand (original factory policy)", zh: "按需开启（原厂策略）"), OPDL10n.s(en: "You can turn on OTG at any time with one click in the top control center", zh: "随时可在顶部控制中心一键开启 OTG"))
                 }
 
                 strategyCard(
                     selected: autoModeSelected,
-                    badge: "桌面外设党",
+                    badge: OPDL10n.s(en: "Desktop Peripheral Party", zh: "桌面外设党"),
                     symbol: "keyboard.badge.ellipsis",
                     accent: OPDOnboardingTheme.green,
-                    title: "登录后自动就绪",
-                    subtitle: "每次进入桌面自动开启 USB-C OTG（USB 2.0 稳定模式 + 5V 反向供电），随插随用；连电脑仍自动让路给调试与网卡。",
-                    footer: "键鼠 / 扩展坞即插即用 · 不断电"
+                    title: OPDL10n.s(en: "Automatically ready after login", zh: "登录后自动就绪"),
+                    subtitle: OPDL10n.s(en: "USB-C OTG (USB 2.0 stable mode + 5V reverse power supply) is automatically turned on every time you enter the desktop, so you can plug it in and use it; even when connected to the computer, it will automatically give way to debugging and network cards.", zh: "每次进入桌面自动开启 USB-C OTG（USB 2.0 稳定模式 + 5V 反向供电），随插随用；连电脑仍自动让路给调试与网卡。"),
+                    footer: OPDL10n.s(en: "Keyboard and mouse / docking station plug and play · non-stop power supply", zh: "键鼠 / 扩展坞即插即用 · 不断电")
                 ) {
                     withAnimation(OPDOnboardingTheme.snappySpring) {
                         telemetry.usbAutoEnableOnLogin = true
                         telemetry.setUsbIdleAutoOff(false)
                         telemetry.setUsbOtgEnabled(true)
                     }
-                    onFeedback("已设为登录自动启用", "USB 2.0 外设模式已开启，即插即用")
+                    onFeedback(OPDL10n.s(en: "Set to automatically enable upon login", zh: "已设为登录自动启用"), OPDL10n.s(en: "USB 2.0 peripheral mode is on, plug and play", zh: "USB 2.0 外设模式已开启，即插即用"))
                 }
             }
             .frame(maxWidth: 580)
@@ -1066,8 +1066,8 @@ private struct OPDUsbOtgStepView: View {
                         telemetry.setUsbOtgEnabled(next)
                     }
                     onFeedback(
-                        next ? "USB-C OTG 已开启" : "USB-C OTG 已关闭",
-                        next ? "拔掉电脑线即可直连键盘、鼠标或扩展坞" : "冷启零写入 · 随时可再次开启"
+                        next ? OPDL10n.s(en: "USB-C OTG is on", zh: "USB-C OTG 已开启") : OPDL10n.s(en: "USB-C OTG is turned off", zh: "USB-C OTG 已关闭"),
+                        next ? OPDL10n.s(en: "Unplug the computer cable to directly connect the keyboard, mouse or docking station", zh: "拔掉电脑线即可直连键盘、鼠标或扩展坞") : OPDL10n.s(en: "Cold start zero writing · Can be started again at any time", zh: "冷启零写入 · 随时可再次开启")
                     )
                 } label: {
                     HStack(spacing: 8) {
@@ -1077,7 +1077,7 @@ private struct OPDUsbOtgStepView: View {
                                   : (telemetry.usbStatus.isEnabled ? Color.cyan : Color.secondary.opacity(0.45)))
                             .frame(width: 8, height: 8)
                             .scaleEffect(pulseActive && telemetry.usbStatus.isEnabled ? 1.25 : 1.0)
-                        Text(telemetry.usbStatus.isEnabled ? "当前：\(telemetry.usbStatus.shortStatusText)" : "点此立即开启 OTG")
+                        Text(telemetry.usbStatus.isEnabled ? OPDL10n.s(en: "Current:\(telemetry.usbStatus.shortStatusText)", zh: "当前：\(telemetry.usbStatus.shortStatusText)") : OPDL10n.s(en: "Click here to start OTG now", zh: "点此立即开启 OTG"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -1103,15 +1103,15 @@ private struct OPDUsbOtgStepView: View {
                         telemetry.setUsbIdleAutoOff(next)
                     }
                     onFeedback(
-                        next ? "10 分钟无外设自动关闭" : "已关闭空闲自动倒计时",
-                        next ? "插着外设正常使用时绝不断电" : "保持常开直至手动关闭"
+                        next ? OPDL10n.s(en: "Automatically shuts down after 10 minutes without peripherals", zh: "10 分钟无外设自动关闭") : OPDL10n.s(en: "Automatic idle countdown is turned off", zh: "已关闭空闲自动倒计时"),
+                        next ? OPDL10n.s(en: "No power interruption during normal use with peripherals plugged in", zh: "插着外设正常使用时绝不断电") : OPDL10n.s(en: "Stay open until manually closed", zh: "保持常开直至手动关闭")
                     )
                 } label: {
                     HStack(spacing: 7) {
                         Image(systemName: telemetry.usbIdleAutoOff ? "timer" : "infinity")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(telemetry.usbIdleAutoOff ? OPDOnboardingTheme.green : .secondary)
-                        Text(telemetry.usbIdleAutoOff ? "闲置 10 分自动关" : "常开不自动关")
+                        Text(telemetry.usbIdleAutoOff ? OPDL10n.s(en: "Automatically shut down after 10 minutes of inactivity", zh: "闲置 10 分自动关") : OPDL10n.s(en: "Normally open but not automatically closed", zh: "常开不自动关"))
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .padding(.horizontal, 14)
@@ -1228,10 +1228,10 @@ private struct OPDUnlockStepView: View {
     var body: some View {
         VStack(spacing: 20) {
             VStack(spacing: 6) {
-                Text("触控解锁")
+                Text(OPDL10n.s(en: "Touch to unlock", zh: "触控解锁"))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
-                Text("锁屏时无需键盘，指尖轻点即可解锁")
+                Text(OPDL10n.s(en: "No keyboard required when locking the screen, just tap your fingertips to unlock it", zh: "锁屏时无需键盘，指尖轻点即可解锁"))
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .opdStaggered(1)
@@ -1271,9 +1271,9 @@ private struct OPDUnlockStepView: View {
                         .frame(height: 88)
 
                         VStack(spacing: 3) {
-                            Text("数字 PIN")
+                            Text(OPDL10n.s(en: "Numeric PIN", zh: "数字 PIN"))
                                 .font(.system(size: 15, weight: .semibold))
-                            Text(store.unlockStore.authdbEnabled && store.unlockStore.pinEnabled ? "已开启" : "4 位或 6 位大按键")
+                            Text(store.unlockStore.authdbEnabled && store.unlockStore.pinEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "4 or 6 large buttons", zh: "4 位或 6 位大按键"))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(store.unlockStore.authdbEnabled && store.unlockStore.pinEnabled ? OPDOnboardingTheme.green : .secondary)
                         }
@@ -1332,9 +1332,9 @@ private struct OPDUnlockStepView: View {
                         .frame(width: 88, height: 88)
 
                         VStack(spacing: 3) {
-                            Text("九宫格手势")
+                            Text(OPDL10n.s(en: "3×3 Pattern", zh: "九宫格手势"))
                                 .font(.system(size: 15, weight: .semibold))
-                            Text(store.unlockStore.authdbEnabled && store.unlockStore.patternEnabled ? "已开启" : "一滑即解")
+                            Text(store.unlockStore.authdbEnabled && store.unlockStore.patternEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "One swipe and it's gone", zh: "一滑即解"))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(store.unlockStore.authdbEnabled && store.unlockStore.patternEnabled ? OPDOnboardingTheme.green : .secondary)
                         }
@@ -1361,15 +1361,15 @@ private struct OPDUnlockStepView: View {
         .sheet(isPresented: $showEnrollSheet, onDismiss: {
             store.unlockStore.refresh()
             if store.unlockStore.authdbEnabled {
-                onFeedback("触控解锁已开启", "锁屏后指尖即可解锁钥匙串")
+                onFeedback(OPDL10n.s(en: "Touch unlock is on", zh: "触控解锁已开启"), OPDL10n.s(en: "After locking the screen, you can unlock the keychain with your fingertips", zh: "锁屏后指尖即可解锁钥匙串"))
             }
         }) {
             VStack(spacing: 12) {
                 HStack {
-                    Text("配置触控解锁")
+                    Text(OPDL10n.s(en: "Configure touch unlock", zh: "配置触控解锁"))
                         .font(.headline)
                     Spacer()
-                    Button("完成") { showEnrollSheet = false }
+                    Button(OPDL10n.s(en: "Finish", zh: "完成")) { showEnrollSheet = false }
                         .keyboardShortcut(.cancelAction)
                 }
                 OPDUnlockControlCard(
@@ -1438,7 +1438,7 @@ private struct OPDPencilStepView: View {
                 Text("OPPO Pencil 3")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .opdStaggered(0)
-                Text("轻贴平板侧边，即刻磁吸配对")
+                Text(OPDL10n.s(en: "Lightly stick it to the side of the tablet and instantly magnetically pair it.", zh: "轻贴平板侧边，即刻磁吸配对"))
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .opdStaggered(1)
@@ -1496,11 +1496,11 @@ private struct OPDPencilStepView: View {
                     .frame(height: 124)
 
                     VStack(spacing: 4) {
-                        Text(isConnected ? "OPPO Pencil 3 已就绪" : "等待磁吸靠近…")
+                        Text(isConnected ? OPDL10n.s(en: "OPPO Pencil 3 is ready", zh: "OPPO Pencil 3 已就绪") : OPDL10n.s(en: "Wait for the magnet to get closer...", zh: "等待磁吸靠近…"))
                             .font(.system(size: 16, weight: .semibold))
                         Text(isConnected
-                             ? (probe.pencilBatteryPct >= 0 ? "电量 \(probe.pencilBatteryPct)% · 双击笔身切换工具" : "顶部灵动岛将实时显示电量与充电环")
-                             : "轻点可预览灵动岛配对效果")
+                             ? (probe.pencilBatteryPct >= 0 ? OPDL10n.s(en: "Battery \(probe.pencilBatteryPct)% · Double-click the pen body to switch tools", zh: "电量 \(probe.pencilBatteryPct)% · 双击笔身切换工具") : OPDL10n.s(en: "The smart island at the top will display the power and charging ring in real time", zh: "顶部灵动岛将实时显示电量与充电环"))
+                             : OPDL10n.s(en: "Tap to preview the matching effect of Smart Island", zh: "轻点可预览灵动岛配对效果"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -1556,7 +1556,7 @@ private struct OPDReadyStepView: View {
         return [
             SuiteTile(
                 id: "touch",
-                title: "控制中心",
+                title: OPDL10n.s(en: "Control Center", zh: "控制中心"),
                 symbol: "slider.horizontal.3",
                 image: OPDOnboardingProbeStore.loadSuiteIcon(
                     bundledName: "OPDTouchControl",
@@ -1566,7 +1566,7 @@ private struct OPDReadyStepView: View {
             ),
             SuiteTile(
                 id: "ime",
-                title: "OPD 拼音",
+                title: OPDL10n.s(en: "OPD pinyin", zh: "OPD 拼音"),
                 symbol: "character.textbox",
                 image: OPDOnboardingProbeStore.loadSuiteIcon(
                     bundledName: "OPDInputMethod",
@@ -1578,7 +1578,7 @@ private struct OPDReadyStepView: View {
             ),
             SuiteTile(
                 id: "pen",
-                title: "主动笔",
+                title: OPDL10n.s(en: "Active Pen", zh: "主动笔"),
                 symbol: "pencil.tip",
                 image: OPDOnboardingProbeStore.loadSuiteIcon(
                     bundledName: "OPDPenBridge",
@@ -1652,10 +1652,10 @@ private struct OPDReadyStepView: View {
             }
 
             VStack(spacing: 6) {
-                Text("一切就绪")
+                Text(OPDL10n.s(en: "Everything is ready", zh: "一切就绪"))
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                     .opdStaggered(1)
-                Text("随时可在顶部菜单栏找到 OPPO Pad 控制中心")
+                Text(OPDL10n.s(en: "OPPO Pad Control Center can be found at any time in the top menu bar", zh: "随时可在顶部菜单栏找到 OPPO Pad 控制中心"))
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .opdStaggered(2)
@@ -1674,7 +1674,7 @@ private struct OPDReadyStepView: View {
                             } else {
                                 Image(systemName: "gauge.with.dots.needle.67percent")
                             }
-                            Text("测测性能")
+                            Text(OPDL10n.s(en: "Test performance", zh: "测测性能"))
                         }
                         .font(.system(size: 14, weight: .semibold))
                         .padding(.horizontal, 20)
@@ -1686,7 +1686,7 @@ private struct OPDReadyStepView: View {
                 }
 
                 Button(action: onStartMacOS) {
-                    Text("开始使用")
+                    Text(OPDL10n.s(en: "Get started", zh: "开始使用"))
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 30)
@@ -1700,7 +1700,7 @@ private struct OPDReadyStepView: View {
 
             // Quiet unobtrusive notice ONLY if external firmware is genuinely missing
             if probe.hasCompletedInitialProbe && probe.env.hasMissingFirmware {
-                Label("提示：放入外置固件后即可解锁硬件视频解码与自动旋屏", systemImage: "info.circle")
+                Label(OPDL10n.s(en: "Tip: After inserting the external firmware, you can unlock the hardware video decoding and automatic screen rotation.", zh: "提示：放入外置固件后即可解锁硬件视频解码与自动旋屏"), systemImage: "info.circle")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
@@ -1723,7 +1723,7 @@ private struct OPDMenuBarBeaconPill: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Text("控制中心在这里")
+            Text(OPDL10n.s(en: "The control center is here", zh: "控制中心在这里"))
                 .font(.system(size: 11, weight: .semibold))
             Image(systemName: "arrow.up.right")
                 .font(.system(size: 10.5, weight: .bold))

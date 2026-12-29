@@ -1019,7 +1019,9 @@ def gate_c_host_unit_test(
         data: list[Path] | None = None,
     ):
         data = data or []
-        key = _compute_cache_key(label, [*srcs, *data], ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
+        # Text fixtures have a fixed locale. The language suite also runs fresh processes for other preferences.
+        prefs = ["-AppleLanguages", "(zh-Hans)"] if any(p.name == "OPDL10n.swift" for p in srcs) else []
+        key = _compute_cache_key(label, [*srcs, *data], ["swiftc", "-parse-as-library", "-O", *(frameworks or []), *prefs])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
@@ -1041,7 +1043,7 @@ def gate_c_host_unit_test(
                 out_dir = Path(td) / "out"
                 out_dir.mkdir()
                 run_cmd.append(str(out_dir))
-            r = subprocess.run(run_cmd, capture_output=True, text=True)
+            r = subprocess.run([*run_cmd, *prefs], capture_output=True, text=True)
             if r.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
             out = r.stdout.strip()
@@ -1160,12 +1162,37 @@ def gate_c_host_unit_test(
             jobs.append(_run_fw_replay)
 
     kbd_dir = ROOT / "tools/tablet/OPDKeyboard"
+    swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
+    swift_l10n_test = ROOT / "tests/l10n_swift_test.swift"
+    if run_macos:
+        control_dir = swift_l10n.parent
+        widget_inputs = [
+            control_dir / "OPDTouchControlWidget.swift",
+            control_dir / "build_and_install.sh",
+            kbd_dir / "build_and_install.sh",
+            *(base / f"{lang}.lproj" / "InfoPlist.strings"
+              for base in (control_dir / "Resources", kbd_dir / "Resources")
+              for lang in ("zh-Hans", "en")),
+            *(control_dir / "WidgetResources" / f"{lang}.lproj" / f"{table}.strings"
+              for lang in ("zh-Hans", "en") for table in ("Localizable", "InfoPlist")),
+        ]
+        jobs.append(lambda: _run_workspace_unittest(
+            "test_control_widget_localization", ROOT / "tests/test_control_widget_localization.py", widget_inputs,
+        ))
+        l10n_inputs = [
+            swift_l10n,
+            kbd_dir / "OPDKeyboardFocusCore.swift",
+            kbd_dir / "OPDInputSourcePolicy.swift",
+            swift_l10n.parent / "OPDPanelCore.swift",
+            swift_l10n_test,
+        ]
+        jobs.append(lambda: _run_swift("l10n_swift_test", l10n_inputs))
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if run_macos and swift_engine.is_file() and swift_test.is_file():
-        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_engine, swift_test]))
+        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_l10n, swift_engine, swift_test]))
 
-    swift_focus = [kbd_dir / "OPDKeyboardFocusCore.swift", ROOT / "tests/kbd_focus_core_swift_test.swift"]
+    swift_focus = [swift_l10n, kbd_dir / "OPDKeyboardFocusCore.swift", ROOT / "tests/kbd_focus_core_swift_test.swift"]
     if run_macos and all(s.is_file() for s in swift_focus):
         jobs.append(lambda: _run_swift("kbd_focus_core_swift_test", swift_focus))
 
@@ -1180,7 +1207,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "kbd_input_source_swift_test",
-                [swift_source, swift_source_test],
+                [swift_l10n, swift_source, swift_source_test],
                 frameworks=["Foundation"],
             )
         )
@@ -1219,6 +1246,7 @@ def gate_c_host_unit_test(
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     # The controller with everything it draws, without the app entry point and its HID device.
     swift_mirror = [
+        swift_l10n,
         *(p for p in sorted(kbd_dir.glob("*.swift")) if p.name != "OPDKeyboardApp.swift"),
         swift_interact,
         ROOT / "tests/kbd_mirror_swift_test.swift",
@@ -1239,7 +1267,7 @@ def gate_c_host_unit_test(
     swift_panel = ROOT / "tools/tablet/OPDTouchControl/OPDPanelCore.swift"
     swift_panel_test = ROOT / "tests/panel_core_swift_test.swift"
     if run_macos and swift_panel.is_file() and swift_panel_test.is_file():
-        jobs.append(lambda: _run_swift("panel_core_swift_test", [swift_panel, swift_panel_test]))
+        jobs.append(lambda: _run_swift("panel_core_swift_test", [swift_l10n, swift_panel, swift_panel_test]))
 
     swift_onboard = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingCore.swift"
     swift_onboard_test = ROOT / "tests/onboarding_core_swift_test.swift"
@@ -1286,7 +1314,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "diag_core_swift_test",
-                [swift_sanitizer, swift_diag, swift_diag_test],
+                [swift_l10n, swift_sanitizer, swift_diag, swift_diag_test],
                 frameworks=["Foundation"],
             )
         )
@@ -1297,7 +1325,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "ota_updater_swift_test",
-                [swift_ota, swift_ota_test],
+                [swift_l10n, swift_ota, swift_ota_test],
                 frameworks=["Foundation", "CryptoKit"],
             )
         )
@@ -1308,7 +1336,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "updater_subprocess_swift_test",
-                [swift_ota, swift_ota_system, swift_ota_process_test],
+                [swift_l10n, swift_ota, swift_ota_system, swift_ota_process_test],
                 frameworks=["Foundation", "CryptoKit", "IOKit", "Security"],
             )
         )
@@ -1320,7 +1348,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "update_ui_state_swift_test",
-                [swift_ota, swift_update_ui, swift_update_store, swift_update_ui_test],
+                [swift_l10n, swift_ota, swift_update_ui, swift_update_store, swift_update_ui_test],
                 frameworks=["Foundation", "CryptoKit", "Combine"],
             )
         )
@@ -1351,6 +1379,7 @@ def gate_c_host_unit_test(
     ota_pipeline_test = ROOT / "tests/test_ota_pipeline.py"
     if run_macos and ota_pipeline_test.is_file():
         ota_watched = [
+            swift_l10n,
             ROOT / "scripts/build_ota_manifest.py",
             ROOT / "scripts/ota_local_build.py",
             ROOT / "scripts/firmware_pins.py",
@@ -1371,6 +1400,7 @@ def gate_c_host_unit_test(
         )
 
     swift_ui_srcs = [
+        swift_l10n,
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardHID.swift",
         kbd_dir / "OPDKeyboardLayout.swift",

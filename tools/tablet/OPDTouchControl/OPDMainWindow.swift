@@ -19,12 +19,12 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .overview: return "硬件总览"
-        case .touch:    return "触控与手势"
-        case .keyboard: return "虚拟键盘"
-        case .display:  return "显示与传感"
-        case .power:    return "电源与系统"
-        case .update:   return "系统更新"
+        case .overview: return OPDL10n.s(en: "Hardware Overview", zh: "硬件总览")
+        case .touch:    return OPDL10n.s(en: "Touch & Gestures", zh: "触控与手势")
+        case .keyboard: return OPDL10n.s(en: "Virtual Keyboard", zh: "虚拟键盘")
+        case .display:  return OPDL10n.s(en: "Display & Sensors", zh: "显示与传感")
+        case .power:    return OPDL10n.s(en: "Power & System", zh: "电源与系统")
+        case .update:   return OPDL10n.s(en: "System Update", zh: "系统更新")
         }
     }
     var symbol: String {
@@ -402,30 +402,38 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         guard itemIdentifier == Self.exportItemID else { return nil }
         let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-        item.label = "导出日志"
-        item.paletteLabel = "导出日志"
-        item.toolTip = "导出脱敏诊断日志包 (.zip) 或硬件快照"
+        item.label = OPDL10n.s(en: "Export logs", zh: "导出日志")
+        item.paletteLabel = OPDL10n.s(en: "Export logs", zh: "导出日志")
+        item.toolTip = OPDL10n.s(en: "Export a redacted diagnostic ZIP or hardware snapshot", zh: "导出脱敏诊断日志包 (.zip) 或硬件快照")
         item.showsIndicator = true
         item.isBordered = true
         let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-        item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "导出日志")?.withSymbolConfiguration(cfg)
+        item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: OPDL10n.s(
+            en: "Export logs",
+            zh: "导出日志"))?.withSymbolConfiguration(cfg)
         item.target = self
         item.action = #selector(onExportPrimaryAction(_:))
 
         let menu = NSMenu()
-        let miZip = NSMenuItem(title: "导出诊断日志包 (.zip)…", action: #selector(onExportPrimaryAction(_:)), keyEquivalent: "")
+        let miZip = NSMenuItem(title: OPDL10n.s(
+            en: "Export diagnostic ZIP…",
+            zh: "导出诊断日志包 (.zip)…"), action: #selector(onExportPrimaryAction(_:)), keyEquivalent: "")
         miZip.target = self
         miZip.image = NSImage(systemSymbolName: "doc.zipper", accessibilityDescription: nil)
         menu.addItem(miZip)
 
-        let miSnap = NSMenuItem(title: "仅导出硬件快照 (.json + .md)", action: #selector(onExportSnapshotAction(_:)), keyEquivalent: "")
+        let miSnap = NSMenuItem(title: OPDL10n.s(
+            en: "Export hardware snapshot only (.json + .md)",
+            zh: "仅导出硬件快照 (.json + .md)"), action: #selector(onExportSnapshotAction(_:)), keyEquivalent: "")
         miSnap.target = self
         miSnap.image = NSImage(systemSymbolName: "doc.plaintext", accessibilityDescription: nil)
         menu.addItem(miSnap)
 
         menu.addItem(.separator())
 
-        let miFolder = NSMenuItem(title: "打开历史日志目录", action: #selector(onOpenLogsFolderAction(_:)), keyEquivalent: "")
+        let miFolder = NSMenuItem(title: OPDL10n.s(
+            en: "Open log folder",
+            zh: "打开历史日志目录"), action: #selector(onOpenLogsFolderAction(_:)), keyEquivalent: "")
         miFolder.target = self
         miFolder.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
         menu.addItem(miFolder)
@@ -443,14 +451,17 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         do {
             let base = try telemetry.bridge.exportSanitizedReport()
             alert.alertStyle = .informational
-            alert.messageText = "体检报告已导出"
-            alert.informativeText = "已保存至桌面（已脱敏）：\n\(URL(fileURLWithPath: base).lastPathComponent).json\n\(URL(fileURLWithPath: base).lastPathComponent).md"
+            alert.messageText = OPDL10n.s(en: "Hardware report exported", zh: "体检报告已导出")
+            let reportName = URL(fileURLWithPath: base).lastPathComponent
+            alert.informativeText = OPDL10n.s(
+                en: "Redacted files saved to Desktop\n\(reportName).json\n\(reportName).md",
+                zh: "已保存至桌面（已脱敏）：\n\(reportName).json\n\(reportName).md")
         } catch {
             alert.alertStyle = .warning
-            alert.messageText = "导出失败"
+            alert.messageText = OPDL10n.s(en: "Export failed", zh: "导出失败")
             alert.informativeText = error.localizedDescription
         }
-        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: OPDL10n.s(en: "OK", zh: "好"))
         if let win = window {
             alert.beginSheetModal(for: win)
         } else {
@@ -518,10 +529,10 @@ struct OPDDiagExportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("导出脱敏诊断日志包 / 上报问题", systemImage: "doc.zipper")
+                Label(OPDL10n.s(en: "Export diagnostics or report an issue", zh: "导出脱敏诊断日志包 / 上报问题"), systemImage: "doc.zipper")
                     .font(.headline)
                 Spacer()
-                Button("关闭") { closeSheet() }
+                Button(OPDL10n.s(en: "Close", zh: "关闭")) { closeSheet() }
                     .keyboardShortcut(.cancelAction)
             }
 
@@ -532,8 +543,11 @@ struct OPDDiagExportSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(res.zipURL.lastPathComponent)
                             .font(.subheadline.weight(.semibold))
-                        let reproBadge = res.reproDurationSec.map { " · 含 T0→T1 录制 (\($0)s, 新增报告 \(res.reproNewReportsCount))" } ?? ""
-                        Text("已保存至桌面 · \(ByteCountFormatter.string(fromByteCount: res.sizeBytes, countStyle: .file)) · 已自动脱敏\(reproBadge)")
+                        let reproBadge = res.reproDurationSec.map { OPDL10n.s(
+                            en: " · T0→T1 capture (\($0)s, new reports \(res.reproNewReportsCount))",
+                            zh: " · 含 T0→T1 录制 (\($0)s, 新增报告 \(res.reproNewReportsCount))") } ?? ""
+                        let size = ByteCountFormatter.string(fromByteCount: res.sizeBytes, countStyle: .file)
+                        Text(OPDL10n.s(en: "Saved to Desktop · \(size) · Redacted\(reproBadge)", zh: "已保存至桌面 · \(size) · 已自动脱敏\(reproBadge)"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -557,7 +571,7 @@ struct OPDDiagExportSheet: View {
                             copiedSummary = true
                             NSWorkspace.shared.open(ghURL)
                         } label: {
-                            Label("在 GitHub 预填提交", systemImage: "ladybug.fill")
+                            Label(OPDL10n.s(en: "Open GitHub draft", zh: "在 GitHub 预填提交"), systemImage: "ladybug.fill")
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -566,18 +580,18 @@ struct OPDDiagExportSheet: View {
                         NSPasteboard.general.setString(res.summary, forType: .string)
                         copiedSummary = true
                     } label: {
-                        Label(copiedSummary ? "已复制摘要" : "复制摘要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                        Label(copiedSummary ? OPDL10n.s(en: "Summary copied", zh: "已复制摘要") : OPDL10n.s(en: "Copy summary", zh: "复制摘要"), systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
                     }
                     Spacer()
                 }
                 HStack(spacing: 8) {
                     ShareLink(item: res.zipURL) {
-                        Label("AirDrop / 分享", systemImage: "square.and.arrow.up")
+                        Label(OPDL10n.s(en: "AirDrop / Share", zh: "AirDrop / 分享"), systemImage: "square.and.arrow.up")
                     }
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([res.zipURL])
                     } label: {
-                        Label("访达定位 .zip", systemImage: "folder")
+                        Label(OPDL10n.s(en: "Show ZIP in Finder", zh: "访达定位 .zip"), systemImage: "folder")
                     }
                     Spacer()
                 }
@@ -589,29 +603,33 @@ struct OPDDiagExportSheet: View {
                         .font(.title3)
                     VStack(alignment: .leading, spacing: 2) {
                         if let base = reproBaseline {
-                            Text("复现录制进行中（T0: \(base.startIso)）")
+                            Text(OPDL10n.s(en: "Capturing from \(base.startIso)", zh: "复现录制进行中（T0: \(base.startIso)）"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.red)
-                            Text("请切去复现问题（可先关闭本弹窗，再点「导出日志」结束并生成精准增量包）。")
+                            Text(OPDL10n.s(
+                                en: "Reproduce the issue. You can close this window and return to Export logs to finish.",
+                                zh: "请切去复现问题（可先关闭本弹窗，再点「导出日志」结束并生成精准增量包）。"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("复现录制模式（T0→T1 精准增量，推荐）")
+                            Text(OPDL10n.s(en: "Capture an issue (recommended)", zh: "复现录制模式（T0→T1 精准增量，推荐）"))
                                 .font(.subheadline.weight(.medium))
-                            Text("先打点 T0 → 复现一次异常 → 回来导出，自动截取案发窗口内核增量与新增崩溃。")
+                            Text(OPDL10n.s(
+                                en: "Start capture, reproduce the issue, then export the new kernel logs and crash reports.",
+                                zh: "先打点 T0 → 复现一次异常 → 回来导出，自动截取案发窗口内核增量与新增崩溃。"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
                     if reproBaseline != nil {
-                        Button("取消") {
+                        Button(OPDL10n.s(en: "Cancel", zh: "取消")) {
                             OPDLogRecorder.shared.cancelReproCapture()
                             reproBaseline = nil
                         }
                         .controlSize(.small)
                     } else {
-                        Button(startingRepro ? "打点中…" : "开始录制") {
+                        Button(startingRepro ? OPDL10n.s(en: "Starting…", zh: "打点中…") : OPDL10n.s(en: "Start capture", zh: "开始录制")) {
                             startRepro()
                         }
                         .disabled(startingRepro || exporting)
@@ -625,27 +643,33 @@ struct OPDDiagExportSheet: View {
                 )
 
                 Form {
-                    Picker("问题分类", selection: $category) {
+                    Picker(OPDL10n.s(en: "Category", zh: "问题分类"), selection: $category) {
                         ForEach(OPDDiagCategory.allCases) { c in
-                            Text(c.rawValue).tag(c)
+                            Text(c.title(in: OPDL10n.language)).tag(c)
                         }
                     }
-                    TextField("简短现象（如：打开某 App 白屏 / 切横屏卡顿）", text: $note)
-                    TextField("触发步骤（可选，用换行或分号分隔）", text: $triggerSteps, axis: .vertical)
+                    TextField(OPDL10n.s(en: "Symptom, such as a blank window or slow rotation", zh: "简短现象（如：打开某 App 白屏 / 切横屏卡顿）"), text: $note)
+                    TextField(OPDL10n.s(
+                        en: "Steps (optional, one per line or separated by semicolons)",
+                        zh: "触发步骤（可选，用换行或分号分隔）"), text: $triggerSteps, axis: .vertical)
                         .lineLimit(2...4)
-                    Toggle("包含上次启动日志（适合刚经历意外重启）", isOn: $includePreviousBoot)
+                    Toggle(OPDL10n.s(en: "Include logs from before the last restart", zh: "包含上次启动日志（适合刚经历意外重启）"), isOn: $includePreviousBoot)
                         .disabled(!telemetry.recorderStatus.hasPreviousBoot)
-                    Toggle("附带系统近 5 分钟错误日志与 Metal 日志（log show）", isOn: $includeUnifiedLog)
+                    Toggle(OPDL10n.s(
+                        en: "Include the last 5 minutes of system errors and Metal logs",
+                        zh: "附带系统近 5 分钟错误日志与 Metal 日志（log show）"), isOn: $includeUnifiedLog)
                 }
                 .formStyle(.grouped)
                 .frame(height: 230)
 
-                Text("将自动脱敏 SSID/BSSID/MAC/IP/用户名/序列号/邮箱，并排除输入法日志（/tmp/opd-rime-logs）。所有数据仅保存在本地桌面，不会自动上传。")
+                Text(OPDL10n.s(
+                    en: "SSIDs, BSSIDs, MAC and IP addresses, usernames, serial numbers and email addresses are redacted. Input method logs are excluded. Files stay on your Desktop. Nothing uploads automatically.",
+                    zh: "将自动脱敏 SSID/BSSID/MAC/IP/用户名/序列号/邮箱，并排除输入法日志（/tmp/opd-rime-logs）。所有数据仅保存在本地桌面，不会自动上传。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 if let err = errorMsg {
-                    Text("导出失败：\(err)")
+                    Text(OPDL10n.s(en: "Export failed. \(err)", zh: "导出失败：\(err)"))
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
@@ -655,11 +679,11 @@ struct OPDDiagExportSheet: View {
                     if exporting {
                         ProgressView()
                             .controlSize(.small)
-                        Text("正在打包脱敏…")
+                        Text(OPDL10n.s(en: "Redacting and packaging…", zh: "正在打包脱敏…"))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        Button(reproBaseline != nil ? "结束录制并导出 (.zip)" : "开始导出 (.zip)") {
+                        Button(reproBaseline != nil ? OPDL10n.s(en: "Finish and export ZIP", zh: "结束录制并导出 (.zip)") : OPDL10n.s(en: "Export ZIP", zh: "开始导出 (.zip)")) {
                             runExport()
                         }
                         .buttonStyle(.borderedProminent)

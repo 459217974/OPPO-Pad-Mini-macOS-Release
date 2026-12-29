@@ -45,16 +45,16 @@ enum OPDInputSourcePolicy {
 
     static func shortName(id: String, localizedName: String, isChinese: Bool) -> String {
         let low = id.lowercased()
-        if low.contains("opdrime") { return "OPD 拼音" }
-        if low.contains("wetype") { return "微信输入法" }
+        if low.contains("opdrime") { return OPDL10n.s(en: "OPD pinyin", zh: "OPD 拼音") }
+        if low.contains("wetype") { return OPDL10n.s(en: "WeType", zh: "微信输入法") }
         if low.hasPrefix("com.apple.inputmethod.scim") {
-            if low.hasSuffix("itabc") { return "简体拼音" }
-            if low.contains("shuangpin") { return "双拼" }
-            if low.contains("wb") || low.contains("wubi") { return "五笔" }
+            if low.hasSuffix("itabc") { return OPDL10n.s(en: "Simplified Pinyin", zh: "简体拼音") }
+            if low.contains("shuangpin") { return OPDL10n.s(en: "Shuangpin", zh: "双拼") }
+            if low.contains("wb") || low.contains("wubi") { return OPDL10n.s(en: "Wubi", zh: "五笔") }
         }
         if low == "com.apple.keylayout.abc" { return "ABC" }
         if low == "com.apple.keylayout.us" { return "English" }
-        if isChinese && localizedName.count > 8 { return "中文" }
+        if isChinese && localizedName.count > 8 { return OPDL10n.s(en: "Chinese", zh: "中文") }
         return localizedName
     }
 

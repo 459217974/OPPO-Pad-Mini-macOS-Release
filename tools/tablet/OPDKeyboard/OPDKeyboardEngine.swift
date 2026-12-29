@@ -634,12 +634,12 @@ public enum OPDModifierState: Int, Equatable, Sendable {
 
 public struct OPDModifierTracker: Sendable {
     public static let cmdShortcutHints: [String: String] = [
-        "c": "复制",
-        "v": "粘贴",
-        "x": "剪切",
-        "z": "撤销",
-        "a": "全选",
-        "s": "保存",
+        "c": OPDL10n.s(en: "Copy", zh: "复制"),
+        "v": OPDL10n.s(en: "Paste", zh: "粘贴"),
+        "x": OPDL10n.s(en: "Cut", zh: "剪切"),
+        "z": OPDL10n.s(en: "Undo", zh: "撤销"),
+        "a": OPDL10n.s(en: "Select All", zh: "全选"),
+        "s": OPDL10n.s(en: "Save", zh: "保存"),
     ]
 
     public private(set) var states: [UInt8: OPDModifierState] = [:]

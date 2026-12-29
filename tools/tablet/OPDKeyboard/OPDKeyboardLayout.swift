@@ -26,8 +26,8 @@ enum OPDLandscapeLayoutStyle: Int, CaseIterable {
 
     var label: String {
         switch self {
-        case .comfort: return "舒适"
-        case .pro:     return "Pro（含方向键）"
+        case .comfort: return OPDL10n.s(en: "Comfortable", zh: "舒适")
+        case .pro:     return OPDL10n.s(en: "Pro (including arrow keys)", zh: "Pro（含方向键）")
         }
     }
 }
@@ -119,15 +119,15 @@ struct OPDCustomShortcut: Codable, Equatable, Identifiable {
     var usage: UInt8
 
     static let presets: [OPDCustomShortcut] = [
-        OPDCustomShortcut(id: "newtab",    label: "新标签",  symbol: "plus.square",      mods: OPDHidMod.cmd,                    usage: 0x17),
-        OPDCustomShortcut(id: "cmdpal",    label: "命令板",  symbol: "command.square",   mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x13),
-        OPDCustomShortcut(id: "termback",  label: "终端切换", symbol: "apple.terminal",   mods: OPDHidMod.ctrl,                   usage: 0x35),
-        OPDCustomShortcut(id: "reload",    label: "刷新",    symbol: "arrow.clockwise",  mods: OPDHidMod.cmd,                    usage: 0x15),
-        OPDCustomShortcut(id: "back",      label: "返回",    symbol: "chevron.left",     mods: OPDHidMod.cmd,                    usage: 0x2F),
-        OPDCustomShortcut(id: "forward",   label: "前进",    symbol: "chevron.right",    mods: OPDHidMod.cmd,                    usage: 0x30),
-        OPDCustomShortcut(id: "quit",      label: "退出",    symbol: "power",            mods: OPDHidMod.cmd,                    usage: 0x14),
-        OPDCustomShortcut(id: "shot4",     label: "截屏",    symbol: "camera.viewfinder",mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x21),
-        OPDCustomShortcut(id: "forcequit", label: "强制退出", symbol: "xmark.octagon",    mods: OPDHidMod.cmd | OPDHidMod.opt,    usage: 0x29),
+        OPDCustomShortcut(id: "newtab",    label: OPDL10n.s(en: "New Tab", zh: "新标签"),  symbol: "plus.square",      mods: OPDHidMod.cmd,                    usage: 0x17),
+        OPDCustomShortcut(id: "cmdpal",    label: OPDL10n.s(en: "Command Palette", zh: "命令板"),  symbol: "command.square",   mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x13),
+        OPDCustomShortcut(id: "termback",  label: OPDL10n.s(en: "Switch Terminal", zh: "终端切换"), symbol: "apple.terminal",   mods: OPDHidMod.ctrl,                   usage: 0x35),
+        OPDCustomShortcut(id: "reload",    label: OPDL10n.s(en: "Refresh", zh: "刷新"),    symbol: "arrow.clockwise",  mods: OPDHidMod.cmd,                    usage: 0x15),
+        OPDCustomShortcut(id: "back",      label: OPDL10n.s(en: "Return", zh: "返回"),    symbol: "chevron.left",     mods: OPDHidMod.cmd,                    usage: 0x2F),
+        OPDCustomShortcut(id: "forward",   label: OPDL10n.s(en: "Forward", zh: "前进"),    symbol: "chevron.right",    mods: OPDHidMod.cmd,                    usage: 0x30),
+        OPDCustomShortcut(id: "quit",      label: OPDL10n.s(en: "Quit", zh: "退出"),    symbol: "power",            mods: OPDHidMod.cmd,                    usage: 0x14),
+        OPDCustomShortcut(id: "shot4",     label: OPDL10n.s(en: "Screenshot", zh: "截屏"),    symbol: "camera.viewfinder",mods: OPDHidMod.cmd | OPDHidMod.shift,  usage: 0x21),
+        OPDCustomShortcut(id: "forcequit", label: OPDL10n.s(en: "Force Quit", zh: "强制退出"), symbol: "xmark.octagon",    mods: OPDHidMod.cmd | OPDHidMod.opt,    usage: 0x29),
     ]
 
     static let defaultSlots: [OPDCustomShortcut] = [presets[0], presets[1], presets[2]]
@@ -283,8 +283,8 @@ enum OPDKeyboardLayoutBuilder {
         case .password:
             return [
                 OPDTopBarItem(id: "pw_spacer_l", action: .spacer, isFlexible: true, minWidth: 8),
-                OPDTopBarItem(id: "pw_paste", label: "粘贴", symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 64),
-                OPDTopBarItem(id: "pw_clear", label: "清空", symbol: "xmark.circle", action: .clearField, minWidth: 64),
+                OPDTopBarItem(id: "pw_paste", label: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 64),
+                OPDTopBarItem(id: "pw_clear", label: OPDL10n.s(en: "Clear", zh: "清空"), symbol: "xmark.circle", action: .clearField, minWidth: 64),
                 OPDTopBarItem(id: "pw_spacer_r", action: .spacer, isFlexible: true, minWidth: 8),
             ]
 
@@ -294,7 +294,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "url_sl",  label: "/",    action: .literal("/"),    minWidth: 44),
                 OPDTopBarItem(id: "url_col", label: ":",    action: .literal(":"),    minWidth: 44),
                 OPDTopBarItem(id: "url_sp",  action: .spacer, isFlexible: true, minWidth: 8),
-                OPDTopBarItem(id: "url_pg",  label: compact ? "前往" : "粘贴并前往", symbol: "arrow.right.circle", action: .pasteAndGo, isEmphasized: true, minWidth: compact ? 58 : 96),
+                OPDTopBarItem(id: "url_pg",  label: compact ? OPDL10n.s(en: "Go", zh: "前往") : OPDL10n.s(en: "Paste and Go", zh: "粘贴并前往"), symbol: "arrow.right.circle", action: .pasteAndGo, isEmphasized: true, minWidth: compact ? 58 : 96),
             ]
             if !compact {
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
@@ -307,7 +307,7 @@ enum OPDKeyboardLayoutBuilder {
                 OPDTopBarItem(id: "em_com", label: ".com", action: .literal(".com"), minWidth: 48),
                 OPDTopBarItem(id: "em_dot", label: ".",    action: .literal("."),    minWidth: 44),
                 OPDTopBarItem(id: "em_sp",  action: .spacer, isFlexible: true, minWidth: 8),
-                OPDTopBarItem(id: "em_paste", label: "粘贴", symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 56),
+                OPDTopBarItem(id: "em_paste", label: OPDL10n.s(en: "Paste", zh: "粘贴"), symbol: "doc.on.clipboard", action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v), minWidth: 56),
             ]
             if !compact {
                 items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
@@ -337,7 +337,7 @@ enum OPDKeyboardLayoutBuilder {
             var items: [OPDTopBarItem] = [
                 OPDTopBarItem(
                     id: "tb_undo",
-                    label: (highlightUndo && !compact) ? "撤销" : "",
+                    label: (highlightUndo && !compact) ? OPDL10n.s(en: "Undo", zh: "撤销") : "",
                     symbol: "arrow.uturn.backward",
                     action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.z),
                     isEmphasized: highlightUndo,
@@ -360,7 +360,7 @@ enum OPDKeyboardLayoutBuilder {
             }
             items.append(OPDTopBarItem(
                 id: "tb_paste",
-                label: compact ? "" : "粘贴",
+                label: compact ? "" : OPDL10n.s(en: "Paste", zh: "粘贴"),
                 symbol: "doc.on.clipboard",
                 action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.v),
                 minWidth: compact ? 44 : 62

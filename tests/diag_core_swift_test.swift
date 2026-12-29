@@ -259,6 +259,71 @@ do {
     }
 }
 
+// The issue form uses the same stage labels in both languages and in the short URL fallback.
+do {
+    let crashStage = "D. 脱线双系统日常使用中突发重启或卡死"
+    let featureStage = "E. 已进桌面，单个功能异常（Wi-Fi/蓝牙/触控/键盘/笔/显示/快充等）"
+    for limit in [6500, 1] {
+        for category in ["崩溃 / 重启 / 卡死", "卡死", "Crash/restart/stuck", "CRASH", "Restart", "Stuck",
+                         "Wi-Fi / AirDrop", "画面 / 掉帧 / 旋屏", "Bluetooth", "Other"] {
+            let url = OPDDiagCore.buildGitHubIssueURL(
+                title: "Test", category: category, buildInfo: "", summary: "sample",
+                triggerSteps: "", maxURLChars: limit
+            )
+            let items = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
+            let stage = items?.first { $0.name == "stage" }?.value
+            let feature = ["Wi-Fi / AirDrop", "画面 / 掉帧 / 旋屏", "Bluetooth", "Other"].contains(category)
+            check(stage == (feature ? featureStage : crashStage), "stage for \(category) at limit \(limit)")
+        }
+    }
+}
+
+// The diagnostic labels follow the application language. The form's stage values stay canonical.
+do {
+    let english = ["Wi-Fi / AirDrop", "Bluetooth", "Touch / keyboard / stylus",
+                   "Display / frame drops / rotation", "Audio / microphone",
+                   "Fast charging / battery / heat", "Crash / restart / stuck", "Other"]
+    let chinese = ["Wi-Fi / AirDrop", "蓝牙", "触控 / 虚拟键盘 / 手写笔", "画面 / 掉帧 / 旋屏",
+                   "音频 / 麦克风", "快充 / 电池 / 发热", "崩溃 / 重启 / 卡死", "其他"]
+    let preferences: [([String], OPDLanguage)] = [
+        (["zh-Hans"], .chinese), (["en-US"], .english), (["en_GB"], .english),
+        (["fr-FR", "en"], .english), (["zh-CN", "en"], .chinese), (["xx"], .chinese), ([], .chinese)
+    ]
+    check(OPDDiagCategory.allCases.map(\.rawValue) == chinese, "report metadata stays stable")
+    for (ids, expected) in preferences {
+        let language = OPDLanguage.resolve(ids)
+        check(language == expected, "language for \(ids)")
+        check(OPDDiagCategory.allCases.map { $0.title(in: language) } == (expected == .english ? english : chinese),
+              "diagnostic categories for \(ids)")
+        for limit in [6500, 1] {
+            let label = OPDDiagCategory.crash.title(in: language)
+            let url = OPDDiagCore.buildGitHubIssueURL(
+                title: "", category: label, buildInfo: "", summary: "sample", triggerSteps: "",
+                language: language, maxURLChars: limit
+            )
+            let items = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+            func value(_ key: String) -> String { items.first { $0.name == key }?.value ?? "" }
+            check(value("stage") == "D. 脱线双系统日常使用中突发重启或卡死", "crash stage for \(ids)")
+            check(value("title") == "[Bug] \(label)", "localized title for \(ids)")
+            check(value("description").hasPrefix(expected == .english ? "Describe the steps" : "（请补充"),
+                  "empty steps for \(ids)")
+            if limit == 1 {
+                check(value("summary").hasPrefix(expected == .english ? "Paste the redacted" : "（完整脱敏"),
+                      "short URL fallback for \(ids)")
+            }
+        }
+        let url = OPDDiagCore.buildGitHubIssueURL(
+            title: "", category: OPDDiagCategory.display.title(in: language), buildInfo: "", summary: "sample",
+            triggerSteps: "Rotate 192.0.2.23", language: language
+        )
+        let items = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+        let desc = items.first { $0.name == "description" }?.value ?? ""
+        check(desc.hasPrefix(expected == .english ? "Steps and symptoms\n" : "触发操作与现象：\n"), "steps for \(ids)")
+        check(desc.contains("Rotate") && !desc.contains("192.0.2.23"), "steps stay redacted for \(ids)")
+        check(items.first { $0.name == "stage" }?.value?.hasPrefix("E. ") == true, "feature stage for \(ids)")
+    }
+}
+
 print("diag_core_swift_test: passed=\(passed) failed=\(failed)")
 exit(failed == 0 ? 0 : 1)
 }

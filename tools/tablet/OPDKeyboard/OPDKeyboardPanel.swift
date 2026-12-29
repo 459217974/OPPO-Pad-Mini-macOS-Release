@@ -223,9 +223,9 @@ enum OPDKeyboardThemeMode: Int, CaseIterable {
 
     var label: String {
         switch self {
-        case .system: return "自动"
-        case .light:  return "浅色"
-        case .dark:   return "深色"
+        case .system: return OPDL10n.s(en: "Automatic", zh: "自动")
+        case .light:  return OPDL10n.s(en: "Light", zh: "浅色")
+        case .dark:   return OPDL10n.s(en: "Dark", zh: "深色")
         }
     }
 
@@ -245,9 +245,9 @@ enum OPDKeyboardPresentationMode: Int, CaseIterable {
 
     var label: String {
         switch self {
-        case .docked:   return "停靠"
-        case .floating: return "悬浮"
-        case .split:    return "分裂"
+        case .docked:   return OPDL10n.s(en: "Docked", zh: "停靠")
+        case .floating: return OPDL10n.s(en: "Floating", zh: "悬浮")
+        case .split:    return OPDL10n.s(en: "Split", zh: "分裂")
         }
     }
 
@@ -482,47 +482,47 @@ private struct OPDComboDeckPopoverView: View {
     let onClose: () -> Void
 
     private static let sections: [(title: String, icon: String, items: [OPDComboDeckItem])] = [
-        ("窗口与多任务", "macwindow.on.rectangle", [
-            .init(id: "w_tab",   keys: "⌘Tab",  title: "切应用",   mods: OPDHidMod.cmd,                  usage: OPDHidKey.tab),
-            .init(id: "w_win",   keys: "⌘`",    title: "切同窗",   mods: OPDHidMod.cmd,                  usage: OPDHidKey.grave),
-            .init(id: "w_mc",    keys: "⌃↑",    title: "调度中心", mods: OPDHidMod.ctrl,                 usage: OPDHidKey.upArrow),
-            .init(id: "w_full",  keys: "⌃⌘F",   title: "全屏",     mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.f),
-            .init(id: "w_left",  keys: "⌃←",    title: "左桌面",   mods: OPDHidMod.ctrl,                 usage: OPDHidKey.leftArrow),
-            .init(id: "w_right", keys: "⌃→",    title: "右桌面",   mods: OPDHidMod.ctrl,                 usage: OPDHidKey.rightArrow),
-            .init(id: "w_hide",  keys: "⌘H",    title: "隐藏",     mods: OPDHidMod.cmd,                  usage: OPDHidKey.h),
-            .init(id: "w_min",   keys: "⌘M",    title: "最小化",   mods: OPDHidMod.cmd,                  usage: OPDHidKey.m),
-            .init(id: "w_close", keys: "⌘W",    title: "关标签",   mods: OPDHidMod.cmd,                  usage: OPDHidKey.w),
-            .init(id: "w_quit",  keys: "⌘Q",    title: "退出应用", mods: OPDHidMod.cmd,                  usage: OPDHidKey.q),
-            .init(id: "w_newt",  keys: "⌘T",    title: "新标签",   mods: OPDHidMod.cmd,                  usage: OPDHidKey.t),
-            .init(id: "w_neww",  keys: "⌘N",    title: "新建窗口", mods: OPDHidMod.cmd,                  usage: OPDHidKey.n),
+        (OPDL10n.s(en: "Windows and multitasking", zh: "窗口与多任务"), "macwindow.on.rectangle", [
+            .init(id: "w_tab",   keys: "⌘Tab",  title: OPDL10n.s(en: "Switch Apps", zh: "切应用"),   mods: OPDHidMod.cmd,                  usage: OPDHidKey.tab),
+            .init(id: "w_win",   keys: "⌘`",    title: OPDL10n.s(en: "Switch Window", zh: "切同窗"),   mods: OPDHidMod.cmd,                  usage: OPDHidKey.grave),
+            .init(id: "w_mc",    keys: "⌃↑",    title: OPDL10n.s(en: "Mission Control", zh: "调度中心"), mods: OPDHidMod.ctrl,                 usage: OPDHidKey.upArrow),
+            .init(id: "w_full",  keys: "⌃⌘F",   title: OPDL10n.s(en: "Full Screen", zh: "全屏"),     mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.f),
+            .init(id: "w_left",  keys: "⌃←",    title: OPDL10n.s(en: "Previous Desktop", zh: "左桌面"),   mods: OPDHidMod.ctrl,                 usage: OPDHidKey.leftArrow),
+            .init(id: "w_right", keys: "⌃→",    title: OPDL10n.s(en: "Next Desktop", zh: "右桌面"),   mods: OPDHidMod.ctrl,                 usage: OPDHidKey.rightArrow),
+            .init(id: "w_hide",  keys: "⌘H",    title: OPDL10n.s(en: "Hide", zh: "隐藏"),     mods: OPDHidMod.cmd,                  usage: OPDHidKey.h),
+            .init(id: "w_min",   keys: "⌘M",    title: OPDL10n.s(en: "Minimize", zh: "最小化"),   mods: OPDHidMod.cmd,                  usage: OPDHidKey.m),
+            .init(id: "w_close", keys: "⌘W",    title: OPDL10n.s(en: "Close Tab", zh: "关标签"),   mods: OPDHidMod.cmd,                  usage: OPDHidKey.w),
+            .init(id: "w_quit",  keys: "⌘Q",    title: OPDL10n.s(en: "Quit App", zh: "退出应用"), mods: OPDHidMod.cmd,                  usage: OPDHidKey.q),
+            .init(id: "w_newt",  keys: "⌘T",    title: OPDL10n.s(en: "New Tab", zh: "新标签"),   mods: OPDHidMod.cmd,                  usage: OPDHidKey.t),
+            .init(id: "w_neww",  keys: "⌘N",    title: OPDL10n.s(en: "New Window", zh: "新建窗口"), mods: OPDHidMod.cmd,                  usage: OPDHidKey.n),
         ]),
-        ("编辑与开发", "slider.horizontal.3", [
-            .init(id: "e_copy",  keys: "⌘C",    title: "复制",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.c),
-            .init(id: "e_paste", keys: "⌘V",    title: "粘贴",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.v),
-            .init(id: "e_plain", keys: "⌥⇧⌘V",  title: "纯文本",   mods: OPDHidMod.opt | OPDHidMod.shift | OPDHidMod.cmd, usage: OPDHidKey.v),
-            .init(id: "e_cut",   keys: "⌘X",    title: "剪切",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.x),
-            .init(id: "e_all",   keys: "⌘A",    title: "全选",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.a),
-            .init(id: "e_undo",  keys: "⌘Z",    title: "撤销",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.z),
-            .init(id: "e_redo",  keys: "⇧⌘Z",   title: "重做",     mods: OPDHidMod.shift | OPDHidMod.cmd,                 usage: OPDHidKey.z),
-            .init(id: "e_find",  keys: "⌘F",    title: "查找",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.f),
-            .init(id: "e_save",  keys: "⌘S",    title: "保存",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.s),
-            .init(id: "e_rel",   keys: "⌘R",    title: "刷新",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.r),
-            .init(id: "e_pal",   keys: "⇧⌘P",   title: "命令板",   mods: OPDHidMod.shift | OPDHidMod.cmd,                 usage: OPDHidKey.p),
-            .init(id: "e_pref",  keys: "⌘,",    title: "设置",     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.comma),
+        (OPDL10n.s(en: "Editing and Development", zh: "编辑与开发"), "slider.horizontal.3", [
+            .init(id: "e_copy",  keys: "⌘C",    title: OPDL10n.s(en: "Copy", zh: "复制"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.c),
+            .init(id: "e_paste", keys: "⌘V",    title: OPDL10n.s(en: "Paste", zh: "粘贴"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.v),
+            .init(id: "e_plain", keys: "⌥⇧⌘V",  title: OPDL10n.s(en: "Plain Text", zh: "纯文本"),   mods: OPDHidMod.opt | OPDHidMod.shift | OPDHidMod.cmd, usage: OPDHidKey.v),
+            .init(id: "e_cut",   keys: "⌘X",    title: OPDL10n.s(en: "Cut", zh: "剪切"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.x),
+            .init(id: "e_all",   keys: "⌘A",    title: OPDL10n.s(en: "Select All", zh: "全选"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.a),
+            .init(id: "e_undo",  keys: "⌘Z",    title: OPDL10n.s(en: "Undo", zh: "撤销"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.z),
+            .init(id: "e_redo",  keys: "⇧⌘Z",   title: OPDL10n.s(en: "Redo", zh: "重做"),     mods: OPDHidMod.shift | OPDHidMod.cmd,                 usage: OPDHidKey.z),
+            .init(id: "e_find",  keys: "⌘F",    title: OPDL10n.s(en: "Find", zh: "查找"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.f),
+            .init(id: "e_save",  keys: "⌘S",    title: OPDL10n.s(en: "Save", zh: "保存"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.s),
+            .init(id: "e_rel",   keys: "⌘R",    title: OPDL10n.s(en: "Refresh", zh: "刷新"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.r),
+            .init(id: "e_pal",   keys: "⇧⌘P",   title: OPDL10n.s(en: "Command Palette", zh: "命令板"),   mods: OPDHidMod.shift | OPDHidMod.cmd,                 usage: OPDHidKey.p),
+            .init(id: "e_pref",  keys: "⌘,",    title: OPDL10n.s(en: "Settings", zh: "设置"),     mods: OPDHidMod.cmd,                                   usage: OPDHidKey.comma),
         ]),
-        ("系统与终端", "terminal", [
-            .init(id: "s_spot",  keys: "⌘Space", title: "聚焦搜索", mods: OPDHidMod.cmd,                  usage: OPDHidKey.space),
-            .init(id: "s_shot4", keys: "⇧⌘4",    title: "区域截屏", mods: OPDHidMod.shift | OPDHidMod.cmd,usage: OPDHidKey.num4),
-            .init(id: "s_shot5", keys: "⇧⌘5",    title: "录屏工具", mods: OPDHidMod.shift | OPDHidMod.cmd,usage: OPDHidKey.num5),
-            .init(id: "s_fq",    keys: "⌥⌘Esc",  title: "强制退出", mods: OPDHidMod.opt | OPDHidMod.cmd,  usage: OPDHidKey.escape),
-            .init(id: "s_dock",  keys: "⌥⌘D",    title: "程序坞",   mods: OPDHidMod.opt | OPDHidMod.cmd,  usage: OPDHidKey.d),
-            .init(id: "s_lock",  keys: "⌃⌘Q",    title: "立即锁屏", mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.q),
-            .init(id: "s_cc",    keys: "⌃C",     title: "终端中断", mods: OPDHidMod.ctrl,                 usage: OPDHidKey.c),
-            .init(id: "s_cd",    keys: "⌃D",     title: "EOF 退出", mods: OPDHidMod.ctrl,                 usage: OPDHidKey.d),
-            .init(id: "s_ck",    keys: "⌘K",     title: "清屏",     mods: OPDHidMod.cmd,                  usage: OPDHidKey.k),
-            .init(id: "s_tterm", keys: "⌃`",     title: "切终端",   mods: OPDHidMod.ctrl,                 usage: OPDHidKey.grave),
-            .init(id: "s_fdel",  keys: "Del",    title: "前向删",   mods: 0,                              usage: OPDHidKey.forwardDelete),
-            .init(id: "s_esc",   keys: "Esc",    title: "退出/取消", mods: 0,                             usage: OPDHidKey.escape),
+        (OPDL10n.s(en: "System and Terminal", zh: "系统与终端"), "terminal", [
+            .init(id: "s_spot",  keys: "⌘Space", title: OPDL10n.s(en: "Spotlight Search", zh: "聚焦搜索"), mods: OPDHidMod.cmd,                  usage: OPDHidKey.space),
+            .init(id: "s_shot4", keys: "⇧⌘4",    title: OPDL10n.s(en: "Screenshot Selection", zh: "区域截屏"), mods: OPDHidMod.shift | OPDHidMod.cmd,usage: OPDHidKey.num4),
+            .init(id: "s_shot5", keys: "⇧⌘5",    title: OPDL10n.s(en: "Screenshot Toolbar", zh: "录屏工具"), mods: OPDHidMod.shift | OPDHidMod.cmd,usage: OPDHidKey.num5),
+            .init(id: "s_fq",    keys: "⌥⌘Esc",  title: OPDL10n.s(en: "Force Quit", zh: "强制退出"), mods: OPDHidMod.opt | OPDHidMod.cmd,  usage: OPDHidKey.escape),
+            .init(id: "s_dock",  keys: "⌥⌘D",    title: OPDL10n.s(en: "Dock", zh: "程序坞"),   mods: OPDHidMod.opt | OPDHidMod.cmd,  usage: OPDHidKey.d),
+            .init(id: "s_lock",  keys: "⌃⌘Q",    title: OPDL10n.s(en: "Lock screen now", zh: "立即锁屏"), mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.q),
+            .init(id: "s_cc",    keys: "⌃C",     title: OPDL10n.s(en: "Interrupt (Ctrl+C)", zh: "终端中断"), mods: OPDHidMod.ctrl,                 usage: OPDHidKey.c),
+            .init(id: "s_cd",    keys: "⌃D",     title: OPDL10n.s(en: "EOF (Ctrl+D)", zh: "EOF 退出"), mods: OPDHidMod.ctrl,                 usage: OPDHidKey.d),
+            .init(id: "s_ck",    keys: "⌘K",     title: OPDL10n.s(en: "Clear Screen", zh: "清屏"),     mods: OPDHidMod.cmd,                  usage: OPDHidKey.k),
+            .init(id: "s_tterm", keys: "⌃`",     title: OPDL10n.s(en: "Switch Terminal", zh: "切终端"),   mods: OPDHidMod.ctrl,                 usage: OPDHidKey.grave),
+            .init(id: "s_fdel",  keys: "Del",    title: OPDL10n.s(en: "Forward Delete", zh: "前向删"),   mods: 0,                              usage: OPDHidKey.forwardDelete),
+            .init(id: "s_esc",   keys: "Esc",    title: OPDL10n.s(en: "Esc / Cancel", zh: "退出/取消"), mods: 0,                             usage: OPDHidKey.escape),
         ]),
     ]
 
@@ -539,7 +539,7 @@ private struct OPDComboDeckPopoverView: View {
                 Image(systemName: "command.square.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color(red: 0.04, green: 0.52, blue: 1.0))
-                Text("macOS 桌面常用组合键")
+                Text(OPDL10n.s(en: "Commonly used key combinations on macOS desktop", zh: "macOS 桌面常用组合键"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(fg)
                 Spacer()
@@ -606,16 +606,16 @@ private struct OPDDockFloatMenuView: View {
     var body: some View {
         let tint = isDark ? Color.black.opacity(0.36) : Color.white.opacity(0.72)
         VStack(alignment: .leading, spacing: 3) {
-            menuRow(icon: "rectangle.bottomhalf.inset.filled", title: "停靠底部全宽", selected: currentMode == .docked) {
+            menuRow(icon: "rectangle.bottomhalf.inset.filled", title: OPDL10n.s(en: "Docked Bottom Full Width", zh: "停靠底部全宽"), selected: currentMode == .docked) {
                 onChoose(.docked)
             }
-            menuRow(icon: "macwindow.on.rectangle", title: "悬浮迷你键盘", selected: currentMode == .floating) {
+            menuRow(icon: "macwindow.on.rectangle", title: OPDL10n.s(en: "Floating mini keyboard", zh: "悬浮迷你键盘"), selected: currentMode == .floating) {
                 onChoose(.floating)
             }
-            menuRow(icon: "rectangle.split.2x1", title: "分裂拇指键盘", selected: currentMode == .split) {
+            menuRow(icon: "rectangle.split.2x1", title: OPDL10n.s(en: "Split Thumb Keyboard", zh: "分裂拇指键盘"), selected: currentMode == .split) {
                 onChoose(.split)
             }
-            menuRow(icon: "keyboard.chevron.compact.down", title: "收起键盘", selected: false) {
+            menuRow(icon: "keyboard.chevron.compact.down", title: OPDL10n.s(en: "Hide Keyboard", zh: "收起键盘"), selected: false) {
                 onDismiss()
             }
         }

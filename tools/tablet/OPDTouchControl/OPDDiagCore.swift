@@ -6,6 +6,32 @@
 
 import Foundation
 
+enum OPDDiagCategory: String, CaseIterable, Identifiable {
+    case wifi = "Wi-Fi / AirDrop"
+    case bluetooth = "蓝牙"
+    case touchKbd = "触控 / 虚拟键盘 / 手写笔"
+    case display = "画面 / 掉帧 / 旋屏"
+    case audio = "音频 / 麦克风"
+    case power = "快充 / 电池 / 发热"
+    case crash = "崩溃 / 重启 / 卡死"
+    case other = "其他"
+
+    var id: String { rawValue }
+
+    func title(in language: OPDLanguage) -> String {
+        switch self {
+        case .wifi:     return language.text(en: "Wi-Fi / AirDrop", zh: rawValue)
+        case .bluetooth: return language.text(en: "Bluetooth", zh: rawValue)
+        case .touchKbd: return language.text(en: "Touch / keyboard / stylus", zh: rawValue)
+        case .display:  return language.text(en: "Display / frame drops / rotation", zh: rawValue)
+        case .audio:    return language.text(en: "Audio / microphone", zh: rawValue)
+        case .power:    return language.text(en: "Fast charging / battery / heat", zh: rawValue)
+        case .crash:    return language.text(en: "Crash / restart / stuck", zh: rawValue)
+        case .other:    return language.text(en: "Other", zh: rawValue)
+        }
+    }
+}
+
 struct OPDDiagReportInput {
     let fileName: String
     let content: String
@@ -688,6 +714,7 @@ enum OPDDiagCore {
         buildInfo: String,
         summary: String,
         triggerSteps: String,
+        language: OPDLanguage = OPDL10n.language,
         maxURLChars: Int = 6500
     ) -> URL? {
         let base = "https://github.com/\(repo)/issues/new"
@@ -699,15 +726,20 @@ enum OPDDiagCore {
         let versionStr = cleanBuild.isEmpty
             ? "OPD2515 (see SUMMARY.md)"
             : "OPD2515 · \(String(cleanBuild.prefix(120)))"
-        let stageVal = category.contains("崩溃") || category.contains("重启")
+        let categoryLower = category.lowercased()
+        let isCrashOrRestart = category.contains("崩溃") || category.contains("重启") || category.contains("卡死")
+            || categoryLower.contains("crash") || categoryLower.contains("restart") || categoryLower.contains("stuck")
+        let stageVal = isCrashOrRestart
             ? "D. 脱线双系统日常使用中突发重启或卡死"
             : "E. 已进桌面，单个功能异常（Wi-Fi/蓝牙/触控/键盘/笔/显示/快充等）"
 
         let cleanSummary = OPDLogSanitizer.sanitize(summary)
         let cleanSteps = OPDLogSanitizer.sanitize(triggerSteps.trimmingCharacters(in: .whitespacesAndNewlines))
         let descBase = cleanSteps.isEmpty
-            ? "（请补充具体触发步骤、复现频率、预期行为与实际现象；完整脱敏摘要已复制到剪贴板）"
-            : "触发操作与现象：\n\(cleanSteps)"
+            ? language.text(
+                en: "Describe the steps, frequency, expected result and actual result. The redacted summary is on your clipboard.",
+                zh: "（请补充具体触发步骤、复现频率、预期行为与实际现象；完整脱敏摘要已复制到剪贴板）")
+            : language.text(en: "Steps and symptoms\n\(cleanSteps)", zh: "触发操作与现象：\n\(cleanSteps)")
 
         func truncate(_ s: String, maxLen: Int) -> String {
             guard s.count > maxLen else { return s }
@@ -741,7 +773,9 @@ enum OPDDiagCore {
             URLQueryItem(name: "title", value: String(finalTitle.prefix(100))),
             URLQueryItem(name: "stage", value: stageVal),
             URLQueryItem(name: "version", value: String(versionStr.prefix(120))),
-            URLQueryItem(name: "summary", value: "（完整脱敏摘要已复制到剪贴板，请直接粘贴并拖入桌面 opd2515-diag-*.zip）"),
+            URLQueryItem(name: "summary", value: language.text(
+                en: "Paste the redacted summary from the clipboard and attach the opd2515-diag-*.zip file from your Desktop.",
+                zh: "（完整脱敏摘要已复制到剪贴板，请直接粘贴并拖入桌面 opd2515-diag-*.zip）")),
             URLQueryItem(name: "description", value: truncate(descBase, maxLen: 300)),
         ]
         return fallback?.url

@@ -952,7 +952,30 @@ func testFileHashReleasesChunks() {
 
 @main
 struct OtaUpdaterSwiftTestMain {
-    static func main() {
+    static func main() throws {
+        let flag = "--english-rate-limit"
+        if CommandLine.arguments.contains(flag) {
+            let limit = OPDGitHubRateLimitInfo(statusCode: 403, limit: 60, remaining: 0, resource: "core")
+            let message = limit.formattedMessage()
+            let lines = message.components(separatedBy: "\n")
+            expect(lines.count == 4, "one line per download option")
+            expect(lines[0] == "GitHub API rate limit reached (HTTP 403, 0 of 60 requests remaining, resource=core).",
+                   "English quota summary uses distinct fields")
+            for (i, option) in ["OPD_GITHUB_TOKEN", "--release", "--local"].enumerated() {
+                expect(lines[i + 1].hasPrefix("\(i + 1)) ") && lines[i + 1].contains(option),
+                       "numbered rate-limit option \(i + 1)")
+            }
+            let noQuota = OPDGitHubRateLimitInfo(statusCode: 429).formattedMessage()
+            expect(noQuota.hasPrefix("GitHub API rate limit reached (HTTP 429).\n1) "), "empty quota summary")
+            return
+        }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        child.arguments = ["-AppleLanguages", "(en-US)", flag]
+        try child.run()
+        child.waitUntilExit()
+        expect(child.terminationReason == .exit && child.terminationStatus == 0, "English rate-limit output")
+
         testEd25519SignatureVerification()
         testBuildInfoAndBootGuardParsing()
         testBreakingGates()

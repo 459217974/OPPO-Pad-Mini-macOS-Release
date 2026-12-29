@@ -18,6 +18,7 @@ from pathlib import Path
 RELEASE_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = RELEASE_ROOT.parent
 KBD_DIR = RELEASE_ROOT / "tools/tablet/OPDKeyboard"
+L10N = RELEASE_ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
 IM_DIR = RELEASE_ROOT / "tools/tablet/OPDInputMethod"
 OUT_VERIFY = WORKSPACE_ROOT / "out/kbd-verify"
 OUT_VERIFY.mkdir(parents=True, exist_ok=True)
@@ -41,6 +42,7 @@ def main():
         eng_bin = td / "kbd_engine_swift_test"
         r_comp = run([
             "swiftc", "-O", "-parse-as-library",
+            str(L10N),
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
             str(RELEASE_ROOT / "tests/kbd_engine_swift_test.swift"),
             "-o", str(eng_bin),
@@ -60,6 +62,7 @@ def main():
         r_ucomp = run([
             "swiftc", "-O", "-parse-as-library",
             "-target", "arm64-apple-macos26.0", "-sdk", sdk,
+            str(L10N),
             str(KBD_DIR / "OPDKeyboardEngine.swift"),
             str(KBD_DIR / "OPDKeyboardHID.swift"),
             str(KBD_DIR / "OPDKeyboardLayout.swift"),

@@ -26,11 +26,11 @@ enum OPDInputContextKind: Int, Equatable, Sendable {
 
     var returnKeyLabel: String {
         switch self {
-        case .url:       return "前往"
-        case .search:    return "搜索"
-        case .messaging: return "发送"
-        case .password, .email: return "完成"
-        case .terminal, .normal: return "换行"
+        case .url:       return OPDL10n.s(en: "Go", zh: "前往")
+        case .search:    return OPDL10n.s(en: "Search", zh: "搜索")
+        case .messaging: return OPDL10n.s(en: "Send", zh: "发送")
+        case .password, .email: return OPDL10n.s(en: "Done", zh: "完成")
+        case .terminal, .normal: return OPDL10n.s(en: "Return", zh: "换行")
         }
     }
 

@@ -68,11 +68,11 @@ public enum OPDUpdateServiceState: Equatable, Sendable {
 
     public var text: String {
         switch self {
-        case .unknown: return "正在连接…"
-        case .running: return "opd-updaterd 在线（免密签名校验）"
-        case .busy: return "opd-updaterd 正在处理其他任务"
-        case .notResponding: return "已安装，没有响应（只能检查更新）"
-        case .notInstalled: return "没有安装（只能检查更新）"
+        case .unknown: return OPDL10n.s(en: "Connecting…", zh: "正在连接…")
+        case .running: return OPDL10n.s(en: "opd-updaterd online (password-free signature verification)", zh: "opd-updaterd 在线（免密签名校验）")
+        case .busy: return OPDL10n.s(en: "opd-updaterd is busy", zh: "opd-updaterd 正在处理其他任务")
+        case .notResponding: return OPDL10n.s(en: "Installed but unresponsive (update checks only)", zh: "已安装，没有响应（只能检查更新）")
+        case .notInstalled: return OPDL10n.s(en: "Not installed (update checks only)", zh: "没有安装（只能检查更新）")
         }
     }
 }
@@ -147,50 +147,50 @@ public enum OPDUpdateUIStateMachine {
 
     public static func diffSummaryText(_ plan: OPDDiffPlan) -> String {
         if plan.downloadBytes == 0 && plan.reusedBytes > 0 {
-            return "全部 \(plan.items.count) 个组件均与本地一致（可复用 \(formatBytes(plan.reusedBytes))，无需下载）"
+            return OPDL10n.s(en: "All \(plan.items.count) components are consistent with local ones (reusable \(formatBytes(plan.reusedBytes)), no need to download)", zh: "全部 \(plan.items.count) 个组件均与本地一致（可复用 \(formatBytes(plan.reusedBytes))，无需下载）")
         }
         if plan.reusedBytes > 0 {
-            return "差分需下载 \(formatBytes(plan.downloadBytes))（已跳过 \(plan.skippedCount) 项未变组件，节省 \(formatBytes(plan.reusedBytes))）"
+            return OPDL10n.s(en: "The difference needs to be downloaded \(formatBytes(plan.downloadBytes)) (\(plan.skippedCount) unchanged components have been skipped, saving \(formatBytes(plan.reusedBytes)))", zh: "差分需下载 \(formatBytes(plan.downloadBytes))（已跳过 \(plan.skippedCount) 项未变组件，节省 \(formatBytes(plan.reusedBytes))）")
         }
-        return "完整下载体积 \(formatBytes(plan.downloadBytes))（共 \(plan.items.count) 项）"
+        return OPDL10n.s(en: "Complete download size \(formatBytes(plan.downloadBytes)) (Total \(plan.items.count) items)", zh: "完整下载体积 \(formatBytes(plan.downloadBytes))（共 \(plan.items.count) 项）")
     }
 
     /// The page for a failed check of the release list. An empty list, or a repository without a public release page
     /// (HTTP 404), means that nothing has been published yet; everything else is an error.
     public static func phaseForFailedOnlineCheck(detail: String?, channel: OPDOtaChannel) -> OPDUpdatePhase {
-        let text = detail ?? "检查更新失败"
+        let text = detail ?? OPDL10n.s(en: "Check for updates failed", zh: "检查更新失败")
         if text.contains("HTTP 404 for \(OPDUpdaterConstants.githubReleasesAPI)") {
-            return .noRelease("更新源还没有公开发布任何版本。")
+            return .noRelease(OPDL10n.s(en: "The update source has no public releases yet.", zh: "更新源还没有公开发布任何版本。"))
         }
         if text.contains(OPDUpdaterConstants.noReleaseErrorPrefix) {
-            return .noRelease(channel == .stable ? "稳定版通道还没有发布版本。" : "更新源还没有发布版本。")
+            return .noRelease(channel == .stable ? OPDL10n.s(en: "The stable channel has no releases yet.", zh: "稳定版通道还没有发布版本。") : OPDL10n.s(en: "The update source has no releases yet.", zh: "更新源还没有发布版本。"))
         }
         return .error(text)
     }
 
     public static func progressTitle(stage: String) -> String {
         switch stage {
-        case "daemon": return "正在升级后台更新服务"
-        case "daemon-install": return "正在安装后台更新服务"
-        default: return "正在写入 next 槽位"
+        case "daemon": return OPDL10n.s(en: "Updating the background update service", zh: "正在升级后台更新服务")
+        case "daemon-install": return OPDL10n.s(en: "Installing the background update service", zh: "正在安装后台更新服务")
+        default: return OPDL10n.s(en: "Writing to next slot", zh: "正在写入 next 槽位")
         }
     }
 
     /// The error for an operation of the service that ended without an answer.
     public static func noAnswerText(_ reply: OPDUpdateServiceReply) -> String {
         reply == .timedOut
-            ? "很久没有收到结果，后台可能还在进行。请先不要重启平板，稍后再回到这一页查看。"
-            : "后台服务 opd-updaterd 未响应，可能没有完成。"
+            ? OPDL10n.s(en: "This is taking longer than expected. The task may still be running. Keep the tablet on and check this page again later.", zh: "很久没有收到结果，后台可能还在进行。请先不要重启平板，稍后再回到这一页查看。")
+            : OPDL10n.s(en: "The opd-updaterd service is unresponsive. The task may be incomplete.", zh: "后台服务 opd-updaterd 未响应，可能没有完成。")
     }
 
     public static func rebootPrompt(release: String?) -> (title: String, detail: String) {
-        let next = release.map { "重启后会试用新版本 \($0)；启动不正常时自动回到稳定版。" } ?? ""
-        return ("现在重启平板？", "平板会立刻重启，不会提醒各个应用保存，没有保存的内容会丢失。请先保存。\(next)")
+        let next = release.map { OPDL10n.s(en: "After restart, the tablet will try \($0) and automatically return to Stable if startup fails.", zh: "重启后会试用新版本 \($0)；启动不正常时自动回到稳定版。") } ?? ""
+        return (OPDL10n.s(en: "Restart the tablet now?", zh: "现在重启平板？"), OPDL10n.s(en: "Save your work first. The tablet will restart immediately without asking apps to save. Unsaved changes will be lost. \(next)", zh: "平板会立刻重启，不会提醒各个应用保存，没有保存的内容会丢失。请先保存。\(next)"))
     }
 
     public static func releaseTitle(_ res: OPDCheckResult) -> String {
-        if res.source != "github_releases" { return "本地离线包：\(res.manifest.release)" }
-        return res.updateAvailable ? "发现版本：\(res.manifest.release)" : "最新发布：\(res.manifest.release)"
+        if res.source != "github_releases" { return OPDL10n.s(en: "Local offline package: \(res.manifest.release)", zh: "本地离线包：\(res.manifest.release)") }
+        return res.updateAvailable ? OPDL10n.s(en: "Found version: \(res.manifest.release)", zh: "发现版本：\(res.manifest.release)") : OPDL10n.s(en: "Latest release \(res.manifest.release)", zh: "最新发布：\(res.manifest.release)")
     }
 
     public static func isSupportedLocalPackageURL(_ url: URL) -> Bool {
@@ -281,7 +281,7 @@ public enum OPDUpdateUIStateMachine {
         if case .stagedReadyToReboot(let rel) = phase {
             banners.append(.stagedAwaitingReboot(release: rel))
         } else if status.buildInfo.boot == "esp" && status.defaultEntry == "macos-next" && status.currentSlot != "next" {
-            let rel = status.pendingCommit?.release ?? "next 新版本"
+            let rel = status.pendingCommit?.release ?? OPDL10n.s(en: "new next-slot version", zh: "next 新版本")
             banners.append(.stagedAwaitingReboot(release: rel))
         }
 
@@ -291,13 +291,13 @@ public enum OPDUpdateUIStateMachine {
         let primary: OPDUpdatePrimaryAction
         switch phase {
         case .checking:
-            primary = .busy(label: "正在检查 GitHub Releases…")
+            primary = .busy(label: OPDL10n.s(en: "Checking GitHub Releases…", zh: "正在检查 GitHub Releases…"))
         case .staging(_, let msg, _, _, _):
             primary = .busy(label: msg)
         case .promoting:
-            primary = .busy(label: "正在升格为稳定槽位…")
+            primary = .busy(label: OPDL10n.s(en: "Being upgraded to a stable slot...", zh: "正在升格为稳定槽位…"))
         case .rollingBack:
-            primary = .busy(label: "正在切回稳定槽位…")
+            primary = .busy(label: OPDL10n.s(en: "Switching back to stable slot...", zh: "正在切回稳定槽位…"))
         case .stagedReadyToReboot(let rel):
             primary = .rebootToTryCanary(release: rel)
         default:
@@ -320,15 +320,15 @@ public enum OPDUpdateUIStateMachine {
 
         let slotBadge: String
         switch status.currentSlot {
-        case "stable":  slotBadge = "稳定槽位 (stable)"
-        case "next":    slotBadge = status.bootGuard.confirmed ? "试飞槽位 (next · 已验稳)" : "试飞槽位 (next · 确认中)"
-        case "ramdisk": slotBadge = "联机内存盘 (RAMDisk)"
-        default:        slotBadge = "未知槽位"
+        case "stable":  slotBadge = OPDL10n.s(en: "Stable slot (stable)", zh: "稳定槽位 (stable)")
+        case "next":    slotBadge = status.bootGuard.confirmed ? OPDL10n.s(en: "Canary slot (next · Verified stable)", zh: "试飞槽位 (next · 已验稳)") : OPDL10n.s(en: "Canary slot (next · Confirming)", zh: "试飞槽位 (next · 确认中)")
+        case "ramdisk": slotBadge = OPDL10n.s(en: "RAMDisk", zh: "联机内存盘 (RAMDisk)")
+        default:        slotBadge = OPDL10n.s(en: "Unknown slot", zh: "未知槽位")
         }
 
         let bootMode = (status.buildInfo.boot == "esp")
-            ? "脱线双系统 (p17 unixnu_esp)"
-            : "电脑联机 fastboot RAMDisk"
+            ? OPDL10n.s(en: "Offline dual system (p17 unixnu_esp)", zh: "脱线双系统 (p17 unixnu_esp)")
+            : OPDL10n.s(en: "Computer connection fastboot RAMDisk", zh: "电脑联机 fastboot RAMDisk")
 
         let ossFallbackAllowedCodes: Set<OPDBlockerCode> = [.builderNotReady, .ramdiskBoot, .espNotFound, .efiVersionTooOld]
         var canInstallOssOnly = false

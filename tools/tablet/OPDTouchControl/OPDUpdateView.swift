@@ -27,12 +27,12 @@ struct OPDUpdateView: View {
             }
 
             // 2. Current System, Dual-Slot & Boot Guard Overview
-            Section("当前系统与双槽位状态") {
-                LabeledContent("当前版本") {
+            Section(OPDL10n.s(en: "Current system and dual slot status", zh: "当前系统与双槽位状态")) {
+                LabeledContent(OPDL10n.s(en: "Current version", zh: "当前版本")) {
                     Text("\(updateStore.status.buildInfo.release) (\(updateStore.status.buildInfo.git))")
                         .font(.body.monospaced())
                 }
-                LabeledContent("启动方式") {
+                LabeledContent(OPDL10n.s(en: "Start mode", zh: "启动方式")) {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(updateStore.status.buildInfo.boot == "esp" ? Color.green : Color.orange)
@@ -40,19 +40,19 @@ struct OPDUpdateView: View {
                         Text(snap.bootModeText)
                     }
                 }
-                LabeledContent("运行槽位") {
+                LabeledContent(OPDL10n.s(en: "Run slot", zh: "运行槽位")) {
                     Text(snap.slotBadgeText)
                         .foregroundStyle(updateStore.status.currentSlot == "next" ? .blue : .primary)
                 }
-                LabeledContent("Boot Guard 保护") {
+                LabeledContent(OPDL10n.s(en: "Boot Guard protection", zh: "Boot Guard 保护")) {
                     let bg = updateStore.status.bootGuard
                     let txt = !bg.sdamOk
-                        ? "未激活 (RAMDisk / 无 SDAM)"
-                        : (bg.tripped ? "已触发自动回退 (\(bg.fails) 次失败)" : (bg.confirmed ? "健康已确认 (fallback=\(updateStore.status.fallbackEntry))" : "待命 (max_failures=\(max(updateStore.status.maxFailures, 2)))"))
+                        ? OPDL10n.s(en: "Not activated (RAMDisk / no SDAM)", zh: "未激活 (RAMDisk / 无 SDAM)")
+                        : (bg.tripped ? OPDL10n.s(en: "Automatic fallback triggered (\(bg.fails) failures)", zh: "已触发自动回退 (\(bg.fails) 次失败)") : (bg.confirmed ? OPDL10n.s(en: "Health confirmed (fallback=\(updateStore.status.fallbackEntry))", zh: "健康已确认 (fallback=\(updateStore.status.fallbackEntry))") : OPDL10n.s(en: "Standby (max_failures=\(max(updateStore.status.maxFailures, 2)))", zh: "待命 (max_failures=\(max(updateStore.status.maxFailures, 2)))")))
                     Text(txt)
                         .foregroundStyle(bg.tripped ? .orange : (bg.confirmed ? .green : .secondary))
                 }
-                LabeledContent("后台更新守护") {
+                LabeledContent(OPDL10n.s(en: "Background update guard", zh: "后台更新守护")) {
                     Text(updateStore.service.text)
                         .foregroundStyle(updateStore.service == .running ? .green : .secondary)
                 }
@@ -61,13 +61,13 @@ struct OPDUpdateView: View {
                     Button {
                         updateStore.checkForUpdates()
                     } label: {
-                        Label("检查更新", systemImage: "arrow.clockwise")
+                        Label(OPDL10n.s(en: "Check for updates", zh: "检查更新"), systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(updateStore.phase.isBusy)
 
                     if let ts = updateStore.lastCheckedAt {
-                        Text("上次检查：\(ts.formatted(date: .omitted, time: .shortened))")
+                        Text(OPDL10n.s(en: "Last check: \(ts.formatted(date: .omitted, time: .shortened))", zh: "上次检查：\(ts.formatted(date: .omitted, time: .shortened))"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -76,10 +76,10 @@ struct OPDUpdateView: View {
             }
 
             // 3. Channel Selector (GitHub Releases exclusive)
-            Section("更新通道（GitHub Releases）") {
-                Picker("发布通道", selection: $updateStore.channel) {
-                    Text("稳定版 (Stable)").tag(OPDOtaChannel.stable)
-                    Text("尝鲜版 (Prerelease)").tag(OPDOtaChannel.prerelease)
+            Section(OPDL10n.s(en: "Update channel (GitHub Releases)", zh: "更新通道（GitHub Releases）")) {
+                Picker(OPDL10n.s(en: "Release channel", zh: "发布通道"), selection: $updateStore.channel) {
+                    Text(OPDL10n.s(en: "Stable version (Stable)", zh: "稳定版 (Stable)")).tag(OPDOtaChannel.stable)
+                    Text(OPDL10n.s(en: "Early adopter version (Prerelease)", zh: "尝鲜版 (Prerelease)")).tag(OPDOtaChannel.prerelease)
                 }
                 .pickerStyle(.segmented)
                 .disabled(updateStore.phase.isBusy)
@@ -87,7 +87,7 @@ struct OPDUpdateView: View {
                     updateStore.checkResult = nil
                     updateStore.phase = .idle
                 }
-                Text("在线分发源：github.com/\(OPDUpdaterConstants.githubRepo) · 全量 Ed25519 验签与组件级 SHA-256 差分。")
+                Text(OPDL10n.s(en: "Online distribution source: github.com/\(OPDUpdaterConstants.githubRepo) · Full Ed25519 signature verification and component-level SHA-256 difference.", zh: "在线分发源：github.com/\(OPDUpdaterConstants.githubRepo) · 全量 Ed25519 验签与组件级 SHA-256 差分。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -130,11 +130,11 @@ struct OPDUpdateView: View {
                             .foregroundStyle(.red)
                             .font(.title3)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("操作失败").font(.subheadline.weight(.semibold))
+                            Text(OPDL10n.s(en: "Operation failed", zh: "操作失败")).font(.subheadline.weight(.semibold))
                             Text(errMsg).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("导出诊断日志") {
+                        Button(OPDL10n.s(en: "Export diagnostic logs", zh: "导出诊断日志")) {
                             telemetry.requestExportSheet = true
                         }
                     }
@@ -153,7 +153,7 @@ struct OPDUpdateView: View {
                 Section(OPDUpdateUIStateMachine.releaseTitle(res)) {
                     HStack(spacing: 8) {
                         Label(
-                            res.signatureVerified ? "Ed25519 签名验证通过" : "本地裸镜像（无在线签名）",
+                            res.signatureVerified ? OPDL10n.s(en: "Ed25519 signature verification passed", zh: "Ed25519 签名验证通过") : OPDL10n.s(en: "Local bare image (no online signature)", zh: "本地裸镜像（无在线签名）"),
                             systemImage: res.signatureVerified ? "checkmark.seal.fill" : "exclamationmark.shield.fill"
                         )
                         .font(.caption.weight(.semibold))
@@ -169,7 +169,7 @@ struct OPDUpdateView: View {
                     Text(snap.diffSummary)
                         .font(.callout)
 
-                    DisclosureGroup("查看组件差分明细（\(res.diffPlan.items.count) 项）", isExpanded: $showDiffDetails) {
+                    DisclosureGroup(OPDL10n.s(en: "View component difference details (\(res.diffPlan.items.count) items)", zh: "查看组件差分明细（\(res.diffPlan.items.count) 项）"), isExpanded: $showDiffDetails) {
                         ForEach(res.diffPlan.items) { item in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -192,7 +192,7 @@ struct OPDUpdateView: View {
 
                     if !res.manifest.changelogMd.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("更新日志").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Text(OPDL10n.s(en: "Change log", zh: "更新日志")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                             Text(res.manifest.changelogMd)
                                 .font(.callout)
                                 .textSelection(.enabled)
@@ -211,13 +211,13 @@ struct OPDUpdateView: View {
                                 let isOssOnly = (res.manifest.otaMode == "oss_only" && !isSourceBuild)
                                 let label: String = {
                                     if isLocal {
-                                        return "写入 \(rel) 到 next 槽位"
+                                        return OPDL10n.s(en: "Write \(rel) to next slot", zh: "写入 \(rel) 到 next 槽位")
                                     } else if isSourceBuild {
-                                        return "下载源码并在本机编译写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
+                                        return OPDL10n.s(en: "Download the source code and compile it locally and write \(rel) to the next slot (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "下载源码并在本机编译写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
                                     } else if isOssOnly {
-                                        return "更新开源组件 \(rel)（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
+                                        return OPDL10n.s(en: "Update open source components \(rel) (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "更新开源组件 \(rel)（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
                                     } else {
-                                        return "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）"
+                                        return OPDL10n.s(en: "Download and write \(rel) to next slot (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
                                     }
                                 }()
                                 Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
@@ -228,18 +228,18 @@ struct OPDUpdateView: View {
                             Button {
                                 confirmAndReboot(release: rel)
                             } label: {
-                                Label("重启试飞新版本…", systemImage: "restart.circle.fill")
+                                Label(OPDL10n.s(en: "Restart to Try New Version…", zh: "重启试飞新版本…"), systemImage: "restart.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
                         } else if case .upToDate = updateStore.phase {
-                            Label("当前已是最新版本", systemImage: "checkmark.circle.fill")
+                            Label(OPDL10n.s(en: "You’re up to date", zh: "当前已是最新版本"), systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                         } else if snap.canInstallOssOnly {
                             Button {
                                 updateStore.stageUpdate(ossOnly: true)
                             } label: {
                                 Label(
-                                    "仅更新开源随行套件 \(res.manifest.release)（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）",
+                                    OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release) (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))", zh: "仅更新开源随行套件 \(res.manifest.release)（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）"),
                                     systemImage: "arrow.down.app.fill"
                                 )
                             }
@@ -253,7 +253,7 @@ struct OPDUpdateView: View {
 
             // 6. Hard Gate Blockers & Clear Remediation Guidance
             if !snap.blockerCards.isEmpty {
-                Section("更新已由安全门禁拦截（\(snap.blockerCards.count) 项）") {
+                Section(OPDL10n.s(en: "Updates blocked by safety gates (\(snap.blockerCards.count) items)", zh: "更新已由安全门禁拦截（\(snap.blockerCards.count) 项）")) {
                     ForEach(snap.blockerCards) { card in
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: card.icon)
@@ -263,13 +263,13 @@ struct OPDUpdateView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(card.title).font(.subheadline.weight(.semibold))
                                 Text(card.detail).font(.caption).foregroundStyle(.secondary)
-                                Text("处理建议：\(card.remediation)")
+                                Text(OPDL10n.s(en: "Remediation: \(card.remediation)", zh: "处理建议：\(card.remediation)"))
                                     .font(.caption)
                                     .foregroundStyle(.primary)
                             }
                             Spacer()
                             if card.suggestsDiagExport {
-                                Button("导出诊断") {
+                                Button(OPDL10n.s(en: "Export diagnostics", zh: "导出诊断")) {
                                     telemetry.requestExportSheet = true
                                 }
                                 .controlSize(.small)
@@ -281,18 +281,18 @@ struct OPDUpdateView: View {
             }
 
             // 7. Local Offline Package Drop Zone (.opdpkg / boot.img.zst)
-            Section("本地离线包导入（无网 / 群文件）") {
+            Section(OPDL10n.s(en: "Local offline package import (no network/group file)", zh: "本地离线包导入（无网 / 群文件）")) {
                 VStack(spacing: 10) {
                     Image(systemName: isDropTargeted ? "tray.and.arrow.down.fill" : "shippingbox")
                         .font(.system(size: 26))
                         .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary)
-                    Text("将 .opdpkg 或 boot.img.zst 拖入此处")
+                    Text(OPDL10n.s(en: "Drag .opdpkg or boot.img.zst here", zh: "将 .opdpkg 或 boot.img.zst 拖入此处"))
                         .font(.subheadline.weight(.medium))
-                    Text("支持已签名的离线增量包 (.opdpkg) 与完整启动镜像 (boot.img.zst)，同样受双槽位与破坏性门禁保护。")
+                    Text(OPDL10n.s(en: "Supports signed offline incremental packages (.opdpkg) and complete boot images (boot.img.zst), also protected by dual-slot and breaking-change gates.", zh: "支持已签名的离线增量包 (.opdpkg) 与完整启动镜像 (boot.img.zst)，同样受双槽位与破坏性门禁保护。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    Button("选择本地离线包…") {
+                    Button(OPDL10n.s(en: "Select local offline package…", zh: "选择本地离线包…")) {
                         pickLocalFile()
                     }
                     .disabled(updateStore.phase.isBusy)
@@ -338,7 +338,7 @@ struct OPDUpdateView: View {
                         .font(.title2)
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("上次更新 (\(rec.failedRelease)) 已自动回滚至稳定版")
+                        Text(OPDL10n.s(en: "The last update (\(rec.failedRelease)) has been automatically rolled back to the stable version", zh: "上次更新 (\(rec.failedRelease)) 已自动回滚至稳定版"))
                             .font(.headline)
                         Text(rec.reason)
                             .font(.caption)
@@ -350,7 +350,7 @@ struct OPDUpdateView: View {
                     Button {
                         telemetry.requestExportSheet = true
                     } label: {
-                        Label("一键导出诊断日志 (.zip)", systemImage: "doc.zipper")
+                        Label(OPDL10n.s(en: "Export diagnostic logs (.zip) with one click", zh: "一键导出诊断日志 (.zip)"), systemImage: "doc.zipper")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
@@ -365,14 +365,14 @@ struct OPDUpdateView: View {
                     .font(.title2)
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("后台更新服务版本过旧（当前 v\(cur)，需 v\(tgt)）")
+                    Text(OPDL10n.s(en: "The background update service version is too old (currently v\(cur), v\(tgt) is required)", zh: "后台更新服务版本过旧（当前 v\(cur)，需 v\(tgt)）"))
                         .font(.subheadline.weight(.semibold))
-                    Text("更新 OPDTouchControl.app 后需同步升级系统守护进程 opd-updaterd，方可写入 p17 或执行在线升级。")
+                    Text(OPDL10n.s(en: "After updating OPDTouchControl.app, also upgrade the system daemon opd-updaterd before writing to p17 or performing an online upgrade.", zh: "更新 OPDTouchControl.app 后需同步升级系统守护进程 opd-updaterd，方可写入 p17 或执行在线升级。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("一键升级守护进程") {
+                Button(OPDL10n.s(en: "One-click upgrade of daemon process", zh: "一键升级守护进程")) {
                     updateStore.installDaemon()
                 }
                 .buttonStyle(.borderedProminent)
@@ -387,14 +387,14 @@ struct OPDUpdateView: View {
                     .font(.title2)
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(installed ? "后台更新服务没有响应" : "没有安装后台更新服务")
+                    Text(installed ? OPDL10n.s(en: "Update service unresponsive", zh: "后台更新服务没有响应") : OPDL10n.s(en: "Update service missing", zh: "没有安装后台更新服务"))
                         .font(.subheadline.weight(.semibold))
-                    Text("现在只能检查更新，不能写入新版本。\(installed ? "重新安装" : "安装")时 macOS 会要求输入管理员密码。")
+                    Text(OPDL10n.s(en: "You can check for updates. To apply them, choose \(installed ? "Reinstall" : "Install") and enter the administrator password when macOS asks.", zh: "现在只能检查更新，不能写入新版本。\(installed ? "重新安装" : "安装")时 macOS 会要求输入管理员密码。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(installed ? "重新安装" : "安装") {
+                Button(installed ? OPDL10n.s(en: "Reinstall", zh: "重新安装") : OPDL10n.s(en: "Install", zh: "安装")) {
                     updateStore.installDaemon()
                 }
                 .buttonStyle(.borderedProminent)
@@ -410,9 +410,9 @@ struct OPDUpdateView: View {
                         .font(.title2)
                         .foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("新版本 \(rel) (\(sha)) 试飞健康，可升格为稳定版")
+                        Text(OPDL10n.s(en: "New version \(rel) (\(sha)) Canary healthy; ready to promote to stable", zh: "新版本 \(rel) (\(sha)) 试飞健康，可升格为稳定版"))
                             .font(.headline)
-                        Text("当前正在 next 槽位运行且已通过 Boot Guard 桌面健康确认。升格后会同步更新 stable 备份槽位。")
+                        Text(OPDL10n.s(en: "Currently running in next slot and passed Boot Guard desktop health confirmation. After the upgrade, the stable backup slot will be updated simultaneously.", zh: "当前正在 next 槽位运行且已通过 Boot Guard 桌面健康确认。升格后会同步更新 stable 备份槽位。"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -422,7 +422,7 @@ struct OPDUpdateView: View {
                     Button {
                         updateStore.promoteToStable()
                     } label: {
-                        Label("升格为稳定版", systemImage: "checkmark.circle.fill")
+                        Label(OPDL10n.s(en: "Upgrade to stable version", zh: "升格为稳定版"), systemImage: "checkmark.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
@@ -431,7 +431,7 @@ struct OPDUpdateView: View {
                     Button(role: .destructive) {
                         updateStore.rollbackToStable()
                     } label: {
-                        Label("回退旧版", systemImage: "arrow.uturn.backward")
+                        Label(OPDL10n.s(en: "Roll back to old version", zh: "回退旧版"), systemImage: "arrow.uturn.backward")
                     }
                     .disabled(updateStore.phase.isBusy)
                     Spacer()
@@ -445,14 +445,14 @@ struct OPDUpdateView: View {
                     .font(.title2)
                     .foregroundStyle(.blue)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已就绪：\(rel) 已写入 next 槽位")
+                    Text(OPDL10n.s(en: "Ready: \(rel) has been written to the next slot", zh: "已就绪：\(rel) 已写入 next 槽位"))
                         .font(.subheadline.weight(.semibold))
-                    Text("重启后将自动试飞新内核并由早期守护完成随行套件原子切换；若异常则自动回退 stable。")
+                    Text(OPDL10n.s(en: "After restarting, the new kernel will be automatically tested and the accompanying package will be atomically switched by the early guard; if there is an abnormality, it will automatically fall back to stable.", zh: "重启后将自动试飞新内核并由早期守护完成随行套件原子切换；若异常则自动回退 stable。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("立即重启…") {
+                Button(OPDL10n.s(en: "Restart Now…", zh: "立即重启…")) {
                     confirmAndReboot(release: rel)
                 }
                 .buttonStyle(.borderedProminent)
@@ -468,8 +468,8 @@ struct OPDUpdateView: View {
         alert.alertStyle = .warning
         alert.messageText = prompt.title
         alert.informativeText = prompt.detail
-        alert.addButton(withTitle: "重启")
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: OPDL10n.s(en: "Restart", zh: "重启"))
+        alert.addButton(withTitle: OPDL10n.s(en: "Cancel", zh: "取消"))
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         updateStore.rebootNow()
@@ -477,9 +477,9 @@ struct OPDUpdateView: View {
 
     private func actionBadge(_ action: String) -> String {
         switch action {
-        case "reuse_local":    return "本地复用"
-        case "skip_installed": return "已最新"
-        default:               return "需下载"
+        case "reuse_local":    return OPDL10n.s(en: "Reuse local", zh: "本地复用")
+        case "skip_installed": return OPDL10n.s(en: "Already updated", zh: "已最新")
+        default:               return OPDL10n.s(en: "Need to download", zh: "需下载")
         }
     }
 
@@ -492,7 +492,7 @@ struct OPDUpdateView: View {
 
     private func pickLocalFile() {
         let panel = NSOpenPanel()
-        panel.title = "选择本地离线更新包 (.opdpkg / boot.img.zst)"
+        panel.title = OPDL10n.s(en: "Select the local offline update package (.opdpkg / boot.img.zst)", zh: "选择本地离线更新包 (.opdpkg / boot.img.zst)")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false

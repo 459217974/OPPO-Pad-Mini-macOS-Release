@@ -227,6 +227,7 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
         cmd = [
             "swiftc", "-parse-as-library", "-O", "-sdk", sdk,
+            str(UPDATER_DIR.parent / "OPDTouchControl" / "OPDL10n.swift"),
             str(UPDATER_DIR / "OPDUpdaterCore.swift"),
             str(UPDATER_DIR / "OPDUpdaterSystem.swift"),
             str(UPDATER_DIR / "main.swift"),

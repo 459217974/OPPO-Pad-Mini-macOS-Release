@@ -54,6 +54,7 @@ echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardw
 # WindowServer refuses connections before login unless the executable has a __CGPreLoginApp,__cgpreloginapp section.
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
+  "$SCRIPT_DIR/OPDL10n.swift" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
   "$SCRIPT_DIR/OPDPanelCore.swift" \
   "$SCRIPT_DIR/OPDChargeChime.swift" \
@@ -109,13 +110,24 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -Xlinker -sectcreate -Xlinker __CGPreLoginApp -Xlinker __cgpreloginapp -Xlinker /dev/null \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 
+for app_lang in zh-Hans en; do
+  app_lproj="$APP/Contents/Resources/$app_lang.lproj"
+  mkdir -p "$app_lproj"
+  cp "$SCRIPT_DIR/Resources/$app_lang.lproj/InfoPlist.strings" "$app_lproj/"
+done
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>OPDTouchControl</string>
     <key>CFBundleIconFile</key>
@@ -183,13 +195,26 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -Xlinker -e -Xlinker _NSExtensionMain \
   -o "$APPEX/Contents/MacOS/OPDTouchControlWidget"
 
+for widget_lang in zh-Hans en; do
+  widget_lproj="$APPEX/Contents/Resources/$widget_lang.lproj"
+  mkdir -p "$widget_lproj"
+  for widget_table in Localizable InfoPlist; do
+    cp "$SCRIPT_DIR/WidgetResources/$widget_lang.lproj/$widget_table.strings" "$widget_lproj/"
+  done
+done
+
 cat > "$APPEX/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleDisplayName</key>
     <string>OPPO Pad 控制项</string>
     <key>CFBundleExecutable</key>

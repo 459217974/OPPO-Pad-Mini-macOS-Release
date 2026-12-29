@@ -204,15 +204,15 @@ final class TouchControlStore: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         if toGbl {
-            alert.messageText = "重启到 GBL Fastboot？"
-            alert.informativeText = "将同步磁盘缓存并写入一次性 GBL 标记（sdam@7148 = 0x3d），随后重启进入 GBL Fastboot。下次正常重启会自动恢复默认系统。"
-            alert.addButton(withTitle: "重启到 GBL")
+            alert.messageText = OPDL10n.s(en: "Reboot to GBL Fastboot?", zh: "重启到 GBL Fastboot？")
+            alert.informativeText = OPDL10n.s(en: "Will sync the disk cache and write a one-time GBL tag (sdam@7148 = 0x3d), then reboot into GBL Fastboot. The next normal restart will automatically restore the default system.", zh: "将同步磁盘缓存并写入一次性 GBL 标记（sdam@7148 = 0x3d），随后重启进入 GBL Fastboot。下次正常重启会自动恢复默认系统。")
+            alert.addButton(withTitle: OPDL10n.s(en: "Reboot to GBL", zh: "重启到 GBL"))
         } else {
-            alert.messageText = "重启到原厂 Android？"
-            alert.informativeText = "将同步磁盘缓存并写入一次性 Android 标记（sdam@7148 = 0x3e）后重启，UniXNU 读到标记后清除并直接启动原厂 Android，不倒计时；下次重启回到默认系统。需要 unixnu.toml 的 [boot] android 指向安卓启动项，否则会回到 macOS，这时请在重启黑屏时按住「音量上键」打开 Boot Menu。"
-            alert.addButton(withTitle: "立即切回 Android")
+            alert.messageText = OPDL10n.s(en: "Reboot to stock Android?", zh: "重启到原厂 Android？")
+            alert.informativeText = OPDL10n.s(en: "This syncs the disk cache, sets a one-time Android flag (sdam@7148 = 0x3e) and restarts. UniXNU clears the flag and starts the factory Android system without a countdown. The next restart uses your default system. The [boot] android entry in unixnu.toml must point to Android. If macOS starts instead, hold Volume Up while the screen is black during restart to open the Boot Menu.", zh: "将同步磁盘缓存并写入一次性 Android 标记（sdam@7148 = 0x3e）后重启，UniXNU 读到标记后清除并直接启动原厂 Android，不倒计时；下次重启回到默认系统。需要 unixnu.toml 的 [boot] android 指向安卓启动项，否则会回到 macOS，这时请在重启黑屏时按住「音量上键」打开 Boot Menu。")
+            alert.addButton(withTitle: OPDL10n.s(en: "Switch back to Android now", zh: "立即切回 Android"))
         }
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: OPDL10n.s(en: "Cancel", zh: "取消"))
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
@@ -227,8 +227,8 @@ final class TouchControlStore: ObservableObject {
                 DispatchQueue.main.async {
                     let fail = NSAlert()
                     fail.alertStyle = .critical
-                    fail.messageText = "触发重启失败"
-                    fail.informativeText = "sysctl kern.opd2515_reboot_gbl=\(targetVal) 返回 errno=\(err)"
+                    fail.messageText = OPDL10n.s(en: "Failed to trigger restart", zh: "触发重启失败")
+                    fail.informativeText = OPDL10n.s(en: "sysctl kern.opd2515_reboot_gbl=\(targetVal) Return errno=\(err)", zh: "sysctl kern.opd2515_reboot_gbl=\(targetVal) 返回 errno=\(err)")
                     fail.runModal()
                 }
             }
@@ -304,7 +304,7 @@ final class OPDGlassHUDController {
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
         panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
 
-        let initContent = OPDHUDContent(icon: "hand.point.up.left.fill", title: "直触模式", subtitle: "原生多点触控")
+        let initContent = OPDHUDContent(icon: "hand.point.up.left.fill", title: OPDL10n.s(en: "Direct Touch Mode", zh: "直触模式"), subtitle: OPDL10n.s(en: "Native multi-touch", zh: "原生多点触控"))
         hosting = NSHostingView(rootView: OPDGlassHUDView(content: initContent))
         hosting.sizingOptions = []
         hosting.frame = rect
@@ -314,15 +314,15 @@ final class OPDGlassHUDController {
     }
 
     func show(mode: UInt32, singleTap4f: Bool) {
-        let hint = singleTap4f ? "四指轻点" : "四指双击"
+        let hint = singleTap4f ? OPDL10n.s(en: "Tap with four fingers", zh: "四指轻点") : OPDL10n.s(en: "Four-finger double tap", zh: "四指双击")
         let c: OPDHUDContent
         switch mode {
         case 4:
-            c = OPDHUDContent(icon: "rectangle.and.hand.point.up.left.filled", title: "虚拟触控板", subtitle: "单指移动 · 双指滚动 · \(hint)切回")
+            c = OPDHUDContent(icon: "rectangle.and.hand.point.up.left.filled", title: OPDL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板"), subtitle: OPDL10n.s(en: "Move with one finger · Scroll with two fingers · \(hint)Switch back", zh: "单指移动 · 双指滚动 · \(hint)切回"))
         case 2:
-            c = OPDHUDContent(icon: "cursorarrow", title: "绝对鼠标", subtitle: "兼容指针模式 · \(hint)切触控板")
+            c = OPDHUDContent(icon: "cursorarrow", title: OPDL10n.s(en: "Absolute Mouse", zh: "绝对鼠标"), subtitle: OPDL10n.s(en: "Compatible with pointer mode · \(hint)Switch touchpad", zh: "兼容指针模式 · \(hint)切触控板"))
         default:
-            c = OPDHUDContent(icon: "hand.point.up.left.fill", title: "直触模式", subtitle: "原生多点触控 · \(hint)切触控板")
+            c = OPDHUDContent(icon: "hand.point.up.left.fill", title: OPDL10n.s(en: "Direct Touch Mode", zh: "直触模式"), subtitle: OPDL10n.s(en: "Native multi-touch · \(hint)Switch touchpad", zh: "原生多点触控 · \(hint)切触控板"))
         }
         show(content: c)
     }
@@ -330,22 +330,22 @@ final class OPDGlassHUDController {
     func showOrientation(deg: Int32, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) {
         let label: String
         switch deg {
-        case 90:  label = "横屏（90°）"
-        case 180: label = "倒置竖屏（180°）"
-        case 270: label = "反向横屏（270°）"
-        default:  label = "竖屏（0°）"
+        case 90:  label = OPDL10n.s(en: "Horizontal screen (90°)", zh: "横屏（90°）")
+        case 180: label = OPDL10n.s(en: "Inverted vertical screen (180°)", zh: "倒置竖屏（180°）")
+        case 270: label = OPDL10n.s(en: "Reverse landscape (270°)", zh: "反向横屏（270°）")
+        default:  label = OPDL10n.s(en: "Portrait screen (0°)", zh: "竖屏（0°）")
         }
         let c: OPDHUDContent
         if lockToggleOnly {
             c = OPDHUDContent(
                 icon: locked ? "lock.rotation" : "lock.open.rotation",
-                title: locked ? "方向已锁定" : "方向锁定已关闭",
+                title: locked ? OPDL10n.s(en: "Orientation locked", zh: "方向已锁定") : OPDL10n.s(en: "Orientation lock is off", zh: "方向锁定已关闭"),
                 subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: true)
             )
         } else {
             c = OPDHUDContent(
                 icon: "rectangle.portrait.rotate",
-                title: "已旋转至 \(label)",
+                title: OPDL10n.s(en: "Rotated to \(label)", zh: "已旋转至 \(label)"),
                 subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: false)
             )
         }
@@ -671,8 +671,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, !launchOPDMark else { return }
                 self.hudController?.show(content: OPDHUDContent(
                     icon: "sparkles",
-                    title: "欢迎使用 \(opdMacOSName)",
-                    subtitle: "OPPO Pad 控制中心已在顶部菜单栏就绪"
+                    title: OPDL10n.s(en: "Welcome to \(opdMacOSName)", zh: "欢迎使用 \(opdMacOSName)"),
+                    subtitle: OPDL10n.s(en: "OPPO Pad Control Center is ready in the top menu bar", zh: "OPPO Pad 控制中心已在顶部菜单栏就绪")
                 ))
             }
         )
@@ -959,26 +959,26 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         // Placeholder app menu item (deliberately omits Cmd+Q so the menu-bar daemon is never
         // accidentally terminated while typing shortcuts inside Control Center windows).
         let appItem = NSMenuItem()
-        appItem.submenu = NSMenu(title: "OPPO Pad 控制中心")
+        appItem.submenu = NSMenu(title: OPDL10n.s(en: "OPPO Pad Control Center", zh: "OPPO Pad 控制中心"))
         mainMenu.addItem(appItem)
 
         let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        let editMenu = NSMenu(title: OPDL10n.s(en: "Edit", zh: "编辑"))
+        editMenu.addItem(withTitle: OPDL10n.s(en: "Undo", zh: "撤销"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: OPDL10n.s(en: "Redo", zh: "重做"), action: Selector(("redo:")), keyEquivalent: "z")
         redoItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redoItem)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: OPDL10n.s(en: "Cut", zh: "剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: OPDL10n.s(en: "Copy", zh: "拷贝"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: OPDL10n.s(en: "Paste", zh: "粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: OPDL10n.s(en: "Select All", zh: "全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
         let winItem = NSMenuItem()
-        let winMenu = NSMenu(title: "窗口")
-        winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let winMenu = NSMenu(title: OPDL10n.s(en: "Window", zh: "窗口"))
+        winMenu.addItem(withTitle: OPDL10n.s(en: "Close Window", zh: "关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         winItem.submenu = winMenu
         mainMenu.addItem(winItem)
 
@@ -1032,13 +1032,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         guard !hasExt, let btn = item.button else { return }
         let visible = kbdController?.isVisible ?? false
         let sym = visible ? "keyboard.chevron.compact.down" : "keyboard"
-        let desc = visible ? "收起虚拟键盘" : "呼出虚拟键盘"
+        let desc = visible ? OPDL10n.s(en: "Hide Virtual Keyboard", zh: "收起虚拟键盘") : OPDL10n.s(en: "Bring up the virtual keyboard", zh: "呼出虚拟键盘")
         let cfg = NSImage.SymbolConfiguration(pointSize: 14.5, weight: .medium)
         if let img = NSImage(systemSymbolName: sym, accessibilityDescription: desc)?.withSymbolConfiguration(cfg) {
             img.isTemplate = true
             btn.image = img
         }
-        btn.toolTip = visible ? "点击收起虚拟键盘" : "点击呼出虚拟键盘"
+        btn.toolTip = visible ? OPDL10n.s(en: "Click to close the virtual keyboard", zh: "点击收起虚拟键盘") : OPDL10n.s(en: "Click to bring up the virtual keyboard", zh: "点击呼出虚拟键盘")
     }
 
     @objc private func onKeyboardStatusBarClicked(_ sender: Any?) {
@@ -1055,9 +1055,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         let sym: String
         let desc: String
         switch mode {
-        case 4:  sym = "rectangle.and.hand.point.up.left.filled"; desc = "虚拟触控板"
-        case 2:  sym = "cursorarrow"; desc = "绝对鼠标"
-        default: sym = "hand.point.up.left.fill"; desc = "直触模式"
+        case 4:  sym = "rectangle.and.hand.point.up.left.filled"; desc = OPDL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板")
+        case 2:  sym = "cursorarrow"; desc = OPDL10n.s(en: "Absolute Mouse", zh: "绝对鼠标")
+        default: sym = "hand.point.up.left.fill"; desc = OPDL10n.s(en: "Direct Touch Mode", zh: "直触模式")
         }
         let cfg = NSImage.SymbolConfiguration(pointSize: 14.0, weight: .medium)
         if let img = NSImage(systemSymbolName: sym, accessibilityDescription: desc)?.withSymbolConfiguration(cfg) {
@@ -1073,7 +1073,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             btn.imagePosition = .imageOnly
             btn.title = ""
         }
-        btn.toolTip = "OPPO Pad 控制中心（当前：\(desc) · 左键速览 · 右键切换模式）"
+        btn.toolTip = OPDL10n.s(en: "OPPO Pad Control Center (Current: \(desc) · Left click for quick overview · Right click to switch modes)", zh: "OPPO Pad 控制中心（当前：\(desc) · 左键速览 · 右键切换模式）")
     }
 
     @objc private func onStatusBarClicked(_ sender: Any?) {

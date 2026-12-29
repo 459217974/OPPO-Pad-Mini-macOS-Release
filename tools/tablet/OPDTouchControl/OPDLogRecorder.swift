@@ -7,19 +7,6 @@ import AppKit
 import CommonCrypto
 import Foundation
 
-enum OPDDiagCategory: String, CaseIterable, Identifiable {
-    case wifi = "Wi-Fi / AirDrop"
-    case bluetooth = "蓝牙"
-    case touchKbd = "触控 / 虚拟键盘 / 手写笔"
-    case display = "画面 / 掉帧 / 旋屏"
-    case audio = "音频 / 麦克风"
-    case power = "快充 / 电池 / 发热"
-    case crash = "崩溃 / 重启 / 卡死"
-    case other = "其他"
-
-    var id: String { rawValue }
-}
-
 struct OPDReproBaseline {
     let startedAt: Date
     let startIso: String
@@ -777,15 +764,18 @@ final class OPDLogRecorder {
         proc.waitUntilExit()
         guard proc.terminationStatus == 0, fm.fileExists(atPath: zipURL.path) else {
             throw NSError(domain: "OPDLogRecorder", code: Int(proc.terminationStatus),
-                          userInfo: [NSLocalizedDescriptionKey: "ditto 打包失败 (exit \(proc.terminationStatus))"])
+                          userInfo: [NSLocalizedDescriptionKey: OPDL10n.s(
+                              en: "ditto could not create the archive (exit \(proc.terminationStatus))",
+                              zh: "ditto 打包失败 (exit \(proc.terminationStatus))")])
         }
         let sz = (try? fm.attributesOfItem(atPath: zipURL.path)[.size] as? Int64) ?? 0
+        let categoryTitle = category.title(in: OPDL10n.language)
         let ghTitle = note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "[Bug] \(category.rawValue)"
-            : "[Bug] \(category.rawValue): \(note.trimmingCharacters(in: .whitespacesAndNewlines))"
+            ? "[Bug] \(categoryTitle)"
+            : "[Bug] \(categoryTitle): \(note.trimmingCharacters(in: .whitespacesAndNewlines))"
         let ghURL = OPDDiagCore.buildGitHubIssueURL(
             title: ghTitle,
-            category: category.rawValue,
+            category: categoryTitle,
             buildInfo: buildInfo,
             summary: summary,
             triggerSteps: cleanSteps
@@ -804,6 +794,7 @@ final class OPDLogRecorder {
     private func buildSummaryMarkdown(
         stamp: String,
         category: OPDDiagCategory,
+        language: OPDLanguage = OPDL10n.language,
         note: String,
         triggerSteps: [String],
         reproDurationSec: Int?,
@@ -840,38 +831,54 @@ final class OPDLogRecorder {
             flags.append("`SMMU_ERR=\(smmuErr)` (\(badCbs.joined(separator: ", ")))")
         }
         if fMask != "0x0" { flags.append("`SUBSYS_FAULT=\(fMask)`") }
-        if !missingFw.isEmpty { flags.append("缺少外置固件: `\(missingFw.joined(separator: ", "))`") }
-        if tMax >= 85.0 || tPres > 0 { flags.append(String(format: "高温/温控压力: `%.1f°C` (pressure=%d)", tMax, tPres)) }
-        if vMv > 0 && vMv < 3450 { flags.append("电池电压偏低: `\(vMv) mV`") }
-        if panicCount > 0 { flags.append("**检测到内核 Panic 报告: `\(panicCount)`**") }
-        if newIps > 0 { flags.append("本次启动新增 `.ips` 崩溃: `\(newIps)`") }
-        if !hasKlog { flags.append("未获取到内核 `klog`（请升级至支持 `kern.opd2515.klog` 的内核）") }
+        if !missingFw.isEmpty { flags.append(language.text(
+            en: "Missing firmware: `\(missingFw.joined(separator: ", "))`",
+            zh: "缺少外置固件: `\(missingFw.joined(separator: ", "))`")) }
+        if tMax >= 85.0 || tPres > 0 { flags.append(String(format: language.text(
+            en: "High temperature or thermal pressure: `%.1f°C` (pressure=%d)",
+            zh: "高温/温控压力: `%.1f°C` (pressure=%d)"), tMax, tPres)) }
+        if vMv > 0 && vMv < 3450 { flags.append(language.text(en: "Low battery voltage: `\(vMv) mV`", zh: "电池电压偏低: `\(vMv) mV`")) }
+        if panicCount > 0 { flags.append(language.text(en: "**Kernel panics: `\(panicCount)`**", zh: "**检测到内核 Panic 报告: `\(panicCount)`**")) }
+        if newIps > 0 { flags.append(language.text(en: "New `.ips` crashes since startup: `\(newIps)`", zh: "本次启动新增 `.ips` 崩溃: `\(newIps)`")) }
+        if !hasKlog { flags.append(language.text(
+            en: "Kernel log unavailable. The kernel must support `kern.opd2515.klog`.",
+            zh: "未获取到内核 `klog`（请升级至支持 `kern.opd2515.klog` 的内核）")) }
 
         let cleanNote = OPDLogSanitizer.sanitize(note.trimmingCharacters(in: .whitespacesAndNewlines))
-        var md = "# OPD2515 诊断摘要 (\(stamp))\n\n"
-        md += "- **分类**: \(category.rawValue)\n"
-        if !cleanNote.isEmpty { md += "- **用户备注**: \(cleanNote)\n" }
+        let cleanBuild = OPDLogSanitizer.sanitize(buildInfo)
+        var md = language.text(en: "# OPD2515 diagnostics (\(stamp))\n\n", zh: "# OPD2515 诊断摘要 (\(stamp))\n\n")
+        md += language.text(en: "- **Category**: \(category.title(in: language))\n", zh: "- **分类**: \(category.title(in: language))\n")
+        if !cleanNote.isEmpty { md += language.text(en: "- **Note**: \(cleanNote)\n", zh: "- **用户备注**: \(cleanNote)\n") }
         if let dur = reproDurationSec {
-            let nr = reproNewReports.isEmpty ? "无新增崩溃" : "新增报告: `\(reproNewReports.joined(separator: ", "))`"
-            md += "- **复现录制窗口 (T0→T1)**: `\(dur)s` · \(nr)\n"
+            let nr = reproNewReports.isEmpty ? language.text(en: "No new crashes", zh: "无新增崩溃") : language.text(en: "New reports: `\(reproNewReports.joined(separator: ", "))`", zh: "新增报告: `\(reproNewReports.joined(separator: ", "))`")
+            md += language.text(en: "- **Capture interval (T0→T1)**: `\(dur)s` · \(nr)\n", zh: "- **复现录制窗口 (T0→T1)**: `\(dur)s` · \(nr)\n")
         }
-        md += "- **构建指纹**: `\(OPDLogSanitizer.sanitize(buildInfo))`\n"
-        md += "- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱；已排除输入法日志）\n"
-        md += String(format: "- **运行态**: uptime `%.0fs` | 电量 `%d%%` (`%d mW`, `%d mV`) | 峰值温度 `%.1f°C` | `%.1f fps` (`P99 %.2f ms`)\n",
+        md += language.text(en: "- **Build**: `\(cleanBuild)`\n", zh: "- **构建指纹**: `\(cleanBuild)`\n")
+        md += language.text(
+            en: "- **Redaction**: SSIDs, BSSIDs, MAC and IP addresses, usernames, serial numbers and email addresses redacted. Input method logs excluded.\n",
+            zh: "- **脱敏状态**: 已自动脱敏（SSID/BSSID/MAC/IP/用户名/序列号/邮箱；已排除输入法日志）\n")
+        md += String(format: language.text(
+            en: "- **Status**: uptime `%.0fs` | battery `%d%%` (`%d mW`, `%d mV`) | peak `%.1f°C` | `%.1f fps` (`P99 %.2f ms`)\n",
+            zh: "- **运行态**: uptime `%.0fs` | 电量 `%d%%` (`%d mW`, `%d mV`) | 峰值温度 `%.1f°C` | `%.1f fps` (`P99 %.2f ms`)\n"),
                      uptimeSec, soc, pMw, vMv, tMax, fps, p99)
-        md += "- **健康标记**: \(flags.isEmpty ? "无自动告警（`smmu_err=0`, `fault_mask=0x0`）" : flags.joined(separator: " · "))\n"
+        let health = flags.isEmpty
+            ? language.text(en: "No alerts (`smmu_err=0`, `fault_mask=0x0`)", zh: "无自动告警（`smmu_err=0`, `fault_mask=0x0`）")
+            : flags.joined(separator: " · ")
+        md += language.text(en: "- **Health**: \(health)\n", zh: "- **健康标记**: \(health)\n")
         if !triggerSteps.isEmpty {
-            md += "\n## 触发操作步骤\n"
+            md += language.text(en: "\n## Steps to reproduce\n", zh: "\n## 触发操作步骤\n")
             for (idx, step) in triggerSteps.enumerated() {
                 md += "\(idx + 1). \(step)\n"
             }
         }
         if !ipsHeadlines.isEmpty {
-            md += "\n## 最近崩溃 / Panic 报告 (`.ips`, 按进程去重)\n"
+            md += language.text(en: "\n## Recent crashes and panics (`.ips`, grouped by process)\n", zh: "\n## 最近崩溃 / Panic 报告 (`.ips`, 按进程去重)\n")
             for h in ipsHeadlines.prefix(12) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
         }
         if !hangHeadlines.isEmpty {
-            md += "\n## 最近卡死 / 高负载报告 (`.spin` / `.hang` / `.diag`)\n"
+            md += language.text(
+                en: "\n## Recent hangs and high CPU usage (`.spin` / `.hang` / `.diag`)\n",
+                zh: "\n## 最近卡死 / 高负载报告 (`.spin` / `.hang` / `.diag`)\n")
             for h in hangHeadlines.prefix(8) { md += "- \(OPDLogSanitizer.sanitize(h))\n" }
         }
         return md
