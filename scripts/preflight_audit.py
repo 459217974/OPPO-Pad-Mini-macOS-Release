@@ -1636,6 +1636,18 @@ def gate_c_host_unit_test(
             )
         )
 
+    touch_landing_test = ROOT / "tests/test_touch_landing.py"
+    if run_portable and touch_landing_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_touch_landing",
+                touch_landing_test,
+                [ROOT / "tests/touch_land_host_test.cpp", PKG_DIR / "Opd2515TouchHid.cpp",
+                 PKG_DIR / "Opd2515HwMon.cpp", PKG_DIR / "Opd2515TouchGesture.h",
+                 PKG_DIR / "Opd2515TouchProto.h", PKG_DIR / "Opd2515KbdProto.h"],
+            )
+        )
+
     dp_pending_test = ROOT / "tests/test_dp_pending.py"
     if run_portable and dp_pending_test.is_file():
         jobs.append(

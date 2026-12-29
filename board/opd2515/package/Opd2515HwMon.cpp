@@ -128,6 +128,7 @@ uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinct
 uint32_t opd2515_fb_perf_get_mode(void);
 void     opd2515_fb_perf_set_mode(uint32_t mode);
 extern volatile uint32_t opd2515_touch_rotation;
+extern volatile uint32_t opd2515_touch_pointer_first;
 
 void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
@@ -252,6 +253,7 @@ static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidMacDisplay = {};
 static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
+static struct sysctl_oid       gOidTouchPointerFirst = {};
 static struct sysctl_oid       gOidPenHold = {};
 static struct sysctl_oid       gOidPenStatus = {};
 static struct sysctl_oid       gOidPlugTemp = {};
@@ -1641,6 +1643,7 @@ static void registerSysctls() {
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwIntRoot, sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
     regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s with the screen on shuts down (0=off, 1=on)");
+    regSetting(&gOidTouchPointerFirst, "touch_pointer_first", &opd2515_touch_pointer_first, 1, "Move the pointer on the first direct finger contact (0=off, 1=on)");
     regChild(&gOidPenHold,     "pen_hold",     kRwIntRoot, sysctlPenHold,    "I", "Short gaps in the pen signal do not end a line, lifts are 12-25 ms later (0/1)");
     regChild(&gOidPenStatus,   "pen_status",   kRoString, sysctlPenStatus,   "A", "Pen lines that ended or were bridged, by reason");
     regChild(&gOidUfsAh8, "ufs_auto_hibern8", kRwIntRoot, sysctlUfsAh8, "I", "Storage link sleeps after this many idle ms (0=off, 5..1023)");

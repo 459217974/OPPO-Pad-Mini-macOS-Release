@@ -68,6 +68,7 @@ extern volatile int32_t  opd2515_touch_w[10];
 extern volatile uint8_t  opd2515_touch_ew[10];
 extern volatile uint8_t  opd2515_touch_eh[10];
 extern volatile uint32_t opd2515_touch_cancel_mask;
+volatile uint32_t opd2515_touch_pointer_first = 0u;
 extern volatile uint32_t opd2515_touch_user_input;
 extern volatile uint32_t opd2515_touch_rotation;
 extern volatile uint64_t opd2515_touch_capture_abs;
@@ -533,11 +534,11 @@ public:
     uint8_t getLastTpButtons() const { return __atomic_load_n(&lastTpButtons, __ATOMIC_ACQUIRE); }
     uint8_t getLastStylusFlags() const { return __atomic_load_n(&lastStylusFlags, __ATOMIC_ACQUIRE); }
 
-    void sendTouchFrame(uint32_t count, const int32_t *xs, const int32_t *ys, const int32_t *ids,
+    bool sendTouchFrame(uint32_t count, const int32_t *xs, const int32_t *ys, const int32_t *ids,
                         const int32_t *ws = nullptr, uint64_t captureAbs = 0ULL,
                         const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
                         uint32_t cancelMask = 0u) {
-        if (!gate || stopping || kind != kDevTouch) return;
+        if (!gate || stopping || kind != kDevTouch) return false;
         const uint64_t stampAbs = (captureAbs != 0ULL) ? captureAbs : mach_absolute_time();
         uint64_t ns = 0ULL;
         absolutetime_to_nanoseconds(stampAbs, &ns);
@@ -545,14 +546,15 @@ public:
         uint8_t report[kTouchReportLen] = {};
         if (!opd2515_touch::encodeTouchReportEx(slotState, count, xs, ys, ids, ws,
                                                 ew, eh, cancelMask, scanTime100us, report)) {
-            return;
+            return false;
         }
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         opd2515_dpu_refresh_activity();
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
         opd2515_gov_wake_on_input(now);
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTouchReportLen)));
+        return gate->runAction(&Opd2515TouchHid::submitAction, report,
+                               reinterpret_cast<void *>(uintptr_t(kTouchReportLen))) == kIOReturnSuccess;
     }
 
     void sendTouchCancelFrame(uint64_t captureAbs = 0ULL) {
@@ -1680,11 +1682,40 @@ static void syncGestureConfigIfNeeded() {
     }
 }
 
+// Count suppressed contacts too. Explicit gesture replays cannot rearm a held finger.
+static bool pointerLanded(uint32_t count, bool replay = false) {
+    static uint32_t contacts[2] = {};
+    const uint32_t prev = __atomic_exchange_n(&contacts[replay ? 1 : 0], count, __ATOMIC_RELAXED);
+    return prev == 0u && count == 1u;
+}
+
+static void movePointerToLanding(int32_t x, int32_t y) {
+    if (!__atomic_load_n(&opd2515_touch_pointer_first, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE) != opd2515_touch::kModeTouch ||
+        __atomic_load_n(&gStylusMirrorActive, __ATOMIC_ACQUIRE) ||
+        (gGesture.cfg.enableDirectSystemGestures && gGesture.directEdgeZone)) return;
+
+    uint64_t a, b;
+    opd2515_kbd_get_direct_rects(&a, &b);
+    if (opd2515_kbd::directRectContains(opd2515_kbd::unpackDirectRect(a), x, y) ||
+        opd2515_kbd::directRectContains(opd2515_kbd::unpackDirectRect(b), x, y)) return;
+
+    if (Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) {
+        // Absolute pointer axes are fixed even when the logical display is landscape.
+        int32_t lx, ly, maxX, maxY;
+        const uint8_t rot = gGesture.cfg.displayRotation;
+        opd2515_touch::physToLogicalPx(x, y, rot, lx, ly);
+        opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
+        m->sendMouseReport(0u, (lx * opd2515_touch::kPanelMaxX + maxX / 2) / maxX,
+                           (ly * opd2515_touch::kPanelMaxY + maxY / 2) / maxY);
+    }
+}
+
 static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const int32_t *ys,
                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
                                        uint64_t captureAbs = 0ULL,
                                        const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
-                                       uint32_t cancelMask = 0u) {
+                                       uint32_t cancelMask = 0u, bool landed = false) {
     const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
     syncGestureConfigIfNeeded();
@@ -1735,7 +1766,8 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                 }
                 t->sendTouchFrame(fn, fxs, fys, fids, fws, captureAbs, few, feh, cancelMask | go.edgeDropMask);
             } else {
-                t->sendTouchFrame(count, xs, ys, ids, ws, captureAbs, ew, eh, cancelMask);
+                if (t->sendTouchFrame(count, xs, ys, ids, ws, captureAbs, ew, eh, cancelMask) &&
+                    landed && !cancelMask) movePointerToLanding(xs[0], ys[0]);
             }
         }
         applyGestureOutput(go);
@@ -1755,6 +1787,7 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
 }
 
 void dispatchTouchSink(void *) {
+    bool landed = false;
     uint32_t count = 0;
     uint32_t cancelMask = 0u;
     uint32_t userInput = 0u;
@@ -1781,6 +1814,7 @@ void dispatchTouchSink(void *) {
         uint32_t s2 = __atomic_load_n(&opd2515_touch_seq, __ATOMIC_ACQUIRE);
         if (s1 == s2) {
             count = n;
+            landed = pointerLanded(n);
             break;
         }
     }
@@ -1806,7 +1840,7 @@ void dispatchTouchSink(void *) {
         __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
     }
 
-    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
+    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask, landed);
     if (count > 0) {
         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
@@ -2182,7 +2216,8 @@ static void execMultiPtrAction(uint8_t op, uint32_t durMs) {
 
     auto emit = [&](uint8_t cnt) {
         if (useGest) {
-            dispatchTouchFrameInternal(cnt, cnt ? xs : nullptr, cnt ? ys : nullptr, cnt ? ids : nullptr, nullptr, hidNowMs());
+            dispatchTouchFrameInternal(cnt, cnt ? xs : nullptr, cnt ? ys : nullptr, cnt ? ids : nullptr,
+                                       nullptr, hidNowMs(), 0ULL, nullptr, nullptr, 0u, pointerLanded(cnt, true));
         } else if (t) {
             t->sendTouchFrame(cnt, xs, ys, ids);
         }
