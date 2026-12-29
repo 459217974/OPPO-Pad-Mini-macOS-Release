@@ -166,7 +166,10 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
     exit "$KERNEL_STATUS"
   fi
   python3 "$ROOT/scripts/kernel_text_room.py" || true
-  (cd "$ROOT/work/UniXNU" && unset SDKROOT && LC_ALL=C UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload --os "$OS_PROFILE")
+  # The C locale can add an invalid long name to the FAT volume label on macOS.
+  PAYLOAD_LOCALE=C
+  if [[ "$OSTYPE" == darwin* ]]; then PAYLOAD_LOCALE=en_US.UTF-8; fi
+  (cd "$ROOT/work/UniXNU" && unset SDKROOT && LC_ALL="$PAYLOAD_LOCALE" UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload --os "$OS_PROFILE")
   echo "    done in $((SECONDS - T1))s"
 fi
 

@@ -134,6 +134,33 @@ class KernelTextRoomTests(unittest.TestCase):
             self.assertFalse(room.report_failure(self.path / "absent", linked, 0))
         self.assertEqual(output.getvalue(), "")
 
+    def test_payload_locale_is_scoped_to_the_mtools_step(self):
+        script = (ROOT / "scripts/build_and_audit.sh").read_text()
+        start = script.index('  KERNEL_START="$(date +%s)"')
+        end = './unixnu payload --os "$OS_PROFILE")'
+        step = script[start:script.index(end, start) + len(end)]
+        (self.path / "work/UniXNU").mkdir(parents=True)
+        (self.path / "scripts").mkdir()
+        (self.path / "scripts/kernel_text_room.py").write_text("")
+        tool = self.path / "work/UniXNU/unixnu"
+        tool.write_text('#!/bin/sh\n'
+                        'test "$2" = --os && test "$3" = x && test -z "$SDKROOT" || exit 19\n'
+                        'printf "%s %s\\n" "$1" "$LC_ALL"\n'
+                        'if test "$1" = payload; then exit "$RESULT"; fi\n')
+        tool.chmod(0o755)
+        command = ('set -euo pipefail\nROOT="$1" OS_PROFILE=x OSTYPE="$2"\n'
+                   'export LC_ALL=C SDKROOT=unused RESULT="$3"\n' + textwrap.dedent(step) +
+                   '\nprintf "parent %s %s\\n" "$LC_ALL" "$SDKROOT"\n')
+        for system, locale in [("darwin24", "en_US.UTF-8"), ("linux-gnu", "C")]:
+            for status in (0, 13):
+                with self.subTest(system=system, status=status):
+                    result = subprocess.run(["bash", "-c", command, "-", self.path, system, str(status)],
+                                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    expected = ["kernel C", "payload " + locale]
+                    if not status:
+                        expected.append("parent C unused")
+                    self.assertEqual((result.returncode, result.stdout.splitlines()), (status, expected), result.stderr)
+
     def test_build_reports_and_keeps_the_kernel_exit_status(self):
         script = (ROOT / "scripts/build_and_audit.sh").read_text()
         start = script.index('  KERNEL_START="$(date +%s)"')

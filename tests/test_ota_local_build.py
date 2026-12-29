@@ -457,10 +457,12 @@ class OtaDefconfigCacheTests(unittest.TestCase):
                 encoding="utf-8",
             )
         locales = {}
+        steps = {}
         original = self.fake_run
 
         def spy(cmd, *args, **kwargs):
             if isinstance(cmd, list) and cmd[:1] == ["./unixnu"]:
+                steps[cmd[1]] = kwargs["env"]
                 locales[cmd[1]] = kwargs["env"].get("LC_ALL")
                 if cmd[1] in ("kernel", "payload"):
                     self.assertEqual(kwargs["env"].get("OPD2515_REQUIRE_GPU_FW"), "1")
@@ -470,9 +472,13 @@ class OtaDefconfigCacheTests(unittest.TestCase):
                     self.assertTrue(posix.exists())
             return original(cmd, *args, **kwargs)
 
-        with patch.dict(os.environ, {"LC_ALL": "zh_CN.UTF-8"}), patch.object(self, "fake_run", spy):
+        with patch.dict(os.environ, {"LC_ALL": "zh_CN.UTF-8", "SDKROOT": "unused"}), patch.object(self, "fake_run", spy):
             self.build()
-        self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": "C"})
+        payload_locale = "en_US.UTF-8" if sys.platform == "darwin" else "C"
+        self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": payload_locale})
+        self.assertIsNot(steps["kernel"], steps["payload"])
+        self.assertEqual(steps["kernel"]["LC_ALL"], "C")
+        self.assertNotIn("SDKROOT", steps["payload"])
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "git or bash missing")

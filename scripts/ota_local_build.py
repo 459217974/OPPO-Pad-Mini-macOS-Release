@@ -1231,9 +1231,11 @@ def build_from_source_tarball(
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
         subprocess.run(["./unixnu", "kernel", "--os", OS_PROFILE], cwd=str(unixnu_dir), env=env, check=True)
         emit_progress(progress, "local_build", "打包 FAT32 载荷并执行 Gate A 二进制安全审计…", 0.56)
+        # Keep XNU timestamps in C and give Darwin mtools a UTF-8 FAT label.
+        payload_env = dict(env, LC_ALL="en_US.UTF-8" if sys.platform == "darwin" else "C")
         subprocess.run(["./unixnu", "payload", "--os", OS_PROFILE, "--gpu-addon", str(gpu_stage / "gpu.bin"),
                         "--owner-trust-cache", str(gpu_stage / "trust.bundle")],
-                       cwd=str(unixnu_dir), env=env, check=True)
+                       cwd=str(unixnu_dir), env=payload_env, check=True)
 
         audit_py = src_root / "scripts" / "preflight_audit.py"
         if audit_py.is_file():
