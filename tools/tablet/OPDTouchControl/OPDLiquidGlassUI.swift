@@ -734,7 +734,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 kbd.hide(animated: true, manual: false)
             } else if !connected && kbd.isRunning {
                 // A field that has the focus gets the keyboard back at once.
-                self.focusMonitor?.evaluateCurrentFocus(trigger: "ext_kbd_off")
+                self.focusMonitor?.externalKeyboardDisconnected()
             }
         }
         store.onControlAction = { [weak self] action, value in

@@ -231,6 +231,11 @@ struct OPDFocusSubscriptionRetry: Equatable, Sendable {
 enum OPDTapFocusCheck: Equatable, Sendable {
     case initial, notification, followup, retry
 
+    /// Focus can stay in the same field when the last external keyboard leaves.
+    static func afterDisconnect(autoPopup: Bool, silenceOnExternal: Bool, isVisible: Bool) -> Self? {
+        autoPopup && silenceOnExternal && !isVisible ? .notification : nil
+    }
+
     var delay: CFTimeInterval {
         switch self {
         case .initial, .notification: return 0

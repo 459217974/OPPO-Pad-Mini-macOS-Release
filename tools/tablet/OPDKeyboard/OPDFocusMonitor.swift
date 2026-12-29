@@ -1141,6 +1141,14 @@ final class OPDFocusMonitor {
         }
     }
 
+    func externalKeyboardDisconnected() {
+        guard let kbd = keyboard else { return }
+        let check = OPDTapFocusCheck.afterDisconnect(autoPopup: kbd.autoPopupEnabled,
+                                                    silenceOnExternal: kbd.silenceOnExternalKeyboard,
+                                                    isVisible: kbd.isVisible)
+        lookAtFocus(trigger: "ext_kbd_off", allowHide: true, tapCheck: check)
+    }
+
     private func scheduleTapFocusCheck(_ check: OPDTapFocusCheck, generation: UInt64, frontPID: pid_t?) {
         tapFollowupWork?.cancel()
         let tap = lastTapDownTime

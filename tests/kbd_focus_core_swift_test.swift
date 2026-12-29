@@ -366,6 +366,17 @@ struct KeyboardFocusCoreTest {
         check(replacement?.next(takesText: true, cannotComplete: false) == nil, "the notification retry reached the field")
         check(notice.next(takesText: false, cannotComplete: false) == nil, "no second read on an ordinary focus change")
         check(notice.next(takesText: true, cannotComplete: false) == nil, "a focused notification needs no retry")
+
+        let detach = OPDTapFocusCheck.afterDisconnect
+        let checkOnLoss = detach(true, true, false)
+        check(checkOnLoss?.delay == 0, "check focus at disconnect")
+        let recovery = checkOnLoss?.next(takesText: false, cannotComplete: true)
+        check(recovery == .retry && recovery?.delay == 0.080, "one delayed read after a busy disconnect")
+        check(recovery?.next(takesText: false, cannotComplete: true) == nil, "no retry loop on disconnect")
+        check(checkOnLoss?.next(takesText: true, cannotComplete: false) == nil, "the current field needs no retry")
+        check(checkOnLoss?.next(takesText: false, cannotComplete: false) == nil, "plain content needs no retry")
+        check(detach(false, true, false) == nil && detach(true, false, false) == nil && detach(true, true, true) == nil,
+              "retry only for a hidden keyboard that respects external keyboards and shows automatically")
     }
 
     /// The touch screen and the mouse judge a press by the same rule: a drag or a scroll never hides.
