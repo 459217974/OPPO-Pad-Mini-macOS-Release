@@ -25,6 +25,24 @@ struct OPDFocusedField: Sendable {
         range.location >= 0 && range.location < Int.max && range.length == 0
     }
 
+    /// A collapsed range and its visible line can share an edge instead of an origin.
+    /// Keep the insertion x, including the trailing edge of a right-aligned line.
+    static func alignedInsertion(_ point: CGRect, on row: CGRect) -> CGRect {
+        guard point.origin.x.isFinite, point.origin.y.isFinite, point.size.width == 0,
+              point.size.height.isFinite, point.size.height > 0,
+              row.width.isFinite, row.height.isFinite, row.size.width > 0, row.size.height > 0,
+              !row.isInfinite, !row.isNull,
+              point.minX >= row.minX, point.minX <= row.maxX,
+              abs(point.height - row.height) <= 0.5,
+              abs(point.maxY - row.minY) <= 0.5 else { return point }
+        return CGRect(x: point.minX, y: row.minY, width: 0, height: row.height)
+    }
+
+    static func coversInsertion(_ range: CFRange, at location: Int) -> Bool {
+        range.location >= 0 && range.length > 0 && range.length <= Int.max - range.location
+            && range.location <= location && location - range.location <= range.length
+    }
+
     /// A collapsed range can have no width, including at the right edge.
     func anchor(in window: CGRect) -> CGRect {
         guard var line = caret, line.origin.x.isFinite, line.origin.y.isFinite,
@@ -346,7 +364,29 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
         request.trackCaret()
         guard status == .success, let bounds, CFGetTypeID(bounds) == AXValueGetTypeID(),
               AXValueGetValue(bounds as! AXValue, .cgRect, &line) else { return nil }
+        if line.width == 0, let row = lineBounds(element, at: range.location) {
+            line = OPDFocusedField.alignedInsertion(line, on: row)
+        }
         return opdQuartzToAppKitRect(line, primaryScreenMaxY: primaryScreenMaxY)
+    }
+
+    private func lineBounds(_ element: AXUIElement, at index: Int) -> CGRect? {
+        func parameter(_ name: String, _ argument: CFTypeRef) -> CFTypeRef? {
+            guard isCurrent, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+            var result: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, argument, &result) == .success else { return nil }
+            return result
+        }
+        var span = CFRange()
+        var bounds = CGRect.zero
+        guard let number = parameter(kAXLineForIndexParameterizedAttribute, NSNumber(value: index)),
+              CFGetTypeID(number) == CFNumberGetTypeID(), let line = number as? Int, line >= 0,
+              let range = parameter(kAXRangeForLineParameterizedAttribute, number),
+              CFGetTypeID(range) == AXValueGetTypeID(), AXValueGetValue(range as! AXValue, .cfRange, &span),
+              OPDFocusedField.coversInsertion(span, at: index),
+              let box = parameter(kAXBoundsForRangeParameterizedAttribute, range),
+              CFGetTypeID(box) == AXValueGetTypeID(), AXValueGetValue(box as! AXValue, .cgRect, &bounds) else { return nil }
+        return bounds
     }
 
     func read(_ window: OPDWindowRef) -> OPDWindowReading {

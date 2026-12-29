@@ -112,6 +112,7 @@ private extension OPDWindowAvoidance {
 struct WindowAvoidanceTest {
     static func main() {
         testPlan()
+        testLineBounds()
         testCaret()
         testMoveAndRestore()
         testShrinkAndRestore()
@@ -123,6 +124,35 @@ struct WindowAvoidanceTest {
         testAnimatedApp()
         if failures > 0 { exit(1) }
         print("PASS: kbd_window_avoidance_swift_test")
+    }
+
+    static func testLineBounds() {
+        let covers = OPDFocusedField.coversInsertion
+        let span = CFRange(location: 4, length: 3)
+        check(covers(span, 4) && covers(span, 7), "leading and trailing insertion")
+        check(!covers(span, 3) && !covers(span, 8), "different line")
+        for bad in [CFRange(location: -1, length: 9), CFRange(location: 5, length: 0),
+                    CFRange(location: 5, length: -2), CFRange(location: 2, length: .max)] {
+            check(!covers(bad, 5), "invalid line range")
+        }
+        let top = CGRect(x: 287, y: 186, width: 646, height: 22)
+        let raw = CGRect(x: 416.25, y: 164, width: 0, height: 22)
+        let align = OPDFocusedField.alignedInsertion
+        check(align(raw, top) == raw.offsetBy(dx: 0, dy: 22), "native collapsed range")
+        let aligned = raw.offsetBy(dx: 0, dy: 22)
+        check(align(aligned, top) == aligned, "aligned insertion")
+        for invalid in [top.offsetBy(dx: 190, dy: 0), top.offsetBy(dx: 0, dy: 22),
+                        CGRect(x: 287, y: 186, width: 300, height: 44),
+                        CGRect(x: 700, y: 186, width: -550, height: 22), .null, .infinite] {
+            check(align(raw, invalid) == raw, "unrelated line")
+        }
+        let wide = CGRect(x: 416, y: 164, width: 2, height: 22)
+        check(align(wide, top) == wide, "a visible insertion rectangle")
+        for h: CGFloat in [12, 18.5, 22, 27, 36] {
+            let row = CGRect(x: -400, y: 120, width: 244.5, height: h)
+            let end = CGRect(x: row.maxX, y: row.minY - h, width: 0, height: h)
+            check(align(end, row) == end.offsetBy(dx: 0, dy: h), "trailing edge on another screen")
+        }
     }
 
     static func testCaret() {
