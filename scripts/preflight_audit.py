@@ -89,6 +89,7 @@ ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
+CAMERA_FORMAT_LIST_HOST_TEST_CPP = ROOT / "tests/camera_format_list_host_test.cpp"
 CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 CAMERA_CSID_HOST_TEST_CPP = ROOT / "tests/camera_csid_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
@@ -884,6 +885,7 @@ def gate_c_host_unit_test(
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
+        ("camera_format_list_host_test", CAMERA_FORMAT_LIST_HOST_TEST_CPP),
         ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("camera_csid_host_test", CAMERA_CSID_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
@@ -1473,6 +1475,12 @@ def gate_c_host_unit_test(
 
     if run_macos:
         jobs.append(_run_surface)
+        jobs.append(lambda: _run_cpp(
+            "camera_stream_host_test", ROOT / "tests/camera_stream_host_test.mm",
+            ("-fobjc-arc", "-UNDEBUG", "-Wno-unused-parameter", "-Wno-nullability-completeness",
+             "-framework", "Foundation", "-framework", "CoreMedia", "-framework", "CoreMediaIO",
+             "-framework", "CoreVideo", "-framework", "IOKit"),
+        ))
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 

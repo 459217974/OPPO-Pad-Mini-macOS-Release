@@ -14,6 +14,7 @@
 
 #include "OPDCameraClient.h"
 #include "OPDRaw10Isp.h"
+#include "OPDCameraFormatList.h"
 
 #include <atomic>
 #include <cstdio>
@@ -105,8 +106,6 @@ private:
 @end
 
 @implementation OPDCameraStreamSource {
-    std::vector<std::pair<uint32_t, uint32_t>> _fmtDims;
-    std::vector<CMVideoFormatDescriptionRef>   _fmtDescs;
     NSUInteger                  _activeFormatIdx;
     CVPixelBufferPoolRef        _pool;
     std::mutex                  _poolMu;
@@ -118,24 +117,40 @@ private:
     IspState                    _isp;
 }
 
-- (void)rebuildPoolLockedForWidth:(uint32_t)w height:(uint32_t)h {
-    if (_pool) {
-        CVPixelBufferPoolRelease(_pool);
-        _pool = nullptr;
+// The advertised description is the source of truth for the pool dimensions. Keep serving
+// the current format until Core Video can supply a replacement. The caller holds _poolMu.
+- (BOOL)selectFormatLocked:(NSUInteger)idx error:(NSError * _Nullable *)outError {
+    if (idx >= _streamFormats.count) {
+        if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:-50 userInfo:nil];
+        return NO;
     }
-    _outW = w;
-    _outH = h;
+    if (_pool && _activeFormatIdx == idx) return YES;
+
+    const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(_streamFormats[idx].formatDescription);
     NSDictionary *poolAttrs = @{
         (id)kCVPixelBufferPoolMinimumBufferCountKey : @6,
     };
     NSDictionary *pbAttrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey     : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-        (id)kCVPixelBufferWidthKey               : @(w),
-        (id)kCVPixelBufferHeightKey              : @(h),
+        (id)kCVPixelBufferWidthKey               : @(size.width),
+        (id)kCVPixelBufferHeightKey              : @(size.height),
         (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
     };
-    CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
-                            (__bridge CFDictionaryRef)pbAttrs, &_pool);
+    CVPixelBufferPoolRef next = nullptr;
+    CVReturn status = CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
+                                              (__bridge CFDictionaryRef)pbAttrs, &next);
+    if (status != kCVReturnSuccess || !next) {
+        if (next) CVPixelBufferPoolRelease(next);
+        if (status == kCVReturnSuccess) status = kCVReturnAllocationFailed;
+        if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
+        return NO;
+    }
+    if (_pool) CVPixelBufferPoolRelease(_pool);
+    _pool = next;
+    _outW = static_cast<uint32_t>(size.width);
+    _outH = static_cast<uint32_t>(size.height);
+    _activeFormatIdx = idx;
+    return YES;
 }
 
 - (instancetype)initWithCamId:(CamId)camId
@@ -153,18 +168,12 @@ private:
     _startCount      = 0;
     initIspState(&_isp);
 
-    // Expose standard 1280x720 (matches QuickTime High MG1280x720Video & WebRTC 720p directly with
-    // ZERO VTPixelTransferSession Metal blit!), 640x480 (MG640x480Video), and native 1:1 sensor quad.
-    _fmtDims.push_back({ 1280u, 720u });
-    _fmtDims.push_back({  640u, 480u });
-    if ((w != 1280u || h != 720u) && (w != 640u || h != 480u)) {
-        _fmtDims.push_back({ w, h });
-    }
-
+    uint32_t dims[3][2] = {};
+    const uint32_t count = opdcamera::opdCameraFormatOrder(w, h, camId == kCamRear, dims);
     NSMutableArray<CMIOExtensionStreamFormat *> *fmts = [NSMutableArray array];
     CMTime frameDur = CMTimeMake(1, 30);
-    for (const auto &dim : _fmtDims) {
-        const bool isHd = formatIsBt709(dim.second);
+    for (uint32_t i = 0; i < count; ++i) {
+        const bool isHd = formatIsBt709(dims[i][1]);
         NSDictionary *fdExt = @{
             (id)kCVImageBufferColorPrimariesKey   : (id)kCVImageBufferColorPrimaries_ITU_R_709_2,
             (id)kCVImageBufferTransferFunctionKey : (id)kCVImageBufferTransferFunction_ITU_R_709_2,
@@ -172,26 +181,28 @@ private:
                                                               : kCVImageBufferYCbCrMatrix_ITU_R_601_4),
         };
         CMVideoFormatDescriptionRef fd = nullptr;
-        CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
-                                       kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                                       static_cast<int32_t>(dim.first),
-                                       static_cast<int32_t>(dim.second),
-                                       (__bridge CFDictionaryRef)fdExt,
-                                       &fd);
-        if (fd) {
-            _fmtDescs.push_back(fd);
+        const OSStatus status = CMVideoFormatDescriptionCreate(
+            kCFAllocatorDefault, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            static_cast<int32_t>(dims[i][0]), static_cast<int32_t>(dims[i][1]),
+            (__bridge CFDictionaryRef)fdExt, &fd);
+        if (!fd) continue;
+        if (status == noErr) {
             CMIOExtensionStreamFormat *fmt =
                 [[CMIOExtensionStreamFormat alloc] initWithFormatDescription:fd
                                                             maxFrameDuration:frameDur
                                                             minFrameDuration:frameDur
                                                          validFrameDurations:nil];
-            [fmts addObject:fmt];
+            if (fmt) [fmts addObject:fmt];
         }
+        CFRelease(fd);
     }
     _streamFormats = [fmts copy];
     {
         std::lock_guard<std::mutex> plk(_poolMu);
-        [self rebuildPoolLockedForWidth:_fmtDims[0].first height:_fmtDims[0].second];
+        for (NSUInteger i = 0; i < _streamFormats.count && !_pool; ++i) {
+            [self selectFormatLocked:i error:nil];
+        }
+        if (!_pool) return nil;
     }
 
     _stream = [[CMIOExtensionStream alloc] initWithLocalizedName:name
@@ -208,10 +219,6 @@ private:
         std::lock_guard<std::mutex> plk(_poolMu);
         if (_pool) { CVPixelBufferPoolRelease(_pool); _pool = nullptr; }
     }
-    for (CMVideoFormatDescriptionRef fd : _fmtDescs) {
-        if (fd) CFRelease(fd);
-    }
-    _fmtDescs.clear();
 }
 
 - (NSArray<CMIOExtensionStreamFormat *> *)formats {
@@ -244,12 +251,10 @@ private:
     if (streamProperties.activeFormatIndex != nil) {
         const NSUInteger idx = streamProperties.activeFormatIndex.unsignedIntegerValue;
         std::lock_guard<std::mutex> plk(_poolMu);
-        if (idx < _fmtDims.size() && idx != _activeFormatIdx) {
-            _activeFormatIdx = idx;
-            [self rebuildPoolLockedForWidth:_fmtDims[idx].first height:_fmtDims[idx].second];
-            os_log(gLog, "cam=%u switched format[%lu] -> %ux%u",
-                   static_cast<unsigned>(_camId), static_cast<unsigned long>(idx), _outW, _outH);
-        }
+        if (idx == _activeFormatIdx) return YES;
+        if (![self selectFormatLocked:idx error:outError]) return NO;
+        os_log(gLog, "cam=%u switched format[%lu] -> %ux%u",
+               static_cast<unsigned>(_camId), static_cast<unsigned long>(idx), _outW, _outH);
     }
     return YES;
 }
@@ -388,8 +393,11 @@ private:
         }
         return NO;
     }
-    os_log(gLog, "startStream OK cam=%u %ux%u stride=%u -> NV12 %ux%u",
-           static_cast<unsigned>(_camId), _hwInfo.width, _hwInfo.height, _hwInfo.stride, _outW, _outH);
+    {
+        std::lock_guard<std::mutex> plk(_poolMu);
+        os_log(gLog, "startStream OK cam=%u %ux%u stride=%u -> NV12 %ux%u",
+               static_cast<unsigned>(_camId), _hwInfo.width, _hwInfo.height, _hwInfo.stride, _outW, _outH);
+    }
     _running.store(true, std::memory_order_relaxed);
     _worker = std::thread([self]() {
         @autoreleasepool {
@@ -454,9 +462,14 @@ private:
                                                         streamID:streamID
                                                            width:w
                                                           height:h];
+    if (!_streamSource.stream) {
+        os_log_error(gLog, "No usable stream for %{public}@", name);
+        return nil;
+    }
     NSError *err = nil;
     if (![_device addStream:_streamSource.stream error:&err]) {
         os_log_error(gLog, "addStream failed for %{public}@: %{public}@", name, err);
+        return nil;
     }
     return self;
 }
@@ -530,10 +543,10 @@ private:
          canBeDefault:NO];
 
     NSError *err = nil;
-    if (![_provider addDevice:_frontDev.device error:&err]) {
+    if (_frontDev && ![_provider addDevice:_frontDev.device error:&err]) {
         os_log_error(gLog, "addDevice(front) failed: %{public}@", err);
     }
-    if (![_provider addDevice:_rearDev.device error:&err]) {
+    if (_rearDev && ![_provider addDevice:_rearDev.device error:&err]) {
         os_log_error(gLog, "addDevice(rear) failed: %{public}@", err);
     }
     uint64_t caps[4] = {};
