@@ -2108,6 +2108,12 @@ public final class OPDUpdaterEngine {
     }
 
     public static func commitPending() throws -> (action: String, status: OPDUpdaterStatus) {
+        let action = try applyPending()
+        return (action, status())
+    }
+
+    /// Startup needs only the action. A status request also mounts the ESP and hashes its payloads.
+    fileprivate static func applyPending() throws -> String {
         let buildInfo = OPDSystemProbe.readBuildInfo()
         let bootGuard = OPDSystemProbe.readBootGuardInfo()
         var state = OPDSystemProbe.loadState()
@@ -2120,9 +2126,9 @@ public final class OPDUpdaterEngine {
         )
         switch decision {
         case .noPending:
-            return ("no_pending", status())
+            return "no_pending"
         case .deferUntilTargetBoot:
-            return ("deferred", status())
+            return "deferred"
         case .recordRollbackAndKeepOld(let reason):
             if let p = state.pendingCommit {
                 state.lastRollback = OPDRollbackRecord(
@@ -2135,15 +2141,15 @@ public final class OPDUpdaterEngine {
                 )
                 try forgetPending(&state)
             }
-            return ("rolled_back_kept_old", status())
+            return "rolled_back_kept_old"
         case .commitNow:
-            guard let p = state.pendingCommit else { return ("no_pending", status()) }
+            guard let p = state.pendingCommit else { return "no_pending" }
             let hashes = try installCompanions(from: URL(fileURLWithPath: p.pendingDir), companions: p.companions)
             for (k, v) in hashes { state.installedCompanionSha256[k] = v }
             state.lastCommittedRelease = p.release
             state.lastCommittedGitSha = p.gitSha
             try forgetPending(&state)
-            return ("committed", status())
+            return "committed"
         }
     }
 
@@ -2332,7 +2338,7 @@ public final class OPDUpdaterDaemon {
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "commit-pending":
-                _ = try OPDUpdaterEngine.commitPending()
+                _ = try OPDUpdaterEngine.applyPending()
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "init-builder":
@@ -2360,7 +2366,7 @@ public final class OPDUpdaterDaemon {
     public static func runForever(socketPath: String = OPDUpdaterConstants.socketPath) throws -> Never {
         // Boot-time deferred atomic companion switch (or automatic rollback detection)
         do {
-            let (action, _) = try OPDUpdaterEngine.commitPending()
+            let action = try OPDUpdaterEngine.applyPending()
             fputs("[opd-updaterd] startup commit-pending -> \(action)\n", stderr)
         } catch {
             fputs("[opd-updaterd] startup commit-pending failed: \(error.localizedDescription)\n", stderr)

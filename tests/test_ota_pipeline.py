@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import tomllib
 from pathlib import Path
@@ -250,6 +252,59 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         except ValueError:
             payload = {"raw_stdout": r.stdout, "raw_stderr": r.stderr}
         return r.returncode, payload
+
+    def test_startup_does_not_read_esp_payloads(self) -> None:
+        root = self.td / "startup"
+        esp = root / "esp"
+        payload = esp / "EFI/UniXNU/Payloads/kernel-next.macho"
+        payload.parent.mkdir(parents=True)
+        os.mkfifo(payload)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "OPD_OTA_SUPPORT_DIR": str(root / "state"),
+            "OPD_OTA_MOCK_ESP_DIR": str(esp),
+            "OPD_OTA_MOCK_BUILD_INFO": "boot=esp esp_found=1",
+            "OPD_OTA_MOCK_BOOT_GUARD": "slot=next confirmed=1",
+            "OPD_OTA_MOCK_EFI_VERSION": "fixture",
+            "OPD_OTA_MOCK_BOOT_SESSION": "fixture",
+        }
+
+        def observe(*args: str) -> tuple[subprocess.CompletedProcess, bool]:
+            # A read opens the FIFO. Closing its writer lets the real file hasher reach EOF.
+            accessed, stop = threading.Event(), threading.Event()
+
+            def writer() -> None:
+                while not stop.is_set():
+                    try:
+                        fd = os.open(payload, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError as exc:
+                        if exc.errno != errno.ENXIO:
+                            raise
+                    else:
+                        accessed.set()
+                        os.close(fd)
+                    stop.wait(0.005)
+
+            thread = threading.Thread(target=writer)
+            thread.start()
+            try:
+                proc = subprocess.run([self.bin_path, *args], cwd=root, env=env, text=True, capture_output=True)
+            finally:
+                stop.set()
+                thread.join()
+            return proc, accessed.is_set()
+
+        # The missing parent makes bind fail after startup and before the accept loop.
+        daemon, read = observe("daemon", "--socket", "absent/test.sock")
+        self.assertNotEqual(daemon.returncode, 0)
+        self.assertIn("startup commit-pending -> no_pending", daemon.stderr)
+        self.assertIn("bind", daemon.stderr)
+        self.assertFalse(read, "startup must not hash the ESP before opening its socket")
+        for cmd in ("status", "commit-pending"):
+            result, read = observe(cmd, "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(read, cmd)
+            self.assertTrue(json.loads(result.stdout)["ok"])
 
     def test_full_dual_slot_fat32_lifecycle_and_gates(self) -> None:
         work = self.td / "lifecycle"
