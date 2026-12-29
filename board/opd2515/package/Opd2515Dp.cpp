@@ -1488,8 +1488,16 @@ void applyPendingModeSwitchLocked() {
             return;
         }
     }
-    if (s2ConfigureStreamLocked(req, true)) {
-        publishLinkLocked(true, "mode-switched");
+    const int useIdx = pickDpSwitchMode(gDp.edid, req, gDp.chosenEdidIdx,
+                                        kDpPllRates[gDp.trainedRateIdx].bwCode, gDp.trainedLanes,
+                                        opd2515_dpout_max_width(), gDp.tmdsMaxKhz);
+    if (useIdx < 0) {
+        setStage("s2-fallback-nomode");
+        s2TeardownLocked("fallback-nomode");
+        return;
+    }
+    if (s2ConfigureStreamLocked(useIdx, true)) {
+        publishLinkLocked(true, useIdx == req ? "mode-switched" : "mode-fallback");
     }
 }
 

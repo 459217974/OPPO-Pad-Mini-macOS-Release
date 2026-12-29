@@ -222,6 +222,18 @@ static void testRealCapturedDellD2421hEdid() {
     assert(dpModeFitsAll(hi.modes[2], hi, kRateHbr3, 2u, 2560u, 0u));  // 1440p120 fits 2L HBR3 (497.75 <= 536.76 MHz)
     assert(!dpModeFitsAll(hi.modes[3], hi, kRateHbr3, 2u, 2560u, 0u)); // 4K60 rejected by 2560px single-LM & 2L BW
     assert(dpModeFitsAll(hi.modes[3], hi, kRateHbr2, 4u, 3840u, 0u));  // 4K60 fits 4L HBR2 when maxW=3840
+
+    // A published 1080p120 request can train below the required rate or lane count.
+    assert(pickDpSwitchMode(hi, 1, 0, kRateHbr2, 2u, 2560u, 0u) == 1);
+    assert(pickDpSwitchMode(hi, 1, 0, kRateHbr,  2u, 2560u, 0u) == 0);
+    assert(pickDpSwitchMode(hi, 1, 0, kRateHbr2, 1u, 2560u, 0u) == 0);
+    // Retain a working mode before choosing the highest-scoring alternative.
+    assert(pickDpSwitchMode(hi, 2, 1, kRateHbr2, 2u, 2560u, 0u) == 1);
+    assert(pickDpSwitchMode(hi, 2, 1, kRateHbr3, 1u, 2560u, 0u) == 0);
+    assert(pickDpSwitchMode(hi, 2, 1, kRateRbr,  1u, 2560u, 0u) == -1);
+    assert(pickDpSwitchMode(hi, 1, 0, kRateHbr3, 2u, 2560u, 165000u) == 0);
+    assert(pickDpSwitchMode(hi, 3, 1, kRateHbr2, 4u, 2560u, 0u) == 1);
+    assert(pickDpSwitchMode(hi, 4, 0, kRateHbr2, 2u, 2560u, 0u) == -1);
 }
 
 static void testPixel0MndAndTu() {

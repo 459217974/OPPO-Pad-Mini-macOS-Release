@@ -1185,6 +1185,16 @@ static inline int pickBestDpMode(const EdidSummary &edid, uint8_t bwCode, uint8_
     return best;
 }
 
+// Published modes use the sink's maximum link. A mode switch must use the link that actually trained.
+static inline int pickDpSwitchMode(const EdidSummary &edid, int requested, int current,
+                                   uint8_t bwCode, uint8_t lanes, uint32_t maxWidthPx, uint32_t maxTmdsKhz) {
+    if (requested < 0 || static_cast<uint32_t>(requested) >= edid.modeCount) return -1;
+    if (dpModeFitsAll(edid.modes[requested], edid, bwCode, lanes, maxWidthPx, maxTmdsKhz)) return requested;
+    if (current >= 0 && static_cast<uint32_t>(current) < edid.modeCount &&
+        dpModeFitsAll(edid.modes[current], edid, bwCode, lanes, maxWidthPx, maxTmdsKhz)) return current;
+    return pickBestDpMode(edid, bwCode, lanes, maxWidthPx, maxTmdsKhz);
+}
+
 static inline int pickMinRateIdxForMode(uint32_t pclkKhz, int maxRateIdx, uint8_t lanes) {
     if (maxRateIdx < 0) return -1;
     if (maxRateIdx > 3) maxRateIdx = 3;
