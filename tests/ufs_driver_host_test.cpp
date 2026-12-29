@@ -769,9 +769,12 @@ void espFailureByDefault() {
 // on between two resets, since a command that is lost OPD_UFS_RESEND_MAX + 1 times fails.
 void manyResets(uint32_t pipe, uint32_t qd) {
     start({{"ufs-reset", 1}, {"ufs-read-pipe", pipe}, {"ufs-write-pipe", pipe}, {"ufs-qd", qd}});
-    g.shuffle = true;
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        g.shuffle = true;
+    }
     std::atomic<bool> stop{false};
-    std::atomic<unsigned> done[6] = {};
+    unsigned done[6] = {};
     std::vector<std::thread> t;
     for (uint32_t n = 0; n < 6; ++n) {
         t.emplace_back([&, n] {
@@ -796,20 +799,47 @@ void manyResets(uint32_t pipe, uint32_t qd) {
                         assert(memcmp(g.flash[w[k].lba + b].data(), static_cast<uint8_t *>(w[k].buf) + b * 4096u, 4096) == 0);
                     }
                 }
+                std::lock_guard<std::mutex> l(g.m);
                 ++done[n];
+                g.cv.notify_all();
             }
         });
     }
     for (int i = 0; i < 25; ++i) {
+        std::unique_lock<std::mutex> l(g.m);
         unsigned seen[6];
         for (int n = 0; n < 6; ++n) seen[n] = done[n];
-        for (int n = 0; n < 6; ++n) while (done[n] == seen[n]) usleep(100);
-        usleep(useconds_t(i % 5) * 100);
+        const bool progress = g.cv.wait_for(l, std::chrono::seconds(5), [&] {
+            for (int n = 0; n < 6; ++n) if (done[n] == seen[n]) return false;
+            return true;
+        });
+        if (!progress) fprintf(stderr, "manyResets(%u,%u) spin=%u round=%d timed out waiting for worker progress\n", pipe, qd, gSpinUs, i + 1);
+        assert(progress);
+        // Vary the command boundary independently of host scheduling.
+        // Keep one data command in flight. Reset NOPs and all other commands may complete normally.
+        assert(g.hung.empty());
+        g.act = [skip = unsigned(i % 5)](const Cmd &c) mutable {
+            if ((c.op != 0x88 && c.op != 0x8a) || !g.hung.empty()) return Act::Run;
+            if (skip) {
+                --skip;
+                return Act::Run;
+            }
+            g.cv.notify_all(); // deviceThread appends to g.hung before releasing g.m
+            return Act::Hang;
+        };
+        const bool pending = g.cv.wait_for(l, std::chrono::seconds(5), [] { return !g.hung.empty(); });
+        g.act = nullptr;
+        l.unlock();
+        if (!pending) fprintf(stderr, "manyResets(%u,%u) spin=%u round=%d timed out waiting for a data command\n", pipe, qd, gSpinUs, i + 1);
+        assert(pending);
         assert(sm8845_ufs_inject_reset(false) == 0);
     }
     stop = true;
     for (std::thread &x : t) x.join();
-    assert(stats().resets == 25 && stats().cache_lost == 0 && stats().dead == 0 && stats().failures == 0 && stats().retries >= 25);
+    const auto io = stats();
+    fprintf(stderr, "manyResets(%u,%u) spin=%u resets=%u cache_lost=%u dead=%u failures=%u retries=%u\n",
+            pipe, qd, gSpinUs, io.resets, io.cache_lost, io.dead, io.failures, io.retries);
+    assert(io.resets == 25 && io.cache_lost == 0 && io.dead == 0 && io.failures == 0 && io.retries >= 25);
     expectIdle();
 }
 
