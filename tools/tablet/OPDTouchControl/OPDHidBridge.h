@@ -17,32 +17,10 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 @property (nonatomic, readonly) BOOL hidConnected;
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
 
-// Trackpad parameters synced 1:1 with macOS System Settings -> Trackpad
-@property (nonatomic, readonly) double trackingScale; // 0.0 .. 3.0 (com.apple.trackpad.scaling)
-@property (nonatomic, readonly) double gainMultiplier; // e.g. 0.94x
-@property (nonatomic, readonly) double scrollScale;   // 0.0 .. 1.0 (com.apple.trackpad.scrolling)
-@property (nonatomic, readonly) int32_t scrollStepPx;
-
-@property (nonatomic, readonly) BOOL naturalScroll;
-@property (nonatomic, readonly) BOOL twoFingerRightClick;
+// Touchscreen-specific choices
 @property (nonatomic, readonly) BOOL tapDrag;
-@property (nonatomic, readonly) BOOL inertiaScroll;
-@property (nonatomic, readonly) BOOL threeFingerVert;
-@property (nonatomic, readonly) BOOL threeFingerHoriz;
 @property (nonatomic, readonly) BOOL fourFingerToggle;
 @property (nonatomic, readonly) BOOL edgeFilter;
-// Items 1–11 full macOS Trackpad & Accessibility parity:
-@property (nonatomic, readonly) BOOL threeFingerDrag;
-@property (nonatomic, readonly) BOOL threeFingerLookup;
-@property (nonatomic, readonly) BOOL twoFingerPinch;
-@property (nonatomic, readonly) BOOL dragLock;
-@property (nonatomic, readonly) uint8_t cornerSecondaryClick; // 0=off, 1=bottom-left, 2=bottom-right
-@property (nonatomic, readonly) BOOL swipeNav;
-@property (nonatomic, readonly) BOOL fourFingerVert;
-@property (nonatomic, readonly) BOOL fourFingerHoriz;
-@property (nonatomic, readonly) BOOL rightEdgeNotif;
-@property (nonatomic, readonly) BOOL showDesktopPinch;
-@property (nonatomic, readonly) BOOL smartZoom;
 @property (nonatomic, readonly) BOOL fourFingerSingleTapToggle;
 
 // Phase R2/R3: 4-way Auto-Rotation, Rotation Lock & Dynamic Volume Keys
@@ -75,29 +53,11 @@ FOUNDATION_EXPORT NSData *_Nullable OPDUnlockServiceRequest(NSData *request, NST
 - (void)setTouchMode:(uint32_t)newMode;
 - (void)toggleTouchTrackpadMode;
 
-- (void)setTrackingScaleValue:(double)scaling;
-- (void)setScrollScaleValue:(double)scrolling;
-- (void)setNaturalScrollValue:(BOOL)v;
-- (void)setTwoFingerRightClickValue:(BOOL)v;
 - (void)setTapDragValue:(BOOL)v;
-- (void)setInertiaScrollValue:(BOOL)v;
-- (void)setThreeFingerVertValue:(BOOL)v;
-- (void)setThreeFingerHorizValue:(BOOL)v;
 - (void)setFourFingerToggleValue:(BOOL)v;
 - (void)setEdgeFilterValue:(BOOL)v;
-- (void)setThreeFingerDragValue:(BOOL)v;
-- (void)setThreeFingerLookupValue:(BOOL)v;
-- (void)setTwoFingerPinchValue:(BOOL)v;
-- (void)setDragLockValue:(BOOL)v;
-- (void)setCornerSecondaryClickValue:(uint8_t)v;
-- (void)setSwipeNavValue:(BOOL)v;
-- (void)setFourFingerVertValue:(BOOL)v;
-- (void)setFourFingerHorizValue:(BOOL)v;
-- (void)setRightEdgeNotifValue:(BOOL)v;
-- (void)setShowDesktopPinchValue:(BOOL)v;
-- (void)setSmartZoomValue:(BOOL)v;
 - (void)setFourFingerSingleTapToggleValue:(BOOL)v;
-// Speeds, gestures and palm rejection only. The touch mode, rotation and the volume keys keep their values.
+// System gestures, speed, input mode and display settings stay unchanged.
 - (void)resetTouchDefaults;
 
 // Phase R2/R3: 4-way Auto-Rotation controls (SLSSetDisplayRotation + Report ID 6 sync)

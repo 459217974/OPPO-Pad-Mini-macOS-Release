@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPDHidBridge — Zero-TCC IOKit HID Feature Report (0x27c6:0x9969, Vendor 0xFF00)
-// + IORegistry Interest Notification + macOS Trackpad Settings bidirectional sync.
+// IORegistry interest notifications and live macOS trackpad preferences.
 // Shares Opd2515TouchGesture.h directly with the kernel driver (Opd2515TouchHid.cpp).
 
 #import "OPDHidBridge.h"
@@ -312,9 +312,6 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _hidConnected;
     BOOL     _hasExternalHardwareKeyboard;
     NSString *_controlStateJson; // state file contents, nil when a control has written to it
-    BOOL     _suppressPrefLoop;
-    uint32_t _speedSaveGen;     // newest speed change waiting to be saved
-    BOOL     _speedSavePending; // preferences on disk are older than _cfg
     opd2515_touch::GestureConfig _cfg;
 }
 
@@ -438,7 +435,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)stop {
-    if (_speedSavePending) [self saveCfgToMacOSTrackpadPreferences];
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -454,7 +450,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)refreshNow {
-    if (_speedSavePending) [self saveCfgToMacOSTrackpadPreferences];
     [self loadMacOSTrackpadPreferencesIntoCfg];
     [self pullFromKernelNotify:NO];
     [self notifyStateChanged];
@@ -467,29 +462,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (uint32_t)modeSeq             { return _modeSeq; }
 - (BOOL)hidConnected            { return _hidConnected; }
 - (BOOL)hasExternalHardwareKeyboard { return _hasExternalHardwareKeyboard; }
-- (double)trackingScale         { return opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg)); }
-- (double)gainMultiplier        { return (double)opd2515_touch::encodeGainQ4(_cfg) / 16.0; }
-- (double)scrollScale           { return opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx); }
-- (int32_t)scrollStepPx         { return _cfg.scrollStepPx; }
-- (BOOL)naturalScroll           { return _cfg.naturalScroll; }
-- (BOOL)twoFingerRightClick     { return _cfg.enableTwoFingerRightClick; }
 - (BOOL)tapDrag                 { return _cfg.enableTapDrag; }
-- (BOOL)inertiaScroll           { return _cfg.enableInertiaScroll; }
-- (BOOL)threeFingerVert         { return _cfg.enableThreeFingerVert; }
-- (BOOL)threeFingerHoriz        { return _cfg.enableThreeFingerHoriz; }
 - (BOOL)fourFingerToggle          { return _cfg.enableFourFingerToggle; }
 - (BOOL)edgeFilter                { return _cfg.enableEdgeFilter; }
-- (BOOL)threeFingerDrag           { return _cfg.enableThreeFingerDrag; }
-- (BOOL)threeFingerLookup         { return _cfg.enableThreeFingerLookup; }
-- (BOOL)twoFingerPinch            { return _cfg.enableTwoFingerPinch; }
-- (BOOL)dragLock                  { return _cfg.enableDragLock; }
-- (uint8_t)cornerSecondaryClick   { return _cfg.cornerSecondaryClick; }
-- (BOOL)swipeNav                  { return _cfg.enableSwipeNav; }
-- (BOOL)fourFingerVert            { return _cfg.enableFourFingerVert; }
-- (BOOL)fourFingerHoriz           { return _cfg.enableFourFingerHoriz; }
-- (BOOL)rightEdgeNotif            { return _cfg.enableRightEdgeNotif; }
-- (BOOL)showDesktopPinch          { return _cfg.enableShowDesktopPinch; }
-- (BOOL)smartZoom                 { return _cfg.enableSmartZoom; }
 - (BOOL)fourFingerSingleTapToggle { return _cfg.fourFingerSingleTapToggle; }
 - (int32_t)displayRotationDeg     { return _displayRotDeg; }
 - (BOOL)hasExternalDisplay        { return _hasExternalDisplay; }
@@ -512,7 +487,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 // -----------------------------------------------------------------------------
-// Mutators (UI -> Kernel HID + macOS Trackpad Settings defaults)
+// Touchscreen and display controls
 // -----------------------------------------------------------------------------
 - (void)setTouchMode:(uint32_t)newMode {
     if (newMode < 1u || newMode > 4u) return;
@@ -529,53 +504,13 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)commitConfigChange {
     _cfg.enableThreeFinger = (_cfg.enableThreeFingerVert || _cfg.enableThreeFingerHoriz);
     [self pushConfigToKernelWithMode:0];
-    [self saveCfgToMacOSTrackpadPreferences];
+    [self savePanelPreferences];
     [self notifyStateChanged];
 }
 
-- (void)setTrackingScaleValue:(double)scaling {
-    _cfg.gainNum = opd2515_touch::macosTrackingScaleToGainQ4(scaling);
-    _cfg.gainDen = 16;
-    [self commitSpeedChange];
-}
-
-- (void)setScrollScaleValue:(double)scrolling {
-    _cfg.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrolling);
-    [self commitSpeedChange];
-}
-
-// A slider sends many values a second: the driver gets each one, the preferences only the last.
-- (void)commitSpeedChange {
-    [self pushConfigToKernelWithMode:0];
-    [self notifyStateChanged];
-    _speedSavePending = YES;
-    const uint32_t gen = ++_speedSaveGen;
-    __weak __typeof__(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        OPDTouchBridge *s = weakSelf;
-        if (s && s->_speedSavePending && s->_speedSaveGen == gen) [s saveCfgToMacOSTrackpadPreferences];
-    });
-}
-
-- (void)setNaturalScrollValue:(BOOL)v        { _cfg.naturalScroll = v; [self commitConfigChange]; }
-- (void)setTwoFingerRightClickValue:(BOOL)v  { _cfg.enableTwoFingerRightClick = v; [self commitConfigChange]; }
 - (void)setTapDragValue:(BOOL)v              { _cfg.enableTapDrag = v; [self commitConfigChange]; }
-- (void)setInertiaScrollValue:(BOOL)v        { _cfg.enableInertiaScroll = v; [self commitConfigChange]; }
-- (void)setThreeFingerVertValue:(BOOL)v      { _cfg.enableThreeFingerVert = v; [self commitConfigChange]; }
-- (void)setThreeFingerHorizValue:(BOOL)v     { _cfg.enableThreeFingerHoriz = v; [self commitConfigChange]; }
 - (void)setFourFingerToggleValue:(BOOL)v          { _cfg.enableFourFingerToggle = v; [self commitConfigChange]; }
 - (void)setEdgeFilterValue:(BOOL)v                { _cfg.enableEdgeFilter = v; [self commitConfigChange]; }
-- (void)setThreeFingerDragValue:(BOOL)v           { _cfg.enableThreeFingerDrag = v; [self commitConfigChange]; }
-- (void)setThreeFingerLookupValue:(BOOL)v         { _cfg.enableThreeFingerLookup = v; [self commitConfigChange]; }
-- (void)setTwoFingerPinchValue:(BOOL)v            { _cfg.enableTwoFingerPinch = v; [self commitConfigChange]; }
-- (void)setDragLockValue:(BOOL)v                  { _cfg.enableDragLock = v; [self commitConfigChange]; }
-- (void)setCornerSecondaryClickValue:(uint8_t)v   { _cfg.cornerSecondaryClick = (v <= 2u ? v : 0u); [self commitConfigChange]; }
-- (void)setSwipeNavValue:(BOOL)v                  { _cfg.enableSwipeNav = v; [self commitConfigChange]; }
-- (void)setFourFingerVertValue:(BOOL)v            { _cfg.enableFourFingerVert = v; [self commitConfigChange]; }
-- (void)setFourFingerHorizValue:(BOOL)v           { _cfg.enableFourFingerHoriz = v; [self commitConfigChange]; }
-- (void)setRightEdgeNotifValue:(BOOL)v            { _cfg.enableRightEdgeNotif = v; [self commitConfigChange]; }
-- (void)setShowDesktopPinchValue:(BOOL)v          { _cfg.enableShowDesktopPinch = v; [self commitConfigChange]; }
-- (void)setSmartZoomValue:(BOOL)v                 { _cfg.enableSmartZoom = v; [self commitConfigChange]; }
 - (void)setFourFingerSingleTapToggleValue:(BOOL)v { _cfg.fourFingerSingleTapToggle = v; [self commitConfigChange]; }
 
 - (void)resetTouchDefaults {
@@ -680,7 +615,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)setAutoRotateLandscapeOnlyValue:(BOOL)v {
     if (_autoRotateLandscapeOnly == v) return;
     _autoRotateLandscapeOnly = v;
-    [self saveCfgToMacOSTrackpadPreferences];
+    [self savePanelPreferences];
     [self notifyStateChanged];
     [self syncDisplayStateToUnlockDaemon];
     [self applyAutoRotation];
@@ -709,7 +644,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)setRotationAnimationValue:(BOOL)v {
     _rotationAnimation = v;
-    [self saveCfgToMacOSTrackpadPreferences];
+    [self savePanelPreferences];
     [self notifyStateChanged];
 }
 
@@ -1328,7 +1263,7 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
 }
 
 // -----------------------------------------------------------------------------
-// Bidirectional Sync with macOS System Settings -> Trackpad Preferences
+// Read trackpad settings from macOS and store only panel-specific choices.
 // -----------------------------------------------------------------------------
 static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
     CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -1448,58 +1383,8 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     return changed;
 }
 
-- (void)saveCfgToMacOSTrackpadPreferences {
-    _suppressPrefLoop = YES;
-    _speedSavePending = NO;
-    CFStringRef mt  = (__bridge CFStringRef)kDomainMultitouch;
+- (void)savePanelPreferences {
     CFStringRef app = (__bridge CFStringRef)kDomainApp;
-
-    double scaling   = opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg));
-    double scrollSpd = opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx);
-
-    CFPreferencesSetValue(CFSTR("com.apple.swipescrolldirection"),
-                          _cfg.naturalScroll ? kCFBooleanTrue : kCFBooleanFalse,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFNumberRef scNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &scaling);
-    CFPreferencesSetValue(CFSTR("com.apple.trackpad.scaling"), scNum,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFRelease(scNum);
-    CFNumberRef scrNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &scrollSpd);
-    CFPreferencesSetValue(CFSTR("com.apple.trackpad.scrolling"), scrNum,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFRelease(scrNum);
-    CFPreferencesSetValue(CFSTR("AppleEnableSwipeNavigateWithScrolls"),
-                          _cfg.enableSwipeNav ? kCFBooleanTrue : kCFBooleanFalse,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-
-    auto setMTInt = [&](CFStringRef key, int val) {
-        CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &val);
-        CFPreferencesSetValue(key, n, mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFRelease(n);
-    };
-    CFPreferencesSetValue(CFSTR("TrackpadRightClick"), _cfg.enableTwoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("DragLock"), _cfg.enableDragLock ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadMomentumScroll"), _cfg.enableInertiaScroll ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadThreeFingerDrag"), _cfg.enableThreeFingerDrag ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadPinch"), _cfg.enableTwoFingerPinch ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    setMTInt(CFSTR("TrackpadThreeFingerTapGesture"), _cfg.enableThreeFingerLookup ? 2 : 0);
-    setMTInt(CFSTR("TrackpadCornerSecondaryClick"), (int)_cfg.cornerSecondaryClick);
-    setMTInt(CFSTR("TrackpadThreeFingerVertSwipeGesture"), _cfg.enableThreeFingerVert ? 2 : 0);
-    setMTInt(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), _cfg.enableThreeFingerHoriz ? 2 : 0);
-    setMTInt(CFSTR("TrackpadFourFingerVertSwipeGesture"), _cfg.enableFourFingerVert ? 2 : 0);
-    setMTInt(CFSTR("TrackpadFourFingerHorizSwipeGesture"), _cfg.enableFourFingerHoriz ? 2 : 0);
-    setMTInt(CFSTR("TrackpadTwoFingerFromRightEdgeSwipeGesture"), _cfg.enableRightEdgeNotif ? 3 : 0);
-    setMTInt(CFSTR("TrackpadFiveFingerPinchGesture"), _cfg.enableShowDesktopPinch ? 2 : 0);
-    setMTInt(CFSTR("TrackpadFourFingerPinchGesture"), _cfg.enableShowDesktopPinch ? 2 : 0);
-    setMTInt(CFSTR("TrackpadTwoFingerDoubleTapGesture"), _cfg.enableSmartZoom ? 1 : 0);
-    CFPreferencesSynchronize(mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-
     CFPreferencesSetValue(CFSTR("TapDrag"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerDoubleTapToggle"), _cfg.enableFourFingerToggle ? kCFBooleanTrue : kCFBooleanFalse,
@@ -1519,23 +1404,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
     CFPreferencesSetValue(CFSTR("RotationAnimation"), _rotationAnimation ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-
-    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
-    [dnc postNotificationName:@"SwipeScrollDirectionDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"TrackingDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"TapBehaviorDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"com.apple.AppleMultitouchTrackpadDomainDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"3FVertSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"3FHorizSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"4FVertSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"4FHorizSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"AppleEnableSwipeNavigateWithScrollsDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-
-    __weak __typeof__(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        OPDTouchBridge *s = weakSelf;
-        if (s) s->_suppressPrefLoop = NO;
-    });
 }
 
 - (void)setupDistributedNotifications {
@@ -1568,7 +1436,6 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
 
 - (void)onMacOSTrackpadPrefChanged:(NSNotification *)note {
     (void)note;
-    if (_suppressPrefLoop || _speedSavePending) return;
     if ([self loadMacOSTrackpadPreferencesIntoCfg]) {
         [self pushConfigToKernelWithMode:0];
         [self notifyStateChanged];
@@ -1710,7 +1577,7 @@ static BOOL readDesktopRotationSettings(opd_unlock::DisplayAlignState &out) {
             [self notifyModeSwitched:_mode];
         }
     }
-    if (!_suppressPrefLoop && !_speedSavePending && [self loadMacOSTrackpadPreferencesIntoCfg]) {
+    if ([self loadMacOSTrackpadPreferencesIntoCfg]) {
         [self pushConfigToKernelWithMode:0];
         [self notifyStateChanged];
     }

@@ -90,18 +90,14 @@ struct RotationQueue {
 // cannot be pressed, so that value would leave it no way to drag.
 inline bool trackpadTapDrag(bool panelValueStored, bool panelValue) { return panelValueStored ? panelValue : true; }
 
-// The touch page resets what it shows: speeds, gestures and palm rejection. Rotation and the volume keys live in the same
-// driver configuration but on the display page, so they keep their values.
+// A panel reset leaves macOS preferences and live orientation data intact.
 template <typename Config>
 inline Config touchDefaultsKeepingDisplay(const Config &current, const Config &defaults) {
-    Config out = defaults;
-    out.displayRotation = current.displayRotation;
-    out.autoRotateEnable = current.autoRotateEnable;
-    out.rotationLocked = current.rotationLocked;
-    out.directTouchKernelRotate = current.directTouchKernelRotate;
-    out.dynamicVolumeKeys = current.dynamicVolumeKeys;
-    out.imuOrient = current.imuOrient;
-    out.imuValid = current.imuValid;
+    Config out = current;
+    out.enableTapDrag = defaults.enableTapDrag;
+    out.enableEdgeFilter = defaults.enableEdgeFilter;
+    out.enableFourFingerToggle = defaults.enableFourFingerToggle;
+    out.fourFingerSingleTapToggle = defaults.fourFingerSingleTapToggle;
     return out;
 }
 

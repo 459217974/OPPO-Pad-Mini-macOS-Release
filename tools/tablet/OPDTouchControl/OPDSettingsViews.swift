@@ -30,64 +30,14 @@ struct OPDTouchSettingsView: View {
                 .pickerStyle(.segmented)
             }
 
-            Section(OPDL10n.s(en: "Pointer and Scroll Speed", zh: "指针与滚动速度")) {
-                HStack {
-                    Text(OPDL10n.s(en: "Tracking Speed", zh: "跟踪速度"))
-                    Slider(value: Binding(
-                        get: { store.trackingScale },
-                        set: { store.bridge.setTrackingScaleValue($0) }
-                    ), in: 0.0...3.0)
-                    Text(String(format: "%.2fx", store.gainMultiplier))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
+            Section(OPDL10n.s(en: "Trackpad", zh: "触控板")) {
+                Button(OPDL10n.s(en: "Open Trackpad Settings…", zh: "打开系统触控板设置…")) {
+                    store.openNativeTrackpadSettings()
                 }
-                HStack {
-                    Text(OPDL10n.s(en: "Scroll Speed", zh: "滚动速度"))
-                    Slider(value: Binding(
-                        get: { store.scrollScale },
-                        set: { store.bridge.setScrollScaleValue($0) }
-                    ), in: 0.0...1.0)
-                    Text(store.scrollScale < 0.25 ? OPDL10n.s(en: "Fine", zh: "细腻") : (store.scrollScale < 0.65 ? OPDL10n.s(en: "Medium", zh: "适中") : OPDL10n.s(en: "Fast", zh: "快速")))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
-                }
-            }
-
-            Section(OPDL10n.s(en: "Basic Touch", zh: "基础触控开关")) {
-                Toggle(OPDL10n.s(en: "Natural Scrolling", zh: "自然滚动"), isOn: Binding(get: { store.naturalScroll }, set: { store.bridge.setNaturalScrollValue($0) }))
-                Toggle(OPDL10n.s(en: "Two-finger right click", zh: "双指右键"), isOn: Binding(get: { store.twoFingerRightClick }, set: { store.bridge.setTwoFingerRightClickValue($0) }))
-                Toggle(OPDL10n.s(en: "Double click drag", zh: "双击拖移"), isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
-            }
-
-            Section(OPDL10n.s(en: "Drag & Click Assist", zh: "拖移与辅助点按")) {
-                Toggle(OPDL10n.s(en: "Drag with three fingers (the Mission Control automatically gives way to four fingers)", zh: "三指拖移（调度中心自动让位四指）"), isOn: Binding(get: { store.threeFingerDrag }, set: { store.bridge.setThreeFingerDragValue($0) }))
-                Toggle(OPDL10n.s(en: "Double click drag lock (420ms relay)", zh: "双击拖移锁定（420ms 接力）"), isOn: Binding(get: { store.dragLock }, set: { store.bridge.setDragLockValue($0) }))
-                Toggle(OPDL10n.s(en: "Three-finger tap to search (dictionary/preview)", zh: "三指轻点查询（词典 / 预览）"), isOn: Binding(get: { store.threeFingerLookup }, set: { store.bridge.setThreeFingerLookupValue($0) }))
-                Picker(OPDL10n.s(en: "Right click on corner", zh: "角落点按右键"), selection: Binding(
-                    get: { store.cornerSecondaryClick },
-                    set: { store.bridge.setCornerSecondaryClickValue($0) }
-                )) {
-                    Text(OPDL10n.s(en: "Off", zh: "关")).tag(UInt8(0))
-                    Text(OPDL10n.s(en: "Bottom Left", zh: "左下角")).tag(UInt8(1))
-                    Text(OPDL10n.s(en: "Bottom Right", zh: "右下角")).tag(UInt8(2))
-                }
-            }
-
-            Section(OPDL10n.s(en: "Zoom & Navigation", zh: "缩放与页面导航")) {
-                Toggle(OPDL10n.s(en: "Two-finger pinch to zoom (Cmd +/-)", zh: "双指捏合缩放（Cmd +/-）"), isOn: Binding(get: { store.twoFingerPinch }, set: { store.bridge.setTwoFingerPinchValue($0) }))
-                Toggle(OPDL10n.s(en: "Swipe forward/backward with two fingers", zh: "双指轻扫前进 / 后退"), isOn: Binding(get: { store.swipeNav }, set: { store.bridge.setSwipeNavValue($0) }))
-                Toggle(OPDL10n.s(en: "Double-tap smart zoom with two fingers", zh: "双指轻点两下智能缩放"), isOn: Binding(get: { store.smartZoom }, set: { store.bridge.setSmartZoomValue($0) }))
-                Toggle(OPDL10n.s(en: "Two-finger inertial scrolling", zh: "双指惯性滚动"), isOn: Binding(get: { store.inertiaScroll }, set: { store.bridge.setInertiaScrollValue($0) }))
-            }
-
-            Section(OPDL10n.s(en: "System Gestures", zh: "系统多指手势")) {
-                Toggle(OPDL10n.s(en: "Swipe left with two fingers on the right edge · Notification Center", zh: "右边缘双指左滑 · 通知中心"), isOn: Binding(get: { store.rightEdgeNotif }, set: { store.bridge.setRightEdgeNotifValue($0) }))
-                Toggle(OPDL10n.s(en: "Four to five fingers spread/pinch · Desktop/launch pad", zh: "四~五指张开/捏合 · 桌面/启动台"), isOn: Binding(get: { store.showDesktopPinch }, set: { store.bridge.setShowDesktopPinchValue($0) }))
-                Toggle(OPDL10n.s(en: "Touchpad with three fingers up and down·Scheduling center", zh: "触控板三指上下 · 调度中心"), isOn: Binding(get: { store.threeFingerVert }, set: { store.bridge.setThreeFingerVertValue($0) }))
-                Toggle(OPDL10n.s(en: "Use about three fingers on the trackpad to switch spaces", zh: "触控板三指左右 · 切换空间"), isOn: Binding(get: { store.threeFingerHoriz }, set: { store.bridge.setThreeFingerHorizValue($0) }))
-                Toggle(OPDL10n.s(en: "Touchpad with four fingers up and down·Scheduling center", zh: "触控板四指上下 · 调度中心"), isOn: Binding(get: { store.fourFingerVert }, set: { store.bridge.setFourFingerVertValue($0) }))
-                Toggle(OPDL10n.s(en: "Four fingers on the trackpad · Switch space", zh: "触控板四指左右 · 切换空间"), isOn: Binding(get: { store.fourFingerHoriz }, set: { store.bridge.setFourFingerHorizValue($0) }))
+                Text(OPDL10n.s(en: "Set tracking speed, scrolling and gestures in System Settings. For dragging and scroll speed, go to Accessibility → Pointer Control.", zh: "在系统设置中调整跟踪速度、滚动方向和手势。要调整拖移和滚动速度，请前往“辅助功能”→“指针控制”。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle(OPDL10n.s(en: "Double-tap to drag on the touchscreen", zh: "在触摸屏上轻点两下以拖移"), isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
             }
 
             Section(OPDL10n.s(en: "Mode Switch & Palm Rejection", zh: "模式切换与防误触")) {
@@ -105,17 +55,11 @@ struct OPDTouchSettingsView: View {
             }
 
             Section {
-                HStack {
-                    Button(OPDL10n.s(en: "Open system touchpad settings…", zh: "打开系统触控板设置…")) {
-                        store.openNativeTrackpadSettings()
-                    }
-                    Spacer()
-                    Button(OPDL10n.s(en: "Restore Touch Defaults", zh: "恢复触控默认设置"), role: .destructive) {
-                        store.bridge.resetTouchDefaults()
-                        kbd.precisionLongPressRightClick = true
-                    }
+                Button(OPDL10n.s(en: "Restore Touchscreen Defaults", zh: "恢复触摸屏默认设置"), role: .destructive) {
+                    store.bridge.resetTouchDefaults()
+                    kbd.precisionLongPressRightClick = true
                 }
-                Text(OPDL10n.s(en: "Reset speed, gestures and accidental touch prevention on this page. Touch mode, screen rotation and volume key direction stay the same.", zh: "只重置本页的速度、手势和防误触开关。触控模式、屏幕旋转和音量键方向保持不变。"))
+                Text(OPDL10n.s(en: "Resets touchscreen gestures and edge protection. System Settings, input mode and rotation stay unchanged.", zh: "只重置触摸屏手势和边缘防误触。系统设置、交互模式和屏幕旋转保持不变。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

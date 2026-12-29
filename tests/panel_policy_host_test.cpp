@@ -159,8 +159,13 @@ static void testTouchDefaults() {
     const opd2515_touch::GestureConfig defaults = opd2515_touch::defaultGestureConfig();
     opd2515_touch::GestureConfig c = defaults;
     c.gainNum = 30;
+    c.scrollStepPx = 47u;
     c.naturalScroll = false;
     c.enableThreeFingerDrag = true;
+    c.enableSwipeNav = false;
+    c.enableTapDrag = false;
+    c.enableFourFingerToggle = false;
+    c.fourFingerSingleTapToggle = true;
     c.enableEdgeFilter = false;
     c.displayRotation = 1u;
     c.autoRotateEnable = false;
@@ -169,8 +174,11 @@ static void testTouchDefaults() {
     c.imuOrient = 3u;
     c.imuValid = true;
     const opd2515_touch::GestureConfig out = touchDefaultsKeepingDisplay(c, defaults);
-    CHECK(out.gainNum == defaults.gainNum && out.naturalScroll && !out.enableThreeFingerDrag && out.enableEdgeFilter,
-          "the settings of the touch page are back to default");
+    CHECK(out.gainNum == c.gainNum && out.scrollStepPx == c.scrollStepPx && !out.naturalScroll,
+          "System Settings owns pointer speed and scrolling");
+    CHECK(out.enableThreeFingerDrag && !out.enableSwipeNav, "System Settings owns gestures");
+    CHECK(out.enableEdgeFilter && out.enableTapDrag && out.enableFourFingerToggle && !out.fourFingerSingleTapToggle,
+          "the touchscreen controls return to their defaults");
     CHECK(!out.autoRotateEnable && out.rotationLocked && !out.dynamicVolumeKeys, "rotation and volume keys are kept");
     CHECK(out.displayRotation == 1u && out.imuOrient == 3u && out.imuValid, "the orientation in use is kept");
 }
