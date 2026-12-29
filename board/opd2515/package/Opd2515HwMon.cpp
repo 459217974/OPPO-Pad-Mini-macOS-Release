@@ -144,6 +144,7 @@ int      opd2515_sensors_set_hall_enable(int enable);
 uint32_t opd2515_idle_sleep_get_mode(void);
 bool     opd2515_idle_sleep_set_mode(uint32_t mode);
 int32_t  opd2515_idle_sleep_display_state(void);
+int32_t  opd2515_buttons_display_request(void);
 void     opd2515_idle_sleep_on_display(bool on);
 uint32_t opd2515_sleep_alarm_get(void);
 void     opd2515_sleep_alarm_set(uint32_t sec);
@@ -251,6 +252,7 @@ static struct sysctl_oid       gOidUfsWb = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidIdleSleep = {};
 static struct sysctl_oid       gOidMacDisplay = {};
+static struct sysctl_oid       gOidButtonDisplay = {};
 static struct sysctl_oid       gOidSleepAlarm = {};
 static struct sysctl_oid       gOidPowerLongPress = {};
 static struct sysctl_oid       gOidTouchPointerFirst = {};
@@ -933,6 +935,11 @@ static int sysctlIdleSleep(struct sysctl_oid *, void *, int, struct sysctl_req *
         if (val < 0 || !opd2515_idle_sleep_set_mode(static_cast<uint32_t>(val))) return EINVAL;
     }
     return err;
+}
+
+static int sysctlButtonDisplay(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    const int32_t val = opd2515_buttons_display_request();
+    return SYSCTL_OUT(req, &val, sizeof(val));
 }
 
 static int sysctlMacDisplay(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1640,6 +1647,7 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidIdleSleep,   "idle_sleep",   kRwIntRoot, sysctlIdleSleep,  "I", "When idle: 0=stay awake, 1=screen off, 2=screen off and system sleep (default)");
     regChild(&gOidWatchdog,    "watchdog",     kRwIntRoot, sysctlWatchdog,   "I", "A kernel that hangs restarts within 30 s (0=off 1=on; off by default, on by itself 180 s after the start with opd-dog=1)");
+    regChild(&gOidButtonDisplay, "button_display", kRoInt, sysctlButtonDisplay, "I", "Power-key display sleep request (0=none)");
     regChild(&gOidMacDisplay,  "mac_display",  kRwIntRoot, sysctlMacDisplay, "I", "powerd's display state, written by opd-unlockd (0=off 1=on, -1=not yet)");
     regChild(&gOidSleepAlarm,  "sleep_alarm",  kRwIntRoot, sysctlSleepAlarm, "I", "Test: seconds until a screen-off wake (0=none)");
     regChild(&gOidPowerLongPress, "power_long_press", kRwIntRoot, sysctlPowerLongPress, "I", "Power key held 2.5 s with the screen on shuts down (0=off, 1=on)");

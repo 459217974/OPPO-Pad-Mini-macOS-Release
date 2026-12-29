@@ -484,6 +484,8 @@ inline uint64_t blankSlotSettle(BlankSlot &s, uint64_t at, uint32_t arms, BlankA
 struct MacSignalLog {
     uint64_t onAt;
     uint64_t offAt;
+    uint64_t roseAt; // first on after an off, excluding repeated reports
+    uint64_t fellAt; // first off after an on
     uint32_t ons;
     uint32_t offs;
 };
@@ -495,7 +497,13 @@ struct MacSignals {
 };
 
 inline void macSignalNote(MacSignalLog &s, bool on, uint64_t at) {
-    __atomic_store_n(on ? &s.onAt : &s.offAt, at, __ATOMIC_SEQ_CST);
+    auto *stamp = on ? &s.onAt : &s.offAt;
+    uint64_t last = __atomic_load_n(stamp, __ATOMIC_SEQ_CST);
+    while (at > last && !__atomic_compare_exchange_n(stamp, &last, at, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    const uint64_t other = __atomic_load_n(on ? &s.offAt : &s.onAt, __ATOMIC_SEQ_CST);
+    if (at > other && other > last) {
+        __atomic_store_n(on ? &s.roseAt : &s.fellAt, at, __ATOMIC_SEQ_CST);
+    }
     __atomic_fetch_add(on ? &s.ons : &s.offs, 1u, __ATOMIC_RELAXED);
 }
 
@@ -520,6 +528,38 @@ inline bool macSignalIsOff(const MacSignalLog &s) {
 // A closed cover and a system without graphics keep the panel off.
 inline bool macRelights(const MacSignals &s, bool noGraphics, bool lidClosed) {
     return !noGraphics && !lidClosed && !macSignalIsOff(s.power) && !macSignalIsOff(s.display);
+}
+
+// A short power press darkens the panel independently of macOS. A change of
+// session or a repeated "on" is not a display wake. Both reports must cover
+// the same dark interval, strictly after the press and before either "on".
+enum class ButtonDisplay : uint8_t { None, RequestSleep, Relight };
+
+inline ButtonDisplay buttonDisplay(const MacSignals &s, uint64_t buttonAt, uint64_t ageMs) {
+    if (!buttonAt || __atomic_load_n(&s.displayState, __ATOMIC_ACQUIRE) != 1) return ButtonDisplay::None;
+    const uint64_t wsOff = __atomic_load_n(&s.power.offAt, __ATOMIC_SEQ_CST);
+    const uint64_t pdOff = __atomic_load_n(&s.display.offAt, __ATOMIC_SEQ_CST);
+    const uint64_t wsOn = __atomic_load_n(&s.power.onAt, __ATOMIC_SEQ_CST);
+    const uint64_t pdOn = __atomic_load_n(&s.display.onAt, __ATOMIC_SEQ_CST);
+    if (wsOn <= wsOff || pdOn <= pdOff) return ButtonDisplay::None;
+    // The display work loop and powerd can publish on different threads.
+    // A partial snapshot cannot authorize a delayed request or a relight.
+    const auto current = [&] {
+        return __atomic_load_n(&s.displayState, __ATOMIC_ACQUIRE) == 1 &&
+               wsOn == __atomic_load_n(&s.power.onAt, __ATOMIC_SEQ_CST) &&
+               pdOn == __atomic_load_n(&s.display.onAt, __ATOMIC_SEQ_CST) &&
+               wsOff == __atomic_load_n(&s.power.offAt, __ATOMIC_SEQ_CST) &&
+               pdOff == __atomic_load_n(&s.display.offAt, __ATOMIC_SEQ_CST);
+    };
+    if (wsOff < buttonAt && pdOff < buttonAt && ageMs < 5000u && current()) return ButtonDisplay::RequestSleep;
+    const uint64_t wsFall = __atomic_load_n(&s.power.fellAt, __ATOMIC_SEQ_CST);
+    const uint64_t pdFall = __atomic_load_n(&s.display.fellAt, __ATOMIC_SEQ_CST);
+    const uint64_t wsRise = __atomic_load_n(&s.power.roseAt, __ATOMIC_SEQ_CST);
+    const uint64_t pdRise = __atomic_load_n(&s.display.roseAt, __ATOMIC_SEQ_CST);
+    if (wsFall > buttonAt && pdFall > buttonAt && wsFall <= wsOff && pdFall <= pdOff &&
+        wsRise > wsOff && pdRise > pdOff && wsRise <= wsOn && pdRise <= pdOn &&
+        wsRise > pdFall && pdRise > wsFall && current()) return ButtonDisplay::Relight;
+    return ButtonDisplay::None;
 }
 
 // Global clock controller (gcc-alor.ko, base 0x00100000). One running branch keeps the crystal and CX on, so a deep

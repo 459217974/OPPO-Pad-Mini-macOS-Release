@@ -122,6 +122,7 @@ int  opd2515_usb_is_own_bus(void);
 int opd2515_fastchg_sleep(int on);
 void opd2515_mic_system_wake(void);
 uint64_t opd2515_buttons_screen_on_since(void);
+uint64_t opd2515_buttons_key_off_since(void);
 void opd2515_fb_notify_blank_suppressed(void);
 void native_legacy_draw_kept_blank(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
@@ -2379,7 +2380,8 @@ static void idleMacOff(void) {
 // macOS may have turned its display on (opd2515_lpm::macRelights decides). The driver's own wake lights the panel with a
 // wake key for macOS and looks again after that (sysScreenOn); until then this waits.
 static void idleMacMayBeOn(void) {
-    if (__atomic_load_n(&gIdle.asked, __ATOMIC_SEQ_CST) == 0u || !gIdle.relight) return;
+    if (!gIdle.relight) return;
+    if (!__atomic_load_n(&gIdle.asked, __ATOMIC_SEQ_CST) && !opd2515_buttons_key_off_since()) return;
     if (__atomic_load_n(&gSys.wakeDue, __ATOMIC_SEQ_CST) != 0u) return;
     (void)thread_call_enter(gIdle.relight);
 }
@@ -2424,6 +2426,19 @@ static uint64_t msSince(uint64_t then, uint64_t now) {
     uint64_t ns = 0;
     if (now > then) absolutetime_to_nanoseconds(now - then, &ns);
     return ns / 1000000ULL;
+}
+
+// A button blank has no macOS owner until both signals have gone off and on.
+// This check also runs under the screen lock immediately before a quiet relight.
+extern "C" bool opd2515_idle_sleep_button_display(uint64_t buttonAt, bool relight) {
+    const uint32_t mode = opd2515_idle_sleep_get_mode();
+    if (!buttonAt || mode == opd2515_lpm::kIdleAwake || mode >= opd2515_lpm::kIdleModes ||
+        __atomic_load_n(&gSys.noGraphics, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gSys.wakeDue, __ATOMIC_SEQ_CST) || opd2515_sys_asleep() ||
+        opd2515_lpm_is_sleeping() || opd2515_sys_sleep_on_its_way() || opd2515_sensors_lid_closed() != 0) return false;
+    using Action = opd2515_lpm::ButtonDisplay;
+    const auto action = opd2515_lpm::buttonDisplay(gIdle.mac, buttonAt, msSince(buttonAt, mach_absolute_time()));
+    return action == (relight ? Action::Relight : Action::RequestSleep);
 }
 
 static uint64_t absToMs(uint64_t abs) {

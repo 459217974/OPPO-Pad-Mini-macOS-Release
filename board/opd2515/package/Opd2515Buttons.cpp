@@ -54,6 +54,7 @@ extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" bool opd2515_sys_asleep(void);
+extern "C" bool opd2515_idle_sleep_button_display(uint64_t buttonAt, bool relight);
 
 namespace {
 
@@ -102,6 +103,7 @@ volatile uint32_t gLongPress = 0; // `kern.opd2515.power_long_press`
 volatile uint32_t gLongPresses = 0;
 volatile uint32_t gSavedKeepalive = 45u;
 uint64_t gScreenEpoch = 0, gMacOffEpoch = 0;
+uint64_t gButtonOffAt = 0; // only an ordinary power-key toggle may request display sleep
 
 // Gunyah EL2 ISV=1 compliant non-writeback 32-bit MMIO primitives.
 __attribute__((noinline))
@@ -268,7 +270,9 @@ extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
 // Caller owns gScreenLock for the entire transition. quiet: macOS gets no lock request and no wake key, because macOS
 // decides by itself (system sleep, display off and on).
-bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) {
+bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet, bool powerKey = false) {
+    // A cover may close while the panel is already dark, without changing its epoch.
+    __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
     if (wantOff == wasOff) return false;
     const uint64_t epoch = __atomic_add_fetch(&gScreenEpoch, 1ull, __ATOMIC_RELEASE);
@@ -277,8 +281,15 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) 
     if (wantOff) {
         uint32_t ka = opd2515_kbd_get_keepalive();
         if (ka > 0) __atomic_store_n(&gSavedKeepalive, ka, __ATOMIC_RELEASE);
-        __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        const uint64_t offAt = mach_absolute_time();
+        __atomic_store_n(&gScreenOffSinceAbs, offAt, __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
+        if (powerKey) {
+            // A concurrent cover close can cancel the press while we check the display.
+            __atomic_store_n(&gButtonOffAt, offAt, __ATOMIC_RELEASE);
+            if (!opd2515_idle_sleep_button_display(offAt, false))
+                __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
+        }
         opd2515_kbd_set_keepalive(0u);
         bool usedUnlockAction = !quiet && (opd2515_touch_ctrl_active() != 0);
         if (usedUnlockAction) {
@@ -294,6 +305,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) 
         }
         opd2515_touch_set_sleep(1);
         panelOk = opd2515_dpu_panel_transition(true, epoch);
+        if (!panelOk) __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off
         opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
@@ -323,10 +335,10 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool quiet) 
     return panelOk;
 }
 
-void applyScreenOffState(bool wantOff, const char *reason, bool lock = true) {
+void applyScreenOffState(bool wantOff, const char *reason, bool powerKey = false) {
     if (!gScreenLock) return;
     IOLockLock(gScreenLock);
-    applyScreenOffHardwareLocked(wantOff, reason, !lock);
+    applyScreenOffHardwareLocked(wantOff, reason, false, powerKey);
     IOLockUnlock(gScreenLock);
 }
 
@@ -337,6 +349,7 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
     const bool pwrHeld = (now & 1u) != 0u;
 
     if (pressed & (1u << 0)) {
+        __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
         comboUsed = false;
         gBtn.pwrCount++;
     }
@@ -375,7 +388,7 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
             uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
             if (pm == kPwrToggle) {
                 bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
-                applyScreenOffState(!wasOff && !onlyLights, "btn");
+                applyScreenOffState(!wasOff && !onlyLights, "btn", true);
             } else if (pm == kPwrWake) {
                 if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
                 else opd2515_kbd_send_wake();
@@ -752,15 +765,36 @@ extern "C" bool opd2515_buttons_system_sleep(void) {
     return change;
 }
 
-// macOS turned its display off or on again. Off sends no lock request: the lock keys count as user activity, which
-// can light macOS's display behind the dark panel, and macOS locks by itself as set in System Settings. On applies only
-// to a panel that went off for macOS and has not changed since (macLightsPanel). True: the panel changed.
+// Invalidate a queued request immediately, even if the cover worker coalesces its actions.
+extern "C" void opd2515_buttons_cancel_display_request(void) {
+    __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
+}
+
+extern "C" uint64_t opd2515_buttons_key_off_since(void) {
+    return __atomic_load_n(&gButtonOffAt, __ATOMIC_ACQUIRE);
+}
+
+// Read from the control app at the power press and again before requesting sleep.
+// The screen can change while the display state is being checked.
+extern "C" int32_t opd2515_buttons_display_request(void) {
+    const uint64_t epoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);
+    const uint64_t at = opd2515_buttons_key_off_since();
+    if (!at || !opd2515_idle_sleep_button_display(at, false)) return 0;
+    if (epoch != __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE) || at != opd2515_buttons_key_off_since()) return 0;
+    return static_cast<int32_t>(epoch & 0x7fffffffu);
+}
+
+// macOS controls locking for display sleep. Relight the same macOS-owned
+// panel epoch, or a power-key blank with a complete, fresh display cycle.
 extern "C" bool opd2515_buttons_follow_mac_display(bool on) {
     if (!gScreenLock) return false;
     IOLockLock(gScreenLock);
     const bool off = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u;
-    const bool change = on ? opd2515_buttons::macLightsPanel(off, gMacOffEpoch, __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE))
-                           : !off;
+    const uint64_t epoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);
+    uint64_t keyAt = opd2515_buttons_key_off_since();
+    const bool keyWake = on && off && keyAt && opd2515_idle_sleep_button_display(keyAt, true) &&
+        __atomic_compare_exchange_n(&gButtonOffAt, &keyAt, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    const bool change = on ? keyWake || opd2515_buttons::macLightsPanel(off, gMacOffEpoch, epoch) : !off;
     if (change) {
         applyScreenOffHardwareLocked(!on, "macos", true);
         if (!on) gMacOffEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);

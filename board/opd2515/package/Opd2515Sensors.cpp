@@ -34,6 +34,7 @@ extern "C" void opd2515_als_hid_due(uint32_t lux);
 extern "C" void opd2515_als_hid_running(bool running);
 extern "C" uint32_t opd2515_als_hid_requests();
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
+extern "C" void opd2515_buttons_cancel_display_request(void);
 extern "C" bool opd2515_pm_lid(bool closed);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
@@ -299,6 +300,7 @@ static void hallActionWorker(void *, wait_result_t) {
 __attribute__((noinline))
 static void dispatchHallScreenAction(int wantOff) {
     if (!gSns) return;
+    if (wantOff) opd2515_buttons_cancel_display_request();
     __atomic_store_n(&gSns->hallPendingOff, wantOff ? 1 : 0, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&gSns->hallWorkBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
         thread_t th = nullptr;

@@ -8,6 +8,39 @@ import Combine
 import Foundation
 import SwiftUI
 
+// A short power press can leave the macOS display awake behind a dark panel.
+// Let the session transition finish, then check the same request just before
+// invoking the system display-only command. Older drivers return no request.
+private enum OPDButtonDisplay {
+    private static func request() -> Int32 {
+        var console = stat()
+        guard geteuid() >= 500, lstat("/dev/console", &console) == 0, console.st_uid == geteuid() else { return 0 }
+        var token: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.opd2515.button_display", &token, &size, nil, 0) == 0,
+              size == MemoryLayout<Int32>.size else { return 0 }
+        return token
+    }
+
+    @MainActor private static var lastRequest: Int32 = 0
+
+    @MainActor static func schedule() {
+        let token = request()
+        guard token > 0, token != lastRequest else { return }
+        lastRequest = token
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            task.arguments = ["displaysleepnow"]
+            task.standardInput = FileHandle.nullDevice
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            guard request() == token else { return }
+            try? task.run()
+        }
+    }
+}
+
 let kCCBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 // Matches macOS 27 ControlCenter.app dark crystal-clear Liquid Glass.
 let kCCGlassTint = Color.black.opacity(0.24)
@@ -733,6 +766,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.onLockScreen = { [weak self] in
             self?.panelController?.hide()
             OPDUnlockDaemonClient.triggerLockScreen(screenOff: true)
+            OPDButtonDisplay.schedule()
         }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }
