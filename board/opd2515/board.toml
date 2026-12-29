@@ -72,12 +72,14 @@ QcomGeniSpi = "build-opd2515-drivers.py"
 #   smbfs                  Windows and NAS shares, Time Machine to a NAS; brings kext.triggers and kec.Compression with it
 #   autofs                 /net, /home and the automounter's maps
 #   webdav                 "Connect to Server" with http(s)://
-# Not here: nfs. It needs an XnuPrelink that knows seven pointers into the kernel's _vttoif_tab, without them the prelink step stops with "missing".
+#   nfs                    NFS shares. The board prelink tool checks and binds the file-type table used by NFS.
 #
 # The code stays where it lies in Apple's collection. These lie last in it, where our own kernel's code starts without them: XnuPrelink then
 # puts that code behind them, 0x16c000 higher.
 [kernel.prelink]
+tool = "scripts/prelink_opd2515.py"
 extra_args = [
+  "--root", "com.apple.filesystems.nfs",
   "--root", "com.apple.filesystems.smbfs",
   "--root", "com.apple.filesystems.autofs",
   "--root", "com.apple.filesystems.webdav",
@@ -426,6 +428,7 @@ unixnu = "../../work/UniXNU"
 [os_overrides."macos-27.3.1-26C91".kernel.prelink]
 # This profile includes smbfs and autofs in its own prelink roots.
 extra_args = [
+  "--root", "com.apple.filesystems.nfs",
   "--root", "com.apple.filesystems.webdav",
   "--root", "com.apple.nke.ppp",
   "--root", "com.apple.nke.l2tp",

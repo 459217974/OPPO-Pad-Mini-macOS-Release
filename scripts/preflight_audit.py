@@ -1914,6 +1914,8 @@ def gate_c_host_unit_test(
         ]),
         ("test_esp_os_change", "tests/test_esp_os_change.py",
          ["scripts/prepare_esp_upgrade.py", "board/opd2515/configs/unixnu.toml.template"]),
+        ("test_opd_prelink", "tests/test_opd_prelink.py",
+         ["board/opd2515/scripts/prelink_opd2515.py", "board/opd2515/board.toml"]),
         ("test_kernel_text_room", "tests/test_kernel_text_room.py", ["scripts/kernel_text_room.py", "scripts/build_and_audit.sh"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_s6_wifi_dispatch", "tests/test_s6_wifi_dispatch.py",
