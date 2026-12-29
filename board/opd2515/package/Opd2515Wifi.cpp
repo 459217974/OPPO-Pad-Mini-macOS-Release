@@ -191,6 +191,7 @@ struct SrngRing {
     uint64_t hwPtrIova;
     uint32_t hp;
     uint32_t tp;
+    RingHead head;      // rings the chip fills
 };
 
 struct CeTxPipe {
@@ -914,19 +915,28 @@ void reportRingFault(OpdRingKind kind, uint32_t index, RingSource src,
     __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);
 }
 
-uint32_t destinationHead(const SrngRing &r) {
-    if (ringFaulted()) return r.tp;
+// The worker still polls for the firmware reply during a park request.
+// It stops before the chip sleeps and resumes polling after the wake completes.
+bool ringPollingAllowed() {
+    const uint32_t park = __atomic_load_n(&gWifiPark, __ATOMIC_ACQUIRE);
+    return (park == kWifiRun || park == kWifiParkReq) && !ringFaulted();
+}
+
+uint32_t destinationHead(SrngRing &r) {
+    if (!ringPollingAllowed()) return r.tp;
     wifiCleanInvDcache(r.hwPtrVa, 64u);
-    const uint32_t dma = *r.hwPtrVa;
-    const uint32_t reg = barRd32(gWifi.barVa, r.r2);
-    uint32_t head;
-    if (!readRingHead(dma, reg, r.tp, r.ringSizeWords, r.esz, head)) {
-        const RingSource src = invalidRingHead(dma, reg, r.tp, r.ringSizeWords, r.esz);
+    const RingLook l = r.head.look(*r.hwPtrVa, r.tp, r.ringSizeWords, r.esz, wifiNowMs(), [&r] { return barRd32(gWifi.barVa, r.r2); });
+    if (l.src != RingValid) {
         const OpdRingKind kind = r.ringId >= 128 ? WF_WBM : r.ringId >= 100 ? WF_CE_RX : WF_REO_RING;
-        reportRingFault(kind, kind == WF_CE_RX ? r.pipe : r.ringId, src, dma, reg, r.tp, r.ringSizeWords, r.esz);
-        return r.tp;
+        reportRingFault(kind, kind == WF_CE_RX ? r.pipe : r.ringId, l.src, l.dma, l.reg, r.tp, r.ringSizeWords, r.esz);
     }
-    return head;
+    return l.head;
+}
+
+uint32_t shownHead(const SrngRing &r) {   // for a status line: changes nothing
+    if (!r.hwPtrVa || !ringPollingAllowed()) return r.tp;
+    wifiCleanInvDcache(r.hwPtrVa, 64u);
+    return *r.hwPtrVa;
 }
 
 bool validTxTail(const SrngRing &r, uint32_t dma, bool hasBar = false, uint32_t reg = 0) {
@@ -8388,8 +8398,12 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
                              (unsigned long long)gWifi.dpRxLinkDescs, (unsigned long long)gWifi.dpRxLinkReturnFail,
                              dpSw2WbmFreeSlots(),
                              (unsigned long long)gWifi.dpTxOk,
-                             destinationHead(gWifi.dpReo2Sw1), gWifi.dpReo2Sw1.tp,
-                             destinationHead(gWifi.dpReoExc), gWifi.dpReoExc.tp);
+                             shownHead(gWifi.dpReo2Sw1), gWifi.dpReo2Sw1.tp,
+                             shownHead(gWifi.dpReoExc), gWifi.dpReoExc.tp);
+        sm8845_usbcon_printf("[wifi] ring heads, register ahead/had to help: sent=%u/%u rx=%u/%u rxExc=%u/%u rxRel=%u/%u reoSt=%u/%u ce2=%u/%u\r\n",
+                             gWifi.dpWbm2Sw0.head.late, gWifi.dpWbm2Sw0.head.rescues, gWifi.dpReo2Sw1.head.late, gWifi.dpReo2Sw1.head.rescues,
+                             gWifi.dpReoExc.head.late, gWifi.dpReoExc.head.rescues, gWifi.dpWbm2Sw3.head.late, gWifi.dpWbm2Sw3.head.rescues,
+                             gWifi.dpReoSt.head.late, gWifi.dpReoSt.head.rescues, gWifi.ce2.status.head.late, gWifi.ce2.status.head.rescues);
         for (uint32_t i = 0; i < 4u; ++i) {
             uint32_t count = __atomic_load_n(&gWifi.reoStatus[i], __ATOMIC_RELAXED);
             if (count) sm8845_usbcon_printf("[wifi] REO execution=%u count=%u\r\n", i, count);

@@ -122,12 +122,89 @@ inline RingSource invalidRingHead(uint32_t dma, uint32_t reg, uint32_t tail, uin
     return validRingOffset(tail, words, stride) ? RingValid : RingSoftware;
 }
 
-inline bool readRingHead(uint32_t dma, uint32_t reg, uint32_t tail,
-                         uint32_t words, uint32_t stride, uint32_t &head) {
-    if (invalidRingHead(dma, reg, tail, words, stride) != RingValid) return false;
-    head = dma != tail ? dma : reg;
-    return true;
-}
+// The head of a ring the chip fills exists twice: in memory, where the chip copies it once the entries are written, and in a register
+// that runs ahead of it. The stock driver only ever uses the copy (hal_srng_access_start). Believing the register moves the tail past
+// the copy; a look before the copy has caught up then takes the old value for a new one, and the whole ring is read a second time:
+// buffers are handed back twice, and finished sends free some that are in use.
+// So the copy decides. Should it stand still for kRingRescueMs although the register has moved on, the register helps out.
+constexpr uint32_t kRingRescueMs = 20u;
+// The processor waits for the chip while it reads the register. A ring without anything new is asked that rarely, and every
+// millisecond once it was ahead, while the last rescue is not long ago, or when a copy that is behind has moved.
+constexpr uint32_t kRingAskMs    = 50u;
+constexpr uint32_t kRingAlertMs  = 10000u;
+constexpr uint32_t kRingAgree    = 3u;
+
+struct RingLook {
+    uint32_t   head;
+    RingSource src = RingValid;      // which of the three is no place in this ring; `head` is the tail then
+    uint32_t   dma = 0u, reg = 0u;   // for the record of the fault
+};
+
+struct RingHead {
+    // The register was believed, up to `upTo`, and the copy has not caught up yet: it stands at `from`, at most this many words behind,
+    // whole rings included. 0 = it has, and decides.
+    uint32_t ahead;
+    uint32_t from, upTo;   // the ring may be read in portions: the tail can be before `upTo`
+    bool     moved;        // the copy did, since the register was last read
+    uint32_t agreed;       // times that it was then where the register was, and never far from it in between
+    uint64_t aheadMs;      // since when the register has been ahead of a copy that stands still; 0 = it is not
+    uint32_t seen;         // what it said then: these entries have had kRingRescueMs to be written, later ones have not
+    uint64_t askedMs, rescuedMs;     // 0 = never
+    uint32_t late, rescues;          // for the console: times the register was ahead, times it had to help out
+
+    template <typename Register>
+    RingLook look(uint32_t dma, uint32_t tail, uint32_t words, uint32_t stride, uint64_t nowMs, Register readRegister) {
+        if (!validRingOffset(dma, words, stride) || !validRingOffset(tail, words, stride)) {
+            const uint32_t reg = readRegister();
+            return {tail, invalidRingHead(dma, reg, tail, words, stride), dma, reg};
+        }
+        if (ahead != 0u && dma != from) {   // it moves
+            // By this much at least; it may be whole rings more, which its place does not tell. Taken for less, `ahead` stays too large.
+            const uint32_t step = (dma + words - from) % words;
+            ahead = step < ahead ? ahead - step : 0u;
+            from = dma;
+            moved = ahead != 0u;
+            if (!moved) agreed = 0u;
+            aheadMs = 0u;
+        }
+        if (ahead != 0u) {
+            if (tail != upTo) return {upTo};
+        } else if (dma != tail) {
+            aheadMs = 0u;
+            return {dma};
+        }
+        const bool alert = aheadMs != 0u || moved || (rescuedMs != 0u && nowMs - rescuedMs < kRingAlertMs);
+        if (nowMs - askedMs < (alert ? 1u : kRingAskMs)) return {tail};
+        askedMs = nowMs;
+        const uint32_t reg = readRegister();
+        if (!validRingOffset(reg, words, stride)) return {tail, RingBar, dma, reg};
+        // A copy that skipped a whole ring between two looks would seem to be behind for ever, and with entries coming all the time the
+        // register would help out only when the ring is full. So one that moves and is where the register is, several times and never far
+        // from it in between, is taken to have caught up. A register just ahead of it says nothing: entries come while it is read.
+        // That is a guess: a copy that is whole rings behind each time looks the same.
+        if (moved) {
+            moved = false;
+            if (dma == reg) agreed++;
+            else if ((reg + words - dma) % words > words / 8u) agreed = 0u;
+            if (agreed == kRingAgree) {
+                ahead = agreed = 0u;
+                aheadMs = 0u;
+                return {dma};
+            }
+        }
+        if (reg == tail) { aheadMs = 0u; return {tail}; }
+        if (aheadMs == 0u) { aheadMs = nowMs; seen = reg; late++; }
+        if ((seen + words - tail) % words > (reg + words - tail) % words) { aheadMs = nowMs; seen = reg; }   // it never goes back: one of the two was wrong, the nearer one is safe
+        if (nowMs - aheadMs < kRingRescueMs) return {tail};
+        rescues++;
+        rescuedMs = nowMs;
+        aheadMs = 0u;
+        if (ahead < 1u << 31) ahead += (seen + words - tail) % words;
+        from = dma;
+        upTo = seen;
+        return {upTo};
+    }
+};
 
 // ---- Static 3-window BAR address translator (hal_get_window_address_7750 @ 0x42fdd0) ----
 inline uint32_t socToBar7750(uint32_t socAddr) {
