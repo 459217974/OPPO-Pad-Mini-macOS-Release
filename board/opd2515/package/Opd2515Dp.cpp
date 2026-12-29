@@ -152,7 +152,7 @@ struct DpState {
     bool              tpgOn;
     uint32_t          tmdsMaxKhz;
     int               chosenEdidIdx;
-    volatile int32_t  pendingEdidMode; // -1 = none
+    volatile uint64_t pendingEdidMode; // generation above EDID index + 1 (low word zero when empty)
     uint32_t          linkSeq;
 
     // Published link contract (seqcount-protected by lkGen; odd = write in progress)
@@ -467,6 +467,14 @@ bool waitIntr2Bit(uint32_t bit, uint32_t msLimit) {
 }
 
 // ---- Link Contract Publication (seqcount protected) ----
+// Only writers holding gDp.lock advance the generation. Change it even if
+// the slot is empty so a concurrent submitter cannot restore an old request.
+constexpr uint64_t kDpModeGenerationMask = 0xffffffff00000000ULL;
+void invalidatePendingModeLocked() {
+    const uint64_t old = __atomic_load_n(&gDp.pendingEdidMode, __ATOMIC_RELAXED);
+    const uint64_t next = (old & kDpModeGenerationMask) + (1ULL << 32);
+    __atomic_store_n(&gDp.pendingEdidMode, next, __ATOMIC_RELEASE);
+}
 __attribute__((noinline))
 void publishLinkLocked(bool up, const char *why) {
     __atomic_fetch_add(&gDp.lkGen, 1u, __ATOMIC_ACQ_REL); // odd = writing
@@ -523,6 +531,7 @@ void publishLinkLocked(bool up, const char *why) {
         if (gDp.lk.edidLen) memcpy(gDp.lk.edid, gDp.edidBuf, gDp.lk.edidLen);
     }
 
+    invalidatePendingModeLocked();
     __atomic_fetch_add(&gDp.lkGen, 1u, __ATOMIC_ACQ_REL); // even = ready
     sm8845_usbcon_printf("[dp] link publish: up=%u seq=%u modes=%u chosen=%u (%s)\r\n",
                          gDp.lk.up, gDp.lk.seq, gDp.lk.nModes, gDp.lk.chosen, why ? why : "-");
@@ -1458,8 +1467,11 @@ void reconcileLocked(const char *why) {
 
 __attribute__((noinline))
 void applyPendingModeSwitchLocked() {
-    const int32_t req = __atomic_exchange_n(&gDp.pendingEdidMode, -1, __ATOMIC_ACQ_REL);
-    if (req < 0 || static_cast<uint32_t>(req) >= gDp.edid.modeCount) return;
+    const uint64_t pending = __atomic_fetch_and(&gDp.pendingEdidMode, kDpModeGenerationMask, __ATOMIC_ACQ_REL);
+    const uint32_t slot = static_cast<uint32_t>(pending);
+    if (!slot || slot > gDp.edid.modeCount || !gDp.lk.up) return;
+    if (!gDp.panHpd || !gDp.panOrient || !gDp.panPin) return;
+    const int32_t req = static_cast<int32_t>(slot - 1u);
     if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u) return;
     if (req == gDp.chosenEdidIdx) return;
 
@@ -1621,7 +1633,7 @@ extern "C" void opd2515_dp_init(void) {
     gDp.enableMode = 4; // Plug-and-play S3 native macOS dual display (0 boot MMIO/I2C writes until PAN HPD=1)
     gDp.trainedRateIdx = -1;
     gDp.chosenEdidIdx = -1;
-    gDp.pendingEdidMode = -1;
+    gDp.pendingEdidMode = 0;
     setStage("idle");
     gDp.lock = IOLockAlloc();
     gDp.streamLock = IOLockAlloc();
@@ -1646,6 +1658,7 @@ extern "C" void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t
     gDp.panHpd    = (hpdHigh != 0);
     gDp.panIrq    = (hpdIrq != 0);
     gDp.panRxCnt++;
+    if (prevHpd != gDp.panHpd || prevPin != pin || prevOri != orient) invalidatePendingModeLocked();
     const int32_t enMode = __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE);
     const bool isActive  = (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u);
     const bool s2Up      = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u);
@@ -1750,23 +1763,23 @@ extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {
 }
 
 extern "C" int opd2515_dp_set_mode(uint32_t index) {
-    if (!gDp.inited) return -1;
-    uint32_t up = 0u, n = 0u;
-    uint8_t edidIdx = 0xffu;
+    if (!gDp.inited || index >= OPD2515_DP_LINK_MODES) return -1;
+    uint64_t previous = __atomic_load_n(&gDp.pendingEdidMode, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0u; i < 64u; ++i) {
         const uint32_t g0 = __atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE);
         if (g0 & 1u) { IODelay(10); continue; }
-        up = gDp.lk.up;
-        n  = gDp.lk.nModes;
-        if (index < n && index < OPD2515_DP_LINK_MODES) edidIdx = gDp.linkMap[index];
+        if (!gDp.lk.up || index >= gDp.lk.nModes) return -1;
+        const uint32_t edidIdx = gDp.linkMap[index];
         __asm__ volatile("dmb ish" ::: "memory");
-        if (__atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE) == g0) break;
-        up = 0u;
+        if (__atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE) != g0 || edidIdx >= kMaxParsedModes) return -1;
+        // A port change or publication during submission invalidates the snapshot.
+        const uint64_t pending = (previous & kDpModeGenerationMask) | (edidIdx + 1u);
+        if (!__atomic_compare_exchange_n(&gDp.pendingEdidMode, &previous, pending, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -1;
+        queueDpCmd(kDpCmdSetMode);
+        return 0;
     }
-    if (!up || edidIdx == 0xffu) return -1;
-    __atomic_store_n(&gDp.pendingEdidMode, static_cast<int32_t>(edidIdx), __ATOMIC_RELEASE);
-    queueDpCmd(kDpCmdSetMode);
-    return 0;
+    return -1;
 }
 
 extern "C" void opd2515_dp_stream(bool on) {

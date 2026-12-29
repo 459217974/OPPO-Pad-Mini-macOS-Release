@@ -1636,6 +1636,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    dp_pending_test = ROOT / "tests/test_dp_pending.py"
+    if run_portable and dp_pending_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_dp_pending",
+                dp_pending_test,
+                [ROOT / "tests/dp_pending_host_test.cpp", PKG_DIR / "Opd2515Dp.cpp", PKG_DIR / "Opd2515Dp.h",
+                 PKG_DIR / "Opd2515DpProto.h"],
+            )
+        )
+
     ufs_driver_test = ROOT / "tests/test_ufs_driver.py"
     if run_portable and ufs_driver_test.is_file():
         jobs.append(
