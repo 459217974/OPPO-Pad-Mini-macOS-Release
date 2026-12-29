@@ -227,7 +227,7 @@ def gate_a_binary_audit():
     )
 
     for req_obj in (
-        *audit_mod.DISPLAY_OBJECTS,
+        *audit_mod.STRICT_FRAME_OBJECTS,
         "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
     ):
@@ -241,6 +241,7 @@ def gate_a_binary_audit():
             f"WifiNet={max_by_name['Opd2515WifiNet.o']}B, Eth={max_by_name['Opd2515Ethernet.late.o']}B, "
             f"UsbNet={max_by_name['Opd2515UsbNet.late.o']}B, BT={max_by_name['Opd2515Bluetooth.o']}B, "
             f"Power={max_by_name['Opd2515ThermalPower.o']}B, "
+            f"RamBlock={max_by_name['NativeRamBlock.late.o']}B, "
             f"Display={max(max_by_name[name] for name in audit_mod.DISPLAY_OBJECTS)}B, "
             f"AKS={max_by_name['NativeKeyStoreEvents.late.o']}B, KeyStoreProbe={max_by_name['KeyStoreProbe.o']}B "
             f"(stack budgets OK, 0 weak, 0 new chkstk)"
@@ -1612,7 +1613,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ram_block_latch",
                 latch_test,
-                [ROOT / "tests/ram_block_latch_host_test.cpp", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                [ROOT / "tests/ram_block_latch_host_test.cpp", ROOT / "tests/ram_block_open_cases.h",
+                 ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
                  PKG_DIR / "Opd2515RamLatch.h", *sorted((ROOT / "work/UniXNU/drivers/RamBlock").glob("*.[ch]*"))],
             )
         )

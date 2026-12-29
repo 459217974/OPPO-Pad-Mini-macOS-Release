@@ -2246,8 +2246,8 @@ nld_src = OUT / 'NativeLegacyDisplay.cpp'
 write_if_changed(nld_src, nld_patched)
 
 obj = OUT / 'NativeLegacyDisplay.o'
-display_stack = '-Wframe-larger-than=512'
-compile_cpp(nld_src, obj, (display_stack, '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS),
+frame_limit = '-Wframe-larger-than=512'
+compile_cpp(nld_src, obj, (frame_limit, '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS),
                           f'-DOPD2515_IOAV_TIMING_PREFERRED={IOAV_TIMING_PREFERRED}'), werror=True)
 check_object(obj.read_bytes(), 'NativeLegacyDisplay')
 print(f'NativeLegacyDisplay (Stage 5C patched): -Werror build and {TRIPLE} object audit passed')
@@ -2305,7 +2305,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 
 # 2. LegacyDisplayProbe + LegacyDisplaySupport27 + NativeGOPPresenter
 legacy_probe = KITS / 'LegacyDisplayProbe.cpp'
-compile_cpp(legacy_probe, OUT / 'LegacyDisplayProbe.o', (display_stack,))
+compile_cpp(legacy_probe, OUT / 'LegacyDisplayProbe.o', (frame_limit,))
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
 write_if_changed(support, '''// SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -3391,7 +3391,18 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      STOR_OUT / 'Opd2515RootWindows.o', root_windows_late])
 
 ram_block_orig = (ROOT / 'drivers/RamBlock/NativeRamBlock.cpp').read_text()
+# attachStore holds the gate and owns the first stage until the overlay is open.
+# Borrow one page for the header and return it zeroed before loading or pooling it.
+persist_overlay_patches = [
+    ('uint8_t *bits, bool reset = false)', 'uint8_t *bits, bool reset, uint8_t *block)'),
+    ('    uint8_t block[kBlock];', '    if (!block) return Open::Failed;'),
+]
 ram_block_patches = [
+    ('overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())',
+     'overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), stage)'),
+    ('        native_data_persist_header = static_cast<uint32_t>(overlay.header);',
+     '        if (stage) memset(stage, 0, persist::kBlock);\n'
+     '        native_data_persist_header = static_cast<uint32_t>(overlay.header);'),
     ('#include "SparseDisk.h"',
      '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"\n#include "Opd2515RamLatch.h"'),
     ('  SeedDisk big = {};',
@@ -3532,7 +3543,7 @@ direct_disk_patches = [
 ]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
-    assert old in ram_block_patched, f'NativeRamBlock patch anchor missing: {old[:60]!r}'
+    assert ram_block_patched.count(old) == 1, f'NativeRamBlock patch anchor not unique: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
 assert '__atomic_store_n(&directFailed' not in ram_block_patched, 'NativeRamBlock.cpp stops its writes without logging it'
@@ -3552,10 +3563,15 @@ for ram_header in ('SparseDisk.h', 'SeedDisk.h', 'DirectDisk.h'):
         assert ram_text.count('#pragma once\n') == 1
         ram_text = ram_text.replace('#pragma once\n', '#pragma once\n#include <stdint.h>\nstatic const uint8_t ramZeroPage[4096] = {};\n')
     write_if_changed(STOR_OUT / ram_header, ram_text)
+overlay_text = (ROOT / 'drivers/RamBlock/PersistOverlay.h').read_text()
+for old, new in persist_overlay_patches:
+    assert overlay_text.count(old) == 1, f'PersistOverlay.h patch anchor not unique: {old[:60]!r}'
+    overlay_text = overlay_text.replace(old, new, 1)
+write_if_changed(STOR_OUT / 'PersistOverlay.h', overlay_text)
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
 compile_cpp(ram_block_src, STOR_OUT / 'NativeRamBlock.o',
-            stor_flags + ('-I', str(ROOT / 'drivers/RamBlock')), werror=True)
+            stor_flags + (frame_limit, '-I', str(ROOT / 'drivers/RamBlock')), werror=True)
 ram_block_late = STOR_OUT / 'NativeRamBlock.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeRamBlock.cpp',

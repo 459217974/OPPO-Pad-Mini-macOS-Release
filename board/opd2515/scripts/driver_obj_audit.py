@@ -30,6 +30,7 @@ from typing import Iterable, Sequence
 
 DEFAULT_MAX_STACK = 512
 DISPLAY_OBJECTS = ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o")
+STRICT_FRAME_OBJECTS = (*DISPLAY_OBJECTS, "NativeRamBlock.late.o")
 _SP_PREINDEX = re.compile(r"\b(?:stp|str)\s+.*\[sp,\s*#-(0x[0-9a-f]+|\d+)\]!")
 _SP_SUB = re.compile(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)(?:,\s*lsl\s+#(0x[0-9a-f]+|\d+))?")
 
@@ -50,10 +51,6 @@ LEGACY_STACK_CEILING: dict[str, int] = {
 # Frozen legacy ___chkstk_darwin allowlist (exact function allowlist).
 LEGACY_CHKSTK_FUNCS: dict[str, set[str]] = {
     "Opd2515Stage6.o": {"__ZN12_GLOBAL__N_116micCapReadDoneCbEyjj"},
-    "NativeRamBlock.late.o": {
-        "__ZL14writeSeedChunkP26IOMemoryDescriptorImpl_bad",
-        "*",
-    },
 }
 
 # Required non-inlined MMIO helpers (must remain standalone symbols).
@@ -117,7 +114,7 @@ def _audit_one_object(
     chk_fns: set[str] = set()
     mmio_fns: dict[str, tuple[str, list[str]]] = {}
     max_seen = 0
-    display = name in DISPLAY_OBJECTS
+    full_frame = name in STRICT_FRAME_OBJECTS
     reserved = 0
 
     for line in dis_out.splitlines():
@@ -135,10 +132,10 @@ def _audit_one_object(
         if "___chkstk_darwin" in line:
             chk_fns.add(fn)
 
-        # The display compiler checks the whole frame. Match its split prologues
+        # Match the compiler's whole frame check for objects with split prologues
         # here, including registers saved before the local variable allocation.
         sub = _SP_SUB.search(line)
-        if display:
+        if full_frame:
             if sub:
                 reserved += int(sub[1], 0) << int(sub[2] or "0", 0)
             elif save := _SP_PREINDEX.search(line):
@@ -156,12 +153,11 @@ def _audit_one_object(
 
     if has_chkstk:
         allowed = LEGACY_CHKSTK_FUNCS.get(name, set())
-        if "*" not in allowed:
-            bad = sorted(chk_fns - allowed)
-            if bad or not chk_fns:
-                errs.append(
-                    f"{name}: forbidden ___chkstk_darwin (>=4KiB stack) in {bad or ['<unknown>']}"
-                )
+        bad = sorted(chk_fns - allowed)
+        if bad or not chk_fns:
+            errs.append(
+                f"{name}: forbidden ___chkstk_darwin (>=4KiB stack) in {bad or ['<unknown>']}"
+            )
 
     for req_tok in REQUIRED_MMIO_HELPERS.get(name, ()):
         if not any(req_tok in mfn for mfn in mmio_fns):

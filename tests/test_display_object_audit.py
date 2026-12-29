@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Object coverage and stack budgets for the display drivers."""
+"""Object coverage and stack budgets for drivers with split stack frames."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -51,7 +51,22 @@ class DisplayObjectTests(unittest.TestCase):
         self.assertEqual((peak, errors), (512, []))
         self.assertEqual(self.check_stack("LegacyDisplayProbe.o", "0 <_save>:\n str x19, [sp, #-16]!\n"), (16, []))
 
-    def test_gate_requires_both_display_objects(self):
+    def test_ram_block_header_page_is_not_a_local(self):
+        name = "NativeRamBlock.late.o"
+        with patch.object(self.audit.subprocess, "check_output", side_effect=[
+            " U ___chkstk_darwin\n", """\
+0000000000000000 <_attach>:
+  stp x28, x27, [sp, #-96]!
+  bl ___chkstk_darwin
+  sub sp, sp, #0x1, lsl #12
+  sub sp, sp, #96
+"""]):
+            _, peak, _, errors = self.audit._audit_one_object(Path(name), "nm", "objdump")
+        self.assertEqual(peak, 4288)
+        self.assertIn(f"{name}: _attach stack 4288 B > limit 512 B", errors)
+        self.assertTrue(any("forbidden ___chkstk_darwin" in e for e in errors))
+
+    def test_gate_requires_all_checked_objects(self):
         with tempfile.TemporaryDirectory() as td:
             build = Path(td)
             display = build / "native-legacy-display"
@@ -66,6 +81,7 @@ class DisplayObjectTests(unittest.TestCase):
                 errors = preflight.gate_a_binary_audit()
             self.assertIn(display / names[0], scan.call_args.args[0])
             self.assertIn(f"Gate A: required built object missing: {names[1]}", errors)
+            self.assertIn("Gate A: required built object missing: NativeRamBlock.late.o", errors)
 
 
 if __name__ == "__main__":

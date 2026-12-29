@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host test of the write latch of NativeRamBlock, on the source the kernel is built from.
+"""Host tests of NativeRamBlock attachment and the direct-mode write latch.
 
-Applies the ram_block_patches and direct_disk_patches of build-opd2515-drivers.py to NativeRamBlock.cpp and DirectDisk.h of
-work/UniXNU/drivers/RamBlock, cuts out the direct-mode members and runs them in tests/ram_block_latch_host_test.cpp against a store that can fail. Without a checkout
-of work/UniXNU only the replacement list itself is checked. OPD2515_RAMBLOCK_DIR names another RamBlock directory.
+Build the patched members and headers against a fallible store. Compare attachment
+with the source header from work/UniXNU/drivers/RamBlock or OPD2515_RAMBLOCK_DIR.
+Without a checkout only the replacement lists are checked.
 """
 from __future__ import annotations
 
@@ -42,7 +42,13 @@ class RamBlockLatchTests(unittest.TestCase):
         self.assertEqual(new.count("latchWrites("), 4)  # its definition, the flush, the write and the bitmap path
         self.assertNotIn("__atomic_store_n(&directFailed", new)
 
-    def test_write_latch_on_the_patched_source(self) -> None:
+    def test_open_uses_the_stage(self) -> None:
+        new = "\n".join(b for _, b in ram_block_patches())
+        self.assertIn("overlayBits, discardRequested(), stage)", new)
+        self.assertIn("if (stage) memset(stage, 0, persist::kBlock);", new)
+        self.assertIn("    uint8_t block[kBlock];", dict(ram_block_patches("persist_overlay_patches")))
+
+    def test_open_and_write_latch_on_the_patched_source(self) -> None:
         source = RAMBLOCK / "NativeRamBlock.cpp"
         if not source.is_file():
             self.skipTest("work/UniXNU/drivers/RamBlock not checked out")
@@ -55,11 +61,17 @@ class RamBlockLatchTests(unittest.TestCase):
         self.assertIsNotNone(cxx, "no C++ compiler")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            header = (RAMBLOCK / "DirectDisk.h").read_text(encoding="utf-8")
-            for old, new in ram_block_patches("direct_disk_patches"):
-                self.assertEqual(header.count(old), 1, f"anchor not unique: {old[:60]!r}")
-                header = header.replace(old, new, 1)
-            (tmp / "DirectDisk.h").write_text(header, encoding="utf-8")
+            for name, patches in (("DirectDisk.h", "direct_disk_patches"), ("PersistOverlay.h", "persist_overlay_patches")):
+                header = (RAMBLOCK / name).read_text(encoding="utf-8")
+                for old, new in ram_block_patches(patches):
+                    self.assertEqual(header.count(old), 1, f"anchor not unique: {old[:60]!r}")
+                    header = header.replace(old, new, 1)
+                (tmp / name).write_text(header, encoding="utf-8")
+            shutil.copyfile(RAMBLOCK / "PersistOverlay.h", tmp / "original_overlay.h")
+            (tmp / "ram_block_open.inc").write_text(
+                cut(text, "        persist::Open result =", "        native_data_persist_header =", False),
+                encoding="utf-8",
+            )
             (tmp / "ram_block_members.inc").write_text(
                 cut(text, "  struct StoreOps {", "  static void flushTimer(", False)
                 + cut(text, "  struct BitCommit {", "\n  };\n", True),

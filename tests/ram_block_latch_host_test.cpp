@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of the way NativeRamBlock stops its writes after a failed store command. tests/test_ram_block_latch.py cuts the
-// members under test out of NativeRamBlock.cpp, after the replacements of build-opd2515-drivers.py, into the two .inc files.
+// Exercise the generated NativeRamBlock attachment and write latch on a fallible memory store.
+// tests/test_ram_block_latch.py extracts the members under test from the patched source.
 #undef NDEBUG
 #include <cassert>
 #include <cstdarg>
@@ -159,7 +159,8 @@ class NativeRamBlock {
     StoreOps store;
     store.cached = true;
     uint8_t digest[32] = {1};
-    assert(overlay.open(store, kPages, digest, false, bits.data(), true) == persist::Open::Fresh);
+    assert(overlay.open(store, kPages, digest, false, bits.data(), true, stage.data()) == persist::Open::Fresh);
+    memset(stage.data(), 0, persist::kBlock);
     gWrites = gSyncs = 0;
   }
 
@@ -199,7 +200,10 @@ static void expectStopped(NativeRamBlock &d, const char *entry) {
   assert(native_data_persist_errors == 1);
 }
 
+#include "ram_block_open_cases.h"
+
 int main() {
+  testOverlayOpen();
   {
     NativeRamBlock d;
     assert(d.write(0, 4096 * 4, 0x11) == kIOReturnSuccess && d.flushStore(false));
