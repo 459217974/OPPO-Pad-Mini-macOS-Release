@@ -680,9 +680,9 @@ public struct OPDModifierTracker: Sendable {
     }
 
     @discardableResult
-    public mutating func consumeOneShots() -> Bool {
+    public mutating func consumeOneShots(matching mask: UInt8 = .max) -> Bool {
         var changed = false
-        for (bit, st) in states where st == .oneShot {
+        for (bit, st) in states where st == .oneShot && (bit & mask) != 0 {
             states[bit] = .off
             changed = true
         }

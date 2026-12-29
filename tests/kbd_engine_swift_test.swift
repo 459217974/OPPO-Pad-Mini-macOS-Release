@@ -415,6 +415,15 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     check(mt.toggleTap(bit: 0x08, timestamp: 2.0) == .off, "3rd tap -> off")
     _ = mt.toggleTap(bit: 0x02, timestamp: 3.0)
     check(mt.consumeOneShots() && mt.state(for: 0x02) == .off, "consumeOneShots must clear oneShot")
+
+    // Backspace uses the non-Shift one-shots, leaving Shift for the next letter.
+    mt.setState(.oneShot, for: 0x08)
+    mt.setState(.oneShot, for: 0x02)
+    mt.setState(.locked, for: 0x04)
+    check(mt.consumeOneShots(matching: 0x0C), "used Command is consumed")
+    check(mt.stickyMask() == 0x06, "unused Shift and locked Option survive Backspace")
+    check(!mt.consumeOneShots(matching: 0x0C), "no matching one-shot is left")
+    check(mt.consumeOneShots() && mt.stickyMask() == 0x04, "plain consumption keeps locks")
 }
 
 /// Without the slide gesture the key is the one the finger landed on. With it, a tap still types that

@@ -1383,10 +1383,13 @@ final class OPDMultiTouchKeyView: NSView {
                 lastCharCommitTime = now
 
             case .emitBackspace(let wordLevel):
+                // Only the held key uses sticky modifiers. Shift stays available for the next letter.
+                let applied = holder == nil ? 0 : modifierTracker.stickyMask() & ~OPDHidMod.shift
                 type(usage: OPDHidKey.backspace,
-                     sticky: modifierTracker.stickyMask() & ~OPDHidMod.shift,
+                     sticky: applied,
                      all: wordLevel ? OPDHidMod.opt : (effectiveAllMods() & ~OPDHidMod.shift),
                      takesShiftFinger: false)
+                if applied != 0 { consumeOneShotModifiersAfterKey(matching: applied) }
                 if wordLevel { delegate?.keyboardViewDidBulkDelete() }
 
             case .emitReturn:
@@ -1460,8 +1463,8 @@ final class OPDMultiTouchKeyView: NSView {
         modifierTracker.state(for: OPDHidMod.cmd) != .off || contacts.values.contains { $0.heldModBit == OPDHidMod.cmd }
     }
 
-    private func consumeOneShotModifiersAfterKey() {
-        if modifierTracker.consumeOneShots() {
+    private func consumeOneShotModifiersAfterKey(matching mask: UInt8 = .max) {
+        if modifierTracker.consumeOneShots(matching: mask) {
             invalidateKeyplaneCache()
             needsDisplay = true
         }
