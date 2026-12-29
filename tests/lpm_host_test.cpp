@@ -369,34 +369,34 @@ static void testButtonDisplay() {
     using B = ButtonDisplay;
     constexpr uint64_t key = 1000u;
     MacSignals m = {};
-    CHECK(buttonDisplay(m, key, 0) == B::None);
+    CHECK(buttonDisplay(m, key, 0, 1u) == B::None);
     macDisplayNote(m, true, 10u);
-    CHECK(buttonDisplay(m, key, 0) == B::None);
+    CHECK(buttonDisplay(m, key, 0, 1u) == B::None);
     macPowerNote(m, true, 11u);
-    CHECK(buttonDisplay(m, 0, 0) == B::None);
-    CHECK(buttonDisplay(m, key, 0) == B::RequestSleep);
-    CHECK(buttonDisplay(m, key, 4999u) == B::RequestSleep);
-    CHECK(buttonDisplay(m, key, 5000u) == B::None);
+    CHECK(buttonDisplay(m, 0, 0, 1u) == B::None);
+    CHECK(buttonDisplay(m, key, 0, 1u) == B::RequestSleep);
+    CHECK(buttonDisplay(m, key, 4999u, 1u) == B::RequestSleep);
+    CHECK(buttonDisplay(m, key, 5000u, 1u) == B::None);
 
     // An on without a corresponding off, or a cycle from one source alone, cannot relight.
     macPowerNote(m, true, 1100u);
     macDisplayNote(m, true, 1110u);
-    CHECK(buttonDisplay(m, key, 6000u) == B::None);
+    CHECK(buttonDisplay(m, key, 6000u, 1u) == B::None);
     macPowerNote(m, false, 1200u);
-    CHECK(buttonDisplay(m, key, 3000u) == B::None);
+    CHECK(buttonDisplay(m, key, 3000u, 1u) == B::None);
     macPowerNote(m, true, 1300u);
-    CHECK(buttonDisplay(m, key, 3100u) == B::None);
+    CHECK(buttonDisplay(m, key, 3100u, 1u) == B::None);
     macDisplayNote(m, false, 1400u);
     macDisplayNote(m, true, 1500u);
-    CHECK(buttonDisplay(m, key, 3200u) == B::None); // disjoint intervals
+    CHECK(buttonDisplay(m, key, 3200u, 1u) == B::None); // disjoint intervals
 
     macPowerNote(m, true, 1550u); // A repeated on cannot make disjoint intervals overlap.
-    CHECK(buttonDisplay(m, key, 3200u) == B::None);
+    CHECK(buttonDisplay(m, key, 3200u, 1u) == B::None);
 
     // A delayed old report cannot make a repeated on into a new rising edge.
     macPowerNote(m, true, 6u);
     macPowerNote(m, true, 1560u);
-    CHECK(buttonDisplay(m, key, 3210u) == B::None);
+    CHECK(buttonDisplay(m, key, 3210u, 1u) == B::None);
 
     MacSignals stale = {};
     macPowerNote(stale, true, 300u);
@@ -404,29 +404,59 @@ static void testButtonDisplay() {
     macPowerNote(stale, false, 900u);
     macPowerNote(stale, false, 1100u);
     macDisplayNote(stale, false, 1200u);
-    macDisplayNote(stale, true, 1300u);
-    macPowerNote(stale, true, 1400u);
-    CHECK(buttonDisplay(stale, key, 3500u) == B::None);
-    CHECK(buttonDisplay(stale, 800u, 3500u) == B::Relight);
+    macDisplayNote(stale, true, 1600u);
+    macPowerNote(stale, true, 1700u);
+    CHECK(buttonDisplay(stale, key, 3500u, 1u) == B::None);
+    CHECK(buttonDisplay(stale, 800u, 3500u, 1u) == B::Relight);
 
     for (const bool powerFirst : {false, true}) {
         for (const bool powerLast : {false, true}) {
             MacSignals s = m;
             macPowerNote(s, false, powerFirst ? 1600u : 1700u);
             macDisplayNote(s, false, powerFirst ? 1700u : 1600u);
-            CHECK(buttonDisplay(s, key, 3300u) == B::None);
+            CHECK(buttonDisplay(s, key, 3300u, 1u) == B::None);
             if (powerLast) macDisplayNote(s, true, 1800u);
             else macPowerNote(s, true, 1800u);
-            CHECK(buttonDisplay(s, key, 3400u) == B::None);
+            CHECK(buttonDisplay(s, key, 3400u, 1u) == B::None);
             if (powerLast) macPowerNote(s, true, 1900u);
             else macDisplayNote(s, true, 1900u);
-            CHECK(buttonDisplay(s, key, 10000u) == B::Relight);
-            CHECK(buttonDisplay(s, 1600u, 10000u) == B::None);
-            CHECK(buttonDisplay(s, 1650u, 10000u) == B::None);
-            CHECK(buttonDisplay(s, 2000u, 0) == B::RequestSleep);
-            CHECK(buttonDisplay(s, 2000u, 10000u) == B::None);
+            CHECK(buttonDisplay(s, key, 10000u, 1u) == B::Relight);
+            CHECK(buttonDisplay(s, 1600u, 10000u, 1u) == B::None);
+            CHECK(buttonDisplay(s, 1650u, 10000u, 1u) == B::None);
+            CHECK(buttonDisplay(s, 2000u, 0, 1u) == B::RequestSleep);
+            CHECK(buttonDisplay(s, 2000u, 10000u, 1u) == B::None);
             macPowerNote(s, false, 2100u);
-            CHECK(buttonDisplay(s, key, 10000u) == B::None);
+            CHECK(buttonDisplay(s, key, 10000u, 1u) == B::None);
+        }
+    }
+
+    // The first rise, rather than a late read or a repeated on, ends the shared blank.
+    for (const uint64_t scale : {1ULL, 24000ULL}) {
+        for (const uint64_t after : {749ULL, 750ULL, 751ULL, 3800ULL}) {
+            for (const uint64_t width : {1ULL, 20ULL, 29ULL, 30ULL, 31ULL, 500ULL}) {
+                MacSignals pulse = {};
+                const uint64_t press = key * scale;
+                const uint64_t rise = press + after * scale;
+                macPowerNote(pulse, true, 1u);
+                macDisplayNote(pulse, true, 2u);
+                macPowerNote(pulse, false, rise - width * scale - 1);
+                macDisplayNote(pulse, false, rise - width * scale);
+                macPowerNote(pulse, true, rise);
+                macDisplayNote(pulse, true, rise + scale);
+                macPowerNote(pulse, true, rise + 2000 * scale);
+                const auto expected = after >= 750u && width >= 30u ? B::Relight : B::None;
+                CHECK(buttonDisplay(pulse, press, 9000u, scale) == expected);
+                CHECK(buttonDisplay(pulse, press, 9000u, 0u) == B::None);
+                CHECK(beginMacSignal(pulse.power));
+                CHECK(buttonDisplay(pulse, press, 9000u, scale) == B::None);
+                CHECK(beginMacSignal(pulse.display));
+                CHECK(!beginMacSignal(pulse.power));
+                endMacSignal(pulse.power);
+                endMacSignal(pulse.power);
+                CHECK(buttonDisplay(pulse, press, 9000u, scale) == B::None);
+                endMacSignal(pulse.display);
+                CHECK(buttonDisplay(pulse, press, 9000u, scale) == expected);
+            }
         }
     }
 }

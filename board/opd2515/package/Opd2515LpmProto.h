@@ -486,6 +486,7 @@ struct MacSignalLog {
     uint64_t offAt;
     uint64_t roseAt; // first on after an off, excluding repeated reports
     uint64_t fellAt; // first off after an on
+    uint32_t writers;
     uint32_t ons;
     uint32_t offs;
 };
@@ -495,6 +496,16 @@ struct MacSignals {
     MacSignalLog display;      // powerd's display state, from kern.opd2515.mac_display
     int32_t displayState = -1; // -1 until the first write
 };
+
+// Start before sampling the clock. Overlapping reports from the same source
+// cannot establish the order of edges, even if their final timestamps agree.
+inline bool beginMacSignal(MacSignalLog &s) {
+    return __atomic_fetch_add(&s.writers, 1u, __ATOMIC_SEQ_CST) == 0u;
+}
+
+inline void endMacSignal(MacSignalLog &s) {
+    __atomic_fetch_sub(&s.writers, 1u, __ATOMIC_SEQ_CST);
+}
 
 inline void macSignalNote(MacSignalLog &s, bool on, uint64_t at) {
     auto *stamp = on ? &s.onAt : &s.offAt;
@@ -535,8 +546,18 @@ inline bool macRelights(const MacSignals &s, bool noGraphics, bool lidClosed) {
 // the same dark interval, strictly after the press and before either "on".
 enum class ButtonDisplay : uint8_t { None, RequestSleep, Relight };
 
-inline ButtonDisplay buttonDisplay(const MacSignals &s, uint64_t buttonAt, uint64_t ageMs) {
-    if (!buttonAt || __atomic_load_n(&s.displayState, __ATOMIC_ACQUIRE) != 1) return ButtonDisplay::None;
+// The control app waits for the session transition before asking for display
+// sleep. A short pulse during the transition does not count as a wake.
+constexpr uint32_t kButtonDisplayDelayMs = 750u;
+constexpr uint32_t kButtonDisplayOverlapMs = 30u;
+
+inline ButtonDisplay buttonDisplay(const MacSignals &s, uint64_t buttonAt, uint64_t ageMs, uint64_t ticksPerMs) {
+    const auto stable = [&] {
+        return !__atomic_load_n(&s.power.writers, __ATOMIC_SEQ_CST) &&
+               !__atomic_load_n(&s.display.writers, __ATOMIC_SEQ_CST) &&
+               __atomic_load_n(&s.displayState, __ATOMIC_ACQUIRE) == 1;
+    };
+    if (!buttonAt || !ticksPerMs || !stable()) return ButtonDisplay::None;
     const uint64_t wsOff = __atomic_load_n(&s.power.offAt, __ATOMIC_SEQ_CST);
     const uint64_t pdOff = __atomic_load_n(&s.display.offAt, __ATOMIC_SEQ_CST);
     const uint64_t wsOn = __atomic_load_n(&s.power.onAt, __ATOMIC_SEQ_CST);
@@ -545,7 +566,7 @@ inline ButtonDisplay buttonDisplay(const MacSignals &s, uint64_t buttonAt, uint6
     // The display work loop and powerd can publish on different threads.
     // A partial snapshot cannot authorize a delayed request or a relight.
     const auto current = [&] {
-        return __atomic_load_n(&s.displayState, __ATOMIC_ACQUIRE) == 1 &&
+        return stable() &&
                wsOn == __atomic_load_n(&s.power.onAt, __ATOMIC_SEQ_CST) &&
                pdOn == __atomic_load_n(&s.display.onAt, __ATOMIC_SEQ_CST) &&
                wsOff == __atomic_load_n(&s.power.offAt, __ATOMIC_SEQ_CST) &&
@@ -556,9 +577,12 @@ inline ButtonDisplay buttonDisplay(const MacSignals &s, uint64_t buttonAt, uint6
     const uint64_t pdFall = __atomic_load_n(&s.display.fellAt, __ATOMIC_SEQ_CST);
     const uint64_t wsRise = __atomic_load_n(&s.power.roseAt, __ATOMIC_SEQ_CST);
     const uint64_t pdRise = __atomic_load_n(&s.display.roseAt, __ATOMIC_SEQ_CST);
+    const uint64_t dark = wsFall > pdFall ? wsFall : pdFall;
+    const uint64_t light = wsRise < pdRise ? wsRise : pdRise;
     if (wsFall > buttonAt && pdFall > buttonAt && wsFall <= wsOff && pdFall <= pdOff &&
         wsRise > wsOff && pdRise > pdOff && wsRise <= wsOn && pdRise <= pdOn &&
-        wsRise > pdFall && pdRise > wsFall && current()) return ButtonDisplay::Relight;
+        light > dark && light - buttonAt >= kButtonDisplayDelayMs * ticksPerMs &&
+        light - dark >= kButtonDisplayOverlapMs * ticksPerMs && current()) return ButtonDisplay::Relight;
     return ButtonDisplay::None;
 }
 

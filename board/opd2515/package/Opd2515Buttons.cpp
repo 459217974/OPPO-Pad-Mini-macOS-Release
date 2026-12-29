@@ -759,6 +759,8 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
 extern "C" bool opd2515_buttons_system_sleep(void) {
     if (!gScreenLock) return false;
     IOLockLock(gScreenLock);
+    // Even an already dark panel enters a different wake cycle here.
+    __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
     const bool change = __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u;
     if (change) {
         applyScreenOffHardwareLocked(true, "system sleep", true);

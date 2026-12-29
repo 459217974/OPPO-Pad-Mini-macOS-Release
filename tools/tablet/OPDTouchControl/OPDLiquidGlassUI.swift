@@ -28,7 +28,7 @@ private enum OPDButtonDisplay {
         let token = request()
         guard token > 0, token != lastRequest else { return }
         lastRequest = token
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(750)) {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
             task.arguments = ["displaysleepnow"]

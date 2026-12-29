@@ -127,6 +127,7 @@ void opd2515_fb_notify_blank_suppressed(void);
 void native_legacy_draw_kept_blank(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 bool opd2515_buttons_system_sleep(void);
+void opd2515_buttons_cancel_display_request(void);
 bool opd2515_buttons_follow_mac_display(bool on);
 void opd2515_wifi_chip_wake(void);
 int  opd2515_deep_begin(bool chargeEnded, bool usbHalted, bool net, bool test, uint32_t sec);
@@ -1946,6 +1947,7 @@ static IOReturn sysCapability(void *, void *, UInt32 type, IOService *, void *ar
     const auto *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
     const bool graphics = (p->toCapabilities & kIOPMSystemCapabilityGraphics) != 0u;
     __atomic_store_n(&gSys.noGraphics, graphics ? 0u : 1u, __ATOMIC_RELEASE);
+    if (!graphics) opd2515_buttons_cancel_display_request();
     if (graphics) {
         __atomic_store_n(&gSys.lit, 1u, __ATOMIC_RELEASE);
         idleMacMayBeOn();
@@ -2437,7 +2439,9 @@ extern "C" bool opd2515_idle_sleep_button_display(uint64_t buttonAt, bool religh
         __atomic_load_n(&gSys.wakeDue, __ATOMIC_SEQ_CST) || opd2515_sys_asleep() ||
         opd2515_lpm_is_sleeping() || opd2515_sys_sleep_on_its_way() || opd2515_sensors_lid_closed() != 0) return false;
     using Action = opd2515_lpm::ButtonDisplay;
-    const auto action = opd2515_lpm::buttonDisplay(gIdle.mac, buttonAt, msSince(buttonAt, mach_absolute_time()));
+    uint64_t ticksPerMs = 0;
+    nanoseconds_to_absolutetime(1000000ULL, &ticksPerMs);
+    const auto action = opd2515_lpm::buttonDisplay(gIdle.mac, buttonAt, msSince(buttonAt, mach_absolute_time()), ticksPerMs);
     return action == (relight ? Action::Relight : Action::RequestSleep);
 }
 
@@ -2530,13 +2534,17 @@ static void idleOnSignal(bool on) {
 
 // WindowServer asks the built-in display for power, on its own thread, which may hold the user client's lock.
 extern "C" void opd2515_idle_sleep_on_power(bool on) {
+    if (!opd2515_lpm::beginMacSignal(gIdle.mac.power)) opd2515_buttons_cancel_display_request();
     opd2515_lpm::macPowerNote(gIdle.mac, on, mach_absolute_time());
+    opd2515_lpm::endMacSignal(gIdle.mac.power);
     idleOnSignal(on);
 }
 
 // powerd's display state
 extern "C" void opd2515_idle_sleep_on_display(bool on) {
+    if (!opd2515_lpm::beginMacSignal(gIdle.mac.display)) opd2515_buttons_cancel_display_request();
     opd2515_lpm::macDisplayNote(gIdle.mac, on, mach_absolute_time());
+    opd2515_lpm::endMacSignal(gIdle.mac.display);
     idleOnSignal(on);
 }
 
