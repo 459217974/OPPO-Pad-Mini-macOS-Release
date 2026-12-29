@@ -1148,6 +1148,19 @@ static void testDirectTouchIPadOSSystemAndEditGesturesFourWay() {
             processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, t + 72);
         }
 
+        // A lift and a new contact can share a frame, with distinct slots.
+        // The second contact must reach the app even if the first began at an edge.
+        int32_t replacementId = 1;
+        logicalToPhysPx(maxX / 2, 16, rot, px, py);
+        processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 1720u);
+        logicalToPhysPx(maxX / 2, maxY / 2, rot, px, py);
+        GestureOutput replaced = processGestureFrame(g, kModeTouch, 1, &px, &py, &replacementId, 1728u);
+        assert(replaced.keyAction == kGestKeyNone && !replaced.suppressDirectTouch && !replaced.cancelDirectTouch);
+        logicalToPhysPx(maxX / 2, maxY / 2 + 12, rot, px, py);
+        GestureOutput moved = processGestureFrame(g, kModeTouch, 1, &px, &py, &replacementId, 1736u);
+        assert(moved.keyAction == kGestKeyNone && !moved.suppressDirectTouch && !moved.cancelDirectTouch);
+        processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 1744u);
+
         // 9. Normal center 1-finger tap passes straight through unsuppressed!
         logicalToPhysPx(maxX / 2, maxY / 2, rot, px, py);
         GestureOutput normal = processGestureFrame(g, kModeTouch, 1, &px, &py, id1, 1800u);

@@ -1026,7 +1026,7 @@ inline void processDirectSystemGestures(
         } else if (cy <= topBand) {
             g.directEdgeZone = (cx >= (logMaxX * 2) / 3) ? 2u : 3u; // Top-Right CC vs Top-Left Notif
         }
-    } else if (count == 1u && g.directEdgeZone != 0u) {
+    } else if (count == 1u && sameSet && g.directEdgeZone != 0u) {
         const int32_t dx = cx - g.directEdgeStartX;
         const int32_t dy = cy - g.directEdgeStartY;
         const int32_t adx = iabs32(dx);
@@ -1104,7 +1104,8 @@ inline void processDirectSystemGestures(
         g.directEdgeClaimed = false;
         g.directEdgeFired = false;
         g.directHomePauseMs = 0;
-    } else if (count >= 2u && g.directEdgeZone != 0u) {
+    } else if (count != 0u && g.directEdgeZone != 0u) {
+        // A replacement contact cannot continue a screen-edge gesture.
         g.directEdgeZone = 0;
         g.directEdgeClaimed = false;
         g.directEdgeFired = false;
