@@ -1315,8 +1315,7 @@ struct Opd2515Battery : BatteryPollFixture {
         }
 
         constexpr uint32_t kPackProps = 0x3fcu; // kPollList[2]..[9]: a value not read yet must not count as 0 mAh
-        if ((validMask & kPackProps) == kPackProps && vals[6] > 0 && vals[7] >= 0 && vals[8] > 0 && vals[9] > 0 &&
-            opd2515_battery::packTemperatureValid(temp)) {
+        if ((validMask & kPackProps) == kPackProps && vals[6] > 0 && vals[7] >= 0 && vals[8] > 0 && vals[9] > 0) {
             publishPack({pct, mv, ma, temp, vals[6] / 1000, vals[9] / 1000, vals[8] / 1000, vals[7],
                          opd2515_battery::packFull(has(0) && vals[0] == 4, pct)});
         }

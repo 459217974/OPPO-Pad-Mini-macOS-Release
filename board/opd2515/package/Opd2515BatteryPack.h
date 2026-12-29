@@ -37,8 +37,10 @@ constexpr bool packFull(bool firmwareSaysFull, int64_t percent) { return firmwar
 template <class Put>
 void describePack(const PackReading &r, Put &&put) {
     put("Serial", static_cast<const char *>(kPackSerial));
-    put("Temperature", r.centiC);
-    put("VirtualTemperature", r.centiC);
+    if (packTemperatureValid(r.centiC)) {
+        put("Temperature", r.centiC);
+        put("VirtualTemperature", r.centiC);
+    }
     put("Voltage", r.mv);
     put("AverageCurrent", r.ma);
     put("InstantAmperage", r.ma);

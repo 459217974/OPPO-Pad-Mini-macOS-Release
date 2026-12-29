@@ -56,6 +56,26 @@ void testReadingsOutOfRange() {
     assert(!packTemperatureValid(-2000) && !packTemperatureValid(8000) && !packTemperatureValid(-27315));
 }
 
+void testPackTemperatureFields() {
+    Dict expected = describe(kCharged);
+    assert(expected.numbers.erase("Temperature") == 1);
+    assert(expected.numbers.erase("VirtualTemperature") == 1);
+    const int64_t invalid[] = {-2000, 8000, -27315, 65535};
+    for (const auto temp : invalid) {
+        PackReading r = kCharged;
+        r.centiC = temp;
+        const Dict d = describe(r);
+        assert(d.numbers == expected.numbers && d.strings == expected.strings);
+    }
+    const int64_t valid[] = {-1999, 0, 7999};
+    for (const auto temp : valid) {
+        PackReading r = kOnBattery;
+        r.centiC = temp;
+        const Dict d = describe(r);
+        assert(d.numbers.at("Temperature") == temp && d.numbers.at("VirtualTemperature") == temp);
+    }
+}
+
 void testFullAgreesWithStateOfCharge() {
     assert(packFull(true, 99) && packFull(false, 100));
     assert(!packFull(false, 91)); // still on the charger, the menu bar shows 100 %
@@ -65,6 +85,7 @@ void testFullAgreesWithStateOfCharge() {
 
 int main() {
     testReadingsOutOfRange();
+    testPackTemperatureFields();
     testFullAgreesWithStateOfCharge();
     testWhatPowerdNeeds();
     testHealthRecordHasASerialNumber();
