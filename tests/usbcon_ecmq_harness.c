@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#define os_atomic_inc(p, order) (++*(p))
 #define os_atomic_load(p, order) (*(p))
 #define os_atomic_store(p, v, order) (*(p) = (v))
 
@@ -270,7 +271,7 @@ struct traffic {
 	uint32_t take_per_round;   /* en1 frames per round, 0 for all */
 	bool host_reads;
 	uint32_t bad;
-	uint64_t refused;          /* sends refused by a full ring: ENOBUFS, the stack sends them again */
+	uint64_t refused;          /* the host model retries a refused submission on its next round */
 };
 
 static void
@@ -349,6 +350,7 @@ reset_all(void)
 	memset(&u, 0, sizeof(u));
 	memset(sim, 0, sizeof(sim));
 	memset(&ecmq, 0, sizeof(ecmq));
+	ecm_tx_precondition = ecm_tx_ring_full = 0;
 	ecmq.depth = 1u;
 	ecmq.va = q_area;
 	ecmq.pa = (uint64_t)(uintptr_t)q_area;
@@ -379,10 +381,48 @@ run_traffic(struct traffic *tr, uint32_t max_rounds)
 	return r;
 }
 
+static void
+check_refusals(uint64_t precondition, uint64_t full)
+{
+	uint64_t counters[3] = { UINT64_MAX, UINT64_MAX, 23 };
+	sm8845_usbnet_get_tx_refused(counters);
+	CHECK(counters[0] == precondition && counters[1] == full && counters[2] == 23);
+}
+
+static void
+tx_refusals(void)
+{
+	uint8_t b[64] = { 0 };
+	reset_all();
+	check_refusals(0, 0);
+	CHECK(sm8845_usbnet_set_depth(32) == 0);
+	u.ecm_alt = 0;
+	CHECK(!sm8845_usbnet_tx(b, sizeof(b)));
+	u.ecm_alt = 1;
+	CHECK(!sm8845_usbnet_tx(NULL, sizeof(b)));
+	CHECK(!sm8845_usbnet_tx(b, 13));
+	CHECK(!sm8845_usbnet_tx(b, ECM_FRAME_CAP + 1u));
+	check_refusals(4, 0);
+	for (unsigned i = 0; i < 128u; i++) {
+		CHECK(sm8845_usbnet_tx(b, sizeof(b)));
+	}
+	check_refusals(4, 0);
+	CHECK(!sm8845_usbnet_tx(b, sizeof(b)));
+	check_refusals(4, 1);
+	CHECK(ecm_tx_drop == 5 && ecm_tx_head - ecm_tx_tail == 128u);
+	CHECK(sm8845_usbnet_set_depth(1) == 0);
+	CHECK(!sm8845_usbnet_tx(b, sizeof(b)));
+	check_refusals(4, 2);
+	CHECK(ecm_tx_drop == 6);
+	reset_all();
+	check_refusals(0, 0);
+}
+
 int
 main(void)
 {
-	/* 1. Off (the default): one frame each way per round, 32 places in the send ring. */
+	tx_refusals();
+	/* 1. Depth 1 sends one frame each way per round with 32 places in the send ring. */
 	reset_all();
 	CHECK(sm8845_usbnet_get_depth() == 1u);
 	{
@@ -398,6 +438,7 @@ main(void)
 			ok += (uint32_t)sm8845_usbnet_tx(b, 60);
 		}
 		CHECK(ok == 32u && ecm_tx_drop - drop0 == 8u);
+		check_refusals(0, tr.refused + 8u);
 	}
 
 	/* 2. Depth 32: both ways at once, 32 frames per round, every frame whole and in order. */
@@ -488,6 +529,7 @@ main(void)
 		}
 		CHECK(ecmq.timeouts == ECMQ_ROW_LIMIT && ecmq.fallbacks == 1u && sm8845_usbnet_get_depth() == 1u);
 		CHECK(ecm_tx_drop - tr.refused == 3u * 32u);
+		check_refusals(0, tr.refused);
 		CHECK(u.ep[P_ECM_IN].busy && !ecmq.in_q); /* the next frame went out the old way */
 		CHECK(strcmp(ecmq.why, "IN lists time out") == 0);
 	}

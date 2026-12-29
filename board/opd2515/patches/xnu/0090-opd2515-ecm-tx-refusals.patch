@@ -1,0 +1,59 @@
+usbcon: count CDC-ECM send refusals before submission
+
+Separate a missing precondition from a full transmit ring at the two
+return sites. The total drop count also includes transfer errors.
+
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2721,24 +2721,36 @@
+ }
+
++static uint64_t ecm_tx_precondition, ecm_tx_ring_full;
++
++void sm8845_usbnet_get_tx_refused(uint64_t out[2]);
++void
++sm8845_usbnet_get_tx_refused(uint64_t out[2])
++{
++	out[0] = os_atomic_load(&ecm_tx_precondition, relaxed);
++	out[1] = os_atomic_load(&ecm_tx_ring_full, relaxed);
++}
++
+ int sm8845_usbnet_tx(const void *buf, uint32_t len);
+ int
+ sm8845_usbnet_tx(const void *buf, uint32_t len)
+ {
+-	if (!sm8845_usbnet_active() || ecm_tx_ring == NULL || buf == NULL || len < 14u || len > ECM_FRAME_CAP) {
+-		ecm_tx_drop++;
+-		return 0;
+-	}
+-	uint32_t head = os_atomic_load(&ecm_tx_head, relaxed);
+-	uint32_t tail = os_atomic_load(&ecm_tx_tail, acquire);
+-	if ((head - tail) >= ecm_tx_places()) {
+-		ecm_tx_drop++;
+-		return 0;
+-	}
+-	struct ecm_slot *sl = &ecm_tx_ring[head & (ECM_RING_SLOTS - 1)];
+-	sl->len = len;
+-	memcpy(sl->data, buf, len);
+-	os_atomic_store(&ecm_tx_head, head + 1u, release);
+-	return 1;
++	if (!sm8845_usbnet_active() || ecm_tx_ring == NULL || buf == NULL || len < 14u || len > ECM_FRAME_CAP) {
++		ecm_tx_drop++;
++		os_atomic_inc(&ecm_tx_precondition, relaxed);
++		return 0;
++	}
++	uint32_t head = os_atomic_load(&ecm_tx_head, relaxed);
++	uint32_t tail = os_atomic_load(&ecm_tx_tail, acquire);
++	if ((head - tail) >= ecm_tx_places()) {
++		ecm_tx_drop++;
++		os_atomic_inc(&ecm_tx_ring_full, relaxed);
++		return 0;
++	}
++	struct ecm_slot *sl = &ecm_tx_ring[head & (ECM_RING_SLOTS - 1)];
++	sl->len = len;
++	memcpy(sl->data, buf, len);
++	os_atomic_store(&ecm_tx_head, head + 1u, release);
++	return 1;
+ }
+
+ uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);

@@ -49,6 +49,7 @@ void     sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filt
                                  uint64_t *rx_ok, uint64_t *rx_drop, uint64_t *rx_bytes);
 uint32_t sm8845_usbnet_get_depth(void);
 int      sm8845_usbnet_set_depth(uint32_t depth);
+void     sm8845_usbnet_get_tx_refused(uint64_t out[2]);
 void     sm8845_usbnet_get_queue(uint32_t *depth, uint32_t *fallbacks, const char **why, uint64_t out[9]);
 void     sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -185,7 +186,13 @@ public:
         return sent ? 0u : static_cast<UInt32>(ENOBUFS);
     }
 
+    // The link snapshot and queue report use separate stack frames.
     void printStatus() const {
+        printLink();
+        printQueue();
+    }
+
+    __attribute__((noinline)) void printLink() const {
         uint32_t act = 0, alt = 0, flt = 0;
         uint64_t txOk = 0, txDrp = 0, txB = 0, rxOk = 0, rxDrp = 0, rxB = 0;
         sm8845_usbnet_get_stats(&act, &alt, &flt, &txOk, &txDrp, &txB, &rxOk, &rxDrp, &rxB);
@@ -225,10 +232,9 @@ public:
             (unsigned long long)fRxDelivered, (unsigned long long)rxOk, (unsigned long long)rxDrp,
             (unsigned long long)fRxErrs, (unsigned long long)rxB, fLastRxEth, fLastRxLen);
         sm8845_usbcon_printf("[net] en1 rx thread: lazy=%u step=%u ms looks=%llu\r\n", opd2515_usbnet_lazy, fStepMs, (unsigned long long)fLooks);
-        printQueue();
     }
 
-    static void printQueue() {
+    __attribute__((noinline)) static void printQueue() {
         uint32_t depth = 0, fallbacks = 0;
         const char *why = nullptr;
         uint64_t q[9] = {};
@@ -238,6 +244,10 @@ public:
             depth, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3],
             (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6], (unsigned long long)q[7],
             (unsigned long long)q[8], fallbacks, why ? " last=" : "", why ? why : "");
+        uint64_t refused[2];
+        sm8845_usbnet_get_tx_refused(refused);
+        sm8845_usbcon_printf("[net] usb tx refused: precondition=%llu ring_full=%llu\r\n",
+                             (unsigned long long)refused[0], (unsigned long long)refused[1]);
     }
 
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
