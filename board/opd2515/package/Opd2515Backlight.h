@@ -52,5 +52,61 @@ constexpr uint32_t wakeLevel(uint32_t target) { return target ? clampDbv(target)
 constexpr bool resendsAfterWake(uint32_t wakeSent, uint32_t target) {
     return wakeSent != 0u && wakeLevel(target) != wakeSent;
 }
+// A completed panel restore bypasses the slider worker. Publish it only while it is still the requested level.
+constexpr bool publishesRestore(uint32_t restored, uint32_t target, bool screenOff) {
+    return restored != 0u && restored == target && !screenOff;
+}
+
+// A blank and a low nonzero request can have the same target but differ on
+// wake. Compare the whole request so a wake cannot erase either update.
+struct Levels {
+    uint32_t target;
+    uint16_t kept;
+    uint16_t percent;
+};
+
+class BacklightState {
+    static constexpr uint64_t pack(uint32_t target, uint32_t kept, uint32_t percent) {
+        return uint64_t(target) | (uint64_t(kept) << 32) | (uint64_t(percent) << 48);
+    }
+    static constexpr Levels unpack(uint64_t value) {
+        return {uint32_t(value), uint16_t(value >> 32), uint16_t(value >> 48)};
+    }
+    uint64_t value = pack(dbv(55), dbv(55), 55);
+    uint64_t load() const { return __atomic_load_n(&value, __ATOMIC_ACQUIRE); }
+    bool update(uint64_t &old, uint64_t next) {
+        return old == next || __atomic_compare_exchange_n(&value, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+public:
+    Levels read() const { return unpack(load()); }
+    bool request(uint32_t level, bool blank) {
+        uint64_t old = load();
+        for (;;) {
+            const Levels before = unpack(old);
+            const bool changed = before.target != level;
+            const uint32_t pct = changed ? pctFromDbv(level) : before.percent;
+            if (update(old, pack(level, keptLevel(blank, level, before.kept), pct))) return changed;
+        }
+    }
+    uint32_t restore() {
+        uint64_t old = load();
+        for (;;) {
+            const Levels before = unpack(old);
+            const uint32_t level = wakeLevel(before.kept);
+            if (before.target == level || update(old, pack(level, before.kept, pctFromDbv(level)))) return level;
+        }
+    }
+    // HBM is diagnostic and leaves the next ordinary wake level alone.
+    void diagnostic(uint32_t level, bool hbm) {
+        uint64_t old = load();
+        for (;;) {
+            const Levels before = unpack(old);
+            const uint32_t pct = (level * 100u + kMaxDbv / 2u) / kMaxDbv;
+            const uint32_t kept = level > kMaxDbv ? kMaxDbv : level;
+            if (update(old, pack(level, hbm ? before.kept : kept,
+                                 hbm ? before.percent : (pct > 100u ? 100u : pct)))) return;
+        }
+    }
+};
 
 }

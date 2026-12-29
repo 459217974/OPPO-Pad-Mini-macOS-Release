@@ -202,6 +202,7 @@ constexpr uint32_t kMaskBlSet   = 1u << 5;
 constexpr uint32_t kMaskFpsSet  = 1u << 6;
 constexpr uint32_t kMaskUlpsTest = 1u << 7;
 constexpr uint32_t kMaskHbmSet  = 1u << 8;
+constexpr uint32_t kMaskBlPublish = 1u << 9;
 
 static inline uint64_t pteLeafRo(uint64_t pa) {
     // 4 KiB page leaf: valid|page, AF=1, OSH=2, AP=RO(3), AttrIndx=0(NC), nG=1, UXN|PXN
@@ -344,12 +345,30 @@ bool bankTranslates() {
 
 static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
-static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
-static volatile int32_t  gBlCurPct  = 55;
+static opd2515_bl::BacklightState gBacklightState;
 // The level the last wake sent, until the display counts as on (opd2515_dpu_screen_on_done); 0 otherwise.
 static volatile uint32_t gBlWakeSent = 0u;
-// The level the next wake restores: macOS's last one that was not a zero (opd2515_bl::keptLevel).
-static volatile uint32_t gBlKept = opd2515_bl::dbv(55);
+// Only a completed wake may update IODisplayParameters without another DSI write.
+static volatile uint32_t gBlRestored = 0u;
+// One retry per failed level, driven only by another matching macOS request.
+// The low bits identify the worker action. A consumed ticket stays spent
+// until a successful write, another target, or a panel transition.
+static uint32_t gBlRetry;
+
+void offerBlRetry(uint32_t level, uint32_t action) {
+    if (!level || level > opd2515_bl::kMaxDbv || gBacklightState.read().target != level) return;
+    uint32_t empty = 0u;
+    (void)__atomic_compare_exchange_n(&gBlRetry, &empty, (level << 16) | action, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+uint32_t takeBlRetry(uint32_t level) {
+    uint32_t ticket = __atomic_load_n(&gBlRetry, __ATOMIC_ACQUIRE);
+    if ((ticket >> 16) != level || !__atomic_compare_exchange_n(&gBlRetry, &ticket, ~0u, false,
+                                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0u;
+    return ticket & (kMaskBlSet | kMaskBlPublish);
+}
+
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsSelected = 120u; // the macOS display mode
 static volatile uint32_t gFpsVariable = 0u;   // ProMotion in effect (opd2515_disp::variableActive): automatic refresh may lower the panel
@@ -1391,17 +1410,21 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     const uint32_t cap = allowHbm ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
     // The power button uses zero to blank the OLED on the original driver.
     if ((level && opd2515_buttons_is_screen_off()) ||
-        level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE)) return;
-    if (level > cap) level = cap;
+        level != gBacklightState.read().target) return;
     if (gDsiLock) IOLockLock(gDsiLock);
-    if (gPanelAsleep) {
+    // A queued slider write can wait through a complete sleep and wake.
+    if (gPanelAsleep || opd2515_dispgate::isClosed(gMdss) ||
+        (level && opd2515_buttons_is_screen_off()) ||
+        level != gBacklightState.read().target) {
         if (gDsiLock) IOLockUnlock(gDsiLock);
         return;
     }
+    if (level > cap) level = cap;
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
     IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
     if (!dsiMap || !pktMap) {
+        if (!allowHbm) offerBlRetry(level, kMaskBlSet);
         sm8845_usbcon_printf("[dpu] bl: map failed\r\n");
         if (dsiMap) dsiMap->release();
         if (pktMap) pktMap->release();
@@ -1420,10 +1443,14 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     sm8845_usbcon_printf("\r\n[dpu] %s: sending BOE XN254 DCS 0x51 level=%u (0x%02x %02x)\r\n",
                          allowHbm ? "hbm" : "bl", level, hi, lo);
     const bool sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
+    if (sent) {
+        __atomic_store_n(&gBlRestored, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBlRetry, 0u, __ATOMIC_RELEASE);
+    } else if (!allowHbm) offerBlRetry(level, kMaskBlSet);
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
-    if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
+    if (sent && level && !allowHbm && level == gBacklightState.read().target)
         opd2515_backlight_publish(level);
 }
 
@@ -1458,9 +1485,16 @@ bool wakeMissesLocked(volatile uint8_t *dsi, bool answered) {
     return miss != kNoMiss;
 }
 
-bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
+bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyIfOwed = false) {
     if (gDsiLock) IOLockLock(gDsiLock);
+    // A newer panel transition cancels a wake waiting for the display's power.
+    if (onlyIfOwed && !gWakeOwed) {
+        if (gDsiLock) IOLockUnlock(gDsiLock);
+        return false;
+    }
     gWakeOwed = false;
+    __atomic_store_n(&gBlRetry, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlRestored, 0u, __ATOMIC_RELEASE);
     // The power key can wake the panel between two stages of a system sleep, before that sleep has given the display its power back.
     if (opd2515_dispgate::isClosed(gMdss) && (sleepIn || powerBackLocked() < 0)) {
         if (!sleepIn) {
@@ -1528,13 +1562,8 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
             (void)sendFpsBatchLocked(__atomic_load_n(&gFpsSelected, __ATOMIC_ACQUIRE), FpsSend::Now);
         recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
-        // The level macOS last asked for, also while the display was off, leaving out the zero of its display-off. It is
-        // written back only if no request replaced it meanwhile; such a request is sent by opd2515_dpu_screen_on_done().
-        uint32_t raw = __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
-        const uint32_t lvl = opd2515_bl::wakeLevel(__atomic_load_n(&gBlKept, __ATOMIC_ACQUIRE));
+        const uint32_t lvl = gBacklightState.restore();
         const int32_t pct = static_cast<int32_t>(opd2515_bl::pctFromDbv(lvl));
-        if (raw != lvl && __atomic_compare_exchange_n(&gBlTarget, &raw, lvl, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlWakeSent, lvl, __ATOMIC_RELEASE);
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
         bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
@@ -1556,6 +1585,8 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         : gPanelResult.dcsMask == 7u && active == 0;
     if (complete && cleanCycle) gPanelResult.lastFailure = "none";
     const bool dark = !sleepIn && wakeMissesLocked(dsi, complete);
+    if (!sleepIn && complete && !dark)
+        __atomic_store_n(&gBlRestored, __atomic_load_n(&gBlWakeSent, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -1601,11 +1632,19 @@ void runProbeMask(uint32_t mask) {
         if (!gPanelAsleep) runDsiDcsRead();
         if (gDsiLock) IOLockUnlock(gDsiLock);
     }
+    if (mask & kMaskBlPublish) {
+        const uint32_t restored = __atomic_load_n(&gBlRestored, __ATOMIC_ACQUIRE);
+        if (opd2515_bl::publishesRestore(restored, gBacklightState.read().target,
+                                         opd2515_buttons_is_screen_off() != 0)) {
+            opd2515_backlight_publish(restored);
+            mask &= ~kMaskBlSet;   // the panel already has this level
+        }
+    }
     if (mask & kMaskBlSet) {
-        runDsiBacklight(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE), false);
+        runDsiBacklight(gBacklightState.read().target, false);
     }
     if (mask & kMaskHbmSet) {
-        runDsiBacklight(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE), true);
+        runDsiBacklight(gBacklightState.read().target, true);
     }
     if (mask & kMaskFpsSet) {
         (void)runDsiFpsSwitch(__atomic_load_n(&gFpsTarget, __ATOMIC_ACQUIRE), true);
@@ -1635,6 +1674,8 @@ void launchWorker(uint32_t mask) {
     if (kernel_thread_start(dpuProbeWorker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     } else {
+        const uint32_t pending = __atomic_load_n(&gProbeMask, __ATOMIC_ACQUIRE) & (kMaskBlSet | kMaskBlPublish);
+        if (pending) offerBlRetry(gBacklightState.read().target, pending);
         __atomic_store_n(&gProbeBusy, 0u, __ATOMIC_RELEASE);
     }
 }
@@ -1737,11 +1778,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             sm8845_usbcon_printf("\r\n[dpu] usage: dpu bl <1..3515 | 0x001..0xdbb | 1%%..100%%>\r\n");
             return 1;
         }
-        __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
-        __atomic_store_n(&gBlKept, lvl, __ATOMIC_RELEASE);
-        int32_t pct = static_cast<int32_t>((lvl * 100u + 1757u) / 0x0dbbu);
-        if (pct > 100) pct = 100;
-        __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELAXED);
+        gBacklightState.diagnostic(lvl, false);
         launchWorker(kMaskBlSet);
         return 1;
     }
@@ -1751,7 +1788,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             sm8845_usbcon_printf("\r\n[dpu] usage: dpu hbm <1..4094 | 0x001..0xffe>\r\n");
             return 1;
         }
-        __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
+        gBacklightState.diagnostic(lvl, true);
         launchWorker(kMaskHbmSet);
         return 1;
     }
@@ -2246,11 +2283,9 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->directLive = gDir.live ? 1u : 0u;
-    int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    out->blPct     = static_cast<uint8_t>(pct);
-    out->blLevel   = static_cast<uint16_t>(__atomic_load_n(&gBlTarget, __ATOMIC_RELAXED));
+    const auto levels = gBacklightState.read();
+    out->blPct     = static_cast<uint8_t>(levels.percent);
+    out->blLevel   = static_cast<uint16_t>(levels.target);
     const MdssUse use;
     out->intfFrame = gDir.mdss && use.ok ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
     out->cb3Fsr    = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
@@ -2262,36 +2297,37 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
 // macOS's zero, which the panel shows but the wake does not restore.
 void opd2515_dpu_set_backlight_dbv(uint32_t requested, bool blank) {
     const uint32_t level = opd2515_bl::clampDbv(requested);
-    __atomic_store_n(&gBlKept, opd2515_bl::keptLevel(blank, level, __atomic_load_n(&gBlKept, __ATOMIC_ACQUIRE)),
-                     __ATOMIC_RELEASE);
-    const bool changed = level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE);
-    if (changed) {
-        __atomic_store_n(&gBlCurPct, static_cast<int32_t>(opd2515_bl::pctFromDbv(level)), __ATOMIC_RELEASE);
-        __atomic_store_n(&gBlTarget, level, __ATOMIC_RELEASE);
-    }
+    const bool changed = gBacklightState.request(level, blank);
+    if (changed) __atomic_store_n(&gBlRetry, 0u, __ATOMIC_RELEASE);
     // Pairs with the fence in opd2515_dpu_screen_on_done: either this request sees the display on and sends,
     // or the screen-on path sees this level and sends it.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!opd2515_bl::sendsLevel(changed, opd2515_buttons_is_screen_off() != 0)) return;
-    __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
-    launchWorker(kMaskBlSet);
+    const bool off = opd2515_buttons_is_screen_off() != 0;
+    if (off) return;
+    const uint32_t action = opd2515_bl::sendsLevel(changed, off) ? kMaskBlSet : takeBlRetry(level);
+    if (action & kMaskBlSet) __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
+    if (action) launchWorker(action);
 }
 
 // The display counts as on (Opd2515Buttons cleared gScreenOff). A request kept while the panel was coming on goes out now.
 void opd2515_dpu_screen_on_done(void) {
     const uint32_t sent = __atomic_exchange_n(&gBlWakeSent, 0u, __ATOMIC_ACQ_REL);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!opd2515_bl::resendsAfterWake(sent, __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))) return;
+    if (!opd2515_bl::resendsAfterWake(sent, gBacklightState.read().target)) {
+        // Use the same worker as slider changes so registry writes run in order and outside the screen lock.
+        if (sent && sent == __atomic_load_n(&gBlRestored, __ATOMIC_ACQUIRE)) launchWorker(kMaskBlPublish);
+        return;
+    }
     __atomic_store_n(&gRefreshHoldNs, nowNs(), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
 }
 
 uint32_t opd2515_dpu_get_backlight_dbv(void) {
-    return opd2515_bl::clampDbv(__atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE));
+    return opd2515_bl::clampDbv(gBacklightState.read().target);
 }
 
 int opd2515_dpu_get_backlight_pct(void) {
-    int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
+    int32_t pct = gBacklightState.read().percent;
     if (pct < 5) pct = 5;
     if (pct > 100) pct = 100;
     return pct;
@@ -2420,7 +2456,10 @@ int opd2515_dpu_power_back(void) {
     const bool wake = rc >= 0 && gWakeOwed;
     IOLockUnlock(gDsiLock);
     if (rc != 0) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d\r\n", rc);
-    if (wake) (void)runDsiPanelSleep(false, 0);
+    // The button path can finish before power returns. Complete the deferred
+    // restore here if the button path has already marked the display on.
+    if (wake && runDsiPanelSleep(false, 0, true) && !opd2515_buttons_is_screen_off())
+        opd2515_dpu_screen_on_done();
     return rc;
 }
 

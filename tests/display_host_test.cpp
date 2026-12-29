@@ -323,29 +323,26 @@ static void testBrightnessWhileOff() {
     // The panel side of Opd2515Backlight and opd2515_dpu_set_backlight_dbv, and the level the wake restores
     struct Panel {
         bool off = false;
-        uint32_t target = dbv(55);
-        uint32_t kept = dbv(55);
+        BacklightState levels;
+        uint32_t target() const { return levels.read().target; }
+        uint32_t kept() const { return levels.read().kept; }
         uint32_t sent = 0u;
         uint32_t sends = 0u;
         void request(uint32_t raw, bool nits) {
             if (!keepsRequest(raw, off)) return;
             const uint32_t level = nits ? dbvFromFixedNits(static_cast<int32_t>(raw)) : dbvFromSlider(raw);
-            kept = keptLevel(raw == 0u, level, kept);
-            const bool changed = level != target;
-            if (changed) target = level;
-            if (sendsLevel(changed, off)) { sent = target; ++sends; }
+            const bool changed = levels.request(level, raw == 0u);
+            if (sendsLevel(changed, off)) { sent = target(); ++sends; }
         }
         uint32_t wakeSent = 0u;
         // The wake restores the kept level while the display still counts as off; then the display counts as on
         void panelWake() {
-            const uint32_t lvl = wakeLevel(kept);
-            if (target != lvl) target = lvl;
-            wakeSent = sent = lvl;
+            wakeSent = sent = levels.restore();
             ++sends;
         }
         void screenOn() {
             off = false;
-            if (resendsAfterWake(wakeSent, target)) { sent = target; ++sends; }
+            if (resendsAfterWake(wakeSent, target())) { sent = target(); ++sends; }
             wakeSent = 0u;
         }
         void wake() { panelWake(); screenOn(); }
@@ -358,17 +355,17 @@ static void testBrightnessWhileOff() {
     // off) is kept for the wake without lighting the panel
     p.off = true;
     p.request(0u, true);
-    assert(p.target == 1172u && p.sends == 1u);
+    assert(p.target() == 1172u && p.sends == 1u);
     p.request(300u << 16, true);
-    assert(p.target == 1758u && p.sends == 1u && p.sent == 1172u);
+    assert(p.target() == 1758u && p.sends == 1u && p.sent == 1172u);
     p.request(kSliderMax / 4u, false);
-    assert(p.target == 879u && p.sends == 1u);
+    assert(p.target() == 879u && p.sends == 1u);
     p.wake();
     assert(p.sent == 879u && p.sends == 2u);
     // With the display on a zero is the lowest level, but macOS's zero as its display goes off does not become the
     // level of the next wake
     p.request(0u, true);
-    assert(p.sent == kMinDbv && p.sends == 3u && p.kept == 879u);
+    assert(p.sent == kMinDbv && p.sends == 3u && p.kept() == 879u);
     p.off = true;
     p.wake();
     assert(p.sent == 879u && p.sends == 4u);
@@ -378,11 +375,11 @@ static void testBrightnessWhileOff() {
     // the panel gets it once the display is on; a later request for the same level then has nothing to send
     p.off = true;
     p.request(100u << 16, true);
-    assert(p.target == 586u && p.sends == 4u);
+    assert(p.target() == 586u && p.sends == 4u);
     p.panelWake();
     assert(p.sent == 586u && p.sends == 5u);
     p.request(110u << 16, true);
-    assert(p.target == 644u && p.sent == 586u && p.sends == 5u);
+    assert(p.target() == 644u && p.sent == 586u && p.sends == 5u);
     p.screenOn();
     assert(p.sent == 644u && p.sends == 6u);
     p.request(110u << 16, true);
@@ -392,6 +389,58 @@ static void testBrightnessWhileOff() {
     p.wake();
     assert(p.sent == 644u && p.sends == 7u);
     assert(!resendsAfterWake(0u, 644u) && !resendsAfterWake(kMaxDbv, 4094u) && resendsAfterWake(586u, 644u));
+
+    // A zero sent before sleep puts the minimum in IODisplayParameters. The restored panel level must
+    // reach the registry even when the next slider request repeats it and needs no panel write.
+    p.request(kSliderMax / 4u, false);
+    p.request(0u, true);
+    uint32_t published = p.sent;
+    assert(published == kMinDbv);
+    p.off = true;
+    p.wake();
+    const uint32_t writes = p.sends;
+    const uint32_t restored = p.sent;
+    if (publishesRestore(restored, p.target(), p.off)) published = restored;
+    p.request(kSliderMax / 4u, false);
+    assert(published == 879u && p.sends == writes);
+    assert(!publishesRestore(0u, p.target(), false));        // incomplete wake
+    assert(!publishesRestore(restored, p.target(), true));  // display already off again
+    p.request(300u << 16, true);
+    assert(!publishesRestore(restored, p.target(), false)); // slider moved before publication
+
+    // The minimum and a blank can issue identical DBVs. Only the nonzero
+    // request changes the level retained across a wake.
+    p.request(0u, true);
+    assert(p.kept() == 1758u && p.target() == 175u && p.levels.read().percent == 5u);
+    p.off = true;
+    p.request(1u, false);
+    assert(p.kept() == 175u && p.target() == 175u);
+    p.wake();
+    assert(p.sent == 175u && p.levels.read().percent == 5u);
+    p.request(49152u, false);
+    assert(p.target() == 2636u && p.levels.read().percent == 75u);
+    p.levels.diagnostic(4094u, true);
+    assert(p.target() == 4094u && p.kept() == 2636u);
+    p.off = true;
+    p.wake();
+    assert(p.sent == 2636u && p.levels.read().percent == 75u);
+
+    // A blank must preserve the last nonzero slider request, including
+    // requests which map to the same panel level as the blank itself.
+    Panel slider;
+    for (uint32_t raw = 0; raw <= kSliderMax; ++raw) {
+        const uint32_t kept = raw ? dbvFromSlider(raw) : dbv(55);
+        slider.request(raw, false);
+        const Levels active = slider.levels.read();
+        assert(active.target == dbvFromSlider(raw) && active.kept == kept);
+        assert(active.percent == pctFromDbv(active.target));
+        slider.request(0u, false);
+        slider.off = true;
+        slider.wake();
+        const Levels restored = slider.levels.read();
+        assert(slider.sent == kept && restored.target == kept && restored.kept == kept);
+        assert(restored.percent == pctFromDbv(kept));
+    }
 }
 
 static void test_rgb_layer_max_scale() {
