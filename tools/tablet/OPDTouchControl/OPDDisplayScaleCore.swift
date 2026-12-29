@@ -30,6 +30,15 @@ public enum OPDDisplayScaleCore {
     /// Refresh-rate error tolerance (Hz) within which a higher refresh rate is preferred.
     public static let refreshRateTieToleranceHz: Double = 0.01
 
+    /// The live mode can have a different scale from the nearest preset.
+    static func modeSummary(width: Int, height: Int, refreshRate: Double) -> String? {
+        guard width > 0, height > 0 else { return nil }
+        let scale = panelShortEdgePixels / Double(min(width, height))
+        let factor = scale == 2 ? "2.0" : String(format: "%.4g", scale)
+        let rate = refreshRate.isFinite && refreshRate >= 1 ? String(format: " · %.0f Hz", refreshRate) : ""
+        return "\(width)×\(height) pt\(rate) · \(factor)×"
+    }
+
     /// Returns the target logical point dimensions `(width, height)` for a HiDPI scale preset
     /// in the requested orientation:
     /// - `2.0`   -> `1260x840` (landscape) / `840x1260` (portrait)

@@ -26,12 +26,30 @@ struct DisplayScaleSwiftTest {
         testSelectBestHiDpiModeFallbackAndTies()
         testSelectBestHiDpiModeKeepsProMotion()
         testDetectFactor()
+        testModeSummary()
 
         if failures > 0 {
             fputs("FAILED: display_scale_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: display_scale_swift_test (6/6 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + promotion + detect-factor)")
+        print("PASS: display_scale_swift_test (7/7 suites: target-size + refresh-fidelity + hidpi-filter + fallback-ties + promotion + detect-factor + mode-summary)")
+    }
+
+    private static func testModeSummary() {
+        for (width, height, factor) in [(1260, 840, "2.0"), (1008, 672, "2.5"), (960, 640, "2.625"), (1120, 746, "2.252")] {
+            for (w, h) in [(width, height), (height, width)] {
+                let label = OPDDisplayScaleCore.modeSummary(width: w, height: h, refreshRate: 119.99)
+                check(label == "\(w)×\(h) pt · 120 Hz · \(factor)×", "show the actual scale in either orientation")
+            }
+        }
+        for hz in [0.0, -1, 0.1, .nan, .infinity] {
+            check(OPDDisplayScaleCore.modeSummary(width: 960, height: 640, refreshRate: hz) == "960×640 pt · 2.625×",
+                  "omit an unavailable refresh rate")
+        }
+        for (w, h) in [(960, 0), (0, 640), (-1, 640)] {
+            check(OPDDisplayScaleCore.modeSummary(width: w, height: h, refreshRate: 90) == nil,
+                  "clear the label when the mode dimensions are invalid")
+        }
     }
 
     private static func testTargetLogicalSize() {

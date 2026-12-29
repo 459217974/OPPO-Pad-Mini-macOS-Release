@@ -336,10 +336,12 @@ struct OPDDisplaySensorsSettingsView: View {
 
     private func refreshScaleStatus() {
         availableScales = Set(Self.scales.filter { OPDDisplayScale.mode(for: $0) != nil })
-        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return }
-        let w = cur.width, h = cur.height
-        let eff = w > 0 ? 1680.0 / Double(min(w, h)) : 0
-        scaleStatus = String(format: OPDL10n.s(en: "Current: %zux%zu pt @ %.0f Hz (valid %.2f×)", zh: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）"), w, h, cur.refreshRate, eff)
+        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()),
+              let info = OPDDisplayScaleCore.modeSummary(width: cur.width, height: cur.height, refreshRate: cur.refreshRate) else {
+            scaleStatus = ""
+            return
+        }
+        scaleStatus = OPDL10n.s(en: "Current \(info)", zh: "当前 \(info)")
     }
 
     private func applyHiDpiScale(_ factor: Double) {
