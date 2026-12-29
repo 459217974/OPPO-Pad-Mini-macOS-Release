@@ -1631,6 +1631,16 @@ def gate_c_host_unit_test(
             )
         )
 
+    dpu_refresh_test = ROOT / "tests/test_dpu_refresh.py"
+    if run_portable and dpu_refresh_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_dpu_refresh",
+                dpu_refresh_test,
+                [ROOT / "tests/dpu_refresh_host_test.cpp", PKG_DIR / "Opd2515DpuProbe.cpp", PKG_DIR / "Opd2515RefreshPolicy.h"],
+            )
+        )
+
     dpu_rollback_test = ROOT / "tests/test_dpu_rollback.py"
     if run_portable and dpu_rollback_test.is_file():
         jobs.append(

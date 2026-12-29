@@ -1166,13 +1166,8 @@ void refreshWork(thread_call_param_t, thread_call_param_t) {
     if (wakeNs) {
         uint64_t abs = 0;
         nanoseconds_to_absolutetime(wakeNs, &abs);
-        (void)thread_call_enter_delayed(gRefreshCall, abs);
-    }
-    // Arming the timer replaces an immediate call that activity made meanwhile.
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (awake && __atomic_load_n(&gRefreshLow, __ATOMIC_ACQUIRE)) {
-        const Inputs in = refreshInputs();
-        if (within(latest(in.inputNs, in.framesNs), in.nowNs, 20u * kMs) && in.nowNs >= gRefresh.raiseNotBeforeNs) kickRefresh();
+        // Only this ONCE worker sets a timer. If it replaced a pending request, that request was immediate.
+        if (thread_call_enter_delayed(gRefreshCall, abs)) kickRefresh();
     }
 }
 
