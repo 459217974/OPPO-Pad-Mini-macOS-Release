@@ -103,10 +103,10 @@ class Probe(unittest.TestCase):
         self.assertNotIn("OPD_OS_BUILD", os.environ)
         self.assertEqual(os.environ["GATE_C_FIXTURE"], "kept")
 """)
-            with patch.dict(os.environ, {"OPD_OS_BUILD": "26C91", "GATE_C_FIXTURE": "kept"}):
+            with patch.dict(os.environ, {"OPD_OS_BUILD": "fixture-parent-build", "GATE_C_FIXTURE": "kept"}):
                 _, status, detail, _ = self._run(workspace, fixture)
                 self.assertEqual(status, "PASS", detail)
-                self.assertEqual(os.environ["OPD_OS_BUILD"], "26C91")
+                self.assertEqual(os.environ["OPD_OS_BUILD"], "fixture-parent-build")
 
     def test_early_zero_exit_without_a_suite_does_not_pass(self):
         with tempfile.TemporaryDirectory() as td:
