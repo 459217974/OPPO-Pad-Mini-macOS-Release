@@ -12,7 +12,8 @@
 
 struct opd2515_vfs_fw {
     vnode_t vp;
-    uint64_t size;
+    // The size query shares the handle allocation and stays off the kernel stack.
+    struct vnode_attr attrs;
 };
 
 int opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size)
@@ -28,19 +29,18 @@ int opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size)
         return err;
     }
 
-    struct vnode_attr va;
-    VATTR_INIT(&va);
-    VATTR_WANTED(&va, va_data_size);
-    err = vnode_getattr(fw->vp, &va, ctx);
-    if (err || !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size == 0) {
+    struct vnode_attr *va = &fw->attrs;
+    VATTR_INIT(va);
+    VATTR_WANTED(va, va_data_size);
+    err = vnode_getattr(fw->vp, va, ctx);
+    if (err || !VATTR_IS_SUPPORTED(va, va_data_size) || va->va_data_size == 0) {
         vnode_close(fw->vp, FREAD, ctx);
         kfree_type(struct opd2515_vfs_fw, fw);
         return err ? err : EFTYPE;
     }
 
-    fw->size = va.va_data_size;
     *handle = fw;
-    *size = fw->size;
+    *size = va->va_data_size;
     return 0;
 }
 

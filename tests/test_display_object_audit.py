@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import preflight_audit as preflight
 
 
-class DisplayObjectTests(unittest.TestCase):
+class DriverObjectTests(unittest.TestCase):
     def setUp(self):
         self.audit = preflight.load_driver_obj_audit()
 
@@ -23,7 +23,7 @@ class DisplayObjectTests(unittest.TestCase):
         return peak, errors
 
     def test_split_frame(self):
-        for name in ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o"):
+        for name in self.audit.STRICT_FRAME_OBJECTS:
             with self.subTest(name=name):
                 peak, errors = self.check_stack(name, """\
 0000000000000000 <_report>:
@@ -89,7 +89,8 @@ class DisplayObjectTests(unittest.TestCase):
                 errors = preflight.gate_a_binary_audit()
             self.assertIn(display / names[0], scan.call_args.args[0])
             self.assertIn(f"Gate A: required built object missing: {names[1]}", errors)
-            for name in ("NativeRamBlock.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o"):
+            for name in ("NativeRamBlock.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o",
+                         "qcom_FatVolume.o", "Opd2515VfsFw.o"):
                 self.assertIn(f"Gate A: required built object missing: {name}", errors)
 
 

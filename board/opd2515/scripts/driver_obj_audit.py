@@ -29,7 +29,10 @@ from typing import Iterable, Sequence
 
 DEFAULT_MAX_STACK = 512
 DISPLAY_OBJECTS = ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o")
-STRICT_FRAME_OBJECTS = (*DISPLAY_OBJECTS, "NativeRamBlock.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o")
+STRICT_FRAME_OBJECTS = (
+    *DISPLAY_OBJECTS, "NativeRamBlock.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o",
+    "qcom_FatVolume.o", "Opd2515VfsFw.o",
+)
 _SP_PREINDEX = re.compile(r"\b(?:stp|str)\s+.*\[sp,\s*#-(0x[0-9a-f]+|\d+)\]!")
 _SP_SUB = re.compile(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)(?:,\s*lsl\s+#(0x[0-9a-f]+|\d+))?")
 
@@ -42,7 +45,6 @@ LEGACY_STACK_CEILING: dict[str, int] = {
     "Opd2515RootWindows.late.o": 1312,
     "Opd2515Rproc.o": 752,
     "Opd2515TouchProbe.o": 2112,
-    "qcom_FatVolume.o": 1376,
     "xnu_crypto.o": 1600,
 }
 

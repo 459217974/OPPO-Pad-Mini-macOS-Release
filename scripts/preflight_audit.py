@@ -102,6 +102,7 @@ AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 MIC_GAIN_HOST_TEST_CPP = ROOT / "tests/mic_gain_host_test.cpp"
 MIC_SOURCE_HOST_TEST_CPP = ROOT / "tests/mic_source_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
+FAT_VOLUME_HOST_TEST_C = ROOT / "tests/fat_volume_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
@@ -242,6 +243,7 @@ def gate_a_binary_audit():
             f"UsbNet={max_by_name['Opd2515UsbNet.late.o']}B, BT={max_by_name['Opd2515Bluetooth.o']}B, "
             f"Power={max_by_name['Opd2515ThermalPower.o']}B, "
             f"Stage6={max_by_name['Opd2515Stage6.o']}B, Audio={max_by_name['Opd2515AudioDevice.late.o']}B, "
+            f"FAT={max_by_name['qcom_FatVolume.o']}B, VFS={max_by_name['Opd2515VfsFw.o']}B, "
             f"RamBlock={max_by_name['NativeRamBlock.late.o']}B, "
             f"Display={max(max_by_name[name] for name in audit_mod.DISPLAY_OBJECTS)}B, "
             f"AKS={max_by_name['NativeKeyStoreEvents.late.o']}B, KeyStoreProbe={max_by_name['KeyStoreProbe.o']}B "
@@ -1029,14 +1031,7 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_fw_replay():
-        label = "fw_loader_replay_host_test"
-        srcs = [
-            FW_LOADER_REPLAY_HOST_TEST_C,
-            PKG_DIR / "Opd2515Firmware.c",
-            PKG_DIR / "qcom/FatVolume.c",
-            PKG_DIR / "qcom/QcomMdt.c",
-        ]
+    def _run_storage_c(label: str, srcs: list[Path]):
         inc_dirs = [ROOT / "tests/host_shims", PKG_DIR]
         flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-fsanitize=address,undefined", "-DOPD_HOST_TEST=1"]
         cc = _host_cc(cxx=False)
@@ -1212,7 +1207,11 @@ def gate_c_host_unit_test(
         if IRIS_AV1_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_av1_host_test", IRIS_AV1_HOST_TEST_C))
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
-            jobs.append(_run_fw_replay)
+            jobs.append(lambda: _run_storage_c("fw_loader_replay_host_test", [
+                FW_LOADER_REPLAY_HOST_TEST_C, PKG_DIR / "Opd2515Firmware.c",
+                PKG_DIR / "qcom/FatVolume.c", PKG_DIR / "qcom/QcomMdt.c",
+            ]))
+        jobs.append(lambda: _run_storage_c("fat_volume_host_test", [FAT_VOLUME_HOST_TEST_C]))
 
     kbd_dir = ROOT / "tools/tablet/OPDKeyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"

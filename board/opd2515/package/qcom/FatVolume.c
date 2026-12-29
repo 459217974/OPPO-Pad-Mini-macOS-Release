@@ -1,6 +1,31 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "FatVolume.h"
+#if defined(KERNEL) && !defined(OPD_HOST_TEST)
+#include <IOKit/IOLib.h>
+#else
+#include <stdlib.h>
+#endif
+
+/* One directory block per operation, including nested listings on the same volume. */
+enum { DirectoryBytes = 512 };
+static uint8_t *dir_alloc(void)
+{
+#if defined(KERNEL) && !defined(OPD_HOST_TEST)
+    return (uint8_t *)IOMallocData(DirectoryBytes);
+#else
+    return (uint8_t *)malloc(DirectoryBytes);
+#endif
+}
+
+static void dir_free(uint8_t *block)
+{
+#if defined(KERNEL) && !defined(OPD_HOST_TEST)
+    IOFreeData(block, DirectoryBytes);
+#else
+    free(block);
+#endif
+}
 
 static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | (uint16_t)p[1] << 8);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)le16(p) | (uint32_t)le16(p + 2) << 16;}
@@ -14,13 +39,14 @@ static int vread(FatVolume *v, uint64_t offset, void *to, size_t length)
 
 int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context)
 {
-    uint8_t b[512];
     if (!v || !read) return FatReadError;
     *v = (FatVolume){0};
     v->read = read; v->context = context; v->size = size;
     v->cached_sector = UINT64_MAX;
-    if (size < sizeof b) return FatNotFat;
-    if (vread(v, 0, b, sizeof b)) return FatReadError;
+    /* The sector cache has no live entry during mount. */
+    uint8_t *b = v->sector;
+    if (size < 512u) return FatNotFat;
+    if (vread(v, 0, b, 512u)) return FatReadError;
     const uint32_t bps = le16(b + 11), spc = b[13], reserved = le16(b + 14), fats = b[16], root = le16(b + 17);
     const uint32_t total = le16(b + 19) ? le16(b + 19) : le32(b + 32);
     const uint32_t fat_sectors = le16(b + 22) ? le16(b + 22) : le32(b + 36);
@@ -96,7 +122,8 @@ static int short_name(const char *name, size_t length, uint8_t out[11])
 /* Long names: up to 20 entries of 13 UCS-2 characters each, before the short entry they belong to (checked by its checksum). */
 #define LFN_ENTRIES 20u
 static const uint8_t lfn_slots[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
-typedef struct {uint16_t text[LFN_ENTRIES * 13]; uint8_t valid, next, sum, count;} LongName;
+/* Preserve ASCII for case folding. A non-ASCII code unit cannot match and displays as '?'. */
+typedef struct {uint8_t text[LFN_ENTRIES * 13 + 1]; uint8_t valid, next, sum, count;} LongName;
 
 static uint8_t short_sum(const uint8_t *d)
 {
@@ -117,7 +144,10 @@ static void long_part(LongName *l, const uint8_t *d)
     }
     if (!l->valid) return;
     l->next = (uint8_t)seq;
-    for (unsigned k = 0; k < 13; ++k) l->text[(seq - 1) * 13 + k] = le16(d + lfn_slots[k]);
+    for (unsigned k = 0; k < 13; ++k) {
+        const uint16_t c = le16(d + lfn_slots[k]);
+        l->text[(seq - 1) * 13 + k] = c <= 0x7f ? (uint8_t)c : 0x80;
+    }
 }
 
 static int long_matches(const LongName *l, const uint8_t *d, const char *name, size_t length)
@@ -131,9 +161,10 @@ static int long_matches(const LongName *l, const uint8_t *d, const char *name, s
 }
 
 /* Looks for a name in a directory (the FAT16 fixed root for cluster 0, else a cluster chain): its long name, or its short name. */
-static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length, FatFile *file)
+static __attribute__((noinline)) int find(FatVolume *v, uint32_t cluster, const char *name, size_t length,
+                                         FatFile *file, uint8_t *chunk)
 {
-    uint8_t chunk[512], want[11];
+    uint8_t want[11];
     LongName l;
     l.valid = 0;
     const int has_short = short_name(name, length, want);
@@ -148,7 +179,7 @@ static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length,
             left = v->cluster_bytes;
         }
         while (left) {
-            const size_t n = left < sizeof chunk ? (size_t)left : sizeof chunk;
+            const size_t n = left < DirectoryBytes ? (size_t)left : DirectoryBytes;
             const int rc = vread(v, at, chunk, n);
             if (rc) return rc;
             for (size_t e = 0; e + 32 <= n; e += 32) {
@@ -181,22 +212,36 @@ static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length,
     }
 }
 
-int fat_open(FatVolume *v, const char *path, FatFile *file)
+static int open_path(FatVolume *v, const char *path, FatFile *file, uint8_t *chunk)
 {
     FatFile at = {0, 0, 1};  /* the root */
-    if (!v || !path || !file) return FatNotFound;
     while (*path) {
         while (*path == '/') ++path;
         size_t n = 0;
         while (path[n] && path[n] != '/') ++n;
         if (!n) break;
         if (!at.directory) return FatNotDirectory;
-        const int rc = find(v, at.first_cluster, path, n, &at);
+        const int rc = find(v, at.first_cluster, path, n, &at, chunk);
         if (rc) return rc;
         path += n;
     }
     *file = at;
     return FatOk;
+}
+
+int fat_open(FatVolume *v, const char *path, FatFile *file)
+{
+    if (!v || !path || !file) return FatNotFound;
+    while (*path == '/') ++path;
+    if (!*path) {
+        *file = (FatFile){0, 0, 1};
+        return FatOk;
+    }
+    uint8_t *chunk = dir_alloc();
+    if (!chunk) return FatReadError;
+    const int rc = open_path(v, path, file, chunk);
+    dir_free(chunk);
+    return rc;
 }
 
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length)
@@ -237,16 +282,14 @@ int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_
     return FatOk;
 }
 
-int fat_list_dir(FatVolume *v, const char *dir_path, FatDirCallback cb, void *ctx)
+static int list_dir(FatVolume *v, const char *dir_path, FatDirCallback cb, void *ctx, uint8_t *chunk)
 {
-    if (!v || !cb) return FatReadError;
     FatFile dir = {0, 0, 1};
     if (dir_path && *dir_path && !(dir_path[0] == '/' && dir_path[1] == '\0')) {
-        const int rc = fat_open(v, dir_path, &dir);
+        const int rc = open_path(v, dir_path, &dir, chunk);
         if (rc) return rc;
         if (!dir.directory) return FatNotDirectory;
     }
-    uint8_t chunk[512];
     LongName l;
     l.valid = 0;
     uint32_t cluster = dir.first_cluster;
@@ -261,7 +304,7 @@ int fat_list_dir(FatVolume *v, const char *dir_path, FatDirCallback cb, void *ct
             left = v->cluster_bytes;
         }
         while (left) {
-            const size_t n = left < sizeof chunk ? (size_t)left : sizeof chunk;
+            const size_t n = left < DirectoryBytes ? (size_t)left : DirectoryBytes;
             const int rc = vread(v, at, chunk, n);
             if (rc) return rc;
             for (size_t e = 0; e + 32 <= n; e += 32) {
@@ -270,27 +313,29 @@ int fat_list_dir(FatVolume *v, const char *dir_path, FatDirCallback cb, void *ct
                 if (d[0] == 0xe5) {l.valid = 0; continue;}
                 if ((d[11] & 0x3f) == 0x0f) {long_part(&l, d); continue;}
                 if (d[11] & 0x08) {l.valid = 0; continue;}
-                char name[261];
+                uint8_t *name = l.text;
                 size_t pos = 0;
                 if (l.valid && l.next == 1 && short_sum(d) == l.sum) {
                     const size_t lim = (size_t)l.count * 13;
-                    for (size_t i = 0; i < lim && l.text[i] && pos + 1 < sizeof name; ++i)
-                        name[pos++] = l.text[i] < 0x7f ? (char)l.text[i] : '?';
+                    while (pos < lim && name[pos]) {
+                        if (name[pos] >= 0x7f) name[pos] = '?';
+                        ++pos;
+                    }
                 } else {
                     unsigned baseEnd = 8;
                     while (baseEnd && d[baseEnd - 1] == ' ') --baseEnd;
-                    for (unsigned i = 0; i < baseEnd && pos + 1 < sizeof name; ++i) name[pos++] = (char)d[i];
+                    for (unsigned i = 0; i < baseEnd && pos + 1 < sizeof l.text; ++i) name[pos++] = d[i];
                     unsigned extEnd = 3;
                     while (extEnd && d[8 + extEnd - 1] == ' ') --extEnd;
-                    if (extEnd && pos + 1 < sizeof name) {
+                    if (extEnd && pos + 1 < sizeof l.text) {
                         name[pos++] = '.';
-                        for (unsigned i = 0; i < extEnd && pos + 1 < sizeof name; ++i) name[pos++] = (char)d[8 + i];
+                        for (unsigned i = 0; i < extEnd && pos + 1 < sizeof l.text; ++i) name[pos++] = d[8 + i];
                     }
                 }
                 name[pos] = '\0';
                 l.valid = 0;
                 if (pos > 0 && !(name[0] == '.' && (pos == 1 || (pos == 2 && name[1] == '.')))) {
-                    cb(name, le32(d + 28), (d[11] & 0x10) != 0, ctx);
+                    cb((const char *)name, le32(d + 28), (d[11] & 0x10) != 0, ctx);
                 }
             }
             at += n;
@@ -303,4 +348,14 @@ int fat_list_dir(FatVolume *v, const char *dir_path, FatDirCallback cb, void *ct
         if (!valid(v, next)) return FatOk;
         cluster = next;
     }
+}
+
+int fat_list_dir(FatVolume *v, const char *dir_path, FatDirCallback cb, void *ctx)
+{
+    if (!v || !cb) return FatReadError;
+    uint8_t *chunk = dir_alloc();
+    if (!chunk) return FatReadError;
+    const int rc = list_dir(v, dir_path, cb, ctx, chunk);
+    dir_free(chunk);
+    return rc;
 }

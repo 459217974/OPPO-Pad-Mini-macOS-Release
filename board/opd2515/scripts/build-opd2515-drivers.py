@@ -2709,7 +2709,10 @@ board_tasks = [
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
     qobj = BOARD_OUT / f'qcom_{qsrc.stem}.o'
-    board_tasks.append((compile_c, qsrc, qobj, ('-I', str(QCOM_DIR), '-mgeneral-regs-only'), True))
+    qflags = ('-I', str(QCOM_DIR), '-mgeneral-regs-only')
+    if qname == 'FatVolume.c':
+        qflags += (frame_limit,)
+    board_tasks.append((compile_c, qsrc, qobj, qflags, True))
     qcom_objs.append(qobj)
     qcom_srcs.append(qsrc)
 
@@ -2911,7 +2914,7 @@ board_tasks += [
       f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"',
       f'-DOPD2515_BUILD_ID="{OPD_BUILD_ID}"'), True),
     (compile_bsd_c, vfs_fw_src, BOARD_OUT / 'Opd2515VfsFw.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
+     (frame_limit, '-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, video_probe_src, BOARD_OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),
     (compile_cpp, sensors_src, BOARD_OUT / 'Opd2515Sensors.o',
      ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),

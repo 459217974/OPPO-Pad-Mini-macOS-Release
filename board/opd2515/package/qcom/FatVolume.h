@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
-/* A read-only FAT16/FAT32 volume over a byte read callback: enough to find a file by its long or short (8.3) name in a directory path and read
- * any range of it. Used to take the device's own firmware files from its firmware partition in place. No allocation: the one sector of
- * the allocation table in use is cached in the volume. The volume's metadata is untrusted: every cluster number and chain is bounds
- * checked and every chain walk is bounded, so a damaged volume gives an error, never a loop or a read outside the partition. */
+/* Read-only FAT12/FAT16/FAT32 over a byte read callback. Non-root path lookup and directory listing each use one
+ * private 512-byte block, including when a callback opens another path. File reads use the volume's table cache.
+ * Cluster numbers and chain walks are bounded by the volume geometry. */
 #ifndef FAT_VOLUME_H
 #define FAT_VOLUME_H
 #include <stddef.h>
