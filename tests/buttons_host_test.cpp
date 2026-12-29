@@ -333,6 +333,29 @@ void testVolumeKeysSwapped() {
     }
 }
 
+void testVolumePress() {
+    for (bool swap : {false, true}) {
+        for (uint32_t power : {0u, 1u}) {
+            for (uint32_t key : {2u, 4u}) {
+                VolumePress press;
+                const uint32_t physical = power | key;
+                const uint32_t first = power | (swap ? 6u - key : key);
+                const uint32_t other = first ^ 6u;
+                CHECK(press.map(physical, power, power, swap) == first);
+                CHECK(press.map(physical, first, power, !swap) == first); // rotation during debounce
+                CHECK(press.map(physical, first, first, !swap) == first);
+                CHECK(press.map(power, first, first, !swap) == power);
+                CHECK(press.map(physical, power, first, !swap) == first); // release bounce
+                CHECK(press.map(power | 6u, first, first, !swap) == (power | 6u));
+                CHECK(press.map(physical ^ 6u, power | 6u, power | 6u, !swap) == other);
+                CHECK(press.map(power, other, other, !swap) == power);
+                CHECK(press.map(power, power, other, !swap) == power);
+                CHECK(press.map(physical, power, power, !swap) == other); // next press
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -351,6 +374,7 @@ int main() {
     testClockBackwards();
     testMacLightsPanel();
     testVolumeKeysSwapped();
+    testVolumePress();
     std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, macOS's display on, dynamic volume keys)");
     return 0;
 }

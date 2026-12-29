@@ -112,4 +112,22 @@ constexpr bool volumeKeysSwapped(uint32_t rot, bool dynamic) {
     return dynamic && ((rot & 3u) == 1u || (rot & 3u) == 2u);
 }
 
+constexpr uint32_t kVolumeMask = 6u;
+
+constexpr uint32_t mapVolumeKeys(uint32_t physical, bool swap) {
+    if (!swap) return physical;
+    return (physical & ~kVolumeMask) | ((physical & 2u) << 1) | ((physical & 4u) >> 1);
+}
+
+// Keep the first sample's mapping until both volume keys have cleared the debounce filter.
+// Rotation during a hold must not produce a release and a press of the opposite key.
+struct VolumePress {
+    bool swapped = false;
+
+    uint32_t map(uint32_t physical, uint32_t candidate, uint32_t stable, bool swap) {
+        if (((candidate | stable) & kVolumeMask) == 0u) swapped = swap;
+        return mapVolumeKeys(physical, swapped);
+    }
+};
+
 } // namespace opd2515_buttons

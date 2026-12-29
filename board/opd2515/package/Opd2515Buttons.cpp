@@ -246,7 +246,7 @@ int spmiObsRead8(int32_t apid, uint8_t regAddr, uint8_t &outVal, uint32_t *outSt
     return -4;
 }
 
-uint32_t readLiveMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio) {
+uint32_t readPhysicalMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio) {
     ponSts = 0;
     gpioSts = 0xff;
     rcPon = (gBtn.ponApid >= 0) ? spmiObsRead8(gBtn.ponApid, kRegIntRtSts, ponSts) : -1;
@@ -258,11 +258,6 @@ uint32_t readLiveMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio
     }
     if (rcGpio == 0) {
         if ((gpioSts & kBitGpio) == 0u) mask |= (1u << 2); // active LOW
-    }
-    if (gBtn.swapVol) {
-        uint32_t u = (mask >> 1) & 1u;
-        uint32_t d = (mask >> 2) & 1u;
-        mask = (mask & 1u) | (d << 1) | (u << 2);
     }
     return mask;
 }
@@ -420,6 +415,7 @@ void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
     bool comboUsed = false;
+    opd2515_buttons::VolumePress volume;
     opd2515_buttons::PowerHold hold;
     opd2515_buttons::WakePress wake;
     opd2515_buttons::PressStart start;
@@ -428,7 +424,9 @@ void buttonPollThread(void *, wait_result_t) {
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
-        uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
+        const uint32_t physical = readPhysicalMask(pon, gpio, rcP, rcG);
+        const uint32_t raw = volume.map(physical, candMask, stableMask,
+                                        __atomic_load_n(&gBtn.swapVol, __ATOMIC_ACQUIRE) != 0u);
         gBtn.polls++;
         gBtn.lastPonSts = pon;
         gBtn.lastGpioSts = gpio;
@@ -569,7 +567,8 @@ void btnCmdWorker(void *, wait_result_t) {
         for (uint32_t i = 0; i < 160u; ++i) {
             uint8_t pon = 0, gpio = 0xff;
             int rP = 0, rG = 0;
-            uint32_t m = readLiveMask(pon, gpio, rP, rG);
+            const uint32_t physical = readPhysicalMask(pon, gpio, rP, rG);
+            const uint32_t m = opd2515_buttons::mapVolumeKeys(physical, __atomic_load_n(&gBtn.swapVol, __ATOMIC_ACQUIRE) != 0u);
             if (m != prev || i == 0u) {
                 sm8845_usbcon_printf("[btn]   t=%4ums pon=0x%02x(rc=%d) gpio=0x%02x(rc=%d) -> PWR=%u VOL+=%u VOL-=%u\r\n",
                                      i * 50u, pon, rP, gpio, rG, m & 1u, (m >> 1) & 1u, (m >> 2) & 1u);
