@@ -9,8 +9,7 @@ Shared by both:
 
 Blocks on:
   1) Any undefined weak import (unsupported by XnuPrelink chained-fixups).
-  2) Any ___chkstk_darwin (>= 4 KiB single-function stack frame) outside the
-     frozen legacy allowlist.
+  2) Any ___chkstk_darwin (>= 4 KiB single-function stack frame).
   3) Any per-function stack allocation > 512 B (or above frozen legacy
      ceiling for pre-existing verified drivers).
   4) Any non-inlined MMIO helper across all drivers that violates Gunyah EL2
@@ -30,7 +29,7 @@ from typing import Iterable, Sequence
 
 DEFAULT_MAX_STACK = 512
 DISPLAY_OBJECTS = ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o")
-STRICT_FRAME_OBJECTS = (*DISPLAY_OBJECTS, "NativeRamBlock.late.o")
+STRICT_FRAME_OBJECTS = (*DISPLAY_OBJECTS, "NativeRamBlock.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o")
 _SP_PREINDEX = re.compile(r"\b(?:stp|str)\s+.*\[sp,\s*#-(0x[0-9a-f]+|\d+)\]!")
 _SP_SUB = re.compile(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)(?:,\s*lsl\s+#(0x[0-9a-f]+|\d+))?")
 
@@ -42,15 +41,9 @@ LEGACY_STACK_CEILING: dict[str, int] = {
     "Opd2515GpuProbe.o": 624,
     "Opd2515RootWindows.late.o": 1312,
     "Opd2515Rproc.o": 752,
-    "Opd2515Stage6.o": 912,
     "Opd2515TouchProbe.o": 2112,
     "qcom_FatVolume.o": 1376,
     "xnu_crypto.o": 1600,
-}
-
-# Frozen legacy ___chkstk_darwin allowlist (exact function allowlist).
-LEGACY_CHKSTK_FUNCS: dict[str, set[str]] = {
-    "Opd2515Stage6.o": {"__ZN12_GLOBAL__N_116micCapReadDoneCbEyjj"},
 }
 
 # Required non-inlined MMIO helpers (must remain standalone symbols).
@@ -152,12 +145,9 @@ def _audit_one_object(
             errs.append(f"{name}: {fn} stack {reserved} B > limit {limit} B")
 
     if has_chkstk:
-        allowed = LEGACY_CHKSTK_FUNCS.get(name, set())
-        bad = sorted(chk_fns - allowed)
-        if bad or not chk_fns:
-            errs.append(
-                f"{name}: forbidden ___chkstk_darwin (>=4KiB stack) in {bad or ['<unknown>']}"
-            )
+        errs.append(
+            f"{name}: forbidden ___chkstk_darwin (>=4KiB stack) in {sorted(chk_fns) or ['<unknown>']}"
+        )
 
     for req_tok in REQUIRED_MMIO_HELPERS.get(name, ()):
         if not any(req_tok in mfn for mfn in mmio_fns):

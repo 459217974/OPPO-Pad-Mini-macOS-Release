@@ -41,6 +41,7 @@ int  opd2515_fw_read_slot_file(const char *part_base, const char *path,
                                char *out_part_used, size_t out_part_cap);
 void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+void opd2515_audio_push_mic_stereo(const int16_t *samples, uint32_t frames);
 void opd2515_audio_set_mic_block(uint32_t samples);
 uint64_t kvtophys(vm_offset_t addr);
 
@@ -1683,6 +1684,7 @@ uint32_t btSeRx(volatile uint8_t *se, uint32_t waitMs, uint8_t *out, uint32_t ma
 volatile uint32_t gBtArgCbcr = 0;
 volatile uint32_t gBtArgVoteBit = 10u;
 
+__attribute__((noinline))
 void runBtStageAProbe() {
     sm8845_usbcon_printf("\r\n[s6] === Stage-A WCN7750 BT ROM HCI Probe (GENI FIFO UART + SPMI bt_en) ===\r\n");
     uint32_t own = 0xffffffffu;
@@ -1956,7 +1958,10 @@ void runBtStageAProbe() {
 bool gMicPrmVoted = false;
 
 bool micPrmVoteAll(bool up) {
-    uint8_t pkt[GPR_MAX_PACKET];
+    // GPR, in-band command and parameter headers, then at most five 32-bit clock fields.
+    constexpr uint32_t prmBytes = GPR_HEADER_BYTES + 16u + 16u + 5u * sizeof(uint32_t);
+    static_assert(prmBytes == 76u && prmBytes <= GPR_MAX_PACKET, "capture clock packet size");
+    uint8_t pkt[prmBytes];
     uint32_t tok = up ? 600u : 650u;
     uint32_t st = 0, op = 0;
     if (up) {
@@ -1995,7 +2000,25 @@ bool micPrmVoteAll(bool up) {
     }
 }
 
-void runMicSurveyReadOnly() {
+// One temporary packet per worker. The capture setup acquires storage only after it accepts stop requests.
+struct MicCommandPacket {
+    using Bytes = uint8_t[GPR_MAX_PACKET];
+    Bytes *data = nullptr;
+
+    MicCommandPacket() = default;
+    MicCommandPacket(const MicCommandPacket &) = delete;
+    MicCommandPacket &operator=(const MicCommandPacket &) = delete;
+
+    bool acquire() {
+        if (!data) data = static_cast<Bytes *>(IOMallocData(sizeof(Bytes)));
+        return data != nullptr;
+    }
+    ~MicCommandPacket() {
+        if (data) IOFreeData(data, sizeof(Bytes));
+    }
+};
+
+void runMicSurveyReadOnly(uint8_t (&pkt)[GPR_MAX_PACKET]) {
     sm8845_usbcon_printf("\r\n[s6] === Read-Only Mic (WCD9378 / LPASS TX+VA Macro / AudioReach Capture) Survey ===\r\n");
     dumpTlmmPin("wcd9378_rst", 186u);
     Window wakeW;
@@ -2036,7 +2059,6 @@ void runMicSurveyReadOnly() {
         txm.close();
     }
     // Test AudioReach capture graph open/config/close (AR_SG_MIC 0x4007 + AR_SG_CAPTURE 0x4003)
-    uint8_t pkt[GPR_MAX_PACKET];
     uint32_t tok = 700u, st = 0, op = 0;
     const ArFormat mono = { 48000u, 16u, 1u };
     uint32_t n = ar_open_mic_device(pkt, sizeof(pkt), 0x2003u, ++tok);
@@ -2195,9 +2217,7 @@ void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {
         uint64_t localSum = 0, localNz = 0;
         int32_t localPeak = gMicCap.peak, p0 = gMicCap.peakCh0, p1 = gMicCap.peakCh1;
         if (nch == 2u) {
-            int16_t monoBuf[2048];
             uint32_t frames = cnt / 2u;
-            uint32_t m = 0;
             for (uint32_t i = 0; i < frames; ++i) {
                 int32_t s0 = pcm[2u * i], s1 = pcm[2u * i + 1u];
                 int32_t a0 = s0 < 0 ? -s0 : s0, a1 = s1 < 0 ? -s1 : s1;
@@ -2208,10 +2228,8 @@ void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {
                 localSum += static_cast<uint64_t>(a0 + a1);
                 if (a0) localNz++;
                 if (a1) localNz++;
-                monoBuf[m++] = static_cast<int16_t>((s0 + s1) >> 1);
-                if (m == 2048u) { opd2515_audio_push_mic(monoBuf, m); m = 0; }
             }
-            if (m) opd2515_audio_push_mic(monoBuf, m);
+            if (frames) opd2515_audio_push_mic_stereo(pcm, frames);
         } else {
             for (uint32_t i = 0; i < cnt; ++i) {
                 int32_t v = pcm[i] < 0 ? -static_cast<int32_t>(pcm[i]) : static_cast<int32_t>(pcm[i]);
@@ -2232,12 +2250,15 @@ void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {
         bool keepGoing = !__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE) &&
                          (__atomic_load_n(&gMicCap.liveMode, __ATOMIC_ACQUIRE) || done < gMicCap.maxPeriods);
         if (keepGoing) {
-            uint8_t pkt[GPR_MAX_PACKET];
+            // ar_read writes one GPR header and eight 32-bit words.
+            constexpr uint32_t readBytes = GPR_HEADER_BYTES + 8u * sizeof(uint32_t);
+            static_assert(readBytes == 56u && readBytes <= GPR_MAX_PACKET, "capture read packet size");
+            uint8_t pkt[readBytes];
             uint32_t tok = __atomic_fetch_add(&gMicCap.askedPeriods, 1u, __ATOMIC_RELAXED);
             uint32_t n = ar_read(pkt, sizeof(pkt), kMicCapPort, tok,
                                  gMicCap.dspAddr + kMicCapOffset + static_cast<uint64_t>(slot) * kMicCapStride,
                                  gMicCap.mapHandle, kMicCapBytes);
-            (void)opd2515_adsp_send_gpr_raw(pkt, n);
+            if (n == sizeof(pkt)) (void)opd2515_adsp_send_gpr_raw(pkt, n);
         }
     }
 }
@@ -2265,10 +2286,12 @@ void micCloseGraphs(uint8_t (&pkt)[GPR_MAX_PACKET], uint32_t tok, bool mic, bool
     }
 }
 
-void runMicCapture(bool liveContinuous) {
+void runMicCapture(bool liveContinuous, MicCommandPacket &packet) {
     const opd2515_rproc::InUse use(gMicUsers); // before the address of the sound memory is read, until the graphs are closed
     __atomic_store_n(&gMicCap.stopReq, 0u, __ATOMIC_RELEASE); // first, so that a stop during the setup counts
     gMicCap.noCodec = false;
+    if (!packet.acquire()) return;
+    auto &pkt = *packet.data;
     uint32_t amic     = __atomic_load_n(&gMicCap.amicSel,  __ATOMIC_ACQUIRE);
     uint32_t intfType = __atomic_load_n(&gMicCap.intfType, __ATOMIC_ACQUIRE);
     uint32_t intfIdx  = __atomic_load_n(&gMicCap.intfIdx,  __ATOMIC_ACQUIRE);
@@ -2386,7 +2409,6 @@ void runMicCapture(bool liveContinuous) {
         gMicCap.lastWcdDev = wcdDev;
     }
 
-    uint8_t pkt[GPR_MAX_PACKET];
     uint32_t tok = 800u, st = 0, op = 0;
     const ArFormat fmt = { 48000u, 16u, static_cast<uint16_t>(nch) };
     uint32_t n = ar_open_mic_device(pkt, sizeof(pkt), kMicCapPort, ++tok);
@@ -3030,12 +3052,15 @@ volatile uint32_t gS6Busy = 0;
 volatile uint32_t gMicLiveBusy = 0;
 
 void micLiveWorker(void *, wait_result_t) {
-    // The codec sometimes stays off the bus after its reset; each start resets it again.
-    for (unsigned i = 0; i < 3u; ++i) {
-        runMicCapture(true);
-        if (!gMicCap.noCodec) break;
-        IOSleep(200);
-        if (__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE)) break;
+    {
+        MicCommandPacket packet;
+        // The codec sometimes stays off the bus after its reset; each start resets it again.
+        for (unsigned i = 0; i < 3u; ++i) {
+            runMicCapture(true, packet);
+            if (!gMicCap.noCodec) break;
+            IOSleep(200);
+            if (__atomic_load_n(&gMicCap.stopReq, __ATOMIC_ACQUIRE)) break;
+        }
     }
     __atomic_store_n(&gMicLiveBusy, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
@@ -3059,20 +3084,29 @@ void s6Worker(void *, wait_result_t) {
     uint32_t c = __atomic_load_n(&gS6Cmd, __ATOMIC_ACQUIRE);
     switch (c) {
     case kS6All:
-        runWifiSurveyReadOnly();
-        runBtSurveyReadOnly();
-        runMicSurveyReadOnly();
+    case kS6MicSurvey: {
+        MicCommandPacket packet;
+        if (!packet.acquire()) break;
+        if (c == kS6All) {
+            runWifiSurveyReadOnly();
+            runBtSurveyReadOnly();
+        }
+        runMicSurveyReadOnly(*packet.data);
         break;
+    }
     case kS6WifiSurvey:  runWifiSurveyReadOnly(); break;
     case kS6WifiProbe:   runWifiQmiProbe(); break;
     case kS6WifiMission: runWifiMissionProbe(); break;
     case kS6WpssStop:    (void)opd2515_wpss_trigger_stop(); break;
     case kS6BtSurvey:    runBtSurveyReadOnly(); break;
     case kS6BtProbe:     runBtStageAProbe(); break;
-    case kS6MicSurvey:   runMicSurveyReadOnly(); break;
     case kS6MicSwr:      runMicSwrEnumProbe(); break;
-    case kS6MicCapture:  runMicCapture(false); break;
-    case kS6MicLive:     runMicCapture(true); break;
+    case kS6MicCapture:
+    case kS6MicLive: {
+        MicCommandPacket packet;
+        runMicCapture(c == kS6MicLive, packet);
+        break;
+    }
     case kS6WifiM3:      runWifiM3Only(); break;
     case kS6WifiMode:    runWifiModeOnly(); break;
     case kS6WifiStep:    runWifiStepCmd(); break;

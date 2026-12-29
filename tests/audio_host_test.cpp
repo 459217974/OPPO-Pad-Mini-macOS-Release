@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 //
-// Gate C real-source host test for board/opd2515/package/Opd2515AudioVolume.h.
+// Gate C real-source host test for the audio ring, volume and capture packet encoders.
 // Covers MicRing per-session freshness on startIO(), explicit overflow drop accounting,
 // uint32_t index wraparound, INT16_MIN peak safety, and volume/ownership invariants.
 
@@ -12,6 +12,10 @@
 #include <initializer_list>
 
 #include "../board/opd2515/package/Opd2515AudioVolume.h"
+#include "../board/opd2515/package/qcom/ShengAudioReach.c"
+#define le32 gpr_host_le32
+#include "../board/opd2515/package/qcom/ShengGpr.c"
+#undef le32
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -232,12 +236,84 @@ static void testPushRacingSessionStart() {
     CHECK(gRaceRing.flushed == 64u + 150u);
 }
 
+// Interleaved stereo counts are frames. Session boundaries, overflow and wrap use the mono ring's units.
+static void testStereoRing() {
+    iceaud::MicRing<8u> ring{};
+    ring.wr = ring.rd = 0xfffffffdu;
+    const int16_t stereo[16] = {10,12, -2,1, INT16_MIN,INT16_MIN, INT16_MAX,INT16_MAX, INT16_MIN,INT16_MAX, -3,0, -1,1, 2,3};
+    CHECK(ring.beginSession(1000u) == 0u);
+    CHECK(ring.pushSince<true>(stereo, 8u, 1006u, samplesPerTick) == 6u);
+    CHECK(ring.flushed == 2u && ring.nonZero == 5u && ring.peak == 32768u);
+    CHECK(ring.pushSince<true>(stereo, 8u, 1014u, samplesPerTick) == 2u);
+    CHECK(ring.wr == 5u && ring.dropped == 6u && ring.pushed == 8u && ring.nonZero == 7u);
+    const int16_t expected[8] = {INT16_MIN, INT16_MAX, -1, -2, 0, 2, 11, -1};
+    int16_t out[8];
+    CHECK(ring.pop(out, 8u) == 8u && !std::memcmp(out, expected, sizeof(out)));
+
+    CHECK(ring.beginSession(10u) == 0u);
+    CHECK(ring.push(expected, 4u) == 4u);
+    bool moved = false;
+    auto restart = [&](uint64_t span) {
+        if (!moved) { moved = true; CHECK(ring.beginSession(100u) == 4u); }
+        return span;
+    };
+    CHECK(ring.pushSince<true>(stereo, 8u, 103u, restart) == 8u);
+    CHECK(moved && ring.dropPreSession() == 5u && ring.dropPreSession() == 0u);
+    CHECK(ring.pop(out, 3u) == 3u && out[0] == -2 && out[1] == 0 && out[2] == 2);
+    CHECK(ring.flushed == 11u);
+}
+
+// A 7680-byte stereo read supplies 1920 mono frames. A partial first read opens the session.
+static void testStereoCapturePeriod() {
+    constexpr uint32_t frames = 1920u, tail = 137u;
+    iceaud::MicRing<2048u> ring{};
+    int16_t stereo[2 * frames], out[frames];
+    for (int i = 0; i < int(frames); ++i) {
+        stereo[2 * i] = static_cast<int16_t>(i - 1000);
+        stereo[2 * i + 1] = static_cast<int16_t>(i - 999);
+    }
+    CHECK(ring.beginSession(100u) == 0u);
+    CHECK(ring.pushSince<true>(stereo, frames, 100u, samplesPerTick) == 0u);
+    CHECK(ring.pushSince<true>(stereo, frames, 100u + tail, samplesPerTick) == tail);
+    CHECK(ring.flushed == 2u * frames - tail && ring.pop(out, tail) == tail);
+    for (uint32_t i = 0; i < tail; ++i) CHECK(out[i] == int(frames - tail + i) - 1000);
+    CHECK(ring.pushSince<true>(stereo, frames, 101u + tail, samplesPerTick) == frames);
+    CHECK(ring.pop(out, frames) == frames && !ring.available() && !ring.dropped);
+    for (uint32_t i = 0; i < frames; ++i) CHECK(out[i] == int(i) - 1000);
+}
+
+// Stage6 has 56 bytes for ar_read and 76 for PRM. No encoder may write beyond its capacity.
+static void testCapturePacketBounds() {
+    auto check = [](uint32_t size, uint32_t limit, auto encode) {
+        uint8_t full[GPR_MAX_PACKET], buf[GPR_MAX_PACKET];
+        CHECK(size <= limit && limit < sizeof(buf) && encode(full, sizeof(full)) == size);
+        for (uint32_t cap = 0; cap <= limit; ++cap) {
+            std::memset(buf, 0xa5, sizeof(buf));
+            const uint32_t n = encode(buf, cap);
+            CHECK(n == (cap < size ? 0u : size));
+            CHECK(!n || !std::memcmp(buf, full, n));
+            for (uint32_t i = cap; i < sizeof(buf); ++i) CHECK(buf[i] == 0xa5);
+        }
+    };
+    check(56u, 56u, [](uint8_t *p, uint32_t n) {
+        return ar_read(p, n, 1u, 2u, 0x300000004ull, 5u, 7680u);
+    });
+    for (uint32_t hz : {0u, 48000u}) {
+        check(60u, 76u, [=](uint8_t *p, uint32_t n) { return ar_prm_vote(p, n, 1u, 2u, 3u, hz != 0u); });
+        check(hz ? 76u : 64u, 76u, [=](uint8_t *p, uint32_t n) { return ar_prm_clock(p, n, 1u, 2u, 3u, hz); });
+        check(hz ? 76u : 64u, 76u, [=](uint8_t *p, uint32_t n) { return ar_prm_clock_attr(p, n, 1u, 2u, 3u, hz, 4u); });
+    }
+}
+
 int main() {
     testMicRingIdleBacklogDropAccountingAndSessionStart();
     testMicRingUint32WraparoundAndInt16MinPeak();
     testStreamOwnersAndVolumeCurve();
     testSessionStartDeliversOnlyItsOwnSamples();
     testPushRacingSessionStart();
-    std::printf("PASS: audio_host_test (5/5 suites: MicRing idle backlog + drop accounting, uint32 wrap + INT16_MIN peak, owners/volume, session start delivers only its own samples, push racing the start; ASan+UBSan OK)\n");
+    testStereoRing();
+    testStereoCapturePeriod();
+    testCapturePacketBounds();
+    std::printf("PASS: audio_host_test (8/8 suites: MicRing idle backlog + drop accounting, uint32 wrap + INT16_MIN peak, owners/volume, session start delivers only its own samples, push racing the start, stereo, capture period + packet bounds; ASan+UBSan OK)\n");
     return 0;
 }

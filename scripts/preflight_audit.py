@@ -3,7 +3,7 @@
 
 Runs 4 mandatory offline checks before any fastboot boot (AGENTS.md Iron Rule #4.5):
   Gate A: Binary object audit (stack frames <= 512 B on all new/Wi-Fi/net drivers,
-          0 new ___chkstk_darwin, 0 weak undefined imports, Gunyah EL2 ISV=1 MMIO).
+          0 ___chkstk_darwin, 0 weak undefined imports, Gunyah EL2 ISV=1 MMIO).
   Gate B: Stock OPD2515 qca_cld3_wcn7750.ko caller+callee ground-truth cross-check
           against shared production headers & Opd2515Wifi.cpp (CE/HTC/WMI/DP/HTT),
           plus package-wide sysctl errno contracts.
@@ -241,10 +241,11 @@ def gate_a_binary_audit():
             f"WifiNet={max_by_name['Opd2515WifiNet.o']}B, Eth={max_by_name['Opd2515Ethernet.late.o']}B, "
             f"UsbNet={max_by_name['Opd2515UsbNet.late.o']}B, BT={max_by_name['Opd2515Bluetooth.o']}B, "
             f"Power={max_by_name['Opd2515ThermalPower.o']}B, "
+            f"Stage6={max_by_name['Opd2515Stage6.o']}B, Audio={max_by_name['Opd2515AudioDevice.late.o']}B, "
             f"RamBlock={max_by_name['NativeRamBlock.late.o']}B, "
             f"Display={max(max_by_name[name] for name in audit_mod.DISPLAY_OBJECTS)}B, "
             f"AKS={max_by_name['NativeKeyStoreEvents.late.o']}B, KeyStoreProbe={max_by_name['KeyStoreProbe.o']}B "
-            f"(stack budgets OK, 0 weak, 0 new chkstk)"
+            f"(stack budgets OK, 0 weak, 0 chkstk)"
         )
     return errs
 

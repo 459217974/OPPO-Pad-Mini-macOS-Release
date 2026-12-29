@@ -189,7 +189,8 @@ struct MicRing {
 	// time span to whole samples. Until a read reaches the current session's start, the samples captured before that
 	// start are dropped (counted as flushed); the reads after it follow on from it and go in whole, so the session's
 	// samples stay contiguous even when a late callback stamps the first one late.
-	template <class ToFrames>
+	// Stereo input is interleaved. All counts and positions refer to mono output frames.
+	template <bool Stereo = false, class ToFrames>
 	uint32_t pushSince(const int16_t *samples, uint32_t count, uint64_t endTime, ToFrames toFrames) {
 		if (!samples || !count) return 0u;
 		const uint64_t start = __atomic_load_n(&sessionStart, __ATOMIC_SEQ_CST);
@@ -197,7 +198,7 @@ struct MicRing {
 		if (skip) __atomic_fetch_add(&flushed, static_cast<uint64_t>(skip), __ATOMIC_RELAXED);
 		if (skip < count) openedStart = start;
 		uint32_t w = 0u;
-		const uint32_t n = pushAt(samples + skip, count - skip, w);
+		const uint32_t n = pushAt<Stereo>(samples + skip * (Stereo ? 2ull : 1ull), count - skip, w);
 		// A session that started during this push: beginSession() may have read wr before this push stored it, so the
 		// samples this push wrote from before that start are marked for the consumer to skip.
 		const uint64_t now = __atomic_load_n(&sessionStart, __ATOMIC_SEQ_CST);
@@ -273,6 +274,7 @@ private:
 		return since >= count ? 0u : count - static_cast<uint32_t>(since);
 	}
 
+	template <bool Stereo = false>
 	uint32_t pushAt(const int16_t *samples, uint32_t count, uint32_t &wOut) {
 		if (!samples || !count) return 0u;
 		const uint32_t w = __atomic_load_n(&wr, __ATOMIC_RELAXED);
@@ -282,7 +284,9 @@ private:
 		uint64_t localNz = 0u;
 		uint32_t localPeak = 0u;
 		for (uint32_t i = 0u; i < n; ++i) {
-			const int16_t s = samples[i];
+			const int16_t s = Stereo
+			    ? static_cast<int16_t>((static_cast<int32_t>(samples[2u * i]) + samples[2u * i + 1u]) >> 1)
+			    : samples[i];
 			buf[(w + i) & (Cap - 1u)] = s;
 			if (s != 0) {
 				++localNz;

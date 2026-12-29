@@ -23,7 +23,7 @@ class DisplayObjectTests(unittest.TestCase):
         return peak, errors
 
     def test_split_frame(self):
-        for name in ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o"):
+        for name in ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o"):
             with self.subTest(name=name):
                 peak, errors = self.check_stack(name, """\
 0000000000000000 <_report>:
@@ -66,6 +66,14 @@ class DisplayObjectTests(unittest.TestCase):
         self.assertIn(f"{name}: _attach stack 4288 B > limit 512 B", errors)
         self.assertTrue(any("forbidden ___chkstk_darwin" in e for e in errors))
 
+    def test_no_stack_probe_exceptions(self):
+        name = "Opd2515Stage6.o"
+        for code in ("", "0 <__ZN12_GLOBAL__N_116micCapReadDoneCbEyjj>:\n bl ___chkstk_darwin\n"):
+            with self.subTest(code=code), patch.object(self.audit.subprocess, "check_output",
+                                                       side_effect=[" U ___chkstk_darwin\n", code]):
+                _, _, _, errors = self.audit._audit_one_object(Path(name), "nm", "objdump")
+            self.assertTrue(any("forbidden ___chkstk_darwin" in e for e in errors))
+
     def test_gate_requires_all_checked_objects(self):
         with tempfile.TemporaryDirectory() as td:
             build = Path(td)
@@ -81,7 +89,8 @@ class DisplayObjectTests(unittest.TestCase):
                 errors = preflight.gate_a_binary_audit()
             self.assertIn(display / names[0], scan.call_args.args[0])
             self.assertIn(f"Gate A: required built object missing: {names[1]}", errors)
-            self.assertIn("Gate A: required built object missing: NativeRamBlock.late.o", errors)
+            for name in ("NativeRamBlock.late.o", "Opd2515Stage6.o", "Opd2515AudioDevice.late.o"):
+                self.assertIn(f"Gate A: required built object missing: {name}", errors)
 
 
 if __name__ == "__main__":

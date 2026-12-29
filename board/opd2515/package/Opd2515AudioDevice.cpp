@@ -46,6 +46,7 @@ void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count)
 void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+void opd2515_audio_push_mic_stereo(const int16_t *samples, uint32_t frames);
 void opd2515_audio_set_mic_block(uint32_t samples);
 }
 
@@ -991,6 +992,10 @@ extern "C" int opd2515_audio_dp_is_running(void) {
 // One capture read (or part of one) that has just completed: its last sample was captured about now.
 extern "C" void opd2515_audio_push_mic(const int16_t *samples, uint32_t count) {
     (void)gMicRing.pushSince(samples, count, mach_absolute_time(), absToFrames);
+}
+
+extern "C" void opd2515_audio_push_mic_stereo(const int16_t *samples, uint32_t frames) {
+    (void)gMicRing.pushSince<true>(samples, frames, mach_absolute_time(), absToFrames);
 }
 
 extern "C" void opd2515_audio_set_mic_block(uint32_t samples) {

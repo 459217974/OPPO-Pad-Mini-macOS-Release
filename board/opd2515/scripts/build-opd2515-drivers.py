@@ -2890,7 +2890,7 @@ board_tasks += [
     (compile_cpp, rproc_src, BOARD_OUT / 'Opd2515Rproc.o',
      ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
     (compile_cpp, stage6_src, BOARD_OUT / 'Opd2515Stage6.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+     (frame_limit, '-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
     (compile_cpp, wifi_src, BOARD_OUT / 'Opd2515Wifi.o',
      ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
     (compile_cpp, wifi_net_src, BOARD_OUT / 'Opd2515WifiNet.o',
@@ -2919,7 +2919,7 @@ board_tasks += [
     (compile_cpp, vt_host_src, BOARD_OUT / 'iris_VtHost.o', iris_cpp_incs, False),
     (compile_cpp, vt_paravirt_src, BOARD_OUT / 'iris_VtParavirt.o', iris_cpp_incs, False),
     (compile_cpp, audio_dev_src, BOARD_OUT / 'Opd2515AudioDevice.o',
-     ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
+     (frame_limit, '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
     (compile_c, geni_spi_src, BOARD_OUT / 'GeniSpi.o',
      ('-I', str(ROOT / 'drivers/QcomGeniSpi'), '-mgeneral-regs-only'), True),
     (compile_cpp, touch_probe_src, BOARD_OUT / 'Opd2515TouchProbe.o',
@@ -3700,7 +3700,7 @@ def audit_driver_objects(objs):
         sys.exit(1)
     print(
         f'OPD2515 safety gate PASS: {audited} objects checked, '
-        f'{mmio_count} MMIO helpers ISV=1 OK (0 weak imports, 0 new chkstk, stack budgets OK)'
+        f'{mmio_count} MMIO helpers ISV=1 OK (0 weak imports, 0 chkstk, stack budgets OK)'
     )
 
 
