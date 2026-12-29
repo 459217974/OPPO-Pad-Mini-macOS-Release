@@ -547,6 +547,33 @@ static void testTapAlwaysLeftClicks() {
     }
 }
 
+static void testGripOnlyTrackpadRelease() {
+    TouchGestureEngine g;
+    initGestureEngine(g);
+    int32_t xs[] = {700, 4}, ys[] = {1000, 1000}, ids[] = {0, 1};
+    const auto frame = [&](unsigned start, unsigned count, uint32_t ms) {
+        return processGestureFrame(g, kModeTrackpad, count, xs + start, ys + start, ids + start, ms);
+    };
+
+    // A stationary grip alone cannot click. Lifting the centre finger can.
+    assert(!frame(1, 1, 100).emitTrackpad);
+    assert(!frame(0, 2, 120).emitTrackpad);
+    auto o = frame(1, 1, 160);
+    assert(o.emitTrackpad && o.buttons == 1u);
+    o = frame(1, 1, 184);
+    assert(o.emitTrackpad && o.buttons == 0u && !gestureNeedsTick(g));
+
+    // The grip can still be present at the end of a drag.
+    o = frame(0, 2, 240);
+    assert(o.emitTrackpad && o.buttons == 1u && g.tapDragging);
+    xs[0] += 100;
+    o = frame(0, 2, 256);
+    assert(o.emitTrackpad && o.buttons == 1u && o.relX > 0);
+    o = frame(1, 1, 272);
+    assert(o.emitTrackpad && o.buttons == 0u && !g.tapDragging && !gestureNeedsTick(g));
+    assert(!frame(0, 0, 288).emitTrackpad);
+}
+
 // Suite 11: Items 1-4 (3-finger drag + 4f swipe auto-delegation, 3-finger tap Look Up,
 //           2-finger pinch Zoom In/Out without scroll, Drag Lock relay drag + 420ms timeout release)
 static void testItems1To4ThreeFingerDragLookupPinchDragLock() {
@@ -1740,6 +1767,7 @@ int main() {
     testTouchControlPacketAndMacosScaleMapping();
     testDynamicTrackpadConfigToggles();
     testTapAlwaysLeftClicks();
+    testGripOnlyTrackpadRelease();
     testItems1To4ThreeFingerDragLookupPinchDragLock();
     testItems5To11AndV2ControlPacket();
     testRadialGesturesAndCancellation();

@@ -1535,8 +1535,8 @@ inline GestureOutput processGestureFrame(
         buttonChanged = true;
     }
 
-    // If only a bezel grip remains, finish the three-finger gesture now.
-    if (g.edgeRejected && !g.threeActive) {
+    // A rejected grip must not suppress a lift or a timed button release.
+    if (g.edgeRejected && !g.threeActive && g.prevFingers == 0u && !buttonChanged) {
         resetTrackpadAnchor(g);
         g.prevFingers = static_cast<uint8_t>(count);
         g.prevCx = cx;
