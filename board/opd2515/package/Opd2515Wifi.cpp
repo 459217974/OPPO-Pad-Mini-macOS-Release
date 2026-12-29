@@ -4019,7 +4019,7 @@ bool wifiSetStaKeepalive(uint32_t intervalSec) {
 
 __attribute__((noinline))
 void wifiApplyPostConnectParams() {
-    gWifi.staTraffic.linkUp();
+    gWifi.quietWatch.linkUp(wifiNowMs(), gWifi.staTraffic);
     gWifi.saQuerySent = false;
     uint8_t wmmBuf[124];
     uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);

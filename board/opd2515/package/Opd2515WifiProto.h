@@ -1295,9 +1295,12 @@ struct StaTraffic {
         return at == 0u ? -1 : now > at ? static_cast<int64_t>(now - at) : 0;
     }
 
-    void linkUp() {
-        __atomic_store_n(&txAtRx, sent(), __ATOMIC_RELAXED);
+    // Both link counters use the same snapshot even if the sender runs during link-up.
+    uint32_t linkUp() {
+        const uint32_t start = sent();
+        __atomic_store_n(&txAtRx, start, __ATOMIC_RELAXED);
         __atomic_store_n(&rxMs, uint64_t{0}, __ATOMIC_RELAXED);
+        return start;
     }
     void noteTx(const uint8_t *eth) {
         if ((eth[0] & 1u) == 0u) __atomic_fetch_add(&txUcast, 1u, __ATOMIC_RELAXED);
@@ -1330,6 +1333,15 @@ struct QuietWatch {
     uint64_t seenMs = 0u;
     uint64_t quietMs = 0u; // of the silence so far, without the time spent scanning
     uint64_t nextMs = 0u;
+
+    // The worker may not observe a down tick between links. Reset the
+    // observation window at link-up, keeping the cross-link report deadline.
+    void linkUp(uint64_t now, StaTraffic &t) {
+        from = t.linkUp();
+        rx = t.received();
+        seenMs = now;
+        quietMs = 0u;
+    }
 
     // Whether to report a silence now.
     bool step(uint64_t now, bool up, bool asleep, bool scanning, const StaTraffic &t) {

@@ -2894,6 +2894,25 @@ static void testQuietWatch() {
     n.up = true;
     n.t.linkUp();
     assert(run(n, 200000u, 500u) == at + kQuietGapMs);
+
+    // Reconnect between worker ticks. Old transmissions cannot time out on
+    // the new link. Four new unanswered sends still trigger a report.
+    {
+        Net quick;
+        assert(run(quick, 9000u, 500u) == kNever);
+        quick.w.linkUp(quick.now, quick.t);
+        assert(run(quick, 11000u, 0u) == kNever);
+        const uint64_t since = quick.now;
+        const uint64_t report = run(quick, 12000u, 500u, kQuietSent);
+        assert(report >= since + kQuietMs - 20u && report <= since + kQuietMs);
+        quick.w.linkUp(quick.now, quick.t);
+        assert(run(quick, 65000u, 500u) == report + kQuietGapMs);
+        quick.t.noteRx(ucast, quick.now);
+        quick.w.linkUp(quick.now, quick.t);
+        assert(quick.t.rxAge(quick.now) == -1 && quick.w.rx == quick.t.received());
+        assert(quick.w.from == quick.t.sent() && quick.t.sentSinceRx() == 0u);
+        assert(run(quick, 70000u, 500u, kQuietSent - 1u) == kNever);
+    }
 }
 
 static void testPmfSetSaQueryCmd() {
