@@ -112,6 +112,22 @@ struct KeyboardHandoverTest {
                   "\(cmd) is always accepted")
         }
         check(OPDKeyboardRemote.isLoginWindowUser(0) && !OPDKeyboardRemote.isLoginWindowUser(501), "session user")
+        for uid in [uid_t(0), 499, 500, 501] {
+            for cached in [false, true] {
+                for indicator in [nil, false, true] as [Bool?] {
+                    for desktop in [false, true] {
+                        var reads = ""
+                        let value = OPDKeyboardRemote.capsLockState(
+                            uid: uid, cached: cached,
+                            readIndicator: { reads += "i"; return indicator },
+                            readDesktop: { reads += "d"; return desktop }
+                        )
+                        check(reads == (uid < 500 ? "i" : "d"), "read only the active session's Caps Lock source")
+                        check(value == (uid < 500 ? indicator ?? cached : desktop), "preserve Caps Lock on a failed indicator read")
+                    }
+                }
+            }
+        }
         check(!OPDKeyboardRemote.isOnConsole(["kCGSSessionOnConsoleKey": false]), "background session")
     }
 

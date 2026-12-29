@@ -43,6 +43,15 @@ enum OPDKeyboardRemote {
         uid < 500
     }
 
+    // An event-source query on the login window's main thread can block keyboard presentation.
+    static func capsLockState(
+        uid: uid_t, cached: Bool,
+        readIndicator: () -> Bool?, readDesktop: () -> Bool
+    ) -> Bool {
+        if isLoginWindowUser(uid) { return readIndicator() ?? cached }
+        return readDesktop()
+    }
+
     static func isOnConsole(_ session: [String: Any]?) -> Bool {
         (session?["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue ?? true
     }

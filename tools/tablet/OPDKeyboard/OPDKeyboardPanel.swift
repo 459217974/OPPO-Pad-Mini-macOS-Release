@@ -1853,8 +1853,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.acceptsKeys = true
         dismissPopover()
         applyEffectiveAppearance()
-        // Instant CapsLock flag sync without blocking on full Carbon TIS list IPC
-        keyView.isCapsLockOn = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
+        keyView.isCapsLockOn = inputSources.refreshCapsLock()
 
         // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
         applyContextKind(perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal)

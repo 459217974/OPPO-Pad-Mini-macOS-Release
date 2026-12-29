@@ -7,6 +7,7 @@ import AppKit
 import Carbon
 import Combine
 import Foundation
+import IOKit.hidsystem
 
 @MainActor
 final class OPDInputSourceManager: ObservableObject {
@@ -65,6 +66,34 @@ final class OPDInputSourceManager: ObservableObject {
         IsSecureEventInputEnabled()
     }
 
+    // The login window can stall while polling the event source. Query only its lock indicator.
+    private static func capsLockIndicator() -> Bool? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var connection: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOServiceClose(connection) }
+        var locked = false
+        guard IOHIDGetModifierLockState(connection, Int32(kIOHIDCapsLockState), &locked) == KERN_SUCCESS else {
+            return nil
+        }
+        return locked
+    }
+
+    @discardableResult
+    func refreshCapsLock() -> Bool {
+        let caps = OPDKeyboardRemote.capsLockState(
+            uid: geteuid(), cached: isCapsLockOn,
+            readIndicator: { Self.capsLockIndicator() },
+            readDesktop: { CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift) }
+        )
+        if isCapsLockOn != caps { isCapsLockOn = caps }
+        return caps
+    }
+
     func refresh() {
         let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
         let curID = curRef.flatMap { stringProperty($0, key: kTISPropertyInputSourceID) } ?? ""
@@ -103,8 +132,7 @@ final class OPDInputSourceManager: ObservableObject {
             isChineseActive = isZh
         }
 
-        let hidFlags = CGEventSource.flagsState(.hidSystemState)
-        isCapsLockOn = hidFlags.contains(.maskAlphaShift)
+        refreshCapsLock()
         onChange?()
     }
 
