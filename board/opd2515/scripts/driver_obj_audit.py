@@ -29,10 +29,12 @@ import subprocess
 from typing import Iterable, Sequence
 
 DEFAULT_MAX_STACK = 512
+DISPLAY_OBJECTS = ("LegacyDisplayProbe.o", "NativeLegacyDisplay.late.o")
+_SP_PREINDEX = re.compile(r"\b(?:stp|str)\s+.*\[sp,\s*#-(0x[0-9a-f]+|\d+)\]!")
+_SP_SUB = re.compile(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)(?:,\s*lsl\s+#(0x[0-9a-f]+|\d+))?")
 
 # Frozen legacy ceilings (pre-existing verified drivers only; never raise).
 LEGACY_STACK_CEILING: dict[str, int] = {
-    "LegacyDisplayProbe.o": 720,
     "Opd2515AgxAccelerator.late.o": 1088,
     "Opd2515Battery.late.o": 624,
     "Opd2515CrashDump.o": 896,
@@ -115,10 +117,13 @@ def _audit_one_object(
     chk_fns: set[str] = set()
     mmio_fns: dict[str, tuple[str, list[str]]] = {}
     max_seen = 0
+    display = name in DISPLAY_OBJECTS
+    reserved = 0
 
     for line in dis_out.splitlines():
         if re.match(r"^[0-9a-f]+ <.*>:$", line):
             fn = line.split("<", 1)[1].split(">", 1)[0]
+            reserved = 0
             kind = classify_mmio_helper(fn)
             if kind is not None:
                 mmio_fns[fn] = (kind, [])
@@ -130,13 +135,24 @@ def _audit_one_object(
         if "___chkstk_darwin" in line:
             chk_fns.add(fn)
 
-        m = re.search(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-f]+|\d+)", line)
-        if m:
-            sz = int(m.group(1), 0)
-            if sz > max_seen:
-                max_seen = sz
-            if sz > limit:
-                errs.append(f"{name}: {fn} stack {sz} B > limit {limit} B")
+        # The display compiler checks the whole frame. Match its split prologues
+        # here, including registers saved before the local variable allocation.
+        sub = _SP_SUB.search(line)
+        if display:
+            if sub:
+                reserved += int(sub[1], 0) << int(sub[2] or "0", 0)
+            elif save := _SP_PREINDEX.search(line):
+                reserved += int(save[1], 0)
+            else:
+                continue
+        elif sub:
+            # The other object budgets refer to individual immediate operands.
+            reserved = int(sub[1], 0)
+        else:
+            continue
+        max_seen = max(max_seen, reserved)
+        if reserved > limit:
+            errs.append(f"{name}: {fn} stack {reserved} B > limit {limit} B")
 
     if has_chkstk:
         allowed = LEGACY_CHKSTK_FUNCS.get(name, set())

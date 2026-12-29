@@ -206,7 +206,9 @@ def _host_cc(cxx: bool = False) -> str:
 
 def gate_a_binary_audit():
     print("[Gate A] Binary object audit (stack frames / chkstk / weak / all-driver Gunyah ISV=1)...")
+    audit_mod = load_driver_obj_audit()
     objs = sorted(BUILD_DIR.glob("opd2515-drivers/*.o"))
+    objs.extend(BUILD_DIR / "native-legacy-display" / name for name in audit_mod.DISPLAY_OBJECTS)
     objs.append(BUILD_DIR / "native-legacy-display/KeyStoreProbe.o")
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ethernet/*.late.o"))
     objs += sorted(BUILD_DIR.glob("opd2515-drivers/ufs-storage/*.late.o"))
@@ -218,7 +220,6 @@ def gate_a_binary_audit():
     if not objs:
         return ["Gate A: no built driver objects found under build/opd2515-drivers"]
 
-    audit_mod = load_driver_obj_audit()
     max_by_name, mmio_count, errs = audit_mod.audit_objects(
         objs,
         llvm_nm=_find_llvm_tool("llvm-nm"),
@@ -226,6 +227,7 @@ def gate_a_binary_audit():
     )
 
     for req_obj in (
+        *audit_mod.DISPLAY_OBJECTS,
         "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
     ):
@@ -239,8 +241,9 @@ def gate_a_binary_audit():
             f"WifiNet={max_by_name['Opd2515WifiNet.o']}B, Eth={max_by_name['Opd2515Ethernet.late.o']}B, "
             f"UsbNet={max_by_name['Opd2515UsbNet.late.o']}B, BT={max_by_name['Opd2515Bluetooth.o']}B, "
             f"Power={max_by_name['Opd2515ThermalPower.o']}B, "
+            f"Display={max(max_by_name[name] for name in audit_mod.DISPLAY_OBJECTS)}B, "
             f"AKS={max_by_name['NativeKeyStoreEvents.late.o']}B, KeyStoreProbe={max_by_name['KeyStoreProbe.o']}B "
-            f"(all <= 512B, 0 weak, 0 new chkstk)"
+            f"(stack budgets OK, 0 weak, 0 new chkstk)"
         )
     return errs
 
@@ -1877,6 +1880,9 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDUpdater/build_and_install.sh",
         ]),
         ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
+        ("test_display_object_audit", "tests/test_display_object_audit.py", [
+            "scripts/preflight_audit.py", "board/opd2515/scripts/driver_obj_audit.py",
+        ]),
         ("test_preflight_gpu", "tests/test_preflight_gpu.py", ["scripts/preflight_audit.py", "scripts/firmware_pins.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_android_partition", "tests/test_android_partition.py",

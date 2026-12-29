@@ -2246,7 +2246,8 @@ nld_src = OUT / 'NativeLegacyDisplay.cpp'
 write_if_changed(nld_src, nld_patched)
 
 obj = OUT / 'NativeLegacyDisplay.o'
-compile_cpp(nld_src, obj, ('-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS),
+display_stack = '-Wframe-larger-than=512'
+compile_cpp(nld_src, obj, (display_stack, '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS),
                           f'-DOPD2515_IOAV_TIMING_PREFERRED={IOAV_TIMING_PREFERRED}'), werror=True)
 check_object(obj.read_bytes(), 'NativeLegacyDisplay')
 print(f'NativeLegacyDisplay (Stage 5C patched): -Werror build and {TRIPLE} object audit passed')
@@ -2304,7 +2305,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 
 # 2. LegacyDisplayProbe + LegacyDisplaySupport27 + NativeGOPPresenter
 legacy_probe = KITS / 'LegacyDisplayProbe.cpp'
-compile_cpp(legacy_probe, OUT / 'LegacyDisplayProbe.o')
+compile_cpp(legacy_probe, OUT / 'LegacyDisplayProbe.o', (display_stack,))
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
 write_if_changed(support, '''// SPDX-License-Identifier: BSD-2-Clause-Patent

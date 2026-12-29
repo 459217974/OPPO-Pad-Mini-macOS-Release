@@ -891,22 +891,26 @@ static int opd2515FbUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "stats") == 0) {
+        // Each serial write has a 384-byte buffer, including the terminator.
         sm8845_usbcon_printf(
-            "\r\n[fb] formats: bgra=%u cmp=%u half=%u rej=%u(0x%x) direct=%u gpuBgra=%u gpuHalf=%u cpuBgra=%u cpuHalf=%u\r\n"
-            "[fb] swapstat: val=%u kick=%u busy=%u notrdy=%u nohead=%u dref=%u fwait=%u copy=%u blank=%u flip=%u latch=%u maxQ=%u\r\n"
-            "[fb] direct: flips=%u maps=%u mapErr=%u latch50=%u lMax=%uus fwaits=%u fsum=%uus fmax=%uus f250ms=%u f8ms=%u\r\n"
-            "[fb] rej3: r0=(%u,%u,%u,%u) r1=(%u,%u,%u,%u) opt=(0x%x,0x%x,0x%x) dim=(%ux%u)\r\n",
+            "\r\n[fb] formats: bgra=%u cmp=%u half=%u rej=%u(0x%x) direct=%u gpuBgra=%u gpuHalf=%u cpuBgra=%u cpuHalf=%u\r\n",
             native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2],
             native_legacy_formats[3], native_legacy_formats[4], native_legacy_formats[5],
-            native_legacy_formats[6], native_legacy_formats[7], native_legacy_formats[8], native_legacy_formats[9],
+            native_legacy_formats[6], native_legacy_formats[7], native_legacy_formats[8], native_legacy_formats[9]);
+        sm8845_usbcon_printf(
+            "[fb] swapstat: val=%u kick=%u busy=%u notrdy=%u nohead=%u dref=%u fwait=%u copy=%u blank=%u flip=%u latch=%u maxQ=%u\r\n",
             native_legacy_swapstat[0], native_legacy_swapstat[1], native_legacy_swapstat[2],
             native_legacy_swapstat[3], native_legacy_swapstat[4], native_legacy_swapstat[5],
             native_legacy_swapstat[6], native_legacy_swapstat[7], native_legacy_swapstat[8],
-            native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[15],
+            native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[15]);
+        sm8845_usbcon_printf(
+            "[fb] direct: flips=%u maps=%u mapErr=%u latch50=%u lMax=%uus fwaits=%u fsum=%uus fmax=%uus f250ms=%u f8ms=%u\r\n",
             native_legacy_direct[0], native_legacy_direct[1], native_legacy_direct[2],
             native_legacy_direct[3], native_legacy_direct[4],
             native_legacy_direct[9], native_legacy_direct[10], native_legacy_direct[11],
-            native_legacy_direct[12], native_legacy_direct[13],
+            native_legacy_direct[12], native_legacy_direct[13]);
+        sm8845_usbcon_printf(
+            "[fb] rej3: r0=(%u,%u,%u,%u) r1=(%u,%u,%u,%u) opt=(0x%x,0x%x,0x%x) dim=(%ux%u)\r\n",
             native_legacy_rej_geom[0], native_legacy_rej_geom[1], native_legacy_rej_geom[2], native_legacy_rej_geom[3],
             native_legacy_rej_geom[4], native_legacy_rej_geom[5], native_legacy_rej_geom[6], native_legacy_rej_geom[7],
             native_legacy_rej_geom[8], native_legacy_rej_geom[9], native_legacy_rej_geom[10],
@@ -1096,12 +1100,22 @@ void native_legacy_display_probe(void) {
 
 namespace {
 void busyReport(void *, wait_result_t) {
-    char last[320] = "";
+    struct Report {
+        char last[320];
+        char line[320];
+    };
+    auto *report = static_cast<Report *>(IOMallocData(sizeof(Report)));
+    if (!report) {
+        thread_terminate(current_thread());
+        return;
+    }
+    auto &last = report->last;
+    auto &line = report->line;
+    last[0] = '\0';
     for (unsigned round = 1; round <= 12; ++round) {
         IOSleep(5000);
         IOService *root = IOService::getServiceRoot();
         const UInt32 busy = root ? root->getBusyState() : 0;
-        char line[320];
         int at = snprintf(line, sizeof line, "OPD2515-IOKit busy=%u:", (unsigned)busy);
         unsigned shown = 0;
         if (busy) {
@@ -1136,6 +1150,7 @@ void busyReport(void *, wait_result_t) {
         }
         if (!busy && round >= 2) break;
     }
+    IOFreeData(report, sizeof(Report));
     thread_terminate(current_thread());
 }
 }  // namespace
