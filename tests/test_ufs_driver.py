@@ -3,8 +3,8 @@
 """Host test of the UFS driver of the kernel, built from the patches (tests/ufs_driver_host_test.cpp).
 
 bsd/dev/sm8845_ufs.c and bsd/dev/opd2515_ufs_queue.h exist only in the patches, so both can be put together without the XNU
-sources. The kernel headers are empty files here and tests/ufs_sim_kernel.h takes their place. The only change to the driver
-is that its register accesses, barriers and cache maintenance, which are inline assembly, go to the simulation.
+sources. The kernel headers are empty files here and tests/ufs_sim_kernel.h takes their place. The simulation supplies
+the register accesses, barriers and cache maintenance. Diagnostic formats use the host's uint64_t type.
 """
 from __future__ import annotations
 
@@ -29,6 +29,34 @@ ASM = (
     ('__asm__ volatile ("isb" ::: "memory");', "sched_yield();"),
     ('__builtin_arm_rsr64("CTR_EL0")', "0x40000ull"),
 )
+
+
+def host_diagnostics(text: str) -> str:
+    # LP64 hosts can define uint64_t as unsigned long. ULL operands also promote the result to unsigned long long.
+    # Accept a diagnostic's opening line and adjacent string literals only.
+    continuation = False
+    for line in text.splitlines():
+        token = line.lstrip()
+        diagnostic = token.startswith(("ufs_log(", "sm8845_usbcon_printf(", "printf(", "snprintf("))
+        diagnostic = diagnostic or (continuation and token.startswith('"'))
+        if not diagnostic and ("%llu" in line or "%#llx" in line):
+            raise AssertionError("unexpected 64-bit format outside UFS diagnostics")
+        continuation = diagnostic and ";" not in token
+    # Count the exact substitutions so that new uses require checking their argument types and scope.
+    for old, new, count in (
+        ('%llu', '%" PRIu64 "', 50),
+        ('%#llx', '%#" PRIx64 "', 3),
+        ("(now_us() - t0) / 1000ULL, lost,", "(now_us() - t0) / UINT64_C(1000), lost,", 1),
+        ("total_ops, dt_us / 1000ULL, iops,", "total_ops, dt_us / UINT64_C(1000), iops,", 1),
+        ("g_data_win_first, g_data_win_last - 1ULL, blocks,", "g_data_win_first, g_data_win_last - UINT64_C(1), blocks,", 1),
+        ("seconds, g_esp_win_first, g_esp_win_last - 1ULL);", "seconds, g_esp_win_first, g_esp_win_last - UINT64_C(1));", 2),
+        ("extern void sm8845_usbcon_printf(const char *fmt, ...);",
+         "extern void sm8845_usbcon_printf(const char *fmt, ...) __attribute__((__format__(__printf__, 1, 2)));", 1),
+    ):
+        if text.count(old) != count or (old.startswith("%") and "%" + old in text):
+            raise AssertionError(f"check UFS diagnostic uses of {old!r}")
+        text = text.replace(old, new)
+    return "#include <inttypes.h>\n" + text
 
 
 def driver_from_patches(out: Path) -> None:
@@ -81,7 +109,8 @@ class UfsDriverTests(unittest.TestCase):
             for header in re.findall(r"#include <([^>]+)>", text):
                 (tmp / "empty" / header).parent.mkdir(parents=True, exist_ok=True)
                 (tmp / "empty" / header).write_text("", encoding="utf-8")
-            source.write_text(text, encoding="utf-8")
+            # Add the real <inttypes.h> after collecting the empty kernel headers.
+            source.write_text(host_diagnostics(text), encoding="utf-8")
             flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(ROOT / "tests"), "-I", str(PACKAGE)]
             steps = [
                 [cc, "-std=gnu11", *flags, "-Wno-unused-function", "-I", str(tmp / "empty"), "-include", "ufs_sim_kernel.h",
