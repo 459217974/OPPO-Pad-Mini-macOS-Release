@@ -1212,6 +1212,136 @@ static void testProMotionRelay() {
     assert(!k.active);
 }
 
+static void test_subrect_letterbox_swaps() {
+    using namespace opd2515_disp;
+
+    // 1. Full-panel native mode (1680x2520) is eligible for direct scanout.
+    const uint32_t fullSr[4] = {0u, 0u, 1680u, 2520u};
+    const uint32_t fullDr[4] = {0u, 0u, 1680u, 2520u};
+    assert(isFullPanelRect(fullSr, fullDr, 1680u, 2520u));
+    uint32_t needW = 0u, needH = 0u;
+    assert(validateSubrectSwap(1680u, 2520u, fullSr, fullDr, &needW, &needH));
+    assert(needW == 1680u && needH == 2520u);
+
+    // 2. Top-aligned content: sr=(0,0,1680,1260), dr=(0,0,1680,1260) on 1680x2520.
+    const uint32_t srDesk[4] = {0u, 0u, 1680u, 1260u};
+    const uint32_t drDesk[4] = {0u, 0u, 1680u, 1260u};
+    assert(!isFullPanelRect(srDesk, drDesk, 1680u, 2520u));
+    assert(validateSubrectSwap(1680u, 2520u, srDesk, drDesk, &needW, &needH));
+    assert(needW == 1680u && needH == 1260u);
+
+    // 3. Centered content: sr=(0,0,1680,1576), dr=(0,472,1680,1576) on 1680x2520.
+    const uint32_t srCenter[4] = {0u, 0u, 1680u, 1576u};
+    const uint32_t drCenter[4] = {0u, 472u, 1680u, 1576u};
+    assert(!isFullPanelRect(srCenter, drCenter, 1680u, 2520u));
+    assert(validateSubrectSwap(1680u, 2520u, srCenter, drCenter, &needW, &needH));
+    assert(needW == 1680u && needH == 1576u);
+
+    // 4. Reject invalid / null / scaled / out-of-bounds / overflowing subrects.
+    assert(!isFullPanelRect(nullptr, fullDr, 1680u, 2520u));
+    assert(!isFullPanelRect(fullSr, nullptr, 1680u, 2520u));
+    assert(!validateSubrectSwap(1680u, 2520u, nullptr, fullDr, &needW, &needH));
+    assert(!validateSubrectSwap(1680u, 2520u, fullSr, nullptr, &needW, &needH));
+    const uint32_t zeroW[4] = {0u, 0u, 0u, 100u};
+    assert(!validateSubrectSwap(1680u, 2520u, zeroW, zeroW, &needW, &needH));
+    const uint32_t scaledDr[4] = {0u, 0u, 1680u, 2520u};
+    assert(!validateSubrectSwap(1680u, 2520u, srCenter, scaledDr, &needW, &needH));
+    const uint32_t oobDr[4] = {0u, 1000u, 1680u, 1576u}; // 1000 + 1576 > 2520
+    assert(!validateSubrectSwap(1680u, 2520u, srCenter, oobDr, &needW, &needH));
+    const uint32_t ovfSr[4] = {0xfffffff0u, 0u, 32u, 16u};
+    const uint32_t ovfDr[4] = {0u, 0u, 32u, 16u};
+    assert(!validateSubrectSwap(1680u, 2520u, ovfSr, ovfDr, &needW, &needH));
+    const uint32_t ovfSrY[4] = {0u, 0xfffffff0u, 16u, 32u};
+    const uint32_t ovfDrY[4] = {0u, 0u, 16u, 32u};
+    assert(!validateSubrectSwap(1680u, 2520u, ovfSrY, ovfDrY, &needW, &needH));
+    const uint32_t ovfDrX[4] = {0xfffffff0u, 0u, 32u, 16u};
+    assert(!validateSubrectSwap(1680u, 2520u, ovfDr, ovfDrX, &needW, &needH));
+    assert(!validateSubrectSwap(0u, 2520u, fullSr, fullDr, &needW, &needH));
+
+    // 5. Pixel-exact copySubrectWithBlackBars verification with padded strides, source offset,
+    //    top/bottom letterbox AND left/right pillarbox bars.
+    constexpr uint32_t kDstW = 12u, kDstH = 10u;
+    constexpr uint32_t kDstStridePx = 16u; // 64 B/row (> 48 B visible)
+    constexpr uint32_t kSrcH = 8u;
+    constexpr uint32_t kSrcStridePx = 12u; // 48 B/row (> 40 B visible)
+    uint32_t srcBuf[kSrcH * kSrcStridePx];
+    uint32_t dstBuf[kDstH * kDstStridePx];
+    for (uint32_t y = 0u; y < kSrcH; ++y) {
+        for (uint32_t x = 0u; x < kSrcStridePx; ++x) {
+            srcBuf[y * kSrcStridePx + x] = 0xAA000000u | (y << 8) | x;
+        }
+    }
+    const uint32_t kPadSentinel = 0xDEADBEEFu;
+    for (uint32_t i = 0u; i < kDstH * kDstStridePx; ++i) dstBuf[i] = kPadSentinel;
+
+    const uint32_t srBox[4] = {2u, 1u, 6u, 4u}; // source subrect: x=[2..8), y=[1..5)
+    const uint32_t drBox[4] = {3u, 2u, 6u, 4u}; // dest subrect: x=[3..9), y=[2..6) inside 12x10
+    assert(copySubrectWithBlackBars(
+        dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+        srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+
+    for (uint32_t y = 0u; y < kDstH; ++y) {
+        for (uint32_t x = 0u; x < kDstStridePx; ++x) {
+            const uint32_t got = dstBuf[y * kDstStridePx + x];
+            if (x >= kDstW) {
+                assert(got == kPadSentinel); // row padding untouched
+            } else if (x >= drBox[0] && x < drBox[0] + drBox[2] &&
+                       y >= drBox[1] && y < drBox[1] + drBox[3]) {
+                const uint32_t sy = srBox[1] + (y - drBox[1]);
+                const uint32_t sx = srBox[0] + (x - drBox[0]);
+                assert(got == (0xAA000000u | (sy << 8) | sx));
+            } else {
+                assert(got == 0xff000000U); // top/bottom/left/right black bars
+            }
+        }
+    }
+
+    // 6. Verify copySubrectWithBlackBars fails cleanly on null, unaligned, or truncated buffers.
+    assert(!copySubrectWithBlackBars(nullptr, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+                                     nullptr, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(reinterpret_cast<uint8_t *>(dstBuf) + 1, sizeof(dstBuf) - 1,
+                                     kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, sizeof(dstBuf), kDstStridePx * 4u + 2u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, (kDstH - 1u) * kDstStridePx * 4u, kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, (4u * kSrcStridePx) * 4u, kSrcStridePx * 4u, srBox, drBox));
+
+    // 7. Tight last-row exact byte count: (dstH - 1) * dstStride + dstW * 4 passes, -4 fails.
+    const uint64_t tightDstBytes = uint64_t(kDstH - 1u) * (kDstStridePx * 4u) + uint64_t(kDstW) * 4u;
+    const uint64_t tightSrcBytes = uint64_t(5u - 1u) * (kSrcStridePx * 4u) + uint64_t(8u) * 4u;
+    assert(copySubrectWithBlackBars(dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
+                                    srcBuf, tightSrcBytes, kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, tightDstBytes - 4u, kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, tightSrcBytes, kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, tightSrcBytes - 4u, kSrcStridePx * 4u, srBox, drBox));
+
+    // Every rejected layout leaves the visible area and padding unchanged.
+    uint32_t snapshot[kDstH * kDstStridePx];
+    memcpy(snapshot, dstBuf, sizeof(snapshot));
+    auto refuse = [&](uint64_t dstBytes, uint64_t dstStride, const void *src,
+                      uint64_t srcBytes, uint64_t srcStride) {
+        assert(!copySubrectWithBlackBars(dstBuf, dstBytes, dstStride, kDstW, kDstH,
+                                         src, srcBytes, srcStride, srBox, drBox));
+        assert(memcmp(snapshot, dstBuf, sizeof(snapshot)) == 0);
+    };
+    constexpr uint64_t ds = kDstStridePx * 4u, ss = kSrcStridePx * 4u;
+    refuse(sizeof(dstBuf), ds, reinterpret_cast<const uint8_t *>(srcBuf) + 1, sizeof(srcBuf) - 1, ss);
+    refuse(sizeof(dstBuf), ds, srcBuf, sizeof(srcBuf), ss + 2u);
+    refuse(sizeof(dstBuf), ds, srcBuf, sizeof(srcBuf), 7u * 4u);
+    refuse(sizeof(dstBuf), (kDstW - 1u) * 4u, srcBuf, sizeof(srcBuf), ss);
+    refuse(tightDstBytes - 1u, ds, srcBuf, tightSrcBytes, ss);
+    refuse(tightDstBytes, ds, srcBuf, tightSrcBytes - 1u, ss);
+    refuse(UINT64_MAX, ds, srcBuf, sizeof(srcBuf), ss);
+    refuse(sizeof(dstBuf), ds, srcBuf, UINT64_MAX, ss);
+    refuse(sizeof(dstBuf), ds, srcBuf, sizeof(srcBuf), UINT64_MAX - 3u);
+}
+
 int main() {
     testVariableState();
     testProMotionRelay();
@@ -1233,6 +1363,7 @@ int main() {
     testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
     test_rgb_layer_max_scale();
+    test_subrect_letterbox_swaps();
     test_dpu_vblank_irq_state_machine();
     if (idle_display_tests::run() != 0) return 1;
     printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, automatic refresh, ProMotion state)\n");

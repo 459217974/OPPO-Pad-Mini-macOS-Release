@@ -763,4 +763,103 @@ inline constexpr uint32_t rgbLayerMaxScale(bool externalDisplay) {
     return externalDisplay ? 1u : 2u;
 }
 
+// ---------------------------------------------------------------------------
+// Validate 1:1 rectangles on both displays. Only the internal scanout uses the black-bar copy.
+// (Issue #338: non-2:3 modes such as 960x1280 submit 1680x1260 or 1680x1576
+//  letterboxed BGRA swaps to the 1680x2520 internal panel)
+// ---------------------------------------------------------------------------
+
+inline bool isFullPanelRect(const uint32_t sr[4], const uint32_t dr[4],
+                            uint32_t width, uint32_t height) {
+    if (!sr || !dr) return false;
+    return width > 0u && height > 0u &&
+           sr[0] == 0u && sr[1] == 0u && sr[2] == width && sr[3] == height &&
+           dr[0] == 0u && dr[1] == 0u && dr[2] == width && dr[3] == height;
+}
+
+// Validate a 1:1 non-empty sub-rectangle swap (`sr` -> `dr`) within `width x height`.
+// Computes the required minimum source surface dimensions `(outNeedW, outNeedH)` with
+// overflow-safe 64-bit arithmetic so callers can verify IOSurface width/height/bounds.
+inline bool validateSubrectSwap(uint32_t width, uint32_t height,
+                                const uint32_t sr[4], const uint32_t dr[4],
+                                uint32_t *outNeedW, uint32_t *outNeedH) {
+    if (!sr || !dr) return false;
+    if (width == 0u || height == 0u) return false;
+    if (sr[2] == 0u || sr[3] == 0u) return false;
+    if (sr[2] != dr[2] || sr[3] != dr[3]) return false;
+    const uint64_t srRight = uint64_t(sr[0]) + uint64_t(sr[2]);
+    const uint64_t srBottom = uint64_t(sr[1]) + uint64_t(sr[3]);
+    const uint64_t drRight = uint64_t(dr[0]) + uint64_t(dr[2]);
+    const uint64_t drBottom = uint64_t(dr[1]) + uint64_t(dr[3]);
+    if (srRight > 0xffffffffULL || srBottom > 0xffffffffULL) return false;
+    if (drRight > uint64_t(width) || drBottom > uint64_t(height)) return false;
+    if (outNeedW) *outNeedW = uint32_t(srRight);
+    if (outNeedH) *outNeedH = uint32_t(srBottom);
+    return true;
+}
+
+// Copy a validated 32-bit BGRA/BGRX 1:1 sub-rectangle (`sr` -> `dr`) into the
+// scanout framebuffer (`dstW x dstH`), filling only the surrounding letterbox /
+// pillarbox bars with opaque black (0xff000000U) to avoid double-writing active pixels.
+inline bool copySubrectWithBlackBars(volatile void *dstBase, uint64_t dstBytes,
+                                     uint64_t dstStride, uint32_t dstW, uint32_t dstH,
+                                     const void *srcBase, uint64_t srcBytes,
+                                     uint64_t srcStride, const uint32_t sr[4],
+                                     const uint32_t dr[4]) {
+    if (!dstBase || !srcBase) return false;
+    if (dstBytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(dstBase) ||
+        srcBytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(srcBase)) return false;
+    if ((reinterpret_cast<uintptr_t>(dstBase) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(srcBase) & 3u) != 0u) {
+        return false;
+    }
+    uint32_t needW = 0u, needH = 0u;
+    if (!validateSubrectSwap(dstW, dstH, sr, dr, &needW, &needH)) return false;
+
+    const uint64_t dstRowBytes = uint64_t(dstW) * 4ULL;
+    const uint64_t srcNeedRowBytes = uint64_t(needW) * 4ULL;
+    if (dstStride < dstRowBytes || (dstStride & 3ULL) != 0ULL) return false;
+    if (srcStride < srcNeedRowBytes || (srcStride & 3ULL) != 0ULL) return false;
+    if (uint64_t(dstH - 1u) > (dstBytes >= dstRowBytes ? (dstBytes - dstRowBytes) / dstStride : 0ULL) ||
+        dstBytes < dstRowBytes) {
+        return false;
+    }
+    if (uint64_t(needH - 1u) > (srcBytes >= srcNeedRowBytes ? (srcBytes - srcNeedRowBytes) / srcStride : 0ULL) ||
+        srcBytes < srcNeedRowBytes) {
+        return false;
+    }
+
+    auto *dst = reinterpret_cast<volatile uint8_t *>(dstBase);
+    const auto *src = static_cast<const uint8_t *>(srcBase);
+    const uint32_t black = 0xff000000U;
+    const uint32_t topRows = dr[1];
+    const uint32_t copyW = dr[2];
+    const uint32_t copyH = dr[3];
+    const uint32_t leftCols = dr[0];
+    const uint32_t rightStart = dr[0] + copyW;
+    const uint32_t bottomStart = dr[1] + copyH;
+
+    // Top letterbox bar
+    for (uint32_t y = 0u; y < topRows; ++y) {
+        auto *out = reinterpret_cast<volatile uint32_t *>(dst + uint64_t(y) * dstStride);
+        for (uint32_t x = 0u; x < dstW; ++x) out[x] = black;
+    }
+
+    // Active band: left pillarbox bar + active pixels + right pillarbox bar
+    for (uint32_t y = 0u; y < copyH; ++y) {
+        auto *out = reinterpret_cast<volatile uint32_t *>(dst + uint64_t(topRows + y) * dstStride);
+        const auto *in = reinterpret_cast<const uint32_t *>(src + uint64_t(sr[1] + y) * srcStride);
+        for (uint32_t x = 0u; x < leftCols; ++x) out[x] = black;
+        for (uint32_t x = 0u; x < copyW; ++x) out[leftCols + x] = in[sr[0] + x];
+        for (uint32_t x = rightStart; x < dstW; ++x) out[x] = black;
+    }
+
+    // Bottom letterbox bar
+    for (uint32_t y = bottomStart; y < dstH; ++y) {
+        auto *out = reinterpret_cast<volatile uint32_t *>(dst + uint64_t(y) * dstStride);
+        for (uint32_t x = 0u; x < dstW; ++x) out[x] = black;
+    }
+    return true;
+}
+
 } // namespace opd2515_disp

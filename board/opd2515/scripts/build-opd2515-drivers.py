@@ -422,6 +422,16 @@ write_if_changed(OUT / 'OriginalLegacyFramebufferABI.h', header)
 #   - hot-tunable differential CPU copy (opd2515_fb_diff_mode)
 nld_orig = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
 nld_patches = [
+    # Keep variadic UUID formatting out of the frame holding the 256-byte EDID.
+    (
+        '        {\n'
+        '            uint8_t u[16];containerID(u);char text[37];\n'
+        '            snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],\n'
+        '                     u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);\n'
+        '            setProperty("IOMFBUUID",text);\n'
+        '        }\n',
+        '        publishDisplayUUID(x+8);\n',
+    ),
     (
         'extern "C" void native_legacy_retirement_observed(IOService *);',
         'extern "C" void native_legacy_retirement_observed(IOService *);\n'
@@ -660,7 +670,7 @@ nld_patches = [
     ),
     (
         '        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
-        '        if(!dpout && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+        '        if(!dpout && fullRect && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
     ),
     (
         '        __asm__ volatile("dsb sy" ::: "memory");\n'
@@ -879,7 +889,7 @@ nld_patches = [
     ),
     (
         '        if(directOn && !half && !gpuBypass && !latchRequest) {',
-        '        if(directOn && (dpout || __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE)) && directOk() && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
+        '        if(directOn && (dpout || (fullRect && __atomic_load_n(&opd2515_fb_direct_enable,__ATOMIC_ACQUIRE))) && directOk() && !half && !gpuBypass && !latchRequest && (!dpout || sourceStride<=0xffffu)) {',
     ),
     (
         '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);',
@@ -1638,11 +1648,14 @@ nld_patches = [
         '        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
         '        uint32_t sr[4]={0u,0u,width,height},dr[4]={0u,0u,width,height};\n'
-        '        if(dpout) {\n'
+        '        {\n'
         '            const auto *nb=reinterpret_cast<const unsigned char *>(next);\n'
         '            memcpy(sr,nb+kRequestRect0,sizeof(sr));memcpy(dr,nb+kRequestRect1,sizeof(dr));\n'
         '        }\n'
-        '        const uint32_t needW=dpout?(sr[0]+sr[2]):width, needH=dpout?(sr[1]+sr[3]):height;\n'
+        '        const bool fullRect=opd2515_disp::isFullPanelRect(sr,dr,width,height);\n'
+        '        if(!dpout && !fullRect)return;\n'
+        '        uint32_t needW=width,needH=height;\n'
+        '        if(!fullRect && !opd2515_disp::validateSubrectSwap(width,height,sr,dr,&needW,&needH))return;\n'
         '        const uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
         '        const uint64_t allocation=native_legacy_surface_allocation(surface);\n'
         '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
@@ -1734,16 +1747,23 @@ nld_patches = [
         '        }\n'
         '        noteSurface(surface,memory);',
         '        uint32_t sr[4]={0u,0u,width,height},dr[4]={0u,0u,width,height};\n'
-        '        if(dpout) {\n'
+        '        {\n'
         '            const auto *rb=reinterpret_cast<const unsigned char *>(request);\n'
         '            memcpy(sr,rb+kRequestRect0,sizeof(sr));memcpy(dr,rb+kRequestRect1,sizeof(dr));\n'
         '        }\n'
-        '        const uint32_t needW=dpout?(sr[0]+sr[2]):width, needH=dpout?(sr[1]+sr[3]):height;\n'
+        '        const bool fullRect=opd2515_disp::isFullPanelRect(sr,dr,width,height);\n'
+        '        uint32_t needW=width,needH=height;\n'
+        '        if(!fullRect && !opd2515_disp::validateSubrectSwap(width,height,sr,dr,&needW,&needH)) {\n'
+        '            if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '        }\n'
+        '        const uint32_t chkFmt=native_legacy_surface_format(surface),chkPl=native_legacy_surface_planes(surface);\n'
+        '        const bool fmtOk=(!dpout && !fullRect)?nativeBgra(chkFmt,chkPl):nativeScanoutFormat(chkFmt,chkPl);\n'
         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(needW,needH,sourceStride,allocation,memory->getLength()) ||\n'
         '           native_legacy_surface_width(surface)<needW || native_legacy_surface_height(surface)<needH ||\n'
-        '           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||\n'
+        '           !fmtOk || (!dpout && !fullRect && (sourceStride&3ULL)) ||\n'
         '           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
         '           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n'
+        '           (!dpout && !fullRect && (video.v_rowBytes&3ULL)) ||\n'
         '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
         '            if(!dpout)native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
         '        }\n'
@@ -1814,6 +1834,26 @@ nld_patches = [
         '            dpoClean();OSSafeReleaseNULL(source);transferred=true;\n'
         '            finishTransfer(request,false,mach_absolute_time());return;\n'
         '        }\n'
+        '        if(!fullRect) {\n'
+        '            if(!native_legacy_prepare_scanout()) {\n'
+        '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+        '            }\n'
+        '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+        '            shadowValid=false;\n'
+        '            if(!opd2515_disp::copySubrectWithBlackBars(\n'
+        '                    reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                    bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                    source->getLength(),sourceStride,sr,dr)) {\n'
+        '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '            }\n'
+        '            __asm__ volatile("dsb sy" ::: "memory");\n'
+        '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
+        '            OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);\n'
+        '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+        '            finishTransfer(request,false,mach_absolute_time());\n'
+        '            return;\n'
+        '        }\n'
         '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
         '            source->getLength(),sourceStride,width,height)) {\n'
@@ -1881,26 +1921,25 @@ nld_patches = [
         '                reason=3;\n'
         '                uint32_t sr[4]={},dr[4]={};\n'
         '                memcpy(sr,bytes+kRequestRect0,sizeof(sr));memcpy(dr,bytes+kRequestRect1,sizeof(dr));\n'
-        '                const bool rectangles=dpout\n'
-        '                    ? (sr[2]>0 && sr[3]>0 && sr[2]==dr[2] && sr[3]==dr[3] &&\n'
-        '                       uint64_t(dr[0])+dr[2]<=width && uint64_t(dr[1])+dr[3]<=height)\n'
-        '                    : (sr[0]==0 && sr[1]==0 && sr[2]==width && sr[3]==height &&\n'
-        '                       dr[0]==0 && dr[1]==0 && dr[2]==width && dr[3]==height);\n'
+        '                const bool fullRect=opd2515_disp::isFullPanelRect(sr,dr,width,height);\n'
+        '                uint32_t needW=width,needH=height;\n'
+        '                const bool rectangles=fullRect || opd2515_disp::validateSubrectSwap(width,height,sr,dr,&needW,&needH);\n'
         '                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;\n'
         '                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {\n'
         '                    reason=4;\n'
         '                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);\n'
-        '                    const uint32_t needW=dpout?(sr[0]+sr[2]):width, needH=dpout?(sr[1]+sr[3]):height;\n'
         '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+        '                    const uint64_t rowStride=native_legacy_surface_stride(surface);\n'
+        '                    const bool fmtOk=(!dpout && !fullRect)?nativeBgra(format,planes):nativeScanoutFormat(format,planes);\n'
         '                    if(native_legacy_surface_width(surface)>=needW && native_legacy_surface_height(surface)>=needH &&\n'
-        '                       nativeScanoutFormat(format,planes) &&\n'
+        '                       fmtOk && (dpout || fullRect || !(rowStride&3ULL)) &&\n'
         '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
-        '                       native_legacy_surface_bounds(needW,needH,native_legacy_surface_stride(surface),\n'
+        '                       native_legacy_surface_bounds(needW,needH,rowStride,\n'
         '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n'
         '                        reason=0;accepted=true;\n'
         '                        if(!dpout)countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);\n'
         '                    } else if(!dpout) {\n'
-        '                        if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}\n'
+        '                        if(!fmtOk) {countFormat(3);native_legacy_formats[4]=format;}\n'
         '                        native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),\n'
         '                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),\n'
         '                            native_legacy_surface_allocation(surface),memory?memory->getLength():0);\n'
@@ -1955,12 +1994,15 @@ nld_patches = [
         '        (void)opd2515_dpout_register(this,&dpoPrepCb,&dpoPlugCb);\n'
         '        return true;\n'
         '    }\n'
-        '    __attribute__((noinline)) void publishDpOutContainer(const Opd2515DpLink *l) {\n'
-        '        uint8_t u[16];containerID(u,"dpout-display-container");\n'
+        '    __attribute__((noinline)) void publishDisplayUUID(const uint8_t *u) {\n'
         '        char text[37];\n'
         '        snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",\n'
         '                 u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);\n'
         '        setProperty("IOMFBUUID",text);\n'
+        '    }\n'
+        '    __attribute__((noinline)) void publishDpOutContainer(const Opd2515DpLink *l) {\n'
+        '        uint8_t u[16];containerID(u,"dpout-display-container");\n'
+        '        publishDisplayUUID(u);\n'
         '        if(l && l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
         '            const uint32_t len=(l->edidLen>=256 && l->edid[126] && dpoEdidOk(l->edid+128))?256u:128u;\n'
         '            OSData *data=OSData::withBytes(l->edid,len);\n'

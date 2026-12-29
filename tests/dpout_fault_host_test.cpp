@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "Opd2515DispGate.h"
+#include "Opd2515DisplayProto.h"
 #include "Opd2515DpuFault.h"
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -65,6 +66,8 @@ struct Display {
         const void *latchRequest = nullptr;
         const uint64_t sourceStride = kStride;
         const uint32_t sr[4] = {8u, 4u, 1920u, 1080u}, dr[4] = {320u, 180u, 1920u, 1080u};  // letterboxed, unlike the copy
+        const bool fullRect = opd2515_disp::isFullPanelRect(sr, dr, kWidth, kHeight);
+        CHECK(!fullRect);
 #include "dpout_fault_choice.inc"
             flipDpOut(kDpoDirBase + slot * kSlotBytes, uint32_t(sourceStride), sr, dr);
             directBoot = false;

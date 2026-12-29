@@ -1621,6 +1621,7 @@ def gate_c_host_unit_test(
                 "test_dpout_fault",
                 dpout_fault_test,
                 [ROOT / "tests/dpout_fault_host_test.cpp", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 PKG_DIR / "Opd2515DispGate.h", PKG_DIR / "Opd2515DisplayProto.h",
                  PKG_DIR / "Opd2515DpuFault.h", PKG_DIR / "Opd2515DpuProbe.cpp"],
             )
         )
