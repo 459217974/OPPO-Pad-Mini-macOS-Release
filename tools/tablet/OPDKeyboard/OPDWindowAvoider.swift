@@ -6,6 +6,7 @@
 
 import AppKit
 @preconcurrency import ApplicationServices
+import Carbon
 import Foundation
 
 struct OPDWindowRef: Equatable, @unchecked Sendable {
@@ -18,6 +19,25 @@ struct OPDFocusedField: Sendable {
     let window: OPDWindowRef
     let frame: CGRect
     let canResizeWindow: Bool
+    var caret: CGRect? = nil
+
+    static func insertion(_ range: CFRange) -> Bool {
+        range.location >= 0 && range.location < Int.max && range.length == 0
+    }
+
+    /// A collapsed range can have no width, including at the right edge.
+    func anchor(in window: CGRect) -> CGRect {
+        guard var line = caret, line.origin.x.isFinite, line.origin.y.isFinite,
+              line.size.width.isFinite, line.size.height.isFinite, line.size.width >= 0, line.size.height > 0,
+              !line.isNull, !line.isInfinite else { return frame }
+        let box = frame.intersection(window)
+        if line.size.width == 0 {
+            guard box.width >= 1, line.minX >= box.minX, line.minX <= box.maxX else { return frame }
+            line.origin.x = min(line.minX, box.maxX - 1)
+            line.size.width = 1
+        }
+        return box.contains(line) ? line : frame
+    }
 }
 
 enum OPDWindowReading: Equatable, Sendable {
@@ -29,6 +49,7 @@ enum OPDWindowReading: Equatable, Sendable {
 }
 
 protocol OPDWindowSystem: Sendable {
+    var isCurrent: Bool { get }
     /// The text field that has the keyboard focus, or nil when it is not in a window that can be moved.
     func focusedField() -> OPDFocusedField?
     func read(_ window: OPDWindowRef) -> OPDWindowReading
@@ -36,6 +57,32 @@ protocol OPDWindowSystem: Sendable {
     func setFrame(_ frame: CGRect, of window: OPDWindowRef) -> Bool
     /// Leaves an app that animates its windows time for the next step.
     func pause()
+}
+
+extension OPDWindowSystem {
+    var isCurrent: Bool { true }
+}
+
+/// Shared only by jobs for the same keyboard, focus and display state.
+final class OPDWindowRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+    private var followsCaret = false
+
+    var isCurrent: Bool { lock.withLock { current } }
+    func cancel() { lock.withLock { current = false } }
+    func trackCaret() { lock.withLock { followsCaret = true } }
+
+    /// A touch that interrupts a read also needs a fresh pass on release.
+    func edge(isDown: Bool, working: Bool) -> Bool {
+        lock.withLock {
+            if isDown && working {
+                current = false
+                followsCaret = true
+            }
+            return !isDown && followsCaret
+        }
+    }
 }
 
 struct OPDScreenArea: Equatable, Sendable {
@@ -126,8 +173,9 @@ struct OPDWindowAvoidance: Sendable {
         }
         // The user has moved or resized the window: it belongs where it is now.
         if own?.stands(at: current) == false { own = nil }
-        guard let target = Self.plan(window: current, field: field.frame, keyboard: keyboard, visible: screen.visible,
-                                     canResize: field.canResizeWindow) else {
+        guard system.isCurrent,
+              let target = Self.plan(window: current, field: field.anchor(in: current), keyboard: keyboard,
+                                     visible: screen.visible, canResize: field.canResizeWindow) else {
             if let own { out.moved.append(own) }
             return out
         }
@@ -173,7 +221,10 @@ struct OPDWindowAvoidance: Sendable {
             break
         case .frame(let current):
             let home = home(of: record, on: screen)
-            guard record.stands(at: current), !Self.matches(current, home) else { return }
+            // Even a one-point adjustment can leave a caret clear of the keyboard.
+            let confirmed = record.places.count == 1 && record.places.first == current
+            guard record.stands(at: current), current != home, confirmed || !Self.matches(current, home) else { return }
+            guard system.isCurrent else { out.moved.append(record); return }
             if system.setFrame(home, of: record.window) { return }
             if !record.places.contains(home) { record.places.append(home) }
         }
@@ -222,17 +273,22 @@ struct OPDWindowAvoidance: Sendable {
 /// Windows of other apps through Accessibility. Must not run on the main thread: a busy app answers late.
 struct OPDAccessibilityWindows: OPDWindowSystem {
     let primaryScreenMaxY: CGFloat
+    let request: OPDWindowRequest
+    var isCurrent: Bool { request.isCurrent }
     private static let timeout: Float = 0.25
 
     func focusedField() -> OPDFocusedField? {
+        guard isCurrent else { return nil }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, Self.timeout)
         guard let element = Self.element(system, kAXFocusedUIElementAttribute) else { return nil }
         var pid: pid_t = 0
         // Accessibility calls to this process would run AppKit code on this thread. Only windows of regular apps
         // move: password prompts of macOS (loginwindow, SecurityAgent) are not theirs to lose.
-        guard AXUIElementGetPid(element, &pid) == .success, pid != getpid(),
-              NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular, Self.takesText(element),
+        guard isCurrent, AXUIElementGetPid(element, &pid) == .success, pid != getpid(),
+              NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular else { return nil }
+        let role = Self.value(element, kAXRoleAttribute) as? String ?? ""
+        guard Self.takesText(element, role: role),
               let frame = Self.frame(element, primaryScreenMaxY),
               var window = Self.element(element, kAXWindowAttribute) else { return nil }
         // A sheet moves with the window it belongs to.
@@ -240,8 +296,57 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
             window = parent
         }
         guard Self.value(window, "AXFullScreen") as? Bool != true, Self.isSettable(window, kAXPositionAttribute) else { return nil }
-        return OPDFocusedField(window: OPDWindowRef(object: window), frame: frame,
-                               canResizeWindow: Self.isSettable(window, kAXSizeAttribute))
+        var field = OPDFocusedField(window: OPDWindowRef(object: window), frame: frame,
+                                    canResizeWindow: Self.isSettable(window, kAXSizeAttribute))
+        if role == kAXTextAreaRole {
+            field.caret = insertionRect(element)
+            guard isCurrent, let latest = Self.element(system, kAXFocusedUIElementAttribute),
+                  CFEqual(element, latest) else { return nil }
+        }
+        return field
+    }
+
+    /// Ask only an editable, non-protected text area for the rectangle of
+    /// its insertion point. Neither the text nor the range leaves this call.
+    private func insertionRect(_ element: AXUIElement) -> CGRect? {
+        guard isCurrent, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.05)
+        defer { AXUIElementSetMessagingTimeout(element, Self.timeout) }
+        for name in [kAXSubroleAttribute, "AXProtectedContent"] {
+            var flag: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, name as CFString, &flag) {
+            case .attributeUnsupported, .noValue: break
+            case .success:
+                if name == kAXSubroleAttribute {
+                    guard let role = flag as? String, role != kAXSecureTextFieldSubrole else { return nil }
+                } else if flag as? Bool != false { return nil }
+            default: return nil
+            }
+        }
+        var editable: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editable) {
+        case .success: guard editable as? Bool == true else { return nil }
+        case .attributeUnsupported, .noValue: guard Self.isSettable(element, kAXValueAttribute) else { return nil }
+        default: return nil
+        }
+        var selected: CFTypeRef?
+        var range = CFRange()
+        guard isCurrent else { return nil }
+        let read = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selected)
+        if read == .noValue || read == .cannotComplete { request.trackCaret() }
+        guard read == .success, let selected, CFGetTypeID(selected) == AXValueGetTypeID(),
+              AXValueGetValue(selected as! AXValue, .cfRange, &range) else { return nil }
+        if range.location >= 0, range.length > 0 { request.trackCaret() }
+        guard OPDFocusedField.insertion(range), isCurrent, !IsSecureEventInputEnabled() else { return nil }
+        var bounds: CFTypeRef?
+        var line = CGRect.zero
+        let status = AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                                 selected, &bounds)
+        guard status != .parameterizedAttributeUnsupported, status != .attributeUnsupported else { return nil }
+        request.trackCaret()
+        guard status == .success, let bounds, CFGetTypeID(bounds) == AXValueGetTypeID(),
+              AXValueGetValue(bounds as! AXValue, .cgRect, &line) else { return nil }
+        return opdQuartzToAppKitRect(line, primaryScreenMaxY: primaryScreenMaxY)
     }
 
     func read(_ window: OPDWindowRef) -> OPDWindowReading {
@@ -263,13 +368,14 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
     func setFrame(_ frame: CGRect, of window: OPDWindowRef) -> Bool {
         let element = window.object as! AXUIElement
         guard case .frame(let current) = read(window) else { return false }
+        guard isCurrent, AXIsProcessTrusted() else { return false }
         // With AXEnhancedUserInterface on, Electron and Chrome animate or drop changes made by programs.
         let enhanced = "AXEnhancedUserInterface"
         var app: AXUIElement?
         var pid: pid_t = 0
         if AXUIElementGetPid(element, &pid) == .success {
             let candidate = AXUIElementCreateApplication(pid)
-            if Self.value(candidate, enhanced) as? Bool == true {
+            if Self.value(candidate, enhanced) as? Bool == true, isCurrent {
                 app = candidate
                 AXUIElementSetAttributeValue(candidate, enhanced as CFString, kCFBooleanFalse)
             }
@@ -277,11 +383,13 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
         defer {
             if let app { AXUIElementSetAttributeValue(app, enhanced as CFString, kCFBooleanTrue) }
         }
+        guard isCurrent, AXIsProcessTrusted() else { return false }
         let quartz = opdAppKitToQuartzRect(frame, primaryScreenMaxY: primaryScreenMaxY)
         var origin = quartz.origin
         var size = quartz.size
         if let value = AXValueCreate(.cgPoint, &origin),
            AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .cannotComplete { return false }
+        guard isCurrent else { return false }
         if abs(current.width - size.width) >= 1 || abs(current.height - size.height) >= 1, let value = AXValueCreate(.cgSize, &size),
            AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .cannotComplete { return false }
         return true
@@ -295,8 +403,7 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
     }
 
     /// A focused list or page must not move its window.
-    private static func takesText(_ element: AXUIElement) -> Bool {
-        let role = value(element, kAXRoleAttribute) as? String ?? ""
+    private static func takesText(_ element: AXUIElement, role: String) -> Bool {
         return [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
             || value(element, "AXEditable") as? Bool == true
             || (isSettable(element, kAXSelectedTextRangeAttribute) && isSettable(element, kAXValueAttribute))
@@ -339,6 +446,7 @@ final class OPDWindowAvoider {
 
     private let queue = DispatchQueue(label: "org.unixnu.opdkbd.windows", qos: .userInitiated)
     private let record = Record()
+    private var active = OPDWindowRequest()
     private var keyboardFrame: CGRect?
     private var fingerDown = false
     private var lastLift: TimeInterval = 0
@@ -379,12 +487,16 @@ final class OPDWindowAvoider {
     }
 
     func noteTouchScreenEdge(isDown: Bool) {
+        let changed = fingerDown != isDown
         fingerDown = isDown
         if !isDown { lastLift = ProcessInfo.processInfo.systemUptime }
+        if changed, keyboardFrame != nil, active.edge(isDown: isDown, working: isWorking || isRequested) { request() }
     }
 
     /// Puts the window back at once: the process may be about to end.
     func stop() {
+        active.cancel()
+        active = OPDWindowRequest()
         retry?.cancel()
         retry = nil
         let isUnfinished = isRequested || isWorking || keyboardFrame != nil
@@ -397,6 +509,9 @@ final class OPDWindowAvoider {
     }
 
     private func request() {
+        active.cancel()
+        active = OPDWindowRequest()
+        if fingerDown && keyboardFrame != nil { active.trackCaret() }
         isRequested = true
         attemptsLeft = Self.attempts
         deadline = ProcessInfo.processInfo.systemUptime + Self.patience
@@ -441,13 +556,14 @@ final class OPDWindowAvoider {
         isRequested = false
         guard let pass = makePass() else { return }
         isWorking = true
+        let request = active
         queue.async { [weak self] in
             let isUnfinished = pass()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWorking = false
                 // A request made during the pass runs at once and brings its own attempts.
-                if isUnfinished, !self.isRequested { self.tryAgain() } else { self.step() }
+                if isUnfinished, request.isCurrent, !self.isRequested { self.tryAgain() } else { self.step() }
             }
         }
     }
@@ -463,7 +579,7 @@ final class OPDWindowAvoider {
         guard let screen = screens.first(where: { $0.id == displayID }) ?? screens.first else { return nil }
         let control = UserDefaults.standard.persistentDomain(forName: "org.unixnu.OPDTouchControl")
         let avoidance = OPDWindowAvoidance(
-            system: OPDAccessibilityWindows(primaryScreenMaxY: primary.frame.maxY),
+            system: OPDAccessibilityWindows(primaryScreenMaxY: primary.frame.maxY, request: active),
             resizesOnRotation: control?["AutoResizeWindowOnRotation"] as? Bool ?? true)
         let record = record
         return {

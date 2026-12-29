@@ -19,6 +19,9 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     var frames: [String: CGRect] = [:]
     var fields: [String: CGRect] = [:]
     var focus: String?
+    var caret: CGRect?
+    var isCurrent = true
+    var supersededOnRead = false
     var canResize = true
     var minHeight: CGFloat = 0
     var writes = 0
@@ -46,10 +49,11 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     }
 
     func focusedField() -> OPDFocusedField? {
-        focus.map { OPDFocusedField(window: ref($0), frame: fieldFrame($0), canResizeWindow: canResize) }
+        focus.map { OPDFocusedField(window: ref($0), frame: fieldFrame($0), canResizeWindow: canResize, caret: caret) }
     }
 
     func read(_ window: OPDWindowRef) -> OPDWindowReading {
+        if supersededOnRead { isCurrent = false }
         if busyReads > 0 {
             busyReads -= 1
             return .busy
@@ -108,6 +112,7 @@ private extension OPDWindowAvoidance {
 struct WindowAvoidanceTest {
     static func main() {
         testPlan()
+        testCaret()
         testMoveAndRestore()
         testShrinkAndRestore()
         testTwoWindows()
@@ -118,6 +123,74 @@ struct WindowAvoidanceTest {
         testAnimatedApp()
         if failures > 0 { exit(1) }
         print("PASS: kbd_window_avoidance_swift_test")
+    }
+
+    static func testCaret() {
+        let w = FakeWindows(), a = OPDWindowAvoidance(system: w)
+        let original = CGRect(x: 100, y: 100, width: 600, height: 400)
+        let field = CGRect(x: 20, y: 50, width: 500, height: 330)
+        w.add("editor", original, field: field)
+        w.focus = "editor"
+        func line(_ y: CGFloat, x: CGFloat = 200, width: CGFloat = 0, height: CGFloat = 18) -> CGRect {
+            CGRect(x: x, y: y, width: width, height: height)
+        }
+        func shift(_ rect: CGRect?, _ dy: CGFloat) {
+            w.caret = rect
+            let moved = a.update(nil, keyboard: keyboard)
+            check(w.frames["editor"] == original.offsetBy(dx: 0, dy: dy), "insertion point shift \(dy)")
+            check(a.update(moved, keyboard: nil) == nil && w.frames["editor"] == original, "restore after insertion point")
+        }
+        check(OPDFocusedField.insertion(CFRange(location: 0, length: 0)), "start of text")
+        for range in [CFRange(location: -1, length: 0), CFRange(location: .max, length: 0), CFRange(location: 5, length: 2)] {
+            check(!OPDFocusedField.insertion(range), "not an insertion point")
+        }
+        shift(line(410), 0)
+        shift(line(280), 0)
+        shift(line(258), 0)
+        shift(line(257), 1)
+        shift(line(140, width: 2), 118)
+        shift(line(140, x: 620), 118)
+        for invalid: CGRect? in [nil, .null, .infinite, line(.nan), line(140, x: 621), line(119), line(440),
+                                 line(140, width: -1), line(140, height: 0), line(140, height: -1)] {
+            shift(invalid, 138)
+        }
+        let wide = OPDFocusedField(window: w.ref("editor"), frame: screen, canResizeWindow: true, caret: line(160, x: 710))
+        check(wide.anchor(in: original) == screen, "outside the window")
+        let second = original.offsetBy(dx: -1000, dy: 0)
+        let right = OPDFocusedField(window: w.ref("editor"), frame: second, canResizeWindow: true,
+                                    caret: line(140, x: second.maxX))
+        check(right.anchor(in: second) == line(140, x: second.maxX - 1, width: 1), "right edge on another display")
+
+        w.caret = line(410)
+        var moved = a.pass([], keyboard)
+        w.caret = line(140)
+        moved = a.pass(moved.moved, keyboard)
+        let writes = w.writes
+        w.caret = line(410)
+        moved = a.pass(moved.moved, keyboard)
+        check(w.writes == writes && w.frames["editor"]?.minY == 218, "scroll within a field without oscillating")
+        w.add("next", original, field: field)
+        w.focus = "next"
+        w.supersededOnRead = true
+        moved = a.pass(moved.moved, keyboard)
+        check(moved.moved.count == 1 && w.writes == writes, "late reads keep restoration records")
+        w.isCurrent = true
+        w.supersededOnRead = false
+        moved = a.pass(moved.moved, keyboard)
+        check(moved.moved.isEmpty && w.frames["editor"] == original, "restore on focus change")
+        w.caret = line(140)
+        w.supersededOnRead = true
+        check(a.pass([], keyboard).moved.isEmpty && w.frames["next"] == original, "stale caret cannot move a window")
+
+        let job = OPDWindowRequest()
+        check(!job.edge(isDown: false, working: false), "no lift reads by default")
+        job.trackCaret()
+        check(!job.edge(isDown: true, working: false) && job.edge(isDown: false, working: false), "refresh on lift only")
+        let interrupted = OPDWindowRequest()
+        check(!interrupted.edge(isDown: true, working: true) && !interrupted.isCurrent, "touch supersedes in-flight pass")
+        check(interrupted.edge(isDown: false, working: false), "lift recovers an interrupted pass")
+        job.cancel()
+        check(!job.isCurrent, "superseded focus or display")
     }
 
     static func testPlan() {
