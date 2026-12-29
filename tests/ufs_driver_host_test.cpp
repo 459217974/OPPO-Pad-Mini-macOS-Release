@@ -151,7 +151,7 @@ struct Sim {
     std::map<uint64_t, Block> flash, cache;
     std::map<uint64_t, Block> lun4;
     uint8_t ua[6] = {};
-    bool initFlag = false;
+    bool initFlag = false, initStalled = false;
     uint8_t wbFlag[3] = {};  // write booster: enable, flush, flush during hibernate (flags 0x0e..0x10); a device reset clears them
     bool wbRefused = false;
     std::vector<Cmd> kept; // writes that the device still holds after a reset
@@ -163,7 +163,8 @@ struct Sim {
     std::function<Act(const Cmd &)> act;
     bool deviceResets = true, dropsCache = true;
     bool paused = false; // the device takes commands and answers none
-    int linkFails = 0, hceSticks = 0, initSticks = 0;
+    int linkFails = 0, hceSticks = 0, initBusyReads = 0;
+    bool stallNextInit = false;
     bool shuffle = false;
     std::mt19937 rng{12345};
     std::map<uint64_t, Block> *store(uint8_t lun) { return lun == 4 ? &lun4 : &flash; }
@@ -313,10 +314,16 @@ void bell(uint32_t slot) {
     }
     if (u[0] == 0x16) {
         uint8_t *r = ucd(slot) + OPD_UFS_UCD_RESP_OFF;
-        if (u[12] == 0x06) g.initFlag = true;
+        if (u[12] == 0x06) {
+            g.initFlag = true;
+            g.initStalled = g.stallNextInit;
+            g.stallNextInit = false;
+        }
         r[23] = u[12] == 0x03 ? (u[13] == 0x02 ? 0x11 : 0x05) : (g.initFlag ? 1 : 0);
-        if (u[12] == 0x05 && g.initSticks > 0) --g.initSticks;
-        else if (u[12] == 0x05) g.initFlag = false;
+        if (u[12] == 0x05 && !g.initStalled) {
+            if (g.initBusyReads > 0) --g.initBusyReads;
+            else g.initFlag = false;
+        }
         return answer(slot, 0, 0x36, 0);
     }
     Cmd c = {};
@@ -637,18 +644,15 @@ void writeTheDeviceMayStillHold() {
 void resetFailsThreeTimes() {
     start({{"ufs-reset", 1}});
     assert(put(0, 1, true));
-    g.linkFails = 3;    // one attempt, which tries the link three times
-    g.hceSticks = 1;    // the second attempt
-    g.initSticks = 1000000;
+    g.hceSticks = 1;        // first attempt cannot stop the controller
+    g.linkFails = 3;        // second attempt exhausts the link retries
+    g.stallNextInit = true; // third attempt cannot clear fDeviceInit
+    g.initBusyReads = 2;    // fourth attempt sees a finite busy interval
     hang(0x8a, kData + 5);
-    std::thread later([] { // fDeviceInit stays set in the third attempt
-        while (!logged("fDeviceInit stays set")) usleep(200);
-        std::lock_guard<std::mutex> l(g.m);
-        g.initSticks = 2;
-    });
     assert(put(5, 3, true));
-    later.join();
     unhang();
+    assert(logged("reset try 1: does not stop") && logged("reset try 2: no link") && logged("reset try 3: fDeviceInit stays set"));
+    assert(!g.initFlag && !g.initStalled && g.initBusyReads == 0);
     assert(onFlash(5) == 3 && stats().resets == 1 && stats().resets_failed == 0 && g.hceOff == 4 && logged("does not stop"));
 }
 
