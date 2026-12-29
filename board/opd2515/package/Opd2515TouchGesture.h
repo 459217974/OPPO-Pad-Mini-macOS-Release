@@ -669,6 +669,8 @@ struct TouchGestureEngine {
     int32_t  fourStartCy;
     int32_t  fourStartSpread;
     int32_t  fourMaxTravel;
+    int16_t  fourTapX[kMaxContacts];
+    int16_t  fourTapY[kMaxContacts];
     uint32_t lastFourTapUpMs;
 
     // 3-finger swipe / drag / lookup tracker (trackpad mode only)
@@ -1114,12 +1116,12 @@ inline void processDirectSystemGestures(
 //   - BOTH modes: 4-finger double-tap (or single-tap if fourFingerSingleTapToggle) -> mode toggle
 //   - BOTH modes: 5-finger tap -> toggle virtual keyboard; 4f swipes & 4~5f spread/pinch -> multitasking
 inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t count, bool sameSet,
-                              const int32_t *xs, const int32_t *ys,
+                              const int32_t *xs, const int32_t *ys, const int32_t *ids, uint32_t prevParticipants,
                               int32_t cx, int32_t cy, uint32_t nowMs, GestureOutput &out) {
+    const bool starting = !g.fourActive;
     if (count >= 4u) {
         out.suppressDirectTouch = true;
         const int32_t spread = computeSpread(count, xs, ys, cx, cy);
-        const bool starting = !g.fourActive;
         if (starting) {
             g.fourActive = true;
             // A committed three-finger gesture owns this contact sequence until lift.
@@ -1203,6 +1205,26 @@ inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t cou
         } else {
             // Staggered lift after 4-finger contact: keep suppressing until all fingers lift
             out.suppressDirectTouch = true;
+        }
+    }
+
+    // Opposing movements can leave the centroid still. Measure each slot from
+    // its own landing until lift, even with fewer than four fingers left.
+    if (!g.fourActive || !g.fourTapEligible || g.fourFired) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = static_cast<uint32_t>(ids[i]);
+        if (starting || !(prevParticipants & (1u << slot))) {
+            if (!starting && count < 4u) {
+                g.fourTapEligible = false;
+                return;
+            }
+            g.fourTapX[slot] = static_cast<int16_t>(xs[i]);
+            g.fourTapY[slot] = static_cast<int16_t>(ys[i]);
+        } else {
+            const int32_t dx = iabs32(xs[i] - g.fourTapX[slot]);
+            const int32_t dy = iabs32(ys[i] - g.fourTapY[slot]);
+            if (dx > g.fourMaxTravel) g.fourMaxTravel = dx;
+            if (dy > g.fourMaxTravel) g.fourMaxTravel = dy;
         }
     }
 }
@@ -1475,7 +1497,7 @@ inline GestureOutput processGestureFrame(
 
     // 2. Check 4/5-finger gestures (4f mode toggle works in BOTH modes; 4f swipes & 4~5f pinch in Trackpad)
     if (mode == kModeTouch || mode == kModeTrackpad) {
-        processFourFinger(g, mode, count, sameSet, pxs, pys, cx, cy, nowMs, out);
+        processFourFinger(g, mode, count, sameSet, pxs, pys, fids, participants, cx, cy, nowMs, out);
     }
 
     // If all active contacts were isolated as edge grips, suppress direct touch cleanly

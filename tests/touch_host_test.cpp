@@ -1616,6 +1616,118 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
     }
 }
 
+// Four corners, with an optional stationary fifth contact at their centre.
+static void testRadialGesturesAndCancellation() {
+    for (uint8_t rot = 0; rot < 4u; ++rot) {
+        for (unsigned m = 0; m < 2u; ++m) {
+            const uint32_t mode = m ? kModeTrackpad : kModeTouch;
+            TouchGestureEngine g;
+            uint32_t now = 100u;
+            auto reset = [&] {
+                initGestureEngine(g);
+                g.cfg.displayRotation = rot;
+            };
+            auto frame = [&](uint32_t n, int32_t r, uint32_t cancel = 0u, int32_t dx = 0) {
+                const int32_t x = 840 + dx;
+                const int32_t xs[] = {x - r, x + r, x - r, x + r, x};
+                const int32_t ys[] = {1260 - r, 1260 - r, 1260 + r, 1260 + r, 1260};
+                const int32_t ids[] = {0, 1, 2, 3, 4};
+                now += 16u;
+                const auto out = processGestureFrame(g, mode, n, xs, ys, ids, now, cancel);
+                assert(!out.emitTrackpad && !out.buttons && !out.edgeDropMask);
+                if (g.fourActive || (mode == kModeTouch && g.cancelledGesturePeers)) assert(out.suppressDirectTouch);
+                return out.keyAction;
+            };
+            for (uint32_t n = 4u; n <= 5u; ++n) {
+                for (int32_t sign = -1; sign <= 1; sign += 2) {
+                    reset();
+                    const auto action = sign > 0 ? kGestKeyShowDesktop : kGestKeyLaunchpad;
+                    assert(frame(n, 240) == kGestKeyNone);
+                    assert(frame(n, 240 + sign * 64) == kGestKeyNone);
+                    // At 65 px, mean spread changes by 130 with four fingers and 104 with five.
+                    assert(frame(n, 240 + sign * 65) == (n == 4u ? action : kGestKeyNone));
+                    assert(frame(n, 240 + sign * 82) == (n == 5u ? action : kGestKeyNone));
+                    assert(frame(n, 240 - sign * 120) == kGestKeyNone);
+                    for (uint32_t left = n; left > 0u; --left) assert(frame(left - 1, 240) == kGestKeyNone);
+                    assert(g.stats.fivePinches == 1u && !g.fourActive && !g.lastFourTapUpMs);
+                }
+
+                // Respect each tap limit, including a legal second four-finger tap.
+                const int32_t limit = n == 4u ? 60 : 55;
+                reset();
+                for (unsigned i = 0; i < 2u; ++i) {
+                    assert(frame(n, 240) == kGestKeyNone && frame(n, 240 + limit) == kGestKeyNone);
+                    assert(frame(0, 0) == (n == 5u ? kGestKeyToggleKeyboard : i ? kGestKeyToggleMode : kGestKeyNone));
+                }
+                for (int32_t sign = -1; sign <= 1; sign += 2) {
+                    reset();
+                    assert(frame(n, 240) == kGestKeyNone && frame(n, 240 + sign * (limit + 1)) == kGestKeyNone);
+                    assert(frame(n, 240) == kGestKeyNone && frame(0, 0) == kGestKeyNone);
+                    assert(!g.lastFourTapUpMs && !g.stats.fivePinches);
+                }
+                // Remaining fingers still count against the tap limit during staggered lift.
+                for (uint32_t left = 1u; left <= 3u; ++left) {
+                    for (int32_t drift = limit; drift <= limit + 1; ++drift) {
+                        reset();
+                        assert(frame(n, 240) == kGestKeyNone && frame(left, 240 + drift) == kGestKeyNone);
+                        assert(frame(left, 240) == kGestKeyNone);
+                        assert(frame(0, 0) == (n == 5u && drift == limit ? kGestKeyToggleKeyboard : kGestKeyNone));
+                        assert((g.lastFourTapUpMs != 0u) == (n == 4u && drift == limit));
+                    }
+                }
+                reset();
+                g.cfg.enableShowDesktopPinch = false;
+                assert(frame(n, 120) == kGestKeyNone && frame(n, 360) == kGestKeyNone);
+                assert(frame(0, 0) == kGestKeyNone && !g.stats.fivePinches && !g.lastFourTapUpMs);
+
+                reset();
+                g.cfg.enableDirectSystemGestures = false;
+                assert(frame(n, 360) == kGestKeyNone);
+                assert(frame(n, 120) == (m ? kGestKeyLaunchpad : kGestKeyNone));
+                assert(frame(0, 0) == kGestKeyNone && g.stats.fivePinches == m && !g.lastFourTapUpMs);
+
+                reset();
+                assert(frame(n, 120) == kGestKeyNone);
+                assert(frame(n - 1, 120, 1u << (n - 1)) == kGestKeyNone);
+                assert(g.cancelledGesturePeers == (1u << (n - 1)) - 1u);
+                assert(frame(n, 360) == kGestKeyNone && frame(n, 120) == kGestKeyNone);
+                assert(frame(0, 0) == kGestKeyNone && !g.cancelledGesturePeers && !g.stats.fivePinches);
+                assert(frame(n, 120) == kGestKeyNone && frame(n, 360) == kGestKeyShowDesktop);
+                assert(frame(0, 0) == kGestKeyNone && g.stats.fivePinches == 1u);
+            }
+
+            // Reordering the same four slots is stationary. One slot moving past 60 px defeats a tap.
+            for (int32_t dx = 60; dx <= 61; ++dx) {
+                reset();
+                assert(frame(4, 240) == kGestKeyNone);
+                const int32_t xs[] = {1080 + dx, 600, 1080, 600}, ys[] = {1500, 1500, 1020, 1020};
+                const int32_t ids[] = {3, 2, 1, 0};
+                now += 16u;
+                assert(processGestureFrame(g, mode, 4, xs, ys, ids, now).keyAction == kGestKeyNone);
+                assert(frame(0, 0) == kGestKeyNone && (g.lastFourTapUpMs != 0u) == (dx == 60));
+            }
+
+            // A new slot during lift cannot complete a four-finger tap.
+            reset();
+            assert(frame(4, 240) == kGestKeyNone && frame(1, 240) == kGestKeyNone);
+            assert(frame(2, 240) == kGestKeyNone && frame(0, 0) == kGestKeyNone && !g.lastFourTapUpMs);
+
+            // A stationary fifth finger arriving during motion must not turn it into a tap.
+            reset();
+            assert(frame(4, 120) == kGestKeyNone && frame(5, 185) == kGestKeyNone);
+            assert(frame(0, 0) == kGestKeyNone && !g.stats.fivePinches);
+            // Contact-set changes rebase spread. Radial motion must strictly exceed centroid travel.
+            reset();
+            assert(frame(4, 120) == kGestKeyNone && frame(5, 360) == kGestKeyNone);
+            assert(frame(4, 120) == kGestKeyNone);
+            assert(frame(4, 185, 0u, 130) == kGestKeyNone);
+            assert(frame(4, 185, 1u << 4, 129) == kGestKeyShowDesktop);
+            assert(frame(5, 360) == kGestKeyNone && frame(5, 120) == kGestKeyNone);
+            assert(frame(0, 0) == kGestKeyNone && g.stats.fivePinches == 1u);
+        }
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1630,6 +1742,7 @@ int main() {
     testTapAlwaysLeftClicks();
     testItems1To4ThreeFingerDragLookupPinchDragLock();
     testItems5To11AndV2ControlPacket();
+    testRadialGesturesAndCancellation();
     testFourWayRotationGesturesAndControlV2();
     testOneEuroFilterPalmClassifierCancelAndPerfRing();
     testIPadOSDeceleration0998AndVelocityWindow();
@@ -1637,6 +1750,6 @@ int main() {
     testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter();
     testFourWayTouchAndTrackpadGestureTrajectories();
     testGoodixHbpHeaderResetAndSpiPlan();
-    printf("PASS: touch_host_test (19/19 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan 100%% GREEN)\n");
+    printf("PASS: touch_host_test (20/20 suites: T0-T4 + radial gestures + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan 100%% GREEN)\n");
     return 0;
 }
