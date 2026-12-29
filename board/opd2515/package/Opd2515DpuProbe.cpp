@@ -350,6 +350,8 @@ static opd2515_bl::BacklightState gBacklightState;
 static volatile uint32_t gBlWakeSent = 0u;
 // Only a completed wake may update IODisplayParameters without another DSI write.
 static volatile uint32_t gBlRestored = 0u;
+// Last successful DCS brightness command for under-panel light compensation. Zero means no known SDR level.
+static uint32_t gBlSentDbv;
 // One retry per failed level, driven only by another matching macOS request.
 // The low bits identify the worker action. A consumed ticket stays spent
 // until a successful write, another target, or a panel transition.
@@ -1444,6 +1446,7 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
                          allowHbm ? "hbm" : "bl", level, hi, lo);
     const bool sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
     if (sent) {
+        __atomic_store_n(&gBlSentDbv, allowHbm ? 0u : level, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlRestored, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlRetry, 0u, __ATOMIC_RELEASE);
     } else if (!allowHbm) offerBlRetry(level, kMaskBlSet);
@@ -1493,6 +1496,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyIfOwed = false) {
         return false;
     }
     gWakeOwed = false;
+    __atomic_store_n(&gBlSentDbv, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gBlRetry, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gBlRestored, 0u, __ATOMIC_RELEASE);
     // The power key can wake the panel between two stages of a system sleep, before that sleep has given the display its power back.
@@ -1525,6 +1529,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyIfOwed = false) {
         if (gDsiLock) IOLockUnlock(gDsiLock);
         return false;
     }
+    uint32_t wakeDbv = 0u;
     if (sleepIn) {
         gPanelAsleep = true;
         (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
@@ -1573,6 +1578,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyIfOwed = false) {
             IOSleep(16);
             restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
         }
+        if (restored) wakeDbv = lvl;
         recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
         opd2515_disp::vblankResume(&gVblank);
@@ -1585,8 +1591,10 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch, bool onlyIfOwed = false) {
         : gPanelResult.dcsMask == 7u && active == 0;
     if (complete && cleanCycle) gPanelResult.lastFailure = "none";
     const bool dark = !sleepIn && wakeMissesLocked(dsi, complete);
-    if (!sleepIn && complete && !dark)
+    if (!sleepIn && complete && !dark) {
+        __atomic_store_n(&gBlSentDbv, wakeDbv, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlRestored, __atomic_load_n(&gBlWakeSent, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    }
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -2324,6 +2332,10 @@ void opd2515_dpu_screen_on_done(void) {
 
 uint32_t opd2515_dpu_get_backlight_dbv(void) {
     return opd2515_bl::clampDbv(gBacklightState.read().target);
+}
+
+uint32_t opd2515_dpu_get_sent_backlight_dbv(void) {
+    return __atomic_load_n(&gBlSentDbv, __ATOMIC_ACQUIRE);
 }
 
 int opd2515_dpu_get_backlight_pct(void) {

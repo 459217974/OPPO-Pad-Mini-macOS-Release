@@ -610,15 +610,18 @@ static inline uint32_t shownSocEval(ShownSoc &s, bool powered, bool stopped, uin
 // Panel light reaching the sensor. The brightness percentage is linear in DBV and panel light grows with its 2.2 power:
 // 129 lux * (pct / 100)^2.2. The 129 lux at 100% fits readings on OPD2515 in one room of about 22 lux at 5/20/40/60/80%
 // (22.5/26.8/40.5/64.1/101.5 lux, so 5/18/42/79 lux of panel light at 20..80%). It varies with what the screen shows.
-static inline int32_t oledLeakMilliLux(uint32_t oledPct) {
+// Interpolate in the input units to avoid whole-percent steps in the estimate.
+static inline int32_t oledLeakMilliLux(uint32_t level, uint32_t fullScale = 100u) {
     static const int32_t kLeak[11] = { 0, 813, 3740, 9120, 17160, 28070, 41930, 58860, 78950, 102300, 129000 };
-    if (oledPct >= 100u) return kLeak[10];
-    const uint32_t i = oledPct / 10u;
-    return kLeak[i] + (kLeak[i + 1u] - kLeak[i]) * static_cast<int32_t>(oledPct % 10u) / 10;
+    if (!fullScale) return 0;
+    if (level >= fullScale) return kLeak[10];
+    const int64_t scaled = static_cast<int64_t>(level) * 10;
+    const uint32_t i = static_cast<uint32_t>(scaled / fullScale);
+    return kLeak[i] + static_cast<int32_t>((kLeak[i + 1u] - kLeak[i]) * (scaled % fullScale) / fullScale);
 }
-static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledPct) {
+static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t level, uint32_t fullScale = 100u) {
     if (rawMilliLux <= 0) return 0;
-    const int32_t comp = rawMilliLux - oledLeakMilliLux(oledPct);
+    const int32_t comp = rawMilliLux - oledLeakMilliLux(level, fullScale);
     return comp > 0 ? comp : 0;
 }
 
@@ -653,9 +656,9 @@ static inline uint32_t ambientLightSend(AmbientLightReport &st, int32_t compMill
     return st.lux;
 }
 
-// One reading at panel level oledPct. Returns whether it goes to macOS, as *outLux.
-static inline bool ambientLightReading(AmbientLightReport &st, int32_t rawMilliLux, uint32_t oledPct, uint64_t nowMs,
-                                       uint32_t *outLux) {
+// One reading at a panel level in units of fullScale. Returns whether it goes to macOS, as *outLux.
+static inline bool ambientLightReading(AmbientLightReport &st, int32_t rawMilliLux, uint32_t level, uint64_t nowMs,
+                                       uint32_t *outLux, uint32_t fullScale = 100u) {
     st.lastRawMilliLux = rawMilliLux;
     if (!st.started && rawMilliLux <= 0 && st.startZeros < kAlsStartZeros &&
         (st.startZeros == 0u || nowMs - st.firstZeroMs < kAlsStartZeroMs)) {
@@ -663,7 +666,7 @@ static inline bool ambientLightReading(AmbientLightReport &st, int32_t rawMilliL
         st.skipped++;
         return false;
     }
-    const uint32_t lux = ambientLightSend(st, compensateUnderOledLux(rawMilliLux, oledPct));
+    const uint32_t lux = ambientLightSend(st, compensateUnderOledLux(rawMilliLux, level, fullScale));
     if (outLux) *outLux = lux;
     return true;
 }

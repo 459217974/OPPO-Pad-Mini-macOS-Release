@@ -1824,6 +1824,8 @@ def gate_c_host_unit_test(
     for py_label, test_rel, watched_rels in (
         ("test_als_stream", "tests/test_als_stream.py", [
             "tests/als_stream_host_test.cpp",
+            "board/opd2515/package/Opd2515Backlight.h",
+            "board/opd2515/package/Opd2515DpuProbe.cpp",
             "board/opd2515/package/Opd2515AmbientLight.cpp",
             "board/opd2515/package/Opd2515Sensors.cpp",
             "board/opd2515/package/Opd2515AuxProto.h",

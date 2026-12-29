@@ -9,6 +9,7 @@
 #include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
 #include "Opd2515AuxProto.h"
+#include "Opd2515Backlight.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -27,6 +28,7 @@ extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *s
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
+extern "C" uint32_t opd2515_dpu_get_sent_backlight_dbv(void);
 extern "C" void opd2515_als_hid_report(uint32_t lux, int32_t rawMilliLux, uint32_t panelPct, bool ready);
 extern "C" void opd2515_als_hid_due(uint32_t lux);
 extern "C" void opd2515_als_hid_running(bool running);
@@ -318,7 +320,10 @@ static bool alsWanted() {
 __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, const char *srcTag, uint32_t epoch) {
     if (!gSns || !gAlsReportLock) return;
-    const uint32_t pct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
+    const uint32_t level = opd2515_dpu_get_sent_backlight_dbv();
+    const bool sentLevel = level >= opd2515_bl::kMinDbv && level <= opd2515_bl::kMaxDbv;
+    const uint32_t pct = sentLevel ? opd2515_bl::pctFromDbv(level)
+                                   : static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
     uint32_t lux = 0u, n = 0u;
     IOLockLock(gAlsReportLock);
     if (epoch != __atomic_load_n(&gAlsEpoch, __ATOMIC_ACQUIRE)) {
@@ -329,7 +334,8 @@ static void processAlsReading(int32_t rawMilliLux, const char *srcTag, uint32_t 
     if (gAlsStream == AlsStream::Stopped || !alsWanted()) {
         gSns->alsReport.lastRawMilliLux = rawMilliLux;
     } else {
-        sent = opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, pct, nowMs(), &lux);
+        sent = opd2515_aux::ambientLightReading(gSns->alsReport, rawMilliLux, sentLevel ? level : pct,
+                                               nowMs(), &lux, sentLevel ? opd2515_bl::kMaxDbv : 100u);
         opd2515_als_hid_report(lux, rawMilliLux, pct, sent);
         n = gSns->alsReport.reports;
     }
