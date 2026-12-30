@@ -772,6 +772,31 @@ func runFieldActionSuite() {
         keyView.acceptsKeys = true
         start()
         expect("same field", [first, last])
+
+        let interval = action == .clear ? 0.025 : 0.045
+        func spacing() -> (between: Double, afterRelease: Double) {
+            drainRunLoop(timeout: 0.5) { bridge.releaseTimes.count == 2 }
+            check(bridge.pressTimes.count == 2 && bridge.releaseTimes.count == 2, "incomplete field action")
+            let between = bridge.pressTimes[1] - bridge.pressTimes[0]
+            let gap = bridge.pressTimes[1] - bridge.releaseTimes[0]
+            check(bridge.isIdle && bridge.takePresses() == [first, last], "field action order")
+            check(between >= interval - 0.001 && gap >= 0.003, "field action too early")
+            drainRunLoop(timeout: 0.02) { false }
+            return (between, gap)
+        }
+        start()
+        _ = spacing()
+        if action == .pasteAndGo {
+            // A busy main thread can deliver the release after the entire paste interval.
+            // Allow a slow run while checking that the full interval is not charged twice.
+            var gaps: [Double] = []
+            for _ in 0..<3 {
+                start()
+                Thread.sleep(forTimeInterval: 0.075)
+                gaps.append(spacing().afterRelease)
+            }
+            check(gaps.contains { $0 < 0.025 }, "late paste release restarted the delay \(gaps)")
+        }
     }
     print("PASS: field actions (clear and paste, focus, reset and key order)")
 }

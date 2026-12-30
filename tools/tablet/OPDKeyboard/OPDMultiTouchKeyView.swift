@@ -425,7 +425,7 @@ final class OPDMultiTouchKeyView: NSView {
         case press(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool)
         case release(touch: Int)
         case pulse(mods: UInt8, usage: UInt8, isCursorStep: Bool, holdSec: Double)
-        case fieldStep(FieldAction, finish: Bool, isCurrent: () -> Bool)
+        case fieldStep(FieldAction, due: CFTimeInterval?, isCurrent: () -> Bool)
 
         var isCursorStep: Bool {
             if case .pulse(_, _, let step, _) = self { return step }
@@ -529,7 +529,7 @@ final class OPDMultiTouchKeyView: NSView {
     func sendFieldAction(_ action: FieldAction, isCurrent: @escaping () -> Bool) {
         guard acceptsKeys else { return }
         if action == .clear { clearTypedContext() }
-        keyOutputs.append(.fieldStep(action, finish: false, isCurrent: isCurrent))
+        keyOutputs.append(.fieldStep(action, due: nil, isCurrent: isCurrent))
         runKeyOutputs()
     }
 
@@ -1573,34 +1573,40 @@ final class OPDMultiTouchKeyView: NSView {
 
             case .pulse(let mods, let usage, _, let holdSec):
                 keyOutputs.removeFirst()
-                runPulse(mods: mods, usage: usage, hold: holdSec, gap: Self.pulseGapSec)
+                runPulse(mods: mods, usage: usage, hold: holdSec)
                 return
 
-            case .fieldStep(let action, let finish, let isCurrent):
+            case .fieldStep(let action, let due, let isCurrent):
+                // Measure the interval from the first press. A late release still gets the normal gap.
+                if let due {
+                    let left = due - CACurrentMediaTime()
+                    if left > 0 {
+                        waitThenRunKeyOutputs(left)
+                        return
+                    }
+                }
                 keyOutputs.removeFirst()
                 guard acceptsKeys, isCurrent() else { continue }
                 let clear = action == .clear
-                if finish {
-                    runPulse(mods: 0, usage: clear ? OPDHidKey.backspace : OPDHidKey.enter,
-                             hold: Self.minKeyDownSec, gap: Self.pulseGapSec)
+                if due == nil {
+                    let deadline = CACurrentMediaTime() + (clear ? 0.025 : 0.045)
+                    keyOutputs.insert(.fieldStep(action, due: deadline, isCurrent: isCurrent), at: 0)
+                    runPulse(mods: OPDHidMod.cmd, usage: clear ? OPDHidKey.a : OPDHidKey.v, hold: Self.minKeyDownSec)
                 } else {
-                    keyOutputs.insert(.fieldStep(action, finish: true, isCurrent: isCurrent), at: 0)
-                    let interval = clear ? 0.025 : 0.045
-                    runPulse(mods: OPDHidMod.cmd, usage: clear ? OPDHidKey.a : OPDHidKey.v,
-                             hold: Self.minKeyDownSec, gap: interval - Self.minKeyDownSec)
+                    runPulse(mods: 0, usage: clear ? OPDHidKey.backspace : OPDHidKey.enter, hold: Self.minKeyDownSec)
                 }
                 return
             }
         }
     }
 
-    private func runPulse(mods: UInt8, usage: UInt8, hold: CFTimeInterval, gap: CFTimeInterval) {
+    private func runPulse(mods: UInt8, usage: UInt8, hold: CFTimeInterval) {
         hidComposer.beginPulse(mods: mods, usage: usage).forEach(send)
         waitThenRunKeyOutputs(hold) { [weak self] in
             guard let self else { return }
             self.hidComposer.endPulse()
             self.send(self.hidComposer.effectiveReport())
-            self.waitThenRunKeyOutputs(gap)
+            self.waitThenRunKeyOutputs(Self.pulseGapSec)
         }
     }
 
