@@ -911,12 +911,13 @@ final class OPDMultiTouchKeyView: NSView {
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
             } else {
+                // An immediate key press consumes one-shot Shift during dispatch.
+                let shiftNow = isShiftVisuallyEngaged()
+                let displayGlyph = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
                 let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
                 contacts[id] = contact
                 dispatchEngineActions(actions, now: now)
 
-                let shiftNow = isShiftVisuallyEngaged()
-                let displayGlyph = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
                 showCallout(keyID: cell.spec.id, text: displayGlyph, isFlick: false, cellFrame: cell.frame)
 
                 // Long-press variants (440 ms stationary hold) — ZERO Backspace hack!

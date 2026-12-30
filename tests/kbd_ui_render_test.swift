@@ -1033,8 +1033,10 @@ func runBlankSpaceBarSuite() {
 @MainActor
 func runShiftSuite() {
     let bridge = MockKeyboardHID()
+    let mock = MockKeyboardDelegate()
     let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
     keyView.bridge = bridge
+    keyView.delegate = mock
     keyView.isPortrait = true
     keyView.rebuildLayout()
     let shift = OPDHidMod.shift
@@ -1056,6 +1058,7 @@ func runShiftSuite() {
 
     for chinese in [false, true] {
         keyView.isChineseActive = chinese
+        mock.callouts.removeAll()
         keyView.resetAllInputState(sendClear: false)
         bridge.sentReports.removeAll()
 
@@ -1071,6 +1074,7 @@ func runShiftSuite() {
         tap("a", touch: 3)
         settle { bridge.emittedUsages().contains(letterA) }
         check(bridge.sentReports.contains { $0.mods == 0 && $0.keys == [letterA] }, "chinese=\(chinese): one-shot Shift must end")
+        check(mock.callouts.map(\.text) == ["A", "a"], "chinese=\(chinese): one-shot letter previews \(mock.callouts)")
 
         bridge.sentReports.removeAll()
         keyView.injectSyntheticTouchDown(id: 4, point: center("lshift"))
@@ -1085,6 +1089,7 @@ func runShiftSuite() {
 
         for (id, usage) in [("comma", OPDHidKey.comma), ("dot", OPDHidKey.period)] {
             keyView.resetAllInputState(sendClear: false)
+            mock.callouts.removeAll()
             bridge.sentReports.removeAll()
             tap("lshift", touch: 8)
             tap(id, touch: 9)
@@ -1093,6 +1098,9 @@ func runShiftSuite() {
             let marks = bridge.sentReports.filter { $0.keys == [usage] }
             check(marks.map { $0.mods } == [shift, 0], "One-shot Shift must affect just the first \(id) for chinese=\(chinese)")
             check(!hasLoneShift(), "Punctuation must not send Shift alone")
+            let expected = id == "comma" ? (chinese ? ["《", "，"] : ["<", ","])
+                                         : (chinese ? ["》", "。"] : [">", "."])
+            check(mock.callouts.map(\.text) == expected, "chinese=\(chinese): \(id) previews \(mock.callouts)")
         }
     }
 
