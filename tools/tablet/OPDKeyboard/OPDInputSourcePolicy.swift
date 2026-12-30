@@ -35,6 +35,14 @@ enum OPDInputSourcePolicy {
     /// frontmost app; `TISSelectInputSource` from a background app does not always do the latter.
     static let nextInputSourceUsage: UInt16 = 0x029D
 
+    /// A single Globe press has an unambiguous destination only for this two-source pair.
+    static func languageKeyTargetsABC(_ sources: [OPDInputSourceItem], currentID: String) -> Bool {
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC"
+        return currentID == pinyin && sources.count == 2 &&
+            sources.contains { $0.id == pinyin && $0.isSelected } &&
+            sources.contains { $0.id == "com.apple.keylayout.ABC" && !$0.isSelected }
+    }
+
     static func isChinese(id: String, languages: [String]) -> Bool {
         let low = id.lowercased()
         let markers = ["opdrime", "wetype", "scim", "tcim", "pinyin", "wubi", "shuangpin", "chinese", "im.rime"]

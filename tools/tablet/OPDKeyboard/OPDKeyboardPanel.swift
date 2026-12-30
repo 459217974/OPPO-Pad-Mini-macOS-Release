@@ -2247,6 +2247,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         hide(animated: true, manual: true)
     }
 
+    var languageKeyTargetsABC: Bool {
+        OPDInputSourcePolicy.languageKeyTargetsABC(inputSources.sources, currentID: inputSources.currentSourceID) &&
+            !inputSources.isSecureEventInputEnabled
+    }
+
+    func keyboardViewDidRequestABC() {
+        // A source change notification can still be waiting on the main queue at lift.
+        inputSources.refresh()
+        guard languageKeyTargetsABC else { return }
+        keyboardViewDidRequestGlobeTap()
+    }
+
     func keyboardViewDidRequestGlobeTap() {
         dismissPopover()
         inputSources.cancelGlobeWalk()

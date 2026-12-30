@@ -95,6 +95,9 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     var variantsShown = 0
     func keyboardViewDidRequestDismiss() {}
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
+    var languageKeyTargetsABC = false
+    var abcRequests = 0
+    func keyboardViewDidRequestABC() { abcRequests += 1 }
     func keyboardViewDidRequestGlobeTap() {}
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect) {}
     func keyboardViewDidRequestEmoji() {}
@@ -1316,12 +1319,36 @@ func runShiftSuite() {
     check(bridge.sentReports.count == 2 && hasLoneShift() && bridge.sentReports[1].mods == 0,
           "language key must press and release Shift once: \(bridge.sentReports)")
 
+    // With system Pinyin paired only with ABC, commit the switch on lift.
+    keyView.resetAllInputState(sendClear: false)
+    bridge.sentReports.removeAll()
+    mock.languageKeyTargetsABC = true
+    func languageDown(_ id: Int) {
+        keyView.injectSyntheticTouchDown(id: id, point: center("ime_lang"))
+        check(bridge.sentReports.isEmpty && mock.abcRequests == 0, "Pinyin language key fired before lift")
+    }
+    languageDown(10)
+    keyView.injectSyntheticTouchUp(id: 10, cancelled: true)
+    languageDown(11)
+    mock.languageKeyTargetsABC = false
+    keyView.injectSyntheticTouchUp(id: 11)
+    check(mock.abcRequests == 0 && bridge.sentReports.isEmpty, "stale source must cancel a pending switch")
+    mock.languageKeyTargetsABC = true
+    languageDown(12)
+    languageDown(13)
+    keyView.injectSyntheticTouchUp(id: 12)
+    keyView.injectSyntheticTouchUp(id: 13)
+    tap("ime_lang", touch: 14)
+    check(mock.abcRequests == 1 && bridge.sentReports.isEmpty && bridge.isIdle,
+          "the Pinyin pair needs one ABC request and no Shift")
+    mock.languageKeyTargetsABC = false
+
     keyView.inputContextKind = .password
     check(!keyView.cells.contains { $0.spec.id == "ime_lang" }, "no language key in password fields")
     keyView.inputContextKind = .normal
     keyView.isChineseActive = false
     check(!keyView.cells.contains { $0.spec.id == "ime_lang" }, "no language key for Latin sources")
-    print("PASS: kbd Shift suite (no lone Shift from the Shift key, one from the language key)")
+    print("PASS: kbd Shift suite (Shift, language toggle and Pinyin to ABC)")
 }
 
 /// The driver routes touches in the middle of a split keyboard to the trackpad for their whole lifetime.

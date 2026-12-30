@@ -27,6 +27,8 @@ struct OPDKeyCell {
 protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestDismiss()
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect)
+    var languageKeyTargetsABC: Bool { get }
+    func keyboardViewDidRequestABC()
     func keyboardViewDidRequestGlobeTap()
     func keyboardViewDidRequestGlobePicker(anchorRectInScreen: NSRect)
     func keyboardViewDidRequestEmoji()
@@ -384,7 +386,10 @@ final class OPDMultiTouchKeyView: NSView {
         var variantIndex: Int
         var didBulkSwipeDelete: Bool
         var longPressWork: DispatchWorkItem?
+        var targetsABC = false
     }
+
+    private var lastABCRequest: CFTimeInterval?
 
     private var contacts: [TouchContactID: ActiveContact] = [:]
     private var nextNumericTouchID: Int = 1
@@ -1032,9 +1037,12 @@ final class OPDMultiTouchKeyView: NSView {
             currentLayer = target
 
         case .imeLanguageToggle:
+            contact.targetsABC = delegate?.languageKeyTargetsABC == true
             contacts[id] = contact
-            enqueueQuickTap(mods: OPDHidMod.shift, usage: 0, holdSec: 0.03)
-            consumeOneShotModifiersAfterKey()
+            if !contact.targetsABC {
+                enqueueQuickTap(mods: OPDHidMod.shift, usage: 0, holdSec: 0.03)
+                consumeOneShotModifiersAfterKey()
+            }
 
         case .emoji:
             contacts[id] = contact
@@ -1346,6 +1354,16 @@ final class OPDMultiTouchKeyView: NSView {
             case .character, .space, .enter, .backspace:
                 let actions = stateMachine.handleTouchUp(touchID: c.numericID, point: c.currentPoint, timestamp: now, keys: engineKeyRects)
                 dispatchEngineActions(actions, now: now)
+
+            case .imeLanguageToggle:
+                // Ignore another finger or a repeat tap while the source switch is in flight.
+                if c.targetsABC, isChineseActive, inputContextKind != .password,
+                   delegate?.languageKeyTargetsABC == true,
+                   lastABCRequest.map({ c.downTime - $0 >= 0.30 }) ?? true {
+                    lastABCRequest = now
+                    consumeOneShotModifiersAfterKey()
+                    delegate?.keyboardViewDidRequestABC()
+                }
 
             case .globe:
                 if !c.didFlick { delegate?.keyboardViewDidRequestGlobeTap() }

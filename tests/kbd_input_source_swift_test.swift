@@ -43,6 +43,27 @@ private func testOfferedSources() {
     check(OPDInputSourcePolicy.offeredSources([]).isEmpty, "no enabled sources")
 }
 
+private func testLanguageKey() {
+    let latin = item(abc, chinese: false)
+    let pinyin = item(applePinyin, chinese: true, selected: true)
+    func targetsABC(_ items: [OPDInputSourceItem], current: String = applePinyin) -> Bool {
+        OPDInputSourcePolicy.languageKeyTargetsABC(OPDInputSourcePolicy.offeredSources(items), currentID: current)
+    }
+    check(targetsABC([pinyin, latin]) && targetsABC([latin, pinyin]), "both source orders")
+    check(targetsABC([pinyin, latin, latin, item(pressAndHold, chinese: false)]), "one ABC destination")
+    check(!targetsABC([pinyin, latin], current: abc) && !targetsABC([latin, pinyin], current: ""),
+          "stale or unknown active source")
+    check(!targetsABC([pinyin, item(abc, chinese: false, selected: true)]) &&
+          !targetsABC([item(applePinyin, chinese: true), latin]), "inconsistent source selection")
+    check(!targetsABC([]) && !targetsABC([pinyin]) &&
+          !targetsABC([pinyin, item("com.apple.keylayout.US", chinese: false)]), "no ABC pair")
+    for id in [weChat, sogou, opdPinyin, "com.apple.inputmethod.SCIM.Shuangpin"] {
+        let other = item(id, chinese: true, selected: true)
+        check(!targetsABC([latin, other], current: id), "respect the input method's own toggle")
+        check(!targetsABC([pinyin, latin, item(id, chinese: true)]), "Globe has multiple destinations")
+    }
+}
+
 private func testDeduplicateByID() {
     let abcItem = OPDInputSourceItem(id: abc, localizedName: "ABC",
                                      shortName: "ABC", isChinese: false, isSelected: false)
@@ -73,6 +94,7 @@ private func testDeduplicateByID() {
 struct KbdInputSourceSwiftTestMain {
     static func main() {
         testOfferedSources()
+        testLanguageKey()
         testDeduplicateByID()
         // (id, localized name, languages, Chinese?, spacebar name)
         let table: [(String, String, [String], Bool, String)] = [
