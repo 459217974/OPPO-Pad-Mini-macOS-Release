@@ -4096,6 +4096,31 @@ void test_sync_slot_clock() {
     uint16_t seq = 0u;
     uint32_t left = 0u;
 
+    // A slot spans 4 x 16 TU. The last 2 TU of slot 0 must not start a visit to slot 2.
+    AwdlEngineState local = {};
+    local.isMaster = true;
+    AwdlParkVisits visits;
+    visits.mask = kAwdlParkIdleMask;
+    assert(local.syncSlotClock(64000u, &seq, &left));
+    assert(seq == 0u && left == 2048u);
+    assert(visits.plan(seq, left) == 0u);
+    assert(local.syncSlotClock(65536u, &seq, &left));
+    assert(seq == 1u && left == 65536u);
+    assert(visits.plan(seq, left) == 0u);
+    assert(local.syncSlotClock(129024u, &seq, &left));
+    assert(seq == 1u && left == 2048u);
+    assert(visits.plan(seq, left) == 35u && visits.lastSeq == 2u);
+    assert(local.syncSlotClock(131072u, &seq, &left));
+    assert(seq == 2u && left == 65536u);
+    assert(visits.plan(seq, left) == 0u);
+
+    // The 16-bit AW counter wraps after 65536 windows of 16 TU.
+    constexpr uint64_t wrapUs = 65536ULL * 16u * 1024u;
+    assert(local.syncSlotClock(wrapUs - 1u, &seq, &left));
+    assert(seq == 16383u && left == 1024u);
+    assert(local.syncSlotClock(wrapUs, &seq, &left));
+    assert(seq == 0u && left == 65536u);
+
     AwdlEngineState a = {};
     a.isMaster = false;
     assert(!a.syncSlotClock(now, &seq, &left));
@@ -4106,6 +4131,8 @@ void test_sync_slot_clock() {
     a.masterPresenceMode = 4u;
     assert(a.syncSlotClock(now, &seq, &left));
     assert(seq == 101u && left == 58u * kAwdlTuUs); // whole TUs on this path
+    assert(a.syncSlotClock(anchor + 62u * kAwdlTuUs, &seq, &left));
+    assert(seq == 100u && left == 2u * kAwdlTuUs);
 
     AwdlEngineState b = {};
     b.isMaster = false;

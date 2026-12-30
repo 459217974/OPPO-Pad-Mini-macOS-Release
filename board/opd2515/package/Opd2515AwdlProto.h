@@ -1199,6 +1199,9 @@ struct AwdlEngineState {
         if (isMaster || hasMasterSyncPhase) {
             uint16_t awSeq = 0u, txDownTu = 0u;
             computeSyncFields(nowLocalTsfUs, &awSeq, &txDownTu, nullptr, nullptr);
+            // Local sync fields name the next AW, but the countdown belongs to the current slot.
+            // A follower's anchor already accounts for the one-AW offset.
+            if (isMaster) awSeq = static_cast<uint16_t>(awSeq - 1u);
             *outSlotSeq = static_cast<uint16_t>(awSeq >> 2);
             *outLeftUs  = static_cast<uint32_t>(txDownTu) * kAwdlTuUs;
             return true;
