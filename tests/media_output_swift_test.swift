@@ -30,7 +30,7 @@ struct MediaOutputTest {
         precondition(pending.isEmpty && result == expected, "Unexpected route at test line \(line)")
     }
 
-    static func main() {
+    @MainActor static func main() async {
         let fixtures: [(String, OPDOutputKind)] = [
             ("bltn", .builtIn), ("usb ", .usb), ("blue", .bluetooth), ("blea", .bluetooth),
             ("hdmi", .display), ("dprt", .display), ("1394", .external), ("thun", .external),
@@ -52,6 +52,58 @@ struct MediaOutputTest {
                             device(54), transport(54, "blue"), device(54)])
         expect(.unavailable, [device(17), transport(17, "bltn"), device(54),
                               device(54), transport(54, "blue"), device(17)])
+        await checkMonitoring()
         print("PASS: media_output_swift_test")
+    }
+}
+
+private final class OutputFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var route: OPDOutputKind = .builtIn
+    private var changes: [Bool] = []
+
+    var history: [Bool] { lock.withLock { changes } }
+    func select(_ next: OPDOutputKind) { lock.withLock { route = next } }
+    func read() -> OPDOutputKind { lock.withLock { route } }
+
+    func register(_ add: Bool) -> OSStatus {
+        lock.withLock { changes.append(add) }
+        return noErr
+    }
+}
+
+extension MediaOutputTest {
+    @MainActor static func checkMonitoring() async {
+        func waitFor(_ condition: () -> Bool) async {
+            for _ in 0..<200 {
+                if condition() { return }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            preconditionFailure("Default media output did not follow the active page")
+        }
+        let fixture = OutputFixture()
+        let listener = OPDOutputListener { add, _ in fixture.register(add) }
+        let first = OPDOutputStore(listener: listener, snapshot: { fixture.read() })
+        var second: OPDOutputStore? = OPDOutputStore(listener: listener, snapshot: { fixture.read() })
+        first.setMonitoring(true)
+        first.setMonitoring(true)
+        second?.setMonitoring(true)
+        await waitFor { first.kind == .builtIn && second?.kind == .builtIn }
+        fixture.select(.bluetooth)
+        listener.notify()
+        await waitFor { first.kind == .bluetooth && second?.kind == .bluetooth }
+        first.setMonitoring(false)
+        first.setMonitoring(false)
+        fixture.select(.builtIn)
+        listener.notify()
+        await waitFor { second?.kind == .builtIn }
+        precondition(fixture.history == [true] && first.kind == .unavailable)
+        let released = { [weak second] in second == nil }
+        second = nil
+        await waitFor { released() && fixture.history == [true, false] }
+        first.setMonitoring(true)
+        await waitFor { first.kind == .builtIn }
+        first.setMonitoring(false)
+        await waitFor { fixture.history == [true, false, true, false] }
     }
 }

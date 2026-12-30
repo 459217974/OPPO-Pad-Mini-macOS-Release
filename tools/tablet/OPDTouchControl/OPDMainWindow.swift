@@ -162,6 +162,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
     private let telemetry: OPDTelemetryStore
     private let updateStore = OPDUpdateStore()
     private let mediaOutput = OPDOutputStore()
+    private var windowVisible = false
     private let rootContainer = OPDPersistentDetailRootView()
     private var controllers: [OPDControlCenterSection: NSViewController] = [:]
     private(set) var activeSection: OPDControlCenterSection?
@@ -181,11 +182,17 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         self.view = rootContainer
     }
 
+    func setWindowVisible(_ visible: Bool) {
+        windowVisible = visible
+        mediaOutput.setMonitoring(visible && activeSection == .power)
+    }
+
     func select(_ section: OPDControlCenterSection) {
         let changed = (activeSection != section)
         activeSection = section
         telemetry.setMainWindowOverviewActive(section == .overview)
         telemetry.setMainWindowPowerActive(section == .power)
+        mediaOutput.setMonitoring(windowVisible && section == .power)
 
         let targetVC: NSViewController
         if let existing = controllers[section] {
@@ -284,7 +291,12 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     private let kbd: OPDKeyboardController
     private let telemetry: OPDTelemetryStore
     private var currentSection: OPDControlCenterSection = .overview
-    private var onVisibilityChanged: (Bool) -> Void
+    private let visibilityChanged: (Bool) -> Void
+
+    private func onVisibilityChanged(_ visible: Bool) {
+        detailVC?.setWindowVisible(visible)
+        visibilityChanged(visible)
+    }
 
     init(store: TouchControlStore,
          kbd: OPDKeyboardController,
@@ -293,7 +305,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         self.store = store
         self.kbd = kbd
         self.telemetry = telemetry
-        self.onVisibilityChanged = onVisibilityChanged
+        self.visibilityChanged = onVisibilityChanged
         super.init()
 
         exportSheetSub = telemetry.$requestExportSheet

@@ -61,36 +61,114 @@ enum OPDOutputKind: Sendable {
     }
 }
 
+// The HAL matches the same C function and client data on removal. One listener
+// serves the visible pages. Only the serial queue touches their callbacks.
+final class OPDOutputListener: @unchecked Sendable {
+    typealias Callback = @MainActor @Sendable () -> Void
+    typealias Change = @Sendable (Bool, AudioObjectPropertyListenerProc) -> OSStatus
+    static let shared = OPDOutputListener()
+    private static let changed: AudioObjectPropertyListenerProc = { _, _, _, _ in
+        OPDOutputListener.shared.notify()
+        return noErr
+    }
+
+    private let queue = DispatchQueue(label: "org.unixnu.opd-touch-ui.media-output", qos: .utility)
+    private let change: Change
+    private var callbacks = [UUID: Callback]()
+    private var installed = false
+
+    init(change: @escaping Change = { adding, callback in
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        return adding ? AudioObjectAddPropertyListener(system, &address, callback, nil)
+                      : AudioObjectRemovePropertyListener(system, &address, callback, nil)
+    }) {
+        self.change = change
+    }
+
+    func observe(_ id: UUID, _ callback: Callback?) {
+        queue.async { [self] in
+            callbacks[id] = callback
+            let wanted = !callbacks.isEmpty
+            if wanted != installed, change(wanted, Self.changed) == noErr {
+                installed = wanted
+            }
+            // Read after registration to include changes made while it was pending.
+            if let callback { DispatchQueue.main.async(execute: callback) }
+        }
+    }
+
+    func notify() {
+        queue.async { [self] in
+            for callback in callbacks.values {
+                DispatchQueue.main.async(execute: callback)
+            }
+        }
+    }
+}
+
 @MainActor
 final class OPDOutputStore: ObservableObject {
     @Published private(set) var kind: OPDOutputKind = .unavailable
     private var serial = 0
     private var reading = false
     private var again = false
+    private let observerID = UUID()
+    private let listener: OPDOutputListener
+    private let snapshot: @Sendable () -> OPDOutputKind
+    private var observing = false
+    private var session = 0
+
+    init(listener: OPDOutputListener = .shared,
+         snapshot: @escaping @Sendable () -> OPDOutputKind = { OPDOutputKind.snapshot() }) {
+        self.listener = listener
+        self.snapshot = snapshot
+    }
+
+    deinit { listener.observe(observerID, nil) }
+
+    func setMonitoring(_ enabled: Bool) {
+        guard enabled != observing else { return }
+        observing = enabled
+        session &+= 1
+        guard enabled else {
+            listener.observe(observerID, nil)
+            again = false
+            kind = .unavailable
+            return
+        }
+        let active = session
+        listener.observe(observerID) { [weak self] in
+            guard let self, self.session == active else { return }
+            self.refresh()
+        }
+    }
 
     // Cached panes refresh on selection and window focus. Allow at most one pending refresh.
     func refresh() {
         guard !reading else { again = true; return }
         reading = true
         serial &+= 1
-        let ticket = serial
+        let ticket = serial, active = session, read = snapshot
         kind = .checking
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let value = OPDOutputKind.snapshot()
+            let value = read()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.reading = false
                 if self.again {
                     self.again = false
                     self.refresh()
-                } else if self.kind == .checking {
+                } else if self.session == active, self.kind == .checking {
                     self.kind = value
                 }
             }
         }
         // A stalled HAL must not block the settings link or leave the view showing stale data.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, self.reading, self.serial == ticket else { return }
+            guard let self, self.reading, self.serial == ticket, self.session == active else { return }
             self.kind = .unavailable
         }
     }
@@ -115,8 +193,8 @@ struct OPDOutputSection: View {
             .buttonStyle(.bordered)
             Text(failed ? OPDL10n.s(en: "Couldn’t open Sound. Go to System Settings → Sound → Output.",
                                     zh: "未能打开声效设置。请手动前往“系统设置”→“声效”→“输出”。")
-                        : OPDL10n.s(en: "Choose a device in System Settings → Sound → Output. Refresh after connecting a device.",
-                                    zh: "在“系统设置”→“声效”→“输出”中选择设备。连接或断开后可点“刷新”。"))
+                        : OPDL10n.s(en: "Choose a device in System Settings → Sound → Output. If the type does not update, click Refresh.",
+                                    zh: "在“系统设置”→“声效”→“输出”中选择设备。若类型未更新，点“刷新”。"))
                 .font(.caption)
                 .foregroundStyle(failed ? Color.red : Color.secondary)
         }
