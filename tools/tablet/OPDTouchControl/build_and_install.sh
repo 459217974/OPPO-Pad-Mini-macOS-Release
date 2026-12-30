@@ -64,6 +64,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDMainWindow.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
   "$SCRIPT_DIR/OPDDisplayScaleCore.swift" \
+  "$SCRIPT_DIR/OPDMediaOutput.swift" \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
   "$SCRIPT_DIR/OPDLogSanitizer.swift" \
   "$SCRIPT_DIR/OPDDiagCore.swift" \
@@ -104,7 +105,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
-  -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
+  -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon -framework CoreAudio \
   -framework ApplicationServices -framework AVFoundation -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
   -Xlinker -sectcreate -Xlinker __CGPreLoginApp -Xlinker __cgpreloginapp -Xlinker /dev/null \

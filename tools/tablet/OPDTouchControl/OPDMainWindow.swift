@@ -161,6 +161,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
     private let kbd: OPDKeyboardController
     private let telemetry: OPDTelemetryStore
     private let updateStore = OPDUpdateStore()
+    private let mediaOutput = OPDOutputStore()
     private let rootContainer = OPDPersistentDetailRootView()
     private var controllers: [OPDControlCenterSection: NSViewController] = [:]
     private(set) var activeSection: OPDControlCenterSection?
@@ -233,6 +234,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             telemetry.refreshSwitchesFromKernel()
         case .power:
             telemetry.refreshSwitchesFromKernel()
+            mediaOutput.refresh()
             telemetry.refreshRecorderStatus()
             store.unlockStore.refresh()
         case .update:
@@ -253,7 +255,9 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         case .display:
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
         case .power:
-            return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, kbd: kbd, telemetry: telemetry)))
+            return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(
+                store: store, kbd: kbd, telemetry: telemetry, output: mediaOutput
+            )))
         case .update:
             return NSHostingController(rootView: AnyView(OPDUpdateView(updateStore: updateStore, telemetry: telemetry)))
         }

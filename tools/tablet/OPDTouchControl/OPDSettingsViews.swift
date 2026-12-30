@@ -468,6 +468,7 @@ struct OPDPowerSystemSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
     @ObservedObject var telemetry: OPDTelemetryStore
+    let output: OPDOutputStore
     @State private var unlockExpanded = true
 
     var body: some View {
@@ -500,6 +501,8 @@ struct OPDPowerSystemSettingsView: View {
                 }
                 OPDKernelSwitchNote(telemetry: telemetry, switches: [.chargeLimit])
             }
+
+            OPDOutputSection(output: output)
 
             Section(OPDL10n.s(en: "Charging Sound", zh: "充电提示音")) {
                 Toggle(OPDL10n.s(en: "Play a sound when a charger connects", zh: "插入充电器时播放提示音"), isOn: Binding(
