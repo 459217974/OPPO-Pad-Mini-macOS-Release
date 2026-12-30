@@ -29,6 +29,11 @@ constexpr uint32_t kHbpMaxPeaks      = 12u;
 constexpr uint32_t kHbpInternalSlots = 10u; // tracks fingers + palms + edge grips simultaneously
 constexpr uint32_t kHbpPalmHistCap   = 8u;
 constexpr uint32_t kHbpEdgeOnlyFrames = 5u; // frames that a patch at an edge which looks like noise needs to count as a touch
+constexpr uint8_t  kHbpCornerClearFrames = 5u;
+constexpr uint32_t kHbpCornerClearMs = 40u; // also require quiet time when the panel scans faster than 120 Hz
+constexpr uint32_t kHbpCornerTapMinMs = 24u;
+constexpr uint32_t kHbpCornerTapLimitMs = 150u; // within the stylus palm rejection interval
+constexpr int32_t  kHbpCornerSizePx = 88;
 constexpr uint32_t kHbpInputFrames   = 5u;  // frames after which a reported contact counts as user activity
 constexpr uint32_t kHbpBlipMaxFrames = 4u;  // reported contacts up to this many frames are kept in the blip log
 constexpr uint32_t kHbpBlipCap       = 16u;
@@ -173,6 +178,7 @@ struct HbpTrackSlot {
     bool            everCancelled; // once cancelled mid-touch, stay silent until full lift
     ContactRole     role;
     int8_t          hidSlot;       // 0..kMaxContacts-1 if currently emitted, else -1
+    bool            cornerPending; // waiting for a solitary tip after recent palm contact
     uint16_t        ageFrames;
     bool            confirmed;     // the landing has proved to be a touch
     bool            strongInside;  // had a clear strong frame away from the edges
@@ -307,6 +313,9 @@ struct HbpEngineState {
     uint8_t        deferredTapW;
     uint8_t        deferredTapH;
     bool           deferredTapInput;     // the replayed touch counts as user activity
+    uint8_t        emptyFrames;          // consecutive empty matrices before a possible corner tap
+    uint32_t       emptySinceMs;         // time of the first empty matrix
+    uint32_t       lastMatrixMs;         // gaps in finger scanning break the corner check
 };
 
 inline void initHbpEngine(HbpEngineState &st) {
@@ -324,6 +333,9 @@ inline void resetHbpTracks(HbpEngineState &st) {
     }
     memset(st.palms, 0, sizeof(st.palms));
     st.palmHistCursor = 0u;
+    st.emptyFrames = 0;
+    st.emptySinceMs = 0;
+    st.lastMatrixMs = 0;
     st.deferredTapActive = false;
     st.deferredTapSlot = 0u;
 }
@@ -1059,6 +1071,19 @@ inline void processHbpFrame(
 
     // 2. Segment watershed blobs & fit 2nd-moment ellipses
     hbpSegmentBlobs(st, posDelta, rows, cols);
+    // At least 50 Hz while deciding whether a compact corner contact is a tap.
+    const uint32_t intervalMs = nowMs - st.lastMatrixMs;
+    const bool consecutive = intervalMs > 0u && intervalMs <= 20u;
+    st.lastMatrixMs = nowMs;
+    if (!consecutive) st.emptyFrames = 0;
+    const bool clearLanding = st.emptyFrames >= kHbpCornerClearFrames &&
+                              nowMs - st.emptySinceMs >= kHbpCornerClearMs;
+    if (st.blobCount != 0u) {
+        st.emptyFrames = 0;
+    } else if (st.emptyFrames < kHbpCornerClearFrames) {
+        if (!st.emptyFrames) st.emptySinceMs = nowMs;
+        ++st.emptyFrames;
+    }
 
     // 3. Global minimum-cost velocity-predicted tracking
     hbpMatchGlobal(st);
@@ -1092,7 +1117,12 @@ inline void processHbpFrame(
             uint8_t blip = kBlipNone;
             uint32_t blipReported = 0u;
             const uint32_t durMs = (nowMs >= sl.downMs) ? (nowMs - sl.downMs) : 0u;
-            const bool quickBezelTap = sl.role == kRoleEdgeGuard && !sl.everPalm && !sl.everCancelled &&
+            // A recent palm can leave a compact satellite. Only replay a short, isolated tap
+            // that ends on an empty scan. Keep its duration below the default pen hold-off.
+            const bool cornerOK = !sl.cornerPending ||
+                (consecutive && !st.blobCount && sl.ageFrames >= 3u &&
+                 nowMs - sl.downMs >= kHbpCornerTapMinMs && nowMs - sl.downMs < kHbpCornerTapLimitMs);
+            const bool quickBezelTap = cornerOK && sl.role == kRoleEdgeGuard && !sl.everPalm && !sl.everCancelled &&
                 st.cfg.edgeTapMaxMs > 0u && durMs <= st.cfg.edgeTapMaxMs &&
                 sl.maxLogTravel <= st.cfg.edgeTapMaxMovePx &&
                 sl.areaTaxels <= 12u && sl.aspectQ8 < 420u;
@@ -1244,7 +1274,20 @@ inline void processHbpFrame(
             sl.role = kRolePalm;
         } else if (sl.everCancelled) {
             sl.role = kRoleCancelled;
-        } else if (st.cfg.palmRejectEnable && isNew && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs)) {
+        } else if (sl.cornerPending ||
+                   (st.cfg.palmRejectEnable && isNew && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs))) {
+            // Require a single strong, compact tip throughout the contact. The release path
+            // handles the existing one-frame tap pulse. Never expose a pending tip to HID.
+            const bool tip = (sl.cornerPending || clearLanding) && consecutive && st.blobCount == 1u &&
+                (lx <= kHbpCornerSizePx || lx >= logMaxX - kHbpCornerSizePx) &&
+                ly >= logMaxY - kHbpCornerSizePx &&
+                needFrames == 1u && bl.peakVal >= (st.cfg.thresh * 3) / 2 &&
+                bl.areaTaxels >= 3u && bl.areaTaxels <= 8u && bl.aspectQ8 < 420;
+            sl.cornerPending = tip;
+            if (tip) {
+                sl.role = kRoleEdgeGuard;
+                continue;
+            }
             sl.everPalm = true; // lock satellite until lift
             sl.role = kRolePalmSatellite;
             st.stats.palmSatRejects++;

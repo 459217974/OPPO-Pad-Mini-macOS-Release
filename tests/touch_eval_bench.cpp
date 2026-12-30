@@ -1575,6 +1575,66 @@ static void assertDeferredTapHandoff() {
     }
 }
 
+static void assertBottomCornerAfterLift() {
+    enum Kind { Tap, OtherBottom, PalmBack, Wider, Reuse, LongGap };
+    struct Trial { int gap, frames; Kind kind; bool accepted; int step = 8; };
+    const Trial cases[] = {
+        {0, 5, Tap, false}, {1, 5, Tap, false}, {4, 5, Tap, false},
+        {5, 1, Tap, false}, {5, 2, Tap, false}, {5, 3, Tap, true}, {5, 5, Tap, true},
+        {5, 20, Tap, false}, {5, 6, Tap, false, 4}, {10, 3, Tap, false, 4},
+        {10, 6, Tap, true, 4}, {5, 3, Tap, false, 0}, {5, 3, Tap, false, 21},
+        {5, 5, OtherBottom, false}, {5, 2, PalmBack, false},
+        {5, 3, PalmBack, false}, {5, 5, Wider, false}, {5, 2, Reuse, false}, {5, 2, LongGap, false},
+    };
+    for (uint8_t rot = 0; rot < 4; ++rot) {
+        int32_t w = 0, h = 0;
+        logicalBoundsForRotation(rot, w, h);
+        for (int side : {0, 1}) {
+            for (const auto &test : cases) {
+                NewPipeline p;
+                p.init(rot);
+                SimMatrix sm;
+                int32_t xs[5], ys[5], ids[5];
+                uint32_t ms = 1000;
+                const auto put = [&](int x, int y, int width) {
+                    int32_t px = 0, py = 0;
+                    logicalToPhysPx(side ? w - x : x, h - y, rot, px, py);
+                    sm.addBlobPx(px, py, 255.0, width, width);
+                };
+                const auto frame = [&]() {
+                    const auto count = p.step(sm, ms, xs, ys, ids);
+                    ms += test.step;
+                    sm.clear();
+                    return count;
+                };
+                sm.clear();
+                for (int i = 0; i < 6; ++i) {
+                    put(360, 410, 34);
+                    assert(frame() == 0u);
+                }
+                assert(p.hbp.stats.palmRejects == 1u);
+                for (int i = 0; i < test.gap; ++i) assert(frame() == 0u);
+                for (int i = 0; i < test.frames; ++i) {
+                    put(test.kind == OtherBottom ? 320 : 32, 54, 9);
+                    assert(frame() == 0u);
+                }
+                if (test.kind == Reuse) assert(frame() == 0u);
+                if (test.kind == LongGap) ms += 80u;
+                if (test.kind != Tap && test.kind != OtherBottom) {
+                    for (int i = 0; i < 4; ++i) {
+                        if (test.kind == PalmBack) put(360, 410, 34);
+                        put(32, 54, test.kind == Wider ? 22 : 9);
+                        assert(frame() == 0u);
+                    }
+                }
+                assert(frame() == unsigned(test.accepted));
+                assert(frame() == 0u);
+                assert(p.obs.completedClicks == unsigned(test.accepted) && !p.obs.cancelledTouches);
+            }
+        }
+    }
+}
+
 static void assertStrictProductionGates(const BenchMetrics &m) {
     assert(m.close2fRecallPct == 100);
     assert(m.minSeparableMm <= 11.0);
@@ -1632,6 +1692,7 @@ int main(int argc, char **argv) {
     assertEdgeHoldRules();
     assertGhostTouchRules();
     assertDeferredTapHandoff();
+    assertBottomCornerAfterLift();
     printf("PASS: touch_eval_bench (16/16 physics & A/B suites: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
            computeScore(newM), newM.minSeparableMm, newM.multi5fRecallPct,
            newM.palmSpuriousClicks, newM.palmCancelCount, newM.grip4RotPassPct,
