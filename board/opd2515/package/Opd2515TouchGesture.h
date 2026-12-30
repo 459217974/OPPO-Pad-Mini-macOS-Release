@@ -1688,11 +1688,18 @@ inline GestureOutput processGestureFrame(
                 g.stats.notifSwipes++;
                 out.keyAction = kGestKeyNotifCenter;
             }
+            bool pinchCandidate = false;
             // Item 3: Two-finger pinch zoom (Cmd+= / Cmd+-)
             if (!g.gestureFired && g.cfg.enableTwoFingerPinch && pxs && pys) {
                 const int32_t span = iabs32(pxs[1] - pxs[0]) + iabs32(pys[1] - pys[0]);
                 const int32_t spanDelta = span - g.twoStartSpan;
-                if (!g.twoPinchActive && iabs32(spanDelta) >= 95 && iabs32(spanDelta) > tr) {
+                // One stationary finger changes the span twice as far as the centroid
+                // travels. Allow for movement within the input deadband.
+                const int32_t spread = iabs32(spanDelta);
+                const int32_t motion = iabs32(totalDx) + iabs32(totalDy);
+                pinchCandidate = !g.twoFingerActionSent && !g.heldButtons && g.peakFingers == 2u &&
+                    spread > tr && spread >= 2 * (motion - g.cfg.jitterDeadbandPx);
+                if (!g.twoPinchActive && spread >= 95 && spread > tr) {
                     g.twoPinchActive = true;
                     g.twoPinchAnchorSpan = g.twoStartSpan;
                     g.velScrollX = g.velScrollY = 0;
@@ -1768,7 +1775,7 @@ inline GestureOutput processGestureFrame(
                     g.accScrollY += svQ8;
                     g.accScrollX += shQ8;
 
-                    if (g.cfg.enableInertiaScroll) {
+                    if (g.cfg.enableInertiaScroll && !pinchCandidate) {
                         pushScrollVelocitySample(g, svQ8, shQ8);
                         g.lastInertiaMs = nowMs;
                     } else {
@@ -1782,7 +1789,11 @@ inline GestureOutput processGestureFrame(
                     outScrollH = g.accScrollX / unitQ8;
                     g.accScrollY -= outScrollV * unitQ8;
                     g.accScrollX -= outScrollH * unitQ8;
-                    if (outScrollV != 0 || outScrollH != 0) {
+                    if (pinchCandidate && (outScrollV || outScrollH)) {
+                        // An incipient pinch that crosses a wheel step is not a tap.
+                        g.twoTapMovedTooFar = true;
+                        outScrollV = outScrollH = 0;
+                    } else if (outScrollV != 0 || outScrollH != 0) {
                         g.stats.scrollSteps += static_cast<uint32_t>(iabs32(outScrollV) + iabs32(outScrollH));
                     }
                 }

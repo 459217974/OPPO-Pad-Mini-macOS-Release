@@ -2060,7 +2060,72 @@ static void testTrackpadTapLandingPoints() {
     }
 }
 
+static void testTrackpadOffCenterPinch() {
+    // Compare slow off-center pinches with the same motion at different speeds.
+    // Translation that starts first can still transition into a pinch.
+    for (int stagger = 0; stagger < 2; ++stagger) {
+        for (int enabled = 0; enabled < 2; ++enabled) {
+            auto run = [&](int32_t a, int32_t b, bool scrollFirst, int drift = 0, bool shortStroke = false) {
+                TouchGestureEngine g;
+                initGestureEngine(g);
+                g.cfg.enableTwoFingerPinch = enabled != 0;
+                if (shortStroke) g.cfg.scrollStepPx = 10;
+                int32_t xs[] = {700, 700}, ys[] = {950, 1250}, ids[] = {0, 1};
+                uint32_t ms = 1000;
+                auto frame = [&](uint32_t n) {
+                    auto out = processGestureFrame(g, kModeTrackpad, n, xs, ys, ids, ms);
+                    ms += 8;
+                    assert(!out.buttons);
+                };
+                if (stagger) {
+                    ys[0] -= 24;
+                    frame(1);
+                    ys[0] += 24;
+                    frame(1);
+                }
+                frame(2);
+                if (drift) {
+                    ys[0] += drift;
+                    frame(2);
+                }
+                if (scrollFirst) {
+                    for (int i = 0; i < 10; ++i) {
+                        ys[0] += 8;
+                        ys[1] += 8;
+                        frame(2);
+                    }
+                }
+                for (int i = 0; i < (shortStroke ? 5 : 15); ++i) {
+                    ys[0] += a;
+                    ys[1] += b;
+                    frame(2);
+                }
+                frame(0);
+                return g.stats;
+            };
+            for (int sign = -1; sign <= 1; sign += 2) {
+                for (int shift = 0; shift <= 1; ++shift) {
+                    auto pinch = run(-sign * shift, sign * (8 - shift), false);
+                    assert(pinch.pinchSteps == (enabled ? 1u : 0u));
+                    assert(enabled ? pinch.scrollSteps == 0 : pinch.scrollSteps > 0);
+                }
+            }
+            auto slight = run(0, 8, false, 6);
+            assert(slight.pinchSteps == (enabled ? 1u : 0u));
+            assert(enabled ? !slight.scrollSteps : slight.scrollSteps > 0);
+            auto partial = run(0, 8, false, 0, true);
+            assert(!partial.pinchSteps && !partial.rclicks);
+            assert(enabled ? !partial.scrollSteps : partial.scrollSteps > 0);
+            auto scroll = run(10, 8, false);
+            assert(scroll.scrollSteps > 0 && !scroll.pinchSteps);
+            auto mixed = run(-4, 4, true);
+            assert(mixed.scrollSteps > 0 && mixed.pinchSteps == (enabled ? 1u : 0u));
+        }
+    }
+}
+
 int main() {
+    testTrackpadOffCenterPinch();
     testTrackpadTapLandingPoints();
     testTrackpadTwoFingerTapTravel();
     testTrackpadContactReplacement();
