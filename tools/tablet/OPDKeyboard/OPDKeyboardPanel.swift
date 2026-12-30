@@ -2381,23 +2381,27 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     // MARK: - OPDTopBarDelegate
 
+    private func currentFieldCheck() -> () -> Bool {
+        let revision = focusMonitor?.fieldActionRevision
+        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return { [weak self] in
+            guard let self else { return false }
+            return self.focusMonitor?.fieldActionRevision == revision &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == app
+        }
+    }
+
     func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect) {
         switch action {
         case .combo(let mods, let usage):
-            keyView.sendComboTap(mods: mods, usage: usage)
+            keyView.sendComboTap(mods: mods, usage: usage, isCurrent: currentFieldCheck())
             if mods == OPDHidMod.cmd && usage == OPDHidKey.z {
                 topBarView.highlightUndo = false
             }
         case .literal(let str):
-            keyboardViewDidTypeUnicodeText(str)
+            keyView.sendLiteral(str, isCurrent: currentFieldCheck())
         case .pasteAndGo, .clearField:
-            let revision = focusMonitor?.fieldActionRevision
-            let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            keyView.sendFieldAction(action == .clearField ? .clear : .pasteAndGo) { [weak self] in
-                guard let self else { return false }
-                return self.focusMonitor?.fieldActionRevision == revision &&
-                    NSWorkspace.shared.frontmostApplication?.processIdentifier == app
-            }
+            keyView.sendFieldAction(action == .clearField ? .clear : .pasteAndGo, isCurrent: currentFieldCheck())
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
         case .spacer:

@@ -823,6 +823,77 @@ func runFieldActionSuite() {
 }
 
 @MainActor
+func runToolbarOrderSuite() {
+    let bridge = MockKeyboardHID()
+    let mock = MockKeyboardDelegate()
+    let view = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    view.bridge = bridge
+    view.delegate = mock
+    view.keySoundEnabled = false
+    view.slideToChangeKeyEnabled = true
+    view.rebuildLayout()
+    guard let cell = view.cells.first(where: { $0.spec.id == "n" }) else { fatalError("no N key") }
+    let point = NSPoint(x: cell.frame.midX, y: cell.frame.midY)
+    let n = "0:\(OPDHidKey.n)", cmd = OPDHidMod.cmd
+    func overlap(_ action: () -> Void) {
+        view.injectSyntheticTouchDown(id: 1, point: point)
+        check(bridge.presses.isEmpty, "letter must wait for lift")
+        action()
+        view.injectSyntheticTouchUp(id: 1)
+    }
+    func expect(_ label: String, _ expected: [String]) {
+        drainRunLoop(timeout: 0.25) { bridge.presses.count >= expected.count && bridge.isIdle }
+        let got = bridge.takePresses()
+        check(bridge.isIdle && got == expected, "\(label) typed \(got), expected \(expected)")
+    }
+
+    overlap { view.sendFieldAction(.clear) { true } }
+    expect("letter before clear", [n, "\(cmd):\(OPDHidKey.a)", "0:\(OPDHidKey.backspace)"])
+    overlap { view.sendFieldAction(.pasteAndGo) { true } }
+    expect("letter before paste and go", [n, "\(cmd):\(OPDHidKey.v)", "0:\(OPDHidKey.enter)"])
+    overlap { view.sendComboTap(mods: cmd, usage: OPDHidKey.z) { true } }
+    expect("letter before undo", [n, "\(cmd):\(OPDHidKey.z)"])
+
+    overlap {
+        view.sendLiteral(".com") { true }
+        check(mock.typedUnicode.isEmpty, "suffix overtook a letter")
+    }
+    drainRunLoop { mock.typedUnicode == [".com"] }
+    check(mock.typedUnicode == [".com"], "suffix missing or duplicated")
+    expect("letter before suffix", [n])
+
+    var focused = true
+    overlap { view.sendComboTap(mods: cmd, usage: OPDHidKey.v) { focused } }
+    focused = false
+    view.sendActionTap(mods: 0, usage: OPDHidKey.n)
+    expect("focus changed before paste", [n, n])
+
+    focused = true
+    overlap { view.sendLiteral("@") { focused } }
+    focused = false
+    view.sendActionTap(mods: 0, usage: OPDHidKey.n)
+    expect("focus changed before suffix", [n, n])
+    overlap { view.sendLiteral("/") { true } }
+    view.resetAllInputState(sendClear: true)
+    drainRunLoop(timeout: 0.04) { false }
+    check(bridge.isIdle && mock.typedUnicode == [".com"], "suffix sent after focus change or reset")
+    _ = bridge.takePresses()
+    view.spaceCursorEnabled = true
+    guard let space = view.cells.first(where: { $0.spec.id == "space" }) else { fatalError("no space bar") }
+    let middle = NSPoint(x: space.frame.midX, y: space.frame.midY)
+    view.injectSyntheticTouchDown(id: 2, point: middle)
+    drainRunLoop(timeout: 1) { view.cursorTrackpadActive }
+    view.injectSyntheticTouchMove(id: 2, point: NSPoint(x: middle.x + 24, y: middle.y))
+    check(view.lastCursorStepsEmitted > 0, "cursor must have moved")
+    drainRunLoop(timeout: 0.08) { false }
+    _ = bridge.takePresses()
+    view.sendComboTap(mods: cmd, usage: OPDHidKey.z) { true }
+    view.injectSyntheticTouchUp(id: 2)
+    expect("cursor drag must not type a space", ["\(cmd):\(OPDHidKey.z)"])
+    print("PASS: toolbar order")
+}
+
+@MainActor
 func runManyFingersSuite() {
     let bridge = MockKeyboardHID()
     let mock = MockKeyboardDelegate()
@@ -1433,6 +1504,7 @@ struct KbdUIRenderTestMain {
             runHeldKeySuite()
             runManyFingersSuite()
             runFieldActionSuite()
+            runToolbarOrderSuite()
             runTouchEventSuite()
             runBlankSpaceBarSuite()
         }

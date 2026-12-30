@@ -429,11 +429,12 @@ final class OPDMultiTouchKeyView: NSView {
     private enum KeyOutput {
         case press(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool)
         case release(touch: Int)
-        case pulse(mods: UInt8, usage: UInt8, isCursorStep: Bool, holdSec: Double)
+        case pulse(mods: UInt8, usage: UInt8, isCursorStep: Bool, holdSec: Double, isCurrent: (() -> Bool)?)
+        case literal(String, isCurrent: () -> Bool)
         case fieldStep(FieldAction, due: CFTimeInterval?, isCurrent: () -> Bool)
 
         var isCursorStep: Bool {
-            if case .pulse(_, _, let step, _) = self { return step }
+            if case .pulse(_, _, let step, _, _) = self { return step }
             return false
         }
     }
@@ -516,10 +517,28 @@ final class OPDMultiTouchKeyView: NSView {
     func resumeAudio() { soundEngine.resume() }
     func suspendAudio() { soundEngine.suspend() }
 
-    func sendComboTap(mods: UInt8, usage: UInt8, holdSec: Double? = nil) {
+    /// A toolbar tap can land while a letter still waits for a slide or long press.
+    private func commitWaitingTouches(at now: CFTimeInterval = CACurrentMediaTime()) {
+        if cursorTrackpadActive {
+            guard cursorStepsEmitted == 0 else { return }
+            leaveCursorTrackpadMode()
+        }
+        dispatchEngineActions(stateMachine.commitWaitingTouches(timestamp: now, keys: engineKeyRects), now: now)
+    }
+
+    func sendLiteral(_ text: String, isCurrent: @escaping () -> Bool) {
+        guard acceptsKeys, !text.isEmpty else { return }
+        commitWaitingTouches()
+        keyOutputs.append(.literal(text, isCurrent: isCurrent))
+        runKeyOutputs()
+    }
+
+    func sendComboTap(mods: UInt8, usage: UInt8, holdSec: Double? = nil, isCurrent: (() -> Bool)? = nil) {
+        guard acceptsKeys else { return }
+        commitWaitingTouches()
         markHeldModifiersUsed(matching: mods)
         consumeOneShotModifiersAfterKey(matching: mods)
-        enqueueQuickTap(mods: mods, usage: usage, holdSec: holdSec)
+        enqueueQuickTap(mods: mods, usage: usage, holdSec: holdSec, isCurrent: isCurrent)
     }
 
     /// These modifiers implement a panel action and are independent of the user's shortcut.
@@ -533,6 +552,7 @@ final class OPDMultiTouchKeyView: NSView {
     // and a letter typed during the gap stays after Backspace or Return.
     func sendFieldAction(_ action: FieldAction, isCurrent: @escaping () -> Bool) {
         guard acceptsKeys else { return }
+        commitWaitingTouches()
         // Reserve Command before a letter can queue behind the two taps.
         markHeldModifiersUsed(matching: OPDHidMod.cmd)
         consumeOneShotModifiersAfterKey(matching: OPDHidMod.cmd)
@@ -918,7 +938,7 @@ final class OPDMultiTouchKeyView: NSView {
 
         // Before the switch below can change the layer that the waiting keys belong to.
         if engineRect?.isModifier != true {
-            dispatchEngineActions(stateMachine.commitWaitingTouches(timestamp: now, keys: engineKeyRects), now: now)
+            commitWaitingTouches(at: now)
         }
 
         switch cell.spec.role {
@@ -1563,13 +1583,14 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     /// Taps a key that no finger holds.
-    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, holdSec: Double? = nil) {
+    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false,
+                                 holdSec: Double? = nil, isCurrent: (() -> Bool)? = nil) {
         if isCursorStep, keyOutputs.filter(\.isCursorStep).count >= 3,
            let oldest = keyOutputs.firstIndex(where: \.isCursorStep) {
             keyOutputs.remove(at: oldest)
         }
         keyOutputs.append(.pulse(mods: mods, usage: usage, isCursorStep: isCursorStep,
-                                 holdSec: holdSec ?? (isCursorStep ? 0.005 : 0.006)))
+                                 holdSec: holdSec ?? (isCursorStep ? 0.005 : 0.006), isCurrent: isCurrent))
         runKeyOutputs()
     }
 
@@ -1593,10 +1614,16 @@ final class OPDMultiTouchKeyView: NSView {
                 hidComposer.release(id: touch)
                 send(hidComposer.effectiveReport())
 
-            case .pulse(let mods, let usage, _, let holdSec):
+            case .pulse(let mods, let usage, _, let holdSec, let isCurrent):
                 keyOutputs.removeFirst()
+                if let isCurrent, !acceptsKeys || !isCurrent() { continue }
                 runPulse(mods: mods, usage: usage, hold: holdSec)
                 return
+
+            case .literal(let text, let isCurrent):
+                keyOutputs.removeFirst()
+                guard acceptsKeys, isCurrent() else { continue }
+                delegate?.keyboardViewDidTypeUnicodeText(text)
 
             case .fieldStep(let action, let due, let isCurrent):
                 // Measure the interval from the first press. A late release still gets the normal gap.
