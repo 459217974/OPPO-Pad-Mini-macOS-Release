@@ -311,6 +311,15 @@ public enum SystemProbe {
 
     // MARK: - Battery via IOPowerSources (zero TCC)
 
+    static func dischargePower(from desc: [String: Any]) -> Int? {
+        guard desc[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue,
+              desc[kIOPSIsChargingKey] as? Bool == false,
+              let mv = desc[kIOPSVoltageKey] as? Int, mv > 0,
+              let ma = desc[kIOPSCurrentKey] as? Int, ma < 0 else { return nil }
+        let (product, overflow) = mv.multipliedReportingOverflow(by: ma)
+        return !overflow && product <= -1000 ? product / 1000 : nil
+    }
+
     public static func readIOPowerBattery() -> (pct: Int?, isCharging: Bool?, powerMw: Int?) {
         guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
@@ -323,10 +332,7 @@ public enum SystemProbe {
             if let type = desc[kIOPSTypeKey] as? String, type == kIOPSInternalBatteryType {
                 let cap = desc[kIOPSCurrentCapacityKey] as? Int
                 let charging = desc[kIOPSIsChargingKey] as? Bool
-                var powerMw: Int? = nil
-                if let voltageMv = desc["Voltage"] as? Int, let currentMa = desc["Current"] as? Int {
-                    powerMw = (voltageMv * currentMa) / 1000
-                }
+                let powerMw = dischargePower(from: desc)
                 return (cap, charging, powerMw)
             }
         }

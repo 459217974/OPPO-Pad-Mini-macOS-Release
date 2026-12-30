@@ -464,7 +464,8 @@ public enum SystemModule {
         if let pct = latest?.battery_pct ?? bat.pct {
             metrics["battery_pct"] = .number(Double(pct))
         }
-        if let mw = latest?.power_mw ?? bat.powerMw {
+        let power = latest == nil ? bat.powerMw : latest?.power_mw
+        if let mw = power {
             metrics["power_mw"] = .number(Double(mw))
         }
         if let die = latest?.die_temp_c {
@@ -483,8 +484,9 @@ public enum SystemModule {
             note += ", Bat=\(pct)%"
         }
         if systemInfo.is_opd2515 {
-            note += String(format: ", OPD2515 Die=%.1fC, Pwr=%dmW, SMMU_err=%d",
-                           latest?.die_temp_c ?? 0.0, latest?.power_mw ?? 0, latest?.smmu_err_count ?? -1)
+            if let die = latest?.die_temp_c { note += String(format: ", Die=%.1fC", die) }
+            if let mw = power { note += ", Pwr=\(mw)mW" }
+            if let errors = latest?.smmu_err_count { note += ", SMMU_err=\(errors)" }
         }
 
         return BenchmarkItemResult(

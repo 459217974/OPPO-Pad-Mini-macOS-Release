@@ -131,6 +131,48 @@ struct OPDMarkUnitTestsMain {
         expect((sumOpdGood.efficiency.score_per_watt ?? 0) > 100.0, "Score/W should be computed")
         expect((sumOpdGood.efficiency.estimated_light_office_hours ?? 0) > 5.0, "Light office battery hours should be estimated")
 
+        let battery = ["valid": 1, "dischg": 1, "usbOnline": 0, "vbatMv": 4000, "ibatMa": -1500, "powerMw": 6000]
+        func measured(_ values: [String: Int], sensors: Int = 1) -> TelemetrySample {
+            var sample = goodTel[0]
+            sample.die_temp_c = nil
+            TelemetryMonitor.applyHardwareSnapshot([
+                "battery": values,
+                "thermal": ["validCount": sensors, "maxC": sensors > 0 ? 42.5 : 0.0] as [String: Any]
+            ], to: &sample)
+            return sample
+        }
+        let unplugged = measured(battery)
+        expect(unplugged.power_mw == 6000 && unplugged.die_temp_c == 42.5, "Read battery-only power and temperature")
+        let plugged = measured(battery.merging(["usbOnline": 1]) { _, new in new })
+        expect(plugged.power_mw == nil, "Do not treat USB-assisted discharge as device consumption")
+        expect(measured(["valid": 1, "powerMw": 6000]).power_mw == nil, "An unknown supply cannot establish battery drain")
+        expect(measured(["valid": 0]).power_mw == -6000, "An invalid helper reading keeps the system fallback")
+        expect(measured(["valid": 0, "usbOnline": 1]).power_mw == nil,
+               "USB present must override a stale system discharge reading")
+        for flag in ["chgSusp", "chgLimitPaused"] {
+            expect(measured(battery.merging([flag: 1]) { _, new in new }).power_mw == nil,
+                   "A paused power input cannot establish battery-only operation")
+        }
+        expect(measured(battery.merging(["chgLimitOn": 1]) { _, new in new }).power_mw == 6000,
+               "A configured charge limit does not imply external power")
+        expect(measured(battery, sensors: 0).die_temp_c == nil, "A missing thermal sensor must not contribute a zero")
+        for (key, value) in [("dischg", 0), ("ibatMa", 0), ("vbatMv", 0), ("powerMw", 0)] {
+            let invalid = measured(battery.merging([key: value]) { _, new in new })
+            expect(invalid.power_mw == nil, "Inconsistent battery signals: \(key)")
+        }
+        let mixed = ScoringEngine.computeEfficiency(overallScore: 1200, telemetry: [unplugged, plugged], systemInfo: sysOpd)
+        expect(mixed.score_per_watt == nil && mixed.estimated_light_office_hours == nil,
+               "Partial battery samples cannot represent a full run")
+        func systemPower(_ source: String, _ charging: Bool, _ ma: Int) -> Int? {
+            SystemProbe.dischargePower(from: ["Power Source State": source, "Is Charging": charging,
+                                              "Voltage": 4000, "Current": ma])
+        }
+        expect(systemPower("Battery Power", false, -1750) == -7000, "System fallback keeps signed discharge")
+        expect(systemPower("AC Power", false, -1750) == nil, "System fallback must exclude external power")
+        expect(systemPower("Battery Power", true, 1750) == nil, "Charging is not discharge")
+        expect(systemPower("Battery Power", false, 1750) == nil, "A positive signed current is not discharge")
+        expect(systemPower("", false, -1750) == nil, "Skip unknown supply state")
+
         let badTel = [goodTel[0], TelemetrySample(t_s: 1, phase: "gpu", thermal_state: "fair", rss_mb: 150, battery_pct: 80, power_mw: -8000, die_temp_c: 60.0, battery_temp_c: 34.0, cpu_perf_mhz: 2800, cpu_prime_mhz: 3802, gpu_mhz: 1100, gpu_busy_pct: 95, smmu_err_count: 2)]
         let sumOpdBad = ScoringEngine.summarize(results: baseItems, telemetry: badTel, systemInfo: sysOpd)
         expect(sumOpdBad.certification.zero_smmu_errors == false, "SMMU delta > 0 must fail SMMU cert")

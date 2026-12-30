@@ -208,8 +208,10 @@ public enum ScoringEngine {
             guard let mw = s.power_mw, mw != 0 else { return nil }
             return abs(Double(mw)) / 1000.0
         }
-        let avgPowerW = powerW.isEmpty ? nil : (powerW.reduce(0, +) / Double(powerW.count) * 100.0).rounded() / 100.0
-        let peakPowerW = powerW.max().map { ($0 * 100.0).rounded() / 100.0 }
+        // A partial interval cannot represent the energy used for the full score.
+        let fullRun = !powerW.isEmpty && powerW.count == telemetry.count
+        let avgPowerW = fullRun ? (powerW.reduce(0, +) / Double(powerW.count) * 100.0).rounded() / 100.0 : nil
+        let peakPowerW = fullRun ? powerW.max().map { ($0 * 100.0).rounded() / 100.0 } : nil
 
         let scorePerWatt: Double? = avgPowerW.flatMap { p in
             p > 0.2 ? ((overallScore / p) * 10.0).rounded() / 10.0 : nil

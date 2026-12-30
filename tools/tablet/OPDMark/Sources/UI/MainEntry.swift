@@ -214,8 +214,10 @@ final class OPDMarkAppDelegate: NSObject, NSApplicationDelegate {
         if let hrs = e.estimated_light_office_hours {
             print(String(format: "  Est. Light Office   : %.1f hours (%.1f Wh battery)", hrs, e.battery_capacity_wh ?? 25.0))
         }
-        if let die = e.peak_die_temp_c {
-            print(String(format: "  Peak Die / Bat Temp : %.1f C / %.1f C", die, e.peak_battery_temp_c ?? 0.0))
+        if e.peak_die_temp_c != nil || e.peak_battery_temp_c != nil {
+            let die = e.peak_die_temp_c.map { String(format: "%.1f C", $0) } ?? "N/A"
+            let battery = e.peak_battery_temp_c.map { String(format: "%.1f C", $0) } ?? "N/A"
+            print("  Peak Die / Bat Temp : \(die) / \(battery)")
         }
         if let stress = report.stress {
             print(String(format: "STRESS STABILITY      : Overall=%.1f%% (CPU=%.1f%%, GPU=%.1f%%, Dual=%.1f%%)",

@@ -58,6 +58,43 @@ public final class TelemetryMonitor {
         return last
     }
 
+    // Battery current measures only part of the load while USB supplies power.
+    private static func dischargePower(from battery: [String: Any]) -> Int? {
+        guard battery["usbOnline"] as? Int == 0, battery["dischg"] as? Int == 1,
+              let current = battery["ibatMa"] as? Int, current < 0,
+              let voltage = battery["vbatMv"] as? Int, voltage > 0,
+              let power = battery["powerMw"] as? Int, (1..<200_000).contains(power) else { return nil }
+        return power
+    }
+
+    static func applyHardwareSnapshot(_ obj: [String: Any], to sample: inout TelemetrySample) {
+        if let cpu = obj["cpu"] as? [String: Any] {
+            sample.cpu_perf_mhz = cpu["perfMhz"] as? Int
+            sample.cpu_prime_mhz = cpu["primeMhz"] as? Int
+        }
+        if let therm = obj["thermal"] as? [String: Any], (therm["validCount"] as? Int ?? 0) > 0 {
+            sample.die_temp_c = (therm["maxC"] as? NSNumber)?.doubleValue
+        }
+        if let gpu = obj["gpu"] as? [String: Any] {
+            sample.gpu_mhz = gpu["mhz"] as? Int
+            sample.gpu_busy_pct = gpu["busyPct"] as? Int
+        }
+        if let bat = obj["battery"] as? [String: Any] {
+            if bat["usbOnline"] as? Int == 1 || bat["chgSusp"] as? Int == 1 || bat["chgLimitPaused"] as? Int == 1 {
+                sample.power_mw = nil
+            } else if bat["valid"] as? Int == 1 {
+                sample.power_mw = dischargePower(from: bat)
+            }
+            if bat["valid"] as? Int == 1 {
+                sample.battery_pct = bat["socPct"] as? Int ?? sample.battery_pct
+                sample.battery_temp_c = (bat["tempC"] as? NSNumber)?.doubleValue
+            }
+        }
+        if let health = obj["health"] as? [String: Any] {
+            sample.smmu_err_count = health["smmuErrCount"] as? Int
+        }
+    }
+
     private func collectOneSample() {
         lock.lock()
         let elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - startTime)
@@ -88,27 +125,7 @@ public final class TelemetryMonitor {
             let res = SystemProbe.runCommand(bin, args: ["--json"], timeoutSeconds: 0.85)
             if !res.timedOut, res.exitCode == 0, let data = res.stdout.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let cpu = obj["cpu"] as? [String: Any] {
-                    sample.cpu_perf_mhz = cpu["perfMhz"] as? Int
-                    sample.cpu_prime_mhz = cpu["primeMhz"] as? Int
-                }
-                if let therm = obj["thermal"] as? [String: Any] {
-                    sample.die_temp_c = (therm["maxC"] as? NSNumber)?.doubleValue
-                }
-                if let gpu = obj["gpu"] as? [String: Any] {
-                    sample.gpu_mhz = gpu["mhz"] as? Int
-                    sample.gpu_busy_pct = gpu["busyPct"] as? Int
-                }
-                if let bat = obj["battery"] as? [String: Any] {
-                    if let valid = bat["valid"] as? Int, valid != 0 {
-                        sample.battery_pct = bat["socPct"] as? Int
-                        sample.power_mw = bat["powerMw"] as? Int
-                        sample.battery_temp_c = (bat["tempC"] as? NSNumber)?.doubleValue
-                    }
-                }
-                if let health = obj["health"] as? [String: Any] {
-                    sample.smmu_err_count = health["smmuErrCount"] as? Int
-                }
+                Self.applyHardwareSnapshot(obj, to: &sample)
             }
         }
 
