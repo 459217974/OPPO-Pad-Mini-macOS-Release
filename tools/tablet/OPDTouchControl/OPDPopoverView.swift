@@ -159,6 +159,7 @@ final class OPDTelemetryStore: ObservableObject {
     // The sound of a charger being plugged in (opd-unlockd keeps the switch)
     @Published var chargeChime: Bool = true
     @Published var chargeChimeError: String = ""
+    private var chimeRequests = OPDChargeChimeRequests()
     // USB-C OTG / Host status & user preferences (kernel cold-boot default OFF; login auto-restore opt-in)
     @Published var usbStatus = OPDUsbOtgStatus()
     @Published var torchAvailable: Bool = false
@@ -305,13 +306,16 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     private func refreshSavedSwitches() {
+        let revision = chimeRequests.revision
         kernelSwitchQueue.async { [weak self] in
             let status = OPDUnlockDaemonClient.send(["cmd": "status"])
             let saved = opdSavedSwitches(status)
             let chime = opdChargeChimeOn(status)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.chargeChime != chime { self.chargeChime = chime }
+                if let value = self.chimeRequests.readback(chime, for: revision), self.chargeChime != value {
+                    self.chargeChime = value
+                }
                 if self.savedSwitches != saved { self.savedSwitches = saved }
             }
         }
@@ -479,13 +483,18 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func setChargeChime(_ on: Bool) {
+        // Save taps in order. Only the latest tap may change the displayed value or error.
+        let revision = chimeRequests.beginWrite()
         chargeChime = on
         chargeChimeError = ""
-        Task.detached(priority: .userInitiated) {
+        kernelSwitchQueue.async { [weak self] in
             let resp = OPDUnlockDaemonClient.send(["cmd": "set_power_prefs", "chargeChime": on])
-            await MainActor.run {
-                if (resp?["ok"] as? Bool) != true {
-                    switch resp?["error"] as? String {
+            let saved = (resp?["ok"] as? Bool) == true
+            let error = resp?["error"] as? String
+            Task { @MainActor [weak self] in
+                guard let self, self.chimeRequests.accepts(revision) else { return }
+                if !saved {
+                    switch error {
                     case nil: self.chargeChimeError = OPDL10n.s(en: "Couldn’t save the setting. Install OPDUnlock to run the opd-unlockd service.", zh: "设置失败：opd-unlockd 未响应，请先安装 OPDUnlock 组件。")
                     case "unknown_cmd", "bad_request": self.chargeChimeError = OPDL10n.s(en: "Couldn’t save the setting. Update OPDUnlock to use a newer opd-unlockd service.", zh: "设置失败：opd-unlockd 版本过旧，请更新 OPDUnlock 组件。")
                     case let err?: self.chargeChimeError = OPDL10n.s(en: "Couldn’t save the setting. \(opdUnlockErrorText(error: err, detail: nil)).", zh: "设置失败：\(opdUnlockErrorText(error: err, detail: nil))。")

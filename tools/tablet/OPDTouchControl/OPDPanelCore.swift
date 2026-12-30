@@ -89,6 +89,19 @@ func opdShownSwitch(kernelOn: Bool, savedOn: Bool?) -> (on: Bool, note: String?)
 
 // MARK: - Charger sound
 
+/// A status read reflects the charging-sound choice only if no newer tap has queued a save.
+struct OPDChargeChimeRequests {
+    private(set) var revision: UInt64 = 0
+
+    mutating func beginWrite() -> UInt64 {
+        revision &+= 1
+        return revision
+    }
+
+    func accepts(_ id: UInt64) -> Bool { id == revision }
+    func readback(_ value: Bool, for id: UInt64) -> Bool? { accepts(id) ? value : nil }
+}
+
 /// The power source macOS reports: 1 the charger, 0 the battery, -1 unknown.
 /// The sound comes when it changes from the battery to the charger, from the instance whose session is on the screen
 /// (macOS drops the sounds of the other one; locking this tablet switches to the login window).

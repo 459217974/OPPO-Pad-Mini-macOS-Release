@@ -3,9 +3,9 @@
 
 import Foundation
 
-private var failures = 0
+@MainActor private var failures = 0
 
-private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
+@MainActor private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
     if !cond {
         fputs("FAIL [line \(line)]: \(msg)\n", stderr)
         failures += 1
@@ -13,6 +13,7 @@ private func check(_ cond: Bool, _ msg: String, line: UInt = #line) {
 }
 
 @main
+@MainActor
 struct PanelCoreSwiftTest {
     static func main() {
         testKernelSwitchPlan()
@@ -107,6 +108,16 @@ struct PanelCoreSwiftTest {
         let status = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
         check(!opdChargeChimeOn(status), "switched off in opd-unlockd")
         check(opdChargeChimeOn(["ok": true]) && opdChargeChimeOn(nil), "older service, no service: on")
+
+        var requests = OPDChargeChimeRequests()
+        let initial = requests.revision
+        let first = requests.beginWrite()
+        let last = requests.beginWrite()
+        check(!requests.accepts(first) && requests.accepts(last), "only the last save may report an error")
+        check(requests.readback(opdChargeChimeOn(nil), for: initial) == nil, "a stale failed read cannot turn the switch on")
+        check(requests.readback(false, for: first) == nil, "a stale read cannot turn it off")
+        check(requests.readback(opdChargeChimeOn(status), for: last) == false, "a current reply can turn it off")
+        check(requests.readback(opdChargeChimeOn(nil), for: last) == true, "a current missing reply defaults to on")
     }
 
     static func testUnlock() {
