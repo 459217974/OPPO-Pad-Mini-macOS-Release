@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <time.h>
 #include <string>
 #include <vector>
 #include "Opd2515TouchGesture.h"
@@ -297,6 +298,10 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint32_t _modeSeq;
     opd_panel::GestureActionGate _gestureGate;
     opd_panel::RotationQueue _rotationQueue;
+    opd_panel::RotationInput _rotationInput;
+    NSTimer *_rotationRetry;
+    uint64_t _rotationEpoch;
+    BOOL _displaysAsleep;
     int32_t  _imuOrient;
     uint32_t _imuOrientSeq;
     int32_t  _displayRotDeg;
@@ -335,6 +340,7 @@ static void onHidDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDevic
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     if (self->_ctrlDev == dev) {
+        [self forgetTouches];
         self->_ctrlDev = NULL;
         self->_hidConnected = NO;
         [self notifyStateChanged];
@@ -402,6 +408,10 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                                                            selector:@selector(onSessionDidBecomeActive:)
                                                                name:NSWorkspaceSessionDidBecomeActiveNotification
                                                              object:nil];
+    NSNotificationCenter *workspace = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [workspace addObserver:self selector:@selector(onDisplayInactive:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(onDisplayInactive:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [workspace addObserver:self selector:@selector(onDisplayWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
     [self pullFromKernelNotify:NO];
     [self pushConfigToKernelWithMode:0];
     [self writeSharedModeState];
@@ -424,6 +434,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)stop {
+    [self interruptRotation];
+    _rotationQueue = {};
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -513,13 +525,55 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser animated:(BOOL)animated {
     if (!isSessionOnConsole()) return;
-    int32_t norm = (int32_t)opd2515_kbd::normalizeRotationDeg((int)deg);
-    if (_rotationInFlight) {
-        _rotationQueue.put(norm, fromUser);
+    const int32_t norm = (int32_t)opd2515_kbd::normalizeRotationDeg((int)deg);
+    _rotationQueue.put(norm, fromUser, animated);
+    [self advanceRotationQueue];
+}
+
+- (void)cancelAutomaticRotation {
+    _rotationQueue.cancelAutomatic();
+    [_rotationRetry invalidate];
+    _rotationRetry = nil;
+}
+
+- (uint32_t)rotationInputWaitMs {
+    const bool down = _touchEdges.isTouched() || [NSEvent pressedMouseButtons] != 0u;
+    return _rotationInput.waitMs(down, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL);
+}
+
+- (void)advanceRotationQueue {
+    if (_displaysAsleep || _rotationInFlight || _rotationQueue.pendingDeg < 0) return;
+    if (!isSessionOnConsole()) {
+        _rotationQueue = {};
         return;
+    }
+    const BOOL fromUser = _rotationQueue.pendingFromUser;
+    const BOOL animated = _rotationQueue.animated;
+    const int32_t norm = _rotationQueue.pendingDeg;
+    if (fromUser) {
+        _rotationQueue = {};
+    } else {
+        if (_rotationQueue.target(_displayRotDeg, _cfg.autoRotateEnable, _cfg.rotationLocked, _autoRotateLandscapeOnly) < 0) {
+            [self cancelAutomaticRotation];
+            return;
+        }
+        const uint32_t delay = [self rotationInputWaitMs];
+        if (delay != 0u) {
+            if (_rotationRetry) return;
+            __weak __typeof__(self) weakSelf = self;
+            _rotationRetry = [NSTimer timerWithTimeInterval:delay / 1000.0 repeats:NO block:^(NSTimer *timer) {
+                OPDTouchBridge *s = weakSelf;
+                if (!s || timer != s->_rotationRetry) return;
+                s->_rotationRetry = nil;
+                [s advanceRotationQueue];
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:_rotationRetry forMode:NSRunLoopCommonModes];
+            return;
+        }
     }
     int32_t cur = readCurrentDisplayRotationDeg();
     if (norm == cur && norm == _displayRotDeg) {
+        _rotationQueue = {};
         _cfg.displayRotation = (uint8_t)((norm / 90) & 3);
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
@@ -538,15 +592,30 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     __weak __typeof__(self) weakSelf = self;
+    const uint64_t epoch = _rotationEpoch;
     void (^commit)(void) = ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
+        if (!s || epoch != s->_rotationEpoch) return;
         if (!isSessionOnConsole()) {
             s->_rotationInFlight = NO;
             s->_rotationQueue = {};
             return;
         }
         CGDirectDisplayID d = resolveBuiltinDisplayID();
+        // A drag can start while the transition overlay is fading in.
+        if (!fromUser) {
+            if (s->_rotationQueue.pendingFromUser || s->_rotationQueue.pendingDeg != norm ||
+                [s rotationInputWaitMs] != 0u) {
+                s->_rotationInFlight = NO;
+                [s advanceRotationQueue];
+                return;
+            }
+            if (s->_rotationQueue.take(s->_displayRotDeg, s->_cfg.autoRotateEnable, s->_cfg.rotationLocked,
+                                       s->_autoRotateLandscapeOnly) < 0) {
+                s->_rotationInFlight = NO;
+                return;
+            }
+        }
         CGError err = callSLSSetDisplayRotation(d, (uint32_t)norm);
         if (err == kCGErrorSuccess) {
             if (savedScale > 0.5 &&
@@ -569,12 +638,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             }
         }
         s->_rotationInFlight = NO;
-        const bool nextFromUser = s->_rotationQueue.pendingFromUser;
-        const int32_t nextDeg = s->_rotationQueue.take(s->_displayRotDeg, s->_cfg.autoRotateEnable, s->_cfg.rotationLocked,
-                                                      s->_autoRotateLandscapeOnly);
-        if (nextDeg >= 0) {
+        if (s->_rotationQueue.pendingDeg >= 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf setDisplayRotationDeg:nextDeg fromUser:nextFromUser];
+                [weakSelf advanceRotationQueue];
             });
         }
     };
@@ -588,10 +654,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 // After a change of the rotation settings: the display goes where automatic rotation wants it without waiting for a turn.
 - (void)applyAutoRotation {
+    [self cancelAutomaticRotation];
     if (!_cfg.autoRotateEnable || _cfg.rotationLocked) return;
     const int32_t shownDeg = _rotationInFlight ? _rotationTargetDeg : _displayRotDeg;
     const int32_t targetDeg = opd_panel::autoRotationTargetDeg(_imuOrient, shownDeg, _autoRotateLandscapeOnly);
-    if (targetDeg != shownDeg) [self setDisplayRotationDeg:targetDeg fromUser:NO];
+    if (targetDeg != _displayRotDeg) [self setDisplayRotationDeg:targetDeg fromUser:NO];
 }
 
 - (void)setAutoRotateEnableValue:(BOOL)v {
@@ -671,9 +738,34 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 }
 
+- (void)interruptRotation {
+    ++_rotationEpoch;
+    _rotationInFlight = NO;
+    [_rotationRetry invalidate];
+    _rotationRetry = nil;
+    [self forgetTouches];
+}
+
+- (void)onDisplayInactive:(NSNotification *)note {
+    [self interruptRotation];
+    const BOOL sleep = [note.name isEqualToString:NSWorkspaceScreensDidSleepNotification];
+    if (sleep) _displaysAsleep = YES;
+    if (!sleep || _rotationQueue.pendingFromUser) _rotationQueue = {};
+}
+
+- (void)onDisplayWake:(NSNotification *)note {
+    (void)note;
+    _displaysAsleep = NO;
+    if (!isSessionOnConsole()) return;
+    // A turn already seen before sleep keeps its sequence. A newer turn
+    // supersedes it, including a return to the direction already displayed.
+    [self checkKernelOrientAnimated:NO align:NO];
+    [self advanceRotationQueue];
+}
+
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
     (void)note;
-    _rotationInFlight = NO;
+    [self interruptRotation];
     _rotationQueue = {};
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -780,7 +872,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     CGDirectDisplayID d = resolveBuiltinDisplayID();
     int32_t curDeg = readCurrentDisplayRotationDeg();
     if (opd_unlock::shouldReconcileDesktopOnResume(saved, curDeg)) {
-        [self setDisplayRotationDeg:(int32_t)saved.rotationDeg fromUser:NO animated:NO];
+        // A fixed desktop orientation is a manual choice, even when restored on resume.
+        [self setDisplayRotationDeg:(int32_t)saved.rotationDeg fromUser:YES animated:NO];
     }
     if (saved.scaleMilli >= 1000u) {
         uint32_t curScale = readCurrentEffectiveScaleMilli(d);
@@ -832,8 +925,10 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // -----------------------------------------------------------------------------
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
     _touchOpenFailed = NO;
+    const bool touched = _touchEdges.isTouched();
     const opd_kbd_hid::TouchEdge edge =
         _touchEdges.feed(report, length, [] { return (int)llround(CGDisplayRotation(resolveBuiltinDisplayID())); });
+    if (touched != _touchEdges.isTouched()) [self rotationInputWaitMs];
     if (edge == opd_kbd_hid::TouchEdge::extraDown) {
         if (self.onExtraTouchDown) self.onExtraTouchDown(_touchEdges.extraX, _touchEdges.extraY);
         return;
@@ -846,7 +941,10 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 
 - (BOOL)isTouchScreenTouched { return _touchEdges.isTouched(); }
 
-- (void)forgetTouches { _touchEdges.forget(); }
+- (void)forgetTouches {
+    _touchEdges.forget();
+    _rotationInput = {};
+}
 
 - (void)setupIOKitBridge {
     _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
@@ -1007,7 +1105,7 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
 - (void)checkKernelOrientAnimated:(BOOL)animated align:(BOOL)align {
     if (!_ctrlService) return;
     // Never trigger SLSSetDisplayRotation / transition windows while off-console (lockscreen/loginwindow)
-    if (!isSessionOnConsole()) return;
+    if (_displaysAsleep || !isSessionOnConsole()) return;
     uint32_t rawOrient = 0u, seq = 0u;
     if (!readServiceU32(_ctrlService, CFSTR("Opd2515Orient"), &rawOrient) ||
         !readServiceU32(_ctrlService, CFSTR("Opd2515OrientSeq"), &seq)) return;
@@ -1031,6 +1129,8 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
     [self notifyStateChanged];
     if (plan.rotateToDeg >= 0) {
         [self setDisplayRotationDeg:plan.rotateToDeg fromUser:NO animated:animated];
+    } else {
+        [self cancelAutomaticRotation];
     }
 }
 

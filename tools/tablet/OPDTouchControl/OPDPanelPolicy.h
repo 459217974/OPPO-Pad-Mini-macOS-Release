@@ -64,24 +64,47 @@ inline ImuRotationPlan planImuRotation(const ImuRotationInput &in) {
     return out;
 }
 
-// One rotation runs at a time; the newest request that arrives meanwhile is carried out afterwards.
+// A new contact during the release interval starts another hold. The display
+// server needs the final button-up in the same coordinate space as the drag.
+struct RotationInput {
+    bool down = false;
+    uint64_t resumeMs = 0;
+
+    uint32_t waitMs(bool active, uint64_t nowMs) {
+        if (down && !active) resumeMs = nowMs + 150u;
+        down = active;
+        if (active) return 75u;
+        return nowMs < resumeMs ? static_cast<uint32_t>(resumeMs - nowMs) : 0u;
+    }
+};
+
+// An automatic turn stays pending through the animation so a newer orientation,
+// a manual choice or the rotation lock can supersede it before the display moves.
 struct RotationQueue {
     int32_t pendingDeg = -1;
     bool    pendingFromUser = false;
+    bool    animated = false;
 
-    void put(int32_t deg, bool fromUser) {
+    void put(int32_t deg, bool fromUser, bool animate = true) {
+        if (pendingFromUser && !fromUser) return;
         pendingDeg = deg;
         pendingFromUser = fromUser;
+        animated = animate;
     }
 
-    // Returns the rotation to start now, or -1. An automatic one is dropped when the settings no longer allow it.
+    void cancelAutomatic() {
+        if (!pendingFromUser) pendingDeg = -1;
+    }
+
+    int32_t target(int32_t displayDeg, bool autoRotate, bool locked, bool landscapeOnly) const {
+        if (pendingDeg < 0 || pendingDeg == displayDeg) return -1;
+        return (pendingFromUser || (autoRotate && !locked && (!landscapeOnly || isLandscapeDeg(pendingDeg)))) ? pendingDeg : -1;
+    }
+
     int32_t take(int32_t displayDeg, bool autoRotate, bool locked, bool landscapeOnly) {
-        const int32_t deg = pendingDeg;
-        const bool fromUser = pendingFromUser;
-        pendingDeg = -1;
-        pendingFromUser = false;
-        if (deg < 0 || deg == displayDeg) return -1;
-        return (fromUser || (autoRotate && !locked && (!landscapeOnly || isLandscapeDeg(deg)))) ? deg : -1;
+        const int32_t deg = target(displayDeg, autoRotate, locked, landscapeOnly);
+        *this = {};
+        return deg;
     }
 };
 

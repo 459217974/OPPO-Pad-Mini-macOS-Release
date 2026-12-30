@@ -144,6 +144,40 @@ static void testRotationQueue() {
     CHECK(q.take(90, true, false, true) == 0, "portrait by hand too");
 }
 
+static void testRotationDuringInput() {
+    RotationInput input;
+    RotationQueue q;
+    CHECK(input.waitMs(false, 10) == 0, "idle rotation is immediate");
+    q.put(90, false);
+    CHECK(input.waitMs(true, 20) > 0, "a drag keeps the display still");
+    CHECK(input.waitMs(true, 10020) > 0, "a long hold does not time out");
+    q.put(180, false);
+    CHECK(input.waitMs(false, 10040) == 150, "let the release reach its original display");
+    CHECK(input.waitMs(false, 10189) == 1, "no early rotation");
+    CHECK(input.waitMs(true, 10189) > 0, "a new finger interrupts the wait");
+    CHECK(input.waitMs(false, 10200) == 150, "wait from the final release");
+    CHECK(input.waitMs(false, 10350) == 0, "the display may turn");
+    CHECK(q.take(270, true, false, false) == 180, "only the last orientation runs");
+    CHECK(q.take(270, true, false, false) == -1, "no duplicate on retry");
+
+    q.put(90, false);
+    CHECK(q.target(270, true, false, false) == 90, "animation can start");
+    CHECK(input.waitMs(true, 10425) > 0, "press during animation blocks commit");
+    CHECK(input.waitMs(false, 10450) == 150, "wait after releasing in the animation");
+    q.cancelAutomatic();
+    CHECK(q.take(270, true, false, false) == -1, "return to the displayed side cancels a queued turn");
+    q.put(90, false);
+    CHECK(q.take(270, true, true, false) == -1, "lock during a drag");
+    q.put(90, false);
+    CHECK(q.take(270, false, false, false) == -1, "automatic rotation disabled during a drag");
+    q.put(0, true, false);
+    q.put(90, false);
+    q.cancelAutomatic();
+    CHECK(!q.animated && q.take(270, false, true, true) == 0, "manual orientation takes precedence");
+    input = {};
+    CHECK(input.waitMs(false, 1) == 0, "wake starts without stale contact");
+}
+
 static void testSamplingPause() {
     SamplingPause p;
     CHECK(!p.paused(), "running");
@@ -201,6 +235,7 @@ int main() {
     testLandscapeOnlyTarget();
     testLandscapeOnlyPlan();
     testRotationQueue();
+    testRotationDuringInput();
     if (gFailed) return 1;
     std::printf("PASS: panel_policy_host_test\n");
     return 0;
