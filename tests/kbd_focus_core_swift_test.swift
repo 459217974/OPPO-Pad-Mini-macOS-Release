@@ -401,8 +401,14 @@ struct KeyboardFocusCoreTest {
         pin.end()
         check(!pin.containsRetap(area(home), at: point), "expired dismissal")
 
-        for role in ["AXTextArea", "AXTextField"] {
-            var field = OPDFocusElement(owner: .app, role: role, isEditable: true, frame: home, identity: 8)
+        let editors: [(String, String, OPDInputContextKind)] = [
+            ("AXTextArea", "", .normal), ("AXTextField", "", .normal),
+            ("AXTextField", "AXSearchField", .search), ("AXSearchField", "", .search),
+            ("AXTextField", "", .search)
+        ]
+        for (role, subrole, kind) in editors {
+            var field = OPDFocusElement(owner: .app, role: role, subrole: subrole, isEditable: true,
+                                        kind: kind, frame: home, identity: 8)
             let raised = home.offsetBy(dx: 0, dy: 171)
             let oldPoint = CGPoint(x: raised.midX, y: raised.midY)
             pin.begin()
@@ -411,6 +417,7 @@ struct KeyboardFocusCoreTest {
             check(pin.observeDismissedField(field) && pin.confirmsRetap, "defer the hit until lift")
             field.frame = home
             check(!pin.containsRetap(.element(field), at: oldPoint, tolerance: 16), "empty old position")
+            check(pin.containsRetap(.element(field), at: point), "first tap inside the returned field")
             let near = CGPoint(x: home.minX - 16, y: home.midY)
             check(pin.containsRetap(.element(field), at: near, tolerance: 16), "preserve hit margin")
             check(!pin.containsRetap(.element(field), at: near), "a miss needs a direct hit")

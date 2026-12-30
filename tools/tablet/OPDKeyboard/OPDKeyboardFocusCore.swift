@@ -340,8 +340,8 @@ struct OPDFocusPin: Equatable, Sendable {
     }
 
     private func retapFrame(_ field: OPDFocusElement) -> CGRect? {
-        guard field.owner == .app, field.kind == .normal, field.isEditable,
-              field.role == "AXTextField" || field.role == "AXTextArea",
+        guard field.owner == .app, field.isEditable, field.kind == .normal || field.kind == .search,
+              field.role == "AXTextField" || field.role == "AXTextArea" || field.role == "AXSearchField",
               let frame = field.frame, frame.width > 1, frame.height > 1 else { return nil }
         return frame
     }
