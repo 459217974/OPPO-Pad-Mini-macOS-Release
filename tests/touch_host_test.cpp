@@ -1821,6 +1821,34 @@ static void testRadialGesturesAndCancellation() {
 }
 
 static void testTrackpadContactReplacement() {
+    // The second finger may join a tap, but cannot erase real pointer travel.
+    for (int32_t extra = 0; extra <= 1; ++extra) {
+        for (unsigned last = 0; last < 3; ++last) {
+            TouchGestureEngine g;
+            initGestureEngine(g);
+            int32_t xs[] = {650, 945}, ys[] = {850, 850}, ids[] = {0, 1};
+            uint32_t ms = 1000;
+            auto frame = [&](uint32_t n) {
+                ms += 8;
+                return processGestureFrame(g, kModeTrackpad, n, xs, ys, ids, ms);
+            };
+            frame(1);
+            for (int32_t i = 1; i <= 6; ++i) {
+                xs[0] = 650 + (g.cfg.twoTapMaxMovePx + extra) * i / 6;
+                frame(1);
+            }
+            frame(2);
+            if (last) {
+                xs[0] = xs[last - 1];
+                ids[0] = ids[last - 1];
+                frame(1);
+                frame(1);
+            }
+            auto up = frame(0);
+            assert(up.emitTrackpad == !extra && up.buttons == (extra ? 0u : 2u));
+        }
+    }
+
     // A stays down while B lifts and C lands in one scan. A repeated
     // stationary sample must not turn the new span into a pinch or swipe.
     for (unsigned mode = 0; mode < 3; ++mode) {

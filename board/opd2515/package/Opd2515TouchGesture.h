@@ -1793,6 +1793,7 @@ inline GestureOutput processGestureFrame(
         }
         const bool replaced = g.peakFingers <= 2u && count && g.prevFingers && !sameSet &&
                               (!(slots & participants) || (slots & ~g.trackpadTapSlots));
+        if (joining && g.maxTravel > g.cfg.twoTapMaxMovePx) g.trackpadTapSlots = 0;
         const bool relay = g.tapDragging && lifting;
         if (replaced || relay) {
             g.trackpadTapSlots = 0;
