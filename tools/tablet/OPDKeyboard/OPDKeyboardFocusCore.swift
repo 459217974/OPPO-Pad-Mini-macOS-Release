@@ -227,9 +227,14 @@ struct OPDFocusSubscriptionRetry: Equatable, Sendable {
 }
 
 /// A web view may still own focus at lift, and its content process can be busy on the first followup.
-/// Only a transient AX failure warrants one more read. A successful non-text result ends the sequence.
+/// A window change can arrive before the new field gains focus.
 enum OPDTapFocusCheck: Equatable, Sendable {
-    case initial, notification, followup, retry
+    case initial, notification, window, followup, retry
+
+    /// A delayed focus result can still cancel an outstanding hide.
+    static func needsRecheck(isVisible: Bool, hidePending: Bool) -> Bool {
+        !isVisible || hidePending
+    }
 
     /// Focus can stay in the same field when the last external keyboard leaves.
     static func afterDisconnect(autoPopup: Bool, silenceOnExternal: Bool, isVisible: Bool) -> Self? {
@@ -238,7 +243,7 @@ enum OPDTapFocusCheck: Equatable, Sendable {
 
     var delay: CFTimeInterval {
         switch self {
-        case .initial, .notification: return 0
+        case .initial, .notification, .window: return 0
         case .followup: return 0.022
         case .retry: return 0.080
         }
@@ -248,6 +253,7 @@ enum OPDTapFocusCheck: Equatable, Sendable {
         guard !takesText else { return nil }
         switch self {
         case .initial: return .followup
+        case .window: return cannotComplete ? .retry : .followup
         case .notification, .followup: return cannotComplete ? .retry : nil
         case .retry: return nil
         }

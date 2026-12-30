@@ -367,6 +367,17 @@ struct KeyboardFocusCoreTest {
         check(notice.next(takesText: false, cannotComplete: false) == nil, "no second read on an ordinary focus change")
         check(notice.next(takesText: true, cannotComplete: false) == nil, "a focused notification needs no retry")
 
+        let window = OPDTapFocusCheck.window
+        let nextField = window.next(takesText: false, cannotComplete: false)
+        check(window.delay == 0 && nextField == .followup && nextField?.delay == 0.022,
+              "a new window may still report its container before the field")
+        check(nextField?.next(takesText: false, cannotComplete: false) == nil, "a plain window stops after one recheck")
+        check(window.next(takesText: true, cannotComplete: false) == nil, "no extra read for a ready field")
+        check(window.next(takesText: false, cannotComplete: true) == .retry, "one delayed retry for a busy window")
+        let recheck = OPDTapFocusCheck.needsRecheck
+        check(recheck(true, true) && !recheck(true, false), "only a pending hide needs another read while visible")
+        check(recheck(false, false) && recheck(false, true), "a hidden keyboard can still follow a delayed field")
+
         let detach = OPDTapFocusCheck.afterDisconnect
         let checkOnLoss = detach(true, true, false)
         check(checkOnLoss?.delay == 0, "check focus at disconnect")

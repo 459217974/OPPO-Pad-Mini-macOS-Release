@@ -766,10 +766,10 @@ final class OPDFocusMonitor {
     /// A focus notification of the app in front starts a look at the system-wide focus.
     private func handleAXNotification(name: String) {
         guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
-        // An AX notification supersedes the pending tap read. If the app is still busy,
-        // the winning notification needs the same single retry as the tap follow-up.
-        let trigger = name == (kAXFocusedUIElementChangedNotification as String) ? "ax_focus" : "ax_win"
-        lookAtFocus(trigger: trigger, allowHide: true, tapCheck: .notification)
+        // A window notification can replace a pending tap check before the field takes focus.
+        let fieldChanged = name == (kAXFocusedUIElementChangedNotification as String)
+        lookAtFocus(trigger: fieldChanged ? "ax_focus" : "ax_win", allowHide: true,
+                    tapCheck: fieldChanged ? .notification : .window)
     }
 
     private func handleMouseDown(at loc: NSPoint, timestamp: CFTimeInterval, clickCount: Int, isLocal: Bool, fromHidTouch: Bool = false) {
@@ -1154,7 +1154,8 @@ final class OPDFocusMonitor {
         let tap = lastTapDownTime
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.evalGeneration == generation, self.lastTapDownTime == tap,
-                  let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible,
+                  let kbd = self.keyboard, kbd.autoPopupEnabled,
+                  OPDTapFocusCheck.needsRecheck(isVisible: kbd.isVisible, hidePending: self.hideWork != nil),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID,
                   AXIsProcessTrusted() else { return }
             self.lookAtFocus(trigger: check == .retry ? "tap_retry" : "followup", allowHide: false, tapCheck: check)
@@ -1241,7 +1242,8 @@ final class OPDFocusMonitor {
                                                 relayout: relayout, isPoll: isPoll, looksAgainAfterTyping: looksAgainAfterTyping,
                                                 note: detail)
                 if let next = tapCheck?.next(takesText: takesText, cannotComplete: rc == .cannotComplete),
-                   self.keyboard?.isVisible == false {
+                   let kbd = self.keyboard,
+                   OPDTapFocusCheck.needsRecheck(isVisible: kbd.isVisible, hidePending: self.hideWork != nil) {
                     self.scheduleTapFocusCheck(next, generation: gen, frontPID: frontPID)
                 }
             }
@@ -1537,7 +1539,9 @@ final class OPDFocusMonitor {
         if keyboard?.isVisible == false { return }
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
+            guard let self else { return }
+            self.hideWork = nil
+            guard let kbd = self.keyboard, kbd.autoPopupEnabled else { return }
             switch OPDKeyboardFocusPolicy.autoHideStep(isTyping: kbd.isTypingRecently, isPinned: self.manualShow.isActive,
                                                        mayLookAgain: looksAgainAfterTyping) {
             case .keep: return
@@ -1572,7 +1576,9 @@ final class OPDFocusMonitor {
         if keyboard?.isVisible == false || manualShow.isActive { return }
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, kbd.isVisible, !self.manualShow.isActive else { return }
+            guard let self else { return }
+            self.hideWork = nil
+            guard let kbd = self.keyboard, kbd.autoPopupEnabled, kbd.isVisible, !self.manualShow.isActive else { return }
             switch OPDTextSession.hideStep(isTyping: kbd.isTypingRecently, isSecureInput: IsSecureEventInputEnabled(),
                                            waited: CACurrentMediaTime() - end) {
             case .hide: kbd.hide(animated: true, manual: false)
