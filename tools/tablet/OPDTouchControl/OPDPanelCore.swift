@@ -140,7 +140,23 @@ func opdChargeChimeOn(_ status: [String: Any]?) -> Bool {
     status?["chargeChime"] as? Bool ?? true
 }
 
-// MARK: - Orientation HUD
+// MARK: - Mode and orientation HUDs
+
+func opdModeHUDSubtitle(mode: UInt32, fourFingerToggle: Bool, singleTap4f: Bool) -> String {
+    if mode == 2 {
+        return OPDL10n.s(en: "Tap to click · Hold and drag", zh: "轻点即单击 · 按住可拖动")
+    }
+    let trackpad = mode == 4
+    let usage = trackpad
+        ? OPDL10n.s(en: "1 finger to move · 2 fingers to scroll", zh: "单指移动 · 双指滚动")
+        : OPDL10n.s(en: "Native multi-touch", zh: "原生多点触控")
+    guard fourFingerToggle, trackpad || mode == 1 else { return usage }
+    let gesture = singleTap4f
+        ? OPDL10n.s(en: "4-finger tap", zh: "四指轻点")
+        : OPDL10n.s(en: "4-finger double-tap", zh: "四指双击")
+    let target = trackpad ? OPDL10n.s(en: "Direct Touch", zh: "直触") : OPDL10n.s(en: "Trackpad", zh: "触控板")
+    return OPDL10n.s(en: "\(gesture) for \(target)", zh: "\(usage) · \(gesture)切到\(target)")
+}
 
 func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool,
                                dynamicVolumeKeys: Bool) -> String {

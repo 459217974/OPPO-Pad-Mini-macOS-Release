@@ -305,16 +305,16 @@ final class OPDGlassHUDController {
         panel.contentView = hosting
     }
 
-    func show(mode: UInt32, singleTap4f: Bool) {
-        let hint = singleTap4f ? OPDL10n.s(en: "Tap with four fingers", zh: "四指轻点") : OPDL10n.s(en: "Four-finger double tap", zh: "四指双击")
+    func show(mode: UInt32, fourFingerToggle: Bool, singleTap4f: Bool) {
+        let subtitle = opdModeHUDSubtitle(mode: mode, fourFingerToggle: fourFingerToggle, singleTap4f: singleTap4f)
         let c: OPDHUDContent
         switch mode {
         case 4:
-            c = OPDHUDContent(icon: "rectangle.and.hand.point.up.left.filled", title: OPDL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板"), subtitle: OPDL10n.s(en: "Move with one finger · Scroll with two fingers · \(hint)Switch back", zh: "单指移动 · 双指滚动 · \(hint)切回"))
+            c = OPDHUDContent(icon: "rectangle.and.hand.point.up.left.filled", title: OPDL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板"), subtitle: subtitle)
         case 2:
-            c = OPDHUDContent(icon: "cursorarrow", title: OPDL10n.s(en: "Absolute Mouse", zh: "绝对鼠标"), subtitle: OPDL10n.s(en: "Compatible with pointer mode · \(hint)Switch touchpad", zh: "兼容指针模式 · \(hint)切触控板"))
+            c = OPDHUDContent(icon: "cursorarrow", title: OPDL10n.s(en: "Absolute Mouse", zh: "绝对鼠标"), subtitle: subtitle)
         default:
-            c = OPDHUDContent(icon: "hand.point.up.left.fill", title: OPDL10n.s(en: "Direct Touch Mode", zh: "直触模式"), subtitle: OPDL10n.s(en: "Native multi-touch · \(hint)Switch touchpad", zh: "原生多点触控 · \(hint)切触控板"))
+            c = OPDHUDContent(icon: "hand.point.up.left.fill", title: OPDL10n.s(en: "Direct Touch Mode", zh: "直触模式"), subtitle: subtitle)
         }
         show(content: c)
     }
@@ -706,7 +706,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
         store.onModeHUD = { [weak self] mode in
             guard let self else { return }
-            self.hudController?.show(mode: mode, singleTap4f: self.store.fourFingerSingleTapToggle)
+            self.hudController?.show(mode: mode, fourFingerToggle: self.store.fourFingerToggle,
+                                     singleTap4f: self.store.fourFingerSingleTapToggle)
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }

@@ -44,6 +44,19 @@ enum LanguageTests {
                     check(hint(locked, auto, false, true).lowercased().contains(english ? "volume" : "音量"))
                 }
             }
+            func modeHint(_ mode: UInt32, _ enabled: Bool, _ single: Bool) -> String {
+                opdModeHUDSubtitle(mode: mode, fourFingerToggle: enabled, singleTap4f: single)
+            }
+            for single in [false, true] {
+                let gesture = english ? (single ? "4-finger tap" : "4-finger double-tap") : (single ? "四指轻点" : "四指双击")
+                check(modeHint(1, false, single) == (english ? "Native multi-touch" : "原生多点触控"))
+                check(modeHint(4, false, single) == (english ? "1 finger to move · 2 fingers to scroll" : "单指移动 · 双指滚动"))
+                check(modeHint(1, true, single) == (english ? "\(gesture) for Trackpad" : "原生多点触控 · \(gesture)切到触控板"))
+                check(modeHint(4, true, single) == (english ? "\(gesture) for Direct Touch" : "单指移动 · 双指滚动 · \(gesture)切到直触"))
+                for enabled in [false, true] {
+                    check(modeHint(2, enabled, single) == (english ? "Tap to click · Hold and drag" : "轻点即单击 · 按住可拖动"))
+                }
+            }
             check(OPDKernelSwitch.wifiAutoRejoin.rawValue == "wifiAutoRejoin")
             check(OPDInputContextKind.search.rawValue == 3)
             return
