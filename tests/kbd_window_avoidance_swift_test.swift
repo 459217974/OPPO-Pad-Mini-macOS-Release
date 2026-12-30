@@ -120,6 +120,8 @@ struct WindowAvoidanceTest {
         testUserKeepsControl()
         testRotation()
         testScreens()
+        testFocusRead()
+        testFocusRetryAfterUserMove()
         testBusyApp()
         testAnimatedApp()
         if failures > 0 { exit(1) }
@@ -391,6 +393,57 @@ struct WindowAvoidanceTest {
 
         w.frames["notes"] = CGRect(x: 100, y: -650, width: 400, height: 300)
         check(a.update(nil, keyboard: keyboard) == nil, "a window on another display is left alone")
+    }
+
+    static func testFocusRead() {
+        let request = OPDWindowRequest()
+        var reads = 0, pauses = 0
+        func query(_ busy: Bool, _ result: String?) -> String? {
+            request.readFocus(pause: { pauses += 1 }) {
+                reads += 1
+                return (result, busy)
+            }
+        }
+        check(query(false, nil) == nil && reads == 1 && pauses == 0, "no field")
+        check(query(false, "a") == "a" && reads == 2 && pauses == 0, "immediate field")
+        check(query(true, nil) == nil && reads == 4 && pauses == 1, "busy twice")
+        check(query(true, nil) == nil && reads == 5 && pauses == 1, "one retry across passes")
+        check(query(false, "b") == "b" && reads == 6, "a later pass can read normally")
+
+        for stop in 0...3 {
+            let job = OPDWindowRequest()
+            var calls = 0
+            if stop == 0 { job.cancel() }
+            let focus: String? = job.readFocus(pause: { if stop == 2 { job.cancel() } }) {
+                calls += 1
+                if stop == 1 || (stop == 3 && calls == 2) { job.cancel() }
+                return (calls == 2 ? "b" : nil, calls == 1)
+            }
+            check(focus == nil && calls == [0,1,1,2][stop], "cancel before, during or after retry")
+        }
+    }
+
+    static func testFocusRetryAfterUserMove() {
+        let w = FakeWindows()
+        let first = CGRect(x: 0, y: 20, width: 400, height: 300)
+        let second = first.offsetBy(dx: 450, dy: 10)
+        let field = CGRect(x: 10, y: 250, width: 300, height: 30)
+        w.add("a", first, field: field)
+        w.add("b", second, field: field)
+        w.focus = "a"
+        let a = OPDWindowAvoidance(system: w)
+        var out = a.pass([], keyboard)
+        let chosen = w.frames["a"]!.offsetBy(dx: 20, dy: 0)
+        var reads = 0
+        w.focus = OPDWindowRequest().readFocus(pause: { w.frames["a"] = chosen }) {
+            reads += 1
+            return (reads == 2 ? "b" : nil, reads == 1)
+        }
+        out = a.pass(out.moved, keyboard)
+        check(reads == 2 && w.fieldFrame("b").minY == 258, "second window clear")
+        check(w.frames["a"] == chosen && out.moved.count == 1, "the user placed the first window")
+        out = a.pass(out.moved, nil)
+        check(w.frames["a"] == chosen && w.frames["b"] == second && out.moved.isEmpty, "restore the second only")
     }
 
     static func testBusyApp() {

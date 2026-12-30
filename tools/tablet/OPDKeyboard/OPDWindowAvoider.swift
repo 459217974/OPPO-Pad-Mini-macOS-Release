@@ -86,10 +86,28 @@ final class OPDWindowRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var current = true
     private var followsCaret = false
+    private var didRetryFocus = false
 
     var isCurrent: Bool { lock.withLock { current } }
     func cancel() { lock.withLock { current = false } }
     func trackCaret() { lock.withLock { followsCaret = true } }
+
+    /// Retry a busy focus query once per request, even across multiple layout passes.
+    func readFocus<T>(pause: () -> Void, _ read: () -> (value: T?, busy: Bool)) -> T? {
+        guard isCurrent else { return nil }
+        let first = read()
+        if !first.busy { return isCurrent ? first.value : nil }
+        let retry = lock.withLock {
+            guard current, !didRetryFocus else { return false }
+            didRetryFocus = true
+            return true
+        }
+        guard retry else { return nil }
+        pause()
+        guard isCurrent else { return nil }
+        let second = read()
+        return isCurrent && !second.busy ? second.value : nil
+    }
 
     /// A touch that interrupts a read also needs a fresh pass on release.
     func edge(isDown: Bool, working: Bool) -> Bool {
@@ -299,7 +317,13 @@ struct OPDAccessibilityWindows: OPDWindowSystem {
         guard isCurrent else { return nil }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, Self.timeout)
-        guard let element = Self.element(system, kAXFocusedUIElementAttribute) else { return nil }
+        let ref: CFTypeRef? = request.readFocus(pause: pause) {
+            var value: CFTypeRef?
+            let rc = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value)
+            return (rc == .success ? value : nil, rc == .cannotComplete)
+        }
+        guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        let element = ref as! AXUIElement
         var pid: pid_t = 0
         // Accessibility calls to this process would run AppKit code on this thread. Only windows of regular apps
         // move: password prompts of macOS (loginwindow, SecurityAgent) are not theirs to lose.
