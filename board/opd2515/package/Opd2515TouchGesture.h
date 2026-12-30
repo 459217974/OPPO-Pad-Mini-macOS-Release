@@ -1532,7 +1532,7 @@ inline GestureOutput processGestureFrame(
         g.pulseButton = 0u;
         buttonChanged = true;
     }
-    if (g.dragLockPending && count == 0u && static_cast<int32_t>(nowMs - g.dragLockExpireMs) >= 0) {
+    if (g.dragLockPending && static_cast<int32_t>(nowMs - g.dragLockExpireMs) >= 0) {
         g.dragLockPending = false;
         g.heldButtons &= static_cast<uint8_t>(~0x01u);
         buttonChanged = true;

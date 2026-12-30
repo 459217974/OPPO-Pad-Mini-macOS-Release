@@ -730,6 +730,40 @@ static void testItems1To4ThreeFingerDragLookupPinchDragLock() {
     assert(rel.emitTrackpad && rel.buttons == 0u && !g.dragLockPending);
 }
 
+static void testDragLockDeadlineOnContact() {
+    const uint32_t starts[] = {2000u, 0xfffffe70u};
+    const uint32_t delays[] = {419u, 420u, 421u, 2000u};
+    for (uint32_t start : starts) {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.enableDragLock = true;
+        int32_t x = 700, y = 1100, id = 0;
+        processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, start);
+        processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, start + 50u);
+        processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, start + 140u);
+        x += 60;
+        processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, start + 156u);
+        const uint32_t lift = start + 180u;
+        processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, lift);
+        assert(g.dragLockPending && g.heldButtons == 1u);
+
+        // The first report after a gap may already contain a new finger.
+        for (uint32_t delay : delays) {
+            TouchGestureEngine next = g;
+            int32_t px = 610;
+            const uint32_t now = lift + delay;
+            GestureOutput down = processGestureFrame(next, kModeTrackpad, 1, &px, &y, &id, now);
+            const bool resume = delay < 420u;
+            assert(!next.dragLockPending && next.tapDragging == resume);
+            assert(next.heldButtons == (resume ? 1u : 0u));
+            if (!resume) assert(down.emitTrackpad && down.buttons == 0u);
+            px += 90;
+            GestureOutput move = processGestureFrame(next, kModeTrackpad, 1, &px, &y, &id, now + 16u);
+            assert(move.emitTrackpad && move.relX > 0 && move.buttons == (resume ? 1u : 0u));
+        }
+    }
+}
+
 // Suite 12: Items 5-11 (Corner Secondary Click BL/BR, 2f Swipe Nav Back/Forward,
 //           Right-Edge 2f Notification Center, 4~5f Spread/Pinch Show Desktop & Launchpad,
 //           2f Double-Tap Smart Zoom, 4f Single-Tap Mode Toggle + v2 Control Packet round-trip)
@@ -1800,6 +1834,7 @@ int main() {
     testTapAlwaysLeftClicks();
     testGripOnlyTrackpadRelease();
     testItems1To4ThreeFingerDragLookupPinchDragLock();
+    testDragLockDeadlineOnContact();
     testItems5To11AndV2ControlPacket();
     testRadialGesturesAndCancellation();
     testFourWayRotationGesturesAndControlV2();
