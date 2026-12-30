@@ -623,6 +623,9 @@ struct TouchGestureEngine {
     int32_t  velHistX[4];
     int32_t  velHistY[4];
     uint8_t  velHistCount;
+    bool     scrollAtRest;
+    int32_t  scrollRestX;
+    int32_t  scrollRestY;
     uint32_t lastInertiaMs;
 
     // Stage 2 (P1): Direct-Touch iPadOS 27 edge & 3-finger editing arbiter
@@ -713,6 +716,7 @@ inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.tpSpeedQ8 = 0;
     g.tpStillFrames = 0u;
     g.velScrollX = g.velScrollY = 0;
+    g.scrollAtRest = false;
     g.velHistCount = 0;
     memset(g.velHistX, 0, sizeof(g.velHistX));
     memset(g.velHistY, 0, sizeof(g.velHistY));
@@ -910,15 +914,19 @@ inline int32_t decayBy0998PowMs(int32_t vel, uint32_t dtMs) {
     return static_cast<int32_t>((static_cast<int64_t>(vel) * static_cast<int64_t>(multQ16)) / 65536LL);
 }
 
-// Stage 1 (P0): 4-frame weighted velocity window (weights [4, 3, 2, 1] / 10) with
-// lift-off slowdown protection (if the very latest sample drops <25% of previous sample,
-// keep prior momentum so finger roll-off never halves launch velocity).
+// Weight up to four samples from a single continuous scroll. A roll-off
+// sample must not carry the previous motion into the next stroke.
 inline void pushScrollVelocitySample(TouchGestureEngine &g, int32_t svQ8, int32_t shQ8) {
     const int32_t magNew = iabs32(svQ8) + iabs32(shQ8);
+    if (magNew == 0) {
+        g.velHistCount = 0;
+        return;
+    }
     if (g.velHistCount > 0u) {
         const int32_t magPrev = iabs32(g.velHistY[0]) + iabs32(g.velHistX[0]);
         if (magPrev >= 512 && magNew * 4 < magPrev) {
-            return; // ignore final lift-off deceleration frame
+            g.velHistCount = 0;
+            return;
         }
     }
     g.velHistX[3] = g.velHistX[2]; g.velHistY[3] = g.velHistY[2];
@@ -934,9 +942,10 @@ inline void pushScrollVelocitySample(TouchGestureEngine &g, int32_t svQ8, int32_
         wy += static_cast<int64_t>(g.velHistY[i]) * kW[i];
         wsum += kW[i];
     }
+    // Do not launch momentum against the final movement.
     if (wsum > 0) {
-        g.velScrollX = static_cast<int32_t>(wx / wsum);
-        g.velScrollY = static_cast<int32_t>(wy / wsum);
+        g.velScrollX = wx * shQ8 < 0 ? 0 : static_cast<int32_t>(wx / wsum);
+        g.velScrollY = wy * svQ8 < 0 ? 0 : static_cast<int32_t>(wy / wsum);
     }
 }
 
@@ -1556,9 +1565,16 @@ inline GestureOutput processGestureFrame(
         return out;
     }
 
-    if (count > 0u) {
+    if (count > 0u || paused) {
         g.velScrollX = 0;
         g.velScrollY = 0;
+    }
+    if (count != 2u || !sameSet) g.scrollAtRest = false;
+    if (paused) {
+        g.velHistCount = 0;
+        g.scrollAtRest = count == 2u && sameSet;
+        g.scrollRestX = cx;
+        g.scrollRestY = cy;
     }
 
     if (count > 0u && sameSet && paused) {
@@ -1777,6 +1793,20 @@ inline GestureOutput processGestureFrame(
 
                     if (g.cfg.enableInertiaScroll && !pinchCandidate) {
                         pushScrollVelocitySample(g, svQ8, shQ8);
+                        // After a stop, keep reporting wheel deltas but wait
+                        // for sustained movement before enabling another fling.
+                        if (g.velHistCount == 0u) {
+                            g.scrollAtRest = true;
+                            g.scrollRestX = cx;
+                            g.scrollRestY = cy;
+                        } else if (g.scrollAtRest) {
+                            const int32_t travel = iabs32(cx - g.scrollRestX) + iabs32(cy - g.scrollRestY);
+                            if (g.velHistCount > 1u && travel > g.cfg.jitterDeadbandPx) {
+                                g.scrollAtRest = false;
+                            } else {
+                                g.velScrollX = g.velScrollY = 0;
+                            }
+                        }
                         g.lastInertiaMs = nowMs;
                     } else {
                         g.velScrollY = 0;

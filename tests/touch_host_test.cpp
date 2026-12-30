@@ -221,6 +221,62 @@ static void testTrackpadTapClickDoubleTapDragAndTwoFingerRClick() {
     assert(o.emitTrackpad && o.buttons == 0x02u && o.keyAction == kGestKeyNone);
 }
 
+static void testTrackpadScrollAfterRest() {
+    auto run = [](int direction, int hold, int correction, bool reverse) {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        int32_t xs[2] = {700, 900}, ys[2] = {900, 900}, ids[2] = {0, 1};
+        uint32_t t = 1000;
+        auto wheel = [&](const GestureOutput &o) {
+            assert(!o.buttons && !o.keyAction && !o.relX && !o.relY && !o.scrollH);
+            return o.emitTrackpad ? direction * o.scrollV : 0;
+        };
+        auto move = [&](int dy) {
+            ys[0] += dy * direction;
+            ys[1] += dy * direction;
+            auto o = processGestureFrame(g, kModeTrackpad, 2, xs, ys, ids, t);
+            t += 8;
+            return wheel(o);
+        };
+        assert(move(0) == 0);
+        int forward = 0;
+        for (int i = 0; i < 5; ++i) forward += move(22);
+        assert(forward == 5);
+
+        if (hold < 0) {
+            // No contact reports until the lift or the next movement.
+            t += g.cfg.pauseGapMs;
+        } else {
+            for (int i = 0; i < hold; ++i) assert(move(0) == 0);
+        }
+        if (correction) assert(move(correction) == 0);
+        if (reverse) {
+            int back = 0;
+            for (int i = 0; i < 12; ++i) back += move(-3);
+            back += move(-10);
+            // After a report gap the first movement sets the new position.
+            assert(back == (hold < 0 ? -1 : -2));
+        }
+        assert(wheel(processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, t)) == 0);
+        int tail = 0;
+        for (int i = 0; i < 512 && gestureNeedsTick(g); ++i) {
+            t += 8;
+            const int step = wheel(processGestureTick(g, t));
+            assert(step <= 0);
+            tail += step;
+        }
+        assert(!gestureNeedsTick(g));
+        assert(reverse ? tail < 0 : tail == 0);
+    };
+    for (int dir = -1; dir <= 1; dir += 2) {
+        run(dir, 32, 0, true);
+        run(dir, 31, 7, false);
+        run(dir, 32, -7, false);
+        run(dir, -1, 0, false);
+        run(dir, -1, 0, true);
+    }
+}
+
 static void testTrackpadTwoFingerInertiaScrollVAndH() {
     // A short wheel scroll fits inside the tap tolerance but cannot also click or zoom.
     {
@@ -2135,6 +2191,7 @@ int main() {
     testTrackpadDeadbandMoveAnd60msPauseReset();
     testTrackpadTapClickDoubleTapDragAndTwoFingerRClick();
     testTrackpadTwoFingerInertiaScrollVAndH();
+    testTrackpadScrollAfterRest();
     testThreeFingerSwipesAndDoubleTapHotSwitch();
     testEdgePalmRejectionAndBottomDockSwipe();
     testTouchControlPacketAndMacosScaleMapping();
