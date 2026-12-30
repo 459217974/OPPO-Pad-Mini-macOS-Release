@@ -366,6 +366,42 @@ void testVolumePress() {
     }
 }
 
+void testVolumeHandoff() {
+    for (uint32_t power : {0u, 1u}) {
+        for (uint32_t first : {2u, 4u}) {
+            const uint32_t other = first ^ kVolumeMask;
+            for (bool overlap : {false, true}) {
+                VolumePress volume;
+                uint32_t previous = power;
+                auto step = [&](uint32_t now, bool release, uint32_t press) {
+                    const auto edge = volume.transition(now & ~previous, previous & ~now);
+                    CHECK(edge.release == release);
+                    CHECK(edge.press == press);
+                    previous = now;
+                };
+                step(power | first, false, first);
+                step(power | first, false, 0u);
+                if (overlap) {
+                    step(power | kVolumeMask, true, other);
+                    step(power | other, false, 0u); // the old key lifts
+                } else {
+                    step(power | other, true, other);
+                }
+                step(other | (power ^ 1u), false, 0u); // only the power key changes
+                step(power | other, false, 0u);
+                step(power, true, 0u);
+                step(power, false, 0u);
+                step(power | first, false, first);
+                step(power | kVolumeMask, true, other);
+                step(power | first, true, 0u); // the new key lifts first
+                step(power, false, 0u);
+                step(power | kVolumeMask, false, 4u);
+                step(power, true, 0u);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -386,6 +422,7 @@ int main() {
     testMacLightsPanel();
     testVolumeKeysSwapped();
     testVolumePress();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, cover at wake, macOS's display on, dynamic volume keys)");
+    testVolumeHandoff();
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, cover at wake, macOS's display on, dynamic volume keys, volume handoff)");
     return 0;
 }

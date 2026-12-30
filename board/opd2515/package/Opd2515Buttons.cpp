@@ -346,7 +346,8 @@ void applyScreenOffState(bool wantOff, const char *reason,
 }
 
 // onlyLights: the power press ended system sleep or began on a dark panel, so its release does not turn the panel off.
-void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool onlyLights) {
+void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool onlyLights,
+                            opd2515_buttons::VolumePress &volume) {
     const uint32_t pressed  = now & ~prev;
     const uint32_t released = prev & ~now;
     const bool pwrHeld = (now & 1u) != 0u;
@@ -356,8 +357,11 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
         comboUsed = false;
         gBtn.pwrCount++;
     }
-    if (pressed & (1u << 1)) {
-        gBtn.volUpCount++;
+    if (pressed & (1u << 1)) gBtn.volUpCount++;
+    if (pressed & (1u << 2)) gBtn.volDownCount++;
+    const auto change = volume.transition(pressed, released);
+    if (change.release) opd2515_hid_consumer_set(0);
+    if (change.press == (1u << 1)) {
         if (pwrHeld) {
             comboUsed = true;
             opd2515_hid_consumer_set(kHidBrightUp);
@@ -368,11 +372,9 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
         }
     }
     if (released & (1u << 1)) {
-        opd2515_hid_consumer_set(0);
         if (gBtn.logEdges) sm8845_usbcon_printf("[btn] VolUp UP\r\n");
     }
-    if (pressed & (1u << 2)) {
-        gBtn.volDownCount++;
+    if (change.press == (1u << 2)) {
         if (pwrHeld) {
             comboUsed = true;
             opd2515_hid_consumer_set(kHidBrightDown);
@@ -383,7 +385,6 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
         }
     }
     if (released & (1u << 2)) {
-        opd2515_hid_consumer_set(0);
         if (gBtn.logEdges) sm8845_usbcon_printf("[btn] VolDown UP\r\n");
     }
     if (released & (1u << 0)) {
@@ -466,7 +467,7 @@ void buttonPollThread(void *, wait_result_t) {
             uint32_t prev = stableMask;
             stableMask = candMask;
             gBtn.pressMask = stableMask;
-            handleButtonTransition(prev, stableMask, comboUsed, wake.held || start.dark);
+            handleButtonTransition(prev, stableMask, comboUsed, wake.held || start.dark, volume);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
         const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
@@ -595,9 +596,10 @@ void btnCmdWorker(void *, wait_result_t) {
         sm8845_usbcon_printf("[btn] Watch finished.\r\n");
     } else if (mode == kCmdTapPwr) {
         bool combo = false;
-        handleButtonTransition(0u, 1u, combo, false);
+        opd2515_buttons::VolumePress volume;
+        handleButtonTransition(0u, 1u, combo, false, volume);
         IOSleep(40);
-        handleButtonTransition(1u, 0u, combo, false);
+        handleButtonTransition(1u, 0u, combo, false, volume);
     } else if (mode == kCmdRtcRo) {
         // Pure read-only SPMI v8 probe of pmk8550@0/rtc@6100 (PPID 0x061) & sdam@7100 (PPID 0x071)
         volatile uint8_t *cmap = nullptr, *own = nullptr;

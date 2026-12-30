@@ -131,6 +131,23 @@ constexpr uint32_t mapVolumeKeys(uint32_t physical, bool swap) {
 // Rotation during a hold must not produce a release and a press of the opposite key.
 struct VolumePress {
     bool swapped = false;
+    uint32_t reported = 0u;
+
+    struct Change {
+        bool release;
+        uint32_t press;
+    };
+
+    // The consumer report has one slot. Release it before a new press, and
+    // ignore a late lift of the key that no longer owns it.
+    Change transition(uint32_t pressed, uint32_t released) {
+        const uint32_t next = pressed & kVolumeMask;
+        const bool release = reported != 0u && (next != 0u || (released & reported) != 0u);
+        if (release) reported = 0u;
+        // Simultaneous presses resolve to down without a transient increment.
+        if (next != 0u) reported = next == kVolumeMask ? 4u : next;
+        return {release, next != 0u ? reported : 0u};
+    }
 
     uint32_t map(uint32_t physical, uint32_t candidate, uint32_t stable, bool swap) {
         if (((candidate | stable) & kVolumeMask) == 0u) swapped = swap;
