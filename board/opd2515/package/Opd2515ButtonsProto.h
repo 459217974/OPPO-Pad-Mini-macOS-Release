@@ -122,6 +122,13 @@ constexpr bool volumeKeysSwapped(uint32_t rot, bool dynamic) {
 
 constexpr uint32_t kVolumeMask = 6u;
 
+// Either press order consumes the power tap once both keys are down.
+// A volume key already reported keeps its original usage until release.
+constexpr bool powerPressConsumed(uint32_t previous, uint32_t now, bool consumed) {
+    if ((now & 1u) == 0u) return consumed;
+    return (now & kVolumeMask) != 0u || ((previous & 1u) != 0u && consumed);
+}
+
 constexpr uint32_t mapVolumeKeys(uint32_t physical, bool swap) {
     if (!swap) return physical;
     return (physical & ~kVolumeMask) | ((physical & 2u) << 1) | ((physical & 4u) >> 1);

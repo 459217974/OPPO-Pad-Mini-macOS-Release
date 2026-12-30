@@ -366,6 +366,26 @@ void testVolumePress() {
     }
 }
 
+void testPowerChord() {
+    for (uint32_t volume : {2u, 4u, 6u}) {
+        for (uint32_t first : {0u, 1u, volume}) {
+            for (uint32_t last : {0u, 1u, volume}) {
+                const uint32_t both = 1u | volume;
+                bool used = powerPressConsumed(0u, first, false);
+                used = powerPressConsumed(first, both, used);
+                used = powerPressConsumed(both, last, used);
+                if (last == 1u) used = powerPressConsumed(last, 0u, used);
+                CHECK(used); // lifting power must not also toggle the screen
+                CHECK(!powerPressConsumed(0u, 1u, used)); // a new, independent press
+            }
+        }
+        // Volume is already up in the first stable sample with power down.
+        CHECK(!powerPressConsumed(volume, 1u, true));
+    }
+    CHECK(!powerPressConsumed(1u, 0u, false));
+    CHECK(powerPressConsumed(1u, 0u, true)); // the long press consumed it
+}
+
 void testVolumeHandoff() {
     for (uint32_t power : {0u, 1u}) {
         for (uint32_t first : {2u, 4u}) {
@@ -422,7 +442,8 @@ int main() {
     testMacLightsPanel();
     testVolumeKeysSwapped();
     testVolumePress();
+    testPowerChord();
     testVolumeHandoff();
-    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, cover at wake, macOS's display on, dynamic volume keys, volume handoff)");
+    std::puts("PASS: buttons_host_test (2.5 s hold, setting off, volume combinations, press that wakes, dark panel, unreadable key, release after a wake, press before the panel lights, cover at wake, macOS's display on, dynamic volume keys, power chords, volume handoff)");
     return 0;
 }

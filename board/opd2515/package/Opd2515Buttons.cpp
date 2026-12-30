@@ -352,9 +352,9 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
     const uint32_t released = prev & ~now;
     const bool pwrHeld = (now & 1u) != 0u;
 
+    comboUsed = opd2515_buttons::powerPressConsumed(prev, now, comboUsed);
     if (pressed & (1u << 0)) {
         __atomic_store_n(&gButtonOffAt, 0ull, __ATOMIC_RELEASE);
-        comboUsed = false;
         gBtn.pwrCount++;
     }
     if (pressed & (1u << 1)) gBtn.volUpCount++;
@@ -363,7 +363,6 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
     if (change.release) opd2515_hid_consumer_set(0);
     if (change.press == (1u << 1)) {
         if (pwrHeld) {
-            comboUsed = true;
             opd2515_hid_consumer_set(kHidBrightUp);
             if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> brightness key up (HID 0x006f)\r\n");
         } else {
@@ -376,7 +375,6 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed, bool o
     }
     if (change.press == (1u << 2)) {
         if (pwrHeld) {
-            comboUsed = true;
             opd2515_hid_consumer_set(kHidBrightDown);
             if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> brightness key down (HID 0x0070)\r\n");
         } else {
