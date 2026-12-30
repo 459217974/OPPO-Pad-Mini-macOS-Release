@@ -50,6 +50,25 @@ private func makeMockSysInfo(model: String = "MacBookPro18,3", isOpd: Bool = fal
 @main
 struct OPDMarkUnitTestsMain {
     static func main() {
+        let home = URL(fileURLWithPath: "/Volumes/Test Disk/测试", isDirectory: true)
+        let local = "/Volumes/Test Disk/测试/bin/opd-hw-check"
+        let system = "/usr/local/bin/opd-hw-check"
+        let fallback = "/opt/opd/bin/opd-hw-check"
+        func lookup(_ executables: Set<String>) -> String? {
+            SystemProbe.findOpdHwCheck(home: home, isExecutable: executables.contains)
+        }
+        expect(lookup([local]) == local, "Find the helper in a custom home directory")
+        expect(lookup([fallback, system, local]) == local, "Prefer the current user's helper")
+        expect(lookup([fallback, system]) == system, "Prefer the system helper over the fallback")
+        expect(lookup([fallback]) == fallback, "Use the fallback when it is the only executable")
+        expect(lookup([]) == nil, "Skip helper telemetry when no executable is available")
+
+        expect(SystemProbe.reportHelperPath(local, home: home) == "~/bin/opd-hw-check",
+               "The report must omit the account directory")
+        expect(SystemProbe.reportHelperPath(system, home: home) == system, "Keep system paths in reports")
+        expect(SystemProbe.reportHelperPath(fallback, home: home) == fallback, "Keep fallback paths in reports")
+        expect(SystemProbe.reportHelperPath(nil, home: home) == nil, "A missing helper stays absent in reports")
+
         // 1. Scoring formulas & numerical guardrails
         expect(abs(ScoringEngine.scoreHigherIsBetter(measured: 100, reference: 100) - 1000.0) < 0.01, "HigherIsBetter reference should be 1000")
         expect(abs(ScoringEngine.scoreHigherIsBetter(measured: 200, reference: 100) - 2000.0) < 0.01, "HigherIsBetter 2x should be 2000")

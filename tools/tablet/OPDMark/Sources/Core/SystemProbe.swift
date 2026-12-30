@@ -80,16 +80,24 @@ public enum SystemProbe {
 
     /// Detect opd-hw-check binary path on OPD2515 tablets.
     public static func findOpdHwCheck() -> String? {
+        let fm = FileManager.default
+        return findOpdHwCheck(home: fm.homeDirectoryForCurrentUser, isExecutable: fm.isExecutableFile(atPath:))
+    }
+
+    static func findOpdHwCheck(home: URL, isExecutable: (String) -> Bool) -> String? {
         let candidates = [
-            "/Users/macos/bin/opd-hw-check",
+            home.appendingPathComponent("bin/opd-hw-check").path,
             "/usr/local/bin/opd-hw-check",
             "/opt/opd/bin/opd-hw-check"
         ]
-        let fm = FileManager.default
-        for c in candidates where fm.isExecutableFile(atPath: c) {
-            return c
+        return candidates.first(where: isExecutable)
+    }
+
+    static func reportHelperPath(_ executable: String?, home: URL) -> String? {
+        if executable == home.appendingPathComponent("bin/opd-hw-check").path {
+            return "~/bin/opd-hw-check"
         }
-        return nil
+        return executable
     }
 
     public static func isOpd2515Hardware() -> Bool {
@@ -172,6 +180,10 @@ public enum SystemProbe {
     // MARK: - Display & SystemInfo collection
 
     public static func collectSystemInfo() -> SystemInfo {
+        collectSystemInfo(opdHwCheck: findOpdHwCheck())
+    }
+
+    static func collectSystemInfo(opdHwCheck: String?) -> SystemInfo {
         let pi = ProcessInfo.processInfo
         let model = sysctlString("hw.model") ?? "Unknown"
         let cpuBrand = sysctlString("machdep.cpu.brand_string") ?? sysctlString("hw.machine") ?? "arm64"
@@ -246,8 +258,7 @@ public enum SystemProbe {
             DispatchQueue.main.sync(execute: gatherDisplay)
         }
 
-        let opdCheck = findOpdHwCheck()
-        let isOpd = isOpd2515Hardware()
+        let isOpd = opdHwCheck != nil || isOpd2515Hardware()
 
         return SystemInfo(
             hostname: Host.current().localizedName ?? pi.hostName,
@@ -275,7 +286,7 @@ public enum SystemProbe {
             display_color_space: dispCSName,
             display_is_p3: dispIsP3,
             is_opd2515: isOpd,
-            opd_hw_check_path: opdCheck
+            opd_hw_check_path: reportHelperPath(opdHwCheck, home: FileManager.default.homeDirectoryForCurrentUser)
         )
     }
 

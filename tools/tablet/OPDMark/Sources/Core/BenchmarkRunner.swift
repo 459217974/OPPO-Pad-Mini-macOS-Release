@@ -106,7 +106,8 @@ public final class BenchmarkRunner: ObservableObject {
         logHandler: ((String) -> Void)? = nil
     ) -> OPDMarkReport {
         let runStart = CFAbsoluteTimeGetCurrent()
-        let sysInfo = SystemProbe.collectSystemInfo()
+        let opdHwCheck = SystemProbe.findOpdHwCheck()
+        let sysInfo = SystemProbe.collectSystemInfo(opdHwCheck: opdHwCheck)
         DispatchQueue.main.async { self.systemInfo = sysInfo }
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("OPDMark-\(getpid())-\(UUID().uuidString.prefix(6))")
@@ -120,7 +121,7 @@ public final class BenchmarkRunner: ObservableObject {
             : nil
         defer { stage?.close() }
 
-        let telemetry = TelemetryMonitor(opdHwCheckPath: sysInfo.opd_hw_check_path)
+        let telemetry = TelemetryMonitor(opdHwCheckPath: opdHwCheck)
         telemetry.start()
 
         let activeCats: [BenchmarkCategory] = BenchmarkCategory.scoredCategories.filter { cat in
