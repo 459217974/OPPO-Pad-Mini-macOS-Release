@@ -556,7 +556,7 @@ public struct OPDHidStateComposer: Sendable {
     private var keyMods: UInt8 = 0
     private var keyModsOwner: Int?
     private var keyTakesShiftFinger = false
-    private var pulse: (mods: UInt8, usage: UInt8)?
+    private var pulse: (mods: UInt8, usage: UInt8, includeHeldModifiers: Bool)?
 
     public init() {}
 
@@ -591,13 +591,13 @@ public struct OPDHidStateComposer: Sendable {
 
     /// Presses a key for a short time on top of the held ones and returns the reports to send, in order.
     @discardableResult
-    public mutating func beginPulse(mods: UInt8, usage: UInt8) -> [OPDHidReport] {
+    public mutating func beginPulse(mods: UInt8, usage: UInt8, includeHeldModifiers: Bool = true) -> [OPDHidReport] {
         let lifts = usage != 0 && held.contains { $0.usage == usage }
         held.removeAll { usage != 0 && $0.usage == usage }
         if held.count >= Self.maxKeys { held.removeFirst() }
         dropKeyMods()
         let ready = effectiveReport()
-        pulse = (mods, usage)
+        pulse = (mods, usage, includeHeldModifiers)
         return (lifts ? [ready] : []) + [effectiveReport()]
     }
 
@@ -617,7 +617,8 @@ public struct OPDHidStateComposer: Sendable {
 
     public func effectiveReport() -> OPDHidReport {
         if let pulse {
-            return OPDHidReport(mods: heldMods | pulse.mods, keys: heldKeys + (pulse.usage != 0 ? [pulse.usage] : []))
+            let mods = pulse.includeHeldModifiers ? heldMods | pulse.mods : pulse.mods
+            return OPDHidReport(mods: mods, keys: heldKeys + (pulse.usage != 0 ? [pulse.usage] : []))
         }
         guard !held.isEmpty else { return OPDHidReport(mods: heldMods, keys: []) }
         return OPDHidReport(mods: heldMods | keyMods | (keyTakesShiftFinger ? Self.shiftBit : 0), keys: heldKeys)

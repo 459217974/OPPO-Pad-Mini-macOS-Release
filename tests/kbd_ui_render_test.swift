@@ -956,6 +956,33 @@ func runManyFingersSuite() {
     down("rshift", 1); up(1); down("cmd_l", 1); up(1)
     shortcut("redo consumes both one-shots", cmd | shift, next: 0)
 
+    // Field buttons send a shortcut followed by an unmodified key.
+    func fieldAction(_ action: OPDMultiTouchKeyView.FieldAction, next: UInt8 = 0,
+                     held: Bool = false, throughFinish: Bool = false) {
+        keyView.sendFieldAction(action) { true }
+        if throughFinish { drainRunLoop { bridge.releaseTimes.count == 2 } }
+        if held { up(1) }
+        down("n", 2); up(2)
+        drainRunLoop { bridge.isIdle && bridge.releaseTimes.count == 3 }
+        let first = action == .clear ? a : OPDHidKey.v
+        let last = action == .clear ? OPDHidKey.backspace : OPDHidKey.enter
+        expectIdle("\(action) held=\(held) throughFinish=\(throughFinish)",
+                   ["\(cmd):\(first)", "0:\(last)", "\(next):\(n)"])
+        keyView.resetAllInputState(sendClear: true)
+    }
+    for action in [OPDMultiTouchKeyView.FieldAction.clear, .pasteAndGo] {
+        down("cmd_l", 1); up(1)
+        fieldAction(action)
+        down("cmd_l", 1)
+        fieldAction(action, held: true)
+        down("cmd_l", 1)
+        fieldAction(action, held: true, throughFinish: true)
+        down("cmd_l", 1); up(1); down("cmd_l", 1); up(1)
+        fieldAction(action, next: cmd)
+        down("lshift", 1); up(1); down("cmd_l", 1); up(1)
+        fieldAction(action, next: shift)
+    }
+
     // A reset in the middle of queued output.
     keyView.sendComboTap(mods: cmd, usage: c)
     keyView.sendComboTap(mods: cmd, usage: n)

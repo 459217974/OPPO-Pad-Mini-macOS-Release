@@ -528,6 +528,9 @@ final class OPDMultiTouchKeyView: NSView {
     // and a letter typed during the gap stays after Backspace or Return.
     func sendFieldAction(_ action: FieldAction, isCurrent: @escaping () -> Bool) {
         guard acceptsKeys else { return }
+        // Reserve Command before a letter can queue behind the two taps.
+        markHeldModifiersUsed(matching: OPDHidMod.cmd)
+        consumeOneShotModifiersAfterKey(matching: OPDHidMod.cmd)
         if action == .clear { clearTypedContext() }
         keyOutputs.append(.fieldStep(action, due: nil, isCurrent: isCurrent))
         runKeyOutputs()
@@ -1589,20 +1592,24 @@ final class OPDMultiTouchKeyView: NSView {
                 keyOutputs.removeFirst()
                 guard acceptsKeys, isCurrent() else { continue }
                 let clear = action == .clear
+                let usage: UInt8
                 if due == nil {
                     let deadline = CACurrentMediaTime() + (clear ? 0.025 : 0.045)
                     keyOutputs.insert(.fieldStep(action, due: deadline, isCurrent: isCurrent), at: 0)
-                    runPulse(mods: OPDHidMod.cmd, usage: clear ? OPDHidKey.a : OPDHidKey.v, hold: Self.minKeyDownSec)
+                    usage = clear ? OPDHidKey.a : OPDHidKey.v
                 } else {
-                    runPulse(mods: 0, usage: clear ? OPDHidKey.backspace : OPDHidKey.enter, hold: Self.minKeyDownSec)
+                    usage = clear ? OPDHidKey.backspace : OPDHidKey.enter
                 }
+                // A finger still on Command must not turn the second tap into a shortcut.
+                runPulse(mods: due == nil ? OPDHidMod.cmd : 0, usage: usage,
+                         hold: Self.minKeyDownSec, includeHeldModifiers: false)
                 return
             }
         }
     }
 
-    private func runPulse(mods: UInt8, usage: UInt8, hold: CFTimeInterval) {
-        hidComposer.beginPulse(mods: mods, usage: usage).forEach(send)
+    private func runPulse(mods: UInt8, usage: UInt8, hold: CFTimeInterval, includeHeldModifiers: Bool = true) {
+        hidComposer.beginPulse(mods: mods, usage: usage, includeHeldModifiers: includeHeldModifiers).forEach(send)
         waitThenRunKeyOutputs(hold) { [weak self] in
             guard let self else { return }
             self.hidComposer.endPulse()

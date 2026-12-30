@@ -276,6 +276,20 @@ func testHidStateComposer() {
     c.endPulse()
     check(c.effectiveReport() == rep(cmd, []), "the pulse lifted it")
     c.clearAll()
+    // A field action keeps its own modifiers, even when fingers change mid-pulse.
+    let option: UInt8 = 0x04
+    c.setHeldMods(option)
+    check(c.beginPulse(mods: cmd, usage: a, includeHeldModifiers: false) == [rep(cmd, [a])], "field shortcut")
+    c.setHeldMods(cmd)
+    c.endPulse()
+    check(c.effectiveReport() == rep(cmd, []), "held Command between taps")
+    check(c.beginPulse(mods: 0, usage: sp, includeHeldModifiers: false) == [rep(0, [sp])], "plain second tap")
+    c.setHeldMods(option)
+    check(c.effectiveReport() == rep(0, [sp]), "field tap ignores a new modifier")
+    c.endPulse()
+    check(c.effectiveReport() == rep(option, []), "restore the current finger")
+    c.clearAll()
+
     // The Chinese/English key sends Shift with no other key.
     check(c.beginPulse(mods: shift, usage: 0) == [rep(shift, [])], "lone Shift pulse was dropped")
     c.endPulse()
