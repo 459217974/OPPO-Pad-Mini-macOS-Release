@@ -69,7 +69,7 @@ struct OPDHardwareMonitorView: View {
     private var row1Gauges: some View {
         let cpuPct = s.cpuTotalUsage * 100.0
         let gpuPct = Double(s.gpuBusyPct)
-        let powerW = abs(Double(s.powerMw)) / 1000.0
+        let powerW = s.batteryDischargeW
         let tempC = max(s.tsensMaxC, 0)
 
         let cpu = gaugeCard(
@@ -89,12 +89,12 @@ struct OPDHardwareMonitorView: View {
             tint: gradientFor(value: gpuPct, warn: 75, crit: 92, base: .mint)
         )
         let power = gaugeCard(
-            title: OPDL10n.s(en: "System Power", zh: "整机功耗"),
-            subtitle: s.chgSusp ? OPDL10n.s(en: "On battery · 4.0 W baseline", zh: "独立电池 · 基准 4.0W") : "SOC \(s.socPct)% · \(s.ibatMa) mA",
-            value: min(powerW, 8.0),
+            title: OPDL10n.s(en: "Battery Drain", zh: "电池放电功率"),
+            subtitle: powerW.isFinite ? "SOC \(s.socPct)% · \(s.ibatMa) mA" : OPDL10n.s(en: "No reading", zh: "暂无读数"),
+            value: powerW.isFinite ? min(powerW, 8.0) : 0,
             maxValue: 8.0,
-            centerText: String(format: "%.1fW", powerW),
-            tint: gradientFor(value: powerW, warn: 4.0, crit: 6.5, base: .green)
+            centerText: opdBatteryDrainText(powerW, compact: true),
+            tint: powerW.isFinite ? gradientFor(value: powerW, warn: 4.0, crit: 6.5, base: .green) : .gray
         )
         let temp = gaugeCard(
             title: OPDL10n.s(en: "TSENS Peak", zh: "TSENS 峰值"),
@@ -214,11 +214,12 @@ struct OPDHardwareMonitorView: View {
                 if history.count >= 2 {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(OPDL10n.s(en: "System Power Trend", zh: "整机功耗趋势"))
+                            Text(OPDL10n.s(en: "Battery Drain Trend", zh: "电池放电趋势"))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(String(format: "%.2f W · %.2fV", abs(Double(s.powerMw)) / 1000.0, Double(s.vbatMv) / 1000.0))
+                            let w = s.batteryDischargeW
+                            Text(w.isFinite ? opdBatteryDrainText(w, compact: false) + String(format: " · %.2f V", Double(s.vbatMv) / 1000.0) : "—")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

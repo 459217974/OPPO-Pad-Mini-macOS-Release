@@ -624,12 +624,9 @@ final class OPDTelemetryStore: ObservableObject {
 
     var menuBarMetricsTitle: String {
         guard showMenuBarMetrics, sample.kernelAvailable else { return "" }
-        let w = abs(Double(sample.powerMw)) / 1000.0
+        let drain = OPDL10n.s(en: "Drain", zh: "放电") + " " + opdBatteryDrainText(sample.batteryDischargeW, compact: true)
         let t = sample.tsensMaxC
-        if t > -50 {
-            return String(format: "%.1fW · %.0f°C", w, t)
-        }
-        return String(format: "%.1fW", w)
+        return t > -50 ? drain + String(format: " · %.0f°C", t) : drain
     }
 }
 
@@ -645,30 +642,33 @@ struct OPDSparklineView: View {
     var body: some View {
         Canvas { ctx, size in
             guard values.count >= 2, size.width > 2, size.height > 2 else { return }
-            let lo = minVal ?? (values.min() ?? 0)
-            let rawHi = maxVal ?? (values.max() ?? 1)
+            let lo = minVal ?? (values.lazy.filter(\.isFinite).min() ?? 0)
+            let rawHi = maxVal ?? (values.lazy.filter(\.isFinite).max() ?? 1)
             let hi = max(rawHi, lo + 0.001)
             let stepX = size.width / CGFloat(values.count - 1)
 
-            var line = Path()
-            for (i, v) in values.enumerated() {
-                let x = CGFloat(i) * stepX
-                let frac = min(max((v - lo) / (hi - lo), 0), 1)
-                let y = size.height - frac * (size.height - 2) - 1
-                if i == 0 { line.move(to: CGPoint(x: x, y: y)) }
-                else { line.addLine(to: CGPoint(x: x, y: y)) }
-            }
-            var area = line
-            area.addLine(to: CGPoint(x: size.width, y: size.height))
-            area.addLine(to: CGPoint(x: 0, y: size.height))
-            area.closeSubpath()
+            for segment in opdSparklineSegments(values) where segment.count >= 2 {
+                var line = Path()
+                for i in segment.indices {
+                        let v = segment[i]
+                    let x = CGFloat(i) * stepX
+                    let frac = min(max((v - lo) / (hi - lo), 0), 1)
+                    let y = size.height - frac * (size.height - 2) - 1
+                    if i == segment.startIndex { line.move(to: CGPoint(x: x, y: y)) }
+                    else { line.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                var area = line
+                area.addLine(to: CGPoint(x: CGFloat(segment.endIndex - 1) * stepX, y: size.height))
+                area.addLine(to: CGPoint(x: CGFloat(segment.startIndex) * stepX, y: size.height))
+                area.closeSubpath()
 
-            ctx.fill(area, with: .linearGradient(
-                Gradient(colors: [color.opacity(fillOpacity), color.opacity(0.02)]),
-                startPoint: CGPoint(x: 0, y: 0),
-                endPoint: CGPoint(x: 0, y: size.height)
-            ))
-            ctx.stroke(line, with: .color(color), lineWidth: 1.5)
+                ctx.fill(area, with: .linearGradient(
+                    Gradient(colors: [color.opacity(fillOpacity), color.opacity(0.02)]),
+                    startPoint: CGPoint(x: 0, y: 0),
+                    endPoint: CGPoint(x: 0, y: size.height)
+                ))
+                ctx.stroke(line, with: .color(color), lineWidth: 1.5)
+            }
         }
     }
 }
@@ -769,8 +769,9 @@ struct OPDPopoverView: View {
     }
 
     private var powerCard: some View {
-        let powerW = abs(Double(s.powerMw)) / 1000.0
-        let charging = s.usbOnline && !s.dischg && !s.chgLimitPaused
+        let powerW = s.batteryDischargeW
+        let charging = powerW.isFinite && s.ibatMa > 0
+        let recentPower = recent40.map(\.powerW)
         return VStack(spacing: 5) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -778,22 +779,25 @@ struct OPDPopoverView: View {
                         Image(systemName: charging ? "bolt.batteryblock.fill" : "battery.75percent")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(charging ? .green : .white.opacity(0.85))
-                        Text(String(format: "%.2f W", powerW))
+                        Text(OPDL10n.s(en: "Drain", zh: "放电") + " " + opdBatteryDrainText(powerW, compact: false))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white)
                             .shadow(color: .black.opacity(0.28), radius: 2, y: 0.5)
                     }
-                    Text("\(s.socPct)% · \(s.ibatMa) mA · \(String(format: "%.2fV", Double(s.vbatMv) / 1000.0))")
+                    Text(powerW.isFinite ? "\(s.socPct)% · \(s.ibatMa) mA · \(String(format: "%.2fV", Double(s.vbatMv) / 1000.0))"
+                         : OPDL10n.s(en: "No battery reading", zh: "暂无电池读数"))
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 OPDSparklineView(
-                    values: recent40.map(\.powerW),
+                    values: recentPower,
                     color: charging ? .green : (powerW > 5.0 ? .orange : .mint),
                     minVal: 0,
-                    maxVal: max((recent40.map(\.powerW).max() ?? 4.0), 4.0)
+                    maxVal: max(recentPower.lazy.filter(\.isFinite).max() ?? 4.0, 4.0)
                 )
                 .frame(width: 112, height: 26)
             }
@@ -803,6 +807,8 @@ struct OPDPopoverView: View {
                 limitPct: Int(s.chgLimitPct),
                 charging: charging
             )
+            .opacity(powerW.isFinite ? 1 : 0)
+            .accessibilityHidden(!powerW.isFinite)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

@@ -11,6 +11,7 @@
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/processor_info.h>
+#include <math.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
@@ -18,7 +19,12 @@
 
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
-@implementation OPDCoreTelemetrySample @end
+@implementation OPDCoreTelemetrySample
+- (double)batteryDischargeW {
+    if (!self.kernelAvailable || !self.batValid || self.vbatMv <= 0 || self.powerMw < 0) return NAN;
+    return (double)self.powerMw / 1000.0;
+}
+@end
 @implementation OPDTelemetryHistoryPoint @end
 
 static constexpr NSUInteger kMaxHistoryPoints = 900; // 15 min @ 1 Hz (~86 KiB)
@@ -461,7 +467,7 @@ static const char *const kTsensNames[49] = {
 
     OPDTelemetryHistoryPoint *pt = [[OPDTelemetryHistoryPoint alloc] init];
     pt.timestamp = [NSDate timeIntervalSinceReferenceDate];
-    pt.powerW = fabs((double)s.powerMw) / 1000.0;
+    pt.powerW = s.batteryDischargeW;
     pt.tsensMaxC = s.tsensMaxC;
     pt.cpuUsagePct = s.cpuTotalUsage * 100.0;
     pt.gpuBusyPct = (double)s.gpuBusyPct;

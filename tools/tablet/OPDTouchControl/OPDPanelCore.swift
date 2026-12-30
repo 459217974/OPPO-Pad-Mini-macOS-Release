@@ -87,6 +87,22 @@ func opdShownSwitch(kernelOn: Bool, savedOn: Bool?) -> (on: Bool, note: String?)
     return (true, OPDL10n.s(en: "Saved as on. The driver may be unavailable. This will take effect at the next startup when the driver is ready. Turn it off here to cancel.", zh: "已保存为开启，但当前没有生效，可能是驱动未就绪。下次开机驱动就绪后会自动开启；不需要的话请在这里关闭。"))
 }
 
+// MARK: - Battery discharge
+
+/// Zero is a valid reading while plugged in. A missing reading has no position on the power scale.
+func opdBatteryDrainText(_ watts: Double, compact: Bool) -> String {
+    guard watts.isFinite, watts >= 0 else { return "—" }
+    if watts > 0 && watts < 0.1 {
+        return String(format: compact ? "%.0fmW" : "%.0f mW", watts * 1000)
+    }
+    return String(format: compact ? "%.1fW" : "%.2f W", watts)
+}
+
+/// Keep the original time indices when a sensor reading is missing.
+func opdSparklineSegments(_ values: [Double]) -> [ArraySlice<Double>] {
+    values.split { !$0.isFinite }
+}
+
 // MARK: - Charger sound
 
 /// A status read reflects the charging-sound choice only if no newer tap has queued a save.

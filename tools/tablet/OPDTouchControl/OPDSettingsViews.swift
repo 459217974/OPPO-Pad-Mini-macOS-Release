@@ -599,8 +599,8 @@ struct OPDPowerSystemSettingsView: View {
             )
 
             Section(OPDL10n.s(en: "Menu Bar Status", zh: "菜单栏状态指示")) {
-                Toggle(OPDL10n.s(en: "Show power & temperature in menu bar", zh: "菜单栏显示精简功耗与温度"), isOn: $telemetry.showMenuBarMetrics)
-                Text(OPDL10n.s(en: "Shows simplified power and temperature in the menu bar (samples every 3 s, paused when idle/locked).", zh: "开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。"))
+                Toggle(OPDL10n.s(en: "Show battery drain and temperature in the menu bar", zh: "菜单栏显示电池放电功率和温度"), isOn: $telemetry.showMenuBarMetrics)
+                Text(OPDL10n.s(en: "Power shows what the battery supplies. USB power is excluded. Readings refresh every 3 seconds and pause when the display sleeps or locks.", zh: "功率只计电池放电，不含 USB 供电。每 3 秒刷新，息屏或锁屏时暂停。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

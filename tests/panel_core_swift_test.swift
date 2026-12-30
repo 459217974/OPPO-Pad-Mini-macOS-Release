@@ -18,6 +18,7 @@ struct PanelCoreSwiftTest {
     static func main() {
         testKernelSwitchPlan()
         testRootOnlySwitch()
+        testBatteryDrain()
         testChargeLimitPct()
         testOrientationHUD()
         testUnlock()
@@ -28,6 +29,21 @@ struct PanelCoreSwiftTest {
             exit(1)
         }
         print("PASS: panel_core_swift_test")
+    }
+
+    static func testBatteryDrain() {
+        for sample in [Double.nan, .infinity, -.infinity, -1] {
+            check(opdBatteryDrainText(sample, compact: true) == "—", "missing discharge measurement")
+        }
+        for (watts, gauge, detail) in [(0.0, "0.0W", "0.00 W"), (0.013, "13mW", "13 mW"),
+                                       (0.099, "99mW", "99 mW"), (0.1, "0.1W", "0.10 W"),
+                                       (4.375, "4.4W", "4.38 W")] {
+            check(opdBatteryDrainText(watts, compact: true) == gauge, "compact \(watts)")
+            check(opdBatteryDrainText(watts, compact: false) == detail, "detail \(watts)")
+        }
+        let runs = opdSparklineSegments([.nan, 0.0, 0.1, .nan, .infinity, 4.0, 2.0, .nan])
+        check(runs.map(\.indices) == [1..<3, 5..<7], "keep time gaps and valid zero readings")
+        check(opdSparklineSegments([.nan, .nan]).isEmpty, "no samples")
     }
 
     static func testKernelSwitchPlan() {

@@ -83,6 +83,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) int32_t vbatMv;
 @property (nonatomic, assign) int32_t ibatMa;
 @property (nonatomic, assign) int32_t powerMw;
+/// Battery discharge in watts, or NaN if voltage or current is unavailable.
+@property (nonatomic, readonly) double batteryDischargeW;
 @property (nonatomic, assign) double batTempC;
 @property (nonatomic, assign) int32_t vbusMv;
 @property (nonatomic, assign) int32_t ibusMa;
@@ -111,7 +113,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface OPDTelemetryHistoryPoint : NSObject
 @property (nonatomic, assign) double timestamp;
-@property (nonatomic, assign) double powerW;
+@property (nonatomic, assign) double powerW; // Same units and validity as batteryDischargeW.
 @property (nonatomic, assign) double tsensMaxC;
 @property (nonatomic, assign) double cpuUsagePct;
 @property (nonatomic, assign) double gpuBusyPct;
