@@ -4,6 +4,7 @@
 #   bash build.sh                 # Build out/OPDMark/OPDMark.app
 #   bash build.sh --test          # Build OPDMark.app AND run host unit tests
 #   bash build.sh --test-only     # Run host unit tests only
+#   bash build.sh --runtime-metal # Compile bundled shader source at runtime
 #   bash build.sh --out <dir>     # Custom output directory
 set -euo pipefail
 
@@ -12,14 +13,16 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 OUT_DIR="$REPO_ROOT/out/OPDMark"
 RUN_BUILD=1
 RUN_TESTS=0
+RUNTIME_METAL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --test)      RUN_TESTS=1; shift ;;
     --test-only) RUN_BUILD=0; RUN_TESTS=1; shift ;;
+    --runtime-metal) RUNTIME_METAL=1; shift ;;
     --out)       OUT_DIR="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--test] [--test-only] [--out <dir>]"
+      echo "Usage: $0 [--test] [--test-only] [--runtime-metal] [--out <dir>]"
       exit 0
       ;;
     *)
@@ -56,6 +59,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
     "$SCRIPT_DIR/Sources/Core/SystemProbe.swift" \
     "$SCRIPT_DIR/Sources/Core/TelemetryMonitor.swift" \
     "$SCRIPT_DIR/Sources/Core/BenchmarkRunner.swift" \
+    "$SCRIPT_DIR/Sources/UI/OPDMarkMenu.swift" \
     "$SCRIPT_DIR/Sources/UI/BenchmarkStageWindow.swift" \
     "$SCRIPT_DIR/Sources/Modules/CPUModule.swift" \
     "$SCRIPT_DIR/Sources/Modules/ComputeModule.swift" \
@@ -89,7 +93,9 @@ if [ "$RUN_BUILD" -eq 1 ]; then
   AIR_FILE="$OUT_DIR/OPDMarkShaders.air"
   METALLIB="$APP/Contents/Resources/OPDMarkShaders.metallib"
   cp "$SCRIPT_DIR/Sources/Shaders/OPDMarkShaders.metal" "$APP/Contents/Resources/OPDMarkShaders.metal"
-  if xcrun -sdk macosx metal -O2 -c "$SCRIPT_DIR/Sources/Shaders/OPDMarkShaders.metal" -o "$AIR_FILE" 2>/dev/null \
+  if [ "$RUNTIME_METAL" -eq 1 ]; then
+    echo "    Using bundled shader source for runtime Metal compilation."
+  elif xcrun -sdk macosx metal -O2 -c "$SCRIPT_DIR/Sources/Shaders/OPDMarkShaders.metal" -o "$AIR_FILE" 2>/dev/null \
      && xcrun -sdk macosx metallib "$AIR_FILE" -o "$METALLIB" 2>/dev/null; then
     echo "    Compiled offline metallib: $METALLIB"
   else
@@ -118,6 +124,7 @@ if [ "$RUN_BUILD" -eq 1 ]; then
     "$SCRIPT_DIR/Sources/Modules/NetworkModule.swift" \
     "$SCRIPT_DIR/Sources/Modules/SystemModule.swift" \
     "$SCRIPT_DIR/Sources/Modules/StressModule.swift" \
+    "$SCRIPT_DIR/Sources/UI/OPDMarkMenu.swift" \
     "$SCRIPT_DIR/Sources/UI/BenchmarkStageWindow.swift" \
     "$SCRIPT_DIR/Sources/UI/OPDMarkAppView.swift" \
     "$SCRIPT_DIR/Sources/UI/MainEntry.swift" \

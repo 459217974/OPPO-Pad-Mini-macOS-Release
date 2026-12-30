@@ -18,20 +18,25 @@ bash build.sh --test
 
 Output bundle: `OPPO-Pad-Mini-macOS-Release/out/OPDMark/OPDMark.app` (gitignored).
 
+The default build includes a precompiled Metal library when the offline compiler is available. Use `bash build.sh --test --runtime-metal` to package shader source alone. The app compiles it on the target device when it loads the shaders.
+
 ---
 
 ## Usage
 
 ### 1. Native SwiftUI Desktop App
+
+Use Command-W to close the active window and Command-Q to quit.
+
 ```bash
-open ../../out/OPDMark/OPDMark.app
+open ../../../out/OPDMark/OPDMark.app
 ```
 Click **Start Suite** (Standard ~2m or Stress ~5m). Optionally load a Mac golden JSON via **Baseline...** to inspect side-by-side ratios, or export JSON via **Export JSON**.
 
 ### 2. Unattended CLI Mode (Recommended for Automation / SSH)
 ```bash
 # Collect golden baseline on real Apple Silicon Mac
-../../out/OPDMark/OPDMark.app/Contents/MacOS/OPDMark \
+../../../out/OPDMark/OPDMark.app/Contents/MacOS/OPDMark \
   --cli --mode standard --json /tmp/mac-golden.json
 
 # Run on OPD2515 (copied to /tmp/OPDMark.app) and compare directly against Mac golden
@@ -45,7 +50,7 @@ Click **Start Suite** (Standard ~2m or Stress ~5m). Optionally load a Mac golden
   --cli --mode stress --json /tmp/opd2515-stress.json
 
 # Compare two existing JSON reports offline
-../../out/OPDMark/OPDMark.app/Contents/MacOS/OPDMark \
+../../../out/OPDMark/OPDMark.app/Contents/MacOS/OPDMark \
   --compare-only /tmp/opd2515.json /tmp/mac-golden.json
 ```
 

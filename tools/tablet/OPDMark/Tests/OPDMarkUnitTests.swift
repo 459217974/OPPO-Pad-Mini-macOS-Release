@@ -2,6 +2,7 @@
 // OPDMark — Shared-source host unit tests covering scoring, checksums, JSON round-trip,
 // comparison diff, hard timeouts, and SKIP non-penalization.
 
+import AppKit
 import Foundation
 
 private var failures = 0
@@ -49,7 +50,23 @@ private func makeMockSysInfo(model: String = "MacBookPro18,3", isOpd: Bool = fal
 
 @main
 struct OPDMarkUnitTestsMain {
+    @MainActor
+    private static func testMainMenu() {
+        let app = NSResponder()
+        let items = OPDMarkMenu.make(for: app).items.flatMap { $0.submenu?.items ?? [] }
+        let quit = items.first { $0.action == #selector(NSApplication.terminate(_:)) }
+        let close = items.first { $0.action == #selector(NSWindow.performClose(_:)) }
+        expect(quit?.keyEquivalent == "q" && quit?.keyEquivalentModifierMask == .command,
+               "Command-Q quits the application")
+        expect(quit?.target === app, "Quit targets the application")
+        expect(close?.keyEquivalent == "w" && close?.keyEquivalentModifierMask == .command,
+               "Command-W closes the active window")
+        expect(close != nil && close?.target == nil, "Close follows the responder chain")
+    }
+
+    @MainActor
     static func main() {
+        testMainMenu()
         let home = URL(fileURLWithPath: "/Volumes/Test Disk/测试", isDirectory: true)
         let local = "/Volumes/Test Disk/测试/bin/opd-hw-check"
         let system = "/usr/local/bin/opd-hw-check"

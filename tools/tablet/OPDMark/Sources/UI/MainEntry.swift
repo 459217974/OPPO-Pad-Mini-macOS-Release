@@ -93,6 +93,7 @@ final class OPDMarkAppDelegate: NSObject, NSApplicationDelegate {
         if options.isCLI {
             runCLIWorkflow()
         } else {
+            NSApp.mainMenu = OPDMarkMenu.make(for: NSApp)
             openMainGUIWindow()
         }
     }
