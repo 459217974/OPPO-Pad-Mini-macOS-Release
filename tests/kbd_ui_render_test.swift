@@ -830,6 +830,25 @@ func runManyFingersSuite() {
         up(1); up(2)
         expectIdle("reset", ["0:\(a)"])
     }
+    // A shortcut uses only its own modifiers. Check the next actual key report.
+    func shortcut(_ name: String, _ mods: UInt8, next: UInt8, held: Bool = false) {
+        keyView.sendComboTap(mods: mods, usage: OPDHidKey.z)
+        if held { up(1) }
+        down("a", 2); up(2)
+        expectIdle(name, ["\(mods):\(OPDHidKey.z)", "\(next):\(a)"])
+        keyView.resetAllInputState(sendClear: true)
+    }
+    down("cmd_l", 1); up(1)
+    shortcut("undo consumes one-shot command", cmd, next: 0)
+    down("cmd_l", 1)
+    shortcut("undo while holding command", cmd, next: 0, held: true)
+    down("cmd_l", 1); up(1); down("cmd_l", 1); up(1)
+    shortcut("undo keeps locked command", cmd, next: cmd)
+    down("lshift", 1); up(1)
+    shortcut("undo keeps unused shift", cmd, next: shift)
+    down("rshift", 1); up(1); down("cmd_l", 1); up(1)
+    shortcut("redo consumes both one-shots", cmd | shift, next: 0)
+
     // A reset in the middle of queued output.
     keyView.sendComboTap(mods: cmd, usage: c)
     keyView.sendComboTap(mods: cmd, usage: n)

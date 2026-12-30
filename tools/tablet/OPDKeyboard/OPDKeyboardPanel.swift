@@ -2285,7 +2285,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func keyboardViewDidRequestEmoji() {
         dismissPopover()
         // Summon macOS native Character Viewer / Emoji Picker (Ctrl + Cmd + Space)
-        keyView.sendComboTap(mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.space, holdSec: 0.018)
+        keyView.sendActionTap(mods: OPDHidMod.ctrl | OPDHidMod.cmd, usage: OPDHidKey.space, holdSec: 0.018)
     }
 
     func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {
@@ -2369,14 +2369,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         case .literal(let str):
             keyboardViewDidTypeUnicodeText(str)
         case .pasteAndGo:
-            keyView.sendComboTap(mods: OPDHidMod.cmd, usage: OPDHidKey.v)
+            keyView.sendActionTap(mods: OPDHidMod.cmd, usage: OPDHidKey.v)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
-                self?.keyView.sendComboTap(mods: 0, usage: OPDHidKey.enter)
+                self?.keyView.sendActionTap(mods: 0, usage: OPDHidKey.enter)
             }
         case .clearField:
-            keyView.sendComboTap(mods: OPDHidMod.cmd, usage: OPDHidKey.a)
+            keyView.sendActionTap(mods: OPDHidMod.cmd, usage: OPDHidKey.a)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                self?.keyView.sendComboTap(mods: 0, usage: OPDHidKey.backspace)
+                self?.keyView.sendActionTap(mods: 0, usage: OPDHidKey.backspace)
                 self?.keyView.clearTypedContext()
             }
         case .openMoreMenu:

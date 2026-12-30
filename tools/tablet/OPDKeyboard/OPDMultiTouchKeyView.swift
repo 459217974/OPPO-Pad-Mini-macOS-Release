@@ -511,6 +511,13 @@ final class OPDMultiTouchKeyView: NSView {
     func suspendAudio() { soundEngine.suspend() }
 
     func sendComboTap(mods: UInt8, usage: UInt8, holdSec: Double? = nil) {
+        markHeldModifiersUsed(matching: mods)
+        consumeOneShotModifiersAfterKey(matching: mods)
+        enqueueQuickTap(mods: mods, usage: usage, holdSec: holdSec)
+    }
+
+    /// These modifiers implement a panel action and are independent of the user's shortcut.
+    func sendActionTap(mods: UInt8, usage: UInt8, holdSec: Double? = nil) {
         enqueueQuickTap(mods: mods, usage: usage, holdSec: holdSec)
     }
 
@@ -856,14 +863,7 @@ final class OPDMultiTouchKeyView: NSView {
         visualHoldFrames[cell.spec.id] = cell.frame
         scheduleVisualHoldCleanup()
 
-        // Mark any physically held modifier as used in a physical chord
-        for (otherID, var other) in contacts {
-            if case .modifier = other.spec.role {
-                other.usedModifierAsChord = true
-                other.chordSlideTargetID = nil
-                contacts[otherID] = other
-            }
-        }
+        markHeldModifiersUsed()
 
         // Sync Shift state into engine before rollover evaluation
         stateMachine.shiftEngaged = (modifierTracker.state(for: OPDHidMod.shift) != .off) || contacts.values.contains { $0.heldModBit == OPDHidMod.shift }
@@ -1472,6 +1472,17 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func isCmdVisuallyEngaged() -> Bool {
         modifierTracker.state(for: OPDHidMod.cmd) != .off || contacts.values.contains { $0.heldModBit == OPDHidMod.cmd }
+    }
+
+    private func markHeldModifiersUsed(matching mask: UInt8 = .max) {
+        for (id, var contact) in contacts where contact.heldModBit & mask != 0 {
+            contact.usedModifierAsChord = true
+            if let target = contact.chordSlideTargetID, let cell = cellByID[target] {
+                invalidateKeyRect(cell.frame)
+            }
+            contact.chordSlideTargetID = nil
+            contacts[id] = contact
+        }
     }
 
     private func consumeOneShotModifiersAfterKey(matching mask: UInt8 = .max) {
