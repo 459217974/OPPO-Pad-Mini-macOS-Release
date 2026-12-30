@@ -169,6 +169,7 @@ struct KeyboardFocusCoreTest {
         testPasswordLayout()
         testManualShow()
         testManualDismissal()
+        testDismissedWindowRetap()
         testUserChoices()
         testLift()
         testTapFocusRetry()
@@ -379,6 +380,26 @@ struct KeyboardFocusCoreTest {
         var n = Monitor()
         n.manualDismissal.begin()
         check(n.look(.unavailable, lockHolder) == .keep && n.manualDismissal.isActive, "no element")
+    }
+
+    static func testDismissedWindowRetap() {
+        var pin = OPDFocusPin()
+        let home = CGRect(x: 95, y: 124, width: 466, height: 88)
+        let point = CGPoint(x: home.midX, y: home.midY)
+        func area(_ frame: CGRect?, id: UInt = 8, editable: Bool = true) -> OPDSystemFocus {
+            .element(OPDFocusElement(owner: .app, role: "AXTextArea", isEditable: editable, frame: frame, identity: id))
+        }
+        pin.begin()
+        check(!pin.containsRetap(area(home), at: point), "a dismissal has to know its field")
+        check(pin.observe(8), "remember the dismissed field")
+        check(!pin.containsRetap(area(home.offsetBy(dx: 0, dy: 171)), at: point), "outside the raised field")
+        check(pin.containsRetap(area(home), at: point), "inside the same field after its window returns")
+        check(!pin.containsRetap(area(home, id: 9), at: point), "different field")
+        check(!pin.containsRetap(area(home, editable: false), at: point), "read-only text")
+        check(!pin.containsRetap(area(nil), at: point), "missing frame")
+        check(!pin.containsRetap(.unknown, at: point), "unconfirmed focus")
+        pin.end()
+        check(!pin.containsRetap(area(home), at: point), "expired dismissal")
     }
 
     static func testUserChoices() {

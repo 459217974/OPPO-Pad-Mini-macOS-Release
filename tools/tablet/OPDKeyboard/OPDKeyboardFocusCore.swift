@@ -325,6 +325,15 @@ struct OPDFocusPin: Equatable, Sendable {
         element = nil
     }
 
+    /// Only a tap inside the current frame of the dismissed field can confirm a missed hit.
+    func containsRetap(_ focus: OPDSystemFocus, at point: CGPoint) -> Bool {
+        guard isActive, case .element(let field) = focus, element == field.identity,
+              field.owner == .app, field.kind == .normal, field.isEditable,
+              field.role == "AXTextField" || field.role == "AXTextArea",
+              let frame = field.frame, frame.width > 1, frame.height > 1 else { return false }
+        return frame.contains(point)
+    }
+
     /// A look found `element`. Returns whether the choice still holds.
     mutating func observe(_ element: UInt) -> Bool {
         guard isActive else { return false }
