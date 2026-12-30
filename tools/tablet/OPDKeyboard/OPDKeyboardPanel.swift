@@ -2073,6 +2073,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         return false
     }
 
+    /// A remote status lists the keyboard first, followed by any popover and edge capsule.
+    var visibleDockedFrame: NSRect? {
+        guard isVisible, presentationMode == .docked, opdBuiltinNSScreen() != nil else { return nil }
+        if isRunning { return panel.isVisible ? panel.frame : nil }
+        guard let status = mirroredStatus, status.isVisible,
+              status.presentationMode == presentationMode.rawValue,
+              let frame = status.frames.first?.rect, frame == computeDesktopFrame() else { return nil }
+        return frame
+    }
+
     var currentPanelFrame: NSRect { panel.frame }
 
     /// The docked or floating frame, lifted above the field of a system prompt, whose window cannot make room itself.

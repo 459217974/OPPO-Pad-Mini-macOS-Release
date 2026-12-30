@@ -2,6 +2,7 @@
 // Pure decisions of the control center (no AppKit, SwiftUI or IOKit), compiled into the app and into
 // tests/panel_core_swift_test.swift.
 
+import CoreGraphics
 import Foundation
 
 // MARK: - Kernel switches kept by opd-unlockd
@@ -85,6 +86,15 @@ func opdSavedSwitches(_ status: [String: Any]?) -> [OPDKernelSwitch: Bool] {
 func opdShownSwitch(kernelOn: Bool, savedOn: Bool?) -> (on: Bool, note: String?) {
     guard !kernelOn, savedOn == true else { return (kernelOn, nil) }
     return (true, OPDL10n.s(en: "Saved as on. The driver may be unavailable. This will take effect at the next startup when the driver is ready. Turn it off here to cancel.", zh: "已保存为开启，但当前没有生效，可能是驱动未就绪。下次开机驱动就绪后会自动开启；不需要的话请在这里关闭。"))
+}
+
+/// The form and the docked keyboard use AppKit screen coordinates.
+func opdKeyboardFormInset(_ form: CGRect, docked: CGRect?) -> CGFloat {
+    let gap: CGFloat = 8
+    let minimumViewport: CGFloat = 44
+    guard let docked, !form.intersection(docked).isEmpty, docked.minY <= form.minY + gap,
+          docked.maxY < form.maxY else { return 0 }
+    return max(0, min(docked.maxY - form.minY + gap, form.height - minimumViewport))
 }
 
 // MARK: - Battery discharge

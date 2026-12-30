@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for OPDPanelCore.swift, the pure decisions of the control center.
 
+import CoreGraphics
 import Foundation
 
 @MainActor private var failures = 0
@@ -19,6 +20,7 @@ struct PanelCoreSwiftTest {
         testKernelSwitchPlan()
         testRootOnlySwitch()
         testBatteryDrain()
+        testKeyboardFormInset()
         testChargeLimitPct()
         testOrientationHUD()
         testUnlock()
@@ -29,6 +31,26 @@ struct PanelCoreSwiftTest {
             exit(1)
         }
         print("PASS: panel_core_swift_test")
+    }
+
+    static func testKeyboardFormInset() {
+        let page = CGRect(x: 340, y: 121, width: 750, height: 584)
+        let keys = CGRect(x: 140, y: 6, width: 980, height: 281)
+        check(opdKeyboardFormInset(page, docked: keys) == 174, "keyboard top 287, page bottom 121, gap 8")
+        for center in [587, 632, 677] {
+            let clear = 553 - center + Int(opdKeyboardFormInset(page, docked: keys))
+            check(clear >= 8, "shortcut label above the keyboard")
+        }
+        check(opdKeyboardFormInset(page.offsetBy(dx: 0, dy: 60), docked: keys) == 114, "move above keyboard")
+        check(opdKeyboardFormInset(page.offsetBy(dx: 810, dy: 0), docked: keys) == 0, "no horizontal overlap")
+        check(opdKeyboardFormInset(page.offsetBy(dx: 0, dy: 166), docked: keys) == 0, "just touching")
+        check(opdKeyboardFormInset(page, docked: nil) == 0, "no keyboard")
+        check(opdKeyboardFormInset(.zero, docked: keys) == 0, "not laid out")
+        check(opdKeyboardFormInset(page, docked: keys.offsetBy(dx: 0, dy: 220)) == 0, "interior overlay")
+        let small = CGRect(x: 100, y: 0, width: 350, height: 300)
+        check(opdKeyboardFormInset(small, docked: keys) == 256, "leave a usable row")
+        check(opdKeyboardFormInset(page.offsetBy(dx: 0, dy: -121), docked: keys) == 295,
+              "form touches the bottom of the display")
     }
 
     static func testBatteryDrain() {

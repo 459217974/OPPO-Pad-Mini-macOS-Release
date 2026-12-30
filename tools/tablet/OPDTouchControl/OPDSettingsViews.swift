@@ -71,7 +71,64 @@ struct OPDTouchSettingsView: View {
 // MARK: - 2. Virtual Keyboard
 
 @available(macOS 26.0, *)
+private struct OPDKeyboardFormBounds: NSViewRepresentable {
+    @Binding var rect: CGRect
+
+    final class Probe: NSView {
+        var report: ((CGRect) -> Void)?
+        private var pending = false
+
+        private let windowEvents = [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
+                                    NSWindow.didChangeScreenNotification]
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if let window {
+                let center = NotificationCenter.default
+                center.removeObserver(self, name: NSView.frameDidChangeNotification, object: self)
+                for name in windowEvents {
+                    center.removeObserver(self, name: name, object: window)
+                }
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            guard let window else { return }
+            postsFrameChangedNotifications = true
+            center.addObserver(self, selector: #selector(changed), name: NSView.frameDidChangeNotification, object: self)
+            for name in windowEvents {
+                center.addObserver(self, selector: #selector(changed), name: name, object: window)
+            }
+            measure()
+        }
+
+        @objc private func changed(_ note: Notification) { measure() }
+
+        func measure() {
+            guard !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending = false
+                guard let window = self.window else { return }
+                self.report?(window.convertToScreen(self.convert(self.bounds, to: nil)))
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+
+    func updateNSView(_ view: Probe, context: Context) {
+        view.report = { if rect != $0 { rect = $0 } }
+        view.measure()
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDKeyboardSettingsView: View {
+    @State private var formRect = CGRect.zero
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
     @State private var trusted = false
@@ -184,6 +241,9 @@ struct OPDKeyboardSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .padding(.bottom, opdKeyboardFormInset(formRect, docked: kbd.visibleDockedFrame))
+        // Measure the full page so the inset cannot shrink its own input.
+        .background(OPDKeyboardFormBounds(rect: $formRect).allowsHitTesting(false))
         .onAppear { trusted = kbd.isAccessibilityTrusted }
         .onChange(of: kbd.isAccessibilityTrusted) { _, now in trusted = now }
         // System Settings is in front while the permission is granted.
