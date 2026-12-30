@@ -1970,7 +1970,99 @@ static void testTrackpadContactReplacement() {
     }
 }
 
+static void testTrackpadTwoFingerTapTravel() {
+    // Either contact can keep moving as its partner lifts. A stationary
+    // centroid is also possible when the fingers move in opposite directions.
+    for (int side = 0; side < 2; ++side) {
+        for (int extra = 0; extra <= 1; ++extra) {
+            for (int sequence = 0; sequence < 5; ++sequence) {
+                TouchGestureEngine g;
+                initGestureEngine(g);
+                g.cfg.enableTwoFingerPinch = false;
+                int32_t xs[] = {660, 800}, ys[] = {1000, 1000}, ids[] = {3, 1};
+                uint32_t ms = 1000;
+                auto frame = [&](uint32_t n, int32_t a, int32_t b) {
+                    ys[side] = 1000 + a;
+                    ys[1 - side] = 1000 + b;
+                    const int i = n == 1u ? side : 0;
+                    ms += 8;
+                    return processGestureFrame(g, kModeTrackpad, n, xs + i, ys + i, ids + i, ms);
+                };
+                const int32_t d = g.cfg.twoTapMaxMovePx + extra;
+                frame(sequence == 4 ? 1u : 2u, 0, 0);
+                if (sequence < 2) {
+                    frame(2, 6, 6);
+                    frame(2, 12, 12);
+                    if (sequence == 0) frame(1, 18, 0);
+                    frame(1, d, 0);
+                } else if (sequence < 4) {
+                    frame(2, d, -d);
+                    frame(2, 0, 0);
+                    if (sequence == 2) frame(1, 0, 0);
+                } else {
+                    frame(2, d, 0);
+                }
+                const auto up = frame(0, 0, 0);
+                assert(!g.stats.scrollSteps && !g.stats.pinchSteps);
+                assert(up.keyAction == kGestKeyNone && up.emitTrackpad == !extra);
+                assert(up.buttons == (extra ? 0u : 2u));
+                assert((g.lastTwoTapUpMs != 0u) == !extra);
+                const auto released = processGestureTick(g, ms + 40);
+                assert(released.emitTrackpad == !extra && !released.buttons);
+            }
+        }
+    }
+}
+
+static void testTrackpadTapLandingPoints() {
+    // Rejoining the same pair must keep both landing points. A grip can
+    // leave and return independently, including after the pair lifts.
+    const struct Route {
+        bool singleFirst;
+        int32_t excursion, end;
+        bool withinLimit;
+    } routes[] = {
+        {false, 24, -17, true}, {false, 41, 0, false},
+        {true, 24, -17, true}, {true, 40, 0, true}, {true, 41, 0, false}
+    };
+    const int32_t returns[] = {0, 40, 41, 160};
+    for (const auto &route : routes) for (int32_t shift : returns) for (int grip = 0; grip < 2; ++grip) {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        uint32_t ms = 1000;
+        auto frame = [&](unsigned n, int32_t dy, int32_t shiftY, bool held) {
+            int32_t xs[] = {640, 880, 0}, ys[] = {1000 + dy, 1000 + shiftY, 0}, ids[] = {3, 1, 0};
+            if (held) {
+                xs[n] = 3;
+                ys[n] = 880;
+                ids[n++] = 4;
+            }
+            ms += 8;
+            auto out = processGestureFrame(g, kModeTrackpad, n, xs, ys, ids, ms);
+            assert(out.keyAction == kGestKeyNone && !out.scrollV && !out.scrollH);
+            return out;
+        };
+        frame(route.singleFirst ? 1 : 2, 0, 0, grip);
+        frame(1, route.excursion, 0, false);
+        frame(1, route.end, 0, grip);
+        if (route.singleFirst) {
+            frame(2, route.end, 0, grip);
+            frame(1, route.end, 0, grip);
+        }
+        frame(2, route.end, shift, grip);
+        auto up = frame(0, 0, 0, grip);
+        bool tap = route.withinLimit && shift <= g.cfg.twoTapMaxMovePx;
+        assert(up.emitTrackpad == tap && up.buttons == (tap ? 2u : 0u));
+        assert(!g.stats.taps && g.stats.rclicks == (tap ? 1u : 0u));
+        frame(0, 0, 0, false);
+        processGestureTick(g, ms + 40);
+        assert(!gestureNeedsTick(g) && !g.heldButtons && !g.pulseButton);
+    }
+}
+
 int main() {
+    testTrackpadTapLandingPoints();
+    testTrackpadTwoFingerTapTravel();
     testTrackpadContactReplacement();
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();

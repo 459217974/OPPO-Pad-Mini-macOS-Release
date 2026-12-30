@@ -658,6 +658,9 @@ struct TouchGestureEngine {
     bool     twoFingerActionSent;
     uint8_t  trackpadTapSlots;   // Original contact set, or zero after replacement
     bool     tapDragMoved;
+    bool     twoTapMovedTooFar;
+    int16_t  twoTapX[kMaxContacts];
+    int16_t  twoTapY[kMaxContacts];
     uint32_t lastTwoTapUpMs;
     int32_t  lastTwoTapUpX;
     int32_t  lastTwoTapUpY;
@@ -725,6 +728,7 @@ inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.pulseButton = 0;
     g.twoPinchActive = false;
     g.twoFingerActionSent = false;
+    g.twoTapMovedTooFar = false;
     g.trackpadTapSlots = 0;
     g.tapDragMoved = false;
     g.threeActive = false;
@@ -1582,6 +1586,8 @@ inline GestureOutput processGestureFrame(
 
     static_assert(kMaxContacts <= 8, "Trackpad tap slots must fit in a byte");
     const uint8_t slots = static_cast<uint8_t>(curRawMask & ~g.edgeRejectedMask);
+    // A returning slot keeps its first landing point until all fingers lift.
+    const uint8_t seenTapSlots = g.prevFingers ? g.trackpadTapSlots : 0u;
     // Epoch start: 0 -> N fingers
     if (count > 0u && g.prevFingers == 0u) {
         g.downMs = nowMs;
@@ -1596,6 +1602,7 @@ inline GestureOutput processGestureFrame(
         g.twoPinchActive = false;
         g.twoFingerActionSent = false;
         g.trackpadTapSlots = slots;
+        g.twoTapMovedTooFar = false;
         g.tapDragMoved = false;
         if (count == 2u && pxs && pys) {
             g.twoStartSpan = iabs32(pxs[1] - pxs[0]) + iabs32(pys[1] - pys[0]);
@@ -1793,7 +1800,6 @@ inline GestureOutput processGestureFrame(
         }
         const bool replaced = g.peakFingers <= 2u && count && g.prevFingers && !sameSet &&
                               (!(slots & participants) || (slots & ~g.trackpadTapSlots));
-        if (joining && g.maxTravel > g.cfg.twoTapMaxMovePx) g.trackpadTapSlots = 0;
         const bool relay = g.tapDragging && lifting;
         if (replaced || relay) {
             g.trackpadTapSlots = 0;
@@ -1806,8 +1812,6 @@ inline GestureOutput processGestureFrame(
             g.twoPinchActive = false;
         }
         if (lifting && g.liftLocked) {
-            // Measure the remaining finger from its own position. Keep
-            // any travel that already disqualified the two-finger tap.
             g.startCx = cx;
             g.startCy = cy;
         }
@@ -1864,7 +1868,7 @@ inline GestureOutput processGestureFrame(
                     g.stats.taps++;
                     buttonChanged = true;
                 }
-            } else if (g.peakFingers == 2u && dur <= g.cfg.twoTapMaxDurMs && g.maxTravel <= g.cfg.twoTapMaxMovePx) {
+            } else if (g.peakFingers == 2u && dur <= g.cfg.twoTapMaxDurMs && !g.twoTapMovedTooFar) {
                 // Item 10: Two-finger double-tap -> Smart Zoom (else 2-finger tap -> Right Click)
                 const bool isDbl2f = g.cfg.enableSmartZoom && g.lastTwoTapUpMs != 0u &&
                                      (nowMs - g.lastTwoTapUpMs) <= 360u &&
@@ -1929,6 +1933,17 @@ inline GestureOutput processGestureFrame(
         uint32_t sl = static_cast<uint32_t>(fids[i]);
         g.prevSlotLx[sl] = pxs[i];
         g.prevSlotLy[sl] = pys[i];
+
+        // A changing centroid cannot measure a two-finger tap. Keep each
+        // contact's landing point across joins, staggered lifts and reordering.
+        if (!g.trackpadTapSlots || g.peakFingers > 2u || g.twoTapMovedTooFar) continue;
+        if (!(seenTapSlots & (1u << sl))) {
+            g.twoTapX[sl] = static_cast<int16_t>(pxs[i]);
+            g.twoTapY[sl] = static_cast<int16_t>(pys[i]);
+        } else if (iabs32(pxs[i] - g.twoTapX[sl]) > g.cfg.twoTapMaxMovePx ||
+                   iabs32(pys[i] - g.twoTapY[sl]) > g.cfg.twoTapMaxMovePx) {
+            g.twoTapMovedTooFar = true;
+        }
     }
 
     const uint8_t effButtons = static_cast<uint8_t>(g.heldButtons | g.pulseButton);
