@@ -656,6 +656,8 @@ struct TouchGestureEngine {
     int32_t  twoPinchAnchorSpan;
     bool     twoPinchActive;
     bool     twoFingerActionSent;
+    uint8_t  trackpadTapSlots;   // Original contact set, or zero after replacement
+    bool     tapDragMoved;
     uint32_t lastTwoTapUpMs;
     int32_t  lastTwoTapUpX;
     int32_t  lastTwoTapUpY;
@@ -723,6 +725,8 @@ inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.pulseButton = 0;
     g.twoPinchActive = false;
     g.twoFingerActionSent = false;
+    g.trackpadTapSlots = 0;
+    g.tapDragMoved = false;
     g.threeActive = false;
     g.threeDragging = false;
     g.threeFired = false;
@@ -1576,6 +1580,8 @@ inline GestureOutput processGestureFrame(
         g.liftLocked = false;
     }
 
+    static_assert(kMaxContacts <= 8, "Trackpad tap slots must fit in a byte");
+    const uint8_t slots = static_cast<uint8_t>(curRawMask & ~g.edgeRejectedMask);
     // Epoch start: 0 -> N fingers
     if (count > 0u && g.prevFingers == 0u) {
         g.downMs = nowMs;
@@ -1589,6 +1595,8 @@ inline GestureOutput processGestureFrame(
         g.startedAtRightEdge = (count == 2u && cx >= (logMaxX - 180));
         g.twoPinchActive = false;
         g.twoFingerActionSent = false;
+        g.trackpadTapSlots = slots;
+        g.tapDragMoved = false;
         if (count == 2u && pxs && pys) {
             g.twoStartSpan = iabs32(pxs[1] - pxs[0]) + iabs32(pys[1] - pys[0]);
             g.twoPinchAnchorSpan = g.twoStartSpan;
@@ -1637,6 +1645,7 @@ inline GestureOutput processGestureFrame(
         if (tr > g.maxTravel) g.maxTravel = tr;
 
         if (count == 1u) {
+            if (g.tapDragging && tr >= g.cfg.jitterDeadbandPx) g.tapDragMoved = true;
             if (g.liftLocked) {
                 // Suppress residual 1-finger cursor drift during staggered multi-finger liftoff
                 resetTrackpadAnchor(g);
@@ -1775,18 +1784,39 @@ inline GestureOutput processGestureFrame(
     } else if (count != g.prevFingers || paused || !sameSet) {
         g.accMoveX = g.accMoveY = 0;
         resetTrackpadAnchor(g);
-        if (count != 2u) {
+        // A tap can gain a second finger once. Preserve that pair across
+        // staggered lifts so a third slot cannot inherit the tap.
+        const bool joining = count == 2u && g.prevFingers == 1u;
+        const bool lifting = count == 1u && g.prevFingers == 2u;
+        if (joining && g.trackpadTapSlots == participants && (slots & participants)) {
+            g.trackpadTapSlots = slots;
+        }
+        const bool replaced = g.peakFingers <= 2u && count && g.prevFingers && !sameSet &&
+                              (!(slots & participants) || (slots & ~g.trackpadTapSlots));
+        const bool relay = g.tapDragging && lifting;
+        if (replaced || relay) {
+            g.trackpadTapSlots = 0;
+            g.lastTapUpMs = g.lastTwoTapUpMs = 0u;
+            g.startedAtBottom = false;
+        }
+        if (count != 2u || replaced) {
             g.accScrollX = g.accScrollY = 0;
             g.velHistCount = 0;
             g.twoPinchActive = false;
         }
-        if (count == 2u && g.prevFingers == 1u) {
+        if (lifting && g.liftLocked) {
+            // Measure the remaining finger from its own position. Keep
+            // any travel that already disqualified the two-finger tap.
+            g.startCx = cx;
+            g.startCy = cy;
+        }
+        if (replaced || relay || joining) {
             g.startCx = cx;
             g.startCy = cy;
             g.maxTravel = 0;
             g.motionUnlocked = false;
-            g.startedAtRightEdge = (cx >= (logMaxX - 180));
-            if (pxs && pys) {
+            g.startedAtRightEdge = !replaced && cx >= (logMaxX - 180);
+            if (count == 2u && pxs && pys) {
                 g.twoStartSpan = iabs32(pxs[1] - pxs[0]) + iabs32(pys[1] - pys[0]);
                 g.twoPinchAnchorSpan = g.twoStartSpan;
             }
@@ -1803,7 +1833,7 @@ inline GestureOutput processGestureFrame(
         const uint32_t dur = nowMs - g.downMs;
         if (g.tapDragging) {
             g.tapDragging = false;
-            if (g.cfg.enableDragLock && g.maxTravel >= g.cfg.jitterDeadbandPx) {
+            if (g.cfg.enableDragLock && g.tapDragMoved) {
                 // Item 4: Hold button for 420 ms grace window so user can relay-drag!
                 g.dragLockPending = true;
                 g.dragLockExpireMs = nowMs + 420u;
@@ -1811,7 +1841,7 @@ inline GestureOutput processGestureFrame(
                 g.heldButtons &= static_cast<uint8_t>(~0x01u);
                 buttonChanged = true;
             }
-        } else if (!g.gestureFired && !g.twoPinchActive && !g.threeFired && !g.fourActive && out.keyAction == kGestKeyNone) {
+        } else if (g.trackpadTapSlots && !g.gestureFired && !g.twoPinchActive && !g.threeFired && !g.fourActive && out.keyAction == kGestKeyNone) {
             if (g.peakFingers == 1u && dur <= g.cfg.tapMaxDurMs && g.maxTravel <= g.cfg.tapMaxMovePx) {
                 // Item 5: Corner Secondary Click (bottom-left=1, bottom-right=2) in logical screen space
                 const int32_t cornerW = (logMaxX + 1) / 4;

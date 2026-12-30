@@ -1820,7 +1820,130 @@ static void testRadialGesturesAndCancellation() {
     }
 }
 
+static void testTrackpadContactReplacement() {
+    // A stays down while B lifts and C lands in one scan. A repeated
+    // stationary sample must not turn the new span into a pinch or swipe.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.enableTwoFingerPinch = mode != 2;
+        int32_t xs[] = {550, 860}, ys[] = {800, 800}, ids[] = {0, 1};
+        auto frame = [&](uint32_t count, uint32_t ms) {
+            return processGestureFrame(g, kModeTrackpad, count, xs, ys, ids, ms);
+        };
+        frame(2, 1000);
+        xs[1] = 1270;
+        ids[1] = 2;
+        for (uint32_t i = 0; i <= mode; ++i) {
+            auto change = frame(2, 1008 + i * 8);
+            assert(!change.emitTrackpad && change.keyAction == kGestKeyNone);
+        }
+        auto lift = frame(0, 1040);
+        assert(!lift.emitTrackpad && lift.keyAction == kGestKeyNone);
+        frame(2, 1080);
+        auto tap = frame(0, 1104);
+        assert(tap.emitTrackpad && tap.buttons == 2u);
+    }
+
+    for (unsigned moved = 0; moved < 2; ++moved) {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.enableDragLock = true;
+        int32_t x = 550, y = 800, id = 0;
+        auto frame = [&](uint32_t count, uint32_t ms) {
+            return processGestureFrame(g, kModeTrackpad, count, &x, &y, &id, ms);
+        };
+        frame(1, 1000);
+        frame(0, 1032);
+        processGestureTick(g, 1064);
+        auto down = frame(1, 1100);
+        assert(down.buttons == 1u);
+        if (moved) x += 60;
+        frame(1, 1108);
+        id = 1;
+        x = 1270;
+        auto changed = frame(1, 1116);
+        auto repeated = frame(1, 1124);
+        assert(!changed.emitTrackpad && !repeated.emitTrackpad && g.heldButtons == 1u);
+        auto lift = frame(0, 1132);
+        assert(g.dragLockPending == bool(moved));
+        if (moved) {
+            assert(!lift.emitTrackpad);
+            auto up = processGestureTick(g, 1552);
+            assert(up.emitTrackpad && up.buttons == 0u);
+        } else {
+            assert(lift.emitTrackpad && lift.buttons == 0u);
+        }
+    }
+
+    // A genuine two-finger tap can end with consecutive samples of either
+    // remaining finger. A third identity or real movement cancels the tap.
+    for (unsigned side = 0; side < 2; ++side) {
+        for (unsigned mode = 0; mode < 6; ++mode) {
+            TouchGestureEngine g;
+            initGestureEngine(g);
+            int32_t xs[] = {550, 860}, ys[] = {800, 800}, ids[] = {0, 1};
+            uint32_t ms = 1000;
+            auto frame = [&](uint32_t n) {
+                ms += 8;
+                auto out = processGestureFrame(g, kModeTrackpad, n, xs, ys, ids, ms);
+                assert(out.keyAction == kGestKeyNone);
+                return out;
+            };
+            if (mode == 5) {
+                ids[0] = 2;
+                frame(1);
+                ids[0] = 0;
+            }
+            frame(2);
+            xs[0] = xs[side];
+            ids[0] = mode == 2 ? 2 : static_cast<int32_t>(side);
+            frame(1);
+            if (mode == 3) xs[0] += g.cfg.twoTapMaxMovePx + 1;
+            frame(1);
+            if (mode == 1 || mode == 4) {
+                ids[1] = mode == 1 ? 1 - ids[0] : 2;
+                xs[1] = side ? 550 : 860;
+                frame(2);
+            }
+            auto up = frame(0);
+            assert(up.emitTrackpad == (mode <= 1));
+            assert(up.buttons == (mode <= 1 ? 2u : 0u));
+        }
+    }
+
+    // During an overlapping handoff the two-finger centroid is not pointer motion.
+    for (unsigned moved = 0; moved < 2; ++moved) {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.enableDragLock = true;
+        int32_t xs[] = {550, 1270}, ys[] = {800, 800}, ids[] = {0, 1};
+        auto frame = [&](uint32_t count, uint32_t ms) {
+            return processGestureFrame(g, kModeTrackpad, count, xs, ys, ids, ms);
+        };
+        frame(1, 1000);
+        frame(0, 1032);
+        processGestureTick(g, 1064);
+        frame(1, 1100);
+        if (moved) xs[0] += 100;
+        frame(1, 1116);
+        frame(1, 1160);
+        frame(2, 1192);
+        frame(2, 1200);
+        xs[1] += 60;
+        auto shift = frame(2, 1208);
+        assert(!shift.scrollH && !shift.scrollV && shift.keyAction == kGestKeyNone);
+        xs[0] = xs[1];
+        ids[0] = ids[1];
+        frame(1, 1216);
+        frame(1, 1224);
+        frame(0, 1232);
+        assert(g.dragLockPending == bool(moved));
+    }
+}
+
 int main() {
+    testTrackpadContactReplacement();
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
     testClampingAndDescriptorLayout();
