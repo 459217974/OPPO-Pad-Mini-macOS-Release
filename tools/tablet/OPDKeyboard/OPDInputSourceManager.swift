@@ -146,6 +146,12 @@ final class OPDInputSourceManager: ObservableObject {
 
     private func stepGlobeHop(targetID: String, remainingHops: Int, gen: UInt64, hidGlobe: @escaping () -> Void) {
         guard globeHopGeneration == gen else { return }
+        let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
+        let curID = curRef.flatMap { self.stringProperty($0, key: kTISPropertyInputSourceID) } ?? ""
+        if curID == targetID {
+            self.refresh()
+            return
+        }
         if remainingHops <= 0 {
             _ = selectInputSource(id: targetID)
             return
@@ -153,12 +159,6 @@ final class OPDInputSourceManager: ObservableObject {
         hidGlobe()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
             guard let self, self.globeHopGeneration == gen else { return }
-            let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
-            let curID = curRef.flatMap { self.stringProperty($0, key: kTISPropertyInputSourceID) } ?? ""
-            if curID == targetID {
-                self.refresh()
-                return
-            }
             self.stepGlobeHop(targetID: targetID, remainingHops: remainingHops - 1, gen: gen, hidGlobe: hidGlobe)
         }
     }
