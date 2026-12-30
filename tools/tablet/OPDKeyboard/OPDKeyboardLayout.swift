@@ -770,7 +770,7 @@ enum OPDKeyboardLayoutBuilder {
                 shiftedLabel: label,
                 flickLabel: flickLbl,
                 flickUsage: nil,
-                flickShift: false,
+                flickShift: flickLbl != nil,
                 variants: []
             ),
             style: .standard,

@@ -1143,6 +1143,35 @@ func runShiftSuite() {
                   "Caps Lock must leave letter case to the keyboard layout")
         }
         keyView.isCapsLockOn = false
+
+        // A number-row flick types the shifted symbol. The next tap types the digit.
+        keyView.resetAllInputState(sendClear: false)
+        keyView.keyFlickEnabled = true
+        tap("layer_l", touch: 20)
+        check(keyView.currentLayer == .numbers, "123 must open the number layer")
+        for (i, pair) in zip("1234567890", "!@#$%^&*()").enumerated() {
+            let digit = String(pair.0)
+            let symbol = String(pair.1)
+            let usage = OPDHidKey.num1 + UInt8(i)
+            let point = center(digit)
+            mock.callouts.removeAll()
+            bridge.sentReports.removeAll()
+            keyView.injectSyntheticTouchDown(id: 21, point: point)
+            for dy: CGFloat in [11, 22] {
+                keyView.injectSyntheticTouchMove(id: 21, point: NSPoint(x: point.x, y: point.y + dy))
+            }
+            keyView.injectSyntheticTouchUp(id: 21)
+            settle { bridge.emittedUsages().count == 1 && bridge.isIdle }
+            check(mock.callouts.contains { $0.isFlick && $0.text == symbol }, "missing flick preview \(symbol)")
+            tap(digit, touch: 22)
+            settle { bridge.emittedUsages().count == 2 && bridge.isIdle }
+            check(bridge.emittedUsages() == [usage, usage] &&
+                  bridge.sentReports.filter { !$0.keys.isEmpty }.map(\.mods) == [shift, 0] &&
+                  bridge.isIdle && !hasLoneShift(),
+                  "digit flick \(symbol) then tap \(digit) sent \(bridge.sentReports)")
+        }
+        tap("layer_l", touch: 23)
+        keyView.keyFlickEnabled = false
     }
 
     keyView.isChineseActive = true
