@@ -1365,10 +1365,12 @@ final class OPDMultiTouchKeyView: NSView {
 
             case .emitChar(let keyID, _, let isFlick, let uppercase):
                 guard let cell = cellByID[keyID],
-                      case .character(let usage, let primaryShift, _, _, _, let flickUsage, let flickShift, _) = cell.spec.role else { continue }
+                      case .character(let usage, let primaryShift, let label, let shiftedLabel, _, let flickUsage, let flickShift, _) = cell.spec.role else { continue }
                 let outUsage = (isFlick ? flickUsage : nil) ?? usage
                 let others = modifierTracker.stickyMask() & ~OPDHidMod.shift
-                let ownShift = isFlick ? flickShift : (primaryShift || (uppercase && modifierTracker.state(for: OPDHidMod.shift) != .off))
+                let shiftedMark = shiftedLabel != nil && shiftedLabel != label && label.first?.isLetter == false
+                let stickyShift = (uppercase || shiftedMark) && modifierTracker.state(for: OPDHidMod.shift) != .off
+                let ownShift = isFlick ? flickShift : (primaryShift || stickyShift)
                 let anyShift = ownShift || (!isFlick && (uppercase || isShiftPhysuallyHeld()))
                 type(usage: outUsage,
                      sticky: others | (ownShift ? OPDHidMod.shift : 0),

@@ -1082,6 +1082,18 @@ func runShiftSuite() {
         let letters = bridge.sentReports.filter { !$0.keys.isEmpty }
         check(letters.count == 2 && letters.allSatisfy { $0.mods == shift && $0.keys == [letterA] }, "chinese=\(chinese): held Shift: \(letters)")
         check(!hasLoneShift(), "chinese=\(chinese): held Shift was sent alone")
+
+        for (id, usage) in [("comma", OPDHidKey.comma), ("dot", OPDHidKey.period)] {
+            keyView.resetAllInputState(sendClear: false)
+            bridge.sentReports.removeAll()
+            tap("lshift", touch: 8)
+            tap(id, touch: 9)
+            tap(id, touch: 10)
+            settle { bridge.emittedUsages().filter { $0 == usage }.count == 2 }
+            let marks = bridge.sentReports.filter { $0.keys == [usage] }
+            check(marks.map { $0.mods } == [shift, 0], "One-shot Shift must affect just the first \(id) for chinese=\(chinese)")
+            check(!hasLoneShift(), "Punctuation must not send Shift alone")
+        }
     }
 
     keyView.isChineseActive = true
