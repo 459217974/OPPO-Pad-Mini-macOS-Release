@@ -226,6 +226,26 @@ struct OPDFocusSubscriptionRetry: Equatable, Sendable {
     }
 }
 
+/// A new tap or dismissal invalidates both scheduled checks and in-flight focus queries.
+struct OPDDoubleTapChecks: Sendable {
+    enum Decision { case accept, drop, recheck }
+    private var generation: UInt64 = 0
+
+    mutating func cancel() { generation &+= 1 }
+    mutating func begin() -> UInt64 {
+        cancel()
+        return generation
+    }
+
+    func decision(_ ticket: UInt64, startedIn: pid_t, front: pid_t?, target: pid_t,
+                  silenced: Bool, mayRecheck: Bool) -> Decision {
+        guard generation == ticket, !silenced else { return .drop }
+        guard let front, front != startedIn, front != target else { return .accept }
+        // A result for the previous app is stale. A web child has no visible owner here.
+        return target != startedIn && mayRecheck ? .recheck : .drop
+    }
+}
+
 /// A web view may still own focus at lift, and its content process can be busy on the first followup.
 /// A window change can arrive before the new field gains focus.
 enum OPDTapFocusCheck: Equatable, Sendable {

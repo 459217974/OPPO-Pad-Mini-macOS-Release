@@ -399,6 +399,22 @@ struct KeyboardFocusCoreTest {
     /// A double tap shows the keyboard as if by hand: it is there for an input that the system-wide focus does not report
     /// (found by hit-testing the tap), and the look of the lift, which sees the web area around it, does not take it back.
     static func testDoubleTap() {
+        var probes = OPDDoubleTapChecks()
+        let ticket = probes.begin()
+        func reply(_ front: pid_t, _ target: pid_t, muted: Bool = false, again: Bool = true) -> OPDDoubleTapChecks.Decision {
+            probes.decision(ticket, startedIn: 20, front: front, target: target, silenced: muted, mayRecheck: again)
+        }
+        check(reply(20, 22) == .accept && reply(21, 21) == .accept, "Web child or newly focused app")
+        check(reply(21, 20) == .drop, "a closed document must not pin the next app")
+        check(reply(21, 22) == .recheck && reply(21, 22, again: false) == .drop, "verify a web child once")
+        check(reply(20, 20, muted: true) == .drop, "external keyboard connected before the reply")
+        probes.cancel()
+        check(reply(20, 20) == .drop, "a manual dismissal invalidates a running probe")
+        let next = probes.begin()
+        check(reply(21, 22) == .drop, "a new tap must not retry a discarded web query")
+        check(probes.decision(next, startedIn: 21, front: 21, target: 22, silenced: false, mayRecheck: false) == .accept,
+              "a new tap can focus a web child after a manual dismissal")
+
         check(OPDShowRequest.hand.pinsFocus && OPDShowRequest.doubleTap.pinsFocus && !OPDShowRequest.focus.pinsFocus,
               "the user's requests pin, the focus's do not")
         let webArea = element(.app, "AXWebArea", id: 70)

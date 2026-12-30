@@ -100,7 +100,7 @@ final class OPDFocusMonitor {
     private var doubleTapDetector = OPDDoubleTapDetector()
     private var pendingDoubleTapUpCheck: Bool = false
     private var pendingDoubleTapIsLocal: Bool = false
-    private var doubleTapGeneration: UInt64 = 0
+    private var doubleTapChecks = OPDDoubleTapChecks()
     private var touchGeneration: UInt64 = 0
 
     // The focused input of the last look that found one, 0 after a hide: a change gives a keyboard that is up the layout
@@ -442,7 +442,6 @@ final class OPDFocusMonitor {
     /// Display sleep can discard a lift. Leave the user's manual dismissal in effect.
     func forgetScreenPress() {
         touchGeneration &+= 1
-        doubleTapGeneration &+= 1
         pendingDoubleTapUpCheck = false
         doubleTapDetector.reset()
         cancelDoubleTapBurst()
@@ -806,10 +805,10 @@ final class OPDFocusMonitor {
             lastHidTouchDownTime = timestamp
         }
         guard let kbd = keyboard else { return }
+        cancelDoubleTapBurst()
+        pendingDoubleTapUpCheck = false
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
-            cancelDoubleTapBurst()
-            pendingDoubleTapUpCheck = false
             return
         }
         lastTapDownTime = timestamp
@@ -838,7 +837,6 @@ final class OPDFocusMonitor {
             mouseDownCheckWork = nil
             tapFollowupWork?.cancel()
             tapFollowupWork = nil
-            cancelDoubleTapBurst()
             pendingDoubleTapUpCheck = !isLocal
             pendingDoubleTapIsLocal = isLocal
             evaluateDoubleTapShowAsync(at: loc, allowSelfPid: isLocal, isFollowup: false)
@@ -853,6 +851,7 @@ final class OPDFocusMonitor {
     }
 
     private func cancelDoubleTapBurst() {
+        doubleTapChecks.cancel()
         doubleTapUpWork?.cancel()
         doubleTapUpWork = nil
         for w in doubleTapBurstWorks { w.cancel() }
@@ -929,7 +928,8 @@ final class OPDFocusMonitor {
     /// not put it away until the system-wide focused element changes. Only this path asks the app in front when the
     /// system-wide query fails and hit-tests the point of the tap: a double tap is how the user brings the keyboard up
     /// for an input that the system-wide focus does not report. Every other look goes by the system-wide focus alone.
-    private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
+    private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool,
+                                            isFollowup: Bool, mayRecheck: Bool = true) {
         guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
             return
@@ -977,8 +977,7 @@ final class OPDFocusMonitor {
             return
         }
 
-        doubleTapGeneration &+= 1
-        let gen = doubleTapGeneration
+        let gen = doubleTapChecks.begin()
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
@@ -1078,7 +1077,19 @@ final class OPDFocusMonitor {
                 if didEnableManualAx {
                     self.manualAxEnabledPIDs.insert(fallbackPid)
                 }
-                guard self.doubleTapGeneration == gen else { return }
+                let silenced = self.keyboard?.silenceOnExternalKeyboard == true
+                    && self.bridge?.hasExternalHardwareKeyboard == true
+                switch self.doubleTapChecks.decision(gen, startedIn: fallbackPid,
+                                                     front: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                                     target: res.pid, silenced: silenced,
+                                                     mayRecheck: mayRecheck && res.editable) {
+                case .drop: return
+                case .recheck:
+                    self.evaluateDoubleTapShowAsync(at: clickLoc, allowSelfPid: allowSelfPid,
+                                                    isFollowup: true, mayRecheck: false)
+                    return
+                case .accept: break
+                }
                 guard let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
                     self.pendingDoubleTapUpCheck = false
                     self.cancelDoubleTapBurst()
