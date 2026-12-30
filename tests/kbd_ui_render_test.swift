@@ -1378,6 +1378,18 @@ func runShiftSuite() {
                   bridge.isIdle && !hasLoneShift(),
                   "digit flick \(symbol) then tap \(digit) sent \(bridge.sentReports)")
         }
+        bridge.sentReports.removeAll()
+        let decimal: [(String, UInt8)] = [
+            ("1", OPDHidKey.num1), ("2", OPDHidKey.num2), ("num_dot", OPDHidKey.period), ("5", OPDHidKey.num5),
+        ]
+        for (id, _) in decimal {
+            check(keyView.cells.contains { $0.spec.id == id }, "number layer missing \(id)")
+            tap(id, touch: 24)
+            check(keyView.currentLayer == .numbers, "typing \(id) left the number layer")
+        }
+        settle { bridge.emittedUsages().count == decimal.count && bridge.isIdle }
+        check(bridge.emittedUsages() == decimal.map { $0.1 } && bridge.sentReports.allSatisfy { $0.mods == 0 } && bridge.isIdle,
+              "decimal entry sent \(bridge.sentReports)")
         tap("layer_l", touch: 23)
         keyView.keyFlickEnabled = false
     }

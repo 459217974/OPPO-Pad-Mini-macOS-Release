@@ -567,6 +567,7 @@ enum OPDKeyboardLayoutBuilder {
                 sym("quest", OPDHidKey.slash,  true,  isChinese ? "？" : "?"),
             ]
         }
+        r3.append(sym("num_dot", OPDHidKey.period, false, isChinese ? "。" : "."))
         r3.append(OPDKeySpec(id: "sym_sw3", role: .layerSwitch(target: .symbols, label: "#+="), style: .function, weight: compact ? 1.30 : 1.30))
 
         return [r1, r2, r3, bottomRow(layer: .numbers, compact: compact, isPortrait: isPortrait, showArrows: showArrows, showDesktopMods: !isPortrait && !compact, isChinese: isChinese, contextKind: contextKind)]
