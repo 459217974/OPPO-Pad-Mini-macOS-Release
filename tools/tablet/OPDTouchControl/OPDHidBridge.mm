@@ -341,33 +341,22 @@ static void onHidDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDevic
     }
 }
 
-static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
-    if (!dev) return YES;
+static BOOL isExternalKeyboard(IOHIDDeviceRef dev) {
+    if (!dev) return NO;
     CFTypeRef vidRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDVendorIDKey));
     CFTypeRef pidRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductIDKey));
     int vid = 0, pid = 0;
     if (vidRef && CFGetTypeID(vidRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)vidRef, kCFNumberIntType, &vid);
     if (pidRef && CFGetTypeID(pidRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)pidRef, kCFNumberIntType, &pid);
-    if (vid == 0x0627 && pid == 0x0001) return YES;
-    // Exclude OPPO Pencil 3 BLE HOGP descriptor (F21 double-tap button, not a typing keyboard).
-    if (vid == 0x00d2 && pid == 0x0580) return YES;
     CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
-    if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
-        if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo) {
-            return YES;
-        }
-        CFRange penRange = CFStringFind((CFStringRef)prodRef, CFSTR("OPPO Pencil"), kCFCompareCaseInsensitive);
-        if (penRange.location != kCFNotFound) {
-            return YES;
-        }
-    }
-    return NO;
+    NSString *name = prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID() ? (__bridge NSString *)prodRef : nil;
+    return opd_kbd_hid::isExternalKeyboard(vid, pid, name.UTF8String);
 }
 
 static void onExtKbdMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
-    if (!self || isSelfVirtualKeyboard(dev)) return;
+    if (!self || !isExternalKeyboard(dev)) return;
     [self handleExternalKeyboardDevice:dev added:YES];
 }
 
@@ -1218,7 +1207,7 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
 }
 
 // -----------------------------------------------------------------------------
-// External Physical Keyboard Monitor (excludes self 0x0627:0x0001, zero polling)
+// External keyboard monitor. Initial enumeration and hot-plug use the same device filter.
 // -----------------------------------------------------------------------------
 - (void)setupExternalKeyboardMonitor {
     _extKbdMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
@@ -1240,7 +1229,7 @@ static BOOL readServiceU32(io_service_t svc, CFStringRef key, uint32_t *out) {
             std::vector<IOHIDDeviceRef> arr((size_t)cnt, NULL);
             CFSetGetValues(devs, (const void **)arr.data());
             for (IOHIDDeviceRef d : arr) {
-                if (d && !isSelfVirtualKeyboard(d)) {
+                if (isExternalKeyboard(d)) {
                     [_extKbdSet addObject:[NSValue valueWithPointer:d]];
                 }
             }

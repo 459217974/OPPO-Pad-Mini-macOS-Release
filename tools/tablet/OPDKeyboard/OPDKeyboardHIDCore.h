@@ -62,11 +62,16 @@ inline bool containsIgnoringCase(const char *text, const char *needle) {
     return false;
 }
 
-/// The tablet's own virtual keyboard and the pencil's button also register as HID keyboards.
+/// The tablet, the pencil button and keyboard remappers can all register as HID keyboards.
 inline bool isExternalKeyboard(int vendor, int product, const char *name) {
     if (vendor == 0x0627 && product == 0x0001) return false;
     if (vendor == 0x00d2 && product == 0x0580) return false;
     if (!name) return true;
+    // The remapper stays present after unplugging the physical keyboard. Its vendor and product IDs can vary.
+    constexpr char remapper[] = "Karabiner DriverKit VirtualHIDKeyboard";
+    constexpr size_t n = sizeof(remapper) - 1;
+    if (strncmp(name, remapper, n) == 0 &&
+        (name[n] == '\0' || (name[n] == ' ' && isdigit(static_cast<unsigned char>(name[n + 1]))))) return false;
     return strcmp(name, "OPD2515 Virtual Keyboard") != 0 && !containsIgnoringCase(name, "OPPO Pencil");
 }
 

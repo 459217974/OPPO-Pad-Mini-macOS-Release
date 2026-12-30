@@ -62,6 +62,12 @@ static void testExternalKeyboardFilter() {
     assert(!isExternalKeyboard(0x00d2, 0x0580, nullptr));
     assert(!isExternalKeyboard(0x1234, 0x0001, "OPD2515 Virtual Keyboard"));
     assert(!isExternalKeyboard(0x1234, 0x0001, "oppo pencil 3"));
+    assert(!isExternalKeyboard(0x16c0, 0x27db, "Karabiner DriverKit VirtualHIDKeyboard 6.0.0"));
+    assert(!isExternalKeyboard(0, 0, "Karabiner DriverKit VirtualHIDKeyboard"));
+    assert(!isExternalKeyboard(0x05ac, 0x029c, "Karabiner DriverKit VirtualHIDKeyboard 10.1.2"));
+    assert(isExternalKeyboard(0x16c0, 0x27db, "USB Keyboard"));
+    assert(isExternalKeyboard(0, 0, "Karabiner DriverKit VirtualHIDKeyboard Pro"));
+    assert(isExternalKeyboard(0, 0, "Karabiner DriverKit VirtualHIDKeyboardPlus"));
     assert(isExternalKeyboard(0x05ac, 0x029c, "Magic Keyboard"));
     assert(isExternalKeyboard(0, 0, nullptr));
     assert(isExternalKeyboard(0x1234, 0x0001, "OPPO Pen"));
@@ -84,6 +90,22 @@ static void testTypingKeys() {
     }
     for (uint16_t code : {kSection, kEqual, kReturn, kSpace, kKeypad1}) assert(!isTypingKeyDown(code, 0));
     assert(!isTypingKeyDown(kKeypad1, kNumericPad));
+}
+
+static void testRemapperAndPhysicalKeyboard() {
+    TypedKeyboards t;
+    const std::string usb = keyboardIdentity(0x05ac, 0x029c, 1, 6, "USB", "physical");
+    const std::string remapper = keyboardIdentity(0x05ac, 0x029c, 1, 6, "Virtual", "remapper");
+    t.setRemembered({remapper});
+    if (isExternalKeyboard(0x05ac, 0x029c, "Karabiner DriverKit VirtualHIDKeyboard 6.0.0")) {
+        t.matched(1, remapper);
+    }
+    assert(!t.hasTyped() && !t.awaitsTyping() && !t.keyDown(1, kA, 0));
+    assert(!t.matched(2, usb) && t.keyDown(2, kA, 0) && t.hasTyped());
+    assert(t.removed(2) && !t.hasTyped());
+    assert(t.matched(3, usb) && t.isTyped(3));
+    assert(!t.removed(1) && t.hasTyped());
+    assert(t.removed(3) && !t.hasTyped());
 }
 
 static void testTypedKeyboards() {
@@ -362,6 +384,7 @@ int main() {
     testPanelRect();
     testExternalKeyboardFilter();
     testTypingKeys();
+    testRemapperAndPhysicalKeyboard();
     testTypedKeyboards();
     testKeyboardIdentity();
     testRememberedKeyboards();
