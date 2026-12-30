@@ -136,8 +136,29 @@ struct KeyboardFocusCoreTest {
             && !readOnly(frame: CGRect(x: 0, y: 0, width: 1, height: 18)), "input proxies")
     }
 
+    static func testReadOnlyTypingRetry() {
+        let id = OPDKeyboardFocusPolicy.readOnlyAreaID
+        let page = element(.app, "AXTextArea", frame: landscape, id: 80)
+        var m = Monitor()
+        check(id(element(.app, "AXTextArea", frame: landscape, id: 0)) == nil, "missing identity")
+        m.typing = true
+        check(m.look(page) == .keep && id(page) == 80, "typing defers hiding on read-only text")
+        m.typing = false
+        check(m.look(page) == .hide, "the same read-only area after typing")
+        for other in [OPDSystemFocus.unknown, .unavailable, element(.app, "AXWebArea", id: 80),
+                      element(nil, "AXTextArea", frame: landscape, id: 80),
+                      element(.app, "AXTextArea", subrole: "AXSearchField", frame: landscape, id: 80),
+                      element(.app, "AXTextArea", kind: .terminal, frame: landscape, id: 80),
+                      element(.app, "AXTextArea", id: 80),
+                      element(.app, "AXWindow", id: 80), element(.app, "AXTextArea", editable: true, frame: landscape, id: 80),
+                      element(.app, "AXTextArea", frame: .zero, id: 80), element(.app, "AXTextArea", frame: landscape, id: 81)] {
+            check(id(other) != id(page), "a different or uncertain focus cannot complete this hide")
+        }
+    }
+
     static func main() {
         testReadOnlyTextArea()
+        testReadOnlyTypingRetry()
         testOwners()
         testMeasuredLock()
         testStaleLoginwindowHold()

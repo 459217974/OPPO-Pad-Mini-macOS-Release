@@ -350,6 +350,14 @@ enum OPDKeyboardFocusPolicy {
             && canSet("AXSelectedTextRange") == true && noEditFlag()
     }
 
+    /// A delayed hide requires a second observation of the same non-editable text area.
+    static func readOnlyAreaID(_ focus: OPDSystemFocus) -> UInt? {
+        guard case .element(let e) = focus, e.identity != 0, e.owner == .app,
+              e.role == "AXTextArea", e.subrole.isEmpty, !e.isEditable, e.kind == .normal,
+              let frame = e.frame, frame.width > 1, frame.height > 1 else { return nil }
+        return e.identity
+    }
+
     /// How long after the last key the keyboard counts as being typed on: the 0.45 s of
     /// OPDMultiTouchKeyView.isTypingRecently, which is built without this file.
     static let typingQuiet: CFTimeInterval = 0.45
