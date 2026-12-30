@@ -1280,6 +1280,7 @@ final class OPDMultiTouchKeyView: NSView {
                case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
                c.variantIndex >= 0 && c.variantIndex < variants.count {
                 let chosen = variants[c.variantIndex]
+                consumeOneShotModifiersAfterKey(matching: OPDHidMod.shift)
                 if let uni = chosen.unicodeText, chosen.usage == 0 {
                     delegate?.keyboardViewDidTypeUnicodeText(uni)
                     stateMachine.appendContext(uni)

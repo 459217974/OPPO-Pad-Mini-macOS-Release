@@ -666,9 +666,27 @@ func runHeldKeySuite() {
     wait(0.05)
     let shortSlide = presses()
     check(shortSlide == ["0:\(usage("e"))"] && mock.variantsShown == 0, "short slide from w to e typed \(shortSlide)")
-    hold("e", seconds: 0.6, touch: 32)
-    check(mock.variantsShown > 0, "holding a key opens its variants while the switch is on")
-    _ = presses()
+    // A selected variant spends one-shot Shift. Cancelling the menu keeps it for the next key.
+    guard let eCell = keyView.cells.first(where: { $0.spec.id == "e" }),
+          case .character(_, _, _, _, _, _, _, let variants) = eCell.spec.role else { fatalError("no e") }
+    for (symbol, cancel) in [("é", false), ("=", false), ("é", true)] {
+        guard let i = variants.firstIndex(where: { $0.display == symbol }) else { fatalError("no \(symbol)") }
+        mock.typedUnicode.removeAll()
+        hold("lshift", seconds: 0, touch: 32)
+        let shown = mock.variantsShown
+        let e = center("e")
+        keyView.injectSyntheticTouchDown(id: 33, point: e)
+        drainRunLoop(timeout: 1) { mock.variantsShown > shown }
+        check(mock.variantsShown > shown, "holding e opens its variants")
+        keyView.injectSyntheticTouchMove(id: 33, point: NSPoint(x: e.x + CGFloat(i) * 40, y: e.y))
+        keyView.injectSyntheticTouchUp(id: 33, cancelled: cancel)
+        hold("a", seconds: 0, touch: 34)
+        let got = presses()
+        let first = symbol == "=" ? ["0:\(OPDHidKey.equal)"] : []
+        let next = "\(cancel ? OPDHidMod.shift : 0):\(usage("a"))"
+        check(mock.typedUnicode == (symbol == "é" && !cancel ? ["é"] : []), "variant \(symbol), cancelled=\(cancel)")
+        check(got == first + [next] && bridge.isIdle, "after variant \(symbol), cancelled=\(cancel) got \(got)")
+    }
     keyView.longPressVariantsEnabled = false
     keyView.slideToChangeKeyEnabled = false
 
