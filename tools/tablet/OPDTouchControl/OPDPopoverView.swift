@@ -289,7 +289,7 @@ final class OPDTelemetryStore: ObservableObject {
         let cl = Int(bridge.readChargeLimit())
         if cl >= 60 && cl <= 95 {
             chargeLimitOn = true
-            chargeLimitPct = cl
+            if !chargeLimitEditing { chargeLimitPct = cl }
         } else {
             chargeLimitOn = false
         }
