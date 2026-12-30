@@ -246,6 +246,10 @@ enum OPDKeyboardLayoutBuilder {
     /// The two direct-touch zones leave the middle of the split keyboard to the trackpad.
     static let splitWingFraction: CGFloat = 0.405
 
+    static func splitCardWidth(_ width: CGFloat) -> CGFloat {
+        max(120, width * splitWingFraction)
+    }
+
     /// Keeps only the keys that type a password. Password fields take neither input sources, emoji,
     /// dictation nor text that has no HID usage, and shortcuts would act on something else.
     static func passwordRows(_ rows: [[OPDKeySpec]]) -> [[OPDKeySpec]] {

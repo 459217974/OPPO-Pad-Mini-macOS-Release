@@ -76,7 +76,7 @@ struct OPDKeyboardStatus: Codable, Equatable {
     }
 
     var isVisible: Bool
-    /// Every on-screen window of the keyboard, in AppKit screen coordinates.
+    /// Interactive keyboard regions, in AppKit screen coordinates.
     var frames: [Frame]
     var isAccessibilityTrusted: Bool
 

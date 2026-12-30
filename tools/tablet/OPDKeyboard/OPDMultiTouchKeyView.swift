@@ -814,6 +814,10 @@ final class OPDMultiTouchKeyView: NSView {
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
         guard acceptsKeys else { return }
         releaseKeysAfterStall()
+        if isSplitLayout && !isCompactFloating {
+            let wing = OPDKeyboardLayoutBuilder.splitCardWidth(bounds.width)
+            if pt.x >= wing && pt.x < bounds.width - wing { return }
+        }
         // A key pressed before the cursor has moved is typing over a slow space, not text selection.
         if cursorTrackpadActive && cursorStepsEmitted == 0 { leaveCursorTrackpadMode() }
         if cursorTrackpadActive {

@@ -400,7 +400,7 @@ final class OPDKeyboardBackdropView: NSView {
         }
 
         if isSplit {
-            let wingW = max(120, content.width * OPDKeyboardLayoutBuilder.splitWingFraction)
+            let wingW = OPDKeyboardLayoutBuilder.splitCardWidth(content.width)
             leftCard.isHidden = false
             rightCard.isHidden = false
             styleCard(leftCard, leftSheen, frame: CGRect(x: content.minX, y: content.minY, width: wingW, height: content.height))
@@ -1560,10 +1560,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private var currentStatus: OPDKeyboardStatus {
-        let windows: [NSWindow?] = [isVisible ? panel : nil, popoverPanel, edgeCapsulePanel]
+        let windows: [NSWindow?] = [popoverPanel, edgeCapsulePanel]
+        let primary = isVisible && panel.isVisible ? panelHitFrames : []
+        let overlays = windows.compactMap { $0 }.filter(\.isVisible).map(\.frame)
         return OPDKeyboardStatus(
             isVisible: isVisible,
-            frames: windows.compactMap { $0 }.filter(\.isVisible).map { .init($0.frame) },
+            frames: (primary + overlays).map { .init($0) },
             isAccessibilityTrusted: AXIsProcessTrusted(),
             presentationMode: presentationMode.rawValue,
             landscapeLayoutStyle: landscapeLayoutStyle.rawValue,
@@ -2053,10 +2055,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         windowAvoider.noteTouchScreenEdge(isDown: isDown)
     }
 
+    private var panelHitFrames: [NSRect] {
+        let frame = panel.frame
+        guard presentationMode == .split else { return [frame] }
+        let content = keyView.frame
+        let wing = content.minX + OPDKeyboardLayoutBuilder.splitCardWidth(content.width)
+        return [frame.divided(atDistance: wing, from: .minXEdge).slice,
+                frame.divided(atDistance: wing, from: .maxXEdge).slice]
+    }
+
     /// True if screenPoint falls inside our keyboard panel or active popover/capsule (for AX focus filtering).
     func containsScreenPoint(_ pt: NSPoint) -> Bool {
         if let mirroredStatus { return mirroredStatus.frames.contains { $0.rect.contains(pt) } }
-        if isVisible && panel.frame.contains(pt) { return true }
+        if isVisible && panelHitFrames.contains(where: { $0.contains(pt) }) { return true }
         if let p = popoverPanel, p.isVisible && p.frame.contains(pt) { return true }
         if let c = edgeCapsulePanel, c.isVisible && c.frame.contains(pt) { return true }
         return false

@@ -1150,6 +1150,35 @@ func runSplitTouchZoneSuite() {
             }
         }
     }
+    let bridge = MockKeyboardHID()
+    keys.bridge = bridge
+    keys.keySoundEnabled = false
+    keys.inputContextKind = .normal
+    keys.isChineseActive = false
+    keys.currentLayer = .letters
+    for width: CGFloat in [652, 988] {
+        keys.setFrameSize(NSSize(width: width, height: 260))
+        keys.isPortrait = width < 800
+        keys.rebuildLayout()
+        let row = keys.cells.first { $0.spec.id == "q" }!.frame.midY
+        let wing = width * OPDKeyboardLayoutBuilder.splitWingFraction
+        for bias in [false, true] {
+            keys.enableDynamicHitBias = bias
+            for x in [wing + 0.5, width * 0.5, width - wing - 0.5] {
+                keys.injectSyntheticTouchDown(id: 101, point: NSPoint(x: x, y: row))
+                let claimed = keys.hasActiveDirectContacts
+                keys.injectSyntheticTouchUp(id: 101)
+                let presses = bridge.takePresses()
+                check(!claimed && presses.isEmpty,
+                      "split gap started a key at \(x) of \(width), bias \(bias), reports \(presses)")
+            }
+        }
+    }
+    let y = keys.cells.first { $0.spec.id == "y" }!.frame
+    keys.injectSyntheticTouchDown(id: 102, point: NSPoint(x: y.maxX - 1, y: y.midY))
+    check(keys.hasActiveDirectContacts, "split inner edge should still accept a key")
+    keys.injectSyntheticTouchUp(id: 102)
+    check(bridge.takePresses() == ["0:\(0x1C)"], "split edge must type exactly one Y")
     print("PASS: split keyboard keys and toolbar fit the two direct-touch zones")
 }
 
