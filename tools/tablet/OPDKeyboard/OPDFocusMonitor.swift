@@ -107,7 +107,12 @@ final class OPDFocusMonitor {
 
     // The focused input of the last look that found one, 0 after a hide: a change gives a keyboard that is up the layout
     // and place of the new input.
-    private var currentFocusedHash: UInt = 0
+    private var currentFocusedHash: UInt = 0 {
+        didSet {
+            if oldValue != currentFocusedHash { fieldActionRevision &+= 1 }
+        }
+    }
+    private(set) var fieldActionRevision: UInt64 = 0
     // Only a hit in the cached frame gets the usual margin when checking the field at lift.
     private var dismissTapDown: (loc: NSPoint, time: CFTimeInterval, tolerance: CGFloat?)?
     private var lastDismissedTap: OPDDismissedTap?

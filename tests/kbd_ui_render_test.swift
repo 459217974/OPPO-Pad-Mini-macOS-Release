@@ -713,6 +713,70 @@ func runHeldKeySuite() {
 
 /// Several fingers, changed layers and lost touches: every key ends with its finger.
 @MainActor
+func runFieldActionSuite() {
+    let bridge = MockKeyboardHID()
+    let keyView = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 260))
+    keyView.bridge = bridge
+    let cases: [(OPDMultiTouchKeyView.FieldAction, UInt8, UInt8)] = [
+        (.clear, OPDHidKey.a, OPDHidKey.backspace),
+        (.pasteAndGo, OPDHidKey.v, OPDHidKey.enter)
+    ]
+    var field = 0
+    for (action, command, finish) in cases {
+        let first = "\(OPDHidMod.cmd):\(command)", last = "0:\(finish)", next = "0:\(OPDHidKey.n)"
+        func start() {
+            let target = field
+            keyView.sendFieldAction(action) { field == target }
+        }
+        func expect(_ label: String, _ expected: [String]) {
+            drainRunLoop(timeout: 0.12) { false }
+            let got = bridge.takePresses()
+            check(bridge.isIdle && got == expected, "\(action) \(label) typed \(got), expected \(expected)")
+        }
+
+        start()
+        keyView.acceptsKeys = false
+        keyView.resetAllInputState(sendClear: true)
+        keyView.acceptsKeys = true
+        expect("reopen", [first])
+
+        start()
+        keyView.resetAllInputState(sendClear: false)
+        expect("reset", [first])
+
+        start()
+        field += 1
+        expect("focus changed", [first])
+
+        keyView.sendActionTap(mods: 0, usage: OPDHidKey.n)
+        start()
+        field += 1
+        expect("queued for another field", [next])
+
+        keyView.sendActionTap(mods: 0, usage: OPDHidKey.n)
+        var focused = true
+        keyView.sendFieldAction(action) {
+            defer { focused = true }
+            return focused
+        }
+        focused = false
+        expect("skipped command has no trailing key", [next])
+
+        start()
+        keyView.sendActionTap(mods: 0, usage: OPDHidKey.n)
+        expect("followed by typing", [first, last, next])
+
+        keyView.acceptsKeys = false
+        start()
+        expect("hidden", [])
+        keyView.acceptsKeys = true
+        start()
+        expect("same field", [first, last])
+    }
+    print("PASS: field actions (clear and paste, focus, reset and key order)")
+}
+
+@MainActor
 func runManyFingersSuite() {
     let bridge = MockKeyboardHID()
     let mock = MockKeyboardDelegate()
@@ -1271,6 +1335,7 @@ struct KbdUIRenderTestMain {
             runShiftSuite()
             runHeldKeySuite()
             runManyFingersSuite()
+            runFieldActionSuite()
             runTouchEventSuite()
             runBlankSpaceBarSuite()
         }

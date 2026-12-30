@@ -2368,16 +2368,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         case .literal(let str):
             keyboardViewDidTypeUnicodeText(str)
-        case .pasteAndGo:
-            keyView.sendActionTap(mods: OPDHidMod.cmd, usage: OPDHidKey.v)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
-                self?.keyView.sendActionTap(mods: 0, usage: OPDHidKey.enter)
-            }
-        case .clearField:
-            keyView.sendActionTap(mods: OPDHidMod.cmd, usage: OPDHidKey.a)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                self?.keyView.sendActionTap(mods: 0, usage: OPDHidKey.backspace)
-                self?.keyView.clearTypedContext()
+        case .pasteAndGo, .clearField:
+            let revision = focusMonitor?.fieldActionRevision
+            let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            keyView.sendFieldAction(action == .clearField ? .clear : .pasteAndGo) { [weak self] in
+                guard let self else { return false }
+                return self.focusMonitor?.fieldActionRevision == revision &&
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == app
             }
         case .openMoreMenu:
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
