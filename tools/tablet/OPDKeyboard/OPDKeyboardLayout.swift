@@ -46,6 +46,43 @@ struct OPDKeyVariant: Equatable {
     }
 }
 
+/// Selection and drawing share the same screen coordinates, including at the display edges.
+struct OPDVariantMenu {
+    static let cellWidth: CGFloat = 38
+    static let inset: CGFloat = 10
+    let frame: NSRect
+    let choices: [OPDKeyVariant]
+    let initialIndex: Int
+
+    init(_ variants: [OPDKeyVariant], touchX: CGFloat, key: NSRect, screen: NSRect) {
+        precondition(!variants.isEmpty)
+        let width = Self.cellWidth * CGFloat(variants.count) + 2 * Self.inset
+        let height: CGFloat = 56
+        let edgeOffset = Self.inset + Self.cellWidth / 2
+        let insetScreen = screen.insetBy(dx: 6, dy: 6)
+        let extendLeft = touchX - edgeOffset + width > insetScreen.maxX && touchX > screen.midX
+        let left = extendLeft ? touchX + edgeOffset - width : touchX - edgeOffset
+        let x = max(insetScreen.minX, min(left, insetScreen.maxX - width)).rounded()
+        let y = key.maxY + 4 + height <= insetScreen.maxY ? key.maxY + 4 : key.minY - 4 - height
+        frame = NSRect(x: x, y: max(insetScreen.minY, y).rounded(), width: width, height: height)
+
+        // Keep the default choice under a stationary finger even if neither side fits the entire menu.
+        initialIndex = Self.index(x: touchX - x, count: variants.count)
+        var ordered = extendLeft ? Array(variants.reversed()) : variants
+        let first = ordered.remove(at: extendLeft ? ordered.count - 1 : 0)
+        ordered.insert(first, at: initialIndex)
+        choices = ordered
+    }
+
+    func index(at screenX: CGFloat) -> Int {
+        Self.index(x: screenX - frame.minX, count: choices.count)
+    }
+
+    private static func index(x: CGFloat, count: Int) -> Int {
+        max(0, min(count - 1, Int(floor((x - inset) / cellWidth))))
+    }
+}
+
 enum OPDKeyRole: Equatable {
     case character(
         usage: UInt8,
@@ -762,7 +799,20 @@ enum OPDKeyboardLayoutBuilder {
         _ label: String,
         _ flickLbl: String? = nil
     ) -> OPDKeySpec {
-        OPDKeySpec(
+        let lookup: String
+        switch label {
+        case "¥": lookup = "$"
+        case "。": lookup = "."
+        case "，": lookup = ","
+        case "！": lookup = "!"
+        case "？": lookup = "?"
+        case "、": lookup = "/"
+        case "“”": lookup = "\""
+        default: lookup = label
+        }
+        let primary = v(label, usage, shift ? OPDHidMod.shift : 0)
+        let choices = mergedIPadVariants(for: lookup, explicit: [primary])
+        return OPDKeySpec(
             id: id,
             role: .character(
                 usage: usage,
@@ -772,7 +822,7 @@ enum OPDKeyboardLayoutBuilder {
                 flickLabel: flickLbl,
                 flickUsage: nil,
                 flickShift: flickLbl != nil,
-                variants: []
+                variants: choices.count > 1 ? choices : []
             ),
             style: .standard,
             weight: 1.0

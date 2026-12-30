@@ -36,7 +36,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestPinchMorph(shrink: Bool)
     func keyboardViewDidBulkDelete()
     func keyboardViewDidTypeUnicodeText(_ text: String)
-    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect)
+    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, frameInScreen: NSRect)
     func keyboardViewDidHideVariants()
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect)
     func keyboardViewDidHideCallout()
@@ -382,7 +382,7 @@ final class OPDMultiTouchKeyView: NSView {
         var cursorLastMoveTime: CFTimeInterval
         var cursorAccumX: CGFloat
         var cursorAccumY: CGFloat
-        var isShowingVariants: Bool
+        var variantMenu: OPDVariantMenu?
         var variantIndex: Int
         var didBulkSwipeDelete: Bool
         var longPressWork: DispatchWorkItem?
@@ -670,7 +670,7 @@ final class OPDMultiTouchKeyView: NSView {
             switch cell.spec.role {
             case .character(_, _, let lbl, _, let flickLbl, _, _, let variants):
                 let isL = lbl.count == 1 && lbl.first?.isLetter == true
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, isCharacter: true, hasVariants: !variants.isEmpty, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, isCharacter: true, hasVariants: currentLayer == .letters ? !variants.isEmpty : variants.count > 1, hitFrame: cell.frame)
             case .space:
                 return OPDEngineKeyRect(id: cell.spec.id, primaryChar: " ", isSpace: true, isCharacter: false, hitFrame: cell.frame)
             case .backspace:
@@ -928,7 +928,7 @@ final class OPDMultiTouchKeyView: NSView {
             cursorLastMoveTime: now,
             cursorAccumX: 0,
             cursorAccumY: 0,
-            isShowingVariants: false,
+            variantMenu: nil,
             variantIndex: 0,
             didBulkSwipeDelete: false,
             longPressWork: nil
@@ -960,21 +960,23 @@ final class OPDMultiTouchKeyView: NSView {
                 showCallout(keyID: cell.spec.id, text: displayGlyph, isFlick: false, cellFrame: cell.frame)
 
                 // Long-press variants (440 ms stationary hold) — ZERO Backspace hack!
-                if longPressVariantsEnabled && !variants.isEmpty {
+                if longPressVariantsEnabled && !variants.isEmpty &&
+                    (currentLayer == .letters || (variants.count > 1 && !isShiftVisuallyEngaged())) {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, var c = self.contacts[id], !c.didFlick, !c.isCursorDrag else { return }
                         // Only open variants if not already rollover-committed
                         if self.stateMachine.activeTouches[c.numericID]?.committed == true { return }
-                        c.isShowingVariants = true
-                        c.variantIndex = 0
+                        let key = self.screenRect(forLocal: c.cellFrame)
+                        let screen = self.window?.screen?.frame ?? self.bounds
+                        let menu = OPDVariantMenu(variants, touchX: key.minX + c.startPoint.x - c.cellFrame.minX,
+                                                  key: key, screen: screen)
+                        c.variantMenu = menu
+                        c.variantIndex = menu.initialIndex
                         self.contacts[id] = c
                         self.stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
                         self.hideCalloutImmediately()
-                        self.delegate?.keyboardViewDidShowVariants(
-                            variants,
-                            selectedIndex: 0,
-                            anchorRectInScreen: self.screenRect(forLocal: c.cellFrame)
-                        )
+                        self.delegate?.keyboardViewDidShowVariants(menu.choices, selectedIndex: c.variantIndex,
+                                                                  frameInScreen: menu.frame)
                     }
                     contacts[id]?.longPressWork = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.44, execute: work)
@@ -1155,17 +1157,14 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         // 3. Long-press variants scrub
-        if c.isShowingVariants,
-           case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
-           !variants.isEmpty {
-            let relX = pt.x - c.startPoint.x
-            let idx = max(0, min(variants.count - 1, Int(floor((relX + 22) / 40.0))))
-            if idx != c.variantIndex {
-                c.variantIndex = idx
-                contacts[id] = c
-                delegate?.keyboardViewDidShowVariants(variants, selectedIndex: idx, anchorRectInScreen: screenRect(forLocal: c.cellFrame))
-            } else {
-                contacts[id] = c
+        if let menu = c.variantMenu {
+            let key = screenRect(forLocal: c.cellFrame)
+            let idx = menu.index(at: key.minX + pt.x - c.cellFrame.minX)
+            let changed = idx != c.variantIndex
+            c.variantIndex = idx
+            contacts[id] = c
+            if changed {
+                delegate?.keyboardViewDidShowVariants(menu.choices, selectedIndex: idx, frameInScreen: menu.frame)
             }
             return
         }
@@ -1304,13 +1303,11 @@ final class OPDMultiTouchKeyView: NSView {
             return
         }
 
-        if c.isShowingVariants {
+        if let menu = c.variantMenu {
             delegate?.keyboardViewDidHideVariants()
             stateMachine.handleTouchCancel(touchID: c.numericID)
-            if !cancelled,
-               case .character(_, _, _, _, _, _, _, let variants) = c.spec.role,
-               c.variantIndex >= 0 && c.variantIndex < variants.count {
-                let chosen = variants[c.variantIndex]
+            if !cancelled {
+                let chosen = menu.choices[c.variantIndex]
                 consumeOneShotModifiersAfterKey(matching: OPDHidMod.shift)
                 if let uni = chosen.unicodeText, chosen.usage == 0 {
                     delegate?.keyboardViewDidTypeUnicodeText(uni)

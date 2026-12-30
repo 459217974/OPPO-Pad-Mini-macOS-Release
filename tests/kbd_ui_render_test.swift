@@ -93,6 +93,9 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     var bulkDeleteCount: Int = 0
     var typedUnicode: [String] = []
     var variantsShown = 0
+    var variantFrame = NSRect.zero
+    var choices: [OPDKeyVariant] = []
+    var choiceIndex = 0
     func keyboardViewDidRequestDismiss() {}
     func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {}
     var languageKeyTargetsABC = false
@@ -105,7 +108,12 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {}
     func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
     func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
-    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) { variantsShown += 1 }
+    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, frameInScreen: NSRect) {
+        variantsShown += 1
+        choices = variants
+        choiceIndex = selectedIndex
+        variantFrame = frameInScreen
+    }
     func keyboardViewDidHideVariants() {}
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect) {
         callouts.append((text, isFlick))
@@ -681,7 +689,10 @@ func runHeldKeySuite() {
         keyView.injectSyntheticTouchDown(id: 33, point: e)
         drainRunLoop(timeout: 1) { mock.variantsShown > shown }
         check(mock.variantsShown > shown, "holding e opens its variants")
-        keyView.injectSyntheticTouchMove(id: 33, point: NSPoint(x: e.x + CGFloat(i) * 40, y: e.y))
+        guard let slot = mock.choices.firstIndex(of: variants[i]) else { fatalError("missing variant") }
+        let x = mock.variantFrame.minX + 29 + CGFloat(slot) * 38
+        keyView.injectSyntheticTouchMove(id: 33, point: NSPoint(x: x, y: e.y))
+        check(mock.choiceIndex == slot, "highlight the visible letter variant")
         keyView.injectSyntheticTouchUp(id: 33, cancelled: cancel)
         hold("a", seconds: 0, touch: 34)
         let got = presses()
@@ -1504,6 +1515,79 @@ func runSplitTouchZoneSuite() {
     print("PASS: split keyboard keys and toolbar fit the two direct-touch zones")
 }
 
+@MainActor
+func runSymbolVariantSuite() {
+    let screen = NSRect(x: -672, y: 40, width: 672, height: 1008)
+    for count in [2, 5, 10] {
+        let choices = (0..<count).map { OPDKeyVariant(display: String($0), usage: UInt8($0 + 4), mods: 0) }
+        for offset: CGFloat in [8, 32, 252, 336, 424, 640, 664] {
+            let x = screen.minX + offset
+            let key = NSRect(x: x - 8, y: screen.maxY - 60, width: 36, height: 50)
+            let menu = OPDVariantMenu(choices, touchX: x, key: key, screen: screen)
+            check(screen.contains(menu.frame) && menu.frame.maxY < key.minY, "fit the menu below a high key")
+            check(menu.choices[menu.index(at: x)] == choices[0], "the initial choice follows the finger")
+            for i in choices.indices {
+                check(menu.index(at: menu.frame.minX + 29 + CGFloat(i) * 38) == i, "select visible slot \(i)")
+            }
+        }
+    }
+
+    let bridge = MockKeyboardHID()
+    let mock = MockKeyboardDelegate()
+    let view = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 656, height: 284))
+    view.bridge = bridge
+    view.delegate = mock
+    view.keySoundEnabled = false
+    view.isPortrait = true
+    view.rebuildLayout()
+    func down(_ key: String, id: Int = 1) -> NSPoint {
+        guard let frame = view.cells.first(where: { $0.spec.id == key })?.frame else { fatalError(key) }
+        let point = NSPoint(x: frame.maxX - 3, y: frame.midY)
+        view.injectSyntheticTouchDown(id: id, point: point)
+        return point
+    }
+    view.currentLayer = .numbers
+    view.rebuildLayout()
+    _ = down("0")
+    check(bridge.takePresses() == ["0:\(OPDHidKey.num0)"], "with variants off, zero types on touch down")
+    view.injectSyntheticTouchUp(id: 1)
+    view.longPressVariantsEnabled = true
+    for (key, symbol, chinese, cancel) in [("0", "°", false, false), ("pct", "‰", true, false),
+                                           ("num_dot", "…", true, false), ("dollar", "€", false, true)] {
+        view.isChineseActive = chinese
+        view.currentLayer = .numbers
+        view.rebuildLayout()
+        mock.typedUnicode.removeAll()
+        let shown = mock.variantsShown
+        let point = down(key)
+        drainRunLoop(timeout: 1) { mock.variantsShown > shown }
+        guard mock.variantsShown > shown, let i = mock.choices.firstIndex(where: { $0.display == symbol }) else {
+            fatalError("no \(symbol) for \(key)")
+        }
+        let slot = NSPoint(x: mock.variantFrame.minX + 29 + CGFloat(i) * 38, y: point.y)
+        view.injectSyntheticTouchMove(id: 1, point: slot)
+        check(mock.choiceIndex == i, "highlight \(symbol) in its visible slot")
+        view.injectSyntheticTouchUp(id: 1, cancelled: cancel)
+        check(mock.typedUnicode == (cancel ? [] : [symbol]) && bridge.takePresses().isEmpty && bridge.isIdle,
+              "release \(symbol), cancel=\(cancel)")
+    }
+
+    view.currentLayer = .letters
+    view.rebuildLayout()
+    _ = down("lshift", id: 4)
+    _ = down("layer_l", id: 2)
+    view.injectSyntheticTouchUp(id: 2)
+    let shown = mock.variantsShown
+    _ = down("0")
+    drainRunLoop(timeout: 0.55) { false }
+    view.injectSyntheticTouchUp(id: 1)
+    view.injectSyntheticTouchUp(id: 4)
+    drainRunLoop(timeout: 0.05) { false }
+    check(mock.variantsShown == shown && bridge.takePresses() == ["\(OPDHidMod.shift):\(OPDHidKey.num0)"] && bridge.isIdle,
+          "holding Shift through a long press keeps the closing parenthesis")
+    print("PASS: keyboard symbol variants and visible selection")
+}
+
 @main
 struct KbdUIRenderTestMain {
     static func main() {
@@ -1514,6 +1598,7 @@ struct KbdUIRenderTestMain {
             runSplitTouchZoneSuite()
             runShiftSuite()
             runHeldKeySuite()
+            runSymbolVariantSuite()
             runManyFingersSuite()
             runFieldActionSuite()
             runToolbarOrderSuite()

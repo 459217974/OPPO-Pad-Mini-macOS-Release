@@ -19,10 +19,8 @@ func opdKbdPerfLog(_ msg: String) {
     fflush(stdout)
 }
 
-// -----------------------------------------------------------------------------
-// Stage 1 (P0): Zero-Allocation Pre-Warmed CoreGraphics Variants Bar
-// Replaces destructive NSHostingView(.glassEffect) recreation on every 40 pt scrub!
-// -----------------------------------------------------------------------------
+// MARK: - Long-press variants
+
 final class OPDVariantsBarView: NSView {
     var variants: [OPDKeyVariant] = [] { didSet { needsDisplay = true } }
     var selectedIndex: Int = 0 { didSet { if oldValue != selectedIndex { needsDisplay = true } } }
@@ -45,13 +43,13 @@ final class OPDVariantsBarView: NSView {
         bgPath.lineWidth = 0.8
         bgPath.stroke()
 
-        let cellW: CGFloat = 38.0
+        let cellW = OPDVariantMenu.cellWidth
         let cellH: CGFloat = card.height - 10.0
-        let startX: CGFloat = card.minX + 6.0
+        let startX = bounds.minX + OPDVariantMenu.inset
         let cellY: CGFloat = card.minY + 5.0
-        let font = NSFont.systemFont(ofSize: 20, weight: .medium)
 
         for (idx, v) in variants.enumerated() {
+            let font = NSFont.systemFont(ofSize: v.display.count > 2 ? 14 : 20, weight: .medium)
             let r = NSRect(x: startX + CGFloat(idx) * cellW, y: cellY, width: cellW - 2, height: cellH)
             let isSel = (idx == selectedIndex)
             if isSel {
@@ -2427,9 +2425,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
-    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) {
-        let w = CGFloat(variants.count) * 38 + 20
-        let h: CGFloat = 56
+    func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, frameInScreen: NSRect) {
+        let w = frameInScreen.width
+        let h = frameInScreen.height
         if variantsPanel == nil {
             let p = OPDNonActivatingPanel(
                 contentRect: NSRect(x: 0, y: 0, width: w, height: h),
@@ -2452,13 +2450,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         bar.isDark = effectiveDark
         bar.variants = variants
         bar.selectedIndex = selectedIndex
-        let scr = opdBuiltinNSScreen()
-        let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
-        let x = min(max(anchorRectInScreen.midX - w * 0.5, sf.minX + 6), sf.maxX - w - 6)
-        let y = anchorRectInScreen.maxY + 4
-        let targetFrame = NSRect(x: round(x), y: round(y), width: w, height: h)
-        if vp.frame != targetFrame {
-            vp.setFrame(targetFrame, display: false)
+        if vp.frame != frameInScreen {
+            vp.setFrame(frameInScreen, display: false)
         }
         if !vp.isVisible {
             vp.orderFrontRegardless()
