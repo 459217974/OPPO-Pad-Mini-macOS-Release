@@ -300,7 +300,7 @@ struct HbpEngineState {
                                          // clock that runs on during system sleep
     // Deferred mid-edge quick-tap replay pulse (emits 1-frame Down on lift, then clean Up next frame)
     bool           deferredTapActive;
-    uint8_t        deferredTapFramesLeft;
+    uint8_t        deferredTapSlot;      // HID ID held until the pulse has reported its lift
     int32_t        deferredTapX;
     int32_t        deferredTapY;
     int32_t        deferredTapPeak;
@@ -325,7 +325,7 @@ inline void resetHbpTracks(HbpEngineState &st) {
     memset(st.palms, 0, sizeof(st.palms));
     st.palmHistCursor = 0u;
     st.deferredTapActive = false;
-    st.deferredTapFramesLeft = 0u;
+    st.deferredTapSlot = 0u;
 }
 
 inline uint32_t hbpIsqrt64(uint64_t x) {
@@ -1066,6 +1066,13 @@ inline void processHbpFrame(
     // Reserve the previous frame's IDs before releasing unmatched contacts.
     // A lift and a new contact cannot share an ID in the same HID report.
     memset(st.hidSlotUsed, 0, sizeof(st.hidSlotUsed));
+    // The pulse has no tracking slot. Reusing its ID before the up report would
+    // make a new finger inherit the previous keyboard or trackpad route.
+    if (st.deferredTapActive) {
+        st.hidSlotUsed[st.deferredTapSlot] = 1u;
+        st.deferredTapActive = false;
+    }
+    bool replayTap = false;
     for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
         if (st.slots[s].active && st.slots[s].hidSlot >= 0 &&
             st.slots[s].hidSlot < static_cast<int8_t>(kMaxContacts)) {
@@ -1099,8 +1106,7 @@ inline void processHbpFrame(
                 blip = kBlipEdgeTap;
                 blipReported = 1u;
                 st.deferredTapInput = hbpIsUserInput(sl);
-                st.deferredTapActive = true;
-                st.deferredTapFramesLeft = 1u;
+                replayTap = true;
                 st.deferredTapX = sl.smoothX;
                 st.deferredTapY = sl.smoothY;
                 st.deferredTapPeak = sl.lastPeak;
@@ -1355,26 +1361,22 @@ inline void processHbpFrame(
     }
 
     // 8. Emit queued deferred mid-edge quick-tap pulse (1-frame Down -> next frame clean Up)
-    if (st.deferredTapActive) {
-        if (st.deferredTapFramesLeft > 0u && out.count < kMaxContacts) {
-            int32_t hs = -1;
-            for (uint32_t k = 0; k < kMaxContacts; ++k) {
-                if (!st.hidSlotUsed[k]) { hs = static_cast<int32_t>(k); st.hidSlotUsed[k] = 1u; break; }
-            }
-            if (hs >= 0) {
-                uint32_t oi = out.count++;
-                out.xs[oi] = st.deferredTapX;
-                out.ys[oi] = st.deferredTapY;
-                out.ids[oi] = hs;
-                out.strengths[oi] = st.deferredTapPeak;
-                out.widths01Mm[oi] = st.deferredTapW;
-                out.heights01Mm[oi] = st.deferredTapH;
-                if (st.deferredTapPeak > out.maxValidPeak) out.maxValidPeak = st.deferredTapPeak;
-                if (st.deferredTapInput) out.userInput = true;
-            }
-            st.deferredTapFramesLeft--;
-        } else {
-            st.deferredTapActive = false;
+    if (replayTap && out.count < kMaxContacts) {
+        for (uint32_t hs = 0; hs < kMaxContacts; ++hs) {
+            if (st.hidSlotUsed[hs]) continue;
+            st.hidSlotUsed[hs] = 1u;
+            st.deferredTapSlot = static_cast<uint8_t>(hs);
+            st.deferredTapActive = true;
+            uint32_t oi = out.count++;
+            out.xs[oi] = st.deferredTapX;
+            out.ys[oi] = st.deferredTapY;
+            out.ids[oi] = static_cast<int32_t>(hs);
+            out.strengths[oi] = st.deferredTapPeak;
+            out.widths01Mm[oi] = st.deferredTapW;
+            out.heights01Mm[oi] = st.deferredTapH;
+            if (st.deferredTapPeak > out.maxValidPeak) out.maxValidPeak = st.deferredTapPeak;
+            if (st.deferredTapInput) out.userInput = true;
+            break;
         }
     }
 

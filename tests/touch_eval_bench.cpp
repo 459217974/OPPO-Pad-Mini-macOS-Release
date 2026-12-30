@@ -1532,6 +1532,49 @@ static void assertGhostTouchRules() {
     delete p;
 }
 
+static void assertDeferredTapHandoff() {
+    for (uint8_t rot = 0; rot < 4; ++rot) {
+        int32_t w = 0, h = 0;
+        logicalBoundsForRotation(rot, w, h);
+        for (int side : {0, 1}) for (int rect : {0, 1}) for (int gap : {0, 1}) {
+            NewPipeline p;
+            p.init(rot);
+            auto &zones = p.hbp.cfg.directRects;
+            zones[rect] = opd2515_kbd::logicalRectToSensorRect({0.005, 0.66, 0.995, 0.998}, rot * 90);
+            opd2515_kbd::KbdTouchSplitState split{};
+            int32_t xs[5] = {}, ys[5] = {}, ids[5] = {};
+            uint32_t ms = 1000;
+            const auto frame = [&](int x = 0, int y = 0, int width = 0) {
+                SimMatrix sm;
+                sm.clear();
+                if (width) {
+                    int32_t px = 0, py = 0;
+                    logicalToPhysPx(x, y, rot, px, py);
+                    sm.addBlobPx(px, py, 255.0, width, width);
+                }
+                const auto n = p.step(sm, ms, xs, ys, ids);
+                ms += 8;
+                return opd2515_kbd::splitTrackpadTouchesForDirectRects(
+                    split, zones[0], zones[1], n, xs, ys, ids, p.lastOut.strengths);
+            };
+            // A bezel tap outside the keyboard ends just as a key goes down.
+            for (int i = 0; i < 5; ++i) {
+                const auto held = frame(side ? w - 32 : 32, h / 2, 9);
+                assert(!held.tpCount && !held.directCount);
+            }
+            const auto tap = frame();
+            assert(tap.tpCount == 1 && !tap.directCount);
+            if (gap) frame();
+            const auto key = frame(w / 2, h * 4 / 5, 12);
+            assert(key.directCount == 1 && !key.tpCount);
+            if (!gap) assert(key.directIds[0] != tap.tpIds[0] && key.emitTrackpadFrame);
+            const auto lift = frame();
+            assert(!lift.directCount && lift.emitDirectTouch && !lift.tpCount);
+            assert(p.obs.completedClicks == 2 && !p.obs.activeNow && !p.obs.cancelledTouches);
+        }
+    }
+}
+
 static void assertStrictProductionGates(const BenchMetrics &m) {
     assert(m.close2fRecallPct == 100);
     assert(m.minSeparableMm <= 11.0);
@@ -1588,6 +1631,7 @@ int main(int argc, char **argv) {
     assertStrictProductionGates(newM);
     assertEdgeHoldRules();
     assertGhostTouchRules();
+    assertDeferredTapHandoff();
     printf("PASS: touch_eval_bench (16/16 physics & A/B suites: score=%d/100, minSep=%.1fmm, 5F=%d%%, palmClicks=%d, cancels=%d, 4rotGrip=%d%%, corners=%d/4, edgeTap=%d, longGrip=%d, idSwaps=%d, rmse=%.2fpx, liftDrift=%dpx)\n",
            computeScore(newM), newM.minSeparableMm, newM.multi5fRecallPct,
            newM.palmSpuriousClicks, newM.palmCancelCount, newM.grip4RotPassPct,
