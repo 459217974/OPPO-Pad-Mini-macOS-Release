@@ -1430,14 +1430,15 @@ final class OPDFocusMonitor {
         let subroleStatus = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
         let subrole = subroleRef as? String ?? ""
         var isEditable = false
+        var enabledKnown = false
 
         if editableRoles.contains(role) || subrole == "AXSearchField" || subrole == "AXSecureTextField" {
-            // Fast path: verify not explicitly disabled (1 quick check)
-            if let en = copyBoolAttrStatic(element, attr: kAXEnabledAttribute), !en {
-                isEditable = false
-            } else {
-                isEditable = true
-            }
+            var enabledRef: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabledRef)
+            let enabled = (enabledRef as? NSNumber)?.boolValue
+            isEditable = status != .success || enabled != false
+            // A missing AXEnabled is normal for selectable text. An interrupted query is inconclusive.
+            enabledKnown = (status == .success && enabled != nil) || status == .attributeUnsupported || status == .noValue
         } else if !nonEditableControlRoles.contains(role) {
             if let en = copyBoolAttrStatic(element, attr: kAXEnabledAttribute), !en {
                 isEditable = false
@@ -1512,7 +1513,7 @@ final class OPDFocusMonitor {
                 || subroleStatus == .attributeUnsupported || subroleStatus == .noValue
             if OPDKeyboardFocusPolicy.isReadOnlyTextArea(
                 role: role, subrole: hasSubroleInfo ? subrole : nil, owner: owner, kind: kind,
-                frame: frameKnown ? frameTopLeft : nil,
+                frame: frameKnown ? frameTopLeft : nil, enabledKnown: enabledKnown,
                 canSet: { attr in
                     var allowed = DarwinBoolean(false)
                     guard AXUIElementIsAttributeSettable(element, attr as CFString, &allowed) == .success else {

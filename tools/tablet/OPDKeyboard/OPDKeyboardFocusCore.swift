@@ -342,8 +342,9 @@ enum OPDKeyboardFocusPolicy {
     /// attributes and zero-sized input proxies keep the role's normal focus behavior.
     static func isReadOnlyTextArea(role: String, subrole: String?, owner: OPDInputOwner,
                                    kind: OPDInputContextKind, frame: CGRect?,
-                                   canSet: (String) -> Bool?, noEditFlag: () -> Bool) -> Bool {
-        guard role == "AXTextArea", subrole == "", owner == .app, kind == .normal,
+                                   enabledKnown: Bool, canSet: (String) -> Bool?,
+                                   noEditFlag: () -> Bool) -> Bool {
+        guard enabledKnown, role == "AXTextArea", subrole == "", owner == .app, kind == .normal,
               let frame, frame.width > 1, frame.height > 1 else { return false }
         return canSet("AXValue") == false && canSet("AXSelectedText") == false
             && canSet("AXSelectedTextRange") == true && noEditFlag()

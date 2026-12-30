@@ -100,10 +100,11 @@ struct KeyboardFocusCoreTest {
         func readOnly(_ role: String = "AXTextArea", subrole: String? = "", owner: OPDInputOwner = .app,
                       kind: OPDInputContextKind = .normal, frame: CGRect? = CGRect(x: 250, y: 10, width: 460, height: 304),
                       value: Bool? = false, replacement: Bool? = false, selection: Bool? = true,
-                      noEditFlag: Bool = true) -> Bool {
+                      noEditFlag: Bool = true, enabledKnown: Bool = true) -> Bool {
             queries = []
             return OPDKeyboardFocusPolicy.isReadOnlyTextArea(
                 role: role, subrole: subrole, owner: owner, kind: kind, frame: frame,
+                enabledKnown: enabledKnown,
                 canSet: { name in
                     queries.append(name)
                     switch name {
@@ -115,6 +116,7 @@ struct KeyboardFocusCoreTest {
                 }, noEditFlag: { noEditFlag })
         }
         check(readOnly(), "a selectable read-only area does not take text")
+        check(!readOnly(enabledKnown: false) && queries.isEmpty, "failed enablement queries keep input available")
         check(!readOnly(value: true), "an editable text area accepts typing")
         check(queries == ["AXValue"], "writable text needs a single access check")
         check(!readOnly(replacement: true), "selection replacement accepts typing")
