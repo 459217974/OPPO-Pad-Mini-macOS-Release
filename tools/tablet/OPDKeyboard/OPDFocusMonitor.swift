@@ -101,6 +101,7 @@ final class OPDFocusMonitor {
     private var pendingDoubleTapUpCheck: Bool = false
     private var pendingDoubleTapIsLocal: Bool = false
     private var doubleTapGeneration: UInt64 = 0
+    private var touchGeneration: UInt64 = 0
 
     // The focused input of the last look that found one, 0 after a hide: a change gives a keyboard that is up the layout
     // and place of the new input.
@@ -308,8 +309,9 @@ final class OPDFocusMonitor {
         //     by other apps/sheets. Observing 0->1 / 1->0 transitions straight from our driver
         //     guarantees reliable double-tap summoning across ALL apps (0 CPU while dragging).
         bridge?.onTouchScreenEdge = { [weak self] isDown, normX, normY, moved in
+            let generation = self?.touchGeneration
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.touchGeneration == generation else { return }
                 self.keyboard?.noteTouchScreenEdge(isDown: isDown)
                 guard let scr = opdBuiltinNSScreen()?.frame else { return }
                 // The driver reports 0...1 from the top left corner of the built-in display as it is turned now.
@@ -435,6 +437,20 @@ final class OPDFocusMonitor {
         bridge?.onTouchScreenEdge = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
+    }
+
+    /// Display sleep can discard a lift. Leave the user's manual dismissal in effect.
+    func forgetScreenPress() {
+        touchGeneration &+= 1
+        doubleTapGeneration &+= 1
+        pendingDoubleTapUpCheck = false
+        doubleTapDetector.reset()
+        cancelDoubleTapBurst()
+        mouseDownCheckWork?.cancel()
+        mouseDownCheckWork = nil
+        lastTapScreenLoc = nil
+        endDismissTap()
+        endPressMonitor()
     }
 
     private func endManualDismiss() {

@@ -550,6 +550,19 @@ final class OPDWindowAvoider {
         if keyboardFrame != nil || isRequested || isWorking { request() }
     }
 
+    /// Forget the held finger without scheduling a synthetic lift.
+    func forgetScreenPress() {
+        guard fingerDown else { return }
+        fingerDown = false
+        // A queued restore still has to return the window to its place.
+        guard keyboardFrame != nil else { return }
+        active.cancel()
+        active = OPDWindowRequest()
+        isRequested = false
+        retry?.cancel()
+        retry = nil
+    }
+
     func noteTouchScreenEdge(isDown: Bool) {
         let changed = fingerDown != isDown
         fingerDown = isDown

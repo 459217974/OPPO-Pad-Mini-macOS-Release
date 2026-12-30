@@ -1402,6 +1402,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.bridge?.forgetTouches()
+                self?.focusMonitor?.forgetScreenPress()
+                self?.windowAvoider.forgetScreenPress()
                 self?.releaseAllKeys()
             }
         })
