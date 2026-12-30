@@ -308,30 +308,55 @@ enum OPDAutoHideStep: Equatable, Sendable {
     case lookAgain
 }
 
+/// A touch lift and its synthesized mouse-up can both start a focus query for the same tap.
+struct OPDDismissedTap: Sendable {
+    let point: CGPoint
+    let tolerance: CGFloat
+    let liftedAt: CFTimeInterval
+
+    func matchesLift(at time: CFTimeInterval, moved: Bool) -> Bool {
+        !moved && time >= liftedAt && time - liftedAt < 0.14
+    }
+}
+
 /// A choice made by the user, showing the keyboard (by hand or with a double tap) or putting it away by hand, that lasts
 /// until the focused element of the whole system changes. The element is the one the first look after the choice
 /// reports, so that a look begun before it or a focus last seen long ago does not end it at once.
 struct OPDFocusPin: Equatable, Sendable {
     private(set) var isActive = false
+    private(set) var confirmsRetap = false
     private var element: UInt?
 
     mutating func begin() {
         isActive = true
+        confirmsRetap = false
         element = nil
     }
 
     mutating func end() {
         isActive = false
+        confirmsRetap = false
         element = nil
     }
 
-    /// Only a tap inside the current frame of the dismissed field can confirm a missed hit.
-    func containsRetap(_ focus: OPDSystemFocus, at point: CGPoint) -> Bool {
-        guard isActive, case .element(let field) = focus, element == field.identity,
-              field.owner == .app, field.kind == .normal, field.isEditable,
+    private func retapFrame(_ field: OPDFocusElement) -> CGRect? {
+        guard field.owner == .app, field.kind == .normal, field.isEditable,
               field.role == "AXTextField" || field.role == "AXTextArea",
-              let frame = field.frame, frame.width > 1, frame.height > 1 else { return false }
-        return frame.contains(point)
+              let frame = field.frame, frame.width > 1, frame.height > 1 else { return nil }
+        return frame
+    }
+
+    mutating func observeDismissedField(_ field: OPDFocusElement) -> Bool {
+        let held = observe(field.identity)
+        confirmsRetap = held && retapFrame(field) != nil
+        return held
+    }
+
+    /// A window can return to its resting place while its text field keeps focus.
+    func containsRetap(_ focus: OPDSystemFocus, at point: CGPoint, tolerance: CGFloat = 0) -> Bool {
+        guard isActive, case .element(let field) = focus, element == field.identity,
+              let frame = retapFrame(field) else { return false }
+        return frame.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
     }
 
     /// A look found `element`. Returns whether the choice still holds.

@@ -108,8 +108,9 @@ final class OPDFocusMonitor {
     // The focused input of the last look that found one, 0 after a hide: a change gives a keyboard that is up the layout
     // and place of the new input.
     private var currentFocusedHash: UInt = 0
-    // A tap outside a cached frame can land inside the same field after its window moves.
-    private var dismissTapDown: (loc: NSPoint, time: CFTimeInterval, confirmFrame: Bool)?
+    // Only a hit in the cached frame gets the usual margin when checking the field at lift.
+    private var dismissTapDown: (loc: NSPoint, time: CFTimeInterval, tolerance: CGFloat?)?
+    private var lastDismissedTap: OPDDismissedTap?
     // The last press outside the keyboard (mouse-down or touch-down): whether it dragged or scrolled before it lifted.
     // The monitor runs from the press to its lift only.
     private var pressMoved = false
@@ -458,12 +459,13 @@ final class OPDFocusMonitor {
         endDismissTap()
     }
 
-    private func beginDismissTap(at loc: NSPoint, timestamp: CFTimeInterval, confirmFrame: Bool = false) {
-        dismissTapDown = (loc, timestamp, confirmFrame)
+    private func beginDismissTap(at loc: NSPoint, timestamp: CFTimeInterval, tolerance: CGFloat? = nil) {
+        dismissTapDown = (loc, timestamp, tolerance)
     }
 
     private func endDismissTap() {
         dismissTapDown = nil
+        lastDismissedTap = nil
     }
 
     /// A press outside the keyboard went down: watch for a drag or a scroll until it lifts.
@@ -485,12 +487,20 @@ final class OPDFocusMonitor {
 
     /// The touch begun in beginDismissTap lifted. `loc` is the pointer position at release, nil when the touch screen
     /// reported the lift; `moved` tells that it dragged or scrolled.
-    private func finishDismissTap(at loc: NSPoint?, moved: Bool) -> NSPoint? {
-        guard let down = dismissTapDown else { return nil }
-        let tap = opdTouchIsTap(down: down.loc, up: loc ?? down.loc, duration: CACurrentMediaTime() - down.time, movedEvents: moved)
+    private func finishDismissTap(at loc: NSPoint?, moved: Bool) -> OPDDismissedTap? {
+        let now = CACurrentMediaTime()
+        guard let down = dismissTapDown else {
+            defer { lastDismissedTap = nil }
+            guard let tap = lastDismissedTap, tap.matchesLift(at: now, moved: moved) else { return nil }
+            return tap
+        }
         endDismissTap()
-        guard tap else { return nil }
-        if down.confirmFrame { return down.loc }
+        guard opdTouchIsTap(down: down.loc, up: loc ?? down.loc, duration: now - down.time, movedEvents: moved) else { return nil }
+        if let tolerance = down.tolerance {
+            let tap = OPDDismissedTap(point: down.loc, tolerance: tolerance, liftedAt: now)
+            lastDismissedTap = tap
+            return tap
+        }
         endManualDismiss()
         return nil
     }
@@ -808,6 +818,7 @@ final class OPDFocusMonitor {
         guard let kbd = keyboard else { return }
         cancelDoubleTapBurst()
         pendingDoubleTapUpCheck = false
+        endDismissTap()
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
             return
@@ -816,9 +827,11 @@ final class OPDFocusMonitor {
         lastTapScreenLoc = loc
         beginPress()
         if manualDismissal.isActive {
-            switch opdDismissTouchEffect(touchDown: loc, focusedFrame: lastFocusedFrameInScreen) {
+            let margin: CGFloat = 16
+            switch opdDismissTouchEffect(touchDown: loc, focusedFrame: lastFocusedFrameInScreen, tolerance: margin) {
+            case .end where manualDismissal.confirmsRetap: beginDismissTap(at: loc, timestamp: timestamp, tolerance: margin)
             case .end: endManualDismiss()
-            case .keep: beginDismissTap(at: loc, timestamp: timestamp, confirmFrame: true)
+            case .keep: beginDismissTap(at: loc, timestamp: timestamp, tolerance: 0)
             case .endIfTap: beginDismissTap(at: loc, timestamp: timestamp)
             }
         }
@@ -1159,7 +1172,7 @@ final class OPDFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.006, execute: work)
     }
 
-    private func reevaluateAfterExternalTap(at loc: NSPoint?, allowHide: Bool, dismissedTap: NSPoint?) {
+    private func reevaluateAfterExternalTap(at loc: NSPoint?, allowHide: Bool, dismissedTap: OPDDismissedTap?) {
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
         lookAtFocus(trigger: "mouseUp", allowHide: allowHide, tapCheck: .initial, clickLoc: loc, dismissedTap: dismissedTap)
         guard AXIsProcessTrusted(), let front = NSWorkspace.shared.frontmostApplication else { return }
@@ -1177,7 +1190,8 @@ final class OPDFocusMonitor {
         lookAtFocus(trigger: "ext_kbd_off", allowHide: true, tapCheck: check)
     }
 
-    private func scheduleTapFocusCheck(_ check: OPDTapFocusCheck, generation: UInt64, frontPID: pid_t?) {
+    private func scheduleTapFocusCheck(_ check: OPDTapFocusCheck, generation: UInt64, frontPID: pid_t?,
+                                       dismissedTap: OPDDismissedTap?) {
         tapFollowupWork?.cancel()
         let tap = lastTapDownTime
         let work = DispatchWorkItem { [weak self] in
@@ -1186,7 +1200,8 @@ final class OPDFocusMonitor {
                   OPDTapFocusCheck.needsRecheck(isVisible: kbd.isVisible, hidePending: self.hideWork != nil),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID,
                   AXIsProcessTrusted() else { return }
-            self.lookAtFocus(trigger: check == .retry ? "tap_retry" : "followup", allowHide: false, tapCheck: check)
+            self.lookAtFocus(trigger: check == .retry ? "tap_retry" : "followup", allowHide: false,
+                             tapCheck: check, dismissedTap: dismissedTap)
         }
         tapFollowupWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + check.delay, execute: work)
@@ -1203,7 +1218,7 @@ final class OPDFocusMonitor {
     ///   the focus once more after the typing (scheduleAutoHide); false for that second look.
     private func lookAtFocus(trigger: String, allowHide: Bool, tapCheck: OPDTapFocusCheck? = nil, clickLoc: NSPoint? = nil,
                              relayout: Bool = false, isPoll: Bool = false, looksAgainAfterTyping: Bool = true,
-                             readOnlyID: UInt? = nil, dismissedTap: NSPoint? = nil) {
+                             readOnlyID: UInt? = nil, dismissedTap: OPDDismissedTap? = nil) {
         guard isStarted else { return }
         if !isPoll { readOnlyGeneration &+= 1 }
         let readOnlyCheck = readOnlyGeneration
@@ -1277,7 +1292,7 @@ final class OPDFocusMonitor {
                 if let next = tapCheck?.next(takesText: takesText, cannotComplete: rc == .cannotComplete),
                    let kbd = self.keyboard,
                    OPDTapFocusCheck.needsRecheck(isVisible: kbd.isVisible, hidePending: self.hideWork != nil) {
-                    self.scheduleTapFocusCheck(next, generation: gen, frontPID: frontPID)
+                    self.scheduleTapFocusCheck(next, generation: gen, frontPID: frontPID, dismissedTap: dismissedTap)
                 }
             }
         }
@@ -1296,7 +1311,7 @@ final class OPDFocusMonitor {
         isPoll: Bool = false,
         looksAgainAfterTyping: Bool = true,
         readOnlyID: UInt? = nil,
-        dismissedTap: NSPoint? = nil,
+        dismissedTap: OPDDismissedTap? = nil,
         note: String = ""
     ) -> Bool {
         guard let kbd = keyboard else { return false }
@@ -1312,14 +1327,14 @@ final class OPDFocusMonitor {
         // A keyboard shown by hand or with a double tap, or put away by hand, stays so until the focused element changes.
         if let dismissedTap, !secure.isOn, kbd.autoPopupEnabled, !kbd.isVisible,
            !(kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false)),
-           manualDismissal.containsRetap(focus, at: dismissedTap) {
+           manualDismissal.containsRetap(focus, at: dismissedTap.point, tolerance: dismissedTap.tolerance) {
             endManualDismiss()
         }
         var held = manualShow.isActive
         var suppressed = manualDismissal.isActive
         if let element {
             held = manualShow.observe(element.identity)
-            suppressed = manualDismissal.observe(element.identity)
+            suppressed = manualDismissal.observeDismissedField(element)
         }
         let isSilenced = kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false)
         if isSilenced { cancelPendingDebounces() }
@@ -1681,6 +1696,7 @@ final class OPDFocusMonitor {
     }
 
     private func cancelPendingDebounces() {
+        endDismissTap()
         hideWork?.cancel()
         hideWork = nil
         mouseDownCheckWork?.cancel()

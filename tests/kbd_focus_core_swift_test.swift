@@ -80,7 +80,7 @@ private struct Monitor {
         var suppressed = manualDismissal.isActive
         if case .element(let e) = focus {
             held = manualShow.observe(e.identity)
-            suppressed = manualDismissal.observe(e.identity)
+            suppressed = manualDismissal.observeDismissedField(e)
         }
         return OPDKeyboardFocusPolicy.action(
             for: OPDKeyboardFocusPolicy.verdict(focus, secure: secure), autoPopup: autoPopup, isSilenced: silenced,
@@ -400,6 +400,38 @@ struct KeyboardFocusCoreTest {
         check(!pin.containsRetap(.unknown, at: point), "unconfirmed focus")
         pin.end()
         check(!pin.containsRetap(area(home), at: point), "expired dismissal")
+
+        for role in ["AXTextArea", "AXTextField"] {
+            var field = OPDFocusElement(owner: .app, role: role, isEditable: true, frame: home, identity: 8)
+            let raised = home.offsetBy(dx: 0, dy: 171)
+            let oldPoint = CGPoint(x: raised.midX, y: raised.midY)
+            pin.begin()
+            check(!pin.confirmsRetap, "no geometry before the first look")
+            field.frame = raised
+            check(pin.observeDismissedField(field) && pin.confirmsRetap, "defer the hit until lift")
+            field.frame = home
+            check(!pin.containsRetap(.element(field), at: oldPoint, tolerance: 16), "empty old position")
+            let near = CGPoint(x: home.minX - 16, y: home.midY)
+            check(pin.containsRetap(.element(field), at: near, tolerance: 16), "preserve hit margin")
+            check(!pin.containsRetap(.element(field), at: near), "a miss needs a direct hit")
+            check(!pin.containsRetap(.element(field), at: CGPoint(x: near.x - 1, y: near.y), tolerance: 16),
+                  "outside the hit margin")
+            field.frame = CGRect(x: point.x, y: point.y, width: 1, height: 2)
+            check(!pin.containsRetap(.element(field), at: point, tolerance: 16), "ignore input proxies before expanding")
+            check(pin.observeDismissedField(field) && !pin.confirmsRetap, "a proxy keeps tap detection")
+            field.frame = home
+            field.isEditable = false
+            check(pin.observeDismissedField(field) && !pin.confirmsRetap, "read-only field")
+            field.isEditable = true
+            check(pin.observeDismissedField(field) && pin.confirmsRetap, "ordinary input again")
+            field.identity = 9
+            check(!pin.observeDismissedField(field) && !pin.confirmsRetap, "focus changed")
+        }
+        let tap = OPDDismissedTap(point: point, tolerance: 16, liftedAt: 1)
+        check(tap.matchesLift(at: 1.1, moved: false), "synthesized lift can repeat the query")
+        check(!tap.matchesLift(at: 1.1, moved: true), "motion cancels a repeated lift")
+        check(!tap.matchesLift(at: 1.15, moved: false), "late lift")
+        check(!tap.matchesLift(at: 0.9, moved: false), "earlier lift")
     }
 
     static func testUserChoices() {
