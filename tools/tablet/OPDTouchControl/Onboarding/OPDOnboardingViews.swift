@@ -769,7 +769,17 @@ private struct OPDDisplayStepView: View {
 
     @Namespace private var scaleNS
     @State private var selectedFactor: Double = 2.0
-    @State private var batteryArcProgress: Double = 0.0
+
+    private var batteryArcProgress: Double {
+        telemetry.chargeLimitOn ? Double(telemetry.chargeLimitPct) / 100 : 0
+    }
+
+    private var chargeLimitLabel: String {
+        let pct = telemetry.chargeLimitPct
+        return telemetry.chargeLimitOn
+            ? OPDL10n.s(en: "\(pct)% charge limit", zh: "限充 \(pct)%")
+            : OPDL10n.s(en: "Enable \(pct)% limit", zh: "启用 \(pct)% 限充")
+    }
 
     private let options: [(factor: Double, label: String, sampleSize: CGFloat)] = [
         (2.0,   OPDL10n.s(en: "Default", zh: "默认"),     9.0),
@@ -907,7 +917,7 @@ private struct OPDDisplayStepView: View {
             .frame(maxWidth: 540)
             .opdStaggered(2)
 
-            // 2 Compact Animated Ergonomic Pills (Auto-Rotate + 80% Charge Limit)
+            // Auto-rotate and charge limit
             HStack(spacing: 12) {
                 Button {
                     let next = !store.autoRotateEnable
@@ -942,11 +952,14 @@ private struct OPDDisplayStepView: View {
 
                 Button {
                     let next = !telemetry.chargeLimitOn
+                    let pct = telemetry.chargeLimitPct
                     withAnimation(OPDOnboardingTheme.snappySpring) {
-                        telemetry.setChargeLimit(enabled: next, pct: next ? 80 : nil)
-                        batteryArcProgress = next ? 0.80 : 0.0
+                        telemetry.setChargeLimit(enabled: next)
                     }
-                    onFeedback(next ? OPDL10n.s(en: "80% battery protection is on", zh: "80% 护电池已开启") : OPDL10n.s(en: "Charging limit has been turned off", zh: "已关闭充电上限"), OPDL10n.s(en: "Reduce long-term plug-in and high-voltage aging", zh: "减少长插电高压老化"))
+                    let action = next
+                        ? OPDL10n.s(en: "Setting a \(pct)% charge limit", zh: "正在设置 \(pct)% 充电上限")
+                        : OPDL10n.s(en: "Turning off the charge limit", zh: "正在关闭充电上限")
+                    onFeedback(action, OPDL10n.s(en: "Adjust the limit in Power & System", zh: "可在“电源与系统”中调整上限"))
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
@@ -959,7 +972,7 @@ private struct OPDDisplayStepView: View {
                                 .rotationEffect(.degrees(-90))
                                 .frame(width: 18, height: 18)
                         }
-                        Text(OPDL10n.s(en: "80% battery protection", zh: "80% 护电池"))
+                        Text(chargeLimitLabel)
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .padding(.horizontal, 16)
@@ -982,8 +995,10 @@ private struct OPDDisplayStepView: View {
         .onAppear {
             telemetry.refreshSwitchesFromKernel()
             selectedFactor = detectCurrentScaleFactor()
-            withAnimation(.easeOut(duration: 0.8).delay(0.15)) {
-                batteryArcProgress = telemetry.chargeLimitOn ? 0.80 : 0.0
+        }
+        .onChange(of: telemetry.kernelSwitchNotes[.chargeLimit]) { _, note in
+            if let note {
+                onFeedback(OPDL10n.s(en: "Charge limit", zh: "充电上限"), note)
             }
         }
     }

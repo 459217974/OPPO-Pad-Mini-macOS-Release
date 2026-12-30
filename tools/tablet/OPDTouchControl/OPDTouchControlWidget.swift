@@ -313,11 +313,11 @@ struct OPDDisplaySettingsControlWidget: ControlWidget {
     }
 }
 
-// MARK: - 7. 80% Charge Limit
+// MARK: - 7. Charge Limit
 
 @available(macOS 26.0, *)
 struct ToggleOPDChargeLimitIntent: SetValueIntent {
-    static var title: LocalizedStringResource = "切换 80% 护电池"
+    static var title: LocalizedStringResource = "切换充电上限"
     static var description = IntentDescription("开启或关闭 SOCCP 充电上限滞回保护。")
 
     @Parameter(title: "护电池限充")
@@ -353,12 +353,12 @@ struct OPDChargeLimitControlWidget: ControlWidget {
         StaticControlConfiguration(kind: Self.kind, provider: OPDChargeLimitProvider()) { state in
             ControlWidgetToggle("护电池", isOn: state.enabled, action: ToggleOPDChargeLimitIntent()) { isOn in
                 Label(
-                    isOn ? "限充 \(state.pct)%" : "80% 护电池",
+                    isOn ? "限充 \(state.pct)%" : "启用 \(state.pct)% 限充",
                     systemImage: isOn ? "battery.75percent" : "battery.100percent.bolt"
                 )
             }
         }
-        .displayName("OPD 80% 护电池")
+        .displayName("OPD 充电上限")
         .description("开启或关闭电池充电上限滞回保护")
     }
 }

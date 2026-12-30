@@ -35,11 +35,11 @@
 "显示器" = "Displays";
 "OPD 显示器亮度" = "OPD Display Brightness";
 "打开系统设置的显示器页面，调节亮度和自动调节亮度" = "Open Displays in System Settings to adjust brightness and automatic brightness.";
-"切换 80% 护电池" = "Toggle the 80% Charge Limit";
+"切换充电上限" = "Toggle the Charge Limit";
 "开启或关闭 SOCCP 充电上限滞回保护。" = "Turn the SOCCP charge limit with hysteresis on or off.";
 "护电池限充" = "Battery Charge Limit";
 "护电池" = "Battery Care";
 "限充 %lld%%" = "Limit %lld%%";
-"80% 护电池" = "80% Limit";
-"OPD 80% 护电池" = "OPD 80% Charge Limit";
+"启用 %lld%% 限充" = "Enable %lld%% limit";
+"OPD 充电上限" = "OPD Charge Limit";
 "开启或关闭电池充电上限滞回保护" = "Toggle the battery charge limit with hysteresis.";
