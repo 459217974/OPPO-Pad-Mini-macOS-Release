@@ -103,10 +103,16 @@ func opdChargeChimeOn(_ status: [String: Any]?) -> Bool {
 
 // MARK: - Orientation HUD
 
-func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) -> String {
+func opdOrientationHUDSubtitle(label: String, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool,
+                               dynamicVolumeKeys: Bool) -> String {
     if lockToggleOnly {
         if locked { return OPDL10n.s(en: "Keep current \(label)", zh: "保持当前 \(label)") }
         return autoRotate ? OPDL10n.s(en: "Automatic rotation with gravity has resumed", zh: "已恢复随重力自动旋转") : OPDL10n.s(en: "Auto-rotate off · Orientation unchanged", zh: "自动旋转未开启 · 方向保持不变")
+    }
+    if !dynamicVolumeKeys {
+        if locked { return OPDL10n.s(en: "Orientation locked", zh: "方向已锁定") }
+        return autoRotate ? OPDL10n.s(en: "Auto-rotation is on", zh: "自动旋转开启")
+                          : OPDL10n.s(en: "Auto-rotate off", zh: "自动旋转未开启")
     }
     if locked { return OPDL10n.s(en: "Orientation locked · Volume keys synced", zh: "方向已锁定 · 音量键已同步") }
     return autoRotate ? OPDL10n.s(en: "Auto-rotation is on · Touch and volume are aligned", zh: "自动旋转开启 · 触控与音量已对齐") : OPDL10n.s(en: "Auto-rotate off · Touch and volume keys aligned", zh: "自动旋转未开启 · 触控与音量已对齐")

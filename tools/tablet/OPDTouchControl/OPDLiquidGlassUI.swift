@@ -319,7 +319,8 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func showOrientation(deg: Int32, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool) {
+    func showOrientation(deg: Int32, locked: Bool, autoRotate: Bool, lockToggleOnly: Bool,
+                         dynamicVolumeKeys: Bool) {
         let label: String
         switch deg {
         case 90:  label = OPDL10n.s(en: "Horizontal screen (90°)", zh: "横屏（90°）")
@@ -327,18 +328,20 @@ final class OPDGlassHUDController {
         case 270: label = OPDL10n.s(en: "Reverse landscape (270°)", zh: "反向横屏（270°）")
         default:  label = OPDL10n.s(en: "Portrait screen (0°)", zh: "竖屏（0°）")
         }
+        let subtitle = opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate,
+                                                 lockToggleOnly: lockToggleOnly, dynamicVolumeKeys: dynamicVolumeKeys)
         let c: OPDHUDContent
         if lockToggleOnly {
             c = OPDHUDContent(
                 icon: locked ? "lock.rotation" : "lock.open.rotation",
                 title: locked ? OPDL10n.s(en: "Orientation locked", zh: "方向已锁定") : OPDL10n.s(en: "Orientation lock is off", zh: "方向锁定已关闭"),
-                subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: true)
+                subtitle: subtitle
             )
         } else {
             c = OPDHUDContent(
                 icon: "rectangle.portrait.rotate",
                 title: OPDL10n.s(en: "Rotated to \(label)", zh: "已旋转至 \(label)"),
-                subtitle: opdOrientationHUDSubtitle(label: label, locked: locked, autoRotate: autoRotate, lockToggleOnly: false)
+                subtitle: subtitle
             )
         }
         show(content: c)
@@ -707,7 +710,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }
-            self.hudController?.showOrientation(deg: deg, locked: locked, autoRotate: self.store.autoRotateEnable, lockToggleOnly: lockOnly)
+            self.hudController?.showOrientation(deg: deg, locked: locked, autoRotate: self.store.autoRotateEnable,
+                                                lockToggleOnly: lockOnly, dynamicVolumeKeys: self.store.dynamicVolumeKeys)
         }
         store.onRotationWillChange = { [weak self] _, commit in
             guard let self, let tc = self.transitionController else { commit(); return }

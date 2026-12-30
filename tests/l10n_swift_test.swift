@@ -30,8 +30,20 @@ enum LanguageTests {
                 : ["换行", "前往", "搜索", "完成", "发送", "换行"]))
             let label = OPDInputSourcePolicy.shortName(id: "com.example.wetype", localizedName: "", isChinese: true)
             check(label == (english ? "WeType" : "微信输入法"))
-            let hint = opdOrientationHUDSubtitle(label: "90°", locked: false, autoRotate: false, lockToggleOnly: true)
-            check(hint.contains(english ? "Auto-rotate off" : "自动旋转未开启"))
+            func hint(_ locked: Bool, _ auto: Bool, _ lockOnly: Bool, _ dynamic: Bool) -> String {
+                opdOrientationHUDSubtitle(label: "90°", locked: locked, autoRotate: auto,
+                                          lockToggleOnly: lockOnly, dynamicVolumeKeys: dynamic)
+            }
+            check(hint(false, false, true, true).contains(english ? "Auto-rotate off" : "自动旋转未开启"))
+            check(hint(true, false, false, false) == (english ? "Orientation locked" : "方向已锁定"))
+            check(hint(false, false, false, false) == (english ? "Auto-rotate off" : "自动旋转未开启"))
+            check(hint(false, true, false, false) == (english ? "Auto-rotation is on" : "自动旋转开启"))
+            for locked in [false, true] {
+                for auto in [false, true] {
+                    check(hint(locked, auto, true, false) == hint(locked, auto, true, true))
+                    check(hint(locked, auto, false, true).lowercased().contains(english ? "volume" : "音量"))
+                }
+            }
             check(OPDKernelSwitch.wifiAutoRejoin.rawValue == "wifiAutoRejoin")
             check(OPDInputContextKind.search.rawValue == 3)
             return

@@ -80,9 +80,9 @@ struct PanelCoreSwiftTest {
 
     static func testOrientationHUD() {
         for lockOnly in [true, false] {
-            let off = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: false, lockToggleOnly: lockOnly)
+            let off = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: false, lockToggleOnly: lockOnly, dynamicVolumeKeys: true)
             check(off.contains("未开启"), "automatic rotation off is not announced as on")
-            let on = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: true, lockToggleOnly: lockOnly)
+            let on = opdOrientationHUDSubtitle(label: "竖屏", locked: false, autoRotate: true, lockToggleOnly: lockOnly, dynamicVolumeKeys: true)
             check(!on.contains("未开启"), "automatic rotation on")
         }
     }
