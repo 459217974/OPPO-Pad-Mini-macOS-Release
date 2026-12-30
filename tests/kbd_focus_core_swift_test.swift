@@ -95,7 +95,47 @@ private func act(_ focus: OPDSystemFocus, _ secure: OPDSecureInputHolder = noHol
 
 @main
 struct KeyboardFocusCoreTest {
+    static func testReadOnlyTextArea() {
+        var queries = [String]()
+        func readOnly(_ role: String = "AXTextArea", subrole: String? = "", owner: OPDInputOwner = .app,
+                      kind: OPDInputContextKind = .normal, frame: CGRect? = CGRect(x: 250, y: 10, width: 460, height: 304),
+                      value: Bool? = false, replacement: Bool? = false, selection: Bool? = true,
+                      noEditFlag: Bool = true) -> Bool {
+            queries = []
+            return OPDKeyboardFocusPolicy.isReadOnlyTextArea(
+                role: role, subrole: subrole, owner: owner, kind: kind, frame: frame,
+                canSet: { name in
+                    queries.append(name)
+                    switch name {
+                    case "AXValue": return value
+                    case "AXSelectedText": return replacement
+                    case "AXSelectedTextRange": return selection
+                    default: fatalError("unexpected accessibility attribute")
+                    }
+                }, noEditFlag: { noEditFlag })
+        }
+        check(readOnly(), "a selectable read-only area does not take text")
+        check(!readOnly(value: true), "an editable text area accepts typing")
+        check(queries == ["AXValue"], "writable text needs a single access check")
+        check(!readOnly(replacement: true), "selection replacement accepts typing")
+        check(!readOnly(selection: false), "missing selection support is inconclusive")
+        check(!readOnly(noEditFlag: false), "an editing declaration or failed query preserves input")
+        check(!readOnly(value: nil) && !readOnly(replacement: nil) && !readOnly(selection: nil),
+              "an unknown write result keeps input available")
+        for role in ["AXTextField", "AXTextView", "AXSecureTextField", "AXWebArea", "AXSearchField", "AXComboBox"] {
+            check(!readOnly(role) && queries.isEmpty, "unrelated roles need no write probes")
+        }
+        for kind in [OPDInputContextKind.terminal, .messaging, .search, .password, .url, .email] {
+            check(!readOnly(kind: kind) && queries.isEmpty, "specialized inputs keep their focus")
+        }
+        check(!readOnly(owner: .loginwindow) && !readOnly(owner: .authorizationPrompt), "system prompts")
+        check(!readOnly(subrole: "AXSearchField") && !readOnly(subrole: nil), "special or unresolved subrole")
+        check(!readOnly(frame: nil) && !readOnly(frame: .zero)
+            && !readOnly(frame: CGRect(x: 0, y: 0, width: 1, height: 18)), "input proxies")
+    }
+
     static func main() {
+        testReadOnlyTextArea()
         testOwners()
         testMeasuredLock()
         testStaleLoginwindowHold()

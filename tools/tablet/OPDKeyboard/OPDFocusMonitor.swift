@@ -1426,7 +1426,9 @@ final class OPDFocusMonitor {
         let elemHash = (CFHash(element) &* 31) ^ UInt(bitPattern: Int(pid))
 
         let role = copyStringAttrStatic(element, attr: kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttrStatic(element, attr: kAXSubroleAttribute) ?? ""
+        var subroleRef: CFTypeRef?
+        let subroleStatus = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
+        let subrole = subroleRef as? String ?? ""
         var isEditable = false
 
         if editableRoles.contains(role) || subrole == "AXSearchField" || subrole == "AXSecureTextField" {
@@ -1504,6 +1506,30 @@ final class OPDFocusMonitor {
                     frameTopLeft = CGRect(origin: pt, size: sz)
                     frameKnown = true
                 }
+            }
+            // Only ask about write access. Do not retrieve any text from the control.
+            let hasSubroleInfo = (subroleStatus == .success && subroleRef is String)
+                || subroleStatus == .attributeUnsupported || subroleStatus == .noValue
+            if OPDKeyboardFocusPolicy.isReadOnlyTextArea(
+                role: role, subrole: hasSubroleInfo ? subrole : nil, owner: owner, kind: kind,
+                frame: frameKnown ? frameTopLeft : nil,
+                canSet: { attr in
+                    var allowed = DarwinBoolean(false)
+                    guard AXUIElementIsAttributeSettable(element, attr as CFString, &allowed) == .success else {
+                        return nil
+                    }
+                    return allowed.boolValue
+                },
+                noEditFlag: {
+                    var flag: CFTypeRef?
+                    switch AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &flag) {
+                    case .success: return (flag as? NSNumber)?.boolValue == false
+                    case .attributeUnsupported, .noValue: return true
+                    default: return false
+                    }
+                }
+            ) {
+                isEditable = false
             }
         }
 

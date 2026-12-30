@@ -338,6 +338,17 @@ struct OPDFocusPin: Equatable, Sendable {
 }
 
 enum OPDKeyboardFocusPolicy {
+    /// A selectable text view can move its selection without accepting text. Unknown
+    /// attributes and zero-sized input proxies keep the role's normal focus behavior.
+    static func isReadOnlyTextArea(role: String, subrole: String?, owner: OPDInputOwner,
+                                   kind: OPDInputContextKind, frame: CGRect?,
+                                   canSet: (String) -> Bool?, noEditFlag: () -> Bool) -> Bool {
+        guard role == "AXTextArea", subrole == "", owner == .app, kind == .normal,
+              let frame, frame.width > 1, frame.height > 1 else { return false }
+        return canSet("AXValue") == false && canSet("AXSelectedText") == false
+            && canSet("AXSelectedTextRange") == true && noEditFlag()
+    }
+
     /// How long after the last key the keyboard counts as being typed on: the 0.45 s of
     /// OPDMultiTouchKeyView.isTypingRecently, which is built without this file.
     static let typingQuiet: CFTimeInterval = 0.45
