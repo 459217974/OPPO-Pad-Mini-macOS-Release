@@ -912,8 +912,7 @@ final class OPDMultiTouchKeyView: NSView {
                 lastCharCommitTime = now
             } else {
                 // An immediate key press consumes one-shot Shift during dispatch.
-                let shiftNow = isShiftVisuallyEngaged()
-                let displayGlyph = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
+                let displayGlyph = characterLabel(label, shifted: shiftedLabel, shiftEngaged: isShiftVisuallyEngaged())
                 let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
                 contacts[id] = contact
                 dispatchEngineActions(actions, now: now)
@@ -1182,7 +1181,7 @@ final class OPDMultiTouchKeyView: NSView {
                     invalidateKeyRect(oldFrame)
                     invalidateKeyRect(newCell.frame)
                     if case .character(_, _, let lbl, let shLbl, _, _, _, _) = newCell.spec.role {
-                        let g = isShiftVisuallyEngaged() ? (shLbl ?? lbl.uppercased()) : lbl
+                        let g = characterLabel(lbl, shifted: shLbl, shiftEngaged: isShiftVisuallyEngaged())
                         showCallout(keyID: newCell.spec.id, text: g, isFlick: false, cellFrame: newCell.frame)
                     }
                 }
@@ -1191,7 +1190,7 @@ final class OPDMultiTouchKeyView: NSView {
                         if c.isPreviewingFlick, let fl, !fl.isEmpty {
                             showCallout(keyID: c.keyID, text: fl, isFlick: true, cellFrame: c.cellFrame)
                         } else {
-                            let g = isShiftVisuallyEngaged() ? (shLbl ?? lbl.uppercased()) : lbl
+                            let g = characterLabel(lbl, shifted: shLbl, shiftEngaged: isShiftVisuallyEngaged())
                             showCallout(keyID: c.keyID, text: g, isFlick: false, cellFrame: c.cellFrame)
                         }
                     }
@@ -1463,7 +1462,12 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func isShiftVisuallyEngaged() -> Bool {
-        modifierTracker.state(for: OPDHidMod.shift) != .off || isCapsLockOn || isShiftPhysuallyHeld()
+        modifierTracker.state(for: OPDHidMod.shift) != .off || isShiftPhysuallyHeld()
+    }
+
+    private func characterLabel(_ label: String, shifted: String?, shiftEngaged: Bool) -> String {
+        if shiftEngaged { return shifted ?? label.uppercased() }
+        return isCapsLockOn ? label.uppercased() : label
     }
 
     private func isCmdVisuallyEngaged() -> Bool {
@@ -1815,7 +1819,7 @@ final class OPDMultiTouchKeyView: NSView {
         cmdEngaged: Bool,
         scale: CGFloat
     ) -> CGImage? {
-        let key = "\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(isChordTarget ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
+        let key = "\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(isChordTarget ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
         if let hit = pressedKeyImageCache[key] { return hit }
         let w = cell.frame.width
         let h = cell.frame.height
@@ -2027,7 +2031,7 @@ final class OPDMultiTouchKeyView: NSView {
         switch cell.spec.role {
         case .character(_, _, let label, let shiftedLabel, let keyFlickLabel, _, _, _):
             let flickLabel = keyFlickEnabled ? keyFlickLabel : nil
-            let mainText = shiftEngaged ? (shiftedLabel ?? label.uppercased()) : label
+            let mainText = characterLabel(label, shifted: shiftedLabel, shiftEngaged: shiftEngaged)
             if isFlicking, let fl = flickLabel, !fl.isEmpty {
                 // HI spec: when flick reaches threshold, primary shifts up & fades, secondary centers & enlarges!
                 let upFont = NSFont.systemFont(ofSize: isCompactFloating ? 11 : 12.5, weight: .regular)

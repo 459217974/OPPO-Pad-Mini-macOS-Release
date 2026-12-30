@@ -1102,6 +1102,28 @@ func runShiftSuite() {
                                          : (chinese ? ["》", "。"] : [">", "."])
             check(mock.callouts.map(\.text) == expected, "chinese=\(chinese): \(id) previews \(mock.callouts)")
         }
+
+        keyView.isCapsLockOn = true
+        for (id, usage) in [("comma", OPDHidKey.comma), ("dot", OPDHidKey.period)] {
+            keyView.resetAllInputState(sendClear: false)
+            mock.callouts.removeAll()
+            bridge.sentReports.removeAll()
+            tap("a", touch: 11)
+            tap(id, touch: 12)
+            tap("lshift", touch: 13)
+            tap(id, touch: 14)
+            tap(id, touch: 15)
+            settle { bridge.emittedUsages().count == 4 }
+            let plain = id == "comma" ? (chinese ? "，" : ",") : (chinese ? "。" : ".")
+            let shifted = id == "comma" ? (chinese ? "《" : "<") : (chinese ? "》" : ">")
+            check(mock.callouts.map(\.text) == ["A", plain, shifted, plain],
+                  "chinese=\(chinese): Caps Lock previews \(id): \(mock.callouts)")
+            check(bridge.sentReports.filter { $0.keys == [usage] }.map(\.mods) == [0, shift, 0],
+                  "Caps Lock changed punctuation modifiers for \(id)")
+            check(bridge.sentReports.contains { $0.keys == [letterA] && $0.mods == 0 } && !hasLoneShift(),
+                  "Caps Lock must leave letter case to the keyboard layout")
+        }
+        keyView.isCapsLockOn = false
     }
 
     keyView.isChineseActive = true
