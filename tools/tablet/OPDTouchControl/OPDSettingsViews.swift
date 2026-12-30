@@ -37,7 +37,7 @@ struct OPDTouchSettingsView: View {
                 Text(OPDL10n.s(en: "Set tracking speed, scrolling and gestures in System Settings. For dragging and scroll speed, go to Accessibility → Pointer Control.", zh: "在系统设置中调整跟踪速度、滚动方向和手势。要调整拖移和滚动速度，请前往“辅助功能”→“指针控制”。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Toggle(OPDL10n.s(en: "Double-tap to drag on the touchscreen", zh: "在触摸屏上轻点两下以拖移"), isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
+                Toggle(OPDL10n.s(en: "Double-tap to drag in virtual trackpad mode", zh: "在虚拟触控板模式下轻点两下以拖移"), isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
             }
 
             Section(OPDL10n.s(en: "Mode Switch & Palm Rejection", zh: "模式切换与防误触")) {

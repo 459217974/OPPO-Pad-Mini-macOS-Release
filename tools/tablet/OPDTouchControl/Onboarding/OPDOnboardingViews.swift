@@ -794,14 +794,19 @@ private struct OPDDisplayStepView: View {
                 ForEach(options, id: \.factor) { opt in
                     let isSelected = abs(selectedFactor - opt.factor) < 0.05
                     Button {
-                        guard applyHiDpiScale(opt.factor) else {
+                        guard let mode = OPDDisplayScale.mode(for: opt.factor) else {
                             onFeedback(opt.label, String(format: OPDL10n.s(en: "This system has no %.4g× display mode.", zh: "当前系统没有 %.4g× 显示模式"), opt.factor))
+                            return
+                        }
+                        let err = OPDDisplayScale.apply(mode)
+                        guard err == .success else {
+                            onFeedback(opt.label, OPDL10n.s(en: "Switching failed err=\(err.rawValue)", zh: "切换失败 err=\(err.rawValue)"))
                             return
                         }
                         withAnimation(OPDOnboardingTheme.snappySpring) {
                             selectedFactor = opt.factor
                         }
-                        onFeedback(opt.label, String(format: OPDL10n.s(en: "%.3g× HiDPI is active", zh: "%.3g× HiDPI 已生效"), opt.factor))
+                        onFeedback(opt.label, String(format: OPDL10n.s(en: "%.4g× HiDPI is active", zh: "%.4g× HiDPI 已生效"), opt.factor))
                     } label: {
                         VStack(spacing: 10) {
                             ZStack {
@@ -878,7 +883,7 @@ private struct OPDDisplayStepView: View {
                             VStack(spacing: 2) {
                                 Text(opt.label)
                                     .font(.system(size: 13.5, weight: .semibold))
-                                Text(String(format: "%.3g×", opt.factor))
+                                Text(String(format: "%.4g×", opt.factor))
                                     .font(.system(size: 11, design: .rounded))
                                     .foregroundStyle(.secondary)
                             }
@@ -986,11 +991,6 @@ private struct OPDDisplayStepView: View {
     private func detectCurrentScaleFactor() -> Double {
         guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.0 }
         return OPDDisplayScaleCore.detectFactor(width: cur.width, height: cur.height)
-    }
-
-    private func applyHiDpiScale(_ factor: Double) -> Bool {
-        guard let mode = OPDDisplayScale.mode(for: factor) else { return false }
-        return OPDDisplayScale.apply(mode) == .success
     }
 }
 
