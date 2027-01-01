@@ -582,6 +582,21 @@ func testFloatingKeyboardQuadrantAvoidance() {
     // 2. Empty focused rect defaults to bottom-right quadrant
     let emptyOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(focusedFrame: .zero, floatingSize: floatSize, visibleScreenFrame: screen)
     check(emptyOrigin.x > screen.midX - 50 && emptyOrigin.y <= 20, "Empty focus should prefer bottom-right, got \(emptyOrigin)")
+
+    let desktop = CGRect(x: 0, y: 0, width: 1260, height: 800)
+    let right = CGRect(x: 894, y: 14, width: 352, height: 258)
+    let left = CGRect(x: 14, y: 14, width: 352, height: 258)
+    let first = CGRect(x: 95, y: 124, width: 466, height: 88)
+    let second = CGRect(x: 682, y: 197, width: 466, height: 52)
+    var focus = OPDViewportAvoidancePlanner.FloatingFocus()
+    check(focus.origin(for: right, field: first, in: desktop) == right.origin, "keep the clear corner")
+    check(focus.origin(for: right, field: second, in: desktop) == left.origin, "switch corners for a covered field")
+    let drag = right.offsetBy(dx: -90, dy: 32)
+    check(focus.origin(for: drag, field: second, in: desktop) == drag.origin, "keep a drag on repeated focus reports")
+    check(focus.origin(for: drag, field: nil, in: desktop) == drag.origin, "no field position")
+    check(focus.origin(for: drag, field: second, in: desktop) == left.origin, "a field position can arrive late")
+    check(focus.origin(for: left, field: first, in: desktop) == right.origin, "return to the left field")
+    check(focus.origin(for: drag, field: desktop, in: desktop) == drag.origin, "keep still if no corner is free")
 }
 
 func testWCAGContrastAndThreeTiers() {

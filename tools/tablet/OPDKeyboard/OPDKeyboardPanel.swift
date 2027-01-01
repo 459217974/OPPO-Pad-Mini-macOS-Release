@@ -1007,6 +1007,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             UserDefaults.standard.set(presentationMode.rawValue, forKey: Self.prefKeyFloat)
             settingDidChange("\(presentationMode)")
             let floating = (presentationMode == .floating)
+            if oldValue != presentationMode { floatingFocus = .init() }
             keyView.isCompactFloating = floating
             keyView.isSplitLayout = (presentationMode == .split)
             topBarView.isFloating = floating
@@ -1177,6 +1178,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var edgeCapsuleHost: NSHostingView<OPDEdgeCapsuleView>?
 
     private var floatingOrigin: NSPoint?
+    private var floatingFocus = OPDViewportAvoidancePlanner.FloatingFocus()
     private var customCapsuleOrigin: NSPoint?
     private var lastRectSyncTime: CFTimeInterval = 0
     private var effectiveDark: Bool = true
@@ -1338,6 +1340,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             self.keyView.clearOneShotModifiers()
             self.applyContextKind(ctxKind)
             self.windowAvoider.focusChanged()
+            self.floatingFocus = .init()
             self.refreshPlacement()
         }
         inputSources.onChange = { [weak self] in
@@ -1359,6 +1362,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.floatingOrigin = nil
+                self.floatingFocus = .init()
                 self.windowAvoider.screenChanged()
                 if self.isVisible {
                     self.relayoutPanel(animated: false)
@@ -2122,6 +2126,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             )
             origin.x = min(max(origin.x, sf.minX + 6), sf.maxX - w - 6)
             origin.y = min(max(origin.y, sf.minY + 6), vf.maxY - h - 6)
+            let field = focusMonitor?.lastFocusOwner == .app ? focusMonitor?.lastFocusedFrameInScreen : nil
+            origin = floatingFocus.origin(for: NSRect(origin: origin, size: NSSize(width: w, height: h)), field: field, in: vf)
             floatingOrigin = origin
             return NSRect(origin: NSPoint(x: round(origin.x), y: round(origin.y)), size: NSSize(width: round(w), height: round(h)))
         } else if presentationMode == .split {

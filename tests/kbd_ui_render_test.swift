@@ -1457,6 +1457,11 @@ func runShiftSuite() {
     keyView.injectSyntheticTouchUp(id: 11)
     check(mock.abcRequests == 0 && bridge.sentReports.isEmpty, "stale source must cancel a pending switch")
     mock.languageKeyTargetsABC = true
+    languageDown(15)
+    keyView.isChineseActive = false
+    keyView.isChineseActive = true
+    keyView.injectSyntheticTouchUp(id: 15)
+    check(mock.abcRequests == 0 && bridge.sentReports.isEmpty, "a held key must not survive a source round trip")
     languageDown(12)
     languageDown(13)
     keyView.injectSyntheticTouchUp(id: 12)
@@ -1464,6 +1469,11 @@ func runShiftSuite() {
     tap("ime_lang", touch: 14)
     check(mock.abcRequests == 1 && bridge.sentReports.isEmpty && bridge.isIdle,
           "the Pinyin pair needs one ABC request and no Shift")
+    keyView.isChineseActive = false
+    keyView.isChineseActive = true
+    tap("ime_lang", touch: 16)
+    check(mock.abcRequests == 2 && bridge.sentReports.isEmpty && bridge.isIdle,
+          "a fresh Pinyin session must accept a new ABC request")
     mock.languageKeyTargetsABC = false
 
     keyView.inputContextKind = .password

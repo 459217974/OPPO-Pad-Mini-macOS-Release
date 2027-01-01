@@ -299,6 +299,12 @@ final class OPDMultiTouchKeyView: NSView {
                 if isChineseActive {
                     stateMachine.clearContext()
                     invalidateKeyplaneCache()
+                } else {
+                    lastABCRequest = nil
+                    // A held language key belongs to the source active at touch-down.
+                    for id in contacts.keys where contacts[id]?.targetsABC == true {
+                        contacts[id]?.targetsABC = false
+                    }
                 }
                 rebuildLayout()
             }

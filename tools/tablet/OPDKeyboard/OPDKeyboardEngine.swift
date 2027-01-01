@@ -698,6 +698,21 @@ public struct OPDModifierTracker: Sendable {
 // MARK: - 5. Floating Keyboard Quadrant Avoidance Planner (AppKit bottom-left coords)
 
 public enum OPDViewportAvoidancePlanner {
+    /// A visible keyboard keeps its position until another input needs that space.
+    struct FloatingFocus {
+        private var lastField: CGRect?
+
+        mutating func origin(for keyboard: CGRect, field: CGRect?, in screen: CGRect) -> CGPoint {
+            // A second report for the same field must respect a manual drag.
+            guard field != lastField else { return keyboard.origin }
+            lastField = field
+            guard let field, !field.intersection(keyboard).isEmpty else { return keyboard.origin }
+            let next = planFloatingOrigin(focusedFrame: field, floatingSize: keyboard.size, visibleScreenFrame: screen)
+            // A full-window editor may cover every corner.
+            return CGRect(origin: next, size: keyboard.size).intersection(field).isEmpty ? next : keyboard.origin
+        }
+    }
+
     /// Floating keyboard: pick the quadrant (preferring bottom-right, bottom-left, top-right, top-left)
     /// that minimizes overlap with `focusedFrame` expanded by `margin`.
     public static func planFloatingOrigin(
