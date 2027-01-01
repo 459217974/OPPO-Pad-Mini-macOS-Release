@@ -394,6 +394,7 @@ final class OPDMultiTouchKeyView: NSView {
         var didBulkSwipeDelete: Bool
         var longPressWork: DispatchWorkItem?
         var targetsABC = false
+        var fieldIsCurrent: (() -> Bool)?
     }
 
     private var lastABCRequest: CFTimeInterval?
@@ -526,7 +527,16 @@ final class OPDMultiTouchKeyView: NSView {
     func suspendAudio() { soundEngine.suspend() }
 
     /// A toolbar tap can land while a letter still waits for a slide or long press.
+    /// A gesture can outlive its field while the keyboard stays on screen.
+    private func cancelIfFieldChanged(_ id: TouchContactID) -> Bool {
+        guard contacts[id]?.fieldIsCurrent?() == false else { return false }
+        if id != TouchContactID(mouseToken: mouseContactToken) { ignoredUntilLift.insert(id) }
+        handleContactUp(id: id, cancelled: true)
+        return true
+    }
+
     private func commitWaitingTouches(at now: CFTimeInterval = CACurrentMediaTime()) {
+        for id in contacts.keys { _ = cancelIfFieldChanged(id) }
         if cursorTrackpadActive {
             guard cursorStepsEmitted == 0 else { return }
             leaveCursorTrackpadMode()
@@ -817,8 +827,20 @@ final class OPDMultiTouchKeyView: NSView {
         if phase == .began {
             let liveTouching = Set(event.touches(matching: .touching, in: directContainer ?? self).map { TouchContactID(touch: $0) })
             let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
-            for sid in staleIDs {
-                handleContactUp(id: sid, cancelled: false)
+            // A lift in the same event can be delivered after the new press.
+            // It must not qualify for the fast-tap fallback a second time.
+            if !staleIDs.isEmpty {
+                let cancelled = event.touches(matching: .cancelled, in: directContainer ?? self)
+                for sid in staleIDs {
+                    recentlyEndedDirectIDs[sid] = now
+                    handleContactUp(id: sid, cancelled: cancelled.contains { TouchContactID(touch: $0) == sid })
+                }
+            }
+            for id in ignoredUntilLift where !liveTouching.contains(id) {
+                recentlyEndedDirectIDs[id] = now
+            }
+            for id in cursorSelectionFingers where !liveTouching.contains(id) {
+                recentlyEndedDirectIDs[id] = now
             }
             ignoredUntilLift.formIntersection(liveTouching)
             cursorSelectionFingers.formIntersection(liveTouching)
@@ -849,7 +871,10 @@ final class OPDMultiTouchKeyView: NSView {
             let tid = TouchContactID(touch: t)
             if barContacts.contains(tid) { continue }
             if phase != .began && ignoredUntilLift.contains(tid) {
-                if phase != .moved { ignoredUntilLift.remove(tid) }
+                if phase != .moved {
+                    recentlyEndedDirectIDs[tid] = now
+                    ignoredUntilLift.remove(tid)
+                }
                 continue
             }
             switch phase {
@@ -946,6 +971,9 @@ final class OPDMultiTouchKeyView: NSView {
             if pt.x >= wing && pt.x < bounds.width - wing { return }
         }
         // A key pressed before the cursor has moved is typing over a slow space, not text selection.
+        if cursorTrackpadActive, let owner = contacts.first(where: { $0.value.isCursorDrag })?.key {
+            _ = cancelIfFieldChanged(owner)
+        }
         if cursorTrackpadActive && cursorStepsEmitted == 0 { leaveCursorTrackpadMode() }
         if cursorTrackpadActive {
             cursorSelectionFingers.insert(id)
@@ -1014,6 +1042,9 @@ final class OPDMultiTouchKeyView: NSView {
         )
 
         let engineRect = engineKeyRects.first(where: { $0.id == cell.spec.id })
+        if let engineRect, stateMachine.waitsForLift(engineRect) {
+            contact.fieldIsCurrent = delegate?.currentFieldCheck()
+        }
 
         // Before the switch below can change the layer that the waiting keys belong to.
         if engineRect?.isModifier != true {
@@ -1043,6 +1074,7 @@ final class OPDMultiTouchKeyView: NSView {
                     (currentLayer == .letters || (variants.count > 1 && !isShiftVisuallyEngaged())) {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, var c = self.contacts[id], !c.didFlick, !c.isCursorDrag else { return }
+                    guard !self.cancelIfFieldChanged(id) else { return }
                         // Only open variants if not already rollover-committed
                         if self.stateMachine.activeTouches[c.numericID]?.committed == true { return }
                         let key = self.screenRect(forLocal: c.cellFrame)
@@ -1069,6 +1101,7 @@ final class OPDMultiTouchKeyView: NSView {
             guard spaceCursorEnabled else { break }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let c = self.contacts[id], !c.isCursorDrag else { return }
+                guard !self.cancelIfFieldChanged(id) else { return }
                 if self.stateMachine.activeTouches[c.numericID]?.committed == true { return }
                 self.enterCursorTrackpadMode(id: id)
             }
@@ -1173,7 +1206,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactMove(id: TouchContactID, to pt: NSPoint) {
-        guard var c = contacts[id] else { return }
+        guard !cancelIfFieldChanged(id), var c = contacts[id] else { return }
         let now = CACurrentMediaTime()
         c.currentPoint = pt
 
@@ -1200,7 +1233,7 @@ final class OPDMultiTouchKeyView: NSView {
             while abs(c.cursorAccumX) >= stepX && emitted < 4 {
                 let right = c.cursorAccumX > 0
                 let usage = right ? OPDHidKey.rightArrow : OPDHidKey.leftArrow
-                enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true)
+                enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true, isCurrent: c.fieldIsCurrent)
                 c.cursorAccumX += right ? -stepX : stepX
                 cursorStepsEmitted += 1
                 if cursorLastDir != usage { cursorLastDir = usage; dirChanged = true }
@@ -1209,7 +1242,7 @@ final class OPDMultiTouchKeyView: NSView {
             while abs(c.cursorAccumY) >= stepY && emitted < 4 {
                 let down = c.cursorAccumY > 0
                 let usage = down ? OPDHidKey.downArrow : OPDHidKey.upArrow
-                enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true)
+                enqueueQuickTap(mods: mods, usage: usage, isCursorStep: true, isCurrent: c.fieldIsCurrent)
                 c.cursorAccumY += down ? -stepY : stepY
                 cursorStepsEmitted += 1
                 if cursorLastDir != usage { cursorLastDir = usage; dirChanged = true }
@@ -1344,6 +1377,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func handleContactUp(id: TouchContactID, cancelled: Bool, at point: NSPoint? = nil) {
         releaseKeysAfterStall()
+        let cancelled = cancelled || contacts[id]?.fieldIsCurrent?() == false
         if cursorSelectionFingers.remove(id) != nil {
             syncOverlayLayers()
             return
@@ -1392,7 +1426,7 @@ final class OPDMultiTouchKeyView: NSView {
                     delegate?.keyboardViewDidTypeUnicodeText(uni)
                     stateMachine.appendContext(uni)
                 } else {
-                    enqueueQuickTap(mods: chosen.mods, usage: chosen.usage)
+                    enqueueQuickTap(mods: chosen.mods, usage: chosen.usage, isCurrent: c.fieldIsCurrent)
                     stateMachine.appendContext(chosen.display)
                 }
             }

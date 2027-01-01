@@ -1140,6 +1140,63 @@ func runManyFingersSuite() {
     drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= 2 }
     expectIdle("queued shifted tap", ["\(cmd):\(a)", "0:\(n)"])
 
+    // A key waiting for a gesture belongs to the field where the finger landed.
+    for key in ["a", "e", "q", "space"] {
+        keyView.slideToChangeKeyEnabled = key == "a"
+        keyView.longPressVariantsEnabled = key == "e"
+        keyView.keyFlickEnabled = key == "q"
+        keyView.spaceCursorEnabled = key == "space"
+        for overlap in [false, true] {
+            down(key, 1)
+            check(bridge.isIdle, "\(key) must wait for a gesture")
+            mock.fieldRevision += 1
+            if overlap { down("n", 2) }
+            up(1)
+            if !overlap { down("n", 2) }
+            up(2)
+            expectIdle("field changed while holding \(key), overlap \(overlap)", ["0:\(n)"])
+        }
+    }
+    keyView.spaceCursorEnabled = false
+
+    keyView.keyFlickEnabled = true
+    down("q", 1)
+    mock.fieldRevision += 1
+    let q = center("q")
+    keyView.injectSyntheticTouchMove(id: 1, point: NSPoint(x: q.x, y: q.y + 22))
+    up(1)
+    keyView.keyFlickEnabled = false
+    expectIdle("flick into another field", [])
+
+    keyView.longPressVariantsEnabled = true
+    let shown = mock.variantsShown
+    down("e", 1)
+    drainRunLoop(timeout: 1) { mock.variantsShown > shown }
+    check(mock.variantsShown > shown, "holding e opens the menu before the field changes")
+    mock.fieldRevision += 1
+    up(1)
+    keyView.longPressVariantsEnabled = false
+    check(mock.typedUnicode.isEmpty, "variant entered another field")
+    expectIdle("variant into another field", [])
+
+    keyView.spaceCursorEnabled = true
+    for horizontal in [false, true] {
+        let start = center("space")
+        down("space", 1)
+        drainRunLoop(timeout: 1.0) { keyView.cursorTrackpadActive }
+        check(keyView.cursorTrackpadActive, "hold Space to move the cursor")
+        let end = NSPoint(x: start.x + (horizontal ? 60 : 0), y: start.y + (horizontal ? 0 : 86))
+        keyView.injectSyntheticTouchMove(id: 1, point: end)
+        check(keyView.lastCursorStepsEmitted >= 3, "drag queued several cursor steps")
+        mock.fieldRevision += 1
+        wait(0.10)
+        down("n", 2); up(2); up(1)
+        let arrow = horizontal ? OPDHidKey.rightArrow : OPDHidKey.downArrow
+        expectIdle("field changed during a cursor drag", ["0:\(arrow)", "0:\(n)"])
+        check(!keyView.cursorTrackpadActive, "old cursor drag ended")
+    }
+    keyView.spaceCursorEnabled = false
+
     // A change of focus never drops the release of an already delivered key.
     down("a", 1)
     check(bridge.down == [a], "letter did not land")
@@ -1394,6 +1451,38 @@ func runTouchEventSuite() {
         let got = bridge.takePresses()
         check(got == typed, "\(what): typed \(got), expected \(typed)")
     }
+
+    // AppKit can report an old lift and a new press together.
+    keyView.slideToChangeKeyEnabled = true
+    for oldPhase: NSTouch.Phase in [.ended, .cancelled] {
+        for moved in [false, true] {
+            for liftFirst in [false, true] {
+                let old = finger(21, "a"), next = finger(22, "n")
+                event(.began, [old])
+                mock.fieldRevision += 1
+                if moved { event(.moved, [old]) }
+                old.fakePhase = oldPhase
+                let both = FakeTouchEvent()
+                both.fingers = [old, next]
+                for phase in liftFirst ? [oldPhase, .began] : [.began, oldPhase] {
+                    keyView.handleDirectTouchEvent(both, phase: phase)
+                }
+                event(.ended, [next])
+                expectIdle("field change at simultaneous lift \(oldPhase.rawValue), moved \(moved), lift first \(liftFirst)",
+                           ["0:\(n)"])
+            }
+        }
+    }
+    let ignored = finger(23, "a")
+    event(.began, [ignored])
+    mock.fieldRevision += 1
+    event(.moved, [ignored])
+    event(.ended, [ignored])
+    event(.ended, [ignored])
+    expectIdle("duplicate lift of a cancelled gesture", [])
+    event(.began, [ignored]); event(.ended, [ignored])
+    expectIdle("reuse after a cancelled gesture", ["0:\(a)"])
+    keyView.slideToChangeKeyEnabled = false
 
     let f1 = finger(1, "a"), f2 = finger(2, "n")
     event(.began, [f1]); event(.began, [f2], resting: [f1]); wait(0.4)
