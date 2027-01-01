@@ -1043,7 +1043,8 @@ final class OPDMultiTouchKeyView: NSView {
         )
 
         let engineRect = engineKeyRects.first(where: { $0.id == cell.spec.id })
-        if let engineRect, stateMachine.waitsForLift(engineRect) {
+        if let engineRect, stateMachine.waitsForLift(engineRect) ||
+            (engineRect.isBackspace && backspaceSwipeEnabled) {
             contact.fieldIsCurrent = delegate?.currentFieldCheck()
         }
 
@@ -1127,7 +1128,8 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .tab:
             contacts[id] = contact
-            pressKey(touch: numID, usage: OPDHidKey.tab, mods: modifierTracker.stickyMask())
+            pressKey(touch: numID, usage: OPDHidKey.tab, mods: modifierTracker.stickyMask(),
+                     isCurrent: queuedFieldCheck())
             consumeOneShotModifiersAfterKey()
 
         case .capsLock:
@@ -1136,7 +1138,8 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .arrow(let usage, _):
             contacts[id] = contact
-            pressKey(touch: numID, usage: usage, mods: modifierTracker.stickyMask())
+            pressKey(touch: numID, usage: usage, mods: modifierTracker.stickyMask(),
+                     isCurrent: queuedFieldCheck())
             consumeOneShotModifiersAfterKey()
 
         case .modifier(let bit, _, _):

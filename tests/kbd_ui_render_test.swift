@@ -1121,6 +1121,55 @@ func runManyFingersSuite() {
         expectIdle("queued \(key) in another field", ["\(cmd):\(OPDHidKey.v)", "0:\(n)"])
     }
 
+    // Navigation waiting behind a toolbar action belongs to the field where it was pressed.
+    let previousStyle = keyView.landscapeStyle
+    let previousOrientation = keyView.isPortrait
+    keyView.isPortrait = false
+    keyView.landscapeStyle = .pro
+    let navigation = [("arr_l", OPDHidKey.leftArrow), ("arr_r", OPDHidKey.rightArrow),
+                      ("arr_u", OPDHidKey.upArrow), ("arr_d", OPDHidKey.downArrow), ("tab", OPDHidKey.tab)]
+    for (key, usage) in navigation {
+        for switchFirst in [false, true] {
+            keyView.sendFieldAction(.pasteAndGo, isCurrent: mock.currentFieldCheck())
+            if switchFirst { mock.fieldRevision += 1 }
+            down("lshift", 1); down(key, 2); up(2); up(1)
+            if !switchFirst { mock.fieldRevision += 1 }
+            down("n", 3); up(3)
+            var expected = ["\(cmd):\(OPDHidKey.v)"]
+            if switchFirst { expected.append("\(shift):\(usage)") }
+            expected.append("0:\(n)")
+            drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= expected.count }
+            expectIdle("queued Shift+\(key), switch first \(switchFirst)", expected)
+        }
+    }
+    down("lshift", 1); down("arr_l", 2)
+    mock.fieldRevision += 1
+    up(2); up(1)
+    expectIdle("Shift+Left released after a field change", ["\(shift):\(OPDHidKey.leftArrow)"])
+    keyView.landscapeStyle = previousStyle
+    keyView.isPortrait = previousOrientation
+
+    // The initial Backspace is held. Only the swipe steps in its original field may delete words.
+    let savedSwipe = keyView.backspaceSwipeEnabled
+    let backspacePoint = center("bs")
+    let wordDelete = "\(OPDHidMod.opt):\(OPDHidKey.backspace)"
+    for (enabled, switchAt, words) in [(false, 0, 0), (true, -1, 2), (true, 0, 0), (true, 1, 1)] {
+        keyView.backspaceSwipeEnabled = enabled
+        down("bs", 21)
+        wait(0.02)
+        for step in 0..<2 {
+            if step == switchAt { mock.fieldRevision += 1 }
+            let point = NSPoint(x: backspacePoint.x - CGFloat(34 * (step + 1)), y: backspacePoint.y)
+            keyView.injectSyntheticTouchMove(id: 21, point: point)
+        }
+        up(21)
+        down("n", 22); up(22)
+        let expected = ["0:\(OPDHidKey.backspace)"] + Array(repeating: wordDelete, count: words) + ["0:\(n)"]
+        drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= expected.count }
+        expectIdle("Backspace swipe \(enabled), switch at step \(switchAt)", expected)
+    }
+    keyView.backspaceSwipeEnabled = savedSwipe
+
     // A shortcut belongs to the field where it was entered, even while Paste and Go is pending.
     for gesture in ["held", "one-shot", "slide"] {
         for switchFirst in [false, true] {
