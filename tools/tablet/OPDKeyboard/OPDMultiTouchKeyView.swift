@@ -60,23 +60,23 @@ private final class OPDDirectTouchGestureRecognizer: NSGestureRecognizer {
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
     override func touchesBegan(with event: NSEvent) {
-        keyView?.handleDirectTouchEvent(event, phase: .began)
+        keyView?.handlePanelTouchEvent(event, phase: .began)
         if state == .possible { state = .began }
         else if state == .began || state == .changed { state = .changed }
     }
 
     override func touchesMoved(with event: NSEvent) {
-        keyView?.handleDirectTouchEvent(event, phase: .moved)
+        keyView?.handlePanelTouchEvent(event, phase: .moved)
         if state == .began || state == .changed { state = .changed }
     }
 
     override func touchesEnded(with event: NSEvent) {
-        keyView?.handleDirectTouchEvent(event, phase: .ended)
+        keyView?.handlePanelTouchEvent(event, phase: .ended)
         if keyView?.hasActiveDirectContacts == false { state = .ended }
     }
 
     override func touchesCancelled(with event: NSEvent) {
-        keyView?.handleDirectTouchEvent(event, phase: .cancelled)
+        keyView?.handlePanelTouchEvent(event, phase: .cancelled)
         if keyView?.hasActiveDirectContacts == false { state = .cancelled }
     }
 }
@@ -482,7 +482,6 @@ final class OPDMultiTouchKeyView: NSView {
         ensureSublayersAttached()
         allowedTouchTypes = [.direct]
         wantsRestingTouches = false
-        addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
         addGestureRecognizer(pinch)
     }
@@ -576,11 +575,14 @@ final class OPDMultiTouchKeyView: NSView {
 
     var hasActiveDirectContacts: Bool {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber
+        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber || !barContacts.isEmpty
     }
 
     /// Forgets every touch and lifts every key. `sendClear` tells the driver even if no key is known to be down.
     func resetAllInputState(sendClear: Bool) {
+        cancelBarTouch()
+        ignoredUntilLift.formUnion(barContacts)
+        barContacts.removeAll()
         for (_, c) in contacts {
             c.longPressWork?.cancel()
         }
@@ -738,6 +740,74 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Direct Touch & Mouse Routing
 
+    private weak var directBar: OPDTopBarView?
+    private weak var directContainer: NSView?
+    private var barContacts = Set<TouchContactID>() {
+        didSet { directBar?.hasDirectContacts = !barContacts.isEmpty }
+    }
+    private var barTouch: (id: TouchContactID, isCurrent: () -> Bool)?
+
+    func installDirectTouches(in container: NSView, topBar: OPDTopBarView) {
+        directBar = topBar
+        directContainer = container
+        container.allowedTouchTypes = [.direct]
+        container.wantsRestingTouches = false
+        container.addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
+    }
+
+    private func cancelBarTouch() {
+        guard barTouch != nil else { return }
+        barTouch = nil
+        directBar?.endDirectTouch(at: .zero, cancelled: true)
+    }
+
+    // A single gesture spans both siblings. A toolbar finger never becomes a key on a drag.
+    func handlePanelTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
+        guard let bar = directBar, let container = directContainer else { return }
+        let strip = event.touches(matching: phase, in: bar)
+        if phase == .began {
+            if !barContacts.isEmpty {
+                barContacts.formIntersection(event.touches(matching: .touching, in: container).map { TouchContactID(touch: $0) })
+                if let held = barTouch, !barContacts.contains(held.id) { cancelBarTouch() }
+            }
+            if !strip.isEmpty {
+                // An ambiguous chord must not clear a field, even if both fingers hit the same chip.
+                cancelBarTouch()
+                barContacts.formUnion(event.touches(matching: .touching, in: bar).map { TouchContactID(touch: $0) })
+                if acceptsKeys, barContacts.count == 1, let t = strip.first, let delegate {
+                    barTouch = (TouchContactID(touch: t), delegate.currentFieldCheck())
+                    bar.beginDirectTouch(at: t.location(in: bar))
+                }
+            }
+        }
+        if !event.touches(matching: phase, in: self).isEmpty {
+            handleDirectTouchEvent(event, phase: phase)
+        }
+        guard phase == .ended || phase == .cancelled else { return }
+        for t in strip {
+            let id = TouchContactID(touch: t)
+            if contacts[id] != nil {
+                recentlyEndedDirectIDs[id] = CACurrentMediaTime()
+                handleContactUp(id: id, cancelled: true)
+            }
+        }
+        guard !barContacts.isEmpty else { return }
+        for t in event.touches(matching: phase, in: container) {
+            let id = TouchContactID(touch: t)
+            guard barContacts.remove(id) != nil else { continue }
+            recentlyEndedDirectIDs[id] = CACurrentMediaTime()
+            guard let held = barTouch, held.id == id else { continue }
+            barTouch = nil
+            let valid = phase == .ended && acceptsKeys &&
+                event.touches(matching: .cancelled, in: container).isEmpty && held.isCurrent()
+            bar.endDirectTouch(at: t.location(in: bar), cancelled: !valid)
+        }
+        if phase == .cancelled {
+            cancelBarTouch()
+            barContacts.formIntersection(event.touches(matching: .touching, in: container).map { TouchContactID(touch: $0) })
+        }
+    }
+
     func handleDirectTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
         let now = CACurrentMediaTime()
         lastDirectTouchTime = now
@@ -745,7 +815,7 @@ final class OPDMultiTouchKeyView: NSView {
 
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if phase == .began {
-            let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
+            let liveTouching = Set(event.touches(matching: .touching, in: directContainer ?? self).map { TouchContactID(touch: $0) })
             let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
             for sid in staleIDs {
                 handleContactUp(id: sid, cancelled: false)
@@ -764,6 +834,7 @@ final class OPDMultiTouchKeyView: NSView {
             for lt in event.touches(matching: .touching, in: self) {
                 guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
                 let ltid = TouchContactID(touch: lt)
+                if barContacts.contains(ltid) { continue }
                 if contacts[ltid] == nil && !cursorSelectionFingers.contains(ltid) && recentlyEndedDirectIDs[ltid] == nil && !ignoredUntilLift.contains(ltid) {
                     let lpt = lt.location(in: self)
                     if !(isCompactFloating && grabberRect.contains(lpt)) {
@@ -776,6 +847,7 @@ final class OPDMultiTouchKeyView: NSView {
         for t in event.touches(matching: phase, in: self) {
             let pt = t.location(in: self)
             let tid = TouchContactID(touch: t)
+            if barContacts.contains(tid) { continue }
             if phase != .began && ignoredUntilLift.contains(tid) {
                 if phase != .moved { ignoredUntilLift.remove(tid) }
                 continue
@@ -1756,6 +1828,9 @@ final class OPDMultiTouchKeyView: NSView {
             guard self.bridge?.isTouchScreenTouched != true else { return }
             let mouseID = TouchContactID(mouseToken: self.mouseContactToken)
             let now = CACurrentMediaTime()
+            self.cancelBarTouch()
+            for id in self.barContacts { self.recentlyEndedDirectIDs[id] = now }
+            self.barContacts.removeAll()
             for id in self.contacts.keys.filter({ $0 != mouseID }) {
                 self.recentlyEndedDirectIDs[id] = now
                 self.handleContactUp(id: id, cancelled: false)

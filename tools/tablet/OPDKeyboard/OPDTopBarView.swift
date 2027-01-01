@@ -15,41 +15,6 @@ protocol OPDTopBarDelegate: AnyObject {
 }
 
 @MainActor
-private final class OPDTopBarDirectTouchGR: NSGestureRecognizer {
-    var onDown: ((NSPoint) -> Void)?
-    var onUp: ((NSPoint, Bool) -> Void)?
-
-    override init(target: Any?, action: Selector?) {
-        super.init(target: target, action: action)
-        allowedTouchTypes = [.direct]
-        delaysPrimaryMouseButtonEvents = false
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
-
-    override func touchesBegan(with event: NSEvent) {
-        guard let v = view, let t = event.touches(matching: .began, in: v).first else { return }
-        onDown?(t.location(in: v))
-        if state == .possible { state = .began }
-    }
-
-    override func touchesEnded(with event: NSEvent) {
-        guard let v = view, let t = event.touches(matching: .ended, in: v).first else {
-            onUp?(.zero, true)
-            state = .ended
-            return
-        }
-        onUp?(t.location(in: v), false)
-        state = .ended
-    }
-
-    override func touchesCancelled(with event: NSEvent) {
-        onUp?(.zero, true)
-        state = .cancelled
-    }
-}
-
-@MainActor
 final class OPDTopBarView: NSView {
     weak var delegate: OPDTopBarDelegate?
 
@@ -162,17 +127,6 @@ final class OPDTopBarView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         ensureSublayersAttached()
         allowedTouchTypes = [.direct]
-
-        let gr = OPDTopBarDirectTouchGR()
-        gr.onDown = { [weak self] pt in
-            self?.lastDirectTouchTime = CACurrentMediaTime()
-            self?.handlePointerDown(at: pt)
-        }
-        gr.onUp = { [weak self] pt, cancelled in
-            self?.lastDirectTouchTime = CACurrentMediaTime()
-            self?.handlePointerUp(at: pt, cancelled: cancelled)
-        }
-        addGestureRecognizer(gr)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
@@ -230,13 +184,27 @@ final class OPDTopBarView: NSView {
     // MARK: - Pointer Handling (Direct Touch + Mouse Fallback)
 
     override func mouseDown(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
+        if hasDirectContacts || (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
         handlePointerDown(at: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
+        if hasDirectContacts || (CACurrentMediaTime() - lastDirectTouchTime) < 0.12 { return }
         handlePointerUp(at: convert(event.locationInWindow, from: nil), cancelled: false)
+    }
+
+    var hasDirectContacts = false {
+        didSet {
+            if oldValue != hasDirectContacts { lastDirectTouchTime = CACurrentMediaTime() }
+        }
+    }
+
+    func beginDirectTouch(at point: NSPoint) {
+        handlePointerDown(at: point)
+    }
+
+    func endDirectTouch(at point: NSPoint, cancelled: Bool) {
+        handlePointerUp(at: point, cancelled: cancelled)
     }
 
     private func handlePointerDown(at pt: NSPoint) {

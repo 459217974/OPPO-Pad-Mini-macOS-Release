@@ -1236,6 +1236,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         container.addSubview(backdropView)
         container.addSubview(topBarView)
         container.addSubview(keyView)
+        keyView.installDirectTouches(in: container, topBar: topBarView)
         panel.contentView = container
 
         // Pre-warmed fixed-frame Key Callout overlay panel (ignoresMouseEvents, 0 backing store on root,

@@ -88,7 +88,9 @@ final class MockKeyboardHID: OPDKeyboardHID {
 }
 
 @MainActor
-final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
+final class MockKeyboardDelegate: OPDKeyboardViewDelegate, OPDTopBarDelegate {
+    var barActions: [OPDTopBarAction] = []
+    func topBarDidTriggerAction(_ action: OPDTopBarAction, anchorRectInScreen: NSRect) { barActions.append(action) }
     var callouts: [(text: String, isFlick: Bool)] = []
     var bulkDeleteCount: Int = 0
     var typedUnicode: [String] = []
@@ -1239,6 +1241,7 @@ func runManyFingersSuite() {
 /// A finger as AppKit reports it.
 final class FakeTouch: NSTouch {
     let fakeIdentity: NSNumber
+    weak var targetView: NSView?
     var fakePhase: NSTouch.Phase = .began
     var fakeLocation: NSPoint
     init(_ id: Int, _ location: NSPoint) {
@@ -1253,10 +1256,111 @@ final class FakeTouch: NSTouch {
 }
 
 final class FakeTouchEvent: NSEvent {
+    weak var panel: NSView?
     var fingers: [FakeTouch] = []
     override func touches(matching phase: NSTouch.Phase, in view: NSView?) -> Set<NSTouch> {
-        Set(fingers.filter { phase.contains($0.fakePhase) })
+        Set(fingers.filter {
+            phase.contains($0.fakePhase) && ($0.targetView == nil || $0.targetView === view || view === panel)
+        })
     }
+}
+
+/// A direct gesture spans two siblings. An ambiguous toolbar tap must not act on a field.
+@MainActor
+func runPanelTouchSuite() {
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 972, height: 273))
+    let keys = OPDMultiTouchKeyView(frame: NSRect(x: 0, y: 0, width: 972, height: 229))
+    let bar = OPDTopBarView(frame: NSRect(x: 0, y: 229, width: 972, height: 44))
+    container.addSubview(bar)
+    container.addSubview(keys)
+    keys.installDirectTouches(in: container, topBar: bar)
+    let mock = MockKeyboardDelegate(), bridge = MockKeyboardHID()
+    keys.delegate = mock
+    keys.bridge = bridge
+    keys.keySoundEnabled = false
+    keys.rebuildLayout()
+    bar.delegate = mock
+    bar.contextKind = .search
+    let buttons = bar.debugItemSnapshots()
+    guard let n = keys.cells.first(where: { $0.spec.id == "n" })?.frame,
+          let clear = buttons.first(where: { $0.id == "tb_clear" })?.frame,
+          let undo = buttons.first(where: { $0.id == "tb_undo" })?.frame else { fatalError("panel targets") }
+    func finger(_ id: Int, _ rect: NSRect, _ view: NSView) -> FakeTouch {
+        let f = FakeTouch(id, NSPoint(x: rect.midX, y: rect.midY))
+        f.targetView = view
+        return f
+    }
+    let key = finger(1, n, keys), chip = finger(2, clear, bar), other = finger(3, undo, bar)
+    func event(_ phase: NSTouch.Phase, _ changed: [FakeTouch], resting: [FakeTouch] = []) {
+        changed.forEach { $0.fakePhase = phase }
+        resting.forEach { $0.fakePhase = .stationary }
+        let e = FakeTouchEvent()
+        e.panel = container
+        e.fingers = changed + resting
+        keys.handlePanelTouchEvent(e, phase: phase)
+    }
+    func expect(_ label: String, _ actions: [OPDTopBarAction] = [], typed: [String] = []) {
+        drainRunLoop(timeout: 0.05) { false }
+        check(mock.barActions == actions, "\(label) actions: \(mock.barActions)")
+        check(!keys.hasActiveDirectContacts && bridge.isIdle && bridge.takePresses() == typed, "\(label) keys")
+        mock.barActions.removeAll()
+    }
+    for first in [chip, key] {
+        let second = first === chip ? key : chip
+        event(.began, [first]); event(.began, [second], resting: [first])
+        event(.ended, [second], resting: [first]); event(.ended, [first])
+        expect("overlap", [.clearField], typed: ["0:\(OPDHidKey.n)"])
+    }
+    event(.began, [chip, key]); event(.ended, [key, chip])
+    expect("coincident lift", [.clearField], typed: ["0:\(OPDHidKey.n)"])
+    event(.began, [other]); event(.began, [chip], resting: [other])
+    event(.ended, [chip], resting: [other]); event(.ended, [other])
+    expect("two toolbar fingers")
+    for firstPhase in [NSTouch.Phase.ended, .cancelled] {
+        event(.began, [key, chip])
+        let e = FakeTouchEvent()
+        e.panel = container
+        key.fakePhase = .cancelled
+        chip.fakePhase = .ended
+        e.fingers = [key, chip]
+        keys.handlePanelTouchEvent(e, phase: firstPhase)
+        keys.handlePanelTouchEvent(e, phase: firstPhase == .ended ? .cancelled : .ended)
+        check(mock.barActions.isEmpty && !keys.hasActiveDirectContacts, "coincident cancellation")
+        drainRunLoop(timeout: 0.05) { bridge.isIdle }
+        _ = bridge.takePresses()
+    }
+    event(.began, [other]); keys.resetAllInputState(sendClear: true)
+    event(.began, [chip], resting: [other]); event(.ended, [chip, other])
+    expect("toolbar contact held across reset")
+    let same = finger(4, clear, bar)
+    event(.began, [same, chip]); event(.ended, [chip, same])
+    expect("two fingers on Clear")
+    event(.began, [chip]); event(.began, [same], resting: [chip])
+    event(.ended, [chip], resting: [same]); event(.ended, [same])
+    expect("overlapping fingers on Clear")
+    event(.began, [chip]); chip.fakeLocation = .zero; event(.ended, [chip])
+    expect("released away from Clear")
+    chip.fakeLocation = NSPoint(x: clear.midX, y: clear.midY)
+    event(.began, [chip]); keys.resetAllInputState(sendClear: true)
+    event(.began, [key], resting: [chip])
+    chip.targetView = keys
+    chip.fakeLocation = NSPoint(x: n.midX, y: n.midY)
+    event(.moved, [chip], resting: [key]); event(.ended, [key, chip])
+    expect("old finger slides into the keys after reset", typed: ["0:\(OPDHidKey.n)"])
+    chip.targetView = bar
+    chip.fakeLocation = NSPoint(x: clear.midX, y: clear.midY)
+    event(.began, [chip]); mock.fieldRevision += 1; event(.ended, [chip])
+    expect("different field")
+    event(.began, [chip]); keys.resetAllInputState(sendClear: true); event(.ended, [chip])
+    expect("reset")
+    event(.began, [chip]); keys.noteTouchScreenEdge(isDown: false)
+    drainRunLoop(timeout: 0.2) { !keys.hasActiveDirectContacts }
+    check(!keys.hasActiveDirectContacts, "lost toolbar lift")
+    event(.ended, [chip])
+    expect("late toolbar lift")
+    event(.began, [chip]); event(.ended, [chip])
+    expect("next toolbar tap", [.clearField])
+    print("PASS: keyboard and toolbar contacts (overlap, drag, cancellation, reset, lost lift)")
 }
 
 /// The path from AppKit's touch events to the keys, with events that AppKit leaves out.
@@ -1779,6 +1883,7 @@ struct KbdUIRenderTestMain {
             runFieldActionSuite()
             runToolbarOrderSuite()
             runTouchEventSuite()
+            runPanelTouchSuite()
             runBlankSpaceBarSuite()
         }
     }
