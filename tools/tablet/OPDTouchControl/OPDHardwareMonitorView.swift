@@ -524,6 +524,7 @@ struct OPDHardwareMonitorView: View {
     // MARK: - Row 5: SMMU 7-Channel LED Ledger + Dynamic Subsystem Auto-Discovery
 
     private var row5SmmuAndSubsystems: some View {
+        let registered = s.kernelAvailable ? String(s.subsysCount) : "—"
         let sortedSubs = telemetry.subsystems.sorted { a, b in
             let af = a.health == 2 ? 0 : (a.health == 1 ? 1 : 2)
             let bf = b.health == 2 ? 0 : (b.health == 1 ? 1 : 2)
@@ -533,7 +534,7 @@ struct OPDHardwareMonitorView: View {
         return VStack(alignment: .leading, spacing: 10) {
             cardHeader(OPDL10n.s(en: "SMMU 7-way ledger & subsystem auto-discovery", zh: "SMMU 7 路总账 & 子系统自动发现"),
                        icon: "shield.checkered",
-                       trailing: OPDL10n.s(en: "Error=\(s.smmuErrCount) · Registered \(telemetry.subsystems.count)/32 · New .ips=\(s.newIpsCount)", zh: "错误=\(s.smmuErrCount) · 已注册 \(telemetry.subsystems.count)/32 · 新 .ips=\(s.newIpsCount)"))
+                       trailing: OPDL10n.s(en: "Error=\(s.smmuErrCount) · Registered \(registered)/32 · New .ips=\(s.newIpsCount)", zh: "错误=\(s.smmuErrCount) · 已注册 \(registered)/32 · 新 .ips=\(s.newIpsCount)"))
 
             // 7-channel SMMU LED capsules
             ViewThatFits(in: .horizontal) {
@@ -545,7 +546,9 @@ struct OPDHardwareMonitorView: View {
             }
 
             if sortedSubs.isEmpty {
-                Text(OPDL10n.s(en: "There are no registered subsystems yet (please confirm that Opd2515HwMon is enabled in the kernel).", zh: "暂无已注册子系统（请确认内核已启用 Opd2515HwMon）。"))
+                Text(!s.kernelAvailable || s.subsysCount > 0
+                    ? OPDL10n.s(en: "Waiting for subsystem data", zh: "等待子系统数据")
+                    : OPDL10n.s(en: "There are no registered subsystems yet (please confirm that Opd2515HwMon is enabled in the kernel).", zh: "暂无已注册子系统（请确认内核已启用 Opd2515HwMon）。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

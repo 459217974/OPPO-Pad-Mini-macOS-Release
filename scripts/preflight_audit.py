@@ -1481,6 +1481,11 @@ def gate_c_host_unit_test(
     if run_macos:
         jobs.append(_run_surface)
         jobs.append(lambda: _run_cpp(
+            "panel_subsystems_host_test", ROOT / "tests/panel_subsystems_host_test.mm",
+            ("-fobjc-arc", "-Wno-nullability-completeness",
+             "-framework", "Foundation", "-framework", "AppKit", "-framework", "QuartzCore"),
+        ))
+        jobs.append(lambda: _run_cpp(
             "camera_stream_host_test", ROOT / "tests/camera_stream_host_test.mm",
             ("-fobjc-arc", "-UNDEBUG", "-Wno-unused-parameter", "-Wno-nullability-completeness",
              "-framework", "Foundation", "-framework", "CoreMedia", "-framework", "CoreMediaIO",

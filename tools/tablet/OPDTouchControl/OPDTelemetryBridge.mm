@@ -427,6 +427,7 @@ static const char *const kTsensNames[49] = {
     s.newIpsCount = _cachedNewIps;
     s.totalIpsCount = _cachedTotalIps;
 
+    _latestSubsystems = @[];
     if (includeSubsystems && s.kernelAvailable) {
         Opd2515SubsysSnapshotV1 *snap = (Opd2515SubsysSnapshotV1 *)calloc(1, sizeof(Opd2515SubsysSnapshotV1));
         if (snap) {
